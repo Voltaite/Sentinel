@@ -4,11 +4,15 @@
 //! modules below hold everything the early slices build on:
 //!
 //! - [`config`]: typed TOML configuration plus its JSON Schema.
-//! - [`store`]: SQLite and ClickHouse stores with their migration runners.
+//! - [`store`]: SQLite and ClickHouse stores with their migration runners,
+//!   plus the resident ClickHouse writer.
 //! - [`cli`]: the clap command surface (`doctor`, `pcap replay`, `serve`,
 //!   `openapi`).
 //! - [`doctor`]: preflight checks against the local host.
 //! - [`ingest`]: EVE event to ClickHouse row mapping.
+//! - [`consumer`]: the resident EVE socket consumer.
+//! - [`spool`]: on-disk batches waiting for a ClickHouse retry.
+//! - [`telemetry`]: counters shared between the ingest tasks and the API.
 //! - [`replay`]: the EVE/PCAP replay pipeline.
 //! - [`server`]: the HTTP API and the embedded WebUI.
 //! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
@@ -16,10 +20,13 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+pub mod consumer;
 pub mod doctor;
 pub mod ingest;
 pub mod logging;
 pub mod py;
 pub mod replay;
 pub mod server;
+pub mod spool;
 pub mod store;
+pub mod telemetry;

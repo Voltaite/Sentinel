@@ -1,0 +1,66 @@
+%YAML 1.1
+---
+# Sentinel live capture, AF_XDP engine.
+#
+# Rendered by `scripts/suricata-dev.sh`. AF_XDP needs kernel and driver
+# support; `force-xdp-mode: skb` keeps it usable on drivers without native XDP.
+# When the interface cannot do AF_XDP at all, `suricata-dev.sh` falls back to
+# the AF_PACKET template.
+#
+# Everything besides the capture block matches the AF_PACKET template so the
+# EVE socket and the pcap-log ring behave identically.
+
+vars:
+  address-groups:
+    HOME_NET: "[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]"
+    EXTERNAL_NET: "!$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+
+default-rule-path: {{rule_dir}}
+rule-files:
+  - sentinel.rules
+
+stats:
+  enabled: yes
+  interval: {{stats_interval}}
+
+af-xdp:
+  - interface: {{interface}}
+    threads: {{threads}}
+    disable-promisc: {{disable_promisc}}
+    force-xdp-mode: skb
+    force-bind-mode: copy
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: unix_stream
+      filename: {{eve_socket}}
+      community-id: yes
+      types:
+        - alert
+        - flow
+        - http
+        - dns
+        - tls
+        - stats
+
+  - pcap-log:
+      enabled: yes
+      filename: sentinel-alert-%t.pcap
+      dir: {{ring_dir}}
+      limit: 256 MiB
+      max-files: 2000
+      mode: multi
+      conditional: alerts
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+    - file:
+        enabled: yes
+        filename: suricata.log

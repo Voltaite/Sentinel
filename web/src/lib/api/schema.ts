@@ -175,6 +175,43 @@ export interface components {
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
         };
+        /** @description Capture engine state and the last Suricata `stats` record. */
+        CaptureStatus: {
+            /**
+             * Format: int64
+             * @description Decode errors.
+             */
+            decode_errors: number;
+            /** @description Whether the EVE socket is connected. */
+            eve_connected: boolean;
+            /** @description Interface Suricata captures on. */
+            interface: string;
+            /**
+             * Format: int64
+             * @description Packets dropped because the capture ring was full.
+             */
+            kernel_drops: number;
+            /**
+             * Format: int64
+             * @description Packets dropped by the interface.
+             */
+            kernel_ifdrops: number;
+            /**
+             * Format: int64
+             * @description Packets captured by the kernel.
+             */
+            kernel_packets: number;
+            /** @description Configured engine: `auto`, `af-xdp` or `af-packet`. */
+            mode: string;
+            /** @description Time of the last `stats` record, RFC 3339; `null` before the first one. */
+            stats_at?: string | null;
+            /**
+             * Format: int64
+             * @description Suricata uptime in seconds from the last `stats` record; `0` before the
+             *     first one.
+             */
+            uptime_seconds: number;
+        };
         /** @description Machine readable error code plus a human readable message. */
         ErrorDetail: {
             /**
@@ -218,13 +255,77 @@ export interface components {
              */
             version: string;
         };
+        /** @description Counters of the resident EVE → ClickHouse pipeline. */
+        IngestStatus: {
+            /**
+             * Format: int64
+             * @description Alert events queued since startup.
+             */
+            alerts_total: number;
+            /** @description Last ClickHouse write succeeded. */
+            clickhouse_healthy: boolean;
+            /**
+             * Format: int64
+             * @description Non-alert events dropped because the queue was full.
+             */
+            dropped_under_pressure: number;
+            /**
+             * Format: int64
+             * @description EVE events read since startup.
+             */
+            events_total: number;
+            /**
+             * Format: int64
+             * @description Flow events queued since startup.
+             */
+            flows_total: number;
+            /**
+             * Format: int64
+             * @description Lines that failed to parse.
+             */
+            parse_errors: number;
+            /**
+             * Format: int64
+             * @description Configured queue capacity.
+             */
+            queue_capacity: number;
+            /**
+             * Format: int64
+             * @description Current queue depth.
+             */
+            queue_depth: number;
+            /**
+             * Format: int64
+             * @description Spool batches replayed after ClickHouse recovered.
+             */
+            replayed_batches: number;
+            /**
+             * Format: int64
+             * @description Batches written to `storage.clickhouse.spool_dir`.
+             */
+            spooled_batches: number;
+            /**
+             * Format: int64
+             * @description `stats` records queued since startup.
+             */
+            stats_total: number;
+            /**
+             * Format: int64
+             * @description Lines dropped by `ingest.eve_max_line_bytes`.
+             */
+            truncated_lines: number;
+        };
         /** @description `GET /api/v1/sensor` response. */
         SensorResponse: {
+            /** @description Capture engine and the latest Suricata counters. */
+            capture: components["schemas"]["CaptureStatus"];
             /** @description ClickHouse database the sensor writes to. */
             clickhouse_database: string;
             /** @description Configured `sensor.id`. */
             id: string;
-            /** @description Configured `sensor.interface`. */
+            /** @description Resident pipeline counters. */
+            ingest: components["schemas"]["IngestStatus"];
+            /** @description Configured `sensor.interface` (or `capture.interface` when set). */
             interface: string;
             /** @description Binary version. */
             version: string;

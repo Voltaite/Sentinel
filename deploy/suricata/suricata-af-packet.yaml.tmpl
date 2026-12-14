@@ -1,0 +1,71 @@
+%YAML 1.1
+---
+# Sentinel live capture, AF_PACKET engine.
+#
+# Rendered by `scripts/suricata-dev.sh` from `deploy/suricata/*.tmpl`; the
+# `{{placeholders}}` below are replaced with the operator's values. Do not
+# edit the rendered copy, edit this template.
+#
+# EVE goes to a UNIX stream socket that `sentinel serve` consumes; the
+# pcap-log ring keeps packets for alert-triggered flows (`conditional: alerts`).
+
+vars:
+  address-groups:
+    HOME_NET: "[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]"
+    EXTERNAL_NET: "!$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+
+default-rule-path: {{rule_dir}}
+rule-files:
+  - sentinel.rules
+
+stats:
+  enabled: yes
+  interval: {{stats_interval}}
+
+af-packet:
+  - interface: {{interface}}
+    threads: {{threads}}
+    cluster-id: 99
+    cluster-type: cluster_flow
+    defrag: yes
+    use-mmap: yes
+    tpacket-v3: yes
+    disable-promisc: {{disable_promisc}}
+    # Large enough for a 10 GbE burst before the kernel ring wraps.
+    buffer-size: 33554432
+    block-size: 1048576
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: unix_stream
+      filename: {{eve_socket}}
+      community-id: yes
+      types:
+        - alert
+        - flow
+        - http
+        - dns
+        - tls
+        - stats
+
+  - pcap-log:
+      enabled: yes
+      filename: sentinel-alert-%t.pcap
+      dir: {{ring_dir}}
+      limit: 256 MiB
+      max-files: 2000
+      mode: multi
+      conditional: alerts
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+    - file:
+        enabled: yes
+        filename: suricata.log

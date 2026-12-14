@@ -1,0 +1,250 @@
+//! Runtime telemetry for the resident pipeline.
+//!
+//! The EVE consumer, the ClickHouse writer and the HTTP API run as separate
+//! tasks, so counters live in atomics and the latest Suricata `stats` record
+//! lives behind a `RwLock`. Everything here is lock-light and never panics:
+//! a poisoned lock falls back to the last value rather than aborting a task.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use chrono::{DateTime, Utc};
+use tokio::sync::RwLock;
+
+/// Counters shared by the ingest tasks.
+#[derive(Debug)]
+pub struct Telemetry {
+    /// EVE events read from the socket.
+    events_total: AtomicU64,
+    /// Alert events queued for ClickHouse.
+    alerts_total: AtomicU64,
+    /// Flow events queued for ClickHouse.
+    flows_total: AtomicU64,
+    /// `stats` records queued for ClickHouse.
+    stats_total: AtomicU64,
+    /// Lines that failed to parse.
+    parse_errors: AtomicU64,
+    /// Lines dropped because they exceeded `ingest.eve_max_line_bytes`.
+    truncated_lines: AtomicU64,
+    /// Non-alert events dropped because the queue was full.
+    dropped_under_pressure: AtomicU64,
+    /// Batches written to the spool directory.
+    spooled_batches: AtomicU64,
+    /// Spool batches replayed into ClickHouse.
+    replayed_batches: AtomicU64,
+    /// Current queue depth (updated by the writer).
+    queue_depth: AtomicU64,
+    /// Configured queue capacity.
+    queue_capacity: u64,
+    /// EVE socket connected.
+    eve_connected: AtomicBool,
+    /// Last ClickHouse write succeeded.
+    clickhouse_healthy: AtomicBool,
+    /// Latest Suricata stats record.
+    capture: RwLock<Option<CaptureCounters>>,
+}
+
+/// Latest values from a Suricata `stats` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureCounters {
+    /// When the record was observed by Sentinel.
+    pub observed_at: DateTime<Utc>,
+    /// Suricata process uptime in seconds.
+    pub uptime_seconds: u64,
+    /// Packets captured by the kernel.
+    pub kernel_packets: u64,
+    /// Packets dropped because the capture ring was full.
+    pub kernel_drops: u64,
+    /// Packets dropped by the interface.
+    pub kernel_ifdrops: u64,
+    /// Decode errors.
+    pub decode_errors: u64,
+    /// Capture error counter.
+    pub capture_errors: u64,
+    /// EVE events seen between the previous stats record and this one.
+    pub eve_events: u64,
+}
+
+/// A consistent read of the counters for one API response.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Snapshot {
+    /// See [`Telemetry::events_total`].
+    pub events_total: u64,
+    /// Alert events queued.
+    pub alerts_total: u64,
+    /// Flow events queued.
+    pub flows_total: u64,
+    /// Stats records queued.
+    pub stats_total: u64,
+    /// Parse errors.
+    pub parse_errors: u64,
+    /// Oversized lines.
+    pub truncated_lines: u64,
+    /// Events dropped under queue pressure.
+    pub dropped_under_pressure: u64,
+    /// Spool batches written.
+    pub spooled_batches: u64,
+    /// Spool batches replayed.
+    pub replayed_batches: u64,
+    /// Queue depth.
+    pub queue_depth: u64,
+    /// Queue capacity.
+    pub queue_capacity: u64,
+    /// EVE socket state.
+    pub eve_connected: bool,
+    /// ClickHouse write state.
+    pub clickhouse_healthy: bool,
+    /// Latest Suricata counters, `None` before the first `stats` record.
+    pub capture: Option<CaptureCounters>,
+}
+
+impl Telemetry {
+    /// Build the counters for a queue of `queue_capacity` rows.
+    #[must_use]
+    pub fn new(queue_capacity: u64) -> Self {
+        Self {
+            events_total: AtomicU64::new(0),
+            alerts_total: AtomicU64::new(0),
+            flows_total: AtomicU64::new(0),
+            stats_total: AtomicU64::new(0),
+            parse_errors: AtomicU64::new(0),
+            truncated_lines: AtomicU64::new(0),
+            dropped_under_pressure: AtomicU64::new(0),
+            spooled_batches: AtomicU64::new(0),
+            replayed_batches: AtomicU64::new(0),
+            queue_depth: AtomicU64::new(0),
+            queue_capacity,
+            eve_connected: AtomicBool::new(false),
+            clickhouse_healthy: AtomicBool::new(true),
+            capture: RwLock::new(None),
+        }
+    }
+
+    /// Count one event of any kind.
+    pub fn record_event(&self) {
+        self.events_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one queued alert.
+    pub fn record_alert(&self) {
+        self.alerts_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one queued flow.
+    pub fn record_flow(&self) {
+        self.flows_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one queued stats record.
+    pub fn record_stats_event(&self) {
+        self.stats_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one unparsable line.
+    pub fn record_parse_error(&self) {
+        self.parse_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one line dropped by the length cap.
+    pub fn record_truncated_line(&self) {
+        self.truncated_lines.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many lines have been dropped by the length cap so far.
+    #[must_use]
+    pub fn truncated_total(&self) -> u64 {
+        self.truncated_lines.load(Ordering::Relaxed)
+    }
+
+    /// Count one event dropped because the queue was full.
+    pub fn record_pressure_drop(&self) {
+        self.dropped_under_pressure.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one batch handed to the spool directory.
+    pub fn record_spooled_batch(&self) {
+        self.spooled_batches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one spool batch replayed into ClickHouse.
+    pub fn record_replayed_batch(&self) {
+        self.replayed_batches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publish the current queue depth.
+    pub fn set_queue_depth(&self, depth: u64) {
+        self.queue_depth.store(depth, Ordering::Relaxed);
+    }
+
+    /// Publish the EVE socket state.
+    pub fn set_eve_connected(&self, connected: bool) {
+        self.eve_connected.store(connected, Ordering::Relaxed);
+    }
+
+    /// Publish the ClickHouse write state.
+    pub fn set_clickhouse_healthy(&self, healthy: bool) {
+        self.clickhouse_healthy.store(healthy, Ordering::Relaxed);
+    }
+
+    /// Store the latest Suricata counters.
+    pub async fn record_capture(&self, counters: CaptureCounters) {
+        *self.capture.write().await = Some(counters);
+    }
+
+    /// Read every counter for one API response.
+    pub async fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            events_total: self.events_total.load(Ordering::Relaxed),
+            alerts_total: self.alerts_total.load(Ordering::Relaxed),
+            flows_total: self.flows_total.load(Ordering::Relaxed),
+            stats_total: self.stats_total.load(Ordering::Relaxed),
+            parse_errors: self.parse_errors.load(Ordering::Relaxed),
+            truncated_lines: self.truncated_lines.load(Ordering::Relaxed),
+            dropped_under_pressure: self.dropped_under_pressure.load(Ordering::Relaxed),
+            spooled_batches: self.spooled_batches.load(Ordering::Relaxed),
+            replayed_batches: self.replayed_batches.load(Ordering::Relaxed),
+            queue_depth: self.queue_depth.load(Ordering::Relaxed),
+            queue_capacity: self.queue_capacity,
+            eve_connected: self.eve_connected.load(Ordering::Relaxed),
+            clickhouse_healthy: self.clickhouse_healthy.load(Ordering::Relaxed),
+            capture: *self.capture.read().await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn counters_and_capture_snapshot_round_trip() {
+        let telemetry = Telemetry::new(16);
+        telemetry.record_event();
+        telemetry.record_alert();
+        telemetry.record_truncated_line();
+        telemetry.record_pressure_drop();
+        telemetry.set_eve_connected(true);
+        telemetry
+            .record_capture(CaptureCounters {
+                observed_at: Utc::now(),
+                uptime_seconds: 42,
+                kernel_packets: 100,
+                kernel_drops: 1,
+                kernel_ifdrops: 0,
+                decode_errors: 2,
+                capture_errors: 0,
+                eve_events: 9,
+            })
+            .await;
+
+        let snapshot = telemetry.snapshot().await;
+        assert_eq!(snapshot.events_total, 1);
+        assert_eq!(snapshot.alerts_total, 1);
+        assert_eq!(snapshot.truncated_lines, 1);
+        assert_eq!(snapshot.dropped_under_pressure, 1);
+        assert_eq!(snapshot.queue_capacity, 16);
+        assert!(snapshot.eve_connected);
+        let capture = snapshot.capture.expect("capture counters");
+        assert_eq!(capture.uptime_seconds, 42);
+        assert_eq!(capture.kernel_drops, 1);
+    }
+}

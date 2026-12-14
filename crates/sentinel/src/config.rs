@@ -1,7 +1,7 @@
 //! Typed Sentinel configuration.
 //!
 //! The configuration is a TOML document with one table per concern (server,
-//! sensor, storage, paths, suricata, doctor). Every table is optional: a
+//! sensor, capture, ingest, storage, paths, suricata, doctor). Every table is optional: a
 //! missing table, or a missing key inside it, falls back to the built-in
 //! defaults below, so an empty file is a valid configuration.
 //!
@@ -38,6 +38,20 @@ pub const DEFAULT_CLICKHOUSE_USER: &str = "default";
 pub const DEFAULT_CLICKHOUSE_FLUSH_INTERVAL_MS: u64 = 1_000;
 /// Default ClickHouse flush batch size (PLAN.md §7.1: or every 10k rows).
 pub const DEFAULT_CLICKHOUSE_FLUSH_MAX_ROWS: u64 = 10_000;
+/// Default spool directory for batches ClickHouse could not accept.
+pub const DEFAULT_SPOOL_DIR: &str = "/var/lib/sentinel/spool";
+/// Default PCAP ring directory written by Suricata's `pcap-log`.
+pub const DEFAULT_RING_DIR: &str = "/var/lib/sentinel/pcap/ring";
+/// Default capture engine selection (`auto`: AF_XDP when usable, else AF_PACKET).
+pub const DEFAULT_CAPTURE_MODE: CaptureMode = CaptureMode::Auto;
+/// Default AF_PACKET thread count.
+pub const DEFAULT_CAPTURE_THREADS: u32 = 2;
+/// Capture in promiscuous mode by default (a TAP/SPAN port needs it).
+pub const DEFAULT_CAPTURE_PROMISC: bool = true;
+/// Default EVE line length cap: 1 MiB. Longer lines are discarded and counted.
+pub const DEFAULT_EVE_MAX_LINE_BYTES: u64 = 1024 * 1024;
+/// Default bounded queue between the EVE consumer and the ClickHouse writer.
+pub const DEFAULT_INGEST_QUEUE_CAPACITY: u64 = 8192;
 /// Default data directory (SQLite, spool, GeoIP, ...).
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/sentinel";
 /// Default log directory.
@@ -65,6 +79,10 @@ pub struct Config {
     pub server: ServerConfig,
     /// Capture identity and home networks.
     pub sensor: SensorConfig,
+    /// How Suricata captures packets.
+    pub capture: CaptureConfig,
+    /// EVE consumption and ingest queue settings.
+    pub ingest: IngestConfig,
     /// Database settings.
     pub storage: StorageConfig,
     /// Filesystem locations owned by Sentinel.
@@ -119,6 +137,87 @@ impl Default for SensorConfig {
     }
 }
 
+/// Packet capture engine. `auto` prefers AF_XDP and falls back to AF_PACKET.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMode {
+    /// Try AF_XDP first, use AF_PACKET when the host or interface lacks it.
+    #[default]
+    Auto,
+    /// Force AF_XDP; the capture process fails when it is unusable.
+    AfXdp,
+    /// Force AF_PACKET (available on every Linux host).
+    AfPacket,
+}
+
+impl CaptureMode {
+    /// Stable name used in logs, the API and `suricata-dev.sh`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureMode::Auto => "auto",
+            CaptureMode::AfXdp => "af-xdp",
+            CaptureMode::AfPacket => "af-packet",
+        }
+    }
+}
+
+impl std::fmt::Display for CaptureMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// How Suricata captures packets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CaptureConfig {
+    /// Interface Suricata listens on. `None` uses `sensor.interface`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// Engine selection; see [`CaptureMode`].
+    pub mode: CaptureMode,
+    /// AF_PACKET threads (one queue/thread per value).
+    pub threads: u32,
+    /// Put the interface into promiscuous mode.
+    pub promisc: bool,
+    /// Suricata `pcap-log` ring directory for alert-triggered captures.
+    pub ring_dir: PathBuf,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            interface: None,
+            mode: DEFAULT_CAPTURE_MODE,
+            threads: DEFAULT_CAPTURE_THREADS,
+            promisc: DEFAULT_CAPTURE_PROMISC,
+            ring_dir: PathBuf::from(DEFAULT_RING_DIR),
+        }
+    }
+}
+
+/// EVE consumption settings for the resident pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct IngestConfig {
+    /// Longest EVE line accepted, in bytes. Longer lines are dropped and
+    /// counted instead of being buffered (protects against a malformed record
+    /// exhausting memory).
+    pub eve_max_line_bytes: u64,
+    /// Bounded queue between the EVE consumer and the ClickHouse writer.
+    pub queue_capacity: u64,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            eve_max_line_bytes: DEFAULT_EVE_MAX_LINE_BYTES,
+            queue_capacity: DEFAULT_INGEST_QUEUE_CAPACITY,
+        }
+    }
+}
+
 /// Database settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -162,6 +261,9 @@ pub struct ClickHouseConfig {
     pub flush_interval_ms: u64,
     /// Flush the write queue once it holds this many rows.
     pub flush_max_rows: u64,
+    /// Directory for batches ClickHouse could not accept. Files are replayed
+    /// automatically once the server answers again.
+    pub spool_dir: PathBuf,
 }
 
 impl Default for ClickHouseConfig {
@@ -173,6 +275,7 @@ impl Default for ClickHouseConfig {
             password: String::new(),
             flush_interval_ms: DEFAULT_CLICKHOUSE_FLUSH_INTERVAL_MS,
             flush_max_rows: DEFAULT_CLICKHOUSE_FLUSH_MAX_ROWS,
+            spool_dir: PathBuf::from(DEFAULT_SPOOL_DIR),
         }
     }
 }
@@ -197,6 +300,7 @@ impl std::fmt::Debug for ClickHouseConfig {
             .field("password", &"***")
             .field("flush_interval_ms", &self.flush_interval_ms)
             .field("flush_max_rows", &self.flush_max_rows)
+            .field("spool_dir", &self.spool_dir)
             .finish()
     }
 }
@@ -301,6 +405,8 @@ pub struct DoctorChecks {
     pub kernel_version: bool,
     /// The capture interface exists and is up.
     pub interfaces: bool,
+    /// Capture engine (AF_XDP availability) and interface readiness.
+    pub capture: bool,
     /// Suricata binary exists and passes `--build-info`.
     pub suricata: bool,
     /// ClickHouse answers a ping.
@@ -318,6 +424,7 @@ impl Default for DoctorChecks {
         Self {
             kernel_version: true,
             interfaces: true,
+            capture: true,
             suricata: true,
             clickhouse: true,
             disk_space: true,
@@ -411,6 +518,26 @@ impl Config {
         if self.sensor.interface.trim().is_empty() {
             problems.push("sensor.interface: must not be empty".to_owned());
         }
+        if self
+            .capture
+            .interface
+            .as_deref()
+            .is_some_and(|iface| iface.trim().is_empty())
+        {
+            problems.push("capture.interface: must not be empty when set".to_owned());
+        }
+        if self.capture.threads == 0 {
+            problems.push("capture.threads: must be greater than 0".to_owned());
+        }
+        if self.capture.ring_dir.as_os_str().is_empty() {
+            problems.push("capture.ring_dir: must not be empty".to_owned());
+        }
+        if self.ingest.eve_max_line_bytes == 0 {
+            problems.push("ingest.eve_max_line_bytes: must be greater than 0".to_owned());
+        }
+        if self.ingest.queue_capacity == 0 {
+            problems.push("ingest.queue_capacity: must be greater than 0".to_owned());
+        }
         for (index, cidr) in self.sensor.home_net.iter().enumerate() {
             if !is_cidr(cidr) {
                 problems.push(format!(
@@ -458,6 +585,9 @@ impl Config {
         if self.storage.clickhouse.flush_max_rows == 0 {
             problems.push("storage.clickhouse.flush_max_rows: must be greater than 0".to_owned());
         }
+        if self.storage.clickhouse.spool_dir.as_os_str().is_empty() {
+            problems.push("storage.clickhouse.spool_dir: must not be empty".to_owned());
+        }
 
         for (name, path) in [
             ("paths.data_dir", &self.paths.data_dir),
@@ -486,6 +616,16 @@ impl Config {
         } else {
             Err(ConfigError::Validation(problems.join("; ")))
         }
+    }
+
+    /// Interface Suricata should capture on: `capture.interface` when set,
+    /// otherwise `sensor.interface`.
+    #[must_use]
+    pub fn capture_interface(&self) -> &str {
+        self.capture
+            .interface
+            .as_deref()
+            .unwrap_or(&self.sensor.interface)
     }
 
     fn from_toml_with_origin(s: &str, origin: &str) -> Result<Self, ConfigError> {
@@ -548,6 +688,50 @@ mod tests {
         assert_eq!(config.sensor.id, "edge-1");
         assert_eq!(config.sensor.interface, DEFAULT_INTERFACE);
         assert_eq!(config.storage, StorageConfig::default());
+        assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.ingest, IngestConfig::default());
+    }
+
+    #[test]
+    fn capture_mode_parses_every_spelling() {
+        for (text, expected) in [
+            ("auto", CaptureMode::Auto),
+            ("af-xdp", CaptureMode::AfXdp),
+            ("af-packet", CaptureMode::AfPacket),
+        ] {
+            let config = Config::from_toml_str(&format!("[capture]\nmode = \"{text}\"\n")).unwrap();
+            assert_eq!(config.capture.mode, expected);
+            assert_eq!(expected.as_str(), text);
+        }
+        assert!(Config::from_toml_str("[capture]\nmode = \"xdp\"\n").is_err());
+    }
+
+    #[test]
+    fn capture_interface_falls_back_to_the_sensor_interface() {
+        let mut config = Config::default();
+        assert_eq!(config.capture_interface(), DEFAULT_INTERFACE);
+        config.sensor.interface = "eth0".to_owned();
+        assert_eq!(config.capture_interface(), "eth0");
+        config.capture.interface = Some("ens3".to_owned());
+        assert_eq!(config.capture_interface(), "ens3");
+    }
+
+    #[test]
+    fn new_capture_and_ingest_values_are_validated() {
+        let err = Config::from_toml_str("[capture]\nthreads = 0\n").unwrap_err();
+        assert!(err.to_string().contains("capture.threads"), "{err}");
+
+        let err = Config::from_toml_str("[ingest]\nqueue_capacity = 0\n").unwrap_err();
+        assert!(err.to_string().contains("ingest.queue_capacity"), "{err}");
+
+        let err = Config::from_toml_str("[ingest]\neve_max_line_bytes = 0\n").unwrap_err();
+        assert!(
+            err.to_string().contains("ingest.eve_max_line_bytes"),
+            "{err}"
+        );
+
+        let err = Config::from_toml_str("[storage.clickhouse]\nspool_dir = \"\"\n").unwrap_err();
+        assert!(err.to_string().contains("spool_dir"), "{err}");
     }
 
     #[test]

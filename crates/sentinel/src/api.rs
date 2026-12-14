@@ -76,12 +76,69 @@ pub struct HealthResponse {
 pub struct SensorResponse {
     /// Configured `sensor.id`.
     pub id: String,
-    /// Configured `sensor.interface`.
+    /// Configured `sensor.interface` (or `capture.interface` when set).
     pub interface: String,
     /// Binary version.
     pub version: String,
     /// ClickHouse database the sensor writes to.
     pub clickhouse_database: String,
+    /// Capture engine and the latest Suricata counters.
+    pub capture: CaptureStatus,
+    /// Resident pipeline counters.
+    pub ingest: IngestStatus,
+}
+
+/// Capture engine state and the last Suricata `stats` record.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CaptureStatus {
+    /// Interface Suricata captures on.
+    pub interface: String,
+    /// Configured engine: `auto`, `af-xdp` or `af-packet`.
+    pub mode: String,
+    /// Whether the EVE socket is connected.
+    pub eve_connected: bool,
+    /// Suricata uptime in seconds from the last `stats` record; `0` before the
+    /// first one.
+    pub uptime_seconds: u64,
+    /// Time of the last `stats` record, RFC 3339; `null` before the first one.
+    pub stats_at: Option<String>,
+    /// Packets captured by the kernel.
+    pub kernel_packets: u64,
+    /// Packets dropped because the capture ring was full.
+    pub kernel_drops: u64,
+    /// Packets dropped by the interface.
+    pub kernel_ifdrops: u64,
+    /// Decode errors.
+    pub decode_errors: u64,
+}
+
+/// Counters of the resident EVE → ClickHouse pipeline.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct IngestStatus {
+    /// Last ClickHouse write succeeded.
+    pub clickhouse_healthy: bool,
+    /// EVE events read since startup.
+    pub events_total: u64,
+    /// Alert events queued since startup.
+    pub alerts_total: u64,
+    /// Flow events queued since startup.
+    pub flows_total: u64,
+    /// `stats` records queued since startup.
+    pub stats_total: u64,
+    /// Lines that failed to parse.
+    pub parse_errors: u64,
+    /// Lines dropped by `ingest.eve_max_line_bytes`.
+    pub truncated_lines: u64,
+    /// Non-alert events dropped because the queue was full.
+    pub dropped_under_pressure: u64,
+    /// Batches written to `storage.clickhouse.spool_dir`.
+    pub spooled_batches: u64,
+    /// Spool batches replayed after ClickHouse recovered.
+    pub replayed_batches: u64,
+    /// Current queue depth.
+    pub queue_depth: u64,
+    /// Configured queue capacity.
+    pub queue_capacity: u64,
 }
 
 /// One alert row.
@@ -217,11 +274,42 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     )
 )]
 pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
+    let snapshot = state.telemetry.snapshot().await;
+    let capture = snapshot.capture;
     Json(SensorResponse {
         id: state.config.sensor.id.clone(),
-        interface: state.config.sensor.interface.clone(),
+        interface: state.config.capture_interface().to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         clickhouse_database: state.store.database().to_owned(),
+        capture: CaptureStatus {
+            interface: state.config.capture_interface().to_owned(),
+            mode: state.config.capture.mode.as_str().to_owned(),
+            eve_connected: snapshot.eve_connected,
+            uptime_seconds: capture.map_or(0, |counters| counters.uptime_seconds),
+            stats_at: capture.map(|counters| {
+                counters
+                    .observed_at
+                    .to_rfc3339_opts(SecondsFormat::Secs, true)
+            }),
+            kernel_packets: capture.map_or(0, |counters| counters.kernel_packets),
+            kernel_drops: capture.map_or(0, |counters| counters.kernel_drops),
+            kernel_ifdrops: capture.map_or(0, |counters| counters.kernel_ifdrops),
+            decode_errors: capture.map_or(0, |counters| counters.decode_errors),
+        },
+        ingest: IngestStatus {
+            clickhouse_healthy: snapshot.clickhouse_healthy,
+            events_total: snapshot.events_total,
+            alerts_total: snapshot.alerts_total,
+            flows_total: snapshot.flows_total,
+            stats_total: snapshot.stats_total,
+            parse_errors: snapshot.parse_errors,
+            truncated_lines: snapshot.truncated_lines,
+            dropped_under_pressure: snapshot.dropped_under_pressure,
+            spooled_batches: snapshot.spooled_batches,
+            replayed_batches: snapshot.replayed_batches,
+            queue_depth: snapshot.queue_depth,
+            queue_capacity: snapshot.queue_capacity,
+        },
     })
 }
 
@@ -289,6 +377,8 @@ pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
     components(schemas(
         HealthResponse,
         SensorResponse,
+        CaptureStatus,
+        IngestStatus,
         AlertItem,
         AlertListResponse,
         ErrorDetail,

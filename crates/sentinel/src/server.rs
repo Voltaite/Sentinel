@@ -26,11 +26,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::api;
 use crate::config::{ClickHouseConfig, Config};
+use crate::consumer;
 use crate::store::ClickHouseStore;
+use crate::store::clickhouse_writer::Writer;
+use crate::telemetry::Telemetry;
 
 /// The WebUI staged by `build.rs` in `$OUT_DIR/web`.
 #[derive(RustEmbed)]
@@ -49,6 +53,8 @@ pub struct AppState {
     pub started: Instant,
     /// Where static files come from.
     pub web: WebSource,
+    /// Counters and the latest Suricata stats record.
+    pub telemetry: Arc<Telemetry>,
 }
 
 /// Static file origin, decided once at startup.
@@ -126,21 +132,84 @@ pub async fn serve(config: Config) -> Result<()> {
         }
     }
 
-    let state = AppState {
-        config: Arc::new(config),
-        store,
-        started: Instant::now(),
-        web,
-    };
-    let bind = state.config.server.bind.clone();
+    let bind = config.server.bind.clone();
     let listener = TcpListener::bind(&bind)
         .await
         .with_context(|| format!("failed to bind {bind}"))?;
 
+    let config = Arc::new(config);
+    let telemetry = Arc::new(Telemetry::new(config.ingest.queue_capacity));
+    let queue_capacity = usize::try_from(config.ingest.queue_capacity)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let (sender, receiver) = mpsc::channel(queue_capacity);
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let consumer = tokio::spawn(consumer::run(
+        Arc::clone(&config),
+        sender,
+        Arc::clone(&telemetry),
+        stop_rx.clone(),
+    ));
+    let writer = tokio::spawn(
+        Writer::new(&config, Arc::clone(&store), Arc::clone(&telemetry)).run(receiver),
+    );
+
+    let state = AppState {
+        config: Arc::clone(&config),
+        store,
+        started: Instant::now(),
+        web,
+        telemetry,
+    };
+
     info!(target: "sentinel::server", "listening on http://{bind}");
-    axum::serve(listener, router(state))
+    let served = axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .context("HTTP server stopped with an error")
+        .context("HTTP server stopped with an error");
+
+    // Stop reading EVE first: the consumer drops its sender, the writer then
+    // drains the queue. A final failed flush lands in the spool directory.
+    let _ = stop_tx.send(true);
+    if let Err(err) = consumer.await {
+        warn!(target: "sentinel::server", "EVE consumer task ended abnormally: {err}");
+    }
+    if let Err(err) = writer.await {
+        warn!(target: "sentinel::server", "ClickHouse writer task ended abnormally: {err}");
+    }
+    info!(target: "sentinel::server", "ingest tasks stopped");
+
+    served
+}
+
+/// Resolve when the process receives SIGINT or SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                warn!(target: "sentinel::server", "cannot listen for SIGTERM: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => info!(target: "sentinel::server", "received SIGINT, shutting down"),
+        () = terminate => info!(target: "sentinel::server", "received SIGTERM, shutting down"),
+    }
 }
 
 /// Pick disk or embedded assets. A configured directory that does not exist

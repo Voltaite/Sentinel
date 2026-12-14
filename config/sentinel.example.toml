@@ -20,10 +20,29 @@ bind = "127.0.0.1:8080"
 [sensor]
 # Written to every ClickHouse row as sensor_id.
 id = "sensor-local"
-# Capture interface.
+# Capture interface (used unless capture.interface overrides it).
 interface = "lo"
 # CIDRs treated as the home network (RFC 1918 by default).
 home_net = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[capture]
+# Interface Suricata captures on. Omit to use sensor.interface.
+# interface = "lo"
+# Engine: "auto" tries AF_XDP first and falls back to AF_PACKET; "af-xdp"
+# and "af-packet" force one engine.
+mode = "auto"
+# AF_PACKET threads (one kernel queue and thread per value).
+threads = 2
+# Put the interface into promiscuous mode.
+promisc = true
+# Suricata pcap-log ring directory (conditional: alerts).
+ring_dir = "/var/lib/sentinel/pcap/ring"
+
+[ingest]
+# Longest EVE line accepted, in bytes. Longer lines are dropped and counted.
+eve_max_line_bytes = 1048576
+# Bounded queue between the EVE consumer and the ClickHouse writer.
+queue_capacity = 8192
 
 [storage.sqlite]
 path = "/var/lib/sentinel/sentinel.db"
@@ -36,6 +55,8 @@ password = ""
 # Flush the write queue every second or every 10k rows, whichever comes first.
 flush_interval_ms = 1000
 flush_max_rows = 10000
+# Batches ClickHouse could not accept are written here and replayed later.
+spool_dir = "/var/lib/sentinel/spool"
 
 [paths]
 data_dir = "/var/lib/sentinel"
@@ -59,6 +80,7 @@ required_kernel_major = 5
 [doctor.checks]
 kernel_version = true
 interfaces = true
+capture = true
 suricata = true
 clickhouse = true
 disk_space = true

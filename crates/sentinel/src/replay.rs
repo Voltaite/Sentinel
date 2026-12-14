@@ -41,7 +41,7 @@ use sentinel_eve::{Event, EventType, EventTypeMap};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::ingest::{self, AlertRow, DnsRow, FlowRow, HttpRow, TableRow, TlsRow};
+use crate::ingest::{self, AlertRow, DnsRow, FlowRow, HttpRow, StatsRow, TableRow, TlsRow};
 use crate::store::{ClickHouseStore, SqliteStore};
 
 /// Suricata configuration for pcap replay, embedded so the replay does not
@@ -386,6 +386,7 @@ struct Sink {
     dns: Vec<DnsRow>,
     http: Vec<HttpRow>,
     tls: Vec<TlsRow>,
+    stats: Vec<StatsRow>,
 }
 
 impl Sink {
@@ -399,6 +400,7 @@ impl Sink {
             dns: Vec::new(),
             http: Vec::new(),
             tls: Vec::new(),
+            stats: Vec::new(),
         }
     }
 
@@ -434,6 +436,12 @@ impl Sink {
                     flush_rows(self.client.as_ref(), "tls", &mut self.tls).await?;
                 }
             }
+            TableRow::Stats(row) => {
+                self.stats.push(*row);
+                if self.stats.len() >= self.max_rows {
+                    flush_rows(self.client.as_ref(), "sensor_stats", &mut self.stats).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -444,6 +452,7 @@ impl Sink {
         flush_rows(self.client.as_ref(), "dns", &mut self.dns).await?;
         flush_rows(self.client.as_ref(), "http", &mut self.http).await?;
         flush_rows(self.client.as_ref(), "tls", &mut self.tls).await?;
+        flush_rows(self.client.as_ref(), "sensor_stats", &mut self.stats).await?;
         Ok(())
     }
 }
@@ -520,7 +529,7 @@ async fn open_sink(config: &Config, dry_run: bool) -> Result<Sink> {
 /// last and wins if two rows ever cover the same key. Today
 /// `event_type_map (match_type, match_value)` is unique, so in practice each
 /// key has exactly one row.
-async fn load_event_type_map(config: &Config) -> Result<EventTypeMap> {
+pub(crate) async fn load_event_type_map(config: &Config) -> Result<EventTypeMap> {
     let mut map = EventTypeMap::builtin();
     let path = &config.storage.sqlite.path;
     if !path.exists() {

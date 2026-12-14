@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{CaptureMode, Config};
 use crate::store::ClickHouseStore;
 
 /// Tables expected after `ClickHouseStore::migrate`.
@@ -218,6 +218,9 @@ pub async fn collect(config: &Config) -> Report {
     if switches.interfaces {
         checks.push(check_interfaces(config));
     }
+    if switches.capture {
+        checks.push(check_capture(config));
+    }
     if switches.suricata {
         checks.push(check_suricata(config));
     }
@@ -306,12 +309,12 @@ fn check_kernel(config: &Config) -> Check {
 }
 
 fn check_interfaces(config: &Config) -> Check {
-    let interface = config.sensor.interface.trim();
+    let interface = config.capture_interface().trim();
     if interface.is_empty() || interface.contains('/') || interface == "." || interface == ".." {
         return Check {
             name: "interfaces",
             status: Status::Fail,
-            detail: format!("sensor.interface {interface:?} is not a usable interface name"),
+            detail: format!("capture interface {interface:?} is not a usable interface name"),
         };
     }
 
@@ -332,7 +335,7 @@ fn check_interfaces(config: &Config) -> Check {
                         name: "interfaces",
                         status: Status::Warn,
                         detail: format!(
-                            "{interface} exists, {state}, promiscuous mode off (P1 does not capture yet)"
+                            "{interface} exists, {state}, promiscuous mode off (capture will only see unicast to the host; `ip link set {interface} promisc on`)"
                         ),
                     }
                 }
@@ -352,6 +355,154 @@ fn check_interfaces(config: &Config) -> Check {
             ),
         },
     }
+}
+
+/// Capture readiness: engine choice versus Suricata's build, promiscuous mode
+/// and the two sysctls that size the capture ring.
+fn check_capture(config: &Config) -> Check {
+    let interface = config.capture_interface();
+    let mode = config.capture.mode;
+    let mut parts: Vec<String> = Vec::new();
+    let mut status = Status::Pass;
+
+    let build_info = suricata_build_info(config);
+    let xdp_supported = build_info.as_deref().map(has_af_xdp).unwrap_or(false);
+
+    match mode {
+        CaptureMode::AfPacket => parts.push("engine af-packet (always available)".to_owned()),
+        CaptureMode::AfXdp if xdp_supported => {
+            parts.push("engine af-xdp (compiled into Suricata)".to_owned());
+        }
+        CaptureMode::AfXdp => {
+            status = Status::Fail;
+            parts.push(
+                "engine af-xdp requested but this Suricata build has no AF_XDP support".to_owned(),
+            );
+        }
+        CaptureMode::Auto if xdp_supported => parts
+            .push("engine auto: AF_XDP is compiled in, AF_PACKET remains the fallback".to_owned()),
+        CaptureMode::Auto => parts.push(
+            "engine auto: no AF_XDP in this Suricata build, capture falls back to AF_PACKET"
+                .to_owned(),
+        ),
+    }
+
+    // Without a PCI/USB device node the interface has no driver to attach an
+    // XDP program to (loopback, veth, bridges). This is the case
+    // `suricata-dev.sh` observes as "using: 0 thread(s)".
+    if !matches!(mode, CaptureMode::AfPacket) && xdp_supported {
+        let has_driver = Path::new("/sys/class/net")
+            .join(interface)
+            .join("device")
+            .exists();
+        if has_driver {
+            parts.push(format!("{interface} has a driver-backed netdev for XDP"));
+        } else if matches!(mode, CaptureMode::AfXdp) {
+            status = Status::Fail;
+            parts.push(format!(
+                "{interface} has no driver-backed netdev; AF_XDP cannot attach, use af-packet"
+            ));
+        } else {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "{interface} has no driver-backed netdev; auto falls back to AF_PACKET"
+            ));
+        }
+    }
+
+    let flags_path = format!("/sys/class/net/{interface}/flags");
+    match fs::read_to_string(&flags_path)
+        .ok()
+        .and_then(|text| parse_flags(text.trim()))
+    {
+        Some(flags) if flags & IFF_PROMISC != 0 => {
+            parts.push(format!("{interface} is promiscuous"));
+        }
+        Some(_) => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "{interface} is not promiscuous (run `ip link set {interface} promisc on`)"
+            ));
+        }
+        None => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!("cannot read {flags_path}"));
+        }
+    }
+
+    match read_u64("/proc/sys/net/core/rmem_max") {
+        Ok(value) if value >= MIN_RMEM_MAX => parts.push(format!("net.core.rmem_max={value}")),
+        Ok(value) => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "net.core.rmem_max={value} is below {MIN_RMEM_MAX}; the capture ring may drop packets"
+            ));
+        }
+        Err(err) => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!("net.core.rmem_max unreadable: {err}"));
+        }
+    }
+
+    match read_u64("/proc/sys/net/core/netdev_max_backlog") {
+        Ok(value) if value >= MIN_NETDEV_MAX_BACKLOG => {
+            parts.push(format!("net.core.netdev_max_backlog={value}"));
+        }
+        Ok(value) => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "net.core.netdev_max_backlog={value} is below {MIN_NETDEV_MAX_BACKLOG}"
+            ));
+        }
+        Err(err) => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!("net.core.netdev_max_backlog unreadable: {err}"));
+        }
+    }
+
+    Check {
+        name: "capture",
+        status,
+        detail: parts.join("; "),
+    }
+}
+
+/// `suricata --build-info` output, or `None` when the binary cannot run.
+fn suricata_build_info(config: &Config) -> Option<String> {
+    let binary = &config.suricata.binary;
+    if !binary.is_file() {
+        return None;
+    }
+    let output = Command::new(binary).arg("--build-info").output().ok()?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Some(text)
+}
+
+/// Whether `suricata --build-info` mentions AF_XDP as available.
+fn has_af_xdp(build_info: &str) -> bool {
+    build_info.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("af_xdp support") {
+            !lower.contains("no") && !lower.contains("false")
+        } else {
+            lower.contains("af_xdp")
+        }
+    })
 }
 
 fn check_suricata(config: &Config) -> Check {
@@ -576,10 +727,9 @@ fn check_permissions(config: &Config) -> Check {
         Some(0) => {}
         Some(_) => match effective_caps() {
             Some(caps) if caps & CAP_NET_RAW_MASK != 0 => {}
-            Some(_) => warnings.push(
-                "no CAP_NET_RAW (live capture needs root or cap_net_raw; P1 does not capture yet)"
-                    .to_owned(),
-            ),
+            Some(_) => {
+                warnings.push("no CAP_NET_RAW (live capture needs root or cap_net_raw)".to_owned())
+            }
             None => warnings.push("cannot read CapEff from /proc/self/status".to_owned()),
         },
         None => warnings.push("cannot read Uid from /proc/self/status".to_owned()),
@@ -890,6 +1040,14 @@ mod tests {
     }
 
     #[test]
+    fn af_xdp_support_is_detected_from_build_info() {
+        assert!(has_af_xdp("AF_XDP support: yes"));
+        assert!(has_af_xdp("Features: PCAP_SET_BUFF AF_PACKET AF_XDP"));
+        assert!(!has_af_xdp("AF_XDP support: no"));
+        assert!(!has_af_xdp("This is Suricata version 8.0.8 RELEASE"));
+    }
+
+    #[test]
     fn df_output_is_parsed() {
         let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
                     /dev/sda1 1000000 400000 600000 40% /\n";
@@ -994,6 +1152,7 @@ mod tests {
                 checks: DoctorChecks {
                     kernel_version: false,
                     interfaces: false,
+                    capture: false,
                     suricata: false,
                     clickhouse: false,
                     disk_space: false,

@@ -355,6 +355,71 @@
           }
         }
       },
+      "CaptureStatus": {
+        "type": "object",
+        "description": "Capture engine state and the last Suricata `stats` record.",
+        "required": [
+          "interface",
+          "mode",
+          "eve_connected",
+          "uptime_seconds",
+          "kernel_packets",
+          "kernel_drops",
+          "kernel_ifdrops",
+          "decode_errors"
+        ],
+        "properties": {
+          "decode_errors": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Decode errors.",
+            "minimum": 0
+          },
+          "eve_connected": {
+            "type": "boolean",
+            "description": "Whether the EVE socket is connected."
+          },
+          "interface": {
+            "type": "string",
+            "description": "Interface Suricata captures on."
+          },
+          "kernel_drops": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets dropped because the capture ring was full.",
+            "minimum": 0
+          },
+          "kernel_ifdrops": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets dropped by the interface.",
+            "minimum": 0
+          },
+          "kernel_packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets captured by the kernel.",
+            "minimum": 0
+          },
+          "mode": {
+            "type": "string",
+            "description": "Configured engine: `auto`, `af-xdp` or `af-packet`."
+          },
+          "stats_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Time of the last `stats` record, RFC 3339; `null` before the first one."
+          },
+          "uptime_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Suricata uptime in seconds from the last `stats` record; `0` before the\nfirst one.",
+            "minimum": 0
+          }
+        }
+      },
       "ErrorDetail": {
         "type": "object",
         "description": "Machine readable error code plus a human readable message.",
@@ -428,6 +493,96 @@
           }
         }
       },
+      "IngestStatus": {
+        "type": "object",
+        "description": "Counters of the resident EVE → ClickHouse pipeline.",
+        "required": [
+          "clickhouse_healthy",
+          "events_total",
+          "alerts_total",
+          "flows_total",
+          "stats_total",
+          "parse_errors",
+          "truncated_lines",
+          "dropped_under_pressure",
+          "spooled_batches",
+          "replayed_batches",
+          "queue_depth",
+          "queue_capacity"
+        ],
+        "properties": {
+          "alerts_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert events queued since startup.",
+            "minimum": 0
+          },
+          "clickhouse_healthy": {
+            "type": "boolean",
+            "description": "Last ClickHouse write succeeded."
+          },
+          "dropped_under_pressure": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Non-alert events dropped because the queue was full.",
+            "minimum": 0
+          },
+          "events_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "EVE events read since startup.",
+            "minimum": 0
+          },
+          "flows_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flow events queued since startup.",
+            "minimum": 0
+          },
+          "parse_errors": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lines that failed to parse.",
+            "minimum": 0
+          },
+          "queue_capacity": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured queue capacity.",
+            "minimum": 0
+          },
+          "queue_depth": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current queue depth.",
+            "minimum": 0
+          },
+          "replayed_batches": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spool batches replayed after ClickHouse recovered.",
+            "minimum": 0
+          },
+          "spooled_batches": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Batches written to `storage.clickhouse.spool_dir`.",
+            "minimum": 0
+          },
+          "stats_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`stats` records queued since startup.",
+            "minimum": 0
+          },
+          "truncated_lines": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lines dropped by `ingest.eve_max_line_bytes`.",
+            "minimum": 0
+          }
+        }
+      },
       "SensorResponse": {
         "type": "object",
         "description": "`GET /api/v1/sensor` response.",
@@ -435,9 +590,15 @@
           "id",
           "interface",
           "version",
-          "clickhouse_database"
+          "clickhouse_database",
+          "capture",
+          "ingest"
         ],
         "properties": {
+          "capture": {
+            "$ref": "#/components/schemas/CaptureStatus",
+            "description": "Capture engine and the latest Suricata counters."
+          },
           "clickhouse_database": {
             "type": "string",
             "description": "ClickHouse database the sensor writes to."
@@ -446,9 +607,13 @@
             "type": "string",
             "description": "Configured `sensor.id`."
           },
+          "ingest": {
+            "$ref": "#/components/schemas/IngestStatus",
+            "description": "Resident pipeline counters."
+          },
           "interface": {
             "type": "string",
-            "description": "Configured `sensor.interface`."
+            "description": "Configured `sensor.interface` (or `capture.interface` when set)."
           },
           "version": {
             "type": "string",

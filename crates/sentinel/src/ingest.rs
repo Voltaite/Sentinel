@@ -21,8 +21,42 @@
 use std::net::IpAddr;
 
 use chrono::{DateTime, Duration, Utc};
-use sentinel_eve::{AlertEvent, DnsEvent, Event, EventType, FlowEvent, Http, HttpEvent, TlsEvent};
+use sentinel_eve::{
+    AlertEvent, DnsEvent, Event, EventType, FlowEvent, Http, HttpEvent, StatsEvent, TlsEvent,
+};
 use serde::Serialize;
+
+/// Values the enrichment stage (assets, GeoIP, rule source, PCAP reference)
+/// will fill in. P2's first slice has no enrichment yet, so every live row uses
+/// [`Enrichment::default`] and the columns stay empty; the interface exists so
+/// the next slice can pass real values without touching the row builders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Enrichment {
+    /// Rule source name.
+    pub rule_source: String,
+    /// Rule direction (`external_to_internal`, ...).
+    pub rule_direction: String,
+    /// Source asset name.
+    pub src_asset: String,
+    /// Destination asset name.
+    pub dst_asset: String,
+    /// Asset group.
+    pub asset_group: String,
+    /// Source country (ISO 3166 alpha-2).
+    pub src_country: String,
+    /// Source ASN; `0` when unknown.
+    pub src_asn: u32,
+    /// Source organisation.
+    pub src_org: String,
+    /// Destination country.
+    pub dst_country: String,
+    /// Destination ASN; `0` when unknown.
+    pub dst_asn: u32,
+    /// Destination organisation.
+    pub dst_org: String,
+    /// PCAP reference into the ring directory; empty until extraction lands.
+    pub pcap_ref: String,
+}
 
 /// One mapped row, tagged with its destination table.
 #[derive(Debug, Clone)]
@@ -37,6 +71,8 @@ pub enum TableRow {
     Http(Box<HttpRow>),
     /// Row for `tls`.
     Tls(Box<TlsRow>),
+    /// Row for `sensor_stats`.
+    Stats(Box<StatsRow>),
 }
 
 impl TableRow {
@@ -49,6 +85,21 @@ impl TableRow {
             TableRow::Dns(_) => "dns",
             TableRow::Http(_) => "http",
             TableRow::Tls(_) => "tls",
+            TableRow::Stats(_) => "sensor_stats",
+        }
+    }
+
+    /// The original EVE JSON line this row was mapped from. The spool keeps
+    /// this line so a batch can be re-parsed and re-mapped after a restart.
+    #[must_use]
+    pub fn raw(&self) -> &str {
+        match self {
+            TableRow::Alert(row) => &row.raw,
+            TableRow::Flow(row) => &row.raw,
+            TableRow::Dns(row) => &row.raw,
+            TableRow::Http(row) => &row.raw,
+            TableRow::Tls(row) => &row.raw,
+            TableRow::Stats(row) => &row.raw,
         }
     }
 }
@@ -66,16 +117,87 @@ pub fn map_event(
     event_type: EventType,
     shift: Duration,
 ) -> Option<TableRow> {
+    map_event_with(event, sensor_id, event_type, shift, None)
+}
+
+/// [`map_event`] plus optional enrichment values.
+///
+/// `Enrichment` stays `None` in the live pipeline until the enrichment slice
+/// lands; the signature keeps callers from changing when it does.
+#[must_use]
+pub fn map_event_with(
+    event: &Event,
+    sensor_id: &str,
+    event_type: EventType,
+    shift: Duration,
+    enrichment: Option<&Enrichment>,
+) -> Option<TableRow> {
     match event {
         Event::Alert(alert) => Some(TableRow::Alert(Box::new(alert_row(
-            alert, sensor_id, event_type, shift,
+            alert, sensor_id, event_type, shift, enrichment,
         )))),
-        Event::Flow(flow) => Some(TableRow::Flow(Box::new(flow_row(flow, sensor_id, shift)))),
-        Event::Dns(dns) => Some(TableRow::Dns(Box::new(dns_row(dns, sensor_id, shift)))),
-        Event::Http(http) => Some(TableRow::Http(Box::new(http_row(http, sensor_id, shift)))),
-        Event::Tls(tls) => Some(TableRow::Tls(Box::new(tls_row(tls, sensor_id, shift)))),
+        Event::Flow(flow) => Some(TableRow::Flow(Box::new(flow_row(
+            flow, sensor_id, shift, enrichment,
+        )))),
+        Event::Dns(dns) => Some(TableRow::Dns(Box::new(dns_row(
+            dns, sensor_id, shift, enrichment,
+        )))),
+        Event::Http(http) => Some(TableRow::Http(Box::new(http_row(
+            http, sensor_id, shift, enrichment,
+        )))),
+        Event::Tls(tls) => Some(TableRow::Tls(Box::new(tls_row(
+            tls, sensor_id, shift, enrichment,
+        )))),
+        // `sensor_stats` is written by the live pipeline only; replay keeps
+        // counting stats without storing them (P1 behaviour, and the table has
+        // a 7-day TTL that a replay should not fight).
         Event::Anomaly(_) | Event::Stats(_) | Event::Unknown(_) => None,
     }
+}
+
+/// Map a Suricata `stats` event to a `sensor_stats` row.
+///
+/// The counters live in Suricata's version-dependent `stats` tree, so the raw
+/// EVE line is parsed into JSON and each value is read defensively: a missing
+/// branch becomes `0` rather than failing the whole row.
+#[must_use]
+pub fn map_stats(event: &StatsEvent, sensor_id: &str, shift: Duration) -> StatsRow {
+    let stats = event
+        .stats
+        .as_ref()
+        .and_then(|value| value.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let section = |name: &str| {
+        stats
+            .get(name)
+            .and_then(|value| value.as_object())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let capture = section("capture");
+    let decoder = section("decoder");
+
+    StatsRow {
+        ts: event.common.timestamp + shift,
+        sensor_id: sensor_id.to_owned(),
+        capture_kernel_packets: number(&capture, "kernel_packets").unwrap_or(0),
+        capture_kernel_drops: number(&capture, "kernel_drops").unwrap_or(0),
+        capture_kernel_ifdrops: number(&capture, "kernel_ifdrops")
+            .or_else(|| number(&capture, "ifdrops"))
+            .unwrap_or(0),
+        decode_errors: number(&decoder, "invalid").unwrap_or(0),
+        stream_errors: number(&capture, "errors").unwrap_or(0),
+        eve_events: 0,
+        eve_lag_ms: 0,
+        insert_queue_depth: 0,
+        clickhouse_parts: 0,
+        raw: event.common.raw().to_owned(),
+    }
+}
+
+fn number(section: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<u64> {
+    section.get(key).and_then(serde_json::Value::as_u64)
 }
 
 /// A row of `alerts`.
@@ -356,6 +478,40 @@ pub struct TlsRow {
     pub raw: String,
 }
 
+/// A row of `sensor_stats`.
+///
+/// The counter columns mirror the Suricata `stats` tree; fields this pipeline
+/// cannot observe (parts in ClickHouse, queue depth at capture time) stay `0`.
+#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+pub struct StatsRow {
+    /// Event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub ts: DateTime<Utc>,
+    /// Sensor identifier.
+    pub sensor_id: String,
+    /// Packets captured by the kernel.
+    pub capture_kernel_packets: u64,
+    /// Packets dropped by the kernel because the ring was full.
+    pub capture_kernel_drops: u64,
+    /// Packets dropped by the interface.
+    pub capture_kernel_ifdrops: u64,
+    /// Decode errors reported by Suricata.
+    pub decode_errors: u64,
+    /// Capture-level error counter (`capture.errors`).
+    pub stream_errors: u64,
+    /// EVE events seen since the previous stats record (filled by the
+    /// consumer).
+    pub eve_events: u64,
+    /// How long the stats event sat in the queue, in milliseconds.
+    pub eve_lag_ms: u32,
+    /// Ingest queue depth when the stats event was handled.
+    pub insert_queue_depth: u32,
+    /// Active parts in ClickHouse; not observed here, so `0`.
+    pub clickhouse_parts: u32,
+    /// The original EVE JSON line.
+    pub raw: String,
+}
+
 /// Stable alert identifier: the first 8 bytes of
 /// `sha256(sensor_id | flow_id | signature_id | timestamp)` as a big-endian
 /// `u64` (PLAN.md:317).
@@ -406,10 +562,12 @@ fn alert_row(
     sensor_id: &str,
     event_type: EventType,
     shift: Duration,
+    enrichment: Option<&Enrichment>,
 ) -> AlertRow {
     let common = &event.common;
     let alert = &event.alert;
     let metadata = &alert.metadata;
+    let enriched = enrichment.cloned().unwrap_or_default();
 
     AlertRow {
         ts: common.timestamp + shift,
@@ -443,23 +601,28 @@ fn alert_row(
         mitre_tactic_name: first(&metadata.mitre_tactic_name),
         mitre_technique_id: first(&metadata.mitre_technique_id),
         mitre_technique_name: first(&metadata.mitre_technique_name),
-        rule_source: String::new(),
-        rule_direction: String::new(),
-        src_asset: String::new(),
-        dst_asset: String::new(),
-        asset_group: String::new(),
-        src_country: String::new(),
-        src_asn: 0,
-        src_org: String::new(),
-        dst_country: String::new(),
-        dst_asn: 0,
-        dst_org: String::new(),
-        pcap_ref: String::new(),
+        rule_source: enriched.rule_source,
+        rule_direction: enriched.rule_direction,
+        src_asset: enriched.src_asset,
+        dst_asset: enriched.dst_asset,
+        asset_group: enriched.asset_group,
+        src_country: enriched.src_country,
+        src_asn: enriched.src_asn,
+        src_org: enriched.src_org,
+        dst_country: enriched.dst_country,
+        dst_asn: enriched.dst_asn,
+        dst_org: enriched.dst_org,
+        pcap_ref: enriched.pcap_ref,
         raw: event.common.raw().to_owned(),
     }
 }
 
-fn flow_row(event: &FlowEvent, sensor_id: &str, shift: Duration) -> FlowRow {
+fn flow_row(
+    event: &FlowEvent,
+    sensor_id: &str,
+    shift: Duration,
+    enrichment: Option<&Enrichment>,
+) -> FlowRow {
     let common = &event.common;
     let flow = &event.flow;
 
@@ -481,12 +644,17 @@ fn flow_row(event: &FlowEvent, sensor_id: &str, shift: Duration) -> FlowRow {
         packets_toclient: flow.pkts_toclient.unwrap_or(0),
         flow_start: flow.start.unwrap_or(common.timestamp) + shift,
         flow_end: flow.end.unwrap_or(common.timestamp) + shift,
-        pcap_ref: String::new(),
+        pcap_ref: pcap_ref(enrichment),
         raw: common.raw().to_owned(),
     }
 }
 
-fn dns_row(event: &DnsEvent, sensor_id: &str, shift: Duration) -> DnsRow {
+fn dns_row(
+    event: &DnsEvent,
+    sensor_id: &str,
+    shift: Duration,
+    enrichment: Option<&Enrichment>,
+) -> DnsRow {
     let common = &event.common;
     let dns = &event.dns;
     let question = dns.queries.first();
@@ -514,7 +682,7 @@ fn dns_row(event: &DnsEvent, sensor_id: &str, shift: Duration) -> DnsRow {
         answers: dns_answers(event),
         authoritative: u8::from(dns.authoritative.unwrap_or(false)),
         rtt_ms: 0,
-        pcap_ref: String::new(),
+        pcap_ref: pcap_ref(enrichment),
         raw: common.raw().to_owned(),
     }
 }
@@ -546,7 +714,12 @@ fn dns_answers(event: &DnsEvent) -> Vec<String> {
     answers
 }
 
-fn http_row(event: &HttpEvent, sensor_id: &str, shift: Duration) -> HttpRow {
+fn http_row(
+    event: &HttpEvent,
+    sensor_id: &str,
+    shift: Duration,
+    enrichment: Option<&Enrichment>,
+) -> HttpRow {
     let common = &event.common;
     let http = &event.http;
 
@@ -573,12 +746,17 @@ fn http_row(event: &HttpEvent, sensor_id: &str, shift: Duration) -> HttpRow {
         // length once a status code is present, otherwise the request body.
         request_body_len: body_len(http, false),
         response_body_len: body_len(http, true),
-        pcap_ref: String::new(),
+        pcap_ref: pcap_ref(enrichment),
         raw: common.raw().to_owned(),
     }
 }
 
-fn tls_row(event: &TlsEvent, sensor_id: &str, shift: Duration) -> TlsRow {
+fn tls_row(
+    event: &TlsEvent,
+    sensor_id: &str,
+    shift: Duration,
+    enrichment: Option<&Enrichment>,
+) -> TlsRow {
     let common = &event.common;
     let tls = &event.tls;
 
@@ -624,9 +802,15 @@ fn tls_row(event: &TlsEvent, sensor_id: &str, shift: Duration) -> TlsRow {
         not_before: tls.notbefore.unwrap_or(common.timestamp + shift),
         not_after: tls.notafter.unwrap_or(common.timestamp + shift),
         subject_alt_names: Vec::new(),
-        pcap_ref: String::new(),
+        pcap_ref: pcap_ref(enrichment),
         raw: common.raw().to_owned(),
     }
+}
+
+fn pcap_ref(enrichment: Option<&Enrichment>) -> String {
+    enrichment
+        .map(|enrichment| enrichment.pcap_ref.clone())
+        .unwrap_or_default()
 }
 
 /// Request path for the `uri` column: the URL without its query string.
@@ -813,9 +997,68 @@ mod tests {
             let event = first_event(name);
             assert!(
                 map_event(&event, "s", EventType::Other, Duration::zero()).is_none(),
-                "{name} must not be stored in P1"
+                "{name} must not be stored by the replay mapping"
             );
         }
+    }
+
+    #[test]
+    fn stats_fields_are_read_from_the_stats_tree() {
+        let event = first_event("stats.jsonl");
+        let Event::Stats(stats) = &event else {
+            panic!("fixture is a stats event");
+        };
+        let row = map_stats(stats, "sensor-test", Duration::zero());
+        assert_eq!(row.sensor_id, "sensor-test");
+        assert_eq!(row.capture_kernel_packets, 152_340);
+        assert_eq!(row.capture_kernel_drops, 0);
+        assert_eq!(row.decode_errors, 0);
+        assert_eq!(row.raw, event.raw());
+
+        let text = fixture("stats.jsonl");
+        let second = text.lines().nth(1).unwrap();
+        let event = Event::parse_line(second).unwrap();
+        let Event::Stats(stats) = &event else {
+            panic!("second fixture line is a stats event");
+        };
+        let row = map_stats(stats, "s", Duration::zero());
+        assert_eq!(row.capture_kernel_packets, 152_900);
+        assert_eq!(row.capture_kernel_drops, 3);
+    }
+
+    #[test]
+    fn enrichment_fills_the_placeholder_columns() {
+        let event = first_event("alert.jsonl");
+        let enrichment = Enrichment {
+            src_asset: "asset-a".to_owned(),
+            dst_asset: "asset-b".to_owned(),
+            src_asn: 64500,
+            pcap_ref: "ring/2026/01/x.pcap".to_owned(),
+            ..Enrichment::default()
+        };
+        let Some(TableRow::Alert(row)) = map_event_with(
+            &event,
+            "s",
+            EventType::Other,
+            Duration::zero(),
+            Some(&enrichment),
+        ) else {
+            panic!("alert event must map to an alert row");
+        };
+        assert_eq!(row.src_asset, "asset-a");
+        assert_eq!(row.dst_asset, "asset-b");
+        assert_eq!(row.src_asn, 64500);
+        assert_eq!(row.pcap_ref, "ring/2026/01/x.pcap");
+    }
+
+    #[test]
+    fn stats_rows_route_to_sensor_stats() {
+        let event = first_event("stats.jsonl");
+        let Event::Stats(stats) = &event else {
+            panic!("fixture is a stats event");
+        };
+        let row = TableRow::Stats(Box::new(map_stats(stats, "s", Duration::zero())));
+        assert_eq!(row.table(), "sensor_stats");
     }
 
     #[test]

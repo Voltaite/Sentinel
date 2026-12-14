@@ -24,6 +24,8 @@ const TEST_DATABASE: &str = "sentinel_p1_test";
 /// Separate database so the two ignored tests can run concurrently: they both
 /// drop and recreate their schema.
 const E2E_DATABASE: &str = "sentinel_p1_e2e";
+/// Dedicated database for the concurrent migration test.
+const CONCURRENT_DATABASE: &str = "sentinel_p2_concurrent";
 
 const EXPECTED_TABLES: [&str; 10] = [
     "alerts",
@@ -134,6 +136,43 @@ async fn migrate_creates_schema_and_is_idempotent() {
 
     println!("applied: {first_run:?}");
     println!("tables: {tables:?}");
+}
+
+/// Two processes migrating the same empty database must not both apply the
+/// schema: one applies it, the other waits on the ClickHouse lock and sees a
+/// no-op.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn concurrent_migrations_apply_once() {
+    let ch = test_config_for(CONCURRENT_DATABASE);
+    let first = ClickHouseStore::connect(&ch).await.unwrap();
+    first
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(CONCURRENT_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+    let second = ClickHouseStore::connect(&ch).await.unwrap();
+
+    let (left, right) = tokio::join!(first.migrate(), second.migrate());
+    let left = left.unwrap();
+    let right = right.unwrap();
+    let applied = left.len() + right.len();
+    assert_eq!(
+        applied, 1,
+        "exactly one process must apply 0001, got {left:?} and {right:?}"
+    );
+    assert!(left.is_empty() || right.is_empty());
+
+    let rows: u64 = first
+        .bootstrap_client()
+        .query("SELECT count(DISTINCT version) FROM ?.schema_migrations")
+        .bind(clickhouse::sql::Identifier(CONCURRENT_DATABASE))
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "schema_migrations must record 0001 once");
 }
 
 /// One row of the alert check query.

@@ -15,11 +15,26 @@
 use anyhow::{Context, Result};
 use clickhouse::sql::Identifier;
 use serde::Deserialize;
+use tracing::warn;
 
 use crate::config::ClickHouseConfig;
 
 /// Placeholder replaced with the configured database name in migration files.
 const DATABASE_PLACEHOLDER: &str = "{{database}}";
+/// Coordination table used as an exclusive migration lock.
+///
+/// The lock lives in ClickHouse rather than in a local file so two processes
+/// (a `serve` restart overlapping the old process, a `doctor`/`replay` run
+/// against the same database) serialise on one object. ClickHouse DDL on a
+/// name is atomic: exactly one `CREATE TABLE` succeeds and the other gets
+/// `TABLE_ALREADY_EXISTS`.
+const LOCK_TABLE: &str = "schema_migrations_lock";
+/// A lock older than this is considered left behind by a crashed process.
+const LOCK_STALE_SECS: u64 = 300;
+/// How long to wait for another process to finish migrating.
+const LOCK_TIMEOUT_SECS: u64 = 60;
+/// Poll interval while waiting for the lock.
+const LOCK_POLL_MILLIS: u64 = 250;
 
 /// ClickHouse migrations, embedded in compile-time order (file-name order).
 /// Add new files here as well as under `migrations/clickhouse/`.
@@ -69,10 +84,24 @@ impl ClickHouseStore {
     /// skipped; a second call returns an empty vector. A failing statement is
     /// reported with the file name, its 1-based statement number and the
     /// server error.
+    ///
+    /// Concurrent callers (two processes against one database) serialise on a
+    /// ClickHouse-side lock table: exactly one applies the pending files, the
+    /// other waits and then finds nothing to do.
     pub async fn migrate(&self) -> Result<Vec<String>> {
         self.ensure_database().await?;
         self.ensure_migrations_table().await?;
 
+        self.acquire_migration_lock().await?;
+        let outcome = self.apply_pending_migrations().await;
+        self.release_migration_lock().await;
+
+        outcome
+    }
+
+    /// Apply the files that are still missing. Callers must hold the migration
+    /// lock.
+    async fn apply_pending_migrations(&self) -> Result<Vec<String>> {
         let applied = self.applied_migrations().await?;
         let mut newly_applied = Vec::new();
 
@@ -109,6 +138,101 @@ impl ClickHouseStore {
         }
 
         Ok(newly_applied)
+    }
+
+    /// Take the exclusive migration lock, waiting up to [`LOCK_TIMEOUT_SECS`].
+    ///
+    /// A lock table older than [`LOCK_STALE_SECS`] is treated as a crash
+    /// leftover and dropped once, then acquisition is retried.
+    async fn acquire_migration_lock(&self) -> Result<()> {
+        let attempts = LOCK_TIMEOUT_SECS * 1000 / LOCK_POLL_MILLIS;
+        for _ in 0..attempts {
+            match self.create_lock_table().await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if !is_lock_conflict(&err) {
+                        return Err(err).context("failed to create the migration lock");
+                    }
+                    if self.lock_is_stale().await? {
+                        warn!(
+                            target: "sentinel::clickhouse",
+                            "dropping a stale {} lock left by a crashed migration",
+                            LOCK_TABLE
+                        );
+                        self.bootstrap
+                            .query("DROP TABLE IF EXISTS ?.?")
+                            .bind(Identifier(&self.database))
+                            .bind(Identifier(LOCK_TABLE))
+                            .execute()
+                            .await
+                            .context("failed to drop the stale migration lock")?;
+                        continue;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(LOCK_POLL_MILLIS)).await;
+        }
+
+        anyhow::bail!(
+            "another process is still migrating {} (lock table {LOCK_TABLE} is held); \
+             waited {LOCK_TIMEOUT_SECS}s",
+            self.database
+        )
+    }
+
+    async fn create_lock_table(&self) -> Result<()> {
+        self.bootstrap
+            .query(
+                "CREATE TABLE ?.? \
+                 (holder String, acquired_at DateTime DEFAULT now()) ENGINE = Memory",
+            )
+            .bind(Identifier(&self.database))
+            .bind(Identifier(LOCK_TABLE))
+            .execute()
+            .await
+            .context("CREATE TABLE for the migration lock failed")
+    }
+
+    async fn lock_is_stale(&self) -> Result<bool> {
+        let rows = self
+            .bootstrap
+            .query(
+                "SELECT toUnixTimestamp(metadata_modification_time) AS modified \
+                 FROM system.tables WHERE database = ? AND name = ?",
+            )
+            .bind(self.database.as_str())
+            .bind(LOCK_TABLE)
+            .fetch_all::<LockRow>()
+            .await
+            .context("failed to inspect the migration lock")?;
+
+        let Some(row) = rows.into_iter().next() else {
+            // The other process released it between our two calls.
+            return Ok(true);
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        Ok(now.saturating_sub(u64::from(row.modified)) > LOCK_STALE_SECS)
+    }
+
+    async fn release_migration_lock(&self) {
+        if let Err(err) = self
+            .bootstrap
+            .query("DROP TABLE IF EXISTS ?.?")
+            .bind(Identifier(&self.database))
+            .bind(Identifier(LOCK_TABLE))
+            .execute()
+            .await
+        {
+            // The lock goes stale after LOCK_STALE_SECS, so a failure here
+            // delays the next migration instead of corrupting anything.
+            warn!(
+                target: "sentinel::clickhouse",
+                "failed to drop the migration lock: {err:#}"
+            );
+        }
     }
 
     /// Names of the tables in the configured database, sorted.
@@ -150,11 +274,15 @@ impl ClickHouseStore {
     }
 
     async fn ensure_migrations_table(&self) -> Result<()> {
+        // ReplacingMergeTree deduplicates the bookkeeping row when two
+        // processes race to record the same file. Databases created before
+        // this change keep MergeTree; `applied_migrations` reads DISTINCT, so
+        // duplicate rows are harmless either way.
         self.bootstrap
             .query(
                 "CREATE TABLE IF NOT EXISTS ?.schema_migrations \
                  (version String, applied_at DateTime DEFAULT now(), checksum String) \
-                 ENGINE = MergeTree ORDER BY version",
+                 ENGINE = ReplacingMergeTree(applied_at) ORDER BY version",
             )
             .bind(Identifier(&self.database))
             .execute()
@@ -165,7 +293,7 @@ impl ClickHouseStore {
     async fn applied_migrations(&self) -> Result<Vec<String>> {
         let rows = self
             .bootstrap
-            .query("SELECT version FROM ?.schema_migrations")
+            .query("SELECT DISTINCT version FROM ?.schema_migrations")
             .bind(Identifier(&self.database))
             .fetch_all::<MigrationRow>()
             .await
@@ -173,6 +301,19 @@ impl ClickHouseStore {
 
         Ok(rows.into_iter().map(|row| row.version).collect())
     }
+}
+
+/// Whether a ClickHouse error means "that table already exists", i.e. another
+/// process holds the migration lock.
+fn is_lock_conflict(err: &anyhow::Error) -> bool {
+    let message = format!("{err:#}").to_ascii_lowercase();
+    message.contains("already exists") || message.contains("code: 57")
+}
+
+/// One row of `system.tables` for the lock staleness probe.
+#[derive(clickhouse::Row, Deserialize)]
+struct LockRow {
+    modified: u32,
 }
 
 /// One row of `<database>.schema_migrations`.
@@ -269,5 +410,16 @@ mod tests {
         assert_eq!(first, sha256_hex("abc"));
         assert_eq!(first.len(), 64);
         assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn lock_conflicts_are_recognised_from_the_error_text() {
+        let conflict = anyhow::anyhow!(
+            "CREATE TABLE for the migration lock failed: Code: 57. DB::Exception: \
+             Table sentinel.schema_migrations_lock already exists"
+        );
+        assert!(is_lock_conflict(&conflict));
+        let other = anyhow::anyhow!("connection refused");
+        assert!(!is_lock_conflict(&other));
     }
 }
