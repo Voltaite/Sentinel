@@ -11,7 +11,7 @@
 #                                  [--threads 2] [--promisc yes|no]
 #                                  [--socket PATH] [--ring DIR] [--log-dir DIR]
 #                                  [--run-dir DIR] [--stats-interval SECONDS]
-#                                  [--suricata BIN]
+#                                  [--home-net CIDRS] [--suricata BIN]
 #   scripts/suricata-dev.sh stop
 #   scripts/suricata-dev.sh status
 #   scripts/suricata-dev.sh smoke     # local echo traffic that hits the dev rule
@@ -32,6 +32,7 @@ ring_dir="/var/lib/sentinel/pcap/ring"
 log_dir="/var/log/sentinel"
 run_dir="/run/sentinel"
 stats_interval="10"
+home_net="[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]"
 suricata_bin="${SURICATA_BIN:-suricata}"
 rule_dir="${repo_root}/deploy/suricata/rules"
 
@@ -44,7 +45,7 @@ die() {
 }
 
 usage() {
-    sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -60,6 +61,7 @@ parse_args() {
             --log-dir) log_dir="${2:?}"; shift 2 ;;
             --run-dir) run_dir="${2:?}"; shift 2 ;;
             --stats-interval) stats_interval="${2:?}"; shift 2 ;;
+            --home-net) home_net="${2:?}"; shift 2 ;;
             --suricata) suricata_bin="${2:?}"; shift 2 ;;
             -h | --help) usage ;;
             *) die "unknown option: $1" ;;
@@ -74,6 +76,7 @@ parse_args() {
     [[ "${threads}" =~ ^[1-9][0-9]*$ ]] || die "--threads must be a positive integer"
     [[ "${promisc}" == "yes" || "${promisc}" == "no" ]] || die "--promisc must be yes or no"
     [[ "${stats_interval}" =~ ^[1-9][0-9]*$ ]] || die "--stats-interval must be a positive integer"
+    [[ -n "${home_net}" ]] || die "--home-net must not be empty"
 
     config_path="${run_dir}/suricata-dev.yaml"
     pid_file="${run_dir}/suricata-dev.pid"
@@ -97,6 +100,7 @@ render() {
         -e "s|{{log_dir}}|${log_dir}|g" \
         -e "s|{{rule_dir}}|${rule_dir}|g" \
         -e "s|{{stats_interval}}|${stats_interval}|g" \
+        -e "s|{{home_net}}|${home_net}|g" \
         "${template}" >"${output}"
 }
 

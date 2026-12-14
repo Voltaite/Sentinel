@@ -1,5 +1,6 @@
 //! Command-line surface: `sentinel doctor`, `sentinel pcap replay`, `sentinel
-//! serve`, `sentinel config check` and `sentinel openapi`.
+//! serve`, `sentinel config check`, `sentinel openapi`, `sentinel asset ...`
+//! and `sentinel geoip ...`.
 //!
 //! [`run`] is the only entry point the binary calls. It parses arguments,
 //! loads the configuration, starts a Tokio runtime (only the ClickHouse paths
@@ -26,11 +27,15 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::Config;
+use crate::enrich::asset::{Asset, AssetService, NewAsset};
+use crate::enrich::geoip::{GeoIpStatus, GeoIpStore, read_status};
+use crate::enrich::{AssetType, Criticality};
 use crate::replay::{self, ReplayMode, ReplayOptions};
+use crate::store::SqliteStore;
 
 /// Configuration file used when `--config` is not given.
 pub const DEFAULT_CONFIG_PATH: &str = "config/sentinel.toml";
@@ -67,6 +72,10 @@ pub enum Command {
     Config(ConfigArgs),
     /// Print or write the OpenAPI document.
     Openapi(OpenapiArgs),
+    /// Manage the asset table used for alert enrichment.
+    Asset(AssetArgs),
+    /// Inspect and reload the offline GeoIP databases.
+    Geoip(GeoipArgs),
 }
 
 /// Arguments of `sentinel config`.
@@ -152,6 +161,127 @@ pub struct ReplayArgs {
     pub sensor_id: Option<String>,
 }
 
+/// Arguments of `sentinel asset`.
+#[derive(Debug, Args)]
+pub struct AssetArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: AssetCommand,
+}
+
+/// Subcommands of `sentinel asset`.
+#[derive(Debug, Subcommand)]
+pub enum AssetCommand {
+    /// List assets and their networks.
+    List(AssetListArgs),
+    /// Create an asset, optionally with its networks.
+    Add(AssetAddArgs),
+    /// Delete an asset by id or name.
+    Remove(AssetRemoveArgs),
+    /// Assign a CIDR or a single IP to an existing asset.
+    NetAdd(AssetNetAddArgs),
+    /// Remove a network assignment by its id.
+    NetRemove(AssetNetRemoveArgs),
+}
+
+/// Arguments of `sentinel asset list`.
+#[derive(Debug, Args)]
+pub struct AssetListArgs {
+    /// Print JSON instead of one line per asset.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel asset add`.
+#[derive(Debug, Args)]
+pub struct AssetAddArgs {
+    /// Unique asset name; this is what alert rows show as `src_asset`.
+    #[arg(long)]
+    pub name: String,
+    /// Asset type.
+    #[arg(long = "type", value_name = "TYPE", value_parser = parse_asset_type)]
+    pub asset_type: AssetType,
+    /// Group reported as `asset_group`.
+    #[arg(long)]
+    pub group: Option<String>,
+    /// Responsible person or team.
+    #[arg(long)]
+    pub owner: Option<String>,
+    /// Business criticality.
+    #[arg(long, value_name = "LEVEL", value_parser = parse_criticality, default_value = "medium")]
+    pub criticality: Criticality,
+    /// Tag; repeat the flag for several tags.
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Free-form description.
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Network to assign: a CIDR (`10.0.0.0/8`) or a single address
+    /// (`10.1.2.3`, stored as a `/32` or `/128` host network). Repeat the flag
+    /// for several networks.
+    #[arg(long = "cidr", value_name = "CIDR")]
+    pub networks: Vec<String>,
+}
+
+/// Arguments of `sentinel asset remove`.
+#[derive(Debug, Args)]
+pub struct AssetRemoveArgs {
+    /// Asset id or name.
+    pub asset: String,
+}
+
+/// Arguments of `sentinel asset net-add`.
+#[derive(Debug, Args)]
+pub struct AssetNetAddArgs {
+    /// Asset id or name.
+    pub asset: String,
+    /// CIDR or single address.
+    pub cidr: String,
+    /// Optional note stored with the assignment.
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+/// Arguments of `sentinel asset net-remove`.
+#[derive(Debug, Args)]
+pub struct AssetNetRemoveArgs {
+    /// `asset_networks` row id, as printed by `sentinel asset list`.
+    pub network_id: String,
+}
+
+/// Arguments of `sentinel geoip`.
+#[derive(Debug, Args)]
+pub struct GeoipArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: GeoipCommand,
+}
+
+/// Subcommands of `sentinel geoip`.
+#[derive(Debug, Subcommand)]
+pub enum GeoipCommand {
+    /// Show the recorded databases and whether they are stale.
+    Show(GeoipShowArgs),
+    /// Load the directory now and record its files.
+    Reload,
+}
+
+/// Arguments of `sentinel geoip show`.
+#[derive(Debug, Args)]
+pub struct GeoipShowArgs {
+    /// Print JSON instead of a human-readable report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn parse_asset_type(value: &str) -> Result<AssetType, String> {
+    value.parse()
+}
+
+fn parse_criticality(value: &str) -> Result<Criticality, String> {
+    value.parse()
+}
+
 /// Parse arguments, run the selected command and return the process exit code.
 pub fn run() -> ExitCode {
     crate::logging::init_tracing();
@@ -214,6 +344,20 @@ pub fn run() -> ExitCode {
         }
         Command::Serve(_) => match runtime.block_on(crate::server::serve(config)) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Asset(args) => match runtime.block_on(run_asset(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Geoip(args) => match runtime.block_on(run_geoip(args, &config)) {
+            Ok(code) => code,
             Err(err) => {
                 log_error(&err);
                 ExitCode::from(1)
@@ -315,6 +459,246 @@ pub fn load_config(path: &Path, explicit: bool) -> Result<Config> {
 
 fn log_error(err: &anyhow::Error) {
     tracing::error!("{err:#}");
+}
+
+/// Open and migrate the SQLite database every `asset`/`geoip` command needs.
+async fn open_sqlite(config: &Config) -> Result<SqliteStore> {
+    let path = &config.storage.sqlite.path;
+    let store = SqliteStore::connect(path)
+        .await
+        .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
+    store
+        .migrate()
+        .await
+        .context("failed to migrate the SQLite schema")?;
+    Ok(store)
+}
+
+/// Run `sentinel asset ...`.
+///
+/// These commands write the same SQLite tables the resident consumer reads, so
+/// an asset added here is picked up by a running `sentinel serve` at its next
+/// refresh (every `enrich::REFRESH_INTERVAL`).
+async fn run_asset(args: AssetArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+    let service = AssetService::load(store.pool().clone()).await?;
+
+    match args.command {
+        AssetCommand::List(list) => {
+            let assets = service.list_assets().await?;
+            if list.json {
+                let payload: Vec<serde_json::Value> = assets.iter().map(asset_json).collect();
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if assets.is_empty() {
+                println!("no assets defined");
+            } else {
+                print_assets(&assets);
+            }
+        }
+        AssetCommand::Add(add) => {
+            // One transaction: a bad `--cidr` or a network taken by another
+            // asset leaves no half-created asset behind.
+            let asset = service
+                .create_asset_with_networks(
+                    &NewAsset {
+                        name: add.name,
+                        asset_type: add.asset_type,
+                        group: add.group,
+                        owner: add.owner,
+                        criticality: add.criticality,
+                        tags: add.tags,
+                        description: add.description,
+                    },
+                    &add.networks,
+                )
+                .await?;
+            println!("created asset {} ({})", asset.name, asset.id);
+            for network in &asset.networks {
+                println!("assigned {} (network {})", network.cidr, network.id);
+            }
+        }
+        AssetCommand::Remove(remove) => {
+            let asset = service
+                .get_asset(&remove.asset)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no asset named or id {0:?}", remove.asset))?;
+            service.delete_asset(&asset.id).await?;
+            println!("deleted asset {} ({})", asset.name, asset.id);
+        }
+        AssetCommand::NetAdd(add) => {
+            let network = service
+                .add_network(&add.asset, &add.cidr, add.note.as_deref())
+                .await?;
+            println!(
+                "assigned {} to {} (network {})",
+                network.cidr, add.asset, network.id
+            );
+        }
+        AssetCommand::NetRemove(remove) => {
+            service.remove_network(&remove.network_id).await?;
+            println!("removed network {}", remove.network_id);
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_assets(assets: &[Asset]) {
+    println!(
+        "{:<36} {:<12} {:<10} {:<16} NETWORKS (network id)",
+        "ID", "NAME", "CRITICALITY", "GROUP"
+    );
+    for asset in assets {
+        // The network id is printed next to the CIDR because that is what
+        // `sentinel asset net-remove` takes.
+        let networks: Vec<String> = asset
+            .networks
+            .iter()
+            .map(|network| format!("{} ({})", network.cidr, network.id))
+            .collect();
+        println!(
+            "{:<36} {:<12} {:<10} {:<16} {}",
+            asset.id,
+            asset.name,
+            asset.criticality.as_str(),
+            asset.group.as_deref().unwrap_or("-"),
+            if networks.is_empty() {
+                "-".to_owned()
+            } else {
+                networks.join(", ")
+            }
+        );
+    }
+}
+
+fn asset_json(asset: &Asset) -> serde_json::Value {
+    serde_json::json!({
+        "id": asset.id,
+        "name": asset.name,
+        "type": asset.asset_type.as_str(),
+        "group": asset.group,
+        "owner": asset.owner,
+        "criticality": asset.criticality.as_str(),
+        "tags": asset.tags,
+        "description": asset.description,
+        "networks": asset
+            .networks
+            .iter()
+            .map(|network| serde_json::json!({
+                "id": network.id,
+                "cidr": network.cidr,
+                "note": network.note,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Run `sentinel geoip ...`.
+async fn run_geoip(args: GeoipArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+
+    match args.command {
+        GeoipCommand::Show(show) => {
+            let status = read_status(Some(store.pool()), &config.geoip, chrono::Utc::now()).await?;
+            if show.json {
+                println!("{}", serde_json::to_string_pretty(&status_json(&status))?);
+            } else {
+                print_status(&status);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        GeoipCommand::Reload => {
+            let geoip = GeoIpStore::load(Some(store.pool().clone()), &config.geoip).await;
+            let status = geoip.status(chrono::Utc::now()).await?;
+            print_status(&status);
+            if config.geoip.enabled && status.files.is_empty() {
+                tracing::error!(
+                    target: "sentinel::cli",
+                    "no .mmdb database loaded from {}",
+                    config.geoip.dir.display()
+                );
+                return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_status(status: &GeoIpStatus) {
+    println!(
+        "geoip enabled={} dir={} warning_days={}",
+        status.enabled,
+        status.dir.display(),
+        status.warning_days
+    );
+    if status.files.is_empty() {
+        println!("no database recorded; run `sentinel geoip reload` after copying a .mmdb file");
+    }
+    for file in &status.files {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            file.kind,
+            file.path,
+            file.version.as_deref().unwrap_or("-"),
+            file.source.as_deref().unwrap_or("-"),
+            file.build_date.map_or_else(
+                || "-".to_owned(),
+                |date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            file.sha256
+        );
+    }
+    for (kind, state) in [("city", &status.city), ("asn", &status.asn)] {
+        match (state.newest_build_date, state.age_days) {
+            (Some(newest), Some(days)) => println!(
+                "{kind}: newest build {} ({} days old){}",
+                newest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                days,
+                if state.expired {
+                    " — EXPIRED, update the database"
+                } else {
+                    ""
+                }
+            ),
+            _ => println!("{kind}: no database recorded"),
+        }
+    }
+}
+
+fn status_json(status: &GeoIpStatus) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": status.enabled,
+        "dir": status.dir.display().to_string(),
+        "warning_days": status.warning_days,
+        "expired": status.expired,
+        "city": kind_json(&status.city),
+        "asn": kind_json(&status.asn),
+        "files": status
+            .files
+            .iter()
+            .map(|file| serde_json::json!({
+                "kind": file.kind.as_str(),
+                "path": file.path,
+                "source": file.source,
+                "version": file.version,
+                "build_date": file.build_date.map(|date| {
+                    date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                }),
+                "sha256": file.sha256,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn kind_json(status: &crate::enrich::geoip::GeoIpKindStatus) -> serde_json::Value {
+    serde_json::json!({
+        "files": status.files,
+        "expired": status.expired,
+        "age_days": status.age_days,
+        "newest_build_date": status
+            .newest_build_date
+            .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    })
 }
 
 #[cfg(test)]
@@ -464,6 +848,67 @@ mod tests {
     fn load_config_falls_back_to_defaults_for_a_missing_default_file() {
         let config = load_config(Path::new("/nonexistent/sentinel/config.toml"), false).unwrap();
         assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn asset_add_parses_networks_and_tags() {
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "asset",
+            "add",
+            "--name",
+            "web",
+            "--type",
+            "host",
+            "--criticality",
+            "critical",
+            "--group",
+            "dmz",
+            "--tag",
+            "pci",
+            "--tag",
+            "public",
+            "--cidr",
+            "10.0.0.0/8",
+            "--cidr",
+            "10.1.2.3",
+        ])
+        .unwrap();
+        let Command::Asset(args) = cli.command else {
+            panic!("expected `asset`");
+        };
+        let AssetCommand::Add(add) = args.command else {
+            panic!("expected `asset add`");
+        };
+        assert_eq!(add.name, "web");
+        assert_eq!(add.asset_type, AssetType::Host);
+        assert_eq!(add.criticality, Criticality::Critical);
+        assert_eq!(add.group.as_deref(), Some("dmz"));
+        assert_eq!(add.tags, vec!["pci", "public"]);
+        assert_eq!(add.networks, vec!["10.0.0.0/8", "10.1.2.3"]);
+    }
+
+    #[test]
+    fn asset_commands_reject_unknown_types() {
+        let err = Cli::try_parse_from([
+            "sentinel", "asset", "add", "--name", "x", "--type", "server",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn asset_and_geoip_subcommands_parse() {
+        for args in [
+            vec!["sentinel", "asset", "list", "--json"],
+            vec!["sentinel", "asset", "remove", "web"],
+            vec!["sentinel", "asset", "net-add", "web", "10.0.0.0/8"],
+            vec!["sentinel", "asset", "net-remove", "n1"],
+            vec!["sentinel", "geoip", "show"],
+            vec!["sentinel", "geoip", "reload"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+        }
     }
 
     #[test]

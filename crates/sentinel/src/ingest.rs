@@ -12,9 +12,10 @@
 //! - `IPv6` columns are written as 16 big-endian bytes. IPv4 addresses are
 //!   stored in their IPv4-mapped form (`::ffff:a.b.c.d`), which is what
 //!   ClickHouse's `IPv6` type does for `toIPv6` too.
-//! - Columns the P1 pipeline cannot fill yet (asset, GeoIP, rule source,
-//!   `pcap_ref`) are written as empty values rather than omitted, so the row
-//!   shape stays stable when enrichment arrives.
+//! - Columns the pipeline cannot fill (an unmatched asset, a GeoIP miss, a
+//!   signature id with no `rule_sids` row, `pcap_ref`) are written as empty
+//!   values rather than omitted or `NULL`, so the row shape stays stable and a
+//!   query never has to distinguish "empty" from "missing".
 //! - `anomaly`, `stats` and unknown events map to `None`; P1 counts them but
 //!   does not store them (PLAN.md §12.3 scope).
 
@@ -24,39 +25,9 @@ use chrono::{DateTime, Duration, Utc};
 use sentinel_eve::{
     AlertEvent, DnsEvent, Event, EventType, FlowEvent, Http, HttpEvent, StatsEvent, TlsEvent,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-/// Values the enrichment stage (assets, GeoIP, rule source, PCAP reference)
-/// will fill in. P2's first slice has no enrichment yet, so every live row uses
-/// [`Enrichment::default`] and the columns stay empty; the interface exists so
-/// the next slice can pass real values without touching the row builders.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Enrichment {
-    /// Rule source name.
-    pub rule_source: String,
-    /// Rule direction (`external_to_internal`, ...).
-    pub rule_direction: String,
-    /// Source asset name.
-    pub src_asset: String,
-    /// Destination asset name.
-    pub dst_asset: String,
-    /// Asset group.
-    pub asset_group: String,
-    /// Source country (ISO 3166 alpha-2).
-    pub src_country: String,
-    /// Source ASN; `0` when unknown.
-    pub src_asn: u32,
-    /// Source organisation.
-    pub src_org: String,
-    /// Destination country.
-    pub dst_country: String,
-    /// Destination ASN; `0` when unknown.
-    pub dst_asn: u32,
-    /// Destination organisation.
-    pub dst_org: String,
-    /// PCAP reference into the ring directory; empty until extraction lands.
-    pub pcap_ref: String,
-}
+pub use crate::enrich::Enrichment;
 
 /// One mapped row, tagged with its destination table.
 #[derive(Debug, Clone)]
@@ -122,8 +93,9 @@ pub fn map_event(
 
 /// [`map_event`] plus optional enrichment values.
 ///
-/// `Enrichment` stays `None` in the live pipeline until the enrichment slice
-/// lands; the signature keeps callers from changing when it does.
+/// The live consumer passes the [`Enrichment`] it computed with
+/// [`crate::enrich::Enricher`]; replay passes `None`, so a replay writes the
+/// same empty values P1 wrote.
 #[must_use]
 pub fn map_event_with(
     event: &Event,
@@ -201,7 +173,7 @@ fn number(section: &serde_json::Map<String, serde_json::Value>, key: &str) -> Op
 }
 
 /// A row of `alerts`.
-#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+#[derive(Debug, Clone, clickhouse::Row, Serialize, Deserialize)]
 pub struct AlertRow {
     /// Event time.
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
@@ -266,6 +238,8 @@ pub struct AlertRow {
     pub dst_asset: String,
     /// Asset group; not resolved in P1.
     pub asset_group: String,
+    /// Criticality of the asset the alert is about; empty when unclassified.
+    pub criticality: String,
     /// Source country; not resolved in P1.
     pub src_country: String,
     /// Source ASN; not resolved in P1.
@@ -285,7 +259,7 @@ pub struct AlertRow {
 }
 
 /// A row of `flows`.
-#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+#[derive(Debug, Clone, clickhouse::Row, Serialize, Deserialize)]
 pub struct FlowRow {
     /// Event time.
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
@@ -331,7 +305,7 @@ pub struct FlowRow {
 }
 
 /// A row of `dns`.
-#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+#[derive(Debug, Clone, clickhouse::Row, Serialize, Deserialize)]
 pub struct DnsRow {
     /// Event time.
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
@@ -375,7 +349,7 @@ pub struct DnsRow {
 }
 
 /// A row of `http`.
-#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+#[derive(Debug, Clone, clickhouse::Row, Serialize, Deserialize)]
 pub struct HttpRow {
     /// Event time.
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
@@ -425,7 +399,7 @@ pub struct HttpRow {
 }
 
 /// A row of `tls`.
-#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+#[derive(Debug, Clone, clickhouse::Row, Serialize, Deserialize)]
 pub struct TlsRow {
     /// Event time.
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
@@ -482,7 +456,7 @@ pub struct TlsRow {
 ///
 /// The counter columns mirror the Suricata `stats` tree; fields this pipeline
 /// cannot observe (parts in ClickHouse, queue depth at capture time) stay `0`.
-#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+#[derive(Debug, Clone, clickhouse::Row, Serialize, Deserialize)]
 pub struct StatsRow {
     /// Event time.
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
@@ -606,6 +580,7 @@ fn alert_row(
         src_asset: enriched.src_asset,
         dst_asset: enriched.dst_asset,
         asset_group: enriched.asset_group,
+        criticality: enriched.criticality,
         src_country: enriched.src_country,
         src_asn: enriched.src_asn,
         src_org: enriched.src_org,
@@ -1032,7 +1007,12 @@ mod tests {
         let enrichment = Enrichment {
             src_asset: "asset-a".to_owned(),
             dst_asset: "asset-b".to_owned(),
+            asset_group: "dmz".to_owned(),
+            criticality: "critical".to_owned(),
+            rule_source: "et/open".to_owned(),
+            rule_direction: "to_server".to_owned(),
             src_asn: 64500,
+            src_country: "US".to_owned(),
             pcap_ref: "ring/2026/01/x.pcap".to_owned(),
             ..Enrichment::default()
         };
@@ -1047,6 +1027,11 @@ mod tests {
         };
         assert_eq!(row.src_asset, "asset-a");
         assert_eq!(row.dst_asset, "asset-b");
+        assert_eq!(row.asset_group, "dmz");
+        assert_eq!(row.criticality, "critical");
+        assert_eq!(row.rule_source, "et/open");
+        assert_eq!(row.rule_direction, "to_server");
+        assert_eq!(row.src_country, "US");
         assert_eq!(row.src_asn, 64500);
         assert_eq!(row.pcap_ref, "ring/2026/01/x.pcap");
     }

@@ -1,6 +1,6 @@
 //! Resident ClickHouse writer.
 //!
-//! [`run`] owns the receiving end of the bounded channel filled by
+//! [`Writer::run`] owns the receiving end of the bounded channel filled by
 //! [`crate::consumer`]. It batches rows per table and flushes when either
 //! `storage.clickhouse.flush_interval_ms` elapsed or `flush_max_rows` rows are
 //! buffered, whichever comes first (PLAN.md §7.1).
@@ -10,35 +10,184 @@
 //! - A failed flush writes the batch to the spool directory
 //!   ([`crate::spool`]) instead of dropping it, marks ClickHouse unhealthy and
 //!   keeps consuming.
-//! - Every flush interval the writer pings ClickHouse; once it answers, spool
-//!   files are replayed oldest first and removed only after the server accepted
-//!   their rows.
-//! - Alert replay is de-duplicated by `alerts.alert_id` (the hash is rebuilt
-//!   from the EVE line, so it is stable). Other tables are plain inserts:
-//!   a crash between an accepted insert and the spool removal can duplicate a
-//!   `flows`/`dns`/`http`/`tls`/`sensor_stats` row, which those tables'
-//!   queries tolerate. See the P2 report.
+//! - Failed flushes are retried with exponential backoff (1s → 30s). Once
+//!   ClickHouse answers again the spool files are replayed, coalescing several
+//!   files into one insert batch so a one-hour outage does not turn into
+//!   thousands of round trips. Live rows win over replay: replay pauses as
+//!   soon as the live queue is non-empty.
+//! - The spool is bounded (2 GiB / 20 000 files by default). When it is full,
+//!   non-alert rows (`flows`, `dns`, `http`, `tls`, `sensor_stats`) are
+//!   dropped first and counted in telemetry; alerts are never dropped. If even
+//!   the alerts cannot be spooled the writer stops reading from the channel,
+//!   which backpressures the consumer (and through it Suricata) instead of
+//!   losing alerts.
+//! - A failed spool write puts the rows back into the in-memory buffer and
+//!   schedules a retry; the buffer is bounded and drops non-alerts first when
+//!   it overflows.
 //!
-//! There is no `unwrap` on this path: a closed channel ends the task cleanly
-//! and a poisoned state is avoided by keeping mutable state local to the task.
+//! Alert de-duplication:
+//!
+//! - The live path never queries `alerts`. Its invariant is that every EVE
+//!   event is read from the socket once and queued once, and the batch is
+//!   de-duplicated by `alert_id` before the insert. A live batch is therefore
+//!   never a re-send of a previously accepted batch.
+//! - Only the spool replay path may re-send rows (a flush may have committed
+//!   before the connection failed). It queries existing `alert_id`s inside a
+//!   `ts` window around the batch, which uses the `(sensor_id, ts)` primary
+//!   key instead of scanning the table. Other tables are at-least-once on
+//!   replay; their queries tolerate a duplicate row.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration as StdDuration, Instant};
 
-use anyhow::{Context, Result};
-use tokio::sync::mpsc;
-use tokio::time::{Duration, interval};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Duration, MissedTickBehavior, interval};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::ingest::{AlertRow, DnsRow, FlowRow, HttpRow, StatsRow, TableRow, TlsRow};
-use crate::spool::{self, Spool};
+use crate::spool::{self, Spool, SpoolError, SpoolLimits, SpoolStats};
 use crate::store::ClickHouseStore;
 use crate::telemetry::Telemetry;
 
-/// How long a health ping may take before ClickHouse counts as down.
-const PING_TIMEOUT: Duration = Duration::from_secs(2);
-/// Rows per table kept in memory; a spool file per failed flush.
+/// Default timeout for one ClickHouse operation (insert, select, ping).
+///
+/// There is no `storage.clickhouse.operation_timeout_ms` key yet (adding it
+/// belongs to the configuration slice); the constant is deliberately the only
+/// place the default lives so the key can be threaded through later.
+pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How much a failed ClickHouse operation waits before the next attempt.
+const BACKOFF_INITIAL: StdDuration = StdDuration::from_secs(1);
+/// Upper bound for the ClickHouse retry backoff.
+const BACKOFF_MAX: StdDuration = StdDuration::from_secs(30);
+/// How much a failed spool write waits before the next attempt.
+const SPOOL_RETRY_INITIAL: StdDuration = StdDuration::from_millis(500);
+/// Upper bound for the spool write retry backoff.
+const SPOOL_RETRY_MAX: StdDuration = StdDuration::from_secs(5);
+/// Extra slack around the batch when looking for already-stored alerts.
+const REPLAY_ALERT_WINDOW: ChronoDuration = ChronoDuration::seconds(60);
+/// How long the shutdown path keeps retrying a failing spool write.
+const SHUTDOWN_SPOOL_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+
+/// One borrowed batch handed to a [`BatchSink`].
+pub enum Batch<'a> {
+    /// Alerts from the live pipeline; no duplicate query.
+    AlertsLive(&'a [AlertRow]),
+    /// Alerts rebuilt from the spool; duplicate-checked by `alert_id`.
+    AlertsReplay {
+        /// Sensor identifier used in the `(sensor_id, ts)` lookup.
+        sensor_id: &'a str,
+        /// Rows to insert.
+        rows: &'a [AlertRow],
+    },
+    /// Flow rows.
+    Flows(&'a [FlowRow]),
+    /// DNS rows.
+    Dns(&'a [DnsRow]),
+    /// HTTP rows.
+    Http(&'a [HttpRow]),
+    /// TLS rows.
+    Tls(&'a [TlsRow]),
+    /// `sensor_stats` rows.
+    Stats(&'a [StatsRow]),
+}
+
+impl Batch<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Batch::AlertsLive(rows) | Batch::AlertsReplay { rows, .. } => rows.is_empty(),
+            Batch::Flows(rows) => rows.is_empty(),
+            Batch::Dns(rows) => rows.is_empty(),
+            Batch::Http(rows) => rows.is_empty(),
+            Batch::Tls(rows) => rows.is_empty(),
+            Batch::Stats(rows) => rows.is_empty(),
+        }
+    }
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Destination for batches. The production implementation talks to
+/// ClickHouse; tests inject a fake to drive the writer without a server.
+pub trait BatchSink: Send + Sync {
+    /// Round-trip a cheap query.
+    fn ping(&self) -> BoxFuture<'_, Result<()>>;
+    /// Insert one batch.
+    fn insert<'a>(&'a self, batch: Batch<'a>) -> BoxFuture<'a, Result<()>>;
+}
+
+/// ClickHouse-backed sink.
+pub struct ClickHouseSink {
+    store: Arc<ClickHouseStore>,
+    ready: AtomicBool,
+}
+
+impl ClickHouseSink {
+    /// Build a sink. It starts not ready: inserts fail until
+    /// [`ClickHouseSink::set_ready`] is called after a successful migration,
+    /// which makes the writer spool instead of writing into a missing schema.
+    #[must_use]
+    pub fn new(store: Arc<ClickHouseStore>) -> Self {
+        Self {
+            store,
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    /// Mark the schema as migrated (or not, when a later migration check
+    /// fails).
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Relaxed);
+    }
+
+    /// Whether the schema is known to exist.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    fn client(&self) -> Result<clickhouse::Client> {
+        if !self.is_ready() {
+            bail!("ClickHouse schema is not ready yet");
+        }
+        Ok(self.store.client().clone())
+    }
+}
+
+impl BatchSink for ClickHouseSink {
+    fn ping(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { self.store.ping().await })
+    }
+
+    fn insert<'a>(&'a self, batch: Batch<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let client = self.client()?;
+            match batch {
+                Batch::AlertsLive(rows) => insert(&client, "alerts", rows.iter()).await,
+                Batch::AlertsReplay { sensor_id, rows } => {
+                    insert_alerts_replay(&client, sensor_id, rows).await
+                }
+                Batch::Flows(rows) => insert(&client, "flows", rows.iter()).await,
+                Batch::Dns(rows) => insert(&client, "dns", rows.iter()).await,
+                Batch::Http(rows) => insert(&client, "http", rows.iter()).await,
+                Batch::Tls(rows) => insert(&client, "tls", rows.iter()).await,
+                Batch::Stats(rows) => insert(&client, "sensor_stats", rows.iter()).await,
+            }
+        })
+    }
+}
+
+/// Buffered rows, one vector per table.
 #[derive(Default)]
 struct Buffers {
     alerts: Vec<AlertRow>,
@@ -82,6 +231,12 @@ impl Buffers {
         buffers
     }
 
+    fn restore(&mut self, rows: Vec<TableRow>) {
+        for row in rows {
+            self.push(row);
+        }
+    }
+
     /// Take every buffered row back out, for the spool.
     fn drain(&mut self) -> Vec<TableRow> {
         let mut rows = Vec::with_capacity(self.len());
@@ -106,63 +261,110 @@ impl Buffers {
         rows
     }
 
-    fn clear(&mut self) {
-        self.alerts.clear();
+    /// Drop non-alert rows, returning how many were discarded.
+    fn drop_non_alerts(&mut self) -> u64 {
+        let before =
+            self.flows.len() + self.dns.len() + self.http.len() + self.tls.len() + self.stats.len();
         self.flows.clear();
         self.dns.clear();
         self.http.clear();
         self.tls.clear();
         self.stats.clear();
+        before as u64
     }
 }
 
-/// One writer over the rows produced by the consumer.
-pub struct Writer {
-    store: Arc<ClickHouseStore>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushMode {
+    Live,
+    Replay,
+}
+
+/// What one spool attempt achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpoolOutcome {
+    /// The batch is on disk.
+    Written,
+    /// Nothing left to spool.
+    Empty,
+    /// Alerts remain in memory because the spool is full.
+    Full,
+    /// The filesystem refused the write; rows are back in memory.
+    Failed,
+}
+
+/// The resident writer over one [`BatchSink`].
+pub struct Writer<S: BatchSink> {
+    sink: Arc<S>,
     spool: Spool,
     sensor_id: String,
     flush_max_rows: usize,
     flush_interval: Duration,
+    operation_timeout: Duration,
+    memory_cap: usize,
     telemetry: Arc<Telemetry>,
+    // Runtime state, owned by the single writer task.
+    healthy: bool,
+    held: bool,
+    backoff: StdDuration,
+    backoff_max: StdDuration,
+    retry_at: Option<Instant>,
+    spool_backoff: StdDuration,
+    spool_retry_at: Option<Instant>,
 }
 
-impl Writer {
-    /// Build a writer from the configuration; the spool directory is created
-    /// when the first batch has to be spooled.
+impl<S: BatchSink> Writer<S> {
+    /// Build a writer from the configuration.
     #[must_use]
-    pub fn new(config: &Config, store: Arc<ClickHouseStore>, telemetry: Arc<Telemetry>) -> Self {
+    pub fn new(config: &Config, sink: Arc<S>, telemetry: Arc<Telemetry>) -> Self {
+        let flush_max_rows = usize::try_from(config.storage.clickhouse.flush_max_rows)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let spool_limits = SpoolLimits::default();
         Self {
-            store,
-            spool: Spool::new(config.storage.clickhouse.spool_dir.clone()),
+            sink,
+            spool: Spool::new(config.storage.clickhouse.spool_dir.clone(), spool_limits),
             sensor_id: config.sensor.id.clone(),
-            flush_max_rows: usize::try_from(config.storage.clickhouse.flush_max_rows)
-                .unwrap_or(usize::MAX)
-                .max(1),
+            flush_max_rows,
             flush_interval: Duration::from_millis(
                 config.storage.clickhouse.flush_interval_ms.max(1),
             ),
+            operation_timeout: DEFAULT_OPERATION_TIMEOUT,
+            memory_cap: flush_max_rows.saturating_mul(2).max(1024),
             telemetry,
+            healthy: true,
+            held: false,
+            backoff: BACKOFF_INITIAL,
+            backoff_max: BACKOFF_MAX,
+            retry_at: None,
+            spool_backoff: SPOOL_RETRY_INITIAL,
+            spool_retry_at: None,
         }
     }
 
-    /// Consume rows until the channel closes, then flush what is left.
-    ///
-    /// A flush failure at shutdown spools the rows; the spool survives the
-    /// process and is replayed by the next start.
-    pub async fn run(mut self, mut receiver: mpsc::Receiver<TableRow>) {
+    /// Consume rows until the channel closes or `shutdown` flips, then spool
+    /// whatever is left.
+    pub async fn run(
+        mut self,
+        mut receiver: mpsc::Receiver<TableRow>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
         let mut buffers = Buffers::default();
-        let mut healthy = true;
         let mut ticker = interval(self.flush_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
+            let can_recv = !self.held && buffers.len() < self.memory_cap;
             tokio::select! {
-                maybe = receiver.recv() => {
+                biased;
+                _ = shutdown.changed() => break,
+                maybe = receiver.recv(), if can_recv => {
                     match maybe {
                         Some(row) => {
                             self.telemetry.set_queue_depth(receiver.len() as u64);
                             buffers.push(row);
                             if buffers.len() >= self.flush_max_rows {
-                                self.flush_or_spool(&mut buffers, &mut healthy).await;
+                                self.persist(&mut buffers).await;
                             }
                         }
                         None => break,
@@ -170,131 +372,156 @@ impl Writer {
                 }
                 _ = ticker.tick() => {
                     self.telemetry.set_queue_depth(receiver.len() as u64);
-                    self.housekeeping(&mut buffers, &mut healthy).await;
+                    self.housekeeping(&mut receiver, &mut buffers).await;
                 }
             }
         }
 
-        // The consumer is gone: try to drain the spool and flush the tail.
-        self.housekeeping(&mut buffers, &mut healthy).await;
-        if !buffers.is_empty() {
-            self.flush_or_spool(&mut buffers, &mut healthy).await;
+        // Stop accepting new rows and spool the tail. The consumer has been
+        // told to stop; anything still in the channel belongs in the spool.
+        while let Ok(row) = receiver.try_recv() {
+            buffers.push(row);
         }
-        if self.spool.has_files() {
-            warn!(
-                target: "sentinel::writer",
-                "stopping with spool files waiting in {}; they are replayed on the next start",
-                self.spool.dir().display()
-            );
-        } else {
-            debug!(target: "sentinel::writer", "writer stopped with an empty spool");
-        }
+        self.finalize(&mut buffers).await;
     }
 
     /// Ping, replay the spool and flush the buffers when ClickHouse is up.
-    async fn housekeeping(&mut self, buffers: &mut Buffers, healthy: &mut bool) {
-        if !*healthy {
-            match tokio::time::timeout(PING_TIMEOUT, self.store.ping()).await {
-                Ok(Ok(())) => {
-                    *healthy = true;
-                    self.telemetry.set_clickhouse_healthy(true);
-                    info!(
-                        target: "sentinel::writer",
-                        "ClickHouse answers again; replaying the spool"
-                    );
+    async fn housekeeping(
+        &mut self,
+        receiver: &mut mpsc::Receiver<TableRow>,
+        buffers: &mut Buffers,
+    ) {
+        self.refresh_spool_metrics();
+
+        if self.retry_due() {
+            if !self.healthy {
+                match self.ping().await {
+                    Ok(()) => {
+                        info!(
+                            target: "sentinel::writer",
+                            "ClickHouse answers again; replaying the spool"
+                        );
+                        self.reset_backoff();
+                    }
+                    Err(err) => {
+                        debug!(target: "sentinel::writer", "ClickHouse still down: {err:#}");
+                        self.schedule_ch_retry();
+                    }
                 }
-                Ok(Err(err)) => {
-                    debug!(target: "sentinel::writer", "ClickHouse still down: {err:#}");
-                }
-                Err(_) => {
-                    debug!(target: "sentinel::writer", "ClickHouse ping timed out");
+            }
+
+            if self.healthy {
+                if self.replay_spool(receiver).await {
+                    self.reset_backoff();
+                } else {
+                    self.mark_unhealthy("spool replay failed");
                 }
             }
         }
 
-        if *healthy && self.spool.has_files() {
-            *healthy = self.replay_spool().await;
+        if !buffers.is_empty() {
+            self.persist(buffers).await;
         }
+        self.enforce_memory_cap(buffers);
+        if self.held && buffers.is_empty() {
+            self.release_backpressure();
+        }
+        self.refresh_spool_metrics();
+    }
 
+    /// Flush to ClickHouse when it is healthy, otherwise spool.
+    async fn persist(&mut self, buffers: &mut Buffers) {
         if buffers.is_empty() {
             return;
         }
-        if *healthy {
-            self.flush_or_spool(buffers, healthy).await;
-        } else {
-            self.spool_buffers(buffers);
-        }
-    }
-
-    /// Flush the buffers; on a write error spool them and mark ClickHouse
-    /// unhealthy.
-    async fn flush_or_spool(&mut self, buffers: &mut Buffers, healthy: &mut bool) {
-        if buffers.is_empty() {
-            return;
-        }
-        match self.flush(buffers).await {
-            Ok(()) => {
-                buffers.clear();
-                if !*healthy {
-                    *healthy = true;
-                    self.telemetry.set_clickhouse_healthy(true);
+        if self.healthy && self.retry_due() {
+            match self.flush(buffers, FlushMode::Live).await {
+                Ok(()) => {
+                    self.reset_backoff();
+                    return;
+                }
+                Err(err) => {
+                    self.mark_unhealthy(&format!("{err:#}"));
                 }
             }
-            Err(err) => {
-                warn!(
-                    target: "sentinel::writer",
-                    "ClickHouse write failed ({err:#}); spooling {} rows",
-                    buffers.len()
-                );
-                *healthy = false;
-                self.telemetry.set_clickhouse_healthy(false);
-                self.spool_buffers(buffers);
-            }
         }
+        self.try_spool(buffers);
     }
 
-    /// Write the buffered rows; alerts are de-duplicated first so a replayed
-    /// batch cannot double-insert alerts.
-    async fn flush(&self, buffers: &mut Buffers) -> Result<()> {
-        let client = self.store.client();
-        insert_alerts(client, &mut buffers.alerts).await?;
-        insert_rows(client, "flows", &mut buffers.flows).await?;
-        insert_rows(client, "dns", &mut buffers.dns).await?;
-        insert_rows(client, "http", &mut buffers.http).await?;
-        insert_rows(client, "tls", &mut buffers.tls).await?;
-        insert_rows(client, "sensor_stats", &mut buffers.stats).await?;
-        self.telemetry.set_clickhouse_healthy(true);
+    /// Flush one buffer set with the currently healthy sink.
+    async fn flush(&self, buffers: &mut Buffers, mode: FlushMode) -> Result<()> {
+        let mut alerts = std::mem::take(&mut buffers.alerts);
+        alerts = dedupe_alerts(alerts);
+        let batch = match mode {
+            FlushMode::Live => Batch::AlertsLive(&alerts),
+            FlushMode::Replay => Batch::AlertsReplay {
+                sensor_id: &self.sensor_id,
+                rows: &alerts,
+            },
+        };
+        if let Err(err) = self.call(batch).await {
+            buffers.alerts = alerts;
+            return Err(err);
+        }
+
+        let flows = std::mem::take(&mut buffers.flows);
+        if let Err(err) = self.call(Batch::Flows(&flows)).await {
+            buffers.flows = flows;
+            return Err(err);
+        }
+
+        let dns = std::mem::take(&mut buffers.dns);
+        if let Err(err) = self.call(Batch::Dns(&dns)).await {
+            buffers.dns = dns;
+            return Err(err);
+        }
+
+        let http = std::mem::take(&mut buffers.http);
+        if let Err(err) = self.call(Batch::Http(&http)).await {
+            buffers.http = http;
+            return Err(err);
+        }
+
+        let tls = std::mem::take(&mut buffers.tls);
+        if let Err(err) = self.call(Batch::Tls(&tls)).await {
+            buffers.tls = tls;
+            return Err(err);
+        }
+
+        let stats = std::mem::take(&mut buffers.stats);
+        if let Err(err) = self.call(Batch::Stats(&stats)).await {
+            buffers.stats = stats;
+            return Err(err);
+        }
+
         Ok(())
     }
 
-    fn spool_buffers(&mut self, buffers: &mut Buffers) {
-        if buffers.is_empty() {
-            return;
-        }
-        let rows = buffers.drain();
-        match self.spool.write_batch(&rows) {
-            Ok(path) => {
-                self.telemetry.record_spooled_batch();
-                info!(
-                    target: "sentinel::writer",
-                    "spooled {} rows to {}",
-                    rows.len(),
-                    path.display()
-                );
-            }
-            Err(err) => {
-                warn!(
-                    target: "sentinel::writer",
-                    "cannot spool {} rows, they are lost: {err:#}",
-                    rows.len()
-                );
-            }
+    async fn call(&self, batch: Batch<'_>) -> Result<()> {
+        match tokio::time::timeout(self.operation_timeout, self.sink.insert(batch)).await {
+            Ok(result) => result,
+            Err(_) => bail!(
+                "ClickHouse operation timed out after {:?}",
+                self.operation_timeout
+            ),
         }
     }
 
-    /// Replay every spool file, oldest first. Returns `false` when ClickHouse
-    /// stopped accepting rows; the file that failed stays on disk.
-    async fn replay_spool(&mut self) -> bool {
+    async fn ping(&self) -> Result<()> {
+        match tokio::time::timeout(self.operation_timeout, self.sink.ping()).await {
+            Ok(result) => result,
+            Err(_) => bail!(
+                "ClickHouse ping timed out after {:?}",
+                self.operation_timeout
+            ),
+        }
+    }
+
+    /// Replay spool files, coalescing them into batches of `flush_max_rows`.
+    ///
+    /// Returns `false` when ClickHouse stopped accepting rows. Live rows win:
+    /// replay yields as soon as the live queue is non-empty.
+    async fn replay_spool(&mut self, receiver: &mut mpsc::Receiver<TableRow>) -> bool {
         let files = match self.spool.list() {
             Ok(files) => files,
             Err(err) => {
@@ -307,72 +534,338 @@ impl Writer {
             }
         };
 
-        for path in files {
-            let (_, entries) = match self.spool.read(&path) {
-                Ok(read) => read,
-                Err(err) => {
-                    warn!(
-                        target: "sentinel::writer",
-                        "cannot read the spool file {}, leaving it in place: {err:#}",
-                        path.display()
-                    );
-                    continue;
-                }
-            };
-            let (rows, errors) = spool::rows_from_entries(&entries, &self.sensor_id);
-            if errors > 0 {
-                warn!(
-                    target: "sentinel::writer",
-                    "skipped {errors} unparsable entries in {}",
-                    path.display()
-                );
+        let mut index = 0;
+        loop {
+            if !receiver.is_empty() {
+                return true;
             }
+
+            let mut rows = Vec::new();
+            let mut batch_files = Vec::new();
+            while rows.len() < self.flush_max_rows && index < files.len() {
+                let path = files[index].clone();
+                index += 1;
+                match self.spool.read(&path) {
+                    Ok((_, entries)) => {
+                        let (mut parsed, errors) =
+                            spool::rows_from_entries(&entries, &self.sensor_id);
+                        if errors > 0 {
+                            warn!(
+                                target: "sentinel::writer",
+                                "skipped {errors} unparsable entries in {}",
+                                path.display()
+                            );
+                        }
+                        rows.append(&mut parsed);
+                        batch_files.push(path);
+                    }
+                    Err(err) => {
+                        warn!(
+                            target: "sentinel::writer",
+                            "cannot read the spool file {}, skipping it: {err:#}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+
             if rows.is_empty() {
-                // Everything was unparsable: keep the file so an operator can
-                // inspect it, and move on to the next one.
+                if index >= files.len() {
+                    return true;
+                }
                 continue;
             }
 
             let mut buffers = Buffers::from_rows(rows);
-            if let Err(err) = self.flush(&mut buffers).await {
+            if let Err(err) = self.flush(&mut buffers, FlushMode::Replay).await {
                 warn!(
                     target: "sentinel::writer",
-                    "replay of {} failed ({err:#}); stopping the replay",
-                    path.display()
+                    "spool replay failed ({err:#}); the files stay on disk"
                 );
-                self.telemetry.set_clickhouse_healthy(false);
                 return false;
             }
-            if let Err(err) = self.spool.remove(&path) {
-                warn!(
-                    target: "sentinel::writer",
-                    "rows from {} were accepted but the file cannot be removed: {err:#}",
-                    path.display()
-                );
+            let removed = batch_files.len();
+            for path in batch_files {
+                if let Err(err) = self.spool.remove(&path) {
+                    warn!(
+                        target: "sentinel::writer",
+                        "rows from {} were accepted but the file cannot be removed: {err:#}",
+                        path.display()
+                    );
+                } else {
+                    self.telemetry.record_replayed_batch();
+                }
             }
-            self.telemetry.record_replayed_batch();
+            let stats = self.spool.stats().unwrap_or_default();
             info!(
                 target: "sentinel::writer",
-                "replayed the spool file {}",
-                path.display()
+                "replayed {removed} spool file(s) in one batch (spool left: {} bytes, {} files)",
+                stats.bytes,
+                stats.files
             );
+            self.refresh_spool_metrics();
+        }
+    }
+
+    /// Write the buffered rows to the spool.
+    fn try_spool(&mut self, buffers: &mut Buffers) -> SpoolOutcome {
+        if buffers.is_empty() {
+            return SpoolOutcome::Empty;
+        }
+        if self
+            .spool_retry_at
+            .is_some_and(|retry| Instant::now() < retry)
+        {
+            return SpoolOutcome::Failed;
         }
 
+        let rows = buffers.drain();
+        match self.spool.write_batch(&rows) {
+            Ok(path) => {
+                self.telemetry.record_spooled_batch();
+                let stats = self.spool.stats().unwrap_or_default();
+                info!(
+                    target: "sentinel::writer",
+                    "spooled {} rows to {} (spool: {} bytes, {} files)",
+                    rows.len(),
+                    path.display(),
+                    stats.bytes,
+                    stats.files
+                );
+                self.clear_spool_retry();
+                self.release_backpressure();
+                SpoolOutcome::Written
+            }
+            Err(SpoolError::Io(err)) => {
+                buffers.restore(rows);
+                self.telemetry.record_spool_write_failure();
+                warn!(
+                    target: "sentinel::writer",
+                    "cannot spool {} rows: {err:#}; keeping them in memory and retrying",
+                    buffers.len()
+                );
+                self.schedule_spool_retry();
+                SpoolOutcome::Failed
+            }
+            Err(SpoolError::Full { bytes, files }) => {
+                let mut alerts = Vec::new();
+                let mut dropped = 0u64;
+                for row in rows {
+                    if let TableRow::Alert(_) = &row {
+                        alerts.push(row);
+                    } else {
+                        dropped += 1;
+                    }
+                }
+                if dropped > 0 {
+                    self.telemetry.record_spool_dropped_non_alert(dropped);
+                    warn!(
+                        target: "sentinel::writer",
+                        "spool is full ({bytes} bytes, {files} files); dropped {dropped} non-alert rows, keeping {} alerts",
+                        alerts.len()
+                    );
+                }
+                if alerts.is_empty() {
+                    self.clear_spool_retry();
+                    return SpoolOutcome::Empty;
+                }
+                match self.spool.write_batch(&alerts) {
+                    Ok(path) => {
+                        self.telemetry.record_spooled_batch();
+                        let stats = self.spool.stats().unwrap_or_default();
+                        info!(
+                            target: "sentinel::writer",
+                            "spooled {} alerts to {} (spool: {} bytes, {} files)",
+                            alerts.len(),
+                            path.display(),
+                            stats.bytes,
+                            stats.files
+                        );
+                        self.clear_spool_retry();
+                        self.release_backpressure();
+                        SpoolOutcome::Written
+                    }
+                    Err(SpoolError::Full { .. }) => {
+                        buffers.restore(alerts);
+                        self.engage_backpressure();
+                        SpoolOutcome::Full
+                    }
+                    Err(SpoolError::Io(err)) => {
+                        buffers.restore(alerts);
+                        self.telemetry.record_spool_write_failure();
+                        warn!(
+                            target: "sentinel::writer",
+                            "cannot spool {} alerts: {err:#}; keeping them in memory",
+                            buffers.alerts.len()
+                        );
+                        self.schedule_spool_retry();
+                        SpoolOutcome::Failed
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bound the in-memory buffer: drop non-alerts first, never alerts.
+    fn enforce_memory_cap(&mut self, buffers: &mut Buffers) {
+        if buffers.len() <= self.memory_cap {
+            return;
+        }
+        let dropped = buffers.drop_non_alerts();
+        if dropped > 0 {
+            self.telemetry.record_spool_dropped_non_alert(dropped);
+            warn!(
+                target: "sentinel::writer",
+                "in-memory buffer over {} rows; dropped {dropped} non-alert rows",
+                self.memory_cap
+            );
+        }
+    }
+
+    /// Spool the tail at shutdown. ClickHouse is not contacted: the spool is
+    /// fast and survives the process, and the next start replays it.
+    async fn finalize(&mut self, buffers: &mut Buffers) {
+        if buffers.is_empty() {
+            self.refresh_spool_metrics();
+            return;
+        }
+
+        let deadline = Instant::now() + SHUTDOWN_SPOOL_TIMEOUT;
+        // Shutdown retries immediately instead of honouring the normal retry
+        // gate; the deadline below is the only bound.
+        self.spool_retry_at = None;
+        loop {
+            if buffers.is_empty() {
+                break;
+            }
+            match self.try_spool(buffers) {
+                SpoolOutcome::Written | SpoolOutcome::Empty => break,
+                SpoolOutcome::Full => {
+                    warn!(
+                        target: "sentinel::writer",
+                        "spool is full at shutdown; {} alerts could not be persisted",
+                        buffers.alerts.len()
+                    );
+                    break;
+                }
+                SpoolOutcome::Failed => {
+                    self.spool_retry_at = None;
+                    if Instant::now() >= deadline {
+                        warn!(
+                            target: "sentinel::writer",
+                            "cannot spool {} rows at shutdown; they are lost",
+                            buffers.len()
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(200)).await;
+                }
+            }
+        }
+
+        self.refresh_spool_metrics();
+        if self.spool.has_files() {
+            info!(
+                target: "sentinel::writer",
+                "writer stopped with spool files in {}",
+                self.spool.dir().display()
+            );
+        } else {
+            debug!(target: "sentinel::writer", "writer stopped with an empty spool");
+        }
+    }
+
+    fn refresh_spool_metrics(&self) {
+        if let Ok(SpoolStats { bytes, files }) = self.spool.stats() {
+            self.telemetry.set_spool_stats(bytes, files as u64);
+        }
+    }
+
+    fn retry_due(&self) -> bool {
+        self.retry_at.is_none_or(|retry| Instant::now() >= retry)
+    }
+
+    fn reset_backoff(&mut self) {
+        self.healthy = true;
+        self.backoff = BACKOFF_INITIAL;
+        self.retry_at = None;
         self.telemetry.set_clickhouse_healthy(true);
-        true
+    }
+
+    fn mark_unhealthy(&mut self, reason: &str) {
+        let was_healthy = self.healthy;
+        self.healthy = false;
+        self.telemetry.set_clickhouse_healthy(false);
+        self.schedule_ch_retry();
+        if was_healthy {
+            warn!(
+                target: "sentinel::writer",
+                "ClickHouse write failed ({reason}); spooling until it recovers"
+            );
+        } else {
+            debug!(target: "sentinel::writer", "ClickHouse still failing: {reason}");
+        }
+    }
+
+    fn schedule_ch_retry(&mut self) {
+        self.retry_at = Some(Instant::now() + self.backoff);
+        self.backoff = (self.backoff * 2).min(self.backoff_max);
+    }
+
+    fn schedule_spool_retry(&mut self) {
+        self.spool_retry_at = Some(Instant::now() + self.spool_backoff);
+        self.spool_backoff = (self.spool_backoff * 2).min(SPOOL_RETRY_MAX);
+    }
+
+    fn clear_spool_retry(&mut self) {
+        self.spool_retry_at = None;
+        self.spool_backoff = SPOOL_RETRY_INITIAL;
+    }
+
+    fn engage_backpressure(&mut self) {
+        if self.held {
+            return;
+        }
+        self.held = true;
+        self.telemetry.record_spool_backpressure();
+        warn!(
+            target: "sentinel::writer",
+            "spool is full and alerts cannot be persisted; applying backpressure to the EVE consumer"
+        );
+    }
+
+    fn release_backpressure(&mut self) {
+        self.held = false;
     }
 }
 
-/// Insert alerts, skipping ids that already exist. `rows` is cleared on
-/// success; on failure it is left intact so the caller can spool it.
-async fn insert_alerts(client: &clickhouse::Client, rows: &mut Vec<AlertRow>) -> Result<()> {
+/// Insert alerts from a spool batch, skipping ids that already exist.
+///
+/// The lookup is restricted to the batch's time window (plus one minute on
+/// each side), which uses the `(sensor_id, ts)` sorting key instead of a full
+/// table scan. The batch itself is expected to be de-duplicated already; this
+/// filters rows a previous, partially successful replay may have stored.
+async fn insert_alerts_replay(
+    client: &clickhouse::Client,
+    sensor_id: &str,
+    rows: &[AlertRow],
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
 
+    let (min_ts, max_ts) = rows.iter().fold(
+        (DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC),
+        |(min, max), row| (min.min(row.ts), max.max(row.ts)),
+    );
+    let from = (min_ts - REPLAY_ALERT_WINDOW).timestamp_micros();
+    let to = (max_ts + REPLAY_ALERT_WINDOW).timestamp_micros();
+
     let ids: Vec<u64> = rows.iter().map(|row| row.alert_id).collect();
     let query = format!(
-        "SELECT alert_id FROM alerts WHERE alert_id IN ({})",
+        "SELECT DISTINCT alert_id FROM alerts WHERE sensor_id = ? \
+         AND ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') AND fromUnixTimestamp64Micro(?, 'UTC') \
+         AND alert_id IN ({})",
         ids.iter()
             .map(u64::to_string)
             .collect::<Vec<String>>()
@@ -380,6 +873,9 @@ async fn insert_alerts(client: &clickhouse::Client, rows: &mut Vec<AlertRow>) ->
     );
     let existing: HashSet<u64> = client
         .query(&query)
+        .bind(sensor_id)
+        .bind(from)
+        .bind(to)
         .fetch_all::<AlertId>()
         .await
         .context("cannot check alerts.alert_id for duplicates")?
@@ -387,22 +883,23 @@ async fn insert_alerts(client: &clickhouse::Client, rows: &mut Vec<AlertRow>) ->
         .map(|row| row.alert_id)
         .collect();
 
-    let before = rows.len();
     if !existing.is_empty() {
-        rows.retain(|row| !existing.contains(&row.alert_id));
         debug!(
             target: "sentinel::writer",
-            "skipped {} alerts that were already stored",
-            before - rows.len()
+            "skipped {} replay alerts that were already stored",
+            rows.iter()
+                .filter(|row| existing.contains(&row.alert_id))
+                .count()
         );
     }
-    if rows.is_empty() {
+    let filtered: Vec<&AlertRow> = rows
+        .iter()
+        .filter(|row| !existing.contains(&row.alert_id))
+        .collect();
+    if filtered.is_empty() {
         return Ok(());
     }
-
-    insert(client, "alerts", rows.iter()).await?;
-    rows.clear();
-    Ok(())
+    insert(client, "alerts", filtered.into_iter()).await
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
@@ -410,17 +907,12 @@ struct AlertId {
     alert_id: u64,
 }
 
-/// Insert one table's rows and clear the vector once ClickHouse accepted them.
-async fn insert_rows<T>(client: &clickhouse::Client, table: &str, rows: &mut Vec<T>) -> Result<()>
-where
-    T: clickhouse::RowOwned + clickhouse::RowWrite,
-{
-    if rows.is_empty() {
-        return Ok(());
-    }
-    insert(client, table, rows.iter()).await?;
-    rows.clear();
-    Ok(())
+/// Keep the first row per `alert_id` inside one batch.
+fn dedupe_alerts(rows: Vec<AlertRow>) -> Vec<AlertRow> {
+    let mut seen = HashSet::with_capacity(rows.len());
+    rows.into_iter()
+        .filter(|row| seen.insert(row.alert_id))
+        .collect()
 }
 
 async fn insert<'a, T>(
@@ -452,59 +944,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sentinel_eve::{Event, EventTypeMap};
-
-    fn fixture_rows() -> Vec<TableRow> {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/eve/alert.jsonl");
-        let text = std::fs::read_to_string(path).unwrap();
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                let event = Event::parse_line(line).unwrap();
-                crate::ingest::map_event(
-                    &event,
-                    "s",
-                    sentinel_eve::classify(&event, &EventTypeMap::builtin()),
-                    chrono::Duration::zero(),
-                )
-                .unwrap()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn buffers_round_trip_and_drain() {
-        let rows = fixture_rows();
-        let mut buffers = Buffers::from_rows(rows.clone());
-        assert_eq!(buffers.len(), rows.len());
-        assert_eq!(buffers.alerts.len(), rows.len());
-
-        let drained = buffers.drain();
-        assert_eq!(drained.len(), rows.len());
-        assert_eq!(buffers.len(), 0);
-        assert_eq!(buffers.alerts.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_zero_flush_max_rows_still_flushes() {
-        let config = Config {
-            storage: crate::config::StorageConfig {
-                clickhouse: crate::config::ClickHouseConfig {
-                    flush_max_rows: 0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Config::default()
-        };
-        let store = ClickHouseStore::connect(&crate::config::ClickHouseConfig::default())
-            .await
-            .unwrap();
-        let telemetry = Arc::new(Telemetry::new(1));
-        let writer = Writer::new(&config, Arc::new(store), telemetry);
-        assert_eq!(writer.flush_max_rows, 1);
-    }
-}
+mod tests;

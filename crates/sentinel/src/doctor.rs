@@ -18,10 +18,10 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -47,6 +47,8 @@ pub const EXPECTED_CLICKHOUSE_TABLES: [&str; 10] = [
 pub const MIN_RMEM_MAX: u64 = 16 * 1024 * 1024;
 /// Minimum `net.core.netdev_max_backlog` considered adequate.
 pub const MIN_NETDEV_MAX_BACKLOG: u64 = 8192;
+/// How long `suricata --build-info` may take before the doctor gives up.
+const BUILD_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Outcome of one check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -212,6 +214,13 @@ pub async fn collect(config: &Config) -> Report {
     let mut checks = Vec::new();
     let switches = &config.doctor.checks;
 
+    // `--build-info` starts Suricata once; run it at most once per report.
+    let build_info = if switches.capture || switches.suricata {
+        suricata_build_info(config).await
+    } else {
+        Err("the capture and suricata checks are disabled".to_owned())
+    };
+
     if switches.kernel_version {
         checks.push(check_kernel(config));
     }
@@ -219,10 +228,10 @@ pub async fn collect(config: &Config) -> Report {
         checks.push(check_interfaces(config));
     }
     if switches.capture {
-        checks.push(check_capture(config));
+        checks.push(check_capture(config, &build_info));
     }
     if switches.suricata {
-        checks.push(check_suricata(config));
+        checks.push(check_suricata(config, &build_info));
     }
     if switches.clickhouse {
         checks.push(check_clickhouse(config).await);
@@ -358,15 +367,18 @@ fn check_interfaces(config: &Config) -> Check {
 }
 
 /// Capture readiness: engine choice versus Suricata's build, promiscuous mode
-/// and the two sysctls that size the capture ring.
-fn check_capture(config: &Config) -> Check {
+/// and the two sysctls that size the capture ring. `build_info` is computed
+/// once by [`collect`].
+fn check_capture(config: &Config, build_info: &Result<String, String>) -> Check {
     let interface = config.capture_interface();
     let mode = config.capture.mode;
     let mut parts: Vec<String> = Vec::new();
     let mut status = Status::Pass;
 
-    let build_info = suricata_build_info(config);
-    let xdp_supported = build_info.as_deref().map(has_af_xdp).unwrap_or(false);
+    let xdp_supported = build_info
+        .as_ref()
+        .map(|text| has_af_xdp(text))
+        .unwrap_or(false);
 
     match mode {
         CaptureMode::AfPacket => parts.push("engine af-packet (always available)".to_owned()),
@@ -375,16 +387,29 @@ fn check_capture(config: &Config) -> Check {
         }
         CaptureMode::AfXdp => {
             status = Status::Fail;
-            parts.push(
-                "engine af-xdp requested but this Suricata build has no AF_XDP support".to_owned(),
-            );
+            let reason = match build_info {
+                Ok(_) => "this Suricata build has no AF_XDP support".to_owned(),
+                Err(err) => format!("cannot confirm AF_XDP support: {err}"),
+            };
+            parts.push(format!("engine af-xdp requested but {reason}"));
         }
         CaptureMode::Auto if xdp_supported => parts
             .push("engine auto: AF_XDP is compiled in, AF_PACKET remains the fallback".to_owned()),
-        CaptureMode::Auto => parts.push(
-            "engine auto: no AF_XDP in this Suricata build, capture falls back to AF_PACKET"
-                .to_owned(),
-        ),
+        CaptureMode::Auto => {
+            if let Err(err) = build_info {
+                if status == Status::Pass {
+                    status = Status::Warn;
+                }
+                parts.push(format!(
+                    "engine auto: cannot determine AF_XDP support ({err}); AF_PACKET works"
+                ));
+            } else {
+                parts.push(
+                    "engine auto: no AF_XDP in this Suricata build, capture falls back to AF_PACKET"
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     // Without a PCI/USB device node the interface has no driver to attach an
@@ -481,16 +506,43 @@ fn check_capture(config: &Config) -> Check {
     }
 }
 
-/// `suricata --build-info` output, or `None` when the binary cannot run.
-fn suricata_build_info(config: &Config) -> Option<String> {
+/// Run `suricata --build-info` once, with a timeout.
+async fn suricata_build_info(config: &Config) -> Result<String, String> {
     let binary = &config.suricata.binary;
     if !binary.is_file() {
-        return None;
+        return Err(format!(
+            "suricata binary {} is missing or not a regular file",
+            binary.display()
+        ));
     }
-    let output = Command::new(binary).arg("--build-info").output().ok()?;
+
+    let output = tokio::time::timeout(
+        BUILD_INFO_TIMEOUT,
+        tokio::process::Command::new(binary)
+            .arg("--build-info")
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "{} --build-info timed out after {}s",
+            binary.display(),
+            BUILD_INFO_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|err| format!("cannot run {} --build-info: {err}", binary.display()))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "{} --build-info exited with {}",
+            binary.display(),
+            output.status
+        ));
+    }
+
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    Some(text)
+    Ok(text)
 }
 
 /// Whether `suricata --build-info` mentions AF_XDP as available.
@@ -505,7 +557,7 @@ fn has_af_xdp(build_info: &str) -> bool {
     })
 }
 
-fn check_suricata(config: &Config) -> Check {
+fn check_suricata(config: &Config, build_info: &Result<String, String>) -> Check {
     let binary = &config.suricata.binary;
     if !binary.exists() {
         return Check {
@@ -525,33 +577,18 @@ fn check_suricata(config: &Config) -> Check {
         };
     }
 
-    let output = match Command::new(binary).arg("--build-info").output() {
-        Ok(output) => output,
+    let text = match build_info {
+        Ok(text) => text,
         Err(err) => {
             return Check {
                 name: "suricata",
                 status: Status::Fail,
-                detail: format!("cannot run {} --build-info: {err}", binary.display()),
+                detail: err.clone(),
             };
         }
     };
 
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-
-    if !output.status.success() {
-        return Check {
-            name: "suricata",
-            status: Status::Fail,
-            detail: format!(
-                "{} --build-info exited with {}",
-                binary.display(),
-                output.status
-            ),
-        };
-    }
-
-    match suricata_version(&text) {
+    match suricata_version(text) {
         Some((major, minor, patch)) if major >= 8 => Check {
             name: "suricata",
             status: Status::Pass,
@@ -692,6 +729,7 @@ fn check_permissions(config: &Config) -> Check {
         &config.paths.log_dir,
         &config.paths.run_dir,
         &config.paths.pcap_dir,
+        &config.storage.clickhouse.spool_dir,
     ] {
         if dir.is_dir() {
             match probe_writable(dir) {
@@ -702,7 +740,7 @@ fn check_permissions(config: &Config) -> Check {
                 let mode = metadata.permissions().mode();
                 if has_group_or_other_write(mode) {
                     warnings.push(format!(
-                        "{} mode {:04o} allows group/other writes (tighten it to 0700 for PCAP data)",
+                        "{} mode {:04o} allows group/other writes (tighten it for PCAP data)",
                         dir.display(),
                         mode & 0o7777
                     ));
@@ -723,16 +761,37 @@ fn check_permissions(config: &Config) -> Check {
         }
     }
 
-    match effective_uid() {
-        Some(0) => {}
-        Some(_) => match effective_caps() {
-            Some(caps) if caps & CAP_NET_RAW_MASK != 0 => {}
-            Some(_) => {
-                warnings.push("no CAP_NET_RAW (live capture needs root or cap_net_raw)".to_owned())
+    // Sentinel does not write PCAPs; Suricata does. We cannot know Suricata's
+    // uid/groups from here, so the verdict is derived from the directory mode
+    // and anything short of "certainly writable" is a warning with the
+    // operation the operator has to perform.
+    let ring = &config.capture.ring_dir;
+    if ring.is_dir() {
+        match fs::metadata(ring) {
+            Ok(metadata) => {
+                let mode = metadata.permissions().mode();
+                if suricata_write_uncertain(mode & 0o777, effective_uid()) {
+                    warnings.push(format!(
+                        "cannot confirm Suricata can write {} (mode {:04o}, owner {}:{}, sentinel uid {:?}); \
+                         add Suricata to the owning group and grant group write (e.g. sentinel-capture)",
+                        ring.display(),
+                        mode & 0o7777,
+                        metadata.uid(),
+                        metadata.gid(),
+                        effective_uid()
+                    ));
+                }
             }
-            None => warnings.push("cannot read CapEff from /proc/self/status".to_owned()),
-        },
-        None => warnings.push("cannot read Uid from /proc/self/status".to_owned()),
+            Err(err) => warnings.push(format!(
+                "cannot inspect {} to confirm Suricata can write it: {err}",
+                ring.display()
+            )),
+        }
+    } else if !ring.exists() {
+        warnings.push(format!(
+            "capture.ring_dir {} does not exist yet (Suricata creates it on start)",
+            ring.display()
+        ));
     }
 
     let status = if !problems.is_empty() {
@@ -750,7 +809,7 @@ fn check_permissions(config: &Config) -> Check {
     parts.extend(warnings);
     parts.extend(problems);
     let detail = if parts.is_empty() {
-        "directories writable, capture capability present".to_owned()
+        "directories writable; capture ring writable by Suricata".to_owned()
     } else {
         parts.join("; ")
     };
@@ -763,34 +822,41 @@ fn check_permissions(config: &Config) -> Check {
 }
 
 fn check_paths(config: &Config) -> Check {
-    let dir = &config.paths.pcap_dir;
-    if dir.is_dir() {
-        Check {
-            name: "paths",
-            status: Status::Pass,
-            detail: format!("{} exists", dir.display()),
-        }
-    } else if dir.exists() {
-        Check {
-            name: "paths",
-            status: Status::Fail,
-            detail: format!("{} exists but is not a directory", dir.display()),
-        }
-    } else if nearest_existing_ancestor(dir).is_some_and(is_writable_dir) {
-        Check {
-            name: "paths",
-            status: Status::Warn,
-            detail: format!(
-                "{} does not exist yet (the parent is writable; it is created on first use)",
+    let dirs = [
+        ("pcap", &config.paths.pcap_dir),
+        ("ring", &config.capture.ring_dir),
+        ("spool", &config.storage.clickhouse.spool_dir),
+    ];
+    let mut status = Status::Pass;
+    let mut parts: Vec<String> = Vec::new();
+
+    for (label, dir) in dirs {
+        if dir.is_dir() {
+            parts.push(format!("{label} {} exists", dir.display()));
+        } else if dir.exists() {
+            status = Status::Fail;
+            parts.push(format!("{label} {} is not a directory", dir.display()));
+        } else if nearest_existing_ancestor(dir).is_some_and(is_writable_dir) {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "{label} {} does not exist yet (the parent is writable; it is created on first use)",
                 dir.display()
-            ),
+            ));
+        } else {
+            status = Status::Fail;
+            parts.push(format!(
+                "{label} {} does not exist and cannot be created",
+                dir.display()
+            ));
         }
-    } else {
-        Check {
-            name: "paths",
-            status: Status::Fail,
-            detail: format!("{} does not exist and cannot be created", dir.display()),
-        }
+    }
+
+    Check {
+        name: "paths",
+        status,
+        detail: parts.join("; "),
     }
 }
 
@@ -798,8 +864,6 @@ fn check_paths(config: &Config) -> Check {
 const IFF_UP: u64 = 0x1;
 /// IFF_PROMISC from `net/if.h`.
 const IFF_PROMISC: u64 = 0x100;
-/// `CAP_NET_RAW` (bit 13).
-const CAP_NET_RAW_MASK: u64 = 1 << 13;
 
 /// Parse a sysfs `flags` value such as `0x1003`.
 fn parse_flags(text: &str) -> Option<u64> {
@@ -965,10 +1029,14 @@ fn effective_uid() -> Option<u32> {
     uid_from_status(&fs::read_to_string("/proc/self/status").ok()?)
 }
 
-fn effective_caps() -> Option<u64> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|line| line.starts_with("CapEff:"))?;
-    u64::from_str_radix(line["CapEff:".len()..].trim(), 16).ok()
+/// Whether it is impossible to prove (from the directory mode alone) that the
+/// Suricata process can write `dir`.
+///
+/// `mode` is the permission bits (`st_mode & 0o777`). Root can always write;
+/// a world-writable directory is writable by everyone. Anything else depends
+/// on the uid/gid Suricata runs as, which Sentinel cannot observe.
+fn suricata_write_uncertain(mode: u32, euid: Option<u32>) -> bool {
+    euid != Some(0) && mode & 0o002 == 0
 }
 
 fn available_interfaces() -> String {
@@ -1075,6 +1143,19 @@ mod tests {
         assert!(has_group_or_other_write(0o757));
         assert!(!has_group_or_other_write(0o700));
         assert!(!has_group_or_other_write(0o750));
+    }
+
+    #[test]
+    fn suricata_write_certainty_uses_mode_and_uid() {
+        // Root can write anything.
+        assert!(!suricata_write_uncertain(0o750, Some(0)));
+        // World-writable is certain regardless of uid.
+        assert!(!suricata_write_uncertain(0o777, Some(1000)));
+        // Group-owned but not world-writable: Sentinel cannot know Suricata's
+        // groups, so this is uncertain.
+        assert!(suricata_write_uncertain(0o770, Some(1000)));
+        assert!(suricata_write_uncertain(0o750, Some(1000)));
+        assert!(suricata_write_uncertain(0o750, None));
     }
 
     #[test]

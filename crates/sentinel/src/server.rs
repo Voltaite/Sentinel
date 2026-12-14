@@ -27,14 +27,24 @@ use axum::routing::get;
 use rust_embed::RustEmbed;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio::time::{Duration, sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::api;
-use crate::config::{ClickHouseConfig, Config};
+use crate::config::Config;
 use crate::consumer;
 use crate::store::ClickHouseStore;
-use crate::store::clickhouse_writer::Writer;
+use crate::store::clickhouse_writer::{ClickHouseSink, Writer};
 use crate::telemetry::Telemetry;
+
+/// How long the writer gets to spool its tail after SIGTERM/SIGINT.
+const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+/// First delay before retrying the ClickHouse schema migration.
+const SCHEMA_RETRY_INITIAL: Duration = Duration::from_secs(5);
+/// Upper bound for the schema migration retry.
+const SCHEMA_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long one migration attempt may take before it is abandoned and retried.
+const SCHEMA_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The WebUI staged by `build.rs` in `$OUT_DIR/web`.
 #[derive(RustEmbed)]
@@ -75,16 +85,14 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Build the ClickHouse client and bring the schema up to date.
+/// Bring the ClickHouse schema up to date.
 ///
-/// `serve` calls this before binding, so a fresh install works without a
-/// separate migration step and a broken schema stops startup instead of
-/// surfacing on the first request. The failure is logged here and returned;
-/// the CLI maps it to exit code `1`.
-async fn open_store(cfg: &ClickHouseConfig) -> Result<Arc<ClickHouseStore>> {
-    let store = ClickHouseStore::connect(cfg)
-        .await
-        .context("failed to build the ClickHouse client")?;
+/// `serve` no longer calls this before binding: ClickHouse may be down when
+/// the sensor boots, and the writer spools until it recovers. A background
+/// task retries with backoff and marks the sink ready once the migration
+/// succeeded. The failure is still returned to the caller so a test (and
+/// `doctor`/`replay`, which keep their strict contract) can assert it.
+async fn ensure_schema(store: &ClickHouseStore) -> Result<()> {
     match store.migrate().await {
         Ok(applied) if applied.is_empty() => {
             debug!(target: "sentinel::server", "ClickHouse schema is up to date");
@@ -104,7 +112,55 @@ async fn open_store(cfg: &ClickHouseConfig) -> Result<Arc<ClickHouseStore>> {
             return Err(err).context("failed to migrate the ClickHouse schema");
         }
     }
-    Ok(Arc::new(store))
+    Ok(())
+}
+
+/// Retry [`ensure_schema`] until it succeeds or the process shuts down.
+async fn schema_retry_loop(
+    store: Arc<ClickHouseStore>,
+    sink: Arc<ClickHouseSink>,
+    telemetry: Arc<Telemetry>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut delay = SCHEMA_RETRY_INITIAL;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let attempt = timeout(SCHEMA_OPERATION_TIMEOUT, ensure_schema(&store)).await;
+        match attempt {
+            Ok(Ok(())) => {
+                sink.set_ready(true);
+                telemetry.set_clickhouse_healthy(true);
+                info!(target: "sentinel::server", "ClickHouse schema is ready");
+                return;
+            }
+            Ok(Err(err)) => {
+                sink.set_ready(false);
+                telemetry.set_clickhouse_healthy(false);
+                warn!(
+                    target: "sentinel::server",
+                    "ClickHouse schema is not ready ({err:#}); retrying in {}s",
+                    delay.as_secs()
+                );
+            }
+            Err(_) => {
+                sink.set_ready(false);
+                telemetry.set_clickhouse_healthy(false);
+                warn!(
+                    target: "sentinel::server",
+                    "ClickHouse migration timed out after {}s; retrying in {}s",
+                    SCHEMA_OPERATION_TIMEOUT.as_secs(),
+                    delay.as_secs()
+                );
+            }
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            () = sleep(delay) => {}
+        }
+        delay = (delay * 2).min(SCHEMA_RETRY_MAX);
+    }
 }
 
 /// Bind `config.server.bind` and serve until the future is cancelled.
@@ -114,7 +170,12 @@ async fn open_store(cfg: &ClickHouseConfig) -> Result<Arc<ClickHouseStore>> {
 pub async fn serve(config: Config) -> Result<()> {
     crate::logging::init_tracing();
 
-    let store = open_store(&config.storage.clickhouse).await?;
+    let store = Arc::new(
+        ClickHouseStore::connect(&config.storage.clickhouse)
+            .await
+            .context("failed to build the ClickHouse client")?,
+    );
+    let sink = Arc::new(ClickHouseSink::new(Arc::clone(&store)));
     let web = resolve_web_source(&config);
     match &web {
         WebSource::Disk(path) => {
@@ -145,14 +206,20 @@ pub async fn serve(config: Config) -> Result<()> {
     let (sender, receiver) = mpsc::channel(queue_capacity);
     let (stop_tx, stop_rx) = watch::channel(false);
 
+    let mut schema = tokio::spawn(schema_retry_loop(
+        Arc::clone(&store),
+        Arc::clone(&sink),
+        Arc::clone(&telemetry),
+        stop_rx.clone(),
+    ));
     let consumer = tokio::spawn(consumer::run(
         Arc::clone(&config),
         sender,
         Arc::clone(&telemetry),
         stop_rx.clone(),
     ));
-    let writer = tokio::spawn(
-        Writer::new(&config, Arc::clone(&store), Arc::clone(&telemetry)).run(receiver),
+    let mut writer = tokio::spawn(
+        Writer::new(&config, sink, Arc::clone(&telemetry)).run(receiver, stop_rx.clone()),
     );
 
     let state = AppState {
@@ -169,14 +236,41 @@ pub async fn serve(config: Config) -> Result<()> {
         .await
         .context("HTTP server stopped with an error");
 
-    // Stop reading EVE first: the consumer drops its sender, the writer then
-    // drains the queue. A final failed flush lands in the spool directory.
+    // Stop reading EVE first: the consumer drops its sender. The writer then
+    // spools its tail; ClickHouse is not contacted on the shutdown path, so a
+    // hung or down server cannot make shutdown lose rows.
     let _ = stop_tx.send(true);
     if let Err(err) = consumer.await {
         warn!(target: "sentinel::server", "EVE consumer task ended abnormally: {err}");
     }
-    if let Err(err) = writer.await {
-        warn!(target: "sentinel::server", "ClickHouse writer task ended abnormally: {err}");
+    match timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer).await {
+        Ok(Ok(())) => info!(target: "sentinel::server", "writer stopped"),
+        Ok(Err(err)) => {
+            warn!(target: "sentinel::server", "ClickHouse writer task ended abnormally: {err}")
+        }
+        Err(_) => {
+            warn!(
+                target: "sentinel::server",
+                "writer did not stop within {}s; aborting it (rows it still holds are lost)",
+                WRITER_SHUTDOWN_TIMEOUT.as_secs()
+            );
+            writer.abort();
+            let _ = writer.await;
+        }
+    }
+    match timeout(
+        SCHEMA_OPERATION_TIMEOUT + Duration::from_secs(2),
+        &mut schema,
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(target: "sentinel::server", "schema task ended abnormally: {err}"),
+        Err(_) => {
+            warn!(target: "sentinel::server", "schema task did not stop in time; aborting it");
+            schema.abort();
+            let _ = schema.await;
+        }
     }
     info!(target: "sentinel::server", "ingest tasks stopped");
 
@@ -394,6 +488,7 @@ fn cache_control(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ClickHouseConfig;
 
     #[test]
     fn root_maps_to_index_html() {
@@ -500,8 +595,12 @@ mod tests {
             url: "http://127.0.0.1:1".to_owned(),
             ..ClickHouseConfig::default()
         };
-        let error = match open_store(&cfg).await {
-            Ok(_) => panic!("migration must fail"),
+        // `serve` retries the migration in the background instead of exiting;
+        // `ensure_schema` is the fallible step whose error is logged and
+        // returned, and it must not panic.
+        let store = ClickHouseStore::connect(&cfg).await.unwrap();
+        let error = match ensure_schema(&store).await {
+            Ok(()) => panic!("migration must fail"),
             Err(error) => error,
         };
         assert!(

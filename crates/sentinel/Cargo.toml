@@ -10,11 +10,13 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arc-swap.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clickhouse.workspace = true
 clap.workspace = true
 hex.workspace = true
+maxminddb.workspace = true
 # `interpolate-folder-path` lets build.rs stage `web/build` under `$OUT_DIR/web`
 # and the embed point at that absolute path instead of the source tree.
 # `debug-embed` keeps the assets in debug builds too; without it `rust-embed`
@@ -35,6 +37,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 utoipa.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

@@ -35,6 +35,16 @@ pub struct Telemetry {
     queue_depth: AtomicU64,
     /// Configured queue capacity.
     queue_capacity: u64,
+    /// Bytes currently held by the spool directory.
+    spool_bytes: AtomicU64,
+    /// Files currently in the spool directory.
+    spool_files: AtomicU64,
+    /// Non-alert rows dropped because the spool was full.
+    spool_dropped_non_alert: AtomicU64,
+    /// How often the writer stopped reading to apply backpressure.
+    spool_backpressure_count: AtomicU64,
+    /// Spool writes that failed at the filesystem level.
+    spool_write_failures: AtomicU64,
     /// EVE socket connected.
     eve_connected: AtomicBool,
     /// Last ClickHouse write succeeded.
@@ -89,6 +99,16 @@ pub struct Snapshot {
     pub queue_depth: u64,
     /// Queue capacity.
     pub queue_capacity: u64,
+    /// Bytes currently held by the spool directory.
+    pub spool_bytes: u64,
+    /// Files currently in the spool directory.
+    pub spool_files: u64,
+    /// Non-alert rows dropped because the spool was full.
+    pub spool_dropped_non_alert: u64,
+    /// How often the writer stopped reading to apply backpressure.
+    pub spool_backpressure_count: u64,
+    /// Spool writes that failed at the filesystem level.
+    pub spool_write_failures: u64,
     /// EVE socket state.
     pub eve_connected: bool,
     /// ClickHouse write state.
@@ -113,6 +133,11 @@ impl Telemetry {
             replayed_batches: AtomicU64::new(0),
             queue_depth: AtomicU64::new(0),
             queue_capacity,
+            spool_bytes: AtomicU64::new(0),
+            spool_files: AtomicU64::new(0),
+            spool_dropped_non_alert: AtomicU64::new(0),
+            spool_backpressure_count: AtomicU64::new(0),
+            spool_write_failures: AtomicU64::new(0),
             eve_connected: AtomicBool::new(false),
             clickhouse_healthy: AtomicBool::new(true),
             capture: RwLock::new(None),
@@ -170,9 +195,44 @@ impl Telemetry {
         self.replayed_batches.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Number of batches spooled so far.
+    #[must_use]
+    pub fn spooled_batches_total(&self) -> u64 {
+        self.spooled_batches.load(Ordering::Relaxed)
+    }
+
+    /// Number of failed spool writes so far.
+    #[must_use]
+    pub fn spool_write_failures_total(&self) -> u64 {
+        self.spool_write_failures.load(Ordering::Relaxed)
+    }
+
     /// Publish the current queue depth.
     pub fn set_queue_depth(&self, depth: u64) {
         self.queue_depth.store(depth, Ordering::Relaxed);
+    }
+
+    /// Publish the current spool size and file count.
+    pub fn set_spool_stats(&self, bytes: u64, files: u64) {
+        self.spool_bytes.store(bytes, Ordering::Relaxed);
+        self.spool_files.store(files, Ordering::Relaxed);
+    }
+
+    /// Count non-alert rows dropped because the spool was full.
+    pub fn record_spool_dropped_non_alert(&self, rows: u64) {
+        self.spool_dropped_non_alert
+            .fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// Count one transition into spool backpressure.
+    pub fn record_spool_backpressure(&self) {
+        self.spool_backpressure_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed spool write.
+    pub fn record_spool_write_failure(&self) {
+        self.spool_write_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Publish the EVE socket state.
@@ -204,6 +264,11 @@ impl Telemetry {
             replayed_batches: self.replayed_batches.load(Ordering::Relaxed),
             queue_depth: self.queue_depth.load(Ordering::Relaxed),
             queue_capacity: self.queue_capacity,
+            spool_bytes: self.spool_bytes.load(Ordering::Relaxed),
+            spool_files: self.spool_files.load(Ordering::Relaxed),
+            spool_dropped_non_alert: self.spool_dropped_non_alert.load(Ordering::Relaxed),
+            spool_backpressure_count: self.spool_backpressure_count.load(Ordering::Relaxed),
+            spool_write_failures: self.spool_write_failures.load(Ordering::Relaxed),
             eve_connected: self.eve_connected.load(Ordering::Relaxed),
             clickhouse_healthy: self.clickhouse_healthy.load(Ordering::Relaxed),
             capture: *self.capture.read().await,

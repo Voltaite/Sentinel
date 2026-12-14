@@ -68,6 +68,12 @@ pub const DEFAULT_EVE_SOCKET: &str = "/run/sentinel/eve.sock";
 pub const DEFAULT_DOCTOR_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Default minimum kernel major version (5, for eBPF/AF_XDP options).
 pub const DEFAULT_REQUIRED_KERNEL_MAJOR: u32 = 5;
+/// Default directory holding the offline `.mmdb` GeoIP databases.
+pub const DEFAULT_GEOIP_DIR: &str = "/var/lib/sentinel/geoip";
+/// GeoIP enrichment is on by default; with no database the columns stay empty.
+pub const DEFAULT_GEOIP_ENABLED: bool = true;
+/// Default GeoIP age threshold before the UI warns (PLAN.md §6.6: 45 days).
+pub const DEFAULT_GEOIP_WARNING_DAYS: u32 = 45;
 
 /// Root configuration document.
 ///
@@ -89,6 +95,8 @@ pub struct Config {
     pub paths: PathsConfig,
     /// Suricata process integration.
     pub suricata: SuricataConfig,
+    /// Offline GeoIP enrichment.
+    pub geoip: GeoIpConfig,
     /// Preflight checks run by `sentinel doctor`.
     pub doctor: DoctorConfig,
 }
@@ -375,6 +383,29 @@ impl Default for SuricataConfig {
     }
 }
 
+/// Offline GeoIP databases (PLAN.md §6.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct GeoIpConfig {
+    /// Directory searched for `*.mmdb` files; the newest city and ASN
+    /// databases are loaded.
+    pub dir: PathBuf,
+    /// When false, country/ASN columns stay empty and nothing is loaded.
+    pub enabled: bool,
+    /// Warn once the newest database is older than this many days.
+    pub warning_days: u32,
+}
+
+impl Default for GeoIpConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from(DEFAULT_GEOIP_DIR),
+            enabled: DEFAULT_GEOIP_ENABLED,
+            warning_days: DEFAULT_GEOIP_WARNING_DAYS,
+        }
+    }
+}
+
 /// `sentinel doctor` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -607,6 +638,13 @@ impl Config {
             problems.push("suricata.eve_socket: must not be empty".to_owned());
         }
 
+        if self.geoip.dir.as_os_str().is_empty() {
+            problems.push("geoip.dir: must not be empty".to_owned());
+        }
+        if self.geoip.warning_days == 0 {
+            problems.push("geoip.warning_days: must be greater than 0".to_owned());
+        }
+
         if self.doctor.required_kernel_major == 0 {
             problems.push("doctor.required_kernel_major: must be greater than 0".to_owned());
         }
@@ -732,6 +770,23 @@ mod tests {
 
         let err = Config::from_toml_str("[storage.clickhouse]\nspool_dir = \"\"\n").unwrap_err();
         assert!(err.to_string().contains("spool_dir"), "{err}");
+    }
+
+    #[test]
+    fn geoip_values_are_validated() {
+        let err = Config::from_toml_str("[geoip]\ndir = \"\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("geoip.dir"), "{err}");
+
+        let err = Config::from_toml_str("[geoip]\nwarning_days = 0\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("geoip.warning_days"), "{err}");
+
+        // A partial section keeps the other defaults.
+        let config = Config::from_toml_str("[geoip]\nwarning_days = 30\n").unwrap();
+        assert_eq!(config.geoip.warning_days, 30);
+        assert_eq!(config.geoip.dir, PathBuf::from(DEFAULT_GEOIP_DIR));
+        assert!(config.geoip.enabled);
     }
 
     #[test]

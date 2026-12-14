@@ -26,6 +26,8 @@ const TEST_DATABASE: &str = "sentinel_p1_test";
 const E2E_DATABASE: &str = "sentinel_p1_e2e";
 /// Dedicated database for the concurrent migration test.
 const CONCURRENT_DATABASE: &str = "sentinel_p2_concurrent";
+/// Dedicated database for the lock ownership test.
+const LOCK_DATABASE: &str = "sentinel_p2_lock";
 
 const EXPECTED_TABLES: [&str; 10] = [
     "alerts",
@@ -97,7 +99,13 @@ async fn migrate_creates_schema_and_is_idempotent() {
     store.ping().await.unwrap();
 
     let first_run = store.migrate().await.unwrap();
-    assert_eq!(first_run, vec!["0001_schema.sql".to_owned()]);
+    assert_eq!(
+        first_run,
+        vec![
+            "0001_schema.sql".to_owned(),
+            "0002_alert_criticality.sql".to_owned()
+        ]
+    );
 
     let tables = store.list_tables().await.unwrap();
     for table in EXPECTED_TABLES {
@@ -138,9 +146,9 @@ async fn migrate_creates_schema_and_is_idempotent() {
     println!("tables: {tables:?}");
 }
 
-/// Two processes migrating the same empty database must not both apply the
-/// schema: one applies it, the other waits on the ClickHouse lock and sees a
-/// no-op.
+/// Two independent clients migrating the same empty database must not both
+/// apply the schema: one applies it, the other waits on the ClickHouse lock
+/// and sees a no-op. The lock row is owned by a token and removed on release.
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server"]
 async fn concurrent_migrations_apply_once() {
@@ -155,24 +163,112 @@ async fn concurrent_migrations_apply_once() {
         .unwrap();
     let second = ClickHouseStore::connect(&ch).await.unwrap();
 
-    let (left, right) = tokio::join!(first.migrate(), second.migrate());
-    let left = left.unwrap();
-    let right = right.unwrap();
-    let applied = left.len() + right.len();
-    assert_eq!(
-        applied, 1,
-        "exactly one process must apply 0001, got {left:?} and {right:?}"
-    );
-    assert!(left.is_empty() || right.is_empty());
+    let left_task = tokio::spawn(async move { first.migrate().await });
+    let right_task = tokio::spawn(async move { second.migrate().await });
+    let left = left_task.await.unwrap().unwrap();
+    let right = right_task.await.unwrap().unwrap();
 
-    let rows: u64 = first
+    // Each migration file may have been applied by only one caller.
+    assert_eq!(
+        left.len() + right.len(),
+        2,
+        "0001 and 0002 must be applied exactly once, got {left:?} and {right:?}"
+    );
+    let mut union: Vec<&str> = left
+        .iter()
+        .chain(right.iter())
+        .map(String::as_str)
+        .collect();
+    union.sort_unstable();
+    assert_eq!(union, ["0001_schema.sql", "0002_alert_criticality.sql"]);
+    assert!(
+        left.is_empty() || right.is_empty(),
+        "one caller must wait and apply nothing"
+    );
+
+    let probe = ClickHouseStore::connect(&ch).await.unwrap();
+    let rows: u64 = probe
         .bootstrap_client()
         .query("SELECT count(DISTINCT version) FROM ?.schema_migrations")
         .bind(clickhouse::sql::Identifier(CONCURRENT_DATABASE))
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(rows, 1, "schema_migrations must record 0001 once");
+    assert_eq!(rows, 2, "schema_migrations must record each file once");
+    assert_eq!(
+        probe.migration_lock_owner().await.unwrap(),
+        None,
+        "the lock row must be released"
+    );
+}
+
+/// A live lock is respected; an expired lock (updated_at older than the TTL)
+/// is taken over and its stale owner row is purged.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn a_live_lock_blocks_and_a_stale_lock_is_taken_over() {
+    let ch = test_config_for(LOCK_DATABASE);
+    let store = ClickHouseStore::connect(&ch).await.unwrap();
+    store
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(LOCK_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let client = store.bootstrap_client();
+    let query = |sql: &'static str| {
+        client
+            .query(sql)
+            .bind(clickhouse::sql::Identifier(LOCK_DATABASE))
+    };
+
+    // A live owner: migrate must wait (and we cancel it) without stealing.
+    query(
+        "INSERT INTO ?.schema_migrations_lock (name, owner, updated_at) \
+         VALUES ('migration', 'live-owner', now64(3, 'UTC'))",
+    )
+    .execute()
+    .await
+    .unwrap();
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap().as_deref(),
+        Some("live-owner")
+    );
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(2), store.migrate()).await;
+    assert!(waited.is_err(), "migrate must wait for a live lock");
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap().as_deref(),
+        Some("live-owner"),
+        "a live lock must not be stolen"
+    );
+    query("DELETE FROM ?.schema_migrations_lock WHERE name = 'migration'")
+        .execute()
+        .await
+        .unwrap();
+
+    // An expired owner: migrate takes over, applies nothing (already
+    // migrated), and clears the stale row on release.
+    query(
+        "INSERT INTO ?.schema_migrations_lock (name, owner, updated_at) \
+         VALUES ('migration', 'stale-owner', now64(3, 'UTC') - INTERVAL 10 MINUTE)",
+    )
+    .execute()
+    .await
+    .unwrap();
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap().as_deref(),
+        Some("stale-owner")
+    );
+    let applied = store.migrate().await.unwrap();
+    assert!(applied.is_empty(), "schema was already migrated");
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap(),
+        None,
+        "the stale row must be purged and the new claim released"
+    );
 }
 
 /// One row of the alert check query.

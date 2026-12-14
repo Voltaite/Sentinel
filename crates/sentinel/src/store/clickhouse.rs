@@ -15,7 +15,7 @@
 use anyhow::{Context, Result};
 use clickhouse::sql::Identifier;
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::config::ClickHouseConfig;
 
@@ -25,23 +25,34 @@ const DATABASE_PLACEHOLDER: &str = "{{database}}";
 ///
 /// The lock lives in ClickHouse rather than in a local file so two processes
 /// (a `serve` restart overlapping the old process, a `doctor`/`replay` run
-/// against the same database) serialise on one object. ClickHouse DDL on a
-/// name is atomic: exactly one `CREATE TABLE` succeeds and the other gets
-/// `TABLE_ALREADY_EXISTS`.
+/// against the same database) serialise on one object. The table keeps one
+/// logical row (`name = 'migration'`) with an owner token and `updated_at`;
+/// `ReplacingMergeTree(updated_at)` means "the newest claim wins", and a
+/// reader uses `FINAL` so unmerged parts still produce the same answer.
 const LOCK_TABLE: &str = "schema_migrations_lock";
-/// A lock older than this is considered left behind by a crashed process.
-const LOCK_STALE_SECS: u64 = 300;
+/// The single row key in the lock table.
+const LOCK_NAME: &str = "migration";
+/// A lock whose `updated_at` is older than this is considered abandoned.
+const LOCK_TTL_SECS: u64 = 300;
 /// How long to wait for another process to finish migrating.
 const LOCK_TIMEOUT_SECS: u64 = 60;
 /// Poll interval while waiting for the lock.
 const LOCK_POLL_MILLIS: u64 = 250;
+/// Wait after publishing a claim so concurrent claimants agree on the winner.
+const LOCK_SETTLE_MILLIS: u64 = 300;
 
 /// ClickHouse migrations, embedded in compile-time order (file-name order).
 /// Add new files here as well as under `migrations/clickhouse/`.
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "0001_schema.sql",
-    include_str!("../../migrations/clickhouse/0001_schema.sql"),
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_schema.sql",
+        include_str!("../../migrations/clickhouse/0001_schema.sql"),
+    ),
+    (
+        "0002_alert_criticality.sql",
+        include_str!("../../migrations/clickhouse/0002_alert_criticality.sql"),
+    ),
+];
 
 /// ClickHouse-backed telemetry storage.
 pub struct ClickHouseStore {
@@ -92,16 +103,26 @@ impl ClickHouseStore {
         self.ensure_database().await?;
         self.ensure_migrations_table().await?;
 
-        self.acquire_migration_lock().await?;
-        let outcome = self.apply_pending_migrations().await;
-        self.release_migration_lock().await;
+        let token = lock_token();
+        self.acquire_migration_lock(&token).await?;
+        let outcome = self.apply_pending_migrations(&token).await;
+        self.release_migration_lock(&token).await;
 
         outcome
     }
 
+    /// Owner of the current migration lock, if any.
+    ///
+    /// Exposed for the concurrency integration test; not part of the supported
+    /// API.
+    #[doc(hidden)]
+    pub async fn migration_lock_owner(&self) -> Result<Option<String>> {
+        Ok(self.current_lock().await?.map(|lock| lock.owner))
+    }
+
     /// Apply the files that are still missing. Callers must hold the migration
     /// lock.
-    async fn apply_pending_migrations(&self) -> Result<Vec<String>> {
+    async fn apply_pending_migrations(&self, token: &str) -> Result<Vec<String>> {
         let applied = self.applied_migrations().await?;
         let mut newly_applied = Vec::new();
 
@@ -109,6 +130,10 @@ impl ClickHouseStore {
             if applied.iter().any(|version| version == file) {
                 continue;
             }
+
+            // Refresh the heartbeat before a possibly slow file so a healthy
+            // holder is not mistaken for a crashed one.
+            self.refresh_lock(token).await?;
 
             let checksum = sha256_hex(sql);
             let statements = split_statements(sql, &self.database);
@@ -142,49 +167,95 @@ impl ClickHouseStore {
 
     /// Take the exclusive migration lock, waiting up to [`LOCK_TIMEOUT_SECS`].
     ///
-    /// A lock table older than [`LOCK_STALE_SECS`] is treated as a crash
-    /// leftover and dropped once, then acquisition is retried.
-    async fn acquire_migration_lock(&self) -> Result<()> {
-        let attempts = LOCK_TIMEOUT_SECS * 1000 / LOCK_POLL_MILLIS;
-        for _ in 0..attempts {
-            match self.create_lock_table().await {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    if !is_lock_conflict(&err) {
-                        return Err(err).context("failed to create the migration lock");
-                    }
-                    if self.lock_is_stale().await? {
-                        warn!(
-                            target: "sentinel::clickhouse",
-                            "dropping a stale {} lock left by a crashed migration",
-                            LOCK_TABLE
-                        );
-                        self.bootstrap
-                            .query("DROP TABLE IF EXISTS ?.?")
-                            .bind(Identifier(&self.database))
-                            .bind(Identifier(LOCK_TABLE))
-                            .execute()
-                            .await
-                            .context("failed to drop the stale migration lock")?;
-                        continue;
+    /// The algorithm is a small lease:
+    ///
+    /// 1. Read the newest row (`FINAL`).
+    /// 2. If it is ours and not expired, the lock is held.
+    /// 3. If it is someone else's and not expired, wait.
+    /// 4. Otherwise publish a claim, wait [`LOCK_SETTLE_MILLIS`] and read
+    ///    again. Concurrent claims order by `(updated_at, owner)`, so both
+    ///    processes see the same winner; the loser keeps waiting.
+    async fn acquire_migration_lock(&self, token: &str) -> Result<()> {
+        self.ensure_lock_table().await?;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(LOCK_TIMEOUT_SECS);
+
+        loop {
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "another process is still migrating {} (lock table {LOCK_TABLE} is held); \
+                     waited {LOCK_TIMEOUT_SECS}s",
+                    self.database
+                );
+            }
+
+            let now_ms = unix_millis();
+            match self.current_lock().await? {
+                Some(lock) if lock.owner == token => {
+                    if lock_expired(now_ms, lock.updated_ms, LOCK_TTL_SECS) {
+                        // Our own claim is older than the lease; refresh it.
+                        self.insert_lock(token).await?;
+                    } else {
+                        return Ok(());
                     }
                 }
+                Some(lock) if !lock_expired(now_ms, lock.updated_ms, LOCK_TTL_SECS) => {
+                    // A live holder; wait for it to release or expire.
+                    debug!(
+                        target: "sentinel::clickhouse",
+                        "migration lock held by {}; waiting",
+                        lock.owner
+                    );
+                }
+                Some(_) => {
+                    // Expired owner: purge it, then publish our claim.
+                    self.purge_expired_lock(now_ms).await?;
+                    self.insert_lock(token).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(LOCK_SETTLE_MILLIS)).await;
+                    continue;
+                }
+                None => {
+                    self.insert_lock(token).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(LOCK_SETTLE_MILLIS)).await;
+                    continue;
+                }
             }
+
             tokio::time::sleep(std::time::Duration::from_millis(LOCK_POLL_MILLIS)).await;
         }
-
-        anyhow::bail!(
-            "another process is still migrating {} (lock table {LOCK_TABLE} is held); \
-             waited {LOCK_TIMEOUT_SECS}s",
-            self.database
-        )
     }
 
-    async fn create_lock_table(&self) -> Result<()> {
+    async fn ensure_lock_table(&self) -> Result<()> {
+        // A lock table left by an older schema (no `owner` column) cannot be
+        // used for ownership checks; drop it and recreate.
+        let columns = self
+            .bootstrap
+            .query("SELECT name FROM system.columns WHERE database = ? AND table = ?")
+            .bind(self.database.as_str())
+            .bind(LOCK_TABLE)
+            .fetch_all::<ColumnRow>()
+            .await
+            .context("failed to inspect the migration lock table")?;
+        if !columns.is_empty() && !columns.iter().any(|column| column.name == "owner") {
+            warn!(
+                target: "sentinel::clickhouse",
+                "replacing the legacy {} lock table (no owner column)",
+                LOCK_TABLE
+            );
+            self.bootstrap
+                .query("DROP TABLE IF EXISTS ?.?")
+                .bind(Identifier(&self.database))
+                .bind(Identifier(LOCK_TABLE))
+                .execute()
+                .await
+                .context("failed to drop the legacy migration lock table")?;
+        }
+
         self.bootstrap
             .query(
-                "CREATE TABLE ?.? \
-                 (holder String, acquired_at DateTime DEFAULT now()) ENGINE = Memory",
+                "CREATE TABLE IF NOT EXISTS ?.? \
+                 (name String, owner String, updated_at DateTime64(3, 'UTC') DEFAULT now64(3)) \
+                 ENGINE = ReplacingMergeTree(updated_at) ORDER BY name",
             )
             .bind(Identifier(&self.database))
             .bind(Identifier(LOCK_TABLE))
@@ -193,44 +264,86 @@ impl ClickHouseStore {
             .context("CREATE TABLE for the migration lock failed")
     }
 
-    async fn lock_is_stale(&self) -> Result<bool> {
+    /// Newest lock row, if the table has one.
+    async fn current_lock(&self) -> Result<Option<LockRow>> {
         let rows = self
             .bootstrap
             .query(
-                "SELECT toUnixTimestamp(metadata_modification_time) AS modified \
-                 FROM system.tables WHERE database = ? AND name = ?",
+                "SELECT owner, toUnixTimestamp64Milli(updated_at) AS updated_ms \
+                 FROM ?.? FINAL WHERE name = ? ORDER BY updated_at DESC, owner DESC LIMIT 1",
             )
-            .bind(self.database.as_str())
-            .bind(LOCK_TABLE)
+            .bind(Identifier(&self.database))
+            .bind(Identifier(LOCK_TABLE))
+            .bind(LOCK_NAME)
             .fetch_all::<LockRow>()
             .await
             .context("failed to inspect the migration lock")?;
-
-        let Some(row) = rows.into_iter().next() else {
-            // The other process released it between our two calls.
-            return Ok(true);
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or_default();
-        Ok(now.saturating_sub(u64::from(row.modified)) > LOCK_STALE_SECS)
+        Ok(rows.into_iter().next())
     }
 
-    async fn release_migration_lock(&self) {
-        if let Err(err) = self
-            .bootstrap
-            .query("DROP TABLE IF EXISTS ?.?")
+    async fn insert_lock(&self, token: &str) -> Result<()> {
+        self.bootstrap
+            .query(
+                "INSERT INTO ?.? (name, owner, updated_at) \
+                 VALUES (?, ?, now64(3, 'UTC'))",
+            )
             .bind(Identifier(&self.database))
             .bind(Identifier(LOCK_TABLE))
+            .bind(LOCK_NAME)
+            .bind(token)
+            .execute()
+            .await
+            .context("failed to publish the migration lock claim")
+    }
+
+    /// Delete owner rows whose lease expired. Only `updated_at` older than
+    /// the TTL is removed, so a live owner is never touched.
+    async fn purge_expired_lock(&self, now_ms: i64) -> Result<()> {
+        let cutoff = now_ms.saturating_sub(i64::try_from(LOCK_TTL_SECS * 1000).unwrap_or(i64::MAX));
+        self.bootstrap
+            .query(
+                "DELETE FROM ?.? WHERE name = ? \
+                 AND toUnixTimestamp64Milli(updated_at) < ?",
+            )
+            .bind(Identifier(&self.database))
+            .bind(Identifier(LOCK_TABLE))
+            .bind(LOCK_NAME)
+            .bind(cutoff)
+            .execute()
+            .await
+            .context("failed to purge an expired migration lock")
+    }
+
+    /// Extend our lease, refusing to continue if another owner took over.
+    async fn refresh_lock(&self, token: &str) -> Result<()> {
+        match self.current_lock().await? {
+            Some(lock) if lock.owner == token => self.insert_lock(token).await,
+            Some(lock) => anyhow::bail!(
+                "migration lock was taken over by {} while this process still needed it",
+                lock.owner
+            ),
+            None => anyhow::bail!("migration lock disappeared during migration"),
+        }
+    }
+
+    /// Release only our own lock row; a takeover by another process is left
+    /// untouched.
+    async fn release_migration_lock(&self, token: &str) {
+        if let Err(err) = self
+            .bootstrap
+            .query("DELETE FROM ?.? WHERE name = ? AND owner = ?")
+            .bind(Identifier(&self.database))
+            .bind(Identifier(LOCK_TABLE))
+            .bind(LOCK_NAME)
+            .bind(token)
             .execute()
             .await
         {
-            // The lock goes stale after LOCK_STALE_SECS, so a failure here
-            // delays the next migration instead of corrupting anything.
+            // The lease expires after LOCK_TTL_SECS, so a failure here delays
+            // the next migration instead of corrupting anything.
             warn!(
                 target: "sentinel::clickhouse",
-                "failed to drop the migration lock: {err:#}"
+                "failed to release the migration lock: {err:#}"
             );
         }
     }
@@ -303,17 +416,40 @@ impl ClickHouseStore {
     }
 }
 
-/// Whether a ClickHouse error means "that table already exists", i.e. another
-/// process holds the migration lock.
-fn is_lock_conflict(err: &anyhow::Error) -> bool {
-    let message = format!("{err:#}").to_ascii_lowercase();
-    message.contains("already exists") || message.contains("code: 57")
+/// One row of `system.columns`.
+#[derive(clickhouse::Row, Deserialize)]
+struct ColumnRow {
+    name: String,
 }
 
-/// One row of `system.tables` for the lock staleness probe.
+/// One row of `<database>.schema_migrations_lock`.
 #[derive(clickhouse::Row, Deserialize)]
 struct LockRow {
-    modified: u32,
+    owner: String,
+    updated_ms: i64,
+}
+
+/// A unique-enough owner token: process id plus a nanosecond timestamp.
+fn lock_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("{}-{nanos:x}", std::process::id())
+}
+
+/// Current wall-clock milliseconds since the Unix epoch.
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
+/// Whether a lock last refreshed at `updated_ms` is older than `ttl_secs`.
+fn lock_expired(now_ms: i64, updated_ms: i64, ttl_secs: u64) -> bool {
+    let ttl_ms = i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    now_ms.saturating_sub(updated_ms) > ttl_ms
 }
 
 /// One row of `<database>.schema_migrations`.
@@ -413,13 +549,18 @@ mod tests {
     }
 
     #[test]
-    fn lock_conflicts_are_recognised_from_the_error_text() {
-        let conflict = anyhow::anyhow!(
-            "CREATE TABLE for the migration lock failed: Code: 57. DB::Exception: \
-             Table sentinel.schema_migrations_lock already exists"
-        );
-        assert!(is_lock_conflict(&conflict));
-        let other = anyhow::anyhow!("connection refused");
-        assert!(!is_lock_conflict(&other));
+    fn lock_expiry_uses_the_ttl_and_tolerates_clock_skew() {
+        assert!(!lock_expired(1_000_000, 1_000_000, 300));
+        assert!(!lock_expired(1_300_000, 1_000_000, 300)); // exactly at the TTL
+        assert!(lock_expired(1_300_001, 1_000_000, 300));
+        assert!(!lock_expired(1_000_000, 1_500_000, 300)); // future timestamp
+    }
+
+    #[test]
+    fn lock_tokens_differ_between_calls() {
+        let first = lock_token();
+        let second = lock_token();
+        assert_ne!(first, second);
+        assert!(first.contains('-'));
     }
 }

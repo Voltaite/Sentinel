@@ -71,6 +71,15 @@ eve_socket = "/run/sentinel/eve.sock"
 # Optional rule reload command, e.g. "suricatasc -c reload-rules".
 # reload_command = "suricatasc -c reload-rules"
 
+[geoip]
+# Directory searched for *.mmdb files (MaxMind GeoLite2 or DB-IP Lite; the
+# legacy .dat format is not read). The newest city and ASN database are used.
+dir = "/var/lib/sentinel/geoip"
+# When false, country/ASN enrichment is skipped and the columns stay empty.
+enabled = true
+# Warn in the UI once the newest database is older than this many days.
+warning_days = 45
+
 [doctor]
 # 10 GiB.
 min_free_bytes = 10737418240

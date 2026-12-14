@@ -23,11 +23,22 @@
 //! [`crate::store::clickhouse_writer`]. Alerts apply backpressure (they must
 //! not be dropped by this stage); other event kinds are dropped when the queue
 //! is full, which is the documented behaviour for flow-heavy traffic.
+//!
+//! Alert events pass through [`crate::enrich::Enricher`]: `event_type` comes
+//! from the current `event_type_map`, and the alert gets its asset, GeoIP and
+//! rule metadata values. `stats` records are handled before that point (their
+//! counters feed `/sensor`), and every other kind returns an empty enrichment,
+//! so only alerts pay for the lookups. Enrichment never drops an event; a
+//! missing source only leaves its columns empty. GeoIP lookups without a
+//! database, or with an undecodable record, are counted and the totals are
+//! logged when the consumer stops; a failed asset or rule load is logged and
+//! retried. A background refresh loop re-reads the SQLite tables and the GeoIP
+//! directory, so an operator's edit reaches a running sensor without a restart.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use sentinel_eve::{Event, EventTypeMap};
+use sentinel_eve::Event;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
@@ -35,6 +46,7 @@ use tokio::time::{Duration, sleep};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
+use crate::enrich::{self, Enricher};
 use crate::ingest::{self, TableRow};
 use crate::telemetry::{CaptureCounters, Telemetry};
 
@@ -53,7 +65,11 @@ pub async fn run(
     telemetry: Arc<Telemetry>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let event_type_map = load_event_type_map(&config).await;
+    let enricher = Enricher::load(&config).await;
+    let refresher = tokio::spawn(enrich::refresh_loop(
+        Arc::clone(&enricher),
+        shutdown.clone(),
+    ));
     let max_line = usize::try_from(config.ingest.eve_max_line_bytes).unwrap_or(usize::MAX);
     let socket = &config.suricata.eve_socket;
     let mut reported_errors = 0u64;
@@ -198,12 +214,14 @@ pub async fn run(
                         continue;
                     }
 
-                    let event_type = sentinel_eve::classify(&event, &event_type_map);
-                    let Some(row) = ingest::map_event(
+                    let event_type = enricher.event_type(&event);
+                    let enrichment = enricher.enrich(&event);
+                    let Some(row) = ingest::map_event_with(
                         &event,
                         &config.sensor.id,
                         event_type,
                         chrono::Duration::zero(),
+                        Some(&enrichment),
                     ) else {
                         continue;
                     };
@@ -222,6 +240,16 @@ pub async fn run(
 
     telemetry.set_eve_connected(false);
     remove_socket(socket);
+
+    refresher.abort();
+    let stats = enricher.stats();
+    info!(
+        target: "sentinel::consumer",
+        "enrichment: {} alerts, {} GeoIP lookups degraded (no database), {} GeoIP lookups failed",
+        stats.alerts,
+        stats.geoip_degraded,
+        stats.geoip_errors
+    );
     debug!(target: "sentinel::consumer", "consumer stopped");
 }
 
@@ -363,21 +391,6 @@ fn lag_millis(event: &Event) -> u32 {
     let now = chrono::Utc::now();
     let lag = now.signed_duration_since(event.common().timestamp);
     u32::try_from(lag.num_milliseconds().max(0)).unwrap_or(u32::MAX)
-}
-
-/// Reuse the replay's SQLite-backed event type map so live classification and
-/// replay classification cannot drift.
-async fn load_event_type_map(config: &Config) -> EventTypeMap {
-    match crate::replay::load_event_type_map(config).await {
-        Ok(map) => map,
-        Err(err) => {
-            warn!(
-                target: "sentinel::consumer",
-                "cannot load the SQLite event type map ({err:#}); using the built-in table"
-            );
-            EventTypeMap::builtin()
-        }
-    }
 }
 
 #[cfg(test)]

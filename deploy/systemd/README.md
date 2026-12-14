@@ -1,22 +1,46 @@
 # Sentinel systemd 单元草案
 
-P1 只提供单元文件，不提供安装脚本（安装、打包属于 P4）。这里的路径与
+P1/P2 只提供单元文件，不提供安装脚本（安装、打包属于 P4）。这里的路径与
 `docs/PLAN.md` §11.1 的目录约定一致：
 
 | 路径 | 用途 |
 |---|---|
 | `/usr/bin/sentinel` | 单二进制（API + 嵌入的 WebUI） |
 | `/etc/sentinel/sentinel.toml` | 主配置（见 `config/sentinel.example.toml`） |
-| `/etc/sentinel/environment` | 可选环境变量文件（当前用于 ClickHouse 密码） |
 | `/var/lib/sentinel` | SQLite、spool、PCAP |
 | `/var/log/sentinel` | 日志 |
 | `/run/sentinel` | EVE socket、pid 文件 |
+
+ClickHouse 密码写在 TOML 的 `storage.clickhouse.password`。代码当前**不读**
+`SENTINEL_CLICKHOUSE_PASSWORD` 或 `/etc/sentinel/environment`；systemd
+credential 化属于后续阶段（见 `docs/PLAN.md` §6.11）。
 
 ## 文件
 
 - `sentinel.service`：Sentinel 主服务。
 - `suricata.service.d/sentinel.conf`：Suricata 的 resource drop-in。
 - `clickhouse-server.service.d/sentinel.conf`：ClickHouse 的 resource drop-in。
+
+## 抓包权限方案
+
+抓包在 Suricata，Sentinel 不再需要 `CAP_NET_RAW` / `CAP_NET_ADMIN`（单元里
+已移除）。两边通过专用组 `sentinel-capture` 共享两处路径：
+
+| 路径 | 属主/权限 | 说明 |
+|---|---|---|
+| `/run/sentinel` | `sentinel:sentinel-capture` `0750` | Suricata 需要穿过目录访问 socket |
+| EVE socket | `sentinel:sentinel-capture` `0660` | 进程按组创建 socket（代码侧属组处理在后续切片） |
+| `/var/lib/sentinel/pcap/ring` | `sentinel:sentinel-capture` `0750` | Suricata 写 PCAP |
+
+如果 Suricata 以 root 运行（Debian 默认单元即如此），它可以写 ring 目录，
+组权限只是纵深防御。如果发行版把 Suricata 降到 `suricata` 用户/组，需要：
+
+- 把该用户加入 `sentinel-capture`：`sudo usermod -aG sentinel-capture suricata`；
+- ring 目录对组可写（`0770` 或等价 ACL）。`0750` 只给组读和执行，
+  Suricata 降权后无法创建文件。
+
+`sentinel.service` 用 `Group=sentinel-capture` 启动，因此它创建的 EVE socket
+天然属于该组（socket 的 `0660` 由代码设置）。
 
 ## 安装
 
@@ -36,17 +60,18 @@ sudo systemctl enable --now sentinel.service
 ## 首次启动前
 
 ```sh
+sudo groupadd --system sentinel-capture
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin sentinel
-sudo install -d -o sentinel -g sentinel -m 0750 /var/lib/sentinel /var/log/sentinel /run/sentinel
+sudo install -d -o sentinel -g sentinel -m 0750 /var/lib/sentinel /var/log/sentinel
+sudo install -d -o sentinel -g sentinel-capture -m 0750 /run/sentinel
+sudo install -d -o sentinel -g sentinel-capture -m 0750 /var/lib/sentinel/pcap/ring
 sudo install -d -m 0750 /etc/sentinel
-sudo install -m 0640 -o root -g sentinel config/sentinel.example.toml /etc/sentinel/sentinel.toml
-# 可选：ClickHouse 密码走环境文件
-printf 'SENTINEL_CLICKHOUSE_PASSWORD=%s\n' 'change-me' | sudo tee /etc/sentinel/environment >/dev/null
-sudo chmod 0600 /etc/sentinel/environment
+sudo install -o root -g sentinel-capture -m 0640 \
+    config/sentinel.example.toml /etc/sentinel/sentinel.toml
+# ClickHouse 密码写进 TOML（文件组读权限已足够）：
+#   [storage.clickhouse]
+#   password = "..."
 ```
-
-`sentinel.service` 里的 `EnvironmentFile=-/etc/sentinel/environment` 带 `-`，
-文件不存在时启动不会失败；P1 的二进制尚未读取这个变量，接密码属于 P2。
 
 ## 校验
 
@@ -63,8 +88,9 @@ journalctl -u sentinel.service -f
 ## 未完成（后续阶段）
 
 - 安装脚本与打包（P4）。
-- secret 从 `EnvironmentFile` 迁到 `LoadCredential=` / keyring（P2，见
+- secret 从 TOML 迁到 `LoadCredential=` / keyring（后续阶段，见
   `sentinel.service` 内注释和 `docs/PLAN.md` §6.11）。
-- `sentinel` 用户和目录由安装脚本创建（P4）。
+- `sentinel` 用户、组和目录由安装脚本创建（P4）。
+- socket 属组（`chown sentinel:sentinel-capture`）在代码侧落地，属于 B 批。
 - `ProtectSystem=strict` 下如需写入 `/etc/sentinel`（配置 apply），P3 的写
   配置功能要单独列 `ReadWritePaths`。

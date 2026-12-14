@@ -10,6 +10,7 @@
 //!   `openapi`).
 //! - [`doctor`]: preflight checks against the local host.
 //! - [`ingest`]: EVE event to ClickHouse row mapping.
+//! - [`enrich`]: asset, GeoIP and rule-metadata lookups for alert rows.
 //! - [`consumer`]: the resident EVE socket consumer.
 //! - [`spool`]: on-disk batches waiting for a ClickHouse retry.
 //! - [`telemetry`]: counters shared between the ingest tasks and the API.
@@ -22,6 +23,7 @@ pub mod cli;
 pub mod config;
 pub mod consumer;
 pub mod doctor;
+pub mod enrich;
 pub mod ingest;
 pub mod logging;
 pub mod py;
