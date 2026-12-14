@@ -29,7 +29,7 @@ credential 化属于后续阶段（见 `docs/PLAN.md` §6.11）。
 | 路径 | 属主/权限 | 说明 |
 |---|---|---|
 | `/run/sentinel` | `sentinel:sentinel-capture` `0750` | Suricata 需要穿过目录访问 socket |
-| EVE socket | `sentinel:sentinel-capture` `0660` | 进程按组创建 socket（代码侧属组处理在后续切片） |
+| EVE socket | `sentinel:sentinel-capture` `0660` | `sentinel serve` 绑定后设 `0660` 并 `chown` 到 `suricata.socket_group`（默认 `sentinel-capture`） |
 | `/var/lib/sentinel/pcap/ring` | `sentinel:sentinel-capture` `0770` | Suricata 写 PCAP（非 root 时需要组写） |
 
 `/etc/sentinel` 也使用 `root:sentinel-capture 0750`，配置文件
@@ -43,7 +43,10 @@ credential 化属于后续阶段（见 `docs/PLAN.md` §6.11）。
 - ring 目录对组可写（安装命令用 `0770`，或等价 ACL）。
 
 `sentinel.service` 用 `Group=sentinel-capture` 启动，因此它创建的 EVE socket
-天然属于该组（socket 的 `0660` 由代码设置）。
+天然属于该组；代码仍会显式 `set_permissions 0660` 并按
+`[suricata].socket_group` `chown`，组不存在时只 warn（dev 机没有该组也能跑）。
+`sentinel serve` 还按 `[ingest].accept_uids` 用 `SO_PEERCRED` 校验连上来的
+对端 uid；默认空 = 不限制，生产建议填 `[0]` 或 Suricata 的运行 uid。
 
 ## 安装
 
@@ -94,6 +97,7 @@ journalctl -u sentinel.service -f
 - secret 从 TOML 迁到 `LoadCredential=` / keyring（后续阶段，见
   `sentinel.service` 内注释和 `docs/PLAN.md` §6.11）。
 - `sentinel` 用户、组和目录由安装脚本创建（P4）。
-- socket 属组（`chown sentinel:sentinel-capture`）在代码侧落地，属于 B 批。
 - `ProtectSystem=strict` 下如需写入 `/etc/sentinel`（配置 apply），P3 的写
   配置功能要单独列 `ReadWritePaths`。
+- `[auth]`（会话/token/Argon2）与 `[syslog]` 只有配置和校验，中间件/发送器
+  在下一片。

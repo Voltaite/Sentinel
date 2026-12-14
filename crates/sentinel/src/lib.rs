@@ -16,6 +16,7 @@
 //! - [`telemetry`]: counters shared between the ingest tasks and the API.
 //! - [`replay`]: the EVE/PCAP replay pipeline.
 //! - [`rules`]: rule source downloads, validation, version switching and reload.
+//! - [`pcap`]: alert-triggered PCAP extraction and its retention job.
 //! - [`server`]: the HTTP API and the embedded WebUI.
 //! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
 
@@ -27,6 +28,7 @@ pub mod doctor;
 pub mod enrich;
 pub mod ingest;
 pub mod logging;
+pub mod pcap;
 pub mod py;
 pub mod replay;
 pub mod rules;

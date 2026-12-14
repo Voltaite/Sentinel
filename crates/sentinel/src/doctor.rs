@@ -499,6 +499,52 @@ fn check_capture(config: &Config, build_info: &Result<String, String>) -> Check 
         }
     }
 
+    // The capture templates are rendered by `sentinel capture render`; a
+    // missing file means Suricata has no generated configuration yet. The
+    // check is structural (a full parse would run `suricata -T`, which the
+    // rules update path already does for a candidate ruleset).
+    let rendered = config.paths.run_dir.join("suricata.yaml");
+    match fs::read_to_string(&rendered) {
+        Ok(text) if text.contains("{{") => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "{} still contains template placeholders; rerun `sentinel capture render`",
+                rendered.display()
+            ));
+        }
+        Ok(text) if !text.contains("eve-log:") || !text.contains("outputs:") => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "{} does not look like a Suricata capture config (no outputs/eve-log); \
+                 rerun `sentinel capture render`",
+                rendered.display()
+            ));
+        }
+        Ok(_) => parts.push(format!("rendered Suricata config {}", rendered.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "no rendered Suricata config at {}; run `sentinel capture render`",
+                rendered.display()
+            ));
+        }
+        Err(err) => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "cannot read the rendered Suricata config {}: {err}",
+                rendered.display()
+            ));
+        }
+    }
+
     Check {
         name: "capture",
         status,

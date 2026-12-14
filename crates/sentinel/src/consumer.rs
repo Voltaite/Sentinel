@@ -35,6 +35,7 @@
 //! retried. A background refresh loop re-reads the SQLite tables and the GeoIP
 //! directory, so an operator's edit reaches a running sensor without a restart.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -74,13 +75,17 @@ pub async fn run(
     let socket = &config.suricata.eve_socket;
     let mut reported_errors = 0u64;
     let mut events_since_stats = 0u64;
+    // Only a process that actually bound the socket may unlink it on exit.
+    // Without this, a second Sentinel that failed to bind could delete the
+    // live instance's socket when it stops.
+    let mut bound_here = false;
 
     loop {
         if *shutdown.borrow() {
             break;
         }
 
-        let listener = match bind_eve_socket(socket).await {
+        let listener = match bind_eve_socket(&config).await {
             Ok(listener) => listener,
             Err(err) => {
                 warn!(
@@ -103,6 +108,7 @@ pub async fn run(
             "listening for Suricata EVE on {}",
             socket.display()
         );
+        bound_here = true;
 
         // Accept one Suricata connection at a time; unix_stream is a
         // single-client transport.
@@ -127,6 +133,29 @@ pub async fn run(
                 continue;
             }
         };
+
+        // SO_PEERCRED gives the connecting process's uid; when
+        // `ingest.accept_uids` is non-empty, anything else is disconnected
+        // before a single byte is read. The kernel reports the uid, so the
+        // peer cannot spoof it.
+        match peer_uid(&stream) {
+            Ok(Some(uid)) if !uid_allowed(&config.ingest.accept_uids, uid) => {
+                telemetry.record_rejected_peer();
+                warn!(
+                    target: "sentinel::consumer",
+                    "rejected EVE peer on {}: uid {uid} is not in ingest.accept_uids; rejected_peers={}",
+                    socket.display(),
+                    telemetry.rejected_peers_total()
+                );
+                continue;
+            }
+            Ok(_) => {}
+            Err(err) => warn!(
+                target: "sentinel::consumer",
+                "cannot read the peer uid on {}: {err}; accepting the connection",
+                socket.display()
+            ),
+        }
 
         telemetry.set_eve_connected(true);
         info!(
@@ -239,7 +268,15 @@ pub async fn run(
     }
 
     telemetry.set_eve_connected(false);
-    remove_socket(socket);
+    if bound_here {
+        remove_socket(socket);
+    } else {
+        debug!(
+            target: "sentinel::consumer",
+            "never bound {}; leaving the socket in place",
+            socket.display()
+        );
+    }
 
     refresher.abort();
     let stats = enricher.stats();
@@ -254,7 +291,14 @@ pub async fn run(
 }
 
 /// Bind the EVE listening socket, removing a stale socket file first.
-async fn bind_eve_socket(socket: &Path) -> std::io::Result<UnixListener> {
+///
+/// After a successful bind the socket gets mode `0660` and the configured
+/// group (`suricata.socket_group`), so Suricata can connect as a group member.
+/// Both steps are best effort: a missing group or a chown the process is not
+/// allowed to perform logs a warning and leaves the socket usable for the
+/// owner.
+async fn bind_eve_socket(config: &Config) -> std::io::Result<UnixListener> {
+    let socket = &config.suricata.eve_socket;
     if let Some(parent) = socket.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -283,8 +327,69 @@ async fn bind_eve_socket(socket: &Path) -> std::io::Result<UnixListener> {
     }
 
     let listener = UnixListener::bind(socket)?;
-    let _ = std::fs::set_permissions(socket, std::os::unix::fs::PermissionsExt::from_mode(0o660));
+    secure_socket(socket, &config.suricata.socket_group);
     Ok(listener)
+}
+
+/// Set the EVE socket's mode and group, logging (not hiding) failures.
+fn secure_socket(socket: &Path, group: &str) {
+    if let Err(err) = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660)) {
+        warn!(
+            target: "sentinel::consumer",
+            "cannot set mode 0660 on {}: {err}",
+            socket.display()
+        );
+    }
+    set_socket_group(socket, group);
+}
+
+/// Chown the socket to `group`. A group that does not exist is a warning, not
+/// an error: dev hosts without `sentinel-capture` keep the default ownership.
+fn set_socket_group(socket: &Path, group: &str) {
+    match nix::unistd::Group::from_name(group) {
+        Ok(Some(entry)) => {
+            if let Err(err) = nix::unistd::chown(socket, None, Some(entry.gid)) {
+                warn!(
+                    target: "sentinel::consumer",
+                    "cannot chown {} to group {group}: {err}",
+                    socket.display()
+                );
+            }
+        }
+        Ok(None) => warn!(
+            target: "sentinel::consumer",
+            "group {group} does not exist; leaving the owner of {} unchanged \
+             (create it with `groupadd --system {group}`)",
+            socket.display()
+        ),
+        Err(err) => warn!(
+            target: "sentinel::consumer",
+            "cannot look up group {group}: {err}; leaving the owner of {} unchanged",
+            socket.display()
+        ),
+    }
+}
+
+/// Whether `uid` may connect: an empty allow-list means any local user.
+fn uid_allowed(allowed: &[u32], uid: u32) -> bool {
+    allowed.is_empty() || allowed.contains(&uid)
+}
+
+/// Uid of the process on the other end of `stream`, from `SO_PEERCRED`.
+///
+/// Returns `None` on platforms without `SO_PEERCRED`; the caller then accepts
+/// the connection, matching the pre-check behaviour.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<Option<u32>> {
+    let credentials =
+        nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+            .map_err(std::io::Error::from)?;
+    Ok(Some(credentials.uid()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_uid(_stream: &UnixStream) -> std::io::Result<Option<u32>> {
+    Ok(None)
 }
 
 fn remove_socket(socket: &Path) {
@@ -477,5 +582,54 @@ mod tests {
 
         // The first event still made it through.
         assert!(receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn the_uid_allow_list_is_empty_by_default() {
+        assert!(uid_allowed(&[], 0));
+        assert!(uid_allowed(&[], 4242));
+        assert!(uid_allowed(&[0, 1000], 1000));
+        assert!(!uid_allowed(&[0, 1000], 4242));
+    }
+
+    #[tokio::test]
+    async fn peer_credentials_report_the_connecting_uid() {
+        let dir = std::env::temp_dir().join(format!("sentinel-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eve.sock");
+
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        // The test connects to its own listener, so SO_PEERCRED must name this
+        // process. `None` means the platform has no SO_PEERCRED.
+        let uid = peer_uid(&server).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(uid, Some(nix::unistd::Uid::current().as_raw()));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert_eq!(uid, None);
+
+        drop(client);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bound_socket_gets_mode_0660() {
+        let dir = std::env::temp_dir().join(format!("sentinel-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = Config::default();
+        config.suricata.eve_socket = dir.join("eve.sock");
+
+        let _listener = bind_eve_socket(&config).await.unwrap();
+        let mode = std::fs::metadata(&config.suricata.eve_socket)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o660);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

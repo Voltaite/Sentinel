@@ -43,6 +43,45 @@ ring_dir = "/var/lib/sentinel/pcap/ring"
 eve_max_line_bytes = 1048576
 # Bounded queue between the EVE consumer and the ClickHouse writer.
 queue_capacity = 8192
+# Peer uids allowed to connect to the EVE socket. Empty means any local user;
+# `sentinel serve` rejects every other uid and counts it.
+accept_uids = []
+
+[pcap]
+# Per-flow PCAP extraction. Configuration only in P2; the extractor that reads
+# these keys lands in the next slice.
+enabled = true
+# ring_dir is omitted: the alert-triggered ring reuses capture.ring_dir.
+# ring_dir = "/var/lib/sentinel/pcap/ring"
+flows_dir = "/var/lib/sentinel/pcap/flows"
+retention_days = 90
+# 100 GiB total budget for extracted captures.
+max_bytes = 107374182400
+# Stop extracting when the filesystem is 80% full.
+disk_high_watermark = 0.8
+# 50 MiB cap per extracted flow.
+per_flow_max_bytes = 52428800
+# Seconds of context around the trigger packet.
+extract_before_sec = 60
+extract_after_sec = 60
+# Full-traffic ring instead of alert-triggered captures (off by default).
+full_capture_ring = false
+
+[syslog]
+# Forward alerts to a remote collector. Configuration only in P2.
+enabled = false
+host = "127.0.0.1"
+port = 6514
+# "tls" (RFC 5425), "tcp" (RFC 6587) or "udp" (RFC 5426).
+protocol = "tls"
+# standard syslog facilities, e.g. "local0" or "daemon".
+facility = "local0"
+# Optional TLS material; tls_cert and tls_key must be set together.
+# tls_ca = "/etc/sentinel/syslog-ca.pem"
+# tls_cert = "/etc/sentinel/syslog-client.pem"
+# tls_key = "/etc/sentinel/syslog-client-key.pem"
+queue_capacity = 4096
+timeout_ms = 5000
 
 [storage.sqlite]
 path = "/var/lib/sentinel/sentinel.db"
@@ -55,6 +94,11 @@ password = ""
 # Flush the write queue every second or every 10k rows, whichever comes first.
 flush_interval_ms = 1000
 flush_max_rows = 10000
+# Spool cap: 2 GiB and 20000 files before non-alert rows are dropped.
+spool_max_bytes = 2147483648
+spool_max_files = 20000
+# Timeout for one ClickHouse operation (insert, select, ping).
+operation_timeout_ms = 10000
 # Batches ClickHouse could not accept are written here and replayed later.
 spool_dir = "/var/lib/sentinel/spool"
 
@@ -68,12 +112,26 @@ pcap_dir = "/var/lib/sentinel/pcap"
 binary = "/usr/bin/suricata"
 # UNIX stream socket for EVE JSON.
 eve_socket = "/run/sentinel/eve.sock"
+# Group the EVE socket is chowned to after binding (and the group sharing the
+# PCAP ring). A group that does not exist only logs a warning.
+socket_group = "sentinel-capture"
 # Suricata's `unix-command` socket; rule reloads and stats go through it.
 command_socket = "/var/run/suricata/suricata-command.socket"
 # Optional suricata.yaml for `suricata -T`; omit to use the binary's default.
 # config_path = "/etc/suricata/suricata.yaml"
 # Optional rule reload command, e.g. "suricatasc -c reload-rules".
 # reload_command = "suricatasc -c reload-rules"
+
+[auth]
+# Session cookie lifetime, in minutes (8 hours).
+session_ttl_minutes = 480
+# API token lifetime, in days.
+token_ttl_days = 90
+# Argon2id memory cost in KiB (19 MiB) and iteration count.
+argon2_memory_kib = 19456
+argon2_iterations = 2
+# Require authentication for /api/v1. The middleware lands in the next slice.
+require_auth = true
 
 [geoip]
 # Directory searched for *.mmdb files (MaxMind GeoLite2 or DB-IP Lite; the
@@ -106,6 +164,12 @@ max_failed_rules = 0
 # `suricata -T -S <candidate>` timeout.
 check_timeout_ms = 120000
 jitter_secs = 300
+# Reject a candidate below this fraction of the last accepted ruleset.
+min_rules_ratio = 0.5
+# Poll ruleset-stats for the candidate count; timeout means rollback.
+reload_settle_ms = 5000
+# Plain http:// source URLs are refused unless this is true.
+allow_insecure_http = false
 
 [[rules.sources]]
 name = "et/open"
@@ -116,6 +180,8 @@ format = "tar.gz"
 [[rules.sources]]
 name = "abuse.ch/feodotracker"
 url = "https://feodotracker.abuse.ch/downloads/ipblocklist.csv"
+# Sent as the Auth-Key header when the feed needs one; never logged.
+# auth_key = "..."
 enabled = true
 format = "feodo-csv"
 

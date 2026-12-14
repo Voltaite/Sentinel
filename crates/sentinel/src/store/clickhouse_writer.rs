@@ -15,7 +15,8 @@
 //!   files into one insert batch so a one-hour outage does not turn into
 //!   thousands of round trips. Live rows win over replay: replay pauses as
 //!   soon as the live queue is non-empty.
-//! - The spool is bounded (2 GiB / 20 000 files by default). When it is full,
+//! - The spool is bounded by `storage.clickhouse.spool_max_bytes` /
+//!   `spool_max_files` (2 GiB / 20 000 files by default). When it is full,
 //!   non-alert rows (`flows`, `dns`, `http`, `tls`, `sensor_stats`) are
 //!   dropped first and counted in telemetry; alerts are never dropped. If even
 //!   the alerts cannot be spooled the writer stops reading from the channel,
@@ -59,13 +60,8 @@ use crate::spool::{self, Spool, SpoolError, SpoolLimits, SpoolStats};
 use crate::store::ClickHouseStore;
 use crate::telemetry::Telemetry;
 
-/// Default timeout for one ClickHouse operation (insert, select, ping).
-///
-/// There is no `storage.clickhouse.operation_timeout_ms` key yet (adding it
-/// belongs to the configuration slice); the constant is deliberately the only
-/// place the default lives so the key can be threaded through later.
-pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
-
+/// Per-batch memory cap: twice the flush batch size, but at least 1024 rows.
+const MIN_MEMORY_CAP: usize = 1024;
 /// How much a failed ClickHouse operation waits before the next attempt.
 const BACKOFF_INITIAL: StdDuration = StdDuration::from_secs(1);
 /// Upper bound for the ClickHouse retry backoff.
@@ -78,6 +74,22 @@ const SPOOL_RETRY_MAX: StdDuration = StdDuration::from_secs(5);
 const REPLAY_ALERT_WINDOW: ChronoDuration = ChronoDuration::seconds(60);
 /// How long the shutdown path keeps retrying a failing spool write.
 const SHUTDOWN_SPOOL_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+
+/// Spool bounds taken from `[storage.clickhouse]`.
+fn spool_limits_from_config(config: &Config) -> SpoolLimits {
+    SpoolLimits {
+        max_bytes: config.storage.clickhouse.spool_max_bytes,
+        max_files: usize::try_from(config.storage.clickhouse.spool_max_files)
+            .unwrap_or(usize::MAX)
+            .max(1),
+    }
+}
+
+/// Timeout for one ClickHouse operation, from
+/// `storage.clickhouse.operation_timeout_ms`.
+fn operation_timeout_from_config(config: &Config) -> Duration {
+    Duration::from_millis(config.storage.clickhouse.operation_timeout_ms.max(1))
+}
 
 /// One borrowed batch handed to a [`BatchSink`].
 pub enum Batch<'a> {
@@ -314,6 +326,8 @@ pub struct Writer<S: BatchSink> {
     operation_timeout: Duration,
     memory_cap: usize,
     telemetry: Arc<Telemetry>,
+    /// Optional alert-triggered capture queue, wired by `serve`.
+    extract: Option<crate::pcap::ExtractQueue>,
     // Runtime state, owned by the single writer task.
     healthy: bool,
     held: bool,
@@ -333,18 +347,21 @@ impl<S: BatchSink> Writer<S> {
         let flush_max_rows = usize::try_from(config.storage.clickhouse.flush_max_rows)
             .unwrap_or(usize::MAX)
             .max(1);
-        let spool_limits = SpoolLimits::default();
         Self {
             sink,
-            spool: Spool::new(config.storage.clickhouse.spool_dir.clone(), spool_limits),
+            spool: Spool::new(
+                config.storage.clickhouse.spool_dir.clone(),
+                spool_limits_from_config(config),
+            ),
             sensor_id: config.sensor.id.clone(),
             flush_max_rows,
             flush_interval: Duration::from_millis(
                 config.storage.clickhouse.flush_interval_ms.max(1),
             ),
-            operation_timeout: DEFAULT_OPERATION_TIMEOUT,
-            memory_cap: flush_max_rows.saturating_mul(2).max(1024),
+            operation_timeout: operation_timeout_from_config(config),
+            memory_cap: flush_max_rows.saturating_mul(2).max(MIN_MEMORY_CAP),
             telemetry,
+            extract: None,
             healthy: true,
             held: false,
             backoff: BACKOFF_INITIAL,
@@ -362,6 +379,25 @@ impl<S: BatchSink> Writer<S> {
     #[must_use]
     pub fn corrupt_files_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.corrupt_files)
+    }
+
+    /// Give the writer the alert-triggered PCAP queue. The hook is optional:
+    /// without it (tests, `pcap.enabled = false`) alert inserts behave exactly
+    /// as before.
+    #[must_use]
+    pub fn with_extract_queue(mut self, queue: Option<crate::pcap::ExtractQueue>) -> Self {
+        self.extract = queue;
+        self
+    }
+
+    /// Hand successfully inserted alerts to the extractor without blocking.
+    fn submit_extractions(&self, alerts: &[AlertRow]) {
+        let Some(queue) = &self.extract else {
+            return;
+        };
+        for alert in alerts {
+            queue.submit(alert);
+        }
     }
 
     /// Consume rows until the channel closes or `shutdown` flips, then spool
@@ -500,6 +536,9 @@ impl<S: BatchSink> Writer<S> {
             buffers.alerts = alerts;
             return Err(err);
         }
+        // The alert rows are in ClickHouse; extraction is best-effort and
+        // never blocks this insert path.
+        self.submit_extractions(&alerts);
 
         let flows = std::mem::take(&mut buffers.flows);
         if let Err(err) = self.call(Batch::Flows(&flows)).await {
@@ -779,9 +818,12 @@ impl<S: BatchSink> Writer<S> {
         self.note_corrupt_reason(path, &format!("{err:#}"));
     }
 
-    /// Count and log one corrupt spool file with a free-form reason.
+    /// Count and log one corrupt spool file with a free-form reason. The count
+    /// is published both through the writer's handle (used by tests) and into
+    /// the shared telemetry snapshot.
     fn note_corrupt_reason(&self, path: &Path, reason: &str) {
         let count = self.corrupt_files.fetch_add(1, Ordering::Relaxed) + 1;
+        self.telemetry.record_spool_corrupt_file();
         warn!(
             target: "sentinel::writer",
             "quarantined corrupt spool file {} (#{count}): {reason}",
@@ -1076,3 +1118,56 @@ where
 
 #[cfg(test)]
 mod tests;
+
+/// Tests for the configuration keys this module reads; the main test suite
+/// lives in `tests.rs`.
+#[cfg(test)]
+mod config_limits_tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn flow_row() -> TableRow {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/eve/flow.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = text.lines().find(|line| line.starts_with('{')).unwrap();
+        let event = sentinel_eve::Event::parse_line(line).unwrap();
+        crate::ingest::map_event(
+            &event,
+            "s",
+            sentinel_eve::EventType::Other,
+            chrono::Duration::zero(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn spool_limits_and_operation_timeout_come_from_the_file() {
+        let mut config = Config::default();
+        config.storage.clickhouse.spool_max_files = 2;
+        config.storage.clickhouse.spool_max_bytes = 1 << 20;
+        config.storage.clickhouse.operation_timeout_ms = 250;
+
+        let limits = spool_limits_from_config(&config);
+        assert_eq!(limits.max_files, 2);
+        assert_eq!(limits.max_bytes, 1 << 20);
+        assert_eq!(
+            operation_timeout_from_config(&config),
+            Duration::from_millis(250)
+        );
+
+        // The writer's spool really stops at two files.
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-spool-max-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spool = Spool::new(dir.clone(), limits);
+        spool.write_batch(&[flow_row()]).unwrap();
+        spool.write_batch(&[flow_row()]).unwrap();
+        let err = spool.write_batch(&[flow_row()]).unwrap_err();
+        assert!(
+            matches!(err, SpoolError::Full { files: 2, .. }),
+            "expected the configured two-file cap: {err:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

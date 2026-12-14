@@ -59,10 +59,6 @@ pub const SPOOL_FORMAT_VERSION: u32 = 2;
 pub const SPOOL_FORMAT_V1: &str = "sentinel-spool/1";
 /// File extension of spool batches.
 pub const SPOOL_EXTENSION: &str = "jsonl";
-/// Default cap on the total bytes held by the spool (2 GiB).
-pub const DEFAULT_SPOOL_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Default cap on the number of spool files.
-pub const DEFAULT_SPOOL_MAX_FILES: usize = 20_000;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -78,8 +74,9 @@ pub struct SpoolLimits {
 impl Default for SpoolLimits {
     fn default() -> Self {
         Self {
-            max_bytes: DEFAULT_SPOOL_MAX_BYTES,
-            max_files: DEFAULT_SPOOL_MAX_FILES,
+            max_bytes: crate::config::DEFAULT_CLICKHOUSE_SPOOL_MAX_BYTES,
+            max_files: usize::try_from(crate::config::DEFAULT_CLICKHOUSE_SPOOL_MAX_FILES)
+                .unwrap_or(usize::MAX),
         }
     }
 }

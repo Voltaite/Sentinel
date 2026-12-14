@@ -46,6 +46,10 @@ pub struct Telemetry {
     spool_backpressure_count: AtomicU64,
     /// Spool writes that failed at the filesystem level.
     spool_write_failures: AtomicU64,
+    /// Corrupt spool files quarantined as `.bad`.
+    spool_corrupt_files: AtomicU64,
+    /// EVE socket connections rejected by the peer-uid check.
+    rejected_peers: AtomicU64,
     /// EVE socket connected.
     eve_connected: AtomicBool,
     /// Last ClickHouse write succeeded.
@@ -94,6 +98,19 @@ pub struct RuleSourceState {
     pub message: Option<String>,
 }
 
+/// A third-consecutive-failure alert for one rule source set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuleAlert {
+    /// Source name, or `pipeline` for a runner-level failure.
+    pub source: String,
+    /// Consecutive failed updates.
+    pub consecutive_failures: u32,
+    /// Last error text.
+    pub last_error: String,
+    /// When the next retry is expected.
+    pub next_retry: Option<DateTime<Utc>>,
+}
+
 /// Rule-management state shared with the API.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RuleState {
@@ -111,6 +128,8 @@ pub struct RuleState {
     pub last_error: Option<String>,
     /// Per-source state.
     pub sources: Vec<RuleSourceState>,
+    /// Recent third-failure alerts.
+    pub alerts: Vec<RuleAlert>,
 }
 
 /// A consistent read of the counters for one API response.
@@ -148,6 +167,10 @@ pub struct Snapshot {
     pub spool_backpressure_count: u64,
     /// Spool writes that failed at the filesystem level.
     pub spool_write_failures: u64,
+    /// Corrupt spool files quarantined as `.bad`.
+    pub spool_corrupt_files: u64,
+    /// EVE socket connections rejected by the peer-uid check.
+    pub rejected_peers: u64,
     /// EVE socket state.
     pub eve_connected: bool,
     /// ClickHouse write state.
@@ -177,6 +200,8 @@ impl Telemetry {
             spool_dropped_non_alert: AtomicU64::new(0),
             spool_backpressure_count: AtomicU64::new(0),
             spool_write_failures: AtomicU64::new(0),
+            spool_corrupt_files: AtomicU64::new(0),
+            rejected_peers: AtomicU64::new(0),
             eve_connected: AtomicBool::new(false),
             clickhouse_healthy: AtomicBool::new(true),
             capture: RwLock::new(None),
@@ -275,6 +300,22 @@ impl Telemetry {
         self.spool_write_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one corrupt spool file quarantined as `.bad`.
+    pub fn record_spool_corrupt_file(&self) {
+        self.spool_corrupt_files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one EVE socket connection rejected by the peer-uid check.
+    pub fn record_rejected_peer(&self) {
+        self.rejected_peers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of EVE peers rejected so far.
+    #[must_use]
+    pub fn rejected_peers_total(&self) -> u64 {
+        self.rejected_peers.load(Ordering::Relaxed)
+    }
+
     /// Publish the EVE socket state.
     pub fn set_eve_connected(&self, connected: bool) {
         self.eve_connected.store(connected, Ordering::Relaxed);
@@ -295,9 +336,21 @@ impl Telemetry {
         self.rules.write().await.next_run = next_run;
     }
 
-    /// Replace the rule-management state.
-    pub async fn set_rules_state(&self, state: RuleState) {
-        *self.rules.write().await = state;
+    /// Replace the rule-management state, keeping the alert history.
+    pub async fn set_rules_state(&self, mut state: RuleState) {
+        let mut current = self.rules.write().await;
+        state.alerts = current.alerts.clone();
+        *current = state;
+    }
+
+    /// Remember a third-failure alert, keeping the last 10.
+    pub async fn record_rule_alert(&self, alert: RuleAlert) {
+        let mut state = self.rules.write().await;
+        state.alerts.push(alert);
+        let excess = state.alerts.len().saturating_sub(10);
+        if excess > 0 {
+            state.alerts.drain(..excess);
+        }
     }
 
     /// Read the rule-management state.
@@ -324,6 +377,8 @@ impl Telemetry {
             spool_dropped_non_alert: self.spool_dropped_non_alert.load(Ordering::Relaxed),
             spool_backpressure_count: self.spool_backpressure_count.load(Ordering::Relaxed),
             spool_write_failures: self.spool_write_failures.load(Ordering::Relaxed),
+            spool_corrupt_files: self.spool_corrupt_files.load(Ordering::Relaxed),
+            rejected_peers: self.rejected_peers.load(Ordering::Relaxed),
             eve_connected: self.eve_connected.load(Ordering::Relaxed),
             clickhouse_healthy: self.clickhouse_healthy.load(Ordering::Relaxed),
             capture: *self.capture.read().await,
@@ -342,6 +397,8 @@ mod tests {
         telemetry.record_alert();
         telemetry.record_truncated_line();
         telemetry.record_pressure_drop();
+        telemetry.record_spool_corrupt_file();
+        telemetry.record_rejected_peer();
         telemetry.set_eve_connected(true);
         telemetry
             .record_capture(CaptureCounters {
@@ -361,6 +418,8 @@ mod tests {
         assert_eq!(snapshot.alerts_total, 1);
         assert_eq!(snapshot.truncated_lines, 1);
         assert_eq!(snapshot.dropped_under_pressure, 1);
+        assert_eq!(snapshot.spool_corrupt_files, 1);
+        assert_eq!(snapshot.rejected_peers, 1);
         assert_eq!(snapshot.queue_capacity, 16);
         assert!(snapshot.eve_connected);
         let capture = snapshot.capture.expect("capture counters");
@@ -379,8 +438,18 @@ mod tests {
                 ..RuleState::default()
             })
             .await;
+        telemetry
+            .record_rule_alert(RuleAlert {
+                source: "et/open".to_owned(),
+                consecutive_failures: 3,
+                last_error: "boom".to_owned(),
+                next_retry: None,
+            })
+            .await;
         let state = telemetry.rules_state().await;
         assert_eq!(state.current_version.as_deref(), Some("v1"));
         assert_eq!(state.sources[0].name, "et/open");
+        assert_eq!(state.alerts.len(), 1);
+        assert_eq!(state.alerts[0].consecutive_failures, 3);
     }
 }

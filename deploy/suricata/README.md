@@ -1,8 +1,10 @@
 # Suricata 采集配置
 
 Sentinel 不启动 Suricata：生产由打包的 `suricata.service` 直接运行，主机上的
-`suricata.yaml` 由这里的模板渲染。开发/测试机用 `scripts/suricata-dev.sh`
-渲染同一份模板并起一个带 pidfile 的前台守护进程，不碰 systemd，也不改 sysctl。
+`suricata.yaml` 由 `sentinel capture render` 从这里的模板和 `sentinel.toml`
+渲染（模板编译进二进制，安装后不依赖源码树）。开发/测试机用
+`scripts/suricata-dev.sh` 调用同一个命令，起一个带 pidfile 的前台守护进程，
+不碰 systemd，也不改 sysctl。
 
 ## 文件
 
@@ -12,25 +14,46 @@ Sentinel 不启动 Suricata：生产由打包的 `suricata.service` 直接运行
 | `suricata-af-xdp.yaml.tmpl` | AF_XDP 模板（驱动/构建支持时优先） |
 | `rules/sentinel.rules` | 开发用规则占位，只含 9000101 冒烟规则；`sentinel rules update` 成功后被 `deploy/rules/current` 取代 |
 
-模板里的占位符。**当前 dev 脚本用同名 CLI 参数渲染（默认值与 `[capture]`
-对齐）；它不读 `sentinel.toml`，生产渲染属于后续切片。** 下表列出参数与
-配置中对应字段：
+占位符由 `sentinel capture render` 替换，值来自 `sentinel.toml`；命令行可以
+临时覆盖（dev 脚本就是这么做的）：
 
-| 占位符 | 对应配置 | 默认 |
+| 占位符 | 对应配置 | 渲染默认 |
 |---|---|---|
 | `{{interface}}` | `capture.interface` 或 `sensor.interface` | `lo` |
 | `{{threads}}` | `capture.threads` | `2` |
 | `{{disable_promisc}}` | `capture.promisc`（取反） | `no`（即开启 promisc） |
 | `{{eve_socket}}` | `suricata.eve_socket` | `/run/sentinel/eve.sock` |
-| `{{command_socket}}` | `suricata.command_socket` | `/var/run/suricata/suricata-command.socket`（dev 脚本默认 `/run/sentinel/suricata-command.sock`） |
+| `{{command_socket}}` | `suricata.command_socket` | `/var/run/suricata/suricata-command.socket` |
 | `{{ring_dir}}` | `capture.ring_dir` | `/var/lib/sentinel/pcap/ring` |
-| `{{log_dir}}` | `paths.log_dir` | `/var/log/sentinel` |
-| `{{rule_dir}}` | `rules.rules_dir` 下的 `current` | `deploy/rules/current`（首次更新前回退到 `deploy/suricata/rules` 占位） |
-| `{{stats_interval}}` | EVE `stats` 间隔（秒） | `10` |
-| `{{home_net}}` | `sensor.home_net` | `[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]` |
+| `{{rule_dir}}` | `rules.rules_dir` 下的 `current` | `<rules.rules_dir>/current` |
+| `{{stats_interval}}` | 渲染参数 `--stats-interval` | `10` |
+| `{{home_net}}` | `sensor.home_net` | 逗号分隔的三个 RFC 1918 网段 |
 
-`HOME_NET` 不再是硬编码：dev 脚本用 `--home-net '10.0.0.0/8,...'` 渲染，
-生产渲染时应把 `sensor.home_net` 的列表拼成同样的逗号分隔字符串。
+模板里没有 `{{log_dir}}`：日志文件名是相对路径，位置由 `-l` 决定。
+
+`HOME_NET` 用 `sensor.home_net` 拼成逗号分隔字符串；渲染出的值带双引号，
+含 `"`、`\` 的路径会被转义。模板里出现未知占位符时渲染直接失败，避免生成
+半成品 YAML。
+
+## 渲染命令
+
+```sh
+# 生产：写 paths.run_dir/suricata.yaml
+sudo sentinel --config /etc/sentinel/sentinel.toml capture render
+
+# 指定输出和引擎
+sentinel capture render --out /tmp/suricata.yaml --engine af-packet
+
+# 临时覆盖抓包参数（dev 脚本用它）
+sentinel capture render --out /tmp/s.yaml --threads 3 --promisc no \
+    --ring-dir /tmp/ring --rule-dir /tmp/rules
+```
+
+`--engine auto` 跟随 `capture.mode`：`af-xdp` 渲染 AF_XDP 模板，其余（含
+`auto`）渲染 AF_PACKET 模板，因为 `auto` 的降级终点就是 AF_PACKET。渲染先写
+同目录临时文件再 `rename(2)`，Suricata 不会读到写了一半的配置。命令最后打印
+`rendered <path>` 以及生效的 `eve_socket=`、`command_socket=`、`ring_dir=`
+三行，脚本据此拿到实际路径。
 
 ## 引擎选择
 
@@ -52,8 +75,11 @@ Sentinel 不启动 Suricata：生产由打包的 `suricata.service` 直接运行
 ## 开发机用法
 
 ```sh
-# 起采集（默认 lo / auto / 2 线程 / promisc）
+# 起采集（抓包参数默认来自 config/sentinel.toml 或内置默认值：lo / 2 线程 / promisc）
 sudo scripts/suricata-dev.sh start
+
+# 只覆盖本次运行的抓包参数
+sudo scripts/suricata-dev.sh start --threads 3 --promisc no
 
 # 生成一条命中 9000101 的本地流量
 scripts/suricata-dev.sh smoke
@@ -63,8 +89,13 @@ scripts/suricata-dev.sh status
 sudo scripts/suricata-dev.sh stop
 ```
 
-进程的日志写在 `{{log_dir}}/suricata.log`，脚本自己的启动输出在
-`{{log_dir}}/suricata-dev.out`。
+脚本不再自己用 `sed` 拼模板：它调用 `sentinel capture render`，只把自己检查
+的路径（EVE socket、命令 socket、日志、pid、规则目录）固定成 dev 默认值。
+抓包参数（interface/threads/promisc/ring）不传就由 `[capture]`/`[sensor]`
+决定；`SENTINEL_CONFIG` 指定要读的配置文件，`SENTINEL_BIN` 指定二进制。
+
+进程的日志写在 `/var/log/sentinel/suricata.log`，脚本自己的启动输出在
+`/var/log/sentinel/suricata-dev.out`。
 
 EVE 走 `unix_stream`。**Suricata 8 在这里是客户端**：它连接
 `suricata.eve_socket` 指向的、已经有人在监听的 UNIX socket，socket 不存在时
@@ -100,3 +131,7 @@ eve-log 顶层的 `metadata` 是“是否输出顶层 metadata”的布尔开关
 `scripts/suricata-dev.sh` 用 `sudo` 以 root 起 Suricata。`sentinel-capture`
 组权限模型只在 systemd 路径验证过（见 `deploy/systemd/README.md`）；dev 脚本
 没有验证非 root Suricata 的组权限。
+
+EVE socket 的属组由代码落地：`sentinel serve` 绑定后 `set_permissions 0660`
+并尝试 `chown` 到 `suricata.socket_group`（默认 `sentinel-capture`）。组不
+存在时只 warn，不改属主，dev 机上可以照常以当前用户跑通。

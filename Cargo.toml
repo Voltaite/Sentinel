@@ -29,9 +29,11 @@ clickhouse = { version = "0.15.3", default-features = false, features = [
     "rustls-tls-webpki-roots",
 ] }
 flate2 = "1" # 规则包是 .tar.gz
+fastrand = "2" # 每日更新抖动
 futures = "0.3" # P2 预留
 hex = "0.4"
 maxminddb = "0.32" # P2 预留
+nix = { version = "0.32", features = ["fs", "socket", "user"] } # EVE socket 属组与 SO_PEERCRED
 pcap-parser = "0.17" # P2 预留
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [

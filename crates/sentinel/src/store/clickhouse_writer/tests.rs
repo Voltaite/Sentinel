@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sentinel_eve::{Event, EventTypeMap};
@@ -25,6 +25,10 @@ struct FakeSink {
     hang: AtomicBool,
     /// Record the next batch, then pretend the response was lost.
     commit_then_fail: AtomicBool,
+    /// Non-empty `AlertsLive` inserts seen.
+    live_inserts: AtomicU64,
+    /// Non-empty `AlertsReplay` inserts seen.
+    replay_inserts: AtomicU64,
 }
 
 impl FakeSink {
@@ -37,6 +41,14 @@ impl FakeSink {
 
     fn row_count(&self) -> usize {
         *self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn live_inserts(&self) -> u64 {
+        self.live_inserts.load(Ordering::Relaxed)
+    }
+
+    fn replay_inserts(&self) -> u64 {
+        self.replay_inserts.load(Ordering::Relaxed)
     }
 }
 
@@ -64,12 +76,14 @@ impl BatchSink for FakeSink {
             let lost_response = self.commit_then_fail.swap(false, Ordering::Relaxed);
             let count = match batch {
                 Batch::AlertsLive(rows) => {
+                    self.live_inserts.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut guard) = self.alerts.lock() {
                         guard.extend(rows.iter().map(|row| row.alert_id));
                     }
                     rows.len()
                 }
                 Batch::AlertsReplay { rows, .. } => {
+                    self.replay_inserts.fetch_add(1, Ordering::Relaxed);
                     // ClickHouse would filter existing alert ids in the ts
                     // window; the fake models that so a duplicate retry fails
                     // the test.
@@ -164,15 +178,25 @@ fn fast_retries<S: BatchSink>(writer: &mut Writer<S>) {
     writer.operation_timeout = Duration::from_millis(200);
 }
 
-async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
+async fn wait_until(condition: impl FnMut() -> bool, what: &str) {
+    wait_until_within(condition, what, Duration::from_secs(5)).await;
+}
+
+/// Poll `condition` with a caller-chosen upper bound. Used by tests that need
+/// to survive a heavily loaded test runtime instead of relying on a fixed
+/// wall-clock sleep.
+async fn wait_until_within(mut condition: impl FnMut() -> bool, what: &str, limit: Duration) {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
         if condition() {
             return;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out after {limit:?} waiting for {what}"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("timed out waiting for {what}");
 }
 
 fn spawn_writer(
@@ -398,10 +422,21 @@ async fn a_committed_but_failed_live_batch_is_retried_with_dedupe() {
     )
     .await;
 
-    // The retry must go through AlertsReplay and not insert a second copy.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait for the retry to actually reach the sink. A fixed sleep here was
+    // flaky under load: it could pass while the writer had not retried yet,
+    // and then shutdown would hit the 15s spool-retry loop. Poll with a
+    // generous upper bound instead.
+    wait_until_within(
+        || sink.replay_inserts() >= 1,
+        "deduplicated retry",
+        Duration::from_secs(30),
+    )
+    .await;
+
+    assert_eq!(sink.live_inserts(), 1, "exactly one live insert attempt");
     let ids = sink.alert_ids();
     assert_eq!(ids.len(), 1, "the retried alert must be de-duplicated");
+    assert_eq!(sink.row_count(), 1, "the replay must add no new row");
 
     stop(tx, stop_tx, handle).await;
     std::fs::remove_dir_all(&parent).unwrap();

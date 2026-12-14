@@ -207,6 +207,12 @@ pub async fn serve(config: Config) -> Result<()> {
     let (sender, receiver) = mpsc::channel(queue_capacity);
     let (stop_tx, stop_rx) = watch::channel(false);
 
+    // Alert-triggered PCAP extraction: off entirely when `pcap.enabled` is
+    // false. The queue is handed to the writer below; extraction and retention
+    // tasks shut down with `stop_rx`.
+    let pcap = crate::pcap::PcapService::start(&config, Arc::clone(&store), stop_rx.clone());
+    let extract_queue = pcap.as_ref().map(crate::pcap::PcapService::queue);
+
     let mut schema = tokio::spawn(schema_retry_loop(
         Arc::clone(&store),
         Arc::clone(&sink),
@@ -220,17 +226,24 @@ pub async fn serve(config: Config) -> Result<()> {
         stop_rx.clone(),
     ));
     let mut writer = tokio::spawn(
-        Writer::new(&config, sink, Arc::clone(&telemetry)).run(receiver, stop_rx.clone()),
+        Writer::new(&config, sink, Arc::clone(&telemetry))
+            .with_extract_queue(extract_queue)
+            .run(receiver, stop_rx.clone()),
     );
     let mut rules_task = if config.rules.enabled {
         info!(
             target: "sentinel::server",
             "rule updates are enabled; scheduling the daily run"
         );
-        Some(tokio::spawn(rules::schedule::run(
+        let alert_sink: Arc<dyn rules::RuleAlertSink> = Arc::new(rules::ClickHouseAlertSink::new(
+            Arc::clone(&store),
+            config.sensor.id.clone(),
+        ));
+        Some(tokio::spawn(rules::schedule::supervise(
             Arc::clone(&config),
             Arc::clone(&store),
             Arc::clone(&telemetry),
+            alert_sink,
             stop_rx.clone(),
         )))
     } else {
@@ -244,6 +257,21 @@ pub async fn serve(config: Config) -> Result<()> {
         web,
         telemetry,
     };
+
+    // Reserved hook for the authentication middleware (next slice):
+    // `[auth].require_auth` defaults to true and gates `/api/v1`; the router
+    // is mounted unchanged until the middleware lands.
+    if config.auth.require_auth {
+        info!(
+            target: "sentinel::server",
+            "auth.require_auth is enabled; authentication middleware is not wired into the router yet"
+        );
+    } else {
+        warn!(
+            target: "sentinel::server",
+            "auth.require_auth is false: the API is unauthenticated"
+        );
+    }
 
     info!(target: "sentinel::server", "listening on http://{bind}");
     let served = axum::serve(listener, router(state))
@@ -286,6 +314,9 @@ pub async fn serve(config: Config) -> Result<()> {
             schema.abort();
             let _ = schema.await;
         }
+    }
+    if let Some(pcap) = pcap {
+        pcap.shutdown(crate::pcap::SHUTDOWN_TIMEOUT).await;
     }
     if let Some(task) = &mut rules_task {
         match timeout(Duration::from_secs(5), &mut *task).await {

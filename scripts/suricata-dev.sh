@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Start/stop a development Suricata capture for Sentinel.
 #
-# This is a helper for a workstation or a test host: it renders one of
-# `deploy/suricata/suricata-*.yaml.tmpl` and runs Suricata as a foreground
-# daemon with a pid file. It never installs or reloads systemd units and never
-# changes sysctls; production uses the packaged unit and the same templates.
+# This is a helper for a workstation or a test host: it asks
+# `sentinel capture render` (the same renderer production uses) for a
+# `suricata.yaml` and runs Suricata as a foreground daemon with a pid file. It
+# never installs or reloads systemd units and never changes sysctls;
+# production uses the packaged unit and the same templates.
+#
+# Capture settings (interface, threads, promisc, ring directory) come from the
+# Sentinel configuration; the flags below override them for one run. The
+# configuration file is `$SENTINEL_CONFIG`, default `config/sentinel.toml`
+# (built-in defaults when it does not exist).
 #
 # Usage:
 #   scripts/suricata-dev.sh start [--interface lo] [--mode auto|af-xdp|af-packet]
@@ -17,25 +23,34 @@
 #   scripts/suricata-dev.sh status
 #   scripts/suricata-dev.sh smoke     # local echo traffic that hits the dev rule
 #
+# Environment:
+#   SENTINEL_BIN      sentinel binary (default target/debug, target/release, $PATH)
+#   SENTINEL_CONFIG   configuration file (default config/sentinel.toml)
+#   SURICATA_BIN      Suricata binary (default suricata)
+#
 # `--mode auto` tries AF_XDP first and falls back to AF_PACKET when the engine
 # cannot start on the interface (the expected outcome on `lo`).
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-template_dir="${repo_root}/deploy/suricata"
 
-interface="lo"
+# Empty means "not overridden": the value comes from the configuration.
+interface=""
 mode="auto"
-threads="2"
-promisc="yes"
+threads=""
+promisc=""
+stats_interval=""
+home_net=""
+ring_dir=""
+# The dev harness owns the paths it prints and checks, so they keep explicit
+# defaults instead of following the configuration.
 eve_socket="/run/sentinel/eve.sock"
 command_socket="/run/sentinel/suricata-command.sock"
-ring_dir="/var/lib/sentinel/pcap/ring"
 log_dir="/var/log/sentinel"
 run_dir="/run/sentinel"
-stats_interval="10"
-home_net="[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]"
 suricata_bin="${SURICATA_BIN:-suricata}"
+sentinel_bin="${SENTINEL_BIN:-}"
+sentinel_config="${SENTINEL_CONFIG:-${repo_root}/config/sentinel.toml}"
 # Rule management keeps versions below deploy/rules and flips `current`
 # atomically; the legacy placeholder is used until the first successful update.
 rule_dir="${repo_root}/deploy/rules/current"
@@ -50,7 +65,7 @@ die() {
 }
 
 usage() {
-    sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -79,37 +94,86 @@ parse_args() {
         auto | af-xdp | af-packet) ;;
         *) die "--mode must be auto, af-xdp or af-packet" ;;
     esac
-    [[ "${interface}" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "invalid interface name: ${interface}"
-    [[ "${threads}" =~ ^[1-9][0-9]*$ ]] || die "--threads must be a positive integer"
-    [[ "${promisc}" == "yes" || "${promisc}" == "no" ]] || die "--promisc must be yes or no"
-    [[ "${stats_interval}" =~ ^[1-9][0-9]*$ ]] || die "--stats-interval must be a positive integer"
-    [[ -n "${home_net}" ]] || die "--home-net must not be empty"
+    if [[ -n "${interface}" ]]; then
+        [[ "${interface}" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "invalid interface name: ${interface}"
+    fi
+    if [[ -n "${threads}" ]]; then
+        [[ "${threads}" =~ ^[1-9][0-9]*$ ]] || die "--threads must be a positive integer"
+    fi
+    if [[ -n "${promisc}" ]]; then
+        [[ "${promisc}" == "yes" || "${promisc}" == "no" ]] || die "--promisc must be yes or no"
+    fi
+    if [[ -n "${stats_interval}" ]]; then
+        [[ "${stats_interval}" =~ ^[1-9][0-9]*$ ]] || die "--stats-interval must be a positive integer"
+    fi
+    if [[ -n "${home_net}" ]]; then
+        [[ -n "${home_net// /}" ]] || die "--home-net must not be empty"
+    fi
 
     config_path="${run_dir}/suricata-dev.yaml"
     pid_file="${run_dir}/suricata-dev.pid"
 }
 
-render() {
-    local engine="$1" output="$2" template disable_promisc
-    template="${template_dir}/suricata-${engine}.yaml.tmpl"
-    [[ -f "${template}" ]] || die "missing template ${template}"
-    if [[ "${promisc}" == "yes" ]]; then
-        disable_promisc="no"
+resolve_sentinel_bin() {
+    [[ -n "${sentinel_bin}" ]] && return 0
+    if [[ -x "${repo_root}/target/debug/sentinel" ]]; then
+        sentinel_bin="${repo_root}/target/debug/sentinel"
+    elif [[ -x "${repo_root}/target/release/sentinel" ]]; then
+        sentinel_bin="${repo_root}/target/release/sentinel"
+    elif command -v sentinel >/dev/null 2>&1; then
+        sentinel_bin="$(command -v sentinel)"
     else
-        disable_promisc="yes"
+        die "no sentinel binary found; build it or set SENTINEL_BIN"
     fi
-    sed \
-        -e "s|{{interface}}|${interface}|g" \
-        -e "s|{{threads}}|${threads}|g" \
-        -e "s|{{disable_promisc}}|${disable_promisc}|g" \
-        -e "s|{{eve_socket}}|${eve_socket}|g" \
-        -e "s|{{command_socket}}|${command_socket}|g" \
-        -e "s|{{ring_dir}}|${ring_dir}|g" \
-        -e "s|{{log_dir}}|${log_dir}|g" \
-        -e "s|{{rule_dir}}|${rule_dir}|g" \
-        -e "s|{{stats_interval}}|${stats_interval}|g" \
-        -e "s|{{home_net}}|${home_net}|g" \
-        "${template}" >"${output}"
+}
+
+# Render with the production renderer. `sentinel capture render` prints the
+# effective paths after `rendered <path>`; the ring directory is the only one
+# this script has to create before Suricata starts.
+render() {
+    local engine="$1" output="$2" line key value out
+    resolve_sentinel_bin
+    local -a cmd=("${sentinel_bin}")
+    if [[ -f "${sentinel_config}" ]]; then
+        cmd+=(--config "${sentinel_config}")
+    fi
+    cmd+=(capture render --engine "${engine}" --out "${output}")
+    if [[ -n "${interface}" ]]; then
+        cmd+=(--interface "${interface}")
+    fi
+    if [[ -n "${threads}" ]]; then
+        cmd+=(--threads "${threads}")
+    fi
+    if [[ -n "${promisc}" ]]; then
+        cmd+=(--promisc "${promisc}")
+    fi
+    if [[ -n "${stats_interval}" ]]; then
+        cmd+=(--stats-interval "${stats_interval}")
+    fi
+    if [[ -n "${home_net}" ]]; then
+        cmd+=(--home-net "${home_net}")
+    fi
+    cmd+=(--eve-socket "${eve_socket}" --command-socket "${command_socket}")
+    if [[ -n "${ring_dir}" ]]; then
+        cmd+=(--ring-dir "${ring_dir}")
+    fi
+    cmd+=(--rule-dir "${rule_dir}")
+
+    out="$("${cmd[@]}")" || die "sentinel capture render failed for engine ${engine}"
+    while IFS= read -r line; do
+        case "${line}" in
+            ring_dir=*)
+                ring_dir="${line#ring_dir=}"
+                ;;
+            eve_socket=*)
+                eve_socket="${line#eve_socket=}"
+                ;;
+            command_socket=*)
+                command_socket="${line#command_socket=}"
+                ;;
+        esac
+    done <<<"${out}"
+    [[ -s "${output}" ]] || die "capture render produced no ${output}"
 }
 
 resolve_rule_dir() {
@@ -153,8 +217,9 @@ start_engine() {
         af-xdp) capture_flag="--af-xdp" ;;
         *) die "unknown engine: ${engine}" ;;
     esac
-    printf '[suricata-dev] starting Suricata with the %s engine on %s\n' "${engine}" "${interface}"
+    printf '[suricata-dev] starting Suricata with the %s engine on %s\n' "${engine}" "${interface:-<configured>}"
     render "${engine}" "${config_path}"
+    mkdir -p "${ring_dir}"
 
     if [[ -e "${eve_socket}" && ! -S "${eve_socket}" ]]; then
         die "${eve_socket} exists and is not a socket; remove it first"
@@ -223,7 +288,7 @@ stop_process() {
 
 cmd_start() {
     resolve_rule_dir
-    mkdir -p "${run_dir}" "${log_dir}" "${ring_dir}" "${rule_dir}"
+    mkdir -p "${run_dir}" "${log_dir}" "${rule_dir}"
     if pid_alive; then
         die "Suricata dev instance is already running (pid $(cat "${pid_file}")); run stop first"
     fi
@@ -240,7 +305,7 @@ cmd_start() {
             if start_engine af-xdp; then
                 return 0
             fi
-            printf '[suricata-dev] AF_XDP unavailable on %s, falling back to AF_PACKET\n' "${interface}"
+            printf '[suricata-dev] AF_XDP unavailable on %s, falling back to AF_PACKET\n' "${interface:-<configured>}"
             start_engine af-packet || die "AF_PACKET capture did not start either"
             ;;
     esac
