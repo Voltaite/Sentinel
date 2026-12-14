@@ -98,6 +98,7 @@ struct FakeSender {
     failed: u64,
     reloads: Mutex<u32>,
     fail_reload: AtomicBool,
+    unavailable: AtomicBool,
 }
 
 impl FakeSender {
@@ -107,6 +108,7 @@ impl FakeSender {
             failed,
             reloads: Mutex::new(0),
             fail_reload: AtomicBool::new(false),
+            unavailable: AtomicBool::new(false),
         }
     }
 
@@ -117,9 +119,17 @@ impl FakeSender {
     fn fail_reload(&self, fail: bool) {
         self.fail_reload.store(fail, Ordering::Relaxed);
     }
+
+    fn set_available(&self, available: bool) {
+        self.unavailable.store(!available, Ordering::Relaxed);
+    }
 }
 
 impl CommandSender for FakeSender {
+    fn available(&self) -> Result<bool, ReloadError> {
+        Ok(!self.unavailable.load(Ordering::Relaxed))
+    }
+
     fn send<'a>(&'a self, command: &'a str) -> CommandFuture<'a> {
         Box::pin(async move {
             let response = match command {
@@ -309,7 +319,10 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
         None,
         &fetcher,
         &sender,
-        UpdateOptions { check_only: true },
+        UpdateOptions {
+            check_only: true,
+            ..UpdateOptions::default()
+        },
     )
     .await
     .unwrap();
@@ -447,7 +460,10 @@ async fn check_is_read_only_and_last_good_survives_rejections() {
         None,
         &fetcher,
         &sender,
-        UpdateOptions { check_only: true },
+        UpdateOptions {
+            check_only: true,
+            ..UpdateOptions::default()
+        },
     )
     .await
     .unwrap_err();
@@ -532,6 +548,21 @@ async fn check_is_read_only_and_last_good_survives_rejections() {
             .as_deref(),
         Some(first_version.as_str())
     );
+    // `--force` is the documented escape hatch for a legitimate shrink.
+    let forced = run_update(
+        &config,
+        None,
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions {
+            check_only: true,
+            force: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(forced.rules, 2, "force ignores min_rules_ratio");
 
     // Failed rules reported by -T are rejected before the switch.
     config.suricata.binary = partial_binary;
@@ -614,5 +645,51 @@ async fn check_is_read_only_and_last_good_survives_rejections() {
         .unwrap();
     assert_eq!(rolled.version.as_deref(), Some(first_version.as_str()));
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_unverified_current_is_verified_later() {
+    let dir = temp_dir("unverified");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let config = config(&dir, binary);
+    write_overrides(&config.rules.overrides_dir);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(3, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        ("local-feed".to_owned(), local_feed()),
+    ]));
+
+    // Suricata is not running: the version is installed but not accepted.
+    sender.set_available(false);
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let version = outcome.version.clone().unwrap();
+    let manifest = versions::read_manifest(&config.rules.rules_dir, &version).unwrap();
+    assert!(!manifest.accepted);
+    assert!(!manifest.verified);
+
+    // A later pass with Suricata up verifies the same version in place.
+    sender.set_available(true);
+    let verified = sentinel::rules::verify_current(&config, &sender)
+        .await
+        .unwrap();
+    assert_eq!(verified.as_deref(), Some(version.as_str()));
+    let manifest = versions::read_manifest(&config.rules.rules_dir, &version).unwrap();
+    assert!(manifest.accepted);
+    assert!(manifest.verified);
     std::fs::remove_dir_all(&dir).unwrap();
 }

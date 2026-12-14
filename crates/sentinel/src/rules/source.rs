@@ -36,6 +36,9 @@ pub const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 /// Largest number of members accepted from one archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+/// Maximum redirects followed manually; the auth header is only kept on the
+/// original scheme+host+port.
+pub const MAX_REDIRECTS: usize = 5;
 /// Base SID for generated Feodo Tracker rules; the feed itself carries no SIDs.
 pub const FEODO_SID_BASE: u32 = 907_000_000;
 
@@ -116,7 +119,7 @@ impl HttpFetcher {
         let client = reqwest::Client::builder()
             .user_agent(concat!("sentinel/", env!("CARGO_PKG_VERSION")))
             .timeout(DOWNLOAD_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| SourceError::Http {
                 name: "client".to_owned(),
@@ -133,55 +136,125 @@ impl Fetcher for HttpFetcher {
         conditional: &'a ConditionalHeaders,
     ) -> FetchFuture<'a> {
         Box::pin(async move {
-            let mut request = self.client.get(&source.url);
-            if let Some(etag) = &conditional.etag {
-                request = request.header(reqwest::header::IF_NONE_MATCH, etag);
-            }
-            if let Some(last_modified) = &conditional.last_modified {
-                request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
-            }
-            if let Some(key) = &source.auth_key {
-                let value = reqwest::header::HeaderValue::from_str(key).map_err(|err| {
+            let mut url = reqwest::Url::parse(&source.url).map_err(|err| SourceError::Http {
+                name: source.name.clone(),
+                message: format!("invalid source URL: {err}"),
+            })?;
+            let origin = url.clone();
+            let auth = match &source.auth_key {
+                Some(key) => Some(reqwest::header::HeaderValue::from_str(key).map_err(|err| {
                     SourceError::Http {
                         name: source.name.clone(),
                         message: format!("invalid auth_key header value: {err}"),
                     }
-                })?;
-                request = request.header("Auth-Key", value);
-            }
-            let mut response = request.send().await.map_err(|err| SourceError::Http {
-                name: source.name.clone(),
-                // reqwest embeds the URL (including a query key) in its
-                // Display output.
-                message: err.without_url().to_string(),
-            })?;
-            let status = response.status().as_u16();
-            let etag = header(&response, reqwest::header::ETAG);
-            let last_modified = header(&response, reqwest::header::LAST_MODIFIED);
-            let mut body = Vec::new();
-            if status != 304 {
-                while let Some(chunk) = response.chunk().await.map_err(|err| SourceError::Http {
+                })?),
+                None => None,
+            };
+
+            for hop in 0..=MAX_REDIRECTS {
+                let mut request = self.client.get(url.clone());
+                if let Some(etag) = &conditional.etag {
+                    request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+                if let Some(last_modified) = &conditional.last_modified {
+                    request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
+                }
+                if let Some(value) = &auth
+                    && same_origin(&origin, &url)
+                {
+                    request = request.header("Auth-Key", value.clone());
+                }
+
+                let mut response = request.send().await.map_err(|err| SourceError::Http {
                     name: source.name.clone(),
+                    // reqwest embeds the URL (including a query key) in its
+                    // Display output.
                     message: err.without_url().to_string(),
-                })? {
-                    if body.len() as u64 + chunk.len() as u64 > MAX_SOURCE_BYTES {
-                        return Err(SourceError::TooLarge {
+                })?;
+                let status = response.status().as_u16();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if hop == MAX_REDIRECTS {
+                        return Err(SourceError::Http {
                             name: source.name.clone(),
-                            bytes: body.len() as u64 + chunk.len() as u64,
-                            limit: MAX_SOURCE_BYTES,
+                            message: format!("more than {MAX_REDIRECTS} redirects"),
                         });
                     }
-                    body.extend_from_slice(&chunk);
+                    let Some(location) = response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                    else {
+                        return Err(SourceError::Http {
+                            name: source.name.clone(),
+                            message: format!("HTTP {status} without Location"),
+                        });
+                    };
+                    url = url.join(location).map_err(|err| SourceError::Http {
+                        name: source.name.clone(),
+                        message: format!("invalid redirect target: {err}"),
+                    })?;
+                    continue;
                 }
+
+                let etag = header(&response, reqwest::header::ETAG);
+                let last_modified = header(&response, reqwest::header::LAST_MODIFIED);
+                let mut body = Vec::new();
+                if status != 304 {
+                    while let Some(chunk) =
+                        response.chunk().await.map_err(|err| SourceError::Http {
+                            name: source.name.clone(),
+                            message: err.without_url().to_string(),
+                        })?
+                    {
+                        if body.len() as u64 + chunk.len() as u64 > MAX_SOURCE_BYTES {
+                            return Err(SourceError::TooLarge {
+                                name: source.name.clone(),
+                                bytes: body.len() as u64 + chunk.len() as u64,
+                                limit: MAX_SOURCE_BYTES,
+                            });
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                }
+                return Ok(FetchResponse {
+                    status,
+                    etag,
+                    last_modified,
+                    body,
+                });
             }
-            Ok(FetchResponse {
-                status,
-                etag,
-                last_modified,
-                body,
+            Err(SourceError::Http {
+                name: source.name.clone(),
+                message: "redirect loop".to_owned(),
             })
         })
     }
+}
+
+/// Whether two URLs share scheme, host and port. Redirects that leave this
+/// origin do not receive the feed's `Auth-Key`.
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Keep an HTTP error body short and free of URL query strings before it is
+/// written to status.json, ClickHouse or a log line.
+fn sanitize_error_body(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let redacted = text
+        .split_whitespace()
+        .map(|word| {
+            if word.starts_with("http://") || word.starts_with("https://") {
+                public_url(word)
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    redacted.chars().take(200).collect()
 }
 
 fn header(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
@@ -222,8 +295,10 @@ pub struct SourceState {
     /// Public URL (query stripped, no auth key).
     pub url: String,
     /// Last accepted payload.
+    #[serde(default)]
     pub last_good: Option<PayloadState>,
     /// Last payload that parsed.
+    #[serde(default)]
     pub last_download: Option<PayloadState>,
 }
 
@@ -347,9 +422,7 @@ pub async fn obtain(
         return Err(SourceError::Status {
             name: source.name.clone(),
             status: response.status,
-            body: String::from_utf8_lossy(&response.body[..response.body.len().min(400)])
-                .trim()
-                .to_owned(),
+            body: sanitize_error_body(&response.body),
         });
     }
     if response.body.len() as u64 > MAX_SOURCE_BYTES {
@@ -440,9 +513,23 @@ pub fn load_state(sources_dir: &Path, name: &str) -> Result<Option<SourceState>,
             });
         }
     };
-    let state = serde_json::from_slice(&bytes)
-        .map_err(|err| SourceError::State(format!("{}: {err}", path.display())))?;
-    Ok(Some(state))
+    match serde_json::from_slice(&bytes) {
+        Ok(state) => Ok(Some(state)),
+        Err(err) => {
+            // A state file from an older build (or a partial write) must not
+            // poison the source forever: treat it as "no cache" and keep the
+            // bad file for diagnosis.
+            let bad = path.with_extension("json.bad");
+            let _ = std::fs::rename(&path, &bad);
+            tracing::warn!(
+                target: "sentinel::rules",
+                "ignoring unreadable source state {} ({err}); moved to {}",
+                path.display(),
+                bad.display()
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Remove a source's state file and both cached payloads.
@@ -960,6 +1047,74 @@ mod tests {
         assert_eq!(loaded, state);
         assert_eq!(loaded.conditional().etag.as_deref(), Some("\"abc\""));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_flat_state_file_is_treated_as_no_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-source-old-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The format written before last_good/last_download were split.
+        let old = serde_json::json!({
+            "name": "feed",
+            "url": "https://example.test/feed.rules",
+            "sha256": "abc",
+            "etag": "\"old\"",
+            "last_modified": null,
+            "fetched_at": "2026-01-01T00:00:00Z",
+            "rules": 7,
+            "raw_file": "feed.rules"
+        });
+        std::fs::write(dir.join("feed.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        let state = load_state(&dir, "feed").unwrap().expect("old state");
+        assert!(state.last_good.is_none());
+        assert!(state.last_download.is_none());
+        assert!(!dir.join("feed.json.bad").exists());
+
+        // A file that cannot be parsed at all is degraded to "no cache" and
+        // kept aside for diagnosis.
+        std::fs::write(dir.join("feed.json"), b"{not json").unwrap();
+        assert!(load_state(&dir, "feed").unwrap().is_none());
+        assert!(dir.join("feed.json.bad").exists());
+        assert!(!dir.join("feed.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn redirects_keep_the_key_only_on_the_original_origin() {
+        let origin = reqwest::Url::parse("https://feeds.example.test/a").unwrap();
+        assert!(same_origin(
+            &origin,
+            &reqwest::Url::parse("https://feeds.example.test/b").unwrap()
+        ));
+        assert!(!same_origin(
+            &origin,
+            &reqwest::Url::parse("https://evil.example.test/a").unwrap()
+        ));
+        assert!(!same_origin(
+            &origin,
+            &reqwest::Url::parse("http://feeds.example.test/a").unwrap()
+        ));
+        assert!(!same_origin(
+            &origin,
+            &reqwest::Url::parse("https://feeds.example.test:8443/a").unwrap()
+        ));
+    }
+
+    #[test]
+    fn http_error_bodies_are_short_and_redact_url_queries() {
+        let body = format!(
+            "failed https://example.test/feed?auth-key=SECRET {}",
+            "x".repeat(300)
+        );
+        let sanitized = sanitize_error_body(body.as_bytes());
+        assert!(sanitized.len() <= 201, "too long: {}", sanitized.len());
+        assert!(!sanitized.contains("SECRET"), "{sanitized}");
+        assert!(
+            sanitized.contains("https://example.test/feed"),
+            "{sanitized}"
+        );
     }
 
     #[test]

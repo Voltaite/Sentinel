@@ -18,8 +18,7 @@
         "tags": [
           "alerts"
         ],
-        "summary": "Most recent alerts, keyset paginated.",
-        "description": "`TODO(P2)`: filtering by time range, signature, severity and asset, plus\nthe `/alerts/{id}` detail routes from PLAN.md §7.4's endpoint table.",
+        "summary": "Alerts, newest first, with optional filters and keyset pagination.",
         "operationId": "list_alerts",
         "parameters": [
           {
@@ -42,6 +41,78 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Sensor that recorded the alert",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "signature_id",
+            "in": "query",
+            "description": "One integer or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "One severity or a comma separated list (1 = high)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "description": "One event type or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "Matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Accepted and ignored; full-text search is not implemented",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -56,7 +127,27 @@
             }
           },
           "400": {
-            "description": "Invalid limit or cursor",
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
             "content": {
               "application/json": {
                 "schema": {
@@ -74,8 +165,1822 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "One alert by id.",
+        "operationId": "get_alert",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id (decimal)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow to one sensor; uses the sorting-key prefix",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on `ts`, RFC 3339 (default: 7 days ago)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The alert",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/related": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Alerts correlated with one alert, grouped by flow, five-tuple, source and\ndestination (PLAN.md §6.7: grouping only, no attack-chain inference).",
+        "operationId": "related_alerts",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id (decimal)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the base lookup to one sensor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "window_seconds",
+            "in": "query",
+            "description": "Correlation window around the alert (default 3600, max 86400)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Correlation groups",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertRelatedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/state": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Current triage state of one alert.",
+        "operationId": "get_alert_state",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id (decimal)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Triage state; `open` when never changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertStateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Acknowledge, close, mark as false positive or reopen one alert.",
+        "description": "Writes SQLite `alert_state`; the ClickHouse alert row is never modified.\n`analyst` and `admin` may call this, `viewer` gets 403 from the RBAC\nmiddleware. POST is accepted as an alias for PATCH (PLAN.md §7.4 lists\nPOST).",
+        "operationId": "set_alert_state",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id (decimal)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertStateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertStateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not perform this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/timeline": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Merge alert, flow, DNS, TLS and HTTP events of one flow into one timeline.",
+        "operationId": "alert_timeline",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id (decimal)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the base lookup to one sensor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "window_seconds",
+            "in": "query",
+            "description": "Window around the alert (default 3600, max 86400)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Merged timeline, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertTimelineResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/assets": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Every asset with its networks.",
+        "operationId": "list_assets",
+        "responses": {
+          "200": {
+            "description": "Assets ordered by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Create one asset (admin).",
+        "operationId": "create_asset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change assets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name or network collides",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/assets/{id}": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "One asset by id or name.",
+        "operationId": "get_asset",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Replace one asset (admin). `PUT` and `PATCH` behave the same: the body is\nthe full asset, omitted optional fields are cleared.",
+        "operationId": "update_asset",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change assets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name collides",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Delete one asset and its networks (admin).",
+        "operationId": "delete_asset",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change assets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/assets/{id}/networks": {
+      "post": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Assign a network to an asset (admin).",
+        "operationId": "add_network",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetNetworkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Network added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetNetworkView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid CIDR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change assets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Network already assigned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/assets/{id}/networks/{network_id}": {
+      "delete": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Remove a network from an asset (admin).",
+        "operationId": "remove_network",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network_id",
+            "in": "path",
+            "description": "Network row id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change assets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset or network on it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/audit": {
+      "get": {
+        "tags": [
+          "audit"
+        ],
+        "summary": "Audit rows, newest first, keyset paginated (admin).",
+        "operationId": "list_audit",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "description": "Exact action name, e.g. auth.login",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor_id",
+            "in": "query",
+            "description": "Only rows written by this user id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Audit rows, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may read the audit log",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/login": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Sign in with a username and password; sets the session cookie.",
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in; the session cookie is set",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid username or password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Sign out; deletes the session and clears the cookie.",
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "Session removed"
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "The caller's identity.",
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "description": "Authenticated identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/tokens": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "List the caller's API tokens. Secrets are not returned.",
+        "operationId": "list_tokens",
+        "responses": {
+          "200": {
+            "description": "Tokens owned by the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Create an API token; the plaintext secret is returned once.",
+        "operationId": "create_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Token created; `token` holds the plaintext secret",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenCreatedResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only admin may manage tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/tokens/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Delete one of the caller's API tokens.",
+        "operationId": "delete_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Token id from `GET /api/v1/auth/tokens`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Token deleted"
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only admin may manage tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/events/{event_type}": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "DNS, TLS or HTTP events, newest first, keyset paginated.",
+        "operationId": "list_events",
+        "parameters": [
+          {
+            "name": "event_type",
+            "in": "path",
+            "description": "dns, tls or http",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow to one sensor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "flow_id",
+            "in": "query",
+            "description": "Only this flow",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Events, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown event type or invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/flows": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Flow rows, newest first, keyset paginated.",
+        "operationId": "list_flows",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow to one sensor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "flow_id",
+            "in": "query",
+            "description": "Only this flow",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Flows, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FlowListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
       }
     },
     "/api/v1/health": {
@@ -84,10 +1989,11 @@
           "system"
         ],
         "summary": "Liveness and dependency status.",
+        "description": "Answers 503 with `status: \"degraded\"` when ClickHouse does not answer or\nthe schema is missing: a probe must not report a sensor as healthy while\nevery data endpoint is failing. The old implementation only pinged, which\nstayed `ok` on a fresh install before the migration ran.",
         "operationId": "health",
         "responses": {
           "200": {
-            "description": "Process is serving requests",
+            "description": "Process is serving requests and ClickHouse is ready",
             "content": {
               "application/json": {
                 "schema": {
@@ -96,12 +2002,12 @@
               }
             }
           },
-          "500": {
-            "description": "Unexpected failure",
+          "503": {
+            "description": "ClickHouse is unreachable or not migrated",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/HealthResponse"
                 }
               }
             }
@@ -128,12 +2034,521 @@
         }
       }
     },
+    "/api/v1/pcap": {
+      "get": {
+        "tags": [
+          "pcap"
+        ],
+        "summary": "Captures by flow id or by the alert that triggered them.",
+        "operationId": "list_pcap",
+        "parameters": [
+          {
+            "name": "flow_id",
+            "in": "query",
+            "description": "Only rows for this flow",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "alert_id",
+            "in": "query",
+            "description": "Resolve the alert's flow first, then list its captures",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow to one sensor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Captures, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PcapListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The alert named by `alert_id` has no capture",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/pcap/{flow_id}": {
+      "get": {
+        "tags": [
+          "pcap"
+        ],
+        "summary": "Download the extracted capture of one flow as `.pcap.zst`.",
+        "description": "The file is read from `pcap.flows_dir`; the stored path is canonicalised\nand must stay inside that directory, so a tampered `pcap` row cannot serve\n`/etc/passwd`. Downloading is audited in `audit_log`.",
+        "operationId": "download_pcap",
+        "parameters": [
+          {
+            "name": "flow_id",
+            "in": "path",
+            "description": "Suricata flow id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Disambiguate when more than one sensor saw the flow",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "zstd-compressed pcap",
+            "content": {
+              "application/zstd": {}
+            }
+          },
+          "400": {
+            "description": "flow_id is not a decimal number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No capture for this flow, or the file is gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query or file read failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Current version, rule count, per-source state and the last update result.",
+        "operationId": "rules_status",
+        "responses": {
+          "200": {
+            "description": "Rule management state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory is unreadable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/rollback": {
+      "post": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Switch back to the previous accepted version, in the background.",
+        "operationId": "rollback_rules",
+        "responses": {
+          "202": {
+            "description": "Rollback accepted and running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleActionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may roll back rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An update or rollback is already running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/sources": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Configured rule sources and their last known state.",
+        "operationId": "rule_sources",
+        "responses": {
+          "200": {
+            "description": "Configured sources",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleSourceListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory is unreadable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/update": {
+      "post": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Trigger a rule update in the background and answer 202 with a task id.",
+        "description": "The pipeline downloads, validates with `suricata -T`, switches `current`\nand reloads Suricata, which regularly takes tens of seconds; doing it\ninline would hold the HTTP request open past every proxy timeout. The task\nupdates `status.json` as it goes, so `GET /api/v1/rules` is the progress\nendpoint; a second trigger while one runs is a 409.\n\n`?check=true` runs the read-only variant: no status file, no version\ndirectory, no ClickHouse rows.",
+        "operationId": "update_rules",
+        "parameters": [
+          {
+            "name": "check",
+            "in": "query",
+            "description": "Only compute the diff; write nothing (default false)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Update accepted and running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleActionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may update rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another update is already running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/sensor": {
       "get": {
         "tags": [
           "system"
         ],
-        "summary": "Sensor identity and storage target.",
+        "summary": "Sensor identity, pipeline counters and dependency state.",
         "operationId": "sensor",
         "responses": {
           "200": {
@@ -146,8 +2561,18 @@
               }
             }
           },
-          "500": {
-            "description": "Unexpected failure",
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
             "content": {
               "application/json": {
                 "schema": {
@@ -156,7 +2581,493 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Current configuration, read-only.",
+        "operationId": "get_settings",
+        "responses": {
+          "200": {
+            "description": "Current configuration summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may read settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Writing configuration from the API is not implemented yet.",
+        "operationId": "patch_settings",
+        "responses": {
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Configuration hot-reload is not implemented",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/syslog/test": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Send one test message to the configured syslog collector.",
+        "description": "Builds a throwaway sender from the current `[syslog]` section, so the test\nexercises exactly the TLS/transport settings the forwarder would use. The\nextra sender shares the process telemetry counts and is shut down before\nthe response.",
+        "operationId": "test_syslog",
+        "responses": {
+          "200": {
+            "description": "Test message delivered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyslogTestResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may test syslog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "syslog.enabled is false",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The collector could not be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/stream/alerts": {
+      "get": {
+        "tags": [
+          "stream"
+        ],
+        "summary": "`GET /api/v1/stream/alerts`.",
+        "description": "Two SSE event types are emitted: `alert` with an [`AlertItem`] body and\n`lag` with `{\"skipped\": n}` when a subscriber missed events. The `id` of an\n`alert` event is its `alert_id`, which is what `Last-Event-ID` sends back.",
+        "operationId": "alerts_stream",
+        "parameters": [
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "Last alert id received; buffered alerts after it are replayed",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE stream of `alert` and `lag` events",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/suppressions": {
+      "get": {
+        "tags": [
+          "suppressions"
+        ],
+        "summary": "Suppressions, newest first, keyset paginated.",
+        "operationId": "list_suppressions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Suppressions, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuppressionListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "suppressions"
+        ],
+        "summary": "Create one suppression.",
+        "operationId": "create_suppression",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuppressionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuppressionItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not perform this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The same match already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/suppressions/{id}": {
+      "delete": {
+        "tags": [
+          "suppressions"
+        ],
+        "summary": "Delete one suppression.",
+        "operationId": "delete_suppression",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Suppression id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not perform this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such suppression",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
       }
     }
   },
@@ -193,6 +3104,10 @@
           "mitre_technique_name",
           "tags",
           "cve",
+          "src_asset",
+          "dst_asset",
+          "asset_group",
+          "criticality",
           "pcap_ref"
         ],
         "properties": {
@@ -209,6 +3124,10 @@
             "type": "string",
             "description": "Application protocol."
           },
+          "asset_group": {
+            "type": "string",
+            "description": "Group of the destination asset."
+          },
           "category": {
             "type": "string",
             "description": "Suricata category (classtype)."
@@ -216,6 +3135,10 @@
           "community_id": {
             "type": "string",
             "description": "Community ID flow hash."
+          },
+          "criticality": {
+            "type": "string",
+            "description": "Criticality of the asset the alert is about."
           },
           "cve": {
             "type": "array",
@@ -239,6 +3162,10 @@
             "format": "int32",
             "description": "Destination ASN.",
             "minimum": 0
+          },
+          "dst_asset": {
+            "type": "string",
+            "description": "Asset matched for the destination address."
           },
           "dst_country": {
             "type": "string",
@@ -272,7 +3199,7 @@
           },
           "pcap_ref": {
             "type": "string",
-            "description": "PCAP reference; empty until P2 extracts PCAP."
+            "description": "PCAP reference; empty when no capture was extracted."
           },
           "proto": {
             "type": "string",
@@ -301,12 +3228,16 @@
           "src_asn": {
             "type": "integer",
             "format": "int32",
-            "description": "Source ASN; 0 until GeoIP lands in P2.",
+            "description": "Source ASN; 0 when unknown.",
             "minimum": 0
+          },
+          "src_asset": {
+            "type": "string",
+            "description": "Asset matched for the source address (`enrich::asset`); empty when the\naddress belongs to no asset."
           },
           "src_country": {
             "type": "string",
-            "description": "Source country; empty until GeoIP lands in P2."
+            "description": "Source country; empty when GeoIP does not know the address."
           },
           "src_ip": {
             "type": "string",
@@ -345,6 +3276,427 @@
               "$ref": "#/components/schemas/AlertItem"
             },
             "description": "Alerts, newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "AlertRelatedResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts/{alert_id}/related` response.",
+        "required": [
+          "base",
+          "window_seconds",
+          "same_flow",
+          "same_five_tuple",
+          "same_src",
+          "same_dst"
+        ],
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/AlertItem",
+            "description": "The alert the groups were built from."
+          },
+          "same_dst": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same destination address inside the window."
+          },
+          "same_five_tuple": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same five-tuple inside the window."
+          },
+          "same_flow": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and flow id."
+          },
+          "same_src": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same source address inside the window."
+          },
+          "window_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Correlation window actually used, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertStateRequest": {
+        "type": "object",
+        "description": "`PATCH /api/v1/alerts/{alert_id}/state` body.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional operator note stored with the state."
+          },
+          "status": {
+            "type": "string",
+            "description": "`acknowledged`, `closed`, `false_positive` or `open` to reset.",
+            "example": "acknowledged"
+          }
+        }
+      },
+      "AlertStateResponse": {
+        "type": "object",
+        "description": "Triage status of one alert.",
+        "required": [
+          "alert_id",
+          "status",
+          "found"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as a decimal string."
+          },
+          "assignee_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User that last changed the state, `null` for `open`."
+          },
+          "found": {
+            "type": "boolean",
+            "description": "Whether a row exists; `false` returns the implicit `open` state."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Free-form operator note."
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive`."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last change, RFC 3339; `null` when the alert was never triaged."
+          }
+        }
+      },
+      "AlertTimelineResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts/{alert_id}/timeline` response.",
+        "required": [
+          "alert_id",
+          "sensor_id",
+          "flow_id",
+          "window_seconds",
+          "items"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Alert the timeline was built from, as a decimal string."
+          },
+          "flow_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flow id whose events were merged.",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineEntry"
+            },
+            "description": "Events, oldest first."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor of the alert."
+          },
+          "window_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Window around the alert time, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "AssetListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/assets` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AssetView"
+            },
+            "description": "Assets ordered by name."
+          }
+        }
+      },
+      "AssetNetworkRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/assets/{id}/networks` body.",
+        "required": [
+          "cidr"
+        ],
+        "properties": {
+          "cidr": {
+            "type": "string",
+            "description": "CIDR, stored in canonical form.",
+            "example": "10.1.0.0/16"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional note."
+          }
+        }
+      },
+      "AssetNetworkView": {
+        "type": "object",
+        "description": "One network assigned to an asset.",
+        "required": [
+          "id",
+          "cidr"
+        ],
+        "properties": {
+          "cidr": {
+            "type": "string",
+            "description": "Canonical CIDR, e.g. `10.1.0.0/16`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Row id."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operator note."
+          }
+        }
+      },
+      "AssetRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/assets` and the body of `PUT`/`PATCH /api/v1/assets/{id}`.",
+        "required": [
+          "name",
+          "asset_type"
+        ],
+        "properties": {
+          "asset_type": {
+            "type": "string",
+            "description": "`host`, `network`, `service`, `application` or `other`.",
+            "example": "host"
+          },
+          "criticality": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`low`, `medium`, `high` or `critical`; defaults to `medium`."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operator description."
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Group used for `asset_group`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique name.",
+            "example": "db-1"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Responsible person or team."
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Free-form tags."
+          }
+        }
+      },
+      "AssetView": {
+        "type": "object",
+        "description": "One asset with its networks.",
+        "required": [
+          "id",
+          "name",
+          "asset_type",
+          "criticality",
+          "tags",
+          "networks"
+        ],
+        "properties": {
+          "asset_type": {
+            "type": "string",
+            "description": "`host`, `network`, `service`, `application` or `other`."
+          },
+          "criticality": {
+            "type": "string",
+            "description": "`low`, `medium`, `high` or `critical`."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operator description."
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Group used for `asset_group`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Row id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique name; this is what an alert's `src_asset`/`dst_asset` carries."
+          },
+          "networks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AssetNetworkView"
+            },
+            "description": "Assigned networks."
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Responsible person or team."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Free-form tags."
+          }
+        }
+      },
+      "AuditItem": {
+        "type": "object",
+        "description": "One `audit_log` row.",
+        "required": [
+          "id",
+          "action",
+          "object_type",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Action name, e.g. `auth.login`, `alert.state`, `pcap.download`."
+          },
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User id that performed the action; `null` for the CLI and failed\nlogins (the username is then in `object_id`)."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When it happened, RFC 3339."
+          },
+          "id": {
+            "type": "string",
+            "description": "Row id."
+          },
+          "object_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Object id, when the action has one."
+          },
+          "object_type": {
+            "type": "string",
+            "description": "Object kind, e.g. `user`, `alert`, `pcap`."
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`success` or `failure`."
+          },
+          "source_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Peer address, or `cli` for local commands."
+          }
+        }
+      },
+      "AuditListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/audit` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditItem"
+            },
+            "description": "Rows, newest first."
           },
           "next_cursor": {
             "type": [
@@ -430,7 +3782,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable code such as `invalid_argument` or `not_found`.",
+            "description": "Stable code such as `invalid_argument`, `not_found` or `unavailable`.",
             "example": "invalid_argument"
           },
           "field": {
@@ -460,6 +3812,338 @@
           }
         }
       },
+      "EventItem": {
+        "type": "object",
+        "description": "One application-layer event, with the fields of the requested type filled.\n\n`dns`, `tls` and `http` share the address columns, so one schema with\noptional type-specific fields keeps the contract small; `skip_serializing_if`\nmeans a client only sees the keys the row actually has.",
+        "required": [
+          "kind",
+          "ts",
+          "sensor_id",
+          "flow_id",
+          "src_ip",
+          "src_port",
+          "dest_ip",
+          "dest_port",
+          "proto",
+          "app_proto"
+        ],
+        "properties": {
+          "answers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "DNS answers as EVE rdata strings."
+          },
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "flow_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Suricata flow id.",
+            "minimum": 0
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP `Host`."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Certificate issuer."
+          },
+          "ja3": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "JA3 client fingerprint."
+          },
+          "ja4": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "JA4 fingerprint."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`dns`, `tls` or `http`."
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP method."
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DNS query name."
+          },
+          "query_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DNS record type (`A`, `AAAA`, ...)."
+          },
+          "rcode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DNS response code."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that recorded the event."
+          },
+          "sni": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "TLS server name."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address."
+          },
+          "src_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source port.",
+            "minimum": 0
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "HTTP response status.",
+            "minimum": 0
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Certificate subject."
+          },
+          "tls_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "TLS version."
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC, microsecond precision."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP request URL."
+          },
+          "user_agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP `User-Agent`."
+          }
+        }
+      },
+      "EventListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/events/{type}` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EventItem"
+            },
+            "description": "Events, newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "FlowItem": {
+        "type": "object",
+        "description": "One row of the `flows` table.",
+        "required": [
+          "ts",
+          "sensor_id",
+          "flow_id",
+          "community_id",
+          "src_ip",
+          "src_port",
+          "dest_ip",
+          "dest_port",
+          "proto",
+          "app_proto",
+          "flow_state",
+          "bytes_toserver",
+          "bytes_toclient",
+          "packets_toserver",
+          "packets_toclient",
+          "flow_start",
+          "flow_end",
+          "pcap_ref"
+        ],
+        "properties": {
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "bytes_toclient": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes server → client.",
+            "minimum": 0
+          },
+          "bytes_toserver": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes client → server.",
+            "minimum": 0
+          },
+          "community_id": {
+            "type": "string",
+            "description": "Community ID flow hash."
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "flow_end": {
+            "type": "string",
+            "description": "Last packet of the flow."
+          },
+          "flow_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Suricata flow id.",
+            "minimum": 0
+          },
+          "flow_start": {
+            "type": "string",
+            "description": "First packet of the flow."
+          },
+          "flow_state": {
+            "type": "string",
+            "description": "Suricata flow state (`new`, `established`, `closed`, ...)."
+          },
+          "packets_toclient": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets server → client.",
+            "minimum": 0
+          },
+          "packets_toserver": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets client → server.",
+            "minimum": 0
+          },
+          "pcap_ref": {
+            "type": "string",
+            "description": "Capture reference, empty when no capture exists."
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that recorded the flow."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address."
+          },
+          "src_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source port.",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC, microsecond precision."
+          }
+        }
+      },
+      "FlowListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/flows` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlowItem"
+            },
+            "description": "Flows, newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
       "HealthResponse": {
         "type": "object",
         "description": "`GET /api/v1/health` response.",
@@ -467,6 +4151,7 @@
           "status",
           "version",
           "clickhouse",
+          "schema_ready",
           "uptime_seconds"
         ],
         "properties": {
@@ -475,9 +4160,13 @@
             "description": "`ok` when ClickHouse answers, `degraded` when it does not.",
             "example": "ok"
           },
+          "schema_ready": {
+            "type": "boolean",
+            "description": "Whether the tables this API needs exist. `false` means the migration\nhas not run (yet); `/api/v1/alerts` would fail with 500."
+          },
           "status": {
             "type": "string",
-            "description": "Always `ok` while the process serves requests.",
+            "description": "`ok` when ClickHouse is reachable and migrated, `degraded` otherwise.",
             "example": "ok"
           },
           "uptime_seconds": {
@@ -508,7 +4197,8 @@
           "spooled_batches",
           "replayed_batches",
           "queue_depth",
-          "queue_capacity"
+          "queue_capacity",
+          "rejected_peers"
         ],
         "properties": {
           "alerts_total": {
@@ -557,6 +4247,12 @@
             "description": "Current queue depth.",
             "minimum": 0
           },
+          "rejected_peers": {
+            "type": "integer",
+            "format": "int64",
+            "description": "EVE socket connections rejected by the peer-uid check.",
+            "minimum": 0
+          },
           "replayed_batches": {
             "type": "integer",
             "format": "int64",
@@ -583,6 +4279,536 @@
           }
         }
       },
+      "LoginRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/auth/login` request.",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "Plaintext password, verified against the Argon2id hash."
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
+          }
+        }
+      },
+      "MeResponse": {
+        "type": "object",
+        "description": "The authenticated identity.",
+        "required": [
+          "id",
+          "username",
+          "role",
+          "auth"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string",
+            "description": "`session`, `token` or `anonymous`.",
+            "example": "session"
+          },
+          "id": {
+            "type": "string",
+            "description": "`users.id`."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "Role."
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
+          }
+        }
+      },
+      "PcapItem": {
+        "type": "object",
+        "description": "One `pcap` row.",
+        "required": [
+          "ts",
+          "sensor_id",
+          "flow_id",
+          "signature_id",
+          "path",
+          "size",
+          "sha256",
+          "first_pkt_ts",
+          "last_pkt_ts",
+          "packets",
+          "truncated"
+        ],
+        "properties": {
+          "first_pkt_ts": {
+            "type": "string",
+            "description": "Timestamp of the first packet in the file."
+          },
+          "flow_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Suricata flow id.",
+            "minimum": 0
+          },
+          "last_pkt_ts": {
+            "type": "string",
+            "description": "Timestamp of the last packet in the file."
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Packets written to the file.",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path of the `.pcap.zst` on the sensor."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that captured the traffic."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 of the compressed file, lower-case hex."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Signature of the triggering alert.",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Compressed size in bytes.",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether `pcap.per_flow_max_bytes` stopped the extraction early."
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time of the alert that triggered the extraction."
+          }
+        }
+      },
+      "PcapListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/pcap` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PcapItem"
+            },
+            "description": "Captures, newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "PcapStatus": {
+        "type": "object",
+        "description": "PCAP extraction counters.",
+        "required": [
+          "queued",
+          "queue_full_drops",
+          "written_files",
+          "reused_files",
+          "rows_written",
+          "packets",
+          "truncated",
+          "no_packets",
+          "extraction_failures",
+          "retention_deleted_files",
+          "retention_deleted_bytes",
+          "retention_failures"
+        ],
+        "properties": {
+          "extraction_failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Extractions that failed.",
+            "minimum": 0
+          },
+          "no_packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with no matching packet in the window.",
+            "minimum": 0
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets written to captures.",
+            "minimum": 0
+          },
+          "queue_full_drops": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts whose extraction was skipped because the queue was full.",
+            "minimum": 0
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts handed to the extraction queue.",
+            "minimum": 0
+          },
+          "retention_deleted_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes deleted by retention.",
+            "minimum": 0
+          },
+          "retention_deleted_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files deleted by retention.",
+            "minimum": 0
+          },
+          "retention_failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Retention passes that failed.",
+            "minimum": 0
+          },
+          "reused_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts that reused an existing file.",
+            "minimum": 0
+          },
+          "rows_written": {
+            "type": "integer",
+            "format": "int64",
+            "description": "New `pcap` rows.",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Captures stopped by `per_flow_max_bytes`.",
+            "minimum": 0
+          },
+          "written_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "New `.pcap.zst` files written.",
+            "minimum": 0
+          }
+        }
+      },
+      "Role": {
+        "type": "string",
+        "description": "A user role. Ordering is `viewer < analyst < admin`, which the RBAC checks\nrely on.",
+        "enum": [
+          "viewer",
+          "analyst",
+          "admin"
+        ]
+      },
+      "RuleActionResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/rules/update` and `/rollback` response.",
+        "required": [
+          "accepted",
+          "task"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Always `true`: the task was accepted. A conflict is a 409 instead."
+          },
+          "task": {
+            "$ref": "#/components/schemas/RuleTaskView",
+            "description": "Task id and its state; poll `GET /api/v1/rules` for progress."
+          }
+        }
+      },
+      "RuleSourceListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/sources` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleSourceView"
+            },
+            "description": "One row per configured source."
+          }
+        }
+      },
+      "RuleSourceView": {
+        "type": "object",
+        "description": "One rule source as configured plus its last known state.",
+        "required": [
+          "name",
+          "url",
+          "enabled",
+          "status",
+          "rules"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the source is switched on."
+          },
+          "last_success": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last successful use, RFC 3339."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Failure or fallback reason."
+          },
+          "name": {
+            "type": "string",
+            "description": "Source name, e.g. `et/open`."
+          },
+          "rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules contributed by the last good payload.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`success`, `not-modified`, `cached`, `failed`, `disabled` or `unknown`."
+          },
+          "url": {
+            "type": "string",
+            "description": "Public URL (query strings and credentials are stripped)."
+          }
+        }
+      },
+      "RuleStatusResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules` response.",
+        "required": [
+          "enabled",
+          "rules",
+          "sources",
+          "consecutive_failures"
+        ],
+        "properties": {
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Consecutive failed updates.",
+            "minimum": 0
+          },
+          "current_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version `current` points at."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the daily scheduler is enabled (`rules.enabled`)."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last failure reason."
+          },
+          "last_update": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuleUpdateView",
+                "description": "Last completed attempt."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_retry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next retry after a failure."
+          },
+          "next_scheduled": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next scheduled run."
+          },
+          "rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules in the current version (0 when no version exists).",
+            "minimum": 0
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleSourceView"
+            },
+            "description": "Per-source state."
+          },
+          "task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuleTaskView",
+                "description": "Update or rollback currently running in this process, or the last one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "RuleTaskView": {
+        "type": "object",
+        "description": "An update or rollback running in the background, or the last one.",
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "check",
+          "started_at"
+        ],
+        "properties": {
+          "check": {
+            "type": "boolean",
+            "description": "Whether the task is `--check` (no writes)."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the task finished; `null` while it runs."
+          },
+          "id": {
+            "type": "string",
+            "description": "Task id, also returned by the trigger endpoint."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`update`, `check` or `rollback`."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Result summary or failure reason."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When the task started."
+          },
+          "state": {
+            "type": "string",
+            "description": "`running`, `success` or `failed`."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version the task switched to, when it did."
+          }
+        }
+      },
+      "RuleUpdateView": {
+        "type": "object",
+        "description": "The last completed update attempt.",
+        "required": [
+          "at",
+          "status",
+          "message",
+          "rules",
+          "added",
+          "removed",
+          "changed"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs only in the candidate.",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "description": "When the attempt finished."
+          },
+          "changed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs present in both with a different revision.",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string",
+            "description": "Human readable summary."
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs only in the current ruleset.",
+            "minimum": 0
+          },
+          "rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules in the candidate set.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`success`, `partial`, `failed`, `error` or `rolled-back`."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version the attempt produced or targeted."
+          }
+        }
+      },
+      "Scope": {
+        "type": "string",
+        "description": "What a token may do, independent of its owner's role.",
+        "enum": [
+          "read",
+          "write"
+        ]
+      },
       "SensorResponse": {
         "type": "object",
         "description": "`GET /api/v1/sensor` response.",
@@ -592,7 +4818,9 @@
           "version",
           "clickhouse_database",
           "capture",
-          "ingest"
+          "ingest",
+          "spool",
+          "storage"
         ],
         "properties": {
           "capture": {
@@ -615,11 +4843,646 @@
             "type": "string",
             "description": "Configured `sensor.interface` (or `capture.interface` when set)."
           },
+          "pcap": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PcapStatus",
+                "description": "PCAP extraction counters; `null` when `pcap.enabled = false` or the\nextractor has not been wired into this process."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "spool": {
+            "$ref": "#/components/schemas/SpoolStatus",
+            "description": "Spool directory pressure and drop counters."
+          },
+          "storage": {
+            "$ref": "#/components/schemas/StorageStatus",
+            "description": "ClickHouse reachability and schema state."
+          },
           "version": {
             "type": "string",
             "description": "Binary version."
           }
         }
+      },
+      "SessionResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/auth/login` response; the cookie is set on the same response.",
+        "required": [
+          "user",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "description": "Session expiry, RFC 3339."
+          },
+          "user": {
+            "$ref": "#/components/schemas/MeResponse",
+            "description": "The signed-in user."
+          }
+        }
+      },
+      "SettingsResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/settings` response: a flat view of the hot-reloadable and\noperationally interesting keys. Secrets are never included.",
+        "required": [
+          "editable",
+          "note",
+          "sensor_id",
+          "capture_interface",
+          "capture_mode",
+          "ingest_queue_capacity",
+          "ingest_eve_max_line_bytes",
+          "pcap_enabled",
+          "pcap_flows_dir",
+          "pcap_retention_days",
+          "pcap_max_bytes",
+          "pcap_per_flow_max_bytes",
+          "rules_enabled",
+          "rules_dir",
+          "rule_sources",
+          "syslog_enabled",
+          "syslog_host",
+          "syslog_port",
+          "syslog_protocol",
+          "auth_require_auth",
+          "auth_session_ttl_minutes",
+          "auth_token_ttl_days",
+          "storage_clickhouse_url",
+          "storage_database",
+          "storage_operation_timeout_ms"
+        ],
+        "properties": {
+          "auth_require_auth": {
+            "type": "boolean",
+            "description": "Whether `/api/v1` requires a credential."
+          },
+          "auth_session_ttl_minutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Session cookie lifetime.",
+            "minimum": 0
+          },
+          "auth_token_ttl_days": {
+            "type": "integer",
+            "format": "int64",
+            "description": "API token lifetime.",
+            "minimum": 0
+          },
+          "capture_interface": {
+            "type": "string",
+            "description": "Interface Suricata captures on."
+          },
+          "capture_mode": {
+            "type": "string",
+            "description": "Configured capture engine."
+          },
+          "editable": {
+            "type": "boolean",
+            "description": "`false`: this deployment has no writable settings path yet."
+          },
+          "ingest_eve_max_line_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Per-line EVE size cap.",
+            "minimum": 0
+          },
+          "ingest_queue_capacity": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ingest queue capacity in rows.",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string",
+            "description": "Why `editable` is false and what to do instead."
+          },
+          "pcap_enabled": {
+            "type": "boolean",
+            "description": "Whether PCAP extraction is on."
+          },
+          "pcap_flows_dir": {
+            "type": "string",
+            "description": "Directory extracted captures are written to."
+          },
+          "pcap_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total size budget for the capture directory.",
+            "minimum": 0
+          },
+          "pcap_per_flow_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cap for one extracted flow capture.",
+            "minimum": 0
+          },
+          "pcap_retention_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How long captures are kept.",
+            "minimum": 0
+          },
+          "rule_sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsRuleSource"
+            },
+            "description": "Configured rule sources."
+          },
+          "rules_dir": {
+            "type": "string",
+            "description": "Version directory."
+          },
+          "rules_enabled": {
+            "type": "boolean",
+            "description": "Whether the daily rule update scheduler runs."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Configured `sensor.id`."
+          },
+          "storage_clickhouse_url": {
+            "type": "string",
+            "description": "ClickHouse endpoint with any userinfo stripped."
+          },
+          "storage_database": {
+            "type": "string",
+            "description": "ClickHouse database."
+          },
+          "storage_operation_timeout_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Timeout every API query uses.",
+            "minimum": 0
+          },
+          "syslog_enabled": {
+            "type": "boolean",
+            "description": "Whether syslog forwarding is on."
+          },
+          "syslog_host": {
+            "type": "string",
+            "description": "Collector host."
+          },
+          "syslog_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Collector port.",
+            "minimum": 0
+          },
+          "syslog_protocol": {
+            "type": "string",
+            "description": "`tls`, `tcp` or `udp`."
+          }
+        }
+      },
+      "SettingsRuleSource": {
+        "type": "object",
+        "description": "One rule source in the read-only summary.",
+        "required": [
+          "name",
+          "url",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the source is switched on."
+          },
+          "name": {
+            "type": "string",
+            "description": "Source name."
+          },
+          "url": {
+            "type": "string",
+            "description": "Public URL (credentials and query strings stripped)."
+          }
+        }
+      },
+      "SpoolStatus": {
+        "type": "object",
+        "description": "Spool directory state (PLAN.md §6.1 backpressure).",
+        "required": [
+          "bytes",
+          "files",
+          "corrupt_files",
+          "dropped_non_alert",
+          "backpressure_count",
+          "write_failures",
+          "max_bytes",
+          "max_files"
+        ],
+        "properties": {
+          "backpressure_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How often the writer stopped reading to apply backpressure.",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes currently held by spool files.",
+            "minimum": 0
+          },
+          "corrupt_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Corrupt spool files quarantined as `.bad`.",
+            "minimum": 0
+          },
+          "dropped_non_alert": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Non-alert rows dropped because the spool was full.",
+            "minimum": 0
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files currently in the spool directory.",
+            "minimum": 0
+          },
+          "max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured byte budget (`storage.clickhouse.spool_max_bytes`).",
+            "minimum": 0
+          },
+          "max_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured file budget (`storage.clickhouse.spool_max_files`).",
+            "minimum": 0
+          },
+          "write_failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spool writes that failed at the filesystem level.",
+            "minimum": 0
+          }
+        }
+      },
+      "StorageStatus": {
+        "type": "object",
+        "description": "ClickHouse reachability and schema state.",
+        "required": [
+          "clickhouse",
+          "schema_ready",
+          "operation_timeout_ms"
+        ],
+        "properties": {
+          "clickhouse": {
+            "type": "string",
+            "description": "`ok` or `degraded`, the same value `/health` reports."
+          },
+          "operation_timeout_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Timeout every API query uses, in milliseconds.",
+            "minimum": 0
+          },
+          "schema_ready": {
+            "type": "boolean",
+            "description": "Whether the tables this API needs exist."
+          }
+        }
+      },
+      "SuppressionItem": {
+        "type": "object",
+        "description": "One suppression row.",
+        "required": [
+          "id",
+          "match_type",
+          "match_value",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time, RFC 3339."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User that created it, `null` for rows written before auth existed."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Expiry, RFC 3339; `null` means \"never\"."
+          },
+          "id": {
+            "type": "string",
+            "description": "Row id."
+          },
+          "match_type": {
+            "type": "string",
+            "description": "`category`, `tag`, `mitre_tactic` or `signature`."
+          },
+          "match_value": {
+            "type": "string",
+            "description": "Value matched against the alert field."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the suppression exists."
+          }
+        }
+      },
+      "SuppressionListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/suppressions` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SuppressionItem"
+            },
+            "description": "Suppressions, newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "SuppressionRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/suppressions` body.",
+        "required": [
+          "match_type",
+          "match_value"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional expiry, RFC 3339."
+          },
+          "match_type": {
+            "type": "string",
+            "description": "`category`, `tag`, `mitre_tactic` or `signature`.",
+            "example": "category"
+          },
+          "match_value": {
+            "type": "string",
+            "description": "Value to suppress, e.g. `ET SCAN`.",
+            "example": "ET SCAN"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional reason shown in the WebUI."
+          }
+        }
+      },
+      "SyslogTestResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/settings/syslog/test` response.",
+        "required": [
+          "sent",
+          "host",
+          "port",
+          "protocol"
+        ],
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Collector host the message went to."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Collector port.",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Transport used."
+          },
+          "sent": {
+            "type": "boolean",
+            "description": "Always `true`; a failure is an error response."
+          }
+        }
+      },
+      "TimelineEntry": {
+        "type": "object",
+        "description": "One row of the merged timeline.",
+        "required": [
+          "ts",
+          "kind",
+          "flow_id",
+          "summary"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Alert id, only for `kind = alert`."
+          },
+          "flow_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Suricata flow id the event belongs to.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "`alert`, `flow`, `dns`, `tls` or `http`."
+          },
+          "pcap_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Capture reference when the row carries one."
+          },
+          "severity": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Rule severity, only for `kind = alert`.",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "string",
+            "description": "One-line human readable description."
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC, microsecond precision."
+          }
+        }
+      },
+      "TokenCreateRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/auth/tokens` request.",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Label; defaults to `token-<UTC timestamp>`."
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Scope",
+                "description": "Scope; defaults to `read`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ttl_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Lifetime in days; 0 means no expiry, omitted means\n`auth.token_ttl_days`.",
+            "minimum": 0
+          }
+        }
+      },
+      "TokenCreatedResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/auth/tokens` response.",
+        "required": [
+          "id",
+          "name",
+          "scope",
+          "created_at",
+          "token"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Expiry, `null` when it does not expire."
+          },
+          "id": {
+            "type": "string",
+            "description": "Token id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Label."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope",
+            "description": "Effective scope."
+          },
+          "token": {
+            "type": "string",
+            "description": "The plaintext secret. It is shown exactly once and never stored.",
+            "example": "snl_0123456789abcdef"
+          }
+        }
+      },
+      "TokenListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/auth/tokens` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenSummary"
+            },
+            "description": "Tokens owned by the caller, newest first."
+          }
+        }
+      },
+      "TokenSummary": {
+        "type": "object",
+        "description": "A token row as shown by `GET /api/v1/auth/tokens`.",
+        "required": [
+          "id",
+          "name",
+          "scope",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339 expiry; `null` means the token does not expire."
+          },
+          "id": {
+            "type": "string",
+            "description": "Token id (UUID), the handle used by `DELETE`."
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last time the token authenticated a request."
+          },
+          "name": {
+            "type": "string",
+            "description": "Operator supplied label."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope",
+            "description": "Effective scope."
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer_token": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "session_cookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "sentinel_session"
       }
     }
   },
@@ -631,6 +5494,42 @@
     {
       "name": "alerts",
       "description": "Suricata alerts stored in ClickHouse"
+    },
+    {
+      "name": "pcap",
+      "description": "Extracted per-flow captures"
+    },
+    {
+      "name": "rules",
+      "description": "Rule sources, versions and updates"
+    },
+    {
+      "name": "stream",
+      "description": "Server-sent events for new alerts"
+    },
+    {
+      "name": "events",
+      "description": "Flows and application-layer events"
+    },
+    {
+      "name": "suppressions",
+      "description": "Alert suppression rules"
+    },
+    {
+      "name": "assets",
+      "description": "Asset inventory used for enrichment"
+    },
+    {
+      "name": "audit",
+      "description": "Security-relevant actions"
+    },
+    {
+      "name": "settings",
+      "description": "Read-only configuration summary"
+    },
+    {
+      "name": "auth",
+      "description": "Local login, sessions and API tokens"
     }
   ]
 }

@@ -68,7 +68,7 @@ extract_after_sec = 60
 full_capture_ring = false
 
 [syslog]
-# Forward alerts to a remote collector. Configuration only in P2.
+# Forward new alerts to a remote collector (RFC 5424, JSON body).
 enabled = false
 host = "127.0.0.1"
 port = 6514
@@ -77,11 +77,22 @@ protocol = "tls"
 # standard syslog facilities, e.g. "local0" or "daemon".
 facility = "local0"
 # Optional TLS material; tls_cert and tls_key must be set together.
+# Without tls_ca the Mozilla root store is used, so a private CA (the usual
+# case for an on-prem collector) has to be named here.
 # tls_ca = "/etc/sentinel/syslog-ca.pem"
 # tls_cert = "/etc/sentinel/syslog-client.pem"
 # tls_key = "/etc/sentinel/syslog-client-key.pem"
+# Bounded queue; when full, alerts are dropped (counted) and stay in
+# ClickHouse.
 queue_capacity = 4096
 timeout_ms = 5000
+# Detail-page URL in the JSON body; {alert_id} is replaced with the id.
+alert_url_template = "http://localhost:8080/alerts/{alert_id}"
+# Send one test message when `serve` starts; useful to verify the collector.
+send_test_on_start = false
+# Send attempts per message (including the first) and the first retry delay.
+retry_attempts = 3
+retry_backoff_ms = 500
 
 [storage.sqlite]
 path = "/var/lib/sentinel/sentinel.db"

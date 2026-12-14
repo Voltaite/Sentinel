@@ -39,6 +39,14 @@
 //!   and an in-memory batch whose spool write also failed.
 //! - Other tables are at-least-once on replay; their queries tolerate a
 //!   duplicate row.
+//!
+//! Syslog forwarding:
+//!
+//! - Alerts inserted on the live path are handed to an optional
+//!   [`crate::syslog::AlertForwarder`] after the insert succeeded. A replay
+//!   (`AlertsReplay`) never forwards: those alerts are either spooled history
+//!   replayed after a ClickHouse outage or a retry of a batch that may already
+//!   be committed. See the [`crate::syslog`] module for the trade-off.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -58,6 +66,7 @@ use crate::config::Config;
 use crate::ingest::{AlertRow, DnsRow, FlowRow, HttpRow, StatsRow, TableRow, TlsRow};
 use crate::spool::{self, Spool, SpoolError, SpoolLimits, SpoolStats};
 use crate::store::ClickHouseStore;
+use crate::syslog::AlertForwarder;
 use crate::telemetry::Telemetry;
 
 /// Per-batch memory cap: twice the flush batch size, but at least 1024 rows.
@@ -328,6 +337,8 @@ pub struct Writer<S: BatchSink> {
     telemetry: Arc<Telemetry>,
     /// Optional alert-triggered capture queue, wired by `serve`.
     extract: Option<crate::pcap::ExtractQueue>,
+    /// Optional syslog forwarding for newly inserted alerts, wired by `serve`.
+    forward: Option<Arc<dyn AlertForwarder>>,
     // Runtime state, owned by the single writer task.
     healthy: bool,
     held: bool,
@@ -362,6 +373,7 @@ impl<S: BatchSink> Writer<S> {
             memory_cap: flush_max_rows.saturating_mul(2).max(MIN_MEMORY_CAP),
             telemetry,
             extract: None,
+            forward: None,
             healthy: true,
             held: false,
             backoff: BACKOFF_INITIAL,
@@ -397,6 +409,29 @@ impl<S: BatchSink> Writer<S> {
         };
         for alert in alerts {
             queue.submit(alert);
+        }
+    }
+
+    /// Give the writer the syslog forwarder. The hook is optional: without it
+    /// (tests, `syslog.enabled = false`) an alert insert behaves as before.
+    ///
+    /// Only alerts inserted on the live path are forwarded. A replay is
+    /// silent on purpose: spool files are old history and an attempted batch
+    /// may already be committed, so forwarding either would duplicate
+    /// messages at the collector (see [`crate::syslog`]).
+    #[must_use]
+    pub fn with_alert_forwarder(mut self, forward: Option<Arc<dyn AlertForwarder>>) -> Self {
+        self.forward = forward;
+        self
+    }
+
+    /// Queue newly inserted alerts for syslog without blocking.
+    fn forward_alerts(&self, alerts: &[AlertRow]) {
+        let Some(forward) = &self.forward else {
+            return;
+        };
+        for alert in alerts {
+            forward.forward(alert);
         }
     }
 
@@ -539,6 +574,12 @@ impl<S: BatchSink> Writer<S> {
         // The alert rows are in ClickHouse; extraction is best-effort and
         // never blocks this insert path.
         self.submit_extractions(&alerts);
+        // Only the live path forwards to syslog. A replay may contain spooled
+        // history or a batch that was already committed before the response
+        // was lost; forwarding either would duplicate messages.
+        if mode == FlushMode::Live {
+            self.forward_alerts(&alerts);
+        }
 
         let flows = std::mem::take(&mut buffers.flows);
         if let Err(err) = self.call(Batch::Flows(&flows)).await {

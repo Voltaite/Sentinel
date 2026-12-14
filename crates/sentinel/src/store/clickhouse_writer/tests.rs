@@ -16,6 +16,7 @@ use chrono::Utc;
 
 use super::*;
 use crate::config::{ClickHouseConfig, StorageConfig};
+use crate::syslog::AlertForwarder;
 
 #[derive(Default)]
 struct FakeSink {
@@ -112,6 +113,26 @@ impl BatchSink for FakeSink {
             }
             Ok(())
         })
+    }
+}
+
+/// Records the alert ids the writer forwarded, standing in for syslog.
+#[derive(Default)]
+struct RecordingForwarder {
+    ids: Mutex<Vec<u64>>,
+}
+
+impl RecordingForwarder {
+    fn ids(&self) -> Vec<u64> {
+        self.ids.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl AlertForwarder for RecordingForwarder {
+    fn forward(&self, alert: &AlertRow) {
+        if let Ok(mut ids) = self.ids.lock() {
+            ids.push(alert.alert_id);
+        }
     }
 }
 
@@ -523,6 +544,67 @@ fn duplicate_alert_ids_inside_a_batch_are_collapsed() {
     };
     let rows = vec![(*row).clone(), (*row).clone()];
     assert_eq!(dedupe_alerts(rows).len(), 1);
+}
+
+#[tokio::test]
+async fn live_alerts_are_forwarded_once() {
+    let dir = temp_dir("forward-live");
+    let sink = Arc::new(FakeSink::default());
+    let telemetry = Arc::new(Telemetry::new(16));
+    let forwarder = Arc::new(RecordingForwarder::default());
+    let mut writer = Writer::new(&config(dir.clone()), sink.clone(), telemetry)
+        .with_alert_forwarder(Some(forwarder.clone()));
+    writer.flush_interval = Duration::from_millis(20);
+
+    let (tx, stop_tx, handle) = spawn_writer(writer, 16);
+    for row in alert_rows().into_iter().take(3) {
+        tx.send(row).await.unwrap();
+    }
+    wait_until(|| forwarder.ids().len() == 3, "three forwarded alerts").await;
+
+    let mut forwarded = forwarder.ids();
+    let mut stored = sink.alert_ids();
+    forwarded.sort_unstable();
+    stored.sort_unstable();
+    assert_eq!(
+        forwarded, stored,
+        "the same ids reach ClickHouse and syslog"
+    );
+
+    stop(tx, stop_tx, handle).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn replayed_alerts_are_not_forwarded() {
+    let dir = temp_dir("forward-replay");
+    let sink = Arc::new(FakeSink::default());
+    sink.fail.store(true, Ordering::Relaxed);
+    let telemetry = Arc::new(Telemetry::new(16));
+    let forwarder = Arc::new(RecordingForwarder::default());
+    let mut writer = Writer::new(&config(dir.clone()), sink.clone(), telemetry.clone())
+        .with_alert_forwarder(Some(forwarder.clone()));
+    fast_retries(&mut writer);
+
+    let (tx, stop_tx, handle) = spawn_writer(writer, 16);
+    for row in alert_rows().into_iter().take(2) {
+        tx.send(row).await.unwrap();
+    }
+    wait_until(|| telemetry.spooled_batches_total() >= 1, "spooled batch").await;
+
+    // ClickHouse recovers; the spool is replayed and both alerts are stored.
+    sink.fail.store(false, Ordering::Relaxed);
+    wait_until(|| sink.alert_ids().len() == 2, "replayed alerts").await;
+    // Give the writer time to (wrongly) forward before asserting silence.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        forwarder.ids().is_empty(),
+        "spool replay must not forward: {:?}",
+        forwarder.ids()
+    );
+
+    stop(tx, stop_tx, handle).await;
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]

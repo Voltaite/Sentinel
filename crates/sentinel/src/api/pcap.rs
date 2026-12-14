@@ -1,0 +1,462 @@
+//! PCAP index listing and per-flow capture download (PLAN.md §6.4).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use axum::Extension;
+use axum::Json;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
+use tokio_stream::wrappers::ReceiverStream;
+use utoipa::ToSchema;
+
+use crate::auth::{ClientIp, Principal};
+use crate::server::AppState;
+
+use super::{ApiError, Bind, bind_all, encode_cursor, parse_limit, parse_text, rfc3339, timed};
+
+/// Rows read when the caller does not page.
+const PCAP_DEFAULT_LIMIT: u32 = 50;
+
+/// One `pcap` row.
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+pub struct PcapItem {
+    /// Event time of the alert that triggered the extraction.
+    pub ts: String,
+    /// Sensor that captured the traffic.
+    pub sensor_id: String,
+    /// Suricata flow id.
+    pub flow_id: u64,
+    /// Signature of the triggering alert.
+    pub signature_id: u32,
+    /// Absolute path of the `.pcap.zst` on the sensor.
+    pub path: String,
+    /// Compressed size in bytes.
+    pub size: u64,
+    /// SHA-256 of the compressed file, lower-case hex.
+    pub sha256: String,
+    /// Timestamp of the first packet in the file.
+    pub first_pkt_ts: String,
+    /// Timestamp of the last packet in the file.
+    pub last_pkt_ts: String,
+    /// Packets written to the file.
+    pub packets: u32,
+    /// Whether `pcap.per_flow_max_bytes` stopped the extraction early.
+    pub truncated: bool,
+}
+
+/// `GET /api/v1/pcap` response.
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+pub struct PcapListResponse {
+    /// Captures, newest first.
+    pub items: Vec<PcapItem>,
+    /// Cursor for the next page. Omitted on the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct PcapRow {
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    ts: DateTime<Utc>,
+    sensor_id: String,
+    flow_id: u64,
+    signature_id: u32,
+    path: String,
+    size: u64,
+    sha256: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_pkt_ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    last_pkt_ts: DateTime<Utc>,
+    packets: u32,
+    truncated: u8,
+}
+
+impl PcapRow {
+    fn into_item(self) -> PcapItem {
+        PcapItem {
+            ts: rfc3339(self.ts),
+            sensor_id: self.sensor_id,
+            flow_id: self.flow_id,
+            signature_id: self.signature_id,
+            path: self.path,
+            size: self.size,
+            sha256: self.sha256,
+            first_pkt_ts: rfc3339(self.first_pkt_ts),
+            last_pkt_ts: rfc3339(self.last_pkt_ts),
+            packets: self.packets,
+            truncated: self.truncated != 0,
+        }
+    }
+}
+
+const PCAP_COLUMNS: &str = "ts, sensor_id, flow_id, signature_id, path, size, \
+     toString(sha256) AS sha256, first_pkt_ts, last_pkt_ts, packets, truncated";
+
+/// Captures by flow id or by the alert that triggered them.
+#[utoipa::path(
+    get,
+    path = "/api/v1/pcap",
+    tag = "pcap",
+    params(
+        ("flow_id" = Option<u64>, Query, description = "Only rows for this flow"),
+        ("alert_id" = Option<u64>, Query, description = "Resolve the alert's flow first, then list its captures"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor"),
+        ("limit" = Option<u32>, Query, description = "Page size, 1-500 (default 50)", minimum = 1, maximum = 500),
+        ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page")
+    ),
+    responses(
+        (status = 200, description = "Captures, newest first", body = PcapListResponse),
+        (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
+        (status = 404, description = "The alert named by `alert_id` has no capture", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
+        (status = 500, description = "ClickHouse query failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn list_pcap(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<PcapListResponse>, ApiError> {
+    let limit = parse_limit(&params, PCAP_DEFAULT_LIMIT)?;
+    let flow_id = super::parse_u64(&params, "flow_id")?;
+    let alert_id = super::parse_u64(&params, "alert_id")?;
+    let sensor_id = parse_text(&params, "sensor_id")?;
+    let cursor = params
+        .get("cursor")
+        .map(|raw| parse_pcap_cursor(raw))
+        .transpose()?;
+
+    if flow_id.is_some() && alert_id.is_some() {
+        return Err(ApiError::invalid_argument(
+            "alert_id",
+            "use either flow_id or alert_id, not both",
+        ));
+    }
+
+    let mut conditions: Vec<String> = Vec::new();
+    let mut binds: Vec<Bind> = Vec::new();
+
+    // `alerts.pcap_ref` is empty (extraction runs after the insert), so the
+    // link is `(sensor, flow, ts)` against the `pcap` table.
+    if let Some(alert_id) = alert_id {
+        let alert = super::alerts::fetch_alert(&state, alert_id, sensor_id.as_deref(), None, None)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
+        conditions.push("sensor_id = ?".to_owned());
+        binds.push(Bind::Text(alert.sensor_id.clone()));
+        conditions.push("flow_id = ?".to_owned());
+        binds.push(Bind::U64(alert.flow_id));
+        conditions.push(
+            "ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') AND fromUnixTimestamp64Micro(?, 'UTC')"
+                .to_owned(),
+        );
+        binds.push(Bind::Micros(alert.ts.timestamp_micros() - 1_000_000));
+        binds.push(Bind::Micros(alert.ts.timestamp_micros() + 1_000_000));
+    } else if let Some(flow_id) = flow_id {
+        conditions.push("flow_id = ?".to_owned());
+        binds.push(Bind::U64(flow_id));
+    }
+    if let Some(sensor_id) = &sensor_id
+        && alert_id.is_none()
+    {
+        conditions.push("sensor_id = ?".to_owned());
+        binds.push(Bind::Text(sensor_id.clone()));
+    }
+    if let Some(cursor) = cursor {
+        conditions
+            .push("(toUnixTimestamp64Micro(ts), flow_id, signature_id) < (?, ?, ?)".to_owned());
+        binds.push(Bind::Micros(cursor.micros));
+        binds.push(Bind::U64(cursor.flow_id));
+        binds.push(Bind::U32(cursor.signature_id));
+    }
+
+    let where_sql = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT {PCAP_COLUMNS} FROM pcap{where_sql} \
+         ORDER BY ts DESC, flow_id DESC, signature_id DESC LIMIT ?"
+    );
+    binds.push(Bind::U64(u64::from(limit)));
+    let query = bind_all(state.store.client().query(&sql), binds);
+    let rows = timed(&state, "failed to query pcap rows", async move {
+        query.fetch_all::<PcapRow>().await
+    })
+    .await?;
+
+    let next_cursor = if rows.len() as u32 == limit {
+        rows.last().map(|row| {
+            encode_cursor(row.ts.timestamp_micros(), row.flow_id)
+                + ":"
+                + &row.signature_id.to_string()
+        })
+    } else {
+        None
+    };
+
+    Ok(Json(PcapListResponse {
+        items: rows.into_iter().map(PcapRow::into_item).collect(),
+        next_cursor,
+    }))
+}
+
+/// Download the extracted capture of one flow as `.pcap.zst`.
+///
+/// The file is read from `pcap.flows_dir`; the stored path is canonicalised
+/// and must stay inside that directory, so a tampered `pcap` row cannot serve
+/// `/etc/passwd`. Downloading is audited in `audit_log`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/pcap/{flow_id}",
+    tag = "pcap",
+    params(
+        ("flow_id" = u64, Path, description = "Suricata flow id"),
+        ("sensor_id" = Option<String>, Query, description = "Disambiguate when more than one sensor saw the flow")
+    ),
+    responses(
+        (status = 200, description = "zstd-compressed pcap", content_type = "application/zstd"),
+        (status = 400, description = "flow_id is not a decimal number", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
+        (status = 404, description = "No capture for this flow, or the file is gone", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
+        (status = 500, description = "ClickHouse query or file read failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn download_pcap(
+    State(state): State<AppState>,
+    AxumPath(flow_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+    Extension(principal): Extension<Principal>,
+    Extension(ip): Extension<ClientIp>,
+) -> Result<Response, ApiError> {
+    // The path segment is parsed rather than trusted: `..%2Fetc%2Fpasswd`
+    // matches a single segment and fails here with a 400 envelope.
+    let flow_id = flow_id
+        .parse::<u64>()
+        .map_err(|_| ApiError::invalid_argument("flow_id", "flow_id must be a decimal flow id"))?;
+    let sensor_id = parse_text(&params, "sensor_id")?;
+
+    let mut conditions = vec!["flow_id = ?".to_owned()];
+    let mut binds = vec![Bind::U64(flow_id)];
+    if let Some(sensor_id) = &sensor_id {
+        conditions.push("sensor_id = ?".to_owned());
+        binds.push(Bind::Text(sensor_id.clone()));
+    }
+    let sql = format!(
+        "SELECT {PCAP_COLUMNS} FROM pcap WHERE {} ORDER BY ts DESC LIMIT 1",
+        conditions.join(" AND ")
+    );
+    let query = bind_all(state.store.client().query(&sql), binds);
+    let rows = timed(&state, "failed to look up the capture", async move {
+        query.fetch_all::<PcapRow>().await
+    })
+    .await?;
+    let row = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
+
+    let (file, size) = open_capture(&state.config.pcap.flows_dir, &row.path, flow_id).await?;
+
+    super::audit(
+        &state,
+        &principal,
+        &ip,
+        "pcap.download",
+        "pcap",
+        Some(&flow_id.to_string()),
+    )
+    .await;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(stream_file(file, tx));
+
+    let headers = [
+        (header::CONTENT_TYPE, "application/zstd".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{flow_id}.pcap.zst\""),
+        ),
+        (header::CONTENT_LENGTH, size.to_string()),
+    ];
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    *response.status_mut() = StatusCode::OK;
+    for (name, value) in headers {
+        match value.parse() {
+            Ok(value) => {
+                response.headers_mut().insert(name, value);
+            }
+            Err(err) => {
+                return Err(ApiError::internal(
+                    "cannot build the download headers",
+                    &err,
+                ));
+            }
+        }
+    }
+    Ok(response.into_response())
+}
+
+/// Resolve the stored path against `flows_dir` and open it read-only.
+///
+/// Both the directory and the file are canonicalised; a stored path that
+/// escapes the directory (tampered row, symlink) is refused with a 404 so the
+/// error does not disclose the real location.
+async fn open_capture(
+    flows_dir: &Path,
+    stored: &str,
+    flow_id: u64,
+) -> Result<(tokio::fs::File, u64), ApiError> {
+    let root = tokio::fs::canonicalize(flows_dir)
+        .await
+        .map_err(|_| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
+    let candidate = PathBuf::from(stored);
+    let canonical = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|_| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
+    if !canonical.starts_with(&root) {
+        tracing::warn!(
+            target: "sentinel::api",
+            "refusing capture path {} outside pcap.flows_dir {}",
+            canonical.display(),
+            root.display()
+        );
+        return Err(ApiError::not_found(format!(
+            "no capture for flow {flow_id}"
+        )));
+    }
+
+    let file = tokio::fs::File::open(&canonical)
+        .await
+        .map_err(|err| ApiError::internal("failed to open the capture", &err))?;
+    let size = file
+        .metadata()
+        .await
+        .map_err(|err| ApiError::internal("failed to stat the capture", &err))?
+        .len();
+    Ok((file, size))
+}
+
+/// Copy the file into the response body in 64 KiB chunks.
+async fn stream_file(
+    mut file: tokio::fs::File,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer).await {
+            Ok(0) => return,
+            Ok(read) => {
+                if tx
+                    .send(Ok(Bytes::copy_from_slice(&buffer[..read])))
+                    .await
+                    .is_err()
+                {
+                    // The client went away; stop reading.
+                    return;
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err)).await;
+                return;
+            }
+        }
+    }
+}
+
+/// `micros:flow_id:signature_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PcapCursor {
+    micros: i64,
+    flow_id: u64,
+    signature_id: u32,
+}
+
+fn parse_pcap_cursor(raw: &str) -> Result<PcapCursor, ApiError> {
+    let invalid =
+        || ApiError::invalid_argument("cursor", "cursor is not a valid next_cursor value");
+    let mut parts = raw.split(':');
+    let micros = parts
+        .next()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(invalid)?;
+    let flow_id = parts
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let signature_id = parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(PcapCursor {
+        micros,
+        flow_id,
+        signature_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursors_keep_three_components() {
+        let cursor = PcapCursor {
+            micros: 1_766_000_000_123_456,
+            flow_id: 7,
+            signature_id: 9001,
+        };
+        let encoded = format!(
+            "{}:{}:{}",
+            cursor.micros, cursor.flow_id, cursor.signature_id
+        );
+        assert_eq!(parse_pcap_cursor(&encoded).unwrap(), cursor);
+        assert!(parse_pcap_cursor("1:2").is_err());
+        assert!(parse_pcap_cursor("1:2:3:4").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_capture_outside_the_flow_directory_is_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "sentinel-pcap-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let flows = base.join("flows");
+        tokio::fs::create_dir_all(&flows).await.unwrap();
+        let outside = base.join("secret");
+        tokio::fs::write(&outside, b"secret").await.unwrap();
+
+        let inside = flows.join("1.pcap.zst");
+        tokio::fs::write(&inside, b"pcap").await.unwrap();
+
+        assert!(open_capture(&flows, "1.pcap.zst", 1).await.is_err());
+        let (_, size) = open_capture(&flows, inside.to_str().unwrap(), 1)
+            .await
+            .unwrap();
+        assert_eq!(size, 4);
+        assert!(
+            open_capture(&flows, outside.to_str().unwrap(), 1)
+                .await
+                .is_err()
+        );
+
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+}

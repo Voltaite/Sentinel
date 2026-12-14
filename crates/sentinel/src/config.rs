@@ -100,6 +100,16 @@ pub const DEFAULT_SYSLOG_FACILITY: SyslogFacility = SyslogFacility::Local0;
 pub const DEFAULT_SYSLOG_QUEUE_CAPACITY: u64 = 4096;
 /// Default timeout for one syslog send.
 pub const DEFAULT_SYSLOG_TIMEOUT_MS: u64 = 5_000;
+/// Default detail-page URL written into the syslog message; `{alert_id}` is
+/// replaced with the alert id.
+pub const DEFAULT_SYSLOG_ALERT_URL_TEMPLATE: &str = "http://localhost:8080/alerts/{alert_id}";
+/// Send one test message at startup. Off; it exists so a deployment can prove
+/// the collector is reachable without waiting for a real alert.
+pub const DEFAULT_SYSLOG_SEND_TEST_ON_START: bool = false;
+/// Send attempts per message, including the first one.
+pub const DEFAULT_SYSLOG_RETRY_ATTEMPTS: u32 = 3;
+/// First retry delay; doubles per attempt.
+pub const DEFAULT_SYSLOG_RETRY_BACKOFF_MS: u64 = 500;
 /// Default session lifetime (8 hours).
 pub const DEFAULT_AUTH_SESSION_TTL_MINUTES: u64 = 480;
 /// Default API token lifetime (90 days).
@@ -484,8 +494,8 @@ impl SyslogFacility {
     }
 }
 
-/// Alert forwarding to a remote syslog collector. Validated from P2 on; the
-/// sender that consumes these keys lands in the next slice.
+/// Alert forwarding to a remote syslog collector. Consumed by
+/// [`crate::syslog`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct SyslogConfig {
@@ -512,6 +522,15 @@ pub struct SyslogConfig {
     pub queue_capacity: u64,
     /// Timeout for one send.
     pub timeout_ms: u64,
+    /// Detail-page URL written into the JSON body; `{alert_id}` is replaced
+    /// with the alert id.
+    pub alert_url_template: String,
+    /// Send one test message when `serve` starts.
+    pub send_test_on_start: bool,
+    /// Send attempts per message, including the first one.
+    pub retry_attempts: u32,
+    /// First retry delay; doubles per attempt.
+    pub retry_backoff_ms: u64,
 }
 
 impl Default for SyslogConfig {
@@ -527,6 +546,10 @@ impl Default for SyslogConfig {
             tls_key: None,
             queue_capacity: DEFAULT_SYSLOG_QUEUE_CAPACITY,
             timeout_ms: DEFAULT_SYSLOG_TIMEOUT_MS,
+            alert_url_template: DEFAULT_SYSLOG_ALERT_URL_TEMPLATE.to_owned(),
+            send_test_on_start: DEFAULT_SYSLOG_SEND_TEST_ON_START,
+            retry_attempts: DEFAULT_SYSLOG_RETRY_ATTEMPTS,
+            retry_backoff_ms: DEFAULT_SYSLOG_RETRY_BACKOFF_MS,
         }
     }
 }
@@ -836,8 +859,9 @@ pub struct RuleSourceConfig {
     /// is set. A query string is stripped from status and logs.
     pub url: String,
     /// Optional feed key sent as the `Auth-Key` request header (abuse.ch).
-    /// Never persisted, logged or serialised into status output.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Never persisted, logged or serialised; serializing a `Config` omits it
+    /// so `sentinel config check` can never echo it back.
+    #[serde(default, skip_serializing)]
     pub auth_key: Option<String>,
     /// Whether the update includes this source.
     pub enabled: bool,
@@ -850,7 +874,7 @@ impl std::fmt::Debug for RuleSourceConfig {
         formatter
             .debug_struct("RuleSourceConfig")
             .field("name", &self.name)
-            .field("url", &self.url)
+            .field("url", &redact_source_url(&self.url))
             .field("auth_key", &self.auth_key.as_ref().map(|_| "***"))
             .field("enabled", &self.enabled)
             .field("format", &self.format)
@@ -1141,6 +1165,15 @@ impl Config {
         if self.syslog.timeout_ms == 0 {
             problems.push("syslog.timeout_ms: must be greater than 0".to_owned());
         }
+        if self.syslog.alert_url_template.trim().is_empty() {
+            problems.push("syslog.alert_url_template: must not be empty".to_owned());
+        }
+        if self.syslog.retry_attempts == 0 {
+            problems.push("syslog.retry_attempts: must be greater than 0".to_owned());
+        }
+        if self.syslog.retry_backoff_ms == 0 {
+            problems.push("syslog.retry_backoff_ms: must be greater than 0".to_owned());
+        }
         if self.syslog.tls_cert.is_some() != self.syslog.tls_key.is_some() {
             problems.push(
                 "syslog.tls_cert and syslog.tls_key: must be set together or both omitted"
@@ -1372,6 +1405,24 @@ pub fn parse_time_of_day(value: &str) -> Option<u32> {
     Some(hour * 3600 + minute * 60)
 }
 
+/// URL safe for Debug output: strip query/fragment and userinfo.
+fn redact_source_url(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return without_query.to_owned();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..end];
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{}", &rest[end..]),
+        None => without_query.to_owned(),
+    }
+}
+
 /// File-name slug used for a source's cached payload. Mirrors
 /// `rules::source::slug`; duplicated here so configuration validation does not
 /// depend on the rules module.
@@ -1578,6 +1629,10 @@ mod tests {
         assert_eq!(syslog.facility.as_u8(), 16);
         assert_eq!(syslog.queue_capacity, 4096);
         assert_eq!(syslog.timeout_ms, 5_000);
+        assert_eq!(syslog.alert_url_template, DEFAULT_SYSLOG_ALERT_URL_TEMPLATE);
+        assert!(!syslog.send_test_on_start);
+        assert_eq!(syslog.retry_attempts, 3);
+        assert_eq!(syslog.retry_backoff_ms, 500);
 
         let config = Config::from_toml_str(
             "[syslog]\nprotocol = \"udp\"\nfacility = \"local3\"\nport = 514\n",
@@ -1594,6 +1649,9 @@ mod tests {
             "[syslog]\nhost = \"\"\n",
             "[syslog]\nqueue_capacity = 0\n",
             "[syslog]\ntimeout_ms = 0\n",
+            "[syslog]\nalert_url_template = \"\"\n",
+            "[syslog]\nretry_attempts = 0\n",
+            "[syslog]\nretry_backoff_ms = 0\n",
             "[syslog]\ntls_cert = \"/etc/cert.pem\"\n",
             "[syslog]\ntls_key = \"/etc/key.pem\"\n",
         ] {
@@ -1699,6 +1757,22 @@ mod tests {
         assert_eq!(config.rules.sources.len(), 4);
         assert_eq!(config.rules.sources[0].format, RuleSourceFormat::TarGz);
         assert_eq!(config.rules.sources[1].format, RuleSourceFormat::FeodoCsv);
+    }
+
+    #[test]
+    fn auth_keys_are_masked_in_debug_and_omitted_from_toml() {
+        let mut config = Config::default();
+        config.rules.sources[1].url = "https://user:pw@example.test/feed?auth-key=leak".to_owned();
+        config.rules.sources[1].auth_key = Some("topsecret".to_owned());
+        let debug = format!("{:?}", config.rules.sources[1]);
+        assert!(!debug.contains("topsecret"), "{debug}");
+        assert!(!debug.contains("leak"), "{debug}");
+        assert!(!debug.contains("pw@"), "{debug}");
+        assert!(debug.contains("https://example.test/feed"), "{debug}");
+
+        let toml = config.to_toml_string().unwrap();
+        assert!(!toml.contains("topsecret"), "{toml}");
+        assert!(!toml.contains("auth_key"), "{toml}");
     }
 
     #[test]

@@ -30,6 +30,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::auth::{self, Role, Scope, audit};
 use crate::config::{CaptureMode, Config};
 use crate::enrich::asset::{Asset, AssetService, NewAsset};
 use crate::enrich::geoip::{GeoIpStatus, GeoIpStore, read_status};
@@ -81,6 +82,8 @@ pub enum Command {
     Geoip(GeoipArgs),
     /// Download, validate, switch and roll back Suricata rulesets.
     Rules(RulesArgs),
+    /// Manage local users, passwords and API tokens.
+    User(UserArgs),
 }
 
 /// Arguments of `sentinel config`.
@@ -375,6 +378,10 @@ pub struct RulesUpdateArgs {
     /// reload or write anything.
     #[arg(long)]
     pub check: bool,
+    /// Ignore `rules.min_rules_ratio` for this run (escape hatch for a
+    /// legitimate large shrink of the upstream feed).
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Arguments of `sentinel rules status`.
@@ -391,6 +398,106 @@ pub struct RulesListSourcesArgs {
     /// Print the source list as JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments of `sentinel user`.
+#[derive(Debug, Args)]
+pub struct UserArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: UserCommand,
+}
+
+/// Subcommands of `sentinel user`.
+#[derive(Debug, Subcommand)]
+pub enum UserCommand {
+    /// Create a user.
+    Add(UserAddArgs),
+    /// List users.
+    List(UserListArgs),
+    /// Replace a user's password.
+    Passwd(UserPasswdArgs),
+    /// Disable a user and drop its sessions.
+    Disable(UserDisableArgs),
+    /// Manage API tokens.
+    Token(UserTokenArgs),
+}
+
+/// Arguments of `sentinel user add`.
+#[derive(Debug, Args)]
+pub struct UserAddArgs {
+    /// Login name.
+    pub username: String,
+    /// Role: admin, analyst or viewer.
+    #[arg(long, value_parser = parse_role)]
+    pub role: Role,
+    /// Read the password from the first stdin line instead of prompting.
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+/// Arguments of `sentinel user list`.
+#[derive(Debug, Args)]
+pub struct UserListArgs {
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel user passwd`.
+#[derive(Debug, Args)]
+pub struct UserPasswdArgs {
+    /// Login name.
+    pub username: String,
+    /// Read the password from the first stdin line instead of prompting.
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+/// Arguments of `sentinel user disable`.
+#[derive(Debug, Args)]
+pub struct UserDisableArgs {
+    /// Login name.
+    pub username: String,
+}
+
+/// Arguments of `sentinel user token`.
+#[derive(Debug, Args)]
+pub struct UserTokenArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: UserTokenCommand,
+}
+
+/// Subcommands of `sentinel user token`.
+#[derive(Debug, Subcommand)]
+pub enum UserTokenCommand {
+    /// Create a token and print its plaintext secret once.
+    Create(UserTokenCreateArgs),
+}
+
+/// Arguments of `sentinel user token create`.
+#[derive(Debug, Args)]
+pub struct UserTokenCreateArgs {
+    /// User the token belongs to.
+    pub username: String,
+    /// Token scope: read or write.
+    #[arg(long, value_parser = parse_scope, default_value = "read")]
+    pub scope: Scope,
+    /// Lifetime in days; 0 means no expiry (default: `auth.token_ttl_days`).
+    #[arg(long, value_name = "N")]
+    pub ttl_days: Option<u64>,
+    /// Label shown in `GET /api/v1/auth/tokens`.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+fn parse_role(value: &str) -> Result<Role, String> {
+    value.parse()
+}
+
+fn parse_scope(value: &str) -> Result<Scope, String> {
+    value.parse()
 }
 
 fn parse_asset_type(value: &str) -> Result<AssetType, String> {
@@ -486,6 +593,13 @@ pub fn run() -> ExitCode {
             }
         },
         Command::Rules(args) => match runtime.block_on(run_rules(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::User(args) => match runtime.block_on(run_user(args, &config)) {
             Ok(code) => code,
             Err(err) => {
                 log_error(&err);
@@ -942,6 +1056,173 @@ fn asset_json(asset: &Asset) -> serde_json::Value {
     })
 }
 
+/// Run `sentinel user ...`.
+///
+/// These commands write the same SQLite tables `sentinel serve` reads, so a
+/// user or token created here is usable on the next request without a restart.
+async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+    let password_config = crate::auth::PasswordConfig {
+        memory_kib: config.auth.argon2_memory_kib,
+        iterations: config.auth.argon2_iterations,
+    };
+
+    match args.command {
+        UserCommand::Add(add) => {
+            let password = read_password(add.password_stdin, "Password: ")?;
+            let record = auth::create_user(
+                store.pool(),
+                &add.username,
+                &password,
+                add.role,
+                password_config,
+            )
+            .await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.create",
+                "user",
+                Some(&record.id),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            println!(
+                "created user {} ({}) with role {}",
+                record.username, record.id, record.role
+            );
+        }
+        UserCommand::List(list) => {
+            let users = auth::list_users(store.pool()).await?;
+            if list.json {
+                let payload: Vec<serde_json::Value> = users
+                    .iter()
+                    .map(|user| {
+                        serde_json::json!({
+                            "id": user.id,
+                            "username": user.username,
+                            "role": user.role.as_str(),
+                            "disabled": user.disabled,
+                            "created_at": user.created_at,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if users.is_empty() {
+                println!("no users defined");
+            } else {
+                println!(
+                    "{:<36} {:<24} {:<8} {:<8} CREATED",
+                    "ID", "USERNAME", "ROLE", "DISABLED"
+                );
+                for user in users {
+                    println!(
+                        "{:<36} {:<24} {:<8} {:<8} {}",
+                        user.id,
+                        user.username,
+                        user.role.as_str(),
+                        if user.disabled { "yes" } else { "no" },
+                        user.created_at
+                    );
+                }
+            }
+        }
+        UserCommand::Passwd(passwd) => {
+            let password = read_password(passwd.password_stdin, "New password: ")?;
+            auth::set_password(store.pool(), &passwd.username, &password, password_config).await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.password",
+                "user",
+                Some(&passwd.username),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            println!("updated password for {}", passwd.username);
+        }
+        UserCommand::Disable(disable) => {
+            auth::disable_user(store.pool(), &disable.username).await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.disable",
+                "user",
+                Some(&disable.username),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            println!("disabled {} and removed its sessions", disable.username);
+        }
+        UserCommand::Token(token_args) => match token_args.command {
+            UserTokenCommand::Create(create) => {
+                let user = auth::find_user(store.pool(), &create.username)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("no user {:?}", create.username))?;
+                let name = create
+                    .name
+                    .or_else(|| {
+                        Some(format!(
+                            "cli-{}",
+                            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+                        ))
+                    })
+                    .expect("a name is always produced");
+                let ttl_days = create.ttl_days.unwrap_or(config.auth.token_ttl_days);
+                let created = auth::token::create_api_token(
+                    store.pool(),
+                    &user.id,
+                    &name,
+                    create.scope,
+                    ttl_days,
+                    chrono::Utc::now(),
+                )
+                .await?;
+                audit::record(
+                    store.pool(),
+                    None,
+                    "token.create",
+                    "api_token",
+                    Some(&created.summary.id),
+                    audit::SUCCESS,
+                    Some("cli"),
+                )
+                .await?;
+                // Only the plaintext secret goes to stdout, so a script can
+                // capture it with `$(...)`; the explanation goes to stderr.
+                eprintln!(
+                    "token {} for {} (scope {}, expires {}) — shown once, store it now",
+                    created.summary.id,
+                    user.username,
+                    created.summary.scope.as_str(),
+                    created.summary.expires_at.as_deref().unwrap_or("never")
+                );
+                println!("{}", created.secret);
+            }
+        },
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Read a password from stdin. `--password-stdin` consumes the first line
+/// without a prompt, which keeps credentials out of argv in scripts; otherwise
+/// the terminal prompt hides the input.
+fn read_password(from_stdin: bool, prompt: &str) -> Result<String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("failed to read the password from stdin")?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    } else {
+        Ok(rpassword::prompt_password(prompt).context("failed to read the password")?)
+    }
+}
+
 /// Run `sentinel geoip ...`.
 async fn run_geoip(args: GeoipArgs, config: &Config) -> Result<ExitCode> {
     let store = open_sqlite(config).await?;
@@ -1059,7 +1340,7 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
     match args.command {
         RulesCommand::Update(update) => {
             if update.check {
-                let outcome = rules::check_with_config(config).await?;
+                let outcome = rules::check_with_options(config, update.force).await?;
                 print_update(&outcome);
                 println!("check only; current was not changed");
                 return Ok(ExitCode::SUCCESS);
@@ -1070,7 +1351,10 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
                 config,
                 sqlite.pool(),
                 clickhouse.as_ref(),
-                UpdateOptions::default(),
+                UpdateOptions {
+                    check_only: false,
+                    force: update.force,
+                },
             )
             .await?;
             print_update(&outcome);
@@ -1100,7 +1384,7 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
             } else {
                 for source in &sources {
                     println!(
-                        "{:<24} {:<8} {:<10} rules={:<6} {}",
+                        "{:<24} {:<8} {:<10} rules={:<6} fail={} retry={} {}",
                         source.name,
                         if source.enabled {
                             "enabled"
@@ -1109,6 +1393,11 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
                         },
                         source.status,
                         source.rules,
+                        source.consecutive_failures,
+                        source
+                            .next_retry
+                            .map(|retry| retry.to_rfc3339())
+                            .unwrap_or_else(|| "-".to_owned()),
                         source.message.as_deref().unwrap_or("")
                     );
                 }
@@ -1211,7 +1500,7 @@ fn print_rules_status(config: &Config, status: &rules::RuleStatus) {
     }
     for source in status.sources_for(&config.rules) {
         println!(
-            "{:<24} {:<8} {:<12} rules={:<6} sha={}{}",
+            "{:<24} {:<8} {:<12} rules={:<6} fail={} retry={} sha={}{}",
             source.name,
             if source.enabled {
                 "enabled"
@@ -1220,6 +1509,11 @@ fn print_rules_status(config: &Config, status: &rules::RuleStatus) {
             },
             source.status,
             source.rules,
+            source.consecutive_failures,
+            source
+                .next_retry
+                .map(|retry| retry.to_rfc3339())
+                .unwrap_or_else(|| "-".to_owned()),
             if source.sha256.is_empty() {
                 "-"
             } else {
@@ -1448,6 +1742,7 @@ mod tests {
     fn rules_subcommands_parse() {
         for args in [
             vec!["sentinel", "rules", "update", "--check"],
+            vec!["sentinel", "rules", "update", "--force"],
             vec!["sentinel", "rules", "status", "--json"],
             vec!["sentinel", "rules", "rollback"],
             vec!["sentinel", "rules", "list-sources"],
@@ -1460,7 +1755,10 @@ mod tests {
         };
         assert!(matches!(
             args.command,
-            RulesCommand::Update(RulesUpdateArgs { check: false })
+            RulesCommand::Update(RulesUpdateArgs {
+                check: false,
+                force: false
+            })
         ));
     }
 

@@ -7,6 +7,7 @@
 //! normal daily run. The live ruleset keeps serving the last good version
 //! throughout.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration as ChronoDuration, LocalResult, NaiveDate, TimeZone, Utc};
@@ -177,6 +178,13 @@ pub async fn run(
         }
     };
     let sender = CommandSocket::new(&config.suricata.command_socket);
+    match super::verify_current(&config, &sender).await {
+        Ok(Some(version)) => {
+            info!(target: "sentinel::rules", "verified pending current ruleset {version}");
+        }
+        Ok(None) => {}
+        Err(err) => warn!(target: "sentinel::rules", "cannot verify pending ruleset: {err:#}"),
+    }
     telemetry
         .set_rules_state(telemetry_state(
             &config,
@@ -185,6 +193,7 @@ pub async fn run(
         ))
         .await;
     let mut alerted = false;
+    let mut alerted_sources: HashSet<String> = HashSet::new();
 
     loop {
         if *stop.borrow() {
@@ -229,6 +238,19 @@ pub async fn run(
             .set_rules_state(telemetry_state(&config, &status, Some(next_after)))
             .await;
 
+        let source_alerts = collect_source_alerts(&status, &mut alerted_sources);
+        for alert in &source_alerts {
+            error!(
+                target: "sentinel::rules",
+                "{}: {} consecutive failures: {}",
+                alert.source,
+                alert.consecutive_failures,
+                alert.last_error
+            );
+            telemetry.record_rule_alert(alert.clone()).await;
+            alert_sink.deliver(alert).await;
+        }
+
         match outcome {
             Ok(outcome) => {
                 alerted = false;
@@ -243,7 +265,7 @@ pub async fn run(
             Err(err) => {
                 warn!(target: "sentinel::rules", "rule update failed: {err:#}");
                 let failures = status.consecutive_failures;
-                if failures >= ERROR_AFTER_FAILURES && !alerted {
+                if source_alerts.is_empty() && failures >= ERROR_AFTER_FAILURES && !alerted {
                     let alert = build_alert(&status, &err);
                     error!(
                         target: "sentinel::rules",
@@ -258,6 +280,31 @@ pub async fn run(
             }
         }
     }
+}
+
+fn collect_source_alerts(
+    status: &super::RuleStatus,
+    alerted: &mut HashSet<String>,
+) -> Vec<RuleAlert> {
+    let mut alerts = Vec::new();
+    for source in &status.sources {
+        if source.consecutive_failures >= ERROR_AFTER_FAILURES {
+            if alerted.insert(source.name.clone()) {
+                alerts.push(RuleAlert {
+                    source: source.name.clone(),
+                    consecutive_failures: source.consecutive_failures,
+                    last_error: source
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "source failed".to_owned()),
+                    next_retry: source.next_retry,
+                });
+            }
+        } else {
+            alerted.remove(&source.name);
+        }
+    }
+    alerts
 }
 
 fn build_alert(status: &super::RuleStatus, error: &anyhow::Error) -> RuleAlert {
@@ -425,6 +472,26 @@ mod tests {
         assert_eq!(retry_delay(2), Some(Duration::from_secs(3600)));
         assert_eq!(retry_delay(3), Some(Duration::from_secs(21_600)));
         assert_eq!(retry_delay(4), None);
+    }
+
+    #[test]
+    fn source_failure_alerts_fire_once_per_streak() {
+        let mut alerted = HashSet::new();
+        let mut status = super::super::RuleStatus::default();
+        status.sources.push(super::super::SourceStatus {
+            name: "et/open".to_owned(),
+            status: "cached".to_owned(),
+            consecutive_failures: 3,
+            message: Some("HTTP 410".to_owned()),
+            ..super::super::SourceStatus::default()
+        });
+        assert_eq!(collect_source_alerts(&status, &mut alerted).len(), 1);
+        assert_eq!(collect_source_alerts(&status, &mut alerted).len(), 0);
+
+        status.sources[0].consecutive_failures = 0;
+        collect_source_alerts(&status, &mut alerted);
+        status.sources[0].consecutive_failures = 3;
+        assert_eq!(collect_source_alerts(&status, &mut alerted).len(), 1);
     }
 
     #[test]

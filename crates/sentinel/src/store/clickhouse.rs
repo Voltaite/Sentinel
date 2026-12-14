@@ -38,8 +38,12 @@ const LOCK_TTL_SECS: u64 = 300;
 const LOCK_TIMEOUT_SECS: u64 = 60;
 /// Poll interval while waiting for the lock.
 const LOCK_POLL_MILLIS: u64 = 250;
-/// Wait after publishing a claim so concurrent claimants agree on the winner.
-const LOCK_SETTLE_MILLIS: u64 = 300;
+/// How long to re-read the lock row after inserting a claim. `FINAL` normally
+/// makes the row visible immediately, but a database that was just dropped
+/// and recreated can briefly hide it; polling here avoids a full 60s retry.
+const LOCK_CLAIM_TIMEOUT_MILLIS: u64 = 2_000;
+/// Poll interval while waiting for a claim to become visible.
+const LOCK_CLAIM_POLL_MILLIS: u64 = 50;
 
 /// ClickHouse migrations, embedded in compile-time order (file-name order).
 /// Add new files here as well as under `migrations/clickhouse/`.
@@ -203,9 +207,10 @@ impl ClickHouseStore {
     /// 1. Read the newest row (`FINAL`).
     /// 2. If it is ours and not expired, the lock is held.
     /// 3. If it is someone else's and not expired, wait.
-    /// 4. Otherwise publish a claim, wait [`LOCK_SETTLE_MILLIS`] and read
-    ///    again. Concurrent claims order by `(updated_at, owner)`, so both
-    ///    processes see the same winner; the loser keeps waiting.
+    /// 4. Otherwise publish a claim and poll `FINAL` until it is visible
+    ///    (bounded by [`LOCK_CLAIM_TIMEOUT_MILLIS`]). Concurrent claims order
+    ///    by `(updated_at, owner)`, so both processes see the same winner; the
+    ///    loser keeps waiting.
     async fn acquire_migration_lock(&self, token: &str) -> Result<()> {
         self.ensure_lock_table().await?;
         let deadline =
@@ -242,12 +247,16 @@ impl ClickHouseStore {
                     // against its own clock), then publish our claim.
                     self.purge_expired_lock().await?;
                     self.insert_lock(token).await?;
-                    tokio::time::sleep(std::time::Duration::from_millis(LOCK_SETTLE_MILLIS)).await;
+                    if self.await_lock_claim(token).await? {
+                        return Ok(());
+                    }
                     continue;
                 }
                 None => {
                     self.insert_lock(token).await?;
-                    tokio::time::sleep(std::time::Duration::from_millis(LOCK_SETTLE_MILLIS)).await;
+                    if self.await_lock_claim(token).await? {
+                        return Ok(());
+                    }
                     continue;
                 }
             }
@@ -330,6 +339,28 @@ impl ClickHouseStore {
             .context("failed to publish the migration lock claim")
     }
 
+    /// Poll `FINAL` until the just-published claim is visible.
+    ///
+    /// Returns `true` when the newest row is ours, `false` when another owner
+    /// won or the claim did not become visible within the short window (the
+    /// caller then continues the outer wait loop).
+    async fn await_lock_claim(&self, token: &str) -> Result<bool> {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(LOCK_CLAIM_TIMEOUT_MILLIS);
+        loop {
+            if let Some(lock) = self.current_lock().await?
+                && lock.owner == token
+                && !lock_expired(lock.age_ms, LOCK_TTL_SECS)
+            {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(LOCK_CLAIM_POLL_MILLIS)).await;
+        }
+    }
+
     /// Delete lock rows older than the TTL. The cutoff is computed by
     /// ClickHouse (`now64()`), never from the Sentinel host clock.
     async fn purge_expired_lock(&self) -> Result<()> {
@@ -377,23 +408,29 @@ impl ClickHouseStore {
             if cancelled.await.is_ok() {
                 return;
             }
-            // The HTTP request may still be executing on the server; give it
-            // a moment before deleting the lock row.
+            // The HTTP insert may still be executing on the server when the
+            // future is cancelled. Give it time to land, then keep deleting
+            // our token for a short window: a single delete can run before a
+            // late insert and leak its row.
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let mut delay = std::time::Duration::from_secs(1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut delay = std::time::Duration::from_millis(500);
             loop {
-                match release_lock_once(&client, &database, &token).await {
-                    Ok(()) => return,
-                    Err(err) => {
-                        warn!(
-                            target: "sentinel::clickhouse",
-                            "cannot release the migration lock after cancellation ({err:#}); retrying in {}s",
-                            delay.as_secs()
-                        );
-                        tokio::time::sleep(delay).await;
-                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
-                    }
+                if let Err(err) = release_lock_once(&client, &database, &token).await {
+                    warn!(
+                        target: "sentinel::clickhouse",
+                        "cannot release the migration lock after cancellation ({err:#}); retrying"
+                    );
                 }
+                if std::time::Instant::now() >= deadline {
+                    warn!(
+                        target: "sentinel::clickhouse",
+                        "giving up on the cancelled migration lock after 10s; it will expire"
+                    );
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(2));
             }
         });
 

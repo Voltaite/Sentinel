@@ -19,8 +19,12 @@
 //! - [`pcap`]: alert-triggered PCAP extraction and its retention job.
 //! - [`server`]: the HTTP API and the embedded WebUI.
 //! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
+//! - [`auth`]: local users, Argon2id passwords, sessions, API tokens, RBAC
+//!   and the audit trail.
+//! - [`syslog`]: RFC 5424 forwarding of new alerts to a remote collector.
 
 pub mod api;
+pub mod auth;
 pub mod cli;
 pub mod config;
 pub mod consumer;
@@ -35,4 +39,5 @@ pub mod rules;
 pub mod server;
 pub mod spool;
 pub mod store;
+pub mod syslog;
 pub mod telemetry;

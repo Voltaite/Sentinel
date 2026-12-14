@@ -28,6 +28,7 @@ pub mod versions;
 
 use std::collections::HashMap;
 use std::fs;
+use std::fs::OpenOptions;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -55,12 +56,55 @@ const RULE_UPDATES_TABLE: &str = "rule_updates";
 /// `rule_sources` table name.
 const RULE_SOURCES_TABLE: &str = "rule_sources";
 
+/// Process-wide exclusive lock for one `rules_dir`.
+///
+/// `flock` on `<rules_dir>/.lock`; the lock is released when the guard drops.
+/// This keeps a CLI update and the `serve` scheduler from pruning or rolling
+/// back each other's versions.
+#[derive(Debug)]
+pub struct RulesLock {
+    _lock: nix::fcntl::Flock<fs::File>,
+}
+
+impl RulesLock {
+    /// Take the lock without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another process holds it, or when the lock file
+    /// cannot be created.
+    pub fn acquire(rules_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(rules_dir)
+            .with_context(|| format!("cannot create {}", rules_dir.display()))?;
+        let path = rules_dir.join(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("cannot open rule lock {}", path.display()))?;
+        match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => Ok(Self { _lock: lock }),
+            Err((_file, nix::errno::Errno::EAGAIN)) => {
+                bail!(
+                    "another rule update is in progress (lock {})",
+                    path.display()
+                )
+            }
+            Err((_file, err)) => Err(anyhow!("cannot lock {}: {err}", path.display())),
+        }
+    }
+}
+
 /// Options of one update run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UpdateOptions {
     /// Compute the diff against `current` and stop; do not validate, switch,
     /// reload, write status or write ClickHouse.
     pub check_only: bool,
+    /// Ignore `rules.min_rules_ratio` for this run.
+    pub force: bool,
 }
 
 /// One source's contribution to an update.
@@ -133,6 +177,12 @@ pub struct SourceStatus {
     pub not_modified: bool,
     /// Version this source most recently contributed to.
     pub last_good_version: Option<String>,
+    /// Consecutive failed/fallback attempts.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Next retry for this source's failure backoff.
+    #[serde(default)]
+    pub next_retry: Option<DateTime<Utc>>,
 }
 
 impl SourceStatus {
@@ -152,6 +202,8 @@ impl SourceStatus {
             message: None,
             not_modified: false,
             last_good_version: None,
+            consecutive_failures: 0,
+            next_retry: None,
         }
     }
 }
@@ -307,6 +359,10 @@ pub struct SourceInfo {
     pub last_success: Option<DateTime<Utc>>,
     /// Last error.
     pub message: Option<String>,
+    /// Consecutive failed/fallback attempts.
+    pub consecutive_failures: u32,
+    /// Next retry for this source's backoff.
+    pub next_retry: Option<DateTime<Utc>>,
 }
 
 /// Build `list-sources` rows from configuration plus the status file.
@@ -340,6 +396,8 @@ pub fn list_sources(config: &Config) -> Result<Vec<SourceInfo>, RuleStatusError>
                 rules: state.rules,
                 last_success: state.last_success,
                 message: state.message,
+                consecutive_failures: state.consecutive_failures,
+                next_retry: state.next_retry,
             }
         })
         .collect())
@@ -394,6 +452,13 @@ pub async fn run_update(
 ) -> Result<UpdateOutcome> {
     let started = Utc::now();
     let check = options.check_only;
+    // `--check` is read-only and does not take the writer lock; a real update
+    // and a rollback must never prune/switch each other's versions.
+    let _lock = if check {
+        None
+    } else {
+        Some(RulesLock::acquire(&config.rules.rules_dir)?)
+    };
     let mut status = read_status(&config.rules)?;
     if let Ok(current) = versions::current_version(&config.rules.rules_dir) {
         status.current_version = current;
@@ -631,7 +696,8 @@ pub async fn run_update(
     }
 
     let current = versions::current_version(&config.rules.rules_dir)?;
-    if let Some(current) = &current
+    if !options.force
+        && let Some(current) = &current
         && let Ok(manifest) = versions::read_manifest(&config.rules.rules_dir, current)
         && manifest.accepted
         && config.rules.min_rules_ratio > 0.0
@@ -684,7 +750,31 @@ pub async fn run_update(
     // was re-downloaded byte-for-byte or another source is unavailable and
     // falls back to its cached copy (PLAN.md: "没变不下载、不 reload").
     if current.is_some() && diff.total() == 0 {
-        let message = "no rule difference; nothing to reload".to_owned();
+        // A previous update may have crashed between `switch_current` and
+        // `mark_accepted`, or installed while Suricata was down. Verify it
+        // now instead of leaving `current` permanently unaccepted.
+        let pending = current.as_ref().is_some_and(|name| {
+            versions::read_manifest(&config.rules.rules_dir, name)
+                .is_ok_and(|manifest| !manifest.accepted || !manifest.verified)
+        });
+        let verified_now = if pending {
+            match verify_current(config, sender).await {
+                Ok(verified) => verified,
+                Err(err) => {
+                    warn!(target: "sentinel::rules", "cannot verify current ruleset: {err:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let message = if verified_now.is_some() {
+            "no rule difference; current ruleset verified".to_owned()
+        } else if pending {
+            "no rule difference; current ruleset is waiting for Suricata verification".to_owned()
+        } else {
+            "no rule difference; nothing to reload".to_owned()
+        };
         status.consecutive_failures = 0;
         status.next_retry = None;
         status.last_error = None;
@@ -803,6 +893,7 @@ pub async fn run_update(
         sources: entries.clone(),
         overrides: override_report,
         accepted: false,
+        verified: false,
     };
     let stored: Vec<StoredRule> = candidate.iter().map(stored_rule).collect();
     if let Err(err) =
@@ -907,19 +998,27 @@ pub async fn run_update(
         }
     }
 
-    if let Err(err) = versions::mark_accepted(&config.rules.rules_dir, &version) {
-        let message = format!("cannot mark {version} accepted: {err}; rolling back");
-        let rollback = rollback_to(config, sender, previous.as_deref(), Some(&version)).await;
-        return Err(fail(
-            config,
-            &mut status,
-            clickhouse,
-            "update",
-            format!("{message} ({rollback})"),
-            &outcomes,
-            check,
-        )
-        .await);
+    let verified = reload_outcome.is_some();
+    if verified {
+        if let Err(err) = versions::mark_accepted(&config.rules.rules_dir, &version) {
+            let message = format!("cannot mark {version} accepted: {err}; rolling back");
+            let rollback = rollback_to(config, sender, previous.as_deref(), Some(&version)).await;
+            return Err(fail(
+                config,
+                &mut status,
+                clickhouse,
+                "update",
+                format!("{message} ({rollback})"),
+                &outcomes,
+                check,
+            )
+            .await);
+        }
+    } else {
+        info!(
+            target: "sentinel::rules",
+            "installed {version} without Suricata verification; the next available update will check it"
+        );
     }
     if let Err(err) = versions::prune(&config.rules.rules_dir, config.rules.max_versions) {
         warn!(target: "sentinel::rules", "cannot prune old rule versions: {err}");
@@ -950,6 +1049,19 @@ pub async fn run_update(
         );
     }
 
+    let update_message = format!(
+        "updated to {version}: +{} -{} ~{} SIDs, {} rules{}{}",
+        diff.added,
+        diff.removed,
+        diff.changed,
+        candidate.len(),
+        if options.force { " (forced)" } else { "" },
+        if verified {
+            ""
+        } else {
+            " [installed, waiting for Suricata verification]"
+        }
+    );
     status.consecutive_failures = 0;
     status.next_retry = None;
     status.last_error = None;
@@ -958,13 +1070,7 @@ pub async fn run_update(
         at: Utc::now(),
         status: "success".to_owned(),
         version: Some(version.clone()),
-        message: format!(
-            "updated to {version}: +{} -{} ~{} SIDs, {} rules",
-            diff.added,
-            diff.removed,
-            diff.changed,
-            candidate.len()
-        ),
+        message: update_message,
         rules: candidate.len() as u64,
         added: diff.added,
         removed: diff.removed,
@@ -1017,6 +1123,54 @@ pub async fn run_update(
     })
 }
 
+/// Verify the installed `current` version against a running Suricata.
+///
+/// Used when an earlier update switched `current` but could not mark it
+/// accepted (crashed, or no command socket). Reads `ruleset-stats` without a
+/// reload and flips the manifest to accepted when the rule count matches and
+/// failed rules are within the threshold.
+///
+/// # Errors
+///
+/// [`versions::VersionError`] or command-socket errors when the manifest or
+/// stats cannot be read.
+pub async fn verify_current(config: &Config, sender: &dyn CommandSender) -> Result<Option<String>> {
+    let Some(version) = versions::current_version(&config.rules.rules_dir)? else {
+        return Ok(None);
+    };
+    let manifest = versions::read_manifest(&config.rules.rules_dir, &version)?;
+    if manifest.accepted && manifest.verified {
+        return Ok(Some(version));
+    }
+    match sender.available() {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(err) => bail!("cannot probe the Suricata command socket: {err}"),
+    }
+    let stats = reload::ruleset_stats(sender).await?;
+    if stats.rules_loaded != Some(manifest.rules_total) {
+        warn!(
+            target: "sentinel::rules",
+            "{version} is not verified: Suricata reports {:?} loaded rules, manifest has {}",
+            stats.rules_loaded,
+            manifest.rules_total
+        );
+        return Ok(None);
+    }
+    let failed = reload::failed_rules(sender).await?;
+    if failed.len() as u64 > u64::from(config.rules.max_failed_rules) {
+        warn!(
+            target: "sentinel::rules",
+            "{version} is not verified: {} failed rules exceed the threshold",
+            failed.len()
+        );
+        return Ok(None);
+    }
+    versions::mark_accepted(&config.rules.rules_dir, &version)?;
+    info!(target: "sentinel::rules", "verified current ruleset {version}");
+    Ok(Some(version))
+}
+
 /// Switch back to the previous version and reload it.
 ///
 /// # Errors
@@ -1029,6 +1183,7 @@ pub async fn run_rollback(
     clickhouse: Option<&ClickHouseStore>,
     sender: &dyn CommandSender,
 ) -> Result<UpdateOutcome> {
+    let _lock = RulesLock::acquire(&config.rules.rules_dir)?;
     let mut status = read_status(&config.rules).unwrap_or_default();
     let current = versions::current_version(&config.rules.rules_dir)?;
     if current.is_none() {
@@ -1197,10 +1352,13 @@ async fn rollback_to(
     failed_version: Option<&str>,
 ) -> String {
     let mut notes = Vec::new();
+    let mut switched_ok = false;
     match previous {
         Some(previous) => {
             if let Err(err) = versions::switch_current(&config.rules.rules_dir, previous) {
                 notes.push(format!("cannot switch back to {previous}: {err}"));
+            } else {
+                switched_ok = true;
             }
             match sender.available() {
                 Ok(true) => match reload::reload_and_inspect(
@@ -1233,13 +1391,16 @@ async fn rollback_to(
             }
         }
         None => match versions::clear_current(&config.rules.rules_dir) {
-            Ok(()) => notes.push("no previous version; removed current".to_owned()),
+            Ok(()) => {
+                switched_ok = true;
+                notes.push("no previous version; removed current".to_owned());
+            }
             Err(err) => notes.push(format!(
                 "no previous version and cannot remove current: {err}"
             )),
         },
     }
-    if let Some(failed) = failed_version {
+    if let Some(failed) = failed_version.filter(|_| switched_ok) {
         let path = versions::version_dir(&config.rules.rules_dir, failed);
         match fs::remove_dir_all(&path) {
             Ok(()) => notes.push(format!("removed rejected version {failed}")),
@@ -1273,14 +1434,12 @@ async fn replace_rule_sids(pool: &SqlitePool, rules: &[StoredRule]) -> Result<()
 
     let rows: Vec<crate::enrich::RuleSid> = rules.iter().map(StoredRule::to_rule_sid).collect();
     let started = std::time::Instant::now();
-    let mut written = 0usize;
-    // A single 53k-row transaction holds a long write lock; chunks keep the
-    // transaction small while the next chunk runs after the previous commits.
-    for chunk in rows.chunks(5_000) {
-        written += rule_meta::upsert_many(pool, chunk)
-            .await
-            .context("cannot upsert rule_sids")?;
-    }
+    // One transaction for the whole set: a failure must leave the previous
+    // enrichment table intact, not half of a new ruleset. The measured 53k-row
+    // write is a few seconds, well inside SQLite's default busy timeout.
+    let written = rule_meta::upsert_many(pool, &rows)
+        .await
+        .context("cannot upsert rule_sids")?;
     tracing::info!(
         target: "sentinel::rules",
         "rule_sids: {written} rows upserted in {} ms",
@@ -1316,6 +1475,17 @@ fn cached_fetch(
     let state = source::load_state(sources_dir, &source.name)
         .ok()
         .flatten()?;
+    let expected = source::public_url(&source.url);
+    if state.url != expected {
+        warn!(
+            target: "sentinel::rules",
+            "{}: cached last_good belongs to {}, not {}; ignoring it",
+            source.name,
+            state.url,
+            expected
+        );
+        return None;
+    }
     let good = state.last_good.clone()?;
     let path = sources_dir.join(&good.raw_file);
     let body = fs::read(path).ok()?;
@@ -1483,17 +1653,26 @@ fn merge_source_status(
             let Some(outcome) = outcomes.iter().find(|outcome| outcome.name == source.name) else {
                 return status;
             };
+            let now = Utc::now();
             status.status = outcome.status.clone();
             status.message = outcome.message.clone();
             status.not_modified = outcome.not_modified;
+            if matches!(outcome.status.as_str(), "success" | "not-modified") {
+                status.consecutive_failures = 0;
+                status.next_retry = None;
+                status.last_success = Some(now);
+            } else {
+                // `cached` means the upstream fetch failed and the last good
+                // payload was used. It is not a healthy source sample, so it
+                // feeds the per-source failure streak and alerting.
+                status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+                status.next_retry = schedule::retry_delay(status.consecutive_failures)
+                    .and_then(|delay| chrono::Duration::from_std(delay).ok())
+                    .map(|delay| now + delay);
+            }
             if outcome.rules > 0 {
                 status.rules = outcome.rules;
                 status.sha256 = outcome.sha256.clone();
-                // A cached fallback is the last good payload, not a healthy
-                // sample of the upstream feed.
-                if matches!(outcome.status.as_str(), "success" | "not-modified") {
-                    status.last_success = Some(Utc::now());
-                }
             } else if let Some(entry) = entries.iter().find(|entry| entry.name == source.name) {
                 status.message = entry.message.clone();
             }
@@ -1687,7 +1866,14 @@ async fn record_rule_sources(
             update_interval_hours: 24,
             last_good_version: state
                 .and_then(|state| state.last_good_version.clone())
-                .unwrap_or_else(|| version.to_owned()),
+                .or_else(|| {
+                    // A failed source keeps its own last good version; do not
+                    // attribute the current candidate to it.
+                    state
+                        .is_some_and(|state| state.status != "failed")
+                        .then(|| version.to_owned())
+                })
+                .unwrap_or_default(),
             last_good_at: state
                 .and_then(|state| state.last_success)
                 .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
@@ -1746,6 +1932,16 @@ pub async fn update_with_config(
 /// [`source::SourceError`] when the HTTP client cannot be built, or any
 /// pipeline error (returned with the reason and without recording it).
 pub async fn check_with_config(config: &Config) -> Result<UpdateOutcome> {
+    check_with_options(config, false).await
+}
+
+/// `--check --force`: same as [`check_with_config`], but ignores
+/// `rules.min_rules_ratio`.
+///
+/// # Errors
+///
+/// Same as [`check_with_config`].
+pub async fn check_with_options(config: &Config, force: bool) -> Result<UpdateOutcome> {
     let (fetcher, sender) = default_clients(config).map_err(|err| anyhow!("{err}"))?;
     run_update(
         config,
@@ -1753,7 +1949,10 @@ pub async fn check_with_config(config: &Config) -> Result<UpdateOutcome> {
         None,
         &fetcher,
         &sender,
-        UpdateOptions { check_only: true },
+        UpdateOptions {
+            check_only: true,
+            force,
+        },
     )
     .await
 }
@@ -1838,6 +2037,23 @@ mod tests {
     use crate::config::ClickHouseConfig;
 
     #[test]
+    fn the_update_lock_is_exclusive() {
+        let dir = std::env::temp_dir().join(format!("sentinel-rules-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = RulesLock::acquire(&dir).unwrap();
+        let error = RulesLock::acquire(&dir).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("another rule update is in progress"),
+            "{error}"
+        );
+        drop(first);
+        RulesLock::acquire(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn missing_status_is_default_and_a_corrupt_file_is_an_error() {
         let dir = std::env::temp_dir().join(format!("sentinel-status-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1850,6 +2066,141 @@ mod tests {
         std::fs::write(dir.join("status.json"), b"{not json").unwrap();
         let error = read_status(&config).unwrap_err();
         assert!(matches!(error, RuleStatusError::Parse(_)), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cached_last_good_from_another_url_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("sentinel-cached-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = RuleSourceConfig {
+            name: "s".to_owned(),
+            url: "https://example.test/new.rules".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: crate::config::RuleSourceFormat::Rules,
+        };
+        let payload = source::PayloadState {
+            sha256: "x".to_owned(),
+            etag: None,
+            last_modified: None,
+            fetched_at: Utc::now(),
+            rules: 1,
+            raw_file: "s.good.rules".to_owned(),
+        };
+        std::fs::write(
+            dir.join("s.good.rules"),
+            "alert ip any any -> any any (sid:1;)\n",
+        )
+        .unwrap();
+        source::save_state(
+            &dir,
+            &source::SourceState {
+                name: "s".to_owned(),
+                url: "https://example.test/old.rules".to_owned(),
+                last_good: Some(payload.clone()),
+                last_download: Some(payload),
+            },
+        )
+        .unwrap();
+        assert!(cached_fetch(&source, &dir).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn source_failure_streaks_and_retries_are_tracked() {
+        let config = Config {
+            rules: crate::config::RulesConfig {
+                sources: vec![RuleSourceConfig {
+                    name: "s".to_owned(),
+                    url: "https://example.test/s.rules".to_owned(),
+                    auth_key: None,
+                    enabled: true,
+                    format: crate::config::RuleSourceFormat::Rules,
+                }],
+                ..crate::config::RulesConfig::default()
+            },
+            ..Config::default()
+        };
+        let mut status = RuleStatus::default();
+        for expected in 1..=3 {
+            let outcomes = [SourceOutcome {
+                name: "s".to_owned(),
+                status: "cached".to_owned(),
+                rules: 10,
+                sha256: "x".to_owned(),
+                not_modified: false,
+                message: Some("HTTP 410".to_owned()),
+            }];
+            let sources = merge_source_status(&config, &status, &outcomes, &[], None);
+            status.sources = sources;
+            assert_eq!(status.sources[0].consecutive_failures, expected);
+            assert!(status.sources[0].next_retry.is_some());
+        }
+        let outcomes = [SourceOutcome {
+            name: "s".to_owned(),
+            status: "success".to_owned(),
+            rules: 10,
+            sha256: "x".to_owned(),
+            not_modified: false,
+            message: None,
+        }];
+        let sources = merge_source_status(&config, &status, &outcomes, &[], None);
+        assert_eq!(sources[0].consecutive_failures, 0);
+        assert!(sources[0].next_retry.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_rule_sids_upsert_leaves_the_previous_table_intact() {
+        use crate::store::SqliteStore;
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-rule-sids-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sentinel.db");
+        let store = SqliteStore::connect(&path).await.unwrap();
+        store.migrate().await.unwrap();
+        rule_meta::upsert_many(
+            store.pool(),
+            &[crate::enrich::RuleSid {
+                signature_id: 1,
+                rev: Some(1),
+                source: "before".to_owned(),
+                direction: "->".to_owned(),
+                signature: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let read_only = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path).read_only(true))
+            .await
+            .unwrap();
+        let error = replace_rule_sids(
+            &read_only,
+            &[StoredRule {
+                signature_id: 2,
+                rev: Some(1),
+                source: "after".to_owned(),
+                direction: "->".to_owned(),
+                signature: None,
+            }],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("rule_sids"), "{error}");
+
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT signature_id, source FROM rule_sids ORDER BY signature_id")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows, vec![(1, "before".to_owned())]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

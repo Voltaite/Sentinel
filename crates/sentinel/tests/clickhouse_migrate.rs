@@ -28,6 +28,8 @@ const E2E_DATABASE: &str = "sentinel_p1_e2e";
 const CONCURRENT_DATABASE: &str = "sentinel_p2_concurrent";
 /// Dedicated database for the lock ownership test.
 const LOCK_DATABASE: &str = "sentinel_p2_lock";
+/// Dedicated database for the drop-then-recreate lock test.
+const DROP_LOCK_DATABASE: &str = "sentinel_p2_drop_lock";
 /// Dedicated database for the cancelled-migration test.
 const CANCEL_DATABASE: &str = "sentinel_p2_cancel";
 
@@ -408,5 +410,29 @@ async fn replay_writes_the_alert_fixture() {
 
     if scratch.exists() {
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn drop_and_immediate_recreate_acquires_the_lock_without_a_sleep() {
+    let store = ClickHouseStore::connect(&test_config_for(DROP_LOCK_DATABASE))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        store
+            .bootstrap_client()
+            .query("DROP DATABASE IF EXISTS ?")
+            .bind(clickhouse::sql::Identifier(DROP_LOCK_DATABASE))
+            .execute()
+            .await
+            .unwrap();
+        // No sleep here: the lock claim must become visible through FINAL.
+        let applied = store.migrate().await.unwrap();
+        assert_eq!(
+            applied.len(),
+            3,
+            "first migrate after drop must apply all files"
+        );
     }
 }

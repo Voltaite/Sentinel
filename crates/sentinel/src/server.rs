@@ -13,6 +13,7 @@
 //! only holds a marker; static requests then answer 503 with instructions
 //! instead of failing at compile time.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,15 +32,19 @@ use tokio::time::{Duration, sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::api;
+use crate::auth::AuthState;
 use crate::config::Config;
 use crate::consumer;
 use crate::rules;
 use crate::store::ClickHouseStore;
+use crate::store::SqliteStore;
 use crate::store::clickhouse_writer::{ClickHouseSink, Writer};
 use crate::telemetry::Telemetry;
 
 /// How long the writer gets to spool its tail after SIGTERM/SIGINT.
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the syslog sender may take to drain its queue at shutdown.
+const SYSLOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 /// First delay before retrying the ClickHouse schema migration.
 const SCHEMA_RETRY_INITIAL: Duration = Duration::from_secs(5);
 /// Upper bound for the schema migration retry.
@@ -66,6 +71,8 @@ pub struct AppState {
     pub web: WebSource,
     /// Counters and the latest Suricata stats record.
     pub telemetry: Arc<Telemetry>,
+    /// Users, sessions, API tokens and the audit log.
+    pub auth: AuthState,
 }
 
 /// Static file origin, decided once at startup.
@@ -77,10 +84,27 @@ pub enum WebSource {
     Embedded,
 }
 
+/// Fan-out [`rules::RuleAlertSink`]: a third rule-update failure goes to every
+/// sink, so ClickHouse and syslog both record it.
+struct FanoutAlertSink {
+    sinks: Vec<Arc<dyn rules::RuleAlertSink>>,
+}
+
+impl rules::RuleAlertSink for FanoutAlertSink {
+    fn deliver<'a>(&'a self, alert: &'a rules::RuleAlert) -> rules::AlertFuture<'a> {
+        Box::pin(async move {
+            for sink in &self.sinks {
+                sink.deliver(alert).await;
+            }
+        })
+    }
+}
+
 /// Build the router for `state`.
 pub fn router(state: AppState) -> Router {
+    let auth = state.auth.clone();
     Router::new()
-        .nest("/api/v1", api::router())
+        .nest("/api/v1", api::router(auth))
         .route("/", get(static_handler))
         .fallback(static_handler)
         .with_state(state)
@@ -199,6 +223,18 @@ pub async fn serve(config: Config) -> Result<()> {
         .await
         .with_context(|| format!("failed to bind {bind}"))?;
 
+    // Local authentication state lives in SQLite. Open and migrate it before
+    // serving so a broken database fails startup instead of every login.
+    let sqlite_path = &config.storage.sqlite.path;
+    let sqlite = SqliteStore::connect(sqlite_path)
+        .await
+        .with_context(|| format!("failed to open SQLite database {}", sqlite_path.display()))?;
+    sqlite
+        .migrate()
+        .await
+        .context("failed to migrate the SQLite schema")?;
+    let auth = AuthState::new(sqlite, config.auth.clone());
+
     let config = Arc::new(config);
     let telemetry = Arc::new(Telemetry::new(config.ingest.queue_capacity));
     let queue_capacity = usize::try_from(config.ingest.queue_capacity)
@@ -213,6 +249,13 @@ pub async fn serve(config: Config) -> Result<()> {
     let pcap = crate::pcap::PcapService::start(&config, Arc::clone(&store), stop_rx.clone());
     let extract_queue = pcap.as_ref().map(crate::pcap::PcapService::queue);
 
+    // Syslog forwarding: off unless `syslog.enabled`. The service owns the
+    // bounded queue; the writer and the rule scheduler get clones of its
+    // handle, and it drains what they still hand over while shutting down.
+    let syslog =
+        crate::syslog::SyslogService::start(&config, Arc::clone(&telemetry), stop_rx.clone());
+    let syslog_sender = syslog.as_ref().map(|service| service.sender().clone());
+
     let mut schema = tokio::spawn(schema_retry_loop(
         Arc::clone(&store),
         Arc::clone(&sink),
@@ -225,9 +268,13 @@ pub async fn serve(config: Config) -> Result<()> {
         Arc::clone(&telemetry),
         stop_rx.clone(),
     ));
+    let forwarder = syslog_sender
+        .clone()
+        .map(|sender| Arc::new(sender) as Arc<dyn crate::syslog::AlertForwarder>);
     let mut writer = tokio::spawn(
         Writer::new(&config, sink, Arc::clone(&telemetry))
             .with_extract_queue(extract_queue)
+            .with_alert_forwarder(forwarder)
             .run(receiver, stop_rx.clone()),
     );
     let mut rules_task = if config.rules.enabled {
@@ -235,10 +282,15 @@ pub async fn serve(config: Config) -> Result<()> {
             target: "sentinel::server",
             "rule updates are enabled; scheduling the daily run"
         );
-        let alert_sink: Arc<dyn rules::RuleAlertSink> = Arc::new(rules::ClickHouseAlertSink::new(
-            Arc::clone(&store),
-            config.sensor.id.clone(),
-        ));
+        let mut sinks: Vec<Arc<dyn rules::RuleAlertSink>> = vec![Arc::new(
+            rules::ClickHouseAlertSink::new(Arc::clone(&store), config.sensor.id.clone()),
+        )];
+        if let Some(sender) = &syslog_sender {
+            sinks.push(Arc::new(crate::syslog::SyslogRuleAlertSink::new(
+                sender.clone(),
+            )));
+        }
+        let alert_sink: Arc<dyn rules::RuleAlertSink> = Arc::new(FanoutAlertSink { sinks });
         Some(tokio::spawn(rules::schedule::supervise(
             Arc::clone(&config),
             Arc::clone(&store),
@@ -256,28 +308,29 @@ pub async fn serve(config: Config) -> Result<()> {
         started: Instant::now(),
         web,
         telemetry,
+        auth,
     };
 
-    // Reserved hook for the authentication middleware (next slice):
-    // `[auth].require_auth` defaults to true and gates `/api/v1`; the router
-    // is mounted unchanged until the middleware lands.
     if config.auth.require_auth {
         info!(
             target: "sentinel::server",
-            "auth.require_auth is enabled; authentication middleware is not wired into the router yet"
+            "auth.require_auth is enabled: /api/v1 requires a session cookie or bearer token"
         );
     } else {
         warn!(
             target: "sentinel::server",
-            "auth.require_auth is false: the API is unauthenticated"
+            "auth.require_auth is false: /api/v1 is unauthenticated and every caller is treated as admin"
         );
     }
 
     info!(target: "sentinel::server", "listening on http://{bind}");
-    let served = axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server stopped with an error");
+    let served = axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("HTTP server stopped with an error");
 
     // Stop reading EVE first: the consumer drops its sender. The writer then
     // spools its tail; ClickHouse is not contacted on the shutdown path, so a
@@ -317,6 +370,11 @@ pub async fn serve(config: Config) -> Result<()> {
     }
     if let Some(pcap) = pcap {
         pcap.shutdown(crate::pcap::SHUTDOWN_TIMEOUT).await;
+    }
+    if let Some(syslog) = syslog {
+        // The writer has stopped, so every alert it forwarded is already in
+        // the queue; the sender drains it before exiting.
+        syslog.shutdown(SYSLOG_SHUTDOWN_TIMEOUT).await;
     }
     if let Some(task) = &mut rules_task {
         match timeout(Duration::from_secs(5), &mut *task).await {
@@ -552,6 +610,40 @@ mod tests {
     #[test]
     fn root_maps_to_index_html() {
         assert_eq!(candidates(""), vec!["index.html"]);
+    }
+
+    #[tokio::test]
+    async fn the_rule_alert_fanout_delivers_to_every_sink() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct Counter(AtomicU64);
+
+        impl rules::RuleAlertSink for Counter {
+            fn deliver<'a>(&'a self, _alert: &'a rules::RuleAlert) -> rules::AlertFuture<'a> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                })
+            }
+        }
+
+        let first = Arc::new(Counter::default());
+        let second = Arc::new(Counter::default());
+        let sink = FanoutAlertSink {
+            sinks: vec![first.clone(), second.clone()],
+        };
+        rules::RuleAlertSink::deliver(
+            &sink,
+            &rules::RuleAlert {
+                source: "et/open".to_owned(),
+                consecutive_failures: 3,
+                last_error: "upstream unavailable".to_owned(),
+                next_retry: None,
+            },
+        )
+        .await;
+        assert_eq!(first.0.load(Ordering::Relaxed), 1);
+        assert_eq!(second.0.load(Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -75,13 +75,21 @@
   `last_success`。只有所有启用源都失败才报「no source produced rules」。
 - **候选条数下限**：候选规则数低于上一被接受版本条数的
   `rules.min_rules_ratio`（默认 0.5）时拒绝更新，`current` 和退避状态不变。
-- **接受标记**：版本 manifest 的 `accepted` 默认 false，只有切换、reload 和
-  `ruleset-stats` 条数检查全部通过后才置 true。reload 失败、stats 超时或失败
-  规则超阈值时，立即删除候选版本目录、`current` 指回上一 accepted 版本并
-  reload；`previous_version`/`rules rollback` 只在 accepted 版本里挑，`prune`
-  也只保留 accepted（另加 current 指针对象，避免悬空）。升级前写入的旧
-  manifest 没有这个字段，反序列化为 false，所以升级后要先跑一次成功的
-  `rules update` 才有回滚目标。
+  `sentinel rules update --force` 跳过这个检查，用于上游合法大幅缩水的逃生口；
+  消息和 ClickHouse `rule_updates.message` 会带 `(forced)`。
+- **接受标记**：版本 manifest 的 `accepted` 在旧文件里缺省为 **true**（历史
+  版本当时都通过过检查），新写入显式 false。只有切换、reload 和
+  `ruleset-stats` 条数检查全部通过后才 `mark_accepted`（同时置
+  `verified=true`）。reload 失败、stats 超时或失败规则超阈值时，立即删除候选
+  版本目录、`current` 指回上一 accepted 版本并 reload；切换失败时保留候选并
+  报错，不删除。`previous_version`/`rules rollback` 只在 accepted 版本里挑，
+  `prune` 保留 accepted 版本和 current 指针对象（即使 current 尚未 accepted，
+  以免悬空）。
+- **未验证的 current**：Suricata command socket 不可用时更新照常安装，但不
+  `mark_accepted`：manifest 保持 `accepted=false, verified=false`，状态消息写
+  “waiting for Suricata verification”。下一次 unchanged 更新或 `serve` 启动
+  时会读 `ruleset-stats`，条数与 manifest 一致且失败规则不超阈值就补标
+  accepted。
 - **`rule_sids` 只在最终接受的版本上写**：`suricata -T` 失败、reload 失败或
   失败规则超阈值回滚时都不写候选集，避免把没上线的 SID 带进富化。回滚成功
   后用上一版 `rules.jsonl` 再 upsert。已被上游删除的旧 SID 不会自动清理。
@@ -89,7 +97,10 @@
   发送 `Auth-Key` 请求头；`SourceState`、`status.json`、manifest、
   `rule_sources`/`rule_updates`、`--json` 和日志里的 URL 一律去掉 query（以及
   `user:pass@`），只保留公开 URL。URL 里出现 `?auth-key=`/`?api_key=` 之类
-  参数会 warn。`RuleSourceConfig` 的 Debug 把 key 显示为 `***`。2026-10-21
+  参数会 warn。`RuleSourceConfig` 的 Debug 把 URL 脱敏、key 显示为 `***`；
+  `Serialize` 省略 `auth_key`，所以 `config check` 的回写不会带出 key。HTTP
+  自动重定向已关闭，改为手动最多 5 跳，只有同 scheme+host+port 才保留
+  `Auth-Key`；HTTP 错误 body 截到 200 字符并去掉 URL query。2026-10-21
   起旧 URLhaus 导出返回 410，默认源仍指向旧地址；Feodo Tracker 从 CSV 转换，
   SID 从 907000000 起按 IP 排序稳定分配。
 - **Suricata 命令 socket 权限**：`suricata.command_socket` 默认
@@ -103,10 +114,15 @@
 - **flow 方向归一**：`rule_sids.direction` 和告警富化统一用
   `to_server`/`to_client`，`from_client` 归一为 `to_server`、`from_server`
   归一为 `to_client`；header 的 `->`/`<>` 只在没有方向性 `flow` 关键字时保留。
-- **第三次失败告警**：`serve` 的调度任务在连续第 3 次失败时产生
-  `RuleAlert`，落 tracing `error`、telemetry `RuleState.alerts`，并通过
+- **第三次失败告警**：`serve` 的调度任务在整轮或**单个源**连续第 3 次失败时
+  产生 `RuleAlert`，落 tracing `error`、telemetry `RuleState.alerts`，并通过
   `RuleAlertSink` 写入 ClickHouse `rule_updates`（`status=error`，表里没有
-  独立 severity 列）。syslog 侧接入待下一切片。
+  独立 severity 列）。`cached` 回退也计入该源失败 streak，所以 URLhaus 长期
+  410 会触发源级告警；整轮仍可以用 last good 成功。源级计数和 `next_retry`
+  存在 `status.json`，`rules status` 会显示。syslog 侧由后续切片接入。
+- **update/rollback 互斥**：`<rules_dir>/.lock` + `flock` 非阻塞排他锁；
+  `--check` 不取锁。锁被占用时 CLI 立即报 “another rule update is in
+  progress”，调度任务记录失败。
 - **0003 是破坏性迁移的例外**：`0003_rule_sources_snapshot.sql` 直接
   `DROP TABLE rule_sources` 再按快照语义重建。P1 从未写过这张表，所以不丢
   数据；以后需要保留数据的表不能照抄这种写法。
@@ -147,3 +163,80 @@
 - **doctor 的 capture 检查读渲染结果**：`<paths.run_dir>/suricata.yaml` 不存在
   或仍含 `{{` 时 warn 并提示 `sentinel capture render`；不做完整 YAML 解析，
   真正的语法校验仍由 `suricata -T`（规则更新路径）负责。
+
+## P2 syslog 告警外发（已完成切片）
+
+- **只发 live 插入路径的告警**：`clickhouse_writer::flush` 只在
+  `AlertsLive` 插入成功后把告警交给 `syslog::AlertForwarder`；
+  `AlertsReplay`（spool 重放，以及「已尝试过」的批次重试）一律不外发。
+  合起来是 at-most-once：首插失败、只靠重放进 ClickHouse 的告警不会外发，
+  但收集端不会因为重连 ClickHouse 收到重复或历史告警。triage 状态接入前，
+  「入库即外发」；抑制/已处理过滤还没实现。
+- **队列满与发送失败是两种丢弃**：`syslog.queue_capacity` 满时 `try_send`
+  失败，计 `telemetry.snapshot().syslog_dropped`；消息在
+  `syslog.retry_attempts` 次尝试（退避从 `retry_backoff_ms` 起、10s 封顶、
+  每次 `timeout_ms`）后仍失败计 `syslog_send_failures`。两种都不阻塞
+  writer，告警本体仍在 ClickHouse。
+- **报文格式**：`<PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID MSGID - {JSON}`，
+  `TIMESTAMP` 用事件时间（`alert.ts`）。TCP/TLS 走 RFC 6587 octet-counting
+  (`MSG-LEN SP MSG`)，UDP 一报文一 datagram。severity 映射：告警
+  `severity` 1/2/3/4 → 2/3/4/6，facility 默认 `local0`（所以 PRI 从 130
+  起）；JSON 里的 `severity` 是 RFC 5424 数字，另给 `severity_label` 和
+  `suricata_severity`；`alert_id` 是十进制字符串。
+- **TLS 校验证书**：给了 `tls_ca` 就只用该 CA；省略时用 Mozilla 根证书
+  （webpki-roots），不读系统信任库，私有 CA 必须显式配 `tls_ca`。
+  `tls_cert`/`tls_key` 同时给出才启用客户端证书（mTLS）。
+- **详情 URL 与测试发送**：`syslog.alert_url_template` 的 `{alert_id}`
+  替换成告警 id。`SyslogSender::send_test()` 绕过队列直接连一次收集端，
+  给后续 `/settings` 的测试按钮用；`syslog.send_test_on_start=true` 让
+  `serve` 启动时发一条，仅用于部署验证。
+- **规则失败告警**：`serve` 用 `FanoutAlertSink` 把第三次失败的 `RuleAlert`
+  同时交给 `ClickHouseAlertSink` 和 `SyslogRuleAlertSink`；syslog 报文
+  `kind="rule_failure"`、`MSGID=rule`、severity 3（err），带
+  `rule_source`/`consecutive_failures`/`last_error`/`next_retry`。
+
+## P2 本地认证、RBAC 与审计（已完成切片）
+
+- **角色用 schema 的拼写**：`users.role` 的 CHECK 约束是
+  `admin|analyst|viewer`，PLAN §6.10 里的 `operator` 在本片按 `analyst`
+  落地（权限等同于 PLAN 的 operator：只读 + 告警状态/抑制写）。要改名得
+  做数据迁移，不在 P2 范围。
+- **认证顺序是 bearer 优先、cookie 次之**：有 `Authorization: Bearer` 就
+  只认 token，不再回退 cookie；两者都没有才 401。会话 cookie 名
+  `sentinel_session`，属性 `HttpOnly; SameSite=Lax; Path=/; Max-Age=...`；
+  P2 的 serve 只监听 HTTP/本机，所以没有 `Secure`，放到 TLS 反代后应补上。
+- **公开路径只有三个**：`GET /api/v1/health`、`GET /api/v1/openapi.json`、
+  `POST /api/v1/auth/login`。其余 `/api/v1/*` 都要认证，包括未知路径的
+  fallback（未认证先 401，不泄露路由表）。`POST /auth/logout` 任何已认证
+  角色都能调用，方便 viewer 自己退出。
+- **RBAC 矩阵**：`viewer` 只读（GET/HEAD）；`analyst` 额外允许
+  `/api/v1/alerts*` 与 `/api/v1/suppressions*` 的非 GET 写（triage、抑制）；
+  其余写操作（用户、token、设置、规则更新/回滚、资产写）一律 `admin`。
+  已认证但越权是 403，未认证是 401，两者都用 `{"error":{...}}` 信封。
+- **token scope 只降不升**：`read` scope 的 token 即使属于 admin 也按
+  viewer 处理；`write` scope 仍受 owner 角色限制。这样“给自动化一个只读
+  token”不会因为创建者权限高而变成写权限。
+- **会话与 token 都只存哈希**：`sessions.token_hash` 和
+  `api_tokens.token_hash` 是 `sha256(secret)` 的小写 hex；明文只在
+  登录响应（cookie）和 `sentinel user token create` 的 stdout 出现一次。
+  会话每次使用刷新 `updated_at`（即最后使用时间）；过期会话在下次被看到
+  时直接删除，不做后台清扫。token 的 `last_used_at` 同样在认证时更新。
+- **口令是 Argon2id PHC 字符串**：成本和迭代取 `[auth].argon2_memory_kib` /
+  `argon2_iterations`，盐每次随机。PHC 自带参数，所以调高配置后旧哈希
+  仍可验证，下次改密才升到新成本。
+- **审计落 `audit_log`**：migration 0003 给它加了 `result` 与 `source_ip`
+  两列。记录的动作是 `auth.login`（成功/失败）、`auth.logout`、
+  `token.create`/`token.delete`、`user.create`/`user.password`/
+  `user.disable`。HTTP 侧来源地址取连接对端，取不到时退回
+  `X-Forwarded-For`/`X-Real-IP`；CLI 写 `source_ip='cli'` 且 `actor_id`
+  为空（本地命令没有 HTTP 身份）。认证路径上的审计写入失败只记 error，
+  不把登录一并失败掉。
+- **`require_auth=false` 是显式降级**：所有请求按匿名 admin 放行，`serve`
+  启动时打一条 warn。它只用于本地开发；生产必须保持 true。
+- **WebUI 现状**：`require_auth=true` 时前端对 `/api/v1/alerts`、`/sensor`
+  的请求会拿到 401，页面会空。登录页和 401 处理留给 P3；本片只保证契约
+  和 OpenAPI 的 securitySchemes（`session_cookie` apiKey/cookie 与
+  `bearer_token` http/bearer）已同步。
+- **初始化没有默认账号**：`serve` 不会自动建 admin。首次使用先
+  `sentinel user add <name> --role admin`，口令走交互或
+  `--password-stdin`；没有明文口令参数，避免进 shell history。

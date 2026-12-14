@@ -86,21 +86,35 @@ socket 不存在时视为 Suricata 未运行：新版本照常落盘并切换，
 - `*.last_good`（`<slug>.good.<ext>`）：最后一次被接受、Suricata 正在使用的
   内容，条件请求和失败回退只认它。
 
-版本 manifest 的 `accepted` 只有在切换、reload 和 `ruleset-stats` 条数检查
-全部通过后才为 true。reload 失败或失败规则超阈值时，候选版本目录会被删除，
-`current` 指回上一 accepted 版本。`rules min_rules_ratio`（默认 0.5）会拒绝
-比上一 accepted 版本小太多的候选。
+版本 manifest 的 `accepted` 在旧文件里按 true 处理（历史版本当时都通过过
+检查），新写入为 false；只有切换、reload 和 `ruleset-stats` 条数检查全部
+通过后才置 true，并同时置 `verified=true`。reload 失败或失败规则超阈值时，
+候选版本目录会被删除，`current` 指回上一 accepted 版本；如果切换回旧版本
+本身失败，候选会保留并报错，避免 `current` 悬空。
+
+Suricata 没运行时更新仍会安装新版本，但 manifest 保持
+`accepted=false, verified=false`，状态提示等待验证；下一次 unchanged 更新
+或 `serve` 启动会读 `ruleset-stats` 补验证并补标 accepted。
+
+`rules.min_rules_ratio`（默认 0.5）拒绝比上一 accepted 版本小太多的候选；
+上游合法大幅缩水时用 `sentinel rules update --force` 跳过该检查。
+
+`rules update` 和 `rules rollback` 会用 `<rules_dir>/.lock` 互斥，CLI 与
+`serve` 调度不会同时切换/删除版本。
 
 ## Auth-Key
 
 `[[rules.sources]]` 的 `auth_key` 作为 `Auth-Key` 请求头发送，不写进 URL。
 状态文件、manifest、ClickHouse 和 `--json` 里的 URL 会去掉 query；如果 URL
-本身带 `?auth-key=` 之类参数，会 warn 并按公开 URL 记录。
+本身带 `?auth-key=` 之类参数，会 warn 并按公开 URL 记录。HTTP 重定向手动
+跟随，只有同 scheme+host+port 才保留 `Auth-Key`。配置的 `auth_key` 不会被
+`Config` 序列化写回。
 
 ## 上游可用性
 
 abuse.ch 自 2026-10-21 起对文件导出要求 Auth-Key，旧的 URLhaus 导出返回
 410。默认 URL 保留旧地址，源被标记失败并继续使用 last good；拿到 key 后
-把 `[[rules.sources]]` 的 `url` 换成带 key 的导出地址即可。
+把 key 填在 `[[rules.sources]]` 的 `auth_key`（作为 `Auth-Key` 头发送），
+不要拼进 URL。
 `abuse.ch/feodotracker` 的 CSV 导出仍可用，Sentinel 将其转换为
 `alert ip` 规则（SID 从 907000000 起，按 IP 排序稳定分配）。

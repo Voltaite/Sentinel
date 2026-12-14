@@ -27,6 +27,10 @@ use crate::enrich::RuleSid;
 
 use super::parse::OverrideReport;
 
+fn default_accepted() -> bool {
+    true
+}
+
 /// One version manifest, written next to its rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionManifest {
@@ -45,8 +49,18 @@ pub struct VersionManifest {
     /// What the override files changed.
     pub overrides: OverrideReport,
     /// Set only after the switch, reload and stats check all succeeded.
-    #[serde(default)]
+    ///
+    /// Manifests written before this field existed came from an update that
+    /// was accepted at the time, so the deserialization default is `true`.
+    /// New manifests write `false` explicitly and are flipped by
+    /// [`mark_accepted`].
+    #[serde(default = "default_accepted")]
     pub accepted: bool,
+    /// Whether the version was verified by a running Suricata. An installed
+    /// version with no command socket stays `false` until a later run reads
+    /// `ruleset-stats` and matches its rule count.
+    #[serde(default = "default_accepted")]
+    pub verified: bool,
 }
 
 /// One source as recorded in a version manifest.
@@ -322,10 +336,11 @@ pub fn previous_version(rules_dir: &Path) -> Result<Option<String>, VersionError
 /// [`VersionError`] when the manifest cannot be read or written.
 pub fn mark_accepted(rules_dir: &Path, name: &str) -> Result<(), VersionError> {
     let mut manifest = read_manifest(rules_dir, name)?;
-    if manifest.accepted {
+    if manifest.accepted && manifest.verified {
         return Ok(());
     }
     manifest.accepted = true;
+    manifest.verified = true;
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|err| VersionError::Manifest(err.to_string()))?;
     let directory = version_dir(rules_dir, name);
@@ -374,8 +389,9 @@ pub fn read_rules(rules_dir: &Path, name: &str) -> Result<Vec<StoredRule>, Versi
         .collect()
 }
 
-/// Delete versions beyond `max_versions`, keeping only accepted versions and
-/// the current one when it is accepted. Returns the removed names.
+/// Delete versions beyond `max_versions`, keeping accepted versions plus the
+/// current pointer target (even if it is not yet accepted). Returns the removed
+/// names.
 ///
 /// # Errors
 ///
@@ -480,6 +496,7 @@ mod tests {
             sources: Vec::new(),
             overrides: OverrideReport::default(),
             accepted: true,
+            verified: true,
         }
     }
 
@@ -607,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_never_keeps_an_unaccepted_current_version() {
+    fn prune_keeps_unaccepted_current_but_removes_other_unaccepted() {
         let dir = temp_rules("prune-unaccepted");
         write(&dir, "20260101T000000Z");
         let mut manifest = manifest("20260102T000000Z");
@@ -634,6 +651,34 @@ mod tests {
         assert!(
             left.iter()
                 .any(|version| version.name == "20260102T000000Z")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_manifest_without_accepted_is_a_rollback_target() {
+        let dir = temp_rules("old-manifest");
+        write(&dir, "20260101T000000Z");
+        write(&dir, "20260102T000000Z");
+        // Remove `accepted` from the older manifest, as an old release wrote it.
+        let path = version_dir(&dir, "20260101T000000Z").join("manifest.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("accepted");
+        value.as_object_mut().unwrap().remove("verified");
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        switch_current(&dir, "20260102T000000Z").unwrap();
+        assert_eq!(
+            previous_version(&dir).unwrap().as_deref(),
+            Some("20260101T000000Z")
+        );
+        prune(&dir, 5).unwrap();
+        assert!(
+            list_versions(&dir)
+                .unwrap()
+                .iter()
+                .any(|version| version.name == "20260101T000000Z")
         );
         fs::remove_dir_all(&dir).unwrap();
     }

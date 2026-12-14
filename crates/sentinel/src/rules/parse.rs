@@ -851,8 +851,9 @@ pub fn find_sid_conflicts(rules: &[Rule]) -> SidConflicts {
             }
             Some((source, _)) => {
                 report.fatal = Some(format!(
-                    "SID {} appears in both {source:?} and {:?}; disable one copy with \
-                     disable.conf or give the local rule a different SID",
+                    "SID {} appears in both {source:?} and {:?}; disable one source in \
+                     rules.sources[].enabled, disable one SID in disable.conf, or give the \
+                     local rule a different SID",
                     rule.sid, rule.source
                 ));
                 return report;

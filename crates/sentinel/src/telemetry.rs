@@ -50,6 +50,12 @@ pub struct Telemetry {
     spool_corrupt_files: AtomicU64,
     /// EVE socket connections rejected by the peer-uid check.
     rejected_peers: AtomicU64,
+    /// Messages handed to the syslog collector.
+    syslog_sent: AtomicU64,
+    /// Messages dropped because the syslog queue was full.
+    syslog_dropped: AtomicU64,
+    /// Messages discarded after every syslog send attempt failed.
+    syslog_send_failures: AtomicU64,
     /// EVE socket connected.
     eve_connected: AtomicBool,
     /// Last ClickHouse write succeeded.
@@ -171,6 +177,12 @@ pub struct Snapshot {
     pub spool_corrupt_files: u64,
     /// EVE socket connections rejected by the peer-uid check.
     pub rejected_peers: u64,
+    /// Syslog messages delivered to the collector.
+    pub syslog_sent: u64,
+    /// Syslog messages dropped because the queue was full.
+    pub syslog_dropped: u64,
+    /// Syslog messages discarded after every retry failed.
+    pub syslog_send_failures: u64,
     /// EVE socket state.
     pub eve_connected: bool,
     /// ClickHouse write state.
@@ -202,6 +214,9 @@ impl Telemetry {
             spool_write_failures: AtomicU64::new(0),
             spool_corrupt_files: AtomicU64::new(0),
             rejected_peers: AtomicU64::new(0),
+            syslog_sent: AtomicU64::new(0),
+            syslog_dropped: AtomicU64::new(0),
+            syslog_send_failures: AtomicU64::new(0),
             eve_connected: AtomicBool::new(false),
             clickhouse_healthy: AtomicBool::new(true),
             capture: RwLock::new(None),
@@ -316,6 +331,39 @@ impl Telemetry {
         self.rejected_peers.load(Ordering::Relaxed)
     }
 
+    /// Count one syslog message handed to the collector.
+    pub fn record_syslog_sent(&self) {
+        self.syslog_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of syslog messages delivered so far.
+    #[must_use]
+    pub fn syslog_sent_total(&self) -> u64 {
+        self.syslog_sent.load(Ordering::Relaxed)
+    }
+
+    /// Count one syslog message dropped because the queue was full.
+    pub fn record_syslog_drop(&self) {
+        self.syslog_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of syslog messages dropped because the queue was full.
+    #[must_use]
+    pub fn syslog_dropped_total(&self) -> u64 {
+        self.syslog_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Count one syslog message discarded after every retry failed.
+    pub fn record_syslog_send_failure(&self) {
+        self.syslog_send_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of syslog messages discarded after every retry failed.
+    #[must_use]
+    pub fn syslog_send_failures_total(&self) -> u64 {
+        self.syslog_send_failures.load(Ordering::Relaxed)
+    }
+
     /// Publish the EVE socket state.
     pub fn set_eve_connected(&self, connected: bool) {
         self.eve_connected.store(connected, Ordering::Relaxed);
@@ -379,6 +427,9 @@ impl Telemetry {
             spool_write_failures: self.spool_write_failures.load(Ordering::Relaxed),
             spool_corrupt_files: self.spool_corrupt_files.load(Ordering::Relaxed),
             rejected_peers: self.rejected_peers.load(Ordering::Relaxed),
+            syslog_sent: self.syslog_sent.load(Ordering::Relaxed),
+            syslog_dropped: self.syslog_dropped.load(Ordering::Relaxed),
+            syslog_send_failures: self.syslog_send_failures.load(Ordering::Relaxed),
             eve_connected: self.eve_connected.load(Ordering::Relaxed),
             clickhouse_healthy: self.clickhouse_healthy.load(Ordering::Relaxed),
             capture: *self.capture.read().await,
@@ -399,6 +450,9 @@ mod tests {
         telemetry.record_pressure_drop();
         telemetry.record_spool_corrupt_file();
         telemetry.record_rejected_peer();
+        telemetry.record_syslog_sent();
+        telemetry.record_syslog_drop();
+        telemetry.record_syslog_send_failure();
         telemetry.set_eve_connected(true);
         telemetry
             .record_capture(CaptureCounters {
@@ -420,6 +474,9 @@ mod tests {
         assert_eq!(snapshot.dropped_under_pressure, 1);
         assert_eq!(snapshot.spool_corrupt_files, 1);
         assert_eq!(snapshot.rejected_peers, 1);
+        assert_eq!(snapshot.syslog_sent, 1);
+        assert_eq!(snapshot.syslog_dropped, 1);
+        assert_eq!(snapshot.syslog_send_failures, 1);
         assert_eq!(snapshot.queue_capacity, 16);
         assert!(snapshot.eve_connected);
         let capture = snapshot.capture.expect("capture counters");
