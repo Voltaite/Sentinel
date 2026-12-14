@@ -1,4 +1,7 @@
 [toolchain]
-channel = "1.92.0"
+# Pinned to a concrete stable release (PLAN.md:244 asks for a stable channel).
+# Keep this >= the workspace `rust-version`: sqlx 0.9 declares an MSRV of
+# 1.94, so the older 1.92 pin made every bare `cargo test` fail.
+channel = "1.99.1"
 components = ["rustfmt", "clippy"]
 profile = "default"

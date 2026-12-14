@@ -1,0 +1,138 @@
+name: CI
+
+# Gate mirrors PLAN.md:737-743. Every check delegates to scripts/ci.sh so the
+# commands here and the commands a developer runs locally are identical.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # PLAN.md:737 cargo fmt --check
+  # PLAN.md:738 cargo clippy -- -D warnings
+  # PLAN.md:739 cargo test
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # dtolnay/rust-toolchain does not read rust-toolchain.toml: its default
+      # `toolchain` is the action ref (latest stable), so the pinned channel is
+      # repeated here. Keep it in sync with rust-toolchain.toml, whose
+      # channel = "1.99.1" is what rustup uses for local runs.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - name: cargo fetch
+        run: cargo fetch
+      - name: cargo fmt --check
+        run: bash scripts/ci.sh fmt
+      - name: cargo clippy -- -D warnings
+        run: bash scripts/ci.sh clippy
+      - name: cargo test
+        run: bash scripts/ci.sh test
+
+  # PLAN.md:740 frontend lint + test
+  web:
+    name: web lint + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # pnpm version comes from web/package.json packageManager; the store is
+      # cached on web/pnpm-lock.yaml. Both files land in the WebUI slice, so the
+      # step disappears while web/ is absent and scripts/ci.sh SKIPs the stage.
+      - name: Install pnpm
+        if: hashFiles('web/package.json') != '' && hashFiles('web/pnpm-lock.yaml') != ''
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      # The install with --frozen-lockfile runs inside the stage (`pnpm -C web
+      # install --frozen-lockfile`), so there is no separate install step here.
+      - name: web lint + test
+        run: bash scripts/ci.sh web
+
+  # PLAN.md:741 OpenAPI contract diff
+  openapi:
+    name: openapi contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The stage regenerates docs/openapi.json with `cargo run -p sentinel`
+      # and web/src/lib/api/schema.ts with `pnpm -C web gen:api`, so it needs
+      # both toolchains.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - name: Install Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pnpm
+        if: hashFiles('web/package.json') != '' && hashFiles('web/pnpm-lock.yaml') != ''
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      # `scripts/ci.sh openapi` runs `pnpm -C web install --frozen-lockfile`
+      # itself (gen:api needs web/node_modules), so there is no install step.
+      - name: OpenAPI contract diff
+        run: bash scripts/ci.sh openapi
+
+  # PLAN.md:742 PCAP replay smoke
+  replay:
+    name: pcap replay smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: PCAP replay smoke
+        run: bash scripts/ci.sh replay
+
+  # PLAN.md:743 build WebUI and embed it into the binary
+  embed:
+    name: build webui and embed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # `scripts/ci.sh embed` builds the WebUI and then `cargo build --release
+      # -p sentinel`, which is where rust-embed packs web/build into the
+      # binary. Both toolchains are needed.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - name: Install Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pnpm
+        if: hashFiles('web/package.json') != '' && hashFiles('web/pnpm-lock.yaml') != ''
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      - name: build WebUI and embed
+        run: bash scripts/ci.sh embed

@@ -1,21 +1,67 @@
 [workspace]
 resolver = "3"
-members = ["crates/sentinel"]
-default-members = ["crates/sentinel"]
+members = ["crates/sentinel", "crates/sentinel-eve"]
+default-members = ["crates/sentinel", "crates/sentinel-eve"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.99"
 license = "Apache-2.0"
 authors = ["GloamingCN"]
 repository = "https://github.com/GloamingCN/Sentinel"
 
+# Dependencies for every slice of the project are declared here; member crates
+# opt in with `workspace = true` so the root manifest does not change later.
 [workspace.dependencies]
 anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+clickhouse = { version = "0.15.3", default-features = false, features = [
+    "inserter",
+    "chrono",
+    "uuid",
+    "lz4",
+    "rustls-tls-ring",
+    "rustls-tls-webpki-roots",
+] }
+futures = "0.3" # P2 预留
+hex = "0.4"
+maxminddb = "0.32" # P2 预留
+pcap-parser = "0.17" # P2 预留
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "json",
+    "http2",
+    "charset",
+] } # P2 预留
+rust-embed = "8"
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-none",
+    "sqlite",
+    "migrate",
+    "macros",
+    "chrono",
+    "uuid",
+    "json",
+] }
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+utoipa = "6"
+uuid = { version = "1", features = ["v4", "serde"] } # P2 预留
+zstd = "0.14" # P2 预留
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Single entry point for the CI gate (PLAN.md:737-743).
+#
+# GitHub Actions and local runs both call this script, so the commands in the
+# workflow file and the commands a developer runs can never drift apart.
+#
+# Usage:
+#   scripts/ci.sh                # every stage, in PLAN order
+#   scripts/ci.sh fmt clippy     # selected stages
+#
+# Stages: rust fmt clippy test web openapi replay embed
+#
+# A stage whose inputs do not exist yet prints SKIP and succeeds; the guards are
+# marked TODO(slice *) so later slices can drop them.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_root}"
+
+# cargo, pnpm and Node 24 live outside the default PATH on the dev server; on
+# GitHub Actions the runner PATH is used as-is. Kept in one place so
+# scripts/remote.sh and this script agree.
+# shellcheck source=scripts/lib/env.sh
+source "${repo_root}/scripts/lib/env.sh"
+
+fail() {
+    printf '\n[ci] FAIL %s (exit %s)\n' "$1" "$2" >&2
+    exit "$2"
+}
+
+run() {
+    local label="$1"
+    shift
+    printf '\n[ci] RUN %s\n' "${label}"
+    local rc=0
+    "$@" || rc=$?
+    ((rc == 0)) || fail "${label}" "${rc}"
+    printf '[ci] OK %s\n' "${label}"
+}
+
+skip() {
+    printf '\n[ci] SKIP %s (%s)\n' "$1" "$2"
+}
+
+require_file() {
+    local path="$1" label="$2"
+    if [[ ! -f "${path}" ]]; then
+        printf '\n[ci] FAIL %s (%s missing)\n' "${label}" "${path}" >&2
+        exit 1
+    fi
+    printf '[ci] OK %s (%s exists)\n' "${label}" "${path}"
+}
+
+# --- Rust gate: fmt, clippy, test ----------------------------------------
+
+stage_fmt() {
+    run 'cargo fmt --check' cargo fmt --all --check
+}
+
+stage_clippy() {
+    run 'cargo clippy -- -D warnings' cargo clippy --workspace --all-targets -- -D warnings
+}
+
+stage_test() {
+    run 'cargo test' cargo test --workspace
+}
+
+# --- Frontend lint + test -------------------------------------------------
+
+stage_web() {
+    if [[ -f web/package.json ]]; then
+        run 'pnpm install --frozen-lockfile' pnpm -C web install --frozen-lockfile
+        run 'web lint' pnpm -C web lint
+        run 'web test' pnpm -C web test
+    else
+        skip 'web lint + test' 'web/package.json not present yet'
+    fi
+}
+
+# --- OpenAPI contract diff ------------------------------------------------
+
+stage_openapi() {
+    if [[ -f scripts/openapi-check.sh ]]; then
+        # scripts/openapi-check.sh runs `pnpm -C web gen:api`, which needs
+        # web/node_modules. No CI job installs it as a separate step, so the
+        # stage does it once with the lockfile enforced.
+        if [[ -f web/package.json ]]; then
+            run 'pnpm install --frozen-lockfile' pnpm -C web install --frozen-lockfile
+        fi
+        run 'OpenAPI contract diff' bash scripts/openapi-check.sh
+    else
+        skip 'OpenAPI contract diff' 'scripts/openapi-check.sh not present yet'
+    fi
+}
+
+# --- PCAP replay smoke ----------------------------------------------------
+
+stage_replay() {
+    if [[ -f scripts/replay-smoke.sh ]]; then
+        # TODO(slice D): provided together with `sentinel pcap replay`.
+        run 'PCAP replay smoke' bash scripts/replay-smoke.sh
+    else
+        skip 'PCAP replay smoke' 'scripts/replay-smoke.sh not present yet'
+    fi
+}
+
+# --- Build WebUI and embed it into the binary -----------------------------
+
+# A content-hashed asset path from the built WebUI. SvelteKit names every
+# chunk under `_app/immutable` with a hash, so such a name can only show up in
+# the executable if `web/build` was really embedded; the fallback keeps the
+# check honest for a build tree without hashed chunks.
+web_asset_token() {
+    local token
+    token="$(grep -oE '_app/immutable/[A-Za-z0-9._/-]+\.js' web/build/index.html \
+        | head -n 1 || true)"
+    if [[ -z "${token}" ]]; then
+        token="$(find web/build -type f -printf '%P\n' | head -n 1 || true)"
+    fi
+    printf '%s\n' "${token}"
+}
+
+# Assert the release binary carries the WebUI and not the placeholder that
+# build.rs writes when web/build is missing. Release is mandatory: with
+# rust-embed's `debug-embed` feature a debug binary reads assets from disk and
+# would pass this check without embedding anything.
+assert_embedded() {
+    local token target_dir binary
+    token="$(web_asset_token)"
+    if [[ -z "${token}" ]]; then
+        printf '\n[ci] FAIL embedded WebUI (no asset found under web/build)\n' >&2
+        exit 1
+    fi
+
+    # Do not assume a binary path: CARGO_TARGET_DIR and cargo config may move
+    # the target directory.
+    target_dir="$(cargo metadata --format-version 1 --no-deps \
+        | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -n 1)"
+    binary="${target_dir}/release/sentinel"
+    if [[ ! -f "${binary}" ]]; then
+        printf '\n[ci] FAIL embedded WebUI (%s missing)\n' "${binary}" >&2
+        exit 1
+    fi
+
+    if ! grep -a -F -q -- "${token}" "${binary}"; then
+        printf '\n[ci] FAIL embedded WebUI (%s not found in %s)\n' \
+            "${token}" "${binary}" >&2
+        exit 1
+    fi
+    if grep -a -F -q -- 'NO_WEB_BUILD' "${binary}"; then
+        printf '\n[ci] FAIL embedded WebUI (%s holds the placeholder, not web/build)\n' \
+            "${binary}" >&2
+        exit 1
+    fi
+    printf '[ci] OK embedded WebUI (%s is inside %s)\n' "${token}" "${binary}"
+}
+
+stage_embed() {
+    if [[ -f web/package.json ]]; then
+        # Order matters: build.rs copies web/build into $OUT_DIR/web when the
+        # crate compiles, so the frontend build has to happen first.
+        run 'pnpm install --frozen-lockfile' pnpm -C web install --frozen-lockfile
+        run 'build WebUI' pnpm -C web build
+        require_file 'web/build/index.html' 'build WebUI and embed'
+        run 'cargo build --release -p sentinel' cargo build --release -p sentinel
+        assert_embedded
+    else
+        skip 'build WebUI and embed' 'web/package.json not present yet'
+    fi
+}
+
+# --- dispatch -------------------------------------------------------------
+
+stages=("$@")
+if ((${#stages[@]} == 0)); then
+    stages=(rust web openapi replay embed)
+fi
+
+for stage in "${stages[@]}"; do
+    case "${stage}" in
+        rust)
+            stage_fmt
+            stage_clippy
+            stage_test
+            ;;
+        fmt) stage_fmt ;;
+        clippy) stage_clippy ;;
+        test) stage_test ;;
+        web) stage_web ;;
+        openapi) stage_openapi ;;
+        replay) stage_replay ;;
+        embed) stage_embed ;;
+        *)
+            printf '[ci] unknown stage: %s\n' "${stage}" >&2
+            exit 2
+            ;;
+    esac
+done
+
+printf '\n[ci] all requested stages passed\n'
