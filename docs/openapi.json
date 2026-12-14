@@ -1,0 +1,471 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Sentinel API",
+    "description": "Sentinel passive IDS control plane",
+    "contact": {
+      "name": "GloamingCN"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/alerts": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Most recent alerts, keyset paginated.",
+        "description": "`TODO(P2)`: filtering by time range, signature, severity and asset, plus\nthe `/alerts/{id}` detail routes from PLAN.md §7.4's endpoint table.",
+        "operationId": "list_alerts",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Alerts, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid limit or cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Liveness and dependency status.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Process is serving requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "The OpenAPI document this API is described by.",
+        "operationId": "openapi_json",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 document",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sensor": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Sensor identity and storage target.",
+        "operationId": "sensor",
+        "responses": {
+          "200": {
+            "description": "Configured sensor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SensorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AlertItem": {
+        "type": "object",
+        "description": "One alert row.",
+        "required": [
+          "alert_id",
+          "ts",
+          "sensor_id",
+          "flow_id",
+          "community_id",
+          "src_ip",
+          "src_port",
+          "dest_ip",
+          "dest_port",
+          "proto",
+          "app_proto",
+          "signature_id",
+          "signature",
+          "category",
+          "severity",
+          "action",
+          "event_type",
+          "src_country",
+          "src_asn",
+          "dst_country",
+          "dst_asn",
+          "mitre_tactic_id",
+          "mitre_tactic_name",
+          "mitre_technique_id",
+          "mitre_technique_name",
+          "tags",
+          "cve",
+          "pcap_ref"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Suricata action (`allowed`, `blocked`, ...)."
+          },
+          "alert_id": {
+            "type": "string",
+            "description": "Suricata alert id, stable across replays of the same capture. Rendered\nas a decimal string because the value is a full `u64` and JavaScript\nnumbers lose precision above 2^53.",
+            "example": "1234567890123456789"
+          },
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "category": {
+            "type": "string",
+            "description": "Suricata category (classtype)."
+          },
+          "community_id": {
+            "type": "string",
+            "description": "Community ID flow hash."
+          },
+          "cve": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Rule `cve` metadata values."
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "dst_asn": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination ASN.",
+            "minimum": 0
+          },
+          "dst_country": {
+            "type": "string",
+            "description": "Destination country."
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type (`scan_probe`, ...)."
+          },
+          "flow_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Suricata flow id.",
+            "minimum": 0
+          },
+          "mitre_tactic_id": {
+            "type": "string",
+            "description": "First MITRE tactic id."
+          },
+          "mitre_tactic_name": {
+            "type": "string",
+            "description": "First MITRE tactic name."
+          },
+          "mitre_technique_id": {
+            "type": "string",
+            "description": "First MITRE technique id."
+          },
+          "mitre_technique_name": {
+            "type": "string",
+            "description": "First MITRE technique name."
+          },
+          "pcap_ref": {
+            "type": "string",
+            "description": "PCAP reference; empty until P2 extracts PCAP."
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that recorded the alert."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rule severity, 1 = high.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Suricata signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "src_asn": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source ASN; 0 until GeoIP lands in P2.",
+            "minimum": 0
+          },
+          "src_country": {
+            "type": "string",
+            "description": "Source country; empty until GeoIP lands in P2."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address (IPv4 rendered without the `::ffff:` prefix)."
+          },
+          "src_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source port.",
+            "minimum": 0
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Rule `tag` metadata values."
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC, microsecond precision.",
+            "example": "2026-12-14T03:04:05.123456Z"
+          }
+        }
+      },
+      "AlertListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Alerts, newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "description": "Machine readable error code plus a human readable message.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable code such as `invalid_argument` or `not_found`.",
+            "example": "invalid_argument"
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Request field the error refers to, `null` when none applies."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human readable explanation.",
+            "example": "limit must be an integer between 1 and 500"
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "description": "Error envelope (PLAN.md appendix C).",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail",
+            "description": "The error itself."
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/health` response.",
+        "required": [
+          "status",
+          "version",
+          "clickhouse",
+          "uptime_seconds"
+        ],
+        "properties": {
+          "clickhouse": {
+            "type": "string",
+            "description": "`ok` when ClickHouse answers, `degraded` when it does not.",
+            "example": "ok"
+          },
+          "status": {
+            "type": "string",
+            "description": "Always `ok` while the process serves requests.",
+            "example": "ok"
+          },
+          "uptime_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds since the process started.",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string",
+            "description": "Binary version.",
+            "example": "0.1.0"
+          }
+        }
+      },
+      "SensorResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/sensor` response.",
+        "required": [
+          "id",
+          "interface",
+          "version",
+          "clickhouse_database"
+        ],
+        "properties": {
+          "clickhouse_database": {
+            "type": "string",
+            "description": "ClickHouse database the sensor writes to."
+          },
+          "id": {
+            "type": "string",
+            "description": "Configured `sensor.id`."
+          },
+          "interface": {
+            "type": "string",
+            "description": "Configured `sensor.interface`."
+          },
+          "version": {
+            "type": "string",
+            "description": "Binary version."
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "system",
+      "description": "Process health and sensor metadata"
+    },
+    {
+      "name": "alerts",
+      "description": "Suricata alerts stored in ClickHouse"
+    }
+  ]
+}

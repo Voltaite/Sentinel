@@ -1,0 +1,45 @@
+[Unit]
+Description=Sentinel passive IDS control plane
+Documentation=https://github.com/GloamingCN/Sentinel
+# ClickHouse is the telemetry store; Sentinel starts even when it is down, but
+# starting after it avoids a burst of connection errors on boot.
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+# P2 capture consumes Suricata's EVE socket. Not a hard dependency in P1: the
+# API and WebUI work without it.
+After=suricata.service
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml
+Restart=on-failure
+RestartSec=5s
+
+# P2 capture needs raw sockets (AF_PACKET / AF_XDP) without running as root.
+# The bounding set is restricted to exactly these two capabilities.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+
+LimitNOFILE=65536
+# PLAN.md §4.1 scheduling weights: Suricata 200, ClickHouse 100, Sentinel 100.
+CPUWeight=100
+# PLAN.md §4.1 memory budget: Sentinel shares the ~1 GB left for Sentinel/OS.
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/sentinel /var/log/sentinel /run/sentinel
+
+# Optional environment file, e.g. SENTINEL_CLICKHOUSE_PASSWORD. Missing file
+# is ignored because of the leading `-`.
+EnvironmentFile=-/etc/sentinel/environment
+# PLAN.md §6.11: secrets belong in systemd credentials or the keyring, not in
+# environment variables. P2 replaces the EnvironmentFile above with:
+#   LoadCredential=clickhouse.password:/etc/sentinel/clickhouse.password
+# and the binary reads $CREDENTIALS_DIRECTORY/clickhouse.password.
+
+[Install]
+WantedBy=multi-user.target
