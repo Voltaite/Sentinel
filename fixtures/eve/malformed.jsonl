@@ -1,0 +1,5 @@
+{"timestamp":"2026-01-12T08:29:00.000000+0000","event_type":"alert","flow_id":
+{"event_type":"flow","flow_id":8000000001}
+
+{"timestamp":"not-a-timestamp","event_type":"flow","flow_id":8000000002}
+{"timestamp":"2026-01-12T08:31:00.000000+0000","event_type":"flow","flow_id":8000000003,"src_ip":"192.0.2.5","src_port":1,"dest_ip":"198.51.100.5","dest_port":2,"proto":"TCP","flow":{"pkts_toserver":1,"pkts_toclient":1,"bytes_toserver":60,"bytes_toclient":60}}
