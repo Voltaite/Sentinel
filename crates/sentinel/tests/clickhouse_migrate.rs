@@ -1,0 +1,228 @@
+//! ClickHouse migration integration test.
+//!
+//! Ignored by default because it needs a live ClickHouse server. Each test
+//! uses its own dedicated database (`sentinel_p1_test`, `sentinel_p1_e2e`) so
+//! it never touches the production `sentinel` database, and drops that
+//! database first so `migrate` is always observed on an empty server. Separate
+//! databases also let the tests run concurrently.
+//!
+//! ```text
+//! SENTINEL_TEST_CLICKHOUSE_PASSWORD=... cargo test -p sentinel -- --ignored --nocapture
+//! ```
+//!
+//! Environment:
+//! - `SENTINEL_TEST_CLICKHOUSE_URL`    (default `http://127.0.0.1:8123`)
+//! - `SENTINEL_TEST_CLICKHOUSE_USER`   (default `default`)
+//! - `SENTINEL_TEST_CLICKHOUSE_PASSWORD` (default empty)
+
+use sentinel::config::{ClickHouseConfig, Config, SqliteConfig, StorageConfig};
+use sentinel::replay::{ReplayOptions, run};
+use sentinel::store::ClickHouseStore;
+use serde_json::Value;
+
+const TEST_DATABASE: &str = "sentinel_p1_test";
+/// Separate database so the two ignored tests can run concurrently: they both
+/// drop and recreate their schema.
+const E2E_DATABASE: &str = "sentinel_p1_e2e";
+
+const EXPECTED_TABLES: [&str; 10] = [
+    "alerts",
+    "dns",
+    "flows",
+    "flows_1m",
+    "http",
+    "pcap",
+    "rule_sources",
+    "rule_updates",
+    "sensor_stats",
+    "tls",
+];
+
+fn test_config() -> ClickHouseConfig {
+    test_config_for(TEST_DATABASE)
+}
+
+fn test_config_for(database: &str) -> ClickHouseConfig {
+    ClickHouseConfig {
+        url: std::env::var("SENTINEL_TEST_CLICKHOUSE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8123".to_owned()),
+        database: database.to_owned(),
+        user: std::env::var("SENTINEL_TEST_CLICKHOUSE_USER")
+            .unwrap_or_else(|_| "default".to_owned()),
+        password: std::env::var("SENTINEL_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default(),
+        ..ClickHouseConfig::default()
+    }
+}
+
+async fn describe(store: &ClickHouseStore, table: &str) -> Vec<Value> {
+    let mut cursor = store
+        .client()
+        .query(&format!("DESCRIBE TABLE {table}"))
+        .fetch_bytes("JSONEachRow")
+        .unwrap_or_else(|err| panic!("DESCRIBE {table} failed: {err}"));
+    let bytes = cursor
+        .collect()
+        .await
+        .unwrap_or_else(|err| panic!("DESCRIBE {table} body failed: {err}"));
+
+    // `JSONEachRow` is newline-delimited, not a JSON array.
+    let body = String::from_utf8(bytes.to_vec());
+    let body = body.unwrap_or_else(|err| panic!("DESCRIBE {table} returned non-UTF-8: {err}"));
+    body.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("DESCRIBE {table} line {line:?}: {err}"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn migrate_creates_schema_and_is_idempotent() {
+    let store = ClickHouseStore::connect(&test_config()).await.unwrap();
+
+    // Start from a clean database so the first `migrate` is guaranteed to have
+    // work to do even when the test runs repeatedly.
+    store
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(TEST_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+
+    store.ping().await.unwrap();
+
+    let first_run = store.migrate().await.unwrap();
+    assert_eq!(first_run, vec!["0001_schema.sql".to_owned()]);
+
+    let tables = store.list_tables().await.unwrap();
+    for table in EXPECTED_TABLES {
+        assert!(
+            tables.iter().any(|name| name == table),
+            "missing table {table}"
+        );
+    }
+    assert!(
+        tables.iter().any(|name| name == "schema_migrations"),
+        "migration bookkeeping table is missing"
+    );
+
+    let second_run = store.migrate().await.unwrap();
+    assert!(
+        second_run.is_empty(),
+        "second migrate must be a no-op, got {second_run:?}"
+    );
+
+    let alerts = describe(&store, "alerts").await;
+    let src_ip = alerts
+        .iter()
+        .find(|column| column["name"] == "src_ip")
+        .expect("alerts.src_ip is missing");
+    assert_eq!(src_ip["type"], "IPv6");
+
+    let raw = alerts
+        .iter()
+        .find(|column| column["name"] == "raw")
+        .expect("alerts.raw is missing");
+    let codec = raw["codec_expression"].as_str().unwrap_or_default();
+    assert!(
+        codec.contains("ZSTD(3)"),
+        "alerts.raw codec is {codec:?}, expected ZSTD(3)"
+    );
+
+    println!("applied: {first_run:?}");
+    println!("tables: {tables:?}");
+}
+
+/// One row of the alert check query.
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
+struct AlertProbe {
+    src_ip: String,
+    event_type: String,
+    alert_id: u64,
+}
+
+/// End-to-end write: the alert fixture goes through the public replay entry
+/// point into the test database, and the stored columns are read back.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn replay_writes_the_alert_fixture() {
+    let ch = test_config_for(E2E_DATABASE);
+    let store = ClickHouseStore::connect(&ch).await.unwrap();
+    store
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(E2E_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+
+    let scratch = std::env::temp_dir().join(format!(
+        "sentinel-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let config = Config {
+        storage: StorageConfig {
+            sqlite: SqliteConfig {
+                path: scratch.join("sentinel.db"),
+            },
+            clickhouse: ch,
+        },
+        ..Config::default()
+    };
+    let options = ReplayOptions {
+        input: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/eve/alert.jsonl"),
+        mode: None,
+        dry_run: false,
+        // Keep the default timeline shift: the fixture is older than the
+        // alerts table TTL, so writing its recorded timestamps would make the
+        // rows unreadable. `alert_id` still hashes the original timestamp.
+        preserve_timestamps: false,
+        sensor_id: Some("e2e-sensor".to_owned()),
+    };
+
+    let outcome = run(&config, &options).await.unwrap();
+    assert_eq!(outcome.summary.errors, 0);
+    assert_eq!(outcome.summary.parsed, 4);
+
+    let count: u64 = store
+        .client()
+        .query("SELECT count() FROM alerts WHERE sensor_id = ?")
+        .bind("e2e-sensor")
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(count, 4, "four alert fixture rows must be stored");
+
+    let row: AlertProbe = store
+        .client()
+        .query(
+            "SELECT toString(src_ip) AS src_ip, event_type, alert_id FROM alerts \
+             WHERE sensor_id = ? ORDER BY ts ASC LIMIT 1",
+        )
+        .bind("e2e-sensor")
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(row.src_ip, "::ffff:192.0.2.10");
+    assert_eq!(row.event_type, "network_attack");
+
+    let timestamp: chrono::DateTime<chrono::Utc> = "2026-01-12T08:15:30.123456Z".parse().unwrap();
+    assert_eq!(
+        row.alert_id,
+        sentinel::ingest::alert_id("e2e-sensor", 1_029_384_756, 2_010_935, timestamp)
+    );
+
+    println!("alerts rows: {count}, first: {row:?}");
+
+    if scratch.exists() {
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+}

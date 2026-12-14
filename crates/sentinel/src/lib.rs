@@ -1,0 +1,25 @@
+//! Sentinel control plane library.
+//!
+//! The binary in `src/main.rs` is a thin wrapper around [`cli::run`]. The
+//! modules below hold everything the early slices build on:
+//!
+//! - [`config`]: typed TOML configuration plus its JSON Schema.
+//! - [`store`]: SQLite and ClickHouse stores with their migration runners.
+//! - [`cli`]: the clap command surface (`doctor`, `pcap replay`, `serve`,
+//!   `openapi`).
+//! - [`doctor`]: preflight checks against the local host.
+//! - [`ingest`]: EVE event to ClickHouse row mapping.
+//! - [`replay`]: the EVE/PCAP replay pipeline.
+//! - [`server`]: the HTTP API and the embedded WebUI.
+//! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
+
+pub mod api;
+pub mod cli;
+pub mod config;
+pub mod doctor;
+pub mod ingest;
+pub mod logging;
+pub mod py;
+pub mod replay;
+pub mod server;
+pub mod store;

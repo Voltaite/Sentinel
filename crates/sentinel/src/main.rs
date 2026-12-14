@@ -1,5 +1,10 @@
-mod py;
+//! Sentinel control plane binary.
+//!
+//! Everything is implemented in the library; `main` only forwards the process
+//! exit code so the CLI stays testable without spawning a process.
 
-fn main() {
-    println!("{}", py::version());
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    sentinel::cli::run()
 }

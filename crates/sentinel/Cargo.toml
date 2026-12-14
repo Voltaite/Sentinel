@@ -10,9 +10,31 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clickhouse.workspace = true
 clap.workspace = true
+hex.workspace = true
+# `interpolate-folder-path` lets build.rs stage `web/build` under `$OUT_DIR/web`
+# and the embed point at that absolute path instead of the source tree.
+# `debug-embed` keeps the assets in debug builds too; without it `rust-embed`
+# reads from disk in debug mode and a debug binary would not carry the WebUI.
+rust-embed = { workspace = true, features = [
+    "interpolate-folder-path",
+    "debug-embed",
+] }
+schemars.workspace = true
+sentinel-eve = { path = "../sentinel-eve" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+utoipa.workspace = true
+
+[lints]
+workspace = true
