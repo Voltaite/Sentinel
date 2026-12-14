@@ -28,6 +28,8 @@ const E2E_DATABASE: &str = "sentinel_p1_e2e";
 const CONCURRENT_DATABASE: &str = "sentinel_p2_concurrent";
 /// Dedicated database for the lock ownership test.
 const LOCK_DATABASE: &str = "sentinel_p2_lock";
+/// Dedicated database for the cancelled-migration test.
+const CANCEL_DATABASE: &str = "sentinel_p2_cancel";
 
 const EXPECTED_TABLES: [&str; 10] = [
     "alerts",
@@ -103,7 +105,8 @@ async fn migrate_creates_schema_and_is_idempotent() {
         first_run,
         vec![
             "0001_schema.sql".to_owned(),
-            "0002_alert_criticality.sql".to_owned()
+            "0002_alert_criticality.sql".to_owned(),
+            "0003_rule_sources_snapshot.sql".to_owned()
         ]
     );
 
@@ -171,8 +174,8 @@ async fn concurrent_migrations_apply_once() {
     // Each migration file may have been applied by only one caller.
     assert_eq!(
         left.len() + right.len(),
-        2,
-        "0001 and 0002 must be applied exactly once, got {left:?} and {right:?}"
+        3,
+        "every migration must be applied exactly once, got {left:?} and {right:?}"
     );
     let mut union: Vec<&str> = left
         .iter()
@@ -180,7 +183,14 @@ async fn concurrent_migrations_apply_once() {
         .map(String::as_str)
         .collect();
     union.sort_unstable();
-    assert_eq!(union, ["0001_schema.sql", "0002_alert_criticality.sql"]);
+    assert_eq!(
+        union,
+        [
+            "0001_schema.sql",
+            "0002_alert_criticality.sql",
+            "0003_rule_sources_snapshot.sql"
+        ]
+    );
     assert!(
         left.is_empty() || right.is_empty(),
         "one caller must wait and apply nothing"
@@ -194,7 +204,7 @@ async fn concurrent_migrations_apply_once() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(rows, 2, "schema_migrations must record each file once");
+    assert_eq!(rows, 3, "schema_migrations must record each file once");
     assert_eq!(
         probe.migration_lock_owner().await.unwrap(),
         None,
@@ -237,6 +247,13 @@ async fn a_live_lock_blocks_and_a_stale_lock_is_taken_over() {
         store.migration_lock_owner().await.unwrap().as_deref(),
         Some("live-owner")
     );
+    // The age is measured by ClickHouse (`now64()`), so a skewed Sentinel
+    // clock cannot make a fresh lock look expired.
+    let age = store.migration_lock_age_ms().await.unwrap().unwrap();
+    assert!(
+        age.abs() < 5_000,
+        "lock age must come from the ClickHouse clock, got {age}ms"
+    );
     let waited = tokio::time::timeout(std::time::Duration::from_secs(2), store.migrate()).await;
     assert!(waited.is_err(), "migrate must wait for a live lock");
     assert_eq!(
@@ -268,6 +285,38 @@ async fn a_live_lock_blocks_and_a_stale_lock_is_taken_over() {
         store.migration_lock_owner().await.unwrap(),
         None,
         "the stale row must be purged and the new claim released"
+    );
+}
+
+/// A migration future cancelled by an upper-level timeout must not leave the
+/// owner row behind; the guard releases it after a short grace period.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn a_cancelled_migration_releases_the_lock() {
+    let ch = test_config_for(CANCEL_DATABASE);
+    let store = ClickHouseStore::connect(&ch).await.unwrap();
+    store
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(CANCEL_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+
+    // May finish normally or be cancelled mid-flight.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1), store.migrate()).await;
+
+    // A normal migration afterwards must not be blocked by a leaked lock (and
+    // also creates the database if the cancelled attempt never got that far).
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(15), store.migrate()).await;
+    assert!(
+        matches!(retried, Ok(Ok(_))),
+        "a cancelled migration left the lock stuck: {retried:?}"
+    );
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap(),
+        None,
+        "a cancelled migration must release its lock"
     );
 }
 

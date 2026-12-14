@@ -372,9 +372,12 @@ impl Spool {
 
     /// Read one spool file back into `(header, entries)`.
     ///
-    /// A symlink, a non-regular file or a file larger than the configured cap
-    /// is refused. Oversized files are moved to `<name>.bad` so the writer
-    /// cannot retry them forever; the data is preserved for an operator.
+    /// A symlink or a non-regular file is refused without touching it. Any
+    /// other failure (oversized file, empty file, bad header, bad entry,
+    /// truncated JSON, unsupported version) moves the file to `<name>.bad` and
+    /// returns an error describing where it went. Quarantined files never take
+    /// part in replay and are never deleted, so the bytes stay available for
+    /// an operator instead of disappearing when the rest of a batch succeeds.
     pub fn read(&self, path: &Path) -> Result<(Header, Vec<Entry>)> {
         let metadata = std::fs::symlink_metadata(path)
             .with_context(|| format!("cannot stat the spool file {}", path.display()))?;
@@ -382,16 +385,24 @@ impl Spool {
             bail!("spool path {} is not a regular file", path.display());
         }
         if metadata.len() > self.limits.max_bytes {
-            let quarantined = self.quarantine(path)?;
-            bail!(
-                "spool file {} is {} bytes (limit {}); moved to {}",
+            let err = anyhow!(
+                "spool file {} is {} bytes, over the {} byte limit",
                 path.display(),
                 metadata.len(),
-                self.limits.max_bytes,
-                quarantined.display()
+                self.limits.max_bytes
             );
+            return Err(self.quarantine_error(path, err));
         }
 
+        match self.parse_file(path) {
+            Ok(parsed) => Ok(parsed),
+            Err(err) => Err(self.quarantine_error(path, err)),
+        }
+    }
+
+    /// Parse a spool file; the caller has already checked it is a regular file
+    /// within the size limit.
+    fn parse_file(&self, path: &Path) -> Result<(Header, Vec<Entry>)> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read the spool file {}", path.display()))?;
         let mut lines = text.lines().filter(|line| !line.trim().is_empty());
@@ -439,6 +450,20 @@ impl Spool {
             }
         }
         Ok((header, entries))
+    }
+
+    /// Attach the quarantine location to `err`, or explain why moving the file
+    /// failed. The original parse error is preserved.
+    fn quarantine_error(&self, path: &Path, err: anyhow::Error) -> anyhow::Error {
+        match self.quarantine(path) {
+            Ok(target) => err.context(format!(
+                "moved the corrupt spool file to {}",
+                target.display()
+            )),
+            Err(quarantine) => err.context(format!(
+                "cannot move the corrupt file aside: {quarantine:#}"
+            )),
+        }
     }
 
     /// Move a corrupt/oversized file aside so it is not replayed forever.
@@ -777,6 +802,40 @@ mod tests {
         )
         .unwrap();
         assert!(spool.read(&file).is_err());
+        assert!(!file.exists(), "a foreign header is quarantined");
+        assert!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry.path().to_string_lossy().ends_with(".bad")),
+            "the bad file is preserved as .bad"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_truncated_file_is_quarantined_not_deleted() {
+        let dir = temp_dir("truncated");
+        let spool = spool(&dir);
+        let path = dir.join("spool-truncated.jsonl");
+        std::fs::write(
+            &path,
+            "{\"format\":\"sentinel-spool/2\",\"format_version\":2,\
+             \"created_at\":\"2026-01-01T00:00:00Z\",\"note\":\"\"}\n\
+             {\"table\":\"alerts\",\"row\":",
+        )
+        .unwrap();
+
+        let error = spool.read(&path).unwrap_err().to_string();
+        assert!(error.contains("moved the corrupt spool file"), "{error}");
+        assert!(!path.exists());
+        let bad: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().ends_with(".bad"))
+            .collect();
+        assert_eq!(bad.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -809,7 +868,7 @@ mod tests {
         let path = dir.join("spool-1-1-1.jsonl");
         std::fs::write(&path, "x".repeat(1024)).unwrap();
         let error = spool.read(&path).unwrap_err().to_string();
-        assert!(error.contains("moved to"), "{error}");
+        assert!(error.contains("moved the corrupt spool file"), "{error}");
         assert!(!path.exists());
         let bad: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()

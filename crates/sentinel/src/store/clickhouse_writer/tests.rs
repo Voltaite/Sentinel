@@ -23,6 +23,8 @@ struct FakeSink {
     rows: Mutex<usize>,
     fail: AtomicBool,
     hang: AtomicBool,
+    /// Record the next batch, then pretend the response was lost.
+    commit_then_fail: AtomicBool,
 }
 
 impl FakeSink {
@@ -59,12 +61,28 @@ impl BatchSink for FakeSink {
             if self.fail.load(Ordering::Relaxed) {
                 bail!("fake sink failure");
             }
+            let lost_response = self.commit_then_fail.swap(false, Ordering::Relaxed);
             let count = match batch {
-                Batch::AlertsLive(rows) | Batch::AlertsReplay { rows, .. } => {
+                Batch::AlertsLive(rows) => {
                     if let Ok(mut guard) = self.alerts.lock() {
                         guard.extend(rows.iter().map(|row| row.alert_id));
                     }
                     rows.len()
+                }
+                Batch::AlertsReplay { rows, .. } => {
+                    // ClickHouse would filter existing alert ids in the ts
+                    // window; the fake models that so a duplicate retry fails
+                    // the test.
+                    let mut added = 0usize;
+                    if let Ok(mut guard) = self.alerts.lock() {
+                        for row in rows {
+                            if !guard.contains(&row.alert_id) {
+                                guard.push(row.alert_id);
+                                added += 1;
+                            }
+                        }
+                    }
+                    added
                 }
                 Batch::Flows(rows) => rows.len(),
                 Batch::Dns(rows) => rows.len(),
@@ -74,6 +92,9 @@ impl BatchSink for FakeSink {
             };
             if let Ok(mut guard) = self.rows.lock() {
                 *guard += count;
+            }
+            if lost_response {
+                bail!("committed on the server, but the client lost the response");
             }
             Ok(())
         })
@@ -348,6 +369,114 @@ async fn a_full_spool_drops_non_alerts_before_alerting_backpressure() {
     assert_eq!(buffers.alerts.len(), 2, "alerts are kept");
     assert_eq!(buffers.flows.len(), 0, "flows were dropped under pressure");
     assert_eq!(writer.spool.list().unwrap().len(), 1);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_committed_but_failed_live_batch_is_retried_with_dedupe() {
+    let parent = temp_dir("commit-error");
+    let spool_path = parent.join("spool");
+    // Keep the rows in memory: the spool path is a file, so try_spool fails.
+    std::fs::write(&spool_path, "not a directory").unwrap();
+
+    let sink = Arc::new(FakeSink::default());
+    sink.commit_then_fail.store(true, Ordering::Relaxed);
+    let telemetry = Arc::new(Telemetry::new(16));
+    let mut writer = Writer::new(&config(spool_path.clone()), sink.clone(), telemetry.clone());
+    fast_retries(&mut writer);
+
+    let (tx, stop_tx, handle) = spawn_writer(writer, 16);
+    tx.send(alert_rows().into_iter().next().unwrap())
+        .await
+        .unwrap();
+
+    // The first insert reached the fake server and failed on the client side.
+    wait_until(
+        || sink.alert_ids().len() == 1 && telemetry.spool_write_failures_total() >= 1,
+        "committed-but-failed insert",
+    )
+    .await;
+
+    // The retry must go through AlertsReplay and not insert a second copy.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let ids = sink.alert_ids();
+    assert_eq!(ids.len(), 1, "the retried alert must be de-duplicated");
+
+    stop(tx, stop_tx, handle).await;
+    std::fs::remove_dir_all(&parent).unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_spool_files_are_quarantined_and_counted() {
+    let dir = temp_dir("corrupt");
+    let sink = Arc::new(FakeSink::default());
+    let telemetry = Arc::new(Telemetry::new(16));
+    let mut writer = Writer::new(&config(dir.clone()), sink.clone(), telemetry);
+    fast_retries(&mut writer);
+
+    // One readable file and one truncated file in the same replay batch.
+    writer.spool.write_batch(&alert_rows()[..1]).unwrap();
+    let bad = dir.join("spool-truncated.jsonl");
+    std::fs::write(
+        &bad,
+        "{\"format\":\"sentinel-spool/2\",\"format_version\":2,\
+         \"created_at\":\"2026-01-01T00:00:00Z\",\"note\":\"\"}\n\
+         {\"table\":\"alerts\",\"row\":",
+    )
+    .unwrap();
+    let corrupt = writer.corrupt_files_handle();
+
+    let (_tx, mut rx) = mpsc::channel(1);
+    assert!(writer.replay_spool(&mut rx).await);
+
+    assert_eq!(sink.alert_ids().len(), 1, "the valid file still replayed");
+    assert!(!bad.exists(), "the truncated file must leave the spool");
+    assert_eq!(
+        corrupt.load(Ordering::Relaxed),
+        1,
+        "the corrupt file must be counted"
+    );
+    let quarantined: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".bad"))
+        .collect();
+    assert_eq!(quarantined.len(), 1, "the truncated file must be preserved");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_full_spool_evicts_old_non_alert_files_to_store_alerts() {
+    let dir = temp_dir("evict");
+    let sink = Arc::new(FakeSink::default());
+    let telemetry = Arc::new(Telemetry::new(16));
+    let mut writer = Writer::new(&config(dir.clone()), sink, telemetry);
+    writer.spool = Spool::new(
+        dir.clone(),
+        SpoolLimits {
+            max_bytes: 1 << 30,
+            max_files: 1,
+        },
+    );
+
+    // An older file that holds no alerts occupies the only slot.
+    writer.spool.write_batch(&flow_rows()[..1]).unwrap();
+    let old_file = writer.spool.list().unwrap()[0].clone();
+
+    let mut buffers = Buffers::from_rows(alert_rows().into_iter().take(1).collect());
+    let outcome = writer.try_spool(&mut buffers);
+    assert_eq!(outcome, SpoolOutcome::Written);
+    assert!(buffers.is_empty());
+    assert!(!old_file.exists(), "the old non-alert file was evicted");
+
+    let files = writer.spool.list().unwrap();
+    assert_eq!(files.len(), 1, "the alert file fits in the freed slot");
+    let (_, entries) = writer.spool.read(&files[0]).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].table(), "alerts");
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

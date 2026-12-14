@@ -10,4 +10,4 @@
 
 # Any TCP segment carrying the Sentinel smoke payload towards port 7777.
 # `scripts/suricata-dev.sh smoke` starts a listener and sends exactly this.
-alert tcp any any -> any 7777 (msg:"SENTINEL P2 smoke tcp payload"; content:"SENTINEL-P2-SMOKE"; classtype:attempted-recon; sid:9000101; rev:1;)
+alert tcp any any -> any 7777 (msg:"SENTINEL P2 smoke tcp payload"; content:"SENTINEL-P2-SMOKE"; classtype:attempted-recon; metadata:attack_target Web_Server, mitre_tactic_id TA0001, mitre_tactic_name Initial_Access; sid:9000101; rev:1;)

@@ -1,6 +1,6 @@
 //! Command-line surface: `sentinel doctor`, `sentinel pcap replay`, `sentinel
-//! serve`, `sentinel config check`, `sentinel openapi`, `sentinel asset ...`
-//! and `sentinel geoip ...`.
+//! serve`, `sentinel config check`, `sentinel openapi`, `sentinel asset ...`,
+//! `sentinel geoip ...` and `sentinel rules ...`.
 //!
 //! [`run`] is the only entry point the binary calls. It parses arguments,
 //! loads the configuration, starts a Tokio runtime (only the ClickHouse paths
@@ -35,7 +35,8 @@ use crate::enrich::asset::{Asset, AssetService, NewAsset};
 use crate::enrich::geoip::{GeoIpStatus, GeoIpStore, read_status};
 use crate::enrich::{AssetType, Criticality};
 use crate::replay::{self, ReplayMode, ReplayOptions};
-use crate::store::SqliteStore;
+use crate::rules::{self, UpdateOptions};
+use crate::store::{ClickHouseStore, SqliteStore};
 
 /// Configuration file used when `--config` is not given.
 pub const DEFAULT_CONFIG_PATH: &str = "config/sentinel.toml";
@@ -76,6 +77,8 @@ pub enum Command {
     Asset(AssetArgs),
     /// Inspect and reload the offline GeoIP databases.
     Geoip(GeoipArgs),
+    /// Download, validate, switch and roll back Suricata rulesets.
+    Rules(RulesArgs),
 }
 
 /// Arguments of `sentinel config`.
@@ -274,6 +277,52 @@ pub struct GeoipShowArgs {
     pub json: bool,
 }
 
+/// Arguments of `sentinel rules`.
+#[derive(Debug, Args)]
+pub struct RulesArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: RulesCommand,
+}
+
+/// Subcommands of `sentinel rules`.
+#[derive(Debug, Subcommand)]
+pub enum RulesCommand {
+    /// Download sources and, unless `--check`, validate and switch `current`.
+    Update(RulesUpdateArgs),
+    /// Show the active version, the last attempt and per-source state.
+    Status(RulesStatusArgs),
+    /// Switch `current` back to the previous version and reload Suricata.
+    Rollback,
+    /// List the configured sources with their last known state.
+    ListSources(RulesListSourcesArgs),
+}
+
+/// Arguments of `sentinel rules update`.
+#[derive(Debug, Args)]
+pub struct RulesUpdateArgs {
+    /// Download, parse and print the SID diff, but do not validate, switch,
+    /// reload or write anything.
+    #[arg(long)]
+    pub check: bool,
+}
+
+/// Arguments of `sentinel rules status`.
+#[derive(Debug, Args)]
+pub struct RulesStatusArgs {
+    /// Print the status document as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel rules list-sources`.
+#[derive(Debug, Args)]
+pub struct RulesListSourcesArgs {
+    /// Print the source list as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
 fn parse_asset_type(value: &str) -> Result<AssetType, String> {
     value.parse()
 }
@@ -357,6 +406,13 @@ pub fn run() -> ExitCode {
             }
         },
         Command::Geoip(args) => match runtime.block_on(run_geoip(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Rules(args) => match runtime.block_on(run_rules(args, &config)) {
             Ok(code) => code,
             Err(err) => {
                 log_error(&err);
@@ -701,6 +757,182 @@ fn kind_json(status: &crate::enrich::geoip::GeoIpKindStatus) -> serde_json::Valu
     })
 }
 
+/// Run `sentinel rules ...`.
+///
+/// ClickHouse is best effort: a down server must not stop the ruleset switch,
+/// it only means the `rule_updates` history row is missing (a warning is
+/// logged). SQLite is required because `rule_sids` is the enrichment source.
+async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+    let clickhouse = match ClickHouseStore::connect(&config.storage.clickhouse).await {
+        Ok(store) => match store.migrate().await {
+            Ok(_) => Some(store),
+            Err(err) => {
+                tracing::warn!(
+                    target: "sentinel::cli",
+                    "ClickHouse is not ready ({err:#}); rule_updates will not be written"
+                );
+                Some(store)
+            }
+        },
+        Err(err) => {
+            tracing::warn!(target: "sentinel::cli", "cannot build the ClickHouse client: {err:#}");
+            None
+        }
+    };
+
+    match args.command {
+        RulesCommand::Update(update) => {
+            let outcome = rules::update_with_config(
+                config,
+                store.pool(),
+                clickhouse.as_ref(),
+                UpdateOptions {
+                    check_only: update.check,
+                },
+            )
+            .await?;
+            print_update(&outcome);
+            if update.check {
+                println!("check only; current was not changed");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RulesCommand::Status(status) => {
+            let report = rules::status(config)?;
+            if status.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_rules_status(config, &report);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RulesCommand::Rollback => {
+            let outcome =
+                rules::rollback_with_config(config, store.pool(), clickhouse.as_ref()).await?;
+            print_update(&outcome);
+            Ok(ExitCode::SUCCESS)
+        }
+        RulesCommand::ListSources(list) => {
+            let sources = rules::list_sources(config)?;
+            if list.json {
+                println!("{}", serde_json::to_string_pretty(&sources)?);
+            } else {
+                for source in &sources {
+                    println!(
+                        "{:<24} {:<8} {:<10} rules={:<6} {}",
+                        source.name,
+                        if source.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        source.status,
+                        source.rules,
+                        source.message.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_update(outcome: &rules::UpdateOutcome) {
+    println!(
+        "{}: version={} rules={} +{} -{} ~{}{}",
+        if outcome.check_only {
+            "check"
+        } else if outcome.rolled_back {
+            "rolled-back"
+        } else {
+            "update"
+        },
+        outcome.version.as_deref().unwrap_or("-"),
+        outcome.rules,
+        outcome.added,
+        outcome.removed,
+        outcome.changed,
+        if outcome.reloaded { ", reloaded" } else { "" }
+    );
+    if let Some(stats) = &outcome.reload_stats {
+        println!(
+            "suricata: rules_loaded={} rules_failed={}",
+            stats
+                .rules_loaded
+                .map_or_else(|| "?".to_owned(), |value| value.to_string()),
+            stats
+                .rules_failed
+                .map_or_else(|| "?".to_owned(), |value| value.to_string())
+        );
+    }
+    for source in &outcome.sources {
+        println!(
+            "  {:<24} {:<12} rules={:<6}{}",
+            source.name,
+            source.status,
+            source.rules,
+            source
+                .message
+                .as_deref()
+                .map(|message| format!("  {message}"))
+                .unwrap_or_default()
+        );
+    }
+}
+
+fn print_rules_status(config: &Config, status: &rules::RuleStatus) {
+    println!(
+        "rules enabled={} current={} failures={}{}",
+        config.rules.enabled,
+        status.current_version.as_deref().unwrap_or("-"),
+        status.consecutive_failures,
+        status
+            .next_retry
+            .map(|retry| format!(" next_retry={retry}"))
+            .unwrap_or_default()
+    );
+    if let Some(update) = &status.last_update {
+        println!(
+            "last {} at {} version={} rules={} +{} -{} ~{}: {}",
+            update.status,
+            update.at.to_rfc3339(),
+            update.version.as_deref().unwrap_or("-"),
+            update.rules,
+            update.added,
+            update.removed,
+            update.changed,
+            update.message
+        );
+    }
+    if let Some(error) = &status.last_error {
+        println!("last error: {error}");
+    }
+    for source in status.sources_for(&config.rules) {
+        println!(
+            "{:<24} {:<8} {:<12} rules={:<6} sha={}{}",
+            source.name,
+            if source.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            source.status,
+            source.rules,
+            if source.sha256.is_empty() {
+                "-"
+            } else {
+                &source.sha256[..source.sha256.len().min(12)]
+            },
+            source
+                .message
+                .as_deref()
+                .map(|message| format!("  {message}"))
+                .unwrap_or_default()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,6 +1141,26 @@ mod tests {
         ] {
             Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
         }
+    }
+
+    #[test]
+    fn rules_subcommands_parse() {
+        for args in [
+            vec!["sentinel", "rules", "update", "--check"],
+            vec!["sentinel", "rules", "status", "--json"],
+            vec!["sentinel", "rules", "rollback"],
+            vec!["sentinel", "rules", "list-sources"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+        }
+        let cli = Cli::try_parse_from(["sentinel", "rules", "update"]).unwrap();
+        let Command::Rules(args) = cli.command else {
+            panic!("expected `rules`");
+        };
+        assert!(matches!(
+            args.command,
+            RulesCommand::Update(RulesUpdateArgs { check: false })
+        ));
     }
 
     #[test]

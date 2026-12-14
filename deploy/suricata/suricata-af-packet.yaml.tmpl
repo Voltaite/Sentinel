@@ -13,13 +13,28 @@ vars:
   address-groups:
     HOME_NET: "{{home_net}}"
     EXTERNAL_NET: "!$HOME_NET"
+    # ET Open rules reference these; Suricata aborts startup when a variable
+    # in a rule header is undefined. Point them at HOME_NET like the packaged
+    # suricata.yaml does.
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
   port-groups:
     HTTP_PORTS: "80"
     SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
 
 default-rule-path: {{rule_dir}}
 rule-files:
   - sentinel.rules
+
+# Rule reloads and ruleset-stats go through this socket.
+unix-command:
+  enabled: yes
+  filename: {{command_socket}}
 
 stats:
   enabled: yes
@@ -44,11 +59,13 @@ outputs:
       filetype: unix_stream
       filename: {{eve_socket}}
       community-id: yes
-      metadata:
-        rule:
-          metadata: yes
       types:
-        - alert
+        - alert:
+            # Rule metadata (attack_target/tag/cve/mitre_*/confidence) is only
+            # emitted when this is nested under the alert type.
+            metadata:
+              rule:
+                metadata: yes
         - flow
         - http
         - dns
@@ -58,7 +75,7 @@ outputs:
 
   - pcap-log:
       enabled: yes
-      filename: sentinel-alert-%t.pcap
+      filename: sentinel-alert-%n-%t.pcap
       dir: {{ring_dir}}
       limit: 128 MiB
       max-files: 32

@@ -12,6 +12,7 @@
 #                                  [--socket PATH] [--ring DIR] [--log-dir DIR]
 #                                  [--run-dir DIR] [--stats-interval SECONDS]
 #                                  [--home-net CIDRS] [--suricata BIN]
+#                                  [--command-socket PATH] [--rule-dir DIR]
 #   scripts/suricata-dev.sh stop
 #   scripts/suricata-dev.sh status
 #   scripts/suricata-dev.sh smoke     # local echo traffic that hits the dev rule
@@ -28,13 +29,17 @@ mode="auto"
 threads="2"
 promisc="yes"
 eve_socket="/run/sentinel/eve.sock"
+command_socket="/run/sentinel/suricata-command.sock"
 ring_dir="/var/lib/sentinel/pcap/ring"
 log_dir="/var/log/sentinel"
 run_dir="/run/sentinel"
 stats_interval="10"
 home_net="[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]"
 suricata_bin="${SURICATA_BIN:-suricata}"
-rule_dir="${repo_root}/deploy/suricata/rules"
+# Rule management keeps versions below deploy/rules and flips `current`
+# atomically; the legacy placeholder is used until the first successful update.
+rule_dir="${repo_root}/deploy/rules/current"
+legacy_rule_dir="${repo_root}/deploy/suricata/rules"
 
 config_path=""
 pid_file=""
@@ -57,6 +62,8 @@ parse_args() {
             --threads) threads="${2:?}"; shift 2 ;;
             --promisc) promisc="${2:?}"; shift 2 ;;
             --socket) eve_socket="${2:?}"; shift 2 ;;
+            --command-socket) command_socket="${2:?}"; shift 2 ;;
+            --rule-dir) rule_dir="${2:?}"; shift 2 ;;
             --ring) ring_dir="${2:?}"; shift 2 ;;
             --log-dir) log_dir="${2:?}"; shift 2 ;;
             --run-dir) run_dir="${2:?}"; shift 2 ;;
@@ -96,12 +103,26 @@ render() {
         -e "s|{{threads}}|${threads}|g" \
         -e "s|{{disable_promisc}}|${disable_promisc}|g" \
         -e "s|{{eve_socket}}|${eve_socket}|g" \
+        -e "s|{{command_socket}}|${command_socket}|g" \
         -e "s|{{ring_dir}}|${ring_dir}|g" \
         -e "s|{{log_dir}}|${log_dir}|g" \
         -e "s|{{rule_dir}}|${rule_dir}|g" \
         -e "s|{{stats_interval}}|${stats_interval}|g" \
         -e "s|{{home_net}}|${home_net}|g" \
         "${template}" >"${output}"
+}
+
+resolve_rule_dir() {
+    if [[ -e "${rule_dir}/sentinel.rules" ]]; then
+        return 0
+    fi
+    if [[ -e "${legacy_rule_dir}/sentinel.rules" ]]; then
+        printf '[suricata-dev] no managed ruleset at %s; using the legacy placeholder %s\n' \
+            "${rule_dir}" "${legacy_rule_dir}"
+        rule_dir="${legacy_rule_dir}"
+        return 0
+    fi
+    die "no ruleset at ${rule_dir}/sentinel.rules; run 'sentinel rules update' first"
 }
 
 pid_alive() {
@@ -145,10 +166,23 @@ start_engine() {
     "${suricata_bin}" -c "${config_path}" -l "${log_dir}" "${capture_flag}" -D \
         --pidfile "${pid_file}" >"${log_dir}/suricata-dev.out" 2>&1 || true
     if wait_until_ready; then
-        # A live daemon is not enough: AF_XDP on an interface without usable
-        # queues starts with zero capture threads and silently sees nothing.
-        # A usable engine creates at least one worker (`W#01-...`).
-        new_log="$(tail -c +$((log_offset + 1)) "${log_file}" 2>/dev/null || true)"
+        # A live daemon is not enough: a large managed ruleset takes tens of
+        # seconds to parse before workers appear, and AF_XDP on an interface
+        # without usable queues starts with zero capture threads and silently
+        # sees nothing. A usable engine creates at least one worker
+        # (`W#01-...`), so wait for that instead of only for the pid.
+        local i
+        new_log=""
+        for i in $(seq 1 900); do
+            new_log="$(tail -c +$((log_offset + 1)) "${log_file}" 2>/dev/null || true)"
+            if printf '%s\n' "${new_log}" | grep -qE 'W#[0-9]+'; then
+                break
+            fi
+            if ! pid_alive; then
+                break
+            fi
+            sleep 0.1
+        done
         if printf '%s\n' "${new_log}" | grep -qE 'W#[0-9]+'; then
             printf '[suricata-dev] engine %s is up (pid %s); EVE socket %s is created by sentinel serve\n' \
                 "${engine}" "$(cat "${pid_file}")" "${eve_socket}"
@@ -188,6 +222,7 @@ stop_process() {
 }
 
 cmd_start() {
+    resolve_rule_dir
     mkdir -p "${run_dir}" "${log_dir}" "${ring_dir}" "${rule_dir}"
     if pid_alive; then
         die "Suricata dev instance is already running (pid $(cat "${pid_file}")); run stop first"
@@ -248,6 +283,22 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
     printf '[suricata-dev] smoke traffic sent\n'
 }
 
+print_ruleset() {
+    local current="${rule_dir}"
+    if [[ ! -L "${current}" && -L "${repo_root}/deploy/rules/current" ]]; then
+        current="${repo_root}/deploy/rules/current"
+    fi
+    if [[ -L "${current}" ]]; then
+        local target version rules
+        target="$(readlink -f "${current}" 2>/dev/null || true)"
+        version="$(basename "${target}")"
+        rules="$(grep -cE '^(alert|drop|pass|reject)' "${target}/sentinel.rules" 2>/dev/null || true)"
+        printf '[suricata-dev] ruleset current -> %s (%s rules)\n' "${version}" "${rules:-?}"
+    elif [[ -f "${legacy_rule_dir}/sentinel.rules" ]]; then
+        printf '[suricata-dev] ruleset legacy placeholder: %s\n' "${legacy_rule_dir}/sentinel.rules"
+    fi
+}
+
 cmd_status() {
     if pid_alive; then
         printf '[suricata-dev] running, pid %s, config %s\n' "$(cat "${pid_file}")" "${config_path}"
@@ -256,6 +307,12 @@ cmd_status() {
         else
             printf '[suricata-dev] EVE socket missing: %s\n' "${eve_socket}"
         fi
+        if [[ -S "${command_socket}" ]]; then
+            printf '[suricata-dev] command socket present: %s\n' "${command_socket}"
+        else
+            printf '[suricata-dev] command socket missing: %s\n' "${command_socket}"
+        fi
+        print_ruleset
     else
         printf '[suricata-dev] not running\n'
         return 1

@@ -52,6 +52,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_alert_criticality.sql",
         include_str!("../../migrations/clickhouse/0002_alert_criticality.sql"),
     ),
+    (
+        "0003_rule_sources_snapshot.sql",
+        include_str!("../../migrations/clickhouse/0003_rule_sources_snapshot.sql"),
+    ),
 ];
 
 /// ClickHouse-backed telemetry storage.
@@ -104,11 +108,38 @@ impl ClickHouseStore {
         self.ensure_migrations_table().await?;
 
         let token = lock_token();
+        // The guard must exist before the first claim is written: a timeout
+        // can cancel the future while `acquire_migration_lock` is still
+        // running, and a claim inserted there would otherwise leak.
+        let guard = self.spawn_release_guard(&token);
+
         self.acquire_migration_lock(&token).await?;
+
         let outcome = self.apply_pending_migrations(&token).await;
-        self.release_migration_lock(&token).await;
+        match self.release_migration_lock(&token).await {
+            Ok(()) => {
+                // Release succeeded; the guard can stop without deleting.
+                let _ = guard.send(());
+            }
+            Err(err) => {
+                warn!(
+                    target: "sentinel::clickhouse",
+                    "failed to release the migration lock: {err:#}; the guard will retry"
+                );
+                // Dropping the sender makes the guard retry until it can
+                // delete the row.
+            }
+        }
 
         outcome
+    }
+
+    /// Owner and age (measured by the ClickHouse server) of the lock row.
+    ///
+    /// Exposed for integration tests; not part of the supported API.
+    #[doc(hidden)]
+    pub async fn migration_lock_age_ms(&self) -> Result<Option<i64>> {
+        Ok(self.current_lock().await?.map(|lock| lock.age_ms))
     }
 
     /// Owner of the current migration lock, if any.
@@ -189,17 +220,16 @@ impl ClickHouseStore {
                 );
             }
 
-            let now_ms = unix_millis();
             match self.current_lock().await? {
                 Some(lock) if lock.owner == token => {
-                    if lock_expired(now_ms, lock.updated_ms, LOCK_TTL_SECS) {
+                    if lock_expired(lock.age_ms, LOCK_TTL_SECS) {
                         // Our own claim is older than the lease; refresh it.
                         self.insert_lock(token).await?;
                     } else {
                         return Ok(());
                     }
                 }
-                Some(lock) if !lock_expired(now_ms, lock.updated_ms, LOCK_TTL_SECS) => {
+                Some(lock) if !lock_expired(lock.age_ms, LOCK_TTL_SECS) => {
                     // A live holder; wait for it to release or expire.
                     debug!(
                         target: "sentinel::clickhouse",
@@ -208,8 +238,9 @@ impl ClickHouseStore {
                     );
                 }
                 Some(_) => {
-                    // Expired owner: purge it, then publish our claim.
-                    self.purge_expired_lock(now_ms).await?;
+                    // Expired owner: purge it (ClickHouse evaluates the TTL
+                    // against its own clock), then publish our claim.
+                    self.purge_expired_lock().await?;
                     self.insert_lock(token).await?;
                     tokio::time::sleep(std::time::Duration::from_millis(LOCK_SETTLE_MILLIS)).await;
                     continue;
@@ -264,12 +295,15 @@ impl ClickHouseStore {
             .context("CREATE TABLE for the migration lock failed")
     }
 
-    /// Newest lock row, if the table has one.
+    /// Newest lock row, if the table has one. `age_ms` is computed by
+    /// ClickHouse (`now64()` minus `updated_at`), so a skewed Sentinel clock
+    /// cannot make a live lock look expired.
     async fn current_lock(&self) -> Result<Option<LockRow>> {
         let rows = self
             .bootstrap
             .query(
-                "SELECT owner, toUnixTimestamp64Milli(updated_at) AS updated_ms \
+                "SELECT owner, toUnixTimestamp64Milli(now64(3, 'UTC')) \
+                        - toUnixTimestamp64Milli(updated_at) AS age_ms \
                  FROM ?.? FINAL WHERE name = ? ORDER BY updated_at DESC, owner DESC LIMIT 1",
             )
             .bind(Identifier(&self.database))
@@ -296,19 +330,18 @@ impl ClickHouseStore {
             .context("failed to publish the migration lock claim")
     }
 
-    /// Delete owner rows whose lease expired. Only `updated_at` older than
-    /// the TTL is removed, so a live owner is never touched.
-    async fn purge_expired_lock(&self, now_ms: i64) -> Result<()> {
-        let cutoff = now_ms.saturating_sub(i64::try_from(LOCK_TTL_SECS * 1000).unwrap_or(i64::MAX));
+    /// Delete lock rows older than the TTL. The cutoff is computed by
+    /// ClickHouse (`now64()`), never from the Sentinel host clock.
+    async fn purge_expired_lock(&self) -> Result<()> {
         self.bootstrap
             .query(
                 "DELETE FROM ?.? WHERE name = ? \
-                 AND toUnixTimestamp64Milli(updated_at) < ?",
+                 AND updated_at < now64(3, 'UTC') - toIntervalSecond(?)",
             )
             .bind(Identifier(&self.database))
             .bind(Identifier(LOCK_TABLE))
             .bind(LOCK_NAME)
-            .bind(cutoff)
+            .bind(LOCK_TTL_SECS)
             .execute()
             .await
             .context("failed to purge an expired migration lock")
@@ -328,24 +361,43 @@ impl ClickHouseStore {
 
     /// Release only our own lock row; a takeover by another process is left
     /// untouched.
-    async fn release_migration_lock(&self, token: &str) {
-        if let Err(err) = self
-            .bootstrap
-            .query("DELETE FROM ?.? WHERE name = ? AND owner = ?")
-            .bind(Identifier(&self.database))
-            .bind(Identifier(LOCK_TABLE))
-            .bind(LOCK_NAME)
-            .bind(token)
-            .execute()
-            .await
-        {
-            // The lease expires after LOCK_TTL_SECS, so a failure here delays
-            // the next migration instead of corrupting anything.
-            warn!(
-                target: "sentinel::clickhouse",
-                "failed to release the migration lock: {err:#}"
-            );
-        }
+    async fn release_migration_lock(&self, token: &str) -> Result<()> {
+        release_lock_once(&self.bootstrap, &self.database, token).await
+    }
+
+    /// Spawn a task that releases the lock if the migration future is
+    /// cancelled before it can release normally.
+    fn spawn_release_guard(&self, token: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (disarm, cancelled) = tokio::sync::oneshot::channel();
+        let client = self.bootstrap.clone();
+        let database = self.database.clone();
+        let token = token.to_owned();
+
+        tokio::spawn(async move {
+            if cancelled.await.is_ok() {
+                return;
+            }
+            // The HTTP request may still be executing on the server; give it
+            // a moment before deleting the lock row.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let mut delay = std::time::Duration::from_secs(1);
+            loop {
+                match release_lock_once(&client, &database, &token).await {
+                    Ok(()) => return,
+                    Err(err) => {
+                        warn!(
+                            target: "sentinel::clickhouse",
+                            "cannot release the migration lock after cancellation ({err:#}); retrying in {}s",
+                            delay.as_secs()
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        });
+
+        disarm
     }
 
     /// Names of the tables in the configured database, sorted.
@@ -416,6 +468,19 @@ impl ClickHouseStore {
     }
 }
 
+/// Release the lock row owned by `token`. Deleting nothing is success.
+async fn release_lock_once(client: &clickhouse::Client, database: &str, token: &str) -> Result<()> {
+    client
+        .query("DELETE FROM ?.? WHERE name = ? AND owner = ?")
+        .bind(Identifier(database))
+        .bind(Identifier(LOCK_TABLE))
+        .bind(LOCK_NAME)
+        .bind(token)
+        .execute()
+        .await
+        .context("failed to release the migration lock")
+}
+
 /// One row of `system.columns`.
 #[derive(clickhouse::Row, Deserialize)]
 struct ColumnRow {
@@ -426,7 +491,8 @@ struct ColumnRow {
 #[derive(clickhouse::Row, Deserialize)]
 struct LockRow {
     owner: String,
-    updated_ms: i64,
+    /// Milliseconds between ClickHouse's `now64()` and `updated_at`.
+    age_ms: i64,
 }
 
 /// A unique-enough owner token: process id plus a nanosecond timestamp.
@@ -438,18 +504,11 @@ fn lock_token() -> String {
     format!("{}-{nanos:x}", std::process::id())
 }
 
-/// Current wall-clock milliseconds since the Unix epoch.
-fn unix_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
-}
-
-/// Whether a lock last refreshed at `updated_ms` is older than `ttl_secs`.
-fn lock_expired(now_ms: i64, updated_ms: i64, ttl_secs: u64) -> bool {
+/// Whether a lock row whose ClickHouse-computed age is `age_ms` is older than
+/// `ttl_secs`. A negative age (row timestamp in the future) is not expired.
+fn lock_expired(age_ms: i64, ttl_secs: u64) -> bool {
     let ttl_ms = i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-    now_ms.saturating_sub(updated_ms) > ttl_ms
+    age_ms > ttl_ms
 }
 
 /// One row of `<database>.schema_migrations`.
@@ -550,10 +609,10 @@ mod tests {
 
     #[test]
     fn lock_expiry_uses_the_ttl_and_tolerates_clock_skew() {
-        assert!(!lock_expired(1_000_000, 1_000_000, 300));
-        assert!(!lock_expired(1_300_000, 1_000_000, 300)); // exactly at the TTL
-        assert!(lock_expired(1_300_001, 1_000_000, 300));
-        assert!(!lock_expired(1_000_000, 1_500_000, 300)); // future timestamp
+        assert!(!lock_expired(0, 300));
+        assert!(!lock_expired(300_000, 300)); // exactly at the TTL
+        assert!(lock_expired(300_001, 300));
+        assert!(!lock_expired(-5_000, 300)); // row timestamp in the future
     }
 
     #[test]

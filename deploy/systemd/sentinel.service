@@ -20,9 +20,10 @@ Restart=on-failure
 RestartSec=5s
 
 # Capture is Suricata's job: Sentinel only reads the EVE socket and writes
-# ClickHouse, so no raw-socket capability is granted to this service.
+# ClickHouse, so no capability is granted to this service.
 # CAP_NET_RAW / CAP_NET_ADMIN belong to the Suricata unit (or its userspace).
-# The bounding set stays empty on purpose.
+# The empty assignment below clears the bounding set explicitly.
+CapabilityBoundingSet=
 
 LimitNOFILE=65536
 # PLAN.md §4.1 scheduling weights: Suricata 200, ClickHouse 100, Sentinel 100.

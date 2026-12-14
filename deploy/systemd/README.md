@@ -30,14 +30,17 @@ credential 化属于后续阶段（见 `docs/PLAN.md` §6.11）。
 |---|---|---|
 | `/run/sentinel` | `sentinel:sentinel-capture` `0750` | Suricata 需要穿过目录访问 socket |
 | EVE socket | `sentinel:sentinel-capture` `0660` | 进程按组创建 socket（代码侧属组处理在后续切片） |
-| `/var/lib/sentinel/pcap/ring` | `sentinel:sentinel-capture` `0750` | Suricata 写 PCAP |
+| `/var/lib/sentinel/pcap/ring` | `sentinel:sentinel-capture` `0770` | Suricata 写 PCAP（非 root 时需要组写） |
+
+`/etc/sentinel` 也使用 `root:sentinel-capture 0750`，配置文件
+`root:sentinel-capture 0640`；Sentinel 以 `Group=sentinel-capture` 运行，因此
+既能穿过目录读配置，又不把配置暴露给其他用户。
 
 如果 Suricata 以 root 运行（Debian 默认单元即如此），它可以写 ring 目录，
 组权限只是纵深防御。如果发行版把 Suricata 降到 `suricata` 用户/组，需要：
 
 - 把该用户加入 `sentinel-capture`：`sudo usermod -aG sentinel-capture suricata`；
-- ring 目录对组可写（`0770` 或等价 ACL）。`0750` 只给组读和执行，
-  Suricata 降权后无法创建文件。
+- ring 目录对组可写（安装命令用 `0770`，或等价 ACL）。
 
 `sentinel.service` 用 `Group=sentinel-capture` 启动，因此它创建的 EVE socket
 天然属于该组（socket 的 `0660` 由代码设置）。
@@ -64,8 +67,8 @@ sudo groupadd --system sentinel-capture
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin sentinel
 sudo install -d -o sentinel -g sentinel -m 0750 /var/lib/sentinel /var/log/sentinel
 sudo install -d -o sentinel -g sentinel-capture -m 0750 /run/sentinel
-sudo install -d -o sentinel -g sentinel-capture -m 0750 /var/lib/sentinel/pcap/ring
-sudo install -d -m 0750 /etc/sentinel
+sudo install -d -o sentinel -g sentinel-capture -m 0770 /var/lib/sentinel/pcap/ring
+sudo install -d -o root -g sentinel-capture -m 0750 /etc/sentinel
 sudo install -o root -g sentinel-capture -m 0640 \
     config/sentinel.example.toml /etc/sentinel/sentinel.toml
 # ClickHouse 密码写进 TOML（文件组读权限已足够）：

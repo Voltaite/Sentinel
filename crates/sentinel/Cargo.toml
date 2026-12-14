@@ -13,10 +13,14 @@ anyhow.workspace = true
 arc-swap.workspace = true
 axum.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 clickhouse.workspace = true
 clap.workspace = true
+flate2.workspace = true
 hex.workspace = true
 maxminddb.workspace = true
+regex.workspace = true
+reqwest.workspace = true
 # `interpolate-folder-path` lets build.rs stage `web/build` under `$OUT_DIR/web`
 # and the embed point at that absolute path instead of the source tree.
 # `debug-embed` keeps the assets in debug builds too; without it `rust-embed`
@@ -31,6 +35,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true

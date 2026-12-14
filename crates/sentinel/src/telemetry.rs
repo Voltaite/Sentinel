@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use tokio::sync::RwLock;
 
 /// Counters shared by the ingest tasks.
@@ -51,6 +52,8 @@ pub struct Telemetry {
     clickhouse_healthy: AtomicBool,
     /// Latest Suricata stats record.
     capture: RwLock<Option<CaptureCounters>>,
+    /// Rule-source state for the future `/rules` API.
+    rules: RwLock<RuleState>,
 }
 
 /// Latest values from a Suricata `stats` event.
@@ -72,6 +75,42 @@ pub struct CaptureCounters {
     pub capture_errors: u64,
     /// EVE events seen between the previous stats record and this one.
     pub eve_events: u64,
+}
+
+/// One rule source as exposed by the future `/rules` API.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuleSourceState {
+    /// Source name.
+    pub name: String,
+    /// Whether the source is configured on.
+    pub enabled: bool,
+    /// `success`, `not-modified`, `cached`, `failed`, `disabled` or `unknown`.
+    pub status: String,
+    /// Rules in the last good payload.
+    pub rules: u64,
+    /// Last successful use.
+    pub last_success: Option<DateTime<Utc>>,
+    /// Last error or fallback reason.
+    pub message: Option<String>,
+}
+
+/// Rule-management state shared with the API.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuleState {
+    /// Whether the scheduler is active.
+    pub enabled: bool,
+    /// Active version.
+    pub current_version: Option<String>,
+    /// Consecutive failed updates.
+    pub consecutive_failures: u32,
+    /// Next scheduled run.
+    pub next_run: Option<DateTime<Utc>>,
+    /// Next retry after a failure.
+    pub next_retry: Option<DateTime<Utc>>,
+    /// Last error.
+    pub last_error: Option<String>,
+    /// Per-source state.
+    pub sources: Vec<RuleSourceState>,
 }
 
 /// A consistent read of the counters for one API response.
@@ -141,6 +180,7 @@ impl Telemetry {
             eve_connected: AtomicBool::new(false),
             clickhouse_healthy: AtomicBool::new(true),
             capture: RwLock::new(None),
+            rules: RwLock::new(RuleState::default()),
         }
     }
 
@@ -250,6 +290,21 @@ impl Telemetry {
         *self.capture.write().await = Some(counters);
     }
 
+    /// Publish the next scheduled rule update.
+    pub async fn set_rules_next_run(&self, next_run: Option<DateTime<Utc>>) {
+        self.rules.write().await.next_run = next_run;
+    }
+
+    /// Replace the rule-management state.
+    pub async fn set_rules_state(&self, state: RuleState) {
+        *self.rules.write().await = state;
+    }
+
+    /// Read the rule-management state.
+    pub async fn rules_state(&self) -> RuleState {
+        self.rules.read().await.clone()
+    }
+
     /// Read every counter for one API response.
     pub async fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -311,5 +366,21 @@ mod tests {
         let capture = snapshot.capture.expect("capture counters");
         assert_eq!(capture.uptime_seconds, 42);
         assert_eq!(capture.kernel_drops, 1);
+
+        telemetry
+            .set_rules_state(RuleState {
+                enabled: true,
+                current_version: Some("v1".to_owned()),
+                sources: vec![RuleSourceState {
+                    name: "et/open".to_owned(),
+                    status: "success".to_owned(),
+                    ..RuleSourceState::default()
+                }],
+                ..RuleState::default()
+            })
+            .await;
+        let state = telemetry.rules_state().await;
+        assert_eq!(state.current_version.as_deref(), Some("v1"));
+        assert_eq!(state.sources[0].name, "et/open");
     }
 }

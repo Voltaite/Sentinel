@@ -16,11 +16,11 @@
 ## `doctor` 的 warn / fail 语义
 
 - `fail` 只给「按当前配置无法工作」：内核主版本不足、网卡不存在、Suricata 缺失或低于 8、ClickHouse 连不上、磁盘低于阈值、路径存在但不可写等。
-- `warn` 是「能用但生产前应处理」：promiscuous 未开（P1 尚未抓包）、`rmem_max`/`netdev_max_backlog` 偏低、目录权限允许 group/other 写、路径尚未创建但父目录可写、非 root 且没有 `CAP_NET_RAW` 等。
+- `warn` 是「能用但生产前应处理」：promiscuous 未开、`rmem_max`/`netdev_max_backlog` 偏低、目录权限允许 group/other 写、路径尚未创建但父目录可写、AF_XDP 缺少 driver-backed netdev（auto 回退 AF_PACKET）、无法确认 Suricata 能写 ring 目录等。Sentinel 自身不抓包，因此不再检查 `CAP_NET_RAW`。
 - 「全绿」指 **0 fail**；warn 数量不参与退出码，但报告会逐条列出。P1 验收里为达到 0 fail 做的主机准备：
   - `net.core.rmem_max`、`net.core.netdev_max_backlog` 调到检查阈值以上；
   - 抓包网卡（验收用 `lo`）打开 promiscuous；
-  - 以 root（或带 `CAP_NET_RAW`）运行 `doctor`，并让数据/日志/运行/PCAP 目录可写；
+  - Suricata 以 root（或带 `CAP_NET_RAW`）运行；`doctor` 本身只需数据/日志/运行/PCAP/spool 目录可读可写；
   - ClickHouse 在 `127.0.0.1:8123` 可达，`sentinel` 库已迁移。
 
 ## P1 明确不做
@@ -29,13 +29,53 @@
 - SSE 告警流。
 - PCAP 提取与 `pcap_ref` 填充（列留空）。
 - 资产表、GeoIP、规则来源（`rule_source` 等列留空）。
-- `stats` / `anomaly` / 未知类型入库：只计数，不写表。
+- `anomaly` / 未知类型入库：只计数（`stats` 已由常驻管线的 `sensor_stats` 写入，不再跳过）。
+
+## P2 数据面语义（常驻管线）
+
+- **spool v2 存已映射行**：落盘的是 `TableRow` 的最终值（含资产/GeoIP/规则富化、`event_type`、`criticality` 与 `sensor_stats` 计数），重放直接反序列化插入，不再重新 map/reclassify。v1 老文件（只有 `table + raw`）仍可读，但重放会丢富化并用内置事件类型表重新分类，属于已知降级。
+- **spool 上限与背压**：默认 2 GiB / 20000 文件。超限时先删最旧、且**不含 alert 行**的 spool 文件腾空间；本批 rows 里的非 alert 直接丢弃并计数；仍放不下时 writer 停止读 channel，让消费者对 alert 的 `send().await` 阻塞。alert 从不被静默丢弃，但 spool 满且磁盘 I/O 失败时 shutdown 可能无法落盘，日志会明确记录。
+- **Suricata 侧不可见的事件丢失**：socket 背压最终会堵住 Suricata 的 EVE unix_stream。Suricata 在 socket 慢/断开时会丢弃 EVE 事件并只写自己的日志（`events were dropped due to slow or disconnected socket`），Sentinel 无法计数这些事件；`spool_backpressure_count` 只说明发生了背压，不代表事件全量。
+- **live 重试走重放去重**：一个批次只要尝试过一次 insert，无论失败原因（超时/断连/已提交但响应丢失），恢复后都用 `AlertsReplay`（`sensor_id = ?` + `ts BETWEEN` 窗口）重试；只有从未尝试过的实时批次走 `AlertsLive`。这保证不会因客户端重发而重复插入 alert。
+- **迁移锁是 owner 租约**：锁表一行为 `(name='migration', owner=随机 token, updated_at)`，`ReplacingMergeTree(updated_at)` 最新 claim 胜出；租约 300 秒，每应用一个迁移文件前续租。过期判断在 ClickHouse 侧用 `now64()` 计算，Sentinel 主机时钟前跳不会误删有效锁；释放只删自己的 `owner`。`migrate` 被上层 timeout 取消时，一个后台 guard 在宽限期后重试释放，避免锁泄漏到 TTL。
 
 ## 延期到 P2 的已知债
 
-- `storage.clickhouse.flush_interval_ms` 只有配置与校验，没有定时 flush：回放按 `flush_max_rows` 或结束时落盘。
-- EVE 行长没有上限；也没有针对超长行的 clone 优化。
 - keyset 查询的 `SELECT` 用不到 `ORDER BY` 前缀优化（当前数据量与排序已够用）。
-- `rule_sources` 的分区语义尚未确定（目前按 PLAN 建表，P1 不写）。
-- `schema_migrations` 的并发去重未做：多进程同时迁移理论上可能重复应用。
 - 仓库缺 `LICENSE` 文件（Cargo 元数据已声明 Apache-2.0）。
+- 前端没有 `svelte-check`/类型检查阶段。
+- `storage.clickhouse.spool_max_bytes` / `spool_max_files` / `operation_timeout_ms` 仍是代码常量（2 GiB / 20000 / 10s），尚未接成配置键。
+- spool 可观测性（`spool_corrupt_files` 等）只在 writer 内部与日志里，`/api/v1/sensor` 尚未接线。
+
+## 已还的 P1 债
+
+- `storage.clickhouse.flush_interval_ms` 已实现：常驻 writer 按间隔定时 flush（回放仍按 `flush_max_rows`/结束落盘）。
+- EVE 单行长度上限已实现（`ingest.eve_max_line_bytes`，默认 1 MiB，超长行丢弃并计数）。
+- `schema_migrations` 并发去重已实现：ClickHouse 侧 owner 租约锁 + `SELECT DISTINCT version`。
+
+## P2 规则管理（已完成切片）
+
+- **`rules.enabled` 默认 false**：新装机器不会在无人要求时联网抓取规则源。手动
+  `sentinel rules update` 不受这个开关影响；`serve` 只在 true 时启动每日任务。
+- **`rule_sources` 是当前状态快照**，不是历史。migration 0003 去掉
+  `PARTITION BY toDate(ts)`（ReplacingMergeTree 只在同一分区内合并，按天分区
+  会让旧快照永远不消失），按 `(sensor_id, source)` 排序。查询当前状态用
+  `FINAL`，或 `argMax(..., ts)`；历史看 `rule_updates`（保留 180 天）。
+- **版本目录与 current**：`<rules.rules_dir>/versions/<UTC 时间戳>/` 存
+  `sentinel.rules`、`manifest.json`、`rules.jsonl`；`current` 是指向版本目录
+  的相对符号链接，用 `rename(2)` 原子替换。`suricata.yaml` 的
+  `default-rule-path` 指到 `current`，`rule-files` 只列 `sentinel.rules`。
+- **规则源失败不 reload 空集**：单个源失败时回退到 `sources_dir` 里最后一次
+  成功的原始下载（`cached`）；所有源都没有可用内容才拒绝更新。上游 304 时
+  不重新下载；若覆盖文件没变且 SID diff 为 0，也不产生新版本、不 reload。
+- **`rule_sids` 只在最终接受的版本上写**：`suricata -T` 失败、reload 失败或
+  失败规则超阈值回滚时都不写候选集，避免把没上线的 SID 带进富化。回滚成功
+  后用上一版 `rules.jsonl` 再 upsert。已被上游删除的旧 SID 不会自动清理。
+- **abuse.ch 需要 Auth-Key**：2026-10-21 起旧文件导出返回 410（URLhaus 默认
+  URL 就是这种情况），Feodo Tracker 仍可从 CSV 下载并转换成 `alert ip` 规则，
+  SID 从 907000000 起按 IP 排序稳定分配。URLhaus 需要把源 URL 换成带 key 的
+  导出地址。
+- **Suricata 命令 socket 权限**：`suricata.command_socket` 默认
+  `/var/run/suricata/suricata-command.socket`。socket 不存在视为 Suricata 未
+  运行（切换照常、下次启动生效）；socket 存在但连不上/命令被拒是失败，会
+  回滚。生产要让 sentinel 用户能写这个 socket。

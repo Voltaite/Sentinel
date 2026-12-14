@@ -27,21 +27,24 @@
 //!
 //! Alert de-duplication:
 //!
-//! - The live path never queries `alerts`. Its invariant is that every EVE
-//!   event is read from the socket once and queued once, and the batch is
-//!   de-duplicated by `alert_id` before the insert. A live batch is therefore
-//!   never a re-send of a previously accepted batch.
-//! - Only the spool replay path may re-send rows (a flush may have committed
-//!   before the connection failed). It queries existing `alert_id`s inside a
-//!   `ts` window around the batch, which uses the `(sensor_id, ts)` primary
-//!   key instead of scanning the table. Other tables are at-least-once on
-//!   replay; their queries tolerate a duplicate row.
+//! - A batch that has never been attempted is inserted as `AlertsLive`; it is
+//!   de-duplicated by `alert_id` in memory (the same EVE event cannot be
+//!   committed twice by one process without a retry).
+//! - Any batch that has been attempted is retried through `AlertsReplay`: the
+//!   first request may have committed on the server even though the client saw
+//!   a timeout or a broken connection. Replay queries existing `alert_id`s
+//!   inside a `ts` window around the batch, which uses the `(sensor_id, ts)`
+//!   primary key instead of scanning the table. This covers both spool files
+//!   and an in-memory batch whose spool write also failed.
+//! - Other tables are at-least-once on replay; their queries tolerate a
+//!   duplicate row.
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -190,6 +193,9 @@ impl BatchSink for ClickHouseSink {
 /// Buffered rows, one vector per table.
 #[derive(Default)]
 struct Buffers {
+    /// Set before the first insert attempt; a retry of the same rows must go
+    /// through the replay (duplicate-checking) path.
+    attempted: bool,
     alerts: Vec<AlertRow>,
     flows: Vec<FlowRow>,
     dns: Vec<DnsRow>,
@@ -229,6 +235,11 @@ impl Buffers {
             buffers.push(row);
         }
         buffers
+    }
+
+    /// Reset the retry marker after a successful insert.
+    fn mark_flushed(&mut self) {
+        self.attempted = false;
     }
 
     fn restore(&mut self, rows: Vec<TableRow>) {
@@ -311,6 +322,8 @@ pub struct Writer<S: BatchSink> {
     retry_at: Option<Instant>,
     spool_backoff: StdDuration,
     spool_retry_at: Option<Instant>,
+    /// Corrupt spool files quarantined by this writer (also logged).
+    corrupt_files: Arc<AtomicU64>,
 }
 
 impl<S: BatchSink> Writer<S> {
@@ -339,7 +352,16 @@ impl<S: BatchSink> Writer<S> {
             retry_at: None,
             spool_backoff: SPOOL_RETRY_INITIAL,
             spool_retry_at: None,
+            corrupt_files: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Handle to the corrupt-file counter. Telemetry/API wiring lands in a
+    /// later slice; tests use this to assert the count.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn corrupt_files_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.corrupt_files)
     }
 
     /// Consume rows until the channel closes or `shutdown` flips, then spool
@@ -411,8 +433,14 @@ impl<S: BatchSink> Writer<S> {
             }
 
             if self.healthy {
+                // Only a replay that actually moved files is a success;
+                // an empty spool must not wipe the retry backoff before the
+                // pending in-memory batch is attempted.
+                let had_files = self.spool.has_files();
                 if self.replay_spool(receiver).await {
-                    self.reset_backoff();
+                    if had_files {
+                        self.reset_backoff();
+                    }
                 } else {
                     self.mark_unhealthy("spool replay failed");
                 }
@@ -435,8 +463,17 @@ impl<S: BatchSink> Writer<S> {
             return;
         }
         if self.healthy && self.retry_due() {
-            match self.flush(buffers, FlushMode::Live).await {
+            // A batch that was attempted before may have committed on the
+            // server; retry it through the duplicate-checking path.
+            let mode = if buffers.attempted {
+                FlushMode::Replay
+            } else {
+                FlushMode::Live
+            };
+            buffers.attempted = true;
+            match self.flush(buffers, mode).await {
                 Ok(()) => {
+                    buffers.mark_flushed();
                     self.reset_backoff();
                     return;
                 }
@@ -550,21 +587,28 @@ impl<S: BatchSink> Writer<S> {
                         let (mut parsed, errors) =
                             spool::rows_from_entries(&entries, &self.sensor_id);
                         if errors > 0 {
-                            warn!(
-                                target: "sentinel::writer",
-                                "skipped {errors} unparsable entries in {}",
-                                path.display()
+                            // Some entries could not be rebuilt. Keep the
+                            // file as .bad as evidence and do not schedule it
+                            // for deletion; the rows that did parse are still
+                            // inserted once.
+                            self.note_corrupt_reason(
+                                &path,
+                                &format!("{errors} entries could not be rebuilt"),
                             );
+                            if let Err(quarantine) = self.spool.quarantine(&path) {
+                                warn!(
+                                    target: "sentinel::writer",
+                                    "cannot quarantine {}: {quarantine:#}",
+                                    path.display()
+                                );
+                            }
+                        } else {
+                            batch_files.push(path);
                         }
                         rows.append(&mut parsed);
-                        batch_files.push(path);
                     }
                     Err(err) => {
-                        warn!(
-                            target: "sentinel::writer",
-                            "cannot read the spool file {}, skipping it: {err:#}",
-                            path.display()
-                        );
+                        self.note_corrupt(&path, &err);
                     }
                 }
             }
@@ -634,6 +678,7 @@ impl<S: BatchSink> Writer<S> {
                 );
                 self.clear_spool_retry();
                 self.release_backpressure();
+                buffers.mark_flushed();
                 SpoolOutcome::Written
             }
             Err(SpoolError::Io(err)) => {
@@ -667,43 +712,129 @@ impl<S: BatchSink> Writer<S> {
                 }
                 if alerts.is_empty() {
                     self.clear_spool_retry();
+                    buffers.mark_flushed();
                     return SpoolOutcome::Empty;
                 }
-                match self.spool.write_batch(&alerts) {
-                    Ok(path) => {
-                        self.telemetry.record_spooled_batch();
-                        let stats = self.spool.stats().unwrap_or_default();
-                        info!(
-                            target: "sentinel::writer",
-                            "spooled {} alerts to {} (spool: {} bytes, {} files)",
-                            alerts.len(),
-                            path.display(),
-                            stats.bytes,
-                            stats.files
-                        );
-                        self.clear_spool_retry();
-                        self.release_backpressure();
-                        SpoolOutcome::Written
+
+                // The spool is full. Old files holding no alerts can be
+                // evicted to make room for the alerts in this batch; alert
+                // files are never touched. Read every entry (not just the
+                // first) because a flush batch can mix tables.
+                let alert_count = alerts.len();
+                let mut evicted = 0u64;
+                let outcome = loop {
+                    match self.spool.write_batch(&alerts) {
+                        Ok(path) => {
+                            self.telemetry.record_spooled_batch();
+                            let stats = self.spool.stats().unwrap_or_default();
+                            info!(
+                                target: "sentinel::writer",
+                                "spooled {} alerts to {} (spool: {} bytes, {} files)",
+                                alert_count,
+                                path.display(),
+                                stats.bytes,
+                                stats.files
+                            );
+                            self.clear_spool_retry();
+                            self.release_backpressure();
+                            buffers.mark_flushed();
+                            break SpoolOutcome::Written;
+                        }
+                        Err(SpoolError::Full { .. }) => {
+                            if self.evict_one_non_alert_file() {
+                                evicted += 1;
+                                continue;
+                            }
+                            buffers.restore(alerts);
+                            self.engage_backpressure();
+                            break SpoolOutcome::Full;
+                        }
+                        Err(SpoolError::Io(err)) => {
+                            buffers.restore(alerts);
+                            self.telemetry.record_spool_write_failure();
+                            warn!(
+                                target: "sentinel::writer",
+                                "cannot spool {} alerts: {err:#}; keeping them in memory",
+                                buffers.alerts.len()
+                            );
+                            self.schedule_spool_retry();
+                            break SpoolOutcome::Failed;
+                        }
                     }
-                    Err(SpoolError::Full { .. }) => {
-                        buffers.restore(alerts);
-                        self.engage_backpressure();
-                        SpoolOutcome::Full
-                    }
-                    Err(SpoolError::Io(err)) => {
-                        buffers.restore(alerts);
-                        self.telemetry.record_spool_write_failure();
-                        warn!(
-                            target: "sentinel::writer",
-                            "cannot spool {} alerts: {err:#}; keeping them in memory",
-                            buffers.alerts.len()
-                        );
-                        self.schedule_spool_retry();
-                        SpoolOutcome::Failed
-                    }
+                };
+                if evicted > 0 {
+                    warn!(
+                        target: "sentinel::writer",
+                        "evicted {evicted} old non-alert spool file(s) to make room for {alert_count} alerts"
+                    );
                 }
+                outcome
             }
         }
+    }
+
+    /// Count one corrupt spool file (already moved to `.bad` by
+    /// [`Spool::read`]) and log it with a running total.
+    fn note_corrupt(&self, path: &Path, err: &anyhow::Error) {
+        self.note_corrupt_reason(path, &format!("{err:#}"));
+    }
+
+    /// Count and log one corrupt spool file with a free-form reason.
+    fn note_corrupt_reason(&self, path: &Path, reason: &str) {
+        let count = self.corrupt_files.fetch_add(1, Ordering::Relaxed) + 1;
+        warn!(
+            target: "sentinel::writer",
+            "quarantined corrupt spool file {} (#{count}): {reason}",
+            path.display()
+        );
+    }
+
+    /// Delete the oldest spool file that contains no alert rows.
+    ///
+    /// Returns `true` when a file was removed, `false` when only alert files
+    /// (or unreadable files) remain. Corrupt files encountered here are
+    /// quarantined and counted, then skipped.
+    fn evict_one_non_alert_file(&mut self) -> bool {
+        let files = match self.spool.list() {
+            Ok(files) => files,
+            Err(err) => {
+                warn!(
+                    target: "sentinel::writer",
+                    "cannot list the spool for eviction: {err}"
+                );
+                return false;
+            }
+        };
+
+        for path in files {
+            match self.spool.read(&path) {
+                Ok((_, entries)) => {
+                    if entries.iter().any(|entry| entry.table() == "alerts") {
+                        continue;
+                    }
+                    match self.spool.remove(&path) {
+                        Ok(()) => {
+                            debug!(
+                                target: "sentinel::writer",
+                                "evicted non-alert spool file {}",
+                                path.display()
+                            );
+                            return true;
+                        }
+                        Err(err) => {
+                            warn!(
+                                target: "sentinel::writer",
+                                "cannot evict spool file {}: {err:#}",
+                                path.display()
+                            );
+                            return false;
+                        }
+                    }
+                }
+                Err(err) => self.note_corrupt(&path, &err),
+            }
+        }
+        false
     }
 
     /// Bound the in-memory buffer: drop non-alerts first, never alerts.

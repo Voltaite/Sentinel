@@ -18,6 +18,7 @@ anyhow = "1"
 arc-swap = "1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 clickhouse = { version = "0.15.3", default-features = false, features = [
     "inserter",
@@ -27,16 +28,18 @@ clickhouse = { version = "0.15.3", default-features = false, features = [
     "rustls-tls-ring",
     "rustls-tls-webpki-roots",
 ] }
+flate2 = "1" # 规则包是 .tar.gz
 futures = "0.3" # P2 预留
 hex = "0.4"
 maxminddb = "0.32" # P2 预留
 pcap-parser = "0.17" # P2 预留
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
     "json",
     "http2",
     "charset",
-] } # P2 预留
+] } # 规则源下载
 rust-embed = "8"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -52,6 +55,7 @@ sqlx = { version = "0.9", default-features = false, features = [
     "uuid",
     "json",
 ] }
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 toml = "1"

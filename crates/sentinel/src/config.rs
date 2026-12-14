@@ -64,6 +64,8 @@ pub const DEFAULT_PCAP_DIR: &str = "/var/lib/sentinel/pcap";
 pub const DEFAULT_SURICATA_BINARY: &str = "/usr/bin/suricata";
 /// Default EVE unix stream socket.
 pub const DEFAULT_EVE_SOCKET: &str = "/run/sentinel/eve.sock";
+/// Default Suricata command socket (matches `suricata.yaml`'s `unix-command`).
+pub const DEFAULT_SURICATA_COMMAND_SOCKET: &str = "/var/run/suricata/suricata-command.socket";
 /// Default minimum free disk space for `sentinel doctor` (10 GiB).
 pub const DEFAULT_DOCTOR_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Default minimum kernel major version (5, for eBPF/AF_XDP options).
@@ -74,6 +76,31 @@ pub const DEFAULT_GEOIP_DIR: &str = "/var/lib/sentinel/geoip";
 pub const DEFAULT_GEOIP_ENABLED: bool = true;
 /// Default GeoIP age threshold before the UI warns (PLAN.md §6.6: 45 days).
 pub const DEFAULT_GEOIP_WARNING_DAYS: u32 = 45;
+/// Rule management is opt-in: a fresh install must not start fetching feeds
+/// from the internet before the operator asked for it.
+pub const DEFAULT_RULES_ENABLED: bool = false;
+/// Root for downloaded source copies, version directories and the `current`
+/// symlink (PLAN.md §6.3).
+pub const DEFAULT_RULES_DIR: &str = "/var/lib/sentinel/rules";
+/// Last good raw download per source.
+pub const DEFAULT_RULES_SOURCES_DIR: &str = "/var/lib/sentinel/rules/sources";
+/// Scratch space for a download-and-merge run.
+pub const DEFAULT_RULES_STAGING_DIR: &str = "/var/lib/sentinel/rules/staging";
+/// Local override files (`disable.conf`, `enable.conf`, `modify.conf`, `*.rules`).
+pub const DEFAULT_RULES_OVERRIDES_DIR: &str = "/etc/sentinel/rules/overrides";
+/// Daily update time of day, in `timezone`.
+pub const DEFAULT_RULES_DAILY_AT: &str = "03:00";
+/// Timezone used for `daily_at`; an IANA name.
+pub const DEFAULT_RULES_TIMEZONE: &str = "UTC";
+/// Number of version directories to keep, including the current one.
+pub const DEFAULT_RULES_MAX_VERSIONS: usize = 5;
+/// Failed rules tolerated after a reload before the previous version is
+/// restored. `0` means any failed rule is a failure.
+pub const DEFAULT_RULES_MAX_FAILED_RULES: u32 = 0;
+/// How long `suricata -T -S <candidate>` may run.
+pub const DEFAULT_RULES_CHECK_TIMEOUT_MS: u64 = 120_000;
+/// Upper bound of the random delay added to the daily run.
+pub const DEFAULT_RULES_JITTER_SECS: u64 = 300;
 
 /// Root configuration document.
 ///
@@ -97,6 +124,8 @@ pub struct Config {
     pub suricata: SuricataConfig,
     /// Offline GeoIP enrichment.
     pub geoip: GeoIpConfig,
+    /// Rule sources, version directories and the update schedule.
+    pub rules: RulesConfig,
     /// Preflight checks run by `sentinel doctor`.
     pub doctor: DoctorConfig,
 }
@@ -368,6 +397,13 @@ pub struct SuricataConfig {
     pub binary: PathBuf,
     /// Unix stream socket Suricata writes EVE JSON to.
     pub eve_socket: PathBuf,
+    /// Suricata's command socket (`unix-command` in `suricata.yaml`), used to
+    /// trigger `ruleset-reload-rules` and read `ruleset-stats`.
+    pub command_socket: PathBuf,
+    /// Optional `suricata.yaml` passed to `suricata -T`. Without it the
+    /// binary's default configuration is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
     /// Optional command used to reload rules (e.g. `suricatasc -c reload-rules`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reload_command: Option<String>,
@@ -378,6 +414,8 @@ impl Default for SuricataConfig {
         Self {
             binary: PathBuf::from(DEFAULT_SURICATA_BINARY),
             eve_socket: PathBuf::from(DEFAULT_EVE_SOCKET),
+            command_socket: PathBuf::from(DEFAULT_SURICATA_COMMAND_SOCKET),
+            config_path: None,
             reload_command: None,
         }
     }
@@ -404,6 +442,145 @@ impl Default for GeoIpConfig {
             warning_days: DEFAULT_GEOIP_WARNING_DAYS,
         }
     }
+}
+
+/// Rule source management (PLAN.md §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RulesConfig {
+    /// Start the daily update task inside `sentinel serve` and let
+    /// `sentinel rules update` download sources. Manual commands still work
+    /// when this is false.
+    pub enabled: bool,
+    /// Last good raw download, one file per source.
+    pub sources_dir: PathBuf,
+    /// Root holding `versions/` and the `current` symlink.
+    pub rules_dir: PathBuf,
+    /// Scratch directory for one update run; emptied after use.
+    pub staging_dir: PathBuf,
+    /// Local `disable.conf`, `enable.conf`, `modify.conf` and `*.rules`.
+    pub overrides_dir: PathBuf,
+    /// Local time of the daily update, `HH:MM`.
+    pub daily_at: String,
+    /// IANA timezone for `daily_at`, e.g. `UTC` or `Asia/Shanghai`.
+    pub timezone: String,
+    /// Version directories kept, including the current one (PLAN.md: 5).
+    pub max_versions: usize,
+    /// Failed rules tolerated after a reload before rolling back; `0` means
+    /// any failed rule rolls back.
+    pub max_failed_rules: u32,
+    /// Timeout for `suricata -T -S <candidate>`.
+    pub check_timeout_ms: u64,
+    /// Upper bound of the random delay added to the daily run, in seconds.
+    pub jitter_secs: u64,
+    /// The fixed source list (four by default).
+    pub sources: Vec<RuleSourceConfig>,
+}
+
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_RULES_ENABLED,
+            sources_dir: PathBuf::from(DEFAULT_RULES_SOURCES_DIR),
+            rules_dir: PathBuf::from(DEFAULT_RULES_DIR),
+            staging_dir: PathBuf::from(DEFAULT_RULES_STAGING_DIR),
+            overrides_dir: PathBuf::from(DEFAULT_RULES_OVERRIDES_DIR),
+            daily_at: DEFAULT_RULES_DAILY_AT.to_owned(),
+            timezone: DEFAULT_RULES_TIMEZONE.to_owned(),
+            max_versions: DEFAULT_RULES_MAX_VERSIONS,
+            max_failed_rules: DEFAULT_RULES_MAX_FAILED_RULES,
+            check_timeout_ms: DEFAULT_RULES_CHECK_TIMEOUT_MS,
+            jitter_secs: DEFAULT_RULES_JITTER_SECS,
+            sources: default_rule_sources(),
+        }
+    }
+}
+
+/// One configured rule source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RuleSourceConfig {
+    /// Stable name stored in `rule_sids.source` and `rule_sources.source`.
+    pub name: String,
+    /// Download URL. `https://` is expected; `http://` is accepted for a
+    /// local mirror.
+    pub url: String,
+    /// Whether the update includes this source.
+    pub enabled: bool,
+    /// How the downloaded bytes are interpreted.
+    pub format: RuleSourceFormat,
+}
+
+impl Default for RuleSourceConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        }
+    }
+}
+
+/// The four supported payload shapes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleSourceFormat {
+    /// Plain Suricata rule file.
+    #[default]
+    Rules,
+    /// `.tar.gz` archive; every `*.rules` file inside is loaded.
+    #[serde(rename = "tar.gz")]
+    TarGz,
+    /// Feodo Tracker CSV export (`first_seen,dst_ip,dst_port,...`), converted
+    /// to `alert ip` rules with generated, stable SIDs.
+    FeodoCsv,
+}
+
+impl RuleSourceFormat {
+    /// Text used in configuration and status output.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleSourceFormat::Rules => "rules",
+            RuleSourceFormat::TarGz => "tar.gz",
+            RuleSourceFormat::FeodoCsv => "feodo-csv",
+        }
+    }
+}
+
+/// The built-in source list: ET Open plus three abuse.ch feeds (PLAN.md §6.3).
+#[must_use]
+pub fn default_rule_sources() -> Vec<RuleSourceConfig> {
+    vec![
+        RuleSourceConfig {
+            name: "et/open".to_owned(),
+            url: "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz"
+                .to_owned(),
+            enabled: true,
+            format: RuleSourceFormat::TarGz,
+        },
+        RuleSourceConfig {
+            name: "abuse.ch/feodotracker".to_owned(),
+            url: "https://feodotracker.abuse.ch/downloads/ipblocklist.csv".to_owned(),
+            enabled: true,
+            format: RuleSourceFormat::FeodoCsv,
+        },
+        RuleSourceConfig {
+            name: "abuse.ch/urlhaus".to_owned(),
+            // The legacy export answers 410 since 2026-10-21; abuse.ch now
+            // requires an Auth-Key. Replace this URL when a key is available.
+            url: "https://urlhaus.abuse.ch/downloads/rules/".to_owned(),
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        },
+        RuleSourceConfig {
+            name: "abuse.ch/sslbl-ja3".to_owned(),
+            url: "https://sslbl.abuse.ch/blacklist/ja3_fingerprints.rules".to_owned(),
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        },
+    ]
 }
 
 /// `sentinel doctor` settings.
@@ -645,6 +822,52 @@ impl Config {
             problems.push("geoip.warning_days: must be greater than 0".to_owned());
         }
 
+        for (name, path) in [
+            ("rules.sources_dir", &self.rules.sources_dir),
+            ("rules.rules_dir", &self.rules.rules_dir),
+            ("rules.staging_dir", &self.rules.staging_dir),
+            ("rules.overrides_dir", &self.rules.overrides_dir),
+        ] {
+            if path.as_os_str().is_empty() {
+                problems.push(format!("{name}: must not be empty"));
+            }
+        }
+        if parse_time_of_day(&self.rules.daily_at).is_none() {
+            problems.push(format!(
+                "rules.daily_at: {:?} must be a 24-hour HH:MM time",
+                self.rules.daily_at
+            ));
+        }
+        if self.rules.timezone.parse::<chrono_tz::Tz>().is_err() {
+            problems.push(format!(
+                "rules.timezone: {:?} is not an IANA timezone name",
+                self.rules.timezone
+            ));
+        }
+        if self.rules.max_versions < 2 {
+            problems.push("rules.max_versions: must be at least 2 to allow rollback".to_owned());
+        }
+        if self.rules.check_timeout_ms == 0 {
+            problems.push("rules.check_timeout_ms: must be greater than 0".to_owned());
+        }
+        let mut seen_sources = std::collections::HashSet::new();
+        for (index, source) in self.rules.sources.iter().enumerate() {
+            if source.name.trim().is_empty() {
+                problems.push(format!("rules.sources[{index}].name: must not be empty"));
+            } else if !seen_sources.insert(source.name.as_str()) {
+                problems.push(format!(
+                    "rules.sources[{index}].name: {:?} is used by another source",
+                    source.name
+                ));
+            }
+            if !(source.url.starts_with("https://") || source.url.starts_with("http://")) {
+                problems.push(format!(
+                    "rules.sources[{index}].url: {:?} must start with https:// or http://",
+                    source.url
+                ));
+            }
+        }
+
         if self.doctor.required_kernel_major == 0 {
             problems.push("doctor.required_kernel_major: must be greater than 0".to_owned());
         }
@@ -674,6 +897,21 @@ impl Config {
         config.validate()?;
         Ok(config)
     }
+}
+
+/// Parse `HH:MM` in 24-hour form. Returns seconds since midnight.
+#[must_use]
+pub fn parse_time_of_day(value: &str) -> Option<u32> {
+    let (hour, minute) = value.split_once(':')?;
+    if hour.len() != 2 || minute.len() != 2 {
+        return None;
+    }
+    let hour: u32 = hour.parse().ok()?;
+    let minute: u32 = minute.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 3600 + minute * 60)
 }
 
 /// Whether `value` looks like `address/prefix` with a prefix valid for the
@@ -787,6 +1025,45 @@ mod tests {
         assert_eq!(config.geoip.warning_days, 30);
         assert_eq!(config.geoip.dir, PathBuf::from(DEFAULT_GEOIP_DIR));
         assert!(config.geoip.enabled);
+    }
+
+    #[test]
+    fn rules_values_are_validated() {
+        let err = Config::from_toml_str("[rules]\ndaily_at = \"25:00\"\n").unwrap_err();
+        assert!(err.to_string().contains("rules.daily_at"), "{err}");
+
+        let err = Config::from_toml_str("[rules]\ntimezone = \"Mars/Olympus\"\n").unwrap_err();
+        assert!(err.to_string().contains("rules.timezone"), "{err}");
+
+        let err = Config::from_toml_str("[rules]\nmax_versions = 1\n").unwrap_err();
+        assert!(err.to_string().contains("rules.max_versions"), "{err}");
+
+        let config = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"a\"\nurl = \"https://example.test/a.rules\"\n\
+             [[rules.sources]]\nname = \"a\"\nurl = \"https://example.test/b.rules\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            config.to_string().contains("rules.sources[1].name"),
+            "{config}"
+        );
+
+        let config = Config::from_toml_str("[rules]\ndaily_at = \"03:30\"\n").unwrap();
+        assert_eq!(config.rules.daily_at, "03:30");
+        // A partial table keeps the four built-in sources.
+        assert_eq!(config.rules.sources.len(), 4);
+        assert_eq!(config.rules.sources[0].format, RuleSourceFormat::TarGz);
+        assert_eq!(config.rules.sources[1].format, RuleSourceFormat::FeodoCsv);
+    }
+
+    #[test]
+    fn time_of_day_parser_accepts_only_hh_mm() {
+        assert_eq!(parse_time_of_day("03:00"), Some(10_800));
+        assert_eq!(parse_time_of_day("23:59"), Some(86_340));
+        assert_eq!(parse_time_of_day("24:00"), None);
+        assert_eq!(parse_time_of_day("3:00"), None);
+        assert_eq!(parse_time_of_day("03:60"), None);
+        assert_eq!(parse_time_of_day("nope"), None);
     }
 
     #[test]

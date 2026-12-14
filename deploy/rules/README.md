@@ -1,0 +1,86 @@
+# 规则目录与本地覆盖
+
+`sentinel rules` 按 `docs/PLAN.md` §6.3 管理四个固定源（ET Open、
+Feodo Tracker、URLhaus、SSLBL JA3）。这个目录是模板和说明，不是运行时目录；
+运行时路径由配置决定：
+
+| 配置 | 默认 | 内容 |
+|---|---|---|
+| `rules.rules_dir` | `/var/lib/sentinel/rules` | `versions/`、`current` 符号链接、`status.json` |
+| `rules.sources_dir` | `/var/lib/sentinel/rules/sources` | 每个源最后一次成功的原始下载 + `.json` 条件请求状态 |
+| `rules.staging_dir` | `/var/lib/sentinel/rules/staging` | 单次更新的临时目录，结束即删 |
+| `rules.overrides_dir` | `/etc/sentinel/rules/overrides` | 本目录的 `*.conf` 与本地 `*.rules` |
+
+部署时：
+
+```sh
+sudo install -d /etc/sentinel/rules/overrides
+sudo install -m 0644 deploy/rules/overrides/*.conf /etc/sentinel/rules/overrides/
+```
+
+## 覆盖文件
+
+三个文件在每次更新（包括回滚后的下一次更新）都会重新读取：
+
+- `disable.conf`：选择器命中即删除。选择器写法：
+  - `2030000`：单个 SID
+  - `2000000-2799999`：闭区间
+  - `source:et/open`：整个源
+  - `re:emerging-policy`：对完整规则文本做正则
+- `enable.conf`：同样的选择器，在 disable 之后应用，命中即保留；
+  不能恢复上游已经注释掉的规则。
+- `modify.conf`：`<选择器> <key>=<value>`，支持 `action`、`rev`、`msg`、
+  `classtype`。修改后的规则会重新渲染，其余选项保持不变。
+
+## 本地自定义规则
+
+把 `*.rules` 放进 `overrides_dir`（例如 `local.rules`），文件里是标准
+Suricata 规则。来源名记为 `local`，进入同一个候选集，因此同样要过
+`suricata -T`、reload 和失败回滚。本地规则 SID 必须 >= 1,000,000，建议用
+9,000,000-9,999,999，避开 ET 的 2,000,000-2,799,999。
+
+## 目录布局与回滚
+
+```text
+/var/lib/sentinel/rules/
+├── current -> versions/20261214T031512Z
+├── status.json                  # sentinel rules status 的数据源
+├── sources/                     # 条件请求缓存
+├── staging/                     # 临时目录
+└── versions/
+    ├── 20261214T031512Z/
+    │   ├── sentinel.rules       # 合并后、覆盖已应用的规则
+    │   ├── manifest.json        # 源哈希、条数、覆盖报告
+    │   └── rules.jsonl          # rule_sids 快照，回滚时写回
+    └── 20261213T031508Z/
+```
+
+`current` 是相对符号链接，用 `rename(2)` 原子替换。`suricata.yaml` 的
+`default-rule-path` 指向 `<rules_dir>/current`，`rule-files` 只列
+`sentinel.rules`。Suricata 收到 `ruleset-reload-rules` 后重新打开这个路径，
+自然读到新版本。
+
+保留最近 `rules.max_versions`（默认 5）个版本。`sentinel rules rollback`
+切到“最新的非当前版本”并 reload；reload 失败或失败规则超阈值会切回原版本。
+
+## 命令
+
+```sh
+sentinel rules update --check     # 只下载、解析、算 +N -N ~N，不动 current
+sentinel rules update             # 下载 -> 校验 -> 切换 -> reload -> 读回 stats
+sentinel rules status [--json]
+sentinel rules rollback
+sentinel rules list-sources [--json]
+```
+
+`rules update` 需要能访问 Suricata 命令 socket（`suricata.command_socket`）。
+socket 不存在时视为 Suricata 未运行：新版本照常落盘并切换，下次启动生效；
+命令失败则回滚。生产上 sentinel 进程与 Suricata 的用户/组要有 socket 访问权限。
+
+## 上游可用性
+
+abuse.ch 自 2026-10-21 起对文件导出要求 Auth-Key，旧的 URLhaus 导出返回
+410。默认 URL 保留旧地址，源被标记失败并继续使用 last good；拿到 key 后
+把 `[[rules.sources]]` 的 `url` 换成带 key 的导出地址即可。
+`abuse.ch/feodotracker` 的 CSV 导出仍可用，Sentinel 将其转换为
+`alert ip` 规则（SID 从 907000000 起，按 IP 排序稳定分配）。

@@ -15,6 +15,7 @@
 //! - [`spool`]: on-disk batches waiting for a ClickHouse retry.
 //! - [`telemetry`]: counters shared between the ingest tasks and the API.
 //! - [`replay`]: the EVE/PCAP replay pipeline.
+//! - [`rules`]: rule source downloads, validation, version switching and reload.
 //! - [`server`]: the HTTP API and the embedded WebUI.
 //! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
 
@@ -28,6 +29,7 @@ pub mod ingest;
 pub mod logging;
 pub mod py;
 pub mod replay;
+pub mod rules;
 pub mod server;
 pub mod spool;
 pub mod store;

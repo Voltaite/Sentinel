@@ -33,6 +33,7 @@ use tracing::{debug, error, info, warn};
 use crate::api;
 use crate::config::Config;
 use crate::consumer;
+use crate::rules;
 use crate::store::ClickHouseStore;
 use crate::store::clickhouse_writer::{ClickHouseSink, Writer};
 use crate::telemetry::Telemetry;
@@ -221,6 +222,20 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut writer = tokio::spawn(
         Writer::new(&config, sink, Arc::clone(&telemetry)).run(receiver, stop_rx.clone()),
     );
+    let mut rules_task = if config.rules.enabled {
+        info!(
+            target: "sentinel::server",
+            "rule updates are enabled; scheduling the daily run"
+        );
+        Some(tokio::spawn(rules::schedule::run(
+            Arc::clone(&config),
+            Arc::clone(&store),
+            Arc::clone(&telemetry),
+            stop_rx.clone(),
+        )))
+    } else {
+        None
+    };
 
     let state = AppState {
         config: Arc::clone(&config),
@@ -270,6 +285,19 @@ pub async fn serve(config: Config) -> Result<()> {
             warn!(target: "sentinel::server", "schema task did not stop in time; aborting it");
             schema.abort();
             let _ = schema.await;
+        }
+    }
+    if let Some(task) = &mut rules_task {
+        match timeout(Duration::from_secs(5), &mut *task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(target: "sentinel::server", "rule scheduler task ended abnormally: {err}")
+            }
+            Err(_) => {
+                warn!(target: "sentinel::server", "rule scheduler did not stop in time; aborting it");
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
     info!(target: "sentinel::server", "ingest tasks stopped");
