@@ -1,0 +1,663 @@
+//! Typed Sentinel configuration.
+//!
+//! The configuration is a TOML document with one table per concern (server,
+//! sensor, storage, paths, suricata, doctor). Every table is optional: a
+//! missing table, or a missing key inside it, falls back to the built-in
+//! defaults below, so an empty file is a valid configuration.
+//!
+//! Unknown keys are rejected. TOML parse errors (including an unknown key)
+//! carry the line and column of the offending key, which is what `sentinel
+//! config check` and `sentinel doctor` surface to operators.
+//!
+//! Defaults mirror [`Config::default`] and the checked-in example at
+//! `config/sentinel.example.toml`; a test keeps the two from drifting.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Default listen address for the WebUI/API server.
+pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+/// Default sensor identifier written to ClickHouse rows.
+pub const DEFAULT_SENSOR_ID: &str = "sensor-local";
+/// Default capture interface.
+pub const DEFAULT_INTERFACE: &str = "lo";
+/// RFC 1918 networks treated as the home network unless configured otherwise.
+pub const DEFAULT_HOME_NET: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+/// Default SQLite database file.
+pub const DEFAULT_SQLITE_PATH: &str = "/var/lib/sentinel/sentinel.db";
+/// Default ClickHouse HTTP endpoint.
+pub const DEFAULT_CLICKHOUSE_URL: &str = "http://127.0.0.1:8123";
+/// Default ClickHouse database.
+pub const DEFAULT_CLICKHOUSE_DATABASE: &str = "sentinel";
+/// Default ClickHouse user.
+pub const DEFAULT_CLICKHOUSE_USER: &str = "default";
+/// Default ClickHouse flush interval (PLAN.md §7.1: write every second).
+pub const DEFAULT_CLICKHOUSE_FLUSH_INTERVAL_MS: u64 = 1_000;
+/// Default ClickHouse flush batch size (PLAN.md §7.1: or every 10k rows).
+pub const DEFAULT_CLICKHOUSE_FLUSH_MAX_ROWS: u64 = 10_000;
+/// Default data directory (SQLite, spool, GeoIP, ...).
+pub const DEFAULT_DATA_DIR: &str = "/var/lib/sentinel";
+/// Default log directory.
+pub const DEFAULT_LOG_DIR: &str = "/var/log/sentinel";
+/// Default runtime directory (sockets, pid file).
+pub const DEFAULT_RUN_DIR: &str = "/run/sentinel";
+/// Default PCAP root (PLAN.md §7.3 places `ring/` and `flows/` below it).
+pub const DEFAULT_PCAP_DIR: &str = "/var/lib/sentinel/pcap";
+/// Default Suricata binary.
+pub const DEFAULT_SURICATA_BINARY: &str = "/usr/bin/suricata";
+/// Default EVE unix stream socket.
+pub const DEFAULT_EVE_SOCKET: &str = "/run/sentinel/eve.sock";
+/// Default minimum free disk space for `sentinel doctor` (10 GiB).
+pub const DEFAULT_DOCTOR_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Default minimum kernel major version (5, for eBPF/AF_XDP options).
+pub const DEFAULT_REQUIRED_KERNEL_MAJOR: u32 = 5;
+
+/// Root configuration document.
+///
+/// Missing tables and keys use [`Default`]; unknown keys are an error.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// WebUI/API server settings.
+    pub server: ServerConfig,
+    /// Capture identity and home networks.
+    pub sensor: SensorConfig,
+    /// Database settings.
+    pub storage: StorageConfig,
+    /// Filesystem locations owned by Sentinel.
+    pub paths: PathsConfig,
+    /// Suricata process integration.
+    pub suricata: SuricataConfig,
+    /// Preflight checks run by `sentinel doctor`.
+    pub doctor: DoctorConfig,
+}
+
+/// WebUI/API listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    /// `host:port` to bind, e.g. `127.0.0.1:8080`.
+    pub bind: String,
+    /// Optional directory with the built WebUI. When absent (or when the
+    /// directory is missing at runtime) the server falls back to the embedded
+    /// assets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_root: Option<PathBuf>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: DEFAULT_BIND.to_owned(),
+            web_root: None,
+        }
+    }
+}
+
+/// Sensor identity and the networks considered local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct SensorConfig {
+    /// Sensor identifier stored with every ClickHouse row.
+    pub id: String,
+    /// Capture interface.
+    pub interface: String,
+    /// CIDR list treated as the home network for direction/asset enrichment.
+    pub home_net: Vec<String>,
+}
+
+impl Default for SensorConfig {
+    fn default() -> Self {
+        Self {
+            id: DEFAULT_SENSOR_ID.to_owned(),
+            interface: DEFAULT_INTERFACE.to_owned(),
+            home_net: DEFAULT_HOME_NET.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+}
+
+/// Database settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct StorageConfig {
+    /// SQLite database.
+    pub sqlite: SqliteConfig,
+    /// ClickHouse database.
+    pub clickhouse: ClickHouseConfig,
+}
+
+/// SQLite database location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct SqliteConfig {
+    /// Database file; the parent directory is created on connect.
+    pub path: PathBuf,
+}
+
+impl Default for SqliteConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from(DEFAULT_SQLITE_PATH),
+        }
+    }
+}
+
+/// ClickHouse connection and batching settings.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClickHouseConfig {
+    /// HTTP endpoint, e.g. `http://127.0.0.1:8123`.
+    pub url: String,
+    /// Database name. Restricted to `[A-Za-z0-9_]` so it can be interpolated
+    /// into DDL by the migration runner.
+    pub database: String,
+    /// HTTP user.
+    pub user: String,
+    /// HTTP password; the empty string means no password.
+    pub password: String,
+    /// Flush the write queue at least this often.
+    pub flush_interval_ms: u64,
+    /// Flush the write queue once it holds this many rows.
+    pub flush_max_rows: u64,
+}
+
+impl Default for ClickHouseConfig {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_CLICKHOUSE_URL.to_owned(),
+            database: DEFAULT_CLICKHOUSE_DATABASE.to_owned(),
+            user: DEFAULT_CLICKHOUSE_USER.to_owned(),
+            password: String::new(),
+            flush_interval_ms: DEFAULT_CLICKHOUSE_FLUSH_INTERVAL_MS,
+            flush_max_rows: DEFAULT_CLICKHOUSE_FLUSH_MAX_ROWS,
+        }
+    }
+}
+
+impl ClickHouseConfig {
+    /// URL safe to print: any `user:password@` authority is stripped. Logs and
+    /// `sentinel doctor` use this so credentials never reach the terminal.
+    #[must_use]
+    pub fn display_url(&self) -> String {
+        redact_userinfo(&self.url)
+    }
+}
+
+/// The password is redacted so a `{:?}` of the configuration never leaks it.
+impl std::fmt::Debug for ClickHouseConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClickHouseConfig")
+            .field("url", &redact_userinfo(&self.url))
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &"***")
+            .field("flush_interval_ms", &self.flush_interval_ms)
+            .field("flush_max_rows", &self.flush_max_rows)
+            .finish()
+    }
+}
+
+/// Remove a `user:password@` (or `user@`) authority from `url`.
+fn redact_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{}", &rest[authority_end..]),
+        None => url.to_owned(),
+    }
+}
+
+/// Whether the URL's authority carries `user[:password]@`.
+fn url_has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..authority_end].contains('@')
+}
+
+/// Filesystem layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct PathsConfig {
+    /// Data root (SQLite, spool).
+    pub data_dir: PathBuf,
+    /// Log root.
+    pub log_dir: PathBuf,
+    /// Runtime root (sockets, pid file).
+    pub run_dir: PathBuf,
+    /// PCAP root; `ring/`, `flows/` and `tmp/` live below it.
+    pub pcap_dir: PathBuf,
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            log_dir: PathBuf::from(DEFAULT_LOG_DIR),
+            run_dir: PathBuf::from(DEFAULT_RUN_DIR),
+            pcap_dir: PathBuf::from(DEFAULT_PCAP_DIR),
+        }
+    }
+}
+
+/// Suricata process integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct SuricataConfig {
+    /// Suricata binary.
+    pub binary: PathBuf,
+    /// Unix stream socket Suricata writes EVE JSON to.
+    pub eve_socket: PathBuf,
+    /// Optional command used to reload rules (e.g. `suricatasc -c reload-rules`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_command: Option<String>,
+}
+
+impl Default for SuricataConfig {
+    fn default() -> Self {
+        Self {
+            binary: PathBuf::from(DEFAULT_SURICATA_BINARY),
+            eve_socket: PathBuf::from(DEFAULT_EVE_SOCKET),
+            reload_command: None,
+        }
+    }
+}
+
+/// `sentinel doctor` settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct DoctorConfig {
+    /// Minimum free space on the data filesystem, in bytes.
+    pub min_free_bytes: u64,
+    /// Minimum kernel major version.
+    pub required_kernel_major: u32,
+    /// Per-check switches.
+    pub checks: DoctorChecks,
+}
+
+impl Default for DoctorConfig {
+    fn default() -> Self {
+        Self {
+            min_free_bytes: DEFAULT_DOCTOR_MIN_FREE_BYTES,
+            required_kernel_major: DEFAULT_REQUIRED_KERNEL_MAJOR,
+            checks: DoctorChecks::default(),
+        }
+    }
+}
+
+/// Individual `sentinel doctor` checks; all enabled by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct DoctorChecks {
+    /// Kernel version is at least `doctor.required_kernel_major`.
+    pub kernel_version: bool,
+    /// The capture interface exists and is up.
+    pub interfaces: bool,
+    /// Suricata binary exists and passes `--build-info`.
+    pub suricata: bool,
+    /// ClickHouse answers a ping.
+    pub clickhouse: bool,
+    /// Free disk space is above `doctor.min_free_bytes`.
+    pub disk_space: bool,
+    /// The process can write the configured directories/socket.
+    pub permissions: bool,
+    /// Configured paths exist or can be created.
+    pub paths: bool,
+}
+
+impl Default for DoctorChecks {
+    fn default() -> Self {
+        Self {
+            kernel_version: true,
+            interfaces: true,
+            suricata: true,
+            clickhouse: true,
+            disk_space: true,
+            permissions: true,
+            paths: true,
+        }
+    }
+}
+
+/// Configuration failure, split by stage so callers can react differently.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The file could not be read.
+    #[error("failed to read configuration file {path}: {source}")]
+    Io {
+        /// Path that was read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// TOML was malformed or contained an unknown key.
+    #[error("failed to parse TOML from {origin}: {source}")]
+    Parse {
+        /// File path or a placeholder such as `<inline TOML>`.
+        origin: String,
+        /// Parser error with line/column and the offending key.
+        #[source]
+        source: toml::de::Error,
+    },
+    /// TOML was well formed but semantically invalid.
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+    /// The configuration could not be serialised back to TOML.
+    #[error("failed to serialize configuration to TOML: {0}")]
+    Serialize(String),
+}
+
+impl Config {
+    /// Load and validate a configuration file.
+    ///
+    /// Missing keys use the defaults, so a partial file is valid. Read errors
+    /// become [`ConfigError::Io`], TOML errors [`ConfigError::Parse`] and
+    /// semantic errors [`ConfigError::Validation`].
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_with_origin(&text, &path.display().to_string())
+    }
+
+    /// Parse and validate an inline TOML document.
+    pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
+        Self::from_toml_with_origin(s, "<inline TOML>")
+    }
+
+    /// Render the configuration back to TOML.
+    ///
+    /// Optional keys that are `None` are omitted, so the output can be fed
+    /// back into [`Config::from_toml_str`].
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        toml::to_string_pretty(self).map_err(|err| ConfigError::Serialize(err.to_string()))
+    }
+
+    /// JSON Schema (draft 2020-12) describing the TOML document.
+    ///
+    /// Useful for editor completion and for documenting the file format.
+    pub fn json_schema() -> serde_json::Value {
+        serde_json::to_value(schemars::schema_for!(Config))
+            .expect("configuration schema is always serialisable to JSON")
+    }
+
+    /// Check semantic constraints that TOML cannot express.
+    ///
+    /// Called by [`Config::load`] and [`Config::from_toml_str`]; exposed for
+    /// callers that build a [`Config`] programmatically.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut problems: Vec<String> = Vec::new();
+
+        if self.server.bind.parse::<SocketAddr>().is_err() {
+            problems.push(format!(
+                "server.bind: {:?} is not a host:port socket address",
+                self.server.bind
+            ));
+        }
+
+        if self.sensor.id.trim().is_empty() {
+            problems.push("sensor.id: must not be empty".to_owned());
+        }
+        if self.sensor.interface.trim().is_empty() {
+            problems.push("sensor.interface: must not be empty".to_owned());
+        }
+        for (index, cidr) in self.sensor.home_net.iter().enumerate() {
+            if !is_cidr(cidr) {
+                problems.push(format!(
+                    "sensor.home_net[{index}]: {cidr:?} is not a CIDR network"
+                ));
+            }
+        }
+
+        if self.storage.sqlite.path.as_os_str().is_empty() {
+            problems.push("storage.sqlite.path: must not be empty".to_owned());
+        }
+
+        if !(self.storage.clickhouse.url.starts_with("http://")
+            || self.storage.clickhouse.url.starts_with("https://"))
+        {
+            problems.push(format!(
+                "storage.clickhouse.url: {:?} must start with http:// or https://",
+                self.storage.clickhouse.url
+            ));
+        }
+        if url_has_userinfo(&self.storage.clickhouse.url) {
+            problems.push(
+                "storage.clickhouse.url: must not embed credentials; set \
+                 storage.clickhouse.user and storage.clickhouse.password instead"
+                    .to_owned(),
+            );
+        }
+        let database = &self.storage.clickhouse.database;
+        if database.is_empty()
+            || !database
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            problems.push(format!(
+                "storage.clickhouse.database: {database:?} must be non-empty and use only A-Z, a-z, 0-9 or _"
+            ));
+        }
+        if self.storage.clickhouse.user.trim().is_empty() {
+            problems.push("storage.clickhouse.user: must not be empty".to_owned());
+        }
+        if self.storage.clickhouse.flush_interval_ms == 0 {
+            problems
+                .push("storage.clickhouse.flush_interval_ms: must be greater than 0".to_owned());
+        }
+        if self.storage.clickhouse.flush_max_rows == 0 {
+            problems.push("storage.clickhouse.flush_max_rows: must be greater than 0".to_owned());
+        }
+
+        for (name, path) in [
+            ("paths.data_dir", &self.paths.data_dir),
+            ("paths.log_dir", &self.paths.log_dir),
+            ("paths.run_dir", &self.paths.run_dir),
+            ("paths.pcap_dir", &self.paths.pcap_dir),
+        ] {
+            if path.as_os_str().is_empty() {
+                problems.push(format!("{name}: must not be empty"));
+            }
+        }
+
+        if self.suricata.binary.as_os_str().is_empty() {
+            problems.push("suricata.binary: must not be empty".to_owned());
+        }
+        if self.suricata.eve_socket.as_os_str().is_empty() {
+            problems.push("suricata.eve_socket: must not be empty".to_owned());
+        }
+
+        if self.doctor.required_kernel_major == 0 {
+            problems.push("doctor.required_kernel_major: must be greater than 0".to_owned());
+        }
+
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Validation(problems.join("; ")))
+        }
+    }
+
+    fn from_toml_with_origin(s: &str, origin: &str) -> Result<Self, ConfigError> {
+        let config: Config = toml::from_str(s).map_err(|source| ConfigError::Parse {
+            origin: origin.to_owned(),
+            source,
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// Whether `value` looks like `address/prefix` with a prefix valid for the
+/// address family. This is deliberately local: the only consumer today is
+/// configuration validation, and it avoids pulling in an extra crate.
+fn is_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => prefix <= 32,
+        Ok(IpAddr::V6(_)) => prefix <= 128,
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The example file must stay byte-for-byte equivalent, semantically, to
+    /// the built-in defaults; otherwise docs and code drift.
+    #[test]
+    fn example_file_matches_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/sentinel.example.toml");
+        let config = Config::load(&path).expect("example configuration must load");
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn defaults_are_well_formed() {
+        Config::default()
+            .validate()
+            .expect("built-in defaults must validate");
+        assert_eq!(Config::default().sensor.home_net.len(), 3);
+        assert_eq!(Config::default().storage.clickhouse.flush_max_rows, 10_000);
+    }
+
+    #[test]
+    fn empty_document_uses_defaults() {
+        assert_eq!(Config::from_toml_str("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn partial_document_keeps_section_defaults() {
+        let config = Config::from_toml_str("[sensor]\nid = \"edge-1\"\n").unwrap();
+        assert_eq!(config.sensor.id, "edge-1");
+        assert_eq!(config.sensor.interface, DEFAULT_INTERFACE);
+        assert_eq!(config.storage, StorageConfig::default());
+    }
+
+    #[test]
+    fn unknown_key_is_reported_with_its_name() {
+        let err =
+            Config::from_toml_str("[server]\nbind = \"127.0.0.1:8080\"\nbonud = 1\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("bonud"), "{message}");
+        assert!(message.contains("<inline TOML>"), "{message}");
+    }
+
+    #[test]
+    fn unknown_section_is_rejected() {
+        let err = Config::from_toml_str("[suricataa]\nbinary = \"/bin/true\"\n").unwrap_err();
+        assert!(err.to_string().contains("suricataa"), "{err}");
+    }
+
+    #[test]
+    fn invalid_values_fail_validation() {
+        let err = Config::from_toml_str("[sensor]\nhome_net = [\"10.0.0.0/33\"]\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("home_net[0]"), "{err}");
+
+        let err =
+            Config::from_toml_str("[storage.clickhouse]\ndatabase = \"bad-name\"\n").unwrap_err();
+        assert!(err.to_string().contains("database"), "{err}");
+    }
+
+    #[test]
+    fn missing_file_is_an_io_error() {
+        let err = Config::load(Path::new("/nonexistent/sentinel/does-not-exist.toml")).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_values() {
+        let config = Config::default();
+        let encoded = config.to_toml_string().unwrap();
+        let decoded = Config::from_toml_str(&encoded).unwrap();
+        assert_eq!(config, decoded);
+    }
+
+    #[test]
+    fn optional_keys_are_omitted_round_trip() {
+        let config = Config::default();
+        let encoded = config.to_toml_string().unwrap();
+        assert!(!encoded.contains("web_root"), "{encoded}");
+        assert!(!encoded.contains("reload_command"), "{encoded}");
+        assert!(encoded.contains("[storage.clickhouse]"), "{encoded}");
+    }
+
+    #[test]
+    fn debug_redacts_the_password_and_display_url_strips_userinfo() {
+        let config = ClickHouseConfig {
+            url: "http://alice:s3cret@127.0.0.1:8123".to_owned(),
+            password: "s3cret".to_owned(),
+            ..ClickHouseConfig::default()
+        };
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("***"), "{debug}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+
+        assert_eq!(config.display_url(), "http://127.0.0.1:8123");
+        assert_eq!(
+            redact_userinfo("http://127.0.0.1:8123"),
+            "http://127.0.0.1:8123"
+        );
+        assert_eq!(
+            redact_userinfo("https://user@example.test:8443/db?x=1"),
+            "https://example.test:8443/db?x=1"
+        );
+    }
+
+    #[test]
+    fn credentials_in_the_clickhouse_url_are_rejected() {
+        let err = Config::from_toml_str(
+            "[storage.clickhouse]\nurl = \"http://alice:secret@127.0.0.1:8123\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("must not embed credentials"),
+            "{err}"
+        );
+
+        let err = Config::from_toml_str("[storage.clickhouse]\nurl = \"http://user@host:8123\"\n")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("must not embed credentials"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn schema_is_valid_json_with_title() {
+        let schema = Config::json_schema();
+        assert!(
+            schema
+                .get("title")
+                .and_then(|title| title.as_str())
+                .is_some()
+        );
+        assert_eq!(schema["type"], "object");
+        // The document round-trips through JSON, which is what the WebUI and
+        // editor integrations consume.
+        let text = serde_json::to_string(&schema).unwrap();
+        let reparsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reparsed, schema);
+        assert!(schema["properties"].get("storage").is_some());
+    }
+}

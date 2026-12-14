@@ -1,0 +1,443 @@
+//! HTTP server: `/api/v1` JSON API plus the embedded WebUI.
+//!
+//! [`serve`] binds `server.bind`, builds the ClickHouse store once and hands
+//! requests to [`api`], which owns the routes and the OpenAPI document.
+//! Everything else is static WebUI serving:
+//!
+//! - `server.web_root` is used when it names an existing directory (useful in
+//!   development, where `pnpm dev` rebuilds the files).
+//! - Otherwise the assets staged by `build.rs` are embedded in the binary, so
+//!   the process runs from any working directory without extra files.
+//!
+//! When the binary was built without a frontend build, the embedded folder
+//! only holds a marker; static requests then answer 503 with instructions
+//! instead of failing at compile time.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use rust_embed::RustEmbed;
+use tokio::net::TcpListener;
+use tracing::{debug, error, info, warn};
+
+use crate::api;
+use crate::config::{ClickHouseConfig, Config};
+use crate::store::ClickHouseStore;
+
+/// The WebUI staged by `build.rs` in `$OUT_DIR/web`.
+#[derive(RustEmbed)]
+#[folder = "$OUT_DIR/web"]
+struct WebAssets;
+
+/// State shared by every request.
+#[derive(Clone)]
+pub struct AppState {
+    /// Configuration the process was started with.
+    pub config: Arc<Config>,
+    /// ClickHouse client. The connection is lazy; a down server is reported as
+    /// `degraded` by `/api/v1/health` and as an error by `/api/v1/alerts`.
+    pub store: Arc<ClickHouseStore>,
+    /// Process start, used for `uptime_seconds`.
+    pub started: Instant,
+    /// Where static files come from.
+    pub web: WebSource,
+}
+
+/// Static file origin, decided once at startup.
+#[derive(Clone, Debug)]
+pub enum WebSource {
+    /// Read files from this directory (`server.web_root`).
+    Disk(PathBuf),
+    /// Use the assets embedded in the binary.
+    Embedded,
+}
+
+/// Build the router for `state`.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .nest("/api/v1", api::router())
+        .route("/", get(static_handler))
+        .fallback(static_handler)
+        .with_state(state)
+}
+
+/// Build the ClickHouse client and bring the schema up to date.
+///
+/// `serve` calls this before binding, so a fresh install works without a
+/// separate migration step and a broken schema stops startup instead of
+/// surfacing on the first request. The failure is logged here and returned;
+/// the CLI maps it to exit code `1`.
+async fn open_store(cfg: &ClickHouseConfig) -> Result<Arc<ClickHouseStore>> {
+    let store = ClickHouseStore::connect(cfg)
+        .await
+        .context("failed to build the ClickHouse client")?;
+    match store.migrate().await {
+        Ok(applied) if applied.is_empty() => {
+            debug!(target: "sentinel::server", "ClickHouse schema is up to date");
+        }
+        Ok(applied) => {
+            info!(
+                target: "sentinel::server",
+                "applied ClickHouse migrations: {}",
+                applied.join(", ")
+            );
+        }
+        Err(err) => {
+            error!(
+                target: "sentinel::server",
+                "failed to migrate the ClickHouse schema: {err:#}"
+            );
+            return Err(err).context("failed to migrate the ClickHouse schema");
+        }
+    }
+    Ok(Arc::new(store))
+}
+
+/// Bind `config.server.bind` and serve until the future is cancelled.
+///
+/// A failure to bind is returned as an error; individual request errors are
+/// handled per route.
+pub async fn serve(config: Config) -> Result<()> {
+    crate::logging::init_tracing();
+
+    let store = open_store(&config.storage.clickhouse).await?;
+    let web = resolve_web_source(&config);
+    match &web {
+        WebSource::Disk(path) => {
+            info!(target: "sentinel::server", "serving the WebUI from {}", path.display());
+        }
+        WebSource::Embedded => {
+            if WebAssets::get("index.html").is_none() {
+                warn!(
+                    target: "sentinel::server",
+                    "no WebUI embedded in this binary; static routes will answer 503"
+                );
+            } else {
+                info!(target: "sentinel::server", "serving the embedded WebUI");
+            }
+        }
+    }
+
+    let state = AppState {
+        config: Arc::new(config),
+        store,
+        started: Instant::now(),
+        web,
+    };
+    let bind = state.config.server.bind.clone();
+    let listener = TcpListener::bind(&bind)
+        .await
+        .with_context(|| format!("failed to bind {bind}"))?;
+
+    info!(target: "sentinel::server", "listening on http://{bind}");
+    axum::serve(listener, router(state))
+        .await
+        .context("HTTP server stopped with an error")
+}
+
+/// Pick disk or embedded assets. A configured directory that does not exist
+/// falls back to the embedded copy rather than failing startup.
+fn resolve_web_source(config: &Config) -> WebSource {
+    match &config.server.web_root {
+        Some(root) if root.is_dir() => match root.canonicalize() {
+            Ok(canonical) => WebSource::Disk(canonical),
+            Err(err) => {
+                warn!(
+                    target: "sentinel::server",
+                    "cannot resolve server.web_root {}: {err}; using embedded assets",
+                    root.display()
+                );
+                WebSource::Embedded
+            }
+        },
+        Some(root) => {
+            warn!(
+                target: "sentinel::server",
+                "server.web_root {} is not a directory; using embedded assets",
+                root.display()
+            );
+            WebSource::Embedded
+        }
+        None => WebSource::Embedded,
+    }
+}
+
+/// `GET /` and every non-API path: serve a static file or the SPA fallback.
+async fn static_handler(State(state): State<AppState>, uri: Uri) -> Response {
+    let path = uri.path();
+    if path == "/api" || path.starts_with("/api/") {
+        return api::not_found_response(path);
+    }
+
+    let rel = path.trim_start_matches('/');
+    if has_forbidden_segments(rel) {
+        return api::not_found_response(path);
+    }
+
+    for candidate in candidates(rel) {
+        if let Some(body) = read_asset(&state.web, &candidate).await {
+            return asset_response(&candidate, body);
+        }
+    }
+
+    // Client-side routing: an unknown path renders the SPA shell.
+    if let Some(body) = read_asset(&state.web, "200.html").await {
+        return asset_response("200.html", body);
+    }
+
+    if read_asset(&state.web, "index.html").await.is_none() {
+        return missing_web_build();
+    }
+
+    api::not_found_response(path)
+}
+
+/// File names to try for a request path, most specific first.
+fn candidates(rel: &str) -> Vec<String> {
+    if rel.is_empty() {
+        return vec!["index.html".to_owned()];
+    }
+
+    // A path whose last segment carries an extension is a file request; do
+    // not append `.html` to `_app/immutable/entry/app.abc123.js`.
+    let last = rel.rsplit('/').next().unwrap_or(rel);
+    if last.contains('.') {
+        return vec![rel.to_owned()];
+    }
+
+    vec![
+        format!("{rel}.html"),
+        format!("{rel}/index.html"),
+        "200.html".to_owned(),
+    ]
+}
+
+/// Any segment starting with `.` is refused: it covers `..` traversal, `.` and
+/// dot-files such as `.env`. Backslashes are refused too so a Windows-style
+/// separator cannot slip past the check.
+fn has_forbidden_segments(rel: &str) -> bool {
+    rel.split('/')
+        .any(|segment| segment.starts_with('.') || segment.contains('\\'))
+}
+
+async fn read_asset(web: &WebSource, name: &str) -> Option<Vec<u8>> {
+    match web {
+        WebSource::Disk(root) => {
+            // `root` is canonical (set by `resolve_web_source`); canonicalise
+            // the joined path so symlinks and `..` cannot escape it.
+            let canonical = tokio::fs::canonicalize(root.join(name)).await.ok()?;
+            if !canonical.starts_with(root) {
+                warn!(
+                    target: "sentinel::server",
+                    "refusing {} outside server.web_root {}", canonical.display(), root.display()
+                );
+                return None;
+            }
+            tokio::fs::read(canonical).await.ok()
+        }
+        WebSource::Embedded => WebAssets::get(name).map(|file| file.data.into_owned()),
+    }
+}
+
+fn asset_response(name: &str, body: Vec<u8>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type(name)),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control(name)),
+    );
+    (StatusCode::OK, headers, Body::from(body)).into_response()
+}
+
+/// The binary has no embedded frontend; say how to fix it.
+fn missing_web_build() -> Response {
+    let body = "\
+503 Service Unavailable: no WebUI is embedded in this binary.
+
+The binary was built before `web/build` existed. Build the frontend and the
+Rust binary again:
+
+    pnpm -C web build
+    cargo build -p sentinel
+
+For development, point `server.web_root` in the configuration at a built
+web/build directory and the files are served from disk.
+";
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+/// Content type by extension. The set covers what SvelteKit + Tailwind emit.
+fn content_type(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "txt" => "text/plain; charset=utf-8",
+        "webmanifest" => "application/manifest+json",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Cache policy: HTML is revalidated on every request, hashed build assets
+/// under `_app/` are immutable, and everything else gets a short cache.
+fn cache_control(name: &str) -> &'static str {
+    if name.ends_with(".html") {
+        "no-cache"
+    } else if name.starts_with("_app/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_maps_to_index_html() {
+        assert_eq!(candidates(""), vec!["index.html"]);
+    }
+
+    #[test]
+    fn route_maps_to_its_prerendered_page() {
+        assert_eq!(candidates("alerts")[0], "alerts.html");
+    }
+
+    #[test]
+    fn asset_with_extension_is_requested_verbatim() {
+        assert_eq!(
+            candidates("_app/immutable/entry/start.abc123.js"),
+            vec!["_app/immutable/entry/start.abc123.js"]
+        );
+    }
+
+    #[test]
+    fn hashed_assets_are_immutable_and_html_is_not_cached() {
+        assert_eq!(
+            cache_control("_app/immutable/entry/start.abc123.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(cache_control("index.html"), "no-cache");
+        assert_eq!(cache_control("alerts.html"), "no-cache");
+        assert_eq!(cache_control("favicon.png"), "public, max-age=3600");
+    }
+
+    #[test]
+    fn content_types_cover_the_build_output() {
+        assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
+        assert_eq!(
+            content_type("_app/immutable/chunks/x.js"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(content_type("app.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("icon.svg"), "image/svg+xml");
+        assert_eq!(content_type("no-extension"), "application/octet-stream");
+    }
+
+    #[test]
+    fn dot_segments_and_backslashes_are_rejected() {
+        assert!(has_forbidden_segments(".env"));
+        assert!(has_forbidden_segments("a/../secret"));
+        assert!(has_forbidden_segments("./index.html"));
+        assert!(has_forbidden_segments("a\\b"));
+        assert!(!has_forbidden_segments("alerts"));
+        assert!(!has_forbidden_segments("_app/immutable/x.js"));
+        assert!(!has_forbidden_segments(""));
+    }
+
+    #[tokio::test]
+    async fn disk_assets_cannot_escape_the_web_root() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = std::env::temp_dir().join(format!(
+            "sentinel-web-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let root = base.join("root");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(root.join("index.html"), "ok")
+            .await
+            .unwrap();
+        tokio::fs::write(base.join("secret.txt"), "secret")
+            .await
+            .unwrap();
+
+        let web = WebSource::Disk(root.canonicalize().unwrap());
+        assert_eq!(
+            read_asset(&web, "index.html").await.as_deref(),
+            Some(b"ok".as_slice())
+        );
+        assert!(
+            read_asset(&web, "../secret.txt").await.is_none(),
+            "a path that leaves the root must not be served"
+        );
+
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+
+    #[test]
+    fn embedded_assets_include_index_html_when_a_web_build_exists() {
+        // `build.rs` stages `web/build`; without it only a marker file is
+        // embedded. Skip rather than fail so a Rust-only checkout stays green.
+        if WebAssets::get("index.html").is_none() {
+            eprintln!("skip: web/build was absent when this binary was compiled");
+            return;
+        }
+        let file = WebAssets::get("index.html").expect("index.html is embedded");
+        assert!(!file.data.is_empty(), "embedded index.html is empty");
+    }
+
+    #[tokio::test]
+    async fn a_migration_failure_is_returned_not_panicked() {
+        let cfg = ClickHouseConfig {
+            // Port 1 has no listener; the migration HTTP call fails fast.
+            url: "http://127.0.0.1:1".to_owned(),
+            ..ClickHouseConfig::default()
+        };
+        let error = match open_store(&cfg).await {
+            Ok(_) => panic!("migration must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("migrate"),
+            "unexpected error: {error:#}"
+        );
+    }
+}

@@ -1,0 +1,846 @@
+//! EVE event to ClickHouse row mapping.
+//!
+//! One [`sentinel_eve::Event`] becomes one row for the table that matches its
+//! kind. The replay pipeline in [`crate::replay`] owns reading, batching and
+//! writing; this module only translates.
+//!
+//! Conventions that are easy to get wrong:
+//!
+//! - `DateTime64(6, 'UTC')` columns use the crate's microsecond serde module,
+//!   because `chrono`'s own `Serialize` implementation is not what RowBinary
+//!   expects.
+//! - `IPv6` columns are written as 16 big-endian bytes. IPv4 addresses are
+//!   stored in their IPv4-mapped form (`::ffff:a.b.c.d`), which is what
+//!   ClickHouse's `IPv6` type does for `toIPv6` too.
+//! - Columns the P1 pipeline cannot fill yet (asset, GeoIP, rule source,
+//!   `pcap_ref`) are written as empty values rather than omitted, so the row
+//!   shape stays stable when enrichment arrives.
+//! - `anomaly`, `stats` and unknown events map to `None`; P1 counts them but
+//!   does not store them (PLAN.md §12.3 scope).
+
+use std::net::IpAddr;
+
+use chrono::{DateTime, Duration, Utc};
+use sentinel_eve::{AlertEvent, DnsEvent, Event, EventType, FlowEvent, Http, HttpEvent, TlsEvent};
+use serde::Serialize;
+
+/// One mapped row, tagged with its destination table.
+#[derive(Debug, Clone)]
+pub enum TableRow {
+    /// Row for `alerts`.
+    Alert(Box<AlertRow>),
+    /// Row for `flows`.
+    Flow(Box<FlowRow>),
+    /// Row for `dns`.
+    Dns(Box<DnsRow>),
+    /// Row for `http`.
+    Http(Box<HttpRow>),
+    /// Row for `tls`.
+    Tls(Box<TlsRow>),
+}
+
+impl TableRow {
+    /// Destination table name.
+    #[must_use]
+    pub fn table(&self) -> &'static str {
+        match self {
+            TableRow::Alert(_) => "alerts",
+            TableRow::Flow(_) => "flows",
+            TableRow::Dns(_) => "dns",
+            TableRow::Http(_) => "http",
+            TableRow::Tls(_) => "tls",
+        }
+    }
+}
+
+/// Map one parsed event to a row, or `None` when P1 does not store it.
+///
+/// `shift` moves the event timeline onto the replay start; see
+/// [`crate::replay`] for why the replay does that. The original timestamp is
+/// still what [`alert_id`] hashes, so replaying the same capture twice gives
+/// the same alert ids.
+#[must_use]
+pub fn map_event(
+    event: &Event,
+    sensor_id: &str,
+    event_type: EventType,
+    shift: Duration,
+) -> Option<TableRow> {
+    match event {
+        Event::Alert(alert) => Some(TableRow::Alert(Box::new(alert_row(
+            alert, sensor_id, event_type, shift,
+        )))),
+        Event::Flow(flow) => Some(TableRow::Flow(Box::new(flow_row(flow, sensor_id, shift)))),
+        Event::Dns(dns) => Some(TableRow::Dns(Box::new(dns_row(dns, sensor_id, shift)))),
+        Event::Http(http) => Some(TableRow::Http(Box::new(http_row(http, sensor_id, shift)))),
+        Event::Tls(tls) => Some(TableRow::Tls(Box::new(tls_row(tls, sensor_id, shift)))),
+        Event::Anomaly(_) | Event::Stats(_) | Event::Unknown(_) => None,
+    }
+}
+
+/// A row of `alerts`.
+#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+pub struct AlertRow {
+    /// Event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub ts: DateTime<Utc>,
+    /// Sensor identifier from the configuration or `--sensor-id`.
+    pub sensor_id: String,
+    /// Stable alert hash, see [`alert_id`].
+    pub alert_id: u64,
+    /// Suricata flow identifier.
+    pub flow_id: u64,
+    /// Community ID flow hash.
+    pub community_id: String,
+    /// Source address as 16 big-endian bytes.
+    pub src_ip: [u8; 16],
+    /// Source port.
+    pub src_port: u16,
+    /// Destination address as 16 big-endian bytes.
+    pub dest_ip: [u8; 16],
+    /// Destination port.
+    pub dest_port: u16,
+    /// Transport protocol.
+    pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
+    /// Suricata signature id.
+    pub signature_id: u32,
+    /// Suricata signature text.
+    pub signature: String,
+    /// Suricata category (classtype).
+    pub category: String,
+    /// Rule severity, 1 = high.
+    pub severity: u8,
+    /// Suricata action (`allowed`, `blocked`, ...).
+    pub action: String,
+    /// Sentinel event type (`scan_probe`, ...).
+    pub event_type: String,
+    /// First `attack_target` metadata value.
+    pub attack_target: String,
+    /// `tag` metadata values.
+    pub tags: Vec<String>,
+    /// `cve` metadata values.
+    pub cve: Vec<String>,
+    /// First `confidence` metadata value.
+    pub confidence: String,
+    /// First `signature_severity` metadata value.
+    pub signature_severity: String,
+    /// First MITRE tactic id.
+    pub mitre_tactic_id: String,
+    /// First MITRE tactic name.
+    pub mitre_tactic_name: String,
+    /// First MITRE technique id.
+    pub mitre_technique_id: String,
+    /// First MITRE technique name.
+    pub mitre_technique_name: String,
+    /// Rule source; not resolved in P1.
+    pub rule_source: String,
+    /// Rule direction; not resolved in P1.
+    pub rule_direction: String,
+    /// Source asset; not resolved in P1.
+    pub src_asset: String,
+    /// Destination asset; not resolved in P1.
+    pub dst_asset: String,
+    /// Asset group; not resolved in P1.
+    pub asset_group: String,
+    /// Source country; not resolved in P1.
+    pub src_country: String,
+    /// Source ASN; not resolved in P1.
+    pub src_asn: u32,
+    /// Source organisation; not resolved in P1.
+    pub src_org: String,
+    /// Destination country; not resolved in P1.
+    pub dst_country: String,
+    /// Destination ASN; not resolved in P1.
+    pub dst_asn: u32,
+    /// Destination organisation; not resolved in P1.
+    pub dst_org: String,
+    /// PCAP reference; P1 does not extract PCAP.
+    pub pcap_ref: String,
+    /// The original EVE JSON line.
+    pub raw: String,
+}
+
+/// A row of `flows`.
+#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+pub struct FlowRow {
+    /// Event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub ts: DateTime<Utc>,
+    /// Sensor identifier.
+    pub sensor_id: String,
+    /// Suricata flow identifier.
+    pub flow_id: u64,
+    /// Community ID flow hash.
+    pub community_id: String,
+    /// Source address as 16 big-endian bytes.
+    pub src_ip: [u8; 16],
+    /// Source port.
+    pub src_port: u16,
+    /// Destination address as 16 big-endian bytes.
+    pub dest_ip: [u8; 16],
+    /// Destination port.
+    pub dest_port: u16,
+    /// Transport protocol.
+    pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
+    /// Flow state (`new`, `closed`, ...).
+    pub flow_state: String,
+    /// Bytes sent by the source.
+    pub bytes_toserver: u64,
+    /// Bytes sent by the destination.
+    pub bytes_toclient: u64,
+    /// Packets sent by the source.
+    pub packets_toserver: u64,
+    /// Packets sent by the destination.
+    pub packets_toclient: u64,
+    /// Flow start; falls back to the event time when EVE omits it.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub flow_start: DateTime<Utc>,
+    /// Flow end; falls back to the event time when EVE omits it.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub flow_end: DateTime<Utc>,
+    /// PCAP reference; P1 does not extract PCAP.
+    pub pcap_ref: String,
+    /// The original EVE JSON line.
+    pub raw: String,
+}
+
+/// A row of `dns`.
+#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+pub struct DnsRow {
+    /// Event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub ts: DateTime<Utc>,
+    /// Sensor identifier.
+    pub sensor_id: String,
+    /// Suricata flow identifier.
+    pub flow_id: u64,
+    /// Community ID flow hash.
+    pub community_id: String,
+    /// Source address as 16 big-endian bytes.
+    pub src_ip: [u8; 16],
+    /// Source port.
+    pub src_port: u16,
+    /// Destination address as 16 big-endian bytes.
+    pub dest_ip: [u8; 16],
+    /// Destination port.
+    pub dest_port: u16,
+    /// Transport protocol.
+    pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
+    /// DNS transaction id.
+    pub tx_id: u16,
+    /// First queried name.
+    pub query: String,
+    /// Record type of the first question (`A`, `AAAA`, ...).
+    pub query_type: String,
+    /// Response code (`NOERROR`, ...).
+    pub rcode: String,
+    /// Answer data (rdata when EVE carries it, otherwise the answer name).
+    pub answers: Vec<String>,
+    /// Authoritative-answer flag; EVE's model does not expose it, so 0.
+    pub authoritative: u8,
+    /// Round trip time; not computed in P1.
+    pub rtt_ms: u32,
+    /// PCAP reference; P1 does not extract PCAP.
+    pub pcap_ref: String,
+    /// The original EVE JSON line.
+    pub raw: String,
+}
+
+/// A row of `http`.
+#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+pub struct HttpRow {
+    /// Event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub ts: DateTime<Utc>,
+    /// Sensor identifier.
+    pub sensor_id: String,
+    /// Suricata flow identifier.
+    pub flow_id: u64,
+    /// Community ID flow hash.
+    pub community_id: String,
+    /// Source address as 16 big-endian bytes.
+    pub src_ip: [u8; 16],
+    /// Source port.
+    pub src_port: u16,
+    /// Destination address as 16 big-endian bytes.
+    pub dest_ip: [u8; 16],
+    /// Destination port.
+    pub dest_port: u16,
+    /// Transport protocol.
+    pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
+    /// `Host` header value.
+    pub hostname: String,
+    /// Request URL as seen by Suricata.
+    pub url: String,
+    /// Request path, without the query string.
+    pub uri: String,
+    /// Request method.
+    pub method: String,
+    /// `User-Agent` header.
+    pub user_agent: String,
+    /// Response status code, 0 when the record has none.
+    pub status: u16,
+    /// `Referer` header; EVE's model does not expose it, so empty.
+    pub referrer: String,
+    /// HTTP version.
+    pub http_version: String,
+    /// Request body length; see [`http_row`] for how `length` is assigned.
+    pub request_body_len: u64,
+    /// Response body length; see [`http_row`] for how `length` is assigned.
+    pub response_body_len: u64,
+    /// PCAP reference; P1 does not extract PCAP.
+    pub pcap_ref: String,
+    /// The original EVE JSON line.
+    pub raw: String,
+}
+
+/// A row of `tls`.
+#[derive(Debug, Clone, clickhouse::Row, Serialize)]
+pub struct TlsRow {
+    /// Event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub ts: DateTime<Utc>,
+    /// Sensor identifier.
+    pub sensor_id: String,
+    /// Suricata flow identifier.
+    pub flow_id: u64,
+    /// Community ID flow hash.
+    pub community_id: String,
+    /// Source address as 16 big-endian bytes.
+    pub src_ip: [u8; 16],
+    /// Source port.
+    pub src_port: u16,
+    /// Destination address as 16 big-endian bytes.
+    pub dest_ip: [u8; 16],
+    /// Destination port.
+    pub dest_port: u16,
+    /// Transport protocol.
+    pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
+    /// Server Name Indication.
+    pub sni: String,
+    /// Negotiated TLS version.
+    pub tls_version: String,
+    /// Client JA3 hash.
+    pub ja3: String,
+    /// Server JA3S hash.
+    pub ja3s: String,
+    /// JA4 fingerprint.
+    pub ja4: String,
+    /// Certificate fingerprint (SHA-256 when present, otherwise SHA-1).
+    pub fingerprint: String,
+    /// Certificate subject.
+    pub subject: String,
+    /// Certificate issuer.
+    pub issuer: String,
+    /// Certificate not-before; falls back to the event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub not_before: DateTime<Utc>,
+    /// Certificate not-after; falls back to the event time.
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    pub not_after: DateTime<Utc>,
+    /// Subject alternative names; EVE's model does not expose them, so empty.
+    pub subject_alt_names: Vec<String>,
+    /// PCAP reference; P1 does not extract PCAP.
+    pub pcap_ref: String,
+    /// The original EVE JSON line.
+    pub raw: String,
+}
+
+/// Stable alert identifier: the first 8 bytes of
+/// `sha256(sensor_id | flow_id | signature_id | timestamp)` as a big-endian
+/// `u64` (PLAN.md:317).
+///
+/// The parts are joined with a NUL byte and the timestamp is rendered with
+/// fixed microsecond precision, so the hash does not depend on how an EVE line
+/// spelled its offset.
+#[must_use]
+pub fn alert_id(sensor_id: &str, flow_id: u64, signature_id: u32, timestamp: DateTime<Utc>) -> u64 {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(sensor_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(flow_id.to_be_bytes());
+    hasher.update(signature_id.to_be_bytes());
+    hasher.update(
+        timestamp
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+            .as_bytes(),
+    );
+    let digest = hasher.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(first)
+}
+
+/// Encode an address for an `IPv6` column: IPv6 verbatim, IPv4 in its
+/// IPv4-mapped form, `None` as the all-zero address.
+#[must_use]
+pub fn ip_bytes(ip: Option<IpAddr>) -> [u8; 16] {
+    match ip {
+        Some(IpAddr::V6(address)) => address.octets(),
+        Some(IpAddr::V4(address)) => {
+            let mut bytes = [0u8; 16];
+            bytes[10] = 0xff;
+            bytes[11] = 0xff;
+            bytes[12..].copy_from_slice(&address.octets());
+            bytes
+        }
+        None => [0u8; 16],
+    }
+}
+
+/// Build the `alerts` row for one alert event.
+fn alert_row(
+    event: &AlertEvent,
+    sensor_id: &str,
+    event_type: EventType,
+    shift: Duration,
+) -> AlertRow {
+    let common = &event.common;
+    let alert = &event.alert;
+    let metadata = &alert.metadata;
+
+    AlertRow {
+        ts: common.timestamp + shift,
+        sensor_id: sensor_id.to_owned(),
+        alert_id: alert_id(
+            sensor_id,
+            common.flow_id.unwrap_or(0),
+            alert.signature_id.unwrap_or(0),
+            common.timestamp,
+        ),
+        flow_id: common.flow_id.unwrap_or(0),
+        community_id: opt(&common.community_id),
+        src_ip: ip_bytes(common.src_ip),
+        src_port: common.src_port.unwrap_or(0),
+        dest_ip: ip_bytes(common.dest_ip),
+        dest_port: common.dest_port.unwrap_or(0),
+        proto: opt(&common.proto),
+        app_proto: opt(&common.app_proto),
+        signature_id: alert.signature_id.unwrap_or(0),
+        signature: opt(&alert.signature),
+        category: opt(&alert.category),
+        severity: alert.severity.unwrap_or(0),
+        action: opt(&alert.action),
+        event_type: event_type.as_str().to_owned(),
+        attack_target: first(&metadata.attack_target),
+        tags: metadata.tag.clone(),
+        cve: metadata.cve.clone(),
+        confidence: first(&metadata.confidence),
+        signature_severity: first(&metadata.signature_severity),
+        mitre_tactic_id: first(&metadata.mitre_tactic_id),
+        mitre_tactic_name: first(&metadata.mitre_tactic_name),
+        mitre_technique_id: first(&metadata.mitre_technique_id),
+        mitre_technique_name: first(&metadata.mitre_technique_name),
+        rule_source: String::new(),
+        rule_direction: String::new(),
+        src_asset: String::new(),
+        dst_asset: String::new(),
+        asset_group: String::new(),
+        src_country: String::new(),
+        src_asn: 0,
+        src_org: String::new(),
+        dst_country: String::new(),
+        dst_asn: 0,
+        dst_org: String::new(),
+        pcap_ref: String::new(),
+        raw: event.common.raw().to_owned(),
+    }
+}
+
+fn flow_row(event: &FlowEvent, sensor_id: &str, shift: Duration) -> FlowRow {
+    let common = &event.common;
+    let flow = &event.flow;
+
+    FlowRow {
+        ts: common.timestamp + shift,
+        sensor_id: sensor_id.to_owned(),
+        flow_id: common.flow_id.unwrap_or(0),
+        community_id: opt(&common.community_id),
+        src_ip: ip_bytes(common.src_ip),
+        src_port: common.src_port.unwrap_or(0),
+        dest_ip: ip_bytes(common.dest_ip),
+        dest_port: common.dest_port.unwrap_or(0),
+        proto: opt(&common.proto),
+        app_proto: opt(&common.app_proto),
+        flow_state: opt(&flow.state),
+        bytes_toserver: flow.bytes_toserver.unwrap_or(0),
+        bytes_toclient: flow.bytes_toclient.unwrap_or(0),
+        packets_toserver: flow.pkts_toserver.unwrap_or(0),
+        packets_toclient: flow.pkts_toclient.unwrap_or(0),
+        flow_start: flow.start.unwrap_or(common.timestamp) + shift,
+        flow_end: flow.end.unwrap_or(common.timestamp) + shift,
+        pcap_ref: String::new(),
+        raw: common.raw().to_owned(),
+    }
+}
+
+fn dns_row(event: &DnsEvent, sensor_id: &str, shift: Duration) -> DnsRow {
+    let common = &event.common;
+    let dns = &event.dns;
+    let question = dns.queries.first();
+
+    DnsRow {
+        ts: common.timestamp + shift,
+        sensor_id: sensor_id.to_owned(),
+        flow_id: common.flow_id.unwrap_or(0),
+        community_id: opt(&common.community_id),
+        src_ip: ip_bytes(common.src_ip),
+        src_port: common.src_port.unwrap_or(0),
+        dest_ip: ip_bytes(common.dest_ip),
+        dest_port: common.dest_port.unwrap_or(0),
+        proto: opt(&common.proto),
+        app_proto: opt(&common.app_proto),
+        tx_id: dns.id.unwrap_or(0),
+        query: question.and_then(|q| q.rrname.clone()).unwrap_or_default(),
+        // EVE's `dns.type` is `query`/`answer`, not the record type; the
+        // record type lives on the question.
+        query_type: question
+            .and_then(|q| q.rrtype.clone())
+            .or_else(|| dns.query_type.clone())
+            .unwrap_or_default(),
+        rcode: opt(&dns.rcode),
+        answers: dns_answers(event),
+        authoritative: u8::from(dns.authoritative.unwrap_or(false)),
+        rtt_ms: 0,
+        pcap_ref: String::new(),
+        raw: common.raw().to_owned(),
+    }
+}
+
+/// Answer strings for a DNS row.
+///
+/// [`sentinel_eve::DnsAnswer`] keeps the name, type and TTL but not the record
+/// data, so the original JSON line is consulted for `answers[].rdata` and only
+/// falls back to the answered name.
+fn dns_answers(event: &DnsEvent) -> Vec<String> {
+    let mut answers = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.common.raw())
+        && let Some(items) = value
+            .get("dns")
+            .and_then(|dns| dns.get("answers"))
+            .and_then(|answers| answers.as_array())
+    {
+        for item in items {
+            if let Some(rdata) = item.get("rdata").and_then(|value| value.as_str()) {
+                answers.push(rdata.to_owned());
+            } else if let Some(rrname) = item.get("rrname").and_then(|value| value.as_str()) {
+                answers.push(rrname.to_owned());
+            }
+        }
+    }
+    if answers.is_empty() {
+        answers.extend(event.dns.answers.iter().filter_map(|a| a.rrname.clone()));
+    }
+    answers
+}
+
+fn http_row(event: &HttpEvent, sensor_id: &str, shift: Duration) -> HttpRow {
+    let common = &event.common;
+    let http = &event.http;
+
+    HttpRow {
+        ts: common.timestamp + shift,
+        sensor_id: sensor_id.to_owned(),
+        flow_id: common.flow_id.unwrap_or(0),
+        community_id: opt(&common.community_id),
+        src_ip: ip_bytes(common.src_ip),
+        src_port: common.src_port.unwrap_or(0),
+        dest_ip: ip_bytes(common.dest_ip),
+        dest_port: common.dest_port.unwrap_or(0),
+        proto: opt(&common.proto),
+        app_proto: opt(&common.app_proto),
+        hostname: opt(&http.hostname),
+        url: opt(&http.url),
+        uri: uri_of(&http.url),
+        method: opt(&http.http_method),
+        user_agent: opt(&http.user_agent),
+        status: http.status.unwrap_or(0),
+        referrer: opt(&http.referrer),
+        http_version: opt(&http.protocol),
+        // EVE carries one `length` per transaction; it is the response body
+        // length once a status code is present, otherwise the request body.
+        request_body_len: body_len(http, false),
+        response_body_len: body_len(http, true),
+        pcap_ref: String::new(),
+        raw: common.raw().to_owned(),
+    }
+}
+
+fn tls_row(event: &TlsEvent, sensor_id: &str, shift: Duration) -> TlsRow {
+    let common = &event.common;
+    let tls = &event.tls;
+
+    TlsRow {
+        ts: common.timestamp + shift,
+        sensor_id: sensor_id.to_owned(),
+        flow_id: common.flow_id.unwrap_or(0),
+        community_id: opt(&common.community_id),
+        src_ip: ip_bytes(common.src_ip),
+        src_port: common.src_port.unwrap_or(0),
+        dest_ip: ip_bytes(common.dest_ip),
+        dest_port: common.dest_port.unwrap_or(0),
+        proto: opt(&common.proto),
+        app_proto: opt(&common.app_proto),
+        sni: opt(&tls.sni),
+        tls_version: opt(&tls.version),
+        ja3: tls
+            .ja3
+            .as_ref()
+            .and_then(|ja3| ja3.hash.clone())
+            .unwrap_or_default(),
+        ja3s: tls
+            .ja3s
+            .as_ref()
+            .and_then(|ja3s| ja3s.hash.clone())
+            .unwrap_or_default(),
+        ja4: tls
+            .ja4
+            .as_ref()
+            .and_then(|ja4| ja4.hash.clone())
+            .unwrap_or_default(),
+        fingerprint: tls
+            .fingerprint
+            .as_ref()
+            .and_then(|fp| fp.preferred())
+            .unwrap_or_default()
+            .to_owned(),
+        subject: opt(&tls.subject),
+        issuer: opt(&tls.issuerdn),
+        // Certificate validity is metadata of the certificate, not of the
+        // capture, so only a missing value falls back to the (shifted) event
+        // time.
+        not_before: tls.notbefore.unwrap_or(common.timestamp + shift),
+        not_after: tls.notafter.unwrap_or(common.timestamp + shift),
+        subject_alt_names: Vec::new(),
+        pcap_ref: String::new(),
+        raw: common.raw().to_owned(),
+    }
+}
+
+/// Request path for the `uri` column: the URL without its query string.
+fn uri_of(url: &Option<String>) -> String {
+    url.as_deref()
+        .map(|url| url.split('?').next().unwrap_or(url).to_owned())
+        .unwrap_or_default()
+}
+
+fn body_len(http: &Http, response: bool) -> u64 {
+    let is_response = http.status.is_some();
+    if is_response == response {
+        http.length.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn opt(value: &Option<String>) -> String {
+    value.clone().unwrap_or_default()
+}
+
+fn first(values: &[String]) -> String {
+    values.first().cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use sentinel_eve::EventTypeMap;
+
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/eve/");
+        std::fs::read_to_string(format!("{path}{name}")).expect("fixture is readable")
+    }
+
+    fn first_event(name: &str) -> Event {
+        let text = fixture(name);
+        let line = text.lines().find(|line| !line.trim().is_empty()).unwrap();
+        Event::parse_line(line).expect("fixture line parses")
+    }
+
+    #[test]
+    fn alert_id_is_stable_and_sensor_specific() {
+        let ts = DateTime::parse_from_rfc3339("2026-01-12T08:15:30.123456Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let first = alert_id("sensor-local", 42, 2010935, ts);
+        assert_eq!(first, alert_id("sensor-local", 42, 2010935, ts));
+        assert_ne!(first, alert_id("sensor-other", 42, 2010935, ts));
+        assert_ne!(first, alert_id("sensor-local", 43, 2010935, ts));
+        assert_ne!(first, alert_id("sensor-local", 42, 2010936, ts));
+    }
+
+    #[test]
+    fn ipv4_is_stored_ipv4_mapped() {
+        let bytes = ip_bytes(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+        assert_eq!(&bytes[..12], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+        assert_eq!(&bytes[12..], &[192, 0, 2, 10]);
+        assert_eq!(ip_bytes(None), [0u8; 16]);
+    }
+
+    #[test]
+    fn ipv6_is_stored_verbatim() {
+        let address: Ipv6Addr = "2001:db8::10".parse().unwrap();
+        assert_eq!(ip_bytes(Some(IpAddr::V6(address))), address.octets());
+    }
+
+    #[test]
+    fn alert_fixture_maps_all_columns() {
+        let event = first_event("alert.jsonl");
+        let map = EventTypeMap::builtin();
+        let event_type = sentinel_eve::classify(&event, &map);
+        assert_eq!(event_type, EventType::NetworkAttack);
+
+        let Some(TableRow::Alert(row)) =
+            map_event(&event, "sensor-test", event_type, Duration::zero())
+        else {
+            panic!("alert event must map to an alert row");
+        };
+        assert_eq!(row.sensor_id, "sensor-test");
+        assert_eq!(row.signature_id, 2010935);
+        assert_eq!(row.event_type, "network_attack");
+        assert_eq!(row.severity, 1);
+        assert_eq!(row.attack_target, "Web_Server");
+        assert_eq!(row.signature_severity, "Major");
+        assert_eq!(row.mitre_tactic_id, "TA0001");
+        assert_eq!(row.tags, vec!["Web_Application_Attack", "scan"]);
+        assert_eq!(row.cve, vec!["CVE_2021_44228"]);
+        assert_eq!(row.raw, event.raw());
+        assert!(row.pcap_ref.is_empty());
+    }
+
+    #[test]
+    fn flow_fixture_maps_counters_and_times() {
+        let text = fixture("flow.jsonl");
+        let line = text.lines().find(|l| l.starts_with('{')).unwrap();
+        let event = Event::parse_line(line).unwrap();
+        let Some(TableRow::Flow(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("flow event must map to a flow row");
+        };
+        assert_eq!(row.bytes_toserver, 2400);
+        assert_eq!(row.bytes_toclient, 9800);
+        assert_eq!(row.packets_toserver, 12);
+        assert_eq!(row.flow_state, "closed");
+        assert!(row.flow_start < row.flow_end);
+    }
+
+    #[test]
+    fn dns_answers_come_from_rdata() {
+        let text = fixture("dns.jsonl");
+        let answer_line = text
+            .lines()
+            .find(|line| line.contains("\"answers\""))
+            .expect("fixture has an answer record");
+        let event = Event::parse_line(answer_line).unwrap();
+        let Some(TableRow::Dns(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("dns event must map to a dns row");
+        };
+        assert_eq!(row.query, "mail.example.test");
+        assert_eq!(row.query_type, "A");
+        assert_eq!(row.answers, vec!["198.51.100.25".to_owned()]);
+        assert_eq!(row.tx_id, 4660);
+        assert_eq!(row.authoritative, 1);
+    }
+
+    #[test]
+    fn http_uri_drops_the_query_string() {
+        let event = first_event("http.jsonl");
+        let Some(TableRow::Http(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("http event must map to an http row");
+        };
+        assert_eq!(row.url, "/login.php?id=1");
+        assert_eq!(row.uri, "/login.php");
+        assert_eq!(row.hostname, "intranet.example.test");
+        assert_eq!(row.referrer, "http://intranet.example.test/index.html");
+        assert_eq!(row.status, 200);
+        assert_eq!(row.response_body_len, 512);
+        assert_eq!(row.request_body_len, 0);
+    }
+
+    #[test]
+    fn tls_fingerprint_string_form_is_kept() {
+        let event = first_event("tls.jsonl");
+        let Some(TableRow::Tls(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("tls event must map to a tls row");
+        };
+        assert_eq!(
+            row.fingerprint,
+            "3f:78:68:50:e3:87:55:0f:da:b8:36:ed:7e:6d:c8:81:de:23:00:1b"
+        );
+        assert_eq!(row.ja3, "e7d705a3286e19ea42f587b344ee6865");
+        assert_eq!(row.sni, "www.example.test");
+    }
+
+    #[test]
+    fn tls_fingerprint_object_prefers_sha256() {
+        let text = fixture("tls.jsonl");
+        let line = text
+            .lines()
+            .find(|line| line.contains("\"fingerprint\":{"))
+            .expect("fixture keeps one object-shaped fingerprint");
+        let event = Event::parse_line(line).unwrap();
+        let Some(TableRow::Tls(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("tls event must map to a tls row");
+        };
+        assert_eq!(
+            row.fingerprint,
+            "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
+        );
+    }
+
+    #[test]
+    fn unhandled_kinds_map_to_none() {
+        for name in ["anomaly.jsonl", "stats.jsonl", "unknown.jsonl"] {
+            let event = first_event(name);
+            assert!(
+                map_event(&event, "s", EventType::Other, Duration::zero()).is_none(),
+                "{name} must not be stored in P1"
+            );
+        }
+    }
+
+    #[test]
+    fn table_names_match_the_schema() {
+        let event = first_event("alert.jsonl");
+        let row = map_event(&event, "s", EventType::Other, Duration::zero()).unwrap();
+        assert_eq!(row.table(), "alerts");
+    }
+
+    #[test]
+    fn shift_moves_the_event_time_but_not_the_alert_id() {
+        let event = first_event("alert.jsonl");
+        let shift = Duration::days(365);
+
+        let Some(TableRow::Alert(original)) =
+            map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("alert event must map to an alert row");
+        };
+        let Some(TableRow::Alert(shifted)) = map_event(&event, "s", EventType::Other, shift) else {
+            panic!("alert event must map to an alert row");
+        };
+
+        assert_eq!(shifted.ts, original.ts + shift);
+        assert_eq!(shifted.alert_id, original.alert_id);
+        assert_eq!(shifted.raw, original.raw);
+    }
+}

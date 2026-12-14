@@ -1,0 +1,33 @@
+%YAML 1.1
+---
+# Minimal Suricata configuration for `sentinel pcap replay --mode suricata`.
+#
+# This file is embedded in the binary and written to the replay's temporary
+# directory. Only what a one-shot pcap replay needs is set: variables, one EVE
+# output to a regular file, and a rule path. `{{rule_path}}` is replaced with
+# the temporary directory at run time; the rules themselves are passed with
+# `-S`, so no system rule set is read.
+vars:
+  address-groups:
+    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"
+    EXTERNAL_NET: "!$HOME_NET"
+default-rule-path: {{rule_path}}
+rule-files:
+  - local.rules
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      community-id: yes
+      types:
+        - alert
+        - flow
+        - http
+        - dns
+        - tls
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes

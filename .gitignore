@@ -1,0 +1,18 @@
+# Rust build output
+/target/
+**/target/
+
+# Node / WebUI build output
+node_modules/
+web/build/
+web/.svelte-kit/
+web/dist/
+
+# Local environment and secrets
+.env
+.env.*
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/

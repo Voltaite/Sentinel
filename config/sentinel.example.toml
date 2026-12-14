@@ -1,0 +1,66 @@
+# Sentinel example configuration.
+#
+# Every key is optional: missing keys fall back to the built-in defaults, which
+# this file spells out in full. `sentinel config check` validates a file and
+# reports unknown keys with their line and column.
+#
+# Paths follow PLAN.md §11.1 and §7.3:
+#   data  -> /var/lib/sentinel          (SQLite, spool, GeoIP)
+#   log   -> /var/log/sentinel
+#   run   -> /run/sentinel              (EVE socket, pid file)
+#   pcap  -> /var/lib/sentinel/pcap     (ring/, flows/, tmp/)
+
+[server]
+# WebUI/API listen address.
+bind = "127.0.0.1:8080"
+# Optional built WebUI directory. Omit to use the assets embedded in the
+# binary (the fallback used when the directory does not exist).
+# web_root = "/usr/share/sentinel/web"
+
+[sensor]
+# Written to every ClickHouse row as sensor_id.
+id = "sensor-local"
+# Capture interface.
+interface = "lo"
+# CIDRs treated as the home network (RFC 1918 by default).
+home_net = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[storage.sqlite]
+path = "/var/lib/sentinel/sentinel.db"
+
+[storage.clickhouse]
+url = "http://127.0.0.1:8123"
+database = "sentinel"
+user = "default"
+password = ""
+# Flush the write queue every second or every 10k rows, whichever comes first.
+flush_interval_ms = 1000
+flush_max_rows = 10000
+
+[paths]
+data_dir = "/var/lib/sentinel"
+log_dir = "/var/log/sentinel"
+run_dir = "/run/sentinel"
+pcap_dir = "/var/lib/sentinel/pcap"
+
+[suricata]
+binary = "/usr/bin/suricata"
+# UNIX stream socket for EVE JSON.
+eve_socket = "/run/sentinel/eve.sock"
+# Optional rule reload command, e.g. "suricatasc -c reload-rules".
+# reload_command = "suricatasc -c reload-rules"
+
+[doctor]
+# 10 GiB.
+min_free_bytes = 10737418240
+required_kernel_major = 5
+
+# Individual checks; set a key to false to skip it on this host.
+[doctor.checks]
+kernel_version = true
+interfaces = true
+suricata = true
+clickhouse = true
+disk_space = true
+permissions = true
+paths = true

@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-12T08:26:00.000000+0000","event_type":"stats","stats":{"capture":{"kernel_packets":152340,"kernel_drops":0,"errors":0},"decoder":{"pkts":152340,"bytes":98765432,"invalid":0,"ipv4":150000,"ipv6":2340,"tcp":140000,"udp":12000},"flow":{"active":128,"memuse":2048,"spare":8192,"emerg_mode_entered":0},"uptime":86400}}
+{"timestamp":"2026-01-12T08:27:00.000000+0000","event_type":"stats","stats":{"capture":{"kernel_packets":152900,"kernel_drops":3,"errors":0},"flow":{"active":120,"memuse":2048,"spare":8192},"uptime":86460}}
