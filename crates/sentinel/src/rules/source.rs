@@ -32,6 +32,10 @@ pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 pub const MAX_RULE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest total payload accepted from one source.
 pub const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest decompressed rule payload accepted from one archive.
+pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest number of members accepted from one archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 /// Base SID for generated Feodo Tracker rules; the feed itself carries no SIDs.
 pub const FEODO_SID_BASE: u32 = 907_000_000;
 
@@ -136,25 +140,40 @@ impl Fetcher for HttpFetcher {
             if let Some(last_modified) = &conditional.last_modified {
                 request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
             }
-            let response = request.send().await.map_err(|err| SourceError::Http {
+            if let Some(key) = &source.auth_key {
+                let value = reqwest::header::HeaderValue::from_str(key).map_err(|err| {
+                    SourceError::Http {
+                        name: source.name.clone(),
+                        message: format!("invalid auth_key header value: {err}"),
+                    }
+                })?;
+                request = request.header("Auth-Key", value);
+            }
+            let mut response = request.send().await.map_err(|err| SourceError::Http {
                 name: source.name.clone(),
-                message: err.to_string(),
+                // reqwest embeds the URL (including a query key) in its
+                // Display output.
+                message: err.without_url().to_string(),
             })?;
             let status = response.status().as_u16();
             let etag = header(&response, reqwest::header::ETAG);
             let last_modified = header(&response, reqwest::header::LAST_MODIFIED);
-            let body = if status == 304 {
-                Vec::new()
-            } else {
-                response
-                    .bytes()
-                    .await
-                    .map_err(|err| SourceError::Http {
-                        name: source.name.clone(),
-                        message: err.to_string(),
-                    })?
-                    .to_vec()
-            };
+            let mut body = Vec::new();
+            if status != 304 {
+                while let Some(chunk) = response.chunk().await.map_err(|err| SourceError::Http {
+                    name: source.name.clone(),
+                    message: err.without_url().to_string(),
+                })? {
+                    if body.len() as u64 + chunk.len() as u64 > MAX_SOURCE_BYTES {
+                        return Err(SourceError::TooLarge {
+                            name: source.name.clone(),
+                            bytes: body.len() as u64 + chunk.len() as u64,
+                            limit: MAX_SOURCE_BYTES,
+                        });
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
             Ok(FetchResponse {
                 status,
                 etag,
@@ -173,13 +192,9 @@ fn header(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Op
         .map(str::to_owned)
 }
 
-/// Persisted state of one source's last good download.
+/// One downloaded payload as recorded in [`SourceState`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceState {
-    /// Source name.
-    pub name: String,
-    /// URL that produced the payload.
-    pub url: String,
+pub struct PayloadState {
     /// SHA-256 of the raw payload.
     pub sha256: String,
     /// ETag from the response.
@@ -194,41 +209,104 @@ pub struct SourceState {
     pub raw_file: String,
 }
 
+/// Persisted state of one source.
+///
+/// `last_good` is the payload of the version Suricata is running and is what a
+/// failed download falls back to. `last_download` is the most recent payload
+/// that parsed, even when the candidate was later rejected; it is kept for
+/// diagnostics and diffing but is never used as a fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceState {
+    /// Source name.
+    pub name: String,
+    /// Public URL (query stripped, no auth key).
+    pub url: String,
+    /// Last accepted payload.
+    pub last_good: Option<PayloadState>,
+    /// Last payload that parsed.
+    pub last_download: Option<PayloadState>,
+}
+
 impl SourceState {
-    /// Conditional headers to send on the next request.
+    /// Conditional headers for the next request. They follow `last_good`, so a
+    /// rejected download cannot be resurrected by a later `304`.
     #[must_use]
     pub fn conditional(&self) -> ConditionalHeaders {
-        ConditionalHeaders {
-            etag: self.etag.clone(),
-            last_modified: self.last_modified.clone(),
-        }
+        self.last_good
+            .as_ref()
+            .map(|payload| ConditionalHeaders {
+                etag: payload.etag.clone(),
+                last_modified: payload.last_modified.clone(),
+            })
+            .unwrap_or_default()
     }
 }
 
 /// One source's payload after download or a 304 revalidation.
 #[derive(Debug, Clone)]
 pub struct SourceFetch {
-    /// State to persist after a successful parse.
+    /// State after the fetch (`last_download` updated for a 200).
     pub state: SourceState,
-    /// Payload bytes (from the network or the cached file).
+    /// The payload the caller is about to use.
+    pub payload: PayloadState,
+    /// Payload bytes.
     pub body: Vec<u8>,
     /// Whether the server answered 304.
     pub not_modified: bool,
 }
 
-/// Download `source` or reuse the cached payload on `304`.
+/// Download `source` or reuse its last good payload on `304`.
 ///
 /// # Errors
 ///
 /// [`SourceError`] when the HTTP call fails, the status is not 2xx/304, the
-/// payload exceeds [`MAX_SOURCE_BYTES`], or a `304` arrives without a usable
-/// cached file.
+/// payload exceeds [`MAX_SOURCE_BYTES`], a `304` arrives without a cached last
+/// good payload, or a plain `http://` URL is used without
+/// `rules.allow_insecure_http`.
 pub async fn obtain(
     fetcher: &dyn Fetcher,
     source: &RuleSourceConfig,
     sources_dir: &Path,
+    allow_insecure_http: bool,
+    read_only: bool,
 ) -> Result<SourceFetch, SourceError> {
-    let previous = load_state(sources_dir, &source.name)?;
+    if !allow_insecure_http && !source.url.starts_with("https://") {
+        return Err(SourceError::InsecureUrl {
+            name: source.name.clone(),
+        });
+    }
+    let public_url = public_url(&source.url);
+    if url_has_secret_query(&source.url) {
+        tracing::warn!(
+            target: "sentinel::rules",
+            "{}: URL query looks like it carries a key; using rules.sources[].auth_key instead. Persisted URL: {}",
+            source.name,
+            public_url
+        );
+    }
+
+    let mut previous = load_state(sources_dir, &source.name)?;
+    if let Some(state) = &previous
+        && state.url != public_url
+    {
+        tracing::warn!(
+            target: "sentinel::rules",
+            "{}: URL changed from {} to {}{}",
+            source.name,
+            state.url,
+            public_url,
+            if read_only {
+                "; ignoring the cached payload (read-only check)"
+            } else {
+                "; clearing the cached payload"
+            }
+        );
+        if !read_only {
+            clear_state(sources_dir, &source.name);
+        }
+        previous = None;
+    }
+
     let conditional = previous
         .as_ref()
         .map(SourceState::conditional)
@@ -239,7 +317,13 @@ pub async fn obtain(
         let state = previous.ok_or_else(|| SourceError::NotModifiedWithoutCache {
             name: source.name.clone(),
         })?;
-        let path = sources_dir.join(&state.raw_file);
+        let good = state
+            .last_good
+            .clone()
+            .ok_or_else(|| SourceError::NotModifiedWithoutCache {
+                name: source.name.clone(),
+            })?;
+        let path = sources_dir.join(&good.raw_file);
         let body = std::fs::read(&path).map_err(|source_error| SourceError::Io {
             path: path.display().to_string(),
             source: source_error,
@@ -251,15 +335,9 @@ pub async fn obtain(
                 limit: MAX_SOURCE_BYTES,
             });
         }
-        // A 304 may still carry a refreshed ETag.
-        let etag = response.etag.or(state.etag.clone());
-        let last_modified = response.last_modified.or(state.last_modified.clone());
         return Ok(SourceFetch {
-            state: SourceState {
-                etag,
-                last_modified,
-                ..state
-            },
+            state,
+            payload: good,
             body,
             not_modified: true,
         });
@@ -282,39 +360,59 @@ pub async fn obtain(
         });
     }
 
-    let sha256 = sha256_hex(&response.body);
-    let raw_file = raw_file_name(source);
-    let state = SourceState {
-        name: source.name.clone(),
-        url: source.url.clone(),
-        sha256,
+    let payload = PayloadState {
+        sha256: sha256_hex(&response.body),
         etag: response.etag,
         last_modified: response.last_modified,
         fetched_at: Utc::now(),
         rules: 0,
-        raw_file,
+        raw_file: download_file_name(source),
     };
+    let mut state = previous.unwrap_or_else(|| SourceState {
+        name: source.name.clone(),
+        url: public_url.clone(),
+        last_good: None,
+        last_download: None,
+    });
+    state.url = public_url;
+    state.last_download = Some(payload.clone());
     Ok(SourceFetch {
         state,
+        payload,
         body: response.body,
         not_modified: false,
     })
 }
 
-/// Persist a parsed payload: the raw body first, then its state.
-///
-/// Only called after parsing succeeded, so a malformed download never replaces
-/// the last good payload this source would fall back to.
+/// Persist a parsed download as `last_download`; `last_good` is untouched.
 ///
 /// # Errors
 ///
 /// [`SourceError`] when the payload or state file cannot be written.
-pub fn commit(sources_dir: &Path, fetch: &SourceFetch) -> Result<(), SourceError> {
-    write_atomic(&sources_dir.join(&fetch.state.raw_file), &fetch.body)?;
+pub fn commit_download(sources_dir: &Path, fetch: &SourceFetch) -> Result<(), SourceError> {
+    write_atomic(&sources_dir.join(&fetch.payload.raw_file), &fetch.body)?;
     save_state(sources_dir, &fetch.state)
 }
 
-/// Persist the state after a successful parse.
+/// Promote a payload to `last_good` after the candidate was accepted.
+///
+/// # Errors
+///
+/// [`SourceError`] when the payload or state file cannot be written.
+pub fn commit_good(
+    sources_dir: &Path,
+    source: &RuleSourceConfig,
+    fetch: &SourceFetch,
+) -> Result<(), SourceError> {
+    let mut payload = fetch.payload.clone();
+    payload.raw_file = good_file_name(source);
+    write_atomic(&sources_dir.join(&payload.raw_file), &fetch.body)?;
+    let mut state = fetch.state.clone();
+    state.last_good = Some(payload);
+    save_state(sources_dir, &state)
+}
+
+/// Persist the state file.
 ///
 /// # Errors
 ///
@@ -347,15 +445,41 @@ pub fn load_state(sources_dir: &Path, name: &str) -> Result<Option<SourceState>,
     Ok(Some(state))
 }
 
-/// The payload file name used for `source`.
+/// Remove a source's state file and both cached payloads.
+pub fn clear_state(sources_dir: &Path, name: &str) {
+    let _ = std::fs::remove_file(state_file_path(sources_dir, name));
+    let prefix = format!("{}.", slug(name));
+    if let Ok(entries) = std::fs::read_dir(sources_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prefix.as_str())
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// The `last_download` payload file name.
 #[must_use]
-pub fn raw_file_name(source: &RuleSourceConfig) -> String {
-    let extension = match source.format {
+pub fn download_file_name(source: &RuleSourceConfig) -> String {
+    format!("{}.download.{}", slug(&source.name), extension(source))
+}
+
+/// The `last_good` payload file name.
+#[must_use]
+pub fn good_file_name(source: &RuleSourceConfig) -> String {
+    format!("{}.good.{}", slug(&source.name), extension(source))
+}
+
+fn extension(source: &RuleSourceConfig) -> &'static str {
+    match source.format {
         RuleSourceFormat::Rules => "rules",
         RuleSourceFormat::TarGz => "tar.gz",
         RuleSourceFormat::FeodoCsv => "csv",
-    };
-    format!("{}.{}", slug(&source.name), extension)
+    }
 }
 
 fn state_file_path(sources_dir: &Path, name: &str) -> PathBuf {
@@ -374,6 +498,41 @@ pub fn slug(name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// URL safe for logs, `status.json`, manifests and ClickHouse.
+///
+/// The query string and any `user:password@` authority are removed, so a feed
+/// key passed as `?auth-key=...` never reaches persistent storage.
+#[must_use]
+pub fn public_url(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return without_query.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{}", &rest[authority_end..]),
+        None => without_query.to_owned(),
+    }
+}
+
+/// Whether the URL query names look like a credential.
+#[must_use]
+pub fn url_has_secret_query(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    const MARKERS: [&str; 6] = ["auth", "key", "token", "secret", "password", "sig"];
+    query.split('&').any(|pair| {
+        let name = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+        MARKERS.iter().any(|marker| name.contains(marker))
+    })
 }
 
 /// Parse a source payload into rules.
@@ -413,7 +572,15 @@ fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>,
 
     let mut rules = Vec::new();
     let mut total = 0u64;
+    let mut members = 0usize;
     for entry in entries {
+        members += 1;
+        if members > MAX_ARCHIVE_ENTRIES {
+            return Err(SourceError::Archive {
+                name: source.name.clone(),
+                message: format!("archive has more than {MAX_ARCHIVE_ENTRIES} members"),
+            });
+        }
         let mut entry = entry.map_err(|err| SourceError::Archive {
             name: source.name.clone(),
             message: err.to_string(),
@@ -463,11 +630,11 @@ fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>,
                 message: format!("{}: {err}", path.display()),
             })?;
         total += text.len() as u64;
-        if total > MAX_SOURCE_BYTES {
+        if total > MAX_EXTRACTED_BYTES {
             return Err(SourceError::TooLarge {
                 name: source.name.clone(),
                 bytes: total,
-                limit: MAX_SOURCE_BYTES,
+                limit: MAX_EXTRACTED_BYTES,
             });
         }
         let origin = format!("{}:{}", source.name, path.display());
@@ -539,7 +706,7 @@ fn parse_feodo_csv(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule
             });
         }
         let status = fields[3].trim();
-        let malware = fields[5].trim().replace('"', "'");
+        let malware = fields[5].trim().to_owned();
         entries.push((ip.to_owned(), status.to_owned(), malware));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -555,10 +722,13 @@ fn parse_feodo_csv(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule
     let mut rules = Vec::with_capacity(entries.len());
     for (index, (ip, status, malware)) in entries.iter().enumerate() {
         let sid = FEODO_SID_BASE + index as u32;
+        let message =
+            parse::escape_option_value(&format!("Feodo Tracker C2 {ip} ({status}) {malware}"));
+        let metadata = parse::escape_option_value(malware);
         let line = format!(
-            "alert ip any any -> {ip} any (msg:\"Feodo Tracker C2 {ip} ({status}) {malware}\"; \
+            "alert ip any any -> {ip} any (msg:\"{message}\"; \
              classtype:trojan-activity; sid:{sid}; rev:1; \
-             metadata: source abuse.ch/feodotracker, malware {malware};)"
+             metadata: source abuse.ch/feodotracker, malware {metadata};)"
         );
         let rule = parse::parse_rule_line(&line, &source.name, &format!("{}:{sid}", source.name))
             .map_err(|err| SourceError::Parse {
@@ -695,6 +865,12 @@ pub enum SourceError {
         /// Parser error.
         message: String,
     },
+    /// Plain `http://` source URL without opting in.
+    #[error("{name}: source URL is not https:// (set rules.allow_insecure_http for a test mirror)")]
+    InsecureUrl {
+        /// Source name.
+        name: String,
+    },
     /// State file could not be encoded/decoded.
     #[error("source state: {0}")]
     State(String),
@@ -719,6 +895,7 @@ mod tests {
         RuleSourceConfig {
             name: name.to_owned(),
             url: format!("https://example.test/{name}"),
+            auth_key: None,
             enabled: true,
             format,
         }
@@ -764,15 +941,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sentinel-source-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let state = SourceState {
-            name: "et/open".to_owned(),
-            url: "https://example.test/a".to_owned(),
+        let payload = PayloadState {
             sha256: sha256_hex(b"x"),
             etag: Some("\"abc\"".to_owned()),
             last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
             fetched_at: Utc::now(),
             rules: 5,
-            raw_file: "et-open.rules".to_owned(),
+            raw_file: "et-open.good.rules".to_owned(),
+        };
+        let state = SourceState {
+            name: "et/open".to_owned(),
+            url: "https://example.test/a".to_owned(),
+            last_good: Some(payload.clone()),
+            last_download: Some(payload),
         };
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir, "et/open").unwrap().unwrap();
@@ -869,6 +1050,167 @@ mod tests {
         let payload = encoder.finish().unwrap();
         let error = parse_payload(&source("big", RuleSourceFormat::TarGz), &payload).unwrap_err();
         assert!(matches!(error, SourceError::TooLarge { .. }), "{error}");
+    }
+
+    struct FakeFetcher {
+        response: std::sync::Mutex<Option<FetchResponse>>,
+        seen_conditional: std::sync::Mutex<Option<ConditionalHeaders>>,
+    }
+
+    impl FakeFetcher {
+        fn ok(body: &[u8], etag: &str) -> Self {
+            Self {
+                response: std::sync::Mutex::new(Some(FetchResponse {
+                    status: 200,
+                    etag: Some(etag.to_owned()),
+                    last_modified: None,
+                    body: body.to_vec(),
+                })),
+                seen_conditional: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn not_modified() -> Self {
+            Self {
+                response: std::sync::Mutex::new(Some(FetchResponse {
+                    status: 304,
+                    etag: None,
+                    last_modified: None,
+                    body: Vec::new(),
+                })),
+                seen_conditional: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl Fetcher for FakeFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _source: &'a RuleSourceConfig,
+            conditional: &'a ConditionalHeaders,
+        ) -> FetchFuture<'a> {
+            Box::pin(async move {
+                *self.seen_conditional.lock().unwrap() = Some(conditional.clone());
+                Ok(self.response.lock().unwrap().clone().expect("one response"))
+            })
+        }
+    }
+
+    #[test]
+    fn public_url_drops_query_and_userinfo() {
+        assert_eq!(
+            public_url("https://user:pass@example.test/feed.rules?auth-key=secret#frag"),
+            "https://example.test/feed.rules"
+        );
+        assert_eq!(
+            public_url("https://example.test/feed.rules?x=1"),
+            "https://example.test/feed.rules"
+        );
+        assert!(url_has_secret_query(
+            "https://example.test/feed?auth-key=abc"
+        ));
+        assert!(url_has_secret_query(
+            "https://example.test/feed?api_key=abc"
+        ));
+        assert!(!url_has_secret_query(
+            "https://example.test/feed?format=tar"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_304_uses_last_good_not_the_rejected_last_download() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-source-agreement-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = source("feed", RuleSourceFormat::Rules);
+
+        let good = FakeFetcher::ok(b"alert ip any any -> any any (sid:1;)\n", "\"good\"");
+        let fetch = obtain(&good, &source, &dir, false, false).await.unwrap();
+        commit_download(&dir, &fetch).unwrap();
+        commit_good(&dir, &source, &fetch).unwrap();
+
+        // A parseable download that would later be rejected: it becomes
+        // last_download, but last_good stays on the first payload.
+        let bad = FakeFetcher::ok(b"alert ip any any -> any any (sid:2;)\n", "\"bad\"");
+        let fetch = obtain(&bad, &source, &dir, false, false).await.unwrap();
+        commit_download(&dir, &fetch).unwrap();
+        let state = load_state(&dir, "feed").unwrap().unwrap();
+        assert_eq!(
+            state.last_download.as_ref().unwrap().sha256,
+            sha256_hex(b"alert ip any any -> any any (sid:2;)\n")
+        );
+        assert_eq!(
+            state.last_good.as_ref().unwrap().sha256,
+            sha256_hex(b"alert ip any any -> any any (sid:1;)\n")
+        );
+
+        // The next request revalidates last_good, not the rejected download.
+        let not_modified = FakeFetcher::not_modified();
+        let fetch = obtain(&not_modified, &source, &dir, false, false)
+            .await
+            .unwrap();
+        assert!(fetch.not_modified);
+        assert_eq!(fetch.body, b"alert ip any any -> any any (sid:1;)\n");
+        assert_eq!(
+            not_modified
+                .seen_conditional
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .etag
+                .as_deref(),
+            Some("\"good\"")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_url_change_clears_the_cached_state() {
+        let dir = std::env::temp_dir().join(format!("sentinel-source-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        let first = FakeFetcher::ok(b"alert ip any any -> any any (sid:1;)\n", "\"one\"");
+        let fetch = obtain(&first, &source, &dir, false, false).await.unwrap();
+        commit_download(&dir, &fetch).unwrap();
+        commit_good(&dir, &source, &fetch).unwrap();
+
+        source.url = "https://example.test/other.rules".to_owned();
+        let second = FakeFetcher::ok(b"alert ip any any -> any any (sid:2;)\n", "\"two\"");
+        // A read-only check must not delete the old cache.
+        let _ = obtain(&second, &source, &dir, false, true).await.unwrap();
+        assert_eq!(
+            load_state(&dir, "feed").unwrap().unwrap().url,
+            "https://example.test/feed"
+        );
+        let fetch = obtain(&second, &source, &dir, false, false).await.unwrap();
+        assert_eq!(fetch.state.url, "https://example.test/other.rules");
+        assert!(fetch.state.last_good.is_none());
+        assert_eq!(
+            second.seen_conditional.lock().unwrap().as_ref().unwrap(),
+            &ConditionalHeaders::default()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_refused_unless_opted_in() {
+        let dir = std::env::temp_dir().join(format!("sentinel-source-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = "http://example.test/feed.rules".to_owned();
+        let fetcher = FakeFetcher::ok(b"", "x");
+        let error = obtain(&fetcher, &source, &dir, false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SourceError::InsecureUrl { .. }), "{error}");
+        // Opting in lets it through.
+        let fetch = obtain(&fetcher, &source, &dir, true, false).await.unwrap();
+        assert_eq!(fetch.body, b"");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

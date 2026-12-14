@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,11 +33,11 @@ pub trait CommandSender: Send + Sync {
     /// Send one command and return its full JSON response.
     fn send<'a>(&'a self, command: &'a str) -> CommandFuture<'a>;
 
-    /// Whether the underlying transport is expected to exist. The pipeline
-    /// treats a missing socket as "Suricata is not running" and skips the
-    /// reload instead of rolling back; tests default to `true`.
-    fn exists(&self) -> bool {
-        true
+    /// Probe the transport. `Ok(false)` means the socket/file is absent and
+    /// the caller may treat Suricata as not running; an error is a real
+    /// failure (permissions, stale socket, timeout).
+    fn available(&self) -> Result<bool, ReloadError> {
+        Ok(true)
     }
 }
 
@@ -71,17 +71,31 @@ impl CommandSocket {
         &self.path
     }
 
-    /// Whether the socket file exists. A stale socket can still fail to
-    /// connect; callers treat a connection error as a real failure.
-    #[must_use]
-    pub fn exists(&self) -> bool {
-        self.path.exists()
+    /// Try to connect instead of only checking the path, so a permission
+    /// problem or a stale socket is reported as an error rather than "not
+    /// running".
+    ///
+    /// # Errors
+    ///
+    /// [`ReloadError::Connect`] for any error other than `NotFound`, or
+    /// [`ReloadError::Timeout`] when the connect blocks.
+    pub fn available(&self) -> Result<bool, ReloadError> {
+        match std::os::unix::net::UnixStream::connect(&self.path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(ReloadError::Connect {
+                path: self.path.display().to_string(),
+                message: format!(
+                    "{err}; check that the sentinel user can access the Suricata command socket"
+                ),
+            }),
+        }
     }
 }
 
 impl CommandSender for CommandSocket {
-    fn exists(&self) -> bool {
-        self.path.exists()
+    fn available(&self) -> Result<bool, ReloadError> {
+        CommandSocket::available(self)
     }
 
     fn send<'a>(&'a self, command: &'a str) -> CommandFuture<'a> {
@@ -375,23 +389,38 @@ impl ReloadOutcome {
     }
 }
 
-/// Reload and read both stats commands, waiting briefly for Suricata to finish
-/// the asynchronous reload before asking for the counters.
+/// Reload and poll `ruleset-stats` until Suricata reports `expected` loaded
+/// rules, then read `ruleset-failed-rules`.
+///
+/// The reload command returns before every capture thread has finished
+/// loading, so a single immediate stats read can show the previous count.
 ///
 /// # Errors
 ///
-/// [`ReloadError`] when any command fails.
+/// [`ReloadError`] when a command fails, or [`ReloadError::StatsMismatch`]
+/// when the count never reaches `expected` within `timeout`.
 pub async fn reload_and_inspect(
     sender: &dyn CommandSender,
-    settle: Duration,
+    timeout: Duration,
+    expected: u64,
 ) -> Result<ReloadOutcome, ReloadError> {
     reload_rules(sender).await?;
-    if !settle.is_zero() {
-        tokio::time::sleep(settle).await;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let stats = ruleset_stats(sender).await?;
+        if stats.rules_loaded == Some(expected) {
+            let failed = failed_rules(sender).await?;
+            return Ok(ReloadOutcome { stats, failed });
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ReloadError::StatsMismatch {
+                expected,
+                actual: stats.rules_loaded,
+            });
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
     }
-    let stats = ruleset_stats(sender).await?;
-    let failed = failed_rules(sender).await?;
-    Ok(ReloadOutcome { stats, failed })
 }
 
 /// Command socket failure.
@@ -416,6 +445,14 @@ pub enum ReloadError {
     /// Malformed request or response.
     #[error("Suricata command protocol: {0}")]
     Protocol(String),
+    /// Suricata did not report the candidate's rule count in time.
+    #[error("ruleset-stats never reached {expected} loaded rules (last: {actual:?})")]
+    StatsMismatch {
+        /// Candidate rule count.
+        expected: u64,
+        /// Last count reported by Suricata.
+        actual: Option<u64>,
+    },
     /// Suricata answered with a non-ok status.
     #[error("{command}: {message}")]
     Rejected {
@@ -487,7 +524,9 @@ mod tests {
             ],
         ));
         let sender = CommandSocket::new(&path);
-        let outcome = reload_and_inspect(&sender, Duration::ZERO).await.unwrap();
+        let outcome = reload_and_inspect(&sender, Duration::ZERO, 42)
+            .await
+            .unwrap();
         assert_eq!(outcome.stats.rules_loaded, Some(42));
         assert_eq!(outcome.failed_count(), 1);
         assert!(outcome.failed.rules[0].contains("bad keyword"));
@@ -526,6 +565,51 @@ mod tests {
         let error = reload_rules(&sender).await.unwrap_err();
         assert!(matches!(error, ReloadError::Rejected { .. }), "{error}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stats_timeout_is_reported_as_a_mismatch() {
+        let path = socket_path("mismatch");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(fake_suricata(
+            listener,
+            path.clone(),
+            vec![
+                serde_json::json!({"return": "ok", "message": "done"}),
+                serde_json::json!({
+                    "return": "ok",
+                    "message": {"rules_loaded": 41, "rules_failed": 0}
+                }),
+                serde_json::json!({
+                    "return": "ok",
+                    "message": {"rules_loaded": 41, "rules_failed": 0}
+                }),
+                serde_json::json!({
+                    "return": "ok",
+                    "message": {"rules_loaded": 41, "rules_failed": 0}
+                }),
+                serde_json::json!({
+                    "return": "ok",
+                    "message": {"rules_loaded": 41, "rules_failed": 0}
+                }),
+            ],
+        ));
+        let sender = CommandSocket::new(&path);
+        let error = reload_and_inspect(&sender, Duration::from_millis(100), 42)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ReloadError::StatsMismatch { expected: 42, .. }),
+            "{error}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn probe_distinguishes_a_missing_socket_from_a_permission_error() {
+        let sender = CommandSocket::new(socket_path("probe-missing"));
+        assert!(!sender.available().unwrap());
     }
 
     #[tokio::test]

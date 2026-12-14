@@ -25,7 +25,6 @@
 //! (`re:emerging-policy`). Lines starting with `#` and blank lines are
 //! ignored.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use regex::Regex;
@@ -115,7 +114,7 @@ impl Rule {
                 if value.is_empty() {
                     return Err(OverrideError::Modify("msg must not be empty".to_owned()));
                 }
-                let quoted = format!("\"{}\"", value.replace('"', "'"));
+                let quoted = format!("\"{}\"", escape_option_value(value));
                 self.msg = Some(value.to_owned());
                 self.put("msg", Some(quoted));
             }
@@ -672,13 +671,29 @@ fn flow_direction(options: &[RuleOption]) -> Option<String> {
     value
         .split(',')
         .map(str::trim)
-        .find(|keyword| {
-            matches!(
-                *keyword,
-                "to_server" | "to_client" | "from_server" | "from_client"
-            )
+        .find_map(|keyword| match keyword {
+            // Normalise the client/server spelling to the same vocabulary as
+            // the header arrow: `to_server` is `->`, `to_client` is `<-`.
+            "to_server" | "from_client" => Some("to_server".to_owned()),
+            "to_client" | "from_server" => Some("to_client".to_owned()),
+            _ => None,
         })
-        .map(str::to_owned)
+}
+
+/// Escape a value for the inside of a quoted Suricata option. `\`, `"` and
+/// `;` are the three characters the rule grammar treats specially.
+#[must_use]
+pub fn escape_option_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            ';' => escaped.push_str("\\;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 fn unquote(value: &str) -> String {
@@ -688,7 +703,25 @@ fn unquote(value: &str) -> String {
     } else {
         trimmed
     };
-    inner.replace("\\\"", "\"").replace("\\;", ";")
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            match characters.next() {
+                Some('\\') => unescaped.push('\\'),
+                Some('"') => unescaped.push('"'),
+                Some(';') => unescaped.push(';'),
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(character);
+        }
+    }
+    unescaped
 }
 
 fn parse_metadata(value: &str) -> Vec<(String, String)> {
@@ -779,26 +812,54 @@ fn parse_modification_line(line: &str) -> Result<Option<Modification>, String> {
     }))
 }
 
-/// SID conflicts across sources: the same SID may only appear once.
+/// SID conflict report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SidConflicts {
+    /// Same-source duplicates; the later copy is kept but operators should
+    /// fix the feed or their local rule.
+    pub warnings: Vec<String>,
+    /// A SID shared by two sources; the candidate must not be loaded because
+    /// Suricata would silently keep one of them.
+    pub fatal: Option<String>,
+}
+
+/// Check SID uniqueness.
 ///
-/// # Errors
-///
-/// Returns a readable message naming the SID and both sources.
-pub fn find_sid_conflict(rules: &[Rule]) -> Option<String> {
-    let mut seen: HashSet<u32> = HashSet::with_capacity(rules.len());
-    let mut index: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+/// A duplicate inside one source is a warning (common in generated feeds);
+/// the same SID from two different sources is fatal, because which rule
+/// wins is undefined. The fatal message names both sources and the action.
+#[must_use]
+pub fn find_sid_conflicts(rules: &[Rule]) -> SidConflicts {
+    let mut first: std::collections::HashMap<u32, (&str, bool)> =
+        std::collections::HashMap::with_capacity(rules.len());
+    let mut report = SidConflicts::default();
     for rule in rules {
-        if seen.insert(rule.sid) {
-            index.insert(rule.sid, &rule.source);
-        } else {
-            let first = index.get(&rule.sid).copied().unwrap_or("?");
-            return Some(format!(
-                "SID {} appears in both {first:?} and {:?}",
-                rule.sid, rule.source
-            ));
+        match first.get(&rule.sid) {
+            None => {
+                first.insert(rule.sid, (&rule.source, false));
+            }
+            Some((source, warned)) if *source == rule.source => {
+                if !*warned {
+                    report.warnings.push(format!(
+                        "SID {} appears more than once in source {source:?}; the later copy wins",
+                        rule.sid
+                    ));
+                    if let Some(entry) = first.get_mut(&rule.sid) {
+                        entry.1 = true;
+                    }
+                }
+            }
+            Some((source, _)) => {
+                report.fatal = Some(format!(
+                    "SID {} appears in both {source:?} and {:?}; disable one copy with \
+                     disable.conf or give the local rule a different SID",
+                    rule.sid, rule.source
+                ));
+                return report;
+            }
         }
     }
-    None
+    report
 }
 
 #[cfg(test)]
@@ -893,9 +954,34 @@ mod tests {
         assert_eq!(reparsed.sid, 2010935);
         assert_eq!(reparsed.rev, Some(9));
         assert_eq!(reparsed.action, "drop");
-        assert_eq!(reparsed.msg.as_deref(), Some("custom 'quoted'"));
+        assert_eq!(reparsed.msg.as_deref(), Some("custom \"quoted\""));
         assert!(parsed.set_option("sid", "1").is_err());
         assert!(parsed.set_option("content", "x").is_err());
+    }
+
+    #[test]
+    fn option_escaping_round_trips_backslash_quote_and_semicolon() {
+        let value = r#"a \ b "quoted" c;d"#;
+        let escaped = escape_option_value(value);
+        assert_eq!(escaped, r#"a \\ b \"quoted\" c\;d"#);
+        assert_eq!(
+            rule(&format!(
+                "alert ip any any -> any any (msg:\"{escaped}\"; sid:1;)"
+            ))
+            .msg
+            .as_deref(),
+            Some(value)
+        );
+    }
+
+    #[test]
+    fn flow_client_server_spellings_are_normalised() {
+        let server =
+            rule("alert tcp any any -> any any (msg:\"x\"; flow:from_client,established; sid:1;)");
+        assert_eq!(server.direction, "to_server");
+        let client =
+            rule("alert tcp any any -> any any (msg:\"x\"; flow:from_server,established; sid:2;)");
+        assert_eq!(client.direction, "to_client");
     }
 
     #[test]
@@ -973,12 +1059,24 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_sid_across_sources_is_reported() {
+    fn a_duplicate_sid_across_sources_is_fatal() {
         let a = rule("alert ip any any -> any any (sid:1;)");
         let mut b = rule("alert ip any any -> any any (sid:1;)");
         b.source = "local".to_owned();
-        let message = find_sid_conflict(&[a, b]).expect("conflict");
+        let report = find_sid_conflicts(&[a, b]);
+        let message = report.fatal.expect("conflict");
         assert!(message.contains("SID 1"), "{message}");
         assert!(message.contains("local"), "{message}");
+        assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_sid_inside_one_source_is_a_warning() {
+        let a = rule("alert ip any any -> any any (sid:1; msg:\"a\";)");
+        let b = rule("alert ip any any -> any any (sid:1; msg:\"b\";)");
+        let report = find_sid_conflicts(&[a, b]);
+        assert!(report.fatal.is_none());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("SID 1"));
     }
 }

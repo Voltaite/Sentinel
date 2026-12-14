@@ -44,6 +44,9 @@ pub struct VersionManifest {
     pub sources: Vec<SourceManifestEntry>,
     /// What the override files changed.
     pub overrides: OverrideReport,
+    /// Set only after the switch, reload and stats check all succeeded.
+    #[serde(default)]
+    pub accepted: bool,
 }
 
 /// One source as recorded in a version manifest.
@@ -106,6 +109,8 @@ pub struct VersionInfo {
     pub rules: Option<u64>,
     /// Whether this is the active version.
     pub current: bool,
+    /// Whether the version passed the full switch + reload + stats check.
+    pub accepted: bool,
 }
 
 /// Write a new version directory. The `current` pointer is not touched.
@@ -288,13 +293,14 @@ pub fn list_versions(rules_dir: &Path) -> Result<Vec<VersionInfo>, VersionError>
             path,
             created_at: manifest.as_ref().map(|manifest| manifest.created_at),
             rules: manifest.as_ref().map(|manifest| manifest.rules_total),
+            accepted: manifest.as_ref().is_some_and(|manifest| manifest.accepted),
         });
     }
     result.sort_by(|a, b| b.name.cmp(&a.name));
     Ok(result)
 }
 
-/// The newest version that is not current, i.e. the rollback target.
+/// The newest accepted version that is not current, i.e. the rollback target.
 ///
 /// # Errors
 ///
@@ -304,8 +310,34 @@ pub fn previous_version(rules_dir: &Path) -> Result<Option<String>, VersionError
     let versions = list_versions(rules_dir)?;
     Ok(versions
         .into_iter()
-        .find(|version| current.as_deref() != Some(version.name.as_str()))
+        .find(|version| version.accepted && current.as_deref() != Some(version.name.as_str()))
         .map(|version| version.name))
+}
+
+/// Mark a version as accepted after the switch, reload and stats check all
+/// passed. The manifest is rewritten atomically.
+///
+/// # Errors
+///
+/// [`VersionError`] when the manifest cannot be read or written.
+pub fn mark_accepted(rules_dir: &Path, name: &str) -> Result<(), VersionError> {
+    let mut manifest = read_manifest(rules_dir, name)?;
+    if manifest.accepted {
+        return Ok(());
+    }
+    manifest.accepted = true;
+    let json = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| VersionError::Manifest(err.to_string()))?;
+    let directory = version_dir(rules_dir, name);
+    let path = directory.join("manifest.json");
+    let temporary = directory.join(format!(".manifest.{}.json", std::process::id()));
+    write_file(&temporary, &json)?;
+    fs::rename(&temporary, &path).map_err(|source| VersionError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    sync_dir(&directory);
+    Ok(())
 }
 
 /// Read a version manifest.
@@ -342,8 +374,8 @@ pub fn read_rules(rules_dir: &Path, name: &str) -> Result<Vec<StoredRule>, Versi
         .collect()
 }
 
-/// Delete versions beyond `max_versions`, always keeping `current` and the
-/// newest other version. Returns the removed names.
+/// Delete versions beyond `max_versions`, keeping only accepted versions and
+/// the current one when it is accepted. Returns the removed names.
 ///
 /// # Errors
 ///
@@ -354,13 +386,15 @@ pub fn prune(rules_dir: &Path, max_versions: usize) -> Result<Vec<String>, Versi
     let current = current_version(rules_dir)?;
     let mut keep: Vec<String> = Vec::new();
     if let Some(current) = &current {
+        // Never leave `current` dangling, even if an interrupted run left it
+        // on an unaccepted version.
         keep.push(current.clone());
     }
     for version in &versions {
         if keep.len() >= max_versions {
             break;
         }
-        if !keep.contains(&version.name) {
+        if version.accepted && !keep.contains(&version.name) {
             keep.push(version.name.clone());
         }
     }
@@ -445,6 +479,7 @@ mod tests {
             max_failed_rules: 0,
             sources: Vec::new(),
             overrides: OverrideReport::default(),
+            accepted: true,
         }
     }
 
@@ -532,6 +567,73 @@ mod tests {
         assert!(
             left.iter()
                 .any(|version| version.name == "20260101T000000Z")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unaccepted_versions_are_not_rollback_targets_and_are_pruned() {
+        let dir = temp_rules("accepted");
+        write(&dir, "20260101T000000Z");
+        // A newer candidate that was never accepted.
+        let mut manifest = manifest("20260102T000000Z");
+        manifest.accepted = false;
+        write_version(
+            &dir,
+            &manifest,
+            "alert ip any any -> any any (sid:2;)\n",
+            &[],
+        )
+        .unwrap();
+
+        switch_current(&dir, "20260102T000000Z").unwrap();
+        assert_eq!(
+            previous_version(&dir).unwrap().as_deref(),
+            Some("20260101T000000Z")
+        );
+        mark_accepted(&dir, "20260101T000000Z").unwrap();
+        mark_accepted(&dir, "20260102T000000Z").unwrap();
+        assert_eq!(
+            previous_version(&dir).unwrap().as_deref(),
+            Some("20260101T000000Z")
+        );
+        assert!(
+            list_versions(&dir)
+                .unwrap()
+                .iter()
+                .all(|version| version.accepted)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prune_never_keeps_an_unaccepted_current_version() {
+        let dir = temp_rules("prune-unaccepted");
+        write(&dir, "20260101T000000Z");
+        let mut manifest = manifest("20260102T000000Z");
+        manifest.accepted = false;
+        write_version(
+            &dir,
+            &manifest,
+            "alert ip any any -> any any (sid:2;)\n",
+            &[],
+        )
+        .unwrap();
+        switch_current(&dir, "20260102T000000Z").unwrap();
+        prune(&dir, 5).unwrap();
+        assert_eq!(
+            current_version(&dir).unwrap().as_deref(),
+            Some("20260102T000000Z")
+        );
+        let left = list_versions(&dir).unwrap();
+        assert!(
+            left.iter()
+                .any(|version| version.name == "20260101T000000Z")
+        );
+        // The unaccepted current is kept so the pointer never dangles.
+        assert!(
+            left.iter()
+                .any(|version| version.name == "20260102T000000Z")
         );
         fs::remove_dir_all(&dir).unwrap();
     }

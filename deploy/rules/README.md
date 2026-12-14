@@ -77,6 +77,26 @@ sentinel rules list-sources [--json]
 socket 不存在时视为 Suricata 未运行：新版本照常落盘并切换，下次启动生效；
 命令失败则回滚。生产上 sentinel 进程与 Suricata 的用户/组要有 socket 访问权限。
 
+## 源缓存与接受顺序
+
+每个源在 `rules.sources_dir` 下有两份 payload：
+
+- `*.last_download`（实现里是 `<slug>.download.<ext>`）：最近一次下载并解析
+  成功的原始内容，供 diff 和诊断；
+- `*.last_good`（`<slug>.good.<ext>`）：最后一次被接受、Suricata 正在使用的
+  内容，条件请求和失败回退只认它。
+
+版本 manifest 的 `accepted` 只有在切换、reload 和 `ruleset-stats` 条数检查
+全部通过后才为 true。reload 失败或失败规则超阈值时，候选版本目录会被删除，
+`current` 指回上一 accepted 版本。`rules min_rules_ratio`（默认 0.5）会拒绝
+比上一 accepted 版本小太多的候选。
+
+## Auth-Key
+
+`[[rules.sources]]` 的 `auth_key` 作为 `Auth-Key` 请求头发送，不写进 URL。
+状态文件、manifest、ClickHouse 和 `--json` 里的 URL 会去掉 query；如果 URL
+本身带 `?auth-key=` 之类参数，会 warn 并按公开 URL 记录。
+
 ## 上游可用性
 
 abuse.ch 自 2026-10-21 起对文件导出要求 Auth-Key，旧的 URLhaus 导出返回

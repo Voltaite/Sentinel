@@ -28,9 +28,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::config::Config;
+use crate::config::{CaptureMode, Config};
 use crate::enrich::asset::{Asset, AssetService, NewAsset};
 use crate::enrich::geoip::{GeoIpStatus, GeoIpStore, read_status};
 use crate::enrich::{AssetType, Criticality};
@@ -67,6 +67,8 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Work with packet captures.
     Pcap(PcapArgs),
+    /// Render the Suricata capture configuration from this file.
+    Capture(CaptureArgs),
     /// Serve the API and the WebUI.
     Serve(ServeArgs),
     /// Inspect or validate configuration files.
@@ -162,6 +164,74 @@ pub struct ReplayArgs {
     /// Override `sensor.id` for the rows that are written.
     #[arg(long, value_name = "ID")]
     pub sensor_id: Option<String>,
+}
+
+/// Arguments of `sentinel capture`.
+#[derive(Debug, Args)]
+pub struct CaptureArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: CaptureCommand,
+}
+
+/// Subcommands of `sentinel capture`.
+#[derive(Debug, Subcommand)]
+pub enum CaptureCommand {
+    /// Render `deploy/suricata/suricata-<engine>.yaml.tmpl` from this config.
+    Render(CaptureRenderArgs),
+}
+
+/// Template engine selected by `sentinel capture render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RenderEngine {
+    /// `capture.mode`: AF_XDP when forced, otherwise AF_PACKET.
+    Auto,
+    /// AF_XDP template.
+    AfXdp,
+    /// AF_PACKET template.
+    AfPacket,
+}
+
+/// Arguments of `sentinel capture render`.
+#[derive(Debug, Args)]
+pub struct CaptureRenderArgs {
+    /// Output path. Defaults to `<paths.run_dir>/suricata.yaml`.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+    /// Template engine; `auto` follows `capture.mode`.
+    #[arg(long, value_enum, value_name = "auto|af-xdp|af-packet")]
+    pub engine: Option<RenderEngine>,
+    /// Override `capture.interface` (else `sensor.interface`).
+    #[arg(long, value_name = "IFACE")]
+    pub interface: Option<String>,
+    /// Override `capture.threads`.
+    #[arg(long, value_name = "N")]
+    pub threads: Option<u32>,
+    /// Override `capture.promisc`.
+    #[arg(
+        long,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        value_name = "yes|no"
+    )]
+    pub promisc: Option<bool>,
+    /// Override `sensor.home_net`, comma separated.
+    #[arg(long, value_name = "CIDRS")]
+    pub home_net: Option<String>,
+    /// Override `suricata.eve_socket`.
+    #[arg(long, value_name = "PATH")]
+    pub eve_socket: Option<PathBuf>,
+    /// Override `suricata.command_socket`.
+    #[arg(long, value_name = "PATH")]
+    pub command_socket: Option<PathBuf>,
+    /// Override `capture.ring_dir`.
+    #[arg(long, value_name = "DIR")]
+    pub ring_dir: Option<PathBuf>,
+    /// Override the rule directory (default `<rules.rules_dir>/current`).
+    #[arg(long, value_name = "DIR")]
+    pub rule_dir: Option<PathBuf>,
+    /// Override the EVE `stats` interval, in seconds.
+    #[arg(long, value_name = "SECONDS")]
+    pub stats_interval: Option<u32>,
 }
 
 /// Arguments of `sentinel asset`.
@@ -391,6 +461,9 @@ pub fn run() -> ExitCode {
                 }
             }
         }
+        Command::Capture(CaptureArgs {
+            command: CaptureCommand::Render(args),
+        }) => run_capture_render(&args, &config),
         Command::Serve(_) => match runtime.block_on(crate::server::serve(config)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -460,6 +533,226 @@ fn run_config_check(args: &ConfigArgs, path: &Path) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+/// The AF_PACKET Suricata template, embedded so the installed binary does not
+/// depend on the source tree. `deploy/suricata/README.md` documents the
+/// placeholders.
+const SURICATA_TEMPLATE_AF_PACKET: &str =
+    include_str!("../../../deploy/suricata/suricata-af-packet.yaml.tmpl");
+/// The AF_XDP Suricata template, embedded for the same reason.
+const SURICATA_TEMPLATE_AF_XDP: &str =
+    include_str!("../../../deploy/suricata/suricata-af-xdp.yaml.tmpl");
+/// EVE `stats` interval used when `--stats-interval` is not given.
+const DEFAULT_STATS_INTERVAL: u32 = 10;
+
+/// Effective paths of a rendered configuration, echoed to the caller so
+/// scripts do not have to parse YAML.
+struct RenderedCapture {
+    /// Where the file was written.
+    out: PathBuf,
+    /// EVE socket the template points at.
+    eve_socket: PathBuf,
+    /// Suricata command socket the template points at.
+    command_socket: PathBuf,
+    /// Alert-triggered ring directory.
+    ring_dir: PathBuf,
+}
+
+/// Render the Suricata configuration and install it at the output path.
+fn run_capture_render(args: &CaptureRenderArgs, config: &Config) -> ExitCode {
+    match render_capture_config(args, config) {
+        Ok(rendered) => {
+            println!("rendered {}", rendered.out.display());
+            // `scripts/suricata-dev.sh` reads these back; keep the `key=value`
+            // shape stable.
+            println!("eve_socket={}", rendered.eve_socket.display());
+            println!("command_socket={}", rendered.command_socket.display());
+            println!("ring_dir={}", rendered.ring_dir.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            log_error(&err);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Build the rendered YAML and write it atomically.
+///
+/// The template is written to a sibling temporary file and renamed into place,
+/// so a Suricata that re-reads the file never sees a half-written document.
+fn render_capture_config(args: &CaptureRenderArgs, config: &Config) -> Result<RenderedCapture> {
+    let engine = resolve_engine(args.engine.unwrap_or(RenderEngine::Auto), config);
+    let template = match engine {
+        "af-xdp" => SURICATA_TEMPLATE_AF_XDP,
+        "af-packet" => SURICATA_TEMPLATE_AF_PACKET,
+        other => anyhow::bail!("unsupported capture engine {other}"),
+    };
+
+    let interface = args
+        .interface
+        .as_deref()
+        .unwrap_or_else(|| config.capture_interface());
+    if interface.trim().is_empty() {
+        anyhow::bail!("capture interface must not be empty");
+    }
+    let threads = args.threads.unwrap_or(config.capture.threads);
+    if threads == 0 {
+        anyhow::bail!("capture.threads must be greater than 0");
+    }
+    let promisc = args.promisc.unwrap_or(config.capture.promisc);
+    let home_net = args
+        .home_net
+        .clone()
+        .unwrap_or_else(|| config.sensor.home_net.join(","));
+    if home_net.trim().is_empty() {
+        anyhow::bail!("sensor.home_net must not be empty");
+    }
+    let eve_socket = args
+        .eve_socket
+        .clone()
+        .unwrap_or_else(|| config.suricata.eve_socket.clone());
+    let command_socket = args
+        .command_socket
+        .clone()
+        .unwrap_or_else(|| config.suricata.command_socket.clone());
+    let ring_dir = args
+        .ring_dir
+        .clone()
+        .unwrap_or_else(|| config.capture.ring_dir.clone());
+    let rule_dir = args
+        .rule_dir
+        .clone()
+        .unwrap_or_else(|| config.rules.rules_dir.join("current"));
+    let stats_interval = args.stats_interval.unwrap_or(DEFAULT_STATS_INTERVAL);
+    if stats_interval == 0 {
+        anyhow::bail!("--stats-interval must be greater than 0");
+    }
+
+    if !rule_dir.join("sentinel.rules").is_file() {
+        tracing::warn!(
+            target: "sentinel::cli",
+            "{} has no sentinel.rules; `suricata -T` will fail until `sentinel rules update` runs",
+            rule_dir.display()
+        );
+    }
+
+    let values: Vec<(&str, String)> = vec![
+        ("interface", yaml_string(interface)),
+        ("threads", threads.to_string()),
+        (
+            "disable_promisc",
+            if promisc { "no" } else { "yes" }.to_owned(),
+        ),
+        ("home_net", yaml_escape(&home_net)),
+        ("eve_socket", yaml_string(&eve_socket.to_string_lossy())),
+        (
+            "command_socket",
+            yaml_string(&command_socket.to_string_lossy()),
+        ),
+        ("ring_dir", yaml_string(&ring_dir.to_string_lossy())),
+        ("rule_dir", yaml_string(&rule_dir.to_string_lossy())),
+        ("stats_interval", stats_interval.to_string()),
+    ];
+    let rendered = substitute_placeholders(template, &values)?;
+
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| config.paths.run_dir.join("suricata.yaml"));
+    write_atomically(&out, &rendered)?;
+    Ok(RenderedCapture {
+        out,
+        eve_socket,
+        command_socket,
+        ring_dir,
+    })
+}
+
+/// Effective template engine. `auto` follows `capture.mode`, and an `auto`
+/// capture mode renders AF_PACKET because that is where its fallback ends.
+fn resolve_engine(engine: RenderEngine, config: &Config) -> &'static str {
+    match engine {
+        RenderEngine::AfPacket => "af-packet",
+        RenderEngine::AfXdp => "af-xdp",
+        RenderEngine::Auto => match config.capture.mode {
+            CaptureMode::AfXdp => "af-xdp",
+            CaptureMode::Auto | CaptureMode::AfPacket => "af-packet",
+        },
+    }
+}
+
+/// Replace every `{{name}}` and reject a template with leftovers, so a renamed
+/// placeholder cannot silently produce broken YAML. Comment lines are ignored:
+/// the template headers mention `{{placeholders}}` as prose.
+fn substitute_placeholders(template: &str, values: &[(&str, String)]) -> Result<String> {
+    let mut text = template.to_owned();
+    for (name, value) in values {
+        text = text.replace(&format!("{{{{{name}}}}}"), value);
+    }
+    if let Some(placeholder) = first_unrendered_placeholder(&text) {
+        anyhow::bail!("template placeholder {placeholder} has no value");
+    }
+    Ok(text)
+}
+
+/// First `{{...}}` that survives on a non-comment line.
+fn first_unrendered_placeholder(text: &str) -> Option<&str> {
+    for line in text.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some(start) = line.find("{{") else {
+            continue;
+        };
+        let end = line[start..]
+            .find("}}")
+            .map_or(line.len(), |offset| start + offset + 2);
+        return Some(&line[start..end]);
+    }
+    None
+}
+
+/// Double-quote a YAML scalar.
+fn yaml_string(value: &str) -> String {
+    format!("\"{}\"", yaml_escape(value))
+}
+
+/// Escape the characters that matter inside a double-quoted YAML scalar.
+fn yaml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Write `contents` to `path` through a temporary sibling and a rename.
+fn write_atomically(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} has no file name", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, contents).with_context(|| format!("cannot write {}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("cannot move {} into place", path.display()));
+    }
+    Ok(())
 }
 
 /// Write the OpenAPI document to `args.output` or stdout.
@@ -759,43 +1052,28 @@ fn kind_json(status: &crate::enrich::geoip::GeoIpKindStatus) -> serde_json::Valu
 
 /// Run `sentinel rules ...`.
 ///
-/// ClickHouse is best effort: a down server must not stop the ruleset switch,
-/// it only means the `rule_updates` history row is missing (a warning is
-/// logged). SQLite is required because `rule_sids` is the enrichment source.
+/// Opening SQLite and ClickHouse is lazy per subcommand: `--check`,
+/// `status` and `list-sources` never touch either store, so a read-only
+/// check works with no database configured or reachable.
 async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
-    let store = open_sqlite(config).await?;
-    let clickhouse = match ClickHouseStore::connect(&config.storage.clickhouse).await {
-        Ok(store) => match store.migrate().await {
-            Ok(_) => Some(store),
-            Err(err) => {
-                tracing::warn!(
-                    target: "sentinel::cli",
-                    "ClickHouse is not ready ({err:#}); rule_updates will not be written"
-                );
-                Some(store)
-            }
-        },
-        Err(err) => {
-            tracing::warn!(target: "sentinel::cli", "cannot build the ClickHouse client: {err:#}");
-            None
-        }
-    };
-
     match args.command {
         RulesCommand::Update(update) => {
+            if update.check {
+                let outcome = rules::check_with_config(config).await?;
+                print_update(&outcome);
+                println!("check only; current was not changed");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let sqlite = open_sqlite(config).await?;
+            let clickhouse = rule_clickhouse(config).await;
             let outcome = rules::update_with_config(
                 config,
-                store.pool(),
+                sqlite.pool(),
                 clickhouse.as_ref(),
-                UpdateOptions {
-                    check_only: update.check,
-                },
+                UpdateOptions::default(),
             )
             .await?;
             print_update(&outcome);
-            if update.check {
-                println!("check only; current was not changed");
-            }
             Ok(ExitCode::SUCCESS)
         }
         RulesCommand::Status(status) => {
@@ -808,8 +1086,10 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         RulesCommand::Rollback => {
+            let sqlite = open_sqlite(config).await?;
+            let clickhouse = rule_clickhouse(config).await;
             let outcome =
-                rules::rollback_with_config(config, store.pool(), clickhouse.as_ref()).await?;
+                rules::rollback_with_config(config, sqlite.pool(), clickhouse.as_ref()).await?;
             print_update(&outcome);
             Ok(ExitCode::SUCCESS)
         }
@@ -834,6 +1114,27 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
                 }
             }
             Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Best-effort ClickHouse client for the rules history; a down server only
+/// drops the history rows.
+async fn rule_clickhouse(config: &Config) -> Option<ClickHouseStore> {
+    match ClickHouseStore::connect(&config.storage.clickhouse).await {
+        Ok(store) => match store.migrate().await {
+            Ok(_) => Some(store),
+            Err(err) => {
+                tracing::warn!(
+                    target: "sentinel::cli",
+                    "ClickHouse is not ready ({err:#}); rule_updates will not be written"
+                );
+                Some(store)
+            }
+        },
+        Err(err) => {
+            tracing::warn!(target: "sentinel::cli", "cannot build the ClickHouse client: {err:#}");
+            None
         }
     }
 }
@@ -1167,5 +1468,151 @@ mod tests {
     fn load_config_rejects_a_missing_explicit_file() {
         let err = load_config(Path::new("/nonexistent/sentinel/config.toml"), true).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn capture_render_parses_every_flag() {
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "capture",
+            "render",
+            "--out",
+            "/tmp/x.yaml",
+            "--engine",
+            "af-packet",
+            "--threads",
+            "3",
+            "--promisc",
+            "no",
+        ])
+        .unwrap();
+        let Command::Capture(CaptureArgs {
+            command: CaptureCommand::Render(args),
+        }) = cli.command
+        else {
+            panic!("expected `capture render`");
+        };
+        assert_eq!(args.out, Some(PathBuf::from("/tmp/x.yaml")));
+        assert_eq!(args.engine, Some(RenderEngine::AfPacket));
+        assert_eq!(args.threads, Some(3));
+        assert_eq!(args.promisc, Some(false));
+        assert_eq!(args.interface, None);
+        assert_eq!(args.stats_interval, None);
+    }
+
+    #[test]
+    fn render_engine_follows_capture_mode_for_auto() {
+        let mut config = Config::default();
+        assert_eq!(resolve_engine(RenderEngine::Auto, &config), "af-packet");
+        config.capture.mode = CaptureMode::AfXdp;
+        assert_eq!(resolve_engine(RenderEngine::Auto, &config), "af-xdp");
+        config.capture.mode = CaptureMode::AfPacket;
+        assert_eq!(resolve_engine(RenderEngine::Auto, &config), "af-packet");
+        assert_eq!(resolve_engine(RenderEngine::AfXdp, &config), "af-xdp");
+        assert_eq!(resolve_engine(RenderEngine::AfPacket, &config), "af-packet");
+    }
+
+    #[test]
+    fn rendering_uses_the_capture_settings() {
+        let mut config = Config::default();
+        config.capture.threads = 3;
+        config.capture.promisc = false;
+        config.sensor.interface = "eth0".to_owned();
+        config.suricata.eve_socket = PathBuf::from("/run/sentinel/custom.sock");
+        config.capture.ring_dir = PathBuf::from("/var/lib/sentinel/pcap/custom-ring");
+
+        let rendered = substitute_placeholders(
+            SURICATA_TEMPLATE_AF_PACKET,
+            &[
+                ("interface", yaml_string(config.capture_interface())),
+                ("threads", config.capture.threads.to_string()),
+                ("disable_promisc", "yes".to_owned()),
+                ("home_net", yaml_escape(&config.sensor.home_net.join(","))),
+                (
+                    "eve_socket",
+                    yaml_string(&config.suricata.eve_socket.to_string_lossy()),
+                ),
+                (
+                    "command_socket",
+                    yaml_string(&config.suricata.command_socket.to_string_lossy()),
+                ),
+                (
+                    "ring_dir",
+                    yaml_string(&config.capture.ring_dir.to_string_lossy()),
+                ),
+                (
+                    "rule_dir",
+                    yaml_string(&config.rules.rules_dir.join("current").to_string_lossy()),
+                ),
+                ("stats_interval", "10".to_owned()),
+            ],
+        )
+        .unwrap();
+
+        assert!(rendered.contains("threads: 3"), "{rendered}");
+        assert!(rendered.contains("disable-promisc: yes"), "{rendered}");
+        assert!(rendered.contains("interface: \"eth0\""), "{rendered}");
+        assert!(
+            rendered.contains("filename: \"/run/sentinel/custom.sock\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("HOME_NET: \"10.0.0.0/8,172.16.0.0/12,192.168.0.0/16\""),
+            "{rendered}"
+        );
+        assert!(
+            first_unrendered_placeholder(&rendered).is_none(),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_template_placeholder_without_a_value_is_an_error() {
+        let err = substitute_placeholders(
+            "a: {{interface}}\nb: {{unknown}}\n",
+            &[("interface", "\"lo\"".to_owned())],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("{{unknown}}"), "{err}");
+
+        // Placeholders in the header comment are prose, not substitutions.
+        let rendered = substitute_placeholders("{{a}}", &[("a", "1".to_owned())]).unwrap();
+        assert_eq!(rendered, "1");
+        assert_eq!(
+            substitute_placeholders("# explains {{placeholders}}\na: 1\n", &[]).unwrap(),
+            "# explains {{placeholders}}\na: 1\n"
+        );
+    }
+
+    #[test]
+    fn yaml_values_are_escaped() {
+        assert_eq!(yaml_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(
+            yaml_escape("10.0.0.0/8,10.1.0.0/16"),
+            "10.0.0.0/8,10.1.0.0/16"
+        );
+    }
+
+    #[test]
+    fn writing_the_rendered_config_is_atomic_and_creates_parents() {
+        let dir = std::env::temp_dir().join(format!("sentinel-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("nested").join("suricata.yaml");
+        write_atomically(&out, "engine: af-packet\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "engine: af-packet\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(out.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary file left behind: {leftovers:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

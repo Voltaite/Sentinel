@@ -12,27 +12,44 @@
 //! 4. a later successful update followed by `rollback` restores the previous
 //!    version and its `rule_sids` rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sentinel::config::{
     Config, RuleSourceConfig, RuleSourceFormat, RulesConfig, SqliteConfig, StorageConfig,
     SuricataConfig,
 };
-use sentinel::rules::reload::{CommandFuture, CommandSender};
+use sentinel::rules::reload::{CommandFuture, CommandSender, ReloadError};
 use sentinel::rules::source::{FetchFuture, FetchResponse, Fetcher};
 use sentinel::rules::{UpdateOptions, read_status, run_rollback, run_update, versions};
 use sentinel::store::SqliteStore;
 
 struct FakeFetcher {
     payloads: Mutex<HashMap<String, Vec<u8>>>,
+    not_modified: Mutex<HashSet<String>>,
+    seen_conditional: Mutex<HashMap<String, sentinel::rules::source::ConditionalHeaders>>,
 }
 
 impl FakeFetcher {
     fn new(payloads: HashMap<String, Vec<u8>>) -> Self {
         Self {
             payloads: Mutex::new(payloads),
+            not_modified: Mutex::new(HashSet::new()),
+            seen_conditional: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn mark_not_modified(&self, name: &str) {
+        self.not_modified.lock().unwrap().insert(name.to_owned());
+    }
+
+    fn allow_modified(&self, name: &str) {
+        self.not_modified.lock().unwrap().remove(name);
+    }
+
+    fn conditional(&self, name: &str) -> Option<sentinel::rules::source::ConditionalHeaders> {
+        self.seen_conditional.lock().unwrap().get(name).cloned()
     }
 
     fn set(&self, name: &str, payload: Vec<u8>) {
@@ -47,9 +64,13 @@ impl Fetcher for FakeFetcher {
     fn fetch<'a>(
         &'a self,
         source: &'a RuleSourceConfig,
-        _conditional: &'a sentinel::rules::source::ConditionalHeaders,
+        conditional: &'a sentinel::rules::source::ConditionalHeaders,
     ) -> FetchFuture<'a> {
         Box::pin(async move {
+            self.seen_conditional
+                .lock()
+                .unwrap()
+                .insert(source.name.clone(), conditional.clone());
             let payload = self
                 .payloads
                 .lock()
@@ -57,11 +78,16 @@ impl Fetcher for FakeFetcher {
                 .get(&source.name)
                 .cloned()
                 .unwrap_or_default();
+            let not_modified = self.not_modified.lock().unwrap().contains(&source.name);
             Ok(FetchResponse {
-                status: 200,
-                etag: Some(format!("\"{}\"", source.name.len())),
+                status: if not_modified { 304 } else { 200 },
+                etag: if not_modified {
+                    None
+                } else {
+                    Some(format!("\"{}\"", source.name.len()))
+                },
                 last_modified: None,
-                body: payload,
+                body: if not_modified { Vec::new() } else { payload },
             })
         })
     }
@@ -71,6 +97,7 @@ struct FakeSender {
     rules_loaded: u64,
     failed: u64,
     reloads: Mutex<u32>,
+    fail_reload: AtomicBool,
 }
 
 impl FakeSender {
@@ -79,11 +106,16 @@ impl FakeSender {
             rules_loaded,
             failed,
             reloads: Mutex::new(0),
+            fail_reload: AtomicBool::new(false),
         }
     }
 
     fn reloads(&self) -> u32 {
         *self.reloads.lock().unwrap()
+    }
+
+    fn fail_reload(&self, fail: bool) {
+        self.fail_reload.store(fail, Ordering::Relaxed);
     }
 }
 
@@ -92,6 +124,9 @@ impl CommandSender for FakeSender {
         Box::pin(async move {
             let response = match command {
                 "ruleset-reload-rules" => {
+                    if self.fail_reload.load(Ordering::Relaxed) {
+                        return Err(ReloadError::Protocol("fake reload failure".to_owned()));
+                    }
                     *self.reloads.lock().unwrap() += 1;
                     serde_json::json!({"return": "ok", "message": "done"})
                 }
@@ -152,12 +187,14 @@ fn config(dir: &std::path::Path, binary: std::path::PathBuf) -> Config {
                 RuleSourceConfig {
                     name: "et/open".to_owned(),
                     url: "https://example.test/et.tar.gz".to_owned(),
+                    auth_key: None,
                     enabled: true,
                     format: RuleSourceFormat::Rules,
                 },
                 RuleSourceConfig {
                     name: "local-feed".to_owned(),
                     url: "https://example.test/local.rules".to_owned(),
+                    auth_key: None,
                     enabled: true,
                     format: RuleSourceFormat::Rules,
                 },
@@ -174,6 +211,11 @@ fn feed(rev: i64) -> Vec<u8> {
          alert ip any any -> any any (msg:\"two\"; sid:2010936; rev:1;)\n"
     )
     .into_bytes()
+}
+
+fn single_feed(rev: i64) -> Vec<u8> {
+    format!("alert http any any -> any any (msg:\"one\"; flow:established,to_server; sid:2010935; rev:{rev};)\n")
+        .into_bytes()
 }
 
 fn local_feed() -> Vec<u8> {
@@ -223,7 +265,7 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
     // 1. First accepted update.
     let outcome = run_update(
         &config,
-        store.pool(),
+        Some(store.pool()),
         None,
         &fetcher,
         &sender,
@@ -263,7 +305,7 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
     fetcher.set("et/open", feed(2));
     let check = run_update(
         &config,
-        store.pool(),
+        None,
         None,
         &fetcher,
         &sender,
@@ -293,7 +335,7 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
     );
     let error = run_update(
         &config,
-        store.pool(),
+        Some(store.pool()),
         None,
         &fetcher,
         &sender,
@@ -314,10 +356,10 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
     assert_eq!(rule_rows(&store).await.len(), 3, "rule_sids stays at v1");
 
     // 4. A good update, then a rollback.
-    config.suricata.binary = good_binary;
+    config.suricata.binary = good_binary.clone();
     let outcome = run_update(
         &config,
-        store.pool(),
+        Some(store.pool()),
         None,
         &fetcher,
         &sender,
@@ -350,6 +392,227 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
         !rows.iter().any(|(sid, ..)| *sid == 2010937),
         "v2 SID is gone"
     );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn check_is_read_only_and_last_good_survives_rejections() {
+    let dir = temp_dir("last-good");
+    let good_binary = dir.join("suricata-ok");
+    let bad_binary = dir.join("suricata-bad");
+    let partial_binary = dir.join("suricata-partial");
+    script(&good_binary, "exit 0");
+    script(&bad_binary, "echo 'bad rule' >&2\nexit 1");
+    script(&partial_binary, "echo '3 rules failed' >&2\nexit 0");
+
+    let mut config = config(&dir, good_binary.clone());
+    write_overrides(&config.rules.overrides_dir);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(3, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        ("local-feed".to_owned(), local_feed()),
+    ]));
+
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let first_version = first.version.clone().unwrap();
+
+    // A failing --check writes nothing.
+    let status_path = config.rules.rules_dir.join("status.json");
+    let state_path = config.rules.sources_dir.join("et-open.json");
+    let status_before = std::fs::read(&status_path).unwrap();
+    let state_before = std::fs::read(&state_path).unwrap();
+    let versions_before = versions::list_versions(&config.rules.rules_dir)
+        .unwrap()
+        .len();
+    let modify_path = config.rules.overrides_dir.join("modify.conf");
+    let modify_original = std::fs::read(&modify_path).unwrap();
+    std::fs::write(&modify_path, "9000101 unsupported_option=1\n").unwrap();
+    let error = run_update(
+        &config,
+        None,
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions { check_only: true },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("unsupported_option"), "{error}");
+    assert_eq!(std::fs::read(&status_path).unwrap(), status_before);
+    assert_eq!(std::fs::read(&state_path).unwrap(), state_before);
+    assert_eq!(
+        versions::list_versions(&config.rules.rules_dir)
+            .unwrap()
+            .len(),
+        versions_before
+    );
+    std::fs::write(&modify_path, modify_original).unwrap();
+
+    // A parsable download rejected by suricata -T becomes last_download
+    // only; last_good stays on the accepted version.
+    config.suricata.binary = bad_binary;
+    fetcher.set("et/open", single_feed(2));
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("suricata -T"), "{error}");
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+
+    // The next request gets a 304 and must reuse last_good, not the rejected
+    // last_download.
+    config.suricata.binary = good_binary.clone();
+    fetcher.mark_not_modified("et/open");
+    let unchanged = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged.version.as_deref(), Some(first_version.as_str()));
+    assert_eq!(
+        (unchanged.added, unchanged.removed, unchanged.changed),
+        (0, 0, 0)
+    );
+    assert_eq!(sender.reloads(), 1, "no reload for an unchanged ruleset");
+    assert_eq!(
+        fetcher.conditional("et/open").unwrap().etag.as_deref(),
+        Some("\"7\""),
+        "the 304 was conditional on last_good, not the rejected download"
+    );
+    fetcher.allow_modified("et/open");
+
+    // A candidate below min_rules_ratio is rejected before a version exists.
+    config.rules.sources[1].enabled = false;
+    config.rules.min_rules_ratio = 0.9;
+    fetcher.set("et/open", single_feed(2));
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("below"), "{error}");
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+
+    // Failed rules reported by -T are rejected before the switch.
+    config.suricata.binary = partial_binary;
+    config.rules.sources[1].enabled = true;
+    config.rules.min_rules_ratio = 0.5;
+    fetcher.set("et/open", feed(4));
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("max_failed_rules"), "{error}");
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+    config.suricata.binary = good_binary.clone();
+
+    // A reload failure deletes the candidate and keeps only accepted versions.
+    config.rules.sources[1].enabled = true;
+    config.rules.min_rules_ratio = 0.5;
+    fetcher.set("et/open", feed(3));
+    sender.fail_reload(true);
+    let before = versions::list_versions(&config.rules.rules_dir)
+        .unwrap()
+        .len();
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("reload failed"), "{error}");
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+    assert_eq!(
+        versions::list_versions(&config.rules.rules_dir)
+            .unwrap()
+            .len(),
+        before,
+        "the rejected version directory is removed"
+    );
+    assert!(
+        versions::previous_version(&config.rules.rules_dir)
+            .unwrap()
+            .is_none()
+    );
+
+    // Recovery, then a real rollback target exists.
+    sender.fail_reload(false);
+    let second = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let second_version = second.version.clone().unwrap();
+    assert_ne!(first_version, second_version);
+    let rolled = run_rollback(&config, store.pool(), None, &sender)
+        .await
+        .unwrap();
+    assert_eq!(rolled.version.as_deref(), Some(first_version.as_str()));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

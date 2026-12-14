@@ -18,11 +18,11 @@ use tracing::{error, info, warn};
 use crate::config::Config;
 use crate::store::ClickHouseStore;
 use crate::store::SqliteStore;
-use crate::telemetry::{RuleSourceState, RuleState, Telemetry};
+use crate::telemetry::{RuleAlert, RuleSourceState, RuleState, Telemetry};
 
 use super::reload::CommandSocket;
 use super::source::HttpFetcher;
-use super::{UpdateOptions, read_status, run_update, write_status};
+use super::{RuleAlertSink, UpdateOptions, read_status, run_update, write_status};
 
 /// Delays for the 2nd, 3rd and 4th attempt (initial failure = attempt 1).
 pub const RETRY_DELAYS: [Duration; 3] = [
@@ -66,7 +66,12 @@ impl Schedule {
     /// Next daily slot strictly after `after`, with the configured jitter.
     #[must_use]
     pub fn next(&self, after: DateTime<Utc>) -> DateTime<Utc> {
-        self.next_with_jitter(after, jitter_secs())
+        let jitter = if self.jitter_secs == 0 {
+            0
+        } else {
+            fastrand::u64(0..=self.jitter_secs)
+        };
+        self.next_with_jitter(after, jitter)
     }
 
     /// Next daily slot with an explicit jitter, for tests.
@@ -121,14 +126,6 @@ pub fn retry_delay(failures: u32) -> Option<Duration> {
         .copied()
 }
 
-/// Random jitter in seconds, derived from the clock.
-fn jitter_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos() as u64)
-        .unwrap_or(0)
-}
-
 /// Schedule computation failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ScheduleError {
@@ -149,6 +146,7 @@ pub async fn run(
     config: Arc<Config>,
     clickhouse: Arc<ClickHouseStore>,
     telemetry: Arc<Telemetry>,
+    alert_sink: Arc<dyn RuleAlertSink>,
     mut stop: watch::Receiver<bool>,
 ) {
     let schedule = match Schedule::from_config(&config.rules) {
@@ -186,6 +184,7 @@ pub async fn run(
             None,
         ))
         .await;
+    let mut alerted = false;
 
     loop {
         if *stop.borrow() {
@@ -214,7 +213,7 @@ pub async fn run(
 
         let outcome = run_update(
             &config,
-            sqlite.pool(),
+            Some(sqlite.pool()),
             Some(clickhouse.as_ref()),
             &fetcher,
             &sender,
@@ -232,6 +231,7 @@ pub async fn run(
 
         match outcome {
             Ok(outcome) => {
+                alerted = false;
                 info!(
                     target: "sentinel::rules",
                     "rule update finished: version {} ({} rules, {} changes)",
@@ -242,7 +242,84 @@ pub async fn run(
             }
             Err(err) => {
                 warn!(target: "sentinel::rules", "rule update failed: {err:#}");
+                let failures = status.consecutive_failures;
+                if failures >= ERROR_AFTER_FAILURES && !alerted {
+                    let alert = build_alert(&status, &err);
+                    error!(
+                        target: "sentinel::rules",
+                        "rule source failed {} consecutive times: {}",
+                        alert.consecutive_failures,
+                        alert.last_error
+                    );
+                    telemetry.record_rule_alert(alert.clone()).await;
+                    alert_sink.deliver(&alert).await;
+                    alerted = true;
+                }
             }
+        }
+    }
+}
+
+fn build_alert(status: &super::RuleStatus, error: &anyhow::Error) -> RuleAlert {
+    let source = status
+        .sources
+        .iter()
+        .find(|source| source.status == "failed")
+        .map(|source| source.name.clone())
+        .unwrap_or_else(|| "pipeline".to_owned());
+    RuleAlert {
+        source,
+        consecutive_failures: status.consecutive_failures,
+        last_error: error.to_string(),
+        next_retry: status.next_retry,
+    }
+}
+
+/// Supervise [`run`]: if the task panics or returns, log it and restart once
+/// with a 30 second pause. A second exit stops the supervisor.
+pub async fn supervise(
+    config: Arc<Config>,
+    clickhouse: Arc<ClickHouseStore>,
+    telemetry: Arc<Telemetry>,
+    alert_sink: Arc<dyn RuleAlertSink>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut restarts = 0u32;
+    loop {
+        let mut task = tokio::spawn(run(
+            Arc::clone(&config),
+            Arc::clone(&clickhouse),
+            Arc::clone(&telemetry),
+            Arc::clone(&alert_sink),
+            stop.clone(),
+        ));
+        tokio::select! {
+            _ = stop.changed() => {
+                task.abort();
+                let _ = task.await;
+                return;
+            }
+            result = &mut task => {
+                if *stop.borrow() {
+                    return;
+                }
+                match result {
+                    Ok(()) => error!(target: "sentinel::rules", "rule scheduler stopped unexpectedly"),
+                    Err(err) if err.is_panic() => {
+                        error!(target: "sentinel::rules", "rule scheduler panicked: {err}")
+                    }
+                    Err(err) => error!(target: "sentinel::rules", "rule scheduler failed: {err}"),
+                }
+            }
+        }
+        if restarts >= 1 {
+            error!(target: "sentinel::rules", "rule scheduler ended twice; not restarting again");
+            return;
+        }
+        restarts += 1;
+        tokio::select! {
+            _ = stop.changed() => return,
+            () = sleep(Duration::from_secs(30)) => {}
         }
     }
 }
@@ -259,6 +336,7 @@ fn telemetry_state(
         next_run,
         next_retry: status.next_retry,
         last_error: status.last_error.clone(),
+        alerts: Vec::new(),
         sources: status
             .sources_for(&config.rules)
             .into_iter()
@@ -323,13 +401,21 @@ mod tests {
     }
 
     #[test]
-    fn jitter_is_bounded_by_the_configuration() {
-        let schedule = schedule("03:00", "UTC", 300);
-        let base = schedule.next_with_jitter(utc("2026-01-01T02:00:00Z"), 0);
-        let jittered = schedule.next_with_jitter(utc("2026-01-01T02:00:00Z"), 120);
-        assert_eq!(jittered - base, ChronoDuration::seconds(120));
-        let clamped = schedule.next_with_jitter(utc("2026-01-01T02:00:00Z"), 9999);
-        assert_eq!(clamped - base, ChronoDuration::seconds(300));
+    fn jitter_is_random_inside_the_configured_range() {
+        use std::collections::HashSet;
+        let jittered = schedule("03:00", "UTC", 300);
+        let after = utc("2026-01-01T02:00:00Z");
+        let base = jittered.next_with_jitter(after, 0);
+        let mut offsets = HashSet::new();
+        for _ in 0..200 {
+            let offset = (jittered.next(after) - base).num_seconds();
+            assert!((0..=300).contains(&offset), "offset {offset}");
+            offsets.insert(offset);
+        }
+        assert!(offsets.len() > 1, "jitter never varied: {offsets:?}");
+
+        let fixed = schedule("03:00", "UTC", 0);
+        assert_eq!(fixed.next(after), base);
     }
 
     #[test]
@@ -339,6 +425,25 @@ mod tests {
         assert_eq!(retry_delay(2), Some(Duration::from_secs(3600)));
         assert_eq!(retry_delay(3), Some(Duration::from_secs(21_600)));
         assert_eq!(retry_delay(4), None);
+    }
+
+    #[test]
+    fn a_third_failure_alert_names_the_failed_source() {
+        let mut status = super::super::RuleStatus {
+            consecutive_failures: 3,
+            next_retry: Some(utc("2026-01-01T04:00:00Z")),
+            ..super::super::RuleStatus::default()
+        };
+        status.sources.push(super::super::SourceStatus {
+            name: "et/open".to_owned(),
+            status: "failed".to_owned(),
+            ..super::super::SourceStatus::default()
+        });
+        let alert = build_alert(&status, &anyhow::anyhow!("boom"));
+        assert_eq!(alert.source, "et/open");
+        assert_eq!(alert.consecutive_failures, 3);
+        assert_eq!(alert.last_error, "boom");
+        assert_eq!(alert.next_retry, status.next_retry);
     }
 
     #[test]

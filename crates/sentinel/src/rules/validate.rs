@@ -94,7 +94,10 @@ pub fn failed_rules_in(text: &str) -> Option<u32> {
 
 fn truncate(mut message: String) -> String {
     if message.len() > MESSAGE_LIMIT {
-        message.truncate(MESSAGE_LIMIT);
+        // `truncate` panics when the index is not a UTF-8 boundary; Suricata
+        // error text can contain non-ASCII paths or rule text.
+        let boundary = message.floor_char_boundary(MESSAGE_LIMIT);
+        message.truncate(boundary);
         message.push('…');
     }
     message
