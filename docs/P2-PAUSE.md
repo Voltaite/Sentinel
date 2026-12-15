@@ -2,6 +2,10 @@
 
 P2 核心 IDS MVP 在门禁 G2 基本成立的节点暂停，未开 PR、未合并 main。本文件记录暂停时的实际状态，供几天后接着做。
 
+> **2026-12-15 已恢复**，下面的「未完成 / 已知问题」是暂停时的快照。恢复后的补审修复、
+> `/sensor` pcap 指标接线、P2 尾巴四项取舍已写进 `CONTEXT.md` 的「P2 补审收口」一节；
+> 审查覆盖缺口已补两路独立三轨审查并修复 8 个 blocker 与一批 major。
+
 ## 分支与提交
 
 - 分支 `p2-mvp`，HEAD `f45d65c`，已推送 `origin/p2-mvp`；`main` 仍是 `7ba1a5c`（P1 骨架）。
@@ -36,7 +40,7 @@ P2 核心 IDS MVP 在门禁 G2 基本成立的节点暂停，未开 PR、未合�
 按优先级，恢复后第一件应做的事是补审，不是继续加功能。
 
 1. **审查覆盖缺口（最重要）**：`f45d65c` 里的认证、syslog、HTTP 接口面三片只有实现方自证 + 一次全量 CI，**没有独立的 Saturn 三轨审查**。规则第三轮同样只经过第二轮审查、第三轮未复审。
-2. `/api/v1/sensor` 的 `pcap` 字段返回 `null`：`api/system.rs` 的 `install_pcap_metrics()` 注入点需要在 `server::serve` 里调用一次（并行冲突区未接线）。
+2. ~~`/api/v1/sensor` 的 `pcap` 字段返回 `null`~~（已解决）：`server::serve` 启动 `PcapService` 后调用 `api::system::install_pcap_metrics()`，`pcap.enabled=true` 时返回 `PcapStatus`，关闭时仍为 `null`。
 3. 缺 `GET /api/v1/dashboard`；`PATCH /api/v1/settings` 返回 501（配置热改/`config_versions` 未实现）。
 4. 写接口无 CSRF 校验；cookie 无 `Secure`；登录无限速；未知用户名不做 dummy 哈希（有时序差异）。`require_auth=true` 下现有 WebUI 两页会 401，登录页属 P3。
 5. `pcap.full_capture_ring` 配置保留但未实现（启动只 warn）。
@@ -47,7 +51,7 @@ P2 核心 IDS MVP 在门禁 G2 基本成立的节点暂停，未开 PR、未合�
 ## 恢复时的顺序
 
 1. 补审 `f45d65c` 三片 + 规则第三轮（Saturn 三轨），修 blocker。
-2. 接线 `/sensor` pcap 指标（`install_pcap_metrics`）。
+2. ~~接线 `/sensor` pcap 指标（`install_pcap_metrics`）~~（已完成）。
 3. 有真实 SPAN 镜像口时做硬件采集验证：AF_XDP 优先、回退路径、300 Mbps × 1 小时丢包统计（PLAN G0 的性能门）。
 4. 收 P2 尾巴：dashboard、设置热改（或明确推迟到 P4）、CSRF。
 5. 再进 P3（WebUI 登录与 triage）。

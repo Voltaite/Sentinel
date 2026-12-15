@@ -92,7 +92,8 @@
   accepted。
 - **`rule_sids` 只在最终接受的版本上写**：`suricata -T` 失败、reload 失败或
   失败规则超阈值回滚时都不写候选集，避免把没上线的 SID 带进富化。回滚成功
-  后用上一版 `rules.jsonl` 再 upsert。已被上游删除的旧 SID 不会自动清理。
+  后用上一版 `rules.jsonl` 再 upsert。已被上游删除的旧 SID 会在同一个 SQLite
+  事务里随 upsert 一并删除（见下方补审收口一节）。
 - **abuse.ch Auth-Key 不进 URL**：`[[rules.sources]]` 用独立 `auth_key`
   发送 `Auth-Key` 请求头；`SourceState`、`status.json`、manifest、
   `rule_sources`/`rule_updates`、`--json` 和日志里的 URL 一律去掉 query（以及
@@ -203,14 +204,19 @@
   做数据迁移，不在 P2 范围。
 - **认证顺序是 bearer 优先、cookie 次之**：有 `Authorization: Bearer` 就
   只认 token，不再回退 cookie；两者都没有才 401。会话 cookie 名
-  `sentinel_session`，属性 `HttpOnly; SameSite=Lax; Path=/; Max-Age=...`；
-  P2 的 serve 只监听 HTTP/本机，所以没有 `Secure`，放到 TLS 反代后应补上。
+  `sentinel_session`，属性 `HttpOnly; SameSite=Lax; Path=/; Max-Age=...`，
+  默认还带 `Secure`（`[auth].cookie_secure` 默认 true；本地 HTTP 调试可设
+  false）。CSRF token = `sha256("sentinel-csrf:" + 会话 secret)`，登录响应
+  返回 `csrf_token` 并同时下发非 HttpOnly 的 `sentinel_csrf` cookie；cookie
+  认证的非 GET/HEAD/OPTIONS 请求必须带 `X-CSRF-Token`（否则 403
+  `csrf_failed`），Bearer 与 `/auth/login` 豁免。
 - **公开路径只有三个**：`GET /api/v1/health`、`GET /api/v1/openapi.json`、
   `POST /api/v1/auth/login`。其余 `/api/v1/*` 都要认证，包括未知路径的
   fallback（未认证先 401，不泄露路由表）。`POST /auth/logout` 任何已认证
   角色都能调用，方便 viewer 自己退出。
 - **RBAC 矩阵**：`viewer` 只读（GET/HEAD）；`analyst` 额外允许
   `/api/v1/alerts*` 与 `/api/v1/suppressions*` 的非 GET 写（triage、抑制）；
+  `/api/v1/audit*` 与 `/api/v1/settings*` 连读也要求 `admin`；
   其余写操作（用户、token、设置、规则更新/回滚、资产写）一律 `admin`。
   已认证但越权是 403，未认证是 401，两者都用 `{"error":{...}}` 信封。
 - **token scope 只降不升**：`read` scope 的 token 即使属于 admin 也按
@@ -219,16 +225,17 @@
 - **会话与 token 都只存哈希**：`sessions.token_hash` 和
   `api_tokens.token_hash` 是 `sha256(secret)` 的小写 hex；明文只在
   登录响应（cookie）和 `sentinel user token create` 的 stdout 出现一次。
-  会话每次使用刷新 `updated_at`（即最后使用时间）；过期会话在下次被看到
-  时直接删除，不做后台清扫。token 的 `last_used_at` 同样在认证时更新。
+  会话/token 的最后使用时间更新节流为 60s 一次；`serve` 启动时清理过期
+  sessions 与 tokens，`list_tokens` 过滤过期，会话被看到过期时也会删除。
 - **口令是 Argon2id PHC 字符串**：成本和迭代取 `[auth].argon2_memory_kib` /
   `argon2_iterations`，盐每次随机。PHC 自带参数，所以调高配置后旧哈希
   仍可验证，下次改密才升到新成本。
 - **审计落 `audit_log`**：migration 0003 给它加了 `result` 与 `source_ip`
   两列。记录的动作是 `auth.login`（成功/失败）、`auth.logout`、
   `token.create`/`token.delete`、`user.create`/`user.password`/
-  `user.disable`。HTTP 侧来源地址取连接对端，取不到时退回
-  `X-Forwarded-For`/`X-Real-IP`；CLI 写 `source_ip='cli'` 且 `actor_id`
+  `user.disable`。HTTP 侧来源地址默认只用连接对端（`ConnectInfo`）；只有
+  对端落在 `[auth].trusted_proxies` 里时才取 `X-Forwarded-For` 最右侧非可信
+  跳，不再使用 `X-Real-IP`；CLI 写 `source_ip='cli'` 且 `actor_id`
   为空（本地命令没有 HTTP 身份）。认证路径上的审计写入失败只记 error，
   不把登录一并失败掉。
 - **`require_auth=false` 是显式降级**：所有请求按匿名 admin 放行，`serve`
@@ -240,3 +247,128 @@
 - **初始化没有默认账号**：`serve` 不会自动建 admin。首次使用先
   `sentinel user add <name> --role admin`，口令走交互或
   `--password-stdin`；没有明文口令参数，避免进 shell history。
+
+## P2 补审收口（恢复 P2 后的修复轮）
+
+补审针对 `f45d65c` 的认证、syslog、HTTP 接口面与规则第三轮做了独立三轨审查，
+以下是结论落地后的约定。
+
+### 认证与平台层
+
+- **登录限速**是进程内存计数，键 `(username, client_ip)`：默认 5 次失败 / 10
+  分钟窗口 → 锁 5 分钟，429 + `Retry-After`，审计结果 `rate_limited`；成功登录
+  清零；重启清零。参数 `[auth].login_max_attempts`/`login_window_secs`/
+  `login_lockout_secs`。
+- **账号枚举与时序**：未知用户、禁用账号、错误口令统一返回
+  `invalid username or password`（401）；未知用户也跑一次固定成本 dummy
+  Argon2id，拉平时延。禁用账号不再单独报文案。
+- **/audit* 与 /settings* 读写都只给 admin**（原先 docs 写 admin、实现却按 GET
+  放行所有角色，已对齐）。`/auth/me` 额外返回 `effective_role`（read token
+  被压到 viewer 后的实际角色）与 `token_scope`。
+- **失败/限速登录的审计**统一 `actor_id=NULL, object_id=username`；成功登录
+  `actor_id=user_id, object_id=username`。
+- **凭据边界**：session TTL 上限 525600 分钟、token TTL 上限 3650 天；
+  `ttl_days=0` 或溢出返回 400（不再静默变成立即过期）。
+- **改密与禁用**在同一事务撤销该用户全部 sessions 与 API tokens；token 删除
+  API 允许 admin 删任意、其他角色删自己的；CLI 增加 `user token list`/`delete`
+  与 `user reset <name>`（打印一次性临时口令，随后撤销其会话与 token）。
+  `[auth].password_min_length`（默认 8，0 不限）在 `user add/passwd/reset`
+  校验。开放模式（`require_auth=false`）下匿名主体的 token 写返回 403
+  `anonymous`，不再触发外键错误。
+- **CSRF**：见上「认证顺序」条目。`X-CSRF-Token` 与签名用常量时间比较；登出
+  等 cookie 写请求同样需要 token。
+- **SSE 凭证复查**：`/stream/alerts` 每连接每 30s 复查 session/token 仍存在、
+  未过期、用户未禁用，失效即断开（流内自实现 SQLite 复查，未依赖 auth 函数）。
+
+### syslog
+
+- **关闭顺序**：syslog 的停止信号与 writer 的 stop 解耦；先等 writer 与规则
+  任务结束并 drop sender，再 `shutdown(6s)`，runner 排空到队列空或 deadline，
+  超时则 `abort()` 并统计剩余。默认 `retry_attempts=2`、`timeout_ms=2000`、
+  `retry_backoff_ms=500`，最坏 4.5s ≤ 6s 预算。`send_test` 有总 deadline 并
+  遍历全部解析地址。
+- **抑制过滤**：外发前经 `SuppressionFilter`（SQLite `suppressions`，启动加载
+  + 15s 刷新）按 category / tags / mitre_tactic（id 与 name）/ signature（id
+  与文本）匹配并忽略过期规则；被抑制的告警不入队、不计 `syslog_dropped`。
+  已确认/已关闭的 triage 状态暂不过滤。
+- **指标**：`/sensor` 的 ingest 块增加 `syslog_sent`/`syslog_dropped`/
+  `syslog_closed`/`syslog_send_failures`；`syslog_dropped` 只表示队列满，
+  `syslog_closed` 表示 sender 已停或关闭超时的残余。
+- **/settings/syslog/test** 用 throwaway sender 直接 `send_test()`（不启动完整
+  service，避免 `send_test_on_start` 再发一条），审计按真实结果记
+  success/failure（失败返回 503）。`FanoutAlertSink` 并行投递各 sink 并各套
+  5s 超时。
+
+### 规则管理
+
+- **重定向与 SSRF**：手动跟随重定向，每跳要求目标为 https（除非
+  `rules.allow_insecure_http=true`），拒绝回环/私有/链路本地/ULA/未指定地址，
+  域名解析后再校验一次；`Auth-Key` 仍只对同 origin 发送。`rules.sources[].url`
+  的 query 含 `auth/key/token/secret/password/sig` 类参数在运行时直接报错并
+  提示改用 `auth_key`（尚未前移到配置校验）。
+- **CH 写入超时与总预算**：`ClickHouseStore` 的查询/插入统一用
+  `tokio::time::timeout(operation_timeout_ms)` 包住（迁移锁查询与
+  `insert_row` 都在内）；`run_update`/`run_rollback` 外层 15 分钟总预算，超时
+  先释放 `.lock` 再记失败。
+- **`rule_sids` 整集合一个 SQLite 事务**：upsert 与 stale SID 删除在同一次
+  commit（原分块删已移除）。
+- **解压上限**：所有 tar 成员（含被跳过的）先按 header size 预检累计 512 MiB
+  与 10000 成员上限，gzip 实际解压输出再由计数 reader 限制（单成员 64 MiB）。
+- **`--check` 真正只读**：`load_state(read_only=true)` 遇损坏状态文件只 warn 不
+  改名 `.bad`；URL 变化只读路径不清缓存；不取锁、不写状态/CH/版本。
+- **`verify_current` 取非阻塞 `RulesLock`**，被占用就跳过记 debug；`run_update`
+  已持锁时走内部 locked 版本。回滚失败切回 current 后用 current manifest 的
+  `rules_total` 作 reload 期望条数。
+- **`reload_and_inspect`** 的 `ruleset-stats`/`ruleset-failed-rules` 都套
+  `reload_settle_ms` 剩余预算，不再各吃 180s 命令超时。
+- **版本**按 manifest `created_at` 排序（不是目录名）；`prune` 同时清掉缺
+  manifest/rules 的半成品目录。
+- **迁移锁**：claim 未可见时 200ms→2s 退避；锁表 `updated_at DateTime64(9)`
+  （旧表自动 `ALTER`），锁查询带操作超时，按 `(updated_at DESC, owner DESC)`
+  选行。
+- **对外错误摘要化**：`/rules` 与状态文件里只存顶层摘要，完整 anyhow 链写日志。
+- **已知限制**：单源第三次失败告警的去重集合在进程内存，`serve` 重启后同一
+  failure streak 会再发一次；要跨重启去重可在 `status.json` 记录上次告警时的
+  `consecutive_failures`。`rules_dir` 上的 `flock` 要求本地文件系统（NFS 不
+  可靠）。
+
+### HTTP 接口面
+
+- **告警详情默认窗口是条件性的**：只有不传 `sensor_id` 时才默认最近 7 天
+  （`alert_id` 无索引）；传 `sensor_id` 走 `(sensor_id, ts)` 排序键前缀，不套
+  默认窗口；更早的无 sensor 查询要显式 `from`/`to`。`/related`、`/timeline`、
+  `/pcap?alert_id=` 共用同一查找。`from<to` 在所有带区间的端点统一 400。
+- **keyset 游标含 `sensor_id`**：alerts 用 `micros:alert_id:sensor_id`，
+  flows/events 用 `micros:flow_id:sensor_id`，pcap 用
+  `micros:flow_id:signature_id:sensor_id`；`ORDER BY` 以 `(ts, id, sensor_id)`
+  降序，避免多 sensor 相同 `(ts, id)` 边界跳行/重复。
+- **SSE 用「水位 + 30s 宽限期」**：poller 每轮重扫 watermark 前 30s 并按
+  `(ts, sensor_id, alert_id)` 去重；更老的延迟/spool 告警不补发，走 `/alerts`。
+  未知/过旧的 `Last-Event-ID` 先发 `lag {"skipped": buffer.len()}` 再重放缓冲。
+- **`/related` 与 `/timeline`** 四组/五表并发查询，每组 `LIMIT 200`，响应带
+  `truncated`，整个请求套单次 `operation_timeout_ms` 预算。
+- **PCAP 列表只给相对路径**（相对 `pcap.flows_dir`），越界路径只回文件名；
+  下载仍按内部路径校验并做 inode/dev 复核。`alert_id` 不存在 404、存在但无
+  捕获 200 空列表。
+- **规则任务槽有 Drop 兜底**（panic 或取消也置 failed）；任务状态只在进程内，
+  重启丢失，持久结果看 `status`。`/rules/sources` 暴露 `consecutive_failures`
+  与 `next_retry`，`POST /rules/update?force=true` 透传 `--force`。
+- **错误信封统一**：JSON body 拒绝、路径参数拒绝、405 都回
+  `{"error":{"code","message","field"}}`；503 的 CH 网络错误只回固定文案
+  `clickhouse is unavailable`，细节只进日志。过滤参数列表（`signature_id` 等）
+  长度上限 100；`/alerts?q=` 接受但忽略（OpenAPI 已标 not implemented）。
+- **契约与路由对齐**：`tests/api_surface.rs` 里有一个「router 的 path×method
+  集合 == 生成的 OpenAPI 集合」的测试；新加端点要同时补 utoipa。
+
+### P2 尾巴四项的取舍
+
+- **CSRF、cookie `Secure`、登录限速**：P2 必须有，已实现（见上）。依据 PLAN
+  §6.10 与 §7.4/附录 C。
+- **`GET /api/v1/dashboard`**：推迟到 P3。PLAN §12.4 的 P2 任务与出口条件未列
+  它，§6.9 驾驶舱属于 P3 任务与 G3。
+- **`/settings` 配置热改 / apply / 回滚 / `config_versions`**：推迟到 P3。PLAN
+  §12.5 的「配置版本、diff、apply、回滚、drift」是 P3 任务；当前
+  `GET /api/v1/settings`（admin only）是只读摘要，`PATCH /settings` 显式返回
+  501，`config_versions` 表保持空置。
+- **`/api/v1/sensor` 的 `pcap` 块**：已接线（`install_pcap_metrics`），
+  `pcap.enabled=false` 或服务未启动时为 `null`。
