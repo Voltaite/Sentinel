@@ -85,13 +85,16 @@ facility = "local0"
 # Bounded queue; when full, alerts are dropped (counted) and stay in
 # ClickHouse.
 queue_capacity = 4096
-timeout_ms = 5000
+# One send attempt (connect plus write) is bounded by timeout_ms. With
+# retry_attempts = 2 and retry_backoff_ms = 500 the worst case per message is
+# 4.5s, below the 6s serve shutdown budget.
+timeout_ms = 2000
 # Detail-page URL in the JSON body; {alert_id} is replaced with the id.
 alert_url_template = "http://localhost:8080/alerts/{alert_id}"
 # Send one test message when `serve` starts; useful to verify the collector.
 send_test_on_start = false
 # Send attempts per message (including the first) and the first retry delay.
-retry_attempts = 3
+retry_attempts = 2
 retry_backoff_ms = 500
 
 [storage.sqlite]
@@ -134,15 +137,28 @@ command_socket = "/var/run/suricata/suricata-command.socket"
 # reload_command = "suricatasc -c reload-rules"
 
 [auth]
-# Session cookie lifetime, in minutes (8 hours).
+# Session cookie lifetime, in minutes (8 hours; max 525600).
 session_ttl_minutes = 480
-# API token lifetime, in days.
+# API token lifetime, in days (max 3650). Per-token `ttl_days` must be > 0.
 token_ttl_days = 90
 # Argon2id memory cost in KiB (19 MiB) and iteration count.
 argon2_memory_kib = 19456
 argon2_iterations = 2
-# Require authentication for /api/v1. The middleware lands in the next slice.
+# Require authentication for /api/v1. false is for local development only.
 require_auth = true
+# Login throttling per (username, client_ip): 5 failures in 10 minutes lock
+# the pair for 5 minutes (429 + Retry-After).
+login_max_attempts = 5
+login_window_secs = 600
+login_lockout_secs = 300
+# Add `Secure` to session and CSRF cookies. Set false only for plain-HTTP
+# local testing (production should keep true, behind TLS or a TLS proxy).
+cookie_secure = true
+# Proxy IPs/CIDRs allowed to supply X-Forwarded-For. Empty trusts only the
+# direct peer address; behind a reverse proxy list its address/CIDR here.
+trusted_proxies = []
+# Minimum password length enforced by `sentinel user add/passwd`; 0 disables.
+password_min_length = 8
 
 [geoip]
 # Directory searched for *.mmdb files (MaxMind GeoLite2 or DB-IP Lite; the

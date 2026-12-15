@@ -13,6 +13,10 @@ use sqlx::SqlitePool;
 use utoipa::ToSchema;
 
 use crate::auth::{AuthError, AuthVia, Principal, Role, timestamp};
+use crate::config::MAX_AUTH_TOKEN_TTL_DAYS;
+
+/// Minimum interval between `last_used_at` writes for an actively used token.
+const TOUCH_INTERVAL_SECS: i64 = 60;
 
 /// Prefix of an API token. It makes a leaked token recognisable in logs and
 /// scanners.
@@ -98,7 +102,9 @@ pub fn hash_secret(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
-/// Create a token row. `ttl_days == 0` means the token never expires.
+/// Create a token row. `ttl_days` must be between 1 and
+/// [`MAX_AUTH_TOKEN_TTL_DAYS`]; `0` (never expires) and overflowing values are
+/// rejected rather than silently becoming a zero-length lifetime.
 pub async fn create_api_token(
     pool: &SqlitePool,
     user_id: &str,
@@ -107,18 +113,21 @@ pub async fn create_api_token(
     ttl_days: u64,
     now: DateTime<Utc>,
 ) -> Result<CreatedToken, AuthError> {
+    if ttl_days == 0 || ttl_days > MAX_AUTH_TOKEN_TTL_DAYS {
+        return Err(AuthError::BadRequest(format!(
+            "token ttl must be between 1 and {MAX_AUTH_TOKEN_TTL_DAYS} days"
+        )));
+    }
+    let ttl_days = i64::try_from(ttl_days)
+        .map_err(|_| AuthError::BadRequest("token ttl is out of range".to_owned()))?;
+    let expiry = chrono::Duration::try_days(ttl_days)
+        .and_then(|duration| now.checked_add_signed(duration))
+        .ok_or_else(|| AuthError::BadRequest("token ttl is out of range".to_owned()))?;
     let id = uuid::Uuid::new_v4().to_string();
     let secret = generate_secret();
     let hash = hash_secret(&secret);
     let created_at = timestamp(now);
-    let expires_at = if ttl_days == 0 {
-        None
-    } else {
-        let expiry = now
-            + chrono::Duration::try_days(i64::try_from(ttl_days).unwrap_or(i64::MAX))
-                .unwrap_or_default();
-        Some(timestamp(expiry))
-    };
+    let expires_at = Some(timestamp(expiry));
 
     sqlx::query(
         "INSERT INTO api_tokens \
@@ -159,8 +168,20 @@ pub async fn load_token(
     now: DateTime<Utc>,
 ) -> Result<Option<Principal>, AuthError> {
     let hash = hash_secret(secret);
-    let row = sqlx::query_as::<_, (String, String, Option<String>, String, String, String, i64)>(
-        "SELECT t.id, t.scope, t.expires_at, u.id, u.username, u.role, u.disabled \
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+        ),
+    >(
+        "SELECT t.id, t.scope, t.expires_at, u.id, u.username, u.role, u.disabled, t.last_used_at \
          FROM api_tokens t JOIN users u ON u.id = t.user_id \
          WHERE t.token_hash = ?",
     )
@@ -168,7 +189,8 @@ pub async fn load_token(
     .fetch_optional(pool)
     .await?;
 
-    let Some((token_id, scope, expires_at, user_id, username, role, disabled)) = row else {
+    let Some((token_id, scope, expires_at, user_id, username, role, disabled, last_used_at)) = row
+    else {
         return Ok(None);
     };
     let now_text = timestamp(now);
@@ -187,12 +209,18 @@ pub async fn load_token(
         return Ok(None);
     };
 
-    sqlx::query("UPDATE api_tokens SET last_used_at = ?, updated_at = ? WHERE id = ?")
-        .bind(&now_text)
-        .bind(&now_text)
-        .bind(&token_id)
-        .execute(pool)
-        .await?;
+    let touch_cutoff = timestamp(now - chrono::Duration::seconds(TOUCH_INTERVAL_SECS));
+    if last_used_at
+        .as_deref()
+        .is_none_or(|last| last <= touch_cutoff.as_str())
+    {
+        sqlx::query("UPDATE api_tokens SET last_used_at = ?, updated_at = ? WHERE id = ?")
+            .bind(&now_text)
+            .bind(&now_text)
+            .bind(&token_id)
+            .execute(pool)
+            .await?;
+    }
 
     Ok(Some(Principal {
         user_id,
@@ -205,8 +233,13 @@ pub async fn load_token(
     }))
 }
 
-/// List one user's tokens, newest first.
-pub async fn list_tokens(pool: &SqlitePool, user_id: &str) -> Result<Vec<TokenSummary>, AuthError> {
+/// List one user's unexpired tokens, newest first.
+pub async fn list_tokens(
+    pool: &SqlitePool,
+    user_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<TokenSummary>, AuthError> {
+    let now_text = timestamp(now);
     let rows = sqlx::query_as::<
         _,
         (
@@ -219,9 +252,12 @@ pub async fn list_tokens(pool: &SqlitePool, user_id: &str) -> Result<Vec<TokenSu
         ),
     >(
         "SELECT id, name, scope, expires_at, last_used_at, created_at \
-         FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC, id DESC",
+         FROM api_tokens WHERE user_id = ? \
+           AND (expires_at IS NULL OR expires_at > ?) \
+         ORDER BY created_at DESC, id DESC",
     )
     .bind(user_id)
+    .bind(&now_text)
     .fetch_all(pool)
     .await?;
 
@@ -252,6 +288,41 @@ pub async fn delete_token(
         .execute(pool)
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Delete any user's token (admin path). Returns whether a row was removed.
+pub async fn delete_token_any(pool: &SqlitePool, token_id: &str) -> Result<bool, AuthError> {
+    let result = sqlx::query("DELETE FROM api_tokens WHERE id = ?")
+        .bind(token_id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Delete every token owned by `user_id` inside an existing transaction.
+pub async fn delete_user_tokens(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+) -> Result<u64, AuthError> {
+    let result = sqlx::query("DELETE FROM api_tokens WHERE user_id = ?")
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Delete tokens that expired at or before `now`. Returns the number removed.
+pub async fn delete_expired_tokens(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<u64, AuthError> {
+    let now_text = timestamp(now);
+    let result =
+        sqlx::query("DELETE FROM api_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?")
+            .bind(&now_text)
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected())
 }
 
 #[cfg(test)]

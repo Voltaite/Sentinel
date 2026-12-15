@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use axum::Extension;
 use axum::Json;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -15,23 +16,37 @@ use crate::auth::{ClientIp, Principal};
 use crate::server::AppState;
 
 use super::{
-    ApiError, Bind, bind_all, display_ip, encode_cursor, parse_cursor, parse_limit, parse_list,
-    parse_text, parse_time, parse_u8_list, parse_u32_list, rfc3339, serialize_u64_as_string, timed,
+    ApiError, Bind, bind_all, display_ip, parse_limit, parse_list, parse_text, parse_time,
+    parse_u8_list, parse_u32_list, rfc3339, serialize_u64_as_string, timed,
 };
 
-/// How far back `GET /alerts/{alert_id}` looks when the caller supplies
+/// How far back the alert detail lookup looks when the caller supplies
 /// neither `sensor_id` nor `from`.
 ///
 /// `alerts` is ordered by `(sensor_id, ts)` and `alert_id` has no index, so a
 /// lookup by id alone has to scan. Bounding the window to the last week keeps
 /// the scan to a handful of partitions; an older alert is reached by passing
 /// an explicit `from`/`to`, and a lookup with `sensor_id` uses the sorting-key
-/// prefix instead.
+/// prefix instead, so no default window is applied when `sensor_id` is given.
 const DETAIL_WINDOW_DAYS: i64 = 7;
 /// Default correlation window for `/related` and `/timeline` (PLAN.md §6.7).
 const DEFAULT_WINDOW_SECONDS: u32 = 3600;
-/// Rows per correlation group (PLAN.md §6.7).
-const RELATED_GROUP_LIMIT: u32 = 50;
+/// Maximum rows returned per correlation group.
+const RELATED_GROUP_LIMIT: u32 = 200;
+/// Maximum rows returned per event table in the merged timeline.
+const TIMELINE_TABLE_LIMIT: u32 = 200;
+/// Maximum number of comma separated values accepted by one filter.
+const MAX_FILTER_VALUES: usize = 100;
+
+/// Wrap a JSON extractor rejection in the API error envelope.
+pub(crate) fn body_error(rejection: JsonRejection) -> ApiError {
+    ApiError::invalid_argument("body", rejection.body_text())
+}
+
+/// Wrap a path extractor rejection in the API error envelope.
+pub(crate) fn path_error(field: &str, rejection: PathRejection) -> ApiError {
+    ApiError::invalid_argument(field, rejection.body_text())
+}
 
 // --- schemas --------------------------------------------------------------
 
@@ -77,6 +92,11 @@ pub struct AlertItem {
     pub action: String,
     /// Sentinel event type (`scan_probe`, ...).
     pub event_type: String,
+    /// Rule source the matched signature came from (`et/open`, `local`, ...);
+    /// empty when the rule is not in `rule_sids`.
+    pub rule_source: String,
+    /// Rule direction (`to_server` / `to_client`); empty when unknown.
+    pub rule_direction: String,
     /// Source country; empty when GeoIP does not know the address.
     pub src_country: String,
     /// Source ASN; 0 when unknown.
@@ -135,6 +155,8 @@ pub struct AlertRelatedResponse {
     pub same_src: Vec<AlertItem>,
     /// Same sensor and the same destination address inside the window.
     pub same_dst: Vec<AlertItem>,
+    /// Whether any correlation group reached the row limit and was cut short.
+    pub truncated: bool,
 }
 
 /// One row of the merged timeline.
@@ -175,6 +197,8 @@ pub struct AlertTimelineResponse {
     pub window_seconds: u32,
     /// Events, oldest first.
     pub items: Vec<TimelineEntry>,
+    /// Whether any event table reached the row limit and was cut short.
+    pub truncated: bool,
 }
 
 /// Triage status of one alert.
@@ -227,6 +251,8 @@ pub(crate) struct AlertRow {
     severity: u8,
     action: String,
     event_type: String,
+    rule_source: String,
+    rule_direction: String,
     src_country: String,
     src_asn: u32,
     dst_country: String,
@@ -264,6 +290,8 @@ impl AlertRow {
             severity: self.severity,
             action: self.action,
             event_type: self.event_type,
+            rule_source: self.rule_source,
+            rule_direction: self.rule_direction,
             src_country: self.src_country,
             src_asn: self.src_asn,
             dst_country: self.dst_country,
@@ -298,9 +326,44 @@ impl AlertRow {
 pub(crate) const ALERT_COLUMNS: &str = "ts, sensor_id, alert_id, flow_id, community_id, \
      toString(src_ip) AS src_ip, src_port, toString(dest_ip) AS dest_ip, dest_port, \
      proto, app_proto, signature_id, signature, category, severity, action, event_type, \
+     rule_source, rule_direction, \
      src_country, src_asn, dst_country, dst_asn, mitre_tactic_id, mitre_tactic_name, \
      mitre_technique_id, mitre_technique_name, tags, cve, src_asset, dst_asset, \
      asset_group, criticality, pcap_ref";
+
+// --- keyset cursor --------------------------------------------------------
+
+/// Keyset position of the alert list: `(ts, alert_id, sensor_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AlertCursor {
+    micros: i64,
+    alert_id: u64,
+    sensor_id: String,
+}
+
+fn encode_alert_cursor(micros: i64, alert_id: u64, sensor_id: &str) -> String {
+    format!("{micros}:{alert_id}:{sensor_id}")
+}
+
+fn parse_alert_cursor(raw: &str) -> Result<AlertCursor, ApiError> {
+    let invalid =
+        || ApiError::invalid_argument("cursor", "cursor is not a valid next_cursor value");
+    let mut parts = raw.splitn(3, ':');
+    let micros = parts
+        .next()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(invalid)?;
+    let alert_id = parts
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let sensor_id = parts.next().ok_or_else(invalid)?.to_owned();
+    Ok(AlertCursor {
+        micros,
+        alert_id,
+        sensor_id,
+    })
+}
 
 // --- filters --------------------------------------------------------------
 
@@ -313,7 +376,7 @@ pub(crate) struct AlertFilters {
     pub(crate) signature_id: Vec<u32>,
     pub(crate) severity: Vec<u8>,
     pub(crate) event_type: Vec<String>,
-    pub(crate) asset: Option<String>,
+    pub(crate) asset: Vec<String>,
 }
 
 impl AlertFilters {
@@ -329,14 +392,22 @@ impl AlertFilters {
         {
             return Err(ApiError::invalid_argument("from", "from must be before to"));
         }
+        let signature_id = parse_u32_list(params, "signature_id")?;
+        check_filter_len("signature_id", signature_id.len())?;
+        let severity = parse_u8_list(params, "severity")?;
+        check_filter_len("severity", severity.len())?;
+        let event_type = parse_list(params, "event_type")?;
+        check_filter_len("event_type", event_type.len())?;
+        let asset = parse_list(params, "asset")?;
+        check_filter_len("asset", asset.len())?;
         Ok(Self {
             from,
             to,
             sensor_id: parse_text(params, "sensor_id")?,
-            signature_id: parse_u32_list(params, "signature_id")?,
-            severity: parse_u8_list(params, "severity")?,
-            event_type: parse_list(params, "event_type")?,
-            asset: parse_text(params, "asset")?,
+            signature_id,
+            severity,
+            event_type,
+            asset,
         })
     }
 
@@ -378,12 +449,39 @@ impl AlertFilters {
             conditions,
             binds,
         );
-        if let Some(asset) = &self.asset {
-            conditions.push("(src_asset = ? OR dst_asset = ?)".to_owned());
-            binds.push(Bind::Text(asset.clone()));
-            binds.push(Bind::Text(asset.clone()));
+        if !self.asset.is_empty() {
+            let placeholders = vec!["?"; self.asset.len()].join(", ");
+            conditions.push(format!(
+                "(src_asset IN ({placeholders}) OR dst_asset IN ({placeholders}))"
+            ));
+            let values = self
+                .asset
+                .iter()
+                .map(|value| Bind::Text(value.clone()))
+                .collect::<Vec<_>>();
+            binds.extend(values.clone());
+            binds.extend(values);
         }
     }
+}
+
+fn check_filter_len(field: &str, len: usize) -> Result<(), ApiError> {
+    if len > MAX_FILTER_VALUES {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} accepts at most {MAX_FILTER_VALUES} comma separated values"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_range(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Result<(), ApiError> {
+    if let (Some(from), Some(to)) = (from, to)
+        && from >= to
+    {
+        return Err(ApiError::invalid_argument("from", "from must be before to"));
+    }
+    Ok(())
 }
 
 /// `column IN (?, ?, ...)` for a non-empty list.
@@ -417,8 +515,8 @@ fn push_in_list(
         ("signature_id" = Option<String>, Query, description = "One integer or a comma separated list"),
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
         ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
-        ("asset" = Option<String>, Query, description = "Matches src_asset or dst_asset"),
-        ("q" = Option<String>, Query, description = "Accepted and ignored; full-text search is not implemented")
+        ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
     ),
     responses(
         (status = 200, description = "Alerts, newest first", body = AlertListResponse),
@@ -437,7 +535,7 @@ pub async fn list_alerts(
     let limit = parse_limit(&params, super::DEFAULT_LIMIT)?;
     let cursor = params
         .get("cursor")
-        .map(|raw| parse_cursor("cursor", raw))
+        .map(|raw| parse_alert_cursor(raw))
         .transpose()?;
     let filters = AlertFilters::from_params(&params)?;
 
@@ -445,9 +543,10 @@ pub async fn list_alerts(
     let mut binds: Vec<Bind> = Vec::new();
     filters.push(&mut conditions, &mut binds);
     if let Some(cursor) = cursor {
-        conditions.push("(toUnixTimestamp64Micro(ts), alert_id) < (?, ?)".to_owned());
+        conditions.push("(toUnixTimestamp64Micro(ts), alert_id, sensor_id) < (?, ?, ?)".to_owned());
         binds.push(Bind::Micros(cursor.micros));
-        binds.push(Bind::U64(cursor.key));
+        binds.push(Bind::U64(cursor.alert_id));
+        binds.push(Bind::Text(cursor.sensor_id));
     }
 
     let where_sql = if conditions.is_empty() {
@@ -456,7 +555,8 @@ pub async fn list_alerts(
         format!(" WHERE {}", conditions.join(" AND "))
     };
     let sql = format!(
-        "SELECT {ALERT_COLUMNS} FROM alerts{where_sql} ORDER BY ts DESC, alert_id DESC LIMIT ?"
+        "SELECT {ALERT_COLUMNS} FROM alerts{where_sql} \
+         ORDER BY ts DESC, alert_id DESC, sensor_id DESC LIMIT ?"
     );
     binds.push(Bind::U64(u64::from(limit)));
     let query = bind_all(state.store.client().query(&sql), binds);
@@ -468,7 +568,7 @@ pub async fn list_alerts(
 
     let next_cursor = if rows.len() as u32 == limit {
         rows.last()
-            .map(|row| encode_cursor(row.ts.timestamp_micros(), row.alert_id))
+            .map(|row| encode_alert_cursor(row.ts.timestamp_micros(), row.alert_id, &row.sensor_id))
     } else {
         None
     };
@@ -486,8 +586,8 @@ pub async fn list_alerts(
     tag = "alerts",
     params(
         ("alert_id" = u64, Path, description = "Suricata alert id (decimal)"),
-        ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor; uses the sorting-key prefix"),
-        ("from" = Option<String>, Query, description = "Lower bound on `ts`, RFC 3339 (default: 7 days ago)"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor; uses the sorting-key prefix and disables the default window"),
+        ("from" = Option<String>, Query, description = "Lower bound on `ts`, RFC 3339. When `sensor_id` is omitted the lookup defaults to the last 7 days; older alerts need an explicit `from`/`to`"),
         ("to" = Option<String>, Query, description = "Upper bound on `ts`, RFC 3339")
     ),
     responses(
@@ -503,12 +603,14 @@ pub async fn list_alerts(
 )]
 pub async fn get_alert(
     State(state): State<AppState>,
-    Path(alert_id): Path<u64>,
+    path: Result<Path<u64>, PathRejection>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<AlertItem>, ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
     let sensor_id = parse_text(&params, "sensor_id")?;
     let from = parse_time(&params, "from")?;
     let to = parse_time(&params, "to")?;
+    validate_range(from, to)?;
     let row = fetch_alert(&state, alert_id, sensor_id.as_deref(), from, to)
         .await?
         .ok_or_else(|| {
@@ -527,7 +629,9 @@ pub async fn get_alert(
     tag = "alerts",
     params(
         ("alert_id" = u64, Path, description = "Suricata alert id (decimal)"),
-        ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`"),
+        ("from" = Option<String>, Query, description = "Lower bound on the base alert `ts`, RFC 3339"),
+        ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339"),
         ("window_seconds" = Option<u32>, Query, description = "Correlation window around the alert (default 3600, max 86400)")
     ),
     responses(
@@ -543,93 +647,153 @@ pub async fn get_alert(
 )]
 pub async fn related_alerts(
     State(state): State<AppState>,
-    Path(alert_id): Path<u64>,
+    path: Result<Path<u64>, PathRejection>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<AlertRelatedResponse>, ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
     let sensor_id = parse_text(&params, "sensor_id")?;
+    let from_param = parse_time(&params, "from")?;
+    let to_param = parse_time(&params, "to")?;
+    validate_range(from_param, to_param)?;
     let window = parse_window(&params)?;
-    let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), None, None)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
+    let budget = super::query_timeout(&state);
 
-    let span = ChronoDuration::seconds(i64::from(window));
-    let from = base.ts - span;
-    let to = base.ts + span;
+    let response = tokio::time::timeout(budget, async {
+        let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
 
-    // Every group is restricted to the base alert's sensor and time window,
-    // so ClickHouse reads a range of the sorting key instead of the whole
-    // table; the address equality checks are answered by the bloom-filter
-    // indexes on src_ip/dest_ip.
-    let groups = vec![
-        ("flow_id = ?".to_owned(), vec![Bind::U64(base.flow_id)]),
-        (
-            "proto = ? AND alerts.src_ip = toIPv6(?) AND src_port = ? \
-             AND alerts.dest_ip = toIPv6(?) AND dest_port = ?"
-                .to_owned(),
-            vec![
-                Bind::Text(base.proto.clone()),
-                Bind::Text(base.raw_src()),
-                Bind::U16(base.src_port),
-                Bind::Text(base.raw_dest()),
-                Bind::U16(base.dest_port),
-            ],
-        ),
-        (
-            "alerts.src_ip = toIPv6(?)".to_owned(),
-            vec![Bind::Text(base.raw_src())],
-        ),
-        (
-            "alerts.dest_ip = toIPv6(?)".to_owned(),
-            vec![Bind::Text(base.raw_dest())],
-        ),
-    ];
+        let span = ChronoDuration::seconds(i64::from(window));
+        let from = base.ts - span;
+        let to = base.ts + span;
+        let base_micros = base.ts.timestamp_micros();
 
-    let mut collected: Vec<Vec<AlertItem>> = Vec::with_capacity(groups.len());
-    for (predicate, predicate_binds) in groups {
-        let conditions = [
-            "sensor_id = ?".to_owned(),
-            "ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') AND \
-             fromUnixTimestamp64Micro(?, 'UTC')"
-                .to_owned(),
-            predicate,
-            "alert_id != ?".to_owned(),
-        ];
-        let mut binds = vec![
-            Bind::Text(base.sensor_id.clone()),
-            Bind::Micros(from.timestamp_micros()),
-            Bind::Micros(to.timestamp_micros()),
-        ];
-        binds.extend(predicate_binds);
-        binds.push(Bind::U64(base.alert_id));
-        binds.push(Bind::U64(u64::from(RELATED_GROUP_LIMIT)));
-
-        let sql = format!(
-            "SELECT {ALERT_COLUMNS} FROM alerts WHERE {} ORDER BY ts DESC LIMIT ?",
-            conditions.join(" AND ")
+        // Every group is restricted to the base alert's sensor and time window,
+        // so ClickHouse reads a range of the sorting key instead of the whole
+        // table; the address equality checks are answered by the bloom-filter
+        // indexes on src_ip/dest_ip. All four run concurrently under one
+        // request budget.
+        let (flow, five_tuple, src, dst) = tokio::join!(
+            related_group(
+                &state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "flow_id = ?",
+                vec![Bind::U64(base.flow_id)],
+            ),
+            related_group(
+                &state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "proto = ? AND alerts.src_ip = toIPv6(?) AND src_port = ? \
+                 AND alerts.dest_ip = toIPv6(?) AND dest_port = ?",
+                vec![
+                    Bind::Text(base.proto.clone()),
+                    Bind::Text(base.raw_src()),
+                    Bind::U16(base.src_port),
+                    Bind::Text(base.raw_dest()),
+                    Bind::U16(base.dest_port),
+                ],
+            ),
+            related_group(
+                &state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "alerts.src_ip = toIPv6(?)",
+                vec![Bind::Text(base.raw_src())],
+            ),
+            related_group(
+                &state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "alerts.dest_ip = toIPv6(?)",
+                vec![Bind::Text(base.raw_dest())],
+            ),
         );
-        let query = bind_all(state.store.client().query(&sql), binds);
-        let rows = timed(&state, "failed to query related alerts", async move {
-            query.fetch_all::<AlertRow>().await
+        let (same_flow, t1) = flow?;
+        let (same_five_tuple, t2) = five_tuple?;
+        let (same_src, t3) = src?;
+        let (same_dst, t4) = dst?;
+
+        Ok::<_, ApiError>(AlertRelatedResponse {
+            base: base.into_item(),
+            window_seconds: window,
+            same_flow,
+            same_five_tuple,
+            same_src,
+            same_dst,
+            truncated: t1 || t2 || t3 || t4,
         })
-        .await?;
-        collected.push(
-            rows.into_iter()
-                .filter(|row| row.alert_id != base.alert_id)
-                .take(RELATED_GROUP_LIMIT as usize)
-                .map(AlertRow::into_item)
-                .collect(),
-        );
-    }
+    })
+    .await
+    .map_err(|_| {
+        ApiError::unavailable(format!(
+            "related alerts query timed out after {} ms",
+            budget.as_millis()
+        ))
+    })??;
 
-    let mut groups = collected.into_iter();
-    Ok(Json(AlertRelatedResponse {
-        base: base.into_item(),
-        window_seconds: window,
-        same_flow: groups.next().unwrap_or_default(),
-        same_five_tuple: groups.next().unwrap_or_default(),
-        same_src: groups.next().unwrap_or_default(),
-        same_dst: groups.next().unwrap_or_default(),
-    }))
+    Ok(Json(response))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn related_group(
+    state: &AppState,
+    sensor_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    base_micros: i64,
+    base_alert_id: u64,
+    predicate: &str,
+    predicate_binds: Vec<Bind>,
+) -> Result<(Vec<AlertItem>, bool), ApiError> {
+    let conditions = [
+        "sensor_id = ?".to_owned(),
+        "ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') AND \
+         fromUnixTimestamp64Micro(?, 'UTC')"
+            .to_owned(),
+        // Exclude the base alert itself by `(sensor_id, ts, alert_id)`, not by
+        // id alone, so a different sensor with the same id is not dropped.
+        "NOT (toUnixTimestamp64Micro(ts) = ? AND alert_id = ?)".to_owned(),
+        predicate.to_owned(),
+    ];
+    let mut binds = vec![
+        Bind::Text(sensor_id.to_owned()),
+        Bind::Micros(from.timestamp_micros()),
+        Bind::Micros(to.timestamp_micros()),
+        Bind::Micros(base_micros),
+        Bind::U64(base_alert_id),
+    ];
+    binds.extend(predicate_binds);
+    binds.push(Bind::U64(u64::from(RELATED_GROUP_LIMIT)));
+
+    let sql = format!(
+        "SELECT {ALERT_COLUMNS} FROM alerts WHERE {} \
+         ORDER BY ts DESC, alert_id DESC, sensor_id DESC LIMIT ?",
+        conditions.join(" AND ")
+    );
+    let query = bind_all(state.store.client().query(&sql), binds);
+    let rows = timed(state, "failed to query related alerts", async move {
+        query.fetch_all::<AlertRow>().await
+    })
+    .await?;
+    let truncated = rows.len() as u32 == RELATED_GROUP_LIMIT;
+    Ok((
+        rows.into_iter().map(AlertRow::into_item).collect(),
+        truncated,
+    ))
 }
 
 /// Merge alert, flow, DNS, TLS and HTTP events of one flow into one timeline.
@@ -639,7 +803,9 @@ pub async fn related_alerts(
     tag = "alerts",
     params(
         ("alert_id" = u64, Path, description = "Suricata alert id (decimal)"),
-        ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`"),
+        ("from" = Option<String>, Query, description = "Lower bound on the base alert `ts`, RFC 3339"),
+        ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339"),
         ("window_seconds" = Option<u32>, Query, description = "Window around the alert (default 3600, max 86400)")
     ),
     responses(
@@ -655,31 +821,50 @@ pub async fn related_alerts(
 )]
 pub async fn alert_timeline(
     State(state): State<AppState>,
-    Path(alert_id): Path<u64>,
+    path: Result<Path<u64>, PathRejection>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<AlertTimelineResponse>, ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
     let sensor_id = parse_text(&params, "sensor_id")?;
+    let from_param = parse_time(&params, "from")?;
+    let to_param = parse_time(&params, "to")?;
+    validate_range(from_param, to_param)?;
     let window = parse_window(&params)?;
-    let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), None, None)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
+    let budget = super::query_timeout(&state);
 
-    let span = ChronoDuration::seconds(i64::from(window));
-    let from = base.ts - span;
-    let to = base.ts + span;
-    let sensor = base.sensor_id.clone();
-    let flow_id = base.flow_id;
+    let response = tokio::time::timeout(budget, async {
+        let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
 
-    let mut entries = query_timeline_rows(&state, &sensor, flow_id, from, to).await?;
-    entries.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.kind.cmp(&b.kind)));
+        let span = ChronoDuration::seconds(i64::from(window));
+        let from = base.ts - span;
+        let to = base.ts + span;
+        let sensor = base.sensor_id.clone();
+        let flow_id = base.flow_id;
 
-    Ok(Json(AlertTimelineResponse {
-        alert_id: base.alert_id,
-        sensor_id: base.sensor_id,
-        flow_id,
-        window_seconds: window,
-        items: entries,
-    }))
+        let (mut entries, truncated) =
+            query_timeline_rows(&state, &sensor, flow_id, from, to).await?;
+        entries.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.kind.cmp(&b.kind)));
+
+        Ok::<_, ApiError>(AlertTimelineResponse {
+            alert_id: base.alert_id,
+            sensor_id: base.sensor_id,
+            flow_id,
+            window_seconds: window,
+            items: entries,
+            truncated,
+        })
+    })
+    .await
+    .map_err(|_| {
+        ApiError::unavailable(format!(
+            "alert timeline query timed out after {} ms",
+            budget.as_millis()
+        ))
+    })??;
+
+    Ok(Json(response))
 }
 
 /// Current triage state of one alert.
@@ -697,8 +882,13 @@ pub async fn alert_timeline(
 )]
 pub async fn get_alert_state(
     State(state): State<AppState>,
-    Path(alert_id): Path<u64>,
+    path: Result<Path<u64>, PathRejection>,
 ) -> Result<Json<AlertStateResponse>, ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
+    Ok(Json(read_alert_state(&state, alert_id).await?))
+}
+
+async fn read_alert_state(state: &AppState, alert_id: u64) -> Result<AlertStateResponse, ApiError> {
     let alert_id_text = alert_id.to_string();
     let row = sqlx::query(
         "SELECT status, assignee_id, note, updated_at FROM alert_state WHERE alert_id = ?",
@@ -709,14 +899,14 @@ pub async fn get_alert_state(
     .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
 
     let Some(row) = row else {
-        return Ok(Json(AlertStateResponse {
+        return Ok(AlertStateResponse {
             alert_id: alert_id_text,
             status: "open".to_owned(),
             assignee_id: None,
             note: None,
             updated_at: None,
             found: false,
-        }));
+        });
     };
     let Ok(status) = row.try_get::<String, _>("status") else {
         return Err(ApiError::internal(
@@ -724,14 +914,14 @@ pub async fn get_alert_state(
             &"column missing",
         ));
     };
-    Ok(Json(AlertStateResponse {
+    Ok(AlertStateResponse {
         alert_id: alert_id_text,
         status,
         assignee_id: row.try_get("assignee_id").ok().flatten(),
         note: row.try_get("note").ok().flatten(),
         updated_at: row.try_get("updated_at").ok().flatten(),
         found: true,
-    }))
+    })
 }
 
 /// Acknowledge, close, mark as false positive or reopen one alert.
@@ -757,11 +947,13 @@ pub async fn get_alert_state(
 )]
 pub async fn set_alert_state(
     State(state): State<AppState>,
-    Path(alert_id): Path<u64>,
+    path: Result<Path<u64>, PathRejection>,
     Extension(principal): Extension<Principal>,
     Extension(ip): Extension<ClientIp>,
-    Json(body): Json<AlertStateRequest>,
+    payload: Result<Json<AlertStateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AlertStateResponse>), ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
+    let Json(body) = payload.map_err(body_error)?;
     const STATUSES: [&str; 4] = ["open", "acknowledged", "closed", "false_positive"];
     if !STATUSES.contains(&body.status.as_str()) {
         return Err(ApiError::invalid_argument(
@@ -809,8 +1001,42 @@ pub async fn set_alert_state(
     )
     .await;
 
-    let Json(state_body) = get_alert_state(State(state), Path(alert_id)).await?;
+    let state_body = read_alert_state(&state, alert_id).await?;
     Ok((StatusCode::OK, Json(state_body)))
+}
+
+/// `POST` alias for [`set_alert_state`] (PLAN.md §7.4 lists POST). Separate
+/// handler so the OpenAPI document declares both verbs with unique ids.
+#[utoipa::path(
+    post,
+    path = "/api/v1/alerts/{alert_id}/state",
+    tag = "alerts",
+    params(("alert_id" = u64, Path, description = "Suricata alert id (decimal)")),
+    request_body = AlertStateRequest,
+    responses(
+        (status = 200, description = "Stored state", body = AlertStateResponse),
+        (status = 400, description = "Invalid status or body", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not perform this operation", body = super::ErrorResponse),
+        (status = 500, description = "SQLite write failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn set_alert_state_post(
+    State(state): State<AppState>,
+    path: Result<Path<u64>, PathRejection>,
+    Extension(principal): Extension<Principal>,
+    Extension(ip): Extension<ClientIp>,
+    payload: Result<Json<AlertStateRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<AlertStateResponse>), ApiError> {
+    set_alert_state(
+        State(state),
+        path,
+        Extension(principal),
+        Extension(ip),
+        payload,
+    )
+    .await
 }
 
 // --- query helpers --------------------------------------------------------
@@ -830,10 +1056,16 @@ pub(crate) async fn fetch_alert(
         binds.push(Bind::Text(sensor_id.to_owned()));
     }
     // Without a sensor the sort key cannot be used, so bound the scan to a
-    // window. Callers that mean "any age" pass an explicit `from`.
-    let from = from.unwrap_or_else(|| Utc::now() - ChronoDuration::days(DETAIL_WINDOW_DAYS));
-    conditions.push("ts >= fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
-    binds.push(Bind::Micros(from.timestamp_micros()));
+    // window. With `sensor_id` the `(sensor_id, ts)` prefix narrows the scan
+    // and no default window is applied; an explicit `from`/`to` still wins.
+    let from = match (sensor_id, from) {
+        (None, None) => Some(Utc::now() - ChronoDuration::days(DETAIL_WINDOW_DAYS)),
+        (_, from) => from,
+    };
+    if let Some(from) = from {
+        conditions.push("ts >= fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
+        binds.push(Bind::Micros(from.timestamp_micros()));
+    }
     if let Some(to) = to {
         conditions.push("ts < fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
         binds.push(Bind::Micros(to.timestamp_micros()));
@@ -927,7 +1159,7 @@ async fn query_timeline_rows(
     flow_id: u64,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<TimelineEntry>, ApiError> {
+) -> Result<(Vec<TimelineEntry>, bool), ApiError> {
     /// `WHERE` shared by every table: sorting-key prefix plus the flow id.
     const WINDOW: &str = "sensor_id = ? AND ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') \
                           AND fromUnixTimestamp64Micro(?, 'UTC') AND flow_id = ?";
@@ -940,21 +1172,59 @@ async fn query_timeline_rows(
                 Bind::Micros(from.timestamp_micros()),
                 Bind::Micros(to.timestamp_micros()),
                 Bind::U64(flow_id),
+                Bind::U64(u64::from(TIMELINE_TABLE_LIMIT)),
             ],
         )
     };
 
-    let mut entries = Vec::new();
-
     let alerts = bind(format!(
         "SELECT ts, alert_id, flow_id, signature, severity, pcap_ref FROM alerts \
-         WHERE {WINDOW} ORDER BY ts ASC"
+         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
     ));
-    for row in timed(state, "failed to query the alert timeline", async move {
-        alerts.fetch_all::<TimelineAlertRow>().await
-    })
-    .await?
-    {
+    let flows = bind(format!(
+        "SELECT ts, flow_id, flow_state, bytes_toserver, bytes_toclient FROM flows \
+         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+    ));
+    let dns = bind(format!(
+        "SELECT ts, flow_id, query, query_type, rcode FROM dns \
+         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+    ));
+    let tls = bind(format!(
+        "SELECT ts, flow_id, sni, tls_version FROM tls \
+         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+    ));
+    let http = bind(format!(
+        "SELECT ts, flow_id, method, hostname, uri, status FROM http \
+         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+    ));
+
+    let (alerts, flows, dns, tls, http) = tokio::join!(
+        timed(state, "failed to query the alert timeline", async move {
+            alerts.fetch_all::<TimelineAlertRow>().await
+        }),
+        timed(state, "failed to query the flow timeline", async move {
+            flows.fetch_all::<TimelineFlowRow>().await
+        }),
+        timed(state, "failed to query the dns timeline", async move {
+            dns.fetch_all::<TimelineDnsRow>().await
+        }),
+        timed(state, "failed to query the tls timeline", async move {
+            tls.fetch_all::<TimelineTlsRow>().await
+        }),
+        timed(state, "failed to query the http timeline", async move {
+            http.fetch_all::<TimelineHttpRow>().await
+        }),
+    );
+    let alerts = alerts?;
+    let flows = flows?;
+    let dns = dns?;
+    let tls = tls?;
+    let http = http?;
+
+    let mut truncated = false;
+    let mut entries = Vec::new();
+    truncated |= alerts.len() as u32 == TIMELINE_TABLE_LIMIT;
+    for row in alerts {
         entries.push(TimelineEntry {
             ts: rfc3339(row.ts),
             kind: "alert".to_owned(),
@@ -966,15 +1236,8 @@ async fn query_timeline_rows(
         });
     }
 
-    let flows = bind(format!(
-        "SELECT ts, flow_id, flow_state, bytes_toserver, bytes_toclient FROM flows \
-         WHERE {WINDOW} ORDER BY ts ASC"
-    ));
-    for row in timed(state, "failed to query the flow timeline", async move {
-        flows.fetch_all::<TimelineFlowRow>().await
-    })
-    .await?
-    {
+    truncated |= flows.len() as u32 == TIMELINE_TABLE_LIMIT;
+    for row in flows {
         entries.push(TimelineEntry {
             ts: rfc3339(row.ts),
             kind: "flow".to_owned(),
@@ -989,15 +1252,8 @@ async fn query_timeline_rows(
         });
     }
 
-    let dns = bind(format!(
-        "SELECT ts, flow_id, query, query_type, rcode FROM dns \
-         WHERE {WINDOW} ORDER BY ts ASC"
-    ));
-    for row in timed(state, "failed to query the dns timeline", async move {
-        dns.fetch_all::<TimelineDnsRow>().await
-    })
-    .await?
-    {
+    truncated |= dns.len() as u32 == TIMELINE_TABLE_LIMIT;
+    for row in dns {
         entries.push(TimelineEntry {
             ts: rfc3339(row.ts),
             kind: "dns".to_owned(),
@@ -1009,15 +1265,8 @@ async fn query_timeline_rows(
         });
     }
 
-    let tls = bind(format!(
-        "SELECT ts, flow_id, sni, tls_version FROM tls \
-         WHERE {WINDOW} ORDER BY ts ASC"
-    ));
-    for row in timed(state, "failed to query the tls timeline", async move {
-        tls.fetch_all::<TimelineTlsRow>().await
-    })
-    .await?
-    {
+    truncated |= tls.len() as u32 == TIMELINE_TABLE_LIMIT;
+    for row in tls {
         entries.push(TimelineEntry {
             ts: rfc3339(row.ts),
             kind: "tls".to_owned(),
@@ -1029,15 +1278,8 @@ async fn query_timeline_rows(
         });
     }
 
-    let http = bind(format!(
-        "SELECT ts, flow_id, method, hostname, uri, status FROM http \
-         WHERE {WINDOW} ORDER BY ts ASC"
-    ));
-    for row in timed(state, "failed to query the http timeline", async move {
-        http.fetch_all::<TimelineHttpRow>().await
-    })
-    .await?
-    {
+    truncated |= http.len() as u32 == TIMELINE_TABLE_LIMIT;
+    for row in http {
         entries.push(TimelineEntry {
             ts: rfc3339(row.ts),
             kind: "http".to_owned(),
@@ -1052,7 +1294,7 @@ async fn query_timeline_rows(
         });
     }
 
-    Ok(entries)
+    Ok((entries, truncated))
 }
 
 /// Serialize `Option<u64>` as `Option<String>`.
@@ -1093,7 +1335,7 @@ mod tests {
             vec![
                 "ts >= fromUnixTimestamp64Micro(?, 'UTC')".to_owned(),
                 "severity IN (?, ?)".to_owned(),
-                "(src_asset = ? OR dst_asset = ?)".to_owned(),
+                "(src_asset IN (?) OR dst_asset IN (?))".to_owned(),
             ]
         );
         // from, severity x2, asset x2
@@ -1108,6 +1350,86 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn filter_lists_are_capped_at_one_hundred_values() {
+        let ok = (1..=100)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(AlertFilters::from_params(&params(&[("signature_id", &ok)])).is_ok());
+        let too_many = (1..=101)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let error = AlertFilters::from_params(&params(&[("signature_id", &too_many)])).unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        let nonsense = AlertFilters::from_params(&params(&[("severity", "1,high")])).unwrap_err();
+        assert_eq!(nonsense.status(), StatusCode::BAD_REQUEST);
+        let too_many_assets = (1..=101)
+            .map(|value| format!("asset-{value}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let error = AlertFilters::from_params(&params(&[("asset", &too_many_assets)])).unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn alert_items_include_rule_source_and_direction() {
+        let row = AlertRow {
+            ts: DateTime::from_timestamp(1_766_000_000, 0).unwrap(),
+            sensor_id: "sensor-a".to_owned(),
+            alert_id: 42,
+            flow_id: 7,
+            community_id: "1:test".to_owned(),
+            src_ip: "::ffff:10.0.0.1".to_owned(),
+            src_port: 12345,
+            dest_ip: "::ffff:10.0.0.2".to_owned(),
+            dest_port: 80,
+            proto: "TCP".to_owned(),
+            app_proto: "http".to_owned(),
+            signature_id: 9001,
+            signature: "sig".to_owned(),
+            category: "cat".to_owned(),
+            severity: 2,
+            action: "allowed".to_owned(),
+            event_type: "other".to_owned(),
+            rule_source: "local".to_owned(),
+            rule_direction: "to_server".to_owned(),
+            src_country: String::new(),
+            src_asn: 0,
+            dst_country: String::new(),
+            dst_asn: 0,
+            mitre_tactic_id: String::new(),
+            mitre_tactic_name: String::new(),
+            mitre_technique_id: String::new(),
+            mitre_technique_name: String::new(),
+            tags: Vec::new(),
+            cve: Vec::new(),
+            src_asset: String::new(),
+            dst_asset: String::new(),
+            asset_group: String::new(),
+            criticality: String::new(),
+            pcap_ref: String::new(),
+        };
+        let value = serde_json::to_value(row.into_item()).unwrap();
+        assert_eq!(value["rule_source"], "local");
+        assert_eq!(value["rule_direction"], "to_server");
+    }
+
+    #[test]
+    fn alert_cursors_include_the_sensor_id() {
+        let encoded = encode_alert_cursor(1_766_000_000_123_456, 42, "sensor-a");
+        let parsed = parse_alert_cursor(&encoded).unwrap();
+        assert_eq!(parsed.micros, 1_766_000_000_123_456);
+        assert_eq!(parsed.alert_id, 42);
+        assert_eq!(parsed.sensor_id, "sensor-a");
+        assert!(parse_alert_cursor("1:2").is_err());
+        assert!(parse_alert_cursor("nope:2:s").is_err());
+        assert!(parse_alert_cursor("1:2:s").is_ok());
+        // Sensor ids containing a colon survive splitn(3, ':').
+        assert_eq!(parse_alert_cursor("1:2:a:b").unwrap().sensor_id, "a:b");
     }
 
     #[test]

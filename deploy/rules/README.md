@@ -60,8 +60,10 @@ Suricata 规则。来源名记为 `local`，进入同一个候选集，因此同
 `sentinel.rules`。Suricata 收到 `ruleset-reload-rules` 后重新打开这个路径，
 自然读到新版本。
 
-保留最近 `rules.max_versions`（默认 5）个版本。`sentinel rules rollback`
-切到“最新的非当前版本”并 reload；reload 失败或失败规则超阈值会切回原版本。
+保留最近 `rules.max_versions`（默认 5）个版本，按 manifest 的 `created_at`
+排序取最新；缺少 `manifest.json` 或 `sentinel.rules` 的半成品目录会在
+prune 时清掉。`sentinel rules rollback` 切到按 `created_at` 最新的非当前
+accepted 版本并 reload；reload 失败或失败规则超阈值会切回原版本。
 
 ## 命令
 
@@ -100,15 +102,19 @@ Suricata 没运行时更新仍会安装新版本，但 manifest 保持
 上游合法大幅缩水时用 `sentinel rules update --force` 跳过该检查。
 
 `rules update` 和 `rules rollback` 会用 `<rules_dir>/.lock` 互斥，CLI 与
-`serve` 调度不会同时切换/删除版本。
+`serve` 调度不会同时切换/删除版本；每次更新/回滚有总时间预算，超时记为
+失败并释放锁。`rule_sids` 的 upsert 与删除旧 SID 在同一个 SQLite 事务内
+完成。`--check` 不取锁、不改任何文件（包括损坏的源状态文件只 warn 不重命名）。
 
 ## Auth-Key
 
 `[[rules.sources]]` 的 `auth_key` 作为 `Auth-Key` 请求头发送，不写进 URL。
-状态文件、manifest、ClickHouse 和 `--json` 里的 URL 会去掉 query；如果 URL
-本身带 `?auth-key=` 之类参数，会 warn 并按公开 URL 记录。HTTP 重定向手动
-跟随，只有同 scheme+host+port 才保留 `Auth-Key`。配置的 `auth_key` 不会被
-`Config` 序列化写回。
+状态文件、manifest、ClickHouse 和 `--json` 里的 URL 会去掉 query；URL 本身
+带 `?auth-key=`/`?api_key=` 之类参数会在更新时直接报错，提示改用
+`auth_key`。HTTP 重定向手动跟随：目标必须是 https（除非
+`rules.allow_insecure_http = true`），拒绝回环/私有/链路本地地址（域名会
+先解析再校验）；只有同 scheme+host+port 才保留 `Auth-Key`。配置的
+`auth_key` 不会被 `Config` 序列化写回。
 
 ## 上游可用性
 

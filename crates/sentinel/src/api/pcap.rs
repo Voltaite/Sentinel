@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 use crate::auth::{ClientIp, Principal};
 use crate::server::AppState;
 
-use super::{ApiError, Bind, bind_all, encode_cursor, parse_limit, parse_text, rfc3339, timed};
+use super::{ApiError, Bind, bind_all, parse_limit, parse_text, rfc3339, timed};
 
 /// Rows read when the caller does not page.
 const PCAP_DEFAULT_LIMIT: u32 = 50;
@@ -34,7 +34,7 @@ pub struct PcapItem {
     pub flow_id: u64,
     /// Signature of the triggering alert.
     pub signature_id: u32,
-    /// Absolute path of the `.pcap.zst` on the sensor.
+    /// Path of the `.pcap.zst` relative to `pcap.flows_dir`.
     pub path: String,
     /// Compressed size in bytes.
     pub size: u64,
@@ -79,13 +79,13 @@ struct PcapRow {
 }
 
 impl PcapRow {
-    fn into_item(self) -> PcapItem {
+    fn into_item(self, flows_dir: &Path) -> PcapItem {
         PcapItem {
+            path: relative_capture_path(&self.path, flows_dir),
             ts: rfc3339(self.ts),
             sensor_id: self.sensor_id,
             flow_id: self.flow_id,
             signature_id: self.signature_id,
-            path: self.path,
             size: self.size,
             sha256: self.sha256,
             first_pkt_ts: rfc3339(self.first_pkt_ts),
@@ -106,17 +106,17 @@ const PCAP_COLUMNS: &str = "ts, sensor_id, flow_id, signature_id, path, size, \
     tag = "pcap",
     params(
         ("flow_id" = Option<u64>, Query, description = "Only rows for this flow"),
-        ("alert_id" = Option<u64>, Query, description = "Resolve the alert's flow first, then list its captures"),
-        ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor"),
+        ("alert_id" = Option<u64>, Query, description = "Resolve the alert's flow first, then list its captures. The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor; also disables the default 7-day window for `alert_id`"),
         ("limit" = Option<u32>, Query, description = "Page size, 1-500 (default 50)", minimum = 1, maximum = 500),
         ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page")
     ),
     responses(
-        (status = 200, description = "Captures, newest first", body = PcapListResponse),
+        (status = 200, description = "Captures, newest first; empty when the alert has no extracted capture", body = PcapListResponse),
         (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
-        (status = 404, description = "The alert named by `alert_id` has no capture", body = super::ErrorResponse),
+        (status = 404, description = "The alert named by `alert_id` was not found in the lookup window", body = super::ErrorResponse),
         (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
         (status = 500, description = "ClickHouse query failed", body = super::ErrorResponse)
     ),
@@ -172,11 +172,14 @@ pub async fn list_pcap(
         binds.push(Bind::Text(sensor_id.clone()));
     }
     if let Some(cursor) = cursor {
-        conditions
-            .push("(toUnixTimestamp64Micro(ts), flow_id, signature_id) < (?, ?, ?)".to_owned());
+        conditions.push(
+            "(toUnixTimestamp64Micro(ts), flow_id, signature_id, sensor_id) < (?, ?, ?, ?)"
+                .to_owned(),
+        );
         binds.push(Bind::Micros(cursor.micros));
         binds.push(Bind::U64(cursor.flow_id));
         binds.push(Bind::U32(cursor.signature_id));
+        binds.push(Bind::Text(cursor.sensor_id));
     }
 
     let where_sql = if conditions.is_empty() {
@@ -186,7 +189,7 @@ pub async fn list_pcap(
     };
     let sql = format!(
         "SELECT {PCAP_COLUMNS} FROM pcap{where_sql} \
-         ORDER BY ts DESC, flow_id DESC, signature_id DESC LIMIT ?"
+         ORDER BY ts DESC, flow_id DESC, signature_id DESC, sensor_id DESC LIMIT ?"
     );
     binds.push(Bind::U64(u64::from(limit)));
     let query = bind_all(state.store.client().query(&sql), binds);
@@ -197,16 +200,23 @@ pub async fn list_pcap(
 
     let next_cursor = if rows.len() as u32 == limit {
         rows.last().map(|row| {
-            encode_cursor(row.ts.timestamp_micros(), row.flow_id)
-                + ":"
-                + &row.signature_id.to_string()
+            encode_pcap_cursor(&PcapCursor {
+                micros: row.ts.timestamp_micros(),
+                flow_id: row.flow_id,
+                signature_id: row.signature_id,
+                sensor_id: row.sensor_id.clone(),
+            })
         })
     } else {
         None
     };
 
+    let flows_dir = state.config.pcap.flows_dir.clone();
     Ok(Json(PcapListResponse {
-        items: rows.into_iter().map(PcapRow::into_item).collect(),
+        items: rows
+            .into_iter()
+            .map(|row| row.into_item(&flows_dir))
+            .collect(),
         next_cursor,
     }))
 }
@@ -310,6 +320,30 @@ pub async fn download_pcap(
     Ok(response.into_response())
 }
 
+/// Render a stored capture path relative to `flows_dir` so the list response
+/// never discloses the sensor's absolute filesystem layout. Relative stored
+/// paths are already relative to `flows_dir`; absolute paths outside it are
+/// reduced to their file name.
+fn relative_capture_path(stored: &str, flows_dir: &Path) -> String {
+    let path = Path::new(stored);
+    if let Ok(relative) = path.strip_prefix(flows_dir) {
+        return relative.to_string_lossy().into_owned();
+    }
+    if !path.is_absolute() {
+        return path.to_string_lossy().into_owned();
+    }
+    if let (Ok(root), Ok(canonical)) = (
+        std::fs::canonicalize(flows_dir),
+        std::fs::canonicalize(path),
+    ) && let Ok(relative) = canonical.strip_prefix(&root)
+    {
+        return relative.to_string_lossy().into_owned();
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// Resolve the stored path against `flows_dir` and open it read-only.
 ///
 /// Both the directory and the file are canonicalised; a stored path that
@@ -342,12 +376,28 @@ async fn open_capture(
     let file = tokio::fs::File::open(&canonical)
         .await
         .map_err(|err| ApiError::internal("failed to open the capture", &err))?;
-    let size = file
+    let opened = file
         .metadata()
         .await
-        .map_err(|err| ApiError::internal("failed to stat the capture", &err))?
-        .len();
-    Ok((file, size))
+        .map_err(|err| ApiError::internal("failed to stat the capture", &err))?;
+    let path_meta = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(|_| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != path_meta.dev() || opened.ino() != path_meta.ino() {
+            tracing::warn!(
+                target: "sentinel::api",
+                "capture path {} changed while it was opened",
+                canonical.display()
+            );
+            return Err(ApiError::not_found(format!(
+                "no capture for flow {flow_id}"
+            )));
+        }
+    }
+    Ok((file, opened.len()))
 }
 
 /// Copy the file into the response body in 64 KiB chunks.
@@ -377,18 +427,26 @@ async fn stream_file(
     }
 }
 
-/// `micros:flow_id:signature_id`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `micros:flow_id:signature_id:sensor_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PcapCursor {
     micros: i64,
     flow_id: u64,
     signature_id: u32,
+    sensor_id: String,
+}
+
+fn encode_pcap_cursor(cursor: &PcapCursor) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        cursor.micros, cursor.flow_id, cursor.signature_id, cursor.sensor_id
+    )
 }
 
 fn parse_pcap_cursor(raw: &str) -> Result<PcapCursor, ApiError> {
     let invalid =
         || ApiError::invalid_argument("cursor", "cursor is not a valid next_cursor value");
-    let mut parts = raw.split(':');
+    let mut parts = raw.splitn(4, ':');
     let micros = parts
         .next()
         .and_then(|value| value.parse::<i64>().ok())
@@ -401,13 +459,12 @@ fn parse_pcap_cursor(raw: &str) -> Result<PcapCursor, ApiError> {
         .next()
         .and_then(|value| value.parse::<u32>().ok())
         .ok_or_else(invalid)?;
-    if parts.next().is_some() {
-        return Err(invalid());
-    }
+    let sensor_id = parts.next().ok_or_else(invalid)?.to_owned();
     Ok(PcapCursor {
         micros,
         flow_id,
         signature_id,
+        sensor_id,
     })
 }
 
@@ -416,19 +473,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursors_keep_three_components() {
+    fn cursors_keep_four_components() {
         let cursor = PcapCursor {
             micros: 1_766_000_000_123_456,
             flow_id: 7,
             signature_id: 9001,
+            sensor_id: "sensor-a".to_owned(),
         };
-        let encoded = format!(
-            "{}:{}:{}",
-            cursor.micros, cursor.flow_id, cursor.signature_id
-        );
+        let encoded = encode_pcap_cursor(&cursor);
         assert_eq!(parse_pcap_cursor(&encoded).unwrap(), cursor);
         assert!(parse_pcap_cursor("1:2").is_err());
-        assert!(parse_pcap_cursor("1:2:3:4").is_err());
+        assert!(parse_pcap_cursor("1:2:3").is_err());
+        assert_eq!(
+            parse_pcap_cursor("1:2:3:sensor:b").unwrap().sensor_id,
+            "sensor:b"
+        );
+    }
+
+    #[test]
+    fn listed_paths_are_relative_to_flows_dir() {
+        let flows = Path::new("/var/lib/sentinel/pcap/flows");
+        assert_eq!(
+            relative_capture_path("/var/lib/sentinel/pcap/flows/2026/12/15/7.pcap.zst", flows),
+            "2026/12/15/7.pcap.zst"
+        );
+        assert_eq!(
+            relative_capture_path("2026/12/15/7.pcap.zst", flows),
+            "2026/12/15/7.pcap.zst"
+        );
+        assert_eq!(
+            relative_capture_path("/etc/passwd", flows),
+            "passwd",
+            "an outside path must not disclose its directory"
+        );
     }
 
     #[tokio::test]

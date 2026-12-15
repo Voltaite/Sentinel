@@ -310,7 +310,12 @@ pub fn list_versions(rules_dir: &Path) -> Result<Vec<VersionInfo>, VersionError>
             accepted: manifest.as_ref().is_some_and(|manifest| manifest.accepted),
         });
     }
-    result.sort_by(|a, b| b.name.cmp(&a.name));
+    result.sort_by(|a, b| match (&a.created_at, &b.created_at) {
+        (Some(a_time), Some(b_time)) => b_time.cmp(a_time).then_with(|| b.name.cmp(&a.name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.name.cmp(&a.name),
+    });
     Ok(result)
 }
 
@@ -424,6 +429,39 @@ pub fn prune(rules_dir: &Path, max_versions: usize) -> Result<Vec<String>, Versi
             source,
         })?;
         removed.push(version.name);
+    }
+    // Also remove half-written version directories left by an interrupted
+    // run (missing `sentinel.rules` or `manifest.json`). They never show up in
+    // `list_versions`, so prune is the only place that cleans them up.
+    let versions_dir = rules_dir.join("versions");
+    match fs::read_dir(&versions_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if current.as_deref() == Some(name.as_str()) || keep.contains(&name) {
+                    continue;
+                }
+                if path.join("sentinel.rules").is_file() && path.join("manifest.json").is_file() {
+                    continue;
+                }
+                fs::remove_dir_all(&path).map_err(|source| VersionError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+                removed.push(name);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(VersionError::Io {
+                path: versions_dir.display().to_string(),
+                source,
+            });
+        }
     }
     Ok(removed)
 }
@@ -688,6 +726,83 @@ mod tests {
         let dir = temp_rules("incomplete");
         fs::create_dir_all(dir.join("versions/20260101T000000Z")).unwrap();
         assert!(list_versions(&dir).unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn previous_version_orders_by_manifest_created_at_not_name() {
+        let dir = temp_rules("created-at");
+        let mut older = manifest("20260102T000000Z");
+        older.created_at = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        write_version(
+            &dir,
+            &older,
+            "alert ip any any -> any any (sid:1;)\n",
+            &[StoredRule {
+                signature_id: 1,
+                rev: Some(1),
+                source: "s".to_owned(),
+                direction: "->".to_owned(),
+                signature: None,
+            }],
+        )
+        .unwrap();
+        let mut newer = manifest("20260101T000000Z");
+        newer.created_at = DateTime::parse_from_rfc3339("2026-01-03T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        write_version(
+            &dir,
+            &newer,
+            "alert ip any any -> any any (sid:2;)\n",
+            &[StoredRule {
+                signature_id: 2,
+                rev: Some(1),
+                source: "s".to_owned(),
+                direction: "->".to_owned(),
+                signature: None,
+            }],
+        )
+        .unwrap();
+        write(&dir, "20260104T000000Z");
+        switch_current(&dir, "20260104T000000Z").unwrap();
+        // The newer manifest timestamp wins even though its directory name
+        // sorts before the older one.
+        assert_eq!(
+            previous_version(&dir).unwrap().as_deref(),
+            Some("20260101T000000Z")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_incomplete_directories() {
+        let dir = temp_rules("prune-incomplete");
+        write(&dir, "20260101T000000Z");
+        fs::create_dir_all(dir.join("versions/20260102T000000Z")).unwrap();
+        fs::write(
+            dir.join("versions/20260102T000000Z/sentinel.rules"),
+            "alert ip any any -> any any (sid:2;)\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("versions/20260103T000000Z")).unwrap();
+        fs::write(dir.join("versions/20260103T000000Z/manifest.json"), b"{}").unwrap();
+        switch_current(&dir, "20260101T000000Z").unwrap();
+
+        let removed = prune(&dir, 5).unwrap();
+        assert!(
+            removed.contains(&"20260102T000000Z".to_owned()),
+            "{removed:?}"
+        );
+        assert!(
+            removed.contains(&"20260103T000000Z".to_owned()),
+            "{removed:?}"
+        );
+        assert!(!dir.join("versions/20260102T000000Z").exists());
+        assert!(!dir.join("versions/20260103T000000Z").exists());
+        assert!(dir.join("versions/20260101T000000Z").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

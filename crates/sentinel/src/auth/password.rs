@@ -5,6 +5,8 @@
 //! (`$argon2id$v=19$m=19456,t=2,p=1$...`), which carry their own parameters:
 //! verification therefore keeps working after the configured cost is raised.
 
+use std::sync::LazyLock;
+
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -29,11 +31,47 @@ impl PasswordConfig {
     }
 }
 
+/// Generate a random temporary password for `sentinel user reset`.
+///
+/// It is at least 16 characters and at least `min_length` when that is larger;
+/// the result uses lowercase hex so every character is unambiguous.
+#[must_use]
+pub fn generate_temporary_password(min_length: u32) -> String {
+    use argon2::password_hash::rand_core::{OsRng, RngCore};
+
+    let length = usize::try_from(min_length.max(16)).unwrap_or(usize::MAX);
+    let mut bytes = vec![0u8; length.div_ceil(2)];
+    OsRng.fill_bytes(&mut bytes);
+    let mut password = hex::encode(bytes);
+    password.truncate(length);
+    password
+}
+
 /// Hash `password` with a fresh random salt.
 pub fn hash_password(config: PasswordConfig, password: &str) -> Result<String, AuthError> {
     let salt = SaltString::generate(&mut OsRng);
     let hash = config.argon2()?.hash_password(password.as_bytes(), &salt)?;
     Ok(hash.to_string())
+}
+
+/// A fixed-cost Argon2id hash verified for unknown usernames so a missing
+/// account takes the same time as a wrong password.
+static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
+    hash_password(
+        PasswordConfig {
+            memory_kib: 19_456,
+            iterations: 2,
+        },
+        "sentinel-unknown-user-dummy-password",
+    )
+    .expect("fixed Argon2id parameters are valid")
+});
+
+/// Burn one Argon2id verification for a username that does not exist.
+///
+/// The result is discarded; only the constant cost matters.
+pub fn verify_dummy_password(password: &str) {
+    let _ = verify_password(&DUMMY_HASH, password);
 }
 
 /// Verify `password` against a stored PHC string.

@@ -68,7 +68,11 @@ export interface paths {
         /** Current triage state of one alert. */
         get: operations["get_alert_state"];
         put?: never;
-        post?: never;
+        /**
+         * `POST` alias for [`set_alert_state`] (PLAN.md §7.4 lists POST). Separate
+         *     handler so the OpenAPI document declares both verbs with unique ids.
+         */
+        post: operations["set_alert_state_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -136,7 +140,11 @@ export interface paths {
         delete: operations["delete_asset"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * `PATCH` alias for [`update_asset`]. Separate handler so the OpenAPI
+         *     document declares both PUT and PATCH with unique operation ids.
+         */
+        patch: operations["update_asset_patch"];
         trace?: never;
     };
     "/api/v1/assets/{id}/networks": {
@@ -199,7 +207,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Sign in with a username and password; sets the session cookie. */
+        /** Sign in with a username and password; sets the session and CSRF cookies. */
         post: operations["login"];
         delete?: never;
         options?: never;
@@ -269,7 +277,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Delete one of the caller's API tokens. */
+        /**
+         * Delete an API token: admins may delete anyone's token, other roles only
+         *     their own.
+         */
         delete: operations["delete_token"];
         options?: never;
         head?: never;
@@ -415,7 +426,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Switch back to the previous accepted version, in the background. */
+        /**
+         * Switch back to the previous accepted version, in the background.
+         *     Task state is in-process and cleared by a restart.
+         */
         post: operations["rollback_rules"];
         delete?: never;
         options?: never;
@@ -458,7 +472,9 @@ export interface paths {
          *     endpoint; a second trigger while one runs is a 409.
          *
          *     `?check=true` runs the read-only variant: no status file, no version
-         *     directory, no ClickHouse rows.
+         *     directory, no ClickHouse rows. `?force=true` skips the
+         *     `rules.min_rules_ratio` guard. Task state is in-process and cleared by a
+         *     restart; the persisted result remains in the status fields.
          */
         post: operations["update_rules"];
         delete?: never;
@@ -513,10 +529,11 @@ export interface paths {
         put?: never;
         /**
          * Send one test message to the configured syslog collector.
-         * @description Builds a throwaway sender from the current `[syslog]` section, so the test
-         *     exercises exactly the TLS/transport settings the forwarder would use. The
-         *     extra sender shares the process telemetry counts and is shut down before
-         *     the response.
+         * @description Builds a throwaway [`crate::syslog::SyslogSender`] directly from the current
+         *     `[syslog]` section, so the test exercises exactly the TLS/transport settings
+         *     the forwarder would use without starting a second [`crate::syslog::SyslogService`]
+         *     (which would send an extra message when `send_test_on_start` is set). The
+         *     outcome (success or failure) is written to `audit_log` as the row's result.
          */
         post: operations["test_syslog"];
         delete?: never;
@@ -537,6 +554,11 @@ export interface paths {
          * @description Two SSE event types are emitted: `alert` with an [`AlertItem`] body and
          *     `lag` with `{"skipped": n}` when a subscriber missed events. The `id` of an
          *     `alert` event is its `alert_id`, which is what `Last-Event-ID` sends back.
+         *     An unknown/expired `Last-Event-ID` emits `lag` before replaying the buffer.
+         *     The connection is closed when its session or token stops being valid.
+         *
+         *     Delayed alerts are recovered up to 30 seconds behind the poller watermark;
+         *     older ones must be fetched from `/api/v1/alerts`.
          */
         get: operations["alerts_stream"];
         put?: never;
@@ -644,6 +666,13 @@ export interface components {
             pcap_ref: string;
             /** @description Transport protocol. */
             proto: string;
+            /** @description Rule direction (`to_server` / `to_client`); empty when unknown. */
+            rule_direction: string;
+            /**
+             * @description Rule source the matched signature came from (`et/open`, `local`, ...);
+             *     empty when the rule is not in `rule_sids`.
+             */
+            rule_source: string;
             /** @description Sensor that recorded the alert. */
             sensor_id: string;
             /**
@@ -704,6 +733,8 @@ export interface components {
             same_flow: components["schemas"]["AlertItem"][];
             /** @description Same sensor and the same source address inside the window. */
             same_src: components["schemas"]["AlertItem"][];
+            /** @description Whether any correlation group reached the row limit and was cut short. */
+            truncated: boolean;
             /**
              * Format: int32
              * @description Correlation window actually used, in seconds.
@@ -748,6 +779,8 @@ export interface components {
             items: components["schemas"]["TimelineEntry"][];
             /** @description Sensor of the alert. */
             sensor_id: string;
+            /** @description Whether any event table reached the row limit and was cut short. */
+            truncated: boolean;
             /**
              * Format: int32
              * @description Window around the alert time, in seconds.
@@ -827,8 +860,8 @@ export interface components {
             /** @description Action name, e.g. `auth.login`, `alert.state`, `pcap.download`. */
             action: string;
             /**
-             * @description User id that performed the action; `null` for the CLI and failed
-             *     logins (the username is then in `object_id`).
+             * @description User id that performed the action; `null` for the CLI and failed or
+             *     rate-limited logins (the username is then in `object_id`).
              */
             actor_id?: string | null;
             /** @description When it happened, RFC 3339. */
@@ -839,7 +872,7 @@ export interface components {
             object_id?: string | null;
             /** @description Object kind, e.g. `user`, `alert`, `pcap`. */
             object_type: string;
-            /** @description `success` or `failure`. */
+            /** @description `success`, `failure` or `rate_limited`. */
             result?: string | null;
             /** @description Peer address, or `cli` for local commands. */
             source_ip?: string | null;
@@ -1142,6 +1175,26 @@ export interface components {
             stats_total: number;
             /**
              * Format: int64
+             * @description Syslog messages dropped because the sender was closed/stopped.
+             */
+            syslog_closed: number;
+            /**
+             * Format: int64
+             * @description Syslog messages dropped because the queue was full.
+             */
+            syslog_dropped: number;
+            /**
+             * Format: int64
+             * @description Syslog messages discarded after every retry failed.
+             */
+            syslog_send_failures: number;
+            /**
+             * Format: int64
+             * @description Syslog messages delivered to the collector.
+             */
+            syslog_sent: number;
+            /**
+             * Format: int64
              * @description Lines dropped by `ingest.eve_max_line_bytes`.
              */
             truncated_lines: number;
@@ -1160,10 +1213,16 @@ export interface components {
              * @example session
              */
             auth: string;
+            /** @description Role the request actually acts with after applying `token_scope`. */
+            effective_role: components["schemas"]["Role"];
             /** @description `users.id`. */
             id: string;
-            /** @description Role. */
+            /**
+             * @description Role from `users.role`, before any token scope cap (kept for
+             *     compatibility).
+             */
             role: components["schemas"]["Role"];
+            token_scope?: components["schemas"]["Scope"] | null;
             /** @description `users.username`. */
             username: string;
         };
@@ -1183,7 +1242,7 @@ export interface components {
              * @description Packets written to the file.
              */
             packets: number;
-            /** @description Absolute path of the `.pcap.zst` on the sensor. */
+            /** @description Path of the `.pcap.zst` relative to `pcap.flows_dir`. */
             path: string;
             /** @description Sensor that captured the traffic. */
             sensor_id: string;
@@ -1294,6 +1353,11 @@ export interface components {
         };
         /** @description One rule source as configured plus its last known state. */
         RuleSourceView: {
+            /**
+             * Format: int32
+             * @description Consecutive failed/fallback attempts for this source.
+             */
+            consecutive_failures: number;
             /** @description Whether the source is switched on. */
             enabled: boolean;
             /** @description Last successful use, RFC 3339. */
@@ -1302,6 +1366,8 @@ export interface components {
             message?: string | null;
             /** @description Source name, e.g. `et/open`. */
             name: string;
+            /** @description Next retry for this source's failure backoff, RFC 3339. */
+            next_retry?: string | null;
             /**
              * Format: int64
              * @description Rules contributed by the last good payload.
@@ -1416,6 +1482,11 @@ export interface components {
         };
         /** @description `POST /api/v1/auth/login` response; the cookie is set on the same response. */
         SessionResponse: {
+            /**
+             * @description CSRF token for cookie-authenticated writes (`X-CSRF-Token`); also set
+             *     in the readable `sentinel_csrf` cookie.
+             */
+            csrf_token: string;
             /** @description Session expiry, RFC 3339. */
             expires_at: string;
             /** @description The signed-in user. */
@@ -1653,8 +1724,8 @@ export interface components {
             scope?: components["schemas"]["Scope"] | null;
             /**
              * Format: int64
-             * @description Lifetime in days; 0 means no expiry, omitted means
-             *     `auth.token_ttl_days`.
+             * @description Lifetime in days, 1..=3650; omitted means `auth.token_ttl_days`.
+             *     `0` is rejected with 400 (not treated as "never expires").
              */
             ttl_days?: number | null;
         };
@@ -1724,9 +1795,9 @@ export interface operations {
                 severity?: string;
                 /** @description One event type or a comma separated list */
                 event_type?: string;
-                /** @description Matches src_asset or dst_asset */
+                /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
-                /** @description Accepted and ignored; full-text search is not implemented */
+                /** @description Not implemented: accepted and ignored for client compatibility; full-text search is not available */
                 q?: string;
             };
             header?: never;
@@ -1794,9 +1865,9 @@ export interface operations {
     get_alert: {
         parameters: {
             query?: {
-                /** @description Narrow to one sensor; uses the sorting-key prefix */
+                /** @description Narrow to one sensor; uses the sorting-key prefix and disables the default window */
                 sensor_id?: string;
-                /** @description Lower bound on `ts`, RFC 3339 (default: 7 days ago) */
+                /** @description Lower bound on `ts`, RFC 3339. When `sensor_id` is omitted the lookup defaults to the last 7 days; older alerts need an explicit `from`/`to` */
                 from?: string;
                 /** @description Upper bound on `ts`, RFC 3339 */
                 to?: string;
@@ -1878,8 +1949,12 @@ export interface operations {
     related_alerts: {
         parameters: {
             query?: {
-                /** @description Narrow the base lookup to one sensor */
+                /** @description Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to` */
                 sensor_id?: string;
+                /** @description Lower bound on the base alert `ts`, RFC 3339 */
+                from?: string;
+                /** @description Upper bound on the base alert `ts`, RFC 3339 */
+                to?: string;
                 /** @description Correlation window around the alert (default 3600, max 86400) */
                 window_seconds?: number;
             };
@@ -1998,6 +2073,69 @@ export interface operations {
             };
         };
     };
+    set_alert_state_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Suricata alert id (decimal) */
+                alert_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AlertStateRequest"];
+            };
+        };
+        responses: {
+            /** @description Stored state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertStateResponse"];
+                };
+            };
+            /** @description Invalid status or body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     set_alert_state: {
         parameters: {
             query?: never;
@@ -2064,8 +2202,12 @@ export interface operations {
     alert_timeline: {
         parameters: {
             query?: {
-                /** @description Narrow the base lookup to one sensor */
+                /** @description Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to` */
                 sensor_id?: string;
+                /** @description Lower bound on the base alert `ts`, RFC 3339 */
+                from?: string;
+                /** @description Upper bound on the base alert `ts`, RFC 3339 */
+                to?: string;
                 /** @description Window around the alert (default 3600, max 86400) */
                 window_seconds?: number;
             };
@@ -2456,6 +2598,87 @@ export interface operations {
             };
         };
     };
+    update_asset_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Asset id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssetRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetView"];
+                };
+            };
+            /** @description Invalid body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may change assets */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such asset */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Name collides */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     add_network: {
         parameters: {
             query?: never;
@@ -2674,7 +2897,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Signed in; the session cookie is set */
+            /** @description Signed in; the session and CSRF cookies are set and `csrf_token` is returned */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2685,6 +2908,15 @@ export interface operations {
             };
             /** @description Invalid username or password */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too many failed attempts; see Retry-After */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2810,7 +3042,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Only admin may manage tokens */
+            /** @description Only admin may manage tokens; anonymous open-mode callers are rejected */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2826,7 +3058,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Token id from `GET /api/v1/auth/tokens` */
+                /** @description Token id */
                 id: string;
             };
             cookie?: never;
@@ -2849,7 +3081,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Only admin may manage tokens */
+            /** @description Anonymous open-mode callers are rejected; other roles may delete only their own tokens */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -3082,9 +3314,9 @@ export interface operations {
             query?: {
                 /** @description Only rows for this flow */
                 flow_id?: number;
-                /** @description Resolve the alert's flow first, then list its captures */
+                /** @description Resolve the alert's flow first, then list its captures. The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list */
                 alert_id?: number;
-                /** @description Narrow to one sensor */
+                /** @description Narrow to one sensor; also disables the default 7-day window for `alert_id` */
                 sensor_id?: string;
                 /** @description Page size, 1-500 (default 50) */
                 limit?: number;
@@ -3097,7 +3329,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Captures, newest first */
+            /** @description Captures, newest first; empty when the alert has no extracted capture */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3133,7 +3365,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The alert named by `alert_id` has no capture */
+            /** @description The alert named by `alert_id` was not found in the lookup window */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3388,6 +3620,8 @@ export interface operations {
             query?: {
                 /** @description Only compute the diff; write nothing (default false) */
                 check?: boolean;
+                /** @description Skip the min_rules_ratio guard (default false) */
+                force?: boolean;
             };
             header?: never;
             path?: never;
@@ -3616,7 +3850,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Last alert id received; buffered alerts after it are replayed */
+                /** @description Last alert id received; buffered alerts after it are replayed, and an unknown id emits a `lag` event first */
                 "Last-Event-ID"?: string | null;
             };
             path?: never;

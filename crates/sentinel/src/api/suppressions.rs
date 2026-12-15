@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use axum::Extension;
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -14,6 +15,7 @@ use utoipa::ToSchema;
 use crate::auth::{ClientIp, Principal};
 use crate::server::AppState;
 
+use super::alerts::body_error;
 use super::{ApiError, encode_id_cursor, parse_id_cursor, parse_limit, sqlite_timestamp};
 
 /// Match kinds allowed by the `suppressions.match_type` CHECK constraint.
@@ -120,12 +122,19 @@ pub async fn list_suppressions(
         .map(suppression_from_row)
         .collect::<Result<_, _>>()?;
     let next_cursor = if items.len() as u32 == limit {
-        items.last().map(|item| {
-            let micros = DateTime::parse_from_rfc3339(&item.created_at)
-                .map(|value| value.timestamp_micros())
-                .unwrap_or_default();
-            encode_id_cursor(micros, &item.id)
-        })
+        items
+            .last()
+            .map(|item| {
+                DateTime::parse_from_rfc3339(&item.created_at)
+                    .map(|value| encode_id_cursor(value.timestamp_micros(), &item.id))
+                    .map_err(|_| {
+                        ApiError::invalid_argument(
+                            "cursor",
+                            "stored created_at is not a valid RFC 3339 timestamp",
+                        )
+                    })
+            })
+            .transpose()?
     } else {
         None
     };
@@ -153,8 +162,9 @@ pub async fn create_suppression(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(ip): Extension<ClientIp>,
-    Json(body): Json<SuppressionRequest>,
+    payload: Result<Json<SuppressionRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SuppressionItem>), ApiError> {
+    let Json(body) = payload.map_err(body_error)?;
     if !MATCH_TYPES.contains(&body.match_type.as_str()) {
         return Err(ApiError::invalid_argument(
             "match_type",

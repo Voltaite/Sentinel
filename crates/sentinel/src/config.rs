@@ -1,9 +1,10 @@
 //! Typed Sentinel configuration.
 //!
 //! The configuration is a TOML document with one table per concern (server,
-//! sensor, capture, ingest, storage, paths, suricata, doctor). Every table is optional: a
-//! missing table, or a missing key inside it, falls back to the built-in
-//! defaults below, so an empty file is a valid configuration.
+//! sensor, capture, ingest, pcap, syslog, storage, paths, suricata, auth,
+//! geoip, rules, doctor). Every table is optional: a missing table, or a
+//! missing key inside it, falls back to the built-in defaults below, so an
+//! empty file is a valid configuration.
 //!
 //! Unknown keys are rejected. TOML parse errors (including an unknown key)
 //! carry the line and column of the offending key, which is what `sentinel
@@ -98,8 +99,8 @@ pub const DEFAULT_SYSLOG_PROTOCOL: SyslogProtocol = SyslogProtocol::Tls;
 pub const DEFAULT_SYSLOG_FACILITY: SyslogFacility = SyslogFacility::Local0;
 /// Default bounded queue between the alert pipeline and the syslog sender.
 pub const DEFAULT_SYSLOG_QUEUE_CAPACITY: u64 = 4096;
-/// Default timeout for one syslog send.
-pub const DEFAULT_SYSLOG_TIMEOUT_MS: u64 = 5_000;
+/// Default timeout for one syslog send attempt (connect plus write).
+pub const DEFAULT_SYSLOG_TIMEOUT_MS: u64 = 2_000;
 /// Default detail-page URL written into the syslog message; `{alert_id}` is
 /// replaced with the alert id.
 pub const DEFAULT_SYSLOG_ALERT_URL_TEMPLATE: &str = "http://localhost:8080/alerts/{alert_id}";
@@ -107,7 +108,11 @@ pub const DEFAULT_SYSLOG_ALERT_URL_TEMPLATE: &str = "http://localhost:8080/alert
 /// the collector is reachable without waiting for a real alert.
 pub const DEFAULT_SYSLOG_SEND_TEST_ON_START: bool = false;
 /// Send attempts per message, including the first one.
-pub const DEFAULT_SYSLOG_RETRY_ATTEMPTS: u32 = 3;
+///
+/// With `timeout_ms = 2000` and `retry_backoff_ms = 500` the worst case for
+/// one message is `2 * 2000 + 500 = 4500ms`, below the 6s shutdown budget in
+/// `server::SYSLOG_SHUTDOWN_TIMEOUT`.
+pub const DEFAULT_SYSLOG_RETRY_ATTEMPTS: u32 = 2;
 /// First retry delay; doubles per attempt.
 pub const DEFAULT_SYSLOG_RETRY_BACKOFF_MS: u64 = 500;
 /// Default session lifetime (8 hours).
@@ -120,6 +125,21 @@ pub const DEFAULT_AUTH_ARGON2_MEMORY_KIB: u32 = 19_456;
 pub const DEFAULT_AUTH_ARGON2_ITERATIONS: u32 = 2;
 /// The API requires authentication from P2 on.
 pub const DEFAULT_AUTH_REQUIRE_AUTH: bool = true;
+/// Failed logins allowed per `(username, client_ip)` within the window.
+pub const DEFAULT_AUTH_LOGIN_MAX_ATTEMPTS: u32 = 5;
+/// Window in seconds for counting failed logins.
+pub const DEFAULT_AUTH_LOGIN_WINDOW_SECS: u64 = 600;
+/// How long a `(username, client_ip)` stays locked after too many failures.
+pub const DEFAULT_AUTH_LOGIN_LOCKOUT_SECS: u64 = 300;
+/// Add `Secure` to session and CSRF cookies. Local plain-HTTP testing may turn
+/// this off explicitly.
+pub const DEFAULT_AUTH_COOKIE_SECURE: bool = true;
+/// Minimum password length enforced by the user CLI; `0` disables the check.
+pub const DEFAULT_AUTH_PASSWORD_MIN_LENGTH: u32 = 8;
+/// Upper bound for `auth.session_ttl_minutes` (one year).
+pub const MAX_AUTH_SESSION_TTL_MINUTES: u64 = 525_600;
+/// Upper bound for `auth.token_ttl_days` and per-token `ttl_days` (ten years).
+pub const MAX_AUTH_TOKEN_TTL_DAYS: u64 = 3_650;
 
 /// Default Suricata binary.
 pub const DEFAULT_SURICATA_BINARY: &str = "/usr/bin/suricata";
@@ -188,7 +208,7 @@ pub struct Config {
     pub ingest: IngestConfig,
     /// Per-flow PCAP extraction (configuration only until the next slice).
     pub pcap: PcapConfig,
-    /// Alert forwarding to a remote syslog collector (configuration only).
+    /// Alert forwarding to a remote syslog collector.
     pub syslog: SyslogConfig,
     /// Database settings.
     pub storage: StorageConfig,
@@ -196,7 +216,7 @@ pub struct Config {
     pub paths: PathsConfig,
     /// Suricata process integration.
     pub suricata: SuricataConfig,
-    /// API authentication settings (enforced from P2 on).
+    /// API authentication settings.
     pub auth: AuthConfig,
     /// Offline GeoIP enrichment.
     pub geoip: GeoIpConfig,
@@ -554,14 +574,13 @@ impl Default for SyslogConfig {
     }
 }
 
-/// API authentication settings. `require_auth` is readable from P2 on; the
-/// middleware and token issuance land in the next slice.
+/// API authentication, session, token and login-hardening settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthConfig {
-    /// Session cookie lifetime.
+    /// Session cookie lifetime, in minutes.
     pub session_ttl_minutes: u64,
-    /// API token lifetime.
+    /// API token lifetime, in days.
     pub token_ttl_days: u64,
     /// Argon2id memory cost, in KiB.
     pub argon2_memory_kib: u32,
@@ -569,6 +588,19 @@ pub struct AuthConfig {
     pub argon2_iterations: u32,
     /// Require authentication for `/api/v1`. Defaults to true.
     pub require_auth: bool,
+    /// Failed logins before `(username, client_ip)` is locked.
+    pub login_max_attempts: u32,
+    /// Counting window for `login_max_attempts`, in seconds.
+    pub login_window_secs: u64,
+    /// Lockout duration after the failures threshold, in seconds.
+    pub login_lockout_secs: u64,
+    /// Add `Secure` to the session and CSRF cookies; disable only for local
+    /// plain-HTTP testing.
+    pub cookie_secure: bool,
+    /// Proxy IPs or CIDR networks whose `X-Forwarded-For` is trusted.
+    pub trusted_proxies: Vec<String>,
+    /// Minimum password length for CLI user management; `0` disables it.
+    pub password_min_length: u32,
 }
 
 impl Default for AuthConfig {
@@ -579,6 +611,12 @@ impl Default for AuthConfig {
             argon2_memory_kib: DEFAULT_AUTH_ARGON2_MEMORY_KIB,
             argon2_iterations: DEFAULT_AUTH_ARGON2_ITERATIONS,
             require_auth: DEFAULT_AUTH_REQUIRE_AUTH,
+            login_max_attempts: DEFAULT_AUTH_LOGIN_MAX_ATTEMPTS,
+            login_window_secs: DEFAULT_AUTH_LOGIN_WINDOW_SECS,
+            login_lockout_secs: DEFAULT_AUTH_LOGIN_LOCKOUT_SECS,
+            cookie_secure: DEFAULT_AUTH_COOKIE_SECURE,
+            trusted_proxies: Vec::new(),
+            password_min_length: DEFAULT_AUTH_PASSWORD_MIN_LENGTH,
         }
     }
 }
@@ -1184,8 +1222,34 @@ impl Config {
         if self.auth.session_ttl_minutes == 0 {
             problems.push("auth.session_ttl_minutes: must be greater than 0".to_owned());
         }
+        if self.auth.session_ttl_minutes > MAX_AUTH_SESSION_TTL_MINUTES {
+            problems.push(format!(
+                "auth.session_ttl_minutes: must be at most {MAX_AUTH_SESSION_TTL_MINUTES}"
+            ));
+        }
         if self.auth.token_ttl_days == 0 {
             problems.push("auth.token_ttl_days: must be greater than 0".to_owned());
+        }
+        if self.auth.token_ttl_days > MAX_AUTH_TOKEN_TTL_DAYS {
+            problems.push(format!(
+                "auth.token_ttl_days: must be at most {MAX_AUTH_TOKEN_TTL_DAYS}"
+            ));
+        }
+        if self.auth.login_max_attempts == 0 {
+            problems.push("auth.login_max_attempts: must be greater than 0".to_owned());
+        }
+        if self.auth.login_window_secs == 0 {
+            problems.push("auth.login_window_secs: must be greater than 0".to_owned());
+        }
+        if self.auth.login_lockout_secs == 0 {
+            problems.push("auth.login_lockout_secs: must be greater than 0".to_owned());
+        }
+        for (index, proxy) in self.auth.trusted_proxies.iter().enumerate() {
+            if parse_ip_network(proxy).is_none() {
+                problems.push(format!(
+                    "auth.trusted_proxies[{index}]: {proxy:?} must be an IP address or CIDR network"
+                ));
+            }
         }
         if self.auth.argon2_memory_kib < 8 * 1024 {
             problems.push(
@@ -1442,16 +1506,26 @@ fn rule_source_slug(name: &str) -> String {
 /// address family. This is deliberately local: the only consumer today is
 /// configuration validation, and it avoids pulling in an extra crate.
 fn is_cidr(value: &str) -> bool {
-    let Some((address, prefix)) = value.split_once('/') else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-    match address.parse::<IpAddr>() {
-        Ok(IpAddr::V4(_)) => prefix <= 32,
-        Ok(IpAddr::V6(_)) => prefix <= 128,
-        Err(_) => false,
+    value.contains('/') && parse_ip_network(value).is_some()
+}
+
+/// Parse an IP address (`10.0.0.1`, prefix `/32` or `/128` implied) or a CIDR
+/// network such as `10.0.0.0/8` or `fd00::/8`.
+#[must_use]
+pub fn parse_ip_network(value: &str) -> Option<(IpAddr, u8)> {
+    let value = value.trim();
+    if let Some((address, prefix)) = value.split_once('/') {
+        let prefix = prefix.parse::<u8>().ok()?;
+        match address.parse::<IpAddr>().ok()? {
+            IpAddr::V4(_) if prefix <= 32 => Some((address.parse().ok()?, prefix)),
+            IpAddr::V6(_) if prefix <= 128 => Some((address.parse().ok()?, prefix)),
+            _ => None,
+        }
+    } else {
+        match value.parse::<IpAddr>().ok()? {
+            ip @ IpAddr::V4(_) => Some((ip, 32)),
+            ip @ IpAddr::V6(_) => Some((ip, 128)),
+        }
     }
 }
 
@@ -1628,10 +1702,10 @@ mod tests {
         assert_eq!(syslog.facility, SyslogFacility::Local0);
         assert_eq!(syslog.facility.as_u8(), 16);
         assert_eq!(syslog.queue_capacity, 4096);
-        assert_eq!(syslog.timeout_ms, 5_000);
+        assert_eq!(syslog.timeout_ms, 2_000);
         assert_eq!(syslog.alert_url_template, DEFAULT_SYSLOG_ALERT_URL_TEMPLATE);
         assert!(!syslog.send_test_on_start);
-        assert_eq!(syslog.retry_attempts, 3);
+        assert_eq!(syslog.retry_attempts, 2);
         assert_eq!(syslog.retry_backoff_ms, 500);
 
         let config = Config::from_toml_str(
@@ -1668,19 +1742,52 @@ mod tests {
         assert_eq!(auth.argon2_memory_kib, 19_456);
         assert_eq!(auth.argon2_iterations, 2);
         assert!(auth.require_auth);
+        assert_eq!(auth.login_max_attempts, 5);
+        assert_eq!(auth.login_window_secs, 600);
+        assert_eq!(auth.login_lockout_secs, 300);
+        assert!(auth.cookie_secure);
+        assert!(auth.trusted_proxies.is_empty());
+        assert_eq!(auth.password_min_length, 8);
 
         let config = Config::from_toml_str("[auth]\nrequire_auth = false\n").unwrap();
         assert!(!config.auth.require_auth);
 
+        let config = Config::from_toml_str(
+            "[auth]\nlogin_max_attempts = 3\nlogin_window_secs = 60\n\
+             login_lockout_secs = 30\ncookie_secure = false\n\
+             trusted_proxies = [\"10.0.0.0/8\", \"127.0.0.1\"]\n\
+             password_min_length = 12\n",
+        )
+        .unwrap();
+        assert_eq!(config.auth.login_max_attempts, 3);
+        assert!(!config.auth.cookie_secure);
+        assert_eq!(config.auth.trusted_proxies.len(), 2);
+        assert_eq!(config.auth.password_min_length, 12);
+
+        // `password_min_length = 0` disables the length check.
+        let unlimited = Config::from_toml_str("[auth]\npassword_min_length = 0\n").unwrap();
+        assert_eq!(unlimited.auth.password_min_length, 0);
+
         for (key, value) in [
             ("session_ttl_minutes", "0"),
+            ("session_ttl_minutes", "525601"),
             ("token_ttl_days", "0"),
+            ("token_ttl_days", "3651"),
             ("argon2_memory_kib", "1024"),
             ("argon2_iterations", "0"),
+            ("login_max_attempts", "0"),
+            ("login_window_secs", "0"),
+            ("login_lockout_secs", "0"),
         ] {
             let err = Config::from_toml_str(&format!("[auth]\n{key} = {value}\n")).unwrap_err();
             assert!(err.to_string().contains(&format!("auth.{key}")), "{err}");
         }
+        let err = Config::from_toml_str("[auth]\ntrusted_proxies = [\"not-an-ip\"]\n").unwrap_err();
+        assert!(err.to_string().contains("auth.trusted_proxies[0]"), "{err}");
+        assert!(matches!(
+            Config::from_toml_str("[auth]\ntrusted_proxies = [\"10.0.0.0/33\"]\n"),
+            Err(ConfigError::Validation(_))
+        ));
     }
 
     #[test]

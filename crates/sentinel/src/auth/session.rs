@@ -1,15 +1,20 @@
 //! Browser sessions.
 //!
 //! A login mints a random secret, stores only its SHA-256 in `sessions`, and
-//! hands the secret to the browser in an HttpOnly cookie. Every authenticated
-//! request refreshes `updated_at`, which is the "last used" timestamp; rows
-//! older than `auth.session_ttl_minutes` are rejected and removed lazily.
+//! hands the secret to the browser in an HttpOnly cookie. Authenticated
+//! requests refresh `updated_at` (the "last used" timestamp) at most once per
+//! minute; rows older than `auth.session_ttl_minutes` are rejected and removed
+//! lazily, and `serve` sweeps expired rows at startup.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
 use crate::auth::token::hash_secret;
 use crate::auth::{AuthError, AuthVia, Principal, Role, generate_secret, timestamp};
+use crate::config::MAX_AUTH_SESSION_TTL_MINUTES;
+
+/// Minimum interval between `updated_at` writes on an active session.
+const TOUCH_INTERVAL_SECS: i64 = 60;
 
 /// A newly created session.
 #[derive(Debug, Clone)]
@@ -29,13 +34,20 @@ pub async fn create_session(
     ttl_minutes: u64,
     now: DateTime<Utc>,
 ) -> Result<SessionRecord, AuthError> {
+    if ttl_minutes == 0 || ttl_minutes > MAX_AUTH_SESSION_TTL_MINUTES {
+        return Err(AuthError::BadRequest(format!(
+            "session ttl must be between 1 and {MAX_AUTH_SESSION_TTL_MINUTES} minutes"
+        )));
+    }
+    let ttl_minutes = i64::try_from(ttl_minutes)
+        .map_err(|_| AuthError::BadRequest("session ttl is out of range".to_owned()))?;
+    let expiry = chrono::Duration::try_minutes(ttl_minutes)
+        .and_then(|duration| now.checked_add_signed(duration))
+        .ok_or_else(|| AuthError::BadRequest("session ttl is out of range".to_owned()))?;
     let id = uuid::Uuid::new_v4().to_string();
     let secret = generate_secret();
     let created_at = timestamp(now);
-    let expires_at = timestamp(
-        now + chrono::Duration::try_minutes(i64::try_from(ttl_minutes).unwrap_or(i64::MAX))
-            .unwrap_or_default(),
-    );
+    let expires_at = timestamp(expiry);
 
     sqlx::query(
         "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, updated_at) \
@@ -64,8 +76,8 @@ pub async fn load_session(
     now: DateTime<Utc>,
 ) -> Result<Option<Principal>, AuthError> {
     let hash = hash_secret(secret);
-    let row = sqlx::query_as::<_, (String, String, String, String, String, i64)>(
-        "SELECT s.id, s.expires_at, u.id, u.username, u.role, u.disabled \
+    let row = sqlx::query_as::<_, (String, String, String, String, String, i64, String)>(
+        "SELECT s.id, s.expires_at, u.id, u.username, u.role, u.disabled, s.updated_at \
          FROM sessions s JOIN users u ON u.id = s.user_id \
          WHERE s.token_hash = ?",
     )
@@ -73,7 +85,7 @@ pub async fn load_session(
     .fetch_optional(pool)
     .await?;
 
-    let Some((session_id, expires_at, user_id, username, role, disabled)) = row else {
+    let Some((session_id, expires_at, user_id, username, role, disabled, updated_at)) = row else {
         return Ok(None);
     };
     let now_text = timestamp(now);
@@ -93,11 +105,14 @@ pub async fn load_session(
         return Ok(None);
     };
 
-    sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
-        .bind(&now_text)
-        .bind(&session_id)
-        .execute(pool)
-        .await?;
+    let touch_cutoff = timestamp(now - chrono::Duration::seconds(TOUCH_INTERVAL_SECS));
+    if updated_at.as_str() <= touch_cutoff.as_str() {
+        sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
+            .bind(&now_text)
+            .bind(&session_id)
+            .execute(pool)
+            .await?;
+    }
 
     Ok(Some(Principal {
         user_id,
@@ -119,10 +134,27 @@ pub async fn delete_session(pool: &SqlitePool, secret: &str) -> Result<bool, Aut
     Ok(result.rows_affected() > 0)
 }
 
-/// Remove every session of a user (used when disabling an account).
-pub async fn delete_user_sessions(pool: &SqlitePool, user_id: &str) -> Result<u64, AuthError> {
+/// Remove every session of a user inside an existing transaction (used when
+/// disabling an account or changing its password).
+pub async fn delete_user_sessions(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+) -> Result<u64, AuthError> {
     let result = sqlx::query("DELETE FROM sessions WHERE user_id = ?")
         .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Delete sessions that expired at or before `now`. Returns the number removed.
+pub async fn delete_expired_sessions(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<u64, AuthError> {
+    let now_text = timestamp(now);
+    let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+        .bind(&now_text)
         .execute(pool)
         .await?;
     Ok(result.rows_affected())

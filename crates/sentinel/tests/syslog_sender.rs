@@ -11,11 +11,11 @@ use std::time::Duration;
 use sentinel::config::{Config, SyslogProtocol};
 use sentinel::ingest::{AlertRow, TableRow};
 use sentinel::rules::{RuleAlert, RuleAlertSink};
-use sentinel::syslog::{SyslogRuleAlertSink, SyslogService};
+use sentinel::store::SqliteStore;
+use sentinel::syslog::{AlertFilter, SuppressionFilter, SyslogRuleAlertSink, SyslogService};
 use sentinel::telemetry::Telemetry;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -55,15 +55,12 @@ fn base_config(protocol: SyslogProtocol, port: u16) -> Config {
     config
 }
 
-fn start(config: &Config) -> (SyslogService, watch::Sender<bool>) {
+fn start(config: &Config) -> SyslogService {
     let telemetry = Arc::new(Telemetry::new(16));
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let service = SyslogService::start(config, telemetry, stop_rx).expect("syslog.enabled is true");
-    (service, stop_tx)
+    SyslogService::start(config, telemetry, None).expect("syslog.enabled is true")
 }
 
-async fn stop(service: SyslogService, stop: watch::Sender<bool>) {
-    let _ = stop.send(true);
+async fn stop(service: SyslogService) {
     service.shutdown(Duration::from_secs(4)).await;
 }
 
@@ -103,7 +100,7 @@ async fn tcp_delivers_rfc5424_frames_with_the_plan_pri_mapping() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = base_config(SyslogProtocol::Tcp, port);
-    let (service, stop_tx) = start(&config);
+    let service = start(&config);
 
     let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
     for (severity, alert_id) in [(1u8, 1_001u64), (2, 1_002), (3, 1_003)] {
@@ -159,7 +156,7 @@ async fn tcp_delivers_rfc5424_frames_with_the_plan_pri_mapping() {
     assert_eq!(value["rule_source"], "et/open");
     assert_eq!(value["consecutive_failures"].as_u64(), Some(3));
 
-    stop(service, stop_tx).await;
+    stop(service).await;
 }
 
 #[tokio::test]
@@ -167,7 +164,7 @@ async fn udp_delivers_one_datagram_per_message() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = socket.local_addr().unwrap().port();
     let config = base_config(SyslogProtocol::Udp, port);
-    let (service, stop_tx) = start(&config);
+    let service = start(&config);
 
     assert!(service.sender().try_forward(&fixture_alert(2, 2_001)));
     let mut buffer = vec![0u8; 8192];
@@ -180,7 +177,7 @@ async fn udp_delivers_one_datagram_per_message() {
     assert!(message.contains(" sentinel - alert - "), "{message}");
     assert_eq!(json_of(&message)["alert_id"], "2001");
 
-    stop(service, stop_tx).await;
+    stop(service).await;
 }
 
 /// rustls server using the checked-in self-signed certificate.
@@ -217,7 +214,7 @@ async fn tls_delivers_an_alert_to_a_collector_trusted_by_tls_ca() {
     let acceptor = tls_acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (service, stop_tx) = start(&tls_config(port));
+    let service = start(&tls_config(port));
 
     let collector = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
@@ -234,7 +231,7 @@ async fn tls_delivers_an_alert_to_a_collector_trusted_by_tls_ca() {
     assert!(message.contains(" sentinel - alert - "), "{message}");
     assert_eq!(json_of(&message)["alert_id"], "3001");
 
-    stop(service, stop_tx).await;
+    stop(service).await;
 }
 
 #[tokio::test]
@@ -242,7 +239,7 @@ async fn send_test_reaches_the_collector_and_surfaces_an_unreachable_one() {
     let acceptor = tls_acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (service, stop_tx) = start(&tls_config(port));
+    let service = start(&tls_config(port));
 
     let collector = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
@@ -261,10 +258,10 @@ async fn send_test_reaches_the_collector_and_surfaces_an_unreachable_one() {
     assert!(message.starts_with("<134>1 "), "{message}");
     assert!(message.contains(" sentinel - test - "), "{message}");
     assert_eq!(json_of(&message)["kind"], "test");
-    stop(service, stop_tx).await;
+    stop(service).await;
 
     // Port 1 has no listener; the error must reach the caller.
-    let (offline, offline_stop) = start(&base_config(SyslogProtocol::Tcp, 1));
+    let offline = start(&base_config(SyslogProtocol::Tcp, 1));
     let error = offline
         .sender()
         .send_test()
@@ -274,5 +271,79 @@ async fn send_test_reaches_the_collector_and_surfaces_an_unreachable_one() {
         format!("{error:#}").contains("syslog"),
         "unexpected error: {error:#}"
     );
-    stop(offline, offline_stop).await;
+    stop(offline).await;
+}
+
+#[tokio::test]
+async fn active_suppressions_filter_matching_alerts_but_not_others() {
+    let store = SqliteStore::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    sqlx::query(
+        "INSERT INTO suppressions (id, match_type, match_value, reason) \
+         VALUES (?, 'category', 'Web Application Attack', 'noise')",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let filter = SuppressionFilter::load(store.pool().clone()).await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = base_config(SyslogProtocol::Tcp, port);
+    let service = SyslogService::start(
+        &config,
+        Arc::new(Telemetry::new(16)),
+        Some(Arc::clone(&filter) as Arc<dyn AlertFilter>),
+    )
+    .expect("syslog.enabled is true");
+
+    let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+    let suppressed = fixture_alert(1, 4_001);
+    assert!(
+        !service.sender().try_forward(&suppressed),
+        "the matching alert must be suppressed"
+    );
+    let mut allowed = fixture_alert(2, 4_002);
+    allowed.category = "Not Suppressed".to_owned();
+    assert!(
+        service.sender().try_forward(&allowed),
+        "the non-matching alert must be queued"
+    );
+    let mut stream = timeout(Duration::from_secs(5), accepted)
+        .await
+        .expect("collector sees a connection")
+        .unwrap();
+    let message = next_frame(&mut stream).await;
+    assert_eq!(json_of(&message)["alert_id"], "4002");
+    // No second frame arrives for the suppressed alert.
+    assert!(
+        timeout(Duration::from_millis(300), read_frame(&mut stream))
+            .await
+            .is_err(),
+        "the suppressed alert must not be forwarded"
+    );
+    stop(service).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_alerts_queued_before_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = base_config(SyslogProtocol::Tcp, port);
+    let service = start(&config);
+
+    let collector = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_frame(&mut stream).await
+    });
+    assert!(service.sender().try_forward(&fixture_alert(1, 5_001)));
+    // Shutdown is called right after the enqueue, like the writer's tail
+    // flush followed by serve's ordered stop.
+    service.shutdown(Duration::from_secs(4)).await;
+    let message = timeout(Duration::from_secs(5), collector)
+        .await
+        .expect("the queued alert is drained")
+        .unwrap();
+    assert_eq!(json_of(&message)["alert_id"], "5001");
 }

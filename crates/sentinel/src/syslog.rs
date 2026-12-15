@@ -37,27 +37,32 @@
 //! not forwarded. That is the documented trade-off; duplicates on a collector
 //! are harder to undo than one missing notification.
 //!
-//! Suppressed or acknowledged alerts are not filtered here yet: the triage
-//! state lives in SQLite and the suppression feature is not implemented, so
-//! "inserted" currently means "forwarded".
+//! Active suppression rules stored in SQLite (`suppressions.match_type` in
+//! `category`, `tag`, `mitre_tactic`, `signature`) are filtered before an
+//! alert is queued: [`SuppressionFilter`] loads them at startup and refreshes
+//! every 15 seconds, matching `category`, `tags`, `mitre_tactic_id/name` and
+//! `signature_id`. A suppressed alert is not enqueued and not counted as a
+//! drop. Acknowledged/closed triage state is not filtered yet (the alert-state
+//! hook lives outside this module).
 
 use std::io::Cursor;
 use std::net::{Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
+use sqlx::SqlitePool;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Duration, sleep, timeout};
+use tokio::time::{Duration, Instant, sleep, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tracing::{debug, info, warn};
 
-use crate::config::{SyslogConfig, SyslogFacility, SyslogProtocol};
+use crate::config::{Config, SyslogConfig, SyslogFacility, SyslogProtocol};
 use crate::ingest::AlertRow;
 use crate::rules::{AlertFuture, RuleAlertSink};
 use crate::telemetry::{RuleAlert, Telemetry};
@@ -68,8 +73,8 @@ const APP_NAME: &str = "sentinel";
 const PROC_ID: &str = "-";
 /// Upper bound for the exponential retry backoff.
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(10);
-/// How long the sender keeps draining the queue after shutdown was requested.
-const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
+/// How often active suppression rows are reloaded from SQLite.
+pub const SUPPRESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Non-blocking delivery of one inserted alert.
 ///
@@ -82,6 +87,133 @@ pub trait AlertForwarder: Send + Sync {
     fn forward(&self, alert: &AlertRow);
 }
 
+/// Optional pre-forward filter (currently active SQLite suppressions).
+pub trait AlertFilter: Send + Sync {
+    /// Whether `alert` must not be forwarded.
+    fn is_suppressed(&self, alert: &AlertRow) -> bool;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SuppressionKind {
+    Category(String),
+    Tag(String),
+    MitreTactic(String),
+    SignatureId(u32),
+    Signature(String),
+}
+
+#[derive(Debug, Clone)]
+struct SuppressionRule {
+    kind: SuppressionKind,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+impl SuppressionRule {
+    fn matches(&self, alert: &AlertRow, now: DateTime<Utc>) -> bool {
+        if self.expires_at.is_some_and(|expires| expires <= now) {
+            return false;
+        }
+        match &self.kind {
+            SuppressionKind::Category(value) => alert.category == *value,
+            SuppressionKind::Tag(value) => alert.tags.iter().any(|tag| tag == value),
+            SuppressionKind::MitreTactic(value) => {
+                alert.mitre_tactic_id == *value || alert.mitre_tactic_name == *value
+            }
+            SuppressionKind::SignatureId(id) => alert.signature_id == *id,
+            SuppressionKind::Signature(value) => alert.signature == *value,
+        }
+    }
+}
+
+/// Periodically refreshed view of the `suppressions` table.
+pub struct SuppressionFilter {
+    pool: SqlitePool,
+    rules: RwLock<Vec<SuppressionRule>>,
+}
+
+impl SuppressionFilter {
+    /// Load active suppressions once and return the shared filter.
+    pub async fn load(pool: SqlitePool) -> Result<Arc<Self>, sqlx::Error> {
+        let filter = Arc::new(Self {
+            pool,
+            rules: RwLock::new(Vec::new()),
+        });
+        filter.refresh().await?;
+        Ok(filter)
+    }
+
+    /// Reload the suppression rows from SQLite.
+    pub async fn refresh(&self) -> Result<(), sqlx::Error> {
+        let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT match_type, match_value, expires_at FROM suppressions",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let rules = rows
+            .into_iter()
+            .filter_map(|(match_type, match_value, expires_at)| {
+                let kind = match match_type.as_str() {
+                    "category" => SuppressionKind::Category(match_value),
+                    "tag" => SuppressionKind::Tag(match_value),
+                    "mitre_tactic" => SuppressionKind::MitreTactic(match_value),
+                    "signature" => match match_value.parse::<u32>() {
+                        Ok(id) => SuppressionKind::SignatureId(id),
+                        Err(_) => SuppressionKind::Signature(match_value),
+                    },
+                    _ => return None,
+                };
+                let expires_at = expires_at.and_then(|raw| {
+                    DateTime::parse_from_rfc3339(&raw)
+                        .ok()
+                        .map(|value| value.with_timezone(&Utc))
+                });
+                Some(SuppressionRule { kind, expires_at })
+            })
+            .collect();
+        *self
+            .rules
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = rules;
+        Ok(())
+    }
+}
+
+impl AlertFilter for SuppressionFilter {
+    fn is_suppressed(&self, alert: &AlertRow) -> bool {
+        let now = Utc::now();
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rules.iter().any(|rule| rule.matches(alert, now))
+    }
+}
+
+/// Spawn the 15-second suppression refresh loop; stops when `stop` flips.
+pub fn spawn_suppression_refresh(
+    filter: Arc<SuppressionFilter>,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(SUPPRESSION_REFRESH_INTERVAL);
+        interval.tick().await;
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = interval.tick() => {
+                    if let Err(err) = filter.refresh().await {
+                        warn!(target: "sentinel::syslog", "refreshing alert suppressions failed: {err}");
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Handle used by the alert writer and the rule scheduler.
 #[derive(Clone)]
 pub struct SyslogSender {
@@ -90,19 +222,61 @@ pub struct SyslogSender {
     config: Arc<SyslogConfig>,
     sensor_id: Arc<str>,
     hostname: Arc<str>,
+    filter: Option<Arc<dyn AlertFilter>>,
+}
+
+/// Why a message could not be queued.
+enum EnqueueError {
+    /// The bounded queue is full.
+    QueueFull,
+    /// The sender task has stopped.
+    Closed,
 }
 
 impl SyslogSender {
-    /// Queue one alert. Returns `false` when the queue was full (counted in
-    /// `syslog_dropped`) or the sender task is gone.
-    pub fn try_forward(&self, alert: &AlertRow) -> bool {
-        self.enqueue(alert_outbound(&self.config, &self.sensor_id, alert))
+    /// Build a stand-alone sender for `/settings/syslog/test` without starting
+    /// a service task (and without `send_test_on_start`'s extra message).
+    #[must_use]
+    pub fn test_sender(config: &Config, telemetry: Arc<Telemetry>) -> Option<Self> {
+        if !config.syslog.enabled {
+            return None;
+        }
+        let (queue, receiver) = mpsc::channel(1);
+        drop(receiver);
+        Some(Self {
+            queue,
+            telemetry,
+            config: Arc::new(config.syslog.clone()),
+            sensor_id: Arc::from(config.sensor.id.as_str()),
+            hostname: Arc::from(header_token(&config.sensor.id)),
+            filter: None,
+        })
     }
 
-    /// Queue a synthetic message and return whether it was accepted.
-    fn enqueue(&self, out: Outbound) -> bool {
+    /// Queue one alert. Returns `false` when the alert was suppressed, the
+    /// queue was full (counted in `syslog_dropped`) or the sender task is gone
+    /// (counted in `syslog_closed`).
+    pub fn try_forward(&self, alert: &AlertRow) -> bool {
+        if self
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.is_suppressed(alert))
+        {
+            debug!(
+                target: "sentinel::syslog",
+                "alert {} matches an active suppression; not forwarded", alert.alert_id
+            );
+            return false;
+        }
+        self.enqueue(alert_outbound(&self.config, &self.sensor_id, alert))
+            .is_ok()
+    }
+
+    /// Queue a synthetic message; distinguishes a full queue from a stopped
+    /// sender so logs do not misreport one as the other.
+    fn enqueue(&self, out: Outbound) -> Result<(), EnqueueError> {
         match self.queue.try_send(out) {
-            Ok(()) => true,
+            Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.telemetry.record_syslog_drop();
                 let dropped = self.telemetry.syslog_dropped_total();
@@ -115,53 +289,56 @@ impl SyslogSender {
                 } else {
                     debug!(target: "sentinel::syslog", "syslog queue full; message dropped");
                 }
-                false
+                Err(EnqueueError::QueueFull)
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.telemetry.record_syslog_drop();
+                self.telemetry.record_syslog_closed(1);
                 debug!(
                     target: "sentinel::syslog",
                     "syslog sender is stopped; message dropped"
                 );
-                false
+                Err(EnqueueError::Closed)
             }
         }
     }
 
     /// Send one test message to the collector right now.
     ///
-    /// This bypasses the queue so the caller (the future `/settings` API, and
+    /// This bypasses the queue so the caller (the `/settings` test button and
     /// `syslog.send_test_on_start`) gets the error when the collector is
-    /// unreachable instead of a silent drop.
+    /// unreachable instead of a silent drop. The whole connect (across every
+    /// resolved address) plus write is bounded by one `syslog.timeout_ms`
+    /// deadline.
     ///
     /// # Errors
     ///
-    /// Returns the connect, TLS-handshake or write error, including a
-    /// `syslog.timeout_ms` timeout.
+    /// Returns the connect, TLS-handshake, write or overall timeout error.
     pub async fn send_test(&self) -> Result<()> {
         let out = test_outbound(&self.sensor_id);
         let limit = Duration::from_millis(self.config.timeout_ms.max(1));
-        let mut connection = timeout(limit, connect(&self.config)).await.map_err(|_| {
-            anyhow!(
-                "connecting to the syslog collector timed out after {:?}",
-                limit
-            )
-        })??;
-        timeout(
-            limit,
-            send_framed(&self.config, &self.hostname, &mut connection, &out),
-        )
-        .await
-        .map_err(|_| anyhow!("test message timed out after {:?}", limit))??;
-        self.telemetry.record_syslog_sent();
-        info!(
-            target: "sentinel::syslog",
-            "sent a test message to {}:{} over {}",
-            self.config.host,
-            self.config.port,
-            self.config.protocol.as_str()
-        );
-        Ok(())
+        let deadline = Instant::now() + limit;
+        let result = timeout_at(deadline, async {
+            let mut connection = connect(&self.config, deadline).await?;
+            send_framed(&self.config, &self.hostname, &mut connection, &out).await
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                self.telemetry.record_syslog_sent();
+                info!(
+                    target: "sentinel::syslog",
+                    "sent a test message to {}:{} over {}",
+                    self.config.host,
+                    self.config.port,
+                    self.config.protocol.as_str()
+                );
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(anyhow!(
+                "test message to the syslog collector timed out after {limit:?}"
+            )),
+        }
     }
 }
 
@@ -189,12 +366,19 @@ impl RuleAlertSink for SyslogRuleAlertSink {
     fn deliver<'a>(&'a self, alert: &'a RuleAlert) -> AlertFuture<'a> {
         Box::pin(async move {
             let out = rule_outbound(&self.sender.sensor_id, alert);
-            if !self.sender.enqueue(out) {
-                warn!(
-                    target: "sentinel::syslog",
-                    "rule failure alert for {} was dropped (syslog queue full)",
-                    alert.source
-                );
+            if let Err(reason) = self.sender.enqueue(out) {
+                match reason {
+                    EnqueueError::QueueFull => warn!(
+                        target: "sentinel::syslog",
+                        "rule failure alert for {} was dropped (syslog queue full)",
+                        alert.source
+                    ),
+                    EnqueueError::Closed => warn!(
+                        target: "sentinel::syslog",
+                        "rule failure alert for {} was dropped (syslog sender already stopped)",
+                        alert.source
+                    ),
+                }
             }
         })
     }
@@ -204,6 +388,7 @@ impl RuleAlertSink for SyslogRuleAlertSink {
 pub struct SyslogService {
     sender: SyslogSender,
     task: tokio::task::JoinHandle<()>,
+    stop_tx: watch::Sender<Option<Instant>>,
 }
 
 impl SyslogService {
@@ -212,12 +397,13 @@ impl SyslogService {
     /// A disabled section returns `None` and costs nothing: no channel, no
     /// task, no socket. A bad TLS configuration is not fatal at startup; the
     /// first connect reports it and retries, so a missed CA file cannot stop
-    /// the sensor.
+    /// the sensor. The stop signal is private to this service: the writer
+    /// stops first and only then does `shutdown` ask the sender to drain.
     #[must_use]
     pub fn start(
-        config: &crate::config::Config,
+        config: &Config,
         telemetry: Arc<Telemetry>,
-        shutdown: watch::Receiver<bool>,
+        filter: Option<Arc<dyn AlertFilter>>,
     ) -> Option<Self> {
         let syslog = &config.syslog;
         if !syslog.enabled {
@@ -228,12 +414,14 @@ impl SyslogService {
             .unwrap_or(usize::MAX)
             .max(1);
         let (queue, receiver) = mpsc::channel(capacity);
+        let (stop_tx, stop_rx) = watch::channel(None);
         let sender = SyslogSender {
             queue,
             telemetry: Arc::clone(&telemetry),
             config: Arc::new(syslog.clone()),
             sensor_id: Arc::from(config.sensor.id.as_str()),
             hostname: Arc::from(header_token(&config.sensor.id)),
+            filter,
         };
         info!(
             target: "sentinel::syslog",
@@ -253,8 +441,12 @@ impl SyslogService {
             connection: None,
             startup_test: syslog.send_test_on_start,
         };
-        let task = tokio::spawn(runner.run(receiver, shutdown));
-        Some(Self { sender, task })
+        let task = tokio::spawn(runner.run(receiver, stop_rx));
+        Some(Self {
+            sender,
+            task,
+            stop_tx,
+        })
     }
 
     /// The handle handed to the alert writer and the rule scheduler.
@@ -263,11 +455,24 @@ impl SyslogService {
         &self.sender
     }
 
-    /// Wait for the sender task to stop. The caller flips the shared shutdown
-    /// watch first; the task drains its queue for up to [`SHUTDOWN_DRAIN`]
-    /// afterwards so alerts the writer flushed last are not lost.
+    /// Ask the sender to drain the queue until `grace` has elapsed, then wait
+    /// for it. If the task overruns the deadline it is aborted instead of
+    /// detached; messages it still held are reported in the log.
     pub async fn shutdown(self, grace: Duration) {
-        match timeout(grace, self.task).await {
+        let SyslogService {
+            sender,
+            task,
+            stop_tx,
+        } = self;
+        let telemetry = Arc::clone(&sender.telemetry);
+        let deadline = Instant::now() + grace;
+        let _ = stop_tx.send(Some(deadline));
+        drop(stop_tx);
+        // Drop our own queue handle so the runner stops as soon as the queue is
+        // empty once the writer (and any other producer) has dropped its clones.
+        drop(sender);
+        let mut task = task;
+        match timeout(grace + Duration::from_millis(500), &mut task).await {
             Ok(Ok(())) => info!(target: "sentinel::syslog", "syslog sender stopped"),
             Ok(Err(err)) => {
                 warn!(target: "sentinel::syslog", "syslog sender task ended abnormally: {err}")
@@ -275,16 +480,19 @@ impl SyslogService {
             Err(_) => {
                 warn!(
                     target: "sentinel::syslog",
-                    "syslog sender did not stop within {grace:?}; messages still queued are lost"
+                    "syslog sender did not stop within {grace:?}; aborting it (messages still queued are lost)"
                 );
+                task.abort();
+                let _ = task.await;
             }
         }
         info!(
             target: "sentinel::syslog",
-            "syslog totals: {} sent, {} dropped (queue full), {} failed after retries",
-            self.sender.telemetry.syslog_sent_total(),
-            self.sender.telemetry.syslog_dropped_total(),
-            self.sender.telemetry.syslog_send_failures_total()
+            "syslog totals: {} sent, {} dropped (queue full), {} dropped (sender closed), {} failed after retries",
+            telemetry.syslog_sent_total(),
+            telemetry.syslog_dropped_total(),
+            telemetry.syslog_closed_total(),
+            telemetry.syslog_send_failures_total()
         );
     }
 }
@@ -315,47 +523,85 @@ impl Runner {
     async fn run(
         mut self,
         mut receiver: mpsc::Receiver<Outbound>,
-        mut shutdown: watch::Receiver<bool>,
+        mut stop: watch::Receiver<Option<Instant>>,
     ) {
-        if self.startup_test {
-            match self.send_now(&test_outbound(&self.sensor_id)).await {
-                Ok(()) => self.telemetry.record_syslog_sent(),
-                Err(err) => warn!(
-                    target: "sentinel::syslog",
-                    "syslog.send_test_on_start: the test message failed: {err:#}"
-                ),
+        let mut shutdown: Option<Instant> = *stop.borrow();
+        if self.startup_test && shutdown.is_none() {
+            let test = test_outbound(&self.sensor_id);
+            tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_ok() {
+                        shutdown = *stop.borrow();
+                    } else {
+                        shutdown = Some(Instant::now());
+                    }
+                }
+                outcome = self.send_now(&test, None) => {
+                    match outcome {
+                        Ok(()) => self.telemetry.record_syslog_sent(),
+                        Err(err) => warn!(
+                            target: "sentinel::syslog",
+                            "syslog.send_test_on_start: the test message failed: {err:#}"
+                        ),
+                    }
+                }
             }
         }
 
-        loop {
+        while shutdown.is_none() {
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => break,
+                changed = stop.changed() => {
+                    match changed {
+                        Ok(()) => shutdown = *stop.borrow(),
+                        Err(_) => shutdown = Some(Instant::now()),
+                    }
+                }
                 maybe = receiver.recv() => match maybe {
-                    Some(out) => self.deliver(out).await,
-                    None => break,
+                    Some(out) => self.deliver(out, None).await,
+                    None => return,
                 },
             }
         }
 
-        // Drain what the writer queued while it shut down. Bounded, because a
-        // collector that stopped answering must not hold the process open.
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN;
-        while let Ok(Some(out)) = timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            receiver.recv(),
-        )
-        .await
-        {
-            self.deliver(out).await;
+        // The writer has already stopped before `shutdown` is called, so
+        // everything it forwarded is queued. Drain until the queue is empty or
+        // the deadline arrives; attempts inside one message respect the same
+        // deadline.
+        let deadline = shutdown.unwrap_or_else(Instant::now);
+        loop {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match timeout_at(deadline, receiver.recv()).await {
+                Ok(Some(out)) => self.deliver(out, Some(deadline)).await,
+                Ok(None) => {
+                    debug!(target: "sentinel::syslog", "syslog sender drained and stopped");
+                    return;
+                }
+                Err(_) => break,
+            }
         }
-        debug!(target: "sentinel::syslog", "syslog sender drained and stopped");
+        let mut remaining = 0u64;
+        while receiver.try_recv().is_ok() {
+            remaining += 1;
+        }
+        if remaining > 0 {
+            self.telemetry.record_syslog_closed(remaining);
+            warn!(
+                target: "sentinel::syslog",
+                "syslog shutdown deadline reached; dropped {remaining} queued message(s)"
+            );
+        } else {
+            debug!(target: "sentinel::syslog", "syslog sender stopped at shutdown deadline");
+        }
     }
 
-    /// One attempt sequence: connect if needed, retry with exponential
-    /// backoff, then count the message as a send failure.
-    async fn deliver(&mut self, out: Outbound) {
-        if let Err(err) = self.send_now(&out).await {
+    /// Send one message with retries, bounded by the shutdown deadline when
+    /// one is set, then count sent or failed.
+    async fn deliver(&mut self, out: Outbound, deadline: Option<Instant>) {
+        if let Err(err) = self.send_now(&out, deadline).await {
             self.telemetry.record_syslog_send_failure();
             warn!(
                 target: "sentinel::syslog",
@@ -367,16 +613,38 @@ impl Runner {
         }
     }
 
-    /// Send with retries; `Err` means every attempt failed.
-    async fn send_now(&mut self, out: &Outbound) -> Result<()> {
+    /// One attempt sequence: each attempt (connect plus write) is bounded by
+    /// `timeout_ms` and by any remaining shutdown deadline; retries back off
+    /// only while time remains. `Err` means every attempt failed or the
+    /// deadline ran out.
+    async fn send_now(&mut self, out: &Outbound, deadline: Option<Instant>) -> Result<()> {
         let attempts = self.config.retry_attempts.max(1);
         let mut backoff = Duration::from_millis(self.config.retry_backoff_ms.max(1));
         let limit = Duration::from_millis(self.config.timeout_ms.max(1));
         let mut last: Option<anyhow::Error> = None;
 
         for attempt in 1..=attempts {
+            let attempt_start = Instant::now();
+            if let Some(deadline) = deadline
+                && attempt_start >= deadline
+            {
+                last = Some(anyhow!(
+                    "shutdown deadline reached before attempt {attempt}"
+                ));
+                break;
+            }
+            let attempt_cap = match deadline {
+                Some(deadline) => limit.min(deadline.saturating_duration_since(attempt_start)),
+                None => limit,
+            };
+            if attempt_cap.is_zero() {
+                last = Some(anyhow!("shutdown deadline reached"));
+                break;
+            }
+            let attempt_deadline = attempt_start + attempt_cap;
+
             if self.connection.is_none() {
-                match timeout(limit, connect(&self.config)).await {
+                match timeout_at(attempt_deadline, connect(&self.config, attempt_deadline)).await {
                     Ok(Ok(connection)) => {
                         debug!(
                             target: "sentinel::syslog",
@@ -390,15 +658,15 @@ impl Runner {
                     Ok(Err(err)) => last = Some(err.context("cannot reach the syslog collector")),
                     Err(_) => {
                         last = Some(anyhow!(
-                            "connecting to the syslog collector timed out after {limit:?}"
+                            "connecting to the syslog collector timed out after {attempt_cap:?}"
                         ));
                     }
                 }
             }
 
             if let Some(connection) = self.connection.as_mut() {
-                match timeout(
-                    limit,
+                match timeout_at(
+                    attempt_deadline,
                     send_framed(&self.config, &self.hostname, connection, out),
                 )
                 .await
@@ -412,18 +680,28 @@ impl Runner {
                     }
                     Err(_) => {
                         self.connection = None;
-                        last = Some(anyhow!("sending timed out after {limit:?}"));
+                        last = Some(anyhow!("sending timed out after {attempt_cap:?}"));
                     }
                 }
             }
 
             if attempt < attempts {
+                let delay = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            last = Some(anyhow!("shutdown deadline reached during retry backoff"));
+                            break;
+                        }
+                        backoff.min(remaining)
+                    }
+                    None => backoff,
+                };
                 debug!(
                     target: "sentinel::syslog",
-                    "attempt {attempt}/{attempts} failed; retrying in {:?}",
-                    backoff
+                    "attempt {attempt}/{attempts} failed; retrying in {delay:?}"
                 );
-                sleep(backoff).await;
+                sleep(delay).await;
                 backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
             }
         }
@@ -469,15 +747,65 @@ impl Connection {
     }
 }
 
-/// Resolve the collector and open the transport named by `syslog.protocol`.
-async fn connect(config: &SyslogConfig) -> Result<Connection> {
-    let peer = resolve(config).await?;
-    debug!(
-        target: "sentinel::syslog",
-        "resolved {} to {peer}",
-        config.host
-    );
+/// Resolve every address of the collector.
+async fn resolve(config: &SyslogConfig) -> Result<Vec<SocketAddr>> {
+    let addresses: Vec<SocketAddr> = lookup_host((config.host.as_str(), config.port))
+        .await
+        .with_context(|| {
+            format!(
+                "cannot resolve syslog collector {:?}:{}",
+                config.host, config.port
+            )
+        })?
+        .collect();
+    if addresses.is_empty() {
+        return Err(anyhow!(
+            "syslog collector {:?}:{} resolved to no address",
+            config.host,
+            config.port
+        ));
+    }
+    Ok(addresses)
+}
 
+/// Resolve the collector and open the transport named by `syslog.protocol`.
+///
+/// Tries every resolved address in order, splitting the remaining deadline so
+/// one unreachable address (for example an unusable IPv6 record) does not
+/// consume the whole budget.
+async fn connect(config: &SyslogConfig, deadline: Instant) -> Result<Connection> {
+    let addresses = resolve(config).await?;
+    let count = addresses.len();
+    let mut last: Option<anyhow::Error> = None;
+    for (index, peer) in addresses.into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last = Some(anyhow!(
+                "timed out before connecting to the syslog collector at {peer}"
+            ));
+            break;
+        }
+        let slots = u32::try_from(count - index).unwrap_or(u32::MAX).max(1);
+        let slice = (remaining / slots).max(Duration::from_millis(1));
+        debug!(
+            target: "sentinel::syslog",
+            "resolved {} to {peer}",
+            config.host
+        );
+        match timeout(slice, connect_peer(config, peer)).await {
+            Ok(Ok(connection)) => return Ok(connection),
+            Ok(Err(err)) => last = Some(err),
+            Err(_) => {
+                last = Some(anyhow!(
+                    "connecting to the syslog collector at {peer} timed out after {slice:?}"
+                ));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("cannot reach the syslog collector")))
+}
+
+async fn connect_peer(config: &SyslogConfig, peer: SocketAddr) -> Result<Connection> {
     match config.protocol {
         SyslogProtocol::Udp => {
             let bind = if peer.is_ipv4() {
@@ -520,24 +848,6 @@ async fn connect(config: &SyslogConfig) -> Result<Connection> {
             Ok(Connection::Stream(Box::new(stream)))
         }
     }
-}
-
-async fn resolve(config: &SyslogConfig) -> Result<SocketAddr> {
-    let mut addresses = lookup_host((config.host.as_str(), config.port))
-        .await
-        .with_context(|| {
-            format!(
-                "cannot resolve syslog collector {:?}:{}",
-                config.host, config.port
-            )
-        })?;
-    addresses.next().ok_or_else(|| {
-        anyhow!(
-            "syslog collector {:?}:{} resolved to no address",
-            config.host,
-            config.port
-        )
-    })
 }
 
 /// Client TLS configuration: `tls_ca` when set, the Mozilla root store
@@ -1041,6 +1351,7 @@ mod tests {
             config: Arc::new(config.syslog.clone()),
             sensor_id: Arc::from("sensor-test"),
             hostname: Arc::from("sensor-test"),
+            filter: None,
         };
 
         assert!(sender.try_forward(&alert_row(1)), "the queue has room");
@@ -1050,6 +1361,69 @@ mod tests {
         );
         assert_eq!(telemetry.syslog_dropped_total(), 1);
         assert_eq!(telemetry.syslog_sent_total(), 0);
+    }
+
+    #[test]
+    fn suppression_rules_match_each_supported_field_and_expire() {
+        let alert = alert_row(1);
+        let now = Utc::now();
+        let rule = |kind: SuppressionKind, expires_at: Option<DateTime<Utc>>| SuppressionRule {
+            kind,
+            expires_at,
+        };
+
+        assert!(rule(SuppressionKind::Category(alert.category.clone()), None).matches(&alert, now));
+        assert!(rule(SuppressionKind::Tag(alert.tags[0].clone()), None).matches(&alert, now));
+        assert!(
+            rule(
+                SuppressionKind::MitreTactic(alert.mitre_tactic_id.clone()),
+                None
+            )
+            .matches(&alert, now)
+        );
+        assert!(
+            rule(
+                SuppressionKind::MitreTactic(alert.mitre_tactic_name.clone()),
+                None
+            )
+            .matches(&alert, now)
+        );
+        assert!(rule(SuppressionKind::SignatureId(alert.signature_id), None).matches(&alert, now));
+        assert!(
+            rule(SuppressionKind::Signature(alert.signature.clone()), None).matches(&alert, now)
+        );
+        assert!(
+            !rule(SuppressionKind::Category("something else".to_owned()), None)
+                .matches(&alert, now)
+        );
+        assert!(
+            !rule(
+                SuppressionKind::Category(alert.category.clone()),
+                Some(now - chrono::Duration::seconds(1))
+            )
+            .matches(&alert, now),
+            "an expired suppression must not match"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_sender_counts_closed_drops_separately() {
+        let config = Config::default();
+        let telemetry = Arc::new(Telemetry::new(16));
+        let (queue, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let sender = SyslogSender {
+            queue,
+            telemetry: Arc::clone(&telemetry),
+            config: Arc::new(config.syslog.clone()),
+            sensor_id: Arc::from("sensor-test"),
+            hostname: Arc::from("sensor-test"),
+            filter: None,
+        };
+        assert!(!sender.try_forward(&alert_row(1)));
+        assert_eq!(telemetry.syslog_closed_total(), 1);
+        assert_eq!(telemetry.syslog_dropped_total(), 0);
+        assert_eq!(telemetry.syslog_send_failures_total(), 0);
     }
 
     #[tokio::test]
@@ -1069,6 +1443,7 @@ mod tests {
             config: Arc::new(config.syslog.clone()),
             sensor_id: Arc::from("sensor-test"),
             hostname: Arc::from("sensor-test"),
+            filter: None,
         };
         sender.try_forward(&alert_row(1));
         drop(sender);
@@ -1082,7 +1457,7 @@ mod tests {
             startup_test: false,
         };
         let message = receiver.recv().await.expect("queued message");
-        runner.deliver(message).await;
+        runner.deliver(message, None).await;
         drop(receiver);
         assert_eq!(telemetry.syslog_send_failures_total(), 1);
         assert_eq!(telemetry.syslog_sent_total(), 0);

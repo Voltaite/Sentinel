@@ -13,6 +13,7 @@
 
 use std::future::Future;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
@@ -106,16 +107,20 @@ pub trait Fetcher: Send + Sync {
 /// Production fetcher backed by `reqwest`.
 pub struct HttpFetcher {
     client: reqwest::Client,
+    allow_insecure_http: bool,
 }
 
 impl HttpFetcher {
     /// Build a client. The user agent names Sentinel so a feed operator can
     /// tell automated downloads apart from a browser.
     ///
+    /// `allow_insecure_http` mirrors `rules.allow_insecure_http`; it is applied
+    /// to redirect targets as well as the initial source URL.
+    ///
     /// # Errors
     ///
     /// [`SourceError::Http`] when the TLS backend cannot be initialised.
-    pub fn new() -> Result<Self, SourceError> {
+    pub fn new(allow_insecure_http: bool) -> Result<Self, SourceError> {
         let client = reqwest::Client::builder()
             .user_agent(concat!("sentinel/", env!("CARGO_PKG_VERSION")))
             .timeout(DOWNLOAD_TIMEOUT)
@@ -125,7 +130,10 @@ impl HttpFetcher {
                 name: "client".to_owned(),
                 message: err.to_string(),
             })?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            allow_insecure_http,
+        })
     }
 }
 
@@ -159,9 +167,7 @@ impl Fetcher for HttpFetcher {
                 if let Some(last_modified) = &conditional.last_modified {
                     request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
                 }
-                if let Some(value) = &auth
-                    && same_origin(&origin, &url)
-                {
+                if let Some(value) = redirect_auth(&origin, &url, &auth) {
                     request = request.header("Auth-Key", value.clone());
                 }
 
@@ -189,10 +195,23 @@ impl Fetcher for HttpFetcher {
                             message: format!("HTTP {status} without Location"),
                         });
                     };
-                    url = url.join(location).map_err(|err| SourceError::Http {
+                    let target = url.join(location).map_err(|err| SourceError::Http {
                         name: source.name.clone(),
                         message: format!("invalid redirect target: {err}"),
                     })?;
+                    validate_redirect_target(&target, self.allow_insecure_http).map_err(
+                        |message| SourceError::Http {
+                            name: source.name.clone(),
+                            message,
+                        },
+                    )?;
+                    check_redirect_host(&target)
+                        .await
+                        .map_err(|message| SourceError::Http {
+                            name: source.name.clone(),
+                            message,
+                        })?;
+                    url = target;
                     continue;
                 }
 
@@ -237,6 +256,110 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// The `Auth-Key` header to send to `target`, if `target` is still on the
+/// original origin.
+fn redirect_auth<'a>(
+    origin: &reqwest::Url,
+    target: &reqwest::Url,
+    auth: &'a Option<reqwest::header::HeaderValue>,
+) -> Option<&'a reqwest::header::HeaderValue> {
+    if same_origin(origin, target) {
+        auth.as_ref()
+    } else {
+        None
+    }
+}
+
+/// Check a redirect target before following it: only `https://` unless
+/// `allow_insecure_http` is enabled, and never a literal private address.
+fn validate_redirect_target(url: &reqwest::Url, allow_insecure_http: bool) -> Result<(), String> {
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_insecure_http => {}
+        other => {
+            return Err(format!(
+                "refusing redirect to {other}:// URL (set rules.allow_insecure_http for a test mirror)"
+            ));
+        }
+    }
+    let Some(host) = url.host_str() else {
+        return Err("redirect target has no host".to_owned());
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(format!(
+            "refusing redirect to private or loopback address {ip}"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the redirect target's hostname and reject it if any address is
+/// loopback, private, link-local or unspecified. This runs on every redirect
+/// hop so a public hostname cannot point the feed download at an internal
+/// service.
+async fn check_redirect_host(url: &reqwest::Url) -> Result<(), String> {
+    let Some(raw_host) = url.host_str() else {
+        return Err("redirect target has no host".to_owned());
+    };
+    let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_blocked_ip(ip) {
+            Err(format!(
+                "refusing redirect to private or loopback address {ip}"
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| format!("resolving redirect target {host} timed out"))?
+    .map_err(|err| format!("cannot resolve redirect target {host}: {err}"))?;
+    let mut saw_address = false;
+    for address in addresses {
+        saw_address = true;
+        if is_blocked_ip(address.ip()) {
+            return Err(format!(
+                "refusing redirect to {host} ({}) because it resolves to a private or loopback address",
+                address.ip()
+            ));
+        }
+    }
+    if !saw_address {
+        return Err(format!("redirect target {host} resolved to no addresses"));
+    }
+    Ok(())
+}
+
+/// Whether `ip` is in a range a feed redirect must never reach: loopback,
+/// RFC 1918 private, link-local, CGNAT-adjacent unspecified, ULA and IPv6
+/// link-local; IPv4-mapped IPv6 addresses follow the IPv4 rules.
+#[must_use]
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 /// Keep an HTTP error body short and free of URL query strings before it is
@@ -350,17 +473,13 @@ pub async fn obtain(
             name: source.name.clone(),
         });
     }
-    let public_url = public_url(&source.url);
     if url_has_secret_query(&source.url) {
-        tracing::warn!(
-            target: "sentinel::rules",
-            "{}: URL query looks like it carries a key; using rules.sources[].auth_key instead. Persisted URL: {}",
-            source.name,
-            public_url
-        );
+        return Err(SourceError::SecretQuery {
+            name: source.name.clone(),
+        });
     }
-
-    let mut previous = load_state(sources_dir, &source.name)?;
+    let public_url = public_url(&source.url);
+    let mut previous = load_state(sources_dir, &source.name, read_only)?;
     if let Some(state) = &previous
         && state.url != public_url
     {
@@ -498,10 +617,18 @@ pub fn save_state(sources_dir: &Path, state: &SourceState) -> Result<(), SourceE
 
 /// Load the state of `name`, or `None` when it has never been downloaded.
 ///
+/// In `read_only` mode (used by `rules update --check`) a corrupt state file
+/// is only logged and left in place; otherwise it is renamed to `*.json.bad`
+/// so the source can start from a clean cache.
+///
 /// # Errors
 ///
 /// [`SourceError`] when a state file exists but cannot be read or parsed.
-pub fn load_state(sources_dir: &Path, name: &str) -> Result<Option<SourceState>, SourceError> {
+pub fn load_state(
+    sources_dir: &Path,
+    name: &str,
+    read_only: bool,
+) -> Result<Option<SourceState>, SourceError> {
     let path = state_file_path(sources_dir, name);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -517,16 +644,25 @@ pub fn load_state(sources_dir: &Path, name: &str) -> Result<Option<SourceState>,
         Ok(state) => Ok(Some(state)),
         Err(err) => {
             // A state file from an older build (or a partial write) must not
-            // poison the source forever: treat it as "no cache" and keep the
-            // bad file for diagnosis.
-            let bad = path.with_extension("json.bad");
-            let _ = std::fs::rename(&path, &bad);
-            tracing::warn!(
-                target: "sentinel::rules",
-                "ignoring unreadable source state {} ({err}); moved to {}",
-                path.display(),
-                bad.display()
-            );
+            // poison the source forever: treat it as "no cache". A real
+            // update moves the bad file aside for diagnosis; `--check` must not
+            // touch the filesystem, so it only warns.
+            if read_only {
+                tracing::warn!(
+                    target: "sentinel::rules",
+                    "ignoring unreadable source state {} ({err}); read-only check leaves the file in place",
+                    path.display()
+                );
+            } else {
+                let bad = path.with_extension("json.bad");
+                let _ = std::fs::rename(&path, &bad);
+                tracing::warn!(
+                    target: "sentinel::rules",
+                    "ignoring unreadable source state {} ({err}); moved to {}",
+                    path.display(),
+                    bad.display()
+                );
+            }
             Ok(None)
         }
     }
@@ -642,7 +778,70 @@ pub fn parse_payload(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Ru
     }
 }
 
+/// Marker embedded in the error [`CountingReader`] returns. The tar crate can
+/// flatten the underlying io error into a plain message, so the marker is
+/// parsed back in [`map_archive_error`].
+const ARCHIVE_LIMIT_MARKER: &str = "sentinel-archive-limit:";
+
+/// Counts every byte pulled out of the gzip decoder, including tar headers,
+/// padding and skipped members. A header that understates its size cannot
+/// hide an unbounded decompression stream.
+struct CountingReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        if read > 0 {
+            self.read = self.read.saturating_add(read as u64);
+            if self.read > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{ARCHIVE_LIMIT_MARKER}{}:{}", self.read, self.limit),
+                ));
+            }
+        }
+        Ok(read)
+    }
+}
+
+fn map_archive_error(name: &str, error: &(dyn std::error::Error + 'static)) -> SourceError {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        let text = error.to_string();
+        if let Some(rest) = text.split(ARCHIVE_LIMIT_MARKER).nth(1) {
+            let mut parts = rest.split(':');
+            if let (Some(bytes), Some(limit)) = (parts.next(), parts.next())
+                && let (Ok(bytes), Ok(limit)) = (bytes.parse::<u64>(), limit.parse::<u64>())
+            {
+                return SourceError::TooLarge {
+                    name: name.to_owned(),
+                    bytes,
+                    limit,
+                };
+            }
+        }
+        current = error.source();
+    }
+    SourceError::Archive {
+        name: name.to_owned(),
+        message: error.to_string(),
+    }
+}
+
 fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>, SourceError> {
+    parse_archive_limited(source, payload, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
+}
+
+fn parse_archive_limited(
+    source: &RuleSourceConfig,
+    payload: &[u8],
+    max_extracted: u64,
+    max_entries: usize,
+) -> Result<Vec<Rule>, SourceError> {
     if payload.len() as u64 > MAX_SOURCE_BYTES {
         return Err(SourceError::TooLarge {
             name: source.name.clone(),
@@ -651,31 +850,31 @@ fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>,
         });
     }
     let decoder = GzDecoder::new(std::io::Cursor::new(payload));
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive.entries().map_err(|err| SourceError::Archive {
-        name: source.name.clone(),
-        message: err.to_string(),
-    })?;
+    let reader = CountingReader {
+        inner: decoder,
+        read: 0,
+        limit: max_extracted,
+    };
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive
+        .entries()
+        .map_err(|err| map_archive_error(&source.name, &err))?;
 
     let mut rules = Vec::new();
-    let mut total = 0u64;
+    let mut declared_total = 0u64;
     let mut members = 0usize;
     for entry in entries {
         members += 1;
-        if members > MAX_ARCHIVE_ENTRIES {
+        if members > max_entries {
             return Err(SourceError::Archive {
                 name: source.name.clone(),
-                message: format!("archive has more than {MAX_ARCHIVE_ENTRIES} members"),
+                message: format!("archive has more than {max_entries} members"),
             });
         }
-        let mut entry = entry.map_err(|err| SourceError::Archive {
-            name: source.name.clone(),
-            message: err.to_string(),
-        })?;
-        let path = entry.path().map_err(|err| SourceError::Archive {
-            name: source.name.clone(),
-            message: format!("invalid member path: {err}"),
-        })?;
+        let mut entry = entry.map_err(|err| map_archive_error(&source.name, &err))?;
+        let path = entry
+            .path()
+            .map_err(|err| map_archive_error(&source.name, &err))?;
         let path = path.to_path_buf();
         validate_member_path(&path).map_err(|message| SourceError::UnsafeArchive {
             name: source.name.clone(),
@@ -683,20 +882,31 @@ fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>,
             message,
         })?;
         let kind = entry.header().entry_type();
-        if kind.is_dir() {
-            continue;
-        }
-        if !kind.is_file() {
+        if !kind.is_dir() && !kind.is_file() {
             return Err(SourceError::UnsafeArchive {
                 name: source.name.clone(),
                 member: path.display().to_string(),
                 message: format!("entry type {kind:?} is not a regular file"),
             });
         }
-        let size = entry.header().size().map_err(|err| SourceError::Archive {
-            name: source.name.clone(),
-            message: err.to_string(),
-        })?;
+        let size = entry
+            .header()
+            .size()
+            .map_err(|err| map_archive_error(&source.name, &err))?;
+        // Account for every member's declared size before deciding whether to
+        // read it. Skipping a non-`.rules` member still has to advance the
+        // stream, so an oversized one must be rejected from its header first.
+        declared_total = declared_total.saturating_add(size);
+        if declared_total > max_extracted {
+            return Err(SourceError::TooLarge {
+                name: source.name.clone(),
+                bytes: declared_total,
+                limit: max_extracted,
+            });
+        }
+        if kind.is_dir() {
+            continue;
+        }
         if size > MAX_RULE_FILE_BYTES {
             return Err(SourceError::TooLarge {
                 name: source.name.clone(),
@@ -712,16 +922,12 @@ fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>,
             .by_ref()
             .take(MAX_RULE_FILE_BYTES + 1)
             .read_to_string(&mut text)
-            .map_err(|err| SourceError::Archive {
-                name: source.name.clone(),
-                message: format!("{}: {err}", path.display()),
-            })?;
-        total += text.len() as u64;
-        if total > MAX_EXTRACTED_BYTES {
+            .map_err(|err| map_archive_error(&source.name, &err))?;
+        if text.len() as u64 > MAX_RULE_FILE_BYTES {
             return Err(SourceError::TooLarge {
                 name: source.name.clone(),
-                bytes: total,
-                limit: MAX_EXTRACTED_BYTES,
+                bytes: text.len() as u64,
+                limit: MAX_RULE_FILE_BYTES,
             });
         }
         let origin = format!("{}:{}", source.name, path.display());
@@ -958,6 +1164,14 @@ pub enum SourceError {
         /// Source name.
         name: String,
     },
+    /// Source URL query carries a credential-like parameter.
+    #[error(
+        "{name}: source URL query carries a credential-like parameter; move it to [[rules.sources]] auth_key"
+    )]
+    SecretQuery {
+        /// Source name.
+        name: String,
+    },
     /// State file could not be encoded/decoded.
     #[error("source state: {0}")]
     State(String),
@@ -1043,7 +1257,7 @@ mod tests {
             last_download: Some(payload),
         };
         save_state(&dir, &state).unwrap();
-        let loaded = load_state(&dir, "et/open").unwrap().unwrap();
+        let loaded = load_state(&dir, "et/open", false).unwrap().unwrap();
         assert_eq!(loaded, state);
         assert_eq!(loaded.conditional().etag.as_deref(), Some("\"abc\""));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1067,7 +1281,7 @@ mod tests {
             "raw_file": "feed.rules"
         });
         std::fs::write(dir.join("feed.json"), serde_json::to_vec(&old).unwrap()).unwrap();
-        let state = load_state(&dir, "feed").unwrap().expect("old state");
+        let state = load_state(&dir, "feed", false).unwrap().expect("old state");
         assert!(state.last_good.is_none());
         assert!(state.last_download.is_none());
         assert!(!dir.join("feed.json.bad").exists());
@@ -1075,19 +1289,60 @@ mod tests {
         // A file that cannot be parsed at all is degraded to "no cache" and
         // kept aside for diagnosis.
         std::fs::write(dir.join("feed.json"), b"{not json").unwrap();
-        assert!(load_state(&dir, "feed").unwrap().is_none());
+        assert!(load_state(&dir, "feed", false).unwrap().is_none());
         assert!(dir.join("feed.json.bad").exists());
         assert!(!dir.join("feed.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
+    fn read_only_state_loading_does_not_rename_a_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-source-readonly-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("feed.json"), b"{not json").unwrap();
+
+        assert!(load_state(&dir, "feed", true).unwrap().is_none());
+        assert!(dir.join("feed.json").exists());
+        assert!(!dir.join("feed.json.bad").exists());
+
+        assert!(load_state(&dir, "feed", false).unwrap().is_none());
+        assert!(!dir.join("feed.json").exists());
+        assert!(dir.join("feed.json.bad").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_url_query_with_a_key_is_rejected_at_runtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-source-secret-query-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = "https://example.test/feed.rules?auth_key=secret".to_owned();
+        let fetcher = FakeFetcher::ok(b"", "x");
+        let error = obtain(&fetcher, &source, &dir, false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SourceError::SecretQuery { .. }), "{error}");
+        assert!(error.to_string().contains("auth_key"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn redirects_keep_the_key_only_on_the_original_origin() {
         let origin = reqwest::Url::parse("https://feeds.example.test/a").unwrap();
+        // Same-origin https redirect keeps `Auth-Key`.
         assert!(same_origin(
             &origin,
             &reqwest::Url::parse("https://feeds.example.test/b").unwrap()
         ));
+        // Cross-origin https redirect strips it.
         assert!(!same_origin(
             &origin,
             &reqwest::Url::parse("https://evil.example.test/a").unwrap()
@@ -1100,6 +1355,86 @@ mod tests {
             &origin,
             &reqwest::Url::parse("https://feeds.example.test:8443/a").unwrap()
         ));
+    }
+
+    #[test]
+    fn https_redirects_keep_the_auth_header_only_on_the_same_origin() {
+        let origin = reqwest::Url::parse("https://feeds.example.test/a").unwrap();
+        let auth = Some(reqwest::header::HeaderValue::from_static("secret-key"));
+        assert_eq!(
+            redirect_auth(
+                &origin,
+                &reqwest::Url::parse("https://feeds.example.test/b").unwrap(),
+                &auth
+            )
+            .and_then(|value| value.to_str().ok()),
+            Some("secret-key")
+        );
+        assert_eq!(
+            redirect_auth(
+                &origin,
+                &reqwest::Url::parse("https://evil.example.test/b").unwrap(),
+                &auth
+            )
+            .and_then(|value| value.to_str().ok()),
+            None
+        );
+        assert!(
+            redirect_auth(
+                &origin,
+                &reqwest::Url::parse("https://feeds.example.test/b").unwrap(),
+                &None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn redirect_target_scheme_and_private_addresses_are_refused() {
+        let https_to_http = reqwest::Url::parse("http://feeds.example.test/a").unwrap();
+        assert!(validate_redirect_target(&https_to_http, false).is_err());
+        assert!(validate_redirect_target(&https_to_http, true).is_ok());
+
+        let private = reqwest::Url::parse("https://192.168.1.10/feed").unwrap();
+        assert!(validate_redirect_target(&private, true).is_err());
+        let loopback = reqwest::Url::parse("https://127.0.0.1:8080/feed").unwrap();
+        assert!(validate_redirect_target(&loopback, false).is_err());
+        let v6_loopback = reqwest::Url::parse("https://[::1]/feed").unwrap();
+        assert!(validate_redirect_target(&v6_loopback, false).is_err());
+
+        let public = reqwest::Url::parse("https://feeds.example.test/a").unwrap();
+        assert!(validate_redirect_target(&public, false).is_ok());
+
+        for blocked in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_blocked_ip(ip), "{blocked} should be blocked");
+        }
+        for allowed in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "{allowed} should be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_host_resolution_rejects_loopback_names() {
+        let url = reqwest::Url::parse("https://localhost/feed").unwrap();
+        assert!(check_redirect_host(&url).await.is_err());
+        let url = reqwest::Url::parse("https://127.0.0.1/feed").unwrap();
+        assert!(check_redirect_host(&url).await.is_err());
     }
 
     #[test]
@@ -1207,6 +1542,87 @@ mod tests {
         assert!(matches!(error, SourceError::TooLarge { .. }), "{error}");
     }
 
+    /// Build a tar.gz from raw 512-byte headers with no member data; used to
+    /// verify that a hostile declared size is refused before skipping it.
+    fn tar_gz_headers(entries: &[(&str, u64)]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (path, size) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(*size);
+            header.set_mode(0o644);
+            let name = path.as_bytes();
+            assert!(name.len() < 100);
+            let bytes = header.as_mut_bytes();
+            bytes[..100].fill(0);
+            bytes[..name.len()].copy_from_slice(name);
+            header.set_cksum();
+            tar.extend_from_slice(header.as_bytes());
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn an_oversized_non_rules_member_is_refused_before_skipping() {
+        let payload = tar_gz_headers(&[("rules/classification.config", MAX_RULE_FILE_BYTES + 1)]);
+        let error =
+            parse_payload(&source("big-config", RuleSourceFormat::TarGz), &payload).unwrap_err();
+        assert!(matches!(error, SourceError::TooLarge { .. }), "{error}");
+    }
+
+    #[test]
+    fn cumulative_non_rules_members_are_capped() {
+        // One non-.rules member whose declared size crosses the total cap:
+        // refused from the header, before its data would be skipped.
+        let payload = tar_gz_headers(&[("rules/a.config", 601)]);
+        let error = parse_archive_limited(
+            &source("cumulative", RuleSourceFormat::TarGz),
+            &payload,
+            600,
+            MAX_ARCHIVE_ENTRIES,
+        )
+        .unwrap_err();
+        assert!(matches!(error, SourceError::TooLarge { .. }), "{error}");
+    }
+
+    #[test]
+    fn too_many_members_are_refused() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for index in 0..=MAX_ARCHIVE_ENTRIES {
+            builder
+                .append_data(
+                    &mut tar::Header::new_gnu(),
+                    format!("rules/f{index}.cfg"),
+                    b"".as_slice(),
+                )
+                .unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        let payload = encoder.finish().unwrap();
+        let error = parse_payload(&source("many", RuleSourceFormat::TarGz), &payload).unwrap_err();
+        assert!(matches!(error, SourceError::Archive { .. }), "{error}");
+    }
+
+    #[test]
+    fn a_gzip_stream_that_expands_past_the_limit_is_refused() {
+        // Valid archive with one empty non-.rules member; the gzip stream's
+        // trailing bytes alone take it past the small test limit.
+        let payload = tar_gz(&[("rules/empty.config", b"", false)]);
+        let error = parse_archive_limited(
+            &source("bomb", RuleSourceFormat::TarGz),
+            &payload,
+            600,
+            MAX_ARCHIVE_ENTRIES,
+        )
+        .unwrap_err();
+        assert!(matches!(error, SourceError::TooLarge { .. }), "{error}");
+    }
+
     struct FakeFetcher {
         response: std::sync::Mutex<Option<FetchResponse>>,
         seen_conditional: std::sync::Mutex<Option<ConditionalHeaders>>,
@@ -1290,7 +1706,7 @@ mod tests {
         let bad = FakeFetcher::ok(b"alert ip any any -> any any (sid:2;)\n", "\"bad\"");
         let fetch = obtain(&bad, &source, &dir, false, false).await.unwrap();
         commit_download(&dir, &fetch).unwrap();
-        let state = load_state(&dir, "feed").unwrap().unwrap();
+        let state = load_state(&dir, "feed", false).unwrap().unwrap();
         assert_eq!(
             state.last_download.as_ref().unwrap().sha256,
             sha256_hex(b"alert ip any any -> any any (sid:2;)\n")
@@ -1337,7 +1753,7 @@ mod tests {
         // A read-only check must not delete the old cache.
         let _ = obtain(&second, &source, &dir, false, true).await.unwrap();
         assert_eq!(
-            load_state(&dir, "feed").unwrap().unwrap().url,
+            load_state(&dir, "feed", false).unwrap().unwrap().url,
             "https://example.test/feed"
         );
         let fetch = obtain(&second, &source, &dir, false, false).await.unwrap();

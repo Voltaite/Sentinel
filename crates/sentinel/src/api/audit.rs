@@ -20,8 +20,8 @@ use super::{
 pub struct AuditItem {
     /// Row id.
     pub id: String,
-    /// User id that performed the action; `null` for the CLI and failed
-    /// logins (the username is then in `object_id`).
+    /// User id that performed the action; `null` for the CLI and failed or
+    /// rate-limited logins (the username is then in `object_id`).
     pub actor_id: Option<String>,
     /// Action name, e.g. `auth.login`, `alert.state`, `pcap.download`.
     pub action: String,
@@ -29,7 +29,7 @@ pub struct AuditItem {
     pub object_type: String,
     /// Object id, when the action has one.
     pub object_id: Option<String>,
-    /// `success` or `failure`.
+    /// `success`, `failure` or `rate_limited`.
     pub result: Option<String>,
     /// Peer address, or `cli` for local commands.
     pub source_ip: Option<String>,

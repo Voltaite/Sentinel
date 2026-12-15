@@ -12,7 +12,10 @@
 //! exposes a `{{database}}` placeholder so the same files fit any database
 //! name (production `sentinel`, the test database `sentinel_p1_test`, ...).
 
-use anyhow::{Context, Result};
+use std::future::Future;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
 use clickhouse::sql::Identifier;
 use serde::Deserialize;
 use tracing::{debug, warn};
@@ -44,6 +47,10 @@ const LOCK_POLL_MILLIS: u64 = 250;
 const LOCK_CLAIM_TIMEOUT_MILLIS: u64 = 2_000;
 /// Poll interval while waiting for a claim to become visible.
 const LOCK_CLAIM_POLL_MILLIS: u64 = 50;
+/// Backoff after a claim did not become visible, starting here and doubling.
+const LOCK_CLAIM_BACKOFF_START_MILLIS: u64 = 200;
+/// Upper bound of the claim backoff.
+const LOCK_CLAIM_BACKOFF_MAX_MILLIS: u64 = 2_000;
 
 /// ClickHouse migrations, embedded in compile-time order (file-name order).
 /// Add new files here as well as under `migrations/clickhouse/`.
@@ -67,6 +74,7 @@ pub struct ClickHouseStore {
     client: clickhouse::Client,
     bootstrap: clickhouse::Client,
     database: String,
+    operation_timeout: Duration,
 }
 
 impl ClickHouseStore {
@@ -84,16 +92,41 @@ impl ClickHouseStore {
             client,
             bootstrap,
             database: cfg.database.clone(),
+            operation_timeout: Duration::from_millis(cfg.operation_timeout_ms.max(1)),
         })
+    }
+
+    /// Timeout applied to one ClickHouse operation, from
+    /// `storage.clickhouse.operation_timeout_ms`.
+    #[must_use]
+    pub fn operation_timeout(&self) -> Duration {
+        self.operation_timeout
+    }
+
+    /// Run one ClickHouse request under the configured operation timeout.
+    async fn timed<T, F>(&self, label: &str, future: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        match tokio::time::timeout(self.operation_timeout, future).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "ClickHouse {label} timed out after {} ms",
+                self.operation_timeout.as_millis()
+            )),
+        }
     }
 
     /// Round-trip `SELECT 1` to check the server is reachable.
     pub async fn ping(&self) -> Result<()> {
-        self.bootstrap
-            .query("SELECT 1")
-            .execute()
-            .await
-            .context("ClickHouse ping failed")
+        self.timed("ping", async {
+            self.bootstrap
+                .query("SELECT 1")
+                .execute()
+                .await
+                .context("ClickHouse ping failed")
+        })
+        .await
     }
 
     /// Apply pending migrations and return the files applied by this call.
@@ -173,26 +206,32 @@ impl ClickHouseStore {
             let checksum = sha256_hex(sql);
             let statements = split_statements(sql, &self.database);
             for (index, statement) in statements.iter().enumerate() {
-                self.bootstrap
-                    .query(statement)
-                    .execute()
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "ClickHouse migration {file} failed at statement #{}",
-                            index + 1
-                        )
-                    })?;
+                self.timed("migration", async {
+                    self.bootstrap
+                        .query(statement)
+                        .execute()
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "ClickHouse migration {file} failed at statement #{}",
+                                index + 1
+                            )
+                        })
+                })
+                .await?;
             }
 
-            self.bootstrap
-                .query("INSERT INTO ?.schema_migrations (version, checksum) VALUES (?, ?)")
-                .bind(Identifier(&self.database))
-                .bind(file)
-                .bind(checksum.as_str())
-                .execute()
-                .await
-                .with_context(|| format!("failed to record ClickHouse migration {file}"))?;
+            self.timed("record migration", async {
+                self.bootstrap
+                    .query("INSERT INTO ?.schema_migrations (version, checksum) VALUES (?, ?)")
+                    .bind(Identifier(&self.database))
+                    .bind(file)
+                    .bind(checksum.as_str())
+                    .execute()
+                    .await
+                    .with_context(|| format!("failed to record ClickHouse migration {file}"))
+            })
+            .await?;
 
             newly_applied.push(file.to_owned());
         }
@@ -215,6 +254,7 @@ impl ClickHouseStore {
         self.ensure_lock_table().await?;
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(LOCK_TIMEOUT_SECS);
+        let mut claim_backoff = std::time::Duration::from_millis(LOCK_CLAIM_BACKOFF_START_MILLIS);
 
         loop {
             if std::time::Instant::now() >= deadline {
@@ -250,6 +290,7 @@ impl ClickHouseStore {
                     if self.await_lock_claim(token).await? {
                         return Ok(());
                     }
+                    claim_backoff = self.sleep_backoff(&deadline, claim_backoff).await;
                     continue;
                 }
                 None => {
@@ -257,6 +298,7 @@ impl ClickHouseStore {
                     if self.await_lock_claim(token).await? {
                         return Ok(());
                     }
+                    claim_backoff = self.sleep_backoff(&deadline, claim_backoff).await;
                     continue;
                 }
             }
@@ -265,43 +307,91 @@ impl ClickHouseStore {
         }
     }
 
+    /// Sleep for `backoff` (clamped to the remaining lock deadline) and return
+    /// the next, doubled backoff capped at [`LOCK_CLAIM_BACKOFF_MAX_MILLIS`].
+    async fn sleep_backoff(
+        &self,
+        deadline: &std::time::Instant,
+        backoff: std::time::Duration,
+    ) -> std::time::Duration {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        tokio::time::sleep(backoff.min(remaining)).await;
+        (backoff * 2).min(std::time::Duration::from_millis(
+            LOCK_CLAIM_BACKOFF_MAX_MILLIS,
+        ))
+    }
+
     async fn ensure_lock_table(&self) -> Result<()> {
         // A lock table left by an older schema (no `owner` column) cannot be
         // used for ownership checks; drop it and recreate.
         let columns = self
-            .bootstrap
-            .query("SELECT name FROM system.columns WHERE database = ? AND table = ?")
-            .bind(self.database.as_str())
-            .bind(LOCK_TABLE)
-            .fetch_all::<ColumnRow>()
-            .await
-            .context("failed to inspect the migration lock table")?;
+            .timed("inspect lock table", async {
+                self.bootstrap
+                    .query("SELECT name, type FROM system.columns WHERE database = ? AND table = ?")
+                    .bind(self.database.as_str())
+                    .bind(LOCK_TABLE)
+                    .fetch_all::<ColumnRow>()
+                    .await
+                    .context("failed to inspect the migration lock table")
+            })
+            .await?;
         if !columns.is_empty() && !columns.iter().any(|column| column.name == "owner") {
             warn!(
                 target: "sentinel::clickhouse",
                 "replacing the legacy {} lock table (no owner column)",
                 LOCK_TABLE
             );
+            self.timed("drop legacy lock table", async {
+                self.bootstrap
+                    .query("DROP TABLE IF EXISTS ?.?")
+                    .bind(Identifier(&self.database))
+                    .bind(Identifier(LOCK_TABLE))
+                    .execute()
+                    .await
+                    .context("failed to drop the legacy migration lock table")
+            })
+            .await?;
+        } else if let Some(updated_at) = columns.iter().find(|column| column.name == "updated_at")
+            && !updated_at.type_name.starts_with("DateTime64(9")
+        {
+            // Older releases used millisecond precision, which lets two
+            // claims in the same millisecond tie in ReplacingMergeTree. Raise
+            // it to nanoseconds; owner is the query-side tie-breaker.
+            warn!(
+                target: "sentinel::clickhouse",
+                "upgrading {} lock timestamp precision from {} to DateTime64(9)",
+                LOCK_TABLE,
+                updated_at.type_name
+            );
+            self.timed("upgrade lock table", async {
+                self.bootstrap
+                    .query(
+                        "ALTER TABLE ?.? MODIFY COLUMN \
+                         updated_at DateTime64(9, 'UTC') DEFAULT now64(9)",
+                    )
+                    .bind(Identifier(&self.database))
+                    .bind(Identifier(LOCK_TABLE))
+                    .execute()
+                    .await
+                    .context("failed to upgrade the migration lock timestamp precision")
+            })
+            .await?;
+        }
+
+        self.timed("create lock table", async {
             self.bootstrap
-                .query("DROP TABLE IF EXISTS ?.?")
+                .query(
+                    "CREATE TABLE IF NOT EXISTS ?.? \
+                     (name String, owner String, updated_at DateTime64(9, 'UTC') DEFAULT now64(9)) \
+                     ENGINE = ReplacingMergeTree(updated_at) ORDER BY name",
+                )
                 .bind(Identifier(&self.database))
                 .bind(Identifier(LOCK_TABLE))
                 .execute()
                 .await
-                .context("failed to drop the legacy migration lock table")?;
-        }
-
-        self.bootstrap
-            .query(
-                "CREATE TABLE IF NOT EXISTS ?.? \
-                 (name String, owner String, updated_at DateTime64(3, 'UTC') DEFAULT now64(3)) \
-                 ENGINE = ReplacingMergeTree(updated_at) ORDER BY name",
-            )
-            .bind(Identifier(&self.database))
-            .bind(Identifier(LOCK_TABLE))
-            .execute()
-            .await
-            .context("CREATE TABLE for the migration lock failed")
+                .context("CREATE TABLE for the migration lock failed")
+        })
+        .await
     }
 
     /// Newest lock row, if the table has one. `age_ms` is computed by
@@ -309,34 +399,41 @@ impl ClickHouseStore {
     /// cannot make a live lock look expired.
     async fn current_lock(&self) -> Result<Option<LockRow>> {
         let rows = self
-            .bootstrap
-            .query(
-                "SELECT owner, toUnixTimestamp64Milli(now64(3, 'UTC')) \
-                        - toUnixTimestamp64Milli(updated_at) AS age_ms \
-                 FROM ?.? FINAL WHERE name = ? ORDER BY updated_at DESC, owner DESC LIMIT 1",
-            )
-            .bind(Identifier(&self.database))
-            .bind(Identifier(LOCK_TABLE))
-            .bind(LOCK_NAME)
-            .fetch_all::<LockRow>()
-            .await
-            .context("failed to inspect the migration lock")?;
+            .timed("inspect migration lock", async {
+                self.bootstrap
+                    .query(
+                        "SELECT owner, toUnixTimestamp64Milli(now64(9, 'UTC')) \
+                                - toUnixTimestamp64Milli(updated_at) AS age_ms \
+                         FROM ?.? FINAL WHERE name = ? \
+                         ORDER BY updated_at DESC, owner DESC LIMIT 1",
+                    )
+                    .bind(Identifier(&self.database))
+                    .bind(Identifier(LOCK_TABLE))
+                    .bind(LOCK_NAME)
+                    .fetch_all::<LockRow>()
+                    .await
+                    .context("failed to inspect the migration lock")
+            })
+            .await?;
         Ok(rows.into_iter().next())
     }
 
     async fn insert_lock(&self, token: &str) -> Result<()> {
-        self.bootstrap
-            .query(
-                "INSERT INTO ?.? (name, owner, updated_at) \
-                 VALUES (?, ?, now64(3, 'UTC'))",
-            )
-            .bind(Identifier(&self.database))
-            .bind(Identifier(LOCK_TABLE))
-            .bind(LOCK_NAME)
-            .bind(token)
-            .execute()
-            .await
-            .context("failed to publish the migration lock claim")
+        self.timed("publish migration lock", async {
+            self.bootstrap
+                .query(
+                    "INSERT INTO ?.? (name, owner, updated_at) \
+                     VALUES (?, ?, now64(9, 'UTC'))",
+                )
+                .bind(Identifier(&self.database))
+                .bind(Identifier(LOCK_TABLE))
+                .bind(LOCK_NAME)
+                .bind(token)
+                .execute()
+                .await
+                .context("failed to publish the migration lock claim")
+        })
+        .await
     }
 
     /// Poll `FINAL` until the just-published claim is visible.
@@ -364,18 +461,21 @@ impl ClickHouseStore {
     /// Delete lock rows older than the TTL. The cutoff is computed by
     /// ClickHouse (`now64()`), never from the Sentinel host clock.
     async fn purge_expired_lock(&self) -> Result<()> {
-        self.bootstrap
-            .query(
-                "DELETE FROM ?.? WHERE name = ? \
-                 AND updated_at < now64(3, 'UTC') - toIntervalSecond(?)",
-            )
-            .bind(Identifier(&self.database))
-            .bind(Identifier(LOCK_TABLE))
-            .bind(LOCK_NAME)
-            .bind(LOCK_TTL_SECS)
-            .execute()
-            .await
-            .context("failed to purge an expired migration lock")
+        self.timed("purge expired migration lock", async {
+            self.bootstrap
+                .query(
+                    "DELETE FROM ?.? WHERE name = ? \
+                     AND updated_at < now64(9, 'UTC') - toIntervalSecond(?)",
+                )
+                .bind(Identifier(&self.database))
+                .bind(Identifier(LOCK_TABLE))
+                .bind(LOCK_NAME)
+                .bind(LOCK_TTL_SECS)
+                .execute()
+                .await
+                .context("failed to purge an expired migration lock")
+        })
+        .await
     }
 
     /// Extend our lease, refusing to continue if another owner took over.
@@ -393,7 +493,13 @@ impl ClickHouseStore {
     /// Release only our own lock row; a takeover by another process is left
     /// untouched.
     async fn release_migration_lock(&self, token: &str) -> Result<()> {
-        release_lock_once(&self.bootstrap, &self.database, token).await
+        release_lock_once(
+            &self.bootstrap,
+            &self.database,
+            token,
+            self.operation_timeout,
+        )
+        .await
     }
 
     /// Spawn a task that releases the lock if the migration future is
@@ -403,6 +509,7 @@ impl ClickHouseStore {
         let client = self.bootstrap.clone();
         let database = self.database.clone();
         let token = token.to_owned();
+        let timeout = self.operation_timeout;
 
         tokio::spawn(async move {
             if cancelled.await.is_ok() {
@@ -416,7 +523,7 @@ impl ClickHouseStore {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut delay = std::time::Duration::from_millis(500);
             loop {
-                if let Err(err) = release_lock_once(&client, &database, &token).await {
+                if let Err(err) = release_lock_once(&client, &database, &token, timeout).await {
                     warn!(
                         target: "sentinel::clickhouse",
                         "cannot release the migration lock after cancellation ({err:#}); retrying"
@@ -440,12 +547,15 @@ impl ClickHouseStore {
     /// Names of the tables in the configured database, sorted.
     pub async fn list_tables(&self) -> Result<Vec<String>> {
         let rows = self
-            .bootstrap
-            .query("SELECT name FROM system.tables WHERE database = ? ORDER BY name")
-            .bind(self.database.as_str())
-            .fetch_all::<TableRow>()
-            .await
-            .context("failed to list ClickHouse tables")?;
+            .timed("list tables", async {
+                self.bootstrap
+                    .query("SELECT name FROM system.tables WHERE database = ? ORDER BY name")
+                    .bind(self.database.as_str())
+                    .fetch_all::<TableRow>()
+                    .await
+                    .context("failed to list ClickHouse tables")
+            })
+            .await?;
 
         Ok(rows.into_iter().map(|row| row.name).collect())
     }
@@ -467,12 +577,15 @@ impl ClickHouseStore {
     }
 
     async fn ensure_database(&self) -> Result<()> {
-        self.bootstrap
-            .query("CREATE DATABASE IF NOT EXISTS ?")
-            .bind(Identifier(&self.database))
-            .execute()
-            .await
-            .with_context(|| format!("failed to create ClickHouse database {}", self.database))
+        self.timed("create database", async {
+            self.bootstrap
+                .query("CREATE DATABASE IF NOT EXISTS ?")
+                .bind(Identifier(&self.database))
+                .execute()
+                .await
+                .with_context(|| format!("failed to create ClickHouse database {}", self.database))
+        })
+        .await
     }
 
     async fn ensure_migrations_table(&self) -> Result<()> {
@@ -480,48 +593,72 @@ impl ClickHouseStore {
         // processes race to record the same file. Databases created before
         // this change keep MergeTree; `applied_migrations` reads DISTINCT, so
         // duplicate rows are harmless either way.
-        self.bootstrap
-            .query(
-                "CREATE TABLE IF NOT EXISTS ?.schema_migrations \
-                 (version String, applied_at DateTime DEFAULT now(), checksum String) \
-                 ENGINE = ReplacingMergeTree(applied_at) ORDER BY version",
-            )
-            .bind(Identifier(&self.database))
-            .execute()
-            .await
-            .with_context(|| format!("failed to create {}.schema_migrations", self.database))
+        self.timed("create schema_migrations", async {
+            self.bootstrap
+                .query(
+                    "CREATE TABLE IF NOT EXISTS ?.schema_migrations \
+                     (version String, applied_at DateTime DEFAULT now(), checksum String) \
+                     ENGINE = ReplacingMergeTree(applied_at) ORDER BY version",
+                )
+                .bind(Identifier(&self.database))
+                .execute()
+                .await
+                .with_context(|| format!("failed to create {}.schema_migrations", self.database))
+        })
+        .await
     }
 
     async fn applied_migrations(&self) -> Result<Vec<String>> {
         let rows = self
-            .bootstrap
-            .query("SELECT DISTINCT version FROM ?.schema_migrations")
-            .bind(Identifier(&self.database))
-            .fetch_all::<MigrationRow>()
-            .await
-            .with_context(|| format!("failed to read applied migrations from {}", self.database))?;
+            .timed("read applied migrations", async {
+                self.bootstrap
+                    .query("SELECT DISTINCT version FROM ?.schema_migrations")
+                    .bind(Identifier(&self.database))
+                    .fetch_all::<MigrationRow>()
+                    .await
+                    .with_context(|| {
+                        format!("failed to read applied migrations from {}", self.database)
+                    })
+            })
+            .await?;
 
         Ok(rows.into_iter().map(|row| row.version).collect())
     }
 }
 
 /// Release the lock row owned by `token`. Deleting nothing is success.
-async fn release_lock_once(client: &clickhouse::Client, database: &str, token: &str) -> Result<()> {
-    client
-        .query("DELETE FROM ?.? WHERE name = ? AND owner = ?")
-        .bind(Identifier(database))
-        .bind(Identifier(LOCK_TABLE))
-        .bind(LOCK_NAME)
-        .bind(token)
-        .execute()
-        .await
-        .context("failed to release the migration lock")
+async fn release_lock_once(
+    client: &clickhouse::Client,
+    database: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let release = async {
+        client
+            .query("DELETE FROM ?.? WHERE name = ? AND owner = ?")
+            .bind(Identifier(database))
+            .bind(Identifier(LOCK_TABLE))
+            .bind(LOCK_NAME)
+            .bind(token)
+            .execute()
+            .await
+            .context("failed to release the migration lock")
+    };
+    match tokio::time::timeout(timeout, release).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!(
+            "failed to release the migration lock: timed out after {} ms",
+            timeout.as_millis()
+        )),
+    }
 }
 
 /// One row of `system.columns`.
 #[derive(clickhouse::Row, Deserialize)]
 struct ColumnRow {
     name: String,
+    #[serde(rename = "type")]
+    type_name: String,
 }
 
 /// One row of `<database>.schema_migrations_lock`.

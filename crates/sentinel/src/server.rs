@@ -32,7 +32,7 @@ use tokio::time::{Duration, sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::api;
-use crate::auth::AuthState;
+use crate::auth::{self, AuthState};
 use crate::config::Config;
 use crate::consumer;
 use crate::rules;
@@ -44,7 +44,15 @@ use crate::telemetry::Telemetry;
 /// How long the writer gets to spool its tail after SIGTERM/SIGINT.
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the syslog sender may take to drain its queue at shutdown.
+///
+/// Must cover one message's worst-case retry budget
+/// (`retry_attempts * timeout_ms + backoff` = 2 * 2000 + 500 = 4.5s with the
+/// defaults), with margin for queue bookkeeping; the runner stops at the
+/// deadline regardless of how many messages remain.
 const SYSLOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+/// Upper bound for one rule-failure alert sink delivery (`ClickHouse` or
+/// syslog); sinks run in parallel so a slow ClickHouse cannot hold up syslog.
+const RULE_ALERT_SINK_TIMEOUT: Duration = Duration::from_secs(5);
 /// First delay before retrying the ClickHouse schema migration.
 const SCHEMA_RETRY_INITIAL: Duration = Duration::from_secs(5);
 /// Upper bound for the schema migration retry.
@@ -93,8 +101,25 @@ struct FanoutAlertSink {
 impl rules::RuleAlertSink for FanoutAlertSink {
     fn deliver<'a>(&'a self, alert: &'a rules::RuleAlert) -> rules::AlertFuture<'a> {
         Box::pin(async move {
-            for sink in &self.sinks {
-                sink.deliver(alert).await;
+            let mut set = tokio::task::JoinSet::new();
+            for (index, sink) in self.sinks.iter().enumerate() {
+                let sink = Arc::clone(sink);
+                let alert = alert.clone();
+                set.spawn(async move {
+                    match timeout(RULE_ALERT_SINK_TIMEOUT, sink.deliver(&alert)).await {
+                        Ok(()) => {}
+                        Err(_) => warn!(
+                            target: "sentinel::server",
+                            "rule failure alert sink {index} timed out after {}s",
+                            RULE_ALERT_SINK_TIMEOUT.as_secs()
+                        ),
+                    }
+                });
+            }
+            while let Some(result) = set.join_next().await {
+                if let Err(err) = result {
+                    warn!(target: "sentinel::server", "rule alert sink task failed: {err}");
+                }
             }
         })
     }
@@ -233,6 +258,19 @@ pub async fn serve(config: Config) -> Result<()> {
         .migrate()
         .await
         .context("failed to migrate the SQLite schema")?;
+    match auth::cleanup_expired(sqlite.pool(), chrono::Utc::now()).await {
+        Ok((sessions, tokens)) if sessions + tokens > 0 => {
+            info!(
+                target: "sentinel::server",
+                "removed {sessions} expired session(s) and {tokens} expired API token(s)"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => warn!(
+            target: "sentinel::server",
+            "failed to clean up expired credentials at startup: {err}"
+        ),
+    }
     let auth = AuthState::new(sqlite, config.auth.clone());
 
     let config = Arc::new(config);
@@ -248,12 +286,37 @@ pub async fn serve(config: Config) -> Result<()> {
     // tasks shut down with `stop_rx`.
     let pcap = crate::pcap::PcapService::start(&config, Arc::clone(&store), stop_rx.clone());
     let extract_queue = pcap.as_ref().map(crate::pcap::PcapService::queue);
+    if let Some(metrics) = pcap.as_ref().map(crate::pcap::PcapService::metrics) {
+        api::system::install_pcap_metrics(metrics);
+    }
 
-    // Syslog forwarding: off unless `syslog.enabled`. The service owns the
-    // bounded queue; the writer and the rule scheduler get clones of its
-    // handle, and it drains what they still hand over while shutting down.
-    let syslog =
-        crate::syslog::SyslogService::start(&config, Arc::clone(&telemetry), stop_rx.clone());
+    // Active suppression rules are loaded once and refreshed every 15s; the
+    // syslog sender filters alerts against the cached rules synchronously.
+    let suppression_filter = match crate::syslog::SuppressionFilter::load(auth.pool().clone()).await
+    {
+        Ok(filter) => {
+            info!(target: "sentinel::server", "loaded alert suppression rules");
+            Some(filter)
+        }
+        Err(err) => {
+            warn!(
+                target: "sentinel::server",
+                "failed to load alert suppression rules; forwarding without suppression filter: {err}"
+            );
+            None
+        }
+    };
+    let suppression_task = suppression_filter.as_ref().map(|filter| {
+        crate::syslog::spawn_suppression_refresh(Arc::clone(filter), stop_rx.clone())
+    });
+    let alert_filter: Option<Arc<dyn crate::syslog::AlertFilter>> =
+        suppression_filter.map(|filter| filter as Arc<dyn crate::syslog::AlertFilter>);
+
+    // Syslog forwarding: off unless `syslog.enabled`. The service owns its
+    // own stop signal (decoupled from the writer's `stop_rx`): the writer
+    // stops and flushes first, then `syslog.shutdown` asks the sender to drain
+    // the queue within SYSLOG_SHUTDOWN_TIMEOUT.
+    let syslog = crate::syslog::SyslogService::start(&config, Arc::clone(&telemetry), alert_filter);
     let syslog_sender = syslog.as_ref().map(|service| service.sender().clone());
 
     let mut schema = tokio::spawn(schema_retry_loop(
@@ -371,10 +434,18 @@ pub async fn serve(config: Config) -> Result<()> {
     if let Some(pcap) = pcap {
         pcap.shutdown(crate::pcap::SHUTDOWN_TIMEOUT).await;
     }
-    if let Some(syslog) = syslog {
-        // The writer has stopped, so every alert it forwarded is already in
-        // the queue; the sender drains it before exiting.
-        syslog.shutdown(SYSLOG_SHUTDOWN_TIMEOUT).await;
+    if let Some(mut task) = suppression_task {
+        match timeout(Duration::from_secs(1), &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(
+                target: "sentinel::server",
+                "suppression refresh task ended abnormally: {err}"
+            ),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
     if let Some(task) = &mut rules_task {
         match timeout(Duration::from_secs(5), &mut *task).await {
@@ -388,6 +459,16 @@ pub async fn serve(config: Config) -> Result<()> {
                 let _ = task.await;
             }
         }
+    }
+    // Drop the server's own sender clone after the writer and rule scheduler
+    // have stopped, so the syslog queue actually closes and the runner can
+    // exit as soon as it is empty (or at the shutdown deadline).
+    drop(syslog_sender);
+    if let Some(syslog) = syslog {
+        // The writer has stopped, so every alert it forwarded is already in
+        // the queue; the sender drains it before exiting (or aborts at the
+        // deadline and logs the leftover count).
+        syslog.shutdown(SYSLOG_SHUTDOWN_TIMEOUT).await;
     }
     info!(target: "sentinel::server", "ingest tasks stopped");
 

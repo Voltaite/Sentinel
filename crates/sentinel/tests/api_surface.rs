@@ -6,6 +6,7 @@
 //! `assets`, `audit_log`), and the ClickHouse-backed ones are exercised by the
 //! curl acceptance run instead.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use sentinel::auth::{self, AuthState, Role};
 use sentinel::config::Config;
+use sentinel::ingest::AlertRow;
 use sentinel::server::{AppState, WebSource, router};
 use sentinel::store::{ClickHouseStore, SqliteStore};
 use sentinel::telemetry::Telemetry;
@@ -109,6 +111,15 @@ async fn login(app: &Router, user: &str) -> String {
 }
 
 fn with_cookie(mut request: Request<Body>, cookie: &str) -> Request<Body> {
+    // Cookie-authenticated writes need the CSRF token derived from the
+    // session secret; attach it automatically so each test states intent.
+    if !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS") {
+        let secret = cookie.split_once('=').map_or(cookie, |(_, value)| value);
+        request.headers_mut().insert(
+            "x-csrf-token".parse::<header::HeaderName>().unwrap(),
+            auth::csrf_token_for_session(secret).parse().unwrap(),
+        );
+    }
     request
         .headers_mut()
         .insert(header::COOKIE, cookie.parse().unwrap());
@@ -353,12 +364,12 @@ async fn assets_are_admin_only_and_record_an_audit_row() {
 }
 
 #[tokio::test]
-async fn reads_are_open_to_every_role_and_settings_writes_are_admin_only() {
+async fn reads_are_open_to_every_role_and_settings_are_admin_only() {
     let app = app().await;
     let viewer = login(&app, "viewer1").await;
 
-    // `viewer` is read-only, not partly blind: every GET is allowed.
-    for path in ["/api/v1/settings", "/api/v1/rules", "/api/v1/rules/sources"] {
+    // `viewer` is read-only, not partly blind: ordinary reads are allowed.
+    for path in ["/api/v1/rules", "/api/v1/rules/sources"] {
         let response = app
             .clone()
             .oneshot(with_cookie(get(path), &viewer))
@@ -366,6 +377,14 @@ async fn reads_are_open_to_every_role_and_settings_writes_are_admin_only() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
+
+    // `/audit*` and `/settings*` are admin-only for reads as well as writes.
+    let response = app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/settings"), &viewer))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let request = json_request("PATCH", "/api/v1/settings", serde_json::json!({}));
     let response = app
@@ -376,6 +395,13 @@ async fn reads_are_open_to_every_role_and_settings_writes_are_admin_only() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let admin = login(&app, "admin1").await;
+    let response = app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/settings"), &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
     let request = json_request("PATCH", "/api/v1/settings", serde_json::json!({}));
     let response = app
         .clone()
@@ -430,4 +456,421 @@ async fn path_traversal_cannot_reach_a_file() {
         let body = body_json(response).await;
         assert_eq!(body["error"]["field"], "flow_id");
     }
+}
+
+/// Router table mirrored for the contract test. `axum::Router` does not expose
+/// its route table, so this static list is compared with the generated
+/// OpenAPI document; keeping it next to the assertions makes drift obvious.
+/// HEAD is not listed because OpenAPI only documents explicit operations.
+const ROUTES: &[(&str, &[&str])] = &[
+    ("/api/v1/health", &["get"]),
+    ("/api/v1/sensor", &["get"]),
+    ("/api/v1/alerts", &["get"]),
+    ("/api/v1/alerts/{alert_id}", &["get"]),
+    ("/api/v1/alerts/{alert_id}/related", &["get"]),
+    ("/api/v1/alerts/{alert_id}/timeline", &["get"]),
+    ("/api/v1/alerts/{alert_id}/state", &["get", "patch", "post"]),
+    ("/api/v1/pcap", &["get"]),
+    ("/api/v1/pcap/{flow_id}", &["get"]),
+    ("/api/v1/rules", &["get"]),
+    ("/api/v1/rules/sources", &["get"]),
+    ("/api/v1/rules/update", &["post"]),
+    ("/api/v1/rules/rollback", &["post"]),
+    ("/api/v1/stream/alerts", &["get"]),
+    ("/api/v1/flows", &["get"]),
+    ("/api/v1/events/{event_type}", &["get"]),
+    ("/api/v1/suppressions", &["get", "post"]),
+    ("/api/v1/suppressions/{id}", &["delete"]),
+    ("/api/v1/assets", &["get", "post"]),
+    ("/api/v1/assets/{id}", &["get", "patch", "put", "delete"]),
+    ("/api/v1/assets/{id}/networks", &["post"]),
+    ("/api/v1/assets/{id}/networks/{network_id}", &["delete"]),
+    ("/api/v1/audit", &["get"]),
+    ("/api/v1/settings", &["get", "patch"]),
+    ("/api/v1/settings/syslog/test", &["post"]),
+    ("/api/v1/auth/login", &["post"]),
+    ("/api/v1/auth/logout", &["post"]),
+    ("/api/v1/auth/me", &["get"]),
+    ("/api/v1/auth/tokens", &["get", "post"]),
+    ("/api/v1/auth/tokens/{id}", &["delete"]),
+    ("/api/v1/openapi.json", &["get"]),
+];
+
+#[test]
+fn openapi_methods_match_the_router_table() {
+    const METHODS: [&str; 8] = [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace",
+    ];
+    let doc = serde_json::to_value(sentinel::api::openapi_document()).unwrap();
+    let paths = doc["paths"].as_object().expect("paths object");
+    let documented: BTreeMap<String, BTreeSet<String>> = paths
+        .iter()
+        .map(|(path, item)| {
+            let methods = item
+                .as_object()
+                .expect("path item")
+                .keys()
+                .filter(|key| METHODS.contains(&key.as_str()))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            (path.clone(), methods)
+        })
+        .collect();
+    let expected: BTreeMap<String, BTreeSet<String>> = ROUTES
+        .iter()
+        .map(|(path, methods)| {
+            (
+                (*path).to_owned(),
+                methods.iter().map(|method| (*method).to_owned()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(documented, expected);
+    // The two methods that used to be missing from the contract.
+    assert!(documented["/api/v1/alerts/{alert_id}/state"].contains("post"));
+    assert!(documented["/api/v1/assets/{id}"].contains("patch"));
+}
+
+#[tokio::test]
+async fn extractor_rejections_use_the_json_envelope() {
+    let app = app().await;
+    let admin = login(&app, "admin1").await;
+
+    // Path parse failure on a numeric capture.
+    let response = app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/alerts/abc"), &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(body["error"]["field"], "alert_id");
+
+    // Malformed JSON body.
+    let request = Request::builder()
+        .method("PATCH")
+        .uri("/api/v1/alerts/1/state")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(body["error"]["field"], "body");
+
+    // Unsupported method on an existing path.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/health")
+        .body(Body::empty())
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+
+    // Reversed time ranges are rejected before ClickHouse is queried.
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            get("/api/v1/flows?from=2026-12-14T02:00:00Z&to=2026-12-14T01:00:00Z"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "from");
+}
+
+#[tokio::test]
+async fn asset_patch_alias_and_bad_body_envelope() {
+    let app = app().await;
+    let admin = login(&app, "admin1").await;
+
+    let request = json_request(
+        "POST",
+        "/api/v1/assets",
+        serde_json::json!({ "name": "patch-me", "asset_type": "host" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = body_json(response).await["id"].as_str().unwrap().to_owned();
+
+    let request = json_request(
+        "PATCH",
+        &format!("/api/v1/assets/{id}"),
+        serde_json::json!({ "name": "patched", "asset_type": "host" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["name"], "patched");
+
+    let request = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/v1/assets/{id}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("<xml/>"))
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "body");
+}
+
+const ALERT_API_DATABASE: &str = "sentinel_p2_api_test";
+
+fn clickhouse_test_config() -> Config {
+    let mut config = Config::default();
+    config.auth.require_auth = true;
+    config.storage.clickhouse.url = std::env::var("SENTINEL_TEST_CLICKHOUSE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8123".to_owned());
+    config.storage.clickhouse.database = ALERT_API_DATABASE.to_owned();
+    config.storage.clickhouse.user =
+        std::env::var("SENTINEL_TEST_CLICKHOUSE_USER").unwrap_or_else(|_| "default".to_owned());
+    config.storage.clickhouse.password =
+        std::env::var("SENTINEL_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default();
+    config
+}
+
+fn test_alert_row(
+    ts: chrono::DateTime<chrono::Utc>,
+    sensor: &str,
+    alert_id: u64,
+    flow_id: u64,
+) -> AlertRow {
+    let src_ip = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1];
+    let dest_ip = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2];
+    AlertRow {
+        ts,
+        sensor_id: sensor.to_owned(),
+        alert_id,
+        flow_id,
+        community_id: "1:test".to_owned(),
+        src_ip,
+        src_port: 12345,
+        dest_ip,
+        dest_port: 80,
+        proto: "TCP".to_owned(),
+        app_proto: "http".to_owned(),
+        signature_id: 9001,
+        signature: "test sig".to_owned(),
+        category: "test".to_owned(),
+        severity: 2,
+        action: "allowed".to_owned(),
+        event_type: "other".to_owned(),
+        attack_target: String::new(),
+        tags: Vec::new(),
+        cve: Vec::new(),
+        confidence: String::new(),
+        signature_severity: String::new(),
+        mitre_tactic_id: String::new(),
+        mitre_tactic_name: String::new(),
+        mitre_technique_id: String::new(),
+        mitre_technique_name: String::new(),
+        rule_source: "local".to_owned(),
+        rule_direction: "to_server".to_owned(),
+        src_asset: String::new(),
+        dst_asset: String::new(),
+        asset_group: String::new(),
+        criticality: String::new(),
+        src_country: String::new(),
+        src_asn: 0,
+        src_org: String::new(),
+        dst_country: String::new(),
+        dst_asn: 0,
+        dst_org: String::new(),
+        pcap_ref: String::new(),
+        raw: String::new(),
+    }
+}
+
+async fn insert_test_alerts(store: &ClickHouseStore, rows: &[AlertRow]) {
+    let mut insert = store
+        .client()
+        .insert::<AlertRow>("alerts")
+        .await
+        .expect("start alert insert");
+    for row in rows {
+        insert.write(row).await.expect("write alert row");
+    }
+    insert.end().await.expect("finish alert insert");
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn old_alert_window_cursor_and_timeline_truncation() {
+    let config = clickhouse_test_config();
+    let store = ClickHouseStore::connect(&config.storage.clickhouse)
+        .await
+        .unwrap();
+    store
+        .bootstrap_client()
+        .query(&format!("DROP DATABASE IF EXISTS {ALERT_API_DATABASE}"))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let old_ts = chrono::Utc::now() - chrono::Duration::days(10);
+    let mut rows = vec![test_alert_row(old_ts, "sensor-old", 424_242, 777)];
+    for index in 0..201_u64 {
+        rows.push(test_alert_row(
+            old_ts + chrono::Duration::seconds(index as i64 + 1),
+            "sensor-old",
+            500_000 + index,
+            777,
+        ));
+    }
+    // Same timestamp and alert_id on two sensors, to exercise the cursor
+    // tiebreaker across sensors.
+    let tie_ts = chrono::Utc::now() - chrono::Duration::minutes(5);
+    rows.push(test_alert_row(tie_ts, "sensor-a", 555, 1000));
+    rows.push(test_alert_row(tie_ts, "sensor-b", 555, 1000));
+    insert_test_alerts(&store, &rows).await;
+
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    auth::create_user(
+        sqlite.pool(),
+        "admin1",
+        PASSWORD,
+        Role::Admin,
+        auth::PasswordConfig {
+            memory_kib: 8,
+            iterations: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let app = router(AppState {
+        auth: AuthState::new(sqlite, config.auth.clone()),
+        config: Arc::new(config),
+        store: Arc::new(
+            ClickHouseStore::connect(&clickhouse_store_config())
+                .await
+                .unwrap(),
+        ),
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+    });
+    let admin = login(&app, "admin1").await;
+
+    // 1. The default 7-day window: no sensor -> 404; sensor -> 200; from -> 200.
+    let response = app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/alerts/424242"), &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            get("/api/v1/alerts/424242?sensor_id=sensor-old"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let from =
+        (old_ts - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            get(&format!("/api/v1/alerts/424242?from={from}")),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["rule_source"], "local");
+    assert_eq!(body["rule_direction"], "to_server");
+
+    // 2. Pagination across sensors does not skip the same (ts, id) on the
+    //    other sensor.
+    let from =
+        (tie_ts - chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let to =
+        (tie_ts + chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            get(&format!("/api/v1/alerts?limit=1&from={from}&to={to}")),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let page1 = body_json(response).await;
+    let cursor = page1["next_cursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_owned();
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            get(&format!(
+                "/api/v1/alerts?limit=1&from={from}&to={to}&cursor={cursor}"
+            )),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    let page2 = body_json(response).await;
+    let mut sensors = vec![
+        page1["items"][0]["sensor_id"].as_str().unwrap().to_owned(),
+        page2["items"][0]["sensor_id"].as_str().unwrap().to_owned(),
+    ];
+    sensors.sort();
+    assert_eq!(sensors, vec!["sensor-a".to_owned(), "sensor-b".to_owned()]);
+
+    // 3. Timeline per-table limit sets `truncated`.
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            get("/api/v1/alerts/424242/timeline?sensor_id=sensor-old&window_seconds=86400"),
+            &admin,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let timeline = body_json(response).await;
+    assert_eq!(timeline["truncated"], true);
+    assert_eq!(timeline["items"].as_array().unwrap().len(), 200);
+
+    store
+        .bootstrap_client()
+        .query(&format!("DROP DATABASE IF EXISTS {ALERT_API_DATABASE}"))
+        .execute()
+        .await
+        .unwrap();
+}
+
+fn clickhouse_store_config() -> sentinel::config::ClickHouseConfig {
+    let config = clickhouse_test_config();
+    config.storage.clickhouse
 }

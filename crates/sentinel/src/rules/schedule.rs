@@ -170,7 +170,7 @@ pub async fn run(
             return;
         }
     };
-    let fetcher = match HttpFetcher::new() {
+    let fetcher = match HttpFetcher::new(config.rules.allow_insecure_http) {
         Ok(fetcher) => fetcher,
         Err(err) => {
             error!(target: "sentinel::rules", "cannot build the HTTP client: {err}");

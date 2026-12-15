@@ -17,22 +17,39 @@
 //! writer's post-insert hook a sender and delete the poller.
 //!
 //! Reconnecting clients pass `Last-Event-ID`; the last [`BUFFER_SIZE`] alerts
-//! are kept in memory so a short disconnect does not lose events. A client
-//! that falls further behind gets a `lag` event and must refetch the list
-//! endpoint.
+//! are kept in memory so a short disconnect does not lose events. When the id
+//! is no longer in the buffer the client gets a `lag` event first and then the
+//! buffered alerts, so it knows to refetch the list endpoint for the gap.
+//!
+//! # Cursor and late arrivals
+//!
+//! The poller tracks a timestamp watermark and re-scans a [`LATE_GRACE`]
+//! window behind it on every poll, deduplicating `(ts, sensor_id, alert_id)`
+//! keys. Starting the clock at `now - LATE_GRACE` and keeping the window
+//! catches alerts inserted late (spool replay, small clock skew) up to
+//! [`LATE_GRACE`] old. Events older than the grace window are not recovered by
+//! the stream and are meant to be fetched through `/api/v1/alerts`.
+//!
+//! Each connection re-checks its session/token against SQLite every
+//! [`AUTH_RECHECK`], so a logout, revocation or account disable closes the
+//! stream within that interval.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use axum::Extension;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use chrono::SecondsFormat;
+use sqlx::SqlitePool;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::auth::{AuthVia, Principal};
 use crate::server::AppState;
 use crate::store::ClickHouseStore;
 
@@ -47,6 +64,10 @@ const POLL_BATCH: u64 = 200;
 const BUFFER_SIZE: usize = 256;
 /// Comment interval so intermediaries keep the connection open.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// How far behind the watermark the poller re-scans for late arrivals.
+const LATE_GRACE: Duration = Duration::from_secs(30);
+/// How often an open stream re-checks that its credential is still valid.
+const AUTH_RECHECK: Duration = Duration::from_secs(30);
 
 /// One alert plus the sort key used to detect duplicates on reconnect.
 #[derive(Clone)]
@@ -94,78 +115,125 @@ fn publish(shared: &Shared, item: StreamItem) {
     let _ = shared.sender.send(item);
 }
 
-/// Poll `alerts` for rows newer than the cursor and publish them in order.
+/// Poll `alerts` with a watermark and a grace window, publishing new rows.
 async fn poll(store: Arc<ClickHouseStore>, timeout: Duration, shared: Arc<Shared>) {
-    // Seed at the current time so only alerts inserted after the stream
-    // started are pushed; existing alerts are fetched through `/alerts`.
-    let mut last = (chrono::Utc::now().timestamp_micros(), 0_u64);
+    // Start one grace window in the past so delayed/replayed alerts that
+    // landed just before the stream started are not lost. Existing alerts
+    // older than that are fetched through `/alerts`.
+    let mut watermark = chrono::Utc::now().timestamp_micros();
+    let grace = i64::try_from(LATE_GRACE.as_micros()).unwrap_or(30_000_000);
     let sql = format!(
         "SELECT {ALERT_COLUMNS} FROM alerts \
          WHERE ts >= fromUnixTimestamp64Micro(?, 'UTC') \
-           AND (toUnixTimestamp64Micro(ts), alert_id) > (?, ?) \
-         ORDER BY ts ASC, alert_id ASC LIMIT {POLL_BATCH}"
+           AND (toUnixTimestamp64Micro(ts), alert_id, sensor_id) > (?, ?, ?) \
+         ORDER BY ts ASC, alert_id ASC, sensor_id ASC LIMIT {POLL_BATCH}"
     );
+    let mut seen: HashSet<(i64, String, u64)> = HashSet::new();
 
     loop {
-        let query = bind_all(
-            store.client().query(&sql),
-            vec![
-                Bind::Micros(last.0),
-                Bind::Micros(last.0),
-                Bind::U64(last.1),
-            ],
-        );
-        let rows = match tokio::time::timeout(timeout, query.fetch_all::<AlertRow>()).await {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(err)) => {
-                tracing::debug!(target: "sentinel::api", "alert stream poll failed: {err}");
-                Vec::new()
-            }
-            Err(_) => {
-                tracing::debug!(
-                    target: "sentinel::api",
-                    "alert stream poll timed out after {} ms",
-                    timeout.as_millis()
-                );
-                Vec::new()
-            }
-        };
-
-        let full_batch = rows.len() as u64 == POLL_BATCH;
-        for row in rows {
-            let micros = row.ts.timestamp_micros();
-            last = (micros, row.alert_id);
-            publish(
-                &shared,
-                StreamItem {
-                    micros,
-                    item: Arc::new(row.into_item()),
-                },
+        let scan_from = watermark.saturating_sub(grace);
+        // First cursor of a scan is just before `scan_from`, so rows whose ts
+        // equals the boundary are included.
+        let mut cursor = (scan_from.saturating_sub(1), u64::MAX, String::new());
+        loop {
+            let query = bind_all(
+                store.client().query(&sql),
+                vec![
+                    Bind::Micros(scan_from),
+                    Bind::Micros(cursor.0),
+                    Bind::U64(cursor.1),
+                    Bind::Text(cursor.2.clone()),
+                ],
             );
-        }
+            let rows = match tokio::time::timeout(timeout, query.fetch_all::<AlertRow>()).await {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(err)) => {
+                    tracing::debug!(target: "sentinel::api", "alert stream poll failed: {err}");
+                    Vec::new()
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        target: "sentinel::api",
+                        "alert stream poll timed out after {} ms",
+                        timeout.as_millis()
+                    );
+                    Vec::new()
+                }
+            };
 
-        if !full_batch {
-            tokio::time::sleep(POLL_INTERVAL).await;
+            let full_batch = rows.len() as u64 == POLL_BATCH;
+            for row in rows {
+                let micros = row.ts.timestamp_micros();
+                let sensor_id = row.sensor_id.clone();
+                let key = (micros, sensor_id.clone(), row.alert_id);
+                cursor = (micros, row.alert_id, sensor_id);
+                if micros > watermark {
+                    watermark = micros;
+                }
+                if !seen.insert(key) {
+                    continue;
+                }
+                publish(
+                    &shared,
+                    StreamItem {
+                        micros,
+                        item: Arc::new(row.into_item()),
+                    },
+                );
+            }
+            if !full_batch {
+                break;
+            }
         }
+        // Keys older than the next scan window can never be returned again.
+        seen.retain(|key| key.0 >= scan_from);
+
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
+/// Result of looking up a reconnecting client's `Last-Event-ID`.
+struct Replay {
+    /// `Some(skipped)` when the id is no longer in the buffer.
+    lag: Option<u64>,
+    items: Vec<StreamItem>,
+}
+
 /// Events to replay for a reconnecting client.
-fn replay(shared: &Shared, last_event_id: Option<u64>) -> Vec<StreamItem> {
+fn replay(shared: &Shared, last_event_id: Option<u64>) -> Replay {
     let Ok(buffer) = shared.buffer.lock() else {
-        return Vec::new();
+        return Replay {
+            lag: None,
+            items: Vec::new(),
+        };
     };
-    let start = match last_event_id {
-        // The id is still buffered: continue right after it.
-        Some(id) => buffer
-            .iter()
-            .position(|item| item.item.alert_id == id)
-            .map_or(0, |position| position + 1),
+    let Some(id) = last_event_id else {
         // No id: the client is new and only wants what happens next; the
         // buffer is not replayed for a fresh connection.
-        None => return Vec::new(),
+        return Replay {
+            lag: None,
+            items: Vec::new(),
+        };
     };
-    buffer.iter().skip(start).cloned().collect()
+    if let Some(position) = buffer.iter().position(|item| item.item.alert_id == id) {
+        // The id is still buffered: continue right after it.
+        return Replay {
+            lag: None,
+            items: buffer.iter().skip(position + 1).cloned().collect(),
+        };
+    }
+    // The id fell out of the buffer (or was never seen): there is a gap of at
+    // least the buffered length. Emit `lag` first, then replay what remains.
+    Replay {
+        lag: Some(buffer.len() as u64),
+        items: buffer.iter().cloned().collect(),
+    }
+}
+
+/// Deduplication key for one stream item, including `sensor_id` so two
+/// sensors with the same `(ts, alert_id)` are both delivered.
+fn stream_key(item: &StreamItem) -> (i64, String, u64) {
+    (item.micros, item.item.sensor_id.clone(), item.item.alert_id)
 }
 
 fn event(item: &StreamItem) -> Event {
@@ -180,12 +248,17 @@ fn event(item: &StreamItem) -> Event {
 /// Two SSE event types are emitted: `alert` with an [`AlertItem`] body and
 /// `lag` with `{"skipped": n}` when a subscriber missed events. The `id` of an
 /// `alert` event is its `alert_id`, which is what `Last-Event-ID` sends back.
+/// An unknown/expired `Last-Event-ID` emits `lag` before replaying the buffer.
+/// The connection is closed when its session or token stops being valid.
+///
+/// Delayed alerts are recovered up to 30 seconds behind the poller watermark;
+/// older ones must be fetched from `/api/v1/alerts`.
 #[utoipa::path(
     get,
     path = "/api/v1/stream/alerts",
     tag = "stream",
     params(
-        ("Last-Event-ID" = Option<String>, Header, description = "Last alert id received; buffered alerts after it are replayed")
+        ("Last-Event-ID" = Option<String>, Header, description = "Last alert id received; buffered alerts after it are replayed, and an unknown id emits a `lag` event first")
     ),
     responses(
         (status = 200, description = "SSE stream of `alert` and `lag` events", content_type = "text/event-stream"),
@@ -194,7 +267,11 @@ fn event(item: &StreamItem) -> Event {
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]
-pub async fn alerts_stream(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn alerts_stream(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+) -> Response {
     let last_event_id = headers
         .get("last-event-id")
         .and_then(|value| value.to_str().ok())
@@ -203,18 +280,31 @@ pub async fn alerts_stream(State(state): State<AppState>, headers: HeaderMap) ->
     let shared = shared(&state);
     let mut receiver = shared.sender.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-    let pending = replay(&shared, last_event_id);
+    let Replay {
+        lag,
+        items: pending,
+    } = replay(&shared, last_event_id);
+    let pool = state.auth.pool().clone();
 
     tokio::spawn(async move {
-        let mut last_sent: Option<(i64, u64)> = None;
-        let emit = |item: StreamItem, last_sent: &mut Option<(i64, u64)>| {
-            let key = (item.micros, item.item.alert_id);
-            if last_sent.is_some_and(|last| key <= last) {
+        let mut last_sent: Option<(i64, String, u64)> = None;
+        let emit = |item: StreamItem, last_sent: &mut Option<(i64, String, u64)>| {
+            let key = stream_key(&item);
+            if last_sent.as_ref().is_some_and(|last| &key <= last) {
                 return None;
             }
             *last_sent = Some(key);
             Some(event(&item))
         };
+
+        if let Some(skipped) = lag {
+            let lag_event = Event::default()
+                .event("lag")
+                .data(format!("{{\"skipped\":{skipped}}}"));
+            if tx.send(Ok(lag_event)).await.is_err() {
+                return;
+            }
+        }
 
         for item in pending {
             let Some(event) = emit(item, &mut last_sent) else {
@@ -225,25 +315,40 @@ pub async fn alerts_stream(State(state): State<AppState>, headers: HeaderMap) ->
             }
         }
 
+        let mut recheck = tokio::time::interval(AUTH_RECHECK);
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick; validity was just checked by the
+        // request middleware.
+        recheck.tick().await;
+
         loop {
-            match receiver.recv().await {
-                Ok(item) => {
-                    let Some(event) = emit(item, &mut last_sent) else {
-                        continue;
-                    };
-                    if tx.send(Ok(event)).await.is_err() {
+            tokio::select! {
+                _ = recheck.tick() => {
+                    if !principal_still_valid(&pool, &principal).await {
                         return;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let lag = Event::default()
-                        .event("lag")
-                        .data(format!("{{\"skipped\":{skipped}}}"));
-                    if tx.send(Ok(lag)).await.is_err() {
-                        return;
+                received = receiver.recv() => {
+                    match received {
+                        Ok(item) => {
+                            let Some(event) = emit(item, &mut last_sent) else {
+                                continue;
+                            };
+                            if tx.send(Ok(event)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let lag = Event::default()
+                                .event("lag")
+                                .data(format!("{{\"skipped\":{skipped}}}"));
+                            if tx.send(Ok(lag)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return,
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => return,
             }
         }
     });
@@ -257,6 +362,56 @@ pub async fn alerts_stream(State(state): State<AppState>, headers: HeaderMap) ->
         axum::http::HeaderValue::from_static("no"),
     );
     response
+}
+
+/// Re-check a stream's credential against SQLite.
+///
+/// Session-mode principals need their session row to exist and be unexpired
+/// with an enabled user; token-mode principals need an unexpired token and an
+/// enabled user. Anonymous (open mode) streams stay valid.
+async fn principal_still_valid(pool: &SqlitePool, principal: &Principal) -> bool {
+    let now = chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    match principal.via {
+        AuthVia::Anonymous => true,
+        AuthVia::Session => {
+            let Some(session_id) = principal.session_id.as_deref() else {
+                return false;
+            };
+            let row = sqlx::query_as::<_, (String, i64)>(
+                "SELECT s.expires_at, u.disabled FROM sessions s \
+                 JOIN users u ON u.id = s.user_id \
+                 WHERE s.id = ? AND s.user_id = ?",
+            )
+            .bind(session_id)
+            .bind(&principal.user_id)
+            .fetch_optional(pool)
+            .await;
+            matches!(row, Ok(Some((expires_at, disabled))) if disabled == 0 && expires_at > now)
+        }
+        AuthVia::Token => {
+            let Some(token_id) = principal.token_id.as_deref() else {
+                return false;
+            };
+            let row = sqlx::query_as::<_, (Option<String>, i64)>(
+                "SELECT t.expires_at, u.disabled FROM api_tokens t \
+                 JOIN users u ON u.id = t.user_id \
+                 WHERE t.id = ? AND t.user_id = ?",
+            )
+            .bind(token_id)
+            .bind(&principal.user_id)
+            .fetch_optional(pool)
+            .await;
+            match row {
+                Ok(Some((expires_at, disabled))) => {
+                    disabled == 0
+                        && expires_at
+                            .as_deref()
+                            .is_none_or(|expires_at| expires_at > now.as_str())
+                }
+                _ => false,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +439,8 @@ mod tests {
                 severity: 2,
                 action: "allowed".to_owned(),
                 event_type: "other".to_owned(),
+                rule_source: String::new(),
+                rule_direction: String::new(),
                 src_country: String::new(),
                 src_asn: 0,
                 dst_country: String::new(),
@@ -318,22 +475,26 @@ mod tests {
     #[test]
     fn a_new_client_gets_no_history() {
         let shared = buffer(&[1, 2, 3]);
-        assert!(replay(&shared, None).is_empty());
+        let replayed = replay(&shared, None);
+        assert!(replayed.lag.is_none());
+        assert!(replayed.items.is_empty());
     }
 
     #[test]
     fn last_event_id_continues_right_after_the_id() {
         let shared = buffer(&[1, 2, 3]);
         let replayed = replay(&shared, Some(2));
-        assert_eq!(replayed.len(), 1);
-        assert_eq!(replayed[0].item.alert_id, 3);
+        assert!(replayed.lag.is_none());
+        assert_eq!(replayed.items.len(), 1);
+        assert_eq!(replayed.items[0].item.alert_id, 3);
     }
 
     #[test]
-    fn an_unknown_last_event_id_replays_the_buffer() {
+    fn an_unknown_last_event_id_emits_lag_then_replays_the_buffer() {
         let shared = buffer(&[1, 2, 3]);
         let replayed = replay(&shared, Some(99));
-        assert_eq!(replayed.len(), 3);
+        assert_eq!(replayed.lag, Some(3));
+        assert_eq!(replayed.items.len(), 3);
     }
 
     #[test]
@@ -343,5 +504,84 @@ mod tests {
         let buffer = shared.buffer.lock().unwrap();
         assert_eq!(buffer.len(), BUFFER_SIZE);
         assert_eq!(buffer.front().unwrap().item.alert_id, 10);
+    }
+
+    #[test]
+    fn the_dedup_key_includes_the_sensor_id() {
+        let a = item(7, 1000);
+        let mut b = item(7, 1000);
+        Arc::make_mut(&mut b.item).sensor_id = "other-sensor".to_owned();
+        assert_eq!(stream_key(&a), stream_key(&a));
+        assert_ne!(stream_key(&a), stream_key(&b));
+        assert_eq!(stream_key(&a).0, 1000);
+        assert_eq!(stream_key(&a).2, 7);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_token_or_disabled_user_fails_the_recheck() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let user = crate::auth::create_user(
+            store.pool(),
+            "stream-user",
+            "password123",
+            crate::auth::Role::Viewer,
+            crate::auth::PasswordConfig {
+                memory_kib: 8,
+                iterations: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let session =
+            crate::auth::session::create_session(store.pool(), &user.id, 60, chrono::Utc::now())
+                .await
+                .unwrap();
+        let session_principal = Principal {
+            user_id: user.id.clone(),
+            username: user.username.clone(),
+            role: crate::auth::Role::Viewer,
+            via: AuthVia::Session,
+            token_scope: None,
+            session_id: Some(session.id.clone()),
+            token_id: None,
+        };
+        assert!(principal_still_valid(store.pool(), &session_principal).await);
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(&session.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!principal_still_valid(store.pool(), &session_principal).await);
+
+        let created = crate::auth::token::create_api_token(
+            store.pool(),
+            &user.id,
+            "stream-token",
+            crate::auth::Scope::Read,
+            1,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let token_principal = Principal {
+            user_id: user.id.clone(),
+            username: user.username.clone(),
+            role: crate::auth::Role::Viewer,
+            via: AuthVia::Token,
+            token_scope: Some(crate::auth::Scope::Read),
+            session_id: None,
+            token_id: Some(created.summary.id.clone()),
+        };
+        assert!(principal_still_valid(store.pool(), &token_principal).await);
+        sqlx::query("UPDATE users SET disabled = 1 WHERE id = ?")
+            .bind(&user.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!principal_still_valid(store.pool(), &token_principal).await);
+        assert!(principal_still_valid(store.pool(), &Principal::anonymous()).await);
     }
 }

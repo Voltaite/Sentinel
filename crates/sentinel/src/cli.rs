@@ -415,8 +415,11 @@ pub enum UserCommand {
     Add(UserAddArgs),
     /// List users.
     List(UserListArgs),
-    /// Replace a user's password.
+    /// Replace a user's password (revokes sessions and API tokens).
     Passwd(UserPasswdArgs),
+    /// Reset a forgotten password: prints a one-time temporary password and
+    /// revokes the user's sessions and API tokens.
+    Reset(UserResetArgs),
     /// Disable a user and drop its sessions.
     Disable(UserDisableArgs),
     /// Manage API tokens.
@@ -454,6 +457,13 @@ pub struct UserPasswdArgs {
     pub password_stdin: bool,
 }
 
+/// Arguments of `sentinel user reset`.
+#[derive(Debug, Args)]
+pub struct UserResetArgs {
+    /// Login name.
+    pub username: String,
+}
+
 /// Arguments of `sentinel user disable`.
 #[derive(Debug, Args)]
 pub struct UserDisableArgs {
@@ -474,6 +484,10 @@ pub struct UserTokenArgs {
 pub enum UserTokenCommand {
     /// Create a token and print its plaintext secret once.
     Create(UserTokenCreateArgs),
+    /// List a user's unexpired tokens.
+    List(UserTokenListArgs),
+    /// Delete a token by id; it stops working immediately.
+    Delete(UserTokenDeleteArgs),
 }
 
 /// Arguments of `sentinel user token create`.
@@ -484,12 +498,29 @@ pub struct UserTokenCreateArgs {
     /// Token scope: read or write.
     #[arg(long, value_parser = parse_scope, default_value = "read")]
     pub scope: Scope,
-    /// Lifetime in days; 0 means no expiry (default: `auth.token_ttl_days`).
+    /// Lifetime in days, 1..=3650 (default: `auth.token_ttl_days`).
     #[arg(long, value_name = "N")]
     pub ttl_days: Option<u64>,
     /// Label shown in `GET /api/v1/auth/tokens`.
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
+}
+
+/// Arguments of `sentinel user token list`.
+#[derive(Debug, Args)]
+pub struct UserTokenListArgs {
+    /// User whose tokens are listed.
+    pub username: String,
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel user token delete`.
+#[derive(Debug, Args)]
+pub struct UserTokenDeleteArgs {
+    /// Token id from `sentinel user token list` or `GET /api/v1/auth/tokens`.
+    pub id: String,
 }
 
 fn parse_role(value: &str) -> Result<Role, String> {
@@ -739,6 +770,7 @@ fn render_capture_config(args: &CaptureRenderArgs, config: &Config) -> Result<Re
         .rule_dir
         .clone()
         .unwrap_or_else(|| config.rules.rules_dir.join("current"));
+    let log_dir = config.paths.log_dir.join("suricata-log");
     let stats_interval = args.stats_interval.unwrap_or(DEFAULT_STATS_INTERVAL);
     if stats_interval == 0 {
         anyhow::bail!("--stats-interval must be greater than 0");
@@ -767,9 +799,14 @@ fn render_capture_config(args: &CaptureRenderArgs, config: &Config) -> Result<Re
         ),
         ("ring_dir", yaml_string(&ring_dir.to_string_lossy())),
         ("rule_dir", yaml_string(&rule_dir.to_string_lossy())),
+        ("log_dir", yaml_string(&log_dir.to_string_lossy())),
         ("stats_interval", stats_interval.to_string()),
     ];
     let rendered = substitute_placeholders(template, &values)?;
+    // Suricata refuses to start when its default-log-dir does not exist, so
+    // `capture render` creates it alongside the configuration parent.
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("cannot create {}", log_dir.display()))?;
 
     let out = args
         .out
@@ -1070,6 +1107,7 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
     match args.command {
         UserCommand::Add(add) => {
             let password = read_password(add.password_stdin, "Password: ")?;
+            auth::check_password_policy(&password, config.auth.password_min_length)?;
             let record = auth::create_user(
                 store.pool(),
                 &add.username,
@@ -1130,7 +1168,10 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
         }
         UserCommand::Passwd(passwd) => {
             let password = read_password(passwd.password_stdin, "New password: ")?;
-            auth::set_password(store.pool(), &passwd.username, &password, password_config).await?;
+            auth::check_password_policy(&password, config.auth.password_min_length)?;
+            let change =
+                auth::set_password(store.pool(), &passwd.username, &password, password_config)
+                    .await?;
             audit::record(
                 store.pool(),
                 None,
@@ -1141,7 +1182,39 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
                 Some("cli"),
             )
             .await?;
-            println!("updated password for {}", passwd.username);
+            println!(
+                "updated password for {} (revoked {} session(s) and {} API token(s))",
+                passwd.username, change.sessions_removed, change.tokens_removed
+            );
+        }
+        UserCommand::Reset(reset) => {
+            if auth::find_user(store.pool(), &reset.username)
+                .await?
+                .is_none()
+            {
+                anyhow::bail!("no user {:?}", reset.username);
+            }
+            let temporary =
+                auth::password::generate_temporary_password(config.auth.password_min_length);
+            let change =
+                auth::set_password(store.pool(), &reset.username, &temporary, password_config)
+                    .await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.reset",
+                "user",
+                Some(&reset.username),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            eprintln!(
+                "reset password for {} (revoked {} session(s) and {} API token(s)); \
+                 this temporary password is shown once, store it now",
+                reset.username, change.sessions_removed, change.tokens_removed
+            );
+            println!("{temporary}");
         }
         UserCommand::Disable(disable) => {
             auth::disable_user(store.pool(), &disable.username).await?;
@@ -1201,6 +1274,67 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
                     created.summary.expires_at.as_deref().unwrap_or("never")
                 );
                 println!("{}", created.secret);
+            }
+            UserTokenCommand::List(list) => {
+                let user = auth::find_user(store.pool(), &list.username)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("no user {:?}", list.username))?;
+                let items =
+                    auth::token::list_tokens(store.pool(), &user.id, chrono::Utc::now()).await?;
+                if list.json {
+                    let payload: Vec<serde_json::Value> = items
+                        .iter()
+                        .map(|token| {
+                            serde_json::json!({
+                                "id": token.id,
+                                "name": token.name,
+                                "scope": token.scope.as_str(),
+                                "expires_at": token.expires_at,
+                                "last_used_at": token.last_used_at,
+                                "created_at": token.created_at,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else if items.is_empty() {
+                    println!("no active tokens for {}", user.username);
+                } else {
+                    println!(
+                        "{:<36} {:<24} {:<6} {:<26} LAST USED",
+                        "ID", "NAME", "SCOPE", "EXPIRES"
+                    );
+                    for token in items {
+                        println!(
+                            "{:<36} {:<24} {:<6} {:<26} {}",
+                            token.id,
+                            token.name,
+                            token.scope.as_str(),
+                            token.expires_at.as_deref().unwrap_or("never"),
+                            token.last_used_at.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+            }
+            UserTokenCommand::Delete(delete) => {
+                let removed = auth::token::delete_token_any(store.pool(), &delete.id).await?;
+                audit::record(
+                    store.pool(),
+                    None,
+                    "token.delete",
+                    "api_token",
+                    Some(&delete.id),
+                    if removed {
+                        audit::SUCCESS
+                    } else {
+                        audit::FAILURE
+                    },
+                    Some("cli"),
+                )
+                .await?;
+                if !removed {
+                    anyhow::bail!("no token {}", delete.id);
+                }
+                println!("deleted token {} (it stops working immediately)", delete.id);
             }
         },
     }
@@ -1818,6 +1952,7 @@ mod tests {
         config.sensor.interface = "eth0".to_owned();
         config.suricata.eve_socket = PathBuf::from("/run/sentinel/custom.sock");
         config.capture.ring_dir = PathBuf::from("/var/lib/sentinel/pcap/custom-ring");
+        config.paths.log_dir = PathBuf::from("/var/log/custom");
 
         let rendered = substitute_placeholders(
             SURICATA_TEMPLATE_AF_PACKET,
@@ -1842,6 +1977,10 @@ mod tests {
                     "rule_dir",
                     yaml_string(&config.rules.rules_dir.join("current").to_string_lossy()),
                 ),
+                (
+                    "log_dir",
+                    yaml_string(&config.paths.log_dir.join("suricata-log").to_string_lossy()),
+                ),
                 ("stats_interval", "10".to_owned()),
             ],
         )
@@ -1856,6 +1995,10 @@ mod tests {
         );
         assert!(
             rendered.contains("HOME_NET: \"10.0.0.0/8,172.16.0.0/12,192.168.0.0/16\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("default-log-dir: \"/var/log/custom/suricata-log\""),
             "{rendered}"
         );
         assert!(

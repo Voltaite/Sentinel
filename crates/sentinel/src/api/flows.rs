@@ -11,8 +11,8 @@ use utoipa::ToSchema;
 use crate::server::AppState;
 
 use super::{
-    ApiError, Bind, bind_all, display_ip, encode_cursor, parse_cursor, parse_limit, parse_text,
-    parse_time, parse_u64, rfc3339, timed,
+    ApiError, Bind, bind_all, display_ip, parse_limit, parse_text, parse_time, parse_u64, rfc3339,
+    timed,
 };
 
 /// One row of the `flows` table.
@@ -150,6 +150,47 @@ pub struct EventListResponse {
     pub next_cursor: Option<String>,
 }
 
+// --- keyset cursor --------------------------------------------------------
+
+/// Keyset position of a flows/events list: `(ts, flow_id, sensor_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowCursor {
+    micros: i64,
+    flow_id: u64,
+    sensor_id: String,
+}
+
+fn encode_flow_cursor(micros: i64, flow_id: u64, sensor_id: &str) -> String {
+    format!("{micros}:{flow_id}:{sensor_id}")
+}
+
+fn parse_flow_cursor(raw: &str) -> Result<FlowCursor, ApiError> {
+    let invalid =
+        || ApiError::invalid_argument("cursor", "cursor is not a valid next_cursor value");
+    let mut parts = raw.splitn(3, ':');
+    let micros = parts
+        .next()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(invalid)?;
+    let flow_id = parts
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let sensor_id = parts.next().ok_or_else(invalid)?.to_owned();
+    Ok(FlowCursor {
+        micros,
+        flow_id,
+        sensor_id,
+    })
+}
+
+fn push_flow_cursor(cursor: FlowCursor, conditions: &mut Vec<String>, binds: &mut Vec<Bind>) {
+    conditions.push("(toUnixTimestamp64Micro(ts), flow_id, sensor_id) < (?, ?, ?)".to_owned());
+    binds.push(Bind::Micros(cursor.micros));
+    binds.push(Bind::U64(cursor.flow_id));
+    binds.push(Bind::Text(cursor.sensor_id));
+}
+
 /// Flow rows, newest first, keyset paginated.
 #[utoipa::path(
     get,
@@ -187,12 +228,10 @@ pub async fn list_flows(
     }
     if let Some(cursor) = params
         .get("cursor")
-        .map(|raw| parse_cursor("cursor", raw))
+        .map(|raw| parse_flow_cursor(raw))
         .transpose()?
     {
-        conditions.push("(toUnixTimestamp64Micro(ts), flow_id) < (?, ?)".to_owned());
-        binds.push(Bind::Micros(cursor.micros));
-        binds.push(Bind::U64(cursor.key));
+        push_flow_cursor(cursor, &mut conditions, &mut binds);
     }
     let where_sql = if conditions.is_empty() {
         String::new()
@@ -204,7 +243,7 @@ pub async fn list_flows(
                 toString(dest_ip) AS dest_ip, dest_port, proto, app_proto, flow_state, \
                 bytes_toserver, bytes_toclient, packets_toserver, packets_toclient, \
                 flow_start, flow_end, pcap_ref \
-         FROM flows{where_sql} ORDER BY ts DESC, flow_id DESC LIMIT ?"
+         FROM flows{where_sql} ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
     );
     binds.push(Bind::U64(u64::from(limit)));
     let query = bind_all(state.store.client().query(&sql), binds);
@@ -215,7 +254,7 @@ pub async fn list_flows(
 
     let next_cursor = if rows.len() as u32 == limit {
         rows.last()
-            .map(|row| encode_cursor(row.ts.timestamp_micros(), row.flow_id))
+            .map(|row| encode_flow_cursor(row.ts.timestamp_micros(), row.flow_id, &row.sensor_id))
     } else {
         None
     };
@@ -265,12 +304,10 @@ pub async fn list_events(
     }
     if let Some(cursor) = params
         .get("cursor")
-        .map(|raw| parse_cursor("cursor", raw))
+        .map(|raw| parse_flow_cursor(raw))
         .transpose()?
     {
-        conditions.push("(toUnixTimestamp64Micro(ts), flow_id) < (?, ?)".to_owned());
-        binds.push(Bind::Micros(cursor.micros));
-        binds.push(Bind::U64(cursor.key));
+        push_flow_cursor(cursor, &mut conditions, &mut binds);
     }
     let where_sql = if conditions.is_empty() {
         String::new()
@@ -284,7 +321,7 @@ pub async fn list_events(
         "dns" => {
             let sql = format!(
                 "SELECT {ADDRESS}, query, query_type, rcode, answers FROM dns{where_sql} \
-                 ORDER BY ts DESC, flow_id DESC LIMIT ?"
+                 ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
             );
             binds.push(Bind::U64(u64::from(limit)));
             let query = bind_all(state.store.client().query(&sql), binds);
@@ -295,8 +332,9 @@ pub async fn list_events(
             let next_cursor = page_cursor(
                 rows.len(),
                 limit,
-                rows.last()
-                    .map(|row| encode_cursor(row.ts.timestamp_micros(), row.flow_id)),
+                rows.last().map(|row| {
+                    encode_flow_cursor(row.ts.timestamp_micros(), row.flow_id, &row.sensor_id)
+                }),
             );
             (
                 rows.into_iter().map(DnsRow::into_item).collect(),
@@ -306,7 +344,7 @@ pub async fn list_events(
         "tls" => {
             let sql = format!(
                 "SELECT {ADDRESS}, sni, tls_version, ja3, ja4, subject, issuer FROM tls{where_sql} \
-                 ORDER BY ts DESC, flow_id DESC LIMIT ?"
+                 ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
             );
             binds.push(Bind::U64(u64::from(limit)));
             let query = bind_all(state.store.client().query(&sql), binds);
@@ -317,8 +355,9 @@ pub async fn list_events(
             let next_cursor = page_cursor(
                 rows.len(),
                 limit,
-                rows.last()
-                    .map(|row| encode_cursor(row.ts.timestamp_micros(), row.flow_id)),
+                rows.last().map(|row| {
+                    encode_flow_cursor(row.ts.timestamp_micros(), row.flow_id, &row.sensor_id)
+                }),
             );
             (
                 rows.into_iter().map(TlsRow::into_item).collect(),
@@ -328,7 +367,7 @@ pub async fn list_events(
         "http" => {
             let sql = format!(
                 "SELECT {ADDRESS}, hostname, url, method, user_agent, status FROM http{where_sql} \
-                 ORDER BY ts DESC, flow_id DESC LIMIT ?"
+                 ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
             );
             binds.push(Bind::U64(u64::from(limit)));
             let query = bind_all(state.store.client().query(&sql), binds);
@@ -339,8 +378,9 @@ pub async fn list_events(
             let next_cursor = page_cursor(
                 rows.len(),
                 limit,
-                rows.last()
-                    .map(|row| encode_cursor(row.ts.timestamp_micros(), row.flow_id)),
+                rows.last().map(|row| {
+                    encode_flow_cursor(row.ts.timestamp_micros(), row.flow_id, &row.sensor_id)
+                }),
             );
             (
                 rows.into_iter().map(HttpRow::into_item).collect(),
@@ -368,11 +408,18 @@ fn push_time_and_identity(
     conditions: &mut Vec<String>,
     binds: &mut Vec<Bind>,
 ) -> Result<(), ApiError> {
-    if let Some(from) = parse_time(params, "from")? {
+    let from = parse_time(params, "from")?;
+    let to = parse_time(params, "to")?;
+    if let (Some(from), Some(to)) = (from, to)
+        && from >= to
+    {
+        return Err(ApiError::invalid_argument("from", "from must be before to"));
+    }
+    if let Some(from) = from {
         conditions.push("ts >= fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
         binds.push(Bind::Micros(from.timestamp_micros()));
     }
-    if let Some(to) = parse_time(params, "to")? {
+    if let Some(to) = to {
         conditions.push("ts < fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
         binds.push(Bind::Micros(to.timestamp_micros()));
     }
@@ -585,5 +632,33 @@ impl HttpRow {
             user_agent: Some(self.user_agent),
             status: Some(self.status),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_cursors_include_the_sensor_id() {
+        let encoded = encode_flow_cursor(1_766_000_000_123_456, 7, "sensor-a");
+        let parsed = parse_flow_cursor(&encoded).unwrap();
+        assert_eq!(parsed.micros, 1_766_000_000_123_456);
+        assert_eq!(parsed.flow_id, 7);
+        assert_eq!(parsed.sensor_id, "sensor-a");
+        assert!(parse_flow_cursor("1:2").is_err());
+        assert!(parse_flow_cursor("1:x:s").is_err());
+    }
+
+    #[test]
+    fn reversed_time_ranges_are_rejected() {
+        let params = HashMap::from([
+            ("from".to_owned(), "2026-12-14T02:00:00Z".to_owned()),
+            ("to".to_owned(), "2026-12-14T01:00:00Z".to_owned()),
+        ]);
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        let error = push_time_and_identity(&params, &mut conditions, &mut binds).unwrap_err();
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }

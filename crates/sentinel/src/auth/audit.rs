@@ -11,12 +11,17 @@ use sqlx::SqlitePool;
 pub const SUCCESS: &str = "success";
 /// Outcome written to `audit_log.result`.
 pub const FAILURE: &str = "failure";
+/// Outcome written to `audit_log.result` when login throttling rejected an
+/// attempt before the password was checked.
+pub const RATE_LIMITED: &str = "rate_limited";
 
 /// Append one audit row.
 ///
-/// `actor_id` is the authenticated user when there is one; `None` is used for
-/// failed logins (the username is then in `object_id`) and for the local CLI,
-/// which has no HTTP identity. `source_ip` is the peer address or `cli`.
+/// For `auth.login`, a failed or rate-limited attempt has `actor_id = None` and
+/// `object_id = username` (the caller is not proven to own the account); a
+/// successful login has `actor_id = Some(users.id)` and `object_id = username`.
+/// Local CLI rows also have `actor_id = None`, because there is no HTTP
+/// identity. `source_ip` is the resolved peer address or `cli`.
 pub async fn record(
     pool: &SqlitePool,
     actor_id: Option<&str>,

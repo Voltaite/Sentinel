@@ -42,7 +42,6 @@ use sqlx::SqlitePool;
 use tracing::{error, info, warn};
 
 use crate::config::{Config, RuleSourceConfig};
-use crate::enrich::rule_meta;
 use crate::store::ClickHouseStore;
 pub use crate::telemetry::RuleAlert;
 
@@ -55,6 +54,13 @@ use self::versions::{SourceManifestEntry, StoredRule, VersionManifest};
 const RULE_UPDATES_TABLE: &str = "rule_updates";
 /// `rule_sources` table name.
 const RULE_SOURCES_TABLE: &str = "rule_sources";
+
+/// Total wall-clock budget for one update run. Covers downloads, Suricata
+/// validation, reload and ClickHouse writes. Hitting it records a failure and
+/// releases the rules lock.
+pub const UPDATE_BUDGET: StdDuration = StdDuration::from_secs(15 * 60);
+/// Total wall-clock budget for one rollback run.
+pub const ROLLBACK_BUDGET: StdDuration = StdDuration::from_secs(15 * 60);
 
 /// Process-wide exclusive lock for one `rules_dir`.
 ///
@@ -450,15 +456,95 @@ pub async fn run_update(
     sender: &dyn CommandSender,
     options: UpdateOptions,
 ) -> Result<UpdateOutcome> {
-    let started = Utc::now();
+    run_update_with_budget(
+        config,
+        sqlite,
+        clickhouse,
+        fetcher,
+        sender,
+        options,
+        UPDATE_BUDGET,
+    )
+    .await
+}
+
+/// [`run_update`] with an explicit total budget (tests use a short one).
+///
+/// # Errors
+///
+/// Same as [`run_update`]; a budget expiry is recorded as a failed update and
+/// releases the rules lock before returning.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_update_with_budget(
+    config: &Config,
+    sqlite: Option<&SqlitePool>,
+    clickhouse: Option<&ClickHouseStore>,
+    fetcher: &dyn Fetcher,
+    sender: &dyn CommandSender,
+    options: UpdateOptions,
+    budget: StdDuration,
+) -> Result<UpdateOutcome> {
     let check = options.check_only;
     // `--check` is read-only and does not take the writer lock; a real update
     // and a rollback must never prune/switch each other's versions.
-    let _lock = if check {
+    let lock = if check {
         None
     } else {
         Some(RulesLock::acquire(&config.rules.rules_dir)?)
     };
+    let result = match tokio::time::timeout(
+        budget,
+        run_update_inner(config, sqlite, clickhouse, fetcher, sender, options),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            // Release the lock before recording the failure so a subsequent
+            // run is not blocked behind a slow ClickHouse write.
+            drop(lock);
+            let message = format!("rule update timed out after {}s", budget.as_secs());
+            error!(target: "sentinel::rules", "{message}");
+            if !check {
+                let mut status = read_status(&config.rules).unwrap_or_default();
+                let _ = fail(
+                    config,
+                    &mut status,
+                    clickhouse,
+                    "update",
+                    message.clone(),
+                    &[],
+                    false,
+                )
+                .await;
+            }
+            return Err(anyhow!("{message}"));
+        }
+    };
+    drop(lock);
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            // Full anyhow chains belong in the log; status.json and the API
+            // only carry the short top-level reason.
+            error!(target: "sentinel::rules", "rule update failed: {err:#}");
+            Err(anyhow!("{err}"))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_update_inner(
+    config: &Config,
+    sqlite: Option<&SqlitePool>,
+    clickhouse: Option<&ClickHouseStore>,
+    fetcher: &dyn Fetcher,
+    sender: &dyn CommandSender,
+    options: UpdateOptions,
+) -> Result<UpdateOutcome> {
+    let started = Utc::now();
+    let check = options.check_only;
     let mut status = read_status(&config.rules)?;
     if let Ok(current) = versions::current_version(&config.rules.rules_dir) {
         status.current_version = current;
@@ -582,7 +668,7 @@ pub async fn run_update(
             "{}: {reason}; trying the last good payload",
             source.name
         );
-        if let Some((mut rules, fetch)) = cached_fetch(source, &config.rules.sources_dir) {
+        if let Some((mut rules, fetch)) = cached_fetch(source, &config.rules.sources_dir, check) {
             let count = rules.len() as u64;
             outcomes.push(SourceOutcome {
                 name: source.name.clone(),
@@ -758,7 +844,7 @@ pub async fn run_update(
                 .is_ok_and(|manifest| !manifest.accepted || !manifest.verified)
         });
         let verified_now = if pending {
-            match verify_current(config, sender).await {
+            match verify_current_locked(config, sender).await {
                 Ok(verified) => verified,
                 Err(err) => {
                     warn!(target: "sentinel::rules", "cannot verify current ruleset: {err:#}");
@@ -1135,6 +1221,29 @@ pub async fn run_update(
 /// [`versions::VersionError`] or command-socket errors when the manifest or
 /// stats cannot be read.
 pub async fn verify_current(config: &Config, sender: &dyn CommandSender) -> Result<Option<String>> {
+    if versions::current_version(&config.rules.rules_dir)?.is_none() {
+        return Ok(None);
+    }
+    // Take the non-blocking update lock so verification cannot race an update
+    // or rollback that is switching versions and mark stale state accepted.
+    // If another run holds the lock, skip quietly; the next run verifies it.
+    let _lock = match RulesLock::acquire(&config.rules.rules_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::debug!(
+                target: "sentinel::rules",
+                "skipping ruleset verification: {err}"
+            );
+            return Ok(None);
+        }
+    };
+    verify_current_locked(config, sender).await
+}
+
+async fn verify_current_locked(
+    config: &Config,
+    sender: &dyn CommandSender,
+) -> Result<Option<String>> {
     let Some(version) = versions::current_version(&config.rules.rules_dir)? else {
         return Ok(None);
     };
@@ -1183,7 +1292,56 @@ pub async fn run_rollback(
     clickhouse: Option<&ClickHouseStore>,
     sender: &dyn CommandSender,
 ) -> Result<UpdateOutcome> {
-    let _lock = RulesLock::acquire(&config.rules.rules_dir)?;
+    run_rollback_with_budget(config, sqlite, clickhouse, sender, ROLLBACK_BUDGET).await
+}
+
+/// [`run_rollback`] with an explicit total budget.
+///
+/// # Errors
+///
+/// Same as [`run_rollback`]; a budget expiry is recorded as a rollback failure
+/// and releases the rules lock before returning.
+#[doc(hidden)]
+pub async fn run_rollback_with_budget(
+    config: &Config,
+    sqlite: &SqlitePool,
+    clickhouse: Option<&ClickHouseStore>,
+    sender: &dyn CommandSender,
+    budget: StdDuration,
+) -> Result<UpdateOutcome> {
+    let lock = RulesLock::acquire(&config.rules.rules_dir)?;
+    let result = match tokio::time::timeout(
+        budget,
+        run_rollback_inner(config, sqlite, clickhouse, sender),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            drop(lock);
+            let message = format!("rule rollback timed out after {}s", budget.as_secs());
+            error!(target: "sentinel::rules", "{message}");
+            let mut status = read_status(&config.rules).unwrap_or_default();
+            let _ = record_rollback_failure(config, &mut status, clickhouse, &message).await;
+            return Err(anyhow!("{message}"));
+        }
+    };
+    drop(lock);
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            error!(target: "sentinel::rules", "rule rollback failed: {err:#}");
+            Err(anyhow!("{err}"))
+        }
+    }
+}
+
+async fn run_rollback_inner(
+    config: &Config,
+    sqlite: &SqlitePool,
+    clickhouse: Option<&ClickHouseStore>,
+    sender: &dyn CommandSender,
+) -> Result<UpdateOutcome> {
     let mut status = read_status(&config.rules).unwrap_or_default();
     let current = versions::current_version(&config.rules.rules_dir)?;
     if current.is_none() {
@@ -1192,6 +1350,12 @@ pub async fn run_rollback(
     let previous = versions::previous_version(&config.rules.rules_dir)?
         .ok_or_else(|| anyhow!("no previous ruleset version is available"))?;
     let stored = versions::read_rules(&config.rules.rules_dir, &previous)?;
+    // Restoring after a failed rollback reload must expect the restored
+    // version's manifest count, not the rollback target's count.
+    let restore_rules_total = current
+        .as_deref()
+        .and_then(|name| versions::read_manifest(&config.rules.rules_dir, name).ok())
+        .map(|manifest| manifest.rules_total);
     versions::switch_current(&config.rules.rules_dir, &previous)
         .map_err(|err| anyhow!("cannot switch current to {previous}: {err}"))?;
 
@@ -1228,7 +1392,7 @@ pub async fn run_rollback(
                         let _ = reload::reload_and_inspect(
                             sender,
                             StdDuration::from_millis(config.rules.reload_settle_ms),
-                            stored.len() as u64,
+                            restore_rules_total.unwrap_or(stored.len() as u64),
                         )
                         .await;
                     }
@@ -1245,7 +1409,7 @@ pub async fn run_rollback(
                     let _ = reload::reload_and_inspect(
                         sender,
                         StdDuration::from_millis(config.rules.reload_settle_ms),
-                        stored.len() as u64,
+                        restore_rules_total.unwrap_or(stored.len() as u64),
                     )
                     .await;
                 }
@@ -1416,14 +1580,19 @@ async fn rollback_to(
 
 /// Replace the contents of `rule_sids` with `rules`.
 ///
-/// `rule_meta::upsert_many` inserts/updates in one transaction; rows whose SID
-/// disappeared are deleted afterwards. Without the second step a rollback (or
-/// a feed that dropped a rule) would leave enrichment pointing at rules that
-/// are not loaded. The delete runs after the upsert, so a failure can only
-/// leave extra rows, never a half-empty table.
+/// The upserts and the stale-SID deletes run inside one SQLite transaction,
+/// so a failure leaves the previous enrichment table intact and an enriched
+/// alert can never point at a SID that was removed from the ruleset. Without
+/// the delete a rollback (or a feed that dropped a rule) would leave stale
+/// rows behind.
 async fn replace_rule_sids(pool: &SqlitePool, rules: &[StoredRule]) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut tx = pool
+        .begin()
+        .await
+        .context("cannot begin rule_sids transaction")?;
     let existing: Vec<i64> = sqlx::query_scalar("SELECT signature_id FROM rule_sids")
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await
         .context("cannot read rule_sids")?;
     let keep: std::collections::HashSet<u32> = rules.iter().map(|rule| rule.signature_id).collect();
@@ -1433,37 +1602,40 @@ async fn replace_rule_sids(pool: &SqlitePool, rules: &[StoredRule]) -> Result<()
         .collect();
 
     let rows: Vec<crate::enrich::RuleSid> = rules.iter().map(StoredRule::to_rule_sid).collect();
-    let started = std::time::Instant::now();
-    // One transaction for the whole set: a failure must leave the previous
-    // enrichment table intact, not half of a new ruleset. The measured 53k-row
-    // write is a few seconds, well inside SQLite's default busy timeout.
-    let written = rule_meta::upsert_many(pool, &rows)
+    let mut written = 0usize;
+    for rule in &rows {
+        let result = sqlx::query(
+            "INSERT INTO rule_sids (signature_id, rev, source, direction, signature, updated_at) \
+             VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
+             ON CONFLICT(signature_id) DO UPDATE SET rev = excluded.rev, \
+             source = excluded.source, direction = excluded.direction, \
+             signature = excluded.signature, updated_at = excluded.updated_at",
+        )
+        .bind(i64::from(rule.signature_id))
+        .bind(rule.rev)
+        .bind(&rule.source)
+        .bind(&rule.direction)
+        .bind(rule.signature.as_deref())
+        .execute(&mut *tx)
         .await
         .context("cannot upsert rule_sids")?;
-    tracing::info!(
-        target: "sentinel::rules",
-        "rule_sids: {written} rows upserted in {} ms",
-        started.elapsed().as_millis()
-    );
-
-    for chunk in stale.chunks(500) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let query = format!("DELETE FROM rule_sids WHERE signature_id IN ({placeholders})");
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query));
-        for sid in chunk {
-            statement = statement.bind(sid);
-        }
-        statement
-            .execute(pool)
+        written += usize::try_from(result.rows_affected()).unwrap_or(0);
+    }
+    for sid in &stale {
+        sqlx::query("DELETE FROM rule_sids WHERE signature_id = ?")
+            .bind(sid)
+            .execute(&mut *tx)
             .await
             .context("cannot delete stale rule_sids rows")?;
     }
-    tracing::debug!(
+    tx.commit()
+        .await
+        .context("cannot commit rule_sids transaction")?;
+    info!(
         target: "sentinel::rules",
-        "rule_sids: {written} upserted, {} stale removed",
-        stale.len()
+        "rule_sids: {written} rows upserted, {} stale removed in {} ms",
+        stale.len(),
+        started.elapsed().as_millis()
     );
     Ok(())
 }
@@ -1471,8 +1643,9 @@ async fn replace_rule_sids(pool: &SqlitePool, rules: &[StoredRule]) -> Result<()
 fn cached_fetch(
     source: &RuleSourceConfig,
     sources_dir: &Path,
+    read_only: bool,
 ) -> Option<(Vec<Rule>, source::SourceFetch)> {
-    let state = source::load_state(sources_dir, &source.name)
+    let state = source::load_state(sources_dir, &source.name, read_only)
         .ok()
         .flatten()?;
     let expected = source::public_url(&source.url);
@@ -1889,14 +2062,24 @@ async fn insert_row<T>(store: &ClickHouseStore, table: &str, row: &T)
 where
     T: clickhouse::RowOwned + clickhouse::RowWrite + Sync,
 {
-    let result = async {
+    let write = async {
         let mut insert = store.client().insert::<T>(table).await?;
         insert.write(row).await?;
         insert.end().await
-    }
-    .await;
+    };
+    let result = match tokio::time::timeout(store.operation_timeout(), write).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                target: "sentinel::rules",
+                "cannot write {table}: timed out after {} ms",
+                store.operation_timeout().as_millis()
+            );
+            return;
+        }
+    };
     if let Err(err) = result {
-        warn!(target: "sentinel::rules", "cannot write {table}: {err}");
+        warn!(target: "sentinel::rules", "cannot write {table}: {err:#}");
     }
 }
 
@@ -1909,7 +2092,7 @@ pub fn default_clients(
     config: &Config,
 ) -> Result<(HttpFetcher, CommandSocket), source::SourceError> {
     Ok((
-        HttpFetcher::new()?,
+        HttpFetcher::new(config.rules.allow_insecure_http)?,
         CommandSocket::new(&config.suricata.command_socket),
     ))
 }
@@ -2104,7 +2287,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(cached_fetch(&source, &dir).is_none());
+        assert!(cached_fetch(&source, &dir, false).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2163,7 +2346,7 @@ mod tests {
         let path = dir.join("sentinel.db");
         let store = SqliteStore::connect(&path).await.unwrap();
         store.migrate().await.unwrap();
-        rule_meta::upsert_many(
+        crate::enrich::rule_meta::upsert_many(
             store.pool(),
             &[crate::enrich::RuleSid {
                 signature_id: 1,
@@ -2202,6 +2385,46 @@ mod tests {
                 .unwrap();
         assert_eq!(rows, vec![(1, "before".to_owned())]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clickhouse_alert_sink_is_bounded_by_the_operation_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept and hold connections without ever answering, like a stalled
+        // ClickHouse HTTP endpoint.
+        let acceptor = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let config = ClickHouseConfig {
+            url: format!("http://{addr}"),
+            database: "sentinel_rules_timeout".to_owned(),
+            operation_timeout_ms: 200,
+            ..ClickHouseConfig::default()
+        };
+        let store = Arc::new(ClickHouseStore::connect(&config).await.unwrap());
+        let sink = ClickHouseAlertSink::new(store, "sensor-test".to_owned());
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            sink.deliver(&RuleAlert {
+                source: "et/open".to_owned(),
+                consecutive_failures: 3,
+                last_error: "upstream unavailable".to_owned(),
+                next_retry: None,
+            }),
+        )
+        .await
+        .expect("the sink must return within its operation timeout");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the sink ignored operation_timeout_ms: {:?}",
+            started.elapsed()
+        );
+        acceptor.abort();
     }
 
     #[tokio::test]

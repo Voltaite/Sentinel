@@ -34,6 +34,10 @@ pub struct RuleSourceView {
     pub last_success: Option<String>,
     /// Failure or fallback reason.
     pub message: Option<String>,
+    /// Consecutive failed/fallback attempts for this source.
+    pub consecutive_failures: u32,
+    /// Next retry for this source's failure backoff, RFC 3339.
+    pub next_retry: Option<String>,
 }
 
 /// The last completed update attempt.
@@ -99,7 +103,7 @@ pub struct RuleStatusResponse {
     pub last_error: Option<String>,
     /// Last completed attempt.
     pub last_update: Option<RuleUpdateView>,
-    /// Update or rollback currently running in this process, or the last one.
+    /// Update or rollback running or last run in this process; lost on restart.
     pub task: Option<RuleTaskView>,
 }
 
@@ -181,6 +185,37 @@ fn finish(id: &str, result: Result<UpdateOutcome, anyhow::Error>) {
             slot.view.state = "failed".to_owned();
             slot.view.message = Some(format!("{err:#}"));
         }
+    }
+}
+
+/// Drop guard ensuring a panicked or cancelled task does not leave the slot
+/// permanently `running`.
+struct TaskGuard {
+    id: String,
+}
+
+impl TaskGuard {
+    fn new(id: String) -> Self {
+        Self { id }
+    }
+
+    fn complete(mut self, result: Result<UpdateOutcome, anyhow::Error>) {
+        let id = std::mem::take(&mut self.id);
+        finish(&id, result);
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.id.is_empty() {
+            return;
+        }
+        finish(
+            &self.id,
+            Err(anyhow::anyhow!(
+                "rule task ended unexpectedly (panicked or cancelled)"
+            )),
+        );
     }
 }
 
@@ -266,6 +301,8 @@ pub async fn rule_sources(
                 rules: source.rules,
                 last_success: source.last_success.map(rfc3339_secs),
                 message: source.message,
+                consecutive_failures: source.consecutive_failures,
+                next_retry: source.next_retry.map(rfc3339_secs),
             })
             .collect(),
     }))
@@ -280,13 +317,16 @@ pub async fn rule_sources(
 /// endpoint; a second trigger while one runs is a 409.
 ///
 /// `?check=true` runs the read-only variant: no status file, no version
-/// directory, no ClickHouse rows.
+/// directory, no ClickHouse rows. `?force=true` skips the
+/// `rules.min_rules_ratio` guard. Task state is in-process and cleared by a
+/// restart; the persisted result remains in the status fields.
 #[utoipa::path(
     post,
     path = "/api/v1/rules/update",
     tag = "rules",
     params(
-        ("check" = Option<bool>, Query, description = "Only compute the diff; write nothing (default false)")
+        ("check" = Option<bool>, Query, description = "Only compute the diff; write nothing (default false)"),
+        ("force" = Option<bool>, Query, description = "Skip the min_rules_ratio guard (default false)")
     ),
     responses(
         (status = 202, description = "Update accepted and running", body = RuleActionResponse),
@@ -304,6 +344,7 @@ pub async fn update_rules(
     Extension(ip): Extension<ClientIp>,
 ) -> Result<(StatusCode, Json<RuleActionResponse>), ApiError> {
     let check = parse_bool(&params, "check")?.unwrap_or(false);
+    let force = parse_bool(&params, "force")?.unwrap_or(false);
     let task = begin(if check { "check" } else { "update" }, check)?;
 
     super::audit(
@@ -318,18 +359,22 @@ pub async fn update_rules(
 
     let id = task.id.clone();
     tokio::spawn(async move {
+        let guard = TaskGuard::new(id);
         let result = if check {
-            rules::check_with_config(&state.config).await
+            rules::check_with_options(&state.config, force).await
         } else {
             rules::update_with_config(
                 &state.config,
                 state.auth.pool(),
                 Some(&state.store),
-                UpdateOptions::default(),
+                UpdateOptions {
+                    force,
+                    ..UpdateOptions::default()
+                },
             )
             .await
         };
-        finish(&id, result);
+        guard.complete(result);
     });
 
     Ok((
@@ -342,6 +387,7 @@ pub async fn update_rules(
 }
 
 /// Switch back to the previous accepted version, in the background.
+/// Task state is in-process and cleared by a restart.
 #[utoipa::path(
     post,
     path = "/api/v1/rules/rollback",
@@ -372,9 +418,10 @@ pub async fn rollback_rules(
 
     let id = task.id.clone();
     tokio::spawn(async move {
+        let guard = TaskGuard::new(id);
         let result =
             rules::rollback_with_config(&state.config, state.auth.pool(), Some(&state.store)).await;
-        finish(&id, result);
+        guard.complete(result);
     });
 
     Ok((
@@ -400,6 +447,8 @@ fn build_status(state: &AppState, status: RuleStatus, rules: u64) -> RuleStatusR
             rules: source.rules,
             last_success: source.last_success.map(rfc3339_secs),
             message: source.message,
+            consecutive_failures: source.consecutive_failures,
+            next_retry: source.next_retry.map(rfc3339_secs),
         })
         .collect();
     RuleStatusResponse {
@@ -429,8 +478,13 @@ fn build_status(state: &AppState, status: RuleStatus, rules: u64) -> RuleStatusR
 mod tests {
     use super::*;
 
+    /// The task slot is process-wide; serialise the tests that mutate it.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_second_trigger_is_a_conflict_until_the_first_finishes() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        *lock() = None;
         let task = begin("update", false).unwrap();
         assert_eq!(task.state, "running");
         let conflict = begin("update", false).unwrap_err();
@@ -441,6 +495,20 @@ mod tests {
         assert!(after.message.unwrap().contains("boom"));
         assert!(begin("rollback", false).is_ok());
         finish("not-the-id", Err(anyhow::anyhow!("ignored")));
+    }
+
+    #[test]
+    fn a_dropped_task_guard_marks_the_slot_failed() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        *lock() = None;
+        let task = begin("update", false).unwrap();
+        let guard = TaskGuard::new(task.id.clone());
+        drop(guard);
+        let after = current_task().unwrap();
+        assert_eq!(after.state, "failed");
+        assert!(after.message.unwrap().contains("panicked or cancelled"));
+        assert!(after.finished_at.is_some());
+        assert!(begin("update", false).is_ok());
     }
 
     #[test]

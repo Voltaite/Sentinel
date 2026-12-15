@@ -99,7 +99,7 @@
           {
             "name": "asset",
             "in": "query",
-            "description": "Matches src_asset or dst_asset",
+            "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
             "required": false,
             "schema": {
               "type": "string"
@@ -108,7 +108,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "Accepted and ignored; full-text search is not implemented",
+            "description": "Not implemented: accepted and ignored for client compatibility; full-text search is not available",
             "required": false,
             "schema": {
               "type": "string"
@@ -209,7 +209,7 @@
           {
             "name": "sensor_id",
             "in": "query",
-            "description": "Narrow to one sensor; uses the sorting-key prefix",
+            "description": "Narrow to one sensor; uses the sorting-key prefix and disables the default window",
             "required": false,
             "schema": {
               "type": "string"
@@ -218,7 +218,7 @@
           {
             "name": "from",
             "in": "query",
-            "description": "Lower bound on `ts`, RFC 3339 (default: 7 days ago)",
+            "description": "Lower bound on `ts`, RFC 3339. When `sensor_id` is omitted the lookup defaults to the last 7 days; older alerts need an explicit `from`/`to`",
             "required": false,
             "schema": {
               "type": "string"
@@ -338,7 +338,25 @@
           {
             "name": "sensor_id",
             "in": "query",
-            "description": "Narrow the base lookup to one sensor",
+            "description": "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the base alert `ts`, RFC 3339",
             "required": false,
             "schema": {
               "type": "string"
@@ -499,6 +517,96 @@
           }
         ]
       },
+      "post": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "`POST` alias for [`set_alert_state`] (PLAN.md §7.4 lists POST). Separate\nhandler so the OpenAPI document declares both verbs with unique ids.",
+        "operationId": "set_alert_state_post",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id (decimal)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertStateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertStateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid status or body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not perform this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
       "patch": {
         "tags": [
           "alerts"
@@ -613,7 +721,25 @@
           {
             "name": "sensor_id",
             "in": "query",
-            "description": "Narrow the base lookup to one sensor",
+            "description": "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the base alert `ts`, RFC 3339",
             "required": false,
             "schema": {
               "type": "string"
@@ -1116,6 +1242,114 @@
             "bearer_token": []
           }
         ]
+      },
+      "patch": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "`PATCH` alias for [`update_asset`]. Separate handler so the OpenAPI\ndocument declares both PUT and PATCH with unique operation ids.",
+        "operationId": "update_asset_patch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change assets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name collides",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
       }
     },
     "/api/v1/assets/{id}/networks": {
@@ -1425,7 +1659,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Sign in with a username and password; sets the session cookie.",
+        "summary": "Sign in with a username and password; sets the session and CSRF cookies.",
         "operationId": "login",
         "requestBody": {
           "content": {
@@ -1439,7 +1673,7 @@
         },
         "responses": {
           "200": {
-            "description": "Signed in; the session cookie is set",
+            "description": "Signed in; the session and CSRF cookies are set and `csrf_token` is returned",
             "content": {
               "application/json": {
                 "schema": {
@@ -1450,6 +1684,16 @@
           },
           "401": {
             "description": "Invalid username or password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed attempts; see Retry-After",
             "content": {
               "application/json": {
                 "schema": {
@@ -1611,7 +1855,7 @@
             }
           },
           "403": {
-            "description": "Only admin may manage tokens",
+            "description": "Only admin may manage tokens; anonymous open-mode callers are rejected",
             "content": {
               "application/json": {
                 "schema": {
@@ -1636,13 +1880,13 @@
         "tags": [
           "auth"
         ],
-        "summary": "Delete one of the caller's API tokens.",
+        "summary": "Delete an API token: admins may delete anyone's token, other roles only\ntheir own.",
         "operationId": "delete_token",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "Token id from `GET /api/v1/auth/tokens`",
+            "description": "Token id",
             "required": true,
             "schema": {
               "type": "string"
@@ -1664,7 +1908,7 @@
             }
           },
           "403": {
-            "description": "Only admin may manage tokens",
+            "description": "Anonymous open-mode callers are rejected; other roles may delete only their own tokens",
             "content": {
               "application/json": {
                 "schema": {
@@ -2056,7 +2300,7 @@
           {
             "name": "alert_id",
             "in": "query",
-            "description": "Resolve the alert's flow first, then list its captures",
+            "description": "Resolve the alert's flow first, then list its captures. The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list",
             "required": false,
             "schema": {
               "type": "integer",
@@ -2067,7 +2311,7 @@
           {
             "name": "sensor_id",
             "in": "query",
-            "description": "Narrow to one sensor",
+            "description": "Narrow to one sensor; also disables the default 7-day window for `alert_id`",
             "required": false,
             "schema": {
               "type": "string"
@@ -2097,7 +2341,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Captures, newest first",
+            "description": "Captures, newest first; empty when the alert has no extracted capture",
             "content": {
               "application/json": {
                 "schema": {
@@ -2137,7 +2381,7 @@
             }
           },
           "404": {
-            "description": "The alert named by `alert_id` has no capture",
+            "description": "The alert named by `alert_id` was not found in the lookup window",
             "content": {
               "application/json": {
                 "schema": {
@@ -2349,7 +2593,7 @@
         "tags": [
           "rules"
         ],
-        "summary": "Switch back to the previous accepted version, in the background.",
+        "summary": "Switch back to the previous accepted version, in the background.\nTask state is in-process and cleared by a restart.",
         "operationId": "rollback_rules",
         "responses": {
           "202": {
@@ -2468,13 +2712,22 @@
           "rules"
         ],
         "summary": "Trigger a rule update in the background and answer 202 with a task id.",
-        "description": "The pipeline downloads, validates with `suricata -T`, switches `current`\nand reloads Suricata, which regularly takes tens of seconds; doing it\ninline would hold the HTTP request open past every proxy timeout. The task\nupdates `status.json` as it goes, so `GET /api/v1/rules` is the progress\nendpoint; a second trigger while one runs is a 409.\n\n`?check=true` runs the read-only variant: no status file, no version\ndirectory, no ClickHouse rows.",
+        "description": "The pipeline downloads, validates with `suricata -T`, switches `current`\nand reloads Suricata, which regularly takes tens of seconds; doing it\ninline would hold the HTTP request open past every proxy timeout. The task\nupdates `status.json` as it goes, so `GET /api/v1/rules` is the progress\nendpoint; a second trigger while one runs is a 409.\n\n`?check=true` runs the read-only variant: no status file, no version\ndirectory, no ClickHouse rows. `?force=true` skips the\n`rules.min_rules_ratio` guard. Task state is in-process and cleared by a\nrestart; the persisted result remains in the status fields.",
         "operationId": "update_rules",
         "parameters": [
           {
             "name": "check",
             "in": "query",
             "description": "Only compute the diff; write nothing (default false)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Skip the min_rules_ratio guard (default false)",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -2694,7 +2947,7 @@
           "settings"
         ],
         "summary": "Send one test message to the configured syslog collector.",
-        "description": "Builds a throwaway sender from the current `[syslog]` section, so the test\nexercises exactly the TLS/transport settings the forwarder would use. The\nextra sender shares the process telemetry counts and is shut down before\nthe response.",
+        "description": "Builds a throwaway [`crate::syslog::SyslogSender`] directly from the current\n`[syslog]` section, so the test exercises exactly the TLS/transport settings\nthe forwarder would use without starting a second [`crate::syslog::SyslogService`]\n(which would send an extra message when `send_test_on_start` is set). The\noutcome (success or failure) is written to `audit_log` as the row's result.",
         "operationId": "test_syslog",
         "responses": {
           "200": {
@@ -2764,13 +3017,13 @@
           "stream"
         ],
         "summary": "`GET /api/v1/stream/alerts`.",
-        "description": "Two SSE event types are emitted: `alert` with an [`AlertItem`] body and\n`lag` with `{\"skipped\": n}` when a subscriber missed events. The `id` of an\n`alert` event is its `alert_id`, which is what `Last-Event-ID` sends back.",
+        "description": "Two SSE event types are emitted: `alert` with an [`AlertItem`] body and\n`lag` with `{\"skipped\": n}` when a subscriber missed events. The `id` of an\n`alert` event is its `alert_id`, which is what `Last-Event-ID` sends back.\nAn unknown/expired `Last-Event-ID` emits `lag` before replaying the buffer.\nThe connection is closed when its session or token stops being valid.\n\nDelayed alerts are recovered up to 30 seconds behind the poller watermark;\nolder ones must be fetched from `/api/v1/alerts`.",
         "operationId": "alerts_stream",
         "parameters": [
           {
             "name": "Last-Event-ID",
             "in": "header",
-            "description": "Last alert id received; buffered alerts after it are replayed",
+            "description": "Last alert id received; buffered alerts after it are replayed, and an unknown id emits a `lag` event first",
             "required": false,
             "schema": {
               "type": [
@@ -3094,6 +3347,8 @@
           "severity",
           "action",
           "event_type",
+          "rule_source",
+          "rule_direction",
           "src_country",
           "src_asn",
           "dst_country",
@@ -3205,6 +3460,14 @@
             "type": "string",
             "description": "Transport protocol."
           },
+          "rule_direction": {
+            "type": "string",
+            "description": "Rule direction (`to_server` / `to_client`); empty when unknown."
+          },
+          "rule_source": {
+            "type": "string",
+            "description": "Rule source the matched signature came from (`et/open`, `local`, ...);\nempty when the rule is not in `rule_sids`."
+          },
           "sensor_id": {
             "type": "string",
             "description": "Sensor that recorded the alert."
@@ -3295,7 +3558,8 @@
           "same_flow",
           "same_five_tuple",
           "same_src",
-          "same_dst"
+          "same_dst",
+          "truncated"
         ],
         "properties": {
           "base": {
@@ -3329,6 +3593,10 @@
               "$ref": "#/components/schemas/AlertItem"
             },
             "description": "Same sensor and the same source address inside the window."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether any correlation group reached the row limit and was cut short."
           },
           "window_seconds": {
             "type": "integer",
@@ -3411,7 +3679,8 @@
           "sensor_id",
           "flow_id",
           "window_seconds",
-          "items"
+          "items",
+          "truncated"
         ],
         "properties": {
           "alert_id": {
@@ -3434,6 +3703,10 @@
           "sensor_id": {
             "type": "string",
             "description": "Sensor of the alert."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether any event table reached the row limit and was cut short."
           },
           "window_seconds": {
             "type": "integer",
@@ -3647,7 +3920,7 @@
               "string",
               "null"
             ],
-            "description": "User id that performed the action; `null` for the CLI and failed\nlogins (the username is then in `object_id`)."
+            "description": "User id that performed the action; `null` for the CLI and failed or\nrate-limited logins (the username is then in `object_id`)."
           },
           "created_at": {
             "type": "string",
@@ -3673,7 +3946,7 @@
               "string",
               "null"
             ],
-            "description": "`success` or `failure`."
+            "description": "`success`, `failure` or `rate_limited`."
           },
           "source_ip": {
             "type": [
@@ -4198,7 +4471,11 @@
           "replayed_batches",
           "queue_depth",
           "queue_capacity",
-          "rejected_peers"
+          "rejected_peers",
+          "syslog_sent",
+          "syslog_dropped",
+          "syslog_closed",
+          "syslog_send_failures"
         ],
         "properties": {
           "alerts_total": {
@@ -4271,6 +4548,30 @@
             "description": "`stats` records queued since startup.",
             "minimum": 0
           },
+          "syslog_closed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Syslog messages dropped because the sender was closed/stopped.",
+            "minimum": 0
+          },
+          "syslog_dropped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Syslog messages dropped because the queue was full.",
+            "minimum": 0
+          },
+          "syslog_send_failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Syslog messages discarded after every retry failed.",
+            "minimum": 0
+          },
+          "syslog_sent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Syslog messages delivered to the collector.",
+            "minimum": 0
+          },
           "truncated_lines": {
             "type": "integer",
             "format": "int64",
@@ -4304,6 +4605,7 @@
           "id",
           "username",
           "role",
+          "effective_role",
           "auth"
         ],
         "properties": {
@@ -4312,13 +4614,28 @@
             "description": "`session`, `token` or `anonymous`.",
             "example": "session"
           },
+          "effective_role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "Role the request actually acts with after applying `token_scope`."
+          },
           "id": {
             "type": "string",
             "description": "`users.id`."
           },
           "role": {
             "$ref": "#/components/schemas/Role",
-            "description": "Role."
+            "description": "Role from `users.role`, before any token scope cap (kept for\ncompatibility)."
+          },
+          "token_scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Scope",
+                "description": "Bearer token scope; `null` for sessions and anonymous callers."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "username": {
             "type": "string",
@@ -4365,7 +4682,7 @@
           },
           "path": {
             "type": "string",
-            "description": "Absolute path of the `.pcap.zst` on the sensor."
+            "description": "Path of the `.pcap.zst` relative to `pcap.flows_dir`."
           },
           "sensor_id": {
             "type": "string",
@@ -4563,9 +4880,16 @@
           "url",
           "enabled",
           "status",
-          "rules"
+          "rules",
+          "consecutive_failures"
         ],
         "properties": {
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Consecutive failed/fallback attempts for this source.",
+            "minimum": 0
+          },
           "enabled": {
             "type": "boolean",
             "description": "Whether the source is switched on."
@@ -4587,6 +4911,13 @@
           "name": {
             "type": "string",
             "description": "Source name, e.g. `et/open`."
+          },
+          "next_retry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next retry for this source's failure backoff, RFC 3339."
           },
           "rules": {
             "type": "integer",
@@ -4680,7 +5011,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/RuleTaskView",
-                "description": "Update or rollback currently running in this process, or the last one."
+                "description": "Update or rollback running or last run in this process; lost on restart."
               },
               {
                 "type": "null"
@@ -4847,7 +5178,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PcapStatus",
-                "description": "PCAP extraction counters; `null` when `pcap.enabled = false` or the\nextractor has not been wired into this process."
+                "description": "PCAP extraction counters; `null` when `pcap.enabled = false` or the\nPCAP service is not running."
               },
               {
                 "type": "null"
@@ -4873,9 +5204,14 @@
         "description": "`POST /api/v1/auth/login` response; the cookie is set on the same response.",
         "required": [
           "user",
-          "expires_at"
+          "expires_at",
+          "csrf_token"
         ],
         "properties": {
+          "csrf_token": {
+            "type": "string",
+            "description": "CSRF token for cookie-authenticated writes (`X-CSRF-Token`); also set\nin the readable `sentinel_csrf` cookie."
+          },
           "expires_at": {
             "type": "string",
             "description": "Session expiry, RFC 3339."
@@ -5369,7 +5705,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Lifetime in days; 0 means no expiry, omitted means\n`auth.token_ttl_days`.",
+            "description": "Lifetime in days, 1..=3650; omitted means `auth.token_ttl_days`.\n`0` is rejected with 400 (not treated as \"never expires\").",
             "minimum": 0
           }
         }

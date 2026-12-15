@@ -7,8 +7,9 @@
 //! can log it (the hard threshold is applied after the reload, because that is
 //! where `ruleset-stats` reports it).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -29,7 +30,29 @@ pub struct ValidationOutcome {
     pub failed_rules: Option<u32>,
 }
 
+/// Directory for `suricata -T`'s logs.
+///
+/// Suricata writes its log under the default log directory (`/var/log/suricata`
+/// with the packaged config), which the unprivileged `sentinel` user cannot
+/// write. The directory is a sibling of the candidate under the run's staging
+/// directory, so it inherits the same ownership and is removed with the run.
+fn validate_log_dir(candidate: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = candidate
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf);
+    base.join(format!(
+        "validate-log-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 /// Run `binary -T -S candidate` with an optional `-c config`.
+///
+/// `-l` points Suricata at a writable temporary log directory so validation
+/// works for a non-root user; the directory is removed afterwards.
 ///
 /// # Errors
 ///
@@ -40,19 +63,28 @@ pub async fn check(
     candidate: &Path,
     timeout: Duration,
 ) -> Result<ValidationOutcome, ValidateError> {
+    let log_dir = validate_log_dir(candidate);
+    std::fs::create_dir_all(&log_dir).map_err(|err| ValidateError::LogDir {
+        path: log_dir.display().to_string(),
+        message: err.to_string(),
+    })?;
+
     let mut command = Command::new(binary);
     command
         .arg("-T")
         .arg("-S")
         .arg(candidate)
+        .arg("-l")
+        .arg(&log_dir)
         .stdin(Stdio::null())
         .kill_on_drop(true);
     if let Some(config) = config_path {
         command.arg("-c").arg(config);
     }
 
-    let output = tokio::time::timeout(timeout, command.output())
-        .await
+    let result = tokio::time::timeout(timeout, command.output()).await;
+    let _ = std::fs::remove_dir_all(&log_dir);
+    let output = result
         .map_err(|_| ValidateError::Timeout(timeout))?
         .map_err(|err| ValidateError::Spawn {
             binary: binary.display().to_string(),
@@ -115,6 +147,14 @@ pub enum ValidateError {
         /// Binary path.
         binary: String,
         /// Spawn error.
+        message: String,
+    },
+    /// The temporary log directory for `-l` could not be created.
+    #[error("cannot create log directory {path}: {message}")]
+    LogDir {
+        /// Log directory path.
+        path: String,
+        /// I/O error.
         message: String,
     },
 }
@@ -183,6 +223,47 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(error, ValidateError::Timeout(_)), "{error}");
+        std::fs::remove_file(binary).unwrap();
+    }
+
+    #[tokio::test]
+    async fn validation_passes_a_writable_temporary_log_dir() {
+        let binary = script(
+            r#"log=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "-l" ]; then log="$a"; fi
+  prev="$a"
+done
+[ -n "$log" ] || { echo "missing -l" >&2; exit 2; }
+[ -d "$log" ] || { echo "log dir missing: $log" >&2; exit 3; }
+touch "$log/probe" || { echo "log dir not writable: $log" >&2; exit 4; }
+echo "$log" >&2
+exit 0"#,
+        );
+        let outcome = check(
+            &binary,
+            None,
+            Path::new("/tmp/candidate.rules"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.ok, "{}", outcome.message);
+        let log_dir = PathBuf::from(outcome.message.trim());
+        assert!(
+            log_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("validate-log-"),
+            "{}",
+            log_dir.display()
+        );
+        assert!(
+            !log_dir.exists(),
+            "{} was not cleaned up",
+            log_dir.display()
+        );
         std::fs::remove_file(binary).unwrap();
     }
 

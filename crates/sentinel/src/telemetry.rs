@@ -54,6 +54,9 @@ pub struct Telemetry {
     syslog_sent: AtomicU64,
     /// Messages dropped because the syslog queue was full.
     syslog_dropped: AtomicU64,
+    /// Messages dropped because the syslog sender was already closed/stopped
+    /// (including leftover messages at the shutdown deadline).
+    syslog_closed: AtomicU64,
     /// Messages discarded after every syslog send attempt failed.
     syslog_send_failures: AtomicU64,
     /// EVE socket connected.
@@ -181,6 +184,8 @@ pub struct Snapshot {
     pub syslog_sent: u64,
     /// Syslog messages dropped because the queue was full.
     pub syslog_dropped: u64,
+    /// Syslog messages dropped because the sender was closed/stopped.
+    pub syslog_closed: u64,
     /// Syslog messages discarded after every retry failed.
     pub syslog_send_failures: u64,
     /// EVE socket state.
@@ -216,6 +221,7 @@ impl Telemetry {
             rejected_peers: AtomicU64::new(0),
             syslog_sent: AtomicU64::new(0),
             syslog_dropped: AtomicU64::new(0),
+            syslog_closed: AtomicU64::new(0),
             syslog_send_failures: AtomicU64::new(0),
             eve_connected: AtomicBool::new(false),
             clickhouse_healthy: AtomicBool::new(true),
@@ -353,6 +359,17 @@ impl Telemetry {
         self.syslog_dropped.load(Ordering::Relaxed)
     }
 
+    /// Count syslog messages dropped because the sender was closed/stopped.
+    pub fn record_syslog_closed(&self, count: u64) {
+        self.syslog_closed.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Number of syslog messages dropped because the sender was closed.
+    #[must_use]
+    pub fn syslog_closed_total(&self) -> u64 {
+        self.syslog_closed.load(Ordering::Relaxed)
+    }
+
     /// Count one syslog message discarded after every retry failed.
     pub fn record_syslog_send_failure(&self) {
         self.syslog_send_failures.fetch_add(1, Ordering::Relaxed);
@@ -429,6 +446,7 @@ impl Telemetry {
             rejected_peers: self.rejected_peers.load(Ordering::Relaxed),
             syslog_sent: self.syslog_sent.load(Ordering::Relaxed),
             syslog_dropped: self.syslog_dropped.load(Ordering::Relaxed),
+            syslog_closed: self.syslog_closed.load(Ordering::Relaxed),
             syslog_send_failures: self.syslog_send_failures.load(Ordering::Relaxed),
             eve_connected: self.eve_connected.load(Ordering::Relaxed),
             clickhouse_healthy: self.clickhouse_healthy.load(Ordering::Relaxed),
@@ -452,6 +470,7 @@ mod tests {
         telemetry.record_rejected_peer();
         telemetry.record_syslog_sent();
         telemetry.record_syslog_drop();
+        telemetry.record_syslog_closed(1);
         telemetry.record_syslog_send_failure();
         telemetry.set_eve_connected(true);
         telemetry
@@ -476,6 +495,7 @@ mod tests {
         assert_eq!(snapshot.rejected_peers, 1);
         assert_eq!(snapshot.syslog_sent, 1);
         assert_eq!(snapshot.syslog_dropped, 1);
+        assert_eq!(snapshot.syslog_closed, 1);
         assert_eq!(snapshot.syslog_send_failures, 1);
         assert_eq!(snapshot.queue_capacity, 16);
         assert!(snapshot.eve_connected);

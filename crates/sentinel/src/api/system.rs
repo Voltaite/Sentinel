@@ -79,7 +79,7 @@ pub struct SensorResponse {
     /// ClickHouse reachability and schema state.
     pub storage: StorageStatus,
     /// PCAP extraction counters; `null` when `pcap.enabled = false` or the
-    /// extractor has not been wired into this process.
+    /// PCAP service is not running.
     pub pcap: Option<PcapStatus>,
 }
 
@@ -136,6 +136,14 @@ pub struct IngestStatus {
     pub queue_capacity: u64,
     /// EVE socket connections rejected by the peer-uid check.
     pub rejected_peers: u64,
+    /// Syslog messages delivered to the collector.
+    pub syslog_sent: u64,
+    /// Syslog messages dropped because the queue was full.
+    pub syslog_dropped: u64,
+    /// Syslog messages dropped because the sender was closed/stopped.
+    pub syslog_closed: u64,
+    /// Syslog messages discarded after every retry failed.
+    pub syslog_send_failures: u64,
 }
 
 /// Spool directory state (PLAN.md §6.1 backpressure).
@@ -341,6 +349,10 @@ pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
             queue_depth: snapshot.queue_depth,
             queue_capacity: snapshot.queue_capacity,
             rejected_peers: snapshot.rejected_peers,
+            syslog_sent: snapshot.syslog_sent,
+            syslog_dropped: snapshot.syslog_dropped,
+            syslog_closed: snapshot.syslog_closed,
+            syslog_send_failures: snapshot.syslog_send_failures,
         },
         spool: SpoolStatus {
             bytes: snapshot.spool_bytes,

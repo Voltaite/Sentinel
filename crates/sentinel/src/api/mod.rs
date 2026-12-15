@@ -34,7 +34,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::Router;
 use axum::extract::OriginalUri;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -71,7 +71,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
             // table and for clients that can only send POST.
             get(alerts::get_alert_state)
                 .patch(alerts::set_alert_state)
-                .post(alerts::set_alert_state),
+                .post(alerts::set_alert_state_post),
         )
         .route("/pcap", get(pcap::list_pcap))
         .route("/pcap/{flow_id}", get(pcap::download_pcap))
@@ -97,7 +97,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route(
             "/assets/{id}",
             get(assets::get_asset)
-                .patch(assets::update_asset)
+                .patch(assets::update_asset_patch)
                 .put(assets::update_asset)
                 .delete(assets::delete_asset),
         )
@@ -122,6 +122,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/auth/tokens/{id}", delete(auth::delete_token))
         .route("/openapi.json", get(openapi_json))
         .fallback(api_fallback)
+        .method_not_allowed_fallback(api_method_not_allowed)
         // Applied last so the fallback is gated too: an unauthenticated caller
         // learns nothing about which paths exist. Health, the contract and
         // login are exempt inside the middleware.
@@ -135,6 +136,11 @@ pub fn not_found_response(path: &str) -> Response {
 
 async fn api_fallback(OriginalUri(uri): OriginalUri) -> Response {
     not_found_response(uri.path())
+}
+
+/// JSON 405 for an existing path called with an unsupported method.
+async fn api_method_not_allowed(OriginalUri(uri): OriginalUri) -> Response {
+    ApiError::method_not_allowed(format!("method not allowed for {}", uri.path())).into_response()
 }
 
 /// The OpenAPI document this API is described by.
@@ -179,9 +185,13 @@ pub(crate) async fn timed<T>(
     let limit = query_timeout(state);
     match timeout(limit, work).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(clickhouse::error::Error::Network(err))) => Err(ApiError::unavailable(format!(
-            "{what}: ClickHouse is unreachable: {err}"
-        ))),
+        Ok(Err(clickhouse::error::Error::Network(err))) => {
+            tracing::warn!(
+                target: "sentinel::api",
+                "{what}: ClickHouse is unreachable: {err}"
+            );
+            Err(ApiError::unavailable("clickhouse is unavailable"))
+        }
         Ok(Err(clickhouse::error::Error::TimedOut)) => Err(ApiError::unavailable(format!(
             "{what}: ClickHouse timed out"
         ))),
@@ -226,32 +236,6 @@ pub(crate) fn bind_all(
         };
     }
     query
-}
-
-/// A keyset cursor: `(ts, key)` of the last row of the previous page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KeysetCursor {
-    /// Event time in microseconds.
-    pub micros: i64,
-    /// Tiebreaker, usually the row's id.
-    pub key: u64,
-}
-
-/// Parse `"micros:key"`.
-pub(crate) fn parse_cursor(field: &str, raw: &str) -> Result<KeysetCursor, ApiError> {
-    let invalid =
-        || ApiError::invalid_argument(field, format!("{field} is not a valid cursor value"));
-    let (micros, key) = raw.split_once(':').ok_or_else(invalid)?;
-    Ok(KeysetCursor {
-        micros: micros.parse::<i64>().map_err(|_| invalid())?,
-        key: key.parse::<u64>().map_err(|_| invalid())?,
-    })
-}
-
-/// Render `"micros:key"`.
-#[must_use]
-pub(crate) fn encode_cursor(micros: i64, key: u64) -> String {
-    format!("{micros}:{key}")
 }
 
 /// Keyset cursor for SQLite tables whose ids are UUIDs: `"micros:uuid"`.
@@ -464,6 +448,7 @@ pub struct ApiError {
     code: &'static str,
     message: String,
     field: Option<String>,
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -474,6 +459,7 @@ impl ApiError {
             code: "invalid_argument",
             message: message.into(),
             field: Some(field.to_owned()),
+            retry_after: None,
         }
     }
 
@@ -484,6 +470,7 @@ impl ApiError {
             code: "unauthorized",
             message: message.into(),
             field: None,
+            retry_after: None,
         }
     }
 
@@ -494,6 +481,42 @@ impl ApiError {
             code: "forbidden",
             message: message.into(),
             field: None,
+            retry_after: None,
+        }
+    }
+
+    /// 403 with the `csrf_failed` code for a cookie-authenticated write
+    /// without a matching `X-CSRF-Token`.
+    pub fn csrf_failed(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "csrf_failed",
+            message: message.into(),
+            field: None,
+            retry_after: None,
+        }
+    }
+
+    /// 403 for an anonymous open-mode caller trying to manage real user
+    /// credentials (which need a `users.id` foreign key).
+    pub fn anonymous(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "anonymous",
+            message: message.into(),
+            field: None,
+            retry_after: None,
+        }
+    }
+
+    /// 429 with a `Retry-After` header for a throttled login attempt.
+    pub fn rate_limited(message: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "rate_limited",
+            message: message.into(),
+            field: None,
+            retry_after: Some(retry_after_secs.max(1)),
         }
     }
 
@@ -504,6 +527,18 @@ impl ApiError {
             code: "not_found",
             message: message.into(),
             field: None,
+            retry_after: None,
+        }
+    }
+
+    /// 405 for an existing path called with an unsupported method.
+    pub fn method_not_allowed(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            code: "method_not_allowed",
+            message: message.into(),
+            field: None,
+            retry_after: None,
         }
     }
 
@@ -514,6 +549,7 @@ impl ApiError {
             code: "conflict",
             message: message.into(),
             field: None,
+            retry_after: None,
         }
     }
 
@@ -524,6 +560,7 @@ impl ApiError {
             code: "not_implemented",
             message: message.into(),
             field: None,
+            retry_after: None,
         }
     }
 
@@ -534,6 +571,7 @@ impl ApiError {
             code: "unavailable",
             message: message.into(),
             field: None,
+            retry_after: None,
         }
     }
 
@@ -545,6 +583,7 @@ impl ApiError {
             code: "internal",
             message: "internal server error".to_owned(),
             field: None,
+            retry_after: None,
         }
     }
 
@@ -564,7 +603,13 @@ impl IntoResponse for ApiError {
                 field: self.field,
             },
         };
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(seconds) = self.retry_after
+            && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        response
     }
 }
 
@@ -630,6 +675,7 @@ impl Modify for SecurityAddon {
         alerts::alert_timeline,
         alerts::get_alert_state,
         alerts::set_alert_state,
+        alerts::set_alert_state_post,
         pcap::list_pcap,
         pcap::download_pcap,
         rules::rules_status,
@@ -646,6 +692,7 @@ impl Modify for SecurityAddon {
         assets::get_asset,
         assets::create_asset,
         assets::update_asset,
+        assets::update_asset_patch,
         assets::delete_asset,
         assets::add_network,
         assets::remove_network,
@@ -744,18 +791,6 @@ mod tests {
             let params = HashMap::from([("limit".to_owned(), bad.to_owned())]);
             assert!(parse_limit(&params, DEFAULT_LIMIT).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn cursor_round_trips() {
-        let cursor = KeysetCursor {
-            micros: 1_766_000_000_123_456,
-            key: 42,
-        };
-        let encoded = encode_cursor(cursor.micros, cursor.key);
-        assert_eq!(parse_cursor("cursor", &encoded).unwrap(), cursor);
-        assert!(parse_cursor("cursor", "nope").is_err());
-        assert!(parse_cursor("cursor", "1:x").is_err());
     }
 
     #[test]

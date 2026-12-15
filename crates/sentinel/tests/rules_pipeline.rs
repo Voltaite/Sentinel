@@ -14,7 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use sentinel::config::{
     Config, RuleSourceConfig, RuleSourceFormat, RulesConfig, SqliteConfig, StorageConfig,
@@ -22,7 +23,10 @@ use sentinel::config::{
 };
 use sentinel::rules::reload::{CommandFuture, CommandSender, ReloadError};
 use sentinel::rules::source::{FetchFuture, FetchResponse, Fetcher};
-use sentinel::rules::{UpdateOptions, read_status, run_rollback, run_update, versions};
+use sentinel::rules::{
+    RulesLock, UpdateOptions, read_status, run_rollback, run_update, run_update_with_budget,
+    verify_current, versions,
+};
 use sentinel::store::SqliteStore;
 
 struct FakeFetcher {
@@ -94,20 +98,24 @@ impl Fetcher for FakeFetcher {
 }
 
 struct FakeSender {
-    rules_loaded: u64,
+    rules_loaded: AtomicU64,
     failed: u64,
     reloads: Mutex<u32>,
+    stats_reads: Mutex<u32>,
     fail_reload: AtomicBool,
+    fail_reload_once: AtomicBool,
     unavailable: AtomicBool,
 }
 
 impl FakeSender {
     fn new(rules_loaded: u64, failed: u64) -> Self {
         Self {
-            rules_loaded,
+            rules_loaded: AtomicU64::new(rules_loaded),
             failed,
             reloads: Mutex::new(0),
+            stats_reads: Mutex::new(0),
             fail_reload: AtomicBool::new(false),
+            fail_reload_once: AtomicBool::new(false),
             unavailable: AtomicBool::new(false),
         }
     }
@@ -116,8 +124,20 @@ impl FakeSender {
         *self.reloads.lock().unwrap()
     }
 
+    fn stats_reads(&self) -> u32 {
+        *self.stats_reads.lock().unwrap()
+    }
+
+    fn set_rules_loaded(&self, rules_loaded: u64) {
+        self.rules_loaded.store(rules_loaded, Ordering::Relaxed);
+    }
+
     fn fail_reload(&self, fail: bool) {
         self.fail_reload.store(fail, Ordering::Relaxed);
+    }
+
+    fn fail_next_reload(&self) {
+        self.fail_reload_once.store(true, Ordering::Relaxed);
     }
 
     fn set_available(&self, available: bool) {
@@ -134,19 +154,24 @@ impl CommandSender for FakeSender {
         Box::pin(async move {
             let response = match command {
                 "ruleset-reload-rules" => {
-                    if self.fail_reload.load(Ordering::Relaxed) {
+                    if self.fail_reload.load(Ordering::Relaxed)
+                        || self.fail_reload_once.swap(false, Ordering::Relaxed)
+                    {
                         return Err(ReloadError::Protocol("fake reload failure".to_owned()));
                     }
                     *self.reloads.lock().unwrap() += 1;
                     serde_json::json!({"return": "ok", "message": "done"})
                 }
-                "ruleset-stats" => serde_json::json!({
-                    "return": "ok",
-                    "message": {
-                        "rules_loaded": self.rules_loaded,
-                        "rules_failed": self.failed
-                    }
-                }),
+                "ruleset-stats" => {
+                    *self.stats_reads.lock().unwrap() += 1;
+                    serde_json::json!({
+                        "return": "ok",
+                        "message": {
+                            "rules_loaded": self.rules_loaded.load(Ordering::Relaxed),
+                            "rules_failed": self.failed
+                        }
+                    })
+                }
                 "ruleset-failed-rules" => {
                     serde_json::json!({"return": "ok", "message": []})
                 }
@@ -682,14 +707,194 @@ async fn an_unverified_current_is_verified_later() {
     assert!(!manifest.accepted);
     assert!(!manifest.verified);
 
-    // A later pass with Suricata up verifies the same version in place.
+    // A later pass with Suricata up verifies the same version in place. If
+    // another update holds the rules lock, verification is skipped instead of
+    // racing it.
     sender.set_available(true);
-    let verified = sentinel::rules::verify_current(&config, &sender)
-        .await
-        .unwrap();
+    let held = RulesLock::acquire(&config.rules.rules_dir).unwrap();
+    assert_eq!(verify_current(&config, &sender).await.unwrap(), None);
+    drop(held);
+    let manifest = versions::read_manifest(&config.rules.rules_dir, &version).unwrap();
+    assert!(!manifest.accepted, "a skipped verification must not accept");
+    let verified = verify_current(&config, &sender).await.unwrap();
     assert_eq!(verified.as_deref(), Some(version.as_str()));
     let manifest = versions::read_manifest(&config.rules.rules_dir, &version).unwrap();
     assert!(manifest.accepted);
     assert!(manifest.verified);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn three_rule_feed(rev: i64) -> Vec<u8> {
+    format!(
+        "alert http any any -> any any (msg:\"one\"; flow:established,to_server; sid:2010935; rev:{rev};)\n\
+         alert ip any any -> any any (msg:\"two\"; sid:2010936; rev:1;)\n\
+         alert ip any any -> any any (msg:\"three\"; sid:2010937; rev:1;)\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_stuck_update_times_out_records_failure_and_releases_the_lock() {
+    struct HangingFetcher;
+
+    impl Fetcher for HangingFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _source: &'a RuleSourceConfig,
+            _conditional: &'a sentinel::rules::source::ConditionalHeaders,
+        ) -> FetchFuture<'a> {
+            Box::pin(async move { std::future::pending().await })
+        }
+    }
+
+    let dir = temp_dir("timeout");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let config = config(&dir, binary);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(0, 0);
+
+    let started = std::time::Instant::now();
+    let error = run_update_with_budget(
+        &config,
+        Some(store.pool()),
+        None,
+        &HangingFetcher,
+        &sender,
+        UpdateOptions::default(),
+        Duration::from_millis(150),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // The lock was released even though the fetch future was cancelled.
+    let lock = RulesLock::acquire(&config.rules.rules_dir).unwrap();
+    drop(lock);
+    let status = read_status(&config.rules).unwrap();
+    assert_eq!(status.consecutive_failures, 1);
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("timed out")),
+        "{status:?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn rollback_restores_the_previous_current_expecting_its_rule_count() {
+    let dir = temp_dir("rollback-restore");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.reload_settle_ms = 300;
+    write_overrides(&config.rules.overrides_dir);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(3, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        ("local-feed".to_owned(), local_feed()),
+    ]));
+
+    // v1: 3 rules.
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let first_version = first.version.clone().unwrap();
+    assert_eq!(first.rules, 3);
+
+    // v2: 4 rules (one more feed SID).
+    fetcher.set("et/open", three_rule_feed(2));
+    sender.set_rules_loaded(4);
+    let second = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let second_version = second.version.clone().unwrap();
+    assert_eq!(second.rules, 4);
+    assert_ne!(first_version, second_version);
+
+    // The rollback target (v1) reload fails; restoring v2 must poll for v2's
+    // 4 rules, not v1's 3, so it settles on the first stats read.
+    let before = sender.stats_reads();
+    sender.fail_next_reload();
+    let error = run_rollback(&config, store.pool(), None, &sender)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("reload failed"), "{error}");
+    assert_eq!(sender.stats_reads() - before, 1);
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(second_version.as_str())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_stuck_reload_times_out_and_releases_the_lock() {
+    struct HangingSender;
+
+    impl CommandSender for HangingSender {
+        fn send<'a>(&'a self, _command: &'a str) -> CommandFuture<'a> {
+            Box::pin(async move { std::future::pending().await })
+        }
+    }
+
+    let dir = temp_dir("reload-timeout");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let config = config(&dir, binary);
+    write_overrides(&config.rules.overrides_dir);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        ("local-feed".to_owned(), local_feed()),
+    ]));
+
+    let started = std::time::Instant::now();
+    let error = run_update_with_budget(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &HangingSender,
+        UpdateOptions::default(),
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let lock = RulesLock::acquire(&config.rules.rules_dir).unwrap();
+    drop(lock);
+    let status = read_status(&config.rules).unwrap();
+    assert_eq!(status.consecutive_failures, 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }

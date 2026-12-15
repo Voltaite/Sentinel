@@ -134,7 +134,7 @@ pub async fn get_settings(State(state): State<AppState>) -> Json<SettingsRespons
             .iter()
             .map(|source| SettingsRuleSource {
                 name: source.name.clone(),
-                url: source.url.clone(),
+                url: crate::rules::source::public_url(&source.url),
                 enabled: source.enabled,
             })
             .collect(),
@@ -171,10 +171,11 @@ pub async fn patch_settings() -> Result<StatusCode, ApiError> {
 
 /// Send one test message to the configured syslog collector.
 ///
-/// Builds a throwaway sender from the current `[syslog]` section, so the test
-/// exercises exactly the TLS/transport settings the forwarder would use. The
-/// extra sender shares the process telemetry counts and is shut down before
-/// the response.
+/// Builds a throwaway [`crate::syslog::SyslogSender`] directly from the current
+/// `[syslog]` section, so the test exercises exactly the TLS/transport settings
+/// the forwarder would use without starting a second [`crate::syslog::SyslogService`]
+/// (which would send an extra message when `send_test_on_start` is set). The
+/// outcome (success or failure) is written to `audit_log` as the row's result.
 #[utoipa::path(
     post,
     path = "/api/v1/settings/syslog/test",
@@ -199,23 +200,25 @@ pub async fn test_syslog(
         ));
     }
 
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let service =
-        crate::syslog::SyslogService::start(&state.config, Arc::clone(&state.telemetry), stop_rx)
+    let sender =
+        crate::syslog::SyslogSender::test_sender(&state.config, Arc::clone(&state.telemetry))
             .ok_or_else(|| ApiError::unavailable("syslog forwarding is disabled"))?;
-    let sender = service.sender().clone();
 
     let outcome = sender.send_test().await;
-    let _ = stop_tx.send(true);
-    service.shutdown(std::time::Duration::from_secs(5)).await;
-
-    super::audit(
-        &state,
-        &principal,
-        &ip,
+    let result = if outcome.is_ok() {
+        crate::auth::audit::SUCCESS
+    } else {
+        crate::auth::audit::FAILURE
+    };
+    let actor = (!principal.user_id.is_empty()).then_some(principal.user_id.as_str());
+    crate::auth::audit::record_best_effort(
+        state.auth.pool(),
+        actor,
         "settings.syslog_test",
         "settings",
         Some("syslog"),
+        result,
+        Some(&ip.0),
     )
     .await;
 

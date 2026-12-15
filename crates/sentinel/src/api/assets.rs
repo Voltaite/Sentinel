@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use axum::Extension;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::Path;
+use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use serde::Deserialize;
 use utoipa::ToSchema;
@@ -16,6 +18,7 @@ use crate::enrich::asset::{
 use crate::server::AppState;
 
 use super::ApiError;
+use super::alerts::body_error;
 
 /// One network assigned to an asset.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
@@ -228,8 +231,9 @@ pub async fn create_asset(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(ip): Extension<ClientIp>,
-    Json(body): Json<AssetRequest>,
+    payload: Result<Json<AssetRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AssetView>), ApiError> {
+    let Json(body) = payload.map_err(body_error)?;
     let new = body.into_new_asset()?;
     let asset = service(&state)
         .await?
@@ -272,8 +276,9 @@ pub async fn update_asset(
     Path(id): Path<String>,
     Extension(principal): Extension<Principal>,
     Extension(ip): Extension<ClientIp>,
-    Json(body): Json<AssetRequest>,
+    payload: Result<Json<AssetRequest>, JsonRejection>,
 ) -> Result<Json<AssetView>, ApiError> {
+    let Json(body) = payload.map_err(body_error)?;
     let new = body.into_new_asset()?;
     let asset = service(&state)
         .await?
@@ -290,6 +295,42 @@ pub async fn update_asset(
     )
     .await;
     Ok(Json(asset_view(asset)))
+}
+
+/// `PATCH` alias for [`update_asset`]. Separate handler so the OpenAPI
+/// document declares both PUT and PATCH with unique operation ids.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/assets/{id}",
+    tag = "assets",
+    params(("id" = String, Path, description = "Asset id")),
+    request_body = AssetRequest,
+    responses(
+        (status = 200, description = "Updated", body = AssetView),
+        (status = 400, description = "Invalid body", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Only an admin may change assets", body = super::ErrorResponse),
+        (status = 404, description = "No such asset", body = super::ErrorResponse),
+        (status = 409, description = "Name collides", body = super::ErrorResponse),
+        (status = 500, description = "SQLite write failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn update_asset_patch(
+    State(state): State<AppState>,
+    id: Path<String>,
+    Extension(principal): Extension<Principal>,
+    Extension(ip): Extension<ClientIp>,
+    payload: Result<Json<AssetRequest>, JsonRejection>,
+) -> Result<Json<AssetView>, ApiError> {
+    update_asset(
+        State(state),
+        id,
+        Extension(principal),
+        Extension(ip),
+        payload,
+    )
+    .await
 }
 
 /// Delete one asset and its networks (admin).
@@ -345,8 +386,9 @@ pub async fn add_network(
     Path(id): Path<String>,
     Extension(principal): Extension<Principal>,
     Extension(ip): Extension<ClientIp>,
-    Json(body): Json<AssetNetworkRequest>,
+    payload: Result<Json<AssetNetworkRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AssetNetworkView>), ApiError> {
+    let Json(body) = payload.map_err(body_error)?;
     if body.cidr.trim().is_empty() {
         return Err(ApiError::invalid_argument("cidr", "cidr must not be empty"));
     }

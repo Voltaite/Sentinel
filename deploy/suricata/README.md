@@ -26,10 +26,13 @@ Sentinel 不启动 Suricata：生产由打包的 `suricata.service` 直接运行
 | `{{command_socket}}` | `suricata.command_socket` | `/var/run/suricata/suricata-command.socket` |
 | `{{ring_dir}}` | `capture.ring_dir` | `/var/lib/sentinel/pcap/ring` |
 | `{{rule_dir}}` | `rules.rules_dir` 下的 `current` | `<rules.rules_dir>/current` |
+| `{{log_dir}}` | `paths.log_dir` 下的 `suricata-log` | `<paths.log_dir>/suricata-log` |
 | `{{stats_interval}}` | 渲染参数 `--stats-interval` | `10` |
 | `{{home_net}}` | `sensor.home_net` | 逗号分隔的三个 RFC 1918 网段 |
 
-模板里没有 `{{log_dir}}`：日志文件名是相对路径，位置由 `-l` 决定。
+`default-log-dir` 指向 `paths.log_dir` 下的 `suricata-log`，渲染时会创建该目录
+（Suricata 在目录不存在时拒绝启动）；`suricata -T` 校验时会再用 `-l` 指到 staging
+下临时目录，非 root 用户也能写。
 
 `HOME_NET` 用 `sensor.home_net` 拼成逗号分隔字符串；渲染出的值带双引号，
 含 `"`、`\` 的路径会被转义。模板里出现未知占位符时渲染直接失败，避免生成

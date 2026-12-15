@@ -406,17 +406,39 @@ pub async fn reload_and_inspect(
 ) -> Result<ReloadOutcome, ReloadError> {
     reload_rules(sender).await?;
     let deadline = Instant::now() + timeout;
+    let mut last_loaded = None;
     loop {
-        let stats = ruleset_stats(sender).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ReloadError::StatsMismatch {
+                expected,
+                actual: last_loaded,
+            });
+        }
+        // Every inspection command shares the settle budget instead of each
+        // one getting its own 180 s `COMMAND_TIMEOUT`.
+        let stats = tokio::time::timeout(remaining, ruleset_stats(sender))
+            .await
+            .map_err(|_| ReloadError::Timeout {
+                command: "ruleset-stats".to_owned(),
+                path: "command socket".to_owned(),
+            })??;
+        last_loaded = stats.rules_loaded;
         if stats.rules_loaded == Some(expected) {
-            let failed = failed_rules(sender).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let failed = tokio::time::timeout(remaining, failed_rules(sender))
+                .await
+                .map_err(|_| ReloadError::Timeout {
+                    command: "ruleset-failed-rules".to_owned(),
+                    path: "command socket".to_owned(),
+                })??;
             return Ok(ReloadOutcome { stats, failed });
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(ReloadError::StatsMismatch {
                 expected,
-                actual: stats.rules_loaded,
+                actual: last_loaded,
             });
         }
         tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
@@ -524,7 +546,7 @@ mod tests {
             ],
         ));
         let sender = CommandSocket::new(&path);
-        let outcome = reload_and_inspect(&sender, Duration::ZERO, 42)
+        let outcome = reload_and_inspect(&sender, Duration::from_secs(1), 42)
             .await
             .unwrap();
         assert_eq!(outcome.stats.rules_loaded, Some(42));
@@ -617,6 +639,33 @@ mod tests {
         let sender = CommandSocket::new(socket_path("missing"));
         let error = reload_rules(&sender).await.unwrap_err();
         assert!(matches!(error, ReloadError::Connect { .. }), "{error}");
+    }
+
+    struct SlowStatsSender;
+
+    impl CommandSender for SlowStatsSender {
+        fn send<'a>(&'a self, command: &'a str) -> CommandFuture<'a> {
+            Box::pin(async move {
+                if command == "ruleset-stats" {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Ok(serde_json::json!({"return": "ok", "message": "done"}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_inspection_bounds_stats_commands_by_the_settle_budget() {
+        let started = Instant::now();
+        let error = reload_and_inspect(&SlowStatsSender, Duration::from_millis(100), 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReloadError::Timeout { .. }), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stats command ignored the settle budget: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

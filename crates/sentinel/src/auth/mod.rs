@@ -7,7 +7,11 @@
 //! - **Passwords** are Argon2id PHC strings, cost from `[auth]`
 //!   ([`password`]).
 //! - **Sessions** are random 256-bit secrets in an HttpOnly, SameSite=Lax
-//!   cookie. Only `sha256(secret)` is stored, in `sessions` ([`session`]).
+//!   (and `Secure` by default) cookie. Only `sha256(secret)` is stored, in
+//!   `sessions` ([`session`]). The CSRF token is derived from the session
+//!   secret (`sha256("sentinel-csrf:" + secret)`), returned in the login body
+//!   and mirrored into a readable `sentinel_csrf` cookie so the WebUI can send
+//!   it as `X-CSRF-Token` on cookie-authenticated writes.
 //! - **API tokens** are `Authorization: Bearer snl_...` secrets with a scope
 //!   and an optional expiry. Only `sha256(secret)` is stored ([`token`]).
 //! - **Authorisation** is one axum middleware over `/api/v1` ([`rbac`]).
@@ -19,12 +23,15 @@
 //! recorded in `CONTEXT.md`.
 
 pub mod audit;
+pub mod login_limit;
 pub mod password;
 pub mod rbac;
 pub mod session;
 pub mod token;
 
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -37,15 +44,28 @@ use sqlx::sqlite::SqlitePool;
 use utoipa::ToSchema;
 
 use crate::api::ApiError;
-use crate::config::AuthConfig;
+use crate::config::{AuthConfig, MAX_AUTH_TOKEN_TTL_DAYS};
 use crate::server::AppState;
 use crate::store::SqliteStore;
 
+use login_limit::LoginLimiter;
 pub use password::PasswordConfig;
 pub use token::{CreatedToken, Scope, TokenSummary, generate_secret};
 
 /// Session cookie name. The value is the plaintext secret.
 pub const SESSION_COOKIE: &str = "sentinel_session";
+/// Readable CSRF cookie; mirrors the `csrf_token` login response field.
+pub const CSRF_COOKIE: &str = "sentinel_csrf";
+/// Request header that must carry the CSRF token on cookie writes.
+pub const CSRF_HEADER: &str = "x-csrf-token";
+
+/// CSRF token derived from a session secret. It is not stored separately:
+/// knowing the token requires the HttpOnly session cookie, and the token is
+/// invalidated when the session is deleted or rotated.
+#[must_use]
+pub fn csrf_token_for_session(secret: &str) -> String {
+    token::hash_secret(&format!("sentinel-csrf:{secret}"))
+}
 
 /// An authenticated (or, in open mode, anonymous) caller.
 #[derive(Debug, Clone)]
@@ -209,13 +229,19 @@ pub struct AuthState {
     pub store: SqliteStore,
     /// `[auth]` configuration.
     pub config: AuthConfig,
+    /// Process-local failed-login counters and lockouts.
+    pub login_limiter: Arc<LoginLimiter>,
 }
 
 impl AuthState {
     /// Build the state from the opened SQLite store.
     #[must_use]
     pub fn new(store: SqliteStore, config: AuthConfig) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            login_limiter: Arc::new(LoginLimiter::new()),
+        }
     }
 
     /// Borrow the connection pool.
@@ -351,13 +377,26 @@ pub async fn find_user(pool: &SqlitePool, username: &str) -> Result<Option<UserR
     )
 }
 
-/// Replace a user's password hash.
+/// Counts of credentials invalidated by [`set_password`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PasswordChange {
+    /// Sessions deleted in the same transaction.
+    pub sessions_removed: u64,
+    /// API tokens deleted in the same transaction.
+    pub tokens_removed: u64,
+}
+
+/// Replace a user's password hash and revoke every existing credential of
+/// that user (sessions and API tokens) in one transaction.
+///
+/// Removing tokens too is deliberate: a password reset is the escape hatch
+/// after a compromise, and a forgotten browser token must not outlive it.
 pub async fn set_password(
     pool: &SqlitePool,
     username: &str,
     password: &str,
     password_config: PasswordConfig,
-) -> Result<(), AuthError> {
+) -> Result<PasswordChange, AuthError> {
     if password.is_empty() {
         return Err(AuthError::BadRequest(
             "password must not be empty".to_owned(),
@@ -365,15 +404,42 @@ pub async fn set_password(
     }
     let hash = password::hash_password(password_config, password)?;
     let now = timestamp(Utc::now());
+    let mut tx = pool.begin().await?;
     let result =
         sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE username = ?")
             .bind(&hash)
             .bind(&now)
             .bind(username)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Err(AuthError::NotFound(format!("no user {username:?}")));
+    }
+    let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
+        .bind(username)
+        .fetch_one(&mut *tx)
+        .await?;
+    let sessions_removed = session::delete_user_sessions(&mut tx, &user_id).await?;
+    let tokens_removed = token::delete_user_tokens(&mut tx, &user_id).await?;
+    tx.commit().await?;
+    Ok(PasswordChange {
+        sessions_removed,
+        tokens_removed,
+    })
+}
+
+/// Password length policy shared by the user CLI (`0` disables the check).
+pub fn check_password_policy(password: &str, min_length: u32) -> Result<(), AuthError> {
+    if password.is_empty() {
+        return Err(AuthError::BadRequest(
+            "password must not be empty".to_owned(),
+        ));
+    }
+    if min_length > 0 && password.chars().count() < min_length as usize {
+        return Err(AuthError::BadRequest(format!(
+            "password must be at least {min_length} characters"
+        )));
     }
     Ok(())
 }
@@ -395,10 +461,11 @@ pub async fn disable_user(pool: &SqlitePool, username: &str) -> Result<(), AuthE
         tx.rollback().await?;
         return Err(AuthError::NotFound(format!("no user {username:?}")));
     }
-    sqlx::query("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)")
+    let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
         .bind(username)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+    session::delete_user_sessions(&mut tx, &user_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -421,8 +488,13 @@ pub struct MeResponse {
     pub id: String,
     /// `users.username`.
     pub username: String,
-    /// Role.
+    /// Role from `users.role`, before any token scope cap (kept for
+    /// compatibility).
     pub role: Role,
+    /// Role the request actually acts with after applying `token_scope`.
+    pub effective_role: Role,
+    /// Bearer token scope; `null` for sessions and anonymous callers.
+    pub token_scope: Option<Scope>,
     /// `session`, `token` or `anonymous`.
     #[schema(example = "session")]
     pub auth: String,
@@ -434,6 +506,8 @@ impl From<&Principal> for MeResponse {
             id: principal.user_id.clone(),
             username: principal.username.clone(),
             role: principal.role,
+            effective_role: rbac::effective_role(principal),
+            token_scope: principal.token_scope,
             auth: principal.via.as_str().to_owned(),
         }
     }
@@ -446,6 +520,9 @@ pub struct SessionResponse {
     pub user: MeResponse,
     /// Session expiry, RFC 3339.
     pub expires_at: String,
+    /// CSRF token for cookie-authenticated writes (`X-CSRF-Token`); also set
+    /// in the readable `sentinel_csrf` cookie.
+    pub csrf_token: String,
 }
 
 /// `GET /api/v1/auth/tokens` response.
@@ -464,8 +541,8 @@ pub struct TokenCreateRequest {
     /// Scope; defaults to `read`.
     #[serde(default)]
     pub scope: Option<Scope>,
-    /// Lifetime in days; 0 means no expiry, omitted means
-    /// `auth.token_ttl_days`.
+    /// Lifetime in days, 1..=3650; omitted means `auth.token_ttl_days`.
+    /// `0` is rejected with 400 (not treated as "never expires").
     #[serde(default)]
     pub ttl_days: Option<u64>,
 }
@@ -494,15 +571,36 @@ fn body_error(rejection: JsonRejection) -> ApiError {
     ApiError::invalid_argument("body", rejection.body_text())
 }
 
-fn cookie(max_age_secs: i64, secret: &str) -> HeaderValue {
+fn cookie(max_age_secs: i64, secret: &str, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={secret}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}"
+        "{SESSION_COOKIE}={secret}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
     ))
     .expect("a hex secret is a valid cookie value")
 }
 
-fn clear_cookie() -> HeaderValue {
-    HeaderValue::from_static("sentinel_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+fn clear_cookie(secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"
+    ))
+    .expect("a static cookie header is valid")
+}
+
+fn csrf_cookie(max_age_secs: i64, csrf: &str, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{CSRF_COOKIE}={csrf}; Path=/; SameSite=Lax; Max-Age={max_age_secs}{secure}"
+    ))
+    .expect("a hex csrf token is a valid cookie value")
+}
+
+fn clear_csrf_cookie(secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{CSRF_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0{secure}"
+    ))
+    .expect("a static cookie header is valid")
 }
 
 fn request_ip(client: Option<Extension<ClientIp>>) -> String {
@@ -511,15 +609,61 @@ fn request_ip(client: Option<Extension<ClientIp>>) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// Sign in with a username and password; sets the session cookie.
+/// Record a failed credential check and pick the response: 429 when this
+/// failure reaches the lockout threshold, otherwise the uniform 401.
+async fn reject_login(
+    auth: &AuthState,
+    username: &str,
+    ip: &str,
+    key: &(String, String),
+) -> ApiError {
+    let lockout = StdDuration::from_secs(auth.config.login_lockout_secs.max(1));
+    let outcome =
+        auth.login_limiter
+            .failure(key, Instant::now(), auth.config.login_max_attempts, lockout);
+    match outcome {
+        Some(remaining) => {
+            audit::record_best_effort(
+                auth.pool(),
+                None,
+                "auth.login",
+                "user",
+                Some(username),
+                audit::RATE_LIMITED,
+                Some(ip),
+            )
+            .await;
+            ApiError::rate_limited(
+                "too many failed login attempts; try again later",
+                login_limit::retry_after_secs(remaining),
+            )
+        }
+        None => {
+            audit::record_best_effort(
+                auth.pool(),
+                None,
+                "auth.login",
+                "user",
+                Some(username),
+                audit::FAILURE,
+                Some(ip),
+            )
+            .await;
+            ApiError::unauthorized("invalid username or password")
+        }
+    }
+}
+
+/// Sign in with a username and password; sets the session and CSRF cookies.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/login",
     tag = "auth",
     request_body = LoginRequest,
     responses(
-        (status = 200, description = "Signed in; the session cookie is set", body = SessionResponse),
-        (status = 401, description = "Invalid username or password", body = crate::api::ErrorResponse)
+        (status = 200, description = "Signed in; the session and CSRF cookies are set and `csrf_token` is returned", body = SessionResponse),
+        (status = 401, description = "Invalid username or password", body = crate::api::ErrorResponse),
+        (status = 429, description = "Too many failed attempts; see Retry-After", body = crate::api::ErrorResponse)
     ),
     security(())
 )]
@@ -532,60 +676,66 @@ pub async fn login(
     let ip = request_ip(client);
     let auth = &state.auth;
     let now = Utc::now();
+    let key = (request.username.clone(), ip.clone());
+    let window = StdDuration::from_secs(auth.config.login_window_secs.max(1));
+    let lockout = StdDuration::from_secs(auth.config.login_lockout_secs.max(1));
 
-    let row = sqlx::query_as::<_, (String, String, String, i64)>(
-        "SELECT id, password_hash, role, disabled FROM users WHERE username = ?",
-    )
-    .bind(&request.username)
-    .fetch_optional(auth.pool())
-    .await
-    .map_err(AuthError::from)?;
-
-    let Some((user_id, password_hash, role, disabled)) = row else {
+    if let Err(remaining) = auth.login_limiter.begin(
+        &key,
+        Instant::now(),
+        window,
+        lockout,
+        auth.config.login_max_attempts,
+    ) {
         audit::record_best_effort(
             auth.pool(),
             None,
             "auth.login",
             "user",
             Some(&request.username),
-            audit::FAILURE,
+            audit::RATE_LIMITED,
             Some(&ip),
         )
         .await;
-        return Err(ApiError::unauthorized("invalid username or password"));
+        return Err(ApiError::rate_limited(
+            "too many failed login attempts; try again later",
+            login_limit::retry_after_secs(remaining),
+        ));
+    }
+
+    let row = match sqlx::query_as::<_, (String, String, String, i64)>(
+        "SELECT id, password_hash, role, disabled FROM users WHERE username = ?",
+    )
+    .bind(&request.username)
+    .fetch_optional(auth.pool())
+    .await
+    {
+        Ok(row) => row,
+        Err(err) => {
+            auth.login_limiter.release(&key);
+            return Err(AuthError::from(err).into());
+        }
     };
 
-    let verified = password::verify_password(&password_hash, &request.password);
-    match verified {
+    let Some((user_id, password_hash, role, disabled)) = row else {
+        // Pay the same Argon2id cost for an unknown username so the response
+        // time does not reveal whether the account exists.
+        password::verify_dummy_password(&request.password);
+        return Err(reject_login(auth, &request.username, &ip, &key).await);
+    };
+
+    match password::verify_password(&password_hash, &request.password) {
         Ok(true) if disabled == 0 => {}
-        Ok(true) => {
-            audit::record_best_effort(
-                auth.pool(),
-                Some(&user_id),
-                "auth.login",
-                "user",
-                Some(&request.username),
-                audit::FAILURE,
-                Some(&ip),
-            )
-            .await;
-            return Err(ApiError::unauthorized("account is disabled"));
+        Ok(true) | Ok(false) => {
+            return Err(reject_login(auth, &request.username, &ip, &key).await);
         }
-        Ok(false) => {
-            audit::record_best_effort(
-                auth.pool(),
-                Some(&user_id),
-                "auth.login",
-                "user",
-                Some(&request.username),
-                audit::FAILURE,
-                Some(&ip),
-            )
-            .await;
-            return Err(ApiError::unauthorized("invalid username or password"));
+        Err(err) => {
+            auth.login_limiter.release(&key);
+            return Err(err.into());
         }
-        Err(err) => return Err(err.into()),
     }
+
+    auth.login_limiter.clear(&key);
 
     let Some(role) = Role::from_db(&role) else {
         let reason = "not one of admin/analyst/viewer";
@@ -601,7 +751,7 @@ pub async fn login(
         Some(&user_id),
         "auth.login",
         "user",
-        Some(&user_id),
+        Some(&request.username),
         audit::SUCCESS,
         Some(&ip),
     )
@@ -609,17 +759,23 @@ pub async fn login(
 
     let max_age =
         i64::try_from(auth.config.session_ttl_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
+    let secure = auth.config.cookie_secure;
+    let csrf = csrf_token_for_session(&record.secret);
     let mut headers = HeaderMap::new();
-    headers.insert(header::SET_COOKIE, cookie(max_age, &record.secret));
+    headers.append(header::SET_COOKIE, cookie(max_age, &record.secret, secure));
+    headers.append(header::SET_COOKIE, csrf_cookie(max_age, &csrf, secure));
 
     let body = SessionResponse {
         user: MeResponse {
             id: user_id,
             username: request.username,
             role,
+            effective_role: role,
+            token_scope: None,
             auth: AuthVia::Session.as_str().to_owned(),
         },
         expires_at: record.expires_at,
+        csrf_token: csrf,
     };
     Ok((StatusCode::OK, headers, Json(body)).into_response())
 }
@@ -653,15 +809,17 @@ pub async fn logout(
             (!principal.user_id.is_empty()).then_some(principal.user_id.as_str()),
             "auth.logout",
             "user",
-            Some(&principal.user_id),
+            Some(&principal.username),
             audit::SUCCESS,
             Some(&ip),
         )
         .await;
     }
 
+    let secure = auth.config.cookie_secure;
     let mut response_headers = HeaderMap::new();
-    response_headers.insert(header::SET_COOKIE, clear_cookie());
+    response_headers.append(header::SET_COOKIE, clear_cookie(secure));
+    response_headers.append(header::SET_COOKIE, clear_csrf_cookie(secure));
     let status = if removed {
         StatusCode::NO_CONTENT
     } else {
@@ -701,7 +859,7 @@ pub async fn list_tokens(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<TokenListResponse>, ApiError> {
-    let items = token::list_tokens(state.auth.pool(), &principal.user_id).await?;
+    let items = token::list_tokens(state.auth.pool(), &principal.user_id, Utc::now()).await?;
     Ok(Json(TokenListResponse { items }))
 }
 
@@ -714,7 +872,7 @@ pub async fn list_tokens(
     responses(
         (status = 200, description = "Token created; `token` holds the plaintext secret", body = TokenCreatedResponse),
         (status = 401, description = "Authentication required", body = crate::api::ErrorResponse),
-        (status = 403, description = "Only admin may manage tokens", body = crate::api::ErrorResponse)
+        (status = 403, description = "Only admin may manage tokens; anonymous open-mode callers are rejected", body = crate::api::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]
@@ -724,6 +882,7 @@ pub async fn create_token(
     Extension(principal): Extension<Principal>,
     payload: Result<Json<TokenCreateRequest>, JsonRejection>,
 ) -> Result<Json<TokenCreatedResponse>, ApiError> {
+    require_named_user(&principal)?;
     let Json(request) = payload.map_err(body_error)?;
     let now = Utc::now();
     let name = request
@@ -731,6 +890,14 @@ pub async fn create_token(
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| format!("token-{}", now.format("%Y%m%dT%H%M%SZ")));
     let scope = request.scope.unwrap_or_default();
+    if let Some(ttl_days) = request.ttl_days
+        && (ttl_days == 0 || ttl_days > MAX_AUTH_TOKEN_TTL_DAYS)
+    {
+        return Err(ApiError::invalid_argument(
+            "ttl_days",
+            format!("ttl_days must be between 1 and {MAX_AUTH_TOKEN_TTL_DAYS}"),
+        ));
+    }
     let ttl_days = request.ttl_days.unwrap_or(state.auth.config.token_ttl_days);
 
     let created = token::create_api_token(
@@ -764,16 +931,27 @@ pub async fn create_token(
     }))
 }
 
-/// Delete one of the caller's API tokens.
+/// Reject an open-mode anonymous caller before a write that needs `users.id`.
+fn require_named_user(principal: &Principal) -> Result<(), ApiError> {
+    if principal.via == AuthVia::Anonymous || principal.user_id.is_empty() {
+        return Err(ApiError::anonymous(
+            "anonymous open-mode callers cannot manage API tokens; sign in or use a credential",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete an API token: admins may delete anyone's token, other roles only
+/// their own.
 #[utoipa::path(
     delete,
     path = "/api/v1/auth/tokens/{id}",
     tag = "auth",
-    params(("id" = String, Path, description = "Token id from `GET /api/v1/auth/tokens`")),
+    params(("id" = String, Path, description = "Token id")),
     responses(
         (status = 204, description = "Token deleted"),
         (status = 401, description = "Authentication required", body = crate::api::ErrorResponse),
-        (status = 403, description = "Only admin may manage tokens", body = crate::api::ErrorResponse),
+        (status = 403, description = "Anonymous open-mode callers are rejected; other roles may delete only their own tokens", body = crate::api::ErrorResponse),
         (status = 404, description = "No such token", body = crate::api::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
@@ -784,7 +962,12 @@ pub async fn delete_token(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let removed = token::delete_token(state.auth.pool(), &principal.user_id, &id).await?;
+    require_named_user(&principal)?;
+    let removed = if rbac::effective_role(&principal) == Role::Admin {
+        token::delete_token_any(state.auth.pool(), &id).await?
+    } else {
+        token::delete_token(state.auth.pool(), &principal.user_id, &id).await?
+    };
     audit::record_best_effort(
         state.auth.pool(),
         Some(&principal.user_id),
@@ -803,6 +986,100 @@ pub async fn delete_token(
         return Err(ApiError::not_found(format!("no token {id}")));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Delete expired sessions and API tokens. Called by `serve` at startup.
+pub async fn cleanup_expired(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<(u64, u64), AuthError> {
+    let sessions = session::delete_expired_sessions(pool, now).await?;
+    let tokens = token::delete_expired_tokens(pool, now).await?;
+    Ok((sessions, tokens))
+}
+
+/// Re-check that a previously authenticated [`Principal`] is still valid.
+///
+/// Long-lived connections (SSE) call this periodically so a deleted session,
+/// revoked token, disabled account, expired credential or role change takes
+/// effect without waiting for the client to reconnect. `Ok(None)` means the
+/// caller must stop treating the connection as authenticated; an `Anonymous`
+/// principal is valid only while `auth.require_auth` is false.
+pub async fn revalidate_principal(
+    auth: &AuthState,
+    principal: &Principal,
+) -> Result<Option<Principal>, AuthError> {
+    let now_text = timestamp(Utc::now());
+    match principal.via {
+        AuthVia::Anonymous => Ok((!auth.config.require_auth).then(Principal::anonymous)),
+        AuthVia::Session => {
+            let Some(session_id) = principal.session_id.as_deref() else {
+                return Ok(None);
+            };
+            let row = sqlx::query_as::<_, (String, String, String, String, i64)>(
+                "SELECT s.expires_at, u.id, u.username, u.role, u.disabled \
+                 FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
+            )
+            .bind(session_id)
+            .fetch_optional(auth.pool())
+            .await?;
+            let Some((expires_at, user_id, username, role, disabled)) = row else {
+                return Ok(None);
+            };
+            if expires_at.as_str() <= now_text.as_str() || disabled != 0 {
+                return Ok(None);
+            }
+            let Some(role) = Role::from_db(&role) else {
+                return Ok(None);
+            };
+            Ok(Some(Principal {
+                user_id,
+                username,
+                role,
+                via: AuthVia::Session,
+                token_scope: None,
+                session_id: Some(session_id.to_owned()),
+                token_id: None,
+            }))
+        }
+        AuthVia::Token => {
+            let Some(token_id) = principal.token_id.as_deref() else {
+                return Ok(None);
+            };
+            let row = sqlx::query_as::<_, (String, Option<String>, String, String, String, i64)>(
+                "SELECT t.scope, t.expires_at, u.id, u.username, u.role, u.disabled \
+                 FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.id = ?",
+            )
+            .bind(token_id)
+            .fetch_optional(auth.pool())
+            .await?;
+            let Some((scope, expires_at, user_id, username, role, disabled)) = row else {
+                return Ok(None);
+            };
+            if expires_at
+                .as_deref()
+                .is_some_and(|expires| expires <= now_text.as_str())
+                || disabled != 0
+            {
+                return Ok(None);
+            }
+            let Some(role) = Role::from_db(&role) else {
+                return Ok(None);
+            };
+            let Some(scope) = Scope::from_db(&scope) else {
+                return Ok(None);
+            };
+            Ok(Some(Principal {
+                user_id,
+                username,
+                role,
+                via: AuthVia::Token,
+                token_scope: Some(scope),
+                session_id: None,
+                token_id: Some(token_id.to_owned()),
+            }))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -835,15 +1112,58 @@ mod tests {
         let me = MeResponse::from(&principal);
         assert_eq!(me.auth, "token");
         assert_eq!(me.role, Role::Analyst);
+        assert_eq!(me.effective_role, Role::Analyst);
+        assert_eq!(me.token_scope, Some(Scope::Write));
+
+        let read_admin = Principal {
+            role: Role::Admin,
+            token_scope: Some(Scope::Read),
+            ..principal
+        };
+        let me = MeResponse::from(&read_admin);
+        assert_eq!(me.role, Role::Admin, "role keeps the account role");
+        assert_eq!(me.effective_role, Role::Viewer);
     }
 
     #[test]
     fn the_session_cookie_is_http_only_and_same_site_lax() {
-        let value = cookie(600, "abc");
+        let value = cookie(600, "abc", false);
         let text = value.to_str().unwrap();
         assert!(text.contains("HttpOnly"));
         assert!(text.contains("SameSite=Lax"));
         assert!(text.contains("Path=/"));
         assert!(text.contains("Max-Age=600"));
+        assert!(!text.contains("Secure"));
+        assert!(
+            cookie(600, "abc", true)
+                .to_str()
+                .unwrap()
+                .contains("Secure")
+        );
+    }
+
+    #[test]
+    fn password_policy_enforces_the_configured_minimum() {
+        assert!(check_password_policy("short", 8).is_err());
+        assert!(check_password_policy("long-enough", 8).is_ok());
+        assert!(check_password_policy("x", 0).is_ok());
+        assert!(check_password_policy("", 0).is_err());
+    }
+
+    #[test]
+    fn the_csrf_cookie_is_readable_and_bound_to_the_session_secret() {
+        let value = csrf_cookie(600, "token", true);
+        let text = value.to_str().unwrap();
+        assert!(text.starts_with("sentinel_csrf=token;"));
+        assert!(!text.contains("HttpOnly"));
+        assert!(text.contains("Secure"));
+        assert_ne!(
+            csrf_token_for_session("secret-a"),
+            csrf_token_for_session("secret-b")
+        );
+        assert_eq!(
+            csrf_token_for_session("secret-a"),
+            csrf_token_for_session("secret-a")
+        );
     }
 }
