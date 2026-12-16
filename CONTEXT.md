@@ -410,4 +410,67 @@
   匿名身份，以及登录表单校验/重定向/错误文案。
 - **已知缺口**：Vitest 为 node 环境，暂无 DOM 或 Svelte 组件测试；浏览器
   E2E 与 1920/1440/1080/720 响应式视觉验收留到 S8；`dashboard` 等占位页
-  未接真实数据与操作；`/alerts` 尚未接筛选、详情与告警状态/triage 写操作。
+  未接真实数据与操作；`/alerts` 的筛选、详情与 triage 在 S3 接入（见下方
+  「P3 S3 告警 triage」）。
+
+## P3 S3 告警 triage（S3，已完成切片）
+
+- **筛选与 URL**：`/alerts` 只使用后端已有参数 `q`、`from`、`to`、
+  `sensor_id`、`signature_id`、`severity`、`event_type`、`asset`，筛选模型
+  在 `web/src/lib/alerts/filters.ts`。URL 写入用 SvelteKit 的 `replaceState`
+  并订阅 `$page.url.search` 回填筛选与重载列表，覆盖前进/后退、AppShell
+  点击 `/alerts` 和外部改 URL；与当前筛选相等的 URL 变化（自身写入回显）跳过，
+  避免循环。初始或外部 URL 校验失败时显示“筛选条件无效”错误态；时间按
+  RFC 3339 严格要求时刻与时区，对齐后端 `parse_from_rfc3339`。`q` 保留透传
+  并在 UI 标注后端忽略，不计入“已启用筛选”数量。`severity` 1-4 为切换钮，
+  时间支持 1h/24h/7d/30d 预设与自定义 from/to；加载更多失败保留列表和
+  cursor 的错误隔离沿用 S1。
+- **SSE 与筛选关系**：EventSource 同源带 cookie 连 `/api/v1/stream/alerts`。
+  新告警只进入 pending 缓冲，顶部按当前筛选计算匹配数量显示“N 条新告警”，
+  点击刷新列表并清零；不自动跳转或打断详情/编辑。`lag` 与手动重建连接后的
+  可能遗漏也汇入同一提示。加载成功（含静默刷新和加载更多）后按 `alertKey`
+  过滤已出现在列表中的 pending。CLOSED 连接先探测 `/auth/me`：401/403 停止
+  重试并交给 S1 401 跳转，开放模式（200 匿名身份）与其他错误按退避重建。
+  组件销毁时关闭 EventSource 与定时器。
+- **详情抽屉**：右侧抽屉保留列表上下文，并行加载详情、`/related`、
+  `/timeline`、`/pcap?alert_id=...&sensor_id=...` 与抑制列表。处置支持
+  `acknowledged`、`closed`、`false_positive`、`open` 与备注（4096 字节校验），
+  写前在状态未缓存时先 GET state 并在 PATCH 中回传现有备注，避免后端省略
+  `note` 时清空备注；备注草稿用 dirty 标记，状态操作刷新 `updated_at` 时不
+  覆盖未保存文本。抑制表单用后端 `match_type`/`match_value`/`reason`/
+  `expires_at` 契约，可按类型带出告警字段建议，创建/删除后清空列表错误并
+  提供失败重试；列表展示过期时间与 50 条截断提示。PCAP 通过
+  `GET /pcap/{flow_id}?sensor_id=` 取 blob，按 Content-Disposition 触发下载，
+  失败用中文 `ApiError` 文案。
+- **角色与快捷键**：写权限只看 `effective_role`（`admin`/`analyst`）；
+  `viewer` 禁用状态、备注、抑制写操作并显示只读原因，仍可读详情与下载
+  PCAP。快捷键 `/` 聚焦搜索、`j/k` 切换选中（抽屉打开时同步切换详情）、
+  `Enter` 打开详情、`a` 确认、`c` 关闭、`Esc` 关闭抽屉；输入框焦点下屏蔽
+  其余快捷键，但抽屉打开时 `Esc` 在 textarea/input/select 中仍关闭抽屉。
+  快捷键与按钮共用 `performTriage`。
+- **测试**：Vitest 覆盖筛选 URL 解析/序列化/严格时间校验/URL 同步判定/
+  pending 对账、SSE 事件解析与重连/401/开放模式、快捷键（含 textarea Esc）、
+  角色权限（含 `role=admin` 但 `effective_role=viewer` 被拒）、triage 与
+  抑制请求构造/错误文案、客户端端点 URL 与 CSRF/精度（`alert_id` 保持完整
+  十进制字符串）；新增 `listRequest` 纯函数测试覆盖静默刷新抢占旧 loading
+  的竞态。
+- **已知缺口**：
+  - 后端 `GET /api/v1/alerts` 的 `q` 接受但忽略，前端标注“后端暂未实现全文
+    检索”并透传；没有按 triage 状态筛选的参数，也没有 `src_ip`/`dst_ip`
+    过滤参数（来源/目标只能经 `asset`）。
+  - 告警详情接口不返回原始 EVE 行或原始扩展 JSON，抽屉的“原始数据”展示的
+    是 API 返回的完整告警对象 JSON；扩展字段按后端现有 `AlertItem` 字段展示。
+  - 关联分组与 PLAN §6.7 有差异：后端只返回同流（仅 `flow_id`，不含
+    `community_id`）、同五元组、同源 IP、同目标 IP（不分端口）四组，没有
+    同手法（签名/tag/MITRE technique）分组；每组上限 200 而非 PLAN 的 50。
+  - 列表不显示未打开告警的持久 triage 状态；状态缓存只来自已打开抽屉或
+    已执行处置动作的告警。
+  - 抽屉内抑制列表与 PCAP 列表都只请求前 50 条；抑制列表有截断提示，PCAP
+    列表未做“加载更多”。
+  - svelte-check 有 2 个 `state_referenced_locally` 警告（详情组件按
+    `selectedKey` 重挂载，初始捕获是有意行为）。
+  - Vitest 仍为 node 环境，没有浏览器 E2E；ClickHouse 真实数据面未冒烟
+    （临时 Open 模式冒烟只验证了状态高精度 ID、抑制 409/204 与 SSE 200，
+    ClickHouse HTTP 需要密码导致告警/关联/时间线/PCAP 查询返回 500）。
+  - 后端 `flow_id` 在 `AlertItem`/PCAP 路径参数中的大整数精度问题属于后端
+    契约问题，前端保留字符串写法，但 schema 中仍为 number，后续随契约修复。

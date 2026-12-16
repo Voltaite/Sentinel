@@ -33,6 +33,16 @@ export type Sensor = components['schemas']['SensorResponse'];
  */
 export type AlertItem = components['schemas']['AlertItem'];
 export type AlertList = components['schemas']['AlertListResponse'];
+export type AlertRelated = components['schemas']['AlertRelatedResponse'];
+export type AlertTimeline = components['schemas']['AlertTimelineResponse'];
+export type AlertState = components['schemas']['AlertStateResponse'];
+export type AlertStateStatus = 'open' | 'acknowledged' | 'closed' | 'false_positive';
+export type TimelineEntry = components['schemas']['TimelineEntry'];
+export type Suppression = components['schemas']['SuppressionItem'];
+export type SuppressionList = components['schemas']['SuppressionListResponse'];
+export type SuppressionMatchType = 'category' | 'tag' | 'mitre_tactic' | 'signature';
+export type PcapItem = components['schemas']['PcapItem'];
+export type PcapList = components['schemas']['PcapListResponse'];
 export type Me = components['schemas']['MeResponse'];
 export type Session = components['schemas']['SessionResponse'];
 export type Role = components['schemas']['Role'];
@@ -282,12 +292,86 @@ export function describeApiError(error: unknown): string {
 
 // --- Endpoint helpers -------------------------------------------------------
 
+/** Filters accepted by `GET /api/v1/alerts` (same names as the backend). */
+export interface AlertFilterQuery {
+	/** Inclusive lower bound, RFC 3339. */
+	from?: string;
+	/** Exclusive upper bound, RFC 3339. */
+	to?: string;
+	/** Sensor that recorded the alert. */
+	sensor_id?: string;
+	/** One signature id or a comma-separated list. */
+	signature_id?: string;
+	/** One severity or a comma-separated list (1 = high). */
+	severity?: string;
+	/** One event type or a comma-separated list. */
+	event_type?: string;
+	/** One asset name or a comma-separated list (src_asset or dst_asset). */
+	asset?: string;
+	/** Accepted and ignored by the backend; full-text search is not implemented. */
+	q?: string;
+}
+
 /** Options accepted by {@link listAlerts}. */
-export interface ListAlertsOptions {
+export interface ListAlertsOptions extends AlertFilterQuery {
 	/** Page size, 1-500. The server defaults to 50. */
 	limit?: number;
 	/** `next_cursor` from the previous page. */
 	cursor?: string;
+}
+
+/** Query used to narrow the base-alert lookup of detail/related/timeline. */
+export interface AlertFocusQuery {
+	sensor_id?: string;
+	from?: string;
+	to?: string;
+}
+
+export interface RelatedAlertsOptions extends AlertFocusQuery {
+	window_seconds?: number;
+}
+
+export interface TimelineOptions extends AlertFocusQuery {
+	window_seconds?: number;
+}
+
+export interface ListSuppressionsOptions {
+	limit?: number;
+	cursor?: string;
+}
+
+export interface SuppressionInput {
+	match_type: SuppressionMatchType | string;
+	match_value: string;
+	reason?: string | null;
+	expires_at?: string | null;
+}
+
+export interface ListPcapOptions {
+	flow_id?: string | number;
+	alert_id?: string;
+	sensor_id?: string;
+	limit?: number;
+	cursor?: string;
+}
+
+/**
+ * The OpenAPI generator types `alert_id` and `flow_id` path/query parameters
+ * as JS numbers, but `alert_id` is a full u64 decimal string. openapi-fetch
+ * only runs `encodeURIComponent(value)` on path and query primitives, so
+ * passing the original decimal string through preserves every digit.
+ */
+function uint64Param(value: string): number {
+	return value as unknown as number;
+}
+
+function compactQuery<T extends object>(input: T): T {
+	const query: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(input)) {
+		if (value === undefined || value === null || value === '') continue;
+		query[key] = value;
+	}
+	return query as T;
 }
 
 /**
@@ -302,26 +386,219 @@ export async function getHealth(client: Client<paths> = api): Promise<Health> {
 	return data;
 }
 
-/** `GET /api/v1/alerts`, newest first. */
+/** `GET /api/v1/alerts`, newest first, with optional filters. */
 export async function listAlerts(
 	options: ListAlertsOptions = {},
 	client: Client<paths> = api
 ): Promise<AlertList> {
-	const query: { limit?: number; cursor?: string } = {};
-	if (options.limit !== undefined) {
-		query.limit = options.limit;
-	}
-	if (options.cursor !== undefined) {
-		query.cursor = options.cursor;
-	}
+	const { limit, cursor, ...filters } = options;
+	const query: Record<string, unknown> = {};
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+	Object.assign(query, compactQuery(filters));
 
 	const { data, error, response } = await client.GET('/api/v1/alerts', {
+		params: { query: query as { limit?: number; cursor?: string } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}`. */
+export async function getAlert(
+	alertId: string,
+	query: AlertFocusQuery = {},
+	client: Client<paths> = api
+): Promise<AlertItem> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}', {
+		params: {
+			path: { alert_id: uint64Param(alertId) },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/related`: alerts grouped by flow/tuple/src/dst. */
+export async function getRelatedAlerts(
+	alertId: string,
+	query: RelatedAlertsOptions = {},
+	client: Client<paths> = api
+): Promise<AlertRelated> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/related', {
+		params: {
+			path: { alert_id: uint64Param(alertId) },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/timeline`: merged flow events, oldest first. */
+export async function getAlertTimeline(
+	alertId: string,
+	query: TimelineOptions = {},
+	client: Client<paths> = api
+): Promise<AlertTimeline> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/timeline', {
+		params: {
+			path: { alert_id: uint64Param(alertId) },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/state`: implicit `open` when never triaged. */
+export async function getAlertState(
+	alertId: string,
+	client: Client<paths> = api
+): Promise<AlertState> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/state', {
+		params: { path: { alert_id: uint64Param(alertId) } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/alerts/{alert_id}/state`: acknowledge, close, false positive or reopen. */
+export async function setAlertState(
+	alertId: string,
+	body: { status: AlertStateStatus | string; note?: string | null },
+	client: Client<paths> = api
+): Promise<AlertState> {
+	const { data, error, response } = await client.PATCH('/api/v1/alerts/{alert_id}/state', {
+		params: { path: { alert_id: uint64Param(alertId) } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/suppressions`, newest first. */
+export async function listSuppressions(
+	options: ListSuppressionsOptions = {},
+	client: Client<paths> = api
+): Promise<SuppressionList> {
+	const query: { limit?: number; cursor?: string } = {};
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor !== undefined) query.cursor = options.cursor;
+	const { data, error, response } = await client.GET('/api/v1/suppressions', {
 		params: { query }
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
 	}
 	return data;
+}
+
+/** `POST /api/v1/suppressions`: create one suppression rule. */
+export async function createSuppression(
+	body: SuppressionInput,
+	client: Client<paths> = api
+): Promise<Suppression> {
+	const { data, error, response } = await client.POST('/api/v1/suppressions', {
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/suppressions/{id}`: only 204 counts as deleted. */
+export async function deleteSuppression(
+	id: string,
+	client: Client<paths> = api
+): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/suppressions/{id}', {
+		params: { path: { id } }
+	});
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+/** `GET /api/v1/pcap`: capture rows for a flow or for an alert's flow. */
+export async function listPcap(
+	options: ListPcapOptions = {},
+	client: Client<paths> = api
+): Promise<PcapList> {
+	const query: Record<string, unknown> = {};
+	if (options.flow_id !== undefined) {
+		query.flow_id =
+			typeof options.flow_id === 'string' ? uint64Param(options.flow_id) : options.flow_id;
+	}
+	if (options.alert_id !== undefined) query.alert_id = uint64Param(options.alert_id);
+	if (options.sensor_id !== undefined && options.sensor_id !== '') {
+		query.sensor_id = options.sensor_id;
+	}
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor !== undefined) query.cursor = options.cursor;
+
+	const { data, error, response } = await client.GET('/api/v1/pcap', {
+		params: { query: query as { flow_id?: number; alert_id?: number; sensor_id?: string } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface PcapDownload {
+	blob: Blob;
+	filename: string | null;
+}
+
+function filenameFromDisposition(value: string | null): string | null {
+	if (!value) return null;
+	const quoted = /filename\*?=(?:UTF-8'')?"([^"]+)"/i.exec(value);
+	if (quoted?.[1]) {
+		try {
+			return decodeURIComponent(quoted[1]);
+		} catch {
+			return quoted[1];
+		}
+	}
+	const bare = /filename=([^;]+)/i.exec(value);
+	return bare?.[1]?.trim() || null;
+}
+
+/** `GET /api/v1/pcap/{flow_id}`: download the zstd-compressed capture as a Blob. */
+export async function downloadPcap(
+	flowId: string | number,
+	options: { sensor_id?: string } = {},
+	client: Client<paths> = api
+): Promise<PcapDownload> {
+	const query = options.sensor_id ? { sensor_id: options.sensor_id } : {};
+	const { data, error, response } = await client.GET('/api/v1/pcap/{flow_id}', {
+		params: {
+			path: { flow_id: uint64Param(String(flowId)) },
+			query
+		},
+		parseAs: 'blob'
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return {
+		blob: data,
+		filename: filenameFromDisposition(response.headers.get('content-disposition'))
+	};
 }
 
 /** `GET /api/v1/auth/me`: the current identity, including `effective_role`. */

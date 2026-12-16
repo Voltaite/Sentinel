@@ -1,0 +1,221 @@
+import { describe, expect, it } from 'vitest';
+
+import { ApiError, type AlertItem } from '../api/client';
+import {
+	buildAlertStateRequest,
+	buildSuppressionRequest,
+	normalizeNote,
+	pcapDownloadFilename,
+	resolveSuppressionExpiry,
+	suppressionErrorMessage,
+	suppressionSuggestions,
+	triageErrorMessage,
+	validateNote,
+	validateSuppressionForm
+} from './actions';
+
+function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
+	return {
+		alert_id: '1234567890123456789',
+		ts: '2026-12-16T03:04:05.123456Z',
+		sensor_id: 'sensor-a',
+		flow_id: 101,
+		community_id: '1:abc',
+		src_ip: '10.0.0.5',
+		src_port: 12345,
+		dest_ip: '192.168.1.10',
+		dest_port: 443,
+		proto: 'TCP',
+		app_proto: 'tls',
+		signature_id: 9001,
+		signature: 'ET MALWARE Test',
+		category: 'Malware',
+		severity: 1,
+		action: 'allowed',
+		event_type: 'malware_c2',
+		rule_source: 'et/open',
+		rule_direction: 'to_server',
+		src_country: 'US',
+		src_asn: 64500,
+		dst_country: 'DE',
+		dst_asn: 64501,
+		mitre_tactic_id: 'TA0011',
+		mitre_tactic_name: 'Command and Control',
+		mitre_technique_id: 'T1071',
+		mitre_technique_name: 'Application Layer Protocol',
+		tags: ['malware', 'c2'],
+		cve: ['CVE-2026-0001'],
+		src_asset: 'web-1',
+		dst_asset: 'db-1',
+		asset_group: 'core',
+		criticality: 'high',
+		pcap_ref: '',
+		...overrides
+	};
+}
+
+describe('triage state requests', () => {
+	it('normalizes notes and builds the PATCH body', () => {
+		expect(normalizeNote('  seen  ')).toBe('  seen  ');
+		expect(normalizeNote('   ')).toBeNull();
+		expect(normalizeNote(null)).toBeNull();
+		expect(buildAlertStateRequest('acknowledged', 'triaged')).toEqual({
+			status: 'acknowledged',
+			note: 'triaged'
+		});
+		expect(buildAlertStateRequest('closed', '')).toEqual({ status: 'closed', note: null });
+		expect(buildAlertStateRequest('open')).toEqual({ status: 'open', note: null });
+	});
+
+	it('enforces the backend 4096-byte note limit', () => {
+		expect(validateNote('a'.repeat(4096))).toBeNull();
+		expect(validateNote('a'.repeat(4097))).toContain('4096');
+		// 1366 Chinese characters are 4098 UTF-8 bytes.
+		expect(validateNote('中'.repeat(1366))).toContain('4098');
+		expect(validateNote('中'.repeat(1365))).toBeNull();
+	});
+
+	it('maps triage API failures to Chinese messages', () => {
+		expect(triageErrorMessage(new ApiError(403, 'forbidden', 'role viewer'))).toContain('无权');
+		expect(triageErrorMessage(new ApiError(403, 'csrf_failed', 'bad token'))).toBe(
+			'凭证已过期，请刷新页面或重新登录'
+		);
+		expect(triageErrorMessage(new ApiError(404, 'not_found', 'missing'))).toContain('告警不存在');
+		expect(triageErrorMessage(new ApiError(400, 'invalid_argument', 'note too long'))).toBe(
+			'请求参数无效：note too long'
+		);
+		expect(triageErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toContain('ClickHouse');
+		expect(triageErrorMessage(new TypeError('fetch failed'))).toBe('fetch failed');
+		expect(triageErrorMessage('boom')).toBe('请求失败');
+	});
+});
+
+describe('suppression forms', () => {
+	const alert = makeAlert();
+
+	it('suggests a value for every match type', () => {
+		expect(suppressionSuggestions(alert)).toEqual({
+			signature: '9001',
+			category: 'Malware',
+			tag: 'malware',
+			mitre_tactic: 'TA0011'
+		});
+		expect(
+			suppressionSuggestions(makeAlert({ tags: [], mitre_tactic_id: '', mitre_tactic_name: 'Recon' }))
+				.mitre_tactic
+		).toBe('Recon');
+		expect(suppressionSuggestions(makeAlert({ tags: [] })).tag).toBe('');
+	});
+
+	it('validates the suppression form', () => {
+		const now = Date.parse('2026-12-16T00:00:00Z');
+		expect(
+			validateSuppressionForm(
+				{ match_type: 'signature', match_value: ' 9001 ', reason: '', expires_at: '' },
+				now
+			)
+		).toBeNull();
+		expect(
+			validateSuppressionForm(
+				{ match_type: 'signature', match_value: ' ', reason: '', expires_at: '' },
+				now
+			)
+		).toBe('匹配值不能为空');
+		expect(
+			validateSuppressionForm(
+				{ match_type: 'signature', match_value: '9001', reason: '', expires_at: 'bad' },
+				now
+			)
+		).toBe('过期时间需为 RFC 3339 时间');
+		expect(
+			validateSuppressionForm(
+				{
+					match_type: 'signature',
+					match_value: '9001',
+					reason: '',
+					expires_at: '2026-12-16'
+				},
+				now
+			)
+		).toBe('过期时间需为 RFC 3339 时间');
+		expect(
+			validateSuppressionForm(
+				{
+					match_type: 'signature',
+					match_value: '9001',
+					reason: '',
+					expires_at: '2026-12-15T23:00:00Z'
+				},
+				now
+			)
+		).toBe('过期时间必须晚于当前时间');
+		expect(
+			validateSuppressionForm(
+				{
+					match_type: 'signature',
+					match_value: '9001',
+					reason: '',
+					expires_at: '2026-12-17T00:00:00Z'
+				},
+				now
+			)
+		).toBeNull();
+	});
+
+	it('resolves datetime-local expiry without silently treating bad input as never', () => {
+		expect(resolveSuppressionExpiry('')).toEqual({ iso: null, error: null });
+		expect(resolveSuppressionExpiry('not-a-date')).toEqual({
+			iso: null,
+			error: '过期时间格式无效'
+		});
+		expect(resolveSuppressionExpiry('2026-12-16')).toEqual({
+			iso: null,
+			error: '过期时间格式无效'
+		});
+		const valid = resolveSuppressionExpiry('2026-12-17T08:30:00');
+		expect(valid.error).toBeNull();
+		expect(valid.iso).toBe(new Date('2026-12-17T08:30:00').toISOString());
+	});
+
+	it('builds the POST body and trims values', () => {
+		const payload = buildSuppressionRequest(
+			{
+				match_type: 'category',
+				match_value: ' ET SCAN ',
+				reason: ' noisy ',
+				expires_at: ''
+			},
+			''
+		);
+		expect(payload).toEqual({
+			match_type: 'category',
+			match_value: 'ET SCAN',
+			reason: 'noisy',
+			expires_at: null
+		});
+		const withExpiry = buildSuppressionRequest(
+			{ match_type: 'tag', match_value: 'c2', reason: '', expires_at: '' },
+			'2026-12-17T00:00:00.000Z'
+		);
+		expect(withExpiry.expires_at).toBe('2026-12-17T00:00:00.000Z');
+		expect(withExpiry.reason).toBeNull();
+	});
+
+	it('maps suppression API failures', () => {
+		expect(suppressionErrorMessage(new ApiError(409, 'conflict', 'duplicate'))).toBe(
+			'相同的抑制规则已存在'
+		);
+		expect(suppressionErrorMessage(new ApiError(403, 'forbidden', 'no'))).toContain('无权');
+		expect(suppressionErrorMessage(new ApiError(400, 'invalid_argument', 'bad match'))).toBe(
+			'抑制规则无效：bad match'
+		);
+		expect(suppressionErrorMessage(new ApiError(403, 'csrf_failed', 'csrf'))).toBe(
+			'凭证已过期，请刷新页面或重新登录'
+		);
+	});
+
+	it('falls back to a flow-id filename for PCAP downloads', () => {
+		expect(pcapDownloadFilename(123, null)).toBe('123.pcap.zst');
+		expect(pcapDownloadFilename('1234567890123456789', 'custom.pcap.zst')).toBe('custom.pcap.zst');
+	});
+});

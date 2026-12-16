@@ -1,0 +1,304 @@
+import { describe, expect, it } from 'vitest';
+
+import type { AlertItem } from '../api/client';
+import {
+	activeFilterCount,
+	buildAlertListQuery,
+	cloneAlertFilters,
+	countMatchingAlerts,
+	emptyAlertFilters,
+	filtersEqual,
+	hasActiveFilters,
+	localInputToRfc3339,
+	matchesAlertFilters,
+	normalizeAlertFilters,
+	parseAlertFilters,
+	parseRfc3339Ms,
+	presetFrom,
+	reconcilePendingAlerts,
+	rfc3339ToLocalInput,
+	serializeAlertFilters,
+	shouldApplyUrlFilters,
+	validateAlertFilters,
+	validateAlertQueryString
+} from './filters';
+
+function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
+	return {
+		alert_id: '1234567890123456789',
+		ts: '2026-12-16T03:04:05.123456Z',
+		sensor_id: 'sensor-a',
+		flow_id: 101,
+		community_id: '1:abc',
+		src_ip: '10.0.0.5',
+		src_port: 12345,
+		dest_ip: '192.168.1.10',
+		dest_port: 443,
+		proto: 'TCP',
+		app_proto: 'tls',
+		signature_id: 9001,
+		signature: 'ET MALWARE Test',
+		category: 'Malware',
+		severity: 1,
+		action: 'allowed',
+		event_type: 'malware_c2',
+		rule_source: 'et/open',
+		rule_direction: 'to_server',
+		src_country: 'US',
+		src_asn: 64500,
+		dst_country: 'DE',
+		dst_asn: 64501,
+		mitre_tactic_id: 'TA0011',
+		mitre_tactic_name: 'Command and Control',
+		mitre_technique_id: 'T1071',
+		mitre_technique_name: 'Application Layer Protocol',
+		tags: ['malware', 'c2'],
+		cve: ['CVE-2026-0001'],
+		src_asset: 'web-1',
+		dst_asset: 'db-1',
+		asset_group: 'core',
+		criticality: 'high',
+		pcap_ref: 'capture/101.pcap.zst',
+		...overrides
+	};
+}
+
+describe('alert filter URL serialization', () => {
+	it('parses every backend filter from the query string', () => {
+		const filters = parseAlertFilters(
+			'q=ssh&from=2026-12-16T00:00:00Z&to=2026-12-16T12:00:00Z&sensor_id=sensor-a' +
+				'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1'
+		);
+		expect(filters).toEqual({
+			q: 'ssh',
+			from: '2026-12-16T00:00:00Z',
+			to: '2026-12-16T12:00:00Z',
+			sensor_id: 'sensor-a',
+			signature_id: '2001,2002',
+			severity: [1, 3],
+			event_type: 'scan_probe,brute_force',
+			asset: 'web-1'
+		});
+	});
+
+	it('omits empty values and canonicalizes severity order in the URL', () => {
+		const filters = emptyAlertFilters();
+		filters.severity = [3, 1];
+		filters.sensor_id = ' sensor-a ';
+		const params = serializeAlertFilters(filters);
+		expect(params.toString()).toBe('sensor_id=sensor-a&severity=1%2C3');
+		expect(parseAlertFilters(params.toString()).sensor_id).toBe('sensor-a');
+	});
+
+	it('round-trips through URLSearchParams', () => {
+		const original = {
+			q: 'scan me',
+			from: '2026-12-16T00:00:00.000Z',
+			to: '',
+			sensor_id: 'sensor:a',
+			signature_id: '1,2',
+			severity: [2, 4],
+			event_type: 'scan_probe',
+			asset: 'web-1,db-1'
+		};
+		const parsed = parseAlertFilters(serializeAlertFilters(original).toString());
+		expect(parsed).toEqual(original);
+	});
+
+	it('builds only non-empty backend query fields', () => {
+		expect(buildAlertListQuery(emptyAlertFilters())).toEqual({});
+		const filters = { ...emptyAlertFilters(), q: 'dns', severity: [2, 1], asset: 'db-1' };
+		expect(buildAlertListQuery(filters)).toEqual({ q: 'dns', severity: '1,2', asset: 'db-1' });
+	});
+
+	it('counts active backend filters but excludes q (ignored by the backend)', () => {
+		const filters = { ...emptyAlertFilters(), q: 'x', sensor_id: 's', severity: [1] };
+		expect(hasActiveFilters(filters)).toBe(true);
+		expect(activeFilterCount(filters)).toBe(2);
+		expect(activeFilterCount({ ...emptyAlertFilters(), q: 'only search' })).toBe(0);
+		expect(hasActiveFilters({ ...emptyAlertFilters(), q: 'only search' })).toBe(true);
+		expect(hasActiveFilters(emptyAlertFilters())).toBe(false);
+		expect(activeFilterCount(emptyAlertFilters())).toBe(0);
+	});
+
+	it('normalizes whitespace and severity order before comparison', () => {
+		const raw = { ...emptyAlertFilters(), sensor_id: '  sensor-a ', severity: [3, 1, 3] };
+		const normalized = normalizeAlertFilters(raw);
+		expect(normalized.sensor_id).toBe('sensor-a');
+		expect(normalized.severity).toEqual([1, 3]);
+		expect(filtersEqual(raw, normalized)).toBe(true);
+		expect(filtersEqual(normalized, parseAlertFilters('severity=1,3&sensor_id=sensor-a'))).toBe(true);
+	});
+
+	it('only applies a changed URL filter set after the initial load', () => {
+		const empty = emptyAlertFilters();
+		const sensor = { ...empty, sensor_id: 'sensor-a' };
+		expect(shouldApplyUrlFilters(empty, empty, false)).toBe(true);
+		expect(shouldApplyUrlFilters(sensor, empty, true)).toBe(true);
+		expect(shouldApplyUrlFilters(sensor, sensor, true)).toBe(false);
+		expect(shouldApplyUrlFilters(parseAlertFilters('sensor_id=sensor-a '), sensor, true)).toBe(
+			false
+		);
+	});
+
+	it('reconciles pending SSE alerts against rows already in the list', () => {
+		const visible = makeAlert({ alert_id: '1' });
+		const pending = [
+			makeAlert({ alert_id: '1' }),
+			makeAlert({ alert_id: '2' }),
+			makeAlert({ alert_id: '1', sensor_id: 'sensor-b' })
+		];
+		expect(reconcilePendingAlerts(pending, [visible])).toEqual([
+			makeAlert({ alert_id: '2' }),
+			makeAlert({ alert_id: '1', sensor_id: 'sensor-b' })
+		]);
+		expect(reconcilePendingAlerts([], [visible])).toEqual([]);
+	});
+
+	it('clones severity without sharing the array', () => {
+		const filters = { ...emptyAlertFilters(), severity: [1] };
+		const copy = cloneAlertFilters(filters);
+		copy.severity.push(2);
+		expect(filters.severity).toEqual([1]);
+	});
+});
+
+describe('alert filter validation', () => {
+	it('accepts valid filters', () => {
+		expect(
+			validateAlertFilters({
+				...emptyAlertFilters(),
+				from: '2026-12-16T00:00:00Z',
+				to: '2026-12-16T01:00:00Z',
+				signature_id: '1, 2',
+				severity: [1, 2],
+				event_type: 'scan_probe,brute_force',
+				asset: 'web-1,db-1'
+			})
+		).toBeNull();
+	});
+
+	it('requires a strict RFC 3339 time with clock time and timezone', () => {
+		expect(parseRfc3339Ms('2026-12-16T03:04:05Z')).not.toBeNull();
+		expect(parseRfc3339Ms('2026-12-16T03:04:05.123456Z')).not.toBeNull();
+		expect(parseRfc3339Ms('2026-12-16T03:04:05+08:00')).not.toBeNull();
+		expect(parseRfc3339Ms('2026-12-16')).toBeNull();
+		expect(parseRfc3339Ms('2026-12-16T03:04:05')).toBeNull();
+		expect(parseRfc3339Ms('2026-12-16 03:04:05Z')).toBeNull();
+		expect(parseRfc3339Ms('2026-13-40T03:04:05Z')).toBeNull();
+		expect(parseRfc3339Ms('2026-02-30T03:04:05Z')).toBeNull();
+		expect(parseRfc3339Ms('2026-12-16T25:04:05Z')).toBeNull();
+		expect(parseRfc3339Ms('2026-12-16T03:04:05+25:00')).toBeNull();
+	});
+
+	it('rejects bad time ranges like the backend', () => {
+		expect(validateAlertFilters({ ...emptyAlertFilters(), from: 'not-a-date' })).toContain(
+			'RFC 3339'
+		);
+		expect(validateAlertFilters({ ...emptyAlertFilters(), from: '2026-12-16' })).toContain(
+			'RFC 3339'
+		);
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), to: '2026-12-16T12:00:00' })
+		).toContain('RFC 3339');
+		expect(validateAlertFilters({ ...emptyAlertFilters(), to: 'nope' })).toContain('RFC 3339');
+		expect(
+			validateAlertFilters({
+				...emptyAlertFilters(),
+				from: '2026-12-16T01:00:00Z',
+				to: '2026-12-16T01:00:00Z'
+			})
+		).toBe('开始时间必须早于结束时间');
+	});
+
+	it('validates raw URL query strings, including tokens parsing would drop', () => {
+		expect(validateAlertQueryString('')).toBeNull();
+		expect(validateAlertQueryString('severity=1,3&from=2026-12-16T00:00:00Z')).toBeNull();
+		expect(validateAlertQueryString('severity=abc')).toBe('严重级别需为 0-255 的整数（逗号分隔）');
+		expect(validateAlertQueryString('severity=')).toBe('严重级别不能为空');
+		expect(validateAlertQueryString('from=2026-12-16')).toContain('RFC 3339');
+		expect(validateAlertQueryString('from=2026-12-16T02:00:00Z&to=2026-12-16T01:00:00Z')).toBe(
+			'开始时间必须早于结束时间'
+		);
+	});
+
+	it('rejects invalid signature id lists', () => {
+		expect(validateAlertFilters({ ...emptyAlertFilters(), signature_id: '1,abc' })).toBe(
+			'签名 ID 需为逗号分隔的整数'
+		);
+		expect(validateAlertFilters({ ...emptyAlertFilters(), signature_id: '4294967296' })).toContain(
+			'32 位'
+		);
+		expect(validateAlertFilters({ ...emptyAlertFilters(), signature_id: ',' })).toBe('签名 ID 不能为空');
+	});
+
+	it('rejects an empty comma-only asset or event_type', () => {
+		expect(validateAlertFilters({ ...emptyAlertFilters(), asset: ' , ' })).toBe('资产筛选不能为空');
+		expect(validateAlertFilters({ ...emptyAlertFilters(), event_type: ',' })).toBe('事件类型不能为空');
+	});
+});
+
+describe('SSE alert filtering', () => {
+	const alert = makeAlert();
+
+	it('matches sensor, severity, signature, event type, asset and time', () => {
+		const filters = {
+			...emptyAlertFilters(),
+			sensor_id: 'sensor-a',
+			severity: [1],
+			signature_id: '9001',
+			event_type: 'malware_c2',
+			asset: 'db-1',
+			from: '2026-12-16T03:00:00Z',
+			to: '2026-12-16T04:00:00Z'
+		};
+		expect(matchesAlertFilters(alert, filters)).toBe(true);
+	});
+
+	it('rejects non-matching criteria', () => {
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), sensor_id: 'other' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), severity: [3] })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), signature_id: '9002' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), event_type: 'scan_probe' })).toBe(
+			false
+		);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), asset: 'other' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), from: '2026-12-16T04:00:00Z' })).toBe(
+			false
+		);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), to: '2026-12-16T03:00:00Z' })).toBe(
+			false
+		);
+	});
+
+	it('ignores q exactly like the backend (full-text search is not implemented)', () => {
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), q: 'nothing' })).toBe(true);
+	});
+
+	it('counts only matching pending alerts', () => {
+		const pending = [
+			alert,
+			makeAlert({ alert_id: '2', severity: 3 }),
+			makeAlert({ alert_id: '3', sensor_id: 'sensor-b', severity: 2 })
+		];
+		expect(countMatchingAlerts(pending, { ...emptyAlertFilters(), severity: [1] })).toBe(1);
+		expect(countMatchingAlerts(pending, emptyAlertFilters())).toBe(3);
+	});
+});
+
+describe('time helpers', () => {
+	it('computes a preset start bound relative to now and leaves the end open', () => {
+		const now = Date.parse('2026-12-16T12:00:00Z');
+		expect(presetFrom(1, now)).toBe('2026-12-16T11:00:00.000Z');
+		expect(presetFrom(24 * 7, now)).toBe('2026-12-09T12:00:00.000Z');
+	});
+
+	it('round-trips datetime-local through RFC 3339 and rejects invalid input', () => {
+		const iso = '2026-12-16T03:04:05.000Z';
+		expect(localInputToRfc3339(rfc3339ToLocalInput(iso))).toBe(iso);
+		expect(rfc3339ToLocalInput('')).toBe('');
+		expect(rfc3339ToLocalInput('bad')).toBe('');
+		expect(localInputToRfc3339('')).toBe('');
+		expect(localInputToRfc3339('bad')).toBe('');
+	});
+});
