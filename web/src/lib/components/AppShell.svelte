@@ -1,0 +1,158 @@
+<script lang="ts">
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+
+	import { describeApiError, type Role } from '$lib/api/client';
+	import { logoutSession, sessionStore } from '$lib/auth/session';
+	import { navItems, type NavHref } from '$lib/nav';
+
+	let { children } = $props();
+
+	let loggingOut = $state(false);
+	let logoutError = $state<string | null>(null);
+	let logoutErrorDetail = $state<string | null>(null);
+
+	const roleLabels: Record<Role, string> = {
+		admin: '管理员',
+		analyst: '分析员',
+		viewer: '只读'
+	};
+
+	function isActive(href: NavHref): boolean {
+		const pathname = page.url.pathname;
+		return pathname === href || pathname.startsWith(`${href}/`);
+	}
+
+	async function handleLogout(): Promise<void> {
+		if (loggingOut) return;
+		loggingOut = true;
+		logoutError = null;
+		logoutErrorDetail = null;
+		try {
+			await logoutSession();
+			// On success the session store becomes anonymous and the root
+			// layout guard navigates to /login.
+		} catch (error) {
+			logoutError = '退出失败，请重试';
+			logoutErrorDetail = describeApiError(error);
+		} finally {
+			loggingOut = false;
+		}
+	}
+</script>
+
+<div class="flex min-h-screen flex-col bg-slate-100 text-slate-900">
+	<header class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+		<div class="flex h-12 items-center gap-3 px-3 sm:px-4">
+			<a href={resolve('/alerts')} class="flex shrink-0 items-center gap-2">
+				<span
+					class="inline-flex h-6 w-6 items-center justify-center rounded bg-sky-600 text-[11px] font-bold text-white"
+					> S</span
+				>
+				<span class="text-sm font-semibold tracking-tight text-slate-900">Sentinel</span>
+				<span class="hidden text-[11px] text-slate-400 sm:inline">安全驾驶舱</span>
+			</a>
+
+			<div class="ml-auto flex min-w-0 items-center gap-2">
+				{#if $sessionStore.user}
+					{#if $sessionStore.user.auth === 'anonymous'}
+						<span
+							class="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200"
+						>
+							开放模式 · 匿名
+						</span>
+					{:else}
+						<span class="hidden max-w-32 truncate text-xs font-medium text-slate-700 sm:inline">
+							{$sessionStore.user.username}
+						</span>
+						<span
+							class="rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200"
+						>
+							{roleLabels[$sessionStore.user.effective_role]}
+						</span>
+						{#if $sessionStore.user.effective_role !== $sessionStore.user.role}
+							<span class="hidden text-[11px] text-slate-400 md:inline">
+								账号角色 {roleLabels[$sessionStore.user.role]}
+							</span>
+						{/if}
+						<button
+							type="button"
+							class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+							onclick={() => void handleLogout()}
+							disabled={loggingOut}
+						>
+							{loggingOut ? '退出中…' : '退出登录'}
+						</button>
+					{/if}
+				{/if}
+			</div>
+		</div>
+	</header>
+
+	{#if logoutError}
+		<div
+			class="border-b border-red-200 bg-red-50 px-3 py-1.5 text-[11px] text-red-700 sm:px-4"
+			role="alert"
+		>
+			<span class="font-medium">{logoutError}</span>
+			{#if logoutErrorDetail}
+				<span class="ml-1 text-red-600">· {logoutErrorDetail}</span>
+			{/if}
+		</div>
+	{/if}
+
+	<div class="flex min-w-0 flex-1">
+		<aside class="hidden w-48 shrink-0 border-r border-slate-200 bg-white lg:block xl:w-52">
+			<div class="flex h-full flex-col">
+				<nav class="flex flex-col gap-0.5 p-2" aria-label="主导航">
+					<p class="px-2 pb-1 pt-1 text-[10px] font-medium uppercase tracking-widest text-slate-400">
+						导航
+					</p>
+					{#each navItems as item (item.href)}
+						<a
+							href={resolve(item.href)}
+							aria-current={isActive(item.href) ? 'page' : undefined}
+							class="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors {isActive(
+								item.href
+							)
+								? 'bg-sky-50 font-medium text-sky-700'
+								: 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'}"
+						>
+							<span class="truncate">{item.label}</span>
+							{#if item.pending}
+								<span class="ml-auto rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-400">
+									建设中
+								</span>
+							{/if}
+						</a>
+					{/each}
+				</nav>
+				<div class="mt-auto border-t border-slate-100 px-3 py-2 text-[11px] text-slate-400">
+					Sentinel P3 · WebUI
+				</div>
+			</div>
+		</aside>
+
+		<div class="flex min-w-0 flex-1 flex-col">
+			<div class="border-b border-slate-200 bg-white lg:hidden">
+				<nav class="flex flex-wrap gap-1 px-2 py-1.5" aria-label="主导航">
+					{#each navItems as item (item.href)}
+						<a
+							href={resolve(item.href)}
+							aria-current={isActive(item.href) ? 'page' : undefined}
+							class="rounded-md px-2 py-1 text-xs transition-colors {isActive(item.href)
+								? 'bg-sky-50 font-medium text-sky-700'
+								: 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'}"
+						>
+							{item.label}
+						</a>
+					{/each}
+				</nav>
+			</div>
+
+			<main class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 sm:p-4 lg:p-5">
+				{@render children()}
+			</main>
+		</div>
+	</div>
+</div>

@@ -1,5 +1,15 @@
 @import 'tailwindcss';
 
 html {
-	color-scheme: dark;
+	color-scheme: light;
+	background-color: #f1f5f9;
+}
+
+html,
+body {
+	min-height: 100%;
+}
+
+body {
+	min-width: 320px;
 }

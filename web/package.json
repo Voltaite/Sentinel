@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "prepare": "svelte-kit sync",
     "lint": "svelte-kit sync && eslint .",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "test": "svelte-kit sync && vitest run",
     "gen:api": "node scripts/gen-api.mjs"
   },
@@ -31,6 +32,7 @@
     "globals": "^17.15.0",
     "openapi-typescript": "^7.13.0",
     "svelte": "^5.61.0",
+    "svelte-check": "^4.8.1",
     "svelte-eslint-parser": "^1.13.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",

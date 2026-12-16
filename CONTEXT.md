@@ -43,7 +43,6 @@
 
 - keyset 查询的 `SELECT` 用不到 `ORDER BY` 前缀优化（当前数据量与排序已够用）。
 - 仓库缺 `LICENSE` 文件（Cargo 元数据已声明 Apache-2.0）。
-- 前端没有 `svelte-check`/类型检查阶段。
 - spool 计数（含 `spool_corrupt_files`）已进 `telemetry::Snapshot`，但
   `/api/v1/sensor` 和 WebUI 尚未接线（下一片做）。
 
@@ -52,6 +51,7 @@
 - `storage.clickhouse.flush_interval_ms` 已实现：常驻 writer 按间隔定时 flush（回放仍按 `flush_max_rows`/结束落盘）。
 - EVE 单行长度上限已实现（`ingest.eve_max_line_bytes`，默认 1 MiB，超长行丢弃并计数）。
 - `schema_migrations` 并发去重已实现：ClickHouse 侧 owner 租约锁 + `SELECT DISTINCT version`。
+- 前端 `svelte-check`/类型检查阶段已接入（P3 S1：`pnpm check` 与 `scripts/ci.sh web`）。
 
 ## P2 规则管理（已完成切片）
 
@@ -240,10 +240,10 @@
   不把登录一并失败掉。
 - **`require_auth=false` 是显式降级**：所有请求按匿名 admin 放行，`serve`
   启动时打一条 warn。它只用于本地开发；生产必须保持 true。
-- **WebUI 现状**：`require_auth=true` 时前端对 `/api/v1/alerts`、`/sensor`
-  的请求会拿到 401，页面会空。登录页和 401 处理留给 P3；本片只保证契约
-  和 OpenAPI 的 securitySchemes（`session_cookie` apiKey/cookie 与
-  `bearer_token` http/bearer）已同步。
+- **WebUI 现状**：P3 S1 已补齐登录页 `/login`、`GET /auth/me` 会话恢复、
+  统一 401 跳转与 CSRF 头注入；`require_auth=true` 未登录时跳登录页，
+  `require_auth=false` 以匿名身份直接进入应用壳。约定与已知缺口见下方
+  「P3 前端认证与底座（S1）」。
 - **初始化没有默认账号**：`serve` 不会自动建 admin。首次使用先
   `sentinel user add <name> --role admin`，口令走交互或
   `--password-stdin`；没有明文口令参数，避免进 shell history。
@@ -372,3 +372,42 @@
   501，`config_versions` 表保持空置。
 - **`/api/v1/sensor` 的 `pcap` 块**：已接线（`install_pcap_metrics`），
   `pcap.enabled=false` 或服务未启动时为 `null`。
+
+## P3 前端认证与底座（S1，已完成切片）
+
+- **登录与会话**：`/login` 用户名/密码表单调 `POST /api/v1/auth/login`；
+  401 显示通用凭证错误，429 展示 `Retry-After`（解析上限 24 小时），失败后
+  清空密码。登录成功由根布局守卫单点导航回 `redirectTo`（仅接受 `/` 开头、
+  非 `//`、非 `/login` 的同源路径，默认 `/alerts`），消除页面与布局双重
+  `goto`；导航失败不当作登录失败。启动/导航调 `GET /api/v1/auth/me`；仅
+  初始加载与错误重试显示 loading，已认证或匿名状态下导航后后台刷新，跳转
+  `/login` 不因重验闪烁。开放模式以 `/auth/me` 返回 200 且
+  `auth="anonymous"` 作为可用身份（`effective_role=admin`），直接进入应用壳。
+- **401 与认证代次（epoch）**：`createApiFetch` 统一上报 401（排除
+  `/api/v1/auth/login`），回调携带请求发出时捕获的 auth epoch；`session.ts`
+  只在 epoch 等于当前值时清理本地会话并触发守卫跳 `/login`，同时推进
+  epoch。`loginSession` 成功与 `logoutSession` 登出成功都推进 epoch，旧请求
+  晚到的 401 不会清掉重新登录后的新会话。`Authorization` 的 Bearer 判定用
+  `/^Bearer\s/i`，其他认证方案不触发豁免。
+- **CSRF 与敏感头**：cookie 认证的非 GET/HEAD/OPTIONS 写请求且同源、非
+  Bearer 时注入 `X-CSRF-Token`；token 来源顺序是可读 `sentinel_csrf` cookie
+  优先，登录响应保存的内存值兜底。`Authorization` 与 `X-CSRF-Token` 只在
+  目标同源时附加（跨源请求不泄漏敏感头）。403 `csrf_failed` 单独提示
+  “凭证已过期，请刷新页面或重新登录”，不按普通无权限处理。
+- **登出**：`POST /api/v1/auth/logout` 仅 204 或 401 视为已登出，随后清空
+  本地会话、CSRF 与 bearer token 并由守卫跳 `/login`；403/5xx/网络失败保留
+  本地已登录态并向调用方抛错，AppShell 提示“退出失败，请重试”。
+- **应用壳与路由**：浅色驾驶舱（中文优先、顶部栏 + 侧栏 + 窄屏换行导航，
+  无横向滚动）；`/` 重定向 `/alerts`；`/alerts` 只调用真实 `listAlerts`，
+  首屏错误与“加载更多”错误分离：加载更多失败保留已加载列表与
+  `nextCursor`，底部显示可重试错误条，重试走 `loadMore()`。`/dashboard`、
+  `/rules`、`/assets`、`/sensor`、`/settings` 为建设中占位页。mock 数据文件
+  `web/src/lib/mock/alerts.ts` 已删除，不再在 API 失败时保留或显示 mock。
+- **检查与单测**：`web` 增加 `svelte-check` 依赖、`pnpm check` 脚本，并在
+  `scripts/ci.sh web` 阶段先 `svelte-kit sync` 再 `svelte-check`。Vitest 保持
+  `environment: node`；单测覆盖 CSRF/敏感头注入、同源限制、401 与 epoch
+  竞态、错误体与 Retry-After 解析、session 的 401/500、登出失败、开放模式
+  匿名身份，以及登录表单校验/重定向/错误文案。
+- **已知缺口**：Vitest 为 node 环境，暂无 DOM 或 Svelte 组件测试；浏览器
+  E2E 与 1920/1440/1080/720 响应式视觉验收留到 S8；`dashboard` 等占位页
+  未接真实数据与操作；`/alerts` 尚未接筛选、详情与告警状态/triage 写操作。

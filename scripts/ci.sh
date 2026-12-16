@@ -71,6 +71,8 @@ stage_web() {
     if [[ -f web/package.json ]]; then
         run 'pnpm install --frozen-lockfile' pnpm -C web install --frozen-lockfile
         run 'web lint' pnpm -C web lint
+        run 'web svelte-kit sync' pnpm -C web exec svelte-kit sync
+        run 'web svelte-check' pnpm -C web exec svelte-check --tsconfig ./tsconfig.json
         run 'web test' pnpm -C web test
     else
         skip 'web lint + test' 'web/package.json not present yet'
