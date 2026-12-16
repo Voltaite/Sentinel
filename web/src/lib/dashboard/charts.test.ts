@@ -186,6 +186,7 @@ describe('buildSankeyOption', () => {
 		expect(nodeHtml).toContain('10.0.0.1');
 		expect(nodeHtml).toContain('告警数');
 		expect(nodeHtml).toContain('5');
+		expect(nodeHtml).toContain('点击写入对应筛选');
 		expect(nodeHtml).not.toContain('告警数：<b>12</b>');
 
 		const existingNodeHtml = formatter({

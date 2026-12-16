@@ -28,8 +28,8 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 export type Health = components['schemas']['HealthResponse'];
 export type Sensor = components['schemas']['SensorResponse'];
 /**
- * One alert row. `alert_id` is a decimal string, not a number: it is a full
- * 64-bit hash and JavaScript numbers cannot hold it exactly.
+ * One alert row. `alert_id` and `flow_id` are decimal strings, not numbers:
+ * both are full 64-bit values and JavaScript numbers cannot hold them exactly.
  */
 export type AlertItem = components['schemas']['AlertItem'];
 export type AlertList = components['schemas']['AlertListResponse'];
@@ -351,6 +351,14 @@ export interface AlertFilterQuery {
 	event_type?: string;
 	/** One asset name or a comma-separated list (src_asset or dst_asset). */
 	asset?: string;
+	/** Exact source IP address (IPv4 or IPv6). */
+	src_ip?: string;
+	/** Exact destination IP address (IPv4 or IPv6). */
+	dst_ip?: string;
+	/** Exact destination port, 0-65535 (0 is the unset/missing port). */
+	dst_port?: string;
+	/** Target asset group, non-empty, at most 256 UTF-8 bytes. */
+	asset_group?: string;
 	/** Accepted and ignored by the backend; full-text search is not implemented. */
 	q?: string;
 }
@@ -391,21 +399,11 @@ export interface SuppressionInput {
 }
 
 export interface ListPcapOptions {
-	flow_id?: string | number;
+	flow_id?: string;
 	alert_id?: string;
 	sensor_id?: string;
 	limit?: number;
 	cursor?: string;
-}
-
-/**
- * The OpenAPI generator types `alert_id` and `flow_id` path/query parameters
- * as JS numbers, but `alert_id` is a full u64 decimal string. openapi-fetch
- * only runs `encodeURIComponent(value)` on path and query primitives, so
- * passing the original decimal string through preserves every digit.
- */
-function uint64Param(value: string): number {
-	return value as unknown as number;
 }
 
 function compactQuery<T extends object>(input: T): T {
@@ -476,7 +474,7 @@ export async function getAlert(
 ): Promise<AlertItem> {
 	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}', {
 		params: {
-			path: { alert_id: uint64Param(alertId) },
+			path: { alert_id: alertId },
 			query: compactQuery(query)
 		}
 	});
@@ -494,7 +492,7 @@ export async function getRelatedAlerts(
 ): Promise<AlertRelated> {
 	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/related', {
 		params: {
-			path: { alert_id: uint64Param(alertId) },
+			path: { alert_id: alertId },
 			query: compactQuery(query)
 		}
 	});
@@ -512,7 +510,7 @@ export async function getAlertTimeline(
 ): Promise<AlertTimeline> {
 	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/timeline', {
 		params: {
-			path: { alert_id: uint64Param(alertId) },
+			path: { alert_id: alertId },
 			query: compactQuery(query)
 		}
 	});
@@ -528,7 +526,7 @@ export async function getAlertState(
 	client: Client<paths> = api
 ): Promise<AlertState> {
 	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/state', {
-		params: { path: { alert_id: uint64Param(alertId) } }
+		params: { path: { alert_id: alertId } }
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
@@ -543,7 +541,7 @@ export async function setAlertState(
 	client: Client<paths> = api
 ): Promise<AlertState> {
 	const { data, error, response } = await client.PATCH('/api/v1/alerts/{alert_id}/state', {
-		params: { path: { alert_id: uint64Param(alertId) } },
+		params: { path: { alert_id: alertId } },
 		body
 	});
 	if (error || !data) {
@@ -601,11 +599,12 @@ export async function listPcap(
 	client: Client<paths> = api
 ): Promise<PcapList> {
 	const query: Record<string, unknown> = {};
-	if (options.flow_id !== undefined) {
-		query.flow_id =
-			typeof options.flow_id === 'string' ? uint64Param(options.flow_id) : options.flow_id;
+	if (options.flow_id !== undefined && options.flow_id !== '') {
+		query.flow_id = options.flow_id;
 	}
-	if (options.alert_id !== undefined) query.alert_id = uint64Param(options.alert_id);
+	if (options.alert_id !== undefined && options.alert_id !== '') {
+		query.alert_id = options.alert_id;
+	}
 	if (options.sensor_id !== undefined && options.sensor_id !== '') {
 		query.sensor_id = options.sensor_id;
 	}
@@ -613,7 +612,7 @@ export async function listPcap(
 	if (options.cursor !== undefined) query.cursor = options.cursor;
 
 	const { data, error, response } = await client.GET('/api/v1/pcap', {
-		params: { query: query as { flow_id?: number; alert_id?: number; sensor_id?: string } }
+		params: { query: query as { flow_id?: string; alert_id?: string; sensor_id?: string } }
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
@@ -642,14 +641,14 @@ function filenameFromDisposition(value: string | null): string | null {
 
 /** `GET /api/v1/pcap/{flow_id}`: download the zstd-compressed capture as a Blob. */
 export async function downloadPcap(
-	flowId: string | number,
+	flowId: string,
 	options: { sensor_id?: string } = {},
 	client: Client<paths> = api
 ): Promise<PcapDownload> {
 	const query = options.sensor_id ? { sensor_id: options.sensor_id } : {};
 	const { data, error, response } = await client.GET('/api/v1/pcap/{flow_id}', {
 		params: {
-			path: { flow_id: uint64Param(String(flowId)) },
+			path: { flow_id: flowId.trim() },
 			query
 		},
 		parseAs: 'blob'

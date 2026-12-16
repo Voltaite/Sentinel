@@ -76,7 +76,11 @@ describe('alert list filters', () => {
 				signature_id: '2001,2002',
 				severity: '1,3',
 				event_type: 'scan_probe,brute_force',
-				asset: 'web-1'
+				asset: 'web-1',
+				src_ip: '10.0.0.5',
+				dst_ip: '2001:db8::1',
+				dst_port: '443',
+				asset_group: 'core'
 			},
 			makeClient(fetchMock)
 		);
@@ -91,6 +95,10 @@ describe('alert list filters', () => {
 		expect(url.searchParams.get('severity')).toBe('1,3');
 		expect(url.searchParams.get('event_type')).toBe('scan_probe,brute_force');
 		expect(url.searchParams.get('asset')).toBe('web-1');
+		expect(url.searchParams.get('src_ip')).toBe('10.0.0.5');
+		expect(url.searchParams.get('dst_ip')).toBe('2001:db8::1');
+		expect(url.searchParams.get('dst_port')).toBe('443');
+		expect(url.searchParams.get('asset_group')).toBe('core');
 	});
 });
 
@@ -120,7 +128,7 @@ describe('alert detail and triage endpoints', () => {
 			return jsonResponse({
 				alert_id: bigAlertId,
 				sensor_id: 'sensor-a',
-				flow_id: 101,
+				flow_id: '101',
 				window_seconds: 600,
 				items: [],
 				truncated: false
@@ -259,6 +267,15 @@ describe('pcap endpoints', () => {
 		expect(url.searchParams.get('limit')).toBe('50');
 	});
 
+	it('lists captures by a 19-digit flow id without losing precision', async () => {
+		const bigFlowId = '1234567890123456789';
+		const fetchMock = vi.fn(async () => jsonResponse({ items: [], next_cursor: null }));
+		await listPcap({ flow_id: bigFlowId, limit: 10 }, makeClient(fetchMock));
+		const url = new URL(requestFrom(fetchMock).url);
+		expect(url.pathname).toBe('/api/v1/pcap');
+		expect(url.searchParams.get('flow_id')).toBe(bigFlowId);
+	});
+
 	it('downloads a pcap blob with filename and query sensor_id', async () => {
 		const fetchMock = vi.fn(async () =>
 			new Response(new Blob([new Uint8Array([1, 2, 3])]), {
@@ -279,6 +296,22 @@ describe('pcap endpoints', () => {
 		const url = new URL(requestFrom(fetchMock).url);
 		expect(url.pathname).toBe('/api/v1/pcap/101');
 		expect(url.searchParams.get('sensor_id')).toBe('sensor-a');
+	});
+
+	it('downloads by a 19-digit flow id without converting it to a number', async () => {
+		const bigFlowId = '1234567890123456789';
+		const fetchMock = vi.fn(async () =>
+			new Response(new Blob([new Uint8Array([1])]), {
+				status: 200,
+				headers: {
+					'content-type': 'application/zstd',
+					'content-disposition': `attachment; filename="${bigFlowId}.pcap.zst"`
+				}
+			})
+		);
+		const result = await downloadPcap(bigFlowId, {}, makeClient(fetchMock));
+		expect(result.filename).toBe(`${bigFlowId}.pcap.zst`);
+		expect(new URL(requestFrom(fetchMock).url).pathname).toBe(`/api/v1/pcap/${bigFlowId}`);
 	});
 
 	it('turns a 404 pcap download into ApiError', async () => {

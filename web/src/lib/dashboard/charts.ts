@@ -136,7 +136,19 @@ function sankeyTooltip(params: unknown): string {
 		typeof raw === 'number' && Number.isFinite(raw)
 			? `<br/>告警数：<b>${formatNumber(raw)}</b>`
 			: '';
-	return `<div style="font-size:12px"><span style="color:#64748b">${kind}</span><br/><b>${label}</b>${suffix}</div>`;
+	const nodeKind = String(data.kind ?? '');
+	const nodeId = String(data.nodeId ?? '');
+	const clickable =
+		nodeKind === 'event_type' ||
+		(nodeKind === 'source' && nodeId.startsWith('src:')) ||
+		(nodeKind === 'target' && nodeId.startsWith('target:')) ||
+		(nodeKind === 'asset_group' &&
+			nodeId.startsWith('group:') &&
+			nodeId !== 'group:__ungrouped__');
+	const hint = clickable
+		? '<div style="color:#64748b">点击写入对应筛选</div>'
+		: '';
+	return `<div style="font-size:12px"><span style="color:#64748b">${kind}</span><br/><b>${label}</b>${suffix}${hint}</div>`;
 }
 
 export function buildSankeyOption(data: SankeyData): ChartOption {

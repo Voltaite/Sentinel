@@ -14,7 +14,7 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 		alert_id: '1234567890123456789',
 		ts: '2026-12-16T03:04:05.123456Z',
 		sensor_id: 'sensor-a',
-		flow_id: 101,
+		flow_id: '101',
 		community_id: '1:abc',
 		src_ip: '10.0.0.5',
 		src_port: 12345,

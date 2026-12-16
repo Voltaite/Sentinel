@@ -106,6 +106,45 @@
             }
           },
           {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535 (0 is the unset/missing port value)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "asset_group",
+            "in": "query",
+            "description": "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "q",
             "in": "query",
             "description": "Not implemented: accepted and ignored for client compatibility; full-text search is not available",
@@ -198,12 +237,10 @@
           {
             "name": "alert_id",
             "in": "path",
-            "description": "Suricata alert id (decimal)",
+            "description": "Suricata alert id as a decimal string (full u64)",
             "required": true,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           },
           {
@@ -327,12 +364,10 @@
           {
             "name": "alert_id",
             "in": "path",
-            "description": "Suricata alert id (decimal)",
+            "description": "Suricata alert id as a decimal string (full u64)",
             "required": true,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           },
           {
@@ -467,12 +502,10 @@
           {
             "name": "alert_id",
             "in": "path",
-            "description": "Suricata alert id (decimal)",
+            "description": "Suricata alert id as a decimal string (full u64)",
             "required": true,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           }
         ],
@@ -527,12 +560,10 @@
           {
             "name": "alert_id",
             "in": "path",
-            "description": "Suricata alert id (decimal)",
+            "description": "Suricata alert id as a decimal string (full u64)",
             "required": true,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           }
         ],
@@ -618,12 +649,10 @@
           {
             "name": "alert_id",
             "in": "path",
-            "description": "Suricata alert id (decimal)",
+            "description": "Suricata alert id as a decimal string (full u64)",
             "required": true,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           }
         ],
@@ -710,12 +739,10 @@
           {
             "name": "alert_id",
             "in": "path",
-            "description": "Suricata alert id (decimal)",
+            "description": "Suricata alert id as a decimal string (full u64)",
             "required": true,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           },
           {
@@ -1944,7 +1971,7 @@
           "dashboard"
         ],
         "summary": "Dashboard aggregates for every cockpit module.",
-        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, and the\nignored compatibility parameter `q`) and reuses its parser and validator.",
+        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,\n`dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility\nparameter `q`) and reuses its parser and validator.",
         "operationId": "get_dashboard",
         "parameters": [
           {
@@ -2005,6 +2032,45 @@
             "name": "asset",
             "in": "query",
             "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535 (0 is the unset/missing port value)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "asset_group",
+            "in": "query",
+            "description": "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)",
             "required": false,
             "schema": {
               "type": "string"
@@ -2160,12 +2226,10 @@
           {
             "name": "flow_id",
             "in": "query",
-            "description": "Only this flow",
+            "description": "Only this flow (decimal u64 string)",
             "required": false,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           }
         ],
@@ -2300,12 +2364,10 @@
           {
             "name": "flow_id",
             "in": "query",
-            "description": "Only this flow",
+            "description": "Only this flow (decimal u64 string)",
             "required": false,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           }
         ],
@@ -2443,23 +2505,19 @@
           {
             "name": "flow_id",
             "in": "query",
-            "description": "Only rows for this flow",
+            "description": "Only rows for this flow (decimal u64 string)",
             "required": false,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           },
           {
             "name": "alert_id",
             "in": "query",
-            "description": "Resolve the alert's flow first, then list its captures. The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list",
+            "description": "Resolve the alert's flow first, then list its captures (decimal u64 string). The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list",
             "required": false,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           },
           {
@@ -2587,12 +2645,10 @@
           {
             "name": "flow_id",
             "in": "path",
-            "description": "Suricata flow id",
+            "description": "Suricata flow id as a decimal string (full u64)",
             "required": true,
             "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
+              "type": "string"
             }
           },
           {
@@ -4193,10 +4249,9 @@
             "description": "Sentinel event type (`scan_probe`, ...)."
           },
           "flow_id": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Suricata flow id.",
-            "minimum": 0
+            "type": "string",
+            "description": "Suricata flow id, rendered as a decimal string because a flow id is a\nfull `u64` and JavaScript numbers lose precision above 2^53.",
+            "example": "1234567890123456789"
           },
           "mitre_tactic_id": {
             "type": "string",
@@ -4450,10 +4505,9 @@
             "description": "Alert the timeline was built from, as a decimal string."
           },
           "flow_id": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Flow id whose events were merged.",
-            "minimum": 0
+            "type": "string",
+            "description": "Flow id whose events were merged, as a decimal string.",
+            "example": "1234567890123456789"
           },
           "items": {
             "type": "array",
@@ -4995,10 +5049,9 @@
             "minimum": 0
           },
           "flow_id": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Suricata flow id.",
-            "minimum": 0
+            "type": "string",
+            "description": "Suricata flow id, as a decimal string.",
+            "example": "1234567890123456789"
           },
           "hostname": {
             "type": [
@@ -5271,10 +5324,9 @@
             "description": "Last packet of the flow."
           },
           "flow_id": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Suricata flow id.",
-            "minimum": 0
+            "type": "string",
+            "description": "Suricata flow id, as a decimal string.",
+            "example": "1234567890123456789"
           },
           "flow_start": {
             "type": "string",
@@ -5595,10 +5647,9 @@
             "description": "Timestamp of the first packet in the file."
           },
           "flow_id": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Suricata flow id.",
-            "minimum": 0
+            "type": "string",
+            "description": "Suricata flow id, as a decimal string.",
+            "example": "1234567890123456789"
           },
           "last_pkt_ts": {
             "type": "string",
@@ -7898,10 +7949,9 @@
             "description": "Alert id, only for `kind = alert`."
           },
           "flow_id": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Suricata flow id the event belongs to.",
-            "minimum": 0
+            "type": "string",
+            "description": "Suricata flow id the event belongs to, as a decimal string.",
+            "example": "1234567890123456789"
           },
           "kind": {
             "type": "string",

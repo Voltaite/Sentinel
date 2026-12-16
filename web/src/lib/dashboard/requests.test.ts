@@ -76,6 +76,10 @@ describe('listDashboard', () => {
 				severity: '1,3',
 				event_type: 'scan_probe',
 				asset: 'db-1',
+				src_ip: '10.0.0.5',
+				dst_ip: '2001:db8::10',
+				dst_port: '443',
+				asset_group: 'dmz',
 				signature_id: '2001',
 				q: 'ssh'
 			},
@@ -92,6 +96,10 @@ describe('listDashboard', () => {
 		expect(url.searchParams.get('severity')).toBe('1,3');
 		expect(url.searchParams.get('event_type')).toBe('scan_probe');
 		expect(url.searchParams.get('asset')).toBe('db-1');
+		expect(url.searchParams.get('src_ip')).toBe('10.0.0.5');
+		expect(url.searchParams.get('dst_ip')).toBe('2001:db8::10');
+		expect(url.searchParams.get('dst_port')).toBe('443');
+		expect(url.searchParams.get('asset_group')).toBe('dmz');
 		expect(url.searchParams.get('signature_id')).toBe('2001');
 		expect(url.searchParams.get('q')).toBe('ssh');
 		expect(request.headers.get('x-csrf-token')).toBeNull();

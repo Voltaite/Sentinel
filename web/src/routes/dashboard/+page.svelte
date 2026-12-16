@@ -4,7 +4,13 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 
-	import { describeApiError, listDashboard, type Dashboard as DashboardData } from '$lib/api/client';
+	import {
+		describeApiError,
+		listDashboard,
+		type Dashboard as DashboardData,
+		type SourceRankItem,
+		type TargetRankItem
+	} from '$lib/api/client';
 	import { isLatestRequest, nextRequestTicket, shouldClearLoading } from '$lib/alerts/listRequest';
 	import DashboardEventDistribution from '$lib/components/dashboard/DashboardEventDistribution.svelte';
 	import DashboardEventTypeTable from '$lib/components/dashboard/DashboardEventTypeTable.svelte';
@@ -18,12 +24,19 @@
 		bucketLabel,
 		formatDashboardTime
 	} from '$lib/dashboard/format';
-	import { dashboardAlertsSearch, withEventTypeFilter } from '$lib/dashboard/links';
+	import {
+		dashboardAlertsSearch,
+		withEventTypeFilter,
+		withSankeyNodeFilter,
+		withSourceFilter,
+		withTargetFilter
+	} from '$lib/dashboard/links';
 	import {
 		buildDashboardQuery,
 		cloneAlertFilters,
 		decideDashboardUrlSync,
 		emptyAlertFilters,
+		filtersEqual,
 		normalizeAlertFilters,
 		serializeDashboardFilters,
 		validateAlertFilters,
@@ -123,19 +136,40 @@
 		applyNow();
 	}
 
-	function applyEventType(eventType: string): void {
+	function applyClickFilters(next: AlertFilters): void {
 		clearDebounce();
-		const next = withEventTypeFilter(filters, eventType);
-		const invalid = validateAlertFilters(next);
+		const normalized = normalizeAlertFilters(cloneAlertFilters(next));
+		const invalid = validateAlertFilters(normalized);
 		if (invalid) {
 			filterError = invalid;
 			return;
 		}
 		filterError = null;
-		filters = next;
-		draft = cloneAlertFilters(next);
-		writeFiltersToUrl(next);
-		void loadDashboard(next);
+		if (filtersEqual(normalized, filters)) {
+			draft = cloneAlertFilters(normalized);
+			return;
+		}
+		filters = normalized;
+		draft = cloneAlertFilters(normalized);
+		writeFiltersToUrl(normalized);
+		void loadDashboard(normalized);
+	}
+
+	function applyEventType(eventType: string): void {
+		applyClickFilters(withEventTypeFilter(filters, eventType));
+	}
+
+	function applySourceClick(item: SourceRankItem): void {
+		applyClickFilters(withSourceFilter(filters, item.src_ip));
+	}
+
+	function applyTargetClick(item: TargetRankItem): void {
+		applyClickFilters(withTargetFilter(filters, item.dst_ip, item.dst_port));
+	}
+
+	function applySankeyNode(node: { kind: string; id: string }): void {
+		const next = withSankeyNodeFilter(filters, node);
+		if (next) applyClickFilters(next);
 	}
 
 	async function loadDashboard(active: AlertFilters): Promise<void> {
@@ -173,10 +207,6 @@
 		void goto(target);
 	}
 
-	function openAlertsWindow(): void {
-		navigateTo(windowAlertsHref);
-	}
-
 	function openRecentAlert(alertId: string): void {
 		navigateTo(recentEventHref(alertId));
 	}
@@ -205,6 +235,13 @@
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
+			<button
+				type="button"
+				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-sky-700 transition-colors hover:bg-slate-50"
+				onclick={() => navigateTo(windowAlertsHref)}
+			>
+				在告警页查看当前筛选
+			</button>
 			<span
 				class="rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-500 ring-1 ring-slate-200"
 				title="GET /api/v1/dashboard"
@@ -305,7 +342,11 @@
 
 		<DashboardWorkbench workbench={dashboard.workbench} />
 
-		<DashboardSankey data={dashboard.sankey} onEventTypeClick={applyEventType} />
+		<DashboardSankey
+			data={dashboard.sankey}
+			onEventTypeClick={applyEventType}
+			onNodeClick={applySankeyNode}
+		/>
 
 		<div class="grid grid-cols-1 gap-3 lg:grid-cols-12">
 			<div class="min-w-0 lg:col-span-7">
@@ -334,7 +375,8 @@
 		<DashboardRankings
 			sources={dashboard.top_sources}
 			targets={dashboard.top_targets}
-			onOpenWindow={openAlertsWindow}
+			onSourceClick={applySourceClick}
+			onTargetClick={applyTargetClick}
 		/>
 
 		<DashboardRecentEvents

@@ -2295,7 +2295,7 @@ async fn pcap_api_keeps_runtime_flows_dir_until_restart() {
     let body = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["items"][0]["path"], "2026/01/01/7.pcap.zst");
-    assert_eq!(body["items"][0]["flow_id"], 7);
+    assert_eq!(body["items"][0]["flow_id"], "7");
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/pcap/7", None).await;
     assert_eq!(response.status(), StatusCode::OK);

@@ -10,10 +10,11 @@
 	interface Props {
 		sources: SourceRankItem[];
 		targets: TargetRankItem[];
-		onOpenWindow: () => void;
+		onSourceClick: (item: SourceRankItem) => void;
+		onTargetClick: (item: TargetRankItem) => void;
 	}
 
-	let { sources, targets, onOpenWindow }: Props = $props();
+	let { sources, targets, onSourceClick, onTargetClick }: Props = $props();
 </script>
 
 <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -22,7 +23,7 @@
 			<div class="min-w-0">
 				<h2 class="text-sm font-semibold text-slate-900">Top 10 威胁来源</h2>
 				<p class="mt-0.5 text-[11px] text-slate-500">
-					按告警数排序 · 点击跳转告警列表当前窗口
+					按告警数排序 · 点击行写入 src_ip 筛选并联动所有模块
 				</p>
 			</div>
 		</header>
@@ -44,8 +45,8 @@
 							<button
 								type="button"
 								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-2 text-left text-xs transition-colors hover:bg-slate-50 sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2"
-								title="查看当前窗口告警（后端暂不支持按源 IP 筛选）"
-								onclick={onOpenWindow}
+								title="按来源 IP {item.src_ip} 筛选（写入 src_ip，所有模块同步刷新）"
+								onclick={() => onSourceClick(item)}
 							>
 								<span class="min-w-0">
 									<span class="block text-[10px] text-slate-400 sm:hidden">源 IP</span>
@@ -86,7 +87,7 @@
 			<div class="min-w-0">
 				<h2 class="text-sm font-semibold text-slate-900">Top 10 受害目标</h2>
 				<p class="mt-0.5 text-[11px] text-slate-500">
-					目标 IP:端口与资产组 · 点击跳转告警列表当前窗口
+					目标 IP:端口与资产组 · 点击行写入 dst_ip + dst_port 筛选并联动所有模块
 				</p>
 			</div>
 		</header>
@@ -107,8 +108,8 @@
 							<button
 								type="button"
 								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-2 text-left text-xs transition-colors hover:bg-slate-50 sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2"
-								title="查看当前窗口告警（后端暂不支持按目标 IP 或资产组筛选）"
-								onclick={onOpenWindow}
+								title="按目标 {formatHostPort(item.dst_ip, item.dst_port)} 筛选（写入 dst_ip 与 dst_port，所有模块同步刷新）"
+								onclick={() => onTargetClick(item)}
 							>
 								<span class="min-w-0">
 									<span class="block text-[10px] text-slate-400 sm:hidden">目标 IP:端口</span>

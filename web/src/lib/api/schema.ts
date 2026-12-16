@@ -297,8 +297,9 @@ export interface paths {
         /**
          * Dashboard aggregates for every cockpit module.
          * @description Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
-         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, and the
-         *     ignored compatibility parameter `q`) and reuses its parser and validator.
+         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,
+         *     `dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility
+         *     parameter `q`) and reuses its parser and validator.
          */
         get: operations["get_dashboard"];
         put?: never;
@@ -774,10 +775,11 @@ export interface components {
             /** @description Sentinel event type (`scan_probe`, ...). */
             event_type: string;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, rendered as a decimal string because a flow id is a
+             *     full `u64` and JavaScript numbers lose precision above 2^53.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description First MITRE tactic id. */
             mitre_tactic_id: string;
             /** @description First MITRE tactic name. */
@@ -895,10 +897,10 @@ export interface components {
             /** @description Alert the timeline was built from, as a decimal string. */
             alert_id: string;
             /**
-             * Format: int64
-             * @description Flow id whose events were merged.
+             * @description Flow id whose events were merged, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description Events, oldest first. */
             items: components["schemas"]["TimelineEntry"][];
             /** @description Sensor of the alert. */
@@ -1137,10 +1139,10 @@ export interface components {
              */
             dest_port: number;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description HTTP `Host`. */
             hostname?: string | null;
             /** @description Certificate issuer. */
@@ -1262,10 +1264,10 @@ export interface components {
             /** @description Last packet of the flow. */
             flow_end: string;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description First packet of the flow. */
             flow_start: string;
             /** @description Suricata flow state (`new`, `established`, `closed`, ...). */
@@ -1448,10 +1450,10 @@ export interface components {
             /** @description Timestamp of the first packet in the file. */
             first_pkt_ts: string;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description Timestamp of the last packet in the file. */
             last_pkt_ts: string;
             /**
@@ -2602,10 +2604,10 @@ export interface components {
             /** @description Alert id, only for `kind = alert`. */
             alert_id?: string | null;
             /**
-             * Format: int64
-             * @description Suricata flow id the event belongs to.
+             * @description Suricata flow id the event belongs to, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description `alert`, `flow`, `dns`, `tls` or `http`. */
             kind: string;
             /** @description Capture reference when the row carries one. */
@@ -2744,6 +2746,14 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
+                dst_port?: number;
+                /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
+                asset_group?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility; full-text search is not available */
                 q?: string;
             };
@@ -2821,8 +2831,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -2907,8 +2917,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -2984,8 +2994,8 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -3025,8 +3035,8 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -3088,8 +3098,8 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -3160,8 +3170,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -4065,6 +4075,14 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
+                dst_port?: number;
+                /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
+                asset_group?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility */
                 q?: string;
             };
@@ -4143,8 +4161,8 @@ export interface operations {
                 to?: string;
                 /** @description Narrow to one sensor */
                 sensor_id?: string;
-                /** @description Only this flow */
-                flow_id?: number;
+                /** @description Only this flow (decimal u64 string) */
+                flow_id?: string;
             };
             header?: never;
             path: {
@@ -4224,8 +4242,8 @@ export interface operations {
                 to?: string;
                 /** @description Narrow to one sensor */
                 sensor_id?: string;
-                /** @description Only this flow */
-                flow_id?: number;
+                /** @description Only this flow (decimal u64 string) */
+                flow_id?: string;
             };
             header?: never;
             path?: never;
@@ -4341,10 +4359,10 @@ export interface operations {
     list_pcap: {
         parameters: {
             query?: {
-                /** @description Only rows for this flow */
-                flow_id?: number;
-                /** @description Resolve the alert's flow first, then list its captures. The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list */
-                alert_id?: number;
+                /** @description Only rows for this flow (decimal u64 string) */
+                flow_id?: string;
+                /** @description Resolve the alert's flow first, then list its captures (decimal u64 string). The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list */
+                alert_id?: string;
                 /** @description Narrow to one sensor; also disables the default 7-day window for `alert_id` */
                 sensor_id?: string;
                 /** @description Page size, 1-500 (default 50) */
@@ -4431,8 +4449,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata flow id */
-                flow_id: number;
+                /** @description Suricata flow id as a decimal string (full u64) */
+                flow_id: string;
             };
             cookie?: never;
         };

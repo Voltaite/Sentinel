@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use utoipa::ToSchema;
 
-use crate::enrich::asset::AssetService;
+use crate::enrich::asset::{Asset, AssetService};
 use crate::server::AppState;
 
 use super::alerts::{ALERT_COLUMNS, AlertFilters, AlertRow};
@@ -342,8 +342,9 @@ struct StateTypeRow {
 /// Dashboard aggregates for every cockpit module.
 ///
 /// Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
-/// `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, and the
-/// ignored compatibility parameter `q`) and reuses its parser and validator.
+/// `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,
+/// `dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility
+/// parameter `q`) and reuses its parser and validator.
 #[utoipa::path(
     get,
     path = "/api/v1/dashboard",
@@ -356,6 +357,10 @@ struct StateTypeRow {
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
         ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
         ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
+        ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility")
     ),
     responses(
@@ -396,6 +401,12 @@ async fn run_dashboard(
     let mut effective_filters = filters;
     effective_filters.from = Some(window.from);
     effective_filters.to = Some(window.to);
+    // Asset groups are loaded first so `asset_group` resolves through the same
+    // current asset table that labels the target and Sankey modules.
+    let assets = AssetGroups::load(state).await?;
+    if effective_filters.asset_group.is_some() {
+        effective_filters.resolve_asset_group(&assets.assets);
+    }
     let mut conditions: Vec<String> = Vec::new();
     let mut binds: Vec<Bind> = Vec::new();
     effective_filters.push(&mut conditions, &mut binds);
@@ -413,8 +424,7 @@ async fn run_dashboard(
     })
     .await?;
 
-    // 2. Asset groups (SQLite) and the capped triage state map (SQLite).
-    let assets = AssetGroups::load(state).await?;
+    // 2. Capped triage state map (SQLite).
     let (status_by_alert, triage_truncated) =
         load_non_open_states(state.auth.pool(), MAX_STATE_IDS).await?;
 
@@ -797,10 +807,12 @@ fn trend_bucket_count(from: DateTime<Utc>, to: DateTime<Utc>, bucket_seconds: u3
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
-/// Current asset table lookup for destination groups.
+/// Current asset table lookup for destination groups and `asset_group`
+/// filter resolution.
 struct AssetGroups {
     service: Arc<AssetService>,
     by_name: HashMap<String, String>,
+    assets: Vec<Asset>,
 }
 
 impl AssetGroups {
@@ -813,10 +825,14 @@ impl AssetGroups {
             .await
             .map_err(|err| ApiError::internal("failed to load assets", &err))?;
         let by_name = assets
-            .into_iter()
-            .map(|asset| (asset.name, asset.group.unwrap_or_default()))
+            .iter()
+            .map(|asset| (asset.name.clone(), asset.group.clone().unwrap_or_default()))
             .collect();
-        Ok(Self { service, by_name })
+        Ok(Self {
+            service,
+            by_name,
+            assets,
+        })
     }
 
     /// Longest-prefix lookup on the destination address, then the enriched

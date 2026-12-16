@@ -28,7 +28,7 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 		alert_id: '1234567890123456789',
 		ts: '2026-12-16T03:04:05.123456Z',
 		sensor_id: 'sensor-a',
-		flow_id: 101,
+		flow_id: '101',
 		community_id: '1:abc',
 		src_ip: '10.0.0.5',
 		src_port: 12345,
@@ -67,7 +67,8 @@ describe('alert filter URL serialization', () => {
 	it('parses every backend filter from the query string', () => {
 		const filters = parseAlertFilters(
 			'q=ssh&from=2026-12-16T00:00:00Z&to=2026-12-16T12:00:00Z&sensor_id=sensor-a' +
-				'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1'
+				'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1' +
+				'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3A0DB8%3A%3A1&dst_port=0443&asset_group=core'
 		);
 		expect(filters).toEqual({
 			q: 'ssh',
@@ -77,7 +78,11 @@ describe('alert filter URL serialization', () => {
 			signature_id: '2001,2002',
 			severity: [1, 3],
 			event_type: 'scan_probe,brute_force',
-			asset: 'web-1'
+			asset: 'web-1',
+			src_ip: '10.0.0.5',
+			dst_ip: '2001:db8::1',
+			dst_port: '443',
+			asset_group: 'core'
 		});
 	});
 
@@ -99,7 +104,11 @@ describe('alert filter URL serialization', () => {
 			signature_id: '1,2',
 			severity: [2, 4],
 			event_type: 'scan_probe',
-			asset: 'web-1,db-1'
+			asset: 'web-1,db-1',
+			src_ip: '10.0.0.5',
+			dst_ip: '2001:db8::1',
+			dst_port: '443',
+			asset_group: 'core'
 		};
 		const parsed = parseAlertFilters(serializeAlertFilters(original).toString());
 		expect(parsed).toEqual(original);
@@ -107,8 +116,33 @@ describe('alert filter URL serialization', () => {
 
 	it('builds only non-empty backend query fields', () => {
 		expect(buildAlertListQuery(emptyAlertFilters())).toEqual({});
-		const filters = { ...emptyAlertFilters(), q: 'dns', severity: [2, 1], asset: 'db-1' };
-		expect(buildAlertListQuery(filters)).toEqual({ q: 'dns', severity: '1,2', asset: 'db-1' });
+		const filters = {
+			...emptyAlertFilters(),
+			q: 'dns',
+			severity: [2, 1],
+			asset: 'db-1',
+			src_ip: ' ::ffff:10.0.0.5 ',
+			dst_ip: '2001:0DB8::1',
+			dst_port: '0443',
+			asset_group: ' core '
+		};
+		expect(buildAlertListQuery(filters)).toEqual({
+			q: 'dns',
+			severity: '1,2',
+			asset: 'db-1',
+			src_ip: '10.0.0.5',
+			dst_ip: '2001:db8::1',
+			dst_port: '443',
+			asset_group: 'core'
+		});
+		// Port 0 is a valid dest_port value (unset/missing in ingest), not empty.
+		expect(buildAlertListQuery({ ...emptyAlertFilters(), dst_port: '0' })).toEqual({
+			dst_port: '0'
+		});
+		expect(parseAlertFilters('dst_port=0').dst_port).toBe('0');
+		expect(serializeAlertFilters({ ...emptyAlertFilters(), dst_port: '0' }).get('dst_port')).toBe(
+			'0'
+		);
 	});
 
 	it('counts active backend filters but excludes q (ignored by the backend)', () => {
@@ -173,7 +207,11 @@ describe('alert filter validation', () => {
 				signature_id: '1, 2',
 				severity: [1, 2],
 				event_type: 'scan_probe,brute_force',
-				asset: 'web-1,db-1'
+				asset: 'web-1,db-1',
+				src_ip: '10.0.0.5',
+				dst_ip: '2001:db8::1',
+				dst_port: '443',
+				asset_group: 'core'
 			})
 		).toBeNull();
 	});
@@ -220,6 +258,10 @@ describe('alert filter validation', () => {
 		expect(validateAlertQueryString('from=2026-12-16T02:00:00Z&to=2026-12-16T01:00:00Z')).toBe(
 			'开始时间必须早于结束时间'
 		);
+		expect(validateAlertQueryString('src_ip=&dst_ip=&dst_port=&asset_group=')).toBe('源 IP 不能为空');
+		expect(validateAlertQueryString('dst_ip=')).toBe('目标 IP 不能为空');
+		expect(validateAlertQueryString('dst_port=')).toBe('目标端口不能为空');
+		expect(validateAlertQueryString('asset_group=%20')).toBe('资产组筛选不能为空');
 	});
 
 	it('rejects invalid signature id lists', () => {
@@ -236,6 +278,33 @@ describe('alert filter validation', () => {
 		expect(validateAlertFilters({ ...emptyAlertFilters(), asset: ' , ' })).toBe('资产筛选不能为空');
 		expect(validateAlertFilters({ ...emptyAlertFilters(), event_type: ',' })).toBe('事件类型不能为空');
 	});
+
+	it('validates IP addresses, destination port and asset group like the backend', () => {
+		for (const bad of ['not-an-ip', '10.0.0.0/24', '1.2.3.256', '2001:::1']) {
+			expect(validateAlertFilters({ ...emptyAlertFilters(), src_ip: bad })).toContain('源 IP');
+			expect(validateAlertFilters({ ...emptyAlertFilters(), dst_ip: bad })).toContain('目标 IP');
+		}
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), src_ip: '::ffff:10.0.0.5' })
+		).toBeNull();
+		expect(validateAlertFilters({ ...emptyAlertFilters(), dst_ip: '2001:DB8::1' })).toBeNull();
+		for (const bad of ['65536', 'abc', '1,2', '-1']) {
+			expect(validateAlertFilters({ ...emptyAlertFilters(), dst_port: bad })).toContain(
+				'目标端口'
+			);
+		}
+		expect(validateAlertFilters({ ...emptyAlertFilters(), dst_port: '0' })).toBeNull();
+		expect(validateAlertFilters({ ...emptyAlertFilters(), dst_port: '65535' })).toBeNull();
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset_group: 'g'.repeat(256) })
+		).toBeNull();
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset_group: 'g'.repeat(257) })
+		).toContain('256');
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset_group: '组'.repeat(86) })
+		).toContain('256');
+	});
 });
 
 describe('SSE alert filtering', () => {
@@ -249,6 +318,10 @@ describe('SSE alert filtering', () => {
 			signature_id: '9001',
 			event_type: 'malware_c2',
 			asset: 'db-1',
+			src_ip: '::ffff:10.0.0.5',
+			dst_ip: '192.168.1.10',
+			dst_port: '443',
+			asset_group: 'core',
 			from: '2026-12-16T03:00:00Z',
 			to: '2026-12-16T04:00:00Z'
 		};
@@ -263,6 +336,14 @@ describe('SSE alert filtering', () => {
 			false
 		);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), asset: 'other' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), src_ip: '10.0.0.6' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), dst_ip: '192.168.1.11' })).toBe(
+			false
+		);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), dst_port: '80' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), asset_group: 'other' })).toBe(
+			false
+		);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), from: '2026-12-16T04:00:00Z' })).toBe(
 			false
 		);

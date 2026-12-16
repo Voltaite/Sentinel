@@ -63,6 +63,38 @@ describe('decideAlertUrlSync', () => {
 		expect(changed.filters.severity).toEqual([1]);
 	});
 
+	it('reloads on the new S9 filter fields and rejects malformed values', () => {
+		const base = emptyAlertFilters();
+		for (const [search, expected] of [
+			['src_ip=10.0.0.5', { src_ip: '10.0.0.5' }],
+			['dst_ip=2001:db8::10', { dst_ip: '2001:db8::10' }],
+			['dst_port=443', { dst_port: '443' }],
+			['dst_port=0', { dst_port: '0' }],
+			['asset_group=dmz', { asset_group: 'dmz' }]
+		] as const) {
+			const decision = decideAlertUrlSync({
+				search,
+				currentFilters: base,
+				urlInitialized: true,
+				lastFocusKey: null
+			});
+			expect(decision.action).toBe('reload');
+			expect(decision.validationError).toBeNull();
+			expect(decision.filters).toMatchObject(expected);
+		}
+
+		for (const search of ['src_ip=not-ip', 'dst_ip=10.0.0.0%2F24', 'dst_port=65536', 'asset_group=']) {
+			const decision = decideAlertUrlSync({
+				search,
+				currentFilters: base,
+				urlInitialized: true,
+				lastFocusKey: null
+			});
+			expect(decision.action, search).toBe('invalid');
+			expect(decision.validationError, search).not.toBeNull();
+		}
+	});
+
 	it('handles alert_id add, change and clear even when normalized filters are equal', () => {
 		const added = decideAlertUrlSync({
 			search: 'severity=1&alert_id=123',

@@ -938,6 +938,78 @@ mod tests {
 
         let alert_id = &doc["components"]["schemas"]["AlertItem"]["properties"]["alert_id"];
         assert_eq!(alert_id["type"], "string", "alert_id must be a string");
+        let flow_id = &doc["components"]["schemas"]["AlertItem"]["properties"]["flow_id"];
+        assert_eq!(flow_id["type"], "string", "flow_id must be a string");
+        for schema in [
+            "TimelineEntry",
+            "AlertTimelineResponse",
+            "PcapItem",
+            "FlowItem",
+            "EventItem",
+        ] {
+            assert_eq!(
+                doc["components"]["schemas"][schema]["properties"]["flow_id"]["type"], "string",
+                "{schema}.flow_id must be a string"
+            );
+        }
+        for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters");
+            for name in ["src_ip", "dst_ip", "dst_port", "asset_group"] {
+                assert!(
+                    params.iter().any(|parameter| parameter["name"] == name),
+                    "{path} missing {name}"
+                );
+            }
+            let dst_port = params
+                .iter()
+                .find(|parameter| parameter["name"] == "dst_port")
+                .expect("dst_port parameter");
+            assert_eq!(dst_port["schema"]["type"], "integer");
+            assert_eq!(dst_port["schema"]["minimum"], 0);
+            assert_eq!(dst_port["schema"]["maximum"], 65535);
+        }
+        let assert_string_param = |path: &str, method: &str, name: &str, location: &str| {
+            let params = doc["paths"][path][method]["parameters"]
+                .as_array()
+                .expect("parameters");
+            let parameter = params
+                .iter()
+                .find(|parameter| parameter["name"] == name && parameter["in"] == location)
+                .unwrap_or_else(|| panic!("missing {path} {method} {location} {name}"));
+            assert_eq!(
+                parameter["schema"]["type"], "string",
+                "{path} {method} {location} {name} must be a string"
+            );
+        };
+        assert_string_param("/api/v1/pcap/{flow_id}", "get", "flow_id", "path");
+        for name in ["flow_id", "alert_id"] {
+            assert_string_param("/api/v1/pcap", "get", name, "query");
+        }
+        assert_string_param("/api/v1/flows", "get", "flow_id", "query");
+        assert_string_param("/api/v1/events/{event_type}", "get", "flow_id", "query");
+        assert_string_param("/api/v1/alerts/{alert_id}", "get", "alert_id", "path");
+        assert_string_param(
+            "/api/v1/alerts/{alert_id}/related",
+            "get",
+            "alert_id",
+            "path",
+        );
+        assert_string_param(
+            "/api/v1/alerts/{alert_id}/timeline",
+            "get",
+            "alert_id",
+            "path",
+        );
+        for method in ["get", "patch", "post"] {
+            assert_string_param(
+                "/api/v1/alerts/{alert_id}/state",
+                method,
+                "alert_id",
+                "path",
+            );
+        }
         let limit = &doc["paths"]["/api/v1/alerts"]["get"]["parameters"];
         let limit = limit
             .as_array()

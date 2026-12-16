@@ -22,7 +22,16 @@
 
 	let { draft = $bindable(), filterError, onApply, onScheduleApply, onReset }: Props = $props();
 
-	type TextFilterField = 'q' | 'sensor_id' | 'signature_id' | 'event_type' | 'asset';
+	type TextFilterField =
+		| 'q'
+		| 'sensor_id'
+		| 'signature_id'
+		| 'event_type'
+		| 'asset'
+		| 'src_ip'
+		| 'dst_ip'
+		| 'dst_port'
+		| 'asset_group';
 
 	let activeCount = $derived(activeFilterCount(draft));
 
@@ -150,6 +159,55 @@
 				placeholder="signature_id（可逗号分隔）"
 				value={draft.signature_id}
 				oninput={(event) => onTextInput('signature_id', event)}
+				onkeydown={handleKeydown}
+			/>
+		</label>
+
+		<label class="block min-w-0 text-xs">
+			<span class="text-slate-500">源 IP（src_ip）</span>
+			<input
+				type="text"
+				class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				placeholder="如 10.0.0.5 或 2001:db8::1"
+				value={draft.src_ip}
+				oninput={(event) => onTextInput('src_ip', event)}
+				onkeydown={handleKeydown}
+			/>
+		</label>
+
+		<label class="block min-w-0 text-xs">
+			<span class="text-slate-500">目标 IP（dst_ip）</span>
+			<input
+				type="text"
+				class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				placeholder="如 10.0.0.10 或 2001:db8::10"
+				value={draft.dst_ip}
+				oninput={(event) => onTextInput('dst_ip', event)}
+				onkeydown={handleKeydown}
+			/>
+		</label>
+
+		<label class="block min-w-0 text-xs">
+			<span class="text-slate-500">目标端口（dst_port）</span>
+			<input
+				type="text"
+				inputmode="numeric"
+				class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				placeholder="0-65535"
+				value={draft.dst_port}
+				oninput={(event) => onTextInput('dst_port', event)}
+				onkeydown={handleKeydown}
+			/>
+		</label>
+
+		<label class="block min-w-0 text-xs">
+			<span class="text-slate-500">资产组（asset_group）</span>
+			<input
+				type="text"
+				class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				placeholder="目标资产所属分组"
+				value={draft.asset_group}
+				oninput={(event) => onTextInput('asset_group', event)}
 				onkeydown={handleKeydown}
 			/>
 		</label>

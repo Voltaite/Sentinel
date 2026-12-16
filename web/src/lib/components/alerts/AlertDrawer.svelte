@@ -33,6 +33,7 @@
 	import {
 		eventTypeLabel,
 		formatBytes,
+		formatFlowId,
 		protocolLabel,
 		severityBadge,
 		statusActionLabel,
@@ -244,9 +245,9 @@
 	async function handleDownload(item: PcapItem): Promise<void> {
 		if (pcapDownloading) return;
 		pcapDownloadError = null;
-		pcapDownloading = String(item.flow_id);
+		pcapDownloading = item.flow_id;
 		try {
-			const result = await downloadPcap(String(item.flow_id), {
+			const result = await downloadPcap(item.flow_id, {
 				sensor_id: item.sensor_id || detail.sensor_id
 			});
 			const filename = pcapDownloadFilename(item.flow_id, result.filename);
@@ -341,7 +342,7 @@
 	let detailFields = $derived([
 		{ label: '告警 ID', value: detail.alert_id, mono: true },
 		{ label: '传感器', value: detail.sensor_id, mono: true },
-		{ label: '流 ID', value: String(detail.flow_id), mono: true },
+		{ label: '流 ID', value: formatFlowId(detail.flow_id), mono: true },
 		{ label: 'Community ID', value: detail.community_id || '—', mono: true },
 		{ label: '签名 ID', value: String(detail.signature_id), mono: true },
 		{ label: '事件类型', value: eventTypeLabel(detail.event_type), mono: false },
@@ -662,7 +663,7 @@
 					<h3 class="text-sm font-semibold text-slate-900">时间线</h3>
 					{#if timeline}
 						<span class="text-[11px] text-slate-400">
-							流 {timeline.flow_id} · ±{formatNumber(timeline.window_seconds)} 秒
+							流 {formatFlowId(timeline.flow_id)} · ±{formatNumber(timeline.window_seconds)} 秒
 							{#if timeline.truncated}· 结果已截断{/if}
 						</span>
 					{/if}
@@ -720,11 +721,11 @@
 										disabled={pcapDownloading !== null}
 										onclick={() => void handleDownload(item)}
 									>
-										{pcapDownloading === String(item.flow_id) ? '下载中…' : '下载 PCAP'}
+										{pcapDownloading === item.flow_id ? '下载中…' : '下载 PCAP'}
 									</button>
 								</div>
 								<p class="mt-1 text-[11px] text-slate-500">
-									{formatBytes(item.size)} · {formatNumber(item.packets)} 包 · 流 {item.flow_id}
+									{formatBytes(item.size)} · {formatNumber(item.packets)} 包 · 流 {formatFlowId(item.flow_id)}
 									{#if item.truncated}· 已截断{/if}
 								</p>
 								<p class="mt-0.5 break-all font-mono text-[10px] text-slate-400">

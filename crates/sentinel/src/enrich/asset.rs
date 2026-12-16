@@ -470,7 +470,7 @@ impl AssetIndex {
     /// Longest-prefix match for `ip`, or `None` when nothing covers it.
     #[must_use]
     pub fn lookup(&self, ip: IpAddr) -> Option<AssetMatch> {
-        match canonical(ip) {
+        match canonical_ip(ip) {
             IpAddr::V4(address) => {
                 let address = u32::from(address);
                 if let Some(entry) = self.v4_exact.get(&address) {
@@ -530,7 +530,7 @@ fn mask_v6(address: u128, prefix_len: u8) -> u128 {
 /// Rewrite an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as IPv4 so an
 /// address coming out of Suricata and one typed by an operator always compare
 /// equal.
-fn canonical(ip: IpAddr) -> IpAddr {
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(address) => match address.to_ipv4_mapped() {
             Some(mapped) => IpAddr::V4(mapped),
@@ -599,6 +599,33 @@ fn format_net(key: &NetKey) -> String {
 pub fn canonical_cidr(cidr: &str) -> Result<String, AssetError> {
     let (key, prefix) = normalize_cidr(cidr).map_err(AssetError::Invalid)?;
     Ok(format!("{}/{}", format_net(&key), prefix))
+}
+
+/// Inclusive IPv6 address range of a CIDR, with IPv4 networks mapped into
+/// `::ffff:0:0/96` like the ClickHouse `IPv6` columns.
+///
+/// Returned as ClickHouse-compatible text; this is what the `asset_group`
+/// alert filter compares `dest_ip` against without doing prefix arithmetic in
+/// SQL.
+pub fn ipv6_range(cidr: &str) -> Result<(String, String), AssetError> {
+    let (key, prefix_len) = normalize_cidr(cidr).map_err(AssetError::Invalid)?;
+    let (start, host_bits) = match key {
+        NetKey::V4(address) => (
+            (0xffff_u128 << 32) | u128::from(address),
+            32_u32.saturating_sub(u32::from(prefix_len)),
+        ),
+        NetKey::V6(address) => (address, 128_u32.saturating_sub(u32::from(prefix_len))),
+    };
+    let host_mask = if host_bits >= 128 {
+        u128::MAX
+    } else {
+        (1_u128 << host_bits) - 1
+    };
+    let end = start | host_mask;
+    Ok((
+        Ipv6Addr::from(start).to_string(),
+        Ipv6Addr::from(end).to_string(),
+    ))
 }
 
 /// Asset table service: SQLite CRUD plus the derived index.
@@ -1531,6 +1558,76 @@ mod tests {
         ] {
             assert_eq!(Criticality::from_str(text).unwrap(), level);
             assert_eq!(level.as_str(), text);
+        }
+    }
+    #[test]
+    fn ipv6_range_covers_prefix_boundaries_and_mapped_networks() {
+        let parse = |cidr: &str| {
+            let (start, end) = ipv6_range(cidr).unwrap();
+            (
+                start.parse::<Ipv6Addr>().unwrap(),
+                end.parse::<Ipv6Addr>().unwrap(),
+            )
+        };
+        let mapped = |a: u8, b: u8, c: u8, d: u8| {
+            let v4 = u32::from(Ipv4Addr::new(a, b, c, d));
+            Ipv6Addr::from((0xffff_u128 << 32) | u128::from(v4))
+        };
+
+        // IPv4 /0 covers the whole IPv4-mapped /96 range only.
+        assert_eq!(
+            parse("0.0.0.0/0"),
+            (mapped(0, 0, 0, 0), mapped(255, 255, 255, 255))
+        );
+        // IPv4 /32 is one host address.
+        assert_eq!(
+            parse("10.0.0.5/32"),
+            (mapped(10, 0, 0, 5), mapped(10, 0, 0, 5))
+        );
+        // IPv6 /32 start/end.
+        assert_eq!(
+            parse("2001:db8::/32"),
+            (
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0),
+                Ipv6Addr::new(
+                    0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff
+                ),
+            )
+        );
+        // IPv6 /0 covers everything.
+        assert_eq!(
+            parse("::/0"),
+            (Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(u128::MAX))
+        );
+        // IPv6 /128 is one host address.
+        assert_eq!(
+            parse("2001:db8::1/128"),
+            (
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+            )
+        );
+        // IPv4-mapped CIDR is normalized into the mapped /96 range.
+        assert_eq!(
+            parse("::ffff:198.51.100.0/120"),
+            (mapped(198, 51, 100, 0), mapped(198, 51, 100, 255))
+        );
+        assert_eq!(
+            parse("198.51.100.0/24"),
+            (mapped(198, 51, 100, 0), mapped(198, 51, 100, 255))
+        );
+
+        for bad in [
+            "not-a-cidr",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "10.0.0.0/x",
+            "10.0.0.0/24/1",
+        ] {
+            assert!(
+                matches!(ipv6_range(bad), Err(AssetError::Invalid(_))),
+                "{bad} should be rejected"
+            );
         }
     }
 }

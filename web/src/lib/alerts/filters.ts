@@ -11,6 +11,10 @@ export interface AlertFilters {
 	severity: number[];
 	event_type: string;
 	asset: string;
+	src_ip: string;
+	dst_ip: string;
+	dst_port: string;
+	asset_group: string;
 }
 
 export function emptyAlertFilters(): AlertFilters {
@@ -22,7 +26,11 @@ export function emptyAlertFilters(): AlertFilters {
 		signature_id: '',
 		severity: [],
 		event_type: '',
-		asset: ''
+		asset: '',
+		src_ip: '',
+		dst_ip: '',
+		dst_port: '',
+		asset_group: ''
 	};
 }
 
@@ -48,6 +56,130 @@ function parseSeverityList(raw: string | null | undefined): number[] {
 	return [...values].sort((a, b) => a - b);
 }
 
+/** Maximum UTF-8 bytes of the `asset_group` filter value (backend limit). */
+export const MAX_ASSET_GROUP_BYTES = 256;
+
+function parseIpv4Parts(value: string): number[] | null {
+	const parts = value.split('.');
+	if (parts.length !== 4) return null;
+	const numbers: number[] = [];
+	for (const part of parts) {
+		if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+		const number = Number(part);
+		if (!Number.isInteger(number) || number > 255) return null;
+		numbers.push(number);
+	}
+	return numbers;
+}
+
+function parseIpv6Groups(value: string): number[] | null {
+	if (!value.includes(':') || value.includes('%')) return null;
+	let text = value.toLowerCase();
+	if (text.includes('.')) {
+		const lastColon = text.lastIndexOf(':');
+		if (lastColon < 0) return null;
+		const tail = parseIpv4Parts(text.slice(lastColon + 1));
+		if (!tail) return null;
+		const high = ((tail[0] << 8) | tail[1]).toString(16);
+		const low = ((tail[2] << 8) | tail[3]).toString(16);
+		text = `${text.slice(0, lastColon + 1)}${high}:${low}`;
+	}
+	if (text.includes(':::')) return null;
+	const doubleColonCount = text.split('::').length - 1;
+	if (doubleColonCount > 1) return null;
+	const parseGroups = (part: string): number[] | null => {
+		if (!part) return [];
+		const tokens = part.split(':');
+		const groups: number[] = [];
+		for (const token of tokens) {
+			if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+			groups.push(parseInt(token, 16));
+		}
+		return groups;
+	};
+	if (doubleColonCount === 1) {
+		const [left, right] = text.split('::');
+		if (left.startsWith(':') || left.endsWith(':')) return null;
+		if (right.startsWith(':') || right.endsWith(':')) return null;
+		const leftGroups = parseGroups(left);
+		const rightGroups = parseGroups(right);
+		if (!leftGroups || !rightGroups) return null;
+		const total = leftGroups.length + rightGroups.length;
+		if (total >= 8) return null;
+		return [...leftGroups, ...Array<number>(8 - total).fill(0), ...rightGroups];
+	}
+	const groups = parseGroups(text);
+	if (!groups || groups.length !== 8) return null;
+	return groups;
+}
+
+function formatIpv6(groups: number[]): string {
+	const hex = groups.map((group) => group.toString(16));
+	let bestStart = -1;
+	let bestLen = 0;
+	for (let index = 0; index < groups.length; ) {
+		if (groups[index] !== 0) {
+			index += 1;
+			continue;
+		}
+		let end = index;
+		while (end < groups.length && groups[end] === 0) end += 1;
+		const length = end - index;
+		if (length > bestLen) {
+			bestStart = index;
+			bestLen = length;
+		}
+		index = end;
+	}
+	if (bestLen < 2) return hex.join(':');
+	const left = hex.slice(0, bestStart).join(':');
+	const right = hex.slice(bestStart + bestLen).join(':');
+	return `${left}::${right}`;
+}
+
+/**
+ * Parse and canonicalize an IPv4/IPv6 address the same way the backend does
+ * (`enrich::asset::canonical_ip`): IPv4-mapped IPv6 becomes dotted IPv4, and
+ * IPv6 becomes its compressed lower-case form. Returns null for invalid input.
+ */
+export function normalizeIpAddress(value: string): string | null {
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	if (!trimmed.includes(':')) {
+		const parts = parseIpv4Parts(trimmed);
+		return parts ? parts.join('.') : null;
+	}
+	const groups = parseIpv6Groups(trimmed);
+	if (!groups) return null;
+	if (
+		groups[0] === 0 &&
+		groups[1] === 0 &&
+		groups[2] === 0 &&
+		groups[3] === 0 &&
+		groups[4] === 0 &&
+		groups[5] === 0xffff
+	) {
+		return [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join('.');
+	}
+	return formatIpv6(groups);
+}
+
+function normalizeIpField(value: string): string {
+	const trimmed = cleanText(value);
+	if (!trimmed) return '';
+	return normalizeIpAddress(trimmed) ?? trimmed;
+}
+
+function normalizePortField(value: string): string {
+	const trimmed = cleanText(value);
+	if (!trimmed) return '';
+	if (/^\d{1,5}$/.test(trimmed)) {
+		const number = Number(trimmed);
+		if (Number.isInteger(number) && number >= 0 && number <= 65535) return String(number);
+	}
+	return trimmed;
+}
+
 export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
 	return {
 		q: cleanText(filters.q),
@@ -57,7 +189,11 @@ export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
 		signature_id: cleanText(filters.signature_id),
 		severity: parseSeverityList(filters.severity.join(',')),
 		event_type: cleanText(filters.event_type),
-		asset: cleanText(filters.asset)
+		asset: cleanText(filters.asset),
+		src_ip: normalizeIpField(filters.src_ip),
+		dst_ip: normalizeIpField(filters.dst_ip),
+		dst_port: normalizePortField(filters.dst_port),
+		asset_group: cleanText(filters.asset_group)
 	};
 }
 
@@ -71,7 +207,11 @@ export function parseAlertFilters(input: URLSearchParams | string): AlertFilters
 		signature_id: params.get('signature_id') ?? '',
 		severity: parseSeverityList(params.get('severity')),
 		event_type: params.get('event_type') ?? '',
-		asset: params.get('asset') ?? ''
+		asset: params.get('asset') ?? '',
+		src_ip: params.get('src_ip') ?? '',
+		dst_ip: params.get('dst_ip') ?? '',
+		dst_port: params.get('dst_port') ?? '',
+		asset_group: params.get('asset_group') ?? ''
 	});
 }
 
@@ -86,7 +226,11 @@ export function serializeAlertFilters(filters: AlertFilters): URLSearchParams {
 		['signature_id', cleanText(filters.signature_id)],
 		['severity', parseSeverityList(filters.severity.join(',')).join(',')],
 		['event_type', cleanText(filters.event_type)],
-		['asset', cleanText(filters.asset)]
+		['asset', cleanText(filters.asset)],
+		['src_ip', normalizeIpField(filters.src_ip)],
+		['dst_ip', normalizeIpField(filters.dst_ip)],
+		['dst_port', normalizePortField(filters.dst_port)],
+		['asset_group', cleanText(filters.asset_group)]
 	];
 	for (const [key, value] of entries) {
 		if (value) params.set(key, value);
@@ -105,6 +249,10 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	const severity = params.get('severity');
 	const eventType = params.get('event_type');
 	const asset = params.get('asset');
+	const srcIp = params.get('src_ip');
+	const dstIp = params.get('dst_ip');
+	const dstPort = params.get('dst_port');
+	const assetGroup = params.get('asset_group');
 	const q = params.get('q');
 	if (from) query.from = from;
 	if (to) query.to = to;
@@ -113,6 +261,10 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	if (severity) query.severity = severity;
 	if (eventType) query.event_type = eventType;
 	if (asset) query.asset = asset;
+	if (srcIp) query.src_ip = srcIp;
+	if (dstIp) query.dst_ip = dstIp;
+	if (dstPort) query.dst_port = dstPort;
+	if (assetGroup) query.asset_group = assetGroup;
 	if (q) query.q = q;
 	return query;
 }
@@ -253,6 +405,30 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 		if (tokens.length > MAX_FILTER_VALUES) return `资产筛选最多 ${MAX_FILTER_VALUES} 个`;
 	}
 
+	const srcIpRaw = cleanText(filters.src_ip);
+	if (srcIpRaw && normalizeIpAddress(srcIpRaw) === null) {
+		return '源 IP 需为有效的 IPv4 或 IPv6 地址';
+	}
+	const dstIpRaw = cleanText(filters.dst_ip);
+	if (dstIpRaw && normalizeIpAddress(dstIpRaw) === null) {
+		return '目标 IP 需为有效的 IPv4 或 IPv6 地址';
+	}
+	const dstPortRaw = cleanText(filters.dst_port);
+	if (dstPortRaw) {
+		if (!/^\d+$/.test(dstPortRaw)) return '目标端口需为 0-65535 的整数';
+		const port = Number(dstPortRaw);
+		if (!Number.isInteger(port) || port < 0 || port > 65535) {
+			return '目标端口需为 0-65535 的整数';
+		}
+	}
+	const assetGroupRaw = cleanText(filters.asset_group);
+	if (assetGroupRaw) {
+		const bytes = new TextEncoder().encode(assetGroupRaw).length;
+		if (bytes > MAX_ASSET_GROUP_BYTES) {
+			return `资产组筛选过长（按 UTF-8 最多 ${MAX_ASSET_GROUP_BYTES} 字节）`;
+		}
+	}
+
 	return null;
 }
 
@@ -287,6 +463,21 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
 		return false;
 	}
 
+	const srcIpFilter = cleanText(filters.src_ip);
+	if (srcIpFilter) {
+		const wanted = normalizeIpAddress(srcIpFilter);
+		if (wanted === null || normalizeIpAddress(alert.src_ip) !== wanted) return false;
+	}
+	const dstIpFilter = cleanText(filters.dst_ip);
+	if (dstIpFilter) {
+		const wanted = normalizeIpAddress(dstIpFilter);
+		if (wanted === null || normalizeIpAddress(alert.dest_ip) !== wanted) return false;
+	}
+	const dstPortFilter = cleanText(filters.dst_port);
+	if (dstPortFilter && Number(dstPortFilter) !== alert.dest_port) return false;
+	const assetGroupFilter = cleanText(filters.asset_group);
+	if (assetGroupFilter && alert.asset_group !== assetGroupFilter) return false;
+
 	const alertMs = Date.parse(alert.ts);
 	if (!Number.isNaN(alertMs)) {
 		const fromRaw = cleanText(filters.from);
@@ -305,6 +496,15 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
  */
 export function validateAlertQueryString(input: URLSearchParams | string): string | null {
 	const params = typeof input === 'string' ? new URLSearchParams(input) : input;
+	for (const [field, message] of [
+		['src_ip', '源 IP 不能为空'],
+		['dst_ip', '目标 IP 不能为空'],
+		['dst_port', '目标端口不能为空'],
+		['asset_group', '资产组筛选不能为空']
+	] as const) {
+		const raw = params.get(field);
+		if (raw !== null && !raw.trim()) return message;
+	}
 	const severityRaw = params.get('severity');
 	if (severityRaw !== null) {
 		if (!severityRaw.trim()) return '严重级别不能为空';

@@ -459,8 +459,8 @@
   的竞态。
 - **已知缺口**：
   - 后端 `GET /api/v1/alerts` 的 `q` 接受但忽略，前端标注“后端暂未实现全文
-    检索”并透传；没有按 triage 状态筛选的参数，也没有 `src_ip`/`dst_ip`
-    过滤参数（来源/目标只能经 `asset`）。
+    检索”并透传；没有按 triage 状态筛选的参数（`src_ip`/`dst_ip` 等筛选参数
+    已在 S9 补齐）。
   - 告警详情接口不返回原始 EVE 行或原始扩展 JSON，抽屉的“原始数据”展示的
     是 API 返回的完整告警对象 JSON；扩展字段按后端现有 `AlertItem` 字段展示。
   - 关联分组与 PLAN §6.7 有差异：后端只返回同流（仅 `flow_id`，不含
@@ -475,8 +475,6 @@
   - Vitest 仍为 node 环境，没有浏览器 E2E；ClickHouse 真实数据面未冒烟
     （临时 Open 模式冒烟只验证了状态高精度 ID、抑制 409/204 与 SSE 200，
     ClickHouse HTTP 需要密码导致告警/关联/时间线/PCAP 查询返回 500）。
-  - 后端 `flow_id` 在 `AlertItem`/PCAP 路径参数中的大整数精度问题属于后端
-    契约问题，前端保留字符串写法，但 schema 中仍为 number，后续随契约修复。
 
 ## P3 S5 前端统计驾驶舱（S5，已完成切片）
 
@@ -520,10 +518,6 @@
   `getAlert` 返回后用 focus token 与当前 focus id 校验，期间筛选或焦点变化则
   丢弃旧响应，不打开与当前上下文不一致的抽屉。
 - **契约缺口（按现有契约实现，未改后端）**：
-  - 后端筛选只有 `asset`（匹配源/目标资产名），没有 `src_ip`/`dst_ip`/
-    `asset_group` 过滤参数，因此 Top 来源/目标行与 Sankey 的来源/目标/资产组
-    节点无法写入精确筛选；排行行改为跳转 `/alerts` 当前窗口，Sankey 仅事件
-    类型节点可筛选，其余节点悬停查看关系，界面注明限制。
   - `RecentEvent` 不含 `sensor_id`，深链用有效窗口 + `alert_id` 定位；若告警
     在窗口外或查询失败，抽屉改为显示定位失败提示。
   - 布局无横向滚动：工作台 `md:grid-cols-2 xl:grid-cols-4`（1440/1920 四块一
@@ -633,3 +627,88 @@
 - **导入导出与 syslog 测试**：导出调用 `GET /settings/export` 展示格式/时间/版本/已配置密钥键名/脱敏 TOML，可复制或下载 `sentinel-settings-v<version>.toml`；导入粘贴 `config_toml` 与可选 `key=value` secrets 行（`***` 保持、空串清除、其他新值），校验并展示两步确认摘要（TOML 字节数、secret 键名与动作标签，不显示值），确认后 `POST /settings/import` 并立即刷新结果；bootstrap 只读键与 `***`/空串语义在页面明示，400/500 中文错误展示。syslog 测试卡片调用 `POST /settings/syslog/test`，展示目标 host:port/protocol 或 409/503 中文提示。
 - **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板都说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
 - **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源；审计行无独立 details 字段；令牌列表不返回他人令牌；无 HTTP 用户管理接口；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
+
+
+## P3 S9 flow_id 字符串化与驾驶舱筛选联动（已完成切片）
+
+- **对外 `flow_id`/`alert_id` 全链路字符串**：与既有约定一致，所有 API 响应
+  里的 `flow_id` 用十进制字符串（`AlertItem`/告警详情/关联组、
+  `TimelineEntry` 与 `AlertTimelineResponse.flow_id`、`PcapItem`、`FlowItem`、
+  `EventItem`）；路径与查询参数也统一声明为 string（`/api/v1/pcap/{flow_id}`、
+  `/api/v1/pcap?flow_id=&alert_id=`、`/api/v1/flows?flow_id=`、
+  `/api/v1/events/{event_type}?flow_id=`、`/api/v1/alerts/{alert_id}` 及其
+  related/timeline/state 子路径），服务端仍按十进制解析为完整 `u64`，非法/
+  超范围保持既有 400，路径穿越拒绝行为不变。OpenAPI/schema 中这些响应字段与
+  路径/查询参数类型都是 `string`；前端 `client.ts` 直接传字符串（移除了
+  `uint64Param` number 强转），`AlertDrawer` 的流 ID、时间线、PCAP 列表与下载
+  不再做 `String(number)` 转换；新增 19/20 位大整数请求 URL、序列化与展示测试。
+- **共享筛选参数新增 `src_ip`/`dst_ip`/`dst_port`/`asset_group`**：由
+  `api/alerts.rs` 的 `AlertFilters` 统一解析、校验并下推到 ClickHouse
+  `/api/v1/alerts` 与 `/api/v1/dashboard` 的所有查询（工作台、来源/目标排行、
+  类型统计与环比、趋势、最近事件、Sankey）。
+  - `src_ip`/`dst_ip` 为单个 IPv4 或 IPv6 地址：用 `enrich::asset::canonical_ip`
+    规范化，IPv4-mapped IPv6（`::ffff:a.b.c.d`）折叠为点分 IPv4、IPv6 压缩小写；
+    SQL 条件为 `alerts.src_ip = toIPv6(?)` / `alerts.dest_ip = toIPv6(?)`。
+  - `dst_port` 为 0–65535 的 `u16` 全范围（`0` 是 ingest 缺失端口的默认值，
+    OpenAPI `minimum=0`/`maximum=65535`）；SQL 条件 `alerts.dest_port = ?`。
+    Top 目标排行与 Sankey target `:0` 节点点击会写入 `dst_port=0` 并正常命中。
+    后端 400 文案与前端校验/URL/SSE 匹配同步。
+  - `asset_group` 为单个非空字符串，UTF-8 上限 256 字节；资产写 API
+    （`POST/PUT/PATCH /api/v1/assets`）的 `group` 同步做 trim、空值归一为
+    `null`、超 256 UTF-8 字节返回 400 `field=group`，与过滤口径一致。
+    口径（`/alerts` 与 `/dashboard` 完全共用同一谓词）：目标资产属于该组——按
+    当前 SQLite 资产表解析，目标 IP 落入该组任一资产网段的 IPv6 范围（区间含
+    首尾，IPv4 映射到 `::ffff:0:0/96`），或告警行的 `dst_asset` 是该组资产名；
+    另保留 `alerts.dst_asset <> '' AND alerts.asset_group = ?` 作为存量/最小数据
+    兜底。现有 `asset` 参数仍是存量字段 `src_asset`/`dst_asset` 的逗号列表匹配
+    （源或目标资产名），不会被扩展为组名；跨组网段重叠时按任一命中（不做最长
+    前缀消歧），当前资产表重命名组后历史行以资产表为准、兜底可能命中已不在该组
+    的存量 `dst_asset` 行。`enrich::asset::ipv6_range` 补 `/0`、`/32`、`/128`、
+    IPv4-mapped CIDR 与非法输入边界单测；live 测试分别隔离资产名分支
+    （`dst_asset=db`、行 `asset_group` 为空）、网段分支与存量兜底分支，并固定
+    “兜底选中但当前资产表展示为空”的预期（见 `tests/alerts_filters.rs`）。
+- **前端筛选与驾驶舱联动**：
+  - `web/src/lib/alerts/filters.ts` 增加四个字段的 URL 解析/序列化/校验/SSE
+    客户端匹配，IP 校验与规范化与后端一致（含 `::ffff:` 与 IPv6 压缩）、端口
+    0–65535、`asset_group` 256 UTF-8 字节上限，显式空 query 值报错；
+    `dst_port=0` 与其它端口一样规范化/写入/匹配；`/alerts` 与 `/dashboard`
+    筛选区都增加对应输入。
+  - `web/src/lib/dashboard/links.ts` 增加纯函数（排行来源→`src_ip`、目标→
+    `dst_ip`+`dst_port`、Sankey 节点 id 解析→`src_ip`/`dst_ip`(+`dst_port`)/
+    `asset_group`，`target:ip:port` 从最后一个冒号拆分以兼容 IPv6；
+    `group:__ungrouped__` 无筛选值返回 null）。驾驶舱点击 Top 来源/目标行与
+    Sankey 来源/目标/资产组节点写入筛选并在本页刷新所有模块、同步 URL；事件
+    类型节点/扇区/图例的切换语义保留；移除“后端暂不支持”提示，tooltip/说明
+    更新；页面保留“在告警页查看当前筛选”入口。
+  - `/dashboard` 与 `/alerts` 深链/刷新/前进后退继续沿用共享 URL 同步纯函数；
+    `/alerts` 筛选变化会丢弃 `alert_id`，`/dashboard` 深链携带新筛选。
+- **测试与真实后端验证**：新增/更新 Rust 单元与集成测试
+  （`api::alerts` 字段规范化/校验/asset_group 谓词/flow_id 序列化、`api::mod`
+  契约测试对路径/查询大整数参数 `type=="string"` 与 `dst_port` min/max 断言、
+  `enrich::asset` 的 `ipv6_range` 边界单测、`tests/api_surface.rs` 资产 `group`
+  trim/长度校验、`tests/alerts_filters.rs` 的 400 field 共用校验与 live
+  ClickHouse 测试；两个 live 测试使用 `tests/support` 的 RAII drop guard，断言
+  失败也会清理独立测试库）、OpenAPI 文档与
+  `docs/openapi.json`/`web/src/lib/api/schema.ts` 重新生成；前端更新
+  filters/deepLink/params/links/actions/format/requests/charts 测试并移除
+  client 的 number 强转。在测试服务器 `sentinel-dev` 实测（ClickHouse 密码由
+  `SENTINEL_TEST_CLICKHOUSE_PASSWORD=sentinel-dev-clickhouse` 提供）：
+  `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test alerts_filters --
+  --ignored` 与 `--test dashboard -- --ignored` 均通过（使用独立库
+  `sentinel_p3_s9_test` 并由 drop guard 清理，未触碰主库 `sentinel`）；另用
+  临时 `sentinel serve`（`auth.require_auth=false`、临时目录、独立库
+  `sentinel_p3_s9_smoke`，已清理）curl 冒烟验证 `/alerts` 与 `/dashboard`
+  新筛选命中（含 `dst_port=0` 可接受/命中）、IPv4-mapped 输入、19 位
+  `flow_id` 字符串、告警详情、PCAP 列表与 `dst_port=65536` 的 400 响应。
+  `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --
+  -D warnings`、`cargo test --workspace`、`bash scripts/openapi-check.sh` 与
+  `bash scripts/ci.sh rust web openapi embed` 全部通过（`svelte-check` 0 errors、
+  仍仅原有 `AlertDrawer.svelte` 2 条警告）。
+- **已知限制**：`asset_group` 的网段匹配按组内资产网段区间任一命中，不计算与
+  其他组重叠网段的最长前缀；存量兜底命中（`dst_asset` 非空且行 `asset_group`
+  等于筛选组）可能出现在当前资产表已将该资产改名/移组的场景，此时列表筛选
+  选中该行而 `/dashboard` 目标资产组展示按当前资产表可能为空或另一组，这是
+  预期口径（live 测试已固定该断言）；`filters.ts` 的客户端 SSE 匹配只能用告警
+  行的 `asset_group` 字段做近似判断，后端资产表动态匹配/兜底仍是列表与统计的
+  权威来源；`/api/v1/alerts?q=` 仍未实现全文检索；Vitest 仍为 node 环境，
+  无 DOM/浏览器 E2E 与响应式视觉验收。

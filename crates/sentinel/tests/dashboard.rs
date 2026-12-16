@@ -24,6 +24,8 @@ use sentinel::store::{ClickHouseStore, SqliteStore};
 use sentinel::telemetry::Telemetry;
 use tower::ServiceExt;
 
+mod support;
+
 const PASSWORD: &str = "correct horse battery staple";
 const TEST_DATABASE: &str = "sentinel_p3_dashboard_test";
 
@@ -293,6 +295,7 @@ fn parse_ts(value: &serde_json::Value) -> DateTime<Utc> {
 async fn dashboard_aggregates_empty_and_populated_windows() {
     sentinel::logging::init_tracing();
     let clickhouse = clickhouse_config(TEST_DATABASE);
+    let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), TEST_DATABASE);
     let store = ClickHouseStore::connect(&clickhouse).await.unwrap();
     store
         .bootstrap_client()
@@ -654,11 +657,4 @@ async fn dashboard_aggregates_empty_and_populated_windows() {
     assert_eq!(asset_targets.len(), 1);
     assert_eq!(asset_targets[0]["dst_ip"], "10.0.0.20");
     assert_eq!(asset_targets[0]["asset_group"], "data");
-
-    store
-        .bootstrap_client()
-        .query(&format!("DROP DATABASE IF EXISTS {TEST_DATABASE}"))
-        .execute()
-        .await
-        .unwrap();
 }

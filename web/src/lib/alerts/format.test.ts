@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { alertKey, eventTypeLabel, formatBytes, triageStatusMeta } from './format';
+import { alertKey, eventTypeLabel, formatBytes, formatFlowId, triageStatusMeta } from './format';
 
 describe('alertKey', () => {
 	it('does not collide when an id contains colons', () => {
@@ -38,5 +38,12 @@ describe('presentation helpers', () => {
 	it('formats byte sizes', () => {
 		expect(formatBytes(512)).toBe('512 B');
 		expect(formatBytes(2048)).toBe('2.0 KiB');
+	});
+
+	it('keeps every digit of a decimal string flow id', () => {
+		expect(formatFlowId('1234567890123456789')).toBe('1234567890123456789');
+		expect(formatFlowId('18446744073709551615')).toBe('18446744073709551615');
+		expect(formatFlowId('')).toBe('—');
+		expect(formatFlowId(null)).toBe('—');
 	});
 });

@@ -59,3 +59,86 @@ export function dashboardAlertsSearch(
 	if (alertId) params.set('alert_id', alertId);
 	return params.toString();
 }
+/** Set one source-IP filter (replacing any previous source). */
+export function withSourceFilter(filters: AlertFilters, srcIp: string): AlertFilters {
+	const next = cloneAlertFilters(filters);
+	next.src_ip = srcIp.trim();
+	return next;
+}
+
+/** Set one destination target filter and its optional port. */
+export function withTargetFilter(
+	filters: AlertFilters,
+	dstIp: string,
+	dstPort?: number | string | null
+): AlertFilters {
+	const next = cloneAlertFilters(filters);
+	next.dst_ip = dstIp.trim();
+	const rawPort = dstPort === undefined || dstPort === null ? '' : String(dstPort).trim();
+	const port = Number(rawPort);
+	next.dst_port = rawPort && Number.isInteger(port) && port >= 0 && port <= 65535 ? String(port) : '';
+	return next;
+}
+
+/** Set one destination asset-group filter. */
+export function withAssetGroupFilter(filters: AlertFilters, group: string): AlertFilters {
+	const next = cloneAlertFilters(filters);
+	next.asset_group = group.trim();
+	return next;
+}
+
+/** Filter patch derived from a Sankey node kind/id (`src:`, `target:`, `group:`). */
+export interface SankeyNodeFilterPatch {
+	src_ip?: string;
+	dst_ip?: string;
+	dst_port?: string;
+	asset_group?: string;
+}
+
+/**
+ * Parse a Sankey node id into the filter it writes. `target:ip:port` parses
+ * from the last colon so IPv6 addresses stay intact; the synthetic
+ * `group:__ungrouped__` node has no filter representation and returns null.
+ */
+export function filterFromSankeyNode(node: {
+	kind: string;
+	id: string;
+}): SankeyNodeFilterPatch | null {
+	const id = node.id.trim();
+	if (node.kind === 'source' && id.startsWith('src:')) {
+		const srcIp = id.slice(4).trim();
+		return srcIp ? { src_ip: srcIp } : null;
+	}
+	if (node.kind === 'target' && id.startsWith('target:')) {
+		const rest = id.slice(7);
+		const split = rest.lastIndexOf(':');
+		if (split <= 0) return null;
+		const dstIp = rest.slice(0, split).trim();
+		const port = rest.slice(split + 1).trim();
+		if (!dstIp || !/^\d+$/.test(port)) return null;
+		const portNumber = Number(port);
+		if (!Number.isInteger(portNumber) || portNumber < 0 || portNumber > 65535) return null;
+		return { dst_ip: dstIp, dst_port: String(portNumber) };
+	}
+	if (node.kind === 'asset_group' && id.startsWith('group:')) {
+		const group = id.slice(6).trim();
+		if (!group || group === '__ungrouped__') return null;
+		return { asset_group: group };
+	}
+	return null;
+}
+
+/** Apply a Sankey node click to a filter set; null when the node is not filterable. */
+export function withSankeyNodeFilter(
+	filters: AlertFilters,
+	node: { kind: string; id: string }
+): AlertFilters | null {
+	const patch = filterFromSankeyNode(node);
+	if (!patch) return null;
+	const next = cloneAlertFilters(filters);
+	if (patch.src_ip !== undefined) next.src_ip = patch.src_ip;
+	if (patch.dst_ip !== undefined) next.dst_ip = patch.dst_ip;
+	if (patch.dst_port !== undefined) next.dst_port = patch.dst_port;
+	if (patch.asset_group !== undefined) next.asset_group = patch.asset_group;
+	return next;
+}

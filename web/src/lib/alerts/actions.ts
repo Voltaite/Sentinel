@@ -157,6 +157,6 @@ export function buildSuppressionRequest(
 }
 
 /** Fallback download filename if the server omits Content-Disposition. */
-export function pcapDownloadFilename(flowId: string | number, headerFilename?: string | null): string {
-	return headerFilename?.trim() || `${String(flowId)}.pcap.zst`;
+export function pcapDownloadFilename(flowId: string, headerFilename?: string | null): string {
+	return headerFilename?.trim() || `${flowId.trim()}.pcap.zst`;
 }

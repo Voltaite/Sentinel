@@ -647,6 +647,51 @@ async fn asset_patch_alias_and_bad_body_envelope() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = body_json(response).await;
     assert_eq!(body["error"]["field"], "body");
+
+    // `group` is trimmed and bounded to the same 256 UTF-8 bytes as the
+    // `asset_group` alert filter; blank groups normalize to null.
+    let request = json_request(
+        "POST",
+        "/api/v1/assets",
+        serde_json::json!({ "name": "trimmed-group", "asset_type": "host", "group": " 核心 " }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["group"], "核心");
+
+    let request = json_request(
+        "POST",
+        "/api/v1/assets",
+        serde_json::json!({ "name": "blank-group", "asset_type": "host", "group": "   " }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert!(body_json(response).await["group"].is_null());
+
+    let long_group = "组".repeat(86); // 258 UTF-8 bytes
+    let request = json_request(
+        "POST",
+        "/api/v1/assets",
+        serde_json::json!({ "name": "long-group", "asset_type": "host", "group": long_group }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(body["error"]["field"], "group");
 }
 
 const ALERT_API_DATABASE: &str = "sentinel_p2_api_test";

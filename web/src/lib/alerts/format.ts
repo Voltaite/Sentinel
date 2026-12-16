@@ -96,6 +96,12 @@ export function formatBytes(value: number): string {
 	return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
+/** Flow ids are decimal strings; keep every digit and show "—" when absent. */
+export function formatFlowId(flowId: string | null | undefined): string {
+	const trimmed = (flowId ?? '').trim();
+	return trimmed || '—';
+}
+
 export function timelineKindLabel(kind: string): string {
 	switch (kind) {
 		case 'alert':
