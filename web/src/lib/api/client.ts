@@ -58,6 +58,17 @@ export type SankeyLink = components['schemas']['SankeyLink'];
 export type Me = components['schemas']['MeResponse'];
 export type Session = components['schemas']['SessionResponse'];
 export type Role = components['schemas']['Role'];
+export type RuleSource = components['schemas']['RuleSourceView'];
+export type RuleSourceList = components['schemas']['RuleSourceListResponse'];
+export type RuleUpdate = components['schemas']['RuleUpdateView'];
+export type RuleTask = components['schemas']['RuleTaskView'];
+export type RulesStatus = components['schemas']['RuleStatusResponse'];
+export type RuleAction = components['schemas']['RuleActionResponse'];
+export type AssetNetwork = components['schemas']['AssetNetworkView'];
+export type Asset = components['schemas']['AssetView'];
+export type AssetList = components['schemas']['AssetListResponse'];
+export type AssetInput = components['schemas']['AssetRequest'];
+export type AssetNetworkInput = components['schemas']['AssetNetworkRequest'];
 export type ApiClient = Client<paths>;
 type ErrorEnvelope = components['schemas']['ErrorResponse'];
 
@@ -663,4 +674,173 @@ export async function logout(client: Client<paths> = api): Promise<void> {
 		return;
 	}
 	throw toError(response.status, error, response);
+}
+
+// --- Rules endpoints --------------------------------------------------------
+
+/** `GET /api/v1/rules`: current version, source states, last update and task. */
+export async function getRulesStatus(client: Client<paths> = api): Promise<RulesStatus> {
+	const { data, error, response } = await client.GET('/api/v1/rules');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/rules/sources`: configured sources and their last state. */
+export async function getRuleSources(client: Client<paths> = api): Promise<RuleSourceList> {
+	const { data, error, response } = await client.GET('/api/v1/rules/sources');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface RuleUpdateOptions {
+	/** Read-only diff: write no status, version directory or ClickHouse rows. */
+	check?: boolean;
+	/** Skip the `min_rules_ratio` guard. */
+	force?: boolean;
+}
+
+/** `POST /api/v1/rules/update`: starts a background task and returns 202. */
+export async function triggerRuleUpdate(
+	options: RuleUpdateOptions = {},
+	client: Client<paths> = api
+): Promise<RuleAction> {
+	const query: { check?: boolean; force?: boolean } = {};
+	if (options.check) query.check = true;
+	if (options.force) query.force = true;
+	const { data, error, response } = await client.POST('/api/v1/rules/update', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/rules/rollback`: switches to the previous accepted version. */
+export async function rollbackRules(client: Client<paths> = api): Promise<RuleAction> {
+	const { data, error, response } = await client.POST('/api/v1/rules/rollback');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+// --- Assets endpoints -------------------------------------------------------
+
+/** `GET /api/v1/assets`: every asset with its networks, ordered by name. */
+export async function listAssets(client: Client<paths> = api): Promise<AssetList> {
+	const { data, error, response } = await client.GET('/api/v1/assets');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/assets/{id}`: one asset by id or name. */
+export async function getAsset(id: string, client: Client<paths> = api): Promise<Asset> {
+	const { data, error, response } = await client.GET('/api/v1/assets/{id}', {
+		params: { path: { id } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/assets`: create one asset (admin). */
+export async function createAsset(
+	body: AssetInput,
+	client: Client<paths> = api
+): Promise<Asset> {
+	const { data, error, response } = await client.POST('/api/v1/assets', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PUT /api/v1/assets/{id}`: replace one asset (admin). */
+export async function updateAsset(
+	id: string,
+	body: AssetInput,
+	client: Client<paths> = api
+): Promise<Asset> {
+	const { data, error, response } = await client.PUT('/api/v1/assets/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/assets/{id}`: alias of PUT with the full asset body (admin). */
+export async function patchAsset(
+	id: string,
+	body: AssetInput,
+	client: Client<paths> = api
+): Promise<Asset> {
+	const { data, error, response } = await client.PATCH('/api/v1/assets/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/assets/{id}`: 204 only counts as deleted (admin). */
+export async function deleteAsset(id: string, client: Client<paths> = api): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/assets/{id}', {
+		params: { path: { id } }
+	});
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+/** `POST /api/v1/assets/{id}/networks`: assign a network (admin). */
+export async function addAssetNetwork(
+	id: string,
+	body: AssetNetworkInput,
+	client: Client<paths> = api
+): Promise<AssetNetwork> {
+	const { data, error, response } = await client.POST('/api/v1/assets/{id}/networks', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/assets/{id}/networks/{network_id}`: 204 only (admin). */
+export async function removeAssetNetwork(
+	id: string,
+	networkId: string,
+	client: Client<paths> = api
+): Promise<void> {
+	const { error, response } = await client.DELETE(
+		'/api/v1/assets/{id}/networks/{network_id}',
+		{ params: { path: { id, network_id: networkId } } }
+	);
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+// --- Sensor endpoints -------------------------------------------------------
+
+/** `GET /api/v1/sensor`: sensor identity, pipeline counters and dependency state. */
+export async function getSensor(client: Client<paths> = api): Promise<Sensor> {
+	const { data, error, response } = await client.GET('/api/v1/sensor');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
 }

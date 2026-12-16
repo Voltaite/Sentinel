@@ -9,12 +9,13 @@ export function formatNumber(value: number): string {
 
 /**
  * Format an ISO-8601 timestamp as `YYYY-MM-DD HH:MM:SS UTC`.
- * Returns `invalid` when the input cannot be parsed.
+ * Returns an em dash when the input is empty or cannot be parsed.
  */
 export function formatTimestamp(iso: string): string {
+	if (!iso) return '—';
 	const date = new Date(iso);
 	if (Number.isNaN(date.getTime())) {
-		return 'invalid';
+		return '—';
 	}
 	return date
 		.toISOString()

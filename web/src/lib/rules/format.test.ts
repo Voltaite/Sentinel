@@ -1,0 +1,99 @@
+import { describe, expect, it } from 'vitest';
+
+import { ApiError, type RulesStatus } from '../api/client';
+import {
+	canManageRules,
+	ruleActionErrorMessage,
+	rulesReadOnlyReason,
+	shouldPollRules,
+	sourceStatusMeta,
+	taskKindLabel,
+	taskStateMeta,
+	updateStatusMeta
+} from './format';
+
+function statusWithTask(state: string): RulesStatus {
+	return {
+		enabled: false,
+		current_version: 'v1',
+		rules: 10,
+		sources: [],
+		next_scheduled: null,
+		next_retry: null,
+		consecutive_failures: 0,
+		last_error: null,
+		last_update: null,
+		task: {
+			id: 't-1',
+			kind: 'update',
+			state,
+			check: false,
+			started_at: '2026-12-16T00:00:00Z',
+			finished_at: null,
+			message: null,
+			version: null
+		}
+	};
+}
+
+describe('rule status mapping', () => {
+	it('maps source statuses to Chinese labels', () => {
+		expect(sourceStatusMeta('success').label).toBe('正常');
+		expect(sourceStatusMeta('not-modified').label).toBe('未变更');
+		expect(sourceStatusMeta('cached').label).toBe('缓存回退');
+		expect(sourceStatusMeta('failed').label).toBe('失败');
+		expect(sourceStatusMeta('disabled').label).toBe('已禁用');
+		expect(sourceStatusMeta('unknown').label).toBe('未知');
+		expect(sourceStatusMeta('weird').label).toBe('weird');
+	});
+
+	it('maps update and task states and task kinds', () => {
+		expect(updateStatusMeta('success').label).toBe('成功');
+		expect(updateStatusMeta('partial').label).toBe('部分成功');
+		expect(updateStatusMeta('rolled-back').label).toBe('已回滚');
+		expect(taskStateMeta('running').label).toBe('进行中');
+		expect(taskStateMeta('failed').label).toBe('失败');
+		expect(taskKindLabel('update')).toBe('规则更新');
+		expect(taskKindLabel('check')).toBe('规则检查');
+		expect(taskKindLabel('rollback')).toBe('规则回滚');
+	});
+
+	it('polls only while a task is running', () => {
+		expect(shouldPollRules(statusWithTask('running'))).toBe(true);
+		expect(shouldPollRules(statusWithTask('success'))).toBe(false);
+		expect(shouldPollRules(statusWithTask('failed'))).toBe(false);
+		expect(shouldPollRules(null)).toBe(false);
+		expect(shouldPollRules(undefined)).toBe(false);
+	});
+});
+
+describe('rule permissions and action errors', () => {
+	it('allows rule actions only for effective_role=admin', () => {
+		expect(canManageRules({ effective_role: 'admin' })).toBe(true);
+		expect(canManageRules({ effective_role: 'analyst' })).toBe(false);
+		expect(canManageRules({ effective_role: 'viewer' })).toBe(false);
+		expect(canManageRules(null)).toBe(false);
+		expect(rulesReadOnlyReason({ effective_role: 'viewer' })).toContain('只读');
+		expect(rulesReadOnlyReason({ effective_role: 'analyst' })).toContain('分析员');
+		expect(rulesReadOnlyReason(null)).toContain('未登录');
+		expect(rulesReadOnlyReason({ effective_role: 'admin' })).toBe('');
+	});
+
+	it('explains 409 busy, 403 forbidden and other failures in Chinese', () => {
+		const busy = ruleActionErrorMessage(
+			new ApiError(409, 'conflict', 'a rule update is already running (task abc)')
+		);
+		expect(busy).toContain('正在运行');
+		expect(busy).toContain('task abc');
+		expect(ruleActionErrorMessage(new ApiError(409, 'conflict', ''))).toContain('已有规则');
+		expect(ruleActionErrorMessage(new ApiError(403, 'forbidden', 'no'))).toContain('仅管理员');
+		expect(ruleActionErrorMessage(new ApiError(403, 'csrf_failed', 'token mismatch'))).toBe(
+			'凭证已过期，请刷新页面或重新登录'
+		);
+		expect(ruleActionErrorMessage(new ApiError(403, 'other', 'no'))).toContain('无权');
+		expect(ruleActionErrorMessage(new ApiError(503, 'unavailable', 'x'))).toContain('ClickHouse');
+		expect(ruleActionErrorMessage(new ApiError(400, 'invalid_argument', 'bad'))).toContain(
+			'HTTP 400'
+		);
+	});
+});

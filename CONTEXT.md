@@ -43,11 +43,11 @@
 
 - keyset 查询的 `SELECT` 用不到 `ORDER BY` 前缀优化（当前数据量与排序已够用）。
 - 仓库缺 `LICENSE` 文件（Cargo 元数据已声明 Apache-2.0）。
-- spool 计数（含 `spool_corrupt_files`）已进 `telemetry::Snapshot`，但
-  `/api/v1/sensor` 和 WebUI 尚未接线（下一片做）。
 
 ## 已还的 P1 债
 
+- spool 计数（含 `spool_corrupt_files`）已进 `telemetry::Snapshot`，并已在
+  `/api/v1/sensor` 与 WebUI `/sensor` 展示（P3 S7）。
 - `storage.clickhouse.flush_interval_ms` 已实现：常驻 writer 按间隔定时 flush（回放仍按 `flush_max_rows`/结束落盘）。
 - EVE 单行长度上限已实现（`ingest.eve_max_line_bytes`，默认 1 MiB，超长行丢弃并计数）。
 - `schema_migrations` 并发去重已实现：ClickHouse 侧 owner 租约锁 + `SELECT DISTINCT version`。
@@ -400,8 +400,10 @@
 - **应用壳与路由**：浅色驾驶舱（中文优先、顶部栏 + 侧栏 + 窄屏换行导航，
   无横向滚动）；`/` 重定向 `/alerts`；`/alerts` 只调用真实 `listAlerts`，
   首屏错误与“加载更多”错误分离：加载更多失败保留已加载列表与
-  `nextCursor`，底部显示可重试错误条，重试走 `loadMore()`。`/dashboard`、
-  `/rules`、`/assets`、`/sensor`、`/settings` 为建设中占位页。mock 数据文件
+  `nextCursor`，底部显示可重试错误条，重试走 `loadMore()`。S1 时
+  `/dashboard`、`/rules`、`/assets`、`/sensor`、`/settings` 为建设中占位页；
+  后续 `/dashboard`（S5）与 `/rules`、`/assets`、`/sensor`（S7）已接入真实数据，
+  `/settings` 仍为建设中占位。mock 数据文件
   `web/src/lib/mock/alerts.ts` 已删除，不再在 API 失败时保留或显示 mock。
 - **检查与单测**：`web` 增加 `svelte-check` 依赖、`pnpm check` 脚本，并在
   `scripts/ci.sh web` 阶段先 `svelte-kit sync` 再 `svelte-check`。Vitest 保持
@@ -409,8 +411,9 @@
   竞态、错误体与 Retry-After 解析、session 的 401/500、登出失败、开放模式
   匿名身份，以及登录表单校验/重定向/错误文案。
 - **已知缺口**：Vitest 为 node 环境，暂无 DOM 或 Svelte 组件测试；浏览器
-  E2E 与 1920/1440/1080/720 响应式视觉验收留到 S8；`dashboard` 等占位页
-  未接真实数据与操作；`/alerts` 的筛选、详情与 triage 在 S3 接入（见下方
+  E2E 与 1920/1440/1080/720 响应式视觉验收留到 S8；S1 时 `dashboard` 等占位页
+  未接真实数据与操作，后续 `/dashboard` 在 S5、`/rules`/`/assets`/`/sensor` 在
+  S7 接入，`/settings` 仍为占位；`/alerts` 的筛选、详情与 triage 在 S3 接入（见下方
   「P3 S3 告警 triage」）。
 
 ## P3 S3 告警 triage（S3，已完成切片）
@@ -536,3 +539,76 @@
   为 node 环境，图表未做 DOM/浏览器渲染与 1920/1440/1080/720 视觉验收；ECharts
   全量 chunk 触发构建 >500 kB 体积提示（仅图表挂载时动态加载）；动态 import
   失败重试按钮没有 DOM 测试。
+
+## P3 S7 规则、资产与传感器页（S7，已完成切片）
+
+- **路由与导航**：`/rules`、`/assets`、`/sensor` 从 `PlaceholderPage` 换成真实
+  API 页面，`nav.ts` 去掉这三项的 `pending` 标记；`/settings` 仍为建设中占位。
+  三页沿用浅色驾驶舱样式（白卡片、slate 边框、中文标签、窄屏卡片降级无页面
+  级横向滚动），请求统一走 `client.ts` 的 `createApiClient` fetch 包装
+  （CSRF、Bearer、401 epoch 语义未改）。
+- **规则页 `/rules`**：并行请求 `GET /api/v1/rules` 与
+  `GET /api/v1/rules/sources`；展示 `enabled`、`current_version`、`rules`、
+  `next_scheduled`、`next_retry`、`consecutive_failures`、`last_error`、
+  `last_update`（status/version/message/rules/added/removed/changed）和
+  `task`（kind/state/check/started_at/finished_at/id/version/message）。
+  源表展示后端实际字段 `name/url/enabled/status/rules/last_success/message/
+  consecutive_failures/next_retry`。更新按钮调用
+  `POST /api/v1/rules/update`，可选 `check=true`（只读检查）与 `force=true`
+  （跳过最小规则比例检查）；回滚按钮两步确认后调用
+  `POST /api/v1/rules/rollback`。操作均按 `effective_role === admin` 判定，
+  非 admin 禁用按钮并显示只读原因；后台任务 `state=running` 时每 1.5s 轮询
+  `GET /rules`，组件销毁清理定时器。409 显示已有任务运行；403 `csrf_failed`
+  复用 `describeApiError` 的凭证过期文案，仅 403 `forbidden` 提示仅管理员；
+  其余错误用中文 `describeApiError`。操作后重新拉取状态与源列表。
+- **规则契约缺口（页面显式标注“后端暂未提供”）**：没有版本历史列表/可用
+  回滚版本查询接口；逐条规则 diff 明细/规则级历史后端仅有 `last_update` 的
+  `rules`/`added`/`removed`/`changed` 计数与 `task.message` 摘要；没有
+  本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立源类型字段；任务状态
+  为进程内状态，重启丢失。
+- **资产页 `/assets`**：`GET /api/v1/assets` 一次返回全部资产（后端无分页
+  参数），按后端顺序展示名称、类型、关键级别、group/owner/tags/description
+  与网段；新增/编辑用 `POST /assets` 与 `PUT /assets/{id}`（`client.ts` 同时
+  提供 `patchAsset` 覆盖 PATCH 别名），删除与移除网段均为两步确认，追加网段用
+  `POST /assets/{id}/networks`，移除用
+  `DELETE /assets/{id}/networks/{network_id}`，DELETE 仅 204 视为成功。写操作
+  仅 `effective_role === admin` 可用，其他角色显示只读提示并禁用写按钮与表单。
+  `web/src/lib/assets/model.ts` 校验名称必填、`asset_type`/`criticality` 枚举
+  （与后端一致）、IPv4/IPv6/CIDR 按后端 `normalize_cidr` 形状校验（支持裸 IP
+  默认 /32 或 /128、前缀范围、IPv4-mapped IPv6）。后端 400 会返回
+  `field:"name"`/`"asset_type"`/`"criticality"`/`"cidr"`，前端映射到对应
+  表单字段；未知字段或 `field:"body"`（如 `AssetError::Invalid` 通用错误）
+  作为表单/页级中文错误展示，409/404/403 用中文文案。标签输入按逗号/中文
+  逗号/换行拆分，但编辑已有资产时表单保留原始 `tags` 数组，仅当当前输入与
+  初始显示文本不同时才重新拆分（改回原文本仍保留原数组），避免含逗号/换行
+  的标签被静默拆坏。保存/删除/网段变更进行中时冻结卡片级新增/编辑/删除与
+  网段操作按钮，并禁用资产表单的输入/提交/取消；`saveAsset` 入口同样拒绝
+  并发提交；保存成功仅在 `editor.key` 仍是发起请求的那一份时才关闭表单，
+  避免旧请求返回关掉新打开的编辑表单。
+- **传感器页 `/sensor`**：`GET /api/v1/sensor` 全部实际字段按采集、EVE 管线、
+  spool、存储/PCAP 分组展示，提供总体健康徽标（storage/schema/ingest/eve）、
+  `eve_connected`、ClickHouse 与 schema 徽标、队列与 spool 占用进度条、累计
+  计数器告警着色、`pcap=null` 空态；全部原始响应折叠为 JSON。支持手动刷新
+  与 3/5/10 秒可选自动轮询（默认关闭），`$effect` 清理 interval，组件销毁
+  废弃在途请求；旧数据刷新失败保留当前内容并显示错误条。页面在渲染前对
+  `capture`/`ingest`/`spool`/`storage`（以及非 null 的 `pcap`）做最小存在性
+  判断，异常响应显示结构异常提示与原始 JSON 而不整页崩溃；`formatTimestamp`
+  对空/无效时间显示为“—”。指标格式、结构检查与健康判定纯函数在
+  `web/src/lib/sensor/format.ts`。
+- **传感器契约缺口（页面显式标注）**：后端未提供瞬时 pps、带宽、EVE 延迟、
+  磁盘剩余空间字段；页面“平均包速率”由累计 `kernel_packets` ÷
+  `capture.uptime_seconds` 推算，丢包占比同样基于累计计数；磁盘只展示 spool
+  `bytes/max_bytes` 与 `files/max_files` 预算占用。
+- **技术债**：`/api/v1/sensor` 的 u64 计数器按 JSON number 传输，超过 2^53
+  时会在浏览器丢失精度（后端未改为字符串）；无效/空时间戳目前统一显示
+  “—”，不区分“字段缺失”与“格式无效”。
+- **测试**：新增 `assets/model.test.ts`（CIDR/IPv4/IPv6 校验、表单/网段校验、
+  标签原样保留与改动后拆分、请求体映射、真实 `body`/`cidr` 400 错误映射、
+  admin 权限与变更忙碌判定）、`rules/format.test.ts`（源/更新/任务状态映射、
+  轮询判定、`effective_role` 权限、409/403 forbidden/csrf_failed 文案）、
+  `sensor/format.test.ts`（健康判定、结构缺块检查、轮询 tick 判定、比例/速率/
+  uptime/队列与 spool 计算）、`api/resources.test.ts`（规则/资产/传感器端点
+  URL、`check=true`/`force=true` 查询参数、POST/PUT/PATCH/网段请求 body、
+  CSRF 与 rollback CSRF、401 epoch 上报、DELETE 204 语义与错误信封）。
+  `svelte-check` 0 errors，仅保留原有 `AlertDrawer.svelte` 的 2 个警告；Vitest
+  保持 node 环境，无浏览器 E2E。
