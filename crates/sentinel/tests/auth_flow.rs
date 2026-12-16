@@ -31,6 +31,7 @@ async fn state_with_config(store: SqliteStore, config: Config) -> AppState {
             .await
             .expect("the client is lazy and does not connect eagerly"),
     );
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
     AppState {
         auth: AuthState::new(store, config.auth.clone()),
         config: Arc::new(config),
@@ -38,6 +39,7 @@ async fn state_with_config(store: SqliteStore, config: Config) -> AppState {
         started: Instant::now(),
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
+        settings,
     }
 }
 

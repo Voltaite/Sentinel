@@ -36,6 +36,7 @@ async fn state(store: SqliteStore) -> AppState {
             .await
             .expect("the client is lazy and does not connect eagerly"),
     );
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
     AppState {
         auth: AuthState::new(store, config.auth.clone()),
         config: Arc::new(config),
@@ -43,6 +44,7 @@ async fn state(store: SqliteStore) -> AppState {
         started: Instant::now(),
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
+        settings,
     }
 }
 
@@ -408,9 +410,9 @@ async fn reads_are_open_to_every_role_and_settings_are_admin_only() {
         .oneshot(with_cookie(request, &admin))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["error"]["code"], "not_implemented");
+    assert_eq!(body["editable"], true);
 }
 
 #[tokio::test]
@@ -487,7 +489,13 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/assets/{id}/networks", &["post"]),
     ("/api/v1/assets/{id}/networks/{network_id}", &["delete"]),
     ("/api/v1/audit", &["get"]),
-    ("/api/v1/settings", &["get", "patch"]),
+    ("/api/v1/settings", &["get", "patch", "put"]),
+    ("/api/v1/settings/apply", &["post"]),
+    ("/api/v1/settings/versions", &["get"]),
+    ("/api/v1/settings/versions/{version}", &["get"]),
+    ("/api/v1/settings/rollback", &["post"]),
+    ("/api/v1/settings/export", &["get"]),
+    ("/api/v1/settings/import", &["post"]),
     ("/api/v1/settings/syslog/test", &["post"]),
     ("/api/v1/auth/login", &["post"]),
     ("/api/v1/auth/logout", &["post"]),
@@ -766,6 +774,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
     )
     .await
     .unwrap();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
     let app = router(AppState {
         auth: AuthState::new(sqlite, config.auth.clone()),
         config: Arc::new(config),
@@ -777,6 +786,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
         started: Instant::now(),
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
+        settings,
     });
     let admin = login(&app, "admin1").await;
 

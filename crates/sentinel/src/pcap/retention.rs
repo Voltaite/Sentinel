@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
@@ -214,8 +214,11 @@ pub async fn run_once(
 }
 
 /// Run retention until `stop` flips.
+///
+/// The settings are read from a shared lock on every pass so a settings apply
+/// can change retention thresholds without restarting the task.
 pub async fn run_loop(
-    settings: RetentionSettings,
+    settings: Arc<RwLock<RetentionSettings>>,
     index: Arc<dyn PcapIndex>,
     metrics: Arc<PcapMetrics>,
     mut stop: watch::Receiver<bool>,
@@ -228,7 +231,11 @@ pub async fn run_loop(
         if *stop.borrow() {
             return;
         }
-        match run_once(&settings, index.as_ref(), &metrics).await {
+        let snapshot = settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match run_once(&snapshot, index.as_ref(), &metrics).await {
             Ok(_) => {}
             Err(err) => {
                 metrics.record_retention_failure();

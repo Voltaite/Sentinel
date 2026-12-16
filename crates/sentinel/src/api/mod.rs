@@ -111,8 +111,19 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/audit", get(audit::list_audit))
         .route(
             "/settings",
-            get(settings::get_settings).patch(settings::patch_settings),
+            get(settings::get_settings)
+                .patch(settings::patch_settings)
+                .put(settings::replace_settings),
         )
+        .route("/settings/apply", post(settings::apply_settings))
+        .route("/settings/versions", get(settings::list_settings_versions))
+        .route(
+            "/settings/versions/{version}",
+            get(settings::get_settings_version),
+        )
+        .route("/settings/rollback", post(settings::rollback_settings))
+        .route("/settings/export", get(settings::export_settings))
+        .route("/settings/import", post(settings::import_settings))
         .route("/settings/syslog/test", post(settings::test_syslog))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
@@ -566,6 +577,19 @@ impl ApiError {
         }
     }
 
+    /// 500 for a configuration apply that failed after validation; the
+    /// previous configuration remains active and a rejected version is
+    /// recorded.
+    pub fn apply_failed(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "apply_failed",
+            message: message.into(),
+            field: None,
+            retry_after: None,
+        }
+    }
+
     /// 503 for a dependency that is down or too slow.
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
@@ -702,6 +726,13 @@ impl Modify for SecurityAddon {
         audit::list_audit,
         settings::get_settings,
         settings::patch_settings,
+        settings::replace_settings,
+        settings::apply_settings,
+        settings::list_settings_versions,
+        settings::get_settings_version,
+        settings::rollback_settings,
+        settings::export_settings,
+        settings::import_settings,
         settings::test_syslog
     ),
     components(schemas(
@@ -757,6 +788,16 @@ impl Modify for SecurityAddon {
         audit::AuditItem,
         settings::SettingsResponse,
         settings::SettingsRuleSource,
+        settings::SettingsFileState,
+        settings::SettingsFileHash,
+        settings::SettingsVersionItem,
+        settings::SettingsVersionListResponse,
+        settings::SettingsVersionDetail,
+        settings::SettingsApplyResponse,
+        settings::SettingsRollbackRequest,
+        settings::SettingsExportResponse,
+        crate::settings::SettingsPatch,
+        crate::settings::SettingsImportRequest,
         settings::SyslogTestResponse,
         auth::LoginRequest,
         auth::SessionResponse,
@@ -779,7 +820,7 @@ impl Modify for SecurityAddon {
         (name = "suppressions", description = "Alert suppression rules"),
         (name = "assets", description = "Asset inventory used for enrichment"),
         (name = "audit", description = "Security-relevant actions"),
-        (name = "settings", description = "Read-only configuration summary"),
+        (name = "settings", description = "Configuration desired state, apply, versions, rollback and drift"),
         (name = "auth", description = "Local login, sessions and API tokens")
     )
 )]
@@ -863,6 +904,12 @@ mod tests {
             "/api/v1/assets/{id}/networks",
             "/api/v1/audit",
             "/api/v1/settings",
+            "/api/v1/settings/apply",
+            "/api/v1/settings/versions",
+            "/api/v1/settings/versions/{version}",
+            "/api/v1/settings/rollback",
+            "/api/v1/settings/export",
+            "/api/v1/settings/import",
             "/api/v1/settings/syslog/test",
             "/api/v1/openapi.json",
             "/api/v1/auth/login",

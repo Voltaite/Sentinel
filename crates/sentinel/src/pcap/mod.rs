@@ -22,8 +22,9 @@ pub mod extract;
 pub mod retention;
 pub mod store;
 
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -204,11 +205,68 @@ impl ExtractQueue {
     }
 }
 
+/// Shared extraction/retention settings that can be hot-updated on apply.
+#[derive(Clone)]
+pub struct PcapRuntimeSettings {
+    /// Extractor settings snapshot, read per alert job.
+    pub extract: Arc<RwLock<ExtractSettings>>,
+    /// Retention settings snapshot, read per retention pass.
+    pub retention: Arc<RwLock<RetentionSettings>>,
+}
+
+impl PcapRuntimeSettings {
+    /// Copy both snapshots out of `config`.
+    #[must_use]
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            extract: Arc::new(RwLock::new(ExtractSettings::from_config(config))),
+            retention: Arc::new(RwLock::new(RetentionSettings::from_config(config))),
+        }
+    }
+
+    /// Directory the running extractor/retention loop is currently using.
+    #[must_use]
+    pub fn flows_dir(&self) -> PathBuf {
+        self.retention
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .flows_dir
+            .clone()
+    }
+
+    /// Update the hot-reloadable fields from `config`.
+    ///
+    /// `flows_dir` and the ring directory stay at the values the running
+    /// extractor/retention started with: changing them needs a restart so
+    /// historical `pcap` rows keep resolving and the ring path matches the
+    /// Suricata configuration. Those keys are reported as `needs_restart`.
+    pub fn update(&self, config: &Config) {
+        let fresh_extract = ExtractSettings::from_config(config);
+        let mut extract = self
+            .extract
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        extract.before_sec = fresh_extract.before_sec;
+        extract.after_sec = fresh_extract.after_sec;
+        extract.per_flow_max_bytes = fresh_extract.per_flow_max_bytes;
+
+        let fresh_retention = RetentionSettings::from_config(config);
+        let mut retention = self
+            .retention
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        retention.retention_days = fresh_retention.retention_days;
+        retention.max_bytes = fresh_retention.max_bytes;
+        retention.disk_high_watermark = fresh_retention.disk_high_watermark;
+    }
+}
+
 /// Running extractor plus retention job.
 pub struct PcapService {
     queue: ExtractQueue,
     tasks: Vec<JoinHandle<()>>,
     metrics: Arc<PcapMetrics>,
+    settings: PcapRuntimeSettings,
 }
 
 impl PcapService {
@@ -238,26 +296,33 @@ impl PcapService {
             metrics: Arc::clone(&metrics),
         };
 
-        let extract_settings = ExtractSettings::from_config(config);
-        info!(
-            target: "sentinel::pcap",
-            "extracting from ring {} into {} ({}s before, {}s after, {} byte cap)",
-            extract_settings.ring_dir.display(),
-            extract_settings.flows_dir.display(),
-            extract_settings.before_sec,
-            extract_settings.after_sec,
-            extract_settings.per_flow_max_bytes
-        );
+        let settings = PcapRuntimeSettings::from_config(config);
+        {
+            let extract_settings = settings
+                .extract
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            info!(
+                target: "sentinel::pcap",
+                "extracting from ring {} into {} ({}s before, {}s after, {} byte cap)",
+                extract_settings.ring_dir.display(),
+                extract_settings.flows_dir.display(),
+                extract_settings.before_sec,
+                extract_settings.after_sec,
+                extract_settings.per_flow_max_bytes
+            );
+        }
 
         let worker = tokio::spawn(run_extractor(
             receiver,
-            extract_settings,
+            Arc::clone(&settings.extract),
             Arc::clone(&index),
             Arc::clone(&metrics),
             stop.clone(),
         ));
         let retention = tokio::spawn(retention::run_loop(
-            RetentionSettings::from_config(config),
+            Arc::clone(&settings.retention),
             index,
             Arc::clone(&metrics),
             stop,
@@ -267,6 +332,7 @@ impl PcapService {
             queue,
             tasks: vec![worker, retention],
             metrics,
+            settings,
         })
     }
 
@@ -280,6 +346,12 @@ impl PcapService {
     #[must_use]
     pub fn metrics(&self) -> Arc<PcapMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    /// Shared settings handle that `/settings/apply` can update in place.
+    #[must_use]
+    pub fn runtime_settings(&self) -> PcapRuntimeSettings {
+        self.settings.clone()
     }
 
     /// Wait for both jobs to observe the shutdown flag.
@@ -311,7 +383,7 @@ impl PcapService {
 
 async fn run_extractor(
     mut receiver: mpsc::Receiver<AlertJob>,
-    settings: ExtractSettings,
+    settings: Arc<RwLock<ExtractSettings>>,
     index: Arc<dyn PcapIndex>,
     metrics: Arc<PcapMetrics>,
     mut stop: watch::Receiver<bool>,
@@ -325,6 +397,10 @@ async fn run_extractor(
             _ = stop.changed() => break,
             job = receiver.recv() => {
                 let Some(job) = job else { break };
+                let settings = settings
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
                 match extract::extract_and_record(&settings, &job, index.as_ref(), &metrics).await {
                     Ok(ExtractResult::NoPackets) => {
                         metrics.record_no_packets();

@@ -3004,7 +3004,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Current configuration, read-only.",
+        "summary": "Current configuration summary, desired/applied state and drift.",
         "operationId": "get_settings",
         "responses": {
           "200": {
@@ -3036,6 +3036,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "SQLite read failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3047,13 +3057,43 @@
           }
         ]
       },
-      "patch": {
+      "put": {
         "tags": [
           "settings"
         ],
-        "summary": "Writing configuration from the API is not implemented yet.",
-        "operationId": "patch_settings",
+        "summary": "Alias of PATCH for clients that send the whole editable document (PLAN §7.4).",
+        "operationId": "replace_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
+          "200": {
+            "description": "Desired state updated (draft, not yet applied)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body or configuration value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Authentication required",
             "content": {
@@ -3074,8 +3114,402 @@
               }
             }
           },
-          "501": {
-            "description": "Configuration hot-reload is not implemented",
+          "500": {
+            "description": "SQLite or secret store failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Save a validated desired-state edit (partial merge); apply explicitly.",
+        "operationId": "patch_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Desired state updated (draft, not yet applied)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body or configuration value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may change settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite or secret store failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/apply": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Validate desired state, generate runtime files, record a version and apply.",
+        "operationId": "apply_settings",
+        "parameters": [
+          {
+            "name": "regenerate",
+            "in": "query",
+            "description": "Regenerate files even when no draft change is pending",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Configuration applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsApplyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter or configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may apply settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Apply failed; previous version preserved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/export": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Export the applied configuration as sanitized TOML (secrets are omitted).",
+        "operationId": "export_settings",
+        "responses": {
+          "200": {
+            "description": "Sanitized configuration export",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsExportResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may export settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite read failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/import": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Validate an imported configuration, store it as desired state and apply it.",
+        "operationId": "import_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Imported configuration applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsApplyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid TOML, secret key or configuration value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may import settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Apply failed; previous version preserved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/rollback": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Restore desired state from an applied/superseded version and apply it.",
+        "operationId": "rollback_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsRollbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Rollback applied as a new version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsApplyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may roll back settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Version is not applied/superseded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Apply failed; previous version preserved",
             "content": {
               "application/json": {
                 "schema": {
@@ -3101,7 +3535,7 @@
           "settings"
         ],
         "summary": "Send one test message to the configured syslog collector.",
-        "description": "Builds a throwaway [`crate::syslog::SyslogSender`] directly from the current\n`[syslog]` section, so the test exercises exactly the TLS/transport settings\nthe forwarder would use without starting a second [`crate::syslog::SyslogService`]\n(which would send an extra message when `send_test_on_start` is set). The\noutcome (success or failure) is written to `audit_log` as the row's result.",
+        "description": "Builds a throwaway [`crate::syslog::SyslogSender`] directly from the\ncurrently applied `[syslog]` section, so the test exercises exactly the\nTLS/transport settings the forwarder uses without starting a second\nservice. The outcome (success or failure) is written to `audit_log`.",
         "operationId": "test_syslog",
         "responses": {
           "200": {
@@ -3146,6 +3580,180 @@
           },
           "503": {
             "description": "The collector could not be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/versions": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Recent configuration versions, newest first.",
+        "operationId": "list_settings_versions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Configuration versions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsVersionListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may read settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/versions/{version}": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "One configuration version with its non-secret snapshot and diff.",
+        "operationId": "get_settings_version",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "path",
+            "description": "Version number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Configuration version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsVersionDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Version is not a number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may read settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -5691,22 +6299,688 @@
           }
         }
       },
+      "SettingsApplyResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/settings/apply` (and rollback/import) response.",
+        "required": [
+          "version",
+          "status",
+          "diff",
+          "applied_runtime",
+          "needs_restart",
+          "files",
+          "draft_pending",
+          "drift",
+          "drift_files",
+          "message"
+        ],
+        "properties": {
+          "applied_runtime": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Config keys applied to live runtime components."
+          },
+          "diff": {
+            "type": "string",
+            "description": "Diff against the previous applied configuration."
+          },
+          "draft_pending": {
+            "type": "boolean",
+            "description": "Whether desired still differs from the applied version."
+          },
+          "drift": {
+            "type": "boolean",
+            "description": "Drift state after apply (normally false)."
+          },
+          "drift_files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsFileState"
+            },
+            "description": "Per-file drift detail after apply."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsFileHash"
+            },
+            "description": "Generated files written by this version."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human readable summary."
+          },
+          "needs_restart": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Config keys whose change still needs a restart."
+          },
+          "source_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Version restored by a rollback; `null` for apply/import."
+          },
+          "status": {
+            "type": "string",
+            "description": "`applied`."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "New version number."
+          }
+        }
+      },
+      "SettingsExportResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/settings/export` response.",
+        "required": [
+          "format",
+          "exported_at",
+          "config_toml",
+          "secrets_configured"
+        ],
+        "properties": {
+          "config_toml": {
+            "type": "string",
+            "description": "Sanitized non-secret TOML configuration."
+          },
+          "exported_at": {
+            "type": "string",
+            "description": "Export time, RFC 3339."
+          },
+          "format": {
+            "type": "string",
+            "description": "Export format marker."
+          },
+          "secrets_configured": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Secret key names that were configured (values are never exported)."
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Applied version whose snapshot was exported, when one exists."
+          }
+        }
+      },
+      "SettingsFileHash": {
+        "type": "object",
+        "description": "One generated file hash recorded by an applied version.",
+        "required": [
+          "path",
+          "sha256"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Absolute path of the generated file."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Lower-case hex SHA-256."
+          }
+        }
+      },
+      "SettingsFileState": {
+        "type": "object",
+        "description": "One generated file tracked by the last applied version and its drift.",
+        "required": [
+          "path",
+          "expected_sha256",
+          "exists",
+          "drift"
+        ],
+        "properties": {
+          "actual_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Current SHA-256 on disk, `null` when the file is missing."
+          },
+          "drift": {
+            "type": "boolean",
+            "description": "`true` when the file is missing or differs from the applied hash."
+          },
+          "exists": {
+            "type": "boolean",
+            "description": "Whether the file exists on disk."
+          },
+          "expected_sha256": {
+            "type": "string",
+            "description": "SHA-256 recorded when the version was applied."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path of the generated file."
+          }
+        }
+      },
+      "SettingsImportRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/settings/import`.",
+        "required": [
+          "config_toml"
+        ],
+        "properties": {
+          "config_toml": {
+            "type": "string",
+            "description": "Complete configuration TOML (snapshot from export). Bootstrap keys\n(`paths.*`, `server.*`, `storage.sqlite.*`, `suricata.*`, `doctor.*`)\nmust match the configuration file and are rejected when changed.\nInline `storage.clickhouse.password` and `rules.sources[].auth_key`\nfollow the same mask rules as `secrets`: `\"***\"` keeps the current\nvalue, `\"\"` clears it and anything else sets it."
+          },
+          "secrets": {
+            "type": "object",
+            "description": "Write-only secret overrides/additions keyed by logical name, e.g.\n`storage.clickhouse.password` or `rules.sources.<name>.auth_key`.\n`\"***\"` keeps the current value, `\"\"` clears it, anything else sets it.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "SettingsPatch": {
+        "type": "object",
+        "description": "Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`.",
+        "properties": {
+          "auth_require_auth": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`auth.require_auth`.",
+            "default": null
+          },
+          "auth_session_ttl_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`auth.session_ttl_minutes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "auth_token_ttl_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`auth.token_ttl_days`.",
+            "default": null,
+            "minimum": 0
+          },
+          "capture_interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Effective capture interface (`capture.interface`).",
+            "default": null
+          },
+          "capture_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`capture.mode`: `auto`, `af-xdp` or `af-packet`.",
+            "default": null
+          },
+          "capture_promisc": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`capture.promisc`.",
+            "default": null
+          },
+          "capture_ring_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`capture.ring_dir`.",
+            "default": null
+          },
+          "capture_threads": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`capture.threads`.",
+            "default": null,
+            "minimum": 0
+          },
+          "geoip_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`geoip.dir`.",
+            "default": null
+          },
+          "geoip_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`geoip.enabled`.",
+            "default": null
+          },
+          "geoip_warning_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`geoip.warning_days`.",
+            "default": null,
+            "minimum": 0
+          },
+          "ingest_accept_uids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "`ingest.accept_uids`.",
+            "default": null
+          },
+          "ingest_eve_max_line_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`ingest.eve_max_line_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "ingest_queue_capacity": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`ingest.queue_capacity`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_disk_high_watermark": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`pcap.disk_high_watermark`.",
+            "default": null
+          },
+          "pcap_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`pcap.enabled`.",
+            "default": null
+          },
+          "pcap_extract_after_sec": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`pcap.extract_after_sec`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_extract_before_sec": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`pcap.extract_before_sec`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_flows_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`pcap.flows_dir`.",
+            "default": null
+          },
+          "pcap_full_capture_ring": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`pcap.full_capture_ring`.",
+            "default": null
+          },
+          "pcap_max_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`pcap.max_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_per_flow_max_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`pcap.per_flow_max_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_retention_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`pcap.retention_days`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_ring_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`pcap.ring_dir`; empty string clears the override.",
+            "default": null
+          },
+          "rules_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rules.rules_dir`.",
+            "default": null
+          },
+          "rules_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`rules.enabled`.",
+            "default": null
+          },
+          "sensor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`sensor.id`.",
+            "default": null
+          },
+          "storage_clickhouse_flush_interval_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`storage.clickhouse.flush_interval_ms`.",
+            "default": null,
+            "minimum": 0
+          },
+          "storage_clickhouse_flush_max_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`storage.clickhouse.flush_max_rows`.",
+            "default": null,
+            "minimum": 0
+          },
+          "storage_clickhouse_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`storage.clickhouse.password`; write-only. `\"***\"` keeps the value,\nempty string clears it.",
+            "default": null
+          },
+          "storage_clickhouse_spool_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`storage.clickhouse.spool_dir`.",
+            "default": null
+          },
+          "storage_clickhouse_spool_max_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`storage.clickhouse.spool_max_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "storage_clickhouse_spool_max_files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`storage.clickhouse.spool_max_files`.",
+            "default": null,
+            "minimum": 0
+          },
+          "storage_clickhouse_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`storage.clickhouse.url`.",
+            "default": null
+          },
+          "storage_clickhouse_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`storage.clickhouse.user`.",
+            "default": null
+          },
+          "storage_database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`storage.clickhouse.database`.",
+            "default": null
+          },
+          "storage_operation_timeout_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`storage.clickhouse.operation_timeout_ms`.",
+            "default": null,
+            "minimum": 0
+          },
+          "syslog_alert_url_template": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`syslog.alert_url_template`.",
+            "default": null
+          },
+          "syslog_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`syslog.enabled`.",
+            "default": null
+          },
+          "syslog_facility": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`syslog.facility`.",
+            "default": null
+          },
+          "syslog_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`syslog.host`.",
+            "default": null
+          },
+          "syslog_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`syslog.port`.",
+            "default": null,
+            "minimum": 0
+          },
+          "syslog_protocol": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`syslog.protocol`: `tls`, `tcp` or `udp`.",
+            "default": null
+          },
+          "syslog_queue_capacity": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`syslog.queue_capacity`.",
+            "default": null,
+            "minimum": 0
+          },
+          "syslog_retry_attempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`syslog.retry_attempts`.",
+            "default": null,
+            "minimum": 0
+          },
+          "syslog_retry_backoff_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`syslog.retry_backoff_ms`.",
+            "default": null,
+            "minimum": 0
+          },
+          "syslog_send_test_on_start": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`syslog.send_test_on_start`.",
+            "default": null
+          },
+          "syslog_timeout_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`syslog.timeout_ms`.",
+            "default": null,
+            "minimum": 0
+          },
+          "syslog_tls_ca": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`syslog.tls_ca`; empty string clears it.",
+            "default": null
+          },
+          "syslog_tls_cert": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`syslog.tls_cert`; empty string clears it.",
+            "default": null
+          },
+          "syslog_tls_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`syslog.tls_key`; empty string clears it.",
+            "default": null
+          }
+        },
+        "additionalProperties": false
+      },
       "SettingsResponse": {
         "type": "object",
-        "description": "`GET /api/v1/settings` response: a flat view of the hot-reloadable and\noperationally interesting keys. Secrets are never included.",
+        "description": "`GET /api/v1/settings` response: writable configuration summary.\n\nSecret fields are returned only as a `***` mask or a configured boolean.",
         "required": [
           "editable",
           "note",
           "sensor_id",
           "capture_interface",
           "capture_mode",
+          "capture_threads",
+          "capture_promisc",
+          "capture_ring_dir",
           "ingest_queue_capacity",
           "ingest_eve_max_line_bytes",
+          "ingest_accept_uids",
           "pcap_enabled",
           "pcap_flows_dir",
           "pcap_retention_days",
           "pcap_max_bytes",
+          "pcap_disk_high_watermark",
           "pcap_per_flow_max_bytes",
+          "pcap_extract_before_sec",
+          "pcap_extract_after_sec",
+          "pcap_full_capture_ring",
           "rules_enabled",
           "rules_dir",
           "rule_sources",
@@ -5714,14 +6988,45 @@
           "syslog_host",
           "syslog_port",
           "syslog_protocol",
+          "syslog_facility",
+          "syslog_queue_capacity",
+          "syslog_timeout_ms",
+          "syslog_alert_url_template",
+          "syslog_send_test_on_start",
+          "syslog_retry_attempts",
+          "syslog_retry_backoff_ms",
           "auth_require_auth",
           "auth_session_ttl_minutes",
           "auth_token_ttl_days",
           "storage_clickhouse_url",
           "storage_database",
-          "storage_operation_timeout_ms"
+          "storage_clickhouse_user",
+          "storage_clickhouse_password",
+          "storage_clickhouse_password_configured",
+          "storage_operation_timeout_ms",
+          "storage_clickhouse_flush_interval_ms",
+          "storage_clickhouse_flush_max_rows",
+          "storage_clickhouse_spool_max_bytes",
+          "storage_clickhouse_spool_max_files",
+          "storage_clickhouse_spool_dir",
+          "geoip_enabled",
+          "geoip_dir",
+          "geoip_warning_days",
+          "draft_pending",
+          "diff",
+          "drift",
+          "drift_files",
+          "needs_restart"
         ],
         "properties": {
+          "applied_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Latest applied configuration version."
+          },
           "auth_require_auth": {
             "type": "boolean",
             "description": "Whether `/api/v1` requires a credential."
@@ -5746,9 +7051,65 @@
             "type": "string",
             "description": "Configured capture engine."
           },
+          "capture_promisc": {
+            "type": "boolean",
+            "description": "Promiscuous mode."
+          },
+          "capture_ring_dir": {
+            "type": "string",
+            "description": "Capture ring directory."
+          },
+          "capture_threads": {
+            "type": "integer",
+            "format": "int32",
+            "description": "AF_PACKET threads.",
+            "minimum": 0
+          },
+          "diff": {
+            "type": "string",
+            "description": "Diff between the latest applied snapshot and the desired state."
+          },
+          "draft_pending": {
+            "type": "boolean",
+            "description": "Whether the desired state differs from the latest applied version."
+          },
+          "drift": {
+            "type": "boolean",
+            "description": "Whether any generated file drifted from its applied hash."
+          },
+          "drift_files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsFileState"
+            },
+            "description": "Per-file drift detail."
+          },
           "editable": {
             "type": "boolean",
-            "description": "`false`: this deployment has no writable settings path yet."
+            "description": "`true`: configuration can be edited through `/api/v1/settings`."
+          },
+          "geoip_dir": {
+            "type": "string",
+            "description": "GeoIP database directory."
+          },
+          "geoip_enabled": {
+            "type": "boolean",
+            "description": "GeoIP enrichment switch."
+          },
+          "geoip_warning_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "GeoIP warning threshold in days.",
+            "minimum": 0
+          },
+          "ingest_accept_uids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "UIDs allowed to connect to the EVE socket."
           },
           "ingest_eve_max_line_bytes": {
             "type": "integer",
@@ -5762,17 +7123,52 @@
             "description": "Ingest queue capacity in rows.",
             "minimum": 0
           },
+          "last_applied_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the last version was applied, RFC 3339."
+          },
+          "needs_restart": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Config keys whose applied change needs a process restart."
+          },
           "note": {
             "type": "string",
-            "description": "Why `editable` is false and what to do instead."
+            "description": "How to apply an edit."
+          },
+          "pcap_disk_high_watermark": {
+            "type": "number",
+            "format": "double",
+            "description": "Stop extraction when the filesystem is this full."
           },
           "pcap_enabled": {
             "type": "boolean",
             "description": "Whether PCAP extraction is on."
           },
+          "pcap_extract_after_sec": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds kept after the trigger packet.",
+            "minimum": 0
+          },
+          "pcap_extract_before_sec": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds kept before the trigger packet.",
+            "minimum": 0
+          },
           "pcap_flows_dir": {
             "type": "string",
             "description": "Directory extracted captures are written to."
+          },
+          "pcap_full_capture_ring": {
+            "type": "boolean",
+            "description": "Full-traffic ring flag."
           },
           "pcap_max_bytes": {
             "type": "integer",
@@ -5791,6 +7187,13 @@
             "format": "int32",
             "description": "How long captures are kept.",
             "minimum": 0
+          },
+          "pcap_ring_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Explicit PCAP ring override, if any."
           },
           "rule_sources": {
             "type": "array",
@@ -5811,9 +7214,49 @@
             "type": "string",
             "description": "Configured `sensor.id`."
           },
+          "storage_clickhouse_flush_interval_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "ClickHouse flush interval.",
+            "minimum": 0
+          },
+          "storage_clickhouse_flush_max_rows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "ClickHouse flush batch size.",
+            "minimum": 0
+          },
+          "storage_clickhouse_password": {
+            "type": "string",
+            "description": "Write-only ClickHouse password placeholder: `***` when configured, `\"\"` otherwise."
+          },
+          "storage_clickhouse_password_configured": {
+            "type": "boolean",
+            "description": "Whether a ClickHouse password is configured."
+          },
+          "storage_clickhouse_spool_dir": {
+            "type": "string",
+            "description": "Spool directory."
+          },
+          "storage_clickhouse_spool_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spool byte budget.",
+            "minimum": 0
+          },
+          "storage_clickhouse_spool_max_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spool file budget.",
+            "minimum": 0
+          },
           "storage_clickhouse_url": {
             "type": "string",
             "description": "ClickHouse endpoint with any userinfo stripped."
+          },
+          "storage_clickhouse_user": {
+            "type": "string",
+            "description": "ClickHouse HTTP user."
           },
           "storage_database": {
             "type": "string",
@@ -5825,9 +7268,17 @@
             "description": "Timeout every API query uses.",
             "minimum": 0
           },
+          "syslog_alert_url_template": {
+            "type": "string",
+            "description": "Detail URL template."
+          },
           "syslog_enabled": {
             "type": "boolean",
             "description": "Whether syslog forwarding is on."
+          },
+          "syslog_facility": {
+            "type": "string",
+            "description": "Syslog facility name."
           },
           "syslog_host": {
             "type": "string",
@@ -5842,18 +7293,87 @@
           "syslog_protocol": {
             "type": "string",
             "description": "`tls`, `tcp` or `udp`."
+          },
+          "syslog_queue_capacity": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Syslog queue capacity.",
+            "minimum": 0
+          },
+          "syslog_retry_attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Send attempts per message.",
+            "minimum": 0
+          },
+          "syslog_retry_backoff_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "First retry delay in milliseconds.",
+            "minimum": 0
+          },
+          "syslog_send_test_on_start": {
+            "type": "boolean",
+            "description": "Send a test message on start."
+          },
+          "syslog_timeout_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "One send timeout in milliseconds.",
+            "minimum": 0
+          },
+          "syslog_tls_ca": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "CA bundle path, if configured."
+          },
+          "syslog_tls_cert": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client certificate path, if configured."
+          },
+          "syslog_tls_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client key path, if configured."
           }
         }
       },
+      "SettingsRollbackRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/settings/rollback` body.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Version to restore as desired state and apply as a new version."
+          }
+        },
+        "additionalProperties": false
+      },
       "SettingsRuleSource": {
         "type": "object",
-        "description": "One rule source in the read-only summary.",
+        "description": "One rule source in the settings summary.",
         "required": [
           "name",
           "url",
-          "enabled"
+          "enabled",
+          "auth_key_configured"
         ],
         "properties": {
+          "auth_key_configured": {
+            "type": "boolean",
+            "description": "Whether a write-only `auth_key` is configured for this source."
+          },
           "enabled": {
             "type": "boolean",
             "description": "Whether the source is switched on."
@@ -5865,6 +7385,189 @@
           "url": {
             "type": "string",
             "description": "Public URL (credentials and query strings stripped)."
+          }
+        }
+      },
+      "SettingsVersionDetail": {
+        "type": "object",
+        "description": "`GET /api/v1/settings/versions/{version}` response.",
+        "required": [
+          "id",
+          "version",
+          "status",
+          "diff",
+          "created_at",
+          "updated_at",
+          "files",
+          "secret_keys"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor user id, when known."
+          },
+          "actor_username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor username, when known."
+          },
+          "config_toml": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sanitized non-secret TOML snapshot."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When the attempt was recorded, RFC 3339."
+          },
+          "diff": {
+            "type": "string",
+            "description": "Line diff against the previous applied configuration."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsFileHash"
+            },
+            "description": "Generated files written by this version."
+          },
+          "id": {
+            "type": "string",
+            "description": "Row UUID."
+          },
+          "secret_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Secret keys configured when this version was applied."
+          },
+          "source_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Version this rollback/import was based on."
+          },
+          "status": {
+            "type": "string",
+            "description": "`applied`, `superseded` or `rejected`."
+          },
+          "status_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Apply summary or rejection reason."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "When the row was last updated, RFC 3339."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Version number."
+          }
+        }
+      },
+      "SettingsVersionItem": {
+        "type": "object",
+        "description": "One configuration version row.",
+        "required": [
+          "id",
+          "version",
+          "status",
+          "diff",
+          "created_at",
+          "updated_at",
+          "files"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor user id, when known."
+          },
+          "actor_username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor username, when known."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When the attempt was recorded, RFC 3339."
+          },
+          "diff": {
+            "type": "string",
+            "description": "Line diff against the previous applied configuration."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsFileHash"
+            },
+            "description": "Generated files written by this version."
+          },
+          "id": {
+            "type": "string",
+            "description": "Row UUID."
+          },
+          "source_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Version this rollback/import was based on."
+          },
+          "status": {
+            "type": "string",
+            "description": "`applied`, `superseded` or `rejected`."
+          },
+          "status_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Apply summary or rejection reason."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "When the row was last updated, RFC 3339."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic version number."
+          }
+        }
+      },
+      "SettingsVersionListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/settings/versions` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsVersionItem"
+            },
+            "description": "Versions, newest first."
           }
         }
       },
@@ -6487,7 +8190,7 @@
     },
     {
       "name": "settings",
-      "description": "Read-only configuration summary"
+      "description": "Configuration desired state, apply, versions, rollback and drift"
     },
     {
       "name": "auth",

@@ -62,6 +62,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
     )
     .await
     .unwrap();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
     router(AppState {
         auth: AuthState::new(store, config.auth.clone()),
         config: Arc::new(config),
@@ -73,6 +74,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         started: Instant::now(),
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
+        settings,
     })
 }
 
@@ -316,6 +318,7 @@ async fn dashboard_aggregates_empty_and_populated_windows() {
     .unwrap();
     let mut config = config();
     config.storage.clickhouse = clickhouse.clone();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
     let app = router(AppState {
         auth: AuthState::new(sqlite.clone(), config.auth.clone()),
         config: Arc::new(config),
@@ -323,6 +326,7 @@ async fn dashboard_aggregates_empty_and_populated_windows() {
         started: Instant::now(),
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
+        settings,
     });
     let viewer = login(&app, "viewer1").await;
 

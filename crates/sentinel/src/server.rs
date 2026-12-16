@@ -36,6 +36,7 @@ use crate::auth::{self, AuthState};
 use crate::config::Config;
 use crate::consumer;
 use crate::rules;
+use crate::settings::{HotAlertForwarder, SettingsRuntime};
 use crate::store::ClickHouseStore;
 use crate::store::SqliteStore;
 use crate::store::clickhouse_writer::{ClickHouseSink, Writer};
@@ -81,6 +82,8 @@ pub struct AppState {
     pub telemetry: Arc<Telemetry>,
     /// Users, sessions, API tokens and the audit log.
     pub auth: AuthState,
+    /// Configuration desired state, apply/rollback and hot runtime handles.
+    pub settings: Arc<SettingsRuntime>,
 }
 
 /// Static file origin, decided once at startup.
@@ -120,6 +123,23 @@ impl rules::RuleAlertSink for FanoutAlertSink {
                 if let Err(err) = result {
                     warn!(target: "sentinel::server", "rule alert sink task failed: {err}");
                 }
+            }
+        })
+    }
+}
+
+/// Rule-failure sink that always follows the current hot-swappable sender.
+struct HotRuleAlertSink {
+    forwarder: Arc<HotAlertForwarder>,
+}
+
+impl rules::RuleAlertSink for HotRuleAlertSink {
+    fn deliver<'a>(&'a self, alert: &'a rules::RuleAlert) -> rules::AlertFuture<'a> {
+        let forwarder = Arc::clone(&self.forwarder);
+        let alert = alert.clone();
+        Box::pin(async move {
+            if let Some(sender) = forwarder.current() {
+                sender.forward_rule_alert(&alert);
             }
         })
     }
@@ -220,6 +240,39 @@ async fn schema_retry_loop(
 pub async fn serve(config: Config) -> Result<()> {
     crate::logging::init_tracing();
 
+    // Local authentication state and the persisted configuration live in
+    // SQLite. Open and migrate it first so the effective configuration (which
+    // may have been changed through the API) is known before ClickHouse, the
+    // WebUI source and the listener are constructed. The SQLite path itself is
+    // bootstrap-only and never writable through settings.
+    let sqlite_path = &config.storage.sqlite.path;
+    let sqlite = SqliteStore::connect(sqlite_path)
+        .await
+        .with_context(|| format!("failed to open SQLite database {}", sqlite_path.display()))?;
+    sqlite
+        .migrate()
+        .await
+        .context("failed to migrate the SQLite schema")?;
+    match auth::cleanup_expired(sqlite.pool(), chrono::Utc::now()).await {
+        Ok((sessions, tokens)) if sessions + tokens > 0 => {
+            info!(
+                target: "sentinel::server",
+                "removed {sessions} expired session(s) and {tokens} expired API token(s)"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => warn!(
+            target: "sentinel::server",
+            "failed to clean up expired credentials at startup: {err}"
+        ),
+    }
+    let effective_config = crate::settings::initialize_for_serve(sqlite.pool(), &config)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("failed to load the stored configuration")?;
+    let auth = AuthState::new(sqlite, effective_config.auth.clone());
+
+    let config = Arc::new(effective_config);
     let store = Arc::new(
         ClickHouseStore::connect(&config.storage.clickhouse)
             .await
@@ -248,32 +301,7 @@ pub async fn serve(config: Config) -> Result<()> {
         .await
         .with_context(|| format!("failed to bind {bind}"))?;
 
-    // Local authentication state lives in SQLite. Open and migrate it before
-    // serving so a broken database fails startup instead of every login.
-    let sqlite_path = &config.storage.sqlite.path;
-    let sqlite = SqliteStore::connect(sqlite_path)
-        .await
-        .with_context(|| format!("failed to open SQLite database {}", sqlite_path.display()))?;
-    sqlite
-        .migrate()
-        .await
-        .context("failed to migrate the SQLite schema")?;
-    match auth::cleanup_expired(sqlite.pool(), chrono::Utc::now()).await {
-        Ok((sessions, tokens)) if sessions + tokens > 0 => {
-            info!(
-                target: "sentinel::server",
-                "removed {sessions} expired session(s) and {tokens} expired API token(s)"
-            );
-        }
-        Ok(_) => {}
-        Err(err) => warn!(
-            target: "sentinel::server",
-            "failed to clean up expired credentials at startup: {err}"
-        ),
-    }
-    let auth = AuthState::new(sqlite, config.auth.clone());
-
-    let config = Arc::new(config);
+    let settings_runtime = Arc::new(SettingsRuntime::new((*config).clone()));
     let telemetry = Arc::new(Telemetry::new(config.ingest.queue_capacity));
     let queue_capacity = usize::try_from(config.ingest.queue_capacity)
         .unwrap_or(usize::MAX)
@@ -285,6 +313,10 @@ pub async fn serve(config: Config) -> Result<()> {
     // false. The queue is handed to the writer below; extraction and retention
     // tasks shut down with `stop_rx`.
     let pcap = crate::pcap::PcapService::start(&config, Arc::clone(&store), stop_rx.clone());
+    settings_runtime.attach_pcap_settings(
+        pcap.as_ref()
+            .map(crate::pcap::PcapService::runtime_settings),
+    );
     let extract_queue = pcap.as_ref().map(crate::pcap::PcapService::queue);
     if let Some(metrics) = pcap.as_ref().map(crate::pcap::PcapService::metrics) {
         api::system::install_pcap_metrics(metrics);
@@ -312,12 +344,13 @@ pub async fn serve(config: Config) -> Result<()> {
     let alert_filter: Option<Arc<dyn crate::syslog::AlertFilter>> =
         suppression_filter.map(|filter| filter as Arc<dyn crate::syslog::AlertFilter>);
 
-    // Syslog forwarding: off unless `syslog.enabled`. The service owns its
-    // own stop signal (decoupled from the writer's `stop_rx`): the writer
-    // stops and flushes first, then `syslog.shutdown` asks the sender to drain
-    // the queue within SYSLOG_SHUTDOWN_TIMEOUT.
-    let syslog = crate::syslog::SyslogService::start(&config, Arc::clone(&telemetry), alert_filter);
-    let syslog_sender = syslog.as_ref().map(|service| service.sender().clone());
+    // Syslog forwarding: off unless `syslog.enabled`. The service lives behind
+    // `SettingsRuntime` so `settings/apply` can retarget it without a restart;
+    // the writer holds the stable `HotAlertForwarder` handle. Shutdown still
+    // drains the sender after the writer has stopped.
+    settings_runtime.enable_hot_runtime(Arc::clone(&telemetry), alert_filter);
+    settings_runtime.start_initial_syslog(&config).await;
+    let alert_forwarder: Arc<dyn crate::syslog::AlertForwarder> = settings_runtime.forwarder();
 
     let mut schema = tokio::spawn(schema_retry_loop(
         Arc::clone(&store),
@@ -331,13 +364,10 @@ pub async fn serve(config: Config) -> Result<()> {
         Arc::clone(&telemetry),
         stop_rx.clone(),
     ));
-    let forwarder = syslog_sender
-        .clone()
-        .map(|sender| Arc::new(sender) as Arc<dyn crate::syslog::AlertForwarder>);
     let mut writer = tokio::spawn(
         Writer::new(&config, sink, Arc::clone(&telemetry))
             .with_extract_queue(extract_queue)
-            .with_alert_forwarder(forwarder)
+            .with_alert_forwarder(Some(alert_forwarder))
             .run(receiver, stop_rx.clone()),
     );
     let mut rules_task = if config.rules.enabled {
@@ -345,14 +375,15 @@ pub async fn serve(config: Config) -> Result<()> {
             target: "sentinel::server",
             "rule updates are enabled; scheduling the daily run"
         );
-        let mut sinks: Vec<Arc<dyn rules::RuleAlertSink>> = vec![Arc::new(
-            rules::ClickHouseAlertSink::new(Arc::clone(&store), config.sensor.id.clone()),
-        )];
-        if let Some(sender) = &syslog_sender {
-            sinks.push(Arc::new(crate::syslog::SyslogRuleAlertSink::new(
-                sender.clone(),
-            )));
-        }
+        let sinks: Vec<Arc<dyn rules::RuleAlertSink>> = vec![
+            Arc::new(rules::ClickHouseAlertSink::new(
+                Arc::clone(&store),
+                config.sensor.id.clone(),
+            )),
+            Arc::new(HotRuleAlertSink {
+                forwarder: settings_runtime.forwarder(),
+            }),
+        ];
         let alert_sink: Arc<dyn rules::RuleAlertSink> = Arc::new(FanoutAlertSink { sinks });
         Some(tokio::spawn(rules::schedule::supervise(
             Arc::clone(&config),
@@ -372,6 +403,7 @@ pub async fn serve(config: Config) -> Result<()> {
         web,
         telemetry,
         auth,
+        settings: Arc::clone(&settings_runtime),
     };
 
     if config.auth.require_auth {
@@ -460,16 +492,12 @@ pub async fn serve(config: Config) -> Result<()> {
             }
         }
     }
-    // Drop the server's own sender clone after the writer and rule scheduler
-    // have stopped, so the syslog queue actually closes and the runner can
-    // exit as soon as it is empty (or at the shutdown deadline).
-    drop(syslog_sender);
-    if let Some(syslog) = syslog {
-        // The writer has stopped, so every alert it forwarded is already in
-        // the queue; the sender drains it before exiting (or aborts at the
-        // deadline and logs the leftover count).
-        syslog.shutdown(SYSLOG_SHUTDOWN_TIMEOUT).await;
-    }
+    // The writer and rule scheduler have stopped, so every alert forwarded is
+    // already in the syslog queue; the sender drains it before exiting (or
+    // aborts at the deadline and logs the leftover count).
+    settings_runtime
+        .shutdown_syslog(SYSLOG_SHUTDOWN_TIMEOUT)
+        .await;
     info!(target: "sentinel::server", "ingest tasks stopped");
 
     served

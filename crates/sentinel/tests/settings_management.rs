@@ -1,0 +1,2307 @@
+//! Configuration management: desired state, apply/rollback, versions, drift,
+//! write-only secrets, RBAC and CSRF over the real `/api/v1` router.
+//!
+//! Every test uses a temporary data/run/log tree and a temporary SQLite file
+//! under `std::env::temp_dir()`; nothing touches the host's `/var/lib` or
+//! `/run` paths.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use sentinel::auth::{self, AuthState, Role};
+use sentinel::config::Config;
+use sentinel::server::{AppState, WebSource, router};
+use sentinel::settings::{SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsRuntime};
+use sentinel::store::{ClickHouseStore, SqliteStore};
+use sentinel::telemetry::Telemetry;
+use tower::ServiceExt;
+
+const PASSWORD: &str = "correct horse battery staple";
+
+struct TempRoot {
+    path: PathBuf,
+}
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "sentinel-settings-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct TestApp {
+    app: Router,
+    root: TempRoot,
+    config: Config,
+    store: SqliteStore,
+    runtime: Arc<SettingsRuntime>,
+}
+
+fn test_config(root: &TempRoot) -> Config {
+    let mut config = Config::default();
+    config.auth.require_auth = true;
+    config.paths.data_dir = root.path.join("data");
+    config.paths.log_dir = root.path.join("log");
+    config.paths.run_dir = root.path.join("run");
+    config.paths.pcap_dir = root.path.join("pcap");
+    config.storage.sqlite.path = root.path.join("data").join("sentinel.db");
+    config.pcap.flows_dir = root.path.join("pcap").join("flows");
+    config.pcap.ring_dir = None;
+    config.rules.rules_dir = root.path.join("rules");
+    config.syslog.host = "127.0.0.1".to_owned();
+    config.syslog.port = 6514;
+    config
+}
+
+async fn test_app(tag: &str, _hot: bool) -> TestApp {
+    test_app_mode(tag, true).await
+}
+
+async fn test_app_mode(tag: &str, require_auth: bool) -> TestApp {
+    test_app_with_clickhouse(tag, require_auth, None).await
+}
+
+async fn test_app_with_clickhouse(
+    tag: &str,
+    require_auth: bool,
+    clickhouse_url: Option<String>,
+) -> TestApp {
+    let root = TempRoot::new(tag);
+    let mut config = test_config(&root);
+    config.auth.require_auth = require_auth;
+    if let Some(url) = clickhouse_url {
+        config.storage.clickhouse.url = url;
+    }
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    for (name, role) in [("admin1", Role::Admin), ("viewer1", Role::Viewer)] {
+        auth::create_user(
+            store.pool(),
+            name,
+            PASSWORD,
+            role,
+            auth::PasswordConfig {
+                memory_kib: 8,
+                iterations: 1,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let runtime = Arc::new(SettingsRuntime::new(config.clone()));
+    let telemetry = Arc::new(Telemetry::new(16));
+    runtime.enable_hot_runtime(Arc::clone(&telemetry), None);
+    runtime.attach_pcap_settings(Some(sentinel::pcap::PcapRuntimeSettings::from_config(
+        &config,
+    )));
+    let clickhouse = Arc::new(
+        ClickHouseStore::connect(&config.storage.clickhouse)
+            .await
+            .expect("lazy client"),
+    );
+    let app = router(AppState {
+        auth: AuthState::new(store.clone(), config.auth.clone()),
+        config: Arc::new(config.clone()),
+        store: clickhouse,
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry,
+        settings: Arc::clone(&runtime),
+    });
+    TestApp {
+        app,
+        root,
+        config,
+        store,
+        runtime,
+    }
+}
+
+fn json_request(method: &str, uri: &str, body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn get(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn post(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn login(app: &Router, user: &str) -> (String, String) {
+    let request = json_request(
+        "POST",
+        "/api/v1/auth/login",
+        serde_json::json!({ "username": user, "password": PASSWORD }),
+    );
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "login for {user}");
+    let raw = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let cookie = raw.split(';').next().unwrap().to_owned();
+    let secret = cookie.split_once('=').unwrap().1.to_owned();
+    let csrf = auth::csrf_token_for_session(&secret);
+    (cookie, csrf)
+}
+
+fn with_cookie(mut request: Request<Body>, cookie: &str, csrf: Option<&str>) -> Request<Body> {
+    if let Some(csrf) = csrf {
+        request.headers_mut().insert(
+            "x-csrf-token".parse::<header::HeaderName>().unwrap(),
+            csrf.parse().unwrap(),
+        );
+    }
+    request
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    request
+}
+
+async fn body_json(response: axum::http::Response<Body>) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+}
+
+async fn admin_call(
+    app: &TestApp,
+    cookie: &str,
+    csrf: &str,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> axum::http::Response<Body> {
+    let request = match body {
+        Some(body) => json_request(method, uri, body),
+        None => Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap(),
+    };
+    app.app
+        .clone()
+        .oneshot(with_cookie(request, cookie, Some(csrf)))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rbac_and_csrf_protect_every_settings_route() {
+    let test = test_app("rbac", false).await;
+
+    for request in [
+        get("/api/v1/settings"),
+        json_request("PATCH", "/api/v1/settings", serde_json::json!({})),
+        post("/api/v1/settings/apply"),
+        get("/api/v1/settings/versions"),
+        post("/api/v1/settings/rollback"),
+    ] {
+        let response = test.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+
+    let (viewer, viewer_csrf) = login(&test.app, "viewer1").await;
+    for (method, uri) in [
+        ("GET", "/api/v1/settings"),
+        ("GET", "/api/v1/settings/versions"),
+        ("GET", "/api/v1/settings/versions/1"),
+        ("GET", "/api/v1/settings/export"),
+        ("PATCH", "/api/v1/settings"),
+        ("PUT", "/api/v1/settings"),
+        ("POST", "/api/v1/settings/apply"),
+        ("POST", "/api/v1/settings/rollback"),
+        ("POST", "/api/v1/settings/import"),
+        ("POST", "/api/v1/settings/syslog/test"),
+    ] {
+        let request = json_request(method, uri, serde_json::json!({}));
+        let response = test
+            .app
+            .clone()
+            .oneshot(with_cookie(request, &viewer, Some(&viewer_csrf)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    // Cookie write without the CSRF header is rejected.
+    let request = json_request(
+        "PATCH",
+        "/api/v1/settings",
+        serde_json::json!({ "syslog_host": "127.0.0.2" }),
+    );
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(request, &admin, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "csrf_failed");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "127.0.0.2" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn patch_validates_persists_and_masks_secrets() {
+    let test = test_app("patch", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "syslog_host": "127.0.0.9",
+            "pcap_retention_days": 30,
+            "capture_mode": "af-packet",
+            "capture_interface": "eth9",
+            "geoip_warning_days": 20,
+            "storage_clickhouse_password": "s3cret-pass"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let raw = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(!raw.contains("s3cret-pass"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["editable"], true);
+    assert_eq!(body["syslog_host"], "127.0.0.9");
+    assert_eq!(body["pcap_retention_days"], 30);
+    assert_eq!(body["capture_mode"], "af-packet");
+    assert_eq!(body["storage_clickhouse_password"], "***");
+    assert_eq!(body["storage_clickhouse_password_configured"], true);
+    assert_eq!(body["draft_pending"], true);
+    assert!(body["diff"].as_str().unwrap().contains("127.0.0.9"));
+
+    // The SQLite desired state never contains the plaintext secret.
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains("s3cret-pass"));
+    assert!(desired_toml.contains("127.0.0.9"));
+
+    // GET does not leak the secret either.
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let raw = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(!raw.contains("s3cret-pass"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["storage_clickhouse_password"], "***");
+
+    // Sending the mask keeps the stored secret.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "storage_clickhouse_password": "***" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["storage_clickhouse_password_configured"], true);
+
+    // Empty string clears it.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "storage_clickhouse_password": "" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["storage_clickhouse_password"], "");
+    assert_eq!(body["storage_clickhouse_password_configured"], false);
+
+    // Invalid values return the standard envelope with a field.
+    for (payload, field) in [
+        (serde_json::json!({ "syslog_port": 0 }), "syslog.port"),
+        (
+            serde_json::json!({ "pcap_retention_days": 0 }),
+            "pcap.retention_days",
+        ),
+        (serde_json::json!({ "capture_mode": "xdp" }), "capture_mode"),
+        (
+            serde_json::json!({ "syslog_facility": "nope" }),
+            "syslog_facility",
+        ),
+        (serde_json::json!({ "not_a_key": true }), "body"),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "field {field}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["field"], field);
+    }
+
+    // PUT is an alias for the same partial merge.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PUT",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "127.0.0.10" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["syslog_host"], "127.0.0.10");
+    assert_eq!(body["pcap_retention_days"], 30);
+
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'settings.update' AND result = 'success'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert!(audit >= 4);
+}
+
+#[tokio::test]
+async fn apply_generates_files_versions_and_detects_drift() {
+    let test = test_app("apply", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "capture_interface": "eth9",
+            "syslog_host": "10.0.0.8",
+            "pcap_retention_days": 45
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["drift"], false);
+    let applied_runtime = body["applied_runtime"].as_array().unwrap();
+    assert!(applied_runtime.iter().any(|key| key == "syslog.host"));
+    assert!(
+        applied_runtime
+            .iter()
+            .any(|key| key == "pcap.retention_days")
+    );
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    assert!(needs_restart.iter().any(|key| key == "capture.interface"));
+
+    let suricata = test.root.path.join("run").join("suricata.yaml");
+    let generated = test.root.path.join("data").join("generated");
+    for path in [
+        suricata.clone(),
+        generated.join("rules-include.yaml"),
+        generated.join("retention-policy.json"),
+        generated.join("syslog.json"),
+        generated.join("sentinel.toml"),
+    ] {
+        assert!(path.is_file(), "missing generated file {}", path.display());
+    }
+    let suricata_text = std::fs::read_to_string(&suricata).unwrap();
+    assert!(suricata_text.contains("eth9"), "{suricata_text}");
+    let retention = std::fs::read_to_string(generated.join("retention-policy.json")).unwrap();
+    assert!(retention.contains("\"retention_days\": 45"), "{retention}");
+    let syslog = std::fs::read_to_string(generated.join("syslog.json")).unwrap();
+    assert!(syslog.contains("10.0.0.8"), "{syslog}");
+
+    // Version row records actor, time, result and generated file hashes.
+    let (status, actor, created, files): (String, Option<String>, String, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, actor_id, created_at, files FROM config_versions WHERE version = 1",
+        )
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "applied");
+    assert!(actor.is_some());
+    assert!(!created.is_empty());
+    let files: Vec<serde_json::Value> = serde_json::from_str(files.as_deref().unwrap()).unwrap();
+    assert!(files.len() >= 5);
+
+    // Runtime applied snapshot reflects the applied values.
+    assert_eq!(test.runtime.applied_config().capture_interface(), "eth9");
+    assert_eq!(test.runtime.applied_config().pcap.retention_days, 45);
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["drift"], false);
+    assert_eq!(body["draft_pending"], false);
+
+    // Hand-edit a generated file: drift becomes visible.
+    std::fs::write(&suricata, format!("{suricata_text}\n# manual edit\n")).unwrap();
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["drift"], true);
+    let drift_files = body["drift_files"].as_array().unwrap();
+    assert!(
+        drift_files
+            .iter()
+            .any(|file| file["path"] == suricata.display().to_string() && file["drift"] == true)
+    );
+
+    // Re-apply regenerates the files and creates a new version.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/apply?regenerate=true",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["version"], 2);
+    assert_eq!(body["drift"], false);
+    let restored = std::fs::read_to_string(&suricata).unwrap();
+    assert!(!restored.contains("# manual edit"));
+    assert_eq!(restored, suricata_text);
+
+    // Version 1 is now superseded; list and detail remain available.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions?limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["version"], 2);
+    assert_eq!(items[0]["status"], "applied");
+    assert_eq!(items[1]["version"], 1);
+    assert_eq!(items[1]["status"], "superseded");
+    assert!(items[0]["actor_id"].is_string());
+    assert!(items[0]["actor_username"].is_string());
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/1",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = body_json(response).await;
+    assert_eq!(detail["version"], 1);
+    assert!(detail["config_toml"].as_str().unwrap().contains("eth9"));
+    assert!(detail["diff"].as_str().unwrap().contains("eth9"));
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/999",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/not-a-number",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "version");
+}
+
+#[tokio::test]
+async fn failed_apply_keeps_the_previous_version_and_records_rejection() {
+    let test = test_app("failure", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "127.0.0.2" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["version"], 1);
+    let syslog_file = test
+        .root
+        .path
+        .join("data")
+        .join("generated")
+        .join("syslog.json");
+    let syslog_before = std::fs::read_to_string(&syslog_file).unwrap();
+    assert!(syslog_before.contains("127.0.0.2"));
+
+    // Prepare a draft change, then sabotage one generated target so the
+    // commit phase fails after files were prepared.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "127.0.0.3" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let suricata = test.root.path.join("run").join("suricata.yaml");
+    std::fs::remove_file(&suricata).unwrap();
+    std::fs::create_dir(&suricata).unwrap();
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "apply_failed");
+
+    // A rejected version is recorded and version 1 is still the active one.
+    let versions: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version, status FROM config_versions ORDER BY version")
+            .fetch_all(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        versions,
+        vec![(1, "applied".to_owned()), (2, "rejected".to_owned())]
+    );
+    let message: Option<String> =
+        sqlx::query_scalar("SELECT status_message FROM config_versions WHERE version = 2")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(message.unwrap().contains("configuration files"));
+
+    // Runtime and the other generated files still hold version 1.
+    assert_eq!(test.runtime.applied_config().syslog.host, "127.0.0.2");
+    assert_eq!(
+        std::fs::read_to_string(&syslog_file).unwrap(),
+        syslog_before
+    );
+
+    // Desired state is restored to the last applied version, not left broken.
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["syslog_host"], "127.0.0.2");
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+
+    let failure_audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'settings.apply' AND result = 'failure'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(failure_audit, 1);
+
+    // Remove the obstacle so TempRoot cleanup is straightforward.
+    let _ = std::fs::remove_dir(&suricata);
+}
+
+#[tokio::test]
+async fn rollback_restores_a_version_and_records_a_new_one() {
+    let test = test_app("rollback", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    for (host, expected_version) in [("127.0.0.2", 1), ("127.0.0.3", 2)] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(serde_json::json!({ "syslog_host": host })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response =
+            admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["version"], expected_version);
+    }
+    assert_eq!(test.runtime.applied_config().syslog.host, "127.0.0.3");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/rollback",
+        Some(serde_json::json!({ "version": 1 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["version"], 3);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(body["source_version"], 1);
+    assert_eq!(test.runtime.applied_config().syslog.host, "127.0.0.2");
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["syslog_host"], "127.0.0.2");
+    assert_eq!(body["applied_version"], 3);
+    assert_eq!(body["draft_pending"], false);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/3",
+        None,
+    )
+    .await;
+    let detail = body_json(response).await;
+    assert_eq!(detail["source_version"], 1);
+    assert!(
+        detail["config_toml"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.2")
+    );
+
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'settings.rollback' AND result = 'success'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit, 1);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/rollback",
+        Some(serde_json::json!({ "version": 999 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/rollback",
+        Some(serde_json::json!({ "version": 0 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn export_and_import_round_trip_without_leaking_secrets() {
+    let test = test_app("import", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "syslog_host": "10.0.0.5",
+            "storage_clickhouse_password": "topsecret-old"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Secret moved from pending to active with mode 0600.
+    let secret_file = test
+        .root
+        .path
+        .join("data")
+        .join("secrets")
+        .join("active")
+        .join("storage-clickhouse-password");
+    assert!(secret_file.is_file());
+    assert_eq!(
+        std::fs::read_to_string(&secret_file).unwrap(),
+        "topsecret-old"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&secret_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let raw = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(!raw.contains("topsecret-old"), "{raw}");
+    let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(export["version"], 1);
+    assert_eq!(export["format"], "sentinel-settings/v1");
+    assert!(
+        export["secrets_configured"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == SECRET_CLICKHOUSE_PASSWORD)
+    );
+    let toml = export["config_toml"].as_str().unwrap().to_owned();
+    assert!(toml.contains("10.0.0.5"));
+    let modified = toml.replace("host = \"10.0.0.5\"", "host = \"10.0.0.6\"");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": modified,
+            "secrets": { "storage.clickhouse.password": "topsecret-new" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let raw = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(!raw.contains("topsecret-new"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["version"], 2);
+    assert_eq!(test.runtime.applied_config().syslog.host, "10.0.0.6");
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        "topsecret-new"
+    );
+
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains("topsecret"));
+
+    // An invalid import leaves desired/runtime/version count unchanged.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": "[syslog]\nport = 0\n"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": modified,
+            "secrets": { "auth.password": "x" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "secrets");
+    let version_count: i64 = sqlx::query_scalar("SELECT count(*) FROM config_versions")
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(version_count, 2);
+
+    // A password embedded in imported TOML is moved into the secret store and
+    // never persisted in settings_desired.
+    let with_inline_secret = modified.replace("password = \"***\"", "password = \"inline-secret\"");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": with_inline_secret })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        "inline-secret"
+    );
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains("inline-secret"));
+
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action IN ('settings.export', 'settings.import')",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert!(audit >= 4);
+}
+
+#[tokio::test]
+async fn hot_apply_updates_syslog_sender_and_pcap_settings() {
+    let test = test_app("hot", true).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    // Attach PCAP runtime settings to exercise the retention hot path.
+    let pcap = sentinel::pcap::PcapRuntimeSettings::from_config(&test.config);
+    test.runtime.attach_pcap_settings(Some(pcap.clone()));
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "syslog_enabled": true,
+            "syslog_host": "127.0.0.1",
+            "syslog_port": 9,
+            "syslog_protocol": "udp",
+            "pcap_retention_days": 12,
+            "pcap_flows_dir": test.root.path.join("pcap").join("flows2").display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let applied = body["applied_runtime"].as_array().unwrap();
+    assert!(applied.iter().any(|key| key == "syslog.enabled"));
+    assert!(applied.iter().any(|key| key == "pcap.retention_days"));
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    assert!(needs_restart.iter().any(|key| key == "pcap.flows_dir"));
+    assert!(test.runtime.current_syslog_sender().is_some());
+    let retention = pcap.retention.read().unwrap().clone();
+    assert_eq!(retention.retention_days, 12);
+    assert_eq!(
+        retention.flows_dir,
+        test.root.path.join("pcap").join("flows")
+    );
+
+    // Disabling syslog on apply stops the sender without a restart.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_enabled": false })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(test.runtime.current_syslog_sender().is_none());
+
+    test.runtime
+        .shutdown_syslog(std::time::Duration::from_secs(1))
+        .await;
+}
+
+#[tokio::test]
+async fn open_mode_allows_anonymous_settings_writes() {
+    let test = test_app_mode("open", false).await;
+    let request = json_request(
+        "PATCH",
+        "/api/v1/settings",
+        serde_json::json!({ "syslog_host": "127.0.0.7" }),
+    );
+    let response = test.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = test
+        .app
+        .clone()
+        .oneshot(post("/api/v1/settings/apply"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["version"], 1);
+    let actors: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT actor_id FROM audit_log WHERE action IN ('settings.update', 'settings.apply')",
+    )
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert!(!actors.is_empty());
+    assert!(actors.iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn audit_failures_cover_syslog_409_and_bad_bodies() {
+    let test = test_app("auditfail", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/syslog/test",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    for (method, uri) in [
+        ("PATCH", "/api/v1/settings"),
+        ("POST", "/api/v1/settings/rollback"),
+        ("POST", "/api/v1/settings/import"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not json"))
+            .unwrap();
+        let response = test
+            .app
+            .clone()
+            .oneshot(with_cookie(request, &admin, Some(&csrf)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+    }
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/apply?regenerate=maybe",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    for action in [
+        "settings.syslog_test",
+        "settings.update",
+        "settings.rollback",
+        "settings.import",
+        "settings.apply",
+    ] {
+        let failures: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action = ? AND result = 'failure'",
+        )
+        .bind(action)
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+        assert!(failures >= 1, "missing failure audit for {action}");
+    }
+}
+
+#[tokio::test]
+async fn draft_pending_tracks_pending_secret_value_updates() {
+    let test = test_app("draftsecret", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "storage_clickhouse_password": "secret-old" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(body_json(response).await["draft_pending"], false);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "storage_clickhouse_password": "secret-new" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let raw = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(!raw.contains("secret-new"));
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["draft_pending"], true);
+    assert!(
+        body["diff"]
+            .as_str()
+            .unwrap()
+            .contains("# secret storage.clickhouse.password: updated (***)")
+    );
+    let secret_file = test
+        .root
+        .path
+        .join("data/secrets/active/storage-clickhouse-password");
+    assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "secret-old");
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "secret-new");
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(body_json(response).await["draft_pending"], false);
+}
+
+#[tokio::test]
+async fn partial_secret_commit_failure_preserves_previous_state() {
+    let test = test_app("partial", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let export = body_json(response).await;
+    let base_toml = export["config_toml"].as_str().unwrap().to_owned();
+    let rule_key = "rules.sources.et/open.auth_key";
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": {
+                "storage.clickhouse.password": "old-pass",
+                "rules.sources.et/open.auth_key": "old-key"
+            }
+        })),
+    )
+    .await;
+    let status = response.status();
+    let body_text = body_json(response).await.to_string();
+    assert_eq!(status, StatusCode::OK, "{body_text}");
+    let active = test.root.path.join("data/secrets/active");
+    let pass_file = active.join(SecretStore::file_name(SECRET_CLICKHOUSE_PASSWORD));
+    let rule_file = active.join(SecretStore::file_name(rule_key));
+    assert_eq!(std::fs::read_to_string(&pass_file).unwrap(), "old-pass");
+    assert_eq!(std::fs::read_to_string(&rule_file).unwrap(), "old-key");
+
+    // Replace the second active secret with a directory so preflight/compat
+    // backup for that file fails during the next import.
+    std::fs::remove_file(&rule_file).unwrap();
+    std::fs::create_dir(&rule_file).unwrap();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": {
+                "storage.clickhouse.password": "new-pass",
+                "rules.sources.et/open.auth_key": "new-key"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "apply_failed");
+    assert_eq!(
+        body["error"]["message"],
+        "configuration apply failed; previous version preserved"
+    );
+    assert_eq!(std::fs::read_to_string(&pass_file).unwrap(), "old-pass");
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        "old-pass"
+    );
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains("new-pass"));
+    let pending_files: Vec<_> = std::fs::read_dir(test.root.path.join("data/secrets/pending"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .collect();
+    assert!(
+        pending_files.is_empty(),
+        "pending secrets leaked: {pending_files:?}"
+    );
+    let versions: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version, status FROM config_versions ORDER BY version")
+            .fetch_all(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        versions,
+        vec![(1, "applied".to_owned()), (2, "rejected".to_owned())]
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&pass_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&active).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[tokio::test]
+async fn db_failure_restores_files_secrets_and_desired_state() {
+    let test = test_app("dbfail", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "syslog_host": "127.0.0.2",
+            "storage_clickhouse_password": "db-old-pass"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let syslog_file = test.root.path.join("data/generated/syslog.json");
+    let syslog_before = std::fs::read_to_string(&syslog_file).unwrap();
+    let suricata_file = test.root.path.join("run/suricata.yaml");
+    let suricata_before = std::fs::read_to_string(&suricata_file).unwrap();
+    let secret_file = test
+        .root
+        .path
+        .join("data/secrets/active/storage-clickhouse-password");
+
+    sqlx::query(
+        "CREATE TRIGGER block_applied BEFORE INSERT ON config_versions \
+         WHEN NEW.status = 'applied' AND NEW.version = 2 \
+         BEGIN SELECT RAISE(ABORT, 'simulated db failure'); END",
+    )
+    .execute(test.store.pool())
+    .await
+    .unwrap();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "syslog_host": "127.0.0.3",
+            "storage_clickhouse_password": "db-new-pass"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "apply_failed");
+    assert_eq!(
+        body["error"]["message"],
+        "configuration apply failed; previous version preserved"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&secret_file).unwrap(),
+        "db-old-pass"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&syslog_file).unwrap(),
+        syslog_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(&suricata_file).unwrap(),
+        suricata_before
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [&secret_file, &syslog_file, &suricata_file] {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                file.display()
+            );
+        }
+        for dir in [
+            test.root.path.join("data/generated"),
+            test.root.path.join("run"),
+        ] {
+            assert!(
+                !std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| { entry.file_name().to_string_lossy().starts_with('.') })
+            );
+        }
+    }
+    assert_eq!(test.runtime.applied_config().syslog.host, "127.0.0.2");
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        "db-old-pass"
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["syslog_host"], "127.0.0.2");
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["storage_clickhouse_password"], "***");
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(desired_toml.contains("127.0.0.2"));
+    assert!(!desired_toml.contains("127.0.0.3"));
+    let versions: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT version, status, status_message FROM config_versions ORDER BY version",
+    )
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(versions[0].0, 1);
+    assert_eq!(versions[0].1, "applied");
+    assert_eq!(versions[1].0, 2);
+    assert_eq!(versions[1].1, "rejected");
+    assert_eq!(
+        versions[1].2.as_deref(),
+        Some("cannot record configuration version")
+    );
+    let pending: Vec<_> = std::fs::read_dir(test.root.path.join("data/secrets/pending"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .collect();
+    assert!(pending.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_config_versions_rows_are_readable_but_not_rollbackable() {
+    let test = test_app("legacy", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    sqlx::query(
+        "INSERT INTO config_versions \
+         (id, version, diff, status, actor_id, created_at, updated_at) \
+         VALUES ('legacy-row', 1, ?, 'applied', NULL, \
+                 '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(
+        "--- applied\n+++ desired\n-url = \"https://legacy-user:legacy-pass@example.test/feed.rules?auth_key=legacy-key&format=rules\"\n+url = \"https://example.test/feed.rules\"\n",
+    )
+    .execute(test.store.pool())
+    .await
+    .unwrap();
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["items"][0]["version"], 1);
+    assert_eq!(body["items"][0]["status"], "applied");
+    assert_eq!(body["items"][0]["files"], serde_json::json!([]));
+    let raw = body.to_string();
+    assert!(!raw.contains("legacy-user"), "{raw}");
+    assert!(!raw.contains("legacy-pass"), "{raw}");
+    assert!(!raw.contains("legacy-key"), "{raw}");
+    assert!(
+        raw.contains("https://example.test/feed.rules?format=rules"),
+        "{raw}"
+    );
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/1",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = body_json(response).await;
+    assert_eq!(detail["config_toml"], serde_json::Value::Null);
+    assert_eq!(detail["secret_keys"], serde_json::json!([]));
+    assert_eq!(detail["status_message"], serde_json::Value::Null);
+    let raw = detail.to_string();
+    assert!(!raw.contains("legacy-user"), "{raw}");
+    assert!(!raw.contains("legacy-pass"), "{raw}");
+    assert!(!raw.contains("legacy-key"), "{raw}");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/rollback",
+        Some(serde_json::json!({ "version": 1 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = body_json(response).await;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no snapshot")
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let export = body_json(response).await;
+    assert_eq!(export["version"], serde_json::Value::Null);
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+}
+
+#[tokio::test]
+async fn get_and_export_are_read_only_before_first_mutation() {
+    let test = test_app("readonly", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM settings_desired")
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "GET/export must not initialise settings_desired");
+    assert!(!test.root.path.join("data/secrets").exists());
+}
+
+#[tokio::test]
+async fn import_rejects_bootstrap_keys_and_symlink_targets() {
+    let test = test_app("bootstrap", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let base_toml = body_json(response).await["config_toml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for (from, to, field) in [
+        (
+            "bind = \"127.0.0.1:8080\"".to_owned(),
+            "bind = \"0.0.0.0:18080\"".to_owned(),
+            "server.bind",
+        ),
+        (
+            format!("run_dir = \"{}\"", test.root.path.join("run").display()),
+            format!("run_dir = \"{}\"", test.root.path.join("evil").display()),
+            "paths.run_dir",
+        ),
+        (
+            "binary = \"/usr/bin/suricata\"".to_owned(),
+            "binary = \"/bin/true\"".to_owned(),
+            "suricata.binary",
+        ),
+    ] {
+        assert!(base_toml.contains(&from), "missing {from}");
+        let toml = base_toml.replace(&from, &to);
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "POST",
+            "/api/v1/settings/import",
+            Some(serde_json::json!({ "config_toml": toml })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["field"], field);
+    }
+
+    // A symlink at a generated target is refused without following or
+    // overwriting the outside file.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "127.0.0.2" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let suricata = test.root.path.join("run/suricata.yaml");
+    let outside = test.root.path.join("outside.txt");
+    std::fs::write(&outside, "outside-content").unwrap();
+    std::fs::remove_file(&suricata).unwrap();
+    std::os::unix::fs::symlink(&outside, &suricata).unwrap();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "127.0.0.3" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "apply_failed");
+    let message = body["error"]["message"].as_str().unwrap().to_owned();
+    assert!(!message.contains("outside"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "outside-content"
+    );
+    assert!(
+        std::fs::symlink_metadata(&suricata)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(body_json(response).await["syslog_host"], "127.0.0.2");
+}
+
+#[tokio::test]
+async fn import_masks_preserve_clear_and_never_store_asterisks() {
+    let test = test_app("masks", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let base_toml = body_json(response).await["config_toml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rule_key = "rules.sources.et/open.auth_key";
+    let pass_key = SECRET_CLICKHOUSE_PASSWORD;
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": { pass_key: "mask-pass", rule_key: "mask-key" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let active = test.root.path.join("data/secrets/active");
+    let pass_file = active.join(SecretStore::file_name(pass_key));
+    let rule_file = active.join(SecretStore::file_name(rule_key));
+    assert_eq!(std::fs::read_to_string(&pass_file).unwrap(), "mask-pass");
+    assert_eq!(std::fs::read_to_string(&rule_file).unwrap(), "mask-key");
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let export = body_json(response).await;
+    let export_toml = export["config_toml"].as_str().unwrap().to_owned();
+    assert!(export_toml.contains("password = \"***\""), "{export_toml}");
+    assert!(!export_toml.contains("mask-pass"));
+
+    // Inline "***" plus omitted secrets keeps both values.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": export_toml })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&pass_file).unwrap(), "mask-pass");
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        "mask-pass"
+    );
+    let with_auth_mask = export_toml.replace(
+        "name = \"et/open\"",
+        "name = \"et/open\"\nauth_key = \"***\"",
+    );
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": with_auth_mask })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&rule_file).unwrap(), "mask-key");
+    assert!(
+        test.runtime
+            .applied_config()
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .as_deref()
+            == Some("mask-key")
+    );
+
+    // request.secrets "***" keeps the values as well.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": { pass_key: "***", rule_key: "***" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&pass_file).unwrap(), "mask-pass");
+    assert_eq!(std::fs::read_to_string(&rule_file).unwrap(), "mask-key");
+    assert!(!std::fs::read_to_string(&pass_file).unwrap().contains("***"));
+    assert!(!std::fs::read_to_string(&rule_file).unwrap().contains("***"));
+
+    // Explicit empty strings clear the configured values and remove files.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": export_toml,
+            "secrets": { pass_key: "", rule_key: "" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!pass_file.exists());
+    assert!(!rule_file.exists());
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        ""
+    );
+    assert!(
+        test.runtime
+            .applied_config()
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .is_none()
+    );
+
+    // Inline empty strings in TOML also clear configured values.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": { pass_key: "inline-clear-pass", rule_key: "inline-clear-key" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(&pass_file).unwrap(),
+        "inline-clear-pass"
+    );
+    let inline_clear =
+        export_toml.replace("name = \"et/open\"", "name = \"et/open\"\nauth_key = \"\"");
+    let inline_clear = inline_clear.replace("password = \"***\"", "password = \"\"");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": inline_clear })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!pass_file.exists());
+    assert!(!rule_file.exists());
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        ""
+    );
+}
+
+#[tokio::test]
+async fn import_rejects_url_credentials_and_source_collisions() {
+    let test = test_app("urls", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let base_toml = body_json(response).await["config_toml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let original_url = "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz";
+    assert!(base_toml.contains(original_url));
+    let bad_url = base_toml.replace(
+        original_url,
+        "https://user:secretpw@example.test/feed.rules?auth_key=leak",
+    );
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": bad_url })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let raw = body_json(response).await.to_string();
+    assert!(!raw.contains("secretpw"), "{raw}");
+    assert!(!raw.contains("leak"), "{raw}");
+
+    let colliding_names = base_toml
+        .replace("name = \"et/open\"", "name = \"et.open\"")
+        .replace("name = \"abuse.ch/feodotracker\"", "name = \"et-open\"");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": colliding_names })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "rules.sources");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": {
+                "rules.sources.et.open.auth_key": "a",
+                "rules.sources.et-open.auth_key": "b"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "secrets");
+
+    // Benign query parameters are preserved; legacy stored snapshots with
+    // credential URLs are sanitized on read, diff, version and export.
+    let benign_url =
+        base_toml.replace(original_url, "https://example.test/feed.rules?format=rules");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": benign_url })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(desired_toml.contains("https://example.test/feed.rules?format=rules"));
+
+    let raw_legacy = desired_toml.replace(
+        "https://example.test/feed.rules?format=rules",
+        "https://user:legacypw@example.test/feed.rules?auth_key=legacy-leak",
+    );
+    sqlx::query("UPDATE settings_desired SET config_toml = ? WHERE id = 1")
+        .bind(&raw_legacy)
+        .execute(test.store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config_versions SET config_toml = ? WHERE version = 1")
+        .bind(&raw_legacy)
+        .execute(test.store.pool())
+        .await
+        .unwrap();
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = body_json(response).await.to_string();
+    assert!(
+        !raw.contains("legacypw") && !raw.contains("legacy-leak"),
+        "{raw}"
+    );
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/1",
+        None,
+    )
+    .await;
+    let raw = body_json(response).await.to_string();
+    assert!(
+        !raw.contains("legacypw") && !raw.contains("legacy-leak"),
+        "{raw}"
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let raw = body_json(response).await.to_string();
+    assert!(
+        !raw.contains("legacypw") && !raw.contains("legacy-leak"),
+        "{raw}"
+    );
+}
+
+#[tokio::test]
+async fn input_bounds_and_parse_errors_are_summarized() {
+    let test = test_app("bounds", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    for (payload, field) in [
+        (
+            serde_json::json!({ "syslog_queue_capacity": 1_000_001u64 }),
+            "syslog.queue_capacity",
+        ),
+        (
+            serde_json::json!({ "syslog_timeout_ms": 300_001u64 }),
+            "syslog.timeout_ms",
+        ),
+        (
+            serde_json::json!({ "ingest_accept_uids": vec![0u32; 1025] }),
+            "ingest.accept_uids",
+        ),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["field"], field);
+    }
+
+    let huge = "x".repeat(300 * 1024);
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": huge })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["error"]["field"], "config_toml");
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let base_toml = body_json(response).await["config_toml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": { SECRET_CLICKHOUSE_PASSWORD: "x".repeat(5000) }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["error"]["field"], "secrets");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": "[storage.clickhouse]\npassword = \"leaky-secret\"\nport = \"\n"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "config_toml");
+    let raw = body.to_string();
+    assert!(!raw.contains("leaky-secret"), "{raw}");
+    assert!(raw.contains("config_toml is not valid TOML"), "{raw}");
+}
+
+#[tokio::test]
+async fn rollback_marks_secret_preservation_and_keeps_secret_values() {
+    let test = test_app("rollbacksecret", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    for (host, version) in [("127.0.0.2", 1), ("127.0.0.3", 2)] {
+        let mut payload = serde_json::json!({ "syslog_host": host });
+        if version == 1 {
+            payload["storage_clickhouse_password"] = serde_json::json!("rollback-secret");
+        }
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response =
+            admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/rollback",
+        Some(serde_json::json!({ "version": 1 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["version"], 3);
+    assert_eq!(body["source_version"], 1);
+    assert!(body["diff"].as_str().unwrap().contains(
+        "rollback restores non-secret configuration only; stored secret values are kept"
+    ));
+    assert_eq!(
+        test.runtime.applied_config().storage.clickhouse.password,
+        "rollback-secret"
+    );
+}
+
+#[tokio::test]
+async fn pending_secret_write_failure_leaves_no_orphan_files() {
+    let test = test_app("pendingfail", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pending_key = SecretStore::file_name(SECRET_CLICKHOUSE_PASSWORD);
+    let pending_dir = test.root.path.join("data/secrets/pending");
+    std::fs::create_dir_all(pending_dir.join(&pending_key)).unwrap();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "storage_clickhouse_password": "orphan-candidate" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        !pending_dir
+            .join(format!("{pending_key}.tmp-placeholder"))
+            .exists()
+    );
+    assert!(
+        !std::fs::read_dir(&pending_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+    );
+    let desired_keys: String =
+        sqlx::query_scalar("SELECT secret_keys FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(desired_keys, "[]");
+    assert!(!test.root.path.join("data/secrets/active").exists());
+
+    // Same failure during import (two actions: first writes a pending file,
+    // second hits a directory and rolls the first one back).
+    std::fs::remove_dir_all(pending_dir.join(&pending_key)).unwrap();
+    let rule_key = "rules.sources.et/open.auth_key";
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let base_toml = body_json(response).await["config_toml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::remove_dir_all(&pending_dir).unwrap();
+    std::fs::create_dir_all(pending_dir.join(&pending_key)).unwrap();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": base_toml,
+            "secrets": {
+                "storage.clickhouse.password": "orphan-import",
+                rule_key: "orphan-rule"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let regular: Vec<_> = std::fs::read_dir(&pending_dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .collect();
+    assert!(regular.is_empty(), "orphan pending files: {regular:?}");
+}
+
+#[tokio::test]
+async fn initialize_for_serve_uses_applied_config_and_active_secrets() {
+    let test = test_app("restart", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "syslog_host": "10.9.8.7",
+            "storage_clickhouse_url": "http://127.0.0.1:18123",
+            "storage_clickhouse_password": "restart-secret"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A draft made after apply must not be used on restart (only the applied
+    // version and active secrets are loaded).
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "10.9.8.99" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let effective = sentinel::settings::initialize_for_serve(test.store.pool(), &test.config)
+        .await
+        .unwrap();
+    assert_eq!(effective.syslog.host, "10.9.8.7");
+    assert_eq!(effective.storage.clickhouse.url, "http://127.0.0.1:18123");
+    assert_eq!(effective.storage.clickhouse.password, "restart-secret");
+}
+
+fn encode_varint(mut value: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn write_rowbinary_string(value: &str, out: &mut Vec<u8>) {
+    encode_varint(value.len(), out);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn pcap_row_binary(path: &str) -> Vec<u8> {
+    let micros = 1_700_000_000_000_000i64;
+    let mut out = Vec::new();
+    let names = [
+        "ts",
+        "sensor_id",
+        "flow_id",
+        "signature_id",
+        "path",
+        "size",
+        "sha256",
+        "first_pkt_ts",
+        "last_pkt_ts",
+        "packets",
+        "truncated",
+    ];
+    let types = [
+        "DateTime64(6)",
+        "String",
+        "UInt64",
+        "UInt32",
+        "String",
+        "UInt64",
+        "String",
+        "DateTime64(6)",
+        "DateTime64(6)",
+        "UInt32",
+        "UInt8",
+    ];
+    encode_varint(names.len(), &mut out);
+    for name in names {
+        write_rowbinary_string(name, &mut out);
+    }
+    for kind in types {
+        write_rowbinary_string(kind, &mut out);
+    }
+    out.extend_from_slice(&micros.to_le_bytes());
+    write_rowbinary_string("sensor-test", &mut out);
+    out.extend_from_slice(&7u64.to_le_bytes());
+    out.extend_from_slice(&9001u32.to_le_bytes());
+    write_rowbinary_string(path, &mut out);
+    out.extend_from_slice(&4u64.to_le_bytes());
+    write_rowbinary_string(&"a".repeat(64), &mut out);
+    out.extend_from_slice(&micros.to_le_bytes());
+    out.extend_from_slice(&micros.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.push(0);
+    out
+}
+
+async fn fake_clickhouse() -> (
+    String,
+    Arc<std::sync::RwLock<String>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let row_path = Arc::new(std::sync::RwLock::new(String::new()));
+    let shared = Arc::clone(&row_path);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let row_path = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buffer[..pos]).to_ascii_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buffer.len() >= pos + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let path = row_path.read().unwrap().clone();
+                let body = pcap_row_binary(&path);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}"), row_path, handle)
+}
+
+#[tokio::test]
+async fn pcap_api_keeps_runtime_flows_dir_until_restart() {
+    let (clickhouse_url, row_path, server) = fake_clickhouse().await;
+    let test = test_app_with_clickhouse("pcapflows", false, Some(clickhouse_url)).await;
+    let old_flows = test.root.path.join("pcap").join("flows");
+    let stored = old_flows.join("2026/01/01/7.pcap.zst");
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, b"pcap-data").unwrap();
+    *row_path.write().unwrap() = stored.display().to_string();
+
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let new_flows = test.root.path.join("pcap").join("flows2");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "pcap_flows_dir": new_flows.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(
+        body["needs_restart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "pcap.flows_dir")
+    );
+    assert_eq!(test.runtime.applied_config().pcap.flows_dir, new_flows);
+    assert_eq!(test.runtime.pcap_flows_dir(), old_flows);
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/pcap", None).await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["path"], "2026/01/01/7.pcap.zst");
+    assert_eq!(body["items"][0]["flow_id"], 7);
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/pcap/7", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"pcap-data");
+    server.abort();
+}

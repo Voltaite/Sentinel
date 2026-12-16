@@ -98,7 +98,7 @@ mod tests {
 
     /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002, §6.2); the
     /// migrations must create exactly these.
-    const EXPECTED_TABLES: [&str; 13] = [
+    const EXPECTED_TABLES: [&str; 14] = [
         "alert_state",
         "api_tokens",
         "asset_networks",
@@ -110,6 +110,7 @@ mod tests {
         "rule_sids",
         "rule_sources",
         "sessions",
+        "settings_desired",
         "suppressions",
         "users",
     ];
@@ -161,7 +162,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 3, "each migration file must be recorded once");
+        assert_eq!(applied, 4, "each migration file must be recorded once");
     }
 
     #[tokio::test]

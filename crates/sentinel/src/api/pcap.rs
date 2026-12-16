@@ -211,7 +211,7 @@ pub async fn list_pcap(
         None
     };
 
-    let flows_dir = state.config.pcap.flows_dir.clone();
+    let flows_dir = state.settings.pcap_flows_dir();
     Ok(Json(PcapListResponse {
         items: rows
             .into_iter()
@@ -279,7 +279,8 @@ pub async fn download_pcap(
         .next()
         .ok_or_else(|| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
 
-    let (file, size) = open_capture(&state.config.pcap.flows_dir, &row.path, flow_id).await?;
+    let flows_dir = state.settings.pcap_flows_dir();
+    let (file, size) = open_capture(&flows_dir, &row.path, flow_id).await?;
 
     super::audit(
         &state,
