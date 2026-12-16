@@ -20,6 +20,7 @@
 pub mod alerts;
 pub mod assets;
 pub mod audit;
+pub mod dashboard;
 pub mod flows;
 pub mod pcap;
 pub mod rules;
@@ -62,6 +63,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/health", get(system::health))
         .route("/sensor", get(system::sensor))
         .route("/alerts", get(alerts::list_alerts))
+        .route("/dashboard", get(dashboard::get_dashboard))
         .route("/alerts/{alert_id}", get(alerts::get_alert))
         .route("/alerts/{alert_id}/related", get(alerts::related_alerts))
         .route("/alerts/{alert_id}/timeline", get(alerts::alert_timeline))
@@ -109,8 +111,19 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/audit", get(audit::list_audit))
         .route(
             "/settings",
-            get(settings::get_settings).patch(settings::patch_settings),
+            get(settings::get_settings)
+                .patch(settings::patch_settings)
+                .put(settings::replace_settings),
         )
+        .route("/settings/apply", post(settings::apply_settings))
+        .route("/settings/versions", get(settings::list_settings_versions))
+        .route(
+            "/settings/versions/{version}",
+            get(settings::get_settings_version),
+        )
+        .route("/settings/rollback", post(settings::rollback_settings))
+        .route("/settings/export", get(settings::export_settings))
+        .route("/settings/import", post(settings::import_settings))
         .route("/settings/syslog/test", post(settings::test_syslog))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
@@ -564,6 +577,19 @@ impl ApiError {
         }
     }
 
+    /// 500 for a configuration apply that failed after validation; the
+    /// previous configuration remains active and a rejected version is
+    /// recorded.
+    pub fn apply_failed(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "apply_failed",
+            message: message.into(),
+            field: None,
+            retry_after: None,
+        }
+    }
+
     /// 503 for a dependency that is down or too slow.
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
@@ -676,6 +702,7 @@ impl Modify for SecurityAddon {
         alerts::get_alert_state,
         alerts::set_alert_state,
         alerts::set_alert_state_post,
+        dashboard::get_dashboard,
         pcap::list_pcap,
         pcap::download_pcap,
         rules::rules_status,
@@ -699,6 +726,13 @@ impl Modify for SecurityAddon {
         audit::list_audit,
         settings::get_settings,
         settings::patch_settings,
+        settings::replace_settings,
+        settings::apply_settings,
+        settings::list_settings_versions,
+        settings::get_settings_version,
+        settings::rollback_settings,
+        settings::export_settings,
+        settings::import_settings,
         settings::test_syslog
     ),
     components(schemas(
@@ -718,6 +752,18 @@ impl Modify for SecurityAddon {
         alerts::TimelineEntry,
         alerts::AlertStateResponse,
         alerts::AlertStateRequest,
+        dashboard::DashboardResponse,
+        dashboard::DashboardWindow,
+        dashboard::Workbench,
+        dashboard::StatusCount,
+        dashboard::SourceRankItem,
+        dashboard::TargetRankItem,
+        dashboard::EventTypeStats,
+        dashboard::TrendPoint,
+        dashboard::RecentEvent,
+        dashboard::SankeyData,
+        dashboard::SankeyNode,
+        dashboard::SankeyLink,
         pcap::PcapListResponse,
         pcap::PcapItem,
         rules::RuleStatusResponse,
@@ -742,6 +788,16 @@ impl Modify for SecurityAddon {
         audit::AuditItem,
         settings::SettingsResponse,
         settings::SettingsRuleSource,
+        settings::SettingsFileState,
+        settings::SettingsFileHash,
+        settings::SettingsVersionItem,
+        settings::SettingsVersionListResponse,
+        settings::SettingsVersionDetail,
+        settings::SettingsApplyResponse,
+        settings::SettingsRollbackRequest,
+        settings::SettingsExportResponse,
+        crate::settings::SettingsPatch,
+        crate::settings::SettingsImportRequest,
         settings::SyslogTestResponse,
         auth::LoginRequest,
         auth::SessionResponse,
@@ -756,6 +812,7 @@ impl Modify for SecurityAddon {
     tags(
         (name = "system", description = "Process health and sensor metadata"),
         (name = "alerts", description = "Suricata alerts stored in ClickHouse"),
+        (name = "dashboard", description = "Cockpit aggregates over alerts"),
         (name = "pcap", description = "Extracted per-flow captures"),
         (name = "rules", description = "Rule sources, versions and updates"),
         (name = "stream", description = "Server-sent events for new alerts"),
@@ -763,7 +820,7 @@ impl Modify for SecurityAddon {
         (name = "suppressions", description = "Alert suppression rules"),
         (name = "assets", description = "Asset inventory used for enrichment"),
         (name = "audit", description = "Security-relevant actions"),
-        (name = "settings", description = "Read-only configuration summary"),
+        (name = "settings", description = "Configuration desired state, apply, versions, rollback and drift"),
         (name = "auth", description = "Local login, sessions and API tokens")
     )
 )]
@@ -847,6 +904,12 @@ mod tests {
             "/api/v1/assets/{id}/networks",
             "/api/v1/audit",
             "/api/v1/settings",
+            "/api/v1/settings/apply",
+            "/api/v1/settings/versions",
+            "/api/v1/settings/versions/{version}",
+            "/api/v1/settings/rollback",
+            "/api/v1/settings/export",
+            "/api/v1/settings/import",
             "/api/v1/settings/syslog/test",
             "/api/v1/openapi.json",
             "/api/v1/auth/login",
@@ -875,6 +938,78 @@ mod tests {
 
         let alert_id = &doc["components"]["schemas"]["AlertItem"]["properties"]["alert_id"];
         assert_eq!(alert_id["type"], "string", "alert_id must be a string");
+        let flow_id = &doc["components"]["schemas"]["AlertItem"]["properties"]["flow_id"];
+        assert_eq!(flow_id["type"], "string", "flow_id must be a string");
+        for schema in [
+            "TimelineEntry",
+            "AlertTimelineResponse",
+            "PcapItem",
+            "FlowItem",
+            "EventItem",
+        ] {
+            assert_eq!(
+                doc["components"]["schemas"][schema]["properties"]["flow_id"]["type"], "string",
+                "{schema}.flow_id must be a string"
+            );
+        }
+        for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters");
+            for name in ["src_ip", "dst_ip", "dst_port", "asset_group"] {
+                assert!(
+                    params.iter().any(|parameter| parameter["name"] == name),
+                    "{path} missing {name}"
+                );
+            }
+            let dst_port = params
+                .iter()
+                .find(|parameter| parameter["name"] == "dst_port")
+                .expect("dst_port parameter");
+            assert_eq!(dst_port["schema"]["type"], "integer");
+            assert_eq!(dst_port["schema"]["minimum"], 0);
+            assert_eq!(dst_port["schema"]["maximum"], 65535);
+        }
+        let assert_string_param = |path: &str, method: &str, name: &str, location: &str| {
+            let params = doc["paths"][path][method]["parameters"]
+                .as_array()
+                .expect("parameters");
+            let parameter = params
+                .iter()
+                .find(|parameter| parameter["name"] == name && parameter["in"] == location)
+                .unwrap_or_else(|| panic!("missing {path} {method} {location} {name}"));
+            assert_eq!(
+                parameter["schema"]["type"], "string",
+                "{path} {method} {location} {name} must be a string"
+            );
+        };
+        assert_string_param("/api/v1/pcap/{flow_id}", "get", "flow_id", "path");
+        for name in ["flow_id", "alert_id"] {
+            assert_string_param("/api/v1/pcap", "get", name, "query");
+        }
+        assert_string_param("/api/v1/flows", "get", "flow_id", "query");
+        assert_string_param("/api/v1/events/{event_type}", "get", "flow_id", "query");
+        assert_string_param("/api/v1/alerts/{alert_id}", "get", "alert_id", "path");
+        assert_string_param(
+            "/api/v1/alerts/{alert_id}/related",
+            "get",
+            "alert_id",
+            "path",
+        );
+        assert_string_param(
+            "/api/v1/alerts/{alert_id}/timeline",
+            "get",
+            "alert_id",
+            "path",
+        );
+        for method in ["get", "patch", "post"] {
+            assert_string_param(
+                "/api/v1/alerts/{alert_id}/state",
+                method,
+                "alert_id",
+                "path",
+            );
+        }
         let limit = &doc["paths"]["/api/v1/alerts"]["get"]["parameters"];
         let limit = limit
             .as_array()

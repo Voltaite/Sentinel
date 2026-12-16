@@ -1,0 +1,920 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+
+	import {
+		createSuppression,
+		deleteSuppression,
+		describeApiError,
+		downloadPcap,
+		getAlert,
+		getAlertTimeline,
+		getRelatedAlerts,
+		listPcap,
+		listSuppressions,
+		type AlertItem,
+		type AlertRelated,
+		type AlertState,
+		type AlertStateStatus,
+		type AlertTimeline,
+		type PcapItem,
+		type Suppression,
+		type SuppressionMatchType
+	} from '$lib/api/client';
+	import {
+		buildSuppressionRequest,
+		isValidMatchType,
+		pcapDownloadFilename,
+		resolveSuppressionExpiry,
+		suppressionErrorMessage,
+		suppressionSuggestions,
+		validateNote,
+		validateSuppressionForm
+	} from '$lib/alerts/actions';
+	import {
+		eventTypeLabel,
+		formatBytes,
+		formatFlowId,
+		protocolLabel,
+		severityBadge,
+		statusActionLabel,
+		timelineKindLabel,
+		triageStatusMeta
+	} from '$lib/alerts/format';
+	import { formatNumber, formatTimestamp } from '$lib/utils/format';
+
+	interface Props {
+		alert: AlertItem;
+		triageState: AlertState | null;
+		stateLoading: boolean;
+		stateError: string | null;
+		busy: boolean;
+		actionError: string | null;
+		actionNotice: string | null;
+		canWrite: boolean;
+		readOnlyReason: string;
+		onClose: () => void;
+		onOpenAlert: (alert: AlertItem) => void;
+		onReloadState: () => void;
+		onTriage: (alert: AlertItem, status: AlertStateStatus, note?: string) => Promise<boolean>;
+	}
+
+	let {
+		alert,
+		triageState,
+		stateLoading,
+		stateError,
+		busy,
+		actionError,
+		actionNotice,
+		canWrite,
+		readOnlyReason,
+		onClose,
+		onOpenAlert,
+		onReloadState,
+		onTriage
+	}: Props = $props();
+
+	let alive = false;
+
+	// --- detail / related / timeline / pcap ---------------------------------
+	let detail = $state<AlertItem>(alert);
+	let detailError = $state<string | null>(null);
+
+	let related = $state<AlertRelated | null>(null);
+	let relatedError = $state<string | null>(null);
+	let relatedLoading = $state(true);
+
+	let timeline = $state<AlertTimeline | null>(null);
+	let timelineError = $state<string | null>(null);
+	let timelineLoading = $state(true);
+
+	let pcapItems = $state<PcapItem[]>([]);
+	let pcapLoading = $state(true);
+	let pcapError = $state<string | null>(null);
+	let pcapDownloadError = $state<string | null>(null);
+	let pcapDownloading = $state<string | null>(null);
+
+	// --- suppressions -------------------------------------------------------
+	let suppressions = $state<Suppression[]>([]);
+	let suppressionsError = $state<string | null>(null);
+	let suppressionsLoading = $state(true);
+	let suppressionHasMore = $state(false);
+	let suppressionBusy = $state(false);
+	let suppressionDeleting = $state<string | null>(null);
+	let suppressionError = $state<string | null>(null);
+	let suppressionNotice = $state<string | null>(null);
+
+	let suggestions = $derived(suppressionSuggestions(detail));
+	let matchType = $state<SuppressionMatchType>('signature');
+	let matchValue = $state(String(alert.signature_id));
+	let suppressionReason = $state('');
+	let expiresLocal = $state('');
+
+	// --- note ---------------------------------------------------------------
+	let noteDraft = $state('');
+	let noteDirty = $state(false);
+	let noteSyncedKey = $state('');
+	let noteError = $state<string | null>(null);
+	let noteBytes = $derived(new TextEncoder().encode(noteDraft).length);
+
+	$effect(() => {
+		const current = triageState;
+		if (!current) return;
+		const key = `${current.alert_id}:${current.updated_at ?? ''}`;
+		if (key === noteSyncedKey) return;
+		noteSyncedKey = key;
+		// A status PATCH changes updated_at; keep an unsaved textarea draft.
+		if (!noteDirty) {
+			noteDraft = current.note ?? '';
+			noteError = null;
+		}
+	});
+
+	async function loadDetail(target: AlertItem): Promise<void> {
+		try {
+			const fresh = await getAlert(target.alert_id, { sensor_id: target.sensor_id });
+			if (!alive) return;
+			detail = fresh;
+			detailError = null;
+		} catch (error) {
+			if (!alive) return;
+			detailError = `无法刷新告警详情，以下使用列表数据：${describeApiError(error)}`;
+		}
+	}
+
+	async function loadRelated(target: AlertItem): Promise<void> {
+		relatedLoading = true;
+		relatedError = null;
+		try {
+			const data = await getRelatedAlerts(target.alert_id, { sensor_id: target.sensor_id });
+			if (!alive) return;
+			related = data;
+		} catch (error) {
+			if (!alive) return;
+			relatedError = describeApiError(error);
+		} finally {
+			if (alive) relatedLoading = false;
+		}
+	}
+
+	async function loadTimeline(target: AlertItem): Promise<void> {
+		timelineLoading = true;
+		timelineError = null;
+		try {
+			const data = await getAlertTimeline(target.alert_id, { sensor_id: target.sensor_id });
+			if (!alive) return;
+			timeline = data;
+		} catch (error) {
+			if (!alive) return;
+			timelineError = describeApiError(error);
+		} finally {
+			if (alive) timelineLoading = false;
+		}
+	}
+
+	async function loadPcap(target: AlertItem): Promise<void> {
+		pcapLoading = true;
+		pcapError = null;
+		try {
+			const data = await listPcap({
+				alert_id: target.alert_id,
+				sensor_id: target.sensor_id,
+				limit: 50
+			});
+			if (!alive) return;
+			pcapItems = data.items;
+		} catch (error) {
+			if (!alive) return;
+			pcapError = describeApiError(error);
+		} finally {
+			if (alive) pcapLoading = false;
+		}
+	}
+
+	async function loadSuppressions(): Promise<void> {
+		suppressionsLoading = true;
+		suppressionsError = null;
+		try {
+			const data = await listSuppressions({ limit: 50 });
+			if (!alive) return;
+			suppressions = data.items;
+			suppressionHasMore = Boolean(data.next_cursor);
+		} catch (error) {
+			if (!alive) return;
+			suppressionsError = describeApiError(error);
+		} finally {
+			if (alive) suppressionsLoading = false;
+		}
+	}
+
+	onMount(() => {
+		alive = true;
+		void loadDetail(alert);
+		void loadRelated(alert);
+		void loadTimeline(alert);
+		void loadPcap(alert);
+		void loadSuppressions();
+		return () => {
+			alive = false;
+		};
+	});
+
+	// --- triage actions -----------------------------------------------------
+	async function triage(status: AlertStateStatus): Promise<void> {
+		if (!canWrite || busy) return;
+		noteError = null;
+		await onTriage(detail, status);
+	}
+
+	async function saveNote(): Promise<void> {
+		if (!canWrite || busy || !triageState) return;
+		const validation = validateNote(noteDraft);
+		if (validation) {
+			noteError = validation;
+			return;
+		}
+		noteError = null;
+		const ok = await onTriage(
+			detail,
+			(triageState?.status as AlertStateStatus | undefined) ?? 'open',
+			noteDraft
+		);
+		if (ok) noteDirty = false;
+	}
+
+	async function handleDownload(item: PcapItem): Promise<void> {
+		if (pcapDownloading) return;
+		pcapDownloadError = null;
+		pcapDownloading = item.flow_id;
+		try {
+			const result = await downloadPcap(item.flow_id, {
+				sensor_id: item.sensor_id || detail.sensor_id
+			});
+			const filename = pcapDownloadFilename(item.flow_id, result.filename);
+			const objectUrl = URL.createObjectURL(result.blob);
+			const anchor = document.createElement('a');
+			anchor.href = objectUrl;
+			anchor.download = filename;
+			document.body.appendChild(anchor);
+			anchor.click();
+			anchor.remove();
+			setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+		} catch (error) {
+			pcapDownloadError = `下载失败：${describeApiError(error)}`;
+		} finally {
+			pcapDownloading = null;
+		}
+	}
+
+	// --- suppression actions ------------------------------------------------
+	function handleMatchTypeChange(event: Event): void {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		if (!isValidMatchType(value)) return;
+		matchType = value;
+		matchValue = suggestions[value];
+		suppressionError = null;
+		suppressionNotice = null;
+	}
+
+	async function submitSuppression(event: SubmitEvent): Promise<void> {
+		event.preventDefault();
+		if (!canWrite || suppressionBusy) return;
+		suppressionError = null;
+		suppressionNotice = null;
+		const expiry = resolveSuppressionExpiry(expiresLocal);
+		if (expiry.error) {
+			suppressionError = expiry.error;
+			return;
+		}
+		const expiresIso = expiry.iso ?? '';
+		const form = {
+			match_type: matchType,
+			match_value: matchValue,
+			reason: suppressionReason,
+			expires_at: expiresIso
+		};
+		const validation = validateSuppressionForm(form);
+		if (validation) {
+			suppressionError = validation;
+			return;
+		}
+		suppressionBusy = true;
+		try {
+			const created = await createSuppression(buildSuppressionRequest(form, expiresIso));
+			suppressionsError = null;
+			suppressions = [created, ...suppressions].slice(0, 50);
+			if (suppressions.length === 50) suppressionHasMore = true;
+			suppressionNotice = '已创建抑制规则';
+			suppressionReason = '';
+			expiresLocal = '';
+		} catch (error) {
+			suppressionError = suppressionErrorMessage(error);
+		} finally {
+			suppressionBusy = false;
+		}
+	}
+
+	async function removeSuppression(item: Suppression): Promise<void> {
+		if (!canWrite || suppressionDeleting) return;
+		if (typeof confirm === 'function' && !confirm('确定删除该抑制规则？')) return;
+		suppressionError = null;
+		suppressionNotice = null;
+		suppressionDeleting = item.id;
+		try {
+			await deleteSuppression(item.id);
+			suppressionsError = null;
+			suppressions = suppressions.filter((row) => row.id !== item.id);
+			suppressionNotice = '已删除抑制规则';
+		} catch (error) {
+			suppressionError = suppressionErrorMessage(error);
+		} finally {
+			suppressionDeleting = null;
+		}
+	}
+
+	const matchTypeLabels: Record<string, string> = {
+		category: '分类（category）',
+		tag: '标签（tag）',
+		mitre_tactic: 'MITRE 战术',
+		signature: '规则（SID 或签名文本）'
+	};
+
+	let detailFields = $derived([
+		{ label: '告警 ID', value: detail.alert_id, mono: true },
+		{ label: '传感器', value: detail.sensor_id, mono: true },
+		{ label: '流 ID', value: formatFlowId(detail.flow_id), mono: true },
+		{ label: 'Community ID', value: detail.community_id || '—', mono: true },
+		{ label: '签名 ID', value: String(detail.signature_id), mono: true },
+		{ label: '事件类型', value: eventTypeLabel(detail.event_type), mono: false },
+		{ label: '动作', value: detail.action || '—', mono: false },
+		{ label: '规则来源', value: detail.rule_source || '—', mono: false },
+		{ label: '规则方向', value: detail.rule_direction || '—', mono: false },
+		{
+			label: 'MITRE 战术',
+			value:
+				[detail.mitre_tactic_id, detail.mitre_tactic_name].filter(Boolean).join(' · ') || '—',
+			mono: false
+		},
+		{
+			label: 'MITRE 技术',
+			value:
+				[detail.mitre_technique_id, detail.mitre_technique_name].filter(Boolean).join(' · ') || '—',
+			mono: false
+		},
+		{ label: '标签', value: detail.tags.join(', ') || '—', mono: false },
+		{ label: 'CVE', value: detail.cve.join(', ') || '—', mono: false },
+		{ label: '源资产', value: detail.src_asset || '—', mono: false },
+		{ label: '目标资产', value: detail.dst_asset || '—', mono: false },
+		{ label: '资产组', value: detail.asset_group || '—', mono: false },
+		{ label: '关键级别', value: detail.criticality || '—', mono: false },
+		{ label: '源国家 / ASN', value: `${detail.src_country || '—'} / ${detail.src_asn || '—'}`, mono: false },
+		{ label: '目标国家 / ASN', value: `${detail.dst_country || '—'} / ${detail.dst_asn || '—'}`, mono: false },
+		{ label: 'PCAP 引用', value: detail.pcap_ref || '—', mono: true }
+	]);
+
+	const relatedGroups = $derived(
+		related
+			? [
+					{ label: '同流', items: related.same_flow },
+					{ label: '同五元组', items: related.same_five_tuple },
+					{ label: '同源地址', items: related.same_src },
+					{ label: '同目标地址', items: related.same_dst }
+				]
+			: []
+	);
+	const relatedTotal = $derived(
+		relatedGroups.reduce((sum, group) => sum + group.items.length, 0)
+	);
+
+	let stateStatus = $derived(triageState?.status ?? 'open');
+	let stateMeta = $derived(triageStatusMeta(stateStatus));
+</script>
+
+<div class="fixed inset-0 z-40 flex justify-end">
+	<button
+		type="button"
+		class="absolute inset-0 cursor-default bg-slate-900/30"
+		aria-label="关闭告警详情"
+		onclick={onClose}
+	></button>
+
+	<div
+		class="relative z-50 flex h-full w-full max-w-2xl min-w-0 flex-col border-l border-slate-200 bg-white shadow-xl"
+		role="dialog"
+		aria-modal="true"
+		aria-label="告警详情"
+	>
+		<header class="flex items-start gap-3 border-b border-slate-200 px-4 py-3">
+			<div class="min-w-0 flex-1">
+				<div class="flex flex-wrap items-center gap-1.5">
+					<span
+						class="rounded-full px-2 py-0.5 text-[11px] font-medium {severityBadge(
+							detail.severity
+						).className}"
+					>
+						{severityBadge(detail.severity).label}
+					</span>
+					<span class="rounded-full px-2 py-0.5 text-[11px] font-medium {stateMeta.className}">
+						{stateMeta.label}
+					</span>
+					<span class="text-[11px] text-slate-400">{detail.sensor_id} · {detail.alert_id}</span>
+				</div>
+				<h2 class="mt-1 break-words text-base font-semibold text-slate-900">
+					{detail.signature}
+				</h2>
+				<p class="mt-0.5 break-all font-mono text-[11px] text-slate-500">
+					{detail.src_ip}:{detail.src_port} → {detail.dest_ip}:{detail.dest_port} ·
+					{protocolLabel(detail)}
+				</p>
+			</div>
+			<button
+				type="button"
+				class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+				onclick={onClose}
+			>
+				关闭
+			</button>
+		</header>
+
+		<div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+			{#if detailError}
+				<div class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+					{detailError}
+				</div>
+			{/if}
+
+			<!-- Triage -->
+			<section class="space-y-3 rounded-lg border border-slate-200 p-3">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<h3 class="text-sm font-semibold text-slate-900">处置</h3>
+					<div class="text-[11px] text-slate-500">
+						{#if stateLoading && !triageState}
+							正在加载处置状态…
+						{:else if triageState?.updated_at}
+							最近更新：{formatTimestamp(triageState.updated_at ?? '')}
+							{#if triageState.assignee_id}
+								· 处理人 {triageState.assignee_id}
+							{/if}
+						{:else if triageState}
+							尚未处置（隐式 open）
+						{/if}
+					</div>
+				</div>
+
+				{#if stateError}
+					<div
+						class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+						role="alert"
+					>
+						<span class="break-words">状态加载失败：{stateError}</span>
+						<button
+							type="button"
+							class="rounded-md border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100"
+							onclick={onReloadState}
+						>
+							重试
+						</button>
+					</div>
+				{/if}
+
+				{#if !canWrite}
+					<div class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+						{readOnlyReason}
+					</div>
+				{/if}
+
+				<div class="flex flex-wrap gap-2">
+					<button
+						type="button"
+						class="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+						disabled={!canWrite || busy}
+						onclick={() => void triage('acknowledged')}
+					>
+						{busy ? '处理中…' : statusActionLabel('acknowledged')}
+					</button>
+					<button
+						type="button"
+						class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+						disabled={!canWrite || busy}
+						onclick={() => void triage('closed')}
+					>
+						{statusActionLabel('closed')}
+					</button>
+					<button
+						type="button"
+						class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+						disabled={!canWrite || busy}
+						onclick={() => void triage('false_positive')}
+					>
+						{statusActionLabel('false_positive')}
+					</button>
+					{#if stateStatus !== 'open'}
+						<button
+							type="button"
+							class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+							disabled={!canWrite || busy}
+							onclick={() => void triage('open')}
+						>
+							{statusActionLabel('open')}
+						</button>
+					{/if}
+				</div>
+
+				{#if actionError}
+					<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+						{actionError}
+					</p>
+				{/if}
+				{#if actionNotice}
+					<p class="rounded-md bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-700" role="status">
+						{actionNotice}
+					</p>
+				{/if}
+
+				<div class="space-y-1.5">
+					<label for="alert-note" class="block text-xs font-medium text-slate-600">备注</label>
+					<textarea
+						id="alert-note"
+						rows="3"
+						class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 disabled:bg-slate-50"
+						placeholder="记录处置结论、误报原因或后续动作"
+						value={noteDraft}
+						oninput={(event) => {
+							noteDraft = (event.currentTarget as HTMLTextAreaElement).value;
+							noteDirty = true;
+							noteError = null;
+						}}
+						disabled={!canWrite || busy}
+					></textarea>
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<span class="text-[11px] {noteBytes > 4096 ? 'text-red-600' : 'text-slate-400'}">
+							{noteBytes} / 4096 字节
+						</span>
+						<button
+							type="button"
+							class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+							disabled={!canWrite || busy || noteBytes > 4096 || !triageState}
+							onclick={() => void saveNote()}
+						>
+							保存备注
+						</button>
+					</div>
+					{#if noteError}
+						<p class="text-xs text-red-700" role="alert">{noteError}</p>
+					{/if}
+					{#if triageState?.note}
+						<p class="break-words text-[11px] text-slate-500">
+							已保存备注：{triageState?.note}
+						</p>
+					{/if}
+				</div>
+			</section>
+
+			<!-- Summary fields -->
+			<section class="space-y-2">
+				<h3 class="text-sm font-semibold text-slate-900">基本字段</h3>
+				<dl class="grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2">
+					<div>
+						<dt class="text-slate-400">时间</dt>
+						<dd class="break-words font-mono text-slate-700">{formatTimestamp(detail.ts)}</dd>
+					</div>
+					<div>
+						<dt class="text-slate-400">分类</dt>
+						<dd class="break-words text-slate-700">{detail.category || '—'}</dd>
+					</div>
+					<div>
+						<dt class="text-slate-400">源 → 目的</dt>
+						<dd class="break-all font-mono text-slate-700">
+							{detail.src_ip}:{detail.src_port} → {detail.dest_ip}:{detail.dest_port}
+						</dd>
+					</div>
+					<div>
+						<dt class="text-slate-400">协议</dt>
+						<dd class="text-slate-700">{protocolLabel(detail)}</dd>
+					</div>
+				</dl>
+			</section>
+
+			<!-- Related alerts -->
+			<section class="space-y-2">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<h3 class="text-sm font-semibold text-slate-900">关联告警</h3>
+					{#if related}
+						<span class="text-[11px] text-slate-400">
+							窗口 ±{formatNumber(related.window_seconds)} 秒 · 共 {formatNumber(relatedTotal)} 条
+							{#if related.truncated}· 结果已截断{/if}
+						</span>
+					{/if}
+				</div>
+				{#if relatedLoading}
+					<p class="text-xs text-slate-500">正在加载关联告警…</p>
+				{:else if relatedError}
+					<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+						{relatedError}
+					</p>
+				{:else if related && relatedTotal === 0}
+					<p class="text-xs text-slate-500">窗口内未发现关联告警。</p>
+				{:else if related}
+					<div class="space-y-2">
+						{#each relatedGroups as group (group.label)}
+							{#if group.items.length > 0}
+								<div>
+									<p class="mb-1 text-[11px] font-medium text-slate-500">
+										{group.label}（{formatNumber(group.items.length)}）
+									</p>
+									<ul class="divide-y divide-slate-100 rounded-md border border-slate-200">
+										{#each group.items.slice(0, 20) as item, index (`${group.label}:${item.sensor_id}:${item.alert_id}:${item.ts}:${index}`)}
+											<li>
+												<button
+													type="button"
+													class="flex w-full min-w-0 items-center gap-2 px-2 py-1.5 text-left text-xs hover:bg-slate-50"
+													onclick={() => onOpenAlert(item)}
+												>
+													<span
+														class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium {severityBadge(
+															item.severity
+														).className}"
+													>
+														{severityBadge(item.severity).label}
+													</span>
+													<span class="min-w-0 flex-1 truncate text-slate-700">{item.signature}</span>
+													<span class="hidden shrink-0 font-mono text-[10px] text-slate-400 sm:inline">
+														{formatTimestamp(item.ts)}
+													</span>
+												</button>
+											</li>
+										{/each}
+									</ul>
+									{#if group.items.length > 20}
+										<p class="mt-1 text-[11px] text-slate-400">
+											仅显示前 20 条，共 {formatNumber(group.items.length)} 条
+										</p>
+									{/if}
+								</div>
+							{/if}
+						{/each}
+					</div>
+				{/if}
+			</section>
+
+			<!-- Timeline -->
+			<section class="space-y-2">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<h3 class="text-sm font-semibold text-slate-900">时间线</h3>
+					{#if timeline}
+						<span class="text-[11px] text-slate-400">
+							流 {formatFlowId(timeline.flow_id)} · ±{formatNumber(timeline.window_seconds)} 秒
+							{#if timeline.truncated}· 结果已截断{/if}
+						</span>
+					{/if}
+				</div>
+				{#if timelineLoading}
+					<p class="text-xs text-slate-500">正在加载时间线…</p>
+				{:else if timelineError}
+					<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+						{timelineError}
+					</p>
+				{:else if timeline && timeline.items.length === 0}
+					<p class="text-xs text-slate-500">该时间窗口内没有时间线事件。</p>
+				{:else if timeline}
+					<ol class="max-h-64 space-y-1 overflow-y-auto rounded-md border border-slate-200 p-2">
+						{#each timeline.items as entry, index (`${entry.ts}:${entry.kind}:${entry.flow_id}:${index}`)}
+							<li class="flex min-w-0 gap-2 text-xs">
+								<span class="w-14 shrink-0 font-mono text-[10px] text-slate-400">
+									{formatTimestamp(entry.ts).slice(11)}
+								</span>
+								<span
+									class="h-fit shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
+								>
+									{timelineKindLabel(entry.kind)}
+								</span>
+								<span class="min-w-0 flex-1 break-words text-slate-700">{entry.summary}</span>
+							</li>
+						{/each}
+					</ol>
+				{/if}
+			</section>
+
+			<!-- PCAP -->
+			<section class="space-y-2">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<h3 class="text-sm font-semibold text-slate-900">PCAP 取证</h3>
+					<span class="text-[11px] text-slate-400">zstd 压缩包，下载后解压得到 pcap</span>
+				</div>
+				{#if pcapLoading}
+					<p class="text-xs text-slate-500">正在查询 PCAP…</p>
+				{:else if pcapError}
+					<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+						{pcapError}
+					</p>
+				{:else if pcapItems.length === 0}
+					<p class="text-xs text-slate-500">该告警没有可用的 PCAP 捕获。</p>
+				{:else}
+					<ul class="space-y-1.5">
+						{#each pcapItems as item, index (`${item.sensor_id}:${item.flow_id}:${item.signature_id}:${item.ts}:${index}`)}
+							<li class="rounded-md border border-slate-200 px-2.5 py-2 text-xs">
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<span class="min-w-0 break-all font-mono text-slate-700">{item.path}</span>
+									<button
+										type="button"
+										class="shrink-0 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+										disabled={pcapDownloading !== null}
+										onclick={() => void handleDownload(item)}
+									>
+										{pcapDownloading === item.flow_id ? '下载中…' : '下载 PCAP'}
+									</button>
+								</div>
+								<p class="mt-1 text-[11px] text-slate-500">
+									{formatBytes(item.size)} · {formatNumber(item.packets)} 包 · 流 {formatFlowId(item.flow_id)}
+									{#if item.truncated}· 已截断{/if}
+								</p>
+								<p class="mt-0.5 break-all font-mono text-[10px] text-slate-400">
+									SHA-256 {item.sha256}
+								</p>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				{#if pcapDownloadError}
+					<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+						{pcapDownloadError}
+					</p>
+				{/if}
+			</section>
+
+			<!-- Suppression -->
+			<section class="space-y-3 rounded-lg border border-slate-200 p-3">
+				<h3 class="text-sm font-semibold text-slate-900">抑制</h3>
+				{#if !canWrite}
+					<p class="text-xs text-slate-500">{readOnlyReason}</p>
+				{/if}
+				<form class="space-y-2" onsubmit={submitSuppression}>
+					<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+						<label class="block text-xs">
+							<span class="text-slate-500">匹配类型</span>
+							<select
+								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								value={matchType}
+								onchange={handleMatchTypeChange}
+								disabled={!canWrite || suppressionBusy}
+							>
+								<option value="signature">规则（SID 或签名文本）</option>
+								<option value="category">分类（category）</option>
+								<option value="tag">标签（tag）</option>
+								<option value="mitre_tactic">MITRE 战术</option>
+							</select>
+						</label>
+						<label class="block text-xs">
+							<span class="text-slate-500">匹配值</span>
+							<input
+								type="text"
+								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								bind:value={matchValue}
+								disabled={!canWrite || suppressionBusy}
+								placeholder="如 SID、分类名、标签或战术"
+							/>
+						</label>
+						<label class="block text-xs">
+							<span class="text-slate-500">原因（可选）</span>
+							<input
+								type="text"
+								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								bind:value={suppressionReason}
+								disabled={!canWrite || suppressionBusy}
+							/>
+						</label>
+						<label class="block text-xs">
+							<span class="text-slate-500">过期时间（可选，留空永不过期）</span>
+							<input
+								type="datetime-local"
+								step="1"
+								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								bind:value={expiresLocal}
+								disabled={!canWrite || suppressionBusy}
+							/>
+						</label>
+					</div>
+					<div class="flex flex-wrap items-center gap-2">
+						<button
+							type="submit"
+							class="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+							disabled={!canWrite || suppressionBusy}
+						>
+							{suppressionBusy ? '创建中…' : '创建抑制规则'}
+						</button>
+						<span class="text-[11px] text-slate-400">
+							抑制同时作用于 syslog 外发；不影响已入库告警。
+						</span>
+					</div>
+				</form>
+				{#if suppressionError}
+					<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+						{suppressionError}
+					</p>
+				{/if}
+				{#if suppressionNotice}
+					<p class="rounded-md bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-700" role="status">
+						{suppressionNotice}
+					</p>
+				{/if}
+
+				<div class="space-y-1.5">
+					<h4 class="text-xs font-medium text-slate-600">现有抑制规则</h4>
+					{#if suppressionsLoading}
+						<p class="text-xs text-slate-500">正在加载抑制规则…</p>
+					{:else if suppressionsError}
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700"
+							role="alert"
+						>
+							<span class="break-words">抑制规则加载失败：{suppressionsError}</span>
+							<button
+								type="button"
+								class="rounded border border-red-300 bg-white px-2 py-0.5 text-[10px] font-medium text-red-700 hover:bg-red-100"
+								onclick={() => void loadSuppressions()}
+							>
+								重试
+							</button>
+						</div>
+					{:else if suppressions.length === 0}
+						<p class="text-xs text-slate-500">暂无抑制规则。</p>
+					{:else}
+						<ul class="max-h-40 space-y-1 overflow-y-auto">
+							{#each suppressions as item (item.id)}
+								<li
+									class="flex min-w-0 flex-wrap items-center gap-2 rounded border border-slate-100 px-2 py-1 text-[11px]"
+								>
+									<span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+										{matchTypeLabels[item.match_type] ?? item.match_type}
+									</span>
+									<span class="min-w-0 flex-1 break-all text-slate-700">{item.match_value}</span>
+									{#if item.reason}
+										<span class="hidden max-w-32 truncate text-slate-400 sm:inline" title={item.reason}>
+											{item.reason}
+										</span>
+									{/if}
+									<span
+										class="shrink-0 text-[10px] text-slate-400"
+										title={item.expires_at ? formatTimestamp(item.expires_at) : '永不过期'}
+									>
+										{item.expires_at
+											? `${formatTimestamp(item.expires_at).slice(0, 16)} 到期`
+											: '永不过期'}
+									</span>
+									{#if canWrite}
+										<button
+											type="button"
+											class="shrink-0 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] text-red-600 hover:bg-red-50 disabled:opacity-50"
+											disabled={suppressionDeleting !== null}
+											onclick={() => void removeSuppression(item)}
+										>
+											{suppressionDeleting === item.id ? '删除中…' : '删除'}
+										</button>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+						{#if suppressionHasMore}
+							<p class="text-[11px] text-slate-400">
+								仅显示最近 50 条抑制规则，其余规则可通过 API 分页查看。
+							</p>
+						{/if}
+					{/if}
+				</div>
+			</section>
+
+			<!-- Extended fields + raw JSON -->
+			<section class="space-y-2">
+				<details>
+					<summary class="cursor-pointer text-sm font-semibold text-slate-900">
+						扩展字段与原始数据
+					</summary>
+					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2">
+						{#each detailFields as field (field.label)}
+							<div class="min-w-0">
+								<dt class="text-slate-400">{field.label}</dt>
+								<dd class="break-words {field.mono ? 'font-mono' : ''} text-slate-700">
+									{field.value}
+								</dd>
+							</div>
+						{/each}
+					</dl>
+					<details class="mt-3">
+						<summary class="cursor-pointer text-xs font-medium text-slate-600">
+							原始 JSON（API 返回字段）
+						</summary>
+						<p class="mt-1 text-[11px] text-slate-400">
+							后端详情接口目前不返回原始 EVE 行，以下为 API 返回的完整告警对象。
+						</p>
+						<pre
+							class="mt-2 max-h-64 overflow-auto rounded-md bg-slate-50 p-2 text-[10px] text-slate-700">{JSON.stringify(
+								detail,
+								null,
+								2
+							)}</pre>
+					</details>
+				</details>
+			</section>
+		</div>
+	</div>
+</div>

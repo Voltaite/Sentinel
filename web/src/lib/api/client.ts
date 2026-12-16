@@ -10,39 +10,409 @@ import type { components, paths } from './schema';
  * `schema.ts` is generated from `docs/openapi.json` by `pnpm gen:api`; do not
  * edit it by hand.
  *
- * The optional `client` argument on the helpers only exists so tests can pass
- * a client with an absolute base URL (Node's fetch rejects relative URLs).
+ * Every request goes through {@link createApiFetch}, which:
+ * - adds `X-CSRF-Token` to same-origin cookie-authenticated write requests
+ *   (the token comes from the readable `sentinel_csrf` cookie or the login
+ *   response);
+ * - keeps same-origin `Authorization: Bearer` support for API-token callers;
+ * - reports 401 responses (other than `/auth/login`) to the registered
+ *   unauthorized handler together with the auth epoch captured when the
+ *   request was sent, so a stale 401 cannot sign out a newer session.
  */
-export const api: Client<paths> = createClient<paths>({ baseUrl: '' });
+export const CSRF_COOKIE = 'sentinel_csrf';
+/** Upper bound for a parsed `Retry-After` value (24 hours). */
+export const MAX_RETRY_AFTER_SECONDS = 86_400;
+const LOGIN_PATH = '/api/v1/auth/login';
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 export type Health = components['schemas']['HealthResponse'];
 export type Sensor = components['schemas']['SensorResponse'];
 /**
- * One alert row. `alert_id` is a decimal string, not a number: it is a full
- * 64-bit hash and JavaScript numbers cannot hold it exactly.
+ * One alert row. `alert_id` and `flow_id` are decimal strings, not numbers:
+ * both are full 64-bit values and JavaScript numbers cannot hold them exactly.
  */
 export type AlertItem = components['schemas']['AlertItem'];
 export type AlertList = components['schemas']['AlertListResponse'];
-export type ApiError = components['schemas']['ErrorResponse'];
+export type AlertRelated = components['schemas']['AlertRelatedResponse'];
+export type AlertTimeline = components['schemas']['AlertTimelineResponse'];
+export type AlertState = components['schemas']['AlertStateResponse'];
+export type AlertStateStatus = 'open' | 'acknowledged' | 'closed' | 'false_positive';
+export type TimelineEntry = components['schemas']['TimelineEntry'];
+export type Suppression = components['schemas']['SuppressionItem'];
+export type SuppressionList = components['schemas']['SuppressionListResponse'];
+export type SuppressionMatchType = 'category' | 'tag' | 'mitre_tactic' | 'signature';
+export type PcapItem = components['schemas']['PcapItem'];
+export type PcapList = components['schemas']['PcapListResponse'];
+export type Dashboard = components['schemas']['DashboardResponse'];
+export type DashboardWindow = components['schemas']['DashboardWindow'];
+export type DashboardWorkbench = components['schemas']['Workbench'];
+export type DashboardStatusCount = components['schemas']['StatusCount'];
+export type SourceRankItem = components['schemas']['SourceRankItem'];
+export type TargetRankItem = components['schemas']['TargetRankItem'];
+export type EventTypeStats = components['schemas']['EventTypeStats'];
+export type TrendPoint = components['schemas']['TrendPoint'];
+export type RecentEvent = components['schemas']['RecentEvent'];
+export type SankeyData = components['schemas']['SankeyData'];
+export type SankeyNode = components['schemas']['SankeyNode'];
+export type SankeyLink = components['schemas']['SankeyLink'];
+export type Me = components['schemas']['MeResponse'];
+export type Session = components['schemas']['SessionResponse'];
+export type Role = components['schemas']['Role'];
+export type RuleSource = components['schemas']['RuleSourceView'];
+export type RuleSourceList = components['schemas']['RuleSourceListResponse'];
+export type RuleUpdate = components['schemas']['RuleUpdateView'];
+export type RuleTask = components['schemas']['RuleTaskView'];
+export type RulesStatus = components['schemas']['RuleStatusResponse'];
+export type RuleAction = components['schemas']['RuleActionResponse'];
+export type AssetNetwork = components['schemas']['AssetNetworkView'];
+export type Asset = components['schemas']['AssetView'];
+export type AssetList = components['schemas']['AssetListResponse'];
+export type AssetInput = components['schemas']['AssetRequest'];
+export type AssetNetworkInput = components['schemas']['AssetNetworkRequest'];
+export type SettingsSummary = components['schemas']['SettingsResponse'];
+/** Partial desired-state body accepted by `PATCH`/`PUT /api/v1/settings`. */
+export type SettingsPatch = Partial<components['schemas']['SettingsPatch']>;
+export type SettingsApplyResult = components['schemas']['SettingsApplyResponse'];
+export type SettingsVersionItem = components['schemas']['SettingsVersionItem'];
+export type SettingsVersionDetail = components['schemas']['SettingsVersionDetail'];
+export type SettingsVersionList = components['schemas']['SettingsVersionListResponse'];
+export type SettingsExport = components['schemas']['SettingsExportResponse'];
+export type SettingsImportRequest = components['schemas']['SettingsImportRequest'];
+export type SettingsRuleSource = components['schemas']['SettingsRuleSource'];
+export type SettingsFileState = components['schemas']['SettingsFileState'];
+export type SettingsFileHash = components['schemas']['SettingsFileHash'];
+export type SyslogTestResult = components['schemas']['SyslogTestResponse'];
+export type AuditItem = components['schemas']['AuditItem'];
+export type AuditList = components['schemas']['AuditListResponse'];
+export type TokenSummary = components['schemas']['TokenSummary'];
+export type TokenList = components['schemas']['TokenListResponse'];
+export type TokenCreated = components['schemas']['TokenCreatedResponse'];
+export type TokenCreateInput = components['schemas']['TokenCreateRequest'];
+export type TokenScope = components['schemas']['Scope'];
+export type ApiClient = Client<paths>;
+type ErrorEnvelope = components['schemas']['ErrorResponse'];
+
+/** An API failure that carries the HTTP status and the server's error code. */
+export interface ApiErrorOptions {
+	field?: string;
+	retryAfterSeconds?: number;
+	message?: string;
+}
+
+export class ApiError extends Error {
+	readonly status: number;
+	readonly code: string;
+	readonly detail: string;
+	readonly field?: string;
+	readonly retryAfterSeconds?: number;
+
+	constructor(status: number, code: string, detail: string, options: ApiErrorOptions = {}) {
+		super(options.message ?? `${code}: ${detail} (HTTP ${status})`);
+		this.name = 'ApiError';
+		this.status = status;
+		this.code = code;
+		this.detail = detail;
+		this.field = options.field;
+		this.retryAfterSeconds = options.retryAfterSeconds;
+	}
+}
+
+// --- CSRF token state ------------------------------------------------------
+
+let memoryCsrfToken: string | null = null;
+
+/** Remember the token from the login response. Pass `null` to clear it. */
+export function setCsrfToken(token: string | null | undefined): void {
+	const trimmed = token?.trim();
+	memoryCsrfToken = trimmed ? trimmed : null;
+}
+
+export function clearCsrfToken(): void {
+	memoryCsrfToken = null;
+}
+
+/** Read one cookie value from a `Cookie` header string. */
+export function parseCookieValue(cookieHeader: string, name: string): string | null {
+	for (const part of cookieHeader.split(';')) {
+		const trimmed = part.trim();
+		if (!trimmed) continue;
+		const separator = trimmed.indexOf('=');
+		if (separator === -1) continue;
+		if (trimmed.slice(0, separator).trim() !== name) continue;
+		const raw = trimmed.slice(separator + 1);
+		if (!raw) return null;
+		try {
+			return decodeURIComponent(raw);
+		} catch {
+			return raw;
+		}
+	}
+	return null;
+}
+
+/** The readable CSRF cookie set alongside the session cookie. */
+export function readCsrfCookie(): string | null {
+	if (typeof document === 'undefined') return null;
+	return parseCookieValue(document.cookie, CSRF_COOKIE);
+}
+
+/** Cookie first (survives a reload), then the token captured at login. */
+export function getCsrfToken(): string | null {
+	return readCsrfCookie() ?? memoryCsrfToken;
+}
+
+// --- Bearer token, auth epoch and 401 hook ----------------------------------
+
+let bearerToken: string | null = null;
+let authEpoch = 0;
+let unauthorizedHandler: ((epoch: number) => void) | null = null;
+
+/** Configure a bearer token for API-token callers (skips CSRF, like the backend). */
+export function setBearerToken(token: string | null | undefined): void {
+	const trimmed = token?.trim();
+	bearerToken = trimmed ? trimmed : null;
+}
+
+export function getBearerToken(): string | null {
+	return bearerToken;
+}
+
+/** Current authentication generation; bumped on login/logout and valid 401s. */
+export function getAuthEpoch(): number {
+	return authEpoch;
+}
+
+/** Start a new authentication generation and return the new epoch. */
+export function advanceAuthEpoch(): number {
+	authEpoch += 1;
+	return authEpoch;
+}
+
+/** Register the callback invoked when an API request answers 401. */
+export function setUnauthorizedHandler(handler: ((epoch: number) => void) | null): void {
+	unauthorizedHandler = handler;
+}
+
+// --- Fetch wrapper ----------------------------------------------------------
+
+export interface ApiClientOptions {
+	baseUrl?: string;
+	fetch?: (input: Request) => Promise<Response>;
+	getCsrfToken?: () => string | null;
+	getBearerToken?: () => string | null;
+	/** Origin that counts as same-origin for sensitive headers (defaults to window.location.origin). */
+	getOrigin?: () => string | null;
+	/** Auth generation provider (defaults to the module auth epoch). */
+	getEpoch?: () => number;
+	onUnauthorized?: (epoch: number) => void;
+}
+
+function defaultOrigin(): string | null {
+	if (typeof window !== 'undefined' && window.location) {
+		return window.location.origin;
+	}
+	return null;
+}
+
+/**
+ * Build the fetch wrapper used by the client. Exported so tests can inject a
+ * fake fetch, a fake cookie jar, an origin and a spy for the 401 hook.
+ */
+export function createApiFetch(
+	options: ApiClientOptions = {}
+): (request: Request) => Promise<Response> {
+	const fetchImpl = options.fetch ?? ((request: Request) => globalThis.fetch(request));
+	const csrfProvider = options.getCsrfToken ?? getCsrfToken;
+	const bearerProvider = options.getBearerToken ?? getBearerToken;
+	const originProvider = options.getOrigin ?? defaultOrigin;
+	const epochProvider = options.getEpoch ?? getAuthEpoch;
+	const unauthorized = options.onUnauthorized ?? ((epoch: number) => unauthorizedHandler?.(epoch));
+
+	return async (request: Request): Promise<Response> => {
+		const origin = originProvider();
+		const url = new URL(request.url, origin ?? 'http://sentinel.invalid');
+		const sameOrigin = origin !== null && url.origin === origin;
+		const isLogin = url.pathname === LOGIN_PATH;
+		const headers = new Headers(request.headers);
+
+		if (sameOrigin && !headers.has('authorization')) {
+			const token = bearerProvider();
+			if (token) {
+				headers.set('authorization', `Bearer ${token}`);
+			}
+		}
+
+		const authorization = headers.get('authorization');
+		const usesBearer = authorization !== null && /^Bearer\s/i.test(authorization);
+		if (
+			sameOrigin &&
+			!usesBearer &&
+			!isLogin &&
+			!SAFE_METHODS.has(request.method.toUpperCase())
+		) {
+			const token = csrfProvider();
+			if (token) {
+				headers.set('X-CSRF-Token', token);
+			}
+		}
+
+		const outgoing = new Request(request, { headers });
+		const requestEpoch = epochProvider();
+		const response = await fetchImpl(outgoing);
+		if (response.status === 401 && !isLogin) {
+			unauthorized(requestEpoch);
+		}
+		return response;
+	};
+}
+
+/** Build a typed client with the auth-aware fetch wrapper. */
+export function createApiClient(options: ApiClientOptions = {}): ApiClient {
+	return createClient<paths>({
+		baseUrl: options.baseUrl ?? '',
+		fetch: createApiFetch(options)
+	});
+}
+
+/** Default same-origin client used by the SPA. */
+export const api: ApiClient = createApiClient();
+
+// --- Error helpers ----------------------------------------------------------
+
+/** Parse `Retry-After` (delta-seconds or HTTP date) into bounded whole seconds. */
+export function parseRetryAfter(value: string | null, now = Date.now()): number | undefined {
+	if (!value) return undefined;
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	if (/^\d+$/.test(trimmed)) {
+		const seconds = Number(trimmed);
+		if (!Number.isFinite(seconds)) return MAX_RETRY_AFTER_SECONDS;
+		return Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(0, Math.floor(seconds)));
+	}
+	const at = Date.parse(trimmed);
+	if (Number.isNaN(at)) return undefined;
+	const seconds = Math.ceil((at - now) / 1000);
+	if (!Number.isFinite(seconds)) return MAX_RETRY_AFTER_SECONDS;
+	return Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(0, seconds));
+}
+
+/**
+ * Turn an openapi-fetch error body into an `ApiError` carrying the server's
+ * `code`, `message`, `field` and any `Retry-After` hint.
+ */
+function toError(status: number, body: unknown, response: Response): ApiError {
+	const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
+	if (body && typeof body === 'object' && 'error' in body) {
+		const envelope = (body as ErrorEnvelope).error;
+		if (envelope && typeof envelope === 'object') {
+			return new ApiError(status, envelope.code, envelope.message, {
+				field: envelope.field ?? undefined,
+				retryAfterSeconds
+			});
+		}
+	}
+	return new ApiError(status, 'http_error', '', {
+		retryAfterSeconds,
+		message: `request failed with HTTP ${status}`
+	});
+}
+
+/** A short Chinese description of an API failure for page-level error states. */
+export function describeApiError(error: unknown): string {
+	if (error instanceof ApiError) {
+		if (error.status === 401) return '登录状态已失效，请重新登录';
+		if (error.status === 403) {
+			if (error.code === 'csrf_failed') return '凭证已过期，请刷新页面或重新登录';
+			return '当前账号无权执行此操作';
+		}
+		if (error.status === 503) return '后端存储暂不可用（ClickHouse），请稍后重试';
+		const detail = error.detail || error.message;
+		return `请求失败（HTTP ${error.status}）：${detail}`;
+	}
+	if (error instanceof Error) return error.message;
+	return '请求失败';
+}
+
+// --- Endpoint helpers -------------------------------------------------------
+
+/** Filters accepted by `GET /api/v1/alerts` (same names as the backend). */
+export interface AlertFilterQuery {
+	/** Inclusive lower bound, RFC 3339. */
+	from?: string;
+	/** Exclusive upper bound, RFC 3339. */
+	to?: string;
+	/** Sensor that recorded the alert. */
+	sensor_id?: string;
+	/** One signature id or a comma-separated list. */
+	signature_id?: string;
+	/** One severity or a comma-separated list (1 = high). */
+	severity?: string;
+	/** One event type or a comma-separated list. */
+	event_type?: string;
+	/** One asset name or a comma-separated list (src_asset or dst_asset). */
+	asset?: string;
+	/** Exact source IP address (IPv4 or IPv6). */
+	src_ip?: string;
+	/** Exact destination IP address (IPv4 or IPv6). */
+	dst_ip?: string;
+	/** Exact destination port, 0-65535 (0 is the unset/missing port). */
+	dst_port?: string;
+	/** Target asset group, non-empty, at most 256 UTF-8 bytes. */
+	asset_group?: string;
+	/** Accepted and ignored by the backend; full-text search is not implemented. */
+	q?: string;
+}
 
 /** Options accepted by {@link listAlerts}. */
-export interface ListAlertsOptions {
+export interface ListAlertsOptions extends AlertFilterQuery {
 	/** Page size, 1-500. The server defaults to 50. */
 	limit?: number;
 	/** `next_cursor` from the previous page. */
 	cursor?: string;
 }
 
-/**
- * Turn an openapi-fetch error body into an `Error` carrying the server's
- * `code` and `message` so callers can log something useful.
- */
-function toError(status: number, body: unknown): Error {
-	if (body && typeof body === 'object' && 'error' in body) {
-		const detail = (body as ApiError).error;
-		return new Error(`${detail.code}: ${detail.message} (HTTP ${status})`);
+/** Query used to narrow the base-alert lookup of detail/related/timeline. */
+export interface AlertFocusQuery {
+	sensor_id?: string;
+	from?: string;
+	to?: string;
+}
+
+export interface RelatedAlertsOptions extends AlertFocusQuery {
+	window_seconds?: number;
+}
+
+export interface TimelineOptions extends AlertFocusQuery {
+	window_seconds?: number;
+}
+
+export interface ListSuppressionsOptions {
+	limit?: number;
+	cursor?: string;
+}
+
+export interface SuppressionInput {
+	match_type: SuppressionMatchType | string;
+	match_value: string;
+	reason?: string | null;
+	expires_at?: string | null;
+}
+
+export interface ListPcapOptions {
+	flow_id?: string;
+	alert_id?: string;
+	sensor_id?: string;
+	limit?: number;
+	cursor?: string;
+}
+
+function compactQuery<T extends object>(input: T): T {
+	const query: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(input)) {
+		if (value === undefined || value === null || value === '') continue;
+		query[key] = value;
 	}
-	return new Error(`request failed with HTTP ${status}`);
+	return query as T;
 }
 
 /**
@@ -52,29 +422,626 @@ function toError(status: number, body: unknown): Error {
 export async function getHealth(client: Client<paths> = api): Promise<Health> {
 	const { data, error, response } = await client.GET('/api/v1/health');
 	if (error || !data) {
-		throw toError(response.status, error);
+		throw toError(response.status, error, response);
 	}
 	return data;
 }
 
-/** `GET /api/v1/alerts`, newest first. */
+/** `GET /api/v1/alerts`, newest first, with optional filters. */
 export async function listAlerts(
 	options: ListAlertsOptions = {},
 	client: Client<paths> = api
 ): Promise<AlertList> {
-	const query: { limit?: number; cursor?: string } = {};
-	if (options.limit !== undefined) {
-		query.limit = options.limit;
-	}
-	if (options.cursor !== undefined) {
-		query.cursor = options.cursor;
-	}
+	const { limit, cursor, ...filters } = options;
+	const query: Record<string, unknown> = {};
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+	Object.assign(query, compactQuery(filters));
 
 	const { data, error, response } = await client.GET('/api/v1/alerts', {
+		params: { query: query as { limit?: number; cursor?: string } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/dashboard`, sharing the `/api/v1/alerts` filter parameters. */
+export async function listDashboard(
+	options: AlertFilterQuery = {},
+	client: Client<paths> = api
+): Promise<Dashboard> {
+	const query = compactQuery(options);
+	const { data, error, response } = await client.GET('/api/v1/dashboard', {
+		params: {
+			query: query as NonNullable<
+				paths['/api/v1/dashboard']['get']['parameters']['query']
+			>
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}`. */
+export async function getAlert(
+	alertId: string,
+	query: AlertFocusQuery = {},
+	client: Client<paths> = api
+): Promise<AlertItem> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/related`: alerts grouped by flow/tuple/src/dst. */
+export async function getRelatedAlerts(
+	alertId: string,
+	query: RelatedAlertsOptions = {},
+	client: Client<paths> = api
+): Promise<AlertRelated> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/related', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/timeline`: merged flow events, oldest first. */
+export async function getAlertTimeline(
+	alertId: string,
+	query: TimelineOptions = {},
+	client: Client<paths> = api
+): Promise<AlertTimeline> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/timeline', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/state`: implicit `open` when never triaged. */
+export async function getAlertState(
+	alertId: string,
+	client: Client<paths> = api
+): Promise<AlertState> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/state', {
+		params: { path: { alert_id: alertId } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/alerts/{alert_id}/state`: acknowledge, close, false positive or reopen. */
+export async function setAlertState(
+	alertId: string,
+	body: { status: AlertStateStatus | string; note?: string | null },
+	client: Client<paths> = api
+): Promise<AlertState> {
+	const { data, error, response } = await client.PATCH('/api/v1/alerts/{alert_id}/state', {
+		params: { path: { alert_id: alertId } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/suppressions`, newest first. */
+export async function listSuppressions(
+	options: ListSuppressionsOptions = {},
+	client: Client<paths> = api
+): Promise<SuppressionList> {
+	const query: { limit?: number; cursor?: string } = {};
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor !== undefined) query.cursor = options.cursor;
+	const { data, error, response } = await client.GET('/api/v1/suppressions', {
 		params: { query }
 	});
 	if (error || !data) {
-		throw toError(response.status, error);
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/suppressions`: create one suppression rule. */
+export async function createSuppression(
+	body: SuppressionInput,
+	client: Client<paths> = api
+): Promise<Suppression> {
+	const { data, error, response } = await client.POST('/api/v1/suppressions', {
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/suppressions/{id}`: only 204 counts as deleted. */
+export async function deleteSuppression(
+	id: string,
+	client: Client<paths> = api
+): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/suppressions/{id}', {
+		params: { path: { id } }
+	});
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+/** `GET /api/v1/pcap`: capture rows for a flow or for an alert's flow. */
+export async function listPcap(
+	options: ListPcapOptions = {},
+	client: Client<paths> = api
+): Promise<PcapList> {
+	const query: Record<string, unknown> = {};
+	if (options.flow_id !== undefined && options.flow_id !== '') {
+		query.flow_id = options.flow_id;
+	}
+	if (options.alert_id !== undefined && options.alert_id !== '') {
+		query.alert_id = options.alert_id;
+	}
+	if (options.sensor_id !== undefined && options.sensor_id !== '') {
+		query.sensor_id = options.sensor_id;
+	}
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor !== undefined) query.cursor = options.cursor;
+
+	const { data, error, response } = await client.GET('/api/v1/pcap', {
+		params: { query: query as { flow_id?: string; alert_id?: string; sensor_id?: string } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface PcapDownload {
+	blob: Blob;
+	filename: string | null;
+}
+
+function filenameFromDisposition(value: string | null): string | null {
+	if (!value) return null;
+	const quoted = /filename\*?=(?:UTF-8'')?"([^"]+)"/i.exec(value);
+	if (quoted?.[1]) {
+		try {
+			return decodeURIComponent(quoted[1]);
+		} catch {
+			return quoted[1];
+		}
+	}
+	const bare = /filename=([^;]+)/i.exec(value);
+	return bare?.[1]?.trim() || null;
+}
+
+/** `GET /api/v1/pcap/{flow_id}`: download the zstd-compressed capture as a Blob. */
+export async function downloadPcap(
+	flowId: string,
+	options: { sensor_id?: string } = {},
+	client: Client<paths> = api
+): Promise<PcapDownload> {
+	const query = options.sensor_id ? { sensor_id: options.sensor_id } : {};
+	const { data, error, response } = await client.GET('/api/v1/pcap/{flow_id}', {
+		params: {
+			path: { flow_id: flowId.trim() },
+			query
+		},
+		parseAs: 'blob'
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return {
+		blob: data,
+		filename: filenameFromDisposition(response.headers.get('content-disposition'))
+	};
+}
+
+/** `GET /api/v1/auth/me`: the current identity, including `effective_role`. */
+export async function getMe(client: Client<paths> = api): Promise<Me> {
+	const { data, error, response } = await client.GET('/api/v1/auth/me');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/auth/login`: sets the cookies and returns the CSRF token. */
+export async function login(
+	username: string,
+	password: string,
+	client: Client<paths> = api
+): Promise<Session> {
+	const { data, error, response } = await client.POST('/api/v1/auth/login', {
+		body: { username, password }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/auth/logout`: clears the server session and cookies (204 only). */
+export async function logout(client: Client<paths> = api): Promise<void> {
+	const { error, response } = await client.POST('/api/v1/auth/logout');
+	if (response.status === 204) {
+		return;
+	}
+	throw toError(response.status, error, response);
+}
+
+// --- Rules endpoints --------------------------------------------------------
+
+/** `GET /api/v1/rules`: current version, source states, last update and task. */
+export async function getRulesStatus(client: Client<paths> = api): Promise<RulesStatus> {
+	const { data, error, response } = await client.GET('/api/v1/rules');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/rules/sources`: configured sources and their last state. */
+export async function getRuleSources(client: Client<paths> = api): Promise<RuleSourceList> {
+	const { data, error, response } = await client.GET('/api/v1/rules/sources');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface RuleUpdateOptions {
+	/** Read-only diff: write no status, version directory or ClickHouse rows. */
+	check?: boolean;
+	/** Skip the `min_rules_ratio` guard. */
+	force?: boolean;
+}
+
+/** `POST /api/v1/rules/update`: starts a background task and returns 202. */
+export async function triggerRuleUpdate(
+	options: RuleUpdateOptions = {},
+	client: Client<paths> = api
+): Promise<RuleAction> {
+	const query: { check?: boolean; force?: boolean } = {};
+	if (options.check) query.check = true;
+	if (options.force) query.force = true;
+	const { data, error, response } = await client.POST('/api/v1/rules/update', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/rules/rollback`: switches to the previous accepted version. */
+export async function rollbackRules(client: Client<paths> = api): Promise<RuleAction> {
+	const { data, error, response } = await client.POST('/api/v1/rules/rollback');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+// --- Assets endpoints -------------------------------------------------------
+
+/** `GET /api/v1/assets`: every asset with its networks, ordered by name. */
+export async function listAssets(client: Client<paths> = api): Promise<AssetList> {
+	const { data, error, response } = await client.GET('/api/v1/assets');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/assets/{id}`: one asset by id or name. */
+export async function getAsset(id: string, client: Client<paths> = api): Promise<Asset> {
+	const { data, error, response } = await client.GET('/api/v1/assets/{id}', {
+		params: { path: { id } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/assets`: create one asset (admin). */
+export async function createAsset(
+	body: AssetInput,
+	client: Client<paths> = api
+): Promise<Asset> {
+	const { data, error, response } = await client.POST('/api/v1/assets', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PUT /api/v1/assets/{id}`: replace one asset (admin). */
+export async function updateAsset(
+	id: string,
+	body: AssetInput,
+	client: Client<paths> = api
+): Promise<Asset> {
+	const { data, error, response } = await client.PUT('/api/v1/assets/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/assets/{id}`: alias of PUT with the full asset body (admin). */
+export async function patchAsset(
+	id: string,
+	body: AssetInput,
+	client: Client<paths> = api
+): Promise<Asset> {
+	const { data, error, response } = await client.PATCH('/api/v1/assets/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/assets/{id}`: 204 only counts as deleted (admin). */
+export async function deleteAsset(id: string, client: Client<paths> = api): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/assets/{id}', {
+		params: { path: { id } }
+	});
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+/** `POST /api/v1/assets/{id}/networks`: assign a network (admin). */
+export async function addAssetNetwork(
+	id: string,
+	body: AssetNetworkInput,
+	client: Client<paths> = api
+): Promise<AssetNetwork> {
+	const { data, error, response } = await client.POST('/api/v1/assets/{id}/networks', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/assets/{id}/networks/{network_id}`: 204 only (admin). */
+export async function removeAssetNetwork(
+	id: string,
+	networkId: string,
+	client: Client<paths> = api
+): Promise<void> {
+	const { error, response } = await client.DELETE(
+		'/api/v1/assets/{id}/networks/{network_id}',
+		{ params: { path: { id, network_id: networkId } } }
+	);
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+// --- Settings endpoints -----------------------------------------------------
+
+/** `GET /api/v1/settings`: desired state, applied version, diff and drift. */
+export async function getSettings(client: Client<paths> = api): Promise<SettingsSummary> {
+	const { data, error, response } = await client.GET('/api/v1/settings');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/settings`: persist a validated desired-state draft. */
+export async function patchSettings(
+	body: SettingsPatch,
+	client: Client<paths> = api
+): Promise<SettingsSummary> {
+	const { data, error, response } = await client.PATCH('/api/v1/settings', {
+		body: body as components['schemas']['SettingsPatch']
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface SettingsApplyOptions {
+	/** Regenerate runtime files even when no draft change is pending (drift repair). */
+	regenerate?: boolean;
+}
+
+/** `POST /api/v1/settings/apply`: validate, generate files, record and activate. */
+export async function applySettings(
+	options: SettingsApplyOptions = {},
+	client: Client<paths> = api
+): Promise<SettingsApplyResult> {
+	const query = options.regenerate ? { regenerate: true } : {};
+	const { data, error, response } = await client.POST('/api/v1/settings/apply', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface ListSettingsVersionsOptions {
+	limit?: number;
+}
+
+/** `GET /api/v1/settings/versions`: configuration versions, newest first. */
+export async function listSettingsVersions(
+	options: ListSettingsVersionsOptions = {},
+	client: Client<paths> = api
+): Promise<SettingsVersionList> {
+	const query = options.limit !== undefined ? { limit: options.limit } : {};
+	const { data, error, response } = await client.GET('/api/v1/settings/versions', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/settings/versions/{version}`: one version with diff and snapshot. */
+export async function getSettingsVersion(
+	version: number,
+	client: Client<paths> = api
+): Promise<SettingsVersionDetail> {
+	const { data, error, response } = await client.GET('/api/v1/settings/versions/{version}', {
+		params: { path: { version } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/settings/rollback`: restore a version as a new version. */
+export async function rollbackSettings(
+	version: number,
+	client: Client<paths> = api
+): Promise<SettingsApplyResult> {
+	const { data, error, response } = await client.POST('/api/v1/settings/rollback', {
+		body: { version }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/settings/export`: sanitized TOML plus configured secret key names. */
+export async function exportSettings(client: Client<paths> = api): Promise<SettingsExport> {
+	const { data, error, response } = await client.GET('/api/v1/settings/export');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/settings/import`: validate, store and apply an imported TOML. */
+export async function importSettings(
+	body: SettingsImportRequest,
+	client: Client<paths> = api
+): Promise<SettingsApplyResult> {
+	const { data, error, response } = await client.POST('/api/v1/settings/import', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/settings/syslog/test`: send one test message to the collector. */
+export async function testSyslog(client: Client<paths> = api): Promise<SyslogTestResult> {
+	const { data, error, response } = await client.POST('/api/v1/settings/syslog/test');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+// --- Audit and token endpoints ---------------------------------------------
+
+export interface ListAuditOptions {
+	/** Page size, 1-500. The server defaults to 50. */
+	limit?: number;
+	cursor?: string;
+	action?: string;
+	actor_id?: string;
+}
+
+/** `GET /api/v1/audit`: audit rows, newest first (admin). */
+export async function listAudit(
+	options: ListAuditOptions = {},
+	client: Client<paths> = api
+): Promise<AuditList> {
+	const { limit, ...filters } = options;
+	const query: Record<string, unknown> = {};
+	if (limit !== undefined) query.limit = limit;
+	Object.assign(query, compactQuery(filters));
+	const { data, error, response } = await client.GET('/api/v1/audit', {
+		params: {
+			query: query as NonNullable<paths['/api/v1/audit']['get']['parameters']['query']>
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/auth/tokens`: tokens owned by the caller, newest first. */
+export async function listTokens(client: Client<paths> = api): Promise<TokenList> {
+	const { data, error, response } = await client.GET('/api/v1/auth/tokens');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/auth/tokens`: create a token; the plaintext is returned once. */
+export async function createToken(
+	body: TokenCreateInput,
+	client: Client<paths> = api
+): Promise<TokenCreated> {
+	const { data, error, response } = await client.POST('/api/v1/auth/tokens', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/auth/tokens/{id}`: 204 only counts as revoked. */
+export async function deleteToken(id: string, client: Client<paths> = api): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/auth/tokens/{id}', {
+		params: { path: { id } }
+	});
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+// --- Sensor endpoints -------------------------------------------------------
+
+/** `GET /api/v1/sensor`: sensor identity, pipeline counters and dependency state. */
+export async function getSensor(client: Client<paths> = api): Promise<Sensor> {
+	const { data, error, response } = await client.GET('/api/v1/sensor');
+	if (error || !data) {
+		throw toError(response.status, error, response);
 	}
 	return data;
 }

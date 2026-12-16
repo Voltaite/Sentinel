@@ -1,0 +1,4211 @@
+//! Configuration desired state, apply/rollback, versions and drift (PLAN.md §6.11).
+//!
+//! The WebUI and automation share one REST surface. Mutations (`PATCH`/`PUT
+//! /api/v1/settings`) persist a validated desired state in SQLite
+//! (`settings_desired`); `POST /api/v1/settings/apply` renders the runtime
+//! files, records a `config_versions` row, atomically replaces the files, and
+//! activates the parts that can be hot-updated (syslog forwarding and PCAP
+//! retention/extraction settings). Anything else is reported back as
+//! `needs_restart` instead of pretending it took effect.
+//!
+//! Secrets are write-only: they are never stored in the SQLite configuration
+//! document, never returned by the API and never written to audit rows. Values
+//! live in a small 0600 secret store under `paths.data_dir/secrets` (or a
+//! read-only systemd `CREDENTIALS_DIRECTORY` credential when present). Draft
+//! secret changes stay in a pending directory until apply succeeds.
+//!
+//! Generated files are tracked by SHA-256 in the applied version's `files`
+//! column; [`drift_report`] compares them with what is on disk so a manual
+//! edit is visible as `drift=true` and a re-apply regenerates them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, RwLock};
+
+use arc_swap::ArcSwap;
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{info, warn};
+
+use crate::config::{CaptureMode, Config, ConfigError, SyslogFacility, SyslogProtocol};
+use crate::pcap::PcapRuntimeSettings;
+use crate::syslog::{AlertFilter, AlertForwarder, SyslogSender, SyslogService};
+use crate::telemetry::Telemetry;
+
+/// Placeholder returned by GET for a configured secret and accepted by PATCH
+/// to mean "leave the stored value unchanged".
+pub const SECRET_MASK: &str = "***";
+/// Logical secret key for the ClickHouse password.
+pub const SECRET_CLICKHOUSE_PASSWORD: &str = "storage.clickhouse.password";
+/// Grace period for draining an old syslog sender when the target changes.
+const SYSLOG_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum accepted import TOML size.
+const MAX_IMPORT_CONFIG_BYTES: usize = 256 * 1024;
+/// Maximum number of secret map entries in one import.
+const MAX_SECRET_ACTIONS: usize = 128;
+/// Diff inputs larger than this are summarized instead of LCS-diffed.
+const MAX_DIFF_LINES: usize = 2000;
+/// Maximum LCS cells (rows*cols) before falling back to a summary.
+const MAX_DIFF_CELLS: usize = 1_000_000;
+/// Maximum diff output size.
+const MAX_DIFF_BYTES: usize = 512 * 1024;
+
+/// Serialise settings mutations within one process. The SQLite transaction
+/// also protects version numbering; this lock keeps apply/rollback/import
+/// from interleaving file writes and desired-state updates.
+static SETTINGS_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+
+/// A settings-layer failure mapped into the API error envelope by the handler.
+#[derive(Debug, Clone)]
+pub enum SettingsError {
+    /// A request field had an invalid type/shape or violated a constraint.
+    InvalidField {
+        /// Field name for `error.field`.
+        field: String,
+        /// Human readable reason.
+        message: String,
+    },
+    /// The merged configuration failed `Config::validate`.
+    InvalidConfig {
+        /// Field extracted from the validation message, when available.
+        field: Option<String>,
+        /// Concatenated validation problems.
+        message: String,
+    },
+    /// A requested version does not exist.
+    NotFound(String),
+    /// A version exists but cannot be used for this operation.
+    Conflict(String),
+    /// Apply failed after validation; previous runtime state is preserved.
+    ApplyFailed(String),
+    /// Internal storage or file-system failure.
+    Internal(String),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SettingsError::InvalidField { field, message } => {
+                write!(formatter, "{field}: {message}")
+            }
+            SettingsError::InvalidConfig { message, .. } => formatter.write_str(message),
+            SettingsError::NotFound(message)
+            | SettingsError::Conflict(message)
+            | SettingsError::ApplyFailed(message)
+            | SettingsError::Internal(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+fn invalid_field(field: &str, message: impl Into<String>) -> SettingsError {
+    SettingsError::InvalidField {
+        field: field.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn internal(message: impl Into<String>) -> SettingsError {
+    SettingsError::Internal(message.into())
+}
+
+// --- secret store ---------------------------------------------------------
+
+/// File-backed write-only secret store.
+///
+/// PLAN.md §6.11 suggests systemd credentials or a system keyring. Sentinel is
+/// a headless daemon without a desktop session bus / Secret Service keyring,
+/// and a systemd `CREDENTIALS_DIRECTORY` is mounted read-only for the unit, so
+/// it cannot accept values written at runtime through the settings API.
+/// Therefore the store keeps active/pending values in
+/// `paths.data_dir/secrets/{active,pending}` with directory mode 0700 and file
+/// mode 0600, while also reading (never writing) a credential supplied through
+/// `$CREDENTIALS_DIRECTORY` as a read-only fallback. `$SENTINEL_SECRET_DIR`
+/// can relocate the active directory to an operator-managed encrypted/credential
+/// mount. Values are never written to SQLite, logs or audit rows.
+///
+/// `active` holds values of the applied configuration; `pending` holds draft
+/// values written by PATCH/import until a successful apply. A pending
+/// `*.clear` marker records an explicit clear. Pending files are removed only
+/// after the SQLite version transaction commits (or when a failed apply is
+/// rolled back to the previous applied desired state).
+#[derive(Clone, Debug)]
+pub struct SecretStore {
+    active_dir: PathBuf,
+    pending_dir: PathBuf,
+    credentials_dir: Option<PathBuf>,
+}
+
+/// Durable secret mutation derived from PATCH/import. `***` is handled while
+/// planning and never stored as a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SecretAction {
+    Set { key: String, value: String },
+    Clear { key: String },
+}
+
+/// Rollback guard for pending-secret writes (snapshot of all pending files).
+pub(crate) struct PendingUndo {
+    store: SecretStore,
+    snapshot: Vec<(String, Vec<u8>)>,
+    committed: bool,
+}
+
+impl PendingUndo {
+    /// Keep the new pending state.
+    pub fn disarm(mut self) {
+        self.committed = true;
+    }
+
+    /// Restore the previous pending state.
+    pub fn rollback(mut self) {
+        if let Err(err) = self.restore() {
+            warn!(target: "sentinel::settings", "cannot restore pending secrets: {err}");
+        }
+        self.committed = true;
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        let entries = fs::read_dir(&self.store.pending_dir);
+        if let Ok(entries) = entries {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() || path.is_symlink() {
+                    fs::remove_file(&path)
+                        .map_err(|err| format!("cannot clear pending secret file: {err}"))?;
+                }
+            }
+        }
+        for (name, bytes) in &self.snapshot {
+            SecretStore::write_private_file(&self.store.pending_dir, name, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingUndo {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Err(err) = self.restore()
+        {
+            warn!(target: "sentinel::settings", "cannot restore pending secrets: {err}");
+        }
+    }
+}
+
+/// Backups taken while committing pending secrets so a later step of the same
+/// apply (for example the SQLite transaction) can restore the previous values.
+pub struct SecretCommit {
+    backups: Vec<(PathBuf, Option<Vec<u8>>)>,
+    committed: bool,
+}
+
+impl SecretCommit {
+    /// Keep the committed values.
+    pub fn disarm(mut self) {
+        self.committed = true;
+    }
+
+    /// Restore every file touched by [`SecretStore::commit`].
+    pub fn rollback(mut self) {
+        self.restore_all();
+        self.committed = true;
+    }
+
+    fn restore_all(&mut self) {
+        for (path, previous) in self.backups.drain(..).rev() {
+            if let Err(err) = restore_file(&path, previous.as_deref(), true) {
+                warn!(
+                    target: "sentinel::settings",
+                    "cannot restore secret file {} during rollback: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+impl Drop for SecretCommit {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.restore_all();
+        }
+    }
+}
+
+impl SecretStore {
+    /// Build the store for `config`'s `paths.data_dir`.
+    #[must_use]
+    pub fn for_config(config: &Config) -> Self {
+        let base = config.paths.data_dir.join("secrets");
+        let active_dir = std::env::var_os("SENTINEL_SECRET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base.join("active"));
+        Self {
+            active_dir,
+            pending_dir: base.join("pending"),
+            credentials_dir: std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from),
+        }
+    }
+
+    /// Unified canonical file name for a logical secret key.
+    ///
+    /// Uses the same slug rules as rule-source names in `Config::validate`
+    /// (so `et.open` -> `et-open`, `et_open` stays `et_open`); callers must
+    /// also reject two different logical keys that map to the same slug.
+    #[must_use]
+    pub fn file_name(key: &str) -> String {
+        crate::config::rule_source_slug(key)
+    }
+
+    fn clear_marker(key: &str) -> String {
+        format!("{}.clear", Self::file_name(key))
+    }
+
+    fn pending_value_path_key(&self, key: &str) -> PathBuf {
+        self.pending_dir.join(Self::file_name(key))
+    }
+
+    fn pending_clear_path(&self, key: &str) -> PathBuf {
+        self.pending_dir.join(Self::clear_marker(key))
+    }
+
+    fn active_path(&self, key: &str) -> PathBuf {
+        self.active_dir.join(Self::file_name(key))
+    }
+
+    /// Reject distinct logical keys whose canonical file names collide.
+    pub fn validate_unique_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for key in keys {
+            let file = Self::file_name(key);
+            if let Some(previous) = seen.insert(file.clone(), key)
+                && previous != key
+            {
+                return Err(format!(
+                    "secret keys {previous:?} and {key:?} collide on file name {file:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir)
+            .map_err(|err| format!("cannot create secret directory {}: {err}", dir.display()))?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("cannot restrict secret directory permissions: {err}"))?;
+        Ok(())
+    }
+
+    fn write_private_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+        Self::ensure_private_dir(dir)?;
+        let target = dir.join(name);
+        let tmp = dir.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
+        let write_result = (|| -> Result<(), String> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|err| format!("cannot create temporary secret file: {err}"))?;
+            file.write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|err| format!("cannot write temporary secret file: {err}"))?;
+            drop(file);
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                .map_err(|err| format!("cannot restrict secret file permissions: {err}"))?;
+            fs::rename(&tmp, &target)
+                .map_err(|err| format!("cannot move secret file into place: {err}"))
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_result
+    }
+
+    fn read_file(path: &Path) -> Option<String> {
+        fs::read_to_string(path).ok()
+    }
+
+    fn read_active(&self, key: &str) -> Option<String> {
+        if let Some(value) = Self::read_file(&self.active_path(key)) {
+            return Some(value);
+        }
+        self.credentials_dir
+            .as_ref()
+            .and_then(|dir| Self::read_file(&dir.join(Self::file_name(key))))
+    }
+
+    /// Effective value for `key` when it is declared configured.
+    ///
+    /// With `include_pending`, a draft value or clear marker overrides the
+    /// active value. Startup uses active values only.
+    #[must_use]
+    pub fn read_effective(
+        &self,
+        key: &str,
+        configured: bool,
+        include_pending: bool,
+    ) -> Option<String> {
+        if !configured {
+            return None;
+        }
+        if include_pending {
+            if self.pending_clear_path(key).exists() {
+                return None;
+            }
+            if let Some(value) = Self::read_file(&self.pending_value_path_key(key)) {
+                return Some(value);
+            }
+        }
+        self.read_active(key)
+    }
+
+    /// Whether `key` has a draft value or clear marker waiting for apply.
+    #[must_use]
+    pub fn has_pending(&self, key: &str) -> bool {
+        self.pending_value_path_key(key).exists() || self.pending_clear_path(key).exists()
+    }
+
+    /// Whether any pending file/marker exists.
+    #[must_use]
+    pub fn has_any_pending(&self) -> bool {
+        fs::read_dir(&self.pending_dir)
+            .map(|mut entries| {
+                entries.any(|entry| {
+                    entry.is_ok_and(|entry| {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        !name.starts_with('.')
+                    })
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Take a snapshot of the pending directory for transactional writes.
+    pub(crate) fn begin_pending(&self) -> Result<PendingUndo, String> {
+        let mut snapshot = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.pending_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                let bytes = fs::read(&path)
+                    .map_err(|err| format!("cannot read pending secret snapshot: {err}"))?;
+                snapshot.push((name, bytes));
+            }
+        }
+        Ok(PendingUndo {
+            store: self.clone(),
+            snapshot,
+            committed: false,
+        })
+    }
+
+    /// Write a draft value (or clear marker when `value` is `None`).
+    pub fn set_pending(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        Self::ensure_private_dir(&self.pending_dir)?;
+        let value_path = self.pending_value_path_key(key);
+        let clear_path = self.pending_clear_path(key);
+        match value {
+            Some(value) => {
+                remove_optional_file(&clear_path)?;
+                Self::write_private_file(&self.pending_dir, &Self::file_name(key), value.as_bytes())
+            }
+            None => {
+                remove_optional_file(&value_path)?;
+                Self::write_private_file(&self.pending_dir, &Self::clear_marker(key), b"1")
+            }
+        }
+    }
+
+    /// Apply a set of pending actions transactionally. On any failure the
+    /// previous pending directory content is restored and temporary files are
+    /// removed; the returned guard must be disarmed after SQLite commits.
+    pub(crate) fn apply_pending_actions(
+        &self,
+        actions: &[SecretAction],
+    ) -> Result<PendingUndo, String> {
+        let touched: Vec<&str> = actions.iter().map(SecretAction::key).collect();
+        Self::validate_unique_keys(touched)?;
+        let undo = self.begin_pending()?;
+        for action in actions {
+            let result = match action {
+                SecretAction::Set { key, value } => self.set_pending(key, Some(value)),
+                SecretAction::Clear { key } => self.set_pending(key, None),
+            };
+            if let Err(err) = result {
+                undo.rollback();
+                return Err(err);
+            }
+        }
+        Ok(undo)
+    }
+
+    /// Remove draft markers/values and any temporary files left behind.
+    pub fn discard_pending(&self) {
+        if let Ok(entries) = fs::read_dir(&self.pending_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() || path.is_symlink() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    /// Apply draft secrets on top of active files and return a rollback guard.
+    ///
+    /// All touched active files are backed up before any change; a failure
+    /// halfway restores already-changed files and leaves pending files in
+    /// place. Callers disarm the guard only after the version transaction
+    /// commits and then call [`SecretStore::discard_pending`].
+    pub fn commit(&self, old_keys: &[String], new_keys: &[String]) -> Result<SecretCommit, String> {
+        let old_set: BTreeSet<&str> = old_keys.iter().map(String::as_str).collect();
+        let new_set: BTreeSet<&str> = new_keys.iter().map(String::as_str).collect();
+        let mut touched: BTreeSet<&str> = BTreeSet::new();
+        touched.extend(old_set.iter().copied());
+        touched.extend(new_set.iter().copied());
+        Self::validate_unique_keys(touched.iter().copied())?;
+
+        if !touched.is_empty() {
+            Self::ensure_private_dir(&self.active_dir)?;
+        }
+        let mut backups = Vec::new();
+        for key in &touched {
+            let path = self.active_path(key);
+            let previous = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(
+                        |err| format!("cannot restrict existing secret file permissions: {err}"),
+                    )?;
+                    Some(
+                        fs::read(&path)
+                            .map_err(|err| format!("cannot read existing secret file: {err}"))?,
+                    )
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "active secret path {} is not a regular file",
+                        Self::file_name(key)
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(format!("cannot inspect active secret file: {err}")),
+            };
+            backups.push((path, previous));
+        }
+        let mut guard = SecretCommit {
+            backups,
+            committed: false,
+        };
+
+        let apply = (|| -> Result<(), String> {
+            for (path, _) in &guard.backups {
+                let key = touched
+                    .iter()
+                    .copied()
+                    .find(|key| self.active_path(key) == *path)
+                    .ok_or_else(|| "internal secret path mismatch".to_owned())?;
+                if new_set.contains(key) {
+                    if self.pending_clear_path(key).exists() {
+                        if path.exists() {
+                            fs::remove_file(path)
+                                .map_err(|err| format!("cannot clear secret: {err}"))?;
+                        }
+                    } else if self.pending_value_path_key(key).exists() {
+                        let pending = self.pending_value_path_key(key);
+                        let bytes = fs::read(&pending)
+                            .map_err(|err| format!("cannot read pending secret: {err}"))?;
+                        Self::write_private_file(&self.active_dir, &Self::file_name(key), &bytes)?;
+                    }
+                } else if path.exists() {
+                    fs::remove_file(path)
+                        .map_err(|err| format!("cannot remove retired secret: {err}"))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = apply {
+            guard.restore_all();
+            return Err(err);
+        }
+        Ok(guard)
+    }
+}
+
+impl SecretAction {
+    fn key(&self) -> &str {
+        match self {
+            SecretAction::Set { key, .. } | SecretAction::Clear { key } => key,
+        }
+    }
+}
+
+fn remove_optional_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot remove secret file: {err}")),
+    }
+}
+
+fn restore_file(path: &Path, previous: Option<&[u8]>, private_dir: bool) -> Result<(), String> {
+    match previous {
+        Some(bytes) => {
+            let Some(parent) = path.parent() else {
+                return Err("restore target has no parent directory".to_owned());
+            };
+            if private_dir {
+                SecretStore::ensure_private_dir(parent)?;
+            } else {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("cannot restore directory: {err}"))?;
+            }
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            let tmp = path.with_file_name(format!(".{name}.restore-{}", uuid::Uuid::new_v4()));
+            let result = (|| -> Result<(), String> {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(|err| format!("cannot create restore file: {err}"))?;
+                file.write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|err| format!("cannot write restore file: {err}"))?;
+                drop(file);
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                    .map_err(|err| format!("cannot restrict restore file permissions: {err}"))?;
+                fs::rename(&tmp, path).map_err(|err| format!("cannot restore file: {err}"))
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            result
+        }
+        None => remove_optional_file(path),
+    }
+}
+
+/// Logical secret key for one rule source's `auth_key`.
+fn rule_auth_key_secret(source: &str) -> String {
+    format!("rules.sources.{source}.auth_key")
+}
+
+/// Whether a logical secret key may be imported through the `secrets` map.
+#[must_use]
+pub fn is_supported_secret_key(key: &str) -> bool {
+    key == SECRET_CLICKHOUSE_PASSWORD
+        || key
+            .strip_prefix("rules.sources.")
+            .and_then(|rest| rest.strip_suffix(".auth_key"))
+            .is_some_and(|name| !name.is_empty())
+}
+
+/// Configured secret keys implied by a full `Config` (non-empty values).
+fn secret_keys_from_config(config: &Config) -> Vec<String> {
+    let mut keys = Vec::new();
+    if !config.storage.clickhouse.password.is_empty() {
+        keys.push(SECRET_CLICKHOUSE_PASSWORD.to_owned());
+    }
+    for source in &config.rules.sources {
+        if source
+            .auth_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty())
+        {
+            keys.push(rule_auth_key_secret(&source.name));
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Load configured secrets from `store` into `config`.
+fn apply_secrets(config: &mut Config, store: &SecretStore, keys: &[String], include_pending: bool) {
+    let configured: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+    config.storage.clickhouse.password = store
+        .read_effective(
+            SECRET_CLICKHOUSE_PASSWORD,
+            configured.contains(SECRET_CLICKHOUSE_PASSWORD),
+            include_pending,
+        )
+        .unwrap_or_default();
+    for source in &mut config.rules.sources {
+        let key = rule_auth_key_secret(&source.name);
+        source.auth_key =
+            store.read_effective(&key, configured.contains(key.as_str()), include_pending);
+    }
+}
+
+fn parse_secret_keys(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        .unwrap_or_default()
+}
+
+fn encode_secret_keys(keys: &[String]) -> Result<String, SettingsError> {
+    serde_json::to_string(keys).map_err(|err| internal(format!("cannot encode secret keys: {err}")))
+}
+
+/// Copy of `config` with every secret value removed and rule source URLs
+/// normalized to their credential-free form. This is the only form written to
+/// SQLite, version snapshots, diffs, exports and generated `sentinel.toml`.
+#[must_use]
+pub fn sanitized_config(config: &Config) -> Config {
+    let mut clone = config.clone();
+    clone.storage.clickhouse.password.clear();
+    for source in &mut clone.rules.sources {
+        source.auth_key = None;
+        source.url = crate::config::sanitize_rule_url(&source.url);
+    }
+    clone
+}
+
+/// Serialise the non-secret form of `config` to TOML.
+pub fn sanitized_toml(config: &Config) -> Result<String, SettingsError> {
+    sanitized_config(config).to_toml_string().map_err(|err| {
+        tracing::error!(target: "sentinel::settings", "cannot serialise settings TOML: {err}");
+        SettingsError::InvalidConfig {
+            field: None,
+            message: "configuration could not be serialised to TOML".to_owned(),
+        }
+    })
+}
+
+/// Export form: like [`sanitized_toml`] but configured ClickHouse password is
+/// replaced by `"***"` so a round-trip through import keeps it (the import
+/// rules treat `"***"` as keep, `""` as clear).
+pub fn export_toml(config: &Config, secret_keys: &[String]) -> Result<String, SettingsError> {
+    let mut clone = sanitized_config(config);
+    if secret_keys
+        .iter()
+        .any(|key| key == SECRET_CLICKHOUSE_PASSWORD)
+    {
+        clone.storage.clickhouse.password = SECRET_MASK.to_owned();
+    }
+    clone.to_toml_string().map_err(|err| {
+        tracing::error!(target: "sentinel::settings", "cannot serialise export TOML: {err}");
+        SettingsError::InvalidConfig {
+            field: None,
+            message: "configuration could not be serialised to TOML".to_owned(),
+        }
+    })
+}
+
+fn config_validation_error(err: ConfigError) -> SettingsError {
+    match err {
+        ConfigError::Validation(message) => {
+            let first = message.split("; ").next().unwrap_or(&message);
+            let field = first
+                .split_once(": ")
+                .map(|(name, _)| name.split('[').next().unwrap_or(name).to_owned());
+            SettingsError::InvalidConfig { field, message }
+        }
+        ConfigError::Parse { source, .. } => {
+            let summary = source
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("invalid TOML")
+                .to_owned();
+            SettingsError::InvalidConfig {
+                field: None,
+                message: format!("invalid TOML configuration ({summary})"),
+            }
+        }
+        other => SettingsError::InvalidConfig {
+            field: None,
+            message: other.to_string(),
+        },
+    }
+}
+
+/// Parse a sanitized configuration snapshot, re-sanitizing legacy snapshots
+/// before validation so a stored credential-bearing URL cannot be echoed back.
+fn parse_stored_config(toml: &str) -> Result<Config, SettingsError> {
+    let parsed: Config = toml::from_str(toml).map_err(|err| {
+        warn!(
+            target: "sentinel::settings",
+            "stored configuration TOML parse failed: {}",
+            err.to_string().lines().next().unwrap_or("invalid TOML")
+        );
+        SettingsError::InvalidConfig {
+            field: Some("config_toml".to_owned()),
+            message: "stored configuration is not valid TOML".to_owned(),
+        }
+    })?;
+    let sanitized = sanitized_config(&parsed);
+    sanitized.validate().map_err(config_validation_error)?;
+    Ok(sanitized)
+}
+
+fn sanitize_snapshot_toml(raw: &str) -> String {
+    toml::from_str::<Config>(raw)
+        .ok()
+        .and_then(|config| sanitized_toml(&config).ok())
+        .unwrap_or_else(|| "".to_owned())
+}
+
+/// Redact credential-bearing URLs in a stored diff line-by-line. Legacy diffs
+/// could contain rule source URLs before URL sanitization was added.
+fn sanitize_diff_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, true),
+            None => (line, false),
+        };
+        out.push_str(&sanitize_urls_in_line(body));
+        if newline {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn sanitize_urls_in_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let http = rest.find("http://");
+        let https = rest.find("https://");
+        let index = match (http, https) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        };
+        let Some(index) = index else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..index]);
+        let after = &rest[index..];
+        let end = after
+            .find(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\\')
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        out.push_str(&crate::config::sanitize_rule_url(url));
+        rest = &after[end..];
+    }
+    out
+}
+
+fn parse_sanitized_config(toml: &str) -> Result<Config, SettingsError> {
+    let config = parse_stored_config(toml)?;
+    Ok(config)
+}
+
+// --- version/drift/snapshot records --------------------------------------
+
+/// One generated file and its SHA-256, stored in `config_versions.files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileHash {
+    /// Absolute path of the generated file.
+    pub path: String,
+    /// Lower-case hex SHA-256 of the content that was written.
+    pub sha256: String,
+}
+
+/// One version row from `config_versions`.
+#[derive(Debug, Clone)]
+pub struct VersionRecord {
+    /// Row UUID.
+    pub id: String,
+    /// Monotonic version number.
+    pub version: i64,
+    /// `applied`, `superseded` or `rejected`.
+    pub status: String,
+    /// Line diff against the previous applied configuration.
+    pub diff: String,
+    /// Actor user id, when known.
+    pub actor_id: Option<String>,
+    /// Actor username (joined from `users`), when known.
+    pub actor_username: Option<String>,
+    /// When the row was created, RFC 3339.
+    pub created_at: String,
+    /// When the row was last updated, RFC 3339.
+    pub updated_at: String,
+    /// Failure reason or apply summary.
+    pub status_message: Option<String>,
+    /// Generated files written by this apply.
+    pub files: Vec<FileHash>,
+    /// Version this apply was rolled back/imported from.
+    pub source_version: Option<i64>,
+    /// Non-secret configuration snapshot (present on details and applied rows).
+    pub config_toml: Option<String>,
+    /// Secret keys configured when this version was applied.
+    pub secret_keys: Vec<String>,
+}
+
+/// Drift state of one generated file.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileDrift {
+    /// Generated file path.
+    pub path: String,
+    /// SHA-256 recorded at apply time.
+    pub expected_sha256: String,
+    /// Current SHA-256 on disk, `null` when the file is missing/unreadable.
+    pub actual_sha256: Option<String>,
+    /// Whether the file exists.
+    pub exists: bool,
+    /// `true` when missing or hash differs.
+    pub drift: bool,
+}
+
+/// Drift report of the currently applied version.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DriftReport {
+    /// Any generated file differs from the recorded hash.
+    pub drift: bool,
+    /// Per-file detail.
+    pub files: Vec<FileDrift>,
+}
+
+/// Full settings view used by `GET /api/v1/settings`.
+#[derive(Debug, Clone)]
+pub struct SettingsSnapshot {
+    /// Effective desired configuration including secret values (internal).
+    pub desired: Config,
+    /// Secret key inventory of the desired state.
+    pub desired_secret_keys: Vec<String>,
+    /// Latest applied version, if any.
+    pub applied_version: Option<i64>,
+    /// Whether desired differs from the last applied version.
+    pub draft_pending: bool,
+    /// Diff between the last applied snapshot and desired.
+    pub diff: String,
+    /// Drift of files generated by the last applied version.
+    pub drift: DriftReport,
+    /// Config keys whose applied change needs a process restart.
+    pub needs_restart: Vec<String>,
+    /// Last applied version metadata.
+    pub last_apply: Option<VersionRecord>,
+}
+
+/// `POST /api/v1/settings/apply` (and rollback/import) result.
+#[derive(Debug, Clone)]
+pub struct ApplyOutcome {
+    /// New version number.
+    pub version: i64,
+    /// `applied`.
+    pub status: String,
+    /// Diff against the previous applied configuration.
+    pub diff: String,
+    /// Keys that were applied to live runtime components.
+    pub applied_runtime: Vec<String>,
+    /// Keys whose change still needs a restart.
+    pub needs_restart: Vec<String>,
+    /// Generated files written by this apply.
+    pub files: Vec<FileHash>,
+    /// Whether desired still differs from the newly applied version.
+    pub draft_pending: bool,
+    /// Drift after apply (normally false).
+    pub drift: DriftReport,
+    /// Human readable summary.
+    pub message: String,
+    /// Version restored by a rollback; `null` for regular apply/import.
+    pub source_version: Option<i64>,
+}
+
+/// Export payload returned by `GET /api/v1/settings/export`.
+#[derive(Debug, Clone)]
+pub struct SettingsExport {
+    /// Format marker.
+    pub format: String,
+    /// Export time, RFC 3339.
+    pub exported_at: String,
+    /// Version whose snapshot was exported, when one exists.
+    pub version: Option<i64>,
+    /// Sanitized TOML configuration.
+    pub config_toml: String,
+    /// Secret keys that were configured (names only).
+    pub secrets_configured: Vec<String>,
+}
+
+// --- runtime hot-apply ----------------------------------------------------
+
+/// In-process runtime state updated by a successful apply.
+pub struct SettingsRuntime {
+    startup: Arc<Config>,
+    applied: ArcSwap<Config>,
+    forwarder: Arc<HotAlertForwarder>,
+    hooks: RwLock<Option<HotHooks>>,
+    pcap: RwLock<Option<PcapRuntimeSettings>>,
+    syslog: AsyncMutex<Option<SyslogService>>,
+}
+
+struct HotHooks {
+    telemetry: Arc<Telemetry>,
+    filter: Option<Arc<dyn AlertFilter>>,
+}
+
+type RuntimeHooks = (Arc<Telemetry>, Option<Arc<dyn AlertFilter>>);
+
+/// Swappable syslog forwarder handed to the ClickHouse writer.
+///
+/// The writer holds this for its whole lifetime, so enabling, disabling or
+/// retargeting syslog through `settings/apply` does not need a restart.
+#[derive(Default)]
+pub struct HotAlertForwarder {
+    sender: RwLock<Option<SyslogSender>>,
+}
+
+impl HotAlertForwarder {
+    fn set(&self, sender: Option<SyslogSender>) {
+        *self
+            .sender
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sender;
+    }
+
+    /// Current syslog sender, if forwarding is enabled.
+    #[must_use]
+    pub fn current(&self) -> Option<SyslogSender> {
+        self.sender
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl AlertForwarder for HotAlertForwarder {
+    fn forward(&self, alert: &crate::ingest::AlertRow) {
+        if let Some(sender) = self.current() {
+            sender.forward(alert);
+        }
+    }
+}
+
+/// A prepared, infallible runtime activation. Built before the SQLite version
+/// transaction so a failure to construct the new syslog service leaves the
+/// previous runtime, files and secrets untouched.
+pub struct PreparedRuntimeApply {
+    config: Config,
+    syslog: Option<PreparedSyslog>,
+    update_pcap: bool,
+}
+
+struct PreparedSyslog {
+    service: Option<SyslogService>,
+    sender: Option<SyslogSender>,
+}
+
+impl SettingsRuntime {
+    /// Build runtime state from the configuration the process started with.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        Self {
+            startup: Arc::new(config.clone()),
+            applied: ArcSwap::from_pointee(config),
+            forwarder: Arc::new(HotAlertForwarder::default()),
+            hooks: RwLock::new(None),
+            pcap: RwLock::new(None),
+            syslog: AsyncMutex::new(None),
+        }
+    }
+
+    /// Attach the telemetry/filter needed to start a syslog service on apply.
+    pub fn enable_hot_runtime(
+        &self,
+        telemetry: Arc<Telemetry>,
+        filter: Option<Arc<dyn AlertFilter>>,
+    ) {
+        *self
+            .hooks
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(HotHooks { telemetry, filter });
+    }
+
+    /// Attach PCAP runtime settings so retention/extraction can be hot-updated.
+    pub fn attach_pcap_settings(&self, settings: Option<PcapRuntimeSettings>) {
+        *self
+            .pcap
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
+    }
+
+    /// Effective configuration currently applied in this process.
+    #[must_use]
+    pub fn applied_config(&self) -> Arc<Config> {
+        self.applied.load_full()
+    }
+
+    /// Shared forwarder handle for the writer and rule alert sink.
+    #[must_use]
+    pub fn forwarder(&self) -> Arc<HotAlertForwarder> {
+        Arc::clone(&self.forwarder)
+    }
+
+    /// Current syslog sender, if forwarding is enabled.
+    #[must_use]
+    pub fn current_syslog_sender(&self) -> Option<SyslogSender> {
+        self.forwarder.current()
+    }
+
+    /// Effective capture flows directory of the running extractor/retention
+    /// loop. `pcap.flows_dir` changes need a restart, so this stays at the
+    /// startup path until the process is restarted.
+    #[must_use]
+    pub fn pcap_flows_dir(&self) -> PathBuf {
+        self.pcap
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or_else(
+                || self.startup.pcap.flows_dir.clone(),
+                PcapRuntimeSettings::flows_dir,
+            )
+    }
+
+    fn hooks(&self) -> Option<RuntimeHooks> {
+        let guard = self
+            .hooks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map(|hooks| (Arc::clone(&hooks.telemetry), hooks.filter.clone()))
+    }
+
+    /// Start the syslog service for the initial configuration (serve only).
+    pub async fn start_initial_syslog(&self, config: &Config) {
+        let Some((telemetry, filter)) = self.hooks() else {
+            return;
+        };
+        if !config.syslog.enabled {
+            return;
+        }
+        let Some(service) = SyslogService::start(config, telemetry, filter) else {
+            return;
+        };
+        let sender = service.sender().clone();
+        self.forwarder.set(Some(sender));
+        *self.syslog.lock().await = Some(service);
+    }
+
+    /// Construct the new syslog service (if the syslog section changed) before
+    /// any SQLite commit. Returns an error instead of panicking on bad bounds.
+    pub fn prepare_apply(
+        &self,
+        new_config: &Config,
+    ) -> Result<PreparedRuntimeApply, SettingsError> {
+        let capacity = usize::try_from(new_config.syslog.queue_capacity).map_err(|_| {
+            SettingsError::ApplyFailed("syslog.queue_capacity is out of range".to_owned())
+        })?;
+        if capacity == 0 || capacity > crate::config::MAX_SYSLOG_QUEUE_CAPACITY as usize {
+            return Err(SettingsError::ApplyFailed(
+                "syslog.queue_capacity is out of range".to_owned(),
+            ));
+        }
+        let previous = self.applied.load_full();
+        let syslog_changed = new_config.syslog != previous.syslog;
+        let syslog = if syslog_changed {
+            match self.hooks() {
+                Some((telemetry, filter)) => {
+                    if new_config.syslog.enabled {
+                        let service = SyslogService::start(new_config, telemetry, filter)
+                            .ok_or_else(|| {
+                                SettingsError::ApplyFailed(
+                                    "cannot construct the syslog sender".to_owned(),
+                                )
+                            })?;
+                        let sender = Some(service.sender().clone());
+                        Some(PreparedSyslog {
+                            service: Some(service),
+                            sender,
+                        })
+                    } else {
+                        Some(PreparedSyslog {
+                            service: None,
+                            sender: None,
+                        })
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let update_pcap = self
+            .pcap
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        Ok(PreparedRuntimeApply {
+            config: new_config.clone(),
+            syslog,
+            update_pcap,
+        })
+    }
+
+    /// Activate a prepared runtime change (infallible after preparation).
+    pub async fn commit_apply(&self, plan: PreparedRuntimeApply) {
+        if let Some(syslog) = plan.syslog {
+            let mut slot = self.syslog.lock().await;
+            let old = slot.take();
+            self.forwarder.set(syslog.sender);
+            *slot = syslog.service;
+            drop(slot);
+            if let Some(old) = old {
+                old.shutdown(SYSLOG_RESTART_GRACE).await;
+            }
+        }
+        if plan.update_pcap
+            && let Some(pcap) = self
+                .pcap
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        {
+            pcap.update(&plan.config);
+        }
+        self.applied.store(Arc::new(plan.config));
+    }
+
+    /// Discard a prepared runtime change that will not be activated.
+    pub async fn abort_apply(&self, plan: PreparedRuntimeApply) {
+        if let Some(syslog) = plan.syslog
+            && let Some(service) = syslog.service
+        {
+            service
+                .shutdown(std::time::Duration::from_millis(100))
+                .await;
+        }
+    }
+
+    /// Apply a validated configuration to hot-swappable components and update
+    /// the in-memory applied snapshot.
+    pub async fn apply_runtime(&self, new_config: &Config) -> Result<(), SettingsError> {
+        let plan = self.prepare_apply(new_config)?;
+        self.commit_apply(plan).await;
+        Ok(())
+    }
+
+    /// Stop and drain the syslog sender at shutdown.
+    pub async fn shutdown_syslog(&self, grace: std::time::Duration) {
+        self.forwarder.set(None);
+        let service = self.syslog.lock().await.take();
+        if let Some(service) = service {
+            service.shutdown(grace).await;
+        }
+    }
+
+    /// Whether a hot-classified key has a live runtime hook attached.
+    #[must_use]
+    pub fn can_hot(&self, key: &str) -> bool {
+        if key.starts_with("syslog.") {
+            return self
+                .hooks
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+        }
+        if key.starts_with("pcap.") {
+            return self
+                .pcap
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+        }
+        false
+    }
+
+    /// Keys whose applied value differs from process start and need a restart.
+    #[must_use]
+    pub fn needs_restart(&self) -> Vec<String> {
+        let current = self.applied.load_full();
+        changed_keys(&self.startup, &current)
+            .into_iter()
+            .filter(|(key, hot)| !hot || !self.can_hot(key))
+            .map(|(key, _)| key.to_owned())
+            .collect()
+    }
+
+    /// Split keys changed by this apply into runtime-applied and restart-needed.
+    pub fn classify_apply(&self, old: &Config, new: &Config) -> (Vec<String>, Vec<String>) {
+        let changed = changed_keys(old, new);
+        let applied_runtime: Vec<String> = changed
+            .iter()
+            .filter(|(key, hot)| *hot && self.can_hot(key))
+            .map(|(key, _)| (*key).to_owned())
+            .collect();
+        let current = self.applied.load_full();
+        let needs_restart: Vec<String> = changed_keys(&self.startup, &current)
+            .into_iter()
+            .filter(|(key, hot)| !hot || !self.can_hot(key))
+            .map(|(key, _)| key.to_owned())
+            .collect();
+        (applied_runtime, needs_restart)
+    }
+}
+
+/// Compare two configurations and return changed keys with a hot flag.
+fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
+    let mut keys = Vec::new();
+    macro_rules! check {
+        ($key:literal, $hot:expr, $a:expr, $b:expr) => {
+            if $a != $b {
+                keys.push(($key, $hot));
+            }
+        };
+    }
+    check!("server.bind", false, old.server.bind, new.server.bind);
+    check!(
+        "server.web_root",
+        false,
+        old.server.web_root,
+        new.server.web_root
+    );
+    check!("sensor.id", false, old.sensor.id, new.sensor.id);
+    check!(
+        "sensor.interface",
+        false,
+        old.sensor.interface,
+        new.sensor.interface
+    );
+    check!(
+        "sensor.home_net",
+        false,
+        old.sensor.home_net,
+        new.sensor.home_net
+    );
+    check!(
+        "capture.interface",
+        false,
+        old.capture.interface,
+        new.capture.interface
+    );
+    check!("capture.mode", false, old.capture.mode, new.capture.mode);
+    check!(
+        "capture.threads",
+        false,
+        old.capture.threads,
+        new.capture.threads
+    );
+    check!(
+        "capture.promisc",
+        false,
+        old.capture.promisc,
+        new.capture.promisc
+    );
+    check!(
+        "capture.ring_dir",
+        false,
+        old.capture.ring_dir,
+        new.capture.ring_dir
+    );
+    check!(
+        "ingest.eve_max_line_bytes",
+        false,
+        old.ingest.eve_max_line_bytes,
+        new.ingest.eve_max_line_bytes
+    );
+    check!(
+        "ingest.queue_capacity",
+        false,
+        old.ingest.queue_capacity,
+        new.ingest.queue_capacity
+    );
+    check!(
+        "ingest.accept_uids",
+        false,
+        old.ingest.accept_uids,
+        new.ingest.accept_uids
+    );
+    check!("pcap.enabled", false, old.pcap.enabled, new.pcap.enabled);
+    check!("pcap.ring_dir", false, old.pcap.ring_dir, new.pcap.ring_dir);
+    check!(
+        "pcap.flows_dir",
+        false,
+        old.pcap.flows_dir,
+        new.pcap.flows_dir
+    );
+    check!(
+        "pcap.retention_days",
+        true,
+        old.pcap.retention_days,
+        new.pcap.retention_days
+    );
+    check!(
+        "pcap.max_bytes",
+        true,
+        old.pcap.max_bytes,
+        new.pcap.max_bytes
+    );
+    check!(
+        "pcap.disk_high_watermark",
+        true,
+        old.pcap.disk_high_watermark,
+        new.pcap.disk_high_watermark
+    );
+    check!(
+        "pcap.per_flow_max_bytes",
+        true,
+        old.pcap.per_flow_max_bytes,
+        new.pcap.per_flow_max_bytes
+    );
+    check!(
+        "pcap.extract_before_sec",
+        true,
+        old.pcap.extract_before_sec,
+        new.pcap.extract_before_sec
+    );
+    check!(
+        "pcap.extract_after_sec",
+        true,
+        old.pcap.extract_after_sec,
+        new.pcap.extract_after_sec
+    );
+    check!(
+        "pcap.full_capture_ring",
+        false,
+        old.pcap.full_capture_ring,
+        new.pcap.full_capture_ring
+    );
+    check!(
+        "syslog.enabled",
+        true,
+        old.syslog.enabled,
+        new.syslog.enabled
+    );
+    check!("syslog.host", true, old.syslog.host, new.syslog.host);
+    check!("syslog.port", true, old.syslog.port, new.syslog.port);
+    check!(
+        "syslog.protocol",
+        true,
+        old.syslog.protocol,
+        new.syslog.protocol
+    );
+    check!(
+        "syslog.facility",
+        true,
+        old.syslog.facility,
+        new.syslog.facility
+    );
+    check!("syslog.tls_ca", true, old.syslog.tls_ca, new.syslog.tls_ca);
+    check!(
+        "syslog.tls_cert",
+        true,
+        old.syslog.tls_cert,
+        new.syslog.tls_cert
+    );
+    check!(
+        "syslog.tls_key",
+        true,
+        old.syslog.tls_key,
+        new.syslog.tls_key
+    );
+    check!(
+        "syslog.queue_capacity",
+        true,
+        old.syslog.queue_capacity,
+        new.syslog.queue_capacity
+    );
+    check!(
+        "syslog.timeout_ms",
+        true,
+        old.syslog.timeout_ms,
+        new.syslog.timeout_ms
+    );
+    check!(
+        "syslog.alert_url_template",
+        true,
+        old.syslog.alert_url_template,
+        new.syslog.alert_url_template
+    );
+    check!(
+        "syslog.send_test_on_start",
+        true,
+        old.syslog.send_test_on_start,
+        new.syslog.send_test_on_start
+    );
+    check!(
+        "syslog.retry_attempts",
+        true,
+        old.syslog.retry_attempts,
+        new.syslog.retry_attempts
+    );
+    check!(
+        "syslog.retry_backoff_ms",
+        true,
+        old.syslog.retry_backoff_ms,
+        new.syslog.retry_backoff_ms
+    );
+    check!(
+        "auth.session_ttl_minutes",
+        false,
+        old.auth.session_ttl_minutes,
+        new.auth.session_ttl_minutes
+    );
+    check!(
+        "auth.token_ttl_days",
+        false,
+        old.auth.token_ttl_days,
+        new.auth.token_ttl_days
+    );
+    check!(
+        "auth.argon2_memory_kib",
+        false,
+        old.auth.argon2_memory_kib,
+        new.auth.argon2_memory_kib
+    );
+    check!(
+        "auth.argon2_iterations",
+        false,
+        old.auth.argon2_iterations,
+        new.auth.argon2_iterations
+    );
+    check!(
+        "auth.require_auth",
+        false,
+        old.auth.require_auth,
+        new.auth.require_auth
+    );
+    check!(
+        "auth.login_max_attempts",
+        false,
+        old.auth.login_max_attempts,
+        new.auth.login_max_attempts
+    );
+    check!(
+        "auth.login_window_secs",
+        false,
+        old.auth.login_window_secs,
+        new.auth.login_window_secs
+    );
+    check!(
+        "auth.login_lockout_secs",
+        false,
+        old.auth.login_lockout_secs,
+        new.auth.login_lockout_secs
+    );
+    check!(
+        "auth.cookie_secure",
+        false,
+        old.auth.cookie_secure,
+        new.auth.cookie_secure
+    );
+    check!(
+        "auth.trusted_proxies",
+        false,
+        old.auth.trusted_proxies,
+        new.auth.trusted_proxies
+    );
+    check!(
+        "auth.password_min_length",
+        false,
+        old.auth.password_min_length,
+        new.auth.password_min_length
+    );
+    check!(
+        "storage.sqlite.path",
+        false,
+        old.storage.sqlite.path,
+        new.storage.sqlite.path
+    );
+    check!(
+        "storage.clickhouse.url",
+        false,
+        old.storage.clickhouse.url,
+        new.storage.clickhouse.url
+    );
+    check!(
+        "storage.clickhouse.database",
+        false,
+        old.storage.clickhouse.database,
+        new.storage.clickhouse.database
+    );
+    check!(
+        "storage.clickhouse.user",
+        false,
+        old.storage.clickhouse.user,
+        new.storage.clickhouse.user
+    );
+    check!(
+        "storage.clickhouse.password",
+        false,
+        old.storage.clickhouse.password,
+        new.storage.clickhouse.password
+    );
+    check!(
+        "storage.clickhouse.flush_interval_ms",
+        false,
+        old.storage.clickhouse.flush_interval_ms,
+        new.storage.clickhouse.flush_interval_ms
+    );
+    check!(
+        "storage.clickhouse.flush_max_rows",
+        false,
+        old.storage.clickhouse.flush_max_rows,
+        new.storage.clickhouse.flush_max_rows
+    );
+    check!(
+        "storage.clickhouse.spool_max_bytes",
+        false,
+        old.storage.clickhouse.spool_max_bytes,
+        new.storage.clickhouse.spool_max_bytes
+    );
+    check!(
+        "storage.clickhouse.spool_max_files",
+        false,
+        old.storage.clickhouse.spool_max_files,
+        new.storage.clickhouse.spool_max_files
+    );
+    check!(
+        "storage.clickhouse.operation_timeout_ms",
+        false,
+        old.storage.clickhouse.operation_timeout_ms,
+        new.storage.clickhouse.operation_timeout_ms
+    );
+    check!(
+        "storage.clickhouse.spool_dir",
+        false,
+        old.storage.clickhouse.spool_dir,
+        new.storage.clickhouse.spool_dir
+    );
+    check!(
+        "paths.data_dir",
+        false,
+        old.paths.data_dir,
+        new.paths.data_dir
+    );
+    check!("paths.log_dir", false, old.paths.log_dir, new.paths.log_dir);
+    check!("paths.run_dir", false, old.paths.run_dir, new.paths.run_dir);
+    check!(
+        "paths.pcap_dir",
+        false,
+        old.paths.pcap_dir,
+        new.paths.pcap_dir
+    );
+    check!(
+        "suricata.binary",
+        false,
+        old.suricata.binary,
+        new.suricata.binary
+    );
+    check!(
+        "suricata.eve_socket",
+        false,
+        old.suricata.eve_socket,
+        new.suricata.eve_socket
+    );
+    check!(
+        "suricata.socket_group",
+        false,
+        old.suricata.socket_group,
+        new.suricata.socket_group
+    );
+    check!(
+        "suricata.command_socket",
+        false,
+        old.suricata.command_socket,
+        new.suricata.command_socket
+    );
+    check!(
+        "suricata.config_path",
+        false,
+        old.suricata.config_path,
+        new.suricata.config_path
+    );
+    check!(
+        "suricata.reload_command",
+        false,
+        old.suricata.reload_command,
+        new.suricata.reload_command
+    );
+    check!("geoip.dir", false, old.geoip.dir, new.geoip.dir);
+    check!("geoip.enabled", false, old.geoip.enabled, new.geoip.enabled);
+    check!(
+        "geoip.warning_days",
+        false,
+        old.geoip.warning_days,
+        new.geoip.warning_days
+    );
+    check!("rules.enabled", false, old.rules.enabled, new.rules.enabled);
+    check!(
+        "rules.sources_dir",
+        false,
+        old.rules.sources_dir,
+        new.rules.sources_dir
+    );
+    check!(
+        "rules.rules_dir",
+        false,
+        old.rules.rules_dir,
+        new.rules.rules_dir
+    );
+    check!(
+        "rules.staging_dir",
+        false,
+        old.rules.staging_dir,
+        new.rules.staging_dir
+    );
+    check!(
+        "rules.overrides_dir",
+        false,
+        old.rules.overrides_dir,
+        new.rules.overrides_dir
+    );
+    check!(
+        "rules.daily_at",
+        false,
+        old.rules.daily_at,
+        new.rules.daily_at
+    );
+    check!(
+        "rules.timezone",
+        false,
+        old.rules.timezone,
+        new.rules.timezone
+    );
+    check!(
+        "rules.max_versions",
+        false,
+        old.rules.max_versions,
+        new.rules.max_versions
+    );
+    check!(
+        "rules.max_failed_rules",
+        false,
+        old.rules.max_failed_rules,
+        new.rules.max_failed_rules
+    );
+    check!(
+        "rules.check_timeout_ms",
+        false,
+        old.rules.check_timeout_ms,
+        new.rules.check_timeout_ms
+    );
+    check!(
+        "rules.jitter_secs",
+        false,
+        old.rules.jitter_secs,
+        new.rules.jitter_secs
+    );
+    check!(
+        "rules.min_rules_ratio",
+        false,
+        old.rules.min_rules_ratio,
+        new.rules.min_rules_ratio
+    );
+    check!(
+        "rules.reload_settle_ms",
+        false,
+        old.rules.reload_settle_ms,
+        new.rules.reload_settle_ms
+    );
+    check!(
+        "rules.allow_insecure_http",
+        false,
+        old.rules.allow_insecure_http,
+        new.rules.allow_insecure_http
+    );
+    check!("rules.sources", false, old.rules.sources, new.rules.sources);
+    check!(
+        "doctor.min_free_bytes",
+        false,
+        old.doctor.min_free_bytes,
+        new.doctor.min_free_bytes
+    );
+    check!(
+        "doctor.required_kernel_major",
+        false,
+        old.doctor.required_kernel_major,
+        new.doctor.required_kernel_major
+    );
+    keys
+}
+
+// --- files ----------------------------------------------------------------
+
+struct FileTransaction {
+    backups: Vec<(PathBuf, Option<Vec<u8>>, bool)>,
+    temps: Vec<PathBuf>,
+}
+
+impl FileTransaction {
+    fn rollback(&mut self) {
+        for temp in self.temps.drain(..) {
+            let _ = fs::remove_file(temp);
+        }
+        for (path, previous, replaced) in self.backups.drain(..).rev() {
+            if replaced && let Err(err) = restore_file(&path, previous.as_deref(), false) {
+                warn!(
+                    target: "sentinel::settings",
+                    "cannot restore {} during rollback: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    fn commit(mut self) {
+        self.backups.clear();
+    }
+}
+
+impl Drop for FileTransaction {
+    fn drop(&mut self) {
+        if !self.backups.is_empty() {
+            self.rollback();
+        }
+        for temp in self.temps.drain(..) {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+fn json_pretty<T: Serialize>(value: &T) -> Result<Vec<u8>, SettingsError> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|err| internal(format!("cannot render generated config: {err}")))?;
+    text.push('\n');
+    Ok(text.into_bytes())
+}
+
+/// Reject any change to keys that are fixed at process/bootstrap time and
+/// must come from the configuration file, never from SQLite desired state.
+fn ensure_bootstrap_unchanged(
+    candidate: &Config,
+    file_config: &Config,
+) -> Result<(), SettingsError> {
+    let mut diffs: Vec<&'static str> = Vec::new();
+    macro_rules! check {
+        ($key:literal, $a:expr, $b:expr) => {
+            if $a != $b {
+                diffs.push($key);
+            }
+        };
+    }
+    check!(
+        "server.bind",
+        candidate.server.bind,
+        file_config.server.bind
+    );
+    check!(
+        "server.web_root",
+        candidate.server.web_root,
+        file_config.server.web_root
+    );
+    check!(
+        "paths.data_dir",
+        candidate.paths.data_dir,
+        file_config.paths.data_dir
+    );
+    check!(
+        "paths.log_dir",
+        candidate.paths.log_dir,
+        file_config.paths.log_dir
+    );
+    check!(
+        "paths.run_dir",
+        candidate.paths.run_dir,
+        file_config.paths.run_dir
+    );
+    check!(
+        "paths.pcap_dir",
+        candidate.paths.pcap_dir,
+        file_config.paths.pcap_dir
+    );
+    check!(
+        "storage.sqlite.path",
+        candidate.storage.sqlite.path,
+        file_config.storage.sqlite.path
+    );
+    check!(
+        "suricata.binary",
+        candidate.suricata.binary,
+        file_config.suricata.binary
+    );
+    check!(
+        "suricata.eve_socket",
+        candidate.suricata.eve_socket,
+        file_config.suricata.eve_socket
+    );
+    check!(
+        "suricata.socket_group",
+        candidate.suricata.socket_group,
+        file_config.suricata.socket_group
+    );
+    check!(
+        "suricata.command_socket",
+        candidate.suricata.command_socket,
+        file_config.suricata.command_socket
+    );
+    check!(
+        "suricata.config_path",
+        candidate.suricata.config_path,
+        file_config.suricata.config_path
+    );
+    check!(
+        "suricata.reload_command",
+        candidate.suricata.reload_command,
+        file_config.suricata.reload_command
+    );
+    check!("doctor", candidate.doctor, file_config.doctor);
+    if let Some(key) = diffs.first() {
+        return Err(SettingsError::InvalidField {
+            field: (*key).to_owned(),
+            message: format!(
+                "{key} is a bootstrap-only key and cannot be changed through settings"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Canonicalize and confine every generated file to the controlled
+/// `paths.run_dir` / `paths.data_dir/generated` directories. Symlink targets,
+/// non-regular targets and paths that escape the roots are rejected.
+fn normalize_generated_targets(
+    files: Vec<(PathBuf, Vec<u8>)>,
+    config: &Config,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, SettingsError> {
+    fs::create_dir_all(&config.paths.run_dir).map_err(|err| {
+        SettingsError::ApplyFailed(format!(
+            "cannot create run_dir {}: {err}",
+            config.paths.run_dir.display()
+        ))
+    })?;
+    let run_root = fs::canonicalize(&config.paths.run_dir).map_err(|err| {
+        SettingsError::ApplyFailed(format!(
+            "cannot resolve run_dir {}: {err}",
+            config.paths.run_dir.display()
+        ))
+    })?;
+    let generated_root = config.paths.data_dir.join("generated");
+    SecretStore::ensure_private_dir(&generated_root).map_err(SettingsError::ApplyFailed)?;
+    let generated_root = fs::canonicalize(&generated_root).map_err(|err| {
+        SettingsError::ApplyFailed(format!(
+            "cannot resolve generated dir {}: {err}",
+            generated_root.display()
+        ))
+    })?;
+
+    let mut normalized = Vec::with_capacity(files.len());
+    for (target, content) in files {
+        if target.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        }) {
+            return Err(SettingsError::ApplyFailed(
+                "generated file path contains a traversal component".to_owned(),
+            ));
+        }
+        let file_name = target
+            .file_name()
+            .ok_or_else(|| SettingsError::ApplyFailed("generated file has no name".to_owned()))?
+            .to_string_lossy()
+            .into_owned();
+        let canonical = if target == config.paths.run_dir.join("suricata.yaml") {
+            run_root.join(&file_name)
+        } else if target.parent() == Some(config.paths.data_dir.join("generated").as_path()) {
+            generated_root.join(&file_name)
+        } else {
+            return Err(SettingsError::ApplyFailed(format!(
+                "generated file {} is outside the controlled directories",
+                target.display()
+            )));
+        };
+        if canonical.parent() != Some(run_root.as_path())
+            && canonical.parent() != Some(generated_root.as_path())
+        {
+            return Err(SettingsError::ApplyFailed(
+                "generated file resolved outside the controlled directories".to_owned(),
+            ));
+        }
+        match fs::symlink_metadata(&canonical) {
+            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(SettingsError::ApplyFailed(format!(
+                    "refusing to overwrite {}: exists and is not a regular file",
+                    canonical.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SettingsError::ApplyFailed(format!(
+                    "cannot inspect {}: {err}",
+                    canonical.display()
+                )));
+            }
+        }
+        normalized.push((canonical, content));
+    }
+    Ok(normalized)
+}
+
+fn generated_files(config: &Config) -> Result<Vec<(PathBuf, Vec<u8>)>, SettingsError> {
+    let mut files = Vec::new();
+
+    let log_dir = config.paths.log_dir.join("suricata-log");
+    fs::create_dir_all(&log_dir).map_err(|err| {
+        SettingsError::ApplyFailed(format!("cannot create {}: {err}", log_dir.display()))
+    })?;
+    let suricata = crate::cli::render_suricata_yaml(config).map_err(|err| {
+        SettingsError::ApplyFailed(format!("cannot render suricata.yaml: {err:#}"))
+    })?;
+    files.push((
+        config.paths.run_dir.join("suricata.yaml"),
+        suricata.into_bytes(),
+    ));
+
+    let generated_dir = config.paths.data_dir.join("generated");
+    let rule_path = config.rules.rules_dir.join("current");
+    let rules_include = format!(
+        "# Generated by Sentinel settings apply; do not edit.\ndefault-rule-path: {}\nrule-files:\n  - sentinel.rules\n",
+        crate::cli::yaml_string(&rule_path.display().to_string())
+    );
+    files.push((
+        generated_dir.join("rules-include.yaml"),
+        rules_include.into_bytes(),
+    ));
+
+    #[derive(Serialize)]
+    struct RetentionPolicy<'a> {
+        flows_dir: String,
+        retention_days: u32,
+        max_bytes: u64,
+        disk_high_watermark: f64,
+        per_flow_max_bytes: u64,
+        extract_before_sec: u32,
+        extract_after_sec: u32,
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ring_dir: Option<&'a str>,
+    }
+    let ring = config
+        .pcap
+        .ring_dir
+        .as_ref()
+        .map(|path| path.to_string_lossy());
+    let retention = RetentionPolicy {
+        flows_dir: config.pcap.flows_dir.display().to_string(),
+        retention_days: config.pcap.retention_days,
+        max_bytes: config.pcap.max_bytes,
+        disk_high_watermark: config.pcap.disk_high_watermark,
+        per_flow_max_bytes: config.pcap.per_flow_max_bytes,
+        extract_before_sec: config.pcap.extract_before_sec,
+        extract_after_sec: config.pcap.extract_after_sec,
+        enabled: config.pcap.enabled,
+        ring_dir: ring.as_deref(),
+    };
+    files.push((
+        generated_dir.join("retention-policy.json"),
+        json_pretty(&retention)?,
+    ));
+
+    #[derive(Serialize)]
+    struct SyslogFile<'a> {
+        enabled: bool,
+        host: &'a str,
+        port: u16,
+        protocol: &'a str,
+        facility: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tls_ca: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tls_cert: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tls_key: Option<String>,
+        queue_capacity: u64,
+        timeout_ms: u64,
+        alert_url_template: &'a str,
+        send_test_on_start: bool,
+        retry_attempts: u32,
+        retry_backoff_ms: u64,
+    }
+    let syslog = SyslogFile {
+        enabled: config.syslog.enabled,
+        host: &config.syslog.host,
+        port: config.syslog.port,
+        protocol: config.syslog.protocol.as_str(),
+        facility: syslog_facility_name(config.syslog.facility),
+        tls_ca: config
+            .syslog
+            .tls_ca
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        tls_cert: config
+            .syslog
+            .tls_cert
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        tls_key: config
+            .syslog
+            .tls_key
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        queue_capacity: config.syslog.queue_capacity,
+        timeout_ms: config.syslog.timeout_ms,
+        alert_url_template: &config.syslog.alert_url_template,
+        send_test_on_start: config.syslog.send_test_on_start,
+        retry_attempts: config.syslog.retry_attempts,
+        retry_backoff_ms: config.syslog.retry_backoff_ms,
+    };
+    files.push((generated_dir.join("syslog.json"), json_pretty(&syslog)?));
+
+    let sanitized = sanitized_config(config)
+        .to_toml_string()
+        .map_err(|err| SettingsError::ApplyFailed(format!("cannot render sentinel.toml: {err}")))?;
+    files.push((generated_dir.join("sentinel.toml"), sanitized.into_bytes()));
+
+    normalize_generated_targets(files, config)
+}
+
+fn write_generated_files(files: Vec<(PathBuf, Vec<u8>)>) -> Result<FileTransaction, String> {
+    let mut prepared: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (target, content) in &files {
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", target.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let tmp = target.with_file_name(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
+        let write_result = (|| -> Result<(), String> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|err| format!("cannot create temporary generated file: {err}"))?;
+            file.write_all(content)
+                .and_then(|()| file.sync_all())
+                .map_err(|err| format!("cannot write temporary generated file: {err}"))?;
+            drop(file);
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                .map_err(|err| format!("cannot restrict generated file permissions: {err}"))
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            cleanup_temps(&prepared);
+            return Err(err);
+        }
+        prepared.push((target.clone(), tmp));
+    }
+
+    // Capture previous contents and reject non-file/symlink targets before
+    // renaming anything.
+    let mut backups = Vec::new();
+    for (target, _) in &prepared {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+                let bytes = match fs::read(target) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        cleanup_temps(&prepared);
+                        return Err(format!("cannot read existing generated file: {err}"));
+                    }
+                };
+                backups.push((target.clone(), Some(bytes), false));
+            }
+            Ok(_) => {
+                cleanup_temps(&prepared);
+                return Err(format!(
+                    "refusing to overwrite {}: exists and is not a regular file",
+                    target.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                backups.push((target.clone(), None, false));
+            }
+            Err(err) => {
+                cleanup_temps(&prepared);
+                return Err(format!("cannot inspect {}: {err}", target.display()));
+            }
+        }
+    }
+
+    let mut tx = FileTransaction {
+        backups,
+        temps: prepared.iter().map(|(_, tmp)| tmp.clone()).collect(),
+    };
+    for (index, (target, tmp)) in prepared.into_iter().enumerate() {
+        if let Err(err) = fs::rename(&tmp, &target) {
+            tx.rollback();
+            return Err(format!(
+                "cannot move {} into place: {err}",
+                target.display()
+            ));
+        }
+        if let Some(entry) = tx.backups.get_mut(index) {
+            entry.2 = true;
+        }
+    }
+    tx.temps.clear();
+    Ok(tx)
+}
+
+fn cleanup_temps(prepared: &[(PathBuf, PathBuf)]) {
+    for (_, tmp) in prepared {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+/// Write files, commit secrets and record a version in one coordinated apply.
+#[allow(clippy::too_many_arguments)]
+async fn apply_prepared(
+    pool: &SqlitePool,
+    store: &SecretStore,
+    runtime: &SettingsRuntime,
+    file_config: &Config,
+    candidate: &Config,
+    candidate_toml: &str,
+    candidate_keys: &[String],
+    previous_toml: &str,
+    previous_keys: &[String],
+    actor_id: Option<&str>,
+    source_version: Option<i64>,
+    regenerate: bool,
+    extra_notes: &[String],
+) -> Result<ApplyOutcome, SettingsError> {
+    let previous_effective = runtime.applied_config();
+    let mut notes = secret_change_notes(store, previous_keys, candidate_keys);
+    notes.extend(extra_notes.iter().cloned());
+    if regenerate {
+        notes.push("# regenerate requested".to_owned());
+    }
+    let diff = build_diff(previous_toml, candidate_toml, &notes);
+
+    if let Err(err) = candidate.validate() {
+        let error = config_validation_error(err);
+        let summary = "candidate configuration failed validation";
+        fail_apply(
+            pool,
+            store,
+            candidate_toml,
+            candidate_keys,
+            previous_toml,
+            previous_keys,
+            &diff,
+            actor_id,
+            source_version,
+            summary,
+        )
+        .await;
+        return Err(error);
+    }
+    if let Err(err) = ensure_bootstrap_unchanged(candidate, file_config) {
+        let summary = "bootstrap-only keys cannot be changed through settings";
+        fail_apply(
+            pool,
+            store,
+            candidate_toml,
+            candidate_keys,
+            previous_toml,
+            previous_keys,
+            &diff,
+            actor_id,
+            source_version,
+            summary,
+        )
+        .await;
+        return Err(err);
+    }
+
+    let keys_json = match encode_secret_keys(candidate_keys) {
+        Ok(value) => value,
+        Err(err) => {
+            let detail = err.to_string();
+            warn!(target: "sentinel::settings", "cannot encode secret key list: {detail}");
+            let summary = "cannot record secret key list";
+            fail_apply(
+                pool,
+                store,
+                candidate_toml,
+                candidate_keys,
+                previous_toml,
+                previous_keys,
+                &diff,
+                actor_id,
+                source_version,
+                summary,
+            )
+            .await;
+            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+        }
+    };
+
+    let files = match generated_files(candidate) {
+        Ok(files) => files,
+        Err(err) => {
+            warn!(target: "sentinel::settings", "cannot generate runtime files: {err}");
+            let summary = "cannot generate runtime configuration files";
+            fail_apply(
+                pool,
+                store,
+                candidate_toml,
+                candidate_keys,
+                previous_toml,
+                previous_keys,
+                &diff,
+                actor_id,
+                source_version,
+                summary,
+            )
+            .await;
+            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+        }
+    };
+    let hashes: Vec<FileHash> = files
+        .iter()
+        .map(|(path, content)| FileHash {
+            path: path.display().to_string(),
+            sha256: sha256_hex(content),
+        })
+        .collect();
+
+    let mut file_tx = match write_generated_files(files) {
+        Ok(tx) => tx,
+        Err(detail) => {
+            warn!(target: "sentinel::settings", "cannot install generated files: {detail}");
+            let summary = "cannot install generated configuration files";
+            fail_apply(
+                pool,
+                store,
+                candidate_toml,
+                candidate_keys,
+                previous_toml,
+                previous_keys,
+                &diff,
+                actor_id,
+                source_version,
+                summary,
+            )
+            .await;
+            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+        }
+    };
+
+    let secret_commit = match store.commit(previous_keys, candidate_keys) {
+        Ok(commit) => commit,
+        Err(detail) => {
+            warn!(target: "sentinel::settings", "cannot commit secrets: {detail}");
+            file_tx.rollback();
+            let summary = "cannot update stored secrets";
+            fail_apply(
+                pool,
+                store,
+                candidate_toml,
+                candidate_keys,
+                previous_toml,
+                previous_keys,
+                &diff,
+                actor_id,
+                source_version,
+                summary,
+            )
+            .await;
+            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+        }
+    };
+
+    let plan = match runtime.prepare_apply(candidate) {
+        Ok(plan) => plan,
+        Err(err) => {
+            warn!(target: "sentinel::settings", "cannot prepare runtime activation: {err}");
+            secret_commit.rollback();
+            file_tx.rollback();
+            let summary = "cannot prepare runtime configuration";
+            fail_apply(
+                pool,
+                store,
+                candidate_toml,
+                candidate_keys,
+                previous_toml,
+                previous_keys,
+                &diff,
+                actor_id,
+                source_version,
+                summary,
+            )
+            .await;
+            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+        }
+    };
+
+    let files_json = match serde_json::to_string(&hashes) {
+        Ok(value) => value,
+        Err(err) => {
+            warn!(target: "sentinel::settings", "cannot encode generated file list: {err}");
+            secret_commit.rollback();
+            file_tx.rollback();
+            runtime.abort_apply(plan).await;
+            let summary = "cannot record generated file hashes";
+            fail_apply(
+                pool,
+                store,
+                candidate_toml,
+                candidate_keys,
+                previous_toml,
+                previous_keys,
+                &diff,
+                actor_id,
+                source_version,
+                summary,
+            )
+            .await;
+            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+        }
+    };
+    let now = timestamp();
+    let db_result: Result<i64, String> = async {
+        let mut db_tx = pool.begin().await.map_err(|err| err.to_string())?;
+        let version: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM config_versions")
+                .fetch_one(&mut *db_tx)
+                .await
+                .map_err(|err| err.to_string())?;
+        sqlx::query(
+            "UPDATE config_versions SET status = 'superseded', updated_at = ? \
+             WHERE status = 'applied'",
+        )
+        .bind(&now)
+        .execute(&mut *db_tx)
+        .await
+        .map_err(|err| err.to_string())?;
+        sqlx::query(
+            "INSERT INTO config_versions \
+             (id, version, diff, status, actor_id, created_at, updated_at, \
+              config_toml, secret_keys, status_message, files, source_version) \
+             VALUES (?, ?, ?, 'applied', ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(version)
+        .bind(&diff)
+        .bind(actor_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(candidate_toml)
+        .bind(&keys_json)
+        .bind("applied")
+        .bind(&files_json)
+        .bind(source_version)
+        .execute(&mut *db_tx)
+        .await
+        .map_err(|err| err.to_string())?;
+        sqlx::query(
+            "UPDATE settings_desired \
+             SET config_toml = ?, secret_keys = ?, updated_by = ?, updated_at = ? \
+             WHERE id = 1",
+        )
+        .bind(candidate_toml)
+        .bind(&keys_json)
+        .bind(actor_id)
+        .bind(&now)
+        .execute(&mut *db_tx)
+        .await
+        .map_err(|err| err.to_string())?;
+        db_tx.commit().await.map_err(|err| err.to_string())?;
+        Ok(version)
+    }
+    .await;
+
+    let version = match db_result {
+        Ok(version) => version,
+        Err(detail) => {
+            warn!(target: "sentinel::settings", "cannot record configuration version: {detail}");
+            secret_commit.rollback();
+            file_tx.rollback();
+            runtime.abort_apply(plan).await;
+            let summary = "cannot record configuration version";
+            fail_apply(
+                pool,
+                store,
+                candidate_toml,
+                candidate_keys,
+                previous_toml,
+                previous_keys,
+                &diff,
+                actor_id,
+                source_version,
+                summary,
+            )
+            .await;
+            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+        }
+    };
+
+    // Only after the SQLite commit succeeded: keep files/secrets, remove
+    // pending markers and activate the prepared runtime.
+    secret_commit.disarm();
+    file_tx.commit();
+    store.discard_pending();
+    runtime.commit_apply(plan).await;
+
+    let (applied_runtime, needs_restart) = runtime.classify_apply(&previous_effective, candidate);
+    let drift = drift_for_files(&hashes);
+    info!(
+        target: "sentinel::settings",
+        "applied configuration version {version} ({} generated files)",
+        hashes.len()
+    );
+    Ok(ApplyOutcome {
+        version,
+        status: "applied".to_owned(),
+        diff,
+        applied_runtime,
+        needs_restart,
+        files: hashes,
+        draft_pending: false,
+        drift,
+        message: format!("configuration version {version} applied"),
+        source_version,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fail_apply(
+    pool: &SqlitePool,
+    store: &SecretStore,
+    candidate_toml: &str,
+    candidate_keys: &[String],
+    previous_toml: &str,
+    previous_keys: &[String],
+    diff: &str,
+    actor_id: Option<&str>,
+    source_version: Option<i64>,
+    message: &str,
+) {
+    store.discard_pending();
+    let previous_keys_json = encode_secret_keys(previous_keys).unwrap_or_else(|_| "[]".to_owned());
+    let candidate_keys_json =
+        encode_secret_keys(candidate_keys).unwrap_or_else(|_| "[]".to_owned());
+    let now = timestamp();
+    let recorded = async {
+        let mut tx = pool.begin().await?;
+        let version: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM config_versions")
+                .fetch_one(&mut *tx)
+                .await?;
+        sqlx::query(
+            "INSERT INTO config_versions \
+             (id, version, diff, status, actor_id, created_at, updated_at, \
+              config_toml, secret_keys, status_message, source_version) \
+             VALUES (?, ?, ?, 'rejected', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(version)
+        .bind(diff)
+        .bind(actor_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(candidate_toml)
+        .bind(&candidate_keys_json)
+        .bind(message)
+        .bind(source_version)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE settings_desired \
+             SET config_toml = ?, secret_keys = ?, updated_by = ?, updated_at = ? \
+             WHERE id = 1",
+        )
+        .bind(previous_toml)
+        .bind(&previous_keys_json)
+        .bind(actor_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(version)
+    }
+    .await;
+    match recorded {
+        Ok(version) => warn!(
+            target: "sentinel::settings",
+            "configuration apply rejected as version {version}: {message}"
+        ),
+        Err(err) => {
+            warn!(target: "sentinel::settings", "cannot record rejected configuration version: {err}");
+            // Even if recording the rejected row failed, restore desired state
+            // so SQLite does not claim a failed configuration is configured.
+            let _ = sqlx::query(
+                "UPDATE settings_desired \
+                 SET config_toml = ?, secret_keys = ?, updated_by = ?, updated_at = ? \
+                 WHERE id = 1",
+            )
+            .bind(previous_toml)
+            .bind(&previous_keys_json)
+            .bind(actor_id)
+            .bind(&now)
+            .execute(pool)
+            .await;
+        }
+    }
+}
+
+fn secret_change_notes(
+    store: &SecretStore,
+    old_keys: &[String],
+    new_keys: &[String],
+) -> Vec<String> {
+    let old: BTreeSet<&str> = old_keys.iter().map(String::as_str).collect();
+    let new: BTreeSet<&str> = new_keys.iter().map(String::as_str).collect();
+    let mut notes = Vec::new();
+    for key in new.difference(&old) {
+        notes.push(format!("# secret {key}: configured"));
+    }
+    for key in new.intersection(&old) {
+        if store.has_pending(key) {
+            notes.push(format!("# secret {key}: updated (***)"));
+        }
+    }
+    for key in old.difference(&new) {
+        notes.push(format!("# secret {key}: cleared"));
+    }
+    notes
+}
+
+fn truncate_diff(mut diff: String) -> String {
+    if diff.len() <= MAX_DIFF_BYTES {
+        return diff;
+    }
+    let mut cut = MAX_DIFF_BYTES;
+    while cut > 0 && !diff.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    diff.truncate(cut);
+    diff.push_str("\n# diff truncated: output too large\n");
+    diff
+}
+
+fn build_diff(old: &str, new: &str, notes: &[String]) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut diff = String::new();
+    diff.push_str("--- applied\n+++ desired\n");
+    for note in notes {
+        diff.push_str(note);
+        diff.push('\n');
+    }
+    if old_lines == new_lines {
+        if notes.is_empty() {
+            diff.push_str("# no configuration changes\n");
+        }
+        return truncate_diff(diff);
+    }
+    let cells = (old_lines.len() + 1).saturating_mul(new_lines.len() + 1);
+    if old.len().saturating_add(new.len()) > MAX_DIFF_BYTES
+        || old_lines.len() > MAX_DIFF_LINES
+        || new_lines.len() > MAX_DIFF_LINES
+        || cells > MAX_DIFF_CELLS
+    {
+        diff.push_str(&format!(
+            "# diff omitted: input too large (old {} bytes/{} lines, new {} bytes/{} lines)\n",
+            old.len(),
+            old_lines.len(),
+            new.len(),
+            new_lines.len()
+        ));
+        return truncate_diff(diff);
+    }
+    // LCS table bounded by MAX_DIFF_LINES / MAX_DIFF_CELLS above.
+    let rows = old_lines.len() + 1;
+    let cols = new_lines.len() + 1;
+    let mut lcs = vec![0u32; rows * cols];
+    for i in (0..old_lines.len()).rev() {
+        for j in (0..new_lines.len()).rev() {
+            let value = if old_lines[i] == new_lines[j] {
+                lcs[(i + 1) * cols + j + 1] + 1
+            } else {
+                lcs[(i + 1) * cols + j].max(lcs[i * cols + j + 1])
+            };
+            lcs[i * cols + j] = value;
+        }
+    }
+    let mut i = 0;
+    let mut j = 0;
+    while i < old_lines.len() && j < new_lines.len() {
+        if old_lines[i] == new_lines[j] {
+            diff.push(' ');
+            diff.push_str(old_lines[i]);
+            diff.push('\n');
+            i += 1;
+            j += 1;
+        } else if lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1] {
+            diff.push('-');
+            diff.push_str(old_lines[i]);
+            diff.push('\n');
+            i += 1;
+        } else {
+            diff.push('+');
+            diff.push_str(new_lines[j]);
+            diff.push('\n');
+            j += 1;
+        }
+    }
+    while i < old_lines.len() {
+        diff.push('-');
+        diff.push_str(old_lines[i]);
+        diff.push('\n');
+        i += 1;
+    }
+    while j < new_lines.len() {
+        diff.push('+');
+        diff.push_str(new_lines[j]);
+        diff.push('\n');
+        j += 1;
+    }
+    truncate_diff(diff)
+}
+
+fn drift_for_files(hashes: &[FileHash]) -> DriftReport {
+    let files: Vec<FileDrift> = hashes
+        .iter()
+        .map(|file| match fs::read(&file.path) {
+            Ok(bytes) => {
+                let actual = sha256_hex(&bytes);
+                let drift = actual != file.sha256;
+                FileDrift {
+                    path: file.path.clone(),
+                    expected_sha256: file.sha256.clone(),
+                    actual_sha256: Some(actual),
+                    exists: true,
+                    drift,
+                }
+            }
+            Err(_) => FileDrift {
+                path: file.path.clone(),
+                expected_sha256: file.sha256.clone(),
+                actual_sha256: None,
+                exists: false,
+                drift: true,
+            },
+        })
+        .collect();
+    DriftReport {
+        drift: files.iter().any(|file| file.drift),
+        files,
+    }
+}
+
+// --- SQLite helpers -------------------------------------------------------
+
+fn timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Seed `settings_desired` from the configuration file on first mutation
+/// (and at serve startup). Only called while holding `SETTINGS_LOCK` or
+/// before the server starts; read APIs never call it.
+async fn ensure_initialized(
+    pool: &SqlitePool,
+    file_config: &Config,
+    store: &SecretStore,
+) -> Result<(), SettingsError> {
+    if desired_row_optional(pool).await?.is_some() {
+        return Ok(());
+    }
+    let keys = secret_keys_from_config(file_config);
+    let pending_undo = store.begin_pending().map_err(SettingsError::Internal)?;
+    let seed_actions = || -> Result<(), String> {
+        for key in &keys {
+            let value = if key == SECRET_CLICKHOUSE_PASSWORD {
+                file_config.storage.clickhouse.password.as_str()
+            } else {
+                let name = key
+                    .strip_prefix("rules.sources.")
+                    .and_then(|rest| rest.strip_suffix(".auth_key"))
+                    .unwrap_or_default();
+                file_config
+                    .rules
+                    .sources
+                    .iter()
+                    .find(|source| source.name == name)
+                    .and_then(|source| source.auth_key.as_deref())
+                    .unwrap_or_default()
+            };
+            store.set_pending(key, Some(value))?;
+        }
+        Ok(())
+    };
+    if let Err(err) = seed_actions() {
+        pending_undo.rollback();
+        return Err(internal(err));
+    }
+    let active_commit = if keys.is_empty() {
+        None
+    } else {
+        match store.commit(&[], &keys) {
+            Ok(commit) => Some(commit),
+            Err(err) => {
+                pending_undo.rollback();
+                return Err(internal(err));
+            }
+        }
+    };
+    let toml = sanitized_toml(file_config)?;
+    let keys_json = encode_secret_keys(&keys)?;
+    let inserted = sqlx::query(
+        "INSERT INTO settings_desired (id, config_toml, secret_keys, updated_by, updated_at) \
+         VALUES (1, ?, ?, NULL, ?) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(&toml)
+    .bind(&keys_json)
+    .bind(timestamp())
+    .execute(pool)
+    .await;
+    match inserted {
+        Ok(_) => {
+            if let Some(commit) = active_commit {
+                commit.disarm();
+            }
+            pending_undo.disarm();
+            store.discard_pending();
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(commit) = active_commit {
+                commit.rollback();
+            }
+            pending_undo.rollback();
+            Err(internal(format!(
+                "cannot initialise settings_desired: {err}"
+            )))
+        }
+    }
+}
+
+async fn desired_row_optional(
+    pool: &SqlitePool,
+) -> Result<Option<(String, Vec<String>)>, SettingsError> {
+    let row = sqlx::query("SELECT config_toml, secret_keys FROM settings_desired WHERE id = 1")
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| internal(format!("cannot read settings_desired: {err}")))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let toml: String = row
+        .try_get("config_toml")
+        .map_err(|err| internal(format!("cannot decode settings_desired: {err}")))?;
+    let keys_raw: Option<String> = row.try_get("secret_keys").ok();
+    Ok(Some((toml, parse_secret_keys(keys_raw.as_deref()))))
+}
+
+/// Read-only view of desired state. When no row exists yet (fresh database
+/// before the first mutation/startup seed), the configuration file is the
+/// desired state and nothing is written to disk or SQLite.
+async fn read_desired_effective(
+    pool: &SqlitePool,
+    file_config: &Config,
+    include_pending: bool,
+) -> Result<(Config, String, Vec<String>), SettingsError> {
+    let Some((toml, keys)) = desired_row_optional(pool).await? else {
+        let keys = secret_keys_from_config(file_config);
+        let toml = sanitized_toml(file_config)?;
+        return Ok((file_config.clone(), toml, keys));
+    };
+    let store = SecretStore::for_config(file_config);
+    let mut config = parse_stored_config(&toml)?;
+    apply_secrets(&mut config, &store, &keys, include_pending);
+    if let Err(err) = config.validate() {
+        return Err(config_validation_error(err));
+    }
+    let canonical_toml = sanitized_toml(&config)?;
+    Ok((config, canonical_toml, keys))
+}
+
+fn version_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+    include_snapshot: bool,
+) -> Result<VersionRecord, SettingsError> {
+    let text = |name: &str| -> Result<String, SettingsError> {
+        row.try_get::<String, _>(name)
+            .map_err(|err| internal(format!("cannot decode config_versions.{name}: {err}")))
+    };
+    let optional = |name: &str| -> Result<Option<String>, SettingsError> {
+        row.try_get::<Option<String>, _>(name)
+            .map_err(|err| internal(format!("cannot decode config_versions.{name}: {err}")))
+    };
+    let files_raw = optional("files")?;
+    let files: Vec<FileHash> = files_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    Ok(VersionRecord {
+        id: text("id")?,
+        version: row
+            .try_get::<i64, _>("version")
+            .map_err(|err| internal(format!("cannot decode config_versions.version: {err}")))?,
+        status: text("status")?,
+        diff: sanitize_diff_text(&text("diff")?),
+        actor_id: optional("actor_id")?,
+        actor_username: optional("actor_username").unwrap_or(None),
+        created_at: text("created_at")?,
+        updated_at: text("updated_at")?,
+        status_message: optional("status_message")?,
+        files,
+        source_version: row
+            .try_get::<Option<i64>, _>("source_version")
+            .ok()
+            .flatten(),
+        config_toml: if include_snapshot {
+            optional("config_toml")?.map(|raw| sanitize_snapshot_toml(&raw))
+        } else {
+            None
+        },
+        secret_keys: parse_secret_keys(optional("secret_keys")?.as_deref()),
+    })
+}
+
+const VERSION_COLUMNS: &str = "v.id, v.version, v.status, v.diff, v.actor_id, u.username AS actor_username, \
+    v.created_at, v.updated_at, v.status_message, v.files, v.source_version, v.config_toml, v.secret_keys";
+
+async fn latest_applied_row(pool: &SqlitePool) -> Result<Option<VersionRecord>, SettingsError> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {VERSION_COLUMNS} FROM config_versions v \
+         LEFT JOIN users u ON u.id = v.actor_id \
+         WHERE v.status = 'applied' ORDER BY v.version DESC LIMIT 1"
+    )))
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| internal(format!("cannot read config_versions: {err}")))?;
+    row.as_ref()
+        .map(|row| version_from_row(row, true))
+        .transpose()
+}
+
+async fn latest_any_applied_row(pool: &SqlitePool) -> Result<Option<VersionRecord>, SettingsError> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {VERSION_COLUMNS} FROM config_versions v \
+         LEFT JOIN users u ON u.id = v.actor_id \
+         WHERE v.status IN ('applied', 'superseded') AND v.config_toml IS NOT NULL \
+         ORDER BY v.version DESC LIMIT 1"
+    )))
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| internal(format!("cannot read config_versions: {err}")))?;
+    row.as_ref()
+        .map(|row| version_from_row(row, true))
+        .transpose()
+}
+
+/// List recent configuration versions, newest first.
+pub async fn list_versions(
+    pool: &SqlitePool,
+    limit: u32,
+) -> Result<Vec<VersionRecord>, SettingsError> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {VERSION_COLUMNS} FROM config_versions v \
+         LEFT JOIN users u ON u.id = v.actor_id \
+         ORDER BY v.version DESC LIMIT ?"
+    )))
+    .bind(i64::from(limit))
+    .fetch_all(pool)
+    .await
+    .map_err(|err| internal(format!("cannot read config_versions: {err}")))?;
+    rows.iter()
+        .map(|row| version_from_row(row, false))
+        .collect()
+}
+
+/// Read one configuration version, including its non-secret snapshot.
+pub async fn get_version(pool: &SqlitePool, version: i64) -> Result<VersionRecord, SettingsError> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {VERSION_COLUMNS} FROM config_versions v \
+         LEFT JOIN users u ON u.id = v.actor_id \
+         WHERE v.version = ?"
+    )))
+    .bind(version)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| internal(format!("cannot read config_versions: {err}")))?
+    .ok_or_else(|| SettingsError::NotFound(format!("configuration version {version} not found")))?;
+    version_from_row(&row, true)
+}
+
+// --- desired-state patch --------------------------------------------------
+
+/// Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`.
+#[derive(Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SettingsPatch {
+    /// `sensor.id`.
+    pub sensor_id: Option<String>,
+    /// Effective capture interface (`capture.interface`).
+    pub capture_interface: Option<String>,
+    /// `capture.mode`: `auto`, `af-xdp` or `af-packet`.
+    pub capture_mode: Option<String>,
+    /// `capture.threads`.
+    pub capture_threads: Option<u32>,
+    /// `capture.promisc`.
+    pub capture_promisc: Option<bool>,
+    /// `capture.ring_dir`.
+    pub capture_ring_dir: Option<String>,
+    /// `ingest.queue_capacity`.
+    pub ingest_queue_capacity: Option<u64>,
+    /// `ingest.eve_max_line_bytes`.
+    pub ingest_eve_max_line_bytes: Option<u64>,
+    /// `ingest.accept_uids`.
+    pub ingest_accept_uids: Option<Vec<u32>>,
+    /// `pcap.enabled`.
+    pub pcap_enabled: Option<bool>,
+    /// `pcap.flows_dir`.
+    pub pcap_flows_dir: Option<String>,
+    /// `pcap.ring_dir`; empty string clears the override.
+    pub pcap_ring_dir: Option<String>,
+    /// `pcap.retention_days`.
+    pub pcap_retention_days: Option<u32>,
+    /// `pcap.max_bytes`.
+    pub pcap_max_bytes: Option<u64>,
+    /// `pcap.per_flow_max_bytes`.
+    pub pcap_per_flow_max_bytes: Option<u64>,
+    /// `pcap.disk_high_watermark`.
+    pub pcap_disk_high_watermark: Option<f64>,
+    /// `pcap.extract_before_sec`.
+    pub pcap_extract_before_sec: Option<u32>,
+    /// `pcap.extract_after_sec`.
+    pub pcap_extract_after_sec: Option<u32>,
+    /// `pcap.full_capture_ring`.
+    pub pcap_full_capture_ring: Option<bool>,
+    /// `rules.enabled`.
+    pub rules_enabled: Option<bool>,
+    /// `rules.rules_dir`.
+    pub rules_dir: Option<String>,
+    /// `syslog.enabled`.
+    pub syslog_enabled: Option<bool>,
+    /// `syslog.host`.
+    pub syslog_host: Option<String>,
+    /// `syslog.port`.
+    pub syslog_port: Option<u16>,
+    /// `syslog.protocol`: `tls`, `tcp` or `udp`.
+    pub syslog_protocol: Option<String>,
+    /// `syslog.facility`.
+    pub syslog_facility: Option<String>,
+    /// `syslog.tls_ca`; empty string clears it.
+    pub syslog_tls_ca: Option<String>,
+    /// `syslog.tls_cert`; empty string clears it.
+    pub syslog_tls_cert: Option<String>,
+    /// `syslog.tls_key`; empty string clears it.
+    pub syslog_tls_key: Option<String>,
+    /// `syslog.queue_capacity`.
+    pub syslog_queue_capacity: Option<u64>,
+    /// `syslog.timeout_ms`.
+    pub syslog_timeout_ms: Option<u64>,
+    /// `syslog.alert_url_template`.
+    pub syslog_alert_url_template: Option<String>,
+    /// `syslog.send_test_on_start`.
+    pub syslog_send_test_on_start: Option<bool>,
+    /// `syslog.retry_attempts`.
+    pub syslog_retry_attempts: Option<u32>,
+    /// `syslog.retry_backoff_ms`.
+    pub syslog_retry_backoff_ms: Option<u64>,
+    /// `auth.require_auth`.
+    pub auth_require_auth: Option<bool>,
+    /// `auth.session_ttl_minutes`.
+    pub auth_session_ttl_minutes: Option<u64>,
+    /// `auth.token_ttl_days`.
+    pub auth_token_ttl_days: Option<u64>,
+    /// `storage.clickhouse.url`.
+    pub storage_clickhouse_url: Option<String>,
+    /// `storage.clickhouse.database`.
+    pub storage_database: Option<String>,
+    /// `storage.clickhouse.user`.
+    pub storage_clickhouse_user: Option<String>,
+    /// `storage.clickhouse.password`; write-only. `"***"` keeps the value,
+    /// empty string clears it.
+    pub storage_clickhouse_password: Option<String>,
+    /// `storage.clickhouse.operation_timeout_ms`.
+    pub storage_operation_timeout_ms: Option<u64>,
+    /// `storage.clickhouse.flush_interval_ms`.
+    pub storage_clickhouse_flush_interval_ms: Option<u64>,
+    /// `storage.clickhouse.flush_max_rows`.
+    pub storage_clickhouse_flush_max_rows: Option<u64>,
+    /// `storage.clickhouse.spool_max_bytes`.
+    pub storage_clickhouse_spool_max_bytes: Option<u64>,
+    /// `storage.clickhouse.spool_max_files`.
+    pub storage_clickhouse_spool_max_files: Option<u64>,
+    /// `storage.clickhouse.spool_dir`.
+    pub storage_clickhouse_spool_dir: Option<String>,
+    /// `geoip.enabled`.
+    pub geoip_enabled: Option<bool>,
+    /// `geoip.dir`.
+    pub geoip_dir: Option<String>,
+    /// `geoip.warning_days`.
+    pub geoip_warning_days: Option<u32>,
+}
+
+impl std::fmt::Debug for SettingsPatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SettingsPatch")
+            .field("sensor_id", &self.sensor_id)
+            .field("capture_interface", &self.capture_interface)
+            .field("syslog_host", &self.syslog_host)
+            .field("storage_clickhouse_url", &self.storage_clickhouse_url)
+            .field(
+                "storage_clickhouse_password",
+                &self
+                    .storage_clickhouse_password
+                    .as_deref()
+                    .map(|_| SECRET_MASK),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn non_empty_path(field: &str, value: &str) -> Result<PathBuf, SettingsError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_field(field, format!("{field} must not be empty")));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn optional_path(value: &str) -> Option<PathBuf> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+fn apply_patch(
+    config: &mut Config,
+    patch: &SettingsPatch,
+    actions: &mut Vec<SecretAction>,
+    secret_keys: &mut Vec<String>,
+) -> Result<(), SettingsError> {
+    if let Some(value) = &patch.sensor_id {
+        config.sensor.id = value.trim().to_owned();
+    }
+    if let Some(value) = &patch.capture_interface {
+        config.capture.interface = Some(value.trim().to_owned());
+    }
+    if let Some(value) = &patch.capture_mode {
+        config.capture.mode = match value.as_str() {
+            "auto" => CaptureMode::Auto,
+            "af-xdp" => CaptureMode::AfXdp,
+            "af-packet" => CaptureMode::AfPacket,
+            _ => {
+                return Err(invalid_field(
+                    "capture_mode",
+                    "capture_mode must be auto, af-xdp or af-packet",
+                ));
+            }
+        };
+    }
+    if let Some(value) = patch.capture_threads {
+        config.capture.threads = value;
+    }
+    if let Some(value) = patch.capture_promisc {
+        config.capture.promisc = value;
+    }
+    if let Some(value) = &patch.capture_ring_dir {
+        config.capture.ring_dir = non_empty_path("capture_ring_dir", value)?;
+    }
+    if let Some(value) = patch.ingest_queue_capacity {
+        config.ingest.queue_capacity = value;
+    }
+    if let Some(value) = patch.ingest_eve_max_line_bytes {
+        config.ingest.eve_max_line_bytes = value;
+    }
+    if let Some(value) = &patch.ingest_accept_uids {
+        config.ingest.accept_uids = value.clone();
+    }
+    if let Some(value) = patch.pcap_enabled {
+        config.pcap.enabled = value;
+    }
+    if let Some(value) = &patch.pcap_flows_dir {
+        config.pcap.flows_dir = non_empty_path("pcap_flows_dir", value)?;
+    }
+    if let Some(value) = &patch.pcap_ring_dir {
+        config.pcap.ring_dir = optional_path(value);
+    }
+    if let Some(value) = patch.pcap_retention_days {
+        config.pcap.retention_days = value;
+    }
+    if let Some(value) = patch.pcap_max_bytes {
+        config.pcap.max_bytes = value;
+    }
+    if let Some(value) = patch.pcap_per_flow_max_bytes {
+        config.pcap.per_flow_max_bytes = value;
+    }
+    if let Some(value) = patch.pcap_disk_high_watermark {
+        config.pcap.disk_high_watermark = value;
+    }
+    if let Some(value) = patch.pcap_extract_before_sec {
+        config.pcap.extract_before_sec = value;
+    }
+    if let Some(value) = patch.pcap_extract_after_sec {
+        config.pcap.extract_after_sec = value;
+    }
+    if let Some(value) = patch.pcap_full_capture_ring {
+        config.pcap.full_capture_ring = value;
+    }
+    if let Some(value) = patch.rules_enabled {
+        config.rules.enabled = value;
+    }
+    if let Some(value) = &patch.rules_dir {
+        config.rules.rules_dir = non_empty_path("rules_dir", value)?;
+    }
+    if let Some(value) = patch.syslog_enabled {
+        config.syslog.enabled = value;
+    }
+    if let Some(value) = &patch.syslog_host {
+        config.syslog.host = value.trim().to_owned();
+    }
+    if let Some(value) = patch.syslog_port {
+        config.syslog.port = value;
+    }
+    if let Some(value) = &patch.syslog_protocol {
+        config.syslog.protocol = match value.as_str() {
+            "tls" => SyslogProtocol::Tls,
+            "tcp" => SyslogProtocol::Tcp,
+            "udp" => SyslogProtocol::Udp,
+            _ => {
+                return Err(invalid_field(
+                    "syslog_protocol",
+                    "syslog_protocol must be tls, tcp or udp",
+                ));
+            }
+        };
+    }
+    if let Some(value) = &patch.syslog_facility {
+        config.syslog.facility = parse_syslog_facility(value)
+            .ok_or_else(|| invalid_field("syslog_facility", "unknown syslog facility"))?;
+    }
+    if let Some(value) = &patch.syslog_tls_ca {
+        config.syslog.tls_ca = optional_path(value);
+    }
+    if let Some(value) = &patch.syslog_tls_cert {
+        config.syslog.tls_cert = optional_path(value);
+    }
+    if let Some(value) = &patch.syslog_tls_key {
+        config.syslog.tls_key = optional_path(value);
+    }
+    if let Some(value) = patch.syslog_queue_capacity {
+        config.syslog.queue_capacity = value;
+    }
+    if let Some(value) = patch.syslog_timeout_ms {
+        config.syslog.timeout_ms = value;
+    }
+    if let Some(value) = &patch.syslog_alert_url_template {
+        config.syslog.alert_url_template = value.clone();
+    }
+    if let Some(value) = patch.syslog_send_test_on_start {
+        config.syslog.send_test_on_start = value;
+    }
+    if let Some(value) = patch.syslog_retry_attempts {
+        config.syslog.retry_attempts = value;
+    }
+    if let Some(value) = patch.syslog_retry_backoff_ms {
+        config.syslog.retry_backoff_ms = value;
+    }
+    if let Some(value) = patch.auth_require_auth {
+        config.auth.require_auth = value;
+    }
+    if let Some(value) = patch.auth_session_ttl_minutes {
+        config.auth.session_ttl_minutes = value;
+    }
+    if let Some(value) = patch.auth_token_ttl_days {
+        config.auth.token_ttl_days = value;
+    }
+    if let Some(value) = &patch.storage_clickhouse_url {
+        config.storage.clickhouse.url = value.trim().to_owned();
+    }
+    if let Some(value) = &patch.storage_database {
+        config.storage.clickhouse.database = value.trim().to_owned();
+    }
+    if let Some(value) = &patch.storage_clickhouse_user {
+        config.storage.clickhouse.user = value.trim().to_owned();
+    }
+    if let Some(value) = &patch.storage_clickhouse_password
+        && value != SECRET_MASK
+    {
+        let key = SECRET_CLICKHOUSE_PASSWORD;
+        if value.is_empty() {
+            config.storage.clickhouse.password.clear();
+            secret_keys.retain(|existing| existing != key);
+            actions.push(SecretAction::Clear {
+                key: key.to_owned(),
+            });
+        } else {
+            config.storage.clickhouse.password = value.clone();
+            if !secret_keys.iter().any(|existing| existing == key) {
+                secret_keys.push(key.to_owned());
+                secret_keys.sort();
+            }
+            actions.push(SecretAction::Set {
+                key: key.to_owned(),
+                value: value.clone(),
+            });
+        }
+    }
+    if let Some(value) = patch.storage_operation_timeout_ms {
+        config.storage.clickhouse.operation_timeout_ms = value;
+    }
+    if let Some(value) = patch.storage_clickhouse_flush_interval_ms {
+        config.storage.clickhouse.flush_interval_ms = value;
+    }
+    if let Some(value) = patch.storage_clickhouse_flush_max_rows {
+        config.storage.clickhouse.flush_max_rows = value;
+    }
+    if let Some(value) = patch.storage_clickhouse_spool_max_bytes {
+        config.storage.clickhouse.spool_max_bytes = value;
+    }
+    if let Some(value) = patch.storage_clickhouse_spool_max_files {
+        config.storage.clickhouse.spool_max_files = value;
+    }
+    if let Some(value) = &patch.storage_clickhouse_spool_dir {
+        config.storage.clickhouse.spool_dir =
+            non_empty_path("storage_clickhouse_spool_dir", value)?;
+    }
+    if let Some(value) = patch.geoip_enabled {
+        config.geoip.enabled = value;
+    }
+    if let Some(value) = &patch.geoip_dir {
+        config.geoip.dir = non_empty_path("geoip_dir", value)?;
+    }
+    if let Some(value) = patch.geoip_warning_days {
+        config.geoip.warning_days = value;
+    }
+    Ok(())
+}
+
+fn parse_syslog_facility(value: &str) -> Option<SyslogFacility> {
+    let facility = match value {
+        "kern" => SyslogFacility::Kern,
+        "user" => SyslogFacility::User,
+        "mail" => SyslogFacility::Mail,
+        "daemon" => SyslogFacility::Daemon,
+        "auth" => SyslogFacility::Auth,
+        "syslog" => SyslogFacility::Syslog,
+        "lpr" => SyslogFacility::Lpr,
+        "news" => SyslogFacility::News,
+        "uucp" => SyslogFacility::Uucp,
+        "cron" => SyslogFacility::Cron,
+        "authpriv" => SyslogFacility::AuthPriv,
+        "ftp" => SyslogFacility::Ftp,
+        "local0" => SyslogFacility::Local0,
+        "local1" => SyslogFacility::Local1,
+        "local2" => SyslogFacility::Local2,
+        "local3" => SyslogFacility::Local3,
+        "local4" => SyslogFacility::Local4,
+        "local5" => SyslogFacility::Local5,
+        "local6" => SyslogFacility::Local6,
+        "local7" => SyslogFacility::Local7,
+        _ => return None,
+    };
+    Some(facility)
+}
+
+pub(crate) fn syslog_facility_name(facility: SyslogFacility) -> &'static str {
+    match facility {
+        SyslogFacility::Kern => "kern",
+        SyslogFacility::User => "user",
+        SyslogFacility::Mail => "mail",
+        SyslogFacility::Daemon => "daemon",
+        SyslogFacility::Auth => "auth",
+        SyslogFacility::Syslog => "syslog",
+        SyslogFacility::Lpr => "lpr",
+        SyslogFacility::News => "news",
+        SyslogFacility::Uucp => "uucp",
+        SyslogFacility::Cron => "cron",
+        SyslogFacility::AuthPriv => "authpriv",
+        SyslogFacility::Ftp => "ftp",
+        SyslogFacility::Local0 => "local0",
+        SyslogFacility::Local1 => "local1",
+        SyslogFacility::Local2 => "local2",
+        SyslogFacility::Local3 => "local3",
+        SyslogFacility::Local4 => "local4",
+        SyslogFacility::Local5 => "local5",
+        SyslogFacility::Local6 => "local6",
+        SyslogFacility::Local7 => "local7",
+    }
+}
+
+async fn store_desired(
+    pool: &SqlitePool,
+    config: &Config,
+    secret_keys: &[String],
+    actor_id: Option<&str>,
+) -> Result<(), SettingsError> {
+    let toml = sanitized_toml(config)?;
+    let keys_json = encode_secret_keys(secret_keys)?;
+    sqlx::query(
+        "UPDATE settings_desired \
+         SET config_toml = ?, secret_keys = ?, updated_by = ?, updated_at = ? \
+         WHERE id = 1",
+    )
+    .bind(&toml)
+    .bind(&keys_json)
+    .bind(actor_id)
+    .bind(timestamp())
+    .execute(pool)
+    .await
+    .map_err(|err| internal(format!("cannot update settings_desired: {err}")))?;
+    Ok(())
+}
+
+/// Persist a validated desired state from a PATCH/PUT body.
+pub async fn patch_desired(
+    pool: &SqlitePool,
+    file_config: &Config,
+    patch: &SettingsPatch,
+    actor_id: Option<&str>,
+) -> Result<SettingsSnapshot, SettingsError> {
+    let _guard = SETTINGS_LOCK.lock().await;
+    let store = SecretStore::for_config(file_config);
+    ensure_initialized(pool, file_config, &store).await?;
+    let (mut config, _toml, mut keys) = read_desired_effective(pool, file_config, true).await?;
+    let mut actions = Vec::new();
+    apply_patch(&mut config, patch, &mut actions, &mut keys)?;
+    if let Err(err) = config.validate() {
+        return Err(config_validation_error(err));
+    }
+    keys.sort();
+    keys.dedup();
+    let pending_undo = store
+        .apply_pending_actions(&actions)
+        .map_err(SettingsError::Internal)?;
+    if let Err(err) = store_desired(pool, &config, &keys, actor_id).await {
+        pending_undo.rollback();
+        return Err(err);
+    }
+    pending_undo.disarm();
+    snapshot_from_pool(pool, file_config, None).await
+}
+
+// --- apply/rollback/import/export ----------------------------------------
+
+/// Apply the current desired state, generating files and recording a version.
+pub async fn apply_current(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: &SettingsRuntime,
+    actor_id: Option<&str>,
+    regenerate: bool,
+) -> Result<ApplyOutcome, SettingsError> {
+    let _guard = SETTINGS_LOCK.lock().await;
+    apply_locked(
+        pool,
+        file_config,
+        runtime,
+        actor_id,
+        None,
+        regenerate,
+        Vec::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_locked(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: &SettingsRuntime,
+    actor_id: Option<&str>,
+    source_version: Option<i64>,
+    regenerate: bool,
+    extra_notes: Vec<String>,
+) -> Result<ApplyOutcome, SettingsError> {
+    let store = SecretStore::for_config(file_config);
+    ensure_initialized(pool, file_config, &store).await?;
+    let (candidate, candidate_toml, candidate_keys) =
+        read_desired_effective(pool, file_config, true).await?;
+
+    let baseline = latest_applied_row(pool).await?;
+    let (baseline_toml, baseline_keys) = match baseline.as_ref().filter(|record| {
+        record
+            .config_toml
+            .as_deref()
+            .is_some_and(|toml| !toml.is_empty())
+    }) {
+        Some(record) => (
+            record.config_toml.clone().unwrap_or_default(),
+            record.secret_keys.clone(),
+        ),
+        None => (
+            sanitized_toml(file_config)?,
+            secret_keys_from_config(file_config),
+        ),
+    };
+
+    apply_prepared(
+        pool,
+        &store,
+        runtime,
+        file_config,
+        &candidate,
+        &candidate_toml,
+        &candidate_keys,
+        &baseline_toml,
+        &baseline_keys,
+        actor_id,
+        source_version,
+        regenerate,
+        &extra_notes,
+    )
+    .await
+}
+
+/// Restore the desired state from an applied/superseded version and apply it
+/// as a new version.
+pub async fn rollback(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: &SettingsRuntime,
+    actor_id: Option<&str>,
+    version: i64,
+) -> Result<ApplyOutcome, SettingsError> {
+    let _guard = SETTINGS_LOCK.lock().await;
+    let store = SecretStore::for_config(file_config);
+    ensure_initialized(pool, file_config, &store).await?;
+    let target = get_version(pool, version).await?;
+    if !matches!(target.status.as_str(), "applied" | "superseded") {
+        return Err(SettingsError::Conflict(format!(
+            "configuration version {version} is {} and cannot be rolled back to",
+            target.status
+        )));
+    }
+    let snapshot = target
+        .config_toml
+        .as_deref()
+        .filter(|snapshot| !snapshot.is_empty())
+        .ok_or_else(|| {
+            SettingsError::Conflict(format!(
+                "configuration version {version} has no snapshot (created before configuration management)"
+            ))
+        })?
+        .to_owned();
+    let (_desired, _toml, current_keys) = read_desired_effective(pool, file_config, true).await?;
+    let mut config = parse_stored_config(&snapshot)?;
+    apply_secrets(&mut config, &store, &current_keys, true);
+    store_desired(pool, &config, &current_keys, actor_id).await?;
+    apply_locked(
+        pool,
+        file_config,
+        runtime,
+        actor_id,
+        Some(version),
+        false,
+        vec![
+            "# rollback restores non-secret configuration only; stored secret values are kept"
+                .to_owned(),
+        ],
+    )
+    .await
+}
+
+/// Body of `POST /api/v1/settings/import`.
+#[derive(Clone, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsImportRequest {
+    /// Complete configuration TOML (snapshot from export). Bootstrap keys
+    /// (`paths.*`, `server.*`, `storage.sqlite.*`, `suricata.*`, `doctor.*`)
+    /// must match the configuration file and are rejected when changed.
+    /// Inline `storage.clickhouse.password` and `rules.sources[].auth_key`
+    /// follow the same mask rules as `secrets`: `"***"` keeps the current
+    /// value, `""` clears it and anything else sets it.
+    pub config_toml: String,
+    /// Write-only secret overrides/additions keyed by logical name, e.g.
+    /// `storage.clickhouse.password` or `rules.sources.<name>.auth_key`.
+    /// `"***"` keeps the current value, `""` clears it, anything else sets it.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SettingsImportRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secrets: BTreeMap<&str, &str> = self
+            .secrets
+            .keys()
+            .map(|key| (key.as_str(), SECRET_MASK))
+            .collect();
+        formatter
+            .debug_struct("SettingsImportRequest")
+            .field("config_toml_len", &self.config_toml.len())
+            .field("config_toml", &"<redacted>")
+            .field("secrets", &secrets)
+            .finish()
+    }
+}
+
+fn parse_import_config(text: &str) -> Result<Config, SettingsError> {
+    toml::from_str::<Config>(text).map_err(|err| {
+        warn!(
+            target: "sentinel::settings",
+            "settings import TOML parse failed: {}",
+            err.to_string().lines().next().unwrap_or("invalid TOML")
+        );
+        SettingsError::InvalidConfig {
+            field: Some("config_toml".to_owned()),
+            message: "config_toml is not valid TOML".to_owned(),
+        }
+    })
+}
+
+fn inline_secret_values(
+    text: &str,
+) -> Result<(Option<String>, BTreeMap<usize, String>), SettingsError> {
+    let value: toml::Value = toml::from_str::<toml::Value>(text).map_err(|err| {
+        warn!(
+            target: "sentinel::settings",
+            "settings import TOML parse failed: {}",
+            err.to_string().lines().next().unwrap_or("invalid TOML")
+        );
+        SettingsError::InvalidConfig {
+            field: Some("config_toml".to_owned()),
+            message: "config_toml is not valid TOML".to_owned(),
+        }
+    })?;
+    let password = value
+        .get("storage")
+        .and_then(|value| value.get("clickhouse"))
+        .and_then(|value| value.get("password"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    let mut auth_keys = BTreeMap::new();
+    if let Some(sources) = value
+        .get("rules")
+        .and_then(|value| value.get("sources"))
+        .and_then(toml::Value::as_array)
+    {
+        for (index, source) in sources.iter().enumerate() {
+            if let Some(raw) = source.get("auth_key").and_then(toml::Value::as_str) {
+                auth_keys.insert(index, raw.to_owned());
+            }
+        }
+    }
+    Ok((password, auth_keys))
+}
+
+fn plan_secret_action(
+    actions: &mut BTreeMap<String, SecretAction>,
+    keys: &mut BTreeSet<String>,
+    initial: &BTreeSet<String>,
+    key: &str,
+    raw: &str,
+) -> Result<(), SettingsError> {
+    if raw == SECRET_MASK {
+        actions.remove(key);
+        if initial.contains(key) {
+            keys.insert(key.to_owned());
+        } else {
+            keys.remove(key);
+        }
+        return Ok(());
+    }
+    if raw.is_empty() {
+        keys.remove(key);
+        actions.insert(
+            key.to_owned(),
+            SecretAction::Clear {
+                key: key.to_owned(),
+            },
+        );
+        return Ok(());
+    }
+    if raw.len() > crate::config::MAX_SECRET_LENGTH {
+        return Err(invalid_field(
+            "secrets",
+            format!("secret {key} value is too long"),
+        ));
+    }
+    keys.insert(key.to_owned());
+    actions.insert(
+        key.to_owned(),
+        SecretAction::Set {
+            key: key.to_owned(),
+            value: raw.to_owned(),
+        },
+    );
+    Ok(())
+}
+
+/// Validate an imported configuration, store it as desired state and apply it.
+pub async fn import_config(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: &SettingsRuntime,
+    actor_id: Option<&str>,
+    request: &SettingsImportRequest,
+) -> Result<ApplyOutcome, SettingsError> {
+    let _guard = SETTINGS_LOCK.lock().await;
+    let store = SecretStore::for_config(file_config);
+    ensure_initialized(pool, file_config, &store).await?;
+    if request.config_toml.len() > MAX_IMPORT_CONFIG_BYTES {
+        return Err(invalid_field(
+            "config_toml",
+            format!("config_toml must be at most {MAX_IMPORT_CONFIG_BYTES} bytes"),
+        ));
+    }
+    if request.secrets.len() > MAX_SECRET_ACTIONS {
+        return Err(invalid_field(
+            "secrets",
+            format!("secrets must have at most {MAX_SECRET_ACTIONS} entries"),
+        ));
+    }
+    let parsed = parse_import_config(&request.config_toml)?;
+    ensure_bootstrap_unchanged(&parsed, file_config)?;
+    let (inline_password, inline_auth_keys) = inline_secret_values(&request.config_toml)?;
+    let (_current, _toml, initial_keys) = read_desired_effective(pool, file_config, true).await?;
+    let initial_set: BTreeSet<String> = initial_keys.iter().cloned().collect();
+    let mut keys = initial_set.clone();
+    let mut actions: BTreeMap<String, SecretAction> = BTreeMap::new();
+
+    if let Some(raw) = &inline_password {
+        plan_secret_action(
+            &mut actions,
+            &mut keys,
+            &initial_set,
+            SECRET_CLICKHOUSE_PASSWORD,
+            raw,
+        )?;
+    }
+    for (index, raw) in &inline_auth_keys {
+        let source = parsed.rules.sources.get(*index).ok_or_else(|| {
+            invalid_field(
+                "config_toml",
+                "rules.sources entry does not match the config",
+            )
+        })?;
+        plan_secret_action(
+            &mut actions,
+            &mut keys,
+            &initial_set,
+            &rule_auth_key_secret(&source.name),
+            raw,
+        )?;
+    }
+    // Secrets attached to rule sources removed by the import are retired.
+    let new_source_names: BTreeSet<&str> = parsed
+        .rules
+        .sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
+    let removed_keys: Vec<String> = initial_set
+        .iter()
+        .filter(|key| {
+            key.strip_prefix("rules.sources.")
+                .and_then(|rest| rest.strip_suffix(".auth_key"))
+                .is_some_and(|name| !new_source_names.contains(name))
+        })
+        .cloned()
+        .collect();
+    for key in removed_keys {
+        keys.remove(&key);
+        actions
+            .entry(key.clone())
+            .or_insert(SecretAction::Clear { key });
+    }
+    for (key, raw) in &request.secrets {
+        if !is_supported_secret_key(key) {
+            return Err(invalid_field(
+                "secrets",
+                format!("unsupported secret key {key:?}"),
+            ));
+        }
+        plan_secret_action(&mut actions, &mut keys, &initial_set, key, raw)?;
+    }
+    let touched: Vec<&str> = initial_set
+        .iter()
+        .map(String::as_str)
+        .chain(keys.iter().map(String::as_str))
+        .chain(actions.keys().map(String::as_str))
+        .collect();
+    SecretStore::validate_unique_keys(touched).map_err(|err| invalid_field("secrets", err))?;
+    let keys_vec: Vec<String> = keys.iter().cloned().collect();
+
+    let existing = |key: &str| store.read_effective(key, initial_set.contains(key), true);
+    let effective_password = if keys.contains(SECRET_CLICKHOUSE_PASSWORD) {
+        match actions.get(SECRET_CLICKHOUSE_PASSWORD) {
+            Some(SecretAction::Set { value, .. }) => value.clone(),
+            Some(SecretAction::Clear { .. }) => String::new(),
+            None => existing(SECRET_CLICKHOUSE_PASSWORD).unwrap_or_default(),
+        }
+    } else {
+        String::new()
+    };
+    let mut effective_auth = BTreeMap::new();
+    for source in &parsed.rules.sources {
+        let key = rule_auth_key_secret(&source.name);
+        let value = if keys.contains(&key) {
+            match actions.get(&key) {
+                Some(SecretAction::Set { value, .. }) => Some(value.clone()),
+                Some(SecretAction::Clear { .. }) => None,
+                None => existing(&key),
+            }
+        } else {
+            None
+        };
+        effective_auth.insert(source.name.clone(), value);
+    }
+    // Validate the imported configuration with the effective secrets and the
+    // original URLs, so credential-bearing URLs are rejected instead of being
+    // silently stripped by sanitization.
+    let mut validation = parsed.clone();
+    validation.storage.clickhouse.password = effective_password.clone();
+    for source in &mut validation.rules.sources {
+        source.auth_key = effective_auth.get(&source.name).cloned().flatten();
+    }
+    if let Err(err) = validation.validate() {
+        return Err(config_validation_error(err));
+    }
+    let mut candidate = sanitized_config(&validation);
+    candidate.storage.clickhouse.password = effective_password;
+    for source in &mut candidate.rules.sources {
+        source.auth_key = effective_auth.get(&source.name).cloned().flatten();
+    }
+    if let Err(err) = candidate.validate() {
+        return Err(config_validation_error(err));
+    }
+    let actions_vec: Vec<SecretAction> = actions.values().cloned().collect();
+    let pending_undo = store
+        .apply_pending_actions(&actions_vec)
+        .map_err(SettingsError::Internal)?;
+    if let Err(err) = store_desired(pool, &candidate, &keys_vec, actor_id).await {
+        pending_undo.rollback();
+        return Err(err);
+    }
+    pending_undo.disarm();
+    apply_locked(
+        pool,
+        file_config,
+        runtime,
+        actor_id,
+        None,
+        false,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Export the currently applied configuration (or desired when none applied).
+pub async fn export_current(
+    pool: &SqlitePool,
+    file_config: &Config,
+) -> Result<SettingsExport, SettingsError> {
+    if let Some(record) = latest_any_applied_row(pool).await?
+        && let Some(raw) = record.config_toml.as_deref()
+        && let Ok(config) = parse_stored_config(raw)
+    {
+        let toml = export_toml(&config, &record.secret_keys)?;
+        return Ok(SettingsExport {
+            format: "sentinel-settings/v1".to_owned(),
+            exported_at: timestamp(),
+            version: Some(record.version),
+            config_toml: toml,
+            secrets_configured: record.secret_keys,
+        });
+    }
+    let (desired, _toml, keys) = read_desired_effective(pool, file_config, true).await?;
+    let toml = export_toml(&desired, &keys)?;
+    Ok(SettingsExport {
+        format: "sentinel-settings/v1".to_owned(),
+        exported_at: timestamp(),
+        version: None,
+        config_toml: toml,
+        secrets_configured: keys,
+    })
+}
+
+// --- read snapshot --------------------------------------------------------
+
+/// Build the full settings view for `GET /api/v1/settings`.
+pub async fn snapshot(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: &SettingsRuntime,
+) -> Result<SettingsSnapshot, SettingsError> {
+    snapshot_from_pool(pool, file_config, Some(runtime)).await
+}
+
+async fn snapshot_from_pool(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: Option<&SettingsRuntime>,
+) -> Result<SettingsSnapshot, SettingsError> {
+    let (desired, toml, keys) = read_desired_effective(pool, file_config, true).await?;
+    let applied = latest_applied_row(pool).await?;
+    let applied_version = applied.as_ref().map(|record| record.version);
+    let (baseline_toml, baseline_keys) = match applied.as_ref().filter(|record| {
+        record
+            .config_toml
+            .as_deref()
+            .is_some_and(|toml| !toml.is_empty())
+    }) {
+        Some(record) => (
+            record.config_toml.clone().unwrap_or_default(),
+            record.secret_keys.clone(),
+        ),
+        None => (
+            sanitized_toml(file_config)?,
+            secret_keys_from_config(file_config),
+        ),
+    };
+    let store = SecretStore::for_config(file_config);
+    let notes = secret_change_notes(&store, &baseline_keys, &keys);
+    let diff = build_diff(&baseline_toml, &toml, &notes);
+    let draft_pending = toml != baseline_toml || keys != baseline_keys || store.has_any_pending();
+    let drift = applied
+        .as_ref()
+        .map(|record| drift_for_files(&record.files))
+        .unwrap_or_default();
+    let needs_restart = runtime
+        .map(SettingsRuntime::needs_restart)
+        .unwrap_or_default();
+    Ok(SettingsSnapshot {
+        desired,
+        desired_secret_keys: keys,
+        applied_version,
+        draft_pending,
+        diff,
+        drift,
+        needs_restart,
+        last_apply: applied,
+    })
+}
+
+/// Read a settings snapshot without holding the mutation lock.
+pub async fn current_snapshot(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: &SettingsRuntime,
+) -> Result<SettingsSnapshot, SettingsError> {
+    snapshot(pool, file_config, runtime).await
+}
+
+/// Build a ready-to-use runtime with the persisted applied configuration.
+///
+/// Called by `serve` after SQLite migration: an applied version stored in
+/// SQLite wins over the TOML the process was started with, so a WebUI apply
+/// survives a restart. Unapplied drafts stay in `settings_desired` (with
+/// pending secrets in the pending secret directory) but are ignored for the
+/// runtime until the operator applies them.
+pub async fn initialize_for_serve(
+    pool: &SqlitePool,
+    file_config: &Config,
+) -> Result<Config, SettingsError> {
+    let _guard = SETTINGS_LOCK.lock().await;
+    let store = SecretStore::for_config(file_config);
+    ensure_initialized(pool, file_config, &store).await?;
+    if let Some(record) = latest_applied_row(pool).await?
+        && let Some(toml) = record.config_toml
+    {
+        match parse_sanitized_config(&toml) {
+            Ok(mut config) => {
+                apply_secrets(&mut config, &store, &record.secret_keys, false);
+                if let Err(err) = config.validate() {
+                    warn!(
+                        target: "sentinel::settings",
+                        "persisted configuration version {} is invalid ({err}); using the config file",
+                        record.version
+                    );
+                } else {
+                    info!(
+                        target: "sentinel::settings",
+                        "using applied configuration version {} from SQLite",
+                        record.version
+                    );
+                    return Ok(config);
+                }
+            }
+            Err(err) => warn!(
+                target: "sentinel::settings",
+                "persisted configuration version {} cannot be parsed ({err}); using the config file",
+                record.version
+            ),
+        }
+    }
+    Ok(file_config.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn temp_config(tag: &str) -> (Config, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "sentinel-settings-unit-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = root.join("data");
+        config.paths.run_dir = root.join("run");
+        config.paths.log_dir = root.join("log");
+        config.paths.pcap_dir = root.join("pcap");
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+        (config, root)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn secret_file_names_are_sanitized_and_collisions_are_detected() {
+        assert_eq!(
+            SecretStore::file_name("storage.clickhouse.password"),
+            "storage-clickhouse-password"
+        );
+        assert_eq!(
+            SecretStore::file_name("rules.sources.et/open.auth_key"),
+            "rules-sources-et-open-auth_key"
+        );
+        assert_ne!(
+            SecretStore::file_name("rules.sources.et.open.auth_key"),
+            SecretStore::file_name("rules.sources.et_open.auth_key")
+        );
+        assert!(
+            SecretStore::validate_unique_keys([
+                "rules.sources.et.open.auth_key",
+                "rules.sources.et.open.auth_key"
+            ])
+            .is_ok()
+        );
+        assert!(
+            SecretStore::validate_unique_keys([
+                "rules.sources.et.open.auth_key",
+                "rules.sources.et-open.auth_key"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn diff_marks_added_and_removed_lines() {
+        let diff = build_diff("a = 1\nb = 2\n", "a = 1\nb = 3\nc = 4\n", &[]);
+        assert!(diff.contains("-b = 2"), "{diff}");
+        assert!(diff.contains("+b = 3"), "{diff}");
+        assert!(diff.contains("+c = 4"), "{diff}");
+        assert!(!diff.contains("password"), "{diff}");
+    }
+
+    #[test]
+    fn diff_bounds_huge_inputs() {
+        let old: String = (0..5000)
+            .map(|index| format!("key{index} = {index}\n"))
+            .collect();
+        let mut new = old.clone();
+        new.push_str("extra = 1\n");
+        let diff = build_diff(&old, &new, &[]);
+        assert!(diff.contains("diff omitted"), "{diff}");
+        assert!(diff.len() <= MAX_DIFF_BYTES + 128);
+    }
+
+    #[test]
+    fn supported_secret_keys_are_whitelisted() {
+        assert!(is_supported_secret_key(SECRET_CLICKHOUSE_PASSWORD));
+        assert!(is_supported_secret_key("rules.sources.et/open.auth_key"));
+        assert!(!is_supported_secret_key("auth.password"));
+        assert!(!is_supported_secret_key("rules.sources..auth_key"));
+    }
+
+    #[test]
+    fn sanitized_config_redacts_rule_url_credentials_but_keeps_benign_query() {
+        let (mut config, root) = temp_config("sanitize-url");
+        config.rules.sources[0].url =
+            "https://user:secret@example.test/feed.rules?auth_key=leak&format=rules#frag"
+                .to_owned();
+        let toml = sanitized_toml(&config).unwrap();
+        assert!(
+            toml.contains("https://example.test/feed.rules?format=rules"),
+            "{toml}"
+        );
+        assert!(!toml.contains("user:secret"), "{toml}");
+        assert!(!toml.contains("auth_key=leak"), "{toml}");
+        assert!(!toml.contains("frag"), "{toml}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn secret_commit_rolls_back_partial_failure_and_keeps_pending() {
+        let (config, root) = temp_config("partial-commit");
+        let store = SecretStore::for_config(&config);
+        let key_a = "rules.sources.a.auth_key";
+        let key_b = "rules.sources.b.auth_key";
+        let keys = vec![key_a.to_owned(), key_b.to_owned()];
+        store.set_pending(key_a, Some("old-a")).unwrap();
+        store.set_pending(key_b, Some("old-b")).unwrap();
+        let commit = store.commit(&[], &keys).unwrap();
+        commit.disarm();
+        store.discard_pending();
+        assert_eq!(mode(&store.active_path(key_a)), 0o600);
+        assert_eq!(mode(&store.active_dir), 0o700);
+
+        store.set_pending(key_a, Some("new-a")).unwrap();
+        // A directory at the second pending value path makes reading it fail
+        // after the first secret was already written.
+        let sabotage = store.pending_dir.join(SecretStore::file_name(key_b));
+        fs::create_dir_all(&sabotage).unwrap();
+        assert!(store.commit(&keys, &keys).is_err(), "commit must fail");
+        assert_eq!(
+            fs::read_to_string(store.active_path(key_a)).unwrap(),
+            "old-a"
+        );
+        assert_eq!(
+            fs::read_to_string(store.active_path(key_b)).unwrap(),
+            "old-b"
+        );
+        assert_eq!(mode(&store.active_path(key_a)), 0o600);
+        assert_eq!(mode(&store.active_dir), 0o700);
+        // Pending files are untouched by a failed commit.
+        assert_eq!(
+            fs::read_to_string(store.pending_value_path_key(key_a)).unwrap(),
+            "new-a"
+        );
+        assert!(
+            !fs::read_dir(&store.active_dir)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_actions_rollback_cleans_orphans_and_temp_files() {
+        let (config, root) = temp_config("pending-undo");
+        let store = SecretStore::for_config(&config);
+        let key_a = "rules.sources.a.auth_key";
+        let key_b = "rules.sources.b.auth_key";
+        store.set_pending(key_a, Some("draft-old")).unwrap();
+
+        let undo = store
+            .apply_pending_actions(&[
+                SecretAction::Set {
+                    key: key_a.to_owned(),
+                    value: "draft-new".to_owned(),
+                },
+                SecretAction::Set {
+                    key: key_b.to_owned(),
+                    value: "draft-b".to_owned(),
+                },
+            ])
+            .unwrap();
+        drop(undo);
+        assert_eq!(
+            fs::read_to_string(store.pending_value_path_key(key_a)).unwrap(),
+            "draft-old"
+        );
+        assert!(!store.pending_value_path_key(key_b).exists());
+
+        let sabotage = store.pending_dir.join(SecretStore::file_name(key_b));
+        fs::create_dir_all(&sabotage).unwrap();
+        let result = store.apply_pending_actions(&[
+            SecretAction::Set {
+                key: key_a.to_owned(),
+                value: "draft-orphan".to_owned(),
+            },
+            SecretAction::Set {
+                key: key_b.to_owned(),
+                value: "draft-b".to_owned(),
+            },
+        ]);
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(store.pending_value_path_key(key_a)).unwrap(),
+            "draft-old"
+        );
+        assert!(
+            !fs::read_dir(&store.pending_dir)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restore_file_uses_private_permissions_and_cleans_temporary_files() {
+        let (config, root) = temp_config("restore-perms");
+        let store = SecretStore::for_config(&config);
+        let target = store.active_dir.join("secret-file");
+        restore_file(&target, Some(b"restored"), true).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "restored");
+        assert_eq!(mode(&target), 0o600);
+        assert_eq!(mode(&store.active_dir), 0o700);
+        assert!(
+            !fs::read_dir(&store.active_dir)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+        );
+        restore_file(&target, None, true).unwrap();
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn rules_include_escapes_newlines_and_carriage_returns() {
+        let (mut config, root) = temp_config("yaml-escape");
+        config.rules.rules_dir = root.join("rules\nwith\rcontrol");
+        let files = generated_files(&config).unwrap();
+        let (_, content) = files
+            .iter()
+            .find(|(path, _)| {
+                path.file_name()
+                    .is_some_and(|name| name == "rules-include.yaml")
+            })
+            .unwrap();
+        let text = String::from_utf8(content.clone()).unwrap();
+        assert!(text.contains("rules\\nwith\\rcontrol/current"), "{text}");
+        assert_eq!(text.lines().count(), 4, "{text}");
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn debug_redacts_secret_fields() {
+        let patch = SettingsPatch {
+            storage_clickhouse_password: Some("patch-secret".to_owned()),
+            ..SettingsPatch::default()
+        };
+        let debug = format!("{patch:?}");
+        assert!(!debug.contains("patch-secret"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
+        let request = SettingsImportRequest {
+            config_toml: "password = \"inline-secret\"".to_owned(),
+            secrets: BTreeMap::from([(
+                SECRET_CLICKHOUSE_PASSWORD.to_owned(),
+                "map-secret".to_owned(),
+            )]),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("inline-secret"), "{debug}");
+        assert!(!debug.contains("map-secret"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
+    }
+}

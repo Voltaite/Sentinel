@@ -348,6 +348,28 @@ impl AlertForwarder for SyslogSender {
     }
 }
 
+impl SyslogSender {
+    /// Queue one rule-failure alert. Never blocks; a full or closed queue is
+    /// logged here so the scheduler's alert sink stays synchronous.
+    pub fn forward_rule_alert(&self, alert: &RuleAlert) {
+        let out = rule_outbound(&self.sensor_id, alert);
+        if let Err(reason) = self.enqueue(out) {
+            match reason {
+                EnqueueError::QueueFull => warn!(
+                    target: "sentinel::syslog",
+                    "rule failure alert for {} was dropped (syslog queue full)",
+                    alert.source
+                ),
+                EnqueueError::Closed => warn!(
+                    target: "sentinel::syslog",
+                    "rule failure alert for {} was dropped (syslog sender already stopped)",
+                    alert.source
+                ),
+            }
+        }
+    }
+}
+
 /// Syslog version of [`crate::rules::RuleAlertSink`]: the third consecutive
 /// rule-update failure lands on the collector as well as in `rule_updates`.
 pub struct SyslogRuleAlertSink {
@@ -365,21 +387,7 @@ impl SyslogRuleAlertSink {
 impl RuleAlertSink for SyslogRuleAlertSink {
     fn deliver<'a>(&'a self, alert: &'a RuleAlert) -> AlertFuture<'a> {
         Box::pin(async move {
-            let out = rule_outbound(&self.sender.sensor_id, alert);
-            if let Err(reason) = self.sender.enqueue(out) {
-                match reason {
-                    EnqueueError::QueueFull => warn!(
-                        target: "sentinel::syslog",
-                        "rule failure alert for {} was dropped (syslog queue full)",
-                        alert.source
-                    ),
-                    EnqueueError::Closed => warn!(
-                        target: "sentinel::syslog",
-                        "rule failure alert for {} was dropped (syslog sender already stopped)",
-                        alert.source
-                    ),
-                }
-            }
+            self.sender.forward_rule_alert(alert);
         })
     }
 }

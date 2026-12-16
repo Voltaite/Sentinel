@@ -1,0 +1,120 @@
+import fs from 'node:fs';
+
+import { expect, type Page } from '@playwright/test';
+
+import { insertAlert, type SeedAlert } from './ch';
+import { LIVE_ALERT } from './seed-data';
+import type { E2EState } from './types';
+
+export async function loginAs(
+	page: Page,
+	baseUrl: string,
+	username: string,
+	password: string
+): Promise<void> {
+	await page.goto(`${baseUrl}/alerts`);
+	await expect(page).toHaveURL(/\/login\?redirectTo=/);
+	await expect(page.locator('#username')).toBeVisible();
+	await page.locator('#username').fill(username);
+	await page.locator('#password').fill(password);
+	await page.getByRole('button', { name: '登录', exact: true }).click();
+	await expect(page).toHaveURL(/\/alerts(?:\?.*)?$/);
+	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+}
+
+export async function clickNav(page: Page, label: string): Promise<void> {
+	const link = page
+		.locator('nav[aria-label="主导航"] a:visible')
+		.filter({ hasText: label })
+		.first();
+	await link.click();
+}
+
+export async function waitForAlertRow(page: Page, signature: string): Promise<void> {
+	await expect(page.locator('main li button').filter({ hasText: signature }).first()).toBeVisible();
+	await expect(page.getByText('正在加载告警…')).toHaveCount(0);
+}
+
+export async function openAlertDrawer(page: Page, signature: string) {
+	const row = page.locator('main li button').filter({ hasText: signature }).first();
+	await expect(row).toBeVisible();
+	await row.click();
+	const drawer = page.getByRole('dialog', { name: '告警详情' });
+	await expect(drawer).toBeVisible();
+	await expect(drawer.getByRole('heading', { name: signature })).toBeVisible();
+	return drawer;
+}
+
+export async function selectSettingsGroup(page: Page, label: string): Promise<void> {
+	await page.getByRole('tab').filter({ hasText: label }).first().click();
+}
+
+export async function selectSettingsTab(page: Page, label: string): Promise<void> {
+	await page.getByRole('tab').filter({ hasText: label }).first().click();
+}
+
+export function syslogHostInput(page: Page) {
+	return page.locator('label').filter({ hasText: 'syslog.host' }).locator('input').first();
+}
+
+export async function saveSettingsDraft(page: Page): Promise<void> {
+	const button = page.getByRole('button', { name: '保存草稿（PATCH）' });
+	await expect(button).toBeEnabled();
+	const [response] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				res.url().endsWith('/api/v1/settings') && res.request().method() === 'PATCH'
+		),
+		button.click()
+	]);
+	expect(response.status(), 'PATCH /api/v1/settings').toBe(200);
+	await expect(page.getByText(/草稿已保存/).first()).toBeVisible();
+}
+
+export async function applySettingsFromBanner(page: Page): Promise<Record<string, unknown>> {
+	const button = page.getByRole('button', { name: /应用配置（POST \/settings\/apply）/ });
+	await expect(button).toBeVisible();
+	const [response] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				res.url().includes('/api/v1/settings/apply') && res.request().method() === 'POST'
+		),
+		button.click()
+	]);
+	expect(response.status(), 'POST /api/v1/settings/apply').toBe(200);
+	return (await response.json()) as Record<string, unknown>;
+}
+
+export async function fetchJson(page: Page, url: string): Promise<Record<string, unknown>> {
+	const response = await page.request.get(url);
+	expect(response.status(), `GET ${url}`).toBe(200);
+	return (await response.json()) as Record<string, unknown>;
+}
+
+/** Insert the live alert used by the SSE test with a timestamp at call time. */
+export async function insertLiveAlert(state: E2EState, overrides: Partial<SeedAlert> = {}): Promise<void> {
+	const alert: SeedAlert = {
+		ts: new Date(),
+		alertId: LIVE_ALERT.alertId,
+		flowId: LIVE_ALERT.flowId,
+		signature: LIVE_ALERT.signature,
+		signatureId: LIVE_ALERT.signatureId,
+		eventType: LIVE_ALERT.eventType,
+		severity: LIVE_ALERT.severity,
+		srcIp: LIVE_ALERT.srcIp,
+		srcPort: 52000,
+		dstIp: LIVE_ALERT.dstIp,
+		dstPort: LIVE_ALERT.dstPort,
+		proto: 'TCP',
+		appProto: 'http',
+		category: 'E2E live stream test',
+		...overrides
+	};
+	// Match the seeded sensor id used by the server's EventSource stream.
+	await insertAlert(state.clickhouse, state.dbName, { ...alert });
+}
+
+export function readDownloadedFile(downloadPath: string | null): Buffer {
+	if (!downloadPath) throw new Error('download.path() returned null');
+	return fs.readFileSync(downloadPath);
+}

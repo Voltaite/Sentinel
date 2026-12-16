@@ -36,6 +36,7 @@ async fn state(store: SqliteStore) -> AppState {
             .await
             .expect("the client is lazy and does not connect eagerly"),
     );
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
     AppState {
         auth: AuthState::new(store, config.auth.clone()),
         config: Arc::new(config),
@@ -43,6 +44,7 @@ async fn state(store: SqliteStore) -> AppState {
         started: Instant::now(),
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
+        settings,
     }
 }
 
@@ -408,9 +410,9 @@ async fn reads_are_open_to_every_role_and_settings_are_admin_only() {
         .oneshot(with_cookie(request, &admin))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["error"]["code"], "not_implemented");
+    assert_eq!(body["editable"], true);
 }
 
 #[tokio::test]
@@ -466,6 +468,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/health", &["get"]),
     ("/api/v1/sensor", &["get"]),
     ("/api/v1/alerts", &["get"]),
+    ("/api/v1/dashboard", &["get"]),
     ("/api/v1/alerts/{alert_id}", &["get"]),
     ("/api/v1/alerts/{alert_id}/related", &["get"]),
     ("/api/v1/alerts/{alert_id}/timeline", &["get"]),
@@ -486,7 +489,13 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/assets/{id}/networks", &["post"]),
     ("/api/v1/assets/{id}/networks/{network_id}", &["delete"]),
     ("/api/v1/audit", &["get"]),
-    ("/api/v1/settings", &["get", "patch"]),
+    ("/api/v1/settings", &["get", "patch", "put"]),
+    ("/api/v1/settings/apply", &["post"]),
+    ("/api/v1/settings/versions", &["get"]),
+    ("/api/v1/settings/versions/{version}", &["get"]),
+    ("/api/v1/settings/rollback", &["post"]),
+    ("/api/v1/settings/export", &["get"]),
+    ("/api/v1/settings/import", &["post"]),
     ("/api/v1/settings/syslog/test", &["post"]),
     ("/api/v1/auth/login", &["post"]),
     ("/api/v1/auth/logout", &["post"]),
@@ -638,6 +647,51 @@ async fn asset_patch_alias_and_bad_body_envelope() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = body_json(response).await;
     assert_eq!(body["error"]["field"], "body");
+
+    // `group` is trimmed and bounded to the same 256 UTF-8 bytes as the
+    // `asset_group` alert filter; blank groups normalize to null.
+    let request = json_request(
+        "POST",
+        "/api/v1/assets",
+        serde_json::json!({ "name": "trimmed-group", "asset_type": "host", "group": " 核心 " }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["group"], "核心");
+
+    let request = json_request(
+        "POST",
+        "/api/v1/assets",
+        serde_json::json!({ "name": "blank-group", "asset_type": "host", "group": "   " }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert!(body_json(response).await["group"].is_null());
+
+    let long_group = "组".repeat(86); // 258 UTF-8 bytes
+    let request = json_request(
+        "POST",
+        "/api/v1/assets",
+        serde_json::json!({ "name": "long-group", "asset_type": "host", "group": long_group }),
+    );
+    let response = app
+        .clone()
+        .oneshot(with_cookie(request, &admin))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(body["error"]["field"], "group");
 }
 
 const ALERT_API_DATABASE: &str = "sentinel_p2_api_test";
@@ -765,6 +819,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
     )
     .await
     .unwrap();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
     let app = router(AppState {
         auth: AuthState::new(sqlite, config.auth.clone()),
         config: Arc::new(config),
@@ -776,6 +831,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
         started: Instant::now(),
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
+        settings,
     });
     let admin = login(&app, "admin1").await;
 

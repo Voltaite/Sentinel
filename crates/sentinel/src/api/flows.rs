@@ -12,7 +12,7 @@ use crate::server::AppState;
 
 use super::{
     ApiError, Bind, bind_all, display_ip, parse_limit, parse_text, parse_time, parse_u64, rfc3339,
-    timed,
+    serialize_u64_as_string, timed,
 };
 
 /// One row of the `flows` table.
@@ -22,7 +22,9 @@ pub struct FlowItem {
     pub ts: String,
     /// Sensor that recorded the flow.
     pub sensor_id: String,
-    /// Suricata flow id.
+    /// Suricata flow id, as a decimal string.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    #[schema(value_type = String, example = "1234567890123456789")]
     pub flow_id: u64,
     /// Community ID flow hash.
     pub community_id: String,
@@ -79,7 +81,9 @@ pub struct EventItem {
     pub ts: String,
     /// Sensor that recorded the event.
     pub sensor_id: String,
-    /// Suricata flow id.
+    /// Suricata flow id, as a decimal string.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    #[schema(value_type = String, example = "1234567890123456789")]
     pub flow_id: u64,
     /// Source address.
     pub src_ip: String,
@@ -202,7 +206,7 @@ fn push_flow_cursor(cursor: FlowCursor, conditions: &mut Vec<String>, binds: &mu
         ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339"),
         ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339"),
         ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor"),
-        ("flow_id" = Option<u64>, Query, description = "Only this flow")
+        ("flow_id" = Option<String>, Query, description = "Only this flow (decimal u64 string)")
     ),
     responses(
         (status = 200, description = "Flows, newest first", body = FlowListResponse),
@@ -276,7 +280,7 @@ pub async fn list_flows(
         ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339"),
         ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339"),
         ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor"),
-        ("flow_id" = Option<u64>, Query, description = "Only this flow")
+        ("flow_id" = Option<String>, Query, description = "Only this flow (decimal u64 string)")
     ),
     responses(
         (status = 200, description = "Events, newest first", body = EventListResponse),
@@ -648,6 +652,65 @@ mod tests {
         assert_eq!(parsed.sensor_id, "sensor-a");
         assert!(parse_flow_cursor("1:2").is_err());
         assert!(parse_flow_cursor("1:x:s").is_err());
+    }
+
+    #[test]
+    fn flow_ids_serialize_as_decimal_strings() {
+        let flow = FlowItem {
+            ts: "2026-12-16T03:04:05.123456Z".to_owned(),
+            sensor_id: "sensor-a".to_owned(),
+            flow_id: 18_446_744_073_709_551_615,
+            community_id: "1:test".to_owned(),
+            src_ip: "10.0.0.1".to_owned(),
+            src_port: 12345,
+            dest_ip: "10.0.0.2".to_owned(),
+            dest_port: 443,
+            proto: "TCP".to_owned(),
+            app_proto: "tls".to_owned(),
+            flow_state: "closed".to_owned(),
+            bytes_toserver: 1,
+            bytes_toclient: 2,
+            packets_toserver: 1,
+            packets_toclient: 1,
+            flow_start: "2026-12-16T03:04:05.123456Z".to_owned(),
+            flow_end: "2026-12-16T03:04:06.123456Z".to_owned(),
+            pcap_ref: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(flow).unwrap()["flow_id"],
+            "18446744073709551615"
+        );
+        let event = EventItem {
+            kind: "dns".to_owned(),
+            ts: "2026-12-16T03:04:05.123456Z".to_owned(),
+            sensor_id: "sensor-a".to_owned(),
+            flow_id: 1_234_567_890_123_456_789,
+            src_ip: "10.0.0.1".to_owned(),
+            src_port: 12345,
+            dest_ip: "10.0.0.2".to_owned(),
+            dest_port: 53,
+            proto: "UDP".to_owned(),
+            app_proto: "dns".to_owned(),
+            query: None,
+            query_type: None,
+            rcode: None,
+            answers: None,
+            sni: None,
+            tls_version: None,
+            ja3: None,
+            ja4: None,
+            subject: None,
+            issuer: None,
+            hostname: None,
+            url: None,
+            method: None,
+            user_agent: None,
+            status: None,
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap()["flow_id"],
+            "1234567890123456789"
+        );
     }
 
     #[test]

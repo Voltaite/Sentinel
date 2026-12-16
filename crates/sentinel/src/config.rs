@@ -140,6 +140,36 @@ pub const DEFAULT_AUTH_PASSWORD_MIN_LENGTH: u32 = 8;
 pub const MAX_AUTH_SESSION_TTL_MINUTES: u64 = 525_600;
 /// Upper bound for `auth.token_ttl_days` and per-token `ttl_days` (ten years).
 pub const MAX_AUTH_TOKEN_TTL_DAYS: u64 = 3_650;
+/// Upper bound for `syslog.queue_capacity` (bounded channel allocation).
+pub const MAX_SYSLOG_QUEUE_CAPACITY: u64 = 1_000_000;
+/// Upper bound for `syslog.timeout_ms`.
+pub const MAX_SYSLOG_TIMEOUT_MS: u64 = 300_000;
+/// Upper bound for `syslog.retry_attempts`.
+pub const MAX_SYSLOG_RETRY_ATTEMPTS: u32 = 64;
+/// Upper bound for `syslog.retry_backoff_ms`.
+pub const MAX_SYSLOG_RETRY_BACKOFF_MS: u64 = 300_000;
+/// Upper bound for `ingest.queue_capacity`.
+pub const MAX_INGEST_QUEUE_CAPACITY: u64 = 10_000_000;
+/// Upper bound for `ingest.eve_max_line_bytes` (256 MiB).
+pub const MAX_EVE_LINE_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound for `capture.threads`.
+pub const MAX_CAPTURE_THREADS: u32 = 1024;
+/// Upper bound for `pcap.retention_days`.
+pub const MAX_RETENTION_DAYS: u32 = 36_500;
+/// Upper bound for `pcap.extract_before_sec` / `extract_after_sec`.
+pub const MAX_PCAP_WINDOW_SECS: u32 = 86_400;
+/// Upper bound for array/list configuration keys.
+pub const MAX_CONFIG_LIST_ITEMS: usize = 1024;
+/// Upper bound for `rules.sources` entries.
+pub const MAX_RULE_SOURCES: usize = 64;
+/// Upper bound for one rule source URL.
+pub const MAX_RULE_URL_LENGTH: usize = 2048;
+/// Upper bound for `syslog.alert_url_template`.
+pub const MAX_SYSLOG_TEMPLATE_LENGTH: usize = 4096;
+/// Upper bound for a hostname/address string.
+pub const MAX_HOST_LENGTH: usize = 255;
+/// Upper bound for a write-only secret value.
+pub const MAX_SECRET_LENGTH: usize = 4096;
 
 /// Default Suricata binary.
 pub const DEFAULT_SURICATA_BINARY: &str = "/usr/bin/suricata";
@@ -1151,6 +1181,11 @@ impl Config {
         if self.capture.threads == 0 {
             problems.push("capture.threads: must be greater than 0".to_owned());
         }
+        if self.capture.threads > MAX_CAPTURE_THREADS {
+            problems.push(format!(
+                "capture.threads: must be at most {MAX_CAPTURE_THREADS}"
+            ));
+        }
         if self.capture.ring_dir.as_os_str().is_empty() {
             problems.push("capture.ring_dir: must not be empty".to_owned());
         }
@@ -1159,6 +1194,26 @@ impl Config {
         }
         if self.ingest.queue_capacity == 0 {
             problems.push("ingest.queue_capacity: must be greater than 0".to_owned());
+        }
+        if self.ingest.queue_capacity > MAX_INGEST_QUEUE_CAPACITY {
+            problems.push(format!(
+                "ingest.queue_capacity: must be at most {MAX_INGEST_QUEUE_CAPACITY}"
+            ));
+        }
+        if self.ingest.eve_max_line_bytes > MAX_EVE_LINE_BYTES {
+            problems.push(format!(
+                "ingest.eve_max_line_bytes: must be at most {MAX_EVE_LINE_BYTES}"
+            ));
+        }
+        if self.ingest.accept_uids.len() > MAX_CONFIG_LIST_ITEMS {
+            problems.push(format!(
+                "ingest.accept_uids: must have at most {MAX_CONFIG_LIST_ITEMS} entries"
+            ));
+        }
+        if self.sensor.home_net.len() > MAX_CONFIG_LIST_ITEMS {
+            problems.push(format!(
+                "sensor.home_net: must have at most {MAX_CONFIG_LIST_ITEMS} entries"
+            ));
         }
 
         if self
@@ -1174,6 +1229,21 @@ impl Config {
         }
         if self.pcap.retention_days == 0 {
             problems.push("pcap.retention_days: must be greater than 0".to_owned());
+        }
+        if self.pcap.retention_days > MAX_RETENTION_DAYS {
+            problems.push(format!(
+                "pcap.retention_days: must be at most {MAX_RETENTION_DAYS}"
+            ));
+        }
+        if self.pcap.extract_before_sec > MAX_PCAP_WINDOW_SECS {
+            problems.push(format!(
+                "pcap.extract_before_sec: must be at most {MAX_PCAP_WINDOW_SECS}"
+            ));
+        }
+        if self.pcap.extract_after_sec > MAX_PCAP_WINDOW_SECS {
+            problems.push(format!(
+                "pcap.extract_after_sec: must be at most {MAX_PCAP_WINDOW_SECS}"
+            ));
         }
         if self.pcap.max_bytes == 0 {
             problems.push("pcap.max_bytes: must be greater than 0".to_owned());
@@ -1194,23 +1264,53 @@ impl Config {
         if self.syslog.host.trim().is_empty() {
             problems.push("syslog.host: must not be empty".to_owned());
         }
+        if self.syslog.host.len() > MAX_HOST_LENGTH {
+            problems.push(format!(
+                "syslog.host: must be at most {MAX_HOST_LENGTH} characters"
+            ));
+        }
         if self.syslog.port == 0 {
             problems.push("syslog.port: must be greater than 0".to_owned());
         }
         if self.syslog.queue_capacity == 0 {
             problems.push("syslog.queue_capacity: must be greater than 0".to_owned());
         }
+        if self.syslog.queue_capacity > MAX_SYSLOG_QUEUE_CAPACITY {
+            problems.push(format!(
+                "syslog.queue_capacity: must be at most {MAX_SYSLOG_QUEUE_CAPACITY}"
+            ));
+        }
         if self.syslog.timeout_ms == 0 {
             problems.push("syslog.timeout_ms: must be greater than 0".to_owned());
+        }
+        if self.syslog.timeout_ms > MAX_SYSLOG_TIMEOUT_MS {
+            problems.push(format!(
+                "syslog.timeout_ms: must be at most {MAX_SYSLOG_TIMEOUT_MS}"
+            ));
         }
         if self.syslog.alert_url_template.trim().is_empty() {
             problems.push("syslog.alert_url_template: must not be empty".to_owned());
         }
+        if self.syslog.alert_url_template.len() > MAX_SYSLOG_TEMPLATE_LENGTH {
+            problems.push(format!(
+                "syslog.alert_url_template: must be at most {MAX_SYSLOG_TEMPLATE_LENGTH} characters"
+            ));
+        }
         if self.syslog.retry_attempts == 0 {
             problems.push("syslog.retry_attempts: must be greater than 0".to_owned());
         }
+        if self.syslog.retry_attempts > MAX_SYSLOG_RETRY_ATTEMPTS {
+            problems.push(format!(
+                "syslog.retry_attempts: must be at most {MAX_SYSLOG_RETRY_ATTEMPTS}"
+            ));
+        }
         if self.syslog.retry_backoff_ms == 0 {
             problems.push("syslog.retry_backoff_ms: must be greater than 0".to_owned());
+        }
+        if self.syslog.retry_backoff_ms > MAX_SYSLOG_RETRY_BACKOFF_MS {
+            problems.push(format!(
+                "syslog.retry_backoff_ms: must be at most {MAX_SYSLOG_RETRY_BACKOFF_MS}"
+            ));
         }
         if self.syslog.tls_cert.is_some() != self.syslog.tls_key.is_some() {
             problems.push(
@@ -1244,6 +1344,16 @@ impl Config {
         if self.auth.login_lockout_secs == 0 {
             problems.push("auth.login_lockout_secs: must be greater than 0".to_owned());
         }
+        if self.auth.trusted_proxies.len() > MAX_CONFIG_LIST_ITEMS {
+            problems.push(format!(
+                "auth.trusted_proxies: must have at most {MAX_CONFIG_LIST_ITEMS} entries"
+            ));
+        }
+        if self.storage.clickhouse.password.len() > MAX_SECRET_LENGTH {
+            problems.push(format!(
+                "storage.clickhouse.password: must be at most {MAX_SECRET_LENGTH} characters"
+            ));
+        }
         for (index, proxy) in self.auth.trusted_proxies.iter().enumerate() {
             if parse_ip_network(proxy).is_none() {
                 problems.push(format!(
@@ -1274,10 +1384,7 @@ impl Config {
         if !(self.storage.clickhouse.url.starts_with("http://")
             || self.storage.clickhouse.url.starts_with("https://"))
         {
-            problems.push(format!(
-                "storage.clickhouse.url: {:?} must start with http:// or https://",
-                self.storage.clickhouse.url
-            ));
+            problems.push("storage.clickhouse.url: must start with http:// or https://".to_owned());
         }
         if url_has_userinfo(&self.storage.clickhouse.url) {
             problems.push(
@@ -1382,6 +1489,11 @@ impl Config {
         if self.rules.reload_settle_ms == 0 {
             problems.push("rules.reload_settle_ms: must be greater than 0".to_owned());
         }
+        if self.rules.sources.len() > MAX_RULE_SOURCES {
+            problems.push(format!(
+                "rules.sources: must have at most {MAX_RULE_SOURCES} entries"
+            ));
+        }
         let mut seen_sources = std::collections::HashSet::new();
         let mut seen_slugs = std::collections::HashSet::new();
         for (index, source) in self.rules.sources.iter().enumerate() {
@@ -1404,6 +1516,30 @@ impl Config {
             if source.auth_key.as_deref().is_some_and(str::is_empty) {
                 problems.push(format!(
                     "rules.sources[{index}].auth_key: must not be empty when set"
+                ));
+            }
+            if source
+                .auth_key
+                .as_ref()
+                .is_some_and(|key| key.len() > MAX_SECRET_LENGTH)
+            {
+                problems.push(format!(
+                    "rules.sources[{index}].auth_key: must be at most {MAX_SECRET_LENGTH} characters"
+                ));
+            }
+            if source.url.len() > MAX_RULE_URL_LENGTH {
+                problems.push(format!(
+                    "rules.sources[{index}].url: must be at most {MAX_RULE_URL_LENGTH} characters"
+                ));
+            }
+            if url_has_userinfo(&source.url) {
+                problems.push(format!(
+                    "rules.sources[{index}].url: must not embed credentials; use rules.sources[{index}].auth_key"
+                ));
+            }
+            if url_has_sensitive_query(&source.url) {
+                problems.push(format!(
+                    "rules.sources[{index}].url: query must not carry credential/secret parameters; use rules.sources[{index}].auth_key"
                 ));
             }
             let scheme_ok = source.url.starts_with("https://")
@@ -1469,28 +1605,109 @@ pub fn parse_time_of_day(value: &str) -> Option<u32> {
     Some(hour * 3600 + minute * 60)
 }
 
+/// URL safe for persistence, diffs, exports and Debug output: userinfo and
+/// credential-looking query parameters are removed; benign query parameters
+/// and the path are kept.
+#[must_use]
+pub fn sanitize_rule_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.split('#').next().unwrap_or(url).to_owned();
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    let tail = &rest[authority_end..];
+    let (path, query) = match tail.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (tail, None),
+    };
+    let mut sanitized = format!("{scheme}://{authority}{path}");
+    if let Some(query) = query {
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty() && !is_sensitive_query_pair(pair))
+            .collect();
+        if !kept.is_empty() {
+            sanitized.push('?');
+            sanitized.push_str(&kept.join("&"));
+        }
+    }
+    sanitized
+}
+
+fn is_sensitive_query_pair(pair: &str) -> bool {
+    let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+    let decoded = percent_decode(key).to_ascii_lowercase();
+    [
+        "auth",
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "sig",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| decoded.contains(needle))
+}
+
+fn url_has_sensitive_query(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once('?') else {
+        return false;
+    };
+    let query = rest.split('#').next().unwrap_or(rest);
+    query
+        .split('&')
+        .any(|pair| !pair.is_empty() && is_sensitive_query_pair(pair))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// URL safe for Debug output: strip query/fragment and userinfo.
 fn redact_source_url(url: &str) -> String {
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    let without_query = without_fragment
+    sanitize_rule_url(url)
         .split('?')
         .next()
-        .unwrap_or(without_fragment);
-    let Some((scheme, rest)) = without_query.split_once("://") else {
-        return without_query.to_owned();
-    };
-    let end = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..end];
-    match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://{host}{}", &rest[end..]),
-        None => without_query.to_owned(),
-    }
+        .unwrap_or(url)
+        .to_owned()
 }
 
 /// File-name slug used for a source's cached payload. Mirrors
 /// `rules::source::slug`; duplicated here so configuration validation does not
 /// depend on the rules module.
-fn rule_source_slug(name: &str) -> String {
+pub(crate) fn rule_source_slug(name: &str) -> String {
     name.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
@@ -2001,5 +2218,80 @@ mod tests {
         let reparsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(reparsed, schema);
         assert!(schema["properties"].get("storage").is_some());
+    }
+    #[test]
+    fn rule_source_urls_reject_credentials_and_sanitize_them() {
+        let userinfo = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"x\"\nurl = \"https://user:pw@example.test/a.rules\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            userinfo.to_string().contains("must not embed credentials"),
+            "{userinfo}"
+        );
+        let query = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"x\"\nurl = \"https://example.test/a.rules?auth_key=leak\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            query.to_string().contains("credential/secret parameters"),
+            "{query}"
+        );
+        let encoded = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"x\"\nurl = \"https://example.test/a.rules?%61uth=leak\"\n",
+        )
+        .unwrap_err();
+        assert!(encoded.to_string().contains("credential/secret parameters"));
+
+        let benign = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"x\"\nurl = \"https://example.test/a.rules?format=rules\"\n",
+        )
+        .unwrap();
+        assert!(benign.rules.sources[0].url.contains("format=rules"));
+        assert_eq!(
+            sanitize_rule_url(
+                "https://user:pw@example.test/a.rules?auth_key=leak&format=rules#frag"
+            ),
+            "https://example.test/a.rules?format=rules"
+        );
+        let colliding = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"et.open\"\nurl = \"https://example.test/a.rules\"\n\
+             [[rules.sources]]\nname = \"et-open\"\nurl = \"https://example.test/b.rules\"\n",
+        )
+        .unwrap_err();
+        assert!(colliding.to_string().contains("collides"), "{colliding}");
+    }
+
+    #[test]
+    fn oversized_values_are_rejected() {
+        for (snippet, field) in [
+            (
+                "[syslog]\nqueue_capacity = 1000001\n",
+                "syslog.queue_capacity",
+            ),
+            ("[syslog]\ntimeout_ms = 300001\n", "syslog.timeout_ms"),
+            ("[syslog]\nretry_attempts = 65\n", "syslog.retry_attempts"),
+            (
+                "[syslog]\nretry_backoff_ms = 300001\n",
+                "syslog.retry_backoff_ms",
+            ),
+            ("[capture]\nthreads = 1025\n", "capture.threads"),
+            (
+                "[ingest]\nqueue_capacity = 10000001\n",
+                "ingest.queue_capacity",
+            ),
+            (
+                "[ingest]\neve_max_line_bytes = 268435457\n",
+                "ingest.eve_max_line_bytes",
+            ),
+            ("[pcap]\nretention_days = 36501\n", "pcap.retention_days"),
+            (
+                "[pcap]\nextract_before_sec = 86401\n",
+                "pcap.extract_before_sec",
+            ),
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(err.to_string().contains(field), "{snippet}: {err}");
+        }
     }
 }

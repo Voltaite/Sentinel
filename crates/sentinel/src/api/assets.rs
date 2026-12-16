@@ -18,7 +18,7 @@ use crate::enrich::asset::{
 use crate::server::AppState;
 
 use super::ApiError;
-use super::alerts::body_error;
+use super::alerts::{MAX_ASSET_GROUP_BYTES, body_error};
 
 /// One network assigned to an asset.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
@@ -108,10 +108,27 @@ impl AssetRequest {
         if name.is_empty() {
             return Err(ApiError::invalid_argument("name", "name must not be empty"));
         }
+        let group = match self.group {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if trimmed.len() > MAX_ASSET_GROUP_BYTES {
+                        return Err(ApiError::invalid_argument(
+                            "group",
+                            format!("group must be at most {MAX_ASSET_GROUP_BYTES} bytes"),
+                        ));
+                    }
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => None,
+        };
         Ok(NewAsset {
             name: name.to_owned(),
             asset_type,
-            group: self.group,
+            group,
             owner: self.owner,
             criticality,
             tags: self.tags.unwrap_or_default(),

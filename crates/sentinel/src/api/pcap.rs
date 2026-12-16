@@ -18,7 +18,9 @@ use utoipa::ToSchema;
 use crate::auth::{ClientIp, Principal};
 use crate::server::AppState;
 
-use super::{ApiError, Bind, bind_all, parse_limit, parse_text, rfc3339, timed};
+use super::{
+    ApiError, Bind, bind_all, parse_limit, parse_text, rfc3339, serialize_u64_as_string, timed,
+};
 
 /// Rows read when the caller does not page.
 const PCAP_DEFAULT_LIMIT: u32 = 50;
@@ -30,7 +32,9 @@ pub struct PcapItem {
     pub ts: String,
     /// Sensor that captured the traffic.
     pub sensor_id: String,
-    /// Suricata flow id.
+    /// Suricata flow id, as a decimal string.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    #[schema(value_type = String, example = "1234567890123456789")]
     pub flow_id: u64,
     /// Signature of the triggering alert.
     pub signature_id: u32,
@@ -105,8 +109,8 @@ const PCAP_COLUMNS: &str = "ts, sensor_id, flow_id, signature_id, path, size, \
     path = "/api/v1/pcap",
     tag = "pcap",
     params(
-        ("flow_id" = Option<u64>, Query, description = "Only rows for this flow"),
-        ("alert_id" = Option<u64>, Query, description = "Resolve the alert's flow first, then list its captures. The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list"),
+        ("flow_id" = Option<String>, Query, description = "Only rows for this flow (decimal u64 string)"),
+        ("alert_id" = Option<String>, Query, description = "Resolve the alert's flow first, then list its captures (decimal u64 string). The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list"),
         ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor; also disables the default 7-day window for `alert_id`"),
         ("limit" = Option<u32>, Query, description = "Page size, 1-500 (default 50)", minimum = 1, maximum = 500),
         ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page")
@@ -211,7 +215,7 @@ pub async fn list_pcap(
         None
     };
 
-    let flows_dir = state.config.pcap.flows_dir.clone();
+    let flows_dir = state.settings.pcap_flows_dir();
     Ok(Json(PcapListResponse {
         items: rows
             .into_iter()
@@ -231,7 +235,7 @@ pub async fn list_pcap(
     path = "/api/v1/pcap/{flow_id}",
     tag = "pcap",
     params(
-        ("flow_id" = u64, Path, description = "Suricata flow id"),
+        ("flow_id" = String, Path, description = "Suricata flow id as a decimal string (full u64)"),
         ("sensor_id" = Option<String>, Query, description = "Disambiguate when more than one sensor saw the flow")
     ),
     responses(
@@ -279,7 +283,8 @@ pub async fn download_pcap(
         .next()
         .ok_or_else(|| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
 
-    let (file, size) = open_capture(&state.config.pcap.flows_dir, &row.path, flow_id).await?;
+    let flows_dir = state.settings.pcap_flows_dir();
+    let (file, size) = open_capture(&flows_dir, &row.path, flow_id).await?;
 
     super::audit(
         &state,
@@ -488,6 +493,25 @@ mod tests {
             parse_pcap_cursor("1:2:3:sensor:b").unwrap().sensor_id,
             "sensor:b"
         );
+    }
+
+    #[test]
+    fn pcap_flow_ids_serialize_as_decimal_strings() {
+        let item = PcapItem {
+            ts: "2026-12-16T03:04:05.123456Z".to_owned(),
+            sensor_id: "sensor-a".to_owned(),
+            flow_id: 1_234_567_890_123_456_789,
+            signature_id: 9001,
+            path: "2026/12/16/1.pcap.zst".to_owned(),
+            size: 10,
+            sha256: "00".repeat(32),
+            first_pkt_ts: "2026-12-16T03:04:05.123456Z".to_owned(),
+            last_pkt_ts: "2026-12-16T03:04:06.123456Z".to_owned(),
+            packets: 3,
+            truncated: false,
+        };
+        let value = serde_json::to_value(item).unwrap();
+        assert_eq!(value["flow_id"], "1234567890123456789");
     }
 
     #[test]

@@ -287,6 +287,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dashboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Dashboard aggregates for every cockpit module.
+         * @description Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
+         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,
+         *     `dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility
+         *     parameter `q`) and reuses its parser and validator.
+         */
+        get: operations["get_dashboard"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events/{event_type}": {
         parameters: {
             query?: never;
@@ -507,15 +530,84 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Current configuration, read-only. */
+        /** Current configuration summary, desired/applied state and drift. */
         get: operations["get_settings"];
+        /** Alias of PATCH for clients that send the whole editable document (PLAN §7.4). */
+        put: operations["replace_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Save a validated desired-state edit (partial merge); apply explicitly. */
+        patch: operations["patch_settings"];
+        trace?: never;
+    };
+    "/api/v1/settings/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate desired state, generate runtime files, record a version and apply. */
+        post: operations["apply_settings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export the applied configuration as sanitized TOML (secrets are omitted). */
+        get: operations["export_settings"];
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        /** Writing configuration from the API is not implemented yet. */
-        patch: operations["patch_settings"];
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate an imported configuration, store it as desired state and apply it. */
+        post: operations["import_settings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore desired state from an applied/superseded version and apply it. */
+        post: operations["rollback_settings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/settings/syslog/test": {
@@ -529,13 +621,46 @@ export interface paths {
         put?: never;
         /**
          * Send one test message to the configured syslog collector.
-         * @description Builds a throwaway [`crate::syslog::SyslogSender`] directly from the current
-         *     `[syslog]` section, so the test exercises exactly the TLS/transport settings
-         *     the forwarder would use without starting a second [`crate::syslog::SyslogService`]
-         *     (which would send an extra message when `send_test_on_start` is set). The
-         *     outcome (success or failure) is written to `audit_log` as the row's result.
+         * @description Builds a throwaway [`crate::syslog::SyslogSender`] directly from the
+         *     currently applied `[syslog]` section, so the test exercises exactly the
+         *     TLS/transport settings the forwarder uses without starting a second
+         *     service. The outcome (success or failure) is written to `audit_log`.
          */
         post: operations["test_syslog"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Recent configuration versions, newest first. */
+        get: operations["list_settings_versions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One configuration version with its non-secret snapshot and diff. */
+        get: operations["get_settings_version"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -650,10 +775,11 @@ export interface components {
             /** @description Sentinel event type (`scan_probe`, ...). */
             event_type: string;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, rendered as a decimal string because a flow id is a
+             *     full `u64` and JavaScript numbers lose precision above 2^53.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description First MITRE tactic id. */
             mitre_tactic_id: string;
             /** @description First MITRE tactic name. */
@@ -771,10 +897,10 @@ export interface components {
             /** @description Alert the timeline was built from, as a decimal string. */
             alert_id: string;
             /**
-             * Format: int64
-             * @description Flow id whose events were merged.
+             * @description Flow id whose events were merged, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description Events, oldest first. */
             items: components["schemas"]["TimelineEntry"][];
             /** @description Sensor of the alert. */
@@ -921,6 +1047,58 @@ export interface components {
              */
             uptime_seconds: number;
         };
+        /** @description `GET /api/v1/dashboard` response. */
+        DashboardResponse: {
+            /**
+             * Format: int64
+             * @description Total alerts across all event types, for pie/donut percentages.
+             */
+            event_type_total: number;
+            /**
+             * @description Event type distribution and statistics (one row per type, total in
+             *     [`DashboardResponse::event_type_total`]).
+             */
+            event_types: components["schemas"]["EventTypeStats"][];
+            /** @description Newest alerts for the event table. */
+            recent_events: components["schemas"]["RecentEvent"][];
+            /** @description Top attack relations for the Sankey diagram. */
+            sankey: components["schemas"]["SankeyData"];
+            /** @description Top 10 threat sources. */
+            top_sources: components["schemas"]["SourceRankItem"][];
+            /** @description Top 10 victim targets. */
+            top_targets: components["schemas"]["TargetRankItem"][];
+            /** @description Alert count time series, oldest bucket first. */
+            trend: components["schemas"]["TrendPoint"][];
+            /** @description Effective time window, trend bucket size and comparison window. */
+            window: components["schemas"]["DashboardWindow"];
+            /** @description Workbench: totals, pending count and triage progress. */
+            workbench: components["schemas"]["Workbench"];
+        };
+        /**
+         * @description Effective dashboard time window (all timestamps UTC RFC 3339). These are
+         *     exactly the bounds used in every ClickHouse query.
+         */
+        DashboardWindow: {
+            /**
+             * Format: int32
+             * @description Trend bucket width in seconds (60, 300, 900, 3600, 21600, 86400 or 604800).
+             */
+            bucket_seconds: number;
+            /**
+             * @description Inclusive lower bound. Defaults to `to - 24h` when omitted.
+             * @example 2026-12-14T00:00:00.000000Z
+             */
+            from: string;
+            /** @description Inclusive lower bound of the comparison window. */
+            previous_from: string;
+            /** @description Exclusive upper bound of the comparison window. */
+            previous_to: string;
+            /**
+             * @description Exclusive upper bound. Defaults to the current time when omitted.
+             * @example 2026-12-15T00:00:00.000000Z
+             */
+            to: string;
+        };
         /** @description Machine readable error code plus a human readable message. */
         ErrorDetail: {
             /**
@@ -961,10 +1139,10 @@ export interface components {
              */
             dest_port: number;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description HTTP `Host`. */
             hostname?: string | null;
             /** @description Certificate issuer. */
@@ -1019,6 +1197,47 @@ export interface components {
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
         };
+        /** @description Event type distribution and comparison statistics. */
+        EventTypeStats: {
+            /**
+             * Format: int64
+             * @description Alert count in the current window.
+             */
+            alert_count: number;
+            /**
+             * Format: double
+             * @description `(alert_count - previous_count) / previous_count`; `null` when the
+             *     preceding window has no alerts of this type.
+             */
+            change_rate?: number | null;
+            /** @description Sentinel event type (`scan_probe`, ...). */
+            event_type: string;
+            /**
+             * Format: int64
+             * @description Alerts with any non-`open` triage status.
+             */
+            handled_count: number;
+            /**
+             * Format: double
+             * @description `handled_count / alert_count`, 0.0..=1.0.
+             */
+            handled_rate: number;
+            /**
+             * Format: int64
+             * @description Alerts with `severity = 1`.
+             */
+            high_count: number;
+            /**
+             * Format: int64
+             * @description Alert count for this type in the preceding window of equal length.
+             */
+            previous_count: number;
+            /**
+             * Format: double
+             * @description Share of all matching alerts, 0.0..=1.0.
+             */
+            share: number;
+        };
         /** @description One row of the `flows` table. */
         FlowItem: {
             /** @description Application protocol. */
@@ -1045,10 +1264,10 @@ export interface components {
             /** @description Last packet of the flow. */
             flow_end: string;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description First packet of the flow. */
             flow_start: string;
             /** @description Suricata flow state (`new`, `established`, `closed`, ...). */
@@ -1231,10 +1450,10 @@ export interface components {
             /** @description Timestamp of the first packet in the file. */
             first_pkt_ts: string;
             /**
-             * Format: int64
-             * @description Suricata flow id.
+             * @description Suricata flow id, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description Timestamp of the last packet in the file. */
             last_pkt_ts: string;
             /**
@@ -1332,6 +1551,43 @@ export interface components {
              * @description New `.pcap.zst` files written.
              */
             written_files: number;
+        };
+        /** @description One row of the recent event table. */
+        RecentEvent: {
+            /**
+             * @description Suricata alert id as a decimal string.
+             * @example 1234567890123456789
+             */
+            alert_id: string;
+            /** @description Destination address. */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dst_port: number;
+            /** @description Sentinel event type. */
+            event_type: string;
+            /** @description Transport protocol. */
+            proto: string;
+            /**
+             * Format: int32
+             * @description Rule severity, 1 = high.
+             */
+            severity: number;
+            /** @description Rule description (`signature`). */
+            signature: string;
+            /** @description Source address. */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Source port.
+             */
+            src_port: number;
+            /** @description `open`, `acknowledged`, `closed` or `false_positive`. */
+            status: string;
+            /** @description Event time, UTC, microsecond precision. */
+            ts: string;
         };
         /**
          * @description A user role. Ordering is `viewer < analyst < admin`, which the RBAC checks
@@ -1456,6 +1712,45 @@ export interface components {
             version?: string | null;
         };
         /**
+         * @description Sankey graph for top attack relations:
+         *     source -> event type -> target -> asset group.
+         */
+        SankeyData: {
+            /** @description Aggregated directed links. */
+            links: components["schemas"]["SankeyLink"][];
+            /** @description Deduplicated nodes. */
+            nodes: components["schemas"]["SankeyNode"][];
+            /**
+             * @description True when more than 100 `(source, event_type, target)` relations
+             *     matched and only the top 100 are included.
+             */
+            truncated: boolean;
+        };
+        /** @description One Sankey directed link. */
+        SankeyLink: {
+            /** @description Source node id. */
+            source: string;
+            /** @description Target node id. */
+            target: string;
+            /**
+             * Format: int64
+             * @description Aggregated alert count.
+             */
+            value: number;
+        };
+        /** @description One Sankey node. */
+        SankeyNode: {
+            /** @description Stable node id (`src:...`, `type:...`, `target:...`, `group:...`). */
+            id: string;
+            /** @description `source`, `event_type`, `target` or `asset_group`. */
+            kind: string;
+            /**
+             * @description Display label. The asset group label is the group name, or `未分组`
+             *     when the destination matched no asset group.
+             */
+            label: string;
+        };
+        /**
          * @description What a token may do, independent of its owner's role.
          * @enum {string}
          */
@@ -1492,11 +1787,385 @@ export interface components {
             /** @description The signed-in user. */
             user: components["schemas"]["MeResponse"];
         };
+        /** @description `POST /api/v1/settings/apply` (and rollback/import) response. */
+        SettingsApplyResponse: {
+            /** @description Config keys applied to live runtime components. */
+            applied_runtime: string[];
+            /** @description Diff against the previous applied configuration. */
+            diff: string;
+            /** @description Whether desired still differs from the applied version. */
+            draft_pending: boolean;
+            /** @description Drift state after apply (normally false). */
+            drift: boolean;
+            /** @description Per-file drift detail after apply. */
+            drift_files: components["schemas"]["SettingsFileState"][];
+            /** @description Generated files written by this version. */
+            files: components["schemas"]["SettingsFileHash"][];
+            /** @description Human readable summary. */
+            message: string;
+            /** @description Config keys whose change still needs a restart. */
+            needs_restart: string[];
+            /**
+             * Format: int64
+             * @description Version restored by a rollback; `null` for apply/import.
+             */
+            source_version?: number | null;
+            /** @description `applied`. */
+            status: string;
+            /**
+             * Format: int64
+             * @description New version number.
+             */
+            version: number;
+        };
+        /** @description `GET /api/v1/settings/export` response. */
+        SettingsExportResponse: {
+            /** @description Sanitized non-secret TOML configuration. */
+            config_toml: string;
+            /** @description Export time, RFC 3339. */
+            exported_at: string;
+            /** @description Export format marker. */
+            format: string;
+            /** @description Secret key names that were configured (values are never exported). */
+            secrets_configured: string[];
+            /**
+             * Format: int64
+             * @description Applied version whose snapshot was exported, when one exists.
+             */
+            version?: number | null;
+        };
+        /** @description One generated file hash recorded by an applied version. */
+        SettingsFileHash: {
+            /** @description Absolute path of the generated file. */
+            path: string;
+            /** @description Lower-case hex SHA-256. */
+            sha256: string;
+        };
+        /** @description One generated file tracked by the last applied version and its drift. */
+        SettingsFileState: {
+            /** @description Current SHA-256 on disk, `null` when the file is missing. */
+            actual_sha256?: string | null;
+            /** @description `true` when the file is missing or differs from the applied hash. */
+            drift: boolean;
+            /** @description Whether the file exists on disk. */
+            exists: boolean;
+            /** @description SHA-256 recorded when the version was applied. */
+            expected_sha256: string;
+            /** @description Absolute path of the generated file. */
+            path: string;
+        };
+        /** @description Body of `POST /api/v1/settings/import`. */
+        SettingsImportRequest: {
+            /**
+             * @description Complete configuration TOML (snapshot from export). Bootstrap keys
+             *     (`paths.*`, `server.*`, `storage.sqlite.*`, `suricata.*`, `doctor.*`)
+             *     must match the configuration file and are rejected when changed.
+             *     Inline `storage.clickhouse.password` and `rules.sources[].auth_key`
+             *     follow the same mask rules as `secrets`: `"***"` keeps the current
+             *     value, `""` clears it and anything else sets it.
+             */
+            config_toml: string;
+            /**
+             * @description Write-only secret overrides/additions keyed by logical name, e.g.
+             *     `storage.clickhouse.password` or `rules.sources.<name>.auth_key`.
+             *     `"***"` keeps the current value, `""` clears it, anything else sets it.
+             */
+            secrets?: {
+                [key: string]: string;
+            };
+        };
+        /** @description Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`. */
+        SettingsPatch: {
+            /**
+             * @description `auth.require_auth`.
+             * @default null
+             */
+            auth_require_auth: boolean | null;
+            /**
+             * Format: int64
+             * @description `auth.session_ttl_minutes`.
+             * @default null
+             */
+            auth_session_ttl_minutes: number | null;
+            /**
+             * Format: int64
+             * @description `auth.token_ttl_days`.
+             * @default null
+             */
+            auth_token_ttl_days: number | null;
+            /**
+             * @description Effective capture interface (`capture.interface`).
+             * @default null
+             */
+            capture_interface: string | null;
+            /**
+             * @description `capture.mode`: `auto`, `af-xdp` or `af-packet`.
+             * @default null
+             */
+            capture_mode: string | null;
+            /**
+             * @description `capture.promisc`.
+             * @default null
+             */
+            capture_promisc: boolean | null;
+            /**
+             * @description `capture.ring_dir`.
+             * @default null
+             */
+            capture_ring_dir: string | null;
+            /**
+             * Format: int32
+             * @description `capture.threads`.
+             * @default null
+             */
+            capture_threads: number | null;
+            /**
+             * @description `geoip.dir`.
+             * @default null
+             */
+            geoip_dir: string | null;
+            /**
+             * @description `geoip.enabled`.
+             * @default null
+             */
+            geoip_enabled: boolean | null;
+            /**
+             * Format: int32
+             * @description `geoip.warning_days`.
+             * @default null
+             */
+            geoip_warning_days: number | null;
+            /**
+             * @description `ingest.accept_uids`.
+             * @default null
+             */
+            ingest_accept_uids: number[] | null;
+            /**
+             * Format: int64
+             * @description `ingest.eve_max_line_bytes`.
+             * @default null
+             */
+            ingest_eve_max_line_bytes: number | null;
+            /**
+             * Format: int64
+             * @description `ingest.queue_capacity`.
+             * @default null
+             */
+            ingest_queue_capacity: number | null;
+            /**
+             * Format: double
+             * @description `pcap.disk_high_watermark`.
+             * @default null
+             */
+            pcap_disk_high_watermark: number | null;
+            /**
+             * @description `pcap.enabled`.
+             * @default null
+             */
+            pcap_enabled: boolean | null;
+            /**
+             * Format: int32
+             * @description `pcap.extract_after_sec`.
+             * @default null
+             */
+            pcap_extract_after_sec: number | null;
+            /**
+             * Format: int32
+             * @description `pcap.extract_before_sec`.
+             * @default null
+             */
+            pcap_extract_before_sec: number | null;
+            /**
+             * @description `pcap.flows_dir`.
+             * @default null
+             */
+            pcap_flows_dir: string | null;
+            /**
+             * @description `pcap.full_capture_ring`.
+             * @default null
+             */
+            pcap_full_capture_ring: boolean | null;
+            /**
+             * Format: int64
+             * @description `pcap.max_bytes`.
+             * @default null
+             */
+            pcap_max_bytes: number | null;
+            /**
+             * Format: int64
+             * @description `pcap.per_flow_max_bytes`.
+             * @default null
+             */
+            pcap_per_flow_max_bytes: number | null;
+            /**
+             * Format: int32
+             * @description `pcap.retention_days`.
+             * @default null
+             */
+            pcap_retention_days: number | null;
+            /**
+             * @description `pcap.ring_dir`; empty string clears the override.
+             * @default null
+             */
+            pcap_ring_dir: string | null;
+            /**
+             * @description `rules.rules_dir`.
+             * @default null
+             */
+            rules_dir: string | null;
+            /**
+             * @description `rules.enabled`.
+             * @default null
+             */
+            rules_enabled: boolean | null;
+            /**
+             * @description `sensor.id`.
+             * @default null
+             */
+            sensor_id: string | null;
+            /**
+             * Format: int64
+             * @description `storage.clickhouse.flush_interval_ms`.
+             * @default null
+             */
+            storage_clickhouse_flush_interval_ms: number | null;
+            /**
+             * Format: int64
+             * @description `storage.clickhouse.flush_max_rows`.
+             * @default null
+             */
+            storage_clickhouse_flush_max_rows: number | null;
+            /**
+             * @description `storage.clickhouse.password`; write-only. `"***"` keeps the value,
+             *     empty string clears it.
+             * @default null
+             */
+            storage_clickhouse_password: string | null;
+            /**
+             * @description `storage.clickhouse.spool_dir`.
+             * @default null
+             */
+            storage_clickhouse_spool_dir: string | null;
+            /**
+             * Format: int64
+             * @description `storage.clickhouse.spool_max_bytes`.
+             * @default null
+             */
+            storage_clickhouse_spool_max_bytes: number | null;
+            /**
+             * Format: int64
+             * @description `storage.clickhouse.spool_max_files`.
+             * @default null
+             */
+            storage_clickhouse_spool_max_files: number | null;
+            /**
+             * @description `storage.clickhouse.url`.
+             * @default null
+             */
+            storage_clickhouse_url: string | null;
+            /**
+             * @description `storage.clickhouse.user`.
+             * @default null
+             */
+            storage_clickhouse_user: string | null;
+            /**
+             * @description `storage.clickhouse.database`.
+             * @default null
+             */
+            storage_database: string | null;
+            /**
+             * Format: int64
+             * @description `storage.clickhouse.operation_timeout_ms`.
+             * @default null
+             */
+            storage_operation_timeout_ms: number | null;
+            /**
+             * @description `syslog.alert_url_template`.
+             * @default null
+             */
+            syslog_alert_url_template: string | null;
+            /**
+             * @description `syslog.enabled`.
+             * @default null
+             */
+            syslog_enabled: boolean | null;
+            /**
+             * @description `syslog.facility`.
+             * @default null
+             */
+            syslog_facility: string | null;
+            /**
+             * @description `syslog.host`.
+             * @default null
+             */
+            syslog_host: string | null;
+            /**
+             * Format: int32
+             * @description `syslog.port`.
+             * @default null
+             */
+            syslog_port: number | null;
+            /**
+             * @description `syslog.protocol`: `tls`, `tcp` or `udp`.
+             * @default null
+             */
+            syslog_protocol: string | null;
+            /**
+             * Format: int64
+             * @description `syslog.queue_capacity`.
+             * @default null
+             */
+            syslog_queue_capacity: number | null;
+            /**
+             * Format: int32
+             * @description `syslog.retry_attempts`.
+             * @default null
+             */
+            syslog_retry_attempts: number | null;
+            /**
+             * Format: int64
+             * @description `syslog.retry_backoff_ms`.
+             * @default null
+             */
+            syslog_retry_backoff_ms: number | null;
+            /**
+             * @description `syslog.send_test_on_start`.
+             * @default null
+             */
+            syslog_send_test_on_start: boolean | null;
+            /**
+             * Format: int64
+             * @description `syslog.timeout_ms`.
+             * @default null
+             */
+            syslog_timeout_ms: number | null;
+            /**
+             * @description `syslog.tls_ca`; empty string clears it.
+             * @default null
+             */
+            syslog_tls_ca: string | null;
+            /**
+             * @description `syslog.tls_cert`; empty string clears it.
+             * @default null
+             */
+            syslog_tls_cert: string | null;
+            /**
+             * @description `syslog.tls_key`; empty string clears it.
+             * @default null
+             */
+            syslog_tls_key: string | null;
+        };
         /**
-         * @description `GET /api/v1/settings` response: a flat view of the hot-reloadable and
-         *     operationally interesting keys. Secrets are never included.
+         * @description `GET /api/v1/settings` response: writable configuration summary.
+         *
+         *     Secret fields are returned only as a `***` mask or a configured boolean.
          */
         SettingsResponse: {
+            /**
+             * Format: int64
+             * @description Latest applied configuration version.
+             */
+            applied_version?: number | null;
             /** @description Whether `/api/v1` requires a credential. */
             auth_require_auth: boolean;
             /**
@@ -1513,8 +2182,36 @@ export interface components {
             capture_interface: string;
             /** @description Configured capture engine. */
             capture_mode: string;
-            /** @description `false`: this deployment has no writable settings path yet. */
+            /** @description Promiscuous mode. */
+            capture_promisc: boolean;
+            /** @description Capture ring directory. */
+            capture_ring_dir: string;
+            /**
+             * Format: int32
+             * @description AF_PACKET threads.
+             */
+            capture_threads: number;
+            /** @description Diff between the latest applied snapshot and the desired state. */
+            diff: string;
+            /** @description Whether the desired state differs from the latest applied version. */
+            draft_pending: boolean;
+            /** @description Whether any generated file drifted from its applied hash. */
+            drift: boolean;
+            /** @description Per-file drift detail. */
+            drift_files: components["schemas"]["SettingsFileState"][];
+            /** @description `true`: configuration can be edited through `/api/v1/settings`. */
             editable: boolean;
+            /** @description GeoIP database directory. */
+            geoip_dir: string;
+            /** @description GeoIP enrichment switch. */
+            geoip_enabled: boolean;
+            /**
+             * Format: int32
+             * @description GeoIP warning threshold in days.
+             */
+            geoip_warning_days: number;
+            /** @description UIDs allowed to connect to the EVE socket. */
+            ingest_accept_uids: number[];
             /**
              * Format: int64
              * @description Per-line EVE size cap.
@@ -1525,12 +2222,33 @@ export interface components {
              * @description Ingest queue capacity in rows.
              */
             ingest_queue_capacity: number;
-            /** @description Why `editable` is false and what to do instead. */
+            /** @description When the last version was applied, RFC 3339. */
+            last_applied_at?: string | null;
+            /** @description Config keys whose applied change needs a process restart. */
+            needs_restart: string[];
+            /** @description How to apply an edit. */
             note: string;
+            /**
+             * Format: double
+             * @description Stop extraction when the filesystem is this full.
+             */
+            pcap_disk_high_watermark: number;
             /** @description Whether PCAP extraction is on. */
             pcap_enabled: boolean;
+            /**
+             * Format: int32
+             * @description Seconds kept after the trigger packet.
+             */
+            pcap_extract_after_sec: number;
+            /**
+             * Format: int32
+             * @description Seconds kept before the trigger packet.
+             */
+            pcap_extract_before_sec: number;
             /** @description Directory extracted captures are written to. */
             pcap_flows_dir: string;
+            /** @description Full-traffic ring flag. */
+            pcap_full_capture_ring: boolean;
             /**
              * Format: int64
              * @description Total size budget for the capture directory.
@@ -1546,6 +2264,8 @@ export interface components {
              * @description How long captures are kept.
              */
             pcap_retention_days: number;
+            /** @description Explicit PCAP ring override, if any. */
+            pcap_ring_dir?: string | null;
             /** @description Configured rule sources. */
             rule_sources: components["schemas"]["SettingsRuleSource"][];
             /** @description Version directory. */
@@ -1554,8 +2274,36 @@ export interface components {
             rules_enabled: boolean;
             /** @description Configured `sensor.id`. */
             sensor_id: string;
+            /**
+             * Format: int64
+             * @description ClickHouse flush interval.
+             */
+            storage_clickhouse_flush_interval_ms: number;
+            /**
+             * Format: int64
+             * @description ClickHouse flush batch size.
+             */
+            storage_clickhouse_flush_max_rows: number;
+            /** @description Write-only ClickHouse password placeholder: `***` when configured, `""` otherwise. */
+            storage_clickhouse_password: string;
+            /** @description Whether a ClickHouse password is configured. */
+            storage_clickhouse_password_configured: boolean;
+            /** @description Spool directory. */
+            storage_clickhouse_spool_dir: string;
+            /**
+             * Format: int64
+             * @description Spool byte budget.
+             */
+            storage_clickhouse_spool_max_bytes: number;
+            /**
+             * Format: int64
+             * @description Spool file budget.
+             */
+            storage_clickhouse_spool_max_files: number;
             /** @description ClickHouse endpoint with any userinfo stripped. */
             storage_clickhouse_url: string;
+            /** @description ClickHouse HTTP user. */
+            storage_clickhouse_user: string;
             /** @description ClickHouse database. */
             storage_database: string;
             /**
@@ -1563,8 +2311,12 @@ export interface components {
              * @description Timeout every API query uses.
              */
             storage_operation_timeout_ms: number;
+            /** @description Detail URL template. */
+            syslog_alert_url_template: string;
             /** @description Whether syslog forwarding is on. */
             syslog_enabled: boolean;
+            /** @description Syslog facility name. */
+            syslog_facility: string;
             /** @description Collector host. */
             syslog_host: string;
             /**
@@ -1574,15 +2326,141 @@ export interface components {
             syslog_port: number;
             /** @description `tls`, `tcp` or `udp`. */
             syslog_protocol: string;
+            /**
+             * Format: int64
+             * @description Syslog queue capacity.
+             */
+            syslog_queue_capacity: number;
+            /**
+             * Format: int32
+             * @description Send attempts per message.
+             */
+            syslog_retry_attempts: number;
+            /**
+             * Format: int64
+             * @description First retry delay in milliseconds.
+             */
+            syslog_retry_backoff_ms: number;
+            /** @description Send a test message on start. */
+            syslog_send_test_on_start: boolean;
+            /**
+             * Format: int64
+             * @description One send timeout in milliseconds.
+             */
+            syslog_timeout_ms: number;
+            /** @description CA bundle path, if configured. */
+            syslog_tls_ca?: string | null;
+            /** @description Client certificate path, if configured. */
+            syslog_tls_cert?: string | null;
+            /** @description Client key path, if configured. */
+            syslog_tls_key?: string | null;
         };
-        /** @description One rule source in the read-only summary. */
+        /** @description `POST /api/v1/settings/rollback` body. */
+        SettingsRollbackRequest: {
+            /**
+             * Format: int64
+             * @description Version to restore as desired state and apply as a new version.
+             */
+            version: number;
+        };
+        /** @description One rule source in the settings summary. */
         SettingsRuleSource: {
+            /** @description Whether a write-only `auth_key` is configured for this source. */
+            auth_key_configured: boolean;
             /** @description Whether the source is switched on. */
             enabled: boolean;
             /** @description Source name. */
             name: string;
             /** @description Public URL (credentials and query strings stripped). */
             url: string;
+        };
+        /** @description `GET /api/v1/settings/versions/{version}` response. */
+        SettingsVersionDetail: {
+            /** @description Actor user id, when known. */
+            actor_id?: string | null;
+            /** @description Actor username, when known. */
+            actor_username?: string | null;
+            /** @description Sanitized non-secret TOML snapshot. */
+            config_toml?: string | null;
+            /** @description When the attempt was recorded, RFC 3339. */
+            created_at: string;
+            /** @description Line diff against the previous applied configuration. */
+            diff: string;
+            /** @description Generated files written by this version. */
+            files: components["schemas"]["SettingsFileHash"][];
+            /** @description Row UUID. */
+            id: string;
+            /** @description Secret keys configured when this version was applied. */
+            secret_keys: string[];
+            /**
+             * Format: int64
+             * @description Version this rollback/import was based on.
+             */
+            source_version?: number | null;
+            /** @description `applied`, `superseded` or `rejected`. */
+            status: string;
+            /** @description Apply summary or rejection reason. */
+            status_message?: string | null;
+            /** @description When the row was last updated, RFC 3339. */
+            updated_at: string;
+            /**
+             * Format: int64
+             * @description Version number.
+             */
+            version: number;
+        };
+        /** @description One configuration version row. */
+        SettingsVersionItem: {
+            /** @description Actor user id, when known. */
+            actor_id?: string | null;
+            /** @description Actor username, when known. */
+            actor_username?: string | null;
+            /** @description When the attempt was recorded, RFC 3339. */
+            created_at: string;
+            /** @description Line diff against the previous applied configuration. */
+            diff: string;
+            /** @description Generated files written by this version. */
+            files: components["schemas"]["SettingsFileHash"][];
+            /** @description Row UUID. */
+            id: string;
+            /**
+             * Format: int64
+             * @description Version this rollback/import was based on.
+             */
+            source_version?: number | null;
+            /** @description `applied`, `superseded` or `rejected`. */
+            status: string;
+            /** @description Apply summary or rejection reason. */
+            status_message?: string | null;
+            /** @description When the row was last updated, RFC 3339. */
+            updated_at: string;
+            /**
+             * Format: int64
+             * @description Monotonic version number.
+             */
+            version: number;
+        };
+        /** @description `GET /api/v1/settings/versions` response. */
+        SettingsVersionListResponse: {
+            /** @description Versions, newest first. */
+            items: components["schemas"]["SettingsVersionItem"][];
+        };
+        /** @description One row of the threat source ranking. */
+        SourceRankItem: {
+            /**
+             * Format: int64
+             * @description Alert count from this source.
+             */
+            alert_count: number;
+            /**
+             * Format: int64
+             * @description Alerts with `severity = 1`.
+             */
+            high_count: number;
+            /** @description Time of the newest alert from this source. */
+            last_seen: string;
+            /** @description Source address (IPv4 without the `::ffff:` prefix). */
+            src_ip: string;
         };
         /** @description Spool directory state (PLAN.md §6.1 backpressure). */
         SpoolStatus: {
@@ -1626,6 +2504,16 @@ export interface components {
              * @description Spool writes that failed at the filesystem level.
              */
             write_failures: number;
+        };
+        /** @description One triage status count. */
+        StatusCount: {
+            /**
+             * Format: int64
+             * @description Number of alerts in that state.
+             */
+            count: number;
+            /** @description `open`, `acknowledged`, `closed` or `false_positive`. */
+            status: string;
         };
         /** @description ClickHouse reachability and schema state. */
         StorageStatus: {
@@ -1694,15 +2582,32 @@ export interface components {
             /** @description Always `true`; a failure is an error response. */
             sent: boolean;
         };
+        /** @description One row of the victim target ranking. */
+        TargetRankItem: {
+            /**
+             * Format: int64
+             * @description Alert count on this destination.
+             */
+            alert_count: number;
+            /** @description Asset group resolved from the asset table; empty when unmatched. */
+            asset_group: string;
+            /** @description Destination address. */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dst_port: number;
+        };
         /** @description One row of the merged timeline. */
         TimelineEntry: {
             /** @description Alert id, only for `kind = alert`. */
             alert_id?: string | null;
             /**
-             * Format: int64
-             * @description Suricata flow id the event belongs to.
+             * @description Suricata flow id the event belongs to, as a decimal string.
+             * @example 1234567890123456789
              */
-            flow_id: number;
+            flow_id: string;
             /** @description `alert`, `flow`, `dns`, `tls` or `http`. */
             kind: string;
             /** @description Capture reference when the row carries one. */
@@ -1767,6 +2672,50 @@ export interface components {
             /** @description Effective scope. */
             scope: components["schemas"]["Scope"];
         };
+        /** @description One point of the time trend. */
+        TrendPoint: {
+            /**
+             * Format: int64
+             * @description Alerts in the bucket.
+             */
+            alert_count: number;
+            /**
+             * @description Bucket start, UTC RFC 3339. Buckets are aligned to the epoch-based
+             *     bucket grid; the first partial bucket is labelled with `window.from`.
+             */
+            bucket: string;
+            /**
+             * Format: int64
+             * @description Alerts in the bucket with `severity = 1`.
+             */
+            high_count: number;
+        };
+        /** @description Workbench summary. */
+        Workbench: {
+            /**
+             * Format: int64
+             * @description Matching alerts with `severity = 1`.
+             */
+            high_alerts: number;
+            /**
+             * Format: int64
+             * @description Alerts still `open` (no triage row or an explicit `open` row).
+             */
+            pending_alerts: number;
+            /** @description Counts for every triage status, including zeros. */
+            status_counts: components["schemas"]["StatusCount"][];
+            /**
+             * Format: int64
+             * @description Alerts matching the filters.
+             */
+            total_alerts: number;
+            /**
+             * @description True when more than 5000 non-`open` triage rows exist; only the 5000
+             *     most recently updated are joined, and older non-open states count as
+             *     `open` in this response.
+             */
+            triage_truncated: boolean;
+        };
     };
     responses: never;
     parameters: never;
@@ -1797,6 +2746,14 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
+                dst_port?: number;
+                /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
+                asset_group?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility; full-text search is not available */
                 q?: string;
             };
@@ -1874,8 +2831,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -1960,8 +2917,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -2037,8 +2994,8 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -2078,8 +3035,8 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -2141,8 +3098,8 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -2213,8 +3170,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata alert id (decimal) */
-                alert_id: number;
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
             };
             cookie?: never;
         };
@@ -3101,6 +4058,96 @@ export interface operations {
             };
         };
     };
+    get_dashboard: {
+        parameters: {
+            query?: {
+                /** @description Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 366 days */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; defaults to now */
+                to?: string;
+                /** @description Sensor that recorded the alert */
+                sensor_id?: string;
+                /** @description One integer or a comma separated list */
+                signature_id?: string;
+                /** @description One severity or a comma separated list (1 = high) */
+                severity?: string;
+                /** @description One event type or a comma separated list */
+                event_type?: string;
+                /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
+                asset?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
+                dst_port?: number;
+                /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
+                asset_group?: string;
+                /** @description Not implemented: accepted and ignored for client compatibility */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dashboard aggregates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DashboardResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_events: {
         parameters: {
             query?: {
@@ -3114,8 +4161,8 @@ export interface operations {
                 to?: string;
                 /** @description Narrow to one sensor */
                 sensor_id?: string;
-                /** @description Only this flow */
-                flow_id?: number;
+                /** @description Only this flow (decimal u64 string) */
+                flow_id?: string;
             };
             header?: never;
             path: {
@@ -3195,8 +4242,8 @@ export interface operations {
                 to?: string;
                 /** @description Narrow to one sensor */
                 sensor_id?: string;
-                /** @description Only this flow */
-                flow_id?: number;
+                /** @description Only this flow (decimal u64 string) */
+                flow_id?: string;
             };
             header?: never;
             path?: never;
@@ -3312,10 +4359,10 @@ export interface operations {
     list_pcap: {
         parameters: {
             query?: {
-                /** @description Only rows for this flow */
-                flow_id?: number;
-                /** @description Resolve the alert's flow first, then list its captures. The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list */
-                alert_id?: number;
+                /** @description Only rows for this flow (decimal u64 string) */
+                flow_id?: string;
+                /** @description Resolve the alert's flow first, then list its captures (decimal u64 string). The alert lookup defaults to the last 7 days when `sensor_id` is omitted; older alerts need `sensor_id` or `/alerts/{id}` with `from`/`to`. An existing alert with no capture yields an empty list */
+                alert_id?: string;
                 /** @description Narrow to one sensor; also disables the default 7-day window for `alert_id` */
                 sensor_id?: string;
                 /** @description Page size, 1-500 (default 50) */
@@ -3402,8 +4449,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Suricata flow id */
-                flow_id: number;
+                /** @description Suricata flow id as a decimal string (full u64) */
+                flow_id: string;
             };
             cookie?: never;
         };
@@ -3750,17 +4797,48 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description SQLite read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
-    patch_settings: {
+    replace_settings: {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsPatch"];
+            };
+        };
         responses: {
+            /** @description Desired state updated (draft, not yet applied) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsResponse"];
+                };
+            };
+            /** @description Invalid body or configuration value */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Authentication required */
             401: {
                 headers: {
@@ -3779,8 +4857,312 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Configuration hot-reload is not implemented */
-            501: {
+            /** @description SQLite or secret store failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    patch_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description Desired state updated (draft, not yet applied) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsResponse"];
+                };
+            };
+            /** @description Invalid body or configuration value */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may change settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite or secret store failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    apply_settings: {
+        parameters: {
+            query?: {
+                /** @description Regenerate files even when no draft change is pending */
+                regenerate?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configuration applied */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsApplyResponse"];
+                };
+            };
+            /** @description Invalid parameter or configuration */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may apply settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Apply failed; previous version preserved */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    export_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sanitized configuration export */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsExportResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may export settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    import_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Imported configuration applied */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsApplyResponse"];
+                };
+            };
+            /** @description Invalid TOML, secret key or configuration value */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may import settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Apply failed; previous version preserved */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rollback_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsRollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Rollback applied as a new version */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsApplyResponse"];
+                };
+            };
+            /** @description Invalid body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may roll back settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such version */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Version is not applied/superseded */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Apply failed; previous version preserved */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3837,6 +5219,133 @@ export interface operations {
             };
             /** @description The collector could not be reached */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_settings_versions: {
+        parameters: {
+            query?: {
+                /** @description Page size, 1-500 (default 50) */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configuration versions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsVersionListResponse"];
+                };
+            };
+            /** @description Invalid limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may read settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_settings_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Version number */
+                version: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configuration version */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsVersionDetail"];
+                };
+            };
+            /** @description Version is not a number */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may read settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such version */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

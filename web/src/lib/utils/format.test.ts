@@ -22,7 +22,8 @@ describe('formatTimestamp', () => {
 		expect(formatTimestamp('2026-12-14T03:04:05.1Z')).toBe('2026-12-14 03:04:05 UTC');
 	});
 
-	it('returns invalid for unparseable input', () => {
-		expect(formatTimestamp('not-a-timestamp')).toBe('invalid');
+	it('returns an em dash for empty or unparseable input', () => {
+		expect(formatTimestamp('not-a-timestamp')).toBe('—');
+		expect(formatTimestamp('')).toBe('—');
 	});
 });

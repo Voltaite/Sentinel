@@ -1,0 +1,162 @@
+import {
+	ApiError,
+	describeApiError,
+	type AlertItem,
+	type AlertStateStatus,
+	type SuppressionMatchType
+} from '../api/client';
+import { parseRfc3339Ms } from './filters';
+
+export const NOTE_MAX_BYTES = 4096;
+
+/** Only non-empty notes are sent; an empty textarea clears the stored note. */
+export function normalizeNote(note: string | null | undefined): string | null {
+	if (note === null || note === undefined) return null;
+	const trimmed = note.trim();
+	return trimmed.length === 0 ? null : note;
+}
+
+/** Validate a note against the backend's 4096-byte (UTF-8) limit. */
+export function validateNote(note: string): string | null {
+	const bytes = new TextEncoder().encode(note).length;
+	if (bytes > NOTE_MAX_BYTES) {
+		return `备注过长（${bytes} 字节），上限 ${NOTE_MAX_BYTES} 字节`;
+	}
+	return null;
+}
+
+export function buildAlertStateRequest(
+	status: AlertStateStatus | string,
+	note?: string | null
+): { status: string; note: string | null } {
+	return { status, note: normalizeNote(note) };
+}
+
+/** Chinese message for a failed triage action (state PATCH). */
+export function triageErrorMessage(error: unknown): string {
+	if (error instanceof ApiError) {
+		if (error.status === 403) {
+			if (error.code === 'csrf_failed') return describeApiError(error);
+			if (error.code === 'anonymous') return '开放模式下匿名操作不可用，请登录后重试';
+			return '当前账号无权执行处置操作（需要 analyst 或 admin）';
+		}
+		if (error.status === 404) return '告警不存在或已超出查询窗口';
+		if (error.status === 400) {
+			const detail = error.detail || error.message;
+			return `请求参数无效：${detail}`;
+		}
+		if (error.status === 409) {
+			return `操作冲突：${error.detail || error.message}`;
+		}
+		return describeApiError(error);
+	}
+	return describeApiError(error);
+}
+
+export function suppressionErrorMessage(error: unknown): string {
+	if (error instanceof ApiError) {
+		if (error.status === 409) return '相同的抑制规则已存在';
+		if (error.status === 403) {
+			if (error.code === 'csrf_failed') return describeApiError(error);
+			return '当前账号无权创建或删除抑制规则';
+		}
+		if (error.status === 400) {
+			return `抑制规则无效：${error.detail || error.message}`;
+		}
+	}
+	return describeApiError(error);
+}
+
+export function isValidMatchType(value: string): value is SuppressionMatchType {
+	return (
+		value === 'category' || value === 'tag' || value === 'mitre_tactic' || value === 'signature'
+	);
+}
+
+/** Field values that best match the alert for each suppression match type. */
+export function suppressionSuggestions(alert: AlertItem): Record<SuppressionMatchType, string> {
+	return {
+		signature: String(alert.signature_id),
+		category: alert.category,
+		tag: alert.tags[0] ?? '',
+		mitre_tactic: alert.mitre_tactic_id || alert.mitre_tactic_name
+	};
+}
+
+export interface SuppressionForm {
+	match_type: SuppressionMatchType;
+	match_value: string;
+	reason: string;
+	/** Value of `<input type="datetime-local">` or an RFC 3339 string; empty = never expires. */
+	expires_at: string;
+}
+
+export interface SuppressionRequestPayload {
+	match_type: SuppressionMatchType;
+	match_value: string;
+	reason: string | null;
+	expires_at: string | null;
+}
+
+const DATETIME_LOCAL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
+
+/**
+ * Validate and convert the raw `<input type="datetime-local">` value. An
+ * unparseable non-empty value is an error, never a silent "never expires".
+ */
+export function resolveSuppressionExpiry(rawLocal: string): {
+	iso: string | null;
+	error: string | null;
+} {
+	const trimmed = rawLocal.trim();
+	if (!trimmed) return { iso: null, error: null };
+	if (!DATETIME_LOCAL_RE.test(trimmed)) {
+		return { iso: null, error: '过期时间格式无效' };
+	}
+	const date = new Date(trimmed);
+	if (Number.isNaN(date.getTime())) {
+		return { iso: null, error: '过期时间格式无效' };
+	}
+	return { iso: date.toISOString(), error: null };
+}
+
+export function validateSuppressionForm(
+	form: SuppressionForm,
+	now = Date.now()
+): string | null {
+	if (!isValidMatchType(form.match_type)) return '请选择有效的匹配类型';
+	if (!form.match_value.trim()) return '匹配值不能为空';
+	const expires = form.expires_at.trim();
+	if (expires) {
+		const ms = parseRfc3339Ms(expires);
+		if (ms === null) return '过期时间需为 RFC 3339 时间';
+		if (ms <= now) return '过期时间必须晚于当前时间';
+	}
+	return null;
+}
+
+export function buildSuppressionRequest(
+	form: SuppressionForm,
+	expiresAtIso?: string
+): SuppressionRequestPayload {
+	const matchValue = form.match_value.trim();
+	const reason = form.reason.trim();
+	let expires: string | null = null;
+	if (expiresAtIso !== undefined) {
+		expires = expiresAtIso.trim() || null;
+	} else if (form.expires_at.trim()) {
+		const parsed = new Date(form.expires_at.trim());
+		expires = Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+	}
+	return {
+		match_type: form.match_type,
+		match_value: matchValue,
+		reason: reason || null,
+		expires_at: expires
+	};
+}
+
+/** Fallback download filename if the server omits Content-Disposition. */
+export function pcapDownloadFilename(flowId: string, headerFilename?: string | null): string {
+	return headerFilename?.trim() || `${flowId.trim()}.pcap.zst`;
+}

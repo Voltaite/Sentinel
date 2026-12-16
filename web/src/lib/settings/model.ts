@@ -1,0 +1,1182 @@
+import {
+	ApiError,
+	describeApiError,
+	type Me,
+	type SettingsPatch,
+	type SettingsSummary
+} from '../api/client';
+import { configKeyLabel } from './labels';
+
+export const SECRET_MASK = '***';
+/** Backend import limits (`MAX_IMPORT_CONFIG_BYTES` / `MAX_SECRET_ACTIONS`). */
+export const MAX_IMPORT_CONFIG_BYTES = 256 * 1024;
+export const MAX_IMPORT_SECRET_ENTRIES = 128;
+const utf8Encoder = new TextEncoder();
+
+/** UTF-8 byte length, matching Rust's `String::len()` checks. */
+export function utf8ByteLength(text: string): number {
+	return utf8Encoder.encode(text).length;
+}
+export type PasswordMode = 'keep' | 'set' | 'clear';
+
+export type SettingsGroupId =
+	| 'capture'
+	| 'pcap'
+	| 'storage'
+	| 'syslog'
+	| 'geoip'
+	| 'rules'
+	| 'auth';
+
+export interface SettingsGroupDef {
+	id: SettingsGroupId;
+	label: string;
+	description: string;
+}
+
+export const SETTINGS_GROUPS: SettingsGroupDef[] = [
+	{ id: 'capture', label: '采集与传感器', description: '传感器标识、采集网卡与 EVE 管线参数' },
+	{ id: 'pcap', label: 'PCAP 提取', description: '提取开关、目录、容量预算与窗口' },
+	{ id: 'storage', label: 'ClickHouse 存储', description: '写入地址、凭据、超时与 spool 预算' },
+	{ id: 'syslog', label: 'syslog 外发', description: '收集端、TLS、队列与重试策略' },
+	{ id: 'geoip', label: 'GeoIP 富化', description: 'GeoIP 开关、目录与过期预警' },
+	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则版本目录' },
+	{ id: 'auth', label: '认证与安全', description: '认证开关与凭据有效期' }
+];
+
+export type FieldKind =
+	| 'text'
+	| 'path'
+	| 'optionalPath'
+	| 'number'
+	| 'float'
+	| 'boolean'
+	| 'select'
+	| 'uids';
+
+export interface SelectOption {
+	value: string;
+	label: string;
+}
+
+export interface SettingsFieldDef {
+	key: string;
+	configKey: string;
+	label: string;
+	group: SettingsGroupId;
+	kind: FieldKind;
+	options?: SelectOption[];
+	help?: string;
+	placeholder?: string;
+	min?: number;
+	max?: number;
+	step?: number;
+}
+
+export const CAPTURE_MODE_OPTIONS: SelectOption[] = [
+	{ value: 'auto', label: '自动（auto）' },
+	{ value: 'af-xdp', label: 'AF_XDP（af-xdp）' },
+	{ value: 'af-packet', label: 'AF_PACKET（af-packet）' }
+];
+
+export const SYSLOG_PROTOCOL_OPTIONS: SelectOption[] = [
+	{ value: 'tls', label: 'TLS（tls）' },
+	{ value: 'tcp', label: 'TCP（tcp）' },
+	{ value: 'udp', label: 'UDP（udp）' }
+];
+
+export const SYSLOG_FACILITY_OPTIONS: SelectOption[] = [
+	{ value: 'kern', label: '内核（kern）' },
+	{ value: 'user', label: '用户（user）' },
+	{ value: 'mail', label: '邮件（mail）' },
+	{ value: 'daemon', label: '守护进程（daemon）' },
+	{ value: 'auth', label: '认证（auth）' },
+	{ value: 'syslog', label: '系统日志（syslog）' },
+	{ value: 'lpr', label: '打印（lpr）' },
+	{ value: 'news', label: '新闻（news）' },
+	{ value: 'uucp', label: 'UUCP（uucp）' },
+	{ value: 'cron', label: '定时任务（cron）' },
+	{ value: 'authpriv', label: '认证私有（authpriv）' },
+	{ value: 'ftp', label: 'FTP（ftp）' },
+	{ value: 'local0', label: '本地 0（local0）' },
+	{ value: 'local1', label: '本地 1（local1）' },
+	{ value: 'local2', label: '本地 2（local2）' },
+	{ value: 'local3', label: '本地 3（local3）' },
+	{ value: 'local4', label: '本地 4（local4）' },
+	{ value: 'local5', label: '本地 5（local5）' },
+	{ value: 'local6', label: '本地 6（local6）' },
+	{ value: 'local7', label: '本地 7（local7）' }
+];
+
+export const SETTINGS_FIELDS = [
+	// --- capture / ingest ---
+	{
+		key: 'sensor_id',
+		configKey: 'sensor.id',
+		label: '传感器 ID',
+		group: 'capture',
+		kind: 'text',
+		placeholder: '例如 sensor-1',
+		help: '写入 ClickHouse 的 sensor_id；修改后需重启 serve。'
+	},
+	{
+		key: 'capture_interface',
+		configKey: 'capture.interface',
+		label: '采集网卡',
+		group: 'capture',
+		kind: 'text',
+		placeholder: '例如 eth0',
+		help: '空值会被后端拒绝；修改后需重启 serve。'
+	},
+	{
+		key: 'capture_mode',
+		configKey: 'capture.mode',
+		label: '采集模式',
+		group: 'capture',
+		kind: 'select',
+		options: CAPTURE_MODE_OPTIONS,
+		help: 'auto 由渲染模板按配置自动选择引擎。'
+	},
+	{
+		key: 'capture_threads',
+		configKey: 'capture.threads',
+		label: '采集线程数',
+		group: 'capture',
+		kind: 'number',
+		min: 1,
+		max: 1024
+	},
+	{
+		key: 'capture_promisc',
+		configKey: 'capture.promisc',
+		label: '混杂模式（promisc）',
+		group: 'capture',
+		kind: 'boolean'
+	},
+	{
+		key: 'capture_ring_dir',
+		configKey: 'capture.ring_dir',
+		label: '采集 ring 目录',
+		group: 'capture',
+		kind: 'path',
+		placeholder: '例如 /var/lib/sentinel/ring'
+	},
+	{
+		key: 'ingest_queue_capacity',
+		configKey: 'ingest.queue_capacity',
+		label: 'EVE 队列容量（行）',
+		group: 'capture',
+		kind: 'number',
+		min: 1,
+		max: 10_000_000
+	},
+	{
+		key: 'ingest_eve_max_line_bytes',
+		configKey: 'ingest.eve_max_line_bytes',
+		label: 'EVE 单行上限（字节）',
+		group: 'capture',
+		kind: 'number',
+		min: 1,
+		max: 268_435_456
+	},
+	{
+		key: 'ingest_accept_uids',
+		configKey: 'ingest.accept_uids',
+		label: '允许连接的 UID 列表',
+		group: 'capture',
+		kind: 'uids',
+		placeholder: '留空表示不限制；多个 UID 用逗号或空格分隔',
+		help: '对应 ingest.accept_uids（u32 数组）；留空表示不限制连接方 UID。'
+	},
+
+	// --- pcap ---
+	{
+		key: 'pcap_enabled',
+		configKey: 'pcap.enabled',
+		label: '启用 PCAP 提取',
+		group: 'pcap',
+		kind: 'boolean'
+	},
+	{
+		key: 'pcap_flows_dir',
+		configKey: 'pcap.flows_dir',
+		label: 'PCAP 输出目录',
+		group: 'pcap',
+		kind: 'path'
+	},
+	{
+		key: 'pcap_ring_dir',
+		configKey: 'pcap.ring_dir',
+		label: 'PCAP ring 目录（可选覆盖）',
+		group: 'pcap',
+		kind: 'optionalPath',
+		placeholder: '留空表示复用采集 ring 目录',
+		help: '留空会清除该覆盖项，与采集共用 capture.ring_dir。'
+	},
+	{
+		key: 'pcap_retention_days',
+		configKey: 'pcap.retention_days',
+		label: '保留天数',
+		group: 'pcap',
+		kind: 'number',
+		min: 1,
+		max: 36_500
+	},
+	{
+		key: 'pcap_max_bytes',
+		configKey: 'pcap.max_bytes',
+		label: '总容量预算（字节）',
+		group: 'pcap',
+		kind: 'number',
+		min: 1
+	},
+	{
+		key: 'pcap_per_flow_max_bytes',
+		configKey: 'pcap.per_flow_max_bytes',
+		label: '单流上限（字节）',
+		group: 'pcap',
+		kind: 'number',
+		min: 1,
+		help: '必须大于 0 且不超过总容量预算。'
+	},
+	{
+		key: 'pcap_disk_high_watermark',
+		configKey: 'pcap.disk_high_watermark',
+		label: '磁盘高水位阈值（0–1）',
+		group: 'pcap',
+		kind: 'float',
+		step: 0.01,
+		placeholder: '例如 0.9',
+		help: '磁盘占用比例达到该值时停止提取，取值范围 (0, 1]。'
+	},
+	{
+		key: 'pcap_extract_before_sec',
+		configKey: 'pcap.extract_before_sec',
+		label: '触发前保留秒数',
+		group: 'pcap',
+		kind: 'number',
+		min: 0,
+		max: 86_400
+	},
+	{
+		key: 'pcap_extract_after_sec',
+		configKey: 'pcap.extract_after_sec',
+		label: '触发后保留秒数',
+		group: 'pcap',
+		kind: 'number',
+		min: 0,
+		max: 86_400
+	},
+	{
+		key: 'pcap_full_capture_ring',
+		configKey: 'pcap.full_capture_ring',
+		label: '全流量 ring 模式',
+		group: 'pcap',
+		kind: 'boolean'
+	},
+
+	// --- storage.clickhouse ---
+	{
+		key: 'storage_clickhouse_url',
+		configKey: 'storage.clickhouse.url',
+		label: 'ClickHouse 地址',
+		group: 'storage',
+		kind: 'text',
+		placeholder: 'http://127.0.0.1:8123',
+		help: '必须以 http:// 或 https:// 开头，且不能内嵌 user:pass@。'
+	},
+	{
+		key: 'storage_database',
+		configKey: 'storage.clickhouse.database',
+		label: '数据库名',
+		group: 'storage',
+		kind: 'text',
+		placeholder: 'sentinel',
+		help: '只能包含字母、数字和下划线。'
+	},
+	{
+		key: 'storage_clickhouse_user',
+		configKey: 'storage.clickhouse.user',
+		label: '用户名',
+		group: 'storage',
+		kind: 'text',
+		placeholder: 'default'
+	},
+	{
+		key: 'storage_operation_timeout_ms',
+		configKey: 'storage.clickhouse.operation_timeout_ms',
+		label: '操作超时（毫秒）',
+		group: 'storage',
+		kind: 'number',
+		min: 1
+	},
+	{
+		key: 'storage_clickhouse_flush_interval_ms',
+		configKey: 'storage.clickhouse.flush_interval_ms',
+		label: '写入刷新间隔（毫秒）',
+		group: 'storage',
+		kind: 'number',
+		min: 1
+	},
+	{
+		key: 'storage_clickhouse_flush_max_rows',
+		configKey: 'storage.clickhouse.flush_max_rows',
+		label: '批量刷新行数',
+		group: 'storage',
+		kind: 'number',
+		min: 1
+	},
+	{
+		key: 'storage_clickhouse_spool_max_bytes',
+		configKey: 'storage.clickhouse.spool_max_bytes',
+		label: 'Spool 字节上限',
+		group: 'storage',
+		kind: 'number',
+		min: 1
+	},
+	{
+		key: 'storage_clickhouse_spool_max_files',
+		configKey: 'storage.clickhouse.spool_max_files',
+		label: 'Spool 文件上限',
+		group: 'storage',
+		kind: 'number',
+		min: 1
+	},
+	{
+		key: 'storage_clickhouse_spool_dir',
+		configKey: 'storage.clickhouse.spool_dir',
+		label: 'Spool 目录',
+		group: 'storage',
+		kind: 'path'
+	},
+
+	// --- syslog ---
+	{
+		key: 'syslog_enabled',
+		configKey: 'syslog.enabled',
+		label: '启用 syslog 外发',
+		group: 'syslog',
+		kind: 'boolean',
+		help: '修改属于热生效项；syslog 关闭时测试发送会返回 409。'
+	},
+	{
+		key: 'syslog_host',
+		configKey: 'syslog.host',
+		label: '收集端主机',
+		group: 'syslog',
+		kind: 'text',
+		placeholder: '例如 siem.internal'
+	},
+	{
+		key: 'syslog_port',
+		configKey: 'syslog.port',
+		label: '收集端端口',
+		group: 'syslog',
+		kind: 'number',
+		min: 1,
+		max: 65_535
+	},
+	{
+		key: 'syslog_protocol',
+		configKey: 'syslog.protocol',
+		label: '传输协议',
+		group: 'syslog',
+		kind: 'select',
+		options: SYSLOG_PROTOCOL_OPTIONS
+	},
+	{
+		key: 'syslog_facility',
+		configKey: 'syslog.facility',
+		label: 'Facility',
+		group: 'syslog',
+		kind: 'select',
+		options: SYSLOG_FACILITY_OPTIONS
+	},
+	{
+		key: 'syslog_tls_ca',
+		configKey: 'syslog.tls_ca',
+		label: 'CA 证书路径（可选）',
+		group: 'syslog',
+		kind: 'optionalPath',
+		placeholder: '留空使用内置 Mozilla 根证书',
+		help: '留空会清除该配置；私有 CA 必须显式指定。'
+	},
+	{
+		key: 'syslog_tls_cert',
+		configKey: 'syslog.tls_cert',
+		label: '客户端证书路径（可选）',
+		group: 'syslog',
+		kind: 'optionalPath',
+		help: '留空会清除；证书与私钥需同时设置或同时省略。'
+	},
+	{
+		key: 'syslog_tls_key',
+		configKey: 'syslog.tls_key',
+		label: '客户端私钥路径（可选）',
+		group: 'syslog',
+		kind: 'optionalPath',
+		help: '留空会清除；证书与私钥需同时设置或同时省略。'
+	},
+	{
+		key: 'syslog_queue_capacity',
+		configKey: 'syslog.queue_capacity',
+		label: '队列容量',
+		group: 'syslog',
+		kind: 'number',
+		min: 1,
+		max: 1_000_000
+	},
+	{
+		key: 'syslog_timeout_ms',
+		configKey: 'syslog.timeout_ms',
+		label: '发送超时（毫秒）',
+		group: 'syslog',
+		kind: 'number',
+		min: 1,
+		max: 300_000
+	},
+	{
+		key: 'syslog_alert_url_template',
+		configKey: 'syslog.alert_url_template',
+		label: '详情 URL 模板',
+		group: 'syslog',
+		kind: 'text',
+		placeholder: 'http://sentinel.local/alerts?alert_id={alert_id}',
+		help: '支持 {alert_id} 占位符。'
+	},
+	{
+		key: 'syslog_send_test_on_start',
+		configKey: 'syslog.send_test_on_start',
+		label: '启动时发送测试消息',
+		group: 'syslog',
+		kind: 'boolean',
+		help: '仅用于部署验证，生产通常关闭。'
+	},
+	{
+		key: 'syslog_retry_attempts',
+		configKey: 'syslog.retry_attempts',
+		label: '重试次数',
+		group: 'syslog',
+		kind: 'number',
+		min: 1,
+		max: 64
+	},
+	{
+		key: 'syslog_retry_backoff_ms',
+		configKey: 'syslog.retry_backoff_ms',
+		label: '重试退避（毫秒）',
+		group: 'syslog',
+		kind: 'number',
+		min: 1,
+		max: 300_000
+	},
+
+	// --- geoip ---
+	{
+		key: 'geoip_enabled',
+		configKey: 'geoip.enabled',
+		label: '启用 GeoIP 富化',
+		group: 'geoip',
+		kind: 'boolean'
+	},
+	{
+		key: 'geoip_dir',
+		configKey: 'geoip.dir',
+		label: 'GeoIP 数据库目录',
+		group: 'geoip',
+		kind: 'path'
+	},
+	{
+		key: 'geoip_warning_days',
+		configKey: 'geoip.warning_days',
+		label: '过期预警天数',
+		group: 'geoip',
+		kind: 'number',
+		min: 1
+	},
+
+	// --- rules ---
+	{
+		key: 'rules_enabled',
+		configKey: 'rules.enabled',
+		label: '启用每日规则更新',
+		group: 'rules',
+		kind: 'boolean',
+		help: '关闭时 serve 不启动调度任务，手动更新仍可用。'
+	},
+	{
+		key: 'rules_dir',
+		configKey: 'rules.rules_dir',
+		label: '规则版本目录',
+		group: 'rules',
+		kind: 'path'
+	},
+
+	// --- auth ---
+	{
+		key: 'auth_require_auth',
+		configKey: 'auth.require_auth',
+		label: '要求认证（require_auth）',
+		group: 'auth',
+		kind: 'boolean',
+		help: '关闭后 API 以匿名 admin 放行，仅用于本地开发；修改后需重启 serve。'
+	},
+	{
+		key: 'auth_session_ttl_minutes',
+		configKey: 'auth.session_ttl_minutes',
+		label: '会话有效期（分钟）',
+		group: 'auth',
+		kind: 'number',
+		min: 1,
+		max: 525_600
+	},
+	{
+		key: 'auth_token_ttl_days',
+		configKey: 'auth.token_ttl_days',
+		label: '令牌有效期（天）',
+		group: 'auth',
+		kind: 'number',
+		min: 1,
+		max: 3_650
+	}
+] as const satisfies readonly SettingsFieldDef[];
+
+export type FormFieldKey = (typeof SETTINGS_FIELDS)[number]['key'];
+export type FormFieldDef = Omit<SettingsFieldDef, 'key'> & { key: FormFieldKey };
+export type FieldValue = string | boolean;
+
+export const PASSWORD_FIELD_KEY = 'storage_clickhouse_password' as const;
+export const PASSWORD_CONFIG_KEY = 'storage.clickhouse.password' as const;
+
+export const SETTINGS_FIELD_BY_KEY: Record<string, SettingsFieldDef> = Object.fromEntries(
+	SETTINGS_FIELDS.map((field) => [field.key, field])
+);
+
+export function fieldsForGroup(group: SettingsGroupId): FormFieldDef[] {
+	return SETTINGS_FIELDS.filter((field) => field.group === group) as FormFieldDef[];
+}
+
+export interface SettingsDraft {
+	fields: Record<FormFieldKey, FieldValue>;
+	passwordMode: PasswordMode;
+	passwordValue: string;
+}
+
+export interface SettingsFormErrorMap {
+	[key: string]: string;
+}
+
+export function emptyDraft(): SettingsDraft {
+	const fields = {} as Record<FormFieldKey, FieldValue>;
+	for (const field of SETTINGS_FIELDS) {
+		fields[field.key] = field.kind === 'boolean' ? false : '';
+	}
+	return { fields, passwordMode: 'keep', passwordValue: '' };
+}
+
+function rawToFieldValue(field: SettingsFieldDef, raw: unknown): FieldValue {
+	if (field.kind === 'boolean') return Boolean(raw);
+	if (field.kind === 'uids') {
+		return Array.isArray(raw) ? raw.join(', ') : '';
+	}
+	if (raw === null || raw === undefined) return '';
+	return String(raw);
+}
+
+export function settingsToDraft(settings: SettingsSummary): SettingsDraft {
+	const fields = {} as Record<FormFieldKey, FieldValue>;
+	for (const field of SETTINGS_FIELDS) {
+		const raw = (settings as unknown as Record<string, unknown>)[field.key];
+		fields[field.key] = rawToFieldValue(field, raw);
+	}
+	return { fields, passwordMode: 'keep', passwordValue: '' };
+}
+
+function normalizeStringField(field: SettingsFieldDef, raw: string): string {
+	if (field.key === 'syslog_alert_url_template') return raw;
+	return raw.trim();
+}
+
+function parseUids(raw: string): { values?: number[]; error?: string } {
+	const trimmed = raw.trim();
+	if (!trimmed) return { values: [] };
+	const tokens = trimmed.split(/[\s,，]+/).filter(Boolean);
+	const values: number[] = [];
+	for (const token of tokens) {
+		if (!/^\d+$/.test(token)) {
+			return { error: '必须是逗号或空格分隔的非负整数列表（u32）。' };
+		}
+		const value = Number(token);
+		if (!Number.isSafeInteger(value) || value > 4_294_967_295) {
+			return { error: 'UID 必须是 0 到 4294967295 之间的整数。' };
+		}
+		values.push(value);
+	}
+	return { values };
+}
+
+/** Canonical comparable form of one field value, used for dirty detection. */
+export function canonicalFieldValue(field: SettingsFieldDef, raw: FieldValue): string {
+	if (field.kind === 'boolean') return raw === true ? 'true' : 'false';
+	const text = String(raw ?? '');
+	switch (field.kind) {
+		case 'number':
+		case 'float': {
+			const trimmed = text.trim();
+			if (trimmed === '') return '';
+			const parsed = Number(trimmed);
+			return Number.isFinite(parsed) ? String(parsed) : trimmed;
+		}
+		case 'uids': {
+			const parsed = parseUids(text);
+			if (parsed.values) return parsed.values.join(',');
+			return text.trim();
+		}
+		case 'optionalPath':
+		case 'select':
+		case 'path':
+		case 'text':
+			return normalizeStringField(field, text);
+		default:
+			return text;
+	}
+}
+
+export function isFieldDirty(
+	field: FormFieldDef,
+	initial: SettingsDraft,
+	draft: SettingsDraft
+): boolean {
+	return canonicalFieldValue(field, draft.fields[field.key]) !==
+		canonicalFieldValue(field, initial.fields[field.key]);
+}
+
+export function dirtyFieldsByGroup(
+	initial: SettingsDraft,
+	draft: SettingsDraft
+): Record<SettingsGroupId, number> {
+	const counts: Record<SettingsGroupId, number> = {
+		capture: 0,
+		pcap: 0,
+		storage: 0,
+		syslog: 0,
+		geoip: 0,
+		rules: 0,
+		auth: 0
+	};
+	for (const field of SETTINGS_FIELDS) {
+		if (isFieldDirty(field, initial, draft)) {
+			counts[field.group] += 1;
+		}
+	}
+	if (draft.passwordMode !== 'keep') counts.storage += 1;
+	return counts;
+}
+
+export interface ValidatedField {
+	value: string | number | boolean | number[];
+}
+
+export function validateFieldValue(
+	field: SettingsFieldDef,
+	raw: FieldValue
+): { value?: string | number | boolean | number[]; error?: string } {
+	if (field.kind === 'boolean') {
+		return { value: raw === true };
+	}
+	const text = String(raw ?? '');
+	if (field.kind === 'number') {
+		const trimmed = text.trim();
+		if (!/^\d+$/.test(trimmed)) {
+			return { error: '必须是非负整数。' };
+		}
+		const value = Number(trimmed);
+		if (!Number.isSafeInteger(value)) {
+			return { error: '数值超出浏览器安全整数范围。' };
+		}
+		if (field.min !== undefined && value < field.min) {
+			return { error: `不能小于 ${field.min}。` };
+		}
+		if (field.max !== undefined && value > field.max) {
+			return { error: `不能超过 ${field.max}。` };
+		}
+		return { value };
+	}
+	if (field.kind === 'float') {
+		const trimmed = text.trim();
+		if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+			return { error: '必须是数字。' };
+		}
+		const value = Number(trimmed);
+		if (!Number.isFinite(value)) {
+			return { error: '必须是有效数字。' };
+		}
+		if (field.key === 'pcap_disk_high_watermark' && !(value > 0 && value <= 1)) {
+			return { error: '必须大于 0 且不能超过 1。' };
+		}
+		if (field.min !== undefined && value < field.min) {
+			return { error: `不能小于 ${field.min}。` };
+		}
+		if (field.max !== undefined && value > field.max) {
+			return { error: `不能超过 ${field.max}。` };
+		}
+		return { value };
+	}
+	if (field.kind === 'uids') {
+		const parsed = parseUids(text);
+		if (parsed.error) return { error: parsed.error };
+		return { value: parsed.values ?? [] };
+	}
+	if (field.kind === 'select') {
+		const trimmed = text.trim();
+		const allowed = field.options?.map((option) => option.value) ?? [];
+		if (!allowed.includes(trimmed)) {
+			return { error: `必须是以下值之一：${allowed.join('、')}。` };
+		}
+		return { value: trimmed };
+	}
+	// string kinds: text, path, optionalPath
+	const normalized = normalizeStringField(field, text);
+	if (field.kind === 'optionalPath') {
+		return { value: normalized };
+	}
+	if (normalized === '') {
+		return { error: '不能为空。' };
+	}
+	if (field.key === 'storage_clickhouse_url') {
+		if (!/^(?:http|https):\/\//.test(normalized)) {
+			return { error: '必须以小写 http:// 或 https:// 开头。' };
+		}
+		if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*@/.test(normalized)) {
+			return { error: '不能在 URL 中内嵌 user:pass@ 凭据，请改用用户名与密码字段。' };
+		}
+	}
+	if (field.key === 'storage_database' && !/^[A-Za-z0-9_]+$/.test(normalized)) {
+		return { error: '只能包含字母、数字和下划线。' };
+	}
+	if (field.key === 'syslog_host' && utf8ByteLength(normalized) > 255) {
+		return { error: '长度不能超过 255 个字符。' };
+	}
+	if (field.key === 'syslog_alert_url_template' && utf8ByteLength(normalized) > 4096) {
+		return { error: '长度不能超过 4096 个字符。' };
+	}
+	return { value: normalized };
+}
+
+export function validatePasswordDraft(
+	draft: SettingsDraft,
+	passwordConfigured: boolean
+): { value?: string; error?: string; changed: boolean } {
+	if (draft.passwordMode === 'keep') {
+		return { changed: false };
+	}
+	if (draft.passwordMode === 'clear') {
+		if (!passwordConfigured) {
+			return { changed: true, error: '当前未配置 ClickHouse 密码，无需清除。' };
+		}
+		return { value: '', changed: true };
+	}
+	const value = draft.passwordValue;
+	if (value === '') {
+		return { changed: true, error: '请输入新密码；如需清除已有密码请选择“清除”。' };
+	}
+	if (value === SECRET_MASK) {
+		return {
+			changed: true,
+			error: '新密码不能是 ***；如需保持现有密码请选择“保持不变”。'
+		};
+	}
+	if (value.length > 4096) {
+		return { changed: true, error: '密码长度不能超过 4096 个字符。' };
+	}
+	return { value, changed: true };
+}
+
+export interface PatchBuildResult {
+	patch: SettingsPatch;
+	errors: SettingsFormErrorMap;
+	/** Dirty keys (form fields plus `storage_clickhouse_password` when changed). */
+	changed: string[];
+	passwordAction: PasswordMode;
+}
+
+export function buildPatch(
+	initial: SettingsDraft,
+	draft: SettingsDraft,
+	options: { passwordConfigured: boolean }
+): PatchBuildResult {
+	const patch: SettingsPatch = {};
+	const errors: SettingsFormErrorMap = {};
+	const changed: string[] = [];
+
+	for (const field of SETTINGS_FIELDS) {
+		if (!isFieldDirty(field, initial, draft)) continue;
+		changed.push(field.key);
+		const result = validateFieldValue(field, draft.fields[field.key]);
+		if (result.error) {
+			errors[field.key] = result.error;
+			continue;
+		}
+		(patch as Record<string, unknown>)[field.key] = result.value;
+	}
+
+	const perFlowDef = SETTINGS_FIELD_BY_KEY.pcap_per_flow_max_bytes;
+	const maxBytesDef = SETTINGS_FIELD_BY_KEY.pcap_max_bytes;
+	const perFlow = validateFieldValue(perFlowDef, draft.fields.pcap_per_flow_max_bytes);
+	const maxBytes = validateFieldValue(maxBytesDef, draft.fields.pcap_max_bytes);
+	if (
+		!perFlow.error &&
+		!maxBytes.error &&
+		typeof perFlow.value === 'number' &&
+		typeof maxBytes.value === 'number' &&
+		perFlow.value > maxBytes.value
+	) {
+		errors.pcap_per_flow_max_bytes =
+			'单流上限（pcap.per_flow_max_bytes）不能大于总容量预算（pcap.max_bytes）。';
+		delete patch.pcap_per_flow_max_bytes;
+	}
+
+	const password = validatePasswordDraft(draft, options.passwordConfigured);
+	if (password.changed) {
+		changed.push(PASSWORD_FIELD_KEY);
+		if (password.error) {
+			errors[PASSWORD_FIELD_KEY] = password.error;
+		} else {
+			patch.storage_clickhouse_password = password.value ?? '';
+		}
+	}
+
+	return { patch, errors, changed, passwordAction: draft.passwordMode };
+}
+
+// --- permissions -----------------------------------------------------------
+
+export function canAccessSettings(user: Pick<Me, 'effective_role'> | null | undefined): boolean {
+	return user?.effective_role === 'admin';
+}
+
+export function settingsAccessMessage(user: Pick<Me, 'effective_role'> | null | undefined): string {
+	if (!user) return '未登录或会话不可用，仅管理员可访问配置管理。';
+	if (user.effective_role === 'admin') return '';
+	if (user.effective_role === 'viewer') {
+		return '当前账号为只读（viewer），仅管理员（admin）可访问配置管理与审计日志。';
+	}
+	return '当前账号为分析员（analyst），仅管理员（admin）可访问配置管理与审计日志。';
+}
+
+export function isAnonymousIdentity(
+	user: Pick<Me, 'auth' | 'effective_role'> | null | undefined
+): boolean {
+	return user?.auth === 'anonymous';
+}
+
+export function canManageTokens(
+	user: Pick<Me, 'auth' | 'effective_role'> | null | undefined
+): boolean {
+	return canAccessSettings(user) && !isAnonymousIdentity(user);
+}
+
+/** Short reason shown when token writes are unavailable. */
+export function tokensUnavailableReason(
+	user: Pick<Me, 'auth' | 'effective_role'> | null | undefined
+): string {
+	if (!user) return '未登录或会话不可用。';
+	if (isAnonymousIdentity(user)) {
+		return '开放模式匿名身份不能管理 API 令牌；请登录具名管理员账号。';
+	}
+	if (!canAccessSettings(user)) return '仅管理员可管理 API 令牌。';
+	return '';
+}
+
+// --- server error mapping --------------------------------------------------
+
+function stripIndexSuffix(field: string): string {
+	return field.replace(/\[[^\]]*]\s*$/, '').trim();
+}
+
+/**
+ * Map a backend `error.field` (flat patch key, dotted config key, special
+ * field or compound message) to a form field key. Returns `null` for
+ * page-level errors.
+ */
+export function settingsFieldKeyForError(
+	field: string | null | undefined
+): string | null {
+	if (!field) return null;
+	const raw = field.trim();
+	if (!raw) return null;
+	if (raw === 'storage.clickhouse.password' || raw === PASSWORD_FIELD_KEY) {
+		return PASSWORD_FIELD_KEY;
+	}
+	if (raw === 'syslog.tls_cert and syslog.tls_key') {
+		return 'syslog_tls_cert';
+	}
+	if (SETTINGS_FIELD_BY_KEY[raw]) return raw;
+	for (const def of SETTINGS_FIELDS) {
+		if (def.configKey === raw) return def.key;
+	}
+	const withoutIndex = stripIndexSuffix(raw);
+	if (SETTINGS_FIELD_BY_KEY[withoutIndex]) return withoutIndex;
+	for (const def of SETTINGS_FIELDS) {
+		if (def.configKey === withoutIndex) return def.key;
+	}
+	return null;
+}
+
+/** Map an API error's field to a form key for patch/settings/import forms. */
+export function errorFieldErrors(error: unknown): SettingsFormErrorMap {
+	if (!(error instanceof ApiError) || error.status !== 400 || !error.field) return {};
+	const mapped = settingsFieldKeyForError(error.field);
+	if (!mapped) return {};
+	const message = error.detail || error.message || '字段校验失败';
+	return { [mapped]: translateValidationDetail(message) };
+}
+
+const validationRules: Array<{
+	pattern: RegExp;
+	format: (match: RegExpExecArray) => string;
+}> = [
+	{
+		pattern: /^config_toml must be at most (\d+) bytes$/i,
+		format: (match) =>
+			`配置 TOML 大小不能超过 ${match[1]} 字节（上限 256 KiB）。`
+	},
+	{
+		pattern: /^secrets must have at most (\d+) entries$/i,
+		format: (match) => `secrets 条目数不能超过 ${match[1]} 条。`
+	},
+	{
+		pattern: /^([a-z0-9_.]+)\s+is a bootstrap-only key/i,
+		format: (match) =>
+			`${configKeyLabel(match[1])}（${match[1]}）是 bootstrap 只读键，不能通过设置或导入修改；只能修改配置文件并重启 serve。`
+	},
+	{
+		pattern: /^(.+?): must not be empty when set$/i,
+		format: (match) => `${labelAndKey(match[1])}设置时不能为空。`
+	},
+	{
+		pattern: /^(.+?): must not be empty$/i,
+		format: (match) => `${labelAndKey(match[1])}不能为空。`
+	},
+	{
+		pattern: /^(.+?): must be greater than 0$/i,
+		format: (match) => `${labelAndKey(match[1])}必须大于 0。`
+	},
+	{
+		pattern: /^(.+?): must have at most (\d+) entries$/i,
+		format: (match) => `${labelAndKey(match[1])}条目数不能超过 ${match[2]}。`
+	},
+	{
+		pattern: /^(.+?): must be at most (\d+) characters$/i,
+		format: (match) => `${labelAndKey(match[1])}长度不能超过 ${match[2]} 个字符。`
+	},
+	{
+		pattern: /^(.+?): must be at most (\d+)(.*)$/i,
+		format: (match) => `${labelAndKey(match[1])}不能超过 ${match[2]}${match[3] ?? ''}。`
+	},
+	{
+		pattern: /^(.+?): must be at least (\d+)(.*)$/i,
+		format: (match) => `${labelAndKey(match[1])}不能小于 ${match[2]}${match[3] ?? ''}。`
+	},
+	{
+		pattern: /^(.+?): must be between ([0-9.]+) and ([0-9.]+)$/i,
+		format: (match) => `${labelAndKey(match[1])}必须在 ${match[2]} 到 ${match[3]} 之间。`
+	},
+	{
+		pattern: /^(.+?):\s*(?:\S+\s+)?must be in \(([^)]+)\]$/i,
+		format: (match) => `${labelAndKey(match[1])}必须在 (${match[2]}] 范围内。`
+	},
+	{
+		pattern: /^(.+?):\s*(?:[^:]+?\s+)?must be in \(([^)]+)\)$/i,
+		format: (match) => `${labelAndKey(match[1])}必须在 (${match[2]}) 范围内。`
+	},
+	{
+		pattern: /^(.+?): must be auto, af-xdp or af-packet$/i,
+		format: (match) => `${labelAndKey(match[1])}必须为 auto、af-xdp 或 af-packet。`
+	},
+	{
+		pattern: /^(.+?): must be tls, tcp or udp$/i,
+		format: (match) => `${labelAndKey(match[1])}必须为 tls、tcp 或 udp。`
+	},
+	{
+		pattern: /^(.+?): unknown syslog facility$/i,
+		format: (match) => `${labelAndKey(match[1])}不是有效的 syslog facility。`
+	},
+	{
+		pattern: /^(.+?): must start with http:\/\/ or https:\/\//i,
+		format: (match) => `${labelAndKey(match[1])}必须以 http:// 或 https:// 开头。`
+	},
+	{
+		pattern: /^(.+?): must not embed credentials/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}不能内嵌凭据；请改用用户名/密码或规则源 auth_key 字段。`
+	},
+	{
+		pattern: /^(.+?): must be set together or both omitted$/i,
+		format: (match) => `${labelAndKey(match[1])}必须同时设置或同时省略。`
+	},
+	{
+		pattern: /^(.+?): must be at least 2 to allow rollback$/i,
+		format: (match) => `${labelAndKey(match[1])}至少为 2 才能支持回滚。`
+	},
+	{
+		pattern: /^(.+?): "?([^"]+)"? is not a CIDR network$/i,
+		format: (match) => `${labelAndKey(match[1])}的值不是有效的 CIDR 网段。`
+	},
+	{
+		pattern: /^(.+?): "?([^"]+)"? must be an IP address or CIDR network$/i,
+		format: (match) => `${labelAndKey(match[1])}的值必须是 IP 地址或 CIDR 网段。`
+	},
+	{
+		pattern: /^(.+?): "?([^"]+)"? must be non-empty and use only A-Z, a-z, 0-9 or _$/i,
+		format: (match) => `${labelAndKey(match[1])}不能为空，且只能包含字母、数字和下划线。`
+	}
+];
+
+function labelAndKey(key: string): string {
+	const label = configKeyLabel(key.split(/\s+and\s+/)[0] ?? key);
+	return label === key ? key : `${label}（${key}）`;
+}
+
+/** Translate one backend validation detail (possibly `; `-joined) into Chinese. */
+export function translateValidationDetail(detail: string): string {
+	const trimmed = detail.trim();
+	if (!trimmed) return '配置校验未通过。';
+	if (/is a bootstrap-only key/i.test(trimmed)) {
+		const match = /^([a-z0-9_.]+)\s+is a bootstrap-only key/i.exec(trimmed);
+		const key = match?.[1];
+		if (key) {
+			return `${configKeyLabel(key)}（${key}）是 bootstrap 只读键，不能通过设置或导入修改；只能修改配置文件并重启 serve。`;
+		}
+		return '包含 bootstrap 只读键，不能通过设置或导入修改；只能修改配置文件并重启 serve。';
+	}
+	if (/not valid TOML/i.test(trimmed)) {
+		return 'TOML 格式无效，请检查语法与字段名。';
+	}
+	if (/unsupported secret key/i.test(trimmed)) {
+		const match = /unsupported secret key\s+"?([^"\s]+)"?/i.exec(trimmed);
+		return match ? `不支持的密钥键：${match[1]}。` : '包含不支持的密钥键。';
+	}
+	if (/secret .* value is too long/i.test(trimmed)) {
+		return '密钥值过长（最多 4096 个字符）。';
+	}
+	if (/configuration could not be serialised to TOML/i.test(trimmed)) {
+		return '配置无法序列化为 TOML。';
+	}
+	if (/stored configuration is not valid TOML/i.test(trimmed)) {
+		return '已保存的配置快照不是有效 TOML。';
+	}
+	if (
+		/^invalid type:|^missing field|^unknown field|^invalid value|^trailing characters|^expected/i.test(
+			trimmed
+		)
+	) {
+		return `请求体格式无效（${trimmed}）`;
+	}
+	const parts = trimmed
+		.split('; ')
+		.map((part) => part.trim())
+		.filter(Boolean);
+	const translated = parts.map((part) => {
+		for (const rule of validationRules) {
+			const match = rule.pattern.exec(part);
+			if (match) return rule.format(match);
+		}
+		return part;
+	});
+	return translated.join('；');
+}
+
+/** Translate the two backend rollback 409 messages into Chinese. */
+export function translateRollbackConflict(detail: string): string {
+	const trimmed = detail.trim();
+	const state = /^configuration version (\d+) is ([a-z_]+) and cannot be rolled back to$/i.exec(
+		trimmed
+	);
+	if (state) {
+		const labels: Record<string, string> = {
+			applied: '已应用',
+			superseded: '已被取代',
+			rejected: '被拒绝',
+			draft: '草稿'
+		};
+		const status = labels[state[2]] ?? state[2];
+		return `配置版本 v${state[1]} 状态为${status}（${state[2]}），不可回滚（仅 applied / superseded 且含快照的版本可回滚）。`;
+	}
+	const noSnapshot = /^configuration version (\d+) has no snapshot/i.exec(trimmed);
+	if (noSnapshot) {
+		return `配置版本 v${noSnapshot[1]} 没有配置快照（可能创建于配置管理接入之前），不可回滚。`;
+	}
+	return trimmed
+		? `该版本不可回滚：${trimmed}`
+		: '该版本状态不可回滚（仅 applied / superseded 且含快照的版本可回滚）。';
+}
+
+export type SettingsErrorContext =
+	| 'load'
+	| 'patch'
+	| 'apply'
+	| 'versions'
+	| 'rollback'
+	| 'export'
+	| 'import'
+	| 'syslogTest'
+	| 'audit'
+	| 'tokens';
+
+/** Chinese error description for settings, audit, token and syslog calls. */
+export function settingsErrorMessage(
+	error: unknown,
+	context: SettingsErrorContext = 'load'
+): string {
+	if (error instanceof ApiError) {
+		if (error.status === 401) return describeApiError(error);
+		if (error.status === 403) {
+			if (error.code === 'csrf_failed') return describeApiError(error);
+			if (error.code === 'anonymous') {
+				return '开放模式匿名身份不能执行此操作，请登录具名管理员账号。';
+			}
+			return '当前账号无权执行配置管理操作（仅管理员）。';
+		}
+		if (error.status === 404) {
+			if (context === 'rollback' || context === 'versions') {
+				return '配置版本不存在（可能已被清理或尚未生成）。';
+			}
+			if (context === 'tokens') return '令牌不存在或已被吊销。';
+			return `目标不存在：${error.detail || error.message}`;
+		}
+		if (error.status === 409) {
+			if (context === 'syslogTest') {
+				return 'syslog 未启用：请先在配置中启用 syslog 并应用，再发送测试消息。';
+			}
+			if (context === 'rollback') {
+				return translateRollbackConflict(error.detail);
+			}
+			return `操作冲突：${error.detail || error.message}`;
+		}
+		if (error.status === 500) {
+			if (error.code === 'apply_failed') {
+				return '应用失败：已保留上一版本，新配置未生效。可在版本历史中查看本次 rejected 记录与原因。';
+			}
+			return `服务端错误：${error.detail || error.message}`;
+		}
+		if (error.status === 503) {
+			if (context === 'syslogTest') {
+				const detail = error.detail.trim();
+				return detail
+					? `syslog 测试发送失败或收集端不可达：${detail}`
+					: 'syslog 测试发送失败或收集端不可达。';
+			}
+			return '服务暂不可用，请稍后重试。';
+		}
+		if (error.status === 400) {
+			const translated = translateValidationDetail(error.detail || error.message);
+			if (context === 'import') return `导入校验失败：${translated}`;
+			if (context === 'syslogTest') return `请求无效：${translated}`;
+			return `校验失败：${translated}`;
+		}
+		return `请求失败（HTTP ${error.status}）：${error.detail || error.message}`;
+	}
+	if (error instanceof Error) return error.message || '请求失败';
+	return '请求失败';
+}

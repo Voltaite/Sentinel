@@ -1,6 +1,7 @@
 //! Alert list, detail, correlation groups, timeline and triage state.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use axum::Extension;
 use axum::Json;
@@ -13,6 +14,7 @@ use sqlx::Row;
 use utoipa::ToSchema;
 
 use crate::auth::{ClientIp, Principal};
+use crate::enrich::asset::{Asset, AssetService, canonical_ip, ipv6_range};
 use crate::server::AppState;
 
 use super::{
@@ -37,6 +39,8 @@ const RELATED_GROUP_LIMIT: u32 = 200;
 const TIMELINE_TABLE_LIMIT: u32 = 200;
 /// Maximum number of comma separated values accepted by one filter.
 const MAX_FILTER_VALUES: usize = 100;
+/// Maximum length (UTF-8 bytes) of the single `asset_group` filter value.
+pub(crate) const MAX_ASSET_GROUP_BYTES: usize = 256;
 
 /// Wrap a JSON extractor rejection in the API error envelope.
 pub(crate) fn body_error(rejection: JsonRejection) -> ApiError {
@@ -64,7 +68,10 @@ pub struct AlertItem {
     pub ts: String,
     /// Sensor that recorded the alert.
     pub sensor_id: String,
-    /// Suricata flow id.
+    /// Suricata flow id, rendered as a decimal string because a flow id is a
+    /// full `u64` and JavaScript numbers lose precision above 2^53.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    #[schema(value_type = String, example = "1234567890123456789")]
     pub flow_id: u64,
     /// Community ID flow hash.
     pub community_id: String,
@@ -166,7 +173,9 @@ pub struct TimelineEntry {
     pub ts: String,
     /// `alert`, `flow`, `dns`, `tls` or `http`.
     pub kind: String,
-    /// Suricata flow id the event belongs to.
+    /// Suricata flow id the event belongs to, as a decimal string.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    #[schema(value_type = String, example = "1234567890123456789")]
     pub flow_id: u64,
     /// One-line human readable description.
     pub summary: String,
@@ -191,7 +200,9 @@ pub struct AlertTimelineResponse {
     pub alert_id: u64,
     /// Sensor of the alert.
     pub sensor_id: String,
-    /// Flow id whose events were merged.
+    /// Flow id whose events were merged, as a decimal string.
+    #[serde(serialize_with = "serialize_u64_as_string")]
+    #[schema(value_type = String, example = "1234567890123456789")]
     pub flow_id: u64,
     /// Window around the alert time, in seconds.
     pub window_seconds: u32,
@@ -367,7 +378,7 @@ fn parse_alert_cursor(raw: &str) -> Result<AlertCursor, ApiError> {
 
 // --- filters --------------------------------------------------------------
 
-/// Filters accepted by `GET /api/v1/alerts`.
+/// Filters accepted by `GET /api/v1/alerts` and `GET /api/v1/dashboard`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct AlertFilters {
     pub(crate) from: Option<DateTime<Utc>>,
@@ -377,6 +388,17 @@ pub(crate) struct AlertFilters {
     pub(crate) severity: Vec<u8>,
     pub(crate) event_type: Vec<String>,
     pub(crate) asset: Vec<String>,
+    /// Normalized (canonical) source address.
+    pub(crate) src_ip: Option<String>,
+    /// Normalized (canonical) destination address.
+    pub(crate) dst_ip: Option<String>,
+    /// Destination port, 1-65535.
+    pub(crate) dst_port: Option<u16>,
+    /// Target asset group; resolved against the current asset table before
+    /// [`AlertFilters::push`] is called by the handlers.
+    pub(crate) asset_group: Option<String>,
+    /// SQL fragment and binds for `asset_group`, resolved from SQLite assets.
+    asset_group_condition: Option<(String, Vec<Bind>)>,
 }
 
 impl AlertFilters {
@@ -400,6 +422,18 @@ impl AlertFilters {
         check_filter_len("event_type", event_type.len())?;
         let asset = parse_list(params, "asset")?;
         check_filter_len("asset", asset.len())?;
+        let src_ip = parse_ip_filter(params, "src_ip")?;
+        let dst_ip = parse_ip_filter(params, "dst_ip")?;
+        let dst_port = parse_port_filter(params, "dst_port")?;
+        let asset_group = parse_text(params, "asset_group")?;
+        if let Some(group) = &asset_group
+            && group.len() > MAX_ASSET_GROUP_BYTES
+        {
+            return Err(ApiError::invalid_argument(
+                "asset_group",
+                format!("asset_group must be at most {MAX_ASSET_GROUP_BYTES} bytes"),
+            ));
+        }
         Ok(Self {
             from,
             to,
@@ -408,7 +442,27 @@ impl AlertFilters {
             severity,
             event_type,
             asset,
+            src_ip,
+            dst_ip,
+            dst_port,
+            asset_group,
+            asset_group_condition: None,
         })
+    }
+
+    /// Resolve `asset_group` against the current SQLite asset table.
+    ///
+    /// An alert matches when its destination belongs to an asset in the named
+    /// group: either the destination address falls inside one of the group's
+    /// asset networks or the enriched `dst_asset` name is one of the group's
+    /// asset names. The stored destination group (`asset_group` column when
+    /// `dst_asset` is present) is kept as a fallback for rows whose asset name
+    /// is no longer in the inventory.
+    pub(crate) fn resolve_asset_group(&mut self, assets: &[Asset]) {
+        let Some(group) = self.asset_group.as_deref() else {
+            return;
+        };
+        self.asset_group_condition = Some(asset_group_condition(group, assets));
     }
 
     /// Append the conditions and their binds, in the same order.
@@ -462,7 +516,66 @@ impl AlertFilters {
             binds.extend(values.clone());
             binds.extend(values);
         }
+        if let Some(src_ip) = &self.src_ip {
+            conditions.push("alerts.src_ip = toIPv6(?)".to_owned());
+            binds.push(Bind::Text(src_ip.clone()));
+        }
+        if let Some(dst_ip) = &self.dst_ip {
+            conditions.push("alerts.dest_ip = toIPv6(?)".to_owned());
+            binds.push(Bind::Text(dst_ip.clone()));
+        }
+        if let Some(dst_port) = self.dst_port {
+            conditions.push("alerts.dest_port = ?".to_owned());
+            binds.push(Bind::U16(dst_port));
+        }
+        if let Some(group) = &self.asset_group {
+            if let Some((condition, group_binds)) = &self.asset_group_condition {
+                conditions.push(condition.clone());
+                binds.extend(group_binds.clone());
+            } else {
+                // Direct `push` without resolving against SQLite assets: stay
+                // conservative and match the destination asset's stored group.
+                conditions.push("(alerts.dst_asset <> '' AND alerts.asset_group = ?)".to_owned());
+                binds.push(Bind::Text(group.clone()));
+            }
+        }
     }
+}
+
+/// Build the `asset_group` predicate from the current asset table.
+fn asset_group_condition(group: &str, assets: &[Asset]) -> (String, Vec<Bind>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut binds: Vec<Bind> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for asset in assets {
+        if asset.group.as_deref() == Some(group) {
+            names.push(asset.name.clone());
+        }
+    }
+    if !names.is_empty() {
+        let placeholders = vec!["?"; names.len()].join(", ");
+        clauses.push(format!("alerts.dst_asset IN ({placeholders})"));
+        binds.extend(names.into_iter().map(Bind::Text));
+    }
+    for asset in assets {
+        if asset.group.as_deref() != Some(group) {
+            continue;
+        }
+        for network in &asset.networks {
+            if let Ok((start, end)) = ipv6_range(&network.cidr) {
+                clauses.push(
+                    "(alerts.dest_ip >= toIPv6(?) AND alerts.dest_ip <= toIPv6(?))".to_owned(),
+                );
+                binds.push(Bind::Text(start));
+                binds.push(Bind::Text(end));
+            }
+        }
+    }
+    // Rows persisted before the asset table changed still carry the target
+    // group; only trust it when a destination asset name was enriched.
+    clauses.push("(alerts.dst_asset <> '' AND alerts.asset_group = ?)".to_owned());
+    binds.push(Bind::Text(group.to_owned()));
+    (format!("({})", clauses.join(" OR ")), binds)
 }
 
 fn check_filter_len(field: &str, len: usize) -> Result<(), ApiError> {
@@ -473,6 +586,52 @@ fn check_filter_len(field: &str, len: usize) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+/// Optional IP address filter. The value is parsed and canonicalized the
+/// same way asset enrichment canonicalizes addresses: IPv4-mapped IPv6
+/// becomes dotted IPv4 and IPv6 is rewritten to its canonical compressed form.
+fn parse_ip_filter(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    let address = trimmed.parse::<IpAddr>().map_err(|_| {
+        ApiError::invalid_argument(field, format!("{field} must be an IPv4 or IPv6 address"))
+    })?;
+    Ok(Some(canonical_ip(address).to_string()))
+}
+
+/// Optional destination port filter, 1-65535.
+fn parse_port_filter(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<u16>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    trimmed.parse::<u16>().map(Some).map_err(|_| {
+        ApiError::invalid_argument(
+            field,
+            format!("{field} must be an integer between 0 and 65535"),
+        )
+    })
 }
 
 fn validate_range(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Result<(), ApiError> {
@@ -516,6 +675,10 @@ fn push_in_list(
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
         ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
         ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
+        ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
     ),
     responses(
@@ -537,7 +700,11 @@ pub async fn list_alerts(
         .get("cursor")
         .map(|raw| parse_alert_cursor(raw))
         .transpose()?;
-    let filters = AlertFilters::from_params(&params)?;
+    let mut filters = AlertFilters::from_params(&params)?;
+    if filters.asset_group.is_some() {
+        let assets = load_assets(&state).await?;
+        filters.resolve_asset_group(&assets);
+    }
 
     let mut conditions: Vec<String> = Vec::new();
     let mut binds: Vec<Bind> = Vec::new();
@@ -585,7 +752,7 @@ pub async fn list_alerts(
     path = "/api/v1/alerts/{alert_id}",
     tag = "alerts",
     params(
-        ("alert_id" = u64, Path, description = "Suricata alert id (decimal)"),
+        ("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)"),
         ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor; uses the sorting-key prefix and disables the default window"),
         ("from" = Option<String>, Query, description = "Lower bound on `ts`, RFC 3339. When `sensor_id` is omitted the lookup defaults to the last 7 days; older alerts need an explicit `from`/`to`"),
         ("to" = Option<String>, Query, description = "Upper bound on `ts`, RFC 3339")
@@ -628,7 +795,7 @@ pub async fn get_alert(
     path = "/api/v1/alerts/{alert_id}/related",
     tag = "alerts",
     params(
-        ("alert_id" = u64, Path, description = "Suricata alert id (decimal)"),
+        ("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)"),
         ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`"),
         ("from" = Option<String>, Query, description = "Lower bound on the base alert `ts`, RFC 3339"),
         ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339"),
@@ -802,7 +969,7 @@ async fn related_group(
     path = "/api/v1/alerts/{alert_id}/timeline",
     tag = "alerts",
     params(
-        ("alert_id" = u64, Path, description = "Suricata alert id (decimal)"),
+        ("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)"),
         ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`"),
         ("from" = Option<String>, Query, description = "Lower bound on the base alert `ts`, RFC 3339"),
         ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339"),
@@ -872,7 +1039,7 @@ pub async fn alert_timeline(
     get,
     path = "/api/v1/alerts/{alert_id}/state",
     tag = "alerts",
-    params(("alert_id" = u64, Path, description = "Suricata alert id (decimal)")),
+    params(("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)")),
     responses(
         (status = 200, description = "Triage state; `open` when never changed", body = AlertStateResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
@@ -934,7 +1101,7 @@ async fn read_alert_state(state: &AppState, alert_id: u64) -> Result<AlertStateR
     patch,
     path = "/api/v1/alerts/{alert_id}/state",
     tag = "alerts",
-    params(("alert_id" = u64, Path, description = "Suricata alert id (decimal)")),
+    params(("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)")),
     request_body = AlertStateRequest,
     responses(
         (status = 200, description = "Stored state", body = AlertStateResponse),
@@ -1011,7 +1178,7 @@ pub async fn set_alert_state(
     post,
     path = "/api/v1/alerts/{alert_id}/state",
     tag = "alerts",
-    params(("alert_id" = u64, Path, description = "Suricata alert id (decimal)")),
+    params(("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)")),
     request_body = AlertStateRequest,
     responses(
         (status = 200, description = "Stored state", body = AlertStateResponse),
@@ -1040,6 +1207,17 @@ pub async fn set_alert_state_post(
 }
 
 // --- query helpers --------------------------------------------------------
+
+/// Load the current asset inventory for `asset_group` resolution.
+pub(crate) async fn load_assets(state: &AppState) -> Result<Vec<Asset>, ApiError> {
+    let service = AssetService::load(state.auth.pool().clone())
+        .await
+        .map_err(|err| ApiError::internal("failed to load assets", &err))?;
+    service
+        .list_assets()
+        .await
+        .map_err(|err| ApiError::internal("failed to load assets", &err))
+}
 
 /// One alert by id, using the sorting key where the caller allows it.
 pub(crate) async fn fetch_alert(
@@ -1380,8 +1558,8 @@ mod tests {
         let row = AlertRow {
             ts: DateTime::from_timestamp(1_766_000_000, 0).unwrap(),
             sensor_id: "sensor-a".to_owned(),
-            alert_id: 42,
-            flow_id: 7,
+            alert_id: 18_446_744_073_709_551_615,
+            flow_id: 1_234_567_890_123_456_789,
             community_id: "1:test".to_owned(),
             src_ip: "::ffff:10.0.0.1".to_owned(),
             src_port: 12345,
@@ -1416,6 +1594,132 @@ mod tests {
         let value = serde_json::to_value(row.into_item()).unwrap();
         assert_eq!(value["rule_source"], "local");
         assert_eq!(value["rule_direction"], "to_server");
+        assert_eq!(value["alert_id"], "18446744073709551615");
+        assert_eq!(value["flow_id"], "1234567890123456789");
+    }
+
+    #[test]
+    fn timeline_flow_ids_serialize_as_decimal_strings() {
+        let entry = TimelineEntry {
+            ts: "2026-12-16T03:04:05.123456Z".to_owned(),
+            kind: "alert".to_owned(),
+            flow_id: 9_223_372_036_854_775_807,
+            summary: "alert: sig".to_owned(),
+            alert_id: Some(18_446_744_073_709_551_615),
+            severity: Some(1),
+            pcap_ref: None,
+        };
+        let response = AlertTimelineResponse {
+            alert_id: 18_446_744_073_709_551_615,
+            sensor_id: "sensor-a".to_owned(),
+            flow_id: 9_223_372_036_854_775_807,
+            window_seconds: 3600,
+            items: vec![entry],
+            truncated: false,
+        };
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["alert_id"], "18446744073709551615");
+        assert_eq!(value["flow_id"], "9223372036854775807");
+        assert_eq!(value["items"][0]["flow_id"], "9223372036854775807");
+        assert_eq!(value["items"][0]["alert_id"], "18446744073709551615");
+    }
+
+    #[test]
+    fn new_filters_validate_and_canonicalize() {
+        let filters = AlertFilters::from_params(&params(&[
+            ("src_ip", " ::ffff:10.0.0.5 "),
+            ("dst_ip", "2001:0DB8::1"),
+            ("dst_port", "443"),
+            ("asset_group", " dmz "),
+        ]))
+        .unwrap();
+        assert_eq!(filters.src_ip.as_deref(), Some("10.0.0.5"));
+        assert_eq!(filters.dst_ip.as_deref(), Some("2001:db8::1"));
+        assert_eq!(filters.dst_port, Some(443));
+        assert_eq!(filters.asset_group.as_deref(), Some("dmz"));
+
+        let zero_port = AlertFilters::from_params(&params(&[("dst_port", "0")])).unwrap();
+        assert_eq!(zero_port.dst_port, Some(0));
+        let max_port = AlertFilters::from_params(&params(&[("dst_port", "65535")])).unwrap();
+        assert_eq!(max_port.dst_port, Some(65535));
+        for (field, value) in [
+            ("src_ip", "not-an-ip"),
+            ("src_ip", "10.0.0.0/24"),
+            ("src_ip", ""),
+            ("dst_ip", "2001:::1"),
+            ("dst_port", "65536"),
+            ("dst_port", "-1"),
+            ("dst_port", "1,2"),
+            ("dst_port", ""),
+            ("asset_group", ""),
+            ("asset_group", "   "),
+        ] {
+            let error = AlertFilters::from_params(&params(&[(field, value)])).unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{field}={value}");
+        }
+        let long_group = "g".repeat(MAX_ASSET_GROUP_BYTES + 1);
+        let error =
+            AlertFilters::from_params(&params(&[("asset_group", &long_group)])).unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn asset_group_filter_resolves_against_assets_and_pushes_down() {
+        use crate::enrich::asset::{Asset, AssetType, Criticality, Network};
+
+        let network = |cidr: &str| Network {
+            id: format!("n-{cidr}"),
+            asset_id: "a-web".to_owned(),
+            cidr: cidr.to_owned(),
+            prefix_len: 24,
+            note: None,
+        };
+        let assets = vec![
+            Asset {
+                id: "a-web".to_owned(),
+                name: "web".to_owned(),
+                asset_type: AssetType::Host,
+                group: Some("dmz".to_owned()),
+                owner: None,
+                criticality: Criticality::High,
+                tags: Vec::new(),
+                description: None,
+                networks: vec![network("10.0.0.0/24")],
+            },
+            Asset {
+                id: "a-db".to_owned(),
+                name: "db".to_owned(),
+                asset_type: AssetType::Host,
+                group: Some("data".to_owned()),
+                owner: None,
+                criticality: Criticality::Medium,
+                tags: Vec::new(),
+                description: None,
+                networks: Vec::new(),
+            },
+        ];
+        let mut filters = AlertFilters::from_params(&params(&[
+            ("src_ip", "10.0.0.5"),
+            ("dst_ip", "10.0.0.10"),
+            ("dst_port", "443"),
+            ("asset_group", "dmz"),
+        ]))
+        .unwrap();
+        filters.resolve_asset_group(&assets);
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        filters.push(&mut conditions, &mut binds);
+        assert_eq!(
+            conditions,
+            vec![
+                "alerts.src_ip = toIPv6(?)".to_owned(),
+                "alerts.dest_ip = toIPv6(?)".to_owned(),
+                "alerts.dest_port = ?".to_owned(),
+                "(alerts.dst_asset IN (?) OR (alerts.dest_ip >= toIPv6(?) AND alerts.dest_ip <= toIPv6(?)) OR (alerts.dst_asset <> '' AND alerts.asset_group = ?))".to_owned(),
+            ]
+        );
+        // src_ip, dst_ip, dst_port, asset name, range start/end, stored group
+        assert_eq!(binds.len(), 7);
     }
 
     #[test]

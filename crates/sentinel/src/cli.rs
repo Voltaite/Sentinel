@@ -723,11 +723,46 @@ fn run_capture_render(args: &CaptureRenderArgs, config: &Config) -> ExitCode {
     }
 }
 
+/// Render the default Suricata YAML from `config` without writing it.
+///
+/// Used by settings apply so the template substitution has one implementation.
+pub(crate) fn render_suricata_yaml(config: &Config) -> Result<String> {
+    let args = CaptureRenderArgs {
+        out: None,
+        engine: None,
+        interface: None,
+        threads: None,
+        promisc: None,
+        home_net: None,
+        eve_socket: None,
+        command_socket: None,
+        ring_dir: None,
+        rule_dir: None,
+        stats_interval: None,
+    };
+    let (rendered, _, _) = build_capture_config(&args, config)?;
+    Ok(rendered)
+}
+
 /// Build the rendered YAML and write it atomically.
 ///
 /// The template is written to a sibling temporary file and renamed into place,
 /// so a Suricata that re-reads the file never sees a half-written document.
 fn render_capture_config(args: &CaptureRenderArgs, config: &Config) -> Result<RenderedCapture> {
+    let (rendered, rendered_capture, log_dir) = build_capture_config(args, config)?;
+    // Suricata refuses to start when its default-log-dir does not exist, so
+    // `capture render` creates it alongside the configuration parent.
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("cannot create {}", log_dir.display()))?;
+    write_atomically(&rendered_capture.out, &rendered)?;
+    Ok(rendered_capture)
+}
+
+/// Build the rendered YAML plus its effective paths and log directory.
+fn build_capture_config(
+    args: &CaptureRenderArgs,
+    config: &Config,
+) -> Result<(String, RenderedCapture, PathBuf)> {
     let engine = resolve_engine(args.engine.unwrap_or(RenderEngine::Auto), config);
     let template = match engine {
         "af-xdp" => SURICATA_TEMPLATE_AF_XDP,
@@ -803,22 +838,20 @@ fn render_capture_config(args: &CaptureRenderArgs, config: &Config) -> Result<Re
         ("stats_interval", stats_interval.to_string()),
     ];
     let rendered = substitute_placeholders(template, &values)?;
-    // Suricata refuses to start when its default-log-dir does not exist, so
-    // `capture render` creates it alongside the configuration parent.
-    std::fs::create_dir_all(&log_dir)
-        .with_context(|| format!("cannot create {}", log_dir.display()))?;
-
     let out = args
         .out
         .clone()
         .unwrap_or_else(|| config.paths.run_dir.join("suricata.yaml"));
-    write_atomically(&out, &rendered)?;
-    Ok(RenderedCapture {
-        out,
-        eve_socket,
-        command_socket,
-        ring_dir,
-    })
+    Ok((
+        rendered,
+        RenderedCapture {
+            out,
+            eve_socket,
+            command_socket,
+            ring_dir,
+        },
+        log_dir,
+    ))
 }
 
 /// Effective template engine. `auto` follows `capture.mode`, and an `auto`
@@ -866,18 +899,24 @@ fn first_unrendered_placeholder(text: &str) -> Option<&str> {
 }
 
 /// Double-quote a YAML scalar.
-fn yaml_string(value: &str) -> String {
+pub(crate) fn yaml_string(value: &str) -> String {
     format!("\"{}\"", yaml_escape(value))
 }
 
 /// Escape the characters that matter inside a double-quoted YAML scalar.
-fn yaml_escape(value: &str) -> String {
+pub(crate) fn yaml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", u32::from(ch));
+            }
             _ => out.push(ch),
         }
     }

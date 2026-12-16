@@ -1,0 +1,305 @@
+import { describe, expect, it } from 'vitest';
+
+import type { EventTypeStats, SankeyData, TrendPoint } from '../api/client';
+import {
+	EVENT_TYPE_PALETTE,
+	SANKEY_KIND_META,
+	buildDistributionOption,
+	buildSankeyOption,
+	buildTrendOption,
+	escapeHtml,
+	eventTypeColor,
+	type ChartOption
+} from './charts';
+
+type SeriesRecord = Record<string, unknown> & {
+	type?: string;
+	data?: Array<Record<string, unknown>>;
+	links?: Array<Record<string, unknown>>;
+	label?: {
+		show?: boolean;
+		formatter?: (params: { data?: { displayLabel?: string }; name?: string }) => string;
+	};
+};
+
+function firstSeries(option: ChartOption): SeriesRecord {
+	return (option.series as SeriesRecord[])[0];
+}
+
+function xAxisData(option: ChartOption): string[] | undefined {
+	return (option.xAxis as { data?: string[] } | undefined)?.data;
+}
+
+function tooltipFormatter(option: ChartOption): (params: unknown) => string {
+	const tooltip = option.tooltip as { formatter: (params: unknown) => string };
+	return tooltip.formatter;
+}
+
+const sankeyFixture: SankeyData = {
+	nodes: [
+		{ id: 'src:10.0.0.1', kind: 'source', label: '10.0.0.1' },
+		{ id: 'type:scan_probe', kind: 'event_type', label: 'scan_probe' },
+		{ id: 'target:10.0.0.5:443', kind: 'target', label: '10.0.0.5:443' },
+		{ id: 'group:__ungrouped__', kind: 'asset_group', label: '' }
+	],
+	links: [
+		{ source: 'src:10.0.0.1', target: 'type:scan_probe', value: 5 },
+		{ source: 'type:scan_probe', target: 'target:10.0.0.5:443', value: 5 },
+		{ source: 'target:10.0.0.5:443', target: 'group:__ungrouped__', value: 5 },
+		{ source: 'missing', target: 'type:scan_probe', value: 7 },
+		{ source: 'src:10.0.0.1', target: 'type:scan_probe', value: 0 }
+	],
+	truncated: false
+};
+
+const eventTypeFixture: EventTypeStats[] = [
+	{
+		event_type: 'scan_probe',
+		alert_count: 10,
+		share: 0.6667,
+		high_count: 2,
+		handled_count: 4,
+		handled_rate: 0.4,
+		previous_count: 8,
+		change_rate: 0.25
+	},
+	{
+		event_type: 'brute_force',
+		alert_count: 5,
+		share: 0.3333,
+		high_count: 1,
+		handled_count: 0,
+		handled_rate: 0,
+		previous_count: 0,
+		change_rate: null
+	}
+];
+
+const trendFixture: TrendPoint[] = [
+	{ bucket: '2026-12-16T00:00:00Z', alert_count: 2, high_count: 1 },
+	{ bucket: '2026-12-16T01:00:00Z', alert_count: 0, high_count: 0 },
+	{ bucket: '2026-12-16T02:00:00Z', alert_count: 3, high_count: 2 }
+];
+
+describe('escapeHtml', () => {
+	it('escapes HTML-sensitive characters in tooltip content', () => {
+		expect(escapeHtml('<img src="x" onerror=\'a&b\'>')).toBe(
+			'&lt;img src=&quot;x&quot; onerror=&#39;a&amp;b&#39;&gt;'
+		);
+		expect(escapeHtml(null)).toBe('');
+	});
+});
+
+describe('eventTypeColor', () => {
+	it('is deterministic for known and unknown event types', () => {
+		expect(eventTypeColor('scan_probe')).toBe(EVENT_TYPE_PALETTE[0]);
+		expect(eventTypeColor('brute_force')).toBe(EVENT_TYPE_PALETTE[1]);
+		const first = eventTypeColor('custom_type');
+		expect(first).toBe(eventTypeColor('custom_type'));
+		expect(EVENT_TYPE_PALETTE).toContain(first);
+	});
+});
+
+describe('buildSankeyOption', () => {
+	it('maps nodes by kind to depth/color/label and keeps 未分组 for empty groups', () => {
+		const option = buildSankeyOption(sankeyFixture);
+		const series = firstSeries(option);
+		expect(series.type).toBe('sankey');
+		const nodes = series.data ?? [];
+		expect(nodes).toHaveLength(4);
+		expect(nodes.map((node) => node.depth)).toEqual([0, 1, 2, 3]);
+		expect(nodes[0].name).toBe('src:10.0.0.1');
+		expect(nodes[0].displayLabel).toBe('10.0.0.1');
+		expect(nodes[0].kind).toBe('source');
+		expect(nodes[0].value).toBe(5);
+		expect((nodes[0].itemStyle as { color: string }).color).toBe(SANKEY_KIND_META.source.color);
+		expect(nodes[1].eventType).toBe('scan_probe');
+		expect(nodes[1].value).toBe(5);
+		expect(nodes[2].kind).toBe('target');
+		expect(nodes[2].depth).toBe(2);
+		expect(nodes[2].value).toBe(5);
+		expect(nodes[3].displayLabel).toBe('未分组');
+		expect(nodes[3].value).toBe(5);
+		expect(nodes[3].label).toEqual({ position: 'left' });
+		expect(series.label?.show).toBe(true);
+		expect(series.label?.formatter?.({ data: { displayLabel: '10.0.0.1' } })).toBe('10.0.0.1');
+	});
+
+	it('computes node counts from the aggregated links instead of relying on ECharts', () => {
+		const option = buildSankeyOption({
+			nodes: [
+				{ id: 'src:a', kind: 'source', label: 'a' },
+				{ id: 'type:t', kind: 'event_type', label: 't' },
+				{ id: 'src:isolated', kind: 'source', label: 'isolated' }
+			],
+			links: [
+				{ source: 'src:a', target: 'type:t', value: 3 },
+				{ source: 'src:a', target: 'type:t', value: 4 },
+				{ source: 'src:a', target: 'missing', value: 99 }
+			],
+			truncated: false
+		});
+		const nodes = firstSeries(option).data ?? [];
+		expect(nodes.map((node) => node.value)).toEqual([7, 7, 0]);
+	});
+
+	it('filters links with unknown nodes or zero value and carries display labels', () => {
+		const series = firstSeries(buildSankeyOption(sankeyFixture));
+		const links = series.links ?? [];
+		expect(links).toHaveLength(3);
+		expect(links[0]).toMatchObject({
+			source: 'src:10.0.0.1',
+			target: 'type:scan_probe',
+			value: 5,
+			sourceLabel: '10.0.0.1',
+			targetLabel: 'scan_probe'
+		});
+		expect(links[2].targetLabel).toBe('未分组');
+	});
+
+	it('hides labels when the graph has too many nodes', () => {
+		const nodes = Array.from({ length: 49 }, (_, index) => ({
+			id: `src:10.0.0.${index + 1}`,
+			kind: 'source',
+			label: `10.0.0.${index + 1}`
+		}));
+		const option = buildSankeyOption({ nodes, links: [], truncated: false });
+		expect(firstSeries(option).label?.show).toBe(false);
+	});
+
+	it('handles an empty graph', () => {
+		const series = firstSeries(buildSankeyOption({ nodes: [], links: [], truncated: false }));
+		expect(series.data).toEqual([]);
+		expect(series.links).toEqual([]);
+	});
+
+	it('renders escaped node and edge tooltips with the node link count', () => {
+		const option = buildSankeyOption(sankeyFixture);
+		const formatter = tooltipFormatter(option);
+		const series = firstSeries(option);
+		const nodeHtml = formatter({
+			dataType: 'node',
+			data: series.data?.[0],
+			value: 12
+		});
+		expect(nodeHtml).toContain('威胁来源');
+		expect(nodeHtml).toContain('10.0.0.1');
+		expect(nodeHtml).toContain('告警数');
+		expect(nodeHtml).toContain('5');
+		expect(nodeHtml).toContain('点击写入对应筛选');
+		expect(nodeHtml).not.toContain('告警数：<b>12</b>');
+
+		const existingNodeHtml = formatter({
+			dataType: 'node',
+			data: series.data?.[1]
+		});
+		expect(existingNodeHtml).toContain('事件类型');
+		expect(existingNodeHtml).toContain('scan_probe');
+		expect(existingNodeHtml).toContain('5');
+
+		const edgeHtml = formatter({ dataType: 'edge', data: series.links?.[0] });
+		expect(edgeHtml).toContain('10.0.0.1');
+		expect(edgeHtml).toContain('→');
+		expect(edgeHtml).toContain('scan_probe');
+		expect(edgeHtml).toContain('5');
+
+		const escaped = formatter({
+			dataType: 'node',
+			data: { kind: 'source', displayLabel: '<script>', value: 1 }
+		});
+		expect(escaped).toContain('&lt;script&gt;');
+		expect(escaped).not.toContain('<script>');
+	});
+});
+
+describe('buildDistributionOption', () => {
+	it('maps event types to donut slices with Chinese labels and stable colors', () => {
+		const option = buildDistributionOption(eventTypeFixture, 15);
+		const series = firstSeries(option);
+		expect(series.type).toBe('pie');
+		expect(series.radius).toEqual(['58%', '82%']);
+		const data = series.data ?? [];
+		expect(data).toHaveLength(2);
+		expect(data[0]).toMatchObject({
+			name: '扫描探测',
+			value: 10,
+			eventType: 'scan_probe'
+		});
+		expect((data[0].itemStyle as { color: string }).color).toBe(eventTypeColor('scan_probe'));
+		expect(data[1]).toMatchObject({
+			name: '暴力破解',
+			value: 5,
+			eventType: 'brute_force'
+		});
+	});
+
+	it('drops zero-count types and handles a zero total safely', () => {
+		const withZero: EventTypeStats[] = [
+			...eventTypeFixture,
+			{
+				event_type: 'other',
+				alert_count: 0,
+				share: 0,
+				high_count: 0,
+				handled_count: 0,
+				handled_rate: 0,
+				previous_count: 0,
+				change_rate: null
+			}
+		];
+		expect(firstSeries(buildDistributionOption(withZero, 15)).data).toHaveLength(2);
+		const empty = buildDistributionOption([], 0);
+		expect(firstSeries(empty).data).toEqual([]);
+		const html = tooltipFormatter(empty)({
+			data: { name: '未知', value: 0 },
+			percent: 0
+		});
+		expect(html).toContain('0.0%');
+		expect(html).not.toContain('NaN');
+	});
+
+	it('renders an escaped tooltip with count and percent', () => {
+		const option = buildDistributionOption(eventTypeFixture, 15);
+		const html = tooltipFormatter(option)({
+			data: { name: '<b>扫描</b>', value: 10, eventType: 'scan_probe' }
+		});
+		expect(html).toContain('&lt;b&gt;扫描&lt;/b&gt;');
+		expect(html).toContain('10');
+		expect(html).toContain('66.7%');
+	});
+});
+
+describe('buildTrendOption', () => {
+	it('builds category labels from bucket_seconds and maps both series', () => {
+		const option = buildTrendOption(trendFixture, 3600);
+		expect(xAxisData(option)).toEqual(['12-16 00:00', '12-16 01:00', '12-16 02:00']);
+		const seriesList = option.series as SeriesRecord[];
+		expect(seriesList).toHaveLength(2);
+		expect(seriesList[0]).toMatchObject({ name: '告警总数', type: 'bar', data: [2, 0, 3] });
+		expect(seriesList[1]).toMatchObject({ name: '高危告警', type: 'line', data: [1, 0, 2] });
+
+		expect(xAxisData(buildTrendOption(trendFixture, 60))).toEqual(['00:00', '01:00', '02:00']);
+		expect(xAxisData(buildTrendOption(trendFixture, 86400))).toEqual(['12-16', '12-16', '12-16']);
+	});
+
+	it('renders an axis tooltip with the full bucket timestamp and escaped series names', () => {
+		const option = buildTrendOption(trendFixture, 3600);
+		const html = tooltipFormatter(option)([
+			{ dataIndex: 0, seriesName: '告警总数', value: 2 },
+			{ dataIndex: 0, seriesName: '<高危>', value: 1 }
+		]);
+		expect(html).toContain('2026-12-16 00:00:00 UTC');
+		expect(html).toContain('告警总数');
+		expect(html).toContain('2');
+		expect(html).toContain('&lt;高危&gt;');
+		expect(html).not.toContain('<高危>');
+	});
+
+	it('handles an empty trend without throwing', () => {
+		const option = buildTrendOption([], 3600);
+		const seriesList = option.series as SeriesRecord[];
+		expect(xAxisData(option)).toEqual([]);
+		expect(seriesList[0].data).toEqual([]);
+		expect(seriesList[1].data).toEqual([]);
+	});
+});
