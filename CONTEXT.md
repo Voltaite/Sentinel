@@ -804,13 +804,20 @@
   适配已装共享库的本地主机）、`cargo build -p sentinel`、从 `cargo metadata` 取
   target_directory 的 `debug/sentinel` 并用 `SENTINEL_E2E_BIN` 传给
   `pnpm -C web test:e2e`。`.github/workflows/ci.yml` 的 `e2e` job 提供
-  `clickhouse/clickhouse-server:26.8` service container（端口 8123 + health
-  check），设置 `SENTINEL_TEST_CLICKHOUSE=1` 与
-  `SENTINEL_E2E_PLAYWRIGHT_WITH_DEPS=1` 后直接调用 `bash scripts/ci.sh e2e`，
-  不再在 workflow 里重复 `pnpm install` 或 Playwright 安装步骤；本切片在
-  `sentinel-dev` 验证了 `scripts/ci.sh e2e` 与全阶段，未在 GitHub Actions 上实际
-  触发该新 job。`web/package.json` 增加 `@playwright/test` devDependency 与
-  `test:e2e` 脚本，`web/pnpm-lock.yaml` 同步。
+  `clickhouse/clickhouse-server:26.8` service container（端口 8123），其
+  `CLICKHOUSE_USER=default` / `CLICKHOUSE_PASSWORD=sentinel-ci-e2e` 与带认证的
+  healthcheck（`clickhouse-client --user default --password sentinel-ci-e2e --query 'SELECT 1'`）
+  必须设置：镜像 entrypoint 在未设置 `CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD` 时会
+  禁用 `default` 用户的网络访问，导致 HTTP 401（Code 194）；job env 同步
+  `SENTINEL_TEST_CLICKHOUSE_USER=default` 与
+  `SENTINEL_TEST_CLICKHOUSE_PASSWORD=sentinel-ci-e2e`，并设置
+  `SENTINEL_TEST_CLICKHOUSE=1` 与 `SENTINEL_E2E_PLAYWRIGHT_WITH_DEPS=1` 后直接
+  调用 `bash scripts/ci.sh e2e`，不再在 workflow 里重复 `pnpm install` 或
+  Playwright 安装步骤；本切片在 `sentinel-dev` 验证了 `scripts/ci.sh e2e` 与全阶段。
+  该 job 已随 PR #4 实际触发 GitHub Actions，并据此修复了 pnpm 供应链策略
+  （`svelte-check` 固定到 4.8.0）与 ClickHouse service 认证问题后重新验证；
+  PR #4 最新 run 的最终结论以 PR 检查结果为准。`web/package.json` 增加
+  `@playwright/test` devDependency 与 `test:e2e` 脚本，`web/pnpm-lock.yaml` 同步。
 - **前端依赖与 pnpm 供应链策略**：`web/package.json` 的 `packageManager` 固定
   `pnpm@12.16.1`，pnpm 12 默认 `minimumReleaseAge=24h`，GitHub Actions 会拒绝
   发布时间不足 24 小时的包；`svelte-check@4.8.1`（2026-12-15 发布）因此使

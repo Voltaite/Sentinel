@@ -119,10 +119,16 @@ jobs:
     services:
       clickhouse:
         image: clickhouse/clickhouse-server:26.8
+        # The image entrypoint disables network access for user 'default'
+        # unless CLICKHOUSE_USER/CLICKHOUSE_PASSWORD are set; without them the
+        # HTTP port rejects the E2E setup with 401 Code 194.
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: sentinel-ci-e2e
         ports:
           - 8123:8123
         options: >-
-          --health-cmd "clickhouse-client --query 'SELECT 1'"
+          --health-cmd "clickhouse-client --user default --password sentinel-ci-e2e --query 'SELECT 1'"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
@@ -130,6 +136,7 @@ jobs:
       SENTINEL_TEST_CLICKHOUSE: "1"
       SENTINEL_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
       SENTINEL_TEST_CLICKHOUSE_USER: default
+      SENTINEL_TEST_CLICKHOUSE_PASSWORD: sentinel-ci-e2e
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
