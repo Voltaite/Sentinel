@@ -474,3 +474,65 @@
     ClickHouse HTTP 需要密码导致告警/关联/时间线/PCAP 查询返回 500）。
   - 后端 `flow_id` 在 `AlertItem`/PCAP 路径参数中的大整数精度问题属于后端
     契约问题，前端保留字符串写法，但 schema 中仍为 number，后续随契约修复。
+
+## P3 S5 前端统计驾驶舱（S5，已完成切片）
+
+- **定位与导航**：`/` 仍重定向 `/alerts`，首屏 triage 不变；导航第二项
+  `/dashboard` 改为“统计”并去掉建设中标记。页面明确标注次要统计视图与数据源
+  `GET /api/v1/dashboard`，显示有效窗口、环比对照窗口、趋势桶粒度与查询时间。
+- **筛选与 URL**：复用 `web/src/lib/alerts/filters.ts` 全部解析/序列化/校验/
+  URL 同步函数，经 `web/src/lib/dashboard/params.ts` 薄封装保持两个页面参数
+  语法不漂移；筛选栏支持时间预设（1h/24h/7d/30d）与自定义 from/to、severity、
+  event_type、asset、sensor_id、signature_id、q。筛选写入 URL（`replaceState`
+  与 `$page.url.search` 回填，刷新/分享/前进后退一致），每次筛选变化整页重新
+  请求 dashboard，所有模块共用同一响应。URL 同步先校验原始 search
+  （`decideDashboardUrlSync` / `decideAlertUrlSync`），归一化后相等但原始 token
+  非法时仍进入错误态；非法分支推进请求票据废弃在途响应，错误态下“刷新”不发
+  非法筛选请求（dashboard 与 `/alerts` 都有守卫并引导重置）。
+- **模块与状态**：工作台四卡（待处理、总告警、高危、处置进度，含 4 状态堆叠条
+  与处置率），`triage_truncated=true` 显示 5000 条截断提示；Sankey 为
+  来源 → 事件类型 → 目标 → 资产组（ECharts SVG，按 kind 分层着色，资产组空
+  标签兜底“未分组”，超 48 节点隐藏文字标签，`truncated=true` 提示仅 Top 关系）；
+  事件类型环图 + 可点击图例 + 总数，统计表含数量/占比/高危数/处置率/环比
+  （`change_rate=null` 显示“—”，悬浮显示 `previous_count`）；时间趋势为柱状
+  总数 + 折线高危，轴标签按 `bucket_seconds` 选择格式；Top 10 来源/目标表；最近
+  20 条事件表（`alert_id` 保持字符串）。加载骨架、合法零值空状态、中文
+  `ApiError` 重试态与 503 固定文案均覆盖。
+- **图表实现**：纯数据映射在 `web/src/lib/dashboard/charts.ts`（Sankey/环图/
+  趋势的 option、tooltip HTML 转义、kind 颜色/层级、eventType 稳定配色），
+  Sankey 节点 `value` 由过滤后的 links 汇总（incoming/outgoing 取较大值）写入
+  节点数据，保证真实 ECharts hover 的计数正确；Vitest node 环境直接测 option
+  构造函数。`EChart.svelte` 在 `onMount` 动态 `import('echarts')` 并用
+  ResizeObserver 自适应；加载失败显示“重试加载图表”按钮，点击会重新 import 并
+  挂载实例，卸载时清理 observer/实例并废弃在途加载。
+- **交互与 `/alerts` 深链**：点击事件类型图例、环图扇区、统计表行、Sankey
+  事件类型节点会切换 `event_type` 筛选并写 URL：多选时点击已选 token 真正从
+  逗号列表移除该 token，单 token 时清空，未选 token 追加；`isEventTypeActive`
+  按 token 判定高亮与文案。最近事件行跳转 `/alerts`，带当前筛选 + 有效窗口
+  `from`/`to` + `alert_id`；`/alerts` 在完整 search 变化时单独比较 `alert_id`
+  （新增/变更/清除都能触发，即使归一化筛选相等），清除 `alert_id` 关闭抽屉，
+  筛选变化写出 URL 时丢弃 `alert_id`。读取 `alert_id` 先用
+  `parseFocusAlertId` 校验十进制 u64 范围（非法发中文提示且不发请求），再先用
+  已加载列表定位，否则用 `getAlert(alert_id, {from,to,sensor_id})` 取详情；
+  `getAlert` 返回后用 focus token 与当前 focus id 校验，期间筛选或焦点变化则
+  丢弃旧响应，不打开与当前上下文不一致的抽屉。
+- **契约缺口（按现有契约实现，未改后端）**：
+  - 后端筛选只有 `asset`（匹配源/目标资产名），没有 `src_ip`/`dst_ip`/
+    `asset_group` 过滤参数，因此 Top 来源/目标行与 Sankey 的来源/目标/资产组
+    节点无法写入精确筛选；排行行改为跳转 `/alerts` 当前窗口，Sankey 仅事件
+    类型节点可筛选，其余节点悬停查看关系，界面注明限制。
+  - `RecentEvent` 不含 `sensor_id`，深链用有效窗口 + `alert_id` 定位；若告警
+    在窗口外或查询失败，抽屉改为显示定位失败提示。
+  - 布局无横向滚动：工作台 `md:grid-cols-2 xl:grid-cols-4`（1440/1920 四块一
+    排、1080 2×2、720 单列降级）；表格在窄屏转为多行标签卡片，桌面保持高密度
+    网格。
+- **测试与已知缺口**：新增 `alerts/deepLink.test.ts`（`alert_id` u64 校验、
+  深链新增/变更/清除与非法 URL 判定、focus token 竞态守卫），
+  `dashboard/params.test.ts`（参数复用/校验/非法原始 token 判定、多 event_type
+  token 切换/移除、跳转 query）、`format.test.ts`（工作台汇总零值、环比 null、
+  占比、资产组、IPv6 host:port、桶粒度/轴格式）、`charts.test.ts`（Sankey/环图/
+  趋势 option 映射、Sankey 节点 link 汇总计数、tooltip 转义、节点限制、空数据）、
+  `requests.test.ts`（`listDashboard` query、503 固定文案、401 回调）。Vitest 仍
+  为 node 环境，图表未做 DOM/浏览器渲染与 1920/1440/1080/720 视觉验收；ECharts
+  全量 chunk 触发构建 >500 kB 体积提示（仅图表挂载时动态加载）；动态 import
+  失败重试按钮没有 DOM 测试。

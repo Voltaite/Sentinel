@@ -7,10 +7,12 @@
 	import {
 		ApiError,
 		describeApiError,
+		getAlert,
 		getAlertState,
 		getMe,
 		listAlerts,
 		setAlertState,
+		type AlertFocusQuery,
 		type AlertItem,
 		type AlertState,
 		type AlertStateStatus
@@ -25,16 +27,14 @@
 		hasActiveFilters,
 		localInputToRfc3339,
 		normalizeAlertFilters,
-		parseAlertFilters,
 		presetFrom,
 		reconcilePendingAlerts,
 		rfc3339ToLocalInput,
 		serializeAlertFilters,
-		shouldApplyUrlFilters,
 		validateAlertFilters,
-		validateAlertQueryString,
 		type AlertFilters
 	} from '$lib/alerts/filters';
+	import { decideAlertUrlSync, isCurrentFocus } from '$lib/alerts/deepLink';
 	import {
 		alertKey,
 		EVENT_TYPE_LABELS,
@@ -84,6 +84,9 @@
 	let draft = $state<AlertFilters>(emptyAlertFilters());
 	let filterError = $state<string | null>(null);
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+	let focusAlertId: string | null = null;
+	let lastFocusKey: string | null = null;
+	let focusToken = 0;
 
 	let selectedKey = $state<string | null>(null);
 	let selectedAlert = $state<AlertItem | null>(null);
@@ -145,18 +148,33 @@
 		replaceState(target, page.state);
 	}
 
-	function syncFromUrl(search: string): void {
-		const next = parseAlertFilters(search);
-		if (!shouldApplyUrlFilters(next, untrack(() => filters), urlInitialized)) return;
-		urlInitialized = true;
-		filters = cloneAlertFilters(next);
-		draft = cloneAlertFilters(next);
+	function resetDrawerSelection(): void {
 		drawerOpen = false;
 		selectedKey = null;
 		selectedAlert = null;
-		const error = validateAlertQueryString(search);
-		if (error) {
-			filterError = error;
+	}
+
+	function syncFromUrl(search: string): void {
+		const decision = decideAlertUrlSync({
+			search,
+			currentFilters: untrack(() => filters),
+			urlInitialized,
+			lastFocusKey
+		});
+		if (decision.action === 'noop') return;
+		urlInitialized = true;
+		lastFocusKey = decision.focusKey;
+		focusToken += 1;
+		const token = focusToken;
+
+		if (decision.action === 'invalid') {
+			// Invalidate any in-flight list or deep-link request before showing the error.
+			requestId = nextRequestTicket(requestId);
+			focusAlertId = null;
+			filters = cloneAlertFilters(decision.filters);
+			draft = cloneAlertFilters(decision.filters);
+			resetDrawerSelection();
+			filterError = decision.validationError;
 			firstLoadError = null;
 			loadMoreError = null;
 			loading = false;
@@ -164,10 +182,51 @@
 			alerts = [];
 			nextCursor = null;
 			clearPendingAlerts();
+			triageNotice = null;
+			if (decision.focus.error) triageError = decision.focus.error;
 			return;
 		}
+
 		filterError = null;
-		void loadFirstPage(next);
+		const requestedFocusId = decision.focus.alertId;
+
+		if (decision.action === 'reload') {
+			filters = cloneAlertFilters(decision.filters);
+			draft = cloneAlertFilters(decision.filters);
+			resetDrawerSelection();
+			if (decision.focus.error) {
+				focusAlertId = null;
+				triageError = decision.focus.error;
+			} else {
+				focusAlertId = requestedFocusId;
+				if (requestedFocusId) triageError = null;
+			}
+			void loadFirstPage(decision.filters).then(() => {
+				if (requestedFocusId) {
+					void focusAlertFromUrl(requestedFocusId, decision.filters, token);
+				}
+			});
+			return;
+		}
+
+		if (decision.action === 'focus-error') {
+			focusAlertId = null;
+			resetDrawerSelection();
+			triageError = decision.focus.error ?? '告警 ID 无效';
+			return;
+		}
+		if (decision.action === 'clear-focus') {
+			focusAlertId = null;
+			drawerOpen = false;
+			triageError = null;
+			return;
+		}
+		if (decision.action === 'focus' && requestedFocusId) {
+			focusAlertId = requestedFocusId;
+			resetDrawerSelection();
+			triageError = null;
+			void focusAlertFromUrl(requestedFocusId, decision.filters, token);
+		}
 	}
 
 	// Follow SvelteKit's reactive URL: back/forward, AppShell links to /alerts
@@ -181,6 +240,8 @@
 	});
 
 	function applyNow(): void {
+		focusAlertId = null;
+		focusToken += 1;
 		if (debounceTimer !== null) {
 			clearTimeout(debounceTimer);
 			debounceTimer = null;
@@ -295,6 +356,45 @@
 		}
 	}
 
+	/**
+	 * Open the alert named by URL `?alert_id=` (used by the dashboard's recent
+	 * events table). Prefer the row already loaded; otherwise fetch the alert
+	 * directly with the active time/sensor focus. A failed lookup is shown as a
+	 * dismissible notice and never changes the list filters.
+	 */
+	async function focusAlertFromUrl(
+		id: string,
+		active: AlertFilters,
+		token: number
+	): Promise<void> {
+		if (!isCurrentFocus(token, focusToken, id, focusAlertId)) return;
+		if (firstLoadError) {
+			if (isCurrentFocus(token, focusToken, id, focusAlertId)) focusAlertId = null;
+			return;
+		}
+		const existing = alerts.find((alert) => alert.alert_id === id);
+		if (existing) {
+			if (!isCurrentFocus(token, focusToken, id, focusAlertId)) return;
+			focusAlertId = null;
+			openAlert(existing);
+			return;
+		}
+		const query: AlertFocusQuery = {};
+		if (active.from) query.from = active.from;
+		if (active.to) query.to = active.to;
+		if (active.sensor_id) query.sensor_id = active.sensor_id;
+		try {
+			const alert = await getAlert(id, query);
+			if (!isCurrentFocus(token, focusToken, id, focusAlertId)) return;
+			focusAlertId = null;
+			openAlert(alert);
+		} catch (error) {
+			if (!isCurrentFocus(token, focusToken, id, focusAlertId)) return;
+			focusAlertId = null;
+			triageError = `未能定位告警 ${id}：${describeApiError(error)}`;
+		}
+	}
+
 	async function loadMore(): Promise<void> {
 		if (!nextCursor || loadingMore) return;
 		const current = nextRequestTicket(requestId);
@@ -324,6 +424,7 @@
 	}
 
 	function manualRefresh(): void {
+		if (filterError) return;
 		triageError = null;
 		triageNotice = null;
 		clearPendingAlerts();
@@ -536,7 +637,7 @@
 				type="button"
 				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
 				onclick={manualRefresh}
-				disabled={loading}
+				disabled={loading || filterError !== null}
 			>
 				刷新
 			</button>

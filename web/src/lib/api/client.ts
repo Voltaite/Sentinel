@@ -43,6 +43,18 @@ export type SuppressionList = components['schemas']['SuppressionListResponse'];
 export type SuppressionMatchType = 'category' | 'tag' | 'mitre_tactic' | 'signature';
 export type PcapItem = components['schemas']['PcapItem'];
 export type PcapList = components['schemas']['PcapListResponse'];
+export type Dashboard = components['schemas']['DashboardResponse'];
+export type DashboardWindow = components['schemas']['DashboardWindow'];
+export type DashboardWorkbench = components['schemas']['Workbench'];
+export type DashboardStatusCount = components['schemas']['StatusCount'];
+export type SourceRankItem = components['schemas']['SourceRankItem'];
+export type TargetRankItem = components['schemas']['TargetRankItem'];
+export type EventTypeStats = components['schemas']['EventTypeStats'];
+export type TrendPoint = components['schemas']['TrendPoint'];
+export type RecentEvent = components['schemas']['RecentEvent'];
+export type SankeyData = components['schemas']['SankeyData'];
+export type SankeyNode = components['schemas']['SankeyNode'];
+export type SankeyLink = components['schemas']['SankeyLink'];
 export type Me = components['schemas']['MeResponse'];
 export type Session = components['schemas']['SessionResponse'];
 export type Role = components['schemas']['Role'];
@@ -399,6 +411,25 @@ export async function listAlerts(
 
 	const { data, error, response } = await client.GET('/api/v1/alerts', {
 		params: { query: query as { limit?: number; cursor?: string } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/dashboard`, sharing the `/api/v1/alerts` filter parameters. */
+export async function listDashboard(
+	options: AlertFilterQuery = {},
+	client: Client<paths> = api
+): Promise<Dashboard> {
+	const query = compactQuery(options);
+	const { data, error, response } = await client.GET('/api/v1/dashboard', {
+		params: {
+			query: query as NonNullable<
+				paths['/api/v1/dashboard']['get']['parameters']['query']
+			>
+		}
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
