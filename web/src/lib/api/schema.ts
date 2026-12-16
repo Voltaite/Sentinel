@@ -287,6 +287,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dashboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Dashboard aggregates for every cockpit module.
+         * @description Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
+         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, and the
+         *     ignored compatibility parameter `q`) and reuses its parser and validator.
+         */
+        get: operations["get_dashboard"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events/{event_type}": {
         parameters: {
             query?: never;
@@ -921,6 +943,58 @@ export interface components {
              */
             uptime_seconds: number;
         };
+        /** @description `GET /api/v1/dashboard` response. */
+        DashboardResponse: {
+            /**
+             * Format: int64
+             * @description Total alerts across all event types, for pie/donut percentages.
+             */
+            event_type_total: number;
+            /**
+             * @description Event type distribution and statistics (one row per type, total in
+             *     [`DashboardResponse::event_type_total`]).
+             */
+            event_types: components["schemas"]["EventTypeStats"][];
+            /** @description Newest alerts for the event table. */
+            recent_events: components["schemas"]["RecentEvent"][];
+            /** @description Top attack relations for the Sankey diagram. */
+            sankey: components["schemas"]["SankeyData"];
+            /** @description Top 10 threat sources. */
+            top_sources: components["schemas"]["SourceRankItem"][];
+            /** @description Top 10 victim targets. */
+            top_targets: components["schemas"]["TargetRankItem"][];
+            /** @description Alert count time series, oldest bucket first. */
+            trend: components["schemas"]["TrendPoint"][];
+            /** @description Effective time window, trend bucket size and comparison window. */
+            window: components["schemas"]["DashboardWindow"];
+            /** @description Workbench: totals, pending count and triage progress. */
+            workbench: components["schemas"]["Workbench"];
+        };
+        /**
+         * @description Effective dashboard time window (all timestamps UTC RFC 3339). These are
+         *     exactly the bounds used in every ClickHouse query.
+         */
+        DashboardWindow: {
+            /**
+             * Format: int32
+             * @description Trend bucket width in seconds (60, 300, 900, 3600, 21600, 86400 or 604800).
+             */
+            bucket_seconds: number;
+            /**
+             * @description Inclusive lower bound. Defaults to `to - 24h` when omitted.
+             * @example 2026-12-14T00:00:00.000000Z
+             */
+            from: string;
+            /** @description Inclusive lower bound of the comparison window. */
+            previous_from: string;
+            /** @description Exclusive upper bound of the comparison window. */
+            previous_to: string;
+            /**
+             * @description Exclusive upper bound. Defaults to the current time when omitted.
+             * @example 2026-12-15T00:00:00.000000Z
+             */
+            to: string;
+        };
         /** @description Machine readable error code plus a human readable message. */
         ErrorDetail: {
             /**
@@ -1018,6 +1092,47 @@ export interface components {
             items: components["schemas"]["EventItem"][];
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
+        };
+        /** @description Event type distribution and comparison statistics. */
+        EventTypeStats: {
+            /**
+             * Format: int64
+             * @description Alert count in the current window.
+             */
+            alert_count: number;
+            /**
+             * Format: double
+             * @description `(alert_count - previous_count) / previous_count`; `null` when the
+             *     preceding window has no alerts of this type.
+             */
+            change_rate?: number | null;
+            /** @description Sentinel event type (`scan_probe`, ...). */
+            event_type: string;
+            /**
+             * Format: int64
+             * @description Alerts with any non-`open` triage status.
+             */
+            handled_count: number;
+            /**
+             * Format: double
+             * @description `handled_count / alert_count`, 0.0..=1.0.
+             */
+            handled_rate: number;
+            /**
+             * Format: int64
+             * @description Alerts with `severity = 1`.
+             */
+            high_count: number;
+            /**
+             * Format: int64
+             * @description Alert count for this type in the preceding window of equal length.
+             */
+            previous_count: number;
+            /**
+             * Format: double
+             * @description Share of all matching alerts, 0.0..=1.0.
+             */
+            share: number;
         };
         /** @description One row of the `flows` table. */
         FlowItem: {
@@ -1333,6 +1448,43 @@ export interface components {
              */
             written_files: number;
         };
+        /** @description One row of the recent event table. */
+        RecentEvent: {
+            /**
+             * @description Suricata alert id as a decimal string.
+             * @example 1234567890123456789
+             */
+            alert_id: string;
+            /** @description Destination address. */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dst_port: number;
+            /** @description Sentinel event type. */
+            event_type: string;
+            /** @description Transport protocol. */
+            proto: string;
+            /**
+             * Format: int32
+             * @description Rule severity, 1 = high.
+             */
+            severity: number;
+            /** @description Rule description (`signature`). */
+            signature: string;
+            /** @description Source address. */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Source port.
+             */
+            src_port: number;
+            /** @description `open`, `acknowledged`, `closed` or `false_positive`. */
+            status: string;
+            /** @description Event time, UTC, microsecond precision. */
+            ts: string;
+        };
         /**
          * @description A user role. Ordering is `viewer < analyst < admin`, which the RBAC checks
          *     rely on.
@@ -1454,6 +1606,45 @@ export interface components {
             status: string;
             /** @description Version the attempt produced or targeted. */
             version?: string | null;
+        };
+        /**
+         * @description Sankey graph for top attack relations:
+         *     source -> event type -> target -> asset group.
+         */
+        SankeyData: {
+            /** @description Aggregated directed links. */
+            links: components["schemas"]["SankeyLink"][];
+            /** @description Deduplicated nodes. */
+            nodes: components["schemas"]["SankeyNode"][];
+            /**
+             * @description True when more than 100 `(source, event_type, target)` relations
+             *     matched and only the top 100 are included.
+             */
+            truncated: boolean;
+        };
+        /** @description One Sankey directed link. */
+        SankeyLink: {
+            /** @description Source node id. */
+            source: string;
+            /** @description Target node id. */
+            target: string;
+            /**
+             * Format: int64
+             * @description Aggregated alert count.
+             */
+            value: number;
+        };
+        /** @description One Sankey node. */
+        SankeyNode: {
+            /** @description Stable node id (`src:...`, `type:...`, `target:...`, `group:...`). */
+            id: string;
+            /** @description `source`, `event_type`, `target` or `asset_group`. */
+            kind: string;
+            /**
+             * @description Display label. The asset group label is the group name, or `未分组`
+             *     when the destination matched no asset group.
+             */
+            label: string;
         };
         /**
          * @description What a token may do, independent of its owner's role.
@@ -1584,6 +1775,23 @@ export interface components {
             /** @description Public URL (credentials and query strings stripped). */
             url: string;
         };
+        /** @description One row of the threat source ranking. */
+        SourceRankItem: {
+            /**
+             * Format: int64
+             * @description Alert count from this source.
+             */
+            alert_count: number;
+            /**
+             * Format: int64
+             * @description Alerts with `severity = 1`.
+             */
+            high_count: number;
+            /** @description Time of the newest alert from this source. */
+            last_seen: string;
+            /** @description Source address (IPv4 without the `::ffff:` prefix). */
+            src_ip: string;
+        };
         /** @description Spool directory state (PLAN.md §6.1 backpressure). */
         SpoolStatus: {
             /**
@@ -1626,6 +1834,16 @@ export interface components {
              * @description Spool writes that failed at the filesystem level.
              */
             write_failures: number;
+        };
+        /** @description One triage status count. */
+        StatusCount: {
+            /**
+             * Format: int64
+             * @description Number of alerts in that state.
+             */
+            count: number;
+            /** @description `open`, `acknowledged`, `closed` or `false_positive`. */
+            status: string;
         };
         /** @description ClickHouse reachability and schema state. */
         StorageStatus: {
@@ -1693,6 +1911,23 @@ export interface components {
             protocol: string;
             /** @description Always `true`; a failure is an error response. */
             sent: boolean;
+        };
+        /** @description One row of the victim target ranking. */
+        TargetRankItem: {
+            /**
+             * Format: int64
+             * @description Alert count on this destination.
+             */
+            alert_count: number;
+            /** @description Asset group resolved from the asset table; empty when unmatched. */
+            asset_group: string;
+            /** @description Destination address. */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dst_port: number;
         };
         /** @description One row of the merged timeline. */
         TimelineEntry: {
@@ -1766,6 +2001,50 @@ export interface components {
             name: string;
             /** @description Effective scope. */
             scope: components["schemas"]["Scope"];
+        };
+        /** @description One point of the time trend. */
+        TrendPoint: {
+            /**
+             * Format: int64
+             * @description Alerts in the bucket.
+             */
+            alert_count: number;
+            /**
+             * @description Bucket start, UTC RFC 3339. Buckets are aligned to the epoch-based
+             *     bucket grid; the first partial bucket is labelled with `window.from`.
+             */
+            bucket: string;
+            /**
+             * Format: int64
+             * @description Alerts in the bucket with `severity = 1`.
+             */
+            high_count: number;
+        };
+        /** @description Workbench summary. */
+        Workbench: {
+            /**
+             * Format: int64
+             * @description Matching alerts with `severity = 1`.
+             */
+            high_alerts: number;
+            /**
+             * Format: int64
+             * @description Alerts still `open` (no triage row or an explicit `open` row).
+             */
+            pending_alerts: number;
+            /** @description Counts for every triage status, including zeros. */
+            status_counts: components["schemas"]["StatusCount"][];
+            /**
+             * Format: int64
+             * @description Alerts matching the filters.
+             */
+            total_alerts: number;
+            /**
+             * @description True when more than 5000 non-`open` triage rows exist; only the 5000
+             *     most recently updated are joined, and older non-open states count as
+             *     `open` in this response.
+             */
+            triage_truncated: boolean;
         };
     };
     responses: never;
@@ -3092,6 +3371,88 @@ export interface operations {
             };
             /** @description No such token */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_dashboard: {
+        parameters: {
+            query?: {
+                /** @description Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 366 days */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; defaults to now */
+                to?: string;
+                /** @description Sensor that recorded the alert */
+                sensor_id?: string;
+                /** @description One integer or a comma separated list */
+                signature_id?: string;
+                /** @description One severity or a comma separated list (1 = high) */
+                severity?: string;
+                /** @description One event type or a comma separated list */
+                event_type?: string;
+                /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
+                asset?: string;
+                /** @description Not implemented: accepted and ignored for client compatibility */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dashboard aggregates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DashboardResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

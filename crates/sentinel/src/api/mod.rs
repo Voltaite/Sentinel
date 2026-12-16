@@ -20,6 +20,7 @@
 pub mod alerts;
 pub mod assets;
 pub mod audit;
+pub mod dashboard;
 pub mod flows;
 pub mod pcap;
 pub mod rules;
@@ -62,6 +63,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/health", get(system::health))
         .route("/sensor", get(system::sensor))
         .route("/alerts", get(alerts::list_alerts))
+        .route("/dashboard", get(dashboard::get_dashboard))
         .route("/alerts/{alert_id}", get(alerts::get_alert))
         .route("/alerts/{alert_id}/related", get(alerts::related_alerts))
         .route("/alerts/{alert_id}/timeline", get(alerts::alert_timeline))
@@ -676,6 +678,7 @@ impl Modify for SecurityAddon {
         alerts::get_alert_state,
         alerts::set_alert_state,
         alerts::set_alert_state_post,
+        dashboard::get_dashboard,
         pcap::list_pcap,
         pcap::download_pcap,
         rules::rules_status,
@@ -718,6 +721,18 @@ impl Modify for SecurityAddon {
         alerts::TimelineEntry,
         alerts::AlertStateResponse,
         alerts::AlertStateRequest,
+        dashboard::DashboardResponse,
+        dashboard::DashboardWindow,
+        dashboard::Workbench,
+        dashboard::StatusCount,
+        dashboard::SourceRankItem,
+        dashboard::TargetRankItem,
+        dashboard::EventTypeStats,
+        dashboard::TrendPoint,
+        dashboard::RecentEvent,
+        dashboard::SankeyData,
+        dashboard::SankeyNode,
+        dashboard::SankeyLink,
         pcap::PcapListResponse,
         pcap::PcapItem,
         rules::RuleStatusResponse,
@@ -756,6 +771,7 @@ impl Modify for SecurityAddon {
     tags(
         (name = "system", description = "Process health and sensor metadata"),
         (name = "alerts", description = "Suricata alerts stored in ClickHouse"),
+        (name = "dashboard", description = "Cockpit aggregates over alerts"),
         (name = "pcap", description = "Extracted per-flow captures"),
         (name = "rules", description = "Rule sources, versions and updates"),
         (name = "stream", description = "Server-sent events for new alerts"),

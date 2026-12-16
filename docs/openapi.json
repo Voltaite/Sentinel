@@ -1938,6 +1938,160 @@
         ]
       }
     },
+    "/api/v1/dashboard": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Dashboard aggregates for every cockpit module.",
+        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, and the\nignored compatibility parameter `q`) and reuses its parser and validator.",
+        "operationId": "get_dashboard",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 366 days",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; defaults to now",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Sensor that recorded the alert",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "signature_id",
+            "in": "query",
+            "description": "One integer or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "One severity or a comma separated list (1 = high)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "description": "One event type or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Not implemented: accepted and ignored for client compatibility",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dashboard aggregates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/events/{event_type}": {
       "get": {
         "tags": [
@@ -4045,6 +4199,113 @@
           }
         }
       },
+      "DashboardResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/dashboard` response.",
+        "required": [
+          "window",
+          "workbench",
+          "top_sources",
+          "top_targets",
+          "event_types",
+          "event_type_total",
+          "trend",
+          "recent_events",
+          "sankey"
+        ],
+        "properties": {
+          "event_type_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total alerts across all event types, for pie/donut percentages.",
+            "minimum": 0
+          },
+          "event_types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EventTypeStats"
+            },
+            "description": "Event type distribution and statistics (one row per type, total in\n[`DashboardResponse::event_type_total`])."
+          },
+          "recent_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecentEvent"
+            },
+            "description": "Newest alerts for the event table."
+          },
+          "sankey": {
+            "$ref": "#/components/schemas/SankeyData",
+            "description": "Top attack relations for the Sankey diagram."
+          },
+          "top_sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceRankItem"
+            },
+            "description": "Top 10 threat sources."
+          },
+          "top_targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetRankItem"
+            },
+            "description": "Top 10 victim targets."
+          },
+          "trend": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TrendPoint"
+            },
+            "description": "Alert count time series, oldest bucket first."
+          },
+          "window": {
+            "$ref": "#/components/schemas/DashboardWindow",
+            "description": "Effective time window, trend bucket size and comparison window."
+          },
+          "workbench": {
+            "$ref": "#/components/schemas/Workbench",
+            "description": "Workbench: totals, pending count and triage progress."
+          }
+        }
+      },
+      "DashboardWindow": {
+        "type": "object",
+        "description": "Effective dashboard time window (all timestamps UTC RFC 3339). These are\nexactly the bounds used in every ClickHouse query.",
+        "required": [
+          "from",
+          "to",
+          "bucket_seconds",
+          "previous_from",
+          "previous_to"
+        ],
+        "properties": {
+          "bucket_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Trend bucket width in seconds (60, 300, 900, 3600, 21600, 86400 or 604800).",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "Inclusive lower bound. Defaults to `to - 24h` when omitted.",
+            "example": "2026-12-14T00:00:00.000000Z"
+          },
+          "previous_from": {
+            "type": "string",
+            "description": "Inclusive lower bound of the comparison window."
+          },
+          "previous_to": {
+            "type": "string",
+            "description": "Exclusive upper bound of the comparison window."
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive upper bound. Defaults to the current time when omitted.",
+            "example": "2026-12-15T00:00:00.000000Z"
+          }
+        }
+      },
       "ErrorDetail": {
         "type": "object",
         "description": "Machine readable error code plus a human readable message.",
@@ -4279,6 +4540,67 @@
               "null"
             ],
             "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "EventTypeStats": {
+        "type": "object",
+        "description": "Event type distribution and comparison statistics.",
+        "required": [
+          "event_type",
+          "alert_count",
+          "share",
+          "high_count",
+          "handled_count",
+          "handled_rate",
+          "previous_count"
+        ],
+        "properties": {
+          "alert_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert count in the current window.",
+            "minimum": 0
+          },
+          "change_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`(alert_count - previous_count) / previous_count`; `null` when the\npreceding window has no alerts of this type."
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type (`scan_probe`, ...)."
+          },
+          "handled_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with any non-`open` triage status.",
+            "minimum": 0
+          },
+          "handled_rate": {
+            "type": "number",
+            "format": "double",
+            "description": "`handled_count / alert_count`, 0.0..=1.0."
+          },
+          "high_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with `severity = 1`.",
+            "minimum": 0
+          },
+          "previous_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert count for this type in the preceding window of equal length.",
+            "minimum": 0
+          },
+          "share": {
+            "type": "number",
+            "format": "double",
+            "description": "Share of all matching alerts, 0.0..=1.0."
           }
         }
       },
@@ -4829,6 +5151,76 @@
           }
         }
       },
+      "RecentEvent": {
+        "type": "object",
+        "description": "One row of the recent event table.",
+        "required": [
+          "alert_id",
+          "ts",
+          "signature",
+          "src_ip",
+          "src_port",
+          "dst_ip",
+          "dst_port",
+          "proto",
+          "event_type",
+          "severity",
+          "status"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Suricata alert id as a decimal string.",
+            "example": "1234567890123456789"
+          },
+          "dst_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dst_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type."
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rule severity, 1 = high.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Rule description (`signature`)."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address."
+          },
+          "src_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source port.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive`."
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC, microsecond precision."
+          }
+        }
+      },
       "Role": {
         "type": "string",
         "description": "A user role. Ordering is `viewer < analyst < admin`, which the RBAC checks\nrely on.",
@@ -5132,6 +5524,83 @@
           }
         }
       },
+      "SankeyData": {
+        "type": "object",
+        "description": "Sankey graph for top attack relations:\nsource -> event type -> target -> asset group.",
+        "required": [
+          "nodes",
+          "links",
+          "truncated"
+        ],
+        "properties": {
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SankeyLink"
+            },
+            "description": "Aggregated directed links."
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SankeyNode"
+            },
+            "description": "Deduplicated nodes."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when more than 100 `(source, event_type, target)` relations\nmatched and only the top 100 are included."
+          }
+        }
+      },
+      "SankeyLink": {
+        "type": "object",
+        "description": "One Sankey directed link.",
+        "required": [
+          "source",
+          "target",
+          "value"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "Source node id."
+          },
+          "target": {
+            "type": "string",
+            "description": "Target node id."
+          },
+          "value": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Aggregated alert count.",
+            "minimum": 0
+          }
+        }
+      },
+      "SankeyNode": {
+        "type": "object",
+        "description": "One Sankey node.",
+        "required": [
+          "id",
+          "label",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable node id (`src:...`, `type:...`, `target:...`, `group:...`)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`source`, `event_type`, `target` or `asset_group`."
+          },
+          "label": {
+            "type": "string",
+            "description": "Display label. The asset group label is the group name, or `未分组`\nwhen the destination matched no asset group."
+          }
+        }
+      },
       "Scope": {
         "type": "string",
         "description": "What a token may do, independent of its owner's role.",
@@ -5399,6 +5868,38 @@
           }
         }
       },
+      "SourceRankItem": {
+        "type": "object",
+        "description": "One row of the threat source ranking.",
+        "required": [
+          "src_ip",
+          "alert_count",
+          "high_count",
+          "last_seen"
+        ],
+        "properties": {
+          "alert_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert count from this source.",
+            "minimum": 0
+          },
+          "high_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with `severity = 1`.",
+            "minimum": 0
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Time of the newest alert from this source."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address (IPv4 without the `::ffff:` prefix)."
+          }
+        }
+      },
       "SpoolStatus": {
         "type": "object",
         "description": "Spool directory state (PLAN.md §6.1 backpressure).",
@@ -5460,6 +5961,26 @@
             "format": "int64",
             "description": "Spool writes that failed at the filesystem level.",
             "minimum": 0
+          }
+        }
+      },
+      "StatusCount": {
+        "type": "object",
+        "description": "One triage status count.",
+        "required": [
+          "status",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of alerts in that state.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive`."
           }
         }
       },
@@ -5621,6 +6142,38 @@
           "sent": {
             "type": "boolean",
             "description": "Always `true`; a failure is an error response."
+          }
+        }
+      },
+      "TargetRankItem": {
+        "type": "object",
+        "description": "One row of the victim target ranking.",
+        "required": [
+          "dst_ip",
+          "dst_port",
+          "asset_group",
+          "alert_count"
+        ],
+        "properties": {
+          "alert_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert count on this destination.",
+            "minimum": 0
+          },
+          "asset_group": {
+            "type": "string",
+            "description": "Asset group resolved from the asset table; empty when unmatched."
+          },
+          "dst_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dst_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
           }
         }
       },
@@ -5808,6 +6361,75 @@
             "description": "Effective scope."
           }
         }
+      },
+      "TrendPoint": {
+        "type": "object",
+        "description": "One point of the time trend.",
+        "required": [
+          "bucket",
+          "alert_count",
+          "high_count"
+        ],
+        "properties": {
+          "alert_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the bucket.",
+            "minimum": 0
+          },
+          "bucket": {
+            "type": "string",
+            "description": "Bucket start, UTC RFC 3339. Buckets are aligned to the epoch-based\nbucket grid; the first partial bucket is labelled with `window.from`."
+          },
+          "high_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the bucket with `severity = 1`.",
+            "minimum": 0
+          }
+        }
+      },
+      "Workbench": {
+        "type": "object",
+        "description": "Workbench summary.",
+        "required": [
+          "total_alerts",
+          "high_alerts",
+          "pending_alerts",
+          "status_counts",
+          "triage_truncated"
+        ],
+        "properties": {
+          "high_alerts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts with `severity = 1`.",
+            "minimum": 0
+          },
+          "pending_alerts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts still `open` (no triage row or an explicit `open` row).",
+            "minimum": 0
+          },
+          "status_counts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatusCount"
+            },
+            "description": "Counts for every triage status, including zeros."
+          },
+          "total_alerts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts matching the filters.",
+            "minimum": 0
+          },
+          "triage_truncated": {
+            "type": "boolean",
+            "description": "True when more than 5000 non-`open` triage rows exist; only the 5000\nmost recently updated are joined, and older non-open states count as\n`open` in this response."
+          }
+        }
       }
     },
     "securitySchemes": {
@@ -5830,6 +6452,10 @@
     {
       "name": "alerts",
       "description": "Suricata alerts stored in ClickHouse"
+    },
+    {
+      "name": "dashboard",
+      "description": "Cockpit aggregates over alerts"
     },
     {
       "name": "pcap",
