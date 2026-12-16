@@ -24,6 +24,14 @@ const TEST_DATABASE: &str = "sentinel_p1_test";
 /// Separate database so the two ignored tests can run concurrently: they both
 /// drop and recreate their schema.
 const E2E_DATABASE: &str = "sentinel_p1_e2e";
+/// Dedicated database for the concurrent migration test.
+const CONCURRENT_DATABASE: &str = "sentinel_p2_concurrent";
+/// Dedicated database for the lock ownership test.
+const LOCK_DATABASE: &str = "sentinel_p2_lock";
+/// Dedicated database for the drop-then-recreate lock test.
+const DROP_LOCK_DATABASE: &str = "sentinel_p2_drop_lock";
+/// Dedicated database for the cancelled-migration test.
+const CANCEL_DATABASE: &str = "sentinel_p2_cancel";
 
 const EXPECTED_TABLES: [&str; 10] = [
     "alerts",
@@ -95,7 +103,14 @@ async fn migrate_creates_schema_and_is_idempotent() {
     store.ping().await.unwrap();
 
     let first_run = store.migrate().await.unwrap();
-    assert_eq!(first_run, vec!["0001_schema.sql".to_owned()]);
+    assert_eq!(
+        first_run,
+        vec![
+            "0001_schema.sql".to_owned(),
+            "0002_alert_criticality.sql".to_owned(),
+            "0003_rule_sources_snapshot.sql".to_owned()
+        ]
+    );
 
     let tables = store.list_tables().await.unwrap();
     for table in EXPECTED_TABLES {
@@ -134,6 +149,177 @@ async fn migrate_creates_schema_and_is_idempotent() {
 
     println!("applied: {first_run:?}");
     println!("tables: {tables:?}");
+}
+
+/// Two independent clients migrating the same empty database must not both
+/// apply the schema: one applies it, the other waits on the ClickHouse lock
+/// and sees a no-op. The lock row is owned by a token and removed on release.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn concurrent_migrations_apply_once() {
+    let ch = test_config_for(CONCURRENT_DATABASE);
+    let first = ClickHouseStore::connect(&ch).await.unwrap();
+    first
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(CONCURRENT_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+    let second = ClickHouseStore::connect(&ch).await.unwrap();
+
+    let left_task = tokio::spawn(async move { first.migrate().await });
+    let right_task = tokio::spawn(async move { second.migrate().await });
+    let left = left_task.await.unwrap().unwrap();
+    let right = right_task.await.unwrap().unwrap();
+
+    // Each migration file may have been applied by only one caller.
+    assert_eq!(
+        left.len() + right.len(),
+        3,
+        "every migration must be applied exactly once, got {left:?} and {right:?}"
+    );
+    let mut union: Vec<&str> = left
+        .iter()
+        .chain(right.iter())
+        .map(String::as_str)
+        .collect();
+    union.sort_unstable();
+    assert_eq!(
+        union,
+        [
+            "0001_schema.sql",
+            "0002_alert_criticality.sql",
+            "0003_rule_sources_snapshot.sql"
+        ]
+    );
+    assert!(
+        left.is_empty() || right.is_empty(),
+        "one caller must wait and apply nothing"
+    );
+
+    let probe = ClickHouseStore::connect(&ch).await.unwrap();
+    let rows: u64 = probe
+        .bootstrap_client()
+        .query("SELECT count(DISTINCT version) FROM ?.schema_migrations")
+        .bind(clickhouse::sql::Identifier(CONCURRENT_DATABASE))
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(rows, 3, "schema_migrations must record each file once");
+    assert_eq!(
+        probe.migration_lock_owner().await.unwrap(),
+        None,
+        "the lock row must be released"
+    );
+}
+
+/// A live lock is respected; an expired lock (updated_at older than the TTL)
+/// is taken over and its stale owner row is purged.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn a_live_lock_blocks_and_a_stale_lock_is_taken_over() {
+    let ch = test_config_for(LOCK_DATABASE);
+    let store = ClickHouseStore::connect(&ch).await.unwrap();
+    store
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(LOCK_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let client = store.bootstrap_client();
+    let query = |sql: &'static str| {
+        client
+            .query(sql)
+            .bind(clickhouse::sql::Identifier(LOCK_DATABASE))
+    };
+
+    // A live owner: migrate must wait (and we cancel it) without stealing.
+    query(
+        "INSERT INTO ?.schema_migrations_lock (name, owner, updated_at) \
+         VALUES ('migration', 'live-owner', now64(3, 'UTC'))",
+    )
+    .execute()
+    .await
+    .unwrap();
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap().as_deref(),
+        Some("live-owner")
+    );
+    // The age is measured by ClickHouse (`now64()`), so a skewed Sentinel
+    // clock cannot make a fresh lock look expired.
+    let age = store.migration_lock_age_ms().await.unwrap().unwrap();
+    assert!(
+        age.abs() < 5_000,
+        "lock age must come from the ClickHouse clock, got {age}ms"
+    );
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(2), store.migrate()).await;
+    assert!(waited.is_err(), "migrate must wait for a live lock");
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap().as_deref(),
+        Some("live-owner"),
+        "a live lock must not be stolen"
+    );
+    query("DELETE FROM ?.schema_migrations_lock WHERE name = 'migration'")
+        .execute()
+        .await
+        .unwrap();
+
+    // An expired owner: migrate takes over, applies nothing (already
+    // migrated), and clears the stale row on release.
+    query(
+        "INSERT INTO ?.schema_migrations_lock (name, owner, updated_at) \
+         VALUES ('migration', 'stale-owner', now64(3, 'UTC') - INTERVAL 10 MINUTE)",
+    )
+    .execute()
+    .await
+    .unwrap();
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap().as_deref(),
+        Some("stale-owner")
+    );
+    let applied = store.migrate().await.unwrap();
+    assert!(applied.is_empty(), "schema was already migrated");
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap(),
+        None,
+        "the stale row must be purged and the new claim released"
+    );
+}
+
+/// A migration future cancelled by an upper-level timeout must not leave the
+/// owner row behind; the guard releases it after a short grace period.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn a_cancelled_migration_releases_the_lock() {
+    let ch = test_config_for(CANCEL_DATABASE);
+    let store = ClickHouseStore::connect(&ch).await.unwrap();
+    store
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(CANCEL_DATABASE))
+        .execute()
+        .await
+        .unwrap();
+
+    // May finish normally or be cancelled mid-flight.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1), store.migrate()).await;
+
+    // A normal migration afterwards must not be blocked by a leaked lock (and
+    // also creates the database if the cancelled attempt never got that far).
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(15), store.migrate()).await;
+    assert!(
+        matches!(retried, Ok(Ok(_))),
+        "a cancelled migration left the lock stuck: {retried:?}"
+    );
+    assert_eq!(
+        store.migration_lock_owner().await.unwrap(),
+        None,
+        "a cancelled migration must release its lock"
+    );
 }
 
 /// One row of the alert check query.
@@ -224,5 +410,29 @@ async fn replay_writes_the_alert_fixture() {
 
     if scratch.exists() {
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn drop_and_immediate_recreate_acquires_the_lock_without_a_sleep() {
+    let store = ClickHouseStore::connect(&test_config_for(DROP_LOCK_DATABASE))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        store
+            .bootstrap_client()
+            .query("DROP DATABASE IF EXISTS ?")
+            .bind(clickhouse::sql::Identifier(DROP_LOCK_DATABASE))
+            .execute()
+            .await
+            .unwrap();
+        // No sleep here: the lock claim must become visible through FINAL.
+        let applied = store.migrate().await.unwrap();
+        assert_eq!(
+            applied.len(),
+            3,
+            "first migrate after drop must apply all files"
+        );
     }
 }

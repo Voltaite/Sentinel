@@ -12,15 +12,18 @@ After=suricata.service
 [Service]
 Type=simple
 User=sentinel
-Group=sentinel
+# The capture group is shared with Suricata so the EVE socket and the PCAP ring
+# can be reached without running either daemon as root. See README.md.
+Group=sentinel-capture
 ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml
 Restart=on-failure
 RestartSec=5s
 
-# P2 capture needs raw sockets (AF_PACKET / AF_XDP) without running as root.
-# The bounding set is restricted to exactly these two capabilities.
-AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+# Capture is Suricata's job: Sentinel only reads the EVE socket and writes
+# ClickHouse, so no capability is granted to this service.
+# CAP_NET_RAW / CAP_NET_ADMIN belong to the Suricata unit (or its userspace).
+# The empty assignment below clears the bounding set explicitly.
+CapabilityBoundingSet=
 
 LimitNOFILE=65536
 # PLAN.md §4.1 scheduling weights: Suricata 200, ClickHouse 100, Sentinel 100.
@@ -33,11 +36,12 @@ ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/var/lib/sentinel /var/log/sentinel /run/sentinel
 
-# Optional environment file, e.g. SENTINEL_CLICKHOUSE_PASSWORD. Missing file
-# is ignored because of the leading `-`.
-EnvironmentFile=-/etc/sentinel/environment
+# ClickHouse credentials live in `storage.clickhouse.password` in the TOML file
+# (mode 0640, group sentinel-capture). The binary does not read an environment
+# file today; PLAN.md §6.11 moves the password to a systemd credential later.
 # PLAN.md §6.11: secrets belong in systemd credentials or the keyring, not in
-# environment variables. P2 replaces the EnvironmentFile above with:
+# environment variables or the TOML file. A later slice replaces this comment
+# with:
 #   LoadCredential=clickhouse.password:/etc/sentinel/clickhouse.password
 # and the binary reads $CREDENTIALS_DIRECTORY/clickhouse.password.
 

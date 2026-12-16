@@ -37,11 +37,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use clap::ValueEnum;
-use sentinel_eve::{Event, EventType, EventTypeMap};
+use sentinel_eve::{Event, EventTypeMap};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::ingest::{self, AlertRow, DnsRow, FlowRow, HttpRow, TableRow, TlsRow};
+use crate::ingest::{self, AlertRow, DnsRow, FlowRow, HttpRow, StatsRow, TableRow, TlsRow};
 use crate::store::{ClickHouseStore, SqliteStore};
 
 /// Suricata configuration for pcap replay, embedded so the replay does not
@@ -386,6 +386,7 @@ struct Sink {
     dns: Vec<DnsRow>,
     http: Vec<HttpRow>,
     tls: Vec<TlsRow>,
+    stats: Vec<StatsRow>,
 }
 
 impl Sink {
@@ -399,6 +400,7 @@ impl Sink {
             dns: Vec::new(),
             http: Vec::new(),
             tls: Vec::new(),
+            stats: Vec::new(),
         }
     }
 
@@ -434,6 +436,12 @@ impl Sink {
                     flush_rows(self.client.as_ref(), "tls", &mut self.tls).await?;
                 }
             }
+            TableRow::Stats(row) => {
+                self.stats.push(*row);
+                if self.stats.len() >= self.max_rows {
+                    flush_rows(self.client.as_ref(), "sensor_stats", &mut self.stats).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -444,6 +452,7 @@ impl Sink {
         flush_rows(self.client.as_ref(), "dns", &mut self.dns).await?;
         flush_rows(self.client.as_ref(), "http", &mut self.http).await?;
         flush_rows(self.client.as_ref(), "tls", &mut self.tls).await?;
+        flush_rows(self.client.as_ref(), "sensor_stats", &mut self.stats).await?;
         Ok(())
     }
 }
@@ -516,12 +525,10 @@ async fn open_sink(config: &Config, dry_run: bool) -> Result<Sink> {
 
 /// Load `event_type_map` overrides from SQLite when the database exists.
 ///
-/// `priority` is part of the ORDER BY so the lowest priority value is applied
-/// last and wins if two rows ever cover the same key. Today
-/// `event_type_map (match_type, match_value)` is unique, so in practice each
-/// key has exactly one row.
-async fn load_event_type_map(config: &Config) -> Result<EventTypeMap> {
-    let mut map = EventTypeMap::builtin();
+/// The table read and the override order live in
+/// [`crate::enrich::load_event_type_map`], which the resident consumer also
+/// uses, so replay and live classification cannot drift.
+pub(crate) async fn load_event_type_map(config: &Config) -> Result<EventTypeMap> {
     let path = &config.storage.sqlite.path;
     if !path.exists() {
         debug!(
@@ -529,7 +536,7 @@ async fn load_event_type_map(config: &Config) -> Result<EventTypeMap> {
             "no SQLite database at {}; using the built-in event type table",
             path.display()
         );
-        return Ok(map);
+        return Ok(EventTypeMap::builtin());
     }
 
     let store = SqliteStore::connect(path)
@@ -540,50 +547,7 @@ async fn load_event_type_map(config: &Config) -> Result<EventTypeMap> {
         .await
         .context("failed to migrate the SQLite schema")?;
 
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT match_type, match_value, event_type FROM event_type_map \
-         WHERE enabled = 1 ORDER BY priority DESC, match_type ASC, match_value ASC",
-    )
-    .fetch_all(store.pool())
-    .await
-    .context("failed to read event_type_map")?;
-
-    for (match_type, match_value, event_type) in rows {
-        let Some(event_type) = parse_event_type(&event_type) else {
-            warn!(
-                target: "sentinel::replay",
-                "ignoring event_type_map row with unknown event type {event_type:?}"
-            );
-            continue;
-        };
-        match match_type.as_str() {
-            "category" => map.insert_category(match_value, event_type),
-            "tag" => map.insert_tag(match_value, event_type),
-            "mitre_tactic" => map.insert_mitre_tactic(match_value, event_type),
-            other => warn!(
-                target: "sentinel::replay",
-                "ignoring event_type_map row with unknown match_type {other:?}"
-            ),
-        }
-    }
-
-    Ok(map)
-}
-
-fn parse_event_type(value: &str) -> Option<EventType> {
-    Some(match value {
-        "scan_probe" => EventType::ScanProbe,
-        "network_attack" => EventType::NetworkAttack,
-        "brute_force" => EventType::BruteForce,
-        "malware_c2" => EventType::MalwareC2,
-        "anomalous_service" => EventType::AnomalousService,
-        "anomalous_traffic" => EventType::AnomalousTraffic,
-        "dns_event" => EventType::DnsEvent,
-        "mining" => EventType::Mining,
-        "exfiltration" => EventType::Exfiltration,
-        "other" => EventType::Other,
-        _ => return None,
-    })
+    crate::enrich::load_event_type_map(store.pool()).await
 }
 
 fn count_event(counts: &mut Counts, event: &Event) {
@@ -860,9 +824,12 @@ mod tests {
             "exfiltration",
             "other",
         ] {
-            assert_eq!(parse_event_type(value).map(EventType::as_str), Some(value));
+            assert_eq!(
+                crate::enrich::parse_event_type(value).map(sentinel_eve::EventType::as_str),
+                Some(value)
+            );
         }
-        assert_eq!(parse_event_type("nope"), None);
+        assert_eq!(crate::enrich::parse_event_type("nope"), None);
     }
 
     #[tokio::test]
@@ -995,11 +962,11 @@ mod tests {
         let event = Event::parse_line(line).unwrap();
         assert_eq!(
             sentinel_eve::classify(&event, &EventTypeMap::builtin()),
-            EventType::NetworkAttack
+            sentinel_eve::EventType::NetworkAttack
         );
         assert_eq!(
             sentinel_eve::classify(&event, &map),
-            EventType::BruteForce,
+            sentinel_eve::EventType::BruteForce,
             "the SQLite row must override the built-in category mapping"
         );
 

@@ -1,9 +1,10 @@
 //! Typed Sentinel configuration.
 //!
 //! The configuration is a TOML document with one table per concern (server,
-//! sensor, storage, paths, suricata, doctor). Every table is optional: a
-//! missing table, or a missing key inside it, falls back to the built-in
-//! defaults below, so an empty file is a valid configuration.
+//! sensor, capture, ingest, pcap, syslog, storage, paths, suricata, auth,
+//! geoip, rules, doctor). Every table is optional: a missing table, or a
+//! missing key inside it, falls back to the built-in defaults below, so an
+//! empty file is a valid configuration.
 //!
 //! Unknown keys are rejected. TOML parse errors (including an unknown key)
 //! carry the line and column of the offending key, which is what `sentinel
@@ -38,6 +39,26 @@ pub const DEFAULT_CLICKHOUSE_USER: &str = "default";
 pub const DEFAULT_CLICKHOUSE_FLUSH_INTERVAL_MS: u64 = 1_000;
 /// Default ClickHouse flush batch size (PLAN.md §7.1: or every 10k rows).
 pub const DEFAULT_CLICKHOUSE_FLUSH_MAX_ROWS: u64 = 10_000;
+/// Default cap on the total bytes held by the spool (2 GiB).
+pub const DEFAULT_CLICKHOUSE_SPOOL_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default cap on the number of spool files.
+pub const DEFAULT_CLICKHOUSE_SPOOL_MAX_FILES: u64 = 20_000;
+/// Default timeout for one ClickHouse operation (insert, select, ping).
+pub const DEFAULT_CLICKHOUSE_OPERATION_TIMEOUT_MS: u64 = 10_000;
+/// Default spool directory for batches ClickHouse could not accept.
+pub const DEFAULT_SPOOL_DIR: &str = "/var/lib/sentinel/spool";
+/// Default PCAP ring directory written by Suricata's `pcap-log`.
+pub const DEFAULT_RING_DIR: &str = "/var/lib/sentinel/pcap/ring";
+/// Default capture engine selection (`auto`: AF_XDP when usable, else AF_PACKET).
+pub const DEFAULT_CAPTURE_MODE: CaptureMode = CaptureMode::Auto;
+/// Default AF_PACKET thread count.
+pub const DEFAULT_CAPTURE_THREADS: u32 = 2;
+/// Capture in promiscuous mode by default (a TAP/SPAN port needs it).
+pub const DEFAULT_CAPTURE_PROMISC: bool = true;
+/// Default EVE line length cap: 1 MiB. Longer lines are discarded and counted.
+pub const DEFAULT_EVE_MAX_LINE_BYTES: u64 = 1024 * 1024;
+/// Default bounded queue between the EVE consumer and the ClickHouse writer.
+pub const DEFAULT_INGEST_QUEUE_CAPACITY: u64 = 8192;
 /// Default data directory (SQLite, spool, GeoIP, ...).
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/sentinel";
 /// Default log directory.
@@ -46,31 +67,161 @@ pub const DEFAULT_LOG_DIR: &str = "/var/log/sentinel";
 pub const DEFAULT_RUN_DIR: &str = "/run/sentinel";
 /// Default PCAP root (PLAN.md §7.3 places `ring/` and `flows/` below it).
 pub const DEFAULT_PCAP_DIR: &str = "/var/lib/sentinel/pcap";
+/// Full-flow PCAP extraction is on by default; the extraction itself lands in
+/// the next slice, this switch only gates it.
+pub const DEFAULT_PCAP_ENABLED: bool = true;
+/// Default directory for extracted per-flow captures.
+pub const DEFAULT_PCAP_FLOWS_DIR: &str = "/var/lib/sentinel/pcap/flows";
+/// Default retention of extracted per-flow captures, in days.
+pub const DEFAULT_PCAP_RETENTION_DAYS: u32 = 90;
+/// Default total size budget for per-flow captures (100 GiB).
+pub const DEFAULT_PCAP_MAX_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+/// Default filesystem usage above which extraction stops (80%).
+pub const DEFAULT_PCAP_DISK_HIGH_WATERMARK: f64 = 0.80;
+/// Default cap for one extracted flow capture (50 MiB).
+pub const DEFAULT_PCAP_PER_FLOW_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// Default seconds kept before the trigger packet of an extracted flow.
+pub const DEFAULT_PCAP_EXTRACT_BEFORE_SEC: u32 = 60;
+/// Default seconds kept after the trigger packet of an extracted flow.
+pub const DEFAULT_PCAP_EXTRACT_AFTER_SEC: u32 = 60;
+/// A full-traffic PCAP ring is off by default; only alert-triggered captures
+/// are written unless the operator asks for everything.
+pub const DEFAULT_PCAP_FULL_CAPTURE_RING: bool = false;
+/// Syslog forwarding is off by default.
+pub const DEFAULT_SYSLOG_ENABLED: bool = false;
+/// Default syslog collector host, used only when forwarding is enabled.
+pub const DEFAULT_SYSLOG_HOST: &str = "127.0.0.1";
+/// Default syslog collector port (TLS syslog, RFC 5425).
+pub const DEFAULT_SYSLOG_PORT: u16 = 6514;
+/// Default syslog transport.
+pub const DEFAULT_SYSLOG_PROTOCOL: SyslogProtocol = SyslogProtocol::Tls;
+/// Default syslog facility.
+pub const DEFAULT_SYSLOG_FACILITY: SyslogFacility = SyslogFacility::Local0;
+/// Default bounded queue between the alert pipeline and the syslog sender.
+pub const DEFAULT_SYSLOG_QUEUE_CAPACITY: u64 = 4096;
+/// Default timeout for one syslog send attempt (connect plus write).
+pub const DEFAULT_SYSLOG_TIMEOUT_MS: u64 = 2_000;
+/// Default detail-page URL written into the syslog message; `{alert_id}` is
+/// replaced with the alert id.
+pub const DEFAULT_SYSLOG_ALERT_URL_TEMPLATE: &str = "http://localhost:8080/alerts/{alert_id}";
+/// Send one test message at startup. Off; it exists so a deployment can prove
+/// the collector is reachable without waiting for a real alert.
+pub const DEFAULT_SYSLOG_SEND_TEST_ON_START: bool = false;
+/// Send attempts per message, including the first one.
+///
+/// With `timeout_ms = 2000` and `retry_backoff_ms = 500` the worst case for
+/// one message is `2 * 2000 + 500 = 4500ms`, below the 6s shutdown budget in
+/// `server::SYSLOG_SHUTDOWN_TIMEOUT`.
+pub const DEFAULT_SYSLOG_RETRY_ATTEMPTS: u32 = 2;
+/// First retry delay; doubles per attempt.
+pub const DEFAULT_SYSLOG_RETRY_BACKOFF_MS: u64 = 500;
+/// Default session lifetime (8 hours).
+pub const DEFAULT_AUTH_SESSION_TTL_MINUTES: u64 = 480;
+/// Default API token lifetime (90 days).
+pub const DEFAULT_AUTH_TOKEN_TTL_DAYS: u64 = 90;
+/// Default Argon2id memory cost, in KiB (19 MiB per OWASP).
+pub const DEFAULT_AUTH_ARGON2_MEMORY_KIB: u32 = 19_456;
+/// Default Argon2id iteration count.
+pub const DEFAULT_AUTH_ARGON2_ITERATIONS: u32 = 2;
+/// The API requires authentication from P2 on.
+pub const DEFAULT_AUTH_REQUIRE_AUTH: bool = true;
+/// Failed logins allowed per `(username, client_ip)` within the window.
+pub const DEFAULT_AUTH_LOGIN_MAX_ATTEMPTS: u32 = 5;
+/// Window in seconds for counting failed logins.
+pub const DEFAULT_AUTH_LOGIN_WINDOW_SECS: u64 = 600;
+/// How long a `(username, client_ip)` stays locked after too many failures.
+pub const DEFAULT_AUTH_LOGIN_LOCKOUT_SECS: u64 = 300;
+/// Add `Secure` to session and CSRF cookies. Local plain-HTTP testing may turn
+/// this off explicitly.
+pub const DEFAULT_AUTH_COOKIE_SECURE: bool = true;
+/// Minimum password length enforced by the user CLI; `0` disables the check.
+pub const DEFAULT_AUTH_PASSWORD_MIN_LENGTH: u32 = 8;
+/// Upper bound for `auth.session_ttl_minutes` (one year).
+pub const MAX_AUTH_SESSION_TTL_MINUTES: u64 = 525_600;
+/// Upper bound for `auth.token_ttl_days` and per-token `ttl_days` (ten years).
+pub const MAX_AUTH_TOKEN_TTL_DAYS: u64 = 3_650;
+
 /// Default Suricata binary.
 pub const DEFAULT_SURICATA_BINARY: &str = "/usr/bin/suricata";
 /// Default EVE unix stream socket.
 pub const DEFAULT_EVE_SOCKET: &str = "/run/sentinel/eve.sock";
+/// Default group that owns the EVE socket and the PCAP ring (PLAN.md §5).
+pub const DEFAULT_SOCKET_GROUP: &str = "sentinel-capture";
+/// Default Suricata command socket (matches `suricata.yaml`'s `unix-command`).
+pub const DEFAULT_SURICATA_COMMAND_SOCKET: &str = "/var/run/suricata/suricata-command.socket";
 /// Default minimum free disk space for `sentinel doctor` (10 GiB).
 pub const DEFAULT_DOCTOR_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Default minimum kernel major version (5, for eBPF/AF_XDP options).
 pub const DEFAULT_REQUIRED_KERNEL_MAJOR: u32 = 5;
+/// Default directory holding the offline `.mmdb` GeoIP databases.
+pub const DEFAULT_GEOIP_DIR: &str = "/var/lib/sentinel/geoip";
+/// GeoIP enrichment is on by default; with no database the columns stay empty.
+pub const DEFAULT_GEOIP_ENABLED: bool = true;
+/// Default GeoIP age threshold before the UI warns (PLAN.md §6.6: 45 days).
+pub const DEFAULT_GEOIP_WARNING_DAYS: u32 = 45;
+/// Rule management is opt-in: a fresh install must not start fetching feeds
+/// from the internet before the operator asked for it.
+pub const DEFAULT_RULES_ENABLED: bool = false;
+/// Root for downloaded source copies, version directories and the `current`
+/// symlink (PLAN.md §6.3).
+pub const DEFAULT_RULES_DIR: &str = "/var/lib/sentinel/rules";
+/// Last good raw download per source.
+pub const DEFAULT_RULES_SOURCES_DIR: &str = "/var/lib/sentinel/rules/sources";
+/// Scratch space for a download-and-merge run.
+pub const DEFAULT_RULES_STAGING_DIR: &str = "/var/lib/sentinel/rules/staging";
+/// Local override files (`disable.conf`, `enable.conf`, `modify.conf`, `*.rules`).
+pub const DEFAULT_RULES_OVERRIDES_DIR: &str = "/etc/sentinel/rules/overrides";
+/// Daily update time of day, in `timezone`.
+pub const DEFAULT_RULES_DAILY_AT: &str = "03:00";
+/// Timezone used for `daily_at`; an IANA name.
+pub const DEFAULT_RULES_TIMEZONE: &str = "UTC";
+/// Number of version directories to keep, including the current one.
+pub const DEFAULT_RULES_MAX_VERSIONS: usize = 5;
+/// Failed rules tolerated after a reload before the previous version is
+/// restored. `0` means any failed rule is a failure.
+pub const DEFAULT_RULES_MAX_FAILED_RULES: u32 = 0;
+/// How long `suricata -T -S <candidate>` may run.
+pub const DEFAULT_RULES_CHECK_TIMEOUT_MS: u64 = 120_000;
+/// Upper bound of the random delay added to the daily run.
+pub const DEFAULT_RULES_JITTER_SECS: u64 = 300;
+/// Reject a candidate whose rule count is below this fraction of the last
+/// accepted version.
+pub const DEFAULT_RULES_MIN_RULES_RATIO: f64 = 0.5;
+/// How long to poll `ruleset-stats` for the candidate's rule count.
+pub const DEFAULT_RULES_RELOAD_SETTLE_MS: u64 = 5_000;
+/// Plain `http://` source URLs are refused unless explicitly allowed.
+pub const DEFAULT_RULES_ALLOW_INSECURE_HTTP: bool = false;
 
 /// Root configuration document.
 ///
 /// Missing tables and keys use [`Default`]; unknown keys are an error.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     /// WebUI/API server settings.
     pub server: ServerConfig,
     /// Capture identity and home networks.
     pub sensor: SensorConfig,
+    /// How Suricata captures packets.
+    pub capture: CaptureConfig,
+    /// EVE consumption and ingest queue settings.
+    pub ingest: IngestConfig,
+    /// Per-flow PCAP extraction (configuration only until the next slice).
+    pub pcap: PcapConfig,
+    /// Alert forwarding to a remote syslog collector.
+    pub syslog: SyslogConfig,
     /// Database settings.
     pub storage: StorageConfig,
     /// Filesystem locations owned by Sentinel.
     pub paths: PathsConfig,
     /// Suricata process integration.
     pub suricata: SuricataConfig,
+    /// API authentication settings.
+    pub auth: AuthConfig,
+    /// Offline GeoIP enrichment.
+    pub geoip: GeoIpConfig,
+    /// Rule sources, version directories and the update schedule.
+    pub rules: RulesConfig,
     /// Preflight checks run by `sentinel doctor`.
     pub doctor: DoctorConfig,
 }
@@ -119,6 +270,357 @@ impl Default for SensorConfig {
     }
 }
 
+/// Packet capture engine. `auto` prefers AF_XDP and falls back to AF_PACKET.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMode {
+    /// Try AF_XDP first, use AF_PACKET when the host or interface lacks it.
+    #[default]
+    Auto,
+    /// Force AF_XDP; the capture process fails when it is unusable.
+    AfXdp,
+    /// Force AF_PACKET (available on every Linux host).
+    AfPacket,
+}
+
+impl CaptureMode {
+    /// Stable name used in logs, the API and `suricata-dev.sh`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureMode::Auto => "auto",
+            CaptureMode::AfXdp => "af-xdp",
+            CaptureMode::AfPacket => "af-packet",
+        }
+    }
+}
+
+impl std::fmt::Display for CaptureMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// How Suricata captures packets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CaptureConfig {
+    /// Interface Suricata listens on. `None` uses `sensor.interface`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// Engine selection; see [`CaptureMode`].
+    pub mode: CaptureMode,
+    /// AF_PACKET threads (one queue/thread per value).
+    pub threads: u32,
+    /// Put the interface into promiscuous mode.
+    pub promisc: bool,
+    /// Suricata `pcap-log` ring directory for alert-triggered captures.
+    pub ring_dir: PathBuf,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            interface: None,
+            mode: DEFAULT_CAPTURE_MODE,
+            threads: DEFAULT_CAPTURE_THREADS,
+            promisc: DEFAULT_CAPTURE_PROMISC,
+            ring_dir: PathBuf::from(DEFAULT_RING_DIR),
+        }
+    }
+}
+
+/// EVE consumption settings for the resident pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct IngestConfig {
+    /// Longest EVE line accepted, in bytes. Longer lines are dropped and
+    /// counted instead of being buffered (protects against a malformed record
+    /// exhausting memory).
+    pub eve_max_line_bytes: u64,
+    /// Bounded queue between the EVE consumer and the ClickHouse writer.
+    pub queue_capacity: u64,
+    /// Peer uids allowed to connect to the EVE socket. Empty means any local
+    /// user may connect (the historical behaviour, convenient for dev hosts).
+    /// `sentinel serve` rejects every other peer and counts the rejection.
+    pub accept_uids: Vec<u32>,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            eve_max_line_bytes: DEFAULT_EVE_MAX_LINE_BYTES,
+            queue_capacity: DEFAULT_INGEST_QUEUE_CAPACITY,
+            accept_uids: Vec::new(),
+        }
+    }
+}
+
+/// Per-flow PCAP extraction (PLAN.md §7.3). These keys are validated and
+/// exposed from P2 on; the extraction pipeline that consumes them lands in the
+/// next slice, so nothing reads them yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct PcapConfig {
+    /// Turn per-flow extraction on. Off leaves `pcap_ref` empty.
+    pub enabled: bool,
+    /// Directory with the alert-triggered ring. `None` reuses
+    /// `capture.ring_dir`, so the ring has a single source of truth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring_dir: Option<PathBuf>,
+    /// Directory for extracted per-flow captures.
+    pub flows_dir: PathBuf,
+    /// Delete extracted captures older than this many days.
+    pub retention_days: u32,
+    /// Total size budget for `flows_dir`, in bytes.
+    pub max_bytes: u64,
+    /// Stop extracting once the filesystem holding `flows_dir` is this full
+    /// (0.0-1.0).
+    pub disk_high_watermark: f64,
+    /// Cap for one extracted flow capture, in bytes.
+    pub per_flow_max_bytes: u64,
+    /// Seconds of context kept before the trigger packet.
+    pub extract_before_sec: u32,
+    /// Seconds of context kept after the trigger packet.
+    pub extract_after_sec: u32,
+    /// Write a full-traffic ring instead of only alert-triggered captures.
+    pub full_capture_ring: bool,
+}
+
+impl Default for PcapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_PCAP_ENABLED,
+            ring_dir: None,
+            flows_dir: PathBuf::from(DEFAULT_PCAP_FLOWS_DIR),
+            retention_days: DEFAULT_PCAP_RETENTION_DAYS,
+            max_bytes: DEFAULT_PCAP_MAX_BYTES,
+            disk_high_watermark: DEFAULT_PCAP_DISK_HIGH_WATERMARK,
+            per_flow_max_bytes: DEFAULT_PCAP_PER_FLOW_MAX_BYTES,
+            extract_before_sec: DEFAULT_PCAP_EXTRACT_BEFORE_SEC,
+            extract_after_sec: DEFAULT_PCAP_EXTRACT_AFTER_SEC,
+            full_capture_ring: DEFAULT_PCAP_FULL_CAPTURE_RING,
+        }
+    }
+}
+
+impl PcapConfig {
+    /// Ring directory actually used: `pcap.ring_dir` when set, otherwise
+    /// `capture.ring_dir`.
+    #[must_use]
+    pub fn resolved_ring_dir<'a>(&'a self, capture: &'a CaptureConfig) -> &'a Path {
+        self.ring_dir.as_deref().unwrap_or(&capture.ring_dir)
+    }
+}
+
+/// Transport used to reach the syslog collector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SyslogProtocol {
+    /// TLS over TCP (RFC 5425, port 6514 by default).
+    #[default]
+    Tls,
+    /// Plain TCP (RFC 6587).
+    Tcp,
+    /// UDP (RFC 5426).
+    Udp,
+}
+
+impl SyslogProtocol {
+    /// Stable name used in configuration and logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyslogProtocol::Tls => "tls",
+            SyslogProtocol::Tcp => "tcp",
+            SyslogProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// Syslog facility, encoded the usual way in the PRI field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SyslogFacility {
+    /// Kernel messages.
+    Kern,
+    /// User-level messages.
+    User,
+    /// Mail system.
+    Mail,
+    /// System daemons.
+    Daemon,
+    /// Security/authorization messages.
+    Auth,
+    /// Messages generated internally by syslogd.
+    Syslog,
+    /// Line printer subsystem.
+    Lpr,
+    /// Network news subsystem.
+    News,
+    /// UUCP subsystem.
+    Uucp,
+    /// Clock daemon.
+    Cron,
+    /// Security/authorization messages (private).
+    AuthPriv,
+    /// FTP daemon.
+    Ftp,
+    /// Local use.
+    #[default]
+    Local0,
+    /// Local use.
+    Local1,
+    /// Local use.
+    Local2,
+    /// Local use.
+    Local3,
+    /// Local use.
+    Local4,
+    /// Local use.
+    Local5,
+    /// Local use.
+    Local6,
+    /// Local use.
+    Local7,
+}
+
+impl SyslogFacility {
+    /// Numeric facility code (`facility << 3` goes into the PRI field).
+    #[must_use]
+    pub fn as_u8(self) -> u8 {
+        match self {
+            SyslogFacility::Kern => 0,
+            SyslogFacility::User => 1,
+            SyslogFacility::Mail => 2,
+            SyslogFacility::Daemon => 3,
+            SyslogFacility::Auth => 4,
+            SyslogFacility::Syslog => 5,
+            SyslogFacility::Lpr => 6,
+            SyslogFacility::News => 7,
+            SyslogFacility::Uucp => 8,
+            SyslogFacility::Cron => 9,
+            SyslogFacility::AuthPriv => 10,
+            SyslogFacility::Ftp => 11,
+            SyslogFacility::Local0 => 16,
+            SyslogFacility::Local1 => 17,
+            SyslogFacility::Local2 => 18,
+            SyslogFacility::Local3 => 19,
+            SyslogFacility::Local4 => 20,
+            SyslogFacility::Local5 => 21,
+            SyslogFacility::Local6 => 22,
+            SyslogFacility::Local7 => 23,
+        }
+    }
+}
+
+/// Alert forwarding to a remote syslog collector. Consumed by
+/// [`crate::syslog`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct SyslogConfig {
+    /// Start forwarding alerts. Off by default.
+    pub enabled: bool,
+    /// Collector host or address.
+    pub host: String,
+    /// Collector port.
+    pub port: u16,
+    /// Transport; see [`SyslogProtocol`].
+    pub protocol: SyslogProtocol,
+    /// Syslog facility; see [`SyslogFacility`].
+    pub facility: SyslogFacility,
+    /// CA bundle used to verify the collector (`protocol = "tls"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_ca: Option<PathBuf>,
+    /// Client certificate (`protocol = "tls"`); requires `tls_key`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    /// Client private key (`protocol = "tls"`); requires `tls_cert`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
+    /// Bounded queue between the alert pipeline and the sender.
+    pub queue_capacity: u64,
+    /// Timeout for one send.
+    pub timeout_ms: u64,
+    /// Detail-page URL written into the JSON body; `{alert_id}` is replaced
+    /// with the alert id.
+    pub alert_url_template: String,
+    /// Send one test message when `serve` starts.
+    pub send_test_on_start: bool,
+    /// Send attempts per message, including the first one.
+    pub retry_attempts: u32,
+    /// First retry delay; doubles per attempt.
+    pub retry_backoff_ms: u64,
+}
+
+impl Default for SyslogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_SYSLOG_ENABLED,
+            host: DEFAULT_SYSLOG_HOST.to_owned(),
+            port: DEFAULT_SYSLOG_PORT,
+            protocol: DEFAULT_SYSLOG_PROTOCOL,
+            facility: DEFAULT_SYSLOG_FACILITY,
+            tls_ca: None,
+            tls_cert: None,
+            tls_key: None,
+            queue_capacity: DEFAULT_SYSLOG_QUEUE_CAPACITY,
+            timeout_ms: DEFAULT_SYSLOG_TIMEOUT_MS,
+            alert_url_template: DEFAULT_SYSLOG_ALERT_URL_TEMPLATE.to_owned(),
+            send_test_on_start: DEFAULT_SYSLOG_SEND_TEST_ON_START,
+            retry_attempts: DEFAULT_SYSLOG_RETRY_ATTEMPTS,
+            retry_backoff_ms: DEFAULT_SYSLOG_RETRY_BACKOFF_MS,
+        }
+    }
+}
+
+/// API authentication, session, token and login-hardening settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthConfig {
+    /// Session cookie lifetime, in minutes.
+    pub session_ttl_minutes: u64,
+    /// API token lifetime, in days.
+    pub token_ttl_days: u64,
+    /// Argon2id memory cost, in KiB.
+    pub argon2_memory_kib: u32,
+    /// Argon2id iteration count.
+    pub argon2_iterations: u32,
+    /// Require authentication for `/api/v1`. Defaults to true.
+    pub require_auth: bool,
+    /// Failed logins before `(username, client_ip)` is locked.
+    pub login_max_attempts: u32,
+    /// Counting window for `login_max_attempts`, in seconds.
+    pub login_window_secs: u64,
+    /// Lockout duration after the failures threshold, in seconds.
+    pub login_lockout_secs: u64,
+    /// Add `Secure` to the session and CSRF cookies; disable only for local
+    /// plain-HTTP testing.
+    pub cookie_secure: bool,
+    /// Proxy IPs or CIDR networks whose `X-Forwarded-For` is trusted.
+    pub trusted_proxies: Vec<String>,
+    /// Minimum password length for CLI user management; `0` disables it.
+    pub password_min_length: u32,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            session_ttl_minutes: DEFAULT_AUTH_SESSION_TTL_MINUTES,
+            token_ttl_days: DEFAULT_AUTH_TOKEN_TTL_DAYS,
+            argon2_memory_kib: DEFAULT_AUTH_ARGON2_MEMORY_KIB,
+            argon2_iterations: DEFAULT_AUTH_ARGON2_ITERATIONS,
+            require_auth: DEFAULT_AUTH_REQUIRE_AUTH,
+            login_max_attempts: DEFAULT_AUTH_LOGIN_MAX_ATTEMPTS,
+            login_window_secs: DEFAULT_AUTH_LOGIN_WINDOW_SECS,
+            login_lockout_secs: DEFAULT_AUTH_LOGIN_LOCKOUT_SECS,
+            cookie_secure: DEFAULT_AUTH_COOKIE_SECURE,
+            trusted_proxies: Vec::new(),
+            password_min_length: DEFAULT_AUTH_PASSWORD_MIN_LENGTH,
+        }
+    }
+}
+
 /// Database settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -162,6 +664,15 @@ pub struct ClickHouseConfig {
     pub flush_interval_ms: u64,
     /// Flush the write queue once it holds this many rows.
     pub flush_max_rows: u64,
+    /// Maximum total bytes held by the spool directory.
+    pub spool_max_bytes: u64,
+    /// Maximum number of files in the spool directory.
+    pub spool_max_files: u64,
+    /// Timeout for one ClickHouse operation (insert, select, ping).
+    pub operation_timeout_ms: u64,
+    /// Directory for batches ClickHouse could not accept. Files are replayed
+    /// automatically once the server answers again.
+    pub spool_dir: PathBuf,
 }
 
 impl Default for ClickHouseConfig {
@@ -173,6 +684,10 @@ impl Default for ClickHouseConfig {
             password: String::new(),
             flush_interval_ms: DEFAULT_CLICKHOUSE_FLUSH_INTERVAL_MS,
             flush_max_rows: DEFAULT_CLICKHOUSE_FLUSH_MAX_ROWS,
+            spool_max_bytes: DEFAULT_CLICKHOUSE_SPOOL_MAX_BYTES,
+            spool_max_files: DEFAULT_CLICKHOUSE_SPOOL_MAX_FILES,
+            operation_timeout_ms: DEFAULT_CLICKHOUSE_OPERATION_TIMEOUT_MS,
+            spool_dir: PathBuf::from(DEFAULT_SPOOL_DIR),
         }
     }
 }
@@ -197,6 +712,10 @@ impl std::fmt::Debug for ClickHouseConfig {
             .field("password", &"***")
             .field("flush_interval_ms", &self.flush_interval_ms)
             .field("flush_max_rows", &self.flush_max_rows)
+            .field("spool_max_bytes", &self.spool_max_bytes)
+            .field("spool_max_files", &self.spool_max_files)
+            .field("operation_timeout_ms", &self.operation_timeout_ms)
+            .field("spool_dir", &self.spool_dir)
             .finish()
     }
 }
@@ -256,6 +775,16 @@ pub struct SuricataConfig {
     pub binary: PathBuf,
     /// Unix stream socket Suricata writes EVE JSON to.
     pub eve_socket: PathBuf,
+    /// Group the EVE socket is chowned to after binding (and the group that
+    /// shares the PCAP ring). A missing group only logs a warning.
+    pub socket_group: String,
+    /// Suricata's command socket (`unix-command` in `suricata.yaml`), used to
+    /// trigger `ruleset-reload-rules` and read `ruleset-stats`.
+    pub command_socket: PathBuf,
+    /// Optional `suricata.yaml` passed to `suricata -T`. Without it the
+    /// binary's default configuration is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
     /// Optional command used to reload rules (e.g. `suricatasc -c reload-rules`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reload_command: Option<String>,
@@ -266,9 +795,206 @@ impl Default for SuricataConfig {
         Self {
             binary: PathBuf::from(DEFAULT_SURICATA_BINARY),
             eve_socket: PathBuf::from(DEFAULT_EVE_SOCKET),
+            socket_group: DEFAULT_SOCKET_GROUP.to_owned(),
+            command_socket: PathBuf::from(DEFAULT_SURICATA_COMMAND_SOCKET),
+            config_path: None,
             reload_command: None,
         }
     }
+}
+
+/// Offline GeoIP databases (PLAN.md §6.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct GeoIpConfig {
+    /// Directory searched for `*.mmdb` files; the newest city and ASN
+    /// databases are loaded.
+    pub dir: PathBuf,
+    /// When false, country/ASN columns stay empty and nothing is loaded.
+    pub enabled: bool,
+    /// Warn once the newest database is older than this many days.
+    pub warning_days: u32,
+}
+
+impl Default for GeoIpConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from(DEFAULT_GEOIP_DIR),
+            enabled: DEFAULT_GEOIP_ENABLED,
+            warning_days: DEFAULT_GEOIP_WARNING_DAYS,
+        }
+    }
+}
+
+/// Rule source management (PLAN.md §6.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RulesConfig {
+    /// Start the daily update task inside `sentinel serve` and let
+    /// `sentinel rules update` download sources. Manual commands still work
+    /// when this is false.
+    pub enabled: bool,
+    /// Last good raw download, one file per source.
+    pub sources_dir: PathBuf,
+    /// Root holding `versions/` and the `current` symlink.
+    pub rules_dir: PathBuf,
+    /// Scratch directory for one update run; emptied after use.
+    pub staging_dir: PathBuf,
+    /// Local `disable.conf`, `enable.conf`, `modify.conf` and `*.rules`.
+    pub overrides_dir: PathBuf,
+    /// Local time of the daily update, `HH:MM`.
+    pub daily_at: String,
+    /// IANA timezone for `daily_at`, e.g. `UTC` or `Asia/Shanghai`.
+    pub timezone: String,
+    /// Version directories kept, including the current one (PLAN.md: 5).
+    pub max_versions: usize,
+    /// Failed rules tolerated after a reload before rolling back; `0` means
+    /// any failed rule rolls back.
+    pub max_failed_rules: u32,
+    /// Timeout for `suricata -T -S <candidate>`.
+    pub check_timeout_ms: u64,
+    /// Upper bound of the random delay added to the daily run, in seconds.
+    pub jitter_secs: u64,
+    /// Reject a candidate below this fraction of the last accepted ruleset.
+    pub min_rules_ratio: f64,
+    /// How long to poll `ruleset-stats` for the candidate's count.
+    pub reload_settle_ms: u64,
+    /// Allow plain `http://` source URLs (test mirrors only).
+    pub allow_insecure_http: bool,
+    /// The fixed source list (four by default).
+    pub sources: Vec<RuleSourceConfig>,
+}
+
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_RULES_ENABLED,
+            sources_dir: PathBuf::from(DEFAULT_RULES_SOURCES_DIR),
+            rules_dir: PathBuf::from(DEFAULT_RULES_DIR),
+            staging_dir: PathBuf::from(DEFAULT_RULES_STAGING_DIR),
+            overrides_dir: PathBuf::from(DEFAULT_RULES_OVERRIDES_DIR),
+            daily_at: DEFAULT_RULES_DAILY_AT.to_owned(),
+            timezone: DEFAULT_RULES_TIMEZONE.to_owned(),
+            max_versions: DEFAULT_RULES_MAX_VERSIONS,
+            max_failed_rules: DEFAULT_RULES_MAX_FAILED_RULES,
+            check_timeout_ms: DEFAULT_RULES_CHECK_TIMEOUT_MS,
+            jitter_secs: DEFAULT_RULES_JITTER_SECS,
+            min_rules_ratio: DEFAULT_RULES_MIN_RULES_RATIO,
+            reload_settle_ms: DEFAULT_RULES_RELOAD_SETTLE_MS,
+            allow_insecure_http: DEFAULT_RULES_ALLOW_INSECURE_HTTP,
+            sources: default_rule_sources(),
+        }
+    }
+}
+
+/// One configured rule source.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RuleSourceConfig {
+    /// Stable name stored in `rule_sids.source` and `rule_sources.source`.
+    pub name: String,
+    /// Download URL. Must be `https://` unless `rules.allow_insecure_http`
+    /// is set. A query string is stripped from status and logs.
+    pub url: String,
+    /// Optional feed key sent as the `Auth-Key` request header (abuse.ch).
+    /// Never persisted, logged or serialised; serializing a `Config` omits it
+    /// so `sentinel config check` can never echo it back.
+    #[serde(default, skip_serializing)]
+    pub auth_key: Option<String>,
+    /// Whether the update includes this source.
+    pub enabled: bool,
+    /// How the downloaded bytes are interpreted.
+    pub format: RuleSourceFormat,
+}
+
+impl std::fmt::Debug for RuleSourceConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuleSourceConfig")
+            .field("name", &self.name)
+            .field("url", &redact_source_url(&self.url))
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "***"))
+            .field("enabled", &self.enabled)
+            .field("format", &self.format)
+            .finish()
+    }
+}
+
+impl Default for RuleSourceConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        }
+    }
+}
+
+/// The four supported payload shapes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleSourceFormat {
+    /// Plain Suricata rule file.
+    #[default]
+    Rules,
+    /// `.tar.gz` archive; every `*.rules` file inside is loaded.
+    #[serde(rename = "tar.gz")]
+    TarGz,
+    /// Feodo Tracker CSV export (`first_seen,dst_ip,dst_port,...`), converted
+    /// to `alert ip` rules with generated, stable SIDs.
+    FeodoCsv,
+}
+
+impl RuleSourceFormat {
+    /// Text used in configuration and status output.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleSourceFormat::Rules => "rules",
+            RuleSourceFormat::TarGz => "tar.gz",
+            RuleSourceFormat::FeodoCsv => "feodo-csv",
+        }
+    }
+}
+
+/// The built-in source list: ET Open plus three abuse.ch feeds (PLAN.md §6.3).
+#[must_use]
+pub fn default_rule_sources() -> Vec<RuleSourceConfig> {
+    vec![
+        RuleSourceConfig {
+            name: "et/open".to_owned(),
+            url: "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz"
+                .to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::TarGz,
+        },
+        RuleSourceConfig {
+            name: "abuse.ch/feodotracker".to_owned(),
+            url: "https://feodotracker.abuse.ch/downloads/ipblocklist.csv".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::FeodoCsv,
+        },
+        RuleSourceConfig {
+            name: "abuse.ch/urlhaus".to_owned(),
+            // The legacy export answers 410 since 2026-10-21; abuse.ch now
+            // requires an Auth-Key. Replace this URL when a key is available.
+            url: "https://urlhaus.abuse.ch/downloads/rules/".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        },
+        RuleSourceConfig {
+            name: "abuse.ch/sslbl-ja3".to_owned(),
+            url: "https://sslbl.abuse.ch/blacklist/ja3_fingerprints.rules".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        },
+    ]
 }
 
 /// `sentinel doctor` settings.
@@ -301,6 +1027,8 @@ pub struct DoctorChecks {
     pub kernel_version: bool,
     /// The capture interface exists and is up.
     pub interfaces: bool,
+    /// Capture engine (AF_XDP availability) and interface readiness.
+    pub capture: bool,
     /// Suricata binary exists and passes `--build-info`.
     pub suricata: bool,
     /// ClickHouse answers a ping.
@@ -318,6 +1046,7 @@ impl Default for DoctorChecks {
         Self {
             kernel_version: true,
             interfaces: true,
+            capture: true,
             suricata: true,
             clickhouse: true,
             disk_space: true,
@@ -411,6 +1140,125 @@ impl Config {
         if self.sensor.interface.trim().is_empty() {
             problems.push("sensor.interface: must not be empty".to_owned());
         }
+        if self
+            .capture
+            .interface
+            .as_deref()
+            .is_some_and(|iface| iface.trim().is_empty())
+        {
+            problems.push("capture.interface: must not be empty when set".to_owned());
+        }
+        if self.capture.threads == 0 {
+            problems.push("capture.threads: must be greater than 0".to_owned());
+        }
+        if self.capture.ring_dir.as_os_str().is_empty() {
+            problems.push("capture.ring_dir: must not be empty".to_owned());
+        }
+        if self.ingest.eve_max_line_bytes == 0 {
+            problems.push("ingest.eve_max_line_bytes: must be greater than 0".to_owned());
+        }
+        if self.ingest.queue_capacity == 0 {
+            problems.push("ingest.queue_capacity: must be greater than 0".to_owned());
+        }
+
+        if self
+            .pcap
+            .ring_dir
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            problems.push("pcap.ring_dir: must not be empty when set".to_owned());
+        }
+        if self.pcap.flows_dir.as_os_str().is_empty() {
+            problems.push("pcap.flows_dir: must not be empty".to_owned());
+        }
+        if self.pcap.retention_days == 0 {
+            problems.push("pcap.retention_days: must be greater than 0".to_owned());
+        }
+        if self.pcap.max_bytes == 0 {
+            problems.push("pcap.max_bytes: must be greater than 0".to_owned());
+        }
+        if self.pcap.per_flow_max_bytes == 0 || self.pcap.per_flow_max_bytes > self.pcap.max_bytes {
+            problems.push(
+                "pcap.per_flow_max_bytes: must be greater than 0 and no larger than pcap.max_bytes"
+                    .to_owned(),
+            );
+        }
+        if !(self.pcap.disk_high_watermark > 0.0 && self.pcap.disk_high_watermark <= 1.0) {
+            problems.push(format!(
+                "pcap.disk_high_watermark: {} must be in (0.0, 1.0]",
+                self.pcap.disk_high_watermark
+            ));
+        }
+
+        if self.syslog.host.trim().is_empty() {
+            problems.push("syslog.host: must not be empty".to_owned());
+        }
+        if self.syslog.port == 0 {
+            problems.push("syslog.port: must be greater than 0".to_owned());
+        }
+        if self.syslog.queue_capacity == 0 {
+            problems.push("syslog.queue_capacity: must be greater than 0".to_owned());
+        }
+        if self.syslog.timeout_ms == 0 {
+            problems.push("syslog.timeout_ms: must be greater than 0".to_owned());
+        }
+        if self.syslog.alert_url_template.trim().is_empty() {
+            problems.push("syslog.alert_url_template: must not be empty".to_owned());
+        }
+        if self.syslog.retry_attempts == 0 {
+            problems.push("syslog.retry_attempts: must be greater than 0".to_owned());
+        }
+        if self.syslog.retry_backoff_ms == 0 {
+            problems.push("syslog.retry_backoff_ms: must be greater than 0".to_owned());
+        }
+        if self.syslog.tls_cert.is_some() != self.syslog.tls_key.is_some() {
+            problems.push(
+                "syslog.tls_cert and syslog.tls_key: must be set together or both omitted"
+                    .to_owned(),
+            );
+        }
+
+        if self.auth.session_ttl_minutes == 0 {
+            problems.push("auth.session_ttl_minutes: must be greater than 0".to_owned());
+        }
+        if self.auth.session_ttl_minutes > MAX_AUTH_SESSION_TTL_MINUTES {
+            problems.push(format!(
+                "auth.session_ttl_minutes: must be at most {MAX_AUTH_SESSION_TTL_MINUTES}"
+            ));
+        }
+        if self.auth.token_ttl_days == 0 {
+            problems.push("auth.token_ttl_days: must be greater than 0".to_owned());
+        }
+        if self.auth.token_ttl_days > MAX_AUTH_TOKEN_TTL_DAYS {
+            problems.push(format!(
+                "auth.token_ttl_days: must be at most {MAX_AUTH_TOKEN_TTL_DAYS}"
+            ));
+        }
+        if self.auth.login_max_attempts == 0 {
+            problems.push("auth.login_max_attempts: must be greater than 0".to_owned());
+        }
+        if self.auth.login_window_secs == 0 {
+            problems.push("auth.login_window_secs: must be greater than 0".to_owned());
+        }
+        if self.auth.login_lockout_secs == 0 {
+            problems.push("auth.login_lockout_secs: must be greater than 0".to_owned());
+        }
+        for (index, proxy) in self.auth.trusted_proxies.iter().enumerate() {
+            if parse_ip_network(proxy).is_none() {
+                problems.push(format!(
+                    "auth.trusted_proxies[{index}]: {proxy:?} must be an IP address or CIDR network"
+                ));
+            }
+        }
+        if self.auth.argon2_memory_kib < 8 * 1024 {
+            problems.push(
+                "auth.argon2_memory_kib: must be at least 8192 (8 MiB) for Argon2id".to_owned(),
+            );
+        }
+        if self.auth.argon2_iterations == 0 {
+            problems.push("auth.argon2_iterations: must be greater than 0".to_owned());
+        }
         for (index, cidr) in self.sensor.home_net.iter().enumerate() {
             if !is_cidr(cidr) {
                 problems.push(format!(
@@ -458,6 +1306,19 @@ impl Config {
         if self.storage.clickhouse.flush_max_rows == 0 {
             problems.push("storage.clickhouse.flush_max_rows: must be greater than 0".to_owned());
         }
+        if self.storage.clickhouse.spool_dir.as_os_str().is_empty() {
+            problems.push("storage.clickhouse.spool_dir: must not be empty".to_owned());
+        }
+        if self.storage.clickhouse.spool_max_bytes == 0 {
+            problems.push("storage.clickhouse.spool_max_bytes: must be greater than 0".to_owned());
+        }
+        if self.storage.clickhouse.spool_max_files == 0 {
+            problems.push("storage.clickhouse.spool_max_files: must be greater than 0".to_owned());
+        }
+        if self.storage.clickhouse.operation_timeout_ms == 0 {
+            problems
+                .push("storage.clickhouse.operation_timeout_ms: must be greater than 0".to_owned());
+        }
 
         for (name, path) in [
             ("paths.data_dir", &self.paths.data_dir),
@@ -476,6 +1337,84 @@ impl Config {
         if self.suricata.eve_socket.as_os_str().is_empty() {
             problems.push("suricata.eve_socket: must not be empty".to_owned());
         }
+        if self.suricata.socket_group.trim().is_empty() {
+            problems.push("suricata.socket_group: must not be empty".to_owned());
+        }
+
+        if self.geoip.dir.as_os_str().is_empty() {
+            problems.push("geoip.dir: must not be empty".to_owned());
+        }
+        if self.geoip.warning_days == 0 {
+            problems.push("geoip.warning_days: must be greater than 0".to_owned());
+        }
+
+        for (name, path) in [
+            ("rules.sources_dir", &self.rules.sources_dir),
+            ("rules.rules_dir", &self.rules.rules_dir),
+            ("rules.staging_dir", &self.rules.staging_dir),
+            ("rules.overrides_dir", &self.rules.overrides_dir),
+        ] {
+            if path.as_os_str().is_empty() {
+                problems.push(format!("{name}: must not be empty"));
+            }
+        }
+        if parse_time_of_day(&self.rules.daily_at).is_none() {
+            problems.push(format!(
+                "rules.daily_at: {:?} must be a 24-hour HH:MM time",
+                self.rules.daily_at
+            ));
+        }
+        if self.rules.timezone.parse::<chrono_tz::Tz>().is_err() {
+            problems.push(format!(
+                "rules.timezone: {:?} is not an IANA timezone name",
+                self.rules.timezone
+            ));
+        }
+        if self.rules.max_versions < 2 {
+            problems.push("rules.max_versions: must be at least 2 to allow rollback".to_owned());
+        }
+        if self.rules.check_timeout_ms == 0 {
+            problems.push("rules.check_timeout_ms: must be greater than 0".to_owned());
+        }
+        if !(0.0..=1.0).contains(&self.rules.min_rules_ratio) {
+            problems.push("rules.min_rules_ratio: must be between 0.0 and 1.0".to_owned());
+        }
+        if self.rules.reload_settle_ms == 0 {
+            problems.push("rules.reload_settle_ms: must be greater than 0".to_owned());
+        }
+        let mut seen_sources = std::collections::HashSet::new();
+        let mut seen_slugs = std::collections::HashSet::new();
+        for (index, source) in self.rules.sources.iter().enumerate() {
+            if source.name.trim().is_empty() {
+                problems.push(format!("rules.sources[{index}].name: must not be empty"));
+            } else {
+                if !seen_sources.insert(source.name.as_str()) {
+                    problems.push(format!(
+                        "rules.sources[{index}].name: {:?} is used by another source",
+                        source.name
+                    ));
+                }
+                if !seen_slugs.insert(rule_source_slug(&source.name)) {
+                    problems.push(format!(
+                        "rules.sources[{index}].name: {:?} collides with another source after file-name sanitising",
+                        source.name
+                    ));
+                }
+            }
+            if source.auth_key.as_deref().is_some_and(str::is_empty) {
+                problems.push(format!(
+                    "rules.sources[{index}].auth_key: must not be empty when set"
+                ));
+            }
+            let scheme_ok = source.url.starts_with("https://")
+                || (self.rules.allow_insecure_http && source.url.starts_with("http://"));
+            if !scheme_ok {
+                problems.push(format!(
+                    "rules.sources[{index}].url: must start with https:// \
+                     (or http:// when rules.allow_insecure_http is true)"
+                ));
+            }
+        }
 
         if self.doctor.required_kernel_major == 0 {
             problems.push("doctor.required_kernel_major: must be greater than 0".to_owned());
@@ -488,6 +1427,23 @@ impl Config {
         }
     }
 
+    /// Interface Suricata should capture on: `capture.interface` when set,
+    /// otherwise `sensor.interface`.
+    #[must_use]
+    pub fn capture_interface(&self) -> &str {
+        self.capture
+            .interface
+            .as_deref()
+            .unwrap_or(&self.sensor.interface)
+    }
+
+    /// Ring directory shared by `capture` and `pcap`: `pcap.ring_dir` when set,
+    /// otherwise `capture.ring_dir`.
+    #[must_use]
+    pub fn pcap_ring_dir(&self) -> &Path {
+        self.pcap.resolved_ring_dir(&self.capture)
+    }
+
     fn from_toml_with_origin(s: &str, origin: &str) -> Result<Self, ConfigError> {
         let config: Config = toml::from_str(s).map_err(|source| ConfigError::Parse {
             origin: origin.to_owned(),
@@ -498,20 +1454,78 @@ impl Config {
     }
 }
 
+/// Parse `HH:MM` in 24-hour form. Returns seconds since midnight.
+#[must_use]
+pub fn parse_time_of_day(value: &str) -> Option<u32> {
+    let (hour, minute) = value.split_once(':')?;
+    if hour.len() != 2 || minute.len() != 2 {
+        return None;
+    }
+    let hour: u32 = hour.parse().ok()?;
+    let minute: u32 = minute.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 3600 + minute * 60)
+}
+
+/// URL safe for Debug output: strip query/fragment and userinfo.
+fn redact_source_url(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return without_query.to_owned();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..end];
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{}", &rest[end..]),
+        None => without_query.to_owned(),
+    }
+}
+
+/// File-name slug used for a source's cached payload. Mirrors
+/// `rules::source::slug`; duplicated here so configuration validation does not
+/// depend on the rules module.
+fn rule_source_slug(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 /// Whether `value` looks like `address/prefix` with a prefix valid for the
 /// address family. This is deliberately local: the only consumer today is
 /// configuration validation, and it avoids pulling in an extra crate.
 fn is_cidr(value: &str) -> bool {
-    let Some((address, prefix)) = value.split_once('/') else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-    match address.parse::<IpAddr>() {
-        Ok(IpAddr::V4(_)) => prefix <= 32,
-        Ok(IpAddr::V6(_)) => prefix <= 128,
-        Err(_) => false,
+    value.contains('/') && parse_ip_network(value).is_some()
+}
+
+/// Parse an IP address (`10.0.0.1`, prefix `/32` or `/128` implied) or a CIDR
+/// network such as `10.0.0.0/8` or `fd00::/8`.
+#[must_use]
+pub fn parse_ip_network(value: &str) -> Option<(IpAddr, u8)> {
+    let value = value.trim();
+    if let Some((address, prefix)) = value.split_once('/') {
+        let prefix = prefix.parse::<u8>().ok()?;
+        match address.parse::<IpAddr>().ok()? {
+            IpAddr::V4(_) if prefix <= 32 => Some((address.parse().ok()?, prefix)),
+            IpAddr::V6(_) if prefix <= 128 => Some((address.parse().ok()?, prefix)),
+            _ => None,
+        }
+    } else {
+        match value.parse::<IpAddr>().ok()? {
+            ip @ IpAddr::V4(_) => Some((ip, 32)),
+            ip @ IpAddr::V6(_) => Some((ip, 128)),
+        }
     }
 }
 
@@ -548,6 +1562,334 @@ mod tests {
         assert_eq!(config.sensor.id, "edge-1");
         assert_eq!(config.sensor.interface, DEFAULT_INTERFACE);
         assert_eq!(config.storage, StorageConfig::default());
+        assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.ingest, IngestConfig::default());
+    }
+
+    #[test]
+    fn capture_mode_parses_every_spelling() {
+        for (text, expected) in [
+            ("auto", CaptureMode::Auto),
+            ("af-xdp", CaptureMode::AfXdp),
+            ("af-packet", CaptureMode::AfPacket),
+        ] {
+            let config = Config::from_toml_str(&format!("[capture]\nmode = \"{text}\"\n")).unwrap();
+            assert_eq!(config.capture.mode, expected);
+            assert_eq!(expected.as_str(), text);
+        }
+        assert!(Config::from_toml_str("[capture]\nmode = \"xdp\"\n").is_err());
+    }
+
+    #[test]
+    fn capture_interface_falls_back_to_the_sensor_interface() {
+        let mut config = Config::default();
+        assert_eq!(config.capture_interface(), DEFAULT_INTERFACE);
+        config.sensor.interface = "eth0".to_owned();
+        assert_eq!(config.capture_interface(), "eth0");
+        config.capture.interface = Some("ens3".to_owned());
+        assert_eq!(config.capture_interface(), "ens3");
+    }
+
+    #[test]
+    fn new_capture_and_ingest_values_are_validated() {
+        let err = Config::from_toml_str("[capture]\nthreads = 0\n").unwrap_err();
+        assert!(err.to_string().contains("capture.threads"), "{err}");
+
+        let err = Config::from_toml_str("[ingest]\nqueue_capacity = 0\n").unwrap_err();
+        assert!(err.to_string().contains("ingest.queue_capacity"), "{err}");
+
+        let err = Config::from_toml_str("[ingest]\neve_max_line_bytes = 0\n").unwrap_err();
+        assert!(
+            err.to_string().contains("ingest.eve_max_line_bytes"),
+            "{err}"
+        );
+
+        let err = Config::from_toml_str("[storage.clickhouse]\nspool_dir = \"\"\n").unwrap_err();
+        assert!(err.to_string().contains("spool_dir"), "{err}");
+    }
+
+    #[test]
+    fn clickhouse_spool_and_timeout_values_come_from_the_file() {
+        let defaults = Config::default();
+        assert_eq!(
+            defaults.storage.clickhouse.spool_max_bytes,
+            DEFAULT_CLICKHOUSE_SPOOL_MAX_BYTES
+        );
+        assert_eq!(
+            defaults.storage.clickhouse.spool_max_files,
+            DEFAULT_CLICKHOUSE_SPOOL_MAX_FILES
+        );
+        assert_eq!(
+            defaults.storage.clickhouse.operation_timeout_ms,
+            DEFAULT_CLICKHOUSE_OPERATION_TIMEOUT_MS
+        );
+
+        let config = Config::from_toml_str(
+            "[storage.clickhouse]\nspool_max_bytes = 4096\nspool_max_files = 2\n\
+             operation_timeout_ms = 250\n",
+        )
+        .unwrap();
+        assert_eq!(config.storage.clickhouse.spool_max_bytes, 4096);
+        assert_eq!(config.storage.clickhouse.spool_max_files, 2);
+        assert_eq!(config.storage.clickhouse.operation_timeout_ms, 250);
+
+        for (key, value) in [
+            ("spool_max_bytes", "0"),
+            ("spool_max_files", "0"),
+            ("operation_timeout_ms", "0"),
+        ] {
+            let err = Config::from_toml_str(&format!("[storage.clickhouse]\n{key} = {value}\n"))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("storage.clickhouse.{key}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pcap_defaults_and_validation() {
+        let pcap = Config::default().pcap;
+        assert!(pcap.enabled);
+        assert!(pcap.ring_dir.is_none(), "the ring reuses capture.ring_dir");
+        assert_eq!(pcap.retention_days, 90);
+        assert_eq!(pcap.max_bytes, 107_374_182_400);
+        assert!((pcap.disk_high_watermark - 0.80).abs() < f64::EPSILON);
+        assert_eq!(pcap.per_flow_max_bytes, 52_428_800);
+        assert_eq!(pcap.extract_before_sec, 60);
+        assert_eq!(pcap.extract_after_sec, 60);
+        assert!(!pcap.full_capture_ring);
+
+        // The ring follows `capture.ring_dir` until `pcap.ring_dir` overrides.
+        let mut config = Config::default();
+        assert_eq!(config.pcap_ring_dir(), config.capture.ring_dir.as_path());
+        config.pcap.ring_dir = Some(PathBuf::from("/tmp/ring"));
+        assert_eq!(config.pcap_ring_dir(), Path::new("/tmp/ring"));
+
+        for snippet in [
+            "[pcap]\nretention_days = 0\n",
+            "[pcap]\nmax_bytes = 0\n",
+            "[pcap]\nper_flow_max_bytes = 0\n",
+            "[pcap]\nflows_dir = \"\"\n",
+            "[pcap]\ndisk_high_watermark = 0.0\n",
+            "[pcap]\ndisk_high_watermark = 1.5\n",
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation(_)),
+                "{snippet}: {err:?}"
+            );
+        }
+
+        // A per-flow cap above the total budget is contradictory.
+        let err = Config::from_toml_str("[pcap]\nmax_bytes = 1024\nper_flow_max_bytes = 2048\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("per_flow_max_bytes"), "{err}");
+
+        // A partial table keeps the other defaults.
+        let config = Config::from_toml_str("[pcap]\nenabled = false\n").unwrap();
+        assert!(!config.pcap.enabled);
+        assert_eq!(config.pcap.flows_dir, PathBuf::from(DEFAULT_PCAP_FLOWS_DIR));
+    }
+
+    #[test]
+    fn syslog_defaults_and_validation() {
+        let syslog = Config::default().syslog;
+        assert!(!syslog.enabled);
+        assert_eq!(syslog.port, 6514);
+        assert_eq!(syslog.protocol, SyslogProtocol::Tls);
+        assert_eq!(syslog.facility, SyslogFacility::Local0);
+        assert_eq!(syslog.facility.as_u8(), 16);
+        assert_eq!(syslog.queue_capacity, 4096);
+        assert_eq!(syslog.timeout_ms, 2_000);
+        assert_eq!(syslog.alert_url_template, DEFAULT_SYSLOG_ALERT_URL_TEMPLATE);
+        assert!(!syslog.send_test_on_start);
+        assert_eq!(syslog.retry_attempts, 2);
+        assert_eq!(syslog.retry_backoff_ms, 500);
+
+        let config = Config::from_toml_str(
+            "[syslog]\nprotocol = \"udp\"\nfacility = \"local3\"\nport = 514\n",
+        )
+        .unwrap();
+        assert_eq!(config.syslog.protocol, SyslogProtocol::Udp);
+        assert_eq!(config.syslog.facility, SyslogFacility::Local3);
+        assert_eq!(config.syslog.port, 514);
+
+        assert!(Config::from_toml_str("[syslog]\nprotocol = \"sctp\"\n").is_err());
+        assert!(Config::from_toml_str("[syslog]\nfacility = \"local8\"\n").is_err());
+        for snippet in [
+            "[syslog]\nport = 0\n",
+            "[syslog]\nhost = \"\"\n",
+            "[syslog]\nqueue_capacity = 0\n",
+            "[syslog]\ntimeout_ms = 0\n",
+            "[syslog]\nalert_url_template = \"\"\n",
+            "[syslog]\nretry_attempts = 0\n",
+            "[syslog]\nretry_backoff_ms = 0\n",
+            "[syslog]\ntls_cert = \"/etc/cert.pem\"\n",
+            "[syslog]\ntls_key = \"/etc/key.pem\"\n",
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(err.to_string().contains("syslog."), "{snippet}: {err}");
+        }
+    }
+
+    #[test]
+    fn auth_defaults_and_validation() {
+        let auth = Config::default().auth;
+        assert_eq!(auth.session_ttl_minutes, 480);
+        assert_eq!(auth.token_ttl_days, 90);
+        assert_eq!(auth.argon2_memory_kib, 19_456);
+        assert_eq!(auth.argon2_iterations, 2);
+        assert!(auth.require_auth);
+        assert_eq!(auth.login_max_attempts, 5);
+        assert_eq!(auth.login_window_secs, 600);
+        assert_eq!(auth.login_lockout_secs, 300);
+        assert!(auth.cookie_secure);
+        assert!(auth.trusted_proxies.is_empty());
+        assert_eq!(auth.password_min_length, 8);
+
+        let config = Config::from_toml_str("[auth]\nrequire_auth = false\n").unwrap();
+        assert!(!config.auth.require_auth);
+
+        let config = Config::from_toml_str(
+            "[auth]\nlogin_max_attempts = 3\nlogin_window_secs = 60\n\
+             login_lockout_secs = 30\ncookie_secure = false\n\
+             trusted_proxies = [\"10.0.0.0/8\", \"127.0.0.1\"]\n\
+             password_min_length = 12\n",
+        )
+        .unwrap();
+        assert_eq!(config.auth.login_max_attempts, 3);
+        assert!(!config.auth.cookie_secure);
+        assert_eq!(config.auth.trusted_proxies.len(), 2);
+        assert_eq!(config.auth.password_min_length, 12);
+
+        // `password_min_length = 0` disables the length check.
+        let unlimited = Config::from_toml_str("[auth]\npassword_min_length = 0\n").unwrap();
+        assert_eq!(unlimited.auth.password_min_length, 0);
+
+        for (key, value) in [
+            ("session_ttl_minutes", "0"),
+            ("session_ttl_minutes", "525601"),
+            ("token_ttl_days", "0"),
+            ("token_ttl_days", "3651"),
+            ("argon2_memory_kib", "1024"),
+            ("argon2_iterations", "0"),
+            ("login_max_attempts", "0"),
+            ("login_window_secs", "0"),
+            ("login_lockout_secs", "0"),
+        ] {
+            let err = Config::from_toml_str(&format!("[auth]\n{key} = {value}\n")).unwrap_err();
+            assert!(err.to_string().contains(&format!("auth.{key}")), "{err}");
+        }
+        let err = Config::from_toml_str("[auth]\ntrusted_proxies = [\"not-an-ip\"]\n").unwrap_err();
+        assert!(err.to_string().contains("auth.trusted_proxies[0]"), "{err}");
+        assert!(matches!(
+            Config::from_toml_str("[auth]\ntrusted_proxies = [\"10.0.0.0/33\"]\n"),
+            Err(ConfigError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn ingest_accept_uids_default_to_unrestricted() {
+        assert!(Config::default().ingest.accept_uids.is_empty());
+
+        let config = Config::from_toml_str("[ingest]\naccept_uids = [0, 1000]\n").unwrap();
+        assert_eq!(config.ingest.accept_uids, vec![0, 1000]);
+    }
+
+    #[test]
+    fn geoip_values_are_validated() {
+        let err = Config::from_toml_str("[geoip]\ndir = \"\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("geoip.dir"), "{err}");
+
+        let err = Config::from_toml_str("[geoip]\nwarning_days = 0\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("geoip.warning_days"), "{err}");
+
+        // A partial section keeps the other defaults.
+        let config = Config::from_toml_str("[geoip]\nwarning_days = 30\n").unwrap();
+        assert_eq!(config.geoip.warning_days, 30);
+        assert_eq!(config.geoip.dir, PathBuf::from(DEFAULT_GEOIP_DIR));
+        assert!(config.geoip.enabled);
+    }
+
+    #[test]
+    fn rules_values_are_validated() {
+        let err = Config::from_toml_str("[rules]\ndaily_at = \"25:00\"\n").unwrap_err();
+        assert!(err.to_string().contains("rules.daily_at"), "{err}");
+
+        let err = Config::from_toml_str("[rules]\ntimezone = \"Mars/Olympus\"\n").unwrap_err();
+        assert!(err.to_string().contains("rules.timezone"), "{err}");
+
+        let err = Config::from_toml_str("[rules]\nmax_versions = 1\n").unwrap_err();
+        assert!(err.to_string().contains("rules.max_versions"), "{err}");
+
+        let config = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"a\"\nurl = \"https://example.test/a.rules\"\n\
+             [[rules.sources]]\nname = \"a\"\nurl = \"https://example.test/b.rules\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            config.to_string().contains("rules.sources[1].name"),
+            "{config}"
+        );
+
+        let err = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"a/b\"\nurl = \"https://example.test/a.rules\"\n\
+             [[rules.sources]]\nname = \"a-b\"\nurl = \"https://example.test/b.rules\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+
+        let err = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"plain\"\nurl = \"http://example.test/a.rules\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("https://"), "{err}");
+        let config = Config::from_toml_str(
+            "[rules]\nallow_insecure_http = true\n\
+             [[rules.sources]]\nname = \"plain\"\nurl = \"http://example.test/a.rules\"\n",
+        )
+        .unwrap();
+        assert!(config.rules.allow_insecure_http);
+
+        let err = Config::from_toml_str("[rules]\nmin_rules_ratio = 2.0\n").unwrap_err();
+        assert!(err.to_string().contains("min_rules_ratio"), "{err}");
+
+        let config = Config::from_toml_str("[rules]\ndaily_at = \"03:30\"\n").unwrap();
+        assert_eq!(config.rules.daily_at, "03:30");
+        // A partial table keeps the four built-in sources.
+        assert_eq!(config.rules.sources.len(), 4);
+        assert_eq!(config.rules.sources[0].format, RuleSourceFormat::TarGz);
+        assert_eq!(config.rules.sources[1].format, RuleSourceFormat::FeodoCsv);
+    }
+
+    #[test]
+    fn auth_keys_are_masked_in_debug_and_omitted_from_toml() {
+        let mut config = Config::default();
+        config.rules.sources[1].url = "https://user:pw@example.test/feed?auth-key=leak".to_owned();
+        config.rules.sources[1].auth_key = Some("topsecret".to_owned());
+        let debug = format!("{:?}", config.rules.sources[1]);
+        assert!(!debug.contains("topsecret"), "{debug}");
+        assert!(!debug.contains("leak"), "{debug}");
+        assert!(!debug.contains("pw@"), "{debug}");
+        assert!(debug.contains("https://example.test/feed"), "{debug}");
+
+        let toml = config.to_toml_string().unwrap();
+        assert!(!toml.contains("topsecret"), "{toml}");
+        assert!(!toml.contains("auth_key"), "{toml}");
+    }
+
+    #[test]
+    fn time_of_day_parser_accepts_only_hh_mm() {
+        assert_eq!(parse_time_of_day("03:00"), Some(10_800));
+        assert_eq!(parse_time_of_day("23:59"), Some(86_340));
+        assert_eq!(parse_time_of_day("24:00"), None);
+        assert_eq!(parse_time_of_day("3:00"), None);
+        assert_eq!(parse_time_of_day("03:60"), None);
+        assert_eq!(parse_time_of_day("nope"), None);
     }
 
     #[test]

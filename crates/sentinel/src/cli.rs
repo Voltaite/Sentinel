@@ -1,5 +1,6 @@
 //! Command-line surface: `sentinel doctor`, `sentinel pcap replay`, `sentinel
-//! serve`, `sentinel config check` and `sentinel openapi`.
+//! serve`, `sentinel config check`, `sentinel openapi`, `sentinel asset ...`,
+//! `sentinel geoip ...` and `sentinel rules ...`.
 //!
 //! [`run`] is the only entry point the binary calls. It parses arguments,
 //! loads the configuration, starts a Tokio runtime (only the ClickHouse paths
@@ -26,11 +27,17 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::config::Config;
+use crate::auth::{self, Role, Scope, audit};
+use crate::config::{CaptureMode, Config};
+use crate::enrich::asset::{Asset, AssetService, NewAsset};
+use crate::enrich::geoip::{GeoIpStatus, GeoIpStore, read_status};
+use crate::enrich::{AssetType, Criticality};
 use crate::replay::{self, ReplayMode, ReplayOptions};
+use crate::rules::{self, UpdateOptions};
+use crate::store::{ClickHouseStore, SqliteStore};
 
 /// Configuration file used when `--config` is not given.
 pub const DEFAULT_CONFIG_PATH: &str = "config/sentinel.toml";
@@ -61,12 +68,22 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Work with packet captures.
     Pcap(PcapArgs),
+    /// Render the Suricata capture configuration from this file.
+    Capture(CaptureArgs),
     /// Serve the API and the WebUI.
     Serve(ServeArgs),
     /// Inspect or validate configuration files.
     Config(ConfigArgs),
     /// Print or write the OpenAPI document.
     Openapi(OpenapiArgs),
+    /// Manage the asset table used for alert enrichment.
+    Asset(AssetArgs),
+    /// Inspect and reload the offline GeoIP databases.
+    Geoip(GeoipArgs),
+    /// Download, validate, switch and roll back Suricata rulesets.
+    Rules(RulesArgs),
+    /// Manage local users, passwords and API tokens.
+    User(UserArgs),
 }
 
 /// Arguments of `sentinel config`.
@@ -152,6 +169,376 @@ pub struct ReplayArgs {
     pub sensor_id: Option<String>,
 }
 
+/// Arguments of `sentinel capture`.
+#[derive(Debug, Args)]
+pub struct CaptureArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: CaptureCommand,
+}
+
+/// Subcommands of `sentinel capture`.
+#[derive(Debug, Subcommand)]
+pub enum CaptureCommand {
+    /// Render `deploy/suricata/suricata-<engine>.yaml.tmpl` from this config.
+    Render(CaptureRenderArgs),
+}
+
+/// Template engine selected by `sentinel capture render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RenderEngine {
+    /// `capture.mode`: AF_XDP when forced, otherwise AF_PACKET.
+    Auto,
+    /// AF_XDP template.
+    AfXdp,
+    /// AF_PACKET template.
+    AfPacket,
+}
+
+/// Arguments of `sentinel capture render`.
+#[derive(Debug, Args)]
+pub struct CaptureRenderArgs {
+    /// Output path. Defaults to `<paths.run_dir>/suricata.yaml`.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+    /// Template engine; `auto` follows `capture.mode`.
+    #[arg(long, value_enum, value_name = "auto|af-xdp|af-packet")]
+    pub engine: Option<RenderEngine>,
+    /// Override `capture.interface` (else `sensor.interface`).
+    #[arg(long, value_name = "IFACE")]
+    pub interface: Option<String>,
+    /// Override `capture.threads`.
+    #[arg(long, value_name = "N")]
+    pub threads: Option<u32>,
+    /// Override `capture.promisc`.
+    #[arg(
+        long,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        value_name = "yes|no"
+    )]
+    pub promisc: Option<bool>,
+    /// Override `sensor.home_net`, comma separated.
+    #[arg(long, value_name = "CIDRS")]
+    pub home_net: Option<String>,
+    /// Override `suricata.eve_socket`.
+    #[arg(long, value_name = "PATH")]
+    pub eve_socket: Option<PathBuf>,
+    /// Override `suricata.command_socket`.
+    #[arg(long, value_name = "PATH")]
+    pub command_socket: Option<PathBuf>,
+    /// Override `capture.ring_dir`.
+    #[arg(long, value_name = "DIR")]
+    pub ring_dir: Option<PathBuf>,
+    /// Override the rule directory (default `<rules.rules_dir>/current`).
+    #[arg(long, value_name = "DIR")]
+    pub rule_dir: Option<PathBuf>,
+    /// Override the EVE `stats` interval, in seconds.
+    #[arg(long, value_name = "SECONDS")]
+    pub stats_interval: Option<u32>,
+}
+
+/// Arguments of `sentinel asset`.
+#[derive(Debug, Args)]
+pub struct AssetArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: AssetCommand,
+}
+
+/// Subcommands of `sentinel asset`.
+#[derive(Debug, Subcommand)]
+pub enum AssetCommand {
+    /// List assets and their networks.
+    List(AssetListArgs),
+    /// Create an asset, optionally with its networks.
+    Add(AssetAddArgs),
+    /// Delete an asset by id or name.
+    Remove(AssetRemoveArgs),
+    /// Assign a CIDR or a single IP to an existing asset.
+    NetAdd(AssetNetAddArgs),
+    /// Remove a network assignment by its id.
+    NetRemove(AssetNetRemoveArgs),
+}
+
+/// Arguments of `sentinel asset list`.
+#[derive(Debug, Args)]
+pub struct AssetListArgs {
+    /// Print JSON instead of one line per asset.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel asset add`.
+#[derive(Debug, Args)]
+pub struct AssetAddArgs {
+    /// Unique asset name; this is what alert rows show as `src_asset`.
+    #[arg(long)]
+    pub name: String,
+    /// Asset type.
+    #[arg(long = "type", value_name = "TYPE", value_parser = parse_asset_type)]
+    pub asset_type: AssetType,
+    /// Group reported as `asset_group`.
+    #[arg(long)]
+    pub group: Option<String>,
+    /// Responsible person or team.
+    #[arg(long)]
+    pub owner: Option<String>,
+    /// Business criticality.
+    #[arg(long, value_name = "LEVEL", value_parser = parse_criticality, default_value = "medium")]
+    pub criticality: Criticality,
+    /// Tag; repeat the flag for several tags.
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Free-form description.
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Network to assign: a CIDR (`10.0.0.0/8`) or a single address
+    /// (`10.1.2.3`, stored as a `/32` or `/128` host network). Repeat the flag
+    /// for several networks.
+    #[arg(long = "cidr", value_name = "CIDR")]
+    pub networks: Vec<String>,
+}
+
+/// Arguments of `sentinel asset remove`.
+#[derive(Debug, Args)]
+pub struct AssetRemoveArgs {
+    /// Asset id or name.
+    pub asset: String,
+}
+
+/// Arguments of `sentinel asset net-add`.
+#[derive(Debug, Args)]
+pub struct AssetNetAddArgs {
+    /// Asset id or name.
+    pub asset: String,
+    /// CIDR or single address.
+    pub cidr: String,
+    /// Optional note stored with the assignment.
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+/// Arguments of `sentinel asset net-remove`.
+#[derive(Debug, Args)]
+pub struct AssetNetRemoveArgs {
+    /// `asset_networks` row id, as printed by `sentinel asset list`.
+    pub network_id: String,
+}
+
+/// Arguments of `sentinel geoip`.
+#[derive(Debug, Args)]
+pub struct GeoipArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: GeoipCommand,
+}
+
+/// Subcommands of `sentinel geoip`.
+#[derive(Debug, Subcommand)]
+pub enum GeoipCommand {
+    /// Show the recorded databases and whether they are stale.
+    Show(GeoipShowArgs),
+    /// Load the directory now and record its files.
+    Reload,
+}
+
+/// Arguments of `sentinel geoip show`.
+#[derive(Debug, Args)]
+pub struct GeoipShowArgs {
+    /// Print JSON instead of a human-readable report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel rules`.
+#[derive(Debug, Args)]
+pub struct RulesArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: RulesCommand,
+}
+
+/// Subcommands of `sentinel rules`.
+#[derive(Debug, Subcommand)]
+pub enum RulesCommand {
+    /// Download sources and, unless `--check`, validate and switch `current`.
+    Update(RulesUpdateArgs),
+    /// Show the active version, the last attempt and per-source state.
+    Status(RulesStatusArgs),
+    /// Switch `current` back to the previous version and reload Suricata.
+    Rollback,
+    /// List the configured sources with their last known state.
+    ListSources(RulesListSourcesArgs),
+}
+
+/// Arguments of `sentinel rules update`.
+#[derive(Debug, Args)]
+pub struct RulesUpdateArgs {
+    /// Download, parse and print the SID diff, but do not validate, switch,
+    /// reload or write anything.
+    #[arg(long)]
+    pub check: bool,
+    /// Ignore `rules.min_rules_ratio` for this run (escape hatch for a
+    /// legitimate large shrink of the upstream feed).
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments of `sentinel rules status`.
+#[derive(Debug, Args)]
+pub struct RulesStatusArgs {
+    /// Print the status document as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel rules list-sources`.
+#[derive(Debug, Args)]
+pub struct RulesListSourcesArgs {
+    /// Print the source list as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel user`.
+#[derive(Debug, Args)]
+pub struct UserArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: UserCommand,
+}
+
+/// Subcommands of `sentinel user`.
+#[derive(Debug, Subcommand)]
+pub enum UserCommand {
+    /// Create a user.
+    Add(UserAddArgs),
+    /// List users.
+    List(UserListArgs),
+    /// Replace a user's password (revokes sessions and API tokens).
+    Passwd(UserPasswdArgs),
+    /// Reset a forgotten password: prints a one-time temporary password and
+    /// revokes the user's sessions and API tokens.
+    Reset(UserResetArgs),
+    /// Disable a user and drop its sessions.
+    Disable(UserDisableArgs),
+    /// Manage API tokens.
+    Token(UserTokenArgs),
+}
+
+/// Arguments of `sentinel user add`.
+#[derive(Debug, Args)]
+pub struct UserAddArgs {
+    /// Login name.
+    pub username: String,
+    /// Role: admin, analyst or viewer.
+    #[arg(long, value_parser = parse_role)]
+    pub role: Role,
+    /// Read the password from the first stdin line instead of prompting.
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+/// Arguments of `sentinel user list`.
+#[derive(Debug, Args)]
+pub struct UserListArgs {
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel user passwd`.
+#[derive(Debug, Args)]
+pub struct UserPasswdArgs {
+    /// Login name.
+    pub username: String,
+    /// Read the password from the first stdin line instead of prompting.
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+/// Arguments of `sentinel user reset`.
+#[derive(Debug, Args)]
+pub struct UserResetArgs {
+    /// Login name.
+    pub username: String,
+}
+
+/// Arguments of `sentinel user disable`.
+#[derive(Debug, Args)]
+pub struct UserDisableArgs {
+    /// Login name.
+    pub username: String,
+}
+
+/// Arguments of `sentinel user token`.
+#[derive(Debug, Args)]
+pub struct UserTokenArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: UserTokenCommand,
+}
+
+/// Subcommands of `sentinel user token`.
+#[derive(Debug, Subcommand)]
+pub enum UserTokenCommand {
+    /// Create a token and print its plaintext secret once.
+    Create(UserTokenCreateArgs),
+    /// List a user's unexpired tokens.
+    List(UserTokenListArgs),
+    /// Delete a token by id; it stops working immediately.
+    Delete(UserTokenDeleteArgs),
+}
+
+/// Arguments of `sentinel user token create`.
+#[derive(Debug, Args)]
+pub struct UserTokenCreateArgs {
+    /// User the token belongs to.
+    pub username: String,
+    /// Token scope: read or write.
+    #[arg(long, value_parser = parse_scope, default_value = "read")]
+    pub scope: Scope,
+    /// Lifetime in days, 1..=3650 (default: `auth.token_ttl_days`).
+    #[arg(long, value_name = "N")]
+    pub ttl_days: Option<u64>,
+    /// Label shown in `GET /api/v1/auth/tokens`.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+/// Arguments of `sentinel user token list`.
+#[derive(Debug, Args)]
+pub struct UserTokenListArgs {
+    /// User whose tokens are listed.
+    pub username: String,
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel user token delete`.
+#[derive(Debug, Args)]
+pub struct UserTokenDeleteArgs {
+    /// Token id from `sentinel user token list` or `GET /api/v1/auth/tokens`.
+    pub id: String,
+}
+
+fn parse_role(value: &str) -> Result<Role, String> {
+    value.parse()
+}
+
+fn parse_scope(value: &str) -> Result<Scope, String> {
+    value.parse()
+}
+
+fn parse_asset_type(value: &str) -> Result<AssetType, String> {
+    value.parse()
+}
+
+fn parse_criticality(value: &str) -> Result<Criticality, String> {
+    value.parse()
+}
+
 /// Parse arguments, run the selected command and return the process exit code.
 pub fn run() -> ExitCode {
     crate::logging::init_tracing();
@@ -212,8 +599,39 @@ pub fn run() -> ExitCode {
                 }
             }
         }
+        Command::Capture(CaptureArgs {
+            command: CaptureCommand::Render(args),
+        }) => run_capture_render(&args, &config),
         Command::Serve(_) => match runtime.block_on(crate::server::serve(config)) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Asset(args) => match runtime.block_on(run_asset(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Geoip(args) => match runtime.block_on(run_geoip(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Rules(args) => match runtime.block_on(run_rules(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::User(args) => match runtime.block_on(run_user(args, &config)) {
+            Ok(code) => code,
             Err(err) => {
                 log_error(&err);
                 ExitCode::from(1)
@@ -260,6 +678,232 @@ fn run_config_check(args: &ConfigArgs, path: &Path) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+/// The AF_PACKET Suricata template, embedded so the installed binary does not
+/// depend on the source tree. `deploy/suricata/README.md` documents the
+/// placeholders.
+const SURICATA_TEMPLATE_AF_PACKET: &str =
+    include_str!("../../../deploy/suricata/suricata-af-packet.yaml.tmpl");
+/// The AF_XDP Suricata template, embedded for the same reason.
+const SURICATA_TEMPLATE_AF_XDP: &str =
+    include_str!("../../../deploy/suricata/suricata-af-xdp.yaml.tmpl");
+/// EVE `stats` interval used when `--stats-interval` is not given.
+const DEFAULT_STATS_INTERVAL: u32 = 10;
+
+/// Effective paths of a rendered configuration, echoed to the caller so
+/// scripts do not have to parse YAML.
+struct RenderedCapture {
+    /// Where the file was written.
+    out: PathBuf,
+    /// EVE socket the template points at.
+    eve_socket: PathBuf,
+    /// Suricata command socket the template points at.
+    command_socket: PathBuf,
+    /// Alert-triggered ring directory.
+    ring_dir: PathBuf,
+}
+
+/// Render the Suricata configuration and install it at the output path.
+fn run_capture_render(args: &CaptureRenderArgs, config: &Config) -> ExitCode {
+    match render_capture_config(args, config) {
+        Ok(rendered) => {
+            println!("rendered {}", rendered.out.display());
+            // `scripts/suricata-dev.sh` reads these back; keep the `key=value`
+            // shape stable.
+            println!("eve_socket={}", rendered.eve_socket.display());
+            println!("command_socket={}", rendered.command_socket.display());
+            println!("ring_dir={}", rendered.ring_dir.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            log_error(&err);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Build the rendered YAML and write it atomically.
+///
+/// The template is written to a sibling temporary file and renamed into place,
+/// so a Suricata that re-reads the file never sees a half-written document.
+fn render_capture_config(args: &CaptureRenderArgs, config: &Config) -> Result<RenderedCapture> {
+    let engine = resolve_engine(args.engine.unwrap_or(RenderEngine::Auto), config);
+    let template = match engine {
+        "af-xdp" => SURICATA_TEMPLATE_AF_XDP,
+        "af-packet" => SURICATA_TEMPLATE_AF_PACKET,
+        other => anyhow::bail!("unsupported capture engine {other}"),
+    };
+
+    let interface = args
+        .interface
+        .as_deref()
+        .unwrap_or_else(|| config.capture_interface());
+    if interface.trim().is_empty() {
+        anyhow::bail!("capture interface must not be empty");
+    }
+    let threads = args.threads.unwrap_or(config.capture.threads);
+    if threads == 0 {
+        anyhow::bail!("capture.threads must be greater than 0");
+    }
+    let promisc = args.promisc.unwrap_or(config.capture.promisc);
+    let home_net = args
+        .home_net
+        .clone()
+        .unwrap_or_else(|| config.sensor.home_net.join(","));
+    if home_net.trim().is_empty() {
+        anyhow::bail!("sensor.home_net must not be empty");
+    }
+    let eve_socket = args
+        .eve_socket
+        .clone()
+        .unwrap_or_else(|| config.suricata.eve_socket.clone());
+    let command_socket = args
+        .command_socket
+        .clone()
+        .unwrap_or_else(|| config.suricata.command_socket.clone());
+    let ring_dir = args
+        .ring_dir
+        .clone()
+        .unwrap_or_else(|| config.capture.ring_dir.clone());
+    let rule_dir = args
+        .rule_dir
+        .clone()
+        .unwrap_or_else(|| config.rules.rules_dir.join("current"));
+    let log_dir = config.paths.log_dir.join("suricata-log");
+    let stats_interval = args.stats_interval.unwrap_or(DEFAULT_STATS_INTERVAL);
+    if stats_interval == 0 {
+        anyhow::bail!("--stats-interval must be greater than 0");
+    }
+
+    if !rule_dir.join("sentinel.rules").is_file() {
+        tracing::warn!(
+            target: "sentinel::cli",
+            "{} has no sentinel.rules; `suricata -T` will fail until `sentinel rules update` runs",
+            rule_dir.display()
+        );
+    }
+
+    let values: Vec<(&str, String)> = vec![
+        ("interface", yaml_string(interface)),
+        ("threads", threads.to_string()),
+        (
+            "disable_promisc",
+            if promisc { "no" } else { "yes" }.to_owned(),
+        ),
+        ("home_net", yaml_escape(&home_net)),
+        ("eve_socket", yaml_string(&eve_socket.to_string_lossy())),
+        (
+            "command_socket",
+            yaml_string(&command_socket.to_string_lossy()),
+        ),
+        ("ring_dir", yaml_string(&ring_dir.to_string_lossy())),
+        ("rule_dir", yaml_string(&rule_dir.to_string_lossy())),
+        ("log_dir", yaml_string(&log_dir.to_string_lossy())),
+        ("stats_interval", stats_interval.to_string()),
+    ];
+    let rendered = substitute_placeholders(template, &values)?;
+    // Suricata refuses to start when its default-log-dir does not exist, so
+    // `capture render` creates it alongside the configuration parent.
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("cannot create {}", log_dir.display()))?;
+
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| config.paths.run_dir.join("suricata.yaml"));
+    write_atomically(&out, &rendered)?;
+    Ok(RenderedCapture {
+        out,
+        eve_socket,
+        command_socket,
+        ring_dir,
+    })
+}
+
+/// Effective template engine. `auto` follows `capture.mode`, and an `auto`
+/// capture mode renders AF_PACKET because that is where its fallback ends.
+fn resolve_engine(engine: RenderEngine, config: &Config) -> &'static str {
+    match engine {
+        RenderEngine::AfPacket => "af-packet",
+        RenderEngine::AfXdp => "af-xdp",
+        RenderEngine::Auto => match config.capture.mode {
+            CaptureMode::AfXdp => "af-xdp",
+            CaptureMode::Auto | CaptureMode::AfPacket => "af-packet",
+        },
+    }
+}
+
+/// Replace every `{{name}}` and reject a template with leftovers, so a renamed
+/// placeholder cannot silently produce broken YAML. Comment lines are ignored:
+/// the template headers mention `{{placeholders}}` as prose.
+fn substitute_placeholders(template: &str, values: &[(&str, String)]) -> Result<String> {
+    let mut text = template.to_owned();
+    for (name, value) in values {
+        text = text.replace(&format!("{{{{{name}}}}}"), value);
+    }
+    if let Some(placeholder) = first_unrendered_placeholder(&text) {
+        anyhow::bail!("template placeholder {placeholder} has no value");
+    }
+    Ok(text)
+}
+
+/// First `{{...}}` that survives on a non-comment line.
+fn first_unrendered_placeholder(text: &str) -> Option<&str> {
+    for line in text.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some(start) = line.find("{{") else {
+            continue;
+        };
+        let end = line[start..]
+            .find("}}")
+            .map_or(line.len(), |offset| start + offset + 2);
+        return Some(&line[start..end]);
+    }
+    None
+}
+
+/// Double-quote a YAML scalar.
+fn yaml_string(value: &str) -> String {
+    format!("\"{}\"", yaml_escape(value))
+}
+
+/// Escape the characters that matter inside a double-quoted YAML scalar.
+fn yaml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Write `contents` to `path` through a temporary sibling and a rename.
+fn write_atomically(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} has no file name", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, contents).with_context(|| format!("cannot write {}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("cannot move {} into place", path.display()));
+    }
+    Ok(())
 }
 
 /// Write the OpenAPI document to `args.output` or stdout.
@@ -315,6 +959,707 @@ pub fn load_config(path: &Path, explicit: bool) -> Result<Config> {
 
 fn log_error(err: &anyhow::Error) {
     tracing::error!("{err:#}");
+}
+
+/// Open and migrate the SQLite database every `asset`/`geoip` command needs.
+async fn open_sqlite(config: &Config) -> Result<SqliteStore> {
+    let path = &config.storage.sqlite.path;
+    let store = SqliteStore::connect(path)
+        .await
+        .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
+    store
+        .migrate()
+        .await
+        .context("failed to migrate the SQLite schema")?;
+    Ok(store)
+}
+
+/// Run `sentinel asset ...`.
+///
+/// These commands write the same SQLite tables the resident consumer reads, so
+/// an asset added here is picked up by a running `sentinel serve` at its next
+/// refresh (every `enrich::REFRESH_INTERVAL`).
+async fn run_asset(args: AssetArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+    let service = AssetService::load(store.pool().clone()).await?;
+
+    match args.command {
+        AssetCommand::List(list) => {
+            let assets = service.list_assets().await?;
+            if list.json {
+                let payload: Vec<serde_json::Value> = assets.iter().map(asset_json).collect();
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if assets.is_empty() {
+                println!("no assets defined");
+            } else {
+                print_assets(&assets);
+            }
+        }
+        AssetCommand::Add(add) => {
+            // One transaction: a bad `--cidr` or a network taken by another
+            // asset leaves no half-created asset behind.
+            let asset = service
+                .create_asset_with_networks(
+                    &NewAsset {
+                        name: add.name,
+                        asset_type: add.asset_type,
+                        group: add.group,
+                        owner: add.owner,
+                        criticality: add.criticality,
+                        tags: add.tags,
+                        description: add.description,
+                    },
+                    &add.networks,
+                )
+                .await?;
+            println!("created asset {} ({})", asset.name, asset.id);
+            for network in &asset.networks {
+                println!("assigned {} (network {})", network.cidr, network.id);
+            }
+        }
+        AssetCommand::Remove(remove) => {
+            let asset = service
+                .get_asset(&remove.asset)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no asset named or id {0:?}", remove.asset))?;
+            service.delete_asset(&asset.id).await?;
+            println!("deleted asset {} ({})", asset.name, asset.id);
+        }
+        AssetCommand::NetAdd(add) => {
+            let network = service
+                .add_network(&add.asset, &add.cidr, add.note.as_deref())
+                .await?;
+            println!(
+                "assigned {} to {} (network {})",
+                network.cidr, add.asset, network.id
+            );
+        }
+        AssetCommand::NetRemove(remove) => {
+            service.remove_network(&remove.network_id).await?;
+            println!("removed network {}", remove.network_id);
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_assets(assets: &[Asset]) {
+    println!(
+        "{:<36} {:<12} {:<10} {:<16} NETWORKS (network id)",
+        "ID", "NAME", "CRITICALITY", "GROUP"
+    );
+    for asset in assets {
+        // The network id is printed next to the CIDR because that is what
+        // `sentinel asset net-remove` takes.
+        let networks: Vec<String> = asset
+            .networks
+            .iter()
+            .map(|network| format!("{} ({})", network.cidr, network.id))
+            .collect();
+        println!(
+            "{:<36} {:<12} {:<10} {:<16} {}",
+            asset.id,
+            asset.name,
+            asset.criticality.as_str(),
+            asset.group.as_deref().unwrap_or("-"),
+            if networks.is_empty() {
+                "-".to_owned()
+            } else {
+                networks.join(", ")
+            }
+        );
+    }
+}
+
+fn asset_json(asset: &Asset) -> serde_json::Value {
+    serde_json::json!({
+        "id": asset.id,
+        "name": asset.name,
+        "type": asset.asset_type.as_str(),
+        "group": asset.group,
+        "owner": asset.owner,
+        "criticality": asset.criticality.as_str(),
+        "tags": asset.tags,
+        "description": asset.description,
+        "networks": asset
+            .networks
+            .iter()
+            .map(|network| serde_json::json!({
+                "id": network.id,
+                "cidr": network.cidr,
+                "note": network.note,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Run `sentinel user ...`.
+///
+/// These commands write the same SQLite tables `sentinel serve` reads, so a
+/// user or token created here is usable on the next request without a restart.
+async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+    let password_config = crate::auth::PasswordConfig {
+        memory_kib: config.auth.argon2_memory_kib,
+        iterations: config.auth.argon2_iterations,
+    };
+
+    match args.command {
+        UserCommand::Add(add) => {
+            let password = read_password(add.password_stdin, "Password: ")?;
+            auth::check_password_policy(&password, config.auth.password_min_length)?;
+            let record = auth::create_user(
+                store.pool(),
+                &add.username,
+                &password,
+                add.role,
+                password_config,
+            )
+            .await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.create",
+                "user",
+                Some(&record.id),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            println!(
+                "created user {} ({}) with role {}",
+                record.username, record.id, record.role
+            );
+        }
+        UserCommand::List(list) => {
+            let users = auth::list_users(store.pool()).await?;
+            if list.json {
+                let payload: Vec<serde_json::Value> = users
+                    .iter()
+                    .map(|user| {
+                        serde_json::json!({
+                            "id": user.id,
+                            "username": user.username,
+                            "role": user.role.as_str(),
+                            "disabled": user.disabled,
+                            "created_at": user.created_at,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if users.is_empty() {
+                println!("no users defined");
+            } else {
+                println!(
+                    "{:<36} {:<24} {:<8} {:<8} CREATED",
+                    "ID", "USERNAME", "ROLE", "DISABLED"
+                );
+                for user in users {
+                    println!(
+                        "{:<36} {:<24} {:<8} {:<8} {}",
+                        user.id,
+                        user.username,
+                        user.role.as_str(),
+                        if user.disabled { "yes" } else { "no" },
+                        user.created_at
+                    );
+                }
+            }
+        }
+        UserCommand::Passwd(passwd) => {
+            let password = read_password(passwd.password_stdin, "New password: ")?;
+            auth::check_password_policy(&password, config.auth.password_min_length)?;
+            let change =
+                auth::set_password(store.pool(), &passwd.username, &password, password_config)
+                    .await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.password",
+                "user",
+                Some(&passwd.username),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            println!(
+                "updated password for {} (revoked {} session(s) and {} API token(s))",
+                passwd.username, change.sessions_removed, change.tokens_removed
+            );
+        }
+        UserCommand::Reset(reset) => {
+            if auth::find_user(store.pool(), &reset.username)
+                .await?
+                .is_none()
+            {
+                anyhow::bail!("no user {:?}", reset.username);
+            }
+            let temporary =
+                auth::password::generate_temporary_password(config.auth.password_min_length);
+            let change =
+                auth::set_password(store.pool(), &reset.username, &temporary, password_config)
+                    .await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.reset",
+                "user",
+                Some(&reset.username),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            eprintln!(
+                "reset password for {} (revoked {} session(s) and {} API token(s)); \
+                 this temporary password is shown once, store it now",
+                reset.username, change.sessions_removed, change.tokens_removed
+            );
+            println!("{temporary}");
+        }
+        UserCommand::Disable(disable) => {
+            auth::disable_user(store.pool(), &disable.username).await?;
+            audit::record(
+                store.pool(),
+                None,
+                "user.disable",
+                "user",
+                Some(&disable.username),
+                audit::SUCCESS,
+                Some("cli"),
+            )
+            .await?;
+            println!("disabled {} and removed its sessions", disable.username);
+        }
+        UserCommand::Token(token_args) => match token_args.command {
+            UserTokenCommand::Create(create) => {
+                let user = auth::find_user(store.pool(), &create.username)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("no user {:?}", create.username))?;
+                let name = create
+                    .name
+                    .or_else(|| {
+                        Some(format!(
+                            "cli-{}",
+                            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+                        ))
+                    })
+                    .expect("a name is always produced");
+                let ttl_days = create.ttl_days.unwrap_or(config.auth.token_ttl_days);
+                let created = auth::token::create_api_token(
+                    store.pool(),
+                    &user.id,
+                    &name,
+                    create.scope,
+                    ttl_days,
+                    chrono::Utc::now(),
+                )
+                .await?;
+                audit::record(
+                    store.pool(),
+                    None,
+                    "token.create",
+                    "api_token",
+                    Some(&created.summary.id),
+                    audit::SUCCESS,
+                    Some("cli"),
+                )
+                .await?;
+                // Only the plaintext secret goes to stdout, so a script can
+                // capture it with `$(...)`; the explanation goes to stderr.
+                eprintln!(
+                    "token {} for {} (scope {}, expires {}) — shown once, store it now",
+                    created.summary.id,
+                    user.username,
+                    created.summary.scope.as_str(),
+                    created.summary.expires_at.as_deref().unwrap_or("never")
+                );
+                println!("{}", created.secret);
+            }
+            UserTokenCommand::List(list) => {
+                let user = auth::find_user(store.pool(), &list.username)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("no user {:?}", list.username))?;
+                let items =
+                    auth::token::list_tokens(store.pool(), &user.id, chrono::Utc::now()).await?;
+                if list.json {
+                    let payload: Vec<serde_json::Value> = items
+                        .iter()
+                        .map(|token| {
+                            serde_json::json!({
+                                "id": token.id,
+                                "name": token.name,
+                                "scope": token.scope.as_str(),
+                                "expires_at": token.expires_at,
+                                "last_used_at": token.last_used_at,
+                                "created_at": token.created_at,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else if items.is_empty() {
+                    println!("no active tokens for {}", user.username);
+                } else {
+                    println!(
+                        "{:<36} {:<24} {:<6} {:<26} LAST USED",
+                        "ID", "NAME", "SCOPE", "EXPIRES"
+                    );
+                    for token in items {
+                        println!(
+                            "{:<36} {:<24} {:<6} {:<26} {}",
+                            token.id,
+                            token.name,
+                            token.scope.as_str(),
+                            token.expires_at.as_deref().unwrap_or("never"),
+                            token.last_used_at.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+            }
+            UserTokenCommand::Delete(delete) => {
+                let removed = auth::token::delete_token_any(store.pool(), &delete.id).await?;
+                audit::record(
+                    store.pool(),
+                    None,
+                    "token.delete",
+                    "api_token",
+                    Some(&delete.id),
+                    if removed {
+                        audit::SUCCESS
+                    } else {
+                        audit::FAILURE
+                    },
+                    Some("cli"),
+                )
+                .await?;
+                if !removed {
+                    anyhow::bail!("no token {}", delete.id);
+                }
+                println!("deleted token {} (it stops working immediately)", delete.id);
+            }
+        },
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Read a password from stdin. `--password-stdin` consumes the first line
+/// without a prompt, which keeps credentials out of argv in scripts; otherwise
+/// the terminal prompt hides the input.
+fn read_password(from_stdin: bool, prompt: &str) -> Result<String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("failed to read the password from stdin")?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    } else {
+        Ok(rpassword::prompt_password(prompt).context("failed to read the password")?)
+    }
+}
+
+/// Run `sentinel geoip ...`.
+async fn run_geoip(args: GeoipArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+
+    match args.command {
+        GeoipCommand::Show(show) => {
+            let status = read_status(Some(store.pool()), &config.geoip, chrono::Utc::now()).await?;
+            if show.json {
+                println!("{}", serde_json::to_string_pretty(&status_json(&status))?);
+            } else {
+                print_status(&status);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        GeoipCommand::Reload => {
+            let geoip = GeoIpStore::load(Some(store.pool().clone()), &config.geoip).await;
+            let status = geoip.status(chrono::Utc::now()).await?;
+            print_status(&status);
+            if config.geoip.enabled && status.files.is_empty() {
+                tracing::error!(
+                    target: "sentinel::cli",
+                    "no .mmdb database loaded from {}",
+                    config.geoip.dir.display()
+                );
+                return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_status(status: &GeoIpStatus) {
+    println!(
+        "geoip enabled={} dir={} warning_days={}",
+        status.enabled,
+        status.dir.display(),
+        status.warning_days
+    );
+    if status.files.is_empty() {
+        println!("no database recorded; run `sentinel geoip reload` after copying a .mmdb file");
+    }
+    for file in &status.files {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            file.kind,
+            file.path,
+            file.version.as_deref().unwrap_or("-"),
+            file.source.as_deref().unwrap_or("-"),
+            file.build_date.map_or_else(
+                || "-".to_owned(),
+                |date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            file.sha256
+        );
+    }
+    for (kind, state) in [("city", &status.city), ("asn", &status.asn)] {
+        match (state.newest_build_date, state.age_days) {
+            (Some(newest), Some(days)) => println!(
+                "{kind}: newest build {} ({} days old){}",
+                newest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                days,
+                if state.expired {
+                    " — EXPIRED, update the database"
+                } else {
+                    ""
+                }
+            ),
+            _ => println!("{kind}: no database recorded"),
+        }
+    }
+}
+
+fn status_json(status: &GeoIpStatus) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": status.enabled,
+        "dir": status.dir.display().to_string(),
+        "warning_days": status.warning_days,
+        "expired": status.expired,
+        "city": kind_json(&status.city),
+        "asn": kind_json(&status.asn),
+        "files": status
+            .files
+            .iter()
+            .map(|file| serde_json::json!({
+                "kind": file.kind.as_str(),
+                "path": file.path,
+                "source": file.source,
+                "version": file.version,
+                "build_date": file.build_date.map(|date| {
+                    date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                }),
+                "sha256": file.sha256,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn kind_json(status: &crate::enrich::geoip::GeoIpKindStatus) -> serde_json::Value {
+    serde_json::json!({
+        "files": status.files,
+        "expired": status.expired,
+        "age_days": status.age_days,
+        "newest_build_date": status
+            .newest_build_date
+            .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    })
+}
+
+/// Run `sentinel rules ...`.
+///
+/// Opening SQLite and ClickHouse is lazy per subcommand: `--check`,
+/// `status` and `list-sources` never touch either store, so a read-only
+/// check works with no database configured or reachable.
+async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
+    match args.command {
+        RulesCommand::Update(update) => {
+            if update.check {
+                let outcome = rules::check_with_options(config, update.force).await?;
+                print_update(&outcome);
+                println!("check only; current was not changed");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let sqlite = open_sqlite(config).await?;
+            let clickhouse = rule_clickhouse(config).await;
+            let outcome = rules::update_with_config(
+                config,
+                sqlite.pool(),
+                clickhouse.as_ref(),
+                UpdateOptions {
+                    check_only: false,
+                    force: update.force,
+                },
+            )
+            .await?;
+            print_update(&outcome);
+            Ok(ExitCode::SUCCESS)
+        }
+        RulesCommand::Status(status) => {
+            let report = rules::status(config)?;
+            if status.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_rules_status(config, &report);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RulesCommand::Rollback => {
+            let sqlite = open_sqlite(config).await?;
+            let clickhouse = rule_clickhouse(config).await;
+            let outcome =
+                rules::rollback_with_config(config, sqlite.pool(), clickhouse.as_ref()).await?;
+            print_update(&outcome);
+            Ok(ExitCode::SUCCESS)
+        }
+        RulesCommand::ListSources(list) => {
+            let sources = rules::list_sources(config)?;
+            if list.json {
+                println!("{}", serde_json::to_string_pretty(&sources)?);
+            } else {
+                for source in &sources {
+                    println!(
+                        "{:<24} {:<8} {:<10} rules={:<6} fail={} retry={} {}",
+                        source.name,
+                        if source.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        source.status,
+                        source.rules,
+                        source.consecutive_failures,
+                        source
+                            .next_retry
+                            .map(|retry| retry.to_rfc3339())
+                            .unwrap_or_else(|| "-".to_owned()),
+                        source.message.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Best-effort ClickHouse client for the rules history; a down server only
+/// drops the history rows.
+async fn rule_clickhouse(config: &Config) -> Option<ClickHouseStore> {
+    match ClickHouseStore::connect(&config.storage.clickhouse).await {
+        Ok(store) => match store.migrate().await {
+            Ok(_) => Some(store),
+            Err(err) => {
+                tracing::warn!(
+                    target: "sentinel::cli",
+                    "ClickHouse is not ready ({err:#}); rule_updates will not be written"
+                );
+                Some(store)
+            }
+        },
+        Err(err) => {
+            tracing::warn!(target: "sentinel::cli", "cannot build the ClickHouse client: {err:#}");
+            None
+        }
+    }
+}
+
+fn print_update(outcome: &rules::UpdateOutcome) {
+    println!(
+        "{}: version={} rules={} +{} -{} ~{}{}",
+        if outcome.check_only {
+            "check"
+        } else if outcome.rolled_back {
+            "rolled-back"
+        } else {
+            "update"
+        },
+        outcome.version.as_deref().unwrap_or("-"),
+        outcome.rules,
+        outcome.added,
+        outcome.removed,
+        outcome.changed,
+        if outcome.reloaded { ", reloaded" } else { "" }
+    );
+    if let Some(stats) = &outcome.reload_stats {
+        println!(
+            "suricata: rules_loaded={} rules_failed={}",
+            stats
+                .rules_loaded
+                .map_or_else(|| "?".to_owned(), |value| value.to_string()),
+            stats
+                .rules_failed
+                .map_or_else(|| "?".to_owned(), |value| value.to_string())
+        );
+    }
+    for source in &outcome.sources {
+        println!(
+            "  {:<24} {:<12} rules={:<6}{}",
+            source.name,
+            source.status,
+            source.rules,
+            source
+                .message
+                .as_deref()
+                .map(|message| format!("  {message}"))
+                .unwrap_or_default()
+        );
+    }
+}
+
+fn print_rules_status(config: &Config, status: &rules::RuleStatus) {
+    println!(
+        "rules enabled={} current={} failures={}{}",
+        config.rules.enabled,
+        status.current_version.as_deref().unwrap_or("-"),
+        status.consecutive_failures,
+        status
+            .next_retry
+            .map(|retry| format!(" next_retry={retry}"))
+            .unwrap_or_default()
+    );
+    if let Some(update) = &status.last_update {
+        println!(
+            "last {} at {} version={} rules={} +{} -{} ~{}: {}",
+            update.status,
+            update.at.to_rfc3339(),
+            update.version.as_deref().unwrap_or("-"),
+            update.rules,
+            update.added,
+            update.removed,
+            update.changed,
+            update.message
+        );
+    }
+    if let Some(error) = &status.last_error {
+        println!("last error: {error}");
+    }
+    for source in status.sources_for(&config.rules) {
+        println!(
+            "{:<24} {:<8} {:<12} rules={:<6} fail={} retry={} sha={}{}",
+            source.name,
+            if source.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            source.status,
+            source.rules,
+            source.consecutive_failures,
+            source
+                .next_retry
+                .map(|retry| retry.to_rfc3339())
+                .unwrap_or_else(|| "-".to_owned()),
+            if source.sha256.is_empty() {
+                "-"
+            } else {
+                &source.sha256[..source.sha256.len().min(12)]
+            },
+            source
+                .message
+                .as_deref()
+                .map(|message| format!("  {message}"))
+                .unwrap_or_default()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -467,8 +1812,248 @@ mod tests {
     }
 
     #[test]
+    fn asset_add_parses_networks_and_tags() {
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "asset",
+            "add",
+            "--name",
+            "web",
+            "--type",
+            "host",
+            "--criticality",
+            "critical",
+            "--group",
+            "dmz",
+            "--tag",
+            "pci",
+            "--tag",
+            "public",
+            "--cidr",
+            "10.0.0.0/8",
+            "--cidr",
+            "10.1.2.3",
+        ])
+        .unwrap();
+        let Command::Asset(args) = cli.command else {
+            panic!("expected `asset`");
+        };
+        let AssetCommand::Add(add) = args.command else {
+            panic!("expected `asset add`");
+        };
+        assert_eq!(add.name, "web");
+        assert_eq!(add.asset_type, AssetType::Host);
+        assert_eq!(add.criticality, Criticality::Critical);
+        assert_eq!(add.group.as_deref(), Some("dmz"));
+        assert_eq!(add.tags, vec!["pci", "public"]);
+        assert_eq!(add.networks, vec!["10.0.0.0/8", "10.1.2.3"]);
+    }
+
+    #[test]
+    fn asset_commands_reject_unknown_types() {
+        let err = Cli::try_parse_from([
+            "sentinel", "asset", "add", "--name", "x", "--type", "server",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn asset_and_geoip_subcommands_parse() {
+        for args in [
+            vec!["sentinel", "asset", "list", "--json"],
+            vec!["sentinel", "asset", "remove", "web"],
+            vec!["sentinel", "asset", "net-add", "web", "10.0.0.0/8"],
+            vec!["sentinel", "asset", "net-remove", "n1"],
+            vec!["sentinel", "geoip", "show"],
+            vec!["sentinel", "geoip", "reload"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+        }
+    }
+
+    #[test]
+    fn rules_subcommands_parse() {
+        for args in [
+            vec!["sentinel", "rules", "update", "--check"],
+            vec!["sentinel", "rules", "update", "--force"],
+            vec!["sentinel", "rules", "status", "--json"],
+            vec!["sentinel", "rules", "rollback"],
+            vec!["sentinel", "rules", "list-sources"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+        }
+        let cli = Cli::try_parse_from(["sentinel", "rules", "update"]).unwrap();
+        let Command::Rules(args) = cli.command else {
+            panic!("expected `rules`");
+        };
+        assert!(matches!(
+            args.command,
+            RulesCommand::Update(RulesUpdateArgs {
+                check: false,
+                force: false
+            })
+        ));
+    }
+
+    #[test]
     fn load_config_rejects_a_missing_explicit_file() {
         let err = load_config(Path::new("/nonexistent/sentinel/config.toml"), true).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn capture_render_parses_every_flag() {
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "capture",
+            "render",
+            "--out",
+            "/tmp/x.yaml",
+            "--engine",
+            "af-packet",
+            "--threads",
+            "3",
+            "--promisc",
+            "no",
+        ])
+        .unwrap();
+        let Command::Capture(CaptureArgs {
+            command: CaptureCommand::Render(args),
+        }) = cli.command
+        else {
+            panic!("expected `capture render`");
+        };
+        assert_eq!(args.out, Some(PathBuf::from("/tmp/x.yaml")));
+        assert_eq!(args.engine, Some(RenderEngine::AfPacket));
+        assert_eq!(args.threads, Some(3));
+        assert_eq!(args.promisc, Some(false));
+        assert_eq!(args.interface, None);
+        assert_eq!(args.stats_interval, None);
+    }
+
+    #[test]
+    fn render_engine_follows_capture_mode_for_auto() {
+        let mut config = Config::default();
+        assert_eq!(resolve_engine(RenderEngine::Auto, &config), "af-packet");
+        config.capture.mode = CaptureMode::AfXdp;
+        assert_eq!(resolve_engine(RenderEngine::Auto, &config), "af-xdp");
+        config.capture.mode = CaptureMode::AfPacket;
+        assert_eq!(resolve_engine(RenderEngine::Auto, &config), "af-packet");
+        assert_eq!(resolve_engine(RenderEngine::AfXdp, &config), "af-xdp");
+        assert_eq!(resolve_engine(RenderEngine::AfPacket, &config), "af-packet");
+    }
+
+    #[test]
+    fn rendering_uses_the_capture_settings() {
+        let mut config = Config::default();
+        config.capture.threads = 3;
+        config.capture.promisc = false;
+        config.sensor.interface = "eth0".to_owned();
+        config.suricata.eve_socket = PathBuf::from("/run/sentinel/custom.sock");
+        config.capture.ring_dir = PathBuf::from("/var/lib/sentinel/pcap/custom-ring");
+        config.paths.log_dir = PathBuf::from("/var/log/custom");
+
+        let rendered = substitute_placeholders(
+            SURICATA_TEMPLATE_AF_PACKET,
+            &[
+                ("interface", yaml_string(config.capture_interface())),
+                ("threads", config.capture.threads.to_string()),
+                ("disable_promisc", "yes".to_owned()),
+                ("home_net", yaml_escape(&config.sensor.home_net.join(","))),
+                (
+                    "eve_socket",
+                    yaml_string(&config.suricata.eve_socket.to_string_lossy()),
+                ),
+                (
+                    "command_socket",
+                    yaml_string(&config.suricata.command_socket.to_string_lossy()),
+                ),
+                (
+                    "ring_dir",
+                    yaml_string(&config.capture.ring_dir.to_string_lossy()),
+                ),
+                (
+                    "rule_dir",
+                    yaml_string(&config.rules.rules_dir.join("current").to_string_lossy()),
+                ),
+                (
+                    "log_dir",
+                    yaml_string(&config.paths.log_dir.join("suricata-log").to_string_lossy()),
+                ),
+                ("stats_interval", "10".to_owned()),
+            ],
+        )
+        .unwrap();
+
+        assert!(rendered.contains("threads: 3"), "{rendered}");
+        assert!(rendered.contains("disable-promisc: yes"), "{rendered}");
+        assert!(rendered.contains("interface: \"eth0\""), "{rendered}");
+        assert!(
+            rendered.contains("filename: \"/run/sentinel/custom.sock\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("HOME_NET: \"10.0.0.0/8,172.16.0.0/12,192.168.0.0/16\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("default-log-dir: \"/var/log/custom/suricata-log\""),
+            "{rendered}"
+        );
+        assert!(
+            first_unrendered_placeholder(&rendered).is_none(),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_template_placeholder_without_a_value_is_an_error() {
+        let err = substitute_placeholders(
+            "a: {{interface}}\nb: {{unknown}}\n",
+            &[("interface", "\"lo\"".to_owned())],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("{{unknown}}"), "{err}");
+
+        // Placeholders in the header comment are prose, not substitutions.
+        let rendered = substitute_placeholders("{{a}}", &[("a", "1".to_owned())]).unwrap();
+        assert_eq!(rendered, "1");
+        assert_eq!(
+            substitute_placeholders("# explains {{placeholders}}\na: 1\n", &[]).unwrap(),
+            "# explains {{placeholders}}\na: 1\n"
+        );
+    }
+
+    #[test]
+    fn yaml_values_are_escaped() {
+        assert_eq!(yaml_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(
+            yaml_escape("10.0.0.0/8,10.1.0.0/16"),
+            "10.0.0.0/8,10.1.0.0/16"
+        );
+    }
+
+    #[test]
+    fn writing_the_rendered_config_is_atomic_and_creates_parents() {
+        let dir = std::env::temp_dir().join(format!("sentinel-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("nested").join("suricata.yaml");
+        write_atomically(&out, "engine: af-packet\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "engine: af-packet\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(out.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary file left behind: {leftovers:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

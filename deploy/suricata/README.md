@@ -1,0 +1,140 @@
+# Suricata 采集配置
+
+Sentinel 不启动 Suricata：生产由打包的 `suricata.service` 直接运行，主机上的
+`suricata.yaml` 由 `sentinel capture render` 从这里的模板和 `sentinel.toml`
+渲染（模板编译进二进制，安装后不依赖源码树）。开发/测试机用
+`scripts/suricata-dev.sh` 调用同一个命令，起一个带 pidfile 的前台守护进程，
+不碰 systemd，也不改 sysctl。
+
+## 文件
+
+| 路径 | 用途 |
+|---|---|
+| `suricata-af-packet.yaml.tmpl` | AF_PACKET 引擎模板（所有 Linux 都支持） |
+| `suricata-af-xdp.yaml.tmpl` | AF_XDP 模板（驱动/构建支持时优先） |
+| `rules/sentinel.rules` | 开发用规则占位，只含 9000101 冒烟规则；`sentinel rules update` 成功后被 `deploy/rules/current` 取代 |
+
+占位符由 `sentinel capture render` 替换，值来自 `sentinel.toml`；命令行可以
+临时覆盖（dev 脚本就是这么做的）：
+
+| 占位符 | 对应配置 | 渲染默认 |
+|---|---|---|
+| `{{interface}}` | `capture.interface` 或 `sensor.interface` | `lo` |
+| `{{threads}}` | `capture.threads` | `2` |
+| `{{disable_promisc}}` | `capture.promisc`（取反） | `no`（即开启 promisc） |
+| `{{eve_socket}}` | `suricata.eve_socket` | `/run/sentinel/eve.sock` |
+| `{{command_socket}}` | `suricata.command_socket` | `/var/run/suricata/suricata-command.socket` |
+| `{{ring_dir}}` | `capture.ring_dir` | `/var/lib/sentinel/pcap/ring` |
+| `{{rule_dir}}` | `rules.rules_dir` 下的 `current` | `<rules.rules_dir>/current` |
+| `{{log_dir}}` | `paths.log_dir` 下的 `suricata-log` | `<paths.log_dir>/suricata-log` |
+| `{{stats_interval}}` | 渲染参数 `--stats-interval` | `10` |
+| `{{home_net}}` | `sensor.home_net` | 逗号分隔的三个 RFC 1918 网段 |
+
+`default-log-dir` 指向 `paths.log_dir` 下的 `suricata-log`，渲染时会创建该目录
+（Suricata 在目录不存在时拒绝启动）；`suricata -T` 校验时会再用 `-l` 指到 staging
+下临时目录，非 root 用户也能写。
+
+`HOME_NET` 用 `sensor.home_net` 拼成逗号分隔字符串；渲染出的值带双引号，
+含 `"`、`\` 的路径会被转义。模板里出现未知占位符时渲染直接失败，避免生成
+半成品 YAML。
+
+## 渲染命令
+
+```sh
+# 生产：写 paths.run_dir/suricata.yaml
+sudo sentinel --config /etc/sentinel/sentinel.toml capture render
+
+# 指定输出和引擎
+sentinel capture render --out /tmp/suricata.yaml --engine af-packet
+
+# 临时覆盖抓包参数（dev 脚本用它）
+sentinel capture render --out /tmp/s.yaml --threads 3 --promisc no \
+    --ring-dir /tmp/ring --rule-dir /tmp/rules
+```
+
+`--engine auto` 跟随 `capture.mode`：`af-xdp` 渲染 AF_XDP 模板，其余（含
+`auto`）渲染 AF_PACKET 模板，因为 `auto` 的降级终点就是 AF_PACKET。渲染先写
+同目录临时文件再 `rename(2)`，Suricata 不会读到写了一半的配置。命令最后打印
+`rendered <path>` 以及生效的 `eve_socket=`、`command_socket=`、`ring_dir=`
+三行，脚本据此拿到实际路径。
+
+## 引擎选择
+
+- `--mode af-packet`：直接用 AF_PACKET 模板。
+- `--mode af-xdp`：只用 AF_XDP；起不来就报错退出（不会静默降级）。
+- `--mode auto`（默认）：先用 AF_XDP 模板启动；若进程没起来，或起来但没
+  创建任何抓包 worker（例如 `lo` 没有可用队列，日志会说
+  `using: 0 thread(s)`），自动换 AF_PACKET。`lo` 上落到 AF_PACKET 是预期
+  结果。
+
+这只是开发辅助：固定网卡队列、驱动绑定、网卡 offload 等生产调优仍由
+`docs/PLAN.md` §5 的主机准备负责。
+
+模板的 `vars` 除了 `HOME_NET`/`EXTERNAL_NET`，还定义 ET Open 规则会用到的
+`HTTP_SERVERS`、`SMTP_SERVERS`、`SQL_SERVERS`、`DNS_SERVERS`、
+`TELNET_SERVERS` 和 `ORACLE_PORTS`/`SSH_PORTS`。缺一个变量，Suricata 会在启动时
+直接拒绝整份规则集（`Variable "..." is not defined`）。
+
+## 开发机用法
+
+```sh
+# 起采集（抓包参数默认来自 config/sentinel.toml 或内置默认值：lo / 2 线程 / promisc）
+sudo scripts/suricata-dev.sh start
+
+# 只覆盖本次运行的抓包参数
+sudo scripts/suricata-dev.sh start --threads 3 --promisc no
+
+# 生成一条命中 9000101 的本地流量
+scripts/suricata-dev.sh smoke
+
+# 看状态、停
+scripts/suricata-dev.sh status
+sudo scripts/suricata-dev.sh stop
+```
+
+脚本不再自己用 `sed` 拼模板：它调用 `sentinel capture render`，只把自己检查
+的路径（EVE socket、命令 socket、日志、pid、规则目录）固定成 dev 默认值。
+抓包参数（interface/threads/promisc/ring）不传就由 `[capture]`/`[sensor]`
+决定；`SENTINEL_CONFIG` 指定要读的配置文件，`SENTINEL_BIN` 指定二进制。
+
+进程的日志写在 `/var/log/sentinel/suricata.log`，脚本自己的启动输出在
+`/var/log/sentinel/suricata-dev.out`。
+
+EVE 走 `unix_stream`。**Suricata 8 在这里是客户端**：它连接
+`suricata.eve_socket` 指向的、已经有人在监听的 UNIX socket，socket 不存在时
+持续重试（日志里的 `logopenfile: Error connecting to socket ... (will keep
+trying)`）。因此先起 `sentinel serve`（它负责创建并监听 socket），再起
+Suricata 也可以反过来——Suricata 会等 Sentinel 出现。`sentinel` 退出时会
+删除 socket，Suricata 继续重试，不会丢配置。
+
+`pcap-log` 用 `conditional: alerts` 只在告警时写 ring 目录，`mode: multi`
+下一个 worker 一个文件，文件名取 `sentinel-alert-%n-%t.pcap`：`%n` 是
+worker 编号、`%t` 是文件开始的 Unix 时间戳。ring buffer 模式下 `%n` 和
+`%t` 都允许（只有 `%i`，即线程 id，会被拒绝）；把 worker 编号放进文件名，
+多个 worker 在同一秒开始写时也不会互相覆盖/截断。容量按 PLAN §6.1 的预算：
+`limit: 128 MiB`、`max-files: 32`，即 2 个 worker 约 8 GiB 上限，而不是旧
+模板的 256 MiB × 2000。
+
+EVE 类型包含 `alert/flow/http/dns/tls/anomaly/stats`。规则 metadata 必须嵌
+在 alert 类型里面：
+
+```yaml
+      types:
+        - alert:
+            metadata:
+              rule:
+                metadata: yes
+```
+
+eve-log 顶层的 `metadata` 是“是否输出顶层 metadata”的布尔开关，把
+`metadata: {rule: ...}` 放在顶层会被静默忽略；嵌套正确后 `attack_target`、
+`tag`、`cve`、`mitre_*`、`confidence` 才会出现在 `alert.metadata` 里，否则
+富化列会一直是空的。
+
+`scripts/suricata-dev.sh` 用 `sudo` 以 root 起 Suricata。`sentinel-capture`
+组权限模型只在 systemd 路径验证过（见 `deploy/systemd/README.md`）；dev 脚本
+没有验证非 root Suricata 的组权限。
+
+EVE socket 的属组由代码落地：`sentinel serve` 绑定后 `set_permissions 0660`
+并尝试 `chown` 到 `suricata.socket_group`（默认 `sentinel-capture`）。组不
+存在时只 warn，不改属主，dev 机上可以照常以当前用户跑通。

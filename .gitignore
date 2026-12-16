@@ -16,3 +16,9 @@ web/dist/
 .DS_Store
 .idea/
 .vscode/
+
+# Sentinel runtime state: rule version manifests, downloaded rule sources
+# and rules rejected during sync must never be committed.
+/deploy/rules/versions/
+/rules/sources/
+*.bad

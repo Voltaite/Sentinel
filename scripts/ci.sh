@@ -8,7 +8,7 @@
 #   scripts/ci.sh                # every stage, in PLAN order
 #   scripts/ci.sh fmt clippy     # selected stages
 #
-# Stages: rust fmt clippy test web openapi replay embed
+# Stages: rust fmt clippy test web openapi replay clickhouse geoip embed
 #
 # A stage whose inputs do not exist yet prints SKIP and succeeds; the guards are
 # marked TODO(slice *) so later slices can drop them.
@@ -169,11 +169,53 @@ stage_embed() {
     fi
 }
 
+# --- ClickHouse integration tests (opt-in) --------------------------------
+
+# The migration/writer tests need a live ClickHouse. They stay #[ignore]d for
+# the default CI job; set SENTINEL_TEST_CLICKHOUSE=1 to run them here.
+stage_clickhouse() {
+    if [[ "${SENTINEL_TEST_CLICKHOUSE:-}" == "1" ]]; then
+        run 'ClickHouse integration tests' \
+            cargo test --workspace --test clickhouse_migrate -- --ignored
+    else
+        skip 'ClickHouse integration tests' 'set SENTINEL_TEST_CLICKHOUSE=1 and provide a server'
+    fi
+}
+
+# --- GeoIP integration test (opt-in) ---------------------------------------
+
+# `tests/geoip_mmdb.rs` ships no database; it is skipped unless
+# SENTINEL_GEOIP_TEST_CITY_MMDB is set. Point SENTINEL_GEOIP_TEST_DIR at a
+# directory holding MaxMind/DB-IP files and this stage finds the city and ASN
+# databases there and runs the test for real.
+stage_geoip() {
+    if [[ -n "${SENTINEL_GEOIP_TEST_DIR:-}" ]]; then
+        local city asn
+        city="$(find "${SENTINEL_GEOIP_TEST_DIR}" -maxdepth 1 -iname '*city*.mmdb' | head -n1)"
+        asn="$(find "${SENTINEL_GEOIP_TEST_DIR}" -maxdepth 1 -iname '*asn*.mmdb' | head -n1)"
+        if [[ -z "${city}" ]]; then
+            printf '\n[ci] FAIL GeoIP integration test (no *city*.mmdb in %s)\n' \
+                "${SENTINEL_GEOIP_TEST_DIR}" >&2
+            exit 1
+        fi
+        if [[ -n "${asn}" ]]; then
+            SENTINEL_GEOIP_TEST_CITY_MMDB="${city}" \
+                SENTINEL_GEOIP_TEST_ASN_MMDB="${asn}" \
+                run 'GeoIP integration test' cargo test -p sentinel --test geoip_mmdb
+        else
+            SENTINEL_GEOIP_TEST_CITY_MMDB="${city}" \
+                run 'GeoIP integration test' cargo test -p sentinel --test geoip_mmdb
+        fi
+    else
+        skip 'GeoIP integration test' 'set SENTINEL_GEOIP_TEST_DIR to a directory of .mmdb files'
+    fi
+}
+
 # --- dispatch -------------------------------------------------------------
 
 stages=("$@")
 if ((${#stages[@]} == 0)); then
-    stages=(rust web openapi replay embed)
+    stages=(rust web openapi replay clickhouse geoip embed)
 fi
 
 for stage in "${stages[@]}"; do
@@ -189,6 +231,8 @@ for stage in "${stages[@]}"; do
         web) stage_web ;;
         openapi) stage_openapi ;;
         replay) stage_replay ;;
+        clickhouse) stage_clickhouse ;;
+        geoip) stage_geoip ;;
         embed) stage_embed ;;
         *)
             printf '[ci] unknown stage: %s\n' "${stage}" >&2

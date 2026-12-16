@@ -1,0 +1,89 @@
+%YAML 1.1
+---
+# Sentinel live capture, AF_XDP engine.
+#
+# Rendered by `scripts/suricata-dev.sh`. AF_XDP needs kernel and driver
+# support; `force-xdp-mode: skb` keeps it usable on drivers without native XDP.
+# When the interface cannot do AF_XDP at all, `suricata-dev.sh` falls back to
+# the AF_PACKET template.
+#
+# Everything besides the capture block matches the AF_PACKET template so the
+# EVE socket and the pcap-log ring behave identically.
+
+vars:
+  address-groups:
+    HOME_NET: "{{home_net}}"
+    EXTERNAL_NET: "!$HOME_NET"
+    # ET Open rules reference these; Suricata aborts startup when a variable
+    # in a rule header is undefined. Point them at HOME_NET like the packaged
+    # suricata.yaml does.
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+
+default-log-dir: {{log_dir}}
+
+default-rule-path: {{rule_dir}}
+rule-files:
+  - sentinel.rules
+
+# Rule reloads and ruleset-stats go through this socket.
+unix-command:
+  enabled: yes
+  filename: {{command_socket}}
+
+stats:
+  enabled: yes
+  interval: {{stats_interval}}
+
+af-xdp:
+  - interface: {{interface}}
+    threads: {{threads}}
+    disable-promisc: {{disable_promisc}}
+    force-xdp-mode: skb
+    force-bind-mode: copy
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: unix_stream
+      filename: {{eve_socket}}
+      community-id: yes
+      types:
+        - alert:
+            # Rule metadata (attack_target/tag/cve/mitre_*/confidence) is only
+            # emitted when this is nested under the alert type.
+            metadata:
+              rule:
+                metadata: yes
+        - flow
+        - http
+        - dns
+        - tls
+        - anomaly
+        - stats
+
+  - pcap-log:
+      enabled: yes
+      filename: sentinel-alert-%n-%t.pcap
+      dir: {{ring_dir}}
+      limit: 128 MiB
+      max-files: 32
+      mode: multi
+      conditional: alerts
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+    - file:
+        enabled: yes
+        filename: suricata.log

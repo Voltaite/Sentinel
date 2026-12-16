@@ -13,6 +13,7 @@
 //! only holds a marker; static requests then answer 503 with instructions
 //! instead of failing at compile time.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,11 +27,38 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Duration, sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::api;
-use crate::config::{ClickHouseConfig, Config};
+use crate::auth::{self, AuthState};
+use crate::config::Config;
+use crate::consumer;
+use crate::rules;
 use crate::store::ClickHouseStore;
+use crate::store::SqliteStore;
+use crate::store::clickhouse_writer::{ClickHouseSink, Writer};
+use crate::telemetry::Telemetry;
+
+/// How long the writer gets to spool its tail after SIGTERM/SIGINT.
+const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the syslog sender may take to drain its queue at shutdown.
+///
+/// Must cover one message's worst-case retry budget
+/// (`retry_attempts * timeout_ms + backoff` = 2 * 2000 + 500 = 4.5s with the
+/// defaults), with margin for queue bookkeeping; the runner stops at the
+/// deadline regardless of how many messages remain.
+const SYSLOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+/// Upper bound for one rule-failure alert sink delivery (`ClickHouse` or
+/// syslog); sinks run in parallel so a slow ClickHouse cannot hold up syslog.
+const RULE_ALERT_SINK_TIMEOUT: Duration = Duration::from_secs(5);
+/// First delay before retrying the ClickHouse schema migration.
+const SCHEMA_RETRY_INITIAL: Duration = Duration::from_secs(5);
+/// Upper bound for the schema migration retry.
+const SCHEMA_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long one migration attempt may take before it is abandoned and retried.
+const SCHEMA_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The WebUI staged by `build.rs` in `$OUT_DIR/web`.
 #[derive(RustEmbed)]
@@ -49,6 +77,10 @@ pub struct AppState {
     pub started: Instant,
     /// Where static files come from.
     pub web: WebSource,
+    /// Counters and the latest Suricata stats record.
+    pub telemetry: Arc<Telemetry>,
+    /// Users, sessions, API tokens and the audit log.
+    pub auth: AuthState,
 }
 
 /// Static file origin, decided once at startup.
@@ -60,25 +92,57 @@ pub enum WebSource {
     Embedded,
 }
 
+/// Fan-out [`rules::RuleAlertSink`]: a third rule-update failure goes to every
+/// sink, so ClickHouse and syslog both record it.
+struct FanoutAlertSink {
+    sinks: Vec<Arc<dyn rules::RuleAlertSink>>,
+}
+
+impl rules::RuleAlertSink for FanoutAlertSink {
+    fn deliver<'a>(&'a self, alert: &'a rules::RuleAlert) -> rules::AlertFuture<'a> {
+        Box::pin(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (index, sink) in self.sinks.iter().enumerate() {
+                let sink = Arc::clone(sink);
+                let alert = alert.clone();
+                set.spawn(async move {
+                    match timeout(RULE_ALERT_SINK_TIMEOUT, sink.deliver(&alert)).await {
+                        Ok(()) => {}
+                        Err(_) => warn!(
+                            target: "sentinel::server",
+                            "rule failure alert sink {index} timed out after {}s",
+                            RULE_ALERT_SINK_TIMEOUT.as_secs()
+                        ),
+                    }
+                });
+            }
+            while let Some(result) = set.join_next().await {
+                if let Err(err) = result {
+                    warn!(target: "sentinel::server", "rule alert sink task failed: {err}");
+                }
+            }
+        })
+    }
+}
+
 /// Build the router for `state`.
 pub fn router(state: AppState) -> Router {
+    let auth = state.auth.clone();
     Router::new()
-        .nest("/api/v1", api::router())
+        .nest("/api/v1", api::router(auth))
         .route("/", get(static_handler))
         .fallback(static_handler)
         .with_state(state)
 }
 
-/// Build the ClickHouse client and bring the schema up to date.
+/// Bring the ClickHouse schema up to date.
 ///
-/// `serve` calls this before binding, so a fresh install works without a
-/// separate migration step and a broken schema stops startup instead of
-/// surfacing on the first request. The failure is logged here and returned;
-/// the CLI maps it to exit code `1`.
-async fn open_store(cfg: &ClickHouseConfig) -> Result<Arc<ClickHouseStore>> {
-    let store = ClickHouseStore::connect(cfg)
-        .await
-        .context("failed to build the ClickHouse client")?;
+/// `serve` no longer calls this before binding: ClickHouse may be down when
+/// the sensor boots, and the writer spools until it recovers. A background
+/// task retries with backoff and marks the sink ready once the migration
+/// succeeded. The failure is still returned to the caller so a test (and
+/// `doctor`/`replay`, which keep their strict contract) can assert it.
+async fn ensure_schema(store: &ClickHouseStore) -> Result<()> {
     match store.migrate().await {
         Ok(applied) if applied.is_empty() => {
             debug!(target: "sentinel::server", "ClickHouse schema is up to date");
@@ -98,7 +162,55 @@ async fn open_store(cfg: &ClickHouseConfig) -> Result<Arc<ClickHouseStore>> {
             return Err(err).context("failed to migrate the ClickHouse schema");
         }
     }
-    Ok(Arc::new(store))
+    Ok(())
+}
+
+/// Retry [`ensure_schema`] until it succeeds or the process shuts down.
+async fn schema_retry_loop(
+    store: Arc<ClickHouseStore>,
+    sink: Arc<ClickHouseSink>,
+    telemetry: Arc<Telemetry>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut delay = SCHEMA_RETRY_INITIAL;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let attempt = timeout(SCHEMA_OPERATION_TIMEOUT, ensure_schema(&store)).await;
+        match attempt {
+            Ok(Ok(())) => {
+                sink.set_ready(true);
+                telemetry.set_clickhouse_healthy(true);
+                info!(target: "sentinel::server", "ClickHouse schema is ready");
+                return;
+            }
+            Ok(Err(err)) => {
+                sink.set_ready(false);
+                telemetry.set_clickhouse_healthy(false);
+                warn!(
+                    target: "sentinel::server",
+                    "ClickHouse schema is not ready ({err:#}); retrying in {}s",
+                    delay.as_secs()
+                );
+            }
+            Err(_) => {
+                sink.set_ready(false);
+                telemetry.set_clickhouse_healthy(false);
+                warn!(
+                    target: "sentinel::server",
+                    "ClickHouse migration timed out after {}s; retrying in {}s",
+                    SCHEMA_OPERATION_TIMEOUT.as_secs(),
+                    delay.as_secs()
+                );
+            }
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            () = sleep(delay) => {}
+        }
+        delay = (delay * 2).min(SCHEMA_RETRY_MAX);
+    }
 }
 
 /// Bind `config.server.bind` and serve until the future is cancelled.
@@ -108,7 +220,12 @@ async fn open_store(cfg: &ClickHouseConfig) -> Result<Arc<ClickHouseStore>> {
 pub async fn serve(config: Config) -> Result<()> {
     crate::logging::init_tracing();
 
-    let store = open_store(&config.storage.clickhouse).await?;
+    let store = Arc::new(
+        ClickHouseStore::connect(&config.storage.clickhouse)
+            .await
+            .context("failed to build the ClickHouse client")?,
+    );
+    let sink = Arc::new(ClickHouseSink::new(Arc::clone(&store)));
     let web = resolve_web_source(&config);
     match &web {
         WebSource::Disk(path) => {
@@ -126,21 +243,265 @@ pub async fn serve(config: Config) -> Result<()> {
         }
     }
 
-    let state = AppState {
-        config: Arc::new(config),
-        store,
-        started: Instant::now(),
-        web,
-    };
-    let bind = state.config.server.bind.clone();
+    let bind = config.server.bind.clone();
     let listener = TcpListener::bind(&bind)
         .await
         .with_context(|| format!("failed to bind {bind}"))?;
 
-    info!(target: "sentinel::server", "listening on http://{bind}");
-    axum::serve(listener, router(state))
+    // Local authentication state lives in SQLite. Open and migrate it before
+    // serving so a broken database fails startup instead of every login.
+    let sqlite_path = &config.storage.sqlite.path;
+    let sqlite = SqliteStore::connect(sqlite_path)
         .await
-        .context("HTTP server stopped with an error")
+        .with_context(|| format!("failed to open SQLite database {}", sqlite_path.display()))?;
+    sqlite
+        .migrate()
+        .await
+        .context("failed to migrate the SQLite schema")?;
+    match auth::cleanup_expired(sqlite.pool(), chrono::Utc::now()).await {
+        Ok((sessions, tokens)) if sessions + tokens > 0 => {
+            info!(
+                target: "sentinel::server",
+                "removed {sessions} expired session(s) and {tokens} expired API token(s)"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => warn!(
+            target: "sentinel::server",
+            "failed to clean up expired credentials at startup: {err}"
+        ),
+    }
+    let auth = AuthState::new(sqlite, config.auth.clone());
+
+    let config = Arc::new(config);
+    let telemetry = Arc::new(Telemetry::new(config.ingest.queue_capacity));
+    let queue_capacity = usize::try_from(config.ingest.queue_capacity)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let (sender, receiver) = mpsc::channel(queue_capacity);
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    // Alert-triggered PCAP extraction: off entirely when `pcap.enabled` is
+    // false. The queue is handed to the writer below; extraction and retention
+    // tasks shut down with `stop_rx`.
+    let pcap = crate::pcap::PcapService::start(&config, Arc::clone(&store), stop_rx.clone());
+    let extract_queue = pcap.as_ref().map(crate::pcap::PcapService::queue);
+    if let Some(metrics) = pcap.as_ref().map(crate::pcap::PcapService::metrics) {
+        api::system::install_pcap_metrics(metrics);
+    }
+
+    // Active suppression rules are loaded once and refreshed every 15s; the
+    // syslog sender filters alerts against the cached rules synchronously.
+    let suppression_filter = match crate::syslog::SuppressionFilter::load(auth.pool().clone()).await
+    {
+        Ok(filter) => {
+            info!(target: "sentinel::server", "loaded alert suppression rules");
+            Some(filter)
+        }
+        Err(err) => {
+            warn!(
+                target: "sentinel::server",
+                "failed to load alert suppression rules; forwarding without suppression filter: {err}"
+            );
+            None
+        }
+    };
+    let suppression_task = suppression_filter.as_ref().map(|filter| {
+        crate::syslog::spawn_suppression_refresh(Arc::clone(filter), stop_rx.clone())
+    });
+    let alert_filter: Option<Arc<dyn crate::syslog::AlertFilter>> =
+        suppression_filter.map(|filter| filter as Arc<dyn crate::syslog::AlertFilter>);
+
+    // Syslog forwarding: off unless `syslog.enabled`. The service owns its
+    // own stop signal (decoupled from the writer's `stop_rx`): the writer
+    // stops and flushes first, then `syslog.shutdown` asks the sender to drain
+    // the queue within SYSLOG_SHUTDOWN_TIMEOUT.
+    let syslog = crate::syslog::SyslogService::start(&config, Arc::clone(&telemetry), alert_filter);
+    let syslog_sender = syslog.as_ref().map(|service| service.sender().clone());
+
+    let mut schema = tokio::spawn(schema_retry_loop(
+        Arc::clone(&store),
+        Arc::clone(&sink),
+        Arc::clone(&telemetry),
+        stop_rx.clone(),
+    ));
+    let consumer = tokio::spawn(consumer::run(
+        Arc::clone(&config),
+        sender,
+        Arc::clone(&telemetry),
+        stop_rx.clone(),
+    ));
+    let forwarder = syslog_sender
+        .clone()
+        .map(|sender| Arc::new(sender) as Arc<dyn crate::syslog::AlertForwarder>);
+    let mut writer = tokio::spawn(
+        Writer::new(&config, sink, Arc::clone(&telemetry))
+            .with_extract_queue(extract_queue)
+            .with_alert_forwarder(forwarder)
+            .run(receiver, stop_rx.clone()),
+    );
+    let mut rules_task = if config.rules.enabled {
+        info!(
+            target: "sentinel::server",
+            "rule updates are enabled; scheduling the daily run"
+        );
+        let mut sinks: Vec<Arc<dyn rules::RuleAlertSink>> = vec![Arc::new(
+            rules::ClickHouseAlertSink::new(Arc::clone(&store), config.sensor.id.clone()),
+        )];
+        if let Some(sender) = &syslog_sender {
+            sinks.push(Arc::new(crate::syslog::SyslogRuleAlertSink::new(
+                sender.clone(),
+            )));
+        }
+        let alert_sink: Arc<dyn rules::RuleAlertSink> = Arc::new(FanoutAlertSink { sinks });
+        Some(tokio::spawn(rules::schedule::supervise(
+            Arc::clone(&config),
+            Arc::clone(&store),
+            Arc::clone(&telemetry),
+            alert_sink,
+            stop_rx.clone(),
+        )))
+    } else {
+        None
+    };
+
+    let state = AppState {
+        config: Arc::clone(&config),
+        store,
+        started: Instant::now(),
+        web,
+        telemetry,
+        auth,
+    };
+
+    if config.auth.require_auth {
+        info!(
+            target: "sentinel::server",
+            "auth.require_auth is enabled: /api/v1 requires a session cookie or bearer token"
+        );
+    } else {
+        warn!(
+            target: "sentinel::server",
+            "auth.require_auth is false: /api/v1 is unauthenticated and every caller is treated as admin"
+        );
+    }
+
+    info!(target: "sentinel::server", "listening on http://{bind}");
+    let served = axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("HTTP server stopped with an error");
+
+    // Stop reading EVE first: the consumer drops its sender. The writer then
+    // spools its tail; ClickHouse is not contacted on the shutdown path, so a
+    // hung or down server cannot make shutdown lose rows.
+    let _ = stop_tx.send(true);
+    if let Err(err) = consumer.await {
+        warn!(target: "sentinel::server", "EVE consumer task ended abnormally: {err}");
+    }
+    match timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer).await {
+        Ok(Ok(())) => info!(target: "sentinel::server", "writer stopped"),
+        Ok(Err(err)) => {
+            warn!(target: "sentinel::server", "ClickHouse writer task ended abnormally: {err}")
+        }
+        Err(_) => {
+            warn!(
+                target: "sentinel::server",
+                "writer did not stop within {}s; aborting it (rows it still holds are lost)",
+                WRITER_SHUTDOWN_TIMEOUT.as_secs()
+            );
+            writer.abort();
+            let _ = writer.await;
+        }
+    }
+    match timeout(
+        SCHEMA_OPERATION_TIMEOUT + Duration::from_secs(2),
+        &mut schema,
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(target: "sentinel::server", "schema task ended abnormally: {err}"),
+        Err(_) => {
+            warn!(target: "sentinel::server", "schema task did not stop in time; aborting it");
+            schema.abort();
+            let _ = schema.await;
+        }
+    }
+    if let Some(pcap) = pcap {
+        pcap.shutdown(crate::pcap::SHUTDOWN_TIMEOUT).await;
+    }
+    if let Some(mut task) = suppression_task {
+        match timeout(Duration::from_secs(1), &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(
+                target: "sentinel::server",
+                "suppression refresh task ended abnormally: {err}"
+            ),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+    if let Some(task) = &mut rules_task {
+        match timeout(Duration::from_secs(5), &mut *task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(target: "sentinel::server", "rule scheduler task ended abnormally: {err}")
+            }
+            Err(_) => {
+                warn!(target: "sentinel::server", "rule scheduler did not stop in time; aborting it");
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+    // Drop the server's own sender clone after the writer and rule scheduler
+    // have stopped, so the syslog queue actually closes and the runner can
+    // exit as soon as it is empty (or at the shutdown deadline).
+    drop(syslog_sender);
+    if let Some(syslog) = syslog {
+        // The writer has stopped, so every alert it forwarded is already in
+        // the queue; the sender drains it before exiting (or aborts at the
+        // deadline and logs the leftover count).
+        syslog.shutdown(SYSLOG_SHUTDOWN_TIMEOUT).await;
+    }
+    info!(target: "sentinel::server", "ingest tasks stopped");
+
+    served
+}
+
+/// Resolve when the process receives SIGINT or SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                warn!(target: "sentinel::server", "cannot listen for SIGTERM: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => info!(target: "sentinel::server", "received SIGINT, shutting down"),
+        () = terminate => info!(target: "sentinel::server", "received SIGTERM, shutting down"),
+    }
 }
 
 /// Pick disk or embedded assets. A configured directory that does not exist
@@ -325,10 +686,45 @@ fn cache_control(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ClickHouseConfig;
 
     #[test]
     fn root_maps_to_index_html() {
         assert_eq!(candidates(""), vec!["index.html"]);
+    }
+
+    #[tokio::test]
+    async fn the_rule_alert_fanout_delivers_to_every_sink() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct Counter(AtomicU64);
+
+        impl rules::RuleAlertSink for Counter {
+            fn deliver<'a>(&'a self, _alert: &'a rules::RuleAlert) -> rules::AlertFuture<'a> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                })
+            }
+        }
+
+        let first = Arc::new(Counter::default());
+        let second = Arc::new(Counter::default());
+        let sink = FanoutAlertSink {
+            sinks: vec![first.clone(), second.clone()],
+        };
+        rules::RuleAlertSink::deliver(
+            &sink,
+            &rules::RuleAlert {
+                source: "et/open".to_owned(),
+                consecutive_failures: 3,
+                last_error: "upstream unavailable".to_owned(),
+                next_retry: None,
+            },
+        )
+        .await;
+        assert_eq!(first.0.load(Ordering::Relaxed), 1);
+        assert_eq!(second.0.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -431,8 +827,12 @@ mod tests {
             url: "http://127.0.0.1:1".to_owned(),
             ..ClickHouseConfig::default()
         };
-        let error = match open_store(&cfg).await {
-            Ok(_) => panic!("migration must fail"),
+        // `serve` retries the migration in the background instead of exiting;
+        // `ensure_schema` is the fallible step whose error is logged and
+        // returned, and it must not panic.
+        let store = ClickHouseStore::connect(&cfg).await.unwrap();
+        let error = match ensure_schema(&store).await {
+            Ok(()) => panic!("migration must fail"),
             Err(error) => error,
         };
         assert!(

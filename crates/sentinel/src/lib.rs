@@ -4,22 +4,40 @@
 //! modules below hold everything the early slices build on:
 //!
 //! - [`config`]: typed TOML configuration plus its JSON Schema.
-//! - [`store`]: SQLite and ClickHouse stores with their migration runners.
+//! - [`store`]: SQLite and ClickHouse stores with their migration runners,
+//!   plus the resident ClickHouse writer.
 //! - [`cli`]: the clap command surface (`doctor`, `pcap replay`, `serve`,
 //!   `openapi`).
 //! - [`doctor`]: preflight checks against the local host.
 //! - [`ingest`]: EVE event to ClickHouse row mapping.
+//! - [`enrich`]: asset, GeoIP and rule-metadata lookups for alert rows.
+//! - [`consumer`]: the resident EVE socket consumer.
+//! - [`spool`]: on-disk batches waiting for a ClickHouse retry.
+//! - [`telemetry`]: counters shared between the ingest tasks and the API.
 //! - [`replay`]: the EVE/PCAP replay pipeline.
+//! - [`rules`]: rule source downloads, validation, version switching and reload.
+//! - [`pcap`]: alert-triggered PCAP extraction and its retention job.
 //! - [`server`]: the HTTP API and the embedded WebUI.
 //! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
+//! - [`auth`]: local users, Argon2id passwords, sessions, API tokens, RBAC
+//!   and the audit trail.
+//! - [`syslog`]: RFC 5424 forwarding of new alerts to a remote collector.
 
 pub mod api;
+pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod consumer;
 pub mod doctor;
+pub mod enrich;
 pub mod ingest;
 pub mod logging;
+pub mod pcap;
 pub mod py;
 pub mod replay;
+pub mod rules;
 pub mod server;
+pub mod spool;
 pub mod store;
+pub mod syslog;
+pub mod telemetry;
