@@ -148,11 +148,12 @@ jobs:
           package_json_file: web/package.json
           cache: true
           cache_dependency_path: web/pnpm-lock.yaml
-      - name: Install Playwright Chromium and system dependencies
-        run: |
-          pnpm -C web install --frozen-lockfile
-          pnpm -C web exec playwright install --with-deps chromium
+      # `scripts/ci.sh e2e` installs dependencies, builds the WebUI and the
+      # debug binary, and installs Chromium itself; this flag adds the browser's
+      # system libraries (apt via sudo) without duplicating the pnpm install.
       - name: e2e browser
+        env:
+          SENTINEL_E2E_PLAYWRIGHT_WITH_DEPS: "1"
         run: bash scripts/ci.sh e2e
 
   # PLAN.md:743 build WebUI and embed it into the binary

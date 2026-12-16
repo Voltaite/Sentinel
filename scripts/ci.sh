@@ -192,7 +192,9 @@ stage_clickhouse() {
 # SENTINEL_TEST_CLICKHOUSE=1. Chromium itself is installed by the stage (cached
 # in ~/.cache/ms-playwright); on a fresh host run
 # `pnpm -C web exec playwright install --with-deps chromium` once to also get
-# the shared libraries.
+# the shared libraries. Set SENTINEL_E2E_PLAYWRIGHT_WITH_DEPS=1 to make the
+# stage install the system libraries itself (used by GitHub Actions, where
+# `sudo` is available).
 stage_e2e() {
     if [[ "${SENTINEL_TEST_CLICKHOUSE:-}" != "1" ]]; then
         skip 'E2E browser tests' 'set SENTINEL_TEST_CLICKHOUSE=1 and provide a server'
@@ -205,7 +207,11 @@ stage_e2e() {
     run 'pnpm install --frozen-lockfile' pnpm -C web install --frozen-lockfile
     run 'build WebUI for E2E' pnpm -C web build
     require_file 'web/build/index.html' 'E2E WebUI build'
-    run 'install Chromium for Playwright' pnpm -C web exec playwright install chromium
+    local playwright_install=(pnpm -C web exec playwright install)
+    if [[ "${SENTINEL_E2E_PLAYWRIGHT_WITH_DEPS:-}" == "1" ]]; then
+        playwright_install+=(--with-deps)
+    fi
+    run 'install Chromium for Playwright' "${playwright_install[@]}" chromium
     run 'cargo build sentinel (E2E)' cargo build -p sentinel
     local target_dir binary
     target_dir="$(cargo metadata --format-version 1 --no-deps \

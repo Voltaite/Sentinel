@@ -799,15 +799,25 @@
   `rust web openapi replay clickhouse e2e geoip embed`；`stage_e2e` 与 `clickhouse`
   一样 opt-in：未设置 `SENTINEL_TEST_CLICKHOUSE=1` 时打印 SKIP 并退出 0；设置后
   执行 `pnpm -C web install --frozen-lockfile`、`pnpm -C web build`、
-  `require_file web/build/index.html`、`pnpm -C web exec playwright install chromium`、
-  `cargo build -p sentinel`、从 `cargo metadata` 取 target_directory 的
-  `debug/sentinel` 并用 `SENTINEL_E2E_BIN` 传给 `pnpm -C web test:e2e`。
-  `.github/workflows/ci.yml` 新增 `e2e` job：提供
+  `require_file web/build/index.html`、`pnpm -C web exec playwright install chromium`
+  （`SENTINEL_E2E_PLAYWRIGHT_WITH_DEPS=1` 时改为追加 `--with-deps`；默认不带，
+  适配已装共享库的本地主机）、`cargo build -p sentinel`、从 `cargo metadata` 取
+  target_directory 的 `debug/sentinel` 并用 `SENTINEL_E2E_BIN` 传给
+  `pnpm -C web test:e2e`。`.github/workflows/ci.yml` 的 `e2e` job 提供
   `clickhouse/clickhouse-server:26.8` service container（端口 8123 + health
-  check）并预装 Chromium 与系统依赖后运行 `bash scripts/ci.sh e2e`；本切片在
+  check），设置 `SENTINEL_TEST_CLICKHOUSE=1` 与
+  `SENTINEL_E2E_PLAYWRIGHT_WITH_DEPS=1` 后直接调用 `bash scripts/ci.sh e2e`，
+  不再在 workflow 里重复 `pnpm install` 或 Playwright 安装步骤；本切片在
   `sentinel-dev` 验证了 `scripts/ci.sh e2e` 与全阶段，未在 GitHub Actions 上实际
   触发该新 job。`web/package.json` 增加 `@playwright/test` devDependency 与
   `test:e2e` 脚本，`web/pnpm-lock.yaml` 同步。
+- **前端依赖与 pnpm 供应链策略**：`web/package.json` 的 `packageManager` 固定
+  `pnpm@12.16.1`，pnpm 12 默认 `minimumReleaseAge=24h`，GitHub Actions 会拒绝
+  发布时间不足 24 小时的包；`svelte-check@4.8.1`（2026-12-15 发布）因此使
+  `pnpm -C web install --frozen-lockfile` 在供应链策略校验阶段失败。现已精确
+  固定为 `svelte-check@4.8.0`（2026-12-11 发布）并同步 `web/pnpm-lock.yaml`，
+  保留默认供应链策略；后续升级前端依赖需先确认目标版本发布时间超过 24 小时，
+  或显式评估调整 `minimumReleaseAge`。
 - **P3 遗留已知缺口与延期项（按真实实现核实）**：
   - **密钥不落 SQLite 但仍非 keyring**：活动值在 `paths.data_dir/secrets/active`
     （目录 0700/文件 0600，`SENTINEL_SECRET_DIR` 可重定位），草稿在
