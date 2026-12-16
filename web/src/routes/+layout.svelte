@@ -18,9 +18,11 @@
 		void restoreSession();
 	});
 
-	// Revalidate the session whenever the user navigates inside the SPA.
-	afterNavigate(({ from }) => {
-		if (from) void restoreSession();
+	// Revalidate the session when the route path changes (not on the initial
+	// mount, which onMount already handles, and not on query-only filter
+	// updates that use goto with replaceState on /alerts or /dashboard).
+	afterNavigate(({ from, to }) => {
+		if (from && to && from.url.pathname !== to.url.pathname) void restoreSession();
 	});
 
 	function navigate(target: string): void {

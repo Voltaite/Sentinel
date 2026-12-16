@@ -411,7 +411,7 @@
   竞态、错误体与 Retry-After 解析、session 的 401/500、登出失败、开放模式
   匿名身份，以及登录表单校验/重定向/错误文案。
 - **已知缺口**：Vitest 为 node 环境，暂无 DOM 或 Svelte 组件测试；浏览器
-  E2E 与 1920/1440/1080/720 响应式视觉验收留到 S8；S1 时 `dashboard` 等占位页
+  E2E 与 1920/1440/1080/720 响应式视觉验收已在 S8 完成；S1 时 `dashboard` 等占位页
   未接真实数据与操作，后续 `/dashboard` 在 S5、`/rules`/`/assets`/`/sensor` 在
   S7 接入，`/settings` 仍为占位；`/alerts` 的筛选、详情与 triage 在 S3 接入（见下方
   「P3 S3 告警 triage」）。
@@ -420,10 +420,13 @@
 
 - **筛选与 URL**：`/alerts` 只使用后端已有参数 `q`、`from`、`to`、
   `sensor_id`、`signature_id`、`severity`、`event_type`、`asset`，筛选模型
-  在 `web/src/lib/alerts/filters.ts`。URL 写入用 SvelteKit 的 `replaceState`
-  并订阅 `$page.url.search` 回填筛选与重载列表，覆盖前进/后退、AppShell
-  点击 `/alerts` 和外部改 URL；与当前筛选相等的 URL 变化（自身写入回显）跳过，
-  避免循环。初始或外部 URL 校验失败时显示“筛选条件无效”错误态；时间按
+  在 `web/src/lib/alerts/filters.ts`。URL 写入用 SvelteKit 客户端
+  `goto(url, { replaceState: true, noScroll: true, keepFocus: true })`
+  （S8 由 `$app/navigation` 的 `replaceState` 改为 `goto`：该 `replaceState`
+  不更新 `page.url` 且把旧 URL 写入 history.state，浏览器前进/后退会丢失
+  筛选 query）并订阅 `$page.url.search` 回填筛选与重载列表，覆盖前进/后退、
+  AppShell 点击 `/alerts` 和外部改 URL；与当前筛选相等的 URL 变化（自身写入
+  回显）跳过，避免循环。初始或外部 URL 校验失败时显示“筛选条件无效”错误态；时间按
   RFC 3339 严格要求时刻与时区，对齐后端 `parse_from_rfc3339`。`q` 保留透传
   并在 UI 标注后端忽略，不计入“已启用筛选”数量。`severity` 1-4 为切换钮，
   时间支持 1h/24h/7d/30d 预设与自定义 from/to；加载更多失败保留列表和
@@ -472,7 +475,8 @@
     列表未做“加载更多”。
   - svelte-check 有 2 个 `state_referenced_locally` 警告（详情组件按
     `selectedKey` 重挂载，初始捕获是有意行为）。
-  - Vitest 仍为 node 环境，没有浏览器 E2E；ClickHouse 真实数据面未冒烟
+  - Vitest 仍为 node 环境，没有浏览器 E2E（S8 已补 Playwright 浏览器级 E2E，见下方
+    「P3 S8」）；ClickHouse 真实数据面未冒烟
     （临时 Open 模式冒烟只验证了状态高精度 ID、抑制 409/204 与 SSE 200，
     ClickHouse HTTP 需要密码导致告警/关联/时间线/PCAP 查询返回 500）。
 
@@ -484,9 +488,9 @@
 - **筛选与 URL**：复用 `web/src/lib/alerts/filters.ts` 全部解析/序列化/校验/
   URL 同步函数，经 `web/src/lib/dashboard/params.ts` 薄封装保持两个页面参数
   语法不漂移；筛选栏支持时间预设（1h/24h/7d/30d）与自定义 from/to、severity、
-  event_type、asset、sensor_id、signature_id、q。筛选写入 URL（`replaceState`
-  与 `$page.url.search` 回填，刷新/分享/前进后退一致），每次筛选变化整页重新
-  请求 dashboard，所有模块共用同一响应。URL 同步先校验原始 search
+  event_type、asset、sensor_id、signature_id、q。筛选写入 URL（`goto` 客户端
+  replaceState 与 `$page.url.search` 回填，刷新/分享/前进后退一致；原因同 S3
+  的 S8 修正），每次筛选变化整页重新请求 dashboard，所有模块共用同一响应。URL 同步先校验原始 search
   （`decideDashboardUrlSync` / `decideAlertUrlSync`），归一化后相等但原始 token
   非法时仍进入错误态；非法分支推进请求票据废弃在途响应，错误态下“刷新”不发
   非法筛选请求（dashboard 与 `/alerts` 都有守卫并引导重置）。
@@ -711,4 +715,154 @@
   预期口径（live 测试已固定该断言）；`filters.ts` 的客户端 SSE 匹配只能用告警
   行的 `asset_group` 字段做近似判断，后端资产表动态匹配/兜底仍是列表与统计的
   权威来源；`/api/v1/alerts?q=` 仍未实现全文检索；Vitest 仍为 node 环境，
-  无 DOM/浏览器 E2E 与响应式视觉验收。
+  DOM/浏览器 E2E 与响应式视觉验收已在 S8 补齐（见下方
+  「P3 S8 端到端测试、全量门禁与文档收口」）。
+
+
+## P3 S8 端到端测试、全量门禁与文档收口（已完成切片）
+
+- **G3 对应实现**：登录/session/CSRF/401 见 S1（后端认证/RBAC 见 P2）；告警
+  triage（筛选进 URL、SSE、详情抽屉、确认/关闭/备注/抑制、PCAP 下载、快捷键、
+  角色只读）见 S3，`flow_id`/`alert_id` 字符串化与共享筛选参数见 S9；驾驶舱
+  统计模块与点击筛选联动见 S5/S9；规则/资产/传感器页见 S7；设置页（查看/编辑/
+  脱敏/apply/rollback/版本/导入导出/审计/令牌）见 S4 后端与 S6 前端。响应式与
+  浏览器 E2E 由本切片补齐。
+- **E2E 位置与运行方式**：
+  - 配置 `web/playwright.config.ts`；用例 `web/e2e/specs/`；初始化/清理由
+    `web/e2e/global-setup.ts` / `global-teardown.ts`、ClickHouse 辅助
+    `web/e2e/ch.ts`、种子 `web/e2e/seed-data.ts` 和页面辅助 `web/e2e/flows.ts`
+    完成；`web/e2e/run.mjs` 是 `pnpm -C web test:e2e` 的入口包装。
+  - 每次运行 `run.mjs` 生成唯一 `/tmp/sentinel-e2e-run-*`（0700）目录与
+    `sentinel_p3_e2e_<8 位十六进制>` ClickHouse 库；`run.mjs`、globalSetup、
+    globalTeardown 与 `ch.ts` 统一强制校验库名匹配 `^sentinel_p3_e2e_[0-9a-f]{8}$`
+    （含直接运行 Playwright 且通过 `SENTINEL_E2E_DB` 覆盖的路径），不匹配即拒绝
+    执行，SQL 中库名一律用反引号引用标识符。只有经校验的测试库入口下才会建库/
+    删库，不触碰主库 `sentinel`，不使用 mock 数据。globalSetup 建库、按 Rust
+    迁移文件建表并记录 `schema_migrations`，写入 4 条种子告警（含 19 位 flow_id、
+    高危/不同类型/不同来源目标与资产组）、1 条流记录、真实 PCAP 文件与 pcap 行，
+    用 CLI 创建 admin/viewer/analyst 与资产，写两份临时配置（0600；`require_auth=true`
+    与 `require_auth=false`，`web_root` 指向 `web/build`，临时 data/log/run/pcap/
+    rules/spool/geoip 路径，共享临时 flows_dir，随机端口）并启动两个真实
+    `sentinel serve`（每 spawn 一个立即记录 pid 到 0600 state 文件），等待
+    `/api/v1/health` 为 `ok`。子进程环境移除 `SENTINEL_SECRET_DIR` 与
+    `CREDENTIALS_DIRECTORY`，secret 只落在临时 data 目录。`run.mjs` 异步 spawn
+    Playwright，并将子进程 `TMPDIR`/`TEMP`/`TMP` 指向 `runDir/tmp`，清理只删
+    runDir（不扫描 `/tmp`）；`SENTINEL_E2E_RUN_DIR`/`SENTINEL_E2E_STATE_FILE`
+    仅校验为 `/tmp` 下 `sentinel-e2e-run-*` 预期临时路径（或本次生成）时才
+    chmod 0700/0600，不修改自定义共享目录权限。`run.mjs` 注册 SIGINT/SIGTERM
+    处理器终止子进程组与清理；globalTeardown 与 wrapper 对停进程
+    （SIGTERM/SIGKILL 超时报告）、`DROP DATABASE IF EXISTS`、删临时目录都带
+    重试，最终失败时非零退出。`+layout.svelte` 的 `afterNavigate` 仅
+    `from && from.url.pathname !== to.url.pathname` 时重新校验会话，首次由
+    `onMount` 单独负责。
+  - 前置：`pnpm -C web build` 产出 `web/build/index.html`、`cargo build -p sentinel`
+    的 debug 二进制（`SENTINEL_E2E_BIN` 可覆盖）、ClickHouse 可达并设置
+    `SENTINEL_TEST_CLICKHOUSE=1` / `SENTINEL_TEST_CLICKHOUSE_URL` / 用户 / 密码；
+    首次主机需 `pnpm -C web exec playwright install --with-deps chromium`（仅
+    `playwright install chromium` 不带系统依赖时需自行确认共享库）。在
+    `sentinel-dev` 上已执行 `playwright install chromium`（1.66.0，缓存到
+    `~/.cache/ms-playwright`）与 `sudo npx playwright install-deps chromium`
+    （Debian 13）。
+  - 运行：`SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=... pnpm -C web test:e2e`，
+    或 `SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=... bash scripts/ci.sh e2e`。
+  - 用例（11 个，workers=1 顺序执行）：`auth-flow.spec.ts` 覆盖未登录跳转
+    `/login` → admin 登录 → 真实告警列表 → SSE 插入新告警出现“N 条新告警”且
+    不自动跳/点击刷新出现 → severity/event_type 写 URL、刷新与浏览器前进后退
+    一致 → 抽屉关联告警/时间线 → 确认/备注/关闭并通过 API 与刷新验证持久化 →
+    PCAP 下载（文件名含 19 位 flow_id，字节与种子文件一致）→ 驾驶舱模块与
+    `event_type`/Top 来源/Top 目标点击写 URL、带筛选跳 `/alerts` 后浏览器
+    后退/前进恢复驾驶舱与告警筛选、最近事件深链 `/alerts?...&alert_id=...`
+    打开详情抽屉、过滤时不再重复 GET `/auth/me` → 设置修改 `syslog.host` PATCH
+    草稿、apply v1/v2、查看版本详情与 diff、回滚生成 v3（来源 v1）、磁盘生成
+    文件与 `GET /settings` 核验、审计日志筛选与 API 核验 → 无 CSRF 头的 cookie
+    写请求被 403 `csrf_failed` 拒绝、点击退出登录 204 并跳回 `/login`；
+    `open-mode.spec.ts` 覆盖 `require_auth=false` 匿名壳/匿名标识、triage、
+    驾驶舱、设置 PATCH+apply 及令牌面板匿名限制；`roles.spec.ts` 覆盖 viewer
+    只读（抽屉写按钮/备注/抑制禁用、设置页拒绝且 API 403）与 analyst 可 triage
+    但不能访问设置（API 403）；`responsive.spec.ts` 在 1920×1080、1440×900、
+    1366×768、1080×1080、720×900 对 `/alerts`/`/dashboard`/`/settings`/`/rules`/
+    `/assets`/`/sensor` 断言 `documentElement.scrollWidth <= innerWidth + 1`，
+    并断言驾驶舱工作台 1920/1440 四块一排、1366/1080 2×2、720 单列。
+- **S8 发现并修复的产品缺陷**：`@sveltejs/kit` 2.70.4 的
+  `$app/navigation` `replaceState(url, state)` 不更新 `page.url`，并把旧
+  `page.url.href` 写入 `history.state`；`/alerts`、`/dashboard` 原先用它在
+  筛选变化时改 URL，导致 SPA 内筛选后点击导航再浏览器后退时 `page.url` 恢复为
+  无 query 的路径、筛选条件和列表丢失。已将两页 `writeFiltersToUrl` 改为
+  `goto(target, { replaceState: true, noScroll: true, keepFocus: true })`，
+  保持客户端替换历史条目且让 `page.url`/history.state 与筛选 URL 同步；url-sync
+  effect 对相等的筛选保持 noop。E2E 的 `/alerts` 与 `/dashboard` 前进/后退及
+  深链断言覆盖并验证了该修复。另将 `+layout.svelte` 的 `afterNavigate`
+  `restoreSession()` 收敛为仅首次或 pathname 变化时触发，避免筛选 `goto`
+  replaceState 重复 GET `/api/v1/auth/me` 与状态竞态；E2E 断言过滤前后
+  `/auth/me` 请求数不增加。
+- **门禁**：`scripts/ci.sh` 默认 stages 增加为
+  `rust web openapi replay clickhouse e2e geoip embed`；`stage_e2e` 与 `clickhouse`
+  一样 opt-in：未设置 `SENTINEL_TEST_CLICKHOUSE=1` 时打印 SKIP 并退出 0；设置后
+  执行 `pnpm -C web install --frozen-lockfile`、`pnpm -C web build`、
+  `require_file web/build/index.html`、`pnpm -C web exec playwright install chromium`、
+  `cargo build -p sentinel`、从 `cargo metadata` 取 target_directory 的
+  `debug/sentinel` 并用 `SENTINEL_E2E_BIN` 传给 `pnpm -C web test:e2e`。
+  `.github/workflows/ci.yml` 新增 `e2e` job：提供
+  `clickhouse/clickhouse-server:26.8` service container（端口 8123 + health
+  check）并预装 Chromium 与系统依赖后运行 `bash scripts/ci.sh e2e`；本切片在
+  `sentinel-dev` 验证了 `scripts/ci.sh e2e` 与全阶段，未在 GitHub Actions 上实际
+  触发该新 job。`web/package.json` 增加 `@playwright/test` devDependency 与
+  `test:e2e` 脚本，`web/pnpm-lock.yaml` 同步。
+- **P3 遗留已知缺口与延期项（按真实实现核实）**：
+  - **密钥不落 SQLite 但仍非 keyring**：活动值在 `paths.data_dir/secrets/active`
+    （目录 0700/文件 0600，`SENTINEL_SECRET_DIR` 可重定位），草稿在
+    `secrets/pending`，只读回退读 `$CREDENTIALS_DIRECTORY`；不实现系统
+    keyring/Secret Service（headless 守护进程无桌面 session bus，systemd
+    credentials 只读挂载无法作为可写主存储）。见 `crates/sentinel/src/settings.rs`。
+  - **流量/事件页面未做 UI**：后端已有 `GET /api/v1/flows`、`GET /api/v1/events/{event_type}`
+    （字符串 `flow_id` 已对齐），WebUI 没有 `/flows`、`/events` 页面入口；当前
+    只在告警详情时间线/扩展字段中消费部分流与事件信息。
+  - **规则页契约缺口**：无版本历史列表/可回滚版本查询接口；逐条规则 diff 明细/
+    规则级历史只有 `last_update` 的 `rules/added/removed/changed` 计数与
+    `task.message` 摘要；无本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立
+    源类型字段；任务状态只在进程内，重启丢失。
+  - **传感器页契约缺口**：后端未提供瞬时 pps、带宽、EVE 延迟、磁盘剩余空间字段；
+    页面“平均包速率”等由累计计数 ÷ uptime 推算并注明；`/api/v1/sensor` 的
+    u64 计数器按 JSON number 传输，超过 2^53 浏览器会丢精度；空/无效时间统一
+    显示“—”。
+  - **资产与告警筛选**：`GET /api/v1/assets` 无分页参数，页一次返回全部资产；
+    `GET /api/v1/alerts` 的 `q` 接受但忽略（页面已注明）；没有按 triage 状态
+    筛选的参数（S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`）；列表不显示
+    未打开告警的持久 triage 状态；关联分组只有同流/同五元组/同源/同目标四组
+    （无同手法分组），每组上限 200；详情接口不返回原始 EVE，抽屉的“原始数据”
+    展示 API 告警 JSON；抑制与 PCAP 列表只取前 50 条。
+  - **审计与用户/令牌**：审计行无独立 `details` 字段（只有 id/actor/action/
+    object/result/source_ip/created_at）；本地用户管理仅 CLI
+    `sentinel user add/reset/passwd/disable`，无 HTTP 用户接口；`/auth/tokens`
+    后端 RBAC：GET 任意已认证只返回本人令牌，POST 仅具名 admin（开放模式匿名
+    403 `anonymous`），DELETE admin 可删任意、其他角色仅删本人（匿名 403），
+    read scope 令牌按 viewer 上限处理；前端 `/settings` 仅 admin 展示，匿名身份
+    可查看配置但不能创建令牌。
+  - **设置页/前端测试**：版本历史无翻页、单次最多 `limit=500`；导入 TOML 字节数
+    本地按 trim 后估算；PATCH 不包含规则源，GET 不返回 bootstrap 字段；本地
+    校验只是前置提示、后端仍是权威裁决；`svelte-check` 保留 `AlertDrawer.svelte`
+    的 2 个 `state_referenced_locally` 警告；Vitest 仍是 node 环境，没有组件级
+    DOM 单元测试（E2E 为浏览器级集成测试，不替代组件单测）；ECharts 全量 chunk
+    构建超 500 kB 提示。
+  - **响应式断点**：`app.css` 增加 `@theme --breakpoint-wide: 90rem`（1440px），
+    驾驶舱工作台（及 dashboard 骨架）使用
+    `grid-cols-1 md:grid-cols-2 wide:grid-cols-4`，满足 PLAN §12.5
+    1366×768 2×2；E2E 断言 1920/1440 四块一排、1366/1080 2×2、720 单列，
+    且六个主页面在 1920×1080、1440×900、1366×768、1080×1080、720×900 五视口
+    均无横向滚动。
+  - **E2E 与单测/后端测试覆盖映射**：Sankey/asset_group 节点点击与筛选映射由
+    `web/src/lib/dashboard/params.test.ts`（`withSankeyNodeFilter`/`withAssetGroupFilter`/
+    `filterFromSankeyNode` 等）及后端 `crates/sentinel/tests/dashboard.rs` 覆盖；
+    配置 apply 失败保留上一版本/记录 rejected 版本由
+    `crates/sentinel/tests/settings_management.rs` 的
+    `failed_apply_keeps_the_previous_version_and_records_rejection`、
+    `db_failure_restores_files_secrets_and_desired_state` 等测试覆盖；logout 与
+    CSRF 拒绝另在 E2E `auth-flow.spec.ts` 中覆盖。
+  - **其它**：`asset_group` 网段匹配按组内网段任一命中、不做跨组最长前缀，
+    存量兜底命中时列表与当前资产表展示标签可能不一致（预期口径），SSE 客户端
+    匹配只能用告警行 `asset_group` 近似。
+- **明确不做 P4/P5**：P3 不包含 P4 运营加固（备份/恢复演练、升级/回滚演练、
+  故障注入：杀 Suricata/停 ClickHouse/磁盘 85%/坏规则/SPAN 单方向、24 小时
+  稳定性、安全审查、打包二进制/systemd/安装脚本/Docker、安装/管理员/用户/运行
+  手册、SBOM/许可证清单）和 P5 UAT/移交；这些留待后续阶段，本切片只做 S8 的
+  E2E、门禁与文档收口。

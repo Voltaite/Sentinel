@@ -286,7 +286,7 @@ export function filtersEqual(left: AlertFilters, right: AlertFilters): boolean {
 /**
  * Whether a URL query should replace the current filter state. On the initial
  * pass it always applies; afterwards equal filters (for example our own
- * SvelteKit `replaceState` write) are skipped to avoid a reload loop.
+ * URL write) are skipped to avoid a reload loop.
  */
 export function shouldApplyUrlFilters(
 	next: AlertFilters,

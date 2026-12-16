@@ -15,7 +15,7 @@
 </script>
 
 <div class="space-y-2">
-	<div class="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
+	<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
 		<div class="rounded-lg border border-amber-200 bg-white p-3 shadow-sm">
 			<p class="text-[11px] font-medium text-slate-500">待处理告警</p>
 			<p class="mt-1 text-2xl font-semibold tabular-nums text-amber-700">

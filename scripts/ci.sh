@@ -8,7 +8,7 @@
 #   scripts/ci.sh                # every stage, in PLAN order
 #   scripts/ci.sh fmt clippy     # selected stages
 #
-# Stages: rust fmt clippy test web openapi replay clickhouse geoip embed
+# Stages: rust fmt clippy test web openapi replay clickhouse e2e geoip embed
 #
 # A stage whose inputs do not exist yet prints SKIP and succeeds; the guards are
 # marked TODO(slice *) so later slices can drop them.
@@ -184,6 +184,37 @@ stage_clickhouse() {
     fi
 }
 
+# --- Browser E2E (opt-in, real server + ClickHouse) -----------------------
+
+# The Playwright suite runs against a real `sentinel serve`, a real ClickHouse
+# database created per run (unique name, dropped on teardown) and temporary
+# directories. Like the ClickHouse tests it is skipped unless
+# SENTINEL_TEST_CLICKHOUSE=1. Chromium itself is installed by the stage (cached
+# in ~/.cache/ms-playwright); on a fresh host run
+# `pnpm -C web exec playwright install --with-deps chromium` once to also get
+# the shared libraries.
+stage_e2e() {
+    if [[ "${SENTINEL_TEST_CLICKHOUSE:-}" != "1" ]]; then
+        skip 'E2E browser tests' 'set SENTINEL_TEST_CLICKHOUSE=1 and provide a server'
+        return
+    fi
+    if [[ ! -f web/package.json ]]; then
+        skip 'E2E browser tests' 'web/package.json not present yet'
+        return
+    fi
+    run 'pnpm install --frozen-lockfile' pnpm -C web install --frozen-lockfile
+    run 'build WebUI for E2E' pnpm -C web build
+    require_file 'web/build/index.html' 'E2E WebUI build'
+    run 'install Chromium for Playwright' pnpm -C web exec playwright install chromium
+    run 'cargo build sentinel (E2E)' cargo build -p sentinel
+    local target_dir binary
+    target_dir="$(cargo metadata --format-version 1 --no-deps \
+        | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -n 1)"
+    binary="${target_dir}/debug/sentinel"
+    require_file "${binary}" 'E2E sentinel binary'
+    run 'E2E browser tests' env SENTINEL_E2E_BIN="${binary}" pnpm -C web test:e2e
+}
+
 # --- GeoIP integration test (opt-in) ---------------------------------------
 
 # `tests/geoip_mmdb.rs` ships no database; it is skipped unless
@@ -217,7 +248,7 @@ stage_geoip() {
 
 stages=("$@")
 if ((${#stages[@]} == 0)); then
-    stages=(rust web openapi replay clickhouse geoip embed)
+    stages=(rust web openapi replay clickhouse e2e geoip embed)
 fi
 
 for stage in "${stages[@]}"; do
@@ -234,6 +265,7 @@ for stage in "${stages[@]}"; do
         openapi) stage_openapi ;;
         replay) stage_replay ;;
         clickhouse) stage_clickhouse ;;
+        e2e) stage_e2e ;;
         geoip) stage_geoip ;;
         embed) stage_embed ;;
         *)

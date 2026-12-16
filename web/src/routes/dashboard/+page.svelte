@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { goto, replaceState } from '$app/navigation';
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 
@@ -71,9 +71,15 @@
 	function writeFiltersToUrl(next: AlertFilters): void {
 		const search = serializeDashboardFilters(next).toString();
 		const target = `${resolve('/dashboard')}${search ? `?${search}` : ''}${page.url.hash}`;
+		// `$app/navigation`'s replaceState does not update `page.url` and writes
+		// the previous URL into history.state, breaking back/forward. A
+		// client-side `goto` with replaceState keeps page.url and history in
+		// sync; the url-sync effect sees equal filters and stays a noop.
 		// The query string is dynamic; the route path itself is resolved above.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		replaceState(target, page.state);
+		void goto(target, { replaceState: true, noScroll: true, keepFocus: true }).catch(() => {
+			// A failed same-page navigation leaves the current filters intact.
+		});
 	}
 
 	function syncFromUrl(search: string): void {
@@ -281,7 +287,7 @@
 		</div>
 	{:else if loading}
 		<div class="space-y-3" aria-busy="true">
-			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
+			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
 				{#each [0, 1, 2, 3] as slot (slot)}
 					<div data-slot={slot} class="h-24 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
 				{/each}

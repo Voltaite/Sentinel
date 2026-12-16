@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { replaceState } from '$app/navigation';
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 
@@ -152,9 +152,16 @@
 	function writeFiltersToUrl(next: AlertFilters): void {
 		const search = serializeAlertFilters(next).toString();
 		const target = `${resolve('/alerts')}${search ? `?${search}` : ''}${page.url.hash}`;
+		// `replaceState` from `$app/navigation` does not update `page.url` and
+		// stores the previous URL in history.state, so browser back/forward
+		// would restore the unfiltered query. A client-side `goto` with
+		// replaceState keeps page.url and history entries in sync with the
+		// filters; the url-sync effect sees the same filters and stays a noop.
 		// The filter query is dynamic; the route path itself is resolved above.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		replaceState(target, page.state);
+		void goto(target, { replaceState: true, noScroll: true, keepFocus: true }).catch(() => {
+			// A failed same-page navigation leaves the current filters intact.
+		});
 	}
 
 	function resetDrawerSelection(): void {
@@ -240,7 +247,7 @@
 
 	// Follow SvelteKit's reactive URL: back/forward, AppShell links to /alerts
 	// and externally changed query strings all refill draft/filters and reload.
-	// untrack keeps our own replaceState/filter writes from retriggering this.
+	// untrack keeps our own URL writes from retriggering this.
 	$effect(() => {
 		const search = page.url.search;
 		if (search === lastSeenSearch) return;

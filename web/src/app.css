@@ -1,5 +1,10 @@
 @import 'tailwindcss';
 
+@theme {
+	/* 90rem = 1440px: four workbench cards at 1440/1920, 2x2 at 1366/1080. */
+	--breakpoint-wide: 90rem;
+}
+
 html {
 	color-scheme: light;
 	background-color: #f1f5f9;
