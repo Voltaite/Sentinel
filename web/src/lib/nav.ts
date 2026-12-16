@@ -13,5 +13,5 @@ export const navItems: NavItem[] = [
 	{ href: '/rules', label: '规则', description: '规则集与更新' },
 	{ href: '/assets', label: '资产', description: '资产与分组' },
 	{ href: '/sensor', label: '传感器', description: '管线与传感器状态' },
-	{ href: '/settings', label: '设置', description: '系统与认证设置', pending: true }
+	{ href: '/settings', label: '设置', description: '配置、审计与令牌' }
 ];

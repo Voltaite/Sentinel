@@ -69,6 +69,26 @@ export type Asset = components['schemas']['AssetView'];
 export type AssetList = components['schemas']['AssetListResponse'];
 export type AssetInput = components['schemas']['AssetRequest'];
 export type AssetNetworkInput = components['schemas']['AssetNetworkRequest'];
+export type SettingsSummary = components['schemas']['SettingsResponse'];
+/** Partial desired-state body accepted by `PATCH`/`PUT /api/v1/settings`. */
+export type SettingsPatch = Partial<components['schemas']['SettingsPatch']>;
+export type SettingsApplyResult = components['schemas']['SettingsApplyResponse'];
+export type SettingsVersionItem = components['schemas']['SettingsVersionItem'];
+export type SettingsVersionDetail = components['schemas']['SettingsVersionDetail'];
+export type SettingsVersionList = components['schemas']['SettingsVersionListResponse'];
+export type SettingsExport = components['schemas']['SettingsExportResponse'];
+export type SettingsImportRequest = components['schemas']['SettingsImportRequest'];
+export type SettingsRuleSource = components['schemas']['SettingsRuleSource'];
+export type SettingsFileState = components['schemas']['SettingsFileState'];
+export type SettingsFileHash = components['schemas']['SettingsFileHash'];
+export type SyslogTestResult = components['schemas']['SyslogTestResponse'];
+export type AuditItem = components['schemas']['AuditItem'];
+export type AuditList = components['schemas']['AuditListResponse'];
+export type TokenSummary = components['schemas']['TokenSummary'];
+export type TokenList = components['schemas']['TokenListResponse'];
+export type TokenCreated = components['schemas']['TokenCreatedResponse'];
+export type TokenCreateInput = components['schemas']['TokenCreateRequest'];
+export type TokenScope = components['schemas']['Scope'];
 export type ApiClient = Client<paths>;
 type ErrorEnvelope = components['schemas']['ErrorResponse'];
 
@@ -830,6 +850,188 @@ export async function removeAssetNetwork(
 		'/api/v1/assets/{id}/networks/{network_id}',
 		{ params: { path: { id, network_id: networkId } } }
 	);
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+// --- Settings endpoints -----------------------------------------------------
+
+/** `GET /api/v1/settings`: desired state, applied version, diff and drift. */
+export async function getSettings(client: Client<paths> = api): Promise<SettingsSummary> {
+	const { data, error, response } = await client.GET('/api/v1/settings');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/settings`: persist a validated desired-state draft. */
+export async function patchSettings(
+	body: SettingsPatch,
+	client: Client<paths> = api
+): Promise<SettingsSummary> {
+	const { data, error, response } = await client.PATCH('/api/v1/settings', {
+		body: body as components['schemas']['SettingsPatch']
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface SettingsApplyOptions {
+	/** Regenerate runtime files even when no draft change is pending (drift repair). */
+	regenerate?: boolean;
+}
+
+/** `POST /api/v1/settings/apply`: validate, generate files, record and activate. */
+export async function applySettings(
+	options: SettingsApplyOptions = {},
+	client: Client<paths> = api
+): Promise<SettingsApplyResult> {
+	const query = options.regenerate ? { regenerate: true } : {};
+	const { data, error, response } = await client.POST('/api/v1/settings/apply', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface ListSettingsVersionsOptions {
+	limit?: number;
+}
+
+/** `GET /api/v1/settings/versions`: configuration versions, newest first. */
+export async function listSettingsVersions(
+	options: ListSettingsVersionsOptions = {},
+	client: Client<paths> = api
+): Promise<SettingsVersionList> {
+	const query = options.limit !== undefined ? { limit: options.limit } : {};
+	const { data, error, response } = await client.GET('/api/v1/settings/versions', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/settings/versions/{version}`: one version with diff and snapshot. */
+export async function getSettingsVersion(
+	version: number,
+	client: Client<paths> = api
+): Promise<SettingsVersionDetail> {
+	const { data, error, response } = await client.GET('/api/v1/settings/versions/{version}', {
+		params: { path: { version } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/settings/rollback`: restore a version as a new version. */
+export async function rollbackSettings(
+	version: number,
+	client: Client<paths> = api
+): Promise<SettingsApplyResult> {
+	const { data, error, response } = await client.POST('/api/v1/settings/rollback', {
+		body: { version }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/settings/export`: sanitized TOML plus configured secret key names. */
+export async function exportSettings(client: Client<paths> = api): Promise<SettingsExport> {
+	const { data, error, response } = await client.GET('/api/v1/settings/export');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/settings/import`: validate, store and apply an imported TOML. */
+export async function importSettings(
+	body: SettingsImportRequest,
+	client: Client<paths> = api
+): Promise<SettingsApplyResult> {
+	const { data, error, response } = await client.POST('/api/v1/settings/import', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/settings/syslog/test`: send one test message to the collector. */
+export async function testSyslog(client: Client<paths> = api): Promise<SyslogTestResult> {
+	const { data, error, response } = await client.POST('/api/v1/settings/syslog/test');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+// --- Audit and token endpoints ---------------------------------------------
+
+export interface ListAuditOptions {
+	/** Page size, 1-500. The server defaults to 50. */
+	limit?: number;
+	cursor?: string;
+	action?: string;
+	actor_id?: string;
+}
+
+/** `GET /api/v1/audit`: audit rows, newest first (admin). */
+export async function listAudit(
+	options: ListAuditOptions = {},
+	client: Client<paths> = api
+): Promise<AuditList> {
+	const { limit, ...filters } = options;
+	const query: Record<string, unknown> = {};
+	if (limit !== undefined) query.limit = limit;
+	Object.assign(query, compactQuery(filters));
+	const { data, error, response } = await client.GET('/api/v1/audit', {
+		params: {
+			query: query as NonNullable<paths['/api/v1/audit']['get']['parameters']['query']>
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/auth/tokens`: tokens owned by the caller, newest first. */
+export async function listTokens(client: Client<paths> = api): Promise<TokenList> {
+	const { data, error, response } = await client.GET('/api/v1/auth/tokens');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/auth/tokens`: create a token; the plaintext is returned once. */
+export async function createToken(
+	body: TokenCreateInput,
+	client: Client<paths> = api
+): Promise<TokenCreated> {
+	const { data, error, response } = await client.POST('/api/v1/auth/tokens', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/auth/tokens/{id}`: 204 only counts as revoked. */
+export async function deleteToken(id: string, client: Client<paths> = api): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/auth/tokens/{id}', {
+		params: { path: { id } }
+	});
 	if (response.status === 204) return;
 	throw toError(response.status, error, response);
 }
