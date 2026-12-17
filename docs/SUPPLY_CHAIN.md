@@ -1,8 +1,8 @@
 # 供应链安全、SBOM 与依赖漏洞处置
 
-本文记录 Sentinel P4（PLAN.md §9、§12.6）的依赖扫描方法、当前结果、SBOM
-生成与许可证清单。第三方许可见 `docs/THIRD_PARTY.md`，规则源分发说明见
-`deploy/rules/LICENSES.md`。
+本文记录 Sentinel P4（PLAN.md §9、§12.6）及 P5 发布前复查（PLAN.md §12.9/G5）
+的依赖扫描方法、当前结果、SBOM 生成与许可证清单。第三方许可见
+`docs/THIRD_PARTY.md`，规则源分发说明见 `deploy/rules/LICENSES.md`。
 
 ## 1. 工具与一次性准备
 
@@ -73,7 +73,7 @@ supply-chain`），未加入默认 stage 列表，避免未安装扫描工具的
 GitHub Actions 目前未新增 job；需要时在 workflow 中加一步显式调用该
 stage 并提供工具即可。
 
-## 3. 2026-12-16 扫描结果
+## 3. 2026-12-16 扫描结果（P5 复查见 §7）
 
 ### Rust
 
@@ -163,7 +163,8 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
 - 可复现性：组件按 `(type, name, version, purl)` 排序，不含生成时间
   （设置了 `SOURCE_DATE_EPOCH` 才写入 `metadata.timestamp`），
   `serialNumber` 由组件/依赖内容的 SHA-256 派生为 UUIDv5；同一锁文件重复
-  生成字节一致。`--check` 在 2026-12-16 通过（exit 0）。
+  生成字节一致。`--check` 在 2026-12-16 通过，2026-12-17 P5 复查再次通过
+  （exit 0，见 §7）。
 - fail-closed 校验：`--check`/`--update` 默认要求每个组件（含根组件）都有
   非空许可，拒绝 `NOASSERTION`/`UNKNOWN`/空许可；`pnpm -C web licenses
   list --json` 失败、缺失或返回无效 JSON 时直接返回非零；只有调试用的
@@ -233,7 +234,7 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
     并处理 `svelte.config.js` 移除与 `openapi-typescript` TS peer 冲突）
     后消除；若未来启用 remote functions/`query.batch`/服务端 form action、
     取消 `prerender = true` 或暴露 dev server，必须立即重新评估。每个
-    release/P4 收口复查一次。
+    release 收口复查一次（P5 复查日期 2026-12-17，见 §7）。
 - SBOM 的 npm 许可依赖已安装的 `web/node_modules`（`pnpm licenses list`）：
   `supply-chain.sh` 会用 `pnpm -C web install --frozen-lockfile` 校验同步，
   锁不一致或查询失败 fail-closed；无 pnpm 时非 strict 只可 SKIP（不写文件、
@@ -244,3 +245,33 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
 - SBOM `dependencies` 只含根组件到直接依赖的边，未枚举传递边（见 §4）。
 - S7 要点已由 S9 汇总写入 `CONTEXT.md` P4 S7 章节；S9 补入 `--check` 与
   `--licenses-report` 互斥修正及 `scripts/test_sbom.py` 用例。
+
+## 7. P5 复查（2026-12-17）
+
+在测试服务器 `sentinel-dev`（`scripts/remote.sh`，同 P4 工具链：rustc/cargo
+1.99.1、cargo-audit 0.23.0、cargo-deny 0.22.3、pnpm 12.16.1、Node 24.24.0、
+Python 3.13.5）对 v1.0.0 代码/锁文件复跑，不改变豁免口径：
+
+- `python3 scripts/sbom.py --check`：通过（exit 0），
+  `docs/sbom/sentinel-sbom.cdx.json is up to date`，`checked 605 components`
+  （372 cargo + 233 npm linux-x64，0 `NOASSERTION`），与 P4 S7/S9 结果一致。
+- `bash scripts/supply-chain.sh`：`SUPPLY_EXIT=0`。
+  - `cargo audit`：`vulnerabilities=0 unmaintained=3`（仍为
+    `RUSTSEC-2026-0543 chrono 0.4.46`、`RUSTSEC-2026-0555 chrono-tz 0.10.4`、
+    `RUSTSEC-2025-0134 rustls-pemfile 2.2.0`，无新增漏洞/公告；`deny.toml` 精确
+    ignore 不变）。
+  - `cargo deny check advisories bans licenses sources`：四项 ok，15 条 duplicate
+    warning 同前（`multiple-versions = "warn"`）。
+  - `pnpm -C web audit --prod`：`No known vulnerabilities found`（生产 4 个依赖
+    0 漏洞）；全 lockfile：1 条 dev high `@sveltejs/kit >=2.42.0 <=3.1.0`
+    （`G4-DEV-SVELTEKIT-2.70.4` 正式豁免不变，复评日期 2026-12-17 仍无可用
+    无痛升级：`>=3.4.1` 需同步大版本升级与 `openapi-typescript` TS peer 冲突）。
+  - `scripts/sbom.py --check`、许可证清单生成（`licenses.tsv` 605 components）
+    均 OK；`web/node_modules` 与 `pnpm-lock.yaml` 同步校验通过。
+- `bash scripts/supply-chain.sh --strict`：按预期退出码 1，唯一失败为
+  `FAIL pnpm audit (full lockfile) has high/critical advisories`（即已豁免的
+  dev high `@sveltejs/kit`），无其他失败；`--strict` 保持可见、不作阻塞门禁，
+  与 §6 豁免口径一致。
+- **结论**：P5 无新增未豁免高危漏洞；SBOM 与许可证清单最新（605 components）；
+  3 条 unmaintained 与 dev 工具链豁免维持原处置。最终定版双构建与全量门禁结果
+  由发布前最终校验记录（检查项见 `docs/P5_ACCEPTANCE.md` §7）。

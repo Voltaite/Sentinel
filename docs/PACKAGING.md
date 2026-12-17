@@ -54,7 +54,10 @@ sentinel-<version>-linux-x86_64/
   `LICENSE docs/THIRD_PARTY.md docs/SUPPLY_CHAIN.md docs/INSTALL.md
   docs/PACKAGING.md docs/UPGRADE.md docs/ADMIN.md docs/USER.md docs/RUNBOOK.md
   docs/KNOWN_ISSUES.md docs/CHANGELOG.md` 与 SBOM。仓库内的 `docs/FAULT_DRILLS.md`、
-  `docs/STABILITY.md` 与验收报告是验收证据，不随发布包分发。
+  `docs/STABILITY.md`、UAT 执行包与自动证据（`docs/UAT.md`、`docs/UAT_EVIDENCE.md`、
+  `docs/uat-evidence/`）、验收报告（`docs/P4_ACCEPTANCE.md`、`docs/P5_ACCEPTANCE.md`）
+  与移交记录（`docs/HANDOVER.md`）是仓库验收/交接证据，和演练证据一样不随发布包
+  分发。
 - 包内文件权限：二进制与运维脚本 `0755`，配置 `0640`，文档/单元/清单/库 `0644`，
   目录严格 `0755`（`archive_check.py` 与 `verify-package.sh` 都强制检查）；不允许
   setuid/setgid/sticky 或组/其他写。

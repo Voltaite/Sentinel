@@ -49,11 +49,28 @@ Sentinel 首个正式版本 v1.0.0。单传感器旁挂式 IDS，覆盖 SPAN 采
 
 #### P5 验收交付
 
-- 版本定版为 `1.0.0`，同步 Cargo workspace、前端包、打包默认版本与安装文档。
-- 新增本发布说明与变更记录，并纳入发布包文档清单。
-- 重新生成 OpenAPI 契约、前端 schema 与 SBOM；补充根 `README.md` 快速入口。
-- 验证 v1.0.0 发布包可构建、可打包、可通过功能验证校验。
+- 版本定版为 `1.0.0`，同步 Cargo workspace、前端包、打包默认版本与安装文档；
+  重新生成 OpenAPI 契约、前端 schema 与 SBOM；补充根 `README.md` 快速入口。
+- 新增本发布说明与变更记录，并纳入发布包文档清单、安装与打包校验。
+- 新增 UAT 执行包（`docs/UAT.md`：分步执行、自动/人工边界、M1–M9 真实环境
+  步骤、判定表与签字页）、自动验收脚本 `scripts/uat-smoke.sh` 与辅助工具、
+  自动实跑证据 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-4/`（a–k
+  11 步 PASS、0 FAIL、0 SKIP，退出码 0；仓库文档/工具，脱敏后留档，不随发布包
+  分发）。
+- 发布包构建与校验：正式发布显式传入 `SOURCE_DATE_EPOCH`/
+  `SENTINEL_BUILD_COMMIT`；交付门禁执行 `scripts/package.sh --reproducible-check`
+  双构建比对、`verify-package.sh` 与负向 `test-packaging.sh` 检查。
+- 新增 P5 验收报告 `docs/P5_ACCEPTANCE.md`（PLAN §13/§14 映射、G5 核对与未验证
+  项）与移交记录 `docs/HANDOVER.md`，作为仓库文档保留、不随发布包分发。
+- 文档收口：`KNOWN_ISSUES.md` 更新为 P1–P5 / v1.0.0 状态，`RUNBOOK.md` §9
+  指向 UAT 稳定性/线速执行步骤，`PACKAGING.md` 说明 UAT/验收/移交文档不随包；
+  供应链与 SBOM 在 P5 复查（无新增未豁免高危，dev 工具链豁免口径不变）并记录
+  复查日期；全量门禁与最终定版双构建在发布前最终校验中执行（检查项与结果由
+  发布前验收记录留档）。
 
-> 验收边界：UAT 签字需用户执行；真实 SPAN、24 小时 soak、300 Mbps 线速与真实
-> root systemd 安装/升级属 UAT 验证项，未经 UAT 不得视为已通过。P5 验收报告、
-> UAT 记录与移交文档尚未交付。
+> 验收边界：UAT 签字需用户按 `docs/UAT.md` §10 执行，仓库与自动脚本不代签；
+> 真实 SPAN 双向 5 天、24 小时 soak、300 Mbps 线速、真实 root systemd 安装/
+> 升级/回滚、真实规则更新/回滚、GeoIP 真实库、浏览器人工步骤与 Docker 完整
+> 链路（M1–M9）属 UAT 真实环境验证项，未经 UAT 不得视为已通过。自动 smoke
+> 与既有 P2–P4 证据不等于最终验收通过；最终发布包 sha256 与门禁结果见 P5
+> 验收报告的最终门禁章节。

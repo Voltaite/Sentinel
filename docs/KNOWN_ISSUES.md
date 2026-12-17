@@ -1,9 +1,12 @@
-# 已知问题、延期项与未验证项（P4）
+# 已知问题、延期项与未验证项（P1–P5 / v1.0.0）
 
-本文汇总 Sentinel 到 P4（S1–S8）为止的已知缺口、已接受的偏离、正式豁免与未验证
+本文汇总 Sentinel v1.0.0（P1–P5）为止的已知缺口、已接受的偏离、正式豁免与未验证
 项，逐项给出现状、影响、规避和后续阶段。详细背景与取舍见仓库内 `CONTEXT.md`、
 `docs/FAULT_DRILLS.md`、`docs/STABILITY.md`、`docs/SUPPLY_CHAIN.md`、
-`docs/UPGRADE.md`（其中 `FAULT_DRILLS`/`STABILITY` 为验收证据，不进入发布包）。
+`docs/UPGRADE.md`（其中 `FAULT_DRILLS`/`STABILITY` 为验收证据，不进入发布包）；
+P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判定表）和
+`docs/UAT_EVIDENCE.md` 也不随发布包分发，运维在目标环境执行真实环境项时可参考
+仓库 UAT 文档与本仓库 `RUNBOOK.md` §9。未验证项在 UAT 签字前不得视为通过。
 状态标记：**豁免**（已评估接受）、**延期**（明确推到后续阶段）、**未验证**（缺环境
 或未执行）、**限制**（当前设计边界）。
 
@@ -25,9 +28,14 @@
   release/P4 收口复查。
 - **后续阶段**：升级到 `@sveltejs/kit >=3.4.1`（需同时升级 Vite 8、
   `@vitejs/plugin-svelte` 7、TypeScript 6/7、`adapter-static` 4，并处理
-  SvelteKit 3 移除 `svelte.config.js` 对 `svelte.config.js`/`openapi-typescript`
-  TS peer 的冲突）。若启用 remote functions/`query.batch`/服务端 form action、
-  取消 `prerender=true` 或暴露 dev server，必须立即重新评估。**P5 前复查**。
+  SvelteKit 3 移除 `svelte.config.js` 与 `openapi-typescript` TS peer 的冲突）。
+  若启用 remote functions/`query.batch`/服务端 form action、取消
+  `prerender=true` 或暴露 dev server，必须立即重新评估。
+- **P5 复查（2026-12-17）**：`supply-chain.sh` 复跑确认 `pnpm -C web audit --prod`
+  仍为 0 漏洞，全 lockfile 仍为 1 条 dev high（另 1 moderate/2 low +
+  `cookie` low，均在同一 dev 工具链豁免范围；无新增未豁免高危/严重公告）；
+  未在 P5 升级 SvelteKit，维持正式豁免 `G4-DEV-SVELTEKIT-2.70.4`，`--strict`
+  按预期仅因该豁免失败。详见 `docs/SUPPLY_CHAIN.md` §7。
 
 ### 1.2 Rust 3 个 unmaintained 依赖（已接受）
 
@@ -41,7 +49,8 @@
 - **规避**：锁定 `Cargo.lock` 与工具链 1.99.1；每次发布复查 advisory-db；不引入
   新的忽略项，无法升级项需写明理由。
 - **后续阶段**：随上游 `clickhouse`/`sqlx`/`rustls` 升级或替换 `chrono`（jiff/
-  time）时清理 `deny.toml` ignore；P5 发布前复查。
+  time）时清理 `deny.toml` ignore；2026-12-17 P5 复查仍为上述 3 条 unmaintained、
+  0 漏洞，无新增忽略项（见 `docs/SUPPLY_CHAIN.md` §7）。
 
 ### 1.3 SBOM 依赖图不完整（限制）
 
@@ -69,7 +78,10 @@
   默认 URLhaus 源会持续 410 并触发第三次失败告警（整轮仍可用其他源）。
 - **规避**：商用评估后禁用或替换 URLhaus 源/提供 Auth-Key；分发已下载规则集时
   附带 ET Open 上游许可与 abuse.ch 来源说明（`THIRD_PARTY.md` §4/§6）。
-- **后续阶段**：P5 交付/许可复核时按现行条款确认，必要时更新 PLAN 决策记录。
+- **后续阶段**：P5 已按现行条款在代码/UI/`THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/
+  规则页/页脚展示并记录复核；URLhaus 订阅/替换/禁用策略与许可确认仍待用户在验收
+  时拍板（`docs/P5_ACCEPTANCE.md` §8.3），必要时更新 PLAN 决策记录（P5 不改
+  `docs/PLAN.md`）。
 
 ### 1.5 许可证与发布签名（限制）
 
@@ -80,7 +92,9 @@
   secret，需介质访问控制；扫描未命中不代表不存在其他敏感信息。
 - **规避**：从可信渠道获取发布包并核对 sidecar/gpg 等外部签名（如组织要求）；
   备份放受控/加密存储；安装/升级在维护窗口执行。
-- **后续阶段**：如交付要求代码签名/备份加密，列入 P5 或后续安全加固。
+- **后续阶段**：P5 交付仍不提供代码签名/公证与备份加密（发布包以 sidecar/
+  `SHA256SUMS` 校验，备份靠受控存储/权限）；如交付要求代码签名/备份加密，留
+  后续安全加固或用户明确需求排期。
 
 ## 2. 安全与认证
 
@@ -117,7 +131,7 @@
 - **规避**：`paths.data_dir`/`secrets` 权限固定 `0700`/`0600`，不落入 SQLite/
   diff/日志/导出；备份目录受限；`sentinel.service` 以非 root 用户、
   `ProtectSystem=strict`、空 capability 运行。
-- **后续阶段**：P5/后续评估 systemd `LoadCredential=` 只读挂载或 keyring；理由见
+- **后续阶段**：P5 未改密钥存储方式，后续评估 systemd `LoadCredential=` 只读挂载或 keyring；理由见
   `CONTEXT.md` P3 S8 与仓库内 `deploy/systemd/README.md`（不随发布包分发；headless 无 session bus，只读
   credential 不能作为现有可写路径）。
 
@@ -171,7 +185,9 @@
 - **规避**：按 `INSTALL.md` §2/§3 在目标机先 `--destdir` 检查布局，再在维护窗口
   live 安装；安装后用 `systemd-analyze verify`、`systemctl status`、
   `journalctl`、`sentinel doctor`/`sensor status` 逐项核对。
-- **后续阶段**：P5 在真实 systemd 目标机做一次安装/卸载/升级/回滚演练并记录。
+- **后续阶段**：P5 已交付 UAT 执行包中 M4 安装/卸载/重装步骤与自动 staging/
+  打包校验（`docs/UAT.md` §7.1、§8.4）；真实 root live systemd 安装仍未在目标
+  主机实测，属 UAT M4 待执行项，完成前不得视为通过。
 
 ### 3.2 升级/回滚 systemd 模式未真机实测（未验证）
 
@@ -185,7 +201,9 @@
 - **规避**：首次 systemd 升级前按 `UPGRADE.md` §4.1 准备并保留 `--no-auto-rollback`
   逃生路径；升级后人工核对 `systemctl status`、`doctor`、告警/规则/PCAP/syslog；
   先在测试 systemd 主机演练。
-- **后续阶段**：P5 在目标 systemd 主机实测完整升级/回滚并在验收记录留档。
+- **后续阶段**：P5 已交付 M4 真实 systemd 升级/回滚步骤（`docs/UAT.md` §7.1 C、
+  §8.4）与既有 P4 pidfile 演练证据；真实 systemd 主机完整升级/回滚仍未实测，
+  属 UAT M4 待执行项，完成前不得视为通过。
 
 ### 3.3 live-root 路径 check-then-use 残余竞态（限制）
 
@@ -208,7 +226,8 @@
 - **规避**：生产/主交付使用 systemd 安装；容器使用自定义 `/etc/sentinel/
   sentinel.toml` 挂载覆盖并自行连接外部 CH/Suricata；初始管理员在容器内手工
   `sentinel user add`。
-- **后续阶段**：如需把 Docker 作为正式交付路径，P5/后续补完整服务链路验证。
+- **后续阶段**：P5 仍把 Docker 作为可选交付路径，未补完整服务链路验证；UAT
+  M8（`docs/UAT.md` §8.8）确认由用户明确选择后补验，或签字确认不采用 Docker。
 
 ### 3.5 安装/打包的其他限制（限制）
 
@@ -223,7 +242,7 @@
 - 可复现验证只证明同一主机/工具链/源码两次构建一致，未声称跨编译器/glibc/gzip/
   跨机器 bit-for-bit 可复现。
 - 演练脚本/测试脚本/仓库证据文档（`PLAN.md`、`FAULT_DRILLS.md`、`STABILITY.md`、
-  验收报告）不进入发布包；包内只带运行/管理文档与许可/SBOM。
+  UAT/验收/移交文档与证据）不进入发布包；包内只带运行/管理文档与许可/SBOM。
 
 ## 4. WebUI 与 API 功能缺口
 
@@ -233,8 +252,8 @@
   `flow_id` 已对齐），WebUI 没有 `/flows`、`/events` 页面入口；当前只在告警详情
   时间线/扩展字段消费部分流与事件信息。
 - **影响**：不能通过 WebUI 直接浏览全量流/事件，需要 API 或后续页面。
-- **规避**：使用 API（需认证）或告警详情/时间线/PCAP 查看；P5 如有需求再排期。
-- **后续阶段**：P5 或后续 WebUI 迭代（优先级按用户反馈）。
+- **规避**：使用 API（需认证）或告警详情/时间线/PCAP 查看；后续版本如有需求再排期。
+- **后续阶段**：后续 WebUI 迭代（优先级按用户反馈）。
 
 ### 4.2 规则页契约缺口（延期）
 
@@ -318,7 +337,7 @@
 - **规避**：页面本地校验作为预检，最终看后端 400 `field` 中文提示；版本历史超过
   500 条用版本号详情查询或直接查 API；无 DOM 单测处用 E2E 与后续补测。
 - **后续阶段**：补组件 DOM 测试（如引入 happy-dom/jsdom）、ECharts 按需打包、
-  `AlertDrawer` 警告清理、设置分页（后续 P5/迭代）。
+  `AlertDrawer` 警告清理、设置分页（后续迭代）。
 
 ### 4.7 浏览器支持（限制）
 
@@ -364,8 +383,9 @@
 - **规避**：按 `RUNBOOK.md` §3 在低写入窗口或停写做严格备份；保留空间与权限；
   中断后按临时文件命名规则清理；恢复前 `backup verify`；恢复后跑 `doctor`/
   `schema status`/健康检查。跨 ClickHouse 版本升级前先做逻辑验证或同版本恢复。
-- **后续阶段**：P5 按恢复演练流程在目标环境演练并记录；如需要可加事务编排/
-  清理工具（非 P4 范围）。
+- **后续阶段**：P5 已交付自动备份/恢复演练（临时 CH 容器，smoke-4 step j）与
+  UAT M9 目标环境真实路径演练步骤（`docs/UAT.md` §7.8/§8.9）；目标环境真实路径
+  演练仍未执行，完成前不得视为通过；如需要可加事务编排/清理工具（后续）。
 
 ### 5.3 升级/回滚的脚本与测试边界（限制/未验证）
 
@@ -380,8 +400,9 @@
 - **影响**：运维需理解迁移向前兼容与回滚限制；旧版本兼容性检查可能降级。
 - **规避**：严格遵循 `UPGRADE.md`；破坏性 schema 变更必须附带恢复方案；升级前
   保留备份与旧二进制；用 `--inspect-binary` 指定可检查工具；受控维护窗口执行。
-- **后续阶段**：P5 在真实 systemd 目标机完整演练；后续可加发布包签名验证/自动
-  备份清理策略。
+- **后续阶段**：P5 已交付 UAT M4 真实 systemd 完整演练步骤与既有 pidfile 演练
+  证据；真实 systemd 目标机完整演练仍未执行（待 UAT M4），不视为通过；后续可加
+  发布包签名验证/自动备份清理策略。
 
 ## 6. 可观测性与故障行为
 
@@ -416,22 +437,24 @@
 
 ## 7. 稳定性、容量与环境未验证项
 
-### 7.1 24 小时稳定性未验证（未完成，P5）
+### 7.1 24 小时稳定性未验证（未完成，UAT M2）
 
 - **现状**：S8 实际跑的是 600s 缩短版 soak（`SOAK_DURATION_SECONDS=600`、
   `SOAK_RATE=50`），PASS：发送 29990/600s（achieved 49.98 ev/s）、0 丢失 0 重复、
   spool 全程 0、`parse_errors=0`、health 61/61 200、SIGTERM 优雅停止、SQLite
   `integrity_check=ok`；RSS 43.04–46.32 MB，预热后斜率 5.10 MB/h、总增长 0.82 MB
   （未触发泄漏判据）。PLAN §12.6 的 24h（86400s）目标未在当前会话跑满。
+  P5 自动 smoke（`docs/UAT_EVIDENCE.md`）只验证功能链路，未跑 24h soak；该目标
+  仍属 UAT 真实环境 M2（`docs/UAT.md` §8.2）。
 - **影响**：10 分钟窗口不能证明长期无泄漏/无退化，未覆盖 CH merge/compaction、
   SQLite WAL checkpoint、spool 长期累积与 allocator 碎片；外推 24h 约 122 MB 只是
   线性外推，不是验证。
-- **规避**：P5 在目标硬件 + release 二进制运行默认 24h soak（见 `RUNBOOK.md` §9），
-  确认磁盘/日志轮转/CH 保留；监控内存斜率、VmHWM、queue/spool、逐表计数与
-  cleanup；保留报告。
-- **后续阶段**：P5 必做出口项。
+- **规避**：在目标硬件 + release 二进制运行默认 24h soak（见 `RUNBOOK.md` §9 与
+  `docs/UAT.md` §8.2），确认磁盘/日志轮转/CH 保留；监控内存斜率、VmHWM、
+  queue/spool、逐表计数与 cleanup；保留报告。
+- **后续阶段**：UAT M2 必做出口项；未跑满 86400s 前不得记为通过（P5 未关闭）。
 
-### 7.2 300 Mbps 线速与真实 SPAN/Suricata 解码未验证（未完成，P5）
+### 7.2 300 Mbps 线速与真实 SPAN/Suricata 解码未验证（未完成，UAT M1/M3）
 
 - **现状**：`perf-smoke.sh` 只测合成 EVE 事件速率：默认 100/500/1000/2500 ev/s ×
   15s 四档全 clean（最高 achieved 2466.67 ev/s），扩展 5s/档探针 5000/10000 ev/s
@@ -440,13 +463,17 @@
   也不是真实 Suricata 解码/规则匹配/SPAN。600s soak EVE payload 18.26 MB 约
   0.24 Mbps，与 300 Mbps 相差多个量级。真实 SPAN 单方向只用合成单向 EVE 验证过
   不崩溃/入库正常；`suricata-restart` 的 EVE 客户端与 bad-rules 的 reload socket
-  为 Python 模拟（`suricata -T` 是真实 `/usr/bin/suricata` 8.0.8）。
+  为 Python 模拟（`suricata -T` 是真实 `/usr/bin/suricata` 8.0.8）。P5 自动
+  smoke 仅合成 EVE/合成 ring/loopback，不等价真实 SPAN；真实环境验证仍属 UAT
+  M1/M3（`docs/UAT.md` §8.1/§8.3）。
 - **影响**：不能宣称 300 Mbps 线速或真实 SPAN/真实 Suricata 全链路达标；cycle
   性能数字不代表 release。
-- **规避**：P5 在带 SPAN/TAP + 真实 Suricata 8 的目标环境按 PLAN §8.1/`RUNBOOK.md`
-  §9 执行，记录 `kernel_drops`、Suricata stats/自身丢事件日志、Sentinel 指标、CH
-  写入延迟与磁盘/CPU/内存；P5 发布前用 release 二进制重跑 soak/perf-smoke。
-- **后续阶段**：P5 必做出口项。
+- **规避**：在带 SPAN/TAP + 真实 Suricata 8 的目标环境按 PLAN §8.1/`RUNBOOK.md`
+  §9/`docs/UAT.md` §8.1、§8.3 执行，记录 `kernel_drops`、Suricata stats/自身丢
+  事件日志、Sentinel 指标、CH 写入延迟与磁盘/CPU/内存；发布前用 release 二进制
+  重跑 soak/perf-smoke。
+- **后续阶段**：UAT M1/M3 必做出口项；真实 SPAN 5 天与 300 Mbps 1 小时未执行前
+  不得记为通过（P5 未关闭）。
 
 ### 7.3 演练环境与降级路径限制（未验证/限制）
 
@@ -464,15 +491,44 @@
 - **规避**：生产保持磁盘余量、监控告警；排障组合 `/api/v1/sensor`、`sensor
   status` 与 CH 行数；不依赖单次 health；脚本中断后按 `RUNBOOK.md` §7 清理；对
   内存数据边界使用 spool/停止窗口管理。
-- **后续阶段**：P5 在真实/目标存储与真实 Suricata/SPAN 环境补充验证。
+- **后续阶段**：P5 已交付 UAT M1/M3/M9 的真实环境验证步骤与自动 smoke 合成
+  路径证据；真实/目标存储与真实 Suricata/SPAN 环境补充验证仍属 UAT 待执行项，
+  未完成前不得视为通过。
 
-## 8. P3 延期项在 P4 的处置与 P5 待做项
+### 7.4 GeoIP 离线匹配未验证（未验证，UAT M6）
+
+- **现状**：仓库不含 `.mmdb` fixture/GeoIP 数据库（不打包、不自动下载）；
+  `scripts/ci.sh geoip` 需要 `SENTINEL_GEOIP_TEST_DIR`（或
+  `SENTINEL_GEOIP_TEST_CITY_MMDB`/`SENTINEL_GEOIP_TEST_ASN_MMDB`），P4 复跑因
+  环境无 fixture 记为 `SKIP`（`docs/P4_ACCEPTANCE.md` §8.1）；P5 自动 smoke 未
+  覆盖真实 `.mmdb` 离线匹配，真实库 `geoip reload`/`geoip show`/告警国家与 ASN
+  字段填充/`geoip_expired` 告警未在目标环境实测。
+- **影响**：不能仅凭现有自动测试宣称真实 GeoIP 库离线匹配、过期告警与署名展示
+  已在目标环境通过；fixture 测试与真实库行为需在持有许可数据库的验收机确认。
+- **规避**：按 `docs/UAT.md` §8.6（M6）准备 fixture 或获授权的 MaxMind GeoLite2 /
+  DB-IP Lite `.mmdb`（遵守 `THIRD_PARTY.md` 署名与许可，不自动下载/不打包），
+  执行 `scripts/ci.sh geoip` 或 `sentinel geoip reload`/`geoip show`，核对新告警
+  `src_country`/`dst_country`/`src_asn`/`dst_asn` 与过期告警；证据与现状见
+  `docs/P4_ACCEPTANCE.md` §8.1 与 `docs/UAT.md` §8.6。
+- **后续阶段**：UAT M6 待执行项；未验证前不得记为通过。
+
+## 8. P3 延期项在 P4 的处置与 P5 收口
+
+### 8.0 P5 收口说明（v1.0.0）
+
+P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `docs/UAT.md`、
+自动 smoke `scripts/uat-smoke.sh` 与证据 `docs/UAT_EVIDENCE.md`/`docs/uat-evidence/
+smoke-4/`（11 步 PASS、0 FAIL、0 SKIP）；P5 验收报告 `docs/P5_ACCEPTANCE.md` 与
+移交记录 `docs/HANDOVER.md`（仓库文档，不随包分发）；文档收口与 2026-12-17
+供应链/SBOM 复查（无新增未豁免高危，豁免口径不变）；发布包可复现构建/校验流程
+（最终定版双构建与门禁在发布前校验中记录）。**仍未关闭**：UAT 真实环境 M1–M9（见 §8.2 与
+`docs/UAT.md` §8）及最终定版门禁/双构建，签字前不得视为通过。
 
 ### 8.1 P3 延期/已知缺口在 P4 的处置
 
 | P3 延期/缺口 | P4 处置 | 理由/去向 |
 |---|---|---|
-| 密钥非 keyring（文件存储 `secrets/active`） | 保留并加固：目录 0700/文件 0600、pending→active、备份含 active、不在 SQLite/diff/日志；文档说明不做的理由 | P5/后续阶段（headless 无 session bus、credential 只读不可作主存储） |
+| 密钥非 keyring（文件存储 `secrets/active`） | 保留并加固：目录 0700/文件 0600、pending→active、备份含 active、不在 SQLite/diff/日志；文档说明不做的理由 | 后续阶段（headless 无 session bus、credential 只读不可作主存储；P5 未改） |
 | 流量/事件页面 UI 未做 | 未做 | 仍延期（§4.1）；API 已具备 |
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 未新增接口；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径）；规则回滚演练覆盖 | 仍延期（§4.2）；CLI/目录可用 |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
@@ -482,26 +538,34 @@
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
 | E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/驾驶舱/设置/角色/开放模式/响应式；P4 全量门禁重跑 | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
-| 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 待做项 | 留 P5/后续 |
+| 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 
-### 8.2 P5 待做项（不计入 P4 缺陷，但为 P5 出口）
+### 8.2 P5 收口与剩余项（原 P5 待做项，不计入 P4 缺陷）
 
-1. **真实 SPAN UAT 5 天**：带 SPAN/TAP + 真实 Suricata 8 的环境，核对功能、性能、
-   告警质量、PCAP、syslog（PLAN §12.7），补真实 SPAN 单方向/双向对照与真实
-   Suricata 重启/坏规则/reload 行为验证。
-2. **24 小时稳定性**：release 二进制 + 目标硬件完整 `soak.sh`（默认 86400s），
-   保留报告并评估磁盘/日志轮转、CH merge/TTL、SQLite WAL、内存长期趋势。
-3. **300 Mbps 线速验证**：按 PLAN §8.1 在真实环境验证吞吐与丢包/延迟，记录
-   `kernel_drops`、Suricata 自身丢事件、CH 写入延迟、PCAP ring 压力；release
-   重跑 soak/perf-smoke。
-4. **真实 systemd 安装/升级/回滚演练**：目标主机 live root 安装、卸载、升级、
-   自动回滚、`--restore-backup`、syslog 升级后投递人工核对（`UPGRADE.md` §9）。
-5. **发布前依赖复查**：`supply-chain.sh`（含 `--strict` 已知仅 dev high 豁免）、
-   `sbom.py --check`、重新评估 `@sveltejs/kit` 升级与 Rust unmaintained；显式
-   `SOURCE_DATE_EPOCH`/`SENTINEL_BUILD_COMMIT` 出正式包，若需要再补代码签名/
-   备份加密。
-6. **文档与培训/交接**：按 P5 UAT 修订文档（`ADMIN.md`/`USER.md`/`RUNBOOK.md`/
-   `KNOWN_ISSUES.md`），交付培训与移交记录。
-7. **可选增强**：WebUI 消费 S2 新字段/大 u64 字符串化、规则页/告警页契约补齐、
-   DOM 组件测试、CSP 收紧、审计 details/HTTP 用户管理、Docker 完整链路（按需求
-   排期，不阻塞 P5 出口）。
+1. **真实 SPAN UAT 5 天**：P5 已交付 UAT 执行步骤/5 天每日检查模板（`docs/UAT.md`
+   §8.1 M1）；测试服务器无 SPAN，自动 smoke 仅合成 EVE/ring，**真实 SPAN 双向
+   采集、5 天现场 UAT、真实 Suricata 重启/坏规则/reload 行为仍未验证**，属 UAT
+   M1 待用户执行项，签字前不得视为通过。
+2. **24 小时稳定性**：P5 提供 M2 步骤与 `soak.sh` 默认 86400s 指引；**P4 仅
+   600s 缩短版（debug），P5 未跑满 24h**，仍属 UAT M2 待执行项，不视为通过。
+3. **300 Mbps 线速验证**：P5 提供 M3 步骤与 `RUNBOOK.md` §9 指引；**未验证
+   300 Mbps 1 小时无丢包/真实 SPAN 解码**，`perf-smoke.sh` 合成 EVE 非 Mbps，属
+   UAT M1/M3 待执行项，不视为通过。
+4. **真实 systemd 安装/升级/回滚演练**：P5 已交付 staging/打包自动校验与 M4
+   真实 systemd 步骤（`docs/UAT.md` §8.4）；**live root 安装/卸载/升级/自动
+   回滚/`--restore-backup`/systemd 后 syslog 投递仍未实测**，属 UAT M4 待执行项。
+5. **发布前依赖复查与正式包**：P5（2026-12-17）已复跑 `supply-chain.sh`（exit 0，
+   `--strict` 预期仅因 dev high 豁免失败）、`sbom.py --check`（605 components）
+   与许可证清单生成，无新增未豁免高危；3 条 Rust unmaintained 与
+   `G4-DEV-SVELTEKIT-2.70.4` 豁免口径不变（`docs/SUPPLY_CHAIN.md` §7）；B 片
+   证据包在固定 `SOURCE_DATE_EPOCH`/commit 下重建且 sha 一致。最终定版双构建与
+   最终 sha256 与门禁结果在发布前最终校验中记录（`docs/P5_ACCEPTANCE.md` §7）；代码签名/备份加密
+   未提供，如需由用户确认后另行排期。
+6. **文档与培训/交接**：P5 已交付/更新入包文档（`CHANGELOG.md`、`KNOWN_ISSUES.md`、
+   `RUNBOOK.md` §9、`PACKAGING.md` 等）、UAT 执行包/证据、验收报告
+   `docs/P5_ACCEPTANCE.md` 与移交记录 `docs/HANDOVER.md`（含培训提纲与签字栏）；
+   **实际培训/交接与移交/验收签字仍为人工项**，待用户/接收方执行并留档。
+7. **可选增强（不阻塞 P5）**：WebUI 消费 S2 新字段/大 u64 字符串化、规则页/
+   告警页契约补齐、DOM 组件测试、CSP 收紧、审计 details/HTTP 用户管理、Docker
+   完整链路（M8）等仍为后续迭代；需用户在验收时确认列为后续并记录规避方案
+   （`docs/UAT.md` §9.5、`docs/P5_ACCEPTANCE.md` §8.3）。
