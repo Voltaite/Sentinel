@@ -1,0 +1,49 @@
+{
+  "alerts": [],
+  "clickhouse_database": "sentinel_uat_7446db2220",
+  "id": "uat-0d0f297c",
+  "ingest": {
+    "alerts_total": 1,
+    "clickhouse_healthy": true,
+    "dropped_under_pressure": 0,
+    "events_total": 10,
+    "flows_total": 2,
+    "parse_errors": 0,
+    "queue_capacity": 8192,
+    "queue_depth": 0,
+    "rejected_peers": 0,
+    "replayed_batches": 0,
+    "spooled_batches": 0,
+    "stats_total": 1,
+    "syslog_closed": 0,
+    "syslog_dropped": 0,
+    "syslog_send_failures": 0,
+    "syslog_sent": 1,
+    "truncated_lines": 0
+  },
+  "pcap": {
+    "extraction_failures": 0,
+    "no_packets": 0,
+    "packets": 2,
+    "queue_full_drops": 0,
+    "queued": 1,
+    "retention_deleted_bytes": 0,
+    "retention_deleted_files": 0,
+    "retention_failures": 0,
+    "reused_files": 0,
+    "rows_written": 1,
+    "truncated": 0,
+    "written_files": 1
+  },
+  "spool": {
+    "backpressure_count": 0,
+    "bytes": 0,
+    "corrupt_files": 0,
+    "dropped_non_alert": 0,
+    "files": 0,
+    "max_bytes": 2147483648,
+    "max_files": 20000,
+    "write_failures": 0
+  },
+  "version": "1.0.0"
+}

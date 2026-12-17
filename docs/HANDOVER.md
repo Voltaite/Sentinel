@@ -14,8 +14,8 @@
 - **发布包**：`scripts/package.sh` 按 `docs/PACKAGING.md` 生成
   `target/dist/sentinel-1.0.0-linux-x86_64.tar.gz` 与 `.sha256` sidecar（可复现
   构建；D 片最终定版包 tarball sha256
-  `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a`、binary
-  sha256 `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216`，
+  `517106c8cf9aa9891f53304d3c6523b5f03aac3ab9a6b3b6ce0e0428453da523`、binary
+  sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`，
   见 `docs/P5_ACCEPTANCE.md` §7 与 `docs/UAT_EVIDENCE.md` §2）。
 - **运维脚本**：`scripts/install.sh`、`uninstall.sh`、`upgrade.sh`、
   `rollback.sh`、`backup.sh`、`restore.sh` 与共享 `scripts/lib/`（随发布包分发到
@@ -23,7 +23,7 @@
   `test-packaging.sh`、`backup-drill.sh`、`upgrade-drill.sh`、`fault-drill.sh`、
   `soak.sh`、`perf-smoke.sh`、`uat-smoke.sh` 留在仓库，不随发布包分发）。
 - **文档与证据**：发布包内 11 份文档 + 许可/SBOM（见 §2）；仓库内 UAT 执行包
-  `docs/UAT.md`、自动证据 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-5/`、
+  `docs/UAT.md`、自动证据 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-6/`、
   P5 验收报告 `docs/P5_ACCEPTANCE.md`、历史证据 `docs/P4_ACCEPTANCE.md`/
   `docs/FAULT_DRILLS.md`/`docs/STABILITY.md`、全周期方案 `docs/PLAN.md`。
 
@@ -36,7 +36,7 @@
 | 二进制与 WebUI | 包内 `bin/sentinel`；安装后 `/usr/bin/sentinel` | release 二进制内嵌 WebUI 静态资源；版本 `sentinel 1.0.0` |
 | 配置与模板 | `/etc/sentinel/sentinel.toml`（来自 `config/sentinel.example.toml`，`0640`）；安装后 `/usr/share/sentinel/rules/` 与 `/usr/share/sentinel/suricata/` | 规则覆盖模板、Suricata 配置模板（AF_PACKET/AF_XDP）、占位规则与许可说明；`/etc/systemd/system/` 下的 `sentinel.service` 与 Suricata/ClickHouse drop-in |
 | 仓库文档 | 仓库 `docs/`、根 `README.md` | 包括发布包内文档源文件与不入包文档（`PLAN.md`、`UAT.md`、`UAT_EVIDENCE.md`、`P5_ACCEPTANCE.md`、`HANDOVER.md`、`P4_ACCEPTANCE.md`、`FAULT_DRILLS.md`、`STABILITY.md`、`CONTEXT.md`） |
-| UAT/验收证据 | 仓库 `docs/UAT.md`（执行包/判定表/签字页）、`docs/UAT_EVIDENCE.md`、`docs/uat-evidence/smoke-5/`（50 个脱敏文件）、`docs/P5_ACCEPTANCE.md` | 自动 smoke 原始运行目录在测试服务器 `target/uat/evidence/smoke-5/`（不提交）；人工/目标环境证据建议放 `docs/uat-evidence/manual-<YYYY-MM-DD>/M1-D1..D5/` 等；不得含口令/token/cookie/私钥 |
+| UAT/验收证据 | 仓库 `docs/UAT.md`（执行包/判定表/签字页）、`docs/UAT_EVIDENCE.md`、`docs/uat-evidence/smoke-6/`（50 个脱敏文件）、`docs/P5_ACCEPTANCE.md` | 自动 smoke 原始运行目录在测试服务器 `target/uat/evidence/smoke-6/`（不提交）；人工/目标环境证据建议放 `docs/uat-evidence/manual-<YYYY-MM-DD>/M1-D1..D5/` 等；不得含口令/token/cookie/私钥 |
 | 演练/稳定性证据 | 仓库 `docs/FAULT_DRILLS.md`、`docs/STABILITY.md`、`docs/UPGRADE.md` §8、`docs/P4_ACCEPTANCE.md` | P2–P4 实测记录；不随发布包分发 |
 
 ## 3. 环境与运维交接清单

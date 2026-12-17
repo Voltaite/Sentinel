@@ -1976,3 +1976,75 @@
   人工、Docker 完整链路、目标环境备份/外部 syslog）未验证；全量门禁 geoip SKIP；
   ClickHouse 独立 server 配置模板缺口仍在（C 片记录）；最终三轨审查结论由后续
   Saturn 审查记录补充。
+
+## P5 验收交付（D 片返工：Saturn 最终审查修复与 D1 重定版）
+
+以下记录覆盖上一 D 片条目中的旧包与 smoke-5（旧 `e641e967...`/smoke-5 仅作历史）。
+
+- **Saturn 最终审查**：有条件通过，需修复。问题包括入包文档（`CHANGELOG.md`、
+  `RUNBOOK.md`、`KNOWN_ISSUES.md`）引用已删除的具体证据 run 目录名
+  `docs/uat-evidence/smoke-4/`，以及 KNOWN_ISSUES 残留内部「B 片」表述；另需
+  将非入包文档的「CH 10 表」更正为 ClickHouse 12 表（10 张业务表 +
+  `schema_migrations`/`schema_migrations_lock`）、标注脚本语义自测为 B 片历史。
+- **D1 提交**：`d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98`
+  （`docs: P5 最终门禁、定版发布包与验收证据`），已提交并推送；包含最终入包文档
+  （`SUPPLY_CHAIN.md` 去主机别名、`CHANGELOG.md`/`RUNBOOK.md`/`KNOWN_ISSUES.md`
+  去 run 名/旧 sha）与本阶段前的非入包记录。D1 工作树干净，其后本片只改非入包
+  文档（待后续 D2 提交）。
+- **D1 全量门禁重跑（2026-12-17，服务器）**：`SENTINEL_TEST_CLICKHOUSE=1 bash
+  scripts/ci.sh` 退出码 0（`CI_EXIT=0`，日志 `target/uat/final-gate.log`）：
+  fmt OK；clippy OK（36.54s）；test OK（20 个二进制，554 passed / 0 failed /
+  15 ignored，编译 4m06s）；web OK（svelte-check 0 errors/2 既有 warning，
+  Vitest 25 files/284 tests passed）；openapi `contract up to date`；replay OK
+  （`alerts=4 errors=3`）；clickhouse 6 passed/0 failed（19.74s）；e2e 11 passed
+  （41.2s，临时库 `sentinel_p3_e2e_670dc5fb` 已 drop、`/tmp/sentinel-e2e-run-2RsDdM`
+  已删）；geoip **SKIP**（无 `SENTINEL_GEOIP_TEST_DIR`/`.mmdb` fixture）；embed
+  OK（release 1m40s，内嵌资源 `_app/immutable/entry/start.B_oHcLaM.js`）。
+- **供应链/SBOM/契约重跑（`target/uat/supply-sbom.log`）**：`sbom.py --check`
+  OK 605 components（exit 0）；`test_sbom.py` 11 tests OK（exit 0）；
+  `openapi-check.sh` `contract up to date`（exit 0）；`supply-chain.sh` exit 0
+  （cargo audit 0 漏洞/3 unmaintained、cargo deny 四项 ok、pnpm audit --prod 0、
+  1 dev high 既有豁免、licenses 605）；`supply-chain.sh --strict` exit 1（仅既有
+  dev high `@sveltejs/kit` 豁免项失败）。
+- **D1 定版包双构建**：`SOURCE_DATE_EPOCH=1797493933`（`git show -s
+  --format=%ct d5c7a2e` = `2026-12-17 07:52:13 +0000`）、
+  `SENTINEL_BUILD_COMMIT=d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98`。独立构建
+  `target/dist/r1`、`target/dist/r2`：tarball sha256 均为
+  `517106c8cf9aa9891f53304d3c6523b5f03aac3ab9a6b3b6ce0e0428453da523`
+  （13,483,167 字节），包内 `bin/sentinel` sha256 均为
+  `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`
+  （41,006,984 字节）；manifest `build_commit=d5c7a2e...`、
+  `build_time=2026-12-17T07:52:13Z`、`source_date_epoch=1797493933`、WebUI
+  `asset_token=_app/immutable/entry/start.DfwkSHzy.js`（52 文件）。最终包钉版
+  `target/dist/sentinel-1.0.0-linux-x86_64.tar.gz` + `.sha256`；
+  `sha256sum -c` OK、`verify-package.sh` exit 0（layout 37、SHA256SUMS 36）、
+  `test-packaging.sh` exit 0（`all packaging negative tests passed`）；日志
+  `target/uat/final-package-build.log`、`verify-package.log`、`test-packaging.log`。
+- **smoke-6 重跑**：`SENTINEL_UAT_TARBALL=target/dist/sentinel-1.0.0-linux-x86_64.tar.gz
+  SENTINEL_UAT_EVIDENCE_DIR=target/uat/evidence/smoke-6 bash scripts/uat-smoke.sh`
+  退出码 0，`overall PASS (pass=11 fail=0 skip=0)`，a–k 全 PASS（j 25s），临时库
+  `sentinel_uat_7446db2220` 已 drop+校验，`cleanup_failed=false`/leftovers 空；
+  50 证据文件原目录 0700/文件 0600，凭据扫描无明文凭据（唯一字段名命中为
+  WebUI `asset_token` 假阳性）；脱敏副本 `docs/uat-evidence/smoke-6/`（50 文件，
+  0644，含 `.cleanup-ok`/`.steps.tsv`），旧 `docs/uat-evidence/smoke-5/` 已删
+  （git 历史保留）。summary 中 tarball/binary sha 与最终包一致。
+- **非入包文档更新**：`docs/P5_ACCEPTANCE.md`（基线改 D1、§2/§3/§4/§5 引用
+  smoke-6 与新 sha、§7 全量门禁/双构建/smoke-6/清理重写、§8.1 记录 Saturn 有条件
+  通过及 D1 返工）、`docs/UAT_EVIDENCE.md`（smoke-6、新包、D1 溯源与 B/D 历史
+  说明）、`docs/UAT.md` 与 `docs/HANDOVER.md`（新 sha/证据路径/构建参数）。
+  未改任何入包文件、代码、脚本、版本号、PLAN/P4_ACCEPTANCE/STABILITY/
+  FAULT_DRILLS；未做 git 提交。
+- **最终溯源说明**：最终包 `build_commit` = D1 `d5c7a2e...`，D1 已含全部最终
+  入包文档；后续 D2 提交只改非入包文档，故打包输入与 D1 完全一致，可从 D1 用
+  上述固定参数重建复现。可选复核已完成：文档更新后在最终工作树追加
+  `target/dist/r3`（同参数，`R3_EXIT=0`），tarball sha256 仍为
+  `517106c8...3da523`、大小 13,483,167 字节、binary `1de9e0b7...d8a92dd`
+  （`target/uat/final-package-build-r3.log`）。
+- **清理确认**：服务器无残留进程；`docker ps -a` 仅既有 `ch-dev`；
+  `/tmp/opencode` 空；ClickHouse 无 `sentinel_uat_*`/`sentinel_p4_*` 临时库，主库
+  `sentinel` 12 张表未动；`target/dist/r1`/`r2` 临时构建目录已清理，保留最终包与
+  `target/uat/evidence/smoke-6`、门禁/构建日志。
+- **遗留/未验证**：UAT 签字待用户；M1–M9 真实环境项未验证；`geoip` stage SKIP；
+  ClickHouse 独立 server 配置模板缺口仍在。
+- **最终三轨复审（Saturn，2026-12-17）**：通过，无剩余 blocker（仅非阻塞提醒）；
+  UAT 签字仍待用户，M1–M9 真实环境项仍未验证。

@@ -16,51 +16,55 @@ G5 门禁核对、PLAN §13 交付物逐项映射、PLAN §14 验收清单逐项
   验收/稳定性/演练证据。
 - **日期**：2026-12-17。
 - **基线提交**：`f623f33`（`docs: 新增 P5 UAT 执行包与自动验收脚本`）起；v1.0.0
-  版本定版提交为 `ddbe965`（`build: P5 定版 1.0.0 与发布说明`）；C 片交付物收口
-  提交为 `e2fa124`（`docs: P5 交付物收口、验收报告与移交记录`）。最终全量门禁
-  与定版发布包基于 `e2fa124` 工作树（另含 `docs/SUPPLY_CHAIN.md` 主机别名泄露
-  一行修复，见 §7）；最终提交由后续流程处理，本报告不预填最终提交哈希。
+  版本定版提交为 `ddbe965`（`build: P5 定版 1.0.0 与发布说明`）；最终入包文档与
+  交付物收口提交为 **D1 `d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98`**
+  （`docs: P5 最终门禁、定版发布包与验收证据`）。D1 工作树包含最终入包文档
+  （`SUPPLY_CHAIN.md` 去主机别名，`CHANGELOG.md`/`RUNBOOK.md`/`KNOWN_ISSUES.md`
+  去 run 目录名与旧 sha），本次全量门禁、定版双构建与 smoke-6 均基于 D1 工作树；
+  最终包 `build_commit` 即 D1，后续 D2 提交仅更新非入包文档（本报告/UAT 证据等），
+  packaged 输入与 D1 完全一致、可从 D1 重建复现；D2 提交由后续流程处理，本报告
+  不预填其提交哈希。
 - **环境**：自动 smoke 与供应链复跑在测试服务器 `sentinel-dev`（主机
   `CodeServer`，4 vCPU / 约 7.8 GiB 内存 / 约 296 GiB 根盘 / Linux
   6.12.100 / ClickHouse 26.8.36.3（容器 `ch-dev`，主库 `sentinel` 未触碰）/
   Suricata 8.0.8 / Docker 29.9.2 / rustc 1.99.1 / Node 24.24.0 / pnpm
   12.16.1）执行；非目标 SPAN 环境、非真实 root systemd 主机。
 - **证据原则**：只写实际执行并留存输出的项目。自动可验证项引用
-  `docs/uat-evidence/smoke-5/` 与实跑命令输出；已有 P2–P4 证据引用对应文档；
+  `docs/uat-evidence/smoke-6/` 与实跑命令输出；已有 P2–P4 证据引用对应文档；
   未在真实/目标环境执行的项目一律标为「待 UAT 真实环境」或「未验证」，**不将
   未验证写成通过**。验收结论以用户填写 `docs/UAT.md` §10 签字页为准，本报告与
   仓库不预填结论、不代签。
 - **UAT 入口**：`docs/UAT.md`（执行步骤 §7、真实环境 M1–M9 §8、判定表 §9、
   签字页 §10）；自动 smoke 证据 `docs/UAT_EVIDENCE.md` 与
-  `docs/uat-evidence/smoke-5/`（50 个脱敏文件）；移交记录 `docs/HANDOVER.md`。
+  `docs/uat-evidence/smoke-6/`（50 个脱敏文件）；移交记录 `docs/HANDOVER.md`。
 
 ## 2. G5 门禁逐条核对（PLAN §12.9）
 
 | G5 条件 | 状态 | 证据/说明 |
 |---|---|---|
 | UAT 签字 | **待用户执行（未签）** | 签字页在 `docs/UAT.md` §10；真实环境项 M1–M9（SPAN 5 天、24h soak、300 Mbps、真实 root systemd、真实规则更新/回滚、GeoIP、浏览器、Docker 可选、目标环境备份/外部 syslog）须先执行。仓库与自动脚本不预填、不代签；**本报告不宣称 UAT 已签或已通过** |
-| 文档齐全 | **已备齐（仓库文档与包内文档映射见 §3）** | 发布包内 11 份文档 + SBOM 已由 `docs/uat-evidence/smoke-5/step-a.log`/`step-b.log` 校验；仓库内 UAT 执行包 `docs/UAT.md`、自动证据 `docs/UAT_EVIDENCE.md`、本报告与 `docs/HANDOVER.md` 已交付；培训/移交签字为人工项（见 §8） |
-| 发布包可复现 | **已复现（D 片最终双构建，见 §7）** | 最终定版参数 `SOURCE_DATE_EPOCH=1797491918`（`e2fa124` 提交时间）/ `SENTINEL_BUILD_COMMIT=e2fa1248816cce0155768123b02f476d6caba66c`；两次独立构建（`target/dist/r1`、`r2`）tarball sha256 完全一致 `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a`（13,483,303 字节）、`bin/sentinel` sha256 `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216`（41,006,984 字节）；`sha256sum -c`、`verify-package.sh`（layout 37、SHA256SUMS 36）、`test-packaging.sh` 全部通过；最终包 `target/dist/sentinel-1.0.0-linux-x86_64.tar.gz`，`docs/UAT_EVIDENCE.md` §2/§3。A 片功能验证包 sha256 `d1069fb2...8d3377` 与 B 片中间证据包（smoke-4）仅为历史记录 |
+| 文档齐全 | **已备齐（仓库文档与包内文档映射见 §3）** | 发布包内 11 份文档 + SBOM 已由 `docs/uat-evidence/smoke-6/step-a.log`/`step-b.log` 校验；仓库内 UAT 执行包 `docs/UAT.md`、自动证据 `docs/UAT_EVIDENCE.md`、本报告与 `docs/HANDOVER.md` 已交付；培训/移交签字为人工项（见 §8） |
+| 发布包可复现 | **已复现（D 片最终双构建，见 §7）** | 最终定版参数 `SOURCE_DATE_EPOCH=1797493933`（`d5c7a2e` 提交时间）/ `SENTINEL_BUILD_COMMIT=d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98`；两次独立构建（`target/dist/r1`、`r2`）tarball sha256 完全一致 `517106c8cf9aa9891f53304d3c6523b5f03aac3ab9a6b3b6ce0e0428453da523`（13,483,167 字节）、`bin/sentinel` sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`（41,006,984 字节）；`sha256sum -c`、`verify-package.sh`（layout 37、SHA256SUMS 36）、`test-packaging.sh` 全部通过；最终包 `target/dist/sentinel-1.0.0-linux-x86_64.tar.gz`，`docs/UAT_EVIDENCE.md` §2/§3。A 片功能验证包 sha256 `d1069fb2...8d3377` 与 B/D 片中间证据（smoke-4、smoke-5）仅为历史记录（git 历史保留） |
 
 ## 3. PLAN §13 交付物清单逐项映射
 
 | # | 交付物 | 实际文件路径 | 随发布包分发 | 证据/说明 |
 |---|---|---|---|---|
 | 1 | 源码和构建脚本 | `crates/sentinel/`、`crates/sentinel-eve/`、`web/`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/`（`package.sh`、`verify-package.sh`、`install.sh`、`uninstall.sh`、`upgrade.sh`、`rollback.sh`、`backup.sh`、`restore.sh`、`ci.sh`、`openapi-check.sh` 等）、`packaging/` | 否（发布包只含 release 二进制与运维脚本/文档；不含源码与构建脚本） | P4 `docs/P4_ACCEPTANCE.md` §8.1/§9；打包与可复现构建 `scripts/package.sh`（`docs/PACKAGING.md` §1–§3）；D 片最终门禁见 §7 |
-| 2 | `sentinel` 二进制 | 源码 `crates/sentinel/`；发布包内 `bin/sentinel`；安装后 `/usr/bin/sentinel` | 是（`bin/sentinel`，release 内嵌 WebUI，0755） | 最终包二进制 sha256 `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216`（41,006,984 字节，`sentinel 1.0.0`，`build_commit=e2fa124...`），`docs/UAT_EVIDENCE.md` §2、`docs/P5_ACCEPTANCE.md` §7 |
-| 3 | WebUI 静态资源 | 源码 `web/`（构建输出 `web/build/`，不提交）；发布时经 `package.sh` 构建并内嵌进 `bin/sentinel` | 是（随 `bin/sentinel` 内嵌，包内无独立静态文件） | `docs/UAT_EVIDENCE.md` §2：内嵌资源标记 `_app/immutable/entry/start.DY7Uh5WQ.js`、manifest `web` 文件数 52；smoke-5 step a 校验通过 |
-| 4 | systemd 单元 | `deploy/systemd/sentinel.service`、`deploy/systemd/suricata.service.d/sentinel.conf`、`deploy/systemd/clickhouse-server.service.d/sentinel.conf` | 是（`lib/systemd/system/`；安装到 `/etc/systemd/system/` 及对应 `*.service.d/`） | smoke-5 step b 落位与权限检查通过；`verify-package.sh` 的 `systemd-analyze verify` + drop-in 结构检查通过（`step-a.log`）；真实 root systemd 安装/升级/回滚属 UAT M4（未验证） |
-| 5 | Suricata / ClickHouse 配置模板 | Suricata：`deploy/suricata/suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`、`deploy/suricata/README.md`、`deploy/suricata/rules/sentinel.rules`；Sentinel 配置示例：`config/sentinel.example.toml`；规则覆盖模板：`deploy/rules/overrides/{disable,enable,modify}.conf`；ClickHouse：`deploy/systemd/clickhouse-server.service.d/sentinel.conf` 资源限制 drop-in + `config/sentinel.example.toml` 连接配置 + `crates/sentinel/migrations/clickhouse/` 迁移；`backups.xml` 示例见 `docs/RUNBOOK.md` §3.1 | Suricata 模板、配置示例、规则覆盖与 drop-in：是（`share/sentinel/suricata/`、`etc/sentinel/sentinel.toml`、`share/sentinel/rules/overrides/`、`lib/systemd/system/*.service.d/`）；**无独立 ClickHouse server 配置模板** | **现状与理由**：ClickHouse 由系统包安装，Sentinel 只提供/安装自己的单元和资源配置 drop-in（`docs/INSTALL.md:10`）；连接与库/用户/密码通过 `/etc/sentinel/sentinel.toml` 配置，备份暂存目录 `backups.allowed_path` 在 `docs/RUNBOOK.md` §3.1 给出 XML 示例，未额外打包独立 ClickHouse XML 模板（避免与发行版配置布局耦合）。Suricata 模板渲染与校验：smoke-5 step b 落位、`sentinel capture render` 与 P4 故障演练/测试覆盖 |
-| 6 | SQLite / ClickHouse 迁移 | `crates/sentinel/migrations/sqlite/0001_init.sql`、`0002_rule_sids.sql`、`0003_audit_context.sql`、`0004_config_management.sql`；`crates/sentinel/migrations/clickhouse/0001_schema.sql`、`0002_alert_criticality.sql`、`0003_rule_sources_snapshot.sql` | 随二进制内嵌（包内不单独提供迁移文件） | smoke-5 step d：SQLite `applied=[1,2,3,4]`、ClickHouse 三迁移应用，`schema status` 显示 SQLite 4 迁移/15 表、ClickHouse 3 迁移/12 表（含 10 业务表），`docs/uat-evidence/smoke-5/migrate.json`、`schema-status.json` |
+| 2 | `sentinel` 二进制 | 源码 `crates/sentinel/`；发布包内 `bin/sentinel`；安装后 `/usr/bin/sentinel` | 是（`bin/sentinel`，release 内嵌 WebUI，0755） | 最终包二进制 sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`（41,006,984 字节，`sentinel 1.0.0`，`build_commit=d5c7a2e...`），`docs/UAT_EVIDENCE.md` §2、`docs/P5_ACCEPTANCE.md` §7 |
+| 3 | WebUI 静态资源 | 源码 `web/`（构建输出 `web/build/`，不提交）；发布时经 `package.sh` 构建并内嵌进 `bin/sentinel` | 是（随 `bin/sentinel` 内嵌，包内无独立静态文件） | `docs/UAT_EVIDENCE.md` §2：内嵌资源标记 `_app/immutable/entry/start.DfwkSHzy.js`、manifest `web` 文件数 52；smoke-6 step a 校验通过 |
+| 4 | systemd 单元 | `deploy/systemd/sentinel.service`、`deploy/systemd/suricata.service.d/sentinel.conf`、`deploy/systemd/clickhouse-server.service.d/sentinel.conf` | 是（`lib/systemd/system/`；安装到 `/etc/systemd/system/` 及对应 `*.service.d/`） | smoke-6 step b 落位与权限检查通过；`verify-package.sh` 的 `systemd-analyze verify` + drop-in 结构检查通过（`step-a.log`）；真实 root systemd 安装/升级/回滚属 UAT M4（未验证） |
+| 5 | Suricata / ClickHouse 配置模板 | Suricata：`deploy/suricata/suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`、`deploy/suricata/README.md`、`deploy/suricata/rules/sentinel.rules`；Sentinel 配置示例：`config/sentinel.example.toml`；规则覆盖模板：`deploy/rules/overrides/{disable,enable,modify}.conf`；ClickHouse：`deploy/systemd/clickhouse-server.service.d/sentinel.conf` 资源限制 drop-in + `config/sentinel.example.toml` 连接配置 + `crates/sentinel/migrations/clickhouse/` 迁移；`backups.xml` 示例见 `docs/RUNBOOK.md` §3.1 | Suricata 模板、配置示例、规则覆盖与 drop-in：是（`share/sentinel/suricata/`、`etc/sentinel/sentinel.toml`、`share/sentinel/rules/overrides/`、`lib/systemd/system/*.service.d/`）；**无独立 ClickHouse server 配置模板** | **现状与理由**：ClickHouse 由系统包安装，Sentinel 只提供/安装自己的单元和资源配置 drop-in（`docs/INSTALL.md:10`）；连接与库/用户/密码通过 `/etc/sentinel/sentinel.toml` 配置，备份暂存目录 `backups.allowed_path` 在 `docs/RUNBOOK.md` §3.1 给出 XML 示例，未额外打包独立 ClickHouse XML 模板（避免与发行版配置布局耦合）。Suricata 模板渲染与校验：smoke-6 step b 落位、`sentinel capture render` 与 P4 故障演练/测试覆盖 |
+| 6 | SQLite / ClickHouse 迁移 | `crates/sentinel/migrations/sqlite/0001_init.sql`、`0002_rule_sids.sql`、`0003_audit_context.sql`、`0004_config_management.sql`；`crates/sentinel/migrations/clickhouse/0001_schema.sql`、`0002_alert_criticality.sql`、`0003_rule_sources_snapshot.sql` | 随二进制内嵌（包内不单独提供迁移文件） | smoke-6 step d：SQLite `applied=[1,2,3,4]`、ClickHouse 三迁移应用，`schema status` 显示 SQLite 4 迁移/15 表、ClickHouse 3 迁移/12 表（含 10 业务表），`docs/uat-evidence/smoke-6/migrate.json`、`schema-status.json` |
 | 7 | OpenAPI 文档 | 仓库 `docs/openapi.json`（250,617 字节）；运行时 `sentinel openapi` 生成/`GET /api/v1/openapi.json` 提供；契约检查 `scripts/openapi-check.sh` | 否（不随发布包分发；由二进制提供/公开端点） | P4 全量门禁 `OpenAPI contract diff OK`（`docs/P4_ACCEPTANCE.md` §8.1）；A 片重生成后本片未改代码/契约；D 片最终门禁复跑契约检查 |
-| 8 | 安装手册 | `docs/INSTALL.md` | 是（`share/doc/sentinel/INSTALL.md`） | smoke-5 step a/b 校验文档存在与 0644 权限；`docs/uat-evidence/smoke-5/step-a.log`、`step-b.log` |
-| 9 | 管理员手册 | `docs/ADMIN.md` | 是（`share/doc/sentinel/ADMIN.md`） | 同上（smoke-5 step a/b） |
-| 10 | 用户手册 | `docs/USER.md` | 是（`share/doc/sentinel/USER.md`） | 同上（smoke-5 step a/b） |
-| 11 | 运行手册（故障处理、备份、升级、回滚） | `docs/RUNBOOK.md`（另 `docs/UPGRADE.md` 为升级/回滚专章） | 是（`share/doc/sentinel/RUNBOOK.md`、`UPGRADE.md`） | 同上（smoke-5 step a/b）；P4 7 场景故障演练与备份恢复/升级回滚证据见 `docs/FAULT_DRILLS.md`、`docs/P4_ACCEPTANCE.md` §4/§5 |
-| 12 | 验收报告 | `docs/P5_ACCEPTANCE.md`（本文件）、`docs/P4_ACCEPTANCE.md`（P4 历史报告）、UAT 执行包 `docs/UAT.md` 与自动证据 `docs/UAT_EVIDENCE.md`、`docs/uat-evidence/smoke-5/` | 否（验收证据/报告保留在仓库） | 本报告 §4/§5；UAT 自动实跑 11 步 PASS/0 FAIL/0 SKIP（`docs/UAT_EVIDENCE.md` §3）；真实环境 UAT 待用户执行签字 |
-| 13 | 测试 fixture 和 PCAP 样本 | `fixtures/eve/*.jsonl`（alert/anomaly/dns/flow/http/malformed/stats/tls/unknown）、`fixtures/pcap/scan.pcap` 与 `gen_fixture.py`、`fixtures/rules/local.rules`、`fixtures/syslog/*`、`crates/sentinel/tests/`（含 `security.rs`、`backup.rs` 等）、`crates/sentinel-eve/tests/fixtures.rs`、`scripts/lib/uat_tool.py` | 否（发布包不含 fixtures/tests/演练脚本；PCAP 回放需在仓库或验收环境使用） | P4 门禁 `cargo test --workspace` 与 `PCAP replay smoke`（`docs/P4_ACCEPTANCE.md` §8.1）；smoke-5 step f/h 使用合成 EVE 与合成 ring PCAP（`docs/UAT_EVIDENCE.md` §3） |
-| 14 | SBOM 和许可证清单 | `docs/sbom/sentinel-sbom.cdx.json`、根 `LICENSE`（Apache-2.0）、`docs/THIRD_PARTY.md`、`docs/SUPPLY_CHAIN.md`、`deploy/rules/LICENSES.md`；生成物 `target/supply-chain/licenses.tsv`（不提交仓库） | 是（`share/doc/sentinel/LICENSE`、`THIRD_PARTY.md`、`SUPPLY_CHAIN.md`、`sbom/sentinel-sbom.cdx.json`；`share/sentinel/rules/LICENSES.md`） | SBOM `--check` 2026-12-17 通过（605 components，372 cargo + 233 npm linux-x64）；`supply-chain.sh` 2026-12-17 复跑通过（`docs/SUPPLY_CHAIN.md` §7）；smoke-5 step a/b 校验包内文件 |
-| 15 | 发布说明和已知问题 | `docs/CHANGELOG.md`、`docs/KNOWN_ISSUES.md` | 是（`share/doc/sentinel/CHANGELOG.md`、`KNOWN_ISSUES.md`） | smoke-5 step a/b 校验存在与权限；A 片新增 CHANGELOG 并入包，C 片更新 P5 交付内容与 P1–P5 已知问题状态 |
+| 8 | 安装手册 | `docs/INSTALL.md` | 是（`share/doc/sentinel/INSTALL.md`） | smoke-6 step a/b 校验文档存在与 0644 权限；`docs/uat-evidence/smoke-6/step-a.log`、`step-b.log` |
+| 9 | 管理员手册 | `docs/ADMIN.md` | 是（`share/doc/sentinel/ADMIN.md`） | 同上（smoke-6 step a/b） |
+| 10 | 用户手册 | `docs/USER.md` | 是（`share/doc/sentinel/USER.md`） | 同上（smoke-6 step a/b） |
+| 11 | 运行手册（故障处理、备份、升级、回滚） | `docs/RUNBOOK.md`（另 `docs/UPGRADE.md` 为升级/回滚专章） | 是（`share/doc/sentinel/RUNBOOK.md`、`UPGRADE.md`） | 同上（smoke-6 step a/b）；P4 7 场景故障演练与备份恢复/升级回滚证据见 `docs/FAULT_DRILLS.md`、`docs/P4_ACCEPTANCE.md` §4/§5 |
+| 12 | 验收报告 | `docs/P5_ACCEPTANCE.md`（本文件）、`docs/P4_ACCEPTANCE.md`（P4 历史报告）、UAT 执行包 `docs/UAT.md` 与自动证据 `docs/UAT_EVIDENCE.md`、`docs/uat-evidence/smoke-6/` | 否（验收证据/报告保留在仓库） | 本报告 §4/§5；UAT 自动实跑 11 步 PASS/0 FAIL/0 SKIP（`docs/UAT_EVIDENCE.md` §3）；真实环境 UAT 待用户执行签字 |
+| 13 | 测试 fixture 和 PCAP 样本 | `fixtures/eve/*.jsonl`（alert/anomaly/dns/flow/http/malformed/stats/tls/unknown）、`fixtures/pcap/scan.pcap` 与 `gen_fixture.py`、`fixtures/rules/local.rules`、`fixtures/syslog/*`、`crates/sentinel/tests/`（含 `security.rs`、`backup.rs` 等）、`crates/sentinel-eve/tests/fixtures.rs`、`scripts/lib/uat_tool.py` | 否（发布包不含 fixtures/tests/演练脚本；PCAP 回放需在仓库或验收环境使用） | P4 门禁 `cargo test --workspace` 与 `PCAP replay smoke`（`docs/P4_ACCEPTANCE.md` §8.1）；smoke-6 step f/h 使用合成 EVE 与合成 ring PCAP（`docs/UAT_EVIDENCE.md` §3） |
+| 14 | SBOM 和许可证清单 | `docs/sbom/sentinel-sbom.cdx.json`、根 `LICENSE`（Apache-2.0）、`docs/THIRD_PARTY.md`、`docs/SUPPLY_CHAIN.md`、`deploy/rules/LICENSES.md`；生成物 `target/supply-chain/licenses.tsv`（不提交仓库） | 是（`share/doc/sentinel/LICENSE`、`THIRD_PARTY.md`、`SUPPLY_CHAIN.md`、`sbom/sentinel-sbom.cdx.json`；`share/sentinel/rules/LICENSES.md`） | SBOM `--check` 2026-12-17 通过（605 components，372 cargo + 233 npm linux-x64）；`supply-chain.sh` 2026-12-17 复跑通过（`docs/SUPPLY_CHAIN.md` §7）；smoke-6 step a/b 校验包内文件 |
+| 15 | 发布说明和已知问题 | `docs/CHANGELOG.md`、`docs/KNOWN_ISSUES.md` | 是（`share/doc/sentinel/CHANGELOG.md`、`KNOWN_ISSUES.md`） | smoke-6 step a/b 校验存在与权限；A 片新增 CHANGELOG 并入包，C 片更新 P5 交付内容与 P1–P5 已知问题状态 |
 
 ## 4. PLAN §14 验收清单逐项核对（27 项）
 
@@ -75,17 +79,17 @@ G5 门禁核对、PLAN §13 交付物逐项映射、PLAN §14 验收清单逐项
 | # | 检查项 | 状态 | 证据位置 | 备注 |
 |---|---|---|---|---|
 | 1 | SPAN 双向采集正常 | 待 UAT 真实环境 | `docs/UAT.md` §8.1（M1）、§9.1；P4 `docs/FAULT_DRILLS.md`（合成单向 EVE 不崩溃/入库） | 当前环境无 SPAN/TAP；合成单向仅验证降级不入盲区，不等价真实双向 |
-| 2 | ET Open + abuse.ch 四源规则加载 | 自动已验证（四源状态可见）；待 UAT 真实环境（真实更新/加载） | `docs/uat-evidence/smoke-5/api-rules.json`、`rules-sources-cli.json`、`rules-status-cli.json`；`docs/UAT.md` §7.4/§8.5（M5） | 自动 smoke step g：API/CLI 显示四个配置源（`rules.enabled=false`）；真实下载、`suricata -T`、许可核对（`/rules` 或 CH `rule_sources.license`）属 M5 |
+| 2 | ET Open + abuse.ch 四源规则加载 | 自动已验证（四源状态可见）；待 UAT 真实环境（真实更新/加载） | `docs/uat-evidence/smoke-6/api-rules.json`、`rules-sources-cli.json`、`rules-status-cli.json`；`docs/UAT.md` §7.4/§8.5（M5） | 自动 smoke step g：API/CLI 显示四个配置源（`rules.enabled=false`）；真实下载、`suricata -T`、许可核对（`/rules` 或 CH `rule_sources.license`）属 M5 |
 | 3 | 每日规则更新成功，失败可回滚 | 待 UAT 真实环境；已有 P2/P4 测试与 `bad-rules` 演练证据 | `docs/UAT.md` §8.5（M5）；P4 `docs/P4_ACCEPTANCE.md` §5（`bad-rules` 真实 `suricata -T` 拒绝坏候选）、§4.2（规则回滚）；`crates/sentinel/tests/rules_pipeline.rs` | 自动 smoke 未执行真实网络更新与 reload；P4 为测试环境/socket 模拟场景 |
-| 4 | 告警列表、详情、关联、时间线可用 | 自动已验证（API）；待 UAT 真实环境（M7 浏览器） | `docs/uat-evidence/smoke-5/api-alerts.json`；`docs/UAT.md` §7.3/§8.7（M7）；P3/P4 E2E（`docs/P4_ACCEPTANCE.md` §8.1） | step g 断言 list/detail/related（base/窗口/分组结构）/timeline 200 且含 flow/alert；浏览器抽屉属 M7 |
-| 5 | triage 状态持久化 | 自动已验证（API 写入/重读/重启持久化）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-5/api-triage.json`、`api-triage-persist.json`；`docs/UAT.md` §7.3/§8.7 | step g/h：analyst 写入 acknowledged+备注、`alert.state` 审计 success、重启后仍持久化、viewer 写 403 |
-| 6 | PCAP 可提取、可下载、可清理 | 自动已验证（合成 ring 链路）；待 UAT 真实环境（M1/M7 真实 SPAN） | `docs/uat-evidence/smoke-5/api-pcap.json`、`api-pcap-cleanup.json`、`pcap-424242.pcap.zst`；`docs/UAT.md` §7.5/§8.1 | step h：合成 ring 提取、0600/0700、下载哈希/审计、retention 删除文件与行；真实 SPAN 提取与 <5s 时延见 #4.2-4 与 M1 |
-| 7 | 资产表可配置，告警能显示资产 | 自动已验证（API 创建/富化）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-5/api-assets.json`、`api-alert-asset.json`；`docs/UAT.md` §7.9/§8.7 | step g/h：创建资产+网段，重启后第二条告警 `dst_asset=uat-web`/`asset_group=uat-dmz`/`criticality=high`；历史行不回溯为已知限制 |
+| 4 | 告警列表、详情、关联、时间线可用 | 自动已验证（API）；待 UAT 真实环境（M7 浏览器） | `docs/uat-evidence/smoke-6/api-alerts.json`；`docs/UAT.md` §7.3/§8.7（M7）；P3/P4 E2E（`docs/P4_ACCEPTANCE.md` §8.1） | step g 断言 list/detail/related（base/窗口/分组结构）/timeline 200 且含 flow/alert；浏览器抽屉属 M7 |
+| 5 | triage 状态持久化 | 自动已验证（API 写入/重读/重启持久化）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-6/api-triage.json`、`api-triage-persist.json`；`docs/UAT.md` §7.3/§8.7 | step g/h：analyst 写入 acknowledged+备注、`alert.state` 审计 success、重启后仍持久化、viewer 写 403 |
+| 6 | PCAP 可提取、可下载、可清理 | 自动已验证（合成 ring 链路）；待 UAT 真实环境（M1/M7 真实 SPAN） | `docs/uat-evidence/smoke-6/api-pcap.json`、`api-pcap-cleanup.json`、`pcap-424242.pcap.zst`；`docs/UAT.md` §7.5/§8.1 | step h：合成 ring 提取、0600/0700、下载哈希/审计、retention 删除文件与行；真实 SPAN 提取与 <5s 时延见 #4.2-4 与 M1 |
+| 7 | 资产表可配置，告警能显示资产 | 自动已验证（API 创建/富化）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-6/api-assets.json`、`api-alert-asset.json`；`docs/UAT.md` §7.9/§8.7 | step g/h：创建资产+网段，重启后第二条告警 `dst_asset=uat-web`/`asset_group=uat-dmz`/`criticality=high`；历史行不回溯为已知限制 |
 | 8 | GeoIP 离线匹配正常 | 未验证；待 UAT 真实环境（M6） | `docs/UAT.md` §8.6（M6）、§9.1；`docs/KNOWN_ISSUES.md` §7.4；`docs/P4_ACCEPTANCE.md` §8.1（`ci.sh geoip` 因无 `.mmdb` fixture SKIP） | 无 `.mmdb` fixture，自动 smoke 未覆盖；需 fixture 或真实库 reload/show/过期告警 |
-| 9 | syslog 能收到告警 | 自动已验证（本地 TCP）；待 UAT 真实环境（M9 外部 collector/TLS/UDP） | `docs/uat-evidence/smoke-5/api-syslog.json`、`syslog-received.log`；`docs/UAT.md` §7.6/§8.9（M9） | step i：`<134>1` test 与 `<130>1` alert 帧、JSON 字段、`syslog_sent` 1→2、失败计数不增 |
-| 10 | 驾驶舱四块统计和 Sankey 正确联动 | 自动已验证（API 数据）；待 UAT 真实环境（M7 浏览器联动） | `docs/uat-evidence/smoke-5/api-dashboard.json`；`docs/UAT.md` §7.9/§8.7；P4 E2E | step g：`total_alerts=1`、event_types、Sankey nodes/links、trend/recent；浏览器点击联动属 M7 |
-| 11 | 配置 apply/回滚可用 | 自动已验证（API/生成文件）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-5/api-settings.json`、`api-settings-cleanup.json`；`docs/UAT.md` §7.7 | step g：apply v1(45)→v2(60)→rollback v3(`source_version=1`,45)；5 个生成文件哈希、`needs_restart=[]`、快照密码脱敏 |
-| 12 | 本地认证和 RBAC 生效 | 自动已验证（API/CSRF/RBAC）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-5/api-auth.json`、`api-triage.json`、`api-settings.json`；`docs/P4_ACCEPTANCE.md` §3.1（`tests/security.rs` 8 项）；`docs/UAT.md` §8.7 | step g：未认证 401、viewer/analyst/admin 边界、CSRF 缺失 403；浏览器会话/限速属 M7 |
+| 9 | syslog 能收到告警 | 自动已验证（本地 TCP）；待 UAT 真实环境（M9 外部 collector/TLS/UDP） | `docs/uat-evidence/smoke-6/api-syslog.json`、`syslog-received.log`；`docs/UAT.md` §7.6/§8.9（M9） | step i：`<134>1` test 与 `<130>1` alert 帧、JSON 字段、`syslog_sent` 1→2、失败计数不增 |
+| 10 | 驾驶舱四块统计和 Sankey 正确联动 | 自动已验证（API 数据）；待 UAT 真实环境（M7 浏览器联动） | `docs/uat-evidence/smoke-6/api-dashboard.json`；`docs/UAT.md` §7.9/§8.7；P4 E2E | step g：`total_alerts=1`、event_types、Sankey nodes/links、trend/recent；浏览器点击联动属 M7 |
+| 11 | 配置 apply/回滚可用 | 自动已验证（API/生成文件）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-6/api-settings.json`、`api-settings-cleanup.json`；`docs/UAT.md` §7.7 | step g：apply v1(45)→v2(60)→rollback v3(`source_version=1`,45)；5 个生成文件哈希、`needs_restart=[]`、快照密码脱敏 |
+| 12 | 本地认证和 RBAC 生效 | 自动已验证（API/CSRF/RBAC）；待 UAT 真实环境（M7） | `docs/uat-evidence/smoke-6/api-auth.json`、`api-triage.json`、`api-settings.json`；`docs/P4_ACCEPTANCE.md` §3.1（`tests/security.rs` 8 项）；`docs/UAT.md` §8.7 | step g：未认证 401、viewer/analyst/admin 边界、CSRF 缺失 403；浏览器会话/限速属 M7 |
 
 ### 4.2 性能（5 项）
 
@@ -101,21 +105,21 @@ G5 门禁核对、PLAN §13 交付物逐项映射、PLAN §14 验收清单逐项
 
 | # | 检查项 | 状态 | 证据位置 | 备注 |
 |---|---|---|---|---|
-| 1 | 安装脚本可用 | 自动已验证（staging/打包校验）；待 UAT 真实环境（M4 live root systemd） | `docs/uat-evidence/smoke-5/step-b.log`、`step-a.log`；`docs/UAT.md` §7.1、§8.4（M4）；P4 `docs/P4_ACCEPTANCE.md` §9 | step b：`--destdir` staging 落位 11 份文档 + SBOM、6 脚本、配置、模板、3 单元；真实 root systemd 安装/卸载/重装未实测 |
-| 2 | 备份恢复演练通过 | 自动已验证（临时容器）；待 UAT 真实环境（M9 真实路径） | `docs/uat-evidence/smoke-5/step-j.log`、`backup-drill.log`；`docs/UAT.md` §7.8/§8.9；P4 `docs/P4_ACCEPTANCE.md` §4.1 | step j：包内二进制 + 临时 CH 容器 backup/verify/restore，SQLite 15 表/18 行、ClickHouse 12 表（10 张业务表 + `schema_migrations`/`schema_migrations_lock`）、配置/secret/PCAP 一致 |
+| 1 | 安装脚本可用 | 自动已验证（staging/打包校验）；待 UAT 真实环境（M4 live root systemd） | `docs/uat-evidence/smoke-6/step-b.log`、`step-a.log`；`docs/UAT.md` §7.1、§8.4（M4）；P4 `docs/P4_ACCEPTANCE.md` §9 | step b：`--destdir` staging 落位 11 份文档 + SBOM、6 脚本、配置、模板、3 单元；真实 root systemd 安装/卸载/重装未实测 |
+| 2 | 备份恢复演练通过 | 自动已验证（临时容器）；待 UAT 真实环境（M9 真实路径） | `docs/uat-evidence/smoke-6/step-j.log`、`backup-drill.log`；`docs/UAT.md` §7.8/§8.9；P4 `docs/P4_ACCEPTANCE.md` §4.1 | step j：包内二进制 + 临时 CH 容器 backup/verify/restore，SQLite 15 表/18 行、ClickHouse 12 表（10 张业务表 + `schema_migrations`/`schema_migrations_lock`）、配置/secret/PCAP 一致 |
 | 3 | 升级/回滚演练通过 | 已有 P2–P4 证据（pidfile 演练）；待 UAT 真实环境（M4 systemd） | `docs/P4_ACCEPTANCE.md` §4.2；`docs/UPGRADE.md` §8/§9；`docs/UAT.md` §7.1 C、§8.4（M4） | 自动 smoke 不含升级/回滚演练；真实 systemd 升级/回滚/`--restore-backup` 与失败注入待目标机执行 |
 | 4 | 故障演练通过 | 已有 P2–P4 证据（7/7 PASS）；待 UAT 真实环境（M1 复核） | `docs/P4_ACCEPTANCE.md` §5；`docs/FAULT_DRILLS.md` §3；`docs/UAT.md` §9.3 | 2026-12-16 `fault-drill.sh --all` 7/7 PASS；真实 SPAN/Suricata 场景与长期满盘边界仍需 M1 |
-| 5 | 文档齐全 | 自动已验证（包内文档/权限）；仓库 P5 文档已交付；人工培训/移交待执行 | `docs/uat-evidence/smoke-5/step-a.log`、`step-b.log`；本报告 §3；`docs/UAT.md` §4.3/§9.3；`docs/HANDOVER.md` | 包内 11 份文档 + SBOM 校验通过；UAT/验收/移交文档在仓库（不随包）；培训签到/移交签字为人工留档 |
+| 5 | 文档齐全 | 自动已验证（包内文档/权限）；仓库 P5 文档已交付；人工培训/移交待执行 | `docs/uat-evidence/smoke-6/step-a.log`、`step-b.log`；本报告 §3；`docs/UAT.md` §4.3/§9.3；`docs/HANDOVER.md` | 包内 11 份文档 + SBOM 校验通过；UAT/验收/移交文档在仓库（不随包）；培训签到/移交签字为人工留档 |
 
 ### 4.4 安全（5 项）
 
 | # | 检查项 | 状态 | 证据位置 | 备注 |
 |---|---|---|---|---|
-| 1 | 管理面不暴露公网 | 已有 P2–P4 证据（默认回环绑定）；待 UAT 真实环境（M4/M7 部署核对） | `docs/P4_ACCEPTANCE.md` §7；`docs/uat-evidence/smoke-5/config-check.log`、`step-c.log`；`docs/UAT.md` §9.4 | 默认 `server.bind = 127.0.0.1:8080`，Docker 仅映射回环；目标机需核对 `ss -ltnp`/防火墙/反代与 TLS |
-| 2 | CSRF/XSS/越权测试通过 | 自动已验证（API/RBAC/CSRF + P4 `security.rs` 8 项）；待 UAT 真实环境（M7 浏览器） | `docs/uat-evidence/smoke-5/api-auth.json`、`api-triage.json`；`docs/P4_ACCEPTANCE.md` §3.1；`docs/UAT.md` §8.7 | 未执行独立浏览器 XSS 扫描、CSP 仍含 `'unsafe-inline'`（已知限制）；浏览器侧按 M7 核对 |
+| 1 | 管理面不暴露公网 | 已有 P2–P4 证据（默认回环绑定）；待 UAT 真实环境（M4/M7 部署核对） | `docs/P4_ACCEPTANCE.md` §7；`docs/uat-evidence/smoke-6/config-check.log`、`step-c.log`；`docs/UAT.md` §9.4 | 默认 `server.bind = 127.0.0.1:8080`，Docker 仅映射回环；目标机需核对 `ss -ltnp`/防火墙/反代与 TLS |
+| 2 | CSRF/XSS/越权测试通过 | 自动已验证（API/RBAC/CSRF + P4 `security.rs` 8 项）；待 UAT 真实环境（M7 浏览器） | `docs/uat-evidence/smoke-6/api-auth.json`、`api-triage.json`；`docs/P4_ACCEPTANCE.md` §3.1；`docs/UAT.md` §8.7 | 未执行独立浏览器 XSS 扫描、CSP 仍含 `'unsafe-inline'`（已知限制）；浏览器侧按 M7 核对 |
 | 3 | 依赖无高危漏洞 | 自动已验证（2026-12-17 P5 复查） | 本报告 §6；`docs/SUPPLY_CHAIN.md` §3/§7；`docs/KNOWN_ISSUES.md` §1.1/§1.2 | `cargo audit` 0 漏洞、`cargo deny` 四项 ok、`pnpm audit --prod` 0、SBOM `--check` 通过；dev 工具链 `@sveltejs/kit 2.70.4` high 为已记录正式豁免 `G4-DEV-SVELTEKIT-2.70.4`，`--strict` 按预期仅因该豁免失败；无未豁免高危 |
-| 4 | PCAP 权限和审计生效 | 自动已验证（合成 ring 链路）；待 UAT 真实环境（M1） | `docs/uat-evidence/smoke-5/api-pcap.json`、`api-pcap-cleanup.json`；`docs/P4_ACCEPTANCE.md` §3.1（路径穿越拒绝）；`docs/UAT.md` §7.5 | step h：文件 0600、目录 0700、下载 RBAC、`pcap.download` 审计 success；真实 SPAN 文件权限按 M1 复核 |
-| 5 | 许可证清单齐全 | 自动已验证（包内许可/SBOM 存在与校验）；待人工许可/署名审阅与用户确认 | `docs/uat-evidence/smoke-5/step-a.log`、`step-b.log`；`docs/THIRD_PARTY.md`；`docs/SUPPLY_CHAIN.md` §6；`docs/UAT.md` §9.4 | 包内 `LICENSE`/`THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/SBOM 齐全；规则源许可（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use）与 GeoIP 署名需用户在验收/签字确认；PLAN 旧 CC0 表述已注明过时 |
+| 4 | PCAP 权限和审计生效 | 自动已验证（合成 ring 链路）；待 UAT 真实环境（M1） | `docs/uat-evidence/smoke-6/api-pcap.json`、`api-pcap-cleanup.json`；`docs/P4_ACCEPTANCE.md` §3.1（路径穿越拒绝）；`docs/UAT.md` §7.5 | step h：文件 0600、目录 0700、下载 RBAC、`pcap.download` 审计 success；真实 SPAN 文件权限按 M1 复核 |
+| 5 | 许可证清单齐全 | 自动已验证（包内许可/SBOM 存在与校验）；待人工许可/署名审阅与用户确认 | `docs/uat-evidence/smoke-6/step-a.log`、`step-b.log`；`docs/THIRD_PARTY.md`；`docs/SUPPLY_CHAIN.md` §6；`docs/UAT.md` §9.4 | 包内 `LICENSE`/`THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/SBOM 齐全；规则源许可（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use）与 GeoIP 署名需用户在验收/签字确认；PLAN 旧 CC0 表述已注明过时 |
 
 ## 5. P4 未验证项在 P5 的处置与自动 smoke 结果
 
@@ -135,11 +139,11 @@ G5 门禁核对、PLAN §13 交付物逐项映射、PLAN §14 验收清单逐项
 - **结果**：`scripts/uat-smoke.sh` 对 v1.0.0 发布包执行 `docs/UAT.md` 步骤 a–k，
   **11 步全部 PASS，0 FAIL，0 SKIP，退出码 0**；`summary.json` `overall=PASS`、
   `incomplete=false`、`interrupted=false`、`missing_steps=[]`、
-  `counts={pass:11,fail:0,skip:0}`（`docs/uat-evidence/smoke-5/summary.json`）。
+  `counts={pass:11,fail:0,skip:0}`（`docs/uat-evidence/smoke-6/summary.json`）。
 - **包与二进制**：D 片最终定版包 tarball sha256
-  `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a`；包内
+  `517106c8cf9aa9891f53304d3c6523b5f03aac3ab9a6b3b6ce0e0428453da523`；包内
   `bin/sentinel` sha256
-  `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216`；版本
+  `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`；版本
   `sentinel 1.0.0` 与期望匹配（`version_matches=true`）。
 - **覆盖范围**：a 发布包校验/版本固定；b staging 安装落位；c `config check` +
   `doctor`（0 fail，3 warn 逐条记录）；d 临时库 `migrate`/`schema status`；
@@ -148,13 +152,13 @@ G5 门禁核对、PLAN §13 交付物逐项映射、PLAN §14 验收清单逐项
   配置 apply/rollback 与生成文件/脱敏断言）；h 合成 ring PCAP 提取/下载/审计/
   retention 与重启后 triage 持久化/资产富化；i 本地 TCP syslog test/alert 帧与
   `syslog_sent` 增长；j 备份恢复演练（临时 CH 26.8 容器）；k 清理与汇总。
-- **临时资源与清理**：临时库 `sentinel_uat_209259d9a0`，结束时
+- **临时资源与清理**：临时库 `sentinel_uat_7446db2220`，结束时
   `DROP DATABASE` 并校验消失；`cleanup.json`：`db_dropped=true`、
   `db_drop_verified=true`、`work_removed=true`、`processes_ok=true`、
   `drill_started=true`、`drill_temp_dirs_checked=["/tmp/opencode"]`、
   `drill_temp_dirs_leftovers=[]`、`drill_containers_checked="checked"`、
   `drill_containers_leftovers=[]`、`cleanup_failed=false`；主库 `sentinel` 与
-  系统服务未被触碰；脱敏副本 50 文件位于 `docs/uat-evidence/smoke-5/`。
+  系统服务未被触碰；脱敏副本 50 文件位于 `docs/uat-evidence/smoke-6/`。
 - **未自动化的项**：M1–M9（见 §5.1 与 `docs/UAT.md` §8）不在自动范围；自动脚本
   未将任何真实环境项记为通过。脚本语义自测（B 片历史记录，D 片未重复执行；
   SKIP 退出码 3、版本不匹配 FAIL 1、环境护栏/提前失败清理退出 2）见
@@ -187,7 +191,7 @@ G5 门禁核对、PLAN §13 交付物逐项映射、PLAN §14 验收清单逐项
 
 ## 7. 最终门禁与定版发布包（D 片）
 
-### 7.1 最终全量门禁（2026-12-17，基于 `e2fa124` 工作树）
+### 7.1 最终全量门禁（2026-12-17，基于 `d5c7a2e` 工作树）
 
 执行命令（测试服务器 `sentinel-dev`，经 `scripts/remote.sh`；ClickHouse 口令
 由服务器环境读取，不落仓库/日志/argv）：
@@ -202,15 +206,15 @@ SENTINEL_TEST_CLICKHOUSE=1 bash scripts/ci.sh
 | stage | 结果 | 关键计数/说明 |
 |---|---|---|
 | `cargo fmt --all --check` | OK | — |
-| `cargo clippy --workspace --all-targets -- -D warnings` | OK | `Finished dev profile in 38.70s` |
-| `cargo test --workspace` | OK | 20 个测试二进制，合计 **554 passed / 0 failed / 15 ignored**（`security.rs` 8 项、`backup.rs` 19 项含 2 ignored 等）；编译 `3m 55s` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | OK | `Finished dev profile in 36.54s` |
+| `cargo test --workspace` | OK | 20 个测试二进制，合计 **554 passed / 0 failed / 15 ignored**（`security.rs` 8 项、`backup.rs` 19 项含 2 ignored 等）；编译 `4m 06s` |
 | `web`（install / lint / svelte-kit sync / svelte-check / test） | OK | `svelte-check` **0 errors**（2 条既有 `AlertDrawer` `state_referenced_locally` warning）；Vitest **25 files / 284 tests passed**（1.52s） |
 | `openapi`（`scripts/openapi-check.sh`） | OK | `[openapi] contract up to date`；重新生成 `docs/openapi.json` 与 `web/src/lib/api/schema.ts` 后无差异（`OPENAPI_EXIT=0`） |
 | `replay`（`scripts/replay-smoke.sh`） | OK | `alerts=4 errors=3` |
-| `clickhouse`（`cargo test --workspace --test clickhouse_migrate -- --ignored`） | OK | **6 passed / 0 failed**（18.56s），独立测试库自动清理 |
-| `e2e`（Playwright） | OK | **11 passed**（42.3s）；临时库 `sentinel_p3_e2e_83b3bfae` 已 drop、`/tmp/sentinel-e2e-run-faOriL` 已删 |
+| `clickhouse`（`cargo test --workspace --test clickhouse_migrate -- --ignored`） | OK | **6 passed / 0 failed**（19.74s），独立测试库自动清理 |
+| `e2e`（Playwright） | OK | **11 passed**（41.2s）；临时库 `sentinel_p3_e2e_670dc5fb` 已 drop、`/tmp/sentinel-e2e-run-2RsDdM` 已删 |
 | `geoip` | **SKIP** | 未设置 `SENTINEL_GEOIP_TEST_DIR`，环境无 `.mmdb` fixture；非失败 |
-| `embed`（WebUI build + `cargo build --release -p sentinel`） | OK | release 构建 `1m 38s`；内嵌资源 `_app/immutable/entry/start.P5skT3ZQ.js` 校验通过 |
+| `embed`（WebUI build + `cargo build --release -p sentinel`） | OK | release 构建 `1m 40s`；内嵌资源 `_app/immutable/entry/start.B_oHcLaM.js` 校验通过 |
 
 无 FAIL，无需失败重跑。另单独运行（输出保存在服务器 `target/uat/supply-sbom.log`）：
 
@@ -226,18 +230,18 @@ SENTINEL_TEST_CLICKHOUSE=1 bash scripts/ci.sh
 
 固定参数：
 
-- `SOURCE_DATE_EPOCH=1797491918`（`git show -s --format=%ct e2fa124` =
-  `2026-12-17 07:18:38 +0000`）
-- `SENTINEL_BUILD_COMMIT=e2fa1248816cce0155768123b02f476d6caba66c`
+- `SOURCE_DATE_EPOCH=1797493933`（`git show -s --format=%ct d5c7a2e` =
+  `2026-12-17 07:52:13 +0000`）
+- `SENTINEL_BUILD_COMMIT=d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98`
 
 构建命令（两次独立输出目录）：
 
 ```sh
-SOURCE_DATE_EPOCH=1797491918 \
-SENTINEL_BUILD_COMMIT=e2fa1248816cce0155768123b02f476d6caba66c \
+SOURCE_DATE_EPOCH=1797493933 \
+SENTINEL_BUILD_COMMIT=d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98 \
 bash scripts/package.sh --out target/dist/r1
-SOURCE_DATE_EPOCH=1797491918 \
-SENTINEL_BUILD_COMMIT=e2fa1248816cce0155768123b02f476d6caba66c \
+SOURCE_DATE_EPOCH=1797493933 \
+SENTINEL_BUILD_COMMIT=d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98 \
 bash scripts/package.sh --out target/dist/r2
 ```
 
@@ -245,27 +249,25 @@ bash scripts/package.sh --out target/dist/r2
 
 | 项目 | r1 | r2 |
 |---|---|---|
-| tarball sha256 | `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a` | `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a` |
-| tarball 大小 | 13,483,303 字节 | 13,483,303 字节 |
-| `bin/sentinel` sha256 | `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216` | 同左 |
+| tarball sha256 | `517106c8cf9aa9891f53304d3c6523b5f03aac3ab9a6b3b6ce0e0428453da523` | `517106c8cf9aa9891f53304d3c6523b5f03aac3ab9a6b3b6ce0e0428453da523` |
+| tarball 大小 | 13,483,167 字节 | 13,483,167 字节 |
+| `bin/sentinel` sha256 | `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd` | 同左 |
 
-**两次构建 tarball 与二进制 sha256 完全一致，可复现。** 文档/证据更新后又在
-最终工作树追加一次确认构建（`target/dist/r3`，`R3_EXIT=0`），tarball sha256
-仍为 `e641e967...53e02a`、大小 13,483,303 字节、二进制 sha256
-`62736a72...c50216`（日志服务器 `target/uat/final-package-build-r3.log`）。
-最终包 manifest：
-`version=1.0.0`、`build_commit=e2fa1248816cce0155768123b02f476d6caba66c`、
-`build_time=2026-12-17T07:18:38Z`、`source_date_epoch=1797491918`、
-`binary_size=41,006,984`；WebUI `asset_token=_app/immutable/entry/start.DY7Uh5WQ.js`、
-`file_count=52`、`tree_sha256=603a9ad31323544c86aa49932885b2e0f7cee3f927f701669a777172eff3111d`。
+**两次构建 tarball 与二进制 sha256 完全一致，可复现。** 文档/证据更新后在最终
+工作树追加确认构建（`target/dist/r3`，`R3_EXIT=0`），tarball sha256 仍为
+`517106c8...3da523`、大小 13,483,167 字节、二进制 sha256 `1de9e0b7...d8a92dd`
+（日志 `target/uat/final-package-build-r3.log`）。最终包 manifest：
+`version=1.0.0`、`build_commit=d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98`、
+`build_time=2026-12-17T07:52:13Z`、`source_date_epoch=1797493933`、
+`binary_size=41,006,984`；WebUI `asset_token=_app/immutable/entry/start.DfwkSHzy.js`、
+`file_count=52`、`tree_sha256=fd6cd60358377dec34c56dab187555be1969af531053d7c2147154d1f14e63c2`。
 
-- **首轮构建发现的入包文档泄露修复**：第一次双构建在 `package.sh` 的 host/build
-  path leak 扫描处失败，原因是 C 片更新的入包文档 `docs/SUPPLY_CHAIN.md` §7 出现
-  主机别名（命中 `scripts/lib/leak_scan.py` 的 build host alias 规则）。按最小改动
-  删去该别名（正文改为「在测试服务器（经 `scripts/remote.sh`…）」），随后上面的
-  两次完整构建均基于修复后的工作树重新执行并通过；这是本片唯一改动的入包文件，
-  未改代码/脚本/版本号。最终包因此不再与 `e2fa124` 的 `SUPPLY_CHAIN.md` 逐字一致，
-  特此记录。
+- **审查返工与源码树一致性**：Saturn 最终审查有条件通过，问题包括入包文档引用
+  具体证据 run 目录名（`smoke-4`）与旧 sha；D1 提交修正入包文档后，本阶段在
+  D1 干净工作树上重跑全量门禁、双构建与 smoke-6。最终包 `build_commit` 即 D1
+  `d5c7a2e...`，打包输入与 D1 完全一致、可从 D1 复现；D2 仅修改非入包文档
+  （本报告/UAT 证据/移交记录/CONTEXT），不改变发布包内容；本阶段未改任何入包
+  文件、代码、脚本或版本号。
 - **最终包定版路径**：`target/dist/sentinel-1.0.0-linux-x86_64.tar.gz` +
   `sentinel-1.0.0-linux-x86_64.tar.gz.sha256`（由 r1 复制钉版，sha256 同上）。
 - `sha256sum -c sentinel-1.0.0-linux-x86_64.tar.gz.sha256` → `<tarball>: OK`（exit 0）。
@@ -274,31 +276,31 @@ bash scripts/package.sh --out target/dist/r2
   required file modes OK、SHA256SUMS 36 files verified、manifest OK、host/build
   path scan OK、`--version` `sentinel 1.0.0`、config check valid、embedded WebUI
   OK、`systemd-analyze verify` + drop-in OK（完整输出见
-  `docs/uat-evidence/smoke-5/step-a.log` 与服务器 `target/uat/verify-package.log`）。
+  `docs/uat-evidence/smoke-6/step-a.log` 与服务器 `target/uat/verify-package.log`）。
 - `bash scripts/test-packaging.sh target/dist/sentinel-1.0.0-linux-x86_64.tar.gz`
   → exit 0，`all packaging negative tests passed`（服务器 `target/uat/test-packaging.log`）。
 
-### 7.3 最终包自动 UAT 重跑（smoke-5）
+### 7.3 最终包自动 UAT 重跑（smoke-6）
 
 ```sh
 SENTINEL_UAT_TARBALL=target/dist/sentinel-1.0.0-linux-x86_64.tar.gz \
-SENTINEL_UAT_EVIDENCE_DIR=target/uat/evidence/smoke-5 \
+SENTINEL_UAT_EVIDENCE_DIR=target/uat/evidence/smoke-6 \
 bash scripts/uat-smoke.sh
 ```
 
 - 退出码 **0**；`overall: PASS (pass=11 fail=0 skip=0)`，`incomplete=false`、
-  `interrupted=false`、`missing_steps=[]`；步骤 a–k 全部 PASS（a 3s、b 1s、c 1s、
-  d 2s、e 0s、f 1s、g 3s、h 1s、i 1s、j 26s、k 0s），开始约
-  `2026-12-17T07:39:48Z`，汇总 `2026-12-17T07:40:27Z`。
-- 临时库 `sentinel_uat_209259d9a0`，结束时 `DROP DATABASE` 并校验消失；
+  `interrupted=false`、`missing_steps=[]`；步骤 a–k 全部 PASS（a 4s、b 1s、c 1s、
+  d 1s、e 1s、f 1s、g 3s、h 1s、i 0s、j 25s、k 1s），开始约
+  `2026-12-17T08:11:23Z`，汇总 `2026-12-17T08:12:02Z`。
+- 临时库 `sentinel_uat_7446db2220`，结束时 `DROP DATABASE` 并校验消失；
   `cleanup.json`：`db_dropped=true`、`db_drop_verified=true`、`work_removed=true`、
   `processes_ok=true`、`drill_started=true`、`drill_temp_dirs_checked=["/tmp/opencode"]`、
   `drill_temp_dirs_leftovers=[]`、`drill_containers_checked="checked"`、
   `drill_containers_leftovers=[]`、`cleanup_failed=false`。
-- 证据：服务器原始运行目录 `target/uat/evidence/smoke-5/`（50 文件，目录 0700 /
-  文件 0600）；脱敏副本 `docs/uat-evidence/smoke-5/`（50 文件，普通仓库权限
+- 证据：服务器原始运行目录 `target/uat/evidence/smoke-6/`（50 文件，目录 0700 /
+  文件 0600）；脱敏副本 `docs/uat-evidence/smoke-6/`（50 文件，普通仓库权限
   0644）；凭据扫描未发现明文口令/token/cookie/私钥（唯一命中为 WebUI
-  `asset_token` 字段名，非凭据）。B 片中间证据 `smoke-4`（48 文件）已从工作树
+  `asset_token` 字段名，非凭据）。历史中间证据 `smoke-4`/`smoke-5` 已从工作树
   删除，git 历史保留；详见 `docs/UAT_EVIDENCE.md`。
 
 ### 7.4 清理与边界确认
@@ -309,14 +311,14 @@ bash scripts/uat-smoke.sh
   ClickHouse `system.databases` 无 `sentinel_uat_*`/`sentinel_p4_*` 临时库，
   主库 `sentinel` 12 张表未被触碰，`ch-dev` 容器未重建或修改。
 - **保留**：服务器 `target/dist/sentinel-1.0.0-linux-x86_64.tar.gz` + `.sha256`
-  定版包（sha256 `e641e967...53e02a`）、`target/uat/evidence/smoke-5` 原始证据与
+  定版包（sha256 `517106c8...3da523`）、`target/uat/evidence/smoke-6` 原始证据与
   各门禁/构建日志；`target/dist/r1`/`r2`/`r3` 双构建/确认构建临时输出已清理；临时
   库/容器/进程/目录已清理。
 - **诚实边界**：验收签字仍待用户按 `docs/UAT.md` §10 填写；M1–M9 真实环境项
   （SPAN 5 天、24h soak、300 Mbps、真实 root systemd、真实规则更新/回滚、GeoIP
   fixture/真实库、浏览器人工、Docker 完整链路、目标环境备份/外部 syslog）未验证，
-  不因自动门禁或 smoke-5 记为通过；`geoip` stage 因无 fixture SKIP；ClickHouse
-  无独立 server 配置模板（见 §3 #5）；最终三轨审查由后续流程记录。
+  不因自动门禁或 smoke-6 记为通过；`geoip` stage 因无 fixture SKIP；ClickHouse
+  无独立 server 配置模板（见 §3 #5）；最终三轨复审通过（见 §8.1）。
 
 ## 8. 审查结论、限制与待用户拍板清单
 
@@ -328,8 +330,11 @@ bash scripts/uat-smoke.sh
   包括文档/命令方法、权限与 token 分工、规则许可核对路径、证据脱敏与
   `smoke-4` 纳入、trap/cleanup/退出码语义与 `backup-drill` 无口令 argv 等
   （记录见 `CONTEXT.md` P5 B 片）。
-- **D 片（最终门禁与定版发布包）**：最终三轨审查见 D 片审查记录（由后续最终审查
-  补充结论与时间）；本报告不预判最终复审结论。
+- **D 片（最终门禁与定版发布包）**：Saturn 最终审查有条件通过后，D1 提交修正
+  入包文档引用具体证据 run 名/旧 sha 等问题，并基于 D1 重跑全量门禁、双构建与
+  smoke-6、更新非入包记录。**最终三轨复审（Saturn）通过，无 blocker**（2026-12-17；
+  非阻塞提醒不影响交付）。UAT 签字仍待用户按 `docs/UAT.md` §10 填写，M1–M9
+  真实环境项仍未验证，未因本复审记为通过。
 
 ### 8.2 未验证/限制项与规避
 

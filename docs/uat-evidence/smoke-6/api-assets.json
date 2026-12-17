@@ -1,0 +1,26 @@
+{
+  "asset": {
+    "asset_type": "network",
+    "criticality": "high",
+    "description": "UAT synthetic asset",
+    "group": "uat-dmz",
+    "id": "89739b15-7140-4668-b600-c34570ef05a9",
+    "name": "uat-web",
+    "networks": [
+      {
+        "cidr": "198.51.100.0/24",
+        "id": "249b7f39-0bb4-40d0-a30e-072cafd969cc",
+        "note": "UAT synthetic network"
+      }
+    ],
+    "owner": "uat",
+    "tags": [
+      "uat"
+    ]
+  },
+  "network": {
+    "cidr": "198.51.100.0/24",
+    "id": "26f52ea3-b597-4a45-a958-f2bea60a4dac",
+    "note": "UAT synthetic network"
+  }
+}

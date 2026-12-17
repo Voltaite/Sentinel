@@ -1,0 +1,39 @@
+{
+  "binary_path": "/tmp/opencode/sentinel-uat.SqRBrf/pkg/sentinel-1.0.0-linux-x86_64/bin/sentinel",
+  "binary_sha256": "1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd",
+  "expected_version": "1.0.0",
+  "fallback_bin": false,
+  "manifest": {
+    "package": {
+      "archive": "sentinel-1.0.0-linux-x86_64.tar.gz",
+      "format": "tar.gz",
+      "name": "sentinel",
+      "target": "linux-x86_64",
+      "version": "1.0.0"
+    },
+    "schema_version": 1,
+    "sentinel": {
+      "binary": "bin/sentinel",
+      "binary_sha256": "1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd",
+      "binary_size": 41006984,
+      "build_commit": "d5c7a2e3d064d60ea5ebd87eb64afd0c6fa61b98",
+      "build_time": "2026-12-17T07:52:13Z",
+      "source_date_epoch": 1797493933,
+      "version": "1.0.0"
+    },
+    "web": {
+      "asset_token": "_app/immutable/entry/start.DfwkSHzy.js",
+      "file_count": 52,
+      "version": "1.0.0+1797493933"
+    }
+  },
+  "mode": "package",
+  "schema": "sentinel-uat-package/v1",
+  "sidecar": "/home/debian/work/sentinel-p1/target/dist/sentinel-1.0.0-linux-x86_64.tar.gz.sha256",
+  "sidecar_sha256": "08c72f534d1487731e24560bb761a5be23198cf4c43f74cef77388753fd0ce2e",
+  "tarball": "/home/debian/work/sentinel-p1/target/dist/sentinel-1.0.0-linux-x86_64.tar.gz",
+  "tarball_sha256": "517106c8cf9aa9891f53304d3c6523b5f03aac3ab9a6b3b6ce0e0428453da523",
+  "version": "1.0.0",
+  "version_matches": true,
+  "version_string": "sentinel 1.0.0"
+}

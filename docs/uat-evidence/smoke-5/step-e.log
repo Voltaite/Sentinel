@@ -1,3 +1,0 @@
-created CLI users: admin, analyst, viewer (random passwords in 0600 files, never printed)
-serve serve1 ready pid=2017669 port=54821 health=/home/debian/work/sentinel-p1/target/uat/evidence/smoke-5/health-serve1.json
-health: {"status":"ok","version":"1.0.0","clickhouse":"ok","schema_ready":true,"uptime_seconds":0}
