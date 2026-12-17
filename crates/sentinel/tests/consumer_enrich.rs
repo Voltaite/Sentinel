@@ -26,16 +26,17 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 
-fn fixture_alert_line() -> String {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/eve/alert.jsonl"
-    );
+fn fixture_line(name: &str) -> String {
+    let path = format!("{}/../../fixtures/eve/{name}", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(path).expect("fixture is readable");
     text.lines()
         .find(|line| !line.trim().is_empty())
         .expect("fixture has a line")
         .to_owned()
+}
+
+fn fixture_alert_line() -> String {
+    fixture_line("alert.jsonl")
 }
 
 /// Stamp the event with "now": the consumer writes the recorded EVE time, and
@@ -90,6 +91,29 @@ async fn wait_for_socket(path: &std::path::Path) {
         "the consumer did not create the EVE socket at {}",
         path.display()
     );
+}
+
+async fn connect_with_retry(path: &std::path::Path) -> UnixStream {
+    for _ in 0..100 {
+        if let Ok(stream) = UnixStream::connect(path).await {
+            return stream;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "could not connect to the consumer EVE socket at {}",
+        path.display()
+    );
+}
+
+async fn wait_for_eve_connected(telemetry: &Telemetry, expected: bool) {
+    for _ in 0..100 {
+        if telemetry.snapshot().await.eve_connected == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("EVE connection state did not become {expected}");
 }
 
 #[tokio::test]
@@ -192,5 +216,91 @@ async fn the_consumer_enriches_an_alert_before_queueing_it() {
         .await
         .expect("the consumer stops")
         .expect("the consumer task did not panic");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_consumer_reconnects_after_the_eve_connection_closes() {
+    let dir = temp_dir("reconnect");
+    let config = config(&dir);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    drop(store);
+
+    let (sender, mut receiver) = mpsc::channel(16);
+    let telemetry = Arc::new(Telemetry::new(16));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let consumer = tokio::spawn(consumer::run(
+        Arc::new(config.clone()),
+        sender,
+        Arc::clone(&telemetry),
+        stop_rx,
+    ));
+    wait_for_socket(&config.suricata.eve_socket).await;
+
+    // First Suricata connection: connected -> alert row arrives.
+    let mut first = connect_with_retry(&config.suricata.eve_socket).await;
+    wait_for_eve_connected(&telemetry, true).await;
+    first
+        .write_all(format!("{}\n", timestamp_now(&fixture_alert_line())).as_bytes())
+        .await
+        .unwrap();
+    first.flush().await.unwrap();
+    let row = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("first alert queued")
+        .expect("queue open");
+    assert!(matches!(row, TableRow::Alert(_)));
+    assert!(telemetry.snapshot().await.last_event_at.is_some());
+
+    // Suricata closes the socket: state flips to false while waiting.
+    drop(first);
+    wait_for_eve_connected(&telemetry, false).await;
+
+    // Reconnect: state returns to true and events resume.
+    let mut second = connect_with_retry(&config.suricata.eve_socket).await;
+    wait_for_eve_connected(&telemetry, true).await;
+    second
+        .write_all(format!("{}\n", timestamp_now(&fixture_alert_line())).as_bytes())
+        .await
+        .unwrap();
+    second.flush().await.unwrap();
+    let row = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("alert after reconnect queued")
+        .expect("queue open");
+    assert!(matches!(row, TableRow::Alert(_)));
+
+    // A stats event on the new connection reaches telemetry (lag included).
+    let stats = timestamp_now(&fixture_line("stats.jsonl"));
+    second
+        .write_all(format!("{stats}\n").as_bytes())
+        .await
+        .unwrap();
+    second.flush().await.unwrap();
+    let row = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("stats row queued")
+        .expect("queue open");
+    assert!(matches!(row, TableRow::Stats(_)));
+    let snapshot = telemetry.snapshot().await;
+    assert!(snapshot.eve_connected);
+    let capture = snapshot.capture.expect("stats recorded in telemetry");
+    assert_eq!(capture.kernel_packets, 152_340);
+    assert_eq!(capture.kernel_drops, 0);
+    assert!(
+        capture.eve_lag_ms < 5_000,
+        "stats event lag should be small for a just-stamped fixture: {}",
+        capture.eve_lag_ms
+    );
+
+    let _ = stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), consumer)
+        .await
+        .expect("the consumer stops")
+        .expect("the consumer task did not panic");
+    drop(second);
     std::fs::remove_dir_all(&dir).unwrap();
 }

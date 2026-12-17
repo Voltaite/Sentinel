@@ -217,6 +217,20 @@ async fn extracts_reuses_and_retains_a_flow_capture() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&first.path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "captures are owner-only");
+        let mut dir = first.path.parent();
+        while let Some(path) = dir {
+            let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "capture directory {} must be owner-only",
+                path.display()
+            );
+            if path == flows.as_path() {
+                break;
+            }
+            dir = path.parent();
+        }
     }
 
     let packets = scan(&first.path);
@@ -265,6 +279,7 @@ async fn extracts_reuses_and_retains_a_flow_capture() -> Result<()> {
     // Retention with a tiny budget removes both the file and its rows.
     let retention_settings = RetentionSettings {
         flows_dir: flows.clone(),
+        configured_flows_dir: None,
         retention_days: 3650,
         max_bytes: 1,
         disk_high_watermark: 1.0,
