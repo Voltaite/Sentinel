@@ -1,0 +1,33 @@
+# Optional local container deployment for Sentinel (documentation aid; the
+# primary deployment is systemd + scripts/install.sh).
+#
+# Build the verified release tarball first, then from the repository root:
+#   scripts/package.sh
+#   SENTINEL_VERSION=0.1.0 docker compose -f packaging/docker-compose.yml up --build -d
+#
+# ClickHouse and Suricata are not part of this compose file: point
+# /etc/sentinel/sentinel.toml at your ClickHouse (mount a custom config below)
+# and connect the container to the host capture setup if needed. The published
+# port is bound to loopback only; put a TLS reverse proxy in front for remote
+# access (cookie_secure is true by default).
+services:
+  sentinel:
+    build:
+      context: ..
+      dockerfile: packaging/Dockerfile
+      args:
+        SENTINEL_VERSION: ${SENTINEL_VERSION:-0.1.0}
+        SENTINEL_TARBALL: ${SENTINEL_TARBALL:-sentinel-0.1.0-linux-x86_64.tar.gz}
+        SENTINEL_REVISION: ${SENTINEL_BUILD_COMMIT:-unknown}
+    image: sentinel:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - sentinel-data:/var/lib/sentinel
+      - sentinel-logs:/var/log/sentinel
+      # - ./sentinel.toml:/etc/sentinel/sentinel.toml:ro
+
+volumes:
+  sentinel-data:
+  sentinel-logs:

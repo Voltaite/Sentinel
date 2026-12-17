@@ -1,0 +1,5 @@
+*
+!target/dist/sentinel-*-linux-x86_64.tar.gz
+!target/dist/sentinel-*-linux-x86_64.tar.gz.sha256
+!scripts/lib/archive_check.py
+!packaging/Dockerfile
