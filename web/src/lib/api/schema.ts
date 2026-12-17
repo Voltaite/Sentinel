@@ -410,8 +410,10 @@ export interface paths {
         };
         /**
          * Download the extracted capture of one flow as `.pcap.zst`.
-         * @description The file is read from `pcap.flows_dir`; the stored path is canonicalised
-         *     and must stay inside that directory, so a tampered `pcap` row cannot serve
+         * @description The file is read from `pcap.flows_dir`. New captures store absolute
+         *     `pcap.path` values; historical relative rows are resolved against the
+         *     process working directory (the pre-P4 behaviour) and must still resolve
+         *     inside the canonical `flows_dir`, so a tampered row cannot serve
          *     `/etc/passwd`. Downloading is audited in `audit_log`.
          */
         get: operations["download_pcap"];
@@ -733,6 +735,13 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description One active operational alert (PLAN.md §6.12). */
+        ActiveAlert: {
+            /** @description Stable alert code, e.g. `kernel_drops` or `disk_high`. */
+            code: string;
+            /** @description Human-readable explanation with the observed values. */
+            message: string;
+        };
         /** @description One alert row. */
         AlertItem: {
             /** @description Suricata action (`allowed`, `blocked`, ...). */
@@ -1014,11 +1023,34 @@ export interface components {
         CaptureStatus: {
             /**
              * Format: int64
+             * @description Bandwidth in bits per second; always `null` because Suricata decoder
+             *     byte counters are not mapped into `sensor_stats` or telemetry.
+             */
+            bandwidth_bps?: number | null;
+            /**
+             * Format: int32
+             * @description `sensor_stats.clickhouse_parts` column value from the latest stats
+             *     record (currently always `0`; the pipeline does not observe it there).
+             */
+            clickhouse_parts?: number | null;
+            /**
+             * Format: int64
              * @description Decode errors.
              */
             decode_errors: number;
             /** @description Whether the EVE socket is connected. */
             eve_connected: boolean;
+            /**
+             * Format: int64
+             * @description `sensor_stats.eve_events` from the latest stats record; `null` before
+             *     the first record.
+             */
+            eve_events?: number | null;
+            /**
+             * Format: int32
+             * @description `sensor_stats.insert_queue_depth` from the latest stats record.
+             */
+            insert_queue_depth?: number | null;
             /** @description Interface Suricata captures on. */
             interface: string;
             /**
@@ -1046,6 +1078,45 @@ export interface components {
              *     first one.
              */
             uptime_seconds: number;
+        };
+        /** @description One ClickHouse disk row (`system.disks`). */
+        ClickHouseDiskReport: {
+            /**
+             * Format: int64
+             * @description Free space in bytes.
+             */
+            free_bytes: number;
+            /** @description Disk name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Total space in bytes.
+             */
+            total_bytes: number;
+            /**
+             * Format: int64
+             * @description Used space in bytes (`total - free`, saturated).
+             */
+            used_bytes: number;
+        };
+        /** @description ClickHouse `system.parts`/`system.disks` metrics. */
+        ClickHouseStorageReport: {
+            /** @description Rows from `system.disks`; `None` when the query failed/was denied. */
+            disks?: components["schemas"]["ClickHouseDiskReport"][] | null;
+            /** @description Why a metric is unavailable. */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description Active parts in the configured database.
+             */
+            parts_active?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes on disk for active parts in the configured database.
+             */
+            parts_bytes?: number | null;
+            /** @description `ok`, `partial` or `not_collected`. */
+            status: string;
         };
         /** @description `GET /api/v1/dashboard` response. */
         DashboardResponse: {
@@ -1098,6 +1169,76 @@ export interface components {
              * @example 2026-12-15T00:00:00.000000Z
              */
             to: string;
+        };
+        /** @description Filesystem usage of the sensor data directory. */
+        DiskStatus: {
+            /**
+             * Format: double
+             * @description Alert threshold percentage from `pcap.disk_high_watermark`.
+             */
+            alert_threshold_percent: number;
+            /**
+             * Format: int64
+             * @description Bytes available.
+             */
+            free_bytes: number;
+            /** @description Path whose filesystem was measured. */
+            path: string;
+            /**
+             * Format: int64
+             * @description Filesystem size in bytes.
+             */
+            total_bytes: number;
+            /**
+             * Format: int64
+             * @description Bytes in use.
+             */
+            used_bytes: number;
+            /**
+             * Format: double
+             * @description Used percentage in `0..=100`.
+             */
+            used_percent: number;
+        };
+        /**
+         * @description Used filesystem target shared by CLI and `/api/v1/sensor`.
+         *
+         *     `paths.data_dir` and `pcap.flows_dir` are sampled; targets on the same
+         *     `df` filesystem are merged into one entry whose `paths` lists every
+         *     configured path on that filesystem.
+         */
+        DiskTargetStatus: {
+            /** @description Why `df -Pk` failed for these paths. */
+            error?: string | null;
+            /** @description `df -Pk` filesystem column, when available. */
+            filesystem?: string | null;
+            /**
+             * Format: int64
+             * @description Bytes available.
+             */
+            free_bytes?: number | null;
+            /** @description Configured paths measured on this filesystem. */
+            paths: string[];
+            /**
+             * Format: double
+             * @description Alert threshold ratio from `pcap.disk_high_watermark`.
+             */
+            threshold_ratio: number;
+            /**
+             * Format: int64
+             * @description Filesystem size in bytes.
+             */
+            total_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes in use.
+             */
+            used_bytes?: number | null;
+            /**
+             * Format: double
+             * @description Used percentage in `0..=100`.
+             */
+            used_percent?: number | null;
         };
         /** @description Machine readable error code plus a human readable message. */
         ErrorDetail: {
@@ -1445,6 +1586,23 @@ export interface components {
             /** @description `users.username`. */
             username: string;
         };
+        /** @description Flow/stream memcap availability. */
+        MemcapReport: {
+            /**
+             * Format: int64
+             * @description Flow memcap, if collected.
+             */
+            flow?: number | null;
+            /** @description Explanation of the missing value. */
+            note: string;
+            /** @description Always `not_collected` until the stats mapping stores memcap. */
+            status: string;
+            /**
+             * Format: int64
+             * @description Stream memcap, if collected.
+             */
+            stream?: number | null;
+        };
         /** @description One `pcap` row. */
         PcapItem: {
             /** @description Timestamp of the first packet in the file. */
@@ -1711,6 +1869,28 @@ export interface components {
             /** @description Version the attempt produced or targeted. */
             version?: string | null;
         };
+        /** @description Summary of the rules status file, shared by the CLI and `/api/v1/sensor`. */
+        RulesSummary: {
+            /** @description Version `current` points at. */
+            current_version?: string | null;
+            /** @description Set when the status file or `current` link could not be read. */
+            error?: string | null;
+            /** @description Last failure reason from the status file. */
+            last_error?: string | null;
+            /** @description When the last attempt finished, RFC 3339. */
+            last_update_at?: string | null;
+            /** @description Last attempt message. */
+            last_update_message?: string | null;
+            /** @description `success`, `partial`, `failed`, `error` or `rolled-back`. */
+            last_update_status?: string | null;
+            /** @description `true` when the last attempt was a successful manual rollback. */
+            last_update_was_manual_rollback: boolean;
+            /**
+             * Format: int64
+             * @description Rules in the current version manifest (0 when no version exists).
+             */
+            loaded_count: number;
+        };
         /**
          * @description Sankey graph for top attack relations:
          *     source -> event type -> target -> asset group.
@@ -1757,17 +1937,53 @@ export interface components {
         Scope: "read" | "write";
         /** @description `GET /api/v1/sensor` response. */
         SensorResponse: {
+            /** @description Active operational alerts (PLAN.md §6.12). */
+            alerts: components["schemas"]["ActiveAlert"][];
             /** @description Capture engine and the latest Suricata counters. */
             capture: components["schemas"]["CaptureStatus"];
+            /**
+             * Format: double
+             * @description Average packets/s over the interval between the two most recent
+             *     Suricata `stats` records (a window average, not instantaneous pps);
+             *     `null` until two records have been seen.
+             */
+            capture_pps?: number | null;
             /** @description ClickHouse database the sensor writes to. */
             clickhouse_database: string;
+            /** @description ClickHouse `system.parts` / `system.disks` metrics. */
+            clickhouse_storage: components["schemas"]["ClickHouseStorageReport"];
+            disk?: components["schemas"]["DiskStatus"] | null;
+            /** @description Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`. */
+            disks: components["schemas"]["DiskTargetStatus"][];
+            /**
+             * Format: int32
+             * @description EVE lag from the latest `stats` event in milliseconds; `null` before
+             *     the first stats record.
+             */
+            eve_lag_ms?: number | null;
             /** @description Configured `sensor.id`. */
             id: string;
             /** @description Resident pipeline counters. */
             ingest: components["schemas"]["IngestStatus"];
             /** @description Configured `sensor.interface` (or `capture.interface` when set). */
             interface: string;
+            /**
+             * @description Whether the capture interface is up according to sysfs; `null` when
+             *     the state could not be read in time.
+             */
+            interface_up?: boolean | null;
+            /**
+             * @description Time the EVE consumer last accepted any event, RFC 3339; `null` before
+             *     the first event.
+             */
+            last_event_at?: string | null;
+            /**
+             * @description Flow/stream memcap status; `not_collected` while the schema has no
+             *     memcap columns.
+             */
+            memcap: components["schemas"]["MemcapReport"];
             pcap?: components["schemas"]["PcapStatus"] | null;
+            rules?: components["schemas"]["RulesSummary"] | null;
             /** @description Spool directory pressure and drop counters. */
             spool: components["schemas"]["SpoolStatus"];
             /** @description ClickHouse reachability and schema state. */

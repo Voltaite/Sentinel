@@ -429,16 +429,31 @@ pub async fn set_password(
     })
 }
 
-/// Password length policy shared by the user CLI (`0` disables the check).
+/// Password policy shared by the user CLI (`min_length = 0` disables the
+/// length and weak-password checks).
+///
+/// Empty and whitespace-only passwords are always refused, including when
+/// `min_length = 0`. Otherwise the configured minimum length is enforced
+/// first; obviously weak passwords (common words with trivial suffixes or
+/// simple leet substitutions, single-character repeats, repeated patterns,
+/// pure ascending/descending runs) are rejected on top of it.
 pub fn check_password_policy(password: &str, min_length: u32) -> Result<(), AuthError> {
-    if password.is_empty() {
+    if password.trim().is_empty() {
         return Err(AuthError::BadRequest(
-            "password must not be empty".to_owned(),
+            "password must not be empty or whitespace-only".to_owned(),
         ));
     }
-    if min_length > 0 && password.chars().count() < min_length as usize {
+    if min_length == 0 {
+        return Ok(());
+    }
+    if password.chars().count() < min_length as usize {
         return Err(AuthError::BadRequest(format!(
             "password must be at least {min_length} characters"
+        )));
+    }
+    if let Some(reason) = password::weak_password_reason(password) {
+        return Err(AuthError::BadRequest(format!(
+            "password is too weak: {reason}"
         )));
     }
     Ok(())
@@ -1148,6 +1163,51 @@ mod tests {
         assert!(check_password_policy("long-enough", 8).is_ok());
         assert!(check_password_policy("x", 0).is_ok());
         assert!(check_password_policy("", 0).is_err());
+    }
+
+    #[test]
+    fn whitespace_only_passwords_are_always_rejected() {
+        for (password, min_length) in [
+            ("", 0),
+            (" ", 0),
+            ("        ", 0),
+            ("\t\n", 0),
+            ("        ", 8),
+            ("\t\n\r ", 8),
+        ] {
+            let error = check_password_policy(password, min_length)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("empty") || error.contains("whitespace"),
+                "{password:?} min={min_length}: {error}"
+            );
+        }
+        // `min_length = 0` still disables the length and weak-password checks
+        // for non-blank passwords.
+        assert!(check_password_policy("password", 0).is_ok());
+        assert!(check_password_policy("x", 0).is_ok());
+    }
+
+    #[test]
+    fn password_policy_rejects_obvious_weak_passwords() {
+        for weak in [
+            "password",
+            "password1!",
+            "P@ssw0rd",
+            "p@ssw0rd!",
+            "12345678",
+            "qwertyuiop",
+            "sentinel",
+            "aaaaaaaa",
+            "abababab",
+            "abcdefgh",
+        ] {
+            let error = check_password_policy(weak, 8).unwrap_err().to_string();
+            assert!(error.contains("weak"), "{weak:?}: {error}");
+        }
+        assert!(check_password_policy("correct horse battery staple", 8).is_ok());
+        assert!(check_password_policy("Tz9#vK2mQp7!long", 8).is_ok());
     }
 
     #[test]

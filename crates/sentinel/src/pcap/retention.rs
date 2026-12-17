@@ -14,7 +14,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -34,8 +33,12 @@ pub const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 /// Retention keys copied out of `[pcap]` at startup.
 #[derive(Debug, Clone)]
 pub struct RetentionSettings {
-    /// Directory holding `YYYY/MM/DD/<flow>.pcap.zst`.
+    /// Directory holding `YYYY/MM/DD/<flow>.pcap.zst`, absolutised.
     pub flows_dir: PathBuf,
+    /// `pcap.flows_dir` exactly as configured when it was relative, used to
+    /// delete historical relative `pcap.path` rows (pre-P4 rows stored the
+    /// configured relative path verbatim).
+    pub configured_flows_dir: Option<PathBuf>,
     /// Files older than this many days are deleted (0 deletes everything).
     pub retention_days: u32,
     /// Total size budget for `flows_dir`.
@@ -49,7 +52,9 @@ impl RetentionSettings {
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
         Self {
-            flows_dir: config.pcap.flows_dir.clone(),
+            flows_dir: super::absolute_flows_dir(&config.pcap.flows_dir),
+            configured_flows_dir: (!config.pcap.flows_dir.is_absolute())
+                .then(|| config.pcap.flows_dir.clone()),
             retention_days: config.pcap.retention_days,
             max_bytes: config.pcap.max_bytes,
             disk_high_watermark: config.pcap.disk_high_watermark,
@@ -162,14 +167,19 @@ pub async fn run_once(
     }
 
     for file in files.iter().filter(|file| delete.contains(&file.path)) {
-        let path_string = file.path.to_string_lossy().into_owned();
-        if let Err(err) = index.delete_path(path_string).await {
+        let mut row_failure = false;
+        for alias in deletion_aliases(settings, &file.path) {
+            if let Err(err) = index.delete_path(alias).await {
+                row_failure = true;
+                warn!(
+                    target: "sentinel::pcap",
+                    "cannot delete pcap rows for {}: {err:#}",
+                    file.path.display()
+                );
+            }
+        }
+        if row_failure {
             summary.index_failures += 1;
-            warn!(
-                target: "sentinel::pcap",
-                "cannot delete pcap rows for {}: {err:#}",
-                file.path.display()
-            );
         }
         match fs::remove_file(&file.path) {
             Ok(()) => {
@@ -249,6 +259,29 @@ pub async fn run_loop(
     }
 }
 
+/// Every stored `pcap.path` spelling that can refer to `file`: the absolute
+/// path written by current extractors, the path relative to the absolute
+/// `flows_dir`, and the relative path produced by a historical relative
+/// `pcap.flows_dir`. Deleting all aliases avoids orphan rows after retention.
+fn deletion_aliases(settings: &RetentionSettings, path: &Path) -> Vec<String> {
+    let mut aliases = vec![path.to_string_lossy().into_owned()];
+    if let Ok(relative) = path.strip_prefix(&settings.flows_dir)
+        && !relative.as_os_str().is_empty()
+    {
+        let relative_text = relative.to_string_lossy().into_owned();
+        if !aliases.contains(&relative_text) {
+            aliases.push(relative_text);
+        }
+        if let Some(configured) = &settings.configured_flows_dir {
+            let legacy = configured.join(relative).to_string_lossy().into_owned();
+            if !aliases.contains(&legacy) {
+                aliases.push(legacy);
+            }
+        }
+    }
+    aliases
+}
+
 /// All `*.pcap.zst` files below `flows_dir`, at most a few directories deep.
 fn collect(flows_dir: &Path) -> std::io::Result<Vec<CaptureFile>> {
     let mut files = Vec::new();
@@ -302,21 +335,19 @@ impl DiskUsage {
 
 /// `df -Pk` for the filesystem holding `path` (POSIX output, 1024-byte blocks).
 fn disk_usage(path: &Path) -> Option<DiskUsage> {
-    let output = Command::new("df").arg("-Pk").arg(path).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_df(&String::from_utf8_lossy(&output.stdout))
+    crate::observe::disk_usage(path)
+        .ok()
+        .map(|usage| DiskUsage {
+            total: usage.total_bytes,
+            used: usage.used_bytes,
+        })
 }
 
+#[cfg(test)]
 fn parse_df(text: &str) -> Option<DiskUsage> {
-    let line = text.lines().nth(1)?;
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    let blocks = fields.get(1)?.parse::<u64>().ok()?;
-    let used = fields.get(2)?.parse::<u64>().ok()?;
-    Some(DiskUsage {
-        total: blocks.saturating_mul(1024),
-        used: used.saturating_mul(1024),
+    crate::observe::parse_df(text).map(|usage| DiskUsage {
+        total: usage.total_bytes,
+        used: usage.used_bytes,
     })
 }
 
@@ -373,10 +404,20 @@ mod tests {
     fn settings(dir: &Path) -> RetentionSettings {
         RetentionSettings {
             flows_dir: dir.to_path_buf(),
+            configured_flows_dir: None,
             retention_days: 3650,
             max_bytes: u64::MAX,
             disk_high_watermark: 1.0,
         }
+    }
+
+    #[test]
+    fn relative_flows_dir_becomes_absolute_in_retention_settings() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.pcap.flows_dir = PathBuf::from("relative-retention-flows");
+        let settings = RetentionSettings::from_config(&config);
+        assert_eq!(settings.flows_dir, cwd.join("relative-retention-flows"));
     }
 
     #[tokio::test]
@@ -394,10 +435,14 @@ mod tests {
         assert_eq!(summary.age_files, 1);
         assert!(!old.exists());
         assert!(young.exists());
-        assert_eq!(
-            index.deleted.lock().unwrap().as_slice(),
-            &[old.to_string_lossy().into_owned()]
-        );
+        let mut deleted = index.deleted.lock().unwrap().clone();
+        deleted.sort();
+        let mut expected = vec![
+            old.to_string_lossy().into_owned(),
+            "2020/01/01/1.pcap.zst".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(deleted, expected, "absolute and relative aliases both go");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -434,6 +479,28 @@ mod tests {
         assert_eq!(usage.total, 1_000_000 * 1024);
         assert_eq!(usage.used, 800_000 * 1024);
         assert!((usage.ratio() - 0.8).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn historical_relative_rows_for_a_relative_flows_dir_are_removed() {
+        let dir = temp_dir("legacy-relative");
+        let old = capture(&dir, "2020/01/01", 9, 100, Duration::from_secs(40 * 86_400));
+        let index = MemoryIndex::default();
+        let metrics = PcapMetrics::default();
+        let mut settings = settings(&dir);
+        settings.configured_flows_dir = Some(PathBuf::from("relative/pcap/flows"));
+        settings.retention_days = 30;
+
+        let summary = run_once(&settings, &index, &metrics).await.unwrap();
+        assert_eq!(summary.deleted_files, 1);
+        assert_eq!(summary.index_failures, 0);
+        assert!(!old.exists());
+        let deleted = index.deleted.lock().unwrap().clone();
+        assert!(deleted.contains(&old.to_string_lossy().into_owned()));
+        assert!(deleted.contains(&"2020/01/01/9.pcap.zst".to_owned()));
+        assert!(deleted.contains(&"relative/pcap/flows/2020/01/01/9.pcap.zst".to_owned()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

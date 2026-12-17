@@ -36,6 +36,24 @@ export function sourceStatusMeta(status: string): BadgeMeta {
 	}
 }
 
+/**
+ * License shown for a configured rule source (PLAN.md §9).
+ *
+ * Mirrors the backend's `rules::source::license_for` mapping so the rules page
+ * can display the real terms without an API field. ET Open is mixed BSD/GPLv2
+ * per rule file header; it must not be presented as a single license.
+ */
+export function sourceLicenseLabel(name: string): string {
+	if (name === 'et/open') return 'ET Open：BSD/GPLv2 混合（按规则文件头部）';
+	if (name === 'abuse.ch/feodotracker' || name === 'abuse.ch/sslbl-ja3') return 'CC0-1.0';
+	if (name === 'abuse.ch/urlhaus') {
+		return 'abuse.ch Terms of Use（公平使用；商业使用可能需订阅）';
+	}
+	if (name.startsWith('abuse.ch/')) return 'abuse.ch Terms of Use';
+	if (name === 'local') return '本地自定义规则';
+	return '未标注';
+}
+
 /** `RuleUpdateView.status` values from the backend. */
 export function updateStatusMeta(status: string): BadgeMeta {
 	switch (status) {

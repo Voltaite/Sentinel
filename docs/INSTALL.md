@@ -1,0 +1,263 @@
+# Sentinel 安装、卸载与首次启动
+
+本文说明如何从发布包安装 Sentinel、首次启动、卸载与目录权限。打包、校验与
+可复现构建见 `docs/PACKAGING.md`；升级与回滚见发布包内
+`/usr/share/doc/sentinel/UPGRADE.md` 和安装后的
+`/usr/lib/sentinel/scripts/upgrade.sh`、`rollback.sh`。
+
+发布包只包含 Sentinel 二进制、WebUI（已嵌入二进制）、systemd 单元与 drop-in、
+配置模板、规则覆盖模板、Suricata 配置模板、运维脚本与文档。Suricata 和
+ClickHouse 由系统包安装，Sentinel 只提供/安装自己的单元和资源配置 drop-in。
+
+## 1. 构建与校验发布包
+
+在仓库里生成发布包并校验（需要 `rust-toolchain.toml` 固定的工具链、pnpm 与
+Node 24，详见 `docs/PACKAGING.md`）：
+
+```sh
+scripts/package.sh
+scripts/verify-package.sh target/dist/sentinel-0.1.0-linux-x86_64.tar.gz
+```
+
+产物：
+
+```text
+target/dist/sentinel-<version>-linux-x86_64.tar.gz
+target/dist/sentinel-<version>-linux-x86_64.tar.gz.sha256
+```
+
+校验失败会返回非零。`verify-package.sh` 要求 sidecar 存在且为严格单行、文件名
+匹配；会检查归档成员安全（仅普通文件和目录、owner 0/0、无 symlink/hardlink/
+设备/FIFO、无绝对路径/`..`/重复名、无 setuid/组外写）、解包权限、`SHA256SUMS`、
+`manifest.json`、`bin/sentinel --version` 精确匹配、`config check`、内嵌 WebUI、
+主机路径泄漏扫描，以及工具存在时的 `systemd-analyze verify`。
+
+## 2. 安装
+
+### 从发布包安装
+
+tarball 安装必须先通过完整性校验：默认必须存在
+`<tarball>.sha256`（严格单行，文件名与 tarball 基名一致，hash 匹配）；
+`scripts/install.sh` 会拒绝缺失或不匹配的 sidecar，不会静默跳过。也可以显式用
+`--sha256 <64位hex>` 替代 sidecar。两种方式都会在解包前校验归档成员并拒绝
+symlink/hardlink/设备/FIFO、绝对路径、`..`、重复名、异常权限和超限条目。
+tarball 与 sidecar 会先以 no-follow/普通文件检查复制到本次运行的 0700 私有
+工作目录，后续所有 hash、sidecar、归档成员校验和解包都基于该私有副本；复制后
+替换原路径不会影响已校验/已解包内容。tarball 安装与归档校验需要 `python3`。
+
+```sh
+tar -xzf sentinel-0.1.0-linux-x86_64.tar.gz
+sudo bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/install.sh \
+    --from sentinel-0.1.0-linux-x86_64.tar.gz
+```
+
+也可以直接从仓库检出安装（先在仓库构建 release 二进制）：
+
+```sh
+scripts/package.sh
+sudo bash scripts/install.sh --from .
+```
+
+从解包目录或仓库根安装时，sidecar 不适用，脚本直接检查必需文件是普通文件
+且非 symlink。默认 `--from` 自动探测支持“仓库根”和“解包的发布包目录”；如果
+脚本是已安装副本（位于 `<prefix>/lib/sentinel/scripts/`），它不会把已安装系统
+当作包源，而是给出明确错误要求传入 `--from PATH`（升级请用 `scripts/upgrade.sh`
+或携带发布包重新安装）。
+
+`python3` 的用途：tarball 校验/解包、启用 systemd 时改写并校验单元文件、以及
+`--init-admin` 口令生成。目录源 + `--no-systemd` + 非管理员初始化时不需要
+python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任何目标文件前
+检查 python3 并明确报错。
+
+### 常用选项
+
+| 选项 | 说明 |
+|---|---|
+| `--from PATH` | tarball、解包目录或仓库根；默认按脚本所在位置自动探测 |
+| `--sha256 HEX` | tarball 的显式 sha256（64 位十六进制），替代 sidecar；只对 tarball 有效 |
+| `--prefix PATH` | 安装前缀，默认 `/usr`（二进制 `/usr/bin/sentinel`）；以 `/` 开头、不能是 `/`，只允许 `[A-Za-z0-9._/-]`，且不能含 `.`/`..`/空组件；不同前缀会安全改写已安装单元的 `ExecStart` 并校验唯一 `ExecStart` 与安装路径一致 |
+| `--destdir DIR` | 把目标路径暂存到 `DIR` 下；`DIR` 必须是绝对路径、非空、不含 `.`/`..`、不能解析为 `/` 且本身不能是 symlink |
+| `--systemd` / `--no-systemd` | 是否安装 systemd 单元并操作服务；使用 `--destdir` 时默认 `--no-systemd` |
+| `--no-user` | 跳过 `sentinel`/`sentinel-capture` 用户组创建与 `chown`；仍设置文件权限。`--destdir` 会自动强制该行为；live root 的 systemd 安装拒绝 `--no-user` |
+| `--config PATH` | 用指定文件作为配置源（默认使用包内 `etc/sentinel/sentinel.toml`） |
+| `--force` | 已有配置/覆盖文件与包内不同时，先备份为 `<file>.bak.<UTC 时间>` 再覆盖 |
+| `--init-admin[=NAME]` | 创建管理员（默认 `admin`），随机一次性口令打印一次；与 `--destdir` 互斥 |
+| `--no-admin` | 不创建管理员 |
+| `--no-start` | systemd 模式下只 enable，不启动/重启服务 |
+
+### 安装布局（默认）
+
+| 路径 | 属主/权限 | 说明 |
+|---|---|---|
+| `/usr/bin/sentinel` | `root:root` `0755` | 单二进制（API + 内嵌 WebUI） |
+| `/etc/sentinel/sentinel.toml` | `root:sentinel-capture` `0640` | 主配置；来自 `config/sentinel.example.toml`，保留注释与默认值 |
+| `/etc/sentinel` | `root:sentinel-capture` `0750` | 配置目录 |
+| `/etc/sentinel/rules/overrides/` | `root:sentinel-capture` `0750` | `disable.conf`/`enable.conf`/`modify.conf`，覆盖文件 `0644` |
+| `/etc/systemd/system/sentinel.service` | `root:root` `0644` | 主服务单元 |
+| `/etc/systemd/system/suricata.service.d/sentinel.conf` | `root:root` `0644` | Suricata 资源限制 drop-in |
+| `/etc/systemd/system/clickhouse-server.service.d/sentinel.conf` | `root:root` `0644` | ClickHouse 资源限制 drop-in |
+| `/usr/lib/sentinel/scripts/` | `root:root` `0755` | `backup.sh`、`restore.sh`、`upgrade.sh`、`rollback.sh`、`install.sh`、`uninstall.sh` 与 `lib/` 共享校验库 |
+| `/usr/share/sentinel/rules/` | `root:root` `0755` | 规则覆盖模板、README、许可说明 |
+| `/usr/share/sentinel/suricata/` | `root:root` `0755` | `suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`、占位规则与 README |
+| `/usr/share/doc/sentinel/` | `root:root` `0755` | `INSTALL.md`、`PACKAGING.md`、`UPGRADE.md`、`ADMIN.md`、`USER.md`、`RUNBOOK.md`、`KNOWN_ISSUES.md`、`LICENSE`、`THIRD_PARTY.md`、`SUPPLY_CHAIN.md`、`sbom/` |
+| `/var/lib/sentinel` | `sentinel:sentinel` `0750` | SQLite、spool、GeoIP、规则版本等 |
+| `/var/lib/sentinel/pcap` | `sentinel:sentinel` `0750` | PCAP 根目录（`flows/` 运行时由提取器以 `0700` 创建，安装时不预建） |
+| `/var/lib/sentinel/pcap/ring` | `sentinel:sentinel-capture` `0770` | Suricata 写 ring PCAP |
+| `/var/log/sentinel` | `sentinel:sentinel` `0750` | 日志 |
+| `/run/sentinel` | `sentinel:sentinel-capture` `0750` | EVE socket 与渲染出的 `suricata.yaml`；单元里同时设置 `RuntimeDirectory=sentinel` 以便 tmpfs 重启后按相同属主重建 |
+
+安装脚本在 live root 上创建系统组 `sentinel-capture`、组 `sentinel` 和用户
+`sentinel`（主组 `sentinel`、`nologin`、无 home），并把 `sentinel` 加入
+`sentinel-capture` 补充组，便于以该用户运行需要读取 `/etc/sentinel` 的 CLI
+命令。`sentinel.service` 以 `User=sentinel`、`Group=sentinel-capture` 运行。
+
+如果 Suricata 以非 root 的 `suricata` 用户运行，还需把它加入
+`sentinel-capture`（`sudo usermod -aG sentinel-capture suricata`），并确保
+`/var/lib/sentinel/pcap/ring` 可组写（安装已设为 `0770`）。
+
+### 配置与已有文件
+
+- 已有 `/etc/sentinel/sentinel.toml` 不会被静默覆盖：内容相同则保留；内容不同
+  则保留旧文件并打印 WARN；`--force` 会先复制为
+  `/etc/sentinel/sentinel.toml.bak.<UTC 时间戳>` 再写入新配置。规则覆盖文件同理。
+- 安装脚本幂等：重复执行会刷新二进制、脚本、模板、文档和单元，保留用户配置与
+  数据目录。
+- 安装后按需修改 `/etc/sentinel/sentinel.toml`：ClickHouse 连接与密码、监听地址
+  （默认 `127.0.0.1:8080`，管理面不要直接暴露公网）、`auth.require_auth`
+  （默认 `true`）、规则源（示例配置里的在线 URL 与 `[rules].enabled = false`
+  保持仓库现状；启用前确认网络与规则源许可）。
+- 修改配置后先校验：`sudo sentinel --config /etc/sentinel/sentinel.toml config check`。
+
+### 首次启动与管理员初始化
+
+在全新的 systemd 安装（root、未使用 `--destdir`/`--no-systemd`）上，安装脚本默认
+创建一个名为 `admin` 的管理员：
+
+1. 安装脚本用 `python3` 的 `secrets` 生成随机口令（`--init-admin` 可指定名字，
+   `--no-admin` 可关闭；需要 python3）。
+2. 通过 stdin 把口令传给 `sentinel --config /etc/sentinel/sentinel.toml user add
+   <name> --role admin --password-stdin`，不进入命令行参数或临时文件；该命令会
+   初始化 SQLite 并自动执行迁移。
+3. 口令只在 stdout 打印一次，随后提示立即修改：
+
+   ```sh
+   sudo sentinel --config /etc/sentinel/sentinel.toml user passwd admin
+   ```
+
+注意：口令会随安装脚本 stdout 出现一次；如果自动化编排会采集或持久化 stdout，
+可能被日志系统记录。请在交互终端运行安装并避免把输出重定向到持久日志；安装
+完成后立即改密。
+
+已知偏离：应用目前没有「首次登录强制改密」字段，因此没有程序级强制；安装脚本
+负责生成一次性口令并要求运维立即执行 `user passwd`。如果安装脚本在创建管理员
+步骤失败，会返回非零并保留已安装文件，可手工执行上述 `user add`（交互式输入
+口令）修复。
+
+`sentinel serve` 启动时会自动迁移 SQLite，ClickHouse schema 迁移在后台重试直到
+成功或进程停止；也可以显式执行 `sentinel migrate`。首次启动后可用
+`systemctl status sentinel.service`、`journalctl -u sentinel.service -f` 和
+`sentinel --config /etc/sentinel/sentinel.toml doctor` 检查状态。
+
+当前自动化测试覆盖的是 `--destdir` staging 演练、打包/校验与负向路径测试；真实的
+root live systemd 安装、`systemctl enable/start` 启动轮询与宿主用户创建尚未在
+测试服务器实测，在目标主机首次安装时请按本节与第 2 节的人工检查项逐项确认
+（包括 `/usr/share/doc/sentinel/` 下的文档与 `/etc/sentinel/sentinel.toml`）。
+
+### systemd 操作
+
+安装脚本在 live 根、systemd 模式下先确认 `systemctl` 与 systemd 正在运行
+（`/run/systemd/system` 或 `systemctl is-system-running`），再执行
+`systemctl daemon-reload`、`systemctl enable sentinel.service`，并在未指定
+`--no-start` 时启动（已运行则重启）服务，轮询最多 15 秒确认 `is-active`，失败
+返回非零。systemd 启动/重启/启用失败会明确报错退出。
+
+手写单元校验与排障：
+
+```sh
+systemd-analyze verify /etc/systemd/system/sentinel.service
+systemctl status sentinel.service
+journalctl -u sentinel.service -f
+```
+
+Suricata/ClickHouse 的 drop-in 已放到各自的 `*.service.d`；改完单元或 drop-in 后
+同样需要 `systemctl daemon-reload`。`--no-user` 在 live root 且启用 systemd 时
+会被拒绝；只在 `--destdir` staging 或显式 `--no-systemd` 的 live 安装中使用，
+后者会给出警告并跳过用户/组创建和 `chown`。
+
+## 3. 演练安装（staging / 非 root）
+
+`--destdir` 用于隔离演练、打包镜像或检查布局：脚本自动强制 `no_user`（即使
+没有传 `--no-user` 也会禁用用户/组创建、`usermod` 与所有 `chown`），不会修改
+宿主用户/组，不会调用 `systemctl`，并且拒绝 `--init-admin`（不接触宿主数据库）。
+所有目标路径在解析到 canonical `DIR` 后检查，`DIR` 下任何已存在组件为 symlink
+时拒绝写入；写入前用 `realpath -m` 确认目标仍在 canonical `DIR` 内。
+
+不触碰真实系统路径和服务时：
+
+```sh
+dest="$(mktemp -d /tmp/sentinel-install-staging.XXXXXX)"
+tar -xzf sentinel-0.1.0-linux-x86_64.tar.gz
+bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/install.sh \
+    --from sentinel-0.1.0-linux-x86_64.tar.gz \
+    --destdir "$dest" --no-systemd --no-admin
+find "$dest" -maxdepth 5 -printf '%M %p\n' | sort
+bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/uninstall.sh \
+    --destdir "$dest" --no-systemd --purge
+rm -rf "$dest"
+```
+
+需要连 systemd 单元文件一起检查时，可把 `--no-systemd` 换成 `--systemd`：
+脚本只会把单元/drop-in 写到 `$dest/etc/systemd/system`，不会调用
+`systemctl`。staging 下脚本不创建用户/组也不 `chown`，但会设置
+`0640`/`0750`/`0770`/`0755` 等权限位；文件属主保持执行安装的当前用户。
+
+staging 下如需初始化管理员，先在 staging 内放一份把
+`storage.sqlite.path` 指向 staging 目录的配置，再手工调用：
+
+```sh
+"$dest/usr/bin/sentinel" --config "$dest/etc/sentinel/sentinel.toml" \
+    user add admin --role admin
+```
+
+（直接传 `--config` 的配置必须让 SQLite 路径可写，否则默认 `/var/lib/sentinel`
+逻辑路径会失败；该操作只初始化 staging 内的 SQLite。）
+
+## 4. 卸载
+
+```sh
+sudo bash /usr/lib/sentinel/scripts/uninstall.sh
+# 连同配置与数据一起删除：
+sudo bash /usr/lib/sentinel/scripts/uninstall.sh --purge
+```
+
+- `--prefix` 与 `--destdir` 接受与安装脚本相同的路径校验；`--destdir` 为空、
+  相对路径、含 `.`/`..`、解析为 `/` 或是 symlink 都会被拒绝。缺省 `--destdir`
+  始终表示 live root，不会把 `/` 或空值隐式当作 live root。
+- 默认删除：二进制、运维脚本、`/usr/share/sentinel`、`/usr/share/doc/sentinel`、
+  systemd 单元与 drop-in。live root 上先确认 systemd 可用，再根据服务
+  active/enabled 状态执行 `systemctl disable --now sentinel.service`；失败会报错
+  并退出，不再继续删文件；停止后再次确认 inactive 才移除单元文件。
+- 默认保留：`/etc/sentinel`（配置与规则覆盖）、`/var/lib/sentinel`、
+  `/var/log/sentinel`、`/run/sentinel`。
+- `--purge` 仅删除固定的四个受控目录（经 `--destdir` 边界和危险路径护栏）；在
+  live root 且 root 执行、未加 `--no-user` 时还会删除 `sentinel` 用户与
+  `sentinel`、`sentinel-capture` 组。`--destdir` 下即使 root 也绝不删除宿主
+  用户/组，也不会跟随目录 symlink 删除其目标（目标路径本身是 symlink 时只删链接）。
+- `--destdir` staging 卸载目标路径下任意已存在中间组件为 symlink 时拒绝执行；
+  目标本身的最终组件是 symlink 时只移除该链接。
+- 可加 `--prefix`/`--destdir`/`--no-systemd`/`--no-user`；脚本幂等，缺失文件跳过。
+- 卸载不会删除 Suricata/ClickHouse 包、其自身配置或 ClickHouse 数据。
+
+## 5. 备份、升级与排障
+
+- 备份/恢复：`/usr/lib/sentinel/scripts/backup.sh`、`restore.sh`；权限与 ClickHouse
+  暂存目录要求见脚本头部注释与 `/usr/share/doc/sentinel/RUNBOOK.md`。
+- 升级/回滚：见 `/usr/share/doc/sentinel/UPGRADE.md`（安装文档与打包说明分别在
+  `/usr/share/doc/sentinel/INSTALL.md`、`/usr/share/doc/sentinel/PACKAGING.md`）与
+  `/usr/lib/sentinel/scripts/upgrade.sh`、`rollback.sh`。
+- 日常管理、用户指南、运行手册与已知问题：`/usr/share/doc/sentinel/ADMIN.md`、
+  `USER.md`、`RUNBOOK.md`、`KNOWN_ISSUES.md`。
+- 规则覆盖：`/etc/sentinel/rules/overrides/`，用法见
+  `/usr/share/sentinel/rules/README.md`。
+- 容器（可选，不是主交付路径）：见 `/usr/share/doc/sentinel/PACKAGING.md`（仓库中为
+  `docs/PACKAGING.md`）与 `packaging/`。

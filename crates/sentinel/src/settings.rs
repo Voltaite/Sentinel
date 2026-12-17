@@ -255,6 +255,24 @@ impl SecretStore {
         }
     }
 
+    /// Active secret directory (0700), honoring `$SENTINEL_SECRET_DIR`.
+    #[must_use]
+    pub fn active_dir(&self) -> &Path {
+        &self.active_dir
+    }
+
+    /// Pending (unapplied) secret directory.
+    #[must_use]
+    pub fn pending_dir(&self) -> &Path {
+        &self.pending_dir
+    }
+
+    /// Read-only systemd credentials fallback directory, when configured.
+    #[must_use]
+    pub fn credentials_dir(&self) -> Option<&Path> {
+        self.credentials_dir.as_deref()
+    }
+
     /// Unified canonical file name for a logical secret key.
     ///
     /// Uses the same slug rules as rule-source names in `Config::validate`
@@ -624,6 +642,12 @@ pub fn is_supported_secret_key(key: &str) -> bool {
             .is_some_and(|name| !name.is_empty())
 }
 
+/// Secret logical keys configured in `config` (names only, never values).
+#[must_use]
+pub fn configured_secret_keys(config: &Config) -> Vec<String> {
+    secret_keys_from_config(config)
+}
+
 /// Configured secret keys implied by a full `Config` (non-empty values).
 fn secret_keys_from_config(config: &Config) -> Vec<String> {
     let mut keys = Vec::new();
@@ -746,6 +770,16 @@ fn config_validation_error(err: ConfigError) -> SettingsError {
 /// Parse a sanitized configuration snapshot, re-sanitizing legacy snapshots
 /// before validation so a stored credential-bearing URL cannot be echoed back.
 fn parse_stored_config(toml: &str) -> Result<Config, SettingsError> {
+    if toml.trim().is_empty() {
+        warn!(
+            target: "sentinel::settings",
+            "stored configuration snapshot is empty; refusing to parse it as defaults"
+        );
+        return Err(SettingsError::InvalidConfig {
+            field: Some("config_toml".to_owned()),
+            message: "stored configuration is empty".to_owned(),
+        });
+    }
     let parsed: Config = toml::from_str(toml).map_err(|err| {
         warn!(
             target: "sentinel::settings",
@@ -762,11 +796,31 @@ fn parse_stored_config(toml: &str) -> Result<Config, SettingsError> {
     Ok(sanitized)
 }
 
+fn table_has_leaf(table: &toml::Table) -> bool {
+    table.values().any(|value| match value {
+        toml::Value::Table(inner) => table_has_leaf(inner),
+        _ => true,
+    })
+}
+
 fn sanitize_snapshot_toml(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    // `Config` has `#[serde(default)]`, so empty/comment-only/header-only TOML
+    // would parse as a valid default Config and serialize into a non-empty
+    // snapshot. Treat such snapshots as unparseable/empty so callers fall back
+    // to the configuration file instead of silently using defaults.
+    let Ok(table) = toml::from_str::<toml::Table>(raw) else {
+        return String::new();
+    };
+    if !table_has_leaf(&table) {
+        return String::new();
+    }
     toml::from_str::<Config>(raw)
         .ok()
         .and_then(|config| sanitized_toml(&config).ok())
-        .unwrap_or_else(|| "".to_owned())
+        .unwrap_or_default()
 }
 
 /// Redact credential-bearing URLs in a stored diff line-by-line. Legacy diffs
@@ -931,8 +985,9 @@ pub struct ApplyOutcome {
     pub source_version: Option<i64>,
 }
 
-/// Export payload returned by `GET /api/v1/settings/export`.
-#[derive(Debug, Clone)]
+/// Export payload returned by `GET /api/v1/settings/export` and
+/// `sentinel config export`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsExport {
     /// Format marker.
     pub format: String,
@@ -1077,7 +1132,7 @@ impl SettingsRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map_or_else(
-                || self.startup.pcap.flows_dir.clone(),
+                || crate::pcap::absolute_flows_dir(&self.startup.pcap.flows_dir),
                 PcapRuntimeSettings::flows_dir,
             )
     }
@@ -3903,6 +3958,63 @@ pub async fn current_snapshot(
     snapshot(pool, file_config, runtime).await
 }
 
+/// Load the applied configuration snapshot for a read-only CLI command.
+///
+/// This is the read-only counterpart of [`initialize_for_serve`]: it never
+/// creates rows, migrates or writes SQLite or secrets. It returns `None` when
+/// the database has no applied snapshot, or when the persisted snapshot cannot
+/// be parsed/validated (the caller then falls back to the configuration file).
+/// Only active secrets are applied (`include_pending = false`), matching the
+/// runtime configuration a restarted `serve` would load.
+pub async fn applied_config_read_only(pool: &SqlitePool, file_config: &Config) -> Option<Config> {
+    let record = match latest_applied_row(pool).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return None,
+        Err(err) => {
+            warn!(
+                target: "sentinel::settings",
+                "cannot read applied configuration from SQLite ({err}); using the config file"
+            );
+            return None;
+        }
+    };
+    let toml = record.config_toml.as_deref()?;
+    if toml.trim().is_empty() {
+        // `sanitize_snapshot_toml` collapses an unparseable stored snapshot to
+        // an empty string; never turn that into a built-in default config.
+        warn!(
+            target: "sentinel::settings",
+            "persisted configuration version {} is empty or unparseable; using the config file",
+            record.version
+        );
+        return None;
+    }
+    match parse_sanitized_config(toml) {
+        Ok(mut config) => {
+            let store = SecretStore::for_config(file_config);
+            apply_secrets(&mut config, &store, &record.secret_keys, false);
+            if let Err(err) = config.validate() {
+                warn!(
+                    target: "sentinel::settings",
+                    "persisted configuration version {} is invalid ({err}); using the config file",
+                    record.version
+                );
+                None
+            } else {
+                Some(config)
+            }
+        }
+        Err(err) => {
+            warn!(
+                target: "sentinel::settings",
+                "persisted configuration version {} cannot be parsed ({err}); using the config file",
+                record.version
+            );
+            None
+        }
+    }
+}
+
 /// Build a ready-to-use runtime with the persisted applied configuration.
 ///
 /// Called by `serve` after SQLite migration: an applied version stored in
@@ -3919,6 +4031,7 @@ pub async fn initialize_for_serve(
     ensure_initialized(pool, file_config, &store).await?;
     if let Some(record) = latest_applied_row(pool).await?
         && let Some(toml) = record.config_toml
+        && !toml.trim().is_empty()
     {
         match parse_sanitized_config(&toml) {
             Ok(mut config) => {

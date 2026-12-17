@@ -398,7 +398,10 @@ pub struct PcapConfig {
     /// `capture.ring_dir`, so the ring has a single source of truth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ring_dir: Option<PathBuf>,
-    /// Directory for extracted per-flow captures.
+    /// Directory for extracted per-flow captures. An absolute path is
+    /// recommended; a relative path is resolved against the process working
+    /// directory when the extractor builds paths (new `pcap.path` rows store
+    /// the absolute result).
     pub flows_dir: PathBuf,
     /// Delete extracted captures older than this many days.
     pub retention_days: u32,
@@ -629,7 +632,9 @@ pub struct AuthConfig {
     pub cookie_secure: bool,
     /// Proxy IPs or CIDR networks whose `X-Forwarded-For` is trusted.
     pub trusted_proxies: Vec<String>,
-    /// Minimum password length for CLI user management; `0` disables it.
+    /// Minimum password length for CLI user management (`user add/passwd/reset`);
+    /// `0` disables the length and weak-password checks. Empty and
+    /// whitespace-only passwords are refused regardless of this value.
     pub password_min_length: u32,
 }
 

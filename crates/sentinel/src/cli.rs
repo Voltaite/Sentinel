@@ -1,6 +1,7 @@
 //! Command-line surface: `sentinel doctor`, `sentinel pcap replay`, `sentinel
 //! serve`, `sentinel config check`, `sentinel openapi`, `sentinel asset ...`,
-//! `sentinel geoip ...` and `sentinel rules ...`.
+//! `sentinel geoip ...`, `sentinel rules ...`, `sentinel backup ...`,
+//! `sentinel migrate` and `sentinel schema status`.
 //!
 //! [`run`] is the only entry point the binary calls. It parses arguments,
 //! loads the configuration, starts a Tokio runtime (only the ClickHouse paths
@@ -14,21 +15,26 @@
 //!
 //! - `0`: command succeeded; `doctor` found no failing check, `replay` parsed
 //!   every line, `serve` exited cleanly, `openapi` wrote the document,
-//!   `config check` found the file valid.
+//!   `config check` found the file valid, `migrate` applied every requested
+//!   schema, `schema status` could read every requested store.
 //! - `1`: `doctor` found a failing check, `replay` could not run (missing
 //!   Suricata, unreachable ClickHouse, unreadable input), `serve` could not
-//!   bind or stopped with an error, `openapi` could not write its output, or
-//!   `config check` rejected the file.
+//!   bind or stopped with an error, `openapi` could not write its output,
+//!   `config check` rejected the file, a requested migration failed, or
+//!   `schema status` could not reach SQLite/ClickHouse.
 //! - `2`: usage or configuration error, including clap's own errors and an
 //!   explicitly named `--config` file that does not exist. `replay` also uses
 //!   `2` when some lines failed to parse, so a script can tell "ran, some
 //!   input was bad" from "could not run at all".
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use sqlx::Row as _;
 
 use crate::auth::{self, Role, Scope, audit};
 use crate::config::{CaptureMode, Config};
@@ -82,8 +88,40 @@ pub enum Command {
     Geoip(GeoipArgs),
     /// Download, validate, switch and roll back Suricata rulesets.
     Rules(RulesArgs),
+    /// Inspect sensor health, counters and active alerts.
+    Sensor(SensorArgs),
+    /// Create, verify and restore backup bundles.
+    Backup(BackupArgs),
+    /// Apply pending SQLite and ClickHouse schema migrations explicitly.
+    Migrate(MigrateArgs),
+    /// Inspect applied schema versions and row counts without migrating.
+    Schema(SchemaArgs),
     /// Manage local users, passwords and API tokens.
     User(UserArgs),
+}
+
+/// Arguments of `sentinel sensor`.
+#[derive(Debug, Args)]
+pub struct SensorArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: SensorCommand,
+}
+
+/// Subcommands of `sentinel sensor`.
+#[derive(Debug, Subcommand)]
+pub enum SensorCommand {
+    /// Read configuration, interface, disk, ClickHouse, rules, GeoIP and spool
+    /// state and evaluate the PLAN.md §6.12 alerts.
+    Status(SensorStatusArgs),
+}
+
+/// Arguments of `sentinel sensor status`.
+#[derive(Debug, Args)]
+pub struct SensorStatusArgs {
+    /// Print the report as JSON instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments of `sentinel config`.
@@ -99,6 +137,140 @@ pub struct ConfigArgs {
 pub enum ConfigCommand {
     /// Load a configuration file, run all validation and report the result.
     Check(ConfigCheckArgs),
+    /// Export the sanitized applied configuration (secrets masked).
+    Export(ConfigExportArgs),
+}
+
+/// Output format of `sentinel config export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    /// Sanitized TOML configuration with `***` for configured secrets.
+    Toml,
+    /// JSON document matching `GET /api/v1/settings/export`.
+    Json,
+}
+
+/// Arguments of `sentinel config export`.
+#[derive(Debug, Args)]
+pub struct ConfigExportArgs {
+    /// Output format (default: json, matching the HTTP export route).
+    #[arg(long, value_enum, default_value_t = ExportFormat::Json)]
+    pub format: ExportFormat,
+    /// Write the export to this file (mode 0600) instead of stdout.
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
+/// Arguments of `sentinel backup`.
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: BackupCommand,
+}
+
+/// Subcommands of `sentinel backup`.
+#[derive(Debug, Subcommand)]
+pub enum BackupCommand {
+    /// Create a backup bundle directory.
+    Create(BackupCreateArgs),
+    /// Verify manifest, file hashes and SQLite consistency.
+    Verify(BackupVerifyArgs),
+    /// Restore a backup bundle into a clean environment.
+    Restore(BackupRestoreArgs),
+}
+
+/// Arguments of `sentinel backup create`.
+#[derive(Debug, Args)]
+pub struct BackupCreateArgs {
+    /// Fresh output bundle directory (mode 0700; created if missing).
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// Include extracted `*.pcap.zst` files under `pcap.flows_dir`.
+    #[arg(long)]
+    pub include_pcap: bool,
+    /// Skip the ClickHouse component (explicit partial backup).
+    #[arg(long)]
+    pub skip_clickhouse: bool,
+    /// Allow concurrent writes (online backup). The manifest is marked
+    /// `consistency: concurrent`; restore verifies ClickHouse archive
+    /// integrity and table structure but skips exact per-table comparison.
+    #[arg(long)]
+    pub allow_concurrent_writes: bool,
+    /// Staging directory as seen by the ClickHouse server (inside
+    /// `backups.allowed_path`). Defaults to `<paths.data_dir>/backups/clickhouse`.
+    #[arg(long, value_name = "PATH")]
+    pub clickhouse_server_dir: Option<PathBuf>,
+    /// Host path mapped to `--clickhouse-server-dir` when they differ
+    /// (container deployments). Defaults to `--clickhouse-server-dir`.
+    #[arg(long, value_name = "PATH")]
+    pub clickhouse_local_dir: Option<PathBuf>,
+}
+
+/// Arguments of `sentinel backup verify`.
+#[derive(Debug, Args)]
+pub struct BackupVerifyArgs {
+    /// Backup bundle directory.
+    pub bundle: PathBuf,
+}
+
+/// Arguments of `sentinel backup restore`.
+#[derive(Debug, Args)]
+pub struct BackupRestoreArgs {
+    /// Backup bundle directory.
+    pub bundle: PathBuf,
+    /// Overwrite a non-empty target environment (SQLite, secrets, PCAP and
+    /// the target ClickHouse database).
+    #[arg(long)]
+    pub force: bool,
+    /// Restore ClickHouse into this database instead of the target config's
+    /// `storage.clickhouse.database`.
+    #[arg(long, value_name = "NAME")]
+    pub target_clickhouse_database: Option<String>,
+    /// Staging directory as seen by the ClickHouse server (inside
+    /// `backups.allowed_path`).
+    #[arg(long, value_name = "PATH")]
+    pub clickhouse_server_dir: Option<PathBuf>,
+    /// Host path mapped to `--clickhouse-server-dir` when they differ.
+    #[arg(long, value_name = "PATH")]
+    pub clickhouse_local_dir: Option<PathBuf>,
+}
+
+/// Arguments of `sentinel migrate`.
+#[derive(Debug, Args)]
+pub struct MigrateArgs {
+    /// Migrate only the SQLite schema; do not contact ClickHouse.
+    #[arg(long, conflicts_with = "clickhouse_only")]
+    pub sqlite_only: bool,
+    /// Migrate only the ClickHouse schema; do not apply SQLite migrations.
+    #[arg(long, conflicts_with = "sqlite_only")]
+    pub clickhouse_only: bool,
+    /// Print the result as JSON instead of key=value lines.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `sentinel schema`.
+#[derive(Debug, Args)]
+pub struct SchemaArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: SchemaCommand,
+}
+
+/// Subcommands of `sentinel schema`.
+#[derive(Debug, Subcommand)]
+pub enum SchemaCommand {
+    /// Report applied schema versions and table row counts without migrating.
+    Status(SchemaStatusArgs),
+}
+
+/// Arguments of `sentinel schema status`.
+#[derive(Debug, Args)]
+pub struct SchemaStatusArgs {
+    /// Print the report as JSON instead of human-readable lines.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments of `sentinel config check`.
@@ -554,8 +726,31 @@ pub fn run() -> ExitCode {
     if let Command::Openapi(args) = &cli.command {
         return run_openapi(args);
     }
-    if let Command::Config(args) = &cli.command {
+    if let Command::Config(args) = &cli.command
+        && matches!(args.command, ConfigCommand::Check(_))
+    {
         return run_config_check(args, &config_path);
+    }
+    // `backup verify` only reads the bundle; it must work even when no
+    // configuration file exists on this host.
+    if let Command::Backup(BackupArgs {
+        command: BackupCommand::Verify(verify),
+    }) = &cli.command
+    {
+        let runtime = match build_runtime() {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                tracing::error!("failed to start the async runtime: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        return match runtime.block_on(run_backup_verify(&verify.bundle)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        };
     }
 
     let config = match load_config(&config_path, explicit_config) {
@@ -566,10 +761,7 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(err) => {
             tracing::error!("failed to start the async runtime: {err}");
@@ -630,6 +822,13 @@ pub fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::Sensor(args) => match runtime.block_on(run_sensor(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
         Command::User(args) => match runtime.block_on(run_user(args, &config)) {
             Ok(code) => code,
             Err(err) => {
@@ -637,15 +836,63 @@ pub fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Command::Config(_) => unreachable!("config check is handled before config loading"),
+        Command::Backup(args) => match runtime.block_on(run_backup(args, &config, &config_path)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Migrate(args) => match runtime.block_on(run_migrate(&args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Schema(args) => match runtime.block_on(run_schema(&args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Config(args) => match runtime.block_on(run_config_export(&args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
         Command::Openapi(_) => unreachable!("openapi is handled before config loading"),
+    }
+}
+
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+}
+
+/// Verify a bundle and print the report; exits `1` on any failed check.
+async fn run_backup_verify(bundle: &Path) -> Result<ExitCode> {
+    let report = crate::backup::verify(bundle).await?;
+    print!("{}", report.render());
+    println!("backup verify: {}", if report.ok { "OK" } else { "FAILED" });
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!("backup verification failed for {}", bundle.display());
+        Ok(ExitCode::from(1))
     }
 }
 
 /// Load and validate `args`'s file, printing a verdict. Exit `0` when valid,
 /// `1` when the file is missing or invalid.
 fn run_config_check(args: &ConfigArgs, path: &Path) -> ExitCode {
-    let ConfigCommand::Check(check) = &args.command;
+    let ConfigCommand::Check(check) = &args.command else {
+        unreachable!("run_config_check is only called for `config check`");
+    };
     let outcome = Config::load(path).and_then(|config| {
         // `Config::load` validates already; call it again so the contract of
         // `config check` ("load then validate") holds if `load` ever stops
@@ -680,6 +927,633 @@ fn run_config_check(args: &ConfigArgs, path: &Path) -> ExitCode {
     }
 }
 
+/// Export the sanitized applied configuration as JSON or TOML.
+async fn run_config_export(args: &ConfigArgs, config: &Config) -> Result<ExitCode> {
+    let ConfigCommand::Export(export_args) = &args.command else {
+        anyhow::bail!("internal error: not a `config export` command");
+    };
+    let export = crate::backup::export_settings_for_cli(config).await?;
+    let text = match export_args.format {
+        ExportFormat::Json => serde_json::to_string_pretty(&export)?,
+        ExportFormat::Toml => export.config_toml.clone(),
+    };
+    let text = if text.ends_with('\n') {
+        text
+    } else {
+        format!("{text}\n")
+    };
+    if let Some(output) = &export_args.output {
+        crate::backup::write_private_output_file(output, text.as_bytes())?;
+        println!(
+            "exported settings version={} format={} to {}",
+            export
+                .version
+                .map_or_else(|| "-".to_owned(), |version| version.to_string()),
+            export.format,
+            output.display()
+        );
+    } else {
+        print!("{text}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Run `sentinel backup create/verify/restore`.
+async fn run_backup(args: BackupArgs, config: &Config, config_path: &Path) -> Result<ExitCode> {
+    match args.command {
+        BackupCommand::Create(create) => {
+            let options = crate::backup::CreateOptions {
+                out_dir: create.out,
+                include_pcap: create.include_pcap,
+                skip_clickhouse: create.skip_clickhouse,
+                clickhouse_server_dir: create.clickhouse_server_dir,
+                clickhouse_local_dir: create.clickhouse_local_dir,
+                config_path: Some(config_path.to_path_buf()),
+                allow_concurrent_writes: create.allow_concurrent_writes,
+            };
+            let report = crate::backup::create(config, &options).await?;
+            println!("backup created: {}", report.out_dir.display());
+            println!(
+                "format: {} ({} files hashed)",
+                report.manifest.format, report.file_count
+            );
+            println!(
+                "consistency: {}",
+                match report.manifest.consistency {
+                    crate::backup::ConsistencyMode::Strict => "strict",
+                    crate::backup::ConsistencyMode::Concurrent => "concurrent",
+                }
+            );
+            println!(
+                "config: version={} secrets_configured={} active_secrets={}",
+                report
+                    .manifest
+                    .config
+                    .applied_version
+                    .map_or_else(|| "-".to_owned(), |version| version.to_string()),
+                report.manifest.config.secrets_configured.len(),
+                report.manifest.config.secrets.files.len()
+            );
+            println!(
+                "sqlite: schema=[{}] tables={} rows={} integrity=ok",
+                report
+                    .manifest
+                    .sqlite
+                    .migrations
+                    .iter()
+                    .map(|migration| migration.version.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                report.manifest.sqlite.tables.len(),
+                report.manifest.sqlite.tables.values().sum::<u64>()
+            );
+            if let Some(reason) = &report.manifest.clickhouse.skip_reason {
+                println!("clickhouse: skipped ({reason})");
+            } else {
+                println!(
+                    "clickhouse: database={} schema=[{}] tables={} rows={} archive=sha256",
+                    report
+                        .manifest
+                        .clickhouse
+                        .database
+                        .as_deref()
+                        .unwrap_or("-"),
+                    report.manifest.clickhouse.schema_versions.join(","),
+                    report.manifest.clickhouse.tables.len(),
+                    report
+                        .manifest
+                        .clickhouse
+                        .tables
+                        .iter()
+                        .map(|table| table.rows)
+                        .sum::<u64>()
+                );
+            }
+            if let Some(reason) = &report.manifest.pcap.skip_reason {
+                println!("pcap: skipped ({reason})");
+            } else {
+                println!(
+                    "pcap: {} file(s), {} bytes",
+                    report.manifest.pcap.files.len(),
+                    report.manifest.pcap.total_bytes
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        BackupCommand::Verify(verify) => run_backup_verify(&verify.bundle).await,
+        BackupCommand::Restore(restore) => {
+            let options = crate::backup::RestoreOptions {
+                force: restore.force,
+                target_clickhouse_database: restore.target_clickhouse_database,
+                clickhouse_server_dir: restore.clickhouse_server_dir,
+                clickhouse_local_dir: restore.clickhouse_local_dir,
+            };
+            let outcome = crate::backup::restore(&restore.bundle, config, &options).await?;
+            print!("{}", outcome.report.render());
+            println!(
+                "target: sqlite={} secrets={} flows={} clickhouse_database={}",
+                outcome.target_sqlite.display(),
+                outcome.target_secrets_dir.display(),
+                outcome.target_flows_dir.display(),
+                outcome.target_clickhouse_database
+            );
+            println!(
+                "backup restore: {}",
+                if outcome.report.ok { "OK" } else { "FAILED" }
+            );
+            if outcome.report.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!(
+                    "backup restore verification failed for target environment ({} sqlite)",
+                    outcome.target_sqlite.display()
+                );
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
+}
+
+// --- migrate / schema status ---------------------------------------------
+
+/// One applied SQLite migration row, matching the backup manifest shape.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SqliteMigrationInfo {
+    version: i64,
+    description: String,
+    success: bool,
+}
+
+/// SQLite part of `sentinel migrate` output.
+#[derive(Debug, Serialize)]
+struct MigrateSqliteReport {
+    path: String,
+    applied_before: Vec<i64>,
+    applied_after: Vec<i64>,
+    newly_applied: Vec<i64>,
+    migrations: Vec<SqliteMigrationInfo>,
+}
+
+/// ClickHouse part of `sentinel migrate` output.
+#[derive(Debug, Serialize)]
+struct MigrateClickHouseReport {
+    database: String,
+    url: String,
+    applied_before: Vec<String>,
+    applied_after: Vec<String>,
+    newly_applied: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct MigrateReport {
+    sqlite: Option<MigrateSqliteReport>,
+    clickhouse: Option<MigrateClickHouseReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct SchemaSqliteStatus {
+    path: String,
+    migrations: Vec<SqliteMigrationInfo>,
+    applied_config_version: Option<i64>,
+    tables: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct SchemaClickHouseStatus {
+    database: String,
+    reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    schema_versions: Vec<String>,
+    tables: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct SchemaStatusReport {
+    sqlite: SchemaSqliteStatus,
+    clickhouse: SchemaClickHouseStatus,
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct ChSchemaVersionRow {
+    version: String,
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct ChCountRow {
+    n: u64,
+}
+
+/// Resolve the configuration `serve` would use without writing anything.
+async fn effective_config_for_cli(config: &Config) -> Config {
+    match crate::observe::open_existing_sqlite_read_only(&config.storage.sqlite.path).await {
+        Ok(Some(pool)) => crate::settings::applied_config_read_only(&pool, config)
+            .await
+            .unwrap_or_else(|| config.clone()),
+        _ => config.clone(),
+    }
+}
+
+/// Replace configured secret values and URL userinfo in an error string.
+fn redact_config_secrets(text: &str, config: &Config) -> String {
+    let mut out = text.to_owned();
+    let password = &config.storage.clickhouse.password;
+    if !password.is_empty() {
+        out = out.replace(password, "***");
+    }
+    for source in &config.rules.sources {
+        if let Some(key) = source.auth_key.as_deref()
+            && !key.is_empty()
+        {
+            out = out.replace(key, "***");
+        }
+    }
+    if let Some(userinfo) = clickhouse_url_userinfo(&config.storage.clickhouse.url) {
+        out = out.replace(userinfo, "***");
+    }
+    out
+}
+
+/// `user:pass` portion of a ClickHouse URL, when one is present.
+fn clickhouse_url_userinfo(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    Some(userinfo)
+}
+
+fn sanitized_clickhouse_url(url: &str) -> String {
+    match (url.split_once("://"), clickhouse_url_userinfo(url)) {
+        (Some((scheme, rest)), Some(userinfo)) => {
+            let without = rest.replacen(&format!("{userinfo}@"), "", 1);
+            format!("{scheme}://{without}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+async fn read_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<Vec<SqliteMigrationInfo>> {
+    let exists: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_optional(pool)
+    .await
+    .context("cannot inspect _sqlx_migrations")?;
+    if exists.is_none() {
+        return Ok(Vec::new());
+    }
+    let rows =
+        sqlx::query("SELECT version, description, success FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .context("cannot read _sqlx_migrations")?;
+    let mut migrations = Vec::with_capacity(rows.len());
+    for row in rows {
+        migrations.push(SqliteMigrationInfo {
+            version: row.try_get("version").context("decode migration version")?,
+            description: row
+                .try_get("description")
+                .context("decode migration description")?,
+            success: row
+                .try_get::<i64, _>("success")
+                .context("decode migration success")?
+                != 0,
+        });
+    }
+    Ok(migrations)
+}
+
+async fn migrate_sqlite_component(config: &Config) -> Result<MigrateSqliteReport> {
+    let path = &config.storage.sqlite.path;
+    let store = SqliteStore::connect(path)
+        .await
+        .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
+    let before = read_sqlite_migrations(store.pool())
+        .await
+        .with_context(|| format!("failed to read SQLite migrations from {}", path.display()))?;
+    store
+        .migrate()
+        .await
+        .with_context(|| format!("failed to migrate SQLite database {}", path.display()))?;
+    let after = read_sqlite_migrations(store.pool())
+        .await
+        .with_context(|| format!("failed to read SQLite migrations from {}", path.display()))?;
+    let before_versions: BTreeSet<i64> = before.iter().map(|migration| migration.version).collect();
+    let newly_applied = after
+        .iter()
+        .filter(|migration| !before_versions.contains(&migration.version))
+        .map(|migration| migration.version)
+        .collect();
+    Ok(MigrateSqliteReport {
+        path: path.display().to_string(),
+        applied_before: before.iter().map(|migration| migration.version).collect(),
+        applied_after: after.iter().map(|migration| migration.version).collect(),
+        newly_applied,
+        migrations: after,
+    })
+}
+
+async fn read_clickhouse_schema_versions(store: &ClickHouseStore) -> Result<Vec<String>> {
+    let tables = store
+        .list_tables()
+        .await
+        .context("failed to list ClickHouse tables")?;
+    if !tables.iter().any(|table| table == "schema_migrations") {
+        return Ok(Vec::new());
+    }
+    let timeout = store.operation_timeout();
+    let rows = tokio::time::timeout(timeout, async {
+        store
+            .bootstrap_client()
+            .query("SELECT DISTINCT version FROM ?.schema_migrations ORDER BY version")
+            .bind(clickhouse::sql::Identifier(store.database()))
+            .fetch_all::<ChSchemaVersionRow>()
+            .await
+    })
+    .await
+    .map_err(|_| anyhow!("timed out after {} ms", timeout.as_millis()))?
+    .context("failed to read ClickHouse schema_migrations")?;
+    Ok(rows.into_iter().map(|row| row.version).collect())
+}
+
+async fn migrate_clickhouse_component(
+    effective_config: &Config,
+) -> Result<MigrateClickHouseReport> {
+    let ch_config = &effective_config.storage.clickhouse;
+    let store = ClickHouseStore::connect(ch_config)
+        .await
+        .context("cannot build the ClickHouse client")?;
+    let before = read_clickhouse_schema_versions(&store).await?;
+    let newly_applied = store
+        .migrate()
+        .await
+        .context("failed to apply ClickHouse migrations")?;
+    let after = read_clickhouse_schema_versions(&store).await?;
+    Ok(MigrateClickHouseReport {
+        database: ch_config.database.clone(),
+        url: sanitized_clickhouse_url(&ch_config.url),
+        applied_before: before,
+        applied_after: after,
+        newly_applied,
+    })
+}
+
+async fn run_migrate(args: &MigrateArgs, config: &Config) -> Result<ExitCode> {
+    let mut report = MigrateReport {
+        sqlite: None,
+        clickhouse: None,
+    };
+    if !args.clickhouse_only {
+        let sqlite = migrate_sqlite_component(config).await?;
+        if !args.json {
+            println!(
+                "sqlite: path={} applied_before=[{}] applied_after=[{}] new=[{}]",
+                sqlite.path,
+                sqlite
+                    .applied_before
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                sqlite
+                    .applied_after
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                sqlite
+                    .newly_applied
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        report.sqlite = Some(sqlite);
+    }
+    if !args.sqlite_only {
+        let effective = effective_config_for_cli(config).await;
+        let clickhouse = match migrate_clickhouse_component(&effective).await {
+            Ok(report) => report,
+            Err(err) => {
+                let detail = redact_config_secrets(&format!("{err:#}"), &effective);
+                return Err(anyhow!(
+                    "ClickHouse migration failed for database '{}' at {}: {detail}",
+                    effective.storage.clickhouse.database,
+                    sanitized_clickhouse_url(&effective.storage.clickhouse.url)
+                ));
+            }
+        };
+        if !args.json {
+            println!(
+                "clickhouse: database={} applied_before=[{}] applied_after=[{}] new=[{}]",
+                clickhouse.database,
+                clickhouse.applied_before.join(","),
+                clickhouse.applied_after.join(","),
+                clickhouse.newly_applied.join(",")
+            );
+        }
+        report.clickhouse = Some(clickhouse);
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("migrate: OK");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn ensure_simple_identifier(kind: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Err(anyhow!(
+            "unsupported {kind} {value:?}: only ASCII letters, digits and '_' are allowed"
+        ));
+    }
+    Ok(())
+}
+
+async fn collect_sqlite_status(config: &Config) -> Result<SchemaSqliteStatus> {
+    let path = &config.storage.sqlite.path;
+    let pool = crate::observe::open_existing_sqlite_read_only(path)
+        .await
+        .map_err(|err| anyhow!("{err}"))?;
+    let Some(pool) = pool else {
+        return Err(anyhow!("SQLite database {} does not exist", path.display()));
+    };
+    let migrations = read_sqlite_migrations(&pool).await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .context("cannot list SQLite tables")?;
+    let mut tables = BTreeMap::new();
+    for name in &names {
+        let sql = format!("SELECT count(*) FROM {}", quote_sqlite_ident(name));
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&pool)
+            .await
+            .with_context(|| format!("cannot count SQLite table {name}"))?;
+        tables.insert(name.clone(), u64::try_from(count).unwrap_or(0));
+    }
+    let applied_config_version = if names.iter().any(|name| name == "config_versions") {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT version FROM config_versions WHERE status = 'applied' \
+             ORDER BY version DESC LIMIT 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .context("cannot read the applied configuration version")?
+    } else {
+        None
+    };
+    drop(pool);
+    Ok(SchemaSqliteStatus {
+        path: path.display().to_string(),
+        migrations,
+        applied_config_version,
+        tables,
+    })
+}
+
+fn quote_sqlite_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+async fn read_clickhouse_table_counts(store: &ClickHouseStore) -> Result<BTreeMap<String, u64>> {
+    ensure_simple_identifier("ClickHouse database", store.database())?;
+    let tables = store
+        .list_tables()
+        .await
+        .context("failed to list ClickHouse tables")?;
+    let timeout = store.operation_timeout();
+    let mut counts = BTreeMap::new();
+    for table in tables {
+        ensure_simple_identifier("ClickHouse table", &table)?;
+        let sql = format!(
+            "SELECT count() AS n FROM `{}`.`{}`",
+            store.database(),
+            table
+        );
+        let row = tokio::time::timeout(timeout, async {
+            store
+                .bootstrap_client()
+                .query(sql.as_str())
+                .fetch_one::<ChCountRow>()
+                .await
+        })
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "ClickHouse count for {table} timed out after {} ms",
+                timeout.as_millis()
+            )
+        })?
+        .with_context(|| format!("failed to count ClickHouse table {table}"))?;
+        counts.insert(table, row.n);
+    }
+    Ok(counts)
+}
+
+async fn collect_clickhouse_status(effective_config: &Config) -> SchemaClickHouseStatus {
+    let ch_config = &effective_config.storage.clickhouse;
+    let database = ch_config.database.clone();
+    let failure = |detail: String| SchemaClickHouseStatus {
+        database: database.clone(),
+        reachable: false,
+        error: Some(redact_config_secrets(&detail, effective_config)),
+        schema_versions: Vec::new(),
+        tables: BTreeMap::new(),
+    };
+    let store = match ClickHouseStore::connect(ch_config).await {
+        Ok(store) => store,
+        Err(err) => return failure(format!("{err:#}")),
+    };
+    let result = async {
+        store.ping().await.context("ping failed")?;
+        let schema_versions = read_clickhouse_schema_versions(&store).await?;
+        let tables = read_clickhouse_table_counts(&store).await?;
+        Ok::<_, anyhow::Error>((schema_versions, tables))
+    }
+    .await;
+    match result {
+        Ok((schema_versions, tables)) => SchemaClickHouseStatus {
+            database,
+            reachable: true,
+            error: None,
+            schema_versions,
+            tables,
+        },
+        Err(err) => failure(format!("{err:#}")),
+    }
+}
+
+async fn run_schema(args: &SchemaArgs, config: &Config) -> Result<ExitCode> {
+    match &args.command {
+        SchemaCommand::Status(status) => {
+            let sqlite = collect_sqlite_status(config).await?;
+            let effective = effective_config_for_cli(config).await;
+            let clickhouse = collect_clickhouse_status(&effective).await;
+            let clickhouse_ok = clickhouse.reachable;
+            let report = SchemaStatusReport { sqlite, clickhouse };
+            if status.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "sqlite: path={} migrations=[{}] applied_config_version={} tables={}",
+                    report.sqlite.path,
+                    report
+                        .sqlite
+                        .migrations
+                        .iter()
+                        .map(|migration| migration.version.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    report
+                        .sqlite
+                        .applied_config_version
+                        .map_or_else(|| "-".to_owned(), |version| version.to_string()),
+                    report
+                        .sqlite
+                        .tables
+                        .iter()
+                        .map(|(name, rows)| format!("{name}={rows}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                println!(
+                    "clickhouse: database={} reachable={} schema=[{}] tables={}{}",
+                    report.clickhouse.database,
+                    report.clickhouse.reachable,
+                    report.clickhouse.schema_versions.join(","),
+                    report
+                        .clickhouse
+                        .tables
+                        .iter()
+                        .map(|(name, rows)| format!("{name}={rows}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    report
+                        .clickhouse
+                        .error
+                        .as_deref()
+                        .map(|err| format!(" error={err}"))
+                        .unwrap_or_default()
+                );
+            }
+            if clickhouse_ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
+}
 /// The AF_PACKET Suricata template, embedded so the installed binary does not
 /// depend on the source tree. `deploy/suricata/README.md` documents the
 /// placeholders.
@@ -1233,8 +2107,22 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
             {
                 anyhow::bail!("no user {:?}", reset.username);
             }
-            let temporary =
-                auth::password::generate_temporary_password(config.auth.password_min_length);
+            const MAX_TEMPORARY_ATTEMPTS: u32 = 32;
+            let temporary = (0..MAX_TEMPORARY_ATTEMPTS)
+                .find_map(|_| {
+                    let candidate = auth::password::generate_temporary_password(
+                        config.auth.password_min_length,
+                    );
+                    auth::check_password_policy(&candidate, config.auth.password_min_length)
+                        .is_ok()
+                        .then_some(candidate)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "could not generate a temporary password satisfying the policy after \
+                         {MAX_TEMPORARY_ATTEMPTS} attempts"
+                    )
+                })?;
             let change =
                 auth::set_password(store.pool(), &reset.username, &temporary, password_config)
                     .await?;
@@ -1580,6 +2468,21 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
     }
 }
 
+/// Run `sentinel sensor ...`.
+async fn run_sensor(args: SensorArgs, config: &Config) -> Result<ExitCode> {
+    match args.command {
+        SensorCommand::Status(status) => {
+            let report = crate::observe::collect_sensor_status(config, chrono::Utc::now()).await;
+            if status.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", crate::observe::render_sensor_status(&report));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Best-effort ClickHouse client for the rules history; a down server only
 /// drops the history rows.
 async fn rule_clickhouse(config: &Config) -> Option<ClickHouseStore> {
@@ -1733,6 +2636,23 @@ mod tests {
     }
 
     #[test]
+    fn sensor_status_parses_with_and_without_json() {
+        let cli = Cli::try_parse_from(["sentinel", "sensor", "status"]).unwrap();
+        let Command::Sensor(args) = cli.command else {
+            panic!("expected `sensor`");
+        };
+        let SensorCommand::Status(status) = args.command;
+        assert!(!status.json);
+
+        let cli = Cli::try_parse_from(["sentinel", "sensor", "status", "--json"]).unwrap();
+        let Command::Sensor(args) = cli.command else {
+            panic!("expected `sensor`");
+        };
+        let SensorCommand::Status(status) = args.command;
+        assert!(status.json);
+    }
+
+    #[test]
     fn config_is_absent_without_the_flag() {
         let cli = Cli::try_parse_from(["sentinel", "doctor"]).unwrap();
         assert_eq!(cli.config, None);
@@ -1767,8 +2687,108 @@ mod tests {
         let Command::Config(args) = cli.command else {
             panic!("expected `config`");
         };
-        let ConfigCommand::Check(check) = args.command;
+        let ConfigCommand::Check(check) = args.command else {
+            panic!("expected `config check`");
+        };
         assert!(check.json);
+    }
+
+    #[test]
+    fn config_export_parses_format_and_output() {
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "config",
+            "export",
+            "--format",
+            "toml",
+            "--output",
+            "/tmp/sentinel.toml",
+        ])
+        .unwrap();
+        let Command::Config(args) = cli.command else {
+            panic!("expected `config`");
+        };
+        let ConfigCommand::Export(export) = args.command else {
+            panic!("expected `config export`");
+        };
+        assert_eq!(export.format, ExportFormat::Toml);
+        assert_eq!(export.output, Some(PathBuf::from("/tmp/sentinel.toml")));
+
+        let cli = Cli::try_parse_from(["sentinel", "config", "export"]).unwrap();
+        let Command::Config(args) = cli.command else {
+            panic!("expected `config`");
+        };
+        let ConfigCommand::Export(export) = args.command else {
+            panic!("expected `config export`");
+        };
+        assert_eq!(export.format, ExportFormat::Json);
+        assert_eq!(export.output, None);
+    }
+
+    #[test]
+    fn backup_subcommands_parse() {
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "backup",
+            "create",
+            "--out",
+            "/tmp/backup",
+            "--include-pcap",
+            "--skip-clickhouse",
+            "--allow-concurrent-writes",
+            "--clickhouse-server-dir",
+            "/var/backups/clickhouse",
+            "--clickhouse-local-dir",
+            "/tmp/ch",
+        ])
+        .unwrap();
+        let Command::Backup(args) = cli.command else {
+            panic!("expected `backup`");
+        };
+        let BackupCommand::Create(create) = args.command else {
+            panic!("expected `backup create`");
+        };
+        assert_eq!(create.out, PathBuf::from("/tmp/backup"));
+        assert!(create.include_pcap);
+        assert!(create.skip_clickhouse);
+        assert!(create.allow_concurrent_writes);
+        assert_eq!(
+            create.clickhouse_server_dir,
+            Some(PathBuf::from("/var/backups/clickhouse"))
+        );
+        assert_eq!(create.clickhouse_local_dir, Some(PathBuf::from("/tmp/ch")));
+
+        let cli = Cli::try_parse_from(["sentinel", "backup", "verify", "/tmp/backup"]).unwrap();
+        let Command::Backup(args) = cli.command else {
+            panic!("expected `backup`");
+        };
+        let BackupCommand::Verify(verify) = args.command else {
+            panic!("expected `backup verify`");
+        };
+        assert_eq!(verify.bundle, PathBuf::from("/tmp/backup"));
+
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "backup",
+            "restore",
+            "/tmp/backup",
+            "--force",
+            "--target-clickhouse-database",
+            "sentinel_restore",
+        ])
+        .unwrap();
+        let Command::Backup(args) = cli.command else {
+            panic!("expected `backup`");
+        };
+        let BackupCommand::Restore(restore) = args.command else {
+            panic!("expected `backup restore`");
+        };
+        assert_eq!(restore.bundle, PathBuf::from("/tmp/backup"));
+        assert!(restore.force);
+        assert_eq!(
+            restore.target_clickhouse_database.as_deref(),
+            Some("sentinel_restore")
+        );
     }
 
     #[test]
@@ -2071,6 +3091,293 @@ mod tests {
             yaml_escape("10.0.0.0/8,10.1.0.0/16"),
             "10.0.0.0/8,10.1.0.0/16"
         );
+    }
+
+    #[test]
+    fn migrate_subcommand_parses_component_flags() {
+        let cli = Cli::try_parse_from(["sentinel", "migrate"]).unwrap();
+        let Command::Migrate(args) = cli.command else {
+            panic!("expected `migrate`");
+        };
+        assert!(!args.sqlite_only);
+        assert!(!args.clickhouse_only);
+        assert!(!args.json);
+
+        let cli = Cli::try_parse_from(["sentinel", "migrate", "--sqlite-only", "--json"]).unwrap();
+        let Command::Migrate(args) = cli.command else {
+            panic!("expected `migrate`");
+        };
+        assert!(args.sqlite_only);
+        assert!(!args.clickhouse_only);
+        assert!(args.json);
+
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "--config",
+            "/tmp/x.toml",
+            "migrate",
+            "--clickhouse-only",
+        ])
+        .unwrap();
+        assert_eq!(cli.config.as_deref(), Some(Path::new("/tmp/x.toml")));
+        let Command::Migrate(args) = cli.command else {
+            panic!("expected `migrate`");
+        };
+        assert!(args.clickhouse_only);
+        assert!(!args.sqlite_only);
+    }
+
+    #[test]
+    fn migrate_rejects_conflicting_component_flags() {
+        let err =
+            Cli::try_parse_from(["sentinel", "migrate", "--sqlite-only", "--clickhouse-only"])
+                .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn schema_status_parses_with_and_without_config() {
+        let cli = Cli::try_parse_from([
+            "sentinel", "schema", "status", "--json", "--config", "x.toml",
+        ])
+        .unwrap();
+        assert_eq!(cli.config.as_deref(), Some(Path::new("x.toml")));
+        let Command::Schema(args) = cli.command else {
+            panic!("expected `schema`");
+        };
+        let SchemaCommand::Status(status) = args.command;
+        assert!(status.json);
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-cli-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn migrate_sqlite_component_creates_and_reapplies_schema() {
+        let root = temp_root("migrate");
+        let mut config = Config::default();
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+        config.storage.clickhouse.url = "http://127.0.0.1:1".to_owned();
+        config.storage.clickhouse.database = "sentinel_p4_cli_migrate".to_owned();
+
+        let first = migrate_sqlite_component(&config).await.unwrap();
+        assert_eq!(first.applied_before, Vec::<i64>::new());
+        assert_eq!(first.applied_after, vec![1, 2, 3, 4]);
+        assert_eq!(first.newly_applied, vec![1, 2, 3, 4]);
+        assert_eq!(first.migrations.len(), 4);
+        assert!(first.migrations.iter().all(|migration| migration.success));
+
+        let second = migrate_sqlite_component(&config).await.unwrap();
+        assert_eq!(second.applied_before, vec![1, 2, 3, 4]);
+        assert_eq!(second.applied_after, vec![1, 2, 3, 4]);
+        assert!(second.newly_applied.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn migrate_clickhouse_failure_reports_without_leaking_password() {
+        let root = temp_root("migrate-ch");
+        let mut config = Config::default();
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+        config.storage.clickhouse.url = "http://127.0.0.1:1".to_owned();
+        config.storage.clickhouse.database = "sentinel_p4_cli_ch".to_owned();
+        config.storage.clickhouse.user = "default".to_owned();
+        config.storage.clickhouse.password = "super-secret-clickhouse-password".to_owned();
+        config.storage.clickhouse.operation_timeout_ms = 500;
+
+        let args = MigrateArgs {
+            sqlite_only: false,
+            clickhouse_only: true,
+            json: false,
+        };
+        let err = run_migrate(&args, &config).await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("ClickHouse migration failed"), "{message}");
+        assert!(
+            !message.contains("super-secret-clickhouse-password"),
+            "password leaked in error: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn migrate_sqlite_only_does_not_contact_clickhouse() {
+        let root = temp_root("migrate-sqlite-only");
+        let mut config = Config::default();
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+        config.storage.clickhouse.url = "http://127.0.0.1:1".to_owned();
+        config.storage.clickhouse.database = "sentinel_p4_sqlite_only".to_owned();
+        config.storage.clickhouse.password = "unused-secret".to_owned();
+        config.storage.clickhouse.operation_timeout_ms = 300;
+
+        let args = MigrateArgs {
+            sqlite_only: true,
+            clickhouse_only: false,
+            json: true,
+        };
+        let code = run_migrate(&args, &config).await.unwrap();
+        let _ = code;
+        let store = SqliteStore::connect(&config.storage.sqlite.path)
+            .await
+            .unwrap();
+        let migrations: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(migrations, 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn migrate_clickhouse_only_does_not_create_sqlite_database() {
+        let root = temp_root("migrate-ch-only");
+        let mut config = Config::default();
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+        config.storage.clickhouse.url = "http://127.0.0.1:1".to_owned();
+        config.storage.clickhouse.database = "sentinel_p4_ch_only".to_owned();
+        config.storage.clickhouse.password = "unused-secret".to_owned();
+        config.storage.clickhouse.operation_timeout_ms = 300;
+
+        let args = MigrateArgs {
+            sqlite_only: false,
+            clickhouse_only: true,
+            json: false,
+        };
+        let err = run_migrate(&args, &config).await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("ClickHouse migration failed"), "{message}");
+        assert!(
+            !config.storage.sqlite.path.exists(),
+            "clickhouse-only migrate must not create or migrate SQLite"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn migrate_clickhouse_error_redacts_all_configured_secrets() {
+        let root = temp_root("migrate-redact");
+        let mut config = Config::default();
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+        config.storage.clickhouse.url = "http://urluser:urlpass@127.0.0.1:1".to_owned();
+        config.storage.clickhouse.database = "sentinel_p4_redact".to_owned();
+        config.storage.clickhouse.password = "secret-clickhouse-password".to_owned();
+        config.storage.clickhouse.operation_timeout_ms = 300;
+        if let Some(source) = config.rules.sources.first_mut() {
+            source.auth_key = Some("secret-rule-auth-key".to_owned());
+        }
+        let redacted = redact_config_secrets(
+            "password=secret-clickhouse-password key=secret-rule-auth-key url=http://urluser:urlpass@127.0.0.1:1",
+            &config,
+        );
+        assert!(
+            !redacted.contains("secret-clickhouse-password"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains("secret-rule-auth-key"), "{redacted}");
+        assert!(!redacted.contains("urlpass"), "{redacted}");
+        assert!(!redacted.contains("urluser"), "{redacted}");
+
+        let args = MigrateArgs {
+            sqlite_only: false,
+            clickhouse_only: true,
+            json: false,
+        };
+        let err = run_migrate(&args, &config).await.unwrap_err();
+        let message = format!("{err:#}");
+        for secret in [
+            "secret-clickhouse-password",
+            "secret-rule-auth-key",
+            "urluser",
+            "urlpass",
+        ] {
+            assert!(!message.contains(secret), "leaked {secret}: {message}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn schema_clickhouse_status_reports_redacted_error_when_unreachable() {
+        let mut config = Config::default();
+        config.storage.clickhouse.url = "http://urluser:urlpass@127.0.0.1:1".to_owned();
+        config.storage.clickhouse.database = "sentinel_p4_schema_redact".to_owned();
+        config.storage.clickhouse.password = "schema-secret-password".to_owned();
+        config.storage.clickhouse.operation_timeout_ms = 300;
+        if let Some(source) = config.rules.sources.first_mut() {
+            source.auth_key = Some("schema-secret-auth-key".to_owned());
+        }
+        let status = collect_clickhouse_status(&config).await;
+        assert!(!status.reachable);
+        let error = status.error.clone().expect("error detail");
+        for secret in [
+            "schema-secret-password",
+            "schema-secret-auth-key",
+            "urluser",
+            "urlpass",
+        ] {
+            assert!(!error.contains(secret), "leaked {secret}: {error}");
+        }
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["reachable"], serde_json::json!(false));
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_sqlite_status_reports_migrations_version_and_counts() {
+        let root = temp_root("schema");
+        let mut config = Config::default();
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+
+        let store = SqliteStore::connect(&config.storage.sqlite.path)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        sqlx::query(
+            "INSERT INTO config_versions (id, version, diff, status) \
+             VALUES ('cfg-1', 1, 'initial', 'applied')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        drop(store);
+
+        let status = collect_sqlite_status(&config).await.unwrap();
+        assert_eq!(
+            status
+                .migrations
+                .iter()
+                .map(|migration| migration.version)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(status.applied_config_version, Some(1));
+        assert_eq!(status.tables.get("config_versions"), Some(&1));
+        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&4));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn schema_sqlite_status_rejects_a_missing_database_without_creating_it() {
+        let root = temp_root("schema-missing");
+        let mut config = Config::default();
+        config.storage.sqlite.path = root.join("data").join("sentinel.db");
+        let err = collect_sqlite_status(&config).await.unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
+        assert!(!config.storage.sqlite.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

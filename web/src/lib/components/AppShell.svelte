@@ -153,6 +153,14 @@
 			<main class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 sm:p-4 lg:p-5">
 				{@render children()}
 			</main>
+			<footer class="break-words border-t border-slate-200 bg-white px-3 py-2 text-[10px] leading-relaxed text-slate-400 sm:px-4">
+				GeoIP 数据署名（按部署所选数据库）：MaxMind GeoLite2 需账号并遵守 GeoLite2 EULA，署名
+				“This product includes GeoLite Data created by MaxMind, available from
+				https://www.maxmind.com”；DB-IP Lite 为 CC BY 4.0，需展示
+				<a class="underline hover:text-slate-600" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>。
+				规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch Feodo Tracker/SSLBL 为 CC0-1.0，
+				URLhaus 按 abuse.ch Terms of Use（公平使用，商业使用可能需订阅）。
+			</footer>
 		</div>
 	</div>
 </div>

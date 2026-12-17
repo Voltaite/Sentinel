@@ -2639,7 +2639,7 @@
           "pcap"
         ],
         "summary": "Download the extracted capture of one flow as `.pcap.zst`.",
-        "description": "The file is read from `pcap.flows_dir`; the stored path is canonicalised\nand must stay inside that directory, so a tampered `pcap` row cannot serve\n`/etc/passwd`. Downloading is audited in `audit_log`.",
+        "description": "The file is read from `pcap.flows_dir`. New captures store absolute\n`pcap.path` values; historical relative rows are resolved against the\nprocess working directory (the pre-P4 behaviour) and must still resolve\ninside the canonical `flows_dir`, so a tampered row cannot serve\n`/etc/passwd`. Downloading is audited in `audit_log`.",
         "operationId": "download_pcap",
         "parameters": [
           {
@@ -4144,6 +4144,24 @@
   },
   "components": {
     "schemas": {
+      "ActiveAlert": {
+        "type": "object",
+        "description": "One active operational alert (PLAN.md §6.12).",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable alert code, e.g. `kernel_drops` or `disk_high`."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable explanation with the observed values."
+          }
+        }
+      },
       "AlertItem": {
         "type": "object",
         "description": "One alert row.",
@@ -4810,6 +4828,24 @@
           "decode_errors"
         ],
         "properties": {
+          "bandwidth_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bandwidth in bits per second; always `null` because Suricata decoder\nbyte counters are not mapped into `sensor_stats` or telemetry.",
+            "minimum": 0
+          },
+          "clickhouse_parts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`sensor_stats.clickhouse_parts` column value from the latest stats\nrecord (currently always `0`; the pipeline does not observe it there).",
+            "minimum": 0
+          },
           "decode_errors": {
             "type": "integer",
             "format": "int64",
@@ -4819,6 +4855,24 @@
           "eve_connected": {
             "type": "boolean",
             "description": "Whether the EVE socket is connected."
+          },
+          "eve_events": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`sensor_stats.eve_events` from the latest stats record; `null` before\nthe first record.",
+            "minimum": 0
+          },
+          "insert_queue_depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`sensor_stats.insert_queue_depth` from the latest stats record.",
+            "minimum": 0
           },
           "interface": {
             "type": "string",
@@ -4858,6 +4912,88 @@
             "format": "int64",
             "description": "Suricata uptime in seconds from the last `stats` record; `0` before the\nfirst one.",
             "minimum": 0
+          }
+        }
+      },
+      "ClickHouseDiskReport": {
+        "type": "object",
+        "description": "One ClickHouse disk row (`system.disks`).",
+        "required": [
+          "name",
+          "total_bytes",
+          "free_bytes",
+          "used_bytes"
+        ],
+        "properties": {
+          "free_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Free space in bytes.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Disk name."
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total space in bytes.",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Used space in bytes (`total - free`, saturated).",
+            "minimum": 0
+          }
+        }
+      },
+      "ClickHouseStorageReport": {
+        "type": "object",
+        "description": "ClickHouse `system.parts`/`system.disks` metrics.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "disks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ClickHouseDiskReport"
+            },
+            "description": "Rows from `system.disks`; `None` when the query failed/was denied."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a metric is unavailable."
+          },
+          "parts_active": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Active parts in the configured database.",
+            "minimum": 0
+          },
+          "parts_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes on disk for active parts in the configured database.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `partial` or `not_collected`."
           }
         }
       },
@@ -4965,6 +5101,123 @@
             "type": "string",
             "description": "Exclusive upper bound. Defaults to the current time when omitted.",
             "example": "2026-12-15T00:00:00.000000Z"
+          }
+        }
+      },
+      "DiskStatus": {
+        "type": "object",
+        "description": "Filesystem usage of the sensor data directory.",
+        "required": [
+          "path",
+          "total_bytes",
+          "used_bytes",
+          "free_bytes",
+          "used_percent",
+          "alert_threshold_percent"
+        ],
+        "properties": {
+          "alert_threshold_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "Alert threshold percentage from `pcap.disk_high_watermark`."
+          },
+          "free_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes available.",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string",
+            "description": "Path whose filesystem was measured."
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Filesystem size in bytes.",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes in use.",
+            "minimum": 0
+          },
+          "used_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "Used percentage in `0..=100`."
+          }
+        }
+      },
+      "DiskTargetStatus": {
+        "type": "object",
+        "description": "Used filesystem target shared by CLI and `/api/v1/sensor`.\n\n`paths.data_dir` and `pcap.flows_dir` are sampled; targets on the same\n`df` filesystem are merged into one entry whose `paths` lists every\nconfigured path on that filesystem.",
+        "required": [
+          "paths",
+          "threshold_ratio"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why `df -Pk` failed for these paths."
+          },
+          "filesystem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`df -Pk` filesystem column, when available."
+          },
+          "free_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes available.",
+            "minimum": 0
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Configured paths measured on this filesystem."
+          },
+          "threshold_ratio": {
+            "type": "number",
+            "format": "double",
+            "description": "Alert threshold ratio from `pcap.disk_high_watermark`."
+          },
+          "total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Filesystem size in bytes.",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes in use.",
+            "minimum": 0
+          },
+          "used_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used percentage in `0..=100`."
           }
         }
       },
@@ -5625,6 +5878,42 @@
           }
         }
       },
+      "MemcapReport": {
+        "type": "object",
+        "description": "Flow/stream memcap availability.",
+        "required": [
+          "status",
+          "note"
+        ],
+        "properties": {
+          "flow": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Flow memcap, if collected.",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string",
+            "description": "Explanation of the missing value."
+          },
+          "status": {
+            "type": "string",
+            "description": "Always `not_collected` until the stats mapping stores memcap."
+          },
+          "stream": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Stream memcap, if collected.",
+            "minimum": 0
+          }
+        }
+      },
       "PcapItem": {
         "type": "object",
         "description": "One `pcap` row.",
@@ -6183,6 +6472,68 @@
           }
         }
       },
+      "RulesSummary": {
+        "type": "object",
+        "description": "Summary of the rules status file, shared by the CLI and `/api/v1/sensor`.",
+        "required": [
+          "loaded_count",
+          "last_update_was_manual_rollback"
+        ],
+        "properties": {
+          "current_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version `current` points at."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when the status file or `current` link could not be read."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last failure reason from the status file."
+          },
+          "last_update_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the last attempt finished, RFC 3339."
+          },
+          "last_update_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last attempt message."
+          },
+          "last_update_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`success`, `partial`, `failed`, `error` or `rolled-back`."
+          },
+          "last_update_was_manual_rollback": {
+            "type": "boolean",
+            "description": "`true` when the last attempt was a successful manual rollback."
+          },
+          "loaded_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules in the current version manifest (0 when no version exists).",
+            "minimum": 0
+          }
+        }
+      },
       "SankeyData": {
         "type": "object",
         "description": "Sankey graph for top attack relations:\nsource -> event type -> target -> asset group.",
@@ -6279,16 +6630,66 @@
           "capture",
           "ingest",
           "spool",
-          "storage"
+          "storage",
+          "disks",
+          "memcap",
+          "clickhouse_storage",
+          "alerts"
         ],
         "properties": {
+          "alerts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActiveAlert"
+            },
+            "description": "Active operational alerts (PLAN.md §6.12)."
+          },
           "capture": {
             "$ref": "#/components/schemas/CaptureStatus",
             "description": "Capture engine and the latest Suricata counters."
           },
+          "capture_pps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Average packets/s over the interval between the two most recent\nSuricata `stats` records (a window average, not instantaneous pps);\n`null` until two records have been seen."
+          },
           "clickhouse_database": {
             "type": "string",
             "description": "ClickHouse database the sensor writes to."
+          },
+          "clickhouse_storage": {
+            "$ref": "#/components/schemas/ClickHouseStorageReport",
+            "description": "ClickHouse `system.parts` / `system.disks` metrics."
+          },
+          "disk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DiskStatus",
+                "description": "Filesystem usage of `paths.data_dir`; `null` when `df -Pk` failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiskTargetStatus"
+            },
+            "description": "Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`."
+          },
+          "eve_lag_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "EVE lag from the latest `stats` event in milliseconds; `null` before\nthe first stats record.",
+            "minimum": 0
           },
           "id": {
             "type": "string",
@@ -6302,11 +6703,40 @@
             "type": "string",
             "description": "Configured `sensor.interface` (or `capture.interface` when set)."
           },
+          "interface_up": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the capture interface is up according to sysfs; `null` when\nthe state could not be read in time."
+          },
+          "last_event_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Time the EVE consumer last accepted any event, RFC 3339; `null` before\nthe first event."
+          },
+          "memcap": {
+            "$ref": "#/components/schemas/MemcapReport",
+            "description": "Flow/stream memcap status; `not_collected` while the schema has no\nmemcap columns."
+          },
           "pcap": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PcapStatus",
                 "description": "PCAP extraction counters; `null` when `pcap.enabled = false` or the\nPCAP service is not running."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rules": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RulesSummary",
+                "description": "Rule version, loaded rule count and last update summary; `null` when\nthe status read timed out."
               },
               {
                 "type": "null"

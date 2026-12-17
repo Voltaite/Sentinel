@@ -8,8 +8,9 @@
 //!    alert path down.
 //! 3. One worker task scans the Suricata ring read-only for the five-tuple
 //!    (both directions) inside `[ts - extract_before_sec, ts + extract_after_sec]`
-//!    and writes `<flows_dir>/YYYY/MM/DD/<flow_id>.pcap.zst` (zstd, 0600,
-//!    temp file + fsync + rename). An existing file is reused, never rewritten.
+//!    and writes `<flows_dir>/YYYY/MM/DD/<flow_id>.pcap.zst` (zstd, file 0600,
+//!    directories from `flows_dir` down plus `flows_dir/tmp` 0700, temp file +
+//!    fsync + rename). An existing file is reused, never rewritten.
 //! 4. A row is inserted into the `pcap` table (see [`store::PcapRow`]).
 //! 5. [`retention::run_loop`] enforces `retention_days`, `max_bytes` and the
 //!    filesystem watermark, deleting rows and files together.
@@ -38,6 +39,23 @@ use crate::store::ClickHouseStore;
 pub use extract::{AlertJob, ExtractResult, ExtractSettings, Extracted};
 pub use retention::{RetentionSettings, RetentionSummary};
 pub use store::{ClickHousePcapIndex, PcapIndex, PcapRow, RecordOutcome};
+
+/// Return `path` as an absolute path, resolving relative paths against the
+/// process working directory (`cwd` at startup/extraction time).
+///
+/// Relative `pcap.flows_dir` configurations are still accepted so existing
+/// deployments keep starting; new `pcap.path` rows are stored absolute so the
+/// download API can apply one canonical prefix guard regardless of the
+/// process working directory later.
+#[must_use]
+pub fn absolute_flows_dir(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
 
 /// Bounded queue between the writer and the extractor. When it is full the
 /// alert stays in ClickHouse and only its capture is skipped.

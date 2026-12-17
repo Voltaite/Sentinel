@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { RuleSource } from '$lib/api/client';
-	import { sourceStatusMeta } from '$lib/rules/format';
+	import { sourceLicenseLabel, sourceStatusMeta } from '$lib/rules/format';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	let { sources }: { sources: RuleSource[] } = $props();
@@ -11,7 +11,7 @@
 		<div class="min-w-0">
 			<h2 class="text-sm font-semibold text-slate-900">规则源状态</h2>
 			<p class="mt-0.5 text-[11px] text-slate-500">
-				来源 GET /api/v1/rules/sources · 源类型：后端暂未提供（仅 name / url / enabled 等字段）
+				来源 GET /api/v1/rules/sources · 源类型：后端暂未提供（仅 name / url / enabled 等字段）· 许可按源名标注（ET Open 混合、URLhaus 按 abuse.ch Terms of Use）
 			</p>
 		</div>
 		<span class="text-[11px] text-slate-400">共 {formatNumber(sources.length)} 个源</span>
@@ -45,6 +45,9 @@
 							<span class="block text-[10px] text-slate-400 lg:hidden">源名 / URL</span>
 							<span class="font-medium text-slate-800">{source.name}</span>
 							<span class="mt-0.5 block break-all text-[11px] text-slate-400">{source.url}</span>
+							<span class="mt-0.5 block break-words text-[10px] text-slate-500">
+								许可：{sourceLicenseLabel(source.name)}
+							</span>
 						</div>
 						<div class="min-w-0">
 							<span class="block text-[10px] text-slate-400 lg:hidden">启用</span>

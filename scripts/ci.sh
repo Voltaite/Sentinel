@@ -9,6 +9,7 @@
 #   scripts/ci.sh fmt clippy     # selected stages
 #
 # Stages: rust fmt clippy test web openapi replay clickhouse e2e geoip embed
+# Optional (opt-in by name, not in the default list): supply-chain
 #
 # A stage whose inputs do not exist yet prints SKIP and succeeds; the guards are
 # marked TODO(slice *) so later slices can drop them.
@@ -250,6 +251,22 @@ stage_geoip() {
     fi
 }
 
+# --- Supply-chain checks (opt-in, not in the default stage list) ----------
+
+# PLAN §9/§12.6: cargo audit, cargo deny, pnpm audit, SBOM check (read-only)
+# and license inventory. Kept out of the default list so a missing
+# cargo-audit/cargo-deny only SKIPs when explicitly requested;
+# `scripts/supply-chain.sh --strict` turns missing tools into failures. Run
+# `bash scripts/ci.sh supply-chain`; update the SBOM explicitly with
+# `scripts/supply-chain.sh --update-sbom`.
+stage_supply_chain() {
+    if [[ -f scripts/supply-chain.sh ]]; then
+        run 'supply-chain checks' bash scripts/supply-chain.sh
+    else
+        skip 'supply-chain checks' 'scripts/supply-chain.sh not present yet'
+    fi
+}
+
 # --- dispatch -------------------------------------------------------------
 
 stages=("$@")
@@ -274,6 +291,7 @@ for stage in "${stages[@]}"; do
         e2e) stage_e2e ;;
         geoip) stage_geoip ;;
         embed) stage_embed ;;
+        supply-chain) stage_supply_chain ;;
         *)
             printf '[ci] unknown stage: %s\n' "${stage}" >&2
             exit 2

@@ -31,6 +31,148 @@ impl PasswordConfig {
     }
 }
 
+/// Common weak base words (compared after lower-casing, removing
+/// punctuation and stripping trailing digits).
+const WEAK_WORDS: &[&str] = &[
+    "123456",
+    "1234567",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "abc123",
+    "abc12345",
+    "admin",
+    "administrator",
+    "asdfgh",
+    "asdfghjk",
+    "baseball",
+    "changeme",
+    "default",
+    "dragon",
+    "football",
+    "iloveyou",
+    "letmein",
+    "monkey",
+    "passwd",
+    "password",
+    "passw0rd",
+    "qwerty",
+    "qwertyuiop",
+    "secret",
+    "sentinel",
+    "welcome",
+    "zxcvbnm",
+];
+
+/// Explain why `password` is obviously weak, or `None` when it is not.
+///
+/// This is intentionally conservative: it rejects only empty/whitespace-only
+/// passwords, common dictionary words with trivial decorations (including
+/// simple leet substitutions such as `P@ssw0rd`), single-character repeats,
+/// short repeated patterns and pure ascending/descending sequences. The caller
+/// applies the configured minimum length separately.
+#[must_use]
+pub fn weak_password_reason(password: &str) -> Option<&'static str> {
+    let lower = password.trim().to_lowercase();
+    if lower.is_empty() {
+        return Some("it is empty or whitespace-only");
+    }
+    let alnum: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    let leet = leet_normalize(&lower);
+    let leet_alnum: String = leet
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    for candidate in [
+        lower.as_str(),
+        alnum.as_str(),
+        leet.as_str(),
+        leet_alnum.as_str(),
+    ] {
+        let stripped = candidate.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        if WEAK_WORDS.contains(&candidate) || WEAK_WORDS.contains(&stripped) {
+            return Some("it is a common weak password");
+        }
+    }
+
+    for candidate in [lower.as_str(), alnum.as_str()] {
+        if candidate.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = candidate.chars().collect();
+        if chars.len() >= 2 && chars.windows(2).all(|pair| pair[0] == pair[1]) {
+            return Some("it repeats a single character");
+        }
+        if is_repeated_pattern(&chars) {
+            return Some("it is a repeated pattern");
+        }
+        if is_pure_sequence(&chars) {
+            return Some("it is a sequential character run");
+        }
+    }
+    None
+}
+
+/// Map common leet substitutions to letters so `P@ssw0rd` is compared as
+/// `password`. Only the weak-word check uses this form; it is not a general
+/// password canonicalisation and does not affect stored hashes.
+fn leet_normalize(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            '@' => 'a',
+            '$' => 's',
+            other => other,
+        })
+        .collect()
+}
+
+fn is_repeated_pattern(chars: &[char]) -> bool {
+    let len = chars.len();
+    if len < 4 {
+        return false;
+    }
+    for period in 1..=len / 2 {
+        if !len.is_multiple_of(period) {
+            continue;
+        }
+        if chars
+            .iter()
+            .enumerate()
+            .all(|(index, ch)| *ch == chars[index % period])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pure_sequence(chars: &[char]) -> bool {
+    if chars.len() < 4 {
+        return false;
+    }
+    let all_digits = chars.iter().all(char::is_ascii_digit);
+    let all_letters = chars.iter().all(char::is_ascii_alphabetic);
+    if !all_digits && !all_letters {
+        return false;
+    }
+    let asc = chars
+        .windows(2)
+        .all(|pair| pair[1].to_ascii_lowercase() as u32 == pair[0].to_ascii_lowercase() as u32 + 1);
+    let desc = chars
+        .windows(2)
+        .all(|pair| pair[1].to_ascii_lowercase() as u32 + 1 == pair[0].to_ascii_lowercase() as u32);
+    asc || desc
+}
+
 /// Generate a random temporary password for `sentinel user reset`.
 ///
 /// It is at least 16 characters and at least `min_length` when that is larger;
@@ -124,6 +266,47 @@ mod tests {
     #[test]
     fn a_malformed_hash_is_an_error_not_a_mismatch() {
         assert!(verify_password("not-a-phc-string", "x").is_err());
+    }
+
+    #[test]
+    fn weak_passwords_are_classified_and_normal_passphrases_pass() {
+        for weak in [
+            "password",
+            "PASSWORD",
+            "password1!",
+            "Passw0rd",
+            "P@ssw0rd",
+            "p@ssw0rd!",
+            "p4ssw0rd",
+            "12345678",
+            "12345678!",
+            "87654321!",
+            "qwertyuiop",
+            "sentinel",
+            "Sentinel2026",
+            "aaaaaaaa",
+            "aaaaaaaa!",
+            "11111111",
+            "abababab",
+            "abcdefgh",
+            "        ",
+            "",
+        ] {
+            assert!(
+                weak_password_reason(weak).is_some(),
+                "{weak:?} must be rejected as weak"
+            );
+        }
+        // A single character is not a "repeated single character"; the
+        // configured minimum length (not this helper) handles short input.
+        assert_eq!(weak_password_reason("x"), None);
+        for strong in [
+            "correct horse battery staple",
+            "Tz9#vK2mQp7!long",
+            "correct-horse-battery-staple",
+        ] {
+            assert_eq!(weak_password_reason(strong), None, "{strong:?}");
+        }
     }
 
     #[test]

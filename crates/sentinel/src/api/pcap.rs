@@ -227,8 +227,10 @@ pub async fn list_pcap(
 
 /// Download the extracted capture of one flow as `.pcap.zst`.
 ///
-/// The file is read from `pcap.flows_dir`; the stored path is canonicalised
-/// and must stay inside that directory, so a tampered `pcap` row cannot serve
+/// The file is read from `pcap.flows_dir`. New captures store absolute
+/// `pcap.path` values; historical relative rows are resolved against the
+/// process working directory (the pre-P4 behaviour) and must still resolve
+/// inside the canonical `flows_dir`, so a tampered row cannot serve
 /// `/etc/passwd`. Downloading is audited in `audit_log`.
 #[utoipa::path(
     get,
@@ -326,57 +328,112 @@ pub async fn download_pcap(
 }
 
 /// Render a stored capture path relative to `flows_dir` so the list response
-/// never discloses the sensor's absolute filesystem layout. Relative stored
-/// paths are already relative to `flows_dir`; absolute paths outside it are
-/// reduced to their file name.
+/// never discloses the sensor's absolute filesystem layout.
+///
+/// Both shapes are normalised to the same relative display string: absolute
+/// paths under `flows_dir`, and historical relative rows resolved against the
+/// process CWD (matching the pre-P4 extractor, where a relative `flows_dir`
+/// produced rows like `flows/YYYY/MM/DD/<flow>.pcap.zst`). Rows already
+/// relative to `flows_dir` stay as-is when they do not resolve inside it;
+/// absolute paths outside it are reduced to their file name.
 fn relative_capture_path(stored: &str, flows_dir: &Path) -> String {
-    let path = Path::new(stored);
-    if let Ok(relative) = path.strip_prefix(flows_dir) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    relative_capture_path_in(stored, flows_dir, &cwd)
+}
+
+fn relative_capture_path_in(stored: &str, flows_dir: &Path, cwd: &Path) -> String {
+    let stored_path = Path::new(stored);
+    let flows_abs = if flows_dir.is_absolute() {
+        flows_dir.to_path_buf()
+    } else {
+        cwd.join(flows_dir)
+    };
+    let candidate = if stored_path.is_absolute() {
+        stored_path.to_path_buf()
+    } else {
+        cwd.join(stored_path)
+    };
+    if let Ok(relative) = candidate.strip_prefix(&flows_abs) {
         return relative.to_string_lossy().into_owned();
     }
-    if !path.is_absolute() {
-        return path.to_string_lossy().into_owned();
-    }
     if let (Ok(root), Ok(canonical)) = (
-        std::fs::canonicalize(flows_dir),
-        std::fs::canonicalize(path),
+        std::fs::canonicalize(&flows_abs),
+        std::fs::canonicalize(&candidate),
     ) && let Ok(relative) = canonical.strip_prefix(&root)
     {
         return relative.to_string_lossy().into_owned();
     }
-    path.file_name()
+    if !stored_path.is_absolute() {
+        return stored.to_owned();
+    }
+    stored_path
+        .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-/// Resolve the stored path against `flows_dir` and open it read-only.
+/// Resolve `stored` to a canonical path inside `flows_dir`.
 ///
-/// Both the directory and the file are canonicalised; a stored path that
-/// escapes the directory (tampered row, symlink) is refused with a 404 so the
-/// error does not disclose the real location.
+/// New rows store absolute paths. Historical rows may be relative; those are
+/// resolved against `cwd` (the process working directory at download time,
+/// matching the pre-P4 extractor) before canonicalisation. Both `flows_dir`
+/// and the candidate are canonicalised, and any canonical result outside
+/// `flows_dir` (`..` traversal, absolute `/etc/passwd`, or a symlink escape)
+/// is rejected.
+fn resolve_capture_path(stored: &str, flows_dir: &Path, cwd: &Path) -> Option<PathBuf> {
+    if stored.trim().is_empty() {
+        return None;
+    }
+    let flows_abs = if flows_dir.is_absolute() {
+        flows_dir.to_path_buf()
+    } else {
+        cwd.join(flows_dir)
+    };
+    let root = std::fs::canonicalize(flows_abs).ok()?;
+    let candidate = if Path::new(stored).is_absolute() {
+        PathBuf::from(stored)
+    } else {
+        cwd.join(stored)
+    };
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    if !std::fs::metadata(&canonical).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    canonical.starts_with(&root).then_some(canonical)
+}
+
+/// Open a stored capture read-only after checking it stays in `flows_dir`.
+///
+/// Absolute stored paths are used directly; historical relative paths are
+/// resolved against the process working directory and then canonicalised.
+/// The canonical result must stay inside the canonical `flows_dir`; anything
+/// else (tampered row, `..` traversal or symlink escape) is refused with a
+/// 404 so the error does not disclose the real location.
 async fn open_capture(
     flows_dir: &Path,
     stored: &str,
     flow_id: u64,
 ) -> Result<(tokio::fs::File, u64), ApiError> {
-    let root = tokio::fs::canonicalize(flows_dir)
-        .await
-        .map_err(|_| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
-    let candidate = PathBuf::from(stored);
-    let canonical = tokio::fs::canonicalize(&candidate)
-        .await
-        .map_err(|_| ApiError::not_found(format!("no capture for flow {flow_id}")))?;
-    if !canonical.starts_with(&root) {
-        tracing::warn!(
-            target: "sentinel::api",
-            "refusing capture path {} outside pcap.flows_dir {}",
-            canonical.display(),
-            root.display()
-        );
-        return Err(ApiError::not_found(format!(
-            "no capture for flow {flow_id}"
-        )));
-    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let flows_owned = flows_dir.to_path_buf();
+    let stored_owned = stored.to_owned();
+    let canonical = match tokio::task::spawn_blocking(move || {
+        resolve_capture_path(&stored_owned, &flows_owned, &cwd)
+    })
+    .await
+    {
+        Ok(Some(path)) => path,
+        _ => {
+            tracing::warn!(
+                target: "sentinel::api",
+                "refusing capture path {stored:?} outside pcap.flows_dir {}",
+                flows_dir.display()
+            );
+            return Err(ApiError::not_found(format!(
+                "no capture for flow {flow_id}"
+            )));
+        }
+    };
 
     let file = tokio::fs::File::open(&canonical)
         .await
@@ -532,6 +589,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listed_paths_normalise_historical_relative_rows_with_absolute_flows_dir() {
+        let cwd = Path::new("/var/lib/sentinel");
+        let flows = Path::new("/var/lib/sentinel/pcap/flows");
+        assert_eq!(
+            relative_capture_path_in("pcap/flows/2026/12/15/7.pcap.zst", flows, cwd),
+            "2026/12/15/7.pcap.zst",
+            "relative stored path under CWD is shown like an absolute row"
+        );
+        assert_eq!(
+            relative_capture_path_in(
+                "/var/lib/sentinel/pcap/flows/2026/12/15/7.pcap.zst",
+                flows,
+                cwd
+            ),
+            "2026/12/15/7.pcap.zst"
+        );
+        assert_eq!(
+            relative_capture_path_in("2026/12/15/7.pcap.zst", flows, cwd),
+            "2026/12/15/7.pcap.zst",
+            "an already-relative row that does not resolve under CWD stays as-is"
+        );
+        assert_eq!(
+            relative_capture_path_in("/etc/passwd", flows, cwd),
+            "passwd"
+        );
+    }
+
+    #[test]
+    fn previous_relative_flows_dir_paths_display_consistently() {
+        let cwd = Path::new("/var/lib/sentinel");
+        let flows = Path::new("pcap/flows");
+        assert_eq!(
+            relative_capture_path_in("pcap/flows/2026/12/15/7.pcap.zst", flows, cwd),
+            "2026/12/15/7.pcap.zst"
+        );
+    }
+
     #[tokio::test]
     async fn a_capture_outside_the_flow_directory_is_refused() {
         let base = std::env::temp_dir().join(format!(
@@ -547,7 +642,6 @@ mod tests {
         let inside = flows.join("1.pcap.zst");
         tokio::fs::write(&inside, b"pcap").await.unwrap();
 
-        assert!(open_capture(&flows, "1.pcap.zst", 1).await.is_err());
         let (_, size) = open_capture(&flows, inside.to_str().unwrap(), 1)
             .await
             .unwrap();
@@ -557,6 +651,152 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+
+    #[test]
+    fn relative_stored_paths_resolve_against_cwd_inside_flows_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "sentinel-pcap-resolve-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let flows = base.join("flows");
+        let nested = flows.join("2026").join("12");
+        std::fs::create_dir_all(&nested).unwrap();
+        let outside = base.join("secret");
+        std::fs::write(&outside, b"secret").unwrap();
+        let inside = nested.join("7.pcap.zst");
+        std::fs::write(&inside, b"pcap").unwrap();
+
+        // Historical relative stored path resolved against the process CWD
+        // (`flows` here), matching the pre-P4 extractor when flows_dir was
+        // itself relative.
+        let resolved = resolve_capture_path("2026/12/7.pcap.zst", &flows, &flows)
+            .expect("relative path inside cwd/flows must resolve");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&inside).unwrap(),
+            "resolved path must be canonical"
+        );
+
+        // Relative and absolute escapes are refused.
+        assert!(resolve_capture_path("../secret", &flows, &flows).is_none());
+        assert!(resolve_capture_path("2026/../../secret", &flows, &flows).is_none());
+        assert!(resolve_capture_path("/etc/passwd", &flows, &flows).is_none());
+        assert!(resolve_capture_path(outside.to_str().unwrap(), &flows, &flows).is_none());
+
+        // Absolute traversal that names a real outside file is refused.
+        let traversal = nested.join("../../../secret");
+        assert!(traversal.exists(), "fixture path: {}", traversal.display());
+        assert!(
+            resolve_capture_path(traversal.to_str().unwrap(), &flows, &flows).is_none(),
+            "absolute traversal must not escape flows_dir"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = flows.join("link.pcap.zst");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                resolve_capture_path(link.to_str().unwrap(), &flows, &flows).is_none(),
+                "an absolute symlink outside must be refused"
+            );
+            assert!(
+                resolve_capture_path("link.pcap.zst", &flows, &flows).is_none(),
+                "a relative symlink outside must be refused"
+            );
+        }
+
+        // Absolute inside path still works.
+        assert_eq!(
+            resolve_capture_path(inside.to_str().unwrap(), &flows, &flows),
+            Some(std::fs::canonicalize(&inside).unwrap())
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn relative_flows_dir_resolves_historical_relative_stored_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "sentinel-pcap-relflows-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let nested = base.join("flows").join("2026").join("12");
+        std::fs::create_dir_all(&nested).unwrap();
+        let inside = nested.join("7.pcap.zst");
+        std::fs::write(&inside, b"pcap").unwrap();
+
+        let resolved = resolve_capture_path("flows/2026/12/7.pcap.zst", Path::new("flows"), &base)
+            .expect("relative flows_dir and CWD-relative stored path must resolve");
+        assert_eq!(resolved, std::fs::canonicalize(&inside).unwrap());
+
+        // Empty, directory and ".", stored paths are refused.
+        assert!(resolve_capture_path("", Path::new("flows"), &base).is_none());
+        assert!(resolve_capture_path(".", Path::new("flows"), &base).is_none());
+        assert!(resolve_capture_path("flows", Path::new("flows"), &base).is_none());
+        assert!(
+            resolve_capture_path(
+                base.join("flows").to_str().unwrap(),
+                Path::new("flows"),
+                &base
+            )
+            .is_none(),
+            "a directory stored path must be rejected"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn absolute_traversal_and_symlinks_cannot_escape_the_flow_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "sentinel-pcap-escape-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let flows = base.join("flows");
+        let nested = flows.join("nested");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        let outside = base.join("secret");
+        tokio::fs::write(&outside, b"secret").await.unwrap();
+        let inside = flows.join("1.pcap.zst");
+        tokio::fs::write(&inside, b"pcap").await.unwrap();
+
+        // `flows/nested/../../secret` resolves to `base/secret`; without the
+        // canonical prefix guard this would open the outside file.
+        let traversal = nested.join("../../secret");
+        assert!(
+            traversal.exists(),
+            "fixture must resolve to the outside file: {}",
+            traversal.display()
+        );
+        assert!(
+            open_capture(&flows, traversal.to_str().unwrap(), 1)
+                .await
+                .is_err(),
+            "absolute traversal must not escape flows_dir"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = flows.join("link.pcap.zst");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                open_capture(&flows, link.to_str().unwrap(), 1)
+                    .await
+                    .is_err(),
+                "a symlink pointing outside must be refused"
+            );
+        }
+
+        // The absolute path inside flows_dir still works.
+        let (_, size) = open_capture(&flows, inside.to_str().unwrap(), 1)
+            .await
+            .unwrap();
+        assert_eq!(size, 4);
 
         tokio::fs::remove_dir_all(&base).await.unwrap();
     }

@@ -15,6 +15,13 @@ User=sentinel
 # The capture group is shared with Suricata so the EVE socket and the PCAP ring
 # can be reached without running either daemon as root. See README.md.
 Group=sentinel-capture
+# /run is a tmpfs: recreate /run/sentinel on boot with the owner/group the
+# installer creates (sentinel:sentinel-capture 0750). Preserve it across
+# restarts so Suricata does not lose the EVE socket directory while Sentinel
+# is being restarted.
+RuntimeDirectory=sentinel
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml
 Restart=on-failure
 RestartSec=5s
