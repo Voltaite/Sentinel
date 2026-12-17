@@ -16,7 +16,7 @@ Node 24，详见 `docs/PACKAGING.md`）：
 
 ```sh
 scripts/package.sh
-scripts/verify-package.sh target/dist/sentinel-0.1.0-linux-x86_64.tar.gz
+scripts/verify-package.sh target/dist/sentinel-1.0.0-linux-x86_64.tar.gz
 ```
 
 产物：
@@ -46,9 +46,9 @@ tarball 与 sidecar 会先以 no-follow/普通文件检查复制到本次运行�
 替换原路径不会影响已校验/已解包内容。tarball 安装与归档校验需要 `python3`。
 
 ```sh
-tar -xzf sentinel-0.1.0-linux-x86_64.tar.gz
-sudo bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/install.sh \
-    --from sentinel-0.1.0-linux-x86_64.tar.gz
+tar -xzf sentinel-1.0.0-linux-x86_64.tar.gz
+sudo bash sentinel-1.0.0-linux-x86_64/share/sentinel/scripts/install.sh \
+    --from sentinel-1.0.0-linux-x86_64.tar.gz
 ```
 
 也可以直接从仓库检出安装（先在仓库构建 release 二进制）：
@@ -99,7 +99,7 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
 | `/usr/lib/sentinel/scripts/` | `root:root` `0755` | `backup.sh`、`restore.sh`、`upgrade.sh`、`rollback.sh`、`install.sh`、`uninstall.sh` 与 `lib/` 共享校验库 |
 | `/usr/share/sentinel/rules/` | `root:root` `0755` | 规则覆盖模板、README、许可说明 |
 | `/usr/share/sentinel/suricata/` | `root:root` `0755` | `suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`、占位规则与 README |
-| `/usr/share/doc/sentinel/` | `root:root` `0755` | `INSTALL.md`、`PACKAGING.md`、`UPGRADE.md`、`ADMIN.md`、`USER.md`、`RUNBOOK.md`、`KNOWN_ISSUES.md`、`LICENSE`、`THIRD_PARTY.md`、`SUPPLY_CHAIN.md`、`sbom/` |
+| `/usr/share/doc/sentinel/` | `root:root` `0755` | `INSTALL.md`、`PACKAGING.md`、`UPGRADE.md`、`ADMIN.md`、`USER.md`、`RUNBOOK.md`、`KNOWN_ISSUES.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY.md`、`SUPPLY_CHAIN.md`、`sbom/` |
 | `/var/lib/sentinel` | `sentinel:sentinel` `0750` | SQLite、spool、GeoIP、规则版本等 |
 | `/var/lib/sentinel/pcap` | `sentinel:sentinel` `0750` | PCAP 根目录（`flows/` 运行时由提取器以 `0700` 创建，安装时不预建） |
 | `/var/lib/sentinel/pcap/ring` | `sentinel:sentinel-capture` `0770` | Suricata 写 ring PCAP |
@@ -196,12 +196,12 @@ Suricata/ClickHouse 的 drop-in 已放到各自的 `*.service.d`；改完单元�
 
 ```sh
 dest="$(mktemp -d /tmp/sentinel-install-staging.XXXXXX)"
-tar -xzf sentinel-0.1.0-linux-x86_64.tar.gz
-bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/install.sh \
-    --from sentinel-0.1.0-linux-x86_64.tar.gz \
+tar -xzf sentinel-1.0.0-linux-x86_64.tar.gz
+bash sentinel-1.0.0-linux-x86_64/share/sentinel/scripts/install.sh \
+    --from sentinel-1.0.0-linux-x86_64.tar.gz \
     --destdir "$dest" --no-systemd --no-admin
 find "$dest" -maxdepth 5 -printf '%M %p\n' | sort
-bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/uninstall.sh \
+bash sentinel-1.0.0-linux-x86_64/share/sentinel/scripts/uninstall.sh \
     --destdir "$dest" --no-systemd --purge
 rm -rf "$dest"
 ```
@@ -255,8 +255,9 @@ sudo bash /usr/lib/sentinel/scripts/uninstall.sh --purge
 - 升级/回滚：见 `/usr/share/doc/sentinel/UPGRADE.md`（安装文档与打包说明分别在
   `/usr/share/doc/sentinel/INSTALL.md`、`/usr/share/doc/sentinel/PACKAGING.md`）与
   `/usr/lib/sentinel/scripts/upgrade.sh`、`rollback.sh`。
-- 日常管理、用户指南、运行手册与已知问题：`/usr/share/doc/sentinel/ADMIN.md`、
-  `USER.md`、`RUNBOOK.md`、`KNOWN_ISSUES.md`。
+- 日常管理、用户指南、运行手册、已知问题与变更记录：
+  `/usr/share/doc/sentinel/ADMIN.md`、`USER.md`、`RUNBOOK.md`、
+  `KNOWN_ISSUES.md`、`CHANGELOG.md`。
 - 规则覆盖：`/etc/sentinel/rules/overrides/`，用法见
   `/usr/share/sentinel/rules/README.md`。
 - 容器（可选，不是主交付路径）：见 `/usr/share/doc/sentinel/PACKAGING.md`（仓库中为

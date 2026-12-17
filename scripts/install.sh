@@ -289,7 +289,7 @@ doc_src() {
     fi
 }
 
-for doc in LICENSE THIRD_PARTY.md SUPPLY_CHAIN.md INSTALL.md PACKAGING.md UPGRADE.md ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md; do
+for doc in LICENSE THIRD_PARTY.md SUPPLY_CHAIN.md INSTALL.md PACKAGING.md UPGRADE.md ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md CHANGELOG.md; do
     require_regular "$(doc_src "${doc}")" "document ${doc}"
 done
 require_regular "$(doc_src original-sbom)" "SBOM"
@@ -474,7 +474,7 @@ for f in README.md suricata-af-packet.yaml.tmpl suricata-af-xdp.yaml.tmpl rules/
 done
 
 log "installing documentation and license files"
-for doc in LICENSE THIRD_PARTY.md SUPPLY_CHAIN.md INSTALL.md PACKAGING.md UPGRADE.md ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md; do
+for doc in LICENSE THIRD_PARTY.md SUPPLY_CHAIN.md INSTALL.md PACKAGING.md UPGRADE.md ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md CHANGELOG.md; do
     install_file "$(doc_src "${doc}")" "${prefix}/share/doc/sentinel/${doc}" 0644 root root
 done
 install_file "$(doc_src original-sbom)" \

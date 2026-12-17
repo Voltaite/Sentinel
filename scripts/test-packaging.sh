@@ -71,7 +71,7 @@ expect_ok() {
 
 required_docs=(
     LICENSE THIRD_PARTY.md SUPPLY_CHAIN.md INSTALL.md PACKAGING.md UPGRADE.md
-    ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md
+    ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md CHANGELOG.md
 )
 assert_staged_docs() {
     local stage="$1" label="$2" doc

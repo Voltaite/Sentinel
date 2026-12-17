@@ -1742,3 +1742,34 @@
   缺；G4 中 24h 未在本切片关闭，P5 按 `RUNBOOK.md` §9 / `KNOWN_ISSUES.md` §8.2
   在目标硬件 + release 二进制 + 真实 SPAN 环境补跑。P5 复用：安装/运行手册、
   演练脚本、验收报告与已知问题清单、P4 发布包构建/校验/可复现流程。
+
+## P5 验收交付（A 片：版本定版与发布说明）
+
+- **范围**：版本 `0.1.0` → `1.0.0`（`Cargo.toml`/`Cargo.lock`/`crates/sentinel/Cargo.toml`
+  path 依赖/`web/package.json`/Docker 默认值与文档引用）；新增 `docs/CHANGELOG.md`
+  并纳入发布包、安装、校验与测试清单；重生成 OpenAPI/schema/SBOM；补全根
+  `README.md`（状态按事实写为 v1.0.0 定版、P1–P4 已交付、P5 进行中）。功能代码
+  未改（`system.rs` 仅 schema 示例版本）。
+- **服务器验证（2026-12-17，`scripts/remote.sh` → `sentinel-dev`）**：因
+  `remote.sh` 不同步 `Cargo.lock`，本地改后的 lock 单独 `scp` 到服务器，
+  `cargo metadata --locked` 通过。`bash scripts/ci.sh fmt clippy test web openapi`
+  五阶段全 OK（cargo test 434 passed/2 ignored；Vitest 284 passed；OpenAPI
+  contract up to date）；`python3 scripts/sbom.py --check`（605 components）与
+  `python3 scripts/test_sbom.py`（11 tests）通过。`SOURCE_DATE_EPOCH=1797485406
+  scripts/package.sh --version 1.0.0` 产出功能验证包，tarball sha256
+  `d1069fb23c9bf43016ba6f6c6db0c89d382ef6b4a40161bd6473aae1268d3377`、binary
+  sha256 `3fc91b0b26022e3451bd9ff926a0d9fafe7a046d636f088dcee398690a900f03`；
+  `verify-package.sh` 通过（layout 37、SHA256SUMS 36），`test-packaging.sh`
+  全通过。**此包仅为 A 片功能验证构建**，最终可复现双构建（`--reproducible-check`）
+  留到 P5 最终门禁做。
+- **保留未动**：历史/证据文档中的 `0.1.0`（`P4_ACCEPTANCE`/`STABILITY`/`UPGRADE`
+  演练记录、`PACKAGING` 精确版本举例）、测试 fixture 常量（`test-packaging.sh`、
+  `test_fixtures.py`、`test_sbom.py`、`client.test.ts`）、第三方 npm 包真实版本
+  以及 `docs/PLAN.md`/`docs/KNOWN_ISSUES.md` 历史表述。
+- **P5 剩余切片**：UAT 执行包；PLAN §13/§14 交付物与验收映射、P5 验收报告；
+  移交记录；最终门禁（含可复现双构建、依赖/SBOM 复跑并更新
+  `SUPPLY_CHAIN.md` 日期）；审查与 PR。
+- **已知未验证边界**：真实 SPAN/TAP 与单向镜像、24 小时 soak、300 Mbps 线速、
+  真实 root live systemd 安装/升级/回滚、Docker 完整 ClickHouse/Suricata 服务
+  链路、GeoIP `.mmdb` fixture（对应 ci geoip stage 无环境时 SKIP）。这些均为
+  UAT 验证项，未经 UAT 不视为已通过。

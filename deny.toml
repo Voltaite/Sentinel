@@ -24,7 +24,7 @@ yanked = "deny"
 [bans]
 multiple-versions = "warn"
 # Wildcard dependencies are denied. sentinel-eve is a path dependency that
-# also carries version = "0.1.0" in crates/sentinel/Cargo.toml, so it is not a
+# also carries version = "1.0.0" in crates/sentinel/Cargo.toml, so it is not a
 # wildcard and no path exception is needed.
 wildcards = "deny"
 highlight = "all"

@@ -36,7 +36,7 @@ rust-embed = { workspace = true, features = [
     "debug-embed",
 ] }
 schemars.workspace = true
-sentinel-eve = { path = "../sentinel-eve", version = "0.1.0" }
+sentinel-eve = { path = "../sentinel-eve", version = "1.0.0" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

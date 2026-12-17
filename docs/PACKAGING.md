@@ -40,6 +40,7 @@ sentinel-<version>-linux-x86_64/
 │   ├── USER.md
 │   ├── RUNBOOK.md
 │   ├── KNOWN_ISSUES.md
+│   ├── CHANGELOG.md
 │   └── sbom/sentinel-sbom.cdx.json
 ├── manifest.json
 └── SHA256SUMS
@@ -52,7 +53,7 @@ sentinel-<version>-linux-x86_64/
   `scripts/lib/{archive.sh,archive_check.py,paths.sh}`、文档
   `LICENSE docs/THIRD_PARTY.md docs/SUPPLY_CHAIN.md docs/INSTALL.md
   docs/PACKAGING.md docs/UPGRADE.md docs/ADMIN.md docs/USER.md docs/RUNBOOK.md
-  docs/KNOWN_ISSUES.md` 与 SBOM。仓库内的 `docs/FAULT_DRILLS.md`、
+  docs/KNOWN_ISSUES.md docs/CHANGELOG.md` 与 SBOM。仓库内的 `docs/FAULT_DRILLS.md`、
   `docs/STABILITY.md` 与验收报告是验收证据，不随发布包分发。
 - 包内文件权限：二进制与运维脚本 `0755`，配置 `0640`，文档/单元/清单/库 `0644`，
   目录严格 `0755`（`archive_check.py` 与 `verify-package.sh` 都强制检查）；不允许
@@ -202,7 +203,7 @@ scripts/verify-package.sh <tarball> --keep
 `target/dist/sentinel-*-linux-x86_64.tar.gz`，也可传路径）：
 
 ```sh
-scripts/test-packaging.sh target/dist/sentinel-0.1.0-linux-x86_64.tar.gz
+scripts/test-packaging.sh target/dist/sentinel-1.0.0-linux-x86_64.tar.gz
 ```
 
 它覆盖 sidecar 缺失/篡改/文件名不匹配、归档篡改、symlink/hardlink/`../`/
@@ -272,7 +273,7 @@ docker compose -f packaging/docker-compose.yml up --build -d
 ```
 
 compose 的构建参数使用环境变量 `SENTINEL_VERSION`、`SENTINEL_TARBALL`
-（默认 `0.1.0` 对应的 `sentinel-0.1.0-linux-x86_64.tar.gz`；其他版本请同时显式
+（默认 `1.0.0` 对应的 `sentinel-1.0.0-linux-x86_64.tar.gz`；其他版本请同时显式
 传入 `SENTINEL_VERSION=<version>` 与
 `SENTINEL_TARBALL=sentinel-<version>-linux-x86_64.tar.gz`）与
 `SENTINEL_BUILD_COMMIT`。

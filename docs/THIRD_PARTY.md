@@ -17,7 +17,7 @@
 ## 2. Rust 依赖
 
 - 来源：`Cargo.lock`（373 个依赖包，SBOM 中 372 个组件，另有根组件
-  `sentinel@0.1.0`）。
+  `sentinel@1.0.0`）。
 - 许可策略：`deny.toml` 的 `[licenses]` 允许列表为窄集合（Apache-2.0、
   MIT、BSD-2/3-Clause、ISC、Unicode-3.0、Zlib、MPL-2.0、BSL-1.0、
   CDLA-Permissive-2.0、CC0-1.0、Unlicense、0BSD、MIT-0 等实际出现项）；

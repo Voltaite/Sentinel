@@ -1470,7 +1470,7 @@ export interface components {
             uptime_seconds: number;
             /**
              * @description Binary version.
-             * @example 0.1.0
+             * @example 1.0.0
              */
             version: string;
         };

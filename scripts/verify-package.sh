@@ -157,6 +157,7 @@ required_files=(
     share/doc/sentinel/USER.md
     share/doc/sentinel/RUNBOOK.md
     share/doc/sentinel/KNOWN_ISSUES.md
+    share/doc/sentinel/CHANGELOG.md
     share/doc/sentinel/sbom/sentinel-sbom.cdx.json
 )
 for rel in "${required_files[@]}"; do

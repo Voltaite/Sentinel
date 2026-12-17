@@ -98,7 +98,7 @@ stage 并提供工具即可。
   - `[advisories]` `unmaintained = "workspace"`，`yanked = "deny"`，仅忽略
     上述 3 个无修复 ID；未忽略 `vulnerability`/`unsound`。
   - `[bans]` `wildcards = "deny"`；`crates/sentinel/Cargo.toml` 的
-    `sentinel-eve` path 依赖带 `version = "0.1.0"`，不是通配依赖，因此未使用
+    `sentinel-eve` path 依赖带 `version = "1.0.0"`，不是通配依赖，因此未使用
     `allow-wildcard-paths`（该选项本来也不适用于 public crate）。
   - `[licenses]` `version = 2`，允许列表为实际出现并兼容 Apache-2.0 的
     窄集合（见 `deny.toml`）；`cargo deny check licenses` 通过。
@@ -150,7 +150,7 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
 ```
 
 - 格式：CycloneDX 1.5 JSON；`metadata.component` 为
-  `sentinel@0.1.0`（许可从 `cargo metadata` 的根包 `license` 读取，不硬编码；
+  `sentinel@1.0.0`（许可从 `cargo metadata` 的根包 `license` 读取，不硬编码；
   当前为 Apache-2.0）；`components` 为 372 个 cargo crate + 233 个 npm 包
   （Linux `x64`/`glibc` 目标相关），每项含 `name`、`version`、`purl`、
   `licenses`（SPDX 表达式或 license name）与唯一 `bom-ref`。

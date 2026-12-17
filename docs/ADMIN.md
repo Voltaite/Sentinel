@@ -12,9 +12,9 @@
 从发布包安装（需要 `python3` 做归档校验和 systemd 单元安全改写）：
 
 ```sh
-tar -xzf sentinel-0.1.0-linux-x86_64.tar.gz
-sudo bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/install.sh \
-    --from sentinel-0.1.0-linux-x86_64.tar.gz
+tar -xzf sentinel-1.0.0-linux-x86_64.tar.gz
+sudo bash sentinel-1.0.0-linux-x86_64/share/sentinel/scripts/install.sh \
+    --from sentinel-1.0.0-linux-x86_64.tar.gz
 ```
 
 脚本会：
