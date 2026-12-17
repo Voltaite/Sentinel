@@ -116,6 +116,19 @@ Suricata 没运行时更新仍会安装新版本，但 manifest 保持
 先解析再校验）；只有同 scheme+host+port 才保留 `Auth-Key`。配置的
 `auth_key` 不会被 `Config` 序列化写回。
 
+## 许可与分发
+
+- `et/open`（ET Open）：**混合许可**，部分规则为 GPLv2、部分为 BSD，逐条
+  以规则文件头部为准；UI 规则源页显示“BSD/GPLv2 混合”。上游规则包内的
+  许可文件在解包时被忽略，分发含规则包的介质时必须从上游归档中附带
+  `LICENSE`/许可说明原文（见 `deploy/rules/LICENSES.md`）。
+- `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`（Feodo Tracker、SSLBL JA3）：
+  CC0-1.0（abuse.ch Terms of Use §3.4，商业与非商业均可使用）。
+- `abuse.ch/urlhaus`（URLhaus）：按 abuse.ch Terms of Use
+  （<https://abuse.ch/terms-of-use/>）使用，**不是 CC0-1.0**；§3 为公平使用
+  原则，§4.1 规定商业/营利使用可能需要付费订阅，具体以 abuse.ch 条款为准。
+- 本地 `local.rules`：由部署方自行负责其许可与来源。
+
 ## 上游可用性
 
 abuse.ch 自 2026-10-21 起对文件导出要求 Auth-Key，旧的 URLhaus 导出返回

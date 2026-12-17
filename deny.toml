@@ -1,0 +1,64 @@
+# cargo-deny configuration (PLAN.md §9).
+#
+# Run with:
+#   cargo deny check advisories bans licenses sources
+# or through scripts/supply-chain.sh (which passes those four checks).
+#
+# Keep the license allow list narrow: add a new license only after checking
+# that the dependency really requires it and it is compatible with Sentinel's
+# Apache-2.0 license (docs/THIRD_PARTY.md).
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Check unmaintained advisories for direct workspace dependencies. The three
+# ignored IDs below have no fixed upgrade available and are tracked in
+# docs/SUPPLY_CHAIN.md (chrono, chrono-tz, rustls-pemfile).
+unmaintained = "workspace"
+ignore = [
+    "RUSTSEC-2025-0134", # rustls-pemfile unmaintained, no safe upgrade
+    "RUSTSEC-2026-0543", # chrono unmaintained, no safe upgrade
+    "RUSTSEC-2026-0555", # chrono-tz unmaintained, no safe upgrade
+]
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+# Wildcard dependencies are denied. sentinel-eve is a path dependency that
+# also carries version = "0.1.0" in crates/sentinel/Cargo.toml, so it is not a
+# wildcard and no path exception is needed.
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = []
+skip = []
+skip-tree = []
+
+[licenses]
+# v2 checks every license requirement of a crate instead of only one match.
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

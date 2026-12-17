@@ -44,11 +44,19 @@ pub const MAX_REDIRECTS: usize = 5;
 pub const FEODO_SID_BASE: u32 = 907_000_000;
 
 /// License shown in `rule_sources.license` for a known source name.
+///
+/// Based on the abuse.ch Terms of Use (<https://abuse.ch/terms-of-use/>):
+/// §3.4 makes Feodo Tracker and SSL Blacklist CC0 for both commercial and
+/// non-commercial use, while URLhaus is under §3/§4 fair use and commercial
+/// use may require a paid subscription (not CC0). ET Open is mixed BSD/GPLv2
+/// per rule file header.
 #[must_use]
 pub fn license_for(name: &str) -> &'static str {
     match name {
         "et/open" => "mixed GPLv2/BSD",
-        name if name.starts_with("abuse.ch/") => "CC0-1.0",
+        "abuse.ch/feodotracker" | "abuse.ch/sslbl-ja3" => "CC0-1.0",
+        "abuse.ch/urlhaus" => "abuse.ch Terms of Use (commercial use may require subscription)",
+        name if name.starts_with("abuse.ch/") => "abuse.ch Terms of Use",
         _ => "",
     }
 }
@@ -1782,6 +1790,21 @@ mod tests {
         let fetch = obtain(&fetcher, &source, &dir, true, false).await.unwrap();
         assert_eq!(fetch.body, b"");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn source_licenses_follow_upstream_terms() {
+        assert_eq!(license_for("et/open"), "mixed GPLv2/BSD");
+        // abuse.ch Terms of Use §3.4: Feodo Tracker and SSL Blacklist are CC0.
+        assert_eq!(license_for("abuse.ch/feodotracker"), "CC0-1.0");
+        assert_eq!(license_for("abuse.ch/sslbl-ja3"), "CC0-1.0");
+        // URLhaus is fair-use / commercial subscription (§3/§4), not CC0.
+        let urlhaus = license_for("abuse.ch/urlhaus");
+        assert!(urlhaus.contains("Terms of Use"), "{urlhaus}");
+        assert!(urlhaus.contains("commercial"), "{urlhaus}");
+        assert!(!urlhaus.contains("CC0"), "{urlhaus}");
+        assert_eq!(license_for("abuse.ch/other"), "abuse.ch Terms of Use");
+        assert_eq!(license_for("custom"), "");
     }
 
     #[test]

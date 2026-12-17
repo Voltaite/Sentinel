@@ -1,0 +1,123 @@
+# 第三方组件、规则源与数据许可
+
+本文汇总 Sentinel 自身、Rust/WebUI 依赖、规则源、GeoIP 数据和分发资产的
+许可与署名要求（PLAN.md §9、§12.6）。机器可读的完整组件清单见
+`docs/sbom/sentinel-sbom.cdx.json`；扫描与清单生成命令见
+`docs/SUPPLY_CHAIN.md`。
+
+> 本仓库只收录 Sentinel 自身的 Apache-2.0 全文（根目录 `LICENSE`）。其余
+> 第三方许可全文不在此处转抄，按下方官方链接获取；分发时按要求附带原文。
+
+## 1. Sentinel 自身
+
+| 组件 | 许可 | 说明 |
+|---|---|---|
+| Sentinel（`crates/sentinel`、`crates/sentinel-eve`、WebUI 与 `deploy/` 模板/脚本） | Apache-2.0 | 根 `LICENSE` 为标准 Apache License 2.0 全文，与 `Cargo.toml` 的 `license = "Apache-2.0"` 一致。PLAN.md §9/§16 标注“待定，默认建议 Apache-2.0”，本仓库按默认值落地；若项目方后续改许可，需要替换根 `LICENSE`、`Cargo.toml` 元数据并同步本文与 SBOM。 |
+
+## 2. Rust 依赖
+
+- 来源：`Cargo.lock`（373 个依赖包，SBOM 中 372 个组件，另有根组件
+  `sentinel@0.1.0`）。
+- 许可策略：`deny.toml` 的 `[licenses]` 允许列表为窄集合（Apache-2.0、
+  MIT、BSD-2/3-Clause、ISC、Unicode-3.0、Zlib、MPL-2.0、BSL-1.0、
+  CDLA-Permissive-2.0、CC0-1.0、Unlicense、0BSD、MIT-0 等实际出现项）；
+  `cargo deny check licenses` 通过。新增许可需先确认与 Apache-2.0 兼容并更新
+  `deny.toml`。
+- 许可分布（取自 2026-12-16 的 SBOM，共 372 个 crate）：以
+  `MIT OR Apache-2.0`（205）、`MIT`（62）、`Apache-2.0 OR MIT`（21）为
+  主，另有 `Apache-2.0`、`MIT/Apache-2.0`、`Unicode-3.0`、`ISC`、
+  `BSD-2/3-Clause`、`Zlib`、`Unlicense`、`BSL-1.0`、`0BSD`、
+  `CDLA-Permissive-2.0` 等。
+- 需要留意的条目：
+  - `option-ext` 为 `MPL-2.0`（文件级 copyleft，与 Apache-2.0 兼容，已在
+    `deny.toml` 允许列表）。
+  - `r-efi` 为 `MIT OR Apache-2.0 OR LGPL-2.1-or-later`，实际可按
+    MIT/Apache-2.0 使用。
+  - `webpki-roots` / `webpki-root-certs` 为 `CDLA-Permissive-2.0`。
+  - 未维护公告（无可用修复版本，`deny.toml` 按 ID 显式忽略，见
+    `docs/SUPPLY_CHAIN.md`）：`chrono 0.4.46`、`chrono-tz 0.10.4`、
+    `rustls-pemfile 2.2.0`。
+
+完整列表：`python3 scripts/sbom.py --update --output
+target/supply-chain/sbom-licenses-check.cdx.json --licenses-report
+target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不会改写
+仓库内 `docs/sbom/sentinel-sbom.cdx.json`），也可直接查看
+`docs/sbom/sentinel-sbom.cdx.json` 的 `components[].licenses`。
+
+## 3. WebUI 依赖
+
+- 来源：`web/pnpm-lock.yaml` 与 `web/package.json`。SBOM 收录
+  `linux-x64` 部署目标相关的 233 个 npm 组件；其他 OS/CPU 的可选平台二进制
+  不在已安装树中、没有本地许可元数据，未纳入 SBOM（`metadata.properties`
+  记录 `sentinel:web-target=linux-x64`）。
+- 许可分布（2026-12-16）：`MIT`（182）、`Apache-2.0`（23）、`ISC`（9）、
+  `BSD-2/3-Clause`（11）、`BlueOak-1.0.0`（3）、`MPL-2.0`（2，
+  `lightningcss`）、`0BSD`（1）、`Python-2.0`（1，构建期工具链的
+  `argparse`）、`(MIT OR CC0-1.0)`（1）。没有 GPL/AGPL 依赖；`MPL-2.0`
+  仅用于构建期依赖 `lightningcss`。
+- 生产依赖（`dependencies`：`@tanstack/svelte-query`、`@tanstack/svelte-table`、
+  `echarts`、`openapi-fetch`）经 `pnpm -C web audit --prod` 扫描为
+  0 漏洞；其余为构建/开发工具链（开发依赖中 `@sveltejs/kit` 存在高危/中危
+  公告，评估与处置见 `docs/SUPPLY_CHAIN.md`）。
+- 前端构建产物（`web/build`）由 `@sveltejs/adapter-static` 生成静态文件并
+  嵌入二进制；SvelteKit 本身不随生产产物运行。
+
+## 4. 规则源与检测引擎
+
+| 来源/组件 | 许可 | 归属与分发要求 |
+|---|---|---|
+| ET Open（`et/open`，<https://rules.emergingthreats.net/open/>） | **混合许可**：部分规则 GPLv2、部分 BSD，逐条以规则文件头部为准（参见 ET 官方 FAQ <https://community.emergingthreats.net/t/frequently-asked-questions/56>） | 规则由部署方运行时下载，仓库不包含规则本体。UI `/rules` 规则源页显示“ET Open：BSD/GPLv2 混合（按规则文件头部）”；后端 `rules::source::license_for` 写入 `rule_sources.license = "mixed GPLv2/BSD"`。Sentinel 解包时忽略上游归档内的许可文件，**分发已下载规则集时必须从最新上游归档附带许可文件/说明原文与归属**。 |
+| abuse.ch Feodo Tracker / SSLBL JA3（`abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`） | CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>；<https://creativecommons.org/publicdomain/zero/1.0/>） | 运行时下载；仓库不包含规则内容。UI 显示 `CC0-1.0`，后端 `license_for` 返回 `CC0-1.0`。 |
+| abuse.ch URLhaus（`abuse.ch/urlhaus`） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，**不是 CC0-1.0**）：§3 为公平使用/非商业原则，§4.1 规定商业或营利使用可能需要付费订阅（由 Spamhaus 管理） | 运行时下载；仓库不包含规则内容。UI 显示“abuse.ch Terms of Use（公平使用；商业使用可能需订阅）”，后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；商业部署按 abuse.ch 条款自行确认订阅要求。 |
+| 本地自定义规则（`local`） | 由部署方自行确定 | 放在 `rules.overrides_dir` 的 `*.rules`；仓库只含占位 `deploy/suricata/rules/sentinel.rules`（Apache-2.0）。 |
+| Suricata（外部进程） | GPLv2+（<https://suricata.io/>） | Sentinel 不链接也不内嵌 Suricata，通过 EVE socket / command socket 与其交互；仓库不含 Suricata 源码或二进制。若交付介质同时打包 Suricata，需按 GPLv2 附带许可证与源码获取方式（PLAN.md §15 风险表）。`deploy/suricata/*.yaml.tmpl` 与 `deploy/systemd/*` 为 Sentinel 配置模板，随 Sentinel 以 Apache-2.0 发布。 |
+
+规则目录的部署说明另见 `deploy/rules/LICENSES.md` 与 `deploy/rules/README.md`。
+
+> 注：`docs/PLAN.md` §6.3/§9 中“abuse.ch 为 CC0-1.0”是旧表述。自 abuse.ch
+> Terms of Use 更新后，URLhaus 不再适用 CC0-1.0，须按上方表格的 abuse.ch
+> Terms of Use（公平使用，商业/营利使用可能需订阅）处理；Feodo Tracker 与
+> SSLBL JA3 当前条款仍为 CC0-1.0。PLAN 原文保留不改，以本文和
+> `docs/SUPPLY_CHAIN.md` 的现行评估为准。
+
+## 5. GeoIP 数据
+
+仓库不附带任何 `.mmdb` 数据库；部署方需自行从来源下载并遵守对应条款：
+
+| 数据库 | 许可/条款 | 获取与署名要求 |
+|---|---|---|
+| MaxMind GeoLite2（City / ASN，`.mmdb`） | GeoLite EULA（<https://www.maxmind.com/en/geolite/eula>，2026-02-12 版并入 CC BY-SA 4.0） | 需要 MaxMind 账号和 license key 下载。署名示例（EULA §3）：`This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com`。 |
+| DB-IP Lite（IP to City Lite / ASN Lite，`.mmdb`） | CC BY 4.0（<https://db-ip.com/db/download/ip-to-city-lite>） | 要求在展示或使用结果的页面提供指向 DB-IP 的链接，官方片段：`<a href='https://db-ip.com'>IP Geolocation by DB-IP</a>`。 |
+
+Sentinel 的处理：
+
+- `config/sentinel.example.toml` 的 `[geoip]` 注释写明了两种来源的账号/
+  署名要求，并提示只使用已获授权的数据库。
+- WebUI 全局页脚（`web/src/lib/components/AppShell.svelte`）展示 GeoIP
+  署名说明与 DB-IP 链接，同时注明规则源许可摘要；按实际部署的数据库保留
+  对应署名。
+- 不自动下载数据库、不在代码/仓库中打包未授权数据库；过期只做告警
+  （`geoip.warning_days`，默认 45 天）。
+
+## 6. 分发清单
+
+对外交付安装包/镜像或规则集时，随介质附带：
+
+1. 根 `LICENSE`（Apache-2.0）与 `docs/THIRD_PARTY.md`；
+2. `docs/sbom/sentinel-sbom.cdx.json`；
+3. `deploy/rules/LICENSES.md`（若附带规则包，另加上游 ET Open 归档内的
+   许可文件原文与 abuse.ch 来源说明）；
+4. 若附带 Suricata 二进制/源码：其 GPLv2 许可证与源码获取说明；
+5. 若附带 GeoIP 数据库：对应来源的许可文本/链接；WebUI 页脚保留 DB-IP
+   链接或 MaxMind 署名。
+
+## 7. 已核对记录
+
+- 2026-12-16：核对 `Cargo.toml`（`license = "Apache-2.0"`）、
+  `crates/sentinel/src/rules/source.rs`（`license_for`：`et/open` →
+  `mixed GPLv2/BSD`，`abuse.ch/feodotracker` 与 `abuse.ch/sslbl-ja3` →
+  `CC0-1.0`，`abuse.ch/urlhaus` → `abuse.ch Terms of Use (commercial use may
+  require subscription)`，依据 abuse.ch Terms of Use §3.4/§4.1）、
+  `config/sentinel.example.toml` 默认规则源与 GeoIP 注释、WebUI 规则源页
+  与全局页脚；`cargo deny check licenses`、`pnpm audit --prod` 结果见
+  `docs/SUPPLY_CHAIN.md`。
