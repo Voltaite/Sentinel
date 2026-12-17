@@ -383,7 +383,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **规避**：按 `RUNBOOK.md` §3 在低写入窗口或停写做严格备份；保留空间与权限；
   中断后按临时文件命名规则清理；恢复前 `backup verify`；恢复后跑 `doctor`/
   `schema status`/健康检查。跨 ClickHouse 版本升级前先做逻辑验证或同版本恢复。
-- **后续阶段**：P5 已交付自动备份/恢复演练（临时 CH 容器，smoke-4 step j）与
+- **后续阶段**：P5 已交付自动备份/恢复演练（临时 CH 容器，自动 smoke 步骤 j）与
   UAT M9 目标环境真实路径演练步骤（`docs/UAT.md` §7.8/§8.9）；目标环境真实路径
   演练仍未执行，完成前不得视为通过；如需要可加事务编排/清理工具（后续）。
 
@@ -517,8 +517,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 8.0 P5 收口说明（v1.0.0）
 
 P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `docs/UAT.md`、
-自动 smoke `scripts/uat-smoke.sh` 与证据 `docs/UAT_EVIDENCE.md`/`docs/uat-evidence/
-smoke-4/`（11 步 PASS、0 FAIL、0 SKIP）；P5 验收报告 `docs/P5_ACCEPTANCE.md` 与
+自动 smoke `scripts/uat-smoke.sh` 与证据 `docs/UAT_EVIDENCE.md` 及
+`docs/uat-evidence/`（仓库文档，不随包分发；11 步 PASS、0 FAIL、0 SKIP）；P5 验收报告 `docs/P5_ACCEPTANCE.md` 与
 移交记录 `docs/HANDOVER.md`（仓库文档，不随包分发）；文档收口与 2026-12-17
 供应链/SBOM 复查（无新增未豁免高危，豁免口径不变）；发布包可复现构建/校验流程
 （最终定版双构建与门禁在发布前校验中记录）。**仍未关闭**：UAT 真实环境 M1–M9（见 §8.2 与
@@ -557,9 +557,9 @@ smoke-4/`（11 步 PASS、0 FAIL、0 SKIP）；P5 验收报告 `docs/P5_ACCEPTAN
 5. **发布前依赖复查与正式包**：P5（2026-12-17）已复跑 `supply-chain.sh`（exit 0，
    `--strict` 预期仅因 dev high 豁免失败）、`sbom.py --check`（605 components）
    与许可证清单生成，无新增未豁免高危；3 条 Rust unmaintained 与
-   `G4-DEV-SVELTEKIT-2.70.4` 豁免口径不变（`docs/SUPPLY_CHAIN.md` §7）；B 片
-   证据包在固定 `SOURCE_DATE_EPOCH`/commit 下重建且 sha 一致。最终定版双构建与
-   最终 sha256 与门禁结果在发布前最终校验中记录（`docs/P5_ACCEPTANCE.md` §7）；代码签名/备份加密
+   `G4-DEV-SVELTEKIT-2.70.4` 豁免口径不变（`docs/SUPPLY_CHAIN.md` §7）；正式定版
+   包按显式 `SOURCE_DATE_EPOCH`/`SENTINEL_BUILD_COMMIT` 可复现构建（双构建 sha
+   一致），最终 sha256 与门禁结果记录在仓库验收报告中（不随包分发）；代码签名/备份加密
    未提供，如需由用户确认后另行排期。
 6. **文档与培训/交接**：P5 已交付/更新入包文档（`CHANGELOG.md`、`KNOWN_ISSUES.md`、
    `RUNBOOK.md` §9、`PACKAGING.md` 等）、UAT 执行包/证据、验收报告

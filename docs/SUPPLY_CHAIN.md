@@ -248,7 +248,7 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
 
 ## 7. P5 复查（2026-12-17）
 
-在测试服务器 `sentinel-dev`（`scripts/remote.sh`，同 P4 工具链：rustc/cargo
+在测试服务器（经 `scripts/remote.sh`，同 P4 工具链：rustc/cargo
 1.99.1、cargo-audit 0.23.0、cargo-deny 0.22.3、pnpm 12.16.1、Node 24.24.0、
 Python 3.13.5）对 v1.0.0 代码/锁文件复跑，不改变豁免口径：
 

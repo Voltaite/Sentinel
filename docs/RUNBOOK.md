@@ -422,8 +422,8 @@ SOAK_CH_PASSWORD='<test-ch-password>' SOAK_REPORT_DIR=target/soak-24h \
 - **UAT 自动 smoke**：仓库/验收工具 `scripts/uat-smoke.sh`（不随发布包分发，
   不接入默认 `scripts/ci.sh`）覆盖临时配置/迁移/API/合成 EVE/合成 ring
   PCAP/本地 syslog/临时容器备份演练与清理（a–k），用于验收前的可重复自动检查；
-  2026-12-17 对 v1.0.0 证据包的自动实跑结果为 11 步 PASS、0 FAIL、0 SKIP，记录
-  见仓库内 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-4/`（均不随发布包
+  2026-12-17 对 v1.0.0 发布包的自动实跑结果为 11 步 PASS、0 FAIL、0 SKIP，记录
+  见仓库内 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/`（仓库文档，不随发布包
   分发）。自动 smoke 只覆盖功能链路，不等价真实 SPAN、24h soak、300 Mbps、真实
   root systemd 或真实规则更新/回滚；执行方式与判定见 `docs/UAT.md` §5/§8。
 

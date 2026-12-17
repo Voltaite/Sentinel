@@ -1,0 +1,89 @@
+{
+  "event_type_total": 1,
+  "event_types": [
+    {
+      "alert_count": 1,
+      "change_rate": null,
+      "event_type": "network_attack",
+      "handled_count": 1,
+      "handled_rate": 1.0,
+      "high_count": 1,
+      "previous_count": 0,
+      "share": 1.0
+    }
+  ],
+  "recent_events": [
+    {
+      "alert_id": "12152954625988086496",
+      "dst_ip": "198.51.100.20",
+      "dst_port": 80,
+      "event_type": "network_attack",
+      "proto": "TCP",
+      "severity": 1,
+      "signature": "ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt",
+      "src_ip": "192.0.2.10",
+      "src_port": 54321,
+      "status": "acknowledged",
+      "ts": "2026-12-17T07:39:50.024048Z"
+    }
+  ],
+  "sankey": {
+    "links": 3,
+    "node_kinds": [
+      "asset_group",
+      "event_type",
+      "source",
+      "target"
+    ],
+    "nodes": 4,
+    "truncated": false
+  },
+  "top_sources": [
+    {
+      "alert_count": 1,
+      "high_count": 1,
+      "last_seen": "2026-12-17T07:39:50.024048Z",
+      "src_ip": "192.0.2.10"
+    }
+  ],
+  "top_targets": [
+    {
+      "alert_count": 1,
+      "asset_group": "",
+      "dst_ip": "198.51.100.20",
+      "dst_port": 80
+    }
+  ],
+  "trend_points": 25,
+  "window": {
+    "bucket_seconds": 3600,
+    "from": "2026-12-16T07:39:59.260983Z",
+    "previous_from": "2026-12-15T07:39:59.260983Z",
+    "previous_to": "2026-12-16T07:39:59.260983Z",
+    "to": "2026-12-17T07:39:59.260983Z"
+  },
+  "workbench": {
+    "high_alerts": 1,
+    "pending_alerts": 0,
+    "status_counts": [
+      {
+        "count": 0,
+        "status": "open"
+      },
+      {
+        "count": 1,
+        "status": "acknowledged"
+      },
+      {
+        "count": 0,
+        "status": "closed"
+      },
+      {
+        "count": 0,
+        "status": "false_positive"
+      }
+    ],
+    "total_alerts": 1,
+    "triage_truncated": false
+  }
+}

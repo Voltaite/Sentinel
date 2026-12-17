@@ -1,0 +1,10 @@
+{
+  "alert_id": "11843039152311305554",
+  "asset_group": "uat-dmz",
+  "criticality": "high",
+  "dest_ip": "198.51.100.20",
+  "dst_asset": "uat-web",
+  "flow_id": "424244",
+  "src_asset": "",
+  "src_ip": "192.0.2.10"
+}

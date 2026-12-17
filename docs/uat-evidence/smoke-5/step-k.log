@@ -1,0 +1,24 @@
+step k: cleanup and summary
+stopped serve pid=2017867
+stopped syslog pid=2017695
+{
+  "cleanup_failed": false,
+  "database": "sentinel_uat_209259d9a0",
+  "db_drop_verified": true,
+  "db_dropped": true,
+  "db_state": "touched",
+  "drill_containers_checked": "checked",
+  "drill_containers_error": null,
+  "drill_containers_leftovers": [],
+  "drill_started": true,
+  "drill_temp_dirs_checked": [
+    "/tmp/opencode"
+  ],
+  "drill_temp_dirs_error": null,
+  "drill_temp_dirs_leftovers": [],
+  "error": null,
+  "processes_ok": true,
+  "recorded_at": "2026-12-17T07:40:27.750658+00:00",
+  "work_removed": true
+}
+OK cleanup: temporary database dropped+verified, processes stopped, work directory removed

@@ -54,7 +54,7 @@ Sentinel 首个正式版本 v1.0.0。单传感器旁挂式 IDS，覆盖 SPAN 采
 - 新增本发布说明与变更记录，并纳入发布包文档清单、安装与打包校验。
 - 新增 UAT 执行包（`docs/UAT.md`：分步执行、自动/人工边界、M1–M9 真实环境
   步骤、判定表与签字页）、自动验收脚本 `scripts/uat-smoke.sh` 与辅助工具、
-  自动实跑证据 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-4/`（a–k
+  自动实跑证据 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/`（仓库文档，不随发布包分发；a–k
   11 步 PASS、0 FAIL、0 SKIP，退出码 0；仓库文档/工具，脱敏后留档，不随发布包
   分发）。
 - 发布包构建与校验：正式发布显式传入 `SOURCE_DATE_EPOCH`/

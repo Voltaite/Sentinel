@@ -1908,3 +1908,71 @@
   （`backups.xml`/资源限制）可在 D 片或后续单独并行，但需同步
   `package.sh`/`verify-package.sh`/`test-packaging.sh`/`install.sh`/文档与包
   布局测试。剩余风险仍是 UAT 真实环境 M1–M9 与最终 D 片双构建/复审。
+
+## P5 验收交付（D 片：最终门禁与定版发布包）
+
+- **最终全量门禁（2026-12-17，测试服务器 `sentinel-dev`，基于 `e2fa124` 工作树）**：
+  `SENTINEL_TEST_CLICKHOUSE=1 bash scripts/ci.sh`（经 `scripts/remote.sh`，CH 口令
+  从服务器环境读取，不落日志/仓库）退出码 **0**（`CI_EXIT=0`，完整输出在服务器
+  `target/uat/final-gate.log`）：fmt OK；clippy OK（38.70s）；test OK（20 个测试
+  二进制，554 passed / 0 failed / 15 ignored）；web OK（svelte-check 0 errors/2 既有
+  警告，Vitest 25 files/284 tests passed）；openapi `contract up to date`；
+  replay OK（`alerts=4 errors=3`）；clickhouse 6 passed/0 failed（18.56s）；e2e
+  11 passed（42.3s，临时库 `sentinel_p3_e2e_83b3bfae` 已 drop、临时目录已删）；
+  geoip **SKIP**（未设置 `SENTINEL_GEOIP_TEST_DIR`，无 `.mmdb` fixture）；embed
+  OK（release 构建 1m38s，内嵌资源 `_app/immutable/entry/start.P5skT3ZQ.js`）。
+  无 FAIL/无重跑。
+- **供应链/SBOM/契约复跑（服务器 `target/uat/supply-sbom.log`）**：
+  `sbom.py --check` OK（605 components，exit 0）；`test_sbom.py` 11 tests OK
+  （exit 0）；`openapi-check.sh` contract up to date（exit 0）；
+  `supply-chain.sh` exit 0（cargo audit 0 漏洞/3 unmaintained、cargo deny 四项
+  ok、pnpm audit --prod 0、全 lockfile 1 dev high 豁免、licenses 605 components）；
+  `supply-chain.sh --strict` exit 1，仅既有 dev high `@sveltejs/kit` 豁免项失败。
+- **定版发布包双构建（可复现）**：`SOURCE_DATE_EPOCH=1797491918`（`e2fa124` 提交
+  时间 `2026-12-17 07:18:38 +0000`）、
+  `SENTINEL_BUILD_COMMIT=e2fa1248816cce0155768123b02f476d6caba66c`。两次独立
+  输出 `target/dist/r1`、`target/dist/r2`：tarball sha256 均为
+  `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a`（13,483,303
+  字节），包内 `bin/sentinel` sha256 均为
+  `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216`
+  （41,006,984 字节）；manifest `build_commit=e2fa124...`、
+  `build_time=2026-12-17T07:18:38Z`、`source_date_epoch=1797491918`、WebUI
+  `asset_token=_app/immutable/entry/start.DY7Uh5WQ.js`（file_count 52）。
+- **打包泄露修复**：首轮构建被 `package.sh` 的 host/build path leak 扫描拦截：
+  C 片更新的入包文档 `docs/SUPPLY_CHAIN.md` §7 出现主机别名（命中
+  `scripts/lib/leak_scan.py` build host alias）。最小改动删去该别名后重新完成上述
+  两次双构建；这是 D 片唯一改动的入包文件，未改代码/脚本/版本号。最终包已钉版
+  到 `target/dist/sentinel-1.0.0-linux-x86_64.tar.gz` + `.sha256`；
+  `sha256sum -c` OK、`verify-package.sh` exit 0（layout 37、SHA256SUMS 36、
+  host path scan OK）、`test-packaging.sh` exit 0（`all packaging negative tests
+  passed`）。服务器保留 `target/uat/verify-package.log`、`test-packaging.log`、
+  `final-package-build.log`。
+- **最终包自动 UAT（smoke-5）**：`SENTINEL_UAT_TARBALL=target/dist/sentinel-1.0.0-linux-x86_64.tar.gz
+  SENTINEL_UAT_EVIDENCE_DIR=target/uat/evidence/smoke-5 bash scripts/uat-smoke.sh`
+  退出码 0，`overall PASS (pass=11 fail=0 skip=0)`，a–k 全 PASS（j 26s），临时库
+  `sentinel_uat_209259d9a0` 已 drop+校验，`cleanup.json` 全 true/leftovers 空/
+  `cleanup_failed=false`。50 个证据文件原目录 0700/文件 0600；凭据扫描无明文
+  口令/token/cookie/私钥（唯一字段名命中为 WebUI `asset_token` 假阳性）；脱敏
+  副本入库 `docs/uat-evidence/smoke-5/`（50 文件，0644），旧 `smoke-4/` 已删
+  （git 历史保留，B 片历史说明保留在 `docs/UAT_EVIDENCE.md`）。
+- **文档更新（均非入包，除上述 `SUPPLY_CHAIN.md` 一行）**：
+  `docs/P5_ACCEPTANCE.md` 替换 §7 D-GATE 占位（门禁/供应链/双构建/校验/smoke-5/
+  清理/诚实边界），更新基线/日期、§2 G5、§3/§4/§5 引用为最终包与 smoke-5，
+  §8.1 审查结论改为「最终审查见 D 片审查记录」；`docs/UAT_EVIDENCE.md` 重写为
+  最终包 smoke-5 证据（保留 B 片 smoke-4 历史说明）；`docs/UAT.md` 证据路径、
+  最终包 sha、双构建参数与判定表引用同步；`docs/HANDOVER.md` 包 sha 与证据路径
+  同步；`README.md` 无旧 sha 未改。`docs/PLAN.md`、`P4_ACCEPTANCE.md`、
+  `STABILITY.md`、`FAULT_DRILLS.md`、版本号/代码/脚本未动；未做 git 提交。
+- **清理确认**：服务器无残留 `sentinel serve`/`uat_tool`/`fault_eve`/`soak_load`
+  进程；`docker ps -a` 仅既有 `ch-dev`（无 `sentinel-p4-drill-*`）；
+  `/tmp/opencode` 空；ClickHouse 无 `sentinel_uat_*`/`sentinel_p4_*` 临时库，主库
+  `sentinel` 12 张表未动，`ch-dev` 未重建；保留定版包与
+  `target/uat/evidence/smoke-5`、门禁/构建日志；`r1`/`r2`/`r3` 临时构建目录已清理。
+- **最终树确认构建**：文档/证据更新后在最终工作树追加 `package.sh --out
+  target/dist/r3`，sha256 仍为 `e641e967...53e02a`（binary `62736a72...c50216`），
+  证明入包内容未因非入包文档更新而漂移。
+- **遗留/未验证**：UAT 签字待用户；M1–M9 真实环境项（SPAN 5 天、24h soak、
+  300 Mbps、真实 root systemd、真实规则更新/回滚、GeoIP fixture/真实库、浏览器
+  人工、Docker 完整链路、目标环境备份/外部 syslog）未验证；全量门禁 geoip SKIP；
+  ClickHouse 独立 server 配置模板缺口仍在（C 片记录）；最终三轨审查结论由后续
+  Saturn 审查记录补充。

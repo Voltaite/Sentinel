@@ -1,0 +1,21 @@
+step a: package verification
+[verify] OK sidecar /home/debian/work/sentinel-p1/target/dist/sentinel-1.0.0-linux-x86_64.tar.gz.sha256
+[verify] OK archive members (sentinel-1.0.0-linux-x86_64)
+[verify] OK extracted tree types (56 regular files/directories)
+[verify] OK layout (37 required files present)
+[verify] OK permissions (56 entries checked)
+[verify] OK required file modes
+[verify] OK SHA256SUMS (36 files, parsed and verified)
+[verify] OK manifest (version 1.0.0, built 2026-12-17T07:18:38Z, binary 62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216)
+[verify] OK host/build path scan
+[verify] OK --version (sentinel 1.0.0)
+[verify] OK config check (configuration /tmp/sentinel-verify.rASQ59/extract/sentinel-1.0.0-linux-x86_64/etc/sentinel/sentinel.toml is valid)
+[verify] OK embedded WebUI (_app/immutable/entry/start.DY7Uh5WQ.js)
+[verify] OK systemd-analyze verify + drop-in structure
+[verify] OK /home/debian/work/sentinel-p1/target/dist/sentinel-1.0.0-linux-x86_64.tar.gz
+verify-package: OK
+version check: '1.0.0' matches expected '1.0.0'
+tarball: /home/debian/work/sentinel-p1/target/dist/sentinel-1.0.0-linux-x86_64.tar.gz
+tarball sha256: e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a
+binary sha256: 62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216
+version: sentinel 1.0.0

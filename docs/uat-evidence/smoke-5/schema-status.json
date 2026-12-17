@@ -1,0 +1,68 @@
+{
+  "sqlite": {
+    "path": "/tmp/opencode/sentinel-uat.MwaMxG/data/sentinel.db",
+    "migrations": [
+      {
+        "version": 1,
+        "description": "init",
+        "success": true
+      },
+      {
+        "version": 2,
+        "description": "rule sids",
+        "success": true
+      },
+      {
+        "version": 3,
+        "description": "audit context",
+        "success": true
+      },
+      {
+        "version": 4,
+        "description": "config management",
+        "success": true
+      }
+    ],
+    "applied_config_version": null,
+    "tables": {
+      "_sqlx_migrations": 4,
+      "alert_state": 0,
+      "api_tokens": 0,
+      "asset_networks": 0,
+      "assets": 0,
+      "audit_log": 0,
+      "config_versions": 0,
+      "event_type_map": 0,
+      "geoip_files": 0,
+      "rule_sids": 0,
+      "rule_sources": 0,
+      "sessions": 0,
+      "settings_desired": 0,
+      "suppressions": 0,
+      "users": 0
+    }
+  },
+  "clickhouse": {
+    "database": "sentinel_uat_209259d9a0",
+    "reachable": true,
+    "schema_versions": [
+      "0001_schema.sql",
+      "0002_alert_criticality.sql",
+      "0003_rule_sources_snapshot.sql"
+    ],
+    "tables": {
+      "alerts": 0,
+      "dns": 0,
+      "flows": 0,
+      "flows_1m": 0,
+      "http": 0,
+      "pcap": 0,
+      "rule_sources": 0,
+      "rule_updates": 0,
+      "schema_migrations": 3,
+      "schema_migrations_lock": 0,
+      "sensor_stats": 0,
+      "tls": 0
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "flow_id": 424242,
+  "leftover_files": [],
+  "pcap_metrics": {
+    "extraction_failures": 0,
+    "no_packets": 0,
+    "packets": 0,
+    "queue_full_drops": 0,
+    "queued": 0,
+    "retention_deleted_bytes": 189,
+    "retention_deleted_files": 1,
+    "retention_failures": 0,
+    "reused_files": 0,
+    "rows_written": 0,
+    "truncated": 0,
+    "written_files": 0
+  },
+  "result": {
+    "download_status": 404,
+    "file_exists": false,
+    "list_items": 0
+  }
+}

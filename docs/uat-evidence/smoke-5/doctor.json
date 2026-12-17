@@ -1,0 +1,50 @@
+{
+  "checks": [
+    {
+      "name": "kernel",
+      "status": "pass",
+      "detail": "kernel 6.12.100+deb13-cloud-amd64 (major 6 >= 5); net.core.rmem_max=16777216; net.core.netdev_max_backlog=8192"
+    },
+    {
+      "name": "interfaces",
+      "status": "pass",
+      "detail": "lo exists, up, IFF_PROMISC set"
+    },
+    {
+      "name": "capture",
+      "status": "warn",
+      "detail": "engine af-packet (always available); lo is promiscuous; net.core.rmem_max=16777216; net.core.netdev_max_backlog=8192; no rendered Suricata config at /tmp/opencode/sentinel-uat.MwaMxG/run/suricata.yaml; run `sentinel capture render`"
+    },
+    {
+      "name": "suricata",
+      "status": "pass",
+      "detail": "/usr/bin/suricata reports Suricata 8.0.8"
+    },
+    {
+      "name": "clickhouse",
+      "status": "warn",
+      "detail": "database sentinel_uat_209259d9a0 is missing 10 table(s): alerts, dns, flows, flows_1m, http, pcap, rule_sources, rule_updates, sensor_stats, tls; `sentinel pcap replay` migrates first"
+    },
+    {
+      "name": "disk",
+      "status": "pass",
+      "detail": "/tmp/opencode/sentinel-uat.MwaMxG/data has 3.6 GiB free (>= 512.0 MiB)"
+    },
+    {
+      "name": "permissions",
+      "status": "warn",
+      "detail": "writable: /tmp/opencode/sentinel-uat.MwaMxG/data, /tmp/opencode/sentinel-uat.MwaMxG/log, /tmp/opencode/sentinel-uat.MwaMxG/run, /tmp/opencode/sentinel-uat.MwaMxG/pcap, /tmp/opencode/sentinel-uat.MwaMxG/data/spool; cannot confirm Suricata can write /tmp/opencode/sentinel-uat.MwaMxG/pcap/ring (mode 0700, owner 1000:1000, sentinel uid Some(1000)); add Suricata to the owning group and grant group write (e.g. sentinel-capture)"
+    },
+    {
+      "name": "paths",
+      "status": "pass",
+      "detail": "pcap /tmp/opencode/sentinel-uat.MwaMxG/pcap exists; ring /tmp/opencode/sentinel-uat.MwaMxG/pcap/ring exists; spool /tmp/opencode/sentinel-uat.MwaMxG/data/spool exists"
+    }
+  ],
+  "summary": {
+    "total": 8,
+    "ok": 5,
+    "warn": 3,
+    "fail": 0
+  }
+}

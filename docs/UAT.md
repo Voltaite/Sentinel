@@ -5,8 +5,9 @@
 `INSTALL.md`、`PACKAGING.md`、`UPGRADE.md`、`ADMIN.md`、`USER.md`、`RUNBOOK.md`、
 `KNOWN_ISSUES.md`、`CHANGELOG.md` 等。
 
-自动 smoke 脚本为 `scripts/uat-smoke.sh`；本仓库在 2026-12-17 对 v1.0.0 发布包的
-自动实跑记录见 `docs/UAT_EVIDENCE.md`。自动实跑只覆盖可在测试服务器完成的
+自动 smoke 脚本为 `scripts/uat-smoke.sh`；本仓库在 2026-12-17 对 v1.0.0 最终定版
+发布包（tarball sha256 `e641e967...53e02a`，binary sha256 `62736a72...c50216`）的
+自动实跑记录见 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-5/`。自动实跑只覆盖可在测试服务器完成的
 部分；真实 SPAN、24 小时、300 Mbps、真实 root systemd 安装/升级/回滚、GeoIP
 真实库、浏览器人工操作和 Docker 完整链路需在目标环境验证（§7、§8）。
 
@@ -74,8 +75,10 @@ Suricata 8.0.8、Docker 29.9.2）。限制：
 - 测试服务器以 `--destdir` staging 安装、非 root 运行；不碰系统服务、`ch-dev`
   主库 `sentinel` 与既有数据。自动脚本只创建并清理临时库
   `sentinel_uat_<hex>`、临时目录与临时容器（备份演练）；
-- 自动证据为 B 片的 1.0.0 重建包（见 `docs/UAT_EVIDENCE.md`）；后续门禁会重建
-  最终发布包并在 P5 验收报告中记录最终 sha256。
+- 自动证据为 D 片最终定版 1.0.0 发布包（tarball sha256
+  `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a`，见
+  `docs/UAT_EVIDENCE.md` 与 `docs/P5_ACCEPTANCE.md` §7）；B 片中间证据包
+  （smoke-4）已被最终包重跑替换，仅保留在 git 历史。
 
 ### 2.3 自动 smoke 的临时配置说明
 
@@ -97,11 +100,11 @@ ClickHouse 迁移前缺表、ring 组写权限无法确认）。临时配置的 
   `target/` 被 `.gitignore` 忽略，`target/uat/evidence/<run>` 只是本次运行工作目录
   中的原始产物，不随仓库提交。
 - 需要随仓库交付/复核的证据：从运行目录复制脱敏后的可见文件到
-  `docs/uat-evidence/<run>/`（如 `docs/uat-evidence/smoke-4/`），由 git 管理；
+  `docs/uat-evidence/<run>/`（如 `docs/uat-evidence/smoke-5/`），由 git 管理；
   仓库副本不保留运行期 `0600` 权限语义，按普通仓库文件权限/权限位管理。复制前
   必须做敏感信息扫描（无明文口令/token/cookie/私钥；允许服务器路径与哈希）。
-  本次 2026-12-17 实跑证据见 `docs/uat-evidence/smoke-4/`（原始运行工作目录在
-  测试服务器 `/home/debian/work/sentinel-p1/target/uat/evidence/smoke-4/`）。
+  本次 2026-12-17 实跑证据见 `docs/uat-evidence/smoke-5/`（原始运行工作目录在
+  测试服务器 `/home/debian/work/sentinel-p1/target/uat/evidence/smoke-5/`）。
 - 人工证据：建议放在 `docs/uat-evidence/manual-<YYYY-MM-DD>/`（或先放受控的
   本地 `target/uat/evidence/manual-...`，脱敏后再复制入仓库），按本文步骤保存
   命令输出、截图、导出报告与抽样记录；文件名建议含步骤号与日期（如
@@ -126,7 +129,9 @@ target/dist/sentinel-1.0.0-linux-x86_64.tar.gz.sha256
 ```
 
 如尚未拿到最终发布包，可在构建机/开发服务器重建（正式发布需显式传入提交时间
-与 commit；本仓库 2026-12-17 的 B 片证据包见 `docs/UAT_EVIDENCE.md`）：
+与 commit；本仓库 2026-12-17 的 D 片最终定版包参数为
+`SOURCE_DATE_EPOCH=1797491918`、`SENTINEL_BUILD_COMMIT=e2fa1248816cce0155768123b02f476d6caba66c`，
+见 `docs/UAT_EVIDENCE.md` §2）：
 
 ```sh
 SOURCE_DATE_EPOCH=<提交 Unix 秒> \
@@ -235,7 +240,7 @@ INCOMPLETE/清理失败；`3` 表示存在 SKIP（`SENTINEL_UAT_ALLOW_SKIPS=1` �
 才可返回 0）；`2` 为参数/前置或目录护栏错误。`summary.txt`/`summary.json` 记录
 包 sha256、二进制 sha256、版本校验、每步状态/耗时/证据路径、缺失/重复步骤与
 清理检查。当前 v1.0.0 自动实跑结果（2026-12-17，a–k 全部 PASS，0 SKIP，退出码
-0）见 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-4/`。注意：步骤 h 的合成
+0）见 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/smoke-5/`。注意：步骤 h 的合成
 ring PCAP 用于覆盖提取链路（与 `crates/sentinel/tests/pcap_extract.rs` 同思路）；
 `sentinel pcap replay` 本身不触发 PCAP 提取，真实 SPAN 下的提取需按 §7 人工验证。
 
@@ -898,25 +903,28 @@ collector（TLS/UDP/生产 syslog）核对 test 与告警投递及 `syslog_sent`
 ## 9. 通过/不通过判定表
 
 结果列由验收人填写（`通过`/`不通过`/`有条件通过`+说明），仓库不预填。自动可
-验证项标注 2026-12-17 自动 smoke 结果（详见 `docs/UAT_EVIDENCE.md`；最终发布包
-sha256 以 P5 门禁重建记录为准）。
+验证项标注 2026-12-17 最终定版包（smoke-5）自动 smoke 结果（详见
+`docs/UAT_EVIDENCE.md`；最终发布包 tarball sha256
+`e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a`、binary
+sha256 `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216`，见
+`docs/P5_ACCEPTANCE.md` §7）。
 
 ### 9.1 功能（PLAN §14 功能 12 项）
 
 | 检查项 | 验证方式（自动脚本步骤/人工步骤/真实环境） | 判定标准 | 结果（待填） | 证据路径 |
 |---|---|---|---|---|
 | SPAN 双向采集正常 | 真实环境 M1（5 天现场 + 双向抓包/Suricata stats）；当前环境无 SPAN，不可由自动 smoke 证明 | 采集口收到双向镜像流量；EVE 事件/告警/流按预期入库；`parse_errors=0`；无单向缺失导致的盲区 |  | `docs/uat-evidence/manual-<date>/M1-D1..D5/`（抓包/Suricata stats/sensor JSON） |
-| ET Open + abuse.ch 四源规则加载 | 自动 step g（当前 PASS：API/CLI 四源状态可见；CLI/API 无 license 字段）+ 人工 M5 真实更新 | 四源名称/状态可见；真实更新后 `current` 指向 accepted 版本、规则数与 `rule_sids`/`rule_sources` 一致；`suricata -T` 通过；四源许可经浏览器 `/rules` 或 CH `rule_sources.license` 核对（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use） |  | `docs/uat-evidence/smoke-4/api-rules.json`、`rules-sources-cli.json`；§7.4 `rules-status-after.json`、`/rules` 截图或 CH `rule_sources` 查询 |
+| ET Open + abuse.ch 四源规则加载 | 自动 step g（当前 PASS：API/CLI 四源状态可见；CLI/API 无 license 字段）+ 人工 M5 真实更新 | 四源名称/状态可见；真实更新后 `current` 指向 accepted 版本、规则数与 `rule_sids`/`rule_sources` 一致；`suricata -T` 通过；四源许可经浏览器 `/rules` 或 CH `rule_sources.license` 核对（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use） |  | `docs/uat-evidence/smoke-5/api-rules.json`、`rules-sources-cli.json`；§7.4 `rules-status-after.json`、`/rules` 截图或 CH `rule_sources` 查询 |
 | 每日规则更新成功，失败可回滚 | 人工 M5（真实网络/`suricata -T`/reload；自动 smoke 只查状态） | 每日/手工更新成功切换并记录 `rule_updates`；坏候选/失败不切 `current`、不发布空集、失败可回滚到上一 accepted |  | §7.4 `rules-update.log`、`rules-status-after.json`、`rules-rollback.log`、CH 查询 |
-| 告警列表、详情、关联、时间线可用 | 自动 step g（当前 PASS：list/detail/related（base/窗口/分组列表结构断言）/timeline 200 且含 alert/flow 条目）+ 人工 M7 浏览器 | 列表筛选/分页/详情/关联四组/时间线可用且字段正确；无 500/超时；UI 抽屉可查看 |  | `docs/uat-evidence/smoke-4/api-alerts.json`；M7 截图/记录 |
-| triage 状态持久化 | 自动 step g/h（当前 PASS：写入+重读+`alert.state` 审计 success + serve 重启后仍为 acknowledged/note，viewer 403）+ 人工 M7 | 状态/备注写入 SQLite；刷新/重登/重启后保持；角色权限正确；审计记录 `alert.state` |  | `docs/uat-evidence/smoke-4/api-triage.json`、`api-triage-persist.json`；M7 记录 |
-| PCAP 可提取、可下载、可清理 | 自动 step h（当前 PASS：合成 ring 提取/下载哈希/0600/审计/retention 删除文件+行）+ 人工 M1/M7 真实 SPAN | 告警触发提取文件 0600、目录 0700；下载 zstd 哈希一致且写审计；retention 到期/超预算后文件与行删除；真实 SPAN 提取成功 |  | `docs/uat-evidence/smoke-4/api-pcap.json`、`api-pcap-cleanup.json`、`pcap-424242.pcap.zst`；M1/M7 证据 |
-| 资产表可配置，告警能显示资产 | 自动 step g/h（当前 PASS：资产+网段创建/列表，重启后第二条告警 `dst_asset=uat-web`/`asset_group=uat-dmz`/`criticality=high`）+ 人工 M7 | 资产/网段 CRUD 与页面可用；新告警按当前资产表富化 `src_asset`/`dst_asset`/`asset_group`/`criticality`；历史不回溯为已知限制 |  | `docs/uat-evidence/smoke-4/api-assets.json`、`api-alert-asset.json`；M7 记录 |
+| 告警列表、详情、关联、时间线可用 | 自动 step g（当前 PASS：list/detail/related（base/窗口/分组列表结构断言）/timeline 200 且含 alert/flow 条目）+ 人工 M7 浏览器 | 列表筛选/分页/详情/关联四组/时间线可用且字段正确；无 500/超时；UI 抽屉可查看 |  | `docs/uat-evidence/smoke-5/api-alerts.json`；M7 截图/记录 |
+| triage 状态持久化 | 自动 step g/h（当前 PASS：写入+重读+`alert.state` 审计 success + serve 重启后仍为 acknowledged/note，viewer 403）+ 人工 M7 | 状态/备注写入 SQLite；刷新/重登/重启后保持；角色权限正确；审计记录 `alert.state` |  | `docs/uat-evidence/smoke-5/api-triage.json`、`api-triage-persist.json`；M7 记录 |
+| PCAP 可提取、可下载、可清理 | 自动 step h（当前 PASS：合成 ring 提取/下载哈希/0600/审计/retention 删除文件+行）+ 人工 M1/M7 真实 SPAN | 告警触发提取文件 0600、目录 0700；下载 zstd 哈希一致且写审计；retention 到期/超预算后文件与行删除；真实 SPAN 提取成功 |  | `docs/uat-evidence/smoke-5/api-pcap.json`、`api-pcap-cleanup.json`、`pcap-424242.pcap.zst`；M1/M7 证据 |
+| 资产表可配置，告警能显示资产 | 自动 step g/h（当前 PASS：资产+网段创建/列表，重启后第二条告警 `dst_asset=uat-web`/`asset_group=uat-dmz`/`criticality=high`）+ 人工 M7 | 资产/网段 CRUD 与页面可用；新告警按当前资产表富化 `src_asset`/`dst_asset`/`asset_group`/`criticality`；历史不回溯为已知限制 |  | `docs/uat-evidence/smoke-5/api-assets.json`、`api-alert-asset.json`；M7 记录 |
 | GeoIP 离线匹配正常 | 真实环境/人工 M6（fixture `ci.sh geoip` 或真实 `.mmdb` reload/show；当前环境无 fixture，自动 smoke 未覆盖） | fixture 测试通过；真实库 `geoip reload`/`geoip show` 正常，新告警国家/ASN 字段正确填充；过期告警触发；许可署名可见 |  | M6 输出（`ci.sh geoip`、`geoip-show.txt`、告警 JSON） |
-| syslog 能收到告警 | 自动 step i（当前 PASS：本地 TCP 收到 `<134>1` test 与 `<130>1` alert 帧，`/sensor` `syslog_sent` 增长 1→2、`syslog_send_failures=0`）+ 人工 M9 目标 collector/TLS/UDP | 收集端收到 RFC 5424 test 与真实告警报文，JSON 字段完整；`settings/syslog/test` 200；`syslog_sent` 增长、无持续失败 |  | `docs/uat-evidence/smoke-4/api-syslog.json`、`syslog-received.log`；M9 collector 日志 |
-| 驾驶舱四块统计和 Sankey 正确联动 | 自动 step g（当前 PASS：API 结构/计数/Sankey 节点与链路非空）+ 人工 M7 浏览器 | API 四块/事件类型/Sankey/趋势/最近事件数据一致；浏览器展示正确且点击筛选联动到告警页 |  | `docs/uat-evidence/smoke-4/api-dashboard.json`；M7 截图 |
-| 配置 apply/回滚可用 | 自动 step g（当前 PASS：v1=45、v2=60、rollback v3=45 `source_version=1`；生成文件恰 5 个且哈希一致；apply v1/rollback `needs_restart=[]`；v1 快照 5 文件且密码脱敏）+ 人工 M7 | 设置读取/草稿/apply/版本/回滚/生成文件数量与哈希一致；快照脱敏；secret 不回显/不入日志；`needs_restart` 正确 |  | `docs/uat-evidence/smoke-4/api-settings.json`、`api-settings-cleanup.json`；M7 记录 |
-| 本地认证和 RBAC 生效 | 自动 step g（当前 PASS：未认证 401、viewer/analyst/admin 权限边界、CSRF 缺失 403）+ 人工 M7 | 默认 `require_auth=true`；会话/CSRF/令牌边界与三角色矩阵正确；越权 403、未认证 401；审计记录 |  | `docs/uat-evidence/smoke-4/api-auth.json`、`api-triage.json`、`api-settings.json`；M7 记录 |
+| syslog 能收到告警 | 自动 step i（当前 PASS：本地 TCP 收到 `<134>1` test 与 `<130>1` alert 帧，`/sensor` `syslog_sent` 增长 1→2、`syslog_send_failures=0`）+ 人工 M9 目标 collector/TLS/UDP | 收集端收到 RFC 5424 test 与真实告警报文，JSON 字段完整；`settings/syslog/test` 200；`syslog_sent` 增长、无持续失败 |  | `docs/uat-evidence/smoke-5/api-syslog.json`、`syslog-received.log`；M9 collector 日志 |
+| 驾驶舱四块统计和 Sankey 正确联动 | 自动 step g（当前 PASS：API 结构/计数/Sankey 节点与链路非空）+ 人工 M7 浏览器 | API 四块/事件类型/Sankey/趋势/最近事件数据一致；浏览器展示正确且点击筛选联动到告警页 |  | `docs/uat-evidence/smoke-5/api-dashboard.json`；M7 截图 |
+| 配置 apply/回滚可用 | 自动 step g（当前 PASS：v1=45、v2=60、rollback v3=45 `source_version=1`；生成文件恰 5 个且哈希一致；apply v1/rollback `needs_restart=[]`；v1 快照 5 文件且密码脱敏）+ 人工 M7 | 设置读取/草稿/apply/版本/回滚/生成文件数量与哈希一致；快照脱敏；secret 不回显/不入日志；`needs_restart` 正确 |  | `docs/uat-evidence/smoke-5/api-settings.json`、`api-settings-cleanup.json`；M7 记录 |
+| 本地认证和 RBAC 生效 | 自动 step g（当前 PASS：未认证 401、viewer/analyst/admin 权限边界、CSRF 缺失 403）+ 人工 M7 | 默认 `require_auth=true`；会话/CSRF/令牌边界与三角色矩阵正确；越权 403、未认证 401；审计记录 |  | `docs/uat-evidence/smoke-5/api-auth.json`、`api-triage.json`、`api-settings.json`；M7 记录 |
 
 ### 9.2 性能（PLAN §14 性能 5 项）
 
@@ -932,21 +940,21 @@ sha256 以 P5 门禁重建记录为准）。
 
 | 检查项 | 验证方式（自动脚本步骤/人工步骤/真实环境） | 判定标准 | 结果（待填） | 证据路径 |
 |---|---|---|---|---|
-| 安装脚本可用 | 自动 step b（当前 PASS：staging 安装 11 docs+SBOM/6 脚本/配置/模板/3 系统单元落位与权限，卸载可清理）+ 人工 M4 真实 root systemd 安装/卸载 | staging 布局与权限正确；live root 安装后服务 active、健康、doctor 0 fail；卸载按 `INSTALL.md` 可回退/保留或 `--purge` |  | `docs/uat-evidence/smoke-4/step-b.log`；M4 `install-live-status.txt`/health/doctor 记录、systemd/health/doctor |
-| 备份恢复演练通过 | 自动 step j（当前 PASS：`backup-drill.sh` 用包内二进制完成临时容器 backup/verify/restore，SQLite 15 表/18 行、CH 10 表、配置/密钥/PCAP 一致）+ 人工 M9 目标真实路径演练 | backup verify OK；restore 报告全部 OK、行数/校验和/配置/secret 权限/PCAP 哈希与重定基一致；恢复后可启动健康 |  | `docs/uat-evidence/smoke-4/step-j.log`、`backup-drill.log`；M9 `backup-*.log`、manifest/restore 报告 |
+| 安装脚本可用 | 自动 step b（当前 PASS：staging 安装 11 docs+SBOM/6 脚本/配置/模板/3 系统单元落位与权限，卸载可清理）+ 人工 M4 真实 root systemd 安装/卸载 | staging 布局与权限正确；live root 安装后服务 active、健康、doctor 0 fail；卸载按 `INSTALL.md` 可回退/保留或 `--purge` |  | `docs/uat-evidence/smoke-5/step-b.log`；M4 `install-live-status.txt`/health/doctor 记录、systemd/health/doctor |
+| 备份恢复演练通过 | 自动 step j（当前 PASS：`backup-drill.sh` 用包内二进制完成临时容器 backup/verify/restore，SQLite 15 表/18 行、ClickHouse 12 表（10 张业务表 + `schema_migrations`/`schema_migrations_lock`）、配置/密钥/PCAP 一致）+ 人工 M9 目标真实路径演练 | backup verify OK；restore 报告全部 OK、行数/校验和/配置/secret 权限/PCAP 哈希与重定基一致；恢复后可启动健康 |  | `docs/uat-evidence/smoke-5/step-j.log`、`backup-drill.log`；M9 `backup-*.log`、manifest/restore 报告 |
 | 升级/回滚演练通过 | 人工 M4 真实 systemd 升级/回滚 + 既有 P4 pidfile 演练证据（`docs/P4_ACCEPTANCE.md` §4.2、`docs/UPGRADE.md` §8/§9；systemd 未实测） | 升级报告 `ok=true`（备份/verify/健康/doctor/config/schema/行数/规则/PCAP）；失败自动回滚旧二进制并健康；回滚保留数据或 `--restore-backup --force` 恢复一致；新迁移保护生效 |  | M4 `upgrade-*.json`/`rollback-*.json`；P4 既有证据路径 `docs/P4_ACCEPTANCE.md` §4.2 |
 | 故障演练通过 | 既有 `scripts/fault-drill.sh --all`（2026-12-16 P4 7/7 PASS，见 `docs/P4_ACCEPTANCE.md` §5/`docs/FAULT_DRILLS.md`）+ 真实环境 M1 复核真实 SPAN/Suricata 场景 | 7/7 场景 PASS；真实环境观察与演练边界一致（无未解释崩溃/数据丢失）；`disk-full` 降级路径标注 DEGRADED |  | `docs/FAULT_DRILLS.md`、`docs/P4_ACCEPTANCE.md` §5；M1 D1-D5 证据 |
-| 文档齐全 | 自动 step a/b（当前 PASS：包内 11 份文档 + SBOM 存在、布局/权限通过 verify-package）+ 人工交付/培训记录 | 发布包文档清单齐全（INSTALL/PACKAGING/UPGRADE/ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CHANGELOG/LICENSE/THIRD_PARTY/SUPPLY_CHAIN/SBOM）；UAT 执行包与证据齐全；完成用户培训/移交记录 |  | `docs/uat-evidence/smoke-4/step-a.log`、`step-b.log`；移交/培训记录（人工） |
+| 文档齐全 | 自动 step a/b（当前 PASS：包内 11 份文档 + SBOM 存在、布局/权限通过 verify-package）+ 人工交付/培训记录 | 发布包文档清单齐全（INSTALL/PACKAGING/UPGRADE/ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CHANGELOG/LICENSE/THIRD_PARTY/SUPPLY_CHAIN/SBOM）；UAT 执行包与证据齐全；完成用户培训/移交记录 |  | `docs/uat-evidence/smoke-5/step-a.log`、`step-b.log`；移交/培训记录（人工） |
 
 ### 9.4 安全（PLAN §14 安全 5 项）
 
 | 检查项 | 验证方式（自动脚本步骤/人工步骤/真实环境） | 判定标准 | 结果（待填） | 证据路径 |
 |---|---|---|---|---|
 | 管理面不暴露公网 | 自动 step c config check 确认配置合法 + 人工 M4/M7 核对部署与 `ss -ltnp`/防火墙；P4 `docs/P4_ACCEPTANCE.md` §7 记录默认 `127.0.0.1:8080` | 默认 bind 回环；仅管理网/TLS 反代可达；防火墙只开管理必要端口；公网无 8080/8123 暴露 |  | 包内默认配置、`ss -ltnp`/防火墙规则/网络拓扑记录（人工） |
-| CSRF/XSS/越权测试通过 | 自动 step g（当前 PASS：401/403、viewer/analyst/admin 越权边界、cookie 写缺 CSRF 403 `csrf_failed`）+ M7 浏览器 + `crates/sentinel/tests/security.rs` 8 项（P4 通过） | 未认证 401、越权 403、cookie 写强制 CSRF、Bearer/会话规则正确；安全响应头/CSP 生效；无已知 XSS/越权缺陷（未做独立浏览器 XSS 扫描为已知边界） |  | `docs/uat-evidence/smoke-4/api-auth.json`、`api-triage.json`；`docs/P4_ACCEPTANCE.md` §3.1；M7 记录 |
+| CSRF/XSS/越权测试通过 | 自动 step g（当前 PASS：401/403、viewer/analyst/admin 越权边界、cookie 写缺 CSRF 403 `csrf_failed`）+ M7 浏览器 + `crates/sentinel/tests/security.rs` 8 项（P4 通过） | 未认证 401、越权 403、cookie 写强制 CSRF、Bearer/会话规则正确；安全响应头/CSP 生效；无已知 XSS/越权缺陷（未做独立浏览器 XSS 扫描为已知边界） |  | `docs/uat-evidence/smoke-5/api-auth.json`、`api-triage.json`；`docs/P4_ACCEPTANCE.md` §3.1；M7 记录 |
 | 依赖无高危漏洞 | 供应链复核：`bash scripts/supply-chain.sh` 与 `python3 scripts/sbom.py --check`（P4 §8.2：cargo audit 0 漏洞、deny 四项 ok、pnpm audit --prod 0、dev `@sveltejs/kit` high 豁免 `G4-DEV-SVELTEKIT-2.70.4`）+ 发布前门禁复查 | 无未豁免高危漏洞；豁免项有补偿控制与升级条件（`KNOWN_ISSUES.md` §1.1）；SBOM `--check` 通过 |  | `docs/SUPPLY_CHAIN.md`、`docs/P4_ACCEPTANCE.md` §8.2；目标/发布前复跑输出 |
-| PCAP 权限和审计生效 | 自动 step h（当前 PASS：文件 0600、目录 0700、下载 RBAC、`pcap.download` 审计 success，下载哈希一致；路径穿越拒绝由 tests 覆盖）+ 人工 M1 | PCAP 文件 0600/目录 0700；下载需认证并按 RBAC；每次下载写审计；越权/穿越拒绝 |  | `docs/uat-evidence/smoke-4/api-pcap.json`、`api-pcap-cleanup.json`；M1 权限 stat/审计查询 |
-| 许可证清单齐全 | 自动 step a/b（当前 PASS：包内 LICENSE/THIRD_PARTY.md/SUPPLY_CHAIN.md/SBOM 存在且校验）+ 人工许可/署名审阅 | `LICENSE` Apache-2.0、第三方许可/规则源许可/GeoIP 署名/SBOM 齐全并在 UI/文档展示；分发不含未授权规则/GeoIP 库 |  | `docs/uat-evidence/smoke-4/step-a.log`、`step-b.log`、包内 `share/doc/sentinel/`；M7 页脚/规则页截图 |
+| PCAP 权限和审计生效 | 自动 step h（当前 PASS：文件 0600、目录 0700、下载 RBAC、`pcap.download` 审计 success，下载哈希一致；路径穿越拒绝由 tests 覆盖）+ 人工 M1 | PCAP 文件 0600/目录 0700；下载需认证并按 RBAC；每次下载写审计；越权/穿越拒绝 |  | `docs/uat-evidence/smoke-5/api-pcap.json`、`api-pcap-cleanup.json`；M1 权限 stat/审计查询 |
+| 许可证清单齐全 | 自动 step a/b（当前 PASS：包内 LICENSE/THIRD_PARTY.md/SUPPLY_CHAIN.md/SBOM 存在且校验）+ 人工许可/署名审阅 | `LICENSE` Apache-2.0、第三方许可/规则源许可/GeoIP 署名/SBOM 齐全并在 UI/文档展示；分发不含未授权规则/GeoIP 库 |  | `docs/uat-evidence/smoke-5/step-a.log`、`step-b.log`、包内 `share/doc/sentinel/`；M7 页脚/规则页截图 |
 
 ### 9.5 P4 未验证项与 P5 待做项对照（`KNOWN_ISSUES.md` §8.2）
 
@@ -956,7 +964,7 @@ sha256 以 P5 门禁重建记录为准）。
 | 2. 24 小时稳定性 | 真实环境 M2（release 二进制 + 目标硬件，`soak.sh` 默认 86400s） | 报告 PASS 且磁盘/日志轮转/CH TTL/SQLite WAL/内存长期趋势有记录；不将 600s 结果冒充 24h |  | §8.2 报告与监控记录 |
 | 3. 300 Mbps 线速验证 | 真实环境 M3（真实 SPAN/TAP + Suricata 8；`perf-smoke.sh` 仅合成回归） | 300 Mbps 1 小时无丢包或量化原因；记录 `kernel_drops`、Suricata 丢事件、CH 延迟、PCAP ring/资源 |  | §8.3 报告与时间序列 |
 | 4. 真实 systemd 安装/升级/回滚演练 | 人工 M4（`UPGRADE.md` §9、`INSTALL.md`）；含 `--restore-backup --force`、自动回滚、升级后 syslog 投递人工核对 | 安装/卸载/重装/升级/回滚/数据恢复全部通过并留报告；systemd 控制与进程身份校验正确 |  | §8.4 安装/升级/回滚日志与报告 JSON |
-| 5. 发布前依赖复查与最终包 | 门禁/运维执行：`bash scripts/supply-chain.sh`（含已知 dev high 豁免评估）、`python3 scripts/sbom.py --check`、显式 `SOURCE_DATE_EPOCH`/`SENTINEL_BUILD_COMMIT` 重建最终包；自动 a/b 校验 | 供应链结果无新未豁免高危；SBOM 最新；最终包可校验/可复现（同主机/工具链）；最终定版包在 P5 最终门禁重建后记录其 sha256（以最终门禁记录为准，本文件不引用未生成的验收报告）；B 片证据包 sha 见 `docs/UAT_EVIDENCE.md` |  | `docs/SUPPLY_CHAIN.md`、门禁输出、最终包校验日志与 P5 验收记录 |
+| 5. 发布前依赖复查与最终包 | 门禁/运维执行：`bash scripts/supply-chain.sh`（含已知 dev high 豁免评估）、`python3 scripts/sbom.py --check`、显式 `SOURCE_DATE_EPOCH`/`SENTINEL_BUILD_COMMIT` 重建最终包；自动 a/b 校验 | 供应链结果无新未豁免高危；SBOM 最新；最终包可校验/可复现（同主机/工具链）；最终定版包已由 D 片双构建复现并记录 sha256：tarball `e641e967cf41b3137fd2a593c32f5e480cdee1e9a7a857457deed591ff53e02a`、binary `62736a725b6973c54937989b8f706a64d8d1f249b38d76bcec849e7a02c50216`（`docs/P5_ACCEPTANCE.md` §7、`docs/UAT_EVIDENCE.md` §2） |  | `docs/SUPPLY_CHAIN.md`、门禁输出、最终包校验日志与 P5 验收记录 |
 | 6. 文档与培训/交接 | 人工：审阅 UAT 文档/发布包文档，执行培训并留存签到/移交记录 | 文档齐全准确；运维/分析员完成培训并能独立完成安装/升级/回滚/排障；移交记录签字 |  | `docs/uat-evidence/manual-<date>/training-handover/`；发布包 `share/doc/sentinel/` |
 | 7. 可选增强（不阻塞 P5） | 人工 M7/M8 复核或按用户需求排期：WebUI 消费 S2 新字段/大 u64 字符串化、规则页/告警页契约补齐、DOM 组件测试、CSP 收紧、审计 details/HTTP 用户管理、Docker 完整链路（M8） | 与用户确认列为后续迭代并在签字页“遗留问题/规避方案”记录；不阻塞 P5 出口 |  | `KNOWN_ISSUES.md` §4/§8.2；M7/M8 记录；签字页 |
 
