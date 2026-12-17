@@ -1,0 +1,507 @@
+# 已知问题、延期项与未验证项（P4）
+
+本文汇总 Sentinel 到 P4（S1–S8）为止的已知缺口、已接受的偏离、正式豁免与未验证
+项，逐项给出现状、影响、规避和后续阶段。详细背景与取舍见仓库内 `CONTEXT.md`、
+`docs/FAULT_DRILLS.md`、`docs/STABILITY.md`、`docs/SUPPLY_CHAIN.md`、
+`docs/UPGRADE.md`（其中 `FAULT_DRILLS`/`STABILITY` 为验收证据，不进入发布包）。
+状态标记：**豁免**（已评估接受）、**延期**（明确推到后续阶段）、**未验证**（缺环境
+或未执行）、**限制**（当前设计边界）。
+
+## 1. 供应链、依赖与许可
+
+### 1.1 WebUI 开发依赖 `@sveltejs/kit 2.70.4` 高危/中危公告（豁免 G4-DEV-SVELTEKIT-2.70.4）
+
+- **现状**：`pnpm -C web audit`（含 devDependencies）报告 `@sveltejs/kit
+  2.70.4` 1 high + 1 moderate + 2 low 及传递依赖 `cookie 0.6.0` low；修复线为
+  `>=3.1.1`，进一步升级目标为 `>=3.4.1`。`pnpm -C web audit --prod` 为 0 漏洞。
+  已按 `docs/SUPPLY_CHAIN.md` §6 记录正式豁免 `G4-DEV-SVELTEKIT-2.70.4`
+  （评审日期 2026-12-16）。
+- **影响**：仅构建/开发工具链（devDependency），不进入 4 个生产
+  `dependencies`；静态产物由 `@sveltejs/adapter-static` 生成，生产不运行
+  SvelteKit 服务端，未启用 experimental remote functions/`query.batch`/服务端
+  form action，公告路径在交付静态产物不可达；`pnpm dev` 仅本地开发。
+- **规避**：`pnpm audit --prod` 作为阻塞门禁保持 0 漏洞；`supply-chain.sh
+  --strict` 会因 dev high 失败保持可见；开发服务器不暴露到不可信网络；每个
+  release/P4 收口复查。
+- **后续阶段**：升级到 `@sveltejs/kit >=3.4.1`（需同时升级 Vite 8、
+  `@vitejs/plugin-svelte` 7、TypeScript 6/7、`adapter-static` 4，并处理
+  SvelteKit 3 移除 `svelte.config.js` 对 `svelte.config.js`/`openapi-typescript`
+  TS peer 的冲突）。若启用 remote functions/`query.batch`/服务端 form action、
+  取消 `prerender=true` 或暴露 dev server，必须立即重新评估。**P5 前复查**。
+
+### 1.2 Rust 3 个 unmaintained 依赖（已接受）
+
+- **现状**：`cargo audit` 0 漏洞、3 条 unmaintained warning：
+  `RUSTSEC-2026-0543 chrono 0.4.46`、`RUSTSEC-2026-0555 chrono-tz 0.10.4`、
+  `RUSTSEC-2025-0134 rustls-pemfile 2.2.0`（上游归档）；`deny.toml`
+  `[advisories]` 按精确 ID 忽略，未忽略 vulnerability/unsound；`cargo deny check
+  advisories bans licenses sources` 四项 ok。
+- **影响**：暂无已知可利用漏洞；`chrono` 被 `clickhouse`/`sqlx` 等传递依赖使用；
+  `rustls-pemfile` 上游已归档，后续大版本可能需要迁移到 `rustls-pki-types`。
+- **规避**：锁定 `Cargo.lock` 与工具链 1.99.1；每次发布复查 advisory-db；不引入
+  新的忽略项，无法升级项需写明理由。
+- **后续阶段**：随上游 `clickhouse`/`sqlx`/`rustls` 升级或替换 `chrono`（jiff/
+  time）时清理 `deny.toml` ignore；P5 发布前复查。
+
+### 1.3 SBOM 依赖图不完整（限制）
+
+- **现状**：`docs/sbom/sentinel-sbom.cdx.json` 为 CycloneDX 1.5，`components`
+  605 个组件（372 cargo + 233 npm linux-x64；另加 `metadata.component` 根组件共
+  606），`dependencies` 只列根组件到工作区
+  直接依赖（cargo 工作区成员 + WebUI 直接依赖）的边，未枚举传递依赖边；npm
+  其他 OS/CPU 可选二进制不在已安装树/未纳入 SBOM（`metadata.properties` 记录
+  `sentinel:web-target=linux-x64`）。
+- **影响**：SBOM 组件清单完整可查许可/版本，但不能直接作为完整传递依赖图做漏洞
+  影响分析；跨平台 npm 可选包不在清单内。
+- **规避**：漏洞扫描以 `cargo audit`/`cargo deny`/`pnpm audit` 的锁文件解析为准；
+  传递依赖以 `Cargo.lock`/`pnpm-lock.yaml` 为准；分发按 `THIRD_PARTY.md` §6 附带
+  清单与许可。
+- **后续阶段**：如需要完整 CycloneDX 依赖图，可引入 `cargo-cyclonedx`/
+  `cyclonedx-npm` 或扩展 `scripts/sbom.py` 输出传递边（P5/后续增强）。
+
+### 1.4 规则源许可与 URLhaus 旧表述（限制）
+
+- **现状**：`docs/PLAN.md` §6.3/§9 仍写 abuse.ch 为 CC0-1.0（PLAN 原文保留不改）；
+  实际 `abuse.ch/urlhaus` 已改为 abuse.ch Terms of Use（公平使用，商业使用可能需
+  订阅），代码/UI/`THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/`deploy/rules/LICENSES.md`
+  已按现行条款展示与记录；URLhaus 旧导出 URL 自 2026-10-21 起返回 410。
+- **影响**：商业部署若使用 URLhaus 规则需自行确认 Spamhaus/abuse.ch 订阅要求；
+  默认 URLhaus 源会持续 410 并触发第三次失败告警（整轮仍可用其他源）。
+- **规避**：商用评估后禁用或替换 URLhaus 源/提供 Auth-Key；分发已下载规则集时
+  附带 ET Open 上游许可与 abuse.ch 来源说明（`THIRD_PARTY.md` §4/§6）。
+- **后续阶段**：P5 交付/许可复核时按现行条款确认，必要时更新 PLAN 决策记录。
+
+### 1.5 许可证与发布签名（限制）
+
+- **现状**：根 `LICENSE` 按 PLAN 默认落地 Apache-2.0；发布包提供 `.sha256`
+  sidecar、包内 `SHA256SUMS` 与 `manifest` 哈希，不提供代码签名/公证；备份不
+  加密、不签名；`leak_scan.py` 是有限启发式字符串扫描，不是通用 secret 扫描。
+- **影响**：完整性与来源依赖 sidecar/哈希分发渠道可信；备份包含明文 active
+  secret，需介质访问控制；扫描未命中不代表不存在其他敏感信息。
+- **规避**：从可信渠道获取发布包并核对 sidecar/gpg 等外部签名（如组织要求）；
+  备份放受控/加密存储；安装/升级在维护窗口执行。
+- **后续阶段**：如交付要求代码签名/备份加密，列入 P5 或后续安全加固。
+
+## 2. 安全与认证
+
+### 2.1 首次登录不强制改密（偏离）
+
+- **现状**：应用没有“首次登录强制改密”字段/流程；安装脚本生成随机一次性口令
+  打印到 stdout 一次并提示立即 `sentinel user passwd <name>`；`user add` 不会
+  自动标记强制改密。
+- **影响**：若运维未立即改密或安装输出被持久化为日志，临时口令可能暴露。
+- **规避**：在交互终端运行安装，不重定向 stdout 到持久日志；安装后立即改密；
+  `user reset` 同样只打印一次并撤销旧会话/token。
+- **后续阶段**：后续版本可增加 `users.must_change_password` 字段与改密流程；
+  当前作为已知偏离记录。
+
+### 2.2 CSP `'unsafe-inline'` 尚未收紧（延期）
+
+- **现状**：安全头层统一添加 CSP，但 `script-src 'self' 'unsafe-inline'` 与
+  `style-src 'self' 'unsafe-inline'` 保留，以兼容 SvelteKit 内联引导脚本和组件/
+  ECharts 内联样式；其余指令限制同源、禁用 object/frame/media/frame-ancestors。
+- **影响**：若出现 HTML/脚本注入，内联脚本不受 CSP 阻止；API 为 JSON-only 且
+  `nosniff`/HTML 转义降低风险，但纵深防御未到最强。
+- **规避**：保持 API JSON-only、输出转义、`nosniff`、`X-Frame-Options: DENY`；
+  默认只监听回环；不把不可信 HTML 注入页面。
+- **后续阶段**：评估 hash/nonce 或把内联脚本/样式外置后收紧 CSP（后续安全加固）。
+
+### 2.3 secret 非系统 keyring（延期/设计限制）
+
+- **现状**：active secret 存 `<data_dir>/secrets/active/`（目录 `0700`/文件
+  `0600`，`SENTINEL_SECRET_DIR` 可重定位），pending 在 `secrets/pending/`；只读
+  回退可读 `$CREDENTIALS_DIRECTORY`。不实现系统 keyring/Secret Service 或可写
+  `LoadCredential=` 主存储。
+- **影响**：secret 以文件方式保存在本机磁盘，需依赖文件权限、目录属主与磁盘/
+  备份介质访问控制；运行用户被攻陷可读 active 文件。
+- **规避**：`paths.data_dir`/`secrets` 权限固定 `0700`/`0600`，不落入 SQLite/
+  diff/日志/导出；备份目录受限；`sentinel.service` 以非 root 用户、
+  `ProtectSystem=strict`、空 capability 运行。
+- **后续阶段**：P5/后续评估 systemd `LoadCredential=` 只读挂载或 keyring；理由见
+  `CONTEXT.md` P3 S8 与仓库内 `deploy/systemd/README.md`（不随发布包分发；headless 无 session bus，只读
+  credential 不能作为现有可写路径）。
+
+### 2.4 登录限速/审计的内存或字段限制（限制）
+
+- **现状**：登录限速计数在进程内存，重启清零；单源/异地分布式爆破依赖客户端 IP
+  与反向代理 `trusted_proxies` 配置。审计行无独立 `details` 字段（仅
+  id/actor/action/object/result/source_ip/created_at）。
+- **影响**：重启后失败计数重置；代理未进 `trusted_proxies` 时审计来源 IP 为代理
+  地址；审计详情不足以还原复杂对象变更（配置 diff 在 `config_versions`，事件
+  记录只存摘要）。
+- **规避**：`trusted_proxies` 配代理地址/CIDR；反向代理层做额外限速/访问控制；
+  排障结合 `config_versions`、日志与审计记录。
+- **后续阶段**：如有需要再加审计 details JSON 与共享限速存储（后续阶段）。
+
+### 2.5 其他已接受的安全边界（限制）
+
+- PCAP `flows_dir` 及 `YYYY/MM/DD`/`tmp` 为 `0700`、文件 `0600`，`sentinel-capture`
+  组不能读取提取的 PCAP；离线取证需用 `sentinel` 用户或 root。PCAP 下载仍走
+  RBAC 与路径守卫（canonical 前缀 + inode/dev 复核）。
+- `pcap.flows_dir` 仍允许相对路径（为兼容旧配置）；提取器按进程 CWD 绝对化，
+  新 `pcap.path` 为绝对路径，历史相对行在下载/恢复时按 CWD/备份前缀映射处理。
+- 规则回滚/切换的 `current` 目录使用本地 `flock`，要求本地文件系统（NFS 上不可靠）。
+- 单源第三次失败告警去重集合在进程内存，`serve` 重启后同一 failure streak 会再
+  发一次（跨重启去重可放 `status.json`，未做）。
+- `/api/v1/alerts?q=` 接受但忽略（OpenAPI 标注 not implemented；前端提示）。
+- SSE `/stream/alerts` 使用水位 + 30s 宽限期，更老的延迟/spool 告警不补发，需走
+  `/alerts` 查询；每连接每 30s 复查会话有效性。
+
+### 2.6 测试与 CI 凭据说明
+
+- `.github/workflows/ci.yml` 的 E2E job 使用临时 ClickHouse service container
+  口令 `sentinel-ci-e2e`（仅 GitHub Actions 临时容器、非生产凭据），并保留为
+  测试配置；它不应被复用到任何生产或共享主机服务。
+- 本仓库文档/脚本中的测试口令统一用占位符（如 `<test-ch-password>`、
+  `<ch-dev-password>`）或环境变量传递，不写真实开发/测试服务器口令。历史提交或
+  旧开发环境曾出现过的本地测试口令不应视为生产凭据；若曾用于可被非受信方访问
+  的实例，建议运维轮换测试服务器 ClickHouse 口令（P4 收口只移除工作树字面值，
+  不修改服务器口令）。
+
+## 3. 安装、打包与部署
+
+### 3.1 真实 root live systemd 安装未实测（未验证）
+
+- **现状**：自动化覆盖 `--destdir` staging、tarball 校验/负向测试、live-root 路径
+  helper 虚拟 live root 与测试专用 `SENTINEL_INSTALL_TEST_LIVE_ROOT`；真实 root
+  在 systemd 主机上的安装、`systemctl enable/start`、宿主用户/组创建、`chown`
+  未在测试服务器实测（测试服务器无 root/不碰系统服务）。
+- **影响**：目标机首次安装可能遇到宿主差异（已存在用户/组、SELinux/AppArmor、
+  systemd 版本、`systemctl` 权限）需人工确认。
+- **规避**：按 `INSTALL.md` §2/§3 在目标机先 `--destdir` 检查布局，再在维护窗口
+  live 安装；安装后用 `systemd-analyze verify`、`systemctl status`、
+  `journalctl`、`sentinel doctor`/`sensor status` 逐项核对。
+- **后续阶段**：P5 在真实 systemd 目标机做一次安装/卸载/升级/回滚演练并记录。
+
+### 3.2 升级/回滚 systemd 模式未真机实测（未验证）
+
+- **现状**：`scripts/upgrade-drill.sh` 真实演练走 pidfile 模式；systemd 路径
+  （`systemctl start/stop/is-active`、`show -p MainPID/ExecStart`、`/proc/<pid>/exe`
+  校验）只有实现与代码检查；升级后 syslog 实际投递/告警与规则流未自动化端到端
+  验证；`--no-auto-rollback`/`--allow-doctor-fail`/`--skip-doctor` 分支未全部纳入
+  演练断言；信号中断时序未单独自动化。
+- **影响**：真实 systemd 环境的服务控制/进程身份校验需人工确认；`doctor` 失败
+  策略需按现场选择。
+- **规避**：首次 systemd 升级前按 `UPGRADE.md` §4.1 准备并保留 `--no-auto-rollback`
+  逃生路径；升级后人工核对 `systemctl status`、`doctor`、告警/规则/PCAP/syslog；
+  先在测试 systemd 主机演练。
+- **后续阶段**：P5 在目标 systemd 主机实测完整升级/回滚并在验收记录留档。
+
+### 3.3 live-root 路径 check-then-use 残余竞态（限制）
+
+- **现状**：`install.sh` 的 `checked_system_path` 在写入/`chmod`/`chown` 前检查
+  组件非 symlink，但后续操作没有用 `dirfd`/`openat` 做 fd 级绑定校验。
+- **影响**：若 `/var/lib/sentinel` 等目录属主可被服务用户改写，理论上存在并发
+  替换 symlink 的残余竞态窗口。
+- **规避**：在受控维护窗口执行安装/升级；目录属主设为 `root`/`sentinel`、权限
+  `0750`，不允许不可信本地用户写上层目录。
+- **后续阶段**：后续评估 `openat2`/`RESOLVE_BENEATH` 或 fd 级写入进一步硬化。
+
+### 3.4 Docker 仅验证有限链路（未验证/限制）
+
+- **现状**：`packaging/Dockerfile` 为固定 digest 的两阶段构建，已验证镜像 build/
+  inspect、最终镜像不含 tarball/sidecar/构建源码、非 root 用户、`--version`、
+  `config check` 与健康检查命令；未验证完整 ClickHouse/Suricata 服务链路；
+  `docker-compose.yml` 只映射 `127.0.0.1:8080`，不包含 CH/Suricata。
+- **影响**：Docker 只是可选交付路径，不是主交付（主交付是 systemd +
+  `install.sh`）；容器内需要自备配置/服务。
+- **规避**：生产/主交付使用 systemd 安装；容器使用自定义 `/etc/sentinel/
+  sentinel.toml` 挂载覆盖并自行连接外部 CH/Suricata；初始管理员在容器内手工
+  `sentinel user add`。
+- **后续阶段**：如需把 Docker 作为正式交付路径，P5/后续补完整服务链路验证。
+
+### 3.5 安装/打包的其他限制（限制）
+
+- 发布二进制动态链接 glibc，仅当前架构（x86_64；aarch64 脚本可识别但未 CI
+  验证），不提供静态 musl。
+- 发布包不包含 Suricata/ClickHouse/GeoIP 数据库/已下载规则；`--init-admin` 与
+  tarball 校验、systemd 单元改写需要 `python3`；从解包目录/仓库安装时无 sidecar，
+  直接校验必需文件非 symlink。
+- `scripts/package.sh` 在没有 `.git` 的同步树中 `build_commit` 为 `unknown`、未显式
+  设 `SOURCE_DATE_EPOCH` 时回退 `Cargo.toml` mtime 并警告；正式发布必须显式传
+  `SOURCE_DATE_EPOCH`/`SENTINEL_BUILD_COMMIT`。
+- 可复现验证只证明同一主机/工具链/源码两次构建一致，未声称跨编译器/glibc/gzip/
+  跨机器 bit-for-bit 可复现。
+- 演练脚本/测试脚本/仓库证据文档（`PLAN.md`、`FAULT_DRILLS.md`、`STABILITY.md`、
+  验收报告）不进入发布包；包内只带运行/管理文档与许可/SBOM。
+
+## 4. WebUI 与 API 功能缺口
+
+### 4.1 流量/事件页面未做 UI（延期）
+
+- **现状**：后端已有 `GET /api/v1/flows`、`GET /api/v1/events/{event_type}`（字符串
+  `flow_id` 已对齐），WebUI 没有 `/flows`、`/events` 页面入口；当前只在告警详情
+  时间线/扩展字段消费部分流与事件信息。
+- **影响**：不能通过 WebUI 直接浏览全量流/事件，需要 API 或后续页面。
+- **规避**：使用 API（需认证）或告警详情/时间线/PCAP 查看；P5 如有需求再排期。
+- **后续阶段**：P5 或后续 WebUI 迭代（优先级按用户反馈）。
+
+### 4.2 规则页契约缺口（延期）
+
+- **现状**：无版本历史列表/可回滚版本查询接口；逐条规则 diff/规则级历史只有
+  `last_update` 的 `rules/added/removed/changed` 计数与 `task.message` 摘要；无
+  本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立源类型字段；任务状态只在
+  进程内，重启丢失。
+- **影响**：WebUI 只能显示摘要与上一版回滚，不能逐条查看/选择任意历史版本或在线
+  编辑本地覆盖。
+- **规避**：用 CLI `rules status --json`、规则目录（`<rules_dir>/versions/`、
+  `rules.jsonl`、`overrides_dir`）与 `sentinel rules update/rollback` 管理；本地
+  覆盖按 `deploy/rules/README.md` 放在 `rules.overrides_dir` 并重跑更新。
+- **后续阶段**：后续版本可补版本历史/规则级 diff/覆盖编辑 API 与页面（P5 不强制）。
+
+### 4.3 传感器页契约缺口与未消费新字段（延期）
+
+- **现状**：P4 S2 已在后端 `/api/v1/sensor`/`sensor status` 补齐窗口 pps、EVE
+  延迟、`last_event_at`、接口 up/down、data/flows 磁盘、规则摘要、活跃告警、
+  ClickHouse parts/磁盘等；WebUI `/sensor` 尚未消费这些新字段，仍展示累计计数
+  推算的“平均包速率”等。`bandwidth_bps` 与 flow/stream memcap 仍明确标注
+  `not_collected`（无数据源）；`/api/v1/sensor` 的 u64 计数器按 JSON number 传输，
+  超过 2^53 浏览器会丢精度；空/无效时间统一显示“—”。
+- **影响**：页面能看到整体健康与累计/spool 状态，但看不到新的窗口 pps/延迟/磁盘/
+  规则/告警摘要；超大 u64 计数可能精度不足。
+- **规避**：用 `sentinel sensor status --json`（CLI 用字符串/原值输出）或直接
+  `GET /api/v1/sensor` 查看完整字段；生产避免依赖页面超大计数器精度。
+- **后续阶段**：后续 WebUI 迭代消费新字段并把大 u64 序列化改为字符串（API/页面
+  联动）。
+
+### 4.4 资产与告警筛选/详情限制（限制/部分延期）
+
+- **现状**：
+  - `GET /api/v1/assets` 无分页参数，页面一次返回全部资产；
+  - `/alerts?q=` 接受但忽略；没有按 triage 状态筛选的参数（S9 已补
+    `src_ip`/`dst_ip`/`dst_port`/`asset_group`）；
+  - 列表不显示未打开告警的持久 triage 状态（状态缓存只来自打开过的抽屉或已执行
+    的处置动作）；
+  - 告警详情不返回原始 EVE 行/原始扩展 JSON，“原始数据”展示 API 告警对象；
+  - 关联分组只有同流（仅 `flow_id`，不含 `community_id`）、同五元组、同源 IP、
+    同目标 IP（不分端口）四组，无同手法（签名/tag/MITRE technique）分组，每组
+    上限 200（PLAN 写 50）；
+  - 抑制列表与 PCAP 列表只取前 50 条（抑制有截断提示，PCAP 无加载更多）；
+  - `asset_group` 网段匹配按组内网段任一命中，不做跨组重叠最长前缀；存量兜底
+    （`dst_asset` 非空且行 `asset_group` 等于筛选组）在改名/移组后可能与当前资产
+    表展示不一致（预期口径）；SSE 客户端匹配只能用告警行 `asset_group` 近似。
+- **影响**：大数据量资产/关联查看受限，筛选能力与 PLAN 有差异；详情原始数据不如
+  EVE 完整；客户端实时匹配与后端资产表动态匹配可能有细小差异。
+- **规避**：用 API 分页/筛选参数与时间窗口缩小查询；大列表用自定义 from/to；
+  关联/抑制/PCAP 完整列表可直接调 API；资产量很大时避免依赖全量页面。
+- **后续阶段**：后续按需补分页、triage 状态筛选、同手法关联、原始 EVE 展示、完整
+  抑制/PCAP 加载更多（非 P5 阻塞项）。
+
+### 4.5 审计与用户/令牌限制（限制）
+
+- **现状**：审计行无独立 `details` 字段（只有 id/actor/action/object/result/
+  source_ip/created_at）；本地用户管理仅 CLI `user add/reset/passwd/disable/
+  list`，无 HTTP 用户接口；`/auth/tokens` GET 任意已认证只返回本人令牌，POST 仅
+  admin（开放模式匿名写 403 `anonymous`），DELETE admin 可删任意、其他角色仅删
+  本人。
+- **影响**：不能在 WebUI 创建/禁用用户或看他人令牌；审计不含复杂变更明细。
+- **规避**：管理员在服务器上用 CLI 管理用户；审计详情结合 `config_versions`、
+  日志与对象状态核对。
+- **后续阶段**：按运维需求再评估 HTTP 用户管理与审计 details（P5 不强制）。
+
+### 4.6 设置页/前端测试与前端工程限制（延期/限制）
+
+- **现状**：
+  - 设置页版本历史无翻页、单次最多 `limit=500`；导入 TOML 字节数本地按 trim 后
+    估算（后端校验原始请求体）；PATCH 不包含规则源，GET 不返回 bootstrap 字段；
+    本地校验只是前置提示，后端配置校验是最终裁决；
+  - `svelte-check` 保留 `AlertDrawer.svelte` 的 2 个 `state_referenced_locally`
+    警告（有意重挂载行为）；
+  - Vitest 仍为 node 环境，没有 DOM/Svelte 组件级单元测试；E2E 为浏览器级集成
+    测试，不替代组件单测；
+  - ECharts 全量 chunk 构建超 500 kB 提示（仅图表挂载时动态加载，加载失败可重试）；
+  - 响应式：已在 1920×1080、1440×900、1366×768、1080×1080、720×900 验证六个
+    主页面无横向滚动；驾驶舱工作台 1920/1440 四块一排、1366/1080 2×2、720 单列；
+    未覆盖更多移动设备/横竖屏组合与旧浏览器。
+- **影响**：极端配置值/超大版本历史/导入边界仍需依赖后端错误；组件级回归依赖
+  E2E 与纯函数单测；首次进入驾驶舱图表加载体积较大。
+- **规避**：页面本地校验作为预检，最终看后端 400 `field` 中文提示；版本历史超过
+  500 条用版本号详情查询或直接查 API；无 DOM 单测处用 E2E 与后续补测。
+- **后续阶段**：补组件 DOM 测试（如引入 happy-dom/jsdom）、ECharts 按需打包、
+  `AlertDrawer` 警告清理、设置分页（后续 P5/迭代）。
+
+### 4.7 浏览器支持（限制）
+
+- **现状**：E2E 在 Playwright Chromium 1.66.0 上验证；未验证 Firefox/Safari/旧版
+  浏览器。前端要求现代常青浏览器。
+- **影响**：极旧浏览器可能不兼容 Svelte/Tailwind 输出。
+- **规避**：使用当前主流版本 Chromium/Chrome/Edge/Firefox/Safari；不提供 IE。
+- **后续阶段**：如有明确客户浏览器矩阵，再补跨浏览器 E2E。
+
+## 5. 备份、恢复与升级
+
+### 5.1 备份包不加密、不签名（限制）
+
+- **现状**：备份 bundle 为 `0700`/`0600` 目录/文件，包含明文 active secrets；
+  不加密、不压缩、不签名；manifest 只记录哈希与键名（不含 secret 明文），但
+  bundle 中 `secrets/active/<slug>`（如 `storage.clickhouse.password` 对应
+  `storage-clickhouse-password`）是明文。
+- **影响**：备份介质访问控制失效或传输泄漏会暴露 secret；无法验证来源真实性
+  （依赖外部渠道/sidecar）。
+- **规避**：备份放受控本地盘/加密存储/加密传输，仅 `sentinel`/授权用户可读；
+  分发/存储按敏感数据管理；定期清理旧备份。
+- **后续阶段**：如合规要求，评估 age/gpg 或 KMS 加密与签名（非 P4 范围）。
+
+### 5.2 备份/恢复的组件级边界（限制/未验证）
+
+- **现状**：
+  - 恢复不是跨组件事务：中途组件失败可能留下部分已恢复本地数据，需清理/
+    `--force` 重跑；报告会指出失败项，但组件 I/O/ClickHouse 操作经 `?` 提前返回的
+    错误不会渲染已部分收集的完整报告。
+  - 进程被 SIGKILL 等强杀可能残留 bundle 输出/暂存目录临时 zip（
+    `sentinel-backup-*`/`sentinel-restore-*`）或目标旁 `.restore-*` 文件；正常错误
+    路径有 guard，SIGKILL 无 trap 需手工清理。
+  - 严格模式要求采集窗口写入静止（或 `--allow-concurrent-writes` 接受 ClickHouse
+    精确校验降级）；`pcap.ring`、pending secret、`$CREDENTIALS_DIRECTORY` 明文值
+    不备份；`config_versions` 历史快照旧路径不重写（仅 applied 与 desired 重定基）；
+  - ClickHouse 原生备份恢复保留 table UUID/schema，不支持跨 ClickHouse 版本向后
+    降级；恢复期间目标库表被替换/`--force` 先 drop；
+  - 源 SQLite 存在 `-wal` 但缺 `-shm` 时只读快照助手拒绝创建 sidecar；
+  - `pcap.flows_dir` 相对路径历史行靠配置前缀/transform 映射，依赖恢复主机目录
+    语义。
+- **影响**：极端中断/满盘/跨版本场景需要人工介入；在线备份无法保证 CH 逐表精确
+  校验（但 SQLite/配置/secrets/PCAP 仍各自按哈希校验）。
+- **规避**：按 `RUNBOOK.md` §3 在低写入窗口或停写做严格备份；保留空间与权限；
+  中断后按临时文件命名规则清理；恢复前 `backup verify`；恢复后跑 `doctor`/
+  `schema status`/健康检查。跨 ClickHouse 版本升级前先做逻辑验证或同版本恢复。
+- **后续阶段**：P5 按恢复演练流程在目标环境演练并记录；如需要可加事务编排/
+  清理工具（非 P4 范围）。
+
+### 5.3 升级/回滚的脚本与测试边界（限制/未验证）
+
+- **现状**：升级失败自动回滚只恢复二进制并重启旧服务，不自动回滚已完成的 schema
+  迁移（要求向前兼容）；破坏性迁移需 `--restore-backup --force` 或 `--force-schema`
+  （仅确认兼容时）；旧 metadata 无 `schema_before/after` 无法检测新迁移；无
+  `inspect` 工具（当前二进制过旧且未传 `--inspect-binary`）时 rollback 降级为直接
+  读 SQLite 并跳过配置内容比对与 ClickHouse 行数检查；`--restore-backup` 失败或
+  替换失败保持服务停止并保留现场；`state-dir` 信任 metadata 的 `--start-command`
+  等字段（已做权限/属主/symlink 校验，必须 0700 受控）；旧备份/`previous` 不自动
+  清理；升级/回滚只比较 sha256/本地 metadata，不验发布包签名。
+- **影响**：运维需理解迁移向前兼容与回滚限制；旧版本兼容性检查可能降级。
+- **规避**：严格遵循 `UPGRADE.md`；破坏性 schema 变更必须附带恢复方案；升级前
+  保留备份与旧二进制；用 `--inspect-binary` 指定可检查工具；受控维护窗口执行。
+- **后续阶段**：P5 在真实 systemd 目标机完整演练；后续可加发布包签名验证/自动
+  备份清理策略。
+
+## 6. 可观测性与故障行为
+
+### 6.1 未采集字段与边界（限制）
+
+- **现状**：`bandwidth_bps`（Suricata decoder bytes 未映射到
+  `sensor_stats`/telemetry）与 flow/stream memcap 仍为 `not_collected`；
+  `sensor_stats.clickhouse_parts` 当前管线恒写 0（如实读取已有列，不是
+  `not_collected`）；applied 回退目前没有单独字段标明配置来源（file vs applied
+  snapshot）；`no_events` 的 API 无历史事件时以进程启动时间为参照（启动后满 10
+  分钟才告警），CLI 在 CH 可用且从未有事件时也触发；PCAP retention 用“投影用量
+  > 水位”（`>`）而 `disk_high` 用 `>=` 水位，边界差异已记录；`/sensor` 的
+  host/rules spawn_blocking 超时后任务不取消、GeoIP SQLite 查询 2s 超时；未做
+  真实慢服务耗时基准。
+- **影响**：不能从页面/CLI 直接看实时带宽或 memcap；极端慢盘/慢 CH 下后台读取
+  任务可能继续完成但不影响请求返回；启动初期 `no_events` 判定有 10 分钟宽限。
+- **规避**：带宽/丢包用 Suricata stats、`kernel_drops` 与系统网卡计数交叉核对；
+  memcap 在 Suricata 配置/日志查看；慢查询用日志与 CH 监控。
+- **后续阶段**：如 Plan 要求带宽/memcap 指标，再映射到 `sensor_stats` 与页面。
+
+### 6.2 规则/资产/通知的已知限制（限制）
+
+- 规则源失败第三次告警内存去重（重启重复发）；规则 `flock` 需本地文件系统；
+  `rules.status.json` 状态快照而非历史（历史看 `rule_updates`）；URLhaus 旧 URL
+  410。
+- syslog 外发仅 live 插入路径（重放/spool 重试不外发，at-most-once）；队列满丢弃
+  计 `syslog_dropped`、发送失败计 `syslog_send_failures`；已确认/已关闭 triage
+  状态不过滤外发（抑制过滤已实现但不看 triage 状态）。
+- 告警 `q` 忽略、SSE 水位+30s 宽限期等见 §2.5/§4.4。
+- 资产更新/告警富化按入库时当前资产表；改资产/组后历史行不回溯重写（`asset_group`
+  筛选有兜底，见 §4.4）。
+
+## 7. 稳定性、容量与环境未验证项
+
+### 7.1 24 小时稳定性未验证（未完成，P5）
+
+- **现状**：S8 实际跑的是 600s 缩短版 soak（`SOAK_DURATION_SECONDS=600`、
+  `SOAK_RATE=50`），PASS：发送 29990/600s（achieved 49.98 ev/s）、0 丢失 0 重复、
+  spool 全程 0、`parse_errors=0`、health 61/61 200、SIGTERM 优雅停止、SQLite
+  `integrity_check=ok`；RSS 43.04–46.32 MB，预热后斜率 5.10 MB/h、总增长 0.82 MB
+  （未触发泄漏判据）。PLAN §12.6 的 24h（86400s）目标未在当前会话跑满。
+- **影响**：10 分钟窗口不能证明长期无泄漏/无退化，未覆盖 CH merge/compaction、
+  SQLite WAL checkpoint、spool 长期累积与 allocator 碎片；外推 24h 约 122 MB 只是
+  线性外推，不是验证。
+- **规避**：P5 在目标硬件 + release 二进制运行默认 24h soak（见 `RUNBOOK.md` §9），
+  确认磁盘/日志轮转/CH 保留；监控内存斜率、VmHWM、queue/spool、逐表计数与
+  cleanup；保留报告。
+- **后续阶段**：P5 必做出口项。
+
+### 7.2 300 Mbps 线速与真实 SPAN/Suricata 解码未验证（未完成，P5）
+
+- **现状**：`perf-smoke.sh` 只测合成 EVE 事件速率：默认 100/500/1000/2500 ev/s ×
+  15s 四档全 clean（最高 achieved 2466.67 ev/s），扩展 5s/档探针 5000/10000 ev/s
+  也 clean（最高 achieved 9600 ev/s），CPU 随速率增长至 82.73%/最大 100%，未探到
+  饱和上限；这些是 debug 二进制、同机 ClickHouse（4 vCPU/8 GiB），不是网络 Mbps，
+  也不是真实 Suricata 解码/规则匹配/SPAN。600s soak EVE payload 18.26 MB 约
+  0.24 Mbps，与 300 Mbps 相差多个量级。真实 SPAN 单方向只用合成单向 EVE 验证过
+  不崩溃/入库正常；`suricata-restart` 的 EVE 客户端与 bad-rules 的 reload socket
+  为 Python 模拟（`suricata -T` 是真实 `/usr/bin/suricata` 8.0.8）。
+- **影响**：不能宣称 300 Mbps 线速或真实 SPAN/真实 Suricata 全链路达标；cycle
+  性能数字不代表 release。
+- **规避**：P5 在带 SPAN/TAP + 真实 Suricata 8 的目标环境按 PLAN §8.1/`RUNBOOK.md`
+  §9 执行，记录 `kernel_drops`、Suricata stats/自身丢事件日志、Sentinel 指标、CH
+  写入延迟与磁盘/CPU/内存；P5 发布前用 release 二进制重跑 soak/perf-smoke。
+- **后续阶段**：P5 必做出口项。
+
+### 7.3 演练环境与降级路径限制（未验证/限制）
+
+- **现状**：故障演练在测试服务器（非 root）执行；`disk-full` 主路径用 32 MiB
+  tmpfs 真实填到 85%/100%，未测真实物理盘/配额/inode 耗尽/长期满盘 WAL 多重恢复；
+  `disk-full` 强制降级路径只验证不可写 spool 错误计数与进程存活，不伪造满盘，
+  明确标注 DEGRADED；Flaky health 在共享/高负载主机可能瞬时 503，soak 脚本按
+  容差记 warning（≤10% 样本、连续 <3、最终 ok 且 `/sensor` 数据面健康），本次
+  600s 干净运行 0/61 异常；PCAP/规则/GeoIP 在 soak 中关闭，不验证长期并发；演练
+  脚本自身被 SIGKILL 时无 trap 清理，需按输出手工清理；`no_events` 10 分钟阈值
+  在演练中未真实等待（空 sensor 触发路径 + 单测覆盖）。SIGKILL 会丢尚未落 spool/
+  未提交的内存数据（已提交+已落 spool 不丢不重已验证）。
+- **影响**：生产真实满盘/慢盘/inode/长时间故障需现场判断；健康 503 单次不等于
+  数据面故障。
+- **规避**：生产保持磁盘余量、监控告警；排障组合 `/api/v1/sensor`、`sensor
+  status` 与 CH 行数；不依赖单次 health；脚本中断后按 `RUNBOOK.md` §7 清理；对
+  内存数据边界使用 spool/停止窗口管理。
+- **后续阶段**：P5 在真实/目标存储与真实 Suricata/SPAN 环境补充验证。
+
+## 8. P3 延期项在 P4 的处置与 P5 待做项
+
+### 8.1 P3 延期/已知缺口在 P4 的处置
+
+| P3 延期/缺口 | P4 处置 | 理由/去向 |
+|---|---|---|
+| 密钥非 keyring（文件存储 `secrets/active`） | 保留并加固：目录 0700/文件 0600、pending→active、备份含 active、不在 SQLite/diff/日志；文档说明不做的理由 | P5/后续阶段（headless 无 session bus、credential 只读不可作主存储） |
+| 流量/事件页面 UI 未做 | 未做 | 仍延期（§4.1）；API 已具备 |
+| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 未新增接口；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径）；规则回滚演练覆盖 | 仍延期（§4.2）；CLI/目录可用 |
+| 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
+| 资产与告警筛选（q 忽略/无 triage 状态筛选/关联分组/上限制） | S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`；`q` 仍忽略、无 triage 状态筛选、关联仍四组/200 上限；P4 未改这些契约 | 部分处置，其余仍延期（§4.4） |
+| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 保持现状；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销；审计仍无 details、用户仍仅 CLI | 仍延期（§4.5） |
+| 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
+| 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/驾驶舱/设置/角色/开放模式/响应式；P4 全量门禁重跑 | 已处置（组件 DOM 单测仍缺） |
+| `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
+| 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 待做项 | 留 P5/后续 |
+
+### 8.2 P5 待做项（不计入 P4 缺陷，但为 P5 出口）
+
+1. **真实 SPAN UAT 5 天**：带 SPAN/TAP + 真实 Suricata 8 的环境，核对功能、性能、
+   告警质量、PCAP、syslog（PLAN §12.7），补真实 SPAN 单方向/双向对照与真实
+   Suricata 重启/坏规则/reload 行为验证。
+2. **24 小时稳定性**：release 二进制 + 目标硬件完整 `soak.sh`（默认 86400s），
+   保留报告并评估磁盘/日志轮转、CH merge/TTL、SQLite WAL、内存长期趋势。
+3. **300 Mbps 线速验证**：按 PLAN §8.1 在真实环境验证吞吐与丢包/延迟，记录
+   `kernel_drops`、Suricata 自身丢事件、CH 写入延迟、PCAP ring 压力；release
+   重跑 soak/perf-smoke。
+4. **真实 systemd 安装/升级/回滚演练**：目标主机 live root 安装、卸载、升级、
+   自动回滚、`--restore-backup`、syslog 升级后投递人工核对（`UPGRADE.md` §9）。
+5. **发布前依赖复查**：`supply-chain.sh`（含 `--strict` 已知仅 dev high 豁免）、
+   `sbom.py --check`、重新评估 `@sveltejs/kit` 升级与 Rust unmaintained；显式
+   `SOURCE_DATE_EPOCH`/`SENTINEL_BUILD_COMMIT` 出正式包，若需要再补代码签名/
+   备份加密。
+6. **文档与培训/交接**：按 P5 UAT 修订文档（`ADMIN.md`/`USER.md`/`RUNBOOK.md`/
+   `KNOWN_ISSUES.md`），交付培训与移交记录。
+7. **可选增强**：WebUI 消费 S2 新字段/大 u64 字符串化、规则页/告警页契约补齐、
+   DOM 组件测试、CSP 收紧、审计 details/HTTP 用户管理、Docker 完整链路（按需求
+   排期，不阻塞 P5 出口）。

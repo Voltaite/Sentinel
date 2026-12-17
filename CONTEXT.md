@@ -596,7 +596,10 @@
 - **传感器契约缺口（页面显式标注）**：后端未提供瞬时 pps、带宽、EVE 延迟、
   磁盘剩余空间字段；页面“平均包速率”由累计 `kernel_packets` ÷
   `capture.uptime_seconds` 推算，丢包占比同样基于累计计数；磁盘只展示 spool
-  `bytes/max_bytes` 与 `files/max_files` 预算占用。
+  `bytes/max_bytes` 与 `files/max_files` 预算占用。P4 S2 已通过
+  `GET /api/v1/sensor` 补齐窗口 pps、EVE 延迟、last_event_at、接口 up/down、
+  data_dir/flows_dir 磁盘、规则摘要、活跃告警与 ClickHouse parts/磁盘；带宽和
+  flow/stream memcap 仍明确为 `not_collected`，页面尚未消费这些新字段。
 - **技术债**：`/api/v1/sensor` 的 u64 计数器按 JSON number 传输，超过 2^53
   时会在浏览器丢失精度（后端未改为字符串）；无效/空时间戳目前统一显示
   “—”，不区分“字段缺失”与“格式无效”。
@@ -696,7 +699,7 @@
   `docs/openapi.json`/`web/src/lib/api/schema.ts` 重新生成；前端更新
   filters/deepLink/params/links/actions/format/requests/charts 测试并移除
   client 的 number 强转。在测试服务器 `sentinel-dev` 实测（ClickHouse 密码由
-  `SENTINEL_TEST_CLICKHOUSE_PASSWORD=sentinel-dev-clickhouse` 提供）：
+  `SENTINEL_TEST_CLICKHOUSE_PASSWORD=<test-ch-password>` 提供）：
   `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test alerts_filters --
   --ignored` 与 `--test dashboard -- --ignored` 均通过（使用独立库
   `sentinel_p3_s9_test` 并由 drop guard 清理，未触碰主库 `sentinel`）；另用
@@ -841,7 +844,9 @@
   - **传感器页契约缺口**：后端未提供瞬时 pps、带宽、EVE 延迟、磁盘剩余空间字段；
     页面“平均包速率”等由累计计数 ÷ uptime 推算并注明；`/api/v1/sensor` 的
     u64 计数器按 JSON number 传输，超过 2^53 浏览器会丢精度；空/无效时间统一
-    显示“—”。
+    显示“—”。P4 S2 已在后端补齐窗口 pps、EVE 延迟、磁盘目标、规则/告警与
+    ClickHouse parts/磁盘字段；带宽、flow/stream memcap 仍为 `not_collected`，
+    WebUI 传感器页尚未展示新增字段。
   - **资产与告警筛选**：`GET /api/v1/assets` 无分页参数，页一次返回全部资产；
     `GET /api/v1/alerts` 的 `q` 接受但忽略（页面已注明）；没有按 triage 状态
     筛选的参数（S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`）；列表不显示
@@ -883,3 +888,857 @@
   稳定性、安全审查、打包二进制/systemd/安装脚本/Docker、安装/管理员/用户/运行
   手册、SBOM/许可证清单）和 P5 UAT/移交；这些留待后续阶段，本切片只做 S8 的
   E2E、门禁与文档收口。
+
+## P4 S1 安全加固（已完成切片）
+
+- **统一安全响应头**：`server.rs` 用一层 `map_response` 给 API 成功/错误、
+  认证拒绝、404/405/503 fallback、静态 WebUI 和文件下载统一加
+  `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、
+  `Referrer-Policy: no-referrer`、
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()` 与
+  `Content-Security-Policy`。CSP 指令为
+  `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`。
+  `script-src`/`style-src` 保留 `'unsafe-inline'` 是因为 SvelteKit 内联引导
+  脚本以及组件/ECharts 内联样式需要；其余网络访问限制为同源。残余风险：若
+  出现 HTML/脚本注入，内联脚本不受 CSP 阻止；API 仍是 JSON-only 且
+  `nosniff`/HTML 转义降低了这类路径，后续可再评估 hash/nonce 收紧。
+- **弱口令策略范围**：仅作用于本地 CLI 用户管理（`sentinel user
+  add/passwd/reset`；`user reset` 生成的临时口令也检查并通过策略）。空口令与
+  纯空白口令一律拒绝（含 `password_min_length = 0`）；`0` 仍保持“禁用长度与
+  弱口令检查”的语义，非空白弱口令（如 `password`）在 0 下可接受。配置 >0 时
+  检查最小长度，并拒绝常见弱词（含 `P@ssw0rd` 这类简单 leet 变体）、单字符
+  重复（长度至少 2，不再把单字符空真判成重复）、重复模式和纯递增/递减序列。
+- **PCAP 目录权限与路径**：提取器把 `flows_dir` 及其 `YYYY/MM/DD` 子目录和
+  `flows_dir/tmp` 创建/收紧为 `0700`（预建为 `0755` 也会收紧），输出文件为
+  `0600`。服务主组为 `sentinel-capture`，但 0700 下组权限无效，
+  `sentinel-capture` 组不能遍历或读取 flows 目录，只有 `sentinel` 用户（及
+  root）能读；安装时不要预建为其他属主/放宽权限。配置仍允许相对
+  `pcap.flows_dir`（不强制拒绝以免旧配置升级后无法启动），但提取器在
+  `ExtractSettings::from_config`/`output_path`/retention/runtime 中按进程 CWD
+  将其绝对化，新写入的 `pcap.path` 索引行始终为绝对路径。下载端
+  `resolve_capture_path(stored, flows_dir, cwd)` 对绝对 stored 直接使用，对
+  历史相对 stored 按进程 CWD 解析（兼容旧行），随后与 `flows_dir` 一起
+  canonicalize，结果必须落在 canonical `flows_dir` 内；绝对 `..` 穿越、相对
+  `../` 逃逸、`/etc/passwd` 与指向目录外的 symlink（绝对或相对）都被前缀
+  守卫拒绝，并保留 inode/dev TOCTOU 复核。配置注释与 example 建议使用绝对
+  `flows_dir`。
+- **安全测试覆盖**：`crates/sentinel/tests/security.rs` 覆盖安全头与 CSP 指令
+  （API 成功/401/403/404/405/503、静态文件与 `200.html` fallback）、
+  认证/RBAC/CSRF 边界、PCAP 路由与参数遍历拒绝、settings/secret/export/audit
+  不泄漏明文、pending/active secret 目录与文件权限（0700/0600）、弱口令策略与
+  空/空白口令 CLI 拒绝、`user reset` 临时口令策略/撤销 session+token/审计不含
+  明文；成功下载的 200 响应头未在无 ClickHouse 的 security 测试里构造，由全局
+  `map_response` 安全头层统一覆盖（live ClickHouse/下载测试覆盖该路径）。
+  路径 canonical 前缀守卫的纯函数与绝对 traversal/symlink 单测在
+  `api::pcap::tests`；相对 `flows_dir` 绝对化单测在 `pcap::extract`/`retention`；
+  PCAP 目录/文件权限非 ignored 单测在 `pcap::extract`；HTTP 遍历集成测试只
+  覆盖路由/参数阶段，不冒充存储路径守卫。
+- **补审建议（Saturn）**：retention 删除文件时同时按绝对路径、相对 `flows_dir`
+  路径以及历史相对 `pcap.flows_dir` 拼出的路径调用 `PcapIndex::delete_path`，
+  避免历史相对 `pcap.path` 行成为孤立行；`relative_capture_path` 对历史相对
+  stored 按 CWD 归一后与绝对化 `flows_dir` 同口径展示（不会再带出相对
+  `flows_dir` 前缀），`resolve_capture_path` 拒绝空 stored、目录 stored 且补充
+  了相对 `flows_dir` 分支与目录/空路径单测。
+- **遗留项**：CSP 的 `'unsafe-inline'` 可在后续改为 hash/nonce 收紧；
+  `SENTINEL_SECRET_DIR`/`CREDENTIALS_DIRECTORY` 若在测试宿主环境中被设置，
+  会改变进程内 `SettingsRuntime` 的 secret 路径；CLI 子进程测试已显式
+  `env_remove` 这两个变量，进程内测试在 Rust 2024 下不并行 `remove_var`（避免
+  unsafe/并行竞态），依赖测试环境保持未设置。
+
+## P4 S2 可观测性与故障行为加固（已完成切片）
+
+- **CLI `sensor status` 使用 effective applied config + secrets**：
+  `sentinel sensor status [--json]` 先只读打开已有 SQLite，通过
+  `settings::applied_config_read_only` 读取最近 `applied` 版本快照并套用
+  `SecretStore` 的 active secrets（ClickHouse 密码、规则源 `auth_key`，
+  `include_pending=false`），与 `serve` 启动时 `initialize_for_serve` 同口径；
+  无 applied 记录、快照解析/校验失败或快照为空/纯空白/仅注释/仅空表头时回退
+  文件配置（`sanitize_snapshot_toml` 先把无有效键的 raw TOML 折叠为空串，
+  `applied_config_read_only` 与 `initialize_for_serve` 均把空快照视为未初始化
+  并回退文件配置；不会因 `Config` 的 `#[serde(default)]` 变成内置默认配置）；
+  pending secret 不生效（测试覆盖 pending 不覆盖 active、损坏快照回退、空/
+  纯空白/仅注释快照回退、以及 collect/CLI 不改写 SQLite/secrets、不在输出或
+  错误中打印密码）。
+- **只读 SQLite 边界**：`open_existing_sqlite_read_only` 严格不创建/迁移文件：
+  数据库不存在返回 `None`；无 sidecar（已 checkpoint）时用
+  `SqliteConnectOptions::read_only(true).immutable(true)` 读取主文件，不创建
+  `-wal`/`-shm`，即使 data 目录是 `0500` 也能读 applied 配置与 GeoIP，且目录
+  文件清单不变（该 0500 断言在远端非 root 用户 uid 1000 下有效；root 会绕过
+  目录权限，immutable 仍保证不创建 sidecar）。存在 `-wal` 时 SQLite 必须使用
+  已有的 `-shm`：`-shm` 缺失直接返回错误并降级回退文件配置（GeoIP
+  unavailable）；只有 `-shm` 没有 `-wal` 时视为活跃/残留 writer sidecar，同样
+  降级而不是用 immutable 跳过锁；目录只读或打不开时同样降级，不创建任何
+  sidecar；`-wal` 与 `-shm` 都在时以 `read_only(true)` 读取已提交 WAL 数据，
+  不创建新文件、不改主 DB 与 `-wal`，但 SQLite 读 WAL 会更新现有 `-shm` 的
+  锁/read-mark 字节（这是 SQLite WAL 读取的固有行为，已用测试固定“主 DB/-wal
+  不变且文件清单不变”）。数据库缺少 `geoip_files` 表时 GeoIP 输出
+  `available=false`/error。
+- **ClickHouse 可用性口径**：CLI 与 `/api/v1/sensor` 一致：bootstrap `ping` 后
+  检查 6 张既有必需表（与 `/health` 相同契约：alerts/flows/dns/tls/http/pcap）
+  加 `sensor_stats`；schema 未就绪时两者都把 storage 指标标为 `not_collected`
+  且不查询 `system.parts`/`system.disks`；`sensor_stats` 或 last-event 关键
+  查询失败时 CLI 将 `available` 置 false 并产生 `clickhouse_unavailable` 告警。
+  CLI 错误详情区分 authentication/connection/schema/timeout/query，并替换掉
+  配置中的 ClickHouse 密码与规则源 auth_key，包含 `system.parts`/`system.disks`
+  失败或无权限时的 `not_collected`/`partial` 详情。`/api/v1/sensor` 不返回原始
+  ClickHouse 错误文本：`clickhouse_storage.error` 与告警详情只返回分类摘要
+  （authentication/connection/schema/timeout/query/unavailable；schema 摘要
+  带固定必需表名），原始详情只保留在 CLI；API 只输出摘要也避免了启动配置与
+  applied 配置密码不同时的脱敏遗漏。CLI 查询最近 `sensor_stats` 的
+  `eve_events`/`insert_queue_depth`/`clickhouse_parts`（均为如实读取的列，
+  其中 `clickhouse_parts` 当前管线恒写 0），pps 为最近两条 stats 的
+  `delta kernel_packets / delta ts` 窗口平均（字段名与 `capture_pps_basis`
+  注明，非瞬时）。
+- **`/api/v1/sensor` 的 applied 视图与延迟**：handler 读取
+  `state.settings.applied_config()`（ArcSwap 无锁，不引入锁竞争）。热键如
+  `pcap.disk_high_watermark` 立即影响告警阈值；非热键（`sensor.id`、
+  `capture.interface`、`pcap.flows_dir` 等）在这里只是 applied 视图/重启后
+  生效，运行中的 consumer、提取器和 retention 仍使用启动值（`pcap_flows_dir()`
+  在 PCAP runtime 挂载时保持启动 flows_dir 直到重启）。响应新增 `disks`、
+  `memcap`、`clickhouse_storage`，以及
+  `capture.eve_events`/`insert_queue_depth`/`clickhouse_parts` 字段。`/sensor`
+  与 `/health` 的 ClickHouse ping + 必需表检查共享同一个 2s 总预算（`/health`
+  仍检查 6 表，`/sensor` 加 `sensor_stats`）；host/rules/GeoIP 读取与探测并发。
+  `clickhouse_storage` 仅在 ping 成功且 schema 就绪时才查询，使用同一 2s 预算
+  的剩余额度；parts/disks 两个查询并发受该剩余额度约束，失败或 schema 未就绪
+  时直接 `not_collected`，不再无条件发查询后丢弃。applied 回退目前没有单独字段
+  标明配置来源（file vs applied snapshot），属于已知可观测性小缺口。
+- **磁盘告警目标**：同时采样 `paths.data_dir` 与 `pcap.flows_dir`，`df -Pk --`
+  结果按 filesystem 去重并在 `paths` 中保留两个路径；任一目标使用率
+  `>= pcap.disk_high_watermark`（默认 0.80）触发一个 `disk_high` 告警。
+  PCAP retention 仍沿用原有的“投影用量 > 水位”删除逻辑（`>`），与告警的
+  `>=` 边界差异保留并记录；CLI 保留旧 `disk`（data_dir）并新增 `disks`，
+  API 保留 `disk` 并新增 `disks`。
+- **告警口径**：`kernel_drops` 取最近 stats 的 `capture_kernel_drops > 0`；
+  `interface_down`：接口缺失/`IFF_UP=0` 判 down，sysfs 存在但 flags 不可读时
+  记为 `up=null` + error，不触发告警；`no_events`：在该 sensor 的事件表
+  （alerts/flows/dns/tls/http/sensor_stats，均按 `sensor_id` 过滤）取 `max(ts)`，
+  距最近事件 `>=600s` 触发，未来时间戳钳制为 age 0；CLI 在 ClickHouse 可用且
+  查询成功但从未有事件时也触发，ClickHouse 不可用时不判定；API 无历史事件时
+  以进程启动时间为参照（启动后满 10 分钟才告警）；`clickhouse_unavailable` 见
+  上；`rule_reload_failed` 对应 `last_update.status` 为 `failed`/`error`
+  （自动更新/自动 reload 失败即记录为 failed/error；手工 rollback 成功写入
+  `rolled-back`，不告警，并在 `RulesSummary.last_update_was_manual_rollback`
+  区分；手工 rollback 失败记录 error 会告警）；`geoip_expired` 需
+  `geoip.enabled` 且 city/asn 过期。
+- **未采集字段**：`bandwidth_bps`（Suricata decoder bytes 未映射到
+  `sensor_stats`/telemetry）与 flow/stream memcap（`sensor_stats` 无对应列）
+  明确标注 `not_collected`/`null`，不编造；`sensor_stats.clickhouse_parts` 是
+  如实读取的已有列（当前管线恒写 0，不是 `not_collected`）。ClickHouse
+  `system.parts`/`system.disks` 查询失败时 `clickhouse_storage` 为
+  `not_collected`/`partial`。
+- **测试与遗留**：`observe` 单测覆盖告警边界（磁盘恰好 80%、10 分钟、未来
+  时间、多目标、手动回滚）、表和 `auth_key`/密码脱敏、API 错误摘要丢弃原文、
+  `rules_summary` 在 current 链接失败时保留 `last_update`、同 fs 去重；
+  `tests/sensor_status.rs` 覆盖不可达端口降级、DB 缺失不落盘、applied 配置+
+  secret 只读加载（pending secret 不生效、损坏/空/纯空白/仅注释 applied 快照
+  回退）、clean DB 在只读目录下 immutable 读取无 sidecar、活跃 WAL writer 下
+  读取已提交配置且不改主 DB/-wal/文件清单、`-wal` 缺 `-shm` 以及只有 `-shm`
+  缺 `-wal` 且只读目录下降级不创建文件、API 不泄漏密码/错误原文、API 热更新
+  阈值与 schema 未就绪 not_collected，以及 ignored 的真实 ClickHouse 查询/
+  缺库/缺单表 schema 降级；`consumer_enrich` 重连测试断言 stats 的
+  `eve_lag_ms` 进入 telemetry。`/sensor` 的 host/rules spawn_blocking 读取和
+  rules 状态读取有 2s 超时，但 `spawn_blocking` 任务超时后不会被取消（可能
+  在后台完成 `df`/文件读取）；GeoIP SQLite 查询 2s 超时；ClickHouse `-wal`
+  读取依赖现有 `-shm`，目录只读且无 `-shm` 或只有 `-shm` 时选择降级回退
+  文件配置；ClickHouse 探测/存储查询共用 2s 预算但未做真实慢服务耗时基准
+  测试（仅代码与集成行为验证）。该后台残留、WAL+只读目录限制、applied 回退
+  来源标记缺失与 WebUI 未消费新字段留作后续优化项。
+
+
+## P4 S3 备份与恢复（已完成切片）
+
+- **CLI 与脚本**：新增 `sentinel backup create --out <dir> [--config <path>]`
+  （`--include-pcap`、`--skip-clickhouse`、`--allow-concurrent-writes`、
+  `--clickhouse-server-dir`、`--clickhouse-local-dir`）、`sentinel backup verify <bundle>`、
+  `sentinel backup restore <bundle> --config <target-config> [--force]
+  [--target-clickhouse-database NAME] [--clickhouse-server-dir PATH]
+  [--clickhouse-local-dir PATH]`，以及 `sentinel config export
+  [--format json|toml] [--output PATH]`（默认 JSON，字段与 HTTP
+  `/api/v1/settings/export` 一致；secret 显示 `***`，`secrets_configured`
+  只有键名）。包装脚本 `scripts/backup.sh`（create 后自动 verify）与
+  `scripts/restore.sh`（verify 后 restore），演练脚本
+  `scripts/backup-drill.sh`。退出码：参数错误/显式 `--config` 不存在 2，
+  运行失败或校验/比对不一致 1，成功 0；输出与错误不打印 secret/密码。
+  `backup verify` 不加载配置文件，因此在没有配置文件的运维机上也能直接校验。
+- **一致性契约（严格默认 / 显式在线备份）**：默认 `consistency=strict`。
+  采集前后分别校验：源 SQLite 主库与 `-wal` 文件哈希及 applied/export 配置
+  版本与内容哈希、配置文件哈希（CLI 提供 `--config` 路径时）、active
+  secrets 文件哈希集合、PCAP 文件集/大小/mtime 集合、以及 ClickHouse
+  表元数据（含 pcap distinct path 摘要）pre/post 一致。任何组件检测到并发
+  变化会清除本次输出并最多重试 3 次，仍变化则退出 1 并提示在低写入窗口/停写
+  后重试，或显式使用 `--allow-concurrent-writes`。严格模式不会产出
+  “verify 通过但 restore 必失败”的包。显式 `--allow-concurrent-writes`
+  会写 `consistency=concurrent` 与说明；SQLite 快照仍由 `VACUUM INTO`
+  独立一致、配置导出直接从该快照生成、secrets/PCAP 文件逐一记录哈希，
+  但 ClickHouse 行数/校验和仅作参考，restore 只校验归档完整性、schema
+  版本与表结构，逐表行数/校验和与 pcap 行/文件对应在报告中标为
+  `[N/A ]`。建议默认严格模式在低写入窗口或停写 `serve`/写入端时运行；
+  需要不停写在线备份时用并发模式并接受 ClickHouse 精确校验降级。
+- **备份包布局与权限**：`--out` 是全新或空目录，整体 0700、目录 0700、
+  文件 0600；已有非空输出目录拒绝。布局：
+  - `manifest.json`：`format=sentinel-backup/v1`、`sentinel_version`、
+    `created_at`、`consistency`（`strict`/`concurrent`）及说明、组件摘要、
+    所有非 manifest 文件的 `path/size/sha256`、SQLite `_sqlx_migrations`
+    列表与全表行数、ClickHouse `schema_migrations` 版本/每表行数/校验和
+    （`toString(groupBitXor(cityHash64(*)))`）、PCAP 文件列表、源
+    `pcap.flows_dir`（配置原始形式 + 解析后绝对形式）、`pcap` 表行数/
+    distinct path/校验和，以及按流式 distinct path 计算的源孤儿行计数与
+    XOR 摘要。manifest 只记录哈希与键名，不含 secret 值明文；verify 拒绝
+    缺失/额外文件、路径穿越（含空分量/`..`/NUL/反斜杠）、重复项、symlink、
+    哈希或清单摘要不一致；PCAP 相对路径在收集与复制阶段都做分量校验，
+    不使用分隔符替换，复制目标经 bundle 根前缀与 symlink 组件检查，防止
+    Linux 文件名中的 `\`/`..` 逃逸。
+  - `config/settings-export.json`：在 SQLite 快照上执行
+    `settings::export_current`（applied 版本优先，无 applied 时回退
+    desired/file config），保证配置与快照同一时点；`config/sentinel.toml`：
+    源配置文件经 `settings::sanitized_toml` 脱敏后的副本（清除 ClickHouse
+    密码、规则源 `auth_key`、URL 凭据）。verify 对两份配置都执行
+    `Config::validate()`，拒绝未掩码/明文密码、规则源 `auth_key`、含
+    userinfo/敏感 query 的规则 URL 与 ClickHouse URL userinfo。
+  - `secrets/active/<key>`：只备份 active 文件（0600/0700），复制字节并记录
+    哈希。**明文敏感，备份介质需访问控制**。pending 草稿不备份（manifest 记
+    `pending_present`/`pending_excluded=true`）；`$CREDENTIALS_DIRECTORY`
+    只读回退目录不读取内容，仅记 `credentials_dir_present`。无 secret 时保留
+    空 `secrets/active` 目录并在 manifest 记空列表。
+  - `sqlite/sentinel.db`：从源库只读连接执行 `VACUUM INTO` 的在线一致性
+    快照，可在 `serve` 写 WAL 时备份；记录 `PRAGMA integrity_check=ok`、迁移
+    版本与 15 张表（14 张业务表 + `_sqlx_migrations`）行数。源 SQLite 以
+    文件配置的 `storage.sqlite.path` 为准，其余有效配置（applied 快照 +
+    active secret）与 `serve` 启动口径一致。
+  - `clickhouse/backup.zip`：原生 `BACKUP DATABASE <db> TO
+    File('<staging>/sentinel-backup-<uuid>.zip') SETTINGS async = 0` 生成的
+    单文件 zip 归档（含全部表）。备份前要求目标库已迁移（非空表与
+    `schema_migrations` 记录），不自动迁移、不改源库；严格模式下在
+    `BACKUP` 前后各读一次完整表元数据（含 pcap path 摘要）并比较，相同才
+    认可该归档与 manifest 同一状态。暂存文件在复制入包后立即删除（失败路径
+    由 guard 清理）。
+  - `pcap/flows/...`：仅 `--include-pcap` 时递归复制 `pcap.flows_dir` 下
+    `*.pcap.zst` 保留 `YYYY/MM/DD/<flow_id>.pcap.zst` 结构，逐文件 sha256 与
+    总字节计入 manifest；同时记录 `pcap` 表行数、distinct path、校验和以及
+    无法映射到 bundle 文件的源孤儿行计数/digest（ClickHouse 侧流式读取
+    distinct path，不把大表装入内存）。ring（`capture.ring_dir`/
+    `pcap.ring_dir`）不备份，manifest 记 `ring_backed_up=false`；未指定
+    `--include-pcap` 时 `pcap.skipped=true` 并记录原因。`pcap.flows_dir`
+    建议配置绝对路径；相对配置会被记录原始形式与解析后的绝对形式，供历史
+    相对 `pcap.path` 重定基。
+- **ClickHouse 运维前提/限制**：ClickHouse 26.8 要求暂存目录位于服务端配置
+  `config.d` 的 `<backups><allowed_path>...</allowed_path></backups>` 内；CLI
+  默认服务端/本地暂存目录均为 `<paths.data_dir>/backups/clickhouse`（可分别用
+  `--clickhouse-server-dir`/`--clickhouse-local-dir` 覆盖；容器部署时分别传
+  容器内路径与宿主机映射路径）。该目录必须预先存在且对 ClickHouse 服务可
+  写、对 Sentinel 运行用户可读（备份归档）并可删除/写入（恢复暂存）。备份
+  归档由 ClickHouse 以 0640 服务用户属主创建；建议共享组或 POSIX ACL，
+  或让备份脚本以可访问两边的用户运行。恢复暂存的临时 zip 由 CLI 以 0644
+  写入同一目录并在 `RESTORE` 后立即删除（仅暂存期间暴露，bundle 内仍为
+  0600）。源库/目标库名与表名限制为 `[A-Za-z0-9_]`，拒绝 `system`/`default`/
+  `INFORMATION_SCHEMA` 作为恢复目标。`BACKUP`/`RESTORE` 自带 600s 超时。
+- **恢复语义**：
+  - 先完整 `verify` bundle；任何 hash/清单/SQLite 检查失败直接拒绝，目标不做
+    任何修改。随后预检目标环境：SQLite 文件及 `-wal`/`-shm`、active/pending
+    secrets 目录、待恢复的 PCAP flows 目录（若包内含 PCAP）以及目标
+    ClickHouse 库中存在表均视为非空，非空时拒绝（列明具体目标），除非显式
+    `--force`。`--force` 会删除目标 SQLite 及 sidecar、清空 active/pending
+    secrets 目录中的扁平文件、仅清理 PCAP flows 目录中受管的 `*.pcap.zst`
+    与顶层 `tmp`、并在目标 ClickHouse 库存在表时 `DROP DATABASE` 后重建。
+    清理前有危险路径护栏：拒绝 `/`、空路径、含 `..`、目标或祖先路径上的
+    symlink/非目录、`/tmp` 等共享系统/临时根目录，以及按 canonical/逐分量解析
+    后等于或包含受保护配置根（`paths.data_dir`/`log_dir`/`run_dir`/`pcap_dir`、
+    SQLite 父目录、rules/geoip/ring 等）的 `--force` 目标；自定义
+    `$SENTINEL_SECRET_DIR` 同样受此约束且只清空一层普通文件，不递归删除。
+    flows 目录清理对树内所有 symlink（不止 `.pcap.zst`）一律 unlink 不跟随，
+    并把保留的真实日期目录收紧为 0700。
+  - SQLite：先复制快照到同目录随机临时文件（0600），**在临时文件上**完成
+    完整性、迁移版本与全表行数对 manifest 的校验；任何失败删除临时文件并
+    返回 `[FAIL]`，目标原文件不被替换。全部通过后才移除旧目标/sidecar 并
+    rename 落位；落位前后续操作由临时文件 guard 兜底清理，并在删除旧目标前
+    预检 SQLite 与 `-wal`/`-shm` 现有路径必须是普通文件（目录/symlink 拒绝，
+    避免删一半失败）。随后按目标
+    config 覆盖 applied（及 `settings_desired`）中的**环境字段**：`paths.*`、
+    `storage.sqlite.path`、`storage.clickhouse.{url,database,user,spool_dir}`、
+    `pcap.flows_dir`/`ring_dir`、`capture.ring_dir`、`rules.{sources_dir,rules_dir,
+    staging_dir,overrides_dir}`、`geoip.dir`、`server.{bind,web_root}`、
+    `suricata.{binary,eve_socket,command_socket,config_path}`。行为配置（sensor
+    id、syslog、检测/提取阈值、规则源等）保留备份值；secret 值永不写入
+    SQLite。这样 `serve` 的 `initialize_for_serve` 优先加载恢复后的 applied
+    快照时使用目标主机路径与目标 ClickHouse 库；已有测试断言该行为。空/
+    纯空白 `config_toml` 快照直接跳过重定基，不会解析成默认配置写回；
+    `settings::parse_stored_config` 同样把空快照视为无效（`export_current`
+    回退 desired/file config、`initialize_for_serve` 回退文件配置）。源备份
+    无 applied 版本时 `serve` 仍按原语义回退目标 `--config` 文件（bundle 保留
+    `config/sentinel.toml` 参考）。生成文件（`run_dir/suricata.yaml`、
+    `data_dir/generated/*`）不随包恢复，属于派生文件，下次 settings apply
+    重新生成；`config_versions.files` 元数据原样保留。
+  - secrets：把 active 文件恢复到目标
+    `$SENTINEL_SECRET_DIR` 或 `<data_dir>/secrets/active`（0700 目录/0600 文件），
+    比对文件集合与哈希；复制哈希/大小不一致时不再打印 “hashes match”，而是
+    在 `[FAIL] secrets` 中列出问题并使退出码为 1；pending 不恢复（`--force`
+    时只清理旧 pending 普通文件）；目标 `--config` 的 ClickHouse 密码只用于
+    CLI 连接，若为空/`***` 会用包内 active secret 作为 ClickHouse 客户端
+    密码；若目标 config 密码与恢复的 secret 不同会输出不泄密的提示
+    （`serve` 仍使用恢复的 secret）。恢复后若目标 ClickHouse 实际密码不同，
+    运维需通过 settings 导入/API 更新 secret 后再启动 `serve`。
+  - PCAP：按相对路径恢复 `*.pcap.zst`。恢复前从 `target_flows_dir` 向下
+    逐分量用 `symlink_metadata` 检查：拒绝任何 symlink/非目录分量；每个
+    `flows_dir`、`YYYY`、`MM`、`DD`、`tmp` 目录都以 `DirBuilderExt` 0700
+    创建或收紧已有 0755 目录，文件 0600，绝不跟随 symlink（`--force` 清理
+    阶段已把树内 symlink 删除）。逐文件比对 sha256/数量。恢复 ClickHouse
+    后对目标库 `pcap` 表分三步重定基：1) 源绝对 `flows_dir` 前缀 -> 目标
+    绝对前缀，使用 `startsWith(path, 源) AND NOT startsWith(path, 目标)` 条件
+    （目标在源子目录时避免重复加前缀/误判旧前缀残留；其余情况按源前缀匹配）
+    并执行 `ALTER TABLE ... UPDATE path = replaceOne(...) SETTINGS
+    mutations_sync=1`；2) 源配置为相对 `flows_dir` 时，将历史相对行按配置
+    前缀以及 `./<配置前缀>` 两种历史形式映射为目标绝对路径（前导 `./`
+    统一归一）；3) 仍为裸相对（含 `./` 前缀）且归一后能匹配 manifest 文件
+    的相对行，通过 `transform` 批量把 path 改写为目标绝对前缀。随后核对
+    行数不变、旧谓词 0 行。严格模式以恢复后的 `pcap` 表与 manifest
+    ClickHouse 元数据一致为主：能归属到 bundle 文件的行必须对应已恢复文件
+    （缺失则失败）；不在 bundle 文件集合中的路径按源备份记录的孤儿计数/
+    XOR digest 比对，匹配则作为 NOTE 保留孤儿行，不匹配（例如指向目标
+    flows_dir 但文件不存在且非源孤儿）则 `[FAIL]`。重定基会改变 `pcap` 表
+    校验和，报告先验证恢复后原始表校验和再报告重定基条数并带 NOTE；并发
+    模式下跳过 pcap 行/文件对应检查并标 `[N/A ]`。
+  - ClickHouse：把 `clickhouse/backup.zip` 复制到暂存目录后执行
+    `RESTORE DATABASE <源库> [AS <目标库>] FROM File('<staging>/...zip') SETTINGS
+    async = 0`；目标库可为不存在的干净库、空库或 `--force` 先 drop 重建；
+    同名目标使用无 `AS` 形式。恢复后严格模式核对 schema 版本、表集合、每表
+    行数与校验和全部等于 manifest；并发模式只校验 schema/表结构/必需表存在
+    与归档哈希，逐表行数/校验和及 pcap 行对应在报告中标 `[N/A ]`。
+  - 恢复报告逐项打印 `[ OK ]`/`[FAIL]`/`[N/A ]` 与 `[NOTE]`，包含 SQLite
+    行数、配置版本/导出内容（重定基后与 manifest 预期完全一致）、secrets
+    文件哈希、PCAP 文件数/哈希、ClickHouse 每表行数/校验和（并发模式标
+    N/A）；任何失败项使 `report.ok=false`、CLI 退出 1。通过显式
+    `report.check` 记录的预检/暂存校验失败（含 SQLite 临时快照校验失败、
+    secrets 哈希不匹配等）会渲染已收集的检查项和 `[FAIL]` 行后退出；组件
+    I/O 或 ClickHouse 操作经 `?` 提前返回的错误由 CLI 以错误日志退出，不会
+    渲染已部分收集的 report（不要理解为所有组件错误都会打印完整报告）。
+  - 恢复不是跨组件事务：预检失败不落盘；若中途组件失败可能留下部分已恢复
+    的本地数据，需清理/`--force` 后重跑（报告会指出失败项）。进程被 SIGKILL
+    等中断时，bundle 输出、暂存目录中的临时 zip 或目标旁 `.restore-*` 临时
+    文件可能残留，需要运维按命名清理；正常错误路径有 guard/清理逻辑。
+- **配置导出输出文件安全**：`sentinel config export --output` 使用
+  `write_private_output_file`：随机 UUID 临时名 + `create_new`（`O_EXCL`，
+  不跟随/覆盖已有 symlink）创建 0600 文件；对已打开 File 做 `fchmod`，用
+  `hard_link` 原子落位（目标已存在则失败，不覆盖 symlink 或普通文件），失败
+  路径由 guard 删除临时文件；拒绝输出父目录链上的 symlink 组件与 `..`。
+  该策略是“不覆盖已有输出路径”，需要覆盖时先由运维删除旧文件。
+- **未覆盖/限制**：备份包不签名、不加密/压缩（依赖 0700/0600 目录权限与外部
+  存储介质保护）；SQLite 源存在 `-wal` 但缺 `-shm` 时只读快照助手拒绝创建
+  sidecar（与 S2 只读边界一致）；`pcap.ring`、pending secret、
+  `$CREDENTIALS_DIRECTORY` 明文值不备份；ClickHouse 原生备份恢复保留原
+  table UUID/schema 定义，不支持跨 ClickHouse 版本的向后降级；`RESTORE`
+  期间目标库表均被替换（`--force` 会先 drop 目标库）；`config_versions`
+  历史版本快照里的旧路径不重写（仅生效的 applied 与 `settings_desired` 重定基）；
+  进程异常中断可能残留暂存/临时文件（见上）；`pcap.flows_dir` 建议绝对路径，
+  相对路径历史行通过配置前缀映射处理但依赖恢复主机上的目录归一语义；
+  ClickHouse 严格模式要求采集窗口内写入静止，在线写入必须显式
+  `--allow-concurrent-writes` 并接受精确表校验降级；恢复后目标 ClickHouse
+  凭据以目标配置 + 恢复的 active secret 为准，若目标服务密码不同需恢复后
+  更新 secret 再启动 `serve`。
+- **测试与演练**：`crates/sentinel/src/backup.rs` 单测覆盖路径/标识符校验、
+  report/N/A、配置重定基与空快照跳过、PCAP 身份/嵌套前缀/孤儿与缺文件
+  分类、`--force` 危险目录护栏、脱敏配置校验、SQLite 临时文件校验失败保留
+  目标与清理、无 SQLite 的 CLI export 回退；`crates/sentinel/tests/backup.rs`
+  覆盖 manifest/哈希/篡改（改文件、删文件、多文件、改 manifest 行数）、
+  manifest 路径穿越/重复/symlink 拒绝、SQLite WAL 活跃时在线快照、SQLite
+  持续写入下严格模式 3 次重试失败与并发模式标记/恢复 N/A、PCAP 反斜杠
+  `..` 文件名逃逸拒绝、secrets 权限/pending 排除/`$SENTINEL_SECRET_DIR` 与
+  `CREDENTIALS_DIRECTORY` 语义、干净目标恢复（含
+  `settings::initialize_for_serve`）、非空目标拒绝/`--force`、危险 flows_dir
+  护栏、flows 预置 symlink 目录/0755 日期目录收紧与外部目录无写入、自定义
+  secret 目录 symlink/危险路径拒绝、SQLite 目标目录或 sidecar 非普通文件
+  预检、空 applied 快照回退文件配置、`config export` 输出 symlink/已存在
+  文件/只读父目录安全（root 下跳只读子用例）与 JSON/TOML/无 SQLite 回退及
+  CLI 退出码 0/1/2；ignored 真实 ClickHouse 测试
+  `clickhouse_backup_restores_into_new_database` 覆盖空目标库恢复、严格
+  行数/校验和、历史相对 pcap 行 + 孤儿行恢复成功、孤儿元数据不匹配失败、
+  `--force` 清理多余表、并发模式标记与恢复 `[N/A ]`，用独立临时库名 +
+  `TestDatabaseGuard` 清理，需 `SENTINEL_TEST_CLICKHOUSE=1`、服务端
+  `backups.allowed_path` 与 `SENTINEL_TEST_CLICKHOUSE_BACKUP_SERVER_DIR`/
+  `_LOCAL_DIR`（未设置 gating 时打印 skip 返回）；结束断言暂存目录无
+  `sentinel-backup-*`/`sentinel-restore-*` 残留；另含相对 `flows_dir`
+  （`./` 前缀配置 + 裸相对文件行）重定基用例。`scripts/backup-drill.sh`
+  使用随机容器名与随机密码、记录自己的容器 ID 并在 trap 中清理；演练写入
+  用户/config_versions/资产/audit/SQLite 多表与 PCAP、回放 fixtures 并补齐
+  clickhouse 10 张业务表（含 pcap/sensor_stats/rule_sources/rule_updates/
+  flows_1m）→ `backup create` + `verify` → 恢复到全新目录/新库 → 比对
+  SQLite 全表行数、ClickHouse 10 表行数、恢复报告校验和、配置导出、secret
+  哈希/权限、PCAP 哈希/权限与 pcap path 重定基；结束时删除容器与临时目录。
+  包装脚本 usage 不再打印 `set -euo pipefail`，`scripts/backup.sh` 支持转发
+  `--allow-concurrent-writes`。
+
+## P4 S4 升级与回滚（已完成切片）
+
+- **新增 CLI**：`sentinel migrate [--config PATH] [--sqlite-only | --clickhouse-only] [--json]`
+  显式执行 SQLite（复用 `SqliteStore::connect/migrate`）与 ClickHouse（复用
+  `ClickHouseStore::connect/migrate`）迁移并输出已应用/新应用版本；不启动
+  `serve`。默认两者都做，ClickHouse 不可用/失败时退出 1（SQLite 可能已迁移，
+  故迁移必须幂等且向前兼容）；`--sqlite-only` 不联系 ClickHouse 且总会成功，
+  `--clickhouse-only` 不应用 SQLite 迁移。ClickHouse 连接沿用 `serve` 口径：
+  从已迁移 SQLite 只读解析 applied 配置快照并应用 active secret，无 applied
+  时回退文件配置；错误信息脱敏 ClickHouse 密码、规则源 `auth_key` 与 URL
+  userinfo。退出码 0 成功 / 1 迁移或连接失败 / 2 参数或显式 `--config` 缺失。
+  `sentinel schema status [--json]` 只读输出 SQLite `_sqlx_migrations`、
+  `config_versions` 最新 applied 版本和所有表行数，以及 ClickHouse 可达性、
+  `schema_migrations` 与所有表行数（不迁移、不创建 SQLite 文件；ClickHouse
+  不可达时带脱敏 `error` 并退出 1）。
+- **`scripts/upgrade.sh`（生产与 P5 复用）**：支持 `--service-mode systemd`
+  （默认；`--unit` 默认 `sentinel`，从 `ExecStart` 解析旧二进制，回退
+  `/usr/bin/sentinel`）与 `--service-mode pidfile`（`--pid-file`，可选
+  `--start-command` 以前台 `exec` 约定后台启动，或脚本自启
+  `$BINARY serve --config`，日志写 `--log-file`/`<pidfile>.log`）；
+  `--new-binary`、`--current-binary`、`--binary-target`、`--config`、
+  `--state-dir`、`--backup-dir`、`--health-url`（默认由 `[server].bind`
+  推导）、`--health-timeout`、`--stop-timeout`、`--include-pcap`、
+  `--clickhouse-server-dir`/`--clickhouse-local-dir`、`--allow-doctor-fail`、
+  `--skip-doctor`、`--no-auto-rollback`、`--skip-pre-health`。流程：预检
+  （新旧 sha256 不同、`--version`、`config check`、旧健康、新二进制记录
+  `schema status`/`config export`/`rules status`）→ 只停 Sentinel（不停
+  Suricata/ClickHouse）→ 严格备份 `backup create`（含 `backup verify`，
+  失败重启旧服务并中止）→ 旧二进制复制到 `<state-dir>/previous/<ts>/sentinel`
+  并写 `metadata.json`/`latest.json`（0600）→ 同目录临时文件+保留属主权限+
+  `fsync`+`rename` 原子替换 → `migrate`（SQLite+CH）→ 启动并轮询健康 →
+  验证（已安装 sha256/版本、进程、`config export` 内容/版本、SQLite/CH
+  schema 与表行数对比备份 manifest、规则 `current`、PCAP 文件哈希、
+  `doctor`）。迁移/启动/健康/验证（含 doctor，除非 `--allow-doctor-fail`/
+  `--skip-doctor`）失败默认自动恢复旧二进制并重启旧服务；`--no-auto-rollback`
+  保留现场并打印可执行 `scripts/rollback.sh` 命令。成功/失败写
+  `<state-dir>/upgrade-<ts>.json`（0600），含 checks、旧/新 sha256、备份
+  manifest 摘要、previous 信息与 rollback 结果/命令；失败非零退出。
+- **`scripts/rollback.sh`**：读取 `--metadata`（默认
+  `<state-dir>/previous/latest.json`，也可 `--state-dir`），校验旧二进制存在
+  且 sha256 匹配元数据；服务参数未给时取元数据（可覆盖）。默认只停服务、
+  原子换回旧二进制、启动并等待健康，**不回滚数据**（配置 applied/规则/
+  SQLite/CH/PCAP 保留，依赖迁移向前兼容）；`--restore-backup BUNDLE --force`
+  在换二进制前用支持 `backup restore` 的二进制（默认当前目标二进制，可用
+  `--restore-binary` 覆盖）执行 `backup restore --force`，恢复失败不换二进制
+  并保留现场。回滚后验证旧 sha256/版本、服务与健康、配置 applied 导出内容
+  一致（恢复模式则等于 manifest `applied_version`）、SQLite/CH schema 与行数
+  不丢（恢复模式等于 manifest 行数）、规则 `current`、PCAP 文件哈希。旧
+  二进制不支持 `schema status`/`config export` 时默认把当前新版二进制临时
+  复制到 run 目录作检查工具（退出清理），也可 `--inspect-binary`；都不可用
+  时降级为直接读 SQLite 并跳过 CH 行数检查。写
+  `<state-dir>/rollback-<ts>.json`（0600）；失败保留现场并退出 1。
+- **配置/规则回滚**：升级/回滚二进制不改 `config_versions` 与规则目录；配置
+  回滚走 WebUI/`POST /api/v1/settings/rollback`（恢复旧快照并生成新版本，
+  响应 `source_version`），规则回滚走 `sentinel rules rollback`（切到上一
+  accepted 版本、更新 `rule_sids`/`status.json`，Suricata 命令 socket 缺失时
+  警告并在下次启动生效）。当前 P4 未新增迁移（SQLite 0001-0004、CH
+  0001-0003），迁移只做向前兼容；未来破坏性变更必须带降级脚本或使用
+  `rollback.sh --restore-backup ... --force`（已在文档写明）。
+- **演练**：`scripts/upgrade-drill.sh` 使用随机临时目录/端口/临时 ClickHouse
+  容器与独立测试库（随机密码），构建自 `main 04f9f9f` 的旧二进制与当前新版
+  演练：旧实例数据/配置/规则/PCAP/告警 → `upgrade.sh` 升级并验证报告与备份
+  `backup verify` → HTTP API 配置 v1→v2→rollback v3、`rules rollback` 两版切换
+  → `rollback.sh` 默认回滚验证数据/配置/规则/PCAP 保留 → 再次升级并
+  `rollback.sh --restore-backup --force` 验证备份恢复分支 → 迁移失败包装脚本
+  验证 `upgrade.sh` 自动回滚（报告 `ok=false`、`rollback.performed/ok=true`、
+  旧二进制与健康恢复）；退出 trap 清理进程/容器/目录/临时库。演练命令与真实
+  摘要见 `docs/UPGRADE.md` §8。
+- **测试与限制**：`cli.rs` 单测覆盖 `migrate`/`schema status` 解析、冲突参数
+  拒绝、SQLite-only 迁移幂等与已应用/新应用报告、ClickHouse 失败错误脱敏
+  （不含密码）、`schema status` 读取 SQLite 迁移/配置版本/表行数与缺失 DB 不
+  创建文件；脚本经 `bash -n` 与真实远端演练验证。未覆盖：systemd 服务模式
+  在测试机不实际执行（无权限/不碰系统服务，仅代码检查与 pidfile 真实演练）；
+  `schema status` ClickHouse 失败测试只用不可达端口验证（真实 CH 迁移/查询
+  由演练覆盖）；升级速率/超大表行数比对耗时未做基准（`count()` 查询）。
+- **S4 复审修复**：`rollback.sh` 的 restore 模式验证改以实际 `--restore-backup` bundle
+  的 `manifest.json` 为准（非 restore 模式仍用 metadata 的升级前备份），不再误用
+  metadata 记录的另一份备份；`upgrade.sh`/`rollback.sh` 的验证阶段严格区分
+  “没有 inspect 工具”与“命令存在但失败”：`rules status`/`schema status`/
+  `config export` 非零退出或输出缺失一律记为失败并走自动回滚/非零退出，错误
+  详情从 JSON（`clickhouse.error`）和 stderr 提取，不再 fail-open。pidfile 停止
+  前校验 `/proc/<pid>/exe` 指向目标二进制且 cmdline 含 `serve`，拒绝向 PID
+  复用/无关进程发信号；`wait_health`/`service_is_active` 同时校验进程身份，
+  systemd 模式用 `MainPID` + `/proc/<pid>/exe`，pid 死亡或同端口其他实例响应
+  不再被当作健康；`start_service` 的 mkdir/`mktemp`/写 pidfile/`mv` 任一步失败
+  都杀掉本次启动的子进程并返回失败，启动的子进程关闭锁 fd（`9>&-`）避免继承
+  `flock` 锁。新增 `<state-dir>/.upgrade-rollback.lock`（`flock -n`）互斥升级/
+  回滚；两个脚本安装 EXIT/INT/TERM trap，停机后未预期失败按状态走
+  `abort_before_replace` 或 `fail_and_maybe_rollback` 并写失败报告，自动回滚
+  二次失败写入 `rollback.error`；save 前目录/原子文件使用 `mktemp`，非 root
+  尽量 `chgrp`；`state-dir`/`runs`/previous 目录 0700、报告/metadata/pending
+  临时文件 0600 原子替换；`rollback.sh` 校验 metadata 路径无 symlink 组件、
+  属主为 root/当前用户且非 group/other 可写、旧二进制权限可信，并拒绝 symlink。
+  restore 模式下恢复成功但旧二进制替换失败时**不启动新二进制**，保持服务停止并
+  报告现场。升级 metadata 增加 `schema_before`/`schema_after`/`migrations_applied`，
+  rollback 默认检测到新迁移时拒绝纯二进制回滚并提示 `--restore-backup --force`
+  或显式 `--force-schema`（避免 sqlx `VersionMissing`）；ClickHouse 行数减少按
+  TTL/merge 记录为允许项不误回滚；PCAP 哈希分块读取；预检失败输出 ClickHouse
+  具体错误；`cli.rs` 增补 `--sqlite-only` 不碰 ClickHouse、`--clickhouse-only`
+  不建/不迁 SQLite、密码/规则 `auth_key`/URL userinfo 脱敏、schema status
+  ClickHouse 不可达 JSON 错误脱敏测试。演练新增：metadata/迁移保护与权限/
+  symlink 负向断言、恢复与 metadata 不同 bundle、并发锁拒绝、伪造 pidfile
+  指向 sleep 进程拒绝、保存阶段失败重启旧服务、pidfile 路径不可写失败及子进程
+  清理、rollback/upgrade post-check 失败非 fail-open、restore 后二进制替换失败
+  保持停止。已知限制（systemd 未真机实测、syslog 升级后未自动化、`--no-auto-rollback`/
+  `--allow-doctor-fail`/`--skip-doctor` 未演练、信号时序未单独自动化、旧
+  metadata 无 schema 字段无法检测新迁移、无 inspect 时跳过配置内容/CH 行数检查）
+  已写入 `docs/UPGRADE.md` §9。
+
+## P4 S5 故障演练（已完成切片）
+
+- **脚本与方式**：`scripts/fault-drill.sh`（EVE 注入/长连接客户端
+  `scripts/lib/fault_eve.py`），支持 `--scenario NAME`、`--all`（默认无参数也串行
+  全部）、`--list`。每次运行创建自己的随机临时目录/随机本机端口，所有场景共享一个
+  一次性 ClickHouse 26.8 容器（随机容器名/密码/宿主端口），每场景独立库
+  `sentinel_p4_fault_<tag>_<hex>`；退出（含失败/Ctrl-C/SIGTERM）按 `/proc/<pid>/stat`
+  启动时间校验清理进程、drop 匹配白名单正则的库、删临时容器并恢复/删除临时目录；
+  SIGKILL 脚本自身无法跑 trap，需按输出 `work_root`/容器元数据手工清理。不触碰系统
+  `sentinel` 服务、系统 Suricata、`ch-dev` 主库 `sentinel` 或其他子代理资源。
+- **7 个场景实测（2026-12-16 测试服务器，非 root，真实 `/usr/bin/suricata` 8.0.8；
+  审查修复后重跑退出码 0）**：`clickhouse-down`、`spool-backpressure`、`disk-full`、
+  `suricata-restart`、`service-kill`、`bad-rules`、`span-unidirectional` 全部 PASS。
+  关键数字：`clickhouse-down` 停 CH 后 spool 3 文件/14805 字节、恢复前 spool 逐表
+  `alerts=5 dns=1 flows=2 http=1`，恢复后 `replayed_batches=3`、告警 10 条唯一 10、
+  flows=5 dns=3 http=3 tls=2；`spool-backpressure` 损坏文件隔离 `*.bad`、
+  `dropped_non_alert=5`、`backpressure_count=1`，恢复后告警 6 条唯一 6；`disk-full`
+  用 `unshare -r -m --propagation private` 挂载 32 MiB tmpfs 真实填到 85.01%/100%，
+  85% 时 `disk_high` 出现、retention 删最旧 1 个 2 MiB 文件后 78.89%、`doctor`
+  disk fail→pass，100% 时提取失败 1/spool 写失败 1/SQLite 完好/`config export`
+  ENOSPC 无残留，释放后恢复并重放告警 3 条唯一 3；`suricata-restart` 删除 socket+
+  断连 `eve_connected` true→false→true，重连后 alerts=4 唯一 4；`service-kill`
+  两轮 SIGKILL（已提交+已落 spool 不丢不重，alerts=11 唯一 11）与 SIGTERM 优雅
+  退出尾部落盘 3 条重放至 14 唯一 14；`bad-rules` 真实 `suricata -T` 拒绝未知关键
+  字候选、`current` 保留 V1、reload 被模拟命令 socket 拒绝删候选版本、恢复后
+  rule_sids=3、`rule_updates` success=2/failed+error=4；`span-unidirectional`
+  合成单向 EVE 10 条入库 alerts=2/flows=2/dns=2/http=2、`parse_errors=0`。
+- **DEGRADED fallback**：`SENTINEL_DRILL_FORCE_FALLBACK=1` 或 user namespace/tmpfs
+  不可用时 `disk-full` 走降级路径：降低 `disk_high_watermark` 触发告警，`chmod 0500`
+  使 spool 不可写后停 CH 注入 2 条告警，断言 `spool_write_failures>=1`、`files=0`、
+  进程存活无 panic；恢复权限并重启 CH 后告警最终入库 2 条且唯一 2 条，输出
+  `=== disk-full: DEGRADED ===` 与 `fault drill: PASS (DEGRADED: disk-full)`，
+  明确不是真实 85%/100% 验证；已在测试服务器实跑通过。
+- **限制与未验证**：真实 SPAN/单向镜像未验证（合成 EVE）；`suricata-restart` EVE
+  客户端与 `bad-rules` reload socket 是 Python 模拟（`suricata -T` 真实），不能替代
+  真实 Suricata daemon/SPAN；`no_events` 10 分钟阈值未真实等待（空 sensor 路径+
+  单测）；SIGKILL 会丢未落 spool/未提交内存数据；`disk-full` 未测真实物理盘/inode
+  耗尽/长期满盘 WAL；失败重试/高频第二连接不在范围；临时容器随演练清理。
+- **CI**：故障演练需要 Docker/真实 Suricata/用户命名空间，不加入 `scripts/ci.sh`
+  默认或可选 stage；脚本经 `bash -n` 与真实远端演练验证。证据文档
+  `docs/FAULT_DRILLS.md` 保留仓库内，不进入发布包（含环境路径）。清理确认：演练
+  结束 `docker ps -a` 仅原 `ch-dev`、无 `sentinel_p4_fault_*` 库/临时目录/残留进程。
+
+## P4 S6 打包、安装与发布包（已完成切片）
+
+- **包布局与脚本**：`scripts/package.sh` 输出 `target/dist/
+  sentinel-<version>-linux-x86_64.tar.gz` 与严格单行 `.sha256`；tarball 顶层单
+  目录含 `bin/sentinel`（release 内嵌 WebUI）、`etc/sentinel/sentinel.toml`
+  （0640）、systemd 单元与 Suricata/ClickHouse drop-in、
+  `share/sentinel/{rules,suricata,scripts}` 与 `share/doc/sentinel` 文档/SBOM、
+  `manifest.json`、`SHA256SUMS`（覆盖除自身外全部文件）。必选项缺失即失败：
+  运维脚本 `backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh`、
+  共享库 `scripts/lib/{archive.sh,archive_check.py,paths.sh}`、文档
+  `LICENSE THIRD_PARTY.md SUPPLY_CHAIN.md INSTALL.md PACKAGING.md UPGRADE.md
+  ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md`（S9 追加后四份）与 SBOM。演练
+  脚本/测试脚本/`PLAN.md`/`FAULT_DRILLS.md`/`STABILITY.md`/验收报告不进包。
+- **可复现修复**：SvelteKit 默认用 `Date.now()` 写入 `_app/version.json` 影响
+  资源哈希，导致两轮构建不一致；`package.sh` 在仓库外生成临时 Vite 配置，导入
+  `web/svelte.config.js` 的 `adapter`/`paths` 等选项并固定
+  `kit.version.name = <version>+<SOURCE_DATE_EPOCH>`（可用
+  `SENTINEL_WEB_VERSION` 覆盖），不改 `web/` 源码。`RUSTFLAGS` 用
+  `--remap-path-prefix=<repo>=/sentinel` 与 `--remap-path-prefix=<HOME>=/build`
+  去掉宿主路径（基于调用前捕获值构造，不重复追加）；`SOURCE_DATE_EPOCH` 未显式
+  设置时依次回退 git commit 时间、`Cargo.toml` mtime 并 WARN（正式发布必须显式
+  传入）；`--reproducible-check` 连续构建两轮比较二进制/WebUI 树/manifest/tarball
+  sha256。
+- **泄漏门禁与校验**：`scripts/lib/leak_scan.py`（含 `--include-binary`）扫描常见
+  宿主 home、构建临时目录、内部构建主机别名/前缀、Windows 用户目录形式，暂存与
+  `verify-package.sh` 两处运行，命中即失败；`verify-package.sh` 还做 tarball/
+  sidecar 私有副本、归档成员白名单（仅普通文件/目录、owner 0/0、无 symlink/
+  hardlink/设备/FIFO/稀疏/控制字符/绝对路径/`..`/重复名/特殊位/组外写，目录严格
+  0755）、`SHA256SUMS` 严格解析、manifest 路径/哈希/版本、二进制 `--version` 与
+  `config check`、WebUI 标记、`systemd-analyze verify`（不可用 SKIP）。
+  `test-packaging.sh` 负向覆盖 sidecar/归档/成员/路径/权限/manifest/版本/泄漏与
+  `install.sh` 校验、`--sha256`、prefix/destdir 穿越与 symlink、live-root helper、
+  `--destdir` 自动 `--no-user` 且不调用宿主用户管理、拒绝 `--init-admin`、配置保护
+  `--force` 备份、解包副本自动探测、`uninstall --purge` 护栏等。
+- **安装脚本**：`scripts/install.sh` 从 tarball/解包目录/仓库根安装；`--destdir`
+  staging 自动强制 `no_user`（不建用户/组、不 chown、不调用 systemctl、拒绝
+  `--init-admin`），所有路径 canonical 边界/已存在组件 symlink 拒绝；live root
+  systemd 模式创建 `sentinel`/`sentinel-capture` 用户组、目录（`/etc/sentinel`
+  `0750`/`0640`，`/var/lib/sentinel` `0750`，`pcap/ring` `0770`，`/run/sentinel`
+  `0750` 且单元 `RuntimeDirectory=sentinel` 重建/保留），安装/启用/启动并轮询
+  `is-active`；`--init-admin` 用 python3 `secrets` 生成随机一次性口令经 stdin 传
+  `user add --password-stdin`，只打印 stdout 一次；无首次登录强制改密字段属于
+  已知偏离（文档提示立即 `user passwd`）。`uninstall.sh` 默认保留配置/数据/日志/
+  run 目录，`--purge` 只删固定受控目录并做危险路径/symlink 护栏、live root root
+  时删除用户组。`pcap/flows` 运行时 0700/0600，`pcap.ring` 0770，备份暂存目录
+  ClickHouse `allowed_path` 与权限要求见 `deploy/systemd/README.md`。
+- **Docker（可选）**：`packaging/Dockerfile` 两阶段，固定 digest
+  `debian:trixie-slim@sha256:8aa5a7bf...`，builder 校验 sidecar/归档/manifest/
+  `--version`/`config check`/WebUI 标记后只 COPY 必要二进制/配置/脚本/文档到最终
+  阶段（不含 tarball/sidecar/构建源码），创建非 root `sentinel`/`sentinel-capture`
+  与卷，健康检查请求真实 `/api/v1/health` 验证 `version` 字段；`.dockerignore`
+  只放行指定 tarball/sidecar/archive_check/packaging 文件。仅验证镜像 build/
+  metadata/`--version`/`config check`/健康检查命令，**未跑完整 ClickHouse/
+  Suricata 服务链路**。
+- **未验证/限制**：真实 root live systemd 安装、宿主用户/组创建与服务启动未在测试
+  服务器实测；live-root 路径安全是分步 check-then-use（未用 openat2/dirfd），
+  受控属主目录下有残余并发 symlink 替换窗口；动态链接 glibc 仅 x86_64；可复现只
+  证明同主机/工具链/源码；不提供签名/公证，备份不加密不签名；`leak_scan.py` 是
+  有限启发式。证据 `docs/PACKAGING.md`/`docs/INSTALL.md`。
+
+## P4 S7 供应链、许可与 SBOM（已完成切片）
+
+- **Sentinel 自身许可**：按 PLAN §9/§16 默认落地 Apache-2.0，根 `LICENSE` 为
+  Apache License 2.0 全文，与 `Cargo.toml` 一致，写入 SBOM 根组件与发布包
+  `manifest.json.licenses`；`THIRD_PARTY.md` 记录若项目方改许可需同步的地方。
+- **Rust 扫描**：`cargo audit`（advisory-db 1651 条，2026-12-16）0 漏洞、exit 0；
+  3 条 unmaintained warning（`RUSTSEC-2026-0543 chrono 0.4.46`、
+  `RUSTSEC-2026-0555 chrono-tz 0.10.4`、`RUSTSEC-2025-0134 rustls-pemfile 2.2.0`
+  上游归档）无可用修复，作为已知风险记录。`deny.toml`：`[advisories]`
+  `unmaintained="workspace"`、`yanked="deny"`、仅按 ID 忽略上述 3 条；
+  `[bans] wildcards="deny"`；`[licenses] version=2` 窄允许列表；`[sources]` 仅
+  crates.io、`unknown-git="deny"`。`cargo deny check advisories bans licenses
+  sources` 全 ok（15 条 duplicate 为 warn 不阻塞）。
+- **WebUI 扫描**：`pnpm -C web audit --prod` 生产依赖 0 漏洞（阻塞门禁）；
+  全 lockfile 审计 1 high +1 moderate +2 low +1 low cookie，均在
+  `@sveltejs/kit 2.70.4` dev 依赖链。已将 `vitest` 3.2.7→5.1.2 清掉
+  `tinypool` 2 critical 与 vitest 相关 moderate，`pnpm -C web test` 全部通过。
+  dev high 走正式豁免 **`G4-DEV-SVELTEKIT-2.70.4`**（评审 2026-12-16）：仅构建/
+  开发工具链，`prerender=true` + `adapter-static` 输出静态站点、不运行 SvelteKit
+  服务端，未启用 remote functions/`query.batch`/服务端 form action；补偿控制
+  `pnpm audit --prod` 阻塞、`supply-chain.sh --strict` 因 dev high 失败保持可见、
+  dev server 不暴露；消除条件升级到 `@sveltejs/kit >=3.4.1`（需同时升 Vite 8、
+  `@vitejs/plugin-svelte` 7、TypeScript 6/7、`adapter-static` 4 并处理
+  `svelte.config.js` 移除与 `openapi-typescript` TS peer 冲突、`svelte-kit sync`
+  报 `config_file_unsupported` 已实测）。每 release/P4 收口复评。
+- **SBOM 与供应链脚本**：`scripts/sbom.py` 生成 CycloneDX 1.5
+  `docs/sbom/sentinel-sbom.cdx.json`，输入 `Cargo.lock`/`cargo metadata`/
+  `pnpm-lock.yaml`/`pnpm licenses list --json`，605 个 `components` 组件（372
+  cargo + 233 npm linux-x64；另加 `metadata.component` 根组件共 606）、
+  0 `NOASSERTION`、按 `(type,name,version,purl)` 排序、
+  无生成时间/`serialNumber` 内容派生、失败 fail-closed（`--check` 只读比对、
+  `--update` 原子替换、无显式 update 拒绝写、缺 pnpm/许可查询失败不写不报 OK）。
+  `-dependencies` 只列根到直接依赖边，不枚举传递边（已知限制）。
+  `--check`/`--update` 与 `--licenses-report`：S9 修正为禁止同时 `--check` 与
+  `--licenses-report`（`parser.error`，不写文件），补 `test_sbom.py` 用例。
+  `scripts/supply-chain.sh` 汇总 `audit`/`deny`/`pnpm-audit`/`sbom`/`licenses`
+  步骤，报告写 `target/supply-chain/`，非 strict 工具缺失 SKIP、真实漏洞/SBOM 过期/
+  锁不一致失败，`--strict` 把工具缺失/解析失败/dev high 也置失败；S9 修 `--help`
+  `sed` 行号不再打印 `set -euo pipefail`。`bash scripts/ci.sh supply-chain` 为可选
+  stage（不加入默认列表；GitHub Actions 未新增 job）。
+- **规则源/GeoIP 许可与展示**：ET Open 为 BSD/GPLv2 混合（按规则文件头，分发需
+  附上游许可）；abuse.ch Feodo Tracker/SSLBL JA3 为 CC0-1.0（Terms §3.4）；
+  **URLhaus 不是 CC0-1.0**，按 abuse.ch Terms of Use（公平使用；商业使用可能需
+  订阅，§3/§4.1）——`docs/PLAN.md` §6.3/§9 旧“abuse.ch 为 CC0-1.0”表述已过时，
+  PLAN 原文不改，在 `THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/`deploy/rules/LICENSES.md`/
+  `config/sentinel.example.toml` 注明并由 `rules::source::license_for`、规则页与
+  全局页脚展示。GeoIP 不打包数据库；MaxMind GeoLite2（EULA/署名示例）与 DB-IP
+  Lite（CC BY 4.0，页脚含 DB-IP 链接）署名已进配置注释、WebUI 页脚与
+  `THIRD_PARTY.md`。`deploy/rules/LICENSES.md` 随包分发。
+- **测试与遗留**：`scripts/test_sbom.py`（stdlib unittest）覆盖双文档 lock 解析/
+  平台过滤、`NOASSERTION`/空许可拒绝、SPDX 括号/运算符、严格 mode、`--check`
+  过期不写、拒写无 update、原子写无残留与 `--check`+`--licenses-report` 拒绝；
+  `cargo audit` 0+3 记录、SBOM `--check` 通过（S9 复跑见 S9）。遗留：dev high 豁免
+  待升级、3 unmaintained、SBOM 依赖图限制、`supply-chain` 未接 GH Actions 默认 job。
+
+## P4 S8 稳定性与容量冒烟（已完成切片）
+
+- **脚本与安全边界**：`scripts/soak.sh` + `scripts/perf-smoke.sh`（复用
+  `scripts/lib/soak_load.py`）。两者创建独立 0700 临时目录、随机配置/端口/
+  临时 admin+token、独立 ClickHouse 库 `sentinel_p4_soak_<10 位 hex>`；`SOAK_DB_PREFIX`
+  只接受字面量并校验库名白名单/系统库拒绝，SQL 库名反引号，创建临时资源前先
+  校验，cleanup 先校验再 DROP 并查询 `system.databases` 确认，失败会把报告改
+  FAIL/非零退出。CH 密码/token 从环境捕获后 `unset` 导出变量，经 stdin 写 0600
+  文件（工作目录 0700），不进 argv/子进程环境；运行中检查 `/proc/<pid>/cmdline`
+  与环境无密码/Bearer。注入器每事件唯一 `flow_id`、唯一 query/sni/url/ts，批次
+  墙钟微秒时间戳；完成度要求 `sent_total >= target_events - ceil(rate*batch_interval)`，
+  欠发/阻塞标 `completed=false` 并失败。两脚本支持 `--self-test`（前缀/库名/
+  注入串/非法参数/阻塞 mock socket 欠发/完成阈值）。
+- **600s soak 实测（2026-12-16 测试服务器，debug 二进制，非 24h）**：PASS；
+  发送 29990 条/600.00s（目标 50 ev/s，achieved 49.98，欠发正好一个未到点节拍），
+  alert=2999/flow=11996/dns=5998/tls=3599/http=3599/stats=1799，payload
+  18,262,803 字节；API 最终计数与 CH 逐表行数/唯一数全部一致（0 丢 0 重）；
+  `parse_errors/truncated_lines/dropped_under_pressure/spooled_batches=0`、queue
+  峰值 0/8192、spool 全程 0 文件/0 字节；`eve_lag_ms` 60 样本 avg 0.8ms/max
+  5.0ms；health 61/61 200 ok/schema_ready，sensor 全健康；延迟 max health
+  49.388ms/sensor 59.272ms；drain 0.087s、SIGTERM 优雅停止、停机后 SQLite
+  `integrity_check=ok`；RSS 43.04–46.32 MB（VmHWM 46.32），预热后 55 样本斜率
+  5.1039 MB/h、总增长 0.824 MB、R²=0.857、monotonic=1.0、`leak_suspect=false`；
+  CPU 平均 1.37%/最大 2.53%、线程 11；cleanup 全 true。一次历史共享主机负载尖峰
+  曾致 2/53 health 瞬时 503（sensor/数据健康、0 丢失）；脚本将“孤立瞬时 health
+  超时且 /sensor 数据面健康”记 warning（≤10% 样本、连续 <3、最终必须 ok，
+  否则 FAIL），本次 0/61 异常。内存判据为启发式：剔除预热后若
+  `monotonic_fraction>=0.6` 且（斜率>32 MB/h 且增长>16 MB 或总增长>64 MB）判
+  `leak_suspect`；运行≥180s 预热后样本须≥3；阈值可环境覆盖。
+- **perf-smoke 实测（同上 debug 二进制）**：默认 100/500/1000/2500 ev/s ×15s 四档
+  全 clean（achieved 98.67/493.33/986.67/2466.67；合计发送 60,680、CH 入库
+  60,680；0 drop/0 parse/0 spool；queue/spool 峰值 0；健康全过、逐表增量一致；
+  drain 0.076–0.092s；health p95 5.77–26.36ms、sensor p95 14.37–15.58ms、CH
+  count 查询 p95 1.81–2.06ms（首档冷启动 147.27ms）；RSS 峰值 45.64–54.86 MB；
+  CPU 平均 1.95→21.54%）；另 5s/档升档探针 5000 ev/s achieved 4800（CPU 40.30%/
+  48.45%、RSS 60.39 MB）、10000 ev/s achieved 9600（CPU 82.73%/100.0%、RSS
+  69.56 MB、queue 峰值 1、drain 0.078s）均 clean，未探到饱和上限
+  （`sustainable_synthetic_events_per_s=2466.67`，`saturated=false`）。报告摘要
+  区分 `target_rate` 与 achieved，只有干净档计入可持续速率。
+- **B1 收尾短跑（2026-12-17，非 600s 重跑）**：Saturn 复审补丁（loader 时长上界/
+  `sendall` overrun/零事件拒绝、perf `duration_ok`/逐样本数据面健康、cleanup 标签、
+  凭据换行拒绝等）之后，用同一 debug 二进制通过 `--self-test` 与 30s soak
+  （298/30s、achieved 9.93 ev/s、0 丢失/0 重复、`eve_lag_ms` 28 样本均 0.0ms、
+  health 0/29 异常、drain 1.143s、SQLite ok、cleanup 全 true）及 100/500 ×5s
+  perf（480/2400 条、achieved 96/480、0 drop/0 parse、两档 clean）验证；600s 与
+  默认 4 档数字是 B1 边界补齐前实测，原报告归档在 `target/soak/previous-2026-12-16-1605/`；
+  细节见 `docs/STABILITY.md` §4.1/§5.1 与 `docs/P4_ACCEPTANCE.md` §6。
+- **未验证/限制**：PLAN 24h（86400s）未跑满（仅 600s）；300 Mbps 线速未验证
+  （合成 EVE 事件/s 不是 Mbps，600s payload≈0.24 Mbps，不等价真实 Suricata/
+  SPAN）；真实 SPAN/TAP 未验证；本次是 debug 二进制、debug 构建不代表 release；
+  同机 CH（4 vCPU/8 GiB，非 PLAN 8C/16G 目标）；持续写入长期趋势未覆盖 CH
+  merge/TTL/SQLite WAL/allocator 碎片；soak 关闭 pcap/rules/geoip 不验证并存长期
+  稳定性；Suricata 自身慢 socket 丢事件不可计数。P5 执行指引见
+  `docs/STABILITY.md` §8 与 `docs/RUNBOOK.md` §9：目标硬件 release 二进制跑完整
+  24h `soak.sh`，真实 SPAN/TAP+Suricata 8 验证 300 Mbps，记录 `kernel_drops`、
+  Suricata stats、CH 写入延迟/磁盘/内存并保留报告。
+- **清理**：最终 soak/perf-smoke/limit-probe 结束后 `docker ps -a` 仅原 `ch-dev`、
+  `system.databases` 仅 `INFORMATION_SCHEMA/default/information_schema/sentinel/
+  system`、无 `sentinel_p4_soak_*` 库、临时目录/进程均无残留；报告副本
+  `target/soak/`（gitignored，0600/0700，不含密码/token）。证据文档
+  `docs/STABILITY.md` 不进入发布包（含环境路径）。`soak.sh`/`perf-smoke.sh`/
+  `soak_load.py` 属 S8 专属文件，S9 不修改。
+
+## P3 延期项在 P4 的处置
+
+| P3 延期/已知缺口 | P4 处置 | 结论/理由 |
+|---|---|---|
+| 密钥非 keyring（文件存储 `secrets/active`） | 保留文件存储并加固 `0700`/`0600`、pending→active、备份含 active、secret 不写 SQLite/diff/导出/日志/审计；补权限/不泄漏测试 | 明确不做 keyring（headless 无 session bus、只读 credential 不能作可写主存储）；P5/后续评估 |
+| 流量/事件页面 UI 未做 | 未新增 `/flows`/`/events` 页面 | 推到 P5/后续；API 已有 |
+| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 后端契约未扩；P4 补规则失败告警、`rule_reload_failed` 可观测、源许可展示与 URLhaus 条款修正、规则回滚演练 | 仍延期；CLI/规则目录与 `rules rollback` 可用 |
+| 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | S2 后端 `/api/v1/sensor` 与 `sensor status` 补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置；页面消费与 u64 字符串化留后续 |
+| 资产与告警筛选（q 忽略/无 triage 状态筛选/关联四组上限 200） | S9 已补 `src_ip/dst_ip/dst_port/asset_group`；`q` 仍忽略、无 triage 状态筛选/分页、关联仍四组/200；`GET /assets` 无分页 | 部分处置；其余留后续按需 |
+| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 保持现状；P4 安全测试覆盖秘密不泄漏、弱口令、`user reset` 撤销会话/token；审计仍无 details、用户仅 CLI | 留后续（P5 不阻塞） |
+| 设置页/前端测试（版本无分页/导入字节估算/无 DOM 组件单测/ECharts chunk/2 warning） | S8 补 Playwright 浏览器 E2E 与响应式/角色/设置全流程；DOM 组件单测仍缺、ECharts 全量 chunk、2 个 svelte-check 警告保留 | 浏览器 E2E 已处置；组件单测/打包优化留后续 |
+| 响应式断点 | S8 补 `wide:90rem`、五视口无横向滚动断言、驾驶舱 4/2×2/1 布局验收 | 已处置 |
+| E2E/单测/后端测试映射 | S8 E2E + S9/各切片 Rust live 测试覆盖；S9 全量门禁复跑 | 已处置（组件 DOM 单测仍缺） |
+| `asset_group` 网段匹配/存量兜底/SSE 近似 | 保持口径并在 S9/文档固定预期 | 预期限制，非缺陷 |
+| 其它 P3 功能延期（P4 范围外） | 见 `KNOWN_ISSUES.md` §8.2 P5 待做项：真实 SPAN UAT、24h 稳定性、300 Mbps、真实 systemd、发布前依赖复查、培训交接等 | 推 P5/后续 |
+
+## P4 S9 文档、门禁与最终交付准备（已完成切片）
+
+- **S8 B1 收尾证据**：边界补齐后的 `--self-test` + 30s soak（298/30s、9.93 ev/s、
+  0 丢失重复）与 100/500×5s perf 短跑结果已补入 `docs/P4_ACCEPTANCE.md` §6 与
+  `docs/STABILITY.md` §4.1/§5.1；600s/默认 4 档是 B1 补齐前实测，24h 未跑。
+- **新增交付文档**：`docs/ADMIN.md`（管理员：安装/管理员初始化与改密、配置与
+  WebUI 版本/apply/回滚、CLI 用户/token/审计/规则/资产/GeoIP、`sensor status`/
+  `doctor`/`schema status` 巡检、日志/journald、备份恢复、升级回滚、安全加固/
+  权限/防火墙/密钥存储、故障处置概要）；`docs/USER.md`（登录与角色、告警筛选/
+  快捷键/抽屉/triage/PCAP/抑制、驾驶舱联动、规则/资产/传感器/设置页、只读限制、
+  浏览器/响应式）；`docs/RUNBOOK.md`（日常巡检、启停、备份恢复与演练、升级回滚、
+  7 类故障处置对应 `FAULT_DRILLS.md`、日志指标排障、清理残留、容量/稳定性验证与
+  P5 的 24h/300Mbps/真实 SPAN 执行指引、紧急恢复/回滚）；`docs/KNOWN_ISSUES.md`
+  （逐项现状/影响/规避/后续阶段：S7 dev high 豁免 `G4-DEV-SVELTEKIT-2.70.4` 与升级
+  条件、Rust 3 unmaintained、SBOM 依赖图限制、首次登录不强制改密、真实 root
+  systemd 未实测、Docker 完整链路未测、live-root 竞态、CSP unsafe-inline、密钥
+  非 keyring、流量/事件 UI、规则/传感器页契约与 S2 新字段未消费、告警 q/分页/
+  triage 筛选/关联限制、无 HTTP 用户管理/审计 details、组件 DOM 单测/ECharts
+  chunk、24h/300Mbps/真实 SPAN/debug 未验证、备份不加密不签名/SIGKILL 残留/跨组件
+  事务、P3 其他延期与 P5 待做项）；`docs/P4_ACCEPTANCE.md`（P4 验收测试报告与 G4
+  逐条证据，不进入发布包）。`ADMIN/USER/RUNBOOK/KNOWN_ISSUES` 加入
+  `scripts/package.sh` 必需文档与 `scripts/verify-package.sh` required_files，
+  `docs/PACKAGING.md`/`docs/INSTALL.md` 清单同步；`FAULT_DRILLS.md`/
+  `STABILITY.md`/`P4_ACCEPTANCE.md` 不进包。新文档通过 `leak_scan.py`（无宿主路径/
+  主机名；P4_ACCEPTANCE 也用占位符）。
+- **S7/S4/S6 小修**：`scripts/sbom.py` 禁止 `--check` 与 `--licenses-report` 同时
+  传入（`parser.error`，不写文件），`scripts/test_sbom.py` 增用例（11 tests 通过）；
+  `scripts/supply-chain.sh` `--help` 的 `sed` 行号改 2–24 不再打印
+  `set -euo pipefail`；`docs/THIRD_PARTY.md`/`docs/SUPPLY_CHAIN.md` 注明 PLAN
+  §6.3/§9 的 abuse.ch CC0-1.0 旧表述已被 abuse.ch Terms of Use 取代（URLhaus 非
+  CC0；PLAN 原文不改）；`docs/UPGRADE.md`“只增不减”补 ClickHouse TTL/merge 行数
+  减少例外并注明 SQLite 控制面表口径；`docs/FAULT_DRILLS.md` fallback 措辞改为
+  “恢复权限并重启 CH 后告警最终入库 2 条且唯一”；`deploy/systemd/README.md` 更新
+  为 P4 已提供 `scripts/install.sh`/`package.sh`/备份升级脚本与文档、`RuntimeDirectory`、
+  `flows` 0700、备份目录与密钥/限制说明（不再写“安装脚本与打包未完成”）。
+- **Saturn S9 复审修复**：B1 `scripts/install.sh` 前置必需检查与安装循环补入
+  ADMIN/USER/RUNBOOK/KNOWN_ISSUES，`scripts/test-packaging.sh` 增加 staging/
+  解包/仓库根/virtual live-root 安装后的 `share/doc/sentinel` 必需文档+SBOM 与
+  0644 权限断言（含仓库检出 `--from .` 用例），`scripts/lib/test_fixtures.py`
+  fake-package 已含四份文档；B2 工作树中旧开发 ClickHouse 口令字面值从
+  `CONTEXT.md` 移除改为 `<test-ch-password>`，全仓库工作树 grep 无该值
+  （`.github` 临时 CI 容器口令 `sentinel-ci-e2e` 非生产，说明见 KNOWN_ISSUES
+  §2.6；旧值曾出现在早期提交历史，建议运维轮换测试服务器口令）。文档准确性
+  修正：门禁 clickhouse stage 只覆盖 `clickhouse_migrate` 6 项 ignored、其余 live
+  测试清单/手工引用如实说明；G4/§ 交叉引用校正；S8 B1 短跑证据补入；ADMIN
+  `applied_runtime` 字段名；RUNBOOK/KNOWN_ISSUES secret slug
+  `storage-clickhouse-password`；SUPPLY_CHAIN 删除过期 S9 待汇总句；THIRD_PARTY
+  示例命令改为合法 `--update --output ... --licenses-report ...`；systemd README
+  更正 CLI 无 settings 子命令且 package 外引用标注“仓库内”；P4 S9 复跑措辞与完整
+  commit sha；SBOM 计数统一为 `components` 605/含根 606；upgrade-drill SIGKILL 后
+  轮询 `kill -0` 再 checkpoint。
+- **最终全量门禁（2026-12-17 测试服务器默认工作目录，独立测试库自动清理）**：
+  `SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=<test-ch-password>
+  bash scripts/ci.sh`（默认 `rust web openapi replay clickhouse e2e geoip embed`）
+  **全部通过，CI_EXIT=0**：cargo fmt/clippy -D warnings OK；`cargo test --workspace`
+  20 个测试二进制合计 **554 passed / 0 failed / 15 ignored**（`tests/security.rs`
+  8 项、`tests/backup.rs` 19 项等）；web pnpm install/lint/svelte-kit sync OK；
+  `svelte-check` **0 errors / 2 既有 AlertDrawer warnings**；Vitest **25 files /
+  284 tests passed**；OpenAPI contract diff OK；PCAP replay smoke OK（alerts=4
+  errors=3）；ClickHouse integration **6 passed / 0 failed**（21.81s）；E2E
+  **11 passed**（45.6s；临时库 `sentinel_p3_e2e_9870b864` 已 drop、run 目录已删）；
+  GeoIP stage **SKIP**（未设置 `SENTINEL_GEOIP_TEST_DIR`，环境无 `.mmdb` fixture）；
+  build WebUI + embed release OK（release 1m44s，内嵌资源
+  `_app/immutable/entry/start.CB_LbOd_.js` 校验通过）。S7 页脚/许可 UI 未导致 E2E
+  失败，业务代码未改。ClickHouse live 测试库里历史遗留 `sentinel_p1_*`/
+  `sentinel_p2_*` 已按清理要求 DROP。
+- **供应链复跑（S9）**：`bash scripts/ci.sh supply-chain` + `python3 scripts/sbom.py
+  --check` + `python3 scripts/test_sbom.py` 全 OK：`cargo audit` 0 漏洞/3
+  unmaintained（chrono、chrono-tz、rustls-pemfile）；`cargo deny check advisories
+  bans licenses sources` 四项 ok；`pnpm -C web audit --prod` 0；全 lockfile 1 dev
+  high（`@sveltejs/kit` form DoS）→ WARN，按 `G4-DEV-SVELTEKIT-2.70.4` 豁免；
+  SBOM `--check` 605 个 `components` 组件（含根 606）up to date；license inventory 写
+  `target/supply-chain/licenses.tsv`；`test_sbom.py` 11 tests OK；`--strict` 预期仅
+  因已豁免 dev high 失败，未作为阻塞门禁。
+- **备份/升级演练实测（S9）**：`scripts/backup-drill.sh` 在测试服务器用临时
+  ClickHouse 26.8 容器（随机名/密码/端口、源库 `sentinel_p4_drill_src` → 目标
+  `sentinel_p4_drill_dst`）实测通过（切换后 debug 二进制 sha256
+  `15570b6fe956b0aa3e4ef9e4426aca5b938d180b88ff5dfd479ce20beae88219`）：backup
+  created/verify OK，restore OK（SQLite 15 表/18 行、ClickHouse 12 表行数与校验和
+  全部匹配、config applied v1、active secret/PCAP 哈希与 0600/0700、`pcap.path`
+  重定基 1 行剩余旧前缀 0），容器/临时目录清理。`scripts/upgrade-drill.sh`
+  旧版 `04f9f9f`（sha256 `df1f26da169f4cacce5bb38abbf00094fedefcc93f059d6e313cdc439a4d785c`）
+  →新版 `15570b...` 复跑通过（`drill: ALL OK`，exit 0）：升级/严格备份 verify、
+  配置 v1→v2→rollback v3（source_version=1、host 恢复 10.10.10.10）、规则
+  20261216T010000Z→20261216T000000Z（rolled-back、rule_sids 2→1）、二进制回滚
+  保留数据、`--restore-backup --force` 不同 bundle 按实际 manifest 验证、migrate
+  失败自动回滚及并发锁/伪造 pidfile/保存失败/pidfile 写失败/post-check fail-open/
+  restore 替换失败保持停止等负向断言全通过。复跑中发现并修正**演练脚本时序**
+  （非业务缺陷）：服务刚启动时 ClickHouse 迁移锁短暂存在（锁 TTL 300s），被立即
+  停止/杀子进程会残留锁；手动 kill 后 SQLite 可能留下 `-wal` 无 `-shm` 使只读
+  `schema status` 拒绝。`scripts/upgrade-drill.sh` 的 `wait_health` 现等待迁移锁
+  释放、pidfile 失败用例清理陈旧锁、停服务后 checkpoint SQLite；`docs/UPGRADE.md`
+  §9 记录迁移锁 TTL 窗口限制；业务代码与升级/回滚逻辑未改。
+- **最终发布包（S9）**：`SOURCE_DATE_EPOCH=1797409951 SENTINEL_BUILD_COMMIT=
+  04f9f9ffdf0647be23b5e0b1130e9fd29c90b31d bash scripts/package.sh --out
+  target/dist` 产出 tarball sha256
+  `fcc1926112d92f5c7bd6a58898ce7c38172ec22e7ee5f5616b1845e97c5ea998`、sidecar
+  sha256 `207240c8e26f525264c7426ac65e2139c4ac0f7907c6d8fb072117837b0e08db`、
+  `bin/sentinel` sha256 `71234236b4ff01b30477e404f5692455d89dd0aa79fb6b48b80df49918575a2a`
+  （内嵌 `_app/immutable/entry/start.BabOTd3k.js`）；包内含新增四份文档且
+  `leak_scan` 通过。`verify-package.sh` 全项 OK（layout 36、permissions 55、
+  SHA256SUMS 35、manifest、泄漏扫描、--version、config check、内嵌 WebUI、
+  systemd-analyze verify）。`test-packaging.sh` 全部 **84 项 `[test] OK`、0 FAIL**
+  （含 staging/解包/仓库根安装文档+SBOM 权限断言与仓库检出用例）；另用最终包手工
+  `--destdir ... --no-systemd --no-user --no-admin` staging 安装校验 10 个文档+
+  SBOM 均存在且 0644（`STAGING_DOCS_OK`）。`package.sh --reproducible-check`
+  两轮 binary/web tree/manifest/tarball 全部一致，`reproducible check OK`。
+  Docker（可选）多阶段构建成功（image sha256
+  `261dfbb54534aa15b18afdd40141a674e90ecb17281c9c9680a2621f7a26167b`，user
+  `sentinel:sentinel-capture`，OCI labels 正确，容器 `--version`=sentinel 0.1.0，
+  `/usr/share/doc/sentinel` 含新文档，最终镜像无 sentinel-*.tar.gz；镜像已删，
+  完整 ClickHouse/Suricata 服务链路仍未验证）。
+- **清理确认**：远端默认工作目录保留 `/home/debian/work/sentinel-p1`（已清
+  `target/dist`、`target/supply-chain`、`target/soak`）；删除历史临时目录
+  `sentinel-p4-{old-src,old-target,old-build.log,s4,s5,s7,s8}`；`docker ps -a` 仅
+  `ch-dev`，`docker images` 仅原 `debian:trixie-slim` 与
+  `clickhouse/clickhouse-server:26.8`；`ch-dev` 的 `system.databases` 仅
+  `INFORMATION_SCHEMA/default/information_schema/sentinel/system`（遗留
+  `sentinel_p1_*`/`sentinel_p2_*` 已 drop，未触碰主库 `sentinel`）；远端
+  `/tmp/opencode` 为空，无残留 sentinel/soak/upgrade/fault 进程。本地清理
+  `scripts/__pycache__`、`target/dist`、本切片 `/tmp/opencode/s9-*.log`；保留
+  `target/soak/`（S8 报告副本，gitignored）。
+- **未验证/遗留（与 `KNOWN_ISSUES.md` 一致）**：PLAN 24h 稳定性（仅 600s 缩短版
+  通过）、300 Mbps 线速、真实 SPAN/TAP 与真实 Suricata 全链路、debug vs release
+  性能、真实 root live systemd 安装/升级、Docker 完整服务链路、`--strict`
+  supply-chain（因豁免 dev high 预期失败）、无独立浏览器 XSS 扫描、组件 DOM 单测
+  缺；G4 中 24h 未在本切片关闭，P5 按 `RUNBOOK.md` §9 / `KNOWN_ISSUES.md` §8.2
+  在目标硬件 + release 二进制 + 真实 SPAN 环境补跑。P5 复用：安装/运行手册、
+  演练脚本、验收报告与已知问题清单、P4 发布包构建/校验/可复现流程。

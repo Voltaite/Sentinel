@@ -1,0 +1,411 @@
+# Sentinel 管理员指南
+
+本文面向安装、配置和日常管理 Sentinel 的管理员。安装步骤与发布包布局见
+`INSTALL.md`/`PACKAGING.md`，升级/回滚细节见 `UPGRADE.md`，运维巡检与故障处置
+见 `RUNBOOK.md`，已知限制见 `KNOWN_ISSUES.md`。文中命令以默认安装路径
+`/usr/bin/sentinel`、`/etc/sentinel/sentinel.toml` 为例；非默认前缀请替换路径。
+
+## 1. 首次安装与管理员初始化
+
+### 1.1 安装
+
+从发布包安装（需要 `python3` 做归档校验和 systemd 单元安全改写）：
+
+```sh
+tar -xzf sentinel-0.1.0-linux-x86_64.tar.gz
+sudo bash sentinel-0.1.0-linux-x86_64/share/sentinel/scripts/install.sh \
+    --from sentinel-0.1.0-linux-x86_64.tar.gz
+```
+
+脚本会：
+
+- 校验 tarball 的 `.sha256` sidecar（可用 `--sha256 <64位hex>` 替代）；
+- 安装 `/usr/bin/sentinel`、systemd 单元与 Suricata/ClickHouse drop-in、规则覆盖
+  模板、`/usr/share/sentinel` 模板与 `/usr/share/doc/sentinel` 文档；
+- 写入 `/etc/sentinel/sentinel.toml`（已有且内容不同时保留旧文件并 WARN，`--force`
+  先备份为 `.bak.<UTC>`），初始化目录权限并创建 `sentinel`、
+  `sentinel-capture` 用户/组；
+- 在全新的 live root systemd 安装上默认创建 `admin` 管理员，随机一次性口令只
+  打印到 stdout 一次（`--init-admin=NAME` 改名，`--no-admin` 关闭）。
+
+完整选项和 `--destdir` 隔离演练见 `INSTALL.md`。**首次安装后立即修改管理员口令**，
+不要将安装输出重定向到会持久保存的日志。
+
+### 1.2 管理员初始化与改密
+
+应用**没有默认账号**，也没有页面自助注册。管理员只能通过本机 CLI 创建/管理
+（CLI 直接读写本机 SQLite，不需要 HTTP 服务运行；`user add` 会自动初始化并迁移
+SQLite）：
+
+```sh
+# 交互式输入口令（推荐；口令不进 shell history）
+sudo sentinel --config /etc/sentinel/sentinel.toml user add admin --role admin
+
+# 通过 stdin 传口令（适合受控自动化，例如安装脚本）
+printf '%s\n' "$PASSWORD" | sudo sentinel --config /etc/sentinel/sentinel.toml \
+    user add admin --role admin --password-stdin
+
+# 改密（会同时撤销该用户全部会话与 API token）
+sudo sentinel --config /etc/sentinel/sentinel.toml user passwd admin
+
+# 忘记口令：重置并打印一次性临时口令（同样撤销现有会话/token）
+sudo sentinel --config /etc/sentinel/sentinel.toml user reset admin
+
+# 列出/禁用用户
+sudo sentinel --config /etc/sentinel/sentinel.toml user list
+sudo sentinel --config /etc/sentinel/sentinel.toml user disable alice
+```
+
+- 口令策略由 `[auth].password_min_length`（默认 8）控制：拒绝空/纯空白口令、常见
+  弱词（含简单 leet 变体）、重复字符、重复模式和顺序序列；`0` 表示关闭长度与弱
+  口令检查，但空/纯空白仍拒绝。
+- 角色只有 `admin`、`analyst`、`viewer` 三种，权限矩阵见 `USER.md` §1 与本文
+  §3。PLAN 中的 `operator` 对应实现中的 `analyst`。
+- 首次登录强制改密字段尚未实现（见 `KNOWN_ISSUES.md`），安装流程只提示立即
+  `user passwd`。
+- 用户/口令管理没有 HTTP 接口，WebUI `/settings` 只能管理当前账号的 API token。
+
+### 1.3 管理员改密与令牌
+
+```sh
+# 为指定用户创建 API token（明文只在创建输出出现一次）
+sudo sentinel --config /etc/sentinel/sentinel.toml user token create admin \
+    --scope read --ttl-days 30 --name automation
+sudo sentinel --config /etc/sentinel/sentinel.toml user token list admin
+sudo sentinel --config /etc/sentinel/sentinel.toml user token delete <token-id>
+```
+
+- `scope=read` 的 token 即使属于 admin 也最多按 viewer 只读处理；`scope=write`
+  仍受所属用户角色限制。
+- 管理员登录 WebUI 后也可在“设置 → 令牌”查看本人令牌、创建（仅 admin 角色）与
+  吊销；一次性明文只在创建响应中出现一次。
+- 令牌与会话都只保存 SHA-256 哈希；`/auth/tokens` 只列出调用者本人令牌。
+
+## 2. 配置管理
+
+### 2.1 配置文件与校验
+
+主配置文件默认 `/etc/sentinel/sentinel.toml`（来自
+`config/sentinel.example.toml`，属主 `root:sentinel-capture`、权限 `0640`）。修改
+后务必校验再重启/apply：
+
+```sh
+sudo sentinel --config /etc/sentinel/sentinel.toml config check
+sudo sentinel --config /etc/sentinel/sentinel.toml config check --json
+# 导出脱敏配置（secret 显示 *** / 仅列键名）
+sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
+```
+
+关键项：
+
+- `[server].bind`：默认 `127.0.0.1:8080`，只监听本机回环；管理面不要直接暴露
+  公网（见 §8）。
+- `[storage.clickhouse]`：URL、库名、用户、密码、flush/spool/timeout。
+- `[auth].require_auth`：生产必须为 `true`；`false` 是显式本地开发降级。
+- `[pcap].enabled`、`flows_dir`、`disk_high_watermark` 等；`flows_dir` 建议绝对
+  路径，运行时目录 `0700`/文件 `0600`。
+- `[rules].enabled` 默认 `false`：不自动联网更新规则；手工更新不受影响。
+- `[geoip]`：不自动下载数据库，需自行放入已获授权的 `.mmdb`（MaxMind GeoLite2
+  或 DB-IP Lite），并遵守署名条款（见 `THIRD_PARTY.md`）。
+- 规则源 `abuse.ch URLhaus` 旧导出地址可能返回 410；其许可适用 abuse.ch Terms of
+  Use 而非 CC0-1.0（见 `THIRD_PARTY.md`/`SUPPLY_CHAIN.md`）。
+
+### 2.2 WebUI 配置：草稿、版本、apply 与回滚
+
+管理员登录 WebUI 后在“设置”页（`/settings`，仅 `effective_role=admin` 可访问）
+操作（后端 API 为 `/api/v1/settings*`）：
+
+1. **编辑草稿**：按“采集与传感器 / PCAP 提取 / ClickHouse 存储 / syslog 外发 /
+   GeoIP / 规则调度 / 认证安全”分组修改可编辑字段，点击保存（`PATCH /settings`）
+   只写 `settings_desired`，不生成文件、不生效。
+2. **查看 diff**：显示当前草稿相对 applied 配置的差异。
+3. **apply**：生成运行时文件并生效（`POST /settings/apply`），成功后产生新版本；
+   响应 `applied_runtime` 列出已热生效的字段（`syslog.*` 与部分 `pcap.*`），
+   `needs_restart` 中的字段需重启 `sentinel serve`。响应列出生成文件哈希；若磁盘
+   文件与版本记录不一致（drift），页面提供 `regenerate=true` 修复。
+4. **版本历史与回滚**：可查看各版本状态（`applied`/`superseded`/`rejected`）、
+   diff 与脱敏快照；选择 `applied`/`superseded` 版本回滚（`POST
+   /settings/rollback`）会生成一个新版本（`source_version` 指向被回滚版本）。
+   回滚**只恢复非 secret 配置**，当前已保存的 secret 值保留。
+5. **导入/导出**：`GET /settings/export` 导出脱敏 TOML（`***`）；导入
+   `POST /settings/import` 校验后直接 apply，TOML 上限 256 KiB、secrets 上限
+   128 项。
+6. **syslog 测试**：`POST /settings/syslog/test` 用当前 applied 配置发送测试报文，
+   未启用返回 409，收集端失败返回 503。
+
+bootstrap 键（`paths.*`、`server.bind`、`server.web_root`、
+`storage.sqlite.path`、`suricata.*`、`doctor` 等）不能通过 settings 修改，必须在
+配置文件中改并重启服务。生成文件位于 `<paths.run_dir>/suricata.yaml`、
+`<paths.data_dir>/generated/{rules-include.yaml,retention-policy.json,syslog.json}`、
+`<paths.data_dir>/generated/sentinel.toml`（脱敏），不要手工编辑。每次 apply 会
+写审计（`settings.update/apply/rollback/export/import/syslog_test`），不记录 secret
+值。
+
+### 2.3 CLI 规则、资产与 GeoIP
+
+规则：
+
+```sh
+sudo sentinel --config /etc/sentinel/sentinel.toml rules list-sources
+sudo sentinel --config /etc/sentinel/sentinel.toml rules status
+sudo sentinel --config /etc/sentinel/sentinel.toml rules update --check   # 只读预检
+sudo sentinel --config /etc/sentinel/sentinel.toml rules update
+sudo sentinel --config /etc/sentinel/sentinel.toml rules update --force   # 上游合法大幅缩水
+sudo sentinel --config /etc/sentinel/sentinel.toml rules rollback
+```
+
+更新会下载源、用 `suricata -T` 校验候选、原子切换 `current` 并触发 Suricata
+reload/stats 校验；失败或条数低于 `rules.min_rules_ratio` 时自动回滚且不发布
+坏规则。`--check` 不写任何文件/数据库。规则源 `auth_key` 用请求头发送，不出现在
+URL/日志/状态文件。
+
+资产：
+
+```sh
+sudo sentinel --config /etc/sentinel/sentinel.toml asset list
+sudo sentinel --config /etc/sentinel/sentinel.toml asset add \
+    --name db-01 --type host --group core --owner dba --criticality high \
+    --tag production --cidr 10.0.0.5/32
+sudo sentinel --config /etc/sentinel/sentinel.toml asset net-add db-01 10.0.0.0/24 --note vlan10
+sudo sentinel --config /etc/sentinel/sentinel.toml asset net-remove <network-id>
+sudo sentinel --config /etc/sentinel/sentinel.toml asset remove db-01
+```
+
+`--type` 取 `host|network|service|application|other`；`--criticality` 取
+`low|medium|high|critical`。告警入库时按当前资产表/网段富化 `src_asset`/
+`dst_asset`/`asset_group`/`criticality`。资产也通过 WebUI `/assets` 管理。
+
+GeoIP：
+
+```sh
+sudo sentinel --config /etc/sentinel/sentinel.toml geoip show
+sudo sentinel --config /etc/sentinel/sentinel.toml geoip reload
+```
+
+把 `.mmdb` 放入 `geoip.dir`（默认 `/var/lib/sentinel/geoip`）后执行 `geoip reload`
+（或重启 `serve`）。数据库过期超过 `geoip.warning_days`（默认 45 天）会告警。
+
+### 2.4 采集配置渲染
+
+采集配置由 Sentinel 从 `Config` 渲染，不要手改输出文件：
+
+```sh
+sudo sentinel --config /etc/sentinel/sentinel.toml capture render
+# 默认写到 <paths.run_dir>/suricata.yaml；可用 --out/--engine/... 覆盖
+```
+
+## 3. 认证、RBAC 与审计
+
+- 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
+  告警 triage/抑制写）、`viewer`（只读）。`read` scope token 额外压到只读上限。
+- 公开路径只有 `GET /api/v1/health`、`GET /api/v1/openapi.json`、
+  `POST /api/v1/auth/login`，其余 API 都要求认证；未认证 401，越权 403，统一
+  JSON 错误信封。
+- 会话 cookie 为 `HttpOnly; SameSite=Lax`，生产默认 `Secure`（纯 HTTP 本地调试
+  可设 `[auth].cookie_secure=false`）；cookie 认证的写请求需要同源
+  `X-CSRF-Token`。
+- 登录限速按 `(username, client_ip)`：默认 5 次失败/10 分钟锁 5 分钟（429 +
+  `Retry-After`），成功清零，重启清零。
+- HTTP 来源 IP 默认只用连接对端；只有对端落在 `[auth].trusted_proxies` 时才取
+  `X-Forwarded-For` 最右非可信跳。反向代理部署要把代理地址/CIDR 加进
+  `trusted_proxies`，否则审计里是代理 IP。
+- 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用、令牌
+  创建/删除、设置操作、资产/规则写等）。管理员可在 WebUI“设置 → 审计”查询，或
+  使用 API：`GET /api/v1/audit?action=&actor_id=&limit=&cursor=`（仅 admin）。
+  当前没有独立 CLI 审计子命令；排障时可用只读方式查询 SQLite。审计记录没有独立
+  `details` 字段，只有 id/actor/action/object/result/source_ip/created_at。
+
+## 4. 健康巡检
+
+```sh
+# 本机预检：内核/网卡/采集/Suricata/ClickHouse/磁盘/权限/路径
+sudo sentinel --config /etc/sentinel/sentinel.toml doctor
+sudo sentinel --config /etc/sentinel/sentinel.toml doctor --json
+
+# 运行状态、计数器、告警（effective applied 配置 + active secret 只读加载）
+sudo sentinel --config /etc/sentinel/sentinel.toml sensor status
+sudo sentinel --config /etc/sentinel/sentinel.toml sensor status --json
+
+# 只读查看 schema 版本与各表行数（不迁移、不创建 SQLite）
+sudo sentinel --config /etc/sentinel/sentinel.toml schema status
+
+# HTTP 探针（本机）
+curl -fsS http://127.0.0.1:8080/api/v1/health
+```
+
+- `doctor`：`fail` 表示按当前配置无法工作（内核/网卡/Suricata/ClickHouse/磁盘
+  低于 `doctor.min_free_bytes`/路径不可写等）；`warn` 表示能用但生产前应处理
+  （promiscuous、`rmem_max`、权限组写、AF_XDP 回退等）。验收以 **0 fail** 为准，
+  warn 需逐条确认。
+- `sensor status` 会报告 `disk_high`、`clickhouse_unavailable`、`no_events`、
+  `kernel_drops`、`interface_down`、`rule_reload_failed`、`geoip_expired` 等告警；
+  ClickHouse 不可用时输出脱敏错误分类。`/api/v1/sensor` 提供同样的可观测字段
+  （窗口 pps、EVE 延迟、磁盘目标、规则摘要、CH parts/磁盘等）。`bandwidth_bps`
+  与 flow/stream memcap 当前标注 `not_collected`。
+- `schema status` 同时输出 SQLite 与 ClickHouse 迁移版本/表行数；ClickHouse
+  不可达返回非零带脱敏错误。
+
+## 5. 日志与 journald
+
+- `sentinel` 日志写到 **stderr**，由 systemd/journald 收集；日志级别用
+  `SENTINEL_LOG`（优先）或 `RUST_LOG` 控制（默认 `info`）。
+- 单元为 `sentinel.service`，常用：
+
+```sh
+journalctl -u sentinel.service -f
+journalctl -u sentinel.service --since "1 hour ago"
+systemctl status sentinel.service
+```
+
+- `/var/log/sentinel`（`paths.log_dir`）用于 Suricata 渲染配置与 `suricata -T`
+  校验输出；`suricata-log/` 下的日志取决于 Suricata 配置。Sentinel 自身的结构化
+  日志不写该目录，请以 journald 为准。
+- 日志中不会打印 ClickHouse 密码、规则源 `auth_key`、自定义 secret 值或 SQLite
+  内的口令哈希；但排障命令仍不要把 secret 拼进命令行参数。
+
+## 6. 备份与恢复
+
+### 6.1 备份
+
+ClickHouse 需预先配置 `backups.allowed_path` 与暂存目录（见 §8 与
+`RUNBOOK.md`；也可参考仓库内 `deploy/systemd/README.md`，该文件不随发布包分发）。
+默认严格模式要求采集窗口内写入静止
+（建议低写入窗口或停写 `serve`）；不停写在线备份用 `--allow-concurrent-writes`，
+ClickHouse 逐表精确校验降级为 `[N/A]`。
+
+```sh
+sudo /usr/lib/sentinel/scripts/backup.sh \
+    --config /etc/sentinel/sentinel.toml \
+    --out /var/backups/sentinel/backup-$(date -u +%Y%m%dT%H%M%SZ) \
+    --include-pcap
+# 等价于 backup create + backup verify；脚本支持转发 --allow-concurrent-writes 等
+```
+
+备份包目录 `0700`、文件 `0600`，含 SQLite 一致性快照、脱敏配置导出、active
+secrets（**明文**）、ClickHouse 原生 `BACKUP` zip 与可选 PCAP，`manifest.json`
+记录全部哈希、行数/校验和及一致性模式。`backup verify <bundle>` 不需要配置文件。
+
+### 6.2 恢复
+
+```sh
+sudo /usr/lib/sentinel/scripts/restore.sh \
+    --bundle /var/backups/sentinel/backup-<ts> \
+    --config /etc/sentinel/sentinel.toml \
+    --force
+```
+
+恢复会先完整 verify bundle，再预检目标；目标非空必须显式 `--force`（会清空目标
+SQLite、active secrets、受管 `*.pcap.zst`、必要时 DROP 目标 ClickHouse 库）。
+恢复后：
+
+- applied 配置的路径/ClickHouse 库/服务器等**环境字段**覆盖为目标 config 的值；
+  行为配置保留备份值；secret 值来自恢复的 active secret 文件（`700`/`600`）。
+- 生成文件（`suricata.yaml`、`data_dir/generated/*`）不随包恢复，属派生文件，需
+  按需 `capture render` 或下次 settings apply 重新生成。
+- 若目标 ClickHouse 实际密码与恢复的 secret 不一致，请先在 settings 更新 secret
+  再启动 `serve`。
+- 恢复不是跨组件事务：中途失败可能留下部分已恢复数据，需要按报告定位、清理或
+  `--force` 重跑。恢复后运行 `sentinel doctor` 与 `schema status`，再启动服务。
+- 季度恢复演练步骤见 `RUNBOOK.md`；备份不加密、不签名，详见 `KNOWN_ISSUES.md`。
+
+## 7. 升级与回滚
+
+发布包内运维脚本位于 `/usr/lib/sentinel/scripts/`：
+
+```sh
+# 升级（默认 systemd 单元 sentinel；只停/启 Sentinel，不动 Suricata/ClickHouse）
+sudo /usr/lib/sentinel/scripts/upgrade.sh \
+    --new-binary /path/to/sentinel-<new>/bin/sentinel \
+    --config /etc/sentinel/sentinel.toml \
+    --state-dir /var/lib/sentinel/upgrade \
+    --backup-dir /var/lib/sentinel/upgrade/backups \
+    --include-pcap \
+    --clickhouse-server-dir /var/backups/clickhouse \
+    --clickhouse-local-dir /var/backups/clickhouse
+
+# 回滚到上一版二进制（默认保留升级后的数据）
+sudo /usr/lib/sentinel/scripts/rollback.sh \
+    --state-dir /var/lib/sentinel/upgrade \
+    --config /etc/sentinel/sentinel.toml
+
+# 破坏性迁移：连同升级前备份恢复数据
+sudo /usr/lib/sentinel/scripts/rollback.sh \
+    --state-dir /var/lib/sentinel/upgrade \
+    --config /etc/sentinel/sentinel.toml \
+    --restore-backup /var/lib/sentinel/upgrade/backups/pre-upgrade-<ts> \
+    --force
+```
+
+升级流程包含只停 Sentinel、严格备份并 verify、保存旧二进制与 metadata、原子替换、
+`migrate`、启动健康检查、验证（sha256/版本/doctor/配置导出/schema/行数/规则/PCAP）
+以及失败自动回滚旧二进制。新迁移保护默认拒绝纯二进制回滚，提示使用
+`--restore-backup ... --force` 或显式 `--force-schema`。配置回滚在 WebUI 设置页
+（或 `POST /api/v1/settings/rollback`），规则回滚用 `sentinel rules rollback`。
+手动迁移/检查可用 `sentinel migrate [--sqlite-only|--clickhouse-only]` 与
+`sentinel schema status`。完整参数、验证项与限制见 `UPGRADE.md`。
+
+## 8. 安全加固、权限、网络与密钥存储
+
+### 8.1 权限与目录
+
+默认安装布局（详见 `INSTALL.md`）：
+
+- `/etc/sentinel` `root:sentinel-capture 0750`，配置 `0640`，规则覆盖 `0750/0644`。
+- `/var/lib/sentinel` `sentinel:sentinel 0750`；`/var/log/sentinel`
+  `sentinel:sentinel 0750`；`/run/sentinel` `sentinel:sentinel-capture 0750`，
+  systemd `RuntimeDirectory=sentinel`（重启保留）按相同属主重建。
+- `/var/lib/sentinel/pcap/ring` `sentinel:sentinel-capture 0770`（Suricata 组写）；
+  提取的 `/var/lib/sentinel/pcap/flows` 及日期子目录运行时创建/收紧为 `0700`，
+  文件 `0600`，仅 `sentinel` 用户（及 root）可读，`sentinel-capture` 组不可读。
+- `sentinel.service` 以 `User=sentinel`、`Group=sentinel-capture` 运行，清空
+  capability 集合；`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、
+  `NoNewPrivileges=yes`，只写 `/var/lib/sentinel`、`/var/log/sentinel`、
+  `/run/sentinel`。
+- Suricata 若以非 root 的 `suricata` 用户运行，需加入 `sentinel-capture`：
+  `sudo usermod -aG sentinel-capture suricata`，并保持 ring 目录组可写。
+- `[ingest].accept_uids` 生产建议填 `[0]` 或 Suricata 运行 uid，限制可连接 EVE
+  socket 的对端；EVE socket 绑定后 `0660` 并 chown 到 `[suricata].socket_group`。
+
+### 8.2 网络与防火墙
+
+- 默认 `[server].bind = "127.0.0.1:8080"`，只接受本机访问；远程管理请通过
+  TLS 反向代理或受控管理网段，不要把 8080 直接暴露公网。
+- 若必须监听内网地址，在防火墙只放行管理网段；ClickHouse 的 HTTP 8123/原生
+  9000 端口只对 Sentinel 主机开放，不要暴露到不可信网络。
+- 若经反向代理访问，设置 `[auth].cookie_secure = true` 并要求代理转发
+  `X-Forwarded-For`，同时把代理地址/CIDR 写入 `[auth].trusted_proxies`。
+- 出站：规则更新需要访问规则源（https；`allow_insecure_http` 默认 false）、
+  syslog 收集端与 ClickHouse；不需要 Sentinel 自身抓包权限（无
+  `CAP_NET_RAW`/`CAP_NET_ADMIN`）。
+- 安全响应头与 CSP 由服务统一添加（`X-Content-Type-Options: nosniff`、
+  `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`
+  等）；CSP 当前保留 `script-src/style-src 'unsafe-inline'` 以兼容 SvelteKit
+  引导脚本与图表内联样式，后续可收紧（见 `KNOWN_ISSUES.md`）。
+
+### 8.3 密钥存储
+
+- 活动 secret 存放在 `<paths.data_dir>/secrets/active/`（目录 `0700`、文件
+  `0600`，可用 `SENTINEL_SECRET_DIR` 重定位）；草稿在 `secrets/pending/`
+  （apply 成功后才提交到 active）。只读回退可读 `$CREDENTIALS_DIRECTORY`。
+- secret 值**不写入** SQLite、配置版本快照、diff、导出、日志或审计；只记录键名
+  与是否已配置。支持的 secret 键：`storage.clickhouse.password` 与规则源
+  `rules.sources.<name>.auth_key`。
+- 备份包包含 active secret 明文（`0700`/`0600`），备份介质必须访问受控；备份
+  当前不加密、不签名。
+- 不使用系统 keyring/Secret Service 作为主存储：无桌面 session bus、systemd
+  credentials 只读挂载；详见 `KNOWN_ISSUES.md`。
+
+### 8.4 故障处置概要
+
+| 现象 | 首要动作 |
+|---|---|
+| ClickHouse 不可用 | 服务仍运行并把批次写 spool；`/health` 503、`/sensor`/`sensor status` 报 `clickhouse_unavailable`。修好 ClickHouse 后自动重放，检查 spool 清零与告警唯一计数。 |
+| 磁盘高水位/满 | `sensor status` 报 `disk_high`，`doctor` 磁盘 fail；清理旧 PCAP/备份或扩容，确认 spool/提取恢复。 |
+| spool 积压 | 看 `/sensor` 的 spool 文件/字节/backpressure 与 `clickhouse_healthy`；检查 CH 连接/凭据/写入延迟，不要手工删除未重放 spool。 |
+| Suricata 重启/EVE 断开 | `eve_connected` 变 false 后 consumer 会重建监听；恢复后看 `last_event_at` 与 `events_total` 是否前进。 |
+| 坏规则候选 | 更新失败会保留上一 `current` 并记录 `last_update.status=failed`；`sensor status` 报 `rule_reload_failed`，修复源后用 `rules update` 恢复或 `rules rollback`。 |
+| 服务被 kill/崩溃 | 重启服务；SQLite 自带 WAL 与 `integrity_check` 验证，已落 spool 批次会重放，新事件继续入库。 |
+| 磁盘满或异常中断残留 | 清理 `/var/lib/sentinel/backups/clickhouse` 中残留的 `sentinel-backup-*`/`sentinel-restore-*`、目标旁的 `.restore-*` 临时文件，以及 PCAP `tmp/`；确认后再重跑备份/恢复。 |
+
+各场景的实测数字、降级路径与限制见 `RUNBOOK.md` 与仓库内的
+`docs/FAULT_DRILLS.md`。

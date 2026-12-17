@@ -1,0 +1,421 @@
+# Sentinel 运维运行手册（RUNBOOK）
+
+本文面向值守/运维人员，提供日常巡检、启停、备份恢复、升级回滚、故障处置、日志
+指标排查与清理步骤。管理员配置与安全细节见 `ADMIN.md`，升级完整参数见
+`UPGRADE.md`，安装见 `INSTALL.md`，已知限制见 `KNOWN_ISSUES.md`。发布包内文档
+在 `/usr/share/doc/sentinel/`，运维脚本在 `/usr/lib/sentinel/scripts/`。
+
+约定：`$CFG=/etc/sentinel/sentinel.toml`，`$STATE=/var/lib/sentinel/upgrade`，
+`$BACKUPS=/var/lib/sentinel/upgrade/backups`，`$CH_STAGE=/var/backups/clickhouse`。
+示例中的 `<...>` 为占位符，按现场替换；不要将密码写入命令行或持久日志。
+
+## 1. 日常巡检
+
+建议至少每日一次、以及变更/升级后立即执行：
+
+```sh
+# 服务与健康
+systemctl status sentinel.service --no-pager
+curl -fsS http://127.0.0.1:8080/api/v1/health
+sudo sentinel --config "$CFG" doctor
+sudo sentinel --config "$CFG" sensor status
+sudo sentinel --config "$CFG" schema status
+
+# 磁盘、spool、备份目录
+df -h /var/lib/sentinel /var/log/sentinel /var/backups
+du -sh /var/lib/sentinel/spool /var/lib/sentinel/pcap /var/lib/sentinel/backups 2>/dev/null
+
+# 日志（最近错误/告警）
+journalctl -u sentinel.service --since "24 hours ago" -p warning --no-pager
+journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | tail -50
+```
+
+检查要点：
+
+- `/api/v1/health` 应为 `200` 且 `status=ok`、`storage/schema` 正常；503 时看返回
+  的 degraded 组件，并对照 `sensor status`。
+- `doctor` 以 **0 fail** 为准；warn 项逐条确认（promiscuous、`rmem_max`、
+  `netdev_max_backlog`、目录权限、AF_XDP 回退等）。磁盘低于
+  `doctor.min_free_bytes`（默认 10 GiB）为 fail。
+- `sensor status` 的告警列表：`disk_high`（`paths.data_dir` 或
+  `pcap.flows_dir` 使用率 `>= pcap.disk_high_watermark`，默认 0.80）、
+  `clickhouse_unavailable`、`no_events`（10 分钟无事件）、`kernel_drops`、
+  `interface_down`、`rule_reload_failed`、`geoip_expired`；关注 spool
+  文件/字节、`spool_dropped_non_alert`、`spool_write_failures`、
+  `spool_corrupt_files`、`backpressure_count`、`eve_connected`、`eve_lag_ms`。
+- 采集与 EVE：`events_total`/`alerts_total`/`flows_total` 随流量增长；Suricata
+  侧自身丢事件（日志 `events were dropped due to slow or disconnected socket`）
+  Sentinel 无法计数，需同时看 Suricata 日志与 stats。
+- 规则源：`sentinel rules status` 与 `/rules` 页看 `last_update`、
+  `consecutive_failures`、`next_retry`、`last_error`；URLhaus 旧地址 410 时需
+  提供带 Auth-Key 的导出来源或禁用该源。
+- GeoIP：`sentinel geoip show` 看数据库是否过期（默认 45 天告警）。
+
+## 2. 启动、停止与重启
+
+```sh
+sudo systemctl start sentinel.service       # 启动
+sudo systemctl stop sentinel.service        # 停止（优雅退出：排空队列/落盘 spool/syslog 6s 预算）
+sudo systemctl restart sentinel.service     # 重启
+sudo systemctl enable sentinel.service      # 开机自启
+sudo systemctl disable --now sentinel.service
+```
+
+- 升级/备份脚本只操作 Sentinel，不停止 Suricata 和 ClickHouse。需要停写做严格
+  一致性备份时，先 `systemctl stop sentinel`，或安排低写入窗口。
+- 重启会重新加载 applied 配置；bootstrap 键（`paths.*`、`bind`、`sqlite.path`、
+  `suricata.*` 等）只能在配置文件中修改后重启生效。Suricata 单元与 drop-in 修改
+  后执行 `sudo systemctl daemon-reload`。
+- `require_auth=false` 仅本地开发使用，生产保持 `true`；`sentinel serve` 启动日志
+  会给出 warn 提示。
+- 检查运行中配置：`curl -fsS http://127.0.0.1:8080/api/v1/settings`（admin）或
+  WebUI“设置”；CLI `config check` 只校验文件，不启动服务。
+
+## 3. 备份与恢复
+
+### 3.1 前置：ClickHouse 备份暂存目录
+
+ClickHouse 26.8 要求暂存目录位于服务端配置 `backups.allowed_path` 内（另见
+仓库内 `deploy/systemd/README.md` 的备份/恢复权限一节，不随发布包分发）。
+默认暂存目录 `<data_dir>/backups/clickhouse`（可
+用 `--clickhouse-server-dir`/`--clickhouse-local-dir` 分开指定容器内路径与宿主机
+路径），需预先存在且：
+
+- ClickHouse 服务用户可写；
+- `sentinel` 运行用户可读、可删（备份归档读回、恢复临时 zip 写入 0644 后立即
+  删除）。
+
+```xml
+<!-- /etc/clickhouse-server/config.d/backups.xml -->
+<clickhouse>
+  <backups>
+    <allowed_path>/var/backups/clickhouse</allowed_path>
+  </backups>
+</clickhouse>
+```
+
+改完重启 ClickHouse 并确认目录权限/ACL。若放在 `/var/backups/clickhouse`，把该
+路径传给脚本的 `--clickhouse-server-dir`/`--clickhouse-local-dir` 并确保
+`/etc/clickhouse-server` 侧可访问同一路径。
+
+### 3.2 创建与校验备份
+
+推荐低写入窗口或停写 `serve` 时运行严格模式（默认 `consistency=strict`）：
+
+```sh
+sudo /usr/lib/sentinel/scripts/backup.sh \
+    --config "$CFG" \
+    --out /var/backups/sentinel/backup-$(date -u +%Y%m%dT%H%M%SZ) \
+    --include-pcap \
+    --clickhouse-server-dir "$CH_STAGE" \
+    --clickhouse-local-dir "$CH_STAGE"
+
+# 等价手工步骤：
+sudo sentinel --config "$CFG" backup create --out <bundle> --include-pcap
+sudo sentinel backup verify <bundle>       # 不需要 --config，可离线校验
+```
+
+- 包内含 SQLite 在线一致性快照（`VACUUM INTO`）、脱敏配置导出、active secrets
+  （明文、`0700`/`0600`）、ClickHouse 原生 `BACKUP` zip、可选提取 PCAP 与
+  `manifest.json`（全部文件哈希、SQLite/CH schema/行数/校验和、一致性模式）。
+- 严格模式在采集前后校验 SQLite/配置/密钥/PCAP/ClickHouse 元数据无并发变化，
+  检测到变化最多重试 3 次后失败；需要不停写在线备份时加
+  `--allow-concurrent-writes`（manifest 标 `concurrent`，恢复时 ClickHouse
+  逐表精确校验标 `[N/A]`）。
+- 备份包目录 `0700`/文件 `0600`；`config export` 与日志不打印 secret。备份输出
+  不要覆盖已有非空目录；输出目录应放受控本地盘/加密存储，并限制为 `sentinel`
+  可读。备份不加密、不签名。
+- 保留策略由运维管理：参考 `UPGRADE.md` 与业务 RPO，清理旧 bundle 时保留足够
+  副本并同步更新权限；`upgrade.sh` 的 `previous/` 历史不自动清理。
+
+### 3.3 恢复与恢复演练
+
+```sh
+# 先校验备份包（离线亦可）
+sudo sentinel backup verify <bundle>
+
+# 恢复到当前目标（目标 SQLite/secrets/PCAP/CH 库非空时需 --force）
+sudo /usr/lib/sentinel/scripts/restore.sh \
+    --bundle <bundle> \
+    --config "$CFG" \
+    --clickhouse-server-dir "$CH_STAGE" \
+    --clickhouse-local-dir "$CH_STAGE" \
+    --force
+
+# 恢复后检查，再启动服务
+sudo sentinel --config "$CFG" doctor
+sudo sentinel --config "$CFG" schema status
+sudo systemctl start sentinel.service
+curl -fsS http://127.0.0.1:8080/api/v1/health
+```
+
+恢复语义与注意：
+
+- `restore.sh` 先 `backup verify` 再调用 `backup restore`；`--force` 会清空目标
+  SQLite 及 sidecar、active/pending secrets 平面文件、受管 `*.pcap.zst` 与
+  `tmp/`，并在目标 ClickHouse 库存在表时 `DROP DATABASE` 后重建。危险路径
+  （`/`、`..`、symlink、受保护配置根等）会被拒绝。
+- applied 配置的**环境字段**（`paths.*`、SQLite 路径、ClickHouse
+  url/database/user/spool、PCAP/rules/geoip/server/suricata 路径）会覆盖为目标
+  config 的值；行为配置保留备份值；secret 值来自恢复的 active secret，当前
+  pending 不恢复。
+- 若目标 ClickHouse 实际密码与恢复 secret 不同，先通过设置导入/API 更新 secret
+  再启动 `serve`；恢复后生成文件（`run_dir/suricata.yaml`、
+  `data_dir/generated/*`）不随包恢复，需 `capture render` 或下次 settings apply
+  重新生成。
+- 恢复不是跨组件事务；中途失败可能留下部分已恢复数据，按报告失败项处理，必要时
+  清理/`--force` 重跑。进程被强杀可能留下暂存目录临时 zip 或目标旁 `.restore-*`
+  临时文件（见 §7 清理残留）。
+
+**季度恢复演练（建议步骤）**：
+
+1. 在隔离目录/临时环境准备一份最新备份（或复制现有 bundle），不指向生产配置。
+2. 用干净的临时 SQLite/PCAP/secret 目录和临时 ClickHouse 库（或测试容器）按
+   `backup verify` → `restore --force` 演练；核对恢复报告全部 `[ OK ]`、SQLite
+   表行数、ClickHouse 表行数/校验和、active secret 权限、PCAP 哈希与 `pcap.path`
+   重定基结果。
+3. 启动临时 `sentinel serve` 冒烟 `/health`、`/alerts`、`/settings`，确认配置版本
+   与规则 `current` 正确后清理临时资源。
+4. 记录演练日期、备份版本/一致性模式、耗时、失败与修复项。仓库的
+   `scripts/backup-drill.sh` 是自动化端到端演练脚本（临时 ClickHouse 容器、独立
+   库、退出清理，不碰生产服务/主库），仅用于开发/验收环境；生产演练不要直接运行
+   或自行隔离到等价环境。
+
+## 4. 升级与回滚
+
+完整参数、验证项与限制见 `UPGRADE.md`；这里给出值守最短路径：
+
+```sh
+# 1) 升级（systemd 模式；如需连同 PCAP 备份加 --include-pcap）
+sudo /usr/lib/sentinel/scripts/upgrade.sh \
+    --new-binary /path/to/sentinel-<new>/bin/sentinel \
+    --config "$CFG" --state-dir "$STATE" --backup-dir "$BACKUPS" \
+    --include-pcap \
+    --clickhouse-server-dir "$CH_STAGE" --clickhouse-local-dir "$CH_STAGE"
+
+# 2) 检查报告
+sudo cat "$STATE"/upgrade-*.json | tail -n 40   # ok=true/checks/rollback
+
+# 3) 回滚二进制（默认保留升级后的数据；若升级应用了新迁移会要求恢复备份）
+sudo /usr/lib/sentinel/scripts/rollback.sh \
+    --state-dir "$STATE" --config "$CFG"
+
+# 4) 破坏性迁移后的数据回滚
+sudo /usr/lib/sentinel/scripts/rollback.sh \
+    --state-dir "$STATE" --config "$CFG" \
+    --restore-backup "$BACKUPS/pre-upgrade-<ts>" --force \
+    --clickhouse-server-dir "$CH_STAGE" --clickhouse-local-dir "$CH_STAGE"
+```
+
+- 升级脚本自动执行严格备份 + `backup verify`、保存旧二进制/metadata、原子替换、
+  `migrate`、健康验证、`doctor` 与数据/配置/规则/PCAP 校验；任一步失败默认自动
+  恢复旧二进制并重启旧服务，`--no-auto-rollback` 保留现场并打印可执行回滚命令。
+- 升级/回滚互斥锁在 `<state-dir>/.upgrade-rollback.lock`；失败报告写
+  `upgrade-<ts>.json`/`rollback-<ts>.json`（0600）。
+- 配置回滚：WebUI 设置 → 版本历史选择旧版回滚，或
+  `POST /api/v1/settings/rollback {"version": <旧版本>}`；规则回滚：
+  `sudo sentinel --config "$CFG" rules rollback`。
+- 迁移只做向前兼容；`migrate` 可单独执行（`--sqlite-only`/`--clickhouse-only`），
+  `schema status` 只读核对。旧版 metadata 无 `schema_before/after` 时无法检测
+  新迁移，运维需自行确认兼容性。
+- 手动/`--no-auto-rollback` 后若已停止服务且需要回退，先确认 `<state-dir>/previous/
+  latest.json` 与旧二进制 sha256，再运行 `rollback.sh`；需要连同数据回到升级前时
+  用 `--restore-backup <升级前 bundle> --force`。
+
+## 5. 故障场景处置
+
+下表对应仓库内 `docs/FAULT_DRILLS.md`（不随发布包分发）的 7 个实测场景（2026-12-16 在测试服务器实测
+全部 PASS；`disk-full` 另有强制降级路径验证）。生产处置以现场证据为准，不把演练
+等同于真实 SPAN/Suricata 全链路。
+
+| 场景（对应演练） | 现场迹象 | 处置步骤 | 恢复判据 | 演练证据要点 |
+|---|---|---|---|---|
+| ClickHouse 不可用（`clickhouse-down`） | `/health` 503 degraded、`/api/v1/sensor` 与 `sensor status` 报 `clickhouse_unavailable`、告警查询 503 `clickhouse is unavailable`、spool 文件增加 | 1) 查 ClickHouse 服务/容器与网络/凭据（不要改 `serve` 凭据，除非确认要改）；2) 保持 Sentinel 运行，writer 会把批次落 spool；3) 重启/修好 CH；4) 观察 `replayed_batches`、spool 清零与 `uniqExact(alert_id)` | CH ping/必需表就绪；`/health` 200；spool `files=0`/`bytes=0`；告警不丢不重 | 停 CH 后 spool 3 文件 14805 字节、恢复后 `replayed_batches=3`、告警 10 条唯一 10；flow/dns/http 逐表等于注入数 |
+| 磁盘高水位/满（`disk-full`） | `sensor status`/API `disk_high`、`doctor` disk fail；满盘时 PCAP 提取失败、SQLite `database or disk is full`、`config export` ENOSPC、spool 写失败 | 1) `df -h /var/lib/sentinel /var/lib/sentinel/pcap`；2) 清理旧 PCAP/备份/日志或扩容；3) >=85% 时 PCAP retention 会按投影用量删除最旧 `*.pcap.zst`，满盘时确认 `pcap.extraction_failures`/`spool.write_failures` 计数；4) 空间恢复后重启/确认 spool 落盘与 CH 重放 | 使用率低于水位；`disk_high` 消失；`doctor` disk pass；SQLite `PRAGMA integrity_check=ok`；恢复后告警唯一计数一致 | 32 MiB tmpfs 真实填到 85.01%/100%：retention 删除最旧 1 个 2 MiB 文件后 78.89%；满盘时提取失败 1、spool 写失败 1、SQLite 完好；释放后 spool 2 条入库且唯一，重启 CH 后总数 3 唯一 3 |
+| spool 积压/背压（`spool-backpressure`） | spool 文件数/字节接近上限；`spool.dropped_non_alert` 增长；`spool.backpressure_count>0`；损坏文件被隔离为 `*.bad` 并计入 `spool.corrupt_files` | 1) 先恢复 ClickHouse 写入（根因优先）；2) 不要手工删除当前 spool 文件（会丢未重放批次）；3) 如需清理 `.bad` 损坏文件先确认已隔离并保留排障记录；4) 观察 `replayed_batches` 与告警唯一性 | spool 排空；告警全部入库且唯一；非告警按策略丢弃有计数 | 满 spool 时旧 flow 文件被逐出、`dropped_non_alert=5`、第 4 条告警触发 `backpressure_count=1`；恢复后告警 6 条唯一 6、`corrupt_files=1` 不影响后续 |
+| Suricata 重启/EVE 断开（`suricata-restart`） | `eve_connected` true→false；`last_event_at` 停滞；Suricata 日志断连/丢事件 | 1) 查看 Suricata 服务/日志与 EVE socket 是否存在；2) consumer 会自动重建监听 socket，无需重启 Sentinel（若异常再重启）；3) 重连后确认 `events_total`/`last_event_at` 前进；4) 注意 Suricata 自身慢 socket 丢事件不计数，需查 Suricata 日志 | `eve_connected=true`、`last_event_at` 推进、新告警入库 | 删除 socket+断开后 `eve_connected=false` 并重建；重连 `events_total=8`、`last_event_at` 前进，alerts=4 唯一 4 |
+| 服务被 kill/崩溃（`service-kill`） | 进程退出；systemd 重启；`journalctl` 可见异常/启动日志 | 1) 确认退出原因（OOM/信号/崩溃日志）；2) 重启服务；3) 已落 spool 的批次在 CH 恢复后重放；4) 验证 SQLite `PRAGMA integrity_check`、告警唯一计数；5) SIGKILL 会丢尚未落 spool/未提交的内存数据，属于边界 | 服务 healthy、SQLite ok、已提交+已落 spool 不丢不重、新事件继续入库 | SIGKILL 两轮：spool 中 `alerts=4 flows=2` 完好，重启+恢复 CH 后 alerts=11 唯一 11；SIGTERM 优雅退出尾部落盘 3 条并重放至 14 唯一 14 |
+| 坏规则候选（`bad-rules`） | 规则更新失败、`last_update.status=failed`、`consecutive_failures` 增长、`sensor status` 报 `rule_reload_failed`；`rules status` 的 `current` 仍指上一 accepted | 1) 看 `rules status --json` 与源 `last_error`，确认是 `suricata -T` 拒绝还是 reload/stats 失败（坏候选会自动回滚，不要手改 `current`）；2) 修上游/源配置或禁用问题源；3) 重新 `rules update`；4) 需要时 `rules rollback` 切回上一 accepted | `current` 可用且 `suricata -T` 通过；`consecutive_failures=0`；`rule_reload_failed` 消失；`rule_updates` 记录成功 | 未知关键字候选被真实 `suricata -T` 拒绝、`current` 保留 V1；reload 拒绝后候选版本被删、`current` 仍 V1；恢复后 rule_sids=3、失败计数清零 |
+| SPAN 单方向/单向事件（`span-unidirectional`） | 只有单向 EVE（`pkts_toclient=0`/仅 request）；或 SPAN 镜像配置错误导致流量缺失 | 1) 用 `tcpdump`/Suricata stats 确认 SPAN 双向与 DMZ/内网端口镜像配置；2) 确认 `capture.interface`/promisc；3) Sentinel 对合成单向事件不会崩溃且能入库，但真实 SPAN 需在 P5 环境验证；4) 单向缺失导致检测盲区时修交换机/分光/TAP 配置 | 双向流量可见、事件/告警正常入库、`parse_errors=0` | 合成单向 EVE 10 条：`events_total=10`、alerts=2/flows=2/dns=2/http=2、`parse_errors=0`；真实 SPAN 未验证 |
+
+补充：`disk-full` 演练在无 user namespace/tmpfs 能力时走 DEGRADED fallback
+（降低水位触发 `disk_high` + 不可写 spool 权限模拟），只验证 `spool.write_failures`、
+进程存活与恢复权限并重启 CH 后最终入库 2 条且唯一，不等价于真实 85%/100%；
+完整实测以主路径为准。
+
+## 6. 日志、指标与排障命令
+
+### 6.1 日志
+
+```sh
+journalctl -u sentinel.service -f
+journalctl -u sentinel.service --since "1 hour ago" | grep -iE "error|warn|panic|failed"
+journalctl -u suricata.service --since "1 hour ago" -p warning
+# 临时提高日志级别（不改单元）：编辑 drop-in 或
+sudo systemctl set-environment SENTINEL_LOG=debug   # 仅对新启动进程生效，排障后恢复
+```
+
+- Sentinel 日志写 stderr → journald；`SENTINEL_LOG`（优先）或 `RUST_LOG` 选择过滤
+  级别（默认 `info`）。`/var/log/sentinel/suricata-log/` 是 Suricata 渲染配置/
+  `suricata -T` 相关目录，不是 Sentinel 主日志。
+- 日志中不会打印 secret/密码/明文 token；如发现请按安全事件处理并检查配置。
+
+### 6.2 指标与查询
+
+- HTTP 探针：`GET /api/v1/health`（公开，2s 预算）、`GET /api/v1/sensor`（需认证，
+  窗口 pps、EVE 延迟、队列/spool、磁盘目标、规则/告警摘要、CH parts/disks 等）、
+  `GET /api/v1/dashboard`。
+- CLI：`sentinel sensor status --json` 给出口径与告警；`sentinel schema status`
+  给 SQLite/ClickHouse schema 与行数；`sentinel config export --format toml` 核实
+  applied 配置。
+- 应用健康抖动：共享/高负载主机上 `/api/v1/health` 的 2s ClickHouse 探针可能瞬时
+  503 degraded，而 `/api/v1/sensor` 与数据面健康；排障时结合
+  `sensor status`/`/sensor` 与 ClickHouse 行数，不要仅凭单次 health 503 判死。
+- 常用只读 ClickHouse 查询（按实际库名/用户；不要把密码写进命令行，可用
+  `--ask-password` 或受保护的客户端配置）：
+
+```sh
+clickhouse-client --host 127.0.0.1 --query \
+  "SELECT table, sum(rows) AS rows, sum(bytes_on_disk) AS bytes FROM system.parts WHERE active AND database='sentinel' GROUP BY table ORDER BY table"
+clickhouse-client --query "SHOW TABLES FROM sentinel"
+clickhouse-client --query "SELECT * FROM sentinel.schema_migrations ORDER BY version"
+```
+
+### 6.3 排障命令清单
+
+```sh
+# 进程/端口/socket
+systemctl status sentinel.service suricata.service clickhouse-server.service --no-pager
+ss -ltnp | grep -E ':8080|:8123|:9000'
+ls -l /run/sentinel/eve.sock /run/suricata/suricata-command.socket 2>/dev/null
+stat -c '%a %U:%G %n' /run/sentinel /var/lib/sentinel /var/lib/sentinel/pcap /var/lib/sentinel/pcap/flows
+
+# 配置/规则/GeoIP/模式
+sudo sentinel --config "$CFG" config check
+sudo sentinel --config "$CFG" rules status --json
+sudo sentinel --config "$CFG" geoip show
+sudo sentinel --config "$CFG" schema status --json
+
+# SQLite 完整性（只读）
+sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'PRAGMA integrity_check;'
+sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'SELECT id, action, result, source_ip, created_at FROM audit_log ORDER BY id DESC LIMIT 20;'
+
+# Suricata 规则/捕获
+sudo suricata -T -c /run/sentinel/suricata.yaml -S /var/lib/sentinel/rules/current/sentinel.rules
+```
+
+若 ClickHouse 鉴权失败：核对 `/etc/sentinel/sentinel.toml`（或 settings applied
+配置）与 `secrets/active/storage-clickhouse-password`（secret 文件名由键
+`storage.clickhouse.password` 按 slug 规则转换，规则源 `auth_key` 同理）；
+`sentinel sensor status` 会给出脱敏错误分类（authentication/connection/schema/
+timeout/query）。SQLite
+`-wal` 缺失 `-shm` 或只有 `-shm` 时会降级回退，不创建 sidecar。
+
+## 7. 清理残留
+
+正常退出会清理临时资源；异常中断（SIGKILL、断电、满盘）可能留下：
+
+- ClickHouse 备份/恢复暂存目录中的 `sentinel-backup-*`、`sentinel-restore-*`
+  临时 zip/目录（确认没有正在运行的备份/恢复后删除）；
+- 恢复/升级目标旁的 `.restore-*` 临时文件（`sentinel backup restore` 使用同目录
+  随机临时文件，正常失败会清理）；确认无运行进程后删除；
+- PCAP 提取 `flows_dir/tmp/` 下残缺文件与半成品（retention 会管理受管文件，手工
+  清理前确认归属）；
+- 演练/验证脚本残留（仅在测试环境）：`/tmp/sentinel-*`、`sentinel-e2e-run-*`、
+  `sentinel-p4-*` 临时目录、匹配 `sentinel_p4_*`/`sentinel_p3_e2e_*` 的测试
+  ClickHouse 库、测试进程（`sentinel serve`、`soak_load.py`、`fault_eve.py` 等）。
+  清理时先确认不是生产进程/库；测试库只允许匹配固定前缀且不要碰主库 `sentinel`；
+  临时容器名如 `sentinel-p4-*` 用 `docker ps -a` 确认后删除；
+- 升级留下的旧 `previous/<ts>` 与旧备份 bundle：按保留策略手动清理，保留最近
+  可回滚版本；清理后确认 `<state-dir>/previous/latest.json` 仍指向存在的旧二进制。
+
+清理后复跑 `doctor`/`sensor status`/`health` 与 `df -h` 确认恢复。
+
+## 8. 紧急恢复与回滚
+
+按影响面从大到小选择：
+
+1. **服务起不来、升级验证失败**：`upgrade.sh` 默认自动回滚旧二进制并重启；若用
+   `--no-auto-rollback` 或自动回滚失败，查看 `<state-dir>/upgrade-<ts>.json` 的
+   `failure`/`rollback.error`，手动执行报告给出的
+   `scripts/rollback.sh --state-dir ...` 命令（或按 `UPGRADE.md` §5 加
+   `--restore-backup ... --force`）。
+2. **需要回到升级前数据**：`rollback.sh --restore-backup <bundle> --force` 换回旧
+   二进制并恢复数据；恢复失败脚本不启动服务、保留现场，先按报告排障再重试。
+3. **配置/规则改坏**：
+   - 配置：WebUI 设置回滚或 `POST /api/v1/settings/rollback {"version": N}`；若
+     服务无法启动，`sentinel config check` 定位错误，必要时用 `--config` 指向
+     已知良好文件/恢复 `backup restore` 的配置导出后启动；
+   - 规则：`sentinel rules rollback`；Suricata 未运行时切回后下次启动生效。
+4. **数据目录损坏/误删**：停 `sentinel.service`（保持 Suricata/ClickHouse 按需），
+   用最近通过 `backup verify` 的 bundle 执行 `restore.sh --force`，核对
+   `doctor`/`schema status`/`/health` 后启动。
+5. **磁盘满导致无法启动/迁移**：先释放空间（清理旧备份/PCAP/日志或扩容），确认
+   spool 可写与 `PRAGMA integrity_check=ok`，再重启服务；必要时 `sentinel migrate`
+   幂等补齐迁移。
+6. **ClickHouse 损坏/目标库误删**：保持 Sentinel 运行（告警继续落 spool，注意 spool
+   上限与磁盘），修复或用 `backup restore --force` 重建 CH 库后再让 spool 重放；
+   恢复前确认 spool 未被清空。
+
+任何人工操作前先保留现场证据（`journalctl` 日志、报告 JSON、`schema status`、
+`config export` 脱敏输出、备份 bundle），变更后再用 `doctor`/`sensor status`/
+`health` 与数据唯一计数确认。
+
+## 9. 容量与稳定性验证
+
+P4 稳定性脚本在开发/验收环境验证过 600s soak 与合成 EVE 容量 smoke（详见仓库内
+`docs/STABILITY.md`，不随发布包分发）。源命令如下（在已同步仓库、具备 Rust 工具链、
+ClickHouse 可达且能写测试库的环境执行；使用独立测试库前缀，不碰主库）：
+
+```sh
+# 600s 缩短版稳定性（实际 P4 验证参数）
+SOAK_CH_PASSWORD='<test-ch-password>' \
+  SOAK_DURATION_SECONDS=600 SOAK_RATE=50 \
+  SOAK_SAMPLE_INTERVAL_SECONDS=10 SOAK_CH_COUNT_INTERVAL_SECONDS=60 \
+  SOAK_DRAIN_TIMEOUT_SECONDS=120 \
+  bash scripts/soak.sh
+
+# 合成 EVE 容量 smoke（默认 100/500/1000/2500 ev/s × 15s）
+SOAK_CH_PASSWORD='<test-ch-password>' bash scripts/perf-smoke.sh
+
+# 离线自检
+bash scripts/soak.sh --self-test && bash scripts/perf-smoke.sh --self-test
+```
+
+- 脚本需要 `scripts/lib/soak_load.py`、`fixtures/eve/*.jsonl` 等仓库内容；创建
+  随机 0700 临时目录、临时配置/用户/token，使用 `sentinel_p4_soak_*` 独立库并在
+  退出时 drop/校验删除、清理临时目录。密码来自环境变量并写入 0600 临时文件，
+  不进 argv/进程环境；不要用生产库或主库名。
+- 报告写 `target/soak/soak-report.json`、`soak-summary.txt`、
+  `perf-smoke-report.json`、`perf-smoke-summary.txt`（含采样、内存斜率、逐表
+  计数/唯一数、cleanup 结果）。内存判据与 PASS 条件见脚本 `--help` 与
+  `docs/STABILITY.md` §6。
+- **PLAN 24 小时稳定性尚未在当前会话跑满**（只跑了 600s 缩短版）。P5 必须在目标
+  硬件 + release 发布二进制上运行完整 24h：
+
+```sh
+# P5：默认 SOAK_DURATION_SECONDS=86400、SOAK_RATE=50
+SOAK_CH_PASSWORD='<test-ch-password>' SOAK_REPORT_DIR=target/soak-24h \
+  bash scripts/soak.sh
+# 同时建议监控/确认：磁盘 24h 用量与日志轮转、CH TTL/merge/磁盘水位、
+# SQLite WAL/volume、内存斜率与 VmHWM、queue/spool 峰值、逐表 0 丢失 0 重复、
+# 优雅停止与 cleanup。保留 soak-report.json 与摘要，失败项按报告排障后重跑。
+```
+
+- **300 Mbps 线速与真实 SPAN/Suricata 解码尚未验证**：`perf-smoke.sh` 的合成 EVE
+  事件/s（默认最高 2500 target/2466.67 achieved，探针 10000 target/9600
+  achieved）不是网络 Mbps，不能替代 PLAN §8.1。P5 在带 SPAN/TAP 与真实 Suricata
+  8 的测试环境执行：
+
+  1. 用 release 二进制与目标规格主机（或等价环境），配置真实 SPAN 双向镜像与
+     Suricata 8，确认 `capture`/promisc/接口与规则集；
+  2. 按 PLAN §8.1 注入/回放 300 Mbps 流量（真实链路或流量发生器），持续足够长
+     时间，期间记录 `kernel_drops`、Suricata stats/丢事件日志、Sentinel
+     `events_total`/`alerts_total`/queue/spool、`eve_lag_ms`、ClickHouse 写入
+     延迟与磁盘/CPU/内存、PCAP 提取与 ring 压力；
+  3. 验证 0 丢失/0 重复或量化丢弃并记录原因，保存测试参数与报告；
+  4. 真实 SPAN 单向/双向对照、真实 Suricata 重启/坏规则/reload 行为一并覆盖
+     （见 `docs/FAULT_DRILLS.md` 的未验证项）。
+
+- P5 发布前还应在目标硬件用 release 二进制重跑 `soak.sh`/`perf-smoke.sh`，并在
+  真实 systemd 主机做一次安装/升级/回滚演练（见 `KNOWN_ISSUES.md`）。
