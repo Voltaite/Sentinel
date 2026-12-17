@@ -1,0 +1,5 @@
+config check: configuration /tmp/opencode/sentinel-uat.fPvDPQ/sentinel.toml is valid
+doctor: 8 checks, 5 ok, 3 warn, 0 fail (0 fail required; warns recorded)
+  WARN capture: engine af-packet (always available); lo is promiscuous; net.core.rmem_max=16777216; net.core.netdev_max_backlog=8192; no rendered Suricata config at /tmp/opencode/sentinel-uat.fPvDPQ/run/suricata.yaml; run `sentinel capture render`
+  WARN clickhouse: database sentinel_uat_8c82a6040b is missing 10 table(s): alerts, dns, flows, flows_1m, http, pcap, rule_sources, rule_updates, sensor_stats, tls; `sentinel pcap replay` migrates first
+  WARN permissions: writable: /tmp/opencode/sentinel-uat.fPvDPQ/data, /tmp/opencode/sentinel-uat.fPvDPQ/log, /tmp/opencode/sentinel-uat.fPvDPQ/run, /tmp/opencode/sentinel-uat.fPvDPQ/pcap, /tmp/opencode/sentinel-uat.fPvDPQ/data/spool; cannot confirm Suricata can write /tmp/opencode/sentinel-uat.fPvDPQ/pcap/ring (mode 0700, owner 1000:1000, sentinel uid Some(1000)); add Suricata to the owning group and grant group write (e.g. sentinel-capture)

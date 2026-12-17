@@ -1,0 +1,51 @@
+{
+  "current_version": null,
+  "enabled": false,
+  "rules": 0,
+  "sources": [
+    {
+      "consecutive_failures": 0,
+      "enabled": true,
+      "last_success": null,
+      "message": null,
+      "name": "et/open",
+      "next_retry": null,
+      "rules": 0,
+      "status": "unknown",
+      "url": "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz"
+    },
+    {
+      "consecutive_failures": 0,
+      "enabled": true,
+      "last_success": null,
+      "message": null,
+      "name": "abuse.ch/feodotracker",
+      "next_retry": null,
+      "rules": 0,
+      "status": "unknown",
+      "url": "https://feodotracker.abuse.ch/downloads/ipblocklist.csv"
+    },
+    {
+      "consecutive_failures": 0,
+      "enabled": true,
+      "last_success": null,
+      "message": null,
+      "name": "abuse.ch/urlhaus",
+      "next_retry": null,
+      "rules": 0,
+      "status": "unknown",
+      "url": "https://urlhaus.abuse.ch/downloads/rules/"
+    },
+    {
+      "consecutive_failures": 0,
+      "enabled": true,
+      "last_success": null,
+      "message": null,
+      "name": "abuse.ch/sslbl-ja3",
+      "next_retry": null,
+      "rules": 0,
+      "status": "unknown",
+      "url": "https://sslbl.abuse.ch/blacklist/ja3_fingerprints.rules"
+    }
+  ]
+}

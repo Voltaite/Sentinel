@@ -1,0 +1,9 @@
+OK api auth: unauthenticated API rejected (401), health public (200); viewer read-only: alerts 200, settings 403, triage write 403; analyst blocked from settings writes (403); admin cookie write without CSRF rejected (403 csrf_failed)
+OK api alerts: alert_id=17031242752483709275 list/detail/related/timeline (timeline kinds=flow,alert)
+OK api triage: alert 17031242752483709275 acknowledged + note persisted + alert.state audit, viewer write 403
+OK api dashboard: total_alerts=1 event_types=1 sankey_nodes=4 sankey_links=3
+OK api assets: asset uat-web id=e29e8d21-698c-4518-bb7d-92d12bb9b2c1 group=uat-dmz cidr=198.51.100.0/24 listed
+OK api rules: status 0 rules, four sources present
+CLI rules status: current=None; four sources=['abuse.ch/feodotracker', 'abuse.ch/sslbl-ja3', 'abuse.ch/urlhaus', 'et/open']
+OK api settings: apply v1=45, apply v2=60, rollback v3=45 (source_version=1)
+OK API suite complete (restart-phase persistence/asset checks are in step h)

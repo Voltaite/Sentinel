@@ -1,0 +1,10 @@
+{
+  "applied_runtime": [
+    "pcap.max_bytes",
+    "pcap.per_flow_max_bytes"
+  ],
+  "needs_restart": [],
+  "pcap_max_bytes": 1,
+  "pcap_per_flow_max_bytes": 1,
+  "version": 4
+}

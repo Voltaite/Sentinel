@@ -1,0 +1,70 @@
+{
+  "apply_v1": {
+    "applied_runtime": [
+      "pcap.retention_days"
+    ],
+    "files": [
+      {
+        "path": "/tmp/opencode/sentinel-uat.fPvDPQ/run/suricata.yaml",
+        "sha256": "a561d9ac2838150ee0d4f153fb0c629f336d4ab543fd9a3ff5457bb358ba9e5b"
+      },
+      {
+        "path": "/tmp/opencode/sentinel-uat.fPvDPQ/data/generated/rules-include.yaml",
+        "sha256": "e9ccdb46f156af851bfbb74d34299c6b49dadf9bb1574f8337de21770095045a"
+      },
+      {
+        "path": "/tmp/opencode/sentinel-uat.fPvDPQ/data/generated/retention-policy.json",
+        "sha256": "88e379bc463d79812de6dada8cb8f10fde5c3861381a1fe5b4990a6ee30f3052"
+      },
+      {
+        "path": "/tmp/opencode/sentinel-uat.fPvDPQ/data/generated/syslog.json",
+        "sha256": "a6356acbde33b90224dd7e5491a2b9a89669c41513b4b15abe34b91cef375362"
+      },
+      {
+        "path": "/tmp/opencode/sentinel-uat.fPvDPQ/data/generated/sentinel.toml",
+        "sha256": "1c51f0eadf620291887d45e8930ba3f3c336ba451d5011130e330232082ccf15"
+      }
+    ],
+    "needs_restart": [],
+    "needs_restart_asserted_empty": true,
+    "status": "applied",
+    "version": 1
+  },
+  "apply_v2": {
+    "status": "applied",
+    "version": 2
+  },
+  "initial": {
+    "applied_version": null,
+    "pcap_max_bytes": 1073741824,
+    "pcap_retention_days": 90
+  },
+  "retention_policy_after_rollback": "45",
+  "rollback_v3": {
+    "applied_runtime": [
+      "pcap.retention_days"
+    ],
+    "needs_restart": [],
+    "source_version": 1,
+    "status": "applied",
+    "version": 3
+  },
+  "snapshot_v1": {
+    "config_toml_len": 3299,
+    "files": 5,
+    "password_sanitized": true,
+    "secret_keys": [
+      "storage.clickhouse.password"
+    ],
+    "version": 1
+  },
+  "versions_after_rollback": {
+    "1": "superseded",
+    "2": "superseded",
+    "3": "applied"
+  },
+  "versions_before_rollback": {
+    "1": "superseded",
+    "2": "applied"
+  }
+}

@@ -1773,3 +1773,76 @@
   真实 root live systemd 安装/升级/回滚、Docker 完整 ClickHouse/Suricata 服务
   链路、GeoIP `.mmdb` fixture（对应 ci geoip stage 无环境时 SKIP）。这些均为
   UAT 验证项，未经 UAT 不视为已通过。
+
+## P5 验收交付（B 片：UAT 执行包与自动 smoke）
+
+- **交付物**：`docs/UAT.md`（中文 UAT 执行包：角色/时长/环境限制、证据约定、
+  发布包校验、a–k 分步命令与判据、自动/人工边界、M1–M9 真实环境步骤（含 5 天
+  每日检查模板/24h/300 Mbps/systemd/Docker/GeoIP）、PLAN §14 全部 27 项与 P4
+  未验证项判定表、待用户填写签字页）；`scripts/uat-smoke.sh` + 辅助
+  `scripts/lib/uat_tool.py`；`docs/UAT_EVIDENCE.md` 与脱敏证据
+  `docs/uat-evidence/smoke-4/`（48 文件）。仓库文档/工具不随发布包分发，未接入
+  `scripts/ci.sh`。
+- **自动化边界**：步骤 a 发布包校验/版本固定（默认 1.0.0，可用
+  `SENTINEL_UAT_EXPECT_VERSION` 覆写）、b staging 安装落位、c 临时配置
+  config check/doctor（`/tmp` tmpfs 下临时配置 min_free_bytes=512 MiB，生产默认
+  10 GiB）、d 临时库 `sentinel_uat_<hex>` migrate/schema status、e CLI 用户 +
+  serve 健康、f 合成 EVE（alert/flow/dns/tls/http/stats fixture 经 unix socket）
+  入库计数、g API（认证/CSRF/RBAC、告警列表/详情/related 结构/timeline、triage
+  写读+`alert.state` 审计、驾驶舱、资产、四源规则状态、配置 apply v1/v2/
+  rollback v3 + 5 个生成文件/`needs_restart`/快照脱敏断言）、h 合成 ring PCAP
+  提取/下载/0600 权限/审计/retention 清理（重启后复核 triage 持久化与第二条告警
+  资产富化）、i 本地 TCP RFC 6587 接收器核对 syslog test/alert 帧与 `syslog_sent`
+  增长、j `scripts/backup-drill.sh` 临时 CH 容器备份恢复、k 清理与汇总。**不含**
+  真实 SPAN/真实 Suricata 抓包、5 天现场 UAT、24h soak、300 Mbps、真实 root
+  systemd 安装/升级/回滚、真实规则更新/回滚与 reload 计时、真实 GeoIP `.mmdb`、
+  浏览器 UI 人工、Docker 完整服务链路与目标环境真实路径备份/外部 syslog；均列
+  为 M1–M9 待目标环境执行。
+- **退出码/SKIP 语义**：`0` 仅表示 a–k 11 步全部 PASS、无中断标记且清理校验
+  通过；`1` = 有 FAIL/INCOMPLETE/清理失败；`2` = 参数/前置或环境目录护栏错误；
+  `3` = 有 SKIP（SKIP 不算通过，`SENTINEL_UAT_ALLOW_SKIPS=1` 才返回 0）。
+  `summary.json` 要求 a–k 齐全、无重复/非法状态、无 `.run-incomplete` 中断标记、
+  cleanup 存在；`rc==2` 仅当日志含 `SKIP:` 才判 SKIP。环境护栏拒绝
+  `/`、仓库根、symlink、已有证据目录复用、非空 TMP_BASE；CLI URL 拒绝 userinfo/
+  空白/控制字符/`?`/`#`；仅对新建目录 chmod 0700。
+- **证据位置**：原始运行工作目录为 `target/uat/evidence/<run>`（gitignored，
+  目录 0700/文件 0600，含服务器路径与哈希），脱敏可见副本纳入
+  `docs/uat-evidence/<run>/`（如 smoke-4，git 管理，普通仓库权限）；复制前做敏感
+  扫描（无口令/token/cookie）。本次 smoke-4：release 包可复现重建 tarball sha256
+  `f9a3679a16cef5346c7ab29a44c69166045cff3f83236aaf9455b89b48bd9299`、binary
+  sha256 `2d43de5a8e4ca904e8bef6a3867496687a4bbf681cdb6afe4e6f76a281e62610`
+  （同固定 `SOURCE_DATE_EPOCH=1797487097`/commit `ddbe965` 下与上次一致），
+  a–k 全 PASS（11/0/0）、退出码 0；清理 `db_dropped/db_drop_verified/
+  work_removed/processes_ok=true`、无 `sentinel-p4-drill-*` 容器或临时目录残留。
+- **Saturn B 片审查修复**：文档 `POST /api/v1/settings` 改 `PATCH` 并复核全部
+  curl 方法/路径/参数；§7.3 先创建 admin/write `ADMIN_TOKEN`（0600 文件）供
+  写接口/syslog test/审计，read token 仅只读；规则许可改由 `/rules` 或 CH
+  `rule_sources.license` 核对（CLI/API 无 license 字段）；修正 KNOWN_ISSUES/
+  供应链门禁引用、移除不存在的 P5 最终验收报告文档引用、staging `mktemp` 先建
+  目录、clickhouse-client 认证说明；证据纳入 `docs/uat-evidence/smoke-4/`。
+  脚本 trap 前移至创建 work 后、写凭据前；cleanup 校验 `/proc/<pid>/cmdline`
+  身份并等待消失、检查 `sentinel-p4-drill-*` 容器与
+  `/tmp/opencode/sentinel-p4-drill.*` 残留并计入 `cleanup_failed`；步骤 j 日志
+  0600，`backup-drill.sh` 临时 `sentinel.toml` 0600、curl 改用 0600 `-K` 文件
+  （去掉 argv `-u`）、backups.xml 0644；汇总要求 a–k 齐全/无中断标记，避免
+  rc==2 误判 SKIP；`backup-drill.log` 与运行目录证据 0600；settings/syslog/
+  triage/related 断言增强。附加自测：SKIP-only 退出码 3、版本不匹配 FAIL 1、
+  目录护栏/提前失败清理退出 2。
+- **Saturn 二次复审修复（smoke-4）**：Docker CLI 存在但 daemon/权限不可用或
+  `SENTINEL_UAT_BACKUP_DRILL=0` 时步骤 j `SKIP`；仅在步骤 j 实际尝试演练
+  （`drill-started` 标记，`cleanup.json.drill_started`）时 cleanup 检查
+  `sentinel-p4-drill-*` 容器残留，未尝试记 `not_attempted`，Docker 不可用记
+  `docker_unavailable`，均不置 `cleanup_failed`；`DRILL=0` 与假 docker 不可用
+  自测均为 `PASS_WITH_SKIPS`/exit 3/`cleanup_failed=false`。work 创建后立即
+  安装最小 early trap，前置/环境错误（如证据目录创建失败）返回 2 且无残留；
+  `backup-drill.sh` cleanup trap 前移到写凭据前，新增 0600 `clickhouse.env`
+  与 `docker run --env-file`，bundle 泄漏检查和 export 校验由 Python 读 0600
+  env 文件（argv 无一次性口令）；修正 `docs/UAT.md` §10 签字页引用、配置排障
+  `KNOWN_ISSUES.md` §4.6/§2.3 引用，证据目录替换为 `docs/uat-evidence/smoke-4/`
+  （48 文件，脱敏扫描无命中；服务器原始目录保留），包 sha256 仍为
+  `f9a3679a...bd9299`。
+- **仍未验证**：真实 SPAN 双向与 5 天现场 UAT、24h soak（release/目标硬件）、
+  300 Mbps 1 小时、真实 root systemd 安装/升级/回滚、真实规则更新/reload/回滚、
+  GeoIP fixture/真实 mmdb、浏览器人工步骤、Docker 完整链路、目标环境真实路径
+  备份/外部 syslog（M1–M9，详见 `docs/UAT.md` §8）；这些项在签字前不得记为
+  通过。

@@ -1,0 +1,10 @@
+OK api pcap: extracted flow=424242 packets=2 bytes=187 downloaded+hash+mode0600+audit
+OK api sensor: id=uat-15d894ec version=1.0.0 pcap written=1 rows=1 packets=2
+OK api settings-cleanup: version 4 applied with pcap budget 1 byte (retention check)
+stopped serve pid=1995738
+serve serve2 ready pid=1995922 port=35285 health=/home/debian/work/sentinel-p1/target/uat/evidence/smoke-4/health-serve2.json
+OK api pcap-cleanup: flow 424242 file/row deleted by retention (retention_deleted_files=1)
+OK api triage-persist: alert 17031242752483709275 still acknowledged after serve restart
+sent=1 fixture=alert.jsonl
+OK api alert-asset: alert 10183444337337971747 enriched dst_asset=uat-web group=uat-dmz criticality=high
+OK PCAP extract/download/cleanup + triage persistence + asset-enriched alert verified

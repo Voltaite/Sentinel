@@ -1,0 +1,18 @@
+[install] WARN --destdir staging: user/group creation and ownership changes are disabled
+[install] creating directories
+[install] installing binary to /tmp/opencode/sentinel-uat.fPvDPQ/stage/usr/bin/sentinel
+[install] installing operations scripts to /tmp/opencode/sentinel-uat.fPvDPQ/stage/usr/lib/sentinel/scripts
+[install] installing rules support files
+[install] installing Suricata templates
+[install] installing documentation and license files
+[install] installed configuration: /tmp/opencode/sentinel-uat.fPvDPQ/stage/etc/sentinel/sentinel.toml
+[install] installed rule override disable.conf: /tmp/opencode/sentinel-uat.fPvDPQ/stage/etc/sentinel/rules/overrides/disable.conf
+[install] installed rule override enable.conf: /tmp/opencode/sentinel-uat.fPvDPQ/stage/etc/sentinel/rules/overrides/enable.conf
+[install] installed rule override modify.conf: /tmp/opencode/sentinel-uat.fPvDPQ/stage/etc/sentinel/rules/overrides/modify.conf
+[install] installing systemd units
+[install] systemd units staged under /tmp/opencode/sentinel-uat.fPvDPQ/stage; systemctl not run
+[install] installation complete (layout=package, prefix=/usr, destdir=/tmp/opencode/sentinel-uat.fPvDPQ/stage, test_live_root=none, no_user=1)
+[install] staged files are under /tmp/opencode/sentinel-uat.fPvDPQ/stage; user/group creation and ownership changes were disabled; systemctl was not run; administrator initialization was not run
+[install] systemd unit files were staged under /tmp/opencode/sentinel-uat.fPvDPQ/stage/etc/systemd/system
+staging install layout OK: docs=11+sbom scripts=6 config+3 overrides templates=2 units=3
+staged binary: /tmp/opencode/sentinel-uat.fPvDPQ/stage/usr/bin/sentinel (sentinel 1.0.0)

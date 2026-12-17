@@ -1,0 +1,6 @@
+alerts	1
+flows	2
+dns	2
+tls	2
+http	2
+sensor_stats	1

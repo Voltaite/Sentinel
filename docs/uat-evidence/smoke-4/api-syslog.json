@@ -1,0 +1,44 @@
+{
+  "alert_frame": "<130>1 2026-12-17T06:55:22.438437Z uat-15d894ec sentinel - alert - {\"kind\":\"alert\",\"alert_id\":\"17031242752483709275\",\"ts\":\"2026-12-17T06:55:22.438437Z\",\"severity\":2,\"severity_label\":\"critical\",\"suricata_severity\":1,\"sensor_id\":\"uat-15d894ec\",\"signature\":\"ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt\",\"signature_id\":2010935,\"src_ip\":\"192.0.2.10\",\"src_port\":54321,\"dest_ip\":\"198.51.100.20\",\"dest_port\":80,\"proto\":\"TCP\",\"app_proto\":\"http\",\"event_type\":\"network_attack\",\"action\":\"allowed\",\"src_asset\":\"\",\"dst_asset\":\"\",\"asset_group\":\"\",\"criticality\":\"\",\"rule_source\":\"\",\"detail_url\":\"http://localhost:8080/alerts/17031242752483709275\"}",
+  "alert_payload": {
+    "action": "allowed",
+    "alert_id": "17031242752483709275",
+    "app_proto": "http",
+    "asset_group": "",
+    "criticality": "",
+    "dest_ip": "198.51.100.20",
+    "dest_port": 80,
+    "detail_url": "http://localhost:8080/alerts/17031242752483709275",
+    "dst_asset": "",
+    "event_type": "network_attack",
+    "kind": "alert",
+    "proto": "TCP",
+    "rule_source": "",
+    "sensor_id": "uat-15d894ec",
+    "severity": 2,
+    "severity_label": "critical",
+    "signature": "ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt",
+    "signature_id": 2010935,
+    "src_asset": "",
+    "src_ip": "192.0.2.10",
+    "src_port": 54321,
+    "suricata_severity": 1,
+    "ts": "2026-12-17T06:55:22.438437Z"
+  },
+  "frames_total": 3,
+  "raw_copy": "syslog-received.log",
+  "syslog_sent": {
+    "after_send_failures": 0,
+    "after_sent": 2,
+    "before_send_failures": 0,
+    "before_sent": 1,
+    "delta_sent": 1
+  },
+  "test_frame": "<134>1 2026-12-17T06:55:31.536781Z uat-15d894ec sentinel - test - {\"kind\":\"test\",\"ts\":\"2026-12-17T06:55:31.536781Z\",\"severity\":6,\"severity_label\":\"info\",\"sensor_id\":\"uat-15d894ec\",\"message\":\"sentinel syslog test\"}",
+  "test_response": {
+    "host": "127.0.0.1",
+    "port": 46743,
+    "protocol": "tcp",
+    "sent": true
+  }
+}

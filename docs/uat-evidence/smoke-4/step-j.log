@@ -1,0 +1,89 @@
+drill: ClickHouse container sentinel-p4-drill-ec144781c4ae on 127.0.0.1:32807
+2026-12-17T06:55:36.869276Z  INFO replay input=/home/debian/work/sentinel-p1/fixtures/eve/alert.jsonl mode=eve dry_run=false sensor_id=drill-src
+2026-12-17T06:55:36.871112Z  WARN ignoring event_type_map row with unknown event type "scan"
+2026-12-17T06:55:38.220554Z  INFO applied ClickHouse migrations: 0001_schema.sql, 0002_alert_criticality.sql, 0003_rule_sources_snapshot.sql
+2026-12-17T06:55:38.220642Z  INFO timeline shifted by 29284806s: recorded 2026-01-12T08:15:30.123456+00:00 -> replay 2026-12-17T06:55:36.869296756+00:00
+2026-12-17T06:55:38.325974Z  INFO summary parsed=4 alerts=4 flows=0 dns=0 http=0 tls=0 skipped=0 errors=0
+2026-12-17T06:55:38.329318Z  INFO replay input=/home/debian/work/sentinel-p1/fixtures/eve/flow.jsonl mode=eve dry_run=false sensor_id=drill-src
+2026-12-17T06:55:38.331578Z  WARN ignoring event_type_map row with unknown event type "scan"
+2026-12-17T06:55:38.435016Z  INFO timeline shifted by 29284538s: recorded 2026-01-12T08:20:00+00:00 -> replay 2026-12-17T06:55:38.329334613+00:00
+2026-12-17T06:55:38.495496Z  INFO summary parsed=2 alerts=0 flows=2 dns=0 http=0 tls=0 skipped=0 errors=0
+2026-12-17T06:55:38.498738Z  INFO replay input=/home/debian/work/sentinel-p1/fixtures/eve/dns.jsonl mode=eve dry_run=false sensor_id=drill-src
+2026-12-17T06:55:38.500503Z  WARN ignoring event_type_map row with unknown event type "scan"
+2026-12-17T06:55:38.601835Z  INFO timeline shifted by 29284418s: recorded 2026-01-12T08:22:00+00:00 -> replay 2026-12-17T06:55:38.498757104+00:00
+2026-12-17T06:55:38.667464Z  INFO summary parsed=3 alerts=0 flows=0 dns=3 http=0 tls=0 skipped=0 errors=0
+2026-12-17T06:55:38.673744Z  INFO replay input=/home/debian/work/sentinel-p1/fixtures/eve/tls.jsonl mode=eve dry_run=false sensor_id=drill-src
+2026-12-17T06:55:38.675611Z  WARN ignoring event_type_map row with unknown event type "scan"
+2026-12-17T06:55:38.786630Z  INFO timeline shifted by 29284298s: recorded 2026-01-12T08:24:00+00:00 -> replay 2026-12-17T06:55:38.673762538+00:00
+2026-12-17T06:55:38.848494Z  INFO summary parsed=2 alerts=0 flows=0 dns=0 http=0 tls=2 skipped=0 errors=0
+2026-12-17T06:55:38.851760Z  INFO replay input=/home/debian/work/sentinel-p1/fixtures/eve/http.jsonl mode=eve dry_run=false sensor_id=drill-src
+2026-12-17T06:55:38.853533Z  WARN ignoring event_type_map row with unknown event type "scan"
+2026-12-17T06:55:39.002807Z  INFO timeline shifted by 29284358s: recorded 2026-01-12T08:23:00+00:00 -> replay 2026-12-17T06:55:38.851796454+00:00
+2026-12-17T06:55:39.062154Z  INFO summary parsed=2 alerts=0 flows=0 dns=0 http=2 tls=0 skipped=0 errors=0
+2026-12-17T06:55:39.065315Z  INFO replay input=/home/debian/work/sentinel-p1/fixtures/eve/stats.jsonl mode=eve dry_run=false sensor_id=drill-src
+2026-12-17T06:55:39.067164Z  WARN ignoring event_type_map row with unknown event type "scan"
+2026-12-17T06:55:39.178471Z  INFO timeline shifted by 29284179s: recorded 2026-01-12T08:26:00+00:00 -> replay 2026-12-17T06:55:39.065333913+00:00
+2026-12-17T06:55:39.178494Z  INFO summary parsed=2 alerts=0 flows=0 dns=0 http=0 tls=0 skipped=2 errors=0
+backup created: /tmp/opencode/sentinel-p4-drill.MmKcLt/bundle
+format: sentinel-backup/v1 (6 files hashed)
+consistency: strict
+config: version=1 secrets_configured=1 active_secrets=1
+sqlite: schema=[1,2,3,4] tables=15 rows=18 integrity=ok
+clickhouse: database=sentinel_p4_drill_src schema=[0001_schema.sql,0002_alert_criticality.sql,0003_rule_sources_snapshot.sql] tables=12 rows=21 archive=sha256
+pcap: 1 file(s), 32 bytes
+[ OK ] manifest: format=sentinel-backup/v1 created=2026-12-17T06:55:39.638Z sentinel_version=1.0.0 consistency=strict
+[ OK ] files: 6 file(s) sha256 verified, no unexpected files
+[ OK ] config: version=1 secrets_configured=1 export sanitized and valid
+[ OK ] secrets: 1 active secret file(s) sha256 verified (pending excluded=true, credentials_dir present=false)
+[ OK ] sqlite: integrity=ok schema=[1,2,3,4] tables=15 rows=18
+[ OK ] clickhouse: database=sentinel_p4_drill_src schema=[0001_schema.sql,0002_alert_criticality.sql,0003_rule_sources_snapshot.sql] tables=12 rows=21 backup_archive=sha256
+[ OK ] pcap: 1 file(s), 32 bytes, sha256 verified (ring not backed up)
+backup verify: OK
+[ OK ] bundle: verified: 6 file(s), schema=[1,2,3,4], clickhouse=included
+[ OK ] sqlite snapshot: sha256 match; integrity=ok; schema=[1,2,3,4]; row counts match manifest (15 tables, 18 rows)
+[ OK ] secrets: 1 active file(s) restored, hashes match, 0600 in 0700 dir; pending excluded
+[ OK ] pcap: 1 file(s), 32 bytes restored, sha256 verified, 0600 files in 0700 dirs (ring skipped)
+[ OK ] clickhouse schema: restored schema=[0001_schema.sql,0002_alert_criticality.sql,0003_rule_sources_snapshot.sql] manifest=[0001_schema.sql,0002_alert_criticality.sql,0003_rule_sources_snapshot.sql] match
+[ OK ] clickhouse tables: restored 12 table(s), manifest 12 table(s) match
+[ OK ] clickhouse table alerts: rows 4 (manifest 4) match, checksum 14019973278271007668 (manifest 14019973278271007668) match
+[ OK ] clickhouse table dns: rows 3 (manifest 3) match, checksum 9152334904281798889 (manifest 9152334904281798889) match
+[ OK ] clickhouse table flows: rows 2 (manifest 2) match, checksum 7590196150602151229 (manifest 7590196150602151229) match
+[ OK ] clickhouse table flows_1m: rows 1 (manifest 1) match, checksum 11143093229299802768 (manifest 11143093229299802768) match
+[ OK ] clickhouse table http: rows 2 (manifest 2) match, checksum 9457042271046845748 (manifest 9457042271046845748) match
+[ OK ] clickhouse table pcap: rows 1 (manifest 1) match, checksum 496273049448603343 (manifest 496273049448603343) match
+[ OK ] clickhouse table rule_sources: rows 1 (manifest 1) match, checksum 10637109727572610308 (manifest 10637109727572610308) match
+[ OK ] clickhouse table rule_updates: rows 1 (manifest 1) match, checksum 9687471326359975652 (manifest 9687471326359975652) match
+[ OK ] clickhouse table schema_migrations: rows 3 (manifest 3) match, checksum 1203462798556773939 (manifest 1203462798556773939) match
+[ OK ] clickhouse table schema_migrations_lock: rows 0 (manifest 0) match, checksum 0 (manifest 0) match
+[ OK ] clickhouse table sensor_stats: rows 1 (manifest 1) match, checksum 8516678957950724406 (manifest 8516678957950724406) match
+[ OK ] clickhouse table tls: rows 2 (manifest 2) match, checksum 7025808431453531286 (manifest 7025808431453531286) match
+[ OK ] clickhouse pcap paths: rebased 1 row(s)/path(s) (absolute 1 -> /tmp/opencode/sentinel-p4-drill.MmKcLt/src/pcap/flows, relative-prefix 0 -> /tmp/opencode/sentinel-p4-drill.MmKcLt/dst/pcap/flows, manifest-file relative 0 -> /tmp/opencode/sentinel-p4-drill.MmKcLt/dst/pcap/flows); rows=1 remaining_old=0
+[ OK ] clickhouse pcap rows: 1 distinct pcap.path value(s): 1 attributed to restored files
+[ OK ] clickhouse pcap table: rows=1 expected=1 match
+[ OK ] clickhouse pcap distinct paths: distinct_paths=1 expected=1 match
+[ OK ] config: version=1 export matches manifest after environment rebase (rebased wrote 1)
+[ OK ] sqlite: rewritten config keeps schema and row counts: 15 table(s), 18 row(s)
+[NOTE] pcap.path values were rebased because the target flows_dir differs; the pcap table checksum was verified before this rewrite
+[NOTE] applied config environment fields (paths, SQLite path, ClickHouse url/database/user/spool_dir, PCAP/rules/GeoIP/server/suricata paths) were overlaid from the target config
+[NOTE] settings_desired draft configuration was also rebased to the target environment
+target: sqlite=/tmp/opencode/sentinel-p4-drill.MmKcLt/dst/data/sentinel.db secrets=/tmp/opencode/sentinel-p4-drill.MmKcLt/dst/data/secrets/active flows=/tmp/opencode/sentinel-p4-drill.MmKcLt/dst/pcap/flows clickhouse_database=sentinel_p4_drill_dst
+backup restore: OK
+sqlite: integrity=ok, 15 tables row counts match (18 rows)
+clickhouse: 10 table row counts match
+clickhouse source rows:
+  alerts	4
+  flows	2
+  flows_1m	1
+  dns	3
+  tls	2
+  http	2
+  pcap	1
+  sensor_stats	1
+  rule_sources	1
+  rule_updates	1
+config: restored applied version=1, secrets masked, source behavior + target paths
+secrets: active file sha256 match (4399fbdc25c2b4a8aa53e5be72e8ace654845ee063dff1632e56e9ffe4cfbdc6), mode 0600, pending excluded
+pcap: 2026/12/16/424242.pcap.zst sha256 match (38f6daee788bbe7e490de8076a5051b8cee8e38455e2885ca966a8d125731e1c), mode 0600
+pcap row path rebased to target: /tmp/opencode/sentinel-p4-drill.MmKcLt/dst/pcap/flows/2026/12/16/424242.pcap.zst
+drill OK
+OK backup-drill: create/verify/restore OK with the packaged binary

@@ -18,7 +18,6 @@ command -v curl >/dev/null || { echo "error: curl is required" >&2; exit 2; }
 tmp_base="${SENTINEL_DRILL_TMP:-/tmp/opencode}"
 mkdir -p "$tmp_base"
 work="$(mktemp -d "$tmp_base/sentinel-p4-drill.XXXXXX")"
-ch_pass="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 ch_port=""
 container_name="sentinel-p4-drill-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 container_id=""
@@ -38,6 +37,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+ch_pass="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+if [[ "$ch_pass" == *$'\n'* || "$ch_pass" == *$'\r'* ]]; then
+    echo "error: generated ClickHouse password contains a newline" >&2
+    exit 2
+fi
+ch_curl_cfg="$work/ch-curl.cfg"
+ch_env_file="$work/clickhouse.env"
+# Credentials stay in 0600 files; never pass the password in argv.
+_curl_user="default:${ch_pass}"
+_curl_user="${_curl_user//\\/\\\\}"
+_curl_user="${_curl_user//\"/\\\"}"
+printf 'user = "%s"\n' "$_curl_user" > "$ch_curl_cfg"
+chmod 0600 "$ch_curl_cfg"
+unset _curl_user
+printf 'CLICKHOUSE_USER=default\nCLICKHOUSE_PASSWORD=%s\n' "$ch_pass" > "$ch_env_file"
+chmod 0600 "$ch_env_file"
+
 # --- throwaway ClickHouse with backups.allowed_path ------------------------
 mkdir -p "$work/chbackups"
 chmod 2777 "$work/chbackups"
@@ -48,26 +64,26 @@ cat > "$work/backups.xml" <<XML
   </backups>
 </clickhouse>
 XML
+chmod 0644 "$work/backups.xml"
 container_id="$(docker run -d --name "$container_name" \
     -p "127.0.0.1::8123" \
     --group-add "$(id -g)" \
-    -e CLICKHOUSE_USER=default \
-    -e CLICKHOUSE_PASSWORD="$ch_pass" \
+    --env-file "$ch_env_file" \
     -v "$work/chbackups:/var/backups/clickhouse" \
     -v "$work/backups.xml:/etc/clickhouse-server/config.d/backups.xml:ro" \
     clickhouse/clickhouse-server:26.8)"
 ch_port="$(docker port "$container_id" 8123/tcp | head -n 1 | sed 's/.*://')"
 for _ in $(seq 1 60); do
-    if curl -sS -m 2 "http://127.0.0.1:$ch_port/ping" -u "default:$ch_pass" >/dev/null 2>&1; then
+    if curl -sS -m 2 "http://127.0.0.1:$ch_port/ping" -K "$ch_curl_cfg" >/dev/null 2>&1; then
         break
     fi
     sleep 1
 done
-curl -sS -f -m 5 "http://127.0.0.1:$ch_port/ping" -u "default:$ch_pass" >/dev/null
+curl -sS -f -m 5 "http://127.0.0.1:$ch_port/ping" -K "$ch_curl_cfg" >/dev/null
 echo "drill: ClickHouse container $container_name on 127.0.0.1:$ch_port"
 
 ch_sql() {
-    curl -sS -f -m 60 "http://127.0.0.1:$ch_port/" -u "default:$ch_pass" --data-binary "$1"
+    curl -sS -f -m 60 "http://127.0.0.1:$ch_port/" -K "$ch_curl_cfg" --data-binary "$1"
 }
 ch_sql "DROP DATABASE IF EXISTS sentinel_p4_drill_src" >/dev/null
 ch_sql "DROP DATABASE IF EXISTS sentinel_p4_drill_dst" >/dev/null
@@ -118,7 +134,9 @@ enabled = false
 [server]
 bind = "127.0.0.1:18081"
 TOML
+chmod 0600 "$src_config"
 grep -v '^password = ' "$src_config" > "$src/snapshot.toml"
+chmod 0600 "$src/snapshot.toml"
 
 # Active secret (the ClickHouse password) and a pending value that must not be
 # backed up.
@@ -213,7 +231,36 @@ ch_counts sentinel_p4_drill_src > "$work/src_ch_counts.txt"
 "$bin" --config "$src_config" backup create --out "$work/bundle" --include-pcap \
     --clickhouse-server-dir /var/backups/clickhouse \
     --clickhouse-local-dir "$work/chbackups" | tee "$work/create.log"
-if grep -R -q -F "$ch_pass" "$work/bundle/config" "$work/bundle/manifest.json"; then
+if ! python3 - "$ch_env_file" "$work/bundle/config" "$work/bundle/manifest.json" <<'PY'
+import os, sys
+
+env_path = sys.argv[1]
+secret = None
+with open(env_path, encoding="utf-8") as handle:
+    for line in handle:
+        if line.startswith("CLICKHOUSE_PASSWORD="):
+            secret = line.split("=", 1)[1].rstrip("\n").encode("utf-8")
+            break
+if not secret:
+    print("FAIL: cannot read the temporary password for the bundle leak scan", file=sys.stderr)
+    sys.exit(2)
+
+def files(path):
+    if os.path.isdir(path):
+        for dirpath, _dirnames, names in os.walk(path):
+            for name in names:
+                yield os.path.join(dirpath, name)
+    elif os.path.isfile(path):
+        yield path
+
+for root in sys.argv[2:]:
+    for path in files(root):
+        with open(path, "rb") as handle:
+            if secret in handle.read():
+                print(f"FAIL: plaintext secret leaked into {path}", file=sys.stderr)
+                sys.exit(1)
+PY
+then
     echo "FAIL: plaintext secret leaked into config/manifest bundle files" >&2
     exit 1
 fi
@@ -265,6 +312,7 @@ enabled = false
 [server]
 bind = "127.0.0.1:18082"
 TOML
+chmod 0600 "$dst_config"
 
 "$bin" --config "$dst_config" backup restore "$work/bundle" \
     --clickhouse-server-dir /var/backups/clickhouse \
@@ -304,9 +352,18 @@ sed 's/^/  /' "$work/src_ch_counts.txt"
 # Restored applied config must be used by serve-like reads (config export reads
 # the applied SQLite snapshot) and keep source behavior with target paths.
 "$bin" --config "$dst_config" config export --format json > "$work/dst-export.json"
-python3 - "$work/dst-export.json" "$dst" "$ch_pass" <<'PY'
+python3 - "$work/dst-export.json" "$dst" "$ch_env_file" <<'PY'
 import json, sys
-path, dst, password = sys.argv[1], sys.argv[2], sys.argv[3]
+path, dst, env_path = sys.argv[1], sys.argv[2], sys.argv[3]
+password = None
+with open(env_path, encoding="utf-8") as handle:
+    for line in handle:
+        if line.startswith("CLICKHOUSE_PASSWORD="):
+            password = line.split("=", 1)[1].rstrip("\n")
+            break
+if not password:
+    print("FAIL: cannot read the temporary password for the config export check", file=sys.stderr)
+    sys.exit(2)
 export = json.load(open(path, encoding="utf-8"))
 assert export["format"] == "sentinel-settings/v1"
 assert export["version"] == 1, export["version"]
