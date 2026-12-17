@@ -48,7 +48,7 @@ pub struct HealthResponse {
     #[schema(example = "ok")]
     pub status: String,
     /// Binary version.
-    #[schema(example = "0.1.0")]
+    #[schema(example = "1.0.0")]
     pub version: String,
     /// `ok` when ClickHouse answers, `degraded` when it does not.
     #[schema(example = "ok")]

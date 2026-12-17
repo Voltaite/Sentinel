@@ -1,0 +1,2 @@
+migrate: sqlite applied=[1, 2, 3, 4] new=[1, 2, 3, 4]; clickhouse applied=['0001_schema.sql', '0002_alert_criticality.sql', '0003_rule_sources_snapshot.sql'] new=['0001_schema.sql', '0002_alert_criticality.sql', '0003_rule_sources_snapshot.sql']
+schema status: sqlite migrations=4 tables=15; clickhouse versions=['0001_schema.sql', '0002_alert_criticality.sql', '0003_rule_sources_snapshot.sql'] tables=12

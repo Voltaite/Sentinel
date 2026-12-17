@@ -268,6 +268,7 @@ def cmd_fake_package(dst_tar):
         "share/doc/sentinel/USER.md": (b"user\n", 0o644),
         "share/doc/sentinel/RUNBOOK.md": (b"runbook\n", 0o644),
         "share/doc/sentinel/KNOWN_ISSUES.md": (b"known issues\n", 0o644),
+        "share/doc/sentinel/CHANGELOG.md": (b"changelog\n", 0o644),
         "share/doc/sentinel/sbom/sentinel-sbom.cdx.json": (b"{}\n", 0o644),
     }
     for rel, (data, mode) in files.items():

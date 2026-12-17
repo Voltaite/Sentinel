@@ -390,11 +390,12 @@ bash scripts/soak.sh --self-test && bash scripts/perf-smoke.sh --self-test
   `perf-smoke-report.json`、`perf-smoke-summary.txt`（含采样、内存斜率、逐表
   计数/唯一数、cleanup 结果）。内存判据与 PASS 条件见脚本 `--help` 与
   `docs/STABILITY.md` §6。
-- **PLAN 24 小时稳定性尚未在当前会话跑满**（只跑了 600s 缩短版）。P5 必须在目标
-  硬件 + release 发布二进制上运行完整 24h：
+- **PLAN 24 小时稳定性尚未跑满**（P4 只跑了 600s 缩短版；P5 自动 smoke 不跑
+  24h soak）。验收/目标环境必须在目标硬件 + release 发布二进制上运行完整 24h
+  （仓库内 UAT 执行包 `docs/UAT.md` §8.2 的 M2 步骤，不随发布包分发）：
 
 ```sh
-# P5：默认 SOAK_DURATION_SECONDS=86400、SOAK_RATE=50
+# 默认 SOAK_DURATION_SECONDS=86400、SOAK_RATE=50
 SOAK_CH_PASSWORD='<test-ch-password>' SOAK_REPORT_DIR=target/soak-24h \
   bash scripts/soak.sh
 # 同时建议监控/确认：磁盘 24h 用量与日志轮转、CH TTL/merge/磁盘水位、
@@ -404,18 +405,28 @@ SOAK_CH_PASSWORD='<test-ch-password>' SOAK_REPORT_DIR=target/soak-24h \
 
 - **300 Mbps 线速与真实 SPAN/Suricata 解码尚未验证**：`perf-smoke.sh` 的合成 EVE
   事件/s（默认最高 2500 target/2466.67 achieved，探针 10000 target/9600
-  achieved）不是网络 Mbps，不能替代 PLAN §8.1。P5 在带 SPAN/TAP 与真实 Suricata
-  8 的测试环境执行：
+  achieved）不是网络 Mbps，不能替代 PLAN §8.1。验收/目标环境按仓库内 UAT 执行包
+  `docs/UAT.md` §8.1/§8.3（M1 真实 SPAN 5 天、M3 300 Mbps 1 小时，不随发布包
+  分发）在带 SPAN/TAP 与真实 Suricata 8 的测试环境执行：
 
   1. 用 release 二进制与目标规格主机（或等价环境），配置真实 SPAN 双向镜像与
      Suricata 8，确认 `capture`/promisc/接口与规则集；
   2. 按 PLAN §8.1 注入/回放 300 Mbps 流量（真实链路或流量发生器），持续足够长
-     时间，期间记录 `kernel_drops`、Suricata stats/丢事件日志、Sentinel
-     `events_total`/`alerts_total`/queue/spool、`eve_lag_ms`、ClickHouse 写入
-     延迟与磁盘/CPU/内存、PCAP 提取与 ring 压力；
+     时间（M3 判定为 1 小时），期间记录 `kernel_drops`、Suricata stats/丢事件
+     日志、Sentinel `events_total`/`alerts_total`/queue/spool、`eve_lag_ms`、
+     ClickHouse 写入延迟与磁盘/CPU/内存、PCAP 提取与 ring 压力；
   3. 验证 0 丢失/0 重复或量化丢弃并记录原因，保存测试参数与报告；
   4. 真实 SPAN 单向/双向对照、真实 Suricata 重启/坏规则/reload 行为一并覆盖
-     （见 `docs/FAULT_DRILLS.md` 的未验证项）。
+     （见仓库内 `docs/FAULT_DRILLS.md` 的未验证项，不随发布包分发）。
 
-- P5 发布前还应在目标硬件用 release 二进制重跑 `soak.sh`/`perf-smoke.sh`，并在
-  真实 systemd 主机做一次安装/升级/回滚演练（见 `KNOWN_ISSUES.md`）。
+- **UAT 自动 smoke**：仓库/验收工具 `scripts/uat-smoke.sh`（不随发布包分发，
+  不接入默认 `scripts/ci.sh`）覆盖临时配置/迁移/API/合成 EVE/合成 ring
+  PCAP/本地 syslog/临时容器备份演练与清理（a–k），用于验收前的可重复自动检查；
+  2026-12-17 对 v1.0.0 发布包的自动实跑结果为 11 步 PASS、0 FAIL、0 SKIP，记录
+  见仓库内 `docs/UAT_EVIDENCE.md` 与 `docs/uat-evidence/`（仓库文档，不随发布包
+  分发）。自动 smoke 只覆盖功能链路，不等价真实 SPAN、24h soak、300 Mbps、真实
+  root systemd 或真实规则更新/回滚；执行方式与判定见 `docs/UAT.md` §5/§8。
+
+- 验收前还应在目标硬件用 release 二进制重跑 `soak.sh`/`perf-smoke.sh`（合成回归
+  仅作参考），并在真实 systemd 主机做一次安装/升级/回滚演练（见
+  `KNOWN_ISSUES.md` 与 UAT M4）。

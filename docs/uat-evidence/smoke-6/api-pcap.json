@@ -1,0 +1,41 @@
+{
+  "audit": [
+    {
+      "action": "pcap.download",
+      "actor_id": "66264e1e-3352-451f-b32e-85d2c81c8813",
+      "created_at": "2026-12-17T08:11:35.539Z",
+      "id": "1932f758-4adb-4ce2-8667-dd553d06d64b",
+      "object_id": "424242",
+      "object_type": "pcap",
+      "result": "success",
+      "source_ip": "127.0.0.1"
+    }
+  ],
+  "download": {
+    "bytes": 189,
+    "content_disposition": "attachment; filename=\"424242.pcap.zst\"",
+    "content_type": "application/zstd",
+    "evidence_file": "pcap-424242.pcap.zst",
+    "sha256": "35dee6e77aa7392ff6ead67d557df36fca557d37be41c04d7c1357152d7d5dea",
+    "zstd_magic": true
+  },
+  "item": {
+    "first_pkt_ts": "2026-12-17T08:11:29.507766Z",
+    "flow_id": "424242",
+    "last_pkt_ts": "2026-12-17T08:11:30.507766Z",
+    "packets": 2,
+    "path": "2026/12/17/424242.pcap.zst",
+    "sensor_id": "uat-0d0f297c",
+    "sha256": "35dee6e77aa7392ff6ead67d557df36fca557d37be41c04d7c1357152d7d5dea",
+    "signature_id": 2010935,
+    "size": 189,
+    "truncated": false,
+    "ts": "2026-12-17T08:11:25.559764Z"
+  },
+  "on_disk": {
+    "date_dir_mode": "700",
+    "flows_dir_mode": "700",
+    "mode": "600",
+    "path": "/tmp/opencode/sentinel-uat.SqRBrf/pcap/flows/2026/12/17/424242.pcap.zst"
+  }
+}

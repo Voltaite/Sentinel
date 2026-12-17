@@ -1,0 +1,8 @@
+{
+  "checks": [
+    "unauthenticated API rejected (401), health public (200)",
+    "viewer read-only: alerts 200, settings 403, triage write 403",
+    "analyst blocked from settings writes (403)",
+    "admin cookie write without CSRF rejected (403 csrf_failed)"
+  ]
+}

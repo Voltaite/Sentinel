@@ -323,7 +323,7 @@ stage_package() {
     done
 
     local doc
-    for doc in LICENSE docs/THIRD_PARTY.md docs/SUPPLY_CHAIN.md docs/INSTALL.md docs/PACKAGING.md docs/UPGRADE.md docs/ADMIN.md docs/USER.md docs/RUNBOOK.md docs/KNOWN_ISSUES.md; do
+    for doc in LICENSE docs/THIRD_PARTY.md docs/SUPPLY_CHAIN.md docs/INSTALL.md docs/PACKAGING.md docs/UPGRADE.md docs/ADMIN.md docs/USER.md docs/RUNBOOK.md docs/KNOWN_ISSUES.md docs/CHANGELOG.md; do
         [[ -f "${doc}" ]] || die "required distribution document missing: ${doc}"
         install -m 0644 "${doc}" "${pkgroot}/share/doc/sentinel/$(basename "${doc}")"
     done

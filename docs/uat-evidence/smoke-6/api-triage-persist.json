@@ -1,0 +1,11 @@
+{
+  "alert_id": "12383248263024926735",
+  "state": {
+    "alert_id": "12383248263024926735",
+    "assignee_id": "367d00d6-8d0b-4d75-b77a-ec605323ee0f",
+    "found": true,
+    "note": "UAT automated triage",
+    "status": "acknowledged",
+    "updated_at": "2026-12-17T08:11:34.922Z"
+  }
+}

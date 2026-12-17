@@ -3,7 +3,7 @@
 #
 # Build the verified release tarball first, then from the repository root:
 #   scripts/package.sh
-#   SENTINEL_VERSION=0.1.0 docker compose -f packaging/docker-compose.yml up --build -d
+#   SENTINEL_VERSION=1.0.0 docker compose -f packaging/docker-compose.yml up --build -d
 #
 # ClickHouse and Suricata are not part of this compose file: point
 # /etc/sentinel/sentinel.toml at your ClickHouse (mount a custom config below)
@@ -16,8 +16,8 @@ services:
       context: ..
       dockerfile: packaging/Dockerfile
       args:
-        SENTINEL_VERSION: ${SENTINEL_VERSION:-0.1.0}
-        SENTINEL_TARBALL: ${SENTINEL_TARBALL:-sentinel-0.1.0-linux-x86_64.tar.gz}
+        SENTINEL_VERSION: ${SENTINEL_VERSION:-1.0.0}
+        SENTINEL_TARBALL: ${SENTINEL_TARBALL:-sentinel-1.0.0-linux-x86_64.tar.gz}
         SENTINEL_REVISION: ${SENTINEL_BUILD_COMMIT:-unknown}
     image: sentinel:local
     restart: unless-stopped

@@ -19,8 +19,8 @@
 # service chain is not covered by packaging checks.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
-ARG SENTINEL_VERSION=0.1.0
-ARG SENTINEL_TARBALL=sentinel-0.1.0-linux-x86_64.tar.gz
+ARG SENTINEL_VERSION=1.0.0
+ARG SENTINEL_TARBALL=sentinel-1.0.0-linux-x86_64.tar.gz
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 ca-certificates \
@@ -69,7 +69,7 @@ RUN set -eu; \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
-ARG SENTINEL_VERSION=0.1.0
+ARG SENTINEL_VERSION=1.0.0
 ARG SENTINEL_REVISION=unknown
 ARG SENTINEL_SOURCE="https://github.com/GloamingCN/Sentinel"
 

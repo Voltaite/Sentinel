@@ -10,7 +10,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.1.0"
+    "version": "1.0.0"
   },
   "paths": {
     "/api/v1/alerts": {
@@ -5686,7 +5686,7 @@
           "version": {
             "type": "string",
             "description": "Binary version.",
-            "example": "0.1.0"
+            "example": "1.0.0"
           }
         }
       },
