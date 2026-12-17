@@ -23,6 +23,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
@@ -60,6 +61,26 @@ const SCHEMA_RETRY_INITIAL: Duration = Duration::from_secs(5);
 const SCHEMA_RETRY_MAX: Duration = Duration::from_secs(30);
 /// How long one migration attempt may take before it is abandoned and retried.
 const SCHEMA_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Content-Security-Policy applied to every HTTP response.
+///
+/// The API is JSON-only and the static WebUI is a SvelteKit build:
+/// SvelteKit's bootstrap script and the small amount of inline styling used
+/// by components/ECharts need `'unsafe-inline'` for scripts and styles. All
+/// network access stays same-origin (`connect-src 'self'` also covers the
+/// SSE stream) and images allow `data:` for embedded icons.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+script-src 'self' 'unsafe-inline'; \
+style-src 'self' 'unsafe-inline'; \
+img-src 'self' data:; \
+font-src 'self'; \
+connect-src 'self'; \
+media-src 'none'; \
+object-src 'none'; \
+frame-src 'none'; \
+frame-ancestors 'none'; \
+base-uri 'self'; \
+form-action 'self'";
 
 /// The WebUI staged by `build.rs` in `$OUT_DIR/web`.
 #[derive(RustEmbed)]
@@ -153,6 +174,31 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(static_handler))
         .fallback(static_handler)
         .with_state(state)
+        // One response-processing point for every route: API success/error
+        // envelopes, auth rejections (401/403), fallbacks (404) and static
+        // files/downloads all get the same browser hardening headers.
+        .layer(middleware::map_response(apply_security_headers))
+}
+
+/// Add the fixed security response headers to every response.
+async fn apply_security_headers(mut response: Response) -> Response {
+    const HEADERS: [(&str, &str); 5] = [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=()",
+        ),
+        ("content-security-policy", CONTENT_SECURITY_POLICY),
+    ];
+    for (name, value) in HEADERS {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    response
 }
 
 /// Bring the ClickHouse schema up to date.

@@ -6,11 +6,14 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use chrono::Utc;
 use serde::Deserialize;
-use tokio::time::timeout;
 use utoipa::ToSchema;
 
-use crate::config::Config;
+use crate::observe::{
+    self, ActiveAlert, ClickHouseStorageReport, DiskTargetStatus, MemcapReport, REQUIRED_TABLES,
+    RulesSummary, SENSOR_STATS_TABLE,
+};
 use crate::pcap::{PcapMetrics, PcapSnapshot};
 use crate::server::AppState;
 use crate::telemetry::Snapshot;
@@ -19,8 +22,6 @@ use super::rfc3339;
 
 /// How long `/api/v1/health` waits for ClickHouse before reporting `degraded`.
 const CLICKHOUSE_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// Tables whose absence means the schema was never migrated.
-const REQUIRED_TABLES: [&str; 6] = ["alerts", "flows", "dns", "tls", "http", "pcap"];
 
 /// PCAP counters handed over by `serve`.
 ///
@@ -81,6 +82,63 @@ pub struct SensorResponse {
     /// PCAP extraction counters; `null` when `pcap.enabled = false` or the
     /// PCAP service is not running.
     pub pcap: Option<PcapStatus>,
+    /// Time the EVE consumer last accepted any event, RFC 3339; `null` before
+    /// the first event.
+    pub last_event_at: Option<String>,
+    /// EVE lag from the latest `stats` event in milliseconds; `null` before
+    /// the first stats record.
+    pub eve_lag_ms: Option<u32>,
+    /// Average packets/s over the interval between the two most recent
+    /// Suricata `stats` records (a window average, not instantaneous pps);
+    /// `null` until two records have been seen.
+    pub capture_pps: Option<f64>,
+    /// Whether the capture interface is up according to sysfs; `null` when
+    /// the state could not be read in time.
+    pub interface_up: Option<bool>,
+    /// Filesystem usage of `paths.data_dir`; `null` when `df -Pk` failed.
+    pub disk: Option<DiskStatus>,
+    /// Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`.
+    pub disks: Vec<DiskTargetStatus>,
+    /// Flow/stream memcap status; `not_collected` while the schema has no
+    /// memcap columns.
+    pub memcap: MemcapReport,
+    /// ClickHouse `system.parts` / `system.disks` metrics.
+    pub clickhouse_storage: ClickHouseStorageReport,
+    /// Rule version, loaded rule count and last update summary; `null` when
+    /// the status read timed out.
+    pub rules: Option<RulesSummary>,
+    /// Active operational alerts (PLAN.md §6.12).
+    pub alerts: Vec<ActiveAlert>,
+}
+
+/// Filesystem usage of the sensor data directory.
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+pub struct DiskStatus {
+    /// Path whose filesystem was measured.
+    pub path: String,
+    /// Filesystem size in bytes.
+    pub total_bytes: u64,
+    /// Bytes in use.
+    pub used_bytes: u64,
+    /// Bytes available.
+    pub free_bytes: u64,
+    /// Used percentage in `0..=100`.
+    pub used_percent: f64,
+    /// Alert threshold percentage from `pcap.disk_high_watermark`.
+    pub alert_threshold_percent: f64,
+}
+
+impl DiskStatus {
+    fn from_target(target: &DiskTargetStatus, path: &str) -> Option<Self> {
+        Some(Self {
+            path: path.to_owned(),
+            total_bytes: target.total_bytes?,
+            used_bytes: target.used_bytes?,
+            free_bytes: target.free_bytes?,
+            used_percent: target.used_percent?,
+            alert_threshold_percent: target.threshold_ratio * 100.0,
+        })
+    }
 }
 
 /// Capture engine state and the last Suricata `stats` record.
@@ -105,6 +163,17 @@ pub struct CaptureStatus {
     pub kernel_ifdrops: u64,
     /// Decode errors.
     pub decode_errors: u64,
+    /// Bandwidth in bits per second; always `null` because Suricata decoder
+    /// byte counters are not mapped into `sensor_stats` or telemetry.
+    pub bandwidth_bps: Option<u64>,
+    /// `sensor_stats.eve_events` from the latest stats record; `null` before
+    /// the first record.
+    pub eve_events: Option<u64>,
+    /// `sensor_stats.insert_queue_depth` from the latest stats record.
+    pub insert_queue_depth: Option<u32>,
+    /// `sensor_stats.clickhouse_parts` column value from the latest stats
+    /// record (currently always `0`; the pipeline does not observe it there).
+    pub clickhouse_parts: Option<u32>,
 }
 
 /// Counters of the resident EVE → ClickHouse pipeline.
@@ -227,13 +296,25 @@ impl From<PcapSnapshot> for PcapStatus {
 }
 
 /// ClickHouse answers and the schema is migrated.
-async fn storage_status(state: &AppState) -> (bool, bool) {
+///
+/// `/health` keeps its six-table contract; `/sensor` additionally requires
+/// `sensor_stats`, matching the CLI `sensor status` schema check. Ping and the
+/// table check share one [`CLICKHOUSE_HEALTH_TIMEOUT`] deadline so a slow
+/// dependency cannot add two sequential 2s waits.
+async fn storage_status_with_required(
+    state: &AppState,
+    require_sensor_stats: bool,
+) -> (bool, bool) {
+    let deadline = tokio::time::Instant::now() + CLICKHOUSE_HEALTH_TIMEOUT;
     let reachable = matches!(
-        timeout(CLICKHOUSE_HEALTH_TIMEOUT, state.store.ping()).await,
+        tokio::time::timeout_at(deadline, state.store.ping()).await,
         Ok(Ok(()))
     );
     if !reachable {
         return (false, false);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return (true, false);
     }
 
     #[derive(Debug, clickhouse::Row, Deserialize)]
@@ -241,18 +322,22 @@ async fn storage_status(state: &AppState) -> (bool, bool) {
         n: u64,
     }
 
+    let mut expected: Vec<&str> = REQUIRED_TABLES.to_vec();
+    if require_sensor_stats {
+        expected.push(SENSOR_STATS_TABLE);
+    }
     let tables = format!(
         "SELECT count() AS n FROM system.tables \
          WHERE database = currentDatabase() AND name IN ({})",
-        REQUIRED_TABLES
+        expected
             .iter()
             .map(|name| format!("'{name}'"))
             .collect::<Vec<_>>()
             .join(", ")
     );
     let schema_ready = matches!(
-        timeout(
-            CLICKHOUSE_HEALTH_TIMEOUT,
+        tokio::time::timeout_at(
+            deadline,
             state
                 .store
                 .client()
@@ -260,9 +345,13 @@ async fn storage_status(state: &AppState) -> (bool, bool) {
                 .fetch_one::<CountRow>()
         )
         .await,
-        Ok(Ok(CountRow { n })) if n >= REQUIRED_TABLES.len() as u64
+        Ok(Ok(CountRow { n })) if n >= expected.len() as u64
     );
     (true, schema_ready)
+}
+
+async fn storage_status(state: &AppState) -> (bool, bool) {
+    storage_status_with_required(state, false).await
 }
 
 /// Liveness and dependency status.
@@ -316,8 +405,94 @@ pub async fn health(State(state): State<AppState>) -> Response {
 )]
 pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
     let snapshot: Snapshot = state.telemetry.snapshot().await;
-    let (clickhouse_ok, schema_ready) = storage_status(&state).await;
-    let config: &Config = &state.config;
+    // Hot-applied configuration (settings apply) must win over the config the
+    // process started with; `applied_config` is a lock-free ArcSwap load.
+    let config = state.settings.applied_config();
+    let now = Utc::now();
+    // Run dependency probes concurrently: the ClickHouse ping/table probe
+    // (sharing one 2s deadline), host/rules/geoip reads. Storage metrics
+    // (`system.parts`/`system.disks`) are queried only when ClickHouse and the
+    // required schema are ready, using the remaining slice of the same 2s
+    // budget so the whole ClickHouse path stays bounded by one timeout.
+    let (storage_probe, host, rules, geoip) = tokio::join!(
+        async {
+            let started = std::time::Instant::now();
+            let ready = storage_status_with_required(&state, true).await;
+            (ready, started.elapsed())
+        },
+        observe::host_snapshot(config.as_ref()),
+        observe::rules_summary_async((*config).clone()),
+        observe::geoip_summary_for_api(state.auth.pool(), &config.geoip, now),
+    );
+    let ((clickhouse_ok, schema_ready), probe_elapsed) = storage_probe;
+    let clickhouse_storage = if clickhouse_ok && schema_ready {
+        let remaining = CLICKHOUSE_HEALTH_TIMEOUT.saturating_sub(probe_elapsed);
+        if remaining.is_zero() {
+            ClickHouseStorageReport::not_collected(Some(observe::summarize_clickhouse_error(
+                "ClickHouse timeout",
+            )))
+        } else {
+            let mut report =
+                observe::collect_clickhouse_storage(&state.store, remaining, config.as_ref()).await;
+            // API responses to viewers carry only a coarse category summary;
+            // the detailed (already redacted) diagnostic stays in the CLI
+            // report.
+            report.error = report
+                .error
+                .as_deref()
+                .map(observe::summarize_clickhouse_error);
+            report
+        }
+    } else if !clickhouse_ok {
+        ClickHouseStorageReport::not_collected(Some("unavailable".to_owned()))
+    } else {
+        ClickHouseStorageReport::not_collected(Some(observe::summarize_clickhouse_error(
+            "schema not ready: missing required table(s)",
+        )))
+    };
+    let interface_up = host.interface.as_ref().and_then(|state| state.up);
+    let data_path = config.paths.data_dir.display().to_string();
+    let disk = host
+        .disks
+        .iter()
+        .find(|target| target.paths.iter().any(|path| path == &data_path))
+        .and_then(|target| DiskStatus::from_target(target, &data_path));
+    let disks = host.disks;
+    let observation_since = chrono::Duration::from_std(state.started.elapsed())
+        .ok()
+        .map(|elapsed| now - elapsed);
+    let clickhouse_available = clickhouse_ok && schema_ready;
+    let clickhouse_detail = if !clickhouse_ok {
+        Some("ping failed".to_owned())
+    } else if !schema_ready {
+        Some(
+            "schema not ready: required tables (alerts/flows/dns/tls/http/pcap/sensor_stats) are missing"
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let alerts = observe::evaluate_alerts(&observe::AlertInputs {
+        now,
+        kernel_drops: snapshot.capture.map(|counters| counters.kernel_drops),
+        interface_name: config.capture_interface().to_owned(),
+        interface_up,
+        last_event_at: snapshot.last_event_at,
+        observation_since,
+        no_events_recorded: false,
+        disks: observe::disk_alert_inputs(&disks),
+        disk_threshold: config.pcap.disk_high_watermark,
+        clickhouse_available,
+        clickhouse_detail,
+        rules_last_update_status: rules
+            .as_ref()
+            .and_then(|summary| summary.last_update_status.clone()),
+        rules_last_update_message: rules
+            .as_ref()
+            .and_then(|summary| summary.last_update_message.clone()),
+        geoip_enabled: geoip.enabled,
+        geoip_expired: geoip.expired,
+    });
     let capture = snapshot.capture;
     Json(SensorResponse {
         id: config.sensor.id.clone(),
@@ -334,6 +509,10 @@ pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
             kernel_drops: capture.map_or(0, |counters| counters.kernel_drops),
             kernel_ifdrops: capture.map_or(0, |counters| counters.kernel_ifdrops),
             decode_errors: capture.map_or(0, |counters| counters.decode_errors),
+            bandwidth_bps: None,
+            eve_events: capture.map(|counters| counters.eve_events),
+            insert_queue_depth: capture.map(|counters| counters.insert_queue_depth),
+            clickhouse_parts: capture.map(|counters| counters.clickhouse_parts),
         },
         ingest: IngestStatus {
             clickhouse_healthy: snapshot.clickhouse_healthy,
@@ -372,6 +551,16 @@ pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
         pcap: PCAP_METRICS
             .get()
             .map(|metrics| PcapStatus::from(metrics.snapshot())),
+        last_event_at: snapshot.last_event_at.map(rfc3339),
+        eve_lag_ms: capture.map(|counters| counters.eve_lag_ms),
+        capture_pps: snapshot.capture_pps,
+        interface_up,
+        disk,
+        disks,
+        memcap: MemcapReport::not_collected(),
+        clickhouse_storage,
+        rules,
+        alerts,
     })
 }
 

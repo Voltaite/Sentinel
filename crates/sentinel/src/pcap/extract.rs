@@ -11,7 +11,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,7 +61,7 @@ impl ExtractSettings {
     pub fn from_config(config: &Config) -> Self {
         Self {
             ring_dir: config.pcap_ring_dir().to_path_buf(),
-            flows_dir: config.pcap.flows_dir.clone(),
+            flows_dir: super::absolute_flows_dir(&config.pcap.flows_dir),
             before_sec: config.pcap.extract_before_sec,
             after_sec: config.pcap.extract_after_sec,
             per_flow_max_bytes: config.pcap.per_flow_max_bytes,
@@ -263,7 +263,11 @@ pub fn extract_file(settings: &ExtractSettings, job: &AlertJob) -> Result<Option
     let compressed = zstd::stream::encode_all(Cursor::new(raw.as_slice()), ZSTD_LEVEL)
         .context("cannot compress the extracted capture")?;
 
-    write_atomic(&path, &settings.flows_dir, &compressed)?;
+    write_atomic(
+        &path,
+        &super::absolute_flows_dir(&settings.flows_dir),
+        &compressed,
+    )?;
 
     let first_pkt_ts = packets
         .first()
@@ -322,11 +326,14 @@ fn inspect_existing(path: &Path) -> Result<Extracted> {
 }
 
 /// `<flows_dir>/YYYY/MM/DD/<flow_id>.pcap.zst`, UTC date of the alert.
+///
+/// The returned path is always absolute: a relative `flows_dir` is resolved
+/// against the process working directory so new `pcap` rows are stored in a
+/// form the download API can check without depending on a later CWD.
 #[must_use]
 pub fn output_path(settings: &ExtractSettings, job: &AlertJob) -> PathBuf {
     let date = job.ts.date_naive();
-    settings
-        .flows_dir
+    super::absolute_flows_dir(&settings.flows_dir)
         .join(format!("{:04}", date.year()))
         .join(format!("{:02}", date.month()))
         .join(format!("{:02}", date.day()))
@@ -791,16 +798,42 @@ fn split_micros(micros: i64) -> (u32, u32) {
     (seconds, subsec)
 }
 
+/// Create `path` (and its missing parents) with mode 0700 and tighten any
+/// pre-existing directory to 0700 as well.
+fn create_private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("cannot restrict {} to mode 0700", path.display()))
+}
+
 /// Write `bytes` to `<flows_dir>/tmp/...`, fsync, chmod 0600 and rename.
 fn write_atomic(path: &Path, flows_dir: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("capture path has no parent"))?;
-    fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    // Captures contain packet payloads: every directory from flows_dir down
+    // to the date directory is owner-only (0700), like the file itself.
+    let mut dirs: Vec<&Path> = parent
+        .ancestors()
+        .take_while(|dir| dir.starts_with(flows_dir))
+        .collect();
+    dirs.reverse();
+    if dirs.is_empty() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+        create_private_dir(parent)?;
+    } else {
+        for dir in dirs {
+            create_private_dir(dir)?;
+        }
+    }
 
     let tmp_dir = flows_dir.join("tmp");
-    fs::create_dir_all(&tmp_dir).with_context(|| format!("cannot create {}", tmp_dir.display()))?;
-    fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700)).ok();
+    create_private_dir(&tmp_dir)?;
 
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1095,11 +1128,84 @@ mod tests {
     }
 
     #[test]
+    fn capture_directories_and_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ring = temp_dir("ring-modes");
+        let flows_parent = temp_dir("flows-modes-parent");
+        let flows = flows_parent.join("flows");
+        let job = job("TCP", 1111, 2222);
+        let date = job.ts.date_naive();
+        let year = flows.join(format!("{:04}", date.year()));
+        let month = year.join(format!("{:02}", date.month()));
+        let day = month.join(format!("{:02}", date.day()));
+        // Pre-create with loose modes: extraction must tighten every directory
+        // from flows_dir down to the date directory.
+        fs::create_dir_all(&day).unwrap();
+        for dir in [&flows, &year, &month, &day] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ts = now_ts().timestamp() as u32;
+        let frame = ipv4_frame([10, 0, 0, 1], [10, 0, 0, 2], 6, 1111, 2222);
+        write_ring(
+            &ring,
+            "sentinel-alert-1-1700000000.pcap",
+            &pcap_bytes(&[(ts, 0, frame)]),
+        );
+
+        let extracted = extract_file(&settings(&ring, &flows), &job)
+            .unwrap()
+            .expect("capture extracted");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&flows), 0o700);
+        assert_eq!(mode(&year), 0o700);
+        assert_eq!(mode(&month), 0o700);
+        assert_eq!(mode(&day), 0o700);
+        assert_eq!(mode(&flows.join("tmp")), 0o700);
+        assert_eq!(mode(&extracted.path), 0o600);
+
+        let _ = fs::remove_dir_all(&ring);
+        let _ = fs::remove_dir_all(&flows_parent);
+    }
+
+    #[test]
     fn default_cap_is_fifty_mib() {
         let config = Config::default();
         assert_eq!(
             ExtractSettings::from_config(&config).per_flow_max_bytes,
             50 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn relative_flows_dir_becomes_absolute_in_settings_and_output_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut config = Config::default();
+        config.pcap.flows_dir = PathBuf::from("relative-flows-test");
+        let settings = ExtractSettings::from_config(&config);
+        assert!(settings.flows_dir.is_absolute());
+        assert_eq!(settings.flows_dir, cwd.join("relative-flows-test"));
+        let path = output_path(&settings, &job("TCP", 1111, 2222));
+        assert!(path.is_absolute());
+        assert!(
+            path.starts_with(cwd.join("relative-flows-test")),
+            "path={}",
+            path.display()
+        );
+
+        // Directly constructed relative settings are also made absolute by
+        // output_path, so new pcap rows cannot be stored relative.
+        let direct = ExtractSettings {
+            ring_dir: cwd.join("ring"),
+            flows_dir: PathBuf::from("relative-flows-test"),
+            before_sec: 60,
+            after_sec: 60,
+            per_flow_max_bytes: 1024,
+        };
+        assert_eq!(output_path(&direct, &job("TCP", 1111, 2222)), path);
+        assert_eq!(
+            super::super::absolute_flows_dir(Path::new("/var/lib/sentinel/pcap/flows")),
+            PathBuf::from("/var/lib/sentinel/pcap/flows")
         );
     }
 

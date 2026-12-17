@@ -47,6 +47,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder
 use utoipa::{Modify, OpenApi, ToSchema};
 
 use crate::auth::{self, AuthState, ClientIp, Principal};
+use crate::observe;
 use crate::server::AppState;
 
 /// Default page size for every list endpoint (PLAN.md appendix C).
@@ -745,6 +746,13 @@ impl Modify for SecurityAddon {
         system::SpoolStatus,
         system::PcapStatus,
         system::StorageStatus,
+        system::DiskStatus,
+        observe::ActiveAlert,
+        observe::RulesSummary,
+        observe::DiskTargetStatus,
+        observe::MemcapReport,
+        observe::ClickHouseStorageReport,
+        observe::ClickHouseDiskReport,
         alerts::AlertItem,
         alerts::AlertListResponse,
         alerts::AlertRelatedResponse,

@@ -20,13 +20,13 @@ use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::config::{CaptureMode, Config};
+use crate::observe::{IFF_PROMISC, IFF_UP, disk_usage, parse_flags};
 use crate::store::ClickHouseStore;
 
 /// Tables expected after `ClickHouseStore::migrate`.
@@ -906,21 +906,6 @@ fn check_paths(config: &Config) -> Check {
     }
 }
 
-/// IFF_UP from `net/if.h`.
-const IFF_UP: u64 = 0x1;
-/// IFF_PROMISC from `net/if.h`.
-const IFF_PROMISC: u64 = 0x100;
-
-/// Parse a sysfs `flags` value such as `0x1003`.
-fn parse_flags(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .unwrap_or(text);
-    u64::from_str_radix(digits, 16).ok()
-}
-
 /// Read a single positive integer from a sysctl file.
 fn read_u64(path: &str) -> Result<u64> {
     let text = fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?;
@@ -966,30 +951,13 @@ fn suricata_version(text: &str) -> Option<(u64, u64, u64)> {
 /// A path that does not exist yet is resolved to its nearest existing
 /// ancestor, which is the filesystem it will be created on.
 fn free_bytes(path: &Path) -> Result<u64> {
-    let target = nearest_existing_ancestor(path)
-        .ok_or_else(|| anyhow!("no existing ancestor of {}", path.display()))?;
-    let output = Command::new("df")
-        .arg("-Pk")
-        .arg(target)
-        .output()
-        .context("failed to run df")?;
-    if !output.status.success() {
-        bail!(
-            "df -Pk {} failed ({}): {}",
-            target.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_df_available(&text).ok_or_else(|| anyhow!("cannot parse df -Pk output: {text:?}"))
+    disk_usage(path).map(|usage| usage.available_bytes)
 }
 
 /// Available 1024-byte blocks (column 4) from `df -Pk`, converted to bytes.
+#[cfg(test)]
 fn parse_df_available(text: &str) -> Option<u64> {
-    let line = text.lines().filter(|line| !line.trim().is_empty()).nth(1)?;
-    let blocks: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
-    Some(blocks.saturating_mul(1024))
+    crate::observe::parse_df(text).map(|usage| usage.available_bytes)
 }
 
 fn human_bytes(bytes: u64) -> String {

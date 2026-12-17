@@ -224,7 +224,8 @@ pub async fn run(
                             ingest::map_stats(stats, &config.sensor.id, chrono::Duration::zero());
                         row.eve_events = events_since_stats;
                         events_since_stats = 0;
-                        row.eve_lag_ms = lag_millis(&event);
+                        let eve_lag_ms = lag_millis(&event);
+                        row.eve_lag_ms = eve_lag_ms;
                         row.insert_queue_depth = queue_depth(&sender);
                         telemetry.record_stats_event();
                         telemetry
@@ -237,6 +238,9 @@ pub async fn run(
                                 decode_errors: row.decode_errors,
                                 capture_errors: row.stream_errors,
                                 eve_events: row.eve_events,
+                                eve_lag_ms,
+                                insert_queue_depth: row.insert_queue_depth,
+                                clickhouse_parts: row.clickhouse_parts,
                             })
                             .await;
                         submit(&sender, TableRow::Stats(Box::new(row)), &telemetry).await;

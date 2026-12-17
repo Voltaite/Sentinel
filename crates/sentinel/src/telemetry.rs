@@ -5,11 +5,14 @@
 //! lives behind a `RwLock`. Everything here is lock-light and never panics:
 //! a poisoned lock falls back to the last value rather than aborting a task.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::sync::RwLock;
+
+/// Sentinel stored in `capture_pps_bits` when no window pps is available.
+const PPS_NONE: u64 = u64::MAX;
 
 /// Counters shared by the ingest tasks.
 #[derive(Debug)]
@@ -65,6 +68,11 @@ pub struct Telemetry {
     clickhouse_healthy: AtomicBool,
     /// Latest Suricata stats record.
     capture: RwLock<Option<CaptureCounters>>,
+    /// Unix microseconds of the last EVE event consumed; `0` before the first.
+    last_event_micros: AtomicI64,
+    /// Average packets/s over the interval between the two most recent
+    /// `stats` records, stored as `f64` bits (`PPS_NONE` when unavailable).
+    capture_pps_bits: AtomicU64,
     /// Rule-source state for the future `/rules` API.
     rules: RwLock<RuleState>,
 }
@@ -88,6 +96,14 @@ pub struct CaptureCounters {
     pub capture_errors: u64,
     /// EVE events seen between the previous stats record and this one.
     pub eve_events: u64,
+    /// How long the stats event sat between Suricata's timestamp and Sentinel
+    /// handling it, in milliseconds (`stats.eve_lag_ms`).
+    pub eve_lag_ms: u32,
+    /// Ingest queue depth when the stats event was handled.
+    pub insert_queue_depth: u32,
+    /// `sensor_stats.clickhouse_parts` column value (currently always `0`
+    /// because the pipeline does not observe ClickHouse active parts there).
+    pub clickhouse_parts: u32,
 }
 
 /// One rule source as exposed by the future `/rules` API.
@@ -194,6 +210,13 @@ pub struct Snapshot {
     pub clickhouse_healthy: bool,
     /// Latest Suricata counters, `None` before the first `stats` record.
     pub capture: Option<CaptureCounters>,
+    /// Time the EVE consumer last accepted any event; `None` before the first.
+    pub last_event_at: Option<DateTime<Utc>>,
+    /// Average packets/s over the interval between the two most recent
+    /// `stats` records; a window average, not instantaneous pps. `None` until
+    /// two records with a positive time delta and monotonic packet counter
+    /// have been seen.
+    pub capture_pps: Option<f64>,
 }
 
 impl Telemetry {
@@ -226,13 +249,17 @@ impl Telemetry {
             eve_connected: AtomicBool::new(false),
             clickhouse_healthy: AtomicBool::new(true),
             capture: RwLock::new(None),
+            last_event_micros: AtomicI64::new(0),
+            capture_pps_bits: AtomicU64::new(PPS_NONE),
             rules: RwLock::new(RuleState::default()),
         }
     }
 
-    /// Count one event of any kind.
+    /// Count one event of any kind and remember its arrival time.
     pub fn record_event(&self) {
         self.events_total.fetch_add(1, Ordering::Relaxed);
+        self.last_event_micros
+            .store(Utc::now().timestamp_micros(), Ordering::Relaxed);
     }
 
     /// Count one queued alert.
@@ -391,9 +418,16 @@ impl Telemetry {
         self.clickhouse_healthy.store(healthy, Ordering::Relaxed);
     }
 
-    /// Store the latest Suricata counters.
+    /// Store the latest Suricata counters and recompute the window pps from
+    /// the previous record.
     pub async fn record_capture(&self, counters: CaptureCounters) {
-        *self.capture.write().await = Some(counters);
+        let mut guard = self.capture.write().await;
+        let pps = guard
+            .as_ref()
+            .and_then(|previous| window_pps(previous, &counters));
+        self.capture_pps_bits
+            .store(pps.map_or(PPS_NONE, f64::to_bits), Ordering::Relaxed);
+        *guard = Some(counters);
     }
 
     /// Publish the next scheduled rule update.
@@ -425,6 +459,13 @@ impl Telemetry {
 
     /// Read every counter for one API response.
     pub async fn snapshot(&self) -> Snapshot {
+        // `record_capture` updates the counters and the derived pps under the
+        // same write lock; reading both under the read lock yields a
+        // consistent pair.
+        let capture_guard = self.capture.read().await;
+        let capture = *capture_guard;
+        let pps_bits = self.capture_pps_bits.load(Ordering::Relaxed);
+        drop(capture_guard);
         Snapshot {
             events_total: self.events_total.load(Ordering::Relaxed),
             alerts_total: self.alerts_total.load(Ordering::Relaxed),
@@ -450,9 +491,40 @@ impl Telemetry {
             syslog_send_failures: self.syslog_send_failures.load(Ordering::Relaxed),
             eve_connected: self.eve_connected.load(Ordering::Relaxed),
             clickhouse_healthy: self.clickhouse_healthy.load(Ordering::Relaxed),
-            capture: *self.capture.read().await,
+            capture,
+            last_event_at: {
+                let micros = self.last_event_micros.load(Ordering::Relaxed);
+                if micros > 0 {
+                    DateTime::<Utc>::from_timestamp_micros(micros)
+                } else {
+                    None
+                }
+            },
+            capture_pps: if pps_bits == PPS_NONE {
+                None
+            } else {
+                Some(f64::from_bits(pps_bits))
+            },
         }
     }
+}
+
+/// Packets per second over the interval between two `stats` records.
+///
+/// Returns `None` when time did not advance or the cumulative packet counter
+/// decreased (Suricata restarted), so a stale value is never reported.
+fn window_pps(previous: &CaptureCounters, current: &CaptureCounters) -> Option<f64> {
+    let elapsed = current
+        .observed_at
+        .signed_duration_since(previous.observed_at);
+    let seconds = elapsed.num_microseconds()? as f64 / 1_000_000.0;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let delta = current
+        .kernel_packets
+        .checked_sub(previous.kernel_packets)?;
+    Some(delta as f64 / seconds)
 }
 
 #[cfg(test)]
@@ -483,10 +555,18 @@ mod tests {
                 decode_errors: 2,
                 capture_errors: 0,
                 eve_events: 9,
+                eve_lag_ms: 12,
+                insert_queue_depth: 3,
+                clickhouse_parts: 0,
             })
             .await;
 
         let snapshot = telemetry.snapshot().await;
+        assert!(snapshot.last_event_at.is_some());
+        assert_eq!(
+            snapshot.capture_pps, None,
+            "one stats record is not a window"
+        );
         assert_eq!(snapshot.events_total, 1);
         assert_eq!(snapshot.alerts_total, 1);
         assert_eq!(snapshot.truncated_lines, 1);
@@ -502,6 +582,7 @@ mod tests {
         let capture = snapshot.capture.expect("capture counters");
         assert_eq!(capture.uptime_seconds, 42);
         assert_eq!(capture.kernel_drops, 1);
+        assert_eq!(capture.eve_lag_ms, 12);
 
         telemetry
             .set_rules_state(RuleState {
@@ -528,5 +609,41 @@ mod tests {
         assert_eq!(state.sources[0].name, "et/open");
         assert_eq!(state.alerts.len(), 1);
         assert_eq!(state.alerts[0].consecutive_failures, 3);
+    }
+
+    fn counters(at: DateTime<Utc>, packets: u64, lag_ms: u32) -> CaptureCounters {
+        CaptureCounters {
+            observed_at: at,
+            uptime_seconds: 10,
+            kernel_packets: packets,
+            kernel_drops: 0,
+            kernel_ifdrops: 0,
+            decode_errors: 0,
+            capture_errors: 0,
+            eve_events: 0,
+            eve_lag_ms: lag_ms,
+            insert_queue_depth: 0,
+            clickhouse_parts: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_pps_uses_the_window_between_the_last_two_stats() {
+        let telemetry = Telemetry::new(16);
+        let start = chrono::Utc::now();
+        telemetry.record_capture(counters(start, 1000, 0)).await;
+        assert_eq!(telemetry.snapshot().await.capture_pps, None);
+
+        let second = start + chrono::Duration::seconds(2);
+        telemetry.record_capture(counters(second, 3000, 5)).await;
+        let snapshot = telemetry.snapshot().await;
+        let pps = snapshot.capture_pps.expect("window pps after two stats");
+        assert!((pps - 1000.0).abs() < 1e-6, "pps={pps}");
+        assert_eq!(snapshot.capture.expect("capture").eve_lag_ms, 5);
+
+        // A restarted Suricata (counter reset) yields no misleading rate.
+        let third = second + chrono::Duration::seconds(1);
+        telemetry.record_capture(counters(third, 50, 1)).await;
+        assert_eq!(telemetry.snapshot().await.capture_pps, None);
     }
 }
