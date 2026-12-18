@@ -50,6 +50,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::auth::{AuthVia, Principal};
+use crate::labels::SignatureLabels;
 use crate::server::AppState;
 use crate::store::ClickHouseStore;
 
@@ -97,6 +98,7 @@ fn shared(state: &AppState) -> Arc<Shared> {
                 Arc::clone(&state.store),
                 super::query_timeout(state),
                 Arc::clone(&shared),
+                Arc::clone(&state.labels),
             ));
             shared
         })
@@ -116,7 +118,12 @@ fn publish(shared: &Shared, item: StreamItem) {
 }
 
 /// Poll `alerts` with a watermark and a grace window, publishing new rows.
-async fn poll(store: Arc<ClickHouseStore>, timeout: Duration, shared: Arc<Shared>) {
+async fn poll(
+    store: Arc<ClickHouseStore>,
+    timeout: Duration,
+    shared: Arc<Shared>,
+    labels: Arc<SignatureLabels>,
+) {
     // Start one grace window in the past so delayed/replayed alerts that
     // landed just before the stream started are not lost. Existing alerts
     // older than that are fetched through `/alerts`.
@@ -177,7 +184,7 @@ async fn poll(store: Arc<ClickHouseStore>, timeout: Duration, shared: Arc<Shared
                     &shared,
                     StreamItem {
                         micros,
-                        item: Arc::new(row.into_item()),
+                        item: Arc::new(row.into_item(&labels)),
                     },
                 );
             }
@@ -435,7 +442,9 @@ mod tests {
                 app_proto: "http".to_owned(),
                 signature_id: 1,
                 signature: "sig".to_owned(),
+                signature_zh: None,
                 category: "cat".to_owned(),
+                category_zh: None,
                 severity: 2,
                 action: "allowed".to_owned(),
                 event_type: "other".to_owned(),

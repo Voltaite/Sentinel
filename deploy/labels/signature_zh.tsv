@@ -1,0 +1,69 @@
+# Sentinel 告警签名中文映射种子（UTF-8，制表符分隔：signature_id<TAB>signature<TAB>label_zh）。
+# 以 # 开头的行与空行忽略；signature 必须与 Suricata 告警原文完全一致。
+9000101	SENTINEL P2 smoke tcp payload	Sentinel P2 冒烟测试 TCP 载荷
+9000001	SENTINEL P1 test tcp syn	Sentinel P1 测试 TCP SYN
+9000002	SENTINEL P1 test http host example.test	Sentinel P1 测试 HTTP 主机 example.test
+9000001	E2E High Severity Exploit	E2E 高危漏洞利用
+9000002	E2E Related Flow Alert	E2E 关联流告警
+9000003	E2E DNS Tunnel Query	E2E DNS 隧道查询
+9000004	E2E Port Scan Probe	E2E 端口扫描探测
+9000005	E2E Live Stream Alert	E2E 实时流告警
+2010935	ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt	ET Web 应用 Apache Log4j 远程代码执行尝试
+2027865	ET POLICY XMRig Mining Pool DNS Lookup	ET 策略 XMRig 矿池 DNS 查询
+2001219	ET SCAN Potential SSH Scan	ET 扫描 潜在 SSH 扫描
+2035555	ET MALWARE Possible Cobalt Strike Beacon	ET 恶意软件 疑似 Cobalt Strike 信标
+2000537	ET SCAN Potential SSH Scan Horizontal	ET 扫描 横向潜在 SSH 扫描
+2001569	ET SCAN Behavioral Unusual Port 445 traffic Potential Scan or Infection	ET 扫描 端口 445 异常流量 潜在扫描或感染
+2001975	ET SCAN Nessus Scanner	ET 扫描 Nessus 扫描器
+2009580	ET SCAN NMAP OS Detection Probe	ET 扫描 Nmap 操作系统探测
+2003068	ET EXPLOIT Shellshock (CVE-2014-6271)	ET 漏洞利用 Shellshock（CVE-2014-6271）
+2011068	ET WEB_SERVER Possible CVE-2014-6271 Attempt in URI	ET Web 服务器 URI 中可能的 CVE-2014-6271 利用尝试
+2013028	ET POLICY curl User-Agent Outbound	ET 策略 出站 curl User-Agent
+2013022	ET POLICY Python-urllib/2.6 User-Agent Observed	ET 策略 检测到 Python-urllib/2.6 User-Agent
+2002911	ET POLICY Suspicious inbound to MSSQL port 1433	ET 策略 可疑入站 MSSQL 端口 1433
+2002910	ET POLICY Suspicious inbound to PostgreSQL port 5432	ET 策略 可疑入站 PostgreSQL 端口 5432
+2002909	ET POLICY Suspicious inbound to Oracle SQL port 1521	ET 策略 可疑入站 Oracle SQL 端口 1521
+2002912	ET POLICY Suspicious inbound to mySQL port 3306	ET 策略 可疑入站 MySQL 端口 3306
+2017346	ET EXPLOIT Apache Struts2 Jakarta Multipart Parser OGNL RCE Attempt (CVE-2017-5638)	ET 漏洞利用 Apache Struts2 Jakarta Multipart 解析器 OGNL 远程代码执行尝试（CVE-2017-5638）
+2017263	ET EXPLOIT Samba Remote Code Execution Vulnerability (CVE-2017-7494)	ET 漏洞利用 Samba 远程代码执行漏洞（CVE-2017-7494）
+2019296	ET EXPLOIT Oracle WebLogic wls-wsat Remote Code Execution (CVE-2017-10271)	ET 漏洞利用 Oracle WebLogic wls-wsat 远程代码执行（CVE-2017-10271）
+2025675	ET EXPLOIT Spring4Shell Remote Code Execution Attempt (CVE-2022-22965)	ET 漏洞利用 Spring4Shell 远程代码执行尝试（CVE-2022-22965）
+2031520	ET EXPLOIT ProxyShell Exchange SSRF Attempt (CVE-2021-34473)	ET 漏洞利用 ProxyShell Exchange SSRF 尝试（CVE-2021-34473）
+2028402	ET EXPLOIT Exchange Server RCE Attempt (CVE-2021-26855)	ET 漏洞利用 Exchange Server 远程代码执行尝试（CVE-2021-26855）
+2029270	ET EXPLOIT Confluence OGNL Injection Attempt (CVE-2022-26134)	ET 漏洞利用 Confluence OGNL 注入尝试（CVE-2022-26134）
+2013029	ET WEB_SERVER SQL Injection Attempt	ET Web 服务器 SQL 注入尝试
+2007742	ET WEB_SERVER Cross Site Scripting Attempt	ET Web 服务器跨站脚本尝试
+2007794	ET WEB_SERVER Directory Traversal Attempt	ET Web 服务器目录遍历尝试
+2003287	ET WEB_SERVER Command Injection Attempt	ET Web 服务器命令注入尝试
+2009345	ET WEB_SERVER Webshell Command and Control	ET Web 服务器 Webshell 命令与控制
+2010965	ET SCAN Zmap Scanner	ET 扫描 Zmap 扫描器
+2010966	ET SCAN Masscan Scanner	ET 扫描 Masscan 扫描器
+2010967	ET SCAN Shodan Scanner	ET 扫描 Shodan 扫描器
+2010968	ET SCAN Censys Scanner	ET 扫描 Censys 扫描器
+2010969	ET SCAN Suspicious User-Agent	ET 扫描 可疑 User-Agent
+2010970	ET POLICY RDP Connection from External Address	ET 策略 来自外部地址的 RDP 连接
+2010971	ET POLICY SSH Connection from External Address	ET 策略 来自外部地址的 SSH 连接
+2010972	ET POLICY Possible DGA Domain Lookup	ET 策略 可能的 DGA 域名查询
+2010973	ET POLICY HTTP Request to a Dynamic DNS Domain	ET 策略 向动态 DNS 域名发起 HTTP 请求
+2010974	ET POLICY HTTP Request with IP Address Host Header	ET 策略 Host 请求头为 IP 地址的 HTTP 请求
+2010975	ET POLICY Large DNS Response	ET 策略 大体积 DNS 响应
+2010976	ET INFO Observed DNS Query to .cloud TLD	ET 信息 检测到 .cloud 顶级域名的 DNS 查询
+2010977	ET INFO Observed DNS Query to .top TLD	ET 信息 检测到 .top 顶级域名的 DNS 查询
+2010978	ET INFO TLS Self-Signed Certificate	ET 信息 TLS 自签名证书
+2010979	ET MALWARE Dridex Malware Domain in DNS Query	ET 恶意软件 DNS 查询中的 Dridex 恶意域名
+2010980	ET MALWARE Emotet Malware Domain in DNS Query	ET 恶意软件 DNS 查询中的 Emotet 恶意域名
+2010981	ET MALWARE Trickbot Malware Domain in DNS Query	ET 恶意软件 DNS 查询中的 Trickbot 恶意域名
+2010982	ET TROJAN Possible Reverse Shell	ET 木马 可能的反向 Shell
+2010983	ET TROJAN Base64 Encoded PowerShell Download	ET 木马 Base64 编码的 PowerShell 下载
+2010984	ET DOS Possible SYN Flood Attack	ET 拒绝服务 可能的 SYN Flood 攻击
+2010985	ET POLICY SMB2 NT Create AndX Request For an Executable File	ET 策略 SMB2 NT Create AndX 请求可执行文件
+2010986	ET EXPLOIT EternalBlue SMB Remote Code Execution Attempt (CVE-2017-0144)	ET 漏洞利用 EternalBlue SMB 远程代码执行尝试（CVE-2017-0144）
+2010987	ET EXPLOIT RDP BlueKeep Remote Code Execution Attempt (CVE-2019-0708)	ET 漏洞利用 RDP BlueKeep 远程代码执行尝试（CVE-2019-0708）
+2010988	ET EXPLOIT OpenSSL Heartbleed Information Leak (CVE-2014-0160)	ET 漏洞利用 OpenSSL Heartbleed 信息泄露（CVE-2014-0160）
+2010989	ET EXPLOIT Apache Ghostcat AJP File Read Attempt (CVE-2020-1938)	ET 漏洞利用 Apache Ghostcat AJP 文件读取尝试（CVE-2020-1938）
+2010990	ET EXPLOIT ASP.NET ViewState Deserialization Attempt	ET 漏洞利用 ASP.NET ViewState 反序列化尝试
+2010991	ET POLICY DNS Query to a .onion Domain	ET 策略 查询 .onion 域名
+2010992	ET MALWARE Possible Ursnif Malware Activity	ET 恶意软件 疑似 Ursnif 恶意活动
+2010993	ET TROJAN Qakbot Malware Activity	ET 木马 Qakbot 恶意活动
+2010994	ET MALWARE Emotet HTTP Activity	ET 恶意软件 Emotet HTTP 活动
+2010995	ET EXPLOIT VNC Authentication Bypass Attempt	ET 漏洞利用 VNC 认证绕过尝试

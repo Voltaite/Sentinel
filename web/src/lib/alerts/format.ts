@@ -34,6 +34,28 @@ export function protocolLabel(alert: Pick<AlertItem, 'proto' | 'app_proto'>): st
 	return alert.proto;
 }
 
+/** Prefer the backend Chinese label; fall back to the original signature text. */
+export function signatureLabel(
+	signature: string | null | undefined,
+	signatureZh: string | null | undefined
+): string {
+	if (signatureZh && signatureZh.trim()) return signatureZh;
+	return signature ?? '';
+}
+
+/** Prefer the backend Chinese category; fall back to the original category text. */
+export function categoryLabel(
+	category: string | null | undefined,
+	categoryZh: string | null | undefined
+): string {
+	if (categoryZh && categoryZh.trim()) return categoryZh;
+	return category ?? '';
+}
+
+function dictLabel(dict: Record<string, string>, key: string): string | undefined {
+	return Object.hasOwn(dict, key) ? dict[key] : undefined;
+}
+
 export const EVENT_TYPE_LABELS: Record<string, string> = {
 	scan_probe: '扫描探测',
 	network_attack: '网络攻击',
@@ -49,7 +71,138 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
 
 export function eventTypeLabel(value: string): string {
 	if (!value) return '未分类';
-	return EVENT_TYPE_LABELS[value] ?? value;
+	return dictLabel(EVENT_TYPE_LABELS, value) ?? value;
+}
+
+export const ACTION_LABELS: Record<string, string> = {
+	allowed: '允许',
+	blocked: '拦截',
+	rejected: '拒绝',
+	dropped: '丢弃'
+};
+
+export function actionLabel(value: string): string {
+	return dictLabel(ACTION_LABELS, value) ?? value;
+}
+
+export const RULE_DIRECTION_LABELS: Record<string, string> = {
+	to_server: '发往服务器',
+	to_client: '发往客户端',
+	'->': '单向',
+	'<>': '双向',
+	both: '双向'
+};
+
+export function ruleDirectionLabel(value: string): string {
+	return dictLabel(RULE_DIRECTION_LABELS, value) ?? value;
+}
+
+export const MITRE_TACTIC_ZH: Record<string, string> = {
+	TA0043: '侦察',
+	TA0042: '资源开发',
+	TA0001: '初始访问',
+	TA0002: '执行',
+	TA0003: '持久化',
+	TA0004: '权限提升',
+	TA0005: '防御规避',
+	TA0006: '凭据访问',
+	TA0007: '发现',
+	TA0008: '横向移动',
+	TA0009: '收集',
+	TA0010: '数据渗出',
+	TA0011: '命令与控制',
+	TA0040: '影响'
+};
+
+export const MITRE_TECHNIQUE_ZH: Record<string, string> = {
+	T1566: '钓鱼',
+	T1059: '命令与脚本解释器',
+	T1071: '应用层协议',
+	'T1071.001': 'Web 协议',
+	'T1071.004': 'DNS',
+	T1041: '通过 C2 通道渗出',
+	T1078: '有效账户',
+	T1190: '利用面向公众的应用',
+	T1055: '进程注入',
+	T1547: '启动或登录自动执行',
+	T1110: '暴力破解',
+	T1046: '网络服务发现',
+	T1021: '远程服务',
+	T1003: '操作系统凭据转储',
+	T1105: '入口工具传输',
+	T1571: '非标准端口',
+	T1573: '加密通道',
+	T1095: '非应用层协议',
+	T1136: '创建账户',
+	T1053: '计划任务/作业',
+	T1486: '为影响而加密数据',
+	T1490: '阻止系统恢复',
+	T1562: '削弱防御',
+	T1204: '用户执行',
+	T1106: '原生 API',
+	T1090: '代理',
+	T1219: '远程访问软件',
+	T1074: '数据暂存',
+	T1560: '归档收集的数据',
+	T1595: '主动扫描',
+	T1592: '收集受害者主机信息',
+	T1589: '收集受害者身份信息',
+	T1598: '信息钓鱼',
+	T1027: '混淆文件或信息',
+	T1036: '伪装',
+	T1057: '进程发现',
+	T1082: '系统信息发现',
+	T1018: '远程系统发现',
+	T1049: '系统网络连接发现',
+	T1083: '文件和目录发现',
+	T1112: '修改注册表',
+	T1543: '创建或修改系统进程',
+	T1546: '事件触发执行',
+	T1569: '系统服务',
+	T1203: '利用客户端执行',
+	T1133: '外部远程服务',
+	'T1021.001': '远程桌面协议',
+	T1555: '凭据管理器中存储的凭据',
+	T1552: '不安全凭据',
+	T1558: '窃取 Kerberos 票据',
+	T1550: '使用备用身份验证材料',
+	T1531: '账户访问移除',
+	T1537: '传输数据到云账户',
+	T1567: '通过 Web 服务渗出',
+	T1048: '通过备用协议渗出',
+	T1070: '指标移除',
+	T1113: '屏幕捕获',
+	T1125: '视频捕获',
+	T1020: '自动渗出',
+	T1587: '开发能力',
+	T1588: '获取能力',
+	T1608: '准备阶段能力'
+};
+
+export function mitreLabel(
+	id: string | null | undefined,
+	name: string | null | undefined,
+	dict: Record<string, string>
+): string {
+	const safeId = (id ?? '').trim();
+	const safeName = (name ?? '').trim();
+	const zh = safeId ? dictLabel(dict, safeId) : undefined;
+	if (zh) return `${safeId} · ${zh}`;
+	return [safeId, safeName].filter(Boolean).join(' · ');
+}
+
+export function mitreTacticLabel(
+	id: string | null | undefined,
+	name: string | null | undefined
+): string {
+	return mitreLabel(id, name, MITRE_TACTIC_ZH);
+}
+
+export function mitreTechniqueLabel(
+	id: string | null | undefined,
+	name: string | null | undefined
+): string {
+	return mitreLabel(id, name, MITRE_TECHNIQUE_ZH);
 }
 
 export interface TriageStatusMeta {

@@ -4223,6 +4223,14 @@
             "type": "string",
             "description": "Suricata category (classtype)."
           },
+          "category_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "告警分类的中文标签；未命中映射表或分类为空时为 `null`，前端回退英文原值。",
+            "example": "Web 应用攻击"
+          },
           "community_id": {
             "type": "string",
             "description": "Community ID flow hash."
@@ -4322,6 +4330,14 @@
             "format": "int32",
             "description": "Suricata signature id.",
             "minimum": 0
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           },
           "src_asn": {
             "type": "integer",
@@ -6148,6 +6164,14 @@
           "signature": {
             "type": "string",
             "description": "Rule description (`signature`)."
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           },
           "src_ip": {
             "type": "string",

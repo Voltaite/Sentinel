@@ -77,11 +77,18 @@ impl SqliteStore {
     }
 
     /// Apply all pending migrations, creating the schema on a fresh database.
+    ///
+    /// After migrating, the embedded Chinese signature-label seed is imported
+    /// when this database has never run the seed step and the table is empty
+    /// (see [`crate::labels::ensure_seed_imported`]). The marker row prevents
+    /// a cleared table from being repopulated on the next start.
     pub async fn migrate(&self) -> Result<()> {
         MIGRATOR
             .run(&self.pool)
             .await
-            .context("failed to apply SQLite migrations")
+            .context("failed to apply SQLite migrations")?;
+        crate::labels::ensure_seed_imported(&self.pool).await?;
+        Ok(())
     }
 
     /// Borrow the connection pool.
@@ -96,9 +103,10 @@ mod tests {
 
     use super::*;
 
-    /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002, §6.2); the
-    /// migrations must create exactly these.
-    const EXPECTED_TABLES: [&str; 14] = [
+    /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002) and the
+    /// signature label tables `signature_labels`/`signature_label_meta`
+    /// (migration 0005); the migrations must create exactly these.
+    const EXPECTED_TABLES: [&str; 16] = [
         "alert_state",
         "api_tokens",
         "asset_networks",
@@ -111,6 +119,8 @@ mod tests {
         "rule_sources",
         "sessions",
         "settings_desired",
+        "signature_label_meta",
+        "signature_labels",
         "suppressions",
         "users",
     ];
@@ -162,7 +172,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 4, "each migration file must be recorded once");
+        assert_eq!(applied, 5, "each migration file must be recorded once");
     }
 
     #[tokio::test]

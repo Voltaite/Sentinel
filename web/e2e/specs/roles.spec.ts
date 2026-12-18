@@ -9,12 +9,12 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 	const base = state.auth.url;
 	await loginAs(page, base, state.viewer.username, state.viewer.password);
 	await expect(page.getByText('只读', { exact: true })).toBeVisible();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	await expect(
 		page.getByText(/当前账号为只读（viewer），可查看告警与下载 PCAP，但不能确认、关闭、备注或创建抑制规则。/)
 	).toBeVisible();
 
-	const drawer = await openAlertDrawer(page, HIGH_ALERT.signature);
+	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toBeDisabled();
 	await expect(drawer.getByRole('button', { name: '已关闭', exact: true })).toBeDisabled();
 	await expect(drawer.locator('#alert-note')).toBeDisabled();
@@ -39,9 +39,9 @@ test('analyst can triage alerts but cannot open settings', async ({ page }) => {
 	const base = state.auth.url;
 	await loginAs(page, base, state.analyst.username, state.analyst.password);
 	await expect(page.getByText('分析员', { exact: true })).toBeVisible();
-	await waitForAlertRow(page, SCAN_ALERT.signature);
+	await waitForAlertRow(page, SCAN_ALERT.signatureZh);
 
-	const drawer = await openAlertDrawer(page, SCAN_ALERT.signature);
+	const drawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
 	const ackButton = drawer.getByRole('button', { name: '已确认', exact: true });
 	await expect(ackButton).toBeEnabled();
 	const [response] = await Promise.all([

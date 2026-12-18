@@ -1,4 +1,5 @@
 import type { DashboardWorkbench, SankeyNode } from '../api/client';
+import { eventTypeLabel } from '../alerts/format';
 import { formatShanghaiTimeParts, formatTimestamp } from '../utils/format';
 
 export const STATUS_ORDER = ['open', 'acknowledged', 'closed', 'false_positive'] as const;
@@ -136,6 +137,9 @@ export function sankeyNodeDisplayLabel(
 	const label = (node.label ?? '').trim();
 	if (node.kind === 'asset_group' && (!label || label === '__ungrouped__')) {
 		return '未分组';
+	}
+	if (node.kind === 'event_type') {
+		return eventTypeLabel(label);
 	}
 	return label || node.id;
 }

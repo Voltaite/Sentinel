@@ -296,6 +296,13 @@ sudo sentinel --config "$CFG" rules status --json
 sudo sentinel --config "$CFG" geoip show
 sudo sentinel --config "$CFG" schema status --json
 
+# 中文标签映射（SQLite；--json 便于核对原文）
+sudo sentinel --config "$CFG" labels list --json
+sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db \
+  "SELECT id, signature_id, source, signature, label_zh FROM signature_labels WHERE signature_id = 2010935;"
+sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db \
+  "SELECT key, value FROM signature_label_meta;"
+
 # SQLite 完整性（只读）
 sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'PRAGMA integrity_check;'
 sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'SELECT id, action, result, source_ip, created_at FROM audit_log ORDER BY id DESC LIMIT 20;'
@@ -310,6 +317,44 @@ sudo suricata -T -c /run/sentinel/suricata.yaml -S /var/lib/sentinel/rules/curre
 `sentinel sensor status` 会给出脱敏错误分类（authentication/connection/schema/
 timeout/query）。SQLite
 `-wal` 缺失 `-shm` 或只有 `-shm` 时会降级回退，不创建 sidecar。
+
+### 6.4 告警签名仍显示英文 / 分类未中文
+
+界面对未命中映射的签名和分类按设计回退英文原值，不代表接口失败。排查顺序：
+
+1. **确认原文与 SID**：在告警详情“原始数据”或 `GET /api/v1/alerts/...` 中核对
+   `signature_id`、`signature`（大小写、空格、标点）与 `category`。`signature_zh`/
+   `category_zh` 为 `null` 表示后端未命中。
+2. **查映射表**：用 §6.3 的 `sentinel labels list --json` 或 `sqlite3` 按
+   `(signature_id, signature)` 精确查询；核对 `signature_label_meta` 是否仍有
+   `seed_imported=1`，以及是否是 `serve` 配置的同一个 SQLite 文件
+   （`storage.sqlite.path` 或 applied 配置）。
+3. **补映射**：编辑/新增 TSV 行后在服务上导入（已存在的键必须加 `--overwrite`），或
+   直接 `sqlite3` 插入/更新并设 `source='manual'`：
+
+   ```sh
+   sudo sentinel --config "$CFG" labels import --file /tmp/labels-add.tsv --overwrite
+   ```
+
+   导入前确认 SID 不超过 `u32::MAX`、签名与告警原文完全一致、无控制字符，文件不超过
+   4 MiB/10000 行；不覆盖已有键时不加 `--overwrite`。
+4. **等待热生效**：`serve` 每 15 秒重读全表，最多 15 秒后新映射生效，无需重启；查看
+   日志确认 `sentinel::labels` 记录到变化或读取错误：
+
+   ```sh
+   journalctl -u sentinel.service --since "2 minutes ago" | grep -E 'sentinel::labels|signature_labels'
+   ```
+
+   若出现 `cannot reload signature_labels`，先排查 SQLite 权限/锁/路径；若 `serve` 未
+   运行或 CLI 与 `serve` 使用的配置文件不同，映射不会生效。
+5. **分类仍未中文**：`category_zh` 来自内置 `CATEGORY_ZH` 分类表（归一化后匹配），
+   常见 ET/local 未收录分类或自定义 classtype 会回退英文，需更新代码字典，不能通过
+   `labels` CLI 修改。
+
+常见原因：规则更新后签名原文变化或 SID 被复用（双键任一不匹配即未命中）；规则更新
+新增签名尚未收录；误执行 `labels clear` 且表已空（重启不会自动回灌，需显式
+`labels import`）；只导入了种子但没有包含目标签名。`rules update`/`rollback` 本身不会
+修改映射表。
 
 ## 7. 清理残留
 

@@ -37,9 +37,11 @@
 	import { decideAlertUrlSync, isCurrentFocus } from '$lib/alerts/deepLink';
 	import {
 		alertKey,
+		eventTypeLabel,
 		EVENT_TYPE_LABELS,
 		protocolLabel,
 		severityBadge,
+		signatureLabel,
 		statusActionLabel,
 		triageStatusMeta
 	} from '$lib/alerts/format';
@@ -1010,7 +1012,9 @@
 							</span>
 
 							<div class="min-w-0">
-								<p class="break-words text-slate-900">{alert.signature}</p>
+								<p class="break-words text-slate-900">
+									{signatureLabel(alert.signature, alert.signature_zh)}
+								</p>
 								<p class="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-slate-500 md:hidden">
 									<span class="font-mono">{formatTimestamp(alert.ts)}</span>
 									<span class="break-all font-mono">
@@ -1025,8 +1029,13 @@
 									{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
 								</p>
 								<p class="truncate text-[11px] text-slate-400">
-									{#if alert.event_type}{alert.event_type}{/if}{#if alert.sensor_id}
-										· sensor {alert.sensor_id}{/if}
+									{#if alert.event_type && alert.sensor_id}
+										{eventTypeLabel(alert.event_type)} · sensor {alert.sensor_id}
+									{:else if alert.event_type}
+										{eventTypeLabel(alert.event_type)}
+									{:else if alert.sensor_id}
+										sensor {alert.sensor_id}
+									{/if}
 								</p>
 							</div>
 

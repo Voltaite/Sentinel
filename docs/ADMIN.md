@@ -185,7 +185,104 @@ sudo sentinel --config /etc/sentinel/sentinel.toml geoip reload
 把 `.mmdb` 放入 `geoip.dir`（默认 `/var/lib/sentinel/geoip`）后执行 `geoip reload`
 （或重启 `serve`）。数据库过期超过 `geoip.warning_days`（默认 45 天）会告警。
 
-### 2.4 采集配置渲染
+### 2.4 签名中文映射与标签维护
+
+WebUI 的中文显示分两层，未命中都回退英文/原始值，不隐藏原始字段：
+
+- **A 层（分类与界面字典）**：Suricata `alert.category` 由 `sentinel-eve` 的分类中文表
+  （`CATEGORY_ZH`，覆盖内置 `classification.config` 类别与常见 ET classtype）按归一化
+  键（ASCII 小写，`-`/`_` 与连续空白折叠为单个空格）查表，告警 API 返回
+  `category_zh`；动作（`allowed/blocked/rejected/dropped`）、规则方向
+  （`to_server/to_client/->/<>/both`）、资产关键级别（`low/medium/high/critical`）与
+  MITRE 战术/技术 ID 由 WebUI 前端字典显示中文。字典未收录的分类或枚举保留英文/原始
+  值。分类表随代码发布，当前没有在线编辑入口，新增分类需更新代码。
+- **B 层（告警签名中文映射）**：SQLite 表 `signature_labels` 按
+  `(signature_id, signature)` 双键把签名原文映射为中文标签，告警 API 返回
+  `signature_zh`；未命中（含字段为 `null`）时前端回退显示英文签名原文。
+- 协议名（`proto`/`app_proto`，如 TCP/UDP/HTTP/TLS）、域名/URL、CVE、原始签名文本、
+  IP/端口等始终保留原值；中文字段只新增展示文本，不替换原始字段，也不改变既有
+  OpenAPI 字段语义。
+
+#### 表结构与命中规则
+
+SQLite migration 0005（`crates/sentinel/migrations/sqlite/0005_signature_labels.sql`；
+当前迁移为 SQLite 0001–0005，共 17 张表）新增：
+
+- `signature_labels(id, signature_id, signature, label_zh, source, created_at,
+  updated_at)`，`UNIQUE(signature_id, signature)`；`source` 取 `seed`（内嵌种子）、
+  `manual`（手工改库）或 `import`（`labels import --file`）。
+- `signature_label_meta(key, value, updated_at)`：标记表；`seed_imported=1` 表示首次
+  种子步骤已执行。
+
+命中要求 **SID 与签名原文完全一致**：同一 SID 在不同规则版本可能对应不同原文，只按
+SID 匹配会把译文套到错误规则上，因此任一不匹配都按未命中回退英文。
+
+#### 种子文件与 TSV 格式
+
+仓库种子 `deploy/labels/signature_zh.tsv` 编译时内嵌进二进制（`include_str!`，实现见
+`crates/sentinel/src/labels.rs`），当前 67 条（本地规则 3、fixtures 4、E2E 5、常见 ET
+55），用于开发/验收，生产也可直接使用。文件为 UTF-8、制表符分隔三列：
+
+```text
+# 注释行与空行忽略
+signature_id<TAB>signature<TAB>label_zh
+```
+
+- `signature_id`：告警 SID，非负整数且不超过 `u32::MAX`（告警字段类型上限）。
+- `signature`：与 Suricata 告警 `signature` 原文完全一致（字段首尾空白会被去掉）。
+- `label_zh`：非空中文标签；`signature` 与 `label_zh` 拒绝 NUL 及其他控制字符。
+- 每行必须恰好三列，`#` 开头行与空行忽略；错误信息带 1-based 行号。
+- 导入文件上限为 **4 MiB、10000 行**，超限会被拒绝且不写入任何行。
+- 规则更新后新增的签名未收录时回退英文，按需补充 TSV 后重新导入即可。
+
+#### 首次启动、升级与热生效
+
+打开并迁移 SQLite 时（`serve` 启动、`sentinel migrate` 或多数 CLI 子命令），
+`SqliteStore::migrate()` 后调用 `labels::ensure_seed_imported()`：
+
+- 标记表无 `seed_imported` 且 `signature_labels` 为空：导入内嵌种子（`source=seed`）
+  并写标记；从 0004 升级到 0005 时表是新建且为空的，因此也走这一步导入种子；
+- 无标记但表中已有行（对应手工预置，或旧构建已导入过的库）：保留原有数据，只补写标记；
+- 已有标记：不再自动导入；因此操作员 `labels clear` 后重启不会回灌种子。
+
+`serve` 启动时加载整表到内存 `ArcSwap`，随后每 **15 秒**重读全表并在内容变化时替换，
+因此改表、删行或 `clear` 后最多 15 秒生效，无需重启；读取失败会保留旧映射并在日志
+记录 `cannot reload signature_labels`。`rules update`/`rules rollback` 不触碰
+`signature_labels` 表（规则版本切换不会清空已有译文）。
+
+#### CLI 维护命令
+
+```sh
+# 导入内嵌种子（source=seed）；已有 (signature_id, signature) 保留不覆盖
+sudo sentinel --config /etc/sentinel/sentinel.toml labels import
+
+# 导入外部 TSV（source=import）；默认跳过已存在的键，--overwrite 才更新
+sudo sentinel --config /etc/sentinel/sentinel.toml labels import --file /tmp/labels.tsv
+sudo sentinel --config /etc/sentinel/sentinel.toml labels import --file /tmp/labels.tsv --overwrite
+
+# 查看全部映射（表格或 JSON 字段 id/signature_id/signature/label_zh/source/时间）
+sudo sentinel --config /etc/sentinel/sentinel.toml labels list
+sudo sentinel --config /etc/sentinel/sentinel.toml labels list --json
+
+# 只清某一来源，或清空全表（无 --source）
+sudo sentinel --config /etc/sentinel/sentinel.toml labels clear --source import
+sudo sentinel --config /etc/sentinel/sentinel.toml labels clear
+```
+
+- `import` 在一个事务内写入；先完整解析校验，解析失败不写任何行。无 `--overwrite` 时
+  仅插入缺失键（输出 `(N rows written)` 为实际写入行数）；`--overwrite` 会更新已有键的
+  `label_zh`、`source` 与 `updated_at`。未给 `--file` 时使用内嵌种子且 `source=seed`，
+  给 `--file` 时为 `source=import`。
+- `clear --source seed|manual|import` 只删除该来源的行；不带 `--source` 清空全表。
+  **清空不可恢复且不会自动备份人工翻译**：执行前先备份 SQLite（停写后用
+  `sentinel backup create`，或在线用 `sqlite3 <db> ".backup <path>"`）。清空后可用
+  `sentinel labels import` 重新导入内嵌种子恢复默认映射；`seed_imported` 标记只阻止
+  重启时自动回灌，不阻止显式 `import`。
+- 也可在停写窗口用 `sqlite3` 直接 `INSERT`/`UPDATE` 并设 `source='manual'`（注意
+  `updated_at`），同样在 ≤15 秒内被 `serve` 热加载。CLI 与 `serve` 应使用同一配置文件
+  与同一个 SQLite 路径，否则改的是另一个库。
+
+### 2.5 采集配置渲染
 
 采集配置由 Sentinel 从 `Config` 渲染，不要手改输出文件：
 

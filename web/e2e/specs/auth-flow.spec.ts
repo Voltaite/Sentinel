@@ -51,7 +51,10 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await page.getByRole('button', { name: '登录', exact: true }).click();
 	await expect(page).toHaveURL(/\/alerts$/);
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
+	await expect(
+		page.locator('main li button').filter({ hasText: HIGH_ALERT.signature })
+	).toHaveCount(0);
 	await expect(page.getByText(`已加载 ${state.seedAlertCount} 条`)).toBeVisible();
 	await expect(page.getByText(state.admin.username)).toBeVisible();
 
@@ -59,30 +62,30 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await expect(page.getByText('实时已连接')).toBeVisible({ timeout: 20_000 });
 	await insertLiveAlert(state);
 	await expect(page.getByText(/1 条新告警/).first()).toBeVisible({ timeout: 20_000 });
-	await expect(page.locator('main li button').filter({ hasText: LIVE_ALERT.signature })).toHaveCount(0);
+	await expect(page.locator('main li button').filter({ hasText: LIVE_ALERT.signatureZh })).toHaveCount(0);
 	expect(new URL(page.url()).pathname).toBe('/alerts');
 	await page.locator('[aria-live="polite"] button').click();
-	await waitForAlertRow(page, LIVE_ALERT.signature);
+	await waitForAlertRow(page, LIVE_ALERT.signatureZh);
 	await expect(page.getByText(/1 条新告警/)).toHaveCount(0);
 
 	// --- 3. Filters write URL, survive reload and browser back/forward ---
 	await page.getByRole('button', { name: '严重', exact: true }).click();
 	await expect.poll(() => searchParam(page, 'severity')).toBe('1');
 	await expect(page.getByText('已加载 1 条')).toBeVisible();
-	await expect(page.locator('main li button').filter({ hasText: HIGH_ALERT.signature })).toHaveCount(1);
-	await expect(page.locator('main li button').filter({ hasText: RELATED_ALERT.signature })).toHaveCount(0);
-	await expect(page.locator('main li button').filter({ hasText: LIVE_ALERT.signature })).toHaveCount(0);
+	await expect(page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh })).toHaveCount(1);
+	await expect(page.locator('main li button').filter({ hasText: RELATED_ALERT.signatureZh })).toHaveCount(0);
+	await expect(page.locator('main li button').filter({ hasText: LIVE_ALERT.signatureZh })).toHaveCount(0);
 
 	const eventTypeInput = page.locator('label').filter({ hasText: '事件类型' }).locator('input').first();
 	await eventTypeInput.fill('network_attack');
 	await eventTypeInput.press('Enter');
 	await expect.poll(() => searchParam(page, 'event_type')).toBe('network_attack');
 	await expect(page.getByText('已加载 1 条')).toBeVisible();
-	await expect(page.locator('main li button').filter({ hasText: HIGH_ALERT.signature })).toHaveCount(1);
+	await expect(page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh })).toHaveCount(1);
 
 	await page.reload();
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	expect(new URL(page.url()).searchParams.get('severity')).toBe('1');
 	expect(new URL(page.url()).searchParams.get('event_type')).toBe('network_attack');
 	await expect(
@@ -97,21 +100,22 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await page.goBack();
 	await expect(page).toHaveURL(/\/alerts\?.*severity=1.*event_type=network_attack/);
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	await expect(page.getByText('已加载 1 条')).toBeVisible();
 	expect(new URL(page.url()).searchParams.get('event_type')).toBe('network_attack');
 
 	await page.getByRole('button', { name: '重置筛选' }).click();
 	await expect.poll(() => new URL(page.url()).search).toBe('');
-	await waitForAlertRow(page, LIVE_ALERT.signature);
+	await waitForAlertRow(page, LIVE_ALERT.signatureZh);
 	await expect(page.getByText(/已加载 \d+ 条/)).toBeVisible();
 
 	// --- 4. Detail drawer: related alerts, timeline, triage persistence ---
-	let drawer = await openAlertDrawer(page, HIGH_ALERT.signature);
-	await expect(drawer.getByText(RELATED_ALERT.signature).first()).toBeVisible();
+	let drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await expect(drawer.getByText(RELATED_ALERT.signatureZh).first()).toBeVisible();
+	await expect(drawer.getByText('尝试获取管理员权限').first()).toBeVisible();
 	await expect(drawer.getByText(/流 1234567890123456789/).first()).toBeVisible();
 	await expect(
-		drawer.getByText(/flow closed \(1200 bytes to server, 3400 to client\)/)
+		drawer.getByText(/流 已关闭（发往服务器 1200 字节，发往客户端 3400 字节）/)
 	).toBeVisible();
 
 	await drawer.getByRole('button', { name: '已确认', exact: true }).click();
@@ -165,8 +169,8 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 
 	// Reload and re-open: the triage state and note are persisted in the backend.
 	await page.reload();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
-	drawer = await openAlertDrawer(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
+	drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	await expect(drawer.getByRole('button', { name: '重新打开' })).toBeVisible();
 	await expect(drawer.getByText('已保存备注：e2e triage note')).toBeVisible();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
@@ -253,7 +257,7 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await expect.poll(() => searchParam(page, 'dst_ip')).toBe('10.0.0.10');
 	await expect.poll(() => searchParam(page, 'dst_port')).toBe('443');
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	await page.goBack();
 	await expect(page).toHaveURL(/\/dashboard\?/);
@@ -271,7 +275,7 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await expect(page).toHaveURL(/\/alerts\?/);
 	await expect.poll(() => searchParam(page, 'dst_ip')).toBe('10.0.0.10');
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	await page.goBack();
 	await expect(page).toHaveURL(/\/dashboard\?/);
@@ -294,7 +298,7 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	});
 	await recentSection
 		.locator('button')
-		.filter({ hasText: HIGH_ALERT.signature })
+		.filter({ hasText: HIGH_ALERT.signatureZh })
 		.first()
 		.click();
 	await expect(page).toHaveURL(/\/alerts\?/);
@@ -302,7 +306,7 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
 	const deepDrawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(deepDrawer).toBeVisible();
-	await expect(deepDrawer.getByRole('heading', { name: HIGH_ALERT.signature })).toBeVisible();
+	await expect(deepDrawer.getByRole('heading', { name: HIGH_ALERT.signatureZh })).toBeVisible();
 	await deepDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(deepDrawer).toHaveCount(0);
 

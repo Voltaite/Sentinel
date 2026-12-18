@@ -77,6 +77,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     })
 }
 
@@ -330,6 +331,7 @@ async fn dashboard_aggregates_empty_and_populated_windows() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let viewer = login(&app, "viewer1").await;
 
@@ -574,6 +576,8 @@ async fn dashboard_aggregates_empty_and_populated_windows() {
     assert_eq!(recent[0]["alert_id"], "1003");
     assert_eq!(recent[0]["status"], "closed");
     assert_eq!(recent[0]["signature"], "sig 1003");
+    assert!(recent[0].get("signature_zh").is_some(), "{}", recent[0]);
+    assert!(recent[0]["signature_zh"].is_null(), "{}", recent[0]);
     assert_eq!(recent[0]["src_ip"], "10.0.0.2");
     assert_eq!(recent[0]["dst_ip"], "10.0.0.20");
     assert_eq!(recent[0]["dst_port"], 22);

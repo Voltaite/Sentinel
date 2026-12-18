@@ -301,6 +301,7 @@ async fn api_sensor_exposes_alerts_and_new_telemetry_fields() {
         web: WebSource::Embedded,
         telemetry,
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let response = app
         .oneshot(
@@ -892,6 +893,7 @@ async fn api_sensor_uses_applied_config_watermark() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let response = app
         .oneshot(
@@ -1086,6 +1088,7 @@ async fn clickhouse_status_queries_against_real_database() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings: Arc::new(SettingsRuntime::new(api_config)),
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let response = app
         .clone()

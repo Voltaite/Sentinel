@@ -62,7 +62,9 @@ const EVENT_TYPE_PALETTE_INDEX: Record<string, number> = {
 
 /** Stable event-type color shared by the donut, its legend and the type table. */
 export function eventTypeColor(eventType: string): string {
-	const known = EVENT_TYPE_PALETTE_INDEX[eventType];
+	const known = Object.hasOwn(EVENT_TYPE_PALETTE_INDEX, eventType)
+		? EVENT_TYPE_PALETTE_INDEX[eventType]
+		: undefined;
 	if (known !== undefined) return EVENT_TYPE_PALETTE[known];
 	let hash = 0;
 	for (const char of eventType) {
@@ -93,7 +95,7 @@ export const SANKEY_FALLBACK_META: SankeyKindMeta = {
 };
 
 export function sankeyKindMeta(kind: string): SankeyKindMeta {
-	return SANKEY_KIND_META[kind] ?? SANKEY_FALLBACK_META;
+	return Object.hasOwn(SANKEY_KIND_META, kind) ? SANKEY_KIND_META[kind] : SANKEY_FALLBACK_META;
 }
 
 export const SANKEY_KIND_LEGEND: Array<{ kind: string; label: string; color: string }> = [

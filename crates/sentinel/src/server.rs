@@ -105,6 +105,8 @@ pub struct AppState {
     pub auth: AuthState,
     /// Configuration desired state, apply/rollback and hot runtime handles.
     pub settings: Arc<SettingsRuntime>,
+    /// Chinese signature labels, reloaded from SQLite every 15 seconds.
+    pub labels: Arc<crate::labels::SignatureLabels>,
 }
 
 /// Static file origin, decided once at startup.
@@ -318,6 +320,18 @@ pub async fn serve(config: Config) -> Result<()> {
         .context("failed to load the stored configuration")?;
     let auth = AuthState::new(sqlite, effective_config.auth.clone());
 
+    // Signature label cache: first load happens before the listener starts; the
+    // refresh task below keeps it in step with SQLite edits, imports and clears.
+    let labels = match crate::labels::SignatureLabels::load(auth.pool()).await {
+        Ok(labels) => Arc::new(labels),
+        Err(err) => {
+            warn!(
+                target: "sentinel::server",
+                "failed to load signature labels; Chinese labels unavailable until the next refresh: {err:#}"
+            );
+            crate::labels::SignatureLabels::empty_shared()
+        }
+    };
     let config = Arc::new(effective_config);
     let store = Arc::new(
         ClickHouseStore::connect(&config.storage.clickhouse)
@@ -354,6 +368,11 @@ pub async fn serve(config: Config) -> Result<()> {
         .max(1);
     let (sender, receiver) = mpsc::channel(queue_capacity);
     let (stop_tx, stop_rx) = watch::channel(false);
+    let labels_task = crate::labels::spawn_refresh_loop(
+        Arc::clone(&labels),
+        auth.pool().clone(),
+        stop_rx.clone(),
+    );
 
     // Alert-triggered PCAP extraction: off entirely when `pcap.enabled` is
     // false. The queue is handed to the writer below; extraction and retention
@@ -450,6 +469,7 @@ pub async fn serve(config: Config) -> Result<()> {
         telemetry,
         auth,
         settings: Arc::clone(&settings_runtime),
+        labels,
     };
 
     if config.auth.require_auth {
@@ -544,6 +564,7 @@ pub async fn serve(config: Config) -> Result<()> {
     settings_runtime
         .shutdown_syslog(SYSLOG_SHUTDOWN_TIMEOUT)
         .await;
+    crate::labels::shutdown_refresh_loop(labels_task).await;
     info!(target: "sentinel::server", "ingest tasks stopped");
 
     served

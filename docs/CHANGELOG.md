@@ -1,5 +1,15 @@
 # Sentinel 发布说明与变更记录
 
+## 未发布
+
+- 中文界面与告警中文展示：新增分类中文表 `CATEGORY_ZH`（API 字段 `category_zh`）、签名中文映射表
+  `signature_labels`（SQLite migration 0005）、内嵌种子
+  `deploy/labels/signature_zh.tsv` 与 `sentinel labels import/list/clear` CLI；
+  `serve` 每 15 秒热刷新映射，API 增加 `signature_zh`/`category_zh` 字段，告警
+  时间线改为中文模板；未命中回退英文原值。
+- 配套更新管理员/运行/用户文档与 `deploy/labels/README.md`；标签 TSV 导入校验
+  SID 上限与控制字符，并限制 ≤4 MiB、≤10000 行。
+
 ## v1.0.0（2026-12-17）
 
 Sentinel 首个正式版本 v1.0.0。单传感器旁挂式 IDS，覆盖 SPAN 采集、Suricata

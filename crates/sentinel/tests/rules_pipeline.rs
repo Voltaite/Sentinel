@@ -275,6 +275,16 @@ async fn rule_rows(store: &SqliteStore) -> Vec<(i64, String, String)> {
         .unwrap()
 }
 
+async fn label_rows(store: &SqliteStore) -> Vec<(i64, String, String, String)> {
+    sqlx::query_as(
+        "SELECT signature_id, signature, label_zh, source FROM signature_labels \
+         ORDER BY signature_id, signature",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn the_pipeline_switches_checks_fails_and_rolls_back() {
     let dir = temp_dir("pipeline");
@@ -289,6 +299,18 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
         .await
         .unwrap();
     store.migrate().await.unwrap();
+    // Rule updates must never clear or overwrite signature_labels.
+    sqlx::query(
+        "INSERT INTO signature_labels (signature_id, signature, label_zh, source) \
+         VALUES (424242, 'manual keep', '保留', 'manual')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let labels_before = label_rows(&store).await;
+    assert!(labels_before.iter().any(|(sid, signature, label, source)| {
+        *sid == 424242 && signature == "manual keep" && label == "保留" && source == "manual"
+    }));
     let sender = FakeSender::new(3, 0);
 
     let payloads = HashMap::from([
@@ -429,6 +451,11 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
     assert!(
         !rows.iter().any(|(sid, ..)| *sid == 2010937),
         "v2 SID is gone"
+    );
+    assert_eq!(
+        label_rows(&store).await,
+        labels_before,
+        "rule update and rollback must not touch signature_labels"
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
