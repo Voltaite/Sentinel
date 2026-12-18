@@ -2,6 +2,16 @@
 
 ## 未发布
 
+- 告警列表确认状态与告警次数：列表首屏展示持久 triage 状态（本地处置缓存优先，
+  其次取列表接口 `triage_status`，缺失按 `open`），新增告警次数列（同一
+  `sensor_id`+`signature_id`+`src_ip`+`dest_ip`，不含端口/协议/事件类型，仅按
+  列表 `from`/`to` 时间窗统计，无时间窗按 180 天保留期；其他筛选不缩小次数）。
+  `GET /api/v1/alerts` 的 `AlertItem` 新增可选字段 `triage_status`/`alert_count`
+  （详情、关联、SSE 与驾驶舱不返回）；计数聚合失败时列表降级返回 200 且本页次数
+  列显示 `—`；同步重新生成 OpenAPI/schema 并更新用户/已知问题文档。
+- 修复处置成功提示重复“已”（如“已已确认”），按操作显示“已确认/已关闭/已标记为
+  误报/已重新打开”；告警列表列重排为时间、级别、签名、告警次数、源→目的、协议、
+  确认状态。
 - 中文界面与告警中文展示：新增分类中文表 `CATEGORY_ZH`（API 字段 `category_zh`）、签名中文映射表
   `signature_labels`（SQLite migration 0005）、内嵌种子
   `deploy/labels/signature_zh.tsv` 与 `sentinel labels import/list/clear` CLI；

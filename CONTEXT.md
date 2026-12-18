@@ -469,8 +469,9 @@
   - 关联分组与 PLAN §6.7 有差异：后端只返回同流（仅 `flow_id`，不含
     `community_id`）、同五元组、同源 IP、同目标 IP（不分端口）四组，没有
     同手法（签名/tag/MITRE technique）分组；每组上限 200 而非 PLAN 的 50。
-  - 列表不显示未打开告警的持久 triage 状态；状态缓存只来自已打开抽屉或
-    已执行处置动作的告警。
+  - 列表首屏展示每条告警的持久 triage 状态（来自 `GET /api/v1/alerts` 的
+    `triage_status`，本地已打开抽屉/已执行处置的缓存优先）；告警次数列同切片
+    补齐，口径与降级行为见文末「告警列表确认状态与告警次数」。
   - 抽屉内抑制列表与 PCAP 列表都只请求前 50 条；抑制列表有截断提示，PCAP
     列表未做“加载更多”。
   - svelte-check 有 2 个 `state_referenced_locally` 警告（详情组件按
@@ -849,10 +850,11 @@
     WebUI 传感器页尚未展示新增字段。
   - **资产与告警筛选**：`GET /api/v1/assets` 无分页参数，页一次返回全部资产；
     `GET /api/v1/alerts` 的 `q` 接受但忽略（页面已注明）；没有按 triage 状态
-    筛选的参数（S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`）；列表不显示
-    未打开告警的持久 triage 状态；关联分组只有同流/同五元组/同源/同目标四组
-    （无同手法分组），每组上限 200；详情接口不返回原始 EVE，抽屉的“原始数据”
-    展示 API 告警 JSON；抑制与 PCAP 列表只取前 50 条。
+    筛选的参数（S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`）；列表已通过
+    `triage_status`/`alert_count` 展示持久状态与告警次数（见文末切片）；
+    关联分组只有同流/同五元组/同源/同目标四组（无同手法分组），每组上限 200；
+    详情接口不返回原始 EVE，抽屉的“原始数据”展示 API 告警 JSON；抑制与 PCAP
+    列表只取前 50 条。
   - **审计与用户/令牌**：审计行无独立 `details` 字段（只有 id/actor/action/
     object/result/source_ip/created_at）；本地用户管理仅 CLI
     `sentinel user add/reset/passwd/disable`，无 HTTP 用户接口；`/auth/tokens`
@@ -2138,3 +2140,67 @@
 - **已知缺口/未验证**：live ClickHouse 测试未跑（workspace 中 15 ignored）；15 秒
   刷新循环无墙钟计时测试（仅单测 `refresh` 换入/删除与 CLI/API 集成覆盖）；种子中
   ET 条目未联网与上游规则原文逐条核对；前端切片并行修改 `web/`，不在本切片验证范围。
+
+## 告警列表确认状态与告警次数（已完成切片）
+
+- **API 契约**：`AlertItem` 新增两个可选字段（`crates/sentinel/src/api/alerts.rs`，
+  `docs/openapi.json` 与 `web/src/lib/api/schema.ts` 由生成命令产生）：
+  - `triage_status`：`open`/`acknowledged`/`closed`/`false_positive`，来自 SQLite
+    `alert_state`；无记录默认 `open`。列表 handler 对当前页 `alert_id` 去重后
+    用一次 `IN (...)` 批量查询（页上限 500，远低于 SQLite 绑定变量上限）；
+    `alert_state` 读取失败仍按既有错误传播，不降级。
+  - `alert_count`：同一 `sensor_id + signature_id + src_ip + dest_ip`（不区分端口、
+    协议、事件类型）的告警条数，包含当前行；只应用列表筛选的 `from`/`to`（`from`
+    含、`to` 不含），其他筛选条件不影响计数；缺省时间边界按 180 天保留期统计。
+    每个列表页用一条 ClickHouse 聚合查询批量算本页唯一 key（key 去重、
+    `sensor_id IN`/`signature_id IN` + key 的 `toIPv6(?)` 等值 OR 谓词，按
+    `sensor_id, signature_id, src_ip, dest_ip` 分组）。缺失 bucket 保守回退为 1，
+    并在 debug 级别记录一次缺失行数。
+  - 两者仅在列表项上为 `Some`；详情、关联、SSE `AlertItem` 与驾驶舱
+    `RecentEvent` 的旧构造路径保持 `None` 且不序列化，字段与旧行为不变。
+  - 计数聚合查询失败降级：记录 `tracing::warn`（固定失败原因文案，如
+    ClickHouse 不可达/超时/拒绝查询；不记录 SQL、绑定值或原始服务端错误），本页
+    所有 `alert_count` 保持 `None`，列表仍返回 200；前端次数列显示 `—`。
+    `load_alert_states` 失败仍返回现有错误。纯函数
+    `apply_alert_counts(items, keys, Result<...>)` 单测覆盖 Ok 正常/缺 key 回退 1
+    与 Err 全部置 `None`。
+- **前端展示（当前已实现）**：告警列表列顺序为时间、级别、签名、告警次数、
+  源→目的、协议、确认状态；确认状态优先级为本地 `triageStates`（打开过抽屉或
+  已执行处置）> 列表行 `triage_status` > `open`；缺 `alert_count` 的 SSE 新告警
+  显示 `—`，刷新列表后获得计数。处置成功提示改为单次“已确认/已关闭/已标记为
+  误报/已重新打开”（修复重复“已”）；用户/已知问题文档同步更新（`docs/USER.md`、
+  `docs/KNOWN_ISSUES.md`、`docs/CHANGELOG.md` 未发布条目）。
+- **成本评估与实测（2026-12-18，`sentinel-dev` 的 `ch-dev` ClickHouse 26.8.36.3，
+  独立随机库、插入后已 Drop；非生产数据，仅 dev 参考值）**：
+  - 规模与查询：500,000 行批量数据 + 500 行重复目标 key，共 500,500 行，跨 6 个
+    `toDate(ts)` 分区（2026-12-13..18）；50 个页面 key 的聚合 SQL 约 7.8 KB
+    （50 个 OR key 谓词），目标 key 在 1 天窗口内计数 100、无时间窗计数 500。
+  - 3 次热运行 `system.query_log` 中位数/范围：带 1 天 `from`/`to` 约 54–55 ms，
+    读取 159,659 行 / 5,841,550 字节，内存约 12 MB；无时间窗约 68–70 ms，读取
+    303,892 行 / 10,951,090 字节，内存约 17–21 MB。`EXPLAIN indexes=1` 显示带
+    时间窗裁剪到 3/11 parts、24/67 granules，无时间窗为 11/11 parts、67/67
+    granules。有时间窗时依赖分区裁剪、
+    `(sensor_id, ts)` 主键前缀和 `sensor_id`/`signature_id`/地址索引条件；无时间窗
+    会扫描相关 sensor 在 TTL 内的分区。该基准数据量小、缓存与分区合并会影响
+    耗时，不代表生产 SLA。
+  - 满页 500 行：单测断言 500 个唯一 key 的 SQL < 128 KiB、占位符数量与 binds
+    数量一致（2004）；live 用 500 个唯一 key 实测
+    `GET /api/v1/alerts?from=...&to=...&limit=500` 返回 200、500 项且
+    `alert_count=1`，整次请求（含状态与计数查询）首次约 1.23 s、复跑约 0.25 s，
+    未触及 ClickHouse `max_query_size` 或参数上限。
+- **测试与运行方式**：Rust 单测覆盖批量状态默认 `open`、计数 SQL/绑定/去重、
+  500 key SQL 规模、`AlertItem` 序列化与 `apply_alert_counts` 降级。live 集成测试
+  `crates/sentinel/tests/alerts_filters.rs` 的新用例使用随机独立库
+  `sentinel_alerts_list_it_*` 与 `TestDatabaseGuard`（失败也会 Drop），覆盖默认
+  `open`、PATCH 后持久状态、计数边界（不同端口/签名/源/目的/sensor、时间窗外、
+  `ts == from` 计入、`ts == to` 排除、纯 IPv6 `2001:db8::1`→`2001:db8::2`、其他
+  筛选不缩小计数、无时间窗计入保留期全部）、详情/related 不含新字段及 500 行上限。
+  既有 S9 live 用例仍使用 `sentinel_p3_s9_test`。`scripts/ci.sh clickhouse` 只跑
+  `clickhouse_migrate`，不默认运行这些 `alerts_filters` ignored 用例；复跑命令：
+  `SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_URL=http://127.0.0.1:8123
+  SENTINEL_TEST_CLICKHOUSE_PASSWORD=... cargo test -p sentinel --test alerts_filters
+  -- --ignored --nocapture`。
+- **已知限制/后续未做**：无 `from`/`to` 时每次列表请求做一次保留期聚合，可能
+  随数据量变慢（失败时次数列显示 `—`）；`triage_status` 仍按 `alert_id` 单键
+  存储（不同 sensor 同 `alert_id` 共享，既有语义）；无按 triage 状态筛选；默认
+  列表时间窗、预聚合/物化视图与计数缓存均未实现。

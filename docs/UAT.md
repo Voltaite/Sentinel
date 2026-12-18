@@ -443,8 +443,9 @@ signature/src_ip/dst_ip/dst_port/asset_group）、列表/加载更多、打开�
 通过判定：API 200 且字段/计数正确（自动 smoke 还断言 related base/分组/窗口结构与
 triage 写入产生 `alert.state` 审计行）；浏览器可查看/筛选/关联/时间线；triage 写后
 重读与重启后持久化；viewer 不可写；关联/时间线无 500/超时。失败/排障：
-`RUNBOOK.md` §6、`KNOWN_ISSUES.md` §4.4（关联分组/上限、列表不显示未打开状态、
-`q` 忽略为已知限制）。
+`RUNBOOK.md` §6、`KNOWN_ISSUES.md` §4.4（关联分组/上限、无 `from`/`to` 时告警
+次数聚合成本与失败降级、triage 状态无筛选与按 `alert_id` 单键共享、`q` 忽略为
+已知限制）。
 
 ### 7.4 规则（四源状态、更新、回滚）
 
