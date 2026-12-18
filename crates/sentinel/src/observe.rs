@@ -23,6 +23,7 @@ use crate::config::{Config, GeoIpConfig};
 use crate::enrich::geoip::{GeoIpStatus, read_status};
 use crate::rules::{self, RuleStatus};
 use crate::store::ClickHouseStore;
+use crate::timefmt::format_rfc3339_or_original;
 
 /// Tables whose absence means the API schema was never migrated (same
 /// contract as `/api/v1/health`).
@@ -355,6 +356,11 @@ pub struct ActiveAlert {
     pub code: String,
     /// Human-readable explanation with the observed values.
     pub message: String,
+    /// UTC RFC 3339 timestamp of `last_event_at` for the `no_events` alert.
+    /// The CLI renderer converts it to Beijing time; it is excluded from the
+    /// JSON/API contract by `serde(skip)`.
+    #[serde(skip)]
+    pub last_event_at: Option<String>,
 }
 
 /// Inputs of the pure §6.12 alert evaluation.
@@ -429,10 +435,11 @@ impl Default for AlertInputs {
 #[must_use]
 pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
     let mut alerts = Vec::new();
-    let mut push = |code: &str, message: String| {
+    let mut push = |code: &str, message: String, last_event_at: Option<String>| {
         alerts.push(ActiveAlert {
             code: code.to_owned(),
             message,
+            last_event_at,
         });
     };
 
@@ -442,6 +449,7 @@ pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
         push(
             "kernel_drops",
             format!("Suricata kernel_drops={drops} in the latest stats record"),
+            None,
         );
     }
 
@@ -449,6 +457,7 @@ pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
         push(
             "interface_down",
             format!("capture interface {} is down", input.interface_name),
+            None,
         );
     }
 
@@ -458,18 +467,27 @@ pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
         // rather than producing a negative age or a false no_events alert.
         let age_secs = input.now.signed_duration_since(last).num_seconds().max(0);
         if age_secs >= NO_EVENTS_ALERT_SECS {
-            let message = if input.last_event_at.is_some() {
-                format!(
-                    "no EVE events for {age_secs}s (last event at {})",
-                    rfc3339(last)
-                )
+            if let Some(event_at) = input.last_event_at {
+                let timestamp = rfc3339(event_at);
+                push(
+                    "no_events",
+                    format!("no EVE events for {age_secs}s (last event at {timestamp})"),
+                    Some(timestamp),
+                );
             } else {
-                format!("no EVE events since observation started {age_secs}s ago")
-            };
-            push("no_events", message);
+                push(
+                    "no_events",
+                    format!("no EVE events since observation started {age_secs}s ago"),
+                    None,
+                );
+            }
         }
     } else if input.no_events_recorded {
-        push("no_events", "no EVE events have been recorded".to_owned());
+        push(
+            "no_events",
+            "no EVE events have been recorded".to_owned(),
+            None,
+        );
     }
 
     let threshold = if input.disk_threshold > 0.0 && input.disk_threshold <= 1.0 {
@@ -494,6 +512,7 @@ pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
                 "disk usage {details} is at or above the {:.1}% threshold",
                 threshold * 100.0
             ),
+            None,
         );
     }
 
@@ -502,7 +521,7 @@ pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
             Some(detail) if !detail.is_empty() => format!("ClickHouse is unavailable: {detail}"),
             _ => "ClickHouse is unavailable".to_owned(),
         };
-        push("clickhouse_unavailable", message);
+        push("clickhouse_unavailable", message, None);
     }
 
     match input.rules_last_update_status.as_deref() {
@@ -513,7 +532,7 @@ pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
                 }
                 _ => "the last rule update/reload failed".to_owned(),
             };
-            push("rule_reload_failed", message);
+            push("rule_reload_failed", message, None);
         }
         Some("rolled-back") => {
             // Successful manual rollback: the previous ruleset is serving.
@@ -525,6 +544,7 @@ pub fn evaluate_alerts(input: &AlertInputs) -> Vec<ActiveAlert> {
         push(
             "geoip_expired",
             "GeoIP city/ASN database is older than geoip.warning_days".to_owned(),
+            None,
         );
     }
 
@@ -1668,6 +1688,7 @@ pub fn render_sensor_status(report: &SensorStatusReport) -> String {
         ));
     }
     if let Some(at) = &report.clickhouse.stats_at {
+        let at = format_rfc3339_or_original(at);
         out.push_str(&format!(
             "  stats at {at}: kernel_packets={} kernel_drops={} kernel_ifdrops={} decode_errors={} stream_errors={} eve_events={} insert_queue_depth={} clickhouse_parts={}\n",
             report.clickhouse.kernel_packets.unwrap_or(0),
@@ -1706,7 +1727,8 @@ pub fn render_sensor_status(report: &SensorStatusReport) -> String {
             .clickhouse
             .last_event_at
             .as_deref()
-            .unwrap_or("unknown")
+            .map(format_rfc3339_or_original)
+            .unwrap_or_else(|| "unknown".to_owned())
     ));
     if let Some(error) = &report.clickhouse.last_event_error {
         out.push_str(&format!("  last_event_at: unavailable ({error})\n"));
@@ -1767,12 +1789,17 @@ pub fn render_sensor_status(report: &SensorStatusReport) -> String {
             .as_deref()
             .map_or_else(String::new, |error| format!(" ({error})"))
     ));
+    let last_update_at = report
+        .rules
+        .last_update_at
+        .as_deref()
+        .map_or_else(|| "-".to_owned(), format_rfc3339_or_original);
     out.push_str(&format!(
         "rules: current={} loaded={} last_update={} at={} message={}{}\n",
         report.rules.current_version.as_deref().unwrap_or("-"),
         report.rules.loaded_count,
         report.rules.last_update_status.as_deref().unwrap_or("-"),
-        report.rules.last_update_at.as_deref().unwrap_or("-"),
+        last_update_at,
         report.rules.last_update_message.as_deref().unwrap_or("-"),
         report
             .rules
@@ -1818,10 +1845,26 @@ pub fn render_sensor_status(report: &SensorStatusReport) -> String {
     } else {
         out.push_str("alerts:\n");
         for alert in &report.alerts {
-            out.push_str(&format!("  - {}: {}\n", alert.code, alert.message));
+            out.push_str(&format!(
+                "  - {}: {}\n",
+                alert.code,
+                render_alert_message(alert)
+            ));
         }
     }
     out
+}
+
+/// Render an alert message for the terminal, converting any structured UTC
+/// timestamp to Beijing time while leaving the JSON message untouched.
+fn render_alert_message(alert: &ActiveAlert) -> String {
+    match alert.last_event_at.as_deref() {
+        Some(last_event_at) => {
+            let local = format_rfc3339_or_original(last_event_at);
+            alert.message.replace(last_event_at, &local)
+        }
+        None => alert.message.clone(),
+    }
 }
 
 /// Build the `/api/v1/sensor` host fields for the HTTP handler.
@@ -2128,6 +2171,146 @@ mod tests {
                 "geoip_expired",
             ]
         );
+    }
+
+    #[test]
+    fn render_sensor_status_uses_beijing_time_while_json_stays_utc() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 17, 30, 0).unwrap();
+        let last_event_at = now - chrono::Duration::minutes(30);
+        let rules_at = Utc.with_ymd_and_hms(2026, 12, 16, 16, 0, 0).unwrap();
+        let mut inputs = base_inputs(now);
+        inputs.last_event_at = Some(last_event_at);
+        let alerts = evaluate_alerts(&inputs);
+        assert_eq!(codes(&alerts), vec!["no_events"]);
+        assert_eq!(
+            alerts[0].last_event_at.as_deref(),
+            Some("2026-12-16T17:00:00.000Z")
+        );
+
+        let report = SensorStatusReport {
+            sensor_id: "sensor-1".to_owned(),
+            interface: "eth0".to_owned(),
+            version: "1.0.0".to_owned(),
+            clickhouse_database: "sentinel".to_owned(),
+            generated_at: rfc3339(now),
+            interface_state: InterfaceState {
+                name: "eth0".to_owned(),
+                up: Some(true),
+                operstate: Some("up".to_owned()),
+                promiscuous: Some(true),
+                error: None,
+            },
+            disk: DiskReport {
+                path: "/data".to_owned(),
+                filesystem: Some("/dev/sda1".to_owned()),
+                total_bytes: Some(1000),
+                used_bytes: Some(100),
+                free_bytes: Some(900),
+                used_percent: Some(10.0),
+                threshold_ratio: 0.8,
+                error: None,
+            },
+            disks: Vec::new(),
+            clickhouse: ClickHouseReport {
+                available: true,
+                error: None,
+                stats_error: None,
+                last_event_error: None,
+                stats_at: Some(rfc3339(now)),
+                kernel_packets: Some(10),
+                kernel_drops: Some(0),
+                kernel_ifdrops: Some(0),
+                decode_errors: Some(0),
+                stream_errors: Some(0),
+                eve_lag_ms: Some(5),
+                eve_events: Some(99),
+                insert_queue_depth: Some(1),
+                clickhouse_parts: Some(0),
+                last_event_at: Some(rfc3339(last_event_at)),
+                capture_pps: Some(1.0),
+                capture_pps_basis: "test".to_owned(),
+                storage: ClickHouseStorageReport::default(),
+            },
+            bandwidth_bps: None,
+            bandwidth_note: "not collected".to_owned(),
+            memcap: MemcapReport::not_collected(),
+            rules: RulesSummary {
+                current_version: Some("v1".to_owned()),
+                loaded_count: 10,
+                last_update_status: Some("success".to_owned()),
+                last_update_at: Some(rfc3339(rules_at)),
+                last_update_message: None,
+                last_error: None,
+                error: None,
+                last_update_was_manual_rollback: false,
+            },
+            geoip: GeoIpSummary {
+                available: false,
+                enabled: false,
+                expired: false,
+                warning_days: 30,
+                city_expired: false,
+                asn_expired: false,
+                city_age_days: None,
+                asn_age_days: None,
+                city_newest_build_date: None,
+                asn_newest_build_date: None,
+                files: 0,
+                error: None,
+            },
+            spool: SpoolDirReport {
+                path: "/spool".to_owned(),
+                files: 0,
+                bytes: 0,
+                error: None,
+            },
+            alerts,
+        };
+
+        let text = render_sensor_status(&report);
+        assert!(
+            text.contains("  stats at 2026-12-17 01:30:00: kernel_packets=10"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  last_event_at: 2026-12-17 01:00:00\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rules: current=v1 loaded=10 last_update=success at=2026-12-17 00:00:00"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  - no_events: no EVE events for 1800s (last event at 2026-12-17 01:00:00)\n"
+            ),
+            "{text}"
+        );
+        let utc_tokens: Vec<&str> = text
+            .split_whitespace()
+            .filter(|token| {
+                let token = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':'));
+                token.len() >= 20
+                    && token.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+                    && token.contains('T')
+                    && token.ends_with('Z')
+            })
+            .collect();
+        assert!(utc_tokens.is_empty(), "{utc_tokens:?}\n{text}");
+
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["generated_at"], "2026-12-16T17:30:00.000Z");
+        assert_eq!(json["clickhouse"]["stats_at"], "2026-12-16T17:30:00.000Z");
+        assert_eq!(
+            json["clickhouse"]["last_event_at"],
+            "2026-12-16T17:00:00.000Z"
+        );
+        assert_eq!(json["rules"]["last_update_at"], "2026-12-16T16:00:00.000Z");
+        assert_eq!(
+            json["alerts"][0]["message"],
+            "no EVE events for 1800s (last event at 2026-12-16T17:00:00.000Z)"
+        );
+        assert!(json["alerts"][0].get("last_event_at").is_none(), "{json}");
     }
 
     #[test]

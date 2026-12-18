@@ -24,6 +24,7 @@
 //! - [`syslog`]: RFC 5424 forwarding of new alerts to a remote collector.
 //! - [`settings`]: configuration desired state, apply/rollback and drift.
 //! - [`backup`]: bundle backup, verification and restore (PLAN.md §11.3).
+//! - [`timefmt`]: human-readable CLI timestamps in Beijing time (UTC+8).
 
 pub mod api;
 pub mod auth;
@@ -46,3 +47,4 @@ pub mod spool;
 pub mod store;
 pub mod syslog;
 pub mod telemetry;
+pub mod timefmt;
