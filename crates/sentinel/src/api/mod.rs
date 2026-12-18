@@ -1153,6 +1153,72 @@ mod tests {
             request_weekdays["items"]["maximum"], 7,
             "SuppressionRequest.weekdays maximum must be 7"
         );
+        let sensor_props = &doc["components"]["schemas"]["SensorResponse"]["properties"];
+        assert_eq!(
+            sensor_props["pcap_policy"]["$ref"], "#/components/schemas/PcapPolicyStatus",
+            "SensorResponse.pcap_policy must reference PcapPolicyStatus"
+        );
+        let pcap_policy = &doc["components"]["schemas"]["PcapPolicyStatus"]["properties"];
+        for field in [
+            "mode",
+            "configured_mode",
+            "restart_required",
+            "retention_days",
+            "disk_high_watermark",
+            "per_flow_max_bytes",
+            "extract_before_sec",
+            "extract_after_sec",
+            "flows_dir",
+            "flows_bytes",
+            "flows_files",
+            "flows_max_bytes",
+            "ring_dir",
+            "ring_bytes",
+            "ring_files",
+            "ring_budget_bytes",
+            "ring_file_bytes",
+            "ring_max_files",
+            "ring_cleanup_enabled",
+        ] {
+            assert!(
+                pcap_policy.get(field).is_some(),
+                "PcapPolicyStatus missing {field}"
+            );
+        }
+        let pcap_status = &doc["components"]["schemas"]["PcapStatus"]["properties"];
+        for field in [
+            "retention_ring_deleted_files",
+            "retention_ring_deleted_bytes",
+        ] {
+            assert!(
+                pcap_status.get(field).is_some(),
+                "PcapStatus missing {field}"
+            );
+        }
+        let patch_props = &doc["components"]["schemas"]["SettingsPatch"]["properties"];
+        for field in [
+            "pcap_mode",
+            "pcap_ring_file_bytes",
+            "pcap_ring_max_files",
+            "pcap_ring_budget_bytes",
+        ] {
+            assert!(
+                patch_props.get(field).is_some(),
+                "SettingsPatch missing {field}"
+            );
+        }
+        let settings_props = &doc["components"]["schemas"]["SettingsResponse"]["properties"];
+        for field in [
+            "pcap_mode",
+            "pcap_ring_file_bytes",
+            "pcap_ring_max_files",
+            "pcap_ring_budget_bytes",
+        ] {
+            assert!(
+                settings_props.get(field).is_some(),
+                "SettingsResponse missing {field}"
+            );
+        }
         let schemes = doc["components"]["securitySchemes"]
             .as_object()
             .expect("security schemes");

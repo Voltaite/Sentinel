@@ -1726,7 +1726,8 @@ export interface components {
         /**
          * @description Used filesystem target shared by CLI and `/api/v1/sensor`.
          *
-         *     `paths.data_dir` and `pcap.flows_dir` are sampled; targets on the same
+         *     `paths.data_dir`, `pcap.flows_dir` and the resolved `pcap.ring_dir`
+         *     (`pcap.ring_dir` or `capture.ring_dir`) are sampled; targets on the same
          *     `df` filesystem are merged into one entry whose `paths` lists every
          *     configured path on that filesystem.
          */
@@ -2170,6 +2171,94 @@ export interface components {
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
         };
+        /** @description Effective PCAP mode, retention policy, ring limits and directory occupancy. */
+        PcapPolicyStatus: {
+            /**
+             * @description Effective mode of the applied configuration; differs from `mode` until
+             *     the service is restarted after a mode change.
+             */
+            configured_mode: string;
+            /**
+             * Format: double
+             * @description Filesystem usage ratio above which retention deletes oldest files and
+             *     extraction stops.
+             */
+            disk_high_watermark: number;
+            /**
+             * Format: int32
+             * @description Seconds of context kept after the trigger packet.
+             */
+            extract_after_sec: number;
+            /**
+             * Format: int32
+             * @description Seconds of context kept before the trigger packet.
+             */
+            extract_before_sec: number;
+            /**
+             * Format: int64
+             * @description Bytes currently stored under `flows_dir`.
+             */
+            flows_bytes: number;
+            /** @description Directory holding extracted per-flow captures (absolutised). */
+            flows_dir: string;
+            /**
+             * Format: int64
+             * @description `*.pcap.zst` files currently under `flows_dir`.
+             */
+            flows_files: number;
+            /**
+             * Format: int64
+             * @description Configured flow budget (`pcap.max_bytes`).
+             */
+            flows_max_bytes: number;
+            /** @description Effective mode of the running PCAP tasks: `alerts`, `all` or `off`. */
+            mode: string;
+            /**
+             * Format: int64
+             * @description Cap for one extracted flow capture.
+             */
+            per_flow_max_bytes: number;
+            /**
+             * @description Whether non-hot PCAP settings (mode, directories, rendered ring limits)
+             *     differ between the running service and the applied configuration, so a
+             *     `sentinel serve` restart is needed.
+             */
+            restart_required: boolean;
+            /**
+             * Format: int32
+             * @description Days after which retained ring/flow files are deleted.
+             */
+            retention_days: number;
+            /**
+             * Format: int64
+             * @description Configured ring retention budget (`pcap.ring_budget_bytes`).
+             */
+            ring_budget_bytes: number;
+            /**
+             * Format: int64
+             * @description Bytes of top-level `*.pcap` files in `ring_dir`.
+             */
+            ring_bytes: number;
+            /** @description Whether ring cleanup runs (only in effective mode `all`). */
+            ring_cleanup_enabled: boolean;
+            /** @description Effective ring directory (absolutised). */
+            ring_dir: string;
+            /**
+             * Format: int64
+             * @description Rendered pcap-log per-file size limit (`pcap.ring_file_bytes`).
+             */
+            ring_file_bytes: number;
+            /**
+             * Format: int64
+             * @description Top-level `*.pcap` files in `ring_dir`.
+             */
+            ring_files: number;
+            /**
+             * Format: int32
+             * @description Rendered pcap-log files per worker (`pcap.ring_max_files`).
+             */
+            ring_max_files: number;
+        };
         /** @description PCAP extraction counters. */
         PcapStatus: {
             /**
@@ -2199,12 +2288,12 @@ export interface components {
             queued: number;
             /**
              * Format: int64
-             * @description Bytes deleted by retention.
+             * @description Flow bytes deleted by retention.
              */
             retention_deleted_bytes: number;
             /**
              * Format: int64
-             * @description Files deleted by retention.
+             * @description Flow files deleted by retention.
              */
             retention_deleted_files: number;
             /**
@@ -2212,6 +2301,16 @@ export interface components {
              * @description Retention passes that failed.
              */
             retention_failures: number;
+            /**
+             * Format: int64
+             * @description Ring bytes deleted by retention (`pcap.mode = all`).
+             */
+            retention_ring_deleted_bytes: number;
+            /**
+             * Format: int64
+             * @description Ring files deleted by retention (`pcap.mode = all`).
+             */
+            retention_ring_deleted_files: number;
             /**
              * Format: int64
              * @description Alerts that reused an existing file.
@@ -3045,7 +3144,10 @@ export interface components {
             /** @description ClickHouse `system.parts` / `system.disks` metrics. */
             clickhouse_storage: components["schemas"]["ClickHouseStorageReport"];
             disk?: components["schemas"]["DiskStatus"] | null;
-            /** @description Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`. */
+            /**
+             * @description Distinct filesystem targets for `paths.data_dir`, `pcap.flows_dir` and
+             *     the resolved ring directory.
+             */
             disks: components["schemas"]["DiskTargetStatus"][];
             /**
              * Format: int32
@@ -3075,6 +3177,11 @@ export interface components {
              */
             memcap: components["schemas"]["MemcapReport"];
             pcap?: components["schemas"]["PcapStatus"] | null;
+            /**
+             * @description Effective PCAP mode, retention/ring policy and current directory
+             *     occupancy (always present, including when `pcap` is `null`).
+             */
+            pcap_policy: components["schemas"]["PcapPolicyStatus"];
             rules?: components["schemas"]["RulesSummary"] | null;
             /** @description Spool directory pressure and drop counters. */
             spool: components["schemas"]["SpoolStatus"];
@@ -3267,7 +3374,7 @@ export interface components {
              */
             pcap_disk_high_watermark: number | null;
             /**
-             * @description `pcap.enabled`.
+             * @description `pcap.enabled` (legacy compatibility flag).
              * @default null
              */
             pcap_enabled: boolean | null;
@@ -3289,7 +3396,7 @@ export interface components {
              */
             pcap_flows_dir: string | null;
             /**
-             * @description `pcap.full_capture_ring`.
+             * @description `pcap.full_capture_ring` (legacy compatibility flag).
              * @default null
              */
             pcap_full_capture_ring: boolean | null;
@@ -3299,6 +3406,12 @@ export interface components {
              * @default null
              */
             pcap_max_bytes: number | null;
+            /**
+             * @description `pcap.mode`: `alerts`, `all` or `off`. Explicit mode wins over the
+             *     legacy `pcap_enabled` / `pcap_full_capture_ring` flags.
+             * @default null
+             */
+            pcap_mode: string | null;
             /**
              * Format: int64
              * @description `pcap.per_flow_max_bytes`.
@@ -3312,10 +3425,29 @@ export interface components {
              */
             pcap_retention_days: number | null;
             /**
+             * Format: int64
+             * @description `pcap.ring_budget_bytes`.
+             * @default null
+             */
+            pcap_ring_budget_bytes: number | null;
+            /**
              * @description `pcap.ring_dir`; empty string clears the override.
              * @default null
              */
             pcap_ring_dir: string | null;
+            /**
+             * Format: int64
+             * @description `pcap.ring_file_bytes`.
+             * @default null
+             */
+            pcap_ring_file_bytes: number | null;
+            /**
+             * Format: int32
+             * @description `pcap.ring_max_files`.
+             * @default null
+             */
+            pcap_ring_max_files: number | null;
+
             /**
              * @description Write-only rule source `auth_key` values keyed by source name.
              *     `"***"` keeps the current value, `""` clears it and any other value
@@ -3551,7 +3683,7 @@ export interface components {
              * @description Stop extraction when the filesystem is this full.
              */
             pcap_disk_high_watermark: number;
-            /** @description Whether PCAP extraction is on. */
+            /** @description Whether PCAP extraction is on (effective mode is not `off`). */
             pcap_enabled: boolean;
             /**
              * Format: int32
@@ -3565,13 +3697,15 @@ export interface components {
             pcap_extract_before_sec: number;
             /** @description Directory extracted captures are written to. */
             pcap_flows_dir: string;
-            /** @description Full-traffic ring flag. */
+            /** @description Full-traffic ring flag (effective mode is `all`). */
             pcap_full_capture_ring: boolean;
             /**
              * Format: int64
              * @description Total size budget for the capture directory.
              */
             pcap_max_bytes: number;
+            /** @description Effective PCAP mode: `alerts`, `all` or `off`. */
+            pcap_mode: string;
             /**
              * Format: int64
              * @description Cap for one extracted flow capture.
@@ -3582,8 +3716,23 @@ export interface components {
              * @description How long captures are kept.
              */
             pcap_retention_days: number;
+            /**
+             * Format: int64
+             * @description Retention budget for the ring directory (bytes).
+             */
+            pcap_ring_budget_bytes: number;
             /** @description Explicit PCAP ring override, if any. */
             pcap_ring_dir?: string | null;
+            /**
+             * Format: int64
+             * @description Per-file size limit rendered into pcap-log (bytes).
+             */
+            pcap_ring_file_bytes: number;
+            /**
+             * Format: int32
+             * @description Number of ring files Suricata keeps per worker.
+             */
+            pcap_ring_max_files: number;
             /** @description Configured rule sources. */
             rule_sources: components["schemas"]["SettingsRuleSource"][];
             /** @description Version directory. */

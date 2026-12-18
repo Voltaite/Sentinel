@@ -2,6 +2,42 @@
 
 ## 未发布
 
+### 流影借鉴切片 7：PCAP 留存分级与全量 ring 配置化
+
+- 配置新增 `[pcap].mode = "alerts|all|off"`（显式优先；旧 `enabled`/
+  `full_capture_ring` 兼容映射为 `alerts`/`all`/`off`），新增
+  `ring_file_bytes`（默认 128 MiB、Suricata 最小 4 MiB）、`ring_max_files`（默认
+  32）、`ring_budget_bytes`（默认 8 GiB，校验 `ring_file_bytes * ring_max_files
+  <= ring_budget_bytes`）；`config check` 与 settings PATCH 400 带 field，示例
+  配置/文档同步。
+- Suricata 模板（`deploy/suricata/*.yaml.tmpl`）的 `pcap-log` 块改为
+  `{{pcap_log_block}}` 渲染：`alerts` 保留 `conditional: alerts`，`all` 全量 ring，
+  `off` 省略输出块；`{{ring_dir}}` 使用 `pcap.ring_dir`（未设置时
+  `capture.ring_dir`）；`limit`/`max-files` 来自配置。`suricata -T` 在测试服务器
+  验证 AF_PACKET/AF_XDP 三种模式全部可加载。
+- 留存分级：`pcap.mode=all` 时 60s 留存周期在保留 flows 留存语义的同时清理
+  `ring_dir` 顶层 `*.pcap`（`retention_days`、`ring_budget_bytes`、磁盘高水位，最旧
+  优先；每 worker 最新文件与 120 秒内修改文件受保护，不写/不删 `pcap` 表行，不影响
+  flows 留存；权限/缺失目录安全处理；`alerts` 不清 ring、`off` 不启动留存）。
+- 可观测性：`GET /api/v1/sensor` 新增 `pcap_policy`（**运行中** `mode`、
+  `configured_mode`、`restart_required`、留存/水位、运行中 flows/ring 字节文件数
+  与预算、ring 参数、`ring_cleanup_enabled`；占用扫描 5 秒短 TTL 缓存），`PcapStatus`
+  新增 ring 删除计数；`/sensor` 页面展示运行中/已配置模式、重启提示、占用/预算与
+  水位；`/settings` PCAP 分组支持模式下拉与 ring 预算字段（中文校验提示、
+  `ring_file_bytes` ≥ 4 MiB 与乘积校验，乘积错误按实际改动字段归因/多字段同时
+  提示）；`retention-policy.json` 增加有效模式与 ring 预算字段。
+- 留存健壮性：flows 与 ring 清理相互独立（flows 读取失败不跳过 ring 清理）；
+  ring 根目录 symlink/`/`/与 `flows_dir` 重叠拒绝、条目 symlink/子目录/非
+  `.pcap` 跳过；ring/flows 水位投影扣除已选删除文件避免多删；`remove_file` 失败
+  与读取失败统一计入 `retention_failures`；`/sensor` 的 `disks` 采样新增 ring 目录。
+- PATCH/配置一致性：显式 `pcap_mode` 与冲突的旧字段同请求返回 400；旧字段无有效
+  mode 变化不写 `mode`/不触发重启；无 `[pcap]` 段与空段默认一致（默认不写显式
+  mode，由旧字段映射 alerts）；TOML 冲突时显式 mode 优先。
+- 同步 OpenAPI/schema 契约断言、Config/Settings/Pcap 留存/模板渲染/传感器接口测试、
+  前端 Vitest；文档更新 `ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CONTEXT/web/README` 与
+  `deploy/suricata/README.md`。真实 SPAN 下全量 ring 的磁盘写放大/丢包/性能影响
+  仍为未验证项（见 `KNOWN_ISSUES.md` §6.3）。
+
 ### 流影借鉴切片 6：抑制扩展到 IP/CIDR/端口/域名与生效时间窗
 
 - 新增 SQLite 迁移 `0007_suppressions_window.sql`：重建 `suppressions` 以放开

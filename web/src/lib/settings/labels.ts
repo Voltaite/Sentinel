@@ -49,7 +49,8 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
 	'ingest.eve_max_line_bytes': 'EVE 单行上限（字节）',
 	'ingest.accept_uids': '允许连接的 UID 列表',
 
-	'pcap.enabled': '启用 PCAP 提取',
+	'pcap.mode': 'PCAP 模式',
+	'pcap.enabled': '启用 PCAP 提取（旧字段）',
 	'pcap.flows_dir': 'PCAP 输出目录',
 	'pcap.ring_dir': 'PCAP ring 目录（覆盖）',
 	'pcap.retention_days': '保留天数',
@@ -58,7 +59,10 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
 	'pcap.disk_high_watermark': '磁盘高水位阈值',
 	'pcap.extract_before_sec': '触发前保留秒数',
 	'pcap.extract_after_sec': '触发后保留秒数',
-	'pcap.full_capture_ring': '全流量 ring 模式',
+	'pcap.full_capture_ring': '全流量 ring 模式（旧字段）',
+	'pcap.ring_file_bytes': 'ring 单文件上限（字节）',
+	'pcap.ring_max_files': 'ring 每 worker 文件数',
+	'pcap.ring_budget_bytes': 'ring 总容量预算（字节）',
 
 	'storage.clickhouse.url': 'ClickHouse 地址',
 	'storage.clickhouse.database': 'ClickHouse 数据库',

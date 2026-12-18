@@ -21,9 +21,12 @@ sudo sentinel --config "$CFG" doctor
 sudo sentinel --config "$CFG" sensor status
 sudo sentinel --config "$CFG" schema status
 
-# 磁盘、spool、备份目录
+# 磁盘、spool、PCAP ring/flows、备份目录
 df -h /var/lib/sentinel /var/log/sentinel /var/backups
 du -sh /var/lib/sentinel/spool /var/lib/sentinel/pcap /var/lib/sentinel/backups 2>/dev/null
+du -sh /var/lib/sentinel/pcap/ring /var/lib/sentinel/pcap/flows 2>/dev/null
+curl -fsS -H "Authorization: Bearer <admin-token>" http://127.0.0.1:8080/api/v1/sensor | \
+  jq '{pcap, pcap_policy}' 2>/dev/null || true
 
 # 日志（最近错误/告警）
 journalctl -u sentinel.service --since "24 hours ago" -p warning --no-pager
@@ -46,6 +49,14 @@ journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | ta
 - 采集与 EVE：`events_total`/`alerts_total`/`flows_total` 随流量增长；Suricata
   侧自身丢事件（日志 `events were dropped due to slow or disconnected socket`）
   Sentinel 无法计数，需同时看 Suricata 日志与 stats。
+- PCAP 模式与占用：`GET /api/v1/sensor` 的 `pcap_policy`（或 `/sensor` 页面）
+  给出运行中 `mode`、`configured_mode`、`restart_required`、`ring_cleanup_enabled`、
+  `retention_days`、`disk_high_watermark`、运行中 flows/ring 字节与文件数及预算
+  （5 秒短缓存）；`mode=all` 时 60s 留存周期会按年龄、`ring_budget_bytes`、磁盘
+  水位清理 `ring_dir` 中最旧 `*.pcap`（每 worker 最新文件与 120 秒内修改文件受
+  保护；ring 文件不进 `pcap` 表）。`alerts` 模式不清理 ring 目录（由 Suricata
+  `max-files` 轮转，默认 32），`off` 模式不启动 PCAP 提取/留存。`disks` 同时采样
+  data_dir、flows_dir 与解析后的 ring 目录。
 - 规则源：`sentinel rules status` 与 `/rules` 页看 `last_update`、
   `consecutive_failures`、`next_retry`、`last_error`；URLhaus 旧地址 410 时需
   提供带 Auth-Key 的导出来源或禁用该源。
@@ -231,7 +242,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 | 场景（对应演练） | 现场迹象 | 处置步骤 | 恢复判据 | 演练证据要点 |
 |---|---|---|---|---|
 | ClickHouse 不可用（`clickhouse-down`） | `/health` 503 degraded、`/api/v1/sensor` 与 `sensor status` 报 `clickhouse_unavailable`、告警查询 503 `clickhouse is unavailable`、spool 文件增加 | 1) 查 ClickHouse 服务/容器与网络/凭据（不要改 `serve` 凭据，除非确认要改）；2) 保持 Sentinel 运行，writer 会把批次落 spool；3) 重启/修好 CH；4) 观察 `replayed_batches`、spool 清零与 `uniqExact(alert_id)` | CH ping/必需表就绪；`/health` 200；spool `files=0`/`bytes=0`；告警不丢不重 | 停 CH 后 spool 3 文件 14805 字节、恢复后 `replayed_batches=3`、告警 10 条唯一 10；flow/dns/http 逐表等于注入数 |
-| 磁盘高水位/满（`disk-full`） | `sensor status`/API `disk_high`、`doctor` disk fail；满盘时 PCAP 提取失败、SQLite `database or disk is full`、`config export` ENOSPC、spool 写失败 | 1) `df -h /var/lib/sentinel /var/lib/sentinel/pcap`；2) 清理旧 PCAP/备份/日志或扩容；3) >=85% 时 PCAP retention 会按投影用量删除最旧 `*.pcap.zst`，满盘时确认 `pcap.extraction_failures`/`spool.write_failures` 计数；4) 空间恢复后重启/确认 spool 落盘与 CH 重放 | 使用率低于水位；`disk_high` 消失；`doctor` disk pass；SQLite `PRAGMA integrity_check=ok`；恢复后告警唯一计数一致 | 32 MiB tmpfs 真实填到 85.01%/100%：retention 删除最旧 1 个 2 MiB 文件后 78.89%；满盘时提取失败 1、spool 写失败 1、SQLite 完好；释放后 spool 2 条入库且唯一，重启 CH 后总数 3 唯一 3 |
+| 磁盘高水位/满（`disk-full`） | `sensor status`/API `disk_high`、`doctor` disk fail；满盘时 PCAP 提取失败、SQLite `database or disk is full`、`config export` ENOSPC、spool 写失败 | 1) `df -h /var/lib/sentinel /var/lib/sentinel/pcap`；2) 清理旧 PCAP/备份/日志或扩容；3) >=85% 时 PCAP retention 会按投影用量删除最旧 flows `*.pcap.zst`；`pcap.mode=all` 时同时删除最旧且非活跃的 ring `*.pcap`（`pcap_policy`/`/sensor` 可看占用，满盘时确认 `pcap.extraction_failures`/`spool.write_failures`/`retention_failures` 计数）；4) 空间恢复后重启/确认 spool 落盘与 CH 重放 | 使用率低于水位；`disk_high` 消失；`doctor` disk pass；SQLite `PRAGMA integrity_check=ok`；恢复后告警唯一计数一致 | 32 MiB tmpfs 真实填到 85.01%/100%：retention 删除最旧 1 个 2 MiB 文件后 78.89%；满盘时提取失败 1、spool 写失败 1、SQLite 完好；释放后 spool 2 条入库且唯一，重启 CH 后总数 3 唯一 3 |
 | spool 积压/背压（`spool-backpressure`） | spool 文件数/字节接近上限；`spool.dropped_non_alert` 增长；`spool.backpressure_count>0`；损坏文件被隔离为 `*.bad` 并计入 `spool.corrupt_files` | 1) 先恢复 ClickHouse 写入（根因优先）；2) 不要手工删除当前 spool 文件（会丢未重放批次）；3) 如需清理 `.bad` 损坏文件先确认已隔离并保留排障记录；4) 观察 `replayed_batches` 与告警唯一性 | spool 排空；告警全部入库且唯一；非告警按策略丢弃有计数 | 满 spool 时旧 flow 文件被逐出、`dropped_non_alert=5`、第 4 条告警触发 `backpressure_count=1`；恢复后告警 6 条唯一 6、`corrupt_files=1` 不影响后续 |
 | Suricata 重启/EVE 断开（`suricata-restart`） | `eve_connected` true→false；`last_event_at` 停滞；Suricata 日志断连/丢事件 | 1) 查看 Suricata 服务/日志与 EVE socket 是否存在；2) consumer 会自动重建监听 socket，无需重启 Sentinel（若异常再重启）；3) 重连后确认 `events_total`/`last_event_at` 前进；4) 注意 Suricata 自身慢 socket 丢事件不计数，需查 Suricata 日志 | `eve_connected=true`、`last_event_at` 推进、新告警入库 | 删除 socket+断开后 `eve_connected=false` 并重建；重连 `events_total=8`、`last_event_at` 前进，alerts=4 唯一 4 |
 | 服务被 kill/崩溃（`service-kill`） | 进程退出；systemd 重启；`journalctl` 可见异常/启动日志 | 1) 确认退出原因（OOM/信号/崩溃日志）；2) 重启服务；3) 已落 spool 的批次在 CH 恢复后重放；4) 验证 SQLite `PRAGMA integrity_check`、告警唯一计数；5) SIGKILL 会丢尚未落 spool/未提交的内存数据，属于边界 | 服务 healthy、SQLite ok、已提交+已落 spool 不丢不重、新事件继续入库 | SIGKILL 两轮：spool 中 `alerts=4 flows=2` 完好，重启+恢复 CH 后 alerts=11 唯一 11；SIGTERM 优雅退出尾部落盘 3 条并重放至 14 唯一 14 |
@@ -330,6 +341,25 @@ live 插入路径外发，只读校验规则：
 入库、列表/驾驶舱/SSE，列表不标记 suppressed；确认/关闭 triage 状态仍不过滤外发。
 修改规则后最迟 15 秒或重启 `sentinel serve` 生效；排查外发时同时检查
 `syslog_sent`/`syslog_dropped` 与收集端日志。
+
+PCAP 全量 ring 排查：确认 `pcap_policy.mode`（运行中）与渲染的
+`/run/sentinel/suricata.yaml` 一致（`alerts` 应含 `conditional: alerts`，`all`
+不含，`off` 完全没有 `pcap-log` 块；改 mode/ring 字段后需 `POST
+/api/v1/settings/apply` 并重启 `sentinel serve`，Suricata 也需加载新渲染配置）。
+若 `pcap_policy.restart_required=true` 或 `configured_mode != mode`，说明已 apply
+新配置但运行中任务仍按启动时策略运行，需重启 `serve`；此时
+`ring_cleanup_enabled` 与 `pcap_policy.mode` 都反映运行中实际值，不会出现
+`mode=all` 但 `ring_cleanup_enabled=false` 的组合。切模式后不要手工删正在写入的
+最新 ring 文件；如需紧急释放空间，先确认 `pcap_policy.ring_files` 与最新 mtime，
+或临时降低 `ring_budget_bytes`/提高水位让 retention 清理较旧文件。
+`suricata -T -c <临时渲染 YAML> -l <临时日志目录>` 可验证模板语法，不要在生产
+服务运行时覆盖正式配置；若 `suricata -T` 报 `limit less than allowed minimum of
+4194304 bytes`，说明 `ring_file_bytes` 低于 Suricata 下限（配置校验会提前拒绝）。
+flows/ring 目录读取失败或 symlink/重叠危险路径会在统计与日志中分别记录，二者清理
+互不阻塞；如遇 `ring_cleanup_enabled=false` 先核对运行中 mode 是否为 `all`、
+`restart_required` 与启动日志/权限。active 保护窗口为 120 秒且每 worker 最新文件
+永不删除，因此 ring 占用短时高于预算属于预期；若持续超预算检查 Suricata worker
+数/文件大小/预算是否合理。
 
 若 ClickHouse 鉴权失败：核对 `/etc/sentinel/sentinel.toml`（或 settings applied
 配置）与 `secrets/active/storage-clickhouse-password`（secret 文件名由键

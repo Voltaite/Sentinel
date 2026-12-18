@@ -3027,3 +3027,149 @@
   与本片 0007，迁移断言改 `[1,2,3,4,5,6,7]`/7，重新生成 OpenAPI/schema 并重跑门禁；
   `api/mod.rs`、`syslog.rs`、`AlertDrawer.svelte`、`client.ts`、`schema.ts`、
   `docs/openapi.json` 与文档文末是主要冲突点，合并时保留 main 的中文标签/北京时间。
+
+## 流影借鉴 7：PCAP 留存分级与全量 ring 配置化
+
+- **模式与兼容（`config.rs`/`settings.rs`）**：`[pcap].mode = "alerts|all|off"`
+  （`Option<PcapMode>`，缺失=旧配置由 `enabled`/`full_capture_ring` 映射；`Default`
+  保留 `mode=None` 与 `enabled=true`/`full_capture_ring=false`，有效模式为 `alerts`）。解析优先级
+  固定为「显式 `mode` 优先；否则 `enabled=false` → `off`、`full_capture_ring=true`
+  → `all`、否则 `alerts`」。`PcapConfig::effective_mode()` 是唯一裁决入口；
+  `pcap/mod.rs`、模板渲染、留存、sensor policy 都调用它。Settings 响应/补丁新增
+  `pcap_mode`（有效值）与 `pcap_ring_file_bytes`/`pcap_ring_max_files`/
+  `pcap_ring_budget_bytes`；旧 `pcap_enabled`/`pcap_full_capture_ring` 仍可读写并
+  由后端同步到显式 mode（同请求含 `pcap_mode` 时 mode 优先；单独改旧字段会按旧
+  映射更新 mode，有效 mode 无变化时不写 mode）。`pcap_mode` 非法返回 400 `field="pcap_mode"`；ring 预算非法由
+  `Config::validate` 返回 400 `field="pcap.ring_budget_bytes"`（或对应 ring 字段）。
+- **ring 预算与 Suricata 下限**：新增 `ring_file_bytes`（默认 128 MiB）、
+  `ring_max_files`（默认 32，按 worker）、`ring_budget_bytes`（默认 8 GiB，等于
+  128 MiB×32×2 worker）。校验 `ring_file_bytes >= 4194304`（在 `sentinel-dev`
+  用真实 `suricata 8.0.8 -T` 发现 `pcap-log.limit` 下限为 4194304 字节，1 MiB
+  会报 `limit less than allowed minimum of 4194304 bytes`）、`ring_max_files > 0`、
+  `ring_budget_bytes > 0`、`ring_file_bytes * ring_max_files <= ring_budget_bytes`；
+  `per_flow_max_bytes <= max_bytes` 等既有校验保留。`ring_budget_bytes` 是 Sentinel
+  留存预算，与 Suricata 按 worker 的总上限不强制绑定。
+- **模板（`cli.rs`+`deploy/suricata/*.tmpl`）**：两份模板把硬编码 pcap-log 块换成
+  `{{pcap_log_block}}`；`{{ring_dir}}` 用 `config.pcap_ring_dir()`（`pcap.ring_dir`
+  优先，否则 `capture.ring_dir`），`limit` 按原始字节数渲染，`max-files` 来自配置。
+  `alerts` 生成含 `conditional: alerts` 的块；`all` 去掉 conditional；`off` 返回空
+  字符串（YAML 不含 `pcap-log` 输出块）。`settings apply` 的
+  `retention-policy.json` 增加 `mode`、`effective_ring_dir`、`ring_cleanup_enabled`、
+  ring 预算字段，`enabled` 改为 `effective_mode != off`。在 `sentinel-dev` 用临时
+  配置/临时规则/临时日志目录跑 `suricata -T`，AF_PACKET 与 AF_XDP 两种模板 ×
+  三种模式共 6 组全部 OK（alerts/all/off 的 pcap-log/conditional/limit/max-files
+  渲染字符串与 `suricata -T` 结果均吻合；off 无 pcap-log 块）。
+- **留存分级（`pcap/retention.rs`）**：flows 留存规则不变（年龄/`max_bytes`/水位，
+  删 `*.pcap.zst` 并同步删 `pcap` 行别名）。ring 清理仅在 `mode=all`：60s 留存周期
+  在 flows 留存后清理 `ring_dir` 顶层普通 `*.pcap`（不递归、不跟随 symlink），按
+  `retention_days`/`ring_budget_bytes`/磁盘水位最旧优先；**不写/不删 `pcap` 表行**
+  （ring 文件不被提取逻辑索引）。保护策略：每 worker 最新文件（从
+  `sentinel-alert-<worker>-<ts>.pcap` 解析 worker）、全局最新文件与 mtime 在
+  `RING_ACTIVE_GRACE=120s` 内的文件永不删除；受保护文件导致占用短时高于预算时只
+  debug 记录。ring 目录缺失视为空；读取失败（权限/非目录）计 ring `read_failures`
+  与 `retention_failures` 并 warn，不影响 flows 留存；`alerts` 不做 ring 清理
+  （依赖 Suricata `max-files` 轮转），`off` 时留存整轮跳过且 `PcapService::start`
+  不启动任何 PCAP 任务（`alerts` 仍提取+flows 留存，`all` 额外 ring 清理）。
+  `PcapMetrics`/`PcapSnapshot` 新增 `retention_ring_deleted_files/bytes`。
+- **可观测性**：`/api/v1/sensor` 新增必返 `pcap_policy`（即使 `pcap=null`）：
+  `mode`、`retention_days`、`disk_high_watermark`、`per_flow_max_bytes`、提取窗口、
+  `flows_dir`/`flows_bytes`/`flows_files`/`flows_max_bytes`、`ring_dir`/`ring_bytes`/
+  `ring_files`/`ring_budget_bytes`/`ring_file_bytes`/`ring_max_files`/
+  `ring_cleanup_enabled`。占用在请求时用 `spawn_blocking` 扫描（flows 同 retention
+  收集规则 depth≤4 `*.pcap.zst`，ring 顶层 `*.pcap`），缺失/不可读返回 0。
+  `PcapStatus` 同步新增 ring 删除计数。`/settings` PCAP 分组按钮改为模式下拉 +
+  ring 预算字段（旧 enable/full 开关从表单移除但 API 保留兼容）；本地校验
+  `ring_file_bytes >= 4194304` 与 `file*max <= budget`（错误中文化并映射到字段）；
+  `/sensor` 展示 `pcap_policy` 区块与占用进度条。
+- **热改/重启**：`pcap.ring_budget_bytes` 与既有 `retention_days`/`max_bytes`/
+  `disk_high_watermark`/`per_flow_max_bytes`/提取窗口一样属于 hot（
+  `PcapRuntimeSettings::update` 更新 retention）；`pcap.mode`、`ring_file_bytes`、
+  `ring_max_files`、`ring_dir`、`flows_dir` 等非 hot，apply 后进 `needs_restart`；
+  `mode` 还决定启动时是否挂 ring 清理，运行中改 mode 必须重启 `serve` 并让 Suricata
+  加载新渲染 YAML。`pcap_policy` 报告运行中策略（`mode`/`ring_cleanup_enabled`/
+  目录/占用按启动时非 hot 与热更新锁），另返回 `configured_mode`/`restart_required`；
+  非 hot 变更在重启前不改变运行中值，`needs_restart` 会列出。
+- **契约/测试/文档**：同步 OpenAPI（`SensorResponse.pcap_policy`/`PcapPolicyStatus`/
+  `PcapStatus` 新字段、`SettingsPatch/SettingsResponse` 新字段）、
+  `web/src/lib/api/schema.ts` 与 `api/mod.rs` 契约断言；新增/扩展 Config 模式与预算
+  单测、CLI 模板三模式/旧字段映射单测、retention ring 全边界单测（alerts/off 跳过、
+  预算最旧优先、每 worker 最新/120s 活跃保护、年龄、水位、缺失/非目录/权限失败不
+  影响 flows、所有模式同时清理且 ring 不删 pcap 行）、settings PATCH 校验/旧字段
+  映射/模板与 retention-policy 渲染/热键测试、sensor `pcap_policy` 占用测试、前端
+  model/format Vitest；更新 `ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CHANGELOG/web/README/
+  deploy/suricata/README` 与 example 配置。
+- **验证结果（`sentinel-dev`，临时目录/独立临时服务，未碰 `/var/lib/sentinel`
+  或正式服务）**：
+  - `cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets --
+    -D warnings` 通过；`cargo test -p sentinel -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories --skip
+    reads_are_open_to_every_role_and_settings_are_admin_only` 全部通过（lib 495
+    passed/2 ignored/1 filtered；各集成测试合计通过，既有环境失败按约定跳过）；
+    `bash scripts/openapi-check.sh` 为 `contract up to date`。
+  - `suricata -T`（Suricata 8.0.8）对两张模板 × 三模式共 6 组：alerts/all/off 的
+    AF_PACKET/AF_XDP 全部 OK，alerts 含 `conditional: alerts`，all 无 conditional，
+    off 无 `pcap-log`；`limit: 8388608`/`max-files: 4` 渲染核对通过。
+  - 临时 `sentinel serve`（`/tmp/sentinel-pcap-smoke.*`、`require_auth=false`、独立
+    SQLite、闭合 CH URL、临时 flows/ring，随后清理）curl 冒烟：GET settings 新字段、
+    PATCH 非法 mode/预算 400 field（`pcap_mode`/`pcap.ring_budget_bytes`）、PATCH
+    mode=all+ring 预算、apply 生成 suricata.yaml（无 conditional、limit 8388608、
+    max-files 4）与 retention-policy.json（mode all/cleanup true）、GET sensor
+    `pcap_policy` 占用（flows 13B/1、ring 29B/1）与预算/水位、`/settings`/`/sensor`
+    HTTP 200，输出 `API_UI_HTTP_SMOKE_PASS`。
+  - 同临时服务的 Playwright Chromium（1440×900）：`/sensor` 显示 PCAP 模式/预算/
+    占用区块；`/settings` PCAP 分组模式下拉选 all + ring 字段保存草稿（PATCH 200，
+    GET 验证持久化），非法 ring 预算被本地校验拦截并显示中文字段错误，输出
+    `UI_SENSOR_POLICY_OK`/`UI_SETTINGS_SAVE_OK`/`UI_SETTINGS_LOCAL_ERROR_OK`/
+    `PLAYWRIGHT_UI_SMOKE_PASS`；未提交新 E2E spec。
+  - 前端：`pnpm -C web lint`、`check`（0 errors，仅既有 `AlertDrawer.svelte` 2
+    警告）、`test`（38 文件/386 tests passed）、`build` 通过。
+- **未验证项 / rebase 热点**：真实 SPAN 环境不可用，`mode=all` 在真实双向镜像/
+  线速下的磁盘写放大、I/O 抖动、ring 轮转与丢包/性能影响未验证（见
+  `KNOWN_ISSUES.md` §6.3）；ring 活跃保护依赖文件名与 mtime 启发式，极端并发总有
+  窗口但已通过每 worker 最新+120s 宽限降低风险。rebase 到含 0005 的 main 时保留
+  0005/labels/中文/北京时间，重新生成 OpenAPI/schema 并重跑门禁；主要冲突点：
+  `config.rs`（PcapConfig 字段/校验/example test）、`settings.rs`
+  （SettingsPatch/changed_keys/retention-policy）、`api/system.rs`（SensorResponse/
+  PcapStatus）、`api/settings.rs`、`deploy/suricata/*.tmpl`、`web/src/lib/settings/
+  model.ts`、`web/src/routes/sensor/+page.svelte`、`docs/openapi.json`/
+  `schema.ts` 与文档文末。
+### 流影切片 7 复审修复（Saturn major + minor）
+
+- **运行中 PCAP 策略（major）**：`PcapRuntimeSettings` 启动时固定 `mode`/
+  `ring_dir`/`flows_dir`/`ring_file_bytes`/`ring_max_files`，热字段仍由
+  extract/retention 锁更新；`running_policy()` 生成运行中快照，`SettingsRuntime::
+  running_pcap_policy()` 在未挂 PCAP 服务（mode=off）时回退启动配置。
+  `/api/v1/sensor` 的 `pcap_policy.mode`/`ring_cleanup_enabled`/目录与占用/预算
+  均来自运行中快照（flows 占用读取运行中 flows_dir），额外返回
+  `configured_mode` 与 `restart_required`（比较 mode、解析后 ring/flows 目录、
+  ring_file_bytes/max_files 与 applied 配置）；非 hot 变更 apply 后未重启时
+  `restart_required=true`，重启后一致。`/sensor` 页面与 RUNBOOK 已按此更新，消除
+  原先不可能出现的 `mode=all && ring_cleanup_enabled=false` 条件。配置/热键错误
+  映射补充：ring 乘积校验在 PATCH 仅改动单个 ring 字段时把 400 field 归因到该
+  字段（多字段改动保留 `pcap.ring_budget_bytes`），前端本地校验按实际改动字段
+  归因并删除对应 patch 字段，多字段同时提示。
+- **留存健壮性**：`run_once` 拆分 flows/ring 清理，flows 读取失败计 `read_failures`
+  并继续 `mode=all` ring 清理；ring 根目录先拒绝 `flows_dir` 同路径、
+  `file_name()==None`（含 `/`）、`symlink_metadata` symlink/非目录；条目 symlink/
+  子目录/非 `.pcap` 跳过；flows 与 ring 水位投影均先扣除年龄/预算已选文件避免多删
+  （`projected_after_selected` + 纯函数 `plan_ring_deletions` 单测）；`remove_file`
+  失败与读取失败均计 `retention_failures`（flows/ring 一致）。
+- **配置/PATCH 语义**：`PcapConfig::default().mode = None`（TOML 缺失 mode 与空
+  `[pcap]` 段一致，roundtrip 保持 None；旧字段映射 alerts）；示例配置把
+  `mode = "alerts"` 作为注释示例。显式 `pcap_mode` 与冲突的 `pcap_enabled`/
+  `pcap_full_capture_ring` 同 PATCH 返回 400 `field=pcap_mode`（一致组合允许）；
+  旧字段修改仅在实际有效 mode 变化时写 `mode`，无变化不触发 `needs_restart`；
+  `changed_keys` 以 `effective_mode()` 比较 `pcap.mode`；legacy `enabled=false`
+  优先于 `full_capture_ring=true`；TOML 冲突仍显式 mode 优先。配置校验拒绝
+  `pcap.ring_dir == "/"` 与 `ring_dir == flows_dir`（清理前再防一层）。
+- **磁盘采样与缓存**：`observe::collect_disk_targets` 纳入解析后的 ring 目录并按
+  文件系统去重（测试由 2 路径更新为 3 路径）；`/sensor` 占用扫描加 5 秒 TTL 缓存
+  （进程内按目录路径键，单测覆盖命中/过期/键不匹配），KNOWN_ISSUES 记录多进程
+  不共享与首次慢盘扫描边界。
+- **文档/测试**：修正 ADMIN 2.x 编号（新章节移至 2.6，保留 2.3/2.4/2.5 原编号）、
+  USER 中 `pcap.enabled=true` 旧描述、RUNBOOK 不可能条件、suricata README
+  `--ring-dir` 说明与 config.rs/server.rs 旧注释；sensor_status fixture 预算改为
+  合法值并补 `mode=off`/`pcap=null` 测试；settings 集成测试补运行中/重启/冲突/
+  无操作旧字段/off retention-policy/ring field 归因；retention 单测补 flows 读取
+  与删除失败、半开+水位、symlink/根/重叠/条目过滤；前端 model/format 单测补归因
+  与重启提示。

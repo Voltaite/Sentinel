@@ -374,8 +374,9 @@ pub async fn serve(config: Config) -> Result<()> {
         stop_rx.clone(),
     );
 
-    // Alert-triggered PCAP extraction: off entirely when `pcap.enabled` is
-    // false. The queue is handed to the writer below; extraction and retention
+    // PCAP extraction/ring retention: off entirely when the effective
+    // `pcap.mode` is `off` (`pcap.enabled`/`full_capture_ring` map through
+    // `effective_mode`). The queue is handed to the writer below; extraction and retention
     // tasks shut down with `stop_rx`.
     let pcap = crate::pcap::PcapService::start(&config, Arc::clone(&store), stop_rx.clone());
     settings_runtime.attach_pcap_settings(

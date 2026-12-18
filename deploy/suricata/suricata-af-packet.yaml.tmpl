@@ -6,8 +6,10 @@
 # `{{placeholders}}` below are replaced with the operator's values. Do not
 # edit the rendered copy, edit this template.
 #
-# EVE goes to a UNIX stream socket that `sentinel serve` consumes; the
-# pcap-log ring keeps packets for alert-triggered flows (`conditional: alerts`).
+# EVE goes to a UNIX stream socket that `sentinel serve` consumes. The
+# PCAP ring output is rendered from `[pcap]`: mode "alerts" keeps
+# alert-triggered filtering, "all" writes all traffic, and "off" omits the
+# output entirely.
 
 vars:
   address-groups:
@@ -75,14 +77,7 @@ outputs:
         - anomaly
         - stats
 
-  - pcap-log:
-      enabled: yes
-      filename: sentinel-alert-%n-%t.pcap
-      dir: {{ring_dir}}
-      limit: 128 MiB
-      max-files: 32
-      mode: multi
-      conditional: alerts
+{{pcap_log_block}}
 
 logging:
   default-log-level: notice

@@ -117,8 +117,11 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
   公网（见 §8）。
 - `[storage.clickhouse]`：URL、库名、用户、密码、flush/spool/timeout。
 - `[auth].require_auth`：生产必须为 `true`；`false` 是显式本地开发降级。
-- `[pcap].enabled`、`flows_dir`、`disk_high_watermark` 等；`flows_dir` 建议绝对
-  路径，运行时目录 `0700`/文件 `0600`。
+- `[pcap].mode`（`alerts`/`all`/`off`）、`enabled`/`full_capture_ring`（兼容旧
+  字段）、`flows_dir`、`ring_dir`、`retention_days`、`max_bytes`、`ring_file_bytes`、
+  `ring_max_files`、`ring_budget_bytes`、`disk_high_watermark` 等；`flows_dir`
+  建议绝对路径，运行时目录 `0700`/文件 `0600`。显式 `mode` 优先，旧配置
+  `enabled=false` → `off`、`full_capture_ring=true` → `all`、否则 `alerts`。
 - `[rules].enabled` 默认 `false`：不自动联网更新规则；手工更新不受影响。
 - `[geoip]`：不自动下载数据库，需自行放入已获授权的 `.mmdb`（MaxMind GeoLite2
   或 DB-IP Lite），并遵守署名条款（见 `THIRD_PARTY.md`）。
@@ -135,9 +138,17 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    只写 `settings_desired`，不生成文件、不生效。
 2. **查看 diff**：显示当前草稿相对 applied 配置的差异。
 3. **apply**：生成运行时文件并生效（`POST /settings/apply`），成功后产生新版本；
-   响应 `applied_runtime` 列出已热生效的字段（`syslog.*` 与部分 `pcap.*`），
-   `needs_restart` 中的字段需重启 `sentinel serve`。响应列出生成文件哈希；若磁盘
-   文件与版本记录不一致（drift），页面提供 `regenerate=true` 修复。
+   响应 `applied_runtime` 列出已热生效的字段（`syslog.*` 与部分 `pcap.*`：
+   `retention_days`/`max_bytes`/`ring_budget_bytes`/`disk_high_watermark`/
+   `per_flow_max_bytes`/`extract_before_sec`/`extract_after_sec`），
+   `needs_restart` 中的字段需重启 `sentinel serve`（`pcap.mode`、
+   `pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
+   `pcap.flows_dir` 等；旧 `pcap.enabled`/`pcap_full_capture_ring` 仅在其改变
+   有效 mode 时以 `pcap.mode` 报告，无实际变化的旧字段不触发重启）。生成的
+   `retention-policy.json` 会带有效 `mode`、`effective_ring_dir`、
+   `ring_cleanup_enabled` 与 ring 预算字段；`suricata.yaml` 按有效模式渲染。响应
+   列出生成文件哈希；若磁盘文件与版本记录不一致（drift），页面提供
+   `regenerate=true` 修复。
 4. **版本历史与回滚**：可查看各版本状态（`applied`/`superseded`/`rejected`）、
    diff 与脱敏快照；选择 `applied`/`superseded` 版本回滚（`POST
    /settings/rollback`）会生成一个新版本（`source_version` 指向被回滚版本）。
@@ -341,6 +352,50 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   含 match_type/match_value/weekdays/start_time/end_time/timezone/has_expiry，不含
   秘密）。列表按 `(created_at, id)` keyset 分页，WebUI 抽屉只取最近 50 条；时间窗
   只影响外发过滤，告警列表不显示 suppressed 标记。
+
+### 2.6 PCAP 模式、预算校验与留存分级
+
+- **模式语义**：`[pcap].mode`：
+  - `alerts`（默认）：Suricata `pcap-log` 带 `conditional: alerts`，只保留告警触发
+    流的 ring；提取器按告警从 ring 提取 `flows_dir/YYYY/MM/DD/<flow_id>.pcap.zst`，
+    flows 留存照旧运行；ring 本身由 Suricata `max-files` 轮转，Sentinel 不做 ring
+    目录清理。
+  - `all`：渲染去掉 `conditional: alerts`，全流量写入 ring；提取/下载/flows 留存
+    不变，另由 60s 留存周期按 `retention_days`、`ring_budget_bytes` 与
+    `disk_high_watermark` 清理 `ring_dir` 中最旧 `*.pcap`。每个 worker 最新的文件
+    （`sentinel-alert-<worker>-<ts>.pcap` 命名）与 120 秒内修改过的文件受保护，不
+    会被删除；ring 文件不进 `pcap` 表，清理只删文件不删索引行。ring 清理失败只
+    记日志/计数，不影响 flows 留存。
+  - `off`：渲染不含 `pcap-log` 输出块；`sentinel serve` 不启动 PCAP 提取与留存
+    任务（不会清理 flows/ring）。`pcap.enabled`/`pcap.full_capture_ring` 仅作旧
+    配置兼容映射，显式 `mode` 优先。
+- **预算校验**（`config check` 与 settings PATCH 400 带 field）：`ring_file_bytes`
+  ≥ 4194304（Suricata 8 `pcap-log.limit` 最小 4 MiB）、`ring_max_files` > 0、
+  `ring_budget_bytes` > 0，且 `ring_file_bytes * ring_max_files <= ring_budget_bytes`；
+  `per_flow_max_bytes > 0` 且 `<= max_bytes`；`retention_days` 1..36500；
+  `disk_high_watermark` 在 (0, 1]；`extract_before_sec`/`extract_after_sec`
+  ≤ 86400。默认 `ring_file_bytes=128 MiB`、`ring_max_files=32`、
+  `ring_budget_bytes=8 GiB`。
+- **模式冲突/校验补充**：`pcap.ring_dir` 不能是文件系统根 `/`、不能等于解析后的
+  `pcap.flows_dir`（启动校验与清理前双重保护）；旧字段同时设置时 `enabled=false`
+  优先于 `full_capture_ring=true`（映射 off）。同一 PATCH 同时传显式 `pcap_mode`
+  与冲突的 `pcap_enabled`/`pcap_full_capture_ring` 返回 400 `field=pcap_mode`（不
+  静默忽略）；TOML 中显式 `mode` 始终优先于旧字段（已文档化并由测试覆盖）。旧
+  字段无实际有效 mode 变化时不会写入 `mode`，也不会触发 `needs_restart`。
+- **可观测性**：`GET /api/v1/sensor` 新增必返 `pcap_policy`：报告**运行中**任务的
+  实际 `mode`、`ring_cleanup_enabled`、启动时固定并热更新的目录/预算/留存策略
+  （`flows_dir`/`ring_dir` 为运行中路径，flows/ring 占用来自该运行中目录），并
+  额外返回 `configured_mode` 与 `restart_required`（mode/目录/ring 文件参数与已
+  applied 配置不一致时为 true，需重启 `sentinel serve`）；即使 `pcap=null` 也会
+  返回。目录占用扫描有 5 秒短 TTL 缓存，避免轮询反复遍历大目录。`pcap` 计数器
+  新增 `retention_ring_deleted_files`/`retention_ring_deleted_bytes`；
+  `/api/v1/sensor` 的 `disks` 采样同时包含 `paths.data_dir`、`pcap.flows_dir` 与
+  解析后的 ring 目录（同文件系统去重）。`GET /api/v1/settings` 与 PATCH 暴露
+  `pcap_mode`、`pcap_ring_file_bytes`、`pcap_ring_max_files`、
+  `pcap_ring_budget_bytes`，旧 `pcap_enabled`/`pcap_full_capture_ring` 保留并由
+  后端同步。
+- **未验证边界**：真实 SPAN 环境不可用；全量 ring 在真实线速下的磁盘写放大、
+  丢包/性能影响未验证，相关风险见 `KNOWN_ISSUES.md`。
 
 ## 3. 认证、RBAC 与审计
 

@@ -56,6 +56,7 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		ingest_queue_capacity: 10000,
 		ingest_eve_max_line_bytes: 1048576,
 		ingest_accept_uids: [0, 1000],
+		pcap_mode: 'alerts',
 		pcap_enabled: true,
 		pcap_flows_dir: '/var/lib/sentinel/pcap',
 		pcap_ring_dir: null,
@@ -66,6 +67,9 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		pcap_extract_before_sec: 60,
 		pcap_extract_after_sec: 60,
 		pcap_full_capture_ring: false,
+		pcap_ring_file_bytes: 134217728,
+		pcap_ring_max_files: 32,
+		pcap_ring_budget_bytes: 8589934592,
 		rules_enabled: false,
 		rules_dir: '/var/lib/sentinel/rules',
 		rule_sources: [],
@@ -119,6 +123,10 @@ describe('settingsToDraft', () => {
 		expect(draft.fields.capture_promisc).toBe(false);
 		expect(draft.fields.ingest_accept_uids).toBe('0, 1000');
 		expect(draft.fields.pcap_ring_dir).toBe('');
+		expect(draft.fields.pcap_mode).toBe('alerts');
+		expect(draft.fields.pcap_ring_file_bytes).toBe('134217728');
+		expect(draft.fields.pcap_ring_max_files).toBe('32');
+		expect(draft.fields.pcap_ring_budget_bytes).toBe('8589934592');
 		expect(draft.fields.syslog_tls_ca).toBe('');
 		expect(draft.passwordMode).toBe('keep');
 		expect(draft.passwordValue).toBe('');
@@ -705,6 +713,29 @@ describe('validation error mapping', () => {
 				'storage.clickhouse.url: must not embed credentials; set user and password instead'
 			)
 		).toContain('不能内嵌凭据');
+		expect(translateValidationDetail('pcap.mode: must be alerts, all or off')).toBe(
+			'PCAP 模式（pcap.mode）必须为 alerts、all 或 off。'
+		);
+		expect(
+			translateValidationDetail(
+				'pcap.ring_budget_bytes: must be at least pcap.ring_file_bytes * pcap.ring_max_files (33554432)'
+			)
+		).toContain('不能小于单文件上限 × 每 worker 文件数');
+		expect(
+			translateValidationDetail(
+				'pcap.ring_file_bytes: must be at least 4194304 (Suricata pcap-log limit minimum)'
+			)
+		).toContain('Suricata pcap-log 最小 4 MiB');
+		expect(
+			translateValidationDetail('pcap.mode conflicts with pcap_enabled; omit the legacy flag')
+		).toContain('pcap_enabled 冲突');
+		expect(
+			translateValidationDetail(
+				'pcap.mode conflicts with pcap_full_capture_ring; omit the legacy flag'
+			)
+		).toContain('pcap_full_capture_ring 冲突');
+		expect(settingsFieldKeyForError('pcap.ring_budget_bytes')).toBe('pcap_ring_budget_bytes');
+		expect(settingsFieldKeyForError('pcap.mode')).toBe('pcap_mode');
 		expect(
 			translateValidationDetail('syslog.tls_cert and syslog.tls_key: must be set together or both omitted')
 		).toContain('必须同时设置或同时省略');
@@ -822,6 +853,101 @@ describe('additional local validation', () => {
 			{ passwordConfigured: false }
 		);
 		expect(reducedMax.errors.pcap_per_flow_max_bytes).toContain('不能大于总容量预算');
+	});
+
+	it('validates pcap mode and ring budget fields', () => {
+		const settings = makeSettings();
+		const initial = settingsToDraft(settings);
+		const badMode = buildPatch(
+			initial,
+			{
+				fields: { ...initial.fields, pcap_mode: 'bogus' },
+				passwordMode: 'keep',
+				passwordValue: ''
+			},
+			{ passwordConfigured: false }
+		);
+		expect(badMode.errors.pcap_mode).toContain('必须是以下值之一');
+		expect(badMode.patch.pcap_mode).toBeUndefined();
+
+		const tooSmallBudget = buildPatch(
+			initial,
+			{
+				fields: {
+					...initial.fields,
+					pcap_ring_file_bytes: '4194304',
+					pcap_ring_max_files: '32',
+					pcap_ring_budget_bytes: '4194304'
+				},
+				passwordMode: 'keep',
+				passwordValue: ''
+			},
+			{ passwordConfigured: false }
+		);
+		for (const key of ['pcap_ring_file_bytes', 'pcap_ring_budget_bytes'] as const) {
+			expect(tooSmallBudget.errors[key]).toContain('不能小于单文件上限');
+			expect(tooSmallBudget.patch[key]).toBeUndefined();
+		}
+		expect(tooSmallBudget.errors.pcap_ring_max_files).toBeUndefined();
+
+		// Attribute the product error to the field that actually changed.
+		const fileOnly = buildPatch(
+			initial,
+			{
+				fields: { ...initial.fields, pcap_ring_file_bytes: '500000000' },
+				passwordMode: 'keep',
+				passwordValue: ''
+			},
+			{ passwordConfigured: false }
+		);
+		expect(fileOnly.errors.pcap_ring_file_bytes).toContain('不能小于单文件上限');
+		expect(fileOnly.errors.pcap_ring_budget_bytes).toBeUndefined();
+		expect(fileOnly.patch.pcap_ring_file_bytes).toBeUndefined();
+
+		const maxOnly = buildPatch(
+			initial,
+			{
+				fields: { ...initial.fields, pcap_ring_max_files: '100' },
+				passwordMode: 'keep',
+				passwordValue: ''
+			},
+			{ passwordConfigured: false }
+		);
+		expect(maxOnly.errors.pcap_ring_max_files).toContain('不能小于单文件上限');
+		expect(maxOnly.errors.pcap_ring_budget_bytes).toBeUndefined();
+		expect(maxOnly.patch.pcap_ring_max_files).toBeUndefined();
+
+		const budgetOnly = buildPatch(
+			initial,
+			{
+				fields: { ...initial.fields, pcap_ring_budget_bytes: '4194304' },
+				passwordMode: 'keep',
+				passwordValue: ''
+			},
+			{ passwordConfigured: false }
+		);
+		expect(budgetOnly.errors.pcap_ring_budget_bytes).toContain('不能小于单文件上限');
+		expect(budgetOnly.errors.pcap_ring_file_bytes).toBeUndefined();
+		expect(budgetOnly.patch.pcap_ring_budget_bytes).toBeUndefined();
+
+		const valid = buildPatch(
+			initial,
+			{
+				fields: {
+					...initial.fields,
+					pcap_mode: 'all',
+					pcap_ring_file_bytes: '4194304',
+					pcap_ring_max_files: '8',
+					pcap_ring_budget_bytes: '33554432'
+				},
+				passwordMode: 'keep',
+				passwordValue: ''
+			},
+			{ passwordConfigured: false }
+		);
+		expect(valid.errors).toEqual({});
+		expect(valid.patch.pcap_mode).toBe('all');
+		expect(valid.patch.pcap_ring_budget_bytes).toBe(33554432);
 	});
 
 	it('requires lowercase http/https and enforces syslog length limits', () => {

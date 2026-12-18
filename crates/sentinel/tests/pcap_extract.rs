@@ -280,9 +280,12 @@ async fn extracts_reuses_and_retains_a_flow_capture() -> Result<()> {
     let retention_settings = RetentionSettings {
         flows_dir: flows.clone(),
         configured_flows_dir: None,
+        ring_dir: ring.clone(),
         retention_days: 3650,
         max_bytes: 1,
+        ring_budget_bytes: u64::MAX,
         disk_high_watermark: 1.0,
+        mode: sentinel::config::PcapMode::Alerts,
     };
     let summary = retention::run_once(&retention_settings, &index, &metrics).await?;
     assert_eq!(summary.deleted_files, 1);

@@ -402,7 +402,8 @@ pub struct CaptureRenderArgs {
     /// Override `suricata.command_socket`.
     #[arg(long, value_name = "PATH")]
     pub command_socket: Option<PathBuf>,
-    /// Override `capture.ring_dir`.
+    /// Override the pcap-log ring directory (default `pcap.ring_dir`, else
+    /// `capture.ring_dir`).
     #[arg(long, value_name = "DIR")]
     pub ring_dir: Option<PathBuf>,
     /// Override the rule directory (default `<rules.rules_dir>/current`).
@@ -1752,7 +1753,7 @@ fn build_capture_config(
     let ring_dir = args
         .ring_dir
         .clone()
-        .unwrap_or_else(|| config.capture.ring_dir.clone());
+        .unwrap_or_else(|| config.pcap_ring_dir().to_path_buf());
     let rule_dir = args
         .rule_dir
         .clone()
@@ -1771,6 +1772,7 @@ fn build_capture_config(
         );
     }
 
+    let pcap_log = pcap_log_block(config, &ring_dir);
     let values: Vec<(&str, String)> = vec![
         ("interface", yaml_string(interface)),
         ("threads", threads.to_string()),
@@ -1788,6 +1790,7 @@ fn build_capture_config(
         ("rule_dir", yaml_string(&rule_dir.to_string_lossy())),
         ("log_dir", yaml_string(&log_dir.to_string_lossy())),
         ("stats_interval", stats_interval.to_string()),
+        ("pcap_log_block", pcap_log),
     ];
     let rendered = substitute_placeholders(template, &values)?;
     let out = args
@@ -1804,6 +1807,29 @@ fn build_capture_config(
         },
         log_dir,
     ))
+}
+
+/// Render the `pcap-log` output block for the effective `[pcap]` mode.
+///
+/// `alerts` keeps `conditional: alerts`; `all` writes the whole ring without
+/// it; `off` returns an empty string so the template emits no `pcap-log`
+/// output at all. The file limit is rendered as raw bytes (Suricata accepts an
+/// integer size) and `max-files` from `pcap.ring_max_files`.
+fn pcap_log_block(config: &Config, ring_dir: &std::path::Path) -> String {
+    let mode = config.pcap.effective_mode();
+    if mode == crate::config::PcapMode::Off {
+        return String::new();
+    }
+    let mut block = format!(
+        "  - pcap-log:\n      enabled: yes\n      filename: sentinel-alert-%n-%t.pcap\n      dir: {}\n      limit: {}\n      max-files: {}\n      mode: multi",
+        yaml_string(&ring_dir.to_string_lossy()),
+        config.pcap.ring_file_bytes,
+        config.pcap.ring_max_files
+    );
+    if mode == crate::config::PcapMode::Alerts {
+        block.push_str("\n      conditional: alerts");
+    }
+    block
 }
 
 /// Effective template engine. `auto` follows `capture.mode`, and an `auto`
@@ -3302,6 +3328,10 @@ mod tests {
                     yaml_string(&config.paths.log_dir.join("suricata-log").to_string_lossy()),
                 ),
                 ("stats_interval", "10".to_owned()),
+                (
+                    "pcap_log_block",
+                    pcap_log_block(&config, &config.capture.ring_dir),
+                ),
             ],
         )
         .unwrap();
@@ -3325,6 +3355,77 @@ mod tests {
             first_unrendered_placeholder(&rendered).is_none(),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn rendering_pcap_modes_changes_the_pcap_log_block() {
+        let mut config = Config::default();
+        config.pcap.ring_dir = Some(PathBuf::from("/var/lib/sentinel/pcap/custom-ring"));
+        config.pcap.ring_file_bytes = 64 * 1024 * 1024;
+        config.pcap.ring_max_files = 8;
+
+        config.pcap.mode = Some(crate::config::PcapMode::Alerts);
+        let alerts = render_suricata_yaml(&config).unwrap();
+        assert!(alerts.contains("  - pcap-log:\n"), "{alerts}");
+        assert!(
+            alerts.contains("dir: \"/var/lib/sentinel/pcap/custom-ring\""),
+            "{alerts}"
+        );
+        assert!(alerts.contains("limit: 67108864"), "{alerts}");
+        assert!(alerts.contains("max-files: 8"), "{alerts}");
+        assert!(alerts.contains("mode: multi"), "{alerts}");
+        assert!(alerts.contains("conditional: alerts"), "{alerts}");
+        assert!(first_unrendered_placeholder(&alerts).is_none());
+
+        config.pcap.mode = Some(crate::config::PcapMode::All);
+        let all = render_suricata_yaml(&config).unwrap();
+        assert!(all.contains("  - pcap-log:\n"), "{all}");
+        assert!(!all.contains("conditional: alerts"), "{all}");
+        assert!(all.contains("limit: 67108864"), "{all}");
+        assert!(all.contains("max-files: 8"), "{all}");
+        assert!(first_unrendered_placeholder(&all).is_none());
+
+        config.pcap.mode = Some(crate::config::PcapMode::Off);
+        let off = render_suricata_yaml(&config).unwrap();
+        assert!(!off.contains("pcap-log"), "{off}");
+        assert!(first_unrendered_placeholder(&off).is_none());
+
+        // The AF_XDP template uses the same block in every mode.
+        config.capture.mode = crate::config::CaptureMode::AfXdp;
+        for (mode, conditional) in [
+            (crate::config::PcapMode::Alerts, true),
+            (crate::config::PcapMode::All, false),
+            (crate::config::PcapMode::Off, false),
+        ] {
+            config.pcap.mode = Some(mode);
+            let rendered = render_suricata_yaml(&config).unwrap();
+            assert_eq!(
+                rendered.contains("conditional: alerts"),
+                conditional,
+                "{rendered}"
+            );
+            assert_eq!(
+                rendered.contains("- pcap-log:"),
+                mode != crate::config::PcapMode::Off,
+                "{rendered}"
+            );
+            assert!(first_unrendered_placeholder(&rendered).is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_flags_select_the_rendered_pcap_mode() {
+        let mut config = Config::default();
+        config.pcap.mode = None;
+        config.pcap.enabled = false;
+        let off = render_suricata_yaml(&config).unwrap();
+        assert!(!off.contains("pcap-log"), "{off}");
+
+        config.pcap.enabled = true;
+        config.pcap.full_capture_ring = true;
+        let all = render_suricata_yaml(&config).unwrap();
+        assert!(all.contains("- pcap-log:"), "{all}");
+        assert!(!all.contains("conditional: alerts"), "{all}");
     }
 
     #[test]

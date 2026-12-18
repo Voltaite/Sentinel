@@ -146,8 +146,8 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
   SSE，列表也不会标记已抑制。
 - **PCAP**：列出该告警相关的提取文件，点击通过
   `GET /api/v1/pcap/{flow_id}?sensor_id=...` 下载，文件名取自响应
-  `Content-Disposition`（含完整 `flow_id`）。需要 `pcap.enabled=true` 且提取成功；
-  无捕获时列表为空。`sentinel` 只允许同一告警/时间窗口内文件，下载 404 显示中文
+  `Content-Disposition`（含完整 `flow_id`）。需要运行中 `pcap.mode` 为 `alerts` 或
+  `all`（PCAP 服务运行）且提取成功；`mode=off` 时列表为空。无捕获时列表为空。`sentinel` 只允许同一告警/时间窗口内文件，下载 404 显示中文
   错误。`viewer` 也可下载；PCAP 属敏感数据，请按组织数据分级处理。
 - 后端状态筛选在状态 id 超过 1000 时走分批扫描（单请求最多 5 万行、总超时取
   `storage.clickhouse.operation_timeout_ms`）；超时无结果返回 503，已有结果则返回
@@ -315,12 +315,21 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
 - 展示 `GET /api/v1/sensor` 的采集、EVE 管线、spool、存储/PCAP、主机/磁盘、规则
   与告警摘要分组，包括总体健康徽标、EVE 连接状态、ClickHouse/schema 状态、队列与
   spool 占用进度条、累计计数器告警着色、`pcap=null` 空态与原始 JSON 折叠。
+- “PCAP 模式、预算与目录占用”区块消费后端 `pcap_policy`：显示**运行中**模式
+  `alerts`/`all`/`off`、已配置模式 `configured_mode`、是否需要重启
+  `restart_required`（运行中模式/目录/ring 文件参数与 applied 配置不一致时显示
+  黄色提示，需重启 `sentinel serve`；占用与清理仍按运行中策略统计）、ring 清理
+  是否开启（仅运行中 `all`）、留存天数、磁盘高水位、运行中 flows/ring 目录字节
+  占用与预算进度条、文件数、ring 单文件上限/每 worker 文件数、单流上限与提取
+  窗口，以及 ring 留存删除计数；该区块在 `pcap=null`（如 mode=off）时仍显示
+  配置与占用。
 - 支持手动刷新与 3/5/10 秒自动轮询（默认关闭）；刷新失败保留当前内容并显示错误
   条。
-- 当前页面会消费 P3 S7 已有字段，P4 S2 后端新增的窗口 pps、EVE 延迟、
-  `last_event_at`、接口 up/down、data/flows 磁盘、规则摘要、活跃告警、ClickHouse
-  parts/磁盘等字段尚未在 WebUI 展示（可用 `sentinel sensor status --json` 或
-  `GET /api/v1/sensor` 查看）；带宽与 flow/stream memcap 为 `not_collected`。
+- P4 S2 后端新增的窗口 pps、EVE 延迟、`last_event_at`、接口 up/down、data/flows
+  磁盘、规则摘要、活跃告警、ClickHouse parts/磁盘等字段尚未全部在 WebUI 展示
+  （可用 `sentinel sensor status --json` 或 `GET /api/v1/sensor` 查看）；PCAP
+  模式/预算/占用已由 `pcap_policy` 区块展示。带宽与 flow/stream memcap 为
+  `not_collected`。
 - u64 计数器当前按 JSON number 传输，超过 2^53 时浏览器可能丢精度；异常响应结构
   会显示结构异常提示与原始 JSON，不整页崩溃。
 
@@ -330,8 +339,14 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
 返回告警页链接，不渲染表单、不发配置请求）。标签页包括：
 
 - **配置**：7 组可编辑字段；保存只提交相对初始快照有改动的字段并做本地前置校验；
-  ClickHouse 密码三态为“保持不变/设置新值/清除”，已配置值不回填；规则源与
-  bootstrap 键只读说明。保存后展示 diff，需点击“应用”才生成文件并生效。
+  PCAP 分组提供模式下拉（`alerts`/`all`/`off`）与 ring 预算字段
+  （`ring_file_bytes` ≥ 4 MiB、`ring_max_files`、`ring_budget_bytes`，本地校验
+  `单文件上限 × 每 worker 文件数 ≤ ring 总容量预算` 与 `per_flow_max_bytes ≤ max_bytes`；
+  ring 乘积错误按实际改动字段归因，多字段同时改动会同时提示），后端 400 field 与
+  中文校验提示会回填到对应字段；旧 `enabled`/`full_capture_ring` 仍由后端兼容映射，
+  显式 `mode` 优先，同请求传冲突组合会返回 400。ClickHouse 密码三态为“保持不变/设置新值/
+  清除”，已配置值不回填；规则源与 bootstrap 键只读说明。保存后展示 diff，需点击
+  “应用”才生成文件并生效。
 - **应用结果/版本**：显示 apply 的版本、热生效键、待重启键、生成文件哈希与漂移修复
   （`regenerate=true`）；版本历史可查看时间、操作人、状态、摘要、文件数，按需查看
   diff/脱敏快照/secret 键名/文件哈希；可回滚 `applied`/`superseded` 版本（两步确认，

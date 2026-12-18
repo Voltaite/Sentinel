@@ -7440,7 +7440,7 @@
       },
       "DiskTargetStatus": {
         "type": "object",
-        "description": "Used filesystem target shared by CLI and `/api/v1/sensor`.\n\n`paths.data_dir` and `pcap.flows_dir` are sampled; targets on the same\n`df` filesystem are merged into one entry whose `paths` lists every\nconfigured path on that filesystem.",
+        "description": "Used filesystem target shared by CLI and `/api/v1/sensor`.\n\n`paths.data_dir`, `pcap.flows_dir` and the resolved `pcap.ring_dir`\n(`pcap.ring_dir` or `capture.ring_dir`) are sampled; targets on the same\n`df` filesystem are merged into one entry whose `paths` lists every\nconfigured path on that filesystem.",
         "required": [
           "paths",
           "threshold_ratio"
@@ -8295,6 +8295,134 @@
           }
         }
       },
+      "PcapPolicyStatus": {
+        "type": "object",
+        "description": "Effective PCAP mode, retention policy, ring limits and directory occupancy.",
+        "required": [
+          "mode",
+          "configured_mode",
+          "restart_required",
+          "retention_days",
+          "disk_high_watermark",
+          "per_flow_max_bytes",
+          "extract_before_sec",
+          "extract_after_sec",
+          "flows_dir",
+          "flows_bytes",
+          "flows_files",
+          "flows_max_bytes",
+          "ring_dir",
+          "ring_bytes",
+          "ring_files",
+          "ring_budget_bytes",
+          "ring_file_bytes",
+          "ring_max_files",
+          "ring_cleanup_enabled"
+        ],
+        "properties": {
+          "configured_mode": {
+            "type": "string",
+            "description": "Effective mode of the applied configuration; differs from `mode` until\nthe service is restarted after a mode change."
+          },
+          "disk_high_watermark": {
+            "type": "number",
+            "format": "double",
+            "description": "Filesystem usage ratio above which retention deletes oldest files and\nextraction stops."
+          },
+          "extract_after_sec": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds of context kept after the trigger packet.",
+            "minimum": 0
+          },
+          "extract_before_sec": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds of context kept before the trigger packet.",
+            "minimum": 0
+          },
+          "flows_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes currently stored under `flows_dir`.",
+            "minimum": 0
+          },
+          "flows_dir": {
+            "type": "string",
+            "description": "Directory holding extracted per-flow captures (absolutised)."
+          },
+          "flows_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`*.pcap.zst` files currently under `flows_dir`.",
+            "minimum": 0
+          },
+          "flows_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured flow budget (`pcap.max_bytes`).",
+            "minimum": 0
+          },
+          "mode": {
+            "type": "string",
+            "description": "Effective mode of the running PCAP tasks: `alerts`, `all` or `off`."
+          },
+          "per_flow_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cap for one extracted flow capture.",
+            "minimum": 0
+          },
+          "restart_required": {
+            "type": "boolean",
+            "description": "Whether non-hot PCAP settings (mode, directories, rendered ring limits)\ndiffer between the running service and the applied configuration, so a\n`sentinel serve` restart is needed."
+          },
+          "retention_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Days after which retained ring/flow files are deleted.",
+            "minimum": 0
+          },
+          "ring_budget_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured ring retention budget (`pcap.ring_budget_bytes`).",
+            "minimum": 0
+          },
+          "ring_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes of top-level `*.pcap` files in `ring_dir`.",
+            "minimum": 0
+          },
+          "ring_cleanup_enabled": {
+            "type": "boolean",
+            "description": "Whether ring cleanup runs (only in effective mode `all`)."
+          },
+          "ring_dir": {
+            "type": "string",
+            "description": "Effective ring directory (absolutised)."
+          },
+          "ring_file_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rendered pcap-log per-file size limit (`pcap.ring_file_bytes`).",
+            "minimum": 0
+          },
+          "ring_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Top-level `*.pcap` files in `ring_dir`.",
+            "minimum": 0
+          },
+          "ring_max_files": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rendered pcap-log files per worker (`pcap.ring_max_files`).",
+            "minimum": 0
+          }
+        }
+      },
       "PcapStatus": {
         "type": "object",
         "description": "PCAP extraction counters.",
@@ -8310,6 +8438,8 @@
           "extraction_failures",
           "retention_deleted_files",
           "retention_deleted_bytes",
+          "retention_ring_deleted_files",
+          "retention_ring_deleted_bytes",
           "retention_failures"
         ],
         "properties": {
@@ -8346,19 +8476,31 @@
           "retention_deleted_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "Bytes deleted by retention.",
+            "description": "Flow bytes deleted by retention.",
             "minimum": 0
           },
           "retention_deleted_files": {
             "type": "integer",
             "format": "int64",
-            "description": "Files deleted by retention.",
+            "description": "Flow files deleted by retention.",
             "minimum": 0
           },
           "retention_failures": {
             "type": "integer",
             "format": "int64",
             "description": "Retention passes that failed.",
+            "minimum": 0
+          },
+          "retention_ring_deleted_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ring bytes deleted by retention (`pcap.mode = all`).",
+            "minimum": 0
+          },
+          "retention_ring_deleted_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ring files deleted by retention (`pcap.mode = all`).",
             "minimum": 0
           },
           "reused_files": {
@@ -9960,6 +10102,7 @@
           "ingest",
           "spool",
           "storage",
+          "pcap_policy",
           "disks",
           "memcap",
           "clickhouse_storage",
@@ -10009,7 +10152,7 @@
             "items": {
               "$ref": "#/components/schemas/DiskTargetStatus"
             },
-            "description": "Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`."
+            "description": "Distinct filesystem targets for `paths.data_dir`, `pcap.flows_dir` and\nthe resolved ring directory."
           },
           "eve_lag_ms": {
             "type": [
@@ -10054,12 +10197,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PcapStatus",
-                "description": "PCAP extraction counters; `null` when `pcap.enabled = false` or the\nPCAP service is not running."
+                "description": "PCAP extraction counters; `null` when `pcap.mode = off` or the PCAP\nservice is not running."
               },
               {
                 "type": "null"
               }
             ]
+          },
+          "pcap_policy": {
+            "$ref": "#/components/schemas/PcapPolicyStatus",
+            "description": "Effective PCAP mode, retention/ring policy and current directory\noccupancy (always present, including when `pcap` is `null`)."
           },
           "rules": {
             "oneOf": [
@@ -10451,7 +10598,7 @@
               "boolean",
               "null"
             ],
-            "description": "`pcap.enabled`.",
+            "description": "`pcap.enabled` (legacy compatibility flag).",
             "default": null
           },
           "pcap_extract_after_sec": {
@@ -10487,7 +10634,7 @@
               "boolean",
               "null"
             ],
-            "description": "`pcap.full_capture_ring`.",
+            "description": "`pcap.full_capture_ring` (legacy compatibility flag).",
             "default": null
           },
           "pcap_max_bytes": {
@@ -10499,6 +10646,14 @@
             "description": "`pcap.max_bytes`.",
             "default": null,
             "minimum": 0
+          },
+          "pcap_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`pcap.mode`: `alerts`, `all` or `off`. Explicit mode wins over the\nlegacy `pcap_enabled` / `pcap_full_capture_ring` flags.",
+            "default": null
           },
           "pcap_per_flow_max_bytes": {
             "type": [
@@ -10520,6 +10675,16 @@
             "default": null,
             "minimum": 0
           },
+          "pcap_ring_budget_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`pcap.ring_budget_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
           "pcap_ring_dir": {
             "type": [
               "string",
@@ -10527,6 +10692,26 @@
             ],
             "description": "`pcap.ring_dir`; empty string clears the override.",
             "default": null
+          },
+          "pcap_ring_file_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`pcap.ring_file_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_ring_max_files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`pcap.ring_max_files`.",
+            "default": null,
+            "minimum": 0
           },
           "rule_source_auth_keys": {
             "type": [
@@ -10796,6 +10981,7 @@
           "ingest_queue_capacity",
           "ingest_eve_max_line_bytes",
           "ingest_accept_uids",
+          "pcap_mode",
           "pcap_enabled",
           "pcap_flows_dir",
           "pcap_retention_days",
@@ -10805,6 +10991,9 @@
           "pcap_extract_before_sec",
           "pcap_extract_after_sec",
           "pcap_full_capture_ring",
+          "pcap_ring_file_bytes",
+          "pcap_ring_max_files",
+          "pcap_ring_budget_bytes",
           "rules_enabled",
           "rules_dir",
           "rule_sources",
@@ -10972,7 +11161,7 @@
           },
           "pcap_enabled": {
             "type": "boolean",
-            "description": "Whether PCAP extraction is on."
+            "description": "Whether PCAP extraction is on (effective mode is not `off`)."
           },
           "pcap_extract_after_sec": {
             "type": "integer",
@@ -10992,13 +11181,17 @@
           },
           "pcap_full_capture_ring": {
             "type": "boolean",
-            "description": "Full-traffic ring flag."
+            "description": "Full-traffic ring flag (effective mode is `all`)."
           },
           "pcap_max_bytes": {
             "type": "integer",
             "format": "int64",
             "description": "Total size budget for the capture directory.",
             "minimum": 0
+          },
+          "pcap_mode": {
+            "type": "string",
+            "description": "Effective PCAP mode: `alerts`, `all` or `off`."
           },
           "pcap_per_flow_max_bytes": {
             "type": "integer",
@@ -11012,12 +11205,30 @@
             "description": "How long captures are kept.",
             "minimum": 0
           },
+          "pcap_ring_budget_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Retention budget for the ring directory (bytes).",
+            "minimum": 0
+          },
           "pcap_ring_dir": {
             "type": [
               "string",
               "null"
             ],
             "description": "Explicit PCAP ring override, if any."
+          },
+          "pcap_ring_file_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Per-file size limit rendered into pcap-log (bytes).",
+            "minimum": 0
+          },
+          "pcap_ring_max_files": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of ring files Suricata keeps per worker.",
+            "minimum": 0
           },
           "rule_sources": {
             "type": "array",

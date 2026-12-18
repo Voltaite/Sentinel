@@ -360,6 +360,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 ### 4.3 传感器页契约缺口与未消费新字段（延期）
 
+- **更新（流影切片 7）**：`GET /api/v1/sensor` 新增 `pcap_policy`（有效 PCAP 模式、
+  ring/flows 占用与预算、留存/水位配置），WebUI `/sensor` 已展示该区块与 ring
+  留存删除计数；`pcap` 计数器仍只在服务运行时非 null。
+
 - **现状**：P4 S2 已在后端 `/api/v1/sensor`/`sensor status` 补齐窗口 pps、EVE
   延迟、`last_event_at`、接口 up/down、data/flows 磁盘、规则摘要、活跃告警、
   ClickHouse parts/磁盘等；WebUI `/sensor` 尚未消费这些新字段，仍展示累计计数
@@ -735,6 +739,61 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   筛选有兜底，见 §4.4）；资产画像告警按名称匹配历史行，改名后旧告警不回溯；
   flows/dns/tls/http 无资产列，画像事件按当前资产网段 IP 关联，网段变更后旧事件
   可能进入/离开画像（口径见 §4.4）。
+
+### 6.3 PCAP 全量 ring 配置化与留存分级（限制/未验证）
+
+- **模式语义**：`pcap.mode` 取值 `alerts`（默认，`pcap-log conditional: alerts`）、
+  `all`（全流量 ring，渲染去掉 conditional）或 `off`（渲染不含 `pcap-log`，serve
+  不启动 PCAP 提取/留存）；显式 `mode` 优先，旧配置 `enabled=false` → `off`、
+  `full_capture_ring=true` → `all`、否则 `alerts`。`pcap.enabled`/
+  `full_capture_ring` 保留为兼容字段；Settings PATCH 修改旧字段时按旧映射解析
+  有效 mode，仅在有效 mode 变化时回写 `mode`，同请求显式 `pcap_mode` 优先。
+- **预算校验**：`ring_file_bytes`（默认 128 MiB，Suricata 8 最小 4 MiB）、
+  `ring_max_files`（默认 32）、`ring_budget_bytes`（默认 8 GiB，≥
+  `ring_file_bytes * ring_max_files`）非法时 `config check` 失败、settings PATCH
+  400 带 field；`per_flow_max_bytes <= max_bytes`、`retention_days` 1..36500、
+  水位 (0,1] 等既有校验保留。Suricata 实际 ring 总上限还受 worker 数影响
+  （`limit * max-files * threads`），`ring_budget_bytes` 是 Sentinel 留存预算，
+  两者不强制相等，只是默认按 2 worker 估算。
+- **留存行为**：flows 留存规则不变（按年龄/`max_bytes`/水位删除 `*.pcap.zst` 并
+  删除 `pcap` 行别名）。ring 清理**仅在 `mode=all`** 执行：按文件 mtime 最旧优先、
+  `retention_days`、`ring_budget_bytes` 与 filesystem 水位清理 `ring_dir` 顶层
+  `*.pcap`；不递归、不跟随 symlink、不写 `pcap` 表也不删除任何 `pcap` 行。每个
+  worker 最新文件（按 `sentinel-alert-<worker>-<ts>.pcap` 解析）与 120 秒内修改
+  过的文件受保护；因此活跃文件或受保护文件本身超过预算时占用会暂时高于预算（日志
+  debug 记录）。权限不可读/非目录/不存在目录安全处理（不存在视为空；读取失败
+  计 `retention_failures`/日志，不阻塞 flows 留存）；`mode=off` 时留存整轮跳过，
+  `alerts` 模式不清理 ring 目录，旧 ring 文件需由 Suricata `max-files` 轮转或人工
+  处理（切换到 `all`/`off` 不会自动清旧 ring）。ring 清理与正在写入文件的竞争
+  依赖命名/mtime 保护，仍可能存在极端情况下 Suricata 打开文件后被并发判为非活跃
+  的窗口，生产需关注 Suricata 日志。
+- **未验证项（真实 SPAN/性能）**：测试服务器无真实 SPAN，无法验证 `mode=all` 在
+  真实双向镜像与持续线速下的磁盘写放大、I/O 抖动、ring 轮转/丢包、Suricata CPU/
+  内存与 Sentinel 60s 清理并发行为；合成/临时目录与 `suricata -T` 只证明配置可
+  渲染/加载与留存逻辑单测，不代表生产容量或丢包已验收。全量 ring 可能显著增加磁盘
+  写入与占用，启用前需按流量、保留天数与预算评估磁盘容量并做现场验证。
+- **运行中策略与重启语义**：`pcap_policy.mode`/`ring_cleanup_enabled`/目录/占用
+  与预算报告运行中 PCAP 任务实际值（来自启动时 `PcapRuntimeSettings` 与热更新锁），
+  另返回 `configured_mode`/`restart_required`；`pcap.mode`/`ring_file_bytes`/
+  `ring_max_files`/公共目录/`flows_dir` 变更 apply 后未重启时 `restart_required=true`
+  且运行中策略不变，重启 `serve` 后才一致。TOML 中显式 `mode` 与旧字段冲突时显式
+  mode 优先（已文档化）；同一 settings PATCH 同传冲突的 `pcap_mode` 与
+  `pcap_enabled`/`pcap_full_capture_ring` 返回 400 `field=pcap_mode`。旧字段
+  `enabled=false` 优先于 `full_capture_ring=true`（映射 off）；旧字段无实际有效
+  mode 变化不会写 `mode`/触发重启。
+- **其他口径**：`pcap_policy` 占用扫描有 5 秒进程内短 TTL 缓存（按 flows/ring
+  目录路径为键，flows 递归 depth≤4 `*.pcap.zst`，ring 顶层 `*.pcap`），超大目录/
+  慢盘首次扫描仍可能影响 `/sensor` 响应时间，缓存命中时最多 5 秒延迟；多实例/
+  多进程各自缓存，不共享；`/sensor` 的 `disks` 采样已纳入解析后的 ring 目录。
+  flows 与 ring 清理相互独立：`flows_dir` 读取失败计 `read_failures` 并继续
+  `mode=all` ring 清理，ring 根 symlink/非目录/文件系统根/与 `flows_dir` 重叠会被
+  拒绝并计失败；ring 条目 symlink/子目录/非 `.pcap` 跳过；remove_file 失败与
+  读取失败都会计入 `retention_failures`（与 flows 口径一致）。ring 水位投影会先
+  扣除年龄/预算已选文件，避免多删（flows 同样修正）。`get-settings` 已带
+  `pcap_mode` 与 ring 字段，`retention-policy.json` 增加
+  `mode`/`effective_ring_dir`/`ring_cleanup_enabled`/ring 预算字段；
+  `pcap.mode`/`ring_file_bytes`/`ring_max_files` 变更需重启 `serve`（并让
+  Suricata 加载新渲染配置），`ring_budget_bytes` 为热生效。
 
 ## 7. 稳定性、容量与环境未验证项
 

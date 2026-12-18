@@ -65,6 +65,7 @@ fn test_config(root: &TempRoot) -> Config {
     config.storage.sqlite.path = root.path.join("data").join("sentinel.db");
     config.pcap.flows_dir = root.path.join("pcap").join("flows");
     config.pcap.ring_dir = None;
+    config.capture.ring_dir = root.path.join("pcap").join("ring");
     config.rules.rules_dir = root.path.join("rules");
     config.syslog.host = "127.0.0.1".to_owned();
     config.syslog.port = 6514;
@@ -222,6 +223,38 @@ fn rule_source_configured(body: &serde_json::Value, name: &str) -> bool {
 }
 
 const RULE_AUTH_KEY: &str = "rules.sources.et/open.auth_key";
+
+#[derive(Default)]
+struct NoopPcapIndex;
+
+impl sentinel::pcap::PcapIndex for NoopPcapIndex {
+    fn record(
+        &self,
+        _row: sentinel::pcap::PcapRow,
+    ) -> sentinel::pcap::store::BoxFuture<'_, anyhow::Result<sentinel::pcap::RecordOutcome>> {
+        Box::pin(async { Ok(sentinel::pcap::RecordOutcome::Inserted) })
+    }
+
+    fn latest_for_path(
+        &self,
+        _path: String,
+    ) -> sentinel::pcap::store::BoxFuture<'_, anyhow::Result<Option<sentinel::pcap::PcapRow>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete_path(
+        &self,
+        _path: String,
+    ) -> sentinel::pcap::store::BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn sensor_json(test: &TestApp, admin: &str, csrf: &str) -> serde_json::Value {
+    let response = admin_call(test, admin, csrf, "GET", "/api/v1/sensor", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body_json(response).await
+}
 
 async fn admin_call(
     app: &TestApp,
@@ -1642,6 +1675,421 @@ async fn rule_source_auth_key_clear_applies_and_removes_active_secret() {
 }
 
 #[tokio::test]
+async fn pcap_mode_and_ring_budget_validate_render_and_map_legacy_flags() {
+    let test = test_app("pcap-mode", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    for (payload, field) in [
+        (serde_json::json!({ "pcap_mode": "bogus" }), "pcap_mode"),
+        (
+            serde_json::json!({ "pcap_ring_file_bytes": 0 }),
+            "pcap.ring_file_bytes",
+        ),
+        (
+            serde_json::json!({ "pcap_ring_max_files": 0 }),
+            "pcap.ring_max_files",
+        ),
+        (
+            serde_json::json!({ "pcap_ring_budget_bytes": 0 }),
+            "pcap.ring_budget_bytes",
+        ),
+        (
+            serde_json::json!({
+                "pcap_ring_file_bytes": 4194304,
+                "pcap_ring_max_files": 32,
+                "pcap_ring_budget_bytes": 4194304
+            }),
+            "pcap.ring_budget_bytes",
+        ),
+        (
+            serde_json::json!({ "pcap_ring_file_bytes": 500000000_u64 }),
+            "pcap.ring_file_bytes",
+        ),
+        (
+            serde_json::json!({ "pcap_ring_max_files": 100 }),
+            "pcap.ring_max_files",
+        ),
+        (
+            serde_json::json!({ "pcap_ring_budget_bytes": 4194304_u64 }),
+            "pcap.ring_budget_bytes",
+        ),
+        (
+            serde_json::json!({ "pcap_mode": "all", "pcap_full_capture_ring": false }),
+            "pcap_mode",
+        ),
+        (
+            serde_json::json!({ "pcap_mode": "off", "pcap_enabled": true }),
+            "pcap_mode",
+        ),
+        (
+            serde_json::json!({ "pcap_mode": "alerts", "pcap_full_capture_ring": true }),
+            "pcap_mode",
+        ),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "field {field}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["field"], field);
+    }
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "pcap_mode": "all",
+            "pcap_ring_file_bytes": 67108864,
+            "pcap_ring_max_files": 8,
+            "pcap_ring_budget_bytes": 1073741824
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["pcap_mode"], "all");
+    assert_eq!(body["pcap_enabled"], true);
+    assert_eq!(body["pcap_full_capture_ring"], true);
+    assert_eq!(body["pcap_ring_file_bytes"], 67108864_u64);
+    assert_eq!(body["pcap_ring_max_files"], 8);
+    assert_eq!(body["pcap_ring_budget_bytes"], 1073741824_u64);
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    assert!(needs_restart.iter().any(|key| key == "pcap.mode"));
+    assert!(
+        needs_restart
+            .iter()
+            .any(|key| key == "pcap.ring_file_bytes")
+    );
+    let suricata =
+        std::fs::read_to_string(test.root.path.join("run").join("suricata.yaml")).unwrap();
+    assert!(suricata.contains("  - pcap-log:\n"), "{suricata}");
+    assert!(!suricata.contains("conditional: alerts"), "{suricata}");
+    assert!(suricata.contains("limit: 67108864"), "{suricata}");
+    assert!(suricata.contains("max-files: 8"), "{suricata}");
+    let policy = std::fs::read_to_string(
+        test.root
+            .path
+            .join("data")
+            .join("generated")
+            .join("retention-policy.json"),
+    )
+    .unwrap();
+    assert!(policy.contains("\"mode\": \"all\""), "{policy}");
+    assert!(
+        policy.contains("\"ring_cleanup_enabled\": true"),
+        "{policy}"
+    );
+
+    // Legacy flag PATCH still maps to the effective mode.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "pcap_enabled": false })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["pcap_mode"], "off");
+    assert_eq!(body["pcap_enabled"], false);
+    assert_eq!(body["pcap_full_capture_ring"], false);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let suricata =
+        std::fs::read_to_string(test.root.path.join("run").join("suricata.yaml")).unwrap();
+    assert!(!suricata.contains("pcap-log"), "{suricata}");
+    let policy = std::fs::read_to_string(
+        test.root
+            .path
+            .join("data")
+            .join("generated")
+            .join("retention-policy.json"),
+    )
+    .unwrap();
+    assert!(policy.contains("\"mode\": \"off\""), "{policy}");
+    assert!(policy.contains("\"enabled\": false"), "{policy}");
+    assert!(
+        policy.contains("\"ring_cleanup_enabled\": false"),
+        "{policy}"
+    );
+
+    // Conflicting explicit mode + legacy flag is rejected, not ignored.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "pcap_mode": "alerts",
+            "pcap_full_capture_ring": true,
+            "pcap_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "pcap_mode");
+
+    // A consistent explicit mode + legacy combo is accepted.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "pcap_mode": "alerts",
+            "pcap_full_capture_ring": false,
+            "pcap_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["pcap_mode"], "alerts");
+    assert_eq!(body["pcap_enabled"], true);
+    assert_eq!(body["pcap_full_capture_ring"], false);
+
+    // Legacy precedence: enabled=false wins over full_capture_ring=true.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "pcap_enabled": false,
+            "pcap_full_capture_ring": true
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["pcap_mode"], "off");
+    assert_eq!(body["pcap_enabled"], false);
+    assert_eq!(body["pcap_full_capture_ring"], false);
+}
+
+#[tokio::test]
+async fn legacy_pcap_noop_patch_does_not_set_mode_or_require_restart() {
+    let test = test_app("pcap-noop", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    assert_eq!(test.config.pcap.mode, None);
+
+    for payload in [
+        serde_json::json!({ "pcap_enabled": true }),
+        serde_json::json!({ "pcap_full_capture_ring": false }),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["pcap_mode"], "alerts");
+    }
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    assert!(
+        !needs_restart.iter().any(|key| key == "pcap.mode"),
+        "no-op legacy patch must not set mode or force a restart: {needs_restart:?}"
+    );
+    assert_eq!(test.runtime.applied_config().pcap.mode, None);
+    assert_eq!(
+        test.runtime.applied_config().pcap.effective_mode(),
+        sentinel::config::PcapMode::Alerts
+    );
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    let desired = Config::from_toml_str(&desired_toml).unwrap();
+    assert_eq!(desired.pcap.mode, None, "{desired_toml}");
+}
+
+#[tokio::test]
+async fn running_pcap_policy_tracks_startup_until_restart() {
+    use std::time::{Duration, SystemTime};
+
+    let test = test_app("pcap-running", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let startup_flows = test.config.pcap.flows_dir.clone();
+    let startup_ring = test.config.capture.ring_dir.clone();
+    let new_flows = test.root.path.join("pcap").join("flows2");
+    let new_ring = test.root.path.join("pcap").join("ring2");
+    std::fs::create_dir_all(startup_flows.join("2026/12/18")).unwrap();
+    std::fs::write(
+        startup_flows.join("2026/12/18/start.pcap.zst"),
+        vec![1u8; 11],
+    )
+    .unwrap();
+    std::fs::create_dir_all(&startup_ring).unwrap();
+    std::fs::write(
+        startup_ring.join("sentinel-alert-1-1700000000.pcap"),
+        vec![2u8; 17],
+    )
+    .unwrap();
+    std::fs::create_dir_all(new_flows.join("2026/12/18")).unwrap();
+    std::fs::write(new_flows.join("2026/12/18/new.pcap.zst"), vec![3u8; 99]).unwrap();
+    std::fs::create_dir_all(&new_ring).unwrap();
+    let old_ring = new_ring.join("sentinel-alert-1-100.pcap");
+    std::fs::write(&old_ring, vec![4u8; 23]).unwrap();
+    let active_ring = new_ring.join("sentinel-alert-1-200.pcap");
+    std::fs::write(&active_ring, vec![5u8; 29]).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&old_ring)
+        .unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(40 * 86_400))
+        .unwrap();
+    drop(file);
+
+    // Startup alerts; apply all without restart.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "pcap_mode": "all",
+            "pcap_flows_dir": new_flows.display().to_string(),
+            "pcap_ring_dir": new_ring.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    for key in ["pcap.mode", "pcap.flows_dir", "pcap.ring_dir"] {
+        assert!(
+            needs_restart.iter().any(|item| item == key),
+            "{key}: {needs_restart:?}"
+        );
+    }
+
+    let json = sensor_json(&test, &admin, &csrf).await;
+    let policy = &json["pcap_policy"];
+    assert_eq!(policy["mode"], "alerts");
+    assert_eq!(policy["configured_mode"], "all");
+    assert_eq!(policy["restart_required"], true);
+    assert_eq!(policy["ring_cleanup_enabled"], false);
+    assert_eq!(policy["flows_dir"], startup_flows.display().to_string());
+    assert_eq!(policy["flows_files"], 1);
+    assert_eq!(policy["flows_bytes"], 11);
+    assert_eq!(policy["ring_dir"], startup_ring.display().to_string());
+    assert_eq!(policy["ring_files"], 1);
+    assert_eq!(policy["ring_bytes"], 17);
+
+    // Running retention still uses startup mode (alerts): ring2 is untouched.
+    let retention = test.runtime.running_pcap_policy();
+    assert_eq!(retention.mode, sentinel::config::PcapMode::Alerts);
+    let pcap_runtime = sentinel::pcap::PcapRuntimeSettings::from_config(&test.config);
+    let index = NoopPcapIndex;
+    let metrics = sentinel::pcap::PcapMetrics::default();
+    let mut retention_settings = pcap_runtime.retention.read().unwrap().clone();
+    retention_settings.retention_days = 30;
+    let summary = sentinel::pcap::retention::run_once(&retention_settings, &index, &metrics)
+        .await
+        .unwrap();
+    assert_eq!(summary.ring.deleted_files, 0);
+    assert!(old_ring.exists());
+
+    // Simulated restart: attach a fresh runtime built from the applied config.
+    let restarted =
+        sentinel::pcap::PcapRuntimeSettings::from_config(test.runtime.applied_config().as_ref());
+    test.runtime.attach_pcap_settings(Some(restarted.clone()));
+    let json = sensor_json(&test, &admin, &csrf).await;
+    let policy = &json["pcap_policy"];
+    assert_eq!(policy["mode"], "all");
+    assert_eq!(policy["configured_mode"], "all");
+    assert_eq!(policy["restart_required"], false);
+    assert_eq!(policy["ring_cleanup_enabled"], true);
+    assert_eq!(policy["flows_dir"], new_flows.display().to_string());
+    assert_eq!(policy["flows_files"], 1);
+    assert_eq!(policy["flows_bytes"], 99);
+    assert_eq!(policy["ring_dir"], new_ring.display().to_string());
+    assert_eq!(policy["ring_files"], 2);
+    assert_eq!(policy["ring_bytes"], 52);
+
+    // After restart the retention task uses mode=all and cleans old ring2 files.
+    let mut restarted_retention = restarted.retention.read().unwrap().clone();
+    restarted_retention.retention_days = 30;
+    let summary = sentinel::pcap::retention::run_once(&restarted_retention, &index, &metrics)
+        .await
+        .unwrap();
+    assert_eq!(summary.ring.deleted_files, 1);
+    assert!(!old_ring.exists());
+    assert!(active_ring.exists());
+
+    // Apply off without restart: running policy stays all, restart required.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "pcap_mode": "off" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = sensor_json(&test, &admin, &csrf).await;
+    let policy = &json["pcap_policy"];
+    assert_eq!(policy["mode"], "all");
+    assert_eq!(policy["configured_mode"], "off");
+    assert_eq!(policy["restart_required"], true);
+    assert_eq!(policy["ring_cleanup_enabled"], true);
+
+    // Restart with off: policy reports off and retention skips everything.
+    let restarted_off =
+        sentinel::pcap::PcapRuntimeSettings::from_config(test.runtime.applied_config().as_ref());
+    test.runtime
+        .attach_pcap_settings(Some(restarted_off.clone()));
+    let json = sensor_json(&test, &admin, &csrf).await;
+    let policy = &json["pcap_policy"];
+    assert_eq!(policy["mode"], "off");
+    assert_eq!(policy["configured_mode"], "off");
+    assert_eq!(policy["restart_required"], false);
+    assert_eq!(policy["ring_cleanup_enabled"], false);
+    let mut off_retention = restarted_off.retention.read().unwrap().clone();
+    off_retention.retention_days = 1;
+    let summary = sentinel::pcap::retention::run_once(&off_retention, &index, &metrics)
+        .await
+        .unwrap();
+    assert_eq!(summary.deleted_files, 0);
+    assert_eq!(summary.ring.deleted_files, 0);
+}
+
+#[tokio::test]
 async fn apply_generates_files_versions_and_detects_drift() {
     let test = test_app("apply", false).await;
     let (admin, csrf) = login(&test.app, "admin1").await;
@@ -2182,6 +2630,7 @@ async fn hot_apply_updates_syslog_sender_and_pcap_settings() {
             "syslog_port": 9,
             "syslog_protocol": "udp",
             "pcap_retention_days": 12,
+            "pcap_ring_budget_bytes": 17179869184_u64,
             "pcap_flows_dir": test.root.path.join("pcap").join("flows2").display().to_string()
         })),
     )
@@ -2193,11 +2642,13 @@ async fn hot_apply_updates_syslog_sender_and_pcap_settings() {
     let applied = body["applied_runtime"].as_array().unwrap();
     assert!(applied.iter().any(|key| key == "syslog.enabled"));
     assert!(applied.iter().any(|key| key == "pcap.retention_days"));
+    assert!(applied.iter().any(|key| key == "pcap.ring_budget_bytes"));
     let needs_restart = body["needs_restart"].as_array().unwrap();
     assert!(needs_restart.iter().any(|key| key == "pcap.flows_dir"));
     assert!(test.runtime.current_syslog_sender().is_some());
     let retention = pcap.retention.read().unwrap().clone();
     assert_eq!(retention.retention_days, 12);
+    assert_eq!(retention.ring_budget_bytes, 17_179_869_184);
     assert_eq!(
         retention.flows_dir,
         test.root.path.join("pcap").join("flows")

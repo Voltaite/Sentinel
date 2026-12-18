@@ -8,6 +8,9 @@ import {
 	formatSensorJson,
 	formatUptime,
 	okBadge,
+	pcapModeLabel,
+	pcapRestartLabel,
+	pcapUsage,
 	queueUsage,
 	safeRatio,
 	sensorBlockIssues,
@@ -57,9 +60,20 @@ describe('sensor response structure and polling guards', () => {
 				ingest: {},
 				spool: {},
 				storage: {},
-				pcap: null
+				pcap: null,
+				pcap_policy: { mode: 'alerts' }
 			})
 		).toEqual([]);
+
+		expect(
+			sensorBlockIssues({
+				capture: {},
+				ingest: {},
+				spool: {},
+				storage: {},
+				pcap_policy: 'bad'
+			})
+		).toEqual(['顶层块 pcap_policy 不是对象']);
 	});
 
 	it('runs a poll tick only while mounted and idle', () => {
@@ -156,6 +170,32 @@ describe('sensor metric formatting', () => {
 			fileRatio: 0.5
 		});
 		expect(queueUsage({ queue_depth: 0, queue_capacity: 0 }).ratio).toBeNull();
+	});
+
+	it('formats PCAP policy mode and directory usage ratios', () => {
+		expect(pcapModeLabel('alerts')).toContain('alerts');
+		expect(pcapModeLabel('all')).toContain('全流量');
+		expect(pcapModeLabel('off')).toContain('关闭');
+		expect(pcapModeLabel('weird')).toContain('未知');
+		expect(pcapModeLabel(null)).toBe('—');
+		expect(pcapRestartLabel(true)).toContain('需重启');
+		expect(pcapRestartLabel(false)).toBe('否');
+		expect(
+			pcapUsage({
+				flows_bytes: 512,
+				flows_max_bytes: 1024,
+				ring_bytes: 256,
+				ring_budget_bytes: 1024
+			})
+		).toEqual({ flowsByteRatio: 0.5, ringByteRatio: 0.25 });
+		expect(
+			pcapUsage({
+				flows_bytes: 0,
+				flows_max_bytes: 0,
+				ring_bytes: 5,
+				ring_budget_bytes: 0
+			})
+		).toEqual({ flowsByteRatio: null, ringByteRatio: null });
 	});
 
 	it('pretty prints JSON', () => {

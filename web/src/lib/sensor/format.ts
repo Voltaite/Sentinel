@@ -31,6 +31,14 @@ export function sensorBlockIssues(value: unknown): string[] {
 	) {
 		issues.push('顶层块 pcap 不是对象或 null');
 	}
+	if (
+		record.pcap_policy !== undefined &&
+		(typeof record.pcap_policy !== 'object' ||
+			record.pcap_policy === null ||
+			Array.isArray(record.pcap_policy))
+	) {
+		issues.push('顶层块 pcap_policy 不是对象');
+	}
 	return issues;
 }
 
@@ -163,6 +171,38 @@ export function spoolUsage(spool: Pick<Sensor['spool'], 'bytes' | 'files' | 'max
 	return {
 		byteRatio: safeRatio(spool.bytes, spool.max_bytes),
 		fileRatio: safeRatio(spool.files, spool.max_files)
+	};
+}
+
+/** Chinese label for the effective PCAP mode. */
+export function pcapModeLabel(mode: string | null | undefined): string {
+	switch (mode) {
+		case 'alerts':
+			return '仅告警触发（alerts）';
+		case 'all':
+			return '全流量 ring（all）';
+		case 'off':
+			return '关闭（off）';
+		default:
+			return mode ? `未知模式（${mode}）` : '—';
+	}
+}
+
+/** Chinese label for `pcap_policy.restart_required`. */
+export function pcapRestartLabel(restartRequired: boolean): string {
+	return restartRequired ? '是（需重启 serve 生效）' : '否';
+}
+
+/** Flow/ring occupancy ratios from `sensor.pcap_policy`. */
+export function pcapUsage(policy: {
+	flows_bytes: number;
+	flows_max_bytes: number;
+	ring_bytes: number;
+	ring_budget_bytes: number;
+}): { flowsByteRatio: number | null; ringByteRatio: number | null } {
+	return {
+		flowsByteRatio: safeRatio(policy.flows_bytes, policy.flows_max_bytes),
+		ringByteRatio: safeRatio(policy.ring_bytes, policy.ring_budget_bytes)
 	};
 }
 

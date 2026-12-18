@@ -15,9 +15,12 @@
 //! 5. [`retention::run_loop`] enforces `retention_days`, `max_bytes` and the
 //!    filesystem watermark, deleting rows and files together.
 //!
-//! `pcap.enabled = false` turns all of this off. `pcap.full_capture_ring` is
-//! accepted by the configuration but not implemented in this slice: the ring
-//! stays alert-triggered, and a `true` value is logged as unsupported.
+//! `pcap.mode` selects what the Suricata ring holds and what runs here:
+//! `alerts` keeps the alert-triggered ring and extracts captures, `all` writes
+//! a full-traffic ring and additionally lets retention clean `ring_dir`
+//! (newest active ring files are protected), and `off` starts neither
+//! extraction nor retention. Legacy `pcap.enabled` / `pcap.full_capture_ring`
+//! map through `PcapConfig::effective_mode()`.
 
 pub mod extract;
 pub mod retention;
@@ -37,7 +40,7 @@ use crate::ingest::AlertRow;
 use crate::store::ClickHouseStore;
 
 pub use extract::{AlertJob, ExtractResult, ExtractSettings, Extracted};
-pub use retention::{RetentionSettings, RetentionSummary};
+pub use retention::{DirectoryUsage, RetentionSettings, RetentionSummary};
 pub use store::{ClickHousePcapIndex, PcapIndex, PcapRow, RecordOutcome};
 
 /// Return `path` as an absolute path, resolving relative paths against the
@@ -48,13 +51,20 @@ pub use store::{ClickHousePcapIndex, PcapIndex, PcapRow, RecordOutcome};
 /// download API can apply one canonical prefix guard regardless of the
 /// process working directory later.
 #[must_use]
-pub fn absolute_flows_dir(path: &std::path::Path) -> std::path::PathBuf {
+pub fn absolute_pcap_dir(path: &std::path::Path) -> std::path::PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
     std::env::current_dir()
         .map(|cwd| cwd.join(path))
         .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Absolute form of a configured flows/ring directory (see
+/// [`absolute_pcap_dir`]).
+#[must_use]
+pub fn absolute_flows_dir(path: &std::path::Path) -> std::path::PathBuf {
+    absolute_pcap_dir(path)
 }
 
 /// Bounded queue between the writer and the extractor. When it is full the
@@ -78,6 +88,8 @@ pub struct PcapMetrics {
     extraction_failures: AtomicU64,
     retention_deleted_files: AtomicU64,
     retention_deleted_bytes: AtomicU64,
+    retention_ring_deleted_files: AtomicU64,
+    retention_ring_deleted_bytes: AtomicU64,
     retention_failures: AtomicU64,
 }
 
@@ -102,10 +114,14 @@ pub struct PcapSnapshot {
     pub no_packets: u64,
     /// Extractions that failed (I/O, parsing, row insert).
     pub extraction_failures: u64,
-    /// Files deleted by retention.
+    /// Flow files deleted by retention.
     pub retention_deleted_files: u64,
-    /// Bytes deleted by retention.
+    /// Flow bytes deleted by retention.
     pub retention_deleted_bytes: u64,
+    /// Ring files deleted by retention (`pcap.mode = "all"`).
+    pub retention_ring_deleted_files: u64,
+    /// Ring bytes deleted by retention (`pcap.mode = "all"`).
+    pub retention_ring_deleted_bytes: u64,
     /// Retention passes that failed.
     pub retention_failures: u64,
 }
@@ -151,6 +167,17 @@ impl PcapMetrics {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_ring_retention(&self, files: u64, bytes: u64) {
+        self.retention_ring_deleted_files
+            .fetch_add(files, Ordering::Relaxed);
+        self.retention_ring_deleted_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_ring_retention_failure(&self) {
+        self.record_retention_failure();
+    }
+
     pub(crate) fn record_retention_failure(&self) {
         self.retention_failures.fetch_add(1, Ordering::Relaxed);
     }
@@ -170,6 +197,8 @@ impl PcapMetrics {
             extraction_failures: self.extraction_failures.load(Ordering::Relaxed),
             retention_deleted_files: self.retention_deleted_files.load(Ordering::Relaxed),
             retention_deleted_bytes: self.retention_deleted_bytes.load(Ordering::Relaxed),
+            retention_ring_deleted_files: self.retention_ring_deleted_files.load(Ordering::Relaxed),
+            retention_ring_deleted_bytes: self.retention_ring_deleted_bytes.load(Ordering::Relaxed),
             retention_failures: self.retention_failures.load(Ordering::Relaxed),
         }
     }
@@ -223,6 +252,62 @@ impl ExtractQueue {
     }
 }
 
+/// Non-hot PCAP settings captured when the service starts (mode, ring/flows
+/// directories and rendered ring file limits). Hot retention/extraction fields
+/// live in `extract`/`retention`; changing these startup values needs a
+/// restart.
+#[derive(Debug, Clone)]
+struct PcapStartupSettings {
+    mode: crate::config::PcapMode,
+    ring_dir: PathBuf,
+    flows_dir: PathBuf,
+    ring_file_bytes: u64,
+    ring_max_files: u32,
+}
+
+/// Snapshot of the PCAP service's actually running policy (`/sensor`).
+#[derive(Debug, Clone)]
+pub struct PcapRunningPolicy {
+    /// Effective mode the running tasks were started with.
+    pub mode: crate::config::PcapMode,
+    /// Absolutised ring directory used by the running tasks/templates.
+    pub ring_dir: PathBuf,
+    /// Absolutised flows directory used by the running extractor/retention.
+    pub flows_dir: PathBuf,
+    /// Rendered pcap-log file limit captured at startup.
+    pub ring_file_bytes: u64,
+    /// Rendered pcap-log files per worker captured at startup.
+    pub ring_max_files: u32,
+    /// Current hot retention days.
+    pub retention_days: u32,
+    /// Current hot flows budget.
+    pub max_bytes: u64,
+    /// Current hot ring retention budget.
+    pub ring_budget_bytes: u64,
+    /// Current hot disk high watermark.
+    pub disk_high_watermark: f64,
+    /// Current hot per-flow cap.
+    pub per_flow_max_bytes: u64,
+    /// Current hot pre-trigger extraction window.
+    pub extract_before_sec: u32,
+    /// Current hot post-trigger extraction window.
+    pub extract_after_sec: u32,
+}
+
+impl PcapRunningPolicy {
+    /// Whether configured non-hot PCAP settings differ from the running
+    /// service (mode, directories or rendered ring limits); a restart of
+    /// `sentinel serve` is needed.
+    #[must_use]
+    pub fn restart_required(&self, configured: &Config) -> bool {
+        self.mode != configured.pcap.effective_mode()
+            || self.ring_dir != absolute_pcap_dir(configured.pcap_ring_dir())
+            || self.flows_dir != absolute_flows_dir(&configured.pcap.flows_dir)
+            || self.ring_file_bytes != configured.pcap.ring_file_bytes
+            || self.ring_max_files != configured.pcap.ring_max_files
+    }
+}
+
 /// Shared extraction/retention settings that can be hot-updated on apply.
 #[derive(Clone)]
 pub struct PcapRuntimeSettings {
@@ -230,15 +315,52 @@ pub struct PcapRuntimeSettings {
     pub extract: Arc<RwLock<ExtractSettings>>,
     /// Retention settings snapshot, read per retention pass.
     pub retention: Arc<RwLock<RetentionSettings>>,
+    startup: PcapStartupSettings,
 }
 
 impl PcapRuntimeSettings {
-    /// Copy both snapshots out of `config`.
+    /// Copy startup policy and both hot snapshots out of `config`.
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
+        let startup = PcapStartupSettings {
+            mode: config.pcap.effective_mode(),
+            ring_dir: absolute_pcap_dir(config.pcap_ring_dir()),
+            flows_dir: absolute_flows_dir(&config.pcap.flows_dir),
+            ring_file_bytes: config.pcap.ring_file_bytes,
+            ring_max_files: config.pcap.ring_max_files,
+        };
         Self {
             extract: Arc::new(RwLock::new(ExtractSettings::from_config(config))),
             retention: Arc::new(RwLock::new(RetentionSettings::from_config(config))),
+            startup,
+        }
+    }
+
+    /// Snapshot the policy of the running PCAP tasks, mixing startup non-hot
+    /// values with the current hot lock values.
+    #[must_use]
+    pub fn running_policy(&self) -> PcapRunningPolicy {
+        let extract = self
+            .extract
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let retention = self
+            .retention
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        PcapRunningPolicy {
+            mode: self.startup.mode,
+            ring_dir: self.startup.ring_dir.clone(),
+            flows_dir: self.startup.flows_dir.clone(),
+            ring_file_bytes: self.startup.ring_file_bytes,
+            ring_max_files: self.startup.ring_max_files,
+            retention_days: retention.retention_days,
+            max_bytes: retention.max_bytes,
+            ring_budget_bytes: retention.ring_budget_bytes,
+            disk_high_watermark: retention.disk_high_watermark,
+            per_flow_max_bytes: extract.per_flow_max_bytes,
+            extract_before_sec: extract.before_sec,
+            extract_after_sec: extract.after_sec,
         }
     }
 
@@ -275,6 +397,7 @@ impl PcapRuntimeSettings {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         retention.retention_days = fresh_retention.retention_days;
         retention.max_bytes = fresh_retention.max_bytes;
+        retention.ring_budget_bytes = fresh_retention.ring_budget_bytes;
         retention.disk_high_watermark = fresh_retention.disk_high_watermark;
     }
 }
@@ -295,14 +418,18 @@ impl PcapService {
         store: Arc<ClickHouseStore>,
         stop: watch::Receiver<bool>,
     ) -> Option<Self> {
-        if !config.pcap.enabled {
-            info!(target: "sentinel::pcap", "PCAP extraction is disabled");
+        let mode = config.pcap.effective_mode();
+        if mode == crate::config::PcapMode::Off {
+            info!(
+                target: "sentinel::pcap",
+                "PCAP capture and extraction are disabled (pcap.mode=off)"
+            );
             return None;
         }
-        if config.pcap.full_capture_ring {
-            warn!(
+        if mode == crate::config::PcapMode::All {
+            info!(
                 target: "sentinel::pcap",
-                "pcap.full_capture_ring is not implemented in this build; keeping the alert-triggered ring"
+                "PCAP full-traffic ring mode: Suricata writes all packets to the ring and retention cleans ring_dir"
             );
         }
 
@@ -323,9 +450,10 @@ impl PcapService {
                 .clone();
             info!(
                 target: "sentinel::pcap",
-                "extracting from ring {} into {} ({}s before, {}s after, {} byte cap)",
+                "extracting from ring {} into {} (mode={}, {}s before, {}s after, {} byte cap)",
                 extract_settings.ring_dir.display(),
                 extract_settings.flows_dir.display(),
+                mode.as_str(),
                 extract_settings.before_sec,
                 extract_settings.after_sec,
                 extract_settings.per_flow_max_bytes
@@ -496,6 +624,8 @@ mod tests {
     #[tokio::test]
     async fn disabled_pcap_starts_no_tasks() {
         let mut config = Config::default();
+        // Legacy configuration: no explicit mode, enabled = false maps to off.
+        config.pcap.mode = None;
         config.pcap.enabled = false;
         let store = Arc::new(
             ClickHouseStore::connect(&config.storage.clickhouse)

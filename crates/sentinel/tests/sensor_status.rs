@@ -261,6 +261,26 @@ async fn api_sensor_exposes_alerts_and_new_telemetry_fields() {
     let mut config = test_config(&root.path);
     config.auth.require_auth = false;
     config.storage.clickhouse.password = "api-secret-should-not-leak".to_owned();
+    config.pcap.mode = Some(sentinel::config::PcapMode::All);
+    config.pcap.ring_file_bytes = 8 * 1024 * 1024;
+    config.pcap.ring_max_files = 4;
+    config.pcap.ring_budget_bytes = 64 * 1024 * 1024;
+    config.pcap.retention_days = 17;
+    std::fs::create_dir_all(config.pcap.flows_dir.join("2026/12/18")).unwrap();
+    std::fs::write(
+        config.pcap.flows_dir.join("2026/12/18/1.pcap.zst"),
+        vec![1u8; 13],
+    )
+    .unwrap();
+    std::fs::create_dir_all(&config.capture.ring_dir).unwrap();
+    std::fs::write(
+        config
+            .capture
+            .ring_dir
+            .join("sentinel-alert-1-1700000000.pcap"),
+        vec![2u8; 29],
+    )
+    .unwrap();
     let store = SqliteStore::connect(&config.storage.sqlite.path)
         .await
         .unwrap();
@@ -271,6 +291,9 @@ async fn api_sensor_exposes_alerts_and_new_telemetry_fields() {
             .unwrap(),
     );
     let settings = Arc::new(SettingsRuntime::new(config.clone()));
+    settings.attach_pcap_settings(Some(sentinel::pcap::PcapRuntimeSettings::from_config(
+        &config,
+    )));
     let telemetry = Arc::new(Telemetry::new(16));
 
     let now = chrono::Utc::now();
@@ -334,10 +357,14 @@ async fn api_sensor_exposes_alerts_and_new_telemetry_fields() {
     assert!(json["disk"].is_object(), "{json}");
     assert!(json["disk"]["used_percent"].is_number());
     assert!(json["disk"]["free_bytes"].is_number());
+    let disks = json["disks"].as_array().expect("disks");
+    assert!(!disks.is_empty());
+    let ring_path = config.capture.ring_dir.display().to_string();
     assert!(
-        json["disks"]
+        disks.iter().any(|disk| disk["paths"]
             .as_array()
-            .is_some_and(|disks| !disks.is_empty())
+            .is_some_and(|paths| paths.iter().any(|path| path == &ring_path))),
+        "ring directory must be sampled in disks: {disks:?}"
     );
     assert_eq!(json["memcap"]["status"], "not_collected");
     assert!(json["clickhouse_storage"].is_object());
@@ -345,6 +372,35 @@ async fn api_sensor_exposes_alerts_and_new_telemetry_fields() {
     assert_eq!(json["capture"]["insert_queue_depth"], 2);
     assert!(json["rules"].is_object(), "{json}");
     assert!(json["interface_up"].is_boolean(), "{json}");
+    let policy = &json["pcap_policy"];
+    assert_eq!(policy["mode"], "all");
+    assert_eq!(policy["configured_mode"], "all");
+    assert_eq!(policy["restart_required"], false);
+    assert_eq!(policy["retention_days"], 17);
+    assert_eq!(policy["flows_files"], 1);
+    assert_eq!(policy["flows_bytes"], 13);
+    assert_eq!(policy["flows_max_bytes"], config.pcap.max_bytes);
+    assert_eq!(policy["ring_files"], 1);
+    assert_eq!(policy["ring_bytes"], 29);
+    assert_eq!(policy["ring_budget_bytes"], 64 * 1024 * 1024);
+    assert_eq!(policy["ring_file_bytes"], 8 * 1024 * 1024);
+    assert_eq!(policy["ring_max_files"], 4);
+    assert_eq!(policy["ring_cleanup_enabled"], true);
+    assert_eq!(
+        policy["disk_high_watermark"],
+        config.pcap.disk_high_watermark
+    );
+    assert_eq!(policy["per_flow_max_bytes"], config.pcap.per_flow_max_bytes);
+    assert_eq!(policy["extract_before_sec"], config.pcap.extract_before_sec);
+    assert_eq!(policy["extract_after_sec"], config.pcap.extract_after_sec);
+    assert_eq!(
+        policy["flows_dir"],
+        config.pcap.flows_dir.display().to_string()
+    );
+    assert_eq!(
+        policy["ring_dir"],
+        config.capture.ring_dir.display().to_string()
+    );
     let alerts = json["alerts"].as_array().expect("alerts array");
     for code in ["kernel_drops", "clickhouse_unavailable"] {
         assert!(
@@ -352,6 +408,56 @@ async fn api_sensor_exposes_alerts_and_new_telemetry_fields() {
             "missing {code}: {alerts:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn api_sensor_reports_off_mode_without_pcap_runtime() {
+    let root = TempRoot::new("api-off");
+    let mut config = test_config(&root.path);
+    config.auth.require_auth = false;
+    config.pcap.mode = Some(sentinel::config::PcapMode::Off);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let clickhouse = Arc::new(
+        ClickHouseStore::connect(&config.storage.clickhouse)
+            .await
+            .unwrap(),
+    );
+    let settings = Arc::new(SettingsRuntime::new(config.clone()));
+    let app = router(AppState {
+        auth: AuthState::new(store, config.auth.clone()),
+        config: Arc::new(config.clone()),
+        store: clickhouse,
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+        settings,
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sensor")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        json["pcap"].is_null(),
+        "mode=off must not report pcap counters"
+    );
+    let policy = &json["pcap_policy"];
+    assert_eq!(policy["mode"], "off");
+    assert_eq!(policy["configured_mode"], "off");
+    assert_eq!(policy["restart_required"], false);
+    assert_eq!(policy["ring_cleanup_enabled"], false);
 }
 
 #[tokio::test]

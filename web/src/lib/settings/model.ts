@@ -46,7 +46,7 @@ export interface SettingsGroupDef {
 
 export const SETTINGS_GROUPS: SettingsGroupDef[] = [
 	{ id: 'capture', label: '采集与传感器', description: '传感器标识、采集网卡与 EVE 管线参数' },
-	{ id: 'pcap', label: 'PCAP 提取', description: '提取开关、目录、容量预算与窗口' },
+	{ id: 'pcap', label: 'PCAP 提取', description: 'PCAP 模式、ring/flows 目录、预算与窗口' },
 	{ id: 'storage', label: 'ClickHouse 存储', description: '写入地址、凭据、超时与 spool 预算' },
 	{ id: 'syslog', label: 'syslog 外发', description: '收集端、TLS、队列与重试策略' },
 	{ id: 'geoip', label: 'GeoIP 富化', description: 'GeoIP 开关、目录与过期预警' },
@@ -87,6 +87,12 @@ export const CAPTURE_MODE_OPTIONS: SelectOption[] = [
 	{ value: 'auto', label: '自动（auto）' },
 	{ value: 'af-xdp', label: 'AF_XDP（af-xdp）' },
 	{ value: 'af-packet', label: 'AF_PACKET（af-packet）' }
+];
+
+export const PCAP_MODE_OPTIONS: SelectOption[] = [
+	{ value: 'alerts', label: '仅告警触发（alerts）' },
+	{ value: 'all', label: '全流量 ring（all）' },
+	{ value: 'off', label: '关闭（off）' }
 ];
 
 export const SYSLOG_PROTOCOL_OPTIONS: SelectOption[] = [
@@ -201,11 +207,13 @@ export const SETTINGS_FIELDS = [
 
 	// --- pcap ---
 	{
-		key: 'pcap_enabled',
-		configKey: 'pcap.enabled',
-		label: '启用 PCAP 提取',
+		key: 'pcap_mode',
+		configKey: 'pcap.mode',
+		label: 'PCAP 模式',
 		group: 'pcap',
-		kind: 'boolean'
+		kind: 'select',
+		options: PCAP_MODE_OPTIONS,
+		help: 'alerts 仅保存告警触发流；all 写入全流量 ring 并启用 ring 留存清理；off 关闭 ring 与提取。旧字段 enabled/full_capture_ring 由后端兼容映射，显式 mode 优先。'
 	},
 	{
 		key: 'pcap_flows_dir',
@@ -278,11 +286,31 @@ export const SETTINGS_FIELDS = [
 		max: 86_400
 	},
 	{
-		key: 'pcap_full_capture_ring',
-		configKey: 'pcap.full_capture_ring',
-		label: '全流量 ring 模式',
+		key: 'pcap_ring_file_bytes',
+		configKey: 'pcap.ring_file_bytes',
+		label: 'ring 单文件上限（字节）',
 		group: 'pcap',
-		kind: 'boolean'
+		kind: 'number',
+		min: 4_194_304,
+		help: '渲染为 pcap-log.limit；Suricata 最小 4 MiB（4194304），单文件上限 × 每 worker 文件数不能超过 ring 总容量预算。'
+	},
+	{
+		key: 'pcap_ring_max_files',
+		configKey: 'pcap.ring_max_files',
+		label: 'ring 每 worker 文件数',
+		group: 'pcap',
+		kind: 'number',
+		min: 1,
+		help: '渲染为 pcap-log.max-files；修改后需重启 serve/重渲染 Suricata 配置。'
+	},
+	{
+		key: 'pcap_ring_budget_bytes',
+		configKey: 'pcap.ring_budget_bytes',
+		label: 'ring 总容量预算（字节）',
+		group: 'pcap',
+		kind: 'number',
+		min: 1,
+		help: 'mode=all 时留存清理的 ring 预算，必须至少为单文件上限 × 文件数。'
 	},
 
 	// --- storage.clickhouse ---
@@ -976,6 +1004,43 @@ export function buildPatch(
 		delete patch.pcap_per_flow_max_bytes;
 	}
 
+	const ringFileDef = SETTINGS_FIELD_BY_KEY.pcap_ring_file_bytes;
+	const ringFilesDef = SETTINGS_FIELD_BY_KEY.pcap_ring_max_files;
+	const ringBudgetDef = SETTINGS_FIELD_BY_KEY.pcap_ring_budget_bytes;
+	const ringFile = validateFieldValue(ringFileDef, draft.fields.pcap_ring_file_bytes);
+	const ringFiles = validateFieldValue(ringFilesDef, draft.fields.pcap_ring_max_files);
+	const ringBudget = validateFieldValue(ringBudgetDef, draft.fields.pcap_ring_budget_bytes);
+	if (
+		!ringFile.error &&
+		!ringFiles.error &&
+		!ringBudget.error &&
+		typeof ringFile.value === 'number' &&
+		typeof ringFiles.value === 'number' &&
+		typeof ringBudget.value === 'number' &&
+		ringFile.value * ringFiles.value > ringBudget.value
+	) {
+		type RingFieldKey =
+			| 'pcap_ring_file_bytes'
+			| 'pcap_ring_max_files'
+			| 'pcap_ring_budget_bytes';
+		const ringKeys: RingFieldKey[] = [
+			'pcap_ring_file_bytes',
+			'pcap_ring_max_files',
+			'pcap_ring_budget_bytes'
+		];
+		const message =
+			'ring 总容量预算（pcap.ring_budget_bytes）不能小于单文件上限 × 每 worker 文件数。';
+		const dirtyKeys = ringKeys.filter((key) =>
+			isFieldDirty(SETTINGS_FIELD_BY_KEY[key] as FormFieldDef, initial, draft)
+		);
+		const targets: RingFieldKey[] =
+			dirtyKeys.length > 0 ? dirtyKeys : ['pcap_ring_budget_bytes'];
+		for (const key of targets) {
+			errors[key] = message;
+			delete (patch as Record<string, unknown>)[key];
+		}
+	}
+
 	const password = validatePasswordDraft(draft, options.passwordConfigured);
 	if (password.changed) {
 		changed.push(PASSWORD_FIELD_KEY);
@@ -1166,6 +1231,11 @@ const validationRules: Array<{
 		format: (match) => `${labelAndKey(match[1])}不能超过 ${match[2]}${match[3] ?? ''}。`
 	},
 	{
+		pattern: /^(.+?): must be at least (\d+) \(Suricata pcap-log limit minimum\)$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}不能小于 ${match[2]} 字节（Suricata pcap-log 最小 4 MiB）。`
+	},
+	{
 		pattern: /^(.+?): must be at least (\d+)(.*)$/i,
 		format: (match) => `${labelAndKey(match[1])}不能小于 ${match[2]}${match[3] ?? ''}。`
 	},
@@ -1188,6 +1258,24 @@ const validationRules: Array<{
 	{
 		pattern: /^(.+?): must be tls, tcp or udp$/i,
 		format: (match) => `${labelAndKey(match[1])}必须为 tls、tcp 或 udp。`
+	},
+	{
+		pattern: /^(.+?): must be alerts, all or off$/i,
+		format: (match) => `${labelAndKey(match[1])}必须为 alerts、all 或 off。`
+	},
+	{
+		pattern: /^pcap\.mode conflicts with pcap_enabled/i,
+		format: () => 'PCAP 模式与旧字段 pcap_enabled 冲突；请只设置 pcap_mode 或保持旧字段一致。'
+	},
+	{
+		pattern: /^pcap\.mode conflicts with pcap_full_capture_ring/i,
+		format: () =>
+			'PCAP 模式与旧字段 pcap_full_capture_ring 冲突；请只设置 pcap_mode 或保持旧字段一致。'
+	},
+	{
+		pattern: /^(.+?): must be at least pcap\.ring_file_bytes \* pcap\.ring_max_files \((\d+)\)$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}不能小于单文件上限 × 每 worker 文件数（至少 ${match[2]} 字节）。`
 	},
 	{
 		pattern: /^(.+?): unknown syslog facility$/i,

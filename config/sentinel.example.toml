@@ -35,7 +35,8 @@ mode = "auto"
 threads = 2
 # Put the interface into promiscuous mode.
 promisc = true
-# Suricata pcap-log ring directory (conditional: alerts).
+# Suricata pcap-log ring directory. The rendered template writes the pcap-log
+# ring here; pcap.mode decides whether it is alert-triggered or full traffic.
 ring_dir = "/var/lib/sentinel/pcap/ring"
 
 [ingest]
@@ -48,10 +49,13 @@ queue_capacity = 8192
 accept_uids = []
 
 [pcap]
-# Per-flow PCAP extraction. Configuration only in P2; the extractor that reads
-# these keys lands in the next slice.
+# Ring capture mode: "alerts" (pcap-log conditional: alerts), "all" (full ring)
+# or "off" (no pcap-log ring and no extraction/retention). Omitted defaults to
+# the legacy mapping below (alerts); an explicit mode wins over legacy flags.
+# mode = "alerts"
+# Legacy switch kept for compatibility with older configurations.
 enabled = true
-# ring_dir is omitted: the alert-triggered ring reuses capture.ring_dir.
+# ring_dir is omitted: the ring reuses capture.ring_dir.
 # ring_dir = "/var/lib/sentinel/pcap/ring"
 # Extracted per-flow captures. Use an absolute path; a relative path resolves
 # against the service working directory and new pcap rows store the absolute
@@ -67,8 +71,19 @@ per_flow_max_bytes = 52428800
 # Seconds of context around the trigger packet.
 extract_before_sec = 60
 extract_after_sec = 60
-# Full-traffic ring instead of alert-triggered captures (off by default).
+# Legacy full-traffic ring flag (false = alerts). Kept in sync by settings
+# writes; ignored when `mode` is explicitly set.
 full_capture_ring = false
+# Suricata pcap-log per-file limit (default 128 MiB; Suricata minimum 4 MiB)
+# and files per worker (default 32). ring_file_bytes * ring_max_files must fit
+# ring_budget_bytes.
+ring_file_bytes = 134217728
+ring_max_files = 32
+# Retention budget for the ring directory (default 8 GiB = 128 MiB x 32 x 2
+# workers). In mode = "all" retention deletes the oldest ring files when age,
+# this budget or disk_high_watermark is exceeded; the newest active file per
+# worker is never deleted.
+ring_budget_bytes = 8589934592
 
 [syslog]
 # Forward new alerts to a remote collector (RFC 5424, JSON body).
