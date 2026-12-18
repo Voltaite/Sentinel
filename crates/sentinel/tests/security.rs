@@ -155,6 +155,7 @@ async fn security_app(tag: &str) -> SecurityApp {
         web: WebSource::Disk(web_root.canonicalize().unwrap()),
         telemetry,
         settings: runtime,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     SecurityApp { app, root, store }
 }

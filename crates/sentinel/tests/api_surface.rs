@@ -45,6 +45,7 @@ async fn state(store: SqliteStore) -> AppState {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     }
 }
 
@@ -832,6 +833,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let admin = login(&app, "admin1").await;
 
@@ -865,6 +867,10 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
     let body = body_json(response).await;
     assert_eq!(body["rule_source"], "local");
     assert_eq!(body["rule_direction"], "to_server");
+    assert!(body.get("signature_zh").is_some(), "{body}");
+    assert!(body["signature_zh"].is_null(), "{body}");
+    assert!(body.get("category_zh").is_some(), "{body}");
+    assert!(body["category_zh"].is_null(), "{body}");
 
     // 2. Pagination across sensors does not skip the same (ts, id) on the
     //    other sensor.
@@ -917,6 +923,14 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
     let timeline = body_json(response).await;
     assert_eq!(timeline["truncated"], true);
     assert_eq!(timeline["items"].as_array().unwrap().len(), 200);
+    let first = &timeline["items"][0];
+    assert_eq!(first["kind"], "alert");
+    assert!(
+        first["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.starts_with("告警：")),
+        "{first}"
+    );
 
     store
         .bootstrap_client()

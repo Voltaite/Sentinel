@@ -1,6 +1,6 @@
 //! Command-line surface: `sentinel doctor`, `sentinel pcap replay`, `sentinel
 //! serve`, `sentinel config check`, `sentinel openapi`, `sentinel asset ...`,
-//! `sentinel geoip ...`, `sentinel rules ...`, `sentinel backup ...`,
+//! `sentinel geoip ...`, `sentinel labels ...`, `sentinel rules ...`, `sentinel backup ...`,
 //! `sentinel migrate` and `sentinel schema status`.
 //!
 //! [`run`] is the only entry point the binary calls. It parses arguments,
@@ -28,6 +28,7 @@
 //!   input was bad" from "could not run at all".
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -87,6 +88,8 @@ pub enum Command {
     Asset(AssetArgs),
     /// Inspect and reload the offline GeoIP databases.
     Geoip(GeoipArgs),
+    /// Manage the Chinese signature label mapping table.
+    Labels(LabelsArgs),
     /// Download, validate, switch and roll back Suricata rulesets.
     Rules(RulesArgs),
     /// Inspect sensor health, counters and active alerts.
@@ -523,6 +526,73 @@ pub struct GeoipShowArgs {
     pub json: bool,
 }
 
+/// Arguments of `sentinel labels`.
+#[derive(Debug, Args)]
+pub struct LabelsArgs {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: LabelsCommand,
+}
+
+/// Subcommands of `sentinel labels`.
+#[derive(Debug, Subcommand)]
+pub enum LabelsCommand {
+    /// Import the embedded seed or a TSV file into `signature_labels`.
+    Import(LabelsImportArgs),
+    /// List signature label rows.
+    List(LabelsListArgs),
+    /// Delete all signature labels or only one source.
+    Clear(LabelsClearArgs),
+}
+
+/// Arguments of `sentinel labels import`.
+#[derive(Debug, Args)]
+pub struct LabelsImportArgs {
+    /// TSV file (`signature_id`, `signature`, `label_zh`); omitted uses the embedded seed.
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
+    /// Update rows whose `(signature_id, signature)` already exists.
+    #[arg(long)]
+    pub overwrite: bool,
+}
+
+/// Arguments of `sentinel labels list`.
+#[derive(Debug, Args)]
+pub struct LabelsListArgs {
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Source filter accepted by `sentinel labels clear`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LabelSourceArg {
+    /// Rows imported from the embedded seed.
+    Seed,
+    /// Rows added manually.
+    Manual,
+    /// Rows imported from a file.
+    Import,
+}
+
+impl From<LabelSourceArg> for crate::labels::LabelSource {
+    fn from(value: LabelSourceArg) -> Self {
+        match value {
+            LabelSourceArg::Seed => crate::labels::LabelSource::Seed,
+            LabelSourceArg::Manual => crate::labels::LabelSource::Manual,
+            LabelSourceArg::Import => crate::labels::LabelSource::Import,
+        }
+    }
+}
+
+/// Arguments of `sentinel labels clear`.
+#[derive(Debug, Args)]
+pub struct LabelsClearArgs {
+    /// Only delete rows from this source; omitted clears every row.
+    #[arg(long, value_enum)]
+    pub source: Option<LabelSourceArg>,
+}
+
 /// Arguments of `sentinel rules`.
 #[derive(Debug, Args)]
 pub struct RulesArgs {
@@ -810,6 +880,13 @@ pub fn run() -> ExitCode {
             }
         },
         Command::Geoip(args) => match runtime.block_on(run_geoip(args, &config)) {
+            Ok(code) => code,
+            Err(err) => {
+                log_error(&err);
+                ExitCode::from(1)
+            }
+        },
+        Command::Labels(args) => match runtime.block_on(run_labels(args, &config)) {
             Ok(code) => code,
             Err(err) => {
                 log_error(&err);
@@ -2415,6 +2492,109 @@ fn kind_json(status: &crate::enrich::geoip::GeoIpKindStatus) -> serde_json::Valu
     })
 }
 
+/// Read a labels TSV from a regular file without loading oversized input.
+///
+/// Rejects devices, FIFOs and other non-regular files before opening them
+/// (opening a FIFO could block). Reads at most `MAX_IMPORT_BYTES + 1` bytes so
+/// an oversized file or `/dev/zero`-style source cannot grow memory without
+/// bound; `parse_tsv` still enforces the same limit as a library-level guard.
+fn read_labels_file(path: &Path) -> Result<String> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!(
+            "cannot read {}: not a regular file",
+            path.display()
+        ));
+    }
+    let file =
+        std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!(
+            "cannot read {}: not a regular file",
+            path.display()
+        ));
+    }
+    let limit = crate::labels::MAX_IMPORT_BYTES;
+    let take = u64::try_from(limit).map_or(u64::MAX, |value| value.saturating_add(1));
+    let mut bytes = Vec::new();
+    file.take(take)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if bytes.len() > limit {
+        return Err(anyhow!(
+            "labels file {} is too large (limit {limit} bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| anyhow!("labels file {} is not valid UTF-8: {err}", path.display()))
+}
+
+/// Run `sentinel labels ...`.
+///
+/// These commands write the same SQLite table the resident API reads, so
+/// changes take effect in a running `sentinel serve` within its 15 second
+/// refresh interval without a restart.
+async fn run_labels(args: LabelsArgs, config: &Config) -> Result<ExitCode> {
+    let store = open_sqlite(config).await?;
+
+    match args.command {
+        LabelsCommand::Import(import) => {
+            let (text, source) = match &import.file {
+                Some(path) => (read_labels_file(path)?, crate::labels::LabelSource::Import),
+                None => (
+                    crate::labels::SEED_TSV.to_owned(),
+                    crate::labels::LabelSource::Seed,
+                ),
+            };
+            let entries = crate::labels::parse_tsv(&text)
+                .map_err(|message| anyhow!("invalid labels file: {message}"))?;
+            let stats =
+                crate::labels::import_entries(store.pool(), &entries, import.overwrite, source)
+                    .await?;
+            println!(
+                "imported {} signature labels ({} rows written)",
+                stats.total, stats.changed
+            );
+        }
+        LabelsCommand::List(list) => {
+            let rows = crate::labels::list_rows(store.pool()).await?;
+            if list.json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!("no signature labels");
+            } else {
+                println!(
+                    "{:<8} {:<12} {:<8} {:<12} {:<28} LABEL_ZH",
+                    "ID", "SIGNATURE_ID", "SOURCE", "UPDATED_AT", "SIGNATURE"
+                );
+                for row in rows {
+                    println!(
+                        "{:<8} {:<12} {:<8} {:<12} {:<28} {}",
+                        row.id,
+                        row.signature_id,
+                        row.source,
+                        row.updated_at,
+                        row.signature,
+                        row.label_zh
+                    );
+                }
+            }
+        }
+        LabelsCommand::Clear(clear) => {
+            let deleted =
+                crate::labels::clear_rows(store.pool(), clear.source.map(Into::into)).await?;
+            println!("deleted {deleted} signature label row(s)");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Run `sentinel rules ...`.
 ///
 /// Opening SQLite and ClickHouse is lazy per subcommand: `--check`,
@@ -2673,6 +2853,46 @@ mod tests {
         };
         let SensorCommand::Status(status) = args.command;
         assert!(status.json);
+    }
+
+    #[test]
+    fn labels_subcommands_parse() {
+        let cli = Cli::try_parse_from([
+            "sentinel",
+            "labels",
+            "import",
+            "--file",
+            "/tmp/l.tsv",
+            "--overwrite",
+        ])
+        .unwrap();
+        let Command::Labels(args) = cli.command else {
+            panic!("expected `labels`");
+        };
+        let LabelsCommand::Import(import) = args.command else {
+            panic!("expected `labels import`");
+        };
+        assert_eq!(import.file.as_deref(), Some(Path::new("/tmp/l.tsv")));
+        assert!(import.overwrite);
+
+        let cli = Cli::try_parse_from(["sentinel", "labels", "list", "--json"]).unwrap();
+        let Command::Labels(args) = cli.command else {
+            panic!("expected `labels`");
+        };
+        let LabelsCommand::List(list) = args.command else {
+            panic!("expected `labels list`");
+        };
+        assert!(list.json);
+
+        let cli =
+            Cli::try_parse_from(["sentinel", "labels", "clear", "--source", "manual"]).unwrap();
+        let Command::Labels(args) = cli.command else {
+            panic!("expected `labels`");
+        };
+        let LabelsCommand::Clear(clear) = args.command else {
+            panic!("expected `labels clear`");
+        };
+        assert_eq!(clear.source, Some(LabelSourceArg::Manual));
     }
 
     #[test]
@@ -3224,14 +3444,14 @@ mod tests {
 
         let first = migrate_sqlite_component(&config).await.unwrap();
         assert_eq!(first.applied_before, Vec::<i64>::new());
-        assert_eq!(first.applied_after, vec![1, 2, 3, 4]);
-        assert_eq!(first.newly_applied, vec![1, 2, 3, 4]);
-        assert_eq!(first.migrations.len(), 4);
+        assert_eq!(first.applied_after, vec![1, 2, 3, 4, 5]);
+        assert_eq!(first.newly_applied, vec![1, 2, 3, 4, 5]);
+        assert_eq!(first.migrations.len(), 5);
         assert!(first.migrations.iter().all(|migration| migration.success));
 
         let second = migrate_sqlite_component(&config).await.unwrap();
-        assert_eq!(second.applied_before, vec![1, 2, 3, 4]);
-        assert_eq!(second.applied_after, vec![1, 2, 3, 4]);
+        assert_eq!(second.applied_before, vec![1, 2, 3, 4, 5]);
+        assert_eq!(second.applied_after, vec![1, 2, 3, 4, 5]);
         assert!(second.newly_applied.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3287,7 +3507,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(migrations, 4);
+        assert_eq!(migrations, 5);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3414,11 +3634,11 @@ mod tests {
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4]
+            vec![1, 2, 3, 4, 5]
         );
         assert_eq!(status.applied_config_version, Some(1));
         assert_eq!(status.tables.get("config_versions"), Some(&1));
-        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&4));
+        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&5));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -40,6 +40,7 @@ async fn state_with_config(store: SqliteStore, config: Config) -> AppState {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     }
 }
 

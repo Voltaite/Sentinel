@@ -946,6 +946,25 @@ mod tests {
 
         let alert_id = &doc["components"]["schemas"]["AlertItem"]["properties"]["alert_id"];
         assert_eq!(alert_id["type"], "string", "alert_id must be a string");
+        for (schema, field) in [
+            ("AlertItem", "signature_zh"),
+            ("AlertItem", "category_zh"),
+            ("RecentEvent", "signature_zh"),
+        ] {
+            let property = &doc["components"]["schemas"][schema]["properties"][field];
+            assert!(
+                property["type"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|value| value == "string")
+                        && types.iter().any(|value| value == "null")),
+                "{schema}.{field} must be a nullable string: {property}"
+            );
+            let description = property["description"].as_str().unwrap_or_default();
+            assert!(
+                description.contains("前端回退英文原值"),
+                "{schema}.{field} description must explain the fallback: {description}"
+            );
+        }
         let flow_id = &doc["components"]["schemas"]["AlertItem"]["properties"]["flow_id"];
         assert_eq!(flow_id["type"], "string", "flow_id must be a string");
         for schema in [

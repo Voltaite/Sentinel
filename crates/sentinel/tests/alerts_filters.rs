@@ -81,6 +81,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     })
 }
 
@@ -327,6 +328,7 @@ async fn flow_ids_are_strings_and_new_filters_push_down() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let viewer = login(&app, "viewer1").await;
 
@@ -445,6 +447,12 @@ async fn flow_ids_are_strings_and_new_filters_push_down() {
     assert_eq!(find("2002")["flow_id"], MAX_FLOW_ID.to_string());
     assert_eq!(find("2003")["flow_id"], HIGH_FLOW_ID.to_string());
     assert_eq!(find("2004")["flow_id"], "111");
+    for item in items {
+        assert!(item.get("signature_zh").is_some(), "{item}");
+        assert!(item["signature_zh"].is_null(), "{item}");
+        assert!(item.get("category_zh").is_some(), "{item}");
+        assert!(item["category_zh"].is_null(), "{item}");
+    }
 
     let detail_uri = format!(
         "/api/v1/alerts/2001?sensor_id=sensor-a&from={}&to={}",
@@ -454,6 +462,8 @@ async fn flow_ids_are_strings_and_new_filters_push_down() {
     let (status, detail) = get_json(&app, &viewer, &detail_uri).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["flow_id"], BIG_FLOW_ID.to_string());
+    assert!(detail["signature_zh"].is_null(), "{detail}");
+    assert!(detail["category_zh"].is_null(), "{detail}");
 
     let (status, related) = get_json(
         &app,
@@ -481,6 +491,10 @@ async fn flow_ids_are_strings_and_new_filters_push_down() {
     assert!(!timeline_items.is_empty(), "{timeline}");
     for entry in timeline_items {
         assert_eq!(entry["flow_id"], BIG_FLOW_ID.to_string(), "{entry}");
+        assert_eq!(entry["kind"], "alert", "{entry}");
+        let summary = entry["summary"].as_str().unwrap_or_default();
+        assert!(summary.starts_with("告警："), "{entry}");
+        assert!(summary.contains("sig 2001"), "{entry}");
     }
 
     let (status, pcap) = get_json(

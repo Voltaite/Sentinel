@@ -15,6 +15,7 @@ use utoipa::ToSchema;
 
 use crate::auth::{ClientIp, Principal};
 use crate::enrich::asset::{Asset, AssetService, canonical_ip, ipv6_range};
+use crate::labels::SignatureLabels;
 use crate::server::AppState;
 
 use super::{
@@ -91,8 +92,14 @@ pub struct AlertItem {
     pub signature_id: u32,
     /// Suricata signature text.
     pub signature: String,
+    /// 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+    #[schema(example = "ET Web 应用 Apache Log4j 远程代码执行尝试")]
+    pub signature_zh: Option<String>,
     /// Suricata category (classtype).
     pub category: String,
+    /// 告警分类的中文标签；未命中映射表或分类为空时为 `null`，前端回退英文原值。
+    #[schema(example = "Web 应用攻击")]
+    pub category_zh: Option<String>,
     /// Rule severity, 1 = high.
     pub severity: u8,
     /// Suricata action (`allowed`, `blocked`, ...).
@@ -282,7 +289,9 @@ pub(crate) struct AlertRow {
 }
 
 impl AlertRow {
-    pub(crate) fn into_item(self) -> AlertItem {
+    pub(crate) fn into_item(self, labels: &SignatureLabels) -> AlertItem {
+        let signature_zh = labels.signature_zh(self.signature_id, &self.signature);
+        let category_zh = sentinel_eve::category_label_zh(&self.category).map(str::to_owned);
         AlertItem {
             alert_id: self.alert_id,
             ts: rfc3339(self.ts),
@@ -297,7 +306,9 @@ impl AlertRow {
             app_proto: self.app_proto,
             signature_id: self.signature_id,
             signature: self.signature,
+            signature_zh,
             category: self.category,
+            category_zh,
             severity: self.severity,
             action: self.action,
             event_type: self.event_type,
@@ -741,7 +752,10 @@ pub async fn list_alerts(
     };
 
     Ok(Json(AlertListResponse {
-        items: rows.into_iter().map(AlertRow::into_item).collect(),
+        items: rows
+            .into_iter()
+            .map(|row| row.into_item(&state.labels))
+            .collect(),
         next_cursor,
     }))
 }
@@ -785,7 +799,7 @@ pub async fn get_alert(
                 "alert {alert_id} was not found in the requested window"
             ))
         })?;
-    Ok(Json(row.into_item()))
+    Ok(Json(row.into_item(&state.labels)))
 }
 
 /// Alerts correlated with one alert, grouped by flow, five-tuple, source and
@@ -895,7 +909,7 @@ pub async fn related_alerts(
         let (same_dst, t4) = dst?;
 
         Ok::<_, ApiError>(AlertRelatedResponse {
-            base: base.into_item(),
+            base: base.into_item(&state.labels),
             window_seconds: window,
             same_flow,
             same_five_tuple,
@@ -958,7 +972,9 @@ async fn related_group(
     .await?;
     let truncated = rows.len() as u32 == RELATED_GROUP_LIMIT;
     Ok((
-        rows.into_iter().map(AlertRow::into_item).collect(),
+        rows.into_iter()
+            .map(|row| row.into_item(&state.labels))
+            .collect(),
         truncated,
     ))
 }
@@ -1285,6 +1301,7 @@ struct TimelineAlertRow {
     ts: DateTime<Utc>,
     alert_id: u64,
     flow_id: u64,
+    signature_id: u32,
     signature: String,
     severity: u8,
     pcap_ref: String,
@@ -1356,7 +1373,7 @@ async fn query_timeline_rows(
     };
 
     let alerts = bind(format!(
-        "SELECT ts, alert_id, flow_id, signature, severity, pcap_ref FROM alerts \
+        "SELECT ts, alert_id, flow_id, signature_id, signature, severity, pcap_ref FROM alerts \
          WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
     ));
     let flows = bind(format!(
@@ -1407,7 +1424,7 @@ async fn query_timeline_rows(
             ts: rfc3339(row.ts),
             kind: "alert".to_owned(),
             flow_id: row.flow_id,
-            summary: format!("alert: {}", row.signature),
+            summary: timeline_alert_summary(&state.labels, row.signature_id, &row.signature),
             alert_id: Some(row.alert_id),
             severity: Some(row.severity),
             pcap_ref: (!row.pcap_ref.is_empty()).then_some(row.pcap_ref),
@@ -1420,10 +1437,7 @@ async fn query_timeline_rows(
             ts: rfc3339(row.ts),
             kind: "flow".to_owned(),
             flow_id: row.flow_id,
-            summary: format!(
-                "flow {} ({} bytes to server, {} to client)",
-                row.flow_state, row.bytes_toserver, row.bytes_toclient
-            ),
+            summary: timeline_flow_summary(&row.flow_state, row.bytes_toserver, row.bytes_toclient),
             alert_id: None,
             severity: None,
             pcap_ref: None,
@@ -1436,7 +1450,7 @@ async fn query_timeline_rows(
             ts: rfc3339(row.ts),
             kind: "dns".to_owned(),
             flow_id: row.flow_id,
-            summary: format!("dns {} {} -> {}", row.query, row.query_type, row.rcode),
+            summary: timeline_dns_summary(&row.query, &row.query_type, &row.rcode),
             alert_id: None,
             severity: None,
             pcap_ref: None,
@@ -1449,7 +1463,7 @@ async fn query_timeline_rows(
             ts: rfc3339(row.ts),
             kind: "tls".to_owned(),
             flow_id: row.flow_id,
-            summary: format!("tls {} {}", row.sni, row.tls_version),
+            summary: timeline_tls_summary(&row.sni, &row.tls_version),
             alert_id: None,
             severity: None,
             pcap_ref: None,
@@ -1462,10 +1476,7 @@ async fn query_timeline_rows(
             ts: rfc3339(row.ts),
             kind: "http".to_owned(),
             flow_id: row.flow_id,
-            summary: format!(
-                "http {} {}{} -> {}",
-                row.method, row.hostname, row.uri, row.status
-            ),
+            summary: timeline_http_summary(&row.method, &row.hostname, &row.uri, row.status),
             alert_id: None,
             severity: None,
             pcap_ref: None,
@@ -1473,6 +1484,48 @@ async fn query_timeline_rows(
     }
 
     Ok((entries, truncated))
+}
+
+/// Chinese timeline summary for an alert, using the mapped label when present
+/// and falling back to the original signature.
+fn timeline_alert_summary(labels: &SignatureLabels, signature_id: u32, signature: &str) -> String {
+    let shown = labels
+        .signature_zh(signature_id, signature)
+        .unwrap_or_else(|| signature.to_owned());
+    format!("告警：{shown}")
+}
+
+/// Chinese label for a flow state; unknown values pass through unchanged.
+fn flow_state_label_zh(state: &str) -> String {
+    match state {
+        "new" => "新建".to_owned(),
+        "established" => "已建立".to_owned(),
+        "closed" => "已关闭".to_owned(),
+        "open" => "打开".to_owned(),
+        "rejected" => "已拒绝".to_owned(),
+        "bypassed" => "已旁路".to_owned(),
+        "local_bypass" => "本地旁路".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn timeline_flow_summary(state: &str, bytes_toserver: u64, bytes_toclient: u64) -> String {
+    format!(
+        "流 {}（发往服务器 {bytes_toserver} 字节，发往客户端 {bytes_toclient} 字节）",
+        flow_state_label_zh(state)
+    )
+}
+
+fn timeline_dns_summary(query: &str, query_type: &str, rcode: &str) -> String {
+    format!("DNS 查询 {query}（类型 {query_type}，响应码 {rcode}）")
+}
+
+fn timeline_tls_summary(sni: &str, tls_version: &str) -> String {
+    format!("TLS 连接 {sni}（版本 {tls_version}）")
+}
+
+fn timeline_http_summary(method: &str, hostname: &str, uri: &str, status: u16) -> String {
+    format!("HTTP 请求 {method} {hostname}{uri}（状态码 {status}）")
 }
 
 /// Serialize `Option<u64>` as `Option<String>`.
@@ -1591,11 +1644,142 @@ mod tests {
             criticality: String::new(),
             pcap_ref: String::new(),
         };
-        let value = serde_json::to_value(row.into_item()).unwrap();
+        let value = serde_json::to_value(row.into_item(&SignatureLabels::empty())).unwrap();
         assert_eq!(value["rule_source"], "local");
         assert_eq!(value["rule_direction"], "to_server");
         assert_eq!(value["alert_id"], "18446744073709551615");
         assert_eq!(value["flow_id"], "1234567890123456789");
+        assert_eq!(value["signature_zh"], serde_json::Value::Null);
+        assert_eq!(value["category_zh"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn timeline_summaries_use_the_chinese_templates() {
+        assert_eq!(
+            timeline_alert_summary(&SignatureLabels::empty(), 9001, "sig"),
+            "告警：sig"
+        );
+        assert_eq!(
+            timeline_flow_summary("closed", 120, 340),
+            "流 已关闭（发往服务器 120 字节，发往客户端 340 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("open", 0, 0),
+            "流 打开（发往服务器 0 字节，发往客户端 0 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("established", 1, 2),
+            "流 已建立（发往服务器 1 字节，发往客户端 2 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("new", 1, 0),
+            "流 新建（发往服务器 1 字节，发往客户端 0 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("rejected", 0, 0),
+            "流 已拒绝（发往服务器 0 字节，发往客户端 0 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("bypassed", 5, 6),
+            "流 已旁路（发往服务器 5 字节，发往客户端 6 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("local_bypass", 7, 8),
+            "流 本地旁路（发往服务器 7 字节，发往客户端 8 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("", 9, 10),
+            "流 （发往服务器 9 字节，发往客户端 10 字节）"
+        );
+        assert_eq!(
+            timeline_flow_summary("custom-state", 3, 4),
+            "流 custom-state（发往服务器 3 字节，发往客户端 4 字节）"
+        );
+        assert_eq!(
+            timeline_dns_summary("example.test", "A", "NOERROR"),
+            "DNS 查询 example.test（类型 A，响应码 NOERROR）"
+        );
+        assert_eq!(
+            timeline_tls_summary("example.test", "TLSv1.3"),
+            "TLS 连接 example.test（版本 TLSv1.3）"
+        );
+        assert_eq!(
+            timeline_http_summary("GET", "example.test", "/a?b=1", 200),
+            "HTTP 请求 GET example.test/a?b=1（状态码 200）"
+        );
+        // Empty values still render deterministically instead of panicking.
+        assert_eq!(
+            timeline_alert_summary(&SignatureLabels::empty(), 1, ""),
+            "告警："
+        );
+        assert_eq!(
+            timeline_dns_summary("", "", ""),
+            "DNS 查询 （类型 ，响应码 ）"
+        );
+    }
+
+    #[tokio::test]
+    async fn seeded_signature_and_category_labels_fill_alert_items_and_timeline() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let labels = SignatureLabels::load(store.pool()).await.unwrap();
+        assert_eq!(
+            timeline_alert_summary(
+                &labels,
+                2010935,
+                "ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt",
+            ),
+            "告警：ET Web 应用 Apache Log4j 远程代码执行尝试"
+        );
+        assert_eq!(
+            timeline_alert_summary(&labels, 9001, "unmapped signature"),
+            "告警：unmapped signature"
+        );
+
+        let row = AlertRow {
+            ts: DateTime::from_timestamp(1_766_000_000, 0).unwrap(),
+            sensor_id: "sensor-a".to_owned(),
+            alert_id: 1,
+            flow_id: 2,
+            community_id: "1:test".to_owned(),
+            src_ip: "::ffff:10.0.0.1".to_owned(),
+            src_port: 12345,
+            dest_ip: "::ffff:10.0.0.2".to_owned(),
+            dest_port: 80,
+            proto: "TCP".to_owned(),
+            app_proto: "http".to_owned(),
+            signature_id: 2010935,
+            signature: "ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt".to_owned(),
+            category: "Web Application Attack".to_owned(),
+            severity: 1,
+            action: "allowed".to_owned(),
+            event_type: "network_attack".to_owned(),
+            rule_source: String::new(),
+            rule_direction: String::new(),
+            src_country: String::new(),
+            src_asn: 0,
+            dst_country: String::new(),
+            dst_asn: 0,
+            mitre_tactic_id: String::new(),
+            mitre_tactic_name: String::new(),
+            mitre_technique_id: String::new(),
+            mitre_technique_name: String::new(),
+            tags: Vec::new(),
+            cve: Vec::new(),
+            src_asset: String::new(),
+            dst_asset: String::new(),
+            asset_group: String::new(),
+            criticality: String::new(),
+            pcap_ref: String::new(),
+        };
+        let value = serde_json::to_value(row.into_item(&labels)).unwrap();
+        assert_eq!(
+            value["signature_zh"],
+            "ET Web 应用 Apache Log4j 远程代码执行尝试"
+        );
+        assert_eq!(value["category_zh"], "Web 应用攻击");
     }
 
     #[test]

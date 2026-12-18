@@ -115,6 +115,159 @@ pub const DEFAULT_CATEGORY_MAP: &[(&str, EventType)] = &[
     ),
 ];
 
+/// Chinese display labels for Suricata categories (`alert.category`) and
+/// common ET classtype names.
+///
+/// Keys are normalised (`normalize_category_key`: ASCII lowercase, `-`/`_`
+/// and repeated whitespace collapsed to single spaces). [`category_label_zh`]
+/// applies the same normalisation to its input, so display text ("Web
+/// Application Attack") and slug form ("web-application-attack") both match.
+pub const CATEGORY_ZH: &[(&str, &str)] = &[
+    // Built-in classification.config categories (DEFAULT_CATEGORY_MAP keys).
+    ("attempted information leak", "尝试信息泄露"),
+    ("web application attack", "Web 应用攻击"),
+    ("attempted user privilege gain", "尝试获取用户权限"),
+    (
+        "attempted administrator privilege gain",
+        "尝试获取管理员权限",
+    ),
+    ("unsuccessful user privilege gain", "未成功获取用户权限"),
+    (
+        "unsuccessful administrator privilege gain",
+        "未成功获取管理员权限",
+    ),
+    ("successful user privilege gain", "成功获取用户权限"),
+    (
+        "successful administrator privilege gain",
+        "成功获取管理员权限",
+    ),
+    ("attempted denial of service", "尝试拒绝服务"),
+    ("denial of service", "拒绝服务"),
+    ("misc attack", "杂项攻击"),
+    ("misc activity", "杂项活动"),
+    ("a network trojan was detected", "检测到网络木马"),
+    ("potentially bad traffic", "潜在恶意流量"),
+    ("bad unknown traffic", "可疑未知流量"),
+    ("unusual client port", "异常客户端端口"),
+    ("generic protocol command decode", "通用协议命令解码"),
+    ("information leak", "信息泄露"),
+    ("potential corporate privacy violation", "潜在企业隐私泄露"),
+    // Other common ET / classification.config categories.
+    ("unknown traffic", "未知流量"),
+    ("not suspicious traffic", "非可疑流量"),
+    ("not suspicious", "非可疑流量"),
+    ("unknown", "未知流量"),
+    ("bad unknown", "可疑未知流量"),
+    ("potential bad unknown", "潜在恶意流量"),
+    ("trojan activity", "木马活动"),
+    (
+        "malware command and control activity detected",
+        "检测到恶意软件命令与控制活动",
+    ),
+    ("executable code was detected", "检测到可执行代码"),
+    ("shellcode detected", "检测到 Shellcode"),
+    ("shellcode detect", "检测到 Shellcode"),
+    ("exploit kit", "漏洞利用工具包"),
+    ("explot kit", "漏洞利用工具包"),
+    ("default login attempt", "默认登录尝试"),
+    ("detection of a protocol anomaly", "检测到协议异常"),
+    (
+        "access to a potentially vulnerable web application",
+        "访问潜在易受攻击的 Web 应用",
+    ),
+    ("policy violation", "违反策略"),
+    ("large scale information leak", "大规模信息泄露"),
+    ("inappropriate content", "不当内容"),
+    ("social engineering", "社会工程"),
+    (
+        "targeted malicious activity was detected",
+        "检测到定向恶意活动",
+    ),
+    ("icmp event", "ICMP 事件"),
+    ("generic protocol event", "通用协议事件"),
+    ("domain name overly long", "域名过长"),
+    ("kiddie script", "脚本小子工具"),
+    ("suspicious filename", "可疑文件名"),
+    ("suspicious filename detect", "检测到可疑文件名"),
+    ("a suspicious filename was detected", "检测到可疑文件名"),
+    ("string detect", "检测到可疑字符串"),
+    ("a suspicious string was detected", "检测到可疑字符串"),
+    ("suspicious login", "可疑用户名登录尝试"),
+    (
+        "an attempted login using a suspicious username was detected",
+        "检测到使用可疑用户名的登录尝试",
+    ),
+    ("system call detect", "检测到系统调用"),
+    ("a system call was detected", "检测到系统调用"),
+    ("tcp connection", "检测到 TCP 连接"),
+    ("a tcp connection was detected", "检测到 TCP 连接"),
+    ("rpc portmap decode", "RPC Portmap 查询解码"),
+    ("decode of an rpc query", "RPC 查询解码"),
+    ("network scan", "检测到网络扫描"),
+    ("detection of a network scan", "检测到网络扫描"),
+    ("denial of service attack", "检测到拒绝服务攻击"),
+    (
+        "detection of a denial of service attack",
+        "检测到拒绝服务攻击",
+    ),
+    ("non standard protocol", "检测到非标准协议或事件"),
+    (
+        "detection of a non standard protocol or event",
+        "检测到非标准协议或事件",
+    ),
+    ("web application activity", "访问潜在易受攻击的 Web 应用"),
+    // classification.config short names (slug forms) that differ from the
+    // display text enough that normalisation alone does not match.
+    ("attempted recon", "尝试侦察"),
+    ("successful recon limited", "有限信息泄露"),
+    ("successful recon largescale", "大规模信息泄露"),
+    ("attempted dos", "尝试拒绝服务"),
+    ("successful dos", "拒绝服务"),
+    ("attempted user", "尝试获取用户权限"),
+    ("unsuccessful user", "未成功获取用户权限"),
+    ("successful user", "成功获取用户权限"),
+    ("attempted admin", "尝试获取管理员权限"),
+    ("successful admin", "成功获取管理员权限"),
+    ("trend micro", "趋势科技检测"),
+];
+
+/// Normalise a category value or slug for [`category_label_zh`] lookup.
+fn normalize_category_key(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.trim().chars() {
+        let ch = match ch {
+            '-' | '_' => ' ',
+            other => other.to_ascii_lowercase(),
+        };
+        if ch.is_ascii_whitespace() {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Chinese display label for a Suricata category or classtype name.
+///
+/// Matching is ASCII case-insensitive and accepts slug form (`-`/`_`
+/// separators): both `"Web Application Attack"` and
+/// `"web-application-attack"` return `Some("Web 应用攻击")`. Unknown values
+/// return `None` so callers fall back to the English original.
+#[must_use]
+pub fn category_label_zh(value: &str) -> Option<&'static str> {
+    let key = normalize_category_key(value);
+    if key.is_empty() {
+        return None;
+    }
+    CATEGORY_ZH
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, label)| *label)
+}
+
 /// Tag matches, keyed by one value of the alert `metadata.tag` array.
 ///
 /// Source: PLAN appendix B. This part of the table is a heuristic starting
@@ -268,4 +421,96 @@ pub fn classify(event: &Event, map: &EventTypeMap) -> EventType {
     }
 
     EventType::Other
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_category_has_a_chinese_label() {
+        for &(category, _) in DEFAULT_CATEGORY_MAP {
+            assert!(
+                category_label_zh(category).is_some(),
+                "missing Chinese label for built-in category {category:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_et_categories_have_chinese_labels() {
+        for category in [
+            "Attempted Administrator Privilege Gain",
+            "Web Application Attack",
+            "Unknown Traffic",
+            "Attempted Information Leak",
+            "Trojan Activity",
+            "Malware Command and Control Activity Detected",
+            "A Network Trojan was detected",
+            "Detection of a Network Scan",
+            "Attempted Denial of Service",
+            "Misc Attack",
+            "Executable code was detected",
+            "Explot Kit",
+            "Potentially Bad Traffic",
+            "Not Suspicious Traffic",
+            "Default Login Attempt",
+            "Detection of a Protocol Anomaly",
+            "Bad Unknown Traffic",
+            "Access to a Potentially Vulnerable Web Application",
+            "Successful Administrator Privilege Gain",
+            "Attempted User Privilege Gain",
+            "Unsuccessful User Privilege Gain",
+            "Policy Violation",
+            "Potential Corporate Privacy Violation",
+            "Large Scale Information Leak",
+            "Inappropriate Content",
+            "Social Engineering",
+            "Targeted Malicious Activity was Detected",
+            "ICMP Event",
+            "Generic Protocol Command Decode",
+            "Domain Name Overly Long",
+            "Kiddie Script",
+            "Misc activity",
+            "Shellcode Detected",
+            "Suspicious Filename",
+            "Trend Micro",
+        ] {
+            assert!(
+                category_label_zh(category).is_some(),
+                "missing Chinese label for {category:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn category_lookup_is_case_insensitive_and_accepts_slug_form() {
+        assert_eq!(
+            category_label_zh("Web Application Attack"),
+            Some("Web 应用攻击")
+        );
+        assert_eq!(
+            category_label_zh("web application attack"),
+            Some("Web 应用攻击")
+        );
+        assert_eq!(
+            category_label_zh("web-application-attack"),
+            Some("Web 应用攻击")
+        );
+        assert_eq!(
+            category_label_zh("WEB_APPLICATION_ATTACK"),
+            Some("Web 应用攻击")
+        );
+        assert_eq!(category_label_zh("attempted-recon"), Some("尝试侦察"));
+        assert_eq!(category_label_zh("  Attempted   Recon  "), Some("尝试侦察"));
+        assert_eq!(category_label_zh("misc-activity"), Some("杂项活动"));
+    }
+
+    #[test]
+    fn unknown_or_empty_categories_return_none() {
+        assert_eq!(category_label_zh(""), None);
+        assert_eq!(category_label_zh("   "), None);
+        assert_eq!(category_label_zh("No Such Category"), None);
+        assert_eq!(category_label_zh("flow"), None);
+    }
 }

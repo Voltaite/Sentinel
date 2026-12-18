@@ -759,6 +759,11 @@ export interface components {
             asset_group: string;
             /** @description Suricata category (classtype). */
             category: string;
+            /**
+             * @description 告警分类的中文标签；未命中映射表或分类为空时为 `null`，前端回退英文原值。
+             * @example Web 应用攻击
+             */
+            category_zh?: string | null;
             /** @description Community ID flow hash. */
             community_id: string;
             /** @description Criticality of the asset the alert is about. */
@@ -822,6 +827,11 @@ export interface components {
              * @description Suricata signature id.
              */
             signature_id: number;
+            /**
+             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
             /**
              * Format: int32
              * @description Source ASN; 0 when unknown.
@@ -1735,6 +1745,11 @@ export interface components {
             severity: number;
             /** @description Rule description (`signature`). */
             signature: string;
+            /**
+             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
             /** @description Source address. */
             src_ip: string;
             /**

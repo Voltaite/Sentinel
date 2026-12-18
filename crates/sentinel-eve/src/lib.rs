@@ -38,8 +38,8 @@ mod parse;
 mod time;
 
 pub use classify::{
-    DEFAULT_CATEGORY_MAP, DEFAULT_MITRE_TACTIC_MAP, DEFAULT_TAG_MAP, EventType, EventTypeMap,
-    classify,
+    CATEGORY_ZH, DEFAULT_CATEGORY_MAP, DEFAULT_MITRE_TACTIC_MAP, DEFAULT_TAG_MAP, EventType,
+    EventTypeMap, category_label_zh, classify,
 };
 pub use error::ParseError;
 pub use model::{
