@@ -4206,6 +4206,15 @@
             "type": "string",
             "description": "Suricata action (`allowed`, `blocked`, ...)."
           },
+          "alert_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Number of alerts with the same sensor, signature, source address and\ndestination address within the list request's `from`/`to` window\n(all retained data when the window is omitted), including the alert\nitself. Only present on alert list items.",
+            "minimum": 0
+          },
           "alert_id": {
             "type": "string",
             "description": "Suricata alert id, stable across replays of the same capture. Rendered\nas a decimal string because the value is a full `u64` and JavaScript\nnumbers lose precision above 2^53.",
@@ -4369,6 +4378,13 @@
               "type": "string"
             },
             "description": "Rule `tag` metadata values."
+          },
+          "triage_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Persistent triage state: `open`, `acknowledged`, `closed` or\n`false_positive`. Only present on alert list items; alerts without a\nstored state are `open`."
           },
           "ts": {
             "type": "string",

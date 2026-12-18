@@ -747,6 +747,14 @@ export interface components {
             /** @description Suricata action (`allowed`, `blocked`, ...). */
             action: string;
             /**
+             * Format: int64
+             * @description Number of alerts with the same sensor, signature, source address and
+             *     destination address within the list request's `from`/`to` window
+             *     (all retained data when the window is omitted), including the alert
+             *     itself. Only present on alert list items.
+             */
+            alert_count?: number | null;
+            /**
              * @description Suricata alert id, stable across replays of the same capture. Rendered
              *     as a decimal string because the value is a full `u64` and JavaScript
              *     numbers lose precision above 2^53.
@@ -853,6 +861,12 @@ export interface components {
             src_port: number;
             /** @description Rule `tag` metadata values. */
             tags: string[];
+            /**
+             * @description Persistent triage state: `open`, `acknowledged`, `closed` or
+             *     `false_positive`. Only present on alert list items; alerts without a
+             *     stored state are `open`.
+             */
+            triage_status?: string | null;
             /**
              * @description Event time, UTC, microsecond precision.
              * @example 2026-12-14T03:04:05.123456Z

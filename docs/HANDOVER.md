@@ -171,7 +171,8 @@
   下载，需遵守 MaxMind/DB-IP 署名与许可；PLAN 旧 CC0 表述已注明过时。
 - **产品/功能边界**：WebUI 未消费 P4 新传感器字段、大 u64 number 精度限制、
   流量/事件页未做 UI、规则页版本历史/逐条 diff/本地覆盖缺口、`/alerts?q=`
-  忽略、关联四组/200 上限、列表不显示未打开 triage 状态；资产更新不回溯历史。
+  忽略、关联四组/200 上限、无按 triage 状态筛选、告警次数在无 `from`/`to` 时
+  按保留期聚合（失败显示“—”，见 `KNOWN_ISSUES.md`）；资产更新不回溯历史。
 - **安装/升级边界**：真实 root live systemd 安装/升级未实测（M4）；live-root
   路径为分步 check-then-use 残余竞态（受控维护窗口执行）；`upgrade-drill` 为
   pidfile 模式；迁移锁 300 秒窗口与破坏性迁移需 `--restore-backup --force`。

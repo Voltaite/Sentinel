@@ -1,6 +1,6 @@
 //! Alert list, detail, correlation groups, timeline and triage state.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use axum::Extension;
@@ -142,6 +142,17 @@ pub struct AlertItem {
     pub criticality: String,
     /// PCAP reference; empty when no capture was extracted.
     pub pcap_ref: String,
+    /// Persistent triage state: `open`, `acknowledged`, `closed` or
+    /// `false_positive`. Only present on alert list items; alerts without a
+    /// stored state are `open`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triage_status: Option<String>,
+    /// Number of alerts with the same sensor, signature, source address and
+    /// destination address within the list request's `from`/`to` window
+    /// (all retained data when the window is omitted), including the alert
+    /// itself. Only present on alert list items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_count: Option<u64>,
 }
 
 /// `GET /api/v1/alerts` response.
@@ -329,6 +340,18 @@ impl AlertRow {
             asset_group: self.asset_group,
             criticality: self.criticality,
             pcap_ref: self.pcap_ref,
+            triage_status: None,
+            alert_count: None,
+        }
+    }
+
+    /// Key used for the per-page occurrence count.
+    fn occurrence_key(&self) -> OccurrenceKey {
+        OccurrenceKey {
+            sensor_id: self.sensor_id.clone(),
+            signature_id: self.signature_id,
+            src_ip: self.raw_src(),
+            dest_ip: self.raw_dest(),
         }
     }
 
@@ -751,13 +774,58 @@ pub async fn list_alerts(
         None
     };
 
-    Ok(Json(AlertListResponse {
-        items: rows
-            .into_iter()
-            .map(|row| row.into_item(&state.labels))
-            .collect(),
-        next_cursor,
-    }))
+    // An empty page needs neither enrichment query.
+    let keys: Vec<OccurrenceKey> = rows.iter().map(AlertRow::occurrence_key).collect();
+    let counts = if rows.is_empty() {
+        Ok(HashMap::new())
+    } else {
+        match load_alert_counts(&state, &keys, filters.from, filters.to).await {
+            Ok(counts) => Ok(counts),
+            Err(reason) => {
+                // Occurrence counts are an optional enrichment: degrade to
+                // `alert_count: null` for the whole page (the UI shows "—")
+                // instead of failing the alert list. Only the fixed error
+                // class is logged; bound values and SQL are never logged.
+                tracing::warn!(
+                    target: "sentinel::api",
+                    reason,
+                    "failed to count alert occurrences; returning alert list without alert_count"
+                );
+                Err(reason)
+            }
+        }
+    };
+    let states = if rows.is_empty() {
+        HashMap::new()
+    } else {
+        let alert_ids: Vec<u64> = rows.iter().map(|row| row.alert_id).collect();
+        load_alert_states(state.auth.pool(), &alert_ids).await?
+    };
+
+    let mut items: Vec<AlertItem> = rows
+        .into_iter()
+        .map(|row| {
+            let alert_id = row.alert_id;
+            let mut item = row.into_item(&state.labels);
+            item.triage_status = Some(
+                states
+                    .get(&alert_id)
+                    .cloned()
+                    .unwrap_or_else(|| "open".to_owned()),
+            );
+            item
+        })
+        .collect();
+    let missing_counts = apply_alert_counts(&mut items, &keys, counts);
+    if missing_counts > 0 {
+        tracing::debug!(
+            target: "sentinel::api",
+            missing = missing_counts,
+            "alert occurrence aggregate omitted some page keys; using conservative count 1"
+        );
+    }
+
+    Ok(Json(AlertListResponse { items, next_cursor }))
 }
 
 /// One alert by id.
@@ -1222,6 +1290,235 @@ pub async fn set_alert_state_post(
     .await
 }
 
+// --- alert list enrichment ------------------------------------------------
+
+/// Identity used for the alert occurrence count: same sensor, signature,
+/// source address and destination address (ports, protocol and event type
+/// are ignored). Addresses are stored in ClickHouse form (IPv4-mapped IPv6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OccurrenceKey {
+    pub(crate) sensor_id: String,
+    pub(crate) signature_id: u32,
+    pub(crate) src_ip: String,
+    pub(crate) dest_ip: String,
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct OccurrenceRow {
+    sensor_id: String,
+    signature_id: u32,
+    src_ip: String,
+    dest_ip: String,
+    alert_count: u64,
+}
+
+/// Built occurrence aggregate query and its binds.
+#[derive(Debug, Clone)]
+pub(crate) struct OccurrenceQuery {
+    pub(crate) sql: String,
+    pub(crate) binds: Vec<Bind>,
+}
+
+/// Build one ClickHouse aggregate query counting every alert that shares a
+/// page row's `(sensor_id, signature_id, src_ip, dest_ip)` inside the list
+/// request's `from`/`to` window (an omitted bound adds no condition).
+///
+/// Only the time window is applied: other list filters (severity, signature,
+/// ports, ...) must not change the occurrence count. Duplicate page keys are
+/// collapsed into one predicate, while `sensor_id IN (...)` and
+/// `signature_id IN (...)` keep the primary-key prefix and `idx_sig` usable.
+///
+/// Cost: with a time window, ClickHouse prunes partitions via
+/// `PARTITION BY toDate(ts)` and granules via the `(sensor_id, ts)` sorting
+/// key; the address equality checks can use the `idx_src`/`idx_dst`
+/// bloom-filter indexes. Without `from`/`to` it scans the relevant sensors'
+/// partitions within the 180-day TTL, reading only
+/// `sensor_id`/`signature_id`/`src_ip`/`dest_ip`. This is a single aggregate
+/// query per list page, with no extra per-row queries.
+pub(crate) fn build_occurrence_query(
+    keys: &[OccurrenceKey],
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Option<OccurrenceQuery> {
+    let mut seen = HashSet::new();
+    let unique_keys: Vec<&OccurrenceKey> = keys.iter().filter(|key| seen.insert(*key)).collect();
+    if unique_keys.is_empty() {
+        return None;
+    }
+
+    let mut conditions: Vec<String> = Vec::new();
+    let mut binds: Vec<Bind> = Vec::new();
+    if let Some(from) = from {
+        conditions.push("ts >= fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
+        binds.push(Bind::Micros(from.timestamp_micros()));
+    }
+    if let Some(to) = to {
+        conditions.push("ts < fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
+        binds.push(Bind::Micros(to.timestamp_micros()));
+    }
+
+    let sensors: BTreeSet<&str> = unique_keys
+        .iter()
+        .map(|key| key.sensor_id.as_str())
+        .collect();
+    let placeholders = vec!["?"; sensors.len()].join(", ");
+    conditions.push(format!("sensor_id IN ({placeholders})"));
+    binds.extend(
+        sensors
+            .into_iter()
+            .map(|sensor| Bind::Text(sensor.to_owned())),
+    );
+
+    let signatures: BTreeSet<u32> = unique_keys.iter().map(|key| key.signature_id).collect();
+    let placeholders = vec!["?"; signatures.len()].join(", ");
+    conditions.push(format!("signature_id IN ({placeholders})"));
+    binds.extend(signatures.into_iter().map(Bind::U32));
+
+    let mut key_clauses = Vec::with_capacity(unique_keys.len());
+    for key in unique_keys {
+        key_clauses.push(
+            "(sensor_id = ? AND signature_id = ? AND alerts.src_ip = toIPv6(?) \
+             AND alerts.dest_ip = toIPv6(?))"
+                .to_owned(),
+        );
+        binds.push(Bind::Text(key.sensor_id.clone()));
+        binds.push(Bind::U32(key.signature_id));
+        binds.push(Bind::Text(key.src_ip.clone()));
+        binds.push(Bind::Text(key.dest_ip.clone()));
+    }
+    conditions.push(format!("({})", key_clauses.join(" OR ")));
+
+    let sql = format!(
+        "SELECT sensor_id, signature_id, toString(src_ip) AS src_ip, \
+         toString(dest_ip) AS dest_ip, count() AS alert_count FROM alerts \
+         WHERE {} GROUP BY sensor_id, signature_id, src_ip, dest_ip",
+        conditions.join(" AND ")
+    );
+    Some(OccurrenceQuery { sql, binds })
+}
+
+/// Apply per-page occurrence counts to the list items.
+///
+/// `Ok(counts)` fills `alert_count` in place, using a conservative value of `1`
+/// for a key missing from the aggregate (a row is always part of its own
+/// count) and returns how many rows used that fallback. `Err` leaves every
+/// `alert_count` as `None` so the list still renders when the optional count
+/// query fails.
+pub(crate) fn apply_alert_counts<E>(
+    items: &mut [AlertItem],
+    keys: &[OccurrenceKey],
+    counts: Result<HashMap<OccurrenceKey, u64>, E>,
+) -> usize {
+    match counts {
+        Ok(counts) => {
+            let mut missing = 0;
+            for (item, key) in items.iter_mut().zip(keys) {
+                match counts.get(key) {
+                    Some(&count) => item.alert_count = Some(count),
+                    None => {
+                        item.alert_count = Some(1);
+                        missing += 1;
+                    }
+                }
+            }
+            missing
+        }
+        Err(_) => {
+            for item in items {
+                item.alert_count = None;
+            }
+            0
+        }
+    }
+}
+
+/// Count occurrences for every key on an alert-list page in one query.
+///
+/// Errors are reduced to a fixed reason string so callers can log why the
+/// optional enrichment failed without exposing SQL or bound addresses/ids.
+async fn load_alert_counts(
+    state: &AppState,
+    keys: &[OccurrenceKey],
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<HashMap<OccurrenceKey, u64>, &'static str> {
+    let Some(built) = build_occurrence_query(keys, from, to) else {
+        return Ok(HashMap::new());
+    };
+    let query = bind_all(state.store.client().query(&built.sql), built.binds);
+    let rows = match tokio::time::timeout(
+        super::query_timeout(state),
+        query.fetch_all::<OccurrenceRow>(),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(clickhouse::error::Error::Network(_))) => {
+            return Err("ClickHouse is unreachable");
+        }
+        Ok(Err(clickhouse::error::Error::TimedOut)) => return Err("ClickHouse timed out"),
+        Ok(Err(_)) => return Err("ClickHouse rejected the occurrence count query"),
+        Err(_) => return Err("occurrence count query timed out"),
+    };
+    let mut counts = HashMap::with_capacity(rows.len());
+    for row in rows {
+        counts.insert(
+            OccurrenceKey {
+                sensor_id: row.sensor_id,
+                signature_id: row.signature_id,
+                src_ip: row.src_ip,
+                dest_ip: row.dest_ip,
+            },
+            row.alert_count,
+        );
+    }
+    Ok(counts)
+}
+
+/// Batch-read persistent triage states for one alert-list page.
+///
+/// A page holds at most 500 rows, well under SQLite's bound-variable limit,
+/// so the whole page is read with one `IN (...)` query. Alerts without an
+/// `alert_state` row default to `open`.
+pub(crate) async fn load_alert_states(
+    pool: &sqlx::SqlitePool,
+    alert_ids: &[u64],
+) -> Result<HashMap<u64, String>, ApiError> {
+    let unique_ids: BTreeSet<u64> = alert_ids.iter().copied().collect();
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<String> = unique_ids.iter().map(u64::to_string).collect();
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql =
+        format!("SELECT alert_id, status FROM alert_state WHERE alert_id IN ({placeholders})");
+    // The only dynamic part is the `?` placeholder list; ids are bound values.
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for id in &ids {
+        query = query.bind(id);
+    }
+    let rows = query
+        .fetch_all(pool)
+        .await
+        .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+    let mut states: HashMap<u64, String> = unique_ids
+        .into_iter()
+        .map(|id| (id, "open".to_owned()))
+        .collect();
+    for row in rows {
+        let alert_id: String = row
+            .try_get("alert_id")
+            .map_err(|err| ApiError::internal("failed to read alert_state.alert_id", &err))?;
+        let status: String = row
+            .try_get("status")
+            .map_err(|err| ApiError::internal("failed to read alert_state.status", &err))?;
+        if let Ok(id) = alert_id.parse::<u64>() {
+            states.insert(id, status);
+        }
+    }
+    Ok(states)
+}
+
 // --- query helpers --------------------------------------------------------
 
 /// Load the current asset inventory for `asset_group` resolution.
@@ -1606,9 +1903,8 @@ mod tests {
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
     }
 
-    #[test]
-    fn alert_items_include_rule_source_and_direction() {
-        let row = AlertRow {
+    fn sample_alert_row() -> AlertRow {
+        AlertRow {
             ts: DateTime::from_timestamp(1_766_000_000, 0).unwrap(),
             sensor_id: "sensor-a".to_owned(),
             alert_id: 18_446_744_073_709_551_615,
@@ -1643,14 +1939,235 @@ mod tests {
             asset_group: String::new(),
             criticality: String::new(),
             pcap_ref: String::new(),
-        };
-        let value = serde_json::to_value(row.into_item(&SignatureLabels::empty())).unwrap();
+        }
+    }
+
+    #[test]
+    fn alert_items_include_rule_source_and_direction() {
+        let value =
+            serde_json::to_value(sample_alert_row().into_item(&SignatureLabels::empty())).unwrap();
         assert_eq!(value["rule_source"], "local");
         assert_eq!(value["rule_direction"], "to_server");
         assert_eq!(value["alert_id"], "18446744073709551615");
         assert_eq!(value["flow_id"], "1234567890123456789");
         assert_eq!(value["signature_zh"], serde_json::Value::Null);
         assert_eq!(value["category_zh"], serde_json::Value::Null);
+        // Non-list endpoints leave the list-only fields unset: they must not
+        // appear on the wire at all.
+        assert!(value.get("triage_status").is_none(), "{value}");
+        assert!(value.get("alert_count").is_none(), "{value}");
+    }
+
+    #[test]
+    fn list_only_fields_serialize_when_set() {
+        let mut item = sample_alert_row().into_item(&SignatureLabels::empty());
+        item.triage_status = Some("acknowledged".to_owned());
+        item.alert_count = Some(7);
+        let value = serde_json::to_value(&item).unwrap();
+        assert_eq!(value["triage_status"], "acknowledged");
+        assert_eq!(value["alert_count"], 7);
+        assert!(value["alert_count"].is_u64(), "{value}");
+        assert_eq!(value["alert_id"], "18446744073709551615");
+        assert_eq!(value["flow_id"], "1234567890123456789");
+    }
+
+    #[test]
+    fn apply_alert_counts_degrades_all_rows_to_none_on_error() {
+        let mut items = vec![
+            sample_alert_row().into_item(&SignatureLabels::empty()),
+            sample_alert_row().into_item(&SignatureLabels::empty()),
+        ];
+        items[0].alert_count = Some(9);
+        items[1].alert_count = Some(9);
+        let keys = vec![
+            occurrence_key("sensor-a", 9001, "::ffff:10.0.0.1", "::ffff:10.0.0.2"),
+            occurrence_key("sensor-b", 9002, "::ffff:10.0.0.3", "::ffff:10.0.0.4"),
+        ];
+
+        let mut counts = HashMap::new();
+        counts.insert(keys[0].clone(), 2);
+        let missing = apply_alert_counts(&mut items, &keys, Ok::<_, ()>(counts));
+        assert_eq!(missing, 1);
+        assert_eq!(items[0].alert_count, Some(2));
+        // Missing key: conservative lower bound 1.
+        assert_eq!(items[1].alert_count, Some(1));
+
+        let missing = apply_alert_counts(&mut items, &keys, Err(()));
+        assert_eq!(missing, 0);
+        assert_eq!(items[0].alert_count, None);
+        assert_eq!(items[1].alert_count, None);
+        let value = serde_json::to_value(&items[0]).unwrap();
+        assert!(value.get("alert_count").is_none(), "{value}");
+    }
+
+    #[test]
+    fn occurrence_query_handles_a_full_page_of_five_hundred_keys() {
+        let from = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
+        let to = DateTime::from_timestamp(1_766_003_600, 0).unwrap();
+        let keys: Vec<OccurrenceKey> = (0..500_u32)
+            .map(|index| {
+                occurrence_key(
+                    "sensor-a",
+                    9001,
+                    &format!("2001:0db8:0000:{index:04x}:0000:0000:0000:0001"),
+                    &format!("2001:0db8:0001:{index:04x}:0000:0000:0000:0002"),
+                )
+            })
+            .collect();
+        let built = build_occurrence_query(&keys, Some(from), Some(to)).unwrap();
+        assert!(
+            built.sql.len() < 128 * 1024,
+            "500-key SQL grew unexpectedly: {} bytes",
+            built.sql.len()
+        );
+        assert_eq!(built.sql.matches('?').count(), built.binds.len());
+        // time x2, sensor x1, signature x1, 4 binds per key
+        assert_eq!(built.binds.len(), 2 + 1 + 1 + 4 * 500);
+        assert_eq!(built.sql.matches("alerts.dest_ip = toIPv6(?)").count(), 500);
+    }
+
+    fn bind_repr(bind: &Bind) -> String {
+        match bind {
+            Bind::Micros(value) => format!("micros:{value}"),
+            Bind::U64(value) => format!("u64:{value}"),
+            Bind::U32(value) => format!("u32:{value}"),
+            Bind::U16(value) => format!("u16:{value}"),
+            Bind::U8(value) => format!("u8:{value}"),
+            Bind::Text(value) => format!("text:{value}"),
+        }
+    }
+
+    fn occurrence_key(sensor: &str, signature_id: u32, src: &str, dst: &str) -> OccurrenceKey {
+        OccurrenceKey {
+            sensor_id: sensor.to_owned(),
+            signature_id,
+            src_ip: src.to_owned(),
+            dest_ip: dst.to_owned(),
+        }
+    }
+
+    #[test]
+    fn occurrence_query_uses_the_time_window_and_dedupes_keys() {
+        let from = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
+        let to = DateTime::from_timestamp(1_766_003_600, 0).unwrap();
+        let keys = vec![
+            occurrence_key("sensor-b", 9002, "::ffff:10.0.0.2", "::ffff:10.0.0.9"),
+            occurrence_key("sensor-a", 9001, "::ffff:10.0.0.1", "::ffff:10.0.0.2"),
+            // Duplicate key: collapsed into one predicate.
+            occurrence_key("sensor-a", 9001, "::ffff:10.0.0.1", "::ffff:10.0.0.2"),
+        ];
+        let built = build_occurrence_query(&keys, Some(from), Some(to)).unwrap();
+        assert!(built.sql.contains(
+            "ts >= fromUnixTimestamp64Micro(?, 'UTC') AND ts < fromUnixTimestamp64Micro(?, 'UTC')"
+        ));
+        assert!(built.sql.contains("sensor_id IN (?, ?)"));
+        assert!(built.sql.contains("signature_id IN (?, ?)"));
+        assert_eq!(built.sql.matches("alerts.src_ip = toIPv6(?)").count(), 2);
+        assert!(
+            built
+                .sql
+                .contains("GROUP BY sensor_id, signature_id, src_ip, dest_ip")
+        );
+        assert!(built.sql.contains("count() AS alert_count"));
+        let binds: Vec<String> = built.binds.iter().map(bind_repr).collect();
+        assert_eq!(
+            binds,
+            vec![
+                format!("micros:{}", from.timestamp_micros()),
+                format!("micros:{}", to.timestamp_micros()),
+                "text:sensor-a".to_owned(),
+                "text:sensor-b".to_owned(),
+                "u32:9001".to_owned(),
+                "u32:9002".to_owned(),
+                // Key predicates follow first-seen order (sensor-b then sensor-a).
+                "text:sensor-b".to_owned(),
+                "u32:9002".to_owned(),
+                "text:::ffff:10.0.0.2".to_owned(),
+                "text:::ffff:10.0.0.9".to_owned(),
+                "text:sensor-a".to_owned(),
+                "u32:9001".to_owned(),
+                "text:::ffff:10.0.0.1".to_owned(),
+                "text:::ffff:10.0.0.2".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn occurrence_query_without_time_bounds_adds_no_time_condition() {
+        let keys = vec![occurrence_key(
+            "sensor-a",
+            9001,
+            "::ffff:10.0.0.1",
+            "::ffff:10.0.0.2",
+        )];
+        let built = build_occurrence_query(&keys, None, None).unwrap();
+        assert!(
+            built
+                .sql
+                .starts_with("SELECT sensor_id, signature_id, toString(src_ip) AS src_ip")
+        );
+        assert!(
+            built
+                .sql
+                .contains(" FROM alerts WHERE sensor_id IN (?) AND signature_id IN (?) AND (")
+        );
+        assert!(!built.sql.contains("ts >="), "{}", built.sql);
+        assert!(!built.sql.contains("ts <"), "{}", built.sql);
+        let binds: Vec<String> = built.binds.iter().map(bind_repr).collect();
+        assert_eq!(
+            binds,
+            vec![
+                "text:sensor-a".to_owned(),
+                "u32:9001".to_owned(),
+                "text:sensor-a".to_owned(),
+                "u32:9001".to_owned(),
+                "text:::ffff:10.0.0.1".to_owned(),
+                "text:::ffff:10.0.0.2".to_owned(),
+            ]
+        );
+
+        // Only the lower bound present.
+        let from = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
+        let built = build_occurrence_query(&keys, Some(from), None).unwrap();
+        assert!(
+            built
+                .sql
+                .contains("ts >= fromUnixTimestamp64Micro(?, 'UTC')")
+        );
+        assert!(!built.sql.contains("ts <"), "{}", built.sql);
+        assert!(matches!(
+            &built.binds[0],
+            Bind::Micros(value) if *value == from.timestamp_micros()
+        ));
+
+        assert!(build_occurrence_query(&[], None, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn alert_state_batch_read_defaults_missing_to_open() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        for (alert_id, status) in [("2001", "acknowledged"), ("2002", "closed")] {
+            sqlx::query("INSERT INTO alert_state (id, alert_id, status) VALUES (?, ?, ?)")
+                .bind(format!("state-{alert_id}"))
+                .bind(alert_id)
+                .bind(status)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        let states = load_alert_states(store.pool(), &[2001, 2002, 9999, 2001])
+            .await
+            .unwrap();
+        assert_eq!(states.get(&2001).map(String::as_str), Some("acknowledged"));
+        assert_eq!(states.get(&2002).map(String::as_str), Some("closed"));
+        assert_eq!(states.get(&9999).map(String::as_str), Some("open"));
+        assert_eq!(states.len(), 3);
+
+        let empty = load_alert_states(store.pool(), &[]).await.unwrap();
+        assert!(empty.is_empty());
     }
 
     #[test]
