@@ -7,11 +7,18 @@
 	} from '$lib/settings/labels';
 	import {
 		PASSWORD_FIELD_KEY,
+		RULE_AUTH_KEY_INTENT_LABELS,
 		SETTINGS_FIELDS,
 		SETTINGS_GROUPS,
 		buildPatch,
 		dirtyFieldsByGroup,
 		fieldsForGroup,
+		resetDraftToInitial,
+		ruleAuthKeyClearChecked,
+		ruleAuthKeyFieldKey,
+		ruleAuthKeyIntent,
+		ruleAuthKeySlot,
+		ruleAuthKeyValue,
 		settingsToDraft,
 		type FieldValue,
 		type FormFieldKey,
@@ -50,7 +57,8 @@
 
 	let preview = $derived(
 		buildPatch(initial, draft, {
-			passwordConfigured: settings.storage_clickhouse_password_configured
+			passwordConfigured: settings.storage_clickhouse_password_configured,
+			ruleSources: settings.rule_sources
 		})
 	);
 	let dirtyCount = $derived(preview.changed.length);
@@ -82,15 +90,30 @@
 		onClearFieldError?.(PASSWORD_FIELD_KEY);
 	}
 
+	function setRuleAuthKeyValue(sourceName: string, value: string): void {
+		draft.ruleAuthKeyValues[ruleAuthKeySlot(sourceName)] = value;
+		onClearFieldError?.(ruleAuthKeyFieldKey(sourceName));
+	}
+
+	function setRuleAuthKeyClear(sourceName: string, clear: boolean): void {
+		const slot = ruleAuthKeySlot(sourceName);
+		draft.ruleAuthKeyClear[slot] = clear;
+		if (clear) draft.ruleAuthKeyValues[slot] = '';
+		onClearFieldError?.(ruleAuthKeyFieldKey(sourceName));
+	}
+
 	function resetDraft(): void {
 		if (stale && onResetToLatest) {
 			onResetToLatest();
 			return;
 		}
-		draft = { fields: { ...initial.fields }, passwordMode: 'keep', passwordValue: '' };
+		draft = resetDraftToInitial(initial);
 		submitAttempted = false;
 		for (const field of SETTINGS_FIELDS) onClearFieldError?.(field.key);
 		onClearFieldError?.(PASSWORD_FIELD_KEY);
+		for (const source of settings.rule_sources) {
+			onClearFieldError?.(ruleAuthKeyFieldKey(source.name));
+		}
 	}
 
 	function fieldError(key: string): string | undefined {
@@ -108,8 +131,18 @@
 		await onSave(preview.patch);
 	}
 
-	const fieldHelpId = (key: string): string => `${key}-help`;
-	const fieldErrorId = (key: string): string => `${key}-error`;
+	function fieldIdPart(key: string): string {
+		if (/^[A-Za-z0-9_-]+$/.test(key)) return key;
+		let encoded = '';
+		for (const char of key) {
+			const code = char.codePointAt(0) ?? 0;
+			encoded += /^[A-Za-z0-9-]$/.test(char) ? char : `_${code.toString(16)}_`;
+		}
+		return `enc-${encoded}`;
+	}
+
+	const fieldHelpId = (key: string): string => `field-${fieldIdPart(key)}-help`;
+	const fieldErrorId = (key: string): string => `field-${fieldIdPart(key)}-error`;
 </script>
 
 <form class="min-w-0 space-y-3" onsubmit={(event) => void handleSubmit(event)} novalidate>
@@ -402,36 +435,123 @@
 
 					{#if group.id === 'rules'}
 						<div class="min-w-0 rounded-md border border-slate-200 bg-slate-50/60 p-3 text-xs md:col-span-2 xl:col-span-3">
-							<h4 class="font-medium text-slate-800">规则源（只读展示）</h4>
+							<h4 class="font-medium text-slate-800">规则源</h4>
 							<p class="mt-0.5 text-[11px] text-slate-500">
-								GET /settings 返回规则源摘要；PATCH 契约不包含 rules.sources，增删改规则源需通过导入配置 TOML
-								完成。auth_key 只返回是否已配置，不回显值。
+								规则源 URL 与启停为只读，增删改规则源需通过导入配置 TOML 完成。Auth-Key 为
+								write-only：已保存值不会回显，留空保持不变；填写新值表示设置/覆盖（不能输入
+								***），勾选清除会发送 ""（空串）。
 							</p>
 							{#if settings.rule_sources.length === 0}
 								<p class="mt-2 text-[11px] text-slate-500">暂无配置的规则源。</p>
 							{:else}
-								<ul class="mt-2 divide-y divide-slate-200 rounded-md border border-slate-200 bg-white">
+								<ul
+									aria-label="规则源列表"
+									class="mt-2 divide-y divide-slate-200 rounded-md border border-slate-200 bg-white"
+								>
 									{#each settings.rule_sources as source (source.name)}
-										<li class="flex min-w-0 flex-wrap items-start justify-between gap-2 px-2.5 py-2">
-											<div class="min-w-0">
-												<p class="font-medium text-slate-800">{source.name}</p>
-												<p class="break-all font-mono text-[10px] text-slate-400">{source.url}</p>
+										{@const fieldKey = ruleAuthKeyFieldKey(source.name)}
+										{@const error = fieldError(fieldKey)}
+										{@const intent = ruleAuthKeyIntent(source, draft)}
+										{@const clearChecked = ruleAuthKeyClearChecked(draft, source.name)}
+										<li class="min-w-0 px-2.5 py-2">
+											<div class="flex min-w-0 flex-wrap items-start justify-between gap-2">
+												<div class="min-w-0">
+													<p class="font-medium text-slate-800">{source.name}</p>
+													<p class="break-all font-mono text-[10px] text-slate-400">{source.url}</p>
+												</div>
+												<div class="flex shrink-0 flex-wrap items-center gap-1.5">
+													<span
+														class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 {source.enabled
+															? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+															: 'bg-slate-100 text-slate-600 ring-slate-200'}"
+													>
+														{source.enabled ? '已启用' : '已禁用'}
+													</span>
+													<span
+														class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 {source.auth_key_configured
+															? 'bg-sky-50 text-sky-700 ring-sky-200'
+															: 'bg-slate-100 text-slate-600 ring-slate-200'}"
+														aria-label={`Auth-Key 状态：${source.auth_key_configured ? '已配置' : '未配置'}`}
+													>
+														{source.auth_key_configured ? '已配置' : '未配置'}
+													</span>
+													<span
+														class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 {intent === 'set'
+															? 'bg-sky-50 text-sky-700 ring-sky-200'
+															: intent === 'clear'
+																? 'bg-amber-50 text-amber-700 ring-amber-200'
+																: 'bg-slate-100 text-slate-600 ring-slate-200'}"
+														data-rule-auth-key-intent={intent}
+													>
+														{RULE_AUTH_KEY_INTENT_LABELS[intent]}
+													</span>
+												</div>
 											</div>
-											<div class="flex shrink-0 flex-wrap items-center gap-1.5">
-												<span
-													class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 {source.enabled
-														? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
-														: 'bg-slate-100 text-slate-600 ring-slate-200'}"
-												>
-													{source.enabled ? '已启用' : '已禁用'}
-												</span>
-												<span
-													class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 {source.auth_key_configured
-														? 'bg-sky-50 text-sky-700 ring-sky-200'
-														: 'bg-slate-100 text-slate-600 ring-slate-200'}"
-												>
-													{source.auth_key_configured ? 'auth_key 已配置' : 'auth_key 未配置'}
-												</span>
+											<div class="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+												<div class="min-w-0">
+													<label class="block min-w-0">
+														<span class="block text-[11px] font-medium text-slate-700">
+															Auth-Key（write-only，留空保持不变）
+														</span>
+														<input
+															type="password"
+															autocomplete="new-password"
+															class="mt-1 w-full min-w-0 rounded-md border bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 {error
+																? 'border-red-300'
+																: 'border-slate-300'}"
+															aria-label={`规则源 ${source.name} Auth-Key`}
+															placeholder={clearChecked
+																? '已勾选清除，输入已禁用'
+																: source.auth_key_configured
+																	? '留空保持不变；输入新值设置或覆盖'
+																	: '输入 Auth-Key 以设置'}
+															value={ruleAuthKeyValue(draft, source.name)}
+															oninput={(event) =>
+																setRuleAuthKeyValue(source.name, event.currentTarget.value)}
+															disabled={disabled || saving || clearChecked}
+															aria-invalid={error ? 'true' : undefined}
+															aria-describedby={error ? fieldErrorId(fieldKey) : undefined}
+														/>
+													</label>
+													{#if error}
+														<span
+															id={fieldErrorId(fieldKey)}
+															class="mt-1 block text-[11px] text-red-600"
+															role="alert"
+														>
+															{error}
+														</span>
+													{/if}
+												</div>
+												<div class="min-w-0">
+													<label
+														class="inline-flex items-start gap-1.5 {source.auth_key_configured
+															? ''
+															: 'opacity-60'}"
+													>
+														<input
+															type="checkbox"
+															class="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-sky-600"
+															aria-label={`清除规则源 ${source.name} 的 Auth-Key`}
+															checked={clearChecked}
+															onchange={(event) =>
+																setRuleAuthKeyClear(source.name, event.currentTarget.checked)}
+															disabled={disabled || saving || !source.auth_key_configured}
+														/>
+														<span class="min-w-0">
+															<span class="block font-medium text-slate-700">清除该源 Auth-Key</span>
+															<span class="mt-0.5 block text-[10px] leading-snug text-slate-500">
+																{#if !source.auth_key_configured}
+																	当前未配置 Auth-Key，无可清除的值；填写新值可设置。
+																{:else if clearChecked}
+																	将发送 <code class="font-mono">""</code>（空串）清除已保存的 Auth-Key；应用后生效。
+																{:else}
+																	已配置；勾选后本次发送 <code class="font-mono">""</code>（空串）清除，取消勾选可改为输入新值。
+																{/if}
+															</span>
+														</span>
+													</label>
+												</div>
 											</div>
 										</li>
 									{/each}

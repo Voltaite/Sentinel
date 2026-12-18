@@ -111,6 +111,15 @@ describe('localizeDiffNote', () => {
 		expect(localizeDiffNote('# secret rules.sources.et_open.auth_key: cleared')).toContain(
 			'将清除'
 		);
+		const namedKey = localizeDiffNote(
+			'# secret rules.sources.abuse.ch/feodotracker.auth_key: updated (***)'
+		);
+		expect(namedKey).toContain('规则源 Auth-Key（密钥）');
+		expect(namedKey).toContain('rules.sources.abuse.ch/feodotracker.auth_key');
+		expect(namedKey).toContain('已更新（值脱敏为 ***）');
+		const slashKey = localizeDiffNote('# secret rules.sources.et/open.auth_key: cleared');
+		expect(slashKey).toContain('规则源 Auth-Key（密钥）');
+		expect(slashKey).toContain('将清除');
 		expect(localizeDiffNote('# rollback restores non-secret configuration only; stored secret values are kept')).toBe(
 			'回滚只恢复非敏感配置，已保存的密钥值保持不变'
 		);

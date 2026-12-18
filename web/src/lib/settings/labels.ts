@@ -129,6 +129,13 @@ export function configKeyLabel(key: string): string {
 		const mapped = CONFIG_KEY_LABELS[`rules.sources.${indexedSource[1]}`];
 		if (mapped) return mapped;
 	}
+	// Diff/secret notes name the source directly, e.g.
+	// `rules.sources.abuse.ch/feodotracker.auth_key`.
+	const namedSource = /^rules\.sources\.(.+)\.([a-z_]+)$/.exec(trimmed);
+	if (namedSource) {
+		const mapped = CONFIG_KEY_LABELS[`rules.sources.${namedSource[2]}`];
+		if (mapped) return mapped;
+	}
 	return trimmed;
 }
 
