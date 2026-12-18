@@ -66,6 +66,7 @@ export default async function globalTeardown(): Promise<void> {
 	for (const pid of state?.pids ?? []) pids.add(pid);
 	if (state?.auth?.pid) pids.add(state.auth.pid);
 	if (state?.open?.pid) pids.add(state.open.pid);
+	if (state?.rules?.pid) pids.add(state.rules.pid);
 	let stopped = 0;
 	for (const pid of pids) {
 		const error = await withRetries(`stop pid ${pid}`, 3, () => stopProcess(pid));

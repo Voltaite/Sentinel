@@ -57,6 +57,22 @@ export function syslogHostInput(page: Page) {
 	return page.locator('label').filter({ hasText: 'syslog.host' }).locator('input').first();
 }
 
+export function ruleSourceRow(page: Page, name: string) {
+	return page
+		.getByRole('list', { name: '规则源列表' })
+		.getByRole('listitem')
+		.filter({ hasText: name })
+		.first();
+}
+
+export function ruleSourceAuthKeyInput(page: Page, name: string) {
+	return page.getByLabel(`规则源 ${name} Auth-Key`);
+}
+
+export function ruleSourceClearCheckbox(page: Page, name: string) {
+	return ruleSourceRow(page, name).getByLabel(`清除规则源 ${name} 的 Auth-Key`);
+}
+
 export async function saveSettingsDraft(page: Page): Promise<void> {
 	const button = page.getByRole('button', { name: '保存草稿（PATCH）' });
 	await expect(button).toBeEnabled();
