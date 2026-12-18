@@ -2096,3 +2096,45 @@
   `cargo test --workspace` 的 `force_cleanup_guard_rejects_dangerous_directories`
   与 `reads_are_open_to_every_role_and_settings_are_admin_only` 受宿主环境影响；
   本次未修改这两个测试，干净环境/CI 预期通过。
+## 中文界面与签名/分类中文映射（A 层字典 + B 层映射，已完成切片）
+
+- **A 层分类中文表**：`crates/sentinel-eve/src/classify.rs` 新增 `CATEGORY_ZH` 与
+  `category_label_zh`，覆盖内置 `DEFAULT_CATEGORY_MAP` 全部类别及常见 ET
+  classtype/slug；键按 ASCII 小写、`-`/`_` 与连续空白折叠归一化。告警/事件 API
+  新增 `category_zh`（未命中为 `null`，前端回退英文原值）。WebUI 前端字典覆盖
+  `action`、`rule_direction`、`criticality` 与 MITRE 战术/技术 ID；未收录值透传。
+- **B 层签名映射**：SQLite migration
+  `crates/sentinel/migrations/sqlite/0005_signature_labels.sql` 新增
+  `signature_labels(id, signature_id, signature, label_zh, source, created_at,
+  updated_at, UNIQUE(signature_id, signature))` 与标记表
+  `signature_label_meta`；命中要求 SID 与签名原文完全一致。种子
+  `deploy/labels/signature_zh.tsv`（UTF-8/制表符三列，67 条：本地 3、fixtures 4、
+  E2E 5、常见 ET 55）由 `crates/sentinel/src/labels.rs` 编译内嵌。首次迁移或升级后
+  `ensure_seed_imported`：无标记且表空时导入种子；无标记但已有行时保留并补标记；
+  已有标记后清空不回灌。`serve` 启动加载整表到 `ArcSwap` 并每 15 秒重读热替换（改
+  表/删行/`clear` ≤15s 生效），`rules update/rollback` 不触碰该表。CLI
+  `sentinel labels import [--file PATH] [--overwrite]`（默认 INSERT OR IGNORE 不覆盖，
+  `--overwrite` 更新）、`labels list [--json]`、`labels clear [--source
+  seed|manual|import]`（无 `--source` 清空全表且不可恢复）。
+- **API 展示**：告警 `AlertItem` 返回 `signature_zh`/`category_zh`；驾驶舱
+  `RecentEvent` 只返回 `signature_zh`；时间线不在条目里返回这两个字段，只在
+  `summary` 中为告警使用中文签名（未命中回退英文原文）。中文时间线模板含
+  `flow_state_label_zh`（`new`/`established`/`open`/`closed`/`rejected`/
+  `bypassed`/`local_bypass` 映射中文，空/未列值原样保留），协议/域名/CVE/原始签名等
+  保留原值。
+- **低风险加固**：`parse_tsv` 拒绝 SID > `u32::MAX` 及字段 NUL/控制字符，限制输入
+  ≤4 MiB、≤10000 行并新增测试；修正 `store/sqlite.rs` 表清单注释；去掉
+  `classify.rs` 指向私有函数的 rustdoc 链接（`cargo doc -p sentinel-eve --no-deps`
+  无 rustdoc 警告）。
+- **文档**：`docs/ADMIN.md` §2.4（表结构/种子/CLI/热生效/覆盖范围）、
+  `docs/RUNBOOK.md` §6.3 命令与 §6.4 排障步骤、`docs/USER.md` 中文化与回退说明、
+  `deploy/labels/README.md`、`docs/CHANGELOG.md` 未发布条目；未改历史验收记录与
+  `docs/PLAN.md`。
+- **验证（2026-12-18，sentinel-dev 隔离 tmpfs /var/lib/sentinel）**：
+  `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D
+  warnings && cargo test --workspace` 退出码 0（21 个 test result，合计 575 passed /
+  0 failed / 15 ignored）；`signature_labels` 14 tests passed；
+  `api::alerts::tests::timeline_summaries_use_the_chinese_templates` 通过。
+- **已知缺口/未验证**：live ClickHouse 测试未跑（workspace 中 15 ignored）；15 秒
+  刷新循环无墙钟计时测试（仅单测 `refresh` 换入/删除与 CLI/API 集成覆盖）；种子中
+  ET 条目未联网与上游规则原文逐条核对；前端切片并行修改 `web/`，不在本切片验证范围。
