@@ -66,10 +66,14 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/health", get(system::health))
         .route("/sensor", get(system::sensor))
         .route("/alerts", get(alerts::list_alerts))
+        .route("/alerts/timeseries", get(alerts::alert_timeseries))
+        .route("/alerts/batch-state", post(alerts::batch_set_alert_state))
         .route("/dashboard", get(dashboard::get_dashboard))
         .route("/alerts/{alert_id}", get(alerts::get_alert))
         .route("/alerts/{alert_id}/related", get(alerts::related_alerts))
         .route("/alerts/{alert_id}/timeline", get(alerts::alert_timeline))
+        .route("/alerts/{alert_id}/export", get(alerts::export_alert))
+        .route("/alerts/{alert_id}/raw", get(alerts::get_alert_raw))
         .route(
             "/alerts/{alert_id}/state",
             // PATCH is the documented verb; POST is kept for PLAN.md §7.4's
@@ -201,21 +205,30 @@ pub(crate) async fn timed<T>(
     let limit = query_timeout(state);
     match timeout(limit, work).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(clickhouse::error::Error::Network(err))) => {
-            tracing::warn!(
-                target: "sentinel::api",
-                "{what}: ClickHouse is unreachable: {err}"
-            );
-            Err(ApiError::unavailable("clickhouse is unavailable"))
-        }
-        Ok(Err(clickhouse::error::Error::TimedOut)) => Err(ApiError::unavailable(format!(
-            "{what}: ClickHouse timed out"
-        ))),
-        Ok(Err(err)) => Err(ApiError::internal(what, &err)),
+        Ok(Err(err)) => Err(clickhouse_error(what, err)),
         Err(_) => Err(ApiError::unavailable(format!(
             "{what} timed out after {} ms",
             limit.as_millis()
         ))),
+    }
+}
+
+/// Map a ClickHouse client error to the API envelope. Network failures and
+/// ClickHouse-side timeouts become 503 `unavailable`; other errors are 500
+/// with the detail logged only.
+pub(crate) fn clickhouse_error(what: &str, err: clickhouse::error::Error) -> ApiError {
+    match err {
+        clickhouse::error::Error::Network(err) => {
+            tracing::warn!(
+                target: "sentinel::api",
+                "{what}: ClickHouse is unreachable: {err}"
+            );
+            ApiError::unavailable("clickhouse is unavailable")
+        }
+        clickhouse::error::Error::TimedOut => {
+            ApiError::unavailable(format!("{what}: ClickHouse timed out"))
+        }
+        other => ApiError::internal(what, &other),
     }
 }
 
@@ -763,9 +776,13 @@ impl Modify for SecurityAddon {
         system::health,
         system::sensor,
         alerts::list_alerts,
+        alerts::alert_timeseries,
+        alerts::batch_set_alert_state,
         alerts::get_alert,
         alerts::related_alerts,
         alerts::alert_timeline,
+        alerts::export_alert,
+        alerts::get_alert_raw,
         alerts::get_alert_state,
         alerts::set_alert_state,
         alerts::set_alert_state_post,
@@ -826,6 +843,15 @@ impl Modify for SecurityAddon {
         alerts::TimelineEntry,
         alerts::AlertStateResponse,
         alerts::AlertStateRequest,
+        alerts::AlertBatchStateRequest,
+        alerts::AlertBatchStateResponse,
+        alerts::AlertTimeseriesResponse,
+        alerts::AlertTimeseriesPoint,
+        alerts::AlertSeverityCount,
+        alerts::AlertExportReport,
+        alerts::AlertExportRelated,
+        alerts::AlertExportPcap,
+        alerts::AlertRawResponse,
         dashboard::DashboardResponse,
         dashboard::DashboardWindow,
         dashboard::Workbench,
@@ -958,9 +984,13 @@ mod tests {
             "/api/v1/health",
             "/api/v1/sensor",
             "/api/v1/alerts",
+            "/api/v1/alerts/timeseries",
+            "/api/v1/alerts/batch-state",
             "/api/v1/alerts/{alert_id}",
             "/api/v1/alerts/{alert_id}/related",
             "/api/v1/alerts/{alert_id}/timeline",
+            "/api/v1/alerts/{alert_id}/export",
+            "/api/v1/alerts/{alert_id}/raw",
             "/api/v1/alerts/{alert_id}/state",
             "/api/v1/pcap",
             "/api/v1/pcap/{flow_id}",
@@ -1045,7 +1075,11 @@ mod tests {
                 "{schema}.flow_id must be a string"
             );
         }
-        for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
+        for path in [
+            "/api/v1/alerts",
+            "/api/v1/alerts/timeseries",
+            "/api/v1/dashboard",
+        ] {
             let params = doc["paths"][path]["get"]["parameters"]
                 .as_array()
                 .expect("parameters");
@@ -1063,6 +1097,50 @@ mod tests {
             assert_eq!(dst_port["schema"]["minimum"], 0);
             assert_eq!(dst_port["schema"]["maximum"], 65535);
         }
+        for path in ["/api/v1/alerts", "/api/v1/alerts/timeseries"] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters");
+            assert!(
+                params.iter().any(|parameter| parameter["name"] == "status"),
+                "{path} missing status"
+            );
+        }
+        let timeseries_params = doc["paths"]["/api/v1/alerts/timeseries"]["get"]["parameters"]
+            .as_array()
+            .expect("timeseries parameters");
+        let bucket = timeseries_params
+            .iter()
+            .find(|parameter| parameter["name"] == "bucket_seconds")
+            .expect("bucket_seconds parameter");
+        assert_eq!(bucket["schema"]["minimum"], 300);
+        assert_eq!(bucket["schema"]["maximum"], 300);
+        for field in ["triage_status", "assignee_id", "triage_updated_at"] {
+            assert!(
+                doc["components"]["schemas"]["AlertItem"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "AlertItem missing {field}"
+            );
+        }
+        assert!(
+            doc["components"]["schemas"]
+                .get("AlertBatchStateRequest")
+                .is_some(),
+            "missing AlertBatchStateRequest"
+        );
+        assert!(
+            doc["components"]["schemas"]
+                .get("AlertExportReport")
+                .is_some(),
+            "missing AlertExportReport"
+        );
+        assert!(
+            doc["components"]["schemas"]
+                .get("AlertRawResponse")
+                .is_some(),
+            "missing AlertRawResponse"
+        );
         let assert_string_param = |path: &str, method: &str, name: &str, location: &str| {
             let params = doc["paths"][path][method]["parameters"]
                 .as_array()

@@ -5,8 +5,10 @@
 		createSuppression,
 		deleteSuppression,
 		describeApiError,
+		downloadAlertExport,
 		downloadPcap,
 		getAlert,
+		getAlertRaw,
 		getAlertTimeline,
 		getRelatedAlerts,
 		listPcap,
@@ -21,6 +23,7 @@
 		type SuppressionMatchType
 	} from '$lib/api/client';
 	import {
+		alertExportFilename,
 		buildSuppressionRequest,
 		isValidMatchType,
 		pcapDownloadFilename,
@@ -101,6 +104,14 @@
 	let pcapError = $state<string | null>(null);
 	let pcapDownloadError = $state<string | null>(null);
 	let pcapDownloading = $state<string | null>(null);
+
+	// --- export -------------------------------------------------------------
+	let exportBusy = $state(false);
+	let exportError = $state<string | null>(null);
+	let rawEve = $state<string | null>(null);
+	let rawEveLoading = $state(false);
+	let rawEveError = $state<string | null>(null);
+	let rawEveLoaded = $state(false);
 
 	// --- suppressions -------------------------------------------------------
 	let suppressions = $state<Suppression[]>([]);
@@ -248,6 +259,45 @@
 			noteDraft
 		);
 		if (ok) noteDirty = false;
+	}
+
+	async function handleExport(): Promise<void> {
+		if (exportBusy) return;
+		exportBusy = true;
+		exportError = null;
+		try {
+			const result = await downloadAlertExport(detail.alert_id, {
+				sensor_id: detail.sensor_id
+			});
+			const filename = alertExportFilename(detail.alert_id, result.filename);
+			const objectUrl = URL.createObjectURL(result.blob);
+			const anchor = document.createElement('a');
+			anchor.href = objectUrl;
+			anchor.download = filename;
+			document.body.appendChild(anchor);
+			anchor.click();
+			anchor.remove();
+			setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+		} catch (error) {
+			exportError = `导出失败：${describeApiError(error)}`;
+		} finally {
+			exportBusy = false;
+		}
+	}
+
+	async function loadRawEve(): Promise<void> {
+		if (rawEveLoading) return;
+		rawEveLoading = true;
+		rawEveError = null;
+		try {
+			const data = await getAlertRaw(detail.alert_id, { sensor_id: detail.sensor_id });
+			rawEve = data.raw || '';
+			rawEveLoaded = true;
+		} catch (error) {
+			rawEveError = `原始 EVE 加载失败：${describeApiError(error)}`;
+		} finally {
+			rawEveLoading = false;
+		}
 	}
 
 	async function handleDownload(item: PcapItem): Promise<void> {
@@ -442,19 +492,34 @@
 					{protocolLabel(detail)}
 				</p>
 			</div>
-			<button
-				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-				onclick={onClose}
-			>
-				关闭
-			</button>
+			<div class="flex shrink-0 items-center gap-1.5">
+				<button
+					type="button"
+					class="rounded-md border border-sky-300 bg-sky-50 px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60"
+					disabled={exportBusy}
+					onclick={() => void handleExport()}
+				>
+					{exportBusy ? '导出中…' : '导出 JSON'}
+				</button>
+				<button
+					type="button"
+					class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+					onclick={onClose}
+				>
+					关闭
+				</button>
+			</div>
 		</header>
 
 		<div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
 			{#if detailError}
 				<div class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
 					{detailError}
+				</div>
+			{/if}
+			{#if exportError}
+				<div class="break-words rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+					{exportError}
 				</div>
 			{/if}
 
@@ -920,13 +985,37 @@
 							</div>
 						{/each}
 					</dl>
+					<div class="mt-3 space-y-1.5">
+						<div class="flex flex-wrap items-center gap-2">
+							<button
+								type="button"
+								class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+								disabled={rawEveLoading}
+								onclick={() => void loadRawEve()}
+							>
+								{rawEveLoading ? '加载原始 EVE 中…' : '查看原始 EVE'}
+							</button>
+							<span class="text-[11px] text-slate-400">
+								来自轻量只读接口（审计 alert.raw），仅在点击后加载；常见敏感键与 URL 凭据已脱敏
+							</span>
+						</div>
+						{#if rawEveError}
+							<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+								{rawEveError}
+							</p>
+						{:else if rawEveLoaded}
+							{#if rawEve}
+								<pre
+									class="max-h-64 overflow-auto rounded-md bg-slate-50 p-2 text-[10px] text-slate-700">{rawEve}</pre>
+							{:else}
+								<p class="text-[11px] text-slate-500">该告警没有可用的原始 EVE 行。</p>
+							{/if}
+						{/if}
+					</div>
 					<details class="mt-3">
 						<summary class="cursor-pointer text-xs font-medium text-slate-600">
 							原始 JSON（API 返回字段）
 						</summary>
-						<p class="mt-1 text-[11px] text-slate-400">
-							后端详情接口目前不返回原始 EVE 行，以下为 API 返回的完整告警对象。
-						</p>
 						<pre
 							class="mt-2 max-h-64 overflow-auto rounded-md bg-slate-50 p-2 text-[10px] text-slate-700">{JSON.stringify(
 								detail,

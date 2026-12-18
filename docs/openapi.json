@@ -145,6 +145,15 @@
             }
           },
           {
+            "name": "status",
+            "in": "query",
+            "description": "Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "q",
             "in": "query",
             "description": "Not implemented: accepted and ignored for client compatibility; full-text search is not available",
@@ -156,7 +165,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Alerts, newest first",
+            "description": "Alerts, newest first, each with merged triage_status/assignee_id/triage_updated_at. A status filter with more than 1000 triage ids scans ClickHouse in bounded batches (max 50000 rows/request) and may return a partial or empty page with a non-null next_cursor",
             "content": {
               "application/json": {
                 "schema": {
@@ -196,7 +205,7 @@
             }
           },
           "500": {
-            "description": "ClickHouse query failed",
+            "description": "ClickHouse or SQLite query failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -207,6 +216,309 @@
           },
           "503": {
             "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/batch-state": {
+      "post": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Batch triage update: apply one status/assignee/note to up to 200 alerts.",
+        "description": "Validation runs before any write, and every `alert_ids` entry must exist in\nthe retained ClickHouse `alerts` table (last 180 days) so triaging unknown\nids cannot bloat SQLite. Verification checks the recent 7-day partitions\nfirst and only scans the older part of the 180-day window when needed,\nunder a short shared timeout (min of `operation_timeout_ms` and 5 s); ids\nolder than the 180-day retention window are rejected. The single PATCH\nendpoint intentionally does not perform this ClickHouse check (documented\ncompatibility boundary). All state updates and their per-alert\n`alert.state` audit rows commit in one SQLite transaction\n(all-or-nothing); on failure a generic 500 is returned and nothing is\nstored.",
+        "operationId": "batch_set_alert_state",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertBatchStateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "All alerts updated together with their audit rows in one SQLite transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertBatchStateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid alert_ids, status, assignee_id or note; or one or more alert_ids do not exist in the retained alert window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not perform this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed; nothing was changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable, or alert id verification timed out (recent 7-day check first, then older part of the 180-day window; capped at 5 s)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/timeseries": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Alert counts in fixed 5-minute buckets.",
+        "operationId": "alert_timeseries",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; defaults to now",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket_seconds",
+            "in": "query",
+            "description": "Bucket width; omitted or 300 (5 minutes) only",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 300,
+              "minimum": 300
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Sensor that recorded the alert",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "signature_id",
+            "in": "query",
+            "description": "One integer or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "One severity or a comma separated list (1 = high)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "description": "One event type or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535 (0 is the unset/missing port value)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "asset_group",
+            "in": "query",
+            "description": "Target asset group (non-empty, at most 256 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Not implemented: accepted and ignored for client compatibility",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "5-minute alert counts, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertTimeseriesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter, or status filter scan reached the row limit for the requested window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow, or the status scan timed out",
             "content": {
               "application/json": {
                 "schema": {
@@ -278,6 +590,273 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AlertItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/export": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Download one alert's complete JSON investigation report.",
+        "description": "Read-only endpoint: any authenticated role that may read alerts (viewer,\nanalyst, admin; read-scoped tokens included) may export. The lookup is\nscoped to the single `alert_id` in the path (plus optional base-alert\nwindow parameters); related/timeline/PCAP data hangs off that alert only.\nSuccessful exports write an `alert.export` audit row.",
+        "operationId": "export_alert",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "window_seconds",
+            "in": "query",
+            "description": "Correlation/timeline window around the alert (default 3600, max 86400)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON report download",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertExportReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/raw": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Lightweight sanitized raw EVE row for one alert.",
+        "description": "Read-only endpoint (same auth/read permission as the alert detail):\nviewer/analyst/admin and read-scoped tokens may read it. Successful reads\nwrite an `alert.raw` audit row.",
+        "operationId": "get_alert_raw",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sanitized raw EVE JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertRawResponse"
                 }
               }
             }
@@ -643,7 +1222,7 @@
           "alerts"
         ],
         "summary": "Acknowledge, close, mark as false positive or reopen one alert.",
-        "description": "Writes SQLite `alert_state`; the ClickHouse alert row is never modified.\n`analyst` and `admin` may call this, `viewer` gets 403 from the RBAC\nmiddleware. POST is accepted as an alias for PATCH (PLAN.md §7.4 lists\nPOST).",
+        "description": "Writes SQLite `alert_state`; the ClickHouse alert row is never modified.\n`analyst` and `admin` may call this, `viewer` gets 403 from the RBAC\nmiddleware. POST is accepted as an alias for PATCH (PLAN.md §7.4 lists\nPOST). Unlike the batch endpoint this single-alert PATCH does not verify\nClickHouse existence (documented compatibility boundary; see\nKNOWN_ISSUES.md).",
         "operationId": "set_alert_state",
         "parameters": [
           {
@@ -4315,6 +4894,181 @@
           }
         }
       },
+      "AlertBatchStateRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/batch-state` body.",
+        "required": [
+          "alert_ids",
+          "status"
+        ],
+        "properties": {
+          "alert_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Alert ids as decimal u64 strings. Duplicates are removed; after\ndeduplication at most 200 ids are accepted per request."
+          },
+          "assignee_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional assignee (`users.id`). Omitted means the caller for any\nnon-`open` status; must be omitted for `open`."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional operator note stored with every state (at most 4096 bytes)."
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive`.",
+            "example": "acknowledged"
+          }
+        }
+      },
+      "AlertBatchStateResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/batch-state` response.\n\nThe write is all-or-nothing: every valid id is updated in one SQLite\ntransaction, or nothing is written and a generic 500 is returned.",
+        "required": [
+          "updated",
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertStateResponse"
+            },
+            "description": "Stored states, in deduplicated request order."
+          },
+          "updated": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of alerts updated (deduplicated ids).",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertExportPcap": {
+        "type": "object",
+        "description": "PCAP metadata block included in an export report.",
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PcapItem"
+            },
+            "description": "Capture rows linked to the alert's `(sensor, flow, ts)` window."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when more captures exist than the export included."
+          }
+        }
+      },
+      "AlertExportRelated": {
+        "type": "object",
+        "description": "Correlation groups included in an export report.",
+        "required": [
+          "window_seconds",
+          "same_flow",
+          "same_five_tuple",
+          "same_src",
+          "same_dst",
+          "truncated"
+        ],
+        "properties": {
+          "same_dst": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same destination address inside the window."
+          },
+          "same_five_tuple": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same five-tuple inside the window."
+          },
+          "same_flow": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and flow id."
+          },
+          "same_src": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same source address inside the window."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether any correlation group reached the row limit."
+          },
+          "window_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Correlation window actually used, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertExportReport": {
+        "type": "object",
+        "description": "Complete JSON investigation report for one alert.",
+        "required": [
+          "exported_at",
+          "alert",
+          "raw",
+          "state",
+          "related",
+          "timeline",
+          "pcap"
+        ],
+        "properties": {
+          "alert": {
+            "$ref": "#/components/schemas/AlertItem",
+            "description": "The alert itself, with the same fields as `GET /alerts/{alert_id}`."
+          },
+          "exported_at": {
+            "type": "string",
+            "description": "Time the export was generated, UTC RFC 3339."
+          },
+          "pcap": {
+            "$ref": "#/components/schemas/AlertExportPcap",
+            "description": "PCAP metadata for the alert's flow."
+          },
+          "raw": {
+            "type": "string",
+            "description": "Original EVE JSON line from `alerts.raw`, with credential-like keys and\nURL userinfo/secret query values redacted."
+          },
+          "related": {
+            "$ref": "#/components/schemas/AlertExportRelated",
+            "description": "Correlated alerts (same four groups as `/related`)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/AlertStateResponse",
+            "description": "Triage state from SQLite `alert_state` (implicit `open` when untriaged)."
+          },
+          "timeline": {
+            "$ref": "#/components/schemas/AlertTimelineResponse",
+            "description": "Merged flow timeline (same shape as `/timeline`)."
+          }
+        }
+      },
       "AlertItem": {
         "type": "object",
         "description": "One alert row.",
@@ -4352,21 +5106,13 @@
           "dst_asset",
           "asset_group",
           "criticality",
-          "pcap_ref"
+          "pcap_ref",
+          "triage_status"
         ],
         "properties": {
           "action": {
             "type": "string",
             "description": "Suricata action (`allowed`, `blocked`, ...)."
-          },
-          "alert_count": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Number of alerts with the same sensor, signature, source address and\ndestination address within the list request's `from`/`to` window\n(all retained data when the window is omitted), including the alert\nitself. Only present on alert list items.",
-            "minimum": 0
           },
           "alert_id": {
             "type": "string",
@@ -4381,17 +5127,16 @@
             "type": "string",
             "description": "Group of the destination asset."
           },
-          "category": {
-            "type": "string",
-            "description": "Suricata category (classtype)."
-          },
-          "category_zh": {
+          "assignee_id": {
             "type": [
               "string",
               "null"
             ],
-            "description": "告警分类的中文标签；未命中映射表或分类为空时为 `null`，前端回退英文原值。",
-            "example": "Web 应用攻击"
+            "description": "User id that last changed the triage state; `null` for `open` or when\nthe alert has never been triaged."
+          },
+          "category": {
+            "type": "string",
+            "description": "Suricata category (classtype)."
           },
           "community_id": {
             "type": "string",
@@ -4493,14 +5238,6 @@
             "description": "Suricata signature id.",
             "minimum": 0
           },
-          "signature_zh": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
-            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
-          },
           "src_asn": {
             "type": "integer",
             "format": "int32",
@@ -4533,11 +5270,16 @@
             "description": "Rule `tag` metadata values."
           },
           "triage_status": {
+            "type": "string",
+            "description": "Effective triage status from SQLite `alert_state`; `open` when the\nalert has never been triaged (matching `GET /alerts/{id}/state`).",
+            "example": "open"
+          },
+          "triage_updated_at": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Persistent triage state: `open`, `acknowledged`, `closed` or\n`false_positive`. Only present on alert list items; alerts without a\nstored state are `open`."
+            "description": "Last triage change, RFC 3339; `null` when never triaged."
           },
           "ts": {
             "type": "string",
@@ -4566,6 +5308,24 @@
               "null"
             ],
             "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "AlertRawResponse": {
+        "type": "object",
+        "description": "Sanitized original EVE row for one alert.",
+        "required": [
+          "alert_id",
+          "raw"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as a decimal string."
+          },
+          "raw": {
+            "type": "string",
+            "description": "Sanitized `alerts.raw` JSON; empty when the row has no raw data or the\nstored value is not valid JSON."
           }
         }
       },
@@ -4622,6 +5382,28 @@
             "type": "integer",
             "format": "int32",
             "description": "Correlation window actually used, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertSeverityCount": {
+        "type": "object",
+        "description": "Alert count for one severity in one bucket.",
+        "required": [
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with this severity.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata severity, 1 = high.",
             "minimum": 0
           }
         }
@@ -4732,6 +5514,67 @@
             "format": "int32",
             "description": "Window around the alert time, in seconds.",
             "minimum": 0
+          }
+        }
+      },
+      "AlertTimeseriesPoint": {
+        "type": "object",
+        "description": "One 5-minute bucket of alert counts.",
+        "required": [
+          "bucket_start",
+          "count"
+        ],
+        "properties": {
+          "bucket_start": {
+            "type": "string",
+            "description": "Bucket start (epoch aligned to 300 seconds), UTC RFC 3339.",
+            "example": "2026-12-14T03:00:00.000000Z"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the bucket matching every filter.",
+            "minimum": 0
+          },
+          "severity_counts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertSeverityCount"
+            },
+            "description": "Counts split by Suricata severity; empty when the bucket has no alerts."
+          }
+        }
+      },
+      "AlertTimeseriesResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts/timeseries` response.",
+        "required": [
+          "bucket_seconds",
+          "from",
+          "to",
+          "items"
+        ],
+        "properties": {
+          "bucket_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Bucket width in seconds; always 300 (5 minutes).",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "Effective inclusive lower bound, UTC RFC 3339."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertTimeseriesPoint"
+            },
+            "description": "Buckets, oldest first. Empty when the window has no matching alerts."
+          },
+          "to": {
+            "type": "string",
+            "description": "Effective exclusive upper bound, UTC RFC 3339."
           }
         }
       },
@@ -6333,14 +7176,6 @@
           "signature": {
             "type": "string",
             "description": "Rule description (`signature`)."
-          },
-          "signature_zh": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
-            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           },
           "src_ip": {
             "type": "string",

@@ -59,6 +59,9 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 		asset_group: 'core',
 		criticality: 'high',
 		pcap_ref: 'capture/101.pcap.zst',
+		triage_status: 'open',
+		assignee_id: null,
+		triage_updated_at: null,
 		...overrides
 	};
 }
@@ -82,7 +85,8 @@ describe('alert filter URL serialization', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
-			asset_group: 'core'
+			asset_group: 'core',
+			status: ''
 		});
 	});
 
@@ -108,7 +112,8 @@ describe('alert filter URL serialization', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
-			asset_group: 'core'
+			asset_group: 'core',
+			status: 'acknowledged'
 		};
 		const parsed = parseAlertFilters(serializeAlertFilters(original).toString());
 		expect(parsed).toEqual(original);
@@ -354,6 +359,55 @@ describe('SSE alert filtering', () => {
 
 	it('ignores q exactly like the backend (full-text search is not implemented)', () => {
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), q: 'nothing' })).toBe(true);
+	});
+
+	it('matches triage status filters with open including untriaged rows', () => {
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), status: 'open' })).toBe(true);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), status: 'untriaged' })).toBe(true);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), status: 'closed' })).toBe(false);
+		const triaged = makeAlert({
+			triage_status: 'acknowledged',
+			assignee_id: 'u-1',
+			triage_updated_at: '2026-12-16T03:05:00.000Z'
+		});
+		expect(matchesAlertFilters(triaged, { ...emptyAlertFilters(), status: 'acknowledged' })).toBe(
+			true
+		);
+		expect(matchesAlertFilters(triaged, { ...emptyAlertFilters(), status: 'open' })).toBe(false);
+		expect(matchesAlertFilters(triaged, { ...emptyAlertFilters(), status: 'untriaged' })).toBe(
+			false
+		);
+		const explicitOpen = makeAlert({
+			triage_status: 'open',
+			triage_updated_at: '2026-12-16T03:05:00.000Z'
+		});
+		expect(matchesAlertFilters(explicitOpen, { ...emptyAlertFilters(), status: 'open' })).toBe(
+			true
+		);
+		expect(matchesAlertFilters(explicitOpen, { ...emptyAlertFilters(), status: 'untriaged' })).toBe(
+			false
+		);
+	});
+
+	it('forwards the status filter in queries and validates it', () => {
+		expect(buildAlertListQuery({ ...emptyAlertFilters(), status: ' acknowledged ' })).toEqual({
+			status: 'acknowledged'
+		});
+		for (const status of [
+			'open',
+			'acknowledged',
+			'closed',
+			'false_positive',
+			'untriaged'
+		]) {
+			expect(validateAlertFilters({ ...emptyAlertFilters(), status })).toBeNull();
+		}
+		expect(validateAlertFilters({ ...emptyAlertFilters(), status: 'resolved' })).toContain(
+			'处置状态'
+		);
+		expect(validateAlertQueryString('status=')).toBe('处置状态不能为空');
+		expect(validateAlertQueryString('status=resolved')).toContain('处置状态');
+		expect(validateAlertQueryString('status=untriaged')).toBeNull();
 	});
 
 	it('counts only matching pending alerts', () => {

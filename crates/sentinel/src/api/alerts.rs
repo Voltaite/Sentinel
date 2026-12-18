@@ -1,13 +1,15 @@
 //! Alert list, detail, correlation groups, timeline and triage state.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use axum::Extension;
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -18,6 +20,7 @@ use crate::enrich::asset::{Asset, AssetService, canonical_ip, ipv6_range};
 use crate::labels::SignatureLabels;
 use crate::server::AppState;
 
+use super::pcap::PcapItem;
 use super::{
     ApiError, Bind, bind_all, display_ip, parse_ip_filter, parse_limit, parse_list,
     parse_port_filter, parse_text, parse_time, parse_u8_list, parse_u32_list, rfc3339,
@@ -43,6 +46,29 @@ const TIMELINE_TABLE_LIMIT: u32 = 200;
 const MAX_FILTER_VALUES: usize = 100;
 /// Maximum length (UTF-8 bytes) of the single `asset_group` filter value.
 pub(crate) const MAX_ASSET_GROUP_BYTES: usize = 256;
+/// Maximum unique alert ids accepted by one batch state request.
+const MAX_BATCH_ALERT_IDS: usize = 200;
+/// Maximum triage state ids sent to ClickHouse in one `IN` list.
+const MAX_STATUS_IN_IDS: usize = 1000;
+/// ClickHouse rows read per scan batch when a triage filter has too many ids
+/// for a bounded `IN`/`NOT IN` list.
+const SCAN_CHUNK_ROWS: usize = 500;
+/// Maximum ClickHouse rows scanned by one `/alerts` request in fallback mode.
+const MAX_SCAN_ROWS: usize = 50_000;
+/// ClickHouse rows read per batch by the `/timeseries` status scan.
+const TIMESERIES_SCAN_CHUNK_ROWS: usize = 1000;
+/// Maximum alert rows scanned by `/timeseries` when a status filter is set.
+const MAX_TIMESERIES_SCAN_ROWS: usize = 100_000;
+/// Fixed alert time series bucket granularity (5 minutes).
+const TIMESERIES_BUCKET_SECONDS: u32 = 300;
+/// Maximum span accepted by `/alerts/timeseries`.
+const MAX_TIMESERIES_DAYS: i64 = 90;
+/// Maximum alert rows returned in an export's PCAP metadata block.
+const EXPORT_PCAP_LIMIT: u32 = 100;
+/// SQLite `IN` parameter batch size.
+const SQLITE_IN_CHUNK: usize = 500;
+/// Valid stored triage statuses.
+const ALERT_STATUSES: [&str; 4] = ["open", "acknowledged", "closed", "false_positive"];
 
 /// Wrap a JSON extractor rejection in the API error envelope.
 pub(crate) fn body_error(rejection: JsonRejection) -> ApiError {
@@ -144,10 +170,16 @@ pub struct AlertItem {
     /// PCAP reference; empty when no capture was extracted.
     pub pcap_ref: String,
     /// Persistent triage state: `open`, `acknowledged`, `closed` or
-    /// `false_positive`. Only present on alert list items; alerts without a
-    /// stored state are `open`.
+    /// `false_positive`; `None` when not enriched (e.g. SSE rows) or not
+    /// applicable (detail/list handlers fill the effective state, default
+    /// `open` when the alert has no stored state).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub triage_status: Option<String>,
+    /// User id that last changed the triage state; `null` for `open` or when
+    /// the alert has never been triaged.
+    pub assignee_id: Option<String>,
+    /// Last triage change, RFC 3339; `null` when never triaged.
+    pub triage_updated_at: Option<String>,
     /// Number of alerts with the same sensor, signature, source address and
     /// destination address within the list request's `from`/`to` window
     /// (all retained data when the window is omitted), including the alert
@@ -258,10 +290,129 @@ pub struct AlertStateRequest {
     pub note: Option<String>,
 }
 
+/// `POST /api/v1/alerts/batch-state` body.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct AlertBatchStateRequest {
+    /// Alert ids as decimal u64 strings. Duplicates are removed; after
+    /// deduplication at most 200 ids are accepted per request.
+    pub alert_ids: Vec<String>,
+    /// `open`, `acknowledged`, `closed` or `false_positive`.
+    #[schema(example = "acknowledged")]
+    pub status: String,
+    /// Optional assignee (`users.id`). Omitted means the caller for any
+    /// non-`open` status; must be omitted for `open`.
+    pub assignee_id: Option<String>,
+    /// Optional operator note stored with every state (at most 4096 bytes).
+    pub note: Option<String>,
+}
+
+/// `POST /api/v1/alerts/batch-state` response.
+///
+/// The write is all-or-nothing: every valid id is updated in one SQLite
+/// transaction, or nothing is written and a generic 500 is returned.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertBatchStateResponse {
+    /// Number of alerts updated (deduplicated ids).
+    pub updated: u32,
+    /// Stored states, in deduplicated request order.
+    pub items: Vec<AlertStateResponse>,
+}
+
+/// Sanitized original EVE row for one alert.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertRawResponse {
+    /// Alert id as a decimal string.
+    pub alert_id: String,
+    /// Sanitized `alerts.raw` JSON; empty when the row has no raw data or the
+    /// stored value is not valid JSON.
+    pub raw: String,
+}
+
+/// One 5-minute bucket of alert counts.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertTimeseriesPoint {
+    /// Bucket start (epoch aligned to 300 seconds), UTC RFC 3339.
+    #[schema(example = "2026-12-14T03:00:00.000000Z")]
+    pub bucket_start: String,
+    /// Alerts in the bucket matching every filter.
+    pub count: u64,
+    /// Counts split by Suricata severity; empty when the bucket has no alerts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub severity_counts: Vec<AlertSeverityCount>,
+}
+
+/// Alert count for one severity in one bucket.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertSeverityCount {
+    /// Suricata severity, 1 = high.
+    pub severity: u8,
+    /// Alerts with this severity.
+    pub count: u64,
+}
+
+/// `GET /api/v1/alerts/timeseries` response.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertTimeseriesResponse {
+    /// Bucket width in seconds; always 300 (5 minutes).
+    pub bucket_seconds: u32,
+    /// Effective inclusive lower bound, UTC RFC 3339.
+    pub from: String,
+    /// Effective exclusive upper bound, UTC RFC 3339.
+    pub to: String,
+    /// Buckets, oldest first. Empty when the window has no matching alerts.
+    pub items: Vec<AlertTimeseriesPoint>,
+}
+
+/// Complete JSON investigation report for one alert.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertExportReport {
+    /// Time the export was generated, UTC RFC 3339.
+    pub exported_at: String,
+    /// The alert itself, with the same fields as `GET /alerts/{alert_id}`.
+    pub alert: AlertItem,
+    /// Original EVE JSON line from `alerts.raw`, with credential-like keys and
+    /// URL userinfo/secret query values redacted.
+    pub raw: String,
+    /// Triage state from SQLite `alert_state` (implicit `open` when untriaged).
+    pub state: AlertStateResponse,
+    /// Correlated alerts (same four groups as `/related`).
+    pub related: AlertExportRelated,
+    /// Merged flow timeline (same shape as `/timeline`).
+    pub timeline: AlertTimelineResponse,
+    /// PCAP metadata for the alert's flow.
+    pub pcap: AlertExportPcap,
+}
+
+/// Correlation groups included in an export report.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertExportRelated {
+    /// Correlation window actually used, in seconds.
+    pub window_seconds: u32,
+    /// Same sensor and flow id.
+    pub same_flow: Vec<AlertItem>,
+    /// Same sensor and the same five-tuple inside the window.
+    pub same_five_tuple: Vec<AlertItem>,
+    /// Same sensor and the same source address inside the window.
+    pub same_src: Vec<AlertItem>,
+    /// Same sensor and the same destination address inside the window.
+    pub same_dst: Vec<AlertItem>,
+    /// Whether any correlation group reached the row limit.
+    pub truncated: bool,
+}
+
+/// PCAP metadata block included in an export report.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertExportPcap {
+    /// Capture rows linked to the alert's `(sensor, flow, ts)` window.
+    pub items: Vec<PcapItem>,
+    /// True when more captures exist than the export included.
+    pub truncated: bool,
+}
+
 // --- rows -----------------------------------------------------------------
 
 /// One row of `alerts`, limited to the columns the API returns.
-#[derive(Debug, clickhouse::Row, Deserialize)]
+#[derive(Debug, Clone, clickhouse::Row, Deserialize)]
 pub(crate) struct AlertRow {
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
     pub(crate) ts: DateTime<Utc>,
@@ -342,6 +493,8 @@ impl AlertRow {
             criticality: self.criticality,
             pcap_ref: self.pcap_ref,
             triage_status: None,
+            assignee_id: None,
+            triage_updated_at: None,
             alert_count: None,
         }
     }
@@ -647,6 +800,259 @@ fn push_in_list(
     binds.extend(values);
 }
 
+// --- triage filter and SQLite state helpers -------------------------------
+
+/// Triage status filter accepted by `/alerts` and `/alerts/timeseries`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TriageFilter {
+    Open,
+    Acknowledged,
+    Closed,
+    FalsePositive,
+    Untriaged,
+}
+
+impl TriageFilter {
+    /// Whether one alert matches, given its stored `alert_state.status`
+    /// (`None` means no row, whose effective state is `open`).
+    fn matches(&self, stored_status: Option<&str>) -> bool {
+        let effective = stored_status.unwrap_or("open");
+        match self {
+            Self::Open => effective == "open",
+            Self::Acknowledged => effective == "acknowledged",
+            Self::Closed => effective == "closed",
+            Self::FalsePositive => effective == "false_positive",
+            Self::Untriaged => stored_status.is_none(),
+        }
+    }
+}
+
+fn parse_status_filter(params: &HashMap<String, String>) -> Result<Option<TriageFilter>, ApiError> {
+    let Some(raw) = params.get("status") else {
+        return Ok(None);
+    };
+    match raw.trim() {
+        "open" => Ok(Some(TriageFilter::Open)),
+        "acknowledged" => Ok(Some(TriageFilter::Acknowledged)),
+        "closed" => Ok(Some(TriageFilter::Closed)),
+        "false_positive" => Ok(Some(TriageFilter::FalsePositive)),
+        "untriaged" => Ok(Some(TriageFilter::Untriaged)),
+        _ => Err(ApiError::invalid_argument(
+            "status",
+            "status must be one of open, acknowledged, closed, false_positive or untriaged",
+        )),
+    }
+}
+
+/// Whether the SQLite ids describe rows to include or exclude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriageIdsMode {
+    Include,
+    Exclude,
+}
+
+/// Load the alert ids whose stored state defines the filter, capped at
+/// `limit + 1` rows so callers can detect a larger set without loading it.
+async fn load_triage_filter_ids(
+    pool: &sqlx::SqlitePool,
+    filter: &TriageFilter,
+    limit: usize,
+) -> Result<(TriageIdsMode, Vec<String>), ApiError> {
+    let cap = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let (mode, sql, bind_status) = match filter {
+        TriageFilter::Untriaged => (
+            TriageIdsMode::Exclude,
+            "SELECT alert_id FROM alert_state ORDER BY alert_id LIMIT ?",
+            None,
+        ),
+        TriageFilter::Open => (
+            TriageIdsMode::Exclude,
+            "SELECT alert_id FROM alert_state WHERE status != 'open' \
+             ORDER BY alert_id LIMIT ?",
+            None,
+        ),
+        TriageFilter::Acknowledged => (
+            TriageIdsMode::Include,
+            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id LIMIT ?",
+            Some("acknowledged"),
+        ),
+        TriageFilter::Closed => (
+            TriageIdsMode::Include,
+            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id LIMIT ?",
+            Some("closed"),
+        ),
+        TriageFilter::FalsePositive => (
+            TriageIdsMode::Include,
+            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id LIMIT ?",
+            Some("false_positive"),
+        ),
+    };
+    let mut query = sqlx::query_scalar::<_, String>(sql);
+    if let Some(status) = bind_status {
+        query = query.bind(status);
+    }
+    let rows = query
+        .bind(cap)
+        .fetch_all(pool)
+        .await
+        .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+    Ok((mode, rows))
+}
+
+/// Add one ClickHouse predicate from a mode and an id list.
+fn push_triage_condition(
+    mode: TriageIdsMode,
+    ids: &[String],
+    conditions: &mut Vec<String>,
+    binds: &mut Vec<Bind>,
+) {
+    match mode {
+        TriageIdsMode::Include if ids.is_empty() => conditions.push("1 = 0".to_owned()),
+        TriageIdsMode::Include => {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            conditions.push(format!("toString(alert_id) IN ({placeholders})"));
+            binds.extend(ids.iter().cloned().map(Bind::Text));
+        }
+        TriageIdsMode::Exclude if ids.is_empty() => {}
+        TriageIdsMode::Exclude => {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            conditions.push(format!("toString(alert_id) NOT IN ({placeholders})"));
+            binds.extend(ids.iter().cloned().map(Bind::Text));
+        }
+    }
+}
+
+/// One alert's triage summary for list/detail decoration.
+#[derive(Debug, Clone)]
+struct TriageSummary {
+    status: String,
+    assignee_id: Option<String>,
+    updated_at: Option<String>,
+}
+
+/// Load triage summaries for `ids` in bounded SQLite `IN` chunks.
+async fn load_triage_summaries(
+    pool: &sqlx::SqlitePool,
+    ids: &[String],
+) -> Result<HashMap<String, TriageSummary>, ApiError> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique.push(id.clone());
+        }
+    }
+    let mut summaries = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(SQLITE_IN_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT alert_id, status, assignee_id, updated_at FROM alert_state \
+             WHERE alert_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for id in chunk {
+            query = query.bind(id);
+        }
+        let rows = query
+            .fetch_all(pool)
+            .await
+            .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+        for row in rows {
+            let alert_id: String = row
+                .try_get("alert_id")
+                .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+            let status: String = row
+                .try_get("status")
+                .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+            summaries.insert(
+                alert_id,
+                TriageSummary {
+                    status,
+                    assignee_id: row.try_get("assignee_id").ok().flatten(),
+                    updated_at: row.try_get("updated_at").ok().flatten(),
+                },
+            );
+        }
+    }
+    Ok(summaries)
+}
+
+fn apply_triage_summary(item: &mut AlertItem, summary: Option<&TriageSummary>) {
+    match summary {
+        Some(summary) => {
+            item.triage_status = Some(summary.status.clone());
+            item.assignee_id = summary.assignee_id.clone();
+            item.triage_updated_at = summary.updated_at.clone();
+        }
+        None => {
+            item.triage_status = Some("open".to_owned());
+            item.assignee_id = None;
+            item.triage_updated_at = None;
+        }
+    }
+}
+
+async fn attach_triage_to_items(state: &AppState, items: &mut [AlertItem]) -> Result<(), ApiError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = items.iter().map(|item| item.alert_id.to_string()).collect();
+    let summaries = load_triage_summaries(state.auth.pool(), &ids).await?;
+    for item in items {
+        let summary = summaries.get(&item.alert_id.to_string());
+        apply_triage_summary(item, summary);
+    }
+    Ok(())
+}
+
+async fn attach_triage_to_related(
+    state: &AppState,
+    response: &mut AlertRelatedResponse,
+) -> Result<(), ApiError> {
+    let mut ids: Vec<String> = Vec::with_capacity(
+        1 + response.same_flow.len()
+            + response.same_five_tuple.len()
+            + response.same_src.len()
+            + response.same_dst.len(),
+    );
+    ids.push(response.base.alert_id.to_string());
+    for group in [
+        &response.same_flow,
+        &response.same_five_tuple,
+        &response.same_src,
+        &response.same_dst,
+    ] {
+        ids.extend(group.iter().map(|item| item.alert_id.to_string()));
+    }
+    let summaries = load_triage_summaries(state.auth.pool(), &ids).await?;
+    let base_id = response.base.alert_id.to_string();
+    apply_triage_summary(&mut response.base, summaries.get(&base_id));
+    for group in [
+        &mut response.same_flow,
+        &mut response.same_five_tuple,
+        &mut response.same_src,
+        &mut response.same_dst,
+    ] {
+        for item in group {
+            let summary = summaries.get(&item.alert_id.to_string());
+            apply_triage_summary(item, summary);
+        }
+    }
+    Ok(())
+}
+
+/// Stored status only (for scan-time triage filtering).
+async fn load_state_statuses(
+    pool: &sqlx::SqlitePool,
+    ids: &[String],
+) -> Result<HashMap<String, String>, ApiError> {
+    let summaries = load_triage_summaries(pool, ids).await?;
+    Ok(summaries
+        .into_iter()
+        .map(|(id, summary)| (id, summary.status))
+        .collect())
+}
+
 // --- handlers -------------------------------------------------------------
 
 /// Alerts, newest first, with optional filters and keyset pagination.
@@ -668,15 +1074,16 @@ fn push_in_list(
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
+        ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
     ),
     responses(
-        (status = 200, description = "Alerts, newest first", body = AlertListResponse),
+        (status = 200, description = "Alerts, newest first, each with merged triage_status/assignee_id/triage_updated_at. A status filter with more than 1000 triage ids scans ClickHouse in bounded batches (max 50000 rows/request) and may return a partial or empty page with a non-null next_cursor", body = AlertListResponse),
         (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
         (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
-        (status = 500, description = "ClickHouse query failed", body = super::ErrorResponse)
+        (status = 500, description = "ClickHouse or SQLite query failed", body = super::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]
@@ -689,44 +1096,72 @@ pub async fn list_alerts(
         .get("cursor")
         .map(|raw| parse_alert_cursor(raw))
         .transpose()?;
+    let status_filter = parse_status_filter(&params)?;
     let mut filters = AlertFilters::from_params(&params)?;
     if filters.asset_group.is_some() {
         let assets = load_assets(&state).await?;
         filters.resolve_asset_group(&assets);
     }
 
-    let mut conditions: Vec<String> = Vec::new();
-    let mut binds: Vec<Bind> = Vec::new();
-    filters.push(&mut conditions, &mut binds);
-    if let Some(cursor) = cursor {
-        conditions.push("(toUnixTimestamp64Micro(ts), alert_id, sensor_id) < (?, ?, ?)".to_owned());
-        binds.push(Bind::Micros(cursor.micros));
-        binds.push(Bind::U64(cursor.alert_id));
-        binds.push(Bind::Text(cursor.sensor_id));
+    // Small triage id sets are pushed into ClickHouse as a bounded IN/NOT IN
+    // so keyset pagination stays exact; larger sets fall back to a batched
+    // scan that looks up state per chunk instead of sending a huge list.
+    let mut status_ids: Option<(TriageIdsMode, Vec<String>)> = None;
+    let mut scan_filter = false;
+    if let Some(filter) = &status_filter {
+        let (mode, ids) =
+            load_triage_filter_ids(state.auth.pool(), filter, MAX_STATUS_IN_IDS).await?;
+        if ids.len() > MAX_STATUS_IN_IDS {
+            scan_filter = true;
+        } else {
+            status_ids = Some((mode, ids));
+        }
     }
 
-    let where_sql = if conditions.is_empty() {
-        String::new()
+    let (rows, next_cursor) = if scan_filter {
+        let filter = status_filter
+            .as_ref()
+            .expect("scan_filter is only set with a status filter");
+        scan_alerts_with_status(&state, &filters, cursor.as_ref(), limit, filter).await?
     } else {
-        format!(" WHERE {}", conditions.join(" AND "))
-    };
-    let sql = format!(
-        "SELECT {ALERT_COLUMNS} FROM alerts{where_sql} \
-         ORDER BY ts DESC, alert_id DESC, sensor_id DESC LIMIT ?"
-    );
-    binds.push(Bind::U64(u64::from(limit)));
-    let query = bind_all(state.store.client().query(&sql), binds);
+        let mut conditions: Vec<String> = Vec::new();
+        let mut binds: Vec<Bind> = Vec::new();
+        filters.push(&mut conditions, &mut binds);
+        if let Some((mode, ids)) = &status_ids {
+            push_triage_condition(*mode, ids, &mut conditions, &mut binds);
+        }
+        if let Some(cursor) = cursor {
+            conditions
+                .push("(toUnixTimestamp64Micro(ts), alert_id, sensor_id) < (?, ?, ?)".to_owned());
+            binds.push(Bind::Micros(cursor.micros));
+            binds.push(Bind::U64(cursor.alert_id));
+            binds.push(Bind::Text(cursor.sensor_id));
+        }
 
-    let rows = timed(&state, "failed to query alerts", async move {
-        query.fetch_all::<AlertRow>().await
-    })
-    .await?;
+        let where_sql = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {ALERT_COLUMNS} FROM alerts{where_sql} \
+             ORDER BY ts DESC, alert_id DESC, sensor_id DESC LIMIT ?"
+        );
+        binds.push(Bind::U64(u64::from(limit)));
+        let query = bind_all(state.store.client().query(&sql), binds);
 
-    let next_cursor = if rows.len() as u32 == limit {
-        rows.last()
-            .map(|row| encode_alert_cursor(row.ts.timestamp_micros(), row.alert_id, &row.sensor_id))
-    } else {
-        None
+        let rows = timed(&state, "failed to query alerts", async move {
+            query.fetch_all::<AlertRow>().await
+        })
+        .await?;
+        let next_cursor = if rows.len() as u32 == limit {
+            rows.last().map(|row| {
+                encode_alert_cursor(row.ts.timestamp_micros(), row.alert_id, &row.sensor_id)
+            })
+        } else {
+            None
+        };
+        (rows, next_cursor)
     };
 
     // An empty page needs neither enrichment query.
@@ -756,11 +1191,18 @@ pub async fn list_alerts(
         let alert_ids: Vec<u64> = rows.iter().map(|row| row.alert_id).collect();
         load_alert_states(state.auth.pool(), &alert_ids).await?
     };
+    let triage_ids: Vec<String> = rows.iter().map(|row| row.alert_id.to_string()).collect();
+    let summaries = if rows.is_empty() {
+        HashMap::new()
+    } else {
+        load_triage_summaries(state.auth.pool(), &triage_ids).await?
+    };
 
     let mut items: Vec<AlertItem> = rows
         .into_iter()
         .map(|row| {
             let alert_id = row.alert_id;
+            let id_text = alert_id.to_string();
             let mut item = row.into_item(&state.labels);
             item.triage_status = Some(
                 states
@@ -768,6 +1210,10 @@ pub async fn list_alerts(
                     .cloned()
                     .unwrap_or_else(|| "open".to_owned()),
             );
+            if let Some(summary) = summaries.get(&id_text) {
+                item.assignee_id = summary.assignee_id.clone();
+                item.triage_updated_at = summary.updated_at.clone();
+            }
             item
         })
         .collect();
@@ -781,6 +1227,569 @@ pub async fn list_alerts(
     }
 
     Ok(Json(AlertListResponse { items, next_cursor }))
+}
+
+/// Bounded scan settings for the triage-status fallback.
+#[derive(Debug, Clone, Copy)]
+struct ScanLimits {
+    budget: Duration,
+    chunk_rows: usize,
+    max_rows: usize,
+}
+
+#[derive(Debug)]
+enum ScanChunkError {
+    Timeout,
+    Api(ApiError),
+}
+
+/// Core of the triage-status fallback scan, independent of ClickHouse/SQLite
+/// so timeout and boundary behaviour can be unit tested with fake chunks.
+///
+/// A page may contain fewer than `limit` rows (including an empty list) with
+/// a non-null cursor when the scan stops at the row cap or the total deadline
+/// after collecting rows / scanning a full chunk. With no collected rows a
+/// timeout is an explicit 503 error. The returned cursor always points just
+/// after the last row the caller may need next (the last returned row for a
+/// full page, otherwise the last scanned row), so keyset pagination never
+/// skips rows.
+async fn scan_alert_page<F, Fut>(
+    cursor: Option<AlertCursor>,
+    limit: u32,
+    status_filter: &TriageFilter,
+    limits: ScanLimits,
+    mut fetch_chunk: F,
+) -> Result<(Vec<AlertRow>, Option<String>), ApiError>
+where
+    F: FnMut(Option<AlertCursor>, usize, Instant) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<(AlertRow, Option<String>)>, ScanChunkError>>,
+{
+    let deadline = Instant::now() + limits.budget;
+    let timeout_result = |matched: Vec<AlertRow>,
+                          scan_cursor: Option<AlertCursor>|
+     -> Result<(Vec<AlertRow>, Option<String>), ApiError> {
+        if matched.is_empty() {
+            Err(ApiError::unavailable(format!(
+                "alert status scan timed out after {} ms",
+                limits.budget.as_millis()
+            )))
+        } else {
+            let next_cursor = scan_cursor.as_ref().map(|cursor| {
+                encode_alert_cursor(cursor.micros, cursor.alert_id, &cursor.sensor_id)
+            });
+            Ok((matched, next_cursor))
+        }
+    };
+    let mut scan_cursor = cursor;
+    let mut scanned = 0usize;
+    let mut matched: Vec<AlertRow> = Vec::new();
+
+    loop {
+        if Instant::now() >= deadline {
+            return timeout_result(matched, scan_cursor);
+        }
+        let chunk = match fetch_chunk(scan_cursor.clone(), limits.chunk_rows, deadline).await {
+            Ok(rows) => rows,
+            Err(ScanChunkError::Timeout) => return timeout_result(matched, scan_cursor),
+            Err(ScanChunkError::Api(err)) => return Err(err),
+        };
+        let chunk_len = chunk.len();
+        if chunk_len == 0 {
+            return Ok((matched, None));
+        }
+        let last_key = chunk.last().map(|(row, _)| AlertCursor {
+            micros: row.ts.timestamp_micros(),
+            alert_id: row.alert_id,
+            sensor_id: row.sensor_id.clone(),
+        });
+        for (row, stored_status) in chunk {
+            if !status_filter.matches(stored_status.as_deref()) {
+                continue;
+            }
+            let row_cursor = AlertCursor {
+                micros: row.ts.timestamp_micros(),
+                alert_id: row.alert_id,
+                sensor_id: row.sensor_id.clone(),
+            };
+            matched.push(row);
+            if matched.len() as u32 == limit {
+                let next_cursor = encode_alert_cursor(
+                    row_cursor.micros,
+                    row_cursor.alert_id,
+                    &row_cursor.sensor_id,
+                );
+                return Ok((matched, Some(next_cursor)));
+            }
+        }
+        scanned += chunk_len;
+        scan_cursor = last_key;
+        if chunk_len < limits.chunk_rows {
+            return Ok((matched, None));
+        }
+        if scanned >= limits.max_rows {
+            let next_cursor = scan_cursor.as_ref().map(|cursor| {
+                encode_alert_cursor(cursor.micros, cursor.alert_id, &cursor.sensor_id)
+            });
+            return Ok((matched, next_cursor));
+        }
+        if Instant::now() >= deadline {
+            return timeout_result(matched, scan_cursor);
+        }
+    }
+}
+
+/// Fallback list scan for triage filters whose id set exceeds
+/// [`MAX_STATUS_IN_IDS`]. The whole scan shares one deadline from
+/// `storage.clickhouse.operation_timeout_ms`; each chunk uses the remaining
+/// time for both the ClickHouse query and the SQLite state lookup.
+async fn scan_alerts_with_status(
+    state: &AppState,
+    filters: &AlertFilters,
+    cursor: Option<&AlertCursor>,
+    limit: u32,
+    status_filter: &TriageFilter,
+) -> Result<(Vec<AlertRow>, Option<String>), ApiError> {
+    let limits = ScanLimits {
+        budget: super::query_timeout(state),
+        chunk_rows: SCAN_CHUNK_ROWS,
+        max_rows: MAX_SCAN_ROWS,
+    };
+    scan_alert_page(
+        cursor.cloned(),
+        limit,
+        status_filter,
+        limits,
+        move |scan_cursor, chunk_rows, deadline| async move {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ScanChunkError::Timeout);
+            }
+            let mut conditions: Vec<String> = Vec::new();
+            let mut binds: Vec<Bind> = Vec::new();
+            filters.push(&mut conditions, &mut binds);
+            if let Some(cursor) = &scan_cursor {
+                conditions.push(
+                    "(toUnixTimestamp64Micro(ts), alert_id, sensor_id) < (?, ?, ?)".to_owned(),
+                );
+                binds.push(Bind::Micros(cursor.micros));
+                binds.push(Bind::U64(cursor.alert_id));
+                binds.push(Bind::Text(cursor.sensor_id.clone()));
+            }
+            let where_sql = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", conditions.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT {ALERT_COLUMNS} FROM alerts{where_sql} \
+             ORDER BY ts DESC, alert_id DESC, sensor_id DESC LIMIT ?"
+            );
+            binds.push(Bind::U64(chunk_rows as u64));
+            let query = bind_all(state.store.client().query(&sql), binds);
+            let rows =
+                match tokio::time::timeout(
+                    remaining,
+                    async move { query.fetch_all::<AlertRow>().await },
+                )
+                .await
+                {
+                    Err(_) => return Err(ScanChunkError::Timeout),
+                    Ok(Err(err)) => {
+                        return Err(ScanChunkError::Api(super::clickhouse_error(
+                            "failed to query alerts",
+                            err,
+                        )));
+                    }
+                    Ok(Ok(rows)) => rows,
+                };
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids: Vec<String> = rows.iter().map(|row| row.alert_id.to_string()).collect();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ScanChunkError::Timeout);
+            }
+            let stored =
+                match tokio::time::timeout(remaining, load_state_statuses(state.auth.pool(), &ids))
+                    .await
+                {
+                    Err(_) => return Err(ScanChunkError::Timeout),
+                    Ok(Err(err)) => return Err(ScanChunkError::Api(err)),
+                    Ok(Ok(stored)) => stored,
+                };
+            Ok(rows
+                .into_iter()
+                .map(|row| {
+                    let status = stored.get(&row.alert_id.to_string()).cloned();
+                    (row, status)
+                })
+                .collect())
+        },
+    )
+    .await
+}
+
+/// Alert counts in fixed 5-minute buckets.
+#[utoipa::path(
+    get,
+    path = "/api/v1/alerts/timeseries",
+    tag = "alerts",
+    params(
+        ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days"),
+        ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339; defaults to now"),
+        ("bucket_seconds" = Option<u32>, Query, description = "Bucket width; omitted or 300 (5 minutes) only", minimum = 300, maximum = 300),
+        ("sensor_id" = Option<String>, Query, description = "Sensor that recorded the alert"),
+        ("signature_id" = Option<String>, Query, description = "One integer or a comma separated list"),
+        ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
+        ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
+        ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
+        ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes)"),
+        ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly"),
+        ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility")
+    ),
+    responses(
+        (status = 200, description = "5-minute alert counts, oldest first", body = AlertTimeseriesResponse),
+        (status = 400, description = "Invalid parameter, or status filter scan reached the row limit for the requested window", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable or too slow, or the status scan timed out", body = super::ErrorResponse),
+        (status = 500, description = "ClickHouse or SQLite query failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn alert_timeseries(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<AlertTimeseriesResponse>, ApiError> {
+    let bucket_seconds = parse_timeseries_bucket(&params)?;
+    let status_filter = parse_status_filter(&params)?;
+    let mut filters = AlertFilters::from_params(&params)?;
+    if filters.asset_group.is_some() {
+        let assets = load_assets(&state).await?;
+        filters.resolve_asset_group(&assets);
+    }
+    let window = resolve_timeseries_window(filters.from, filters.to, Utc::now())?;
+    filters.from = Some(window.from);
+    filters.to = Some(window.to);
+
+    let mut base_conditions: Vec<String> = Vec::new();
+    let mut base_binds: Vec<Bind> = Vec::new();
+    filters.push(&mut base_conditions, &mut base_binds);
+
+    let budget = super::query_timeout(&state);
+    let counts = tokio::time::timeout(
+        budget,
+        collect_timeseries_counts(
+            &state,
+            &base_conditions,
+            &base_binds,
+            status_filter.as_ref(),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::unavailable(format!(
+            "alert timeseries query timed out after {} ms",
+            budget.as_millis()
+        ))
+    })??;
+
+    let items = build_timeseries_points(&counts, window.from, window.to, bucket_seconds);
+    Ok(Json(AlertTimeseriesResponse {
+        bucket_seconds,
+        from: rfc3339(window.from),
+        to: rfc3339(window.to),
+        items,
+    }))
+}
+
+fn parse_timeseries_bucket(params: &HashMap<String, String>) -> Result<u32, ApiError> {
+    let Some(raw) = params.get("bucket_seconds") else {
+        return Ok(TIMESERIES_BUCKET_SECONDS);
+    };
+    let value = raw.trim().parse::<u32>().ok();
+    if value != Some(TIMESERIES_BUCKET_SECONDS) {
+        return Err(ApiError::invalid_argument(
+            "bucket_seconds",
+            format!("bucket_seconds must be {TIMESERIES_BUCKET_SECONDS}"),
+        ));
+    }
+    Ok(TIMESERIES_BUCKET_SECONDS)
+}
+
+struct TimeseriesWindow {
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+}
+
+fn resolve_timeseries_window(
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<TimeseriesWindow, ApiError> {
+    let to = to.unwrap_or(now);
+    let from = from.unwrap_or_else(|| to - ChronoDuration::hours(24));
+    if from >= to {
+        return Err(ApiError::invalid_argument("from", "from must be before to"));
+    }
+    if to - from > ChronoDuration::days(MAX_TIMESERIES_DAYS) {
+        return Err(ApiError::invalid_argument(
+            "from",
+            format!("time range must not exceed {MAX_TIMESERIES_DAYS} days"),
+        ));
+    }
+    Ok(TimeseriesWindow { from, to })
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct TimeseriesRow {
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    bucket: DateTime<Utc>,
+    severity: u8,
+    alert_count: u64,
+}
+
+async fn query_timeseries_rows(
+    state: &AppState,
+    conditions: &[String],
+    binds: &[Bind],
+) -> Result<Vec<TimeseriesRow>, ApiError> {
+    let where_sql = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT toDateTime64(toStartOfInterval(ts, INTERVAL {TIMESERIES_BUCKET_SECONDS} SECOND), 6, 'UTC') AS bucket, \
+         severity, count() AS alert_count FROM alerts{where_sql} \
+         GROUP BY bucket, severity ORDER BY bucket ASC, severity ASC"
+    );
+    let query = bind_all(state.store.client().query(&sql), binds.to_vec());
+    timed(state, "failed to query alert timeseries", async move {
+        query.fetch_all::<TimeseriesRow>().await
+    })
+    .await
+}
+
+type BucketCounts = BTreeMap<i64, BTreeMap<u8, u64>>;
+
+fn add_timeseries_rows(counts: &mut BucketCounts, rows: Vec<TimeseriesRow>) {
+    for row in rows {
+        *counts
+            .entry(row.bucket.timestamp_micros())
+            .or_default()
+            .entry(row.severity)
+            .or_insert(0) += row.alert_count;
+    }
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct TimeseriesScanRow {
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    ts: DateTime<Utc>,
+    alert_id: u64,
+    sensor_id: String,
+    severity: u8,
+}
+
+/// Window-aware status scan for `/timeseries`: reads alerts matching the
+/// ClickHouse filters in keyset batches, looks the batch's states up in
+/// SQLite and aggregates 5-minute buckets in Rust. Only alerts inside the
+/// requested window are inspected, so global `alert_state` growth no longer
+/// causes a permanent error. A shared deadline bounds total time and at most
+/// [`MAX_TIMESERIES_SCAN_ROWS`] rows are scanned.
+async fn collect_timeseries_counts_scan(
+    state: &AppState,
+    base_conditions: &[String],
+    base_binds: &[Bind],
+    filter: &TriageFilter,
+) -> Result<BucketCounts, ApiError> {
+    let budget = super::query_timeout(state);
+    let deadline = Instant::now() + budget;
+    let timeout_error = || {
+        ApiError::unavailable(format!(
+            "alert timeseries status scan timed out after {} ms",
+            budget.as_millis()
+        ))
+    };
+    let bucket_micros = i64::from(TIMESERIES_BUCKET_SECONDS) * 1_000_000;
+    let mut counts: BucketCounts = BTreeMap::new();
+    let mut cursor: Option<AlertCursor> = None;
+    let mut scanned = 0usize;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error());
+        }
+        let mut conditions = base_conditions.to_vec();
+        let mut binds = base_binds.to_vec();
+        if let Some(cursor) = &cursor {
+            conditions
+                .push("(toUnixTimestamp64Micro(ts), alert_id, sensor_id) < (?, ?, ?)".to_owned());
+            binds.push(Bind::Micros(cursor.micros));
+            binds.push(Bind::U64(cursor.alert_id));
+            binds.push(Bind::Text(cursor.sensor_id.clone()));
+        }
+        let where_sql = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT ts, alert_id, sensor_id, severity FROM alerts{where_sql} \
+             ORDER BY ts DESC, alert_id DESC, sensor_id DESC LIMIT ?"
+        );
+        binds.push(Bind::U64(TIMESERIES_SCAN_CHUNK_ROWS as u64));
+        let query = bind_all(state.store.client().query(&sql), binds);
+        let rows = match tokio::time::timeout(remaining, async move {
+            query.fetch_all::<TimeseriesScanRow>().await
+        })
+        .await
+        {
+            Err(_) => return Err(timeout_error()),
+            Ok(Err(err)) => {
+                return Err(super::clickhouse_error(
+                    "failed to query alert timeseries",
+                    err,
+                ));
+            }
+            Ok(Ok(rows)) => rows,
+        };
+        let chunk_len = rows.len();
+        if chunk_len == 0 {
+            break;
+        }
+        let last_key = rows.last().map(|row| AlertCursor {
+            micros: row.ts.timestamp_micros(),
+            alert_id: row.alert_id,
+            sensor_id: row.sensor_id.clone(),
+        });
+        let ids: Vec<String> = rows.iter().map(|row| row.alert_id.to_string()).collect();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error());
+        }
+        let stored =
+            match tokio::time::timeout(remaining, load_state_statuses(state.auth.pool(), &ids))
+                .await
+            {
+                Err(_) => return Err(timeout_error()),
+                Ok(Err(err)) => return Err(err),
+                Ok(Ok(stored)) => stored,
+            };
+        for row in rows {
+            let stored_status = stored.get(&row.alert_id.to_string()).map(String::as_str);
+            if !filter.matches(stored_status) {
+                continue;
+            }
+            let bucket = row.ts.timestamp_micros().div_euclid(bucket_micros) * bucket_micros;
+            *counts
+                .entry(bucket)
+                .or_default()
+                .entry(row.severity)
+                .or_insert(0) += 1;
+        }
+        scanned += chunk_len;
+        if chunk_len < TIMESERIES_SCAN_CHUNK_ROWS {
+            break;
+        }
+        if scanned >= MAX_TIMESERIES_SCAN_ROWS {
+            return Err(ApiError::invalid_argument(
+                "status",
+                format!(
+                    "status filter scan reached the {MAX_TIMESERIES_SCAN_ROWS}-row limit in the requested window; reduce the time range or filters"
+                ),
+            ));
+        }
+        cursor = last_key;
+    }
+    Ok(counts)
+}
+
+async fn collect_timeseries_counts(
+    state: &AppState,
+    base_conditions: &[String],
+    base_binds: &[Bind],
+    status_filter: Option<&TriageFilter>,
+) -> Result<BucketCounts, ApiError> {
+    let mut counts: BucketCounts = BTreeMap::new();
+    if let Some(filter) = status_filter {
+        // Hybrid strategy: small state sets are pushed into the ClickHouse
+        // aggregate as a bounded IN/NOT IN list (still bounded by the
+        // time-window base conditions); only larger sets scan the window.
+        let (mode, ids) =
+            load_triage_filter_ids(state.auth.pool(), filter, MAX_STATUS_IN_IDS).await?;
+        if ids.len() <= MAX_STATUS_IN_IDS {
+            let mut conditions = base_conditions.to_vec();
+            let mut binds = base_binds.to_vec();
+            push_triage_condition(mode, &ids, &mut conditions, &mut binds);
+            let rows = query_timeseries_rows(state, &conditions, &binds).await?;
+            add_timeseries_rows(&mut counts, rows);
+            return Ok(counts);
+        }
+        return collect_timeseries_counts_scan(state, base_conditions, base_binds, filter).await;
+    }
+    let rows = query_timeseries_rows(state, base_conditions, base_binds).await?;
+    add_timeseries_rows(&mut counts, rows);
+    Ok(counts)
+}
+
+fn build_timeseries_points(
+    counts: &BucketCounts,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    bucket_seconds: u32,
+) -> Vec<AlertTimeseriesPoint> {
+    let total: u64 = counts
+        .values()
+        .flat_map(|severities| severities.values())
+        .copied()
+        .sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let bucket_micros = i64::from(bucket_seconds) * 1_000_000;
+    if bucket_micros <= 0 {
+        return Vec::new();
+    }
+    let start = from.timestamp_micros().div_euclid(bucket_micros) * bucket_micros;
+    let end = to.timestamp_micros();
+    let mut items = Vec::new();
+    let mut current = start;
+    while current < end {
+        let severities = counts.get(&current);
+        let count = severities
+            .map(|map| map.values().copied().sum())
+            .unwrap_or(0);
+        let severity_counts = severities
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, value)| **value > 0)
+                    .map(|(severity, value)| AlertSeverityCount {
+                        severity: *severity,
+                        count: *value,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let bucket_start =
+            DateTime::<Utc>::from_timestamp_micros(current).map_or_else(String::new, rfc3339);
+        items.push(AlertTimeseriesPoint {
+            bucket_start,
+            count,
+            severity_counts,
+        });
+        let Some(next) = current.checked_add(bucket_micros) else {
+            break;
+        };
+        current = next;
+    }
+    items
 }
 
 /// One alert by id.
@@ -822,7 +1831,9 @@ pub async fn get_alert(
                 "alert {alert_id} was not found in the requested window"
             ))
         })?;
-    Ok(Json(row.into_item(&state.labels)))
+    let mut item = row.into_item(&state.labels);
+    attach_triage_to_items(&state, std::slice::from_mut(&mut item)).await?;
+    Ok(Json(item))
 }
 
 /// Alerts correlated with one alert, grouped by flow, five-tuple, source and
@@ -866,80 +1877,7 @@ pub async fn related_alerts(
         let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
-
-        let span = ChronoDuration::seconds(i64::from(window));
-        let from = base.ts - span;
-        let to = base.ts + span;
-        let base_micros = base.ts.timestamp_micros();
-
-        // Every group is restricted to the base alert's sensor and time window,
-        // so ClickHouse reads a range of the sorting key instead of the whole
-        // table; the address equality checks are answered by the bloom-filter
-        // indexes on src_ip/dest_ip. All four run concurrently under one
-        // request budget.
-        let (flow, five_tuple, src, dst) = tokio::join!(
-            related_group(
-                &state,
-                &base.sensor_id,
-                from,
-                to,
-                base_micros,
-                base.alert_id,
-                "flow_id = ?",
-                vec![Bind::U64(base.flow_id)],
-            ),
-            related_group(
-                &state,
-                &base.sensor_id,
-                from,
-                to,
-                base_micros,
-                base.alert_id,
-                "proto = ? AND alerts.src_ip = toIPv6(?) AND src_port = ? \
-                 AND alerts.dest_ip = toIPv6(?) AND dest_port = ?",
-                vec![
-                    Bind::Text(base.proto.clone()),
-                    Bind::Text(base.raw_src()),
-                    Bind::U16(base.src_port),
-                    Bind::Text(base.raw_dest()),
-                    Bind::U16(base.dest_port),
-                ],
-            ),
-            related_group(
-                &state,
-                &base.sensor_id,
-                from,
-                to,
-                base_micros,
-                base.alert_id,
-                "alerts.src_ip = toIPv6(?)",
-                vec![Bind::Text(base.raw_src())],
-            ),
-            related_group(
-                &state,
-                &base.sensor_id,
-                from,
-                to,
-                base_micros,
-                base.alert_id,
-                "alerts.dest_ip = toIPv6(?)",
-                vec![Bind::Text(base.raw_dest())],
-            ),
-        );
-        let (same_flow, t1) = flow?;
-        let (same_five_tuple, t2) = five_tuple?;
-        let (same_src, t3) = src?;
-        let (same_dst, t4) = dst?;
-
-        Ok::<_, ApiError>(AlertRelatedResponse {
-            base: base.into_item(&state.labels),
-            window_seconds: window,
-            same_flow,
-            same_five_tuple,
-            same_src,
-            same_dst,
-            truncated: t1 || t2 || t3 || t4,
-        })
+        build_related(&state, &base, window).await
     })
     .await
     .map_err(|_| {
@@ -950,6 +1888,88 @@ pub async fn related_alerts(
     })??;
 
     Ok(Json(response))
+}
+
+async fn build_related(
+    state: &AppState,
+    base: &AlertRow,
+    window: u32,
+) -> Result<AlertRelatedResponse, ApiError> {
+    let span = ChronoDuration::seconds(i64::from(window));
+    let from = base.ts - span;
+    let to = base.ts + span;
+    let base_micros = base.ts.timestamp_micros();
+
+    // Every group is restricted to the base alert's sensor and time window,
+    // so ClickHouse reads a range of the sorting key instead of the whole
+    // table; the address equality checks are answered by the bloom-filter
+    // indexes on src_ip/dest_ip. All four run concurrently under one
+    // request budget.
+    let (flow, five_tuple, src, dst) = tokio::join!(
+        related_group(
+            state,
+            &base.sensor_id,
+            from,
+            to,
+            base_micros,
+            base.alert_id,
+            "flow_id = ?",
+            vec![Bind::U64(base.flow_id)],
+        ),
+        related_group(
+            state,
+            &base.sensor_id,
+            from,
+            to,
+            base_micros,
+            base.alert_id,
+            "proto = ? AND alerts.src_ip = toIPv6(?) AND src_port = ? \
+             AND alerts.dest_ip = toIPv6(?) AND dest_port = ?",
+            vec![
+                Bind::Text(base.proto.clone()),
+                Bind::Text(base.raw_src()),
+                Bind::U16(base.src_port),
+                Bind::Text(base.raw_dest()),
+                Bind::U16(base.dest_port),
+            ],
+        ),
+        related_group(
+            state,
+            &base.sensor_id,
+            from,
+            to,
+            base_micros,
+            base.alert_id,
+            "alerts.src_ip = toIPv6(?)",
+            vec![Bind::Text(base.raw_src())],
+        ),
+        related_group(
+            state,
+            &base.sensor_id,
+            from,
+            to,
+            base_micros,
+            base.alert_id,
+            "alerts.dest_ip = toIPv6(?)",
+            vec![Bind::Text(base.raw_dest())],
+        ),
+    );
+    let (same_flow, t1) = flow?;
+    let (same_five_tuple, t2) = five_tuple?;
+    let (same_src, t3) = src?;
+    let (same_dst, t4) = dst?;
+
+    let mut response = AlertRelatedResponse {
+        base: base.clone().into_item(&state.labels),
+        window_seconds: window,
+        same_flow,
+        same_five_tuple,
+        same_src,
+        same_dst,
+        truncated: t1 || t2 || t3 || t4,
+    };
+    attach_triage_to_related(state, &mut response).await?;
+    Ok(response)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1042,25 +2062,7 @@ pub async fn alert_timeline(
         let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
-
-        let span = ChronoDuration::seconds(i64::from(window));
-        let from = base.ts - span;
-        let to = base.ts + span;
-        let sensor = base.sensor_id.clone();
-        let flow_id = base.flow_id;
-
-        let (mut entries, truncated) =
-            query_timeline_rows(&state, &sensor, flow_id, from, to).await?;
-        entries.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.kind.cmp(&b.kind)));
-
-        Ok::<_, ApiError>(AlertTimelineResponse {
-            alert_id: base.alert_id,
-            sensor_id: base.sensor_id,
-            flow_id,
-            window_seconds: window,
-            items: entries,
-            truncated,
-        })
+        build_timeline(&state, &base, window).await
     })
     .await
     .map_err(|_| {
@@ -1071,6 +2073,27 @@ pub async fn alert_timeline(
     })??;
 
     Ok(Json(response))
+}
+
+async fn build_timeline(
+    state: &AppState,
+    base: &AlertRow,
+    window: u32,
+) -> Result<AlertTimelineResponse, ApiError> {
+    let span = ChronoDuration::seconds(i64::from(window));
+    let from = base.ts - span;
+    let to = base.ts + span;
+    let (mut entries, truncated) =
+        query_timeline_rows(state, &base.sensor_id, base.flow_id, from, to).await?;
+    entries.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.kind.cmp(&b.kind)));
+    Ok(AlertTimelineResponse {
+        alert_id: base.alert_id,
+        sensor_id: base.sensor_id.clone(),
+        flow_id: base.flow_id,
+        window_seconds: window,
+        items: entries,
+        truncated,
+    })
 }
 
 /// Current triage state of one alert.
@@ -1094,6 +2117,23 @@ pub async fn get_alert_state(
     Ok(Json(read_alert_state(&state, alert_id).await?))
 }
 
+fn state_response_from_row(
+    alert_id_text: &str,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<AlertStateResponse, ApiError> {
+    let status = row
+        .try_get::<String, _>("status")
+        .map_err(|_| ApiError::internal("failed to read alert_state.status", &"column missing"))?;
+    Ok(AlertStateResponse {
+        alert_id: alert_id_text.to_owned(),
+        status,
+        assignee_id: row.try_get("assignee_id").ok().flatten(),
+        note: row.try_get("note").ok().flatten(),
+        updated_at: row.try_get("updated_at").ok().flatten(),
+        found: true,
+    })
+}
+
 async fn read_alert_state(state: &AppState, alert_id: u64) -> Result<AlertStateResponse, ApiError> {
     let alert_id_text = alert_id.to_string();
     let row = sqlx::query(
@@ -1114,20 +2154,145 @@ async fn read_alert_state(state: &AppState, alert_id: u64) -> Result<AlertStateR
             found: false,
         });
     };
-    let Ok(status) = row.try_get::<String, _>("status") else {
-        return Err(ApiError::internal(
-            "failed to read alert_state.status",
-            &"column missing",
+    state_response_from_row(&alert_id_text, &row)
+}
+
+fn validate_alert_status(status: &str) -> Result<(), ApiError> {
+    if !ALERT_STATUSES.contains(&status) {
+        return Err(ApiError::invalid_argument(
+            "status",
+            "status must be one of open, acknowledged, closed or false_positive",
         ));
-    };
-    Ok(AlertStateResponse {
-        alert_id: alert_id_text,
-        status,
-        assignee_id: row.try_get("assignee_id").ok().flatten(),
-        note: row.try_get("note").ok().flatten(),
-        updated_at: row.try_get("updated_at").ok().flatten(),
-        found: true,
-    })
+    }
+    Ok(())
+}
+
+fn validate_alert_note(note: Option<&str>) -> Result<(), ApiError> {
+    if let Some(note) = note
+        && note.len() > 4096
+    {
+        return Err(ApiError::invalid_argument(
+            "note",
+            "note must be at most 4096 bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// One validated `alert_state` upsert shared by the single and batch handlers.
+#[derive(Debug, Clone)]
+struct AlertStateWrite {
+    alert_id_text: String,
+    status: String,
+    assignee_id: Option<String>,
+    note: Option<String>,
+}
+
+/// Resolve the assignee: explicit assignees are only valid for non-`open`
+/// states and must exist in `users`; without one the caller is assigned for
+/// non-`open` statuses, matching the single PATCH endpoint.
+async fn resolve_assignee(
+    state: &AppState,
+    status: &str,
+    explicit: Option<String>,
+    principal: &Principal,
+) -> Result<Option<String>, ApiError> {
+    if status == "open" {
+        if explicit.is_some() {
+            return Err(ApiError::invalid_argument(
+                "assignee_id",
+                "assignee_id must be omitted when status is open",
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(assignee) = explicit {
+        let exists =
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM users WHERE id = ? AND disabled = 0")
+                .bind(&assignee)
+                .fetch_optional(state.auth.pool())
+                .await
+                .map_err(|err| ApiError::internal("failed to validate assignee_id", &err))?;
+        if exists.is_none() {
+            return Err(ApiError::invalid_argument(
+                "assignee_id",
+                "assignee_id does not refer to an active user",
+            ));
+        }
+        return Ok(Some(assignee));
+    }
+    Ok((!principal.user_id.is_empty()).then(|| principal.user_id.clone()))
+}
+
+/// Write all states and their per-alert `alert.state` audit rows in one
+/// SQLite transaction, reading the stored states back before committing. Any
+/// failure (state write, read-back or audit insert) rolls the whole operation
+/// back (all-or-nothing).
+async fn write_alert_states(
+    state: &AppState,
+    writes: &[AlertStateWrite],
+    principal: &Principal,
+    ip: &ClientIp,
+) -> Result<Vec<AlertStateResponse>, ApiError> {
+    let mut tx = state
+        .auth
+        .pool()
+        .begin()
+        .await
+        .map_err(|err| ApiError::internal("failed to write alert_state", &err))?;
+    let actor = (!principal.user_id.is_empty()).then_some(principal.user_id.as_str());
+    for write in writes {
+        sqlx::query(
+            "INSERT INTO alert_state (id, alert_id, status, assignee_id, note, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
+             ON CONFLICT (alert_id) DO UPDATE SET status = excluded.status, \
+                 assignee_id = excluded.assignee_id, note = excluded.note, \
+                 updated_at = excluded.updated_at",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&write.alert_id_text)
+        .bind(&write.status)
+        .bind(&write.assignee_id)
+        .bind(write.note.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| ApiError::internal("failed to write alert_state", &err))?;
+        sqlx::query(
+            "INSERT INTO audit_log \
+             (id, actor_id, action, object_type, object_id, result, source_ip) \
+             VALUES (?, ?, 'alert.state', 'alert', ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(actor)
+        .bind(&write.alert_id_text)
+        .bind(crate::auth::audit::SUCCESS)
+        .bind(Some(ip.0.as_str()))
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| ApiError::internal("failed to write audit log", &err))?;
+    }
+    let mut items = Vec::with_capacity(writes.len());
+    for write in writes {
+        let row = sqlx::query(
+            "SELECT status, assignee_id, note, updated_at FROM alert_state WHERE alert_id = ?",
+        )
+        .bind(&write.alert_id_text)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+        let Some(row) = row else {
+            return Err(ApiError::internal(
+                "failed to read alert_state after write",
+                &"row missing",
+            ));
+        };
+        items.push(state_response_from_row(&write.alert_id_text, &row)?);
+    }
+    tx.commit()
+        .await
+        .map_err(|err| ApiError::internal("failed to write alert_state", &err))?;
+    Ok(items)
 }
 
 /// Acknowledge, close, mark as false positive or reopen one alert.
@@ -1135,7 +2300,9 @@ async fn read_alert_state(state: &AppState, alert_id: u64) -> Result<AlertStateR
 /// Writes SQLite `alert_state`; the ClickHouse alert row is never modified.
 /// `analyst` and `admin` may call this, `viewer` gets 403 from the RBAC
 /// middleware. POST is accepted as an alias for PATCH (PLAN.md §7.4 lists
-/// POST).
+/// POST). Unlike the batch endpoint this single-alert PATCH does not verify
+/// ClickHouse existence (documented compatibility boundary; see
+/// KNOWN_ISSUES.md).
 #[utoipa::path(
     patch,
     path = "/api/v1/alerts/{alert_id}/state",
@@ -1160,54 +2327,19 @@ pub async fn set_alert_state(
 ) -> Result<(StatusCode, Json<AlertStateResponse>), ApiError> {
     let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
     let Json(body) = payload.map_err(body_error)?;
-    const STATUSES: [&str; 4] = ["open", "acknowledged", "closed", "false_positive"];
-    if !STATUSES.contains(&body.status.as_str()) {
-        return Err(ApiError::invalid_argument(
-            "status",
-            "status must be one of open, acknowledged, closed or false_positive",
-        ));
-    }
-    if let Some(note) = &body.note
-        && note.len() > 4096
-    {
-        return Err(ApiError::invalid_argument(
-            "note",
-            "note must be at most 4096 bytes",
-        ));
-    }
+    validate_alert_status(&body.status)?;
+    validate_alert_note(body.note.as_deref())?;
 
     let alert_id_text = alert_id.to_string();
-    let assignee =
-        (body.status != "open" && !principal.user_id.is_empty()).then(|| principal.user_id.clone());
-
-    sqlx::query(
-        "INSERT INTO alert_state (id, alert_id, status, assignee_id, note, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
-                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
-         ON CONFLICT (alert_id) DO UPDATE SET status = excluded.status, \
-             assignee_id = excluded.assignee_id, note = excluded.note, \
-             updated_at = excluded.updated_at",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&alert_id_text)
-    .bind(&body.status)
-    .bind(assignee)
-    .bind(body.note.as_deref())
-    .execute(state.auth.pool())
-    .await
-    .map_err(|err| ApiError::internal("failed to write alert_state", &err))?;
-
-    super::audit(
-        &state,
-        &principal,
-        &ip,
-        "alert.state",
-        "alert",
-        Some(&alert_id_text),
-    )
-    .await;
-
-    let state_body = read_alert_state(&state, alert_id).await?;
+    let assignee = resolve_assignee(&state, &body.status, None, &principal).await?;
+    let writes = [AlertStateWrite {
+        alert_id_text: alert_id_text.clone(),
+        status: body.status,
+        assignee_id: assignee,
+        note: body.note,
+    }];
+    let mut items = write_alert_states(&state, &writes, &principal, &ip).await?;
+    let state_body = items.pop().expect("one write produces one state response");
     Ok((StatusCode::OK, Json(state_body)))
 }
 
@@ -1474,6 +2606,850 @@ pub(crate) async fn load_alert_states(
     Ok(states)
 }
 
+/// Batch triage update: apply one status/assignee/note to up to 200 alerts.
+///
+/// Validation runs before any write, and every `alert_ids` entry must exist in
+/// the retained ClickHouse `alerts` table (last 180 days) so triaging unknown
+/// ids cannot bloat SQLite. Verification checks the recent 7-day partitions
+/// first and only scans the older part of the 180-day window when needed,
+/// under a short shared timeout (min of `operation_timeout_ms` and 5 s); ids
+/// older than the 180-day retention window are rejected. The single PATCH
+/// endpoint intentionally does not perform this ClickHouse check (documented
+/// compatibility boundary). All state updates and their per-alert
+/// `alert.state` audit rows commit in one SQLite transaction
+/// (all-or-nothing); on failure a generic 500 is returned and nothing is
+/// stored.
+#[utoipa::path(
+    post,
+    path = "/api/v1/alerts/batch-state",
+    tag = "alerts",
+    request_body = AlertBatchStateRequest,
+    responses(
+        (status = 200, description = "All alerts updated together with their audit rows in one SQLite transaction", body = AlertBatchStateResponse),
+        (status = 400, description = "Invalid alert_ids, status, assignee_id or note; or one or more alert_ids do not exist in the retained alert window", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not perform this operation", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable, or alert id verification timed out (recent 7-day check first, then older part of the 180-day window; capped at 5 s)", body = super::ErrorResponse),
+        (status = 500, description = "SQLite write failed; nothing was changed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn batch_set_alert_state(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(ip): Extension<ClientIp>,
+    payload: Result<Json<AlertBatchStateRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<AlertBatchStateResponse>), ApiError> {
+    let Json(body) = payload.map_err(body_error)?;
+    validate_alert_status(&body.status)?;
+    validate_alert_note(body.note.as_deref())?;
+    let alert_ids = normalize_batch_alert_ids(&body.alert_ids)?;
+    let explicit_assignee = match body.assignee_id {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::invalid_argument(
+                    "assignee_id",
+                    "assignee_id must not be empty",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    let assignee = resolve_assignee(&state, &body.status, explicit_assignee, &principal).await?;
+    verify_alert_ids_exist(&state, &alert_ids).await?;
+
+    let writes: Vec<AlertStateWrite> = alert_ids
+        .iter()
+        .map(|alert_id| AlertStateWrite {
+            alert_id_text: alert_id.to_string(),
+            status: body.status.clone(),
+            assignee_id: assignee.clone(),
+            note: body.note.clone(),
+        })
+        .collect();
+    let items = write_alert_states(&state, &writes, &principal, &ip).await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(AlertBatchStateResponse {
+            updated: items.len() as u32,
+            items,
+        }),
+    ))
+}
+
+/// Alert ids are verified against the ClickHouse retention window (180 days,
+/// matching the `alerts` TTL) before any SQLite state or audit write. The
+/// common recent window (7 days) is checked first so typical batches only
+/// scan the recent partitions; older ids fall back to the rest of the
+/// 180-day window. The whole verification shares a short timeout (capped at
+/// 5 s / `operation_timeout_ms`) because `alerts` has no `alert_id` index.
+const BATCH_EXISTENCE_WINDOW_DAYS: i64 = 180;
+const BATCH_EXISTENCE_RECENT_DAYS: i64 = 7;
+const BATCH_EXISTENCE_TIMEOUT_MS: u64 = 5000;
+
+async fn query_existing_alert_ids(
+    state: &AppState,
+    ids: &[u64],
+    time_condition: &str,
+    deadline: Instant,
+    budget: Duration,
+) -> Result<HashSet<String>, ApiError> {
+    #[derive(Debug, clickhouse::Row, Deserialize)]
+    struct AlertIdRow {
+        alert_id: String,
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ApiError::unavailable(format!(
+            "alert id verification timed out after {} ms",
+            budget.as_millis()
+        )));
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT DISTINCT toString(alert_id) AS alert_id FROM alerts \
+         WHERE alert_id IN ({placeholders}) AND {time_condition}"
+    );
+    let binds: Vec<Bind> = ids.iter().map(|id| Bind::U64(*id)).collect();
+    let query = bind_all(state.store.client().query(&sql), binds);
+    match tokio::time::timeout(
+        remaining,
+        async move { query.fetch_all::<AlertIdRow>().await },
+    )
+    .await
+    {
+        Err(_) => Err(ApiError::unavailable(format!(
+            "alert id verification timed out after {} ms",
+            budget.as_millis()
+        ))),
+        Ok(Err(err)) => Err(super::clickhouse_error(
+            "failed to verify alert_ids exist",
+            err,
+        )),
+        Ok(Ok(rows)) => Ok(rows.into_iter().map(|row| row.alert_id).collect()),
+    }
+}
+
+async fn verify_alert_ids_exist(state: &AppState, ids: &[u64]) -> Result<(), ApiError> {
+    let budget = super::query_timeout(state).min(Duration::from_millis(BATCH_EXISTENCE_TIMEOUT_MS));
+    let deadline = Instant::now() + budget;
+    let mut missing: HashSet<String> = ids.iter().map(ToString::to_string).collect();
+
+    let recent_condition = format!("ts >= now() - INTERVAL {BATCH_EXISTENCE_RECENT_DAYS} DAY");
+    let recent = query_existing_alert_ids(state, ids, &recent_condition, deadline, budget).await?;
+    missing.retain(|id| !recent.contains(id));
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let older_ids: Vec<u64> = ids
+        .iter()
+        .copied()
+        .filter(|id| missing.contains(&id.to_string()))
+        .collect();
+    let older_condition = format!(
+        "ts >= now() - INTERVAL {BATCH_EXISTENCE_WINDOW_DAYS} DAY \
+         AND ts < now() - INTERVAL {BATCH_EXISTENCE_RECENT_DAYS} DAY"
+    );
+    let older =
+        query_existing_alert_ids(state, &older_ids, &older_condition, deadline, budget).await?;
+    missing.retain(|id| !older.contains(id));
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_argument(
+            "alert_ids",
+            "one or more alert_ids do not exist in the retained alert window",
+        ))
+    }
+}
+
+/// Deduplicate and validate batch alert ids (decimal u64 strings).
+fn normalize_batch_alert_ids(raw: &[String]) -> Result<Vec<u64>, ApiError> {
+    let invalid =
+        || ApiError::invalid_argument("alert_ids", "alert_ids must be decimal u64 strings");
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for value in raw {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let id = trimmed.parse::<u64>().map_err(|_| invalid())?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err(ApiError::invalid_argument(
+            "alert_ids",
+            "alert_ids must contain at least one alert id",
+        ));
+    }
+    if ids.len() > MAX_BATCH_ALERT_IDS {
+        return Err(ApiError::invalid_argument(
+            "alert_ids",
+            format!("alert_ids accepts at most {MAX_BATCH_ALERT_IDS} unique alert ids"),
+        ));
+    }
+    Ok(ids)
+}
+
+/// Download one alert's complete JSON investigation report.
+///
+/// Read-only endpoint: any authenticated role that may read alerts (viewer,
+/// analyst, admin; read-scoped tokens included) may export. The lookup is
+/// scoped to the single `alert_id` in the path (plus optional base-alert
+/// window parameters); related/timeline/PCAP data hangs off that alert only.
+/// Successful exports write an `alert.export` audit row.
+#[utoipa::path(
+    get,
+    path = "/api/v1/alerts/{alert_id}/export",
+    tag = "alerts",
+    params(
+        ("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`"),
+        ("from" = Option<String>, Query, description = "Lower bound on the base alert `ts`, RFC 3339"),
+        ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339"),
+        ("window_seconds" = Option<u32>, Query, description = "Correlation/timeline window around the alert (default 3600, max 86400)")
+    ),
+    responses(
+        (status = 200, description = "JSON report download", body = AlertExportReport, content_type = "application/json"),
+        (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
+        (status = 404, description = "No alert matches", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
+        (status = 500, description = "ClickHouse or SQLite query failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn export_alert(
+    State(state): State<AppState>,
+    path: Result<Path<u64>, PathRejection>,
+    Query(params): Query<HashMap<String, String>>,
+    Extension(principal): Extension<Principal>,
+    Extension(ip): Extension<ClientIp>,
+) -> Result<Response, ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
+    let sensor_id = parse_text(&params, "sensor_id")?;
+    let from_param = parse_time(&params, "from")?;
+    let to_param = parse_time(&params, "to")?;
+    validate_range(from_param, to_param)?;
+    let window = parse_window(&params)?;
+    let budget = super::query_timeout(&state);
+
+    let report = tokio::time::timeout(budget, async {
+        let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
+        let raw = fetch_alert_raw(&state, &base).await?;
+        let state_body = read_alert_state(&state, alert_id).await?;
+        let related = build_related(&state, &base, window).await?;
+        let timeline = build_timeline(&state, &base, window).await?;
+        let (pcap_items, pcap_truncated) = super::pcap::alert_pcap_items(
+            &state,
+            &base.sensor_id,
+            base.flow_id,
+            base.ts.timestamp_micros(),
+            EXPORT_PCAP_LIMIT,
+        )
+        .await?;
+
+        let mut alert_item = base.into_item(&state.labels);
+        alert_item.triage_status = Some(state_body.status.clone());
+        alert_item.assignee_id = state_body.assignee_id.clone();
+        alert_item.triage_updated_at = state_body.updated_at.clone();
+
+        Ok::<_, ApiError>(AlertExportReport {
+            exported_at: rfc3339(Utc::now()),
+            alert: alert_item,
+            raw: sanitize_raw_eve(&raw),
+            state: state_body,
+            related: AlertExportRelated {
+                window_seconds: related.window_seconds,
+                same_flow: related.same_flow,
+                same_five_tuple: related.same_five_tuple,
+                same_src: related.same_src,
+                same_dst: related.same_dst,
+                truncated: related.truncated,
+            },
+            timeline,
+            pcap: AlertExportPcap {
+                items: pcap_items,
+                truncated: pcap_truncated,
+            },
+        })
+    })
+    .await
+    .map_err(|_| {
+        ApiError::unavailable(format!(
+            "alert export query timed out after {} ms",
+            budget.as_millis()
+        ))
+    })??;
+
+    super::audit(
+        &state,
+        &principal,
+        &ip,
+        "alert.export",
+        "alert",
+        Some(&alert_id.to_string()),
+    )
+    .await;
+
+    let filename = export_filename(alert_id);
+    let mut response = Json(report).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    let disposition =
+        header::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+            .map_err(|err| ApiError::internal("cannot build export headers", &err))?;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_DISPOSITION, disposition);
+    Ok(response)
+}
+
+/// Lightweight sanitized raw EVE row for one alert.
+///
+/// Read-only endpoint (same auth/read permission as the alert detail):
+/// viewer/analyst/admin and read-scoped tokens may read it. Successful reads
+/// write an `alert.raw` audit row.
+#[utoipa::path(
+    get,
+    path = "/api/v1/alerts/{alert_id}/raw",
+    tag = "alerts",
+    params(
+        ("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`"),
+        ("from" = Option<String>, Query, description = "Lower bound on the base alert `ts`, RFC 3339"),
+        ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339")
+    ),
+    responses(
+        (status = 200, description = "Sanitized raw EVE JSON", body = AlertRawResponse),
+        (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
+        (status = 404, description = "No alert matches", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
+        (status = 500, description = "ClickHouse query failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn get_alert_raw(
+    State(state): State<AppState>,
+    path: Result<Path<u64>, PathRejection>,
+    Query(params): Query<HashMap<String, String>>,
+    Extension(principal): Extension<Principal>,
+    Extension(ip): Extension<ClientIp>,
+) -> Result<Json<AlertRawResponse>, ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
+    let sensor_id = parse_text(&params, "sensor_id")?;
+    let from_param = parse_time(&params, "from")?;
+    let to_param = parse_time(&params, "to")?;
+    validate_range(from_param, to_param)?;
+    let budget = super::query_timeout(&state);
+    let alert_id_text = alert_id.to_string();
+
+    let raw = tokio::time::timeout(budget, async {
+        let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
+        let raw = fetch_alert_raw(&state, &base).await?;
+        Ok::<_, ApiError>(sanitize_raw_eve(&raw))
+    })
+    .await
+    .map_err(|_| {
+        ApiError::unavailable(format!(
+            "alert raw query timed out after {} ms",
+            budget.as_millis()
+        ))
+    })??;
+
+    super::audit(
+        &state,
+        &principal,
+        &ip,
+        "alert.raw",
+        "alert",
+        Some(&alert_id_text),
+    )
+    .await;
+
+    Ok(Json(AlertRawResponse {
+        alert_id: alert_id_text,
+        raw,
+    }))
+}
+
+/// Safe ASCII download filename for an alert export (digits only).
+fn export_filename(alert_id: u64) -> String {
+    format!("alert-{alert_id}.json")
+}
+
+async fn fetch_alert_raw(state: &AppState, base: &AlertRow) -> Result<String, ApiError> {
+    #[derive(Debug, clickhouse::Row, Deserialize)]
+    struct RawRow {
+        raw: String,
+    }
+    let sql = "SELECT raw FROM alerts WHERE alert_id = ? AND sensor_id = ? \
+               AND ts = fromUnixTimestamp64Micro(?, 'UTC') LIMIT 1";
+    let binds = vec![
+        Bind::U64(base.alert_id),
+        Bind::Text(base.sensor_id.clone()),
+        Bind::Micros(base.ts.timestamp_micros()),
+    ];
+    let query = bind_all(state.store.client().query(sql), binds);
+    let rows = timed(state, "failed to query the alert raw row", async move {
+        query.fetch_all::<RawRow>().await
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|row| row.raw)
+        .unwrap_or_default())
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+/// Split a key into normalized lower-case tokens on non-alphanumeric
+/// separators and lower-to-upper camelCase boundaries. `session_resumed`
+/// becomes `[session, resumed]` and `x-api-key` becomes `[x, api, key]`.
+fn key_tokens(key: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower_or_digit = false;
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower_or_digit && !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            current.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_lower_or_digit = false;
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn token_is_sensitive(token: &str) -> bool {
+    matches!(
+        token,
+        "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "passphrase"
+            | "secret"
+            | "token"
+            | "authorization"
+            | "authentication"
+            | "cookie"
+            | "cookies"
+            | "credential"
+            | "credentials"
+            | "apikey"
+            | "sessionid"
+            | "jwt"
+            | "bearer"
+            | "auth"
+            | "sig"
+    )
+}
+
+fn key_is_sensitive(key: &str) -> bool {
+    let tokens = key_tokens(key);
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.iter().any(|token| token_is_sensitive(token)) {
+        return true;
+    }
+    // Exact normalized key names `key` / `session` are sensitive, but a token
+    // like `session_resumed` is not; any `*_key`/`-key`/`.key` suffix is
+    // sensitive (last token == `key`).
+    if tokens.len() == 1 && (tokens[0] == "key" || tokens[0] == "session") {
+        return true;
+    }
+    if tokens.len() > 1 && tokens.last().is_some_and(|last| last == "key") {
+        return true;
+    }
+    const PAIRS: [(&str, &str); 9] = [
+        ("session", "id"),
+        ("session", "token"),
+        ("csrf", "token"),
+        ("refresh", "token"),
+        ("access", "token"),
+        ("id", "token"),
+        ("api", "secret"),
+        ("client", "secret"),
+        ("private", "secret"),
+    ];
+    PAIRS.iter().any(|(left, right)| {
+        tokens
+            .windows(2)
+            .any(|window| window[0] == *left && window[1] == *right)
+    })
+}
+
+fn is_key_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+}
+
+/// Consume a key name including optional bracket suffixes such as
+/// `token[]` or `session[id]`.
+fn scan_key_end(chars: &[char], start: usize) -> usize {
+    let mut end = start;
+    while end < chars.len() && is_key_char(chars[end]) {
+        end += 1;
+    }
+    while end < chars.len() && chars[end] == '[' {
+        let mut close = end + 1;
+        while close < chars.len()
+            && chars[close] != ']'
+            && !chars[close].is_whitespace()
+            && chars[close] != '='
+        {
+            close += 1;
+        }
+        if close < chars.len() && chars[close] == ']' {
+            end = close + 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Whether a header-like `Key:` starts at a line boundary (or, for quoted
+/// keys, after a JSON/object delimiter) rather than inside a URL or path.
+fn header_key_boundary(chars: &[char], start: usize, quoted: bool) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let mut index = start;
+    while index > 0 && matches!(chars[index - 1], ' ' | '\t') {
+        index -= 1;
+    }
+    if index == 0 {
+        return true;
+    }
+    let previous = chars[index - 1];
+    matches!(previous, '\r' | '\n') || (quoted && matches!(previous, '{' | ',' | '[' | ';'))
+}
+
+/// Remove userinfo (`user:pass@`) from every `//authority` occurrence,
+/// including absolute and protocol-relative URLs and multiple URLs in one
+/// string. `///path` (empty authority) is left untouched.
+fn strip_uri_userinfo(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
+            out.push_str("//");
+            i += 2;
+            let start = i;
+            let mut end = i;
+            while end < chars.len()
+                && !chars[end].is_whitespace()
+                && !matches!(
+                    chars[end],
+                    '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '}' | ','
+                )
+            {
+                end += 1;
+            }
+            let authority: String = chars[start..end].iter().collect();
+            if let Some(at) = authority.rfind('@') {
+                out.push_str(&authority[at + 1..]);
+            } else {
+                out.push_str(&authority);
+            }
+            i = end;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Redact `key=value` style assignments anywhere in a string: query strings,
+/// fragments, relative paths, multiple URLs and payload snippets. Keys are
+/// matched by normalized tokens so `design=`/`assign=` stay intact.
+fn sanitize_assignments(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_key_char(ch) && (i == 0 || !is_key_char(chars[i - 1])) {
+            let start = i;
+            let end = scan_key_end(&chars, i);
+            let mut j = end;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '=' {
+                let key: String = chars[start..end].iter().collect();
+                for item in &chars[start..=j] {
+                    out.push(*item);
+                }
+                let mut value_start = j + 1;
+                while value_start < chars.len() && matches!(chars[value_start], ' ' | '\t') {
+                    out.push(chars[value_start]);
+                    value_start += 1;
+                }
+                if key_is_sensitive(&key) {
+                    let mut value_end = value_start;
+                    if value_start < chars.len() && matches!(chars[value_start], '"' | '\'') {
+                        let quote = chars[value_start];
+                        value_end = value_start + 1;
+                        let mut escaped = false;
+                        while value_end < chars.len() {
+                            let current = chars[value_end];
+                            if escaped {
+                                escaped = false;
+                                value_end += 1;
+                                continue;
+                            }
+                            if current == '\\' {
+                                escaped = true;
+                                value_end += 1;
+                                continue;
+                            }
+                            if current == quote {
+                                value_end += 1;
+                                break;
+                            }
+                            value_end += 1;
+                        }
+                    } else {
+                        while value_end < chars.len() {
+                            let current = chars[value_end];
+                            if current.is_whitespace()
+                                || matches!(
+                                    current,
+                                    '&' | '#' | '?' | '"' | '\'' | '<' | '>' | ')' | ']' | '}'
+                                )
+                            {
+                                break;
+                            }
+                            value_end += 1;
+                        }
+                    }
+                    out.push_str(REDACTED);
+                    i = value_end;
+                } else {
+                    i = value_start;
+                }
+                continue;
+            }
+            for item in &chars[start..end] {
+                out.push(*item);
+            }
+            i = end;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn consume_header_value(chars: &[char], start: usize, out: &mut String, sensitive: bool) -> usize {
+    let mut value_start = start;
+    while value_start < chars.len() && matches!(chars[value_start], ' ' | '\t') {
+        if sensitive {
+            out.push(chars[value_start]);
+        }
+        value_start += 1;
+    }
+    let quoted = value_start < chars.len() && matches!(chars[value_start], '"' | '\'');
+    let mut value_end = value_start;
+    if quoted {
+        let quote = chars[value_start];
+        value_end = value_start + 1;
+        let mut escaped = false;
+        while value_end < chars.len() {
+            let current = chars[value_end];
+            if escaped {
+                escaped = false;
+                value_end += 1;
+                continue;
+            }
+            if current == '\\' {
+                escaped = true;
+                value_end += 1;
+                continue;
+            }
+            if current == quote {
+                value_end += 1;
+                break;
+            }
+            value_end += 1;
+        }
+    } else {
+        while value_end < chars.len() && !matches!(chars[value_end], '\r' | '\n') {
+            value_end += 1;
+        }
+    }
+    if sensitive {
+        out.push_str(REDACTED);
+    } else {
+        for item in &chars[value_start..value_end] {
+            out.push(*item);
+        }
+    }
+    value_end
+}
+
+/// Redact header-style `Authorization: ...` / `Cookie: ...` values in
+/// non-URL payload/request-header strings while preserving line breaks.
+fn sanitize_headers(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let quoted_key = matches!(chars[i], '"' | '\'');
+        let (key_start, key_end, quote_end) = if quoted_key {
+            let quote = chars[i];
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len() && is_key_char(chars[end]) {
+                end += 1;
+            }
+            if end > start && end < chars.len() && chars[end] == quote {
+                (start, end, Some(end))
+            } else {
+                (0, 0, None)
+            }
+        } else if is_key_char(chars[i]) && (i == 0 || !is_key_char(chars[i - 1])) {
+            let start = i;
+            let mut end = i;
+            while end < chars.len() && is_key_char(chars[end]) {
+                end += 1;
+            }
+            (start, end, None)
+        } else {
+            (0, 0, None)
+        };
+        if key_end > key_start && header_key_boundary(&chars, i, quoted_key) {
+            let mut colon = match quote_end {
+                Some(end) => end + 1,
+                None => key_end,
+            };
+            while colon < chars.len() && matches!(chars[colon], ' ' | '\t') {
+                colon += 1;
+            }
+            if colon < chars.len() && chars[colon] == ':' {
+                let key: String = chars[key_start..key_end].iter().collect();
+                if key_is_sensitive(&key) {
+                    let prefix_end = colon + 1;
+                    for item in &chars[i..prefix_end] {
+                        out.push(*item);
+                    }
+                    i = consume_header_value(&chars, prefix_end, &mut out, true);
+                    continue;
+                }
+                if quoted_key {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                for item in &chars[key_start..key_end] {
+                    out.push(*item);
+                }
+                i = key_end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Sanitize one arbitrary string value: strip authority userinfo, redact
+/// sensitive `key=value` parameters (query/fragment/relative paths/multiple
+/// URLs) and sensitive header-like lines. This is best-effort redaction for
+/// structured text, not decryption or decoding of opaque payloads.
+fn sanitize_string(input: &str) -> String {
+    let stripped = strip_uri_userinfo(input);
+    let assignments = sanitize_assignments(&stripped);
+    sanitize_headers(&assignments)
+}
+
+fn redact_json_value(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for (key, item) in map.iter_mut() {
+                if key_is_sensitive(key) && !matches!(item, serde_json::Value::Null) {
+                    *item = serde_json::Value::String(REDACTED.to_owned());
+                    changed = true;
+                    continue;
+                }
+                changed |= redact_json_value(item);
+            }
+            changed
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= redact_json_value(item);
+            }
+            changed
+        }
+        serde_json::Value::String(text) => {
+            let cleaned = sanitize_string(text);
+            if cleaned != *text {
+                *text = cleaned;
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Redact credential-like values in the original EVE JSON while keeping the
+/// rest of the row intact: sensitive JSON keys, URI userinfo, query/fragment
+/// parameters across relative/absolute/multiple URLs, assignment-style
+/// payloads and header-style lines. Unparseable raw data is omitted rather
+/// than risk exposing unredacted content; opaque encoded payloads cannot be
+/// decoded and are not claimed to be redacted.
+fn sanitize_raw_eve(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut value) => {
+            if !redact_json_value(&mut value) {
+                return raw.to_owned();
+            }
+            serde_json::to_string(&value).unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    }
+}
+
 // --- query helpers --------------------------------------------------------
 
 /// Load the current asset inventory for `asset_group` resolution.
@@ -1724,6 +3700,9 @@ async fn query_timeline_rows(
 
     truncated |= http.len() as u32 == TIMELINE_TABLE_LIMIT;
     for row in http {
+        // Timeline summaries are also embedded in export reports;
+        // `timeline_http_summary` applies the same URI redaction to the HTTP
+        // target (hostname + uri).
         entries.push(TimelineEntry {
             ts: rfc3339(row.ts),
             kind: "http".to_owned(),
@@ -1777,7 +3756,8 @@ fn timeline_tls_summary(sni: &str, tls_version: &str) -> String {
 }
 
 fn timeline_http_summary(method: &str, hostname: &str, uri: &str, status: u16) -> String {
-    format!("HTTP 请求 {method} {hostname}{uri}（状态码 {status}）")
+    let target = sanitize_string(&format!("{hostname}{uri}"));
+    format!("HTTP 请求 {method} {target}（状态码 {status}）")
 }
 
 /// Serialize `Option<u64>` as `Option<String>`.
@@ -2401,5 +4381,592 @@ mod tests {
         );
         assert!(parse_window(&params(&[("window_seconds", "0")])).is_err());
         assert!(parse_window(&params(&[("window_seconds", "86401")])).is_err());
+    }
+
+    #[test]
+    fn batch_alert_ids_are_deduplicated_and_bounded() {
+        let ids = normalize_batch_alert_ids(&[
+            " 42 ".to_owned(),
+            "42".to_owned(),
+            "0042".to_owned(),
+            "18446744073709551615".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(ids, vec![42, u64::MAX]);
+        assert!(normalize_batch_alert_ids(&[]).is_err());
+        for bad in ["", "abc", "-1", "+1", "1.0", "18446744073709551616"] {
+            let error = normalize_batch_alert_ids(&[bad.to_owned()]).unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let too_many: Vec<String> = (1..=201).map(|value| value.to_string()).collect();
+        let error = normalize_batch_alert_ids(&too_many).unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        // Duplicates do not count toward the 200 unique-id limit.
+        let mut deduped: Vec<String> = (1..=200).map(|value| value.to_string()).collect();
+        deduped.push("1".to_owned());
+        assert_eq!(normalize_batch_alert_ids(&deduped).unwrap().len(), 200);
+    }
+
+    #[test]
+    fn status_filter_parses_and_matches_the_state_endpoint_default() {
+        assert_eq!(parse_status_filter(&params(&[])).unwrap(), None);
+        assert_eq!(
+            parse_status_filter(&params(&[("status", " open ")])).unwrap(),
+            Some(TriageFilter::Open)
+        );
+        assert_eq!(
+            parse_status_filter(&params(&[("status", "untriaged")])).unwrap(),
+            Some(TriageFilter::Untriaged)
+        );
+        for (raw, expected) in [
+            ("acknowledged", TriageFilter::Acknowledged),
+            ("closed", TriageFilter::Closed),
+            ("false_positive", TriageFilter::FalsePositive),
+        ] {
+            assert_eq!(
+                parse_status_filter(&params(&[("status", raw)])).unwrap(),
+                Some(expected)
+            );
+        }
+        for bad in ["", "resolved", "OPEN"] {
+            let error = parse_status_filter(&params(&[("status", bad)])).unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        // No row is the implicit `open` state, so `open` includes it while
+        // `untriaged` matches only the missing row.
+        assert!(TriageFilter::Open.matches(None));
+        assert!(TriageFilter::Open.matches(Some("open")));
+        assert!(!TriageFilter::Open.matches(Some("closed")));
+        assert!(TriageFilter::Untriaged.matches(None));
+        assert!(!TriageFilter::Untriaged.matches(Some("open")));
+        assert!(TriageFilter::Closed.matches(Some("closed")));
+        assert!(!TriageFilter::FalsePositive.matches(Some("closed")));
+    }
+
+    #[test]
+    fn triage_filter_conditions_are_bounded_and_parameterized() {
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        push_triage_condition(
+            TriageIdsMode::Include,
+            &["1".to_owned(), "2".to_owned()],
+            &mut conditions,
+            &mut binds,
+        );
+        assert_eq!(conditions, vec!["toString(alert_id) IN (?, ?)".to_owned()]);
+        assert_eq!(binds.len(), 2);
+
+        conditions.clear();
+        binds.clear();
+        push_triage_condition(TriageIdsMode::Include, &[], &mut conditions, &mut binds);
+        assert_eq!(conditions, vec!["1 = 0".to_owned()]);
+        assert!(binds.is_empty());
+
+        conditions.clear();
+        binds.clear();
+        push_triage_condition(TriageIdsMode::Exclude, &[], &mut conditions, &mut binds);
+        assert!(conditions.is_empty());
+        assert!(binds.is_empty());
+
+        push_triage_condition(
+            TriageIdsMode::Exclude,
+            &["9".to_owned()],
+            &mut conditions,
+            &mut binds,
+        );
+        assert_eq!(conditions, vec!["toString(alert_id) NOT IN (?)".to_owned()]);
+        assert_eq!(binds.len(), 1);
+    }
+
+    #[test]
+    fn timeseries_validates_bucket_and_window() {
+        assert_eq!(parse_timeseries_bucket(&params(&[])).unwrap(), 300);
+        assert_eq!(
+            parse_timeseries_bucket(&params(&[("bucket_seconds", "300")])).unwrap(),
+            300
+        );
+        for bad in ["0", "60", "600", "x", ""] {
+            let error = parse_timeseries_bucket(&params(&[("bucket_seconds", bad)])).unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let now = DateTime::from_timestamp(1_766_000_000, 0).unwrap();
+        let window = resolve_timeseries_window(None, None, now).unwrap();
+        assert_eq!(window.to, now);
+        assert_eq!(window.from, now - ChronoDuration::hours(24));
+        assert!(
+            resolve_timeseries_window(Some(now), Some(now - ChronoDuration::hours(1)), now)
+                .is_err()
+        );
+        assert!(
+            resolve_timeseries_window(Some(now - ChronoDuration::days(91)), Some(now), now)
+                .is_err()
+        );
+        assert!(
+            resolve_timeseries_window(Some(now - ChronoDuration::days(90)), Some(now), now).is_ok()
+        );
+    }
+
+    #[test]
+    fn timeseries_points_fill_empty_five_minute_buckets() {
+        let from = DateTime::from_timestamp(1_766_000_100, 0).unwrap();
+        let to = from + ChronoDuration::minutes(15);
+        let mut counts = BucketCounts::new();
+        let aligned = 1_766_000_100 / 300 * 300;
+        counts.insert(aligned * 1_000_000, BTreeMap::from([(1, 2), (3, 1)]));
+        let items = build_timeseries_points(&counts, from, to, 300);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].count, 3);
+        assert_eq!(items[0].severity_counts.len(), 2);
+        assert_eq!(items[0].severity_counts[0].severity, 1);
+        assert_eq!(items[0].severity_counts[0].count, 2);
+        assert_eq!(items[1].count, 0);
+        assert!(items[1].severity_counts.is_empty());
+        assert!(build_timeseries_points(&BucketCounts::new(), from, to, 300).is_empty());
+    }
+
+    #[test]
+    fn exported_raw_eve_redacts_credentials_but_keeps_other_fields() {
+        let raw = r#"{
+            "event_type":"http",
+            "http":{
+                "hostname":"example.com",
+                "url":"/login.php?id=1&token=abc-secret&design=dark&assign=bob",
+                "redirect":"//alice:hunter2@cdn.example.com/a?api-key=k1-secret#access_token=t1-secret",
+                "referer":"https://u:p@a.example/x?password=x-secret and https://u2:p2@b.example/y?secret=s2-secret#frag",
+                "fragment":"/cb#id_token=id1-secret&state=ok",
+                "request_headers":"Host: example.com\r\nAuthorization: Bearer bearer-secret\r\nCookie: sid=cookie-secret\r\nX-Api-Key: k3-secret",
+                "payload":"user=alice&password=p@ss-secret&access_key=ak1-secret&private_key=pk1-secret",
+                "password":"p@ss",
+                "session_resumed":true,
+                "http_user_agent":"Mozilla/5.0"
+            },
+            "alert":{"signature":"ET TEST","token":"tok-123-secret","session_id":"sess-secret","accessToken":"at-secret"},
+            "username":"alice",
+            "duration":12
+        }"#;
+        let sanitized = sanitize_raw_eve(raw);
+        for secret in [
+            "hunter2",
+            "p@ss",
+            "tok-123-secret",
+            "abc-secret",
+            "k1-secret",
+            "t1-secret",
+            "x-secret",
+            "s2-secret",
+            "id1-secret",
+            "bearer-secret",
+            "cookie-secret",
+            "k3-secret",
+            "p@ss-secret",
+            "ak1-secret",
+            "pk1-secret",
+            "sess-secret",
+            "at-secret",
+        ] {
+            assert!(!sanitized.contains(secret), "leaked {secret}: {sanitized}");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&sanitized).unwrap();
+        assert_eq!(parsed["alert"]["signature"], "ET TEST");
+        assert_eq!(parsed["username"], "alice");
+        assert_eq!(parsed["duration"], 12);
+        assert_eq!(parsed["http"]["session_resumed"], true);
+        assert_eq!(parsed["http"]["http_user_agent"], "Mozilla/5.0");
+        assert_eq!(
+            parsed["http"]["url"],
+            "/login.php?id=1&token=[REDACTED]&design=dark&assign=bob"
+        );
+        assert_eq!(
+            parsed["http"]["redirect"],
+            "//cdn.example.com/a?api-key=[REDACTED]#access_token=[REDACTED]"
+        );
+        assert_eq!(
+            parsed["http"]["referer"],
+            "https://a.example/x?password=[REDACTED] and https://b.example/y?secret=[REDACTED]#frag"
+        );
+        assert_eq!(
+            parsed["http"]["fragment"],
+            "/cb#id_token=[REDACTED]&state=ok"
+        );
+        let headers = parsed["http"]["request_headers"].as_str().unwrap();
+        assert!(headers.contains("Host: example.com"));
+        assert!(headers.contains("Authorization: [REDACTED]"));
+        assert!(headers.contains("Cookie: [REDACTED]"));
+        assert!(headers.contains("X-Api-Key: [REDACTED]"));
+        assert_eq!(
+            parsed["http"]["payload"],
+            "user=alice&password=[REDACTED]&access_key=[REDACTED]&private_key=[REDACTED]"
+        );
+        assert_eq!(parsed["http"]["password"], "[REDACTED]");
+        assert_eq!(parsed["alert"]["token"], "[REDACTED]");
+        assert_eq!(parsed["alert"]["session_id"], "[REDACTED]");
+        assert_eq!(parsed["alert"]["accessToken"], "[REDACTED]");
+
+        let clean =
+            r#"{"event_type":"alert","alert":{"signature":"ET OK"},"session_resumed":true}"#;
+        assert_eq!(sanitize_raw_eve(clean), clean);
+        let session_secret = r#"{"session":"SECRET","passphrase":"SECRET","authentication":"SECRET","client_key":"SECRET"}"#;
+        let cleaned = sanitize_raw_eve(session_secret);
+        assert!(!cleaned.contains("SECRET"), "{cleaned}");
+        assert_eq!(sanitize_raw_eve("   "), "");
+        assert_eq!(sanitize_raw_eve("not json"), "");
+    }
+
+    #[test]
+    fn string_sanitizer_handles_query_fragment_authority_and_key_tokens() {
+        assert_eq!(
+            sanitize_string("?token=abc&design=1&assign=2"),
+            "?token=[REDACTED]&design=1&assign=2"
+        );
+        assert_eq!(
+            sanitize_string("#access_token=t&x=1"),
+            "#access_token=[REDACTED]&x=1"
+        );
+        assert_eq!(
+            sanitize_string("//u:p@host.example/a?api-key=k#frag"),
+            "//host.example/a?api-key=[REDACTED]#frag"
+        );
+        assert_eq!(
+            sanitize_string(
+                "see https://u:p@a.example/x?token=1 and https://u2:p2@b.example/y?x-api-key=2"
+            ),
+            "see https://a.example/x?token=[REDACTED] and https://b.example/y?x-api-key=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_string("session_resumed=true"),
+            "session_resumed=true"
+        );
+        assert_eq!(
+            sanitize_string("?design=1&assign=bob&sig=ok"),
+            "?design=1&assign=bob&sig=[REDACTED]"
+        );
+        assert_eq!(sanitize_string("signature: ET TEST"), "signature: ET TEST");
+        assert_eq!(
+            sanitize_string("password: top-secret"),
+            "password: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_string("X-Api-Key: abc123"),
+            "X-Api-Key: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_string("{\"Authorization\": \"Bearer abc\"}"),
+            "{\"Authorization\": [REDACTED]}"
+        );
+        assert_eq!(sanitize_string("apiKey=secret"), "apiKey=[REDACTED]");
+        assert_eq!(
+            sanitize_string("pass=pw&pwd=p2&auth=a1"),
+            "pass=[REDACTED]&pwd=[REDACTED]&auth=[REDACTED]"
+        );
+        assert_eq!(sanitize_string("?key=SECRET"), "?key=[REDACTED]");
+        assert_eq!(
+            sanitize_string("{\"session\":\"SECRET\"}"),
+            "{\"session\":[REDACTED]}"
+        );
+        assert_eq!(
+            sanitize_string("/x?client_key=SECRET"),
+            "/x?client_key=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_string("?passphrase=SECRET&authentication=SECRET"),
+            "?passphrase=[REDACTED]&authentication=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_string("?token[]=SECRET&x=1"),
+            "?token[]=[REDACTED]&x=1"
+        );
+        assert_eq!(
+            sanitize_string("?session[id]=SECRET"),
+            "?session[id]=[REDACTED]"
+        );
+        assert_eq!(sanitize_string("?token=abc,def"), "?token=[REDACTED]");
+        assert_eq!(
+            sanitize_string("?token=abc,def&next=ok"),
+            "?token=[REDACTED]&next=ok"
+        );
+        assert_eq!(
+            sanitize_string("password=abc;def user=bob"),
+            "password=[REDACTED] user=bob"
+        );
+        assert_eq!(
+            sanitize_string("https://auth.example.com:443/login"),
+            "https://auth.example.com:443/login"
+        );
+        assert_eq!(
+            sanitize_string("https://auth.example.com:443/login?token=abc"),
+            "https://auth.example.com:443/login?token=[REDACTED]"
+        );
+        for clean in [
+            "session_resumed=true",
+            "?design=1&assign=bob",
+            "signature: ET TEST",
+            "signature_id=9001",
+            "monkey=banana",
+            "author=alice",
+        ] {
+            assert_eq!(sanitize_string(clean), clean, "{clean}");
+        }
+    }
+
+    fn scan_alert_row(alert_id: u64, micros: i64) -> AlertRow {
+        AlertRow {
+            ts: DateTime::from_timestamp_micros(micros).unwrap(),
+            sensor_id: "sensor-a".to_owned(),
+            alert_id,
+            flow_id: 1,
+            community_id: String::new(),
+            src_ip: "::ffff:10.0.0.1".to_owned(),
+            src_port: 1,
+            dest_ip: "::ffff:10.0.0.2".to_owned(),
+            dest_port: 2,
+            proto: "TCP".to_owned(),
+            app_proto: String::new(),
+            signature_id: 1,
+            signature: "sig".to_owned(),
+            category: String::new(),
+            severity: 1,
+            action: "allowed".to_owned(),
+            event_type: "other".to_owned(),
+            rule_source: String::new(),
+            rule_direction: String::new(),
+            src_country: String::new(),
+            src_asn: 0,
+            dst_country: String::new(),
+            dst_asn: 0,
+            mitre_tactic_id: String::new(),
+            mitre_tactic_name: String::new(),
+            mitre_technique_id: String::new(),
+            mitre_technique_name: String::new(),
+            tags: Vec::new(),
+            cve: Vec::new(),
+            src_asset: String::new(),
+            dst_asset: String::new(),
+            asset_group: String::new(),
+            criticality: String::new(),
+            pcap_ref: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_fallback_returns_partial_results_with_cursor_on_timeout() {
+        let first_chunk = vec![
+            (scan_alert_row(2, 200), Some("open".to_owned())),
+            (scan_alert_row(1, 100), Some("open".to_owned())),
+        ];
+        let mut calls = 0usize;
+        let result = scan_alert_page(
+            None,
+            5,
+            &TriageFilter::Open,
+            ScanLimits {
+                budget: Duration::from_millis(30),
+                chunk_rows: 2,
+                max_rows: 100,
+            },
+            move |_cursor, _chunk, _deadline| {
+                let call = calls;
+                calls += 1;
+                let rows = first_chunk.clone();
+                async move {
+                    if call == 0 {
+                        Ok(rows)
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Err(ScanChunkError::Timeout)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let ids: Vec<u64> = result.0.iter().map(|row| row.alert_id).collect();
+        assert_eq!(ids, vec![2, 1]);
+        let cursor = parse_alert_cursor(result.1.as_deref().unwrap()).unwrap();
+        assert_eq!(cursor.alert_id, 1);
+        assert_eq!(cursor.micros, 100);
+    }
+
+    #[tokio::test]
+    async fn scan_fallback_timeout_without_results_is_an_explicit_error() {
+        let result = scan_alert_page(
+            None,
+            5,
+            &TriageFilter::Open,
+            ScanLimits {
+                budget: Duration::from_millis(20),
+                chunk_rows: 2,
+                max_rows: 100,
+            },
+            |_cursor, _chunk, _deadline| async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Err::<Vec<(AlertRow, Option<String>)>, _>(ScanChunkError::Timeout)
+            },
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(error.into_response().into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "alert status scan timed out after 20 ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_fallback_row_cap_can_return_empty_page_with_cursor() {
+        let rows = vec![
+            (scan_alert_row(2, 200), Some("closed".to_owned())),
+            (scan_alert_row(1, 100), Some("closed".to_owned())),
+        ];
+        let result = scan_alert_page(
+            None,
+            5,
+            &TriageFilter::Open,
+            ScanLimits {
+                budget: Duration::from_secs(5),
+                chunk_rows: 2,
+                max_rows: 2,
+            },
+            move |_cursor, _chunk, _deadline| {
+                let rows = rows.clone();
+                async move { Ok(rows) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.0.is_empty());
+        let cursor = parse_alert_cursor(result.1.as_deref().unwrap()).unwrap();
+        assert_eq!(cursor.alert_id, 1);
+    }
+
+    #[test]
+    fn export_filename_is_digits_only() {
+        assert_eq!(
+            export_filename(18_446_744_073_709_551_615),
+            "alert-18446744073709551615.json"
+        );
+    }
+
+    #[test]
+    fn export_report_serializes_all_sections_without_secrets() {
+        use super::super::pcap::PcapItem;
+        let item = AlertItem {
+            alert_id: 7,
+            ts: "2026-12-16T03:04:05.000000Z".to_owned(),
+            sensor_id: "s".to_owned(),
+            flow_id: 9,
+            community_id: "1:abc".to_owned(),
+            src_ip: "10.0.0.1".to_owned(),
+            src_port: 1,
+            dest_ip: "10.0.0.2".to_owned(),
+            dest_port: 2,
+            proto: "TCP".to_owned(),
+            app_proto: "http".to_owned(),
+            signature_id: 1,
+            signature: "sig".to_owned(),
+            category: "cat".to_owned(),
+            severity: 1,
+            action: "allowed".to_owned(),
+            event_type: "other".to_owned(),
+            rule_source: String::new(),
+            rule_direction: String::new(),
+            src_country: String::new(),
+            src_asn: 0,
+            dst_country: String::new(),
+            dst_asn: 0,
+            mitre_tactic_id: String::new(),
+            mitre_tactic_name: String::new(),
+            mitre_technique_id: String::new(),
+            mitre_technique_name: String::new(),
+            tags: Vec::new(),
+            cve: Vec::new(),
+            src_asset: String::new(),
+            dst_asset: String::new(),
+            asset_group: String::new(),
+            criticality: String::new(),
+            pcap_ref: String::new(),
+            triage_status: "acknowledged".to_owned(),
+            assignee_id: Some("u-1".to_owned()),
+            triage_updated_at: Some("2026-12-16T03:05:00.000Z".to_owned()),
+        };
+        let report = AlertExportReport {
+            exported_at: "2026-12-16T03:06:00.000000Z".to_owned(),
+            alert: item.clone(),
+            raw: sanitize_raw_eve(r#"{"alert":{"signature":"sig"},"token":"secret-token"}"#),
+            state: AlertStateResponse {
+                alert_id: "7".to_owned(),
+                status: "acknowledged".to_owned(),
+                assignee_id: Some("u-1".to_owned()),
+                note: Some("note".to_owned()),
+                updated_at: Some("2026-12-16T03:05:00.000Z".to_owned()),
+                found: true,
+            },
+            related: AlertExportRelated {
+                window_seconds: 3600,
+                same_flow: vec![item.clone()],
+                same_five_tuple: Vec::new(),
+                same_src: Vec::new(),
+                same_dst: Vec::new(),
+                truncated: false,
+            },
+            timeline: AlertTimelineResponse {
+                alert_id: 7,
+                sensor_id: "s".to_owned(),
+                flow_id: 9,
+                window_seconds: 3600,
+                items: vec![TimelineEntry {
+                    ts: "2026-12-16T03:04:05.000000Z".to_owned(),
+                    kind: "alert".to_owned(),
+                    flow_id: 9,
+                    summary: "alert: sig".to_owned(),
+                    alert_id: Some(7),
+                    severity: Some(1),
+                    pcap_ref: None,
+                }],
+                truncated: false,
+            },
+            pcap: AlertExportPcap {
+                items: vec![PcapItem {
+                    ts: "2026-12-16T03:04:05.000000Z".to_owned(),
+                    sensor_id: "s".to_owned(),
+                    flow_id: 9,
+                    signature_id: 1,
+                    path: "2026/12/16/9.pcap.zst".to_owned(),
+                    size: 10,
+                    sha256: "00".repeat(32),
+                    first_pkt_ts: "2026-12-16T03:04:05.000000Z".to_owned(),
+                    last_pkt_ts: "2026-12-16T03:04:06.000000Z".to_owned(),
+                    packets: 1,
+                    truncated: false,
+                }],
+                truncated: false,
+            },
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        for key in [
+            "exported_at",
+            "alert",
+            "raw",
+            "state",
+            "related",
+            "timeline",
+            "pcap",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(value["alert"]["triage_status"], "acknowledged");
+        assert_eq!(value["alert"]["alert_id"], "7");
+        assert_eq!(value["related"]["same_flow"][0]["alert_id"], "7");
+        assert!(value["timeline"]["items"].is_array());
+        assert!(value["pcap"]["items"].is_array());
+        let serialized = sanitized(&value);
+        assert!(!serialized.contains("secret-token"));
+    }
+
+    fn sanitized(value: &serde_json::Value) -> String {
+        serde_json::to_string(value).unwrap()
     }
 }

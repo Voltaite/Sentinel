@@ -120,7 +120,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   默认只监听回环；不把不可信 HTML 注入页面。
 - **后续阶段**：评估 hash/nonce 或把内联脚本/样式外置后收紧 CSP（后续安全加固）。
 
-### 2.3 secret 非系统 keyring（延期/设计限制）
+### 2.5 secret 非系统 keyring（延期/设计限制）
 
 - **现状**：active secret 存 `<data_dir>/secrets/active/`（目录 `0700`/文件
   `0600`，`SENTINEL_SECRET_DIR` 可重定位），pending 在 `secrets/pending/`；只读
@@ -273,8 +273,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   写入 URL，刷新后回到首屏（与 `/alerts` 一致）；浏览器 E2E 尚未新增这两个页面
   的用例（纯逻辑由 Vitest 覆盖，后端筛选/翻页由单测与独立测试库 Rust 集成测试
   覆盖）。
-- **后续阶段**：按需补全文/模糊检索、PCAP 快捷下载、triage 状态筛选与浏览器
-  E2E 用例。
+- **后续阶段**：按需补全文/模糊检索、PCAP 快捷下载与更多浏览器 E2E 用例
+  （triage 状态筛选已在告警页落地，见 §4.4）。
 
 ### 4.2 规则页契约缺口（延期）
 
@@ -308,9 +308,57 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 - **现状**：
   - `GET /api/v1/assets` 无分页参数，页面一次返回全部资产；
-  - `/alerts?q=` 接受但忽略；没有按 triage 状态筛选的参数（S9 已补
-    `src_ip`/`dst_ip`/`dst_port`/`asset_group`；列表已展示持久 triage 状态与
-    告警次数，但筛选条件仍未包含状态）；
+  - `/alerts?q=` 接受但忽略；已补 `status` 筛选（`open`/`acknowledged`/`closed`/
+    `false_positive`/`untriaged`）：无 `alert_state` 行的告警有效状态为 `open`，
+    因此 `status=open` 含未处置告警，`untriaged` 仅匹配无行告警；`api/mod.rs`
+    的 `Get /api/v1/dashboard` 仍忽略 `status`（仪表盘未新增该参数）；
+  - `GET /api/v1/alerts` 返回合并后的 `triage_status`/`assignee_id`/
+    `triage_updated_at` 与 `alert_count`，前端列表直接显示状态徽标与告警次数列
+    （优先采用最新列表返回值，刷新时合并/清理抽屉缓存）；`POST /api/v1/alerts/
+    batch-state` 批量处置为全有或全无（状态与逐条 `alert.state` 审计在同一
+    SQLite 事务内提交/回滚，最多 200 个去重 id）；写入前校验所有 id 存在于
+    ClickHouse `alerts` 保留窗口（180 天），不存在返回 400 `field=alert_ids` 且不
+    写状态/审计（ClickHouse 不可用 503）；省略 `note` 与单条 PATCH 一样写入空备注
+    （清空原备注，前端空备注会二次确认），省略 `assignee_id` 时非 `open` 状态默认
+    当前用户，显式负责人必须是未禁用用户，`open` 不允许指定负责人；单条
+    `PATCH /alerts/{id}/state` 仍不校验 ClickHouse 存在性（为兼容离线/SQLite-only
+    调用而保留的边界），直接调用单条接口仍可能为不存在或已过期 id 写入孤儿
+    `alert_state`，管理员应优先用批量/UI；批量校验在 `alerts` 上按时间窗两段查询：
+    先查最近 7 天分区，未命中 id 再回退查第 7–180 天，总超时取
+    `min(operation_timeout_ms, 5s)`（因为 `alerts` 无 `alert_id` 索引，大表上仍可能
+    扫描保留期分区，超时返回 503 且不写入）；
+  - triage 状态筛选在状态 id 不超过 1000 时直接以参数化 `IN`/`NOT IN` 下推
+    ClickHouse；超过 1000 时 `/alerts` 改为每批 500 行、单请求最多扫描 50000 行的
+    分批扫描，并通过 `storage.clickhouse.operation_timeout_ms` 设置整个 fallback
+    扫描的总 deadline（每块用剩余时间）；超时且无结果返回 503，已有结果返回部分
+    结果 + `next_cursor`；达到行数上限或超时部分结果可能产生空 `items` + 非空
+    `next_cursor`，客户端需继续跟随游标直至为空（前端空页分支显示继续加载与失败
+    重试）；
+  - `GET /api/v1/alerts/timeseries` 固定 300 秒桶（`bucket_seconds` 省略或 300，
+    其它值 400），窗口默认最近 24 小时、上限 90 天，返回零填充桶与
+    `severity_counts`，空窗口 `items` 为空；无状态筛选时 ClickHouse 聚合；带状态
+    筛选时采用混合策略：状态 id 集合 ≤1000（匹配或排除）时用参数化 `IN`/`NOT IN`
+    交给 ClickHouse 在请求时间窗内聚合（仍受时间窗约束），超过 1000 时在请求时间
+    窗内按 keyset 分批（每批 1000 行）扫描并用 SQLite 状态在 Rust 聚合，总超时取
+    `operation_timeout_ms`、窗口内扫描上限 100000 行（达到上限返回 400
+    `field=status` 提示缩小时间范围或筛选）；历史 `alert_state` 总量超过 20000
+    不再导致永久 400；
+  - `GET /api/v1/alerts/{alert_id}/export` 返回 JSON 报告（告警含合并处置字段、
+    脱敏 `raw`、处置状态含备注、相关四组、时间线、PCAP 元数据）；查看权限与
+    `GET /alerts/{id}` 相同（viewer 可读，按读权限），成功写 `alert.export` 审计；
+    轻量只读 `GET /api/v1/alerts/{alert_id}/raw` 返回脱敏 raw（写 `alert.raw`
+    审计），抽屉“查看原始 EVE”使用该接口而非完整导出；脱敏对 JSON/query/header
+    键按规范化 token 匹配（支持 `-`/`_`/token 拆分/camelCase、`x-api-key`/
+    `api-key`/`access_key`/`client_key`/任意 `*_key`/`-key`、`key`/`session`
+    精确键、`password/passwd/pwd/pass/passphrase/auth/authentication/token/
+    cookie/secret` 等，避免 `session_resumed`/`design`/`assign`/`monkey` 等误伤），
+    支持 `?token[]=...` 等方括号 key；对所有字符串处理相对路径、协议相对
+    `//authority`、`?query`、`#fragment`、多 URL、authority userinfo、敏感
+    query/fragment 参数（未加引号值不在 `,`/`;` 截断留下残余）、`key=value` 赋值
+    与 header 行（仅识别行首/换行后或引号对象键，避免把 `https://auth.example.com:443`
+    当 header），timeline HTTP summary 使用同一规则；无法解析为 JSON 的 raw 返回
+    空串。该脱敏是结构化文本的尽力而为，不解析/解密加密或编码的不透明 payload，
+    也不能保证识别任意自定义文本格式中的秘密；
   - 无 `from`/`to` 时，列表的 `alert_count` 每次请求都会对相关 sensor 在 180 天
     保留期内的数据做一次聚合统计。隔离测试库实测（50 万行、6 天分区、50 个
     页面 key）：无时间窗聚合约 68–70 ms、读取约 30.4 万行；带 1 天 from/to 时
@@ -319,21 +367,60 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     的计数口径与实测见 `CONTEXT.md` 文末）；
   - triage 状态仍按 `alert_id` 单键存储，不同 sensor 上相同 `alert_id` 共享
     同一持久状态（既有语义）；
-  - 告警详情不返回原始 EVE 行/原始扩展 JSON，“原始数据”展示 API 告警对象；
+  - 告警详情不返回原始 EVE 行/原始扩展 JSON（抽屉通过 `/raw` 按需读取脱敏
+    原始 EVE），详情本身仅展示 API 告警对象；
   - 关联分组只有同流（仅 `flow_id`，不含 `community_id`）、同五元组、同源 IP、
     同目标 IP（不分端口）四组，无同手法（签名/tag/MITRE technique）分组，每组
-    上限 200（PLAN 写 50）；
-  - 抑制列表与 PCAP 列表只取前 50 条（抑制有截断提示，PCAP 无加载更多）；
+    上限 200（PLAN 写 50）；导出报告复用同一逻辑并受同样上限；
+  - 抑制列表与 PCAP 列表只取前 50 条（抑制有截断提示，PCAP 无加载更多）；导出报告
+    PCAP 元数据最多 100 条并带 `truncated`；
+  - 浏览器 `localStorage` 保存告警列表列显示偏好（`sentinel.alerts.columns.v1`），
+    至少保留一列；
   - `asset_group` 网段匹配按组内网段任一命中，不做跨组重叠最长前缀；存量兜底
     （`dst_asset` 非空且行 `asset_group` 等于筛选组）在改名/移组后可能与当前资产
     表展示不一致（预期口径）；SSE 客户端匹配只能用告警行 `asset_group` 近似。
-- **影响**：大数据量资产/关联查看受限，筛选能力与 PLAN 有差异；详情原始数据不如
-  EVE 完整；客户端实时匹配与后端资产表动态匹配可能有细小差异。
-- **规避**：用 API 分页/筛选参数与时间窗口缩小查询；大列表用自定义 from/to；
-  关联/抑制/PCAP 完整列表可直接调 API；资产量很大时避免依赖全量页面。
-- **后续阶段**：后续按需补分页、triage 状态筛选、同手法关联、原始 EVE 展示、完整
-  抑制/PCAP 加载更多（非 P5 阻塞项）；告警次数的默认时间窗、预聚合/物化视图或
-  缓存优化尚未实现。
+- **影响**：大数据量资产/关联查看受限，筛选能力与 PLAN 有差异；状态筛选极大状态
+  集时 `/alerts` 单请求扫描/超时有界、`/timeseries` 状态筛选窗口内 10 万行上限；
+  不属于 180 天保留窗口的告警不能批量处置；脱敏不解码不透明 payload；详情原始数据
+  不如 EVE 完整（原始 EVE 走 `/raw` 与导出）；客户端实时匹配与后端资产表动态匹配
+  可能有细小差异。
+- **规避**：用 API 分页/筛选参数、时间窗口与敏感字段状态筛选缩小查询；大列表用
+  自定义 from/to 或缩小时间窗（缓解无时间窗告警次数聚合成本）；关联/抑制/PCAP
+  完整列表可直接调 API；资产量很大时避免依赖全量页面；历史过期告警如需处置需先
+  确认其仍在 ClickHouse 保留窗口内。
+- **后续阶段**：后续按需补资产/抑制/PCAP 分页、同手法关联与更完整的原始 EVE 展示
+  （当前随导出/`/raw` 接口提供）；告警次数的默认时间窗、预聚合/物化视图或缓存
+  优化尚未实现。（非 P5 阻塞项）。
+
+### 4.8 `api_surface` 既有环境失败复现与隔离说明
+
+- **现状**：`cargo test -p sentinel --test api_surface` 中
+  `reads_are_open_to_every_role_and_settings_are_admin_only` 在测试服务器
+  `sentinel-dev` 上失败（`GET /api/v1/rules` 返回 500，期望 200）；其余 9 项通过，
+  `old_alert_window_cursor_and_timeline_truncation` 按设计 ignored。
+- **实际代码路径与根因**：失败与 ClickHouse 无关。`GET /api/v1/rules`
+  （`api/rules.rs` 的 `rules_status`）调用 `rules::status(&config)`
+  （`rules/mod.rs:417`）→ `read_status` 读取
+  `<rules.rules_dir>/status.json` 与 `versions::current_version` 读取
+  `<rules.rules_dir>/current`。测试使用 `Config::default()`
+  （`api_surface.rs` 的 `state()`），`rules.rules_dir` 默认为
+  `/var/lib/sentinel/rules`；测试服务器上 `/var/lib/sentinel` 属
+  `sentinel:sentinel` 且权限 `0750`，测试进程用户 `debian` 无法穿越该目录，
+  `fs::read` 返回 `PermissionDenied`（不是 `NotFound`，所以不会回退默认状态），
+  `rules_status` 将其映射为通用 500。
+- **复现**：在测试服务器执行
+  `ls -ld /var/lib/sentinel` 显示 `drwxr-x--- sentinel sentinel`，
+  `namei -l /var/lib/sentinel/rules/status.json` 在 `rules` 处显示
+  `Permission denied`；完整运行 `api_surface` 得到
+  `9 passed / 1 failed / 1 ignored`（失败断言为 `/api/v1/rules` 500 != 200）。
+- **隔离/规避**：在 `/var/lib/sentinel` 不存在或对该用户可读的环境（如 GitHub
+  Actions rust job 无该目录时 `read` 返回 `NotFound` 并回退默认状态）运行该用例；
+  或在测试服务器只运行其余用例
+  `cargo test -p sentinel --test api_surface -- --skip reads_are_open_to_every_role_and_settings_are_admin_only`
+  （9 passed / 1 ignored / 1 filtered）。不要为通过测试修改测试逻辑、改变服务器
+  `/var/lib/sentinel` 权限或改动正式服务数据。
+- **后续阶段**：如后续允许调整测试夹具，可让 `api_surface::state()` 使用临时
+  `rules_dir` 或显式忽略依赖默认主机目录的用例；本切片按约束未改。
 
 ### 4.5 审计与用户/令牌限制（限制）
 
@@ -561,7 +648,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端补齐筛选参数与 OpenAPI | 已处置（§4.1 仅余限制） |
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 未新增接口；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径）；规则回滚演练覆盖 | 仍延期（§4.2）；CLI/目录可用 |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
-| 资产与告警筛选（q 忽略/无 triage 状态筛选/关联分组/上限制） | S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`；`q` 仍忽略、无 triage 状态筛选、关联仍四组/200 上限；P4 未改这些契约 | 部分处置，其余仍延期（§4.4） |
+| 资产与告警筛选（q 忽略/triage 状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏 raw EVE）；`q` 仍忽略、关联仍四组/200 上限、资产仍无分页 | 部分处置，其余仍延期（§4.4） |
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 保持现状；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销；审计仍无 details、用户仍仅 CLI | 仍延期（§4.5） |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |

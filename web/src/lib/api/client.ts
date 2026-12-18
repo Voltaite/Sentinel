@@ -37,6 +37,12 @@ export type AlertRelated = components['schemas']['AlertRelatedResponse'];
 export type AlertTimeline = components['schemas']['AlertTimelineResponse'];
 export type AlertState = components['schemas']['AlertStateResponse'];
 export type AlertStateStatus = 'open' | 'acknowledged' | 'closed' | 'false_positive';
+export type AlertTimeseries = components['schemas']['AlertTimeseriesResponse'];
+export type AlertTimeseriesPoint = components['schemas']['AlertTimeseriesPoint'];
+export type AlertExportReport = components['schemas']['AlertExportReport'];
+export type AlertRaw = components['schemas']['AlertRawResponse'];
+export type AlertBatchStateInput = components['schemas']['AlertBatchStateRequest'];
+export type AlertBatchStateResponse = components['schemas']['AlertBatchStateResponse'];
 export type TimelineEntry = components['schemas']['TimelineEntry'];
 export type Suppression = components['schemas']['SuppressionItem'];
 export type SuppressionList = components['schemas']['SuppressionListResponse'];
@@ -364,6 +370,8 @@ export interface AlertFilterQuery {
 	dst_port?: string;
 	/** Target asset group, non-empty, at most 256 UTF-8 bytes. */
 	asset_group?: string;
+	/** Triage status filter: open, acknowledged, closed, false_positive or untriaged. */
+	status?: string;
 	/** Accepted and ignored by the backend; full-text search is not implemented. */
 	q?: string;
 }
@@ -388,6 +396,17 @@ export interface RelatedAlertsOptions extends AlertFocusQuery {
 }
 
 export interface TimelineOptions extends AlertFocusQuery {
+	window_seconds?: number;
+}
+
+/** Options accepted by {@link getAlertTimeseries}. */
+export interface AlertTimeseriesOptions extends AlertFilterQuery {
+	/** Bucket width; omitted or 300 (5 minutes) only. */
+	bucket_seconds?: number;
+}
+
+/** Options accepted by alert export downloads. */
+export interface AlertExportOptions extends AlertFocusQuery {
 	window_seconds?: number;
 }
 
@@ -486,6 +505,27 @@ export async function listAlerts(
 
 	const { data, error, response } = await client.GET('/api/v1/alerts', {
 		params: { query: query as { limit?: number; cursor?: string } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/timeseries`: fixed 5-minute alert counts with the list filters. */
+export async function getAlertTimeseries(
+	options: AlertTimeseriesOptions = {},
+	client: Client<paths> = api
+): Promise<AlertTimeseries> {
+	const { bucket_seconds, ...filters } = options;
+	const query: Record<string, unknown> = {};
+	if (bucket_seconds !== undefined) query.bucket_seconds = bucket_seconds;
+	Object.assign(query, compactQuery(filters));
+	type TimeseriesQuery = NonNullable<
+		paths['/api/v1/alerts/timeseries']['get']['parameters']['query']
+	>;
+	const { data, error, response } = await client.GET('/api/v1/alerts/timeseries', {
+		params: { query: query as TimeseriesQuery }
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
@@ -675,6 +715,78 @@ export async function setAlertState(
 		throw toError(response.status, error, response);
 	}
 	return data;
+}
+
+/** `POST /api/v1/alerts/batch-state`: all-or-nothing triage update for up to 200 alerts. */
+export async function batchSetAlertState(
+	body: AlertBatchStateInput,
+	client: Client<paths> = api
+): Promise<AlertBatchStateResponse> {
+	const { data, error, response } = await client.POST('/api/v1/alerts/batch-state', {
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/export`: full JSON report for one alert. */
+export async function getAlertExport(
+	alertId: string,
+	query: AlertExportOptions = {},
+	client: Client<paths> = api
+): Promise<AlertExportReport> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/export', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/raw`: lightweight sanitized raw EVE row. */
+export async function getAlertRaw(
+	alertId: string,
+	query: AlertFocusQuery = {},
+	client: Client<paths> = api
+): Promise<AlertRaw> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/raw', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/export` as a downloadable JSON blob. */
+export async function downloadAlertExport(
+	alertId: string,
+	query: AlertExportOptions = {},
+	client: Client<paths> = api
+): Promise<PcapDownload> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/export', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		},
+		parseAs: 'blob'
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return {
+		blob: data,
+		filename: filenameFromDisposition(response.headers.get('content-disposition'))
+	};
 }
 
 /** `GET /api/v1/suppressions`, newest first. */

@@ -225,6 +225,43 @@ pub async fn list_pcap(
     }))
 }
 
+/// Metadata rows for the captures linked to one alert's `(sensor, flow, ts)`
+/// window. Shared by the alert export report; `truncated` is true when the
+/// row limit was reached.
+pub(crate) async fn alert_pcap_items(
+    state: &AppState,
+    sensor_id: &str,
+    flow_id: u64,
+    alert_ts_micros: i64,
+    limit: u32,
+) -> Result<(Vec<PcapItem>, bool), ApiError> {
+    let sql = format!(
+        "SELECT {PCAP_COLUMNS} FROM pcap WHERE sensor_id = ? AND flow_id = ? \
+         AND ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') AND fromUnixTimestamp64Micro(?, 'UTC') \
+         ORDER BY ts DESC, flow_id DESC, signature_id DESC, sensor_id DESC LIMIT ?"
+    );
+    let binds = vec![
+        Bind::Text(sensor_id.to_owned()),
+        Bind::U64(flow_id),
+        Bind::Micros(alert_ts_micros - 1_000_000),
+        Bind::Micros(alert_ts_micros + 1_000_000),
+        Bind::U64(u64::from(limit)),
+    ];
+    let query = bind_all(state.store.client().query(&sql), binds);
+    let rows = timed(state, "failed to query alert pcap rows", async move {
+        query.fetch_all::<PcapRow>().await
+    })
+    .await?;
+    let truncated = rows.len() as u32 == limit;
+    let flows_dir = state.settings.pcap_flows_dir();
+    Ok((
+        rows.into_iter()
+            .map(|row| row.into_item(&flows_dir))
+            .collect(),
+        truncated,
+    ))
+}
+
 /// Download the extracted capture of one flow as `.pcap.zst`.
 ///
 /// The file is read from `pcap.flows_dir`. New captures store absolute

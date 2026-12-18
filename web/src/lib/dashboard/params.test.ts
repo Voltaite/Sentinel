@@ -48,7 +48,8 @@ describe('dashboard filter parameter reuse', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
 			dst_port: '443',
-			asset_group: 'dmz'
+			asset_group: 'dmz',
+			status: ''
 		});
 	});
 
@@ -62,6 +63,17 @@ describe('dashboard filter parameter reuse', () => {
 		const params = serializeDashboardFilters(filters);
 		expect(params.toString()).toBe(serializeAlertFilters(filters).toString());
 		expect(params.toString()).toBe('sensor_id=sensor-a&severity=1%2C3&asset=db-1');
+	});
+
+	it('drops the alerts-only status filter from the dashboard query', () => {
+		const filters = {
+			...emptyAlertFilters(),
+			sensor_id: 'sensor-a',
+			status: 'acknowledged'
+		};
+		const query = buildDashboardQuery(filters);
+		expect(query).toMatchObject({ sensor_id: 'sensor-a' });
+		expect(query).not.toHaveProperty('status');
 	});
 
 	it('builds the GET /api/v1/dashboard query with the same fields as alerts', () => {

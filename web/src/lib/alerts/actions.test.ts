@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import { ApiError, type AlertItem } from '../api/client';
 import {
+	alertExportFilename,
+	batchErrorMessage,
+	batchNeedsEmptyNoteConfirm,
 	buildAlertStateRequest,
+	buildBatchStateRequest,
 	buildSuppressionRequest,
 	normalizeNote,
 	pcapDownloadFilename,
@@ -50,6 +54,9 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 		asset_group: 'core',
 		criticality: 'high',
 		pcap_ref: '',
+		triage_status: 'open',
+		assignee_id: null,
+		triage_updated_at: null,
 		...overrides
 	};
 }
@@ -87,6 +94,56 @@ describe('triage state requests', () => {
 		expect(triageErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toContain('ClickHouse');
 		expect(triageErrorMessage(new TypeError('fetch failed'))).toBe('fetch failed');
 		expect(triageErrorMessage('boom')).toBe('请求失败');
+	});
+});
+
+describe('batch triage and export helpers', () => {
+	it('deduplicates ids and omits blank optional fields', () => {
+		expect(
+			buildBatchStateRequest([' 1 ', '1', '2', ''], 'acknowledged', '  note  ', ' u-1 ')
+		).toEqual({
+			alert_ids: ['1', '2'],
+			status: 'acknowledged',
+			note: '  note  ',
+			assignee_id: 'u-1'
+		});
+		expect(buildBatchStateRequest(['3'], 'closed', '   ', '   ')).toEqual({
+			alert_ids: ['3'],
+			status: 'closed'
+		});
+		expect(buildBatchStateRequest(['4'], 'open', null, null)).toEqual({
+			alert_ids: ['4'],
+			status: 'open'
+		});
+		// `open` clears assignment; an assignee is never sent for it.
+		expect(buildBatchStateRequest(['4'], 'open', null, 'u-1')).toEqual({
+			alert_ids: ['4'],
+			status: 'open'
+		});
+		expect(batchNeedsEmptyNoteConfirm('')).toBe(true);
+		expect(batchNeedsEmptyNoteConfirm('   ')).toBe(true);
+		expect(batchNeedsEmptyNoteConfirm('note')).toBe(false);
+	});
+
+	it('maps batch errors to Chinese messages', () => {
+		expect(batchErrorMessage(new ApiError(403, 'forbidden', 'role viewer'))).toContain('无权');
+		expect(batchErrorMessage(new ApiError(403, 'csrf_failed', 'bad token'))).toBe(
+			'凭证已过期，请刷新页面或重新登录'
+		);
+		expect(batchErrorMessage(new ApiError(400, 'invalid_argument', 'bad ids'))).toBe(
+			'批量处置参数无效：bad ids'
+		);
+		expect(batchErrorMessage(new ApiError(500, 'internal', 'internal server error'))).toContain(
+			'所有告警均未修改'
+		);
+		expect(batchErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toContain('ClickHouse');
+		expect(batchErrorMessage('boom')).toBe('请求失败');
+	});
+
+	it('falls back to the server filename or a safe alert id filename', () => {
+		expect(alertExportFilename('42', 'alert-42.json')).toBe('alert-42.json');
+		expect(alertExportFilename('42', null)).toBe('alert-42.json');
+		expect(pcapDownloadFilename('7', null)).toBe('7.pcap.zst');
 	});
 });
 

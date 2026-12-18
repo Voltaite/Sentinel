@@ -1682,8 +1682,8 @@
   `_app/immutable/entry/start.CB_LbOd_.js` 校验通过）。S7 页脚/许可 UI 未导致 E2E
   失败，业务代码未改。ClickHouse live 测试库里历史遗留 `sentinel_p1_*`/
   `sentinel_p2_*` 已按清理要求 DROP。
-- **供应链复跑（S9）**：`bash scripts/ci.sh supply-chain` + `python3 scripts/sbom.py
-  --check` + `python3 scripts/test_sbom.py` 全 OK：`cargo audit` 0 漏洞/3
+- **供应链复跑（S9）**：`bash scripts/ci.sh supply-chain` + `python5 scripts/sbom.py
+  --check` + `python5 scripts/test_sbom.py` 全 OK：`cargo audit` 0 漏洞/3
   unmaintained（chrono、chrono-tz、rustls-pemfile）；`cargo deny check advisories
   bans licenses sources` 四项 ok；`pnpm -C web audit --prod` 0；全 lockfile 1 dev
   high（`@sveltejs/kit` form DoS）→ WARN，按 `G4-DEV-SVELTEKIT-2.70.4` 豁免；
@@ -1757,8 +1757,8 @@
   `remote.sh` 不同步 `Cargo.lock`，本地改后的 lock 单独 `scp` 到服务器，
   `cargo metadata --locked` 通过。`bash scripts/ci.sh fmt clippy test web openapi`
   五阶段全 OK（cargo test 434 passed/2 ignored；Vitest 284 passed；OpenAPI
-  contract up to date）；`python3 scripts/sbom.py --check`（605 components）与
-  `python3 scripts/test_sbom.py`（11 tests）通过。`SOURCE_DATE_EPOCH=1797485406
+  contract up to date）；`python5 scripts/sbom.py --check`（605 components）与
+  `python5 scripts/test_sbom.py`（11 tests）通过。`SOURCE_DATE_EPOCH=1797485406
   scripts/package.sh --version 1.0.0` 产出功能验证包，tarball sha256
   `d1069fb23c9bf43016ba6f6c6db0c89d382ef6b4a40161bd6473aae1268d3377`、binary
   sha256 `3fc91b0b26022e3451bd9ff926a0d9fafe7a046d636f088dcee398690a900f03`；
@@ -1890,7 +1890,7 @@
   由 smoke-4 step a/b 与仓库文档核对；发布包可复现留 D 片最终双构建占位（当前
   引用 B 证据包 sha256 `f9a3679a...bd9299` 与二进制 `2d43de5a...e62610`）。
 - **服务器复跑（2026-12-17，`scripts/remote.sh` → `sentinel-dev`）**：
-  `python3 scripts/sbom.py --check` → OK、605 components（exit 0）；
+  `python5 scripts/sbom.py --check` → OK、605 components（exit 0）；
   `bash scripts/supply-chain.sh` → `SUPPLY_EXIT=0`：cargo audit 0 漏洞 /
   3 unmaintained（与 P4 同 3 条）、cargo deny 四项 ok（15 duplicate warnings）、
   `pnpm audit --prod` 0 漏洞、全 lockfile 1 dev high `@sveltejs/kit`（已豁免）、
@@ -2280,10 +2280,146 @@
   `cargo test -p sentinel --test flows_filters -- --ignored --nocapture` 在独立库
   `sentinel_ly_flows_test` 实跑通过（1 passed，14.29s；含
   `domain=EXAMPLE.COM`、`ip=::ffff:10.0.0.1`、keyset 翻页；guard 已 drop 临时库）；
-  `api_surface` 跳过既有 ClickHouse 口令环境失败用例
-  `reads_are_open_to_every_role_and_settings_are_admin_only` 后 9 passed /
+  `api_surface` 跳过既有环境失败用例
+  `reads_are_open_to_every_role_and_settings_are_admin_only`（根因见本文件与
+  `docs/KNOWN_ISSUES.md` §4.8，非 ClickHouse 口令问题）后 9 passed /
   1 ignored，并验证超长 `proto`/`app_proto`/`domain` 返回 400 带 `field`。
   另用独立临时 `sentinel serve`（`/tmp` 临时目录、随机端口、独立 ClickHouse 库
   `sentinel_ly_smoke`，已 drop 并清理）以 curl/HTTP 验证 flows/events 各筛选、
   大小写不敏感 domain、SQL 注入串返回空集、keyset 翻页与非法参数 400
   （`SMOKE_PASS`）。
+
+## 流影借鉴 2：告警研判增强
+
+- **批量处置与单条语义统一（`crates/sentinel/src/api/alerts.rs`）**：
+  `POST /api/v1/alerts/batch-state` 接受去重后的 `alert_ids`（十进制 u64 字符串，
+  最多 200 个）、`status`（`open`/`acknowledged`/`closed`/`false_positive`）、
+  可选 `assignee_id`、可选 `note`。单条 `PATCH /alerts/{id}/state` 与批量共用
+  `resolve_assignee` / `write_alert_states`：写入前先完成全部校验（状态、备注
+  ≤4096 字节、负责人必须存在且 `disabled = 0`、`open` 不允许指定负责人；批量还
+  必须所有 `alert_ids` 存在于 ClickHouse `alerts` 最近 180 天保留窗口，缺失返回
+  400 `field=alert_ids` 且不写状态/审计，ClickHouse 不可用/超时返回 503）。为降低
+  核对成本，存在性查询分两段：先查最近 7 天分区，未命中 id 再回退查第 7–180 天
+  （`alerts` 无 `alert_id` 索引，大表仍可能扫描保留期分区；总超时取
+  `min(operation_timeout_ms, 5s)`，超时返回 503 且不写入）。单条 PATCH 保留不校验
+  ClickHouse 存在性的兼容边界（可能写孤儿 `alert_state`，已写入 KNOWN_ISSUES）。
+  状态写入与逐条 `alert.state` 审计（`object_type=alert`、`object_id=alert_id`）在
+  同一个 SQLite 事务内提交或回滚，事务内回读状态后提交；任一失败整体回滚，返回
+  通用 500 文案，不回显 note 或内部 SQL 错误。未指定 `assignee_id` 时非 `open`
+  默认当前用户、`open` 清空；省略 `note` 与单条 PATCH 一致写入空备注。批量响应
+  返回 `updated` 与按去重请求顺序排列的状态项。
+- **列表合并状态与 `status` 筛选**：`AlertItem` 新增 `triage_status`（无行时为
+  `open`，与 `GET /alerts/{id}/state` 默认一致）、`assignee_id`、
+  `triage_updated_at`，列表/详情/关联均从 SQLite `alert_state` 合并。
+  `GET /api/v1/alerts` 新增 `status` 查询参数：`open` 含无行与显式 `open` 行，
+  `untriaged` 仅匹配无 `alert_state` 行的告警，其余值按存储状态匹配；非法值在查
+  ClickHouse 前 400。状态 id 集合不超过 1000 时生成参数化
+  `toString(alert_id) IN/NOT IN (?,...)` 与现有筛选、keyset 游标一起下推
+  ClickHouse，分页保持精确；超过 1000 时改为每批 500 行走 ClickHouse keyset 扫描、
+  每批用 SQLite `IN` 查状态，单请求最多扫描 50000 行；整个 fallback 共享
+  `storage.clickhouse.operation_timeout_ms` 的总 deadline，每块查询/SQLite 用剩余
+  时间：超时且无结果返回 503 `unavailable`，已有结果返回部分页 + `next_cursor`；
+  达到行数上限/超时可能返回少于 `limit` 甚至空 `items` + 非空 `next_cursor`（已在
+  OpenAPI/文档说明，客户端需跟随游标直至为空）。`next_cursor` 指向最后返回行
+  （满页）或最后扫描行，不跳行。`limit`/游标/其它筛选不变；SSE 新告警使用默认
+  `open`。
+- **5 分钟时序（`GET /api/v1/alerts/timeseries`）**：复用 `AlertFilters` 与
+  `status` 解析（`from`/`to` 默认最近 24 小时、上限 90 天；`bucket_seconds` 省略或
+  300，其它值 400），返回 `bucket_seconds=300`、有效 `from`/`to` 与按 epoch 对齐的
+  5 分钟桶 `items`（`bucket_start` + `count` + 按 severity 的 `severity_counts`，
+  零填充，窗口无匹配时 `items=[]`）。无状态筛选时仍用 ClickHouse 聚合；带状态
+  筛选采用混合策略：状态 id 集合（匹配或排除）≤1000 时生成参数化 `IN`/`NOT IN`
+  交给 ClickHouse 在请求时间窗内聚合；超过 1000 时在请求时间窗内按 keyset 分批
+  （每批 1000 行）扫描告警并按批查 SQLite 状态，在 Rust 累加桶和 severity 计数：
+  共享总 deadline（超时 503）与窗口内 100000 行上限（达到上限返回 400
+  `field=status`，提示缩小时间范围或筛选）；历史 `alert_state` 总量超过 20000
+  不再造成永久 400，也不会全局加载状态 id。
+- **研判报告导出与轻量 raw 接口（`crates/sentinel/src/api/alerts.rs`）**：
+  `GET /api/v1/alerts/{alert_id}/export` 返回 `exported_at`、`alert`（含合并处置
+  字段）、`raw`、`state`、`related`（四组 + `truncated`）、`timeline`、`pcap`
+  （最多 100 条元数据 + `truncated`）。复用单条详情的默认 7 天窗口/`sensor_id`/
+  `from`/`to` 与 `window_seconds` 规则，仅按路径 `alert_id` 及该告警自身的传感器/
+  流/时间关联取数；GET 读权限（viewer 可导出，含 read scope token），成功写
+  `alert.export` 审计。新增轻量只读 `GET /api/v1/alerts/{alert_id}/raw` 返回
+  `{alert_id, raw}`（同一读权限，成功写 `alert.raw` 审计），抽屉“查看原始 EVE”
+  改用它，不再触发完整导出。
+- **脱敏规则（`sanitize_raw_eve`/`sanitize_string`）**：按规范化 key token 匹配
+  （拆 `-`/`_`/`.`/camelCase，支持 `password`/`passwd`/`pwd`/`pass`/`passphrase`/
+  `secret`/`token`/`authorization`/`authentication`/`cookie`/`credential`/`auth`/
+  `sig`、`api-key`/`apiKey`/`x-api-key`/`access_key`/`client_key`/`private_key`/
+  `auth_key`/任意 `*_key`/`-key` 后缀、精确键 `key`/`session`、`session_id`/
+  `session_token` 等；不按 `sig`/`pass`/`session` 子串匹配，保留 `session_resumed`、
+  `design`、`assign`、`monkey` 等正常 EVE 字段；支持 `?token[]=...` 等方括号 key）。
+  对每个字符串处理：全部 `//authority` 的 userinfo、任意 `key=value` 形式（相对
+  路径 `/login.php?id=1`、`?query`、`#fragment`、多个 URL 与 payload 赋值；未加
+  引号值不因 `,`/`;` 截断留下残余）中的敏感键值，以及 header 形式
+  `Authorization:`/`Cookie:`/`X-Api-Key:` 行值（仅行首/换行后或引号对象键，避免
+  把 `https://auth.example.com:443/login` 当作 header）；JSON 敏感键整值替换为
+  `[REDACTED]`。timeline HTTP summary 对 hostname+uri 使用同一脱敏函数。无法解析
+  为 JSON 的 raw 输出空串。该脱敏是结构化文本尽力而为，不解密/解码不透明 payload，
+  也不承诺识别任意自定义文本中的秘密。`Content-Disposition` 固定
+  `attachment; filename="alert-<decimal id>.json"`（仅数字）。
+- **前端 `/alerts`**：新增 `status` 筛选 UI 与 URL 参数；列表行直接显示最新列表
+  返回的处置状态徽标（刷新时 `mergeTriageStates` 合并/清理 `triageStates`，旧缓存
+  状态不会覆盖列表状态；动作成功后同步更新列表行）；顶部“列显示”菜单控制时间/
+  级别/处置状态/签名/源→目的/协议/负责人列，偏好存 `localStorage`
+  （`sentinel.alerts.columns.v1`，至少保留一列），移动端摘要也遵循列偏好；列表上方
+  提供当前页全选/多选/清空与批量处置表单（状态、可选负责人用户 ID、可选备注；
+  `open` 清空并禁用负责人；空备注提交前显式确认会清空原备注；成功后刷新列表并清理
+  选择，错误中文提示）；URL 同步/前进后退/手动刷新会清空批量选择，刷新还会裁剪
+  失效选择；`mergeTriageStates` 在刷新时保留当前选中/抽屉告警的缓存并同步
+  `selectedAlert` 状态，处置后即使该行从当前 `status` 筛选列表消失，抽屉状态与
+  备注保存仍正确；列显示菜单在拒绝隐藏最后一列时禁用/恢复该 checkbox；
+  空页 + `next_cursor` 分支显示加载更多与失败重试；新增 `AlertTimeseries` 组件
+  复用 `EChart`，7/15/30 天切换、联动除时间外当前筛选，loading/empty/error 中文；
+  抽屉新增“导出 JSON”与按需调用 `/raw` 的脱敏原始 EVE。纯逻辑在
+  `web/src/lib/alerts/columns.ts`、`chart.ts`、`state.ts`、`actions.ts`、
+  `filters.ts`，Vitest 覆盖。
+- **Dashboard 一致性**：`web/src/lib/dashboard/params.ts` 的
+  `buildDashboardQuery` 显式剔除仅属于 `/alerts` 的 `status` 参数，保持
+  `/api/v1/dashboard` 契约不变（补测试）。
+- **契约与文档**：`ApiDoc`、`docs/openapi.json`、`web/src/lib/api/schema.ts`、
+  `tests/api_surface.rs` 与 `api/mod.rs` 契约测试同步全部新增路径/参数/schema；
+  `docs/KNOWN_ISSUES.md`（§4.4 与 §4.8）、`docs/USER.md`、`docs/HANDOVER.md`、
+  `web/README.md` 更新能力、脱敏范围、限制与 api_surface 环境失败说明。
+- **`api_surface` 既有环境失败复现**：非 ignored 用例
+  `reads_are_open_to_every_role_and_settings_are_admin_only` 与 ClickHouse 无关。
+  `GET /api/v1/rules` 调用 `rules::status` → `read_status` 读
+  `<rules.rules_dir>/status.json` / `versions::current_version` 读 `current`；
+  测试用 `Config::default()`，`rules_dir` 默认为 `/var/lib/sentinel/rules`。测试
+  服务器上 `/var/lib/sentinel` 属 `sentinel:sentinel` 且权限 `0750`，测试进程用户
+  `debian` 无法穿越，`fs::read` 返回 `PermissionDenied`（不是 `NotFound`，不会回退
+  默认状态），`rules_status` 映射为 500。复现：`ls -ld /var/lib/sentinel` 显示
+  `drwxr-x--- sentinel sentinel`，`namei -l /var/lib/sentinel/rules/status.json`
+  在 `rules` 处 `Permission denied`；未改测试逻辑；用
+  `cargo test -p sentinel --test api_surface -- --skip reads_are_open_to_every_role_and_settings_are_admin_only`
+  得 9 passed / 1 ignored / 1 filtered，完整运行 9 passed / 1 failed / 1 ignored。
+  无 `/var/lib/sentinel` 的隔离环境（CI rust job）会得到 `NotFound` 并回退默认
+  状态而通过；不要改服务器目录权限或测试逻辑。
+- **测试/验证（`sentinel-dev`）**：
+  - `cargo fmt --check`、`cargo clippy -p sentinel --all-targets -- -D warnings`
+    通过；`cargo test -p sentinel --lib api::` 68 passed（含脱敏/时间线/扫描超时边界
+    /时序/导出/批量单测）；`alerts_triage` 非 ignored 3 passed（批量 RBAC/CSRF/校验、
+    禁用负责人拒绝、单条状态+审计原子性、前置参数校验）；`--ignored` 1 passed
+    （独立库 `sentinel_ly_alerts_v2_test`，guard 已 drop：批量存在性校验/7 天+180
+    天两段边界/多 id 回滚/审计原子性、列表状态筛选与 keyset、>20000 状态 fallback
+    扫描、跨 5 分钟桶时序、小状态集聚合与 >20000 状态窗口扫描、导出结构/
+    raw+timeline 脱敏、`/raw` 与审计、404）。
+  - `scripts/openapi-check.sh`：`contract up to date`。
+  - `pnpm -C web lint` 通过；`pnpm -C web check` 0 errors / 2 既有
+    `AlertDrawer.svelte` 警告；`pnpm -C web test` 31 文件 340 tests passed。
+  - 浏览器 E2E（真实 `sentinel serve` + 独立 ClickHouse 库）：
+    `pnpm -C web test:e2e` **12 passed**（既有 11 条 + `z-alerts-triage.spec.ts`，
+    含时序 15 天切换、多选批量、status URL/刷新、列显示、导出 JSON 与 `/raw`
+    原始 EVE，以及抽屉处置后行从 `status=closed` 筛选消失时状态保持/备注仍可保存；
+    临时服务/库/目录已清理）。
+  - 临时 `sentinel serve` 冒烟（`/tmp` 临时目录、随机端口、独立库
+    `sentinel_ly_smoke_<ts>_<rand>`，已 drop/清理）：`SMOKE_ASSERTIONS_OK` /
+    `SMOKE_PASS`，验证批量缺失 id 400、批量去重与备注、列表状态与 keyset、5 分钟
+    时序与 status/severity、导出 raw+timeline 脱敏、`/raw` 接口、404 与
+    `bucket_seconds=60` 400。
+  - 未验证/已知边界：真实 SPAN/生产环境未验证（沿用 P5）；`/dashboard` 不消费
+    status；单条 PATCH 仍不校验 ClickHouse 存在性（残留孤儿状态风险见
+    KNOWN_ISSUES §4.4）；脱敏不处理加密/编码不透明 payload；E2E 未覆盖批量失败
+    回滚的浏览器提示、空页+游标加载失败 UI 与最后一列 checkbox 禁用/恢复（由
+    Rust 集成测试、后端契约单测与组件守卫覆盖）。

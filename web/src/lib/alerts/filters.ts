@@ -19,7 +19,16 @@ export interface AlertFilters {
 	dst_ip: string;
 	dst_port: string;
 	asset_group: string;
+	status: string;
 }
+
+export const TRIAGE_FILTER_VALUES = [
+	'open',
+	'acknowledged',
+	'closed',
+	'false_positive',
+	'untriaged'
+] as const;
 
 export function emptyAlertFilters(): AlertFilters {
 	return {
@@ -34,7 +43,8 @@ export function emptyAlertFilters(): AlertFilters {
 		src_ip: '',
 		dst_ip: '',
 		dst_port: '',
-		asset_group: ''
+		asset_group: '',
+		status: ''
 	};
 }
 
@@ -197,7 +207,8 @@ export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
 		src_ip: normalizeIpField(filters.src_ip),
 		dst_ip: normalizeIpField(filters.dst_ip),
 		dst_port: normalizePortField(filters.dst_port),
-		asset_group: cleanText(filters.asset_group)
+		asset_group: cleanText(filters.asset_group),
+		status: cleanText(filters.status)
 	};
 }
 
@@ -215,7 +226,8 @@ export function parseAlertFilters(input: URLSearchParams | string): AlertFilters
 		src_ip: params.get('src_ip') ?? '',
 		dst_ip: params.get('dst_ip') ?? '',
 		dst_port: params.get('dst_port') ?? '',
-		asset_group: params.get('asset_group') ?? ''
+		asset_group: params.get('asset_group') ?? '',
+		status: params.get('status') ?? ''
 	});
 }
 
@@ -234,7 +246,8 @@ export function serializeAlertFilters(filters: AlertFilters): URLSearchParams {
 		['src_ip', normalizeIpField(filters.src_ip)],
 		['dst_ip', normalizeIpField(filters.dst_ip)],
 		['dst_port', normalizePortField(filters.dst_port)],
-		['asset_group', cleanText(filters.asset_group)]
+		['asset_group', cleanText(filters.asset_group)],
+		['status', cleanText(filters.status)]
 	];
 	for (const [key, value] of entries) {
 		if (value) params.set(key, value);
@@ -257,6 +270,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	const dstIp = params.get('dst_ip');
 	const dstPort = params.get('dst_port');
 	const assetGroup = params.get('asset_group');
+	const status = params.get('status');
 	const q = params.get('q');
 	if (from) query.from = from;
 	if (to) query.to = to;
@@ -269,6 +283,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	if (dstIp) query.dst_ip = dstIp;
 	if (dstPort) query.dst_port = dstPort;
 	if (assetGroup) query.asset_group = assetGroup;
+	if (status) query.status = status;
 	if (q) query.q = q;
 	return query;
 }
@@ -432,6 +447,13 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 			return `资产组筛选过长（按 UTF-8 最多 ${MAX_ASSET_GROUP_BYTES} 字节）`;
 		}
 	}
+	const statusRaw = cleanText(filters.status);
+	if (
+		statusRaw &&
+		!(TRIAGE_FILTER_VALUES as readonly string[]).includes(statusRaw)
+	) {
+		return '处置状态需为 open、acknowledged、closed、false_positive 或 untriaged';
+	}
 
 	return null;
 }
@@ -481,6 +503,15 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
 	if (dstPortFilter && Number(dstPortFilter) !== alert.dest_port) return false;
 	const assetGroupFilter = cleanText(filters.asset_group);
 	if (assetGroupFilter && alert.asset_group !== assetGroupFilter) return false;
+	const statusFilter = cleanText(filters.status);
+	if (statusFilter) {
+		const triageStatus = alert.triage_status ?? 'open';
+		if (statusFilter === 'untriaged') {
+			if (triageStatus !== 'open' || alert.triage_updated_at != null) return false;
+		} else if (triageStatus !== statusFilter) {
+			return false;
+		}
+	}
 
 	const alertMs = Date.parse(alert.ts);
 	if (!Number.isNaN(alertMs)) {
@@ -504,7 +535,8 @@ export function validateAlertQueryString(input: URLSearchParams | string): strin
 		['src_ip', '源 IP 不能为空'],
 		['dst_ip', '目标 IP 不能为空'],
 		['dst_port', '目标端口不能为空'],
-		['asset_group', '资产组筛选不能为空']
+		['asset_group', '资产组筛选不能为空'],
+		['status', '处置状态不能为空']
 	] as const) {
 		const raw = params.get(field);
 		if (raw !== null && !raw.trim()) return message;

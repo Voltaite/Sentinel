@@ -170,3 +170,67 @@ export function buildSuppressionRequest(
 export function pcapDownloadFilename(flowId: string, headerFilename?: string | null): string {
 	return headerFilename?.trim() || `${flowId.trim()}.pcap.zst`;
 }
+
+/** Backend limit on unique alert ids in one batch state request. */
+export const MAX_BATCH_ALERTS = 200;
+
+export interface BatchAlertStatePayload {
+	alert_ids: string[];
+	status: string;
+	note?: string | null;
+	assignee_id?: string | null;
+}
+
+/** Deduplicate ids and include note/assignee only when supplied. */
+export function buildBatchStateRequest(
+	alertIds: string[],
+	status: AlertStateStatus | string,
+	note?: string | null,
+	assigneeId?: string | null
+): BatchAlertStatePayload {
+	const unique: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of alertIds) {
+		const id = raw.trim();
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+		unique.push(id);
+	}
+	const payload: BatchAlertStatePayload = { alert_ids: unique, status };
+	const normalizedNote = normalizeNote(note);
+	if (normalizedNote !== null) payload.note = normalizedNote;
+	const trimmedAssignee = (assigneeId ?? '').trim();
+	// `open` clears assignment; never send an assignee for it.
+	if (status !== 'open' && trimmedAssignee) payload.assignee_id = trimmedAssignee;
+	return payload;
+}
+
+/** Whether a blank batch note needs an explicit clear-confirmation prompt. */
+export function batchNeedsEmptyNoteConfirm(note: string | null | undefined): boolean {
+	return (note ?? '').trim().length === 0;
+}
+
+/** Chinese message for a failed batch triage action. */
+export function batchErrorMessage(error: unknown): string {
+	if (error instanceof ApiError) {
+		if (error.status === 403) {
+			if (error.code === 'csrf_failed') return describeApiError(error);
+			if (error.code === 'anonymous') return '开放模式下匿名操作不可用，请登录后重试';
+			return '当前账号无权执行批量处置操作（需要 analyst 或 admin）';
+		}
+		if (error.status === 400) {
+			const detail = error.detail || error.message;
+			return `批量处置参数无效：${detail}`;
+		}
+		if (error.status === 500) {
+			return '批量处置失败：数据库写入失败，所有告警均未修改，请稍后重试';
+		}
+		return describeApiError(error);
+	}
+	return '请求失败';
+}
+
+/** Fallback download filename for an alert export report. */
+export function alertExportFilename(alertId: string, headerFilename?: string | null): string {
+	return headerFilename?.trim() || `alert-${alertId.trim()}.json`;
+}

@@ -169,10 +169,15 @@
   失败以保持可见）；SBOM 依赖图仅直接依赖边、npm 仅 linux-x64；URLhaus 适用
   abuse.ch Terms of Use（商业使用可能需订阅/替换/禁用）；GeoIP 不打包不自动
   下载，需遵守 MaxMind/DB-IP 署名与许可；PLAN 旧 CC0 表述已注明过时。
-- **产品/功能边界**：WebUI 未消费 P4 新传感器字段、大 u64 number 精度限制、
-  流量/事件页未做 UI、规则页版本历史/逐条 diff/本地覆盖缺口、`/alerts?q=`
-  忽略、关联四组/200 上限、无按 triage 状态筛选、告警次数在无 `from`/`to` 时
-  按保留期聚合（失败显示“—”，见 `KNOWN_ISSUES.md`）；资产更新不回溯历史。
+- **产品/功能边界**：WebUI 已新增 `/flows`、`/events`、统一检索与告警研判增强
+  （状态筛选/列表合并状态、批量处置、5 分钟时序、JSON 导出与轻量脱敏 raw 接口）；
+  仍存在 WebUI 未消费 P4 新传感器字段、大 u64 number 精度限制、规则页版本历史/
+  逐条 diff/本地覆盖缺口、`/alerts?q=` 忽略、关联四组/200 上限；告警次数在无
+  `from`/`to` 时按保留期聚合（失败显示“—”，见 `KNOWN_ISSUES.md`）；批量处置仅接受
+  ClickHouse 保留窗口（180 天）内的告警；状态筛选大批量时 `/alerts` 为有界扫描
+  （约 5 万行/请求、总超时）且可能出现空页+游标，`/timeseries` 状态筛选窗口内
+  上限 10 万行；raw/导出脱敏是结构化文本尽力而为、不解密不透明 payload；资产更新
+  不回溯历史。
 - **安装/升级边界**：真实 root live systemd 安装/升级未实测（M4）；live-root
   路径为分步 check-then-use 残余竞态（受控维护窗口执行）；`upgrade-drill` 为
   pidfile 模式；迁移锁 300 秒窗口与破坏性迁移需 `--restore-backup --force`。
