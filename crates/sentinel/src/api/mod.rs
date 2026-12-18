@@ -86,6 +86,13 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/pcap/{flow_id}", get(pcap::download_pcap))
         .route("/rules", get(rules::rules_status))
         .route("/rules/sources", get(rules::rule_sources))
+        .route("/rules/effectiveness", get(rules::rules_effectiveness))
+        .route("/rules/versions", get(rules::list_rule_versions))
+        .route("/rules/versions/{version}", get(rules::get_rule_version))
+        .route(
+            "/rules/versions/{version}/diff",
+            get(rules::rule_version_diff),
+        )
         .route("/rules/update", post(rules::update_rules))
         .route("/rules/rollback", post(rules::rollback_rules))
         .route("/stream/alerts", get(stream::alerts_stream))
@@ -791,6 +798,10 @@ impl Modify for SecurityAddon {
         pcap::download_pcap,
         rules::rules_status,
         rules::rule_sources,
+        rules::rules_effectiveness,
+        rules::list_rule_versions,
+        rules::get_rule_version,
+        rules::rule_version_diff,
         rules::update_rules,
         rules::rollback_rules,
         stream::alerts_stream,
@@ -872,6 +883,20 @@ impl Modify for SecurityAddon {
         rules::RuleUpdateView,
         rules::RuleTaskView,
         rules::RuleActionResponse,
+        rules::RuleEffectivenessWindow,
+        rules::RuleEffectivenessDay,
+        rules::RuleEffectivenessSummary,
+        rules::RuleEffectivenessItem,
+        rules::RuleEffectivenessResponse,
+        rules::RuleVersionSourceSummary,
+        rules::RuleVersionOverrides,
+        rules::RuleVersionItem,
+        rules::RuleVersionListResponse,
+        rules::RuleVersionDetail,
+        rules::RuleDiffCounts,
+        rules::RuleDiffSide,
+        rules::RuleDiffItem,
+        rules::RuleDiffResponse,
         flows::FlowListResponse,
         flows::FlowItem,
         flows::EventListResponse,
@@ -996,6 +1021,10 @@ mod tests {
             "/api/v1/pcap/{flow_id}",
             "/api/v1/rules",
             "/api/v1/rules/sources",
+            "/api/v1/rules/effectiveness",
+            "/api/v1/rules/versions",
+            "/api/v1/rules/versions/{version}",
+            "/api/v1/rules/versions/{version}/diff",
             "/api/v1/rules/update",
             "/api/v1/rules/rollback",
             "/api/v1/stream/alerts",
@@ -1236,6 +1265,70 @@ mod tests {
             .expect("limit parameter");
         assert_eq!(limit["schema"]["minimum"], 1);
         assert_eq!(limit["schema"]["maximum"], 500);
+
+        let effectiveness_params = params_for("/api/v1/rules/effectiveness");
+        for name in [
+            "days",
+            "q",
+            "source",
+            "status",
+            "enabled",
+            "sensor_id",
+            "sort",
+            "order",
+            "limit",
+            "offset",
+        ] {
+            assert!(
+                effectiveness_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/rules/effectiveness missing {name}"
+            );
+        }
+        let days = effectiveness_params
+            .iter()
+            .find(|parameter| parameter["name"] == "days")
+            .expect("days parameter");
+        assert_eq!(days["schema"]["minimum"], 1);
+        assert_eq!(days["schema"]["maximum"], 90);
+        for path in [
+            "/api/v1/rules/versions",
+            "/api/v1/rules/versions/{version}/diff",
+        ] {
+            let params = params_for(path);
+            for name in ["limit", "offset"] {
+                assert!(
+                    params.iter().any(|parameter| parameter["name"] == name),
+                    "{path} missing {name}"
+                );
+            }
+        }
+        let diff_params = params_for("/api/v1/rules/versions/{version}/diff");
+        for name in ["against", "change"] {
+            assert!(
+                diff_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "diff missing {name}"
+            );
+        }
+        assert!(
+            params_for("/api/v1/rules/versions/{version}")
+                .iter()
+                .any(|parameter| parameter["name"] == "version" && parameter["in"] == "path"),
+            "version detail missing version path parameter"
+        );
+        for schema in [
+            "RuleEffectivenessResponse",
+            "RuleVersionListResponse",
+            "RuleDiffResponse",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing {schema}"
+            );
+        }
     }
 
     #[test]

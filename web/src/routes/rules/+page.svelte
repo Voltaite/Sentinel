@@ -11,7 +11,9 @@
 		type RulesStatus
 	} from '$lib/api/client';
 	import { sessionStore } from '$lib/auth/session';
+	import RuleEffectivenessPanel from '$lib/components/rules/RuleEffectivenessPanel.svelte';
 	import RuleSourcesPanel from '$lib/components/rules/RuleSourcesPanel.svelte';
+	import RuleVersionsPanel from '$lib/components/rules/RuleVersionsPanel.svelte';
 	import {
 		canManageRules,
 		ruleActionErrorMessage,
@@ -24,7 +26,14 @@
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	const POLL_MS = 1500;
+	const TABS = [
+		{ id: 'overview', label: '概览与更新' },
+		{ id: 'effectiveness', label: '有效性' },
+		{ id: 'versions', label: '版本历史' }
+	] as const;
+	type RuleTab = (typeof TABS)[number]['id'];
 
+	let activeTab = $state<RuleTab>('overview');
 	let status = $state<RulesStatus | null>(null);
 	let sources = $state<RuleSource[]>([]);
 	let loading = $state(true);
@@ -176,7 +185,7 @@
 		<div class="min-w-0">
 			<h1 class="text-xl font-semibold text-slate-900">规则管理</h1>
 			<p class="mt-0.5 text-xs text-slate-500">
-				规则源与当前版本状态 · 更新/检查/回滚为后台任务（进程内状态，重启后任务记录清空）
+				规则源与当前版本状态 · 更新/检查/回滚为后台任务（进程内状态，重启后任务记录清空）· 新增规则有效性与版本历史只读页签
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -186,14 +195,17 @@
 			>
 				数据源 /api/v1/rules
 			</span>
-			<button
-				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
-				onclick={manualRefresh}
-				disabled={loading || refreshing}
-			>
-				{refreshing ? '刷新中…' : '刷新'}
-			</button>
+			{#if activeTab === 'overview'}
+				<button
+					id="rules-top-refresh"
+					type="button"
+					class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+					onclick={manualRefresh}
+					disabled={loading || refreshing}
+				>
+					{refreshing ? '刷新中…' : '刷新'}
+				</button>
+			{/if}
 		</div>
 	</header>
 
@@ -224,6 +236,30 @@
 		</div>
 	{/if}
 
+	<div
+		class="flex flex-wrap gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1.5"
+		role="tablist"
+		aria-label="规则管理分区"
+	>
+		{#each TABS as tab (tab.id)}
+			<button
+				type="button"
+				role="tab"
+				id={`rules-tab-${tab.id}`}
+				aria-selected={activeTab === tab.id}
+				aria-controls={`rules-panel-${tab.id}`}
+				class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors {activeTab === tab.id
+					? 'bg-white text-sky-700 shadow-sm ring-1 ring-slate-200'
+					: 'text-slate-600 hover:bg-white/70'}"
+				onclick={() => (activeTab = tab.id)}
+			>
+				{tab.label}
+			</button>
+		{/each}
+	</div>
+
+	{#if activeTab === 'overview'}
+	<div id="rules-panel-overview" role="tabpanel" aria-labelledby="rules-tab-overview" class="min-w-0 space-y-3">
 	{#if loading}
 		<div class="space-y-3" aria-busy="true">
 			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
@@ -527,24 +563,13 @@
 
 		<RuleSourcesPanel {sources} />
 
-		<!-- Explicit contract gaps -->
+		<!-- Remaining contract gaps on the overview tab -->
 		<section class="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-			<h2 class="text-sm font-semibold text-slate-900">后端暂未提供的能力</h2>
+			<h2 class="text-sm font-semibold text-slate-900">仍存在的契约缺口</h2>
+			<p class="mt-1 text-[11px] text-slate-500">
+				版本历史与逐条 diff 已由“版本历史”页签只读展示；概览页仍只管理上游规则源的更新、检查与回滚。
+			</p>
 			<ul class="mt-2 space-y-1">
-				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
-					<span>
-						<strong class="font-medium text-slate-700">版本历史列表：</strong>后端暂未提供历史版本/可用版本列表接口，
-						GET /api/v1/rules 只返回 current_version 与最近一次 last_update 摘要。
-					</span>
-				</li>
-				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
-					<span>
-						<strong class="font-medium text-slate-700">逐条规则 diff 明细 / 规则级历史：</strong>
-						后端仅有 last_update 的 rules/added/removed/changed 计数与 task.message 摘要，后端暂未提供逐条 SID 变更或历史记录接口。
-					</span>
-				</li>
 				<li class="flex gap-2">
 					<span class="text-slate-400">·</span>
 					<span>
@@ -555,8 +580,8 @@
 				<li class="flex gap-2">
 					<span class="text-slate-400">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">可回滚版本预检：</strong>后端暂未提供“是否存在上一接受版本”的查询字段，
-						回滚按钮直接调用 POST /api/v1/rules/rollback，由后台任务返回结果或失败原因。
+						<strong class="font-medium text-slate-700">可回滚版本预检：</strong>版本列表已展示每个版本的 accepted/current 标记，
+						但回滚按钮仍直接调用 POST /api/v1/rules/rollback，由后台任务返回结果或失败原因。
 					</span>
 				</li>
 				<li class="flex gap-2">
@@ -571,6 +596,16 @@
 	{:else}
 		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
 			暂无规则状态，请点击刷新重试
+		</div>
+	{/if}
+	</div>
+	{:else if activeTab === 'effectiveness'}
+		<div id="rules-panel-effectiveness" role="tabpanel" aria-labelledby="rules-tab-effectiveness" class="min-w-0">
+			<RuleEffectivenessPanel />
+		</div>
+	{:else}
+		<div id="rules-panel-versions" role="tabpanel" aria-labelledby="rules-tab-versions" class="min-w-0">
+			<RuleVersionsPanel />
 		</div>
 	{/if}
 </div>

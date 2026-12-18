@@ -276,18 +276,82 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **后续阶段**：按需补全文/模糊检索、PCAP 快捷下载与更多浏览器 E2E 用例
   （triage 状态筛选已在告警页落地，见 §4.4）。
 
-### 4.2 规则页契约缺口（延期）
+### 4.2 规则页契约缺口与只读限制（部分已落地；剩余延期）
 
-- **现状**：无版本历史列表/可回滚版本查询接口；逐条规则 diff/规则级历史只有
-  `last_update` 的 `rules/added/removed/changed` 计数与 `task.message` 摘要；无
-  本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立源类型字段；任务状态只在
-  进程内，重启丢失。
-- **影响**：WebUI 只能显示摘要与上一版回滚，不能逐条查看/选择任意历史版本或在线
-  编辑本地覆盖。
-- **规避**：用 CLI `rules status --json`、规则目录（`<rules_dir>/versions/`、
-  `rules.jsonl`、`overrides_dir`）与 `sentinel rules update/rollback` 管理；本地
-  覆盖按 `deploy/rules/README.md` 放在 `rules.overrides_dir` 并重跑更新。
-- **后续阶段**：后续版本可补版本历史/规则级 diff/覆盖编辑 API 与页面（P5 不强制）。
+- **已落地（只读）**：`GET /api/v1/rules/effectiveness`（窗口 1–90 天，默认 7；
+  UTC 自然日含今天；每日桶；阈值 `active ≥ 10`、`stale 1–9`、`no_hits 0`；
+  `q/source/status/enabled/sensor_id/sort/order/limit/offset`；`limit` 1–500
+  默认 50，仅限制当前页行数，汇总/`total` 覆盖完整窗口；`offset` 0–1000000；
+  summary 查询上限 200000 个不同签名、daily 查询上限 50000 行且只查询分页后的
+  page SIDs（500×90 最多 45000 行），超限返回 400；返回过滤总数与未过滤汇总）；
+  `GET /api/v1/rules/versions`（完整版本目录，`limit/offset`，按 manifest
+  `created_at` 降序后名称降序，不含绝对路径与来源错误消息）；`GET
+  /api/v1/rules/versions/{version}`；`GET /api/v1/rules/versions/{version}/diff`
+  （`against=previous|current|<version>`，默认 `previous` 即时间上更旧的下一个
+  版本，无上一版本时 `from_version=null` 且全部 added；`added`=仅目标有、
+  `removed`=仅基线有、`changed`=双方都有但 rev/source/规则文本不同；
+  `change=added,removed,changed` 可逗号筛选；`limit` 1–500 默认 50、`offset`
+  0–1000000；规则文本清理控制字符并截断到 2048 字节并带
+  `signature_truncated`）。`/rules` 页面新增中文“有效性”“版本历史”只读页签；
+  顶部刷新按钮只在概览页签显示，新页签使用各自刷新按钮。
+- **剩余缺口/限制**：
+  - 仍无本地覆盖/自定义规则读写接口，`RuleSourceView` 无独立源类型字段；版本列表/
+    diff/效果列表均为 offset 分页（上限 1000000），动态数据或版本目录在翻页间变化时
+    可能重复/漏行（m7），未改 keyset；版本 diff 响应不返回完整 `sentinel.rules` 文件，
+    只返回规则行摘要；版本 API 不返回 manifest 中每个来源的失败 `message`（避免泄漏
+    本地路径）。
+  - 版本文件边界：完整版本 = 真实版本目录（不是符号链接）+ 普通文件
+    `sentinel.rules`/`manifest.json`/`rules.jsonl`（`rules.jsonl` ≤256 MiB）+
+    可解析 manifest + 版本名符合字母/数字/`-`/`_` 且不属于保留名
+    `current`/`previous`；旧 manifest 缺 `accepted`/`verified` 仍按 true 兼容。
+    缺 `rules.jsonl`、符号链接版本目录/规则文件、超限规则文件/损坏 manifest 的
+    目录不会列出，详情/diff 返回 404；损坏 JSON/非 UTF-8 的 `rules.jsonl` 仍可
+    作为普通文件读出 manifest 摘要（详情 200），但 diff 读取规则数据返回 404 而非
+    500。文件大小上限：manifest 1 MiB、`rules.jsonl` 256 MiB、单行 1 MiB（含
+    换行），错误使用稳定文件标签（`manifest.json`/`rules.jsonl`）不暴露绝对路径。
+    打开版本文件使用 `O_NOFOLLOW` 拒绝最终组件符号链接；父目录/`versions/` 路径
+    祖先在“列目录→打开”之间仍存在窄 TOCTOU 窗口（需要本地写权限才能触发，数据
+    目录应按服务用户 0700 控制）。
+  - 有效性目录缓存：文件型 SQLite 以 `rule_sids` 的进程内写入 generation +
+    SQLite 主文件/`-wal`/`-shm` 的 len/mtime 为指纹，不再逐请求聚合扫描全表；内存
+    测试库退回 `PRAGMA data_version`/`total_changes()`/聚合快照。cache key 还包含
+    current 版本名 + `rules.jsonl` 长度/mtime/manifest rules_total；缓存条目独立
+    记录上一次 current 版本指纹（与来源无关）。策略收敛为：冷缓存（无同目录缓存
+    条目）优先当前版本 `rules.jsonl`；缓存条目存在且 current 指纹变化（不要求上次
+    来源为 SQLite）时记录 warn 并优先当前版本 `rules.jsonl`，连续版本切换失败也会
+    检测；current 未变但 SQLite 指纹变化时再读 `rule_sids`，其为空/读取失败或行数
+    与 manifest `rules_total` 不一致时回退 `rules.jsonl`；两者都不可用才保留旧
+    `rule_sids` 或空目录。冷缓存若 current 本身不可读、或内容与 SQLite 同数量但
+    SQLite 陈旧且无上次缓存指纹可比时无法可靠识别，按现有 fallback 告警策略处理。
+    内存库仍走聚合快照查询，仅用于测试/无文件场景。每日趋势只对当前页 SID 查询，
+    合并/过滤/排序/组装在 `spawn_blocking` 中执行，日期标签每请求生成一次、仅对
+    分页行复制（最多 500×90）。“最近检出时间”在页面沿用共享 `formatTimestamp`，
+    当前分支显示 UTC，rebase 到 main 后随统一格式化显示北京时间；每日趋势桶固定
+    为 UTC 自然日。
+  - diff 计算/读文件在 `spawn_blocking` 中执行；单次计算上限 20000 条差异或
+    8 MiB 估算字节，超限返回 400（field=version）提示对比更近版本/使用 CLI；缓存
+    只存 diff 结果（已清理/截断的规则行，不再保存完整规则映射），最多 4 组、每组
+    ≤10000 条且总估算字节 ≤4 MiB，超过缓存上限（但在单次计算上限内）的结果不缓存
+    且每次重算但分页响应仍受限；缓存命中不等待信号量，semaphore 只包住冷计算并
+    限制并发为 2（非 singleflight，等待者在获得许可后会复查缓存）。健康检查后的
+    ClickHouse 迁移与首次调用之间若列尚未补齐仍可能短暂 500（既有迁移行为，非本页
+    新增）；`prune` 与 `list_versions` 定义一致：保留 current 与最多 max_versions
+    个 accepted 完整版本，删除其余真实版本子目录（含缺 `rules.jsonl`、损坏
+    manifest、保留名目录），不跟随符号链接；`/rules` 新页签暂未加入提交的浏览器
+    E2E 用例（Vitest + Rust 单测/集成测试 + 临时 Playwright 1440×900 冒烟覆盖，
+    其他视口未验证）。
+- **影响**：WebUI 可查看规则有效性与任意版本逐条 diff、选择历史版本查看摘要，但
+  仍不能在线编辑本地覆盖/自定义规则；效果统计按 UTC 日与固定阈值，不按规则严重
+  级别加权；规则总数汇总包含窗口内出现过的已下线 SID；offset 分页在告警持续写入
+  时可能重复或漏行。
+- **规避**：本地覆盖按 `deploy/rules/README.md` 放在 `rules.overrides_dir` 并重跑
+  `sentinel rules update`；需要完整规则文本/任意规则级历史时用 CLI `rules
+  status --json` 与规则目录（`<rules_dir>/versions/`、`rules.jsonl`）；差异超过
+  2048 字节时查看完整 `sentinel.rules` 文件；路径穿越/符号链接请求应被 400/404
+  拒绝，不要通过放宽目录权限绕过；大规则集 diff 可先按 `change` 过滤或直接查看
+  版本文件；需要稳定分页时缩小时间范围/传感器或使用告警筛选。
+- **后续阶段**：后续版本可补本地覆盖读写 API/页面、规则级历史、keyset 分页与浏览器
+  E2E 用例。
 
 ### 4.3 传感器页契约缺口与未消费新字段（延期）
 
@@ -646,7 +710,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 |---|---|---|
 | 密钥非 keyring（文件存储 `secrets/active`） | 保留并加固：目录 0700/文件 0600、pending→active、备份含 active、不在 SQLite/diff/日志；文档说明不做的理由 | 后续阶段（headless 无 session bus、credential 只读不可作主存储；P5 未改） |
 | 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端补齐筛选参数与 OpenAPI | 已处置（§4.1 仅余限制） |
-| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 未新增接口；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径）；规则回滚演练覆盖 | 仍延期（§4.2）；CLI/目录可用 |
+| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 流影切片 3 新增只读 `/rules/effectiveness`、`/rules/versions`、`/rules/versions/{version}`、`/rules/versions/{version}/diff` 与 `/rules` 有效性/版本历史页签；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径） | 版本历史/逐条 diff/有效性已落地；本地覆盖读写/源类型/游标分页/新页签提交的 E2E 仍延期（§4.2） |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
 | 资产与告警筛选（q 忽略/triage 状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏 raw EVE）；`q` 仍忽略、关联仍四组/200 上限、资产仍无分页 | 部分处置，其余仍延期（§4.4） |
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 保持现状；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销；审计仍无 details、用户仍仅 CLI | 仍延期（§4.5） |

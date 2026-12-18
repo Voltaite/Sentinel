@@ -537,6 +537,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rules/effectiveness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rule effectiveness within a window: ClickHouse alert counts per signature
+         *     joined with the current rule catalog (`rule_sids` with `rules.jsonl`
+         *     fallback). Daily buckets are UTC calendar days including today; `active`
+         *     means at least 10 hits, `stale` 1-9 hits, `no_hits` 0.
+         */
+        get: operations["rules_effectiveness"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rules/rollback": {
         parameters: {
             query?: never;
@@ -597,6 +619,76 @@ export interface paths {
          *     restart; the persisted result remains in the status fields.
          */
         post: operations["update_rules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rules/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List complete rule version directories, newest first.
+         * @description A complete version is a real (non-symlink) directory under
+         *     `<rules.rules_dir>/versions` named with safe ASCII letters/digits/`-`/`_`
+         *     (not reserved `current`/`previous`), containing regular `sentinel.rules`,
+         *     regular `rules.jsonl` (<=256 MiB) and a readable regular `manifest.json`
+         *     (<=1 MiB); older manifests missing `accepted`/`verified` still default to
+         *     true. Symlinked directories/files, reserved names, missing rule files and
+         *     unreadable manifests are skipped (details/diff return 404), while a
+         *     corrupt/non-UTF-8 `rules.jsonl` can still show the manifest summary and is
+         *     rejected by diff. No absolute paths are returned.
+         */
+        get: operations["list_rule_versions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rules/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One rule version's manifest summary. */
+        get: operations["get_rule_version"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rules/versions/{version}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Per-rule diff between `version` (target) and a baseline selected by
+         *     `against`: `previous` (default; the next older listed version), `current`
+         *     (the version `current` points at), or any listed version name. `added`
+         *     means the SID is only in the target, `removed` only in the baseline,
+         *     `changed` both with a different rev/source/rule text. When `against=previous`
+         *     and no older version exists, `from_version` is `null` and every target rule
+         *     is `added`. Read-only; no writes are performed.
+         */
+        get: operations["rule_version_diff"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2000,6 +2092,242 @@ export interface components {
             /** @description Task id and its state; poll `GET /api/v1/rules` for progress. */
             task: components["schemas"]["RuleTaskView"];
         };
+        /** @description Counts of a full version-to-version diff (before `change` filtering). */
+        RuleDiffCounts: {
+            /**
+             * Format: int64
+             * @description SIDs only in the target version.
+             */
+            added: number;
+            /**
+             * Format: int64
+             * @description SIDs in both versions whose rev/source/rule text differs.
+             */
+            changed: number;
+            /**
+             * Format: int64
+             * @description SIDs only in the baseline version.
+             */
+            removed: number;
+            /**
+             * Format: int64
+             * @description `added + removed + changed`.
+             */
+            total: number;
+        };
+        /** @description One per-rule diff row. */
+        RuleDiffItem: {
+            after?: components["schemas"]["RuleDiffSide"] | null;
+            before?: components["schemas"]["RuleDiffSide"] | null;
+            /** @description `added`, `removed` or `changed`. */
+            change: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+        };
+        /** @description `GET /api/v1/rules/versions/{version}/diff` response. */
+        RuleDiffResponse: {
+            /** @description Requested `against` value (`previous`, `current` or a version name). */
+            against: string;
+            /** @description Full diff counts, independent of `change` filtering and pagination. */
+            counts: components["schemas"]["RuleDiffCounts"];
+            /**
+             * @description Resolved baseline version; `null` when `against=previous` had no older
+             *     version (the target's rules are then all `added`).
+             */
+            from_version?: string | null;
+            /** @description Whether more rows follow this page. */
+            has_more: boolean;
+            /** @description Diff rows ordered by `signature_id` ascending. */
+            items: components["schemas"]["RuleDiffItem"][];
+            /**
+             * Format: int32
+             * @description Requested page size.
+             */
+            limit: number;
+            /**
+             * Format: int32
+             * @description Requested offset.
+             */
+            offset: number;
+            /** @description Resolved target version. */
+            to_version: string;
+            /**
+             * Format: int64
+             * @description Rows matching the `change` filter before pagination.
+             */
+            total: number;
+            /** @description Target version (path parameter). */
+            version: string;
+        };
+        /** @description One side of a changed rule (signature text is sanitized and capped). */
+        RuleDiffSide: {
+            /** @description Direction text. */
+            direction: string;
+            /**
+             * Format: int64
+             * @description Revision when known.
+             */
+            rev?: number | null;
+            /**
+             * @description Full rule line, control characters replaced and at most 2048 bytes;
+             *     `null` when the stored row has no signature text.
+             */
+            signature?: string | null;
+            /** @description Whether `signature` was shortened to the 2048-byte limit. */
+            signature_truncated: boolean;
+            /** @description Rule source name. */
+            source: string;
+        };
+        /** @description One UTC daily bucket of a rule's hit trend. */
+        RuleEffectivenessDay: {
+            /**
+             * Format: int64
+             * @description Alerts with this signature id on that date.
+             */
+            count: number;
+            /** @description UTC date, `YYYY-MM-DD`. */
+            date: string;
+        };
+        /** @description One rule row of `GET /api/v1/rules/effectiveness`. */
+        RuleEffectivenessItem: {
+            /** @description Suricata `classtype`, empty when unknown. */
+            category: string;
+            /**
+             * @description Zero-filled daily hit counts (UTC calendar-day buckets), oldest UTC
+             *     day first; populated only for the current page's rows.
+             */
+            daily: components["schemas"]["RuleEffectivenessDay"][];
+            /**
+             * @description Rule message/description; parsed from the rule text, falling back to
+             *     the alert signature text for signatures no longer in the catalog.
+             */
+            description: string;
+            /** @description Direction (`to_server`, `to_client`, `->`, ...); empty when unknown. */
+            direction: string;
+            /**
+             * @description Whether the signature is present in the current rule catalog. Alerts
+             *     from retired/disabled rules have `false`.
+             */
+            enabled: boolean;
+            /** @description Most recent alert for this signature inside the window, RFC 3339. */
+            last_hit?: string | null;
+            /**
+             * Format: int64
+             * @description Revision when known.
+             */
+            rev?: number | null;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /** @description Rule source (`et/open`, `local`, ...); empty when unknown. */
+            source: string;
+            /** @description `active`, `stale` or `no_hits`. */
+            verdict: string;
+            /**
+             * Format: int64
+             * @description Alerts with this signature id inside the window.
+             */
+            window_hits: number;
+        };
+        /** @description `GET /api/v1/rules/effectiveness` response. */
+        RuleEffectivenessResponse: {
+            /** @description Whether more rows follow this page. */
+            has_more: boolean;
+            /**
+             * @description Rule rows for this page, ordered by `sort`/`order` with `signature_id`
+             *     tie-break. Daily trends are queried only for these page SIDs; `limit`
+             *     caps this list while `summary` and `total` cover the full window.
+             */
+            items: components["schemas"]["RuleEffectivenessItem"][];
+            /**
+             * Format: int32
+             * @description Requested page size (1-500). It caps `items` only: `summary` and
+             *     `total` always cover the full window, and daily trends are queried
+             *     only for the returned page SIDs.
+             */
+            limit: number;
+            /**
+             * Format: int32
+             * @description Offset of the first returned row (0-1000000); offset paging over live
+             *     alert data can repeat or skip rows between pages.
+             */
+            offset: number;
+            /** @description Overall summary before table filters/search. */
+            summary: components["schemas"]["RuleEffectivenessSummary"];
+            /**
+             * Format: int64
+             * @description Rules matching the filters/search (before pagination).
+             */
+            total: number;
+            /** @description Effective window and verdict thresholds. */
+            window: components["schemas"]["RuleEffectivenessWindow"];
+        };
+        /**
+         * @description Overall summary across the current catalog plus signatures observed in the
+         *     window (unaffected by `q`/`source`/`status`/`enabled` table filters).
+         */
+        RuleEffectivenessSummary: {
+            /**
+             * Format: int64
+             * @description Rules with at least `active_min_hits` hits in the window.
+             */
+            active_rules: number;
+            /**
+             * Format: int64
+             * @description Rules in the current catalog (`rule_sids`, or current version fallback).
+             */
+            catalog_rules: number;
+            /**
+             * Format: int64
+             * @description Rules with no hits in the window.
+             */
+            no_hits_rules: number;
+            /**
+             * Format: int64
+             * @description Distinct signature ids with at least one alert in the window.
+             */
+            observed_rules: number;
+            /**
+             * Format: int64
+             * @description Rules with 1..`active_min_hits - 1` hits in the window.
+             */
+            stale_rules: number;
+            /**
+             * Format: int64
+             * @description Alerts in the window (respecting `sensor_id` when supplied).
+             */
+            total_hits: number;
+            /**
+             * Format: int64
+             * @description Union of catalog rules and observed signatures.
+             */
+            total_rules: number;
+        };
+        /** @description Effective window of `GET /api/v1/rules/effectiveness`. */
+        RuleEffectivenessWindow: {
+            /**
+             * Format: int32
+             * @description Hits at or above this value are `active`; 1..active_min_hits-1 are
+             *     `stale`; 0 is `no_hits`.
+             */
+            active_min_hits: number;
+            /**
+             * Format: int32
+             * @description Requested window length in UTC calendar days (1-90).
+             */
+            days: number;
+            /** @description Inclusive lower bound, start of the earliest UTC day in the window. */
+            from: string;
+            /** @description Always `UTC`; daily buckets are UTC dates. */
+            timezone: string;
+            /** @description Exclusive upper bound, request time (UTC). */
+            to: string;
+        };
         /** @description `GET /api/v1/rules/sources` response. */
         RuleSourceListResponse: {
             /** @description One row per configured source. */
@@ -2108,6 +2436,130 @@ export interface components {
             status: string;
             /** @description Version the attempt produced or targeted. */
             version?: string | null;
+        };
+        /** @description `GET /api/v1/rules/versions/{version}` response. */
+        RuleVersionDetail: {
+            /** @description Whether the version passed switch, reload and stats verification. */
+            accepted: boolean;
+            /** @description Manifest creation time, RFC 3339; `null` when unreadable. */
+            created_at?: string | null;
+            /** @description Whether `current` points at this version. */
+            current: boolean;
+            /**
+             * Format: int32
+             * @description Failed-rule threshold used after reload.
+             */
+            max_failed_rules: number;
+            /** @description Override counters recorded when the version was built. */
+            overrides: components["schemas"]["RuleVersionOverrides"];
+            /** @description Next older complete version, used as the default diff baseline. */
+            previous_version?: string | null;
+            /**
+             * Format: int64
+             * @description Rules recorded in the manifest.
+             */
+            rules_total: number;
+            /** @description Sensor id recorded in the manifest; empty when unreadable. */
+            sensor_id: string;
+            /** @description Per-source summary (no filesystem paths). */
+            sources: components["schemas"]["RuleVersionSourceSummary"][];
+            /** @description Whether a running Suricata verified the ruleset. */
+            verified: boolean;
+            /** @description Version directory name. */
+            version: string;
+        };
+        /** @description One version directory in `GET /api/v1/rules/versions`. */
+        RuleVersionItem: {
+            /** @description Whether the version passed switch, reload and stats verification. */
+            accepted: boolean;
+            /** @description Manifest creation time, RFC 3339; `null` when the manifest is unreadable. */
+            created_at?: string | null;
+            /** @description Whether `current` points at this version. */
+            current: boolean;
+            /**
+             * Format: int32
+             * @description Failed-rule threshold used after reload.
+             */
+            max_failed_rules: number;
+            /** @description Override counters recorded when the version was built. */
+            overrides: components["schemas"]["RuleVersionOverrides"];
+            /**
+             * Format: int64
+             * @description Rules recorded in the manifest.
+             */
+            rules_total: number;
+            /** @description Sensor id recorded in the manifest; empty when unreadable. */
+            sensor_id: string;
+            /** @description Per-source summary (no filesystem paths). */
+            sources: components["schemas"]["RuleVersionSourceSummary"][];
+            /** @description Whether a running Suricata verified the ruleset. */
+            verified: boolean;
+            /** @description Version directory name. */
+            version: string;
+        };
+        /** @description `GET /api/v1/rules/versions` response. */
+        RuleVersionListResponse: {
+            /** @description Version `current` points at, when it names a listed version. */
+            current_version?: string | null;
+            /** @description Versions, newest first (manifest `created_at`, then name descending). */
+            items: components["schemas"]["RuleVersionItem"][];
+            /**
+             * Format: int32
+             * @description Requested page size.
+             */
+            limit: number;
+            /**
+             * Format: int32
+             * @description Requested offset.
+             */
+            offset: number;
+            /**
+             * Format: int64
+             * @description Total complete version directories.
+             */
+            total: number;
+        };
+        /** @description Override report recorded in a version manifest. */
+        RuleVersionOverrides: {
+            /**
+             * Format: int64
+             * @description Rules removed by `disable.conf`.
+             */
+            disabled: number;
+            /**
+             * Format: int64
+             * @description Rules kept by `enable.conf`.
+             */
+            enabled: number;
+            /**
+             * Format: int64
+             * @description Local rules loaded from `*.rules`.
+             */
+            local: number;
+            /**
+             * Format: int64
+             * @description Rules changed by `modify.conf`.
+             */
+            modified: number;
+        };
+        /**
+         * @description One source summary recorded in a version manifest.
+         *
+         *     Failure messages are deliberately omitted: source errors can contain local
+         *     filesystem paths and the version API must not expose server paths.
+         */
+        RuleVersionSourceSummary: {
+            /** @description Source name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Rules contributed by this source.
+             */
+            rules: number;
+            /** @description `success`, `not-modified` or `failed`. */
+            status: string;
+            /** @description Public URL with credentials and query strings stripped. */
+            url: string;
         };
         /** @description Summary of the rules status file, shared by the CLI and `/api/v1/sensor`. */
         RulesSummary: {
@@ -5399,6 +5851,92 @@ export interface operations {
             };
         };
     };
+    rules_effectiveness: {
+        parameters: {
+            query?: {
+                /** @description UTC calendar days to include, 1-90 (default 7) */
+                days?: number;
+                /** @description Case-insensitive substring over signature_id, description, category, source or direction (max 256 bytes) */
+                q?: string;
+                /** @description Exact rule source filter (max 128 bytes) */
+                source?: string;
+                /** @description Verdict filter: active (>=10 hits), stale (1-9 hits) or no_hits (0 hits) */
+                status?: string;
+                /** @description Filter by membership in the current rule catalog (true/false) */
+                enabled?: boolean;
+                /** @description Only count alerts from this sensor (max 256 bytes) */
+                sensor_id?: string;
+                /** @description Sort key: signature_id (default), hits or last_hit */
+                sort?: string;
+                /** @description Sort order: asc (default) or desc; null last_hit values always sort last */
+                order?: string;
+                /** @description Page size, 1-500 (default 50); caps items only, while summary and total cover the full window */
+                limit?: number;
+                /** @description Row offset, 0-1000000 (default 0); offset paging over live alert data can repeat or skip rows between pages */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rule effectiveness summary and paginated rows; daily trends are returned for the current page only (UTC day buckets) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleEffectivenessResponse"];
+                };
+            };
+            /** @description Invalid parameter or effectiveness window exceeds the distinct-signature/daily-row limits */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or catalog query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     rollback_rules: {
         parameters: {
             query?: never;
@@ -5545,6 +6083,212 @@ export interface operations {
             };
             /** @description Another update is already running */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_rule_versions: {
+        parameters: {
+            query?: {
+                /** @description Page size, 1-500 (default 50) */
+                limit?: number;
+                /** @description Row offset, 0-1000000 (default 0) */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rule versions, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleVersionListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The rules directory is unreadable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_rule_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Version directory name from GET /rules/versions */
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rule version manifest summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleVersionDetail"];
+                };
+            };
+            /** @description Invalid version name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such version */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The rules directory or manifest is unreadable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rule_version_diff: {
+        parameters: {
+            query?: {
+                /** @description Baseline: previous (default), current, or another listed version name */
+                against?: string;
+                /** @description Comma separated change filter: added, removed, changed (default all) */
+                change?: string;
+                /** @description Page size, 1-500 (default 50) */
+                limit?: number;
+                /** @description Row offset, 0-1000000 (default 0) */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Target version directory name from GET /rules/versions */
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-rule diff rows with full counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleDiffResponse"];
+                };
+            };
+            /** @description Invalid parameter or version/against name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Version not found or not readable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The rules directory is unreadable */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

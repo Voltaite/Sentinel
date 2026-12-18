@@ -2423,3 +2423,158 @@
     KNOWN_ISSUES §4.4）；脱敏不处理加密/编码不透明 payload；E2E 未覆盖批量失败
     回滚的浏览器提示、空页+游标加载失败 UI 与最后一列 checkbox 禁用/恢复（由
     Rust 集成测试、后端契约单测与组件守卫覆盖）。
+
+## 流影借鉴 3：规则有效性 + 版本历史/逐条 diff
+
+- **规则有效性（`GET /api/v1/rules/effectiveness`，只读 GET 权限）**：
+  - 查询参数：`days`（默认 7，1–90，UTC 自然日含今天）、`q`（≤256 字节，不区分
+    大小写匹配 SID/描述/分类/来源/方向）、`source`（精确，≤128 字节）、
+    `status=active|stale|no_hits`、`enabled=true|false`、`sensor_id`（≤256 字节，
+    下推 ClickHouse）、`sort=signature_id|hits|last_hit`（默认 `signature_id`）、
+    `order=asc|desc`（默认 `asc`；`last_hit=null` 永远排最后）、`limit`（1–500
+    默认 50，只限制当前页行数，汇总/`total` 覆盖完整窗口）与 `offset`
+    （0–1000000 默认 0）；非法参数 400 带 `field`。`offset` 是 offset 分页，
+    告警持续写入或排序字段变化时翻页间可能重复/漏行（m7，未改 keyset）。所有 SQL
+    条件/筛选值走 `?` 占位符，时间是 `fromUnixTimestamp64Micro(?, 'UTC')`。
+  - 聚合拆分（M1）：ClickHouse 两条查询。`summary` 按 `signature_id` 聚合
+    `count()` / `max(ts)` / `argMax(signature|category|rule_source, ts)`，带
+    `LIMIT 200001`（超过 200000 个不同签名返回 400，提示缩小 days 或加
+    `sensor_id`）；`daily` 只在合并/过滤/排序/分页之后，对当前页 SIDs（≤500）用
+    参数化 `signature_id IN (?,...)` 查询 `toDate(ts, 'UTC')` 每日桶，带
+    `LIMIT 50001`（500×90 理论最多 45000 行，超限返回 400）。不再为全量规则×days
+    零填充每日数组：`select_effectiveness_rows` 只先构造轻量的
+    `(signature_id, hits, last_hit, enabled, verdict)` 行并计算汇总/过滤/排序/分页，
+    仅对分页后的行物化描述/分类/来源等元数据；`assemble_effectiveness_response`
+    只给当前页附每日趋势（日期字符串每请求生成一次，只对页内行复制）。合并、过滤、
+    排序、分页、目录解析、响应组装都在 `spawn_blocking` 中执行。
+  - 目录缓存/回退（M4）：优先 SQLite `rule_sids`；文件型 SQLite 的缓存指纹是
+    进程内 `rule_sids_generation`（`rules/mod.rs` 在 `replace_rule_sids` 提交后
+    递增）+ 主库/`-wal`/`-shm` 的 len/mtime，不再每次请求扫大表；内存测试库退回
+    `PRAGMA data_version` + `total_changes()` + 聚合快照（仅测试/无文件场景）。
+    cache key 还包含 current 版本名 + `rules.jsonl` 长度/mtime + manifest
+    `rules_total`；缓存条目独立记录上次 current 指纹（不依赖上次来源）。策略：
+    冷缓存（无同目录缓存条目）优先当前版本 `rules.jsonl`；缓存条目存在且 current
+    指纹变化（无论上次来源是 SQLite 还是 JSONL，连续版本切换失败同样命中）时 warn
+    并优先当前版本 `rules.jsonl`；current 未变但 SQLite 指纹变化时再读 `rule_sids`，
+    为空/读取失败或行数与 manifest `rules_total` 不一致时回退 `rules.jsonl`；两者
+    都不可用才保留旧 `rule_sids` 或空目录。冷缓存时若 current 不可读或无可用
+    JSONL，才使用 `rule_sids`，无法证明 SQLite 内容与 current 同步（同数量陈旧且无
+    上次缓存指纹可比）属于不可检测边界。`parse_rule_line` 提取 `msg`/
+    `classtype` 作为描述/分类；历史告警中的下线 SID 用告警行字段且
+    `enabled=false`；描述/分类/方向清理控制字符并按 UTF-8 字节截断（描述 512、
+    方向 64）。ClickHouse 查询各受 `operation_timeout_ms` 超时（503）。
+  - 判定：窗口命中数 ≥ 10 为 `active`（有效），1–9 为 `stale`（低频），0 为
+    `no_hits`（零检出）；响应 `window.active_min_hits=10`。汇总覆盖“目录∪窗口内
+    出现过的 SID”，不受 `q/source/status/enabled` 表格筛选影响（`sensor_id` 会
+    影响窗口聚合）；`total` 为筛选后总数，`items` 分页，`has_more` 明确边界。
+- **版本历史（`GET /api/v1/rules/versions`、`GET /api/v1/rules/versions/{version}`，
+  只读 GET 权限）与文件边界（M2/M3/M8）**：
+  - 完整版本定义：`versions/<name>` 是真实目录（`entry.file_type()` 不跟随符号
+    链接），`sentinel.rules`/`rules.jsonl` 为普通文件且 `rules.jsonl` ≤256 MiB，
+    `manifest.json` 可通过 `read_manifest` 读取（普通文件、≤1 MiB、合法 JSON），
+    `name` 符合字母/数字/`-`/`_`（≤128）且不是保留名 `current`/`previous`；
+    旧 manifest 缺 `accepted`/`verified` 仍按 true 兼容；缺 `rules.jsonl`、
+    符号链接版本目录/文件或损坏 manifest 的目录不列出。损坏 JSON/非 UTF-8 的
+    `rules.jsonl` 仍可作为普通文件列出 manifest 摘要，但 diff 读取规则数据返回
+    404。`read_rules` 逐行有界读取（单行含换行 ≤1 MiB、总文件 ≤256 MiB），检查
+    UTF-8 与 JSON；`read_manifest` 对称校验普通文件/大小/JSON；错误使用稳定文件
+    标签（`manifest.json`/`rules.jsonl`/行号）且不暴露绝对路径。
+  - 打开版本文件用 `O_NOFOLLOW` 拒绝最终组件符号链接，降低 symlink TOCTOU；
+    `versions/`/版本目录祖先仍按路径解析，若本地攻击者能在“列目录→打开”之间
+    重命名目录仍有窄窗口，前提是数据目录可写；服务用户应保持 0700/受控权限。
+  - API 的 path `version` 先语法校验（非法/保留名 400），再必须出现在
+    `list_versions` 中（否则 404）；`find_version` 先语法校验再查列表；详情/diff
+    对缺失/非普通/超限/损坏等不可读版本数据映射 404（`VersionError::is_unavailable`，
+    不再 500）。列表按 manifest `created_at` 降序、名称降序稳定排序，支持
+    `limit` 1–500 默认 50 / `offset` 0–1000000，返回 `total`、`current_version`、
+    版本项（version/created_at/current/accepted/verified/rules_total/sensor_id/
+    max_failed_rules/来源摘要/override 计数）；单版本返回相同摘要 +
+    `previous_version`。来源摘要只含 name/公开 URL（`source::public_url` 去凭据/
+    query）/规则数/status，不返回 manifest 来源失败 `message`（可能含本地路径），
+    不返回服务器绝对路径。所有文件读取/比较在 `spawn_blocking` 中执行。
+  - 版本列表和 diff 都使用 offset 分页（无游标），版本目录在翻页间被新增/裁剪时
+    可能重复或漏行（m7）。`prune` 与 `list_versions` 完整版本定义一致：先保留
+    current 与最多 `max_versions` 个 accepted 完整版本，再删除其余真实版本子目录
+    （含缺 `rules.jsonl`、损坏 manifest、保留名目录）；只处理 `versions/` 的直接
+    真实子目录，不跟随符号链接。
+- **逐条 diff（`GET /api/v1/rules/versions/{version}/diff`，只读 GET 权限，M5）**：
+  - `against` 默认 `previous`；`previous` = 列表中目标版本下一个更旧版本（无则
+    `from_version=null`，基线为空、目标全部 `added`）；`current` = `current` 指向
+    且被列出的版本（无则 404）；其他值须是合法版本名且被列出（否则 400/404）。
+    `from_version` 为基线，`to_version` 为路径目标；`added`=仅目标有，
+    `removed`=仅基线有，`changed`=双方都有且 `rev/source/signature` 任一不同；
+    `change` 支持逗号分隔筛选；`limit/offset` 同有效性；返回全量 `counts`、
+    筛选后 `total`、`has_more`、按 `signature_id` 升序的 `items`；每侧
+    rev/source/direction/signature（控制字符替换为空格，UTF-8 截断至 2048 字节
+    并带 `signature_truncated`），无 signature 时为 null。
+  - `compute_diff` 直接物化 diff 结果项并丢弃完整规则映射，只保留差异行的清理/
+    截断文本；单次计算上限 20000 条差异或 8 MiB 估算字节，超限返回 400
+    （`field=version`）。缓存最多 4 组、每组 ≤10000 条且估算字节 ≤4 MiB，超过缓存
+    上限但在单次计算上限内的结果不缓存并每次重算（分页响应仍受限），key 含规则
+    目录、版本名及 `rules.jsonl` 长度/mtime（文件变更/版本重建失效）。
+    `resolve_diff_request`（列版本/算 key）与 `load_diff_computation` 均在
+    `spawn_blocking` 中执行；缓存命中直接返回、不等待 semaphore；仅冷计算持有
+    并发上限 2 的 semaphore，并在获得许可后复查缓存（有界并发，非 singleflight，
+    同 key 冷请求仍可能重复计算一次）。
+- **前端 `/rules` 三个页签（中文，无新依赖，M6/M9）**：概览与更新保留原有状态/
+  任务/源/更新检查回滚 UI，顶部刷新按钮只在概览页签显示，新页签提供各自刷新按钮。
+  - `RuleEffectivenessPanel.svelte` + `src/lib/rules/effectiveness.ts`：1/7/30 天
+    切换（默认 7）、搜索/来源/有效性/目录状态/排序/顺序筛选、汇总卡片、状态徽标、
+    每日趋势条（CSS inline bar，日期为 UTC 自然日桶；最近检出时间沿用页面统一
+    `formatTimestamp`，当前分支显示 UTC，rebase 到 main 后按北京时间）、每页 50
+    “加载更多”与失败重试、加载/空/错误中文态；刷新/筛选失败在已有数据时保留旧
+    meta/items 并显示内联错误（复用 `describeRefreshFailure`），无数据时整页错误；
+    文案说明搜索含“方向”、`limit` 只限制当前页以及 offset 翻页在动态数据下可能
+    重复/漏行。汇总不随表格筛选变化。
+  - `RuleVersionsPanel.svelte` + `src/lib/rules/versions.ts`：版本列表（加载更多）、
+    当前/accepted/verified/变更类型徽标、manifest 摘要、来源摘要、覆盖计数；
+    `loadVersions(true)` 重置 `versionsLoadingMore`/更多错误；既有数据时刷新失败保留
+    当前数据并显示内联错误（无数据时显示整页错误，`describeRefreshFailure` 统一
+    语义）；选择版本立即清空旧 detail/diff 并显示加载遮罩，请求票据使旧响应失效；
+    diff 刷新失败在已有结果时保留结果并显示内联错误，移除不可达分支；`against`
+    选择值用 `DiffBaseline = 'previous' | 'current' | 'version:<name>'` 收紧类型，
+    `buildBaselineOptions` 跳过所选版本与保留名并保证 key 唯一；diff 默认上一版本，
+    可切换 current/指定版本、按 added/removed/changed 筛选、每页 50 加载更多与失败
+    重试；前后侧展示清理后的规则文本与截断提示；无任何写覆盖/切换按钮。
+  - `client.ts` 增加类型与 `getRuleEffectiveness`/`listRuleVersions`/
+    `getRuleVersion`/`getRuleVersionDiff`；`schema.ts` 与 `docs/openapi.json` 由
+    契约生成；`ApiDoc`、`tests/api_surface.rs` ROUTES 与 `api/mod.rs` 契约断言同步；
+    api_surface 的 viewer 路径矩阵补充新 GET 的 400 参数校验路径。
+- **文档**：`docs/KNOWN_ISSUES.md` §4.2/§8.1、`docs/USER.md` §4、`web/README.md`
+  同步阈值、分页/缓存/文件边界、保留名、offset 限制与只读语义；不改 migrations，
+  不改既有 `/rules`、`/rules/sources`、`POST /rules/update|rollback` 行为与
+  alerts/其他模块逻辑。
+- **测试与验证（`sentinel-dev`）**：
+  - `api/rules.rs` 16 项单测通过（参数/窗口、合并/排序/分页、daily 仅 page SIDs
+    与行数上限、50k 规则不零填充、diff 计算/截断/UTF-8 截断、单次 diff 条目/字节
+    上限、diff 缓存条目/条数/字节边界、文件签名、版本名/保留名、目录缓存冷缓存/
+    连续切换/数量不一致/等长同时间戳内存指纹）；`rules/versions.rs` 15 项通过（含
+    缺失/损坏 JSON/非 UTF-8/超长单行/manifest 符号链接与超大、保留版本名、符号
+    链接目录/文件跳过、`prune` 清理缺 `rules.jsonl`/损坏 manifest/保留名目录且
+    不跟随符号链接）。50k 规则选择/排序/分页与 50 行组装在测试中约 0.1s 级别完成，
+    且 daily 仅查当前页 SIDs。
+  - `cargo fmt --check`、`cargo clippy -p sentinel --all-targets -- -D warnings`
+    通过；`rules_pipeline` 6 passed；`rules_readonly` 3 passed（含缺失/损坏/非 UTF-8/
+    长行/符号链接规则文件与保留名 API 行为）；`api_surface` 跳过既有环境失败用例后
+    9 passed / 1 ignored；`scripts/openapi-check.sh` `contract up to date`；
+    `rules_effectiveness --ignored` live 测试通过（独立库 `sentinel_ly_rules_eff_test`，
+    guard 已 drop；无 current 版本时 warn 并回退 `rule_sids`）。全量
+    `cargo test -p sentinel --lib -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories` 469 passed /
+    2 ignored / 1 filtered（该 skip 用例在本机测试服务器因 `/var/lib/sentinel` 存在
+    而失败，与本次改动无关，未改其逻辑）。
+  - `pnpm -C web lint` 通过；`pnpm -C web check` 0 errors / 2 既有
+    `AlertDrawer.svelte` 警告；`pnpm -C web test` 34 文件 351 tests passed；
+    `pnpm -C web build` 通过。
+  - 临时 `sentinel serve` 冒烟（`/tmp` 临时目录、随机端口、独立库
+    `sentinel_ly_rules_smoke_<ts>_<pid>`，结束已停进程、drop 库、删目录）：API
+    验证版本列表/分页/详情、diff、有效性、路径穿越/缺失文件 400/404、去敏与不泄漏
+    路径；同一服务上 Playwright Chromium 1440×900 登录并操作 `/rules` 两个新页签
+    与筛选，检查中文标签、规则行文本、无页面错误、无横向溢出，输出
+    `SMOKE_PASS` / `UI_SMOKE_PASS`（其他视口未验证，未新增提交的 E2E spec）。
+  - 未验证/已知边界：未做百万级规则集耗时基准（50k 规则单测 0.1s 级别覆盖选择/
+    排序/分页，daily 仅查当前页；diff 仅缓存 ≤4 MiB/10000 条，大差异每次重算）；
+    `/rules` 页面与后续 main 的中文标签/北京时间改动可能在 `+page.svelte` 与共享
+    格式化处产生 rebase 冲突，合并时保留双方中文文案并继续使用现有时间格式化
+    （本分支未改 `formatTimestamp`）；版本 API 不返回来源失败 message 以保护路径
+    信息；父目录 TOCTOU 残余窗口需目录权限控制。

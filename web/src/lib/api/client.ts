@@ -75,6 +75,20 @@ export type RuleUpdate = components['schemas']['RuleUpdateView'];
 export type RuleTask = components['schemas']['RuleTaskView'];
 export type RulesStatus = components['schemas']['RuleStatusResponse'];
 export type RuleAction = components['schemas']['RuleActionResponse'];
+export type RuleEffectiveness = components['schemas']['RuleEffectivenessResponse'];
+export type RuleEffectivenessItem = components['schemas']['RuleEffectivenessItem'];
+export type RuleEffectivenessDay = components['schemas']['RuleEffectivenessDay'];
+export type RuleEffectivenessSummary = components['schemas']['RuleEffectivenessSummary'];
+export type RuleEffectivenessWindow = components['schemas']['RuleEffectivenessWindow'];
+export type RuleVersionItem = components['schemas']['RuleVersionItem'];
+export type RuleVersionList = components['schemas']['RuleVersionListResponse'];
+export type RuleVersionDetail = components['schemas']['RuleVersionDetail'];
+export type RuleVersionSourceSummary = components['schemas']['RuleVersionSourceSummary'];
+export type RuleVersionOverrides = components['schemas']['RuleVersionOverrides'];
+export type RuleDiff = components['schemas']['RuleDiffResponse'];
+export type RuleDiffItem = components['schemas']['RuleDiffItem'];
+export type RuleDiffSide = components['schemas']['RuleDiffSide'];
+export type RuleDiffCounts = components['schemas']['RuleDiffCounts'];
 export type AssetNetwork = components['schemas']['AssetNetworkView'];
 export type Asset = components['schemas']['AssetView'];
 export type AssetList = components['schemas']['AssetListResponse'];
@@ -981,6 +995,122 @@ export async function triggerRuleUpdate(
 /** `POST /api/v1/rules/rollback`: switches to the previous accepted version. */
 export async function rollbackRules(client: Client<paths> = api): Promise<RuleAction> {
 	const { data, error, response } = await client.POST('/api/v1/rules/rollback');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** Options accepted by {@link getRuleEffectiveness}. */
+export interface RuleEffectivenessOptions {
+	/** UTC calendar days, 1-90 (backend default 7). */
+	days?: number;
+	/** Case-insensitive search over SID/description/category/source/direction. */
+	q?: string;
+	/** Exact source filter. */
+	source?: string;
+	/** Verdict filter: active, stale or no_hits. */
+	status?: string;
+	/** Filter by membership in the current catalog. */
+	enabled?: boolean;
+	/** Only count alerts from this sensor. */
+	sensor_id?: string;
+	/** signature_id, hits or last_hit. */
+	sort?: string;
+	/** asc or desc. */
+	order?: string;
+	/** Page size, 1-500 (backend default 50); caps items only, not summary/total. */
+	limit?: number;
+	/** Row offset, 0-1000000; offset paging over live data can repeat/skip rows. */
+	offset?: number;
+}
+
+/** `GET /api/v1/rules/effectiveness`: window summary and paginated rule hits. */
+export async function getRuleEffectiveness(
+	options: RuleEffectivenessOptions = {},
+	client: Client<paths> = api
+): Promise<RuleEffectiveness> {
+	const query: Record<string, unknown> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.source?.trim()) query.source = options.source.trim();
+	if (options.status) query.status = options.status;
+	if (options.enabled !== undefined) query.enabled = options.enabled;
+	if (options.sensor_id?.trim()) query.sensor_id = options.sensor_id.trim();
+	if (options.sort) query.sort = options.sort;
+	if (options.order) query.order = options.order;
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.offset !== undefined) query.offset = options.offset;
+	const { data, error, response } = await client.GET('/api/v1/rules/effectiveness', {
+		params: { query: query as NonNullable<paths['/api/v1/rules/effectiveness']['get']['parameters']['query']> }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/rules/versions`: complete version directories, newest first. */
+export async function listRuleVersions(
+	options: { limit?: number; offset?: number } = {},
+	client: Client<paths> = api
+): Promise<RuleVersionList> {
+	const query: NonNullable<
+		paths['/api/v1/rules/versions']['get']['parameters']['query']
+	> = {};
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.offset !== undefined) query.offset = options.offset;
+	const { data, error, response } = await client.GET('/api/v1/rules/versions', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/rules/versions/{version}`: manifest summary for one version. */
+export async function getRuleVersion(
+	version: string,
+	client: Client<paths> = api
+): Promise<RuleVersionDetail> {
+	const { data, error, response } = await client.GET('/api/v1/rules/versions/{version}', {
+		params: { path: { version } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** Options accepted by {@link getRuleVersionDiff}. */
+export interface RuleDiffOptions {
+	/** previous (default), current or another listed version name. */
+	against?: string;
+	/** Comma separated added/removed/changed filter. */
+	change?: string;
+	/** Page size, 1-500 (backend default 50); caps items only, not full counts. */
+	limit?: number;
+	/** Row offset, 0-1000000. */
+	offset?: number;
+}
+
+/** `GET /api/v1/rules/versions/{version}/diff`: per-rule diff rows. */
+export async function getRuleVersionDiff(
+	version: string,
+	options: RuleDiffOptions = {},
+	client: Client<paths> = api
+): Promise<RuleDiff> {
+	const query: NonNullable<
+		paths['/api/v1/rules/versions/{version}/diff']['get']['parameters']['query']
+	> = {};
+	if (options.against) query.against = options.against;
+	if (options.change) query.change = options.change;
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.offset !== undefined) query.offset = options.offset;
+	const { data, error, response } = await client.GET('/api/v1/rules/versions/{version}/diff', {
+		params: { path: { version }, query }
+	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
 	}

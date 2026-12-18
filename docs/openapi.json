@@ -3530,6 +3530,186 @@
         ]
       }
     },
+    "/api/v1/rules/effectiveness": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Rule effectiveness within a window: ClickHouse alert counts per signature\njoined with the current rule catalog (`rule_sids` with `rules.jsonl`\nfallback). Daily buckets are UTC calendar days including today; `active`\nmeans at least 10 hits, `stale` 1-9 hits, `no_hits` 0.",
+        "operationId": "rules_effectiveness",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "UTC calendar days to include, 1-90 (default 7)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 90,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring over signature_id, description, category, source or direction (max 256 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Exact rule source filter (max 128 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Verdict filter: active (>=10 hits), stale (1-9 hits) or no_hits (0 hits)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "enabled",
+            "in": "query",
+            "description": "Filter by membership in the current rule catalog (true/false)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Only count alerts from this sensor (max 256 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Sort key: signature_id (default), hits or last_hit",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort order: asc (default) or desc; null last_hit values always sort last",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50); caps items only, while summary and total cover the full window",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Row offset, 0-1000000 (default 0); offset paging over live alert data can repeat or skip rows between pages",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 1000000,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rule effectiveness summary and paginated rows; daily trends are returned for the current page only (UTC day buckets)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleEffectivenessResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter or effectiveness window exceeds the distinct-signature/daily-row limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or catalog query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/rules/rollback": {
       "post": {
         "tags": [
@@ -3719,6 +3899,324 @@
           },
           "409": {
             "description": "Another update is already running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/versions": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "List complete rule version directories, newest first.",
+        "description": "A complete version is a real (non-symlink) directory under\n`<rules.rules_dir>/versions` named with safe ASCII letters/digits/`-`/`_`\n(not reserved `current`/`previous`), containing regular `sentinel.rules`,\nregular `rules.jsonl` (<=256 MiB) and a readable regular `manifest.json`\n(<=1 MiB); older manifests missing `accepted`/`verified` still default to\ntrue. Symlinked directories/files, reserved names, missing rule files and\nunreadable manifests are skipped (details/diff return 404), while a\ncorrupt/non-UTF-8 `rules.jsonl` can still show the manifest summary and is\nrejected by diff. No absolute paths are returned.",
+        "operationId": "list_rule_versions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Row offset, 0-1000000 (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 1000000,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rule versions, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleVersionListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory is unreadable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/versions/{version}": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "One rule version's manifest summary.",
+        "operationId": "get_rule_version",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "path",
+            "description": "Version directory name from GET /rules/versions",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rule version manifest summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleVersionDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid version name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory or manifest is unreadable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/versions/{version}/diff": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Per-rule diff between `version` (target) and a baseline selected by\n`against`: `previous` (default; the next older listed version), `current`\n(the version `current` points at), or any listed version name. `added`\nmeans the SID is only in the target, `removed` only in the baseline,\n`changed` both with a different rev/source/rule text. When `against=previous`\nand no older version exists, `from_version` is `null` and every target rule\nis `added`. Read-only; no writes are performed.",
+        "operationId": "rule_version_diff",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "path",
+            "description": "Target version directory name from GET /rules/versions",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "against",
+            "in": "query",
+            "description": "Baseline: previous (default), current, or another listed version name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "change",
+            "in": "query",
+            "description": "Comma separated change filter: added, removed, changed (default all)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Row offset, 0-1000000 (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 1000000,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-rule diff rows with full counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleDiffResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter or version/against name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Version not found or not readable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory is unreadable",
             "content": {
               "application/json": {
                 "schema": {
@@ -7224,6 +7722,432 @@
           }
         }
       },
+      "RuleDiffCounts": {
+        "type": "object",
+        "description": "Counts of a full version-to-version diff (before `change` filtering).",
+        "required": [
+          "added",
+          "removed",
+          "changed",
+          "total"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs only in the target version.",
+            "minimum": 0
+          },
+          "changed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs in both versions whose rev/source/rule text differs.",
+            "minimum": 0
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs only in the baseline version.",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`added + removed + changed`.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleDiffItem": {
+        "type": "object",
+        "description": "One per-rule diff row.",
+        "required": [
+          "signature_id",
+          "change"
+        ],
+        "properties": {
+          "after": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuleDiffSide",
+                "description": "Target side; present for `added` and `changed`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "before": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuleDiffSide",
+                "description": "Baseline side; present for `removed` and `changed`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "change": {
+            "type": "string",
+            "description": "`added`, `removed` or `changed`."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleDiffResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/versions/{version}/diff` response.",
+        "required": [
+          "version",
+          "against",
+          "to_version",
+          "counts",
+          "total",
+          "offset",
+          "limit",
+          "has_more",
+          "items"
+        ],
+        "properties": {
+          "against": {
+            "type": "string",
+            "description": "Requested `against` value (`previous`, `current` or a version name)."
+          },
+          "counts": {
+            "$ref": "#/components/schemas/RuleDiffCounts",
+            "description": "Full diff counts, independent of `change` filtering and pagination."
+          },
+          "from_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resolved baseline version; `null` when `against=previous` had no older\nversion (the target's rules are then all `added`)."
+          },
+          "has_more": {
+            "type": "boolean",
+            "description": "Whether more rows follow this page."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleDiffItem"
+            },
+            "description": "Diff rows ordered by `signature_id` ascending."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested page size.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested offset.",
+            "minimum": 0
+          },
+          "to_version": {
+            "type": "string",
+            "description": "Resolved target version."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows matching the `change` filter before pagination.",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string",
+            "description": "Target version (path parameter)."
+          }
+        }
+      },
+      "RuleDiffSide": {
+        "type": "object",
+        "description": "One side of a changed rule (signature text is sanitized and capped).",
+        "required": [
+          "source",
+          "direction",
+          "signature_truncated"
+        ],
+        "properties": {
+          "direction": {
+            "type": "string",
+            "description": "Direction text."
+          },
+          "rev": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Revision when known."
+          },
+          "signature": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Full rule line, control characters replaced and at most 2048 bytes;\n`null` when the stored row has no signature text."
+          },
+          "signature_truncated": {
+            "type": "boolean",
+            "description": "Whether `signature` was shortened to the 2048-byte limit."
+          },
+          "source": {
+            "type": "string",
+            "description": "Rule source name."
+          }
+        }
+      },
+      "RuleEffectivenessDay": {
+        "type": "object",
+        "description": "One UTC daily bucket of a rule's hit trend.",
+        "required": [
+          "date",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with this signature id on that date.",
+            "minimum": 0
+          },
+          "date": {
+            "type": "string",
+            "description": "UTC date, `YYYY-MM-DD`."
+          }
+        }
+      },
+      "RuleEffectivenessItem": {
+        "type": "object",
+        "description": "One rule row of `GET /api/v1/rules/effectiveness`.",
+        "required": [
+          "signature_id",
+          "description",
+          "category",
+          "source",
+          "enabled",
+          "direction",
+          "window_hits",
+          "verdict",
+          "daily"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Suricata `classtype`, empty when unknown."
+          },
+          "daily": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleEffectivenessDay"
+            },
+            "description": "Zero-filled daily hit counts (UTC calendar-day buckets), oldest UTC\nday first; populated only for the current page's rows."
+          },
+          "description": {
+            "type": "string",
+            "description": "Rule message/description; parsed from the rule text, falling back to\nthe alert signature text for signatures no longer in the catalog."
+          },
+          "direction": {
+            "type": "string",
+            "description": "Direction (`to_server`, `to_client`, `->`, ...); empty when unknown."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the signature is present in the current rule catalog. Alerts\nfrom retired/disabled rules have `false`."
+          },
+          "last_hit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Most recent alert for this signature inside the window, RFC 3339."
+          },
+          "rev": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Revision when known."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "description": "Rule source (`et/open`, `local`, ...); empty when unknown."
+          },
+          "verdict": {
+            "type": "string",
+            "description": "`active`, `stale` or `no_hits`."
+          },
+          "window_hits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with this signature id inside the window.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleEffectivenessResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/effectiveness` response.",
+        "required": [
+          "window",
+          "summary",
+          "total",
+          "offset",
+          "limit",
+          "has_more",
+          "items"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean",
+            "description": "Whether more rows follow this page."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleEffectivenessItem"
+            },
+            "description": "Rule rows for this page, ordered by `sort`/`order` with `signature_id`\ntie-break. Daily trends are queried only for these page SIDs; `limit`\ncaps this list while `summary` and `total` cover the full window."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested page size (1-500). It caps `items` only: `summary` and\n`total` always cover the full window, and daily trends are queried\nonly for the returned page SIDs.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Offset of the first returned row (0-1000000); offset paging over live\nalert data can repeat or skip rows between pages.",
+            "minimum": 0
+          },
+          "summary": {
+            "$ref": "#/components/schemas/RuleEffectivenessSummary",
+            "description": "Overall summary before table filters/search."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules matching the filters/search (before pagination).",
+            "minimum": 0
+          },
+          "window": {
+            "$ref": "#/components/schemas/RuleEffectivenessWindow",
+            "description": "Effective window and verdict thresholds."
+          }
+        }
+      },
+      "RuleEffectivenessSummary": {
+        "type": "object",
+        "description": "Overall summary across the current catalog plus signatures observed in the\nwindow (unaffected by `q`/`source`/`status`/`enabled` table filters).",
+        "required": [
+          "catalog_rules",
+          "observed_rules",
+          "total_rules",
+          "active_rules",
+          "stale_rules",
+          "no_hits_rules",
+          "total_hits"
+        ],
+        "properties": {
+          "active_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules with at least `active_min_hits` hits in the window.",
+            "minimum": 0
+          },
+          "catalog_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules in the current catalog (`rule_sids`, or current version fallback).",
+            "minimum": 0
+          },
+          "no_hits_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules with no hits in the window.",
+            "minimum": 0
+          },
+          "observed_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct signature ids with at least one alert in the window.",
+            "minimum": 0
+          },
+          "stale_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules with 1..`active_min_hits - 1` hits in the window.",
+            "minimum": 0
+          },
+          "total_hits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the window (respecting `sensor_id` when supplied).",
+            "minimum": 0
+          },
+          "total_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Union of catalog rules and observed signatures.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleEffectivenessWindow": {
+        "type": "object",
+        "description": "Effective window of `GET /api/v1/rules/effectiveness`.",
+        "required": [
+          "days",
+          "from",
+          "to",
+          "timezone",
+          "active_min_hits"
+        ],
+        "properties": {
+          "active_min_hits": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hits at or above this value are `active`; 1..active_min_hits-1 are\n`stale`; 0 is `no_hits`.",
+            "minimum": 0
+          },
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested window length in UTC calendar days (1-90).",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "Inclusive lower bound, start of the earliest UTC day in the window."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "Always `UTC`; daily buckets are UTC dates."
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive upper bound, request time (UTC)."
+          }
+        }
+      },
       "RuleSourceListResponse": {
         "type": "object",
         "description": "`GET /api/v1/rules/sources` response.",
@@ -7497,6 +8421,257 @@
               "null"
             ],
             "description": "Version the attempt produced or targeted."
+          }
+        }
+      },
+      "RuleVersionDetail": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/versions/{version}` response.",
+        "required": [
+          "version",
+          "current",
+          "accepted",
+          "verified",
+          "rules_total",
+          "sensor_id",
+          "max_failed_rules",
+          "sources",
+          "overrides"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Whether the version passed switch, reload and stats verification."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Manifest creation time, RFC 3339; `null` when unreadable."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether `current` points at this version."
+          },
+          "max_failed_rules": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed-rule threshold used after reload.",
+            "minimum": 0
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/RuleVersionOverrides",
+            "description": "Override counters recorded when the version was built."
+          },
+          "previous_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next older complete version, used as the default diff baseline."
+          },
+          "rules_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules recorded in the manifest.",
+            "minimum": 0
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor id recorded in the manifest; empty when unreadable."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleVersionSourceSummary"
+            },
+            "description": "Per-source summary (no filesystem paths)."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "Whether a running Suricata verified the ruleset."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version directory name."
+          }
+        }
+      },
+      "RuleVersionItem": {
+        "type": "object",
+        "description": "One version directory in `GET /api/v1/rules/versions`.",
+        "required": [
+          "version",
+          "current",
+          "accepted",
+          "verified",
+          "rules_total",
+          "sensor_id",
+          "max_failed_rules",
+          "sources",
+          "overrides"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Whether the version passed switch, reload and stats verification."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Manifest creation time, RFC 3339; `null` when the manifest is unreadable."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether `current` points at this version."
+          },
+          "max_failed_rules": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed-rule threshold used after reload.",
+            "minimum": 0
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/RuleVersionOverrides",
+            "description": "Override counters recorded when the version was built."
+          },
+          "rules_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules recorded in the manifest.",
+            "minimum": 0
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor id recorded in the manifest; empty when unreadable."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleVersionSourceSummary"
+            },
+            "description": "Per-source summary (no filesystem paths)."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "Whether a running Suricata verified the ruleset."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version directory name."
+          }
+        }
+      },
+      "RuleVersionListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/versions` response.",
+        "required": [
+          "total",
+          "offset",
+          "limit",
+          "items"
+        ],
+        "properties": {
+          "current_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version `current` points at, when it names a listed version."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleVersionItem"
+            },
+            "description": "Versions, newest first (manifest `created_at`, then name descending)."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested page size.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested offset.",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total complete version directories.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleVersionOverrides": {
+        "type": "object",
+        "description": "Override report recorded in a version manifest.",
+        "required": [
+          "disabled",
+          "enabled",
+          "modified",
+          "local"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules removed by `disable.conf`.",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules kept by `enable.conf`.",
+            "minimum": 0
+          },
+          "local": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Local rules loaded from `*.rules`.",
+            "minimum": 0
+          },
+          "modified": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules changed by `modify.conf`.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleVersionSourceSummary": {
+        "type": "object",
+        "description": "One source summary recorded in a version manifest.\n\nFailure messages are deliberately omitted: source errors can contain local\nfilesystem paths and the version API must not expose server paths.",
+        "required": [
+          "name",
+          "url",
+          "rules",
+          "status"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Source name."
+          },
+          "rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules contributed by this source.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`success`, `not-modified` or `failed`."
+          },
+          "url": {
+            "type": "string",
+            "description": "Public URL with credentials and query strings stripped."
           }
         }
       },

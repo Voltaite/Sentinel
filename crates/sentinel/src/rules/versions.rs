@@ -17,7 +17,8 @@
 //! the newest other version.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -26,6 +27,13 @@ use serde::{Deserialize, Serialize};
 use crate::enrich::RuleSid;
 
 use super::parse::OverrideReport;
+
+/// Upper bound for one `manifest.json` (regular file, parsed whole).
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// Upper bound for one `rules.jsonl` file.
+pub const MAX_RULES_JSONL_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound for one line of `rules.jsonl` including its newline.
+pub const MAX_RULE_LINE_BYTES: usize = 1024 * 1024;
 
 fn default_accepted() -> bool {
     true
@@ -188,6 +196,111 @@ fn sync_dir(path: &Path) {
     }
 }
 
+/// Reserved directory-like names that cannot be used as version names.
+pub const RESERVED_VERSION_NAMES: [&str; 2] = ["current", "previous"];
+
+/// Whether `name` is a syntactically valid version directory name.
+///
+/// Version names are generated as `YYYYMMDDTHHMMSSZ` (optionally `-2`, `-3`,
+/// ...), so only ASCII letters, digits, `-` and `_` are accepted. `current`
+/// and `previous` are reserved for the pointer link and diff keywords. This is
+/// the first gate for user-supplied version identifiers; callers must still
+/// check that the name is present in [`list_versions`] before reading any
+/// file.
+#[must_use]
+pub fn is_valid_version_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !RESERVED_VERSION_NAMES.contains(&name)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn is_regular_file_within(path: &Path, max_bytes: u64) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file() && meta.len() <= max_bytes)
+        .unwrap_or(false)
+}
+
+/// Open a version file read-only without following a final symlink.
+///
+/// `O_NOFOLLOW` only covers the final component; the version directory and
+/// `versions/` ancestry are still resolved by path, so an attacker able to
+/// rename directories inside a writable `rules_dir` between listing and open
+/// has a narrow TOCTOU window. The data directory is expected to be owned by
+/// the service user; this guard prevents a crafted version file symlink from
+/// escaping to another readable file.
+fn open_version_file(path: &Path) -> Result<fs::File, VersionError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .map_err(|source| VersionError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let meta = file.metadata().map_err(|source| VersionError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(VersionError::InvalidFile {
+            file: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("version file")
+                .to_owned(),
+            reason: "not a regular file".to_owned(),
+        });
+    }
+    Ok(file)
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<fs::File>,
+    line: &mut Vec<u8>,
+    total: &mut u64,
+) -> Result<bool, VersionError> {
+    line.clear();
+    loop {
+        let buffer = reader.fill_buf().map_err(|source| VersionError::Io {
+            path: "rules.jsonl".to_owned(),
+            source,
+        })?;
+        if buffer.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(buffer.len(), |index| index + 1);
+        if line.len().saturating_add(take) > MAX_RULE_LINE_BYTES {
+            return Err(VersionError::InvalidFile {
+                file: "rules.jsonl".to_owned(),
+                reason: format!("line exceeds {MAX_RULE_LINE_BYTES} bytes"),
+            });
+        }
+        let next_total = total.saturating_add(take as u64);
+        if next_total > MAX_RULES_JSONL_BYTES {
+            return Err(VersionError::TooLarge {
+                file: "rules.jsonl",
+                limit: MAX_RULES_JSONL_BYTES,
+            });
+        }
+        line.extend_from_slice(&buffer[..take]);
+        *total = next_total;
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
 /// Path of `name` below `versions/`.
 #[must_use]
 pub fn version_dir(rules_dir: &Path, name: &str) -> PathBuf {
@@ -271,8 +384,15 @@ pub fn current_version(rules_dir: &Path) -> Result<Option<String>, VersionError>
 
 /// Every complete version directory, newest first.
 ///
-/// A directory without `sentinel.rules` and `manifest.json` is ignored: that
-/// is what an interrupted run leaves behind.
+/// A complete version (current layout) is a real, non-symlink directory whose
+/// name is allowed by [`is_valid_version_name`] (not reserved `current` /
+/// `previous`), with regular non-symlink files `sentinel.rules`,
+/// `manifest.json` (readable valid JSON, <=[`MAX_MANIFEST_BYTES`]) and
+/// `rules.jsonl` (<=[`MAX_RULES_JSONL_BYTES`]). Older manifests missing
+/// `accepted`/`verified` still deserialize with `true`. Symlinked or
+/// incomplete directories, reserved names and malformed manifests are skipped,
+/// matching [`prune`], which removes real version subdirectories outside this
+/// complete list (apart from `current`/kept versions).
 ///
 /// # Errors
 ///
@@ -292,22 +412,38 @@ pub fn list_versions(rules_dir: &Path) -> Result<Vec<VersionInfo>, VersionError>
     };
     let mut result = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir()
-            || !path.join("sentinel.rules").is_file()
-            || !path.join("manifest.json").is_file()
-        {
+        // `file_type()` does not follow symlinks: a version entry must be a
+        // real directory with regular files, never a link to another path.
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let manifest = read_manifest(rules_dir, &name).ok();
+        // Reserved pointer/keyword names and malformed names are never
+        // versions, even if a real directory with that name exists.
+        if !is_valid_version_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        // A complete version (current layout since the rule-management slice)
+        // has three regular files: sentinel.rules, manifest.json and
+        // rules.jsonl. Directories left by older/interrupted runs without
+        // rules.jsonl are skipped; manifests without accepted/verified still
+        // deserialize with the historical default (true).
+        if !is_regular_file(&path.join("sentinel.rules"))
+            || !is_regular_file_within(&path.join("rules.jsonl"), MAX_RULES_JSONL_BYTES)
+        {
+            continue;
+        }
+        let Ok(manifest) = read_manifest(rules_dir, &name) else {
+            continue;
+        };
         result.push(VersionInfo {
             current: current.as_deref() == Some(name.as_str()),
             name,
             path,
-            created_at: manifest.as_ref().map(|manifest| manifest.created_at),
-            rules: manifest.as_ref().map(|manifest| manifest.rules_total),
-            accepted: manifest.as_ref().is_some_and(|manifest| manifest.accepted),
+            created_at: Some(manifest.created_at),
+            rules: Some(manifest.rules_total),
+            accepted: manifest.accepted,
         });
     }
     result.sort_by(|a, b| match (&a.created_at, &b.created_at) {
@@ -317,6 +453,24 @@ pub fn list_versions(rules_dir: &Path) -> Result<Vec<VersionInfo>, VersionError>
         (None, None) => b.name.cmp(&a.name),
     });
     Ok(result)
+}
+
+/// Find one complete, safely-listed version by name.
+///
+/// The name is first checked syntactically and then matched against
+/// [`list_versions`]; user input is never joined into a filesystem path
+/// directly.
+///
+/// # Errors
+///
+/// [`VersionError::Io`] when the versions directory cannot be listed.
+pub fn find_version(rules_dir: &Path, name: &str) -> Result<Option<VersionInfo>, VersionError> {
+    if !is_valid_version_name(name) {
+        return Ok(None);
+    }
+    Ok(list_versions(rules_dir)?
+        .into_iter()
+        .find(|version| version.name == name))
 }
 
 /// The newest accepted version that is not current, i.e. the rollback target.
@@ -367,31 +521,79 @@ pub fn mark_accepted(rules_dir: &Path, name: &str) -> Result<(), VersionError> {
 /// [`VersionError::Io`] / [`VersionError::Manifest`] when it cannot be read.
 pub fn read_manifest(rules_dir: &Path, name: &str) -> Result<VersionManifest, VersionError> {
     let path = version_dir(rules_dir, name).join("manifest.json");
-    let bytes = fs::read(&path).map_err(|source| VersionError::Io {
+    let file = open_version_file(&path)?;
+    let meta = file.metadata().map_err(|source| VersionError::Io {
         path: path.display().to_string(),
         source,
     })?;
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(VersionError::TooLarge {
+            file: "manifest.json",
+            limit: MAX_MANIFEST_BYTES,
+        });
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| VersionError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(VersionError::TooLarge {
+            file: "manifest.json",
+            limit: MAX_MANIFEST_BYTES,
+        });
+    }
     serde_json::from_slice(&bytes).map_err(|err| VersionError::Manifest(err.to_string()))
 }
 
 /// Read the `rule_sids` rows of a version.
 ///
+/// The file must be a regular, non-symlink file within the size limit; each
+/// line is read with a bounded buffer and must be valid UTF-8 JSON. Errors use
+/// stable file labels (`rules.jsonl`) without exposing server paths.
+///
 /// # Errors
 ///
-/// [`VersionError`] when the file is missing or malformed.
+/// [`VersionError`] when the file is missing, not regular, too large, not
+/// valid UTF-8 or contains malformed JSON.
 pub fn read_rules(rules_dir: &Path, name: &str) -> Result<Vec<StoredRule>, VersionError> {
     let path = version_dir(rules_dir, name).join("rules.jsonl");
-    let text = fs::read_to_string(&path).map_err(|source| VersionError::Io {
+    let file = open_version_file(&path)?;
+    let meta = file.metadata().map_err(|source| VersionError::Io {
         path: path.display().to_string(),
         source,
     })?;
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str(line)
-                .map_err(|err| VersionError::Manifest(format!("{}: {err}", path.display())))
-        })
-        .collect()
+    if meta.len() > MAX_RULES_JSONL_BYTES {
+        return Err(VersionError::TooLarge {
+            file: "rules.jsonl",
+            limit: MAX_RULES_JSONL_BYTES,
+        });
+    }
+    let mut reader = BufReader::new(file);
+    let mut rules = Vec::new();
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    let mut line_no = 0usize;
+    while read_bounded_line(&mut reader, &mut line, &mut total)? {
+        line_no += 1;
+        let text = std::str::from_utf8(&line).map_err(|_| VersionError::InvalidFile {
+            file: "rules.jsonl".to_owned(),
+            reason: format!("line {line_no} is not valid UTF-8"),
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rule: StoredRule =
+            serde_json::from_str(trimmed).map_err(|err| VersionError::InvalidFile {
+                file: "rules.jsonl".to_owned(),
+                reason: format!("line {line_no}: {err}"),
+            })?;
+        rules.push(rule);
+    }
+    Ok(rules)
 }
 
 /// Delete versions beyond `max_versions`, keeping accepted versions plus the
@@ -430,22 +632,28 @@ pub fn prune(rules_dir: &Path, max_versions: usize) -> Result<Vec<String>, Versi
         })?;
         removed.push(version.name);
     }
-    // Also remove half-written version directories left by an interrupted
-    // run (missing `sentinel.rules` or `manifest.json`). They never show up in
-    // `list_versions`, so prune is the only place that cleans them up.
+    // Clean up every real subdirectory that is not a kept complete version
+    // and not the `current` pointer target. This covers half-written runs
+    // (missing files), missing `rules.jsonl`, corrupt manifests, reserved
+    // names and any other directory `list_versions` would skip. Symlinks and
+    // non-directories are left untouched (no symlink following).
     let versions_dir = rules_dir.join("versions");
     match fs::read_dir(&versions_dir) {
         Ok(entries) => {
             for entry in entries.flatten() {
+                let file_type = match entry.file_type() {
+                    Ok(file_type) => file_type,
+                    Err(_) => continue,
+                };
+                if !file_type.is_dir() {
+                    continue;
+                }
                 let path = entry.path();
-                if !path.is_dir() {
+                if path.parent() != Some(versions_dir.as_path()) {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if current.as_deref() == Some(name.as_str()) || keep.contains(&name) {
-                    continue;
-                }
-                if path.join("sentinel.rules").is_file() && path.join("manifest.json").is_file() {
                     continue;
                 }
                 fs::remove_dir_all(&path).map_err(|source| VersionError::Io {
@@ -509,6 +717,45 @@ pub enum VersionError {
     /// The requested version directory does not exist.
     #[error("version {0} does not exist")]
     Missing(String),
+    /// A version file is not a regular file or has malformed content.
+    #[error("{file}: {reason}")]
+    InvalidFile {
+        /// Stable file label such as `rules.jsonl`.
+        file: String,
+        /// Stable reason without server paths.
+        reason: String,
+    },
+    /// A version file exceeds its size limit.
+    #[error("{file}: exceeds size limit ({limit} bytes)")]
+    TooLarge {
+        /// Stable file label.
+        file: &'static str,
+        /// Limit in bytes.
+        limit: u64,
+    },
+}
+
+impl VersionError {
+    /// Whether API callers should treat this as an unavailable version (404).
+    ///
+    /// Missing/non-regular/oversized/malformed version data and permission
+    /// errors on a listed version are reported as not found; directory listing
+    /// failures stay internal errors.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Io { source, .. } => {
+                matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) || source.raw_os_error() == Some(nix::libc::ELOOP)
+            }
+            Self::Missing(_)
+            | Self::Manifest(_)
+            | Self::InvalidFile { .. }
+            | Self::TooLarge { .. } => true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -807,6 +1054,55 @@ mod tests {
     }
 
     #[test]
+    fn prune_removes_directories_outside_the_complete_version_list() {
+        let dir = temp_rules("prune-noncomplete");
+        write(&dir, "20260101T000000Z");
+        switch_current(&dir, "20260101T000000Z").unwrap();
+
+        // Missing rules.jsonl.
+        write(&dir, "20260102T000000Z");
+        fs::remove_file(version_dir(&dir, "20260102T000000Z").join("rules.jsonl")).unwrap();
+        // Corrupt manifest.json.
+        write(&dir, "20260103T000000Z");
+        fs::write(
+            version_dir(&dir, "20260103T000000Z").join("manifest.json"),
+            b"{bad-json}",
+        )
+        .unwrap();
+        // Reserved directory name (even with complete-looking files).
+        let reserved = version_dir(&dir, "previous");
+        fs::create_dir_all(&reserved).unwrap();
+        fs::write(reserved.join("sentinel.rules"), "rule\n").unwrap();
+        fs::write(
+            reserved.join("manifest.json"),
+            serde_json::to_vec(&manifest("previous")).unwrap(),
+        )
+        .unwrap();
+        fs::write(reserved.join("rules.jsonl"), "").unwrap();
+        // A symlink to an outside complete directory must not be followed or
+        // removed.
+        let outside = dir.parent().unwrap().join(format!(
+            "sentinel-versions-prune-outside-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&outside);
+        write(&outside, "20260104T000000Z");
+        let link = dir.join("versions").join("linked");
+        std::os::unix::fs::symlink(outside.join("versions/20260104T000000Z"), &link).unwrap();
+
+        let removed = prune(&dir, 5).unwrap();
+        for name in ["20260102T000000Z", "20260103T000000Z", "previous"] {
+            assert!(removed.contains(&name.to_owned()), "{removed:?}");
+            assert!(!version_dir(&dir, name).exists(), "{name}");
+        }
+        assert!(version_dir(&dir, "20260101T000000Z").exists());
+        assert!(outside.join("versions/20260104T000000Z").exists());
+        assert!(link.symlink_metadata().is_ok());
+        let _ = fs::remove_dir_all(&outside);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn version_names_do_not_collide() {
         let dir = temp_rules("names");
         let first = new_version_name(&dir);
@@ -826,6 +1122,163 @@ mod tests {
         // Make sure the test directory is writable by the current user.
         let mode = fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o700, 0o700);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlinked_and_incomplete_version_directories_are_ignored() {
+        let dir = temp_rules("symlink");
+        write(&dir, "20260101T000000Z");
+        let outside = dir
+            .parent()
+            .unwrap()
+            .join(format!("sentinel-versions-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        write(&outside, "20260102T000000Z");
+        std::os::unix::fs::symlink(
+            outside.join("versions/20260102T000000Z"),
+            dir.join("versions/20260102T000000Z"),
+        )
+        .unwrap();
+        // A version directory whose rules.jsonl is a symlink is not a
+        // complete version: list_versions skips it and read_rules refuses it.
+        write(&dir, "20260103T000000Z");
+        let outside_rules = outside.join("rules.jsonl");
+        fs::write(
+            &outside_rules,
+            "{\"signature_id\":9,\"rev\":1,\"source\":\"s\",\"direction\":\"->\",\"signature\":null}\n",
+        )
+        .unwrap();
+        fs::remove_file(version_dir(&dir, "20260103T000000Z").join("rules.jsonl")).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_rules,
+            version_dir(&dir, "20260103T000000Z").join("rules.jsonl"),
+        )
+        .unwrap();
+
+        let versions = list_versions(&dir).unwrap();
+        let names: Vec<&str> = versions
+            .iter()
+            .map(|version| version.name.as_str())
+            .collect();
+        assert!(names.contains(&"20260101T000000Z"), "{names:?}");
+        assert!(!names.contains(&"20260102T000000Z"), "{names:?}");
+        assert!(!names.contains(&"20260103T000000Z"), "{names:?}");
+        assert!(find_version(&dir, "20260102T000000Z").unwrap().is_none());
+        assert!(find_version(&dir, "20260103T000000Z").unwrap().is_none());
+        assert!(read_rules(&dir, "20260103T000000Z").is_err());
+        assert!(!is_valid_version_name("../20260101T000000Z"));
+        let _ = fs::remove_dir_all(&outside);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn version_files_are_bounded_and_validated() {
+        let dir = temp_rules("files");
+        let name = "20260101T000000Z";
+        write(&dir, name);
+        let version = version_dir(&dir, name);
+
+        // Missing rules.jsonl: not a complete version.
+        fs::remove_file(version.join("rules.jsonl")).unwrap();
+        assert!(list_versions(&dir).unwrap().is_empty());
+        let err = read_rules(&dir, name).unwrap_err();
+        assert!(err.is_unavailable(), "{err}");
+        assert!(matches!(err, VersionError::Io { .. }));
+        write(&dir, "20260102T000000Z");
+
+        // Corrupt JSON.
+        let bad_json = version_dir(&dir, "20260102T000000Z");
+        fs::write(bad_json.join("rules.jsonl"), b"{not-json}\n").unwrap();
+        let err = read_rules(&dir, "20260102T000000Z").unwrap_err();
+        assert!(matches!(err, VersionError::InvalidFile { .. }), "{err}");
+        assert!(err.is_unavailable());
+
+        // Invalid UTF-8.
+        fs::write(bad_json.join("rules.jsonl"), [0xff_u8, 0xfe, b'\n']).unwrap();
+        let err = read_rules(&dir, "20260102T000000Z").unwrap_err();
+        assert!(
+            matches!(err, VersionError::InvalidFile { .. }) && err.to_string().contains("UTF-8"),
+            "{err}"
+        );
+
+        // Oversized single line (limit + 1 bytes without newline).
+        fs::write(
+            bad_json.join("rules.jsonl"),
+            vec![b'x'; MAX_RULE_LINE_BYTES + 1],
+        )
+        .unwrap();
+        let err = read_rules(&dir, "20260102T000000Z").unwrap_err();
+        assert!(matches!(err, VersionError::InvalidFile { .. }), "{err}");
+
+        // Manifest symlink, oversize and non-UTF8 JSON fail symmetrically.
+        let good_manifest = fs::read(bad_json.join("manifest.json")).unwrap();
+        fs::write(bad_json.join("rules.jsonl"), b"").unwrap();
+        let manifest_path = bad_json.join("manifest.json");
+        let outside = dir.parent().unwrap().join(format!(
+            "sentinel-versions-manifest-outside-{}.json",
+            std::process::id()
+        ));
+        fs::write(&outside, &good_manifest).unwrap();
+        fs::write(&manifest_path, b"not-json").unwrap();
+        let err = read_manifest(&dir, "20260102T000000Z").unwrap_err();
+        assert!(matches!(err, VersionError::Manifest(_)), "{err}");
+        assert!(
+            list_versions(&dir)
+                .unwrap()
+                .iter()
+                .all(|version| version.name != "20260102T000000Z")
+        );
+        fs::write(&manifest_path, [0xff_u8, 0xfe]).unwrap();
+        assert!(read_manifest(&dir, "20260102T000000Z").is_err());
+        fs::write(
+            &manifest_path,
+            vec![b' '; (MAX_MANIFEST_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let err = read_manifest(&dir, "20260102T000000Z").unwrap_err();
+        assert!(matches!(err, VersionError::TooLarge { .. }), "{err}");
+        fs::remove_file(&manifest_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &manifest_path).unwrap();
+        let err = read_manifest(&dir, "20260102T000000Z").unwrap_err();
+        assert!(err.is_unavailable(), "{err}");
+        let err = open_version_file(&manifest_path).unwrap_err();
+        assert!(err.is_unavailable(), "{err}");
+        let _ = fs::remove_file(&outside);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reserved_version_names_are_rejected_and_skipped() {
+        for name in ["current", "previous"] {
+            assert!(!is_valid_version_name(name), "{name}");
+        }
+        assert!(is_valid_version_name("CURRENT"));
+        let dir = temp_rules("reserved");
+        write(&dir, "20260101T000000Z");
+        // A real directory named like a reserved keyword must never be listed
+        // or resolved as a version (the pointer/keyword pairs conflict).
+        for reserved in ["current", "previous"] {
+            let directory = dir.join("versions").join(reserved);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("sentinel.rules"), "rule\n").unwrap();
+            fs::write(
+                directory.join("manifest.json"),
+                serde_json::to_vec(&manifest(reserved)).unwrap(),
+            )
+            .unwrap();
+            fs::write(directory.join("rules.jsonl"), "").unwrap();
+        }
+        let names: Vec<String> = list_versions(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|version| version.name)
+            .collect();
+        assert_eq!(names, vec!["20260101T000000Z".to_owned()]);
+        assert!(find_version(&dir, "current").unwrap().is_none());
+        assert!(find_version(&dir, "previous").unwrap().is_none());
+        assert!(!is_valid_version_name(".."));
+        assert!(!is_valid_version_name("a.b"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

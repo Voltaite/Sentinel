@@ -380,6 +380,21 @@ async fn reads_are_open_to_every_role_and_settings_are_admin_only() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
+    // New read-only rule endpoints validate parameters before touching
+    // ClickHouse/rules_dir, so viewer gets 400 (never 403) on bad input.
+    for path in [
+        "/api/v1/rules/effectiveness?days=0",
+        "/api/v1/rules/versions?limit=0",
+        "/api/v1/rules/versions/a.b",
+        "/api/v1/rules/versions/a.b/diff?change=bad",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(with_cookie(get(path), &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
 
     // `/audit*` and `/settings*` are admin-only for reads as well as writes.
     let response = app
@@ -482,6 +497,10 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/pcap/{flow_id}", &["get"]),
     ("/api/v1/rules", &["get"]),
     ("/api/v1/rules/sources", &["get"]),
+    ("/api/v1/rules/effectiveness", &["get"]),
+    ("/api/v1/rules/versions", &["get"]),
+    ("/api/v1/rules/versions/{version}", &["get"]),
+    ("/api/v1/rules/versions/{version}/diff", &["get"]),
     ("/api/v1/rules/update", &["post"]),
     ("/api/v1/rules/rollback", &["post"]),
     ("/api/v1/stream/alerts", &["get"]),
