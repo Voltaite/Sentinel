@@ -272,13 +272,13 @@ describe('buildDistributionOption', () => {
 describe('buildTrendOption', () => {
 	it('builds category labels from bucket_seconds and maps both series', () => {
 		const option = buildTrendOption(trendFixture, 3600);
-		expect(xAxisData(option)).toEqual(['12-16 00:00', '12-16 01:00', '12-16 02:00']);
+		expect(xAxisData(option)).toEqual(['12-16 08:00', '12-16 09:00', '12-16 10:00']);
 		const seriesList = option.series as SeriesRecord[];
 		expect(seriesList).toHaveLength(2);
 		expect(seriesList[0]).toMatchObject({ name: '告警总数', type: 'bar', data: [2, 0, 3] });
 		expect(seriesList[1]).toMatchObject({ name: '高危告警', type: 'line', data: [1, 0, 2] });
 
-		expect(xAxisData(buildTrendOption(trendFixture, 60))).toEqual(['00:00', '01:00', '02:00']);
+		expect(xAxisData(buildTrendOption(trendFixture, 60))).toEqual(['08:00', '09:00', '10:00']);
 		expect(xAxisData(buildTrendOption(trendFixture, 86400))).toEqual(['12-16', '12-16', '12-16']);
 	});
 
@@ -288,7 +288,7 @@ describe('buildTrendOption', () => {
 			{ dataIndex: 0, seriesName: '告警总数', value: 2 },
 			{ dataIndex: 0, seriesName: '<高危>', value: 1 }
 		]);
-		expect(html).toContain('2026-12-16 00:00:00 UTC');
+		expect(html).toContain('2026-12-16 08:00:00');
 		expect(html).toContain('告警总数');
 		expect(html).toContain('2');
 		expect(html).toContain('&lt;高危&gt;');

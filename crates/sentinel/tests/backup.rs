@@ -672,9 +672,35 @@ async fn cli_backup_verify_restore_exit_codes_and_secrets_env() {
     assert!(!created_text.contains(SECRET_VALUE));
     assert!(!created_text.contains(FILE_PLAINTEXT_SECRET));
 
+    // The manifest keeps UTC RFC 3339 while `backup verify` prints Beijing time.
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
+    let manifest_created_at = manifest["created_at"].as_str().unwrap();
+    assert!(
+        manifest_created_at.contains('T') && manifest_created_at.ends_with('Z'),
+        "manifest created_at must stay UTC RFC 3339: {manifest_created_at}"
+    );
+    let expected_created = sentinel::timefmt::format_rfc3339_or_original(manifest_created_at);
+    assert!(
+        !expected_created.contains('T') && !expected_created.ends_with('Z'),
+        "expected Beijing time: {expected_created}"
+    );
+
     let verified = cli_verify(binary, &bundle);
     assert_eq!(verified.status.code(), Some(0), "{verified:?}");
-    assert!(String::from_utf8_lossy(&verified.stdout).contains("backup verify: OK"));
+    let verified_text = String::from_utf8_lossy(&verified.stdout);
+    assert!(
+        verified_text.contains("backup verify: OK"),
+        "{verified_text}"
+    );
+    assert!(
+        verified_text.contains(&format!("created={expected_created}")),
+        "{verified_text}"
+    );
+    assert!(
+        !verified_text.contains(manifest_created_at),
+        "{verified_text}"
+    );
 
     // Tamper -> verify exits 1.
     fs::write(bundle.join("config/sentinel.toml"), b"corrupted").unwrap();

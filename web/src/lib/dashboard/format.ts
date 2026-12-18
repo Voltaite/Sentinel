@@ -1,5 +1,5 @@
 import type { DashboardWorkbench, SankeyNode } from '../api/client';
-import { formatTimestamp } from '../utils/format';
+import { formatShanghaiTimeParts, formatTimestamp } from '../utils/format';
 
 export const STATUS_ORDER = ['open', 'acknowledged', 'closed', 'false_positive'] as const;
 
@@ -44,11 +44,10 @@ export function workbenchSummary(workbench: DashboardWorkbench): WorkbenchSummar
 	return { handled, handledRate, segments };
 }
 
-/** Timestamp for dashboard tables/info bars; missing or bad values show an em dash. */
+/** Timestamp for dashboard tables/info bars in Beijing time; missing or bad values show an em dash. */
 export function formatDashboardTime(iso: string | null | undefined): string {
 	if (!iso) return '—';
-	const formatted = formatTimestamp(iso);
-	return formatted === 'invalid' ? '—' : formatted;
+	return formatTimestamp(iso);
 }
 
 const BUCKET_LABELS: Record<number, string> = {
@@ -66,25 +65,19 @@ export function bucketLabel(seconds: number): string {
 	return BUCKET_LABELS[seconds] ?? `${seconds} 秒`;
 }
 
-function pad2(value: number): string {
-	return String(value).padStart(2, '0');
-}
-
 /**
  * Short axis label for a `TrendPoint.bucket`, chosen from the bucket width so
- * 24h views show clock times and multi-day views show calendar dates (UTC).
+ * 24h views show clock times and multi-day views show calendar dates. All
+ * components are computed in Beijing time (Asia/Shanghai, UTC+8).
  */
 export function formatBucketAxis(iso: string, bucketSeconds: number): string {
-	const date = new Date(iso);
-	if (Number.isNaN(date.getTime())) return iso || '—';
-	const month = pad2(date.getUTCMonth() + 1);
-	const day = pad2(date.getUTCDate());
-	const hh = pad2(date.getUTCHours());
-	const mm = pad2(date.getUTCMinutes());
-	if (bucketSeconds < 3600) return `${hh}:${mm}`;
-	if (bucketSeconds < 86400) return `${month}-${day} ${hh}:${mm}`;
+	const parts = formatShanghaiTimeParts(iso);
+	if (!parts) return iso || '—';
+	const { year, month, day, hour, minute } = parts;
+	if (bucketSeconds < 3600) return `${hour}:${minute}`;
+	if (bucketSeconds < 86400) return `${month}-${day} ${hour}:${minute}`;
 	if (bucketSeconds < 604800) return `${month}-${day}`;
-	return `${date.getUTCFullYear()}-${month}-${day}`;
+	return `${year}-${month}-${day}`;
 }
 
 /** `0.0..=1.0` share/rate as a percentage with one decimal by default. */

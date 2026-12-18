@@ -44,6 +44,7 @@ use crate::enrich::{AssetType, Criticality};
 use crate::replay::{self, ReplayMode, ReplayOptions};
 use crate::rules::{self, UpdateOptions};
 use crate::store::{ClickHouseStore, SqliteStore};
+use crate::timefmt::{format_datetime, format_rfc3339_or_original};
 
 /// Configuration file used when `--config` is not given.
 pub const DEFAULT_CONFIG_PATH: &str = "config/sentinel.toml";
@@ -2006,6 +2007,41 @@ fn asset_json(asset: &Asset) -> serde_json::Value {
     })
 }
 
+/// JSON payload of `sentinel user list --json`; timestamps stay UTC RFC 3339.
+fn user_list_json(users: &[auth::UserRecord]) -> Vec<serde_json::Value> {
+    users
+        .iter()
+        .map(|user| {
+            serde_json::json!({
+                "id": user.id,
+                "username": user.username,
+                "role": user.role.as_str(),
+                "disabled": user.disabled,
+                "created_at": user.created_at,
+            })
+        })
+        .collect()
+}
+
+/// Human-readable table of `sentinel user list`; `CREATED` is Beijing time.
+fn render_user_list_text(users: &[auth::UserRecord]) -> String {
+    let mut out = format!(
+        "{:<36} {:<24} {:<8} {:<8} CREATED\n",
+        "ID", "USERNAME", "ROLE", "DISABLED"
+    );
+    for user in users {
+        out.push_str(&format!(
+            "{:<36} {:<24} {:<8} {:<8} {}\n",
+            user.id,
+            user.username,
+            user.role.as_str(),
+            if user.disabled { "yes" } else { "no" },
+            format_rfc3339_or_original(&user.created_at)
+        ));
+    }
+    out
+}
+
 /// Run `sentinel user ...`.
 ///
 /// These commands write the same SQLite tables `sentinel serve` reads, so a
@@ -2047,36 +2083,12 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
         UserCommand::List(list) => {
             let users = auth::list_users(store.pool()).await?;
             if list.json {
-                let payload: Vec<serde_json::Value> = users
-                    .iter()
-                    .map(|user| {
-                        serde_json::json!({
-                            "id": user.id,
-                            "username": user.username,
-                            "role": user.role.as_str(),
-                            "disabled": user.disabled,
-                            "created_at": user.created_at,
-                        })
-                    })
-                    .collect();
+                let payload = user_list_json(&users);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else if users.is_empty() {
                 println!("no users defined");
             } else {
-                println!(
-                    "{:<36} {:<24} {:<8} {:<8} CREATED",
-                    "ID", "USERNAME", "ROLE", "DISABLED"
-                );
-                for user in users {
-                    println!(
-                        "{:<36} {:<24} {:<8} {:<8} {}",
-                        user.id,
-                        user.username,
-                        user.role.as_str(),
-                        if user.disabled { "yes" } else { "no" },
-                        user.created_at
-                    );
-                }
+                print!("{}", render_user_list_text(&users));
             }
         }
         UserCommand::Passwd(passwd) => {
@@ -2198,7 +2210,12 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
                     created.summary.id,
                     user.username,
                     created.summary.scope.as_str(),
-                    created.summary.expires_at.as_deref().unwrap_or("never")
+                    created
+                        .summary
+                        .expires_at
+                        .as_deref()
+                        .map(format_rfc3339_or_original)
+                        .unwrap_or_else(|| "never".to_owned())
                 );
                 println!("{}", created.secret);
             }
@@ -2236,8 +2253,16 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
                             token.id,
                             token.name,
                             token.scope.as_str(),
-                            token.expires_at.as_deref().unwrap_or("never"),
-                            token.last_used_at.as_deref().unwrap_or("-")
+                            token
+                                .expires_at
+                                .as_deref()
+                                .map(format_rfc3339_or_original)
+                                .unwrap_or_else(|| "never".to_owned()),
+                            token
+                                .last_used_at
+                                .as_deref()
+                                .map(format_rfc3339_or_original)
+                                .unwrap_or_else(|| "-".to_owned())
                         );
                     }
                 }
@@ -2332,10 +2357,8 @@ fn print_status(status: &GeoIpStatus) {
             file.path,
             file.version.as_deref().unwrap_or("-"),
             file.source.as_deref().unwrap_or("-"),
-            file.build_date.map_or_else(
-                || "-".to_owned(),
-                |date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            ),
+            file.build_date
+                .map_or_else(|| "-".to_owned(), format_datetime),
             file.sha256
         );
     }
@@ -2343,7 +2366,7 @@ fn print_status(status: &GeoIpStatus) {
         match (state.newest_build_date, state.age_days) {
             (Some(newest), Some(days)) => println!(
                 "{kind}: newest build {} ({} days old){}",
-                newest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                format_datetime(newest),
                 days,
                 if state.expired {
                     " — EXPIRED, update the database"
@@ -2457,7 +2480,7 @@ async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
                         source.consecutive_failures,
                         source
                             .next_retry
-                            .map(|retry| retry.to_rfc3339())
+                            .map(format_datetime)
                             .unwrap_or_else(|| "-".to_owned()),
                         source.message.as_deref().unwrap_or("")
                     );
@@ -2555,14 +2578,14 @@ fn print_rules_status(config: &Config, status: &rules::RuleStatus) {
         status.consecutive_failures,
         status
             .next_retry
-            .map(|retry| format!(" next_retry={retry}"))
+            .map(|retry| format!(" next_retry={}", format_datetime(retry)))
             .unwrap_or_default()
     );
     if let Some(update) = &status.last_update {
         println!(
             "last {} at {} version={} rules={} +{} -{} ~{}: {}",
             update.status,
-            update.at.to_rfc3339(),
+            format_datetime(update.at),
             update.version.as_deref().unwrap_or("-"),
             update.rules,
             update.added,
@@ -2588,7 +2611,7 @@ fn print_rules_status(config: &Config, status: &rules::RuleStatus) {
             source.consecutive_failures,
             source
                 .next_retry
-                .map(|retry| retry.to_rfc3339())
+                .map(format_datetime)
                 .unwrap_or_else(|| "-".to_owned()),
             if source.sha256.is_empty() {
                 "-"
@@ -2656,6 +2679,37 @@ mod tests {
     fn config_is_absent_without_the_flag() {
         let cli = Cli::try_parse_from(["sentinel", "doctor"]).unwrap();
         assert_eq!(cli.config, None);
+    }
+
+    #[test]
+    fn user_list_text_uses_beijing_time_and_json_keeps_utc() {
+        let users = vec![
+            auth::UserRecord {
+                id: "00000000-0000-7000-8000-000000000001".to_owned(),
+                username: "alice".to_owned(),
+                role: Role::Admin,
+                disabled: false,
+                created_at: "2026-12-16T17:30:00.000Z".to_owned(),
+            },
+            auth::UserRecord {
+                id: "00000000-0000-7000-8000-000000000002".to_owned(),
+                username: "legacy".to_owned(),
+                role: Role::Viewer,
+                disabled: true,
+                created_at: "not-a-timestamp".to_owned(),
+            },
+        ];
+
+        let text = render_user_list_text(&users);
+        assert!(text.contains("CREATED\n"), "{text}");
+        assert!(text.contains("2026-12-17 01:30:00"), "{text}");
+        assert!(!text.contains("2026-12-16T17:30:00.000Z"), "{text}");
+        assert!(text.contains("not-a-timestamp"), "{text}");
+
+        let json = user_list_json(&users);
+        assert_eq!(json[0]["created_at"], "2026-12-16T17:30:00.000Z");
+        assert_eq!(json[0]["username"], "alice");
+        assert_eq!(json[1]["created_at"], "not-a-timestamp");
     }
 
     #[test]

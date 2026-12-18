@@ -2048,3 +2048,51 @@
   ClickHouse 独立 server 配置模板缺口仍在。
 - **最终三轨复审（Saturn，2026-12-17）**：通过，无剩余 blocker（仅非阻塞提醒）；
   UAT 签字仍待用户，M1–M9 真实环境项仍未验证。
+
+## 用户可见时间统一北京时间（展示层约定）
+
+- **前端展示**：所有用户可见时间按固定时区 `Asia/Shanghai`（UTC+8，不依赖浏览器/
+  系统时区）显示为 `YYYY-MM-DD HH:mm:ss`，不带 `UTC` 后缀；空/无效时间显示 `—`
+  （`web/src/lib/utils/format.ts` 的 `formatShanghai`/`formatTimestamp`）。行内
+  紧凑展示保留短格式：时间线条目 `HH:mm:ss`、抑制列表到期 `YYYY-MM-DD HH:mm`
+  （`title` 为完整格式）；Dashboard 有效窗口、表格与查询时间沿用完整格式，
+  趋势横轴按 `bucket_seconds` 选择短格式 `HH:mm` / `MM-DD HH:mm` / `MM-DD` /
+  `YYYY-MM-DD`（`formatBucketAxis`），桶本身仍按后端 UTC/epoch 对齐，仅展示
+  换算为北京时间。
+- **输入与提交**：告警筛选、Dashboard 筛选的 `from`/`to` 与告警抑制 `expires_at`
+  使用 `datetime-local` 控件，按北京时间解释，提交时转换为 UTC；URL/API 中的
+  `from`/`to` 仍是带时区的 RFC 3339（UTC 或带偏移）。非法日期严格拒绝
+  （`parseShanghaiDateTimeLocal` 校验日历字段）；抑制过期时间非空且非法时抛错
+  提示，不再静默当成永不过期。告警筛选、Dashboard 筛选与抑制过期输入标注
+  「北京时间（UTC+8）」，Dashboard 标「有效窗口（北京时间）」并有「时间均为
+  北京时间（UTC+8）」说明。
+- **CLI 与 JSON 分界**：`crates/sentinel/src/timefmt.rs` 用显式
+  `chrono_tz::Asia::Shanghai` 格式化，人类可读输出改为北京时间
+  `YYYY-MM-DD HH:mm:ss`：`user list` 的 CREATED、`user token create/list` 的
+  expires/last used、`geoip show/reload` 文本 build date、`rules status` 与
+  `rules list-sources` 的 next_retry/最近更新时间、`sensor status` 文本渲染
+  （stats at / last_event_at / rules last_update_at / `no_events` 告警消息内嵌
+  时间）、`backup verify` 报告的 `created=`（`backup restore` 成功路径不输出
+  manifest 明细，仅在验证失败明细中可见）。所有 `--json` 输出与
+  API/JSON 报告字段保持 UTC RFC 3339 不变；`no_events` 的 API/JSON message 仍
+  保留 UTC 原文，仅 CLI 渲染时替换为北京时间。非法 RFC 3339 字符串回退原值
+  显示（未过滤控制字符）。
+- **明确不转换**：后端存储/数据库、API 请求响应契约（UTC ISO 8601，见
+  `docs/openapi.json`）、日志（tracing/日志行）、SSE 原始时间字段、URL/RFC3339
+  查询参数、图表 bucket key、对象去重 key、规则版本号/目录名
+  （`%Y%m%dT%H%M%SZ`）、默认 token 名称 `token-<UTC 时间>` / `cli-<UTC 时间>`、
+  PCAP 路径日期目录、原始 JSON 展示、备份 manifest `created_at` 写入、config
+  export `exported_at`、规则生成文件注释 `# generated at`、replay 日志。
+- **测试**：前端 Vitest 覆盖北京时间、跨天/跨年、非法日期、带时区校验，以及
+  `process.env.TZ` 切换（`UTC` / `America/New_York` / `Asia/Tokyo`）结果一致；
+  `web/playwright.config.ts` 设置 `timezoneId: 'America/New_York'`，在非中国
+  浏览器时区下运行现有 E2E，防止用例依赖浏览器本地时区（当前 E2E specs 未新增
+  渲染时间/datetime-local 断言）。Rust 新增 `timefmt.rs` 单测与 CLI/JSON 分界
+  测试（sensor render、`user list`、`backup verify` 报告）。
+- **已知限制**：`Asia/Shanghai` 历史夏令时（1986–1991）不覆盖，仅按现代/未来
+  时间换算；前端仅接受带 `Z` 或 `±HH:MM` 偏移的 ISO 字符串，无时区字符串视为
+  无效显示 `—`；非法 RFC 3339 在 CLI 回退原串且未过滤控制字符。
+- **测试环境注意**：因测试服务器存在正式部署目录 `/var/lib/sentinel`，
+  `cargo test --workspace` 的 `force_cleanup_guard_rejects_dangerous_directories`
+  与 `reads_are_open_to_every_role_and_settings_are_admin_only` 受宿主环境影响；
+  本次未修改这两个测试，干净环境/CI 预期通过。

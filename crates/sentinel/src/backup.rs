@@ -42,6 +42,7 @@ use tracing::warn;
 use crate::config::Config;
 use crate::settings::{self, SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsExport};
 use crate::store::{ClickHouseStore, SqliteStore};
+use crate::timefmt::format_rfc3339_or_original;
 
 /// Manifest format marker written into every bundle.
 pub const BACKUP_FORMAT: &str = "sentinel-backup/v1";
@@ -923,7 +924,7 @@ async fn verify_manifest(bundle: &Path) -> Result<(Manifest, Report)> {
         format!(
             "format={} created={} sentinel_version={} consistency={}",
             manifest.format,
-            manifest.created_at,
+            format_rfc3339_or_original(&manifest.created_at),
             manifest.sentinel_version,
             match manifest.consistency {
                 ConsistencyMode::Strict => "strict",
