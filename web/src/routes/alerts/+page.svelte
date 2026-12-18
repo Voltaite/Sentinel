@@ -36,13 +36,15 @@
 	} from '$lib/alerts/filters';
 	import { decideAlertUrlSync, isCurrentFocus } from '$lib/alerts/deepLink';
 	import {
+		alertCountLabel,
 		alertKey,
 		eventTypeLabel,
 		EVENT_TYPE_LABELS,
 		protocolLabel,
+		resolveTriageStatus,
 		severityBadge,
 		signatureLabel,
-		statusActionLabel,
+		triageNoticeLabel,
 		triageStatusMeta
 	} from '$lib/alerts/format';
 	import {
@@ -64,6 +66,8 @@
 
 	const PAGE_SIZE = 50;
 	const MAX_PENDING_ALERTS = 500;
+	const ALERT_COUNT_HINT =
+		'同一传感器、同一签名、同一源 IP 与目的 IP 的告警条数（不含端口与协议，不受其他筛选影响；未选时间窗时为全部保留数据）';
 
 	const timePresets = [
 		{ label: '最近 1 小时', hours: 1 },
@@ -531,7 +535,7 @@
 			const noteToSend = note !== undefined ? note : (current?.note ?? null);
 			const updated = await setAlertState(id, buildAlertStateRequest(status, noteToSend));
 			triageStates = { ...triageStates, [id]: updated };
-			triageNotice = `已${statusActionLabel(status)}`;
+			triageNotice = triageNoticeLabel(status);
 			await loadFirstPage(undefined, true);
 			return true;
 		} catch (error) {
@@ -965,13 +969,20 @@
 	{:else}
 		<div class="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
 			<div
-				class="hidden border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-500 md:grid md:grid-cols-[150px_64px_minmax(0,1fr)_minmax(0,260px)] md:gap-3 xl:grid-cols-[168px_64px_minmax(0,1fr)_minmax(0,300px)_64px]"
+				data-testid="alerts-list-columns"
+				class="hidden border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-500 md:grid md:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,170px)_76px] md:gap-3 xl:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,240px)_72px_76px]"
 			>
-				<span>时间</span>
-				<span>级别</span>
-				<span>签名</span>
-				<span>源 → 目的</span>
-				<span class="hidden xl:block">协议</span>
+				<span data-column="time">时间</span>
+				<span data-column="severity">级别</span>
+				<span data-column="signature">签名</span>
+				<span
+					data-column="count"
+					title={ALERT_COUNT_HINT}
+					aria-label={`告警次数：${ALERT_COUNT_HINT}`}>告警次数</span
+				>
+				<span data-column="endpoints">源 → 目的</span>
+				<span data-column="protocol" class="hidden xl:block">协议</span>
+				<span data-column="status">确认状态</span>
 			</div>
 
 			<ul class="divide-y divide-slate-100">
@@ -979,20 +990,24 @@
 					{@const key = alertKey(alert)}
 					{@const selected = selectedKey === key}
 					{@const stateInfo = triageStates[alert.alert_id]}
+					{@const statusMeta = triageStatusMeta(
+						resolveTriageStatus(stateInfo?.status, alert.triage_status)
+					)}
+					{@const countLabel = alertCountLabel(alert.alert_count)}
 					<li>
 						<button
 							type="button"
-							class="grid w-full min-w-0 gap-1 px-3 py-2 text-left text-sm transition-colors md:grid-cols-[150px_64px_minmax(0,1fr)_minmax(0,260px)] md:items-center md:gap-3 xl:grid-cols-[168px_64px_minmax(0,1fr)_minmax(0,300px)_64px] {selected
+							class="grid w-full min-w-0 gap-1 px-3 py-2 text-left text-sm transition-colors md:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,170px)_76px] md:items-center md:gap-3 xl:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,240px)_72px_76px] {selected
 								? 'bg-sky-50/80 ring-1 ring-inset ring-sky-100'
 								: 'hover:bg-slate-50'}"
 							aria-current={selected ? 'true' : undefined}
 							onclick={() => openAlert(alert)}
 						>
-							<span class="hidden font-mono text-xs text-slate-500 md:block">
+							<span data-column="time" class="hidden font-mono text-xs text-slate-500 md:block">
 								{formatTimestamp(alert.ts)}
 							</span>
 
-							<span class="flex w-fit flex-wrap items-center gap-1">
+							<span data-column="severity" class="flex w-fit flex-wrap items-center gap-1">
 								<span
 									class="rounded-full px-2 py-0.5 text-[11px] font-medium {severityBadge(
 										alert.severity
@@ -1000,31 +1015,41 @@
 								>
 									{severityBadge(alert.severity).label}
 								</span>
-								{#if stateInfo}
-									<span
-										class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {triageStatusMeta(
-											stateInfo.status
-										).className}"
-									>
-										{triageStatusMeta(stateInfo.status).label}
-									</span>
-								{/if}
 							</span>
 
-							<div class="min-w-0">
+							<div data-column="signature" class="min-w-0">
 								<p class="break-words text-slate-900">
 									{signatureLabel(alert.signature, alert.signature_zh)}
 								</p>
-								<p class="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-slate-500 md:hidden">
+								<p
+									data-testid="alert-mobile-summary"
+									class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 md:hidden"
+								>
 									<span class="font-mono">{formatTimestamp(alert.ts)}</span>
 									<span class="break-all font-mono">
 										{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
 									</span>
 									<span>{protocolLabel(alert)}</span>
+									<span data-testid="alert-mobile-count" title={ALERT_COUNT_HINT}
+										>告警次数 {countLabel}</span
+									>
+									<span
+										class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {statusMeta.className}"
+									>
+										{statusMeta.label}
+									</span>
 								</p>
 							</div>
 
-							<div class="hidden min-w-0 md:block">
+							<span
+								data-column="count"
+								title={ALERT_COUNT_HINT}
+								class="hidden truncate font-mono text-xs text-slate-600 md:block"
+							>
+								{countLabel}
+							</span>
+
+							<div data-column="endpoints" class="hidden min-w-0 md:block">
 								<p class="truncate font-mono text-xs text-slate-600">
 									{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
 								</p>
@@ -1039,8 +1064,19 @@
 								</p>
 							</div>
 
-							<span class="hidden truncate text-xs text-slate-500 xl:block">
+							<span
+								data-column="protocol"
+								class="hidden truncate text-xs text-slate-500 xl:block"
+							>
 								{protocolLabel(alert)}
+							</span>
+
+							<span data-column="status" class="hidden w-fit md:flex">
+								<span
+									class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {statusMeta.className}"
+								>
+									{statusMeta.label}
+								</span>
 							</span>
 						</button>
 					</li>

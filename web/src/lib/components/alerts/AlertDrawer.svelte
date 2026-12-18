@@ -39,6 +39,7 @@
 		mitreTacticLabel,
 		mitreTechniqueLabel,
 		protocolLabel,
+		resolveTriageStatus,
 		ruleDirectionLabel,
 		severityBadge,
 		signatureLabel,
@@ -400,7 +401,7 @@
 		relatedGroups.reduce((sum, group) => sum + group.items.length, 0)
 	);
 
-	let stateStatus = $derived(triageState?.status ?? 'open');
+	let stateStatus = $derived(resolveTriageStatus(triageState?.status, alert.triage_status));
 	let stateMeta = $derived(triageStatusMeta(stateStatus));
 </script>
 

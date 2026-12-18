@@ -217,6 +217,38 @@ export async function insertAlert(
 	);
 }
 
+/** Delete specific seeded alert rows and wait until the mutation is visible to reads. */
+export async function deleteAlerts(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	alertIds: string[]
+): Promise<void> {
+	if (alertIds.length === 0) return;
+	for (const id of alertIds) {
+		if (!/^\d+$/.test(id)) throw new Error(`invalid alert_id ${JSON.stringify(id)}`);
+	}
+	const db = databaseIdentifier(database);
+	const ids = alertIds.join(', ');
+	await chExec(
+		clickhouse,
+		`ALTER TABLE ${db}.alerts DELETE WHERE sensor_id = ${sqlString('sensor-e2e')} ` +
+			`AND alert_id IN (${ids})`
+	);
+	const deadline = Date.now() + 10_000;
+	let remaining = Number.NaN;
+	while (Date.now() < deadline) {
+		const body = await chExec(
+			clickhouse,
+			`SELECT count() FROM ${db}.alerts WHERE sensor_id = ${sqlString('sensor-e2e')} ` +
+				`AND alert_id IN (${ids})`
+		);
+		remaining = Number(body.trim());
+		if (remaining === 0) return;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	throw new Error(`alerts ${ids} still present after delete (count=${String(remaining)})`);
+}
+
 export async function insertFlow(
 	clickhouse: ClickHouseSettings,
 	database: string,

@@ -241,6 +241,48 @@ export function statusActionLabel(status: AlertStateStatus): string {
 	}
 }
 
+/** Confirmation notice shown after a triage action succeeds. */
+export function triageNoticeLabel(status: AlertStateStatus): string {
+	switch (status) {
+		case 'acknowledged':
+			return '已确认';
+		case 'closed':
+			return '已关闭';
+		case 'false_positive':
+			return '已标记为误报';
+		case 'open':
+		default:
+			return '已重新打开';
+	}
+}
+
+/**
+ * Triage status displayed for a list row. The local state cache (opened drawer
+ * or completed action) wins over the row's persisted `triage_status`, and rows
+ * without any status default to open.
+ */
+export function resolveTriageStatus(
+	localStatus: string | null | undefined,
+	alertStatus: string | null | undefined
+): AlertStateStatus {
+	const status = localStatus ?? alertStatus;
+	switch (status) {
+		case 'acknowledged':
+		case 'closed':
+		case 'false_positive':
+		case 'open':
+			return status;
+		default:
+			return 'open';
+	}
+}
+
+/** List-row alert count; rows from non-list sources (e.g. SSE) show an em dash. */
+export function alertCountLabel(count: number | null | undefined): string {
+	if (count === null || count === undefined || !Number.isFinite(count)) return '—';
+	return String(count);
+}
+
 export function formatBytes(value: number): string {
 	if (!Number.isFinite(value) || value < 0) return '—';
 	if (value < 1024) return `${value} B`;

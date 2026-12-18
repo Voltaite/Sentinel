@@ -47,6 +47,8 @@ test('open mode (require_auth=false): anonymous app shell, triage, dashboard and
 		drawer.getByRole('button', { name: '已确认', exact: true }).click()
 	]);
 	expect(triageResponse.status()).toBe(200);
+	await expect(drawer.locator('p[role="status"]')).toHaveText('已确认');
+	await expect(page.getByText('已已确认')).toHaveCount(0);
 	await expect(drawer.getByRole('button', { name: '重新打开' })).toBeVisible();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
 	const triageState = await fetchJson(

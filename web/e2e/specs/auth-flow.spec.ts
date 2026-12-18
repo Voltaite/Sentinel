@@ -119,6 +119,8 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	).toBeVisible();
 
 	await drawer.getByRole('button', { name: '已确认', exact: true }).click();
+	await expect(drawer.locator('p[role="status"]')).toHaveText('已确认');
+	await expect(page.getByText('已已确认')).toHaveCount(0);
 	await expect(drawer.getByRole('button', { name: '重新打开' })).toBeVisible();
 
 	await drawer.locator('#alert-note').fill('e2e triage note');
@@ -143,6 +145,8 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	]);
 	expect(closeResponse.status()).toBe(200);
 	await expect(drawer.locator('header').getByText('已关闭', { exact: true })).toBeVisible();
+	await expect(drawer.locator('p[role="status"]')).toHaveText('已关闭');
+	await expect(page.getByText('已已关闭')).toHaveCount(0);
 	await expect
 		.poll(async () => {
 			const body = await fetchJson(

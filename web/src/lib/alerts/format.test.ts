@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
 	actionLabel,
+	alertCountLabel,
 	alertKey,
 	categoryLabel,
 	eventTypeLabel,
@@ -9,8 +10,11 @@ import {
 	formatFlowId,
 	mitreTacticLabel,
 	mitreTechniqueLabel,
+	resolveTriageStatus,
 	ruleDirectionLabel,
 	signatureLabel,
+	statusActionLabel,
+	triageNoticeLabel,
 	triageStatusMeta
 } from './format';
 
@@ -112,6 +116,39 @@ describe('presentation helpers', () => {
 		expect(mitreTechniqueLabel('T9999', 'Custom Technique')).toBe('T9999 · Custom Technique');
 		expect(mitreTechniqueLabel('', 'Custom Technique')).toBe('Custom Technique');
 		expect(mitreTechniqueLabel(null, null)).toBe('');
+	});
+
+	it('maps successful triage notices without duplicating the 已 prefix', () => {
+		expect(triageNoticeLabel('acknowledged')).toBe('已确认');
+		expect(triageNoticeLabel('closed')).toBe('已关闭');
+		expect(triageNoticeLabel('false_positive')).toBe('已标记为误报');
+		expect(triageNoticeLabel('open')).toBe('已重新打开');
+	});
+
+	it('keeps the drawer action button labels unchanged', () => {
+		expect(statusActionLabel('acknowledged')).toBe('已确认');
+		expect(statusActionLabel('closed')).toBe('已关闭');
+		expect(statusActionLabel('false_positive')).toBe('标记为误报');
+		expect(statusActionLabel('open')).toBe('重新打开');
+	});
+
+	it('resolves row triage status with local cache first, then persisted list status, then open', () => {
+		expect(resolveTriageStatus('acknowledged', 'closed')).toBe('acknowledged');
+		expect(resolveTriageStatus('closed', undefined)).toBe('closed');
+		expect(resolveTriageStatus(undefined, 'false_positive')).toBe('false_positive');
+		expect(resolveTriageStatus(null, null)).toBe('open');
+		expect(resolveTriageStatus(undefined, undefined)).toBe('open');
+		expect(resolveTriageStatus('open', 'acknowledged')).toBe('open');
+		expect(resolveTriageStatus('unknown', 'closed')).toBe('open');
+	});
+
+	it('renders alert counts and an em dash when the count is missing', () => {
+		expect(alertCountLabel(2)).toBe('2');
+		expect(alertCountLabel(0)).toBe('0');
+		expect(alertCountLabel(1234)).toBe('1234');
+		expect(alertCountLabel(null)).toBe('—');
+		expect(alertCountLabel(undefined)).toBe('—');
+		expect(alertCountLabel(Number.NaN)).toBe('—');
 	});
 
 	it('formats byte sizes', () => {
