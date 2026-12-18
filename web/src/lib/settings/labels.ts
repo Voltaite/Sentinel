@@ -162,7 +162,11 @@ export function auditActionLabel(action: string): string {
 		case 'user.disable':
 			return '禁用用户';
 		case 'user.reset':
-			return '重置用户密码';
+			return '重置用户密码（CLI）';
+		case 'user.reset_password':
+			return '管理员重置口令';
+		case 'user.update':
+			return '更新用户';
 		case 'alert.state':
 			return '告警处置';
 		case 'suppression.create':

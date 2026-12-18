@@ -5,6 +5,7 @@
 	import {
 		auditActionText,
 		auditActorLabel,
+		auditDetailsText,
 		auditObjectLabel,
 		auditResultMeta,
 		auditSourceLabel
@@ -18,6 +19,8 @@
 		'token.create',
 		'token.delete',
 		'user.create',
+		'user.update',
+		'user.reset_password',
 		'user.password',
 		'user.disable',
 		'user.reset',
@@ -141,7 +144,7 @@
 			<h2 class="text-sm font-semibold text-slate-900">审计日志</h2>
 			<p class="mt-0.5 text-[11px] text-slate-500">
 				GET /api/v1/audit（仅管理员）· 最新在前，keyset 游标分页 · 每页返回 {formatNumber(items.length)}
-				条；审计行不携带请求体、密码或令牌明文等敏感细节。
+				条；details 仅记录非敏感上下文（不含口令、令牌或 hash），以纯文本转义展示。
 			</p>
 		</div>
 		<button
@@ -306,6 +309,13 @@
 							<span class="break-all font-mono text-[10px] text-slate-400" title={item.id}>
 								{item.id}
 							</span>
+						</div>
+						<div class="col-span-2 min-w-0 lg:col-span-7">
+							<span class="block text-[10px] text-slate-400 lg:hidden">详情（details）</span>
+							<span class="hidden text-[10px] text-slate-400 lg:inline">详情（details）：</span>
+							<code class="block whitespace-pre-wrap break-all font-mono text-[10px] text-slate-600">
+								{auditDetailsText(item.details)}
+							</code>
 						</div>
 					</li>
 				{/each}

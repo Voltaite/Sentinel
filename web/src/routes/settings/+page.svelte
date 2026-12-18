@@ -21,6 +21,7 @@
 	import SettingsSyslogTestPanel from '$lib/components/settings/SettingsSyslogTestPanel.svelte';
 	import SettingsTokensPanel from '$lib/components/settings/SettingsTokensPanel.svelte';
 	import SettingsTransferPanel from '$lib/components/settings/SettingsTransferPanel.svelte';
+	import SettingsUsersPanel from '$lib/components/settings/SettingsUsersPanel.svelte';
 	import SettingsVersionsPanel from '$lib/components/settings/SettingsVersionsPanel.svelte';
 	import {
 		canAccessSettings,
@@ -30,12 +31,13 @@
 	} from '$lib/settings/model';
 	import { formatTimestamp } from '$lib/utils/format';
 
-	type TabId = 'config' | 'apply' | 'transfer' | 'audit' | 'tokens';
+	type TabId = 'config' | 'apply' | 'transfer' | 'users' | 'audit' | 'tokens';
 
 	const TABS: { id: TabId; label: string }[] = [
 		{ id: 'config', label: '配置编辑' },
 		{ id: 'apply', label: '应用与版本' },
 		{ id: 'transfer', label: '导入导出' },
+		{ id: 'users', label: '用户' },
 		{ id: 'audit', label: '审计日志' },
 		{ id: 'tokens', label: 'API 令牌' }
 	];
@@ -61,6 +63,7 @@
 	let formStale = $state(false);
 	let transferBusy = $state(false);
 	let tokenBusy = $state(false);
+	let userBusy = $state(false);
 	let syslogBusy = $state(false);
 
 	let applying = $state<'apply' | 'regenerate' | null>(null);
@@ -81,6 +84,7 @@
 			saving ||
 			transferBusy ||
 			tokenBusy ||
+			userBusy ||
 			syslogBusy
 	);
 	let driftFiles = $derived(settings?.drift_files.filter((file) => file.drift) ?? []);
@@ -244,13 +248,17 @@
 		tokenBusy = value;
 	}
 
+	function setUserBusy(value: boolean): void {
+		userBusy = value;
+	}
+
 	function setSyslogBusy(value: boolean): void {
 		syslogBusy = value;
 	}
 
 	async function handleSave(patch: SettingsPatch): Promise<boolean> {
 		if (!canAccess) return false;
-		if (saving || applying !== null || rollingBack || transferBusy || tokenBusy) return false;
+		if (saving || applying !== null || rollingBack || transferBusy || tokenBusy || userBusy) return false;
 		saving = true;
 		actionError = null;
 		actionNotice = null;
@@ -288,7 +296,8 @@
 			rollingBack ||
 			saving ||
 			transferBusy ||
-			tokenBusy
+			tokenBusy ||
+			userBusy
 		) {
 			return;
 		}
@@ -323,7 +332,7 @@
 
 	async function handleRollback(version: number): Promise<{ ok: boolean; error?: string }> {
 		if (!canAccess) return { ok: false, error: '仅管理员可回滚配置。' };
-		if (rollingBack || applying !== null || saving || transferBusy || tokenBusy) {
+		if (rollingBack || applying !== null || saving || transferBusy || tokenBusy || userBusy) {
 			return { ok: false, error: '当前有其它写操作正在进行，请稍后再试。' };
 		}
 		rollingBack = true;
@@ -373,7 +382,7 @@
 		<div class="min-w-0">
 			<h1 class="text-xl font-semibold text-slate-900">系统设置</h1>
 			<p class="mt-0.5 text-xs text-slate-500">
-				配置查看/草稿编辑、应用与回滚、导入导出、syslog 测试、审计日志与 API 令牌（仅管理员可操作）
+				配置查看/草稿编辑、应用与回滚、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -410,9 +419,8 @@
 		</section>
 	{:else}
 		<p class="rounded-md border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-600">
-			本地用户管理仅通过 CLI：<code class="font-mono">sentinel user add</code> /
-			<code class="font-mono">reset</code> / <code class="font-mono">passwd</code> /
-			<code class="font-mono">disable</code>；HTTP API 不提供用户管理接口。API 令牌管理见“API 令牌”标签页。
+			用户管理可在“用户”标签页通过 <code class="font-mono">/api/v1/users</code> 完成（仅管理员）；本机 CLI
+			<code class="font-mono">sentinel user add/reset/passwd/disable</code> 仍可用于初始化与应急。API 令牌管理见“API 令牌”标签页。
 		</p>
 
 		{#if actionError || actionNotice}
@@ -737,6 +745,19 @@
 						onImported={handleImported}
 						onRefresh={handleTransferRefresh}
 						onBusyChange={setTransferBusy}
+					/>
+				</div>
+			{:else if activeTab === 'users'}
+				<div
+					id="settings-panel-users"
+					role="tabpanel"
+					aria-labelledby="settings-tab-users"
+					class="min-w-0"
+				>
+					<SettingsUsersPanel
+						user={$sessionStore.user}
+						disabled={busy}
+						onBusyChange={setUserBusy}
 					/>
 				</div>
 			{:else if activeTab === 'audit'}

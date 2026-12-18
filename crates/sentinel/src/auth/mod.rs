@@ -194,6 +194,9 @@ pub enum AuthError {
     /// The named user or token does not exist.
     #[error("{0}")]
     NotFound(String),
+    /// The write collides with existing state (duplicate username, guard).
+    #[error("{0}")]
+    Conflict(String),
     /// Argon2 parameters the configuration cannot satisfy.
     #[error("{0}")]
     Config(String),
@@ -213,6 +216,7 @@ impl From<AuthError> for ApiError {
             }
             AuthError::BadRequest(message) => ApiError::invalid_argument("body", message),
             AuthError::NotFound(message) => ApiError::not_found(message),
+            AuthError::Conflict(message) => ApiError::conflict(message),
             AuthError::Config(message) => {
                 ApiError::internal("authentication is misconfigured", &message)
             }
@@ -272,6 +276,77 @@ pub(crate) fn timestamp(now: DateTime<Utc>) -> String {
 
 // --- user administration ---------------------------------------------------
 
+/// Maximum username size in UTF-8 bytes.
+pub const MAX_USERNAME_BYTES: usize = 64;
+
+/// Validate and normalise a username for creation.
+///
+/// Control characters are rejected anywhere (including at the beginning or end,
+/// so tabs/newlines are never trimmed away). Leading/trailing ordinary
+/// whitespace is then trimmed (existing CLI behaviour); the trimmed value must
+/// be non-empty, at most [`MAX_USERNAME_BYTES`] UTF-8 bytes, and contain no
+/// internal whitespace or control characters. Duplicate checks use
+/// `COLLATE NOCASE` in SQLite (ASCII case-insensitive); login still matches the
+/// stored username exactly.
+pub fn validate_username(username: &str) -> Result<String, AuthError> {
+    if username.chars().any(char::is_control) {
+        return Err(AuthError::BadRequest(
+            "username must not contain control characters or whitespace".to_owned(),
+        ));
+    }
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::BadRequest(
+            "username must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_USERNAME_BYTES {
+        return Err(AuthError::BadRequest(format!(
+            "username must be at most {MAX_USERNAME_BYTES} UTF-8 bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AuthError::BadRequest(
+            "username must not contain control characters or whitespace".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_busy_sqlite_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db) => {
+            let code = db
+                .code()
+                .map(|value| value.into_owned())
+                .unwrap_or_default();
+            let message = db.message().to_ascii_lowercase();
+            matches!(code.as_str(), "5" | "6" | "517")
+                || message.contains("database is locked")
+                || message.contains("database table is locked")
+                || message.contains("database schema is locked")
+                || message.contains("sqlite_busy")
+        }
+        sqlx::Error::PoolTimedOut => true,
+        _ => false,
+    }
+}
+
+fn map_busy_error(err: sqlx::Error) -> AuthError {
+    if is_busy_sqlite_error(&err) {
+        AuthError::Conflict("database is busy; retry the operation".to_owned())
+    } else {
+        err.into()
+    }
+}
+
+fn map_busy_auth_error(err: AuthError) -> AuthError {
+    match err {
+        AuthError::Database(err) => map_busy_error(err),
+        other => other,
+    }
+}
+
 /// One `users` row, without the password hash.
 #[derive(Debug, Clone, Serialize)]
 pub struct UserRecord {
@@ -285,6 +360,28 @@ pub struct UserRecord {
     pub disabled: bool,
     /// `users.created_at`.
     pub created_at: String,
+    /// `users.updated_at`.
+    pub updated_at: String,
+}
+
+fn user_from_row(
+    (id, username, role, disabled, created_at, updated_at): (
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+    ),
+) -> UserRecord {
+    UserRecord {
+        id,
+        username,
+        role: Role::from_db(&role).unwrap_or(Role::Viewer),
+        disabled: disabled != 0,
+        created_at,
+        updated_at,
+    }
 }
 
 /// Create a user and hash `password` with the configured Argon2id cost.
@@ -295,12 +392,7 @@ pub async fn create_user(
     role: Role,
     password_config: PasswordConfig,
 ) -> Result<UserRecord, AuthError> {
-    let username = username.trim();
-    if username.is_empty() {
-        return Err(AuthError::BadRequest(
-            "username must not be empty".to_owned(),
-        ));
-    }
+    let username = validate_username(username)?;
     if password.is_empty() {
         return Err(AuthError::BadRequest(
             "password must not be empty".to_owned(),
@@ -312,69 +404,225 @@ pub async fn create_user(
 
     let result = sqlx::query(
         "INSERT INTO users (id, username, password_hash, role, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         SELECT ?, ?, ?, ?, ?, ? \
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ? COLLATE NOCASE)",
     )
     .bind(&id)
-    .bind(username)
+    .bind(&username)
     .bind(&hash)
     .bind(role.as_str())
     .bind(&now)
     .bind(&now)
+    .bind(&username)
     .execute(pool)
-    .await;
+    .await
+    .map_err(|err| {
+        if matches!(&err, sqlx::Error::Database(db) if db.is_unique_violation()) {
+            AuthError::Conflict(format!("username {username:?} already exists"))
+        } else {
+            map_busy_error(err)
+        }
+    });
 
     match result {
+        Ok(done) if done.rows_affected() == 0 => Err(AuthError::Conflict(format!(
+            "username {username:?} already exists"
+        ))),
         Ok(_) => Ok(UserRecord {
             id,
-            username: username.to_owned(),
+            username,
             role,
             disabled: false,
-            created_at: now,
+            created_at: now.clone(),
+            updated_at: now,
         }),
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Err(AuthError::BadRequest(
-            format!("username {username:?} already exists"),
-        )),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(err),
     }
 }
 
 /// Every user, by username.
 pub async fn list_users(pool: &SqlitePool) -> Result<Vec<UserRecord>, AuthError> {
-    let rows = sqlx::query_as::<_, (String, String, String, i64, String)>(
-        "SELECT id, username, role, disabled, created_at FROM users ORDER BY username",
+    let rows = sqlx::query_as::<_, (String, String, String, i64, String, String)>(
+        "SELECT id, username, role, disabled, created_at, updated_at \
+         FROM users ORDER BY username",
     )
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
-        .into_iter()
-        .map(|(id, username, role, disabled, created_at)| UserRecord {
-            id,
-            username,
-            role: Role::from_db(&role).unwrap_or(Role::Viewer),
-            disabled: disabled != 0,
-            created_at,
-        })
-        .collect())
+    Ok(rows.into_iter().map(user_from_row).collect())
 }
 
 /// One user by username.
 pub async fn find_user(pool: &SqlitePool, username: &str) -> Result<Option<UserRecord>, AuthError> {
-    let row = sqlx::query_as::<_, (String, String, String, i64, String)>(
-        "SELECT id, username, role, disabled, created_at FROM users WHERE username = ?",
+    let row = sqlx::query_as::<_, (String, String, String, i64, String, String)>(
+        "SELECT id, username, role, disabled, created_at, updated_at \
+         FROM users WHERE username = ?",
     )
     .bind(username)
     .fetch_optional(pool)
     .await?;
-    Ok(
-        row.map(|(id, username, role, disabled, created_at)| UserRecord {
-            id,
-            username,
-            role: Role::from_db(&role).unwrap_or(Role::Viewer),
-            disabled: disabled != 0,
-            created_at,
-        }),
+    Ok(row.map(user_from_row))
+}
+
+/// One user by id.
+pub async fn find_user_by_id(pool: &SqlitePool, id: &str) -> Result<Option<UserRecord>, AuthError> {
+    let row = sqlx::query_as::<_, (String, String, String, i64, String, String)>(
+        "SELECT id, username, role, disabled, created_at, updated_at \
+         FROM users WHERE id = ?",
     )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(user_from_row))
+}
+
+/// Result of an administrative user update.
+#[derive(Debug, Clone)]
+pub struct UserUpdate {
+    /// State before the change.
+    pub before: UserRecord,
+    /// State after the change.
+    pub after: UserRecord,
+    /// Sessions deleted because role or disabled state changed.
+    pub sessions_removed: u64,
+    /// API tokens deleted because role or disabled state changed.
+    pub tokens_removed: u64,
+}
+
+/// Update a user's role and/or disabled flag, enforcing the admin guard rails.
+///
+/// - The last enabled admin cannot be disabled or demoted.
+/// - An admin cannot disable or demote themselves.
+/// - Any change to `role` or `disabled` (including re-enabling a disabled
+///   account) revokes every session and API token of that user in the same
+///   transaction. This also clears tokens retained by the CLI `disable_user`
+///   path, so they cannot come back when the account is enabled via HTTP.
+/// - The transaction starts with `BEGIN IMMEDIATE`; concurrent guard losers
+///   receive 409 `conflict` (SQLite busy/locked is mapped to 409 rather than
+///   500).
+///
+/// `actor_user_id` is `None` for the local CLI/open-mode anonymous caller.
+pub async fn update_user(
+    pool: &SqlitePool,
+    id: &str,
+    role: Option<Role>,
+    disabled: Option<bool>,
+    actor_user_id: Option<&str>,
+) -> Result<UserUpdate, AuthError> {
+    if role.is_none() && disabled.is_none() {
+        return Err(AuthError::BadRequest(
+            "at least one of role or disabled is required".to_owned(),
+        ));
+    }
+    let now = timestamp(Utc::now());
+    let mut conn = pool.acquire().await.map_err(map_busy_error)?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_busy_error)?;
+    let result = update_user_locked(&mut conn, id, role, disabled, actor_user_id, &now).await;
+    match result {
+        Ok(update) => {
+            if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(map_busy_error(err));
+            }
+            Ok(update)
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(err)
+        }
+    }
+}
+
+async fn update_user_locked(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    role: Option<Role>,
+    disabled: Option<bool>,
+    actor_user_id: Option<&str>,
+    now: &str,
+) -> Result<UserUpdate, AuthError> {
+    let row = sqlx::query_as::<_, (String, String, String, i64, String, String)>(
+        "SELECT id, username, role, disabled, created_at, updated_at \
+         FROM users WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_busy_error)?;
+    let Some(row) = row else {
+        return Err(AuthError::NotFound(format!("no user {id:?}")));
+    };
+    let before = user_from_row(row);
+    let new_role = role.unwrap_or(before.role);
+    let new_disabled = disabled.unwrap_or(before.disabled);
+
+    let removes_enabled_admin =
+        before.role == Role::Admin && !before.disabled && (new_role != Role::Admin || new_disabled);
+    if removes_enabled_admin {
+        let other_admins: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM users \
+             WHERE role = 'admin' AND disabled = 0 AND id <> ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_busy_error)?;
+        if other_admins == 0 {
+            return Err(AuthError::Conflict(
+                "cannot disable or demote the last enabled admin".to_owned(),
+            ));
+        }
+    }
+    if actor_user_id.is_some_and(|actor| actor == id) {
+        if new_disabled && !before.disabled {
+            return Err(AuthError::Conflict(
+                "an administrator cannot disable their own account".to_owned(),
+            ));
+        }
+        if before.role == Role::Admin && new_role != Role::Admin {
+            return Err(AuthError::Conflict(
+                "an administrator cannot demote their own admin role".to_owned(),
+            ));
+        }
+    }
+
+    let role_changed = new_role != before.role;
+    let disabled_changed = new_disabled != before.disabled;
+    let mut sessions_removed = 0;
+    let mut tokens_removed = 0;
+    let after = if role_changed || disabled_changed {
+        sqlx::query("UPDATE users SET role = ?, disabled = ?, updated_at = ? WHERE id = ?")
+            .bind(new_role.as_str())
+            .bind(if new_disabled { 1_i64 } else { 0_i64 })
+            .bind(now)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_busy_error)?;
+        sessions_removed = session::delete_user_sessions(&mut *conn, id)
+            .await
+            .map_err(map_busy_auth_error)?;
+        tokens_removed = token::delete_user_tokens(&mut *conn, id)
+            .await
+            .map_err(map_busy_auth_error)?;
+        UserRecord {
+            role: new_role,
+            disabled: new_disabled,
+            updated_at: now.to_owned(),
+            ..before.clone()
+        }
+    } else {
+        before.clone()
+    };
+    Ok(UserUpdate {
+        before,
+        after,
+        sessions_removed,
+        tokens_removed,
+    })
 }
 
 /// Counts of credentials invalidated by [`set_password`].
@@ -429,6 +677,89 @@ pub async fn set_password(
     })
 }
 
+/// Replace a user's password hash by id and revoke every session and API token
+/// of that user in one `BEGIN IMMEDIATE` transaction; SQLite busy/locked
+/// conflicts map to 409 `conflict` like [`update_user`].
+pub async fn set_password_by_id(
+    pool: &SqlitePool,
+    id: &str,
+    password: &str,
+    password_config: PasswordConfig,
+) -> Result<PasswordChange, AuthError> {
+    if password.is_empty() {
+        return Err(AuthError::BadRequest(
+            "password must not be empty".to_owned(),
+        ));
+    }
+    let hash = password::hash_password(password_config, password)?;
+    let now = timestamp(Utc::now());
+    let mut conn = pool.acquire().await.map_err(map_busy_error)?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_busy_error)?;
+    let result = set_password_by_id_locked(&mut conn, id, &hash, &now).await;
+    match result {
+        Ok(change) => {
+            if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(map_busy_error(err));
+            }
+            Ok(change)
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(err)
+        }
+    }
+}
+
+async fn set_password_by_id_locked(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    hash: &str,
+    now: &str,
+) -> Result<PasswordChange, AuthError> {
+    let result = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        .bind(hash)
+        .bind(now)
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_busy_error)?;
+    if result.rows_affected() == 0 {
+        return Err(AuthError::NotFound(format!("no user {id:?}")));
+    }
+    let sessions_removed = session::delete_user_sessions(&mut *conn, id)
+        .await
+        .map_err(map_busy_auth_error)?;
+    let tokens_removed = token::delete_user_tokens(&mut *conn, id)
+        .await
+        .map_err(map_busy_auth_error)?;
+    Ok(PasswordChange {
+        sessions_removed,
+        tokens_removed,
+    })
+}
+
+/// Generate a random temporary password that satisfies the configured policy.
+///
+/// Mirrors `sentinel user reset`: at most 32 attempts, each generated by
+/// [`password::generate_temporary_password`].
+pub fn generate_policy_temporary_password(min_length: u32) -> Result<String, AuthError> {
+    const MAX_TEMPORARY_ATTEMPTS: u32 = 32;
+    for _ in 0..MAX_TEMPORARY_ATTEMPTS {
+        let candidate = password::generate_temporary_password(min_length);
+        if check_password_policy(&candidate, min_length).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(AuthError::Config(format!(
+        "could not generate a temporary password satisfying the policy after \
+         {MAX_TEMPORARY_ATTEMPTS} attempts"
+    )))
+}
+
 /// Password policy shared by the user CLI (`min_length = 0` disables the
 /// length and weak-password checks).
 ///
@@ -461,9 +792,10 @@ pub fn check_password_policy(password: &str, min_length: u32) -> Result<(), Auth
 
 /// Disable an account and drop its sessions.
 ///
-/// API tokens are intentionally left in place: they stop working because the
-/// user is disabled, and re-enabling the account does not silently revive
-/// forgotten tokens that were never deleted.
+/// The CLI path intentionally leaves API tokens in place: they stop working
+/// because the user is disabled. HTTP `update_user` revokes every session and
+/// API token on any role/disabled change (including enabling the account), so
+/// tokens retained here never revive when the account is re-enabled via HTTP.
 pub async fn disable_user(pool: &SqlitePool, username: &str) -> Result<(), AuthError> {
     let now = timestamp(Utc::now());
     let mut tx = pool.begin().await?;

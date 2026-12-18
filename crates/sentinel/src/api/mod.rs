@@ -28,6 +28,7 @@ pub mod settings;
 pub mod stream;
 pub mod suppressions;
 pub mod system;
+pub mod users;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -39,7 +40,7 @@ use axum::extract::OriginalUri;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use tokio::time::timeout;
@@ -147,6 +148,9 @@ pub fn router(auth: AuthState) -> Router<AppState> {
             get(auth::list_tokens).post(auth::create_token),
         )
         .route("/auth/tokens/{id}", delete(auth::delete_token))
+        .route("/users", get(users::list_users).post(users::create_user))
+        .route("/users/{id}", patch(users::update_user))
+        .route("/users/{id}/reset-password", post(users::reset_password))
         .route("/openapi.json", get(openapi_json))
         .fallback(api_fallback)
         .method_not_allowed_fallback(api_method_not_allowed)
@@ -526,8 +530,25 @@ pub(crate) async fn audit(
     object_type: &str,
     object_id: Option<&str>,
 ) {
+    audit_with_details(state, principal, ip, action, object_type, object_id, None).await;
+}
+
+/// Append one audit row with optional structured, non-secret details.
+///
+/// Details are sanitised and bounded by [`auth::audit::record_with_details`];
+/// audit write failures are logged but never fail the completed operation,
+/// matching [`audit`].
+pub(crate) async fn audit_with_details(
+    state: &AppState,
+    principal: &Principal,
+    ip: &ClientIp,
+    action: &str,
+    object_type: &str,
+    object_id: Option<&str>,
+    details: Option<serde_json::Value>,
+) {
     let actor = (!principal.user_id.is_empty()).then_some(principal.user_id.as_str());
-    auth::audit::record_best_effort(
+    auth::audit::record_best_effort_with_details(
         state.auth.pool(),
         actor,
         action,
@@ -535,6 +556,7 @@ pub(crate) async fn audit(
         object_id,
         auth::audit::SUCCESS,
         Some(&ip.0),
+        details.as_ref(),
     )
     .await;
 }
@@ -828,7 +850,11 @@ impl Modify for SecurityAddon {
         settings::rollback_settings,
         settings::export_settings,
         settings::import_settings,
-        settings::test_syslog
+        settings::test_syslog,
+        users::list_users,
+        users::create_user,
+        users::update_user,
+        users::reset_password
     ),
     components(schemas(
         ErrorDetail,
@@ -932,7 +958,14 @@ impl Modify for SecurityAddon {
         auth::TokenCreatedResponse,
         auth::Role,
         auth::Scope,
-        auth::TokenSummary
+        auth::TokenSummary,
+        users::UserView,
+        users::UserListResponse,
+        users::UserCreateRequest,
+        users::UserCreateResponse,
+        users::UserUpdateRequest,
+        users::ResetPasswordRequest,
+        users::ResetPasswordResponse
     )),
     tags(
         (name = "system", description = "Process health and sensor metadata"),
@@ -946,7 +979,8 @@ impl Modify for SecurityAddon {
         (name = "assets", description = "Asset inventory used for enrichment"),
         (name = "audit", description = "Security-relevant actions"),
         (name = "settings", description = "Configuration desired state, apply, versions, rollback and drift"),
-        (name = "auth", description = "Local login, sessions and API tokens")
+        (name = "auth", description = "Local login, sessions and API tokens"),
+        (name = "users", description = "Local user administration (admin only)")
     )
 )]
 pub struct ApiDoc;
@@ -1050,6 +1084,9 @@ mod tests {
             "/api/v1/auth/me",
             "/api/v1/auth/tokens",
             "/api/v1/auth/tokens/{id}",
+            "/api/v1/users",
+            "/api/v1/users/{id}",
+            "/api/v1/users/{id}/reset-password",
         ] {
             assert!(paths.contains_key(path), "missing {path}");
         }
@@ -1323,10 +1360,62 @@ mod tests {
             "RuleEffectivenessResponse",
             "RuleVersionListResponse",
             "RuleDiffResponse",
+            "UserView",
+            "UserListResponse",
+            "UserCreateRequest",
+            "UserCreateResponse",
+            "UserUpdateRequest",
+            "ResetPasswordRequest",
+            "ResetPasswordResponse",
         ] {
             assert!(
                 doc["components"]["schemas"].get(schema).is_some(),
                 "missing {schema}"
+            );
+        }
+        let user_view = &doc["components"]["schemas"]["UserView"]["properties"];
+        for field in [
+            "id",
+            "username",
+            "role",
+            "disabled",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(user_view.get(field).is_some(), "UserView missing {field}");
+        }
+        assert!(
+            user_view.get("password_hash").is_none(),
+            "UserView must not expose password_hash"
+        );
+        let audit_item = &doc["components"]["schemas"]["AuditItem"]["properties"];
+        assert!(
+            audit_item.get("details").is_some(),
+            "AuditItem must expose details"
+        );
+        let update_schema = &doc["components"]["schemas"]["UserUpdateRequest"];
+        assert!(
+            update_schema["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("At least one")),
+            "UserUpdateRequest description must state the at-least-one-field rule"
+        );
+        let reset_post = &doc["paths"]["/api/v1/users/{id}/reset-password"]["post"];
+        assert!(
+            !reset_post["requestBody"]["required"]
+                .as_bool()
+                .unwrap_or(false),
+            "reset-password request body must be optional"
+        );
+        for (path, method) in [
+            ("/api/v1/users", "get"),
+            ("/api/v1/users", "post"),
+            ("/api/v1/users/{id}", "patch"),
+            ("/api/v1/users/{id}/reset-password", "post"),
+        ] {
+            assert!(
+                doc["paths"][path].get(method).is_some(),
+                "missing {method} {path}"
             );
         }
     }

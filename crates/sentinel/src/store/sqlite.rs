@@ -172,7 +172,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 5, "each migration file must be recorded once");
+        assert_eq!(applied, 6, "each migration file must be recorded once");
     }
 
     #[tokio::test]

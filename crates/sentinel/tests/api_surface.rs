@@ -526,6 +526,9 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/auth/me", &["get"]),
     ("/api/v1/auth/tokens", &["get", "post"]),
     ("/api/v1/auth/tokens/{id}", &["delete"]),
+    ("/api/v1/users", &["get", "post"]),
+    ("/api/v1/users/{id}", &["patch"]),
+    ("/api/v1/users/{id}/reset-password", &["post"]),
     ("/api/v1/openapi.json", &["get"]),
 ];
 

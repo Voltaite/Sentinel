@@ -33,9 +33,9 @@ sudo bash sentinel-1.0.0-linux-x86_64/share/sentinel/scripts/install.sh \
 
 ### 1.2 管理员初始化与改密
 
-应用**没有默认账号**，也没有页面自助注册。管理员只能通过本机 CLI 创建/管理
-（CLI 直接读写本机 SQLite，不需要 HTTP 服务运行；`user add` 会自动初始化并迁移
-SQLite）：
+应用**没有默认账号**，也没有页面自助注册。首个管理员与紧急恢复可通过本机 CLI
+创建/管理（CLI 直接读写本机 SQLite，不需要 HTTP 服务运行；`user add` 会自动初始化
+并迁移 SQLite）：
 
 ```sh
 # 交互式输入口令（推荐；口令不进 shell history）
@@ -63,7 +63,22 @@ sudo sentinel --config /etc/sentinel/sentinel.toml user disable alice
   §3。PLAN 中的 `operator` 对应实现中的 `analyst`。
 - 首次登录强制改密字段尚未实现（见 `KNOWN_ISSUES.md`），安装流程只提示立即
   `user passwd`。
-- 用户/口令管理没有 HTTP 接口，WebUI `/settings` 只能管理当前账号的 API token。
+- 管理员登录 WebUI 后也可在 `/settings → 用户` 页签管理用户（等效 HTTP API
+  `/api/v1/users*`，仅 `effective_role=admin` 可用；cookie 写请求需要
+  `X-CSRF-Token`）：列出用户（不返回口令哈希）、创建、修改角色、启用/禁用、重置
+  口令。创建/重置时口令字段省略、`null` 或空字符串都生成一次性临时口令（只在
+  响应/UI 出现一次），自定义口令校验 `[auth].password_min_length` 与弱口令策略。
+  用户名控制字符在任何位置（含首尾）都会拒绝；首尾普通空白会 trim，trim 后要求
+  1–64 UTF-8 字节且不能含内部空白/控制字符；重复仅大小写不同的用户名按
+  `COLLATE NOCASE` 拒绝（409），登录仍按存储拼写精确匹配。
+  任何角色或 disabled 变化（含禁用、改角色与重新启用）都会在同一事务撤销该用户
+  全部会话与 API token，因此 CLI `user disable` 保留的旧 token 也不会在 HTTP 启用
+  后复活；禁止管理员禁用/降级自己，禁止禁用或降级最后一个启用的 admin（409；
+  PATCH 用 `BEGIN IMMEDIATE` 串行化，并发失败方或 SQLite busy 也映射为 409 而非
+  500）。用户不存在 404，重复用户名 409，非法角色/用户名/口令 400。审计记录
+  `user.create`、`user.update`、`user.reset_password` 及非敏感 `details`
+  （不含口令/令牌/hash）。没有删除用户接口；CLI 仍可用于本机初始化与应急（`user
+  list --json` 含 `updated_at`）。
 
 ### 1.3 管理员改密与令牌
 
@@ -78,7 +93,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml user token delete <token-id>
 - `scope=read` 的 token 即使属于 admin 也最多按 viewer 只读处理；`scope=write`
   仍受所属用户角色限制。
 - 管理员登录 WebUI 后也可在“设置 → 令牌”查看本人令牌、创建（仅 admin 角色）与
-  吊销；一次性明文只在创建响应中出现一次。
+  吊销；一次性明文只在创建响应中出现一次。用户管理在“设置 → 用户”页签（见 §1.2）。
 - 令牌与会话都只保存 SHA-256 哈希；`/auth/tokens` 只列出调用者本人令牌。
 
 ## 2. 配置管理
@@ -306,11 +321,20 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 - HTTP 来源 IP 默认只用连接对端；只有对端落在 `[auth].trusted_proxies` 时才取
   `X-Forwarded-For` 最右非可信跳。反向代理部署要把代理地址/CIDR 加进
   `trusted_proxies`，否则审计里是代理 IP。
-- 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用、令牌
-  创建/删除、设置操作、资产/规则写等）。管理员可在 WebUI“设置 → 审计”查询，或
-  使用 API：`GET /api/v1/audit?action=&actor_id=&limit=&cursor=`（仅 admin）。
-  当前没有独立 CLI 审计子命令；排障时可用只读方式查询 SQLite。审计记录没有独立
-  `details` 字段，只有 id/actor/action/object/result/source_ip/created_at。
+- 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用/角色
+  更新/管理员重置口令、令牌创建/删除、设置操作、资产/规则写等）。管理员可在
+  WebUI“设置 → 审计”查询，或使用 API：
+  `GET /api/v1/audit?action=&actor_id=&limit=&cursor=`（仅 admin）。当前没有独立
+  CLI 审计子命令；排障时可用只读方式查询 SQLite。审计行除
+  id/actor/action/object/result/source_ip/created_at 外还有可空的 `details`
+  JSON 字符串（SQLite 列由迁移 0006 增加）；新用户 API 会记录 username、变更前后
+  role/disabled、撤销数量等非敏感上下文。details 在写入时统一脱敏：键名按
+  camelCase/分隔符归一化后移除 password/token/secret/hash/credential 类键与
+  `*_key`/`*_password`/`*_token`/`*_secret`/`*_hash` 等后缀键，字符串值脱敏
+  `$argon2*`/bcrypt（`$2a$`/`$2b$`/`$2x$`/`$2y$`/`$2$`）/`snl_`/`Bearer `，嵌套
+  对象与数组递归处理；上限 `MAX_DETAILS_BYTES=2048`（超限写成
+  `{"truncated":true}`）。审计写入失败只记 error、不让已完成的操作失败
+  （best-effort，与既有约定一致）。
 
 ## 4. 健康巡检
 

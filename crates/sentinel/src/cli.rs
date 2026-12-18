@@ -2095,6 +2095,7 @@ fn user_list_json(users: &[auth::UserRecord]) -> Vec<serde_json::Value> {
                 "role": user.role.as_str(),
                 "disabled": user.disabled,
                 "created_at": user.created_at,
+                "updated_at": user.updated_at,
             })
         })
         .collect()
@@ -2196,22 +2197,8 @@ async fn run_user(args: UserArgs, config: &Config) -> Result<ExitCode> {
             {
                 anyhow::bail!("no user {:?}", reset.username);
             }
-            const MAX_TEMPORARY_ATTEMPTS: u32 = 32;
-            let temporary = (0..MAX_TEMPORARY_ATTEMPTS)
-                .find_map(|_| {
-                    let candidate = auth::password::generate_temporary_password(
-                        config.auth.password_min_length,
-                    );
-                    auth::check_password_policy(&candidate, config.auth.password_min_length)
-                        .is_ok()
-                        .then_some(candidate)
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "could not generate a temporary password satisfying the policy after \
-                         {MAX_TEMPORARY_ATTEMPTS} attempts"
-                    )
-                })?;
+            let temporary =
+                auth::generate_policy_temporary_password(config.auth.password_min_length)?;
             let change =
                 auth::set_password(store.pool(), &reset.username, &temporary, password_config)
                     .await?;
@@ -3444,14 +3431,14 @@ mod tests {
 
         let first = migrate_sqlite_component(&config).await.unwrap();
         assert_eq!(first.applied_before, Vec::<i64>::new());
-        assert_eq!(first.applied_after, vec![1, 2, 3, 4, 5]);
-        assert_eq!(first.newly_applied, vec![1, 2, 3, 4, 5]);
-        assert_eq!(first.migrations.len(), 5);
+        assert_eq!(first.applied_after, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(first.newly_applied, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(first.migrations.len(), 6);
         assert!(first.migrations.iter().all(|migration| migration.success));
 
         let second = migrate_sqlite_component(&config).await.unwrap();
-        assert_eq!(second.applied_before, vec![1, 2, 3, 4, 5]);
-        assert_eq!(second.applied_after, vec![1, 2, 3, 4, 5]);
+        assert_eq!(second.applied_before, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(second.applied_after, vec![1, 2, 3, 4, 5, 6]);
         assert!(second.newly_applied.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3507,7 +3494,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(migrations, 5);
+        assert_eq!(migrations, 6);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3634,11 +3621,11 @@ mod tests {
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
         );
         assert_eq!(status.applied_config_version, Some(1));
         assert_eq!(status.tables.get("config_versions"), Some(&1));
-        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&5));
+        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&6));
 
         let _ = std::fs::remove_dir_all(&root);
     }

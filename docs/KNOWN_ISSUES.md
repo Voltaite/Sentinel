@@ -138,14 +138,19 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 2.4 登录限速/审计的内存或字段限制（限制）
 
 - **现状**：登录限速计数在进程内存，重启清零；单源/异地分布式爆破依赖客户端 IP
-  与反向代理 `trusted_proxies` 配置。审计行无独立 `details` 字段（仅
-  id/actor/action/object/result/source_ip/created_at）。
+  与反向代理 `trusted_proxies` 配置。审计行已增加可空 `details`（SQLite 迁移
+  0006），但只记录小型非敏感 JSON：键名按 camelCase/分隔符归一化后移除
+  password/token/secret/hash/credential 等敏感键及 `*_key`/`*_password`/`*_token`/
+  `*_secret`/`*_hash` 后缀键，字符串值脱敏 `$argon2*`、bcrypt
+  （`$2a$`/`$2b$`/`$2x$`/`$2y$`/`$2$`）、`snl_` 与 `Bearer `，递归覆盖嵌套对象与
+  数组；超过 2048 字节写成 `{"truncated":true}`；多数既有写接口仍不填 details。
 - **影响**：重启后失败计数重置；代理未进 `trusted_proxies` 时审计来源 IP 为代理
-  地址；审计详情不足以还原复杂对象变更（配置 diff 在 `config_versions`，事件
-  记录只存摘要）。
+  地址；details 不足以还原复杂对象变更（配置 diff 仍在 `config_versions`，事件
+  记录只存摘要），被截断的大 details 只能看到截断标记。
 - **规避**：`trusted_proxies` 配代理地址/CIDR；反向代理层做额外限速/访问控制；
   排障结合 `config_versions`、日志与审计记录。
-- **后续阶段**：如有需要再加审计 details JSON 与共享限速存储（后续阶段）。
+- **后续阶段**：如有需要再加共享限速存储、为更多写接口补 details，或提高 details
+  上限（需同步重新评估脱敏/存储成本）。
 
 ### 2.5 其他已接受的安全边界（限制）
 
@@ -486,17 +491,53 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **后续阶段**：如后续允许调整测试夹具，可让 `api_surface::state()` 使用临时
   `rules_dir` 或显式忽略依赖默认主机目录的用例；本切片按约束未改。
 
-### 4.5 审计与用户/令牌限制（限制）
+### 4.5 用户管理与审计 details 限制（限制）
 
-- **现状**：审计行无独立 `details` 字段（只有 id/actor/action/object/result/
-  source_ip/created_at）；本地用户管理仅 CLI `user add/reset/passwd/disable/
-  list`，无 HTTP 用户接口；`/auth/tokens` GET 任意已认证只返回本人令牌，POST 仅
-  admin（开放模式匿名写 403 `anonymous`），DELETE admin 可删任意、其他角色仅删
-  本人。
-- **影响**：不能在 WebUI 创建/禁用用户或看他人令牌；审计不含复杂变更明细。
-- **规避**：管理员在服务器上用 CLI 管理用户；审计详情结合 `config_versions`、
-  日志与对象状态核对。
-- **后续阶段**：按运维需求再评估 HTTP 用户管理与审计 details（P5 不强制）。
+- **现状**：HTTP 用户管理已提供（`GET/POST /api/v1/users`、`PATCH
+  /api/v1/users/{id}`、`POST /api/v1/users/{id}/reset-password`，仅 admin，WebUI
+  `/settings → 用户`），审计行已提供可空 `details`（迁移 0006）。限制：没有删除
+  用户接口；用户列表一次返回全部、仅按 username 排序、无分页/搜索；没有自助改密、
+  首次登录强制改密或自助“忘记密码”流程；用户名控制字符任何位置（含首尾）拒绝，
+  首尾普通空白 trim 后要求 1–64 UTF-8 字节且无内部空白/控制字符，重复仅大小写
+  不同按 ASCII `COLLATE NOCASE` 拒绝（登录仍精确匹配）；任何角色或 disabled 变化（包括重新启用）会撤销该用户全部会话与 API
+  token，CLI `user disable` 保留的旧 token 在 HTTP 启用时也被清除、不会复活；
+  创建/重置的 HTTP 口令输入省略、`null` 或空串都生成一次性临时口令，其他值校验
+  `[auth].password_min_length` 与弱口令策略；禁止禁用/降级自己与最后一个启用
+  admin（409；PATCH 与 reset-password 都用 `BEGIN IMMEDIATE` 串行化，并发失败方/
+  SQLite busy 返回 409 而非 500）；开放模式匿名 admin 可执行用户管理且写审计 `actor_id` 为空（与
+  settings 一致，最后 admin 守卫仍生效）；`details` 最多 2048 字节、写入时脱敏且
+  多数旧写接口不填；`/auth/tokens` GET 任意已认证只返回本人令牌，POST 仅 admin
+  （开放模式匿名写 403 `anonymous`），DELETE admin 可删任意、其他角色仅删本人。
+  未新增提交的 Playwright E2E spec；用户页签的浏览器路径由临时 `sentinel serve`
+  冒烟验证（创建/禁用确认/重置确认/审计 details 展示），见 `CONTEXT.md`
+  「流影借鉴 4」。
+- **影响**：不能在 WebUI 删除用户、分页/搜索大量账号或让他人查看令牌；审计
+  details 仅是摘要且可能被截断（复杂变更仍结合 `config_versions`、日志与对象
+  状态核对）；一次性临时口令关闭提示后只能重新重置。
+- **规避**：需要删除账号/批量管理时继续使用本机 CLI（`user list --json` 含
+  `updated_at`）或直接维护 SQLite（先停服务并备份）；关闭临时口令提示前复制保存；
+  排障结合 `config_versions`、日志与对象状态。
+- **后续阶段**：按运维需求再评估用户删除/分页/搜索、自助改密与首次登录强制改密、
+  更多写接口的 details；P5 不阻塞。
+
+### 4.9 流影切片 4 分支迁移与 rebase 限制（限制）
+
+- **现状**：本分支仍基于旧 main（SQLite 只有 `0001_init`–`0004_config_management`），
+  新增了 `0006_audit_details.sql`；`0005_signature_labels.sql` 预留给 main 的
+  `signature_labels` 迁移。sqlx 在全新/仅迁移过 0001–0004 的库上接受跳号并记录
+  `_sqlx_migrations` 版本 `[1,2,3,4,6]`（迁移断言 5）。当前分支创建 14 张业务表
+  （加 `_sqlx_migrations` 共 15 张）；rebase 合入 main 的 0005 后应为 **16 张业务表
+  （加 `_sqlx_migrations` 共 17 张）**，迁移文件共 6 个，应用版本列表为
+  `[1,2,3,4,5,6]`，迁移断言改为 6。
+- **影响 / 规避**：**当前分支二进制不能直接用于已由 main（含 0005）迁移过的
+  SQLite 库**：该库 `_sqlx_migrations` 有本分支 migrator 不认识的 0005，sqlx 会报
+  `VersionMissing`。不要对正式/已迁移库使用本分支产物；rebase 时需合并
+  `0005_signature_labels.sql` 与 labels 映射、同步迁移计数断言
+  （`store/sqlite.rs`/`cli.rs` 的迁移断言 5→6、版本列表加 5；备份测试
+  `tests/backup.rs` 的 14 张业务表/15 张总表种子与注释调整为 16/17，并同步
+  文档与备份/恢复行数校验）、重新生成 `docs/openapi.json` 与
+  `web/src/lib/api/schema.ts` 并重跑全套门禁。
+- **后续阶段**：由所有流影切片完成后的统一 rebase 处理 F1。
 
 ### 4.6 设置页/前端测试与前端工程限制（延期/限制）
 
@@ -713,7 +754,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 流影切片 3 新增只读 `/rules/effectiveness`、`/rules/versions`、`/rules/versions/{version}`、`/rules/versions/{version}/diff` 与 `/rules` 有效性/版本历史页签；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径） | 版本历史/逐条 diff/有效性已落地；本地覆盖读写/源类型/游标分页/新页签提交的 E2E 仍延期（§4.2） |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
 | 资产与告警筛选（q 忽略/triage 状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏 raw EVE）；`q` 仍忽略、关联仍四组/200 上限、资产仍无分页 | 部分处置，其余仍延期（§4.4） |
-| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 保持现状；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销；审计仍无 details、用户仍仅 CLI | 仍延期（§4.5） |
+| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
 | E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/驾驶舱/设置/角色/开放模式/响应式；P4 全量门禁重跑 | 已处置（组件 DOM 单测仍缺） |
@@ -746,6 +787,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
    `docs/P5_ACCEPTANCE.md` 与移交记录 `docs/HANDOVER.md`（含培训提纲与签字栏）；
    **实际培训/交接与移交/验收签字仍为人工项**，待用户/接收方执行并留档。
 7. **可选增强（不阻塞 P5）**：WebUI 消费 S2 新字段/大 u64 字符串化、规则页/
-   告警页契约补齐、DOM 组件测试、CSP 收紧、审计 details/HTTP 用户管理、Docker
-   完整链路（M8）等仍为后续迭代；需用户在验收时确认列为后续并记录规避方案
-   （`docs/UAT.md` §9.5、`docs/P5_ACCEPTANCE.md` §8.3）。
+   告警页契约补齐、DOM 组件测试、CSP 收紧、Docker 完整链路（M8）等仍为后续
+   迭代（审计 details 与 HTTP 用户管理已由流影切片 4 落地，剩余限制见 §4.5）；
+   需用户在验收时确认列为后续并记录规避方案（`docs/UAT.md` §9.5、
+   `docs/P5_ACCEPTANCE.md` §8.3）。

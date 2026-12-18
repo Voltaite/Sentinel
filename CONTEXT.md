@@ -625,7 +625,7 @@
 - **热改 vs 需要重启**：`changed_keys` 把 `syslog.*` 与 `pcap.{retention_days,max_bytes,disk_high_watermark,per_flow_max_bytes,extract_before_sec,extract_after_sec}` 标为 hot，其余（采集、ingest、storage、auth、rules、geoip、`pcap.enabled/ring_dir/flows_dir/full_capture_ring` 等）非 hot。hot 键只有在对应 runtime hook 已挂载（syslog forwarder/service、PCAP runtime）时才进 apply 响应的 `applied_runtime`（syslog 重建 sender 并优雅关闭旧实例，PCAP 更新 runtime）；`needs_restart` 按进程启动配置与当前 applied 快照的差异计算（不限于本次 apply），GET 与 apply 都返回，必须重启 `sentinel serve` 才生效。
 - **错误摘要化与校验**：`SettingsError::InvalidField`/`InvalidConfig` 映射 400 并带 `field`（配置校验取第一条消息冒号前的键，例如 `capture.threads`，多个问题以 `; ` 拼接）；`ApplyFailed`/`Internal` 只回固定摘要，详情写 tracing error；404/409 分别用于不存在的版本与不可回滚版本（仅 `applied`/`superseded` 且有快照可回滚）。diff 构建上限 512 KiB / 2000 行 / 1e6 LCS 单元，超出时省略或截断并写中文/英文注释；读取版本时再次 sanitize 快照与 diff 中的 URL 凭据。
 - **导入导出**：`GET /settings/export` 取最新 applied 快照（无则当前文件配置），`export_toml` 把已配置 ClickHouse 密码替换为 `"***"` 并列出 `secrets_configured` 键名；`POST /settings/import` 限制 TOML ≤256 KiB、secrets ≤128 项，校验 TOML、bootstrap、支持密钥键（`storage.clickhouse.password`、`rules.sources.<name>.auth_key`），内联密码/auth_key 与 `secrets` 覆盖使用同一 `***`/空串/新值语义，移除规则源时清理其 auth_key；先写 desired 再 apply，校验失败 400 保留旧 desired。
-- **审计与令牌**：settings 相关审计 `object_type='settings'`：`settings.update`（成功/失败）、`settings.apply`（成功 `object_id`=新版本号）、`settings.rollback`（`object_id`=目标版本号，成功/失败都记）、`settings.export`、`settings.import`（成功 `object_id`=新版本号）、`settings.syslog_test`（`object_id='syslog'`）；不记录任何 secret 值。`/api/v1/audit*` 与 `/api/v1/settings*` 读写都仅 admin（analyst/viewer 403 forbidden），`/audit` 为 `created_at DESC, id DESC` keyset 游标分页并支持 `action`/`actor_id` 精确过滤。`POST /settings/syslog/test` 用当前 applied config 构造 throwaway sender，`syslog.enabled=false` 回 409，收集端失败回 503。令牌：`GET /auth/tokens` 返回调用者名下令牌（任意已认证角色）；`POST /auth/tokens` 仅 admin（open 模式匿名回 403 `anonymous`），明文只在创建响应出现一次；`DELETE /auth/tokens/{id}` admin 可删任意、其他角色仅删自己的，成功 204；本地用户管理仍只有 CLI，无 HTTP 接口。
+- **审计与令牌**：settings 相关审计 `object_type='settings'`：`settings.update`（成功/失败）、`settings.apply`（成功 `object_id`=新版本号）、`settings.rollback`（`object_id`=目标版本号，成功/失败都记）、`settings.export`、`settings.import`（成功 `object_id`=新版本号）、`settings.syslog_test`（`object_id='syslog'`）；不记录任何 secret 值。`/api/v1/audit*` 与 `/api/v1/settings*` 读写都仅 admin（analyst/viewer 403 forbidden），`/audit` 为 `created_at DESC, id DESC` keyset 游标分页并支持 `action`/`actor_id` 精确过滤。`POST /settings/syslog/test` 用当前 applied config 构造 throwaway sender，`syslog.enabled=false` 回 409，收集端失败回 503。令牌：`GET /auth/tokens` 返回调用者名下令牌（任意已认证角色）；`POST /auth/tokens` 仅 admin（open 模式匿名回 403 `anonymous`），明文只在创建响应出现一次；`DELETE /auth/tokens/{id}` admin 可删任意、其他角色仅删自己的，成功 204；本地用户管理当时只有 CLI，流影切片 4 已新增 HTTP 用户管理（见文末）。
 
 ## P3 S6 前端设置页（S6，已完成切片）
 
@@ -633,8 +633,8 @@
 - **配置编辑**：字段目录与中文标签在 `web/src/lib/settings/model.ts`，按采集与传感器、PCAP 提取、ClickHouse 存储、syslog 外发、GeoIP、规则调度、认证安全 7 组切换，覆盖当前 `SettingsPatch` 全部可编辑字段；`rule_sources` 展示规则源摘要，URL/启停只读，Auth-Key 通过 write-only 字段 `rule_source_auth_keys` 三态提交（见文末切片），bootstrap 键列表只读说明（GET 不返回）。表单保存时只提交相对初始快照有改动的字段并做本地中文校验（含 pcap 单流上限 ≤ 总容量预算联合校验、ClickHouse URL 仅接受小写 http/https、syslog 主机 ≤255 字符、URL 模板 ≤4096 字符、导入 TOML ≤256 KiB / secrets ≤128 条）；ClickHouse 密码以“保持不变（省略）/设置新值/清除（发送空串）”三态处理，已配置值绝不回填，新密码拒绝空串与 `***`；导入/确认框不显示 secret 值。服务端 400 的扁平字段名（如 `capture_threads`）、点分键（`capture.threads`）、组合字段（`syslog.tls_cert and syslog.tls_key`）映射到表单字段，bootstrap/`body`/`config_toml`/`secrets` 作为页级或导入字段错误；修改字段或密码模式时清除该字段旧 server error；错误文案按上下文中文映射（含后端 `0.9 must be in (0.0, 1.0]` 形式、导入 262144 字节/128 条上限、回滚 409 的 rejected/无快照原因、403/404/409/500 apply_failed/503 syslog 等）。手动刷新成功后若无未保存草稿则 remount 表单显示最新 desired；有草稿则保留并提示表单基于旧快照，“重置更改”与横幅按钮都会放弃草稿并 remount 最新配置。编辑 `syslog_tls_key`/`syslog_tls_cert` 任一字段会同时清除两者的旧组合 server error。
 - **Diff、应用、漂移与版本**：`web/src/lib/settings/diff.ts` 解析后端 `--- applied/+++ desired`、`#` 注释、`+/-/ ` 行，输出新增/删除/未变/备注中文标签、字段中文标签与计数（滚动区、折行，无横向滚动）；PATCH 后展示 `draft_pending` 与 diff 提醒需 apply。apply 结果展示响应字段 `version`/`status`/`message`、`applied_runtime` 热生效键、`needs_restart` 待重启键（附中文标签）、生成文件哈希与 diff（`applied_version` 是 GET /settings 摘要字段，不是 apply 响应字段）；drift=true 时列出文件（期望/实际哈希/缺失）并提供一键 `regenerate=true` 修复。版本历史展示时间、操作人（用户名/用户 ID/CLI）、状态徽标（applied/superseded/rejected）、来源版本、摘要、文件数；默认 `limit=50`，页面提供 50/100/200/500 条选择（契约上限 500，无更高分页，超过所选条数的历史需调大 limit 或直接按版本号查询详情）；详情按需 `GET /settings/versions/{version}` 展示 diff、`config_toml` 快照、secret 键名与文件哈希；回滚仅对 applied/superseded 提供两步确认，成功后提示并刷新，明确说明 secret 值保留当前、不随版本恢复；失败后刷新以便看到 rejected 记录。版本加载（loadAll/loadVersions）用独立票据避免并发写状态，标签切换与其它写操作在 saving/applying/rollingBack/导入/令牌写/syslog 测试进行中被禁用。
 - **导入导出与 syslog 测试**：导出调用 `GET /settings/export` 展示格式/时间/版本/已配置密钥键名/脱敏 TOML，可复制或下载 `sentinel-settings-v<version>.toml`；导入粘贴 `config_toml` 与可选 `key=value` secrets 行（`***` 保持、空串清除、其他新值），校验并展示两步确认摘要（TOML 字节数、secret 键名与动作标签，不显示值），确认后 `POST /settings/import` 并立即刷新结果；bootstrap 只读键与 `***`/空串语义在页面明示，400/500 中文错误展示。syslog 测试卡片调用 `POST /settings/syslog/test`，展示目标 host:port/protocol 或 409/503 中文提示。
-- **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板都说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
-- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段，规则源 URL/启停仍需导入配置 TOML）；审计行无独立 details 字段；令牌列表不返回他人令牌；无 HTTP 用户管理接口；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
+- **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板当时说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口（流影切片 4 已改为 `/settings → 用户` + CLI 应急，见文末）；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
+- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段，规则源 URL/启停仍需导入配置 TOML）；审计行当时无独立 details 字段（流影切片 4 已补，见文末）；令牌列表不返回他人令牌；当时无 HTTP 用户管理接口（流影切片 4 已补，见文末）；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
 
 
 ## P3 S9 flow_id 字符串化与驾驶舱筛选联动（已完成切片）
@@ -856,9 +856,10 @@
     关联分组只有同流/同五元组/同源/同目标四组（无同手法分组），每组上限 200；
     详情接口不返回原始 EVE，抽屉的“原始数据”展示 API 告警 JSON；抑制与 PCAP
     列表只取前 50 条。
-  - **审计与用户/令牌**：审计行无独立 `details` 字段（只有 id/actor/action/
-    object/result/source_ip/created_at）；本地用户管理仅 CLI
-    `sentinel user add/reset/passwd/disable`，无 HTTP 用户接口；`/auth/tokens`
+  - **审计与用户/令牌**：审计行当时无独立 `details` 字段（只有
+    id/actor/action/object/result/source_ip/created_at；流影切片 4 已补迁移 0006
+    见文末）；本地用户管理当时仅 CLI `sentinel user add/reset/passwd/disable`，
+    无 HTTP 用户接口（流影切片 4 已补，见文末）；`/auth/tokens`
     后端 RBAC：GET 任意已认证只返回本人令牌，POST 仅具名 admin（开放模式匿名
     403 `anonymous`），DELETE admin 可删任意、其他角色仅删本人（匿名 403），
     read scope 令牌按 viewer 上限处理；前端 `/settings` 仅 admin 展示，匿名身份
@@ -1106,7 +1107,8 @@
     空 `secrets/active` 目录并在 manifest 记空列表。
   - `sqlite/sentinel.db`：从源库只读连接执行 `VACUUM INTO` 的在线一致性
     快照，可在 `serve` 写 WAL 时备份；记录 `PRAGMA integrity_check=ok`、迁移
-    版本与 15 张表（14 张业务表 + `_sqlx_migrations`）行数。源 SQLite 以
+    版本与 15 张表（14 张业务表 + `_sqlx_migrations`；P4 时点数据，当前分支与
+    rebase 后的表数说明见文末「流影借鉴 4」）行数。源 SQLite 以
     文件配置的 `storage.sqlite.path` 为准，其余有效配置（applied 快照 +
     active secret）与 `serve` 启动口径一致。
   - `clickhouse/backup.zip`：原生 `BACKUP DATABASE <db> TO
@@ -1609,7 +1611,7 @@
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 后端契约未扩；P4 补规则失败告警、`rule_reload_failed` 可观测、源许可展示与 URLhaus 条款修正、规则回滚演练 | 仍延期；CLI/规则目录与 `rules rollback` 可用 |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | S2 后端 `/api/v1/sensor` 与 `sensor status` 补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置；页面消费与 u64 字符串化留后续 |
 | 资产与告警筛选（q 忽略/无 triage 状态筛选/关联四组上限 200） | S9 已补 `src_ip/dst_ip/dst_port/asset_group`；`q` 仍忽略、无 triage 状态筛选/分页、关联仍四组/200；`GET /assets` 无分页 | 部分处置；其余留后续按需 |
-| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 保持现状；P4 安全测试覆盖秘密不泄漏、弱口令、`user reset` 撤销会话/token；审计仍无 details、用户仅 CLI | 留后续（P5 不阻塞） |
+| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 `/api/v1/users*` 与 `/settings → 用户` 页签，以及 `audit_log.details`（迁移 0006，脱敏 + 2048 字节上限）；P4 安全测试仍覆盖秘密不泄漏、弱口令与 `user reset` 撤销 | 已处置（剩余限制见 `KNOWN_ISSUES.md` §4.5） |
 | 设置页/前端测试（版本无分页/导入字节估算/无 DOM 组件单测/ECharts chunk/2 warning） | S8 补 Playwright 浏览器 E2E 与响应式/角色/设置全流程；DOM 组件单测仍缺、ECharts 全量 chunk、2 个 svelte-check 警告保留 | 浏览器 E2E 已处置；组件单测/打包优化留后续 |
 | 响应式断点 | S8 补 `wide:90rem`、五视口无横向滚动断言、驾驶舱 4/2×2/1 布局验收 | 已处置 |
 | E2E/单测/后端测试映射 | S8 E2E + S9/各切片 Rust live 测试覆盖；S9 全量门禁复跑 | 已处置（组件 DOM 单测仍缺） |
@@ -1633,7 +1635,7 @@
   条件、Rust 3 unmaintained、SBOM 依赖图限制、首次登录不强制改密、真实 root
   systemd 未实测、Docker 完整链路未测、live-root 竞态、CSP unsafe-inline、密钥
   非 keyring、流量/事件 UI、规则/传感器页契约与 S2 新字段未消费、告警 q/分页/
-  triage 筛选/关联限制、无 HTTP 用户管理/审计 details、组件 DOM 单测/ECharts
+  triage 筛选/关联限制、无 HTTP 用户管理/审计 details（后续流影切片 4 已补）、组件 DOM 单测/ECharts
   chunk、24h/300Mbps/真实 SPAN/debug 未验证、备份不加密不签名/SIGKILL 残留/跨组件
   事务、P3 其他延期与 P5 待做项）；`docs/P4_ACCEPTANCE.md`（P4 验收测试报告与 G4
   逐条证据，不进入发布包）。`ADMIN/USER/RUNBOOK/KNOWN_ISSUES` 加入
@@ -2578,3 +2580,160 @@
     格式化处产生 rebase 冲突，合并时保留双方中文文案并继续使用现有时间格式化
     （本分支未改 `formatTimestamp`）；版本 API 不返回来源失败 message 以保护路径
     信息；父目录 TOCTOU 残余窗口需目录权限控制。
+
+## 流影借鉴 4：HTTP 用户管理与审计 details
+
+- **后端路由与 RBAC（`crates/sentinel/src/api/users.rs`、`api/mod.rs`、`auth/rbac.rs`）**：
+  - `GET /api/v1/users`：按 `username` 稳定排序返回 `UserListResponse { items }`，
+    每项 `id/username/role/disabled/created_at/updated_at`；不返回 `password_hash`
+    或任何口令/token/hash 字段；无分页/搜索（返回全部用户）。
+  - `POST /api/v1/users`：`{username, role, password?}`，`role` 仅
+    `admin|analyst|viewer`（类型化枚举，非法角色 400）；用户名经
+    `auth::validate_username` 校验：trim 首尾 ASCII 空白后 1–64 UTF-8 字节、不能含
+    控制字符或内部空白（400 `field=username`）；重复检查用
+    `INSERT ... SELECT ... WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?
+    COLLATE NOCASE)` 原子拒绝仅大小写不同的名字（409，不新增 migration；登录仍按
+    存储拼写精确匹配，需在文档说明）；口令策略复用 `auth::check_password_policy`
+    （400 `field=password`）；`password` 省略、`null` 或空串统一视为无自定义口令
+    （`optional_password`），用 `auth::generate_policy_temporary_password`（32 次
+    重试、复用 `password::generate_temporary_password`，CLI `user reset` 共用同一
+    helper）生成临时口令，仅在 201 响应 `temporary_password` 返回一次；重复用户名
+    由原子冲突查询/唯一约束映射为 `AuthError::Conflict` → 409；成功写 `user.create`
+    审计（`object_type=user`、`object_id=user id`，details 记录
+    username/role/password_generated，不含口令）。
+  - `PATCH /api/v1/users/{id}`：`{role?, disabled?}`（至少一个字段，否则 400
+    `field=body`；`UserUpdateRequest` 文档/契约标注该约束）；`auth::update_user`
+    用显式连接 `BEGIN IMMEDIATE` 串行化事务，完成读取、守卫、更新与撤销：禁止
+    禁用/降级最后一个启用 admin（先检查，409 `conflict`，消息含
+    `last enabled admin`）；禁止禁用/降级自己（409，消息含 `own account` /
+    `own admin role`）；任何 role 或 disabled 变化（包括启用）都会用
+    `session::delete_user_sessions` + `token::delete_user_tokens` 撤销该用户全部
+    会话/API token，因此 CLI `disable_user` 保留的旧 token 不会在 HTTP 启用后
+    复活（CLI 原语义只删 sessions、保留 tokens 未改，但 HTTP 启用/更新会清掉它们）；
+    SQLite busy/locked/快照冲突映射为 409 `conflict`（`database is busy; retry the
+    operation`），不返回 500；不存在 404；成功写 `user.update` 审计，details 记录
+    `before/after` 的 role/disabled、`role_changed/disabled_changed`、
+    `sessions_revoked/tokens_revoked` 与 username，不含 secret。
+  - `POST /api/v1/users/{id}/reset-password`：请求体在契约中为可选
+    （`request_body = Option<ResetPasswordRequest>`），实际可省略/空白/`{}`
+    （`Bytes` 手动解析，`password: null`/空串与省略同样生成临时口令，非法 JSON
+    400 `field=body`）；可选 `password` 自定义口令走同一策略校验，否则生成临时
+    口令；先 `find_user_by_id` 校验 404，再 `auth::set_password_by_id` 单事务改
+    Argon2id 哈希并撤销该用户全部 sessions/api_tokens；响应
+    `{id, username, password_generated, temporary_password?, sessions_revoked,
+    tokens_revoked}`，`temporary_password` 只在生成时返回一次；写
+    `user.reset_password` 审计，details 记录 username/password_generated/撤销计数，
+    不含口令/hash。
+  - `/users` 与 `/users/*` 在 `required_permission` 中所有方法仅 `Admin`（viewer/
+    analyst 403、未认证 401、admin 的 read scope token 降到 viewer 后 403）；cookie
+    写请求沿用既有 CSRF 中间件（缺失/错误 `X-CSRF-Token` 403 `csrf_failed`），
+    bearer 写请求豁免；开放模式匿名 admin 仍可按显式降级执行用户管理（审计 actor
+    为空，与 settings 一致；最后的启用 admin 守卫仍生效）。
+- **审计 details（`migrations/sqlite/0006_audit_details.sql`、`auth/audit.rs`、
+  `api/audit.rs`、`api/mod.rs`）**：
+  - 迁移 0006 给 `audit_log` 增加可空 `details TEXT`（本分支基于旧 main 只有
+    0001–0004，0005 留给 main 的 `signature_labels`；sqlx 按版本排序、接受跳号，
+    `_sqlx_migrations` 版本为 `[1,2,3,4,6]`，迁移断言 5）。**当前分支不能直接用于
+    已迁移 main 0005 的库**：其 `_sqlx_migrations` 含 migrator 不认识的 0005，会
+    触发 sqlx `VersionMissing`；所有切片完成后统一 rebase 时合并 labels 映射与
+    `0005_signature_labels.sql`（迁移文件 6 个、应用版本 `[1,2,3,4,5,6]`、迁移
+    断言 6），同步 OpenAPI/schema 契约并重新生成契约与重跑门禁。
+  - `auth::audit` 新增 `record_with_details` / `record_best_effort_with_details`
+    （旧 `record`/`record_best_effort` 保持调用兼容）；`encode_details` 统一递归
+    处理嵌套对象/数组，键名经 camelCase/分隔符归一化后移除
+    password/passwd/passphrase/password_hash/token/token_hash/secret/hash/key/
+    api_key/auth_key/authorization/cookie/credential 等敏感键及
+    `*_password`/`*_token`/`*_secret`/`*_hash`/`*_key` 后缀键，脱敏
+    `$argon2*`/bcrypt（`$2a$`/`$2b$`/`$2x$`/`$2y$`/`$2$`）/`snl_`/`Bearer ` 字符串
+    值，序列化后超过 `MAX_DETAILS_BYTES=2048` 写成 `{"truncated":true}`；
+    `api::audit_with_details` 复用现有 best-effort 语义（失败只记 error，不回滚
+    已完成操作）。
+  - `GET /api/v1/audit` 的 `AuditItem` 新增可空 `details: Option<String>`（旧行/
+    未传 details 的行为 `null`，保持旧字段兼容）；审计写入在 `%Y-%m-%dT%H:%M:%fZ`
+    时间戳下按既有 `(created_at, id)` 游标分页不变。
+- **迁移与硬编码测试同步**：`store/sqlite.rs` 迁移数量 4→5、`cli.rs` 三处测试
+  （`migrate` 的 applied/newly_applied/len 与 `schema status` 的迁移列表/计数）
+  改为 `[1,2,3,4,6]`/5；当前分支仍为 14 张业务表（加 `_sqlx_migrations` 共 15 张），
+  `EXPECTED_TABLES` 不变（0006 只加列）；rebase 合入 main 0005 后应为 **16 张业务表
+  （加 `_sqlx_migrations` 共 17 张）**，迁移断言 6、列表 `[1,2,3,4,5,6]`；届时同步
+  `store/sqlite.rs`/`cli.rs` 的 `EXPECTED_TABLES` 与迁移断言、备份测试
+  `tests/backup.rs` 的 14 张业务表/15 张总表种子与注释调整（16/17）及文档表数。
+- **前端（`web/src/routes/settings/+page.svelte`、
+  `web/src/lib/components/settings/SettingsUsersPanel.svelte`、
+  `web/src/lib/settings/users.ts`、`client.ts`、`format.ts`、`labels.ts`）**：
+  - `/settings` 新增“用户”页签（页面仍仅 `effective_role=admin` 可访问，按钮/
+    并发写互斥把 `userBusy` 纳入 `busy`）：用户列表显示用户名/角色徽标/启用禁用/
+    创建更新时间与当前账号标记；创建表单（用户名 1–64 字节且不含空白/控制字符、
+    角色、可选自定义口令或勾选“生成临时口令”；口令留空与省略都生成临时口令且
+    文案已明确）；每行角色下拉 + “保存角色”、启用/禁用（禁用前确认）、重置口令
+    （重置前确认，可生成临时口令或输入自定义口令，留空同样生成）。禁用确认与
+    重置确认互斥（进入重置会清掉待确认禁用态）；刷新用户列表保留已有未保存的
+    `roleDrafts`，只初始化新用户/移除已删除用户。临时口令只在成功面板中显示一次
+    并提示立即复制/关闭后不可再看（仅组件内存，不写 localStorage，不显示/缓存
+    hash）；禁用/改角色/重置前均有中文确认与错误/成功提示；成功后刷新列表。界面按
+    `userRestrictionReason` 锁定当前登录账号的角色/禁用控件并显示原因（后端最后
+    admin 守卫仍为权威，409 中文映射含并发/数据库繁忙）；不新增依赖，复用现有
+    样式/API client/CSRF 注入。
+  - 审计页签新增“详情（details）”行：`auditDetailsText` 对合法 JSON 美化、其余原样
+    返回，Svelte 以纯文本转义渲染（无 `{@html}`）；动作建议/标签补充 `user.update`
+    与 `user.reset_password`；令牌面板/设置页顶部文案改为指向“用户”页签 + CLI 应急。
+  - `client.ts` 新增 `listUsers/createUser/updateUser/resetUserPassword` 与类型；
+   `users.ts` 纯函数覆盖表单校验（用户名 1–64 UTF-8 字节/控制字符/空白，空口令与
+    省略一致不上传 password）、重置表单、PATCH 输入构建、self/last-admin 提示、
+    临时口令文案与错误中文映射（含用户名边界/数据库繁忙）。
+- **契约、测试与验证（`sentinel-dev`）**：
+  - `ApiDoc`/`docs/openapi.json`/`web/src/lib/api/schema.ts`/`tests/api_surface.rs`
+    ROUTES 与 `api/mod.rs` 契约断言同步（新路径/schema/`UserView` 无
+    `password_hash`/`AuditItem.details`/reset-password requestBody 可选/
+    `UserUpdateRequest` 至少一个字段说明）；`scripts/openapi-check.sh` 通过。
+  - `tests/users_api.rs` 集成测试 13 项（复审修复后）：未认证 401、viewer/analyst
+    403、admin read token 403、admin write bearer 可写、admin 列表/创建（201）与
+    hash 不泄漏、重复名字（含仅大小写不同）409、登录精确大小写、非法 role/弱口令/
+    用户名边界（>64 字节含多字节、内部/首尾空白与控制字符）400、无口令创建（省略/
+    `null`/空串）返回一次性临时口令并可登录、角色变更/禁用/启停/组合 PATCH 撤销
+    sessions+api_tokens、CLI `disable_user` 保留的旧 token 经 HTTP 启用被清除且旧
+    bearer 401、并发文件 SQLite 双连接 PATCH 最后 admin（BEGIN IMMEDIATE，一个
+    200/一个 409，最终仍 1 个启用 admin）、并发 reset-password + PATCH 仅返回 200
+    或 409 且凭证被撤销（reset-password 也 BEGIN IMMEDIATE/busy→409）、空 PATCH
+    400/未知 id 404/CSRF 缺失 403、自身禁用/降级守卫与最后启用 admin 守卫、重置
+    口令（空 body/`{}`/`password: null`/空串生成临时口令、malformed JSON 400、
+    自定义口令策略校验、撤销旧会话/token、审计不含口令）、open-mode 匿名用户管理
+    与 actor_id null、审计写失败不破坏主流程、审计 details 返回（旧行 null）与不含
+    秘密；`auth::audit` 单测覆盖 camelCase/`*_key`/嵌套数组/argon2/bcrypt/Bearer/
+    `snl_`/截断。
+  - 审查修复项：F2 CLI disable 保留 token 在 HTTP 启用时清理；F3 `BEGIN IMMEDIATE`
+    + SQLite busy→409（update_user 与 set_password_by_id 均使用）；F4 脱敏归一化与
+    `*_key`/bcrypt 前缀；F5 用户名控制字符任何位置拒绝、首尾普通空白 trim 后
+    1–64 字节且无内部空白/控制字符、ASCII 大小写不敏感重复检查（不新增 migration）；
+    F6 reset body 契约可选 + PATCH 约束 + 409 描述补 SQLite busy；F7 前端确认态
+    互斥/文案一致/保留未保存角色草稿；F9/F10/F11 文档与 CLI `user list --json` 补
+    `updated_at`。当前分支基于旧 main 的迁移/rebase 限制见 `KNOWN_ISSUES.md`
+    §4.9（合入 0005 后 16 张业务表/17 张总表、迁移断言 6、列表
+    `[1,2,3,4,5,6]`）。
+  - `auth::audit` 单测覆盖脱敏/截断/JSON 往返及 camelCase/`*_key`/嵌套数组/
+    argon2/bcrypt/Bearer/`snl_` 边界；`auth::rbac` 单测覆盖 `/users*` Admin；
+    `cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets
+    -- -D warnings` 通过；`cargo test -p sentinel --lib -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories` 471 passed /
+    2 ignored / 1 filtered；`users_api` 13 passed、`auth_flow` 18 passed、
+    `security` 8 passed、`settings_management` 22 passed、`api_surface` 跳过既有
+    环境失败用例后 9 passed / 1 ignored / 1 filtered；`backup` 17 passed /
+    2 ignored（审查前一轮）；`bash scripts/openapi-check.sh` 为
+    `contract up to date`。`pnpm -C web lint/check/build` 通过（0 errors/2 既有
+    AlertDrawer 警告，构建仅既有 >500 kB chunk 提示）；`pnpm -C web test` 36
+    文件 366 tests passed（新增 `settings/users.test.ts` 含角色草稿合并/用户名
+    边界校验与 `api/users.test.ts`）。
+  - 临时 `sentinel serve` 冒烟（`/tmp/sentinel-user-smoke.*` 独立目录/随机端口/
+    独立 SQLite/`web_root=web/build`，退出 trap 已停进程并删目录；未碰正式服务与
+    `/var/lib/sentinel`）：curl 验证登录/cookie+CSRF、CLI `user list --json` 含
+    `updated_at`、`GET/POST/PATCH /users`、无 CSRF 403 `csrf_failed`、非法用户名
+    400、仅大小写重复 409、空串口令生成临时口令并可登录、禁用后旧会话 401、
+    `password:null` 重置口令、最后 admin 自禁用 409、审计 details 不含临时口令；
+    Playwright Chromium 1440×900 登录 `/settings → 用户` 页签完成创建用户（显示
+    一次性临时口令）、打开禁用确认后进入重置确认验证互斥、禁用确认、重置口令
+    确认，并在审计页签看到美化后的 `"username": "uiuser"` details；输出
+    `API_SMOKE_PASS` / `UI_SMOKE_PASS`（未新增提交的 E2E spec）。
+  - 已知边界：无删除用户接口、无分页/搜索、无自助改密/首次登录强制改密；`GET
+    /api/v1/users` 返回全部用户；临时口令关闭提示后只能重新重置；details 上限
+    2048 字节且多数既有写接口仍不填 details；开放模式匿名管理审计 actor 为空；
+    未新增提交的 E2E spec（浏览器交互由上述临时冒烟覆盖）。

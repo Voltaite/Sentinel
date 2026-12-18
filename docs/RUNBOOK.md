@@ -305,11 +305,20 @@ sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db \
 
 # SQLite 完整性（只读）
 sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'PRAGMA integrity_check;'
-sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'SELECT id, action, result, source_ip, created_at FROM audit_log ORDER BY id DESC LIMIT 20;'
+sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'SELECT id, action, result, source_ip, details, created_at FROM audit_log ORDER BY created_at DESC, id DESC LIMIT 20;'
 
 # Suricata 规则/捕获
 sudo suricata -T -c /run/sentinel/suricata.yaml -S /var/lib/sentinel/rules/current/sentinel.rules
 ```
+
+管理员口令重置/用户管理：管理员登录 WebUI 后在“设置 → 用户”页签操作（禁止
+禁用/降级自己与最后一个启用的 admin；并发/数据库繁忙冲突返回 409；禁用、改角色、
+重新启用、重置口令都会撤销该用户会话与 API token，CLI `user disable` 保留的旧
+token 在 HTTP 启用后也会被清除、不会复活；临时口令只显示一次）；服务不可用或需要
+初始化首个管理员时使用本机 `sentinel --config "$CFG" user add/reset/passwd/disable`。
+用户名要求 1–64 字节、不含空白/控制字符，仅大小写不同的重复名会被拒绝。
+审计详情 `details` 为脱敏非敏感 JSON（最多 2048 字节，超限为
+`{"truncated":true}`），不含口令/令牌/hash。
 
 若 ClickHouse 鉴权失败：核对 `/etc/sentinel/sentinel.toml`（或 settings applied
 配置）与 `secrets/active/storage-clickhouse-password`（secret 文件名由键

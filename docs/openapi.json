@@ -5370,6 +5370,379 @@
           }
         ]
       }
+    },
+    "/api/v1/users": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "List every user, ordered by username.",
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "description": "Users ordered by username; password hashes are never returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may list users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Create a user. When `password` is omitted a temporary password is generated\nand returned once in the response.",
+        "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "User created; a generated `temporary_password` is returned once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserCreateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid username, role or password policy violation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may create users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Username already exists (ASCII case-insensitive) or SQLite is busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite or password hashing failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}": {
+      "patch": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Update a user's role and/or disabled flag.",
+        "description": "Disabling an account or changing its role revokes all of that user's\nsessions and API tokens in the same transaction. The last enabled admin\ncannot be disabled or demoted, and an admin cannot disable or demote\nthemselves.",
+        "operationId": "update_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty or invalid update body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may update users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Guard conflict (self disable/demote or last enabled admin) or SQLite busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}/reset-password": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Reset a user's password (generated temporary password by default) and\nrevoke every session and API token of that user.",
+        "operationId": "reset_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ResetPasswordRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password reset; generated `temporary_password` is returned once and all sessions/tokens are revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetPasswordResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid password policy or body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may reset passwords",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SQLite is busy; retry the operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite or password hashing failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -6285,6 +6658,13 @@
           "created_at": {
             "type": "string",
             "description": "When it happened, RFC 3339."
+          },
+          "details": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional JSON details (non-secret context); `null` when absent."
           },
           "id": {
             "type": "string",
@@ -7692,6 +8072,63 @@
           "ts": {
             "type": "string",
             "description": "Event time, UTC, microsecond precision."
+          }
+        }
+      },
+      "ResetPasswordRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/users/{id}/reset-password` request.\n\nThe request body itself is optional; an empty body, `{}` or\n`{\"password\": null}` generate a temporary password. An empty-string\npassword is treated like an omitted password; any other value must satisfy\nthe configured password policy.",
+        "properties": {
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional explicit password. Omitted/`null`/empty: a temporary password\nis generated and returned once in `temporary_password`."
+          }
+        }
+      },
+      "ResetPasswordResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/users/{id}/reset-password` response.",
+        "required": [
+          "id",
+          "username",
+          "password_generated",
+          "sessions_revoked",
+          "tokens_revoked"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`users.id`."
+          },
+          "password_generated": {
+            "type": "boolean",
+            "description": "Whether a temporary password was generated and returned."
+          },
+          "sessions_revoked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sessions revoked by the reset.",
+            "minimum": 0
+          },
+          "temporary_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One-time temporary password; omitted when the caller supplied one."
+          },
+          "tokens_revoked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "API tokens revoked by the reset.",
+            "minimum": 0
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
           }
         }
       },
@@ -10789,6 +11226,155 @@
           }
         }
       },
+      "UserCreateRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/users` request.",
+        "required": [
+          "username",
+          "role"
+        ],
+        "properties": {
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional password. Omitted, `null` or an empty string: the backend\ngenerates a temporary password and returns it once in\n`temporary_password`; any other value must satisfy the password policy."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "`admin`, `analyst` or `viewer`."
+          },
+          "username": {
+            "type": "string",
+            "description": "Username; control characters rejected anywhere, leading/trailing\nwhitespace trimmed, then 1-64 UTF-8 bytes with no internal whitespace.\nDuplicate checks are ASCII case-insensitive.",
+            "example": "alice"
+          }
+        }
+      },
+      "UserCreateResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/users` response. `temporary_password` is present only when\nthe backend generated one and is shown exactly once.",
+        "required": [
+          "id",
+          "username",
+          "role",
+          "disabled",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time, RFC 3339."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether the account starts disabled (always false for a new user)."
+          },
+          "id": {
+            "type": "string",
+            "description": "`users.id`."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "`admin`, `analyst` or `viewer`."
+          },
+          "temporary_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One-time temporary password when no `password` was supplied."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Last update time, RFC 3339."
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
+          }
+        }
+      },
+      "UserListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/users` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserView"
+            },
+            "description": "Users ordered by username."
+          }
+        }
+      },
+      "UserUpdateRequest": {
+        "type": "object",
+        "description": "`PATCH /api/v1/users/{id}` request.\n\nAt least one of `role` or `disabled` must be present; an empty object is\nrejected with 400 `invalid_argument` (`field: \"body\"`).",
+        "properties": {
+          "disabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Enable or disable the account; omitted keeps the current state.\nAny role/disabled change (including enabling) revokes that user's\nsessions and API tokens."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Role",
+                "description": "New role; omitted keeps the current role."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "UserView": {
+        "type": "object",
+        "description": "One user without credentials.",
+        "required": [
+          "id",
+          "username",
+          "role",
+          "disabled",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time, RFC 3339."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether login and credentials are disabled."
+          },
+          "id": {
+            "type": "string",
+            "description": "`users.id`."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "`admin`, `analyst` or `viewer`."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Last update time, RFC 3339."
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
+          }
+        }
+      },
       "Workbench": {
         "type": "object",
         "description": "Workbench summary.",
@@ -10892,6 +11478,10 @@
     {
       "name": "auth",
       "description": "Local login, sessions and API tokens"
+    },
+    {
+      "name": "users",
+      "description": "Local user administration (admin only)"
     }
   ]
 }

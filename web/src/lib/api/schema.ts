@@ -918,6 +918,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List every user, ordered by username. */
+        get: operations["list_users"];
+        put?: never;
+        /**
+         * Create a user. When `password` is omitted a temporary password is generated
+         *     and returned once in the response.
+         */
+        post: operations["create_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/users/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update a user's role and/or disabled flag.
+         * @description Disabling an account or changing its role revokes all of that user's
+         *     sessions and API tokens in the same transaction. The last enabled admin
+         *     cannot be disabled or demoted, and an admin cannot disable or demote
+         *     themselves.
+         */
+        patch: operations["update_user"];
+        trace?: never;
+    };
+    "/api/v1/users/{id}/reset-password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset a user's password (generated temporary password by default) and
+         *     revoke every session and API token of that user.
+         */
+        post: operations["reset_password"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1333,6 +1397,8 @@ export interface components {
             actor_id?: string | null;
             /** @description When it happened, RFC 3339. */
             created_at: string;
+            /** @description Optional JSON details (non-secret context); `null` when absent. */
+            details?: string | null;
             /** @description Row id. */
             id: string;
             /** @description Object id, when the action has one. */
@@ -2078,6 +2144,42 @@ export interface components {
             status: string;
             /** @description Event time, UTC, microsecond precision. */
             ts: string;
+        };
+        /**
+         * @description `POST /api/v1/users/{id}/reset-password` request.
+         *
+         *     The request body itself is optional; an empty body, `{}` or
+         *     `{"password": null}` generate a temporary password. An empty-string
+         *     password is treated like an omitted password; any other value must satisfy
+         *     the configured password policy.
+         */
+        ResetPasswordRequest: {
+            /**
+             * @description Optional explicit password. Omitted/`null`/empty: a temporary password
+             *     is generated and returned once in `temporary_password`.
+             */
+            password?: string | null;
+        };
+        /** @description `POST /api/v1/users/{id}/reset-password` response. */
+        ResetPasswordResponse: {
+            /** @description `users.id`. */
+            id: string;
+            /** @description Whether a temporary password was generated and returned. */
+            password_generated: boolean;
+            /**
+             * Format: int64
+             * @description Sessions revoked by the reset.
+             */
+            sessions_revoked: number;
+            /** @description One-time temporary password; omitted when the caller supplied one. */
+            temporary_password?: string | null;
+            /**
+             * Format: int64
+             * @description API tokens revoked by the reset.
+             */
+            tokens_revoked: number;
+            /** @description `users.username`. */
+            username: string;
         };
         /**
          * @description A user role. Ordering is `viewer < analyst < admin`, which the RBAC checks
@@ -3607,6 +3709,79 @@ export interface components {
              * @description Alerts in the bucket with `severity = 1`.
              */
             high_count: number;
+        };
+        /** @description `POST /api/v1/users` request. */
+        UserCreateRequest: {
+            /**
+             * @description Optional password. Omitted, `null` or an empty string: the backend
+             *     generates a temporary password and returns it once in
+             *     `temporary_password`; any other value must satisfy the password policy.
+             */
+            password?: string | null;
+            /** @description `admin`, `analyst` or `viewer`. */
+            role: components["schemas"]["Role"];
+            /**
+             * @description Username; control characters rejected anywhere, leading/trailing
+             *     whitespace trimmed, then 1-64 UTF-8 bytes with no internal whitespace.
+             *     Duplicate checks are ASCII case-insensitive.
+             * @example alice
+             */
+            username: string;
+        };
+        /**
+         * @description `POST /api/v1/users` response. `temporary_password` is present only when
+         *     the backend generated one and is shown exactly once.
+         */
+        UserCreateResponse: {
+            /** @description Creation time, RFC 3339. */
+            created_at: string;
+            /** @description Whether the account starts disabled (always false for a new user). */
+            disabled: boolean;
+            /** @description `users.id`. */
+            id: string;
+            /** @description `admin`, `analyst` or `viewer`. */
+            role: components["schemas"]["Role"];
+            /** @description One-time temporary password when no `password` was supplied. */
+            temporary_password?: string | null;
+            /** @description Last update time, RFC 3339. */
+            updated_at: string;
+            /** @description `users.username`. */
+            username: string;
+        };
+        /** @description `GET /api/v1/users` response. */
+        UserListResponse: {
+            /** @description Users ordered by username. */
+            items: components["schemas"]["UserView"][];
+        };
+        /**
+         * @description `PATCH /api/v1/users/{id}` request.
+         *
+         *     At least one of `role` or `disabled` must be present; an empty object is
+         *     rejected with 400 `invalid_argument` (`field: "body"`).
+         */
+        UserUpdateRequest: {
+            /**
+             * @description Enable or disable the account; omitted keeps the current state.
+             *     Any role/disabled change (including enabling) revokes that user's
+             *     sessions and API tokens.
+             */
+            disabled?: boolean | null;
+            role?: components["schemas"]["Role"] | null;
+        };
+        /** @description One user without credentials. */
+        UserView: {
+            /** @description Creation time, RFC 3339. */
+            created_at: string;
+            /** @description Whether login and credentials are disabled. */
+            disabled: boolean;
+            /** @description `users.id`. */
+            id: string;
+            /** @description `admin`, `analyst` or `viewer`. */
+            role: components["schemas"]["Role"];
+            /** @description Last update time, RFC 3339. */
+            updated_at: string;
+            /** @description `users.username`. */
+            username: string;
         };
         /** @description Workbench summary. */
         Workbench: {
@@ -7148,6 +7323,284 @@ export interface operations {
                 };
             };
             /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Users ordered by username; password hashes are never returned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserListResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may list users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description User created; a generated `temporary_password` is returned once */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserCreateResponse"];
+                };
+            };
+            /** @description Invalid username, role or password policy violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may create users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Username already exists (ASCII case-insensitive) or SQLite is busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite or password hashing failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"];
+                };
+            };
+            /** @description Empty or invalid update body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may update users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Guard conflict (self disable/demote or last enabled admin) or SQLite busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    reset_password: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ResetPasswordRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Password reset; generated `temporary_password` is returned once and all sessions/tokens are revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetPasswordResponse"];
+                };
+            };
+            /** @description Invalid password policy or body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may reset passwords */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite is busy; retry the operation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite or password hashing failure */
             500: {
                 headers: {
                     [name: string]: unknown;

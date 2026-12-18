@@ -117,6 +117,25 @@ export function auditSourceLabel(item: Pick<AuditItem, 'source_ip'>): string {
 	return item.source_ip?.trim() || '—';
 }
 
+/**
+ * Render audit `details` as plain text for escaped display. Valid JSON is
+ * pretty-printed; anything else is shown verbatim. Callers must render this
+ * as text (never `{@html}`).
+ */
+export function auditDetailsText(details: string | null | undefined): string {
+	const trimmed = details?.trim();
+	if (!trimmed) return '—';
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (parsed && typeof parsed === 'object') {
+			return JSON.stringify(parsed, null, 2);
+		}
+	} catch {
+		// Fall through and display the raw non-JSON text.
+	}
+	return trimmed;
+}
+
 export function tokenScopeMeta(scope: TokenScope | string): BadgeMeta {
 	switch (scope) {
 		case 'read':

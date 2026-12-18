@@ -98,7 +98,8 @@ fn write_private(path: &Path, content: &[u8], file_mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(file_mode)).unwrap();
 }
 
-/// Create a source SQLite database with rows in all 14 tables, one applied
+/// Create a source SQLite database with rows in 14 of the 16 business tables
+/// (the labels tables stay empty), one applied
 /// config version and matching `settings_desired`.
 async fn seed_source_sqlite(config: &Config) {
     let store = SqliteStore::connect(&config.storage.sqlite.path)

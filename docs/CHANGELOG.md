@@ -19,6 +19,26 @@
   时间线改为中文模板；未命中回退英文原值。
 - 配套更新管理员/运行/用户文档与 `deploy/labels/README.md`；标签 TSV 导入校验
   SID 上限与控制字符，并限制 ≤4 MiB、≤10000 行。
+- 新增仅管理员可用的 HTTP 用户管理：`GET/POST /api/v1/users`、
+  `PATCH /api/v1/users/{id}`、`POST /api/v1/users/{id}/reset-password`
+  （列表/创建/改角色/启停/重置口令；临时口令只返回一次且空串/`null`/省略语义
+  一致；用户名 1–64 字节、无控制/空白、仅大小写不同重复返回 409；任何角色或
+  disabled 变化含启用均撤销会话与 API 令牌，CLI `disable_user` 保留的旧 token
+  不会复活；PATCH 与 reset-password 均用 `BEGIN IMMEDIATE` 并把并发/SQLite busy
+  映射为 409；禁止禁用/降级自己与最后一个启用 admin；不返回口令哈希；
+  reset-password 契约 body 可选，409 描述包含 SQLite busy）。
+- SQLite 迁移 `0006_audit_details.sql`：`audit_log` 增加可空 `details`；审计
+  helper 支持结构化 details（camelCase/`*_key` 归一化、argon2/bcrypt/`snl_`/
+  Bearer 脱敏、嵌套数组、2048 字节上限、best-effort），`GET /api/v1/audit` 返回
+  details；用户 API 写 `user.create`、`user.update`、`user.reset_password` 审计
+  详情（SQLite 迁移集合 0001–0006；与 main 的 `0005_signature_labels.sql` 合并后
+  共 6 个迁移文件）。
+- WebUI `/settings` 新增“用户”页签（列表、创建、角色修改、启用/禁用确认、重置
+  口令确认、一次性临时口令展示与复制；禁用/重置确认互斥；刷新保留未保存角色
+  草稿）并更新审计页签展示 details（纯文本转义）。
+- 同步 OpenAPI 契约、前端 TypeScript schema、后端集成测试（含并发最后 admin、
+  CLI disable 后 HTTP 启用清理旧 token、审计写失败不阻断主流程）、Vitest 与文档；
+  CLI `user list --json` 补 `updated_at`。
 
 ## v1.0.0（2026-12-17）
 

@@ -114,6 +114,13 @@ export type TokenList = components['schemas']['TokenListResponse'];
 export type TokenCreated = components['schemas']['TokenCreatedResponse'];
 export type TokenCreateInput = components['schemas']['TokenCreateRequest'];
 export type TokenScope = components['schemas']['Scope'];
+export type UserView = components['schemas']['UserView'];
+export type UserList = components['schemas']['UserListResponse'];
+export type UserCreateInput = components['schemas']['UserCreateRequest'];
+export type UserCreated = components['schemas']['UserCreateResponse'];
+export type UserUpdateInput = components['schemas']['UserUpdateRequest'];
+export type ResetPasswordInput = components['schemas']['ResetPasswordRequest'];
+export type ResetPasswordResult = components['schemas']['ResetPasswordResponse'];
 export type ApiClient = Client<paths>;
 type ErrorEnvelope = components['schemas']['ErrorResponse'];
 
@@ -1402,6 +1409,64 @@ export async function deleteToken(id: string, client: Client<paths> = api): Prom
 	});
 	if (response.status === 204) return;
 	throw toError(response.status, error, response);
+}
+
+// --- User endpoints ---------------------------------------------------------
+
+/** `GET /api/v1/users`: every user ordered by username (admin). */
+export async function listUsers(client: Client<paths> = api): Promise<UserList> {
+	const { data, error, response } = await client.GET('/api/v1/users');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/users`: create a user; a generated password is returned once. */
+export async function createUser(
+	body: UserCreateInput,
+	client: Client<paths> = api
+): Promise<UserCreated> {
+	const { data, error, response } = await client.POST('/api/v1/users', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/users/{id}`: update role and/or disabled state (admin). */
+export async function updateUser(
+	id: string,
+	body: UserUpdateInput,
+	client: Client<paths> = api
+): Promise<UserView> {
+	const { data, error, response } = await client.PATCH('/api/v1/users/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/users/{id}/reset-password`: reset and revoke credentials (admin). */
+export async function resetUserPassword(
+	id: string,
+	body: ResetPasswordInput = {},
+	client: Client<paths> = api
+): Promise<ResetPasswordResult> {
+	const { data, error, response } = await client.POST(
+		'/api/v1/users/{id}/reset-password',
+		{
+			params: { path: { id } },
+			body
+		}
+	);
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
 }
 
 // --- Sensor endpoints -------------------------------------------------------
