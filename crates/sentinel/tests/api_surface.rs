@@ -604,6 +604,61 @@ async fn extractor_rejections_use_the_json_envelope() {
 }
 
 #[tokio::test]
+async fn flow_and_event_filters_reject_bad_values_before_clickhouse() {
+    let app = app().await;
+    let viewer = login(&app, "viewer1").await;
+
+    let cases = [
+        ("/api/v1/flows?ip=not-an-ip", "ip"),
+        ("/api/v1/flows?src_ip=10.0.0.0%2F24", "src_ip"),
+        ("/api/v1/flows?dst_ip=", "dst_ip"),
+        ("/api/v1/flows?src_port=65536", "src_port"),
+        ("/api/v1/flows?dst_port=abc", "dst_port"),
+        ("/api/v1/flows?port=65536", "port"),
+        ("/api/v1/flows?proto=", "proto"),
+        ("/api/v1/flows?app_proto=%20", "app_proto"),
+        ("/api/v1/flows?cursor=1%3A2", "cursor"),
+        ("/api/v1/events/dns?domain=", "domain"),
+        ("/api/v1/events/tls?ip=not-an-ip", "ip"),
+        ("/api/v1/events/http?port=x", "port"),
+        ("/api/v1/events/http?src_port=-1", "src_port"),
+        ("/api/v1/events/ssh", "event_type"),
+    ];
+    for (uri, field) in cases {
+        let response = app
+            .clone()
+            .oneshot(with_cookie(get(uri), &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument", "{uri}");
+        assert_eq!(body["error"]["field"], field, "{uri}");
+    }
+
+    // Text filters have explicit UTF-8 byte limits; over-long raw values are
+    // rejected before any query runs.
+    let long_proto = format!("/api/v1/flows?proto={}", "a".repeat(65));
+    let long_app = format!("/api/v1/flows?app_proto={}", "a".repeat(65));
+    let long_domain = format!("/api/v1/events/dns?domain={}", "a".repeat(254));
+    for (uri, field) in [
+        (long_proto.as_str(), "proto"),
+        (long_app.as_str(), "app_proto"),
+        (long_domain.as_str(), "domain"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(with_cookie(get(uri), &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument", "{uri}");
+        assert_eq!(body["error"]["field"], field, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn asset_patch_alias_and_bad_body_envelope() {
     let app = app().await;
     let admin = login(&app, "admin1").await;

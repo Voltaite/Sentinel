@@ -1,16 +1,44 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 
 	import { describeApiError, type Role } from '$lib/api/client';
 	import { logoutSession, sessionStore } from '$lib/auth/session';
 	import { navItems, type NavHref } from '$lib/nav';
+	import { parseSearchQuery } from '$lib/traffic/search';
 
 	let { children } = $props();
 
 	let loggingOut = $state(false);
 	let logoutError = $state<string | null>(null);
 	let logoutErrorDetail = $state<string | null>(null);
+	let searchInput = $state('');
+	let searchError = $state<string | null>(null);
+	let searching = $state(false);
+
+	function handleSearchSubmit(event: SubmitEvent): void {
+		event.preventDefault();
+		const parsed = parseSearchQuery(searchInput);
+		if (!parsed.ok) {
+			searchError = parsed.error;
+			return;
+		}
+		searchError = null;
+		searching = true;
+		const base = parsed.destination.page === 'flows' ? resolve('/flows') : resolve('/events');
+		const query = parsed.destination.params.toString();
+		const target = `${base}${query ? `?${query}` : ''}`;
+		// The route path is resolved above; only the query string is dynamic.
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(target)
+			.catch(() => {
+				searchError = '页面跳转失败，请重试';
+			})
+			.finally(() => {
+				searching = false;
+			});
+	}
 
 	const roleLabels: Record<Role, string> = {
 		admin: '管理员',
@@ -43,15 +71,43 @@
 
 <div class="flex min-h-screen flex-col bg-slate-100 text-slate-900">
 	<header class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-		<div class="flex h-12 items-center gap-3 px-3 sm:px-4">
+		<div class="flex h-auto min-h-12 flex-wrap items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-4">
 			<a href={resolve('/alerts')} class="flex shrink-0 items-center gap-2">
 				<span
 					class="inline-flex h-6 w-6 items-center justify-center rounded bg-sky-600 text-[11px] font-bold text-white"
 					> S</span
 				>
 				<span class="text-sm font-semibold tracking-tight text-slate-900">Sentinel</span>
-				<span class="hidden text-[11px] text-slate-400 sm:inline">安全驾驶舱</span>
+				<span class="hidden text-[11px] text-slate-400 xl:inline">安全驾驶舱</span>
 			</a>
+
+			<form
+				class="order-3 flex min-w-0 basis-full items-center gap-1.5 sm:order-none sm:flex-1 sm:basis-auto lg:mx-auto lg:max-w-xl"
+				role="search"
+				onsubmit={handleSearchSubmit}
+			>
+				<label class="sr-only" for="global-search">统一检索</label>
+				<input
+					id="global-search"
+					type="search"
+					class="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					placeholder="统一检索：IP / 端口 / 域名 / IP 端口 / IP>端口 / IP:端口"
+					title="支持 IP、端口、域名、IP 端口、IP>端口（如 10.0.0.1>443）、IP:端口（如 10.0.0.1:443）"
+					autocomplete="off"
+					value={searchInput}
+					oninput={(event) => {
+						searchInput = event.currentTarget.value;
+						if (searchError) searchError = null;
+					}}
+				/>
+				<button
+					type="submit"
+					class="shrink-0 rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:opacity-60"
+					disabled={searching}
+				>
+					{searching ? '跳转中…' : '检索'}
+				</button>
+			</form>
 
 			<div class="ml-auto flex min-w-0 items-center gap-2">
 				{#if $sessionStore.user}
@@ -88,6 +144,22 @@
 			</div>
 		</div>
 	</header>
+
+	{#if searchError}
+		<div
+			class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800 sm:px-4"
+			role="alert"
+		>
+			<span class="min-w-0 break-words">{searchError}</span>
+			<button
+				type="button"
+				class="shrink-0 rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+				onclick={() => (searchError = null)}
+			>
+				关闭
+			</button>
+		</div>
+	{/if}
 
 	{#if logoutError}
 		<div

@@ -246,14 +246,35 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 ## 4. WebUI 与 API 功能缺口
 
-### 4.1 流量/事件页面未做 UI（延期）
+### 4.1 流量/事件页面（已落地；剩余限制）
 
-- **现状**：后端已有 `GET /api/v1/flows`、`GET /api/v1/events/{event_type}`（字符串
-  `flow_id` 已对齐），WebUI 没有 `/flows`、`/events` 页面入口；当前只在告警详情
-  时间线/扩展字段消费部分流与事件信息。
-- **影响**：不能通过 WebUI 直接浏览全量流/事件，需要 API 或后续页面。
-- **规避**：使用 API（需认证）或告警详情/时间线/PCAP 查看；后续版本如有需求再排期。
-- **后续阶段**：后续 WebUI 迭代（优先级按用户反馈）。
+- **现状**：WebUI 已提供 `/flows` 与 `/events` 页面及顶部统一检索框；后端
+  `GET /api/v1/flows`、`GET /api/v1/events/{event_type}` 新增筛选项并与
+  OpenAPI/前端 schema 同步：flows 支持 `ip`（源或目标）、`src_ip`、`dst_ip`、
+  `src_port`、`dst_port`、`port`（源或目标）、`proto`、`app_proto`；events
+  （dns/tls/http）支持 `ip`、`src_ip`、`dst_ip`、`src_port`、`dst_port`、`port`、
+  `domain`（DNS `query` / TLS `sni` / HTTP `hostname`，大小写不敏感）。时间窗口、
+  `sensor_id`、`flow_id`、`limit` 与 keyset `cursor` 语义不变。统一检索支持
+  IP、端口、域名、`IP 端口`、`IP>端口`、`IP:端口` 六种输入：IP/端口/组合跳
+  `/flows`，域名跳 `/events?type=dns&domain=...`；无法解析时页内提示且不发起请求。
+  两个页面筛选同步 URL（可刷新/分享），加载/空/错误态、keyset 加载更多齐全，
+  行内“查看告警”按现有 `/alerts` 参数模型（`src_ip`/`dst_ip`/`dst_port`/
+  `sensor_id`）跳转。
+- **影响**：可直接通过 WebUI 浏览与筛选流和 DNS/TLS/HTTP 事件；仍不能全文检索
+  或从页面直接下载 PCAP。
+- **规避**：全文检索用告警页或按具体字段精确筛选；PCAP 下载仍从告警详情/时间线
+  或 `GET /api/v1/pcap/{flow_id}`；`/alerts` 无 `flow_id` 查询参数，流/事件行跳
+  告警按源/目标 IP、目标端口与传感器过滤。
+- **剩余限制**：统一检索 `IP:端口` 语义为目标 IP+目标端口、`IP>端口` 为源 IP+
+  目标端口，IPv6 带端口需写 `[地址]:端口`，单标签主机名（如 `localhost`）不识别
+  为域名；`proto`/`app_proto` 精确匹配且区分大小写、各限 64 UTF-8 字节，`domain`
+  大小写不敏感、限 253 UTF-8 字节；空 `from`/`to`/`sensor_id` 与 `/alerts` 一致
+  视为未设置（省略不发），其他筛选空原始 token 进入错误态；`cursor`/`limit` 不
+  写入 URL，刷新后回到首屏（与 `/alerts` 一致）；浏览器 E2E 尚未新增这两个页面
+  的用例（纯逻辑由 Vitest 覆盖，后端筛选/翻页由单测与独立测试库 Rust 集成测试
+  覆盖）。
+- **后续阶段**：按需补全文/模糊检索、PCAP 快捷下载、triage 状态筛选与浏览器
+  E2E 用例。
 
 ### 4.2 规则页契约缺口（延期）
 
@@ -537,7 +558,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | P3 延期/缺口 | P4 处置 | 理由/去向 |
 |---|---|---|
 | 密钥非 keyring（文件存储 `secrets/active`） | 保留并加固：目录 0700/文件 0600、pending→active、备份含 active、不在 SQLite/diff/日志；文档说明不做的理由 | 后续阶段（headless 无 session bus、credential 只读不可作主存储；P5 未改） |
-| 流量/事件页面 UI 未做 | 未做 | 仍延期（§4.1）；API 已具备 |
+| 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端补齐筛选参数与 OpenAPI | 已处置（§4.1 仅余限制） |
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 未新增接口；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径）；规则回滚演练覆盖 | 仍延期（§4.2）；CLI/目录可用 |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
 | 资产与告警筛选（q 忽略/无 triage 状态筛选/关联分组/上限制） | S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`；`q` 仍忽略、无 triage 状态筛选、关联仍四组/200 上限；P4 未改这些契约 | 部分处置，其余仍延期（§4.4） |

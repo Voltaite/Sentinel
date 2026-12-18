@@ -4418,6 +4418,20 @@ export interface operations {
                 sensor_id?: string;
                 /** @description Only this flow (decimal u64 string) */
                 flow_id?: string;
+                /** @description Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                ip?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact source port, 0-65535 */
+                src_port?: number;
+                /** @description Exact destination port, 0-65535 */
+                dst_port?: number;
+                /** @description Exact port matching src_port or dest_port, 0-65535 */
+                port?: number;
+                /** @description Domain matching the table's name column case-insensitively: DNS query, TLS SNI or HTTP hostname; at most 253 UTF-8 bytes */
+                domain?: string;
             };
             header?: never;
             path: {
@@ -4499,6 +4513,22 @@ export interface operations {
                 sensor_id?: string;
                 /** @description Only this flow (decimal u64 string) */
                 flow_id?: string;
+                /** @description Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                ip?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact source port, 0-65535 */
+                src_port?: number;
+                /** @description Exact destination port, 0-65535 */
+                dst_port?: number;
+                /** @description Exact port matching src_port or dest_port, 0-65535 */
+                port?: number;
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                proto?: string;
+                /** @description Exact, case-sensitive application protocol, e.g. tls or http; at most 64 UTF-8 bytes */
+                app_proto?: string;
             };
             header?: never;
             path?: never;

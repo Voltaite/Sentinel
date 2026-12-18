@@ -11,8 +11,8 @@ use utoipa::ToSchema;
 use crate::server::AppState;
 
 use super::{
-    ApiError, Bind, bind_all, display_ip, parse_limit, parse_text, parse_time, parse_u64, rfc3339,
-    serialize_u64_as_string, timed,
+    ApiError, Bind, bind_all, display_ip, parse_ip_filter, parse_limit, parse_port_filter,
+    parse_text, parse_text_bounded, parse_time, parse_u64, rfc3339, serialize_u64_as_string, timed,
 };
 
 /// One row of the `flows` table.
@@ -195,41 +195,155 @@ fn push_flow_cursor(cursor: FlowCursor, conditions: &mut Vec<String>, binds: &mu
     binds.push(Bind::Text(cursor.sensor_id));
 }
 
-/// Flow rows, newest first, keyset paginated.
-#[utoipa::path(
-    get,
-    path = "/api/v1/flows",
-    tag = "events",
-    params(
-        ("limit" = Option<u32>, Query, description = "Page size, 1-500 (default 50)", minimum = 1, maximum = 500),
-        ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page"),
-        ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339"),
-        ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339"),
-        ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor"),
-        ("flow_id" = Option<String>, Query, description = "Only this flow (decimal u64 string)")
-    ),
-    responses(
-        (status = 200, description = "Flows, newest first", body = FlowListResponse),
-        (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
-        (status = 401, description = "Authentication required", body = super::ErrorResponse),
-        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
-        (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
-        (status = 500, description = "ClickHouse query failed", body = super::ErrorResponse)
-    ),
-    security(("session_cookie" = []), ("bearer_token" = []))
-)]
-pub async fn list_flows(
-    State(state): State<AppState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<FlowListResponse>, ApiError> {
-    let limit = parse_limit(&params, super::DEFAULT_LIMIT)?;
+/// Address and port filters shared by flows and events.
+#[derive(Debug, Default, Clone)]
+struct AddressPortFilters {
+    /// Matches `src_ip` or `dest_ip`.
+    ip: Option<String>,
+    src_ip: Option<String>,
+    dst_ip: Option<String>,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    /// Matches `src_port` or `dest_port`.
+    port: Option<u16>,
+}
+
+impl AddressPortFilters {
+    fn from_params(params: &HashMap<String, String>) -> Result<Self, ApiError> {
+        Ok(Self {
+            ip: parse_ip_filter(params, "ip")?,
+            src_ip: parse_ip_filter(params, "src_ip")?,
+            dst_ip: parse_ip_filter(params, "dst_ip")?,
+            src_port: parse_port_filter(params, "src_port")?,
+            dst_port: parse_port_filter(params, "dst_port")?,
+            port: parse_port_filter(params, "port")?,
+        })
+    }
+
+    /// Append the conditions and their binds, in the same order. Columns are
+    /// qualified with the table name so the `toString(src_ip) AS src_ip`
+    /// projection alias cannot shadow them in `WHERE`.
+    fn push(&self, table: &str, conditions: &mut Vec<String>, binds: &mut Vec<Bind>) {
+        if let Some(ip) = &self.ip {
+            conditions.push(format!(
+                "({table}.src_ip = toIPv6(?) OR {table}.dest_ip = toIPv6(?))"
+            ));
+            binds.push(Bind::Text(ip.clone()));
+            binds.push(Bind::Text(ip.clone()));
+        }
+        if let Some(src_ip) = &self.src_ip {
+            conditions.push(format!("{table}.src_ip = toIPv6(?)"));
+            binds.push(Bind::Text(src_ip.clone()));
+        }
+        if let Some(dst_ip) = &self.dst_ip {
+            conditions.push(format!("{table}.dest_ip = toIPv6(?)"));
+            binds.push(Bind::Text(dst_ip.clone()));
+        }
+        if let Some(src_port) = self.src_port {
+            conditions.push(format!("{table}.src_port = ?"));
+            binds.push(Bind::U16(src_port));
+        }
+        if let Some(dst_port) = self.dst_port {
+            conditions.push(format!("{table}.dest_port = ?"));
+            binds.push(Bind::U16(dst_port));
+        }
+        if let Some(port) = self.port {
+            conditions.push(format!("({table}.src_port = ? OR {table}.dest_port = ?)"));
+            binds.push(Bind::U16(port));
+            binds.push(Bind::U16(port));
+        }
+    }
+}
+
+/// Maximum UTF-8 byte length of the `proto` and `app_proto` filters.
+const MAX_PROTO_BYTES: usize = 64;
+/// Maximum UTF-8 byte length of the `domain` filter (RFC 1035 name limit).
+const MAX_DOMAIN_BYTES: usize = 253;
+
+/// Filters accepted by `GET /api/v1/flows` besides the shared time/identity
+/// parameters. `proto` and `app_proto` are exact-match and case-sensitive.
+#[derive(Debug, Default, Clone)]
+struct FlowFilters {
+    address: AddressPortFilters,
+    proto: Option<String>,
+    app_proto: Option<String>,
+}
+
+impl FlowFilters {
+    fn from_params(params: &HashMap<String, String>) -> Result<Self, ApiError> {
+        Ok(Self {
+            address: AddressPortFilters::from_params(params)?,
+            proto: parse_text_bounded(params, "proto", MAX_PROTO_BYTES)?,
+            app_proto: parse_text_bounded(params, "app_proto", MAX_PROTO_BYTES)?,
+        })
+    }
+
+    fn push(&self, conditions: &mut Vec<String>, binds: &mut Vec<Bind>) {
+        self.address.push("flows", conditions, binds);
+        if let Some(proto) = &self.proto {
+            conditions.push("proto = ?".to_owned());
+            binds.push(Bind::Text(proto.clone()));
+        }
+        if let Some(app_proto) = &self.app_proto {
+            conditions.push("app_proto = ?".to_owned());
+            binds.push(Bind::Text(app_proto.clone()));
+        }
+    }
+}
+
+/// Filters accepted by `GET /api/v1/events/{event_type}` besides the shared
+/// time/identity parameters. `domain` maps to the table's own name column
+/// case-insensitively: DNS `query`, TLS `sni` or HTTP `hostname`.
+#[derive(Debug, Default, Clone)]
+struct EventFilters {
+    address: AddressPortFilters,
+    domain: Option<String>,
+}
+
+impl EventFilters {
+    fn from_params(params: &HashMap<String, String>) -> Result<Self, ApiError> {
+        Ok(Self {
+            address: AddressPortFilters::from_params(params)?,
+            domain: parse_text_bounded(params, "domain", MAX_DOMAIN_BYTES)?,
+        })
+    }
+
+    fn push(
+        &self,
+        table: &str,
+        domain_column: &str,
+        conditions: &mut Vec<String>,
+        binds: &mut Vec<Bind>,
+    ) {
+        self.address.push(table, conditions, binds);
+        if let Some(domain) = &self.domain {
+            conditions.push(format!("lower({domain_column}) = lower(?)"));
+            binds.push(Bind::Text(domain.clone()));
+        }
+    }
+}
+
+/// Static query text plus its ordered binds and page size. Kept separate from
+/// the handler so construction, placeholder order and parameterization can be
+/// unit tested without ClickHouse.
+#[derive(Debug)]
+struct BuiltQuery {
+    sql: String,
+    binds: Vec<Bind>,
+    limit: u32,
+}
+
+fn build_flows_query(params: &HashMap<String, String>) -> Result<BuiltQuery, ApiError> {
+    let limit = parse_limit(params, super::DEFAULT_LIMIT)?;
+    let filters = FlowFilters::from_params(params)?;
     let mut conditions: Vec<String> = Vec::new();
     let mut binds: Vec<Bind> = Vec::new();
-    push_time_and_identity(&params, &mut conditions, &mut binds)?;
-    if let Some(flow_id) = parse_u64(&params, "flow_id")? {
+    push_time_and_identity(params, &mut conditions, &mut binds)?;
+    if let Some(flow_id) = parse_u64(params, "flow_id")? {
         conditions.push("flow_id = ?".to_owned());
         binds.push(Bind::U64(flow_id));
     }
+    filters.push(&mut conditions, &mut binds);
     if let Some(cursor) = params
         .get("cursor")
         .map(|raw| parse_flow_cursor(raw))
@@ -250,7 +364,101 @@ pub async fn list_flows(
          FROM flows{where_sql} ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
     );
     binds.push(Bind::U64(u64::from(limit)));
-    let query = bind_all(state.store.client().query(&sql), binds);
+    Ok(BuiltQuery { sql, binds, limit })
+}
+
+/// Table-specific projection and domain column for each event kind.
+fn event_kind(kind: &str) -> Result<(&'static str, &'static str, &'static str), ApiError> {
+    match kind {
+        "dns" => Ok(("dns", "query, query_type, rcode, answers", "query")),
+        "tls" => Ok(("tls", "sni, tls_version, ja3, ja4, subject, issuer", "sni")),
+        "http" => Ok((
+            "http",
+            "hostname, url, method, user_agent, status",
+            "hostname",
+        )),
+        other => Err(ApiError::invalid_argument(
+            "event_type",
+            format!("unknown event type {other:?}; expected dns, tls or http"),
+        )),
+    }
+}
+
+fn build_events_query(
+    kind: &str,
+    params: &HashMap<String, String>,
+) -> Result<BuiltQuery, ApiError> {
+    let (table, columns, domain_column) = event_kind(kind)?;
+    let limit = parse_limit(params, super::DEFAULT_LIMIT)?;
+    let filters = EventFilters::from_params(params)?;
+    let mut conditions: Vec<String> = Vec::new();
+    let mut binds: Vec<Bind> = Vec::new();
+    push_time_and_identity(params, &mut conditions, &mut binds)?;
+    if let Some(flow_id) = parse_u64(params, "flow_id")? {
+        conditions.push("flow_id = ?".to_owned());
+        binds.push(Bind::U64(flow_id));
+    }
+    filters.push(table, domain_column, &mut conditions, &mut binds);
+    if let Some(cursor) = params
+        .get("cursor")
+        .map(|raw| parse_flow_cursor(raw))
+        .transpose()?
+    {
+        push_flow_cursor(cursor, &mut conditions, &mut binds);
+    }
+    let where_sql = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    const ADDRESS: &str = "ts, sensor_id, flow_id, toString(src_ip) AS src_ip, src_port, \
+                           toString(dest_ip) AS dest_ip, dest_port, proto, app_proto";
+    let sql = format!(
+        "SELECT {ADDRESS}, {columns} FROM {table}{where_sql} \
+         ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
+    );
+    binds.push(Bind::U64(u64::from(limit)));
+    Ok(BuiltQuery { sql, binds, limit })
+}
+
+/// Flow rows, newest first, keyset paginated.
+#[utoipa::path(
+    get,
+    path = "/api/v1/flows",
+    tag = "events",
+    params(
+        ("limit" = Option<u32>, Query, description = "Page size, 1-500 (default 50)", minimum = 1, maximum = 500),
+        ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page"),
+        ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339"),
+        ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor"),
+        ("flow_id" = Option<String>, Query, description = "Only this flow (decimal u64 string)"),
+        ("ip" = Option<String>, Query, description = "Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("src_port" = Option<u16>, Query, description = "Exact source port, 0-65535", minimum = 0, maximum = 65535),
+        ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535", minimum = 0, maximum = 65535),
+        ("port" = Option<u16>, Query, description = "Exact port matching src_port or dest_port, 0-65535", minimum = 0, maximum = 65535),
+        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
+        ("app_proto" = Option<String>, Query, description = "Exact, case-sensitive application protocol, e.g. tls or http; at most 64 UTF-8 bytes")
+    ),
+    responses(
+        (status = 200, description = "Flows, newest first", body = FlowListResponse),
+        (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
+        (status = 500, description = "ClickHouse query failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn list_flows(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<FlowListResponse>, ApiError> {
+    let built = build_flows_query(&params)?;
+    let limit = built.limit;
+    let query = bind_all(state.store.client().query(&built.sql), built.binds);
     let rows = timed(&state, "failed to query flows", async move {
         query.fetch_all::<FlowRow>().await
     })
@@ -280,7 +488,14 @@ pub async fn list_flows(
         ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339"),
         ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339"),
         ("sensor_id" = Option<String>, Query, description = "Narrow to one sensor"),
-        ("flow_id" = Option<String>, Query, description = "Only this flow (decimal u64 string)")
+        ("flow_id" = Option<String>, Query, description = "Only this flow (decimal u64 string)"),
+        ("ip" = Option<String>, Query, description = "Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("src_port" = Option<u16>, Query, description = "Exact source port, 0-65535", minimum = 0, maximum = 65535),
+        ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535", minimum = 0, maximum = 65535),
+        ("port" = Option<u16>, Query, description = "Exact port matching src_port or dest_port, 0-65535", minimum = 0, maximum = 65535),
+        ("domain" = Option<String>, Query, description = "Domain matching the table's name column case-insensitively: DNS query, TLS SNI or HTTP hostname; at most 253 UTF-8 bytes")
     ),
     responses(
         (status = 200, description = "Events, newest first", body = EventListResponse),
@@ -298,37 +513,13 @@ pub async fn list_events(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<EventListResponse>, ApiError> {
     let kind = event_type.to_ascii_lowercase();
-    let limit = parse_limit(&params, super::DEFAULT_LIMIT)?;
-    let mut conditions: Vec<String> = Vec::new();
-    let mut binds: Vec<Bind> = Vec::new();
-    push_time_and_identity(&params, &mut conditions, &mut binds)?;
-    if let Some(flow_id) = parse_u64(&params, "flow_id")? {
-        conditions.push("flow_id = ?".to_owned());
-        binds.push(Bind::U64(flow_id));
-    }
-    if let Some(cursor) = params
-        .get("cursor")
-        .map(|raw| parse_flow_cursor(raw))
-        .transpose()?
-    {
-        push_flow_cursor(cursor, &mut conditions, &mut binds);
-    }
-    let where_sql = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conditions.join(" AND "))
-    };
-    const ADDRESS: &str = "ts, sensor_id, flow_id, toString(src_ip) AS src_ip, src_port, \
-                           toString(dest_ip) AS dest_ip, dest_port, proto, app_proto";
+    let built = build_events_query(&kind, &params)?;
+    let limit = built.limit;
+    let sql = built.sql;
 
     let (items, next_cursor) = match kind.as_str() {
         "dns" => {
-            let sql = format!(
-                "SELECT {ADDRESS}, query, query_type, rcode, answers FROM dns{where_sql} \
-                 ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
-            );
-            binds.push(Bind::U64(u64::from(limit)));
-            let query = bind_all(state.store.client().query(&sql), binds);
+            let query = bind_all(state.store.client().query(&sql), built.binds);
             let rows = timed(&state, "failed to query dns events", async move {
                 query.fetch_all::<DnsRow>().await
             })
@@ -346,12 +537,7 @@ pub async fn list_events(
             )
         }
         "tls" => {
-            let sql = format!(
-                "SELECT {ADDRESS}, sni, tls_version, ja3, ja4, subject, issuer FROM tls{where_sql} \
-                 ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
-            );
-            binds.push(Bind::U64(u64::from(limit)));
-            let query = bind_all(state.store.client().query(&sql), binds);
+            let query = bind_all(state.store.client().query(&sql), built.binds);
             let rows = timed(&state, "failed to query tls events", async move {
                 query.fetch_all::<TlsRow>().await
             })
@@ -369,12 +555,7 @@ pub async fn list_events(
             )
         }
         "http" => {
-            let sql = format!(
-                "SELECT {ADDRESS}, hostname, url, method, user_agent, status FROM http{where_sql} \
-                 ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?"
-            );
-            binds.push(Bind::U64(u64::from(limit)));
-            let query = bind_all(state.store.client().query(&sql), binds);
+            let query = bind_all(state.store.client().query(&sql), built.binds);
             let rows = timed(&state, "failed to query http events", async move {
                 query.fetch_all::<HttpRow>().await
             })
@@ -392,6 +573,8 @@ pub async fn list_events(
             )
         }
         other => {
+            // `build_events_query` already rejected unknown kinds; this keeps
+            // the match exhaustive without a second validation branch.
             return Err(ApiError::invalid_argument(
                 "event_type",
                 format!("unknown event type {other:?}; expected dns, tls or http"),
@@ -723,5 +906,290 @@ mod tests {
         let mut binds = Vec::new();
         let error = push_time_and_identity(&params, &mut conditions, &mut binds).unwrap_err();
         assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn expect_text(bind: &Bind, expected: &str) {
+        match bind {
+            Bind::Text(value) => assert_eq!(value, expected),
+            other => panic!("expected text bind {expected:?}, got {other:?}"),
+        }
+    }
+
+    fn expect_u16(bind: &Bind, expected: u16) {
+        match bind {
+            Bind::U16(value) => assert_eq!(*value, expected),
+            other => panic!("expected u16 bind {expected}, got {other:?}"),
+        }
+    }
+
+    fn assert_invalid_field(error: ApiError, field: &str) {
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+        let rendered = format!("{error:?}");
+        assert!(
+            rendered.contains(&format!("field: Some(\"{field}\")")),
+            "expected field {field}, got {rendered}"
+        );
+    }
+
+    #[test]
+    fn flow_filters_are_parameterized_and_bound_in_order() {
+        let query = params(&[
+            ("from", "2026-12-14T01:00:00Z"),
+            ("to", "2026-12-14T02:00:00Z"),
+            ("sensor_id", "sensor-a"),
+            ("flow_id", "123"),
+            ("ip", "::ffff:10.0.0.1"),
+            ("src_ip", "10.0.0.2"),
+            ("dst_ip", "2001:0DB8::1"),
+            ("src_port", "12345"),
+            ("dst_port", "443"),
+            ("port", "53"),
+            ("proto", "TCP"),
+            ("app_proto", "tls"),
+            ("cursor", "1765680000123456:7:sensor-a"),
+            ("limit", "25"),
+        ]);
+        let built = build_flows_query(&query).unwrap();
+        for fragment in [
+            "FROM flows WHERE ts >= fromUnixTimestamp64Micro(?, 'UTC')",
+            "ts < fromUnixTimestamp64Micro(?, 'UTC')",
+            "sensor_id = ?",
+            "flow_id = ?",
+            "(flows.src_ip = toIPv6(?) OR flows.dest_ip = toIPv6(?))",
+            "flows.src_ip = toIPv6(?)",
+            "flows.dest_ip = toIPv6(?)",
+            "flows.src_port = ?",
+            "flows.dest_port = ?",
+            "(flows.src_port = ? OR flows.dest_port = ?)",
+            "proto = ?",
+            "app_proto = ?",
+            "(toUnixTimestamp64Micro(ts), flow_id, sensor_id) < (?, ?, ?)",
+            "ORDER BY ts DESC, flow_id DESC, sensor_id DESC LIMIT ?",
+        ] {
+            assert!(
+                built.sql.contains(fragment),
+                "missing {fragment}: {}",
+                built.sql
+            );
+        }
+        assert_eq!(built.limit, 25);
+        assert_eq!(built.binds.len(), 18);
+        let from_micros = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
+            .unwrap()
+            .timestamp_micros();
+        let to_micros = DateTime::parse_from_rfc3339("2026-12-14T02:00:00Z")
+            .unwrap()
+            .timestamp_micros();
+        assert!(matches!(built.binds[0], Bind::Micros(value) if value == from_micros));
+        assert!(matches!(built.binds[1], Bind::Micros(value) if value == to_micros));
+        expect_text(&built.binds[2], "sensor-a");
+        assert!(matches!(built.binds[3], Bind::U64(123)));
+        // IPv4-mapped IPv6 canonicalizes to dotted IPv4; IPv6 is compressed.
+        expect_text(&built.binds[4], "10.0.0.1");
+        expect_text(&built.binds[5], "10.0.0.1");
+        expect_text(&built.binds[6], "10.0.0.2");
+        expect_text(&built.binds[7], "2001:db8::1");
+        expect_u16(&built.binds[8], 12345);
+        expect_u16(&built.binds[9], 443);
+        expect_u16(&built.binds[10], 53);
+        expect_u16(&built.binds[11], 53);
+        expect_text(&built.binds[12], "TCP");
+        expect_text(&built.binds[13], "tls");
+        assert!(matches!(
+            built.binds[14],
+            Bind::Micros(1_765_680_000_123_456)
+        ));
+        assert!(matches!(built.binds[15], Bind::U64(7)));
+        expect_text(&built.binds[16], "sensor-a");
+        assert!(matches!(built.binds[17], Bind::U64(25)));
+    }
+
+    #[test]
+    fn filter_values_are_bound_and_never_interpolated_into_sql() {
+        let query = params(&[
+            ("proto", "TCP' OR 1=1 --"),
+            ("app_proto", "http) OR (1=1"),
+            ("port", "0"),
+        ]);
+        let built = build_flows_query(&query).unwrap();
+        assert!(!built.sql.contains("OR 1=1"), "{}", built.sql);
+        assert!(!built.sql.contains("TCP'"), "{}", built.sql);
+        assert!(!built.sql.contains("http)"), "{}", built.sql);
+        expect_u16(&built.binds[0], 0);
+        expect_u16(&built.binds[1], 0);
+        expect_text(&built.binds[2], "TCP' OR 1=1 --");
+        expect_text(&built.binds[3], "http) OR (1=1");
+        assert!(matches!(built.binds[4], Bind::U64(50)));
+
+        let error = build_flows_query(&params(&[("src_ip", "10.0.0.1' OR 1=1 --")])).unwrap_err();
+        assert_invalid_field(error, "src_ip");
+    }
+
+    #[test]
+    fn event_domain_maps_to_each_table_column() {
+        let query = params(&[
+            ("ip", "10.0.0.1"),
+            ("port", "443"),
+            ("domain", "example.com"),
+            ("limit", "10"),
+        ]);
+        for (kind, column) in [
+            ("dns", "lower(query) = lower(?)"),
+            ("tls", "lower(sni) = lower(?)"),
+            ("http", "lower(hostname) = lower(?)"),
+        ] {
+            let built = build_events_query(kind, &query).unwrap();
+            assert!(
+                built.sql.contains(&format!("FROM {kind} WHERE")),
+                "{}",
+                built.sql
+            );
+            assert!(built.sql.contains(&format!(
+                "({kind}.src_ip = toIPv6(?) OR {kind}.dest_ip = toIPv6(?))"
+            )));
+            assert!(
+                built
+                    .sql
+                    .contains(&format!("({kind}.src_port = ? OR {kind}.dest_port = ?)"))
+            );
+            assert!(built.sql.contains(column), "{kind}: {}", built.sql);
+            assert!(built.sql.ends_with("LIMIT ?"));
+            assert_eq!(built.limit, 10);
+            assert_eq!(built.binds.len(), 6);
+            expect_text(&built.binds[0], "10.0.0.1");
+            expect_text(&built.binds[1], "10.0.0.1");
+            expect_u16(&built.binds[2], 443);
+            expect_u16(&built.binds[3], 443);
+            expect_text(&built.binds[4], "example.com");
+            assert!(matches!(built.binds[5], Bind::U64(10)));
+        }
+
+        let error = build_events_query("ssh", &query).unwrap_err();
+        assert_invalid_field(error, "event_type");
+    }
+
+    #[test]
+    fn event_address_port_and_cursor_filters_use_placeholders() {
+        let query = params(&[
+            ("src_ip", "10.0.0.2"),
+            ("dst_ip", "10.0.0.3"),
+            ("src_port", "1234"),
+            ("dst_port", "80"),
+            ("flow_id", "9"),
+            ("cursor", "10:11:sensor-a"),
+            ("limit", "500"),
+        ]);
+        let built = build_events_query("dns", &query).unwrap();
+        for fragment in [
+            "dns.src_ip = toIPv6(?)",
+            "dns.dest_ip = toIPv6(?)",
+            "dns.src_port = ?",
+            "dns.dest_port = ?",
+            "flow_id = ?",
+            "(toUnixTimestamp64Micro(ts), flow_id, sensor_id) < (?, ?, ?)",
+        ] {
+            assert!(
+                built.sql.contains(fragment),
+                "missing {fragment}: {}",
+                built.sql
+            );
+        }
+        assert_eq!(built.limit, 500);
+        assert_eq!(built.binds.len(), 9);
+        assert!(matches!(built.binds[0], Bind::U64(9)));
+        expect_text(&built.binds[1], "10.0.0.2");
+        expect_text(&built.binds[2], "10.0.0.3");
+        expect_u16(&built.binds[3], 1234);
+        expect_u16(&built.binds[4], 80);
+        assert!(matches!(built.binds[5], Bind::Micros(10)));
+        assert!(matches!(built.binds[6], Bind::U64(11)));
+        expect_text(&built.binds[7], "sensor-a");
+        assert!(matches!(built.binds[8], Bind::U64(500)));
+    }
+
+    #[test]
+    fn invalid_flow_and_event_filters_are_rejected() {
+        let common = [
+            ("ip", "not-an-ip"),
+            ("ip", "10.0.0.0/24"),
+            ("ip", ""),
+            ("ip", "   "),
+            ("src_ip", "2001:::1"),
+            ("src_ip", ""),
+            ("dst_ip", "999.1.1.1"),
+            ("dst_ip", " "),
+            ("src_port", "65536"),
+            ("src_port", "abc"),
+            ("src_port", ""),
+            ("dst_port", "-1"),
+            ("port", "65536"),
+            ("port", "?80"),
+            ("limit", "0"),
+            ("cursor", "1:2"),
+        ];
+        for (field, value) in common {
+            let query = params(&[(field, value)]);
+            let error = build_flows_query(&query).unwrap_err();
+            assert_invalid_field(error, field);
+            let error = build_events_query("dns", &query).unwrap_err();
+            assert_invalid_field(error, field);
+        }
+        for (field, value) in [("proto", ""), ("proto", "   "), ("app_proto", "")] {
+            let error = build_flows_query(&params(&[(field, value)])).unwrap_err();
+            assert_invalid_field(error, field);
+        }
+        let error = build_events_query("dns", &params(&[("domain", "  ")])).unwrap_err();
+        assert_invalid_field(error, "domain");
+        let error = build_events_query("dns", &params(&[("domain", "")])).unwrap_err();
+        assert_invalid_field(error, "domain");
+        let error = build_flows_query(&params(&[("proto", " ")])).unwrap_err();
+        assert_invalid_field(error, "proto");
+    }
+
+    #[test]
+    fn text_filter_lengths_are_utf8_byte_limits() {
+        // 64-byte proto/app_proto limit, including multi-byte characters.
+        for field in ["proto", "app_proto"] {
+            let ok64 = "a".repeat(MAX_PROTO_BYTES);
+            let too_long65 = "a".repeat(MAX_PROTO_BYTES + 1);
+            assert!(build_flows_query(&params(&[(field, &ok64)])).is_ok());
+            let error = build_flows_query(&params(&[(field, &too_long65)])).unwrap_err();
+            assert_invalid_field(error, field);
+            let ok_multibyte = "é".repeat(MAX_PROTO_BYTES / 2);
+            let too_long_multibyte = "é".repeat(MAX_PROTO_BYTES / 2 + 1);
+            assert!(build_flows_query(&params(&[(field, &ok_multibyte)])).is_ok());
+            let error = build_flows_query(&params(&[(field, &too_long_multibyte)])).unwrap_err();
+            assert_invalid_field(error, field);
+        }
+        // 253-byte domain limit, counted in UTF-8 bytes.
+        let ok_domain = "a".repeat(MAX_DOMAIN_BYTES);
+        let too_long_domain = "a".repeat(MAX_DOMAIN_BYTES + 1);
+        for kind in ["dns", "tls", "http"] {
+            assert!(build_events_query(kind, &params(&[("domain", &ok_domain)])).is_ok());
+            let error =
+                build_events_query(kind, &params(&[("domain", &too_long_domain)])).unwrap_err();
+            assert_invalid_field(error, "domain");
+            let ok_multibyte = "域".repeat(MAX_DOMAIN_BYTES / 3);
+            let too_long_multibyte = "域".repeat(MAX_DOMAIN_BYTES / 3 + 1);
+            assert!(build_events_query(kind, &params(&[("domain", &ok_multibyte)])).is_ok());
+            let error =
+                build_events_query(kind, &params(&[("domain", &too_long_multibyte)])).unwrap_err();
+            assert_invalid_field(error, "domain");
+        }
+    }
+
+    #[test]
+    fn page_cursor_is_only_emitted_when_the_page_is_full() {
+        let cursor = Some("10:11:sensor-a".to_owned());
+        assert_eq!(page_cursor(2, 2, cursor.clone()), cursor);
+        assert_eq!(page_cursor(1, 2, cursor.clone()), None);
+        assert_eq!(page_cursor(0, 50, cursor), None);
     }
 }

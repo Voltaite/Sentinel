@@ -2231,6 +2231,78 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "ip",
+            "in": "query",
+            "description": "Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_port",
+            "in": "query",
+            "description": "Exact source port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "port",
+            "in": "query",
+            "description": "Exact port matching src_port or dest_port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "domain",
+            "in": "query",
+            "description": "Domain matching the table's name column case-insensitively: DNS query, TLS SNI or HTTP hostname; at most 253 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2365,6 +2437,87 @@
             "name": "flow_id",
             "in": "query",
             "description": "Only this flow (decimal u64 string)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ip",
+            "in": "query",
+            "description": "Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_port",
+            "in": "query",
+            "description": "Exact source port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "port",
+            "in": "query",
+            "description": "Exact port matching src_port or dest_port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "proto",
+            "in": "query",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app_proto",
+            "in": "query",
+            "description": "Exact, case-sensitive application protocol, e.g. tls or http; at most 64 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"

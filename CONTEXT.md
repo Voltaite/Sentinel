@@ -835,9 +835,10 @@
     `secrets/pending`，只读回退读 `$CREDENTIALS_DIRECTORY`；不实现系统
     keyring/Secret Service（headless 守护进程无桌面 session bus，systemd
     credentials 只读挂载无法作为可写主存储）。见 `crates/sentinel/src/settings.rs`。
-  - **流量/事件页面未做 UI**：后端已有 `GET /api/v1/flows`、`GET /api/v1/events/{event_type}`
-    （字符串 `flow_id` 已对齐），WebUI 没有 `/flows`、`/events` 页面入口；当前
-    只在告警详情时间线/扩展字段中消费部分流与事件信息。
+  - **流量/事件页面（曾未做 UI，后续已补齐）**：后端已有 `GET /api/v1/flows`、
+    `GET /api/v1/events/{event_type}`（字符串 `flow_id` 已对齐）；后续切片已新增
+    `/flows`、`/events` 页面与顶部统一检索，并补齐筛选参数、OpenAPI 与前端 schema
+    （见文末「流影借鉴 1：流量/事件页与统一检索」）。
   - **规则页契约缺口**：无版本历史列表/可回滚版本查询接口；逐条规则 diff 明细/
     规则级历史只有 `last_update` 的 `rules/added/removed/changed` 计数与
     `task.message` 摘要；无本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立
@@ -1604,7 +1605,7 @@
 | P3 延期/已知缺口 | P4 处置 | 结论/理由 |
 |---|---|---|
 | 密钥非 keyring（文件存储 `secrets/active`） | 保留文件存储并加固 `0700`/`0600`、pending→active、备份含 active、secret 不写 SQLite/diff/导出/日志/审计；补权限/不泄漏测试 | 明确不做 keyring（headless 无 session bus、只读 credential 不能作可写主存储）；P5/后续评估 |
-| 流量/事件页面 UI 未做 | 未新增 `/flows`/`/events` 页面 | 推到 P5/后续；API 已有 |
+| 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端筛选参数与 OpenAPI 同步 | 已处置（见文末「流影借鉴 1」） |
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 后端契约未扩；P4 补规则失败告警、`rule_reload_failed` 可观测、源许可展示与 URLhaus 条款修正、规则回滚演练 | 仍延期；CLI/规则目录与 `rules rollback` 可用 |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | S2 后端 `/api/v1/sensor` 与 `sensor status` 补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置；页面消费与 u64 字符串化留后续 |
 | 资产与告警筛选（q 忽略/无 triage 状态筛选/关联四组上限 200） | S9 已补 `src_ip/dst_ip/dst_port/asset_group`；`q` 仍忽略、无 triage 状态筛选/分页、关联仍四组/200；`GET /assets` 无分页 | 部分处置；其余留后续按需 |
@@ -2211,3 +2212,78 @@
 - **secret 链路**：值与 `rules.sources.<name>.auth_key` 逻辑键走既有 pending/active secret 存储；只有 apply 才提交到 active 并清空 pending，清除时 apply 删除 active secret 文件并在 diff 写 `# secret rules.sources.<name>.auth_key: cleared`，失败按既有 `pending_undo`/`SecretCommit` 回滚。`rules.sources` 属于非 hot 键，apply 后进入 `needs_restart`。
 - **write-only 与校验**：该字段永不回显，GET 仅返回 `rule_sources[].auth_key_configured`；SQLite desired/版本快照、diff、export、生成文件与 `Debug` 均脱敏。校验由 `config::validate_rule_auth_key_value` 统一：非空、≤ `MAX_SECRET_LENGTH`（4096）、仅可见 ASCII（`0x20..=0x7e`）且可作 HTTP header 值；PATCH 返回 `rule_source_auth_keys.<name>` 字段错误，`Config::validate`（配置加载与 import 的 TOML 内联）同样拒绝，错误文案不含原值。import 的 `secrets` 对所有非空且非 `***` 的 `rules.sources.*.auth_key` 值（包括配置中不存在的 orphan 源）先做同一校验，非法值返回 400 字段 `secrets` 且不写 pending/版本；合法 orphan 键沿用既有行为（参与 secret key 冲突校验与存储）。
 - **测试**：Rust 单测/集成覆盖三态、多源混合批次原子性、清除 apply 删除 active、未知源/非法 header/超长值 400 且不回显、apply 失败回滚、RBAC 与 import 非法值；E2E 新增 `rules-auth-key.spec.ts`。
+
+## 流影借鉴 1：流量/事件页与统一检索
+
+- **后端筛选参数（`crates/sentinel/src/api/flows.rs`）**：`GET /api/v1/flows`
+  新增 `ip`（`src_ip = toIPv6(?) OR dest_ip = toIPv6(?)`）、`src_ip`、`dst_ip`
+  （映射 `dest_ip` 列）、`src_port`、`dst_port`、`port`（`src_port` 或
+  `dest_port`）、`proto`、`app_proto`；`GET /api/v1/events/{event_type}` 新增
+  `ip`、`src_ip`、`dst_ip`、`src_port`、`dst_port`、`port`、`domain`（dns→
+  `lower(query) = lower(?)`、tls→`lower(sni)`、http→`lower(hostname)`）。
+  IP 参数先按 `IpAddr` 解析再经 `canonical_ip` 归一（IPv4-mapped IPv6 转
+  IPv4，IPv6 压缩），端口 `0-65535`，空值/非法值在查 ClickHouse 前返回 400
+  `invalid_argument` 并带 `field`。`proto`/`app_proto` 精确匹配、区分大小写且
+  各限 64 UTF-8 字节，`domain` 限 253 UTF-8 字节（按 UTF-8 字节计数，前端
+  `filters.ts` 同步校验）；`sensor_id` 沿用既有约定不另设长度上限。IP/端口
+  解析 helper 抽到 `api/mod.rs` 的 `pub(crate) parse_ip_filter` /
+  `parse_port_filter`，`alerts.rs` 与 `flows.rs` 共用（错误文案与边界不变）。
+  所有筛选值只进 `?` 占位符与 `Bind`，SQL 文本静态拼接，不插值用户输入。
+  `from`/`to`/`sensor_id`/`flow_id`/`limit` 与 keyset `cursor`
+  （`micros:flow_id:sensor_id`，`ORDER BY ts DESC, flow_id DESC, sensor_id
+  DESC`）语义不变；空 `from`/`to`/`sensor_id` 与 `/alerts` 一致视为未设置
+  （解析为空并省略，不发空参数），其他筛选空原始 token 进入错误态。查询构造
+  独立为 `build_flows_query`/`build_events_query`，单测覆盖占位符顺序、参数
+  绑定、SQL 注入串不进入 SQL 文本、非法字段与文本长度 400、`domain` 按表
+  选列、满页才回 `next_cursor`。
+- **契约与测试**：`ApiDoc`（`api/mod.rs`）、`docs/openapi.json`、
+  `web/src/lib/api/schema.ts` 同步新增参数（端口 schema 为整数 0–65535，
+  `flow_id` 仍为字符串）；契约测试断言新参数存在。`tests/api_surface.rs`
+  覆盖 HTTP 层非法筛选 400（不发查询）；新增 `tests/flows_filters.rs` 为
+  `#[ignore]` 的独立 ClickHouse 测试（库名 `sentinel_ly_flows_test`，guard
+  自动 drop），用真实 ClickHouse 验证 flows/events 各筛选组合与 keyset 翻页。
+- **统一检索（`web/src/lib/traffic/search.ts` + `AppShell.svelte`）**：六种
+  输入语义——`IP` → `/flows?ip=`；`端口` → `/flows?port=`；`域名` →
+  `/events?type=dns&domain=`；`IP 端口` → `/flows?ip=&port=`；`IP>端口` →
+  `/flows?src_ip=&dst_port=`（源 IP 到目标端口）；`IP:端口` → `/flows?dst_ip=&dst_port=`。
+  IPv6 带端口用 `[地址]:端口`，裸 IPv6 永远按 IP 解析，不按冒号拆。域名格式
+  非法或端口越界等返回中文错误并在顶部栏提示，不调用 API；解析纯函数返回
+  `URLSearchParams`，解析后的 URL 可被页面筛选解析器往返还原。单标签主机名
+  （如 `localhost`）不识别为域名，按无法解析提示。
+- **页面与 URL（`web/src/routes/flows/+page.svelte`、`routes/events/+page.svelte`）**：
+  导航新增“流量”“事件”。筛选模型在 `web/src/lib/traffic/filters.ts`，
+  flows URL 参数 `from/to/sensor_id/flow_id/ip/src_ip/dst_ip/src_port/dst_port/
+  port/proto/app_proto`，events URL 为 `type=dns|tls|http`（缺省 dns，非法值
+  进入筛选错误态不发请求）+ `from/to/sensor_id/flow_id/ip/src_ip/dst_ip/
+  src_port/dst_port/port/domain`。URL 写入沿用 `goto(..., { replaceState: true,
+  noScroll: true, keepFocus: true })`，`$effect` 订阅 `page.url.search` 回填并
+  重载，自身写入等值 URL 判为 noop；非法原始 token 即使归一化后相等仍进错误态
+  并废弃在途请求。列表显示关键字段，keyset 加载更多保留已加载行与游标（失败可
+  重试），loading/空/错误态齐全，全中文。行内“查看告警”按现有 alerts 查询模型
+  带 `src_ip`/`dst_ip`/`dst_port`/`sensor_id`（`/alerts` 无 `flow_id` 参数，
+  故不能按流 ID 直接过滤）。
+- **前端测试**：`traffic/search.test.ts` 覆盖 6 种语义、IPv4/IPv6 归一、非法
+  输入与 URL 往返；`traffic/filters.test.ts` 覆盖序列化/解析往返、校验、原始
+  URL 非法 token、URL 同步决策（含类型切换）、告警链接参数；`api/traffic.test.ts`
+  覆盖 `listFlows`/`listEvents` 端点、查询参数与空值省略、503/401 错误处理。
+- **已知限制**：筛选是精确匹配（`proto`/`app_proto` 区分大小写，`domain`
+  大小写不敏感），没有全文/子串检索；页面不下载 PCAP；`cursor`/`limit` 不写
+  入 URL；统一检索域名为裸域名走 DNS 事件（不自动查 TLS/HTTP），单标签主机名
+  不被识别为域名，其余类型可在 `/events` 页签切换；浏览器 E2E 暂未为
+  `/flows`、`/events` 新增用例。
+- **验证（`sentinel-dev`）**：`cargo fmt --check`、`cargo clippy -p sentinel
+  --all-targets -- -D warnings`、`scripts/openapi-check.sh`（`contract up to
+  date`）、`pnpm -C web lint`、`pnpm -C web check`（0 errors / 2 既有
+  `AlertDrawer.svelte` 警告）、`pnpm -C web test`（28 文件 320 测试）通过；
+  `cargo test -p sentinel --lib api::` 56 项通过（含 `api::flows` 10 项、新增长度
+  上限与 `api::tests` OpenAPI 断言，以及 `alerts` 复用 helper 后的既有测试）；
+  `cargo test -p sentinel --test flows_filters -- --ignored --nocapture` 在独立库
+  `sentinel_ly_flows_test` 实跑通过（1 passed，14.29s；含
+  `domain=EXAMPLE.COM`、`ip=::ffff:10.0.0.1`、keyset 翻页；guard 已 drop 临时库）；
+  `api_surface` 跳过既有 ClickHouse 口令环境失败用例
+  `reads_are_open_to_every_role_and_settings_are_admin_only` 后 9 passed /
+  1 ignored，并验证超长 `proto`/`app_proto`/`domain` 返回 400 带 `field`。
+  另用独立临时 `sentinel serve`（`/tmp` 临时目录、随机端口、独立 ClickHouse 库
+  `sentinel_ly_smoke`，已 drop 并清理）以 curl/HTTP 验证 flows/events 各筛选、
+  大小写不敏感 domain、SQL 注入串返回空集、keyset 翻页与非法参数 400
+  （`SMOKE_PASS`）。

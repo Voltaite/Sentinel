@@ -43,6 +43,11 @@ export type SuppressionList = components['schemas']['SuppressionListResponse'];
 export type SuppressionMatchType = 'category' | 'tag' | 'mitre_tactic' | 'signature';
 export type PcapItem = components['schemas']['PcapItem'];
 export type PcapList = components['schemas']['PcapListResponse'];
+export type FlowItem = components['schemas']['FlowItem'];
+export type FlowList = components['schemas']['FlowListResponse'];
+export type EventItem = components['schemas']['EventItem'];
+export type EventList = components['schemas']['EventListResponse'];
+export type EventKind = 'dns' | 'tls' | 'http';
 export type Dashboard = components['schemas']['DashboardResponse'];
 export type DashboardWindow = components['schemas']['DashboardWindow'];
 export type DashboardWorkbench = components['schemas']['Workbench'];
@@ -386,6 +391,47 @@ export interface TimelineOptions extends AlertFocusQuery {
 	window_seconds?: number;
 }
 
+/** Filters accepted by `GET /api/v1/flows`. */
+export interface FlowFilterQuery {
+	from?: string;
+	to?: string;
+	sensor_id?: string;
+	flow_id?: string;
+	ip?: string;
+	src_ip?: string;
+	dst_ip?: string;
+	src_port?: string;
+	dst_port?: string;
+	port?: string;
+	proto?: string;
+	app_proto?: string;
+}
+
+export interface ListFlowsOptions extends FlowFilterQuery {
+	limit?: number;
+	cursor?: string;
+}
+
+/** Filters accepted by `GET /api/v1/events/{event_type}`. */
+export interface EventFilterQuery {
+	from?: string;
+	to?: string;
+	sensor_id?: string;
+	flow_id?: string;
+	ip?: string;
+	src_ip?: string;
+	dst_ip?: string;
+	src_port?: string;
+	dst_port?: string;
+	port?: string;
+	domain?: string;
+}
+
+export interface ListEventsOptions extends EventFilterQuery {
+	limit?: number;
+	cursor?: string;
+}
+
 export interface ListSuppressionsOptions {
 	limit?: number;
 	cursor?: string;
@@ -458,6 +504,87 @@ export async function listDashboard(
 			query: query as NonNullable<
 				paths['/api/v1/dashboard']['get']['parameters']['query']
 			>
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** Convert a validated port filter string to the backend's numeric query type. */
+function portNumber(raw: string | undefined): number | undefined {
+	if (raw === undefined || raw === '') return undefined;
+	const value = Number(raw);
+	if (!Number.isInteger(value) || value < 0 || value > 65535) return undefined;
+	return value;
+}
+
+/** `GET /api/v1/flows`, newest first, with optional filters and keyset paging. */
+export async function listFlows(
+	options: ListFlowsOptions = {},
+	client: Client<paths> = api
+): Promise<FlowList> {
+	const { limit, cursor, ...filters } = options;
+	type FlowQuery = NonNullable<paths['/api/v1/flows']['get']['parameters']['query']>;
+	const query: FlowQuery = {};
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+	if (filters.from) query.from = filters.from;
+	if (filters.to) query.to = filters.to;
+	if (filters.sensor_id) query.sensor_id = filters.sensor_id;
+	if (filters.flow_id) query.flow_id = filters.flow_id;
+	if (filters.ip) query.ip = filters.ip;
+	if (filters.src_ip) query.src_ip = filters.src_ip;
+	if (filters.dst_ip) query.dst_ip = filters.dst_ip;
+	const srcPort = portNumber(filters.src_port);
+	if (srcPort !== undefined) query.src_port = srcPort;
+	const dstPort = portNumber(filters.dst_port);
+	if (dstPort !== undefined) query.dst_port = dstPort;
+	const port = portNumber(filters.port);
+	if (port !== undefined) query.port = port;
+	if (filters.proto) query.proto = filters.proto;
+	if (filters.app_proto) query.app_proto = filters.app_proto;
+	const { data, error, response } = await client.GET('/api/v1/flows', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/events/{event_type}` for dns/tls/http, newest first. */
+export async function listEvents(
+	eventType: EventKind | string,
+	options: ListEventsOptions = {},
+	client: Client<paths> = api
+): Promise<EventList> {
+	const { limit, cursor, ...filters } = options;
+	type EventQuery = NonNullable<
+		paths['/api/v1/events/{event_type}']['get']['parameters']['query']
+	>;
+	const query: EventQuery = {};
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+	if (filters.from) query.from = filters.from;
+	if (filters.to) query.to = filters.to;
+	if (filters.sensor_id) query.sensor_id = filters.sensor_id;
+	if (filters.flow_id) query.flow_id = filters.flow_id;
+	if (filters.ip) query.ip = filters.ip;
+	if (filters.src_ip) query.src_ip = filters.src_ip;
+	if (filters.dst_ip) query.dst_ip = filters.dst_ip;
+	const srcPort = portNumber(filters.src_port);
+	if (srcPort !== undefined) query.src_port = srcPort;
+	const dstPort = portNumber(filters.dst_port);
+	if (dstPort !== undefined) query.dst_port = dstPort;
+	const port = portNumber(filters.port);
+	if (port !== undefined) query.port = port;
+	if (filters.domain) query.domain = filters.domain;
+	const { data, error, response } = await client.GET('/api/v1/events/{event_type}', {
+		params: {
+			path: { event_type: eventType },
+			query
 		}
 	});
 	if (error || !data) {

@@ -30,6 +30,7 @@ pub mod suppressions;
 pub mod system;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::Json;
@@ -47,6 +48,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder
 use utoipa::{Modify, OpenApi, ToSchema};
 
 use crate::auth::{self, AuthState, ClientIp, Principal};
+use crate::enrich::asset::canonical_ip;
 use crate::observe;
 use crate::server::AppState;
 
@@ -340,6 +342,70 @@ pub(crate) fn parse_text(
         ));
     }
     Ok(Some(trimmed.to_owned()))
+}
+
+/// Optional IP address filter. The value is parsed and canonicalized the
+/// same way asset enrichment canonicalizes addresses: IPv4-mapped IPv6
+/// becomes dotted IPv4 and IPv6 is rewritten to its canonical compressed form.
+pub(crate) fn parse_ip_filter(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    let address = trimmed.parse::<IpAddr>().map_err(|_| {
+        ApiError::invalid_argument(field, format!("{field} must be an IPv4 or IPv6 address"))
+    })?;
+    Ok(Some(canonical_ip(address).to_string()))
+}
+
+/// Optional port filter, 0-65535 (0 is the unset/missing port value).
+pub(crate) fn parse_port_filter(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<u16>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    trimmed.parse::<u16>().map(Some).map_err(|_| {
+        ApiError::invalid_argument(
+            field,
+            format!("{field} must be an integer between 0 and 65535"),
+        )
+    })
+}
+
+/// Optional non-empty text query parameter with a UTF-8 byte length limit.
+pub(crate) fn parse_text_bounded(
+    params: &HashMap<String, String>,
+    field: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = parse_text(params, field)? else {
+        return Ok(None);
+    };
+    if value.len() > max_bytes {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must be at most {max_bytes} UTF-8 bytes"),
+        ));
+    }
+    Ok(Some(value))
 }
 
 /// Comma separated list of unsigned integers.
@@ -1016,6 +1082,52 @@ mod tests {
         }
         assert_string_param("/api/v1/flows", "get", "flow_id", "query");
         assert_string_param("/api/v1/events/{event_type}", "get", "flow_id", "query");
+        let params_for = |path: &str| -> Vec<&serde_json::Value> {
+            doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters")
+                .iter()
+                .collect()
+        };
+        for name in [
+            "ip",
+            "src_ip",
+            "dst_ip",
+            "src_port",
+            "dst_port",
+            "port",
+            "proto",
+            "app_proto",
+        ] {
+            assert!(
+                params_for("/api/v1/flows")
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/flows missing {name}"
+            );
+        }
+        for name in [
+            "ip", "src_ip", "dst_ip", "src_port", "dst_port", "port", "domain",
+        ] {
+            assert!(
+                params_for("/api/v1/events/{event_type}")
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/events/{{event_type}} missing {name}"
+            );
+        }
+        for path in ["/api/v1/flows", "/api/v1/events/{event_type}"] {
+            for name in ["src_port", "dst_port", "port"] {
+                let port = params_for(path)
+                    .into_iter()
+                    .find(|parameter| parameter["name"] == name)
+                    .unwrap_or_else(|| panic!("{path} missing {name}"));
+                assert_eq!(port["schema"]["type"], "integer", "{path} {name}");
+                assert_eq!(port["schema"]["minimum"], 0, "{path} {name}");
+                assert_eq!(port["schema"]["maximum"], 65535, "{path} {name}");
+            }
+        }
+        assert_string_param("/api/v1/events/{event_type}", "get", "domain", "query");
         assert_string_param("/api/v1/alerts/{alert_id}", "get", "alert_id", "path");
         assert_string_param(
             "/api/v1/alerts/{alert_id}/related",

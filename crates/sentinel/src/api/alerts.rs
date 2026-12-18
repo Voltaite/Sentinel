@@ -19,8 +19,9 @@ use crate::labels::SignatureLabels;
 use crate::server::AppState;
 
 use super::{
-    ApiError, Bind, bind_all, display_ip, parse_limit, parse_list, parse_text, parse_time,
-    parse_u8_list, parse_u32_list, rfc3339, serialize_u64_as_string, timed,
+    ApiError, Bind, bind_all, display_ip, parse_ip_filter, parse_limit, parse_list,
+    parse_port_filter, parse_text, parse_time, parse_u8_list, parse_u32_list, rfc3339,
+    serialize_u64_as_string, timed,
 };
 
 /// How far back the alert detail lookup looks when the caller supplies
@@ -620,52 +621,6 @@ fn check_filter_len(field: &str, len: usize) -> Result<(), ApiError> {
         ));
     }
     Ok(())
-}
-
-/// Optional IP address filter. The value is parsed and canonicalized the
-/// same way asset enrichment canonicalizes addresses: IPv4-mapped IPv6
-/// becomes dotted IPv4 and IPv6 is rewritten to its canonical compressed form.
-fn parse_ip_filter(
-    params: &HashMap<String, String>,
-    field: &str,
-) -> Result<Option<String>, ApiError> {
-    let Some(raw) = params.get(field) else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::invalid_argument(
-            field,
-            format!("{field} must not be empty"),
-        ));
-    }
-    let address = trimmed.parse::<IpAddr>().map_err(|_| {
-        ApiError::invalid_argument(field, format!("{field} must be an IPv4 or IPv6 address"))
-    })?;
-    Ok(Some(canonical_ip(address).to_string()))
-}
-
-/// Optional destination port filter, 1-65535.
-fn parse_port_filter(
-    params: &HashMap<String, String>,
-    field: &str,
-) -> Result<Option<u16>, ApiError> {
-    let Some(raw) = params.get(field) else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::invalid_argument(
-            field,
-            format!("{field} must not be empty"),
-        ));
-    }
-    trimmed.parse::<u16>().map(Some).map_err(|_| {
-        ApiError::invalid_argument(
-            field,
-            format!("{field} must be an integer between 0 and 65535"),
-        )
-    })
 }
 
 fn validate_range(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Result<(), ApiError> {
