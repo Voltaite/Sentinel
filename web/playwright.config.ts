@@ -20,6 +20,7 @@ export default defineConfig({
 	use: {
 		browserName: 'chromium',
 		headless: true,
+		timezoneId: 'America/New_York',
 		trace: 'retain-on-failure',
 		screenshot: 'only-on-failure',
 		video: 'off',

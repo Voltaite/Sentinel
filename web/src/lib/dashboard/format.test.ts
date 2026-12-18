@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { DashboardWorkbench } from '../api/client';
 import {
@@ -143,19 +143,63 @@ describe('dashboard value formatting', () => {
 		expect(bucketLabel(42)).toBe('42 秒');
 
 		const iso = '2026-12-16T03:04:05.123456Z';
-		expect(formatBucketAxis(iso, 60)).toBe('03:04');
-		expect(formatBucketAxis(iso, 900)).toBe('03:04');
-		expect(formatBucketAxis(iso, 3600)).toBe('12-16 03:04');
-		expect(formatBucketAxis(iso, 21600)).toBe('12-16 03:04');
+		expect(formatBucketAxis(iso, 60)).toBe('11:04');
+		expect(formatBucketAxis(iso, 900)).toBe('11:04');
+		expect(formatBucketAxis(iso, 3600)).toBe('12-16 11:04');
+		expect(formatBucketAxis(iso, 21600)).toBe('12-16 11:04');
 		expect(formatBucketAxis(iso, 86400)).toBe('12-16');
 		expect(formatBucketAxis(iso, 604800)).toBe('2026-12-16');
 		expect(formatBucketAxis('bad', 3600)).toBe('bad');
 	});
 
-	it('formats dashboard timestamps in UTC and shows an em dash for bad values', () => {
+	it('computes bucket axis labels across Beijing day/year boundaries', () => {
+		const late = '2026-12-31T16:00:00Z';
+		expect(formatBucketAxis(late, 60)).toBe('00:00');
+		expect(formatBucketAxis(late, 3600)).toBe('01-01 00:00');
+		expect(formatBucketAxis(late, 86400)).toBe('01-01');
+		expect(formatBucketAxis(late, 604800)).toBe('2027-01-01');
+	});
+
+	it('formats dashboard timestamps in Beijing time and shows an em dash for bad values', () => {
 		expect(formatDashboardTime(null)).toBe('—');
 		expect(formatDashboardTime(undefined)).toBe('—');
 		expect(formatDashboardTime('nope')).toBe('—');
-		expect(formatDashboardTime('2026-12-16T03:04:05Z')).toBe('2026-12-16 03:04:05 UTC');
+		expect(formatDashboardTime('2026-12-16T03:04:05Z')).toBe('2026-12-16 11:04:05');
 	});
+});
+
+describe('dashboard time timezone independence', () => {
+	const originalTz = process.env.TZ;
+
+	afterEach(() => {
+		if (originalTz === undefined) {
+			delete process.env.TZ;
+		} else {
+			process.env.TZ = originalTz;
+		}
+	});
+
+	const hostOffsets: Record<string, number> = {
+		UTC: 0,
+		'America/New_York': 300,
+		'Asia/Tokyo': -540
+	};
+
+	for (const tz of ['UTC', 'America/New_York', 'Asia/Tokyo']) {
+		it(`formats axis labels and timestamps identically under TZ=${tz}`, () => {
+			process.env.TZ = 'UTC';
+			const utcOffset = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();
+			expect(utcOffset).toBe(0);
+			process.env.TZ = tz;
+			const offset = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();
+			expect(offset).toBe(hostOffsets[tz]);
+			if (tz !== 'UTC') expect(offset).not.toBe(utcOffset);
+
+			const iso = '2026-12-16T03:04:05.123456Z';
+			expect(formatBucketAxis(iso, 3600)).toBe('12-16 11:04');
+			expect(formatBucketAxis('2026-12-31T16:00:00Z', 604800)).toBe('2027-01-01');
+			expect(formatDashboardTime(iso)).toBe('2026-12-16 11:04:05');
+			expect(formatDashboardTime('2026-12-16T11:04:05')).toBe('—');
+		});
+	}
 });

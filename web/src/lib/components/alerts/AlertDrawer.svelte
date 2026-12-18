@@ -784,7 +784,7 @@
 							/>
 						</label>
 						<label class="block text-xs">
-							<span class="text-slate-500">过期时间（可选，留空永不过期）</span>
+							<span class="text-slate-500">过期时间（可选，留空永不过期，北京时间（UTC+8））</span>
 							<input
 								type="datetime-local"
 								step="1"

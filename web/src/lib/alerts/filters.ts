@@ -1,4 +1,8 @@
 import type { AlertFilterQuery, AlertItem } from '../api/client';
+import {
+	formatShanghaiDateTimeLocal,
+	parseShanghaiDateTimeLocal
+} from '../utils/format';
 import { alertKey } from './format';
 
 /** Filter model mirrored 1:1 in the URL query string with the backend's names. */
@@ -530,22 +534,23 @@ export function countMatchingAlerts(alerts: AlertItem[], filters: AlertFilters):
 	return count;
 }
 
-/** RFC 3339 → value for `<input type="datetime-local" step="1">` (local time). */
+/**
+ * RFC 3339 → value for `<input type="datetime-local" step="1">`, showing the
+ * instant as Beijing time (Asia/Shanghai, UTC+8).
+ */
 export function rfc3339ToLocalInput(value: string): string {
 	if (!value) return '';
-	const date = new Date(value);
-	if (Number.isNaN(date.getTime())) return '';
-	const pad = (part: number) => String(part).padStart(2, '0');
-	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-		date.getHours()
-	)}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+	return formatShanghaiDateTimeLocal(value);
 }
 
-/** `<input type="datetime-local">` value (local time) → RFC 3339 UTC. */
+/**
+ * `<input type="datetime-local">` value → RFC 3339 UTC. The naive value is
+ * interpreted as Beijing time (Asia/Shanghai, UTC+8); invalid input returns ''.
+ */
 export function localInputToRfc3339(value: string): string {
 	if (!value) return '';
-	const date = new Date(value);
-	if (Number.isNaN(date.getTime())) return '';
+	const date = parseShanghaiDateTimeLocal(value);
+	if (!date) return '';
 	return date.toISOString();
 }
 

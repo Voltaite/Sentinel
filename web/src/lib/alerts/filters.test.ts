@@ -376,10 +376,47 @@ describe('time helpers', () => {
 
 	it('round-trips datetime-local through RFC 3339 and rejects invalid input', () => {
 		const iso = '2026-12-16T03:04:05.000Z';
+		expect(rfc3339ToLocalInput(iso)).toBe('2026-12-16T11:04:05');
+		expect(localInputToRfc3339('2026-12-16T11:04:05')).toBe(iso);
 		expect(localInputToRfc3339(rfc3339ToLocalInput(iso))).toBe(iso);
+		expect(rfc3339ToLocalInput('2026-12-31T16:00:00Z')).toBe('2027-01-01T00:00:00');
+		expect(localInputToRfc3339('2027-01-01T00:00:00')).toBe('2026-12-31T16:00:00.000Z');
+		expect(localInputToRfc3339('2024-02-29T00:00:00')).toBe('2024-02-28T16:00:00.000Z');
+		expect(localInputToRfc3339('2026-02-30T00:00:00')).toBe('');
+		expect(localInputToRfc3339('2026-02-29T00:00:00')).toBe('');
+		expect(localInputToRfc3339('2026-12-16T24:00:00')).toBe('');
 		expect(rfc3339ToLocalInput('')).toBe('');
 		expect(rfc3339ToLocalInput('bad')).toBe('');
 		expect(localInputToRfc3339('')).toBe('');
 		expect(localInputToRfc3339('bad')).toBe('');
+	});
+
+	it('keeps Beijing-time input conversion stable across host timezones', () => {
+		const originalTz = process.env.TZ;
+		const hostOffsets: Record<string, number> = {
+			UTC: 0,
+			'America/New_York': 300,
+			'Asia/Tokyo': -540
+		};
+		try {
+			process.env.TZ = 'UTC';
+			const utcOffset = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();
+			expect(utcOffset).toBe(0);
+			for (const tz of ['UTC', 'America/New_York', 'Asia/Tokyo']) {
+				process.env.TZ = tz;
+				const offset = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();
+				expect(offset).toBe(hostOffsets[tz]);
+				if (tz !== 'UTC') expect(offset).not.toBe(utcOffset);
+				expect(rfc3339ToLocalInput('2026-12-16T03:04:05.000Z')).toBe('2026-12-16T11:04:05');
+				expect(localInputToRfc3339('2026-12-16T11:04:05')).toBe('2026-12-16T03:04:05.000Z');
+				expect(rfc3339ToLocalInput('2026-12-16T11:04:05')).toBe('');
+			}
+		} finally {
+			if (originalTz === undefined) {
+				delete process.env.TZ;
+			} else {
+				process.env.TZ = originalTz;
+			}
+		}
 	});
 });

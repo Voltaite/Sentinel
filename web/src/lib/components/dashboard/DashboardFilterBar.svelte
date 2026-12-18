@@ -215,7 +215,7 @@
 
 	<div class="grid grid-cols-1 gap-2 border-t border-slate-100 pt-2 sm:grid-cols-2 xl:grid-cols-4">
 		<div class="flex min-w-0 flex-col gap-1 xl:col-span-2">
-			<span class="text-[11px] text-slate-500">时间范围预设（写入 URL 的 from / to）</span>
+			<span class="text-[11px] text-slate-500">时间范围预设（输入均为北京时间 UTC+8）</span>
 			<div class="flex flex-wrap gap-1">
 				{#each DASHBOARD_TIME_PRESETS as preset (preset.hours)}
 					<button
@@ -237,7 +237,7 @@
 		</div>
 
 		<label class="block min-w-0 text-xs">
-			<span class="text-slate-500">开始时间（from，本地时间）</span>
+			<span class="text-slate-500">开始时间（from，北京时间（UTC+8））</span>
 			<input
 				type="datetime-local"
 				step="1"

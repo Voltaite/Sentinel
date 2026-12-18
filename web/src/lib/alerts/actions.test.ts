@@ -172,9 +172,82 @@ describe('suppression forms', () => {
 			iso: null,
 			error: '过期时间格式无效'
 		});
+		expect(resolveSuppressionExpiry('2026-02-30T08:30:00')).toEqual({
+			iso: null,
+			error: '过期时间格式无效'
+		});
 		const valid = resolveSuppressionExpiry('2026-12-17T08:30:00');
 		expect(valid.error).toBeNull();
-		expect(valid.iso).toBe(new Date('2026-12-17T08:30:00').toISOString());
+		expect(valid.iso).toBe('2026-12-17T00:30:00.000Z');
+	});
+
+	it('converts datetime-local fallback in buildSuppressionRequest as Beijing time', () => {
+		const naive = buildSuppressionRequest({
+			match_type: 'tag',
+			match_value: 'c2',
+			reason: '',
+			expires_at: '2026-12-17T08:30:00'
+		});
+		expect(naive.expires_at).toBe('2026-12-17T00:30:00.000Z');
+		const rfc = buildSuppressionRequest({
+			match_type: 'tag',
+			match_value: 'c2',
+			reason: '',
+			expires_at: '2026-12-17T00:30:00Z'
+		});
+		expect(rfc.expires_at).toBe('2026-12-17T00:30:00.000Z');
+		expect(() =>
+			buildSuppressionRequest({
+				match_type: 'tag',
+				match_value: 'c2',
+				reason: '',
+				expires_at: '2026-02-30T00:00:00'
+			})
+		).toThrow('过期时间格式无效');
+		expect(() =>
+			buildSuppressionRequest({
+				match_type: 'tag',
+				match_value: 'c2',
+				reason: '',
+				expires_at: 'not-a-date'
+			})
+		).toThrow('过期时间格式无效');
+		expect(() =>
+			buildSuppressionRequest(
+				{ match_type: 'tag', match_value: 'c2', reason: '', expires_at: '' },
+				'not-a-date'
+			)
+		).toThrow('过期时间格式无效');
+	});
+
+	it('is independent of the host timezone for datetime-local conversion', () => {
+		const originalTz = process.env.TZ;
+		const hostOffsets: Record<string, number> = {
+			UTC: 0,
+			'America/New_York': 300,
+			'Asia/Tokyo': -540
+		};
+		try {
+			process.env.TZ = 'UTC';
+			const utcOffset = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();
+			expect(utcOffset).toBe(0);
+			for (const tz of ['UTC', 'America/New_York', 'Asia/Tokyo']) {
+				process.env.TZ = tz;
+				const offset = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();
+				expect(offset).toBe(hostOffsets[tz]);
+				if (tz !== 'UTC') expect(offset).not.toBe(utcOffset);
+				expect(resolveSuppressionExpiry('2026-12-17T08:30:00')).toEqual({
+					iso: '2026-12-17T00:30:00.000Z',
+					error: null
+				});
+			}
+		} finally {
+			if (originalTz === undefined) {
+				delete process.env.TZ;
+			} else {
+				process.env.TZ = originalTz;
+			}
+		}
 	});
 
 	it('builds the POST body and trims values', () => {

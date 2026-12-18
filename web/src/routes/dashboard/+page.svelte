@@ -321,7 +321,7 @@
 			class="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-500 shadow-sm"
 		>
 			<span>
-				有效窗口（UTC）：
+				有效窗口（北京时间）：
 				<span class="font-mono text-slate-700">
 					{formatDashboardTime(dashboard.window.from)} – {formatDashboardTime(dashboard.window.to)}
 				</span>
@@ -344,6 +344,7 @@
 					查询于 <span class="font-mono text-slate-700">{formatDashboardTime(loadedAt)}</span>
 				</span>
 			{/if}
+			<span class="text-slate-400">时间均为北京时间（UTC+8）</span>
 		</div>
 
 		<DashboardWorkbench workbench={dashboard.workbench} />

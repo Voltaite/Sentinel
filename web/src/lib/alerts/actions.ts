@@ -5,6 +5,7 @@ import {
 	type AlertStateStatus,
 	type SuppressionMatchType
 } from '../api/client';
+import { parseShanghaiDateTimeLocal } from '../utils/format';
 import { parseRfc3339Ms } from './filters';
 
 export const NOTE_MAX_BYTES = 4096;
@@ -98,11 +99,11 @@ export interface SuppressionRequestPayload {
 	expires_at: string | null;
 }
 
-const DATETIME_LOCAL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
-
 /**
- * Validate and convert the raw `<input type="datetime-local">` value. An
- * unparseable non-empty value is an error, never a silent "never expires".
+ * Validate and convert the raw `<input type="datetime-local">` value, which is
+ * interpreted as Beijing time (Asia/Shanghai, UTC+8), to a UTC ISO string. An
+ * unparseable or calendar-invalid non-empty value is an error, never a silent
+ * "never expires".
  */
 export function resolveSuppressionExpiry(rawLocal: string): {
 	iso: string | null;
@@ -110,11 +111,8 @@ export function resolveSuppressionExpiry(rawLocal: string): {
 } {
 	const trimmed = rawLocal.trim();
 	if (!trimmed) return { iso: null, error: null };
-	if (!DATETIME_LOCAL_RE.test(trimmed)) {
-		return { iso: null, error: '过期时间格式无效' };
-	}
-	const date = new Date(trimmed);
-	if (Number.isNaN(date.getTime())) {
+	const date = parseShanghaiDateTimeLocal(trimmed);
+	if (!date) {
 		return { iso: null, error: '过期时间格式无效' };
 	}
 	return { iso: date.toISOString(), error: null };
@@ -143,10 +141,22 @@ export function buildSuppressionRequest(
 	const reason = form.reason.trim();
 	let expires: string | null = null;
 	if (expiresAtIso !== undefined) {
-		expires = expiresAtIso.trim() || null;
+		const trimmed = expiresAtIso.trim();
+		if (trimmed) {
+			if (parseRfc3339Ms(trimmed) === null) {
+				throw new Error('过期时间格式无效');
+			}
+			expires = trimmed;
+		}
 	} else if (form.expires_at.trim()) {
-		const parsed = new Date(form.expires_at.trim());
-		expires = Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+		const raw = form.expires_at.trim();
+		if (parseRfc3339Ms(raw) !== null) {
+			expires = new Date(raw).toISOString();
+		} else {
+			const parsed = parseShanghaiDateTimeLocal(raw);
+			if (!parsed) throw new Error('过期时间格式无效');
+			expires = parsed.toISOString();
+		}
 	}
 	return {
 		match_type: form.match_type,

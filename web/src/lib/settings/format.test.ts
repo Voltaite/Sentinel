@@ -104,10 +104,10 @@ describe('token formatting and validation', () => {
 		expect(tokenScopeMeta('read').label).toBe('只读（read）');
 		expect(tokenScopeMeta('write').label).toBe('读写（write）');
 		expect(tokenExpiryLabel(null)).toBe('永不过期');
-		expect(tokenExpiryLabel('2027-01-01T00:00:00Z')).toBe('2027-01-01 00:00:00 UTC');
+		expect(tokenExpiryLabel('2027-01-01T00:00:00Z')).toBe('2027-01-01 08:00:00');
 		expect(tokenLastUsedLabel({ last_used_at: null })).toBe('从未使用');
 		expect(tokenLastUsedLabel({ last_used_at: '2026-12-16T01:02:03Z' })).toBe(
-			'2026-12-16 01:02:03 UTC'
+			'2026-12-16 09:02:03'
 		);
 		expect(tokenCreatedNotice('ci')).toContain('只显示这一次');
 	});
