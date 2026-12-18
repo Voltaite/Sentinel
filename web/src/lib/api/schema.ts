@@ -1106,6 +1106,14 @@ export interface components {
             /** @description Suricata action (`allowed`, `blocked`, ...). */
             action: string;
             /**
+             * Format: int64
+             * @description Number of alerts with the same sensor, signature, source address and
+             *     destination address within the list request's `from`/`to` window
+             *     (all retained data when the window is omitted), including the alert
+             *     itself. Only present on alert list items.
+             */
+            alert_count?: number | null;
+            /**
              * @description Suricata alert id, stable across replays of the same capture. Rendered
              *     as a decimal string because the value is a full `u64` and JavaScript
              *     numbers lose precision above 2^53.
@@ -1123,6 +1131,11 @@ export interface components {
             assignee_id?: string | null;
             /** @description Suricata category (classtype). */
             category: string;
+            /**
+             * @description 告警分类的中文标签；未命中映射表或分类为空时为 `null`，前端回退英文原值。
+             * @example Web 应用攻击
+             */
+            category_zh?: string | null;
             /** @description Community ID flow hash. */
             community_id: string;
             /** @description Criticality of the asset the alert is about. */
@@ -1187,6 +1200,11 @@ export interface components {
              */
             signature_id: number;
             /**
+             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
+            /**
              * Format: int32
              * @description Source ASN; 0 when unknown.
              */
@@ -1208,11 +1226,12 @@ export interface components {
             /** @description Rule `tag` metadata values. */
             tags: string[];
             /**
-             * @description Effective triage status from SQLite `alert_state`; `open` when the
-             *     alert has never been triaged (matching `GET /alerts/{id}/state`).
-             * @example open
+             * @description Persistent triage state: `open`, `acknowledged`, `closed` or
+             *     `false_positive`; `None` when not enriched (e.g. SSE rows) or not
+             *     applicable (detail/list handlers fill the effective state, default
+             *     `open` when the alert has no stored state).
              */
-            triage_status: string;
+            triage_status?: string | null;
             /** @description Last triage change, RFC 3339; `null` when never triaged. */
             triage_updated_at?: string | null;
             /**
@@ -2530,6 +2549,11 @@ export interface components {
             severity: number;
             /** @description Rule description (`signature`). */
             signature: string;
+            /**
+             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
             /** @description Source address. */
             src_ip: string;
             /**

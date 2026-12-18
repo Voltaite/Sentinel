@@ -221,6 +221,7 @@ async fn effectiveness_aggregates_alerts_and_merges_the_rule_catalog() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let viewer = login(&app).await;
 

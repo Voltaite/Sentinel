@@ -302,6 +302,7 @@ async fn flows_and_events_filters_and_keyset_pagination_work_against_clickhouse(
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let viewer = login(&app).await;
 

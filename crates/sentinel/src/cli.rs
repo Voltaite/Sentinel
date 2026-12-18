@@ -2923,6 +2923,7 @@ mod tests {
                 role: Role::Admin,
                 disabled: false,
                 created_at: "2026-12-16T17:30:00.000Z".to_owned(),
+                updated_at: "2026-12-16T17:30:00.000Z".to_owned(),
             },
             auth::UserRecord {
                 id: "00000000-0000-7000-8000-000000000002".to_owned(),
@@ -2930,6 +2931,7 @@ mod tests {
                 role: Role::Viewer,
                 disabled: true,
                 created_at: "not-a-timestamp".to_owned(),
+                updated_at: "not-a-timestamp".to_owned(),
             },
         ];
 

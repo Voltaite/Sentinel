@@ -6177,13 +6177,21 @@
           "dst_asset",
           "asset_group",
           "criticality",
-          "pcap_ref",
-          "triage_status"
+          "pcap_ref"
         ],
         "properties": {
           "action": {
             "type": "string",
             "description": "Suricata action (`allowed`, `blocked`, ...)."
+          },
+          "alert_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Number of alerts with the same sensor, signature, source address and\ndestination address within the list request's `from`/`to` window\n(all retained data when the window is omitted), including the alert\nitself. Only present on alert list items.",
+            "minimum": 0
           },
           "alert_id": {
             "type": "string",
@@ -6208,6 +6216,14 @@
           "category": {
             "type": "string",
             "description": "Suricata category (classtype)."
+          },
+          "category_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "告警分类的中文标签；未命中映射表或分类为空时为 `null`，前端回退英文原值。",
+            "example": "Web 应用攻击"
           },
           "community_id": {
             "type": "string",
@@ -6309,6 +6325,14 @@
             "description": "Suricata signature id.",
             "minimum": 0
           },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
+          },
           "src_asn": {
             "type": "integer",
             "format": "int32",
@@ -6341,9 +6365,11 @@
             "description": "Rule `tag` metadata values."
           },
           "triage_status": {
-            "type": "string",
-            "description": "Effective triage status from SQLite `alert_state`; `open` when the\nalert has never been triaged (matching `GET /alerts/{id}/state`).",
-            "example": "open"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Persistent triage state: `open`, `acknowledged`, `closed` or\n`false_positive`; `None` when not enriched (e.g. SSE rows) or not\napplicable (detail/list handlers fill the effective state, default\n`open` when the alert has no stored state)."
           },
           "triage_updated_at": {
             "type": [
@@ -8885,6 +8911,14 @@
           "signature": {
             "type": "string",
             "description": "Rule description (`signature`)."
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           },
           "src_ip": {
             "type": "string",

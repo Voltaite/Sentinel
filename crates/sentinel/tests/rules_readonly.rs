@@ -178,6 +178,7 @@ async fn test_app(rules_dir: PathBuf) -> Router {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     })
 }
 

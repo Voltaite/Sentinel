@@ -1,7 +1,6 @@
 //! Alert list, detail, correlation groups, timeline and triage state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use axum::Extension;
@@ -16,7 +15,7 @@ use sqlx::Row;
 use utoipa::ToSchema;
 
 use crate::auth::{ClientIp, Principal};
-use crate::enrich::asset::{Asset, AssetService, canonical_ip, ipv6_range};
+use crate::enrich::asset::{Asset, AssetService, ipv6_range};
 use crate::labels::SignatureLabels;
 use crate::server::AppState;
 
@@ -4900,7 +4899,9 @@ mod tests {
             app_proto: "http".to_owned(),
             signature_id: 1,
             signature: "sig".to_owned(),
+            signature_zh: None,
             category: "cat".to_owned(),
+            category_zh: None,
             severity: 1,
             action: "allowed".to_owned(),
             event_type: "other".to_owned(),
@@ -4921,9 +4922,10 @@ mod tests {
             asset_group: String::new(),
             criticality: String::new(),
             pcap_ref: String::new(),
-            triage_status: "acknowledged".to_owned(),
+            triage_status: Some("acknowledged".to_owned()),
             assignee_id: Some("u-1".to_owned()),
             triage_updated_at: Some("2026-12-16T03:05:00.000Z".to_owned()),
+            alert_count: Some(1),
         };
         let report = AlertExportReport {
             exported_at: "2026-12-16T03:06:00.000000Z".to_owned(),

@@ -20,16 +20,17 @@ export function mergeTriageStates(
 	const next: Record<string, AlertState> = {};
 	for (const item of items) {
 		const prev = previous[item.alert_id];
+		const listStatus = item.triage_status ?? 'open';
 		const listUpdated = item.triage_updated_at ?? null;
 		const listAssignee = item.assignee_id ?? null;
 		const matches =
 			prev !== undefined &&
-			prev.status === item.triage_status &&
+			prev.status === listStatus &&
 			(prev.assignee_id ?? null) === listAssignee &&
 			(prev.updated_at ?? null) === listUpdated;
 		next[item.alert_id] = {
 			alert_id: item.alert_id,
-			status: item.triage_status,
+			status: listStatus,
 			assignee_id: listAssignee,
 			note: matches && prev ? (prev.note ?? null) : null,
 			updated_at: listUpdated,

@@ -89,6 +89,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     })
 }
 
@@ -843,6 +844,7 @@ async fn asset_profile_aggregates_match_clickhouse_and_alerts_filter() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let viewer = login(&app, "viewer1").await;
 

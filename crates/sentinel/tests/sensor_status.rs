@@ -434,6 +434,7 @@ async fn api_sensor_reports_off_mode_without_pcap_runtime() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
     });
     let response = app
         .oneshot(
