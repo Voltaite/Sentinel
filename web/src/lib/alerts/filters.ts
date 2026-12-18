@@ -15,6 +15,7 @@ export interface AlertFilters {
 	severity: number[];
 	event_type: string;
 	asset: string;
+	asset_name: string;
 	src_ip: string;
 	dst_ip: string;
 	dst_port: string;
@@ -40,6 +41,7 @@ export function emptyAlertFilters(): AlertFilters {
 		severity: [],
 		event_type: '',
 		asset: '',
+		asset_name: '',
 		src_ip: '',
 		dst_ip: '',
 		dst_port: '',
@@ -72,6 +74,8 @@ function parseSeverityList(raw: string | null | undefined): number[] {
 
 /** Maximum UTF-8 bytes of the `asset_group` filter value (backend limit). */
 export const MAX_ASSET_GROUP_BYTES = 256;
+/** Maximum UTF-8 bytes of the single exact `asset_name` filter value. */
+export const MAX_ASSET_NAME_FILTER_BYTES = 1024;
 
 function parseIpv4Parts(value: string): number[] | null {
 	const parts = value.split('.');
@@ -204,6 +208,7 @@ export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
 		severity: parseSeverityList(filters.severity.join(',')),
 		event_type: cleanText(filters.event_type),
 		asset: cleanText(filters.asset),
+		asset_name: cleanText(filters.asset_name),
 		src_ip: normalizeIpField(filters.src_ip),
 		dst_ip: normalizeIpField(filters.dst_ip),
 		dst_port: normalizePortField(filters.dst_port),
@@ -223,6 +228,7 @@ export function parseAlertFilters(input: URLSearchParams | string): AlertFilters
 		severity: parseSeverityList(params.get('severity')),
 		event_type: params.get('event_type') ?? '',
 		asset: params.get('asset') ?? '',
+		asset_name: params.get('asset_name') ?? '',
 		src_ip: params.get('src_ip') ?? '',
 		dst_ip: params.get('dst_ip') ?? '',
 		dst_port: params.get('dst_port') ?? '',
@@ -243,6 +249,7 @@ export function serializeAlertFilters(filters: AlertFilters): URLSearchParams {
 		['severity', parseSeverityList(filters.severity.join(',')).join(',')],
 		['event_type', cleanText(filters.event_type)],
 		['asset', cleanText(filters.asset)],
+		['asset_name', cleanText(filters.asset_name)],
 		['src_ip', normalizeIpField(filters.src_ip)],
 		['dst_ip', normalizeIpField(filters.dst_ip)],
 		['dst_port', normalizePortField(filters.dst_port)],
@@ -266,6 +273,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	const severity = params.get('severity');
 	const eventType = params.get('event_type');
 	const asset = params.get('asset');
+	const assetName = params.get('asset_name');
 	const srcIp = params.get('src_ip');
 	const dstIp = params.get('dst_ip');
 	const dstPort = params.get('dst_port');
@@ -279,6 +287,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	if (severity) query.severity = severity;
 	if (eventType) query.event_type = eventType;
 	if (asset) query.asset = asset;
+	if (assetName) query.asset_name = assetName;
 	if (srcIp) query.src_ip = srcIp;
 	if (dstIp) query.dst_ip = dstIp;
 	if (dstPort) query.dst_port = dstPort;
@@ -423,6 +432,13 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 		if (tokens.length === 0) return '资产筛选不能为空';
 		if (tokens.length > MAX_FILTER_VALUES) return `资产筛选最多 ${MAX_FILTER_VALUES} 个`;
 	}
+	const assetNameRaw = cleanText(filters.asset_name);
+	if (assetNameRaw) {
+		const bytes = new TextEncoder().encode(assetNameRaw).length;
+		if (bytes > MAX_ASSET_NAME_FILTER_BYTES) {
+			return `资产名称筛选过长（按 UTF-8 最多 ${MAX_ASSET_NAME_FILTER_BYTES} 字节）`;
+		}
+	}
 
 	const srcIpRaw = cleanText(filters.src_ip);
 	if (srcIpRaw && normalizeIpAddress(srcIpRaw) === null) {
@@ -488,6 +504,14 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
 	) {
 		return false;
 	}
+	const assetName = cleanText(filters.asset_name);
+	if (
+		assetName &&
+		alert.src_asset !== assetName &&
+		alert.dst_asset !== assetName
+	) {
+		return false;
+	}
 
 	const srcIpFilter = cleanText(filters.src_ip);
 	if (srcIpFilter) {
@@ -536,6 +560,7 @@ export function validateAlertQueryString(input: URLSearchParams | string): strin
 		['dst_ip', '目标 IP 不能为空'],
 		['dst_port', '目标端口不能为空'],
 		['asset_group', '资产组筛选不能为空'],
+		['asset_name', '资产名称筛选不能为空'],
 		['status', '处置状态不能为空']
 	] as const) {
 		const raw = params.get(field);

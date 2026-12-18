@@ -94,6 +94,9 @@ export type Asset = components['schemas']['AssetView'];
 export type AssetList = components['schemas']['AssetListResponse'];
 export type AssetInput = components['schemas']['AssetRequest'];
 export type AssetNetworkInput = components['schemas']['AssetNetworkRequest'];
+export type AssetProfile = components['schemas']['AssetProfileResponse'];
+export type AssetProfileAlert = components['schemas']['ProfileRecentAlert'];
+export type AssetProfileWindow = components['schemas']['AssetProfileWindow'];
 export type SettingsSummary = components['schemas']['SettingsResponse'];
 /** Partial desired-state body accepted by `PATCH`/`PUT /api/v1/settings`. */
 export type SettingsPatch = Partial<components['schemas']['SettingsPatch']>;
@@ -383,6 +386,8 @@ export interface AlertFilterQuery {
 	event_type?: string;
 	/** One asset name or a comma-separated list (src_asset or dst_asset). */
 	asset?: string;
+	/** Single exact asset name (commas kept as part of the name). */
+	asset_name?: string;
 	/** Exact source IP address (IPv4 or IPv6). */
 	src_ip?: string;
 	/** Exact destination IP address (IPv4 or IPv6). */
@@ -1126,9 +1131,61 @@ export async function getRuleVersionDiff(
 
 // --- Assets endpoints -------------------------------------------------------
 
-/** `GET /api/v1/assets`: every asset with its networks, ordered by name. */
-export async function listAssets(client: Client<paths> = api): Promise<AssetList> {
-	const { data, error, response } = await client.GET('/api/v1/assets');
+/** Keyset pagination and search options for `GET /api/v1/assets`. */
+export interface AssetListOptions {
+	/** Page size, 1-500 (backend default 50). */
+	limit?: number;
+	/** Opaque `next_cursor` from the previous page. */
+	cursor?: string;
+	/** Case-insensitive substring search; empty/whitespace means no search. */
+	q?: string;
+}
+
+/** Window options for `GET /api/v1/assets/{id}/profile`. */
+export interface AssetProfileOptions {
+	/** Window length in days, 1-180 (backend default 30); not combined with from/to. */
+	days?: number;
+	/** Inclusive lower bound, RFC 3339. */
+	from?: string;
+	/** Exclusive upper bound, RFC 3339. */
+	to?: string;
+}
+
+/** `GET /api/v1/assets`: assets with networks, ordered by (name, id). */
+export async function listAssets(
+	options: AssetListOptions = {},
+	client: Client<paths> = api
+): Promise<AssetList> {
+	const query: NonNullable<
+		paths['/api/v1/assets']['get']['parameters']['query']
+	> = {};
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor) query.cursor = options.cursor;
+	if (options.q) query.q = options.q;
+	const { data, error, response } = await client.GET('/api/v1/assets', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/assets/{id}/profile`: asset info plus alert/event aggregates. */
+export async function getAssetProfile(
+	id: string,
+	options: AssetProfileOptions = {},
+	client: Client<paths> = api
+): Promise<AssetProfile> {
+	const query: NonNullable<
+		paths['/api/v1/assets/{id}/profile']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	const { data, error, response } = await client.GET('/api/v1/assets/{id}/profile', {
+		params: { path: { id }, query }
+	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
 	}

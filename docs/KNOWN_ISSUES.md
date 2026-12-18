@@ -376,7 +376,57 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 4.4 资产与告警筛选/详情限制（限制/部分延期）
 
 - **现状**：
-  - `GET /api/v1/assets` 无分页参数，页面一次返回全部资产；
+  - `GET /api/v1/assets` 流影切片 5 已补 keyset 分页与搜索：按 `(name, id)` 升序，
+    `limit` 默认 50、范围 1-500，`cursor` 为上一页 `next_cursor`
+    （`hex(name):hex(id)`，名称/id 含冒号与 UTF-8 不歧义，≤2048 字节）；响应保持
+    `items` 并新增可选 `next_cursor`，不返回 `total`（避免搜索时全表 `COUNT(*)`）。
+    `q` 匹配 name/group/owner/tags 数组元素/description/网段 CIDR 与备注，大小写
+    不敏感（SQLite `LOWER`/`LIKE` 仅 ASCII 大小写折叠，非 ASCII 按原样匹配），
+    tags 经 `json_valid`+`json_each` 只匹配元素、不再把 `"`/`[`/`]` 当搜索文本；
+    `%`/`_`/`\` 转义为字面量且全部参数化；`q` 去除首尾空白后为空表示不搜索，上限
+    256 UTF-8 字节；非法/超长 `limit`/`cursor`/`q` 返回 400 对应 field；默认 50 条
+    与旧无参数调用兼容；`GET /api/v1/assets/{id}` 的 id/name 解析优先精确 id。
+    `/assets` 页面接入搜索、每页数量、上一页/下一页并同步 URL 的 `q`/`limit`/
+    `cursor`（前端预校验 `hex:hex` 游标与长度；非法参数显示“列表参数无效”错误态，
+    刷新按钮禁用，重置/搜索/改每页可清除错误恢复；使用 replaceState，不承诺浏览器
+    前进/后退保留分页；刷新停留在当前游标页），保留原有新增/编辑/删除/网段管理；
+    无 `total`，页面只显示本页数量与是否还有下一页。
+  - 新增只读 `GET /api/v1/assets/{id}/profile`（按 id 或名称，id 优先；viewer 可读，
+    资产不存在 404）：窗口支持 `days`（默认 30，1-180）或 `from`/`to`（RFC 3339，
+    最大 180 天且绝对范围 1970-01-01T00:00:00Z..2100-01-01T00:00:00Z），`days` 与
+    `from`/`to` 不可同时使用，非法 400；返回资产基本信息、有效窗口、各表 `retention`、
+    告警统计（总数、按严重级别、按方向源/目标、按事件类型最多 50 个、Top 10
+    签名、Top 10 目标端口、Top 10 目标地址、最近 20 条告警）与事件统计
+    （flows/dns/tls/http 总数及源/目标方向）。**口径**：
+    - 告警只按资产名称精确匹配 ClickHouse `alerts.src_asset` / `alerts.dst_asset`；
+      资产组用于返回与跳转链接（`/alerts?asset_group=`，按目标资产所属组、可能含
+      同组其他资产），不把同组其他资产的告警混入本资产画像；方向计数中一条告警
+      源/目标均为该资产时两边各计一次（面板注明重叠）。
+    - ClickHouse `flows`/`dns`/`tls`/`http` 表没有资产列，事件统计按资产配置的
+      网段做 IP 关联（`src_ip`/`dest_ip` 落在任一组网段区间内）；按 CIDR 排序、
+      去重规范化区间、跳过无效网段（warn）后最多使用前 64 个有效网段并返回
+      `truncated`；资产无网段时 `scope=no_asset_networks`，有网段但全部无效时
+      `scope=no_valid_asset_networks`，两者事件计数均为 0 且不查事件表。
+    - 各表 TTL 不一致：alerts 180 天、flows 14 天、dns/tls/http 90 天；响应
+      `retention` 返回这些保留期，窗口超过某表 TTL 时该表旧数据不可查，面板提示
+      “数据保留期…超出各表保留期的数据不可查”，不能把 180 天窗口内无事件误读为
+      一定没有发生。
+    - 画像全部 ClickHouse 查询参数化、带窗口条件；Top/最近/事件类型列表带 LIMIT，
+      分组聚合无 LIMIT 但结果受窗口与有限分组约束；7 条告警聚合并发执行、4 条
+      事件查询并发执行，事件查询用子查询把每个网段范围绑定只放一次（64 网段×4 表
+      仍有约 1024 个绑定，成本有界并与窗口扫描量成正比）；外层总预算取
+      `storage.clickhouse.operation_timeout_ms`；超时返回 503 `clickhouse is
+      unavailable`，网络错误沿用既有 503 固定文案，其它服务端错误 500 仅日志。
+    - 页面在资产卡片内展开画像面板（默认 30 天，可切 7/30/90/180 天），展示统计、
+      Top 列表、最近告警（标注最多 20 条）、事件口径与保留期；跳转 `/alerts` 的
+      资产链接使用单值精确 `asset_name`（资产名中的逗号不拆分）、资产组链接使用
+      `asset_group`，最近告警 `alert_id` 深链复用 `/alerts` 现有筛选语义；画像不
+      返回原始事件列表，不提供自定义窗口输入（除后端 `from`/`to`），不改变历史
+      告警富化结果。
+  - `/alerts`、`/alerts/timeseries`、`/dashboard` 新增单值精确筛选 `asset_name`
+    （≤1024 字节，不拆逗号，匹配 `src_asset`/`dst_asset` 完全相等）；原 `asset`
+    逗号列表语义保留不变。含逗号资产名（如 `web,db`）画像跳转/筛选一致性由
+    API + 前端 + 浏览器 E2E 覆盖。
   - `/alerts?q=` 接受但忽略；已补 `status` 筛选（`open`/`acknowledged`/`closed`/
     `false_positive`/`untriaged`）：无 `alert_state` 行的告警有效状态为 `open`，
     因此 `status=open` 含未处置告警，`untriaged` 仅匹配无行告警；`api/mod.rs`
@@ -448,18 +498,25 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - `asset_group` 网段匹配按组内网段任一命中，不做跨组重叠最长前缀；存量兜底
     （`dst_asset` 非空且行 `asset_group` 等于筛选组）在改名/移组后可能与当前资产
     表展示不一致（预期口径）；SSE 客户端匹配只能用告警行 `asset_group` 近似。
-- **影响**：大数据量资产/关联查看受限，筛选能力与 PLAN 有差异；状态筛选极大状态
-  集时 `/alerts` 单请求扫描/超时有界、`/timeseries` 状态筛选窗口内 10 万行上限；
-  不属于 180 天保留窗口的告警不能批量处置；脱敏不解码不透明 payload；详情原始数据
-  不如 EVE 完整（原始 EVE 走 `/raw` 与导出）；客户端实时匹配与后端资产表动态匹配
-  可能有细小差异。
+- **影响**：大数据量资产/关联查看受限，筛选能力与 PLAN 有差异；资产列表已可分页
+  搜索，但无 `total` 且搜索按名称/字段子串扫描 SQLite（大小写折叠仅 ASCII，tags
+  逐元素匹配）；画像单资产窗口最多 180 天、事件按网段 IP 关联且最多 64 个有效
+  网段，各表保留期不同（alerts 180d、flows 14d、dns/tls/http 90d）导致超 TTL
+  窗口旧数据不可得，同组其他资产告警不混入；画像每个请求并发跑 7 条告警聚合与
+  4 条事件查询，64 网段仍有有界绑定成本；状态筛选极大状态集时 `/alerts` 单请求
+  扫描/超时有界、`/timeseries` 状态筛选窗口内 10 万行上限；不属于 180 天保留
+  窗口的告警不能批量处置；脱敏不解码不透明 payload；详情原始数据不如 EVE 完整
+  （原始 EVE 走 `/raw` 与导出）；客户端实时匹配与后端资产表动态匹配可能有细小
+  差异。
 - **规避**：用 API 分页/筛选参数、时间窗口与敏感字段状态筛选缩小查询；大列表用
   自定义 from/to 或缩小时间窗（缓解无时间窗告警次数聚合成本）；关联/抑制/PCAP
-  完整列表可直接调 API；资产量很大时避免依赖全量页面；历史过期告警如需处置需先
-  确认其仍在 ClickHouse 保留窗口内。
-- **后续阶段**：后续按需补资产/抑制/PCAP 分页、同手法关联与更完整的原始 EVE 展示
-  （当前随导出/`/raw` 接口提供）；告警次数的默认时间窗、预聚合/物化视图或缓存
-  优化尚未实现。（非 P5 阻塞项）。
+  完整列表可直接调 API；资产量很大时避免依赖全量页面，资产画像需要精确事件口径
+  时给资产维护规范 CIDR，告警画像只按名称口径、单资产精确跳转用
+  `/alerts?asset_name=`（不拆逗号），组范围请走 `/alerts?asset_group=`；历史过期
+  告警如需处置需先确认其仍在 ClickHouse 保留窗口内。
+- **后续阶段**：后续按需补抑制/PCAP 分页、资产画像图表/自定义 from-to UI/更多
+  Top 指标与同手法关联、更完整的原始 EVE 展示（当前随导出/`/raw` 接口提供）；
+  告警次数的默认时间窗、预聚合/物化视图或缓存优化尚未实现。（非 P5 阻塞项）。
 
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
@@ -537,6 +594,12 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `tests/backup.rs` 的 14 张业务表/15 张总表种子与注释调整为 16/17，并同步
   文档与备份/恢复行数校验）、重新生成 `docs/openapi.json` 与
   `web/src/lib/api/schema.ts` 并重跑全套门禁。
+- **切片 5 说明**：资产分页/搜索与资产画像不新增迁移，主要改动
+  `api/assets.rs`、`enrich/asset.rs`（分页查询 helper）、`api/mod.rs`（路由/
+  OpenAPI）、`tests/assets.rs`、前端 `/assets`、`src/lib/assets/`、
+  `api/client.ts`、`api/schema.ts` 与文档；分支仍保留上述旧 main 迁移限制，
+  rebase 时保留 `web/src/routes/assets/+page.svelte` 的中文与现有时间格式化
+  （北京时间）及共享 labels 映射，重新生成 `docs/openapi.json` 与 `schema.ts`。
 - **后续阶段**：由所有流影切片完成后的统一 rebase 处理 F1。
 
 ### 4.6 设置页/前端测试与前端工程限制（延期/限制）
@@ -654,7 +717,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   状态不过滤外发（抑制过滤已实现但不看 triage 状态）。
 - 告警 `q` 忽略、SSE 水位+30s 宽限期等见 §2.5/§4.4。
 - 资产更新/告警富化按入库时当前资产表；改资产/组后历史行不回溯重写（`asset_group`
-  筛选有兜底，见 §4.4）。
+  筛选有兜底，见 §4.4）；资产画像告警按名称匹配历史行，改名后旧告警不回溯；
+  flows/dns/tls/http 无资产列，画像事件按当前资产网段 IP 关联，网段变更后旧事件
+  可能进入/离开画像（口径见 §4.4）。
 
 ## 7. 稳定性、容量与环境未验证项
 
@@ -753,7 +818,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端补齐筛选参数与 OpenAPI | 已处置（§4.1 仅余限制） |
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 流影切片 3 新增只读 `/rules/effectiveness`、`/rules/versions`、`/rules/versions/{version}`、`/rules/versions/{version}/diff` 与 `/rules` 有效性/版本历史页签；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径） | 版本历史/逐条 diff/有效性已落地；本地覆盖读写/源类型/游标分页/新页签提交的 E2E 仍延期（§4.2） |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
-| 资产与告警筛选（q 忽略/triage 状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏 raw EVE）；`q` 仍忽略、关联仍四组/200 上限、资产仍无分页 | 部分处置，其余仍延期（§4.4） |
+| 资产与告警筛选（q 忽略/triage 状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏 raw EVE）；切片 5 补 `GET /assets` keyset 分页/搜索与 `GET /assets/{id}/profile` 资产画像（告警按名称聚合，事件按网段 IP 关联）；`q`（告警列表）仍忽略、关联仍四组/200 上限、抑制/PCAP 仍无分页 | 部分处置，其余仍延期（§4.4） |
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |

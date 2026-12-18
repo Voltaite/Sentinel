@@ -118,6 +118,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
                 .put(assets::update_asset)
                 .delete(assets::delete_asset),
         )
+        .route("/assets/{id}/profile", get(assets::get_asset_profile))
         .route("/assets/{id}/networks", post(assets::add_network))
         .route(
             "/assets/{id}/networks/{network_id}",
@@ -834,6 +835,7 @@ impl Modify for SecurityAddon {
         suppressions::delete_suppression,
         assets::list_assets,
         assets::get_asset,
+        assets::get_asset_profile,
         assets::create_asset,
         assets::update_asset,
         assets::update_asset_patch,
@@ -935,6 +937,18 @@ impl Modify for SecurityAddon {
         assets::AssetNetworkView,
         assets::AssetRequest,
         assets::AssetNetworkRequest,
+        assets::AssetProfileResponse,
+        assets::AssetProfileWindow,
+        assets::AssetProfileAlerts,
+        assets::ProfileSeverityCount,
+        assets::ProfileEventTypeCount,
+        assets::ProfileSignatureItem,
+        assets::ProfilePortItem,
+        assets::ProfileTargetItem,
+        assets::ProfileRecentAlert,
+        assets::AssetProfileEvents,
+        assets::ProfileEventKindStats,
+        assets::ProfileRetention,
         audit::AuditListResponse,
         audit::AuditItem,
         settings::SettingsResponse,
@@ -1068,6 +1082,7 @@ mod tests {
             "/api/v1/suppressions/{id}",
             "/api/v1/assets",
             "/api/v1/assets/{id}",
+            "/api/v1/assets/{id}/profile",
             "/api/v1/assets/{id}/networks",
             "/api/v1/audit",
             "/api/v1/settings",
@@ -1170,6 +1185,21 @@ mod tests {
             assert!(
                 params.iter().any(|parameter| parameter["name"] == "status"),
                 "{path} missing status"
+            );
+        }
+        for path in [
+            "/api/v1/alerts",
+            "/api/v1/alerts/timeseries",
+            "/api/v1/dashboard",
+        ] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|parameter| parameter["name"] == "asset_name"),
+                "{path} missing asset_name"
             );
         }
         let timeseries_params = doc["paths"]["/api/v1/alerts/timeseries"]["get"]["parameters"]
@@ -1418,6 +1448,67 @@ mod tests {
                 "missing {method} {path}"
             );
         }
+
+        let asset_list_params = params_for("/api/v1/assets");
+        for name in ["limit", "cursor", "q"] {
+            assert!(
+                asset_list_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/assets missing {name}"
+            );
+        }
+        assert!(
+            doc["components"]["schemas"]["AssetListResponse"]["properties"]
+                .get("next_cursor")
+                .is_some(),
+            "AssetListResponse missing next_cursor"
+        );
+        let profile_params = params_for("/api/v1/assets/{id}/profile");
+        for name in ["days", "from", "to"] {
+            assert!(
+                profile_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/assets/{{id}}/profile missing {name}"
+            );
+        }
+        let days = profile_params
+            .iter()
+            .find(|parameter| parameter["name"] == "days")
+            .expect("profile days parameter");
+        assert_eq!(days["schema"]["minimum"], 1);
+        assert_eq!(days["schema"]["maximum"], 180);
+        for schema in [
+            "AssetProfileResponse",
+            "AssetProfileWindow",
+            "AssetProfileAlerts",
+            "ProfileSeverityCount",
+            "ProfileEventTypeCount",
+            "ProfileSignatureItem",
+            "ProfilePortItem",
+            "ProfileTargetItem",
+            "ProfileRecentAlert",
+            "AssetProfileEvents",
+            "ProfileEventKindStats",
+            "ProfileRetention",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing {schema}"
+            );
+        }
+        assert!(
+            doc["components"]["schemas"]["AssetProfileResponse"]["properties"]
+                .get("retention")
+                .is_some(),
+            "AssetProfileResponse missing retention"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["ProfileRecentAlert"]["properties"]["alert_id"]["type"],
+            "string",
+            "ProfileRecentAlert.alert_id must be a string"
+        );
     }
 
     #[test]

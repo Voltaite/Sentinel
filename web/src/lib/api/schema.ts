@@ -205,7 +205,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Every asset with its networks. */
+        /**
+         * Assets with their networks, keyset paginated and searchable.
+         * @description Ordered by `(name, id)` ascending. `q` matches name, group, owner, each
+         *     tags array element, description and network CIDR/note case-insensitively
+         *     (SQLite `LOWER`/`LIKE` ASCII case folding); whitespace-only `q` means no
+         *     search. `total` is not returned, so the endpoint never runs a full
+         *     `COUNT(*)` over the search.
+         */
         get: operations["list_assets"];
         put?: never;
         /** Create one asset (admin). */
@@ -271,6 +278,27 @@ export interface paths {
         post?: never;
         /** Remove a network from an asset (admin). */
         delete: operations["remove_network"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assets/{id}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Asset profile: basic info plus alert and event aggregates in a bounded
+         *     window, matched to the asset by exact `src_asset`/`dst_asset` name for
+         *     alerts and by configured networks for flow/DNS/TLS/HTTP events.
+         */
+        get: operations["get_asset_profile"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -392,9 +420,9 @@ export interface paths {
         /**
          * Dashboard aggregates for every cockpit module.
          * @description Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
-         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,
-         *     `dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility
-         *     parameter `q`) and reuses its parser and validator.
+         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,
+         *     `asset_name`, `src_ip`, `dst_ip`, `dst_port`, `asset_group`, and the
+         *     ignored compatibility parameter `q`) and reuses its parser and validator.
          */
         get: operations["get_dashboard"];
         put?: never;
@@ -1320,8 +1348,10 @@ export interface components {
         };
         /** @description `GET /api/v1/assets` response. */
         AssetListResponse: {
-            /** @description Assets ordered by name. */
+            /** @description Assets ordered by `(name, id)` ascending. */
             items: components["schemas"]["AssetView"][];
+            /** @description Cursor for the next page. Omitted on the last page. */
+            next_cursor?: string | null;
         };
         /** @description `POST /api/v1/assets/{id}/networks` body. */
         AssetNetworkRequest: {
@@ -1341,6 +1371,101 @@ export interface components {
             id: string;
             /** @description Operator note. */
             note?: string | null;
+        };
+        /**
+         * @description Alert aggregates for one asset in the profile window. Alerts are matched
+         *     by exact asset name in `alerts.src_asset` / `alerts.dst_asset`; the asset
+         *     group is returned on the asset and used for links but does not mix other
+         *     assets' alerts into this profile.
+         */
+        AssetProfileAlerts: {
+            /** @description Top event types (up to 50), ordered by count descending then name. */
+            by_event_type: components["schemas"]["ProfileEventTypeCount"][];
+            /** @description Counts grouped by severity, ascending severity. */
+            by_severity: components["schemas"]["ProfileSeverityCount"][];
+            /**
+             * Format: int64
+             * @description Matching alerts where `dst_asset` equals the asset name. An alert
+             *     where both ends match is counted in both source and destination counts.
+             */
+            destination_count: number;
+            /** @description Newest matching alerts (up to 20). */
+            recent: components["schemas"]["ProfileRecentAlert"][];
+            /**
+             * Format: int64
+             * @description Matching alerts where `src_asset` equals the asset name.
+             */
+            source_count: number;
+            /** @description Top destination ports (up to 10), ordered by count descending then port. */
+            top_ports: components["schemas"]["ProfilePortItem"][];
+            /** @description Top signatures (up to 10), ordered by count descending then signature id. */
+            top_signatures: components["schemas"]["ProfileSignatureItem"][];
+            /** @description Top destination addresses (up to 10), ordered by count descending then address. */
+            top_targets: components["schemas"]["ProfileTargetItem"][];
+            /**
+             * Format: int64
+             * @description Alerts where `src_asset` or `dst_asset` equals the asset name.
+             */
+            total: number;
+        };
+        /**
+         * @description Flow/DNS/TLS/HTTP event totals correlated to an asset's networks. These
+         *     tables have no asset columns in ClickHouse, so events are matched by IP
+         *     against the asset's configured CIDR networks (`src_ip`/`dest_ip`).
+         */
+        AssetProfileEvents: {
+            /** @description DNS totals. */
+            dns: components["schemas"]["ProfileEventKindStats"];
+            /** @description Flow totals. */
+            flows: components["schemas"]["ProfileEventKindStats"];
+            /** @description HTTP totals. */
+            http: components["schemas"]["ProfileEventKindStats"];
+            /**
+             * Format: int32
+             * @description Number of valid asset networks used for the IP correlation.
+             */
+            networks_used: number;
+            /**
+             * @description `asset_networks`, `asset_networks_truncated`, `no_asset_networks` or
+             *     `no_valid_asset_networks`.
+             */
+            scope: string;
+            /** @description TLS totals. */
+            tls: components["schemas"]["ProfileEventKindStats"];
+            /**
+             * @description True when the asset has more than 64 valid networks and only the first
+             *     64 (ordered by CIDR) were used.
+             */
+            truncated: boolean;
+        };
+        /** @description `GET /api/v1/assets/{id}/profile` response. */
+        AssetProfileResponse: {
+            /** @description Alert aggregates. */
+            alerts: components["schemas"]["AssetProfileAlerts"];
+            /** @description Asset basic info and networks. */
+            asset: components["schemas"]["AssetView"];
+            /** @description Event totals correlated by asset networks. */
+            events: components["schemas"]["AssetProfileEvents"];
+            /**
+             * @description ClickHouse retention per source; a window longer than a table's TTL
+             *     cannot return older rows from that table.
+             */
+            retention: components["schemas"]["ProfileRetention"];
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
+        };
+        /** @description Effective time window of an asset profile (UTC RFC 3339). */
+        AssetProfileWindow: {
+            /**
+             * @description Inclusive lower bound.
+             * @example 2026-11-18T00:00:00.000000Z
+             */
+            from: string;
+            /**
+             * @description Exclusive upper bound.
+             * @example 2026-12-18T00:00:00.000000Z
+             */
+            to: string;
         };
         /** @description `POST /api/v1/assets` and the body of `PUT`/`PATCH /api/v1/assets/{id}`. */
         AssetRequest: {
@@ -2107,6 +2232,179 @@ export interface components {
              * @description New `.pcap.zst` files written.
              */
             written_files: number;
+        };
+        /** @description Totals for one event table in the profile window. */
+        ProfileEventKindStats: {
+            /**
+             * Format: int64
+             * @description Events where `dest_ip` falls inside an asset network.
+             */
+            as_destination: number;
+            /**
+             * Format: int64
+             * @description Events where `src_ip` falls inside an asset network.
+             */
+            as_source: number;
+            /**
+             * Format: int64
+             * @description Events where `src_ip` or `dest_ip` falls inside an asset network.
+             */
+            total: number;
+        };
+        /** @description One event type bucket of an asset profile. */
+        ProfileEventTypeCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts with this event type.
+             */
+            count: number;
+            /** @description Sentinel event type (`scan_probe`, ...). */
+            event_type: string;
+        };
+        /** @description One top destination port of an asset profile. */
+        ProfilePortItem: {
+            /**
+             * Format: int64
+             * @description Matching alerts to this port.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dest_port: number;
+        };
+        /** @description One recent alert in an asset profile. */
+        ProfileRecentAlert: {
+            /** @description Suricata action. */
+            action: string;
+            /**
+             * @description Alert id as a decimal string.
+             * @example 1234567890123456789
+             */
+            alert_id: string;
+            /** @description Application protocol. */
+            app_proto: string;
+            /** @description Destination asset group as enriched on the alert. */
+            asset_group: string;
+            /** @description Signature category. */
+            category: string;
+            /** @description Criticality as enriched on the alert. */
+            criticality: string;
+            /** @description Destination address. */
+            dest_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dest_port: number;
+            /** @description Destination asset name as enriched on the alert. */
+            dst_asset: string;
+            /** @description Sentinel event type. */
+            event_type: string;
+            /** @description Transport protocol. */
+            proto: string;
+            /** @description Sensor that recorded the alert. */
+            sensor_id: string;
+            /**
+             * Format: int32
+             * @description Rule severity, 1 = high.
+             */
+            severity: number;
+            /** @description Suricata signature text. */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /** @description Source asset name as enriched on the alert. */
+            src_asset: string;
+            /** @description Source address (IPv4 without the `::ffff:` prefix). */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Source port.
+             */
+            src_port: number;
+            /** @description Event time, UTC, microsecond precision. */
+            ts: string;
+        };
+        /**
+         * @description ClickHouse TTL in days per source table used by the profile. A window
+         *     longer than a table's retention cannot return older rows from that table.
+         */
+        ProfileRetention: {
+            /**
+             * Format: int32
+             * @description `alerts` TTL in days.
+             */
+            alerts_days: number;
+            /**
+             * Format: int32
+             * @description `dns` TTL in days.
+             */
+            dns_days: number;
+            /**
+             * Format: int32
+             * @description `flows` TTL in days.
+             */
+            flows_days: number;
+            /**
+             * Format: int32
+             * @description `http` TTL in days.
+             */
+            http_days: number;
+            /**
+             * Format: int32
+             * @description `tls` TTL in days.
+             */
+            tls_days: number;
+        };
+        /** @description One severity bucket of an asset profile. */
+        ProfileSeverityCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts with this severity.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Suricata severity (1 = high).
+             */
+            severity: number;
+        };
+        /** @description One top signature of an asset profile. */
+        ProfileSignatureItem: {
+            /** @description Signature category. */
+            category: string;
+            /**
+             * Format: int64
+             * @description Matching alerts for the signature.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Lowest severity number (highest priority) seen for the signature.
+             */
+            severity: number;
+            /** @description Signature text. */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+        };
+        /** @description One top destination address of an asset profile. */
+        ProfileTargetItem: {
+            /**
+             * Format: int64
+             * @description Matching alerts to this address.
+             */
+            count: number;
+            /** @description Destination address (IPv4 without the `::ffff:` prefix). */
+            dest_ip: string;
         };
         /** @description One row of the recent event table. */
         RecentEvent: {
@@ -3839,6 +4137,8 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
                 /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
                 src_ip?: string;
                 /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
@@ -4002,6 +4302,8 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
                 /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
                 src_ip?: string;
                 /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
@@ -4672,20 +4974,36 @@ export interface operations {
     };
     list_assets: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page size, 1-500 (default 50) */
+                limit?: number;
+                /** @description Opaque `next_cursor` from the previous page (at most 2048 bytes) */
+                cursor?: string;
+                /** @description Case-insensitive substring search over name, group, owner, tags array elements, description and network CIDR/note (at most 256 UTF-8 bytes); trimmed, empty/whitespace means no search */
+                q?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Assets ordered by name */
+            /** @description Assets ordered by (name, id); items and optional next_cursor (omitted on the last page) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["AssetListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Authentication required */
@@ -5204,6 +5522,90 @@ export interface operations {
             };
         };
     };
+    get_asset_profile: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-180 (default 30); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to to - 30 days */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to now */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Asset id or name; an exact asset id match wins over a name match */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Asset profile. Alerts match exact src_asset/dst_asset name; flow/DNS/TLS/HTTP events correlate by IP against asset networks. Table retention is returned in `retention` (alerts 180d, flows 14d, dns/tls/http 90d), so a wider window cannot return rows older than each table's TTL */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetProfileResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such asset */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_audit: {
         parameters: {
             query?: {
@@ -5503,6 +5905,8 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
                 /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
                 src_ip?: string;
                 /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */

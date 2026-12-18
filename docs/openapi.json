@@ -106,6 +106,15 @@
             }
           },
           {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "src_ip",
             "in": "query",
             "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
@@ -403,6 +412,15 @@
             "name": "asset",
             "in": "query",
             "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
             "required": false,
             "schema": {
               "type": "string"
@@ -1450,15 +1468,58 @@
         "tags": [
           "assets"
         ],
-        "summary": "Every asset with its networks.",
+        "summary": "Assets with their networks, keyset paginated and searchable.",
+        "description": "Ordered by `(name, id)` ascending. `q` matches name, group, owner, each\ntags array element, description and network CIDR/note case-insensitively\n(SQLite `LOWER`/`LIKE` ASCII case folding); whitespace-only `q` means no\nsearch. `total` is not returned, so the endpoint never runs a full\n`COUNT(*)` over the search.",
         "operationId": "list_assets",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page (at most 2048 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring search over name, group, owner, tags array elements, description and network CIDR/note (at most 256 UTF-8 bytes); trimmed, empty/whitespace means no search",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Assets ordered by name",
+            "description": "Assets ordered by (name, id); items and optional next_cursor (omitted on the last page)",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2150,6 +2211,136 @@
         ]
       }
     },
+    "/api/v1/assets/{id}/profile": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Asset profile: basic info plus alert and event aggregates in a bounded\nwindow, matched to the asset by exact `src_asset`/`dst_asset` name for\nalerts and by configured networks for flow/DNS/TLS/HTTP events.",
+        "operationId": "get_asset_profile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id or name; an exact asset id match wins over a name match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-180 (default 30); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 180,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to to - 30 days",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to now",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Asset profile. Alerts match exact src_asset/dst_asset name; flow/DNS/TLS/HTTP events correlate by IP against asset networks. Table retention is returned in `retention` (alerts 180d, flows 14d, dns/tls/http 90d), so a wider window cannot return rows older than each table's TTL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "tags": [
@@ -2550,7 +2741,7 @@
           "dashboard"
         ],
         "summary": "Dashboard aggregates for every cockpit module.",
-        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,\n`dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility\nparameter `q`) and reuses its parser and validator.",
+        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,\n`asset_name`, `src_ip`, `dst_ip`, `dst_port`, `asset_group`, and the\nignored compatibility parameter `q`) and reuses its parser and validator.",
         "operationId": "get_dashboard",
         "parameters": [
           {
@@ -2611,6 +2802,15 @@
             "name": "asset",
             "in": "query",
             "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
             "required": false,
             "schema": {
               "type": "string"
@@ -6461,7 +6661,14 @@
             "items": {
               "$ref": "#/components/schemas/AssetView"
             },
-            "description": "Assets ordered by name."
+            "description": "Assets ordered by `(name, id)` ascending."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
           }
         }
       },
@@ -6508,6 +6715,181 @@
               "null"
             ],
             "description": "Operator note."
+          }
+        }
+      },
+      "AssetProfileAlerts": {
+        "type": "object",
+        "description": "Alert aggregates for one asset in the profile window. Alerts are matched\nby exact asset name in `alerts.src_asset` / `alerts.dst_asset`; the asset\ngroup is returned on the asset and used for links but does not mix other\nassets' alerts into this profile.",
+        "required": [
+          "total",
+          "source_count",
+          "destination_count",
+          "by_severity",
+          "by_event_type",
+          "top_signatures",
+          "top_ports",
+          "top_targets",
+          "recent"
+        ],
+        "properties": {
+          "by_event_type": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileEventTypeCount"
+            },
+            "description": "Top event types (up to 50), ordered by count descending then name."
+          },
+          "by_severity": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileSeverityCount"
+            },
+            "description": "Counts grouped by severity, ascending severity."
+          },
+          "destination_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts where `dst_asset` equals the asset name. An alert\nwhere both ends match is counted in both source and destination counts.",
+            "minimum": 0
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileRecentAlert"
+            },
+            "description": "Newest matching alerts (up to 20)."
+          },
+          "source_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts where `src_asset` equals the asset name.",
+            "minimum": 0
+          },
+          "top_ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfilePortItem"
+            },
+            "description": "Top destination ports (up to 10), ordered by count descending then port."
+          },
+          "top_signatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileSignatureItem"
+            },
+            "description": "Top signatures (up to 10), ordered by count descending then signature id."
+          },
+          "top_targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileTargetItem"
+            },
+            "description": "Top destination addresses (up to 10), ordered by count descending then address."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts where `src_asset` or `dst_asset` equals the asset name.",
+            "minimum": 0
+          }
+        }
+      },
+      "AssetProfileEvents": {
+        "type": "object",
+        "description": "Flow/DNS/TLS/HTTP event totals correlated to an asset's networks. These\ntables have no asset columns in ClickHouse, so events are matched by IP\nagainst the asset's configured CIDR networks (`src_ip`/`dest_ip`).",
+        "required": [
+          "scope",
+          "networks_used",
+          "truncated",
+          "flows",
+          "dns",
+          "tls",
+          "http"
+        ],
+        "properties": {
+          "dns": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "DNS totals."
+          },
+          "flows": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "Flow totals."
+          },
+          "http": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "HTTP totals."
+          },
+          "networks_used": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of valid asset networks used for the IP correlation.",
+            "minimum": 0
+          },
+          "scope": {
+            "type": "string",
+            "description": "`asset_networks`, `asset_networks_truncated`, `no_asset_networks` or\n`no_valid_asset_networks`."
+          },
+          "tls": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "TLS totals."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the asset has more than 64 valid networks and only the first\n64 (ordered by CIDR) were used."
+          }
+        }
+      },
+      "AssetProfileResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/assets/{id}/profile` response.",
+        "required": [
+          "asset",
+          "window",
+          "retention",
+          "alerts",
+          "events"
+        ],
+        "properties": {
+          "alerts": {
+            "$ref": "#/components/schemas/AssetProfileAlerts",
+            "description": "Alert aggregates."
+          },
+          "asset": {
+            "$ref": "#/components/schemas/AssetView",
+            "description": "Asset basic info and networks."
+          },
+          "events": {
+            "$ref": "#/components/schemas/AssetProfileEvents",
+            "description": "Event totals correlated by asset networks."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source; a window longer than a table's TTL\ncannot return older rows from that table."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
+          }
+        }
+      },
+      "AssetProfileWindow": {
+        "type": "object",
+        "description": "Effective time window of an asset profile (UTC RFC 3339).",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Inclusive lower bound.",
+            "example": "2026-11-18T00:00:00.000000Z"
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive upper bound.",
+            "example": "2026-12-18T00:00:00.000000Z"
           }
         }
       },
@@ -8002,6 +8384,313 @@
             "format": "int64",
             "description": "New `.pcap.zst` files written.",
             "minimum": 0
+          }
+        }
+      },
+      "ProfileEventKindStats": {
+        "type": "object",
+        "description": "Totals for one event table in the profile window.",
+        "required": [
+          "total",
+          "as_source",
+          "as_destination"
+        ],
+        "properties": {
+          "as_destination": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events where `dest_ip` falls inside an asset network.",
+            "minimum": 0
+          },
+          "as_source": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events where `src_ip` falls inside an asset network.",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events where `src_ip` or `dest_ip` falls inside an asset network.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileEventTypeCount": {
+        "type": "object",
+        "description": "One event type bucket of an asset profile.",
+        "required": [
+          "event_type",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts with this event type.",
+            "minimum": 0
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type (`scan_probe`, ...)."
+          }
+        }
+      },
+      "ProfilePortItem": {
+        "type": "object",
+        "description": "One top destination port of an asset profile.",
+        "required": [
+          "dest_port",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts to this port.",
+            "minimum": 0
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileRecentAlert": {
+        "type": "object",
+        "description": "One recent alert in an asset profile.",
+        "required": [
+          "alert_id",
+          "ts",
+          "sensor_id",
+          "src_ip",
+          "src_port",
+          "dest_ip",
+          "dest_port",
+          "proto",
+          "app_proto",
+          "signature_id",
+          "signature",
+          "category",
+          "severity",
+          "action",
+          "event_type",
+          "src_asset",
+          "dst_asset",
+          "asset_group",
+          "criticality"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Suricata action."
+          },
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as a decimal string.",
+            "example": "1234567890123456789"
+          },
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "asset_group": {
+            "type": "string",
+            "description": "Destination asset group as enriched on the alert."
+          },
+          "category": {
+            "type": "string",
+            "description": "Signature category."
+          },
+          "criticality": {
+            "type": "string",
+            "description": "Criticality as enriched on the alert."
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "dst_asset": {
+            "type": "string",
+            "description": "Destination asset name as enriched on the alert."
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type."
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that recorded the alert."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rule severity, 1 = high.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Suricata signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "src_asset": {
+            "type": "string",
+            "description": "Source asset name as enriched on the alert."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address (IPv4 without the `::ffff:` prefix)."
+          },
+          "src_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source port.",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC, microsecond precision."
+          }
+        }
+      },
+      "ProfileRetention": {
+        "type": "object",
+        "description": "ClickHouse TTL in days per source table used by the profile. A window\nlonger than a table's retention cannot return older rows from that table.",
+        "required": [
+          "alerts_days",
+          "flows_days",
+          "dns_days",
+          "tls_days",
+          "http_days"
+        ],
+        "properties": {
+          "alerts_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`alerts` TTL in days.",
+            "minimum": 0
+          },
+          "dns_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`dns` TTL in days.",
+            "minimum": 0
+          },
+          "flows_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`flows` TTL in days.",
+            "minimum": 0
+          },
+          "http_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`http` TTL in days.",
+            "minimum": 0
+          },
+          "tls_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`tls` TTL in days.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileSeverityCount": {
+        "type": "object",
+        "description": "One severity bucket of an asset profile.",
+        "required": [
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts with this severity.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata severity (1 = high).",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileSignatureItem": {
+        "type": "object",
+        "description": "One top signature of an asset profile.",
+        "required": [
+          "signature_id",
+          "signature",
+          "category",
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Signature category."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts for the signature.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Lowest severity number (highest priority) seen for the signature.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileTargetItem": {
+        "type": "object",
+        "description": "One top destination address of an asset profile.",
+        "required": [
+          "dest_ip",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts to this address.",
+            "minimum": 0
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address (IPv4 without the `::ffff:` prefix)."
           }
         }
       },

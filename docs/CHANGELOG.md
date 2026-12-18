@@ -2,6 +2,42 @@
 
 ## 未发布
 
+### 流影借鉴切片 5：资产分页/搜索与资产画像
+
+- 新增 `GET /api/v1/assets` keyset 分页与搜索：按 `(name, id)` 升序，`limit`
+  默认 50、最大 500，`cursor` 为上一页 `next_cursor`（`hex(name):hex(id)`，兼容
+  冒号/UTF-8 名称与 id，≤2048 字节）；响应保留 `items` 并新增可选 `next_cursor`，
+  不返回 `total`；`q` 对 name/group/owner/tags 数组元素/description/网段 CIDR 与
+  备注做大小写不敏感子串匹配（≤256 UTF-8 字节，`%`/`_`/`\` 转义、全部参数化，
+  空白 q 视为不搜索，tags 走 `json_each` 不匹配 JSON 标点）；非法/超长
+  `limit`/`cursor`/`q` 返回 400 带 field；默认无参数调用保持兼容；`get_asset`
+  id 优先于同名 name。
+- 新增只读 `GET /api/v1/assets/{id}/profile`：窗口 `days`（默认 30，1-180）或
+  `from`/`to`（最大 180 天，绝对范围 1970-01-01..2100-01-01），返回资产基本信息、
+  有效窗口、各表 `retention`（alerts 180 天、flows 14 天、dns/tls/http 90 天）、
+  告警总数/方向/严重级别/事件类型、Top 10 签名（`argMax` 取最新文本）/端口/目标
+  与最近 20 条告警；告警按资产名称精确匹配 `src_asset`/`dst_asset`（不混入同组
+  其他资产，方向重叠各计一次），flows/dns/tls/http 表无资产列，按资产网段 IP
+  关联（去重跳过无效后最多前 64 个有效网段并提示截断，无网段 `no_asset_networks`
+  与网段全无效 `no_valid_asset_networks` 明确零计数）；所有 ClickHouse 查询参数化
+  且带窗口条件，Top/最近列表带 LIMIT，7 条告警聚合与 4 条事件查询并发、事件子查询
+  减少网段绑定重复，外层总超时走既有 503 映射；资产不存在 404。
+- `/alerts`、`/alerts/timeseries`、`/dashboard` 新增单值精确筛选 `asset_name`
+  （≤1024 字节，不拆逗号，匹配 `src_asset`/`dst_asset` 完全相等）；原 `asset`
+  逗号列表语义不变；画像资产链接改用 `asset_name`，含逗号资产名不再误拆。
+- WebUI `/assets` 接入搜索、每页数量与上一页/下一页（`q`/`limit`/`cursor` 写入
+  URL，前端预校验 cursor/q 长度，非法参数错误态可通过重置/搜索/改每页恢复，
+  replaceState 刷新/分享恢复当前页）、保留资产 CRUD 与网段管理；修正 URL effect
+  untrack 与游标栈竞态；资产卡片可展开画像面板，展示告警/事件统计、口径与保留期、
+  Top 签名/端口/目标与最近告警，提供带窗口的
+  `/alerts?asset_name=`、`/alerts?asset_group=` 与 `alert_id` 深链；新增纯逻辑
+  单测、API 请求测试与 `e2e/specs/assets.spec.ts` 浏览器测试。
+- 同步 OpenAPI 契约、前端 TypeScript schema、`tests/api_surface.rs` 路由表、
+  `api/mod.rs` 契约断言；新增/扩展后端 SQLite 分页/搜索/游标/标签元素/默认 50 条
+  测试与独立 ClickHouse 库 live 画像聚合/截断/无效与 IPv6 网段/逗号资产告警筛选
+  一致性测试；更新 `KNOWN_ISSUES.md`、`USER.md`、`web/README.md`、`CONTEXT.md`。
+
+
 - 告警列表确认状态与告警次数：列表首屏展示持久 triage 状态（本地处置缓存优先，
   其次取列表接口 `triage_status`，缺失按 `open`），新增告警次数列（同一
   `sensor_id`+`signature_id`+`src_ip`+`dest_ip`，不含端口/协议/事件类型，仅按

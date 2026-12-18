@@ -23,8 +23,8 @@ use crate::server::AppState;
 use super::pcap::PcapItem;
 use super::{
     ApiError, Bind, bind_all, display_ip, parse_ip_filter, parse_limit, parse_list,
-    parse_port_filter, parse_text, parse_time, parse_u8_list, parse_u32_list, rfc3339,
-    serialize_u64_as_string, timed,
+    parse_port_filter, parse_text, parse_text_bounded, parse_time, parse_u8_list, parse_u32_list,
+    rfc3339, serialize_u64_as_string, timed,
 };
 
 /// How far back the alert detail lookup looks when the caller supplies
@@ -46,6 +46,8 @@ const TIMELINE_TABLE_LIMIT: u32 = 200;
 const MAX_FILTER_VALUES: usize = 100;
 /// Maximum length (UTF-8 bytes) of the single `asset_group` filter value.
 pub(crate) const MAX_ASSET_GROUP_BYTES: usize = 256;
+/// Maximum length (UTF-8 bytes) of the single exact `asset_name` filter value.
+const MAX_ASSET_NAME_FILTER_BYTES: usize = 1024;
 /// Maximum unique alert ids accepted by one batch state request.
 const MAX_BATCH_ALERT_IDS: usize = 200;
 /// Maximum triage state ids sent to ClickHouse in one `IN` list.
@@ -576,6 +578,9 @@ pub(crate) struct AlertFilters {
     pub(crate) severity: Vec<u8>,
     pub(crate) event_type: Vec<String>,
     pub(crate) asset: Vec<String>,
+    /// Exact single asset name matching `src_asset` or `dst_asset`; unlike
+    /// `asset`, commas are part of the name and never split into a list.
+    pub(crate) asset_name: Option<String>,
     /// Normalized (canonical) source address.
     pub(crate) src_ip: Option<String>,
     /// Normalized (canonical) destination address.
@@ -610,6 +615,7 @@ impl AlertFilters {
         check_filter_len("event_type", event_type.len())?;
         let asset = parse_list(params, "asset")?;
         check_filter_len("asset", asset.len())?;
+        let asset_name = parse_text_bounded(params, "asset_name", MAX_ASSET_NAME_FILTER_BYTES)?;
         let src_ip = parse_ip_filter(params, "src_ip")?;
         let dst_ip = parse_ip_filter(params, "dst_ip")?;
         let dst_port = parse_port_filter(params, "dst_port")?;
@@ -630,6 +636,7 @@ impl AlertFilters {
             severity,
             event_type,
             asset,
+            asset_name,
             src_ip,
             dst_ip,
             dst_port,
@@ -703,6 +710,11 @@ impl AlertFilters {
                 .collect::<Vec<_>>();
             binds.extend(values.clone());
             binds.extend(values);
+        }
+        if let Some(asset_name) = &self.asset_name {
+            conditions.push("(src_asset = ? OR dst_asset = ?)".to_owned());
+            binds.push(Bind::Text(asset_name.clone()));
+            binds.push(Bind::Text(asset_name.clone()));
         }
         if let Some(src_ip) = &self.src_ip {
             conditions.push("alerts.src_ip = toIPv6(?)".to_owned());
@@ -1070,6 +1082,7 @@ async fn load_state_statuses(
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
         ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
         ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("asset_name" = Option<String>, Query, description = "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value"),
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
@@ -1444,6 +1457,7 @@ async fn scan_alerts_with_status(
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
         ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
         ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("asset_name" = Option<String>, Query, description = "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value"),
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
@@ -4297,6 +4311,25 @@ mod tests {
         let error =
             AlertFilters::from_params(&params(&[("asset_group", &long_group)])).unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn asset_name_filter_is_exact_single_value() {
+        let filters = AlertFilters::from_params(&params(&[("asset_name", " web,db ")])).unwrap();
+        assert_eq!(filters.asset_name.as_deref(), Some("web,db"));
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        filters.push(&mut conditions, &mut binds);
+        assert_eq!(conditions, vec!["(src_asset = ? OR dst_asset = ?)"]);
+        assert_eq!(binds.len(), 2);
+
+        let error = AlertFilters::from_params(&params(&[("asset_name", "")])).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("asset_name"));
+        let error = AlertFilters::from_params(&params(&[("asset_name", "   ")])).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("asset_name"));
+        let long = "a".repeat(MAX_ASSET_NAME_FILTER_BYTES + 1);
+        let error = AlertFilters::from_params(&params(&[("asset_name", &long)])).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("asset_name"));
     }
 
     #[test]

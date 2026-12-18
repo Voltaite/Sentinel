@@ -32,6 +32,7 @@ describe('dashboard filter parameter reuse', () => {
 	const raw =
 		'q=ssh&from=2026-12-15T00:00:00Z&to=2026-12-16T00:00:00Z&sensor_id=sensor-a' +
 		'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1' +
+		'&asset_name=web%2Cdb' +
 		'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3Adb8%3A%3A10&dst_port=443&asset_group=dmz';
 
 	it('parses with the exact /alerts parser (same grammar and normalization)', () => {
@@ -45,6 +46,7 @@ describe('dashboard filter parameter reuse', () => {
 			severity: [1, 3],
 			event_type: 'scan_probe,brute_force',
 			asset: 'web-1',
+			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
 			dst_port: '443',
@@ -84,6 +86,7 @@ describe('dashboard filter parameter reuse', () => {
 			severity: [2, 1],
 			event_type: 'scan_probe',
 			asset: 'db-1',
+			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
 			dst_port: '443',
@@ -96,6 +99,7 @@ describe('dashboard filter parameter reuse', () => {
 			severity: '1,2',
 			event_type: 'scan_probe',
 			asset: 'db-1',
+			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
 			dst_port: '443',

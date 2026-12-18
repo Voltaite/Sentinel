@@ -8,6 +8,7 @@ import {
 	createAsset,
 	deleteAsset,
 	getAsset,
+	getAssetProfile,
 	getRuleSources,
 	getRulesStatus,
 	getSensor,
@@ -198,7 +199,7 @@ describe('assets endpoints', () => {
 			description: null
 		};
 
-		await listAssets(client);
+		await listAssets({}, client);
 		await getAsset('a-1', client);
 		await createAsset(body, client);
 		await updateAsset('a-1', body, client);
@@ -212,6 +213,81 @@ describe('assets endpoints', () => {
 		await expect(requestFrom(fetchMock, 2).clone().json()).resolves.toEqual(body);
 		await expect(requestFrom(fetchMock, 3).clone().json()).resolves.toEqual(body);
 		await expect(requestFrom(fetchMock, 4).clone().json()).resolves.toEqual(body);
+	});
+
+	it('sends asset list pagination/search and profile window parameters', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(jsonResponse({ items: [assetFixture], next_cursor: 'abc:1' }))
+			.mockResolvedValueOnce(
+				jsonResponse({
+					asset: assetFixture,
+					window: { from: '2026-11-18T00:00:00.000000Z', to: '2026-12-18T00:00:00.000000Z' },
+					retention: {
+						alerts_days: 180,
+						flows_days: 14,
+						dns_days: 90,
+						tls_days: 90,
+						http_days: 90
+					},
+					alerts: {
+						total: 0,
+						source_count: 0,
+						destination_count: 0,
+						by_severity: [],
+						by_event_type: [],
+						top_signatures: [],
+						top_ports: [],
+						top_targets: [],
+						recent: []
+					},
+					events: {
+						scope: 'no_asset_networks',
+						networks_used: 0,
+						truncated: false,
+						flows: { total: 0, as_source: 0, as_destination: 0 },
+						dns: { total: 0, as_source: 0, as_destination: 0 },
+						tls: { total: 0, as_source: 0, as_destination: 0 },
+						http: { total: 0, as_source: 0, as_destination: 0 }
+					}
+				})
+			);
+		const client = makeClient(fetchMock);
+
+		await expect(
+			listAssets({ limit: 20, cursor: 'abc:1', q: 'db 核心' }, client)
+		).resolves.toMatchObject({ next_cursor: 'abc:1' });
+		expect(requestUrl(requestFrom(fetchMock, 0))).toBe(
+			'/api/v1/assets?limit=20&cursor=abc%3A1&q=db%20%E6%A0%B8%E5%BF%83'
+		);
+
+		await expect(getAssetProfile('db-1', { days: 30 }, client)).resolves.toMatchObject({
+			window: { from: '2026-11-18T00:00:00.000000Z' }
+		});
+		expect(requestUrl(requestFrom(fetchMock, 1))).toBe('/api/v1/assets/db-1/profile?days=30');
+	});
+
+	it('maps profile 404/503 envelopes to ApiError', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(errorResponse(404, 'not_found', 'asset x was not found'))
+			.mockResolvedValueOnce(
+				errorResponse(503, 'unavailable', 'clickhouse is unavailable')
+			);
+		const client = makeClient(fetchMock);
+
+		await expect(getAssetProfile('x', {}, client)).rejects.toMatchObject({
+			status: 404,
+			code: 'not_found'
+		});
+		expect(requestUrl(requestFrom(fetchMock, 0))).toBe('/api/v1/assets/x/profile');
+
+		await expect(
+			getAssetProfile('x', { from: '2026-12-14T00:00:00Z', to: '2026-12-15T00:00:00Z' }, client)
+		).rejects.toMatchObject({ status: 503, code: 'unavailable' });
+		expect(requestUrl(requestFrom(fetchMock, 1))).toBe(
+			'/api/v1/assets/x/profile?from=2026-12-14T00%3A00%3A00Z&to=2026-12-15T00%3A00%3A00Z'
+		);
 	});
 
 	it('DELETE asset treats only 204 as success', async () => {
@@ -267,7 +343,7 @@ describe('assets endpoints', () => {
 			.mockResolvedValueOnce(jsonResponse(assetFixture, 201));
 		const client = makeClient(fetchMock, { getCsrfToken: () => 'csrf-token' });
 
-		await listAssets(client);
+		await listAssets({}, client);
 		expect(requestFrom(fetchMock, 0).headers.get('x-csrf-token')).toBeNull();
 
 		await createAsset({ name: 'db-1', asset_type: 'host' }, client);

@@ -566,7 +566,7 @@
   本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立源类型字段；任务状态
   为进程内状态，重启丢失。
 - **资产页 `/assets`**：`GET /api/v1/assets` 一次返回全部资产（后端无分页
-  参数），按后端顺序展示名称、类型、关键级别、group/owner/tags/description
+  参数；流影切片 5 已补 keyset 分页/搜索与资产画像，见文末），按后端顺序展示名称、类型、关键级别、group/owner/tags/description
   与网段；新增/编辑用 `POST /assets` 与 `PUT /assets/{id}`（`client.ts` 同时
   提供 `patchAsset` 覆盖 PATCH 别名），删除与移除网段均为两步确认，追加网段用
   `POST /assets/{id}/networks`，移除用
@@ -849,7 +849,7 @@
     显示“—”。P4 S2 已在后端补齐窗口 pps、EVE 延迟、磁盘目标、规则/告警与
     ClickHouse parts/磁盘字段；带宽、flow/stream memcap 仍为 `not_collected`，
     WebUI 传感器页尚未展示新增字段。
-  - **资产与告警筛选**：`GET /api/v1/assets` 无分页参数，页一次返回全部资产；
+  - **资产与告警筛选**：`GET /api/v1/assets` 无分页参数，页一次返回全部资产（流影切片 5 已补分页/搜索与画像，见文末）；
     `GET /api/v1/alerts` 的 `q` 接受但忽略（页面已注明）；没有按 triage 状态
     筛选的参数（S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`）；列表已通过
     `triage_status`/`alert_count` 展示持久状态与告警次数（见文末切片）；
@@ -1610,7 +1610,7 @@
 | 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端筛选参数与 OpenAPI 同步 | 已处置（见文末「流影借鉴 1」） |
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 后端契约未扩；P4 补规则失败告警、`rule_reload_failed` 可观测、源许可展示与 URLhaus 条款修正、规则回滚演练 | 仍延期；CLI/规则目录与 `rules rollback` 可用 |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | S2 后端 `/api/v1/sensor` 与 `sensor status` 补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置；页面消费与 u64 字符串化留后续 |
-| 资产与告警筛选（q 忽略/无 triage 状态筛选/关联四组上限 200） | S9 已补 `src_ip/dst_ip/dst_port/asset_group`；`q` 仍忽略、无 triage 状态筛选/分页、关联仍四组/200；`GET /assets` 无分页 | 部分处置；其余留后续按需 |
+| 资产与告警筛选（q 忽略/无 triage 状态筛选/关联四组上限 200） | S9 已补 `src_ip/dst_ip/dst_port/asset_group`；流影切片 5 补 `GET /assets` keyset 分页/搜索与 `GET /assets/{id}/profile` 资产画像；`q`（告警列表）仍忽略、关联仍四组/200、抑制/PCAP 无分页 | 部分处置；其余留后续按需 |
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 `/api/v1/users*` 与 `/settings → 用户` 页签，以及 `audit_log.details`（迁移 0006，脱敏 + 2048 字节上限）；P4 安全测试仍覆盖秘密不泄漏、弱口令与 `user reset` 撤销 | 已处置（剩余限制见 `KNOWN_ISSUES.md` §4.5） |
 | 设置页/前端测试（版本无分页/导入字节估算/无 DOM 组件单测/ECharts chunk/2 warning） | S8 补 Playwright 浏览器 E2E 与响应式/角色/设置全流程；DOM 组件单测仍缺、ECharts 全量 chunk、2 个 svelte-check 警告保留 | 浏览器 E2E 已处置；组件单测/打包优化留后续 |
 | 响应式断点 | S8 补 `wide:90rem`、五视口无横向滚动断言、驾驶舱 4/2×2/1 布局验收 | 已处置 |
@@ -2737,3 +2737,179 @@
     /api/v1/users` 返回全部用户；临时口令关闭提示后只能重新重置；details 上限
     2048 字节且多数既有写接口仍不填 details；开放模式匿名管理审计 actor 为空；
     未新增提交的 E2E spec（浏览器交互由上述临时冒烟覆盖）。
+
+## 流影借鉴 5：资产分页/搜索与资产画像
+
+- **后端 `GET /api/v1/assets` 分页/搜索（`crates/sentinel/src/api/assets.rs`、
+  `enrich/asset.rs`）**：
+  - 新增 `limit`（默认 50，1-500）、`cursor`（不透明 keyset 游标）与 `q`；排序
+    稳定为 `(name ASC, id ASC)`，游标 `hex(name):hex(id)`（名称/id 含冒号/UTF-8
+    安全，长度上限 2048 字节）；`q` 长度上限 256 UTF-8 字节。响应保留 `items` 并
+    新增可选 `next_cursor`（末页省略），不返回 `total`，避免搜索时全表
+    `COUNT(*)`；内部多取一条判断是否还有下一页。`assets.name` 有 UNIQUE 约束，
+    精确重名无法入库；keyset 仍以 `(name, id)` 元组比较，若将来放开唯一性或手工
+    改库出现同名/并列，按 id 继续分页不跳行不重复（测试以 limit=1/2/3 遍历全部
+    资产及含冒号/%/反斜杠/UTF-8 名称覆盖边界，并验证默认 50 条上限与 >50 资产
+    分页）。`AssetPageRequest::default()` 的 limit 为 50，service 对 0 回落 50、
+    超过 500 截断；`get_asset` 优先按 id 精确匹配，再按 name，避免名称等于另一
+    资产 id 时跨资产。
+  - 搜索在 SQLite 中匹配 `assets.name`、`asset_group`、`owner`、`tags` 的 JSON
+    数组元素（`json_valid` 保护后 `json_each` 逐元素匹配，不再把 `"`/`[`/`]`
+    等 JSON 标点当搜索文本）、`description` 与 `asset_networks.cidr`/`note`
+    （EXISTS 子查询，不产生重复行）；`LOWER(...) LIKE LOWER(?) ESCAPE '\'` 大小写
+    不敏感（SQLite 仅 ASCII 大小写折叠，非 ASCII 按原样匹配），`%`/`_`/`\` 在
+    Rust 侧转义且全部绑定参数；`q` trim 后为空/全空白表示不搜索；非法/过长
+    `limit`/`cursor`/`q` 返回 400 带对应 field，游标仅接受 `hex:hex` 形态，解码/
+    空值/奇数长度/多余分隔符/超长均拒绝且不泄漏内部错误。
+  - 共享 `AssetService` 仅抽出 `parse_asset_row`/`parse_network_row` 与
+    `list_assets_page`，原 `list_assets`（索引重建/CLI）行为与返回顺序不变；CRUD、
+    网段规范化/冲突校验与审计未改。
+- **后端 `GET /api/v1/assets/{id}/profile`（读权限，按 id 或名称，id 优先）**：
+  - 窗口参数：`days`（默认 30，1-180）或 `from`/`to`（RFC 3339，最多 180 天且
+    绝对范围限 `1970-01-01T00:00:00Z`–`2100-01-01T00:00:00Z`），`days` 与
+    `from`/`to` 互斥，非法 400（field=days/from/to）；响应含资产 `AssetView`、
+    有效 `window`、`retention`、`alerts`、`events`。
+  - `alerts` 只按名称精确匹配 ClickHouse `alerts.src_asset` / `alerts.dst_asset`
+    （字段核对：0001 有 src_asset/dst_asset/asset_group，0002 有 criticality），
+    资产组只用于响应与跳转，不把同组其他资产告警混入；方向计数中源/目标均为同一
+    资产时两边各计一次（面板注明重叠口径）；返回总数、源/目标计数、按严重级别、
+    按事件类型（最多 50 个）、Top 10 签名（签名/分类用 `argMax(..., ts)` 取最新
+    文本，严重级别取最小数字）、Top 10 目标端口、Top 10 目标地址与最近 20 条告警
+    （关键字段含 `alert_id` 字符串、五元组、签名/级别/动作/事件类型/富化资产字段）。
+  - `events`：`flows`/`dns`/`tls`/`http` 表无资产列（只有 IP 五元组等），按资产
+    网段做 IP 关联（`ipv6_range` 生成 `toIPv6(?)` 区间条件，`src_ip`/`dest_ip`
+    命中任一组网段）；按 CIDR 排序、去重规范化区间、跳过无效网段（warn）后最多
+    使用前 64 个有效网段并返回 `scope=asset_networks|asset_networks_truncated|
+    no_asset_networks|no_valid_asset_networks`、`networks_used`、`truncated`；
+    无网段/全部无效时直接零计数且不查事件表。每表返回 total/as_source/
+    as_destination。`retention` 返回各表 TTL（alerts 180 天、flows 14 天、
+    dns/tls/http 90 天），窗口超过保留期的数据不可查，面板与文档同步提示。
+  - 所有 SQL 动态部分只有固定条件/占位符，用户值全部参数化；所有查询带窗口条件，
+    Top/最近/事件类型列表带 LIMIT，按分组聚合查询无 LIMIT 但结果受窗口与有限
+    分组约束；7 条告警聚合查询并发、4 条事件查询并发；事件查询用子查询把
+    每个网段范围绑定只放一次（而不是 countIf+WHERE 重复四次），外层总预算
+    `storage.clickhouse.operation_timeout_ms`（超时 503 `clickhouse is
+    unavailable`），单查询 `timed` 沿用既有映射（网络错误 503 固定文案，其它服务端
+    错误 500 仅日志）；资产不存在 404，参数校验在查询前完成。
+- **告警筛选新增精确单值 `asset_name`（M3）**：`/alerts`、`/alerts/timeseries`、
+  `/dashboard` 共用 `AlertFilters` 新增 `asset_name`（`parse_text_bounded` 最长
+  1024 字节，不按逗号拆分），ClickHouse 谓词 `(src_asset = ? OR dst_asset = ?)`；
+  保留既有 `asset` 逗号列表语义不变。前端 `filters.ts` 解析/序列化/校验/SSE 匹配/
+  `AlertFilters` 输入框（精确资产名）与 OpenAPI/契约同步；画像跳转改用
+  `asset_name`，资产名含逗号不再误拆。
+- **前端 `/assets`（`web/src/routes/assets/+page.svelte`、
+  `lib/components/assets/AssetProfilePanel.svelte`、`lib/assets/listParams.ts`、
+  `lib/assets/profile.ts`、`api/client.ts`）**：
+  - 列表接入搜索框、每页数量（20/50/100 或解析到的自定义 1-500）、上一页/下一页
+    与 URL 同步（`q`/`limit`/`cursor`，`goto(..., {replaceState:true})` 与
+    `$app/state` `$page.url.search` 回填；使用 `replaceState` 不产生历史条目，
+    刷新/分享可恢复当前游标页，不承诺浏览器前进/后退保留分页状态；非法
+    `limit`/`cursor`（前端按 `hex:hex` 预校验）或过长 `q` 进入中文“列表参数无效”
+    错误态且不发请求，重置/搜索/改每页会清 `paramError` 并恢复；URL effect 在
+    untrack 中读取状态且不预写 `lastSeenSearch`，只在外部 URL 变化时重建游标栈，
+    goNext/goPrev 维护栈，避免异步 goto 竞态覆盖多页栈或发旧请求；刷新停留在
+    当前游标页，上一页在刷新后回到第一页）。无 `total`，页面显示本页数量/页码/
+    是否还有下一页；保留新增/编辑/删除/网段管理、只读/忙碌禁用与中文
+    loading/empty/error。
+  - 资产卡片“画像”展开 `AssetProfilePanel`：7/30/90/180 天切换（默认 30），调用
+    profile 接口展示统计、分布条、Top 签名/端口/目标、事件统计（含口径与各表
+    保留期提示）与最近告警（标注最多 20 条当前数量）；提供
+    `/alerts?asset_name=<exact name>&from=<window.from>&to=<window.to>`、
+    `asset_group=`（有分组时，文案注明按目标资产组可能含同组其他资产）与最近告警
+    `alert_id` 深链（含 sensor_id/asset_name/窗口，复用 `/alerts` 现有筛选解析与
+    deep link）。无新依赖、无 ECharts（简单 CSS 条），中文字段/标签复用现有
+    `severityBadge`/`eventTypeLabel`/`protocolLabel`/`formatTimestamp`/
+    `formatNumber`。
+- **契约与测试**：
+  - 更新 `ApiDoc`、`docs/openapi.json`、`web/src/lib/api/schema.ts`、
+    `tests/api_surface.rs` ROUTES 表与 `api/mod.rs` 契约断言（profile 路径、分页/
+    搜索参数、days 1-180、响应 schema/retention、next_cursor、ProfileRecentAlert.
+    alert_id 字符串、`asset_name` 参数）。
+  - 新增/更新 `crates/sentinel/tests/assets.rs`：SQLite 分页/搜索/标签逐元素/通配符
+    转义/大小写/空 q/SQL 注入字面量/q/cursor 长度与格式 400/创建更新后分页一致；
+    默认 50 条上限、UTF-8 名称分页；profile 401/404/参数 400（days 范围/互斥/
+    from>=to/超 180 天/1970–2100 绝对范围）/不可达 ClickHouse 503 固定文案/id
+    注入 404；`api/assets.rs` 6 项单测（游标 colon/Unicode/id 含冒号往返、非法与
+    超长游标、窗口默认/边界、64 网段截断/去重/无效跳过/IPv6、事件范围）；
+    `enrich/asset.rs` 单测（id 优先于同名 name、AssetPageRequest 默认 50）；
+    `api/alerts.rs` 单测（asset_name 精确单值/空/超长）；`assets` ignored live 测试
+    （独立库 `sentinel_ly_assets_test`，RAII drop guard）校验告警/事件聚合、保留期、
+    Top 排序、窗口外与同组其他资产隔离、`/alerts?asset_name=web-1` 与画像一致、
+    `asset_name=web%2Cdb` 逗号资产一致、按 id/仅 from 窗口/180 天、>64 网段截断、
+    无效 CIDR+IPv6 网段与事件关联、无网段/无有效网段区分。
+  - `sentinel-dev` 实测（复审修复后）：见本节末尾「复审修复验证」。
+  - 临时 `sentinel serve` + Playwright 冒烟与提交的 `web/e2e/specs/assets.spec.ts`
+    覆盖 M1 非法参数重置/搜索/改每页恢复、M2 limit=2 四页上下页/栈保持/无旧请求/
+    刷新、M3 含逗号资产画像跳转 `asset_name` 实际过滤；输出见「复审修复验证」。
+  - 已知边界：列表无 `total`；搜索按 SQLite `LIKE` ASCII 大小写折叠；profile 告警
+    只按名称口径（改名/旧行不回溯）、事件按当前资产网段 IP 关联且最多 64 个有效
+    网段；保留期不一致（alerts 180d、flows 14d、dns/tls/http 90d）由响应
+    `retention` 与面板提示；profile 只返回 Top/最近列表，不返回全量事件行，无图表；
+    面板只提供 7/30/90/180 天快捷窗口（后端已支持 `from`/`to`）；未做百万级资产/
+    告警性能基准。
+  - rebase 热点：未新增迁移；主要冲突可能在 `api/mod.rs`（路由/OpenAPI 列表）、
+    `api/alerts.rs`/`api/dashboard.rs`（alert 筛选参数）、
+    `web/src/lib/api/client.ts`、`schema.ts`、`docs/openapi.json`、
+    `web/src/routes/assets/+page.svelte`、`web/src/routes/alerts/+page.svelte`、
+    `web/src/lib/alerts/filters.ts`、`web/src/lib/assets/` 与文档末节；合并时保留
+    main 的中文标签/北京时间和 shared `formatTimestamp`，重新生成契约与 schema
+    并重跑前端/Rust 门禁。
+
+### 切片 5 复审修复验证（M1–M3 + minors）
+
+- **审查修复落点**：
+  - M1：`/assets` 参数错误态现在由 `load(true)`/applyQuery/reset 清除 `paramError`，
+    `manualRefresh` 在错误态禁用；搜索/改每页/重置都能从 `?limit=0` 或非法
+    `?cursor=...` 恢复；前端预校验 `hex:hex` 游标与 2048 字节上限、`q` 256 字节
+    上限，非法值直接进入 paramError（不再变成 loadError）。
+  - M2：URL effect 内 `untrack` 读取/修改状态，`lastSeenSearch` 只在 effect 观察
+    URL 时推进（不再预写）；`writeQueryToUrl` 不预写；分页栈只在 goNext/goPrev
+    维护，外部 URL 导航才用单游标重建；`load(initial, active)` 使用显式 query
+    传参，避免旧 URL 重跑或异步 goto 覆盖 3 页以上游标栈；`applyQuery` 统一清
+    错误并只发一次列表请求。
+  - M3：采用不破坏现有资产名的方案：`/alerts`、`/alerts/timeseries`、
+    `/dashboard` 新增单值精确 `asset_name`（`parse_text_bounded` ≤1024 字节，
+    不拆逗号，谓词 `(src_asset = ? OR dst_asset = ?)`）；原 `asset` 逗号列表
+    保留不变。前端 `filters.ts`（类型/解析/序列化/校验/SSE 匹配/输入框）、
+    `profile.ts` 跳转与 OpenAPI/契约同步；含逗号资产在 API live（`web,db`）与
+    浏览器 E2E（`db-1,web-1`，逗号拆分会命中种子 db-1/web-1 告警）均覆盖一致
+    筛选断言。
+  - minors：m1 文档改为“查询带窗口条件、Top/最近/事件类型带 LIMIT、分组聚合无
+    LIMIT 但结果有界”；m2 响应新增 `retention`（alerts 180d、flows 14d、
+    dns/tls/http 90d）且面板/文档提示；m3 `q` ≤256 字节、`cursor` ≤2048 字节，
+    profile 7 条告警聚合 `try_join!` 并发、4 条事件查询并发，事件查询改用子查询
+    让网段范围绑定只出现一次，新增 64 网段/无效 CIDR/去重/IPv6 单测与 live 断言；
+    m4 显式 `from`/`to` 限制在 1970-01-01T00:00:00Z..2100-01-01T00:00:00Z；m5 tags
+    改为 `json_valid` + `json_each` 逐元素匹配并测试 `"`/`[`/`]` 不匹配全量；
+    m6 前端 cursor 预校验；m7 游标改为 `hex(name):hex(id)`（id 含冒号安全），
+    `AssetPageRequest::default().limit=50` 且 service 对 0 回落 50/上限 500；
+    m8 `get_asset` 先按 id 再按 name 并补测试；m9 `argMax(signature, ts)`/
+    `argMax(category, ts)`；m10/m11 文案修正（最近告警最多 20 条、无有效网段 vs
+    未配置、方向重叠说明、资产组目标说明、reset 不声称前进/后退恢复），补齐
+    >50 默认 limit、UTF-8 名称分页、重复网段去重、cursor field、live 截断/无效/
+    IPv6/仅 from/按 id 与浏览器 3 页/非法参数重置测试。
+- **验证结果（`sentinel-dev`）**：
+  - 后端：`cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets
+    -- -D warnings`、`cargo test -p sentinel --lib -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories`（478 passed /
+    2 ignored / 1 filtered）、`cargo test -p sentinel --test api_surface -- --skip
+    reads_are_open_to_every_role_and_settings_are_admin_only`（9 passed / 1 ignored /
+    1 filtered）、`cargo test -p sentinel --test assets`（3 passed / 1 ignored）、
+    `assets --ignored` live（独立库 `sentinel_ly_assets_test`，guard drop，1 passed）、
+    `cargo test -p sentinel --test alerts_filters --test dashboard --test
+    consumer_enrich`（alerts_filters 1 passed / 1 ignored、dashboard 1 passed /
+    1 ignored、consumer_enrich 2 passed）、`bash scripts/openapi-check.sh` 均通过。
+  - 前端：`pnpm -C web lint`、`pnpm -C web check`（0 errors / 2 既有
+    `AlertDrawer.svelte` 警告）、`pnpm -C web test`（38 文件 / 380 tests passed）、
+    `pnpm -C web build` 通过。
+  - 浏览器 E2E：`SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=<从
+    测试服务器配置读取> pnpm -C web exec playwright test e2e/specs/assets.spec.ts`
+    在真实临时 `sentinel serve` + 独立 ClickHouse 库（`sentinel_p3_e2e_*`，
+    setup/teardown）通过：覆盖 `?limit=0`/`?cursor=bad` 重置与搜索/改每页恢复、
+    `limit=2` 多页上下页/游标栈/刷新/无旧请求、含逗号资产 `db-1,web-1` 画像跳转
+    `asset_name` 精确过滤（拆分会命中种子 db-1/web-1 告警，精确筛选为空）；
+    assets spec 1 passed（8.7s）且全量 E2E 13 passed（33.4s），临时进程/库/目录
+    已清理。
+- **未覆盖/边界**：未做百万级资产/告警性能基准；profile 仍只返回 Top/最近与
+  并发查询口径，不返回全量事件；E2E 新增了 assets 专用 spec，其他视口未单独跑
+  浏览器冒烟；既有环境失败用例仍按约定跳过未改。

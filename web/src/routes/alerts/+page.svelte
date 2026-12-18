@@ -106,6 +106,7 @@
 		| 'signature_id'
 		| 'event_type'
 		| 'asset'
+		| 'asset_name'
 		| 'src_ip'
 		| 'dst_ip'
 		| 'dst_port'
@@ -990,6 +991,18 @@
 					placeholder="asset（可逗号分隔）"
 					value={draft.asset}
 					oninput={(event) => onTextFilterInput('asset', event)}
+					onkeydown={handleFilterKeydown}
+				/>
+			</label>
+
+			<label class="block min-w-0 text-xs">
+				<span class="text-slate-500">精确资产名（asset_name，不拆逗号）</span>
+				<input
+					type="text"
+					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					placeholder="完全匹配 src_asset/dst_asset（可含逗号）"
+					value={draft.asset_name}
+					oninput={(event) => onTextFilterInput('asset_name', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>

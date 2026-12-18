@@ -62,8 +62,10 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
 - 筛选栏支持：时间预设（1h/24h/7d/30d）与自定义开始/结束时间（时间输入框按
   北京时间（UTC+8）解释；写入 URL/发给后端的 `from`/`to` 为带时区的 RFC 3339，
   非法日期会被拒绝）、`severity` 1–4 切换、`event_type`（可逗号分隔多选）、
-  `sensor_id`、`asset`（源或目标资产名，可逗号分隔）、`signature_id`（可逗号
-  分隔）、`src_ip`、`dst_ip`、`dst_port`（0–65535）、`asset_group`、`status` 与 `q`。
+  `sensor_id`、`asset`（源或目标资产名，可逗号分隔）、`asset_name`（单值精确
+  资产名，不拆逗号，匹配 `src_asset`/`dst_asset` 完全相等）、`signature_id`（可
+  逗号分隔）、`src_ip`、`dst_ip`、`dst_port`（0–65535）、`asset_group`、`status`
+  与 `q`。
   `status` 取值 `open`（待处理，含从未处置的隐式 open）、`untriaged`（仅从未
   处置）、`acknowledged`、`closed`、`false_positive`。
 - 筛选条件写入 URL，刷新、分享链接与浏览器前进/后退会恢复相同筛选和列表。
@@ -259,9 +261,20 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
 
 ## 5. 资产页 `/assets`
 
-- 一次加载全部资产（后端无分页参数），展示名称、类型、关键级别、分组、负责人、
-  标签、描述与网段。资产用于告警富化中的 `src_asset`/`dst_asset`/`asset_group`/
+- 调用 `GET /api/v1/assets` 按 `(name, id)` 升序分页列出资产（默认每页 50，可选
+  20/50/100 或 URL 中的 1–500 自定义值），展示名称、类型、关键级别、分组、负责人、
+  标签、描述与网段；资产用于告警富化中的 `src_asset`/`dst_asset`/`asset_group`/
   `criticality`。
+- 搜索框对 name/group/owner/tags 数组元素/description 与网段 CIDR/备注做大小写
+  不敏感（ASCII）子串匹配，`%`/`_`/`\` 按字面量匹配（tags 只匹配标签内容，不把
+  JSON 标点当文本）；空/全空白搜索视为不筛选，搜索词上限 256 UTF-8 字节。搜索、
+  每页数量与分页游标写入 URL 的 `q`/`limit`/`cursor`，刷新与分享可恢复当前页
+  （使用 replaceState，不产生历史条目，浏览器前进/后退不保留分页状态）；非法
+  `limit`/`cursor`（前端预校验 `hex:hex` 游标与 2048 字节上限）或过长搜索显示
+  “列表参数无效”且不发请求，点“重置筛选”或重新搜索/改每页数量即可清除错误恢复
+  （错误态下“刷新”按钮禁用）。列表无 `total`，只显示本页数量与是否存在下一页；
+  上一页/下一页使用后端 `next_cursor`（刷新后停留在当前游标页，上一页可回到
+  第一页）。
 - 管理员可新增/编辑/删除资产、追加/移除网段：
   - 名称必填；`asset_type` 为 `host|network|service|application|other`；
     `criticality` 为 `low|medium|high|critical`；
@@ -271,6 +284,23 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
     标签数组；
   - 删除与移除网段均为两步确认；写操作进行中冻结相关按钮与表单，避免并发提交。
 - 非 admin 显示只读提示并禁用写按钮/表单。
+- 每张资产卡片提供“画像”按钮，展开后调用 `GET /api/v1/assets/{id}/profile`（只读，
+  所有角色可用），默认最近 30 天，可切换 7/30/90/180 天：
+  - 展示告警总数、作为源/作为目标计数（源和目标均为该资产时两边各计一次，面板
+    会显示重叠说明）、高危（severity 1）数，按严重级别/事件类型的分布，Top 10
+    签名、Top 10 目标端口、Top 10 目标地址与最近 20 条告警（面板标注最多 20 条）；
+    最近告警可按 `alert_id` 链接到 `/alerts` 打开详情。
+  - 告警口径：只按资产名称精确匹配 `alerts.src_asset`/`alerts.dst_asset`，不把
+    同组其他资产的告警计入；页面同时提供“查看该资产相关告警”（`/alerts?asset_name=`
+    单值精确匹配，资产名中的逗号不会被拆分；带窗口 from/to）与“查看该资产组告警”
+    （`asset_group=`，仅有分组时，按目标资产所属组筛选、可能包含同组其他资产）
+    入口，跳转后由 `/alerts` 实际过滤。
+  - 事件统计展示 flows/DNS/TLS/HTTP 总数及源/目标方向，并提示各表保留期（告警
+    180 天、流量 14 天、DNS/TLS/HTTP 90 天；窗口超过保留期的数据不可查）。ClickHouse
+    事件表没有资产列，按资产配置的网段做 IP 关联（`src_ip`/`dest_ip` 命中任一组
+    网段，按 CIDR 排序并去重，最多使用前 64 个有效网段并提示截断）；资产未配置
+    网段或配置的网段全部无效时分别提示无法关联且计数为 0。画像查询超时/ClickHouse
+    不可用显示 503 中文错误，可在面板内重试。
 
 ## 6. 传感器页 `/sensor`
 

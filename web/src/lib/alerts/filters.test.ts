@@ -71,6 +71,7 @@ describe('alert filter URL serialization', () => {
 		const filters = parseAlertFilters(
 			'q=ssh&from=2026-12-16T00:00:00Z&to=2026-12-16T12:00:00Z&sensor_id=sensor-a' +
 				'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1' +
+				'&asset_name=web%2Cdb' +
 				'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3A0DB8%3A%3A1&dst_port=0443&asset_group=core'
 		);
 		expect(filters).toEqual({
@@ -82,6 +83,7 @@ describe('alert filter URL serialization', () => {
 			severity: [1, 3],
 			event_type: 'scan_probe,brute_force',
 			asset: 'web-1',
+			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
@@ -109,6 +111,7 @@ describe('alert filter URL serialization', () => {
 			severity: [2, 4],
 			event_type: 'scan_probe',
 			asset: 'web-1,db-1',
+			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
@@ -126,6 +129,7 @@ describe('alert filter URL serialization', () => {
 			q: 'dns',
 			severity: [2, 1],
 			asset: 'db-1',
+			asset_name: ' web,db ',
 			src_ip: ' ::ffff:10.0.0.5 ',
 			dst_ip: '2001:0DB8::1',
 			dst_port: '0443',
@@ -135,6 +139,7 @@ describe('alert filter URL serialization', () => {
 			q: 'dns',
 			severity: '1,2',
 			asset: 'db-1',
+			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
@@ -284,6 +289,17 @@ describe('alert filter validation', () => {
 		expect(validateAlertFilters({ ...emptyAlertFilters(), event_type: ',' })).toBe('事件类型不能为空');
 	});
 
+	it('validates exact asset_name length and raw empty tokens', () => {
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset_name: 'a'.repeat(1024) })
+		).toBeNull();
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset_name: 'a'.repeat(1025) })
+		).toContain('1024');
+		expect(validateAlertQueryString('asset_name=')).toBe('资产名称筛选不能为空');
+		expect(validateAlertQueryString('asset_name=%20%20')).toBe('资产名称筛选不能为空');
+	});
+
 	it('validates IP addresses, destination port and asset group like the backend', () => {
 		for (const bad of ['not-an-ip', '10.0.0.0/24', '1.2.3.256', '2001:::1']) {
 			expect(validateAlertFilters({ ...emptyAlertFilters(), src_ip: bad })).toContain('源 IP');
@@ -341,6 +357,16 @@ describe('SSE alert filtering', () => {
 			false
 		);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), asset: 'other' })).toBe(false);
+		const commaAlert = makeAlert({ src_asset: 'web,db', dst_asset: 'other' });
+		expect(
+			matchesAlertFilters(commaAlert, { ...emptyAlertFilters(), asset_name: 'web,db' })
+		).toBe(true);
+		expect(
+			matchesAlertFilters(commaAlert, { ...emptyAlertFilters(), asset_name: 'web' })
+		).toBe(false);
+		expect(
+			matchesAlertFilters(alert, { ...emptyAlertFilters(), asset_name: 'web-1' })
+		).toBe(true);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), src_ip: '10.0.0.6' })).toBe(false);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), dst_ip: '192.168.1.11' })).toBe(
 			false

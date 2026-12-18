@@ -510,6 +510,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/suppressions/{id}", &["delete"]),
     ("/api/v1/assets", &["get", "post"]),
     ("/api/v1/assets/{id}", &["get", "patch", "put", "delete"]),
+    ("/api/v1/assets/{id}/profile", &["get"]),
     ("/api/v1/assets/{id}/networks", &["post"]),
     ("/api/v1/assets/{id}/networks/{network_id}", &["delete"]),
     ("/api/v1/audit", &["get"]),

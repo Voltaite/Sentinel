@@ -345,9 +345,9 @@ struct StateTypeRow {
 /// Dashboard aggregates for every cockpit module.
 ///
 /// Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
-/// `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,
-/// `dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility
-/// parameter `q`) and reuses its parser and validator.
+/// `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,
+/// `asset_name`, `src_ip`, `dst_ip`, `dst_port`, `asset_group`, and the
+/// ignored compatibility parameter `q`) and reuses its parser and validator.
 #[utoipa::path(
     get,
     path = "/api/v1/dashboard",
@@ -360,6 +360,7 @@ struct StateTypeRow {
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
         ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
         ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("asset_name" = Option<String>, Query, description = "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value"),
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
