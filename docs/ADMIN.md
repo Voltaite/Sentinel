@@ -306,6 +306,42 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 # 默认写到 <paths.run_dir>/suricata.yaml；可用 --out/--engine/... 覆盖
 ```
 
+### 2.5 告警抑制（syslog 外发过滤）
+
+抑制规则存放在 SQLite `suppressions`（迁移 `0007_suppressions_window.sql`），只作用于
+后端 syslog 外发过滤，不改变 ClickHouse 告警入库，也不影响列表/驾驶舱/SSE；告警
+列表不会标记“已抑制”。`serve` 启动加载规则并每 15 秒刷新，加载时无效的
+`match_value`/时间窗行会被安全跳过，不会阻止服务启动；被抑制的告警不入 syslog
+队列也不计 `syslog_dropped`。
+
+- **匹配类型（9 种）**：原有 `category`、`tag`、`mitre_tactic`、`signature` 行为
+  不变；新增 `src_ip`/`dst_ip`（匹配告警源/目标 IP，IPv4-mapped IPv6 折叠为
+  IPv4、IPv6 压缩小写）；`cidr`（告警源 IP **或**目标 IP 落入网段即命中，主机位
+  自动掩掉，接受裸 IP 按 `/32` 或 `/128`）；`port`（仅匹配告警目标端口
+  `dest_port`，`0..65535`，`0` 为 ingest 缺失端口的默认值）；`domain`（精确匹配
+  告警 raw EVE 中的 `dns.queries[].rrname` / 旧形状 `dns.rrname` / `tls.sni` /
+  `http.hostname`，trim、大小写不敏感、去掉一个末尾点；不支持通配符/子域匹配，
+  无这些字段的告警不命中；IDN 需用 punycode）。
+- **生效时间窗**：请求/响应字段为 `weekdays`（1=周一…7=周日，去重排序；省略、
+  `null` 或 `[]` 表示每天，响应固定返回 `[1,2,3,4,5,6,7]`）、`start_time`/
+  `end_time`（`HH:MM`，必须成对或都省略；`start_time == end_time` 400；区间为
+  `start <= 本地分钟 < end`；`start_time > end_time` 表示跨午夜，跨午夜的后半夜
+  星期归属按**窗口开始日**计算）。DB 存 `weekday_mask`（bit0=Mon…bit6=Sun，默认
+  127）与 `start_minute`/`end_minute`（0..1439，NULL 表示全天）。
+- **时区口径**：时间窗按配置 `rules.timezone` 解释（默认 **UTC**，不是服务器
+  本地时区；无效时区名回退 UTC 并记 warn），告警 `ts` 先转该时区再取本地星期/
+  分钟。`expires_at` 仍按 UTC 判断，过期规则不匹配。前端表单使用浏览器本地时间
+  输入过期时间并转换为 UTC 提交，时间窗输入按上述配置时区提示。
+- **唯一性与兼容**：保留 `UNIQUE(match_type, match_value)`（值为规范化后的文本）；
+  同一类型+规范化值重复返回 409，要改时间窗需先删除旧规则。旧请求省略新字段仍
+  可用，旧行升级后默认每天/全天。字段校验失败统一 400 带 `field`
+  （`match_type`/`match_value`/`weekdays`/`start_time`/`end_time`/`expires_at`）。
+- **权限与审计**：`GET` 对所有已认证角色开放，创建/删除需要 `analyst` 或 `admin`，
+  cookie 写请求仍需 CSRF；审计写 `suppression.create`/`suppression.delete`（`details`
+  含 match_type/match_value/weekdays/start_time/end_time/timezone/has_expiry，不含
+  秘密）。列表按 `(created_at, id)` keyset 分页，WebUI 抽屉只取最近 50 条；时间窗
+  只影响外发过滤，告警列表不显示 suppressed 标记。
+
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +

@@ -210,15 +210,18 @@ describe('suppression endpoints', () => {
 		expect(url.searchParams.get('cursor')).toBe('prev');
 	});
 
-	it('creates a suppression with CSRF and parses 201', async () => {
+	it('creates a suppression with CSRF, window fields and parses 201', async () => {
 		setCsrfToken('csrf-token');
 		let seenBody: unknown;
 		const created = {
 			id: 'sup-1',
-			match_type: 'signature',
-			match_value: '9001',
+			match_type: 'cidr',
+			match_value: '10.0.0.0/8',
 			reason: 'noisy',
 			expires_at: null,
+			weekdays: [1, 3, 5],
+			start_time: '22:00',
+			end_time: '06:00',
 			created_by: 'u-1',
 			created_at: '2026-12-16T03:05:00Z'
 		};
@@ -229,7 +232,15 @@ describe('suppression endpoints', () => {
 
 		await expect(
 			createSuppression(
-				{ match_type: 'signature', match_value: '9001', reason: 'noisy', expires_at: null },
+				{
+					match_type: 'cidr',
+					match_value: '10.0.0.0/8',
+					reason: 'noisy',
+					expires_at: null,
+					weekdays: [1, 3, 5],
+					start_time: '22:00',
+					end_time: '06:00'
+				},
 				makeClient(fetchMock)
 			)
 		).resolves.toEqual(created);
@@ -239,10 +250,13 @@ describe('suppression endpoints', () => {
 		expect(new URL(request.url).pathname).toBe('/api/v1/suppressions');
 		expect(request.headers.get('x-csrf-token')).toBe('csrf-token');
 		expect(seenBody).toEqual({
-			match_type: 'signature',
-			match_value: '9001',
+			match_type: 'cidr',
+			match_value: '10.0.0.0/8',
 			reason: 'noisy',
-			expires_at: null
+			expires_at: null,
+			weekdays: [1, 3, 5],
+			start_time: '22:00',
+			end_time: '06:00'
 		});
 	});
 

@@ -389,7 +389,11 @@ pub async fn serve(config: Config) -> Result<()> {
 
     // Active suppression rules are loaded once and refreshed every 15s; the
     // syslog sender filters alerts against the cached rules synchronously.
-    let suppression_filter = match crate::syslog::SuppressionFilter::load(auth.pool().clone()).await
+    let suppression_filter = match crate::syslog::SuppressionFilter::load_with_timezone(
+        auth.pool().clone(),
+        &config.rules.timezone,
+    )
+    .await
     {
         Ok(filter) => {
             info!(target: "sentinel::server", "loaded alert suppression rules");

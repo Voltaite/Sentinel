@@ -2631,7 +2631,8 @@
     为空，与 settings 一致；最后的启用 admin 守卫仍生效）。
 - **审计 details（`migrations/sqlite/0006_audit_details.sql`、`auth/audit.rs`、
   `api/audit.rs`、`api/mod.rs`）**：
-  - 迁移 0006 给 `audit_log` 增加可空 `details TEXT`（本分支基于旧 main 只有
+  - 迁移 0006 给 `audit_log` 增加可空 `details TEXT`（以下为切片 4 时点的迁移计数
+    历史记录：当时本分支基于旧 main 只有
     0001–0004，0005 留给 main 的 `signature_labels`；sqlx 按版本排序、接受跳号，
     `_sqlx_migrations` 版本为 `[1,2,3,4,6]`，迁移断言 5）。**当前分支不能直接用于
     已迁移 main 0005 的库**：其 `_sqlx_migrations` 含 migrator 不认识的 0005，会
@@ -2651,7 +2652,8 @@
   - `GET /api/v1/audit` 的 `AuditItem` 新增可空 `details: Option<String>`（旧行/
     未传 details 的行为 `null`，保持旧字段兼容）；审计写入在 `%Y-%m-%dT%H:%M:%fZ`
     时间戳下按既有 `(created_at, id)` 游标分页不变。
-- **迁移与硬编码测试同步**：`store/sqlite.rs` 迁移数量 4→5、`cli.rs` 三处测试
+- **迁移与硬编码测试同步（历史记录，切片 4 时点；当前迁移集合见文末「流影借鉴 6」）**：
+  `store/sqlite.rs` 迁移数量 4→5、`cli.rs` 三处测试
   （`migrate` 的 applied/newly_applied/len 与 `schema status` 的迁移列表/计数）
   改为 `[1,2,3,4,6]`/5；当前分支仍为 14 张业务表（加 `_sqlx_migrations` 共 15 张），
   `EXPECTED_TABLES` 不变（0006 只加列）；rebase 合入 main 0005 后应为 **16 张业务表
@@ -2913,3 +2915,115 @@
 - **未覆盖/边界**：未做百万级资产/告警性能基准；profile 仍只返回 Top/最近与
   并发查询口径，不返回全量事件；E2E 新增了 assets 专用 spec，其他视口未单独跑
   浏览器冒烟；既有环境失败用例仍按约定跳过未改。
+
+## 流影借鉴 6：抑制扩展到 IP/CIDR/端口/域名与生效时间窗
+
+- **迁移（`migrations/sqlite/0007_suppressions_window.sql`）**：SQLite 不能原地
+  修改 CHECK，重建 `suppressions` 表并复制全部旧行；`match_type` 检查扩展为
+  `category`/`tag`/`mitre_tactic`/`signature`/`src_ip`/`dst_ip`/`cidr`/`port`/
+  `domain`，新增 `weekday_mask INTEGER NOT NULL DEFAULT 127 CHECK(1..127)`
+  （bit0=周一…bit6=周日）、可空 `start_minute`/`end_minute`（0..1439，
+  `CHECK(start_minute BETWEEN 0 AND 1439)`、`CHECK(end_minute BETWEEN 0 AND 1439)`，
+  表级 CHECK 要求两者同时为 NULL 或同时非 NULL）。旧行默认 `127`/NULL（每天/全天），
+  保留 `reason`/`expires_at`/`created_by`（仍 `REFERENCES users(id) ON DELETE SET NULL`）
+  /`created_at`/`updated_at` 与 `UNIQUE(match_type, match_value)`，重建
+  `idx_suppressions_expires_at`；现有 14 张业务表不变。本分支迁移集合为
+  `[1,2,3,4,6,7]`/6（`store/sqlite.rs`、`cli.rs` 断言同步）；rebase 合入 main 0005
+  后应为 `[1,2,3,4,5,6,7]`/7。
+- **API（`api/suppressions.rs`）**：`SuppressionItem` 新增必返 `weekdays`（1=周一…
+  7=周日，排序去重，每天返回 `[1..7]`）、`start_time`/`end_time`（`HH:MM` 或
+  null）；`SuppressionRequest` 新增可选 `weekdays`/`start_time`/`end_time`，旧请求
+  省略新字段保持兼容。`weekdays` 省略/null/`[]` 均表示每天；越界 400
+  `field=weekdays`。`start_time`/`end_time` 必须成对（缺一分别报对方字段 400），
+  严格 `HH:MM`（00:00–23:59），相等报 400；`start > end` 表示跨午夜。校验/规范化
+  统一走 `syslog::normalize_suppression_value`：`src_ip`/`dst_ip` 用
+  `canonical_ip`（IPv4-mapped 折叠），`cidr` 用 `canonical_cidr`（掩主机位、裸 IP
+  按 /32 或 /128），`port` 仅 ASCII 数字 0–65535 规范为十进制串，`domain` trim/
+  lower/去一个尾点、≤253 字节、标签 ≤63 且仅 `[a-z0-9_-]`（不能首尾连字符）、拒绝
+  通配符/空白/控制字符/空标签（IDN 用 punycode）；旧四类仅 trim 非空。`match_value`
+  与规范化值冲突仍返回 409（唯一键保持 `(match_type, match_value)`，改时间窗需先删
+  旧规则）。创建/删除审计改用 `audit_with_details`：记录 match_type/match_value/
+  weekdays/start_time/end_time/timezone/has_expiry（删除记录同口径），不含 secret；
+  RBAC/CSRF 沿用（analyst/admin 写、viewer 读、cookie 写需 CSRF），全部 SQL 参数化。
+- **匹配与时间窗（`syslog.rs`、`server.rs`）**：`SuppressionFilter` 加载时查询
+  `weekday_mask`/`start_minute`/`end_minute` 并保存解析后的 `Tz`；`server.rs` 以
+  `config.rules.timezone` 调 `load_with_timezone`（`load` 默认 UTC；无效时区名回退
+  UTC 并 warn，不阻止启动）。无效 `match_type`/IP/CIDR/端口/域名/掩码/不完整或越界
+  时间窗行在加载时安全跳过；15 秒刷新与 settings 热重建沿用同一 filter。新增匹配：
+  `src_ip`/`dst_ip` 精确比较规范化 IP（AlertRow 16 字节按 IPv4-mapped 折叠）；
+  `cidr` 源或目标任一落入（预解析 IPv4/IPv6 掩码）；`port` 仅匹配 `dest_port`
+  （0–65535，0 为缺失端口默认）；`domain` 仅从 `AlertRow.raw` 安全提取
+  `dns.queries[].rrname`/旧形状 `dns.rrname`/`tls.sni`/`http.hostname` 并规范化后
+  精确比较（不改告警入库语义/行结构，无域名字段不命中）。时间窗把 `alert.ts` 转配置时区取
+  本地星期与分钟：无时段按 `weekday_mask`；`start<end` 为 `start <= minute < end`；
+  `start>end` 时 `minute>=start` 用当天星期、`minute<end` 用前一天星期（跨午夜后
+  半夜星期归属窗口开始日），`end` 不含；`expires_at` 仍按 UTC `<= now` 失效。
+  **时区口径**：仅用配置 `rules.timezone`（`config.rs` 默认 `UTC`，不是服务器本地
+  时区；未配置即 UTC；无效回退 UTC 并 warn）。抑制仍只作用于 syslog 外发路径：
+  被抑制告警不入队不计 `syslog_dropped`，ClickHouse 入库/列表/驾驶舱/SSE 不变，
+  列表不标记 suppressed。
+- **前端（`AlertDrawer.svelte`、`alerts/actions.ts`、`client.ts`）**：抽屉抑制表单
+  扩展 9 类下拉 + 按类型占位/提示（IP/CIDR/端口/域名）、周一…周日复选（全不选=
+  每天）、起止 `type="time"`、时区与口径说明；创建成功刷新列表并重置时间窗/过期
+  时间；列表展示类型、值、时间窗文案（`suppressionWindowText`/`suppressionWindowLabel`
+  含跨午夜/开始日说明）、原因与过期时间。`actions.ts` 新增
+  `normalizeSuppressionValue`（IP 复用 `normalizeIpAddress`、CIDR 复用
+  `validateIpOrCidr`，端口/域名同后端规则）、星期与时间窗校验/构造/中文文案；
+  `SuppressionMatchType` 扩为 9 类，`SuppressionInput` 加可选窗口字段；无新依赖。
+  错误文案中文化：本地校验中文提示，后端 400/409/403 沿用 `suppressionErrorMessage`。
+- **契约/测试/文档**：同步 `ApiDoc`/`docs/openapi.json`/`web/src/lib/api/schema.ts`/
+  `api/mod.rs` 契约断言（无新增路由，`tests/api_surface.rs` ROUTES 不变）。新增
+  `tests/suppressions.rs`（旧请求兼容/列表/409/审计 details、9 类规范化与非法 400
+  field、时间窗校验/存储 mask 与 minute/返回规范值、RBAC/CSRF）；`syslog.rs` 单测
+  覆盖全部字段/CIDR/IPv4/IPv6/域名 raw 提取、跨午夜/星期边界/Asia/Shanghai 时区/
+  America/New_York 春跳与秋回 DST/过期、规范化边界、加载跳过无效行与 refresh 热更新；
+  `store/sqlite.rs` 覆盖 0007 旧表升级保数据/FK `SET NULL`/约束/索引与全新迁移；
+  `tests/syslog_sender.rs` 覆盖 domain+时区窗口过滤、未命中转发与 refresh 新规则。
+  前端 Vitest 更新/新增 `actions.test.ts`/`requests.test.ts` 覆盖规范化/校验/
+  请求构造/窗口文案/接口字段。同步 `ADMIN.md`/`USER.md`/`RUNBOOK.md`/
+  `KNOWN_ISSUES.md`（§4.9 迁移集合与 rebase）/`CHANGELOG.md`/`web/README.md`。
+- **验证结果（测试服务器，临时目录/独立库，未碰 `/var/lib/sentinel`/正式服务；
+  初版与复审 minor 修复后复跑）**：
+  `cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets --
+  -D warnings` 通过；`cargo test -p sentinel --lib -- --skip
+  backup::tests::force_cleanup_guard_rejects_dangerous_directories` 486 passed /
+  2 ignored / 1 filtered（既有环境失败仍按约定跳过）；`tests/suppressions.rs` 5
+  passed、`tests/syslog_sender.rs` 7 passed、`tests/api_surface.rs` 跳过既有环境
+  失败用例后 9 passed / 1 ignored / 1 filtered、`tests/backup.rs` 17 passed /
+  2 ignored；`bash scripts/openapi-check.sh` 为 `contract up to date`；`pnpm -C
+  web lint`、`check`（0 errors / 2 既有 `AlertDrawer.svelte` 警告）、`test`（38
+  文件 384 passed）、`build` 通过。复审 minor 还新增/通过：无效 `expires_at`
+  跳过、0007 回滚事务测试与等值时间窗 DB 约束、前端 CIDR 规范化（含
+  `10.1.2.3/16`/IPv4-mapped/裸 IP）单测、`weekdays` OpenAPI min/max 与
+  `[256]`/`[-1]`/`1.5`/`"1"`/`null` 400 field、删除审计 details 字段、domain
+  raw 解析缓存与旧 `dns.rrname` 形状、损坏存储行列表降级/可删除、删除 CSRF/
+  角色测试。临时 `sentinel serve`（`/tmp/sentinel-sup-*.`，
+  `require_auth=false`、独立 SQLite、临时目录、随后清理）curl 冒烟验证 5 类新规则
+  创建/规范化返回、列表字段、SQLite `weekday_mask`/`start_minute`/`end_minute`
+  与 `_sqlx_migrations` `[1,2,3,4,6,7]`、400 field（CIDR/域名/端口/IP/时间窗）、
+  409 冲突、审计 details、DELETE 204/404，输出 `API_SMOKE_PASS`；同临时服务的
+  Playwright Chromium（1440×900，告警读取路由 mock、抑制 API 走真实临时后端）
+  在抽屉表单创建 CIDR（周一/周三 09:00–17:00）与域名（周五 22:00–06:00 跨午夜），
+  验证本地中文端口校验、规范化值、列表时间窗文案与 API 列表，输出
+  `UI_SMOKE_PASS`；未新增提交的浏览器 E2E spec。ClickHouse 入库不受影响由
+  `clickhouse_writer` 既有 `live_alerts_are_forwarded_once`/`replayed_alerts_are_not_forwarded`
+  等测试与仅向 syslog sender 注入 filter 的接线证明（未做真实 CH live 冒烟）。
+- **复审 minor 修复（Saturn）**：`expires_at` 非法改为跳过该行并 warn（不当作永不
+  过期）；0007 增加 `start_minute <> end_minute` 表级 CHECK 与显式事务 ROLLBACK
+  保留旧表/旧行测试，迁移注释与文档要求必须经 `migrate`/sqlx 事务执行；前端
+  `normalizeCidr` 与后端口径一致（掩主机位、IPv4-mapped 折叠、裸 IP 补 /32|/128）；
+  OpenAPI `weekdays` items 声明 minimum=1/maximum=7，请求改收 JSON Value 后校验，
+  `[256]`/`[-1]`/`1.5`/`"1"`/`null` 均 400 `field=weekdays`；删除审计 details 补
+  `has_expiry`/`timezone`；`is_suppressed` 跨 domain 规则缓存 raw 域名解析；域名
+  提取移除不存在的 `dns.query`、支持旧形状 `dns.rrname`；无效行加载写 warn；
+  API 对损坏存储行降级显示（默认每天/全天）且仍可按 id 删除并有测试；启动加载
+  SQLite 查询失败禁用过滤的边界写入 `KNOWN_ISSUES`；补删除 CSRF/角色测试。
+- **已知边界 / rebase 热点**：域名仅能做 raw EVE 中存在的 DNS query/TLS SNI/HTTP
+  Host 精确匹配（真实 Suricata alert 事件往往不带这些字段，命中为 0 属预期；不支持
+  通配符/子域）；列表与 PCAP 仍只取前 50 条；时间窗按分钟粒度且忽略秒；有
+  `UNIQUE(match_type, match_value)` 时同值不同时间窗不能共存；时间窗时区切换不是热
+  配置（`rules.timezone` 修改需重启 `serve`，刷新循环沿用启动时区）；`start==end`
+  由 API 拒绝而非表示全天。rebase 到含 0005 的 main 时保留 `0005_signature_labels.sql`
+  与本片 0007，迁移断言改 `[1,2,3,4,5,6,7]`/7，重新生成 OpenAPI/schema 并重跑门禁；
+  `api/mod.rs`、`syslog.rs`、`AlertDrawer.svelte`、`client.ts`、`schema.ts`、
+  `docs/openapi.json` 与文档文末是主要冲突点，合并时保留 main 的中文标签/北京时间。

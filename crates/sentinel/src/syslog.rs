@@ -38,19 +38,32 @@
 //! are harder to undo than one missing notification.
 //!
 //! Active suppression rules stored in SQLite (`suppressions.match_type` in
-//! `category`, `tag`, `mitre_tactic`, `signature`) are filtered before an
-//! alert is queued: [`SuppressionFilter`] loads them at startup and refreshes
-//! every 15 seconds, matching `category`, `tags`, `mitre_tactic_id/name` and
-//! `signature_id`. A suppressed alert is not enqueued and not counted as a
-//! drop. Acknowledged/closed triage state is not filtered yet (the alert-state
-//! hook lives outside this module).
+//! `category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`, `cidr`,
+//! `port`, `domain`) are filtered before an alert is queued:
+//! [`SuppressionFilter`] loads them at startup and refreshes every 15 seconds.
+//! It matches `category`, `tags`, `mitre_tactic_id/name`, `signature_id` or
+//! signature text, source/destination IP (IPv4-mapped IPv6 folded to IPv4),
+//! a CIDR covering source or destination, the destination port, and an exact
+//! normalized domain found in the alert's raw EVE (`dns.queries[].rrname`,
+//! legacy `dns.rrname`, `tls.sni`, `http.hostname`; no domain means no match).
+//!
+//! Each rule also has an optional local-time window (`weekday_mask` Mon..Sun
+//! plus `start_minute`/`end_minute`, cross-midnight allowed) evaluated in the
+//! configured `rules.timezone` (default UTC; an invalid timezone falls back to
+//! UTC with a warning). The weekday for the after-midnight tail belongs to
+//! the day the window started. `expires_at` still applies. A suppressed alert
+//! is not enqueued and not counted as a drop; ClickHouse ingest, the alert
+//! list, the dashboard and SSE are never affected, and the alert list does
+//! not mark rows as suppressed. Acknowledged/closed triage state is not
+//! filtered (the alert-state hook lives outside this module).
 
 use std::io::Cursor;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Timelike, Utc};
+use chrono_tz::Tz;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -62,7 +75,8 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName}
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, SyslogConfig, SyslogFacility, SyslogProtocol};
+use crate::config::{Config, DEFAULT_RULES_TIMEZONE, SyslogConfig, SyslogFacility, SyslogProtocol};
+use crate::enrich::asset::{canonical_cidr, canonical_ip};
 use crate::ingest::AlertRow;
 use crate::rules::{AlertFuture, RuleAlertSink};
 use crate::telemetry::{RuleAlert, Telemetry};
@@ -75,6 +89,20 @@ const PROC_ID: &str = "-";
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// How often active suppression rows are reloaded from SQLite.
 pub const SUPPRESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+/// Match kinds accepted by the `suppressions.match_type` CHECK constraint.
+pub const SUPPRESSION_MATCH_TYPES: [&str; 9] = [
+    "category",
+    "tag",
+    "mitre_tactic",
+    "signature",
+    "src_ip",
+    "dst_ip",
+    "cidr",
+    "port",
+    "domain",
+];
+/// Every weekday selected (bit 0 Monday .. bit 6 Sunday).
+pub const SUPPRESSION_ALL_WEEKDAYS: u8 = 0b0111_1111;
 
 /// Non-blocking delivery of one inserted alert.
 ///
@@ -100,19 +128,263 @@ enum SuppressionKind {
     MitreTactic(String),
     SignatureId(u32),
     Signature(String),
+    SrcIp(IpAddr),
+    DstIp(IpAddr),
+    Cidr(Cidr),
+    Port(u16),
+    Domain(String),
+}
+
+/// A canonical IPv4/IPv6 prefix used for `cidr` suppressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cidr {
+    address: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    fn parse(raw: &str) -> Option<Self> {
+        let canonical = canonical_cidr(raw).ok()?;
+        let (address, prefix) = canonical.split_once('/')?;
+        let address = canonical_ip(address.parse::<IpAddr>().ok()?);
+        let prefix = prefix.parse::<u8>().ok()?;
+        let max = if address.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return None;
+        }
+        Some(Self { address, prefix })
+    }
+
+    fn contains(&self, candidate: IpAddr) -> bool {
+        match (self.address, canonical_ip(candidate)) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.prefix))
+                };
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.prefix))
+                };
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Validate and canonicalize a `match_value` for one suppression match kind.
+///
+/// The same function feeds the HTTP API and the runtime loader, so a value
+/// accepted by `POST /api/v1/suppressions` is parsed identically by the
+/// syslog filter. Legacy match kinds are trimmed only; `src_ip`/`dst_ip` fold
+/// IPv4-mapped IPv6, `cidr` masks host bits, `port` becomes decimal and
+/// `domain` is lower-cased without one trailing dot.
+///
+/// # Errors
+///
+/// Returns an English validation message for the API's `field=match_value`
+/// 400 response.
+pub fn normalize_suppression_value(match_type: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    match match_type {
+        "category" | "tag" | "mitre_tactic" | "signature" => {
+            if trimmed.is_empty() {
+                return Err("match_value must not be empty".to_owned());
+            }
+            Ok(trimmed.to_owned())
+        }
+        "src_ip" | "dst_ip" => {
+            let ip: IpAddr = trimmed.parse().map_err(|_| {
+                format!("match_value must be a valid IPv4 or IPv6 address for {match_type}")
+            })?;
+            Ok(canonical_ip(ip).to_string())
+        }
+        "cidr" => canonical_cidr(trimmed).map_err(|_| {
+            "match_value must be a valid IPv4 or IPv6 CIDR (or an IP address) for cidr".to_owned()
+        }),
+        "port" => {
+            if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(
+                    "match_value must be a port number between 0 and 65535 for port".to_owned(),
+                );
+            }
+            let port: u16 = trimmed.parse().map_err(|_| {
+                "match_value must be a port number between 0 and 65535 for port".to_owned()
+            })?;
+            Ok(port.to_string())
+        }
+        "domain" => normalize_suppression_domain(trimmed),
+        _ => Err(format!("unsupported match_type {match_type:?}")),
+    }
+}
+
+/// Normalize a domain for exact matching (trim, lower-case, drop one trailing
+/// dot, reject wildcards/whitespace/control characters/invalid labels).
+///
+/// # Errors
+///
+/// Returns an English validation message when the value is not a plain exact
+/// domain name.
+pub fn normalize_suppression_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("match_value must not be an empty domain".to_owned());
+    }
+    if trimmed.contains('*') {
+        return Err("domain wildcards are not supported; matching is exact".to_owned());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let normalized = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if normalized.is_empty() {
+        return Err("match_value must not be an empty domain".to_owned());
+    }
+    if normalized.len() > 253 {
+        return Err("domain must be at most 253 bytes".to_owned());
+    }
+    if normalized
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("domain must not contain whitespace or control characters".to_owned());
+    }
+    for label in normalized.split('.') {
+        if label.is_empty() {
+            return Err("domain must not contain empty labels".to_owned());
+        }
+        if label.len() > 63 {
+            return Err("domain labels must be at most 63 bytes".to_owned());
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(
+                "domain must contain only ASCII letters, digits, hyphens and underscores (use punycode for IDN)".to_owned(),
+            );
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("domain labels must not start or end with a hyphen".to_owned());
+        }
+    }
+    Ok(normalized.to_owned())
+}
+
+fn parse_suppression_kind(match_type: &str, match_value: &str) -> Option<SuppressionKind> {
+    match match_type {
+        "category" => Some(SuppressionKind::Category(match_value.to_owned())),
+        "tag" => Some(SuppressionKind::Tag(match_value.to_owned())),
+        "mitre_tactic" => Some(SuppressionKind::MitreTactic(match_value.to_owned())),
+        "signature" => Some(match match_value.parse::<u32>() {
+            Ok(id) => SuppressionKind::SignatureId(id),
+            Err(_) => SuppressionKind::Signature(match_value.to_owned()),
+        }),
+        "src_ip" => match_value
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SuppressionKind::SrcIp(canonical_ip(ip))),
+        "dst_ip" => match_value
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SuppressionKind::DstIp(canonical_ip(ip))),
+        "cidr" => Cidr::parse(match_value).map(SuppressionKind::Cidr),
+        "port" => match_value.parse::<u16>().ok().map(SuppressionKind::Port),
+        "domain" => normalize_suppression_domain(match_value)
+            .ok()
+            .map(SuppressionKind::Domain),
+        _ => None,
+    }
+}
+
+fn parse_suppression_timezone(raw: &str) -> Tz {
+    match raw.parse::<Tz>() {
+        Ok(timezone) => timezone,
+        Err(_) => {
+            warn!(
+                target: "sentinel::syslog",
+                "invalid suppression timezone {raw:?}; falling back to {DEFAULT_RULES_TIMEZONE}"
+            );
+            DEFAULT_RULES_TIMEZONE
+                .parse::<Tz>()
+                .expect("UTC is a valid IANA timezone")
+        }
+    }
+}
+
+fn alert_ip(bytes: [u8; 16]) -> IpAddr {
+    let address = Ipv6Addr::from(bytes);
+    match address.to_ipv4_mapped() {
+        Some(mapped) => IpAddr::V4(mapped),
+        None => IpAddr::V6(address),
+    }
+}
+
+/// Domains Suricata/EVE attached to an alert row, normalized for exact match.
+///
+/// Alert rows carry no dedicated domain column, so candidates come only from
+/// the raw EVE line when it has `dns.queries[].rrname`, legacy `dns.rrname`,
+/// `tls.sni` or `http.hostname`. An alert without any of those has no domain
+/// and never matches a `domain` suppression.
+fn alert_domains(alert: &AlertRow) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&alert.raw) else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    if let Some(queries) = value
+        .pointer("/dns/queries")
+        .and_then(serde_json::Value::as_array)
+    {
+        for query in queries {
+            if let Some(name) = query.get("rrname").and_then(serde_json::Value::as_str) {
+                raw.push(name);
+            }
+        }
+    }
+    for pointer in ["/dns/rrname", "/tls/sni", "/http/hostname"] {
+        if let Some(name) = value.pointer(pointer).and_then(serde_json::Value::as_str) {
+            raw.push(name);
+        }
+    }
+    raw.into_iter()
+        .filter_map(|name| normalize_suppression_domain(name).ok())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
 struct SuppressionRule {
     kind: SuppressionKind,
     expires_at: Option<DateTime<Utc>>,
+    weekday_mask: u8,
+    start_minute: Option<u16>,
+    end_minute: Option<u16>,
 }
 
 impl SuppressionRule {
-    fn matches(&self, alert: &AlertRow, now: DateTime<Utc>) -> bool {
+    #[cfg(test)]
+    fn matches(&self, alert: &AlertRow, now: DateTime<Utc>, timezone: Tz) -> bool {
+        if !self.applicable(alert, now, timezone) {
+            return false;
+        }
+        let mut domains = None;
+        self.matches_kind(alert, &mut domains)
+    }
+
+    fn applicable(&self, alert: &AlertRow, now: DateTime<Utc>, timezone: Tz) -> bool {
         if self.expires_at.is_some_and(|expires| expires <= now) {
             return false;
         }
+        self.matches_window(alert.ts, timezone)
+    }
+
+    /// Match the rule kind. `domains` caches the alert's raw-EVE domain
+    /// candidates across every domain rule in one `is_suppressed` call, so
+    /// the raw JSON line is parsed at most once per alert.
+    fn matches_kind(&self, alert: &AlertRow, domains: &mut Option<Vec<String>>) -> bool {
         match &self.kind {
             SuppressionKind::Category(value) => alert.category == *value,
             SuppressionKind::Tag(value) => alert.tags.iter().any(|tag| tag == value),
@@ -121,21 +393,70 @@ impl SuppressionRule {
             }
             SuppressionKind::SignatureId(id) => alert.signature_id == *id,
             SuppressionKind::Signature(value) => alert.signature == *value,
+            SuppressionKind::SrcIp(ip) => alert_ip(alert.src_ip) == *ip,
+            SuppressionKind::DstIp(ip) => alert_ip(alert.dest_ip) == *ip,
+            SuppressionKind::Cidr(cidr) => {
+                cidr.contains(alert_ip(alert.src_ip)) || cidr.contains(alert_ip(alert.dest_ip))
+            }
+            SuppressionKind::Port(port) => alert.dest_port == *port,
+            SuppressionKind::Domain(domain) => {
+                let candidates = domains.get_or_insert_with(|| alert_domains(alert));
+                candidates.iter().any(|candidate| candidate == domain)
+            }
         }
     }
+
+    fn matches_window(&self, timestamp: DateTime<Utc>, timezone: Tz) -> bool {
+        let local = timestamp.with_timezone(&timezone);
+        let today = local.weekday().num_days_from_monday();
+        let minute = u16::try_from(local.hour() * 60 + local.minute()).unwrap_or(1439);
+        match (self.start_minute, self.end_minute) {
+            (None, None) => day_enabled(self.weekday_mask, today),
+            (Some(start), Some(end)) if start < end => {
+                minute >= start && minute < end && day_enabled(self.weekday_mask, today)
+            }
+            (Some(start), Some(end)) if start > end => {
+                if minute >= start {
+                    day_enabled(self.weekday_mask, today)
+                } else if minute < end {
+                    // The after-midnight tail belongs to the day the window
+                    // started on, not the current local weekday.
+                    day_enabled(self.weekday_mask, (today + 6) % 7)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn day_enabled(mask: u8, day_index: u32) -> bool {
+    mask & (1_u8 << (day_index % 7)) != 0
 }
 
 /// Periodically refreshed view of the `suppressions` table.
 pub struct SuppressionFilter {
     pool: SqlitePool,
+    timezone: Tz,
     rules: RwLock<Vec<SuppressionRule>>,
 }
 
 impl SuppressionFilter {
-    /// Load active suppressions once and return the shared filter.
+    /// Load active suppressions once with the default UTC window timezone.
     pub async fn load(pool: SqlitePool) -> Result<Arc<Self>, sqlx::Error> {
+        Self::load_with_timezone(pool, DEFAULT_RULES_TIMEZONE).await
+    }
+
+    /// Load active suppressions once using `rules.timezone` for time windows.
+    /// An invalid timezone name falls back to UTC instead of failing startup.
+    pub async fn load_with_timezone(
+        pool: SqlitePool,
+        timezone: &str,
+    ) -> Result<Arc<Self>, sqlx::Error> {
         let filter = Arc::new(Self {
             pool,
+            timezone: parse_suppression_timezone(timezone),
             rules: RwLock::new(Vec::new()),
         });
         filter.refresh().await?;
@@ -144,31 +465,103 @@ impl SuppressionFilter {
 
     /// Reload the suppression rows from SQLite.
     pub async fn refresh(&self) -> Result<(), sqlx::Error> {
-        let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
-            "SELECT match_type, match_value, expires_at FROM suppressions",
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                Option<String>,
+                i64,
+                Option<i64>,
+                Option<i64>,
+            ),
+        >(
+            "SELECT id, match_type, match_value, expires_at, weekday_mask, start_minute, \
+                    end_minute FROM suppressions",
         )
         .fetch_all(&self.pool)
         .await?;
         let rules = rows
             .into_iter()
-            .filter_map(|(match_type, match_value, expires_at)| {
-                let kind = match match_type.as_str() {
-                    "category" => SuppressionKind::Category(match_value),
-                    "tag" => SuppressionKind::Tag(match_value),
-                    "mitre_tactic" => SuppressionKind::MitreTactic(match_value),
-                    "signature" => match match_value.parse::<u32>() {
-                        Ok(id) => SuppressionKind::SignatureId(id),
-                        Err(_) => SuppressionKind::Signature(match_value),
-                    },
-                    _ => return None,
-                };
-                let expires_at = expires_at.and_then(|raw| {
-                    DateTime::parse_from_rfc3339(&raw)
+            .filter_map(
+                |(
+                    id,
+                    match_type,
+                    match_value,
+                    expires_at,
+                    weekday_mask,
+                    start_minute,
+                    end_minute,
+                )| {
+                    let Some(kind) = parse_suppression_kind(&match_type, &match_value) else {
+                        warn!(
+                            target: "sentinel::syslog",
+                            "skipping suppression {id}: invalid match_type/match_value for {match_type}"
+                        );
+                        return None;
+                    };
+                    let Some(weekday_mask) = u8::try_from(weekday_mask)
                         .ok()
-                        .map(|value| value.with_timezone(&Utc))
-                });
-                Some(SuppressionRule { kind, expires_at })
-            })
+                        .filter(|mask| (1..=SUPPRESSION_ALL_WEEKDAYS).contains(mask))
+                    else {
+                        warn!(
+                            target: "sentinel::syslog",
+                            "skipping suppression {id}: weekday_mask {weekday_mask} is out of range"
+                        );
+                        return None;
+                    };
+                    let (start_minute, end_minute) = match (start_minute, end_minute) {
+                        (None, None) => (None, None),
+                        (Some(start), Some(end)) => {
+                            let start = u16::try_from(start).ok().filter(|minute| *minute < 1440);
+                            let end = u16::try_from(end).ok().filter(|minute| *minute < 1440);
+                            let (Some(start), Some(end)) = (start, end) else {
+                                warn!(
+                                    target: "sentinel::syslog",
+                                    "skipping suppression {id}: time window is out of range"
+                                );
+                                return None;
+                            };
+                            if start == end {
+                                warn!(
+                                    target: "sentinel::syslog",
+                                    "skipping suppression {id}: start_minute equals end_minute"
+                                );
+                                return None;
+                            }
+                            (Some(start), Some(end))
+                        }
+                        _ => {
+                            warn!(
+                                target: "sentinel::syslog",
+                                "skipping suppression {id}: time window must set both start and end"
+                            );
+                            return None;
+                        }
+                    };
+                    let expires_at = match expires_at {
+                        None => None,
+                        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
+                            Ok(value) => Some(value.with_timezone(&Utc)),
+                            Err(_) => {
+                                warn!(
+                                    target: "sentinel::syslog",
+                                    "skipping suppression {id}: expires_at is not a valid RFC 3339 timestamp"
+                                );
+                                return None;
+                            }
+                        },
+                    };
+                    Some(SuppressionRule {
+                        kind,
+                        expires_at,
+                        weekday_mask,
+                        start_minute,
+                        end_minute,
+                    })
+                },
+            )
             .collect();
         *self
             .rules
@@ -185,7 +578,10 @@ impl AlertFilter for SuppressionFilter {
             .rules
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        rules.iter().any(|rule| rule.matches(alert, now))
+        let mut domains: Option<Vec<String>> = None;
+        rules.iter().any(|rule| {
+            rule.applicable(alert, now, self.timezone) && rule.matches_kind(alert, &mut domains)
+        })
     }
 }
 
@@ -1371,47 +1767,469 @@ mod tests {
         assert_eq!(telemetry.syslog_sent_total(), 0);
     }
 
+    fn suppression_rule(kind: SuppressionKind) -> SuppressionRule {
+        SuppressionRule {
+            kind,
+            expires_at: None,
+            weekday_mask: SUPPRESSION_ALL_WEEKDAYS,
+            start_minute: None,
+            end_minute: None,
+        }
+    }
+
+    fn utc(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn tz(name: &str) -> Tz {
+        name.parse().unwrap()
+    }
+
     #[test]
     fn suppression_rules_match_each_supported_field_and_expire() {
         let alert = alert_row(1);
         let now = Utc::now();
+        let utc_tz = tz("UTC");
         let rule = |kind: SuppressionKind, expires_at: Option<DateTime<Utc>>| SuppressionRule {
             kind,
             expires_at,
+            weekday_mask: SUPPRESSION_ALL_WEEKDAYS,
+            start_minute: None,
+            end_minute: None,
         };
 
-        assert!(rule(SuppressionKind::Category(alert.category.clone()), None).matches(&alert, now));
-        assert!(rule(SuppressionKind::Tag(alert.tags[0].clone()), None).matches(&alert, now));
+        assert!(
+            rule(SuppressionKind::Category(alert.category.clone()), None)
+                .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            rule(SuppressionKind::Tag(alert.tags[0].clone()), None).matches(&alert, now, utc_tz)
+        );
         assert!(
             rule(
                 SuppressionKind::MitreTactic(alert.mitre_tactic_id.clone()),
                 None
             )
-            .matches(&alert, now)
+            .matches(&alert, now, utc_tz)
         );
         assert!(
             rule(
                 SuppressionKind::MitreTactic(alert.mitre_tactic_name.clone()),
                 None
             )
-            .matches(&alert, now)
+            .matches(&alert, now, utc_tz)
         );
-        assert!(rule(SuppressionKind::SignatureId(alert.signature_id), None).matches(&alert, now));
         assert!(
-            rule(SuppressionKind::Signature(alert.signature.clone()), None).matches(&alert, now)
+            rule(SuppressionKind::SignatureId(alert.signature_id), None)
+                .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            rule(SuppressionKind::Signature(alert.signature.clone()), None)
+                .matches(&alert, now, utc_tz)
         );
         assert!(
             !rule(SuppressionKind::Category("something else".to_owned()), None)
-                .matches(&alert, now)
+                .matches(&alert, now, utc_tz)
         );
         assert!(
             !rule(
                 SuppressionKind::Category(alert.category.clone()),
                 Some(now - chrono::Duration::seconds(1))
             )
-            .matches(&alert, now),
+            .matches(&alert, now, utc_tz),
             "an expired suppression must not match"
         );
+    }
+
+    #[test]
+    fn suppression_rules_match_ips_cidrs_ports_and_domains() {
+        let alert = alert_row(1);
+        let now = Utc::now();
+        let utc_tz = tz("UTC");
+
+        assert!(
+            suppression_rule(SuppressionKind::SrcIp("192.0.2.10".parse().unwrap()))
+                .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            !suppression_rule(SuppressionKind::SrcIp("192.0.2.11".parse().unwrap()))
+                .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            suppression_rule(SuppressionKind::DstIp("198.51.100.20".parse().unwrap()))
+                .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            !suppression_rule(SuppressionKind::DstIp("198.51.100.21".parse().unwrap()))
+                .matches(&alert, now, utc_tz)
+        );
+
+        // CIDR covers either the source or the destination address.
+        assert!(
+            suppression_rule(SuppressionKind::Cidr(Cidr::parse("192.0.2.0/24").unwrap()))
+                .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            suppression_rule(SuppressionKind::Cidr(
+                Cidr::parse("198.51.100.20/32").unwrap()
+            ))
+            .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            !suppression_rule(SuppressionKind::Cidr(Cidr::parse("10.0.0.0/8").unwrap()))
+                .matches(&alert, now, utc_tz)
+        );
+        assert!(
+            Cidr::parse("2001:db8::/32")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
+        assert!(
+            !Cidr::parse("2001:db8::/32")
+                .unwrap()
+                .contains("2001:db9::1".parse().unwrap())
+        );
+        assert!(
+            Cidr::parse("0.0.0.0/0")
+                .unwrap()
+                .contains("203.0.113.9".parse().unwrap())
+        );
+        assert!(
+            Cidr::parse("::/0")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
+        // An IPv4 rule never matches an IPv6 address and vice versa.
+        assert!(
+            !Cidr::parse("0.0.0.0/0")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
+
+        // Port matches the alert destination port only.
+        assert!(
+            suppression_rule(SuppressionKind::Port(alert.dest_port)).matches(&alert, now, utc_tz)
+        );
+        assert!(
+            !suppression_rule(SuppressionKind::Port(alert.dest_port.wrapping_add(1)))
+                .matches(&alert, now, utc_tz)
+        );
+
+        // Domains are extracted safely from the raw EVE line.
+        let mut with_domains = alert.clone();
+        with_domains.raw = serde_json::json!({
+            "event_type": "alert",
+            "dns": { "queries": [{ "rrname": "Mail.Example.Test." }] },
+            "tls": { "sni": "www.example.test" },
+            "http": { "hostname": "api.example.test" }
+        })
+        .to_string();
+        for name in ["mail.example.test", "www.example.test", "api.example.test"] {
+            assert!(
+                suppression_rule(SuppressionKind::Domain(name.to_owned())).matches(
+                    &with_domains,
+                    now,
+                    utc_tz
+                ),
+                "domain {name} should match the raw EVE candidate"
+            );
+        }
+        assert!(
+            !suppression_rule(SuppressionKind::Domain("other.example.test".to_owned())).matches(
+                &with_domains,
+                now,
+                utc_tz
+            )
+        );
+        // Older EVE DNS records carry the query name at dns.rrname.
+        let mut old_dns = alert.clone();
+        old_dns.raw = serde_json::json!({
+            "event_type": "alert",
+            "dns": { "type": "query", "rrname": "Old.Shape.Example.Test" }
+        })
+        .to_string();
+        assert!(
+            suppression_rule(SuppressionKind::Domain("old.shape.example.test".to_owned()))
+                .matches(&old_dns, now, utc_tz)
+        );
+        // Domain candidates are cached across rules for one alert: two rules
+        // share the parsed list rather than re-parsing raw EVE each time.
+        let alias = suppression_rule(SuppressionKind::Domain("old.shape.example.test".to_owned()));
+        let mut cache = None;
+        assert!(
+            suppression_rule(SuppressionKind::Domain("old.shape.example.test".to_owned()))
+                .matches_kind(&old_dns, &mut cache)
+        );
+        assert!(cache.is_some());
+        old_dns.raw = "{}".to_owned();
+        assert!(
+            alias.matches_kind(&old_dns, &mut cache),
+            "a second domain rule reuses the cached domain list"
+        );
+        // Exact match only: subdomains do not match their parent.
+        assert!(
+            !suppression_rule(SuppressionKind::Domain("example.test".to_owned())).matches(
+                &with_domains,
+                now,
+                utc_tz
+            )
+        );
+        // Alerts without a domain field never match a domain suppression.
+        assert!(
+            !suppression_rule(SuppressionKind::Domain("example.test".to_owned()))
+                .matches(&alert, now, utc_tz)
+        );
+    }
+
+    #[test]
+    fn suppression_time_windows_respect_weekdays_boundaries_and_cross_midnight() {
+        let mut alert = alert_row(1);
+        let now = Utc::now();
+        let utc_tz = tz("UTC");
+        let friday_only = 1_u8 << 4;
+        let thursday_and_friday = (1_u8 << 3) | (1_u8 << 4);
+        let monday_only = 1_u8 << 0;
+
+        let mut rule = suppression_rule(SuppressionKind::SignatureId(alert.signature_id));
+        rule.weekday_mask = monday_only;
+
+        alert.ts = utc("2026-12-14T10:00:00Z"); // Monday
+        assert!(rule.matches(&alert, now, utc_tz));
+        alert.ts = utc("2026-12-15T10:00:00Z"); // Tuesday
+        assert!(!rule.matches(&alert, now, utc_tz));
+
+        // 09:00 <= local minute < 17:00.
+        rule.weekday_mask = SUPPRESSION_ALL_WEEKDAYS;
+        rule.start_minute = Some(9 * 60);
+        rule.end_minute = Some(17 * 60);
+        for (ts, expected) in [
+            ("2026-12-18T08:59:59Z", false),
+            ("2026-12-18T09:00:00Z", true),
+            ("2026-12-18T16:59:59Z", true),
+            ("2026-12-18T17:00:00Z", false),
+        ] {
+            alert.ts = utc(ts);
+            assert_eq!(rule.matches(&alert, now, utc_tz), expected, "{ts}");
+        }
+
+        // Cross-midnight 22:00-06:00: the after-midnight tail belongs to the
+        // weekday on which the window started (previous local day).
+        rule.weekday_mask = friday_only;
+        rule.start_minute = Some(22 * 60);
+        rule.end_minute = Some(6 * 60);
+        for (ts, expected) in [
+            ("2026-12-18T22:00:00Z", true),  // Friday evening
+            ("2026-12-18T23:59:00Z", true),  // Friday late
+            ("2026-12-19T02:00:00Z", true),  // Saturday tail -> Friday's rule
+            ("2026-12-19T05:59:00Z", true),  // Saturday tail -> Friday's rule
+            ("2026-12-19T06:00:00Z", false), // end is exclusive
+            ("2026-12-19T22:00:00Z", false), // Saturday evening, not enabled
+            ("2026-12-18T02:00:00Z", false), // Friday tail -> Thursday, not enabled
+            ("2026-12-18T12:00:00Z", false), // outside both halves
+        ] {
+            alert.ts = utc(ts);
+            assert_eq!(rule.matches(&alert, now, utc_tz), expected, "{ts}");
+        }
+        rule.weekday_mask = thursday_and_friday;
+        alert.ts = utc("2026-12-18T02:00:00Z"); // Friday tail belongs to Thursday
+        assert!(rule.matches(&alert, now, utc_tz));
+
+        // The weekday mask applies to all-day rules as well.
+        rule.start_minute = None;
+        rule.end_minute = None;
+        rule.weekday_mask = monday_only;
+        alert.ts = utc("2026-12-14T23:30:00Z");
+        assert!(rule.matches(&alert, now, utc_tz));
+    }
+
+    #[test]
+    fn suppression_time_windows_follow_configured_timezone_and_dst() {
+        let mut alert = alert_row(1);
+        let now = Utc::now();
+        let rule = |mask: u8, start: Option<u16>, end: Option<u16>| SuppressionRule {
+            kind: SuppressionKind::SignatureId(alert.signature_id),
+            expires_at: None,
+            weekday_mask: mask,
+            start_minute: start,
+            end_minute: end,
+        };
+
+        // 2026-12-18T23:30Z is Friday in UTC but Saturday 07:30 in Shanghai.
+        alert.ts = utc("2026-12-18T23:30:00Z");
+        let friday_only = 1_u8 << 4;
+        assert!(rule(friday_only, None, None).matches(&alert, now, tz("UTC")));
+        assert!(!rule(friday_only, None, None).matches(&alert, now, tz("Asia/Shanghai")));
+
+        // 01:30Z is 09:30 in Asia/Shanghai: same weekday, different minute window.
+        alert.ts = utc("2026-12-18T01:30:00Z");
+        let window_09 = rule(SUPPRESSION_ALL_WEEKDAYS, Some(9 * 60), Some(10 * 60));
+        assert!(!window_09.matches(&alert, now, tz("UTC")));
+        assert!(window_09.matches(&alert, now, tz("Asia/Shanghai")));
+
+        // America/New_York DST 2026: spring forward on 2026-03-08 (02:00 ->
+        // 03:00) and fall back on 2026-11-01.
+        let ny = tz("America/New_York");
+        let sunday = 1_u8 << 6;
+        let window_03 = rule(sunday, Some(3 * 60), Some(4 * 60));
+        alert.ts = utc("2026-03-08T06:30:00Z"); // 01:30 EST (before the jump)
+        assert!(!window_03.matches(&alert, now, ny));
+        alert.ts = utc("2026-03-08T07:30:00Z"); // 03:30 EDT (after the jump)
+        assert!(window_03.matches(&alert, now, ny));
+
+        let window_01 = rule(sunday, Some(60), Some(2 * 60));
+        alert.ts = utc("2026-11-01T05:30:00Z"); // 01:30 EDT first occurrence
+        assert!(window_01.matches(&alert, now, ny));
+        alert.ts = utc("2026-11-01T06:30:00Z"); // 01:30 EST second occurrence
+        assert!(window_01.matches(&alert, now, ny));
+
+        // Expiry still wins over a matching field and window.
+        let mut expiring = rule(SUPPRESSION_ALL_WEEKDAYS, None, None);
+        expiring.expires_at = Some(utc("2026-12-18T00:00:00Z"));
+        alert.ts = utc("2026-12-18T10:00:00Z");
+        assert!(!expiring.matches(&alert, utc("2026-12-18T00:00:00Z"), tz("UTC")));
+        assert!(expiring.matches(&alert, utc("2026-12-17T23:59:59Z"), tz("UTC")));
+    }
+
+    #[test]
+    fn suppression_value_normalization_is_strict_and_canonical() {
+        assert_eq!(
+            normalize_suppression_value("src_ip", " ::ffff:192.0.2.10 ").unwrap(),
+            "192.0.2.10"
+        );
+        assert_eq!(
+            normalize_suppression_value("dst_ip", "2001:0DB8::0001").unwrap(),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            normalize_suppression_value("cidr", "10.1.2.3/16").unwrap(),
+            "10.1.0.0/16"
+        );
+        assert_eq!(
+            normalize_suppression_value("cidr", "::ffff:192.0.2.0/120").unwrap(),
+            "192.0.2.0/24"
+        );
+        assert_eq!(normalize_suppression_value("port", " 0080 ").unwrap(), "80");
+        assert_eq!(normalize_suppression_value("port", "0").unwrap(), "0");
+        assert_eq!(
+            normalize_suppression_value("port", "65535").unwrap(),
+            "65535"
+        );
+        assert_eq!(
+            normalize_suppression_value("domain", " Example.COM. ").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_suppression_value("category", " ET SCAN ").unwrap(),
+            "ET SCAN"
+        );
+
+        for (kind, raw) in [
+            ("src_ip", ""),
+            ("src_ip", "999.1.1.1"),
+            ("dst_ip", "not-an-ip"),
+            ("cidr", "10.0.0.0/33"),
+            ("cidr", "2001:db8::/129"),
+            ("cidr", "nonsense"),
+            ("port", "-1"),
+            ("port", "+80"),
+            ("port", "65536"),
+            ("port", "http"),
+            ("domain", ""),
+            ("domain", "."),
+            ("domain", "*.example.com"),
+            ("domain", "a b.example.com"),
+            ("domain", "a\u{0}.example.com"),
+            ("domain", "a..example.com"),
+            ("domain", ".example.com"),
+            ("domain", "bad/example.com"),
+        ] {
+            assert!(
+                normalize_suppression_value(kind, raw).is_err(),
+                "{kind} {raw:?} must be rejected"
+            );
+        }
+        assert!(normalize_suppression_domain(&"a".repeat(254)).is_err());
+    }
+
+    #[tokio::test]
+    async fn suppression_filter_loads_extended_rows_skips_invalid_and_refreshes() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let pool = store.pool().clone();
+        type Row<'a> = (&'a str, &'a str, &'a str, i64, Option<i64>, Option<i64>);
+        let rows: [Row<'_>; 4] = [
+            ("valid-src", "src_ip", "192.0.2.10", 127, None, None),
+            ("bad-cidr", "cidr", "not-a-cidr", 127, None, None),
+            ("bad-domain", "domain", "*.example.com", 127, None, None),
+            ("bad-port", "port", "http", 127, None, None),
+        ];
+        for (id, match_type, match_value, mask, start, end) in rows {
+            sqlx::query(
+                "INSERT INTO suppressions
+                 (id, match_type, match_value, weekday_mask, start_minute, end_minute)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(match_type)
+            .bind(match_value)
+            .bind(mask)
+            .bind(start)
+            .bind(end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // A malformed expires_at must not silently mean "never expires": the
+        // row is skipped like any other invalid suppression.
+        sqlx::query(
+            "INSERT INTO suppressions (id, match_type, match_value, expires_at) \
+             VALUES ('bad-expiry', 'signature', '9001', 'not-a-timestamp')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let filter = SuppressionFilter::load_with_timezone(pool.clone(), "Asia/Shanghai")
+            .await
+            .unwrap();
+        let alert = alert_row(1);
+        assert!(filter.is_suppressed(&alert), "valid src_ip rule matches");
+        let mut signature_only = alert.clone();
+        signature_only.src_ip = std::net::Ipv4Addr::new(203, 0, 113, 77)
+            .to_ipv6_mapped()
+            .octets();
+        signature_only.dest_port = 81;
+        signature_only.signature_id = 9001;
+        assert!(
+            !filter.is_suppressed(&signature_only),
+            "invalid expires_at row must be skipped, not treated as never-expiring"
+        );
+
+        // A second rule added later is picked up by an explicit refresh.
+        let mut second = alert_row(2);
+        second.src_ip = std::net::Ipv4Addr::new(203, 0, 113, 50)
+            .to_ipv6_mapped()
+            .octets();
+        second.dest_port = 4444;
+        assert!(!filter.is_suppressed(&second));
+        sqlx::query(
+            "INSERT INTO suppressions (id, match_type, match_value) VALUES ('port-1', 'port', '4444')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!filter.is_suppressed(&second), "not loaded before refresh");
+        filter.refresh().await.unwrap();
+        assert!(filter.is_suppressed(&second), "refresh picks up new rows");
+
+        // An invalid timezone falls back to UTC rather than failing loading.
+        let fallback = SuppressionFilter::load_with_timezone(pool, "Mars/Olympus")
+            .await
+            .unwrap();
+        assert!(fallback.is_suppressed(&alert));
     }
 
     #[tokio::test]

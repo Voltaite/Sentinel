@@ -320,6 +320,17 @@ token 在 HTTP 启用后也会被清除、不会复活；临时口令只显示�
 审计详情 `details` 为脱敏非敏感 JSON（最多 2048 字节，超限为
 `{"truncated":true}`），不含口令/令牌/hash。
 
+告警抑制排查：规则在 SQLite `suppressions`（迁移 0007 起支持 `src_ip`/`dst_ip`/
+`cidr`/`port`/`domain` 与 `weekday_mask`/`start_minute`/`end_minute`）；syslog 仅在
+live 插入路径外发，只读校验规则：
+`sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'SELECT match_type, match_value, weekday_mask, start_minute, end_minute, expires_at FROM suppressions ORDER BY created_at DESC;'`。
+时间窗按 `rules.timezone`（默认 UTC）计算，跨午夜后半夜按窗口开始日归属；无效
+规则行会记 warn 并被刷新循环跳过而不会停服；若启动时整次查询失败会 warn 并禁用
+抑制过滤（继续外发，修复 SQLite 后重启）。抑制只过滤 syslog 外发，不改变 ClickHouse
+入库、列表/驾驶舱/SSE，列表不标记 suppressed；确认/关闭 triage 状态仍不过滤外发。
+修改规则后最迟 15 秒或重启 `sentinel serve` 生效；排查外发时同时检查
+`syslog_sent`/`syslog_dropped` 与收集端日志。
+
 若 ClickHouse 鉴权失败：核对 `/etc/sentinel/sentinel.toml`（或 settings applied
 配置）与 `secrets/active/storage-clickhouse-password`（secret 文件名由键
 `storage.clickhouse.password` 按 slug 规则转换，规则源 `auth_key` 同理）；

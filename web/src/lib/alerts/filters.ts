@@ -182,6 +182,79 @@ export function normalizeIpAddress(value: string): string | null {
 	return formatIpv6(groups);
 }
 
+function formatIpv4(value: number): string {
+	const unsigned = value >>> 0;
+	return `${(unsigned >>> 24) & 0xff}.${(unsigned >>> 16) & 0xff}.${(unsigned >>> 8) & 0xff}.${unsigned & 0xff}`;
+}
+
+function maskIpv4(value: number, prefix: number): number {
+	if (prefix === 0) return 0;
+	const mask = (0xffffffff << (32 - prefix)) >>> 0;
+	return (value & mask) >>> 0;
+}
+
+function maskIpv6Groups(groups: number[], prefix: number): number[] {
+	return groups.map((group, index) => {
+		const start = index * 16;
+		if (prefix >= start + 16) return group;
+		if (prefix <= start) return 0;
+		const bits = prefix - start;
+		const mask = (0xffff << (16 - bits)) & 0xffff;
+		return group & mask;
+	});
+}
+
+/**
+ * Canonicalize a CIDR or bare address the same way the backend's
+ * `enrich::asset::canonical_cidr` does: mask host bits, fold IPv4-mapped
+ * IPv6 networks with prefix >= /96 into IPv4, default a bare address to /32
+ * or /128, and compress IPv6. Returns null for invalid input.
+ */
+export function normalizeCidr(value: string): string | null {
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	const pieces = trimmed.split('/');
+	if (pieces.length > 2) return null;
+	const addressText = pieces[0]?.trim() ?? '';
+	const prefixText = pieces[1]?.trim();
+	if (!addressText) return null;
+	const parsePrefix = (max: number): number | null => {
+		if (prefixText === undefined) return max;
+		if (!/^\d{1,3}$/.test(prefixText)) return null;
+		const prefix = Number(prefixText);
+		return Number.isInteger(prefix) && prefix >= 0 && prefix <= max ? prefix : null;
+	};
+	if (!addressText.includes(':')) {
+		const parts = parseIpv4Parts(addressText);
+		if (!parts) return null;
+		const prefix = parsePrefix(32);
+		if (prefix === null) return null;
+		const raw = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+		return `${formatIpv4(maskIpv4(raw, prefix))}/${prefix}`;
+	}
+	const groups = parseIpv6Groups(addressText);
+	if (!groups) return null;
+	const prefix = parsePrefix(128);
+	if (prefix === null) return null;
+	const isMapped =
+		groups[0] === 0 &&
+		groups[1] === 0 &&
+		groups[2] === 0 &&
+		groups[3] === 0 &&
+		groups[4] === 0 &&
+		groups[5] === 0xffff;
+	if (isMapped && prefix >= 96) {
+		const raw =
+			(((groups[6] >> 8) & 0xff) << 24) |
+			((groups[6] & 0xff) << 16) |
+			(((groups[7] >> 8) & 0xff) << 8) |
+			(groups[7] & 0xff);
+		const v4Prefix = prefix - 96;
+		return `${formatIpv4(maskIpv4(raw >>> 0, v4Prefix))}/${v4Prefix}`;
+	}
+	return `${formatIpv6(maskIpv6Groups(groups, prefix))}/${prefix}`;
+}
+
 function normalizeIpField(value: string): string {
 	const trimmed = cleanText(value);
 	if (!trimmed) return '';

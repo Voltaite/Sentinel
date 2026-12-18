@@ -2,6 +2,33 @@
 
 ## 未发布
 
+### 流影借鉴切片 6：抑制扩展到 IP/CIDR/端口/域名与生效时间窗
+
+- 新增 SQLite 迁移 `0007_suppressions_window.sql`：重建 `suppressions` 以放开
+  `match_type` CHECK（新增 `src_ip`/`dst_ip`/`cidr`/`port`/`domain`），新增
+  `weekday_mask`（7 位 Mon..Sun，默认 127=每天）、可空成对 `start_minute`/
+  `end_minute`（0..1439，支持跨午夜）；保留原有列/数据/FK `ON DELETE SET NULL`
+  与 `UNIQUE(match_type, match_value)` 语义，旧行升级后等价于每天/全天。rebase 合入 main 0005 后迁移集合为
+  `[1,2,3,4,5,6,7]`/7（SQLite 最终 0001–0007 共 7 个迁移文件）。
+- `POST/GET /api/v1/suppressions` 支持 `weekdays`（1=周一…7=周日，去重；省略/空数组
+  =每天）、成对 `start_time`/`end_time`（`HH:MM`，开始晚于结束跨午夜，后半夜星期
+  按窗口开始日算，按 `rules.timezone` 解释，默认 UTC；不等同服务器本地时区）；
+  `match_value` 严格校验并规范化：IP（IPv4-mapped 折叠）、CIDR（掩主机位/裸 IP）、
+  端口 0–65535、域名 trim/lower/去一个尾点且禁止通配符/空白/控制字符/非法标签；
+  非法 400 带 field；创建/删除审计 details 含 match_type/match_value/weekdays/
+  start_time/end_time/timezone/has_expiry（不含 secret）；旧请求/旧数据保持兼容。
+- `SuppressionFilter` 扩展匹配与热刷新：源/目标 IP、CIDR（源或目标命中）、目标
+  端口、域名（从告警 raw EVE 的 DNS query/TLS SNI/HTTP Host 精确匹配，无域名不
+  命中）；时间窗按配置时区与告警时间戳判断并保留 `expires_at`；无效行加载时安全
+  跳过；15s 刷新与 syslog 热重建沿用；被抑制告警不入 syslog 队列；ClickHouse
+  入库/列表/驾驶舱/SSE 不变，列表不标记 suppressed。
+- WebUI 告警抽屉抑制表单新增 9 类选择与输入提示、周一到周日复选、起止时间
+  （跨午夜）、时区说明和中文校验；列表展示规则类型/值/时间窗/过期时间；纯逻辑
+  `actions.ts` 与 Vitest 覆盖规范化/校验/请求构造/时间窗转换/文案；不新增依赖。
+- 同步 OpenAPI 契约、前端 TypeScript schema、后端单测/集成测试（迁移保数据、
+  全部类型校验与规范化、时间窗/时区/DST/跨午夜/过期、syslog 过滤与热刷新、RBAC/
+  CSRF/审计）与文档（`ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CONTEXT/README`）。
+
 ### 流影借鉴切片 5：资产分页/搜索与资产画像
 
 - 新增 `GET /api/v1/assets` keyset 分页与搜索：按 `(name, id)` 升序，`limit`

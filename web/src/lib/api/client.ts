@@ -46,7 +46,16 @@ export type AlertBatchStateResponse = components['schemas']['AlertBatchStateResp
 export type TimelineEntry = components['schemas']['TimelineEntry'];
 export type Suppression = components['schemas']['SuppressionItem'];
 export type SuppressionList = components['schemas']['SuppressionListResponse'];
-export type SuppressionMatchType = 'category' | 'tag' | 'mitre_tactic' | 'signature';
+export type SuppressionMatchType =
+	| 'category'
+	| 'tag'
+	| 'mitre_tactic'
+	| 'signature'
+	| 'src_ip'
+	| 'dst_ip'
+	| 'cidr'
+	| 'port'
+	| 'domain';
 export type PcapItem = components['schemas']['PcapItem'];
 export type PcapList = components['schemas']['PcapListResponse'];
 export type FlowItem = components['schemas']['FlowItem'];
@@ -487,6 +496,12 @@ export interface SuppressionInput {
 	match_value: string;
 	reason?: string | null;
 	expires_at?: string | null;
+	/** 1 = Monday .. 7 = Sunday; omitted or [] means every day. */
+	weekdays?: number[] | null;
+	/** Local HH:MM in the backend rules.timezone; pair with end_time. */
+	start_time?: string | null;
+	/** Local HH:MM; earlier than start_time spans midnight. */
+	end_time?: string | null;
 }
 
 export interface ListPcapOptions {

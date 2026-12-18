@@ -3851,16 +3851,27 @@ export interface components {
             created_at: string;
             /** @description User that created it, `null` for rows written before auth existed. */
             created_by?: string | null;
+            /**
+             * @description Local window end `HH:MM` in `rules.timezone`; `null` means all day.
+             *     An end earlier than `start_time` spans midnight.
+             */
+            end_time?: string | null;
             /** @description Expiry, RFC 3339; `null` means "never". */
             expires_at?: string | null;
             /** @description Row id. */
             id: string;
-            /** @description `category`, `tag`, `mitre_tactic` or `signature`. */
+            /**
+             * @description `category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,
+             *     `cidr`, `port` or `domain`.
+             */
             match_type: string;
-            /** @description Value matched against the alert field. */
+            /** @description Canonical value matched against the alert field. */
             match_value: string;
             /** @description Why the suppression exists. */
             reason?: string | null;
+            /** @description Local window start `HH:MM` in `rules.timezone`; `null` means all day. */
+            start_time?: string | null;
+            weekdays: number[];
         };
         /** @description `GET /api/v1/suppressions` response. */
         SuppressionListResponse: {
@@ -3871,20 +3882,32 @@ export interface components {
         };
         /** @description `POST /api/v1/suppressions` body. */
         SuppressionRequest: {
+            /**
+             * @description Optional local window end `HH:MM` in `rules.timezone` (exclusive);
+             *     earlier than `start_time` means the window crosses midnight.
+             */
+            end_time?: string | null;
             /** @description Optional expiry, RFC 3339. */
             expires_at?: string | null;
             /**
-             * @description `category`, `tag`, `mitre_tactic` or `signature`.
+             * @description `category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,
+             *     `cidr`, `port` or `domain`.
              * @example category
              */
             match_type: string;
             /**
-             * @description Value to suppress, e.g. `ET SCAN`.
+             * @description Value to suppress, e.g. `ET SCAN`, an IP/CIDR, a port or a domain.
              * @example ET SCAN
              */
             match_value: string;
             /** @description Optional reason shown in the WebUI. */
             reason?: string | null;
+            /**
+             * @description Optional local window start `HH:MM` in `rules.timezone` (default UTC);
+             *     must be paired with `end_time`. Omit both for all day.
+             */
+            start_time?: string | null;
+            weekdays?: number[] | null;
         };
         /** @description `POST /api/v1/settings/syslog/test` response. */
         SyslogTestResponse: {

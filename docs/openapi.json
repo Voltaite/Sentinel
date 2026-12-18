@@ -11543,6 +11543,7 @@
           "id",
           "match_type",
           "match_value",
+          "weekdays",
           "created_at"
         ],
         "properties": {
@@ -11557,6 +11558,13 @@
             ],
             "description": "User that created it, `null` for rows written before auth existed."
           },
+          "end_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Local window end `HH:MM` in `rules.timezone`; `null` means all day.\nAn end earlier than `start_time` spans midnight."
+          },
           "expires_at": {
             "type": [
               "string",
@@ -11570,11 +11578,11 @@
           },
           "match_type": {
             "type": "string",
-            "description": "`category`, `tag`, `mitre_tactic` or `signature`."
+            "description": "`category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,\n`cidr`, `port` or `domain`."
           },
           "match_value": {
             "type": "string",
-            "description": "Value matched against the alert field."
+            "description": "Canonical value matched against the alert field."
           },
           "reason": {
             "type": [
@@ -11582,6 +11590,22 @@
               "null"
             ],
             "description": "Why the suppression exists."
+          },
+          "start_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Local window start `HH:MM` in `rules.timezone`; `null` means all day."
+          },
+          "weekdays": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 7,
+              "minimum": 1
+            }
           }
         }
       },
@@ -11616,6 +11640,13 @@
           "match_value"
         ],
         "properties": {
+          "end_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional local window end `HH:MM` in `rules.timezone` (exclusive);\nearlier than `start_time` means the window crosses midnight."
+          },
           "expires_at": {
             "type": [
               "string",
@@ -11625,12 +11656,12 @@
           },
           "match_type": {
             "type": "string",
-            "description": "`category`, `tag`, `mitre_tactic` or `signature`.",
+            "description": "`category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,\n`cidr`, `port` or `domain`.",
             "example": "category"
           },
           "match_value": {
             "type": "string",
-            "description": "Value to suppress, e.g. `ET SCAN`.",
+            "description": "Value to suppress, e.g. `ET SCAN`, an IP/CIDR, a port or a domain.",
             "example": "ET SCAN"
           },
           "reason": {
@@ -11639,6 +11670,25 @@
               "null"
             ],
             "description": "Optional reason shown in the WebUI."
+          },
+          "start_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional local window start `HH:MM` in `rules.timezone` (default UTC);\nmust be paired with `end_time`. Omit both for all day."
+          },
+          "weekdays": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 7,
+              "minimum": 1
+            }
           }
         }
       },

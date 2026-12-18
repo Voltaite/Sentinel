@@ -492,7 +492,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     同目标 IP（不分端口）四组，无同手法（签名/tag/MITRE technique）分组，每组
     上限 200（PLAN 写 50）；导出报告复用同一逻辑并受同样上限；
   - 抑制列表与 PCAP 列表只取前 50 条（抑制有截断提示，PCAP 无加载更多）；导出报告
-    PCAP 元数据最多 100 条并带 `truncated`；
+    PCAP 元数据最多 100 条并带 `truncated`；抑制列表不标记告警是否被抑制；
   - 浏览器 `localStorage` 保存告警列表列显示偏好（`sentinel.alerts.columns.v1`），
     至少保留一列；
   - `asset_group` 网段匹配按组内网段任一命中，不做跨组重叠最长前缀；存量兜底
@@ -577,23 +577,27 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **后续阶段**：按运维需求再评估用户删除/分页/搜索、自助改密与首次登录强制改密、
   更多写接口的 details；P5 不阻塞。
 
-### 4.9 流影切片 4 分支迁移与 rebase 限制（限制）
+### 4.9 流影切片 4/6 分支迁移与 rebase 限制（限制）
 
 - **现状**：本分支仍基于旧 main（SQLite 只有 `0001_init`–`0004_config_management`），
-  新增了 `0006_audit_details.sql`；`0005_signature_labels.sql` 预留给 main 的
-  `signature_labels` 迁移。sqlx 在全新/仅迁移过 0001–0004 的库上接受跳号并记录
-  `_sqlx_migrations` 版本 `[1,2,3,4,6]`（迁移断言 5）。当前分支创建 14 张业务表
-  （加 `_sqlx_migrations` 共 15 张）；rebase 合入 main 的 0005 后应为 **16 张业务表
-  （加 `_sqlx_migrations` 共 17 张）**，迁移文件共 6 个，应用版本列表为
-  `[1,2,3,4,5,6]`，迁移断言改为 6。
+  新增了 `0006_audit_details.sql` 与 `0007_suppressions_window.sql`；
+  `0005_signature_labels.sql` 预留给 main 的 `signature_labels` 迁移。sqlx 在全新/
+  仅迁移过 0001–0004 的库上接受跳号并记录 `_sqlx_migrations` 版本
+  `[1,2,3,4,6,7]`（迁移断言 6）。当前分支创建 14 张业务表（`0007` 只重建
+  `suppressions`，业务表数不变；加 `_sqlx_migrations` 共 15 张）；rebase 合入 main
+  的 0005 后应为 **16 张业务表（加 `_sqlx_migrations` 共 17 张）**，迁移文件共 7 个，
+  应用版本列表为 `[1,2,3,4,5,6,7]`，迁移断言改为 7。
 - **影响 / 规避**：**当前分支二进制不能直接用于已由 main（含 0005）迁移过的
   SQLite 库**：该库 `_sqlx_migrations` 有本分支 migrator 不认识的 0005，sqlx 会报
   `VersionMissing`。不要对正式/已迁移库使用本分支产物；rebase 时需合并
   `0005_signature_labels.sql` 与 labels 映射、同步迁移计数断言
-  （`store/sqlite.rs`/`cli.rs` 的迁移断言 5→6、版本列表加 5；备份测试
+  （`store/sqlite.rs`/`cli.rs` 的迁移断言 6→7、版本列表加 5；备份测试
   `tests/backup.rs` 的 14 张业务表/15 张总表种子与注释调整为 16/17，并同步
   文档与备份/恢复行数校验）、重新生成 `docs/openapi.json` 与
-  `web/src/lib/api/schema.ts` 并重跑全套门禁。
+  `web/src/lib/api/schema.ts` 并重跑全套门禁。**迁移 0007 是表重建迁移，必须经
+  `sentinel migrate`/`sentinel serve` 的 sqlx 事务执行**（SQLite DDL 可回滚；
+  事务中途失败/ROLLBACK 保留旧表、旧行与旧 CHECK，已有显式事务回滚测试）；不要在
+  事务外手工逐条执行 DROP/ALTER，进程中断可能丢失 `suppressions` 表。
 - **切片 5 说明**：资产分页/搜索与资产画像不新增迁移，主要改动
   `api/assets.rs`、`enrich/asset.rs`（分页查询 helper）、`api/mod.rs`（路由/
   OpenAPI）、`tests/assets.rs`、前端 `/assets`、`src/lib/assets/`、
@@ -714,7 +718,18 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   410。
 - syslog 外发仅 live 插入路径（重放/spool 重试不外发，at-most-once）；队列满丢弃
   计 `syslog_dropped`、发送失败计 `syslog_send_failures`；已确认/已关闭 triage
-  状态不过滤外发（抑制过滤已实现但不看 triage 状态）。
+  状态不过滤外发（抑制过滤已实现但不看 triage 状态）。抑制扩展为
+  `src_ip`/`dst_ip`/`cidr`/`port`/`domain` 与周/时段/跨午夜时间窗（按 `rules.timezone`，
+  默认 UTC，跨午夜后半夜按窗口开始日算星期；域名为 raw EVE DNS query/TLS SNI/
+  HTTP Host 精确匹配、不支持通配符、无域名不命中）；抑制只过滤 syslog 外发，
+  不改变告警入库/列表/驾驶舱/SSE，列表不标记 suppressed；唯一键仍为
+  `(match_type, match_value)`，时间窗字段随旧库升级默认每天/全天；切片 6 说明见
+  `CONTEXT.md` 文末。
+- 抑制过滤边界：`serve` 启动时若整次 `suppressions` 查询失败（SQLite 锁/损坏），
+  只记 warn 并**禁用抑制过滤**（继续外发、不启动刷新任务，也不自动重试加载），
+  需修复 SQLite 后重启；单行无效 `match_type`/`match_value`/时间窗/`expires_at`
+  只 warn 跳过该行，不影响其它规则；API 列表对损坏的窗口列降级为每天/全天并保留
+  行 id 以便删除；`GET /suppressions` 不标记告警是否被抑制。
 - 告警 `q` 忽略、SSE 水位+30s 宽限期等见 §2.5/§4.4。
 - 资产更新/告警富化按入库时当前资产表；改资产/组后历史行不回溯重写（`asset_group`
   筛选有兜底，见 §4.4）；资产画像告警按名称匹配历史行，改名后旧告警不回溯；

@@ -1106,6 +1106,53 @@ mod tests {
             assert!(paths.contains_key(path), "missing {path}");
         }
 
+        let suppression_item = &doc["components"]["schemas"]["SuppressionItem"];
+        assert!(
+            suppression_item["properties"].get("weekdays").is_some(),
+            "SuppressionItem missing weekdays"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["type"], "array",
+            "SuppressionItem.weekdays must be an array"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["items"]["type"], "integer",
+            "SuppressionItem.weekdays items must be integers"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["items"]["minimum"], 1,
+            "SuppressionItem.weekdays minimum must be 1"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["items"]["maximum"], 7,
+            "SuppressionItem.weekdays maximum must be 7"
+        );
+        for field in ["start_time", "end_time"] {
+            assert!(
+                suppression_item["properties"].get(field).is_some(),
+                "SuppressionItem missing {field}"
+            );
+        }
+        let suppression_request = &doc["components"]["schemas"]["SuppressionRequest"]["properties"];
+        for field in ["weekdays", "start_time", "end_time"] {
+            assert!(
+                suppression_request.get(field).is_some(),
+                "SuppressionRequest missing {field}"
+            );
+        }
+        let request_weekdays = &suppression_request["weekdays"];
+        assert_eq!(
+            request_weekdays["items"]["type"], "integer",
+            "SuppressionRequest.weekdays items must be integers"
+        );
+        assert_eq!(
+            request_weekdays["items"]["minimum"], 1,
+            "SuppressionRequest.weekdays minimum must be 1"
+        );
+        assert_eq!(
+            request_weekdays["items"]["maximum"], 7,
+            "SuppressionRequest.weekdays maximum must be 7"
+        );
         let schemes = doc["components"]["securitySchemes"]
             .as_object()
             .expect("security schemes");

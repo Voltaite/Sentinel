@@ -23,6 +23,8 @@
 		type SuppressionMatchType
 	} from '$lib/api/client';
 	import {
+		SUPPRESSION_STATUS_WEEKDAYS,
+		WEEKDAY_LABELS,
 		alertExportFilename,
 		buildSuppressionRequest,
 		isValidMatchType,
@@ -30,6 +32,7 @@
 		resolveSuppressionExpiry,
 		suppressionErrorMessage,
 		suppressionSuggestions,
+		suppressionWindowLabel,
 		validateNote,
 		validateSuppressionForm
 	} from '$lib/alerts/actions';
@@ -128,6 +131,9 @@
 	let matchValue = $state(String(alert.signature_id));
 	let suppressionReason = $state('');
 	let expiresLocal = $state('');
+	let selectedWeekdays = $state<number[]>([...SUPPRESSION_STATUS_WEEKDAYS]);
+	let startTime = $state('');
+	let endTime = $state('');
 
 	// --- note ---------------------------------------------------------------
 	let noteDraft = $state('');
@@ -334,6 +340,14 @@
 		suppressionNotice = null;
 	}
 
+	function toggleWeekday(day: number): void {
+		if (selectedWeekdays.includes(day)) {
+			selectedWeekdays = selectedWeekdays.filter((value) => value !== day);
+		} else {
+			selectedWeekdays = [...selectedWeekdays, day].sort((left, right) => left - right);
+		}
+	}
+
 	async function submitSuppression(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 		if (!canWrite || suppressionBusy) return;
@@ -349,7 +363,10 @@
 			match_type: matchType,
 			match_value: matchValue,
 			reason: suppressionReason,
-			expires_at: expiresIso
+			expires_at: expiresIso,
+			weekdays: selectedWeekdays,
+			start_time: startTime,
+			end_time: endTime
 		};
 		const validation = validateSuppressionForm(form);
 		if (validation) {
@@ -365,6 +382,9 @@
 			suppressionNotice = '已创建抑制规则';
 			suppressionReason = '';
 			expiresLocal = '';
+			selectedWeekdays = [...SUPPRESSION_STATUS_WEEKDAYS];
+			startTime = '';
+			endTime = '';
 		} catch (error) {
 			suppressionError = suppressionErrorMessage(error);
 		} finally {
@@ -390,12 +410,60 @@
 		}
 	}
 
-	const matchTypeLabels: Record<string, string> = {
-		category: '分类（category）',
-		tag: '标签（tag）',
-		mitre_tactic: 'MITRE 战术',
-		signature: '规则（SID 或签名文本）'
+	const matchTypeMeta: Record<
+		SuppressionMatchType,
+		{ label: string; placeholder: string; hint: string }
+	> = {
+		signature: {
+			label: '规则（SID 或签名文本）',
+			placeholder: '如 2010935 或完整签名文本',
+			hint: '数字优先按 SID 匹配，其余按签名文本精确匹配。'
+		},
+		category: {
+			label: '分类（category）',
+			placeholder: '如 ET SCAN',
+			hint: '精确匹配告警分类名称（去除首尾空白）。'
+		},
+		tag: {
+			label: '标签（tag）',
+			placeholder: '如 scan',
+			hint: '命中告警任一标签即可。'
+		},
+		mitre_tactic: {
+			label: 'MITRE 战术',
+			placeholder: '如 TA0001 或 Initial_Access',
+			hint: '匹配 MITRE 战术 ID 或名称。'
+		},
+		src_ip: {
+			label: '源 IP（src_ip）',
+			placeholder: '如 192.0.2.10 或 2001:db8::1',
+			hint: 'IPv4/IPv6 精确匹配告警源地址，自动规范化（IPv4-mapped 折叠为 IPv4）。'
+		},
+		dst_ip: {
+			label: '目标 IP（dst_ip）',
+			placeholder: '如 198.51.100.20 或 2001:db8::2',
+			hint: 'IPv4/IPv6 精确匹配告警目标地址，自动规范化。'
+		},
+		cidr: {
+			label: 'CIDR 网段（cidr）',
+			placeholder: '如 10.0.0.0/8 或 2001:db8::/32',
+			hint: '告警源 IP 或目标 IP 落入任一网段即命中；主机位会被掩掉，支持裸 IP（按 /32 或 /128）。'
+		},
+		port: {
+			label: '目标端口（port）',
+			placeholder: '0-65535，如 443',
+			hint: '仅匹配告警目标端口（dest_port）；0 表示 ingest 缺失端口的默认值。'
+		},
+		domain: {
+			label: '域名（domain）',
+			placeholder: '如 example.com（不支持通配符）',
+			hint: '精确匹配告警 raw EVE 中的 DNS query / TLS SNI / HTTP Host；忽略大小写与末尾点，无域名不命中。'
+		}
 	};
+
+	const matchTypeLabels: Record<string, string> = Object.fromEntries(
+		Object.entries(matchTypeMeta).map(([type, meta]) => [type, meta.label])
+	);
 
 	let detailFields = $derived([
 		{ label: '告警 ID', value: detail.alert_id, mono: true },
@@ -842,10 +910,9 @@
 								onchange={handleMatchTypeChange}
 								disabled={!canWrite || suppressionBusy}
 							>
-								<option value="signature">规则（SID 或签名文本）</option>
-								<option value="category">分类（category）</option>
-								<option value="tag">标签（tag）</option>
-								<option value="mitre_tactic">MITRE 战术</option>
+								{#each Object.entries(matchTypeMeta) as [value, meta] (value)}
+									<option {value}>{meta.label}</option>
+								{/each}
 							</select>
 						</label>
 						<label class="block text-xs">
@@ -855,7 +922,7 @@
 								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
 								bind:value={matchValue}
 								disabled={!canWrite || suppressionBusy}
-								placeholder="如 SID、分类名、标签或战术"
+								placeholder={matchTypeMeta[matchType].placeholder}
 							/>
 						</label>
 						<label class="block text-xs">
@@ -877,7 +944,49 @@
 								disabled={!canWrite || suppressionBusy}
 							/>
 						</label>
+						<div class="sm:col-span-2">
+							<span class="text-xs text-slate-500">
+								生效星期（1=周一…7=周日；全不选=每天）
+							</span>
+							<div class="mt-1 flex flex-wrap gap-1.5">
+								{#each SUPPRESSION_STATUS_WEEKDAYS as day (day)}
+									<label
+										class="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-700"
+									>
+										<input
+											type="checkbox"
+											checked={selectedWeekdays.includes(day)}
+											onchange={() => toggleWeekday(day)}
+											disabled={!canWrite || suppressionBusy}
+										/>
+										{WEEKDAY_LABELS[day]}
+									</label>
+								{/each}
+							</div>
+						</div>
+						<label class="block text-xs">
+							<span class="text-slate-500">生效开始时间（可选，HH:MM）</span>
+							<input
+								type="time"
+								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								bind:value={startTime}
+								disabled={!canWrite || suppressionBusy}
+							/>
+						</label>
+						<label class="block text-xs">
+							<span class="text-slate-500">生效结束时间（可选，早于开始时间表示跨午夜）</span>
+							<input
+								type="time"
+								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								bind:value={endTime}
+								disabled={!canWrite || suppressionBusy}
+							/>
+						</label>
 					</div>
+					<p class="text-[11px] text-slate-400">{matchTypeMeta[matchType].hint}</p>
+					<p class="text-[11px] text-slate-400">
+						时间窗按后端配置的 rules.timezone 解释（默认 UTC，不随浏览器本地时区）；起止时间需同时填写或同时留空，跨午夜时段按窗口开始日的星期归属。过期时间按浏览器本地时间转换为 UTC 提交。
+					</p>
 					<div class="flex flex-wrap items-center gap-2">
 						<button
 							type="submit"
@@ -887,7 +996,7 @@
 							{suppressionBusy ? '创建中…' : '创建抑制规则'}
 						</button>
 						<span class="text-[11px] text-slate-400">
-							抑制同时作用于 syslog 外发；不影响已入库告警。
+							抑制只作用于 syslog 外发过滤；不改变告警入库，不影响列表/驾驶舱/SSE，列表也不会标记已抑制。
 						</span>
 					</div>
 				</form>
@@ -934,6 +1043,12 @@
 											: item.match_type}
 									</span>
 									<span class="min-w-0 flex-1 break-all text-slate-700">{item.match_value}</span>
+									<span
+										class="shrink-0 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-700"
+										title="时间窗按后端 rules.timezone（默认 UTC）计算"
+									>
+										{suppressionWindowLabel(item)}
+									</span>
 									{#if item.reason}
 										<span class="hidden max-w-32 truncate text-slate-400 sm:inline" title={item.reason}>
 											{item.reason}

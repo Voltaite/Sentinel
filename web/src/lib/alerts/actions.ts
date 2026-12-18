@@ -5,8 +5,9 @@ import {
 	type AlertStateStatus,
 	type SuppressionMatchType
 } from '../api/client';
+import { validateIpOrCidr } from '../assets/model';
 import { parseShanghaiDateTimeLocal } from '../utils/format';
-import { parseRfc3339Ms } from './filters';
+import { normalizeCidr, normalizeIpAddress, parseRfc3339Ms } from './filters';
 
 export const NOTE_MAX_BYTES = 4096;
 
@@ -68,10 +69,38 @@ export function suppressionErrorMessage(error: unknown): string {
 	return describeApiError(error);
 }
 
+export const SUPPRESSION_MATCH_TYPES: readonly SuppressionMatchType[] = [
+	'category',
+	'tag',
+	'mitre_tactic',
+	'signature',
+	'src_ip',
+	'dst_ip',
+	'cidr',
+	'port',
+	'domain'
+];
+
+export const SUPPRESSION_STATUS_WEEKDAYS = [1, 2, 3, 4, 5, 6, 7] as const;
+
+export const WEEKDAY_LABELS: Record<number, string> = {
+	1: '周一',
+	2: '周二',
+	3: '周三',
+	4: '周四',
+	5: '周五',
+	6: '周六',
+	7: '周日'
+};
+
 export function isValidMatchType(value: string): value is SuppressionMatchType {
-	return (
-		value === 'category' || value === 'tag' || value === 'mitre_tactic' || value === 'signature'
-	);
+	return (SUPPRESSION_MATCH_TYPES as readonly string[]).includes(value);
+}
+
+function suggestedCidr(ip: string): string {
+	const normalized = normalizeIpAddress(ip);
+	if (!normalized) return '';
+	return `${normalized}/${normalized.includes(':') ? 128 : 32}`;
 }
 
 /** Field values that best match the alert for each suppression match type. */
@@ -80,7 +109,12 @@ export function suppressionSuggestions(alert: AlertItem): Record<SuppressionMatc
 		signature: String(alert.signature_id),
 		category: alert.category,
 		tag: alert.tags[0] ?? '',
-		mitre_tactic: alert.mitre_tactic_id || alert.mitre_tactic_name
+		mitre_tactic: alert.mitre_tactic_id || alert.mitre_tactic_name,
+		src_ip: alert.src_ip,
+		dst_ip: alert.dest_ip,
+		cidr: suggestedCidr(alert.src_ip),
+		port: String(alert.dest_port),
+		domain: ''
 	};
 }
 
@@ -90,6 +124,12 @@ export interface SuppressionForm {
 	reason: string;
 	/** Value of `<input type="datetime-local">` or an RFC 3339 string; empty = never expires. */
 	expires_at: string;
+	/** 1 = Monday .. 7 = Sunday; omitted or [] means every day. */
+	weekdays?: number[];
+	/** Local `HH:MM` in the backend `rules.timezone`; must be paired with end_time. */
+	start_time?: string;
+	/** Local `HH:MM`; earlier than start_time spans midnight. */
+	end_time?: string;
 }
 
 export interface SuppressionRequestPayload {
@@ -97,6 +137,123 @@ export interface SuppressionRequestPayload {
 	match_value: string;
 	reason: string | null;
 	expires_at: string | null;
+	weekdays?: number[];
+	start_time?: string;
+	end_time?: string;
+}
+
+const LOCAL_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export interface NormalizedSuppressionValue {
+	value: string;
+	error: string | null;
+}
+
+/** Client-side mirror of the backend `match_value` validation/normalization. */
+export function normalizeSuppressionValue(
+	matchType: SuppressionMatchType,
+	raw: string
+): NormalizedSuppressionValue {
+	const trimmed = raw.trim();
+	switch (matchType) {
+		case 'src_ip':
+		case 'dst_ip': {
+			if (!trimmed) return { value: '', error: '请输入 IP 地址' };
+			const normalized = normalizeIpAddress(trimmed);
+			if (!normalized) return { value: trimmed, error: '不是有效的 IPv4 或 IPv6 地址' };
+			return { value: normalized, error: null };
+		}
+		case 'cidr': {
+			if (!trimmed) return { value: '', error: '请输入 CIDR 网段或 IP 地址' };
+			const checked = validateIpOrCidr(trimmed);
+			if (!checked.ok) return { value: trimmed, error: checked.error };
+			const normalized = normalizeCidr(trimmed);
+			if (!normalized) return { value: trimmed, error: 'CIDR 网段无效' };
+			return { value: normalized, error: null };
+		}
+		case 'port': {
+			if (!trimmed) return { value: '', error: '请输入端口号（0-65535）' };
+			if (!/^\d{1,5}$/.test(trimmed) || Number(trimmed) > 65535) {
+				return { value: trimmed, error: '端口必须是 0-65535 的整数（0 表示缺失端口）' };
+			}
+			return { value: String(Number(trimmed)), error: null };
+		}
+		case 'domain': {
+			if (!trimmed) return { value: '', error: '请输入域名' };
+			if (trimmed.includes('*')) {
+				return { value: trimmed, error: '域名不支持通配符，需精确匹配' };
+			}
+			const lowered = trimmed.toLowerCase();
+			const stripped = lowered.endsWith('.') ? lowered.slice(0, -1) : lowered;
+			if (!stripped) return { value: stripped, error: '请输入域名' };
+			if (new TextEncoder().encode(stripped).length > 253) {
+				return { value: stripped, error: '域名不能超过 253 字节' };
+			}
+			const hasControlOrWhitespace = [...stripped].some((character) => {
+				const code = character.charCodeAt(0);
+				return /\s/.test(character) || code <= 0x1f || code === 0x7f;
+			});
+			if (hasControlOrWhitespace) {
+				return { value: stripped, error: '域名不能包含空白或控制字符' };
+			}
+			for (const label of stripped.split('.')) {
+				if (!label) return { value: stripped, error: '域名不能包含空标签' };
+				if (label.length > 63) {
+					return { value: stripped, error: '单个域名标签不能超过 63 字节' };
+				}
+				if (!/^[a-z0-9_-]+$/.test(label)) {
+					return {
+						value: stripped,
+						error: '域名只能包含 ASCII 字母、数字、连字符和下划线（IDN 请用 punycode）'
+					};
+				}
+				if (label.startsWith('-') || label.endsWith('-')) {
+					return { value: stripped, error: '域名标签不能以连字符开头或结尾' };
+				}
+			}
+			return { value: stripped, error: null };
+		}
+		default:
+			if (!trimmed) return { value: '', error: '匹配值不能为空' };
+			return { value: trimmed, error: null };
+	}
+}
+
+function sortedWeekdays(days: number[] | undefined): number[] {
+	if (!days || days.length === 0) return [...SUPPRESSION_STATUS_WEEKDAYS];
+	return [...new Set(days)].sort((left, right) => left - right);
+}
+
+/** Human-readable weekday summary for the suppression list and tests. */
+export function weekdaysText(weekdays: number[] | null | undefined): string {
+	const days = sortedWeekdays(weekdays ?? undefined);
+	if (days.length === 7) return '每天';
+	if (days.join(',') === '1,2,3,4,5') return '周一至周五';
+	if (days.join(',') === '6,7') return '周末';
+	return days.map((day) => WEEKDAY_LABELS[day] ?? String(day)).join('、');
+}
+
+/** Human-readable local-time window, including cross-midnight orientation. */
+export function suppressionWindowText(
+	weekdays: number[] | null | undefined,
+	startTime: string | null | undefined,
+	endTime: string | null | undefined
+): string {
+	const days = weekdaysText(weekdays);
+	const start = (startTime ?? '').trim();
+	const end = (endTime ?? '').trim();
+	if (!start && !end) return `${days} 全天`;
+	const cross = Boolean(start && end && start > end);
+	return `${days} ${start}–${end}${cross ? '（跨午夜，星期按开始日算）' : ''}`;
+}
+
+/** Window label for one suppression row returned by the API. */
+export function suppressionWindowLabel(item: {
+	weekdays?: number[] | null;
+	start_time?: string | null;
+	end_time?: string | null;
+}): string {
+	return suppressionWindowText(item.weekdays, item.start_time, item.end_time);
 }
 
 /**
@@ -123,7 +280,21 @@ export function validateSuppressionForm(
 	now = Date.now()
 ): string | null {
 	if (!isValidMatchType(form.match_type)) return '请选择有效的匹配类型';
-	if (!form.match_value.trim()) return '匹配值不能为空';
+	const normalized = normalizeSuppressionValue(form.match_type, form.match_value);
+	if (normalized.error) return normalized.error;
+	if (form.weekdays !== undefined) {
+		if (form.weekdays.some((day) => !Number.isInteger(day) || day < 1 || day > 7)) {
+			return '星期取值必须为 1（周一）到 7（周日）';
+		}
+	}
+	const start = (form.start_time ?? '').trim();
+	const end = (form.end_time ?? '').trim();
+	if (start || end) {
+		if (!start || !end) return '开始时间和结束时间必须同时填写或同时留空';
+		if (!LOCAL_HHMM_RE.test(start)) return '开始时间格式需为 HH:MM（00:00-23:59）';
+		if (!LOCAL_HHMM_RE.test(end)) return '结束时间格式需为 HH:MM（00:00-23:59）';
+		if (start === end) return '开始时间和结束时间不能相同；全天请留空';
+	}
 	const expires = form.expires_at.trim();
 	if (expires) {
 		const ms = parseRfc3339Ms(expires);
@@ -137,7 +308,8 @@ export function buildSuppressionRequest(
 	form: SuppressionForm,
 	expiresAtIso?: string
 ): SuppressionRequestPayload {
-	const matchValue = form.match_value.trim();
+	const normalized = normalizeSuppressionValue(form.match_type, form.match_value);
+	const matchValue = normalized.error ? form.match_value.trim() : normalized.value;
 	const reason = form.reason.trim();
 	let expires: string | null = null;
 	if (expiresAtIso !== undefined) {
@@ -158,12 +330,22 @@ export function buildSuppressionRequest(
 			expires = parsed.toISOString();
 		}
 	}
-	return {
+	const payload: SuppressionRequestPayload = {
 		match_type: form.match_type,
 		match_value: matchValue,
 		reason: reason || null,
 		expires_at: expires
 	};
+	if (form.weekdays !== undefined && form.weekdays.length > 0) {
+		payload.weekdays = sortedWeekdays(form.weekdays);
+	}
+	const start = (form.start_time ?? '').trim();
+	const end = (form.end_time ?? '').trim();
+	if (start && end) {
+		payload.start_time = start;
+		payload.end_time = end;
+	}
+	return payload;
 }
 
 /** Fallback download filename if the server omits Content-Disposition. */
