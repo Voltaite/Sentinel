@@ -2,9 +2,10 @@
 //!
 //! The non-ignored tests need no ClickHouse: they check the new filter
 //! validation errors on both endpoints and that valid filters are accepted
-//! before the query. The live test is ignored by default and uses its own
-//! ClickHouse database (`sentinel_p3_s9_test`), never the production
-//! `sentinel` database.
+//! before the query. The ignored live tests use isolated ClickHouse databases,
+//! never the production `sentinel` database: `sentinel_p3_s9_test` for the S9
+//! filter test and random `sentinel_alerts_list_it_*` databases (dropped via
+//! `TestDatabaseGuard`) for the alert-list enrichment and 500-row limit tests.
 //!
 //! ```text
 //! SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test alerts_filters -- --ignored --nocapture
@@ -643,5 +644,428 @@ async fn flow_ids_are_strings_and_new_filters_push_down() {
             .iter()
             .any(|node| node["id"] == "group:__ungrouped__"),
         "{legacy_dashboard}"
+    );
+}
+
+fn write_cookie_request(mut request: Request<Body>, cookie: &str) -> Request<Body> {
+    let secret = cookie.split_once('=').map_or(cookie, |(_, value)| value);
+    request.headers_mut().insert(
+        "x-csrf-token".parse::<header::HeaderName>().unwrap(),
+        auth::csrf_token_for_session(secret).parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    request
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn alert_list_enriches_triage_status_and_occurrence_counts() {
+    sentinel::logging::init_tracing();
+    // Unique database per run; TestDatabaseGuard drops it even on panic, so
+    // the production `sentinel` database is never touched.
+    let database = format!(
+        "sentinel_alerts_list_it_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_micros()
+    );
+    let clickhouse = clickhouse_config(&database);
+    let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), &database);
+    let store = ClickHouseStore::connect(&clickhouse).await.unwrap();
+    store
+        .bootstrap_client()
+        .query(&format!("DROP DATABASE IF EXISTS {database}"))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    for (name, role) in [("viewer1", Role::Viewer), ("analyst1", Role::Analyst)] {
+        auth::create_user(
+            sqlite.pool(),
+            name,
+            PASSWORD,
+            role,
+            auth::PasswordConfig {
+                memory_kib: 8,
+                iterations: 1,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mut config = config();
+    config.storage.clickhouse = clickhouse.clone();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
+    let app = router(AppState {
+        auth: AuthState::new(sqlite, config.auth.clone()),
+        config: Arc::new(config),
+        store: Arc::new(ClickHouseStore::connect(&clickhouse).await.unwrap()),
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+        settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
+    });
+    let viewer = login(&app, "viewer1").await;
+    let analyst = login(&app, "analyst1").await;
+
+    let base = DateTime::from_timestamp((Utc::now().timestamp() / 300) * 300, 0).unwrap();
+    let to = base;
+    let from = base - ChronoDuration::hours(1);
+    let ts = from + ChronoDuration::minutes(10);
+
+    let make_row = |ts: DateTime<Utc>,
+                    alert_id: u64,
+                    sensor: &str,
+                    signature_id: u32,
+                    src: [u8; 16],
+                    dst: [u8; 16],
+                    port: u16,
+                    event_type: &str| {
+        let mut row = test_alert(
+            ts,
+            alert_id,
+            alert_id + 1000,
+            src,
+            dst,
+            port,
+            event_type,
+            2,
+            "",
+            "",
+        );
+        row.sensor_id = sensor.to_owned();
+        row.signature_id = signature_id;
+        row
+    };
+    let src1 = ipv4_mapped(10, 0, 0, 1);
+    let src2 = ipv4_mapped(10, 0, 0, 2);
+    let dst10 = ipv4_mapped(10, 0, 0, 10);
+    let dst11 = ipv4_mapped(10, 0, 0, 11);
+    let v6_src: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_dst: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let rows = vec![
+        // K1: sensor-a + sig 9001 + src .1 + dst .10, two rows with different
+        // ports and event types inside the window.
+        make_row(ts, 4001, "sensor-a", 9001, src1, dst10, 443, "scan_probe"),
+        make_row(
+            ts + ChronoDuration::minutes(1),
+            4002,
+            "sensor-a",
+            9001,
+            src1,
+            dst10,
+            8080,
+            "mining",
+        ),
+        // K2: different signature.
+        make_row(
+            ts + ChronoDuration::minutes(2),
+            4003,
+            "sensor-a",
+            9002,
+            src1,
+            dst10,
+            443,
+            "scan_probe",
+        ),
+        // K3: different source address.
+        make_row(
+            ts + ChronoDuration::minutes(3),
+            4004,
+            "sensor-a",
+            9001,
+            src2,
+            dst10,
+            443,
+            "scan_probe",
+        ),
+        // K4: different destination address.
+        make_row(
+            ts + ChronoDuration::minutes(4),
+            4005,
+            "sensor-a",
+            9001,
+            src1,
+            dst11,
+            443,
+            "scan_probe",
+        ),
+        // K5: different sensor.
+        make_row(
+            ts + ChronoDuration::minutes(5),
+            4006,
+            "sensor-b",
+            9001,
+            src1,
+            dst10,
+            443,
+            "scan_probe",
+        ),
+        // K1 again, outside the window on both sides (ts < from and ts == to,
+        // where `to` is exclusive).
+        make_row(
+            from - ChronoDuration::minutes(10),
+            4007,
+            "sensor-a",
+            9001,
+            src1,
+            dst10,
+            443,
+            "scan_probe",
+        ),
+        make_row(to, 4008, "sensor-a", 9001, src1, dst10, 443, "scan_probe"),
+        // K6: pure IPv6 addresses, with one row at exactly `ts == from`
+        // (inclusive) and one inside the window but on a different port.
+        make_row(
+            from,
+            4009,
+            "sensor-a",
+            9003,
+            v6_src,
+            v6_dst,
+            443,
+            "scan_probe",
+        ),
+        make_row(
+            ts + ChronoDuration::minutes(6),
+            4010,
+            "sensor-a",
+            9003,
+            v6_src,
+            v6_dst,
+            8443,
+            "scan_probe",
+        ),
+    ];
+    insert_test_alerts(&store, &rows).await;
+
+    // Mark one alert acknowledged through the real API.
+    let request = json_request(
+        "PATCH",
+        "/api/v1/alerts/4001/state",
+        serde_json::json!({ "status": "acknowledged", "note": "triaged" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(write_cookie_request(request, &analyst))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let window = format!("from={}&to={}", secs(from), secs(to));
+    let (status, list) =
+        get_json(&app, &viewer, &format!("/api/v1/alerts?{window}&limit=100")).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 8, "{list}");
+    let find = |alert_id: &str| {
+        items
+            .iter()
+            .find(|item| item["alert_id"] == alert_id)
+            .unwrap_or_else(|| panic!("missing alert {alert_id}: {list}"))
+    };
+    for (alert_id, expected_status, expected_count) in [
+        ("4001", "acknowledged", 2_u64),
+        ("4002", "open", 2),
+        ("4003", "open", 1),
+        ("4004", "open", 1),
+        ("4005", "open", 1),
+        ("4006", "open", 1),
+        // 4009 sits exactly at `from` (included) and shares K6 with 4010.
+        ("4009", "open", 2),
+        ("4010", "open", 2),
+    ] {
+        let item = find(alert_id);
+        assert_eq!(item["triage_status"], expected_status, "{item}");
+        assert_eq!(item["alert_count"], expected_count, "{item}");
+        assert!(
+            item["alert_count"].is_u64(),
+            "alert_count must be a JSON number: {item}"
+        );
+    }
+
+    // Other list filters select rows but do not narrow the occurrence count:
+    // B (port 8080) still counts toward 4001's same-key total of 2.
+    let (status, filtered) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts?{window}&dst_port=443&limit=100"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let filtered_items = filtered["items"].as_array().unwrap();
+    assert_eq!(filtered_items.len(), 6, "{filtered}");
+    let item_4001 = filtered_items
+        .iter()
+        .find(|item| item["alert_id"] == "4001")
+        .unwrap();
+    assert_eq!(item_4001["alert_count"], 2, "{filtered}");
+    assert!(
+        filtered_items.iter().all(|item| item["alert_id"] != "4002"),
+        "{filtered}"
+    );
+
+    // Without a time window the count covers all retained rows for the key,
+    // including the two rows outside the earlier window (4007 and 4008).
+    let (status, all) = get_json(&app, &viewer, "/api/v1/alerts?limit=100").await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let all_items = all["items"].as_array().unwrap();
+    assert_eq!(all_items.len(), 10, "{all}");
+    for alert_id in ["4001", "4002", "4007", "4008"] {
+        let item = all_items
+            .iter()
+            .find(|item| item["alert_id"] == alert_id)
+            .unwrap_or_else(|| panic!("missing alert {alert_id}: {all}"));
+        assert_eq!(item["alert_count"], 4, "{item}");
+    }
+    for alert_id in ["4003", "4004", "4005", "4006"] {
+        let item = all_items
+            .iter()
+            .find(|item| item["alert_id"] == alert_id)
+            .unwrap_or_else(|| panic!("missing alert {alert_id}: {all}"));
+        assert_eq!(item["alert_count"], 1, "{item}");
+    }
+    for alert_id in ["4009", "4010"] {
+        let item = all_items
+            .iter()
+            .find(|item| item["alert_id"] == alert_id)
+            .unwrap_or_else(|| panic!("missing alert {alert_id}: {all}"));
+        assert_eq!(item["alert_count"], 2, "{item}");
+    }
+    // `alert_state` lookup is keyed by alert_id text, so 4001 stays
+    // acknowledged in the unfiltered listing too.
+    let item_4001 = all_items
+        .iter()
+        .find(|item| item["alert_id"] == "4001")
+        .unwrap();
+    assert_eq!(item_4001["triage_status"], "acknowledged");
+
+    // Detail and related keep their old shape: no list-only fields.
+    let (status, detail) = get_json(
+        &app,
+        &viewer,
+        &format!(
+            "/api/v1/alerts/4001?sensor_id=sensor-a&from={}&to={}",
+            secs(from),
+            secs(to)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail.get("triage_status").is_none(), "{detail}");
+    assert!(detail.get("alert_count").is_none(), "{detail}");
+
+    let (status, related) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/4001/related?sensor_id=sensor-a&window_seconds=3600",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{related}");
+    assert!(related["base"].get("triage_status").is_none(), "{related}");
+    assert!(related["base"].get("alert_count").is_none(), "{related}");
+    for group in ["same_flow", "same_five_tuple", "same_src", "same_dst"] {
+        for item in related[group].as_array().unwrap() {
+            assert!(item.get("triage_status").is_none(), "{group}: {item}");
+            assert!(item.get("alert_count").is_none(), "{group}: {item}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn alert_list_limit_500_fits_clickhouse_limits() {
+    sentinel::logging::init_tracing();
+    let database = format!(
+        "sentinel_alerts_list_it_500_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_micros()
+    );
+    let clickhouse = clickhouse_config(&database);
+    let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), &database);
+    let store = ClickHouseStore::connect(&clickhouse).await.unwrap();
+    store
+        .bootstrap_client()
+        .query(&format!("DROP DATABASE IF EXISTS {database}"))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    auth::create_user(
+        sqlite.pool(),
+        "viewer1",
+        PASSWORD,
+        Role::Viewer,
+        auth::PasswordConfig {
+            memory_kib: 8,
+            iterations: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let mut config = config();
+    config.storage.clickhouse = clickhouse.clone();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
+    let app = router(AppState {
+        auth: AuthState::new(sqlite, config.auth.clone()),
+        config: Arc::new(config),
+        store: Arc::new(ClickHouseStore::connect(&clickhouse).await.unwrap()),
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+        settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
+    });
+    let viewer = login(&app, "viewer1").await;
+
+    let base = DateTime::from_timestamp((Utc::now().timestamp() / 300) * 300, 0).unwrap();
+    let to = base;
+    let from = base - ChronoDuration::hours(1);
+    let dst = ipv4_mapped(10, 9, 9, 9);
+    let rows: Vec<AlertRow> = (0..500_u64)
+        .map(|index| {
+            // 500 unique occurrence keys: same sensor/signature/destination,
+            // distinct source address per row.
+            let src = ipv4_mapped(10, (index / 256) as u8, (index % 256) as u8, 1);
+            test_alert(
+                from + ChronoDuration::minutes(10) + ChronoDuration::seconds(index as i64),
+                5000 + index,
+                6000 + index,
+                src,
+                dst,
+                443,
+                "scan_probe",
+                2,
+                "",
+                "",
+            )
+        })
+        .collect();
+    insert_test_alerts(&store, &rows).await;
+
+    let window = format!("from={}&to={}", secs(from), secs(to));
+    let started = Instant::now();
+    let (status, list) =
+        get_json(&app, &viewer, &format!("/api/v1/alerts?{window}&limit=500")).await;
+    let elapsed = started.elapsed();
+    println!("limit=500 list with 500 occurrence keys took {elapsed:?}");
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 500, "expected a full page of 500 items");
+    for item in items {
+        assert_eq!(item["triage_status"], "open", "{item}");
+        assert_eq!(item["alert_count"], 1, "{item}");
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "limit=500 list took too long: {elapsed:?}"
     );
 }
