@@ -171,6 +171,26 @@ pub const MAX_HOST_LENGTH: usize = 255;
 /// Upper bound for a write-only secret value.
 pub const MAX_SECRET_LENGTH: usize = 4096;
 
+/// Validate a rule-source `auth_key` value for `Config::validate`.
+///
+/// The value must be non-empty, at most [`MAX_SECRET_LENGTH`] bytes, visible
+/// ASCII (`0x20..=0x7e`) and accepted as an HTTP header value. Error text is
+/// fixed and never includes the rejected value.
+pub fn validate_rule_auth_key_value(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("must not be empty when set".to_owned());
+    }
+    if value.len() > MAX_SECRET_LENGTH {
+        return Err(format!("must be at most {MAX_SECRET_LENGTH} characters"));
+    }
+    if !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+        || reqwest::header::HeaderValue::from_str(value).is_err()
+    {
+        return Err("must be a valid visible-ASCII HTTP header value".to_owned());
+    }
+    Ok(())
+}
+
 /// Default Suricata binary.
 pub const DEFAULT_SURICATA_BINARY: &str = "/usr/bin/suricata";
 /// Default EVE unix stream socket.
@@ -1518,19 +1538,10 @@ impl Config {
                     ));
                 }
             }
-            if source.auth_key.as_deref().is_some_and(str::is_empty) {
-                problems.push(format!(
-                    "rules.sources[{index}].auth_key: must not be empty when set"
-                ));
-            }
-            if source
-                .auth_key
-                .as_ref()
-                .is_some_and(|key| key.len() > MAX_SECRET_LENGTH)
+            if let Some(key) = source.auth_key.as_deref()
+                && let Err(message) = validate_rule_auth_key_value(key)
             {
-                problems.push(format!(
-                    "rules.sources[{index}].auth_key: must be at most {MAX_SECRET_LENGTH} characters"
-                ));
+                problems.push(format!("rules.sources[{index}].auth_key: {message}"));
             }
             if source.url.len() > MAX_RULE_URL_LENGTH {
                 problems.push(format!(
@@ -2102,6 +2113,36 @@ mod tests {
         let toml = config.to_toml_string().unwrap();
         assert!(!toml.contains("topsecret"), "{toml}");
         assert!(!toml.contains("auth_key"), "{toml}");
+    }
+
+    #[test]
+    fn rule_auth_key_value_validation_is_shared_and_redacted() {
+        let mut config = Config::default();
+        for bad in ["", "bad\nkey", "中文密钥", "bad\0key", "bad\tkey"] {
+            config.rules.sources[0].auth_key = Some(bad.to_owned());
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("rules.sources[0].auth_key"), "{err}");
+            if !bad.is_empty() {
+                assert!(!err.contains(bad), "{err}");
+            }
+        }
+        let long = "x".repeat(MAX_SECRET_LENGTH + 1);
+        config.rules.sources[0].auth_key = Some(long.clone());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("rules.sources[0].auth_key"), "{err}");
+        assert!(!err.contains(&long), "{err}");
+
+        config.rules.sources[0].auth_key = Some("valid-key-123".to_owned());
+        config.validate().unwrap();
+
+        let err = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"x\"\nurl = \"https://example.test/x.rules\"\n\
+             auth_key = \"中文密钥\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("rules.sources[0].auth_key"), "{err}");
+        assert!(!err.contains("中文密钥"), "{err}");
     }
 
     #[test]

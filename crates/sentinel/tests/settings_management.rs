@@ -203,6 +203,26 @@ async fn body_json(response: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
 }
 
+async fn response_text(response: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn rule_source_configured(body: &serde_json::Value, name: &str) -> bool {
+    body["rule_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["name"] == name)
+        .unwrap()["auth_key_configured"]
+        .as_bool()
+        .unwrap()
+}
+
+const RULE_AUTH_KEY: &str = "rules.sources.et/open.auth_key";
+
 async fn admin_call(
     app: &TestApp,
     cookie: &str,
@@ -432,6 +452,1193 @@ async fn patch_validates_persists_and_masks_secrets() {
     .await
     .unwrap();
     assert!(audit >= 4);
+}
+
+#[tokio::test]
+async fn patch_rule_source_auth_keys_is_write_only_and_manages_masks() {
+    let test = test_app("rulekeypatch", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(!rule_source_configured(&body, "et/open"));
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": "rule-key-one" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("rule-key-one"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, "et/open"));
+    assert_eq!(body["draft_pending"], true);
+    let diff = body["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("# secret rules.sources.et/open.auth_key: configured"),
+        "{diff}"
+    );
+    assert!(!diff.contains("rule-key-one"), "{diff}");
+
+    let (desired_toml, desired_keys): (String, String) =
+        sqlx::query_as("SELECT config_toml, secret_keys FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains("rule-key-one"), "{desired_toml}");
+    assert!(desired_keys.contains(RULE_AUTH_KEY), "{desired_keys}");
+
+    let store = SecretStore::for_config(&test.config);
+    let pending_value = store
+        .pending_dir()
+        .join(SecretStore::file_name(RULE_AUTH_KEY));
+    let pending_clear = store
+        .pending_dir()
+        .join(format!("{}.clear", SecretStore::file_name(RULE_AUTH_KEY)));
+    assert_eq!(
+        std::fs::read_to_string(&pending_value).unwrap(),
+        "rule-key-one"
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains("rule-key-one"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, "et/open"));
+
+    // `***`, an omitted field or an empty map all leave the value untouched.
+    for payload in [
+        serde_json::json!({ "rule_source_auth_keys": { "et/open": "***" } }),
+        serde_json::json!({}),
+        serde_json::json!({ "rule_source_auth_keys": {} }),
+        serde_json::json!({ "rules_enabled": true }),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw = response_text(response).await;
+        assert!(!raw.contains("rule-key-one"), "{raw}");
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(rule_source_configured(&body, "et/open"), "{raw}");
+        assert_eq!(
+            std::fs::read_to_string(&pending_value).unwrap(),
+            "rule-key-one"
+        );
+    }
+
+    // An empty string clears the key and removes it from the secret inventory.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": "" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("rule-key-one"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(!rule_source_configured(&body, "et/open"));
+    let desired_keys: String =
+        sqlx::query_scalar("SELECT secret_keys FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_keys.contains(RULE_AUTH_KEY), "{desired_keys}");
+    assert!(!pending_value.exists());
+    assert!(pending_clear.exists());
+
+    // `***` for an unconfigured source keeps it unconfigured.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": "***" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(!rule_source_configured(&body, "et/open"));
+    let desired_keys: String =
+        sqlx::query_scalar("SELECT secret_keys FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_keys.contains(RULE_AUTH_KEY), "{desired_keys}");
+
+    // PUT shares the same partial-merge semantics as PATCH.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PUT",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": "rule-key-put" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("rule-key-put"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, "et/open"));
+    assert_eq!(
+        std::fs::read_to_string(&pending_value).unwrap(),
+        "rule-key-put"
+    );
+}
+
+#[tokio::test]
+async fn apply_rule_source_auth_key_hides_value_everywhere() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let test = test_app("rulekeyapply", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let secret = "rule-secret-alpha";
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": secret }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+
+    // Drafts stay hidden and do not change the applied runtime before apply.
+    assert!(
+        test.runtime
+            .applied_config()
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .is_none()
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, "et/open"));
+    assert_eq!(body["draft_pending"], true);
+    let secrets = SecretStore::for_config(&test.config);
+    let active = secrets.active_dir().to_path_buf();
+    let secret_file = active.join(SecretStore::file_name(RULE_AUTH_KEY));
+    assert!(!secret_file.exists());
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(body["draft_pending"], false);
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    assert!(
+        needs_restart.iter().any(|key| key == "rules.sources"),
+        "{needs_restart:?}"
+    );
+    let applied_runtime = body["applied_runtime"].as_array().unwrap();
+    assert!(
+        !applied_runtime.iter().any(|key| key == "rules.sources"),
+        "{applied_runtime:?}"
+    );
+    let diff = body["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("# secret rules.sources.et/open.auth_key: configured"),
+        "{diff}"
+    );
+    assert!(!diff.contains(secret), "{diff}");
+
+    let applied = test.runtime.applied_config();
+    let source = applied
+        .rules
+        .sources
+        .iter()
+        .find(|source| source.name == "et/open")
+        .unwrap();
+    assert_eq!(source.auth_key.as_deref(), Some(secret));
+
+    assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), secret);
+    assert_eq!(
+        std::fs::metadata(&secret_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&active).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let pending_dir = secrets.pending_dir().to_path_buf();
+    assert!(
+        !std::fs::read_dir(&pending_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().is_file()),
+        "pending secrets leaked after apply"
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, "et/open"));
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions?limit=10",
+        None,
+    )
+    .await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/1",
+        None,
+    )
+    .await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(!detail["config_toml"].as_str().unwrap().contains("auth_key"));
+    assert!(
+        detail["secret_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == RULE_AUTH_KEY)
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(!export["config_toml"].as_str().unwrap().contains(secret));
+    assert!(
+        export["secrets_configured"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == RULE_AUTH_KEY)
+    );
+
+    let generated =
+        std::fs::read_to_string(test.root.path.join("data/generated/sentinel.toml")).unwrap();
+    assert!(!generated.contains(secret), "{generated}");
+    assert!(!generated.contains("auth_key"), "{generated}");
+
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains(secret), "{desired_toml}");
+    let version_toml: Option<String> =
+        sqlx::query_scalar("SELECT config_toml FROM config_versions WHERE version = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(
+        !version_toml.unwrap_or_default().contains(secret),
+        "version snapshot leaked the secret"
+    );
+}
+
+#[tokio::test]
+async fn rule_source_auth_key_overwrites_and_validates_without_leaking() {
+    let test = test_app("rulekeyoverwrite", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let old_secret = "rule-secret-old";
+    let new_secret = "rule-secret-new";
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": old_secret }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let secrets = SecretStore::for_config(&test.config);
+    let active_file = secrets
+        .active_dir()
+        .join(SecretStore::file_name(RULE_AUTH_KEY));
+    assert_eq!(std::fs::read_to_string(&active_file).unwrap(), old_secret);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": new_secret }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains(old_secret) && !raw.contains(new_secret),
+        "{raw}"
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains(old_secret) && !raw.contains(new_secret),
+        "{raw}"
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains(old_secret) && !raw.contains(new_secret),
+        "{raw}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["version"], 2);
+    assert_eq!(std::fs::read_to_string(&active_file).unwrap(), new_secret);
+    let applied = test.runtime.applied_config();
+    assert_eq!(
+        applied
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .as_deref(),
+        Some(new_secret)
+    );
+
+    for uri in [
+        "/api/v1/settings",
+        "/api/v1/settings/versions?limit=10",
+        "/api/v1/settings/versions/1",
+        "/api/v1/settings/versions/2",
+        "/api/v1/settings/export",
+    ] {
+        let response = admin_call(&test, &admin, &csrf, "GET", uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let raw = response_text(response).await;
+        assert!(
+            !raw.contains(old_secret) && !raw.contains(new_secret),
+            "{uri}: {raw}"
+        );
+    }
+    let generated =
+        std::fs::read_to_string(test.root.path.join("data/generated/sentinel.toml")).unwrap();
+    assert!(
+        !generated.contains(old_secret) && !generated.contains(new_secret),
+        "{generated}"
+    );
+
+    // Unknown source names are rejected with a field-specific error and the
+    // supplied value is not echoed back.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "no/such-source": "leaked-unknown-value" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("leaked-unknown-value"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(
+        body["error"]["field"],
+        "rule_source_auth_keys.no/such-source"
+    );
+
+    // Header-invalid and over-long values return 400 without echoing them.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": "bad\nheader-leak-value" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("header-leak-value"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["error"]["field"], "rule_source_auth_keys.et/open");
+
+    let too_long = format!("prefix-{}", "x".repeat(5000));
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": too_long }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(&too_long), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["error"]["field"], "rule_source_auth_keys.et/open");
+
+    assert_eq!(std::fs::read_to_string(&active_file).unwrap(), new_secret);
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(
+        !desired_toml.contains(old_secret) && !desired_toml.contains(new_secret),
+        "{desired_toml}"
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert!(rule_source_configured(&body, "et/open"));
+}
+
+#[tokio::test]
+async fn rule_source_auth_key_failed_updates_restore_previous_state() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let test = test_app("rulekeyfail", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let old_secret = "rollback-old-key";
+    let new_secret = "rollback-new-key";
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "storage_clickhouse_password": "rollback-old-pass",
+            "rule_source_auth_keys": { "et/open": old_secret }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let secrets = SecretStore::for_config(&test.config);
+    let active = secrets.active_dir().to_path_buf();
+    let rule_file = active.join(SecretStore::file_name(RULE_AUTH_KEY));
+    let pass_file = active.join(SecretStore::file_name(SECRET_CLICKHOUSE_PASSWORD));
+    assert_eq!(std::fs::read_to_string(&rule_file).unwrap(), old_secret);
+    assert_eq!(
+        std::fs::read_to_string(&pass_file).unwrap(),
+        "rollback-old-pass"
+    );
+
+    // A pending secret write failure leaves no orphan files or desired change.
+    let pending_dir = secrets.pending_dir().to_path_buf();
+    let pending_rule = pending_dir.join(SecretStore::file_name(RULE_AUTH_KEY));
+    std::fs::create_dir_all(&pending_rule).unwrap();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": "patch-orphan-key" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        !std::fs::read_dir(&pending_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+    );
+    assert_eq!(std::fs::read_to_string(&rule_file).unwrap(), old_secret);
+    let desired_keys: String =
+        sqlx::query_scalar("SELECT secret_keys FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(desired_keys.contains(RULE_AUTH_KEY), "{desired_keys}");
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains("patch-orphan-key"), "{desired_toml}");
+    std::fs::remove_dir_all(&pending_rule).unwrap();
+
+    // A patch drafts a new value; sabotage the ClickHouse active secret path
+    // so the next apply fails during secret commit.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": new_secret }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pending_value = pending_dir.join(SecretStore::file_name(RULE_AUTH_KEY));
+    assert_eq!(std::fs::read_to_string(&pending_value).unwrap(), new_secret);
+    std::fs::remove_file(&pass_file).unwrap();
+    std::fs::create_dir(&pass_file).unwrap();
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains(old_secret) && !raw.contains(new_secret),
+        "{raw}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["error"]["code"], "apply_failed");
+
+    assert_eq!(std::fs::read_to_string(&rule_file).unwrap(), old_secret);
+    assert_eq!(
+        std::fs::metadata(&rule_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&active).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(
+        !std::fs::read_dir(&pending_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().is_file()),
+        "pending secrets leaked after failed apply"
+    );
+    let versions: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version, status FROM config_versions ORDER BY version")
+            .fetch_all(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        versions,
+        vec![(1, "applied".to_owned()), (2, "rejected".to_owned())]
+    );
+    let applied = test.runtime.applied_config();
+    assert_eq!(
+        applied
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .as_deref(),
+        Some(old_secret)
+    );
+    assert_eq!(applied.storage.clickhouse.password, "rollback-old-pass");
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains(old_secret) && !raw.contains(new_secret),
+        "{raw}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, "et/open"));
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/2",
+        None,
+    )
+    .await;
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains(old_secret) && !raw.contains(new_secret),
+        "{raw}"
+    );
+    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(detail["status"], "rejected");
+    assert!(
+        !detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("rollback-new-key")
+    );
+}
+
+#[tokio::test]
+async fn rule_source_auth_keys_require_admin_role() {
+    let test = test_app("rulekeyrbac", false).await;
+    let (viewer, viewer_csrf) = login(&test.app, "viewer1").await;
+    let payload = serde_json::json!({
+        "rule_source_auth_keys": { "et/open": "rbac-secret-value" }
+    });
+    let response = admin_call(
+        &test,
+        &viewer,
+        &viewer_csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("rbac-secret-value"), "{raw}");
+    let response = admin_call(
+        &test,
+        &viewer,
+        &viewer_csrf,
+        "PUT",
+        "/api/v1/settings",
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("rbac-secret-value"), "{raw}");
+
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert!(!rule_source_configured(&body, "et/open"));
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(payload),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("rbac-secret-value"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, "et/open"));
+}
+
+#[tokio::test]
+async fn import_rejects_invalid_rule_source_auth_key_values() {
+    let test = test_app("rulekeyimportbad", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let base_toml = body_json(response).await["config_toml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let secrets = SecretStore::for_config(&test.config);
+
+    for bad in ["bad\nheader-key", "中文密钥"] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "POST",
+            "/api/v1/settings/import",
+            Some(serde_json::json!({
+                "config_toml": base_toml,
+                "secrets": { RULE_AUTH_KEY: bad }
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let raw = response_text(response).await;
+        assert!(!raw.contains("header-key"), "{raw}");
+        assert!(!raw.contains("中文密钥"), "{raw}");
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["field"], "secrets");
+    }
+    assert!(
+        !secrets
+            .pending_dir()
+            .join(SecretStore::file_name(RULE_AUTH_KEY))
+            .exists()
+    );
+    assert!(
+        !secrets
+            .pending_dir()
+            .join(format!("{}.clear", SecretStore::file_name(RULE_AUTH_KEY)))
+            .exists()
+    );
+
+    // Orphan keys are validated before planning too, so an invalid value for
+    // a source missing from the config cannot enter the pending store.
+    let orphan_key = "rules.sources.missing/source.auth_key";
+    for bad in ["bad\norphan-key", "孤儿中文键"] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "POST",
+            "/api/v1/settings/import",
+            Some(serde_json::json!({
+                "config_toml": base_toml,
+                "secrets": { orphan_key: bad }
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let raw = response_text(response).await;
+        assert!(!raw.contains("orphan-key"), "{raw}");
+        assert!(!raw.contains("孤儿中文键"), "{raw}");
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["field"], "secrets");
+    }
+    assert!(
+        !secrets
+            .pending_dir()
+            .join(SecretStore::file_name(orphan_key))
+            .exists()
+    );
+
+    for inline in [
+        base_toml.replace(
+            "name = \"et/open\"",
+            "name = \"et/open\"\nauth_key = \"bad\\nheader-key\"",
+        ),
+        base_toml.replace(
+            "name = \"et/open\"",
+            "name = \"et/open\"\nauth_key = \"中文密钥\"",
+        ),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "POST",
+            "/api/v1/settings/import",
+            Some(serde_json::json!({ "config_toml": inline })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let raw = response_text(response).await;
+        assert!(!raw.contains("header-key"), "{raw}");
+        assert!(!raw.contains("中文密钥"), "{raw}");
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["field"], "rules.sources");
+    }
+
+    let version_count: i64 = sqlx::query_scalar("SELECT count(*) FROM config_versions")
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(version_count, 0);
+}
+
+#[tokio::test]
+async fn patch_rule_source_auth_keys_mixed_batch_is_atomic() {
+    let test = test_app("rulekeymixed", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let source_a = "et/open";
+    let source_b = "abuse.ch/urlhaus";
+    let key_a = "rules.sources.et/open.auth_key";
+    let key_b = "rules.sources.abuse.ch/urlhaus.auth_key";
+    let secrets = SecretStore::for_config(&test.config);
+    let active = secrets.active_dir().to_path_buf();
+    let pending = secrets.pending_dir().to_path_buf();
+    let file_a = active.join(SecretStore::file_name(key_a));
+    let file_b = active.join(SecretStore::file_name(key_b));
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": {
+                source_a: "mixed-a-old",
+                source_b: "mixed-b-old"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "mixed-a-old");
+    assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "mixed-b-old");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": {
+                source_a: "mixed-a-new",
+                source_b: ""
+            }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("mixed-a-new"), "{raw}");
+    assert!(!raw.contains("mixed-a-old"), "{raw}");
+    assert!(!raw.contains("mixed-b-old"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, source_a));
+    assert!(!rule_source_configured(&body, source_b));
+    let diff = body["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("# secret rules.sources.et/open.auth_key: updated (***)"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared"),
+        "{diff}"
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains("mixed-a-new")
+            && !raw.contains("mixed-a-old")
+            && !raw.contains("mixed-b-old"),
+        "{raw}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rule_source_configured(&body, source_a));
+    assert!(!rule_source_configured(&body, source_b));
+    assert!(
+        body["diff"]
+            .as_str()
+            .unwrap()
+            .contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared")
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("mixed-a-new"), "{raw}");
+    assert!(!raw.contains("mixed-a-old"), "{raw}");
+    assert!(!raw.contains("mixed-b-old"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["version"], 2);
+    let diff = body["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared"),
+        "{diff}"
+    );
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "mixed-a-new");
+    assert!(!file_b.exists());
+    let applied = test.runtime.applied_config();
+    let applied_sources = &applied.rules.sources;
+    assert_eq!(
+        applied_sources
+            .iter()
+            .find(|source| source.name == source_a)
+            .unwrap()
+            .auth_key
+            .as_deref(),
+        Some("mixed-a-new")
+    );
+    assert!(
+        applied_sources
+            .iter()
+            .find(|source| source.name == source_b)
+            .unwrap()
+            .auth_key
+            .is_none()
+    );
+    assert!(
+        !std::fs::read_dir(&pending)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().is_file())
+    );
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/2",
+        None,
+    )
+    .await;
+    let raw = response_text(response).await;
+    assert!(
+        !raw.contains("mixed-a-new")
+            && !raw.contains("mixed-a-old")
+            && !raw.contains("mixed-b-old"),
+        "{raw}"
+    );
+    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared")
+    );
+
+    // A batch containing one valid and one invalid source is rejected as a
+    // whole: desired state, pending secrets and active files stay unchanged.
+    let desired_before: (String, String) =
+        sqlx::query_as("SELECT config_toml, secret_keys FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": {
+                source_a: "mixed-a-fail",
+                source_b: "mixed-b-fail",
+                "no/such-source": "mixed-c-fail"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("mixed-a-fail"), "{raw}");
+    assert!(!raw.contains("mixed-b-fail"), "{raw}");
+    assert!(!raw.contains("mixed-c-fail"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        body["error"]["field"],
+        "rule_source_auth_keys.no/such-source"
+    );
+    let desired_after: (String, String) =
+        sqlx::query_as("SELECT config_toml, secret_keys FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(desired_after, desired_before);
+    assert!(
+        !std::fs::read_dir(&pending)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().is_file())
+    );
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "mixed-a-new");
+    assert!(!file_b.exists());
+}
+
+#[tokio::test]
+async fn rule_source_auth_key_clear_applies_and_removes_active_secret() {
+    let test = test_app("rulekeyclear", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let secret = "clear-me-key";
+    let secrets = SecretStore::for_config(&test.config);
+    let active_file = secrets
+        .active_dir()
+        .join(SecretStore::file_name(RULE_AUTH_KEY));
+    let pending_dir = secrets.pending_dir().to_path_buf();
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": secret }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&active_file).unwrap(), secret);
+    assert_eq!(
+        test.runtime
+            .applied_config()
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .as_deref(),
+        Some(secret)
+    );
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "rule_source_auth_keys": { "et/open": "" }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(!rule_source_configured(&body, "et/open"));
+    assert!(
+        body["diff"]
+            .as_str()
+            .unwrap()
+            .contains("# secret rules.sources.et/open.auth_key: cleared")
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(!rule_source_configured(&body, "et/open"));
+    assert!(
+        body["diff"]
+            .as_str()
+            .unwrap()
+            .contains("# secret rules.sources.et/open.auth_key: cleared")
+    );
+    assert_eq!(std::fs::read_to_string(&active_file).unwrap(), secret);
+    assert_eq!(
+        test.runtime
+            .applied_config()
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .as_deref(),
+        Some(secret)
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["version"], 2);
+    assert!(
+        body["diff"]
+            .as_str()
+            .unwrap()
+            .contains("# secret rules.sources.et/open.auth_key: cleared")
+    );
+    assert!(!active_file.exists());
+    assert!(
+        test.runtime
+            .applied_config()
+            .rules
+            .sources
+            .iter()
+            .find(|source| source.name == "et/open")
+            .unwrap()
+            .auth_key
+            .is_none()
+    );
+    assert!(
+        !std::fs::read_dir(&pending_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().is_file())
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(!rule_source_configured(&body, "et/open"));
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/2",
+        None,
+    )
+    .await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("# secret rules.sources.et/open.auth_key: cleared")
+    );
 }
 
 #[tokio::test]

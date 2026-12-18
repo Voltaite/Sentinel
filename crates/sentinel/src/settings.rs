@@ -3055,6 +3055,12 @@ pub struct SettingsPatch {
     pub rules_enabled: Option<bool>,
     /// `rules.rules_dir`.
     pub rules_dir: Option<String>,
+    /// Write-only rule source `auth_key` values keyed by source name.
+    /// `"***"` keeps the current value, `""` clears it and any other value
+    /// sets or replaces it. Values are never returned by GET and never stored
+    /// in SQLite, versions, exports, diffs or generated files.
+    #[serde(default)]
+    pub rule_source_auth_keys: Option<BTreeMap<String, String>>,
     /// `syslog.enabled`.
     pub syslog_enabled: Option<bool>,
     /// `syslog.host`.
@@ -3120,6 +3126,12 @@ pub struct SettingsPatch {
 
 impl std::fmt::Debug for SettingsPatch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_auth_keys: Option<BTreeMap<&str, &str>> =
+            self.rule_source_auth_keys.as_ref().map(|keys| {
+                keys.keys()
+                    .map(|name| (name.as_str(), SECRET_MASK))
+                    .collect()
+            });
         formatter
             .debug_struct("SettingsPatch")
             .field("sensor_id", &self.sensor_id)
@@ -3133,6 +3145,7 @@ impl std::fmt::Debug for SettingsPatch {
                     .as_deref()
                     .map(|_| SECRET_MASK),
             )
+            .field("rule_source_auth_keys", &masked_auth_keys)
             .finish_non_exhaustive()
     }
 }
@@ -3228,6 +3241,44 @@ fn apply_patch(
     }
     if let Some(value) = &patch.rules_dir {
         config.rules.rules_dir = non_empty_path("rules_dir", value)?;
+    }
+    if let Some(auth_keys) = &patch.rule_source_auth_keys {
+        let initial_keys: BTreeSet<String> = secret_keys.iter().cloned().collect();
+        let mut planned_keys = initial_keys.clone();
+        let mut planned_actions: BTreeMap<String, SecretAction> = BTreeMap::new();
+        for (name, raw) in auth_keys {
+            let field = format!("rule_source_auth_keys.{name}");
+            let source = config
+                .rules
+                .sources
+                .iter_mut()
+                .find(|source| source.name == *name)
+                .ok_or_else(|| invalid_field(&field, "unknown rule source"))?;
+            if raw != SECRET_MASK
+                && !raw.is_empty()
+                && let Err(message) = crate::config::validate_rule_auth_key_value(raw)
+            {
+                return Err(invalid_field(&field, message));
+            }
+            let key = rule_auth_key_secret(name);
+            plan_secret_action_with_field(
+                &field,
+                &mut planned_actions,
+                &mut planned_keys,
+                &initial_keys,
+                &key,
+                raw,
+            )?;
+            match planned_actions.get(&key) {
+                Some(SecretAction::Set { value, .. }) => {
+                    source.auth_key = Some(value.clone());
+                }
+                Some(SecretAction::Clear { .. }) => source.auth_key = None,
+                None => {}
+            }
+        }
+        actions.extend(planned_actions.into_values());
+        *secret_keys = planned_keys.into_iter().collect();
     }
     if let Some(value) = patch.syslog_enabled {
         config.syslog.enabled = value;
@@ -3668,6 +3719,17 @@ fn plan_secret_action(
     key: &str,
     raw: &str,
 ) -> Result<(), SettingsError> {
+    plan_secret_action_with_field("secrets", actions, keys, initial, key, raw)
+}
+
+fn plan_secret_action_with_field(
+    field: &str,
+    actions: &mut BTreeMap<String, SecretAction>,
+    keys: &mut BTreeSet<String>,
+    initial: &BTreeSet<String>,
+    key: &str,
+    raw: &str,
+) -> Result<(), SettingsError> {
     if raw == SECRET_MASK {
         actions.remove(key);
         if initial.contains(key) {
@@ -3689,7 +3751,7 @@ fn plan_secret_action(
     }
     if raw.len() > crate::config::MAX_SECRET_LENGTH {
         return Err(invalid_field(
-            "secrets",
+            field,
             format!("secret {key} value is too long"),
         ));
     }
@@ -3787,6 +3849,13 @@ pub async fn import_config(
                 "secrets",
                 format!("unsupported secret key {key:?}"),
             ));
+        }
+        if key != SECRET_CLICKHOUSE_PASSWORD
+            && raw != SECRET_MASK
+            && !raw.is_empty()
+            && let Err(message) = crate::config::validate_rule_auth_key_value(raw)
+        {
+            return Err(invalid_field("secrets", message));
         }
         plan_secret_action(&mut actions, &mut keys, &initial_set, key, raw)?;
     }
@@ -4301,13 +4370,144 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
     #[test]
+    fn apply_patch_plans_rule_source_auth_keys() {
+        let (mut config, root) = temp_config("patch-auth-keys");
+        let source = "et/open";
+        let key = "rules.sources.et/open.auth_key";
+
+        let mut actions = Vec::new();
+        let mut keys = Vec::new();
+        let set_patch = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(
+                source.to_owned(),
+                "api-key-123".to_owned(),
+            )])),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &set_patch, &mut actions, &mut keys).unwrap();
+        assert_eq!(
+            config.rules.sources[0].auth_key.as_deref(),
+            Some("api-key-123")
+        );
+        assert_eq!(keys, vec![key.to_owned()]);
+        assert_eq!(
+            actions,
+            vec![SecretAction::Set {
+                key: key.to_owned(),
+                value: "api-key-123".to_owned(),
+            }]
+        );
+
+        // `***` keeps the stored value and plans no action.
+        let mut actions = Vec::new();
+        let keep_patch = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(
+                source.to_owned(),
+                SECRET_MASK.to_owned(),
+            )])),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &keep_patch, &mut actions, &mut keys).unwrap();
+        assert_eq!(
+            config.rules.sources[0].auth_key.as_deref(),
+            Some("api-key-123")
+        );
+        assert_eq!(keys, vec![key.to_owned()]);
+        assert!(actions.is_empty());
+
+        // An empty string clears the value and retires the secret key.
+        let mut actions = Vec::new();
+        let clear_patch = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(source.to_owned(), String::new())])),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &clear_patch, &mut actions, &mut keys).unwrap();
+        assert!(config.rules.sources[0].auth_key.is_none());
+        assert!(keys.is_empty());
+        assert_eq!(
+            actions,
+            vec![SecretAction::Clear {
+                key: key.to_owned(),
+            }]
+        );
+
+        // Unknown sources are rejected instead of being silently dropped.
+        let unknown = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(
+                "missing/source".to_owned(),
+                "value".to_owned(),
+            )])),
+            ..SettingsPatch::default()
+        };
+        let mut actions = Vec::new();
+        let err = apply_patch(&mut config, &unknown, &mut actions, &mut keys).unwrap_err();
+        match err {
+            SettingsError::InvalidField { field, message } => {
+                assert_eq!(field, "rule_source_auth_keys.missing/source");
+                assert!(!message.contains("value"), "{message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(actions.is_empty());
+
+        // Over-long values are rejected without echoing the value.
+        let long_secret = "x".repeat(crate::config::MAX_SECRET_LENGTH + 1);
+        let long_patch = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(source.to_owned(), long_secret.clone())])),
+            ..SettingsPatch::default()
+        };
+        let err = apply_patch(&mut config, &long_patch, &mut actions, &mut keys).unwrap_err();
+        match err {
+            SettingsError::InvalidField { field, message } => {
+                assert_eq!(field, "rule_source_auth_keys.et/open");
+                assert!(!message.contains(&long_secret), "{message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // Header-invalid values (control characters/newlines) are rejected
+        // with the same field location and without echoing the value.
+        for invalid in ["bad\nvalue", "bad\rvalue", "bad\0value", "中文密钥"] {
+            let invalid_patch = SettingsPatch {
+                rule_source_auth_keys: Some(BTreeMap::from([(
+                    source.to_owned(),
+                    invalid.to_owned(),
+                )])),
+                ..SettingsPatch::default()
+            };
+            let mut invalid_actions = Vec::new();
+            let result = apply_patch(&mut config, &invalid_patch, &mut invalid_actions, &mut keys);
+            let err = result.unwrap_err();
+            match err {
+                SettingsError::InvalidField { field, message } => {
+                    assert_eq!(field, "rule_source_auth_keys.et/open");
+                    assert!(!message.contains(invalid), "{message}");
+                    assert!(!message.contains("bad"), "{message}");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+            assert!(invalid_actions.is_empty());
+        }
+        assert!(config.rules.sources[0].auth_key.is_none());
+        assert!(keys.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn debug_redacts_secret_fields() {
         let patch = SettingsPatch {
             storage_clickhouse_password: Some("patch-secret".to_owned()),
+            rule_source_auth_keys: Some(BTreeMap::from([(
+                "et/open".to_owned(),
+                "rule-source-secret".to_owned(),
+            )])),
             ..SettingsPatch::default()
         };
         let debug = format!("{patch:?}");
         assert!(!debug.contains("patch-secret"), "{debug}");
+        assert!(!debug.contains("rule-source-secret"), "{debug}");
+        assert!(debug.contains("rule_source_auth_keys"), "{debug}");
+        assert!(debug.contains("et/open"), "{debug}");
         assert!(debug.contains("***"), "{debug}");
         let request = SettingsImportRequest {
             config_toml: "password = \"inline-secret\"".to_owned(),

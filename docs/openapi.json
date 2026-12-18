@@ -7239,6 +7239,20 @@
             "description": "`pcap.ring_dir`; empty string clears the override.",
             "default": null
           },
+          "rule_source_auth_keys": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Write-only rule source `auth_key` values keyed by source name.\n`\"***\"` keeps the current value, `\"\"` clears it and any other value\nsets or replaces it. Values are never returned by GET and never stored\nin SQLite, versions, exports, diffs or generated files.",
+            "default": null,
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "rules_dir": {
             "type": [
               "string",
