@@ -3,12 +3,14 @@ import { describe, expect, it } from 'vitest';
 import type { EventTypeStats, SankeyData, TrendPoint } from '../api/client';
 import {
 	EVENT_TYPE_PALETTE,
+	SANKEY_FALLBACK_META,
 	SANKEY_KIND_META,
 	buildDistributionOption,
 	buildSankeyOption,
 	buildTrendOption,
 	escapeHtml,
 	eventTypeColor,
+	sankeyKindMeta,
 	type ChartOption
 } from './charts';
 
@@ -97,6 +99,13 @@ describe('eventTypeColor', () => {
 		const first = eventTypeColor('custom_type');
 		expect(first).toBe(eventTypeColor('custom_type'));
 		expect(EVENT_TYPE_PALETTE).toContain(first);
+		expect(EVENT_TYPE_PALETTE).toContain(eventTypeColor('constructor'));
+		expect(EVENT_TYPE_PALETTE).toContain(eventTypeColor('__proto__'));
+	});
+
+	it('falls back to the default meta for prototype-chain kind keys', () => {
+		expect(sankeyKindMeta('constructor')).toBe(SANKEY_FALLBACK_META);
+		expect(sankeyKindMeta('__proto__')).toBe(SANKEY_FALLBACK_META);
 	});
 });
 
@@ -114,6 +123,7 @@ describe('buildSankeyOption', () => {
 		expect(nodes[0].value).toBe(5);
 		expect((nodes[0].itemStyle as { color: string }).color).toBe(SANKEY_KIND_META.source.color);
 		expect(nodes[1].eventType).toBe('scan_probe');
+		expect(nodes[1].displayLabel).toBe('扫描探测');
 		expect(nodes[1].value).toBe(5);
 		expect(nodes[2].kind).toBe('target');
 		expect(nodes[2].depth).toBe(2);
@@ -152,7 +162,7 @@ describe('buildSankeyOption', () => {
 			target: 'type:scan_probe',
 			value: 5,
 			sourceLabel: '10.0.0.1',
-			targetLabel: 'scan_probe'
+			targetLabel: '扫描探测'
 		});
 		expect(links[2].targetLabel).toBe('未分组');
 	});
@@ -171,6 +181,18 @@ describe('buildSankeyOption', () => {
 		const series = firstSeries(buildSankeyOption({ nodes: [], links: [], truncated: false }));
 		expect(series.data).toEqual([]);
 		expect(series.links).toEqual([]);
+	});
+
+	it('labels an empty event_type node as 未分类', () => {
+		const nodes =
+			firstSeries(
+				buildSankeyOption({
+					nodes: [{ id: 'type:', kind: 'event_type', label: '' }],
+					links: [],
+					truncated: false
+				})
+			).data ?? [];
+		expect(nodes[0].displayLabel).toBe('未分类');
 	});
 
 	it('renders escaped node and edge tooltips with the node link count', () => {
@@ -194,13 +216,15 @@ describe('buildSankeyOption', () => {
 			data: series.data?.[1]
 		});
 		expect(existingNodeHtml).toContain('事件类型');
-		expect(existingNodeHtml).toContain('scan_probe');
+		expect(existingNodeHtml).toContain('扫描探测');
+		expect(existingNodeHtml).not.toContain('scan_probe');
 		expect(existingNodeHtml).toContain('5');
 
 		const edgeHtml = formatter({ dataType: 'edge', data: series.links?.[0] });
 		expect(edgeHtml).toContain('10.0.0.1');
 		expect(edgeHtml).toContain('→');
-		expect(edgeHtml).toContain('scan_probe');
+		expect(edgeHtml).toContain('扫描探测');
+		expect(edgeHtml).not.toContain('scan_probe');
 		expect(edgeHtml).toContain('5');
 
 		const escaped = formatter({

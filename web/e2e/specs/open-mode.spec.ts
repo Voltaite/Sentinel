@@ -33,10 +33,10 @@ test('open mode (require_auth=false): anonymous app shell, triage, dashboard and
 	await expect(page).toHaveURL(/\/alerts$/);
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
 	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
-	await waitForAlertRow(page, HIGH_ALERT.signature);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	// Alert triage is operable without a login.
-	const drawer = await openAlertDrawer(page, HIGH_ALERT.signature);
+	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toBeEnabled();
 	const [triageResponse] = await Promise.all([
 		page.waitForResponse(

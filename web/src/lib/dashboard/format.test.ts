@@ -132,6 +132,19 @@ describe('dashboard value formatting', () => {
 		);
 	});
 
+	it('uses Chinese event type labels for Sankey nodes with raw fallback', () => {
+		expect(
+			sankeyNodeDisplayLabel({ id: 'type:scan_probe', kind: 'event_type', label: 'scan_probe' })
+		).toBe('扫描探测');
+		expect(
+			sankeyNodeDisplayLabel({ id: 'type:custom_type', kind: 'event_type', label: 'custom_type' })
+		).toBe('custom_type');
+		expect(sankeyNodeDisplayLabel({ id: 'type:', kind: 'event_type', label: '' })).toBe('未分类');
+		expect(
+			sankeyNodeDisplayLabel({ id: 'type:__proto__', kind: 'event_type', label: '__proto__' })
+		).toBe('__proto__');
+	});
+
 	it('labels bucket granularity and chooses axis formats per bucket_seconds', () => {
 		expect(bucketLabel(60)).toBe('1 分钟');
 		expect(bucketLabel(300)).toBe('5 分钟');

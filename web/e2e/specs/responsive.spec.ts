@@ -26,7 +26,7 @@ async function waitPageReady(page: Page, pagePath: string): Promise<void> {
 		case '/alerts':
 			await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
 			await expect(
-				page.locator('main li button').filter({ hasText: HIGH_ALERT.signature }).first()
+				page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh }).first()
 			).toBeVisible();
 			break;
 		case '/dashboard':

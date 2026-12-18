@@ -31,15 +31,22 @@
 		validateSuppressionForm
 	} from '$lib/alerts/actions';
 	import {
+		actionLabel,
+		categoryLabel,
 		eventTypeLabel,
 		formatBytes,
 		formatFlowId,
+		mitreTacticLabel,
+		mitreTechniqueLabel,
 		protocolLabel,
+		ruleDirectionLabel,
 		severityBadge,
+		signatureLabel,
 		statusActionLabel,
 		timelineKindLabel,
 		triageStatusMeta
 	} from '$lib/alerts/format';
+	import { criticalityMeta } from '$lib/assets/model';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	interface Props {
@@ -346,19 +353,22 @@
 		{ label: 'Community ID', value: detail.community_id || '—', mono: true },
 		{ label: '签名 ID', value: String(detail.signature_id), mono: true },
 		{ label: '事件类型', value: eventTypeLabel(detail.event_type), mono: false },
-		{ label: '动作', value: detail.action || '—', mono: false },
+		{ label: '动作', value: detail.action ? actionLabel(detail.action) : '—', mono: false },
 		{ label: '规则来源', value: detail.rule_source || '—', mono: false },
-		{ label: '规则方向', value: detail.rule_direction || '—', mono: false },
+		{
+			label: '规则方向',
+			value: detail.rule_direction ? ruleDirectionLabel(detail.rule_direction) : '—',
+			mono: false
+		},
 		{
 			label: 'MITRE 战术',
-			value:
-				[detail.mitre_tactic_id, detail.mitre_tactic_name].filter(Boolean).join(' · ') || '—',
+			value: mitreTacticLabel(detail.mitre_tactic_id, detail.mitre_tactic_name) || '—',
 			mono: false
 		},
 		{
 			label: 'MITRE 技术',
 			value:
-				[detail.mitre_technique_id, detail.mitre_technique_name].filter(Boolean).join(' · ') || '—',
+				mitreTechniqueLabel(detail.mitre_technique_id, detail.mitre_technique_name) || '—',
 			mono: false
 		},
 		{ label: '标签', value: detail.tags.join(', ') || '—', mono: false },
@@ -366,7 +376,11 @@
 		{ label: '源资产', value: detail.src_asset || '—', mono: false },
 		{ label: '目标资产', value: detail.dst_asset || '—', mono: false },
 		{ label: '资产组', value: detail.asset_group || '—', mono: false },
-		{ label: '关键级别', value: detail.criticality || '—', mono: false },
+		{
+			label: '关键级别',
+			value: detail.criticality ? criticalityMeta(detail.criticality).label : '—',
+			mono: false
+		},
 		{ label: '源国家 / ASN', value: `${detail.src_country || '—'} / ${detail.src_asn || '—'}`, mono: false },
 		{ label: '目标国家 / ASN', value: `${detail.dst_country || '—'} / ${detail.dst_asn || '—'}`, mono: false },
 		{ label: 'PCAP 引用', value: detail.pcap_ref || '—', mono: true }
@@ -420,7 +434,7 @@
 					<span class="text-[11px] text-slate-400">{detail.sensor_id} · {detail.alert_id}</span>
 				</div>
 				<h2 class="mt-1 break-words text-base font-semibold text-slate-900">
-					{detail.signature}
+					{signatureLabel(detail.signature, detail.signature_zh)}
 				</h2>
 				<p class="mt-0.5 break-all font-mono text-[11px] text-slate-500">
 					{detail.src_ip}:{detail.src_port} → {detail.dest_ip}:{detail.dest_port} ·
@@ -580,7 +594,9 @@
 					</div>
 					<div>
 						<dt class="text-slate-400">分类</dt>
-						<dd class="break-words text-slate-700">{detail.category || '—'}</dd>
+						<dd class="break-words text-slate-700">
+							{categoryLabel(detail.category, detail.category_zh) || '—'}
+						</dd>
 					</div>
 					<div>
 						<dt class="text-slate-400">源 → 目的</dt>
@@ -637,7 +653,9 @@
 													>
 														{severityBadge(item.severity).label}
 													</span>
-													<span class="min-w-0 flex-1 truncate text-slate-700">{item.signature}</span>
+													<span class="min-w-0 flex-1 truncate text-slate-700">
+														{signatureLabel(item.signature, item.signature_zh)}
+													</span>
 													<span class="hidden shrink-0 font-mono text-[10px] text-slate-400 sm:inline">
 														{formatTimestamp(item.ts)}
 													</span>
@@ -845,7 +863,9 @@
 									class="flex min-w-0 flex-wrap items-center gap-2 rounded border border-slate-100 px-2 py-1 text-[11px]"
 								>
 									<span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
-										{matchTypeLabels[item.match_type] ?? item.match_type}
+										{Object.hasOwn(matchTypeLabels, item.match_type)
+											? matchTypeLabels[item.match_type]
+											: item.match_type}
 									</span>
 									<span class="min-w-0 flex-1 break-all text-slate-700">{item.match_value}</span>
 									{#if item.reason}

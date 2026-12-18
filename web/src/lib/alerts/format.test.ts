@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest';
 
-import { alertKey, eventTypeLabel, formatBytes, formatFlowId, triageStatusMeta } from './format';
+import {
+	actionLabel,
+	alertKey,
+	categoryLabel,
+	eventTypeLabel,
+	formatBytes,
+	formatFlowId,
+	mitreTacticLabel,
+	mitreTechniqueLabel,
+	ruleDirectionLabel,
+	signatureLabel,
+	triageStatusMeta
+} from './format';
 
 describe('alertKey', () => {
 	it('does not collide when an id contains colons', () => {
@@ -33,6 +45,73 @@ describe('presentation helpers', () => {
 		expect(triageStatusMeta('false_positive').label).toBe('误报');
 		expect(eventTypeLabel('scan_probe')).toBe('扫描探测');
 		expect(eventTypeLabel('custom_type')).toBe('custom_type');
+	});
+
+	it('maps actions and rule directions to Chinese labels and falls back to the raw value', () => {
+		expect(actionLabel('allowed')).toBe('允许');
+		expect(actionLabel('blocked')).toBe('拦截');
+		expect(actionLabel('rejected')).toBe('拒绝');
+		expect(actionLabel('dropped')).toBe('丢弃');
+		expect(actionLabel('custom_action')).toBe('custom_action');
+		expect(actionLabel('')).toBe('');
+
+		expect(ruleDirectionLabel('to_server')).toBe('发往服务器');
+		expect(ruleDirectionLabel('to_client')).toBe('发往客户端');
+		expect(ruleDirectionLabel('->')).toBe('单向');
+		expect(ruleDirectionLabel('<>')).toBe('双向');
+		expect(ruleDirectionLabel('both')).toBe('双向');
+		expect(ruleDirectionLabel('custom_dir')).toBe('custom_dir');
+	});
+
+	it('handles empty labels and prototype-chain keys safely', () => {
+		expect(eventTypeLabel('')).toBe('未分类');
+		expect(eventTypeLabel('constructor')).toBe('constructor');
+		expect(eventTypeLabel('__proto__')).toBe('__proto__');
+		expect(actionLabel('constructor')).toBe('constructor');
+		expect(actionLabel('__proto__')).toBe('__proto__');
+		expect(actionLabel('toString')).toBe('toString');
+		expect(ruleDirectionLabel('')).toBe('');
+		expect(ruleDirectionLabel('constructor')).toBe('constructor');
+		expect(ruleDirectionLabel('__proto__')).toBe('__proto__');
+		expect(mitreTacticLabel('constructor', 'Custom Tactic')).toBe('constructor · Custom Tactic');
+		expect(mitreTacticLabel('__proto__', '')).toBe('__proto__');
+		expect(mitreTechniqueLabel('toString', 'Custom Technique')).toBe('toString · Custom Technique');
+	});
+
+	it('prefers Chinese signature/category labels and falls back to the raw value', () => {
+		expect(signatureLabel('E2E High Severity Exploit', 'E2E 高危漏洞利用')).toBe(
+			'E2E 高危漏洞利用'
+		);
+		expect(signatureLabel('E2E High Severity Exploit', null)).toBe('E2E High Severity Exploit');
+		expect(signatureLabel('E2E High Severity Exploit', '')).toBe('E2E High Severity Exploit');
+		expect(signatureLabel('E2E High Severity Exploit', '   ')).toBe('E2E High Severity Exploit');
+		expect(signatureLabel('', null)).toBe('');
+		expect(signatureLabel(null, null)).toBe('');
+
+		expect(categoryLabel('Attempted Administrator Privilege Gain', '尝试获取管理员权限')).toBe(
+			'尝试获取管理员权限'
+		);
+		expect(categoryLabel('Custom Category', null)).toBe('Custom Category');
+		expect(categoryLabel('Custom Category', ' ')).toBe('Custom Category');
+		expect(categoryLabel('', null)).toBe('');
+		expect(categoryLabel(null, undefined)).toBe('');
+	});
+
+	it('labels known MITRE tactics/techniques in Chinese and keeps the id · name shape', () => {
+		expect(mitreTacticLabel('TA0011', 'Command and Control')).toBe('TA0011 · 命令与控制');
+		expect(mitreTacticLabel('TA0043', '')).toBe('TA0043 · 侦察');
+		expect(mitreTacticLabel('TA9999', 'Custom Tactic')).toBe('TA9999 · Custom Tactic');
+		expect(mitreTacticLabel('', 'Custom Tactic')).toBe('Custom Tactic');
+		expect(mitreTacticLabel('', '')).toBe('');
+
+		expect(mitreTechniqueLabel('T1071', 'Application Layer Protocol')).toBe(
+			'T1071 · 应用层协议'
+		);
+		expect(mitreTechniqueLabel('T1071.001', 'Web Protocols')).toBe('T1071.001 · Web 协议');
+		expect(mitreTechniqueLabel('T1059', '')).toBe('T1059 · 命令与脚本解释器');
+		expect(mitreTechniqueLabel('T9999', 'Custom Technique')).toBe('T9999 · Custom Technique');
+		expect(mitreTechniqueLabel('', 'Custom Technique')).toBe('Custom Technique');
+		expect(mitreTechniqueLabel(null, null)).toBe('');
 	});
 
 	it('formats byte sizes', () => {
