@@ -11,7 +11,7 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	const state = readState();
 	const base = state.auth.url;
 	await loginAs(page, base, state.analyst.username, state.analyst.password);
-	await waitForAlertRow(page, DNS_ALERT.signature);
+	await waitForAlertRow(page, DNS_ALERT.signatureZh);
 
 	// --- timeseries chart and 7/15/30-day range selector ---
 	await expect(page.getByRole('heading', { name: '告警时序' })).toBeVisible();
@@ -57,13 +57,13 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 		.locator('select')
 		.selectOption('closed');
 	await expect.poll(() => new URL(page.url()).searchParams.get('status')).toBe('closed');
-	await waitForAlertRow(page, DNS_ALERT.signature);
+	await waitForAlertRow(page, DNS_ALERT.signatureZh);
 	await expect(
-		page.locator('main li').filter({ hasText: DNS_ALERT.signature }).first()
+		page.locator('main li').filter({ hasText: DNS_ALERT.signatureZh }).first()
 	).toContainText('已关闭');
 	await page.reload();
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
-	await waitForAlertRow(page, DNS_ALERT.signature);
+	await waitForAlertRow(page, DNS_ALERT.signatureZh);
 	expect(new URL(page.url()).searchParams.get('status')).toBe('closed');
 
 	// --- column visibility control persists in localStorage ---
@@ -77,7 +77,7 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	await page.getByText('列显示').click();
 
 	// --- export JSON from the drawer ---
-	const drawer = await openAlertDrawer(page, DNS_ALERT.signature);
+	const drawer = await openAlertDrawer(page, DNS_ALERT.signatureZh);
 	const downloadPromise = page.waitForEvent('download');
 	const exportResponsePromise = page.waitForResponse(
 		(res) =>
@@ -149,5 +149,5 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	expect(saveResponse.status()).toBe(200);
 	await expect(drawer.getByText('已保存备注：after filter disappear')).toBeVisible();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
-	await expect(page.locator('main li').filter({ hasText: DNS_ALERT.signature })).toHaveCount(0);
+	await expect(page.locator('main li').filter({ hasText: DNS_ALERT.signatureZh })).toHaveCount(0);
 });
