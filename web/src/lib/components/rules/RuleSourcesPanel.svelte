@@ -24,7 +24,7 @@
 	{:else}
 		<div class="overflow-hidden border-t border-line">
 			<div
-				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-center lg:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
 				<span>源名 / URL</span>
@@ -39,7 +39,7 @@
 				{#each sources as source (source.name)}
 					{@const badge = sourceStatusMeta(source.status)}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-10 lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-start lg:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] lg:min-h-10 lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-start lg:gap-2"
 					>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
 							<span class="block text-[11px] text-ink-3 lg:hidden">源名 / URL</span>

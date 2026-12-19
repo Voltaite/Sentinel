@@ -146,7 +146,7 @@
 		</header>
 
 		<form
-			class="mt-3 grid grid-cols-1 gap-2 border-t border-line pt-3 sm:grid-cols-2 xl:grid-cols-4"
+			class="mt-3 grid grid-cols-1 gap-2 border border-line bg-sunken p-3 sm:grid-cols-2 xl:grid-cols-4"
 			onsubmit={(event) => {
 				event.preventDefault();
 				applyTextFilters();
@@ -225,15 +225,15 @@
 		<div class="space-y-2" aria-busy="true">
 			<div class="grid grid-cols-2 gap-2 md:grid-cols-4">
 				{#each [0, 1, 2, 3] as slot (slot)}
-					<div class="h-16 animate-pulse rounded-md border border-line bg-sunken"></div>
+					<div class="h-16 animate-pulse border border-line bg-sunken"></div>
 				{/each}
 			</div>
-			<div class="h-48 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<div class="h-48 animate-pulse border border-line bg-sunken"></div>
 			<p class="text-[12px] text-ink-3">正在加载规则有效性…</p>
 		</div>
 	{:else if error && !meta}
 		<div
-			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">规则有效性加载失败</p>
@@ -245,7 +245,7 @@
 	{:else if meta}
 		{#if error}
 			<div
-				class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+				class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 				role="alert"
 			>
 				刷新失败，当前展示上次结果：{error}
@@ -326,7 +326,7 @@
 			{:else}
 				<div class="overflow-hidden border-t border-line">
 					<div
-						class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-center lg:gap-2"
+						class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-center lg:gap-2"
 						aria-hidden="true"
 					>
 						<span>SID / 描述</span>
@@ -341,7 +341,7 @@
 							{@const badge = verdictMeta(item.verdict)}
 							{@const heights = dailyBarHeights(item.daily)}
 							<li
-								class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-10 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-start lg:gap-2"
+								class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] lg:min-h-10 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-start lg:gap-2"
 							>
 								<div class="col-span-2 min-w-0 lg:col-span-1">
 									<span class="block text-[11px] text-ink-3 lg:hidden">SID / 描述</span>
@@ -399,7 +399,7 @@
 									>
 										{#each item.daily as point, index (point.date)}
 											<span
-												class="w-2.5 rounded-sm {point.count > 0 ? 'bg-chart-trend' : 'bg-line'}"
+												class="w-2.5 {point.count > 0 ? 'bg-chart-trend' : 'bg-line'}"
 												style={`height: ${Math.max(heights[index] ?? 0, 8)}%`}
 												title={`${point.date}: ${point.count} 次`}
 											></span>
@@ -413,7 +413,7 @@
 			{/if}
 			{#if loadMoreError}
 				<div
-					class="flex flex-wrap items-center gap-2 border-t border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+					class="flex flex-wrap items-center gap-2 border-t border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 					role="alert"
 				>
 					加载更多失败：{loadMoreError}

@@ -62,7 +62,13 @@ describe('rule effectiveness helpers', () => {
 		expect(verdictMeta('stale').label).toBe('低频');
 		expect(verdictMeta('no_hits').label).toBe('零检出');
 		expect(verdictMeta('custom').label).toBe('custom');
-		expect(verdictMeta('no_hits').className).toContain('ink');
+		expect(verdictMeta('active').className).toContain('bg-ok-bg');
+		expect(verdictMeta('active').className).toContain('text-ok');
+		expect(verdictMeta('stale').className).toContain('bg-warn-bg');
+		expect(verdictMeta('stale').className).toContain('text-warn');
+		expect(verdictMeta('no_hits').className).toContain('bg-sunken');
+		expect(verdictMeta('no_hits').className).toContain('text-ink');
+		expect(verdictMeta('custom').className).toContain('text-ink');
 	});
 
 	it('scales inline daily bars and renders hover text', () => {
