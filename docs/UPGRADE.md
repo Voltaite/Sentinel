@@ -220,3 +220,67 @@ bash scripts/upgrade-drill.sh
 - ClickHouse 迁移锁 TTL 为 300 秒且 `serve` 启动时会短暂获取（即使无待应用迁移）。若在服务刚启动、启动迁移尚未释放锁的极小时间窗内立即停服务并升级，新二进制 `migrate` 会等待 60 秒后失败并自动回滚；升级前确认旧服务已稳定运行（或失败后等锁释放重试）。`upgrade-drill.sh` 在连续重启/升级测试间等待迁移锁释放。
 - 签名/完整性校验：脚本只比较 sha256 与本地元数据，不验证发布包签名；发布包完整性依赖 tarball `.sha256` sidecar 与包内 `SHA256SUMS`/`manifest.json`（校验流程见 `PACKAGING.md`），当前不提供代码签名/公证。
 - 演练使用 debug 二进制（构建更快）；生产升级使用交付包 release 二进制，流程相同。
+
+## 10. 含 WebUI 服务控制（sentinel-control）版本的部署
+
+本版本新增 WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮，通过 root 侧
+socket 激活 helper 执行固定动作（架构、权限与排障见 `INSTALL.md` §2 与
+`RUNBOOK.md` §2.1）。需要一起部署的交付物：
+
+- `/etc/systemd/system/sentinel-control.socket`：监听 `/run/sentinel-control/control.sock`，
+  `Accept=yes`、`SocketUser=sentinel`、`SocketGroup=sentinel-capture`、
+  `SocketMode=0600`，只有 `sentinel` 可连接。
+- `/etc/systemd/system/sentinel-control@.service`：socket 激活的 root helper 模板，
+  `ExecStart` 指向 `<prefix>/lib/sentinel/scripts/service-control-helper.py`（默认
+  `/usr/lib/sentinel/scripts/service-control-helper.py`，按安装前缀重写）。
+- `/usr/lib/sentinel/scripts/service-control-helper.py`：Python 3 脚本，root
+  `0755`，只接受 `guard-upgrade`、`restart-sentinel`、`reload-suricata` 三个固定
+  请求；用 openat/O_NOFOLLOW 逐级打开状态目录并 fstat 校验目录与锁 fd，与
+  `upgrade.sh`/`rollback.sh` 共用
+  `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 的非阻塞 `flock`。
+  `guard-upgrade` 回 `ok` 后等待客户端 `release`（先释放锁再回 `ok`）或 EOF；
+  `restart-sentinel` 回 `ok` 后等待客户端 `commit`，收到即回第二个 `ok` 再延迟
+  2 秒重启（EOF/5 秒超时兜底时无第二个 `ok`）；后端需同步这两个确认协议（见
+  `RUNBOOK.md` §2.1 与后端实现）。
+
+`scripts/upgrade.sh` 与 `scripts/rollback.sh` 仍只替换二进制并停/启
+`sentinel.service`，**不会**自动安装这两个 unit 或 helper 脚本。从旧交付包升级后
+补齐控制通道（保留现有配置、不启动/重启服务、不初始化管理员）：
+
+```sh
+# 先按第 4/5 节正常升级或回滚二进制（upgrade.sh/rollback.sh 不改单元与 helper）
+# 再用新交付包的 install.sh 补齐 unit/helper（--no-start 只 enable，不启动服务）
+tar -xzf sentinel-<new>-linux-x86_64.tar.gz
+sudo bash sentinel-<new>-linux-x86_64/share/sentinel/scripts/install.sh \
+    --from sentinel-<new>-linux-x86_64.tar.gz --no-start --no-admin
+sudo systemctl start sentinel-control.socket
+systemctl status sentinel-control.socket --no-pager
+stat -c '%a %U:%G %n' /run/sentinel-control /run/sentinel-control/control.sock
+```
+
+说明：
+
+- 若刚执行过 `upgrade.sh`，`/usr/bin/sentinel` 已是新二进制；`install.sh --from`
+  会安装同一版本二进制并升级配置模板/文档/units/helper（已有配置不覆盖），
+  `--no-start` 不会重启正在运行的进程。不要先用 `install.sh` 覆盖 `/usr/bin/sentinel`
+  再跑 `upgrade.sh`，否则升级脚本会因新旧二进制相同而拒绝执行。
+- 自定义 `--prefix` 时同样用新交付包的 `install.sh --from ... --prefix ... --no-start`，
+  不要手工复制模板 unit（其 `ExecStart` 需要按前缀重写并校验）。
+- 最小手工等价步骤（默认 `/usr` 前缀）是把新交付包中的
+  `share/sentinel/scripts/service-control-helper.py` 安装为
+  `/usr/lib/sentinel/scripts/service-control-helper.py`（`root:root` `0755`），把
+  `lib/systemd/system/sentinel-control.socket` 与
+  `lib/systemd/system/sentinel-control@.service` 安装到
+  `/etc/systemd/system/`（`0644`），再 `systemctl daemon-reload`、
+  `systemctl enable --now sentinel-control.socket`。
+- 兼容降级：未安装 socket/helper 时，WebUI 控制接口（`POST /api/v1/system/restart`、
+  `POST /api/v1/system/suricata/reload` 及轮询接口）明确返回 503（`service control
+  channel is not installed`），不会假装成功；手动 `systemctl restart sentinel.service`
+  与 `systemctl reload suricata.service` 仍可照常使用。旧版二进制不调用该通道，
+  保留已安装的 socket/helper 无影响；`rollback.sh` 只回滚二进制，不会移除新 unit
+  与 helper，如需移除按 `INSTALL.md` §4 卸载流程或由运维按受控变更清理。
+- 升级/回滚期间：`upgrade.sh`/`rollback.sh` 持有 `.upgrade-rollback.lock` 时，
+  WebUI 控制动作会因 helper 返回 `busy` 得到 409（升级/回滚进行中），不会并发
+  重启 Sentinel 或 reload Suricata；反过来，WebUI 的 `guard-upgrade`/重载/重启
+  持有该锁时，`upgrade.sh`/`rollback.sh` 也会因锁占用立即非零退出。维护窗口结束
+  后重试即可。

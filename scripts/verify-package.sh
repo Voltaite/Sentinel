@@ -126,6 +126,8 @@ required_files=(
     manifest.json
     SHA256SUMS
     lib/systemd/system/sentinel.service
+    lib/systemd/system/sentinel-control.socket
+    lib/systemd/system/sentinel-control@.service
     lib/systemd/system/suricata.service.d/sentinel.conf
     lib/systemd/system/clickhouse-server.service.d/sentinel.conf
     etc/sentinel/sentinel.toml
@@ -144,6 +146,7 @@ required_files=(
     share/sentinel/scripts/rollback.sh
     share/sentinel/scripts/install.sh
     share/sentinel/scripts/uninstall.sh
+    share/sentinel/scripts/service-control-helper.py
     share/sentinel/scripts/lib/archive.sh
     share/sentinel/scripts/lib/archive_check.py
     share/sentinel/scripts/lib/paths.sh
@@ -213,6 +216,10 @@ mode_of() { stat -c '%a' "${pkgroot}/$1"; }
     || fail "etc/sentinel/sentinel.toml mode is $(mode_of etc/sentinel/sentinel.toml), expected 640"
 [[ "$(mode_of lib/systemd/system/sentinel.service)" == "644" ]] \
     || fail "sentinel.service mode is not 644"
+for unit in sentinel-control.socket sentinel-control@.service; do
+    [[ "$(mode_of "lib/systemd/system/${unit}")" == "644" ]] \
+        || fail "${unit} mode is not 644"
+done
 script_count=0
 for script in "${pkgroot}"/share/sentinel/scripts/*.sh; do
     [[ -f "${script}" ]] || continue
@@ -221,6 +228,8 @@ for script in "${pkgroot}"/share/sentinel/scripts/*.sh; do
         || fail "share/sentinel/scripts/$(basename "${script}") is not executable (0755)"
 done
 ((script_count > 0)) || fail "no operations scripts found under share/sentinel/scripts"
+[[ "$(mode_of share/sentinel/scripts/service-control-helper.py)" == "755" ]] \
+    || fail "share/sentinel/scripts/service-control-helper.py is not executable (0755)"
 for rel in share/sentinel/scripts/lib/archive.sh share/sentinel/scripts/lib/archive_check.py share/sentinel/scripts/lib/paths.sh; do
     [[ "$(mode_of "${rel}")" == "644" ]] || fail "${rel} mode is $(mode_of "${rel}"), expected 644"
 done
@@ -508,6 +517,42 @@ expected_exec="ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel
 grep -Fxq -- "${expected_exec}" "${unit_file}" \
     || fail "sentinel.service ExecStart is not '${expected_exec}'"
 
+control_socket="${pkgroot}/lib/systemd/system/sentinel-control.socket"
+control_unit="${pkgroot}/lib/systemd/system/sentinel-control@.service"
+for expected in \
+    'ListenStream=/run/sentinel-control/control.sock' \
+    'Accept=yes' \
+    'MaxConnections=8' \
+    'MaxConnectionsPerSource=2' \
+    'TriggerLimitIntervalSec=10' \
+    'TriggerLimitBurst=20' \
+    'SocketUser=sentinel' \
+    'SocketGroup=sentinel-capture' \
+    'SocketMode=0600' \
+    'DirectoryMode=0755' \
+    'RemoveOnStop=yes' \
+    'WantedBy=sockets.target'; do
+    grep -Fxq -- "${expected}" "${control_socket}" \
+        || fail "sentinel-control.socket missing '${expected}'"
+done
+control_exec_count="$(grep -c '^ExecStart=' "${control_unit}" || true)"
+[[ "${control_exec_count}" == "1" ]] \
+    || fail "sentinel-control@.service must contain exactly one ExecStart line"
+expected_control_exec="ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py"
+grep -Fxq -- "${expected_control_exec}" "${control_unit}" \
+    || fail "sentinel-control@.service ExecStart is not '${expected_control_exec}'"
+for expected in \
+    'StandardInput=socket' \
+    'StandardOutput=socket' \
+    'StandardError=journal' \
+    'Type=oneshot'; do
+    grep -Fxq -- "${expected}" "${control_unit}" \
+        || fail "sentinel-control@.service missing '${expected}'"
+done
+if ! grep -Eq '^TimeoutStartSec=[0-9]+$' "${control_unit}"; then
+    fail "sentinel-control@.service missing numeric TimeoutStartSec"
+fi
+
 if command -v systemd-analyze >/dev/null; then
     unit_dir="${work_dir}/unit"
     mkdir -p "${unit_dir}"
@@ -525,8 +570,29 @@ for line in lines:
 with open(dst, "w", encoding="utf-8", newline="\n") as fh:
     fh.writelines(out)
 PY
+    cp "${control_socket}" "${unit_dir}/sentinel-control.socket"
+    python3 - "${control_unit}" "${unit_dir}/sentinel-control@.service" \
+        "${pkgroot}/share/sentinel/scripts/service-control-helper.py" <<'PY'
+import sys
+
+src, dst, helper = sys.argv[1:4]
+original = "ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py"
+with open(src, encoding="utf-8") as fh:
+    lines = fh.readlines()
+out = []
+for line in lines:
+    if line.startswith(original):
+        line = "ExecStart=" + helper + line[len(original):]
+    out.append(line)
+with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+    fh.writelines(out)
+PY
     verify_out="$(systemd-analyze verify --man=no "${unit_dir}/sentinel.service" 2>&1)" \
         || fail "systemd-analyze verify failed: ${verify_out}"
+    control_verify_out="$(systemd-analyze verify --man=no \
+        "${unit_dir}/sentinel-control.socket" \
+        "${unit_dir}/sentinel-control@.service" 2>&1)" \
+        || fail "systemd-analyze verify failed for control units: ${control_verify_out}"
     for dropin in \
         "${pkgroot}/lib/systemd/system/suricata.service.d/sentinel.conf" \
         "${pkgroot}/lib/systemd/system/clickhouse-server.service.d/sentinel.conf"; do
@@ -535,7 +601,7 @@ PY
             fail "drop-in has unexpected lines: ${dropin##*/}"
         fi
     done
-    log "OK systemd-analyze verify + drop-in structure"
+    log "OK systemd-analyze verify (sentinel + control units) + drop-in structure"
 else
     log "SKIP systemd-analyze verify (tool not installed)"
 fi

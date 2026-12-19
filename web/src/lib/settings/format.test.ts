@@ -81,6 +81,12 @@ describe('version formatting', () => {
 describe('audit formatting', () => {
 	it('labels actions and results in Chinese', () => {
 		expect(auditActionText('settings.apply')).toBe('应用配置（settings.apply）');
+		expect(auditActionText('system.restart_sentinel')).toBe(
+			'重启 Sentinel 服务（system.restart_sentinel）'
+		);
+		expect(auditActionText('system.reload_suricata')).toBe(
+			'重载 Suricata 规则（system.reload_suricata）'
+		);
 		expect(auditActionText('unknown.action')).toBe('unknown.action');
 		expect(auditResultMeta('success').label).toBe('成功');
 		expect(auditResultMeta('failure').label).toBe('失败');

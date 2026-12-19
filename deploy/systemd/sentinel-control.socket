@@ -1,0 +1,21 @@
+[Unit]
+Description=Sentinel privileged service control socket
+Documentation=https://github.com/GloamingCN/Sentinel
+
+[Socket]
+# Only the sentinel service user may connect. The helper behind this socket
+# runs as root and accepts a single fixed request per connection.
+ListenStream=/run/sentinel-control/control.sock
+Accept=yes
+MaxConnections=8
+MaxConnectionsPerSource=2
+TriggerLimitIntervalSec=10
+TriggerLimitBurst=20
+SocketUser=sentinel
+SocketGroup=sentinel-capture
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

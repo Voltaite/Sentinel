@@ -14,7 +14,8 @@
 #                     not be a symlink and must not resolve to /. Omitting
 #                     --destdir always means the live root.
 #   --systemd         Remove systemd units and, on the live root, disable and
-#                     stop sentinel.service first (default).
+#                     stop sentinel-control.socket and sentinel.service first
+#                     (default).
 #   --no-systemd      Leave systemd units and service state untouched.
 #   --purge           Also remove /etc/sentinel, /var/lib/sentinel,
 #                     /var/log/sentinel and /run/sentinel. On the live root,
@@ -24,11 +25,13 @@
 #   --no-user         Do not touch system users or groups (even with --purge).
 #   -h, --help        Show this help.
 #
-# Always removed: the sentinel binary, installed operations scripts, installed
-# share/doc and share/sentinel trees, and (with --systemd) the unit and drop-in
-# files. Symlinks at a target path are removed as links; their targets are
-# never followed. The script is idempotent: missing files are ignored, but
-# systemd stop/disable failures are reported and abort before file removal.
+# Always removed: the sentinel binary, installed operations scripts (including
+# service-control-helper.py), installed share/doc and share/sentinel trees,
+# and (with --systemd) the unit and drop-in files including
+# sentinel-control.socket and sentinel-control@.service. Symlinks at a target
+# path are removed as links; their targets are never followed. The script is
+# idempotent: missing files are ignored, but systemd stop/disable failures are
+# reported and abort before file removal.
 set -euo pipefail
 umask 022
 
@@ -132,6 +135,21 @@ if [[ -z "${destdir}" ]] && ((systemd_enabled)); then
     if [[ ! -d /run/systemd/system ]] && ! systemctl is-system-running >/dev/null 2>&1; then
         die "systemd is not running on this host (use --no-systemd)"
     fi
+    socket_active=0
+    socket_enabled=0
+    if systemctl is-active --quiet sentinel-control.socket; then
+        socket_active=1
+    fi
+    if systemctl is-enabled --quiet sentinel-control.socket >/dev/null 2>&1; then
+        socket_enabled=1
+    fi
+    if ((socket_active || socket_enabled)); then
+        systemctl disable --now sentinel-control.socket \
+            || die "failed to disable/stop sentinel-control.socket; refusing to remove files"
+    fi
+    if systemctl is-active --quiet sentinel-control.socket; then
+        die "sentinel-control.socket is still active after stop; refusing to remove files"
+    fi
     active=0
     enabled=0
     if systemctl is-active --quiet sentinel.service; then
@@ -152,6 +170,8 @@ fi
 
 if ((systemd_enabled)); then
     remove_file /etc/systemd/system/sentinel.service
+    remove_file /etc/systemd/system/sentinel-control.socket
+    remove_file /etc/systemd/system/sentinel-control@.service
     remove_file /etc/systemd/system/suricata.service.d/sentinel.conf
     remove_file /etc/systemd/system/clickhouse-server.service.d/sentinel.conf
     rmdir_if_empty /etc/systemd/system/suricata.service.d

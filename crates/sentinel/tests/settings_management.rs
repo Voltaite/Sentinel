@@ -129,6 +129,7 @@ async fn test_app_with_clickhouse(
         telemetry,
         settings: Arc::clone(&runtime),
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     });
     TestApp {
         app,

@@ -37,6 +37,7 @@ use crate::auth::{self, AuthState};
 use crate::config::Config;
 use crate::consumer;
 use crate::rules;
+use crate::service_control::ServiceControl;
 use crate::settings::{HotAlertForwarder, SettingsRuntime};
 use crate::store::ClickHouseStore;
 use crate::store::SqliteStore;
@@ -107,6 +108,8 @@ pub struct AppState {
     pub settings: Arc<SettingsRuntime>,
     /// Chinese signature labels, reloaded from SQLite every 15 seconds.
     pub labels: Arc<crate::labels::SignatureLabels>,
+    /// Administrative service restart/reload operations and helper client.
+    pub control: ServiceControl,
 }
 
 /// Static file origin, decided once at startup.
@@ -475,6 +478,7 @@ pub async fn serve(config: Config) -> Result<()> {
         auth,
         settings: Arc::clone(&settings_runtime),
         labels,
+        control: ServiceControl::default(),
     };
 
     if config.auth.require_auth {

@@ -390,3 +390,28 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
   （首次加载可能稍慢，体积约 >500 kB 提示，见 `KNOWN_ISSUES.md`）。
 - 浏览器端测试目前为 Vitest（node 环境）覆盖纯函数/请求逻辑 + Playwright 浏览器
   E2E；没有 DOM 组件级单元测试（见 `KNOWN_ISSUES.md`）。
+
+## 9. 服务控制按钮（仅管理员）
+
+- WebUI 中只有管理员（`effective_role=admin`）能看到并使用「重启 Sentinel」
+  「重载 Suricata 规则」按钮；`analyst`、`viewer` 与只读 token 看不到/不可调用
+  （越权返回 403）。按钮动作受理后返回 202，可在界面轮询操作结果；升级/回滚或
+  另一个操作占用时会提示冲突（409），重载完成（成功或失败）后或重启失败后的冷却期内提示稍后重试
+  （429），未安装或未启动控制 helper 时提示服务控制通道不可用（503）。
+- **重启 Sentinel**：服务进程会重启，期间 WebUI 页面、API 请求与实时告警流
+  （SSE）会短暂中断，登录会话不受影响（会话存 SQLite；但如果操作触发了限速或
+  进程内任务状态会清空）。已入库/已落盘的数据不会因重启丢失；请避开正在查看
+  实时流或执行长任务时点击。重启后重新加载已应用的配置，部分需要重启的配置项
+  才生效。
+- **重载 Suricata 规则**：只重新加载规则集，不中断抓包，因此采集通常不会出现
+  明显断流；**不会重新读取 Suricata 主配置**（修改主配置、接口、日志路径等需要
+  重启 Suricata）。如果 Suricata 命令 socket 不可达，后端会回退到
+  `systemctl reload suricata.service` 执行规则重载；该回退同样只面向规则重载。
+  （仓库内 `suricata.config_path` 默认未指向实际部署的
+  `/etc/suricata/sentinel-suricata.yaml` 的历史问题本次未解决，重载按钮不承诺
+  重读或校验主配置。）
+- 部署方需安装 `sentinel-control.socket` / `sentinel-control@.service` 与 root
+  helper（`install.sh` 默认会安装并启用；从旧包升级的补齐方式见 `UPGRADE.md`
+  §10）；未安装时按钮会明确报服务控制通道不可用（503），可继续在本机用
+  `sudo systemctl restart sentinel.service` / `sudo systemctl reload suricata.service`
+  手动操作（见 `RUNBOOK.md` §2.1）。

@@ -398,6 +398,14 @@ fi
 [[ "$(stat -c %a "${stage}/etc/sentinel/sentinel.toml")" == "640" ]] || fail "staged config mode is not 640"
 [[ -x "${stage}/usr/bin/sentinel" ]] || fail "staged binary missing"
 [[ -f "${stage}/usr/lib/sentinel/scripts/lib/archive_check.py" ]] || fail "staged libs missing"
+[[ -x "${stage}/usr/lib/sentinel/scripts/service-control-helper.py" ]] \
+    || fail "staged service-control-helper.py missing or not executable"
+[[ -d "${stage}/var/lib/sentinel/upgrade" ]] \
+    || fail "staged upgrade state directory is not a directory"
+[[ "$(stat -c %a "${stage}/var/lib/sentinel/upgrade")" == "700" ]] \
+    || fail "staged upgrade state directory mode is not 700"
+[[ ! -e "${stage}/etc/systemd/system/sentinel-control.socket" ]] \
+    || fail "staging --no-systemd installed control socket unit"
 assert_staged_docs "${stage}" "staging install"
 ok "staging install forces no-user and avoids host commands"
 
@@ -566,11 +574,38 @@ unit_local="${local_stage}/etc/systemd/system/sentinel.service"
 [[ -f "${unit_local}" ]] || fail "staged systemd unit missing"
 grep -Fxq 'ExecStart=/usr/local/bin/sentinel serve --config /etc/sentinel/sentinel.toml' "${unit_local}" \
     || fail "unit ExecStart was not rewritten safely"
+control_socket_local="${local_stage}/etc/systemd/system/sentinel-control.socket"
+control_service_local="${local_stage}/etc/systemd/system/sentinel-control@.service"
+[[ -f "${control_socket_local}" ]] || fail "staged control socket unit missing"
+[[ -f "${control_service_local}" ]] || fail "staged control helper unit missing"
+[[ "$(stat -c %a "${control_socket_local}")" == "644" ]] \
+    || fail "staged control socket unit mode is not 644"
+[[ "$(stat -c %a "${control_service_local}")" == "644" ]] \
+    || fail "staged control helper unit mode is not 644"
+grep -Fxq 'ListenStream=/run/sentinel-control/control.sock' "${control_socket_local}" \
+    || fail "staged control socket ListenStream mismatch"
+grep -Fxq 'SocketMode=0600' "${control_socket_local}" \
+    || fail "staged control socket mode mismatch"
+grep -Fxq 'MaxConnections=8' "${control_socket_local}" \
+    || fail "staged control socket MaxConnections mismatch"
+grep -Fxq 'TriggerLimitBurst=20' "${control_socket_local}" \
+    || fail "staged control socket TriggerLimitBurst mismatch"
+grep -Fxq 'ExecStart=/usr/local/lib/sentinel/scripts/service-control-helper.py' \
+    "${control_service_local}" \
+    || fail "control helper ExecStart was not rewritten safely"
+[[ -x "${local_stage}/usr/local/lib/sentinel/scripts/service-control-helper.py" ]] \
+    || fail "prefixed control helper missing or not executable"
+[[ "$(stat -c %a "${local_stage}/usr/local/lib/sentinel/scripts/service-control-helper.py")" == "755" ]] \
+    || fail "prefixed control helper mode is not 755"
 [[ -x "${local_stage}/usr/local/bin/sentinel" ]] || fail "prefixed binary missing"
 expect_ok "staged unit uninstall" \
     env PATH="${fakebin}:${PATH}" "${uninstall[@]}" --prefix /usr/local \
     --destdir "${local_stage}" --systemd --purge --no-user
 [[ ! -e "${unit_local}" ]] || fail "staged unit not removed"
+[[ ! -e "${control_socket_local}" ]] || fail "staged control socket not removed"
+[[ ! -e "${control_service_local}" ]] || fail "staged control helper unit not removed"
+[[ ! -e "${local_stage}/usr/local/lib/sentinel/scripts/service-control-helper.py" ]] \
+    || fail "staged control helper script not removed"
 [[ ! -s "${fakecalls}" ]] || fail "staging/uninstall invoked host user/systemd commands:\n$(cat "${fakecalls}")"
 
 # uninstall staged auto mode (no --no-user) never invokes user commands
@@ -615,5 +650,8 @@ ln -s "${safe_out2}" "${safe_inter}/dest/etc"
 expect_fail "purge rejects symlink intermediate component" "symlink path component" \
     "${uninstall[@]}" --destdir "${safe_inter}/dest" --purge --no-user
 [[ -f "${safe_out2}/marker" ]] || fail "purge followed an intermediate symlink"
+
+expect_ok "service-control-helper isolated tests" \
+    bash "${repo_root}/scripts/test-service-control.sh"
 
 log "all packaging negative tests passed"
