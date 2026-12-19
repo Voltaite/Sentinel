@@ -432,7 +432,7 @@
 
 		{#if actionError || actionNotice}
 			<div
-				class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-l-[3px] px-3 py-2 text-[12px] {actionError
+				class="flex flex-wrap items-start justify-between gap-2 border border-l-[3px] px-3 py-2 text-[12px] {actionError
 					? 'border-danger-line border-l-danger bg-danger-bg text-danger'
 					: 'border-ok-line border-l-ok bg-ok-bg text-ok'}"
 				role={actionError ? 'alert' : 'status'}
@@ -455,15 +455,15 @@
 			<div class="space-y-3" aria-busy="true">
 				<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 					{#each [0, 1, 2, 3] as slot (slot)}
-						<div class="h-20 animate-pulse rounded-md border border-line bg-sunken"></div>
+						<div class="h-20 animate-pulse border border-line bg-sunken"></div>
 					{/each}
 				</div>
-				<div class="h-32 animate-pulse rounded-md border border-line bg-sunken"></div>
+				<div class="h-32 animate-pulse border border-line bg-sunken"></div>
 				<p class="text-[12px] text-ink-3">正在加载系统配置…</p>
 			</div>
 		{:else if loadError && !settings}
 			<div
-				class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+				class="flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 				role="alert"
 			>
 				<p class="font-medium">系统配置加载失败</p>
@@ -492,7 +492,7 @@
 					class="panel min-w-0 p-3 {settings.draft_pending ? 'border-warn-line' : ''}"
 				>
 					<p class="text-[12px] leading-[17px] text-ink-3">草稿状态（desired）</p>
-					<p class="num mt-1 text-[20px] leading-7 font-semibold {settings.draft_pending ? 'text-warn' : 'text-ink'}">
+					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
 						{settings.draft_pending ? '草稿待应用' : '与已应用版本一致'}
 					</p>
 					<p class="mt-1 text-[11px] text-ink-3">
@@ -503,16 +503,18 @@
 					class="panel min-w-0 p-3 {settings.drift ? 'border-danger-line' : ''}"
 				>
 					<p class="text-[12px] leading-[17px] text-ink-3">生成文件状态</p>
-					<p class="num mt-1 text-[20px] leading-7 font-semibold {settings.drift ? 'text-danger' : 'text-ink'}">
+					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
 						{settings.drift ? `检测到 ${driftFiles.length} 个文件漂移` : '生成文件一致'}
 					</p>
 					<p class="mt-1 text-[11px] text-ink-3">
 						已跟踪 {settings.drift_files.length} 个运行时生成文件
 					</p>
 				</div>
-				<div class="panel min-w-0 p-3">
+				<div
+					class="panel min-w-0 p-3 {settings.needs_restart.length > 0 ? 'border-warn-line' : ''}"
+				>
 					<p class="text-[12px] leading-[17px] text-ink-3">需要重启才能生效</p>
-					<p class="num mt-1 text-[20px] leading-7 font-semibold {settings.needs_restart.length > 0 ? 'text-warn' : 'text-ink'}">
+					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
 						{settings.needs_restart.length > 0
 							? `${settings.needs_restart.length} 项待重启`
 							: '无待重启项'}
@@ -536,7 +538,7 @@
 			</p>
 
 			{#if settings.drift}
-				<section class="min-w-0 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[13px] text-danger">
+				<section class="min-w-0 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[13px] text-danger">
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
 							<h2 class="text-[13px] leading-[18px] font-semibold">生成文件漂移（drift）：磁盘文件与已应用版本记录的 SHA-256 不一致</h2>
@@ -547,7 +549,7 @@
 						</div>
 						<button
 							type="button"
-							class="btn btn-md shrink-0 bg-danger text-on-primary hover:bg-sev1"
+							class="btn btn-md btn-danger-solid shrink-0"
 							onclick={() => void runApply(true)}
 							disabled={busy || saving}
 						>
@@ -557,7 +559,7 @@
 					<ul class="mt-2 space-y-1.5">
 						{#each settings.drift_files as file (file.path)}
 							<li
-								class="min-w-0 rounded-sm border bg-surface px-2.5 py-1.5 text-[12px] text-ink-2 {file.drift
+								class="min-w-0 border bg-surface px-2.5 py-1.5 text-[12px] text-ink-2 {file.drift
 									? 'border-danger-line'
 									: 'border-line'}"
 							>
@@ -581,7 +583,7 @@
 			{/if}
 
 			{#if settings.draft_pending}
-				<section class="min-w-0 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg p-3 text-[13px] text-warn">
+				<section class="min-w-0 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg p-3 text-[13px] text-warn">
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
 							<h2 class="text-[13px] leading-[18px] font-semibold">draft_pending：desired 草稿与已应用版本不同，尚未生效</h2>
@@ -591,7 +593,7 @@
 						</div>
 						<button
 							type="button"
-							class="btn btn-md shrink-0 bg-warn text-on-primary hover:bg-warn/85"
+							class="btn btn-md btn-primary shrink-0"
 							onclick={() => void runApply(false)}
 							disabled={busy || saving}
 						>
@@ -616,7 +618,7 @@
 			{/if}
 
 			<div
-				class="flex flex-wrap items-center gap-1 border-b border-line"
+				class="flex flex-wrap items-center gap-1 border-b border-line overflow-x-auto"
 				role="tablist"
 				aria-label="系统设置分区"
 			>
@@ -650,7 +652,7 @@
 				>
 					{#if formStale}
 						<div
-							class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] text-warn"
+							class="flex flex-wrap items-center justify-between gap-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] text-warn"
 							role="status"
 						>
 							<span class="min-w-0 break-words">
@@ -722,7 +724,7 @@
 							sentinel.toml，并记录一个新版本；用于修复磁盘生成文件被手工修改或丢失的 drift。
 						</p>
 						{#if settings.needs_restart.length > 0}
-							<p class="mt-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
+							<p class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
 								当前仍需重启 serve 才能生效的配置项：{settings.needs_restart.join(', ')}
 							</p>
 						{/if}

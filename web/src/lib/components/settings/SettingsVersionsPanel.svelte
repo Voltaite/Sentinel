@@ -43,6 +43,7 @@
 	}: Props = $props();
 
 	let detail = $state<SettingsVersionDetail | null>(null);
+	let selectedVersion = $state<number | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state<string | null>(null);
 	let detailRequestId = 0;
@@ -53,6 +54,7 @@
 
 	async function openDetail(version: number): Promise<void> {
 		const current = ++detailRequestId;
+		selectedVersion = version;
 		detail = null;
 		detailError = null;
 		detailLoading = true;
@@ -62,6 +64,7 @@
 			detail = record;
 		} catch (err) {
 			if (current !== detailRequestId) return;
+			selectedVersion = null;
 			detailError = settingsErrorMessage(err, 'versions');
 		} finally {
 			if (current === detailRequestId) detailLoading = false;
@@ -70,6 +73,7 @@
 
 	function closeDetail(): void {
 		detailRequestId += 1;
+		selectedVersion = null;
 		detail = null;
 		detailError = null;
 		detailLoading = false;
@@ -141,7 +145,7 @@
 			正在加载版本详情…
 		</div>
 	{:else if detailError}
-		<div class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
+		<div class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
 			<p class="break-words">加载版本详情失败：{detailError}</p>
 			<button
 				type="button"
@@ -215,12 +219,12 @@
 			<SettingsDiff diff={detail.diff} title="版本差异（相对其上一已应用版本）" />
 
 			{#if detail.config_toml}
-				<details class="panel min-w-0 bg-surface p-2.5">
-					<summary class="cursor-pointer text-[12px] font-medium text-ink-2">
+				<details class="term-block min-w-0">
+					<summary class="term-bar cursor-pointer text-[12px] font-medium">
 						脱敏配置快照（config_toml，已去除所有 secret 值）
 					</summary>
 					<pre
-						class="panel-sunken num mt-2 max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2">{detail.config_toml}</pre>
+						class="term-body num max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words">{detail.config_toml}</pre>
 				</details>
 			{:else}
 				<p class="text-[12px] text-ink-3">
@@ -233,12 +237,12 @@
 	{#if loading && versions.length === 0}
 		<div class="space-y-2" aria-busy="true">
 			{#each [0, 1, 2] as slot (slot)}
-				<div class="h-16 animate-pulse rounded-sm border border-line bg-sunken"></div>
+				<div class="h-16 animate-pulse border border-line bg-sunken"></div>
 			{/each}
 			<p class="text-[12px] text-ink-3">正在加载配置版本…</p>
 		</div>
 	{:else if error && versions.length === 0}
-		<div class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
+		<div class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
 			<p class="break-words">版本历史加载失败：{error}</p>
 			<button
 				type="button"
@@ -254,16 +258,20 @@
 		</p>
 	{:else}
 		{#if error}
-			<p class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
+			<p class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				{error}
 			</p>
 		{/if}
-		<ul class="divide-y divide-line overflow-hidden rounded-sm border border-line">
+		<ul class="divide-y divide-line overflow-hidden border border-line">
 			{#each versions as item (item.id)}
 				{@const badge = versionStatusMeta(item.status)}
 				{@const rollbackable =
 					(item.status === 'applied' || item.status === 'superseded') && canManage}
-				<li class="min-w-0 px-3 py-2.5 transition-colors duration-150 hover:bg-sunken">
+				<li
+					class="min-w-0 px-3 py-2.5 transition-colors duration-150 {selectedVersion === item.version
+						? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
+						: 'hover:bg-[#F3FAF6]'}"
+				>
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
 							<div class="flex flex-wrap items-center gap-1.5">
@@ -347,7 +355,7 @@
 					并立即应用生成新版本；已保存的 secret 值保留当前，不随版本恢复。
 				</p>
 				{#if rollbackError}
-					<p class="mt-3 rounded-sm border border-danger-line bg-danger-bg px-2.5 py-2 text-[12px] text-danger" role="alert">
+					<p class="mt-3 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-2 text-[12px] text-danger" role="alert">
 						{rollbackError}
 					</p>
 				{/if}
@@ -365,7 +373,7 @@
 					</button>
 					<button
 						type="button"
-						class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+						class="btn btn-md btn-danger-solid"
 						onclick={() => void confirmRollback()}
 						disabled={rollbackBusy || busy || !canManage}
 					>

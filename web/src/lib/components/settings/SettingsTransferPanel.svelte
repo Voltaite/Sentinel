@@ -192,12 +192,12 @@
 		</header>
 
 		{#if exportError}
-			<div class="mt-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
+			<div class="mt-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				<p class="break-words">导出失败：{exportError}</p>
 			</div>
 		{/if}
 		{#if exportNotice}
-			<p class="mt-2 rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
+			<p class="mt-2 border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
 				{exportNotice}
 			</p>
 		{/if}
@@ -246,9 +246,12 @@
 				<span class="num text-[11px] text-ink-3">文件名：{exportFilename(exportData)}</span>
 			</div>
 
-			<pre
-				class="panel-sunken num mt-2 max-h-96 min-w-0 overflow-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2"
-				aria-label="脱敏配置 TOML">{exportData.config_toml}</pre>
+			<div class="term-block mt-2 min-w-0">
+				<div class="term-bar">TOML · 脱敏导出</div>
+				<pre
+					class="term-body num max-h-96 min-w-0 overflow-auto whitespace-pre-wrap break-words"
+					aria-label="脱敏配置 TOML">{exportData.config_toml}</pre>
+			</div>
 		{/if}
 	</section>
 
@@ -260,7 +263,7 @@
 			</p>
 		</header>
 
-		<div class="mt-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[11px] leading-snug text-warn">
+		<div class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[11px] leading-snug text-warn">
 			<p>
 				bootstrap 键（<code class="num">paths.*</code>、<code class="num">server.bind/web_root</code>、<code
 					class="num">storage.sqlite.*</code
@@ -276,12 +279,12 @@
 		</div>
 
 		{#if importPageError}
-			<div class="mt-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
+			<div class="mt-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				<p class="break-words">{importPageError}</p>
 			</div>
 		{/if}
 		{#if importNotice}
-			<p class="mt-2 rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
+			<p class="mt-2 border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
 				{importNotice}
 			</p>
 		{/if}
@@ -290,7 +293,7 @@
 			<span class="field-label font-medium text-ink-2">配置 TOML（<span class="num text-[11px]">config_toml</span>）</span>
 			<textarea
 				rows="10"
-				class="input num mt-1 h-auto min-h-[200px] min-w-0 text-[12px] leading-relaxed {configTomlError
+				class="term-block term-body num mt-1 block min-h-[200px] w-full min-w-0 resize-y whitespace-pre-wrap text-[12px] leading-relaxed placeholder:text-term-muted focus:border-term-accent focus-visible:outline-term-accent disabled:opacity-60 {configTomlError
 					? 'border-danger'
 					: ''}"
 				placeholder="粘贴从“导出配置”得到的完整 TOML 快照…"
@@ -301,7 +304,7 @@
 				aria-describedby={configTomlError ? 'import-config-error' : undefined}
 			></textarea>
 			{#if configTomlError}
-				<span id="import-config-error" class="mt-1 block text-[11px] text-danger" role="alert">
+				<span id="import-config-error" class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger" role="alert">
 					{configTomlError}
 				</span>
 			{/if}
@@ -325,7 +328,7 @@
 				aria-describedby={secretsError ? 'import-secrets-error' : undefined}
 			></textarea>
 			{#if secretsError}
-				<span id="import-secrets-error" class="mt-1 block text-[11px] text-danger" role="alert">
+				<span id="import-secrets-error" class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger" role="alert">
 					{secretsError}
 				</span>
 			{/if}
@@ -408,7 +411,7 @@
 						</button>
 						<button
 							type="button"
-							class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+							class="btn btn-md btn-danger-solid"
 							onclick={() => void confirmImport()}
 							disabled={importBusy || disabled}
 						>

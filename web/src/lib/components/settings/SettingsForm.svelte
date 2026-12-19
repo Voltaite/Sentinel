@@ -187,7 +187,7 @@
 				<span>{group.label}</span>
 				{#if dirty > 0}
 					<span
-						class="num rounded-full bg-warn-bg px-1.5 text-[11px] leading-4 font-semibold text-warn"
+						class="num inline-flex h-4 items-center border border-warn-line bg-warn-bg px-1 text-[11px] leading-none font-semibold text-warn"
 						title={`${dirty} 项未保存更改`}
 					>
 						{dirty}
@@ -216,8 +216,8 @@
 						{@const disabledControl = disabled || saving}
 						{#if field.kind === 'boolean'}
 							<label
-								class="flex min-w-0 items-start gap-2 rounded-sm border p-2.5 text-[12px] {error
-									? 'border-danger-line bg-danger-bg'
+								class="flex min-w-0 items-start gap-2 border p-2.5 text-[12px] {error
+									? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg'
 									: 'border-line bg-surface'}"
 							>
 								<input
@@ -245,7 +245,7 @@
 									{#if error}
 										<span
 											id={fieldErrorId(field.key)}
-											class="mt-1 block text-[11px] text-danger"
+											class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
 											role="alert"
 										>
 											{error}
@@ -316,7 +316,7 @@
 								{#if error}
 									<span
 										id={fieldErrorId(field.key)}
-										class="mt-1 block text-[11px] text-danger"
+										class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
 										role="alert"
 									>
 										{error}
@@ -329,8 +329,8 @@
 					{#if group.id === 'storage'}
 						{@const passwordError = fieldError(PASSWORD_FIELD_KEY)}
 						<fieldset
-							class="min-w-0 rounded-sm border p-3 text-[12px] md:col-span-2 xl:col-span-3 {passwordError
-								? 'border-danger-line bg-danger-bg'
+							class="min-w-0 border p-3 text-[12px] md:col-span-2 xl:col-span-3 {passwordError
+								? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg'
 								: 'border-line bg-surface'}"
 						>
 							<legend class="px-1 font-medium text-ink-2">
@@ -417,7 +417,7 @@
 							{#if passwordError}
 								<span
 									id={fieldErrorId(PASSWORD_FIELD_KEY)}
-									class="mt-1 block text-[11px] text-danger"
+									class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
 									role="alert"
 								>
 									{passwordError}
@@ -427,7 +427,7 @@
 					{/if}
 
 					{#if group.id === 'rules'}
-						<div class="min-w-0 rounded-sm border border-line bg-surface p-3 text-[12px] md:col-span-2 xl:col-span-3">
+						<div class="min-w-0 border border-line bg-surface p-3 text-[12px] md:col-span-2 xl:col-span-3">
 							<h4 class="text-[12px] leading-[17px] font-semibold text-ink">规则源</h4>
 							<p class="mt-1 text-[11px] leading-snug text-ink-3">
 								规则源 URL 与启停为只读，增删改规则源需通过导入配置 TOML 完成。Auth-Key 为
@@ -439,7 +439,7 @@
 							{:else}
 								<ul
 									aria-label="规则源列表"
-									class="mt-2.5 divide-y divide-line overflow-hidden rounded-sm border border-line bg-surface"
+									class="mt-2.5 divide-y divide-line overflow-hidden border border-line bg-surface"
 								>
 									{#each settings.rule_sources as source (source.name)}
 										{@const fieldKey = ruleAuthKeyFieldKey(source.name)}
@@ -507,7 +507,7 @@
 													{#if error}
 														<span
 															id={fieldErrorId(fieldKey)}
-															class="mt-1 block text-[11px] text-danger"
+															class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
 															role="alert"
 														>
 															{error}
@@ -563,7 +563,7 @@
 		</p>
 		<ul class="mt-2 flex flex-wrap gap-1.5">
 			{#each BOOTSTRAP_READONLY_KEYS as item (item.key)}
-				<li class="rounded-sm border border-line bg-surface px-1.5 py-0.5">
+				<li class="border border-line bg-surface px-1.5 py-0.5">
 					<span class="text-ink-2">{item.label}</span>
 					<span class="num ml-1 text-[11px] text-ink-3">{item.key}</span>
 				</li>

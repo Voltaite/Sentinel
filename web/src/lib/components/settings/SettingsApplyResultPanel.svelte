@@ -38,7 +38,7 @@
 	</header>
 
 	{#if rollbackNotice}
-		<p class="rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
+		<p class="border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
 			{rollbackNotice}
 		</p>
 	{/if}
@@ -52,7 +52,7 @@
 				<ul class="mt-2 flex flex-wrap gap-1.5">
 					{#each result.applied_runtime as key (key)}
 						<li
-							class="rounded-sm border border-line bg-surface px-1.5 py-1 text-[12px] text-ink-2"
+							class="border border-line bg-surface px-1.5 py-1 text-[12px] text-ink-2"
 							title={key}
 						>
 							{settingKeyLabel(key)}
@@ -71,7 +71,7 @@
 				<ul class="mt-2 flex flex-wrap gap-1.5">
 					{#each result.needs_restart as key (key)}
 						<li
-							class="rounded-sm border border-line bg-surface px-1.5 py-1 text-[12px] text-ink-2"
+							class="border border-line bg-surface px-1.5 py-1 text-[12px] text-ink-2"
 							title={key}
 						>
 							{settingKeyLabel(key)}
@@ -87,7 +87,7 @@
 	</div>
 
 	{#if result.drift}
-		<div class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-2.5 text-[12px] text-danger" role="alert">
+		<div class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-2.5 text-[12px] text-danger" role="alert">
 			<p class="font-medium">应用后仍检测到生成文件 drift：</p>
 			<ul class="mt-1.5 space-y-1">
 				{#each result.drift_files.filter((file) => file.drift) as file (file.path)}

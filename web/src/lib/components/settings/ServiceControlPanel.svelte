@@ -378,7 +378,7 @@
 			<div class="flex min-w-0 flex-wrap items-center gap-2">
 				<button
 					type="button"
-					class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+					class="btn btn-md btn-danger"
 					data-testid="restart-sentinel-button"
 					onclick={() => openDialog('restart')}
 					disabled={controlsDisabled}
@@ -401,35 +401,35 @@
 			<div class="mt-2 min-w-0">
 				{#if restartPhase.kind === 'running'}
 					<p
-						class="rounded-sm border border-line border-l-[3px] border-l-primary bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
+						class="border border-line border-l-[3px] border-l-primary bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
 						role="status"
 					>
 						正在重启 Sentinel 服务并等待服务恢复…（通常数秒，最长可能接近 90 秒或更久；期间 WebUI/API 请求可能失败）
 					</p>
 				{:else if restartPhase.kind === 'succeeded'}
 					<p
-						class="rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] leading-snug break-words text-ok [overflow-wrap:anywhere]"
+						class="border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] leading-snug break-words text-ok [overflow-wrap:anywhere]"
 						role="status"
 					>
 						{restartSuccessMessage(restartPhase.refreshed)}
 					</p>
 				{:else if restartPhase.kind === 'cancelled'}
 					<p
-						class="rounded-sm border border-line border-l-[3px] border-l-line-strong bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
+						class="border border-line border-l-[3px] border-l-line-strong bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
 						role="status"
 					>
 						{restartPhase.message}
 					</p>
 				{:else if restartPhase.kind === 'degraded'}
 					<p
-						class="rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] leading-snug break-words text-warn [overflow-wrap:anywhere]"
+						class="border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] leading-snug break-words text-warn [overflow-wrap:anywhere]"
 						role="alert"
 					>
 						{restartPhase.message}
 					</p>
 				{:else}
 					<p
-						class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] leading-snug break-words text-danger [overflow-wrap:anywhere]"
+						class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] leading-snug break-words text-danger [overflow-wrap:anywhere]"
 						role="alert"
 					>
 						{restartPhase.message}
@@ -442,28 +442,28 @@
 			<div class="mt-2 min-w-0">
 				{#if reloadPhase.kind === 'running'}
 					<p
-						class="rounded-sm border border-line border-l-[3px] border-l-primary bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
+						class="border border-line border-l-[3px] border-l-primary bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
 						role="status"
 					>
 						正在重载 Suricata 规则，等待结果…（抓包不会中断）
 					</p>
 				{:else if reloadPhase.kind === 'succeeded'}
 					<p
-						class="rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] leading-snug break-words text-ok [overflow-wrap:anywhere]"
+						class="border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] leading-snug break-words text-ok [overflow-wrap:anywhere]"
 						role="status"
 					>
 						Suricata 规则已重载。
 					</p>
 				{:else if reloadPhase.kind === 'cancelled'}
 					<p
-						class="rounded-sm border border-line border-l-[3px] border-l-line-strong bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
+						class="border border-line border-l-[3px] border-l-line-strong bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
 						role="status"
 					>
 						{reloadPhase.message}
 					</p>
 				{:else}
 					<p
-						class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] leading-snug break-words text-danger [overflow-wrap:anywhere]"
+						class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] leading-snug break-words text-danger [overflow-wrap:anywhere]"
 						role="alert"
 					>
 						{reloadPhase.message}
@@ -494,7 +494,7 @@
 			</ul>
 			{#if dialogError}
 				<p
-					class="mt-3 break-words rounded-sm border border-danger-line bg-danger-bg px-2.5 py-2 text-[12px] text-danger [overflow-wrap:anywhere]"
+					class="mt-3 break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-2 text-[12px] text-danger [overflow-wrap:anywhere]"
 					role="alert"
 				>
 					{dialogError}
@@ -506,7 +506,7 @@
 				</button>
 				<button
 					type="button"
-					class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+					class="btn btn-md btn-danger-solid"
 					onclick={() => void confirmRestart()}
 					disabled={submitting}
 				>
@@ -536,7 +536,7 @@
 			</ul>
 			{#if dialogError}
 				<p
-					class="mt-3 break-words rounded-sm border border-danger-line bg-danger-bg px-2.5 py-2 text-[12px] text-danger [overflow-wrap:anywhere]"
+					class="mt-3 break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-2 text-[12px] text-danger [overflow-wrap:anywhere]"
 					role="alert"
 				>
 					{dialogError}
