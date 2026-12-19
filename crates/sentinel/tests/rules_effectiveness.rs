@@ -222,6 +222,7 @@ async fn effectiveness_aggregates_alerts_and_merges_the_rule_catalog() {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     });
     let viewer = login(&app).await;
 

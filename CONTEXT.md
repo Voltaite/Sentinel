@@ -3180,3 +3180,109 @@
 - **页面与组件**：AppShell、9 个路由（告警、驾驶舱、流量、事件、规则、资产、设置、传感器、登录）与约 20 个组件按方向 A 统一样式；旧调色板（`slate/sky/red/amber/emerald/rose/orange`）、`shadow-sm`、`rounded-lg`、`text-[10px]` 清理；告警页新增「Triage 概览」读数条（按当前已加载列表派生）、协议描边小标签与 sticky 批量处置条在列表之后；`AlertDrawer` 是贴右侧面板并带 `aria-modal`/Esc 关闭，并未使用 `.dialog-*`；7 处 `role="alertdialog"`（设置/资产/规则回滚确认与用户管理确认框）统一 `.dialog-backdrop`/`.dialog-panel` 外观并补 `aria-modal`、初始焦点、Esc 取消与焦点归还，新增 `web/src/lib/ui/dialog.ts`（Esc 处理忽略输入法组合态与已 `defaultPrevented` 事件）；`derivePresetHours` 纯函数移入 `web/src/lib/alerts/triage.ts`（仅 `to` 为空且偏差在 ±2 分钟内时匹配预设）并在 `web/src/lib/alerts/triage.test.ts` 补用例；`dashboard/format.ts` 复用 `alerts/format.ts` 的 `TRIAGE_STATUS_COLORS`；3 处单测断言（`alerts/chart.test.ts`、`dashboard/format.test.ts`、`rules/effectiveness.test.ts`）同步新色值/类名。
 - **验证结果**：最终本地 `pnpm lint`、`pnpm check`（0 errors / 2 既有 `AlertDrawer.svelte` warnings）、`pnpm test`（39 files / 437 tests passed）、`pnpm build` 通过；`sentinel-dev` 最终门禁（`web/openapi/replay/clickhouse/e2e/embed`）通过，E2E 15 passed，临时测试库与运行目录清理完成；`geoip` 阶段 SKIP（未设置 `SENTINEL_GEOIP_TEST_DIR`，环境无 `.mmdb` fixture）；`rust` 阶段本次未重跑——首轮仅 `backup` 测试因 sentinel-dev `/var/lib/sentinel` 权限既有环境问题失败，`fmt`/`clippy` 通过；多视口（720–1920）截图无横向溢出，sticky 批量处置条与对话框焦点实测通过。
 - **已知偏差 / 未做项**：时间预设按钮仍使用 `aria-pressed` 单选语义（非完整 tab/radiogroup）；误报读数（`falsePositive`）未在 Triage 读数条展示；模态焦点为最小实现（初始焦点/Esc/焦点归还，未完整做 focus trap）；新增 triage 读数条与新确认框无 E2E 断言；`flows/events/login` 不在 `responsive.spec.ts` 溢出矩阵（仅手测 720 宽）。
+
+## WebUI 管理员服务控制（部署/打包/文档切片）
+
+- **通道边界**：`sentinel.service` 保持 `NoNewPrivileges=yes`、空
+  `CapabilityBoundingSet`、`ProtectSystem=strict`，不安装 sudoers。WebUI 管理员
+  重启/重载动作由 `sentinel-control.socket` + socket 激活的
+  `sentinel-control@.service`（独立 root 单元、不在 sentinel cgroup）执行；
+  socket 为 `/run/sentinel-control/control.sock`（`Accept=yes`，
+  `MaxConnections=8`、`MaxConnectionsPerSource=2`、`TriggerLimitIntervalSec=10`、
+  `TriggerLimitBurst=20`、`SocketUser=sentinel`、`SocketGroup=sentinel-capture`、
+  `SocketMode=0600`、`DirectoryMode=0755`、`RemoveOnStop=yes`，仅 `sentinel` 可连）。
+  模板单元 `StandardInput/Output=socket`、`StandardError=journal`、`Type=oneshot`、
+  `TimeoutStartSec=1800`，最小加固（`NoNewPrivileges=yes`、`ProtectSystem=strict`、
+  `ProtectHome=yes`、`PrivateTmp=yes`、`PrivateDevices=yes`、内核/控制组保护、
+  `RestrictSUIDSGID=yes`）。`ReadWritePaths=-/var/lib/sentinel` 让整棵
+  `/var/lib/sentinel` 在 `ProtectSystem=strict` 下对 helper 可写（不是只放行单个
+  锁目录；helper 实际只写其中 `upgrade` 状态/锁文件）；`systemctl` 走
+  `/run/systemd`/D-Bus AF_UNIX。
+- **helper 协议**：Python 3 脚本 `scripts/service-control-helper.py`（安装为
+  `<prefix>/lib/sentinel/scripts/service-control-helper.py`，`root:root` `0755`；
+  安装脚本按 `--prefix` 重写模板 `ExecStart` 并保留单 `ExecStart` 严格断言）。
+  固定 `PATH`、拒绝参数、不 eval/不拼接输入；首行读取 5 秒超时，stdin 一行精确
+  匹配；错误输出用 `str.isprintable` 把非打印字符替换为空格、strip 并截断约 300
+  字符后输出 `error ...`，journal 日志同样净化（无控制字符/ANSI）：
+  1. `guard-upgrade`：在 `SENTINEL_CONTROL_UPGRADE_LOCK` 覆盖或默认
+     `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 上获取共享锁。状态目录从
+     `/` 逐级 `openat(O_DIRECTORY|O_NOFOLLOW)`，缺 `upgrade` 时 `mkdir(..., dir_fd,
+     0700)`；最终目录 `fstat` 校验是目录、属主 == 当前 euid（生产 root）、无
+     group/other 写，已存在组/其他可写直接拒绝（不按路径 chmod）。锁文件用
+     `os.open(..., O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0600, dir_fd=...)`，`fstat`
+     校验普通文件且属主 == euid，必要时对 fd `fchmod(0600)`；`fcntl.flock(LOCK_EX|
+     LOCK_NB)`。成功回 `ok` 并等待下一行（上限 300 秒）：收到 `release` 时先关闭
+     锁 fd（释放 flock）再回 `ok` 退出 0；stdin EOF 直接退出 0 释放锁；超时/其他
+     输入非零退出。被占用回 `busy`；其它错误回 `error ...`。测试覆盖变量仅在
+     `SENTINEL_CONTROL_TESTING=1` 时读取：`SENTINEL_CONTROL_UPGRADE_LOCK` 定向锁
+     路径、`SENTINEL_CONTROL_TEST_PATH` 前置假 `systemctl`；systemd 单元不设置这些
+     变量，生产固定使用默认锁路径、固定 `PATH` 与真实 `systemctl`。
+  2. `restart-sentinel`：尝试同锁（占用回 `busy`），成功先回 `ok`，等待客户端
+     `commit` 行：收到 `commit` 立即回第二个 `ok` 并 flush、重定向 stdout，再
+     `time.sleep(2)` 执行固定 `systemctl restart sentinel.service`；EOF 或 5 秒
+     超时兜底时无第二个 `ok`，直接等待 2 秒后执行重启。结果（含 systemctl 输出
+     净化后）写 stderr/journal，按 systemctl 状态退出。后端在第二个 `ok` 后才返回
+     HTTP 202 并启动 120 秒 watchdog。
+  3. `reload-suricata`：尝试同锁，执行固定 `systemctl reload suricata.service`；
+     成功回 `ok`，失败回净化后的单行 `error ...`。
+  4. 其他输入回 `error unknown request` 非零退出；带参数回 `error unexpected
+     arguments`。
+- **打包/安装/卸载**：`package.sh` 将两个 unit 放到 `lib/systemd/system/`、
+  helper 放到 `share/sentinel/scripts/`；`verify-package.sh` 检查必需文件/权限/
+  关键字段与 `systemd-analyze verify`（临时改写 ExecStart 指向包内二进制与 helper）；
+  `install.sh` 校验并安装（`--destdir --systemd` 只暂存、绝不调用宿主 systemctl；
+  `--no-systemd` 不装 unit 但仍装 helper 脚本；live systemd `daemon-reload` 后
+  `enable sentinel.service` 与 `sentinel-control.socket`，未 `--no-start` 时先
+  启动/重启 socket 轮询 active 再处理 sentinel.service；`--no-start` 只 enable 并
+  在摘要提示手动 `systemctl start sentinel-control.socket sentinel.service`）。
+  install 同时创建 `/var/lib/sentinel/upgrade` `root:root 0700`。`uninstall.sh`
+  live 模式先 disable/stop `sentinel-control.socket` 再停 sentinel，移除两个 unit
+  与 helper 目录并 `daemon-reload`；`--destdir` 隔离不变。
+- **升级/回滚**：`upgrade.sh`/`rollback.sh` 仍只替换二进制，不自动安装新 unit/
+  helper；`UPGRADE.md` §10 文档化用新交付包 `install.sh --from ... --no-start
+  --no-admin` 补齐后手动启动 socket。未安装时 WebUI 控制接口明确 503（降级），
+  不影响手动 systemctl。helper 与升级/回滚共用同一把 `flock`，互斥时 WebUI 返回
+  409、升级/回滚立即非零退出。
+- **后端实现**：`crates/sentinel/src/service_control.rs` 管进程内服务控制注册表与
+  helper 客户端（同一时刻只允许一个操作；操作状态机 `running`/`succeeded`/
+  `failed`，进程内保留最近 64 条操作并在进程重启后丢失；冷却默认 reload 5s、
+  restart 失败 10s；restart watchdog 120s；审计动作 `system.restart_sentinel` /
+  `system.reload_suricata`）；`crates/sentinel/src/api/system_control.rs` 提供仅
+  admin 的 `POST /api/v1/system/restart`、`POST /api/v1/system/suricata/reload`、
+  `GET /api/v1/system/operations/{id}`，受理返回 202 与 `Location`/`Retry-After`。
+  restart 在 helper 回第二个 `ok` 后才返回 202 并启动 watchdog；reload 优先走
+  Suricata 命令 socket（`ruleset-reload-rules`），命令 socket 不可达才回退 helper
+  `reload-suricata`，且与规则任务/规则更新通过 `RulesLock` 与规则任务槽互相协调
+  （冲突 409）；helper 错误映射 409/503/429。契约同步 `docs/openapi.json` 与
+  `web/src/lib/api/schema.ts`。测试：`crates/sentinel/tests/system_control.rs`（15
+  个 tokio 集成测试，覆盖三端点、规则锁/任务冲突、冷却、watchdog、审计、helper
+  fallback 等）与 `service_control.rs` 内 12 个 lib 测试。
+- **前端实现**：`web/src/lib/api/client.ts` 增加 `restartSentinel` /
+  `reloadSuricataRules` / `getServiceOperation` / `probeHealth` 请求封装；
+  `web/src/lib/system/control.ts` 负责重启健康轮询（默认 150s 超时、最小等待 2s、
+  uptime 判定/degraded 处理）与操作轮询（200s 上限、2000ms 间隔、AbortSignal
+  取消与单次请求超时）；`web/src/lib/components/settings/ServiceControlPanel.svelte`
+  在 `/settings` 页提供仅管理员可见的重启/重载按钮、确认对话框、busy 状态与取消
+  （经 `onBusyChange` 冻结同页写操作），并处理 409/429/503 中文提示；卸载/销毁时
+  abort 在途请求。测试覆盖 `web/src/lib/api/system.test.ts`（端点/CSRF/错误信封）、
+  `web/src/lib/system/control.test.ts`（轮询、超时、取消、AbortSignal、消息映射）
+  与 `web/e2e/specs/service-control.spec.ts`（管理员打开并取消对话框、viewer 不可见；
+  E2E 只打开/取消且用 route abort 护栏阻止请求真实控制端点）。
+- **已知缺口/剩余风险**：`FailureAudit` 析构路径与 `rule_task_running` 分支缺少
+  专门测试；helper `commit` 等待上限 5 秒与较慢审计写入存在时序风险（审计超过约
+  5 秒时 helper 会按超时兜底重启而后端仍在等第二个 `ok`）；重启 watchdog 在服务
+  正常退出时依赖任务 Drop 兜底，理论上仍有极窄的误记/竞态风险；开放模式
+  `require_auth=false` 下匿名 admin 同样可触发服务控制，这是与既有设置/用户管理
+  写操作一致的显式降级，生产必须保持认证开启；前端仍无 DOM 组件级单元测试
+  （依赖 Vitest 纯函数测试与 Playwright E2E）。
+- **限制/未做**：重启会中断 HTTP/SSE 并清空进程内限速/任务/操作状态；Suricata
+  规则重载不中断抓包且不重新读取 Suricata 主配置；`suricata.config_path` 默认未
+  指向实际部署的 `/etc/suricata/sentinel-suricata.yaml` 的历史问题本次不解决。
+  后端与 helper 的最终协议为：`guard-upgrade` 收到 `release` 先释放锁再回第二个
+  `ok`（EOF 也释放）；`restart-sentinel` 收到 `commit` 后立即回第二个 `ok`
+  再延迟 2 秒重启，EOF/5 秒超时兜底无第二个 `ok`；后端在第二个 `ok` 后返回 HTTP
+  202 并启动 120 秒 watchdog。真实 root systemd 主机的 socket
+  激活/0600 权限/helper 加固下 systemctl 调用与完整升级演练未在测试环境实测
+  （测试环境无 root/不碰系统服务）；隔离测试覆盖 helper 协议（含 release ack
+  后立即重新获取锁、commit 前不重启、commit 后立即收到第二个 `ok` 且 2 秒后才
+  调用 systemctl、无控制字符错误）、openat/fstat 状态目录安全与 staging 安装/卸载。

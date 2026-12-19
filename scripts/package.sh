@@ -288,6 +288,10 @@ stage_package() {
 
     install -m 0644 deploy/systemd/sentinel.service \
         "${pkgroot}/lib/systemd/system/sentinel.service"
+    install -m 0644 deploy/systemd/sentinel-control.socket \
+        "${pkgroot}/lib/systemd/system/sentinel-control.socket"
+    install -m 0644 deploy/systemd/sentinel-control@.service \
+        "${pkgroot}/lib/systemd/system/sentinel-control@.service"
     install -m 0644 deploy/systemd/suricata.service.d/sentinel.conf \
         "${pkgroot}/lib/systemd/system/suricata.service.d/sentinel.conf"
     install -m 0644 deploy/systemd/clickhouse-server.service.d/sentinel.conf \
@@ -313,7 +317,7 @@ stage_package() {
         "${pkgroot}/share/sentinel/suricata/rules/sentinel.rules"
 
     local script lib
-    for script in backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh; do
+    for script in backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh service-control-helper.py; do
         [[ -f "scripts/${script}" ]] || die "required operations script missing: scripts/${script}"
         install -m 0755 "scripts/${script}" "${pkgroot}/share/sentinel/scripts/${script}"
     done

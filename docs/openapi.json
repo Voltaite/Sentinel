@@ -5571,6 +5571,298 @@
         ]
       }
     },
+    "/api/v1/system/operations/{id}": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Poll a service operation by id. Running operations advertise\n`Retry-After`.",
+        "operationId": "get_operation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Operation id from the 202 response",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Operation state",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Present while the operation is running"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceOperationResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may read service operations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown operation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/restart": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Restart `sentinel.service`.",
+        "description": "The helper acknowledges after taking the upgrade lock and restarts the\nunit about two seconds later from outside this process's cgroup. The\noperation is accepted with 202 and a watchdog marks it failed (and\nreleases the rules lock) if the process is still alive after the\nconfigured timeout.",
+        "operationId": "restart_sentinel",
+        "responses": {
+          "202": {
+            "description": "Restart accepted; the process will exit shortly",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "URL of the operation to poll"
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds before polling the operation"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceOperationResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may restart the service",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another operation, a rule task or an upgrade is in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A recent failed restart is still in cooldown",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds before retrying the restart"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The service control helper is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/suricata/reload": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Reload Suricata's rules.",
+        "description": "Acquires the upgrade guard and the rules lock synchronously, then reloads\nthrough the Suricata command socket in the background. Only an unreachable\nsocket (probe/connect failure) falls back to the helper's `reload-suricata`;\na rejected, timed-out or malformed command fails with Suricata's reason.",
+        "operationId": "reload_suricata",
+        "responses": {
+          "202": {
+            "description": "Reload accepted and running",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "URL of the operation to poll"
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds before polling the operation"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceOperationResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may reload Suricata rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another operation, a rule task or an upgrade is in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A recent reload is still in cooldown",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds before retrying the reload"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The service control helper is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/users": {
       "get": {
         "tags": [
@@ -10267,6 +10559,74 @@
           }
         }
       },
+      "ServiceAction": {
+        "type": "string",
+        "description": "Administrative action tracked as an operation.",
+        "enum": [
+          "restart_sentinel",
+          "reload_suricata"
+        ]
+      },
+      "ServiceOperationResponse": {
+        "type": "object",
+        "description": "Response body of the three `/api/v1/system/*` endpoints.",
+        "required": [
+          "id",
+          "action",
+          "status",
+          "started_at"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ServiceAction",
+            "description": "`restart_sentinel` or `reload_suricata`."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the operation finished (RFC 3339, seconds); `null` while running."
+          },
+          "id": {
+            "type": "string",
+            "description": "Operation id, also used in `Location`."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Readable technical reason when an operation failed; `null` otherwise."
+          },
+          "previous_uptime_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Uptime of the process before it was asked to restart; only present in\nthe `POST /api/v1/system/restart` response.",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When the operation started (RFC 3339, seconds)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ServiceOperationStatus",
+            "description": "`running`, `succeeded` or `failed`."
+          }
+        }
+      },
+      "ServiceOperationStatus": {
+        "type": "string",
+        "description": "Lifecycle state of one service operation.",
+        "enum": [
+          "running",
+          "succeeded",
+          "failed"
+        ]
+      },
       "SessionResponse": {
         "type": "object",
         "description": "`POST /api/v1/auth/login` response; the cookie is set on the same response.",
@@ -12417,7 +12777,7 @@
   "tags": [
     {
       "name": "system",
-      "description": "Process health and sensor metadata"
+      "description": "Process health, sensor metadata and service control"
     },
     {
       "name": "alerts",

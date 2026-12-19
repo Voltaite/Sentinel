@@ -235,6 +235,20 @@ def cmd_fake_package(dst_tar):
             b"[Install]\nWantedBy=multi-user.target\n",
             0o644,
         ),
+        "lib/systemd/system/sentinel-control.socket": (
+            b"[Socket]\nListenStream=/run/sentinel-control/control.sock\n"
+            b"Accept=yes\nMaxConnections=8\nMaxConnectionsPerSource=2\n"
+            b"TriggerLimitIntervalSec=10\nTriggerLimitBurst=20\n"
+            b"SocketUser=sentinel\nSocketGroup=sentinel-capture\n"
+            b"SocketMode=0600\nDirectoryMode=0755\nRemoveOnStop=yes\n"
+            b"[Install]\nWantedBy=sockets.target\n",
+            0o644,
+        ),
+        "lib/systemd/system/sentinel-control@.service": (
+            b"[Service]\nType=oneshot\n"
+            b"ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py\n",
+            0o644,
+        ),
         "lib/systemd/system/suricata.service.d/sentinel.conf": (b"[Service]\nNice=10\n", 0o644),
         "lib/systemd/system/clickhouse-server.service.d/sentinel.conf": (
             b"[Service]\nNice=10\n",
@@ -255,6 +269,7 @@ def cmd_fake_package(dst_tar):
         "share/sentinel/scripts/rollback.sh": (b"#!/bin/sh\n", 0o755),
         "share/sentinel/scripts/install.sh": (b"#!/bin/sh\n", 0o755),
         "share/sentinel/scripts/uninstall.sh": (b"#!/bin/sh\n", 0o755),
+        "share/sentinel/scripts/service-control-helper.py": (b"#!/usr/bin/env python3\n", 0o755),
         "share/sentinel/scripts/lib/archive.sh": (b"# lib\n", 0o644),
         "share/sentinel/scripts/lib/archive_check.py": (b"# lib\n", 0o644),
         "share/sentinel/scripts/lib/paths.sh": (b"# lib\n", 0o644),

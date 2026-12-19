@@ -1,7 +1,8 @@
 # Sentinel systemd 单元与安装约定
 
-本目录提供 `sentinel.service`、Suricata 与 ClickHouse 的 drop-in。P4 已提供
-安装脚本、发布包与运维文档：`scripts/install.sh`（从发布包或仓库安装）、
+本目录提供 `sentinel.service`、`sentinel-control.socket`/`sentinel-control@.service`
+（WebUI 管理员服务控制的 socket 激活 root helper）与 Suricata/ClickHouse 的
+drop-in。P4 已提供安装脚本、发布包与运维文档：`scripts/install.sh`（从发布包或仓库安装）、
 `scripts/package.sh`、`scripts/backup.sh`、`scripts/restore.sh`、
 `scripts/upgrade.sh`、`scripts/rollback.sh`、`scripts/uninstall.sh`，以及
 `docs/INSTALL.md`、`docs/PACKAGING.md`、`docs/UPGRADE.md`、`docs/RUNBOOK.md`、
@@ -29,8 +30,20 @@ ClickHouse 密码与规则源 `auth_key` 可通过 WebUI 或 HTTP settings API
 ## 文件
 
 - `sentinel.service`：Sentinel 主服务。
+- `sentinel-control.socket`：WebUI 服务控制 socket（`/run/sentinel-control/control.sock`，
+  `sentinel:sentinel-capture 0600`，`Accept=yes`，`MaxConnections=8`、
+  `MaxConnectionsPerSource=2`、`TriggerLimitIntervalSec=10`、
+  `TriggerLimitBurst=20`，仅 `sentinel` 用户可连接）。
+- `sentinel-control@.service`：socket 激活的 root helper 模板（Python 3
+  `service-control-helper.py`；固定动作 `guard-upgrade`（`release`/EOF 释放锁）、
+  `restart-sentinel`（收到 `commit` 立即回第二个 `ok` 再延迟 2 秒重启，
+  EOF/超时兜底无第二个 `ok`）、`reload-suricata`，独立 cgroup，不改主服务权限
+  边界，不安装 sudoers）。
 - `suricata.service.d/sentinel.conf`：Suricata 的 resource drop-in。
 - `clickhouse-server.service.d/sentinel.conf`：ClickHouse 的 resource drop-in。
+
+控制 helper 的部署、权限、升级补齐与排障见 `docs/INSTALL.md` §2、
+`docs/UPGRADE.md` §10、`docs/RUNBOOK.md` §2.1。
 
 ## 抓包权限方案
 
@@ -144,16 +157,22 @@ sudo bash sentinel-<version>-linux-x86_64/share/sentinel/scripts/install.sh \
 
 ```sh
 sudo install -D -m 0644 deploy/systemd/sentinel.service /etc/systemd/system/sentinel.service
+sudo install -D -m 0644 deploy/systemd/sentinel-control.socket /etc/systemd/system/sentinel-control.socket
+sudo install -D -m 0644 deploy/systemd/sentinel-control@.service /etc/systemd/system/sentinel-control@.service
+sudo install -D -m 0755 scripts/service-control-helper.py /usr/lib/sentinel/scripts/service-control-helper.py
 sudo install -D -m 0644 deploy/systemd/clickhouse-server.service.d/sentinel.conf \
     /etc/systemd/system/clickhouse-server.service.d/sentinel.conf
 sudo install -D -m 0644 deploy/systemd/suricata.service.d/sentinel.conf \
     /etc/systemd/system/suricata.service.d/sentinel.conf
+sudo install -d -o root -g root -m 0700 /var/lib/sentinel/upgrade
 sudo systemctl daemon-reload
-sudo systemctl enable --now sentinel.service
+sudo systemctl enable --now sentinel-control.socket sentinel.service
 ```
 
-`install -D` 会创建 `*.service.d` 目录。改完单元或 drop-in 后同样需要
-`systemctl daemon-reload`。
+`install -D` 会创建 `*.service.d` 目录；非 `/usr` 前缀手工安装时需把
+`sentinel-control@.service` 的 `ExecStart` 改成对应
+`<prefix>/lib/sentinel/scripts/service-control-helper.py`（`install.sh` 会自动安全
+重写并校验）。改完单元或 drop-in 后同样需要 `systemctl daemon-reload`。
 
 ## 首次启动前（手工安装时）
 

@@ -185,6 +185,10 @@ export function auditActionLabel(action: string): string {
 			return '检查规则';
 		case 'rules.rollback':
 			return '回滚规则';
+		case 'system.restart_sentinel':
+			return '重启 Sentinel 服务';
+		case 'system.reload_suricata':
+			return '重载 Suricata 规则';
 		case 'settings.update':
 			return '保存配置草稿';
 		case 'settings.apply':

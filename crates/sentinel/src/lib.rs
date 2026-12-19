@@ -19,6 +19,8 @@
 //! - [`rules`]: rule source downloads, validation, version switching and reload.
 //! - [`pcap`]: alert-triggered PCAP extraction and its retention job.
 //! - [`server`]: the HTTP API and the embedded WebUI.
+//! - [`service_control`]: root-side helper client and operation registry for
+//!   administrative service restarts and Suricata rule reloads.
 //! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
 //! - [`auth`]: local users, Argon2id passwords, sessions, API tokens, RBAC
 //!   and the audit trail.
@@ -44,6 +46,7 @@ pub mod py;
 pub mod replay;
 pub mod rules;
 pub mod server;
+pub mod service_control;
 pub mod settings;
 pub mod spool;
 pub mod store;

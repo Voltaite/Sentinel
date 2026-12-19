@@ -83,7 +83,7 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
 | `--force` | 已有配置/覆盖文件与包内不同时，先备份为 `<file>.bak.<UTC 时间>` 再覆盖 |
 | `--init-admin[=NAME]` | 创建管理员（默认 `admin`），随机一次性口令打印一次；与 `--destdir` 互斥 |
 | `--no-admin` | 不创建管理员 |
-| `--no-start` | systemd 模式下只 enable，不启动/重启服务 |
+| `--no-start` | systemd 模式下只 enable（`sentinel.service` 与 `sentinel-control.socket`），不启动/重启任何服务；需手动 `systemctl start sentinel-control.socket`（及 `sentinel.service`） |
 
 ### 安装布局（默认）
 
@@ -94,13 +94,16 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
 | `/etc/sentinel` | `root:sentinel-capture` `0750` | 配置目录 |
 | `/etc/sentinel/rules/overrides/` | `root:sentinel-capture` `0750` | `disable.conf`/`enable.conf`/`modify.conf`，覆盖文件 `0644` |
 | `/etc/systemd/system/sentinel.service` | `root:root` `0644` | 主服务单元 |
+| `/etc/systemd/system/sentinel-control.socket` | `root:root` `0644` | WebUI 服务控制 socket（`/run/sentinel-control/control.sock`，`sentinel:sentinel-capture` `0600`） |
+| `/etc/systemd/system/sentinel-control@.service` | `root:root` `0644` | socket 激活的 root 控制 helper 模板单元（固定动作） |
 | `/etc/systemd/system/suricata.service.d/sentinel.conf` | `root:root` `0644` | Suricata 资源限制 drop-in |
 | `/etc/systemd/system/clickhouse-server.service.d/sentinel.conf` | `root:root` `0644` | ClickHouse 资源限制 drop-in |
-| `/usr/lib/sentinel/scripts/` | `root:root` `0755` | `backup.sh`、`restore.sh`、`upgrade.sh`、`rollback.sh`、`install.sh`、`uninstall.sh` 与 `lib/` 共享校验库 |
+| `/usr/lib/sentinel/scripts/` | `root:root` `0755` | `backup.sh`、`restore.sh`、`upgrade.sh`、`rollback.sh`、`install.sh`、`uninstall.sh`、`service-control-helper.py` 与 `lib/` 共享校验库 |
 | `/usr/share/sentinel/rules/` | `root:root` `0755` | 规则覆盖模板、README、许可说明 |
 | `/usr/share/sentinel/suricata/` | `root:root` `0755` | `suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`、占位规则与 README |
 | `/usr/share/doc/sentinel/` | `root:root` `0755` | `INSTALL.md`、`PACKAGING.md`、`UPGRADE.md`、`ADMIN.md`、`USER.md`、`RUNBOOK.md`、`KNOWN_ISSUES.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY.md`、`SUPPLY_CHAIN.md`、`sbom/` |
 | `/var/lib/sentinel` | `sentinel:sentinel` `0750` | SQLite、spool、GeoIP、规则版本等 |
+| `/var/lib/sentinel/upgrade` | `root:root` `0700` | 升级/回滚状态目录与共享 `flock` 锁（`.upgrade-rollback.lock`） |
 | `/var/lib/sentinel/pcap` | `sentinel:sentinel` `0750` | PCAP 根目录（`flows/` 运行时由提取器以 `0700` 创建，安装时不预建） |
 | `/var/lib/sentinel/pcap/ring` | `sentinel:sentinel-capture` `0770` | Suricata 写 ring PCAP |
 | `/var/log/sentinel` | `sentinel:sentinel` `0750` | 日志 |
@@ -127,6 +130,79 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   （默认 `true`）、规则源（示例配置里的在线 URL 与 `[rules].enabled = false`
   保持仓库现状；启用前确认网络与规则源许可）。
 - 修改配置后先校验：`sudo sentinel --config /etc/sentinel/sentinel.toml config check`。
+
+### WebUI 服务控制通道（root helper）
+
+WebUI 管理员的「重启 Sentinel」「重载 Suricata 规则」按钮通过 root 侧的窄权限
+控制通道执行，不使用 sudoers，也不修改 `sentinel.service` 的
+`NoNewPrivileges=yes`、空 `CapabilityBoundingSet` 或 `ProtectSystem=strict`：
+
+- `sentinel-control.socket` 监听 `/run/sentinel-control/control.sock`（目录
+  `/run/sentinel-control` 由 systemd 自动创建，`DirectoryMode=0755`）；socket 为
+  `sentinel:sentinel-capture` `0600`，只有 `sentinel` 服务用户可连接
+  （`sentinel.service` 以 `User=sentinel` 运行）。`RemoveOnStop=yes`，停止 socket
+  时清理监听文件。socket 单元限制并发与触发频率：`MaxConnections=8`、
+  `MaxConnectionsPerSource=2`、`TriggerLimitIntervalSec=10`、`TriggerLimitBurst=20`。
+- `sentinel-control@.service` 是 `Accept=yes` 的模板单元，每个连接启动一个独立
+  的 oneshot helper 进程（root 运行，`StandardInput=socket`、
+  `StandardOutput=socket`、`StandardError=journal`），不在 `sentinel.service` 的
+  cgroup 内，因此重启 Sentinel 不会杀掉正在执行重启的 helper。
+  `TimeoutStartSec=1800`。单元带最小加固（`NoNewPrivileges=yes`、
+  `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、
+  `ProtectKernelTunables/Modules/ControlGroups=yes`、`RestrictSUIDSGID=yes`），
+  `ReadWritePaths=-/var/lib/sentinel` 让整棵 `/var/lib/sentinel` 在
+  `ProtectSystem=strict` 下对该 helper 可写（不是只放行单个锁目录，helper 实际
+  只写其中 `upgrade` 状态/锁文件）；`systemctl` 通过 `/run/systemd` 与 D-Bus
+  （AF_UNIX）工作，不依赖可写文件系统路径。
+- 安装路径 `<prefix>/lib/sentinel/scripts/service-control-helper.py`（默认
+  `/usr/lib/sentinel/scripts/service-control-helper.py`，`root:root` `0755`，
+  Python 3 脚本；systemd 安装路径已依赖 `python3`）。安装脚本按 `--prefix`
+  安全重写模板单元的 `ExecStart`（与 `sentinel.service` 的 `ExecStart` 一样保留
+  唯一 `ExecStart` 严格断言）。仅测试用环境变量（`SENTINEL_CONTROL_UPGRADE_LOCK`、
+  `SENTINEL_CONTROL_TEST_PATH`）只在 `SENTINEL_CONTROL_TESTING=1` 时生效；systemd
+  单元不设置这些变量，生产固定使用默认锁路径与固定 `PATH`/真实 `systemctl`。
+- helper 从 stdin 读取**一行**请求（首行读取超时 5 秒）并逐字精确匹配，不拼接/
+  求值输入、拒绝任何命令行参数、使用固定 `PATH` 与固定 `systemctl` 参数，只支持
+  三个固定动作：
+  - `guard-upgrade`：对 `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 做
+    非阻塞排他 `flock`，成功后回 `ok` 并持有锁，等待下一行（上限 300 秒）：
+    收到 `release` 时**先关闭锁 fd（释放 flock）再回 `ok`** 并退出 0；stdin EOF
+    直接退出（进程退出关闭 fd 释放锁）；超时或其他输入非零退出。被占用回 `busy`；
+    其它错误回 `error <单行说明>`。状态目录与锁文件用相对 `/` 的逐级
+    `openat(O_DIRECTORY|O_NOFOLLOW)` 打开，拒绝 symlink 组件；缺少 `upgrade` 时用
+    `mkdir(..., dir_fd, 0700)` 创建；最终目录和锁文件均对打开的 fd 做 `fstat`
+    校验（目录：属主==当前 euid（live helper 即 root）、无 group/other 写；
+    锁文件：普通文件、属主==euid、必要时 `fchmod(fd, 0600)`），不按路径 `chmod`。
+  - `restart-sentinel`：尝试同锁（占用回 `busy`）；成功先回 `ok`，等待客户端
+    `commit` 行：收到 `commit` 立即回第二个 `ok` 并 flush，再重定向 stdout 后固定
+    等待 2 秒，然后执行固定命令 `systemctl restart sentinel.service`；EOF 或 5 秒
+    超时兜底时没有第二个 `ok`，直接等待 2 秒后执行重启。结果写 stderr/journal
+    （控制字符已替换为空格），按 systemctl 状态退出。
+  - `reload-suricata`：尝试同锁，执行固定命令 `systemctl reload suricata.service`；
+    成功回 `ok`，失败回单行 `error ...`（systemctl 输出去除控制字符并截断到约
+    300 字符）。
+  - 其他输入一律 `error unknown request` 并非零退出；带命令行参数回
+    `error unexpected arguments` 并非零退出。
+
+安装与启用检查：
+
+```sh
+# 发布包/仓库安装脚本在 live root 会安装并启用 socket，未传 --no-start 时还会启动它
+sudo systemctl status sentinel-control.socket --no-pager
+systemd-analyze verify /etc/systemd/system/sentinel-control.socket \
+    /etc/systemd/system/sentinel-control@.service
+stat -c '%a %U:%G %n' /run/sentinel-control /run/sentinel-control/control.sock
+journalctl -u 'sentinel-control@*' -n 50 --no-pager
+```
+
+socket 正常时 `/run/sentinel-control/control.sock` 为 `sentinel:sentinel-capture`
+`0600`；`/run/sentinel-control` 为 `0755`。若在目标机上升级前未安装这套单元与
+helper，socket 不存在，WebUI 控制接口会明确返回 503（服务控制通道未安装），不会
+静默假装成功；补齐步骤见 `UPGRADE.md`。`--no-start` 只 enable 不启动任何服务，
+之后需手动 `sudo systemctl start sentinel-control.socket`（以及
+`sentinel.service`）。`--destdir` 只把两个 unit 暂存到
+`<destdir>/etc/systemd/system/`，绝不会调用宿主 `systemctl`；`--no-systemd`
+不安装这两个 unit（helper 脚本仍随运维脚本安装到 `<prefix>/lib/sentinel/scripts/`）。
 
 ### 首次启动与管理员初始化
 
@@ -167,16 +243,23 @@ root live systemd 安装、`systemctl enable/start` 启动轮询与宿主用户�
 
 安装脚本在 live 根、systemd 模式下先确认 `systemctl` 与 systemd 正在运行
 （`/run/systemd/system` 或 `systemctl is-system-running`），再执行
-`systemctl daemon-reload`、`systemctl enable sentinel.service`，并在未指定
-`--no-start` 时启动（已运行则重启）服务，轮询最多 15 秒确认 `is-active`，失败
-返回非零。systemd 启动/重启/启用失败会明确报错退出。
+`systemctl daemon-reload`、`systemctl enable sentinel.service` 与
+`systemctl enable sentinel-control.socket`；在未指定 `--no-start` 时先启动（已运行
+则重启）`sentinel-control.socket` 并轮询确认 active，再启动（已运行则重启）
+sentinel.service 并轮询最多 15 秒确认 `is-active`，失败返回非零。`--no-start`
+只 enable 不启动，安装摘要会提示手动
+`systemctl start sentinel-control.socket sentinel.service`。systemd 启动/重启/启用
+失败会明确报错退出。
 
 手写单元校验与排障：
 
 ```sh
-systemd-analyze verify /etc/systemd/system/sentinel.service
-systemctl status sentinel.service
+systemd-analyze verify /etc/systemd/system/sentinel.service \
+    /etc/systemd/system/sentinel-control.socket \
+    /etc/systemd/system/sentinel-control@.service
+systemctl status sentinel.service sentinel-control.socket
 journalctl -u sentinel.service -f
+journalctl -u 'sentinel-control@*' -n 50 --no-pager
 ```
 
 Suricata/ClickHouse 的 drop-in 已放到各自的 `*.service.d`；改完单元或 drop-in 后
@@ -207,8 +290,9 @@ rm -rf "$dest"
 ```
 
 需要连 systemd 单元文件一起检查时，可把 `--no-systemd` 换成 `--systemd`：
-脚本只会把单元/drop-in 写到 `$dest/etc/systemd/system`，不会调用
-`systemctl`。staging 下脚本不创建用户/组也不 `chown`，但会设置
+脚本只会把单元/drop-in（含 `sentinel-control.socket` 与
+`sentinel-control@.service`，后者 `ExecStart` 按 `--prefix` 重写）写到
+`$dest/etc/systemd/system`，不会调用 `systemctl`。staging 下脚本不创建用户/组也不 `chown`，但会设置
 `0640`/`0750`/`0770`/`0755` 等权限位；文件属主保持执行安装的当前用户。
 
 staging 下如需初始化管理员，先在 staging 内放一份把
@@ -233,10 +317,14 @@ sudo bash /usr/lib/sentinel/scripts/uninstall.sh --purge
 - `--prefix` 与 `--destdir` 接受与安装脚本相同的路径校验；`--destdir` 为空、
   相对路径、含 `.`/`..`、解析为 `/` 或是 symlink 都会被拒绝。缺省 `--destdir`
   始终表示 live root，不会把 `/` 或空值隐式当作 live root。
-- 默认删除：二进制、运维脚本、`/usr/share/sentinel`、`/usr/share/doc/sentinel`、
-  systemd 单元与 drop-in。live root 上先确认 systemd 可用，再根据服务
-  active/enabled 状态执行 `systemctl disable --now sentinel.service`；失败会报错
-  并退出，不再继续删文件；停止后再次确认 inactive 才移除单元文件。
+- 默认删除：二进制、运维脚本（含 `service-control-helper.py`）、
+  `/usr/share/sentinel`、`/usr/share/doc/sentinel`、systemd 单元与 drop-in（含
+  `sentinel-control.socket`、`sentinel-control@.service`）。live root 上先确认
+  systemd 可用，再根据 active/enabled 状态执行
+  `systemctl disable --now sentinel-control.socket` 与
+  `systemctl disable --now sentinel.service`；失败会报错并退出，不再继续删文件；
+  停止后再次确认 inactive 才移除单元文件并 `daemon-reload`。`--destdir` 只移除
+  staging 目录内的对应文件，不调用宿主 `systemctl`。
 - 默认保留：`/etc/sentinel`（配置与规则覆盖）、`/var/lib/sentinel`、
   `/var/log/sentinel`、`/run/sentinel`。
 - `--purge` 仅删除固定的四个受控目录（经 `--destdir` 边界和危险路径护栏）；在

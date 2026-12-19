@@ -22,7 +22,8 @@
 #                        must not resolve to / or be a symlink. Staging forces
 #                        --no-user and refuses --init-admin.
 #   --systemd            Install systemd units and (on the live root) reload,
-#                        enable and start sentinel.service.
+#                        enable and start sentinel.service and
+#                        sentinel-control.socket.
 #   --no-systemd         Do not install systemd units or call systemctl.
 #                        Default: enabled unless --destdir is used.
 #   --no-user            Skip sentinel/sentinel-capture user and group creation
@@ -38,8 +39,9 @@
 #                        one-time random password printed once to stdout.
 #                        Rejected with --destdir.
 #   --no-admin           Do not create an administrator.
-#   --no-start           With systemd, enable the unit but do not start or
-#                        restart it.
+#   --no-start           With systemd, enable sentinel.service and
+#                        sentinel-control.socket but do not start or restart
+#                        them.
 #   -h, --help           Show this help.
 #
 # Defaults:
@@ -230,6 +232,8 @@ if [[ -f "${from_root}/bin/sentinel" ]]; then
     layout="package"
     src_binary="${from_root}/bin/sentinel"
     src_unit="${from_root}/lib/systemd/system/sentinel.service"
+    src_control_socket="${from_root}/lib/systemd/system/sentinel-control.socket"
+    src_control_service="${from_root}/lib/systemd/system/sentinel-control@.service"
     src_suricata_dropin="${from_root}/lib/systemd/system/suricata.service.d/sentinel.conf"
     src_clickhouse_dropin="${from_root}/lib/systemd/system/clickhouse-server.service.d/sentinel.conf"
     src_config="${from_root}/etc/sentinel/sentinel.toml"
@@ -241,6 +245,8 @@ elif [[ -f "${from_root}/deploy/systemd/sentinel.service" ]]; then
     layout="repo"
     src_binary="${SENTINEL_BINARY:-${from_root}/target/release/sentinel}"
     src_unit="${from_root}/deploy/systemd/sentinel.service"
+    src_control_socket="${from_root}/deploy/systemd/sentinel-control.socket"
+    src_control_service="${from_root}/deploy/systemd/sentinel-control@.service"
     src_suricata_dropin="${from_root}/deploy/systemd/suricata.service.d/sentinel.conf"
     src_clickhouse_dropin="${from_root}/deploy/systemd/clickhouse-server.service.d/sentinel.conf"
     src_config="${from_root}/config/sentinel.example.toml"
@@ -266,6 +272,8 @@ require_regular "${src_binary}" "sentinel binary"
 [[ -x "${src_binary}" ]] || die "sentinel binary is not executable: ${src_binary}"
 require_regular "${src_config}" "config source"
 require_regular "${src_unit}" "systemd unit"
+require_regular "${src_control_socket}" "systemd control socket unit"
+require_regular "${src_control_service}" "systemd control helper unit"
 require_regular "${src_suricata_dropin}" "Suricata drop-in"
 require_regular "${src_clickhouse_dropin}" "ClickHouse drop-in"
 require_regular "${src_rules_root}/README.md" "rules README"
@@ -297,7 +305,7 @@ require_regular "${src_suricata_root}/suricata-af-packet.yaml.tmpl" "Suricata te
 require_regular "${src_suricata_root}/suricata-af-xdp.yaml.tmpl" "Suricata template"
 require_regular "${src_suricata_root}/README.md" "Suricata README"
 
-ops_scripts=(backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh)
+ops_scripts=(backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh service-control-helper.py)
 for s in "${ops_scripts[@]}"; do
     require_regular "${src_scripts_root}/${s}" "operations script ${s}"
 done
@@ -433,6 +441,7 @@ ensure_dir /etc/sentinel 0750 root sentinel-capture
 ensure_dir /etc/sentinel/rules 0750 root sentinel-capture
 ensure_dir /etc/sentinel/rules/overrides 0750 root sentinel-capture
 ensure_dir /var/lib/sentinel 0750 sentinel sentinel
+ensure_dir /var/lib/sentinel/upgrade 0700 root root
 ensure_dir /var/lib/sentinel/pcap 0750 sentinel sentinel
 ensure_dir /var/lib/sentinel/pcap/ring 0770 sentinel sentinel-capture
 ensure_dir /var/log/sentinel 0750 sentinel sentinel
@@ -525,7 +534,39 @@ if exec_final != [expected]:
 with open(dst, "w", encoding="utf-8", newline="\n") as fh:
     fh.writelines(out)
 PY
+    control_unit_tmp="${work_dir}/sentinel-control@.service"
+    python3 - "${src_control_service}" "${control_unit_tmp}" "${prefix}/lib/sentinel/scripts/service-control-helper.py" <<'PY' \
+        || die "cannot rewrite ExecStart in systemd control helper unit safely"
+import sys
+
+src, dst, helper = sys.argv[1:4]
+expected = f"ExecStart={helper}"
+original = "ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py"
+with open(src, encoding="utf-8") as fh:
+    lines = fh.readlines()
+out = []
+exec_lines = 0
+for line in lines:
+    if line.startswith("ExecStart="):
+        exec_lines += 1
+        if line.startswith(original):
+            line = "ExecStart=" + helper + line[len(original):]
+    out.append(line)
+if exec_lines != 1:
+    print(f"expected exactly one ExecStart line, found {exec_lines}", file=sys.stderr)
+    raise SystemExit(1)
+exec_final = [line.rstrip("\n") for line in out if line.startswith("ExecStart=")]
+if exec_final != [expected]:
+    print(f"unexpected ExecStart after rewrite: {exec_final!r} (expected {expected!r})", file=sys.stderr)
+    raise SystemExit(1)
+with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+    fh.writelines(out)
+PY
     install_file "${unit_tmp}" /etc/systemd/system/sentinel.service 0644 root root
+    install_file "${src_control_socket}" \
+        /etc/systemd/system/sentinel-control.socket 0644 root root
+    install_file "${control_unit_tmp}" \
+        /etc/systemd/system/sentinel-control@.service 0644 root root
     install_file "${src_suricata_dropin}" \
         /etc/systemd/system/suricata.service.d/sentinel.conf 0644 root root
     install_file "${src_clickhouse_dropin}" \
@@ -601,7 +642,25 @@ if ((systemd_enabled)); then
         fi
         systemctl daemon-reload || die "systemctl daemon-reload failed"
         systemctl enable sentinel.service || die "systemctl enable sentinel.service failed"
+        systemctl enable sentinel-control.socket || die "systemctl enable sentinel-control.socket failed"
         if ((no_start == 0)); then
+            if systemctl is-active --quiet sentinel-control.socket; then
+                systemctl restart sentinel-control.socket || die "systemctl restart sentinel-control.socket failed"
+            else
+                systemctl start sentinel-control.socket || die "systemctl start sentinel-control.socket failed"
+            fi
+            socket_active=0
+            for _ in $(seq 1 15); do
+                if systemctl is-active --quiet sentinel-control.socket; then
+                    socket_active=1
+                    break
+                fi
+                sleep 1
+            done
+            if ((socket_active == 0)); then
+                systemctl status --no-pager sentinel-control.socket >&2 || true
+                die "sentinel-control.socket did not become active after start"
+            fi
             if systemctl is-active --quiet sentinel.service; then
                 systemctl restart sentinel.service || die "systemctl restart sentinel.service failed"
             else
@@ -636,8 +695,12 @@ elif [[ -n "${live_root}" ]]; then
     log "files were written under the test-only virtual live root ${live_root}; user/group creation and ownership changes were disabled (forced no-user); no real system path, systemd service or administrator was touched"
     log "config: ${live_root}/etc/sentinel/sentinel.toml"
 elif ((systemd_enabled)); then
-    log "check status: systemctl status sentinel.service"
+    log "check status: systemctl status sentinel.service sentinel-control.socket"
     log "follow logs: journalctl -u sentinel.service -f"
+    log "control helper logs: journalctl -u 'sentinel-control@*'"
+    if ((no_start == 1)); then
+        log "units were enabled but not started (--no-start); start them manually: systemctl start sentinel-control.socket sentinel.service"
+    fi
     log "config: /etc/sentinel/sentinel.toml"
     log "next: review ClickHouse/settings in the config, then run sentinel doctor if applicable"
 else

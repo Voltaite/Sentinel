@@ -10,8 +10,8 @@
 //! | `analyst`| yes  | yes                         | no              |
 //! | `admin`  | yes  | yes                         | yes             |
 //!
-//! `/audit*`, `/settings*` and `/users*` are admin-only for both reads and
-//! writes.
+//! `/audit*`, `/settings*`, `/users*` and `/system/operations*` are
+//! admin-only for both reads and writes.
 //! A `read` scoped API token is capped at `viewer` regardless of its owner.
 //!
 //! Cookie-authenticated unsafe requests (anything other than GET/HEAD/
@@ -76,6 +76,8 @@ pub fn required_permission(method: &Method, path: &str) -> Permission {
         || path.starts_with("/api/v1/settings/")
         || path == "/api/v1/users"
         || path.starts_with("/api/v1/users/")
+        || path == "/api/v1/system/operations"
+        || path.starts_with("/api/v1/system/operations/")
     {
         return Permission::Admin;
     }
@@ -408,6 +410,10 @@ mod tests {
             (Method::POST, "/api/v1/users"),
             (Method::PATCH, "/api/v1/users/u-1"),
             (Method::POST, "/api/v1/users/u-1/reset-password"),
+            (Method::GET, "/api/v1/system/operations"),
+            (Method::GET, "/api/v1/system/operations/op-1"),
+            (Method::POST, "/api/v1/system/restart"),
+            (Method::POST, "/api/v1/system/suricata/reload"),
         ] {
             assert_eq!(
                 required_permission(&method, path),

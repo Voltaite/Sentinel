@@ -83,6 +83,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     })
 }
 
@@ -330,6 +331,7 @@ async fn flow_ids_are_strings_and_new_filters_push_down() {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     });
     let viewer = login(&app, "viewer1").await;
 
@@ -709,6 +711,7 @@ async fn alert_list_enriches_triage_status_and_occurrence_counts() {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     });
     let viewer = login(&app, "viewer1").await;
     let analyst = login(&app, "analyst1").await;
@@ -1023,6 +1026,7 @@ async fn alert_list_limit_500_fits_clickhouse_limits() {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     });
     let viewer = login(&app, "viewer1").await;
 

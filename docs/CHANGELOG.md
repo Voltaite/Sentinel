@@ -2,6 +2,43 @@
 
 ## 未发布
 
+### WebUI 管理员服务控制（部署、打包与文档）
+
+- 新增 systemd socket 激活的 root 窄权限控制通道：`sentinel-control.socket`
+  （`ListenStream=/run/sentinel-control/control.sock`、`Accept=yes`、
+  `MaxConnections=8`、`MaxConnectionsPerSource=2`、
+  `TriggerLimitIntervalSec=10`、`TriggerLimitBurst=20`、`SocketUser=sentinel`、
+  `SocketGroup=sentinel-capture`、`SocketMode=0600`、`DirectoryMode=0755`、
+  `RemoveOnStop=yes`）与 `sentinel-control@.service`（`StandardInput/Output=socket`、
+  `Type=oneshot`、`TimeoutStartSec=1800`、root 运行、最小加固且独立于
+  `sentinel.service` cgroup）。不安装 sudoers，不修改 `sentinel.service` 的
+  `NoNewPrivileges`、空 `CapabilityBoundingSet` 与 `ProtectSystem=strict`。
+- 新增 Python 3 helper `scripts/service-control-helper.py`（安装为
+  `<prefix>/lib/sentinel/scripts/service-control-helper.py`，0755 root:root）：
+  从 stdin 读取一行固定请求并精确匹配（首行超时 5 秒），拒绝命令行参数、不 eval/
+  不拼接输入、固定 PATH 与固定 `systemctl` 命令、错误输出去除控制字符并截断约
+  300 字符。只支持 `guard-upgrade`（用 openat/O_NOFOLLOW 逐级打开状态目录与锁文件
+  并 fstat 校验，非阻塞 `flock`；回 `ok` 后等待 `release` 先释放锁再回 `ok` 或
+  EOF）、`restart-sentinel`（回 `ok` 后等待 `commit`，收到即回第二个 `ok` 再固定
+  等待 2 秒执行 `systemctl restart sentinel.service`，EOF/5 秒超时兜底无第二个
+  `ok`）、`reload-suricata`（`systemctl reload suricata.service`）。
+- `package.sh`/`install.sh`/`verify-package.sh`/`uninstall.sh` 同步打包、校验、
+  按 prefix 重写 helper `ExecStart`、live root `daemon-reload`/`enable`/启动
+  `sentinel-control.socket`（`--no-start` 只 enable 并在摘要提示手动启动；
+  `--destdir` 不调用宿主 systemctl）、卸载停用并删除两个 unit 与 helper；安装
+  包清单/权限/`systemd-analyze verify` 与 staging 断言同步更新。
+- 新增 `scripts/test-service-control.sh`（由 `test-packaging.sh` 调用）隔离测试
+  helper 的固定协议、guard `release`/EOF 释放、restart commit 前不重启、commit 后
+  立即第二个 `ok` 与之后 2 秒延迟、`busy`/`unknown`/参数拒绝/错误单行化无控制字符、symlink/非目录/权限过宽
+  状态拒绝，使用临时假 `systemctl`（记录调用时间）与临时锁路径，不触碰真实
+  `/var/lib/sentinel` 或正式服务。
+- 文档更新 `INSTALL.md`/`UPGRADE.md`/`RUNBOOK.md`/`ADMIN.md`/`USER.md`/
+  `KNOWN_ISSUES.md`/`CONTEXT.md`/`deploy/systemd/README.md`：说明控制通道权限与
+  排障、与升级锁的互斥、升级补齐步骤（`install.sh --from ... --no-start
+  --no-admin` 后手动启动 socket）、未安装 helper 时 WebUI 返回 503 的降级、
+  重启中断与 Suricata 规则重载不重读主配置的限制（`suricata.config_path`
+  历史路径问题本次不解决）。
+
 ### 流影借鉴切片 7：PCAP 留存分级与全量 ring 配置化
 
 - 配置新增 `[pcap].mode = "alerts|all|off"`（显式优先；旧 `enabled`/

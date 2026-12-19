@@ -607,7 +607,54 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 - 不使用系统 keyring/Secret Service 作为主存储：无桌面 session bus、systemd
   credentials 只读挂载；详见 `KNOWN_ISSUES.md`。
 
-### 8.4 故障处置概要
+### 8.4 WebUI 服务控制（重启 Sentinel / 重载 Suricata 规则）
+
+- **按钮可见性与鉴权**：仅 `effective_role=admin` 可使用；`read` scope token 与
+  `analyst`/`viewer` 看不到/不可调用（API 返回 403），未登录 401。对应 API 为
+  `POST /api/v1/system/restart`、`POST /api/v1/system/suricata/reload`、
+  `GET /api/v1/system/operations/{id}`；受理后返回 202 与 `Location`/`Retry-After`，
+  审计记录 `system.restart_sentinel` / `system.reload_suricata`（含受理/成功/失败
+  结果，不含秘密）。
+- **权限边界**：不安装 sudoers，不修改 `sentinel.service` 的
+  `NoNewPrivileges=yes`、空 `CapabilityBoundingSet`、`ProtectSystem=strict`；
+  `sentinel.service` 只连接 `/run/sentinel-control/control.sock`（`0600`，
+  `sentinel:sentinel-capture`，仅 `sentinel` 可连）。socket 激活
+  `sentinel-control@.service` 以 root 运行 Python 3 helper
+  `/usr/lib/sentinel/scripts/service-control-helper.py`，只接受三个固定请求
+  （`guard-upgrade`、`restart-sentinel`、`reload-suricata`），不拼接或求值输入，
+  使用固定 `PATH` 与固定 `systemctl` 命令；状态目录与锁文件通过 openat/
+  O_NOFOLLOW 逐级打开并用 fstat 校验（拒绝 symlink、属主非当前 euid 或权限过宽），
+  helper 是独立 systemd 单元，不在 `sentinel.service` cgroup 内，因此重启服务不会
+  杀死执行重启的 helper。
+- **重启 Sentinel**：helper 取得升级锁后先回 `ok`，等待后端写入受理审计并发来
+  `commit`；收到 `commit` 后 helper **立即回第二个 `ok`**（后端收到该确认后才返回
+  HTTP 202 并启动 120 秒 watchdog；连接关闭或 5 秒超时兜底时没有第二个 `ok`），
+  随后约 2 秒执行 `systemctl restart sentinel.service`。重启会中断 WebUI/API 请求与 SSE 连接、
+  清空进程内登录限速/规则任务/操作记录状态，并重新加载 applied 配置；已落盘的
+  SQLite/ClickHouse/spool 数据保留，进程收到停止信号会尽量排空队列与 spool。
+  非 hot 的 bootstrap/PCAP 目录等变更需要这次重启才生效。
+- **重载 Suricata 规则**：优先通过 Suricata 命令 socket 执行
+  `ruleset-reload-rules`；命令 socket 不可达时回退 helper 执行
+  `systemctl reload suricata.service`。规则重载不中断抓包，且**不会重新读取
+  Suricata 主配置**（主配置修改仍需重启 Suricata）。注意仓库内
+  `suricata.config_path` 默认未指向实际部署的 `/etc/suricata/sentinel-suricata.yaml`，
+  该历史问题本次不解决；不要把“重载规则”当作重读主配置的手段。
+- **与升级/回滚的互斥**：helper 的 `guard-upgrade`/重启/重载与
+  `upgrade.sh`/`rollback.sh` 共用 `/var/lib/sentinel/upgrade/.upgrade-rollback.lock`
+  的非阻塞 `flock`。升级/回滚进行中 WebUI 返回 409（helper 回 `busy`）；WebUI
+  重载/重启持锁时升级/回滚也会立即因锁占用失败。重载操作完成后（无论成功或
+  失败）有 5 秒冷却；重启失败或在 120 秒监视窗口内未完成重启有 10 秒冷却；冷却期内
+  返回 429。
+- **部署前置与降级**：控制 helper 与两个 unit 由 `install.sh --systemd` 安装并
+  启用 `sentinel-control.socket`；`upgrade.sh`/`rollback.sh` 不自动安装它们。
+  未安装或 socket 未启动时 WebUI 控制接口返回 503，这是明确降级，手动
+  `systemctl restart sentinel.service` / `systemctl reload suricata.service` 仍可用。
+  升级补齐步骤见 `UPGRADE.md` §10，排障见 `RUNBOOK.md` §2.1。helper 与 socket
+  需要 `sentinel-control@*.service` 日志（`journalctl -u 'sentinel-control@*'`）
+  和状态目录校验（拒绝 symlink 组件、属主 == 当前 euid（helper 为 root）、
+  `0700` 且无 group/other 写；不使用按路径 chmod）。
+
+### 8.5 故障处置概要
 
 | 现象 | 首要动作 |
 |---|---|

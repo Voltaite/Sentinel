@@ -1,0 +1,34 @@
+[Unit]
+Description=Sentinel privileged service control helper (%i)
+Documentation=https://github.com/GloamingCN/Sentinel
+# Socket-activated template unit. It is intentionally independent of
+# sentinel.service's cgroup so restarting sentinel.service cannot kill the
+# helper that issued the restart.
+
+[Service]
+Type=oneshot
+User=root
+# Accept=yes: stdin/stdout are the accepted connection, stderr goes to journal.
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py
+# Covers the commit wait + 2s reply delay, systemctl restart/reload, and a
+# client holding guard-upgrade while an upgrade/rollback runs.
+TimeoutStartSec=1800
+
+# Minimal hardening. systemctl reaches systemd through /run/systemd and D-Bus
+# through AF_UNIX sockets, which do not need writable filesystem paths. The
+# only writable tree the helper needs is /var/lib/sentinel, which is where the
+# shared upgrade lock/state directory lives; the whole tree is writable to the
+# helper, not just the lock file.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=-/var/lib/sentinel
