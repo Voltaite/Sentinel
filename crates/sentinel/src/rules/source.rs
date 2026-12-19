@@ -23,12 +23,21 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{RuleSourceConfig, RuleSourceFormat};
+use crate::config::{
+    RULE_AUTH_KEY_PLACEHOLDER, RuleSourceConfig, RuleSourceFormat, redact_secret,
+    redact_secret_from_url, rule_url_uses_auth_key_placeholder,
+    validate_rule_auth_key_path_segment,
+};
 
 use super::parse::{self, ParseError, Rule};
 
-/// Overall download timeout. Sources are a few megabytes.
-pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+/// Overall download timeout for one source.
+///
+/// ThreatFox and URLhaus exports can be 38-58 MiB. On slow links measured on
+/// the test host (about 15-33 KiB/s to abuse.ch/ET Open) 58 MiB can take
+/// roughly 70 minutes, so 75 minutes leaves a small margin while keeping a
+/// hard per-request cap.
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75 * 60);
 /// Largest single rule file accepted from an archive.
 pub const MAX_RULE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest total payload accepted from one source.
@@ -42,20 +51,144 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 pub const MAX_REDIRECTS: usize = 5;
 /// Base SID for generated Feodo Tracker rules; the feed itself carries no SIDs.
 pub const FEODO_SID_BASE: u32 = 907_000_000;
+/// Source status when a URL needs `{auth_key}` but no `auth_key` is configured.
+pub const NEEDS_AUTH_KEY_STATUS: &str = "needs_auth_key";
+/// Operator-facing message for a source missing its required `auth_key`.
+pub const NEEDS_AUTH_KEY_MESSAGE: &str = "需要配置 Auth-Key（设置 → 规则调度）";
+
+/// Configured non-empty auth key, treating `None` and `Some("")` alike.
+#[must_use]
+pub fn configured_auth_key(source: &RuleSourceConfig) -> Option<&str> {
+    source.auth_key.as_deref().filter(|key| !key.is_empty())
+}
+
+/// Whether the source URL contains the `{auth_key}` placeholder.
+#[must_use]
+pub fn source_requires_auth_key(source: &RuleSourceConfig) -> bool {
+    rule_url_uses_auth_key_placeholder(&source.url)
+}
+
+/// Whether this source is enabled by configuration but cannot run until an
+/// `auth_key` is configured.
+#[must_use]
+pub fn source_needs_auth_key(source: &RuleSourceConfig) -> bool {
+    source_requires_auth_key(source) && configured_auth_key(source).is_none()
+}
+
+/// Expand `{auth_key}` only when it is a complete path segment. Returns `None`
+/// when the URL has no complete `{auth_key}` segment. The result is meant to
+/// live only in a request-local variable, never in state or logs.
+#[must_use]
+pub fn expand_rule_url(url: &str, auth_key: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let tail = &rest[authority_end..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let (path, suffix) = tail.split_at(path_end);
+    let mut replaced = false;
+    let mut expanded = String::with_capacity(url.len() + auth_key.len());
+    expanded.push_str(scheme);
+    expanded.push_str("://");
+    expanded.push_str(&rest[..authority_end]);
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            expanded.push('/');
+        }
+        if segment == RULE_AUTH_KEY_PLACEHOLDER {
+            expanded.push_str(auth_key);
+            replaced = true;
+        } else {
+            expanded.push_str(segment);
+        }
+    }
+    if !replaced {
+        return None;
+    }
+    expanded.push_str(suffix);
+    Some(expanded)
+}
+
+/// Redact a configured auth key (and therefore any expanded URL containing
+/// it) from free-form error text before it reaches logs or status.
+#[must_use]
+pub fn redact_error_text(source: &RuleSourceConfig, text: &str) -> String {
+    redact_secret(text, configured_auth_key(source))
+}
+
+/// Rewrite a source error so none of its text carries the configured key.
+#[must_use]
+pub fn redact_source_error(source: &RuleSourceConfig, error: SourceError) -> SourceError {
+    match error {
+        SourceError::Http { name, message } => SourceError::Http {
+            name,
+            message: redact_error_text(source, &message),
+        },
+        SourceError::Status { name, status, body } => SourceError::Status {
+            name,
+            status,
+            body: redact_error_text(source, &body),
+        },
+        SourceError::Io {
+            path,
+            source: cause,
+        } => SourceError::Io {
+            path: redact_error_text(source, &path),
+            source: cause,
+        },
+        SourceError::NotModifiedWithoutCache { name } => {
+            SourceError::NotModifiedWithoutCache { name }
+        }
+        SourceError::TooLarge { name, bytes, limit } => {
+            SourceError::TooLarge { name, bytes, limit }
+        }
+        SourceError::UnsafeArchive {
+            name,
+            member,
+            message,
+        } => SourceError::UnsafeArchive {
+            name,
+            member: redact_error_text(source, &member),
+            message: redact_error_text(source, &message),
+        },
+        SourceError::Archive { name, message } => SourceError::Archive {
+            name,
+            message: redact_error_text(source, &message),
+        },
+        SourceError::Parse { name, message } => SourceError::Parse {
+            name,
+            message: redact_error_text(source, &message),
+        },
+        SourceError::InsecureUrl { name } => SourceError::InsecureUrl { name },
+        SourceError::SecretQuery { name } => SourceError::SecretQuery { name },
+        SourceError::NeedsAuthKey { name } => SourceError::NeedsAuthKey { name },
+        SourceError::InvalidAuthKey { name } => SourceError::InvalidAuthKey { name },
+        SourceError::State(message) => SourceError::State(redact_error_text(source, &message)),
+    }
+}
+
+fn http_error(source: &RuleSourceConfig, message: impl Into<String>) -> SourceError {
+    SourceError::Http {
+        name: source.name.clone(),
+        message: redact_error_text(source, &message.into()),
+    }
+}
 
 /// License shown in `rule_sources.license` for a known source name.
 ///
 /// Based on the abuse.ch Terms of Use (<https://abuse.ch/terms-of-use/>):
-/// §3.4 makes Feodo Tracker and SSL Blacklist CC0 for both commercial and
-/// non-commercial use, while URLhaus is under §3/§4 fair use and commercial
-/// use may require a paid subscription (not CC0). ET Open is mixed BSD/GPLv2
-/// per rule file header.
+/// §3.4 makes Feodo Tracker and SSL Blacklist (including the certificate
+/// blacklist) CC0 for both commercial and non-commercial use, while
+/// ThreatFox and URLhaus are under §3/§4 fair use and commercial use may
+/// require a paid subscription (not CC0). ET Open is mixed BSD/GPLv2 per
+/// rule file header.
 #[must_use]
 pub fn license_for(name: &str) -> &'static str {
     match name {
         "et/open" => "mixed GPLv2/BSD",
-        "abuse.ch/feodotracker" | "abuse.ch/sslbl-ja3" => "CC0-1.0",
-        "abuse.ch/urlhaus" => "abuse.ch Terms of Use (commercial use may require subscription)",
+        "abuse.ch/feodotracker" | "abuse.ch/sslbl-ja3" | "abuse.ch/sslbl-cert" => "CC0-1.0",
+        "abuse.ch/urlhaus" | "abuse.ch/threatfox" => {
+            "abuse.ch Terms of Use (commercial use may require subscription)"
+        }
         name if name.starts_with("abuse.ch/") => "abuse.ch Terms of Use",
         _ => "",
     }
@@ -116,6 +249,7 @@ pub trait Fetcher: Send + Sync {
 pub struct HttpFetcher {
     client: reqwest::Client,
     allow_insecure_http: bool,
+    max_source_bytes: u64,
 }
 
 impl HttpFetcher {
@@ -129,6 +263,10 @@ impl HttpFetcher {
     ///
     /// [`SourceError::Http`] when the TLS backend cannot be initialised.
     pub fn new(allow_insecure_http: bool) -> Result<Self, SourceError> {
+        Self::build(allow_insecure_http, MAX_SOURCE_BYTES)
+    }
+
+    fn build(allow_insecure_http: bool, max_source_bytes: u64) -> Result<Self, SourceError> {
         let client = reqwest::Client::builder()
             .user_agent(concat!("sentinel/", env!("CARGO_PKG_VERSION")))
             .timeout(DOWNLOAD_TIMEOUT)
@@ -141,6 +279,7 @@ impl HttpFetcher {
         Ok(Self {
             client,
             allow_insecure_http,
+            max_source_bytes,
         })
     }
 }
@@ -152,20 +291,45 @@ impl Fetcher for HttpFetcher {
         conditional: &'a ConditionalHeaders,
     ) -> FetchFuture<'a> {
         Box::pin(async move {
-            let mut url = reqwest::Url::parse(&source.url).map_err(|err| SourceError::Http {
-                name: source.name.clone(),
-                message: format!("invalid source URL: {err}"),
-            })?;
-            let origin = url.clone();
-            let auth = match &source.auth_key {
-                Some(key) => Some(reqwest::header::HeaderValue::from_str(key).map_err(|err| {
-                    SourceError::Http {
+            let (mut url, auth) = if rule_url_uses_auth_key_placeholder(&source.url) {
+                let key = configured_auth_key(source).ok_or_else(|| SourceError::NeedsAuthKey {
+                    name: source.name.clone(),
+                })?;
+                if validate_rule_auth_key_path_segment(key).is_err() {
+                    return Err(SourceError::InvalidAuthKey {
                         name: source.name.clone(),
-                        message: format!("invalid auth_key header value: {err}"),
+                    });
+                }
+                let expanded = expand_rule_url(&source.url, key).ok_or_else(|| {
+                    SourceError::InvalidAuthKey {
+                        name: source.name.clone(),
                     }
-                })?),
-                None => None,
+                })?;
+                // The expanded URL only lives in this request-local variable.
+                let url = reqwest::Url::parse(&expanded).map_err(|_| SourceError::Http {
+                    name: source.name.clone(),
+                    message: "invalid source URL".to_owned(),
+                })?;
+                (url, None)
+            } else {
+                let url = reqwest::Url::parse(&source.url).map_err(|_| SourceError::Http {
+                    name: source.name.clone(),
+                    message: "invalid source URL".to_owned(),
+                })?;
+                let auth = match &source.auth_key {
+                    Some(key) => {
+                        Some(reqwest::header::HeaderValue::from_str(key).map_err(|_| {
+                            SourceError::Http {
+                                name: source.name.clone(),
+                                message: "invalid auth_key header value".to_owned(),
+                            }
+                        })?)
+                    }
+                    None => None,
+                };
+                (url, auth)
             };
+            let origin = url.clone();
 
             for hop in 0..=MAX_REDIRECTS {
                 let mut request = self.client.get(url.clone());
@@ -179,46 +343,37 @@ impl Fetcher for HttpFetcher {
                     request = request.header("Auth-Key", value.clone());
                 }
 
-                let mut response = request.send().await.map_err(|err| SourceError::Http {
-                    name: source.name.clone(),
+                let mut response = request.send().await.map_err(|err| {
                     // reqwest embeds the URL (including a query key) in its
                     // Display output.
-                    message: err.without_url().to_string(),
+                    http_error(source, err.without_url().to_string())
                 })?;
                 let status = response.status().as_u16();
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
                     if hop == MAX_REDIRECTS {
-                        return Err(SourceError::Http {
-                            name: source.name.clone(),
-                            message: format!("more than {MAX_REDIRECTS} redirects"),
-                        });
+                        return Err(http_error(
+                            source,
+                            format!("more than {MAX_REDIRECTS} redirects"),
+                        ));
                     }
                     let Some(location) = response
                         .headers()
                         .get(reqwest::header::LOCATION)
                         .and_then(|value| value.to_str().ok())
                     else {
-                        return Err(SourceError::Http {
-                            name: source.name.clone(),
-                            message: format!("HTTP {status} without Location"),
-                        });
+                        return Err(http_error(
+                            source,
+                            format!("HTTP {status} without Location"),
+                        ));
                     };
-                    let target = url.join(location).map_err(|err| SourceError::Http {
-                        name: source.name.clone(),
-                        message: format!("invalid redirect target: {err}"),
-                    })?;
-                    validate_redirect_target(&target, self.allow_insecure_http).map_err(
-                        |message| SourceError::Http {
-                            name: source.name.clone(),
-                            message,
-                        },
-                    )?;
+                    let target = url
+                        .join(location)
+                        .map_err(|_| http_error(source, "invalid redirect target"))?;
+                    validate_redirect_target(&target, self.allow_insecure_http)
+                        .map_err(|message| http_error(source, message))?;
                     check_redirect_host(&target)
                         .await
-                        .map_err(|message| SourceError::Http {
-                            name: source.name.clone(),
-                            message,
-                        })?;
+                        .map_err(|message| http_error(source, message))?;
                     url = target;
                     continue;
                 }
@@ -227,17 +382,16 @@ impl Fetcher for HttpFetcher {
                 let last_modified = header(&response, reqwest::header::LAST_MODIFIED);
                 let mut body = Vec::new();
                 if status != 304 {
-                    while let Some(chunk) =
-                        response.chunk().await.map_err(|err| SourceError::Http {
-                            name: source.name.clone(),
-                            message: err.without_url().to_string(),
-                        })?
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .map_err(|err| http_error(source, err.without_url().to_string()))?
                     {
-                        if body.len() as u64 + chunk.len() as u64 > MAX_SOURCE_BYTES {
+                        if body.len() as u64 + chunk.len() as u64 > self.max_source_bytes {
                             return Err(SourceError::TooLarge {
                                 name: source.name.clone(),
                                 bytes: body.len() as u64 + chunk.len() as u64,
-                                limit: MAX_SOURCE_BYTES,
+                                limit: self.max_source_bytes,
                             });
                         }
                         body.extend_from_slice(&chunk);
@@ -250,10 +404,7 @@ impl Fetcher for HttpFetcher {
                     body,
                 });
             }
-            Err(SourceError::Http {
-                name: source.name.clone(),
-                message: "redirect loop".to_owned(),
-            })
+            Err(http_error(source, "redirect loop"))
         })
     }
 }
@@ -370,11 +521,17 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Keep an HTTP error body short and free of URL query strings before it is
-/// written to status.json, ClickHouse or a log line.
-fn sanitize_error_body(bytes: &[u8]) -> String {
+/// Keep an HTTP error body short and free of the configured auth key and URL
+/// query strings before it is written to status.json, ClickHouse or a log line.
+///
+/// Redaction happens on the raw body first so a key longer than the output
+/// limit (or one containing spaces) cannot survive as a truncated prefix; only
+/// then is whitespace normalised, URLs stripped of query/userinfo and the
+/// result capped at 200 characters.
+fn sanitize_error_body(bytes: &[u8], auth_key: Option<&str>) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let redacted = text
+    let redacted_secret = redact_secret(&text, auth_key);
+    let normalised = redacted_secret
         .split_whitespace()
         .map(|word| {
             if word.starts_with("http://") || word.starts_with("https://") {
@@ -385,7 +542,7 @@ fn sanitize_error_body(bytes: &[u8]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    redacted.chars().take(200).collect()
+    normalised.chars().take(200).collect()
 }
 
 fn header(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
@@ -448,6 +605,38 @@ impl SourceState {
     }
 }
 
+/// Remove the configured auth key from persisted conditional headers.
+///
+/// An upstream that echoes the key inside `ETag` or `Last-Modified` must not
+/// have it written to the state file. The redacted value simply fails to
+/// match next time, causing a normal full download instead of a 304.
+fn sanitize_state_headers(state: &mut SourceState, auth_key: Option<&str>) -> bool {
+    let Some(auth_key) = auth_key else {
+        return false;
+    };
+    let mut changed = false;
+    for payload in [&mut state.last_good, &mut state.last_download]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(etag) = &payload.etag {
+            let redacted = redact_secret(etag, Some(auth_key));
+            if redacted != *etag {
+                payload.etag = Some(redacted);
+                changed = true;
+            }
+        }
+        if let Some(last_modified) = &payload.last_modified {
+            let redacted = redact_secret(last_modified, Some(auth_key));
+            if redacted != *last_modified {
+                payload.last_modified = Some(redacted);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// One source's payload after download or a 304 revalidation.
 #[derive(Debug, Clone)]
 pub struct SourceFetch {
@@ -476,6 +665,47 @@ pub async fn obtain(
     allow_insecure_http: bool,
     read_only: bool,
 ) -> Result<SourceFetch, SourceError> {
+    obtain_limited(
+        fetcher,
+        source,
+        sources_dir,
+        allow_insecure_http,
+        read_only,
+        MAX_SOURCE_BYTES,
+    )
+    .await
+}
+
+/// [`obtain`] with the body size limit explicit, so tests can exercise the
+/// boundary with tiny payloads instead of allocating 256 MiB.
+async fn obtain_limited(
+    fetcher: &dyn Fetcher,
+    source: &RuleSourceConfig,
+    sources_dir: &Path,
+    allow_insecure_http: bool,
+    read_only: bool,
+    max_source_bytes: u64,
+) -> Result<SourceFetch, SourceError> {
+    obtain_inner(
+        fetcher,
+        source,
+        sources_dir,
+        allow_insecure_http,
+        read_only,
+        max_source_bytes,
+    )
+    .await
+    .map_err(|error| redact_source_error(source, error))
+}
+
+async fn obtain_inner(
+    fetcher: &dyn Fetcher,
+    source: &RuleSourceConfig,
+    sources_dir: &Path,
+    allow_insecure_http: bool,
+    read_only: bool,
+    max_source_bytes: u64,
+) -> Result<SourceFetch, SourceError> {
     if !allow_insecure_http && !source.url.starts_with("https://") {
         return Err(SourceError::InsecureUrl {
             name: source.name.clone(),
@@ -486,16 +716,29 @@ pub async fn obtain(
             name: source.name.clone(),
         });
     }
-    let public_url = public_url(&source.url);
+    if source_requires_auth_key(source) {
+        let Some(key) = configured_auth_key(source) else {
+            return Err(SourceError::NeedsAuthKey {
+                name: source.name.clone(),
+            });
+        };
+        if validate_rule_auth_key_path_segment(key).is_err() {
+            return Err(SourceError::InvalidAuthKey {
+                name: source.name.clone(),
+            });
+        }
+    }
+    let public_url = source_public_url(source);
     let mut previous = load_state(sources_dir, &source.name, read_only)?;
     if let Some(state) = &previous
         && state.url != public_url
     {
+        let previous_url = redact_secret_from_url(&state.url, configured_auth_key(source));
         tracing::warn!(
             target: "sentinel::rules",
             "{}: URL changed from {} to {}{}",
             source.name,
-            state.url,
+            previous_url,
             public_url,
             if read_only {
                 "; ignoring the cached payload (read-only check)"
@@ -509,6 +752,20 @@ pub async fn obtain(
         previous = None;
     }
 
+    let auth_key = configured_auth_key(source);
+    if let Some(state) = &mut previous {
+        let changed = sanitize_state_headers(state, auth_key);
+        if changed && !read_only {
+            let sanitized = state.clone();
+            if let Err(err) = save_state(sources_dir, &sanitized) {
+                tracing::warn!(
+                    target: "sentinel::rules",
+                    "{}: cannot persist sanitized conditional headers: {err}",
+                    source.name
+                );
+            }
+        }
+    }
     let conditional = previous
         .as_ref()
         .map(SourceState::conditional)
@@ -530,11 +787,11 @@ pub async fn obtain(
             path: path.display().to_string(),
             source: source_error,
         })?;
-        if body.len() as u64 > MAX_SOURCE_BYTES {
+        if body.len() as u64 > max_source_bytes {
             return Err(SourceError::TooLarge {
                 name: source.name.clone(),
                 bytes: body.len() as u64,
-                limit: MAX_SOURCE_BYTES,
+                limit: max_source_bytes,
             });
         }
         return Ok(SourceFetch {
@@ -546,24 +803,27 @@ pub async fn obtain(
     }
 
     if !response.success() {
+        let body = sanitize_error_body(&response.body, auth_key);
         return Err(SourceError::Status {
             name: source.name.clone(),
             status: response.status,
-            body: sanitize_error_body(&response.body),
+            body,
         });
     }
-    if response.body.len() as u64 > MAX_SOURCE_BYTES {
+    if response.body.len() as u64 > max_source_bytes {
         return Err(SourceError::TooLarge {
             name: source.name.clone(),
             bytes: response.body.len() as u64,
-            limit: MAX_SOURCE_BYTES,
+            limit: max_source_bytes,
         });
     }
 
     let payload = PayloadState {
         sha256: sha256_hex(&response.body),
-        etag: response.etag,
-        last_modified: response.last_modified,
+        etag: response.etag.map(|value| redact_secret(&value, auth_key)),
+        last_modified: response
+            .last_modified
+            .map(|value| redact_secret(&value, auth_key)),
         fetched_at: Utc::now(),
         rules: 0,
         raw_file: download_file_name(source),
@@ -605,6 +865,13 @@ pub fn commit_good(
     fetch: &SourceFetch,
 ) -> Result<(), SourceError> {
     let mut payload = fetch.payload.clone();
+    let auth_key = configured_auth_key(source);
+    if let Some(etag) = &payload.etag {
+        payload.etag = Some(redact_secret(etag, auth_key));
+    }
+    if let Some(last_modified) = &payload.last_modified {
+        payload.last_modified = Some(redact_secret(last_modified, auth_key));
+    }
     payload.raw_file = good_file_name(source);
     write_atomic(&sources_dir.join(&payload.raw_file), &fetch.body)?;
     let mut state = fetch.state.clone();
@@ -753,36 +1020,95 @@ pub fn public_url(url: &str) -> String {
     }
 }
 
+/// Public URL for a source: query/userinfo stripped, template `{auth_key}`
+/// preserved (never literal-masked), and a legacy literal configured key
+/// masked as `***` in the URL path/query.
+#[must_use]
+pub fn public_url_with_secret(url: &str, auth_key: Option<&str>) -> String {
+    redact_secret_from_url(&public_url(url), auth_key)
+}
+
+/// Public URL derived from a source configuration (including its auth key for
+/// legacy configurations that embedded the key literally in the path/query).
+#[must_use]
+pub fn source_public_url(source: &RuleSourceConfig) -> String {
+    public_url_with_secret(&source.url, configured_auth_key(source))
+}
+
 /// Whether the URL query names look like a credential.
+///
+/// Shares [`crate::config::url_has_sensitive_query`] with configuration
+/// validation, so runtime and startup checks agree on markers and
+/// percent-decoding (for example `%61uth=`).
 #[must_use]
 pub fn url_has_secret_query(url: &str) -> bool {
-    let Some((_, query)) = url.split_once('?') else {
-        return false;
-    };
-    const MARKERS: [&str; 6] = ["auth", "key", "token", "secret", "password", "sig"];
-    query.split('&').any(|pair| {
-        let name = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-        MARKERS.iter().any(|marker| name.contains(marker))
-    })
+    crate::config::url_has_sensitive_query(url)
 }
 
 /// Parse a source payload into rules.
 ///
+/// Malformed individual lines are skipped and counted in a warning instead of
+/// rejecting the whole source; an empty payload or a payload with no valid
+/// rule still yields an empty set, which the update pipeline records as a
+/// failure.
+///
 /// # Errors
 ///
 /// [`SourceError`] when the payload cannot be decoded, an archive member is
-/// unsafe or oversized, or a rule is malformed.
+/// unsafe or oversized, or a CSV row is malformed.
 pub fn parse_payload(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>, SourceError> {
     match source.format {
         RuleSourceFormat::Rules => {
             let text = String::from_utf8_lossy(payload);
-            parse::parse_rule_text(&text, &source.name).map_err(|err| SourceError::Parse {
-                name: source.name.clone(),
-                message: err.to_string(),
-            })
+            Ok(parse_rule_text_for_source(source, &text, None))
         }
         RuleSourceFormat::TarGz => parse_archive(source, payload),
         RuleSourceFormat::FeodoCsv => parse_feodo_csv(source, payload),
+    }
+}
+
+/// Lenient rule-file parsing for downloaded feeds: valid lines are kept and
+/// malformed lines are logged (counted, with the first few line errors).
+fn parse_rule_text_for_source(
+    source: &RuleSourceConfig,
+    text: &str,
+    origin: Option<&str>,
+) -> Vec<Rule> {
+    let parsed = parse::parse_rule_text_lenient(text, &source.name);
+    if parsed.skipped > 0 {
+        let first = parsed
+            .errors
+            .first()
+            .map_or("malformed rule line", String::as_str);
+        tracing::warn!(
+            target: "sentinel::rules",
+            "{}",
+            malformed_lines_warning(source, origin, parsed.skipped, first)
+        );
+    }
+    parsed.rules
+}
+
+/// Warning line for skipped malformed lines. Both the archive member `origin`
+/// and the parser error are redacted here so a key in a member name or rule
+/// line never reaches the log. Kept pure so tests can assert the exact text.
+fn malformed_lines_warning(
+    source: &RuleSourceConfig,
+    origin: Option<&str>,
+    skipped: usize,
+    first_error: &str,
+) -> String {
+    let detail = redact_error_text(source, first_error);
+    match origin {
+        Some(origin) => format!(
+            "{}: skipped {skipped} malformed rule line(s) in {}; first: {detail}",
+            source.name,
+            redact_error_text(source, origin)
+        ),
+        None => format!(
+            "{}: skipped {skipped} malformed rule line(s); first: {detail}",
+            source.name
+        ),
     }
 }
 
@@ -925,25 +1251,24 @@ fn parse_archive_limited(
         if path.extension().and_then(|extension| extension.to_str()) != Some("rules") {
             continue;
         }
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         entry
             .by_ref()
             .take(MAX_RULE_FILE_BYTES + 1)
-            .read_to_string(&mut text)
+            .read_to_end(&mut bytes)
             .map_err(|err| map_archive_error(&source.name, &err))?;
-        if text.len() as u64 > MAX_RULE_FILE_BYTES {
+        if bytes.len() as u64 > MAX_RULE_FILE_BYTES {
             return Err(SourceError::TooLarge {
                 name: source.name.clone(),
-                bytes: text.len() as u64,
+                bytes: bytes.len() as u64,
                 limit: MAX_RULE_FILE_BYTES,
             });
         }
+        // Decode leniently like raw rule payloads: one invalid UTF-8 byte in a
+        // member must not discard the whole archive's valid rules.
+        let text = String::from_utf8_lossy(&bytes);
         let origin = format!("{}:{}", source.name, path.display());
-        let mut parsed =
-            parse::parse_rule_text(&text, &source.name).map_err(|err| SourceError::Parse {
-                name: source.name.clone(),
-                message: format!("{origin}: {err}"),
-            })?;
+        let mut parsed = parse_rule_text_for_source(source, &text, Some(&origin));
         rules.append(&mut parsed);
     }
     Ok(rules)
@@ -1180,6 +1505,18 @@ pub enum SourceError {
         /// Source name.
         name: String,
     },
+    /// Source URL needs `{auth_key}` but no auth key is configured.
+    #[error("{name}: {NEEDS_AUTH_KEY_MESSAGE}")]
+    NeedsAuthKey {
+        /// Source name.
+        name: String,
+    },
+    /// Configured auth key is not usable as a URL path segment.
+    #[error("{name}: auth_key is not valid for the {{auth_key}} URL placeholder")]
+    InvalidAuthKey {
+        /// Source name.
+        name: String,
+    },
     /// State file could not be encoded/decoded.
     #[error("source state: {0}")]
     State(String),
@@ -1268,6 +1605,75 @@ mod tests {
         let loaded = load_state(&dir, "et/open", false).unwrap().unwrap();
         assert_eq!(loaded, state);
         assert_eq!(loaded.conditional().etag.as_deref(), Some("\"abc\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upstream_etag_and_last_modified_never_store_the_auth_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-source-header-redaction-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = "https://example.test/exports/{auth_key}/feed.rules".to_owned();
+        source.auth_key = Some("secret-key".to_owned());
+        let fetcher = FakeFetcher::from_response(FetchResponse {
+            status: 200,
+            etag: Some("\"etag-secret-key\"".to_owned()),
+            last_modified: Some("Wed, 21 Oct 2015 secret-key GMT".to_owned()),
+            body: b"alert ip any any -> any any (sid:1; rev:1;)\n".to_vec(),
+        });
+        let fetch = obtain(&fetcher, &source, &dir, false, false).await.unwrap();
+        assert_eq!(fetch.payload.etag.as_deref(), Some("\"etag-***\""));
+        assert_eq!(
+            fetch.payload.last_modified.as_deref(),
+            Some("Wed, 21 Oct 2015 *** GMT")
+        );
+        assert_eq!(
+            fetch.state.last_download.as_ref().unwrap().etag.as_deref(),
+            Some("\"etag-***\"")
+        );
+        commit_download(&dir, &fetch).unwrap();
+        commit_good(&dir, &source, &fetch).unwrap();
+        let state_text = std::fs::read_to_string(dir.join("feed.json")).unwrap();
+        assert!(!state_text.contains("secret-key"), "{state_text}");
+        assert!(state_text.contains("***"), "{state_text}");
+
+        // A legacy state file that still carries the key is sanitized in
+        // memory before a conditional request is built.
+        let legacy = serde_json::json!({
+            "name": "feed",
+            "url": "https://example.test/exports/{auth_key}/feed.rules",
+            "last_good": {
+                "sha256": "abc",
+                "etag": "\"etag-secret-key\"",
+                "last_modified": "Wed, 21 Oct 2015 secret-key GMT",
+                "fetched_at": "2026-01-01T00:00:00Z",
+                "rules": 1,
+                "raw_file": "feed.good.rules"
+            }
+        });
+        std::fs::write(dir.join("feed.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let not_modified = FakeFetcher::not_modified();
+        let fetch = obtain(&not_modified, &source, &dir, false, false)
+            .await
+            .unwrap();
+        assert!(fetch.not_modified);
+        let conditional = not_modified
+            .seen_conditional
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(conditional.etag.as_deref(), Some("\"etag-***\""));
+        assert_eq!(
+            conditional.last_modified.as_deref(),
+            Some("Wed, 21 Oct 2015 *** GMT")
+        );
+        let state_text = std::fs::read_to_string(dir.join("feed.json")).unwrap();
+        assert!(!state_text.contains("secret-key"), "{state_text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1451,13 +1857,81 @@ mod tests {
             "failed https://example.test/feed?auth-key=SECRET {}",
             "x".repeat(300)
         );
-        let sanitized = sanitize_error_body(body.as_bytes());
+        let sanitized = sanitize_error_body(body.as_bytes(), None);
         assert!(sanitized.len() <= 201, "too long: {}", sanitized.len());
         assert!(!sanitized.contains("SECRET"), "{sanitized}");
         assert!(
             sanitized.contains("https://example.test/feed"),
             "{sanitized}"
         );
+    }
+
+    #[test]
+    fn error_body_redacts_long_and_spaced_keys_before_truncating() {
+        // A key longer than the 200-character output cap at the start of the
+        // body: truncating first would leak its prefix.
+        let long_key = format!("key-{}", "A".repeat(400));
+        let body = format!("{long_key} trailing error");
+        let sanitized = sanitize_error_body(body.as_bytes(), Some(&long_key));
+        assert!(!sanitized.contains("AAAA"), "{sanitized}");
+        assert!(!sanitized.contains("key-AA"), "{sanitized}");
+        assert!(sanitized.starts_with("***"), "{sanitized}");
+        assert!(sanitized.contains("trailing error"), "{sanitized}");
+        assert!(sanitized.chars().count() <= 200);
+
+        // A key with consecutive spaces must be replaced before whitespace
+        // normalisation splits it into tokens.
+        let spaced_key = "key   with   spaces";
+        let body = format!("denied for {spaced_key} at https://example.test/feed");
+        let sanitized = sanitize_error_body(body.as_bytes(), Some(spaced_key));
+        assert!(!sanitized.contains("with   spaces"), "{sanitized}");
+        assert!(!sanitized.contains("with spaces"), "{sanitized}");
+        assert!(!sanitized.contains("key with"), "{sanitized}");
+        assert!(sanitized.contains("***"), "{sanitized}");
+        assert!(
+            sanitized.contains("https://example.test/feed"),
+            "{sanitized}"
+        );
+
+        // A key longer than 200 chars appearing inside a URL path is redacted
+        // before URL cleaning and truncation.
+        let url = format!("https://example.test/{long_key}/feed.rules?token=leak");
+        let sanitized = sanitize_error_body(url.as_bytes(), Some(&long_key));
+        assert!(!sanitized.contains("AAAA"), "{sanitized}");
+        assert!(
+            sanitized.contains("https://example.test/***/feed.rules"),
+            "{sanitized}"
+        );
+        assert!(!sanitized.contains("token"), "{sanitized}");
+    }
+
+    #[test]
+    fn malformed_line_warnings_redact_keys_in_member_names_and_errors() {
+        let mut source = source("feed", RuleSourceFormat::TarGz);
+        source.url = "https://example.test/exports/{auth_key}/feed.tar.gz".to_owned();
+        source.auth_key = Some("secret-key".to_owned());
+        let warning = malformed_lines_warning(
+            &source,
+            Some("feed:rules/secret-key.rules"),
+            2,
+            "line 3 mentions secret-key",
+        );
+        assert!(!warning.contains("secret-key"), "{warning}");
+        assert!(warning.contains("rules/***.rules"), "{warning}");
+        assert!(warning.contains("***"), "{warning}");
+
+        // The real parse path succeeds and keeps valid lines even when a
+        // member name contains the key and has malformed lines.
+        let archive = tar_gz(&[
+            ("rules/secret-key.rules", b"not a rule secret-key\n", false),
+            (
+                "rules/ok.rules",
+                b"alert ip any any -> any any (sid:1; rev:1;)\n",
+                false,
+            ),
+        ]);
+        let rules = parse_payload(&source, &archive).unwrap();
+        assert_eq!(rules.len(), 1);
     }
 
     #[test]
@@ -1497,6 +1971,178 @@ mod tests {
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].sid, 1);
         assert_eq!(rules[1].sid, 2);
+    }
+
+    #[test]
+    fn archive_members_with_invalid_utf8_keep_their_valid_lines() {
+        let archive = tar_gz(&[(
+            "rules/mixed.rules",
+            b"alert ip any any -> any any (sid:1; rev:1;)\n\xff\xfe bad bytes\nalert ip any any -> any any (sid:2; rev:1;)\n",
+            false,
+        )]);
+        let rules = parse_payload(&source("et/open", RuleSourceFormat::TarGz), &archive).unwrap();
+        assert_eq!(
+            rules.iter().map(|rule| rule.sid).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // A single member that exceeds the 64 MiB read cap is still refused
+        // without buffering the whole declared size. Use the bounded read path
+        // with a small archive-level cap to assert the stream is stopped.
+        let small = tar_gz(&[("rules/big.rules", b"\xffshort\n", false)]);
+        let error = parse_archive_limited(
+            &source("et/open", RuleSourceFormat::TarGz),
+            &small,
+            400,
+            MAX_ARCHIVE_ENTRIES,
+        )
+        .unwrap_err();
+        assert!(matches!(error, SourceError::TooLarge { .. }), "{error}");
+    }
+
+    #[test]
+    fn malformed_lines_are_skipped_without_dropping_valid_rules() {
+        let payload = concat!(
+            "# mixed feed\r\n",
+            "\r\n",
+            "alert dns any any -> any any (msg:\"IDN host\"; dns.query; content:\"例子.测试\"; sid:300000001; rev:1;)\r\n",
+            "alert ip any any -> any any (msg:\"missing sid\";)\r\n",
+            "alert http any any => any any (sid:300000002; rev:1;)\r\n",
+            "alert http any any -> 例子.测试 any (sid:300000004; rev:1;)\r\n",
+            "alert http any any -> any any (msg:\"hex\"; http.uri; content:\"|47 45 54|\"; sid:300000003; rev:1;)\r\n",
+        );
+        let rules = parse_payload(
+            &source("abuse.ch/threatfox", RuleSourceFormat::Rules),
+            payload.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].sid, 300000001);
+        assert_eq!(rules[0].msg.as_deref(), Some("IDN host"));
+        assert_eq!(rules[1].sid, 300000003);
+        assert_eq!(rules[1].source, "abuse.ch/threatfox");
+
+        // An archive skips malformed lines in the same way.
+        let archive = tar_gz(&[(
+            "rules/a.rules",
+            b"alert ip any any -> any any (sid:1;)\nnot a rule\n",
+            false,
+        )]);
+        let rules = parse_payload(&source("et/open", RuleSourceFormat::TarGz), &archive).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].sid, 1);
+
+        // No valid rule and an empty payload still produce an empty set; the
+        // update pipeline records that as a failed source.
+        let only_bad = b"alert ip any any -> any any (msg:\"missing sid\";)\nnot a rule\n";
+        let rules = parse_payload(
+            &source("abuse.ch/threatfox", RuleSourceFormat::Rules),
+            only_bad,
+        )
+        .unwrap();
+        assert!(rules.is_empty());
+        let empty =
+            parse_payload(&source("abuse.ch/threatfox", RuleSourceFormat::Rules), b"").unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn multi_megabyte_rule_file_parses_in_a_regression_test() {
+        const RULES: u32 = 20_000;
+        let mut text = String::with_capacity(3 * 1024 * 1024);
+        for index in 0..RULES {
+            let sid = 300_000_000 + index;
+            let (protocol, options) = match index % 4 {
+                0 => (
+                    "http",
+                    format!(
+                        "flow:established,to_server; content:\"GET\"; http_method; \
+                         sid:{sid}; rev:1; metadata: former_category POLICY, created_at 2020_01_01;"
+                    ),
+                ),
+                1 => (
+                    "tls",
+                    format!(
+                        "flow:established,to_server; tls.sni; content:\"example.test\"; \
+                         sid:{sid}; rev:1;"
+                    ),
+                ),
+                2 => (
+                    "dns",
+                    format!("dns.query; content:\"|01 00 00 01|\"; sid:{sid}; rev:1;"),
+                ),
+                _ => (
+                    "ip",
+                    format!("msg:\"synthetic IP block\"; sid:{sid}; rev:1;"),
+                ),
+            };
+            text.push_str(&format!(
+                "alert {protocol} any any -> any any (msg:\"synthetic rule {index}\"; {options})\n"
+            ));
+        }
+        let size = text.len();
+        assert!(
+            (2 * 1024 * 1024..=5 * 1024 * 1024).contains(&size),
+            "size {size} should be 2-5 MB"
+        );
+        let rules = parse_payload(
+            &source("abuse.ch/urlhaus", RuleSourceFormat::Rules),
+            text.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(rules.len(), RULES as usize);
+        assert_eq!(rules.last().unwrap().sid, 300_000_000 + RULES - 1);
+    }
+
+    #[test]
+    #[ignore = "slow: generates and parses ~60 MB of synthetic rules"]
+    fn sixty_megabyte_synthetic_ruleset_smoke() {
+        const BYTES: usize = 60 * 1024 * 1024;
+        let mut text = String::with_capacity(BYTES + 4096);
+        let mut index: u32 = 0;
+        while text.len() < BYTES {
+            let sid = 300_000_000 + index;
+            match index % 4 {
+                0 => text.push_str(&format!(
+                    "alert http any any -> any any (msg:\"synthetic HTTP rule {index}\"; \
+                     flow:established,to_server; content:\"GET\"; http_method; \
+                     classtype:policy-violation; sid:{sid}; rev:1; \
+                     metadata: former_category POLICY, created_at 2020_01_01;)\n"
+                )),
+                1 => text.push_str(&format!(
+                    "alert tls any any -> any any (msg:\"synthetic TLS rule {index}\"; \
+                     flow:established,to_server; tls.sni; content:\"example.test\"; \
+                     sid:{sid}; rev:1;)\n"
+                )),
+                2 => text.push_str(&format!(
+                    "alert dns any any -> any any (msg:\"synthetic DNS rule {index}\"; \
+                     dns.query; content:\"|01 00 00 01|\"; sid:{sid}; rev:1;)\n"
+                )),
+                _ => text.push_str(&format!(
+                    "alert ip any any -> any any (msg:\"synthetic IP rule {index}\"; \
+                     iprep:dst,1,1,1; sid:{sid}; rev:1;)\n"
+                )),
+            }
+            index += 1;
+        }
+        let rules = parse_payload(
+            &source("abuse.ch/urlhaus", RuleSourceFormat::Rules),
+            text.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(rules.len(), index as usize);
+        assert!(rules.len() > 200_000);
+    }
+
+    #[test]
+    fn source_size_limits_allow_expected_abuse_ch_exports() {
+        const THREATFOX_MAX_REPORTED: u64 = 38 * 1024 * 1024;
+        const URLHAUS_MAX_REPORTED: u64 = 60 * 1024 * 1024;
+        const {
+            assert!(MAX_SOURCE_BYTES == 256 * 1024 * 1024);
+            assert!(THREATFOX_MAX_REPORTED < MAX_SOURCE_BYTES);
+            assert!(URLHAUS_MAX_REPORTED < MAX_SOURCE_BYTES);
+        }
     }
 
     #[test]
@@ -1634,42 +2280,62 @@ mod tests {
     struct FakeFetcher {
         response: std::sync::Mutex<Option<FetchResponse>>,
         seen_conditional: std::sync::Mutex<Option<ConditionalHeaders>>,
+        seen_url: std::sync::Mutex<Option<String>>,
+        calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeFetcher {
-        fn ok(body: &[u8], etag: &str) -> Self {
+        fn from_response(response: FetchResponse) -> Self {
             Self {
-                response: std::sync::Mutex::new(Some(FetchResponse {
-                    status: 200,
-                    etag: Some(etag.to_owned()),
-                    last_modified: None,
-                    body: body.to_vec(),
-                })),
+                response: std::sync::Mutex::new(Some(response)),
                 seen_conditional: std::sync::Mutex::new(None),
+                seen_url: std::sync::Mutex::new(None),
+                calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
+        fn ok(body: &[u8], etag: &str) -> Self {
+            Self::from_response(FetchResponse {
+                status: 200,
+                etag: Some(etag.to_owned()),
+                last_modified: None,
+                body: body.to_vec(),
+            })
+        }
+
+        fn status(status: u16, body: &[u8]) -> Self {
+            Self::from_response(FetchResponse {
+                status,
+                etag: None,
+                last_modified: None,
+                body: body.to_vec(),
+            })
+        }
+
         fn not_modified() -> Self {
-            Self {
-                response: std::sync::Mutex::new(Some(FetchResponse {
-                    status: 304,
-                    etag: None,
-                    last_modified: None,
-                    body: Vec::new(),
-                })),
-                seen_conditional: std::sync::Mutex::new(None),
-            }
+            Self::from_response(FetchResponse {
+                status: 304,
+                etag: None,
+                last_modified: None,
+                body: Vec::new(),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
     impl Fetcher for FakeFetcher {
         fn fetch<'a>(
             &'a self,
-            _source: &'a RuleSourceConfig,
+            source: &'a RuleSourceConfig,
             conditional: &'a ConditionalHeaders,
         ) -> FetchFuture<'a> {
             Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 *self.seen_conditional.lock().unwrap() = Some(conditional.clone());
+                *self.seen_url.lock().unwrap() = Some(source.url.clone());
                 Ok(self.response.lock().unwrap().clone().expect("one response"))
             })
         }
@@ -1694,6 +2360,386 @@ mod tests {
         assert!(!url_has_secret_query(
             "https://example.test/feed?format=tar"
         ));
+        // Same percent-decoding and markers as configuration validation.
+        assert!(url_has_secret_query("https://example.test/feed?%61uth=abc"));
+        assert!(url_has_secret_query(
+            "https://example.test/feed?api%5Fkey=abc"
+        ));
+        assert!(url_has_secret_query("https://example.test/feed?passwd=abc"));
+        assert!(!url_has_secret_query(
+            "https://example.test/feed?format=tar&x=1"
+        ));
+    }
+
+    #[test]
+    fn placeholder_expansion_replaces_only_a_complete_path_segment() {
+        let template = "https://example.test/v2/exports/{auth_key}/feed.rules?format=rules";
+        assert_eq!(
+            expand_rule_url(template, "secret-key").as_deref(),
+            Some("https://example.test/v2/exports/secret-key/feed.rules?format=rules")
+        );
+        assert_eq!(
+            expand_rule_url("https://example.test/{auth_key}", "k").as_deref(),
+            Some("https://example.test/k")
+        );
+        assert_eq!(
+            expand_rule_url("https://example.test/feed.rules", "k"),
+            None
+        );
+        assert_eq!(
+            expand_rule_url("https://example.test/prefix{auth_key}/feed.rules", "k"),
+            None
+        );
+        assert_eq!(
+            expand_rule_url("https://example.test/{auth_key}suffix/feed.rules", "k"),
+            None
+        );
+        assert_eq!(
+            expand_rule_url("https://example.test/a{auth_key}b/feed.rules", "k"),
+            None
+        );
+        // The template URL and literal key redaction keep `{auth_key}` intact.
+        assert_eq!(
+            public_url_with_secret(template, Some("secret-key")),
+            "https://example.test/v2/exports/{auth_key}/feed.rules"
+        );
+        assert_eq!(
+            public_url_with_secret(
+                "https://example.test/secret-key/feed.rules?auth-key=x",
+                Some("secret-key")
+            ),
+            "https://example.test/***/feed.rules"
+        );
+        let source = RuleSourceConfig {
+            name: "feed".to_owned(),
+            url: template.to_owned(),
+            auth_key: Some("auth_key".to_owned()),
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        };
+        assert_eq!(
+            source_public_url(&source),
+            "https://example.test/v2/exports/{auth_key}/feed.rules"
+        );
+    }
+
+    #[tokio::test]
+    async fn placeholder_source_skips_fetch_without_a_key_and_keeps_template_in_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-source-placeholder-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let template =
+            "https://example.test/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules";
+
+        let mut missing = source("feed", RuleSourceFormat::Rules);
+        missing.url = template.to_owned();
+        let fetcher = FakeFetcher::ok(b"", "");
+        let error = obtain(&fetcher, &missing, &dir, false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SourceError::NeedsAuthKey { .. }), "{error}");
+        assert_eq!(fetcher.calls(), 0, "missing key must not start a request");
+
+        missing.auth_key = Some(String::new());
+        let error = obtain(&fetcher, &missing, &dir, false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SourceError::NeedsAuthKey { .. }), "{error}");
+        assert_eq!(fetcher.calls(), 0, "empty key must not start a request");
+
+        let mut with_key = missing.clone();
+        with_key.auth_key = Some("secret-key".to_owned());
+        let fetcher = FakeFetcher::ok(b"alert ip any any -> any any (sid:1;)\n", "\"x\"");
+        let fetch = obtain(&fetcher, &with_key, &dir, false, false)
+            .await
+            .unwrap();
+        assert_eq!(fetcher.calls(), 1);
+        assert_eq!(
+            fetcher.seen_url.lock().unwrap().as_deref(),
+            Some(template),
+            "the fetcher receives the template URL"
+        );
+        assert_eq!(fetch.state.url, template);
+        commit_download(&dir, &fetch).unwrap();
+        let state_text = std::fs::read_to_string(dir.join("feed.json")).unwrap();
+        assert!(state_text.contains(template), "{state_text}");
+        assert!(!state_text.contains("secret-key"), "{state_text}");
+
+        // A legacy URL with a literal key is redacted before persisting state.
+        let mut literal = source("literal", RuleSourceFormat::Rules);
+        literal.url = "https://example.test/literal-key/feed.rules".to_owned();
+        literal.auth_key = Some("literal-key".to_owned());
+        let fetcher = FakeFetcher::ok(b"alert ip any any -> any any (sid:1;)\n", "\"x\"");
+        let fetch = obtain(&fetcher, &literal, &dir, false, false)
+            .await
+            .unwrap();
+        assert_eq!(fetch.state.url, "https://example.test/***/feed.rules");
+        commit_download(&dir, &fetch).unwrap();
+        let state_text = std::fs::read_to_string(dir.join("literal.json")).unwrap();
+        assert!(!state_text.contains("literal-key"), "{state_text}");
+        assert!(state_text.contains("***"), "{state_text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_errors_and_redirects_never_echo_the_auth_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-source-http-redaction-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = "https://example.test/exports/{auth_key}/feed.rules".to_owned();
+        source.auth_key = Some("secret-key".to_owned());
+
+        let body = b"denied for secret-key at https://example.test/exports/secret-key/feed.rules";
+        let fetcher = FakeFetcher::status(401, body);
+        let error = obtain(&fetcher, &source, &dir, false, false)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("HTTP 401"), "{message}");
+        assert!(!message.contains("secret-key"), "{message}");
+        assert!(message.contains("***"), "{message}");
+
+        let error = http_error(
+            &source,
+            "refusing redirect to https://evil.test/secret-key/feed with secret-key",
+        );
+        let message = error.to_string();
+        assert!(!message.contains("secret-key"), "{message}");
+        assert!(message.contains("***"), "{message}");
+
+        // A URL parse error uses fixed text without echoing the URL or key.
+        let mut invalid = source.clone();
+        invalid.url = "https://exa mple.test/{auth_key}/feed.rules".to_owned();
+        let http = HttpFetcher::new(true).unwrap();
+        let error = http
+            .fetch(&invalid, &ConditionalHeaders::default())
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("invalid source URL"), "{message}");
+        assert!(!message.contains("secret-key"), "{message}");
+        assert!(!message.contains("https://"), "{message}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_http_fetcher_does_not_echo_the_auth_key_on_401_or_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(response: Vec<u8>) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(&response).await;
+                let _ = stream.flush().await;
+            });
+            address
+        }
+
+        // The request path contains the expanded key; the server echoes the
+        // path in its 401 body and the fetcher must redact it.
+        let body = b"denied for /exports/secret-key/feed.rules";
+        let mut response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        let address = serve_once(response).await;
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = format!("http://{address}/exports/{{auth_key}}/feed.rules");
+        source.auth_key = Some("secret-key".to_owned());
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-source-real-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fetcher = HttpFetcher::new(true).unwrap();
+        let error = obtain(&fetcher, &source, &dir, true, false)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("HTTP 401"), "{message}");
+        assert!(!message.contains("secret-key"), "{message}");
+        assert!(message.contains("***"), "{message}");
+
+        // A redirect to a loopback target is refused by the SSRF guard with a
+        // fixed message that never includes the expanded key in the URL.
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/secret-key/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        let address = serve_once(redirect).await;
+        source.url = format!("http://{address}/exports/{{auth_key}}/feed.rules");
+        let error = obtain(&fetcher, &source, &dir, true, false)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("refusing redirect"), "{message}");
+        assert!(!message.contains("secret-key"), "{message}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_expands_placeholder_without_auth_header_and_keeps_header_mode() {
+        async fn fetch_request(path: &str, auth_key: Option<&str>) -> (String, u16) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                stream.flush().await.unwrap();
+                String::from_utf8_lossy(&buffer).into_owned()
+            });
+            let mut source = source("feed", RuleSourceFormat::Rules);
+            source.url = format!("http://{address}{path}");
+            source.auth_key = auth_key.map(str::to_owned);
+            let fetcher = HttpFetcher::new(true).unwrap();
+            let response = fetcher
+                .fetch(&source, &ConditionalHeaders::default())
+                .await
+                .unwrap();
+            let request = server.await.unwrap();
+            (request, response.status)
+        }
+
+        let (request, status) =
+            fetch_request("/v2/exports/{auth_key}/feed.rules", Some("secret-key")).await;
+        assert_eq!(status, 200);
+        assert!(
+            request.starts_with("GET /v2/exports/secret-key/feed.rules "),
+            "{request}"
+        );
+        assert!(!request.contains("{auth_key}"), "{request}");
+        assert!(
+            !request.to_ascii_lowercase().contains("auth-key:"),
+            "{request}"
+        );
+
+        let (request, status) = fetch_request("/feed.rules", Some("header-key")).await;
+        assert_eq!(status, 200);
+        assert!(request.starts_with("GET /feed.rules "), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("auth-key: header-key"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_rejects_a_body_over_the_size_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // 17 bytes with a 16-byte limit: the body must be refused without
+            // buffering an oversized payload.
+            let body = b"0123456789abcdefX";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.flush().await;
+        });
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = format!("http://{address}/feed.rules");
+        let fetcher = HttpFetcher::build(true, 16).unwrap();
+        let error = fetcher
+            .fetch(&source, &ConditionalHeaders::default())
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        match error {
+            SourceError::TooLarge { bytes, limit, name } => {
+                assert_eq!(name, "feed");
+                assert_eq!(limit, 16);
+                assert!(bytes > 16, "reported {bytes} bytes");
+            }
+            other => panic!("expected TooLarge, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn obtain_rejects_a_fetcher_body_over_the_limit_and_accepts_the_boundary() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-source-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = source("feed", RuleSourceFormat::Rules);
+
+        let oversized = FakeFetcher::ok(b"0123456789abcdefX", "\"a\"");
+        let error = obtain_limited(&oversized, &source, &dir, false, false, 16)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SourceError::TooLarge {
+                    bytes: 17,
+                    limit: 16,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let at_limit = FakeFetcher::ok(b"0123456789abcdef", "\"b\"");
+        let fetch = obtain_limited(&at_limit, &source, &dir, false, false, 16)
+            .await
+            .unwrap();
+        assert_eq!(fetch.body.len(), 16);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -1798,13 +2844,35 @@ mod tests {
         // abuse.ch Terms of Use §3.4: Feodo Tracker and SSL Blacklist are CC0.
         assert_eq!(license_for("abuse.ch/feodotracker"), "CC0-1.0");
         assert_eq!(license_for("abuse.ch/sslbl-ja3"), "CC0-1.0");
-        // URLhaus is fair-use / commercial subscription (§3/§4), not CC0.
-        let urlhaus = license_for("abuse.ch/urlhaus");
-        assert!(urlhaus.contains("Terms of Use"), "{urlhaus}");
-        assert!(urlhaus.contains("commercial"), "{urlhaus}");
-        assert!(!urlhaus.contains("CC0"), "{urlhaus}");
+        assert_eq!(license_for("abuse.ch/sslbl-cert"), "CC0-1.0");
+        // ThreatFox and URLhaus are fair-use / commercial subscription (§3/§4),
+        // not CC0.
+        for name in ["abuse.ch/urlhaus", "abuse.ch/threatfox"] {
+            let license = license_for(name);
+            assert_eq!(
+                license,
+                "abuse.ch Terms of Use (commercial use may require subscription)"
+            );
+            assert!(license.contains("Terms of Use"), "{license}");
+            assert!(license.contains("commercial"), "{license}");
+            assert!(!license.contains("CC0"), "{license}");
+        }
         assert_eq!(license_for("abuse.ch/other"), "abuse.ch Terms of Use");
         assert_eq!(license_for("custom"), "");
+    }
+
+    #[test]
+    fn default_sources_validate_and_only_the_v2_exports_need_a_key() {
+        use crate::config::default_rule_sources;
+
+        let mut config = crate::config::Config::default();
+        config.rules.sources = default_rule_sources();
+        config.validate().expect("default sources must validate");
+        assert_eq!(config.rules.sources.len(), 4);
+        assert!(!source_needs_auth_key(&config.rules.sources[0]));
+        assert!(!source_needs_auth_key(&config.rules.sources[1]));
+        assert!(source_needs_auth_key(&config.rules.sources[2]));
+        assert!(source_needs_auth_key(&config.rules.sources[3]));
     }
 
     #[test]

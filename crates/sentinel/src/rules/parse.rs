@@ -475,7 +475,10 @@ pub struct Modification {
     value: String,
 }
 
-/// Parse one rule file, skipping comments and blank lines.
+/// Parse one rule file strictly, skipping comments and blank lines.
+///
+/// Used for operator-authored local rules, where a broken line must be
+/// reported rather than silently dropped.
 ///
 /// # Errors
 ///
@@ -491,6 +494,49 @@ pub fn parse_rule_text(text: &str, source: &str) -> Result<Vec<Rule>, ParseError
         rules.push(parse_rule_line(line, source, &origin)?);
     }
     Ok(rules)
+}
+
+/// Outcome of leniently parsing one downloaded rule file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedRuleText {
+    /// Valid rules in file order.
+    pub rules: Vec<Rule>,
+    /// Malformed non-comment lines skipped.
+    pub skipped: usize,
+    /// Short per-line errors (at most [`MAX_REPORTED_PARSE_ERRORS`]) for logs.
+    pub errors: Vec<String>,
+}
+
+/// Maximum malformed-line errors kept per file for diagnostics.
+pub const MAX_REPORTED_PARSE_ERRORS: usize = 3;
+
+/// Parse one downloaded rule file, skipping comments, blank lines and
+/// malformed rule lines.
+///
+/// Generated feeds occasionally contain one bad line (for example a missing
+/// `sid` or an invalid header); dropping it keeps the rest of the source
+/// usable while [`ParsedRuleText::skipped`] counts what was dropped. The
+/// caller still fails the source when no valid rule remains.
+#[must_use]
+pub fn parse_rule_text_lenient(text: &str, source: &str) -> ParsedRuleText {
+    let mut parsed = ParsedRuleText::default();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let origin = format!("{source}:{}", index + 1);
+        match parse_rule_line(line, source, &origin) {
+            Ok(rule) => parsed.rules.push(rule),
+            Err(error) => {
+                parsed.skipped += 1;
+                if parsed.errors.len() < MAX_REPORTED_PARSE_ERRORS {
+                    parsed.errors.push(error.to_string());
+                }
+            }
+        }
+    }
+    parsed
 }
 
 /// Parse one rule line.
@@ -523,6 +569,12 @@ pub fn parse_rule_line(line: &str, source: &str, origin: &str) -> Result<Rule, P
                 "header has {} fields, expected 'action proto src sport dir dst dport'",
                 header.len()
             ),
+        });
+    }
+    if header.iter().any(|field| !field.is_ascii()) {
+        return Err(ParseError::Syntax {
+            origin: origin.to_owned(),
+            reason: "header contains non-ASCII characters".to_owned(),
         });
     }
     validate_action(header[0]).map_err(|err| ParseError::Syntax {
@@ -922,6 +974,54 @@ mod tests {
         let rules =
             parse_rule_text("# comment\n\nalert ip any any -> any any (sid:1;)\n", "s").unwrap();
         assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn lenient_parsing_skips_malformed_lines_and_keeps_valid_ones() {
+        let text = concat!(
+            "# comment\r\n",
+            "\r\n",
+            "alert dns any any -> any any (msg:\"IDN host\"; dns.query; content:\"例子.测试\"; sid:300000001; rev:1;)\r\n",
+            "alert http any any -> any any (msg:\"hex\"; http.uri; content:\"|47 45 54|\"; sid:300000002; rev:1;)\r\n",
+            "alert ip any any -> any any (msg:\"missing sid\";)\r\n",
+            "not a rule at all\r\n",
+            "alert http any any => any any (sid:300000003;)\r\n",
+            "alert http any any -> 例子.测试 any (sid:300000004;)\r\n",
+        );
+        let parsed = parse_rule_text_lenient(text, "feed");
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.rules[0].sid, 300000001);
+        assert_eq!(parsed.rules[0].msg.as_deref(), Some("IDN host"));
+        assert_eq!(parsed.rules[1].sid, 300000002);
+        assert_eq!(parsed.skipped, 4);
+        assert_eq!(parsed.errors.len(), MAX_REPORTED_PARSE_ERRORS);
+        assert!(parsed.errors[0].contains("feed:5"), "{:?}", parsed.errors);
+        assert!(parsed.errors[1].contains("feed:6"), "{:?}", parsed.errors);
+        let non_ascii = parse_rule_line(
+            "alert http any any -> 例子.测试 any (sid:300000004;)",
+            "feed",
+            "feed:8",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(non_ascii, ParseError::Syntax { .. }),
+            "{non_ascii}"
+        );
+        assert!(non_ascii.to_string().contains("non-ASCII"), "{non_ascii}");
+        assert!(!non_ascii.to_string().contains("例子"), "{non_ascii}");
+
+        // Local rules and callers of the strict parser still fail loudly.
+        let error = parse_rule_text(text, "local").unwrap_err();
+        assert!(matches!(error, ParseError::MissingSid { .. }), "{error}");
+
+        // No valid rules and only malformed lines yields an empty result;
+        // the source pipeline treats an empty result as a failed source.
+        let only_bad = parse_rule_text_lenient("not a rule\n", "feed");
+        assert!(only_bad.rules.is_empty());
+        assert_eq!(only_bad.skipped, 1);
+        let empty = parse_rule_text_lenient("", "feed");
+        assert!(empty.rules.is_empty());
+        assert_eq!(empty.skipped, 0);
     }
 
     #[test]

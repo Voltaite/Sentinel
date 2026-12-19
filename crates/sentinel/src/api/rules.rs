@@ -31,11 +31,15 @@ use super::{
 pub struct RuleSourceView {
     /// Source name, e.g. `et/open`.
     pub name: String,
-    /// Public URL (query strings and credentials are stripped).
+    /// Public URL: query strings and `user:pass@` userinfo are stripped. A
+    /// `{auth_key}` URL template is kept literal and never literal-key masked;
+    /// for a legacy URL without the placeholder, the configured auth key is
+    /// masked as `***` within the path and query.
     pub url: String,
     /// Whether the source is switched on.
     pub enabled: bool,
-    /// `success`, `not-modified`, `cached`, `failed`, `disabled` or `unknown`.
+    /// `success`, `not-modified`, `cached`, `failed`, `needs_auth_key`,
+    /// `disabled` or `unknown`.
     pub status: String,
     /// Rules contributed by the last good payload.
     pub rules: u64,
@@ -239,11 +243,14 @@ pub struct RuleEffectivenessResponse {
 pub struct RuleVersionSourceSummary {
     /// Source name.
     pub name: String,
-    /// Public URL with credentials and query strings stripped.
+    /// Public URL: query strings and `user:pass@` userinfo are stripped. A
+    /// `{auth_key}` URL template is kept literal and never literal-key masked;
+    /// for a legacy URL without the placeholder, the configured auth key is
+    /// masked as `***` within the path and query.
     pub url: String,
     /// Rules contributed by this source.
     pub rules: u64,
-    /// `success`, `not-modified` or `failed`.
+    /// `success`, `not-modified`, `cached`, `failed` or `needs_auth_key`.
     pub status: String,
 }
 
@@ -1937,7 +1944,12 @@ struct VersionManifestFields {
     verified: bool,
 }
 
-fn version_fields(manifest: Option<&VersionManifest>, info: &VersionInfo) -> VersionManifestFields {
+fn version_fields(
+    manifest: Option<&VersionManifest>,
+    info: &VersionInfo,
+    source_keys: &HashMap<String, String>,
+    config: &crate::config::Config,
+) -> VersionManifestFields {
     let created_at = manifest
         .map(|manifest| rfc3339_secs(manifest.created_at))
         .or_else(|| info.created_at.map(rfc3339_secs));
@@ -1950,11 +1962,19 @@ fn version_fields(manifest: Option<&VersionManifest>, info: &VersionInfo) -> Ver
             manifest
                 .sources
                 .iter()
-                .map(|source| RuleVersionSourceSummary {
-                    name: clean_text(&source.name, MAX_SOURCE_FILTER_BYTES),
-                    url: rules::source::public_url(&source.url),
-                    rules: source.rules,
-                    status: source.status.clone(),
+                .map(|source| {
+                    let active_key =
+                        crate::settings::active_rule_source_auth_key(config, &source.name);
+                    let auth_key = source_keys
+                        .get(&source.name)
+                        .map(String::as_str)
+                        .or(active_key.as_deref());
+                    RuleVersionSourceSummary {
+                        name: clean_text(&source.name, MAX_SOURCE_FILTER_BYTES),
+                        url: rules::source::public_url_with_secret(&source.url, auth_key),
+                        rules: source.rules,
+                        status: source.status.clone(),
+                    }
                 })
                 .collect()
         })
@@ -1983,9 +2003,30 @@ fn version_fields(manifest: Option<&VersionManifest>, info: &VersionInfo) -> Ver
     }
 }
 
-fn version_item(rules_dir: &Path, info: &VersionInfo) -> RuleVersionItem {
+/// Configured auth keys by source name, used to mask legacy literal keys in
+/// version manifest URLs. Templates stay intact. Sources removed from the
+/// current config fall back to the read-only active secret store
+/// (`settings::active_rule_source_auth_key`).
+fn configured_source_keys(config: &crate::config::Config) -> HashMap<String, String> {
+    config
+        .rules
+        .sources
+        .iter()
+        .filter_map(|source| {
+            rules::source::configured_auth_key(source)
+                .map(|key| (source.name.clone(), key.to_owned()))
+        })
+        .collect()
+}
+
+fn version_item(
+    rules_dir: &Path,
+    info: &VersionInfo,
+    source_keys: &HashMap<String, String>,
+    config: &crate::config::Config,
+) -> RuleVersionItem {
     let manifest = versions::read_manifest(rules_dir, &info.name).ok();
-    let fields = version_fields(manifest.as_ref(), info);
+    let fields = version_fields(manifest.as_ref(), info, source_keys, config);
     RuleVersionItem {
         version: info.name.clone(),
         created_at: fields.created_at,
@@ -2058,6 +2099,8 @@ pub async fn list_rule_versions(
     let limit = parse_limit(&params, super::DEFAULT_LIMIT)?;
     let offset = parse_offset(&params)?;
     let rules_dir = state.config.rules.rules_dir.clone();
+    let source_keys = configured_source_keys(&state.config);
+    let config = Arc::clone(&state.config);
     let result = tokio::task::spawn_blocking(move || {
         let versions = versions::list_versions(&rules_dir)
             .map_err(|err| ApiError::internal("failed to list rule versions", &err))?;
@@ -2073,7 +2116,7 @@ pub async fn list_rule_versions(
         } else {
             versions[start..end]
                 .iter()
-                .map(|info| version_item(&rules_dir, info))
+                .map(|info| version_item(&rules_dir, info, &source_keys, &config))
                 .collect()
         };
         Ok::<_, ApiError>(RuleVersionListResponse {
@@ -2111,6 +2154,8 @@ pub async fn get_rule_version(
 ) -> Result<Json<RuleVersionDetail>, ApiError> {
     validate_version_payload(&version, "version")?;
     let rules_dir = state.config.rules.rules_dir.clone();
+    let source_keys = configured_source_keys(&state.config);
+    let config = Arc::clone(&state.config);
     let requested = version.clone();
     let result = tokio::task::spawn_blocking(move || {
         let all = versions::list_versions(&rules_dir)
@@ -2123,7 +2168,7 @@ pub async fn get_rule_version(
         let info = &all[index];
         let manifest = versions::read_manifest(&rules_dir, &info.name)
             .map_err(|err| version_read_error(&info.name, "manifest", &err))?;
-        let fields = version_fields(Some(&manifest), info);
+        let fields = version_fields(Some(&manifest), info, &source_keys, &config);
         let previous_version = all.get(index + 1).map(|item| item.name.clone());
         Ok::<_, ApiError>(RuleVersionDetail {
             version: info.name.clone(),

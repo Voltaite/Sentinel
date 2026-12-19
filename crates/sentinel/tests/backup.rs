@@ -2124,3 +2124,243 @@ async fn clickhouse_relative_pcap_config_prefix_rebase() {
         }
     }
 }
+
+#[tokio::test]
+async fn backup_config_exports_redact_legacy_literal_auth_keys() {
+    let root = TempRoot::new("legacy-redact");
+    let mut config = test_config(&root.path, "legacy-redact");
+    let literal_key = "legacy-backup-feed-key";
+    config.rules.sources = vec![sentinel::config::RuleSourceConfig {
+        name: "legacy".to_owned(),
+        url: format!("https://example.test/{literal_key}/feed.rules"),
+        auth_key: None,
+        enabled: true,
+        format: sentinel::config::RuleSourceFormat::Rules,
+    }];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let legacy_toml = format!(
+        "[[rules.sources]]\nname = \"legacy\"\n\
+         url = \"https://example.test/{literal_key}/feed.rules\"\n\
+         enabled = true\nformat = \"rules\"\n"
+    );
+    sqlx::query(
+        "INSERT INTO config_versions \
+         (id, version, diff, status, created_at, updated_at, config_toml, \
+          secret_keys, status_message, files, source_version) \
+         VALUES ('cfg-legacy', 1, 'initial', 'applied', \
+                 '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z', ?, \
+                 '[\"rules.sources.legacy.auth_key\"]', 'legacy backup row', '[]', NULL)",
+    )
+    .bind(&legacy_toml)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    drop(store);
+    let active =
+        config
+            .paths
+            .data_dir
+            .join("secrets/active")
+            .join(settings::SecretStore::file_name(
+                "rules.sources.legacy.auth_key",
+            ));
+    write_private(&active, literal_key.as_bytes(), 0o600);
+
+    let bundle_root = TempRoot::new("legacy-redact-bundle");
+    let bundle = bundle_root.path.join("bundle");
+    let mut options = create_options(bundle.clone());
+    options.include_pcap = false;
+    let _created = backup::create(&config, &options).await.unwrap();
+    for rel in [
+        "manifest.json",
+        "config/settings-export.json",
+        "config/sentinel.toml",
+    ] {
+        let text = fs::read_to_string(bundle.join(rel)).unwrap();
+        assert!(
+            !text.contains(literal_key),
+            "{rel} leaked literal key: {text}"
+        );
+    }
+    let export: serde_json::Value =
+        serde_json::from_slice(&fs::read(bundle.join("config/settings-export.json")).unwrap())
+            .unwrap();
+    let export_toml = export["config_toml"].as_str().unwrap();
+    assert!(
+        export_toml.contains("https://example.test/***/feed.rules"),
+        "{export_toml}"
+    );
+    let copy = fs::read_to_string(bundle.join("config/sentinel.toml")).unwrap();
+    assert!(
+        copy.contains("https://example.test/***/feed.rules"),
+        "{copy}"
+    );
+    // The active secret itself is still backed up (as designed) and the
+    // bundle verifies; only operator-facing config text is redacted.
+    assert_eq!(
+        fs::read_to_string(
+            bundle
+                .join("secrets/active")
+                .join(settings::SecretStore::file_name(
+                    "rules.sources.legacy.auth_key"
+                ))
+        )
+        .unwrap(),
+        literal_key
+    );
+    let report = backup::verify(&bundle).await.unwrap();
+    assert!(report.ok, "{}", report.render());
+}
+
+#[tokio::test]
+async fn backup_config_exports_stay_parseable_with_short_common_secrets() {
+    let et_url = "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz";
+    let template_url = "https://example.test/v2/files/exports/{auth_key}/feed.rules";
+    for secret in ["rules", "sentinel", "a", "*"] {
+        let masked_legacy = match secret {
+            "rules" => "https://example.test/***/feed.***?format=***",
+            "sentinel" => "https://example.test/***/feed.rules?format=rules",
+            "a" => "https://example.test/***/feed.rules?form***t=rules",
+            "*" => "https://example.test/***/feed.rules?format=rules",
+            other => panic!("unexpected secret {other}"),
+        };
+        for kind in ["clickhouse", "auth_key"] {
+            let tag = format!("short-redact-{kind}-{}", secret.replace('*', "star"));
+            let root = TempRoot::new(&tag);
+            let mut config = test_config(&root.path, &tag);
+            config.rules.sources = vec![
+                sentinel::config::RuleSourceConfig {
+                    name: "et/open".to_owned(),
+                    url: et_url.to_owned(),
+                    auth_key: None,
+                    enabled: true,
+                    format: sentinel::config::RuleSourceFormat::TarGz,
+                },
+                sentinel::config::RuleSourceConfig {
+                    name: "legacy".to_owned(),
+                    url: format!("https://example.test/{secret}/feed.rules?format=rules"),
+                    auth_key: None,
+                    enabled: true,
+                    format: sentinel::config::RuleSourceFormat::Rules,
+                },
+                sentinel::config::RuleSourceConfig {
+                    name: "template".to_owned(),
+                    url: template_url.to_owned(),
+                    auth_key: Some("v2".to_owned()),
+                    enabled: true,
+                    format: sentinel::config::RuleSourceFormat::Rules,
+                },
+            ];
+            let store = SqliteStore::connect(&config.storage.sqlite.path)
+                .await
+                .unwrap();
+            store.migrate().await.unwrap();
+            let secret_key = if kind == "clickhouse" {
+                SECRET_CLICKHOUSE_PASSWORD
+            } else {
+                "rules.sources.legacy.auth_key"
+            };
+            let legacy_toml = format!(
+                "[[rules.sources]]\n\
+                 name = \"et/open\"\n\
+                 url = \"{et_url}\"\n\
+                 enabled = true\nformat = \"tar.gz\"\n\n\
+                 [[rules.sources]]\n\
+                 name = \"legacy\"\n\
+                 url = \"https://example.test/{secret}/feed.rules?format=rules\"\n\
+                 enabled = true\nformat = \"rules\"\n\n\
+                 [[rules.sources]]\n\
+                 name = \"template\"\n\
+                 url = \"{template_url}\"\n\
+                 enabled = true\nformat = \"rules\"\n"
+            );
+            sqlx::query(
+                "INSERT INTO config_versions \
+                 (id, version, diff, status, created_at, updated_at, config_toml, \
+                  secret_keys, status_message, files, source_version) \
+                 VALUES ('cfg-short', 1, 'initial', 'applied', \
+                         '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z', ?, ?, \
+                         'short redaction row', '[]', NULL)",
+            )
+            .bind(&legacy_toml)
+            .bind(serde_json::to_string(&vec![secret_key.to_owned()]).unwrap())
+            .execute(store.pool())
+            .await
+            .unwrap();
+            drop(store);
+            let active = config
+                .paths
+                .data_dir
+                .join("secrets/active")
+                .join(settings::SecretStore::file_name(secret_key));
+            write_private(&active, secret.as_bytes(), 0o600);
+
+            let bundle_root = TempRoot::new(&format!("{tag}-bundle"));
+            let bundle = bundle_root.path.join("bundle");
+            let mut options = create_options(bundle.clone());
+            options.include_pcap = false;
+            let _created = backup::create(&config, &options).await.unwrap();
+            let export: serde_json::Value = serde_json::from_slice(
+                &fs::read(bundle.join("config/settings-export.json")).unwrap(),
+            )
+            .unwrap();
+            let export_toml = export["config_toml"].as_str().unwrap();
+            let copy = fs::read_to_string(bundle.join("config/sentinel.toml")).unwrap();
+            let unmasked = format!("https://example.test/{secret}/feed.rules?format=rules");
+            let expected_legacy = if kind == "auth_key" {
+                masked_legacy
+            } else {
+                unmasked.as_str()
+            };
+            for (label, toml) in [("export", export_toml), ("config copy", &copy)] {
+                let parsed: toml::Table = toml::from_str(toml).unwrap_or_else(|err| {
+                    panic!("{kind}/{secret} backup {label} is invalid TOML: {err}\n{toml}")
+                });
+                toml::from_str::<Config>(toml).unwrap_or_else(|err| {
+                    panic!("{kind}/{secret} backup {label} is not a valid Config: {err}\n{toml}")
+                });
+                assert!(parsed.contains_key("rules"), "{kind}/{secret} {label}");
+                assert!(
+                    toml.contains("[[rules.sources]]"),
+                    "{kind}/{secret} {label}: {toml}"
+                );
+                assert!(
+                    toml.contains(et_url),
+                    "{kind}/{secret} {label}: et-open URL changed: {toml}"
+                );
+                assert!(
+                    toml.contains(expected_legacy),
+                    "{kind}/{secret} {label}: legacy URL not as expected ({expected_legacy}): {toml}"
+                );
+                assert!(
+                    toml.contains(template_url),
+                    "{kind}/{secret} {label}: template changed: {toml}"
+                );
+                if kind == "auth_key" {
+                    assert!(
+                        !toml.contains(&unmasked),
+                        "{kind}/{secret} {label}: unmasked literal remains: {toml}"
+                    );
+                } else {
+                    assert!(
+                        toml.contains(&unmasked),
+                        "{kind}/{secret} {label}: clickhouse password must not mask source URL: {toml}"
+                    );
+                }
+                assert!(
+                    !toml.contains("[***]") && !toml.contains("https://***."),
+                    "{kind}/{secret} {label}: TOML corrupted: {toml}"
+                );
+            }
+            assert!(
+                export_toml.contains("/var/lib/sentinel"),
+                "{kind}/{secret} export lost default paths: {export_toml}"
+            );
+            let report = backup::verify(&bundle).await.unwrap();
+            assert!(report.ok, "{}", report.render());
+        }
+    }
+}

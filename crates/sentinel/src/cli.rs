@@ -2610,10 +2610,16 @@ async fn run_labels(args: LabelsArgs, config: &Config) -> Result<ExitCode> {
 
 /// Run `sentinel rules ...`.
 ///
-/// Opening SQLite and ClickHouse is lazy per subcommand: `--check`,
-/// `status` and `list-sources` never touch either store, so a read-only
-/// check works with no database configured or reachable.
+/// Resolves the same effective configuration and active secrets `serve`
+/// would use (read-only: an existing SQLite applied snapshot wins over the
+/// config file, pending secrets never apply, and a missing/unreadable
+/// database falls back to the file configuration). Opening SQLite and
+/// ClickHouse for writes is lazy per subcommand: `--check`, `status` and
+/// `list-sources` only read existing state and never create or migrate a
+/// database.
 async fn run_rules(args: RulesArgs, config: &Config) -> Result<ExitCode> {
+    let effective = effective_config_for_cli(config).await;
+    let config = &effective;
     match args.command {
         RulesCommand::Update(update) => {
             if update.check {

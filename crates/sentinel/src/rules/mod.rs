@@ -58,7 +58,12 @@ const RULE_SOURCES_TABLE: &str = "rule_sources";
 /// Total wall-clock budget for one update run. Covers downloads, Suricata
 /// validation, reload and ClickHouse writes. Hitting it records a failure and
 /// releases the rules lock.
-pub const UPDATE_BUDGET: StdDuration = StdDuration::from_secs(15 * 60);
+///
+/// Large abuse.ch exports take up to ~70 minutes each on a slow link and
+/// `suricata -T` over a ~150 MB merged candidate can take ~10 minutes, so the
+/// default budget is three hours (still bounded, and the lock is released on
+/// expiry).
+pub const UPDATE_BUDGET: StdDuration = StdDuration::from_secs(3 * 60 * 60);
 /// Total wall-clock budget for one rollback run.
 pub const ROLLBACK_BUDGET: StdDuration = StdDuration::from_secs(15 * 60);
 
@@ -118,7 +123,8 @@ pub struct UpdateOptions {
 pub struct SourceOutcome {
     /// Source name.
     pub name: String,
-    /// `success`, `not-modified`, `cached`, `failed` or `disabled`.
+    /// `success`, `not-modified`, `cached`, `failed`, `needs_auth_key` or
+    /// `disabled`.
     pub status: String,
     /// Rules used from this source.
     pub rules: u64,
@@ -169,7 +175,8 @@ pub struct SourceStatus {
     pub url: String,
     /// Configured switch.
     pub enabled: bool,
-    /// `success`, `not-modified`, `cached`, `failed` or `disabled`.
+    /// `success`, `not-modified`, `cached`, `failed`, `needs_auth_key`,
+    /// `disabled` or `unknown`.
     pub status: String,
     /// Last successful use.
     pub last_success: Option<DateTime<Utc>>,
@@ -193,19 +200,22 @@ pub struct SourceStatus {
 
 impl SourceStatus {
     fn from_config(source: &RuleSourceConfig) -> Self {
+        let needs_auth_key = source.enabled && source::source_needs_auth_key(source);
         Self {
             name: source.name.clone(),
-            url: source::public_url(&source.url),
+            url: source::source_public_url(source),
             enabled: source.enabled,
-            status: if source.enabled {
-                "unknown".to_owned()
-            } else {
+            status: if !source.enabled {
                 "disabled".to_owned()
+            } else if needs_auth_key {
+                source::NEEDS_AUTH_KEY_STATUS.to_owned()
+            } else {
+                "unknown".to_owned()
             },
             last_success: None,
             sha256: String::new(),
             rules: 0,
-            message: None,
+            message: needs_auth_key.then(|| source::NEEDS_AUTH_KEY_MESSAGE.to_owned()),
             not_modified: false,
             last_good_version: None,
             consecutive_failures: 0,
@@ -265,11 +275,28 @@ impl RuleStatus {
             .sources
             .iter()
             .map(|source| {
-                self.sources
+                let mut status = self
+                    .sources
                     .iter()
                     .find(|status| status.name == source.name)
                     .cloned()
-                    .unwrap_or_else(|| SourceStatus::from_config(source))
+                    .unwrap_or_else(|| SourceStatus::from_config(source));
+                status.url = source::source_public_url(source);
+                status.enabled = source.enabled;
+                if !source.enabled {
+                    status.status = "disabled".to_owned();
+                    status.message = None;
+                    status.not_modified = false;
+                    status.consecutive_failures = 0;
+                    status.next_retry = None;
+                } else if source::source_needs_auth_key(source) {
+                    status.status = source::NEEDS_AUTH_KEY_STATUS.to_owned();
+                    status.message = Some(source::NEEDS_AUTH_KEY_MESSAGE.to_owned());
+                    status.not_modified = false;
+                    status.consecutive_failures = 0;
+                    status.next_retry = None;
+                }
+                status
             })
             .collect()
     }
@@ -295,7 +322,12 @@ pub fn read_status(config: &crate::config::RulesConfig) -> Result<RuleStatus, Ru
     let mut status: RuleStatus = serde_json::from_slice(&bytes)
         .map_err(|err| RuleStatusError::Parse(format!("{}: {err}", path.display())))?;
     for source in &mut status.sources {
-        source.url = source::public_url(&source.url);
+        let auth_key = config
+            .sources
+            .iter()
+            .find(|configured| configured.name == source.name)
+            .and_then(|configured| configured.auth_key.as_deref());
+        source.url = source::public_url_with_secret(&source.url, auth_key);
     }
     Ok(status)
 }
@@ -309,8 +341,17 @@ pub fn write_status(
     config: &crate::config::RulesConfig,
     status: &RuleStatus,
 ) -> Result<(), RuleStatusError> {
-    let json =
-        serde_json::to_vec_pretty(status).map_err(|err| RuleStatusError::Parse(err.to_string()))?;
+    let mut cleaned = status.clone();
+    for source in &mut cleaned.sources {
+        let auth_key = config
+            .sources
+            .iter()
+            .find(|configured| configured.name == source.name)
+            .and_then(|configured| configured.auth_key.as_deref());
+        source.url = source::public_url_with_secret(&source.url, auth_key);
+    }
+    let json = serde_json::to_vec_pretty(&cleaned)
+        .map_err(|err| RuleStatusError::Parse(err.to_string()))?;
     fs::create_dir_all(&config.rules_dir).map_err(|source| RuleStatusError::Io {
         path: config.rules_dir.display().to_string(),
         source,
@@ -389,21 +430,38 @@ pub fn list_sources(config: &Config) -> Result<Vec<SourceInfo>, RuleStatusError>
                 .find(|state| state.name == source.name)
                 .cloned()
                 .unwrap_or_else(|| SourceStatus::from_config(source));
+            let needs_auth_key = source.enabled && source::source_needs_auth_key(source);
             SourceInfo {
                 name: source.name.clone(),
-                url: source::public_url(&source.url),
+                url: source::source_public_url(source),
                 enabled: source.enabled,
                 format: source.format.as_str(),
-                status: if source.enabled {
-                    state.status
-                } else {
+                status: if !source.enabled {
                     "disabled".to_owned()
+                } else if needs_auth_key {
+                    source::NEEDS_AUTH_KEY_STATUS.to_owned()
+                } else {
+                    state.status
                 },
                 rules: state.rules,
                 last_success: state.last_success,
-                message: state.message,
-                consecutive_failures: state.consecutive_failures,
-                next_retry: state.next_retry,
+                message: if !source.enabled {
+                    None
+                } else if needs_auth_key {
+                    Some(source::NEEDS_AUTH_KEY_MESSAGE.to_owned())
+                } else {
+                    state.message
+                },
+                consecutive_failures: if !source.enabled || needs_auth_key {
+                    0
+                } else {
+                    state.consecutive_failures
+                },
+                next_retry: if !source.enabled || needs_auth_key {
+                    None
+                } else {
+                    state.next_retry
+                },
             }
         })
         .collect())
@@ -593,6 +651,31 @@ async fn run_update_inner(
 
     for source in config.rules.sources.iter().filter(|source| source.enabled) {
         enabled_sources += 1;
+        if source::source_needs_auth_key(source) {
+            let reason = source::NEEDS_AUTH_KEY_MESSAGE.to_owned();
+            warn!(
+                target: "sentinel::rules",
+                "{}: {reason}; skipping source until an auth_key is configured",
+                source.name
+            );
+            outcomes.push(SourceOutcome {
+                name: source.name.clone(),
+                status: source::NEEDS_AUTH_KEY_STATUS.to_owned(),
+                rules: 0,
+                sha256: String::new(),
+                not_modified: false,
+                message: Some(reason.clone()),
+            });
+            entries.push(SourceManifestEntry {
+                name: source.name.clone(),
+                url: source::source_public_url(source),
+                sha256: String::new(),
+                rules: 0,
+                status: source::NEEDS_AUTH_KEY_STATUS.to_owned(),
+                message: Some(reason),
+            });
+            continue;
+        }
         let result = source::obtain(
             fetcher,
             source,
@@ -609,9 +692,17 @@ async fn run_update_inner(
                     None,
                     Some("payload contains no rules".to_owned()),
                 ),
-                Err(err) => (Vec::new(), None, Some(err.to_string())),
+                Err(err) => (
+                    Vec::new(),
+                    None,
+                    Some(source::redact_error_text(source, &err.to_string())),
+                ),
             },
-            Err(err) => (Vec::new(), None, Some(err.to_string())),
+            Err(err) => (
+                Vec::new(),
+                None,
+                Some(source::redact_error_text(source, &err.to_string())),
+            ),
         };
 
         if let Some(fetch) = fetch {
@@ -650,7 +741,7 @@ async fn run_update_inner(
             });
             entries.push(SourceManifestEntry {
                 name: source.name.clone(),
-                url: source::public_url(&source.url),
+                url: source::source_public_url(source),
                 sha256: fetch.payload.sha256.clone(),
                 rules: count,
                 status: status.to_owned(),
@@ -680,7 +771,7 @@ async fn run_update_inner(
             });
             entries.push(SourceManifestEntry {
                 name: source.name.clone(),
-                url: source::public_url(&source.url),
+                url: source::source_public_url(source),
                 sha256: fetch.payload.sha256.clone(),
                 rules: count,
                 status: "cached".to_owned(),
@@ -690,6 +781,7 @@ async fn run_update_inner(
             used.insert(source.name.clone(), fetch);
             usable_sources += 1;
         } else {
+            let reason = source::redact_error_text(source, &reason);
             outcomes.push(failed_source(source, reason.clone()));
             entries.push(failed_entry(source, reason));
         }
@@ -708,12 +800,21 @@ async fn run_update_inner(
         .await);
     }
     if usable_sources == 0 || candidate.is_empty() {
+        let only_needs_auth_key = !outcomes.is_empty()
+            && outcomes
+                .iter()
+                .all(|outcome| outcome.status == source::NEEDS_AUTH_KEY_STATUS);
+        let message = if only_needs_auth_key {
+            "no source produced rules: enabled sources require an Auth-Key; configure auth_key or disable the source"
+        } else {
+            "no source produced rules; keeping the last good ruleset"
+        };
         return Err(fail(
             config,
             &mut status,
             clickhouse,
             "update",
-            "no source produced rules; keeping the last good ruleset".to_owned(),
+            message.to_owned(),
             &outcomes,
             check,
         )
@@ -1663,13 +1764,15 @@ fn cached_fetch(
     let state = source::load_state(sources_dir, &source.name, read_only)
         .ok()
         .flatten()?;
-    let expected = source::public_url(&source.url);
+    let expected = source::source_public_url(source);
     if state.url != expected {
+        let cached_url =
+            crate::config::redact_secret_from_url(&state.url, source.auth_key.as_deref());
         warn!(
             target: "sentinel::rules",
             "{}: cached last_good belongs to {}, not {}; ignoring it",
             source.name,
-            state.url,
+            cached_url,
             expected
         );
         return None;
@@ -1696,9 +1799,10 @@ fn cached_fetch(
             None
         }
         Err(err) => {
+            let reason = source::redact_error_text(source, &err.to_string());
             warn!(
                 target: "sentinel::rules",
-                "{}: the cached last_good payload is unusable: {err}",
+                "{}: the cached last_good payload is unusable: {reason}",
                 source.name
             );
             None
@@ -1720,11 +1824,11 @@ fn failed_source(source: &RuleSourceConfig, message: String) -> SourceOutcome {
 fn failed_entry(source: &RuleSourceConfig, message: String) -> SourceManifestEntry {
     SourceManifestEntry {
         name: source.name.clone(),
-        url: source::public_url(&source.url),
+        url: source::source_public_url(source),
         sha256: String::new(),
         rules: 0,
         status: "failed".to_owned(),
-        message: Some(message),
+        message: Some(source::redact_error_text(source, &message)),
     }
 }
 
@@ -1832,10 +1936,22 @@ fn merge_source_status(
                 .find(|status| status.name == source.name)
                 .cloned()
                 .unwrap_or_else(|| SourceStatus::from_config(source));
-            status.url = source::public_url(&source.url);
+            status.url = source::source_public_url(source);
             status.enabled = source.enabled;
             if !source.enabled {
                 status.status = "disabled".to_owned();
+                status.message = None;
+                status.not_modified = false;
+                status.consecutive_failures = 0;
+                status.next_retry = None;
+                return status;
+            }
+            if source::source_needs_auth_key(source) {
+                status.status = source::NEEDS_AUTH_KEY_STATUS.to_owned();
+                status.message = Some(source::NEEDS_AUTH_KEY_MESSAGE.to_owned());
+                status.not_modified = false;
+                status.consecutive_failures = 0;
+                status.next_retry = None;
                 return status;
             }
             let Some(outcome) = outcomes.iter().find(|outcome| outcome.name == source.name) else {
@@ -1845,7 +1961,10 @@ fn merge_source_status(
             status.status = outcome.status.clone();
             status.message = outcome.message.clone();
             status.not_modified = outcome.not_modified;
-            if matches!(outcome.status.as_str(), "success" | "not-modified") {
+            if outcome.status == source::NEEDS_AUTH_KEY_STATUS {
+                status.consecutive_failures = 0;
+                status.next_retry = None;
+            } else if matches!(outcome.status.as_str(), "success" | "not-modified") {
                 status.consecutive_failures = 0;
                 status.next_retry = None;
                 status.last_success = Some(now);
@@ -1865,7 +1984,7 @@ fn merge_source_status(
                 status.message = entry.message.clone();
             }
             if let Some(version) = accepted_version
-                && outcome.status != "failed"
+                && !matches!(outcome.status.as_str(), "failed" | "needs_auth_key")
             {
                 status.last_good_version = Some(version.to_owned());
             }
@@ -1999,6 +2118,7 @@ async fn record_updates(
         .map(|outcome| {
             let mapped = match outcome.status.as_str() {
                 "success" | "not-modified" | "cached" => "success",
+                source::NEEDS_AUTH_KEY_STATUS => source::NEEDS_AUTH_KEY_STATUS,
                 _ => "failed",
             };
             (outcome.name.clone(), mapped.to_owned(), outcome.rules)
@@ -2030,6 +2150,27 @@ async fn record_updates(
     }
 }
 
+/// Last good version written to `rule_sources` for one source row.
+///
+/// Failed, skipped (`needs_auth_key`) and disabled sources keep their own
+/// recorded last good version and are never attributed to the current
+/// candidate.
+fn rule_source_last_good_version(state: Option<&SourceStatus>, version: &str) -> String {
+    state
+        .and_then(|state| state.last_good_version.clone())
+        .or_else(|| {
+            state
+                .is_some_and(|state| {
+                    !matches!(
+                        state.status.as_str(),
+                        "failed" | "needs_auth_key" | "disabled"
+                    )
+                })
+                .then(|| version.to_owned())
+        })
+        .unwrap_or_default()
+}
+
 async fn record_rule_sources(
     config: &Config,
     clickhouse: Option<&ClickHouseStore>,
@@ -2048,20 +2189,11 @@ async fn record_rule_sources(
             ts: Utc::now(),
             sensor_id: config.sensor.id.clone(),
             source: source.name.clone(),
-            url: source::public_url(&source.url),
+            url: source::source_public_url(source),
             license: source::license_for(&source.name).to_owned(),
             enabled: u8::from(source.enabled),
             update_interval_hours: 24,
-            last_good_version: state
-                .and_then(|state| state.last_good_version.clone())
-                .or_else(|| {
-                    // A failed source keeps its own last good version; do not
-                    // attribute the current candidate to it.
-                    state
-                        .is_some_and(|state| state.status != "failed")
-                        .then(|| version.to_owned())
-                })
-                .unwrap_or_default(),
+            last_good_version: rule_source_last_good_version(state, version),
             last_good_at: state
                 .and_then(|state| state.last_success)
                 .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
@@ -2347,6 +2479,97 @@ mod tests {
         let sources = merge_source_status(&config, &status, &outcomes, &[], None);
         assert_eq!(sources[0].consecutive_failures, 0);
         assert!(sources[0].next_retry.is_none());
+    }
+
+    #[test]
+    fn needs_auth_key_status_is_stable_before_and_after_merge() {
+        let template = "https://example.test/v2/exports/{auth_key}/feed.rules";
+        let mut config = Config {
+            rules: crate::config::RulesConfig {
+                sources: vec![RuleSourceConfig {
+                    name: "s".to_owned(),
+                    url: template.to_owned(),
+                    auth_key: None,
+                    enabled: true,
+                    format: crate::config::RuleSourceFormat::Rules,
+                }],
+                ..crate::config::RulesConfig::default()
+            },
+            ..Config::default()
+        };
+        let initial = SourceStatus::from_config(&config.rules.sources[0]);
+        assert_eq!(initial.status, "needs_auth_key");
+        assert_eq!(initial.url, template);
+        assert!(initial.message.is_some());
+        let merged = merge_source_status(&config, &RuleStatus::default(), &[], &[], None);
+        assert_eq!(merged[0].status, "needs_auth_key");
+        assert_eq!(merged[0].message, initial.message);
+        assert_eq!(merged[0].consecutive_failures, 0);
+        assert!(merged[0].next_retry.is_none());
+
+        let mut previous = RuleStatus::default();
+        let mut stuck = initial.clone();
+        stuck.status = "failed".to_owned();
+        stuck.consecutive_failures = 3;
+        stuck.next_retry = Some(Utc::now());
+        previous.sources = vec![stuck];
+        let merged = merge_source_status(&config, &previous, &[], &[], None);
+        assert_eq!(merged[0].status, "needs_auth_key");
+        assert_eq!(merged[0].consecutive_failures, 0);
+        assert!(merged[0].next_retry.is_none());
+
+        config.rules.sources[0].enabled = false;
+        let disabled = SourceStatus::from_config(&config.rules.sources[0]);
+        assert_eq!(disabled.status, "disabled");
+        assert!(disabled.message.is_none());
+        let merged = merge_source_status(&config, &previous, &[], &[], None);
+        assert_eq!(merged[0].status, "disabled");
+        // Disabled rows reset stale failures/messages instead of carrying a
+        // previous needs_auth_key/failure state.
+        let mut stale = previous.clone();
+        stale.sources[0].message = Some("stale failure".to_owned());
+        stale.sources[0].status = "failed".to_owned();
+        stale.sources[0].consecutive_failures = 5;
+        stale.sources[0].next_retry = Some(Utc::now());
+        stale.sources[0].last_good_version = Some("v1".to_owned());
+        let merged = merge_source_status(&config, &stale, &[], &[], None);
+        assert_eq!(merged[0].status, "disabled");
+        assert!(merged[0].message.is_none());
+        assert_eq!(merged[0].consecutive_failures, 0);
+        assert!(merged[0].next_retry.is_none());
+        assert_eq!(merged[0].last_good_version.as_deref(), Some("v1"));
+        let projected = stale
+            .sources_for(&config.rules)
+            .into_iter()
+            .find(|source| source.name == "s")
+            .unwrap();
+        assert_eq!(projected.status, "disabled");
+        assert!(projected.message.is_none());
+        assert_eq!(projected.consecutive_failures, 0);
+        assert!(projected.next_retry.is_none());
+        assert_eq!(projected.last_good_version.as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn disabled_source_rows_are_not_attributed_to_the_current_version() {
+        let mut state = SourceStatus {
+            name: "s".to_owned(),
+            status: "success".to_owned(),
+            ..SourceStatus::default()
+        };
+        assert_eq!(rule_source_last_good_version(Some(&state), "v2"), "v2");
+        for status in ["failed", "needs_auth_key", "disabled"] {
+            state.status = status.to_owned();
+            assert_eq!(
+                rule_source_last_good_version(Some(&state), "v2"),
+                "",
+                "status {status} must not be attributed to v2"
+            );
+        }
+        state.status = "disabled".to_owned();
+        state.last_good_version = Some("v1".to_owned());
+        assert_eq!(rule_source_last_good_version(Some(&state), "v2"), "v1");
+        assert_eq!(rule_source_last_good_version(None, "v2"), "");
     }
 
     #[tokio::test]

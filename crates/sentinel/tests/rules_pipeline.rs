@@ -33,6 +33,7 @@ struct FakeFetcher {
     payloads: Mutex<HashMap<String, Vec<u8>>>,
     not_modified: Mutex<HashSet<String>>,
     seen_conditional: Mutex<HashMap<String, sentinel::rules::source::ConditionalHeaders>>,
+    seen_sources: Mutex<Vec<String>>,
 }
 
 impl FakeFetcher {
@@ -41,7 +42,17 @@ impl FakeFetcher {
             payloads: Mutex::new(payloads),
             not_modified: Mutex::new(HashSet::new()),
             seen_conditional: Mutex::new(HashMap::new()),
+            seen_sources: Mutex::new(Vec::new()),
         }
+    }
+
+    fn fetch_count(&self, name: &str) -> usize {
+        self.seen_sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.as_str() == name)
+            .count()
     }
 
     fn mark_not_modified(&self, name: &str) {
@@ -71,6 +82,7 @@ impl Fetcher for FakeFetcher {
         conditional: &'a sentinel::rules::source::ConditionalHeaders,
     ) -> FetchFuture<'a> {
         Box::pin(async move {
+            self.seen_sources.lock().unwrap().push(source.name.clone());
             self.seen_conditional
                 .lock()
                 .unwrap()
@@ -878,6 +890,577 @@ async fn rollback_restores_the_previous_current_expecting_its_rule_count() {
             .as_deref(),
         Some(second_version.as_str())
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn placeholder_source_without_key_is_skipped_and_reported_as_needs_auth_key() {
+    let dir = temp_dir("needs-auth-key");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    let template = "https://example.test/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules";
+    let placeholder = RuleSourceConfig {
+        name: "urlhaus".to_owned(),
+        url: template.to_owned(),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    };
+    config.rules.sources.push(placeholder);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    // A cached last_good for the placeholder source must not be used.
+    std::fs::create_dir_all(&config.rules.sources_dir).unwrap();
+    std::fs::write(
+        config.rules.sources_dir.join("urlhaus.good.rules"),
+        "alert ip any any -> any any (sid:909999; rev:1;)\n",
+    )
+    .unwrap();
+    let cached_payload = sentinel::rules::source::PayloadState {
+        sha256: "cached".to_owned(),
+        etag: None,
+        last_modified: None,
+        fetched_at: chrono::Utc::now(),
+        rules: 1,
+        raw_file: "urlhaus.good.rules".to_owned(),
+    };
+    sentinel::rules::source::save_state(
+        &config.rules.sources_dir,
+        &sentinel::rules::source::SourceState {
+            name: "urlhaus".to_owned(),
+            url: template.to_owned(),
+            last_good: Some(cached_payload.clone()),
+            last_download: Some(cached_payload),
+        },
+    )
+    .unwrap();
+
+    let sender = FakeSender::new(3, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        ("local-feed".to_owned(), local_feed()),
+    ]));
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.rules, 3,
+        "cached placeholder rules are not candidates"
+    );
+    assert_eq!(fetcher.fetch_count("urlhaus"), 0, "no HTTP request is made");
+    assert_eq!(fetcher.fetch_count("et/open"), 1);
+    let placeholder_outcome = outcome
+        .sources
+        .iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(placeholder_outcome.status, "needs_auth_key");
+    assert!(
+        placeholder_outcome
+            .message
+            .as_deref()
+            .is_some_and(|message| {
+                message.contains("Auth-Key") && message.contains("设置 → 规则调度")
+            }),
+        "{placeholder_outcome:?}"
+    );
+
+    let status = read_status(&config.rules).unwrap();
+    let placeholder_status = status
+        .sources
+        .iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(placeholder_status.status, "needs_auth_key");
+    assert_eq!(placeholder_status.url, template);
+    assert_eq!(placeholder_status.consecutive_failures, 0);
+    assert!(placeholder_status.next_retry.is_none());
+    assert!(
+        !status
+            .sources
+            .iter()
+            .find(|source| source.name == "urlhaus")
+            .unwrap()
+            .last_good_version
+            .is_some(),
+        "the skipped source is not attributed to the version"
+    );
+    let status_text = std::fs::read_to_string(config.rules.rules_dir.join("status.json")).unwrap();
+    assert!(status_text.contains(template), "{status_text}");
+    assert!(status_text.contains("needs_auth_key"), "{status_text}");
+
+    let listed = sentinel::rules::list_sources(&config).unwrap();
+    let listed_placeholder = listed
+        .iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(listed_placeholder.status, "needs_auth_key");
+    assert_eq!(listed_placeholder.url, template);
+    assert!(
+        listed_placeholder
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("规则调度")),
+        "{listed_placeholder:?}"
+    );
+
+    let version = outcome.version.clone().unwrap();
+    let manifest = versions::read_manifest(&config.rules.rules_dir, &version).unwrap();
+    let manifest_placeholder = manifest
+        .sources
+        .iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(manifest_placeholder.url, template);
+    assert_eq!(manifest_placeholder.status, "needs_auth_key");
+    let rules_text = std::fs::read_to_string(
+        versions::version_dir(&config.rules.rules_dir, &version).join("sentinel.rules"),
+    )
+    .unwrap();
+    assert!(!rules_text.contains("sid:909999;"), "{rules_text}");
+
+    // Never-run status from configuration also reports needs_auth_key; a
+    // disabled source keeps the disabled semantics.
+    let never_run = sentinel::rules::RuleStatus::default().sources_for(&config.rules);
+    let never_run_placeholder = never_run
+        .iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(never_run_placeholder.status, "needs_auth_key");
+    assert_eq!(never_run_placeholder.url, template);
+    let mut disabled_config = config.clone();
+    disabled_config
+        .rules
+        .sources
+        .iter_mut()
+        .find(|source| source.name == "urlhaus")
+        .unwrap()
+        .enabled = false;
+    let disabled = sentinel::rules::RuleStatus::default()
+        .sources_for(&disabled_config.rules)
+        .into_iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(disabled.status, "disabled");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn literal_auth_key_in_a_legacy_url_is_redacted_from_status_and_manifest() {
+    let dir = temp_dir("literal-key");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources.push(RuleSourceConfig {
+        name: "legacy".to_owned(),
+        url: "https://example.test/literal-key/feed.rules".to_owned(),
+        auth_key: Some("literal-key".to_owned()),
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    });
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(4, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        ("local-feed".to_owned(), local_feed()),
+        (
+            "legacy".to_owned(),
+            b"alert ip any any -> any any (sid:907000122; rev:1;)\n".to_vec(),
+        ),
+    ]));
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let status_text = std::fs::read_to_string(config.rules.rules_dir.join("status.json")).unwrap();
+    assert!(!status_text.contains("literal-key"), "{status_text}");
+    assert!(
+        status_text.contains("https://example.test/***/feed.rules"),
+        "{status_text}"
+    );
+    let version = outcome.version.clone().unwrap();
+    let manifest_path =
+        versions::version_dir(&config.rules.rules_dir, &version).join("manifest.json");
+    let manifest_text = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(!manifest_text.contains("literal-key"), "{manifest_text}");
+    assert!(
+        manifest_text.contains("https://example.test/***/feed.rules"),
+        "{manifest_text}"
+    );
+    let listed = sentinel::rules::list_sources(&config).unwrap();
+    let legacy = listed
+        .iter()
+        .find(|source| source.name == "legacy")
+        .unwrap();
+    assert_eq!(legacy.url, "https://example.test/***/feed.rules");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn malformed_lines_are_skipped_but_no_valid_rules_still_fails() {
+    let dir = temp_dir("malformed");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources[1].enabled = false;
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(2, 0);
+    let mixed = b"alert ip any any -> any any (msg:\"good one\"; sid:2010935; rev:1;)\n\
+                  alert ip any any -> any any (msg:\"missing sid\";)\n\
+                  alert http any any -> \xe4\xbe\x8b\xe5\xad\x90.\xe6\xb5\x8b\xe8\xaf\x95 any (sid:2010938; rev:1;)\n\
+                  alert ip any any -> any any (msg:\"good two\"; sid:2010937; rev:1;)\n"
+        .to_vec();
+    let fetcher = FakeFetcher::new(HashMap::from([("et/open".to_owned(), mixed)]));
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.rules, 2, "two valid rules kept");
+    let version = outcome.version.clone().unwrap();
+    let rules_text = std::fs::read_to_string(
+        versions::version_dir(&config.rules.rules_dir, &version).join("sentinel.rules"),
+    )
+    .unwrap();
+    assert!(rules_text.contains("sid:2010935;"), "{rules_text}");
+    assert!(rules_text.contains("sid:2010937;"), "{rules_text}");
+    assert!(!rules_text.contains("sid:2010938;"), "{rules_text}");
+
+    // With no cached last_good, a payload with only malformed lines fails
+    // without replacing current.
+    let _ = std::fs::remove_dir_all(&config.rules.sources_dir);
+    fetcher.set(
+        "et/open",
+        b"alert ip any any -> any any (msg:\"missing sid\";)\nnot a rule\n".to_vec(),
+    );
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("no source produced rules"),
+        "{error}"
+    );
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(version.as_str())
+    );
+
+    // An empty payload is still a failure too.
+    let _ = std::fs::remove_dir_all(&config.rules.sources_dir);
+    fetcher.set("et/open", Vec::new());
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("no source produced rules"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn only_placeholder_sources_without_a_key_fails_with_a_clear_message() {
+    let dir = temp_dir("only-placeholder");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    let template = "https://example.test/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules";
+    config.rules.sources = vec![RuleSourceConfig {
+        name: "urlhaus".to_owned(),
+        url: template.to_owned(),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    }];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(1, 0);
+    let fetcher = FakeFetcher::new(HashMap::new());
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("no source produced rules") && message.contains("require an Auth-Key"),
+        "{message}"
+    );
+    assert_eq!(fetcher.fetch_count("urlhaus"), 0, "no network request");
+    let status = read_status(&config.rules).unwrap();
+    assert!(
+        status
+            .last_update
+            .as_ref()
+            .is_some_and(|update| update.status == "failed" && update.message.contains("Auth-Key")),
+        "{status:?}"
+    );
+    assert!(
+        status.next_retry.is_some(),
+        "global failure backoff applied"
+    );
+    assert!(
+        versions::list_versions(&config.rules.rules_dir)
+            .map(|versions| versions.is_empty())
+            .unwrap_or(true),
+        "no version was written"
+    );
+
+    // With ET/SSLBL enabled alongside the placeholder source the update is
+    // still successful and the placeholder is reported as needs_auth_key.
+    config.rules.sources.push(RuleSourceConfig {
+        name: "et/open".to_owned(),
+        url: "https://example.test/et.rules".to_owned(),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    });
+    config.rules.sources.push(RuleSourceConfig {
+        name: "abuse.ch/sslbl-cert".to_owned(),
+        url: "https://example.test/sslbl.rules".to_owned(),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    });
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        (
+            "abuse.ch/sslbl-cert".to_owned(),
+            b"alert ip any any -> any any (sid:909000001; rev:1;)\n".to_vec(),
+        ),
+    ]));
+    sender.set_rules_loaded(3);
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.rules, 3);
+    assert_eq!(fetcher.fetch_count("urlhaus"), 0);
+    assert_eq!(fetcher.fetch_count("et/open"), 1);
+    assert_eq!(fetcher.fetch_count("abuse.ch/sslbl-cert"), 1);
+    assert!(
+        outcome
+            .sources
+            .iter()
+            .any(|source| source.name == "urlhaus" && source.status == "needs_auth_key")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn disabled_source_status_clears_stale_messages_and_failure_counters() {
+    let dir = temp_dir("disabled-clean");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    let template = "https://example.test/v2/files/exports/{auth_key}/feed.rules";
+    config.rules.sources.push(RuleSourceConfig {
+        name: "urlhaus".to_owned(),
+        url: template.to_owned(),
+        auth_key: None,
+        enabled: false,
+        format: RuleSourceFormat::Rules,
+    });
+    std::fs::create_dir_all(&config.rules.rules_dir).unwrap();
+    let stale = sentinel::rules::RuleStatus {
+        sources: vec![sentinel::rules::SourceStatus {
+            name: "urlhaus".to_owned(),
+            url: template.to_owned(),
+            enabled: true,
+            status: sentinel::rules::source::NEEDS_AUTH_KEY_STATUS.to_owned(),
+            last_success: None,
+            sha256: String::new(),
+            rules: 0,
+            message: Some("stale failure message".to_owned()),
+            not_modified: true,
+            last_good_version: Some("v1".to_owned()),
+            consecutive_failures: 4,
+            next_retry: Some(chrono::Utc::now()),
+        }],
+        ..sentinel::rules::RuleStatus::default()
+    };
+    sentinel::rules::write_status(&config.rules, &stale).unwrap();
+
+    let from_status = stale
+        .sources_for(&config.rules)
+        .into_iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(from_status.status, "disabled");
+    assert!(from_status.message.is_none(), "{from_status:?}");
+    assert_eq!(from_status.consecutive_failures, 0);
+    assert!(from_status.next_retry.is_none());
+    assert!(!from_status.not_modified);
+    assert_eq!(from_status.last_good_version.as_deref(), Some("v1"));
+
+    let listed = sentinel::rules::list_sources(&config)
+        .unwrap()
+        .into_iter()
+        .find(|source| source.name == "urlhaus")
+        .unwrap();
+    assert_eq!(listed.status, "disabled");
+    assert!(listed.message.is_none(), "{listed:?}");
+    assert_eq!(listed.consecutive_failures, 0);
+    assert!(listed.next_retry.is_none());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn cli_rules_uses_applied_config_and_active_secret_without_restart() {
+    let dir = temp_dir("cli-applied-rules");
+    let mut config = Config::default();
+    config.paths.data_dir = dir.join("data");
+    config.paths.log_dir = dir.join("log");
+    config.paths.run_dir = dir.join("run");
+    config.paths.pcap_dir = dir.join("pcap");
+    config.storage.sqlite.path = dir.join("data/sentinel.db");
+    config.rules.enabled = true;
+    config.rules.rules_dir = dir.join("rules");
+    config.rules.sources_dir = dir.join("rules/sources");
+    config.rules.staging_dir = dir.join("rules/staging");
+    config.rules.overrides_dir = dir.join("overrides");
+    let template = "https://example.test/v2/files/exports/{auth_key}/feed.rules";
+    config.rules.sources = vec![RuleSourceConfig {
+        name: "urlhaus".to_owned(),
+        url: template.to_owned(),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    }];
+
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let toml = sentinel::settings::sanitized_toml(&config).unwrap();
+    let secret_key = "rules.sources.urlhaus.auth_key";
+    sqlx::query(
+        "INSERT INTO config_versions (id, version, diff, status, config_toml, secret_keys) \
+         VALUES ('cfg-1', 1, '', 'applied', ?, ?)",
+    )
+    .bind(&toml)
+    .bind(format!("[\"{secret_key}\"]"))
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let secrets = sentinel::settings::SecretStore::for_config(&config);
+    secrets
+        .set_pending(secret_key, Some("active-key-123"))
+        .unwrap();
+    let commit = secrets.commit(&[], &[secret_key.to_owned()]).unwrap();
+    commit.disarm();
+    secrets.discard_pending();
+    store.pool().close().await;
+    drop(store);
+
+    // The file configuration itself has no key, so without the applied
+    // configuration and active secret the source would need an Auth-Key.
+    let from_file = sentinel::rules::list_sources(&config).unwrap();
+    assert_eq!(from_file[0].status, "needs_auth_key");
+    assert!(from_file[0].message.is_some());
+
+    let config_path = dir.join("sentinel.toml");
+    std::fs::write(&config_path, config.to_toml_string().unwrap()).unwrap();
+    let binary = env!("CARGO_BIN_EXE_sentinel");
+    let output = std::process::Command::new(binary)
+        .arg("--config")
+        .arg(&config_path)
+        .args(["rules", "list-sources", "--json"])
+        .env_remove("SENTINEL_SECRET_DIR")
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "rules list-sources failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("active-key-123"),
+        "CLI leaked key: {stdout}"
+    );
+    let json: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json.len(), 1);
+    assert_eq!(json[0]["name"], "urlhaus");
+    assert_ne!(json[0]["status"], "needs_auth_key");
+    assert!(json[0]["message"].is_null(), "{}", json[0]);
+    assert_eq!(json[0]["url"], template);
+
+    // The read-only CLI path did not seed desired state or touch versions.
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    let desired: i64 = sqlx::query_scalar("SELECT count(*) FROM settings_desired")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM config_versions")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(desired, 0);
+    assert_eq!(versions, 1);
+    store.pool().close().await;
+    drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
