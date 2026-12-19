@@ -37,29 +37,53 @@
 	<title>登录 · Sentinel</title>
 </svelte:head>
 
-<div class="flex min-h-screen flex-col items-center justify-center bg-canvas px-4 py-8">
-	<div class="w-full max-w-[360px]">
-		<div class="mb-5 flex items-center justify-center gap-2">
-			<span
-				class="inline-flex h-8 w-8 items-center justify-center rounded-sm bg-primary text-sm font-bold text-on-primary"
+<div class="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-canvas px-4 py-8">
+	<svg
+		class="pointer-events-none absolute inset-0 h-full w-full opacity-[0.35]"
+		aria-hidden="true"
+		focusable="false"
+	>
+		<defs>
+			<pattern id="login-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+				<path d="M 24 0 L 0 0 0 24" fill="none" stroke="var(--color-grid)" stroke-width="1" />
+			</pattern>
+		</defs>
+		<rect width="100%" height="100%" fill="url(#login-grid)" />
+	</svg>
+
+	<div class="relative w-full max-w-[360px]">
+		<div class="mb-5 flex items-center justify-center gap-2.5">
+			<svg
+				viewBox="0 0 30 30"
+				width="32"
+				height="32"
+				aria-hidden="true"
+				focusable="false"
+				class="shrink-0"
 			>
-				S
-			</span>
-			<div>
-				<p class="text-base font-semibold tracking-tight text-ink">Sentinel</p>
-				<p class="text-[11px] text-ink-3">被动网络 IDS · 安全驾驶舱</p>
+				<rect width="30" height="30" fill="var(--color-brand)" />
+				<path
+					d="M21 8H9v5h12v4H9v5h12"
+					fill="none"
+					stroke="var(--color-brand-ink)"
+					stroke-width="2.5"
+				/>
+			</svg>
+			<div class="flex flex-col leading-tight">
+				<p class="text-[13px] font-semibold tracking-[0.08em] text-ink">SENTINEL</p>
+				<p class="text-[11px] text-ink-3">被动网络 IDS · 监听台</p>
 			</div>
 		</div>
 
-		<form method="post" class="panel space-y-4 p-5" onsubmit={handleSubmit}>
+		<form method="post" class="panel space-y-4 border-t-2 border-t-primary p-5" onsubmit={handleSubmit}>
 			<div>
-				<h1 class="text-xl font-semibold text-ink">登录</h1>
+				<h1 class="text-xl leading-7 font-semibold text-ink">登录</h1>
 				<p class="mt-0.5 text-xs text-ink-3">使用本地账号进入告警 triage。</p>
 			</div>
 
 			{#if errorMessage}
 				<div
-					class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger"
+					class="rounded-none border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-xs text-danger"
 					role="alert"
 				>
 					{errorMessage}
