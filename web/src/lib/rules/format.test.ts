@@ -42,6 +42,8 @@ describe('rule status mapping', () => {
 		expect(sourceStatusMeta('success').label).toBe('正常');
 		expect(sourceStatusMeta('not-modified').label).toBe('未变更');
 		expect(sourceStatusMeta('cached').label).toBe('缓存回退');
+		expect(sourceStatusMeta('needs_auth_key').label).toBe('需要 Auth-Key');
+		expect(sourceStatusMeta('needs_auth_key').className).toContain('text-warn');
 		expect(sourceStatusMeta('failed').label).toBe('失败');
 		expect(sourceStatusMeta('disabled').label).toBe('已禁用');
 		expect(sourceStatusMeta('unknown').label).toBe('未知');
@@ -51,11 +53,15 @@ describe('rule status mapping', () => {
 	it('labels source licenses accurately (ET Open mixed, URLhaus is not CC0)', () => {
 		expect(sourceLicenseLabel('et/open')).toContain('BSD/GPLv2 混合');
 		expect(sourceLicenseLabel('et/open')).toContain('规则文件头部');
+		expect(sourceLicenseLabel('abuse.ch/sslbl-cert')).toBe('CC0-1.0');
 		expect(sourceLicenseLabel('abuse.ch/feodotracker')).toBe('CC0-1.0');
 		expect(sourceLicenseLabel('abuse.ch/sslbl-ja3')).toBe('CC0-1.0');
 		expect(sourceLicenseLabel('abuse.ch/urlhaus')).toContain('Terms of Use');
 		expect(sourceLicenseLabel('abuse.ch/urlhaus')).toContain('商业使用可能需订阅');
 		expect(sourceLicenseLabel('abuse.ch/urlhaus')).not.toContain('CC0');
+		expect(sourceLicenseLabel('abuse.ch/threatfox')).toContain('Terms of Use');
+		expect(sourceLicenseLabel('abuse.ch/threatfox')).toContain('商业使用可能需订阅');
+		expect(sourceLicenseLabel('abuse.ch/threatfox')).not.toContain('CC0');
 		expect(sourceLicenseLabel('abuse.ch/other')).toBe('abuse.ch Terms of Use');
 		expect(sourceLicenseLabel('local')).toBe('本地自定义规则');
 		expect(sourceLicenseLabel('custom')).toBe('未标注');

@@ -13,6 +13,8 @@ import {
 	ruleAuthKeyIntent,
 	ruleAuthKeySlot,
 	ruleAuthKeyValue,
+	ruleSourceAuthKeyHint,
+	ruleSourceNeedsAuthKey,
 	settingsErrorMessage,
 	settingsFieldKeyForError,
 	settingsToDraft,
@@ -22,6 +24,7 @@ import {
 	tokensUnavailableReason,
 	translateRollbackConflict,
 	translateValidationDetail,
+	validateRuleAuthKeyValue,
 	type SettingsDraft
 } from './model';
 
@@ -603,6 +606,141 @@ describe('rule source Auth-Key draft and patch', () => {
 			)
 		).toBe('clear');
 	});
+
+	it('flags placeholder sources that still lack a saved Auth-Key', () => {
+		const template = 'https://abuse.ch/feeds/urlhaus/{auth_key}/rules.txt';
+		expect(ruleSourceNeedsAuthKey(template, false)).toBe(true);
+		expect(ruleSourceNeedsAuthKey(template, true)).toBe(false);
+		expect(ruleSourceNeedsAuthKey('https://example.test/a.rules', false)).toBe(false);
+		expect(ruleSourceNeedsAuthKey('https://example.test/a.rules', true)).toBe(false);
+
+		const settings = makeSettings({
+			rule_sources: [
+				{ name: 'placeholder', url: template, enabled: true, auth_key_configured: false },
+				{ name: 'configured', url: template, enabled: true, auth_key_configured: true },
+				{
+					name: 'plain',
+					url: 'https://example.test/a.rules',
+					enabled: true,
+					auth_key_configured: false
+				}
+			]
+		});
+		const draft = settingsToDraft(settings);
+		const unconfigured = { name: 'placeholder', url: template, auth_key_configured: false };
+		const configured = { name: 'configured', url: template, auth_key_configured: true };
+		const plain = {
+			name: 'plain',
+			url: 'https://example.test/a.rules',
+			auth_key_configured: false
+		};
+
+		expect(ruleSourceAuthKeyHint(unconfigured, draft)).toContain('需要 Auth-Key');
+		expect(ruleSourceAuthKeyHint(unconfigured, draft)).toContain('sentinel serve');
+		expect(ruleSourceAuthKeyHint(configured, draft)).toBeNull();
+		expect(ruleSourceAuthKeyHint(plain, draft)).toBeNull();
+
+		const filling = {
+			...draft,
+			ruleAuthKeyValues: withRuleAuthKeyValues(draft, { placeholder: 'new-key' })
+		};
+		expect(ruleSourceAuthKeyHint(unconfigured, filling)).toContain('已填写新值');
+	});
+
+	it('keeps the existing intent badge and hides the hint when clearing is pending', () => {
+		const template = 'https://abuse.ch/feeds/urlhaus/{auth_key}/rules.txt';
+		const settings = makeSettings({
+			rule_sources: [
+				{ name: 'placeholder', url: template, enabled: true, auth_key_configured: false },
+				{ name: 'configured', url: template, enabled: true, auth_key_configured: true }
+			]
+		});
+		const draft = settingsToDraft(settings);
+		const configured = { name: 'configured', url: template, auth_key_configured: true };
+		const unconfigured = { name: 'placeholder', url: template, auth_key_configured: false };
+
+		const clearing = {
+			...draft,
+			ruleAuthKeyClear: withRuleAuthKeyClear(draft, ['configured', 'placeholder'])
+		};
+		expect(ruleAuthKeyIntent(configured, clearing)).toBe('clear');
+		expect(ruleSourceNeedsAuthKey(configured.url, configured.auth_key_configured)).toBe(false);
+		expect(ruleSourceAuthKeyHint(configured, clearing)).toBeNull();
+		expect(ruleSourceAuthKeyHint(unconfigured, clearing)).toBeNull();
+	});
+
+	it('respects enabled=false for disabled placeholder sources', () => {
+		const template = 'https://abuse.ch/feeds/urlhaus/{auth_key}/rules.txt';
+		const settings = makeSettings({
+			rule_sources: [
+				{ name: 'disabled', url: template, enabled: false, auth_key_configured: false },
+				{ name: 'enabled', url: template, enabled: true, auth_key_configured: false }
+			]
+		});
+		const draft = settingsToDraft(settings);
+		const disabled = {
+			name: 'disabled',
+			url: template,
+			enabled: false,
+			auth_key_configured: false
+		};
+		const enabled = {
+			name: 'enabled',
+			url: template,
+			enabled: true,
+			auth_key_configured: false
+		};
+		expect(ruleSourceNeedsAuthKey(template, false, false)).toBe(false);
+		expect(ruleSourceNeedsAuthKey(template, false, true)).toBe(true);
+		expect(ruleSourceAuthKeyHint(disabled, draft)).toBeNull();
+		expect(ruleSourceAuthKeyHint(enabled, draft)).toContain('需要 Auth-Key');
+	});
+
+	it('validates placeholder keys as one path-safe segment but keeps header mode permissive', () => {
+		const template = 'https://abuse.ch/feeds/urlhaus/{auth_key}/rules.txt';
+		const headerUrl = 'https://example.test/feed.rules';
+		expect(validateRuleAuthKeyValue('abc-._~XYZ019', template)).toBeNull();
+		for (const bad of ['.', '..', 'has space', 'a/b', 'a?b', 'a#b', 'a%20b', 'a+b', '中文']) {
+			const problem = validateRuleAuthKeyValue(bad, template);
+			expect(problem, bad).not.toBeNull();
+			if (bad.length > 2) expect(problem, bad).not.toContain(bad);
+		}
+		expect(validateRuleAuthKeyValue('has space', headerUrl)).toBeNull();
+		expect(validateRuleAuthKeyValue('a/b?c', headerUrl)).toBeNull();
+		for (const bad of ['a{b', 'a}b', '{auth_key}']) {
+			expect(validateRuleAuthKeyValue(bad, template), bad).not.toBeNull();
+			expect(validateRuleAuthKeyValue(bad, headerUrl), bad).not.toBeNull();
+		}
+		expect(validateRuleAuthKeyValue('x'.repeat(4097), headerUrl)).toContain('4096');
+
+		// buildPatch mirrors the backend for a placeholder source.
+		const settings = makeSettings({
+			rule_sources: [
+				{ name: 'placeholder', url: template, enabled: true, auth_key_configured: false }
+			]
+		});
+		const initial = settingsToDraft(settings);
+		const good = {
+			...initial,
+			ruleAuthKeyValues: withRuleAuthKeyValues(initial, { placeholder: 'ok-key.1~_' })
+		};
+		const accepted = buildPatch(initial, good, options(settings.rule_sources));
+		expect(accepted.errors).toEqual({});
+		expect(accepted.patch.rule_source_auth_keys).toEqual({ placeholder: 'ok-key.1~_' });
+
+		for (const bad of ['bad key', 'bad/key', 'bad?key', 'bad#key', 'bad%20key', '.', '..', 'a{b']) {
+			const draft = {
+				...initial,
+				ruleAuthKeyValues: withRuleAuthKeyValues(initial, { placeholder: bad })
+			};
+			const built = buildPatch(initial, draft, options(settings.rule_sources));
+			expect(built.errors['rule_source_auth_keys.placeholder'], bad).toBeTruthy();
+			if (bad.length > 2) {
+				expect(built.errors['rule_source_auth_keys.placeholder'], bad).not.toContain(bad);
+			}
+			expect(built.patch.rule_source_auth_keys, bad).toBeUndefined();
+		}
+	});
 });
 
 describe('permissions', () => {
@@ -716,6 +854,45 @@ describe('validation error mapping', () => {
 		expect(translateValidationDetail('pcap.mode: must be alerts, all or off')).toBe(
 			'PCAP 模式（pcap.mode）必须为 alerts、all 或 off。'
 		);
+		for (const raw of [
+			'rules.sources[0].auth_key: must use only ASCII letters, digits and -._~ when the URL contains {auth_key}',
+			'must use only ASCII letters, digits and -._~ when the URL contains {auth_key}'
+		]) {
+			expect(translateValidationDetail(raw)).toContain('只能包含 ASCII 字母、数字和 -._~');
+		}
+		expect(
+			translateValidationDetail(
+				'rules.sources[0].auth_key: must not be . or .. when the URL contains {auth_key}'
+			)
+		).toContain('不能是 . 或 ..');
+		expect(
+			translateValidationDetail("rules.sources[0].auth_key: must not contain '{' or '}'")
+		).toContain('花括号');
+		expect(
+			translateValidationDetail(
+				'rules.sources[0].url: must use {auth_key} as a complete path segment'
+			)
+		).toContain('必须作为完整路径段出现一次');
+		expect(
+			translateValidationDetail(
+				'rules.sources[0].url: must contain {auth_key} at most once'
+			)
+		).toContain('最多出现一次');
+		expect(
+			translateValidationDetail(
+				'rules.sources[0].url: must not contain braces other than the {auth_key} placeholder'
+			)
+		).toContain('以外的花括号');
+		expect(
+			translateValidationDetail(
+				'rules.sources[0].url: query must not carry credential/secret parameters; use rules.sources[0].auth_key'
+			)
+		).toContain('查询参数不能携带凭据');
+		expect(
+			translateValidationDetail(
+				'rules.sources[0].auth_key: must be at most 4096 bytes'
+			)
+		).toContain('4096 字节');
 		expect(
 			translateValidationDetail(
 				'pcap.ring_budget_bytes: must be at least pcap.ring_file_bytes * pcap.ring_max_files (33554432)'

@@ -274,8 +274,8 @@
 				“This product includes GeoLite Data created by MaxMind, available from
 				https://www.maxmind.com”；DB-IP Lite 为 CC BY 4.0，需展示
 				<a class="underline hover:text-ink-2" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>。
-				规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch Feodo Tracker/SSLBL 为 CC0-1.0，
-				URLhaus 按 abuse.ch Terms of Use（公平使用，商业使用可能需订阅）。
+				规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch SSLBL cert 为 CC0-1.0，
+				URLhaus/ThreatFox 按 abuse.ch Terms of Use（公平使用，商业使用可能需订阅）。
 			</footer>
 		</div>
 	</div>
