@@ -632,6 +632,19 @@ fn rule_auth_key_secret(source: &str) -> String {
     format!("rules.sources.{source}.auth_key")
 }
 
+/// Read-only lookup of the active `auth_key` for one rule source name.
+///
+/// Used by read paths (for example rule version manifests) that may reference
+/// a source no longer present in the current configuration. This never writes
+/// to the active or pending secret directories.
+#[must_use]
+pub fn active_rule_source_auth_key(config: &Config, source_name: &str) -> Option<String> {
+    let store = SecretStore::for_config(config);
+    store
+        .read_active(&rule_auth_key_secret(source_name))
+        .filter(|value| !value.is_empty())
+}
+
 /// Whether a logical secret key may be imported through the `secrets` map.
 #[must_use]
 pub fn is_supported_secret_key(key: &str) -> bool {
@@ -702,10 +715,506 @@ pub fn sanitized_config(config: &Config) -> Config {
     let mut clone = config.clone();
     clone.storage.clickhouse.password.clear();
     for source in &mut clone.rules.sources {
+        let auth_key = source.auth_key.clone();
+        source.url = crate::config::sanitize_rule_source_url(&source.url, auth_key.as_deref());
         source.auth_key = None;
-        source.url = crate::config::sanitize_rule_url(&source.url);
     }
     clone
+}
+
+/// Literal secret values that must be masked in operator-facing snapshots,
+/// diffs and exports.
+///
+/// Normal configurations only ever contain `{auth_key}` templates and the
+/// sanitized form has no secret values at all. Legacy snapshots and diffs may
+/// still embed an `auth_key` literally in a rule-source URL; whenever an
+/// active secret for the same source exists, read paths replace that literal
+/// value in the URL path and query with `***`. URLs containing `{auth_key}`
+/// are never literal-masked, so a secret equal to a fixed template segment
+/// (`v2`, `files`, `exports`, `open`) cannot alter the template.
+///
+/// TOML redaction only uses each source's own secret (`by_source`); diffs use
+/// the source-block context when present and fall back to the shared value set
+/// only when no source can be identified. Values may be short or common
+/// (`rules`, `a`, `*`), so only rule-source URL fields and URL path/query text
+/// are touched; section names, keys, hosts, filesystem paths, comments and
+/// other fields stay intact.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SecretRedaction {
+    values: Vec<String>,
+    by_source: BTreeMap<String, String>,
+}
+
+fn rule_source_name_from_secret_key(key: &str) -> Option<&str> {
+    key.strip_prefix("rules.sources.")
+        .and_then(|rest| rest.strip_suffix(".auth_key"))
+        .filter(|name| !name.is_empty())
+}
+
+impl SecretRedaction {
+    fn from_parts(
+        by_source: BTreeMap<String, String>,
+        values: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for value in values.into_iter().chain(by_source.values().cloned()) {
+            if !value.is_empty() {
+                set.insert(value);
+            }
+        }
+        let mut values: Vec<String> = set.into_iter().collect();
+        // Longest first keeps path/query substring replacement deterministic.
+        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        Self { values, by_source }
+    }
+
+    /// Active secret values for `extra_keys` / `desired_keys`, the keys named
+    /// by `file_config`, and any literal secrets still present in
+    /// `file_config`.
+    pub(crate) fn for_config(
+        file_config: &Config,
+        extra_keys: &[String],
+        desired_keys: &[String],
+    ) -> Self {
+        let store = SecretStore::for_config(file_config);
+        let mut keys: BTreeSet<String> = BTreeSet::new();
+        keys.extend(extra_keys.iter().cloned());
+        keys.extend(desired_keys.iter().cloned());
+        keys.extend(secret_keys_from_config(file_config));
+        keys.insert(SECRET_CLICKHOUSE_PASSWORD.to_owned());
+        for source in &file_config.rules.sources {
+            keys.insert(rule_auth_key_secret(&source.name));
+        }
+        let mut values: Vec<String> = Vec::new();
+        let mut by_source: BTreeMap<String, String> = BTreeMap::new();
+        for key in &keys {
+            if let Some(value) = store.read_active(key)
+                && !value.is_empty()
+            {
+                if let Some(name) = rule_source_name_from_secret_key(key) {
+                    by_source
+                        .entry(name.to_owned())
+                        .or_insert_with(|| value.clone());
+                }
+                values.push(value);
+            }
+        }
+        if !file_config.storage.clickhouse.password.is_empty() {
+            values.push(file_config.storage.clickhouse.password.clone());
+        }
+        for source in &file_config.rules.sources {
+            if let Some(key) = source.auth_key.as_deref().filter(|key| !key.is_empty()) {
+                by_source
+                    .entry(source.name.clone())
+                    .or_insert_with(|| key.to_owned());
+                values.push(key.to_owned());
+            }
+        }
+        Self::from_parts(by_source, values)
+    }
+
+    /// Extend this redaction with the active values of `keys` (used for one
+    /// version row's `secret_keys`).
+    pub(crate) fn extend(&self, file_config: &Config, keys: &[String]) -> Self {
+        let store = SecretStore::for_config(file_config);
+        let mut values: Vec<String> = self.values.clone();
+        let mut by_source = self.by_source.clone();
+        for key in keys {
+            if let Some(value) = store.read_active(key)
+                && !value.is_empty()
+            {
+                if let Some(name) = rule_source_name_from_secret_key(key) {
+                    by_source
+                        .entry(name.to_owned())
+                        .or_insert_with(|| value.clone());
+                }
+                values.push(value);
+            }
+        }
+        Self::from_parts(by_source, values)
+    }
+
+    /// Mask literal secret values in the path/query of one URL.
+    ///
+    /// When `source` names a configured source, only that source's own secret
+    /// is used (and no fallback happens when it has none); `None` uses the
+    /// shared value set for diffs without source context. URLs containing
+    /// `{auth_key}` are left unchanged by the helper.
+    fn redact_url(&self, url: &str, source: Option<&str>) -> String {
+        match source {
+            Some(name) => self.by_source.get(name).map_or_else(
+                || url.to_owned(),
+                |secret| crate::config::redact_url_literal_secret(url, secret),
+            ),
+            None => crate::config::redact_url_literal_secrets(url, &self.values),
+        }
+    }
+
+    /// Redact literal legacy keys in rule-source `url` values of a TOML
+    /// document, using only the enclosing source block's own secret.
+    ///
+    /// Section headers, keys, comments, hosts, other fields and template URLs
+    /// are left untouched. Only canonical TOML emitted by `toml::to_string`
+    /// is rewritten: lines are matched as `[[rules.sources]]` array-table
+    /// blocks with single-line basic/literal `name`/`url` strings; non-canonical
+    /// forms (inline tables, multi-line strings, escaped keys) are not
+    /// rewritten. Production callers pass canonical serialization output (or
+    /// a stored snapshot that was parsed and re-serialized first).
+    pub(crate) fn redact_toml(&self, text: &str) -> String {
+        if text.is_empty() || (self.values.is_empty() && self.by_source.is_empty()) {
+            return text.to_owned();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut multiline = TomlMultiline::None;
+        let mut in_sources = false;
+        let mut source_name: Option<String> = None;
+        for line in text.split_inclusive('\n') {
+            let (body, newline) = split_line_ending(line);
+            let was_multiline = multiline != TomlMultiline::None;
+            let mut rewritten = None;
+            if !was_multiline {
+                let trimmed = body.trim_start();
+                if let Some(is_rules_sources) = table_header_kind(trimmed) {
+                    in_sources = is_rules_sources;
+                    source_name = None;
+                } else if in_sources && let Some(assignment) = parse_line_string_assignment(body) {
+                    if assignment.key == "name" {
+                        source_name = Some(assignment.content.to_owned());
+                    } else if assignment.key == "url" {
+                        // Strict per-source isolation: a block with no name or
+                        // no matching secret is left byte-for-byte unchanged.
+                        let redacted = source_name.as_deref().map_or_else(
+                            || assignment.content.to_owned(),
+                            |name| self.redact_url(assignment.content, Some(name)),
+                        );
+                        if redacted != assignment.content {
+                            let mut line_out = String::with_capacity(body.len());
+                            line_out.push_str(&body[..assignment.content_start]);
+                            line_out.push_str(&redacted);
+                            line_out.push_str(&body[assignment.content_end..]);
+                            rewritten = Some(line_out);
+                        }
+                    }
+                }
+            }
+            scan_toml_multiline(body, &mut multiline);
+            match rewritten {
+                Some(line) => out.push_str(&line),
+                None => out.push_str(body),
+            }
+            out.push_str(newline);
+        }
+        out
+    }
+
+    /// Redact credential-bearing URLs in a stored diff line-by-line. Legacy
+    /// diffs could contain rule source URLs before URL sanitization was added.
+    /// Only URL tokens are rewritten. The source-block context (`+`, `-` or
+    /// context-space prefixes) selects that source's own secret; lines with no
+    /// identifiable source fall back to the shared value set, still limited to
+    /// non-template URL paths and queries.
+    pub(crate) fn redact_diff(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut old_context = DiffSourceContext::default();
+        let mut new_context = DiffSourceContext::default();
+        for line in text.split_inclusive('\n') {
+            let (body, newline) = split_line_ending(line);
+            let (prefix, content) = diff_line_prefix(body);
+            match prefix {
+                Some('-') => old_context.apply(content),
+                Some('+') => new_context.apply(content),
+                Some(' ') => {
+                    old_context.apply(content);
+                    new_context.apply(content);
+                }
+                _ => {}
+            }
+            let source = match prefix {
+                Some('-') => old_context.known_source(),
+                Some('+') | Some(' ') => new_context.known_source(),
+                _ => None,
+            };
+            out.push_str(&self.redact_url_tokens(body, source));
+            out.push_str(newline);
+        }
+        out
+    }
+
+    fn redact_url_tokens(&self, line: &str, source: Option<&str>) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        loop {
+            let http = rest.find("http://");
+            let https = rest.find("https://");
+            let index = match (http, https) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (Some(left), None) => Some(left),
+                (None, Some(right)) => Some(right),
+                (None, None) => None,
+            };
+            let Some(index) = index else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..index]);
+            let after = &rest[index..];
+            let end = after
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'))
+                .unwrap_or(after.len());
+            let token = &after[..end];
+            let sanitized = crate::config::sanitize_rule_url(token);
+            out.push_str(&self.redact_url(&sanitized, source));
+            rest = &after[end..];
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default)]
+struct DiffSourceContext {
+    in_sources: bool,
+    source_name: Option<String>,
+}
+
+impl DiffSourceContext {
+    fn apply(&mut self, content: &str) {
+        let trimmed = content.trim_start();
+        if let Some(is_rules_sources) = table_header_kind(trimmed) {
+            self.in_sources = is_rules_sources;
+            self.source_name = None;
+        } else if self.in_sources
+            && let Some(assignment) = parse_line_string_assignment(content)
+            && assignment.key == "name"
+        {
+            self.source_name = Some(assignment.content.to_owned());
+        }
+    }
+
+    fn known_source(&self) -> Option<&str> {
+        if self.in_sources {
+            self.source_name.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+fn diff_line_prefix(body: &str) -> (Option<char>, &str) {
+    if body.starts_with("--- ") || body.starts_with("+++ ") {
+        return (None, body);
+    }
+    match body.as_bytes().first() {
+        Some(b'+') => (Some('+'), &body[1..]),
+        Some(b'-') => (Some('-'), &body[1..]),
+        Some(b' ') => (Some(' '), &body[1..]),
+        _ => (None, body),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlMultiline {
+    None,
+    Basic,
+    Literal,
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+/// Return `Some(true)` only for the `[[rules.sources]]` array-table header,
+/// `Some(false)` for any other table header, and `None` for non-headers.
+fn table_header_kind(trimmed: &str) -> Option<bool> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let (name, rest) = if let Some(inner) = trimmed.strip_prefix("[[") {
+        let end = inner.find("]]")?;
+        (&inner[..end], &inner[end + 2..])
+    } else {
+        let inner = trimmed.strip_prefix('[')?;
+        let end = inner.find(']')?;
+        (&inner[..end], &inner[end + 1..])
+    };
+    let trailing = rest.trim_start();
+    if !(trailing.is_empty() || trailing.starts_with('#')) {
+        return None;
+    }
+    Some(name == "rules.sources" && trimmed.starts_with("[[rules.sources]]"))
+}
+
+struct TomlStringAssignment<'a> {
+    key: &'a str,
+    content: &'a str,
+    content_start: usize,
+    content_end: usize,
+}
+
+/// Parse a top-level `name = "..."` / `url = "..."` / single-quoted assignment
+/// on one line. Multi-line strings and non-string values are skipped.
+fn parse_line_string_assignment(body: &str) -> Option<TomlStringAssignment<'_>> {
+    let indent = body.len() - body.trim_start().len();
+    let trimmed = &body[indent..];
+    let eq = trimmed.find('=')?;
+    let key = trimmed[..eq].trim();
+    if key != "name" && key != "url" {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let mut cursor = indent + eq + 1;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    let quote = *bytes.get(cursor)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    if bytes.get(cursor..cursor + 3) == Some(&[quote, quote, quote][..]) {
+        return None;
+    }
+    let content_start = cursor + 1;
+    let mut index = content_start;
+    if quote == b'"' {
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => {
+                    return Some(TomlStringAssignment {
+                        key,
+                        content: &body[content_start..index],
+                        content_start,
+                        content_end: index,
+                    });
+                }
+                _ => index += 1,
+            }
+        }
+    } else {
+        while index < bytes.len() {
+            if bytes[index] == b'\'' {
+                return Some(TomlStringAssignment {
+                    key,
+                    content: &body[content_start..index],
+                    content_start,
+                    content_end: index,
+                });
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Track whether the following line starts inside a TOML multi-line string.
+fn scan_toml_multiline(line: &str, state: &mut TomlMultiline) {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match *state {
+            TomlMultiline::Basic => {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index..].starts_with(b"\"\"\"") {
+                    *state = TomlMultiline::None;
+                    index += 3;
+                    continue;
+                }
+                index += 1;
+            }
+            TomlMultiline::Literal => {
+                if bytes[index..].starts_with(b"'''") {
+                    *state = TomlMultiline::None;
+                    index += 3;
+                    continue;
+                }
+                index += 1;
+            }
+            TomlMultiline::None => match bytes[index] {
+                b'#' => break,
+                b'"' if bytes[index..].starts_with(b"\"\"\"") => {
+                    *state = TomlMultiline::Basic;
+                    index += 3;
+                }
+                b'\'' if bytes[index..].starts_with(b"'''") => {
+                    *state = TomlMultiline::Literal;
+                    index += 3;
+                }
+                b'"' => {
+                    index += 1;
+                    while index < bytes.len() {
+                        if bytes[index] == b'\\' {
+                            index += 2;
+                            continue;
+                        }
+                        if bytes[index] == b'"' {
+                            index += 1;
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+                b'\'' => {
+                    index += 1;
+                    while index < bytes.len() && bytes[index] != b'\'' {
+                        index += 1;
+                    }
+                    if index < bytes.len() {
+                        index += 1;
+                    }
+                }
+                _ => index += 1,
+            },
+        }
+    }
+}
+
+/// Secret keys recorded in `settings_desired`, used as display redaction
+/// context alongside the active store.
+async fn desired_secret_keys(pool: &SqlitePool) -> Vec<String> {
+    desired_row_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, keys)| keys)
+        .unwrap_or_default()
+}
+
+/// Build a display redaction context from the file config, the active secret
+/// store, the current desired keys and extra logical keys.
+async fn secret_redaction_for_pool(
+    pool: &SqlitePool,
+    file_config: &Config,
+    extra_keys: &[String],
+) -> SecretRedaction {
+    let desired_keys = desired_secret_keys(pool).await;
+    SecretRedaction::for_config(file_config, extra_keys, &desired_keys)
+}
+
+/// Sanitized TOML with known active/literal secret values masked, for backup
+/// config copies and other operator-facing exports.
+pub(crate) fn sanitized_toml_redacted(
+    file_config: &Config,
+    extra_keys: &[String],
+) -> Result<String, SettingsError> {
+    let redaction = SecretRedaction::for_config(file_config, extra_keys, extra_keys);
+    Ok(redaction.redact_toml(&sanitized_toml(file_config)?))
+}
+
+fn redact_version_record(mut record: VersionRecord, redaction: &SecretRedaction) -> VersionRecord {
+    record.diff = redaction.redact_diff(&record.diff);
+    record.config_toml = record
+        .config_toml
+        .take()
+        .map(|toml| redaction.redact_toml(&toml));
+    record
 }
 
 /// Serialise the non-secret form of `config` to TOML.
@@ -803,7 +1312,7 @@ fn table_has_leaf(table: &toml::Table) -> bool {
     })
 }
 
-fn sanitize_snapshot_toml(raw: &str) -> String {
+fn sanitize_snapshot_toml(raw: &str, redaction: &SecretRedaction) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
@@ -820,52 +1329,14 @@ fn sanitize_snapshot_toml(raw: &str) -> String {
     toml::from_str::<Config>(raw)
         .ok()
         .and_then(|config| sanitized_toml(&config).ok())
+        .map(|toml| redaction.redact_toml(&toml))
         .unwrap_or_default()
 }
 
 /// Redact credential-bearing URLs in a stored diff line-by-line. Legacy diffs
 /// could contain rule source URLs before URL sanitization was added.
-fn sanitize_diff_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.split_inclusive('\n') {
-        let (body, newline) = match line.strip_suffix('\n') {
-            Some(body) => (body, true),
-            None => (line, false),
-        };
-        out.push_str(&sanitize_urls_in_line(body));
-        if newline {
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn sanitize_urls_in_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    loop {
-        let http = rest.find("http://");
-        let https = rest.find("https://");
-        let index = match (http, https) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(left), None) => Some(left),
-            (None, Some(right)) => Some(right),
-            (None, None) => None,
-        };
-        let Some(index) = index else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..index]);
-        let after = &rest[index..];
-        let end = after
-            .find(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\\')
-            .unwrap_or(after.len());
-        let url = &after[..end];
-        out.push_str(&crate::config::sanitize_rule_url(url));
-        rest = &after[end..];
-    }
-    out
+fn sanitize_diff_text(raw: &str, redaction: &SecretRedaction) -> String {
+    redaction.redact_diff(raw)
 }
 
 fn parse_sanitized_config(toml: &str) -> Result<Config, SettingsError> {
@@ -2870,7 +3341,8 @@ async fn ensure_initialized(
             }
         }
     };
-    let toml = sanitized_toml(file_config)?;
+    let redaction = SecretRedaction::for_config(file_config, &keys, &keys);
+    let toml = redaction.redact_toml(&sanitized_toml(file_config)?);
     let keys_json = encode_secret_keys(&keys)?;
     let inserted = sqlx::query(
         "INSERT INTO settings_desired (id, config_toml, secret_keys, updated_by, updated_at) \
@@ -2929,7 +3401,8 @@ async fn read_desired_effective(
 ) -> Result<(Config, String, Vec<String>), SettingsError> {
     let Some((toml, keys)) = desired_row_optional(pool).await? else {
         let keys = secret_keys_from_config(file_config);
-        let toml = sanitized_toml(file_config)?;
+        let redaction = SecretRedaction::for_config(file_config, &keys, &keys);
+        let toml = redaction.redact_toml(&sanitized_toml(file_config)?);
         return Ok((file_config.clone(), toml, keys));
     };
     let store = SecretStore::for_config(file_config);
@@ -2938,13 +3411,23 @@ async fn read_desired_effective(
     if let Err(err) = config.validate() {
         return Err(config_validation_error(err));
     }
-    let canonical_toml = sanitized_toml(&config)?;
+    let redaction = SecretRedaction::for_config(file_config, &keys, &keys);
+    let canonical_toml = redaction.redact_toml(&sanitized_toml(&config)?);
     Ok((config, canonical_toml, keys))
+}
+
+fn row_secret_keys(row: &sqlx::sqlite::SqliteRow) -> Vec<String> {
+    row.try_get::<Option<String>, _>("secret_keys")
+        .ok()
+        .flatten()
+        .map(|raw| parse_secret_keys(Some(&raw)))
+        .unwrap_or_default()
 }
 
 fn version_from_row(
     row: &sqlx::sqlite::SqliteRow,
     include_snapshot: bool,
+    redaction: Option<&SecretRedaction>,
 ) -> Result<VersionRecord, SettingsError> {
     let text = |name: &str| -> Result<String, SettingsError> {
         row.try_get::<String, _>(name)
@@ -2959,13 +3442,15 @@ fn version_from_row(
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
+    let empty = SecretRedaction::default();
+    let redaction = redaction.unwrap_or(&empty);
     Ok(VersionRecord {
         id: text("id")?,
         version: row
             .try_get::<i64, _>("version")
             .map_err(|err| internal(format!("cannot decode config_versions.version: {err}")))?,
         status: text("status")?,
-        diff: sanitize_diff_text(&text("diff")?),
+        diff: sanitize_diff_text(&text("diff")?, redaction),
         actor_id: optional("actor_id")?,
         actor_username: optional("actor_username").unwrap_or(None),
         created_at: text("created_at")?,
@@ -2977,7 +3462,7 @@ fn version_from_row(
             .ok()
             .flatten(),
         config_toml: if include_snapshot {
-            optional("config_toml")?.map(|raw| sanitize_snapshot_toml(&raw))
+            optional("config_toml")?.map(|raw| sanitize_snapshot_toml(&raw, redaction))
         } else {
             None
         },
@@ -2998,7 +3483,7 @@ async fn latest_applied_row(pool: &SqlitePool) -> Result<Option<VersionRecord>, 
     .await
     .map_err(|err| internal(format!("cannot read config_versions: {err}")))?;
     row.as_ref()
-        .map(|row| version_from_row(row, true))
+        .map(|row| version_from_row(row, true, None))
         .transpose()
 }
 
@@ -3013,13 +3498,15 @@ async fn latest_any_applied_row(pool: &SqlitePool) -> Result<Option<VersionRecor
     .await
     .map_err(|err| internal(format!("cannot read config_versions: {err}")))?;
     row.as_ref()
-        .map(|row| version_from_row(row, true))
+        .map(|row| version_from_row(row, true, None))
         .transpose()
 }
 
-/// List recent configuration versions, newest first.
+/// List recent configuration versions, newest first, with legacy literal
+/// secrets masked from diffs and snapshots.
 pub async fn list_versions(
     pool: &SqlitePool,
+    file_config: &Config,
     limit: u32,
 ) -> Result<Vec<VersionRecord>, SettingsError> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3031,13 +3518,23 @@ pub async fn list_versions(
     .fetch_all(pool)
     .await
     .map_err(|err| internal(format!("cannot read config_versions: {err}")))?;
+    let base = secret_redaction_for_pool(pool, file_config, &[]).await;
     rows.iter()
-        .map(|row| version_from_row(row, false))
+        .map(|row| {
+            let keys = row_secret_keys(row);
+            let redaction = base.extend(file_config, &keys);
+            version_from_row(row, false, Some(&redaction))
+        })
         .collect()
 }
 
-/// Read one configuration version, including its non-secret snapshot.
-pub async fn get_version(pool: &SqlitePool, version: i64) -> Result<VersionRecord, SettingsError> {
+/// Read one configuration version, including its non-secret snapshot, with
+/// legacy literal secrets masked using the active secret store.
+pub async fn get_version(
+    pool: &SqlitePool,
+    file_config: &Config,
+    version: i64,
+) -> Result<VersionRecord, SettingsError> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {VERSION_COLUMNS} FROM config_versions v \
          LEFT JOIN users u ON u.id = v.actor_id \
@@ -3048,7 +3545,26 @@ pub async fn get_version(pool: &SqlitePool, version: i64) -> Result<VersionRecor
     .await
     .map_err(|err| internal(format!("cannot read config_versions: {err}")))?
     .ok_or_else(|| SettingsError::NotFound(format!("configuration version {version} not found")))?;
-    version_from_row(&row, true)
+    let keys = row_secret_keys(&row);
+    let base = secret_redaction_for_pool(pool, file_config, &[]).await;
+    let redaction = base.extend(file_config, &keys);
+    version_from_row(&row, true, Some(&redaction))
+}
+
+/// Raw version read for rollback/apply internals that must preserve a legacy
+/// literal-path URL for the restored runtime configuration.
+async fn get_version_raw(pool: &SqlitePool, version: i64) -> Result<VersionRecord, SettingsError> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {VERSION_COLUMNS} FROM config_versions v \
+         LEFT JOIN users u ON u.id = v.actor_id \
+         WHERE v.version = ?"
+    )))
+    .bind(version)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| internal(format!("cannot read config_versions: {err}")))?
+    .ok_or_else(|| SettingsError::NotFound(format!("configuration version {version} not found")))?;
+    version_from_row(&row, true, None)
 }
 
 // --- desired-state patch --------------------------------------------------
@@ -3363,7 +3879,8 @@ fn apply_patch(
                 .ok_or_else(|| invalid_field(&field, "unknown rule source"))?;
             if raw != SECRET_MASK
                 && !raw.is_empty()
-                && let Err(message) = crate::config::validate_rule_auth_key_value(raw)
+                && let Err(message) =
+                    crate::config::validate_rule_auth_key_value_for_url(raw, &source.url)
             {
                 return Err(invalid_field(&field, message));
             }
@@ -3697,7 +4214,14 @@ async fn apply_locked(
     let (candidate, candidate_toml, candidate_keys) =
         read_desired_effective(pool, file_config, true).await?;
 
-    let baseline = latest_applied_row(pool).await?;
+    let baseline_raw = latest_applied_row(pool).await?;
+    let mut baseline_redaction_keys = candidate_keys.clone();
+    if let Some(record) = &baseline_raw {
+        baseline_redaction_keys.extend(record.secret_keys.clone());
+    }
+    let baseline_redaction =
+        secret_redaction_for_pool(pool, file_config, &baseline_redaction_keys).await;
+    let baseline = baseline_raw.map(|record| redact_version_record(record, &baseline_redaction));
     let (baseline_toml, baseline_keys) = match baseline.as_ref().filter(|record| {
         record
             .config_toml
@@ -3709,7 +4233,7 @@ async fn apply_locked(
             record.secret_keys.clone(),
         ),
         None => (
-            sanitized_toml(file_config)?,
+            baseline_redaction.redact_toml(&sanitized_toml(file_config)?),
             secret_keys_from_config(file_config),
         ),
     };
@@ -3744,7 +4268,7 @@ pub async fn rollback(
     let _guard = SETTINGS_LOCK.lock().await;
     let store = SecretStore::for_config(file_config);
     ensure_initialized(pool, file_config, &store).await?;
-    let target = get_version(pool, version).await?;
+    let target = get_version_raw(pool, version).await?;
     if !matches!(target.status.as_str(), "applied" | "superseded") {
         return Err(SettingsError::Conflict(format!(
             "configuration version {version} is {} and cannot be rolled back to",
@@ -4001,10 +4525,23 @@ pub async fn import_config(
                 format!("unsupported secret key {key:?}"),
             ));
         }
+        let source_url = key
+            .strip_prefix("rules.sources.")
+            .and_then(|rest| rest.strip_suffix(".auth_key"))
+            .and_then(|name| {
+                parsed
+                    .rules
+                    .sources
+                    .iter()
+                    .find(|source| source.name == name)
+            })
+            .map(|source| source.url.as_str())
+            .unwrap_or_default();
         if key != SECRET_CLICKHOUSE_PASSWORD
             && raw != SECRET_MASK
             && !raw.is_empty()
-            && let Err(message) = crate::config::validate_rule_auth_key_value(raw)
+            && let Err(message) =
+                crate::config::validate_rule_auth_key_value_for_url(raw, source_url)
         {
             return Err(invalid_field("secrets", message));
         }
@@ -4092,7 +4629,8 @@ pub async fn export_current(
         && let Some(raw) = record.config_toml.as_deref()
         && let Ok(config) = parse_stored_config(raw)
     {
-        let toml = export_toml(&config, &record.secret_keys)?;
+        let redaction = secret_redaction_for_pool(pool, file_config, &record.secret_keys).await;
+        let toml = redaction.redact_toml(&export_toml(&config, &record.secret_keys)?);
         return Ok(SettingsExport {
             format: "sentinel-settings/v1".to_owned(),
             exported_at: timestamp(),
@@ -4102,7 +4640,8 @@ pub async fn export_current(
         });
     }
     let (desired, _toml, keys) = read_desired_effective(pool, file_config, true).await?;
-    let toml = export_toml(&desired, &keys)?;
+    let redaction = secret_redaction_for_pool(pool, file_config, &keys).await;
+    let toml = redaction.redact_toml(&export_toml(&desired, &keys)?);
     Ok(SettingsExport {
         format: "sentinel-settings/v1".to_owned(),
         exported_at: timestamp(),
@@ -4129,7 +4668,14 @@ async fn snapshot_from_pool(
     runtime: Option<&SettingsRuntime>,
 ) -> Result<SettingsSnapshot, SettingsError> {
     let (desired, toml, keys) = read_desired_effective(pool, file_config, true).await?;
-    let applied = latest_applied_row(pool).await?;
+    let applied_raw = latest_applied_row(pool).await?;
+    let mut applied_redaction_keys = keys.clone();
+    if let Some(record) = &applied_raw {
+        applied_redaction_keys.extend(record.secret_keys.clone());
+    }
+    let applied_redaction =
+        secret_redaction_for_pool(pool, file_config, &applied_redaction_keys).await;
+    let applied = applied_raw.map(|record| redact_version_record(record, &applied_redaction));
     let applied_version = applied.as_ref().map(|record| record.version);
     let (baseline_toml, baseline_keys) = match applied.as_ref().filter(|record| {
         record
@@ -4142,7 +4688,7 @@ async fn snapshot_from_pool(
             record.secret_keys.clone(),
         ),
         None => (
-            sanitized_toml(file_config)?,
+            applied_redaction.redact_toml(&sanitized_toml(file_config)?),
             secret_keys_from_config(file_config),
         ),
     };
@@ -4642,6 +5188,309 @@ mod tests {
         assert!(config.rules.sources[0].auth_key.is_none());
         assert!(keys.is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apply_patch_validates_placeholder_source_auth_keys_as_path_segments() {
+        let (mut config, root) = temp_config("patch-placeholder-key");
+        let source_name = config.rules.sources[0].name.clone();
+        config.rules.sources[0].url =
+            "https://example.test/v2/exports/{auth_key}/feed.rules".to_owned();
+        let key = rule_auth_key_secret(&source_name);
+
+        let mut actions = Vec::new();
+        let mut keys = Vec::new();
+        for invalid in [
+            "bad/key",
+            "bad?key",
+            "bad#key",
+            "bad%20key",
+            "bad key",
+            "中文",
+        ] {
+            let patch = SettingsPatch {
+                rule_source_auth_keys: Some(BTreeMap::from([(
+                    source_name.clone(),
+                    invalid.to_owned(),
+                )])),
+                ..SettingsPatch::default()
+            };
+            let err = apply_patch(&mut config, &patch, &mut actions, &mut keys).unwrap_err();
+            match err {
+                SettingsError::InvalidField { field, message } => {
+                    assert_eq!(field, format!("rule_source_auth_keys.{source_name}"));
+                    assert!(!message.contains(invalid), "{message}");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+            assert!(config.rules.sources[0].auth_key.is_none());
+        }
+
+        let patch = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(
+                source_name.clone(),
+                "good-key_1.~".to_owned(),
+            )])),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &patch, &mut actions, &mut keys).unwrap();
+        assert_eq!(
+            config.rules.sources[0].auth_key.as_deref(),
+            Some("good-key_1.~")
+        );
+        assert_eq!(keys, vec![key.clone()]);
+        assert_eq!(
+            actions,
+            vec![SecretAction::Set {
+                key: key.clone(),
+                value: "good-key_1.~".to_owned(),
+            }]
+        );
+
+        let mut actions = Vec::new();
+        let keep = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(
+                source_name.clone(),
+                SECRET_MASK.to_owned(),
+            )])),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &keep, &mut actions, &mut keys).unwrap();
+        assert_eq!(
+            config.rules.sources[0].auth_key.as_deref(),
+            Some("good-key_1.~")
+        );
+        assert!(actions.is_empty());
+
+        let clear = SettingsPatch {
+            rule_source_auth_keys: Some(BTreeMap::from([(source_name, String::new())])),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &clear, &mut actions, &mut keys).unwrap();
+        assert!(config.rules.sources[0].auth_key.is_none());
+        assert!(keys.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sanitized_config_redacts_literal_auth_keys_and_keeps_placeholder() {
+        let (mut config, root) = temp_config("sanitize-source-url");
+        config.rules.sources[0].url =
+            "https://example.test/literal-key/feed.rules?format=rules".to_owned();
+        config.rules.sources[0].auth_key = Some("literal-key".to_owned());
+        config.rules.sources[1].url =
+            "https://example.test/v2/exports/{auth_key}/feed.rules".to_owned();
+        config.rules.sources[1].auth_key = Some("auth_key".to_owned());
+
+        let sanitized = sanitized_config(&config);
+        assert_eq!(
+            sanitized.rules.sources[0].url,
+            "https://example.test/***/feed.rules?format=rules"
+        );
+        assert!(sanitized.rules.sources[0].auth_key.is_none());
+        assert_eq!(
+            sanitized.rules.sources[1].url,
+            "https://example.test/v2/exports/{auth_key}/feed.rules"
+        );
+        assert!(sanitized.rules.sources[1].auth_key.is_none());
+        let toml = sanitized_toml(&config).unwrap();
+        assert!(!toml.contains("literal-key"), "{toml}");
+        assert!(toml.contains("{auth_key}"), "{toml}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn secret_redaction_uses_each_source_secret_and_masks_url_path_query_literals() {
+        let mut by_source = BTreeMap::new();
+        by_source.insert("legacy".to_owned(), "rules".to_owned());
+        by_source.insert("short-a".to_owned(), "a".to_owned());
+        by_source.insert("star".to_owned(), "*".to_owned());
+        by_source.insert("template-v2".to_owned(), "v2".to_owned());
+        by_source.insert("template-open".to_owned(), "open".to_owned());
+        let redaction = SecretRedaction::from_parts(
+            by_source,
+            ["rules", "sentinel", "a", "*", "***"].map(str::to_owned),
+        );
+        let toml = r#"[rules]
+enabled = false
+
+[[rules.sources]]
+name = "et/open"
+url = "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz"
+format = "tar.gz"
+
+[[rules.sources]]
+name = "rules"
+url = "https://example.test/v2/exports/{auth_key}/feed.rules"
+format = "rules"
+
+[[rules.sources]]
+name = "legacy"
+# url = "https://example.test/rules/comment.rules"
+url = "https://example.test/rules/a/feed.rules?format=rules"
+format = "rules"
+
+[[rules.sources]]
+name = "short-a"
+url = "https://example.test/a/b/feed.rules?x=a"
+format = "rules"
+
+[[rules.sources]]
+name = "star"
+url = 'https://example.test/*/feed*.rules?x=*&y=***'
+format = "rules"
+
+[[rules.sources]]
+name = "unmapped"
+url = "https://example.test/sentinel/feed.rules?format=sentinel"
+format = "rules"
+
+[[rules.sources]]
+name = "template-v2"
+url = "https://example.test/v2/files/exports/{auth_key}/feed.rules"
+format = "rules"
+
+[[rules.sources]]
+name = "template-open"
+url = "https://example.test/v2/files/exports/{auth_key}/feed.rules?format=open"
+format = "rules"
+
+[storage.clickhouse]
+url = "https://example.test/rules/clickhouse"
+password = "rules"
+
+[paths]
+data_dir = "/var/lib/sentinel"
+
+[notes]
+multiline = """
+url = "https://example.test/rules/multiline.rules"
+"""
+"#;
+        let redacted = redaction.redact_toml(toml);
+        let parsed: toml::Table = toml::from_str(&redacted).expect("redacted TOML must parse");
+        assert!(parsed.contains_key("rules"));
+        let sources = parsed["rules"]["sources"].as_array().unwrap();
+        let url_of = |name: &str| {
+            sources
+                .iter()
+                .find(|source| source["name"].as_str() == Some(name))
+                .unwrap()["url"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            url_of("et/open"),
+            "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz",
+            "a source without its own secret must not be rewritten by other secrets"
+        );
+        assert_eq!(
+            url_of("rules"),
+            "https://example.test/v2/exports/{auth_key}/feed.rules"
+        );
+        assert_eq!(
+            url_of("legacy"),
+            "https://example.test/***/a/feed.***?format=***",
+            "only the legacy source's own secret masks path/query substrings"
+        );
+        assert_eq!(
+            url_of("short-a"),
+            "https://example.test/***/b/feed.rules?x=***"
+        );
+        assert_eq!(
+            url_of("star"),
+            "https://example.test/***/feed***.rules?x=***&y=***",
+            "existing *** must not grow"
+        );
+        assert_eq!(
+            url_of("unmapped"),
+            "https://example.test/sentinel/feed.rules?format=sentinel",
+            "shared/other values must not touch a source with no own secret"
+        );
+        assert_eq!(
+            url_of("template-v2"),
+            "https://example.test/v2/files/exports/{auth_key}/feed.rules"
+        );
+        assert_eq!(
+            url_of("template-open"),
+            "https://example.test/v2/files/exports/{auth_key}/feed.rules?format=open",
+            "template URLs keep fixed segments and benign query verbatim"
+        );
+        assert_eq!(parsed["rules"]["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            parsed["storage"]["clickhouse"]["url"].as_str(),
+            Some("https://example.test/rules/clickhouse")
+        );
+        assert_eq!(
+            parsed["paths"]["data_dir"].as_str(),
+            Some("/var/lib/sentinel")
+        );
+        assert!(
+            redacted.contains("# url = \"https://example.test/rules/comment.rules\""),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("url = \"https://example.test/rules/multiline.rules\""),
+            "{redacted}"
+        );
+        assert!(redacted.contains("name = \"rules\""), "{redacted}");
+        assert!(redacted.contains("format = \"rules\""), "{redacted}");
+
+        let diff = redaction.redact_diff(concat!(
+            "--- applied\n",
+            "+++ desired\n",
+            "-rules.sources[0].url = \"https://example.test/rules/feed.rules\"\n",
+            "+url = \"https://example.test/{auth_key}/feed.rules\"\n",
+            "-# secret rules.sources.legacy.auth_key: configured\n",
+            "+[rules]\n",
+            "+data_dir = \"/var/lib/sentinel\"\n",
+            " [[rules.sources]]\n",
+            " name = \"legacy\"\n",
+            "-url = \"https://example.test/rules/feed.rules?format=rules\"\n",
+            "+url = \"https://example.test/v2/exports/{auth_key}/feed.rules\"\n",
+            " [[rules.sources]]\n",
+            " name = \"et/open\"\n",
+            " url = \"https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz\"\n",
+            "-[[rules.sources]]\n",
+            "-name = \"short-a\"\n",
+            "-url = \"https://example.test/a/feed.rules?x=a\"\n",
+            "+[[rules.sources]]\n",
+            "+name = \"legacy\"\n",
+            "+url = \"https://example.test/rules/feed.rules?format=rules\"\n",
+        ));
+        assert!(
+            diff.contains("-rules.sources[0].url = \"https://example.test/***/feed.***\""),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("+url = \"https://example.test/{auth_key}/feed.rules\""),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("-# secret rules.sources.legacy.auth_key: configured"),
+            "{diff}"
+        );
+        assert!(diff.contains("+[rules]\n"), "{diff}");
+        assert!(diff.contains("+data_dir = \"/var/lib/sentinel\""), "{diff}");
+        assert!(
+            diff.contains("-url = \"https://example.test/***/feed.***?format=***\""),
+            "source context selects the legacy secret: {diff}"
+        );
+        assert!(
+            diff.contains(
+                " url = \"https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz\""
+            ),
+            "et/open has no own secret and must stay unchanged: {diff}"
+        );
+        assert!(
+            diff.contains("-url = \"https://example.test/***/feed.rules?x=***\""),
+            "old-side source context selects short-a: {diff}"
+        );
+        assert!(
+            diff.contains("+url = \"https://example.test/***/feed.***?format=***\""),
+            "new-side source context selects legacy: {diff}"
+        );
     }
 
     #[test]

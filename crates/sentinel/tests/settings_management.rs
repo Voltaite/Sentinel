@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use sentinel::auth::{self, AuthState, Role};
-use sentinel::config::Config;
+use sentinel::config::{Config, RuleSourceConfig, RuleSourceFormat};
 use sentinel::server::{AppState, WebSource, router};
 use sentinel::settings::{SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsRuntime};
 use sentinel::store::{ClickHouseStore, SqliteStore};
@@ -91,6 +91,10 @@ async fn test_app_with_clickhouse(
     if let Some(url) = clickhouse_url {
         config.storage.clickhouse.url = url;
     }
+    test_app_with_config(root, config).await
+}
+
+async fn test_app_with_config(root: TempRoot, config: Config) -> TestApp {
     let store = SqliteStore::connect(&config.storage.sqlite.path)
         .await
         .unwrap();
@@ -781,7 +785,14 @@ async fn apply_rule_source_auth_key_hides_value_everywhere() {
     let raw = response_text(response).await;
     assert!(!raw.contains(secret), "{raw}");
     let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(!detail["config_toml"].as_str().unwrap().contains("auth_key"));
+    let detail_toml = detail["config_toml"].as_str().unwrap();
+    assert!(!detail_toml.contains(secret), "{detail_toml}");
+    assert!(
+        !detail_toml
+            .lines()
+            .any(|line| line.trim_start().starts_with("auth_key")),
+        "{detail_toml}"
+    );
     assert!(
         detail["secret_keys"]
             .as_array()
@@ -806,7 +817,12 @@ async fn apply_rule_source_auth_key_hides_value_everywhere() {
     let generated =
         std::fs::read_to_string(test.root.path.join("data/generated/sentinel.toml")).unwrap();
     assert!(!generated.contains(secret), "{generated}");
-    assert!(!generated.contains("auth_key"), "{generated}");
+    assert!(
+        !generated
+            .lines()
+            .any(|line| line.trim_start().starts_with("auth_key")),
+        "{generated}"
+    );
 
     let desired_toml: String =
         sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
@@ -3450,7 +3466,7 @@ async fn import_rejects_url_credentials_and_source_collisions() {
 
     let colliding_names = base_toml
         .replace("name = \"et/open\"", "name = \"et.open\"")
-        .replace("name = \"abuse.ch/feodotracker\"", "name = \"et-open\"");
+        .replace("name = \"abuse.ch/sslbl-cert\"", "name = \"et-open\"");
     let response = admin_call(
         &test,
         &admin,
@@ -3964,4 +3980,367 @@ async fn pcap_api_keeps_runtime_flows_dir_until_restart() {
         .unwrap();
     assert_eq!(&bytes[..], b"pcap-data");
     server.abort();
+}
+
+#[tokio::test]
+async fn legacy_literal_auth_key_in_versions_diff_and_export_is_redacted_when_active() {
+    let test = test_app("legacy-redact", true).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let legacy_key = "legacy-literal-feed-key";
+    let unmatched_key = "unmatched-literal-key";
+    let version1_toml = format!(
+        "[[rules.sources]]\n\
+         name = \"legacy-feed\"\n\
+         url = \"https://example.test/{legacy_key}/feed.rules\"\n\
+         enabled = true\n\
+         format = \"rules\"\n\n\
+         [[rules.sources]]\n\
+         name = \"template-feed\"\n\
+         url = \"https://example.test/{{auth_key}}/feed.rules\"\n\
+         enabled = true\n\
+         format = \"rules\"\n"
+    );
+    let version1_diff = format!(
+        "--- applied\n+++ desired\n\
+         -rules.sources[0].url = \"https://example.test/{legacy_key}/feed.rules\"\n\
+         +rules.sources[0].url = \"https://example.test/{{auth_key}}/feed.rules\"\n"
+    );
+    let version2_toml = format!(
+        "[[rules.sources]]\n\
+         name = \"unmatched-feed\"\n\
+         url = \"https://example.test/{unmatched_key}/feed.rules\"\n\
+         enabled = true\n\
+         format = \"rules\"\n"
+    );
+    let version2_diff = format!(
+        "--- applied\n+++ desired\n\
+         -rules.sources[0].url = \"https://example.test/{unmatched_key}/feed.rules\"\n"
+    );
+    for (id, version, status, toml, diff, keys) in [
+        (
+            "cfg-legacy",
+            1,
+            "applied",
+            version1_toml.as_str(),
+            version1_diff.as_str(),
+            serde_json::json!(["rules.sources.legacy-feed.auth_key"]).to_string(),
+        ),
+        (
+            "cfg-unmatched",
+            2,
+            "rejected",
+            version2_toml.as_str(),
+            version2_diff.as_str(),
+            "[]".to_owned(),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO config_versions \
+             (id, version, diff, status, created_at, updated_at, config_toml, \
+              secret_keys, status_message, files, source_version) \
+             VALUES (?, ?, ?, ?, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z', \
+                     ?, ?, 'legacy test row', '[]', NULL)",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(diff)
+        .bind(status)
+        .bind(toml)
+        .bind(keys)
+        .execute(test.store.pool())
+        .await
+        .unwrap();
+    }
+    let secret_key = "rules.sources.legacy-feed.auth_key";
+    let secrets = SecretStore::for_config(&test.config);
+    secrets.set_pending(secret_key, Some(legacy_key)).unwrap();
+    let commit = secrets.commit(&[], &[secret_key.to_owned()]).unwrap();
+    commit.disarm();
+    secrets.discard_pending();
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/1",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(legacy_key), "{raw}");
+    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let detail_toml = detail["config_toml"].as_str().unwrap();
+    assert!(
+        detail_toml.contains("https://example.test/***/feed.rules"),
+        "{detail_toml}"
+    );
+    assert!(
+        detail_toml.contains("https://example.test/{auth_key}/feed.rules"),
+        "{detail_toml}"
+    );
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.test/***/feed.rules"),
+        "{}",
+        detail["diff"]
+    );
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.test/{auth_key}/feed.rules")
+    );
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions?limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(legacy_key), "{raw}");
+    let listed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        listed["items"][1]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.test/***/feed.rules")
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains(legacy_key), "{raw}");
+    let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(export["version"], 1);
+    let export_toml = export["config_toml"].as_str().unwrap();
+    assert!(
+        export_toml.contains("https://example.test/***/feed.rules"),
+        "{export_toml}"
+    );
+    assert!(
+        export_toml.contains("https://example.test/{auth_key}/feed.rules"),
+        "{export_toml}"
+    );
+
+    // A version whose source has no matching active secret keeps its literal
+    // path unchanged (nothing to mask).
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/2",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let toml = body["config_toml"].as_str().unwrap();
+    assert!(
+        toml.contains(&format!("https://example.test/{unmatched_key}/feed.rules")),
+        "{toml}"
+    );
+    assert!(
+        body["diff"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("https://example.test/{unmatched_key}/feed.rules")),
+        "{}",
+        body["diff"]
+    );
+}
+
+#[tokio::test]
+async fn short_or_common_secrets_keep_settings_toml_valid_and_only_mask_source_url_path_query() {
+    let et_url = "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz";
+    let template_url = "https://example.test/v2/files/exports/{auth_key}/feed.rules";
+    for secret in ["rules", "sentinel", "a", "*"] {
+        let masked_legacy = match secret {
+            "rules" => "https://example.test/***/feed.***?format=***",
+            "sentinel" => "https://example.test/***/feed.rules?format=rules",
+            "a" => "https://example.test/***/feed.rules?form***t=rules",
+            "*" => "https://example.test/***/feed.rules?format=rules",
+            other => panic!("unexpected secret {other}"),
+        };
+        for kind in ["clickhouse", "auth_key"] {
+            let tag = format!("short-redact-{kind}-{}", secret.replace('*', "star"));
+            let root = TempRoot::new(&tag);
+            let mut config = test_config(&root);
+            config.auth.require_auth = true;
+            config.rules.sources = vec![
+                RuleSourceConfig {
+                    name: "et/open".to_owned(),
+                    url: et_url.to_owned(),
+                    auth_key: None,
+                    enabled: true,
+                    format: RuleSourceFormat::TarGz,
+                },
+                RuleSourceConfig {
+                    name: "legacy-feed".to_owned(),
+                    url: format!("https://example.test/{secret}/feed.rules?format=rules"),
+                    auth_key: (kind == "auth_key").then(|| secret.to_owned()),
+                    enabled: true,
+                    format: RuleSourceFormat::Rules,
+                },
+                RuleSourceConfig {
+                    name: "template-feed".to_owned(),
+                    url: template_url.to_owned(),
+                    auth_key: Some("v2".to_owned()),
+                    enabled: true,
+                    format: RuleSourceFormat::Rules,
+                },
+            ];
+            if kind == "clickhouse" {
+                config.storage.clickhouse.password = secret.to_owned();
+            }
+            let test = test_app_with_config(root, config).await;
+            let (admin, csrf) = login(&test.app, "admin1").await;
+            let response =
+                admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{kind}/{secret}");
+            let raw = response_text(response).await;
+            let unmasked = format!("https://example.test/{secret}/feed.rules?format=rules");
+            assert!(!raw.contains(&unmasked), "{kind}/{secret}: {raw}");
+            let expected_legacy = if kind == "auth_key" {
+                masked_legacy
+            } else {
+                unmasked.as_str()
+            };
+
+            let check_toml = |label: &str, toml: &str| {
+                let parsed: toml::Table = toml::from_str(toml).unwrap_or_else(|err| {
+                    panic!("{kind}/{secret} {label} is invalid TOML: {err}\n{toml}")
+                });
+                toml::from_str::<Config>(toml).unwrap_or_else(|err| {
+                    panic!("{kind}/{secret} {label} is not a valid Config: {err}\n{toml}")
+                });
+                assert!(
+                    parsed.contains_key("rules"),
+                    "{kind}/{secret} {label}: {toml}"
+                );
+                assert!(
+                    toml.contains("[[rules.sources]]"),
+                    "{kind}/{secret} {label}: {toml}"
+                );
+                assert!(
+                    toml.contains(et_url),
+                    "{kind}/{secret} {label}: et-open URL changed: {toml}"
+                );
+                assert!(
+                    toml.contains("/var/lib/sentinel"),
+                    "{kind}/{secret} {label}: paths changed: {toml}"
+                );
+                assert!(
+                    toml.contains(expected_legacy),
+                    "{kind}/{secret} {label}: legacy URL not as expected ({expected_legacy}): {toml}"
+                );
+                assert!(
+                    toml.contains(template_url),
+                    "{kind}/{secret} {label}: template changed: {toml}"
+                );
+                if kind == "auth_key" {
+                    assert!(
+                        !toml.contains(&unmasked),
+                        "{kind}/{secret} {label}: unmasked literal remains: {toml}"
+                    );
+                } else {
+                    assert!(
+                        toml.contains(&unmasked),
+                        "{kind}/{secret} {label}: clickhouse password must not mask source URL: {toml}"
+                    );
+                }
+            };
+
+            let desired_toml: String =
+                sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+                    .fetch_one(test.store.pool())
+                    .await
+                    .unwrap();
+            check_toml("settings_desired", &desired_toml);
+
+            let response = admin_call(
+                &test,
+                &admin,
+                &csrf,
+                "GET",
+                "/api/v1/settings/versions/1",
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{kind}/{secret}");
+            let detail = body_json(response).await;
+            check_toml("version detail", detail["config_toml"].as_str().unwrap());
+            let diff = detail["diff"].as_str().unwrap();
+            assert!(
+                !diff.contains(&unmasked),
+                "{kind}/{secret} diff leaked: {diff}"
+            );
+            assert!(
+                !diff.contains("[***]") && !diff.contains("https://***."),
+                "{kind}/{secret} diff corrupted: {diff}"
+            );
+
+            let response =
+                admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{kind}/{secret}");
+            let export = body_json(response).await;
+            let export_toml = export["config_toml"].as_str().unwrap();
+            check_toml("export", export_toml);
+            if kind == "clickhouse" {
+                let parsed: toml::Table = toml::from_str(export_toml).unwrap();
+                assert_eq!(
+                    parsed["storage"]["clickhouse"]["password"].as_str(),
+                    Some("***"),
+                    "{secret}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn initialize_for_serve_seeds_desired_without_a_literal_path_key() {
+    let root = TempRoot::new("init-redact");
+    let mut config = test_config(&root);
+    let secret = "legacy-init-secret-key";
+    config.rules.sources = vec![RuleSourceConfig {
+        name: "legacy".to_owned(),
+        url: format!("https://example.test/{secret}/feed.rules"),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    }];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let secret_key = "rules.sources.legacy.auth_key";
+    let secrets = SecretStore::for_config(&config);
+    secrets.set_pending(secret_key, Some(secret)).unwrap();
+    let commit = secrets.commit(&[], &[secret_key.to_owned()]).unwrap();
+    commit.disarm();
+    secrets.discard_pending();
+
+    let _effective = sentinel::settings::initialize_for_serve(store.pool(), &config)
+        .await
+        .unwrap();
+    let desired: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(!desired.contains(secret), "{desired}");
+    assert!(
+        desired.contains("https://example.test/***/feed.rules"),
+        "{desired}"
+    );
 }

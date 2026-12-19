@@ -94,16 +94,20 @@
   失败规则超阈值回滚时都不写候选集，避免把没上线的 SID 带进富化。回滚成功
   后用上一版 `rules.jsonl` 再 upsert。已被上游删除的旧 SID 会在同一个 SQLite
   事务里随 upsert 一并删除（见下方补审收口一节）。
-- **abuse.ch Auth-Key 不进 URL**：`[[rules.sources]]` 用独立 `auth_key`
-  发送 `Auth-Key` 请求头；`SourceState`、`status.json`、manifest、
-  `rule_sources`/`rule_updates`、`--json` 和日志里的 URL 一律去掉 query（以及
-  `user:pass@`），只保留公开 URL。URL 里出现 `?auth-key=`/`?api_key=` 之类
-  参数会 warn。`RuleSourceConfig` 的 Debug 把 URL 脱敏、key 显示为 `***`；
-  `Serialize` 省略 `auth_key`，所以 `config check` 的回写不会带出 key。HTTP
-  自动重定向已关闭，改为手动最多 5 跳，只有同 scheme+host+port 才保留
-  `Auth-Key`；HTTP 错误 body 截到 200 字符并去掉 URL query。2026-10-21
-  起旧 URLhaus 导出返回 410，默认源仍指向旧地址；Feodo Tracker 从 CSV 转换，
-  SID 从 907000000 起按 IP 排序稳定分配。
+- **abuse.ch Auth-Key 不进 URL**：`[[rules.sources]]` 的 `auth_key` 兼容旧用法：
+  URL 无占位符时作为 `Auth-Key` 请求头发送（重定向手动最多 5 跳，仅同
+  scheme+host+port 保留）；v2 文件导出要求 key 在 URL 路径中，URL 模板支持
+  `{auth_key}` 占位符（完整路径段出现一次），仅在请求时于内存展开，展示与
+  持久化保留模板字面；未配置时源状态 `needs_auth_key` 并跳过（见文末切片）。
+  `SourceState`、`status.json`、manifest、`rule_sources`/`rule_updates`、`--json`
+  和日志里的 URL 一律去掉 query（以及 `user:pass@`），只保留公开 URL；query
+  含 `auth/key/token/secret/password/sig` 等敏感参数在更新时直接报错。
+  `RuleSourceConfig` 的 Debug 把 URL 脱敏、key 显示为 `***`；`Serialize` 省略
+  `auth_key`，所以 `config check` 的回写不会带出 key。HTTP 自动重定向已关闭，
+  改为手动最多 5 跳，只有同 scheme+host+port 才保留 `Auth-Key`；HTTP 错误 body
+  截到 200 字符并去掉 URL query。2026-10-21 起旧 URLhaus/ThreatFox 导出返回
+  410，默认源改为 v2 模板，不再指向旧地址；Feodo Tracker 从 CSV 转换，SID 从
+  907000000 起按 IP 排序稳定分配（已退出默认列表，`feodo-csv` 解析器保留）。
 - **Suricata 命令 socket 权限**：`suricata.command_socket` 默认
   `/var/run/suricata/suricata-command.socket`。探测方式是尝试连接：`NotFound`
   视为 Suricata 未运行（切换照常、下次启动生效）；权限错误/其他 IO 错误是
@@ -303,17 +307,29 @@
 
 - **重定向与 SSRF**：手动跟随重定向，每跳要求目标为 https（除非
   `rules.allow_insecure_http=true`），拒绝回环/私有/链路本地/ULA/未指定地址，
-  域名解析后再校验一次；`Auth-Key` 仍只对同 origin 发送。`rules.sources[].url`
-  的 query 含 `auth/key/token/secret/password/sig` 类参数在运行时直接报错并
-  提示改用 `auth_key`（尚未前移到配置校验）。
+  域名解析后再校验一次；`Auth-Key` 仍只对同 origin 发送。URL 模板中的
+  `{auth_key}` 占位符只在请求时于内存展开（展示/持久化保留模板字面）。
+  `rules.sources[].url` 的 query 含 `auth/key/token/secret/password/sig` 类参数
+  已在配置校验（`Config::validate`）和运行时双保险拒绝并提示改用 `auth_key`；
+  两处共用 `config::url_has_sensitive_query`（同样的 markers 与 percent-decode，
+  例如 `%61uth=` 同样被拒）。
 - **CH 写入超时与总预算**：`ClickHouseStore` 的查询/插入统一用
   `tokio::time::timeout(operation_timeout_ms)` 包住（迁移锁查询与
-  `insert_row` 都在内）；`run_update`/`run_rollback` 外层 15 分钟总预算，超时
-  先释放 `.lock` 再记失败。
+  `insert_row` 都在内）；`run_update` 外层 3 小时总预算（`UPDATE_BUDGET`），
+  `run_rollback` 外层 15 分钟总预算（`ROLLBACK_BUDGET`），超时先释放 `.lock`
+  再记失败。
 - **`rule_sids` 整集合一个 SQLite 事务**：upsert 与 stale SID 删除在同一次
   commit（原分块删已移除）。
 - **解压上限**：所有 tar 成员（含被跳过的）先按 header size 预检累计 512 MiB
   与 10000 成员上限，gzip 实际解压输出再由计数 reader 限制（单成员 64 MiB）。
+- **下载/校验超时**：单源下载超时 `DOWNLOAD_TIMEOUT` 默认 75 分钟；
+  `rules.check_timeout_ms` 默认 900000（15 分钟）。实测依据见文末切片。
+- **下载源宽松解析**：下载的 `rules` 与 `tar.gz` 内 `.rules` 逐行宽松解析，单条
+  畸形行跳过并在日志 warning 记录计数（最多保留前 3 条行错误，日志展示首条、
+  错误文本脱敏），有效规则保留；规则 header 含非 ASCII 视为畸形行跳过；`|xx|`
+  十六进制转义原样保留，CRLF、空行与注释行正常处理。本地 `overrides_dir` 的
+  `*.rules` 仍严格解析；空 payload 或全部行畸形得到无规则，仍按“空/无规则”失败
+  回退 last good；SID 冲突与 `min_rules_ratio` 语义不变。
 - **`--check` 真正只读**：`load_state(read_only=true)` 遇损坏状态文件只 warn 不
   改名 `.bad`；URL 变化只读路径不清缓存；不取锁、不写状态/CH/版本。
 - **`verify_current` 取非阻塞 `RulesLock`**，被占用就跳过记 debug；`run_update`
@@ -620,7 +636,7 @@
 - **desired 与版本表**：`settings_desired` 是单行（`id=1`）的脱敏 TOML（`config_toml`）、已配置密钥键名 JSON（`secret_keys`）与更新者/时间；首次 PATCH/导入/启动 seed 时从配置文件初始化（`ensure_initialized`），未初始化的 GET 直接以文件配置作为 desired 只读视图且不写库。`config_versions` 每次 apply/rollback/import 尝试递增 `version`：成功行 `status='applied'` 并把旧 `applied` 改为 `superseded`，成功后 `settings_desired` 对齐到该版本；校验/生成/提交失败记录 `status='rejected'`（`status_message` 为摘要），并把 `settings_desired` 与 pending secret 恢复到上一 applied 基线。版本行包含 `diff`、`config_toml`（脱敏快照）、`secret_keys`、`files`（路径+SHA-256）、`source_version`、`actor_id`/`actor_username`；列表按 `version DESC`，`limit` 1–500（默认 50）。
 - **PATCH/PUT 与 apply**：`PATCH /api/v1/settings`（PUT 别名）按 `SettingsPatch` 字段部分合并到 desired、校验 `Config::validate` 并落库，不生成文件也不激活；`POST /api/v1/settings/apply` 再校验配置、生成运行时文件、以临时文件+rename 原子替换、记录版本、提交 pending secrets 并激活热更新项；`?regenerate=true` 即使无草稿变更也重生成文件，作为 drift 修复入口。rejected 记录时机需要区分：`PATCH` 的字段/配置校验失败直接返回 400，不写 `config_versions`；`rollback` 目标状态不符或无快照的 409（以及版本不存在的 404）在进入 apply 前返回，也不产生 rejected 行；`import` 的 TOML 解析、大小（≤256 KiB）/secrets 条数（≤128）、密钥键、bootstrap 与候选配置校验都在进入 `apply_locked` 前返回 400，不产生 rejected。只有 `apply` 的候选 `Config::validate`/bootstrap 校验失败（先 `fail_apply` 记录 rejected 并把 desired/pending secret 恢复到上一 applied 基线，再返回 400），以及 `import`/`rollback` 已写入 desired 并进入 apply 流程后的校验、生成文件、写入文件、secret 提交或 SQLite 版本事务失败才记录 rejected 版本。校验类错误统一 400 `invalid_argument`（带 `field`，`config_validation_error` 取第一条问题冒号前的键，多个问题用 `; ` 拼接）；校验通过之后的生成文件/写入/secret 提交/事务失败才返回 500 `code=apply_failed` 固定文案 `configuration apply failed; previous version preserved`，具体详情只写日志。进入 apply 流程后的失败保留上一版本并留 rejected 版本供查看。
 - **bootstrap 键不可改**：`paths.{data_dir,log_dir,run_dir,pcap_dir}`、`server.bind`、`server.web_root`、`storage.sqlite.path`、`suricata.{binary,eve_socket,socket_group,command_socket,config_path,reload_command}`、`doctor` 由 `ensure_bootstrap_unchanged` 在 apply 与 import 时拒绝修改（400 `invalid_argument`，`field` 为该键）；PATCH schema 本身不暴露这些键。`GET /api/v1/settings` 也不返回 bootstrap 字段，只返回可编辑摘要与规则源摘要。
-- **secret 存储与掩码语义**：secret 值不写入 SQLite、版本快照、diff、导出、日志或审计。活动值在 `paths.data_dir/secrets/active`（目录 0700/文件 0600，可用 `SENTINEL_SECRET_DIR` 重定位），草稿值在 `secrets/pending`（`*.clear` 标记显式清除），只读回退可读 `$CREDENTIALS_DIRECTORY`。PATCH/import 省略或 `"***"` 保持、`""` 清除、其他值设置；只有成功 apply 才把 pending 提交到 active 并清空 pending，apply 失败回滚 pending。GET 仅返回 `storage_clickhouse_password="***"`（或空串）+ `storage_clickhouse_password_configured`，规则源只返回 `auth_key_configured` 与脱敏 URL。diff 只出现 `# secret <key>: configured / updated (***) / cleared` 注释；回滚只恢复非 secret 配置，当前已保存的 secret 值保留（`apply_secrets` 用当前 keys），diff 带 `# rollback restores non-secret configuration only; stored secret values are kept`。
+- **secret 存储与掩码语义**：secret 值不写入 SQLite、版本快照、diff、导出、日志或审计。活动值在 `paths.data_dir/secrets/active`（目录 0700/文件 0600，可用 `SENTINEL_SECRET_DIR` 重定位），草稿值在 `secrets/pending`（`*.clear` 标记显式清除），只读回退可读 `$CREDENTIALS_DIRECTORY`。PATCH/import 省略或 `"***"` 保持、`""` 清除、其他值设置；只有成功 apply 才把 pending 提交到 active 并清空 pending，apply 失败回滚 pending。GET 仅返回 `storage_clickhouse_password="***"`（或空串）+ `storage_clickhouse_password_configured`，规则源只返回 `auth_key_configured` 与脱敏 URL（保留 `{auth_key}` 模板字面且不做字面遮盖；旧配置无占位符时，已配置 key 的字面值在 URL 的 path/query 内以 `***` 替换）。diff 只出现 `# secret <key>: configured / updated (***) / cleared` 注释；回滚只恢复非 secret 配置，当前已保存的 secret 值保留（`apply_secrets` 用当前 keys），diff 带 `# rollback restores non-secret configuration only; stored secret values are kept`。
 - **生成文件与 drift**：每次 apply 生成 5 个文件：`<paths.run_dir>/suricata.yaml`、`<paths.data_dir>/generated/rules-include.yaml`、`retention-policy.json`、`syslog.json`、`sentinel.toml`（脱敏）。写入前校验目标位于受控目录、拒绝符号链接/非普通文件，保留旧内容以便失败回滚；每版本记录文件路径与 SHA-256。GET/apply 后按 `drift_for_files` 比较磁盘实际哈希，文件缺失或内容不同即 `drift=true` 并在 `drift_files` 列出（expected/actual/exists）；修复入口是 `POST /api/v1/settings/apply?regenerate=true`。
 - **热改 vs 需要重启**：`changed_keys` 把 `syslog.*` 与 `pcap.{retention_days,max_bytes,disk_high_watermark,per_flow_max_bytes,extract_before_sec,extract_after_sec}` 标为 hot，其余（采集、ingest、storage、auth、rules、geoip、`pcap.enabled/ring_dir/flows_dir/full_capture_ring` 等）非 hot。hot 键只有在对应 runtime hook 已挂载（syslog forwarder/service、PCAP runtime）时才进 apply 响应的 `applied_runtime`（syslog 重建 sender 并优雅关闭旧实例，PCAP 更新 runtime）；`needs_restart` 按进程启动配置与当前 applied 快照的差异计算（不限于本次 apply），GET 与 apply 都返回，必须重启 `sentinel serve` 才生效。
 - **错误摘要化与校验**：`SettingsError::InvalidField`/`InvalidConfig` 映射 400 并带 `field`（配置校验取第一条消息冒号前的键，例如 `capture.threads`，多个问题以 `; ` 拼接）；`ApplyFailed`/`Internal` 只回固定摘要，详情写 tracing error；404/409 分别用于不存在的版本与不可回滚版本（仅 `applied`/`superseded` 且有快照可回滚）。diff 构建上限 512 KiB / 2000 行 / 1e6 LCS 单元，超出时省略或截断并写中文/英文注释；读取版本时再次 sanitize 快照与 diff 中的 URL 凭据。
@@ -630,7 +646,7 @@
 ## P3 S6 前端设置页（S6，已完成切片）
 
 - **路由与权限**：`/settings` 替换占位页，`nav.ts` 去掉 `pending` 标记；页面按 `effective_role === 'admin'` 判定权限（viewer/analyst 显示“仅管理员可访问配置管理”、角色说明与返回 `/alerts` 链接，不渲染表单也不发配置请求）。开放模式匿名身份（`effective_role=admin`）可查看配置，但令牌创建被禁用并显示匿名限制说明。所有请求经 `client.ts` 统一客户端（CSRF、Bearer、401 epoch、ApiError 字段保持原语义）。
-- **配置编辑**：字段目录与中文标签在 `web/src/lib/settings/model.ts`，按采集与传感器、PCAP 提取、ClickHouse 存储、syslog 外发、GeoIP、规则调度、认证安全 7 组切换，覆盖当前 `SettingsPatch` 全部可编辑字段；`rule_sources` 展示规则源摘要，URL/启停只读，Auth-Key 通过 write-only 字段 `rule_source_auth_keys` 三态提交（见文末切片），bootstrap 键列表只读说明（GET 不返回）。表单保存时只提交相对初始快照有改动的字段并做本地中文校验（含 pcap 单流上限 ≤ 总容量预算联合校验、ClickHouse URL 仅接受小写 http/https、syslog 主机 ≤255 字符、URL 模板 ≤4096 字符、导入 TOML ≤256 KiB / secrets ≤128 条）；ClickHouse 密码以“保持不变（省略）/设置新值/清除（发送空串）”三态处理，已配置值绝不回填，新密码拒绝空串与 `***`；导入/确认框不显示 secret 值。服务端 400 的扁平字段名（如 `capture_threads`）、点分键（`capture.threads`）、组合字段（`syslog.tls_cert and syslog.tls_key`）映射到表单字段，bootstrap/`body`/`config_toml`/`secrets` 作为页级或导入字段错误；修改字段或密码模式时清除该字段旧 server error；错误文案按上下文中文映射（含后端 `0.9 must be in (0.0, 1.0]` 形式、导入 262144 字节/128 条上限、回滚 409 的 rejected/无快照原因、403/404/409/500 apply_failed/503 syslog 等）。手动刷新成功后若无未保存草稿则 remount 表单显示最新 desired；有草稿则保留并提示表单基于旧快照，“重置更改”与横幅按钮都会放弃草稿并 remount 最新配置。编辑 `syslog_tls_key`/`syslog_tls_cert` 任一字段会同时清除两者的旧组合 server error。
+- **配置编辑**：字段目录与中文标签在 `web/src/lib/settings/model.ts`，按采集与传感器、PCAP 提取、ClickHouse 存储、syslog 外发、GeoIP、规则调度、认证安全 7 组切换，覆盖当前 `SettingsPatch` 全部可编辑字段；`rule_sources` 展示规则源摘要，URL/启停只读（URL 保留 `{auth_key}` 模板字面），Auth-Key 通过 write-only 字段 `rule_source_auth_keys` 三态提交（占位符模式要求路径安全字符，见文末切片），`rules.sources` 非热更新需 apply 后重启，bootstrap 键列表只读说明（GET 不返回）。表单保存时只提交相对初始快照有改动的字段并做本地中文校验（含 pcap 单流上限 ≤ 总容量预算联合校验、ClickHouse URL 仅接受小写 http/https、syslog 主机 ≤255 字符、URL 模板 ≤4096 字符、导入 TOML ≤256 KiB / secrets ≤128 条）；ClickHouse 密码以“保持不变（省略）/设置新值/清除（发送空串）”三态处理，已配置值绝不回填，新密码拒绝空串与 `***`；导入/确认框不显示 secret 值。服务端 400 的扁平字段名（如 `capture_threads`）、点分键（`capture.threads`）、组合字段（`syslog.tls_cert and syslog.tls_key`）映射到表单字段，bootstrap/`body`/`config_toml`/`secrets` 作为页级或导入字段错误；修改字段或密码模式时清除该字段旧 server error；错误文案按上下文中文映射（含后端 `0.9 must be in (0.0, 1.0]` 形式、导入 262144 字节/128 条上限、回滚 409 的 rejected/无快照原因、403/404/409/500 apply_failed/503 syslog 等）。手动刷新成功后若无未保存草稿则 remount 表单显示最新 desired；有草稿则保留并提示表单基于旧快照，“重置更改”与横幅按钮都会放弃草稿并 remount 最新配置。编辑 `syslog_tls_key`/`syslog_tls_cert` 任一字段会同时清除两者的旧组合 server error。
 - **Diff、应用、漂移与版本**：`web/src/lib/settings/diff.ts` 解析后端 `--- applied/+++ desired`、`#` 注释、`+/-/ ` 行，输出新增/删除/未变/备注中文标签、字段中文标签与计数（滚动区、折行，无横向滚动）；PATCH 后展示 `draft_pending` 与 diff 提醒需 apply。apply 结果展示响应字段 `version`/`status`/`message`、`applied_runtime` 热生效键、`needs_restart` 待重启键（附中文标签）、生成文件哈希与 diff（`applied_version` 是 GET /settings 摘要字段，不是 apply 响应字段）；drift=true 时列出文件（期望/实际哈希/缺失）并提供一键 `regenerate=true` 修复。版本历史展示时间、操作人（用户名/用户 ID/CLI）、状态徽标（applied/superseded/rejected）、来源版本、摘要、文件数；默认 `limit=50`，页面提供 50/100/200/500 条选择（契约上限 500，无更高分页，超过所选条数的历史需调大 limit 或直接按版本号查询详情）；详情按需 `GET /settings/versions/{version}` 展示 diff、`config_toml` 快照、secret 键名与文件哈希；回滚仅对 applied/superseded 提供两步确认，成功后提示并刷新，明确说明 secret 值保留当前、不随版本恢复；失败后刷新以便看到 rejected 记录。版本加载（loadAll/loadVersions）用独立票据避免并发写状态，标签切换与其它写操作在 saving/applying/rollingBack/导入/令牌写/syslog 测试进行中被禁用。
 - **导入导出与 syslog 测试**：导出调用 `GET /settings/export` 展示格式/时间/版本/已配置密钥键名/脱敏 TOML，可复制或下载 `sentinel-settings-v<version>.toml`；导入粘贴 `config_toml` 与可选 `key=value` secrets 行（`***` 保持、空串清除、其他新值），校验并展示两步确认摘要（TOML 字节数、secret 键名与动作标签，不显示值），确认后 `POST /settings/import` 并立即刷新结果；bootstrap 只读键与 `***`/空串语义在页面明示，400/500 中文错误展示。syslog 测试卡片调用 `POST /settings/syslog/test`，展示目标 host:port/protocol 或 409/503 中文提示。
 - **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板当时说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口（流影切片 4 已改为 `/settings → 用户` + CLI 应急，见文末）；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
@@ -1525,12 +1541,20 @@
   `sed` 行号不再打印 `set -euo pipefail`。`bash scripts/ci.sh supply-chain` 为可选
   stage（不加入默认列表；GitHub Actions 未新增 job）。
 - **规则源/GeoIP 许可与展示**：ET Open 为 BSD/GPLv2 混合（按规则文件头，分发需
-  附上游许可）；abuse.ch Feodo Tracker/SSLBL JA3 为 CC0-1.0（Terms §3.4）；
-  **URLhaus 不是 CC0-1.0**，按 abuse.ch Terms of Use（公平使用；商业使用可能需
-  订阅，§3/§4.1）——`docs/PLAN.md` §6.3/§9 旧“abuse.ch 为 CC0-1.0”表述已过时，
+  附上游许可）；abuse.ch SSLBL 证书（`abuse.ch/sslbl-cert`）与 Feodo/SSLBL
+  JA3 为 CC0-1.0（Terms §3.4）；**URLhaus 与 ThreatFox 不是 CC0-1.0**，按
+  abuse.ch Terms of Use（2025-11-04 生效、2026-10-21 更新；公平使用/用量限制，
+  社区主机导出有每日下载字节限额与 429，商业使用可能需 Spamhaus 付费订阅，
+  §3/§4.1）——`docs/PLAN.md` §6.3/§9 旧“abuse.ch 为 CC0-1.0”表述已过时，
   PLAN 原文不改，在 `THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/`deploy/rules/LICENSES.md`/
   `config/sentinel.example.toml` 注明并由 `rules::source::license_for`、规则页与
-  全局页脚展示。GeoIP 不打包数据库；MaxMind GeoLite2（EULA/署名示例）与 DB-IP
+  全局页脚展示；ClickHouse `rule_sources.license` 写入固定字符串：`et/open` →
+  `mixed GPLv2/BSD`；`abuse.ch/sslbl-cert`（及旧 `abuse.ch/feodotracker`、
+  `abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus` 与 `abuse.ch/threatfox`
+  → `abuse.ch Terms of Use (commercial use may require subscription)`。默认源列表
+  调整为 `et/open`、`abuse.ch/sslbl-cert`、
+  `abuse.ch/threatfox`、`abuse.ch/urlhaus`，旧 `feodotracker`/`sslbl-ja3` 退出
+  默认列表（`feodo-csv` 解析器保留）。GeoIP 不打包数据库；MaxMind GeoLite2（EULA/署名示例）与 DB-IP
   Lite（CC BY 4.0，页脚含 DB-IP 链接）署名已进配置注释、WebUI 页脚与
   `THIRD_PARTY.md`。`deploy/rules/LICENSES.md` 随包分发。
 - **测试与遗留**：`scripts/test_sbom.py`（stdlib unittest）覆盖双文档 lock 解析/
@@ -1647,8 +1671,8 @@
   传入（`parser.error`，不写文件），`scripts/test_sbom.py` 增用例（11 tests 通过）；
   `scripts/supply-chain.sh` `--help` 的 `sed` 行号改 2–24 不再打印
   `set -euo pipefail`；`docs/THIRD_PARTY.md`/`docs/SUPPLY_CHAIN.md` 注明 PLAN
-  §6.3/§9 的 abuse.ch CC0-1.0 旧表述已被 abuse.ch Terms of Use 取代（URLhaus 非
-  CC0；PLAN 原文不改）；`docs/UPGRADE.md`“只增不减”补 ClickHouse TTL/merge 行数
+  §6.3/§9 的 abuse.ch CC0-1.0 旧表述已被 abuse.ch Terms of Use 取代（URLhaus/
+  ThreatFox 非 CC0；PLAN 原文不改）；`docs/UPGRADE.md`“只增不减”补 ClickHouse TTL/merge 行数
   减少例外并注明 SQLite 控制面表口径；`docs/FAULT_DRILLS.md` fallback 措辞改为
   “恢复权限并重启 CH 后告警最终入库 2 条且唯一”；`deploy/systemd/README.md` 更新
   为 P4 已提供 `scripts/install.sh`/`package.sh`/备份升级脚本与文档、`RuntimeDirectory`、
@@ -2212,7 +2236,7 @@
 
 - **PATCH/PUT 三态**：`PATCH/PUT /api/v1/settings` 接受 `rule_source_auth_keys`（JSON 对象，键为规则源 `name`）：`***` 保持现有 key、`""` 清除、其他值设置/覆盖；未知源返回 400 `invalid_argument`，字段为 `rule_source_auth_keys.<name>`；同一次请求含未知源或非法值时整次失败，desired 与 pending secret 均不落变更。
 - **secret 链路**：值与 `rules.sources.<name>.auth_key` 逻辑键走既有 pending/active secret 存储；只有 apply 才提交到 active 并清空 pending，清除时 apply 删除 active secret 文件并在 diff 写 `# secret rules.sources.<name>.auth_key: cleared`，失败按既有 `pending_undo`/`SecretCommit` 回滚。`rules.sources` 属于非 hot 键，apply 后进入 `needs_restart`。
-- **write-only 与校验**：该字段永不回显，GET 仅返回 `rule_sources[].auth_key_configured`；SQLite desired/版本快照、diff、export、生成文件与 `Debug` 均脱敏。校验由 `config::validate_rule_auth_key_value` 统一：非空、≤ `MAX_SECRET_LENGTH`（4096）、仅可见 ASCII（`0x20..=0x7e`）且可作 HTTP header 值；PATCH 返回 `rule_source_auth_keys.<name>` 字段错误，`Config::validate`（配置加载与 import 的 TOML 内联）同样拒绝，错误文案不含原值。import 的 `secrets` 对所有非空且非 `***` 的 `rules.sources.*.auth_key` 值（包括配置中不存在的 orphan 源）先做同一校验，非法值返回 400 字段 `secrets` 且不写 pending/版本；合法 orphan 键沿用既有行为（参与 secret key 冲突校验与存储）。
+- **write-only 与校验**：该字段永不回显，GET 仅返回 `rule_sources[].auth_key_configured`；SQLite desired/版本快照、diff、export、生成文件与 `Debug` 均脱敏；TOML 脱敏只改写 `[[rules.sources]]` 块内该源 `name` 对应 secret 的 `url` 值，且只处理非 `{auth_key}` 模板 URL 的 path/query 子串（模板 URL 原样保留）；diff 按源块上下文选择该源 secret，无上下文时保守用全部值但仍限于非模板 URL 的 path/query；host/scheme/userinfo/文件系统路径/注释/section/键不变，已有 `***` 不膨胀，短/常见 key（如 `rules`、`sentinel`、`a`、`*`）不会破坏 `settings_desired`/版本快照/导出/备份 TOML。校验由 `config::validate_rule_auth_key_value` 统一：非空、≤ `MAX_SECRET_LENGTH`（4096）、仅可见 ASCII（`0x20..=0x7e`）且可作 HTTP header 值，且 header 与占位符两种模式都拒绝 `{`/`}`；PATCH 返回 `rule_source_auth_keys.<name>` 字段错误，`Config::validate`（配置加载与 import 的 TOML 内联）同样拒绝，错误文案不含原值。import 的 `secrets` 对所有非空且非 `***` 的 `rules.sources.*.auth_key` 值（包括配置中不存在的 orphan 源）先做同一校验，非法值返回 400 字段 `secrets` 且不写 pending/版本；合法 orphan 键沿用既有行为（参与 secret key 冲突校验与存储）。占位符模式还要求路径安全字符（ASCII 字母数字与 `-._~`）并额外拒绝 `.`/`..`，见文末切片。
 - **测试**：Rust 单测/集成覆盖三态、多源混合批次原子性、清除 apply 删除 active、未知源/非法 header/超长值 400 且不回显、apply 失败回滚、RBAC 与 import 非法值；E2E 新增 `rules-auth-key.spec.ts`。
 
 ## 流影借鉴 1：流量/事件页与统一检索
@@ -3352,3 +3376,151 @@
 - **规模**：最终 diff `b43d974..4b71121` 共 51 个文件（49 个 `web/` 源码/测试
   文件 + `web/DESIGN_SCIFI.md` + `web/design-preview/scifi-console.html`），
   4778 insertions / 533 deletions。
+
+## 规则源 abuse.ch v2 路径 Auth-Key 与默认源调整（切片）
+
+- **URL 模板 `{auth_key}` 占位符**：`rules.sources[].url` 支持 `{auth_key}`，只能
+  作为完整路径段出现一次（如
+  `https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules`、
+  `https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules`）。
+  请求时在内存展开，展示与持久化 URL 保留模板字面；key 仍在“设置 → 规则调度”
+  的“规则源 Auth-Key”密码框/secret store `rules.sources.<name>.auth_key`
+  write-only 配置，不写入生成的 TOML/版本/导出/API/日志/状态文件/manifest/
+  ClickHouse，也不回显。key 校验两种模式都拒绝 `{`/`}`；占位符模式还要求路径
+  安全字符（ASCII 字母数字与 `-._~`）并额外拒绝 `.`/`..`；旧无占位符用法仍作为
+  `Auth-Key` 请求头兼容（仅同 origin），但旧 header key 含花括号需更换。旧配置
+  把 key 直接写进 URL（无占位符）时展示/清洗在 URL 的 path/query 内以 `***`
+  替换已配置 key 字面值（带 `{auth_key}` 模板的 URL 原样保留，不做字面遮盖；
+  新配置应使用占位符）；敏感 query 参数
+  （`auth/key/token/secret/password/sig` 等）仍禁止。
+- **无 key 行为**：带 `{auth_key}` 的源未配置 Auth-Key 时配置仍合法，单个源更新
+  跳过：不发网络请求、不计该源连续失败、不触发该源失败告警、不使用 `last_good`
+  回退，状态 `needs_auth_key`（界面“需要 Auth-Key”，消息提示“设置 → 规则调度”，
+  API/`status.json`/CLI 同样反映）；ET Open 与 SSLBL 证书源仍正常更新。若配置
+  只有占位符源且均未配置 key（其他无 key 源被移除或禁用），整轮更新明确失败并
+  保留 last good，全局失败计数与第三次失败告警照常记录。设置页 PATCH Auth-Key
+  后需 apply，且 `rules.sources` 非热更新，需重启 `sentinel serve`（沿用
+  `needs_restart`）。
+- **默认规则源（4 个，均 enabled；仅配置未显式写 `[[rules.sources]]` 时生效）**：
+  `et/open`（`https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz`，
+  `tar.gz`，无 key）；`abuse.ch/sslbl-cert`
+  （`https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules`，`rules`，无 key，
+  CC0）；`abuse.ch/threatfox` 与 `abuse.ch/urlhaus`（`rules`，v2 模板路径
+  Auth-Key，abuse.ch Terms）。移除默认 `abuse.ch/feodotracker`（数据集为空，官方
+  FAQ 说明已空，CSV 头 2026-03-04 仅 5 条）与 `abuse.ch/sslbl-ja3`（ja3_fingerprints
+  头停在 2021-08-03，97 条）；`feodo-csv` 格式解析器保留供旧配置兼容。
+- **上游与许可事实**：旧 URLhaus `/downloads/rules/`、`/downloads/suricata/` 与旧
+  ThreatFox `/downloads/` 自 2026-10-21 起 HTTP 410；abuse.ch 所有 v2 文件导出
+  要求 Auth-Key 在 URL 路径中，Auth-Key 在 <https://auth.abuse.ch/> 免费注册，
+  查询 API 才用 `Auth-Key` 请求头。abuse.ch Terms（2025-11-04 生效、2026-10-21
+  更新）免费但受公平使用/用量限制，超限可能限流（账号最长 72 小时），公司/商业
+  用途可能需要 Spamhaus 付费订阅（URLhaus/ThreatFox/MalwareBazaar 等）；社区主机
+  导出有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一
+  文件每日上限约为文件大小 4 倍，含部分下载）；Feodo/SSLBL/YARAify 目前按 CC0
+  商用非商用均免费无限制；需注明来源（abuse.ch/Spamhaus 署名）；未经许可不得
+  用数据训练 AI 模型。ThreatFox Suricata 规则仅导出过去 6 个月 IOC，每 5 分钟
+  生成，约 29–38 MB（第三方报告，未用有效 key 实测），SID = 90000000 + IOC id
+  （90000000–99999999，与 URLhaus 80863100 + URL id 的 80M 段及 ET Open
+  1–3464/2M–2.8M/100M 段不重叠）；URLhaus 规则每 5 分钟生成，只含活跃或最近约
+  10 天新增 URL、仅匹配 HTTP 精确 URL，约 58–60 MB（第三方报告），官方建议不
+  比每 5 分钟更频繁（Sentinel 默认每日更新）；SSLBL 证书 rules 使用 Suricata
+  ≥4.1.0 `tls_cert_fingerprint` 语法，每 5 分钟生成，2026-12-19 实测 3.53 MB，
+  文件头 `Last updated: 2026-10-21` 而 CSV 更新到 2026-12-02（11,413 条），
+  rules 可能滞后约 6 周、原因未核实（已知疑点/风险），旧语法 `sslblacklist.rules`
+  （`tls.fingerprint`）不要同时加载；ET Open 每日更新，含 `emerging-ja3.rules`、
+  `threatview_CS_c2.rules` 等，不含 URLhaus/ThreatFox 规则文件。
+- **大文件与失败语义**：单源响应上限 256 MiB、归档解压 512 MiB、单成员 64 MiB、
+  10000 成员上限与 `rules.min_rules_ratio` 默认 0.5 不变；`DOWNLOAD_TIMEOUT`
+  75 分钟、每轮 `UPDATE_BUDGET` 3 小时（回滚仍 15 分钟）、
+  `rules.check_timeout_ms` 默认 900000（15 分钟）。实测依据（2026-12-19）：到
+  abuse.ch/ET Open 约 15–36 KiB/s（对照 Cloudflare 约 359 KiB/s），3.4 MB SSLBL
+  文件 180s 即超时，外推 58 MiB URLhaus 最慢约 68 分钟，75 分钟留余量；最慢外推
+  ET + SSLBL + ThreatFox + URLhaus + `suricata -T` 约 128 分钟，故更新预算 3 小时；
+  合成 142.6 MB 候选 `suricata -T` 实测 537s（60 MB 单文件 42.7s、111 MB 组合
+  263.5s），15 分钟留余量。解析性能（release）：60 MB 合成规则（62,914,624 B /
+  395,689 条）read 20ms、parse 786ms、峰值 RSS 约 724 MiB，合并写出约 19ms，
+  `versions::write_version`（含 98.7 MB `rules.jsonl`）140ms、峰值约 1.0 GiB；
+  ET Open 解压 48.3 MB / 53,232 条 parse 327ms / 307 MiB。29–60 MB 文件在现有
+  流程可行，但整轮峰值内存约 1–2 GiB 量级（含 `suricata -T` 最大约 2.5 GiB）。
+  风险：真实下载受慢链路与 abuse.ch 429 影响；`max_failed_rules` 默认 0 时，若
+  真实 ThreatFox/URLhaus 含被 `suricata -T` 拒绝的规则会令整轮失败（可调高
+  `max_failed_rules`）；ThreatFox/URLhaus 真实 38 MB/58 MB 文件无有效 key 未实测。
+  ThreatFox/URLhaus 在 429/失败时因 `min_rules_ratio` 可能整轮保留 last good
+  （不承诺自动部分更新）；空 payload 或全部行畸形仍视为失败并回退 last good。
+- **下载源解析健壮性**：下载的规则源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松
+  解析：单条畸形行跳过，日志 warning 记录跳过计数与前 3 条中的错误摘要（日志
+  展示首条，错误文本脱敏），有效规则保留；规则 header 含非 ASCII 视为畸形行
+  跳过（避免一个坏 host 让整源失败，也因 Suricata `-T` 会因此报错）；`|xx|`
+  十六进制转义原样保留，CRLF、空行与注释行正常处理。本地 `overrides_dir` 的
+  `*.rules` 仍严格解析并对坏行报错；空 payload 或全部行畸形得到无规则，仍按
+  “空/无规则”失败回退 last good；SID 冲突与 `min_rules_ratio` 语义不变。
+- **迁移与文档**：显式 `[[rules.sources]]` 不会自动变更，需手动移除旧源、加入
+  `sslbl-cert` 与两条 `{auth_key}` 模板源并在设置页/secret store 配置 Auth-Key；
+  旧 URLhaus URL 已 410 必须替换；settings applied 配置（SQLite `config_versions`
+  覆盖启动 TOML）需经设置页导入/apply 或导入 TOML 后重启 `sentinel serve`。
+  文档同步 `deploy/rules/README.md`、`deploy/rules/LICENSES.md`、
+  `docs/THIRD_PARTY.md`、`docs/USER.md`、`docs/KNOWN_ISSUES.md`、
+  `docs/RUNBOOK.md`、`docs/ADMIN.md`、`docs/INSTALL.md`、`docs/UPGRADE.md`、
+  `docs/HANDOVER.md`、`web/README.md`、`docs/CHANGELOG.md`。
+- **未决/未验证项**：SSLBL 证书 rules 滞后原因未核实（保持未核实）；ThreatFox/
+  URLhaus 文件大小为第三方报告（未用有效 key 实测）；真实下载速度/abuse.ch 429
+  与 `max_failed_rules` 拒绝风险未在有效 key 环境验证；本切片文档不记录测试
+  通过数字。`docs/PACKAGING.md`（示例配置说明）仍有旧规则源表述，待后续补改。
+
+## 短/常见 secret 脱敏与只读 manifest 脱敏修复（切片）
+
+- `SecretRedaction` 不再对整份 TOML/diff 做无边界字面替换：TOML 只改写
+  `[[rules.sources]]` 块内该源 `name` 对应 secret 的 `url` 字段值，diff 按源块
+  上下文选择该源 secret；URL 字面遮盖只作用于非 `{auth_key}` 模板 URL 的
+  path/query 子串（模板 URL 原样保留，key 与固定段如 `v2`/`files`/`exports`/
+  `open` 重合时不误伤），绝不触碰 scheme/authority/host/port；跳过空 secret，
+  多 secret 按长度降序，已有 `***` 不膨胀且幂等（`*` 等短值也不膨胀）；不影响
+  section、键、host/userinfo、注释、文件系统路径或其他字段，短值（`rules`、
+  `sentinel`、`a`、`*`）不会破坏 `settings_desired`/版本快照/导出/备份 TOML。
+  URL 链路 `redact_secret_from_url`/`sanitize_rule_source_url` 与
+  `SecretRedaction::redact_url` 同步使用新 helper；TOML 对无对应 secret 的源块
+  不回退全部 values，diff 仅在无源上下文时保守使用全部 values。
+- 版本 manifest URL 脱敏除当前配置源外，回退读取只读 active secret store 的
+  `rules.sources.<name>.auth_key`，源已从配置移除但 active secret 仍存在时也能
+  遮盖旧字面 key。`rule_sources` 记录表不把 `disabled` 源归因到当前版本。
+- 文档/提示对齐：`needs_auth_key` 提示为“需要配置 Auth-Key（设置 → 规则调度）”；
+  `UPGRADE.md`/`KNOWN_ISSUES.md`/`CONTEXT.md` 写明两种模式都拒绝 `{`/`}`、占位符
+  模式另拒绝 `.`/`..` 与路径安全字符集，以及“仅占位符源且无 key 时整轮失败”边界；
+  API/OpenAPI/schema 的 URL 字段说明统一为“模板保留、旧版非模板 URL 在 path/query
+  内遮盖字面 key”。
+
+## 规则源 URL 字面脱敏按源隔离与 path/query 子串修复（复审修复）
+
+- **URL helper**：`redact_url_literals` 对含 `{auth_key}` 的 URL 不做任何 secret
+  字面遮盖（模板原样保留，固定段 `v2`/`files`/`exports`/`open` 不会被误伤，query/
+  userinfo 仍由 `sanitize_rule_url`/`public_url` 剥离）；无占位符旧 URL 只在 path 与
+  query 范围内做子串替换（空 secret 跳过、多 secret 长度降序、跳过既有 `***` 使
+  `*` 等短值幂等且不膨胀 `***`），scheme/authority/host/port/userinfo 与 fragment
+  绝不触碰。`redact_secret_from_url`/`sanitize_rule_source_url` 与
+  `SecretRedaction::redact_url` 共用该 helper。
+- **按源隔离**：`redact_toml` 每个 `[[rules.sources]]` 块只使用其 `name` 对应的
+  `by_source` secret，无对应 secret 的源块（含 `et/open`）不再回退全部 values；
+  `redact_diff` 按 `+`/`-`/空格前缀维护新旧源块上下文（`[[rules.sources]]`/`name =`），
+  有上下文时只用该源 secret，无法确定源上下文时才保守使用全部 values（仍仅作用于
+  非模板 URL 的 path/query）。`redact_toml` 注释明确仅接受 canonical TOML 序列化
+  输出（inline table/多行/转义等非 canonical 形式不重写）。
+- **测试**：`config.rs` 覆盖内嵌子串 path、benign query 字面 key、host 不被
+  `rules`/`open` 改写、模板在 `v2`/`files`/`exports`/`open` 下原样保留（仍剥离
+  query/userinfo）、多 secret 最长优先、空值跳过、已有 `***` 不膨胀与幂等；
+  `settings.rs` 单测覆盖 TOML/diff 按源隔离与上下文；`settings_management.rs`、
+  `backup.rs` 覆盖短/常见 key（`rules/sentinel/a/*`）下 TOML 可解析、仅对应源旧
+  legacy URL path/query 被遮盖、clickhouse 密码不误伤源 URL、模板固定段 `v2` 保留；
+  `api/rules.rs`/`api/settings.rs` 的 URL 字段说明与 `docs/openapi.json`/
+  `web/src/lib/api/schema.ts` 同步为“模板保留、旧版非模板 URL 在 path/query 内以
+  `***` 遮盖字面 key”；文档（`ADMIN/CHANGELOG/HANDOVER/KNOWN_ISSUES/RUNBOOK/
+  UPGRADE`、`deploy/rules/README.md`）同步口径。
+- **验证**（独立远端工作目录 `REMOTE_DIR`）：`cargo fmt --all -- --check` 通过；
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test -p
+  sentinel --lib -- --skip backup::tests::force_cleanup_guard_rejects_dangerous_directories`
+  546 passed/0 failed/3 ignored/1 filtered；`cargo test -p sentinel --test
+  rules_pipeline --test settings_management --test rules_readonly --test backup --
+  --skip reads_are_open_to_every_role_and_settings_are_admin_only` 全部通过
+  （backup 19 passed/2 ignored、rules_pipeline 12、rules_readonly 5、
+  settings_management 36）；`bash scripts/openapi-check.sh` 为
+  `contract up to date`；`cd web && pnpm lint && pnpm check && pnpm test` 通过
+  （0 errors/2 既有 `AlertDrawer.svelte` 警告；39 文件/441 tests passed）。

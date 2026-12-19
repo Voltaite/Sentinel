@@ -611,3 +611,284 @@ async fn effectiveness_validates_parameters_and_maps_unavailable_clickhouse() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "unavailable");
 }
+
+async fn test_app_with_sources(
+    rules_dir: PathBuf,
+    sources: Vec<sentinel::config::RuleSourceConfig>,
+) -> Router {
+    let mut config = Config::default();
+    config.auth.require_auth = true;
+    config.rules.rules_dir = rules_dir;
+    config.rules.sources = sources;
+    config.storage.clickhouse = ClickHouseConfig {
+        url: "http://127.0.0.1:1".to_owned(),
+        database: "sentinel_rules_manifest_unused".to_owned(),
+        ..ClickHouseConfig::default()
+    };
+    let store = SqliteStore::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    auth::create_user(
+        store.pool(),
+        "viewer1",
+        PASSWORD,
+        Role::Viewer,
+        auth::PasswordConfig {
+            memory_kib: 8,
+            iterations: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let clickhouse = config.storage.clickhouse.clone();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
+    router(AppState {
+        auth: AuthState::new(store, config.auth.clone()),
+        config: Arc::new(config),
+        store: Arc::new(ClickHouseStore::connect(&clickhouse).await.unwrap()),
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+        settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
+    })
+}
+
+#[tokio::test]
+async fn version_manifest_urls_mask_configured_literal_keys_and_keep_templates() {
+    use sentinel::config::{RuleSourceConfig, RuleSourceFormat};
+
+    let temp = TempDir(std::env::temp_dir().join(format!(
+        "sentinel-rules-manifest-redact-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&temp.0);
+    let rules_dir = temp.0.join("rules");
+    let version = "20260105T000000Z";
+    let mut version_manifest = manifest(version, "2026-01-05T00:00:00Z", 1, true);
+    version_manifest.sources = vec![
+        SourceManifestEntry {
+            name: "legacy".to_owned(),
+            url: "https://example.test/literal-key/feed.rules".to_owned(),
+            sha256: "abc".to_owned(),
+            rules: 1,
+            status: "success".to_owned(),
+            message: None,
+        },
+        SourceManifestEntry {
+            name: "template".to_owned(),
+            url: "https://example.test/{auth_key}/feed.rules".to_owned(),
+            sha256: "def".to_owned(),
+            rules: 1,
+            status: "success".to_owned(),
+            message: None,
+        },
+        SourceManifestEntry {
+            name: "unmatched".to_owned(),
+            url: "https://example.test/unmatched-key/feed.rules".to_owned(),
+            sha256: "ghi".to_owned(),
+            rules: 1,
+            status: "success".to_owned(),
+            message: None,
+        },
+    ];
+    let rules_rows = vec![stored(
+        1,
+        1,
+        "alert tcp any any -> any any (msg:\"one\"; sid:1; rev:1;)",
+    )];
+    versions::write_version(
+        &rules_dir,
+        &version_manifest,
+        "alert tcp any any -> any any (msg:\"one\"; sid:1; rev:1;)\n",
+        &rules_rows,
+    )
+    .unwrap();
+    let app = test_app_with_sources(
+        rules_dir,
+        vec![
+            RuleSourceConfig {
+                name: "legacy".to_owned(),
+                url: "https://example.test/literal-key/feed.rules".to_owned(),
+                auth_key: Some("literal-key".to_owned()),
+                enabled: true,
+                format: RuleSourceFormat::Rules,
+            },
+            RuleSourceConfig {
+                name: "template".to_owned(),
+                url: "https://example.test/{auth_key}/feed.rules".to_owned(),
+                auth_key: Some("literal-key".to_owned()),
+                enabled: true,
+                format: RuleSourceFormat::Rules,
+            },
+        ],
+    )
+    .await;
+    let viewer = login(&app).await;
+    let (status, detail) =
+        get_json(&app, &viewer, &format!("/api/v1/rules/versions/{version}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let sources = detail["sources"].as_array().unwrap();
+    let by_name = |name: &str| {
+        sources
+            .iter()
+            .find(|source| source["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        by_name("legacy")["url"],
+        "https://example.test/***/feed.rules"
+    );
+    assert_eq!(
+        by_name("template")["url"],
+        "https://example.test/{auth_key}/feed.rules"
+    );
+    assert_eq!(
+        by_name("unmatched")["url"],
+        "https://example.test/unmatched-key/feed.rules"
+    );
+    let raw = serde_json::to_string(&detail).unwrap();
+    assert!(!raw.contains("literal-key"), "{raw}");
+
+    let (status, listed) = get_json(&app, &viewer, "/api/v1/rules/versions").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let raw = serde_json::to_string(&listed).unwrap();
+    assert!(!raw.contains("literal-key"), "{raw}");
+    assert!(raw.contains("https://example.test/***/feed.rules"), "{raw}");
+    assert!(
+        raw.contains("https://example.test/{auth_key}/feed.rules"),
+        "{raw}"
+    );
+    assert!(
+        raw.contains("https://example.test/unmatched-key/feed.rules"),
+        "{raw}"
+    );
+}
+
+#[tokio::test]
+async fn version_manifest_urls_mask_active_secret_for_removed_source() {
+    use sentinel::config::{RuleSourceConfig, RuleSourceFormat};
+    use sentinel::settings::SecretStore;
+
+    let temp = TempDir(std::env::temp_dir().join(format!(
+        "sentinel-rules-manifest-removed-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&temp.0);
+    let rules_dir = temp.0.join("rules");
+    let data_dir = temp.0.join("data");
+    let version = "20260106T000000Z";
+    let mut version_manifest = manifest(version, "2026-01-06T00:00:00Z", 1, true);
+    version_manifest.sources = vec![
+        SourceManifestEntry {
+            name: "removed-source".to_owned(),
+            url: "https://example.test/removed-key/feed.rules".to_owned(),
+            sha256: "abc".to_owned(),
+            rules: 1,
+            status: "success".to_owned(),
+            message: None,
+        },
+        SourceManifestEntry {
+            name: "template".to_owned(),
+            url: "https://example.test/{auth_key}/feed.rules".to_owned(),
+            sha256: "def".to_owned(),
+            rules: 1,
+            status: "success".to_owned(),
+            message: None,
+        },
+    ];
+    let rules_rows = vec![stored(
+        1,
+        1,
+        "alert tcp any any -> any any (msg:\"one\"; sid:1; rev:1;)",
+    )];
+    versions::write_version(
+        &rules_dir,
+        &version_manifest,
+        "alert tcp any any -> any any (msg:\"one\"; sid:1; rev:1;)\n",
+        &rules_rows,
+    )
+    .unwrap();
+
+    let mut config = Config::default();
+    config.auth.require_auth = true;
+    config.paths.data_dir = data_dir;
+    config.rules.rules_dir = rules_dir;
+    config.rules.sources = vec![RuleSourceConfig {
+        name: "template".to_owned(),
+        url: "https://example.test/{auth_key}/feed.rules".to_owned(),
+        auth_key: Some("configured-key".to_owned()),
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    }];
+    config.storage.clickhouse = ClickHouseConfig {
+        url: "http://127.0.0.1:1".to_owned(),
+        database: "sentinel_rules_manifest_removed_unused".to_owned(),
+        ..ClickHouseConfig::default()
+    };
+    let store = SecretStore::for_config(&config);
+    let active = store.active_dir().join(SecretStore::file_name(
+        "rules.sources.removed-source.auth_key",
+    ));
+    std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+    std::fs::write(&active, "removed-key").unwrap();
+
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    auth::create_user(
+        sqlite.pool(),
+        "viewer1",
+        PASSWORD,
+        Role::Viewer,
+        auth::PasswordConfig {
+            memory_kib: 8,
+            iterations: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let clickhouse = config.storage.clickhouse.clone();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
+    let app = router(AppState {
+        auth: AuthState::new(sqlite, config.auth.clone()),
+        config: Arc::new(config),
+        store: Arc::new(ClickHouseStore::connect(&clickhouse).await.unwrap()),
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+        settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
+    });
+    let viewer = login(&app).await;
+    let (status, detail) =
+        get_json(&app, &viewer, &format!("/api/v1/rules/versions/{version}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let sources = detail["sources"].as_array().unwrap();
+    let by_name = |name: &str| {
+        sources
+            .iter()
+            .find(|source| source["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        by_name("removed-source")["url"],
+        "https://example.test/***/feed.rules"
+    );
+    assert_eq!(
+        by_name("template")["url"],
+        "https://example.test/{auth_key}/feed.rules"
+    );
+    let raw = serde_json::to_string(&detail).unwrap();
+    assert!(!raw.contains("removed-key"), "{raw}");
+
+    let (status, listed) = get_json(&app, &viewer, "/api/v1/rules/versions").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let raw = serde_json::to_string(&listed).unwrap();
+    assert!(!raw.contains("removed-key"), "{raw}");
+    assert!(raw.contains("https://example.test/***/feed.rules"), "{raw}");
+    assert!(
+        raw.contains("https://example.test/{auth_key}/feed.rules"),
+        "{raw}"
+    );
+}

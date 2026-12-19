@@ -216,8 +216,8 @@ timezone = "UTC"
 max_versions = 5
 # Failed rules tolerated after reload; 0 rolls back on any failed rule.
 max_failed_rules = 0
-# `suricata -T -S <candidate>` timeout.
-check_timeout_ms = 120000
+# `suricata -T -S <candidate>` timeout (15 minutes for large merged feeds).
+check_timeout_ms = 900000
 jitter_secs = 300
 # Reject a candidate below this fraction of the last accepted ruleset.
 min_rules_ratio = 0.5
@@ -226,14 +226,29 @@ reload_settle_ms = 5000
 # Plain http:// source URLs are refused unless this is true.
 allow_insecure_http = false
 
-# Source licenses (shown in the rules page and written to rule_sources.license):
-#   et/open   ET Open, mixed BSD/GPLv2 per rule file header; when distributing
-#             downloaded rules bundle the upstream ET Open LICENSE/attribution.
-#   abuse.ch/feodotracker, abuse.ch/sslbl-ja3
-#             CC0-1.0 (abuse.ch Terms of Use §3.4).
-#   abuse.ch/urlhaus
-#             abuse.ch Terms of Use (fair use; commercial use may require a
-#             paid subscription, §3/§4; not CC0).
+# Default sources (only used when `[[rules.sources]]` is absent):
+#   et/open            ET Open archive, no Auth-Key. Mixed BSD/GPLv2 per rule
+#                      file header; distributing downloaded rules requires the
+#                      upstream LICENSE/attribution files.
+#   abuse.ch/sslbl-cert
+#                      SSLBL certificate blacklist (tls_cert_fingerprint
+#                      syntax, Suricata >= 4.1.0), no Auth-Key. CC0-1.0
+#                      (abuse.ch Terms of Use §3.4).
+#   abuse.ch/threatfox, abuse.ch/urlhaus
+#                      abuse.ch v2 file exports. The URL template contains the
+#                      `{auth_key}` path placeholder; set Auth-Key under
+#                      Settings → 规则调度 ("规则源 Auth-Key", write-only, stored
+#                      in the secret store, never written to TOML or logs). Keys
+#                      are free at https://auth.abuse.ch/. Without a key the
+#                      source is skipped with status `needs_auth_key` (not a
+#                      failure) and the other sources still update. Both feeds
+#                      are under abuse.ch Terms of Use (§3/§4 fair use,
+#                      commercial use may require a paid subscription; not
+#                      CC0), with daily download byte limits and HTTP 429
+#                      throttling when exceeded.
+#   Removed defaults: abuse.ch/feodotracker (dataset empty) and
+#   abuse.ch/sslbl-ja3 (ja3_fingerprints stale since 2021-08-03); the
+#   `feodo-csv` format parser stays for explicit legacy configurations.
 # See https://abuse.ch/terms-of-use/ and docs/THIRD_PARTY.md.
 [[rules.sources]]
 name = "et/open"
@@ -242,24 +257,22 @@ enabled = true
 format = "tar.gz"
 
 [[rules.sources]]
-name = "abuse.ch/feodotracker"
-url = "https://feodotracker.abuse.ch/downloads/ipblocklist.csv"
-# Sent as the Auth-Key header when the feed needs one; never logged.
-# auth_key = "..."
-enabled = true
-format = "feodo-csv"
-
-[[rules.sources]]
-# Since 2026-10-21 abuse.ch file exports need an Auth-Key; this URL answers
-# 410 until the operator supplies a keyed export URL.
-name = "abuse.ch/urlhaus"
-url = "https://urlhaus.abuse.ch/downloads/rules/"
+name = "abuse.ch/sslbl-cert"
+url = "https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules"
 enabled = true
 format = "rules"
 
 [[rules.sources]]
-name = "abuse.ch/sslbl-ja3"
-url = "https://sslbl.abuse.ch/blacklist/ja3_fingerprints.rules"
+name = "abuse.ch/threatfox"
+url = "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules"
+# Auth-Key is configured in the settings page or secret store, not here.
+enabled = true
+format = "rules"
+
+[[rules.sources]]
+name = "abuse.ch/urlhaus"
+url = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules"
+# Auth-Key is configured in the settings page or secret store, not here.
 enabled = true
 format = "rules"
 

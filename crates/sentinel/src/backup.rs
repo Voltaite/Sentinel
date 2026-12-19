@@ -655,7 +655,7 @@ async fn create_inner(file_config: &Config, options: &CreateOptions) -> Result<C
         sha256: export_sha,
     });
 
-    let sanitized_toml = settings::sanitized_toml(file_config)
+    let sanitized_toml = settings::sanitized_toml_redacted(file_config, &export.secrets_configured)
         .map_err(|err| anyhow!("cannot serialize sanitized configuration: {err}"))?;
     let (config_size, config_sha) = write_bytes_new(
         &out.join(CONFIG_FILE_PATH),

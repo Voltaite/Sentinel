@@ -719,6 +719,40 @@ export function ruleAuthKeyIntent(
 	return 'keep';
 }
 
+/** Whether a rule source URL template needs an Auth-Key that is not saved yet. */
+export function ruleSourceNeedsAuthKey(
+	url: string,
+	authKeyConfigured: boolean,
+	enabled = true
+): boolean {
+	return enabled && url.includes('{auth_key}') && !authKeyConfigured;
+}
+
+export const RULE_SOURCE_NEEDS_AUTH_KEY_HINT =
+	'需要 Auth-Key：请在下方填写后保存并应用，应用后需重启 sentinel serve 生效。';
+export const RULE_SOURCE_PENDING_AUTH_KEY_HINT =
+	'需要 Auth-Key：已填写新值，保存并应用后需重启 sentinel serve 生效。';
+
+/**
+ * Inline Auth-Key guidance for one rule source row.
+ *
+ * Server-side `auth_key_configured` drives the "needs key" state; a pending
+ * clear intent keeps the existing intent badge and suppresses the hint.
+ */
+export function ruleSourceAuthKeyHint(
+	source: Pick<SettingsRuleSource, 'name' | 'url' | 'auth_key_configured'> & {
+		enabled?: boolean;
+	},
+	draft: Pick<SettingsDraft, 'ruleAuthKeyValues' | 'ruleAuthKeyClear'>
+): string | null {
+	if (!ruleSourceNeedsAuthKey(source.url, source.auth_key_configured, source.enabled ?? true)) {
+		return null;
+	}
+	const intent = ruleAuthKeyIntent(source, draft);
+	if (intent === 'clear') return null;
+	return intent === 'set' ? RULE_SOURCE_PENDING_AUTH_KEY_HINT : RULE_SOURCE_NEEDS_AUTH_KEY_HINT;
+}
+
 export function isRuleAuthKeyDirty(
 	sourceName: string,
 	initial: SettingsDraft,
@@ -955,6 +989,35 @@ export function validatePasswordDraft(
 	return { value, changed: true };
 }
 
+/**
+ * Local Auth-Key validation mirroring `crates/sentinel/src/config.rs`.
+ *
+ * - both modes: at most 4096 bytes, visible ASCII only, no `{` or `}`;
+ * - `{auth_key}` templates: ASCII letters/digits and `-._~` only, not `.`/`..`
+ *   (rejects whitespace, `/`, `?`, `#`, `%`, etc so a key stays one complete
+ *   path segment).
+ */
+export function validateRuleAuthKeyValue(value: string, sourceUrl?: string): string | null {
+	if (value.length > MAX_SECRET_LENGTH) {
+		return `Auth-Key 长度不能超过 ${MAX_SECRET_LENGTH} 个字符。`;
+	}
+	if (value.includes('{') || value.includes('}')) {
+		return 'Auth-Key 不能包含花括号 { 或 }。';
+	}
+	if (hasNonVisibleAscii(value)) {
+		return 'Auth-Key 只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。';
+	}
+	if (sourceUrl?.includes('{auth_key}')) {
+		if (value === '.' || value === '..') {
+			return 'URL 含 {auth_key} 占位符时，Auth-Key 不能是 . 或 ..。';
+		}
+		if (!/^[A-Za-z0-9._~-]+$/.test(value)) {
+			return 'URL 含 {auth_key} 占位符时，Auth-Key 只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。';
+		}
+	}
+	return null;
+}
+
 export interface PatchBuildResult {
 	patch: SettingsPatch;
 	errors: SettingsFormErrorMap;
@@ -965,7 +1028,9 @@ export interface PatchBuildResult {
 
 export interface BuildPatchOptions {
 	passwordConfigured: boolean;
-	ruleSources?: ReadonlyArray<Pick<SettingsRuleSource, 'name' | 'auth_key_configured'>>;
+	ruleSources?: ReadonlyArray<
+		Pick<SettingsRuleSource, 'name' | 'auth_key_configured'> & { url?: string }
+	>;
 }
 
 export function buildPatch(
@@ -1052,8 +1117,10 @@ export function buildPatch(
 	}
 
 	const configuredByName = new Map<string, boolean>();
+	const urlByName = new Map<string, string>();
 	for (const source of options.ruleSources ?? []) {
 		configuredByName.set(source.name, source.auth_key_configured);
+		if (source.url !== undefined) urlByName.set(source.name, source.url);
 	}
 	// Null prototype so source names like `__proto__` become normal own keys.
 	const ruleAuthKeysPatch: Record<string, string> = Object.create(null);
@@ -1079,13 +1146,9 @@ export function buildPatch(
 			errors[fieldKey] = 'Auth-Key 不能是 ***；如需保持现有值请留空（不发送该字段）。';
 			continue;
 		}
-		if (value.length > MAX_SECRET_LENGTH) {
-			errors[fieldKey] = `Auth-Key 长度不能超过 ${MAX_SECRET_LENGTH} 个字符。`;
-			continue;
-		}
-		if (hasNonVisibleAscii(value)) {
-			errors[fieldKey] =
-				'Auth-Key 只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。';
+		const problem = validateRuleAuthKeyValue(value, urlByName.get(name));
+		if (problem) {
+			errors[fieldKey] = problem;
 			continue;
 		}
 		ruleAuthKeysPatch[name] = value;
@@ -1211,6 +1274,41 @@ const validationRules: Array<{
 		format: (match) => `${labelAndKey(match[1])}设置时不能为空。`
 	},
 	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not be \. or \.\. when the URL contains \{auth_key\}$/i,
+		format: () => 'URL 含 {auth_key} 占位符时，Auth-Key 不能是 . 或 ..。'
+	},
+	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not contain '\{' or '\}'$/i,
+		format: () => 'Auth-Key 不能包含花括号 { 或 }。'
+	},
+	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must use \{auth_key\} as a complete path segment$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}中的 {auth_key} 必须作为完整路径段出现一次，不能嵌在其他路径段、域名、query 或 fragment 中。`
+	},
+	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must contain \{auth_key\} at most once$/i,
+		format: (match) => `${labelAndKey(match[1])}中 {auth_key} 最多出现一次。`
+	},
+	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not contain braces other than the \{auth_key\} placeholder$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}不能包含除 {auth_key} 以外的花括号。`
+	},
+	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not contain braces$/i,
+		format: (match) => `${labelAndKey(match[1])}不能包含花括号 { 或 }。`
+	},
+	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must use only ASCII letters, digits and -._~ when the URL contains \{auth_key\}$/i,
+		format: () =>
+			'URL 含 {auth_key} 占位符时，Auth-Key 只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。'
+	},
+	{
+		pattern: /^(.+?): must be at most (\d+) bytes$/i,
+		format: (match) => `${labelAndKey(match[1])}长度不能超过 ${match[2]} 字节。`
+	},
+	{
 		pattern: /^(.+?): must not be empty$/i,
 		format: (match) => `${labelAndKey(match[1])}不能为空。`
 	},
@@ -1291,6 +1389,11 @@ const validationRules: Array<{
 			`${labelAndKey(match[1])}不能内嵌凭据；请改用用户名/密码或规则源 auth_key 字段。`
 	},
 	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?query must not carry credential\/secret parameters/i,
+		format: () =>
+			'规则源 URL 的查询参数不能携带凭据或密钥类参数（auth/key/token/secret/password/sig 等），请改用 auth_key 字段。'
+	},
+	{
 		pattern: /^(.+?): must be set together or both omitted$/i,
 		format: (match) => `${labelAndKey(match[1])}必须同时设置或同时省略。`
 	},
@@ -1348,6 +1451,30 @@ export function translateValidationDetail(detail: string): string {
 	}
 	if (/^must be a valid (?:visible-ASCII )?HTTP header value$/i.test(trimmed)) {
 		return '必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?must use only ASCII letters, digits and -._~ when the URL contains \{auth_key\}$/i.test(trimmed)) {
+		return 'URL 含 {auth_key} 占位符时，Auth-Key 只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?must use \{auth_key\} as a complete path segment$/i.test(trimmed)) {
+		return '规则源 URL 中的 {auth_key} 必须作为完整路径段出现一次，不能嵌在其他路径段、域名、query 或 fragment 中。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?must not be \. or \.\. when the URL contains \{auth_key\}$/i.test(trimmed)) {
+		return 'URL 含 {auth_key} 占位符时，Auth-Key 不能是 . 或 ..。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?must not contain '\{' or '\}'$/i.test(trimmed)) {
+		return 'Auth-Key 不能包含花括号 { 或 }。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?must contain \{auth_key\} at most once$/i.test(trimmed)) {
+		return '规则源 URL 中 {auth_key} 最多出现一次。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?must not contain braces other than the \{auth_key\} placeholder$/i.test(trimmed)) {
+		return '规则源 URL 不能包含除 {auth_key} 以外的花括号。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?query must not carry credential\/secret parameters/i.test(trimmed)) {
+		return '规则源 URL 的查询参数不能携带凭据或密钥类参数（auth/key/token/secret/password/sig 等），请改用 auth_key 字段。';
+	}
+	if (/^(?:.+?:\s*(?:.+?\s+)?)?must be at most \d+ bytes$/i.test(trimmed)) {
+		return '长度不能超过 4096 字节。';
 	}
 	if (/configuration could not be serialised to TOML/i.test(trimmed)) {
 		return '配置无法序列化为 TOML。';

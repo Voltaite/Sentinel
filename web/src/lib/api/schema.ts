@@ -2945,9 +2945,17 @@ export interface components {
              * @description Rules contributed by the last good payload.
              */
             rules: number;
-            /** @description `success`, `not-modified`, `cached`, `failed`, `disabled` or `unknown`. */
+            /**
+             * @description `success`, `not-modified`, `cached`, `failed`, `needs_auth_key`,
+             *     `disabled` or `unknown`.
+             */
             status: string;
-            /** @description Public URL (query strings and credentials are stripped). */
+            /**
+             * @description Public URL: query strings and `user:pass@` userinfo are stripped. A
+             *     `{auth_key}` URL template is kept literal and never literal-key masked;
+             *     for a legacy URL without the placeholder, the configured auth key is
+             *     masked as `***` within the path and query.
+             */
             url: string;
         };
         /** @description `GET /api/v1/rules` response. */
@@ -3146,9 +3154,14 @@ export interface components {
              * @description Rules contributed by this source.
              */
             rules: number;
-            /** @description `success`, `not-modified` or `failed`. */
+            /** @description `success`, `not-modified`, `cached`, `failed` or `needs_auth_key`. */
             status: string;
-            /** @description Public URL with credentials and query strings stripped. */
+            /**
+             * @description Public URL: query strings and `user:pass@` userinfo are stripped. A
+             *     `{auth_key}` URL template is kept literal and never literal-key masked;
+             *     for a legacy URL without the placeholder, the configured auth key is
+             *     masked as `***` within the path and query.
+             */
             url: string;
         };
         /** @description Summary of the rules status file, shared by the CLI and `/api/v1/sensor`. */
@@ -3959,7 +3972,12 @@ export interface components {
             enabled: boolean;
             /** @description Source name. */
             name: string;
-            /** @description Public URL (credentials and query strings stripped). */
+            /**
+             * @description Public URL: query strings and `user:pass@` userinfo are stripped. A
+             *     `{auth_key}` URL template is kept literal and never literal-key masked;
+             *     for a legacy URL without the placeholder, the configured auth key is
+             *     masked as `***` within the path and query.
+             */
             url: string;
         };
         /** @description `GET /api/v1/settings/versions/{version}` response. */

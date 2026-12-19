@@ -29,7 +29,10 @@ use super::{ApiError, DEFAULT_LIMIT, parse_limit};
 pub struct SettingsRuleSource {
     /// Source name.
     pub name: String,
-    /// Public URL (credentials and query strings stripped).
+    /// Public URL: query strings and `user:pass@` userinfo are stripped. A
+    /// `{auth_key}` URL template is kept literal and never literal-key masked;
+    /// for a legacy URL without the placeholder, the configured auth key is
+    /// masked as `***` within the path and query.
     pub url: String,
     /// Whether the source is switched on.
     pub enabled: bool,
@@ -468,7 +471,7 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
             .iter()
             .map(|source| SettingsRuleSource {
                 name: source.name.clone(),
-                url: crate::rules::source::public_url(&source.url),
+                url: crate::rules::source::source_public_url(source),
                 enabled: source.enabled,
                 auth_key_configured: source
                     .auth_key
@@ -748,7 +751,7 @@ pub async fn list_settings_versions(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<SettingsVersionListResponse>, ApiError> {
     let limit = parse_limit(&params, DEFAULT_LIMIT)?;
-    let records = settings::list_versions(state.auth.pool(), limit)
+    let records = settings::list_versions(state.auth.pool(), &state.config, limit)
         .await
         .map_err(map_error)?;
     Ok(Json(SettingsVersionListResponse {
@@ -785,7 +788,7 @@ pub async fn get_settings_version(
             "version must be a positive integer",
         ));
     }
-    let record = settings::get_version(state.auth.pool(), version)
+    let record = settings::get_version(state.auth.pool(), &state.config, version)
         .await
         .map_err(map_error)?;
     Ok(Json(version_detail(record)))

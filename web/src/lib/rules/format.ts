@@ -25,6 +25,11 @@ export function sourceStatusMeta(status: string): BadgeMeta {
 				label: '缓存回退',
 				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
+		case 'needs_auth_key':
+			return {
+				label: '需要 Auth-Key',
+				className: 'border border-warn-line bg-warn-bg text-warn'
+			};
 		case 'failed':
 			return { label: '失败', className: 'border border-danger-line bg-danger-bg text-danger' };
 		case 'disabled':
@@ -45,8 +50,14 @@ export function sourceStatusMeta(status: string): BadgeMeta {
  */
 export function sourceLicenseLabel(name: string): string {
 	if (name === 'et/open') return 'ET Open：BSD/GPLv2 混合（按规则文件头部）';
-	if (name === 'abuse.ch/feodotracker' || name === 'abuse.ch/sslbl-ja3') return 'CC0-1.0';
-	if (name === 'abuse.ch/urlhaus') {
+	if (
+		name === 'abuse.ch/sslbl-cert' ||
+		name === 'abuse.ch/feodotracker' ||
+		name === 'abuse.ch/sslbl-ja3'
+	) {
+		return 'CC0-1.0';
+	}
+	if (name === 'abuse.ch/urlhaus' || name === 'abuse.ch/threatfox') {
 		return 'abuse.ch Terms of Use（公平使用；商业使用可能需订阅）';
 	}
 	if (name.startsWith('abuse.ch/')) return 'abuse.ch Terms of Use';

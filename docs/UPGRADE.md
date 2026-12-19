@@ -284,3 +284,104 @@ stat -c '%a %U:%G %n' /run/sentinel-control /run/sentinel-control/control.sock
   重启 Sentinel 或 reload Suricata；反过来，WebUI 的 `guard-upgrade`/重载/重启
   持有该锁时，`upgrade.sh`/`rollback.sh` 也会因锁占用立即非零退出。维护窗口结束
   后重试即可。
+
+## 11. 规则源迁移：abuse.ch v2 路径 Auth-Key 与默认源调整
+
+本版本默认规则源列表改为四个（均 enabled）：`et/open`、`abuse.ch/sslbl-cert`、
+`abuse.ch/threatfox`、`abuse.ch/urlhaus`。移除默认 `abuse.ch/feodotracker`
+（数据集为空：官方 FAQ 说明已空，CSV 头 2026-03-04 仅 5 条）与
+`abuse.ch/sslbl-ja3`（`ja3_fingerprints` 头停在 2021-08-03，97 条）；
+`feodo-csv` 格式解析器保留供旧配置兼容。旧 URLhaus 导出
+（`https://urlhaus.abuse.ch/downloads/rules/`、`/downloads/suricata/`）与旧
+ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 文件
+导出要求 Auth-Key 放在 URL 路径中（`/v2/files/exports/{auth_key}/{file}`）。
+
+### 11.1 哪些配置需要手工迁移
+
+- 配置**未显式写 `[[rules.sources]]`**：直接使用新的四源默认列表（无需改 TOML
+  即可获得新默认源；ThreatFox/URLhaus 需要配置 Auth-Key 才会更新）。
+- 配置**已显式写 `[[rules.sources]]`**：默认列表不会自动变更，需手工编辑：
+  1. 移除 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3` 条目（若仍需要，可作为
+     自定义源保留，但不再参与默认列表）。
+  2. 加入 `abuse.ch/sslbl-cert`（`https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules`，
+     `format = "rules"`，无 key，CC0-1.0；不要同时加载旧语法 `sslblacklist.rules`）。
+  3. 将 URLhaus/ThreatFox 改为 v2 模板，例如：
+     ```toml
+     [[rules.sources]]
+     name = "abuse.ch/threatfox"
+     url = "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules"
+     enabled = true
+     format = "rules"
+
+     [[rules.sources]]
+     name = "abuse.ch/urlhaus"
+     url = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules"
+     enabled = true
+     format = "rules"
+     ```
+     `{auth_key}` 占位符只能作为完整路径段出现一次；展示与持久化 URL 保留模板
+     字面，请求时只在内存展开。旧用法（URL 无占位符、`auth_key` 作为 HTTP
+     `Auth-Key` 请求头发送、仅同 origin 保留）仍兼容；旧配置若把 key 直接写进
+     URL（无占位符），展示/清洗时会在 path/query 内把已配置 key 字面值替换为
+     `***`，而带 `{auth_key}` 模板的 URL 原样保留（不做字面遮盖），应改为占位符。
+     查询串含
+     `auth/key/token/secret/password/sig` 等敏感参数仍会被拒绝。
+  4. 若旧配置显式写了 `rules.check_timeout_ms = 120000`，请改为 `900000`
+     （15 分钟，新默认）或删除该键以取默认；120000 在完整默认源集（慢链路下载
+     加 `suricata -T`）下不够。
+- 若部署使用 **settings applied 配置**（SQLite `config_versions` 覆盖启动时的
+  `sentinel.toml`）：只改磁盘 TOML 不会改变已应用快照，需在 WebUI 设置页用导入
+  TOML 或导入/apply 更新（`POST /api/v1/settings/import` 或草稿 apply），使新
+  applied 版本包含新的 `rules.sources`。
+
+### 11.2 申请与配置 Auth-Key
+
+1. 在 <https://auth.abuse.ch/> 免费注册并获取 Auth-Key（不要写入仓库、文档或
+   发布包；本文件不写值）。
+2. 管理员登录 WebUI `/settings` → “规则调度”分组，在每个规则源的“规则源 Auth-Key”
+   密码框中设置新值（write-only：不回显，保留/设置/清除三态），保存草稿
+   （`PATCH /api/v1/settings`，字段 `rule_source_auth_keys`）后点击“应用”。
+   也可以把 key 写入 secret store 的 `rules.sources.<name>.auth_key`（secret 文件
+   由键按 slug 规则转换，布局见 `RUNBOOK.md` §6）。key 不写入生成的 TOML、版本
+   快照、导出、API、日志、状态文件、manifest 或 ClickHouse，也不回显。
+3. `auth_key` 校验：占位符与旧 header 两种模式都拒绝 `{`/`}`（避免与
+   `{auth_key}` 占位符混淆）；占位符模式还只允许路径安全字符（ASCII 字母数字与
+   `-._~`）并额外拒绝 `.`/`..`（要求作为完整路径段出现）。旧无占位符用法仍按
+   原 header 值规则兼容，但旧 header key 若含花括号需更换为不含花括号的值。
+4. `rules.sources` 不是热更新字段：apply 响应会列出 `needs_restart`，需重启
+   `sentinel serve`（`sudo systemctl restart sentinel.service`）后新 URL/模板与
+   Auth-Key 才生效。
+
+### 11.3 行为与验证
+
+- 带 `{auth_key}` 的源未配置 Auth-Key 时配置仍合法，更新时跳过该源：不发网络
+  请求、不计入该源连续失败、不触发该源失败告警、不使用 `last_good` 回退，状态为
+  `needs_auth_key`（界面显示“需要 Auth-Key”，API/`status.json`/CLI 同样反映）；
+  ET Open 与 SSLBL 证书源仍正常更新。
+- 若配置里**只有**带 `{auth_key}` 的源且都没配置 Auth-Key（其他无 key 源被移除
+  或禁用），`sentinel rules update` 会失败并保留 last good，消息以
+  `no source produced rules: enabled sources require an Auth-Key` 开头，不会静默
+  成功；全局失败计数与第三次失败告警照常记录。默认配置仍含 ET Open 与 SSLBL
+  证书源，因此默认不会触发这个边界。
+- 迁移后核对：`sentinel --config /etc/sentinel/sentinel.toml config check`；
+  重启后 `sentinel --config /etc/sentinel/sentinel.toml rules status` 与 `/rules`
+  页确认无 `needs_auth_key` 与 410 错误，再按需执行 `sentinel rules update --check`
+  和 `sentinel rules update`。
+- 上游限制提示：`urlhaus-api`/`threatfox-api` 社区主机导出有每日下载字节限额，
+  超限返回 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为
+  文件大小 4 倍，含部分下载）；ThreatFox 规则约 29–38 MB、URLhaus 约 58–60 MB
+  （第三方报告，未用有效 key 实测），单源响应上限 256 MiB（归档解压 512 MiB、
+  单成员 64 MiB），下载超时默认 75 分钟、每轮更新总预算 3 小时、
+  `rules.check_timeout_ms` 默认 900000（15 分钟）、`rules.min_rules_ratio` 默认
+  0.5（以配置/代码为准）；实测依据与内存评估见 `deploy/rules/README.md`。真实
+  下载受慢链路与 429 影响；`rules.max_failed_rules` 默认 0 时若真实
+  ThreatFox/URLhaus 含被 `suricata -T` 拒绝的规则会令整轮失败（可按需调高）。
+  下载源（`rules` 与 `tar.gz` 内 `.rules`）畸形行跳过并在日志 warning 计数
+  （错误文本脱敏），有效规则保留，规则 header 含非 ASCII 跳过；本地
+  `rules.overrides_dir` 仍严格解析；空 payload 或全部行畸形仍视为失败并回退
+  last good。429 或失败时可能整轮保留 last good，不承诺自动部分更新。
+  商业/营利使用可能需要 Spamhaus 付费订阅；
+  SSLBL 证书 rules 文件头 `Last updated: 2026-10-21` 而 CSV 更新到 2026-12-02，
+  rules 可能滞后约 6 周（原因未核实，已知疑点/风险）。许可与署名要求见
+  `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`，未经许可不得用数据训练
+  AI 模型。

@@ -39,6 +39,79 @@
   重启中断与 Suricata 规则重载不重读主配置的限制（`suricata.config_path`
   历史路径问题本次不解决）。
 
+### 规则源：abuse.ch v2 路径 Auth-Key 与默认源调整
+
+- 规则源 URL 模板支持 `{auth_key}` 占位符（只能作为完整路径段出现一次），用于
+  abuse.ch v2 文件导出（`/v2/files/exports/{auth_key}/{file}`）：ThreatFox
+  `https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules`、
+  URLhaus
+  `https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules`。
+  请求时只在内存展开；展示与持久化 URL 保留模板字面；key 仍在“设置 → 规则调度”
+  的“规则源 Auth-Key”密码框或 secret store `rules.sources.<name>.auth_key` 中
+  write-only 配置，不写入生成的 TOML/版本/导出/API/日志/状态文件/manifest/
+  ClickHouse，也不回显。`auth_key` 两种模式都拒绝 `{`/`}`；占位符模式还须为路径
+  安全字符（ASCII 字母数字与 `-._~`）且不能是 `.`/`..`。
+- 旧用法完全兼容：无占位符的 URL 仍把 `auth_key` 作为 HTTP `Auth-Key` 请求头
+  发送（仅同 origin 保留）；旧配置把 key 直接写进 URL（无占位符）时，展示/清洗
+  在 URL 的 path/query 内把已配置 key 字面值替换为 `***`，带 `{auth_key}` 模板
+  的 URL 原样保留、不做字面遮盖；查询串仍禁止
+  `auth/key/token/secret/password/sig` 等敏感参数（状态/展示 URL 去 query）。
+- 无 key 行为：带 `{auth_key}` 的源未配置 Auth-Key 时配置仍合法，单个源更新跳过
+  （不发网络请求、不计该源失败次数/不触发该源失败告警、不使用 `last_good` 回退），
+  状态 `needs_auth_key`（界面显示“需要 Auth-Key”，提示“设置 → 规则调度”，API/
+  `status.json`/CLI 同样反映）；ET Open 与 SSLBL 证书源仍正常更新。若配置只有
+  占位符源且均未配置 key，整轮更新明确失败并保留 last good（全局失败计数与第三次
+  失败告警照常记录）。设置页 PATCH Auth-Key 后 apply 仍需重启 `sentinel serve`
+  （`rules.sources` 非热更新，`needs_restart`）。
+- 默认规则源（配置未显式写 `[[rules.sources]]` 时生效，均 enabled）调整为 4 个：
+  `et/open`（`suricata-8.0/emerging.rules.tar.gz`，`tar.gz`，无 key）、
+  `abuse.ch/sslbl-cert`
+  （`https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules`，`rules`，无 key，
+  CC0-1.0，Suricata ≥4.1.0 `tls_cert_fingerprint`）、`abuse.ch/threatfox` 与
+  `abuse.ch/urlhaus`（均为 `rules`、v2 路径 Auth-Key、abuse.ch Terms）。移除默认
+  `abuse.ch/feodotracker`（数据集为空，官方 FAQ 说明已空，CSV 头 2026-03-04 仅 5
+  条）与 `abuse.ch/sslbl-ja3`（ja3_fingerprints 头停在 2021-08-03，97 条）；
+  `feodo-csv` 解析器保留供旧配置兼容。
+- 上游与许可说明同步：旧 URLhaus `/downloads/rules/`、`/downloads/suricata/` 与
+  旧 ThreatFox `/downloads/` 自 2026-10-21 起 HTTP 410；abuse.ch v2 导出 Auth-Key
+  在 <https://auth.abuse.ch/> 免费注册（查询 API 才用请求头）；abuse.ch Terms
+  （2025-11-04 生效、2026-10-21 更新）公平使用/用量限制、社区主机导出每日下载
+  字节限额与 HTTP 429（`Retry-After`，重置 00:00 UTC，同一文件每日上限约为文件
+  大小 4 倍）、商业/营利使用可能需 Spamhaus 付费订阅（Feodo/SSLBL/YARAify 目前
+  CC0 免费无限制）、署名要求与不得未经许可训练 AI 模型；ThreatFox 约 29–38 MB
+  （仅导出过去 6 个月 IOC，SID 90000000–99999999 与 URLhaus/ET Open 不重叠）、
+  URLhaus 约 58–60 MB（第三方报告，未用有效 key 实测，每日更新远低于 5 分钟
+  抓取限制）；SSLBL 证书 rules 文件头 `Last updated: 2026-10-21` 而 CSV 更新到
+  2026-12-02（11,413 条），可能滞后约 6 周（原因未核实，已知疑点/风险）；不要与
+  旧语法 `sslblacklist.rules` 同时加载。ClickHouse `rule_sources.license` 写入
+  固定字符串：`et/open` → `mixed GPLv2/BSD`；`abuse.ch/sslbl-cert`（及旧
+  `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus`
+  与 `abuse.ch/threatfox` → `abuse.ch Terms of Use (commercial use may require
+  subscription)`。
+- 大文件/失败语义：单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB）、
+  下载超时默认 75 分钟、每轮更新总预算 3 小时（回滚仍 15 分钟）、
+  `rules.check_timeout_ms` 默认 900000（15 分钟）、`rules.min_rules_ratio` 默认
+  0.5（以配置/代码为准）；2026-12-19 实测到 abuse.ch/ET Open 约 15–36 KiB/s，
+  58 MiB 最慢约 68 分钟、整轮最慢约 128 分钟、合成 142.6 MB 候选 `suricata -T`
+  537s，60 MB 合成规则解析约 0.8s、整轮峰值内存约 1–2 GiB（含 `suricata -T`
+  最大约 2.5 GiB）。ThreatFox/URLhaus 429 或失败时可能整轮保留 last good（不
+  承诺自动部分更新）；空 payload 或全部行畸形仍视为失败并回退 last good。
+  真实下载受慢链路/429 影响；`rules.max_failed_rules` 默认 0 时真实
+  ThreatFox/URLhaus 若含被 `suricata -T` 拒绝的规则会令整轮失败（可调）；
+  ThreatFox/URLhaus 真实 38 MB/58 MB 文件未用有效 key 实测。
+- 下载源解析健壮性：下载的规则源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松
+  解析，单条畸形行跳过并在日志 warning 计数（最多保留前 3 条行错误，日志展示
+  首条并脱敏），有效规则保留；规则 header 含非 ASCII 视为畸形行跳过；`|xx|`
+  十六进制转义原样保留，CRLF、空行与注释行正常处理；本地 `overrides_dir` 仍
+  严格解析；SID 冲突与 `min_rules_ratio` 语义不变。
+- 迁移：显式 `[[rules.sources]]` 不会自动变更，需手动移除旧源、加入 sslbl-cert
+  与两条 `{auth_key}` 模板源并在“设置 → 规则调度”/secret store 配置 Auth-Key；旧 URLhaus
+  URL 已 410 必须替换；settings applied 配置（SQLite `config_versions`）需通过
+  设置页导入/apply 或导入 TOML 更新后重启 `sentinel serve`。文档同步
+  `deploy/rules/README.md`、`deploy/rules/LICENSES.md`、`docs/THIRD_PARTY.md`、
+  `docs/USER.md`、`docs/KNOWN_ISSUES.md`、`docs/RUNBOOK.md`、`docs/ADMIN.md`、
+  `docs/INSTALL.md`、`docs/UPGRADE.md`、`docs/HANDOVER.md`、`web/README.md`。
+
 ### 流影借鉴切片 7：PCAP 留存分级与全量 ring 配置化
 
 - 配置新增 `[pcap].mode = "alerts|all|off"`（显式优先；旧 `enabled`/

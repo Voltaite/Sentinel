@@ -1,8 +1,18 @@
 # 规则目录与本地覆盖
 
-`sentinel rules` 按 `docs/PLAN.md` §6.3 管理四个固定源（ET Open、
-Feodo Tracker、URLhaus、SSLBL JA3）。这个目录是模板和说明，不是运行时目录；
-运行时路径由配置决定：
+`sentinel rules` 按 `docs/PLAN.md` §6.3 管理规则源。默认四个源（仅在配置未显式
+写 `[[rules.sources]]` 时生效，均为 enabled）：
+
+| 源名 | URL | format | 说明 |
+|---|---|---|---|
+| `et/open` | `https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz` | `tar.gz` | 无 key；ET Open 每日更新 |
+| `abuse.ch/sslbl-cert` | `https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules` | `rules` | 无 key；CC0-1.0；Suricata ≥4.1.0 `tls_cert_fingerprint` 语法 |
+| `abuse.ch/threatfox` | `https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules` | `rules` | URL 路径 Auth-Key；abuse.ch Terms |
+| `abuse.ch/urlhaus` | `https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules` | `rules` | URL 路径 Auth-Key；abuse.ch Terms |
+
+`abuse.ch/feodotracker` 与 `abuse.ch/sslbl-ja3` 已从默认列表移除（原因见“上游
+可用性”）；`feodo-csv` 格式解析器保留供旧配置兼容，自定义源仍可用。这个目录是
+模板和说明，不是运行时目录；运行时路径由配置决定：
 
 | 配置 | 默认 | 内容 |
 |---|---|---|
@@ -98,6 +108,14 @@ Suricata 没运行时更新仍会安装新版本，但 manifest 保持
 `accepted=false, verified=false`，状态提示等待验证；下一次 unchanged 更新
 或 `serve` 启动会读 `ruleset-stats` 补验证并补标 accepted。
 
+下载的规则源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松解析：单条畸形行跳过并
+在日志 warning 记录跳过条数与错误摘要（最多保留前 3 条行错误，日志展示首条并
+脱敏），有效规则保留；规则 header 含非 ASCII 视为畸形行跳过（避免一个坏 host
+让整源失败，也因 Suricata `-T` 会因此报错）；`|xx|` 十六进制转义原样保留，
+CRLF、空行与注释行正常处理。本地 `overrides_dir` 的 `*.rules` 仍严格解析并报错。
+空 payload 或全部行畸形得到无规则，仍按“空/无规则视为失败”回退 last good；
+SID 冲突与 `min_rules_ratio` 语义不变。
+
 `rules.min_rules_ratio`（默认 0.5）拒绝比上一 accepted 版本小太多的候选；
 上游合法大幅缩水时用 `sentinel rules update --force` 跳过该检查。
 
@@ -108,32 +126,110 @@ Suricata 没运行时更新仍会安装新版本，但 manifest 保持
 
 ## Auth-Key
 
-`[[rules.sources]]` 的 `auth_key` 作为 `Auth-Key` 请求头发送，不写进 URL。
-状态文件、manifest、ClickHouse 和 `--json` 里的 URL 会去掉 query；URL 本身
-带 `?auth-key=`/`?api_key=` 之类参数会在更新时直接报错，提示改用
-`auth_key`。HTTP 重定向手动跟随：目标必须是 https（除非
-`rules.allow_insecure_http = true`），拒绝回环/私有/链路本地地址（域名会
-先解析再校验）；只有同 scheme+host+port 才保留 `Auth-Key`。配置的
-`auth_key` 不会被 `Config` 序列化写回。
+abuse.ch v2 文件导出把 Auth-Key 放在 URL 路径中
+（`/v2/files/exports/{auth_key}/{file}`）。在 `[[rules.sources]]` 的 `url` 里写
+`{auth_key}` 占位符（只能作为完整路径段出现一次），例如上面的 ThreatFox/URLhaus
+默认模板；值在“设置 → 规则调度”的“规则源 Auth-Key”密码框（或 secret store 的
+`rules.sources.<name>.auth_key`）中 write-only 配置，不写入生成的 TOML、版本快照、
+导出、API、日志、状态文件、manifest 或 ClickHouse，也不回显。请求时只在内存中
+展开，展示和持久化的 URL 保留 `{auth_key}` 模板字面。
+
+- 两种模式都拒绝 `{`/`}`；占位符模式下 `auth_key` 还必须为路径安全字符（ASCII
+  字母数字与 `-._~`）且不能是 `.`/`..`。旧 header key 含花括号需更换。
+- 旧用法完全兼容：URL 不含 `{auth_key}` 时，`auth_key` 仍作为 HTTP `Auth-Key`
+  请求头发送，仅同 scheme+host+port 保留。
+- 旧配置若把 key 直接写进 URL（无 `{auth_key}` 占位符），展示/清洗会在 URL 的
+  path/query 内把已配置 key 字面值替换为 `***`（不改 host/scheme 等）；带
+  `{auth_key}` 模板的 URL 原样保留、不做字面遮盖。新配置应使用 `{auth_key}`
+  占位符，不要把 key 拼进 URL。
+- URL 本身带 `?auth-key=`/`?api_key=`/`?token=`/`?secret=`/`?password=`/`?sig=`
+  之类敏感参数会在更新时直接报错，提示改用 `auth_key`。状态文件、manifest、
+  ClickHouse 和 `--json` 里的 URL 会去掉 query。
+- HTTP 重定向手动跟随：目标必须是 https（除非
+  `rules.allow_insecure_http = true`），拒绝回环/私有/链路本地地址（域名会
+  先解析再校验）；只有同 scheme+host+port 才保留 `Auth-Key`。配置的
+  `auth_key` 不会被 `Config` 序列化写回。
+- 带 `{auth_key}` 占位符的源若未配置 Auth-Key，配置仍合法，更新时跳过该源：
+  不发网络请求、不计失败次数、不触发失败告警、不使用 `last_good` 回退，状态为
+  `needs_auth_key`（界面显示“需要 Auth-Key”，API/`status.json`/CLI 同样反映）。
+  到“设置 → 规则调度”配置 Auth-Key 并 apply 后需重启 `sentinel serve` 生效（`rules.sources`
+  非热更新，沿用 `needs_restart` 机制）；ET Open 与 SSLBL 证书源仍正常更新。
+  若配置里**只有**占位符源且都没配 Auth-Key（其他无 key 源被移除或禁用），
+  `rules update` 会失败并保留 last good，错误消息为
+  `no source produced rules: enabled sources require an Auth-Key; configure auth_key or disable the source`；
+  默认配置含 ET Open 与 SSLBL 证书源，因此默认不会触发该边界。
 
 ## 许可与分发
 
 - `et/open`（ET Open）：**混合许可**，部分规则为 GPLv2、部分为 BSD，逐条
   以规则文件头部为准；UI 规则源页显示“BSD/GPLv2 混合”。上游规则包内的
   许可文件在解包时被忽略，分发含规则包的介质时必须从上游归档中附带
-  `LICENSE`/许可说明原文（见 `deploy/rules/LICENSES.md`）。
-- `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`（Feodo Tracker、SSLBL JA3）：
-  CC0-1.0（abuse.ch Terms of Use §3.4，商业与非商业均可使用）。
-- `abuse.ch/urlhaus`（URLhaus）：按 abuse.ch Terms of Use
-  （<https://abuse.ch/terms-of-use/>）使用，**不是 CC0-1.0**；§3 为公平使用
-  原则，§4.1 规定商业/营利使用可能需要付费订阅，具体以 abuse.ch 条款为准。
+  `LICENSE`/许可说明原文（见 `deploy/rules/LICENSES.md`）。ET Open 每日更新，
+  已含 `emerging-ja3.rules`、`threatview_CS_c2.rules` 等，不包含 URLhaus/
+  ThreatFox 规则文件。
+- `abuse.ch/sslbl-cert`（SSLBL 证书黑名单）：CC0-1.0；旧的
+  `abuse.ch/feodotracker`（`feodo-csv`）与 `abuse.ch/sslbl-ja3` 作为自定义源
+  使用时仍为 CC0-1.0。Feodo/SSLBL/YARAify 目前按 CC0 原则商用与非商用均免费
+  无限制。
+- `abuse.ch/threatfox`（ThreatFox）、`abuse.ch/urlhaus`（URLhaus）：按 abuse.ch
+  Terms of Use（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21
+  更新）使用，**不是 CC0-1.0**。平台免费但受公平使用/用量限制；非营利/非商用
+  可访问，超出限额可能限流（账号可被临时限制最长 72 小时）；公司/商业用途可能
+  需要 Spamhaus 付费订阅（URLhaus/ThreatFox/MalwareBazaar 等，
+  <https://www.spamhaus.com/data-access/abusech-api/>）。社区主机导出
+  （urlhaus-api/threatfox-api）有每日下载字节限额，超限返回 HTTP 429（带
+  `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分
+  下载）。需注明来源（abuse.ch/Spamhaus 署名）；未经许可不得用数据训练 AI 模型。
 - 本地 `local.rules`：由部署方自行负责其许可与来源。
+- 后端写入 ClickHouse `rule_sources.license` 的固定字符串：`et/open` →
+  `mixed GPLv2/BSD`；`abuse.ch/sslbl-cert`（及旧 `abuse.ch/feodotracker`、
+  `abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus` 与 `abuse.ch/threatfox`
+  → `abuse.ch Terms of Use (commercial use may require subscription)`；完整映射
+  见 `deploy/rules/LICENSES.md`。
 
 ## 上游可用性
 
-abuse.ch 自 2026-10-21 起对文件导出要求 Auth-Key，旧的 URLhaus 导出返回
-410。默认 URL 保留旧地址，源被标记失败并继续使用 last good；拿到 key 后
-把 key 填在 `[[rules.sources]]` 的 `auth_key`（作为 `Auth-Key` 头发送），
-不要拼进 URL。
-`abuse.ch/feodotracker` 的 CSV 导出仍可用，Sentinel 将其转换为
-`alert ip` 规则（SID 从 907000000 起，按 IP 排序稳定分配）。
+- 旧 URLhaus 导出 `https://urlhaus.abuse.ch/downloads/rules/` 与
+  `/downloads/suricata/` 自 2026-10-21 起 HTTP 410；旧 ThreatFox `/downloads/`
+  也 410。abuse.ch 所有 v2 文件导出要求 Auth-Key 放在 URL 路径中
+  （`/v2/files/exports/{auth_key}/{file}`），Auth-Key 在
+  <https://auth.abuse.ch/> 免费注册；查询 API 才用 `Auth-Key` 请求头。
+  默认 ThreatFox/URLhaus 源使用上面的 `{auth_key}` 模板，旧配置中的 410 地址
+  必须替换。
+- ThreatFox Suricata 规则仅导出过去 6 个月的 IOC，每 5 分钟生成；约 29–38 MB
+  （第三方报告，未用有效 key 实测）。SID = 90000000 + IOC id（区间
+  90000000–99999999），与 URLhaus（80863100 + URL id，80M 段）及 ET Open
+  （1–3464、2M–2.8M、100M 段）不重叠，无跨源 SID 冲突。
+- URLhaus Suricata 规则每 5 分钟生成，只含活跃或最近约 10 天新增 URL，仅匹配
+  HTTP 精确 URL；约 58–60 MB（第三方报告）。官方建议不要比每 5 分钟更频繁
+  抓取；Sentinel 默认每日更新，远低于限制。
+- SSLBL 证书 rules（`sslblacklist_tls_cert.rules`，Suricata ≥4.1.0 语法
+  `tls_cert_fingerprint`）：CC0，无 key，每 5 分钟生成；2026-12-19 实测
+  3.53 MB。文件头 `Last updated: 2026-10-21`，而 `sslblacklist.csv` 头更新到
+  2026-12-02（11,413 条），rules 可能滞后约 6 周、原因未核实，属于已知疑点/
+  风险。旧语法版本 `sslblacklist.rules`（`tls.fingerprint`）与它二选一，不要
+  同时加载。
+- 已从默认列表移除的源：`abuse.ch/feodotracker` 数据集为空（官方 FAQ 说明已空，
+  CSV 头 2026-03-04 仅 5 条），`abuse.ch/sslbl-ja3` 的 `ja3_fingerprints` 头停在
+  2021-08-03（97 条）；`feodo-csv` 格式解析器仍保留供旧配置兼容，自定义源仍可
+  使用（转换为 `alert ip` 规则，SID 从 907000000 起按 IP 排序稳定分配）。
+- 大文件与限额：单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB、最多
+  10000 成员），下载超时 `DOWNLOAD_TIMEOUT` 75 分钟，每轮更新总预算
+  `UPDATE_BUDGET` 3 小时（回滚仍 15 分钟），`rules.check_timeout_ms` 默认
+  900000（15 分钟），`rules.min_rules_ratio` 默认 0.5；29–58 MB 远低于单源上限。
+  2026-12-19 实测：到 abuse.ch/ET Open 约 15–36 KiB/s（Cloudflare 对照约
+  359 KiB/s），3.4 MB SSLBL 文件 180s 即超时，外推最慢 58 MiB URLhaus 约 68
+  分钟（75 分钟留余量）；最慢整轮约 128 分钟（3 小时预算）；合成 142.6 MB 候选
+  `suricata -T` 实测 537s（15 分钟留余量）；60 MB 合成规则解析约 0.8s，整轮峰值
+  内存约 1–2 GiB（含 `suricata -T` 最大约 2.5 GiB），29–60 MB 文件现有流程可行。
+  真实下载受慢链路与 abuse.ch 429 影响；`rules.max_failed_rules` 默认 0，若真实
+  ThreatFox/URLhaus 含被 `suricata -T` 拒绝的规则会令整轮失败（可按需调高）；
+  ThreatFox/URLhaus 真实 38 MB/58 MB 文件未用有效 key 实测。ThreatFox/URLhaus
+  在 429 或失败时，因 `min_rules_ratio` 可能整轮保留 last good（不承诺自动部分
+  更新）；空 payload 或全部行畸形仍视为失败并回退 last good。
+- 迁移：已有显式 `[[rules.sources]]` 的配置不会自动变更（默认列表只在未写
+  sources 时生效），需手动移除 feodotracker/sslbl-ja3 条目、加入
+  `abuse.ch/sslbl-cert` 与两条带 `{auth_key}` 模板的源，并在“设置 → 规则调度”
+  （或 secret store）配置 Auth-Key。若使用 settings applied 配置（SQLite `config_versions`
+  覆盖启动时 TOML），要通过设置页导入/apply 或导入 TOML 更新，再重启
+  `sentinel serve`（`rules.sources` 非热更新）。

@@ -125,8 +125,18 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 - `[rules].enabled` 默认 `false`：不自动联网更新规则；手工更新不受影响。
 - `[geoip]`：不自动下载数据库，需自行放入已获授权的 `.mmdb`（MaxMind GeoLite2
   或 DB-IP Lite），并遵守署名条款（见 `THIRD_PARTY.md`）。
-- 规则源 `abuse.ch URLhaus` 旧导出地址可能返回 410；其许可适用 abuse.ch Terms of
-  Use 而非 CC0-1.0（见 `THIRD_PARTY.md`/`SUPPLY_CHAIN.md`）。
+- 规则源默认四个源（仅未显式写 `[[rules.sources]]` 时生效）：`et/open`、
+  `abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`。ThreatFox/
+  URLhaus 的 v2 导出要求 Auth-Key 放在 URL 路径中，默认 URL 使用 `{auth_key}`
+  占位符（完整路径段、出现一次），在“设置 → 规则调度”的“规则源 Auth-Key”密码框
+  或 secret store `rules.sources.<name>.auth_key` 中 write-only 配置；未配置的源
+  状态为 `needs_auth_key`（界面“需要 Auth-Key”），更新时跳过、不计该源失败，
+  配置后需 apply 并重启 `sentinel serve`（`rules.sources` 非热更新）。旧 URLhaus
+  （`/downloads/rules/`、`/downloads/suricata/`）与旧 ThreatFox `/downloads/`
+  自 2026-10-21 起返回 410；`abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3` 已退出
+  默认列表（`feodo-csv` 解析器保留兼容）。ThreatFox/URLhaus 适用 abuse.ch Terms
+  of Use 而非 CC0-1.0（公平使用/每日导出字节限额、商业使用可能需要 Spamhaus
+  付费订阅；见 `THIRD_PARTY.md`/`deploy/rules/LICENSES.md`）。
 
 ### 2.2 WebUI 配置：草稿、版本、apply 与回滚
 
@@ -143,7 +153,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    `per_flow_max_bytes`/`extract_before_sec`/`extract_after_sec`），
    `needs_restart` 中的字段需重启 `sentinel serve`（`pcap.mode`、
    `pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
-   `pcap.flows_dir` 等；旧 `pcap.enabled`/`pcap_full_capture_ring` 仅在其改变
+   `pcap.flows_dir`、`rules.sources`（含规则源 Auth-Key）等；旧 `pcap.enabled`/`pcap_full_capture_ring` 仅在其改变
    有效 mode 时以 `pcap.mode` 报告，无实际变化的旧字段不触发重启）。生成的
    `retention-policy.json` 会带有效 `mode`、`effective_ring_dir`、
    `ring_cleanup_enabled` 与 ring 预算字段；`suricata.yaml` 按有效模式渲染。响应
@@ -182,8 +192,20 @@ sudo sentinel --config /etc/sentinel/sentinel.toml rules rollback
 
 更新会下载源、用 `suricata -T` 校验候选、原子切换 `current` 并触发 Suricata
 reload/stats 校验；失败或条数低于 `rules.min_rules_ratio` 时自动回滚且不发布
-坏规则。`--check` 不写任何文件/数据库。规则源 `auth_key` 用请求头发送，不出现在
-URL/日志/状态文件。
+坏规则。下载源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松解析：单条畸形行跳过并
+在日志 warning 计数（错误文本脱敏），有效规则保留，规则 header 含非 ASCII 视为
+畸形行跳过；本地 `rules.overrides_dir` 的 `*.rules` 仍严格解析；空 payload 或
+全部行畸形仍按“空/无规则”失败回退 last good。下载超时默认 75 分钟、每轮更新
+总预算 3 小时、`rules.check_timeout_ms` 默认 900000；真实大源下载受慢链路/429
+影响，`max_failed_rules` 默认 0 时含被 `suricata -T` 拒绝的规则会整轮失败（可调），
+详见 `KNOWN_ISSUES.md` 与 `deploy/rules/README.md`。`--check` 不写任何文件或数据库。
+规则源 `auth_key` 在 URL 带 `{auth_key}`
+占位符时只在请求时于内存展开（模板保留在展示与持久化 URL 中），无占位符的旧
+用法仍作为 `Auth-Key` 请求头发送（仅同 origin）；key 不出现在日志、状态文件、
+manifest、ClickHouse、生成 TOML 或导出中。占位符模式下 key 须为路径安全字符
+（ASCII 字母数字与 `-._~`）。带占位符但未配置 key 的源在更新时跳过，状态
+`needs_auth_key`（不计失败、不告警、不用 last good 回退）；配置 key 并 apply 后
+需重启 `sentinel serve` 生效。
 
 资产：
 
@@ -586,9 +608,14 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   9000 端口只对 Sentinel 主机开放，不要暴露到不可信网络。
 - 若经反向代理访问，设置 `[auth].cookie_secure = true` 并要求代理转发
   `X-Forwarded-For`，同时把代理地址/CIDR 写入 `[auth].trusted_proxies`。
-- 出站：规则更新需要访问规则源（https；`allow_insecure_http` 默认 false）、
-  syslog 收集端与 ClickHouse；不需要 Sentinel 自身抓包权限（无
-  `CAP_NET_RAW`/`CAP_NET_ADMIN`）。
+- 出站：规则更新需要访问规则源（https；`allow_insecure_http` 默认 false；包括
+  `rules.emergingthreats.net`、`sslbl.abuse.ch`，以及 v2 导出需要的
+  `urlhaus-api.abuse.ch`、`threatfox-api.abuse.ch`；Auth-Key 在
+  <https://auth.abuse.ch/> 免费注册）、syslog 收集端与 ClickHouse；不需要
+  Sentinel 自身抓包权限（无 `CAP_NET_RAW`/`CAP_NET_ADMIN`）。注意 abuse.ch
+  社区主机导出的每日下载字节限额（超限 HTTP 429，带 `Retry-After`，重置
+  00:00 UTC；同一文件每日上限约为文件大小 4 倍）与商业使用可能需要 Spamhaus
+  付费订阅的条款。
 - 安全响应头与 CSP 由服务统一添加（`X-Content-Type-Options: nosniff`、
   `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`
   等）；CSP 当前保留 `script-src/style-src 'unsafe-inline'` 以兼容 SvelteKit
@@ -601,7 +628,12 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   （apply 成功后才提交到 active）。只读回退可读 `$CREDENTIALS_DIRECTORY`。
 - secret 值**不写入** SQLite、配置版本快照、diff、导出、日志或审计；只记录键名
   与是否已配置。支持的 secret 键：`storage.clickhouse.password` 与规则源
-  `rules.sources.<name>.auth_key`。
+  `rules.sources.<name>.auth_key`（可在“设置 → 规则调度”的“规则源 Auth-Key”密码框 write-only
+  配置，或通过导入 `secrets`/secret store 写入；URL 中保留 `{auth_key}` 模板
+  字面，请求时内存展开；旧配置把 key 直接写进 URL（无占位符）时，展示/清洗会在
+  URL 的 path/query 内以 `***` 替换该已配置字面值（带 `{auth_key}` 模板的 URL
+  原样保留），应迁移到占位符）。`rules.sources` 非热更新，apply 后需重启
+  `sentinel serve` 才生效。
 - 备份包包含 active secret 明文（`0700`/`0600`），备份介质必须访问受控；备份
   当前不加密、不签名。
 - 不使用系统 keyring/Secret Service 作为主存储：无桌面 session bus、systemd

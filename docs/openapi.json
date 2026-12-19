@@ -9813,11 +9813,11 @@
           },
           "status": {
             "type": "string",
-            "description": "`success`, `not-modified`, `cached`, `failed`, `disabled` or `unknown`."
+            "description": "`success`, `not-modified`, `cached`, `failed`, `needs_auth_key`,\n`disabled` or `unknown`."
           },
           "url": {
             "type": "string",
-            "description": "Public URL (query strings and credentials are stripped)."
+            "description": "Public URL: query strings and `user:pass@` userinfo are stripped. A\n`{auth_key}` URL template is kept literal and never literal-key masked;\nfor a legacy URL without the placeholder, the configured auth key is\nmasked as `***` within the path and query."
           }
         }
       },
@@ -10261,11 +10261,11 @@
           },
           "status": {
             "type": "string",
-            "description": "`success`, `not-modified` or `failed`."
+            "description": "`success`, `not-modified`, `cached`, `failed` or `needs_auth_key`."
           },
           "url": {
             "type": "string",
-            "description": "Public URL with credentials and query strings stripped."
+            "description": "Public URL: query strings and `user:pass@` userinfo are stripped. A\n`{auth_key}` URL template is kept literal and never literal-key masked;\nfor a legacy URL without the placeholder, the configured auth key is\nmasked as `***` within the path and query."
           }
         }
       },
@@ -11813,7 +11813,7 @@
           },
           "url": {
             "type": "string",
-            "description": "Public URL (credentials and query strings stripped)."
+            "description": "Public URL: query strings and `user:pass@` userinfo are stripped. A\n`{auth_key}` URL template is kept literal and never literal-key masked;\nfor a legacy URL without the placeholder, the configured auth key is\nmasked as `***` within the path and query."
           }
         }
       },

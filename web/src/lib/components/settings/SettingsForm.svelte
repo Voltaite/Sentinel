@@ -19,6 +19,8 @@
 		ruleAuthKeyIntent,
 		ruleAuthKeySlot,
 		ruleAuthKeyValue,
+		ruleSourceAuthKeyHint,
+		ruleSourceNeedsAuthKey,
 		settingsToDraft,
 		type FieldValue,
 		type FormFieldKey,
@@ -447,11 +449,25 @@
 										{@const error = fieldError(fieldKey)}
 										{@const intent = ruleAuthKeyIntent(source, draft)}
 										{@const clearChecked = ruleAuthKeyClearChecked(draft, source.name)}
+										{@const needsAuthKey = ruleSourceNeedsAuthKey(
+											source.url,
+											source.auth_key_configured,
+											source.enabled
+										)}
+										{@const authKeyHint = ruleSourceAuthKeyHint(source, draft)}
 										<li class="min-w-0 px-3 py-2.5">
 											<div class="flex min-w-0 flex-wrap items-start justify-between gap-2">
 												<div class="min-w-0">
 													<p class="font-medium text-ink">{source.name}</p>
 													<p class="num break-all text-[11px] text-ink-3">{source.url}</p>
+													{#if authKeyHint}
+														<p
+															class="mt-1 min-w-0 break-words text-[11px] leading-snug text-warn"
+															data-rule-auth-key-hint
+														>
+															{authKeyHint}
+														</p>
+													{/if}
 												</div>
 												<div class="flex shrink-0 flex-wrap items-center gap-1.5">
 													<span
@@ -469,6 +485,14 @@
 													>
 														{source.auth_key_configured ? '已配置' : '未配置'}
 													</span>
+													{#if needsAuthKey}
+														<span
+															class="badge border-warn-line bg-warn-bg text-warn"
+															data-rule-auth-key-needs-key
+														>
+															需要 Auth-Key
+														</span>
+													{/if}
 													<span
 														class="badge {intent === 'set'
 															? 'border-primary-line bg-primary-tint text-primary'

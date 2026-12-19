@@ -127,8 +127,14 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   数据目录。
 - 安装后按需修改 `/etc/sentinel/sentinel.toml`：ClickHouse 连接与密码、监听地址
   （默认 `127.0.0.1:8080`，管理面不要直接暴露公网）、`auth.require_auth`
-  （默认 `true`）、规则源（示例配置里的在线 URL 与 `[rules].enabled = false`
-  保持仓库现状；启用前确认网络与规则源许可）。
+  （默认 `true`）、规则源（示例配置列出默认四个源：`et/open`、
+  `abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，后两者 URL
+  模板含 `{auth_key}`，保持 `[rules].enabled = false`；启用前确认网络与规则源
+  许可，并在“设置 → 规则调度”的“规则源 Auth-Key”密码框或 secret store 配置 Auth-Key 后 apply、
+  重启 `sentinel serve`；未配置 Auth-Key 的 `{auth_key}` 源状态为
+  `needs_auth_key`，不会发请求也不计该源失败；Auth-Key 可在 <https://auth.abuse.ch/>
+  免费注册）。旧 URLhaus/ThreatFox 导出地址已返回 410，需使用示例中的 v2 模板；
+  许可与署名要求见 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`。
 - 修改配置后先校验：`sudo sentinel --config /etc/sentinel/sentinel.toml config check`。
 
 ### WebUI 服务控制通道（root helper）

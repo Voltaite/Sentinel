@@ -179,6 +179,15 @@ pub const MAX_SYSLOG_TEMPLATE_LENGTH: usize = 4096;
 pub const MAX_HOST_LENGTH: usize = 255;
 /// Upper bound for a write-only secret value.
 pub const MAX_SECRET_LENGTH: usize = 4096;
+/// Path-segment placeholder expanded with the source's configured `auth_key`
+/// at request time. The literal template stays in state, status and manifests.
+pub const RULE_AUTH_KEY_PLACEHOLDER: &str = "{auth_key}";
+
+/// Whether a rule source URL contains the `{auth_key}` placeholder literal.
+#[must_use]
+pub fn rule_url_uses_auth_key_placeholder(url: &str) -> bool {
+    url.contains(RULE_AUTH_KEY_PLACEHOLDER)
+}
 
 /// Validate a rule-source `auth_key` value for `Config::validate`.
 ///
@@ -192,12 +201,225 @@ pub fn validate_rule_auth_key_value(value: &str) -> Result<(), String> {
     if value.len() > MAX_SECRET_LENGTH {
         return Err(format!("must be at most {MAX_SECRET_LENGTH} characters"));
     }
+    if value.contains('{') || value.contains('}') {
+        return Err("must not contain '{' or '}'".to_owned());
+    }
     if !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
         || reqwest::header::HeaderValue::from_str(value).is_err()
     {
         return Err("must be a valid visible-ASCII HTTP header value".to_owned());
     }
     Ok(())
+}
+
+/// Validate an `auth_key` that will be expanded into a URL path segment.
+///
+/// Only ASCII letters, digits and `-._~` are allowed so the key cannot alter
+/// the URL structure, query, fragment or percent encoding. Error text is fixed
+/// and never includes the rejected value.
+pub fn validate_rule_auth_key_path_segment(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("must not be empty when set".to_owned());
+    }
+    if value.len() > MAX_SECRET_LENGTH {
+        return Err(format!("must be at most {MAX_SECRET_LENGTH} bytes"));
+    }
+    if value.contains('{') || value.contains('}') {
+        return Err("must not contain '{' or '}'".to_owned());
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err(
+            "must use only ASCII letters, digits and -._~ when the URL contains {auth_key}"
+                .to_owned(),
+        );
+    }
+    if value == "." || value == ".." {
+        return Err("must not be . or .. when the URL contains {auth_key}".to_owned());
+    }
+    Ok(())
+}
+
+/// Validate a rule-source `auth_key` in the context of its URL: placeholder
+/// URLs require a path-safe key, header URLs keep the legacy header rules.
+///
+/// # Errors
+///
+/// Returns a fixed message (never containing the key) when invalid.
+pub fn validate_rule_auth_key_value_for_url(value: &str, url: &str) -> Result<(), String> {
+    if rule_url_uses_auth_key_placeholder(url) {
+        validate_rule_auth_key_path_segment(value)
+    } else {
+        validate_rule_auth_key_value(value)
+    }
+}
+
+/// Check that `url` uses `{auth_key}` only as a single complete path segment
+/// and contains no other braces.
+///
+/// Returns `Ok(true)` when the URL uses the placeholder, `Ok(false)` when it
+/// does not, and a fixed error message (never containing the URL or a key
+/// value) when the placeholder/braces are misplaced.
+fn rule_url_placeholder_check(url: &str) -> Result<bool, &'static str> {
+    let occurrences = url.matches(RULE_AUTH_KEY_PLACEHOLDER).count();
+    if occurrences > 1 {
+        return Err("must contain {auth_key} at most once");
+    }
+    let without_placeholder = if occurrences == 1 {
+        url.replacen(RULE_AUTH_KEY_PLACEHOLDER, "", 1)
+    } else {
+        url.to_owned()
+    };
+    if without_placeholder.contains('{') || without_placeholder.contains('}') {
+        return Err("must not contain braces other than the {auth_key} placeholder");
+    }
+    if occurrences == 0 {
+        return Ok(false);
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return Err("must use {auth_key} as a complete path segment");
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let tail = &rest[authority_end..];
+    if !tail.starts_with('/') {
+        return Err("must use {auth_key} as a complete path segment");
+    }
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    let placeholder_offset = url.find(RULE_AUTH_KEY_PLACEHOLDER).unwrap_or(usize::MAX);
+    let scheme_len = url.len() - rest.len();
+    let path_range_start = scheme_len + authority_end;
+    let path_range_end = path_range_start + path_end;
+    if placeholder_offset < path_range_start
+        || placeholder_offset + RULE_AUTH_KEY_PLACEHOLDER.len() > path_range_end
+    {
+        return Err("must use {auth_key} as a complete path segment");
+    }
+    if !path
+        .split('/')
+        .any(|segment| segment == RULE_AUTH_KEY_PLACEHOLDER)
+    {
+        return Err("must use {auth_key} as a complete path segment");
+    }
+    Ok(true)
+}
+
+/// Replace every literal `secret` in `text` with `***`, leaving the
+/// `{auth_key}` placeholder intact even when the secret happens to share a
+/// substring with it.
+#[must_use]
+pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    let Some(secret) = secret.filter(|secret| !secret.is_empty()) else {
+        return text.to_owned();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(RULE_AUTH_KEY_PLACEHOLDER) {
+        out.push_str(&rest[..index].replace(secret, "***"));
+        out.push_str(RULE_AUTH_KEY_PLACEHOLDER);
+        rest = &rest[index + RULE_AUTH_KEY_PLACEHOLDER.len()..];
+    }
+    out.push_str(&rest.replace(secret, "***"));
+    out
+}
+
+/// Replace literal secret values in the path and query of a URL with `***`.
+///
+/// URLs containing the `{auth_key}` placeholder are returned unchanged: the
+/// template itself never contains the key, and masking a key that equals a
+/// fixed template segment (`v2`, `files`, `exports`, `open`) would corrupt it.
+/// For legacy URLs without the placeholder only the path and query are
+/// rewritten as substrings; the scheme, authority (userinfo/host/port) and
+/// fragment are preserved byte-for-byte. Empty secrets are skipped, longer
+/// secrets are matched first, and an existing `***` mask is copied as a unit
+/// so a short secret such as `*` cannot make it grow and repeated redaction is
+/// idempotent.
+#[must_use]
+fn redact_url_literals<'a>(url: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    if rule_url_uses_auth_key_placeholder(url) {
+        return url.to_owned();
+    }
+    let mut candidates: Vec<&str> = secrets
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return url.to_owned();
+    }
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let tail = &rest[authority_end..];
+    let fragment_start = tail.find('#').unwrap_or(tail.len());
+    let region = &tail[..fragment_start];
+    if !candidates.iter().any(|secret| region.contains(*secret)) {
+        return url.to_owned();
+    }
+    let mut masked = String::with_capacity(region.len());
+    let mut index = 0;
+    while index < region.len() {
+        let remaining = &region[index..];
+        if remaining.starts_with("***") {
+            masked.push_str("***");
+            index += 3;
+            continue;
+        }
+        if let Some(secret) = candidates
+            .iter()
+            .find(|secret| remaining.starts_with(**secret))
+        {
+            masked.push_str("***");
+            index += secret.len();
+            continue;
+        }
+        let character = remaining.chars().next().expect("remaining is non-empty");
+        masked.push(character);
+        index += character.len_utf8();
+    }
+    format!(
+        "{scheme}://{}{}{}",
+        &rest[..authority_end],
+        masked,
+        &tail[fragment_start..]
+    )
+}
+
+/// Replace literal occurrences of one secret in the URL path and query with
+/// `***`; URLs using the `{auth_key}` placeholder are left unchanged.
+#[must_use]
+pub(crate) fn redact_url_literal_secret(url: &str, secret: &str) -> String {
+    redact_url_literals(url, std::iter::once(secret))
+}
+
+/// Replace literal occurrences of any of `secrets` in the URL path and query
+/// with `***`; URLs using the `{auth_key}` placeholder are left unchanged.
+#[must_use]
+pub(crate) fn redact_url_literal_secrets(url: &str, secrets: &[String]) -> String {
+    redact_url_literals(url, secrets.iter().map(String::as_str))
+}
+
+/// Redact an already public/sanitized URL when a legacy configuration embedded
+/// the source's `auth_key` literally in the path or query. Template URLs with
+/// `{auth_key}` are returned unchanged.
+#[must_use]
+pub fn redact_secret_from_url(url: &str, auth_key: Option<&str>) -> String {
+    let Some(secret) = auth_key.filter(|secret| !secret.is_empty()) else {
+        return url.to_owned();
+    };
+    redact_url_literal_secret(url, secret)
+}
+
+/// `sanitize_rule_url` plus legacy literal auth-key redaction for source URLs
+/// that are shown to operators or persisted outside the secret store. Template
+/// URLs keep `{auth_key}` verbatim while still having query/userinfo removed.
+#[must_use]
+pub fn sanitize_rule_source_url(url: &str, auth_key: Option<&str>) -> String {
+    redact_secret_from_url(&sanitize_rule_url(url), auth_key)
 }
 
 /// Default Suricata binary.
@@ -240,7 +462,11 @@ pub const DEFAULT_RULES_MAX_VERSIONS: usize = 5;
 /// restored. `0` means any failed rule is a failure.
 pub const DEFAULT_RULES_MAX_FAILED_RULES: u32 = 0;
 /// How long `suricata -T -S <candidate>` may run.
-pub const DEFAULT_RULES_CHECK_TIMEOUT_MS: u64 = 120_000;
+///
+/// The full default source set (ET Open plus the abuse.ch exports) is tens of
+/// megabytes and Suricata's MPM compilation can take several minutes on a
+/// small host; 15 minutes leaves room for ~150 MB candidates.
+pub const DEFAULT_RULES_CHECK_TIMEOUT_MS: u64 = 900_000;
 /// Upper bound of the random delay added to the daily run.
 pub const DEFAULT_RULES_JITTER_SECS: u64 = 300;
 /// Reject a candidate whose rule count is below this fraction of the last
@@ -996,7 +1222,8 @@ pub struct RulesConfig {
     pub reload_settle_ms: u64,
     /// Allow plain `http://` source URLs (test mirrors only).
     pub allow_insecure_http: bool,
-    /// The fixed source list (four by default).
+    /// The fixed source list (four by default: ET Open, SSLBL certificate
+    /// blacklist and the two abuse.ch v2 exports that need an auth key).
     pub sources: Vec<RuleSourceConfig>,
 }
 
@@ -1029,11 +1256,14 @@ pub struct RuleSourceConfig {
     /// Stable name stored in `rule_sids.source` and `rule_sources.source`.
     pub name: String,
     /// Download URL. Must be `https://` unless `rules.allow_insecure_http`
-    /// is set. A query string is stripped from status and logs.
+    /// is set. A query string is stripped from status and logs. A complete
+    /// `{auth_key}` path segment is expanded at request time from `auth_key`.
     pub url: String,
-    /// Optional feed key sent as the `Auth-Key` request header (abuse.ch).
-    /// Never persisted, logged or serialised; serializing a `Config` omits it
-    /// so `sentinel config check` can never echo it back.
+    /// Optional feed key. With a `{auth_key}` URL placeholder it is expanded
+    /// into the path segment at request time; otherwise it is sent as the
+    /// `Auth-Key` request header (legacy abuse.ch feeds). Never persisted,
+    /// logged or serialised; serializing a `Config` omits it so
+    /// `sentinel config check` can never echo it back.
     #[serde(default, skip_serializing)]
     pub auth_key: Option<String>,
     /// Whether the update includes this source.
@@ -1047,7 +1277,10 @@ impl std::fmt::Debug for RuleSourceConfig {
         formatter
             .debug_struct("RuleSourceConfig")
             .field("name", &self.name)
-            .field("url", &redact_source_url(&self.url))
+            .field(
+                "url",
+                &redact_source_url(&self.url, self.auth_key.as_deref()),
+            )
             .field("auth_key", &self.auth_key.as_ref().map(|_| "***"))
             .field("enabled", &self.enabled)
             .field("format", &self.format)
@@ -1094,7 +1327,10 @@ impl RuleSourceFormat {
     }
 }
 
-/// The built-in source list: ET Open plus three abuse.ch feeds (PLAN.md §6.3).
+/// The built-in source list: ET Open, the SSLBL certificate blacklist without
+/// a key, and the ThreatFox/URLhaus abuse.ch v2 exports. The two v2 exports
+/// use a `{auth_key}` path placeholder and are skipped with `needs_auth_key`
+/// until an operator configures a key (PLAN.md §6.3).
 #[must_use]
 pub fn default_rule_sources() -> Vec<RuleSourceConfig> {
     vec![
@@ -1107,24 +1343,24 @@ pub fn default_rule_sources() -> Vec<RuleSourceConfig> {
             format: RuleSourceFormat::TarGz,
         },
         RuleSourceConfig {
-            name: "abuse.ch/feodotracker".to_owned(),
-            url: "https://feodotracker.abuse.ch/downloads/ipblocklist.csv".to_owned(),
-            auth_key: None,
-            enabled: true,
-            format: RuleSourceFormat::FeodoCsv,
-        },
-        RuleSourceConfig {
-            name: "abuse.ch/urlhaus".to_owned(),
-            // The legacy export answers 410 since 2026-10-21; abuse.ch now
-            // requires an Auth-Key. Replace this URL when a key is available.
-            url: "https://urlhaus.abuse.ch/downloads/rules/".to_owned(),
+            name: "abuse.ch/sslbl-cert".to_owned(),
+            url: "https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules".to_owned(),
             auth_key: None,
             enabled: true,
             format: RuleSourceFormat::Rules,
         },
         RuleSourceConfig {
-            name: "abuse.ch/sslbl-ja3".to_owned(),
-            url: "https://sslbl.abuse.ch/blacklist/ja3_fingerprints.rules".to_owned(),
+            name: "abuse.ch/threatfox".to_owned(),
+            url: "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules"
+                .to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        },
+        RuleSourceConfig {
+            name: "abuse.ch/urlhaus".to_owned(),
+            url: "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules"
+                .to_owned(),
             auth_key: None,
             enabled: true,
             format: RuleSourceFormat::Rules,
@@ -1646,7 +1882,7 @@ impl Config {
                 }
             }
             if let Some(key) = source.auth_key.as_deref()
-                && let Err(message) = validate_rule_auth_key_value(key)
+                && let Err(message) = validate_rule_auth_key_value_for_url(key, &source.url)
             {
                 problems.push(format!("rules.sources[{index}].auth_key: {message}"));
             }
@@ -1654,6 +1890,9 @@ impl Config {
                 problems.push(format!(
                     "rules.sources[{index}].url: must be at most {MAX_RULE_URL_LENGTH} characters"
                 ));
+            }
+            if let Err(message) = rule_url_placeholder_check(&source.url) {
+                problems.push(format!("rules.sources[{index}].url: {message}"));
             }
             if url_has_userinfo(&source.url) {
                 problems.push(format!(
@@ -1779,7 +2018,7 @@ fn is_sensitive_query_pair(pair: &str) -> bool {
     .any(|needle| decoded.contains(needle))
 }
 
-fn url_has_sensitive_query(url: &str) -> bool {
+pub(crate) fn url_has_sensitive_query(url: &str) -> bool {
     let Some((_, rest)) = url.split_once('?') else {
         return false;
     };
@@ -1818,12 +2057,13 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// URL safe for Debug output: strip query/fragment and userinfo.
-fn redact_source_url(url: &str) -> String {
-    sanitize_rule_url(url)
+/// URL safe for Debug output: strip query/fragment and userinfo, and redact a
+/// legacy literal configured auth key from the remaining URL path.
+fn redact_source_url(url: &str, auth_key: Option<&str>) -> String {
+    sanitize_rule_source_url(url, auth_key)
         .split('?')
         .next()
-        .unwrap_or(url)
+        .unwrap_or_default()
         .to_owned()
 }
 
@@ -2280,7 +2520,65 @@ mod tests {
         // A partial table keeps the four built-in sources.
         assert_eq!(config.rules.sources.len(), 4);
         assert_eq!(config.rules.sources[0].format, RuleSourceFormat::TarGz);
-        assert_eq!(config.rules.sources[1].format, RuleSourceFormat::FeodoCsv);
+        assert_eq!(config.rules.sources[1].format, RuleSourceFormat::Rules);
+    }
+
+    #[test]
+    fn default_rule_sources_are_the_documented_four() {
+        let sources = default_rule_sources();
+        let summary: Vec<(&str, &str, RuleSourceFormat, bool, bool)> = sources
+            .iter()
+            .map(|source| {
+                (
+                    source.name.as_str(),
+                    source.url.as_str(),
+                    source.format,
+                    source.enabled,
+                    source.auth_key.is_none(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "et/open",
+                    "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz",
+                    RuleSourceFormat::TarGz,
+                    true,
+                    true,
+                ),
+                (
+                    "abuse.ch/sslbl-cert",
+                    "https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules",
+                    RuleSourceFormat::Rules,
+                    true,
+                    true,
+                ),
+                (
+                    "abuse.ch/threatfox",
+                    "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules",
+                    RuleSourceFormat::Rules,
+                    true,
+                    true,
+                ),
+                (
+                    "abuse.ch/urlhaus",
+                    "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules",
+                    RuleSourceFormat::Rules,
+                    true,
+                    true,
+                ),
+            ]
+        );
+        assert!(
+            rule_url_uses_auth_key_placeholder(&sources[2].url)
+                && rule_url_uses_auth_key_placeholder(&sources[3].url)
+        );
+        assert!(
+            !rule_url_uses_auth_key_placeholder(&sources[0].url)
+                && !rule_url_uses_auth_key_placeholder(&sources[1].url)
+        );
     }
 
     #[test]
@@ -2296,7 +2594,12 @@ mod tests {
 
         let toml = config.to_toml_string().unwrap();
         assert!(!toml.contains("topsecret"), "{toml}");
-        assert!(!toml.contains("auth_key"), "{toml}");
+        assert!(
+            !toml
+                .lines()
+                .any(|line| line.trim_start().starts_with("auth_key")),
+            "{toml}"
+        );
     }
 
     #[test]
@@ -2490,6 +2793,347 @@ mod tests {
         )
         .unwrap_err();
         assert!(colliding.to_string().contains("collides"), "{colliding}");
+    }
+
+    #[test]
+    fn rule_source_auth_key_placeholder_is_validated() {
+        let template =
+            "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules";
+        let mut config = Config::default();
+        config.rules.sources = vec![RuleSourceConfig {
+            name: "x".to_owned(),
+            url: template.to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        }];
+        config.validate().unwrap();
+        config.rules.sources[0].auth_key = Some("abc-._~XYZ019".to_owned());
+        config.validate().unwrap();
+        config.rules.sources[0].auth_key = Some("a".repeat(MAX_SECRET_LENGTH));
+        config.validate().unwrap();
+        config.rules.sources[0].auth_key = Some("a".repeat(MAX_SECRET_LENGTH + 1));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("rules.sources[0].auth_key"), "{err}");
+        assert!(!err.contains(&"a".repeat(MAX_SECRET_LENGTH + 1)), "{err}");
+
+        for valid in [
+            "https://example.test/{auth_key}",
+            "https://example.test/a/{auth_key}/b.rules",
+            "https://example.test/{auth_key}/b.rules?format=rules",
+        ] {
+            let mut config = Config::default();
+            config.rules.sources = vec![RuleSourceConfig {
+                name: "x".to_owned(),
+                url: valid.to_owned(),
+                auth_key: None,
+                enabled: true,
+                format: RuleSourceFormat::Rules,
+            }];
+            config.validate().unwrap();
+        }
+
+        for invalid in [
+            "https://{auth_key}.example.test/feed",
+            "https://user:{auth_key}@example.test/feed",
+            "https://example.test/feed?x={auth_key}",
+            "https://example.test/feed?token={auth_key}",
+            "https://example.test/feed#{auth_key}",
+            "https://example.test/{auth_key}/x/{auth_key}",
+            "https://example.test/prefix{auth_key}/feed",
+            "https://example.test/{auth_key}suffix/feed",
+            "https://example.test/a/{other}/feed",
+            "https://example.test/{{auth_key}}/feed",
+            "https://example.test/{auth_key}/feed?x={}",
+        ] {
+            let mut config = Config::default();
+            config.rules.sources = vec![RuleSourceConfig {
+                name: "x".to_owned(),
+                url: invalid.to_owned(),
+                auth_key: None,
+                enabled: true,
+                format: RuleSourceFormat::Rules,
+            }];
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("rules.sources[0].url"), "{invalid}: {err}");
+            assert!(!err.contains("https://"), "{invalid}: {err}");
+        }
+
+        for bad in [
+            "bad/key",
+            "bad?key",
+            "bad#key",
+            "bad%20key",
+            "bad key",
+            "bad+key",
+            "中文",
+            "",
+        ] {
+            let mut config = Config::default();
+            config.rules.sources = vec![RuleSourceConfig {
+                name: "x".to_owned(),
+                url: template.to_owned(),
+                auth_key: Some(bad.to_owned()),
+                enabled: true,
+                format: RuleSourceFormat::Rules,
+            }];
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("rules.sources[0].auth_key"), "{bad:?}: {err}");
+            if !bad.is_empty() {
+                assert!(!err.contains(bad), "{bad:?}: {err}");
+            }
+            assert!(!err.contains(template), "{bad:?}: {err}");
+        }
+
+        // Without the placeholder, header-style keys keep the old semantics.
+        let mut config = Config::default();
+        config.rules.sources = vec![RuleSourceConfig {
+            name: "x".to_owned(),
+            url: "https://example.test/feed.rules".to_owned(),
+            auth_key: Some("abc/def?x".to_owned()),
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        }];
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rule_auth_key_rejects_dot_parent_and_braces_in_both_modes() {
+        let template = "https://example.test/v2/exports/{auth_key}/feed.rules";
+        for bad in [".", ".."] {
+            let mut config = Config::default();
+            config.rules.sources = vec![RuleSourceConfig {
+                name: "x".to_owned(),
+                url: template.to_owned(),
+                auth_key: Some(bad.to_owned()),
+                enabled: true,
+                format: RuleSourceFormat::Rules,
+            }];
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("rules.sources[0].auth_key"), "{bad}: {err}");
+            assert!(err.contains("must not be . or .."), "{bad}: {err}");
+        }
+        // Braces are rejected in both the placeholder and header modes so a
+        // configured secret can never collide with the {auth_key} placeholder.
+        for (url, mode) in [
+            (template, "placeholder"),
+            ("https://example.test/feed.rules", "header"),
+        ] {
+            for bad in ["{auth_key}", "pre{key", "key}"] {
+                let mut config = Config::default();
+                config.rules.sources = vec![RuleSourceConfig {
+                    name: "x".to_owned(),
+                    url: url.to_owned(),
+                    auth_key: Some(bad.to_owned()),
+                    enabled: true,
+                    format: RuleSourceFormat::Rules,
+                }];
+                let err = config.validate().unwrap_err().to_string();
+                assert!(
+                    err.contains("rules.sources[0].auth_key"),
+                    "{mode} {bad}: {err}"
+                );
+                assert!(err.contains("must not contain"), "{mode} {bad}: {err}");
+                assert!(!err.contains(bad), "{mode} {bad}: {err}");
+            }
+        }
+        // A URL containing the `{auth_key}` placeholder is never literal-masked
+        // (even when the same word appears elsewhere in the URL); legacy URLs
+        // without the placeholder still mask literal occurrences in path/query.
+        assert_eq!(redact_secret_from_url(template, Some("auth_key")), template);
+        assert_eq!(
+            redact_secret_from_url(
+                "https://example.test/auth_key/feed.rules?x={auth_key}",
+                Some("auth_key")
+            ),
+            "https://example.test/auth_key/feed.rules?x={auth_key}"
+        );
+        assert_eq!(
+            redact_secret_from_url(
+                "https://example.test/auth_key/feed.rules?x=auth_key",
+                Some("auth_key")
+            ),
+            "https://example.test/***/feed.rules?x=***"
+        );
+    }
+
+    #[test]
+    fn rule_source_urls_redact_literal_auth_keys_and_keep_placeholder() {
+        let template = "https://example.test/{auth_key}/feed.rules";
+        assert_eq!(redact_secret_from_url(template, Some("auth_key")), template);
+        assert_eq!(
+            sanitize_rule_source_url(template, Some("secret-key")),
+            template
+        );
+        assert_eq!(
+            sanitize_rule_source_url(
+                "https://example.test/secret-key/feed.rules?x=1",
+                Some("secret-key")
+            ),
+            "https://example.test/***/feed.rules?x=1"
+        );
+        assert_eq!(
+            sanitize_rule_source_url(
+                "https://example.test/prefix-secret-key.rules/feed?format=secret-key",
+                Some("secret-key")
+            ),
+            "https://example.test/prefix-***.rules/feed?format=***"
+        );
+
+        let source = RuleSourceConfig {
+            name: "x".to_owned(),
+            url: "https://example.test/literal-key/feed.rules".to_owned(),
+            auth_key: Some("literal-key".to_owned()),
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        };
+        let debug = format!("{source:?}");
+        assert!(!debug.contains("literal-key"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
+        assert!(
+            debug.contains("https://example.test/***/feed.rules"),
+            "{debug}"
+        );
+
+        let template_source = RuleSourceConfig {
+            name: "x".to_owned(),
+            url: template.to_owned(),
+            auth_key: Some("auth_key".to_owned()),
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        };
+        let debug = format!("{template_source:?}");
+        assert!(debug.contains("{auth_key}"), "{debug}");
+        assert!(!debug.contains("{***}"), "{debug}");
+
+        let text = format!("failed {template} expanded https://example.test/auth_key/feed.rules");
+        let redacted = redact_secret(&text, Some("auth_key"));
+        assert!(redacted.contains(template), "{redacted}");
+        assert!(
+            !redacted.contains("https://example.test/auth_key/feed.rules"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("https://example.test/***/feed.rules"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn url_redaction_masks_literal_secrets_only_in_path_and_query() {
+        // Embedded substrings in the path and benign query values are masked.
+        assert_eq!(
+            sanitize_rule_source_url(
+                "https://example.test/feed-key.rules?format=feed-key",
+                Some("feed-key")
+            ),
+            "https://example.test/***.rules?format=***"
+        );
+        assert_eq!(
+            sanitize_rule_source_url("https://example.test/key123/file?x=key", Some("key")),
+            "https://example.test/***123/file?x=***"
+        );
+        assert_eq!(
+            sanitize_rule_source_url(
+                "https://example.test/feed.rules?format=literal-key",
+                Some("literal-key")
+            ),
+            "https://example.test/feed.rules?format=***"
+        );
+
+        // Scheme, authority (userinfo/host/port) and fragment are never touched.
+        assert_eq!(
+            redact_secret_from_url(
+                "https://key:key@key.example.test:8443/key/feed?x=key#key",
+                Some("key")
+            ),
+            "https://key:key@key.example.test:8443/***/feed?x=***#key"
+        );
+
+        // Multiple secrets are tried longest first.
+        assert_eq!(
+            redact_url_literal_secrets(
+                "https://example.test/xabc?q=ab",
+                &["ab".to_owned(), "abc".to_owned()]
+            ),
+            "https://example.test/x***?q=***"
+        );
+
+        // Empty secrets are skipped.
+        assert_eq!(
+            redact_url_literal_secrets("https://example.test/a/feed?x=a", &[String::new()]),
+            "https://example.test/a/feed?x=a"
+        );
+        assert_eq!(
+            redact_secret_from_url("https://example.test/a", Some("")),
+            "https://example.test/a"
+        );
+
+        // A key matching the host must not rewrite the host; only path/query
+        // substrings are masked for a legacy URL.
+        let et = "https://rules.emergingthreats.net/open/suricata-8.0/emerging.rules.tar.gz";
+        assert_eq!(
+            sanitize_rule_source_url(et, Some("rules")),
+            "https://rules.emergingthreats.net/open/suricata-8.0/emerging.***.tar.gz"
+        );
+        assert_eq!(
+            sanitize_rule_source_url(et, Some("open")),
+            "https://rules.emergingthreats.net/***/suricata-8.0/emerging.rules.tar.gz"
+        );
+
+        // Template URLs are preserved verbatim even when the key equals a
+        // fixed path segment, including benign query text.
+        let template = "https://example.test/v2/files/exports/{auth_key}/feed.rules?format=open";
+        for secret in ["v2", "files", "exports", "open"] {
+            assert_eq!(
+                sanitize_rule_source_url(template, Some(secret)),
+                template,
+                "{secret}"
+            );
+            assert_eq!(
+                redact_url_literal_secrets(template, &[secret.to_owned()]),
+                template,
+                "{secret}"
+            );
+        }
+        // Template URLs still get query/userinfo sanitization.
+        assert_eq!(
+            sanitize_rule_source_url(
+                "https://user:pass@example.test/v2/{auth_key}/feed.rules?auth_token=leak&format=open",
+                Some("v2")
+            ),
+            "https://example.test/v2/{auth_key}/feed.rules?format=open"
+        );
+
+        // Existing `***` never grows (even for short/default secrets such as
+        // `rules`, `sentinel`, `a` and `*`), and redaction is idempotent.
+        let masked = "https://example.test/***/x?q=***";
+        for secret in ["rules", "sentinel", "a", "*"] {
+            assert_eq!(
+                sanitize_rule_source_url(masked, Some(secret)),
+                masked,
+                "{secret}"
+            );
+            let once = format!("https://example.test/{secret}/feed-{secret}?x={secret}");
+            let redacted = sanitize_rule_source_url(&once, Some(secret));
+            assert!(redacted.contains("***"), "{secret}: {redacted}");
+            assert_eq!(
+                sanitize_rule_source_url(&redacted, Some(secret)),
+                redacted,
+                "{secret} not idempotent: {redacted}"
+            );
+        }
+        assert_eq!(
+            sanitize_rule_source_url("https://example.test/***/x?q=*", Some("*")),
+            "https://example.test/***/x?q=***"
+        );
+        assert_eq!(
+            redact_url_literal_secrets(
+                "https://example.test/a/b/{auth_key}/feed.rules?key=a",
+                &["a".to_owned(), "b".to_owned(), "{auth_key}".to_owned()]
+            ),
+            "https://example.test/a/b/{auth_key}/feed.rules?key=a"
+        );
     }
 
     #[test]
