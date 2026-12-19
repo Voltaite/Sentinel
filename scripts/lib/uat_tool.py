@@ -705,9 +705,9 @@ def cmd_api_rules(args):
     source_list = parse_json(raw, "rule sources")
     expected = {
         "et/open",
-        "abuse.ch/feodotracker",
+        "abuse.ch/sslbl-cert",
+        "abuse.ch/threatfox",
         "abuse.ch/urlhaus",
-        "abuse.ch/sslbl-ja3",
     }
     names = {item["name"] for item in rules.get("sources", [])}
     check(names == expected, f"rules status sources={sorted(names)}, expected {sorted(expected)}")

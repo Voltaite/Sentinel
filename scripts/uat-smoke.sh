@@ -1392,7 +1392,7 @@ step_g() {
 import json, sys
 status = json.load(open(sys.argv[1], encoding="utf-8"))
 sources = json.load(open(sys.argv[2], encoding="utf-8"))
-expected = {"et/open", "abuse.ch/feodotracker", "abuse.ch/urlhaus", "abuse.ch/sslbl-ja3"}
+expected = {"et/open", "abuse.ch/sslbl-cert", "abuse.ch/threatfox", "abuse.ch/urlhaus"}
 if "current_version" not in status:
     print("FAIL: CLI rules status JSON has no current_version key")
     sys.exit(1)
