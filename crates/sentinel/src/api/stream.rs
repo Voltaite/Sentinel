@@ -467,6 +467,8 @@ mod tests {
                 pcap_ref: String::new(),
                 triage_status: None,
                 alert_count: None,
+                assignee_id: None,
+                triage_updated_at: None,
             }),
         }
     }

@@ -566,7 +566,7 @@
   本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立源类型字段；任务状态
   为进程内状态，重启丢失。
 - **资产页 `/assets`**：`GET /api/v1/assets` 一次返回全部资产（后端无分页
-  参数），按后端顺序展示名称、类型、关键级别、group/owner/tags/description
+  参数；流影切片 5 已补 keyset 分页/搜索与资产画像，见文末），按后端顺序展示名称、类型、关键级别、group/owner/tags/description
   与网段；新增/编辑用 `POST /assets` 与 `PUT /assets/{id}`（`client.ts` 同时
   提供 `patchAsset` 覆盖 PATCH 别名），删除与移除网段均为两步确认，追加网段用
   `POST /assets/{id}/networks`，移除用
@@ -625,7 +625,7 @@
 - **热改 vs 需要重启**：`changed_keys` 把 `syslog.*` 与 `pcap.{retention_days,max_bytes,disk_high_watermark,per_flow_max_bytes,extract_before_sec,extract_after_sec}` 标为 hot，其余（采集、ingest、storage、auth、rules、geoip、`pcap.enabled/ring_dir/flows_dir/full_capture_ring` 等）非 hot。hot 键只有在对应 runtime hook 已挂载（syslog forwarder/service、PCAP runtime）时才进 apply 响应的 `applied_runtime`（syslog 重建 sender 并优雅关闭旧实例，PCAP 更新 runtime）；`needs_restart` 按进程启动配置与当前 applied 快照的差异计算（不限于本次 apply），GET 与 apply 都返回，必须重启 `sentinel serve` 才生效。
 - **错误摘要化与校验**：`SettingsError::InvalidField`/`InvalidConfig` 映射 400 并带 `field`（配置校验取第一条消息冒号前的键，例如 `capture.threads`，多个问题以 `; ` 拼接）；`ApplyFailed`/`Internal` 只回固定摘要，详情写 tracing error；404/409 分别用于不存在的版本与不可回滚版本（仅 `applied`/`superseded` 且有快照可回滚）。diff 构建上限 512 KiB / 2000 行 / 1e6 LCS 单元，超出时省略或截断并写中文/英文注释；读取版本时再次 sanitize 快照与 diff 中的 URL 凭据。
 - **导入导出**：`GET /settings/export` 取最新 applied 快照（无则当前文件配置），`export_toml` 把已配置 ClickHouse 密码替换为 `"***"` 并列出 `secrets_configured` 键名；`POST /settings/import` 限制 TOML ≤256 KiB、secrets ≤128 项，校验 TOML、bootstrap、支持密钥键（`storage.clickhouse.password`、`rules.sources.<name>.auth_key`），内联密码/auth_key 与 `secrets` 覆盖使用同一 `***`/空串/新值语义，移除规则源时清理其 auth_key；先写 desired 再 apply，校验失败 400 保留旧 desired。
-- **审计与令牌**：settings 相关审计 `object_type='settings'`：`settings.update`（成功/失败）、`settings.apply`（成功 `object_id`=新版本号）、`settings.rollback`（`object_id`=目标版本号，成功/失败都记）、`settings.export`、`settings.import`（成功 `object_id`=新版本号）、`settings.syslog_test`（`object_id='syslog'`）；不记录任何 secret 值。`/api/v1/audit*` 与 `/api/v1/settings*` 读写都仅 admin（analyst/viewer 403 forbidden），`/audit` 为 `created_at DESC, id DESC` keyset 游标分页并支持 `action`/`actor_id` 精确过滤。`POST /settings/syslog/test` 用当前 applied config 构造 throwaway sender，`syslog.enabled=false` 回 409，收集端失败回 503。令牌：`GET /auth/tokens` 返回调用者名下令牌（任意已认证角色）；`POST /auth/tokens` 仅 admin（open 模式匿名回 403 `anonymous`），明文只在创建响应出现一次；`DELETE /auth/tokens/{id}` admin 可删任意、其他角色仅删自己的，成功 204；本地用户管理仍只有 CLI，无 HTTP 接口。
+- **审计与令牌**：settings 相关审计 `object_type='settings'`：`settings.update`（成功/失败）、`settings.apply`（成功 `object_id`=新版本号）、`settings.rollback`（`object_id`=目标版本号，成功/失败都记）、`settings.export`、`settings.import`（成功 `object_id`=新版本号）、`settings.syslog_test`（`object_id='syslog'`）；不记录任何 secret 值。`/api/v1/audit*` 与 `/api/v1/settings*` 读写都仅 admin（analyst/viewer 403 forbidden），`/audit` 为 `created_at DESC, id DESC` keyset 游标分页并支持 `action`/`actor_id` 精确过滤。`POST /settings/syslog/test` 用当前 applied config 构造 throwaway sender，`syslog.enabled=false` 回 409，收集端失败回 503。令牌：`GET /auth/tokens` 返回调用者名下令牌（任意已认证角色）；`POST /auth/tokens` 仅 admin（open 模式匿名回 403 `anonymous`），明文只在创建响应出现一次；`DELETE /auth/tokens/{id}` admin 可删任意、其他角色仅删自己的，成功 204；本地用户管理当时只有 CLI，流影切片 4 已新增 HTTP 用户管理（见文末）。
 
 ## P3 S6 前端设置页（S6，已完成切片）
 
@@ -633,8 +633,8 @@
 - **配置编辑**：字段目录与中文标签在 `web/src/lib/settings/model.ts`，按采集与传感器、PCAP 提取、ClickHouse 存储、syslog 外发、GeoIP、规则调度、认证安全 7 组切换，覆盖当前 `SettingsPatch` 全部可编辑字段；`rule_sources` 展示规则源摘要，URL/启停只读，Auth-Key 通过 write-only 字段 `rule_source_auth_keys` 三态提交（见文末切片），bootstrap 键列表只读说明（GET 不返回）。表单保存时只提交相对初始快照有改动的字段并做本地中文校验（含 pcap 单流上限 ≤ 总容量预算联合校验、ClickHouse URL 仅接受小写 http/https、syslog 主机 ≤255 字符、URL 模板 ≤4096 字符、导入 TOML ≤256 KiB / secrets ≤128 条）；ClickHouse 密码以“保持不变（省略）/设置新值/清除（发送空串）”三态处理，已配置值绝不回填，新密码拒绝空串与 `***`；导入/确认框不显示 secret 值。服务端 400 的扁平字段名（如 `capture_threads`）、点分键（`capture.threads`）、组合字段（`syslog.tls_cert and syslog.tls_key`）映射到表单字段，bootstrap/`body`/`config_toml`/`secrets` 作为页级或导入字段错误；修改字段或密码模式时清除该字段旧 server error；错误文案按上下文中文映射（含后端 `0.9 must be in (0.0, 1.0]` 形式、导入 262144 字节/128 条上限、回滚 409 的 rejected/无快照原因、403/404/409/500 apply_failed/503 syslog 等）。手动刷新成功后若无未保存草稿则 remount 表单显示最新 desired；有草稿则保留并提示表单基于旧快照，“重置更改”与横幅按钮都会放弃草稿并 remount 最新配置。编辑 `syslog_tls_key`/`syslog_tls_cert` 任一字段会同时清除两者的旧组合 server error。
 - **Diff、应用、漂移与版本**：`web/src/lib/settings/diff.ts` 解析后端 `--- applied/+++ desired`、`#` 注释、`+/-/ ` 行，输出新增/删除/未变/备注中文标签、字段中文标签与计数（滚动区、折行，无横向滚动）；PATCH 后展示 `draft_pending` 与 diff 提醒需 apply。apply 结果展示响应字段 `version`/`status`/`message`、`applied_runtime` 热生效键、`needs_restart` 待重启键（附中文标签）、生成文件哈希与 diff（`applied_version` 是 GET /settings 摘要字段，不是 apply 响应字段）；drift=true 时列出文件（期望/实际哈希/缺失）并提供一键 `regenerate=true` 修复。版本历史展示时间、操作人（用户名/用户 ID/CLI）、状态徽标（applied/superseded/rejected）、来源版本、摘要、文件数；默认 `limit=50`，页面提供 50/100/200/500 条选择（契约上限 500，无更高分页，超过所选条数的历史需调大 limit 或直接按版本号查询详情）；详情按需 `GET /settings/versions/{version}` 展示 diff、`config_toml` 快照、secret 键名与文件哈希；回滚仅对 applied/superseded 提供两步确认，成功后提示并刷新，明确说明 secret 值保留当前、不随版本恢复；失败后刷新以便看到 rejected 记录。版本加载（loadAll/loadVersions）用独立票据避免并发写状态，标签切换与其它写操作在 saving/applying/rollingBack/导入/令牌写/syslog 测试进行中被禁用。
 - **导入导出与 syslog 测试**：导出调用 `GET /settings/export` 展示格式/时间/版本/已配置密钥键名/脱敏 TOML，可复制或下载 `sentinel-settings-v<version>.toml`；导入粘贴 `config_toml` 与可选 `key=value` secrets 行（`***` 保持、空串清除、其他新值），校验并展示两步确认摘要（TOML 字节数、secret 键名与动作标签，不显示值），确认后 `POST /settings/import` 并立即刷新结果；bootstrap 只读键与 `***`/空串语义在页面明示，400/500 中文错误展示。syslog 测试卡片调用 `POST /settings/syslog/test`，展示目标 host:port/protocol 或 409/503 中文提示。
-- **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板都说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
-- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段，规则源 URL/启停仍需导入配置 TOML）；审计行无独立 details 字段；令牌列表不返回他人令牌；无 HTTP 用户管理接口；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
+- **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板当时说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口（流影切片 4 已改为 `/settings → 用户` + CLI 应急，见文末）；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
+- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段，规则源 URL/启停仍需导入配置 TOML）；审计行当时无独立 details 字段（流影切片 4 已补，见文末）；令牌列表不返回他人令牌；当时无 HTTP 用户管理接口（流影切片 4 已补，见文末）；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
 
 
 ## P3 S9 flow_id 字符串化与驾驶舱筛选联动（已完成切片）
@@ -835,9 +835,10 @@
     `secrets/pending`，只读回退读 `$CREDENTIALS_DIRECTORY`；不实现系统
     keyring/Secret Service（headless 守护进程无桌面 session bus，systemd
     credentials 只读挂载无法作为可写主存储）。见 `crates/sentinel/src/settings.rs`。
-  - **流量/事件页面未做 UI**：后端已有 `GET /api/v1/flows`、`GET /api/v1/events/{event_type}`
-    （字符串 `flow_id` 已对齐），WebUI 没有 `/flows`、`/events` 页面入口；当前
-    只在告警详情时间线/扩展字段中消费部分流与事件信息。
+  - **流量/事件页面（曾未做 UI，后续已补齐）**：后端已有 `GET /api/v1/flows`、
+    `GET /api/v1/events/{event_type}`（字符串 `flow_id` 已对齐）；后续切片已新增
+    `/flows`、`/events` 页面与顶部统一检索，并补齐筛选参数、OpenAPI 与前端 schema
+    （见文末「流影借鉴 1：流量/事件页与统一检索」）。
   - **规则页契约缺口**：无版本历史列表/可回滚版本查询接口；逐条规则 diff 明细/
     规则级历史只有 `last_update` 的 `rules/added/removed/changed` 计数与
     `task.message` 摘要；无本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立
@@ -848,16 +849,17 @@
     显示“—”。P4 S2 已在后端补齐窗口 pps、EVE 延迟、磁盘目标、规则/告警与
     ClickHouse parts/磁盘字段；带宽、flow/stream memcap 仍为 `not_collected`，
     WebUI 传感器页尚未展示新增字段。
-  - **资产与告警筛选**：`GET /api/v1/assets` 无分页参数，页一次返回全部资产；
+  - **资产与告警筛选**：`GET /api/v1/assets` 无分页参数，页一次返回全部资产（流影切片 5 已补分页/搜索与画像，见文末）；
     `GET /api/v1/alerts` 的 `q` 接受但忽略（页面已注明）；没有按 triage 状态
     筛选的参数（S9 已补 `src_ip`/`dst_ip`/`dst_port`/`asset_group`）；列表已通过
     `triage_status`/`alert_count` 展示持久状态与告警次数（见文末切片）；
     关联分组只有同流/同五元组/同源/同目标四组（无同手法分组），每组上限 200；
     详情接口不返回原始 EVE，抽屉的“原始数据”展示 API 告警 JSON；抑制与 PCAP
     列表只取前 50 条。
-  - **审计与用户/令牌**：审计行无独立 `details` 字段（只有 id/actor/action/
-    object/result/source_ip/created_at）；本地用户管理仅 CLI
-    `sentinel user add/reset/passwd/disable`，无 HTTP 用户接口；`/auth/tokens`
+  - **审计与用户/令牌**：审计行当时无独立 `details` 字段（只有
+    id/actor/action/object/result/source_ip/created_at；流影切片 4 已补迁移 0006
+    见文末）；本地用户管理当时仅 CLI `sentinel user add/reset/passwd/disable`，
+    无 HTTP 用户接口（流影切片 4 已补，见文末）；`/auth/tokens`
     后端 RBAC：GET 任意已认证只返回本人令牌，POST 仅具名 admin（开放模式匿名
     403 `anonymous`），DELETE admin 可删任意、其他角色仅删本人（匿名 403），
     read scope 令牌按 viewer 上限处理；前端 `/settings` 仅 admin 展示，匿名身份
@@ -1105,7 +1107,8 @@
     空 `secrets/active` 目录并在 manifest 记空列表。
   - `sqlite/sentinel.db`：从源库只读连接执行 `VACUUM INTO` 的在线一致性
     快照，可在 `serve` 写 WAL 时备份；记录 `PRAGMA integrity_check=ok`、迁移
-    版本与 15 张表（14 张业务表 + `_sqlx_migrations`）行数。源 SQLite 以
+    版本与 15 张表（14 张业务表 + `_sqlx_migrations`；P4 时点数据，当前分支与
+    rebase 后的表数说明见文末「流影借鉴 4」）行数。源 SQLite 以
     文件配置的 `storage.sqlite.path` 为准，其余有效配置（applied 快照 +
     active secret）与 `serve` 启动口径一致。
   - `clickhouse/backup.zip`：原生 `BACKUP DATABASE <db> TO
@@ -1604,11 +1607,11 @@
 | P3 延期/已知缺口 | P4 处置 | 结论/理由 |
 |---|---|---|
 | 密钥非 keyring（文件存储 `secrets/active`） | 保留文件存储并加固 `0700`/`0600`、pending→active、备份含 active、secret 不写 SQLite/diff/导出/日志/审计；补权限/不泄漏测试 | 明确不做 keyring（headless 无 session bus、只读 credential 不能作可写主存储）；P5/后续评估 |
-| 流量/事件页面 UI 未做 | 未新增 `/flows`/`/events` 页面 | 推到 P5/后续；API 已有 |
+| 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端筛选参数与 OpenAPI 同步 | 已处置（见文末「流影借鉴 1」） |
 | 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 后端契约未扩；P4 补规则失败告警、`rule_reload_failed` 可观测、源许可展示与 URLhaus 条款修正、规则回滚演练 | 仍延期；CLI/规则目录与 `rules rollback` 可用 |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | S2 后端 `/api/v1/sensor` 与 `sensor status` 补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置；页面消费与 u64 字符串化留后续 |
-| 资产与告警筛选（q 忽略/无 triage 状态筛选/关联四组上限 200） | S9 已补 `src_ip/dst_ip/dst_port/asset_group`；`q` 仍忽略、无 triage 状态筛选/分页、关联仍四组/200；`GET /assets` 无分页 | 部分处置；其余留后续按需 |
-| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 保持现状；P4 安全测试覆盖秘密不泄漏、弱口令、`user reset` 撤销会话/token；审计仍无 details、用户仅 CLI | 留后续（P5 不阻塞） |
+| 资产与告警筛选（q 忽略/无 triage 状态筛选/关联四组上限 200） | S9 已补 `src_ip/dst_ip/dst_port/asset_group`；流影切片 5 补 `GET /assets` keyset 分页/搜索与 `GET /assets/{id}/profile` 资产画像；`q`（告警列表）仍忽略、关联仍四组/200、抑制/PCAP 无分页 | 部分处置；其余留后续按需 |
+| 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 `/api/v1/users*` 与 `/settings → 用户` 页签，以及 `audit_log.details`（迁移 0006，脱敏 + 2048 字节上限）；P4 安全测试仍覆盖秘密不泄漏、弱口令与 `user reset` 撤销 | 已处置（剩余限制见 `KNOWN_ISSUES.md` §4.5） |
 | 设置页/前端测试（版本无分页/导入字节估算/无 DOM 组件单测/ECharts chunk/2 warning） | S8 补 Playwright 浏览器 E2E 与响应式/角色/设置全流程；DOM 组件单测仍缺、ECharts 全量 chunk、2 个 svelte-check 警告保留 | 浏览器 E2E 已处置；组件单测/打包优化留后续 |
 | 响应式断点 | S8 补 `wide:90rem`、五视口无横向滚动断言、驾驶舱 4/2×2/1 布局验收 | 已处置 |
 | E2E/单测/后端测试映射 | S8 E2E + S9/各切片 Rust live 测试覆盖；S9 全量门禁复跑 | 已处置（组件 DOM 单测仍缺） |
@@ -1632,7 +1635,7 @@
   条件、Rust 3 unmaintained、SBOM 依赖图限制、首次登录不强制改密、真实 root
   systemd 未实测、Docker 完整链路未测、live-root 竞态、CSP unsafe-inline、密钥
   非 keyring、流量/事件 UI、规则/传感器页契约与 S2 新字段未消费、告警 q/分页/
-  triage 筛选/关联限制、无 HTTP 用户管理/审计 details、组件 DOM 单测/ECharts
+  triage 筛选/关联限制、无 HTTP 用户管理/审计 details（后续流影切片 4 已补）、组件 DOM 单测/ECharts
   chunk、24h/300Mbps/真实 SPAN/debug 未验证、备份不加密不签名/SIGKILL 残留/跨组件
   事务、P3 其他延期与 P5 待做项）；`docs/P4_ACCEPTANCE.md`（P4 验收测试报告与 G4
   逐条证据，不进入发布包）。`ADMIN/USER/RUNBOOK/KNOWN_ISSUES` 加入
@@ -1681,8 +1684,8 @@
   `_app/immutable/entry/start.CB_LbOd_.js` 校验通过）。S7 页脚/许可 UI 未导致 E2E
   失败，业务代码未改。ClickHouse live 测试库里历史遗留 `sentinel_p1_*`/
   `sentinel_p2_*` 已按清理要求 DROP。
-- **供应链复跑（S9）**：`bash scripts/ci.sh supply-chain` + `python3 scripts/sbom.py
-  --check` + `python3 scripts/test_sbom.py` 全 OK：`cargo audit` 0 漏洞/3
+- **供应链复跑（S9）**：`bash scripts/ci.sh supply-chain` + `python5 scripts/sbom.py
+  --check` + `python5 scripts/test_sbom.py` 全 OK：`cargo audit` 0 漏洞/3
   unmaintained（chrono、chrono-tz、rustls-pemfile）；`cargo deny check advisories
   bans licenses sources` 四项 ok；`pnpm -C web audit --prod` 0；全 lockfile 1 dev
   high（`@sveltejs/kit` form DoS）→ WARN，按 `G4-DEV-SVELTEKIT-2.70.4` 豁免；
@@ -1756,8 +1759,8 @@
   `remote.sh` 不同步 `Cargo.lock`，本地改后的 lock 单独 `scp` 到服务器，
   `cargo metadata --locked` 通过。`bash scripts/ci.sh fmt clippy test web openapi`
   五阶段全 OK（cargo test 434 passed/2 ignored；Vitest 284 passed；OpenAPI
-  contract up to date）；`python3 scripts/sbom.py --check`（605 components）与
-  `python3 scripts/test_sbom.py`（11 tests）通过。`SOURCE_DATE_EPOCH=1797485406
+  contract up to date）；`python5 scripts/sbom.py --check`（605 components）与
+  `python5 scripts/test_sbom.py`（11 tests）通过。`SOURCE_DATE_EPOCH=1797485406
   scripts/package.sh --version 1.0.0` 产出功能验证包，tarball sha256
   `d1069fb23c9bf43016ba6f6c6db0c89d382ef6b4a40161bd6473aae1268d3377`、binary
   sha256 `3fc91b0b26022e3451bd9ff926a0d9fafe7a046d636f088dcee398690a900f03`；
@@ -1889,7 +1892,7 @@
   由 smoke-4 step a/b 与仓库文档核对；发布包可复现留 D 片最终双构建占位（当前
   引用 B 证据包 sha256 `f9a3679a...bd9299` 与二进制 `2d43de5a...e62610`）。
 - **服务器复跑（2026-12-17，`scripts/remote.sh` → `sentinel-dev`）**：
-  `python3 scripts/sbom.py --check` → OK、605 components（exit 0）；
+  `python5 scripts/sbom.py --check` → OK、605 components（exit 0）；
   `bash scripts/supply-chain.sh` → `SUPPLY_EXIT=0`：cargo audit 0 漏洞 /
   3 unmaintained（与 P4 同 3 条）、cargo deny 四项 ok（15 duplicate warnings）、
   `pnpm audit --prod` 0 漏洞、全 lockfile 1 dev high `@sveltejs/kit`（已豁免）、
@@ -2211,3 +2214,962 @@
 - **secret 链路**：值与 `rules.sources.<name>.auth_key` 逻辑键走既有 pending/active secret 存储；只有 apply 才提交到 active 并清空 pending，清除时 apply 删除 active secret 文件并在 diff 写 `# secret rules.sources.<name>.auth_key: cleared`，失败按既有 `pending_undo`/`SecretCommit` 回滚。`rules.sources` 属于非 hot 键，apply 后进入 `needs_restart`。
 - **write-only 与校验**：该字段永不回显，GET 仅返回 `rule_sources[].auth_key_configured`；SQLite desired/版本快照、diff、export、生成文件与 `Debug` 均脱敏。校验由 `config::validate_rule_auth_key_value` 统一：非空、≤ `MAX_SECRET_LENGTH`（4096）、仅可见 ASCII（`0x20..=0x7e`）且可作 HTTP header 值；PATCH 返回 `rule_source_auth_keys.<name>` 字段错误，`Config::validate`（配置加载与 import 的 TOML 内联）同样拒绝，错误文案不含原值。import 的 `secrets` 对所有非空且非 `***` 的 `rules.sources.*.auth_key` 值（包括配置中不存在的 orphan 源）先做同一校验，非法值返回 400 字段 `secrets` 且不写 pending/版本；合法 orphan 键沿用既有行为（参与 secret key 冲突校验与存储）。
 - **测试**：Rust 单测/集成覆盖三态、多源混合批次原子性、清除 apply 删除 active、未知源/非法 header/超长值 400 且不回显、apply 失败回滚、RBAC 与 import 非法值；E2E 新增 `rules-auth-key.spec.ts`。
+
+## 流影借鉴 1：流量/事件页与统一检索
+
+- **后端筛选参数（`crates/sentinel/src/api/flows.rs`）**：`GET /api/v1/flows`
+  新增 `ip`（`src_ip = toIPv6(?) OR dest_ip = toIPv6(?)`）、`src_ip`、`dst_ip`
+  （映射 `dest_ip` 列）、`src_port`、`dst_port`、`port`（`src_port` 或
+  `dest_port`）、`proto`、`app_proto`；`GET /api/v1/events/{event_type}` 新增
+  `ip`、`src_ip`、`dst_ip`、`src_port`、`dst_port`、`port`、`domain`（dns→
+  `lower(query) = lower(?)`、tls→`lower(sni)`、http→`lower(hostname)`）。
+  IP 参数先按 `IpAddr` 解析再经 `canonical_ip` 归一（IPv4-mapped IPv6 转
+  IPv4，IPv6 压缩），端口 `0-65535`，空值/非法值在查 ClickHouse 前返回 400
+  `invalid_argument` 并带 `field`。`proto`/`app_proto` 精确匹配、区分大小写且
+  各限 64 UTF-8 字节，`domain` 限 253 UTF-8 字节（按 UTF-8 字节计数，前端
+  `filters.ts` 同步校验）；`sensor_id` 沿用既有约定不另设长度上限。IP/端口
+  解析 helper 抽到 `api/mod.rs` 的 `pub(crate) parse_ip_filter` /
+  `parse_port_filter`，`alerts.rs` 与 `flows.rs` 共用（错误文案与边界不变）。
+  所有筛选值只进 `?` 占位符与 `Bind`，SQL 文本静态拼接，不插值用户输入。
+  `from`/`to`/`sensor_id`/`flow_id`/`limit` 与 keyset `cursor`
+  （`micros:flow_id:sensor_id`，`ORDER BY ts DESC, flow_id DESC, sensor_id
+  DESC`）语义不变；空 `from`/`to`/`sensor_id` 与 `/alerts` 一致视为未设置
+  （解析为空并省略，不发空参数），其他筛选空原始 token 进入错误态。查询构造
+  独立为 `build_flows_query`/`build_events_query`，单测覆盖占位符顺序、参数
+  绑定、SQL 注入串不进入 SQL 文本、非法字段与文本长度 400、`domain` 按表
+  选列、满页才回 `next_cursor`。
+- **契约与测试**：`ApiDoc`（`api/mod.rs`）、`docs/openapi.json`、
+  `web/src/lib/api/schema.ts` 同步新增参数（端口 schema 为整数 0–65535，
+  `flow_id` 仍为字符串）；契约测试断言新参数存在。`tests/api_surface.rs`
+  覆盖 HTTP 层非法筛选 400（不发查询）；新增 `tests/flows_filters.rs` 为
+  `#[ignore]` 的独立 ClickHouse 测试（库名 `sentinel_ly_flows_test`，guard
+  自动 drop），用真实 ClickHouse 验证 flows/events 各筛选组合与 keyset 翻页。
+- **统一检索（`web/src/lib/traffic/search.ts` + `AppShell.svelte`）**：六种
+  输入语义——`IP` → `/flows?ip=`；`端口` → `/flows?port=`；`域名` →
+  `/events?type=dns&domain=`；`IP 端口` → `/flows?ip=&port=`；`IP>端口` →
+  `/flows?src_ip=&dst_port=`（源 IP 到目标端口）；`IP:端口` → `/flows?dst_ip=&dst_port=`。
+  IPv6 带端口用 `[地址]:端口`，裸 IPv6 永远按 IP 解析，不按冒号拆。域名格式
+  非法或端口越界等返回中文错误并在顶部栏提示，不调用 API；解析纯函数返回
+  `URLSearchParams`，解析后的 URL 可被页面筛选解析器往返还原。单标签主机名
+  （如 `localhost`）不识别为域名，按无法解析提示。
+- **页面与 URL（`web/src/routes/flows/+page.svelte`、`routes/events/+page.svelte`）**：
+  导航新增“流量”“事件”。筛选模型在 `web/src/lib/traffic/filters.ts`，
+  flows URL 参数 `from/to/sensor_id/flow_id/ip/src_ip/dst_ip/src_port/dst_port/
+  port/proto/app_proto`，events URL 为 `type=dns|tls|http`（缺省 dns，非法值
+  进入筛选错误态不发请求）+ `from/to/sensor_id/flow_id/ip/src_ip/dst_ip/
+  src_port/dst_port/port/domain`。URL 写入沿用 `goto(..., { replaceState: true,
+  noScroll: true, keepFocus: true })`，`$effect` 订阅 `page.url.search` 回填并
+  重载，自身写入等值 URL 判为 noop；非法原始 token 即使归一化后相等仍进错误态
+  并废弃在途请求。列表显示关键字段，keyset 加载更多保留已加载行与游标（失败可
+  重试），loading/空/错误态齐全，全中文。行内“查看告警”按现有 alerts 查询模型
+  带 `src_ip`/`dst_ip`/`dst_port`/`sensor_id`（`/alerts` 无 `flow_id` 参数，
+  故不能按流 ID 直接过滤）。
+- **前端测试**：`traffic/search.test.ts` 覆盖 6 种语义、IPv4/IPv6 归一、非法
+  输入与 URL 往返；`traffic/filters.test.ts` 覆盖序列化/解析往返、校验、原始
+  URL 非法 token、URL 同步决策（含类型切换）、告警链接参数；`api/traffic.test.ts`
+  覆盖 `listFlows`/`listEvents` 端点、查询参数与空值省略、503/401 错误处理。
+- **已知限制**：筛选是精确匹配（`proto`/`app_proto` 区分大小写，`domain`
+  大小写不敏感），没有全文/子串检索；页面不下载 PCAP；`cursor`/`limit` 不写
+  入 URL；统一检索域名为裸域名走 DNS 事件（不自动查 TLS/HTTP），单标签主机名
+  不被识别为域名，其余类型可在 `/events` 页签切换；浏览器 E2E 暂未为
+  `/flows`、`/events` 新增用例。
+- **验证（`sentinel-dev`）**：`cargo fmt --check`、`cargo clippy -p sentinel
+  --all-targets -- -D warnings`、`scripts/openapi-check.sh`（`contract up to
+  date`）、`pnpm -C web lint`、`pnpm -C web check`（0 errors / 2 既有
+  `AlertDrawer.svelte` 警告）、`pnpm -C web test`（28 文件 320 测试）通过；
+  `cargo test -p sentinel --lib api::` 56 项通过（含 `api::flows` 10 项、新增长度
+  上限与 `api::tests` OpenAPI 断言，以及 `alerts` 复用 helper 后的既有测试）；
+  `cargo test -p sentinel --test flows_filters -- --ignored --nocapture` 在独立库
+  `sentinel_ly_flows_test` 实跑通过（1 passed，14.29s；含
+  `domain=EXAMPLE.COM`、`ip=::ffff:10.0.0.1`、keyset 翻页；guard 已 drop 临时库）；
+  `api_surface` 跳过既有环境失败用例
+  `reads_are_open_to_every_role_and_settings_are_admin_only`（根因见本文件与
+  `docs/KNOWN_ISSUES.md` §4.8，非 ClickHouse 口令问题）后 9 passed /
+  1 ignored，并验证超长 `proto`/`app_proto`/`domain` 返回 400 带 `field`。
+  另用独立临时 `sentinel serve`（`/tmp` 临时目录、随机端口、独立 ClickHouse 库
+  `sentinel_ly_smoke`，已 drop 并清理）以 curl/HTTP 验证 flows/events 各筛选、
+  大小写不敏感 domain、SQL 注入串返回空集、keyset 翻页与非法参数 400
+  （`SMOKE_PASS`）。
+
+## 流影借鉴 2：告警研判增强
+
+- **批量处置与单条语义统一（`crates/sentinel/src/api/alerts.rs`）**：
+  `POST /api/v1/alerts/batch-state` 接受去重后的 `alert_ids`（十进制 u64 字符串，
+  最多 200 个）、`status`（`open`/`acknowledged`/`closed`/`false_positive`）、
+  可选 `assignee_id`、可选 `note`。单条 `PATCH /alerts/{id}/state` 与批量共用
+  `resolve_assignee` / `write_alert_states`：写入前先完成全部校验（状态、备注
+  ≤4096 字节、负责人必须存在且 `disabled = 0`、`open` 不允许指定负责人；批量还
+  必须所有 `alert_ids` 存在于 ClickHouse `alerts` 最近 180 天保留窗口，缺失返回
+  400 `field=alert_ids` 且不写状态/审计，ClickHouse 不可用/超时返回 503）。为降低
+  核对成本，存在性查询分两段：先查最近 7 天分区，未命中 id 再回退查第 7–180 天
+  （`alerts` 无 `alert_id` 索引，大表仍可能扫描保留期分区；总超时取
+  `min(operation_timeout_ms, 5s)`，超时返回 503 且不写入）。单条 PATCH 保留不校验
+  ClickHouse 存在性的兼容边界（可能写孤儿 `alert_state`，已写入 KNOWN_ISSUES）。
+  状态写入与逐条 `alert.state` 审计（`object_type=alert`、`object_id=alert_id`）在
+  同一个 SQLite 事务内提交或回滚，事务内回读状态后提交；任一失败整体回滚，返回
+  通用 500 文案，不回显 note 或内部 SQL 错误。未指定 `assignee_id` 时非 `open`
+  默认当前用户、`open` 清空；省略 `note` 与单条 PATCH 一致写入空备注。批量响应
+  返回 `updated` 与按去重请求顺序排列的状态项。
+- **列表合并状态与 `status` 筛选**：`AlertItem` 新增 `triage_status`（无行时为
+  `open`，与 `GET /alerts/{id}/state` 默认一致）、`assignee_id`、
+  `triage_updated_at`，列表/详情/关联均从 SQLite `alert_state` 合并。
+  `GET /api/v1/alerts` 新增 `status` 查询参数：`open` 含无行与显式 `open` 行，
+  `untriaged` 仅匹配无 `alert_state` 行的告警，其余值按存储状态匹配；非法值在查
+  ClickHouse 前 400。状态 id 集合不超过 1000 时生成参数化
+  `toString(alert_id) IN/NOT IN (?,...)` 与现有筛选、keyset 游标一起下推
+  ClickHouse，分页保持精确；超过 1000 时改为每批 500 行走 ClickHouse keyset 扫描、
+  每批用 SQLite `IN` 查状态，单请求最多扫描 50000 行；整个 fallback 共享
+  `storage.clickhouse.operation_timeout_ms` 的总 deadline，每块查询/SQLite 用剩余
+  时间：超时且无结果返回 503 `unavailable`，已有结果返回部分页 + `next_cursor`；
+  达到行数上限/超时可能返回少于 `limit` 甚至空 `items` + 非空 `next_cursor`（已在
+  OpenAPI/文档说明，客户端需跟随游标直至为空）。`next_cursor` 指向最后返回行
+  （满页）或最后扫描行，不跳行。`limit`/游标/其它筛选不变；SSE 新告警使用默认
+  `open`。
+- **5 分钟时序（`GET /api/v1/alerts/timeseries`）**：复用 `AlertFilters` 与
+  `status` 解析（`from`/`to` 默认最近 24 小时、上限 90 天；`bucket_seconds` 省略或
+  300，其它值 400），返回 `bucket_seconds=300`、有效 `from`/`to` 与按 epoch 对齐的
+  5 分钟桶 `items`（`bucket_start` + `count` + 按 severity 的 `severity_counts`，
+  零填充，窗口无匹配时 `items=[]`）。无状态筛选时仍用 ClickHouse 聚合；带状态
+  筛选采用混合策略：状态 id 集合（匹配或排除）≤1000 时生成参数化 `IN`/`NOT IN`
+  交给 ClickHouse 在请求时间窗内聚合；超过 1000 时在请求时间窗内按 keyset 分批
+  （每批 1000 行）扫描告警并按批查 SQLite 状态，在 Rust 累加桶和 severity 计数：
+  共享总 deadline（超时 503）与窗口内 100000 行上限（达到上限返回 400
+  `field=status`，提示缩小时间范围或筛选）；历史 `alert_state` 总量超过 20000
+  不再造成永久 400，也不会全局加载状态 id。
+- **研判报告导出与轻量 raw 接口（`crates/sentinel/src/api/alerts.rs`）**：
+  `GET /api/v1/alerts/{alert_id}/export` 返回 `exported_at`、`alert`（含合并处置
+  字段）、`raw`、`state`、`related`（四组 + `truncated`）、`timeline`、`pcap`
+  （最多 100 条元数据 + `truncated`）。复用单条详情的默认 7 天窗口/`sensor_id`/
+  `from`/`to` 与 `window_seconds` 规则，仅按路径 `alert_id` 及该告警自身的传感器/
+  流/时间关联取数；GET 读权限（viewer 可导出，含 read scope token），成功写
+  `alert.export` 审计。新增轻量只读 `GET /api/v1/alerts/{alert_id}/raw` 返回
+  `{alert_id, raw}`（同一读权限，成功写 `alert.raw` 审计），抽屉“查看原始 EVE”
+  改用它，不再触发完整导出。
+- **脱敏规则（`sanitize_raw_eve`/`sanitize_string`）**：按规范化 key token 匹配
+  （拆 `-`/`_`/`.`/camelCase，支持 `password`/`passwd`/`pwd`/`pass`/`passphrase`/
+  `secret`/`token`/`authorization`/`authentication`/`cookie`/`credential`/`auth`/
+  `sig`、`api-key`/`apiKey`/`x-api-key`/`access_key`/`client_key`/`private_key`/
+  `auth_key`/任意 `*_key`/`-key` 后缀、精确键 `key`/`session`、`session_id`/
+  `session_token` 等；不按 `sig`/`pass`/`session` 子串匹配，保留 `session_resumed`、
+  `design`、`assign`、`monkey` 等正常 EVE 字段；支持 `?token[]=...` 等方括号 key）。
+  对每个字符串处理：全部 `//authority` 的 userinfo、任意 `key=value` 形式（相对
+  路径 `/login.php?id=1`、`?query`、`#fragment`、多个 URL 与 payload 赋值；未加
+  引号值不因 `,`/`;` 截断留下残余）中的敏感键值，以及 header 形式
+  `Authorization:`/`Cookie:`/`X-Api-Key:` 行值（仅行首/换行后或引号对象键，避免
+  把 `https://auth.example.com:443/login` 当作 header）；JSON 敏感键整值替换为
+  `[REDACTED]`。timeline HTTP summary 对 hostname+uri 使用同一脱敏函数。无法解析
+  为 JSON 的 raw 输出空串。该脱敏是结构化文本尽力而为，不解密/解码不透明 payload，
+  也不承诺识别任意自定义文本中的秘密。`Content-Disposition` 固定
+  `attachment; filename="alert-<decimal id>.json"`（仅数字）。
+- **前端 `/alerts`**：新增 `status` 筛选 UI 与 URL 参数；列表行直接显示最新列表
+  返回的处置状态徽标（刷新时 `mergeTriageStates` 合并/清理 `triageStates`，旧缓存
+  状态不会覆盖列表状态；动作成功后同步更新列表行）；顶部“列显示”菜单控制时间/
+  级别/处置状态/签名/源→目的/协议/负责人列，偏好存 `localStorage`
+  （`sentinel.alerts.columns.v1`，至少保留一列），移动端摘要也遵循列偏好；列表上方
+  提供当前页全选/多选/清空与批量处置表单（状态、可选负责人用户 ID、可选备注；
+  `open` 清空并禁用负责人；空备注提交前显式确认会清空原备注；成功后刷新列表并清理
+  选择，错误中文提示）；URL 同步/前进后退/手动刷新会清空批量选择，刷新还会裁剪
+  失效选择；`mergeTriageStates` 在刷新时保留当前选中/抽屉告警的缓存并同步
+  `selectedAlert` 状态，处置后即使该行从当前 `status` 筛选列表消失，抽屉状态与
+  备注保存仍正确；列显示菜单在拒绝隐藏最后一列时禁用/恢复该 checkbox；
+  空页 + `next_cursor` 分支显示加载更多与失败重试；新增 `AlertTimeseries` 组件
+  复用 `EChart`，7/15/30 天切换、联动除时间外当前筛选，loading/empty/error 中文；
+  抽屉新增“导出 JSON”与按需调用 `/raw` 的脱敏原始 EVE。纯逻辑在
+  `web/src/lib/alerts/columns.ts`、`chart.ts`、`state.ts`、`actions.ts`、
+  `filters.ts`，Vitest 覆盖。
+- **Dashboard 一致性**：`web/src/lib/dashboard/params.ts` 的
+  `buildDashboardQuery` 显式剔除仅属于 `/alerts` 的 `status` 参数，保持
+  `/api/v1/dashboard` 契约不变（补测试）。
+- **契约与文档**：`ApiDoc`、`docs/openapi.json`、`web/src/lib/api/schema.ts`、
+  `tests/api_surface.rs` 与 `api/mod.rs` 契约测试同步全部新增路径/参数/schema；
+  `docs/KNOWN_ISSUES.md`（§4.4 与 §4.8）、`docs/USER.md`、`docs/HANDOVER.md`、
+  `web/README.md` 更新能力、脱敏范围、限制与 api_surface 环境失败说明。
+- **`api_surface` 既有环境失败复现**：非 ignored 用例
+  `reads_are_open_to_every_role_and_settings_are_admin_only` 与 ClickHouse 无关。
+  `GET /api/v1/rules` 调用 `rules::status` → `read_status` 读
+  `<rules.rules_dir>/status.json` / `versions::current_version` 读 `current`；
+  测试用 `Config::default()`，`rules_dir` 默认为 `/var/lib/sentinel/rules`。测试
+  服务器上 `/var/lib/sentinel` 属 `sentinel:sentinel` 且权限 `0750`，测试进程用户
+  `debian` 无法穿越，`fs::read` 返回 `PermissionDenied`（不是 `NotFound`，不会回退
+  默认状态），`rules_status` 映射为 500。复现：`ls -ld /var/lib/sentinel` 显示
+  `drwxr-x--- sentinel sentinel`，`namei -l /var/lib/sentinel/rules/status.json`
+  在 `rules` 处 `Permission denied`；未改测试逻辑；用
+  `cargo test -p sentinel --test api_surface -- --skip reads_are_open_to_every_role_and_settings_are_admin_only`
+  得 9 passed / 1 ignored / 1 filtered，完整运行 9 passed / 1 failed / 1 ignored。
+  无 `/var/lib/sentinel` 的隔离环境（CI rust job）会得到 `NotFound` 并回退默认
+  状态而通过；不要改服务器目录权限或测试逻辑。
+- **测试/验证（`sentinel-dev`）**：
+  - `cargo fmt --check`、`cargo clippy -p sentinel --all-targets -- -D warnings`
+    通过；`cargo test -p sentinel --lib api::` 68 passed（含脱敏/时间线/扫描超时边界
+    /时序/导出/批量单测）；`alerts_triage` 非 ignored 3 passed（批量 RBAC/CSRF/校验、
+    禁用负责人拒绝、单条状态+审计原子性、前置参数校验）；`--ignored` 1 passed
+    （独立库 `sentinel_ly_alerts_v2_test`，guard 已 drop：批量存在性校验/7 天+180
+    天两段边界/多 id 回滚/审计原子性、列表状态筛选与 keyset、>20000 状态 fallback
+    扫描、跨 5 分钟桶时序、小状态集聚合与 >20000 状态窗口扫描、导出结构/
+    raw+timeline 脱敏、`/raw` 与审计、404）。
+  - `scripts/openapi-check.sh`：`contract up to date`。
+  - `pnpm -C web lint` 通过；`pnpm -C web check` 0 errors / 2 既有
+    `AlertDrawer.svelte` 警告；`pnpm -C web test` 31 文件 340 tests passed。
+  - 浏览器 E2E（真实 `sentinel serve` + 独立 ClickHouse 库）：
+    `pnpm -C web test:e2e` **12 passed**（既有 11 条 + `z-alerts-triage.spec.ts`，
+    含时序 15 天切换、多选批量、status URL/刷新、列显示、导出 JSON 与 `/raw`
+    原始 EVE，以及抽屉处置后行从 `status=closed` 筛选消失时状态保持/备注仍可保存；
+    临时服务/库/目录已清理）。
+  - 临时 `sentinel serve` 冒烟（`/tmp` 临时目录、随机端口、独立库
+    `sentinel_ly_smoke_<ts>_<rand>`，已 drop/清理）：`SMOKE_ASSERTIONS_OK` /
+    `SMOKE_PASS`，验证批量缺失 id 400、批量去重与备注、列表状态与 keyset、5 分钟
+    时序与 status/severity、导出 raw+timeline 脱敏、`/raw` 接口、404 与
+    `bucket_seconds=60` 400。
+  - 未验证/已知边界：真实 SPAN/生产环境未验证（沿用 P5）；`/dashboard` 不消费
+    status；单条 PATCH 仍不校验 ClickHouse 存在性（残留孤儿状态风险见
+    KNOWN_ISSUES §4.4）；脱敏不处理加密/编码不透明 payload；E2E 未覆盖批量失败
+    回滚的浏览器提示、空页+游标加载失败 UI 与最后一列 checkbox 禁用/恢复（由
+    Rust 集成测试、后端契约单测与组件守卫覆盖）。
+
+## 流影借鉴 3：规则有效性 + 版本历史/逐条 diff
+
+- **规则有效性（`GET /api/v1/rules/effectiveness`，只读 GET 权限）**：
+  - 查询参数：`days`（默认 7，1–90，UTC 自然日含今天）、`q`（≤256 字节，不区分
+    大小写匹配 SID/描述/分类/来源/方向）、`source`（精确，≤128 字节）、
+    `status=active|stale|no_hits`、`enabled=true|false`、`sensor_id`（≤256 字节，
+    下推 ClickHouse）、`sort=signature_id|hits|last_hit`（默认 `signature_id`）、
+    `order=asc|desc`（默认 `asc`；`last_hit=null` 永远排最后）、`limit`（1–500
+    默认 50，只限制当前页行数，汇总/`total` 覆盖完整窗口）与 `offset`
+    （0–1000000 默认 0）；非法参数 400 带 `field`。`offset` 是 offset 分页，
+    告警持续写入或排序字段变化时翻页间可能重复/漏行（m7，未改 keyset）。所有 SQL
+    条件/筛选值走 `?` 占位符，时间是 `fromUnixTimestamp64Micro(?, 'UTC')`。
+  - 聚合拆分（M1）：ClickHouse 两条查询。`summary` 按 `signature_id` 聚合
+    `count()` / `max(ts)` / `argMax(signature|category|rule_source, ts)`，带
+    `LIMIT 200001`（超过 200000 个不同签名返回 400，提示缩小 days 或加
+    `sensor_id`）；`daily` 只在合并/过滤/排序/分页之后，对当前页 SIDs（≤500）用
+    参数化 `signature_id IN (?,...)` 查询 `toDate(ts, 'UTC')` 每日桶，带
+    `LIMIT 50001`（500×90 理论最多 45000 行，超限返回 400）。不再为全量规则×days
+    零填充每日数组：`select_effectiveness_rows` 只先构造轻量的
+    `(signature_id, hits, last_hit, enabled, verdict)` 行并计算汇总/过滤/排序/分页，
+    仅对分页后的行物化描述/分类/来源等元数据；`assemble_effectiveness_response`
+    只给当前页附每日趋势（日期字符串每请求生成一次，只对页内行复制）。合并、过滤、
+    排序、分页、目录解析、响应组装都在 `spawn_blocking` 中执行。
+  - 目录缓存/回退（M4）：优先 SQLite `rule_sids`；文件型 SQLite 的缓存指纹是
+    进程内 `rule_sids_generation`（`rules/mod.rs` 在 `replace_rule_sids` 提交后
+    递增）+ 主库/`-wal`/`-shm` 的 len/mtime，不再每次请求扫大表；内存测试库退回
+    `PRAGMA data_version` + `total_changes()` + 聚合快照（仅测试/无文件场景）。
+    cache key 还包含 current 版本名 + `rules.jsonl` 长度/mtime + manifest
+    `rules_total`；缓存条目独立记录上次 current 指纹（不依赖上次来源）。策略：
+    冷缓存（无同目录缓存条目）优先当前版本 `rules.jsonl`；缓存条目存在且 current
+    指纹变化（无论上次来源是 SQLite 还是 JSONL，连续版本切换失败同样命中）时 warn
+    并优先当前版本 `rules.jsonl`；current 未变但 SQLite 指纹变化时再读 `rule_sids`，
+    为空/读取失败或行数与 manifest `rules_total` 不一致时回退 `rules.jsonl`；两者
+    都不可用才保留旧 `rule_sids` 或空目录。冷缓存时若 current 不可读或无可用
+    JSONL，才使用 `rule_sids`，无法证明 SQLite 内容与 current 同步（同数量陈旧且无
+    上次缓存指纹可比）属于不可检测边界。`parse_rule_line` 提取 `msg`/
+    `classtype` 作为描述/分类；历史告警中的下线 SID 用告警行字段且
+    `enabled=false`；描述/分类/方向清理控制字符并按 UTF-8 字节截断（描述 512、
+    方向 64）。ClickHouse 查询各受 `operation_timeout_ms` 超时（503）。
+  - 判定：窗口命中数 ≥ 10 为 `active`（有效），1–9 为 `stale`（低频），0 为
+    `no_hits`（零检出）；响应 `window.active_min_hits=10`。汇总覆盖“目录∪窗口内
+    出现过的 SID”，不受 `q/source/status/enabled` 表格筛选影响（`sensor_id` 会
+    影响窗口聚合）；`total` 为筛选后总数，`items` 分页，`has_more` 明确边界。
+- **版本历史（`GET /api/v1/rules/versions`、`GET /api/v1/rules/versions/{version}`，
+  只读 GET 权限）与文件边界（M2/M3/M8）**：
+  - 完整版本定义：`versions/<name>` 是真实目录（`entry.file_type()` 不跟随符号
+    链接），`sentinel.rules`/`rules.jsonl` 为普通文件且 `rules.jsonl` ≤256 MiB，
+    `manifest.json` 可通过 `read_manifest` 读取（普通文件、≤1 MiB、合法 JSON），
+    `name` 符合字母/数字/`-`/`_`（≤128）且不是保留名 `current`/`previous`；
+    旧 manifest 缺 `accepted`/`verified` 仍按 true 兼容；缺 `rules.jsonl`、
+    符号链接版本目录/文件或损坏 manifest 的目录不列出。损坏 JSON/非 UTF-8 的
+    `rules.jsonl` 仍可作为普通文件列出 manifest 摘要，但 diff 读取规则数据返回
+    404。`read_rules` 逐行有界读取（单行含换行 ≤1 MiB、总文件 ≤256 MiB），检查
+    UTF-8 与 JSON；`read_manifest` 对称校验普通文件/大小/JSON；错误使用稳定文件
+    标签（`manifest.json`/`rules.jsonl`/行号）且不暴露绝对路径。
+  - 打开版本文件用 `O_NOFOLLOW` 拒绝最终组件符号链接，降低 symlink TOCTOU；
+    `versions/`/版本目录祖先仍按路径解析，若本地攻击者能在“列目录→打开”之间
+    重命名目录仍有窄窗口，前提是数据目录可写；服务用户应保持 0700/受控权限。
+  - API 的 path `version` 先语法校验（非法/保留名 400），再必须出现在
+    `list_versions` 中（否则 404）；`find_version` 先语法校验再查列表；详情/diff
+    对缺失/非普通/超限/损坏等不可读版本数据映射 404（`VersionError::is_unavailable`，
+    不再 500）。列表按 manifest `created_at` 降序、名称降序稳定排序，支持
+    `limit` 1–500 默认 50 / `offset` 0–1000000，返回 `total`、`current_version`、
+    版本项（version/created_at/current/accepted/verified/rules_total/sensor_id/
+    max_failed_rules/来源摘要/override 计数）；单版本返回相同摘要 +
+    `previous_version`。来源摘要只含 name/公开 URL（`source::public_url` 去凭据/
+    query）/规则数/status，不返回 manifest 来源失败 `message`（可能含本地路径），
+    不返回服务器绝对路径。所有文件读取/比较在 `spawn_blocking` 中执行。
+  - 版本列表和 diff 都使用 offset 分页（无游标），版本目录在翻页间被新增/裁剪时
+    可能重复或漏行（m7）。`prune` 与 `list_versions` 完整版本定义一致：先保留
+    current 与最多 `max_versions` 个 accepted 完整版本，再删除其余真实版本子目录
+    （含缺 `rules.jsonl`、损坏 manifest、保留名目录）；只处理 `versions/` 的直接
+    真实子目录，不跟随符号链接。
+- **逐条 diff（`GET /api/v1/rules/versions/{version}/diff`，只读 GET 权限，M5）**：
+  - `against` 默认 `previous`；`previous` = 列表中目标版本下一个更旧版本（无则
+    `from_version=null`，基线为空、目标全部 `added`）；`current` = `current` 指向
+    且被列出的版本（无则 404）；其他值须是合法版本名且被列出（否则 400/404）。
+    `from_version` 为基线，`to_version` 为路径目标；`added`=仅目标有，
+    `removed`=仅基线有，`changed`=双方都有且 `rev/source/signature` 任一不同；
+    `change` 支持逗号分隔筛选；`limit/offset` 同有效性；返回全量 `counts`、
+    筛选后 `total`、`has_more`、按 `signature_id` 升序的 `items`；每侧
+    rev/source/direction/signature（控制字符替换为空格，UTF-8 截断至 2048 字节
+    并带 `signature_truncated`），无 signature 时为 null。
+  - `compute_diff` 直接物化 diff 结果项并丢弃完整规则映射，只保留差异行的清理/
+    截断文本；单次计算上限 20000 条差异或 8 MiB 估算字节，超限返回 400
+    （`field=version`）。缓存最多 4 组、每组 ≤10000 条且估算字节 ≤4 MiB，超过缓存
+    上限但在单次计算上限内的结果不缓存并每次重算（分页响应仍受限），key 含规则
+    目录、版本名及 `rules.jsonl` 长度/mtime（文件变更/版本重建失效）。
+    `resolve_diff_request`（列版本/算 key）与 `load_diff_computation` 均在
+    `spawn_blocking` 中执行；缓存命中直接返回、不等待 semaphore；仅冷计算持有
+    并发上限 2 的 semaphore，并在获得许可后复查缓存（有界并发，非 singleflight，
+    同 key 冷请求仍可能重复计算一次）。
+- **前端 `/rules` 三个页签（中文，无新依赖，M6/M9）**：概览与更新保留原有状态/
+  任务/源/更新检查回滚 UI，顶部刷新按钮只在概览页签显示，新页签提供各自刷新按钮。
+  - `RuleEffectivenessPanel.svelte` + `src/lib/rules/effectiveness.ts`：1/7/30 天
+    切换（默认 7）、搜索/来源/有效性/目录状态/排序/顺序筛选、汇总卡片、状态徽标、
+    每日趋势条（CSS inline bar，日期为 UTC 自然日桶；最近检出时间沿用页面统一
+    `formatTimestamp`，当前分支显示 UTC，rebase 到 main 后按北京时间）、每页 50
+    “加载更多”与失败重试、加载/空/错误中文态；刷新/筛选失败在已有数据时保留旧
+    meta/items 并显示内联错误（复用 `describeRefreshFailure`），无数据时整页错误；
+    文案说明搜索含“方向”、`limit` 只限制当前页以及 offset 翻页在动态数据下可能
+    重复/漏行。汇总不随表格筛选变化。
+  - `RuleVersionsPanel.svelte` + `src/lib/rules/versions.ts`：版本列表（加载更多）、
+    当前/accepted/verified/变更类型徽标、manifest 摘要、来源摘要、覆盖计数；
+    `loadVersions(true)` 重置 `versionsLoadingMore`/更多错误；既有数据时刷新失败保留
+    当前数据并显示内联错误（无数据时显示整页错误，`describeRefreshFailure` 统一
+    语义）；选择版本立即清空旧 detail/diff 并显示加载遮罩，请求票据使旧响应失效；
+    diff 刷新失败在已有结果时保留结果并显示内联错误，移除不可达分支；`against`
+    选择值用 `DiffBaseline = 'previous' | 'current' | 'version:<name>'` 收紧类型，
+    `buildBaselineOptions` 跳过所选版本与保留名并保证 key 唯一；diff 默认上一版本，
+    可切换 current/指定版本、按 added/removed/changed 筛选、每页 50 加载更多与失败
+    重试；前后侧展示清理后的规则文本与截断提示；无任何写覆盖/切换按钮。
+  - `client.ts` 增加类型与 `getRuleEffectiveness`/`listRuleVersions`/
+    `getRuleVersion`/`getRuleVersionDiff`；`schema.ts` 与 `docs/openapi.json` 由
+    契约生成；`ApiDoc`、`tests/api_surface.rs` ROUTES 与 `api/mod.rs` 契约断言同步；
+    api_surface 的 viewer 路径矩阵补充新 GET 的 400 参数校验路径。
+- **文档**：`docs/KNOWN_ISSUES.md` §4.2/§8.1、`docs/USER.md` §4、`web/README.md`
+  同步阈值、分页/缓存/文件边界、保留名、offset 限制与只读语义；不改 migrations，
+  不改既有 `/rules`、`/rules/sources`、`POST /rules/update|rollback` 行为与
+  alerts/其他模块逻辑。
+- **测试与验证（`sentinel-dev`）**：
+  - `api/rules.rs` 16 项单测通过（参数/窗口、合并/排序/分页、daily 仅 page SIDs
+    与行数上限、50k 规则不零填充、diff 计算/截断/UTF-8 截断、单次 diff 条目/字节
+    上限、diff 缓存条目/条数/字节边界、文件签名、版本名/保留名、目录缓存冷缓存/
+    连续切换/数量不一致/等长同时间戳内存指纹）；`rules/versions.rs` 15 项通过（含
+    缺失/损坏 JSON/非 UTF-8/超长单行/manifest 符号链接与超大、保留版本名、符号
+    链接目录/文件跳过、`prune` 清理缺 `rules.jsonl`/损坏 manifest/保留名目录且
+    不跟随符号链接）。50k 规则选择/排序/分页与 50 行组装在测试中约 0.1s 级别完成，
+    且 daily 仅查当前页 SIDs。
+  - `cargo fmt --check`、`cargo clippy -p sentinel --all-targets -- -D warnings`
+    通过；`rules_pipeline` 6 passed；`rules_readonly` 3 passed（含缺失/损坏/非 UTF-8/
+    长行/符号链接规则文件与保留名 API 行为）；`api_surface` 跳过既有环境失败用例后
+    9 passed / 1 ignored；`scripts/openapi-check.sh` `contract up to date`；
+    `rules_effectiveness --ignored` live 测试通过（独立库 `sentinel_ly_rules_eff_test`，
+    guard 已 drop；无 current 版本时 warn 并回退 `rule_sids`）。全量
+    `cargo test -p sentinel --lib -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories` 469 passed /
+    2 ignored / 1 filtered（该 skip 用例在本机测试服务器因 `/var/lib/sentinel` 存在
+    而失败，与本次改动无关，未改其逻辑）。
+  - `pnpm -C web lint` 通过；`pnpm -C web check` 0 errors / 2 既有
+    `AlertDrawer.svelte` 警告；`pnpm -C web test` 34 文件 351 tests passed；
+    `pnpm -C web build` 通过。
+  - 临时 `sentinel serve` 冒烟（`/tmp` 临时目录、随机端口、独立库
+    `sentinel_ly_rules_smoke_<ts>_<pid>`，结束已停进程、drop 库、删目录）：API
+    验证版本列表/分页/详情、diff、有效性、路径穿越/缺失文件 400/404、去敏与不泄漏
+    路径；同一服务上 Playwright Chromium 1440×900 登录并操作 `/rules` 两个新页签
+    与筛选，检查中文标签、规则行文本、无页面错误、无横向溢出，输出
+    `SMOKE_PASS` / `UI_SMOKE_PASS`（其他视口未验证，未新增提交的 E2E spec）。
+  - 未验证/已知边界：未做百万级规则集耗时基准（50k 规则单测 0.1s 级别覆盖选择/
+    排序/分页，daily 仅查当前页；diff 仅缓存 ≤4 MiB/10000 条，大差异每次重算）；
+    `/rules` 页面与后续 main 的中文标签/北京时间改动可能在 `+page.svelte` 与共享
+    格式化处产生 rebase 冲突，合并时保留双方中文文案并继续使用现有时间格式化
+    （本分支未改 `formatTimestamp`）；版本 API 不返回来源失败 message 以保护路径
+    信息；父目录 TOCTOU 残余窗口需目录权限控制。
+
+## 流影借鉴 4：HTTP 用户管理与审计 details
+
+- **后端路由与 RBAC（`crates/sentinel/src/api/users.rs`、`api/mod.rs`、`auth/rbac.rs`）**：
+  - `GET /api/v1/users`：按 `username` 稳定排序返回 `UserListResponse { items }`，
+    每项 `id/username/role/disabled/created_at/updated_at`；不返回 `password_hash`
+    或任何口令/token/hash 字段；无分页/搜索（返回全部用户）。
+  - `POST /api/v1/users`：`{username, role, password?}`，`role` 仅
+    `admin|analyst|viewer`（类型化枚举，非法角色 400）；用户名经
+    `auth::validate_username` 校验：trim 首尾 ASCII 空白后 1–64 UTF-8 字节、不能含
+    控制字符或内部空白（400 `field=username`）；重复检查用
+    `INSERT ... SELECT ... WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?
+    COLLATE NOCASE)` 原子拒绝仅大小写不同的名字（409，不新增 migration；登录仍按
+    存储拼写精确匹配，需在文档说明）；口令策略复用 `auth::check_password_policy`
+    （400 `field=password`）；`password` 省略、`null` 或空串统一视为无自定义口令
+    （`optional_password`），用 `auth::generate_policy_temporary_password`（32 次
+    重试、复用 `password::generate_temporary_password`，CLI `user reset` 共用同一
+    helper）生成临时口令，仅在 201 响应 `temporary_password` 返回一次；重复用户名
+    由原子冲突查询/唯一约束映射为 `AuthError::Conflict` → 409；成功写 `user.create`
+    审计（`object_type=user`、`object_id=user id`，details 记录
+    username/role/password_generated，不含口令）。
+  - `PATCH /api/v1/users/{id}`：`{role?, disabled?}`（至少一个字段，否则 400
+    `field=body`；`UserUpdateRequest` 文档/契约标注该约束）；`auth::update_user`
+    用显式连接 `BEGIN IMMEDIATE` 串行化事务，完成读取、守卫、更新与撤销：禁止
+    禁用/降级最后一个启用 admin（先检查，409 `conflict`，消息含
+    `last enabled admin`）；禁止禁用/降级自己（409，消息含 `own account` /
+    `own admin role`）；任何 role 或 disabled 变化（包括启用）都会用
+    `session::delete_user_sessions` + `token::delete_user_tokens` 撤销该用户全部
+    会话/API token，因此 CLI `disable_user` 保留的旧 token 不会在 HTTP 启用后
+    复活（CLI 原语义只删 sessions、保留 tokens 未改，但 HTTP 启用/更新会清掉它们）；
+    SQLite busy/locked/快照冲突映射为 409 `conflict`（`database is busy; retry the
+    operation`），不返回 500；不存在 404；成功写 `user.update` 审计，details 记录
+    `before/after` 的 role/disabled、`role_changed/disabled_changed`、
+    `sessions_revoked/tokens_revoked` 与 username，不含 secret。
+  - `POST /api/v1/users/{id}/reset-password`：请求体在契约中为可选
+    （`request_body = Option<ResetPasswordRequest>`），实际可省略/空白/`{}`
+    （`Bytes` 手动解析，`password: null`/空串与省略同样生成临时口令，非法 JSON
+    400 `field=body`）；可选 `password` 自定义口令走同一策略校验，否则生成临时
+    口令；先 `find_user_by_id` 校验 404，再 `auth::set_password_by_id` 单事务改
+    Argon2id 哈希并撤销该用户全部 sessions/api_tokens；响应
+    `{id, username, password_generated, temporary_password?, sessions_revoked,
+    tokens_revoked}`，`temporary_password` 只在生成时返回一次；写
+    `user.reset_password` 审计，details 记录 username/password_generated/撤销计数，
+    不含口令/hash。
+  - `/users` 与 `/users/*` 在 `required_permission` 中所有方法仅 `Admin`（viewer/
+    analyst 403、未认证 401、admin 的 read scope token 降到 viewer 后 403）；cookie
+    写请求沿用既有 CSRF 中间件（缺失/错误 `X-CSRF-Token` 403 `csrf_failed`），
+    bearer 写请求豁免；开放模式匿名 admin 仍可按显式降级执行用户管理（审计 actor
+    为空，与 settings 一致；最后的启用 admin 守卫仍生效）。
+- **审计 details（`migrations/sqlite/0006_audit_details.sql`、`auth/audit.rs`、
+  `api/audit.rs`、`api/mod.rs`）**：
+  - 迁移 0006 给 `audit_log` 增加可空 `details TEXT`（以下为切片 4 时点的迁移计数
+    历史记录：当时本分支基于旧 main 只有
+    0001–0004，0005 留给 main 的 `signature_labels`；sqlx 按版本排序、接受跳号，
+    `_sqlx_migrations` 版本为 `[1,2,3,4,6]`，迁移断言 5）。**当前分支不能直接用于
+    已迁移 main 0005 的库**：其 `_sqlx_migrations` 含 migrator 不认识的 0005，会
+    触发 sqlx `VersionMissing`；所有切片完成后统一 rebase 时合并 labels 映射与
+    `0005_signature_labels.sql`（迁移文件 6 个、应用版本 `[1,2,3,4,5,6]`、迁移
+    断言 6），同步 OpenAPI/schema 契约并重新生成契约与重跑门禁。
+  - `auth::audit` 新增 `record_with_details` / `record_best_effort_with_details`
+    （旧 `record`/`record_best_effort` 保持调用兼容）；`encode_details` 统一递归
+    处理嵌套对象/数组，键名经 camelCase/分隔符归一化后移除
+    password/passwd/passphrase/password_hash/token/token_hash/secret/hash/key/
+    api_key/auth_key/authorization/cookie/credential 等敏感键及
+    `*_password`/`*_token`/`*_secret`/`*_hash`/`*_key` 后缀键，脱敏
+    `$argon2*`/bcrypt（`$2a$`/`$2b$`/`$2x$`/`$2y$`/`$2$`）/`snl_`/`Bearer ` 字符串
+    值，序列化后超过 `MAX_DETAILS_BYTES=2048` 写成 `{"truncated":true}`；
+    `api::audit_with_details` 复用现有 best-effort 语义（失败只记 error，不回滚
+    已完成操作）。
+  - `GET /api/v1/audit` 的 `AuditItem` 新增可空 `details: Option<String>`（旧行/
+    未传 details 的行为 `null`，保持旧字段兼容）；审计写入在 `%Y-%m-%dT%H:%M:%fZ`
+    时间戳下按既有 `(created_at, id)` 游标分页不变。
+- **迁移与硬编码测试同步（历史记录，切片 4 时点；当前迁移集合见文末「流影借鉴 6」）**：
+  `store/sqlite.rs` 迁移数量 4→5、`cli.rs` 三处测试
+  （`migrate` 的 applied/newly_applied/len 与 `schema status` 的迁移列表/计数）
+  改为 `[1,2,3,4,6]`/5；当前分支仍为 14 张业务表（加 `_sqlx_migrations` 共 15 张），
+  `EXPECTED_TABLES` 不变（0006 只加列）；rebase 合入 main 0005 后应为 **16 张业务表
+  （加 `_sqlx_migrations` 共 17 张）**，迁移断言 6、列表 `[1,2,3,4,5,6]`；届时同步
+  `store/sqlite.rs`/`cli.rs` 的 `EXPECTED_TABLES` 与迁移断言、备份测试
+  `tests/backup.rs` 的 14 张业务表/15 张总表种子与注释调整（16/17）及文档表数。
+- **前端（`web/src/routes/settings/+page.svelte`、
+  `web/src/lib/components/settings/SettingsUsersPanel.svelte`、
+  `web/src/lib/settings/users.ts`、`client.ts`、`format.ts`、`labels.ts`）**：
+  - `/settings` 新增“用户”页签（页面仍仅 `effective_role=admin` 可访问，按钮/
+    并发写互斥把 `userBusy` 纳入 `busy`）：用户列表显示用户名/角色徽标/启用禁用/
+    创建更新时间与当前账号标记；创建表单（用户名 1–64 字节且不含空白/控制字符、
+    角色、可选自定义口令或勾选“生成临时口令”；口令留空与省略都生成临时口令且
+    文案已明确）；每行角色下拉 + “保存角色”、启用/禁用（禁用前确认）、重置口令
+    （重置前确认，可生成临时口令或输入自定义口令，留空同样生成）。禁用确认与
+    重置确认互斥（进入重置会清掉待确认禁用态）；刷新用户列表保留已有未保存的
+    `roleDrafts`，只初始化新用户/移除已删除用户。临时口令只在成功面板中显示一次
+    并提示立即复制/关闭后不可再看（仅组件内存，不写 localStorage，不显示/缓存
+    hash）；禁用/改角色/重置前均有中文确认与错误/成功提示；成功后刷新列表。界面按
+    `userRestrictionReason` 锁定当前登录账号的角色/禁用控件并显示原因（后端最后
+    admin 守卫仍为权威，409 中文映射含并发/数据库繁忙）；不新增依赖，复用现有
+    样式/API client/CSRF 注入。
+  - 审计页签新增“详情（details）”行：`auditDetailsText` 对合法 JSON 美化、其余原样
+    返回，Svelte 以纯文本转义渲染（无 `{@html}`）；动作建议/标签补充 `user.update`
+    与 `user.reset_password`；令牌面板/设置页顶部文案改为指向“用户”页签 + CLI 应急。
+  - `client.ts` 新增 `listUsers/createUser/updateUser/resetUserPassword` 与类型；
+   `users.ts` 纯函数覆盖表单校验（用户名 1–64 UTF-8 字节/控制字符/空白，空口令与
+    省略一致不上传 password）、重置表单、PATCH 输入构建、self/last-admin 提示、
+    临时口令文案与错误中文映射（含用户名边界/数据库繁忙）。
+- **契约、测试与验证（`sentinel-dev`）**：
+  - `ApiDoc`/`docs/openapi.json`/`web/src/lib/api/schema.ts`/`tests/api_surface.rs`
+    ROUTES 与 `api/mod.rs` 契约断言同步（新路径/schema/`UserView` 无
+    `password_hash`/`AuditItem.details`/reset-password requestBody 可选/
+    `UserUpdateRequest` 至少一个字段说明）；`scripts/openapi-check.sh` 通过。
+  - `tests/users_api.rs` 集成测试 13 项（复审修复后）：未认证 401、viewer/analyst
+    403、admin read token 403、admin write bearer 可写、admin 列表/创建（201）与
+    hash 不泄漏、重复名字（含仅大小写不同）409、登录精确大小写、非法 role/弱口令/
+    用户名边界（>64 字节含多字节、内部/首尾空白与控制字符）400、无口令创建（省略/
+    `null`/空串）返回一次性临时口令并可登录、角色变更/禁用/启停/组合 PATCH 撤销
+    sessions+api_tokens、CLI `disable_user` 保留的旧 token 经 HTTP 启用被清除且旧
+    bearer 401、并发文件 SQLite 双连接 PATCH 最后 admin（BEGIN IMMEDIATE，一个
+    200/一个 409，最终仍 1 个启用 admin）、并发 reset-password + PATCH 仅返回 200
+    或 409 且凭证被撤销（reset-password 也 BEGIN IMMEDIATE/busy→409）、空 PATCH
+    400/未知 id 404/CSRF 缺失 403、自身禁用/降级守卫与最后启用 admin 守卫、重置
+    口令（空 body/`{}`/`password: null`/空串生成临时口令、malformed JSON 400、
+    自定义口令策略校验、撤销旧会话/token、审计不含口令）、open-mode 匿名用户管理
+    与 actor_id null、审计写失败不破坏主流程、审计 details 返回（旧行 null）与不含
+    秘密；`auth::audit` 单测覆盖 camelCase/`*_key`/嵌套数组/argon2/bcrypt/Bearer/
+    `snl_`/截断。
+  - 审查修复项：F2 CLI disable 保留 token 在 HTTP 启用时清理；F3 `BEGIN IMMEDIATE`
+    + SQLite busy→409（update_user 与 set_password_by_id 均使用）；F4 脱敏归一化与
+    `*_key`/bcrypt 前缀；F5 用户名控制字符任何位置拒绝、首尾普通空白 trim 后
+    1–64 字节且无内部空白/控制字符、ASCII 大小写不敏感重复检查（不新增 migration）；
+    F6 reset body 契约可选 + PATCH 约束 + 409 描述补 SQLite busy；F7 前端确认态
+    互斥/文案一致/保留未保存角色草稿；F9/F10/F11 文档与 CLI `user list --json` 补
+    `updated_at`。当前分支基于旧 main 的迁移/rebase 限制见 `KNOWN_ISSUES.md`
+    §4.9（合入 0005 后 16 张业务表/17 张总表、迁移断言 6、列表
+    `[1,2,3,4,5,6]`）。
+  - `auth::audit` 单测覆盖脱敏/截断/JSON 往返及 camelCase/`*_key`/嵌套数组/
+    argon2/bcrypt/Bearer/`snl_` 边界；`auth::rbac` 单测覆盖 `/users*` Admin；
+    `cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets
+    -- -D warnings` 通过；`cargo test -p sentinel --lib -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories` 471 passed /
+    2 ignored / 1 filtered；`users_api` 13 passed、`auth_flow` 18 passed、
+    `security` 8 passed、`settings_management` 22 passed、`api_surface` 跳过既有
+    环境失败用例后 9 passed / 1 ignored / 1 filtered；`backup` 17 passed /
+    2 ignored（审查前一轮）；`bash scripts/openapi-check.sh` 为
+    `contract up to date`。`pnpm -C web lint/check/build` 通过（0 errors/2 既有
+    AlertDrawer 警告，构建仅既有 >500 kB chunk 提示）；`pnpm -C web test` 36
+    文件 366 tests passed（新增 `settings/users.test.ts` 含角色草稿合并/用户名
+    边界校验与 `api/users.test.ts`）。
+  - 临时 `sentinel serve` 冒烟（`/tmp/sentinel-user-smoke.*` 独立目录/随机端口/
+    独立 SQLite/`web_root=web/build`，退出 trap 已停进程并删目录；未碰正式服务与
+    `/var/lib/sentinel`）：curl 验证登录/cookie+CSRF、CLI `user list --json` 含
+    `updated_at`、`GET/POST/PATCH /users`、无 CSRF 403 `csrf_failed`、非法用户名
+    400、仅大小写重复 409、空串口令生成临时口令并可登录、禁用后旧会话 401、
+    `password:null` 重置口令、最后 admin 自禁用 409、审计 details 不含临时口令；
+    Playwright Chromium 1440×900 登录 `/settings → 用户` 页签完成创建用户（显示
+    一次性临时口令）、打开禁用确认后进入重置确认验证互斥、禁用确认、重置口令
+    确认，并在审计页签看到美化后的 `"username": "uiuser"` details；输出
+    `API_SMOKE_PASS` / `UI_SMOKE_PASS`（未新增提交的 E2E spec）。
+  - 已知边界：无删除用户接口、无分页/搜索、无自助改密/首次登录强制改密；`GET
+    /api/v1/users` 返回全部用户；临时口令关闭提示后只能重新重置；details 上限
+    2048 字节且多数既有写接口仍不填 details；开放模式匿名管理审计 actor 为空；
+    未新增提交的 E2E spec（浏览器交互由上述临时冒烟覆盖）。
+
+## 流影借鉴 5：资产分页/搜索与资产画像
+
+- **后端 `GET /api/v1/assets` 分页/搜索（`crates/sentinel/src/api/assets.rs`、
+  `enrich/asset.rs`）**：
+  - 新增 `limit`（默认 50，1-500）、`cursor`（不透明 keyset 游标）与 `q`；排序
+    稳定为 `(name ASC, id ASC)`，游标 `hex(name):hex(id)`（名称/id 含冒号/UTF-8
+    安全，长度上限 2048 字节）；`q` 长度上限 256 UTF-8 字节。响应保留 `items` 并
+    新增可选 `next_cursor`（末页省略），不返回 `total`，避免搜索时全表
+    `COUNT(*)`；内部多取一条判断是否还有下一页。`assets.name` 有 UNIQUE 约束，
+    精确重名无法入库；keyset 仍以 `(name, id)` 元组比较，若将来放开唯一性或手工
+    改库出现同名/并列，按 id 继续分页不跳行不重复（测试以 limit=1/2/3 遍历全部
+    资产及含冒号/%/反斜杠/UTF-8 名称覆盖边界，并验证默认 50 条上限与 >50 资产
+    分页）。`AssetPageRequest::default()` 的 limit 为 50，service 对 0 回落 50、
+    超过 500 截断；`get_asset` 优先按 id 精确匹配，再按 name，避免名称等于另一
+    资产 id 时跨资产。
+  - 搜索在 SQLite 中匹配 `assets.name`、`asset_group`、`owner`、`tags` 的 JSON
+    数组元素（`json_valid` 保护后 `json_each` 逐元素匹配，不再把 `"`/`[`/`]`
+    等 JSON 标点当搜索文本）、`description` 与 `asset_networks.cidr`/`note`
+    （EXISTS 子查询，不产生重复行）；`LOWER(...) LIKE LOWER(?) ESCAPE '\'` 大小写
+    不敏感（SQLite 仅 ASCII 大小写折叠，非 ASCII 按原样匹配），`%`/`_`/`\` 在
+    Rust 侧转义且全部绑定参数；`q` trim 后为空/全空白表示不搜索；非法/过长
+    `limit`/`cursor`/`q` 返回 400 带对应 field，游标仅接受 `hex:hex` 形态，解码/
+    空值/奇数长度/多余分隔符/超长均拒绝且不泄漏内部错误。
+  - 共享 `AssetService` 仅抽出 `parse_asset_row`/`parse_network_row` 与
+    `list_assets_page`，原 `list_assets`（索引重建/CLI）行为与返回顺序不变；CRUD、
+    网段规范化/冲突校验与审计未改。
+- **后端 `GET /api/v1/assets/{id}/profile`（读权限，按 id 或名称，id 优先）**：
+  - 窗口参数：`days`（默认 30，1-180）或 `from`/`to`（RFC 3339，最多 180 天且
+    绝对范围限 `1970-01-01T00:00:00Z`–`2100-01-01T00:00:00Z`），`days` 与
+    `from`/`to` 互斥，非法 400（field=days/from/to）；响应含资产 `AssetView`、
+    有效 `window`、`retention`、`alerts`、`events`。
+  - `alerts` 只按名称精确匹配 ClickHouse `alerts.src_asset` / `alerts.dst_asset`
+    （字段核对：0001 有 src_asset/dst_asset/asset_group，0002 有 criticality），
+    资产组只用于响应与跳转，不把同组其他资产告警混入；方向计数中源/目标均为同一
+    资产时两边各计一次（面板注明重叠口径）；返回总数、源/目标计数、按严重级别、
+    按事件类型（最多 50 个）、Top 10 签名（签名/分类用 `argMax(..., ts)` 取最新
+    文本，严重级别取最小数字）、Top 10 目标端口、Top 10 目标地址与最近 20 条告警
+    （关键字段含 `alert_id` 字符串、五元组、签名/级别/动作/事件类型/富化资产字段）。
+  - `events`：`flows`/`dns`/`tls`/`http` 表无资产列（只有 IP 五元组等），按资产
+    网段做 IP 关联（`ipv6_range` 生成 `toIPv6(?)` 区间条件，`src_ip`/`dest_ip`
+    命中任一组网段）；按 CIDR 排序、去重规范化区间、跳过无效网段（warn）后最多
+    使用前 64 个有效网段并返回 `scope=asset_networks|asset_networks_truncated|
+    no_asset_networks|no_valid_asset_networks`、`networks_used`、`truncated`；
+    无网段/全部无效时直接零计数且不查事件表。每表返回 total/as_source/
+    as_destination。`retention` 返回各表 TTL（alerts 180 天、flows 14 天、
+    dns/tls/http 90 天），窗口超过保留期的数据不可查，面板与文档同步提示。
+  - 所有 SQL 动态部分只有固定条件/占位符，用户值全部参数化；所有查询带窗口条件，
+    Top/最近/事件类型列表带 LIMIT，按分组聚合查询无 LIMIT 但结果受窗口与有限
+    分组约束；7 条告警聚合查询并发、4 条事件查询并发；事件查询用子查询把
+    每个网段范围绑定只放一次（而不是 countIf+WHERE 重复四次），外层总预算
+    `storage.clickhouse.operation_timeout_ms`（超时 503 `clickhouse is
+    unavailable`），单查询 `timed` 沿用既有映射（网络错误 503 固定文案，其它服务端
+    错误 500 仅日志）；资产不存在 404，参数校验在查询前完成。
+- **告警筛选新增精确单值 `asset_name`（M3）**：`/alerts`、`/alerts/timeseries`、
+  `/dashboard` 共用 `AlertFilters` 新增 `asset_name`（`parse_text_bounded` 最长
+  1024 字节，不按逗号拆分），ClickHouse 谓词 `(src_asset = ? OR dst_asset = ?)`；
+  保留既有 `asset` 逗号列表语义不变。前端 `filters.ts` 解析/序列化/校验/SSE 匹配/
+  `AlertFilters` 输入框（精确资产名）与 OpenAPI/契约同步；画像跳转改用
+  `asset_name`，资产名含逗号不再误拆。
+- **前端 `/assets`（`web/src/routes/assets/+page.svelte`、
+  `lib/components/assets/AssetProfilePanel.svelte`、`lib/assets/listParams.ts`、
+  `lib/assets/profile.ts`、`api/client.ts`）**：
+  - 列表接入搜索框、每页数量（20/50/100 或解析到的自定义 1-500）、上一页/下一页
+    与 URL 同步（`q`/`limit`/`cursor`，`goto(..., {replaceState:true})` 与
+    `$app/state` `$page.url.search` 回填；使用 `replaceState` 不产生历史条目，
+    刷新/分享可恢复当前游标页，不承诺浏览器前进/后退保留分页状态；非法
+    `limit`/`cursor`（前端按 `hex:hex` 预校验）或过长 `q` 进入中文“列表参数无效”
+    错误态且不发请求，重置/搜索/改每页会清 `paramError` 并恢复；URL effect 在
+    untrack 中读取状态且不预写 `lastSeenSearch`，只在外部 URL 变化时重建游标栈，
+    goNext/goPrev 维护栈，避免异步 goto 竞态覆盖多页栈或发旧请求；刷新停留在
+    当前游标页，上一页在刷新后回到第一页）。无 `total`，页面显示本页数量/页码/
+    是否还有下一页；保留新增/编辑/删除/网段管理、只读/忙碌禁用与中文
+    loading/empty/error。
+  - 资产卡片“画像”展开 `AssetProfilePanel`：7/30/90/180 天切换（默认 30），调用
+    profile 接口展示统计、分布条、Top 签名/端口/目标、事件统计（含口径与各表
+    保留期提示）与最近告警（标注最多 20 条当前数量）；提供
+    `/alerts?asset_name=<exact name>&from=<window.from>&to=<window.to>`、
+    `asset_group=`（有分组时，文案注明按目标资产组可能含同组其他资产）与最近告警
+    `alert_id` 深链（含 sensor_id/asset_name/窗口，复用 `/alerts` 现有筛选解析与
+    deep link）。无新依赖、无 ECharts（简单 CSS 条），中文字段/标签复用现有
+    `severityBadge`/`eventTypeLabel`/`protocolLabel`/`formatTimestamp`/
+    `formatNumber`。
+- **契约与测试**：
+  - 更新 `ApiDoc`、`docs/openapi.json`、`web/src/lib/api/schema.ts`、
+    `tests/api_surface.rs` ROUTES 表与 `api/mod.rs` 契约断言（profile 路径、分页/
+    搜索参数、days 1-180、响应 schema/retention、next_cursor、ProfileRecentAlert.
+    alert_id 字符串、`asset_name` 参数）。
+  - 新增/更新 `crates/sentinel/tests/assets.rs`：SQLite 分页/搜索/标签逐元素/通配符
+    转义/大小写/空 q/SQL 注入字面量/q/cursor 长度与格式 400/创建更新后分页一致；
+    默认 50 条上限、UTF-8 名称分页；profile 401/404/参数 400（days 范围/互斥/
+    from>=to/超 180 天/1970–2100 绝对范围）/不可达 ClickHouse 503 固定文案/id
+    注入 404；`api/assets.rs` 6 项单测（游标 colon/Unicode/id 含冒号往返、非法与
+    超长游标、窗口默认/边界、64 网段截断/去重/无效跳过/IPv6、事件范围）；
+    `enrich/asset.rs` 单测（id 优先于同名 name、AssetPageRequest 默认 50）；
+    `api/alerts.rs` 单测（asset_name 精确单值/空/超长）；`assets` ignored live 测试
+    （独立库 `sentinel_ly_assets_test`，RAII drop guard）校验告警/事件聚合、保留期、
+    Top 排序、窗口外与同组其他资产隔离、`/alerts?asset_name=web-1` 与画像一致、
+    `asset_name=web%2Cdb` 逗号资产一致、按 id/仅 from 窗口/180 天、>64 网段截断、
+    无效 CIDR+IPv6 网段与事件关联、无网段/无有效网段区分。
+  - `sentinel-dev` 实测（复审修复后）：见本节末尾「复审修复验证」。
+  - 临时 `sentinel serve` + Playwright 冒烟与提交的 `web/e2e/specs/assets.spec.ts`
+    覆盖 M1 非法参数重置/搜索/改每页恢复、M2 limit=2 四页上下页/栈保持/无旧请求/
+    刷新、M3 含逗号资产画像跳转 `asset_name` 实际过滤；输出见「复审修复验证」。
+  - 已知边界：列表无 `total`；搜索按 SQLite `LIKE` ASCII 大小写折叠；profile 告警
+    只按名称口径（改名/旧行不回溯）、事件按当前资产网段 IP 关联且最多 64 个有效
+    网段；保留期不一致（alerts 180d、flows 14d、dns/tls/http 90d）由响应
+    `retention` 与面板提示；profile 只返回 Top/最近列表，不返回全量事件行，无图表；
+    面板只提供 7/30/90/180 天快捷窗口（后端已支持 `from`/`to`）；未做百万级资产/
+    告警性能基准。
+  - rebase 热点：未新增迁移；主要冲突可能在 `api/mod.rs`（路由/OpenAPI 列表）、
+    `api/alerts.rs`/`api/dashboard.rs`（alert 筛选参数）、
+    `web/src/lib/api/client.ts`、`schema.ts`、`docs/openapi.json`、
+    `web/src/routes/assets/+page.svelte`、`web/src/routes/alerts/+page.svelte`、
+    `web/src/lib/alerts/filters.ts`、`web/src/lib/assets/` 与文档末节；合并时保留
+    main 的中文标签/北京时间和 shared `formatTimestamp`，重新生成契约与 schema
+    并重跑前端/Rust 门禁。
+
+### 切片 5 复审修复验证（M1–M3 + minors）
+
+- **审查修复落点**：
+  - M1：`/assets` 参数错误态现在由 `load(true)`/applyQuery/reset 清除 `paramError`，
+    `manualRefresh` 在错误态禁用；搜索/改每页/重置都能从 `?limit=0` 或非法
+    `?cursor=...` 恢复；前端预校验 `hex:hex` 游标与 2048 字节上限、`q` 256 字节
+    上限，非法值直接进入 paramError（不再变成 loadError）。
+  - M2：URL effect 内 `untrack` 读取/修改状态，`lastSeenSearch` 只在 effect 观察
+    URL 时推进（不再预写）；`writeQueryToUrl` 不预写；分页栈只在 goNext/goPrev
+    维护，外部 URL 导航才用单游标重建；`load(initial, active)` 使用显式 query
+    传参，避免旧 URL 重跑或异步 goto 覆盖 3 页以上游标栈；`applyQuery` 统一清
+    错误并只发一次列表请求。
+  - M3：采用不破坏现有资产名的方案：`/alerts`、`/alerts/timeseries`、
+    `/dashboard` 新增单值精确 `asset_name`（`parse_text_bounded` ≤1024 字节，
+    不拆逗号，谓词 `(src_asset = ? OR dst_asset = ?)`）；原 `asset` 逗号列表
+    保留不变。前端 `filters.ts`（类型/解析/序列化/校验/SSE 匹配/输入框）、
+    `profile.ts` 跳转与 OpenAPI/契约同步；含逗号资产在 API live（`web,db`）与
+    浏览器 E2E（`db-1,web-1`，逗号拆分会命中种子 db-1/web-1 告警）均覆盖一致
+    筛选断言。
+  - minors：m1 文档改为“查询带窗口条件、Top/最近/事件类型带 LIMIT、分组聚合无
+    LIMIT 但结果有界”；m2 响应新增 `retention`（alerts 180d、flows 14d、
+    dns/tls/http 90d）且面板/文档提示；m3 `q` ≤256 字节、`cursor` ≤2048 字节，
+    profile 7 条告警聚合 `try_join!` 并发、4 条事件查询并发，事件查询改用子查询
+    让网段范围绑定只出现一次，新增 64 网段/无效 CIDR/去重/IPv6 单测与 live 断言；
+    m4 显式 `from`/`to` 限制在 1970-01-01T00:00:00Z..2100-01-01T00:00:00Z；m5 tags
+    改为 `json_valid` + `json_each` 逐元素匹配并测试 `"`/`[`/`]` 不匹配全量；
+    m6 前端 cursor 预校验；m7 游标改为 `hex(name):hex(id)`（id 含冒号安全），
+    `AssetPageRequest::default().limit=50` 且 service 对 0 回落 50/上限 500；
+    m8 `get_asset` 先按 id 再按 name 并补测试；m9 `argMax(signature, ts)`/
+    `argMax(category, ts)`；m10/m11 文案修正（最近告警最多 20 条、无有效网段 vs
+    未配置、方向重叠说明、资产组目标说明、reset 不声称前进/后退恢复），补齐
+    >50 默认 limit、UTF-8 名称分页、重复网段去重、cursor field、live 截断/无效/
+    IPv6/仅 from/按 id 与浏览器 3 页/非法参数重置测试。
+- **验证结果（`sentinel-dev`）**：
+  - 后端：`cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets
+    -- -D warnings`、`cargo test -p sentinel --lib -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories`（478 passed /
+    2 ignored / 1 filtered）、`cargo test -p sentinel --test api_surface -- --skip
+    reads_are_open_to_every_role_and_settings_are_admin_only`（9 passed / 1 ignored /
+    1 filtered）、`cargo test -p sentinel --test assets`（3 passed / 1 ignored）、
+    `assets --ignored` live（独立库 `sentinel_ly_assets_test`，guard drop，1 passed）、
+    `cargo test -p sentinel --test alerts_filters --test dashboard --test
+    consumer_enrich`（alerts_filters 1 passed / 1 ignored、dashboard 1 passed /
+    1 ignored、consumer_enrich 2 passed）、`bash scripts/openapi-check.sh` 均通过。
+  - 前端：`pnpm -C web lint`、`pnpm -C web check`（0 errors / 2 既有
+    `AlertDrawer.svelte` 警告）、`pnpm -C web test`（38 文件 / 380 tests passed）、
+    `pnpm -C web build` 通过。
+  - 浏览器 E2E：`SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=<从
+    测试服务器配置读取> pnpm -C web exec playwright test e2e/specs/assets.spec.ts`
+    在真实临时 `sentinel serve` + 独立 ClickHouse 库（`sentinel_p3_e2e_*`，
+    setup/teardown）通过：覆盖 `?limit=0`/`?cursor=bad` 重置与搜索/改每页恢复、
+    `limit=2` 多页上下页/游标栈/刷新/无旧请求、含逗号资产 `db-1,web-1` 画像跳转
+    `asset_name` 精确过滤（拆分会命中种子 db-1/web-1 告警，精确筛选为空）；
+    assets spec 1 passed（8.7s）且全量 E2E 13 passed（33.4s），临时进程/库/目录
+    已清理。
+- **未覆盖/边界**：未做百万级资产/告警性能基准；profile 仍只返回 Top/最近与
+  并发查询口径，不返回全量事件；E2E 新增了 assets 专用 spec，其他视口未单独跑
+  浏览器冒烟；既有环境失败用例仍按约定跳过未改。
+
+## 流影借鉴 6：抑制扩展到 IP/CIDR/端口/域名与生效时间窗
+
+- **迁移（`migrations/sqlite/0007_suppressions_window.sql`）**：SQLite 不能原地
+  修改 CHECK，重建 `suppressions` 表并复制全部旧行；`match_type` 检查扩展为
+  `category`/`tag`/`mitre_tactic`/`signature`/`src_ip`/`dst_ip`/`cidr`/`port`/
+  `domain`，新增 `weekday_mask INTEGER NOT NULL DEFAULT 127 CHECK(1..127)`
+  （bit0=周一…bit6=周日）、可空 `start_minute`/`end_minute`（0..1439，
+  `CHECK(start_minute BETWEEN 0 AND 1439)`、`CHECK(end_minute BETWEEN 0 AND 1439)`，
+  表级 CHECK 要求两者同时为 NULL 或同时非 NULL）。旧行默认 `127`/NULL（每天/全天），
+  保留 `reason`/`expires_at`/`created_by`（仍 `REFERENCES users(id) ON DELETE SET NULL`）
+  /`created_at`/`updated_at` 与 `UNIQUE(match_type, match_value)`，重建
+  `idx_suppressions_expires_at`；现有 14 张业务表不变。本分支迁移集合为
+  `[1,2,3,4,6,7]`/6（`store/sqlite.rs`、`cli.rs` 断言同步）；rebase 合入 main 0005
+  后应为 `[1,2,3,4,5,6,7]`/7。
+- **API（`api/suppressions.rs`）**：`SuppressionItem` 新增必返 `weekdays`（1=周一…
+  7=周日，排序去重，每天返回 `[1..7]`）、`start_time`/`end_time`（`HH:MM` 或
+  null）；`SuppressionRequest` 新增可选 `weekdays`/`start_time`/`end_time`，旧请求
+  省略新字段保持兼容。`weekdays` 省略/null/`[]` 均表示每天；越界 400
+  `field=weekdays`。`start_time`/`end_time` 必须成对（缺一分别报对方字段 400），
+  严格 `HH:MM`（00:00–23:59），相等报 400；`start > end` 表示跨午夜。校验/规范化
+  统一走 `syslog::normalize_suppression_value`：`src_ip`/`dst_ip` 用
+  `canonical_ip`（IPv4-mapped 折叠），`cidr` 用 `canonical_cidr`（掩主机位、裸 IP
+  按 /32 或 /128），`port` 仅 ASCII 数字 0–65535 规范为十进制串，`domain` trim/
+  lower/去一个尾点、≤253 字节、标签 ≤63 且仅 `[a-z0-9_-]`（不能首尾连字符）、拒绝
+  通配符/空白/控制字符/空标签（IDN 用 punycode）；旧四类仅 trim 非空。`match_value`
+  与规范化值冲突仍返回 409（唯一键保持 `(match_type, match_value)`，改时间窗需先删
+  旧规则）。创建/删除审计改用 `audit_with_details`：记录 match_type/match_value/
+  weekdays/start_time/end_time/timezone/has_expiry（删除记录同口径），不含 secret；
+  RBAC/CSRF 沿用（analyst/admin 写、viewer 读、cookie 写需 CSRF），全部 SQL 参数化。
+- **匹配与时间窗（`syslog.rs`、`server.rs`）**：`SuppressionFilter` 加载时查询
+  `weekday_mask`/`start_minute`/`end_minute` 并保存解析后的 `Tz`；`server.rs` 以
+  `config.rules.timezone` 调 `load_with_timezone`（`load` 默认 UTC；无效时区名回退
+  UTC 并 warn，不阻止启动）。无效 `match_type`/IP/CIDR/端口/域名/掩码/不完整或越界
+  时间窗行在加载时安全跳过；15 秒刷新与 settings 热重建沿用同一 filter。新增匹配：
+  `src_ip`/`dst_ip` 精确比较规范化 IP（AlertRow 16 字节按 IPv4-mapped 折叠）；
+  `cidr` 源或目标任一落入（预解析 IPv4/IPv6 掩码）；`port` 仅匹配 `dest_port`
+  （0–65535，0 为缺失端口默认）；`domain` 仅从 `AlertRow.raw` 安全提取
+  `dns.queries[].rrname`/旧形状 `dns.rrname`/`tls.sni`/`http.hostname` 并规范化后
+  精确比较（不改告警入库语义/行结构，无域名字段不命中）。时间窗把 `alert.ts` 转配置时区取
+  本地星期与分钟：无时段按 `weekday_mask`；`start<end` 为 `start <= minute < end`；
+  `start>end` 时 `minute>=start` 用当天星期、`minute<end` 用前一天星期（跨午夜后
+  半夜星期归属窗口开始日），`end` 不含；`expires_at` 仍按 UTC `<= now` 失效。
+  **时区口径**：仅用配置 `rules.timezone`（`config.rs` 默认 `UTC`，不是服务器本地
+  时区；未配置即 UTC；无效回退 UTC 并 warn）。抑制仍只作用于 syslog 外发路径：
+  被抑制告警不入队不计 `syslog_dropped`，ClickHouse 入库/列表/驾驶舱/SSE 不变，
+  列表不标记 suppressed。
+- **前端（`AlertDrawer.svelte`、`alerts/actions.ts`、`client.ts`）**：抽屉抑制表单
+  扩展 9 类下拉 + 按类型占位/提示（IP/CIDR/端口/域名）、周一…周日复选（全不选=
+  每天）、起止 `type="time"`、时区与口径说明；创建成功刷新列表并重置时间窗/过期
+  时间；列表展示类型、值、时间窗文案（`suppressionWindowText`/`suppressionWindowLabel`
+  含跨午夜/开始日说明）、原因与过期时间。`actions.ts` 新增
+  `normalizeSuppressionValue`（IP 复用 `normalizeIpAddress`、CIDR 复用
+  `validateIpOrCidr`，端口/域名同后端规则）、星期与时间窗校验/构造/中文文案；
+  `SuppressionMatchType` 扩为 9 类，`SuppressionInput` 加可选窗口字段；无新依赖。
+  错误文案中文化：本地校验中文提示，后端 400/409/403 沿用 `suppressionErrorMessage`。
+- **契约/测试/文档**：同步 `ApiDoc`/`docs/openapi.json`/`web/src/lib/api/schema.ts`/
+  `api/mod.rs` 契约断言（无新增路由，`tests/api_surface.rs` ROUTES 不变）。新增
+  `tests/suppressions.rs`（旧请求兼容/列表/409/审计 details、9 类规范化与非法 400
+  field、时间窗校验/存储 mask 与 minute/返回规范值、RBAC/CSRF）；`syslog.rs` 单测
+  覆盖全部字段/CIDR/IPv4/IPv6/域名 raw 提取、跨午夜/星期边界/Asia/Shanghai 时区/
+  America/New_York 春跳与秋回 DST/过期、规范化边界、加载跳过无效行与 refresh 热更新；
+  `store/sqlite.rs` 覆盖 0007 旧表升级保数据/FK `SET NULL`/约束/索引与全新迁移；
+  `tests/syslog_sender.rs` 覆盖 domain+时区窗口过滤、未命中转发与 refresh 新规则。
+  前端 Vitest 更新/新增 `actions.test.ts`/`requests.test.ts` 覆盖规范化/校验/
+  请求构造/窗口文案/接口字段。同步 `ADMIN.md`/`USER.md`/`RUNBOOK.md`/
+  `KNOWN_ISSUES.md`（§4.9 迁移集合与 rebase）/`CHANGELOG.md`/`web/README.md`。
+- **验证结果（测试服务器，临时目录/独立库，未碰 `/var/lib/sentinel`/正式服务；
+  初版与复审 minor 修复后复跑）**：
+  `cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets --
+  -D warnings` 通过；`cargo test -p sentinel --lib -- --skip
+  backup::tests::force_cleanup_guard_rejects_dangerous_directories` 486 passed /
+  2 ignored / 1 filtered（既有环境失败仍按约定跳过）；`tests/suppressions.rs` 5
+  passed、`tests/syslog_sender.rs` 7 passed、`tests/api_surface.rs` 跳过既有环境
+  失败用例后 9 passed / 1 ignored / 1 filtered、`tests/backup.rs` 17 passed /
+  2 ignored；`bash scripts/openapi-check.sh` 为 `contract up to date`；`pnpm -C
+  web lint`、`check`（0 errors / 2 既有 `AlertDrawer.svelte` 警告）、`test`（38
+  文件 384 passed）、`build` 通过。复审 minor 还新增/通过：无效 `expires_at`
+  跳过、0007 回滚事务测试与等值时间窗 DB 约束、前端 CIDR 规范化（含
+  `10.1.2.3/16`/IPv4-mapped/裸 IP）单测、`weekdays` OpenAPI min/max 与
+  `[256]`/`[-1]`/`1.5`/`"1"`/`null` 400 field、删除审计 details 字段、domain
+  raw 解析缓存与旧 `dns.rrname` 形状、损坏存储行列表降级/可删除、删除 CSRF/
+  角色测试。临时 `sentinel serve`（`/tmp/sentinel-sup-*.`，
+  `require_auth=false`、独立 SQLite、临时目录、随后清理）curl 冒烟验证 5 类新规则
+  创建/规范化返回、列表字段、SQLite `weekday_mask`/`start_minute`/`end_minute`
+  与 `_sqlx_migrations` `[1,2,3,4,6,7]`、400 field（CIDR/域名/端口/IP/时间窗）、
+  409 冲突、审计 details、DELETE 204/404，输出 `API_SMOKE_PASS`；同临时服务的
+  Playwright Chromium（1440×900，告警读取路由 mock、抑制 API 走真实临时后端）
+  在抽屉表单创建 CIDR（周一/周三 09:00–17:00）与域名（周五 22:00–06:00 跨午夜），
+  验证本地中文端口校验、规范化值、列表时间窗文案与 API 列表，输出
+  `UI_SMOKE_PASS`；未新增提交的浏览器 E2E spec。ClickHouse 入库不受影响由
+  `clickhouse_writer` 既有 `live_alerts_are_forwarded_once`/`replayed_alerts_are_not_forwarded`
+  等测试与仅向 syslog sender 注入 filter 的接线证明（未做真实 CH live 冒烟）。
+- **复审 minor 修复（Saturn）**：`expires_at` 非法改为跳过该行并 warn（不当作永不
+  过期）；0007 增加 `start_minute <> end_minute` 表级 CHECK 与显式事务 ROLLBACK
+  保留旧表/旧行测试，迁移注释与文档要求必须经 `migrate`/sqlx 事务执行；前端
+  `normalizeCidr` 与后端口径一致（掩主机位、IPv4-mapped 折叠、裸 IP 补 /32|/128）；
+  OpenAPI `weekdays` items 声明 minimum=1/maximum=7，请求改收 JSON Value 后校验，
+  `[256]`/`[-1]`/`1.5`/`"1"`/`null` 均 400 `field=weekdays`；删除审计 details 补
+  `has_expiry`/`timezone`；`is_suppressed` 跨 domain 规则缓存 raw 域名解析；域名
+  提取移除不存在的 `dns.query`、支持旧形状 `dns.rrname`；无效行加载写 warn；
+  API 对损坏存储行降级显示（默认每天/全天）且仍可按 id 删除并有测试；启动加载
+  SQLite 查询失败禁用过滤的边界写入 `KNOWN_ISSUES`；补删除 CSRF/角色测试。
+- **已知边界 / rebase 热点**：域名仅能做 raw EVE 中存在的 DNS query/TLS SNI/HTTP
+  Host 精确匹配（真实 Suricata alert 事件往往不带这些字段，命中为 0 属预期；不支持
+  通配符/子域）；列表与 PCAP 仍只取前 50 条；时间窗按分钟粒度且忽略秒；有
+  `UNIQUE(match_type, match_value)` 时同值不同时间窗不能共存；时间窗时区切换不是热
+  配置（`rules.timezone` 修改需重启 `serve`，刷新循环沿用启动时区）；`start==end`
+  由 API 拒绝而非表示全天。rebase 到含 0005 的 main 时保留 `0005_signature_labels.sql`
+  与本片 0007，迁移断言改 `[1,2,3,4,5,6,7]`/7，重新生成 OpenAPI/schema 并重跑门禁；
+  `api/mod.rs`、`syslog.rs`、`AlertDrawer.svelte`、`client.ts`、`schema.ts`、
+  `docs/openapi.json` 与文档文末是主要冲突点，合并时保留 main 的中文标签/北京时间。
+
+## 流影借鉴 7：PCAP 留存分级与全量 ring 配置化
+
+- **模式与兼容（`config.rs`/`settings.rs`）**：`[pcap].mode = "alerts|all|off"`
+  （`Option<PcapMode>`，缺失=旧配置由 `enabled`/`full_capture_ring` 映射；`Default`
+  保留 `mode=None` 与 `enabled=true`/`full_capture_ring=false`，有效模式为 `alerts`）。解析优先级
+  固定为「显式 `mode` 优先；否则 `enabled=false` → `off`、`full_capture_ring=true`
+  → `all`、否则 `alerts`」。`PcapConfig::effective_mode()` 是唯一裁决入口；
+  `pcap/mod.rs`、模板渲染、留存、sensor policy 都调用它。Settings 响应/补丁新增
+  `pcap_mode`（有效值）与 `pcap_ring_file_bytes`/`pcap_ring_max_files`/
+  `pcap_ring_budget_bytes`；旧 `pcap_enabled`/`pcap_full_capture_ring` 仍可读写并
+  由后端同步到显式 mode（同请求含 `pcap_mode` 时 mode 优先；单独改旧字段会按旧
+  映射更新 mode，有效 mode 无变化时不写 mode）。`pcap_mode` 非法返回 400 `field="pcap_mode"`；ring 预算非法由
+  `Config::validate` 返回 400 `field="pcap.ring_budget_bytes"`（或对应 ring 字段）。
+- **ring 预算与 Suricata 下限**：新增 `ring_file_bytes`（默认 128 MiB）、
+  `ring_max_files`（默认 32，按 worker）、`ring_budget_bytes`（默认 8 GiB，等于
+  128 MiB×32×2 worker）。校验 `ring_file_bytes >= 4194304`（在 `sentinel-dev`
+  用真实 `suricata 8.0.8 -T` 发现 `pcap-log.limit` 下限为 4194304 字节，1 MiB
+  会报 `limit less than allowed minimum of 4194304 bytes`）、`ring_max_files > 0`、
+  `ring_budget_bytes > 0`、`ring_file_bytes * ring_max_files <= ring_budget_bytes`；
+  `per_flow_max_bytes <= max_bytes` 等既有校验保留。`ring_budget_bytes` 是 Sentinel
+  留存预算，与 Suricata 按 worker 的总上限不强制绑定。
+- **模板（`cli.rs`+`deploy/suricata/*.tmpl`）**：两份模板把硬编码 pcap-log 块换成
+  `{{pcap_log_block}}`；`{{ring_dir}}` 用 `config.pcap_ring_dir()`（`pcap.ring_dir`
+  优先，否则 `capture.ring_dir`），`limit` 按原始字节数渲染，`max-files` 来自配置。
+  `alerts` 生成含 `conditional: alerts` 的块；`all` 去掉 conditional；`off` 返回空
+  字符串（YAML 不含 `pcap-log` 输出块）。`settings apply` 的
+  `retention-policy.json` 增加 `mode`、`effective_ring_dir`、`ring_cleanup_enabled`、
+  ring 预算字段，`enabled` 改为 `effective_mode != off`。在 `sentinel-dev` 用临时
+  配置/临时规则/临时日志目录跑 `suricata -T`，AF_PACKET 与 AF_XDP 两种模板 ×
+  三种模式共 6 组全部 OK（alerts/all/off 的 pcap-log/conditional/limit/max-files
+  渲染字符串与 `suricata -T` 结果均吻合；off 无 pcap-log 块）。
+- **留存分级（`pcap/retention.rs`）**：flows 留存规则不变（年龄/`max_bytes`/水位，
+  删 `*.pcap.zst` 并同步删 `pcap` 行别名）。ring 清理仅在 `mode=all`：60s 留存周期
+  在 flows 留存后清理 `ring_dir` 顶层普通 `*.pcap`（不递归、不跟随 symlink），按
+  `retention_days`/`ring_budget_bytes`/磁盘水位最旧优先；**不写/不删 `pcap` 表行**
+  （ring 文件不被提取逻辑索引）。保护策略：每 worker 最新文件（从
+  `sentinel-alert-<worker>-<ts>.pcap` 解析 worker）、全局最新文件与 mtime 在
+  `RING_ACTIVE_GRACE=120s` 内的文件永不删除；受保护文件导致占用短时高于预算时只
+  debug 记录。ring 目录缺失视为空；读取失败（权限/非目录）计 ring `read_failures`
+  与 `retention_failures` 并 warn，不影响 flows 留存；`alerts` 不做 ring 清理
+  （依赖 Suricata `max-files` 轮转），`off` 时留存整轮跳过且 `PcapService::start`
+  不启动任何 PCAP 任务（`alerts` 仍提取+flows 留存，`all` 额外 ring 清理）。
+  `PcapMetrics`/`PcapSnapshot` 新增 `retention_ring_deleted_files/bytes`。
+- **可观测性**：`/api/v1/sensor` 新增必返 `pcap_policy`（即使 `pcap=null`）：
+  `mode`、`retention_days`、`disk_high_watermark`、`per_flow_max_bytes`、提取窗口、
+  `flows_dir`/`flows_bytes`/`flows_files`/`flows_max_bytes`、`ring_dir`/`ring_bytes`/
+  `ring_files`/`ring_budget_bytes`/`ring_file_bytes`/`ring_max_files`/
+  `ring_cleanup_enabled`。占用在请求时用 `spawn_blocking` 扫描（flows 同 retention
+  收集规则 depth≤4 `*.pcap.zst`，ring 顶层 `*.pcap`），缺失/不可读返回 0。
+  `PcapStatus` 同步新增 ring 删除计数。`/settings` PCAP 分组按钮改为模式下拉 +
+  ring 预算字段（旧 enable/full 开关从表单移除但 API 保留兼容）；本地校验
+  `ring_file_bytes >= 4194304` 与 `file*max <= budget`（错误中文化并映射到字段）；
+  `/sensor` 展示 `pcap_policy` 区块与占用进度条。
+- **热改/重启**：`pcap.ring_budget_bytes` 与既有 `retention_days`/`max_bytes`/
+  `disk_high_watermark`/`per_flow_max_bytes`/提取窗口一样属于 hot（
+  `PcapRuntimeSettings::update` 更新 retention）；`pcap.mode`、`ring_file_bytes`、
+  `ring_max_files`、`ring_dir`、`flows_dir` 等非 hot，apply 后进 `needs_restart`；
+  `mode` 还决定启动时是否挂 ring 清理，运行中改 mode 必须重启 `serve` 并让 Suricata
+  加载新渲染 YAML。`pcap_policy` 报告运行中策略（`mode`/`ring_cleanup_enabled`/
+  目录/占用按启动时非 hot 与热更新锁），另返回 `configured_mode`/`restart_required`；
+  非 hot 变更在重启前不改变运行中值，`needs_restart` 会列出。
+- **契约/测试/文档**：同步 OpenAPI（`SensorResponse.pcap_policy`/`PcapPolicyStatus`/
+  `PcapStatus` 新字段、`SettingsPatch/SettingsResponse` 新字段）、
+  `web/src/lib/api/schema.ts` 与 `api/mod.rs` 契约断言；新增/扩展 Config 模式与预算
+  单测、CLI 模板三模式/旧字段映射单测、retention ring 全边界单测（alerts/off 跳过、
+  预算最旧优先、每 worker 最新/120s 活跃保护、年龄、水位、缺失/非目录/权限失败不
+  影响 flows、所有模式同时清理且 ring 不删 pcap 行）、settings PATCH 校验/旧字段
+  映射/模板与 retention-policy 渲染/热键测试、sensor `pcap_policy` 占用测试、前端
+  model/format Vitest；更新 `ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CHANGELOG/web/README/
+  deploy/suricata/README` 与 example 配置。
+- **验证结果（`sentinel-dev`，临时目录/独立临时服务，未碰 `/var/lib/sentinel`
+  或正式服务）**：
+  - `cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets --
+    -D warnings` 通过；`cargo test -p sentinel -- --skip
+    backup::tests::force_cleanup_guard_rejects_dangerous_directories --skip
+    reads_are_open_to_every_role_and_settings_are_admin_only` 全部通过（lib 495
+    passed/2 ignored/1 filtered；各集成测试合计通过，既有环境失败按约定跳过）；
+    `bash scripts/openapi-check.sh` 为 `contract up to date`。
+  - `suricata -T`（Suricata 8.0.8）对两张模板 × 三模式共 6 组：alerts/all/off 的
+    AF_PACKET/AF_XDP 全部 OK，alerts 含 `conditional: alerts`，all 无 conditional，
+    off 无 `pcap-log`；`limit: 8388608`/`max-files: 4` 渲染核对通过。
+  - 临时 `sentinel serve`（`/tmp/sentinel-pcap-smoke.*`、`require_auth=false`、独立
+    SQLite、闭合 CH URL、临时 flows/ring，随后清理）curl 冒烟：GET settings 新字段、
+    PATCH 非法 mode/预算 400 field（`pcap_mode`/`pcap.ring_budget_bytes`）、PATCH
+    mode=all+ring 预算、apply 生成 suricata.yaml（无 conditional、limit 8388608、
+    max-files 4）与 retention-policy.json（mode all/cleanup true）、GET sensor
+    `pcap_policy` 占用（flows 13B/1、ring 29B/1）与预算/水位、`/settings`/`/sensor`
+    HTTP 200，输出 `API_UI_HTTP_SMOKE_PASS`。
+  - 同临时服务的 Playwright Chromium（1440×900）：`/sensor` 显示 PCAP 模式/预算/
+    占用区块；`/settings` PCAP 分组模式下拉选 all + ring 字段保存草稿（PATCH 200，
+    GET 验证持久化），非法 ring 预算被本地校验拦截并显示中文字段错误，输出
+    `UI_SENSOR_POLICY_OK`/`UI_SETTINGS_SAVE_OK`/`UI_SETTINGS_LOCAL_ERROR_OK`/
+    `PLAYWRIGHT_UI_SMOKE_PASS`；未提交新 E2E spec。
+  - 前端：`pnpm -C web lint`、`check`（0 errors，仅既有 `AlertDrawer.svelte` 2
+    警告）、`test`（38 文件/386 tests passed）、`build` 通过。
+- **未验证项 / rebase 热点**：真实 SPAN 环境不可用，`mode=all` 在真实双向镜像/
+  线速下的磁盘写放大、I/O 抖动、ring 轮转与丢包/性能影响未验证（见
+  `KNOWN_ISSUES.md` §6.3）；ring 活跃保护依赖文件名与 mtime 启发式，极端并发总有
+  窗口但已通过每 worker 最新+120s 宽限降低风险。rebase 到含 0005 的 main 时保留
+  0005/labels/中文/北京时间，重新生成 OpenAPI/schema 并重跑门禁；主要冲突点：
+  `config.rs`（PcapConfig 字段/校验/example test）、`settings.rs`
+  （SettingsPatch/changed_keys/retention-policy）、`api/system.rs`（SensorResponse/
+  PcapStatus）、`api/settings.rs`、`deploy/suricata/*.tmpl`、`web/src/lib/settings/
+  model.ts`、`web/src/routes/sensor/+page.svelte`、`docs/openapi.json`/
+  `schema.ts` 与文档文末。
+### 流影切片 7 复审修复（Saturn major + minor）
+
+- **运行中 PCAP 策略（major）**：`PcapRuntimeSettings` 启动时固定 `mode`/
+  `ring_dir`/`flows_dir`/`ring_file_bytes`/`ring_max_files`，热字段仍由
+  extract/retention 锁更新；`running_policy()` 生成运行中快照，`SettingsRuntime::
+  running_pcap_policy()` 在未挂 PCAP 服务（mode=off）时回退启动配置。
+  `/api/v1/sensor` 的 `pcap_policy.mode`/`ring_cleanup_enabled`/目录与占用/预算
+  均来自运行中快照（flows 占用读取运行中 flows_dir），额外返回
+  `configured_mode` 与 `restart_required`（比较 mode、解析后 ring/flows 目录、
+  ring_file_bytes/max_files 与 applied 配置）；非 hot 变更 apply 后未重启时
+  `restart_required=true`，重启后一致。`/sensor` 页面与 RUNBOOK 已按此更新，消除
+  原先不可能出现的 `mode=all && ring_cleanup_enabled=false` 条件。配置/热键错误
+  映射补充：ring 乘积校验在 PATCH 仅改动单个 ring 字段时把 400 field 归因到该
+  字段（多字段改动保留 `pcap.ring_budget_bytes`），前端本地校验按实际改动字段
+  归因并删除对应 patch 字段，多字段同时提示。
+- **留存健壮性**：`run_once` 拆分 flows/ring 清理，flows 读取失败计 `read_failures`
+  并继续 `mode=all` ring 清理；ring 根目录先拒绝 `flows_dir` 同路径、
+  `file_name()==None`（含 `/`）、`symlink_metadata` symlink/非目录；条目 symlink/
+  子目录/非 `.pcap` 跳过；flows 与 ring 水位投影均先扣除年龄/预算已选文件避免多删
+  （`projected_after_selected` + 纯函数 `plan_ring_deletions` 单测）；`remove_file`
+  失败与读取失败均计 `retention_failures`（flows/ring 一致）。
+- **配置/PATCH 语义**：`PcapConfig::default().mode = None`（TOML 缺失 mode 与空
+  `[pcap]` 段一致，roundtrip 保持 None；旧字段映射 alerts）；示例配置把
+  `mode = "alerts"` 作为注释示例。显式 `pcap_mode` 与冲突的 `pcap_enabled`/
+  `pcap_full_capture_ring` 同 PATCH 返回 400 `field=pcap_mode`（一致组合允许）；
+  旧字段修改仅在实际有效 mode 变化时写 `mode`，无变化不触发 `needs_restart`；
+  `changed_keys` 以 `effective_mode()` 比较 `pcap.mode`；legacy `enabled=false`
+  优先于 `full_capture_ring=true`；TOML 冲突仍显式 mode 优先。配置校验拒绝
+  `pcap.ring_dir == "/"` 与 `ring_dir == flows_dir`（清理前再防一层）。
+- **磁盘采样与缓存**：`observe::collect_disk_targets` 纳入解析后的 ring 目录并按
+  文件系统去重（测试由 2 路径更新为 3 路径）；`/sensor` 占用扫描加 5 秒 TTL 缓存
+  （进程内按目录路径键，单测覆盖命中/过期/键不匹配），KNOWN_ISSUES 记录多进程
+  不共享与首次慢盘扫描边界。
+- **文档/测试**：修正 ADMIN 2.x 编号（新章节移至 2.6，保留 2.3/2.4/2.5 原编号）、
+  USER 中 `pcap.enabled=true` 旧描述、RUNBOOK 不可能条件、suricata README
+  `--ring-dir` 说明与 config.rs/server.rs 旧注释；sensor_status fixture 预算改为
+  合法值并补 `mode=off`/`pcap=null` 测试；settings 集成测试补运行中/重启/冲突/
+  无操作旧字段/off retention-policy/ring field 归因；retention 单测补 flows 读取
+  与删除失败、半开+水位、symlink/根/重叠/条目过滤；前端 model/format 单测补归因
+  与重启提示。

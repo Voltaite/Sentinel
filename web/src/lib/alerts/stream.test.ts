@@ -45,6 +45,9 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 		asset_group: 'core',
 		criticality: 'high',
 		pcap_ref: '',
+		triage_status: 'open',
+		assignee_id: null,
+		triage_updated_at: null,
 		...overrides
 	};
 }

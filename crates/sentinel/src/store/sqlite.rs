@@ -101,6 +101,8 @@ impl SqliteStore {
 mod tests {
     use std::path::PathBuf;
 
+    use sqlx::Row;
+
     use super::*;
 
     /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002) and the
@@ -172,7 +174,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 5, "each migration file must be recorded once");
+        assert_eq!(applied, 7, "each migration file must be recorded once");
     }
 
     #[tokio::test]
@@ -231,6 +233,301 @@ mod tests {
 
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_0007_preserves_legacy_suppressions_and_adds_window_columns() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let pool = store.pool();
+        // Pre-0007 shape from 0001_init.sql with foreign keys enabled and two
+        // legacy rows that must survive the table rebuild untouched.
+        sqlx::raw_sql(
+            "CREATE TABLE users (
+                id TEXT PRIMARY KEY NOT NULL,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'analyst', 'viewer')),
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE TABLE suppressions (
+                id TEXT PRIMARY KEY NOT NULL,
+                match_type TEXT NOT NULL
+                    CHECK (match_type IN ('category', 'tag', 'mitre_tactic', 'signature')),
+                match_value TEXT NOT NULL,
+                reason TEXT,
+                expires_at TEXT,
+                created_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                UNIQUE (match_type, match_value)
+             );
+             CREATE INDEX idx_suppressions_expires_at ON suppressions (expires_at);
+             INSERT INTO users (id, username, password_hash, role, created_at, updated_at)
+             VALUES ('u-legacy', 'alice', 'hash', 'admin', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+             INSERT INTO suppressions
+             (id, match_type, match_value, reason, expires_at, created_by, created_at, updated_at)
+             VALUES
+             ('s-1', 'category', 'ET SCAN', 'noise', '2030-01-01T00:00:00.000Z', 'u-legacy',
+              '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z'),
+             ('s-2', 'signature', '9001', NULL, NULL, NULL,
+              '2026-01-03T00:00:00.000Z', '2026-01-03T00:00:00.000Z');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/sqlite/0007_suppressions_window.sql"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let rows = sqlx::query(
+            "SELECT id, match_type, match_value, reason, expires_at, weekday_mask, \
+                    start_minute, end_minute, created_by, created_at, updated_at \
+             FROM suppressions ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].try_get::<String, _>("id").unwrap(), "s-1");
+        assert_eq!(
+            rows[0].try_get::<String, _>("match_type").unwrap(),
+            "category"
+        );
+        assert_eq!(
+            rows[0].try_get::<String, _>("match_value").unwrap(),
+            "ET SCAN"
+        );
+        assert_eq!(
+            rows[0]
+                .try_get::<Option<String>, _>("reason")
+                .unwrap()
+                .as_deref(),
+            Some("noise")
+        );
+        assert_eq!(
+            rows[0]
+                .try_get::<Option<String>, _>("expires_at")
+                .unwrap()
+                .as_deref(),
+            Some("2030-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            rows[0].try_get::<i64, _>("weekday_mask").unwrap(),
+            127,
+            "legacy rows default to every weekday"
+        );
+        assert_eq!(
+            rows[0].try_get::<Option<i64>, _>("start_minute").unwrap(),
+            None
+        );
+        assert_eq!(
+            rows[0].try_get::<Option<i64>, _>("end_minute").unwrap(),
+            None
+        );
+        assert_eq!(
+            rows[0]
+                .try_get::<Option<String>, _>("created_by")
+                .unwrap()
+                .as_deref(),
+            Some("u-legacy")
+        );
+        assert_eq!(
+            rows[0].try_get::<String, _>("created_at").unwrap(),
+            "2026-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            rows[0].try_get::<String, _>("updated_at").unwrap(),
+            "2026-01-02T00:00:00.000Z"
+        );
+        assert_eq!(
+            rows[1].try_get::<String, _>("match_type").unwrap(),
+            "signature"
+        );
+        assert_eq!(rows[1].try_get::<String, _>("match_value").unwrap(), "9001");
+        assert_eq!(rows[1].try_get::<i64, _>("weekday_mask").unwrap(), 127);
+
+        // Foreign keys stay enforced (both outgoing SET NULL and integrity).
+        let fk_check = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert!(fk_check.is_empty(), "migration must not break foreign keys");
+        sqlx::query("DELETE FROM users WHERE id = 'u-legacy'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let created_by: Option<String> =
+            sqlx::query_scalar("SELECT created_by FROM suppressions WHERE id = 's-1'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            created_by, None,
+            "ON DELETE SET NULL must survive the rebuild"
+        );
+
+        // New match kinds and window encoding are accepted.
+        sqlx::query(
+            "INSERT INTO suppressions
+             (id, match_type, match_value, weekday_mask, start_minute, end_minute)
+             VALUES ('s-3', 'domain', 'example.com', 21, 1320, 360)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for invalid in [
+            "INSERT INTO suppressions (id, match_type, match_value) VALUES ('bad-1', 'ip', '10.0.0.1')",
+            "INSERT INTO suppressions (id, match_type, match_value, weekday_mask) VALUES ('bad-2', 'port', '443', 0)",
+            "INSERT INTO suppressions (id, match_type, match_value, start_minute) VALUES ('bad-3', 'src_ip', '10.0.0.1', 60)",
+            "INSERT INTO suppressions (id, match_type, match_value, start_minute, end_minute) VALUES ('bad-4', 'dst_ip', '10.0.0.2', -1, 60)",
+            "INSERT INTO suppressions (id, match_type, match_value, start_minute, end_minute) VALUES ('bad-5', 'dst_ip', '10.0.0.3', 60, 60)",
+            "INSERT INTO suppressions (id, match_type, match_value) VALUES ('bad-6', 'category', 'ET SCAN')",
+        ] {
+            assert!(
+                sqlx::query(invalid).execute(pool).await.is_err(),
+                "must reject: {invalid}"
+            );
+        }
+
+        // The rebuilt table still enforces the parent unique key and both indexes.
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'suppressions' \
+             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(indexes, vec!["idx_suppressions_expires_at"]);
+    }
+
+    #[tokio::test]
+    async fn migration_0007_rolls_back_atomically_on_failure() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let pool = store.pool();
+        sqlx::raw_sql(
+            "CREATE TABLE users (
+                id TEXT PRIMARY KEY NOT NULL,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL,
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE TABLE suppressions (
+                id TEXT PRIMARY KEY NOT NULL,
+                match_type TEXT NOT NULL
+                    CHECK (match_type IN ('category', 'tag', 'mitre_tactic', 'signature')),
+                match_value TEXT NOT NULL,
+                reason TEXT,
+                expires_at TEXT,
+                created_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                UNIQUE (match_type, match_value)
+             );
+             CREATE INDEX idx_suppressions_expires_at ON suppressions (expires_at);
+             INSERT INTO suppressions (id, match_type, match_value, reason)
+             VALUES ('old-1', 'signature', '9001', 'keep me');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // 0007 runs inside one transaction (sqlx migrations do the same);
+        // rollback after either the full DDL or a later failing statement must
+        // restore the old table, its rows and the old CHECK constraints.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/sqlite/0007_suppressions_window.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let probe = sqlx::query_scalar::<_, i64>(
+            "SELECT weekday_mask FROM suppressions WHERE id = 'old-1'",
+        )
+        .fetch_optional(&mut *tx)
+        .await;
+        assert!(
+            matches!(probe, Ok(Some(127))),
+            "migration must have temporarily rebuilt the table: {probe:?}"
+        );
+        // Simulate a later failure inside the same transaction and roll back.
+        assert!(
+            sqlx::raw_sql("INSERT INTO definitely_missing_table (id) VALUES ('x');")
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+
+        let column_names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('suppressions') ORDER BY cid")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert!(!column_names.iter().any(|name| name == "weekday_mask"));
+        assert!(!column_names.iter().any(|name| name == "start_minute"));
+        let (match_type, match_value, reason): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT match_type, match_value, reason FROM suppressions WHERE id = 'old-1'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(match_type, "signature");
+        assert_eq!(match_value, "9001");
+        assert_eq!(reason.as_deref(), Some("keep me"));
+        assert!(
+            sqlx::query(
+                "INSERT INTO suppressions (id, match_type, match_value) VALUES ('new', 'domain', 'example.com')"
+            )
+            .execute(pool)
+            .await
+            .is_err(),
+            "old match_type CHECK must be intact after rollback"
+        );
+        let index: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_suppressions_expires_at'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1, "old index must survive rollback");
+    }
+
+    #[tokio::test]
+    async fn fresh_migration_accepts_extended_suppression_rows() {
+        let store = migrated_memory_store().await;
+        type Row<'a> = (&'a str, &'a str, &'a str, i64, Option<i64>, Option<i64>);
+        let rows: [Row<'_>; 4] = [
+            ("s-1", "src_ip", "192.0.2.10", 127, None, None),
+            ("s-2", "cidr", "10.0.0.0/8", 31, Some(1320), Some(360)),
+            ("s-3", "port", "443", 127, Some(540), Some(1080)),
+            ("s-4", "domain", "example.com", 127, None, None),
+        ];
+        for (id, match_type, match_value, mask, start, end) in rows {
+            sqlx::query(
+                "INSERT INTO suppressions
+                 (id, match_type, match_value, weekday_mask, start_minute, end_minute)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(match_type)
+            .bind(match_value)
+            .bind(mask)
+            .bind(start)
+            .bind(end)
+            .execute(store.pool())
+            .await
+            .unwrap_or_else(|err| panic!("insert {id} failed: {err}"));
+        }
     }
 
     fn temp_name(tag: &str) -> String {

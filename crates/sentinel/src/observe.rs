@@ -153,7 +153,8 @@ fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
 
 /// Used filesystem target shared by CLI and `/api/v1/sensor`.
 ///
-/// `paths.data_dir` and `pcap.flows_dir` are sampled; targets on the same
+/// `paths.data_dir`, `pcap.flows_dir` and the resolved `pcap.ring_dir`
+/// (`pcap.ring_dir` or `capture.ring_dir`) are sampled; targets on the same
 /// `df` filesystem are merged into one entry whose `paths` lists every
 /// configured path on that filesystem.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -184,13 +185,18 @@ fn sanitized_disk_threshold(value: f64) -> f64 {
     }
 }
 
-/// Sample `paths.data_dir` and `pcap.flows_dir`, merging targets that share a
-/// filesystem (same `df -Pk` filesystem source).
+/// Sample `paths.data_dir`, `pcap.flows_dir` and the resolved ring directory,
+/// merging targets that share a filesystem (same `df -Pk` filesystem source).
 #[must_use]
 pub fn collect_disk_targets(config: &Config) -> Vec<DiskTargetStatus> {
     let threshold = sanitized_disk_threshold(config.pcap.disk_high_watermark);
     let mut targets: Vec<DiskTargetStatus> = Vec::new();
-    for path in [&config.paths.data_dir, &config.pcap.flows_dir] {
+    let ring_dir = config.pcap_ring_dir();
+    for path in [
+        config.paths.data_dir.as_path(),
+        config.pcap.flows_dir.as_path(),
+        ring_dir,
+    ] {
         let path_string = path.display().to_string();
         if targets
             .iter()
@@ -886,7 +892,8 @@ pub struct SensorStatusReport {
     pub interface_state: InterfaceState,
     /// Data directory filesystem usage (legacy single-target view).
     pub disk: DiskReport,
-    /// Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`.
+    /// Distinct filesystem targets for `paths.data_dir`, `pcap.flows_dir` and
+    /// the resolved ring directory.
     pub disks: Vec<DiskTargetStatus>,
     /// ClickHouse health, latest stats and event activity.
     pub clickhouse: ClickHouseReport,
@@ -2430,15 +2437,19 @@ mod tests {
         ));
         let data = dir.join("data");
         let flows = dir.join("flows");
+        let ring = dir.join("ring");
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&flows).unwrap();
+        fs::create_dir_all(&ring).unwrap();
         config.paths.data_dir = data.clone();
         config.pcap.flows_dir = flows.clone();
+        config.pcap.ring_dir = Some(ring.clone());
         let targets = collect_disk_targets(&config);
         assert_eq!(targets.len(), 1, "same temp fs must dedup: {targets:?}");
-        assert_eq!(targets[0].paths.len(), 2);
+        assert_eq!(targets[0].paths.len(), 3);
         assert!(targets[0].paths.contains(&data.display().to_string()));
         assert!(targets[0].paths.contains(&flows.display().to_string()));
+        assert!(targets[0].paths.contains(&ring.display().to_string()));
         assert!(targets[0].used_percent.is_some());
         fs::remove_dir_all(&dir).unwrap();
     }

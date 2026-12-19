@@ -12,6 +12,9 @@
 		formatSensorJson,
 		formatUptime,
 		okBadge,
+		pcapModeLabel,
+		pcapRestartLabel,
+		pcapUsage,
 		queueUsage,
 		sensorBlockIssues,
 		sensorHealth,
@@ -126,6 +129,7 @@
 	);
 	let queue = $derived(sensor ? queueUsage(sensor.ingest) : null);
 	let spool = $derived(sensor ? spoolUsage(sensor.spool) : null);
+	let pcap = $derived(sensor && sensor.pcap_policy ? pcapUsage(sensor.pcap_policy) : null);
 	let storageBadge = $derived(
 		sensor ? okBadge(sensor.storage.clickhouse === 'ok', 'ClickHouse 正常', 'ClickHouse 降级') : null
 	);
@@ -575,6 +579,120 @@
 				{/if}
 			</section>
 		</div>
+
+		<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+			<h2 class="text-sm font-semibold text-slate-900">PCAP 模式、预算与目录占用</h2>
+			<p class="mt-0.5 text-[11px] text-slate-500">
+				来自 GET /api/v1/sensor 的 pcap_policy：有效模式、留存策略、ring/flows 占用与预算
+			</p>
+			{#if sensor.pcap_policy}
+				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+					<SensorStat
+						label="运行中模式（mode）"
+						value={pcapModeLabel(sensor.pcap_policy.mode)}
+						tone={sensor.pcap_policy.mode === 'off' ? 'warn' : 'default'}
+					/>
+					<SensorStat
+						label="已配置模式（configured_mode）"
+						value={pcapModeLabel(sensor.pcap_policy.configured_mode)}
+						tone={sensor.pcap_policy.restart_required ? 'warn' : 'default'}
+					/>
+					<SensorStat
+						label="待重启（restart_required）"
+						value={pcapRestartLabel(sensor.pcap_policy.restart_required)}
+						tone={sensor.pcap_policy.restart_required ? 'warn' : 'default'}
+					/>
+					<SensorStat
+						label="ring 清理（ring_cleanup_enabled）"
+						value={sensor.pcap_policy.ring_cleanup_enabled ? '开启（仅 all 模式）' : '关闭'}
+					/>
+				</div>
+				{#if sensor.pcap_policy.restart_required}
+					<p class="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800">
+						运行中 PCAP 策略与已应用配置不一致（mode/目录/ring 文件参数为非热生效项），请重启 sentinel serve 后再刷新；当前占用与 ring 清理仍按运行中 mode 统计。
+					</p>
+				{/if}
+				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+					<SensorStat
+						label="留存天数（retention_days）"
+						value="{sensor.pcap_policy.retention_days} 天"
+					/>
+					<SensorStat
+						label="磁盘高水位（disk_high_watermark）"
+						value={`${(sensor.pcap_policy.disk_high_watermark * 100).toFixed(0)}%`}
+					/>
+				</div>
+
+				<div class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
+					<div class="text-[11px]">
+						<div class="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+							<span>flows 空间占用（flows_bytes / flows_max_bytes）</span>
+							<span class="font-mono tabular-nums text-slate-800">
+								{formatBytes(sensor.pcap_policy.flows_bytes)} / {formatBytes(sensor.pcap_policy.flows_max_bytes)} ·
+								{formatRatioPercent(pcap?.flowsByteRatio ?? null)}
+							</span>
+						</div>
+						<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+							<div
+								class="h-full rounded-full {pcap?.flowsByteRatio !== null && (pcap?.flowsByteRatio ?? 0) >= 0.8
+									? 'bg-red-500'
+									: 'bg-sky-500'}"
+								style="width: {Math.min(100, Math.max(0, (pcap?.flowsByteRatio ?? 0) * 100))}%"
+							></div>
+						</div>
+						<div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-slate-500">
+							<span>文件数：{formatNumber(sensor.pcap_policy.flows_files)}</span>
+							<span class="font-mono break-all">{sensor.pcap_policy.flows_dir}</span>
+						</div>
+					</div>
+
+					<div class="text-[11px]">
+						<div class="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+							<span>ring 空间占用（ring_bytes / ring_budget_bytes）</span>
+							<span class="font-mono tabular-nums text-slate-800">
+								{formatBytes(sensor.pcap_policy.ring_bytes)} / {formatBytes(sensor.pcap_policy.ring_budget_bytes)} ·
+								{formatRatioPercent(pcap?.ringByteRatio ?? null)}
+							</span>
+						</div>
+						<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+							<div
+								class="h-full rounded-full {pcap?.ringByteRatio !== null && (pcap?.ringByteRatio ?? 0) >= 0.8
+									? 'bg-red-500'
+									: 'bg-sky-500'}"
+								style="width: {Math.min(100, Math.max(0, (pcap?.ringByteRatio ?? 0) * 100))}%"
+							></div>
+						</div>
+						<div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-slate-500">
+							<span>文件数：{formatNumber(sensor.pcap_policy.ring_files)}</span>
+							<span>单文件上限：{formatBytes(sensor.pcap_policy.ring_file_bytes)}</span>
+							<span>每 worker 文件数：{formatNumber(sensor.pcap_policy.ring_max_files)}</span>
+							<span class="font-mono break-all">{sensor.pcap_policy.ring_dir}</span>
+						</div>
+					</div>
+				</div>
+
+				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+					<SensorStat
+						label="单流上限（per_flow_max_bytes）"
+						value={formatBytes(sensor.pcap_policy.per_flow_max_bytes)}
+					/>
+					<SensorStat
+						label="触发前/后窗口（秒）"
+						value="{sensor.pcap_policy.extract_before_sec} / {sensor.pcap_policy.extract_after_sec}"
+					/>
+					<SensorStat
+						label="ring 删除文件（retention_ring_deleted_files）"
+						value={formatNumber(sensor.pcap?.retention_ring_deleted_files ?? 0)}
+					/>
+					<SensorStat
+						label="ring 删除字节（retention_ring_deleted_bytes）"
+						value={formatBytes(sensor.pcap?.retention_ring_deleted_bytes ?? 0)}
+					/>
+				</div>
+			{:else}
+				<p class="mt-2 text-xs text-slate-500">后端响应未包含 pcap_policy 字段。</p>
+			{/if}
+		</section>
 
 		<section class="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
 			<h2 class="text-sm font-semibold text-slate-900">指标说明与契约缺口</h2>

@@ -2,6 +2,105 @@
 
 ## 未发布
 
+### 流影借鉴切片 7：PCAP 留存分级与全量 ring 配置化
+
+- 配置新增 `[pcap].mode = "alerts|all|off"`（显式优先；旧 `enabled`/
+  `full_capture_ring` 兼容映射为 `alerts`/`all`/`off`），新增
+  `ring_file_bytes`（默认 128 MiB、Suricata 最小 4 MiB）、`ring_max_files`（默认
+  32）、`ring_budget_bytes`（默认 8 GiB，校验 `ring_file_bytes * ring_max_files
+  <= ring_budget_bytes`）；`config check` 与 settings PATCH 400 带 field，示例
+  配置/文档同步。
+- Suricata 模板（`deploy/suricata/*.yaml.tmpl`）的 `pcap-log` 块改为
+  `{{pcap_log_block}}` 渲染：`alerts` 保留 `conditional: alerts`，`all` 全量 ring，
+  `off` 省略输出块；`{{ring_dir}}` 使用 `pcap.ring_dir`（未设置时
+  `capture.ring_dir`）；`limit`/`max-files` 来自配置。`suricata -T` 在测试服务器
+  验证 AF_PACKET/AF_XDP 三种模式全部可加载。
+- 留存分级：`pcap.mode=all` 时 60s 留存周期在保留 flows 留存语义的同时清理
+  `ring_dir` 顶层 `*.pcap`（`retention_days`、`ring_budget_bytes`、磁盘高水位，最旧
+  优先；每 worker 最新文件与 120 秒内修改文件受保护，不写/不删 `pcap` 表行，不影响
+  flows 留存；权限/缺失目录安全处理；`alerts` 不清 ring、`off` 不启动留存）。
+- 可观测性：`GET /api/v1/sensor` 新增 `pcap_policy`（**运行中** `mode`、
+  `configured_mode`、`restart_required`、留存/水位、运行中 flows/ring 字节文件数
+  与预算、ring 参数、`ring_cleanup_enabled`；占用扫描 5 秒短 TTL 缓存），`PcapStatus`
+  新增 ring 删除计数；`/sensor` 页面展示运行中/已配置模式、重启提示、占用/预算与
+  水位；`/settings` PCAP 分组支持模式下拉与 ring 预算字段（中文校验提示、
+  `ring_file_bytes` ≥ 4 MiB 与乘积校验，乘积错误按实际改动字段归因/多字段同时
+  提示）；`retention-policy.json` 增加有效模式与 ring 预算字段。
+- 留存健壮性：flows 与 ring 清理相互独立（flows 读取失败不跳过 ring 清理）；
+  ring 根目录 symlink/`/`/与 `flows_dir` 重叠拒绝、条目 symlink/子目录/非
+  `.pcap` 跳过；ring/flows 水位投影扣除已选删除文件避免多删；`remove_file` 失败
+  与读取失败统一计入 `retention_failures`；`/sensor` 的 `disks` 采样新增 ring 目录。
+- PATCH/配置一致性：显式 `pcap_mode` 与冲突的旧字段同请求返回 400；旧字段无有效
+  mode 变化不写 `mode`/不触发重启；无 `[pcap]` 段与空段默认一致（默认不写显式
+  mode，由旧字段映射 alerts）；TOML 冲突时显式 mode 优先。
+- 同步 OpenAPI/schema 契约断言、Config/Settings/Pcap 留存/模板渲染/传感器接口测试、
+  前端 Vitest；文档更新 `ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CONTEXT/web/README` 与
+  `deploy/suricata/README.md`。真实 SPAN 下全量 ring 的磁盘写放大/丢包/性能影响
+  仍为未验证项（见 `KNOWN_ISSUES.md` §6.3）。
+
+### 流影借鉴切片 6：抑制扩展到 IP/CIDR/端口/域名与生效时间窗
+
+- 新增 SQLite 迁移 `0007_suppressions_window.sql`：重建 `suppressions` 以放开
+  `match_type` CHECK（新增 `src_ip`/`dst_ip`/`cidr`/`port`/`domain`），新增
+  `weekday_mask`（7 位 Mon..Sun，默认 127=每天）、可空成对 `start_minute`/
+  `end_minute`（0..1439，支持跨午夜）；保留原有列/数据/FK `ON DELETE SET NULL`
+  与 `UNIQUE(match_type, match_value)` 语义，旧行升级后等价于每天/全天。rebase 合入 main 0005 后迁移集合为
+  `[1,2,3,4,5,6,7]`/7（SQLite 最终 0001–0007 共 7 个迁移文件）。
+- `POST/GET /api/v1/suppressions` 支持 `weekdays`（1=周一…7=周日，去重；省略/空数组
+  =每天）、成对 `start_time`/`end_time`（`HH:MM`，开始晚于结束跨午夜，后半夜星期
+  按窗口开始日算，按 `rules.timezone` 解释，默认 UTC；不等同服务器本地时区）；
+  `match_value` 严格校验并规范化：IP（IPv4-mapped 折叠）、CIDR（掩主机位/裸 IP）、
+  端口 0–65535、域名 trim/lower/去一个尾点且禁止通配符/空白/控制字符/非法标签；
+  非法 400 带 field；创建/删除审计 details 含 match_type/match_value/weekdays/
+  start_time/end_time/timezone/has_expiry（不含 secret）；旧请求/旧数据保持兼容。
+- `SuppressionFilter` 扩展匹配与热刷新：源/目标 IP、CIDR（源或目标命中）、目标
+  端口、域名（从告警 raw EVE 的 DNS query/TLS SNI/HTTP Host 精确匹配，无域名不
+  命中）；时间窗按配置时区与告警时间戳判断并保留 `expires_at`；无效行加载时安全
+  跳过；15s 刷新与 syslog 热重建沿用；被抑制告警不入 syslog 队列；ClickHouse
+  入库/列表/驾驶舱/SSE 不变，列表不标记 suppressed。
+- WebUI 告警抽屉抑制表单新增 9 类选择与输入提示、周一到周日复选、起止时间
+  （跨午夜）、时区说明和中文校验；列表展示规则类型/值/时间窗/过期时间；纯逻辑
+  `actions.ts` 与 Vitest 覆盖规范化/校验/请求构造/时间窗转换/文案；不新增依赖。
+- 同步 OpenAPI 契约、前端 TypeScript schema、后端单测/集成测试（迁移保数据、
+  全部类型校验与规范化、时间窗/时区/DST/跨午夜/过期、syslog 过滤与热刷新、RBAC/
+  CSRF/审计）与文档（`ADMIN/USER/RUNBOOK/KNOWN_ISSUES/CONTEXT/README`）。
+
+### 流影借鉴切片 5：资产分页/搜索与资产画像
+
+- 新增 `GET /api/v1/assets` keyset 分页与搜索：按 `(name, id)` 升序，`limit`
+  默认 50、最大 500，`cursor` 为上一页 `next_cursor`（`hex(name):hex(id)`，兼容
+  冒号/UTF-8 名称与 id，≤2048 字节）；响应保留 `items` 并新增可选 `next_cursor`，
+  不返回 `total`；`q` 对 name/group/owner/tags 数组元素/description/网段 CIDR 与
+  备注做大小写不敏感子串匹配（≤256 UTF-8 字节，`%`/`_`/`\` 转义、全部参数化，
+  空白 q 视为不搜索，tags 走 `json_each` 不匹配 JSON 标点）；非法/超长
+  `limit`/`cursor`/`q` 返回 400 带 field；默认无参数调用保持兼容；`get_asset`
+  id 优先于同名 name。
+- 新增只读 `GET /api/v1/assets/{id}/profile`：窗口 `days`（默认 30，1-180）或
+  `from`/`to`（最大 180 天，绝对范围 1970-01-01..2100-01-01），返回资产基本信息、
+  有效窗口、各表 `retention`（alerts 180 天、flows 14 天、dns/tls/http 90 天）、
+  告警总数/方向/严重级别/事件类型、Top 10 签名（`argMax` 取最新文本）/端口/目标
+  与最近 20 条告警；告警按资产名称精确匹配 `src_asset`/`dst_asset`（不混入同组
+  其他资产，方向重叠各计一次），flows/dns/tls/http 表无资产列，按资产网段 IP
+  关联（去重跳过无效后最多前 64 个有效网段并提示截断，无网段 `no_asset_networks`
+  与网段全无效 `no_valid_asset_networks` 明确零计数）；所有 ClickHouse 查询参数化
+  且带窗口条件，Top/最近列表带 LIMIT，7 条告警聚合与 4 条事件查询并发、事件子查询
+  减少网段绑定重复，外层总超时走既有 503 映射；资产不存在 404。
+- `/alerts`、`/alerts/timeseries`、`/dashboard` 新增单值精确筛选 `asset_name`
+  （≤1024 字节，不拆逗号，匹配 `src_asset`/`dst_asset` 完全相等）；原 `asset`
+  逗号列表语义不变；画像资产链接改用 `asset_name`，含逗号资产名不再误拆。
+- WebUI `/assets` 接入搜索、每页数量与上一页/下一页（`q`/`limit`/`cursor` 写入
+  URL，前端预校验 cursor/q 长度，非法参数错误态可通过重置/搜索/改每页恢复，
+  replaceState 刷新/分享恢复当前页）、保留资产 CRUD 与网段管理；修正 URL effect
+  untrack 与游标栈竞态；资产卡片可展开画像面板，展示告警/事件统计、口径与保留期、
+  Top 签名/端口/目标与最近告警，提供带窗口的
+  `/alerts?asset_name=`、`/alerts?asset_group=` 与 `alert_id` 深链；新增纯逻辑
+  单测、API 请求测试与 `e2e/specs/assets.spec.ts` 浏览器测试。
+- 同步 OpenAPI 契约、前端 TypeScript schema、`tests/api_surface.rs` 路由表、
+  `api/mod.rs` 契约断言；新增/扩展后端 SQLite 分页/搜索/游标/标签元素/默认 50 条
+  测试与独立 ClickHouse 库 live 画像聚合/截断/无效与 IPv6 网段/逗号资产告警筛选
+  一致性测试；更新 `KNOWN_ISSUES.md`、`USER.md`、`web/README.md`、`CONTEXT.md`。
+
+
 - 告警列表确认状态与告警次数：列表首屏展示持久 triage 状态（本地处置缓存优先，
   其次取列表接口 `triage_status`，缺失按 `open`），新增告警次数列（同一
   `sensor_id`+`signature_id`+`src_ip`+`dest_ip`，不含端口/协议/事件类型，仅按
@@ -19,6 +118,26 @@
   时间线改为中文模板；未命中回退英文原值。
 - 配套更新管理员/运行/用户文档与 `deploy/labels/README.md`；标签 TSV 导入校验
   SID 上限与控制字符，并限制 ≤4 MiB、≤10000 行。
+- 新增仅管理员可用的 HTTP 用户管理：`GET/POST /api/v1/users`、
+  `PATCH /api/v1/users/{id}`、`POST /api/v1/users/{id}/reset-password`
+  （列表/创建/改角色/启停/重置口令；临时口令只返回一次且空串/`null`/省略语义
+  一致；用户名 1–64 字节、无控制/空白、仅大小写不同重复返回 409；任何角色或
+  disabled 变化含启用均撤销会话与 API 令牌，CLI `disable_user` 保留的旧 token
+  不会复活；PATCH 与 reset-password 均用 `BEGIN IMMEDIATE` 并把并发/SQLite busy
+  映射为 409；禁止禁用/降级自己与最后一个启用 admin；不返回口令哈希；
+  reset-password 契约 body 可选，409 描述包含 SQLite busy）。
+- SQLite 迁移 `0006_audit_details.sql`：`audit_log` 增加可空 `details`；审计
+  helper 支持结构化 details（camelCase/`*_key` 归一化、argon2/bcrypt/`snl_`/
+  Bearer 脱敏、嵌套数组、2048 字节上限、best-effort），`GET /api/v1/audit` 返回
+  details；用户 API 写 `user.create`、`user.update`、`user.reset_password` 审计
+  详情（SQLite 迁移集合 0001–0006；与 main 的 `0005_signature_labels.sql` 合并后
+  共 6 个迁移文件）。
+- WebUI `/settings` 新增“用户”页签（列表、创建、角色修改、启用/禁用确认、重置
+  口令确认、一次性临时口令展示与复制；禁用/重置确认互斥；刷新保留未保存角色
+  草稿）并更新审计页签展示 details（纯文本转义）。
+- 同步 OpenAPI 契约、前端 TypeScript schema、后端集成测试（含并发最后 admin、
+  CLI disable 后 HTTP 启用清理旧 token、审计写失败不阻断主流程）、Vitest 与文档；
+  CLI `user list --json` 补 `updated_at`。
 
 ## v1.0.0（2026-12-17）
 

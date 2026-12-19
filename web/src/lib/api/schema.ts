@@ -21,6 +21,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/alerts/batch-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Batch triage update: apply one status/assignee/note to up to 200 alerts.
+         * @description Validation runs before any write, and every `alert_ids` entry must exist in
+         *     the retained ClickHouse `alerts` table (last 180 days) so triaging unknown
+         *     ids cannot bloat SQLite. Verification checks the recent 7-day partitions
+         *     first and only scans the older part of the 180-day window when needed,
+         *     under a short shared timeout (min of `operation_timeout_ms` and 5 s); ids
+         *     older than the 180-day retention window are rejected. The single PATCH
+         *     endpoint intentionally does not perform this ClickHouse check (documented
+         *     compatibility boundary). All state updates and their per-alert
+         *     `alert.state` audit rows commit in one SQLite transaction
+         *     (all-or-nothing); on failure a generic 500 is returned and nothing is
+         *     stored.
+         */
+        post: operations["batch_set_alert_state"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/timeseries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Alert counts in fixed 5-minute buckets. */
+        get: operations["alert_timeseries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/alerts/{alert_id}": {
         parameters: {
             query?: never;
@@ -30,6 +77,52 @@ export interface paths {
         };
         /** One alert by id. */
         get: operations["get_alert"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/{alert_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download one alert's complete JSON investigation report.
+         * @description Read-only endpoint: any authenticated role that may read alerts (viewer,
+         *     analyst, admin; read-scoped tokens included) may export. The lookup is
+         *     scoped to the single `alert_id` in the path (plus optional base-alert
+         *     window parameters); related/timeline/PCAP data hangs off that alert only.
+         *     Successful exports write an `alert.export` audit row.
+         */
+        get: operations["export_alert"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/{alert_id}/raw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lightweight sanitized raw EVE row for one alert.
+         * @description Read-only endpoint (same auth/read permission as the alert detail):
+         *     viewer/analyst/admin and read-scoped tokens may read it. Successful reads
+         *     write an `alert.raw` audit row.
+         */
+        get: operations["get_alert_raw"];
         put?: never;
         post?: never;
         delete?: never;
@@ -81,7 +174,9 @@ export interface paths {
          * @description Writes SQLite `alert_state`; the ClickHouse alert row is never modified.
          *     `analyst` and `admin` may call this, `viewer` gets 403 from the RBAC
          *     middleware. POST is accepted as an alias for PATCH (PLAN.md §7.4 lists
-         *     POST).
+         *     POST). Unlike the batch endpoint this single-alert PATCH does not verify
+         *     ClickHouse existence (documented compatibility boundary; see
+         *     KNOWN_ISSUES.md).
          */
         patch: operations["set_alert_state"];
         trace?: never;
@@ -110,7 +205,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Every asset with its networks. */
+        /**
+         * Assets with their networks, keyset paginated and searchable.
+         * @description Ordered by `(name, id)` ascending. `q` matches name, group, owner, each
+         *     tags array element, description and network CIDR/note case-insensitively
+         *     (SQLite `LOWER`/`LIKE` ASCII case folding); whitespace-only `q` means no
+         *     search. `total` is not returned, so the endpoint never runs a full
+         *     `COUNT(*)` over the search.
+         */
         get: operations["list_assets"];
         put?: never;
         /** Create one asset (admin). */
@@ -176,6 +278,27 @@ export interface paths {
         post?: never;
         /** Remove a network from an asset (admin). */
         delete: operations["remove_network"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assets/{id}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Asset profile: basic info plus alert and event aggregates in a bounded
+         *     window, matched to the asset by exact `src_asset`/`dst_asset` name for
+         *     alerts and by configured networks for flow/DNS/TLS/HTTP events.
+         */
+        get: operations["get_asset_profile"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -297,9 +420,9 @@ export interface paths {
         /**
          * Dashboard aggregates for every cockpit module.
          * @description Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
-         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,
-         *     `dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility
-         *     parameter `q`) and reuses its parser and validator.
+         *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,
+         *     `asset_name`, `src_ip`, `dst_ip`, `dst_port`, `asset_group`, and the
+         *     ignored compatibility parameter `q`) and reuses its parser and validator.
          */
         get: operations["get_dashboard"];
         put?: never;
@@ -442,6 +565,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rules/effectiveness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rule effectiveness within a window: ClickHouse alert counts per signature
+         *     joined with the current rule catalog (`rule_sids` with `rules.jsonl`
+         *     fallback). Daily buckets are UTC calendar days including today; `active`
+         *     means at least 10 hits, `stale` 1-9 hits, `no_hits` 0.
+         */
+        get: operations["rules_effectiveness"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rules/rollback": {
         parameters: {
             query?: never;
@@ -502,6 +647,76 @@ export interface paths {
          *     restart; the persisted result remains in the status fields.
          */
         post: operations["update_rules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rules/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List complete rule version directories, newest first.
+         * @description A complete version is a real (non-symlink) directory under
+         *     `<rules.rules_dir>/versions` named with safe ASCII letters/digits/`-`/`_`
+         *     (not reserved `current`/`previous`), containing regular `sentinel.rules`,
+         *     regular `rules.jsonl` (<=256 MiB) and a readable regular `manifest.json`
+         *     (<=1 MiB); older manifests missing `accepted`/`verified` still default to
+         *     true. Symlinked directories/files, reserved names, missing rule files and
+         *     unreadable manifests are skipped (details/diff return 404), while a
+         *     corrupt/non-UTF-8 `rules.jsonl` can still show the manifest summary and is
+         *     rejected by diff. No absolute paths are returned.
+         */
+        get: operations["list_rule_versions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rules/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One rule version's manifest summary. */
+        get: operations["get_rule_version"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rules/versions/{version}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Per-rule diff between `version` (target) and a baseline selected by
+         *     `against`: `previous` (default; the next older listed version), `current`
+         *     (the version `current` points at), or any listed version name. `added`
+         *     means the SID is only in the target, `removed` only in the baseline,
+         *     `changed` both with a different rev/source/rule text. When `against=previous`
+         *     and no older version exists, `from_version` is `null` and every target rule
+         *     is `added`. Read-only; no writes are performed.
+         */
+        get: operations["rule_version_diff"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -731,6 +946,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List every user, ordered by username. */
+        get: operations["list_users"];
+        put?: never;
+        /**
+         * Create a user. When `password` is omitted a temporary password is generated
+         *     and returned once in the response.
+         */
+        post: operations["create_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/users/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update a user's role and/or disabled flag.
+         * @description Disabling an account or changing its role revokes all of that user's
+         *     sessions and API tokens in the same transaction. The last enabled admin
+         *     cannot be disabled or demoted, and an admin cannot disable or demote
+         *     themselves.
+         */
+        patch: operations["update_user"];
+        trace?: never;
+    };
+    "/api/v1/users/{id}/reset-password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset a user's password (generated temporary password by default) and
+         *     revoke every session and API token of that user.
+         */
+        post: operations["reset_password"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -741,6 +1020,86 @@ export interface components {
             code: string;
             /** @description Human-readable explanation with the observed values. */
             message: string;
+        };
+        /** @description `POST /api/v1/alerts/batch-state` body. */
+        AlertBatchStateRequest: {
+            /**
+             * @description Alert ids as decimal u64 strings. Duplicates are removed; after
+             *     deduplication at most 200 ids are accepted per request.
+             */
+            alert_ids: string[];
+            /**
+             * @description Optional assignee (`users.id`). Omitted means the caller for any
+             *     non-`open` status; must be omitted for `open`.
+             */
+            assignee_id?: string | null;
+            /** @description Optional operator note stored with every state (at most 4096 bytes). */
+            note?: string | null;
+            /**
+             * @description `open`, `acknowledged`, `closed` or `false_positive`.
+             * @example acknowledged
+             */
+            status: string;
+        };
+        /**
+         * @description `POST /api/v1/alerts/batch-state` response.
+         *
+         *     The write is all-or-nothing: every valid id is updated in one SQLite
+         *     transaction, or nothing is written and a generic 500 is returned.
+         */
+        AlertBatchStateResponse: {
+            /** @description Stored states, in deduplicated request order. */
+            items: components["schemas"]["AlertStateResponse"][];
+            /**
+             * Format: int32
+             * @description Number of alerts updated (deduplicated ids).
+             */
+            updated: number;
+        };
+        /** @description PCAP metadata block included in an export report. */
+        AlertExportPcap: {
+            /** @description Capture rows linked to the alert's `(sensor, flow, ts)` window. */
+            items: components["schemas"]["PcapItem"][];
+            /** @description True when more captures exist than the export included. */
+            truncated: boolean;
+        };
+        /** @description Correlation groups included in an export report. */
+        AlertExportRelated: {
+            /** @description Same sensor and the same destination address inside the window. */
+            same_dst: components["schemas"]["AlertItem"][];
+            /** @description Same sensor and the same five-tuple inside the window. */
+            same_five_tuple: components["schemas"]["AlertItem"][];
+            /** @description Same sensor and flow id. */
+            same_flow: components["schemas"]["AlertItem"][];
+            /** @description Same sensor and the same source address inside the window. */
+            same_src: components["schemas"]["AlertItem"][];
+            /** @description Whether any correlation group reached the row limit. */
+            truncated: boolean;
+            /**
+             * Format: int32
+             * @description Correlation window actually used, in seconds.
+             */
+            window_seconds: number;
+        };
+        /** @description Complete JSON investigation report for one alert. */
+        AlertExportReport: {
+            /** @description The alert itself, with the same fields as `GET /alerts/{alert_id}`. */
+            alert: components["schemas"]["AlertItem"];
+            /** @description Time the export was generated, UTC RFC 3339. */
+            exported_at: string;
+            /** @description PCAP metadata for the alert's flow. */
+            pcap: components["schemas"]["AlertExportPcap"];
+            /**
+             * @description Original EVE JSON line from `alerts.raw`, with credential-like keys and
+             *     URL userinfo/secret query values redacted.
+             */
+            raw: string;
+            /** @description Correlated alerts (same four groups as `/related`). */
+            related: components["schemas"]["AlertExportRelated"];
+            /** @description Triage state from SQLite `alert_state` (implicit `open` when untriaged). */
+            state: components["schemas"]["AlertStateResponse"];
+            /** @description Merged flow timeline (same shape as `/timeline`). */
+            timeline: components["schemas"]["AlertTimelineResponse"];
         };
         /** @description One alert row. */
         AlertItem: {
@@ -765,6 +1124,11 @@ export interface components {
             app_proto: string;
             /** @description Group of the destination asset. */
             asset_group: string;
+            /**
+             * @description User id that last changed the triage state; `null` for `open` or when
+             *     the alert has never been triaged.
+             */
+            assignee_id?: string | null;
             /** @description Suricata category (classtype). */
             category: string;
             /**
@@ -863,10 +1227,13 @@ export interface components {
             tags: string[];
             /**
              * @description Persistent triage state: `open`, `acknowledged`, `closed` or
-             *     `false_positive`. Only present on alert list items; alerts without a
-             *     stored state are `open`.
+             *     `false_positive`; `None` when not enriched (e.g. SSE rows) or not
+             *     applicable (detail/list handlers fill the effective state, default
+             *     `open` when the alert has no stored state).
              */
             triage_status?: string | null;
+            /** @description Last triage change, RFC 3339; `null` when never triaged. */
+            triage_updated_at?: string | null;
             /**
              * @description Event time, UTC, microsecond precision.
              * @example 2026-12-14T03:04:05.123456Z
@@ -879,6 +1246,16 @@ export interface components {
             items: components["schemas"]["AlertItem"][];
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
+        };
+        /** @description Sanitized original EVE row for one alert. */
+        AlertRawResponse: {
+            /** @description Alert id as a decimal string. */
+            alert_id: string;
+            /**
+             * @description Sanitized `alerts.raw` JSON; empty when the row has no raw data or the
+             *     stored value is not valid JSON.
+             */
+            raw: string;
         };
         /** @description `GET /api/v1/alerts/{alert_id}/related` response. */
         AlertRelatedResponse: {
@@ -899,6 +1276,19 @@ export interface components {
              * @description Correlation window actually used, in seconds.
              */
             window_seconds: number;
+        };
+        /** @description Alert count for one severity in one bucket. */
+        AlertSeverityCount: {
+            /**
+             * Format: int64
+             * @description Alerts with this severity.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Suricata severity, 1 = high.
+             */
+            severity: number;
         };
         /** @description `PATCH /api/v1/alerts/{alert_id}/state` body. */
         AlertStateRequest: {
@@ -946,10 +1336,41 @@ export interface components {
              */
             window_seconds: number;
         };
+        /** @description One 5-minute bucket of alert counts. */
+        AlertTimeseriesPoint: {
+            /**
+             * @description Bucket start (epoch aligned to 300 seconds), UTC RFC 3339.
+             * @example 2026-12-14T03:00:00.000000Z
+             */
+            bucket_start: string;
+            /**
+             * Format: int64
+             * @description Alerts in the bucket matching every filter.
+             */
+            count: number;
+            /** @description Counts split by Suricata severity; empty when the bucket has no alerts. */
+            severity_counts?: components["schemas"]["AlertSeverityCount"][];
+        };
+        /** @description `GET /api/v1/alerts/timeseries` response. */
+        AlertTimeseriesResponse: {
+            /**
+             * Format: int32
+             * @description Bucket width in seconds; always 300 (5 minutes).
+             */
+            bucket_seconds: number;
+            /** @description Effective inclusive lower bound, UTC RFC 3339. */
+            from: string;
+            /** @description Buckets, oldest first. Empty when the window has no matching alerts. */
+            items: components["schemas"]["AlertTimeseriesPoint"][];
+            /** @description Effective exclusive upper bound, UTC RFC 3339. */
+            to: string;
+        };
         /** @description `GET /api/v1/assets` response. */
         AssetListResponse: {
-            /** @description Assets ordered by name. */
+            /** @description Assets ordered by `(name, id)` ascending. */
             items: components["schemas"]["AssetView"][];
+            /** @description Cursor for the next page. Omitted on the last page. */
+            next_cursor?: string | null;
         };
         /** @description `POST /api/v1/assets/{id}/networks` body. */
         AssetNetworkRequest: {
@@ -969,6 +1390,101 @@ export interface components {
             id: string;
             /** @description Operator note. */
             note?: string | null;
+        };
+        /**
+         * @description Alert aggregates for one asset in the profile window. Alerts are matched
+         *     by exact asset name in `alerts.src_asset` / `alerts.dst_asset`; the asset
+         *     group is returned on the asset and used for links but does not mix other
+         *     assets' alerts into this profile.
+         */
+        AssetProfileAlerts: {
+            /** @description Top event types (up to 50), ordered by count descending then name. */
+            by_event_type: components["schemas"]["ProfileEventTypeCount"][];
+            /** @description Counts grouped by severity, ascending severity. */
+            by_severity: components["schemas"]["ProfileSeverityCount"][];
+            /**
+             * Format: int64
+             * @description Matching alerts where `dst_asset` equals the asset name. An alert
+             *     where both ends match is counted in both source and destination counts.
+             */
+            destination_count: number;
+            /** @description Newest matching alerts (up to 20). */
+            recent: components["schemas"]["ProfileRecentAlert"][];
+            /**
+             * Format: int64
+             * @description Matching alerts where `src_asset` equals the asset name.
+             */
+            source_count: number;
+            /** @description Top destination ports (up to 10), ordered by count descending then port. */
+            top_ports: components["schemas"]["ProfilePortItem"][];
+            /** @description Top signatures (up to 10), ordered by count descending then signature id. */
+            top_signatures: components["schemas"]["ProfileSignatureItem"][];
+            /** @description Top destination addresses (up to 10), ordered by count descending then address. */
+            top_targets: components["schemas"]["ProfileTargetItem"][];
+            /**
+             * Format: int64
+             * @description Alerts where `src_asset` or `dst_asset` equals the asset name.
+             */
+            total: number;
+        };
+        /**
+         * @description Flow/DNS/TLS/HTTP event totals correlated to an asset's networks. These
+         *     tables have no asset columns in ClickHouse, so events are matched by IP
+         *     against the asset's configured CIDR networks (`src_ip`/`dest_ip`).
+         */
+        AssetProfileEvents: {
+            /** @description DNS totals. */
+            dns: components["schemas"]["ProfileEventKindStats"];
+            /** @description Flow totals. */
+            flows: components["schemas"]["ProfileEventKindStats"];
+            /** @description HTTP totals. */
+            http: components["schemas"]["ProfileEventKindStats"];
+            /**
+             * Format: int32
+             * @description Number of valid asset networks used for the IP correlation.
+             */
+            networks_used: number;
+            /**
+             * @description `asset_networks`, `asset_networks_truncated`, `no_asset_networks` or
+             *     `no_valid_asset_networks`.
+             */
+            scope: string;
+            /** @description TLS totals. */
+            tls: components["schemas"]["ProfileEventKindStats"];
+            /**
+             * @description True when the asset has more than 64 valid networks and only the first
+             *     64 (ordered by CIDR) were used.
+             */
+            truncated: boolean;
+        };
+        /** @description `GET /api/v1/assets/{id}/profile` response. */
+        AssetProfileResponse: {
+            /** @description Alert aggregates. */
+            alerts: components["schemas"]["AssetProfileAlerts"];
+            /** @description Asset basic info and networks. */
+            asset: components["schemas"]["AssetView"];
+            /** @description Event totals correlated by asset networks. */
+            events: components["schemas"]["AssetProfileEvents"];
+            /**
+             * @description ClickHouse retention per source; a window longer than a table's TTL
+             *     cannot return older rows from that table.
+             */
+            retention: components["schemas"]["ProfileRetention"];
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
+        };
+        /** @description Effective time window of an asset profile (UTC RFC 3339). */
+        AssetProfileWindow: {
+            /**
+             * @description Inclusive lower bound.
+             * @example 2026-11-18T00:00:00.000000Z
+             */
+            from: string;
+            /**
+             * @description Exclusive upper bound.
+             * @example 2026-12-18T00:00:00.000000Z
+             */
+            to: string;
         };
         /** @description `POST /api/v1/assets` and the body of `PUT`/`PATCH /api/v1/assets/{id}`. */
         AssetRequest: {
@@ -1025,6 +1541,8 @@ export interface components {
             actor_id?: string | null;
             /** @description When it happened, RFC 3339. */
             created_at: string;
+            /** @description Optional JSON details (non-secret context); `null` when absent. */
+            details?: string | null;
             /** @description Row id. */
             id: string;
             /** @description Object id, when the action has one. */
@@ -1227,7 +1745,8 @@ export interface components {
         /**
          * @description Used filesystem target shared by CLI and `/api/v1/sensor`.
          *
-         *     `paths.data_dir` and `pcap.flows_dir` are sampled; targets on the same
+         *     `paths.data_dir`, `pcap.flows_dir` and the resolved `pcap.ring_dir`
+         *     (`pcap.ring_dir` or `capture.ring_dir`) are sampled; targets on the same
          *     `df` filesystem are merged into one entry whose `paths` lists every
          *     configured path on that filesystem.
          */
@@ -1671,6 +2190,94 @@ export interface components {
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
         };
+        /** @description Effective PCAP mode, retention policy, ring limits and directory occupancy. */
+        PcapPolicyStatus: {
+            /**
+             * @description Effective mode of the applied configuration; differs from `mode` until
+             *     the service is restarted after a mode change.
+             */
+            configured_mode: string;
+            /**
+             * Format: double
+             * @description Filesystem usage ratio above which retention deletes oldest files and
+             *     extraction stops.
+             */
+            disk_high_watermark: number;
+            /**
+             * Format: int32
+             * @description Seconds of context kept after the trigger packet.
+             */
+            extract_after_sec: number;
+            /**
+             * Format: int32
+             * @description Seconds of context kept before the trigger packet.
+             */
+            extract_before_sec: number;
+            /**
+             * Format: int64
+             * @description Bytes currently stored under `flows_dir`.
+             */
+            flows_bytes: number;
+            /** @description Directory holding extracted per-flow captures (absolutised). */
+            flows_dir: string;
+            /**
+             * Format: int64
+             * @description `*.pcap.zst` files currently under `flows_dir`.
+             */
+            flows_files: number;
+            /**
+             * Format: int64
+             * @description Configured flow budget (`pcap.max_bytes`).
+             */
+            flows_max_bytes: number;
+            /** @description Effective mode of the running PCAP tasks: `alerts`, `all` or `off`. */
+            mode: string;
+            /**
+             * Format: int64
+             * @description Cap for one extracted flow capture.
+             */
+            per_flow_max_bytes: number;
+            /**
+             * @description Whether non-hot PCAP settings (mode, directories, rendered ring limits)
+             *     differ between the running service and the applied configuration, so a
+             *     `sentinel serve` restart is needed.
+             */
+            restart_required: boolean;
+            /**
+             * Format: int32
+             * @description Days after which retained ring/flow files are deleted.
+             */
+            retention_days: number;
+            /**
+             * Format: int64
+             * @description Configured ring retention budget (`pcap.ring_budget_bytes`).
+             */
+            ring_budget_bytes: number;
+            /**
+             * Format: int64
+             * @description Bytes of top-level `*.pcap` files in `ring_dir`.
+             */
+            ring_bytes: number;
+            /** @description Whether ring cleanup runs (only in effective mode `all`). */
+            ring_cleanup_enabled: boolean;
+            /** @description Effective ring directory (absolutised). */
+            ring_dir: string;
+            /**
+             * Format: int64
+             * @description Rendered pcap-log per-file size limit (`pcap.ring_file_bytes`).
+             */
+            ring_file_bytes: number;
+            /**
+             * Format: int64
+             * @description Top-level `*.pcap` files in `ring_dir`.
+             */
+            ring_files: number;
+            /**
+             * Format: int32
+             * @description Rendered pcap-log files per worker (`pcap.ring_max_files`).
+             */
+            ring_max_files: number;
+        };
         /** @description PCAP extraction counters. */
         PcapStatus: {
             /**
@@ -1700,12 +2307,12 @@ export interface components {
             queued: number;
             /**
              * Format: int64
-             * @description Bytes deleted by retention.
+             * @description Flow bytes deleted by retention.
              */
             retention_deleted_bytes: number;
             /**
              * Format: int64
-             * @description Files deleted by retention.
+             * @description Flow files deleted by retention.
              */
             retention_deleted_files: number;
             /**
@@ -1713,6 +2320,16 @@ export interface components {
              * @description Retention passes that failed.
              */
             retention_failures: number;
+            /**
+             * Format: int64
+             * @description Ring bytes deleted by retention (`pcap.mode = all`).
+             */
+            retention_ring_deleted_bytes: number;
+            /**
+             * Format: int64
+             * @description Ring files deleted by retention (`pcap.mode = all`).
+             */
+            retention_ring_deleted_files: number;
             /**
              * Format: int64
              * @description Alerts that reused an existing file.
@@ -1733,6 +2350,179 @@ export interface components {
              * @description New `.pcap.zst` files written.
              */
             written_files: number;
+        };
+        /** @description Totals for one event table in the profile window. */
+        ProfileEventKindStats: {
+            /**
+             * Format: int64
+             * @description Events where `dest_ip` falls inside an asset network.
+             */
+            as_destination: number;
+            /**
+             * Format: int64
+             * @description Events where `src_ip` falls inside an asset network.
+             */
+            as_source: number;
+            /**
+             * Format: int64
+             * @description Events where `src_ip` or `dest_ip` falls inside an asset network.
+             */
+            total: number;
+        };
+        /** @description One event type bucket of an asset profile. */
+        ProfileEventTypeCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts with this event type.
+             */
+            count: number;
+            /** @description Sentinel event type (`scan_probe`, ...). */
+            event_type: string;
+        };
+        /** @description One top destination port of an asset profile. */
+        ProfilePortItem: {
+            /**
+             * Format: int64
+             * @description Matching alerts to this port.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dest_port: number;
+        };
+        /** @description One recent alert in an asset profile. */
+        ProfileRecentAlert: {
+            /** @description Suricata action. */
+            action: string;
+            /**
+             * @description Alert id as a decimal string.
+             * @example 1234567890123456789
+             */
+            alert_id: string;
+            /** @description Application protocol. */
+            app_proto: string;
+            /** @description Destination asset group as enriched on the alert. */
+            asset_group: string;
+            /** @description Signature category. */
+            category: string;
+            /** @description Criticality as enriched on the alert. */
+            criticality: string;
+            /** @description Destination address. */
+            dest_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dest_port: number;
+            /** @description Destination asset name as enriched on the alert. */
+            dst_asset: string;
+            /** @description Sentinel event type. */
+            event_type: string;
+            /** @description Transport protocol. */
+            proto: string;
+            /** @description Sensor that recorded the alert. */
+            sensor_id: string;
+            /**
+             * Format: int32
+             * @description Rule severity, 1 = high.
+             */
+            severity: number;
+            /** @description Suricata signature text. */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /** @description Source asset name as enriched on the alert. */
+            src_asset: string;
+            /** @description Source address (IPv4 without the `::ffff:` prefix). */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Source port.
+             */
+            src_port: number;
+            /** @description Event time, UTC, microsecond precision. */
+            ts: string;
+        };
+        /**
+         * @description ClickHouse TTL in days per source table used by the profile. A window
+         *     longer than a table's retention cannot return older rows from that table.
+         */
+        ProfileRetention: {
+            /**
+             * Format: int32
+             * @description `alerts` TTL in days.
+             */
+            alerts_days: number;
+            /**
+             * Format: int32
+             * @description `dns` TTL in days.
+             */
+            dns_days: number;
+            /**
+             * Format: int32
+             * @description `flows` TTL in days.
+             */
+            flows_days: number;
+            /**
+             * Format: int32
+             * @description `http` TTL in days.
+             */
+            http_days: number;
+            /**
+             * Format: int32
+             * @description `tls` TTL in days.
+             */
+            tls_days: number;
+        };
+        /** @description One severity bucket of an asset profile. */
+        ProfileSeverityCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts with this severity.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Suricata severity (1 = high).
+             */
+            severity: number;
+        };
+        /** @description One top signature of an asset profile. */
+        ProfileSignatureItem: {
+            /** @description Signature category. */
+            category: string;
+            /**
+             * Format: int64
+             * @description Matching alerts for the signature.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Lowest severity number (highest priority) seen for the signature.
+             */
+            severity: number;
+            /** @description Signature text. */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+        };
+        /** @description One top destination address of an asset profile. */
+        ProfileTargetItem: {
+            /**
+             * Format: int64
+             * @description Matching alerts to this address.
+             */
+            count: number;
+            /** @description Destination address (IPv4 without the `::ffff:` prefix). */
+            dest_ip: string;
         };
         /** @description One row of the recent event table. */
         RecentEvent: {
@@ -1777,6 +2567,42 @@ export interface components {
             ts: string;
         };
         /**
+         * @description `POST /api/v1/users/{id}/reset-password` request.
+         *
+         *     The request body itself is optional; an empty body, `{}` or
+         *     `{"password": null}` generate a temporary password. An empty-string
+         *     password is treated like an omitted password; any other value must satisfy
+         *     the configured password policy.
+         */
+        ResetPasswordRequest: {
+            /**
+             * @description Optional explicit password. Omitted/`null`/empty: a temporary password
+             *     is generated and returned once in `temporary_password`.
+             */
+            password?: string | null;
+        };
+        /** @description `POST /api/v1/users/{id}/reset-password` response. */
+        ResetPasswordResponse: {
+            /** @description `users.id`. */
+            id: string;
+            /** @description Whether a temporary password was generated and returned. */
+            password_generated: boolean;
+            /**
+             * Format: int64
+             * @description Sessions revoked by the reset.
+             */
+            sessions_revoked: number;
+            /** @description One-time temporary password; omitted when the caller supplied one. */
+            temporary_password?: string | null;
+            /**
+             * Format: int64
+             * @description API tokens revoked by the reset.
+             */
+            tokens_revoked: number;
+            /** @description `users.username`. */
+            username: string;
+        };
+        /**
          * @description A user role. Ordering is `viewer < analyst < admin`, which the RBAC checks
          *     rely on.
          * @enum {string}
@@ -1788,6 +2614,242 @@ export interface components {
             accepted: boolean;
             /** @description Task id and its state; poll `GET /api/v1/rules` for progress. */
             task: components["schemas"]["RuleTaskView"];
+        };
+        /** @description Counts of a full version-to-version diff (before `change` filtering). */
+        RuleDiffCounts: {
+            /**
+             * Format: int64
+             * @description SIDs only in the target version.
+             */
+            added: number;
+            /**
+             * Format: int64
+             * @description SIDs in both versions whose rev/source/rule text differs.
+             */
+            changed: number;
+            /**
+             * Format: int64
+             * @description SIDs only in the baseline version.
+             */
+            removed: number;
+            /**
+             * Format: int64
+             * @description `added + removed + changed`.
+             */
+            total: number;
+        };
+        /** @description One per-rule diff row. */
+        RuleDiffItem: {
+            after?: components["schemas"]["RuleDiffSide"] | null;
+            before?: components["schemas"]["RuleDiffSide"] | null;
+            /** @description `added`, `removed` or `changed`. */
+            change: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+        };
+        /** @description `GET /api/v1/rules/versions/{version}/diff` response. */
+        RuleDiffResponse: {
+            /** @description Requested `against` value (`previous`, `current` or a version name). */
+            against: string;
+            /** @description Full diff counts, independent of `change` filtering and pagination. */
+            counts: components["schemas"]["RuleDiffCounts"];
+            /**
+             * @description Resolved baseline version; `null` when `against=previous` had no older
+             *     version (the target's rules are then all `added`).
+             */
+            from_version?: string | null;
+            /** @description Whether more rows follow this page. */
+            has_more: boolean;
+            /** @description Diff rows ordered by `signature_id` ascending. */
+            items: components["schemas"]["RuleDiffItem"][];
+            /**
+             * Format: int32
+             * @description Requested page size.
+             */
+            limit: number;
+            /**
+             * Format: int32
+             * @description Requested offset.
+             */
+            offset: number;
+            /** @description Resolved target version. */
+            to_version: string;
+            /**
+             * Format: int64
+             * @description Rows matching the `change` filter before pagination.
+             */
+            total: number;
+            /** @description Target version (path parameter). */
+            version: string;
+        };
+        /** @description One side of a changed rule (signature text is sanitized and capped). */
+        RuleDiffSide: {
+            /** @description Direction text. */
+            direction: string;
+            /**
+             * Format: int64
+             * @description Revision when known.
+             */
+            rev?: number | null;
+            /**
+             * @description Full rule line, control characters replaced and at most 2048 bytes;
+             *     `null` when the stored row has no signature text.
+             */
+            signature?: string | null;
+            /** @description Whether `signature` was shortened to the 2048-byte limit. */
+            signature_truncated: boolean;
+            /** @description Rule source name. */
+            source: string;
+        };
+        /** @description One UTC daily bucket of a rule's hit trend. */
+        RuleEffectivenessDay: {
+            /**
+             * Format: int64
+             * @description Alerts with this signature id on that date.
+             */
+            count: number;
+            /** @description UTC date, `YYYY-MM-DD`. */
+            date: string;
+        };
+        /** @description One rule row of `GET /api/v1/rules/effectiveness`. */
+        RuleEffectivenessItem: {
+            /** @description Suricata `classtype`, empty when unknown. */
+            category: string;
+            /**
+             * @description Zero-filled daily hit counts (UTC calendar-day buckets), oldest UTC
+             *     day first; populated only for the current page's rows.
+             */
+            daily: components["schemas"]["RuleEffectivenessDay"][];
+            /**
+             * @description Rule message/description; parsed from the rule text, falling back to
+             *     the alert signature text for signatures no longer in the catalog.
+             */
+            description: string;
+            /** @description Direction (`to_server`, `to_client`, `->`, ...); empty when unknown. */
+            direction: string;
+            /**
+             * @description Whether the signature is present in the current rule catalog. Alerts
+             *     from retired/disabled rules have `false`.
+             */
+            enabled: boolean;
+            /** @description Most recent alert for this signature inside the window, RFC 3339. */
+            last_hit?: string | null;
+            /**
+             * Format: int64
+             * @description Revision when known.
+             */
+            rev?: number | null;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /** @description Rule source (`et/open`, `local`, ...); empty when unknown. */
+            source: string;
+            /** @description `active`, `stale` or `no_hits`. */
+            verdict: string;
+            /**
+             * Format: int64
+             * @description Alerts with this signature id inside the window.
+             */
+            window_hits: number;
+        };
+        /** @description `GET /api/v1/rules/effectiveness` response. */
+        RuleEffectivenessResponse: {
+            /** @description Whether more rows follow this page. */
+            has_more: boolean;
+            /**
+             * @description Rule rows for this page, ordered by `sort`/`order` with `signature_id`
+             *     tie-break. Daily trends are queried only for these page SIDs; `limit`
+             *     caps this list while `summary` and `total` cover the full window.
+             */
+            items: components["schemas"]["RuleEffectivenessItem"][];
+            /**
+             * Format: int32
+             * @description Requested page size (1-500). It caps `items` only: `summary` and
+             *     `total` always cover the full window, and daily trends are queried
+             *     only for the returned page SIDs.
+             */
+            limit: number;
+            /**
+             * Format: int32
+             * @description Offset of the first returned row (0-1000000); offset paging over live
+             *     alert data can repeat or skip rows between pages.
+             */
+            offset: number;
+            /** @description Overall summary before table filters/search. */
+            summary: components["schemas"]["RuleEffectivenessSummary"];
+            /**
+             * Format: int64
+             * @description Rules matching the filters/search (before pagination).
+             */
+            total: number;
+            /** @description Effective window and verdict thresholds. */
+            window: components["schemas"]["RuleEffectivenessWindow"];
+        };
+        /**
+         * @description Overall summary across the current catalog plus signatures observed in the
+         *     window (unaffected by `q`/`source`/`status`/`enabled` table filters).
+         */
+        RuleEffectivenessSummary: {
+            /**
+             * Format: int64
+             * @description Rules with at least `active_min_hits` hits in the window.
+             */
+            active_rules: number;
+            /**
+             * Format: int64
+             * @description Rules in the current catalog (`rule_sids`, or current version fallback).
+             */
+            catalog_rules: number;
+            /**
+             * Format: int64
+             * @description Rules with no hits in the window.
+             */
+            no_hits_rules: number;
+            /**
+             * Format: int64
+             * @description Distinct signature ids with at least one alert in the window.
+             */
+            observed_rules: number;
+            /**
+             * Format: int64
+             * @description Rules with 1..`active_min_hits - 1` hits in the window.
+             */
+            stale_rules: number;
+            /**
+             * Format: int64
+             * @description Alerts in the window (respecting `sensor_id` when supplied).
+             */
+            total_hits: number;
+            /**
+             * Format: int64
+             * @description Union of catalog rules and observed signatures.
+             */
+            total_rules: number;
+        };
+        /** @description Effective window of `GET /api/v1/rules/effectiveness`. */
+        RuleEffectivenessWindow: {
+            /**
+             * Format: int32
+             * @description Hits at or above this value are `active`; 1..active_min_hits-1 are
+             *     `stale`; 0 is `no_hits`.
+             */
+            active_min_hits: number;
+            /**
+             * Format: int32
+             * @description Requested window length in UTC calendar days (1-90).
+             */
+            days: number;
+            /** @description Inclusive lower bound, start of the earliest UTC day in the window. */
+            from: string;
+            /** @description Always `UTC`; daily buckets are UTC dates. */
+            timezone: string;
+            /** @description Exclusive upper bound, request time (UTC). */
+            to: string;
         };
         /** @description `GET /api/v1/rules/sources` response. */
         RuleSourceListResponse: {
@@ -1898,6 +2960,130 @@ export interface components {
             /** @description Version the attempt produced or targeted. */
             version?: string | null;
         };
+        /** @description `GET /api/v1/rules/versions/{version}` response. */
+        RuleVersionDetail: {
+            /** @description Whether the version passed switch, reload and stats verification. */
+            accepted: boolean;
+            /** @description Manifest creation time, RFC 3339; `null` when unreadable. */
+            created_at?: string | null;
+            /** @description Whether `current` points at this version. */
+            current: boolean;
+            /**
+             * Format: int32
+             * @description Failed-rule threshold used after reload.
+             */
+            max_failed_rules: number;
+            /** @description Override counters recorded when the version was built. */
+            overrides: components["schemas"]["RuleVersionOverrides"];
+            /** @description Next older complete version, used as the default diff baseline. */
+            previous_version?: string | null;
+            /**
+             * Format: int64
+             * @description Rules recorded in the manifest.
+             */
+            rules_total: number;
+            /** @description Sensor id recorded in the manifest; empty when unreadable. */
+            sensor_id: string;
+            /** @description Per-source summary (no filesystem paths). */
+            sources: components["schemas"]["RuleVersionSourceSummary"][];
+            /** @description Whether a running Suricata verified the ruleset. */
+            verified: boolean;
+            /** @description Version directory name. */
+            version: string;
+        };
+        /** @description One version directory in `GET /api/v1/rules/versions`. */
+        RuleVersionItem: {
+            /** @description Whether the version passed switch, reload and stats verification. */
+            accepted: boolean;
+            /** @description Manifest creation time, RFC 3339; `null` when the manifest is unreadable. */
+            created_at?: string | null;
+            /** @description Whether `current` points at this version. */
+            current: boolean;
+            /**
+             * Format: int32
+             * @description Failed-rule threshold used after reload.
+             */
+            max_failed_rules: number;
+            /** @description Override counters recorded when the version was built. */
+            overrides: components["schemas"]["RuleVersionOverrides"];
+            /**
+             * Format: int64
+             * @description Rules recorded in the manifest.
+             */
+            rules_total: number;
+            /** @description Sensor id recorded in the manifest; empty when unreadable. */
+            sensor_id: string;
+            /** @description Per-source summary (no filesystem paths). */
+            sources: components["schemas"]["RuleVersionSourceSummary"][];
+            /** @description Whether a running Suricata verified the ruleset. */
+            verified: boolean;
+            /** @description Version directory name. */
+            version: string;
+        };
+        /** @description `GET /api/v1/rules/versions` response. */
+        RuleVersionListResponse: {
+            /** @description Version `current` points at, when it names a listed version. */
+            current_version?: string | null;
+            /** @description Versions, newest first (manifest `created_at`, then name descending). */
+            items: components["schemas"]["RuleVersionItem"][];
+            /**
+             * Format: int32
+             * @description Requested page size.
+             */
+            limit: number;
+            /**
+             * Format: int32
+             * @description Requested offset.
+             */
+            offset: number;
+            /**
+             * Format: int64
+             * @description Total complete version directories.
+             */
+            total: number;
+        };
+        /** @description Override report recorded in a version manifest. */
+        RuleVersionOverrides: {
+            /**
+             * Format: int64
+             * @description Rules removed by `disable.conf`.
+             */
+            disabled: number;
+            /**
+             * Format: int64
+             * @description Rules kept by `enable.conf`.
+             */
+            enabled: number;
+            /**
+             * Format: int64
+             * @description Local rules loaded from `*.rules`.
+             */
+            local: number;
+            /**
+             * Format: int64
+             * @description Rules changed by `modify.conf`.
+             */
+            modified: number;
+        };
+        /**
+         * @description One source summary recorded in a version manifest.
+         *
+         *     Failure messages are deliberately omitted: source errors can contain local
+         *     filesystem paths and the version API must not expose server paths.
+         */
+        RuleVersionSourceSummary: {
+            /** @description Source name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Rules contributed by this source.
+             */
+            rules: number;
+            /** @description `success`, `not-modified` or `failed`. */
+            status: string;
+            /** @description Public URL with credentials and query strings stripped. */
+            url: string;
+        };
         /** @description Summary of the rules status file, shared by the CLI and `/api/v1/sensor`. */
         RulesSummary: {
             /** @description Version `current` points at. */
@@ -1982,7 +3168,10 @@ export interface components {
             /** @description ClickHouse `system.parts` / `system.disks` metrics. */
             clickhouse_storage: components["schemas"]["ClickHouseStorageReport"];
             disk?: components["schemas"]["DiskStatus"] | null;
-            /** @description Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`. */
+            /**
+             * @description Distinct filesystem targets for `paths.data_dir`, `pcap.flows_dir` and
+             *     the resolved ring directory.
+             */
             disks: components["schemas"]["DiskTargetStatus"][];
             /**
              * Format: int32
@@ -2012,6 +3201,11 @@ export interface components {
              */
             memcap: components["schemas"]["MemcapReport"];
             pcap?: components["schemas"]["PcapStatus"] | null;
+            /**
+             * @description Effective PCAP mode, retention/ring policy and current directory
+             *     occupancy (always present, including when `pcap` is `null`).
+             */
+            pcap_policy: components["schemas"]["PcapPolicyStatus"];
             rules?: components["schemas"]["RulesSummary"] | null;
             /** @description Spool directory pressure and drop counters. */
             spool: components["schemas"]["SpoolStatus"];
@@ -2204,7 +3398,7 @@ export interface components {
              */
             pcap_disk_high_watermark: number | null;
             /**
-             * @description `pcap.enabled`.
+             * @description `pcap.enabled` (legacy compatibility flag).
              * @default null
              */
             pcap_enabled: boolean | null;
@@ -2226,7 +3420,7 @@ export interface components {
              */
             pcap_flows_dir: string | null;
             /**
-             * @description `pcap.full_capture_ring`.
+             * @description `pcap.full_capture_ring` (legacy compatibility flag).
              * @default null
              */
             pcap_full_capture_ring: boolean | null;
@@ -2236,6 +3430,12 @@ export interface components {
              * @default null
              */
             pcap_max_bytes: number | null;
+            /**
+             * @description `pcap.mode`: `alerts`, `all` or `off`. Explicit mode wins over the
+             *     legacy `pcap_enabled` / `pcap_full_capture_ring` flags.
+             * @default null
+             */
+            pcap_mode: string | null;
             /**
              * Format: int64
              * @description `pcap.per_flow_max_bytes`.
@@ -2249,10 +3449,28 @@ export interface components {
              */
             pcap_retention_days: number | null;
             /**
+             * Format: int64
+             * @description `pcap.ring_budget_bytes`.
+             * @default null
+             */
+            pcap_ring_budget_bytes: number | null;
+            /**
              * @description `pcap.ring_dir`; empty string clears the override.
              * @default null
              */
             pcap_ring_dir: string | null;
+            /**
+             * Format: int64
+             * @description `pcap.ring_file_bytes`.
+             * @default null
+             */
+            pcap_ring_file_bytes: number | null;
+            /**
+             * Format: int32
+             * @description `pcap.ring_max_files`.
+             * @default null
+             */
+            pcap_ring_max_files: number | null;
             /**
              * @description Write-only rule source `auth_key` values keyed by source name.
              *     `"***"` keeps the current value, `""` clears it and any other value
@@ -2488,7 +3706,7 @@ export interface components {
              * @description Stop extraction when the filesystem is this full.
              */
             pcap_disk_high_watermark: number;
-            /** @description Whether PCAP extraction is on. */
+            /** @description Whether PCAP extraction is on (effective mode is not `off`). */
             pcap_enabled: boolean;
             /**
              * Format: int32
@@ -2502,13 +3720,15 @@ export interface components {
             pcap_extract_before_sec: number;
             /** @description Directory extracted captures are written to. */
             pcap_flows_dir: string;
-            /** @description Full-traffic ring flag. */
+            /** @description Full-traffic ring flag (effective mode is `all`). */
             pcap_full_capture_ring: boolean;
             /**
              * Format: int64
              * @description Total size budget for the capture directory.
              */
             pcap_max_bytes: number;
+            /** @description Effective PCAP mode: `alerts`, `all` or `off`. */
+            pcap_mode: string;
             /**
              * Format: int64
              * @description Cap for one extracted flow capture.
@@ -2519,8 +3739,23 @@ export interface components {
              * @description How long captures are kept.
              */
             pcap_retention_days: number;
+            /**
+             * Format: int64
+             * @description Retention budget for the ring directory (bytes).
+             */
+            pcap_ring_budget_bytes: number;
             /** @description Explicit PCAP ring override, if any. */
             pcap_ring_dir?: string | null;
+            /**
+             * Format: int64
+             * @description Per-file size limit rendered into pcap-log (bytes).
+             */
+            pcap_ring_file_bytes: number;
+            /**
+             * Format: int32
+             * @description Number of ring files Suricata keeps per worker.
+             */
+            pcap_ring_max_files: number;
             /** @description Configured rule sources. */
             rule_sources: components["schemas"]["SettingsRuleSource"][];
             /** @description Version directory. */
@@ -2788,16 +4023,27 @@ export interface components {
             created_at: string;
             /** @description User that created it, `null` for rows written before auth existed. */
             created_by?: string | null;
+            /**
+             * @description Local window end `HH:MM` in `rules.timezone`; `null` means all day.
+             *     An end earlier than `start_time` spans midnight.
+             */
+            end_time?: string | null;
             /** @description Expiry, RFC 3339; `null` means "never". */
             expires_at?: string | null;
             /** @description Row id. */
             id: string;
-            /** @description `category`, `tag`, `mitre_tactic` or `signature`. */
+            /**
+             * @description `category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,
+             *     `cidr`, `port` or `domain`.
+             */
             match_type: string;
-            /** @description Value matched against the alert field. */
+            /** @description Canonical value matched against the alert field. */
             match_value: string;
             /** @description Why the suppression exists. */
             reason?: string | null;
+            /** @description Local window start `HH:MM` in `rules.timezone`; `null` means all day. */
+            start_time?: string | null;
+            weekdays: number[];
         };
         /** @description `GET /api/v1/suppressions` response. */
         SuppressionListResponse: {
@@ -2808,20 +4054,32 @@ export interface components {
         };
         /** @description `POST /api/v1/suppressions` body. */
         SuppressionRequest: {
+            /**
+             * @description Optional local window end `HH:MM` in `rules.timezone` (exclusive);
+             *     earlier than `start_time` means the window crosses midnight.
+             */
+            end_time?: string | null;
             /** @description Optional expiry, RFC 3339. */
             expires_at?: string | null;
             /**
-             * @description `category`, `tag`, `mitre_tactic` or `signature`.
+             * @description `category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,
+             *     `cidr`, `port` or `domain`.
              * @example category
              */
             match_type: string;
             /**
-             * @description Value to suppress, e.g. `ET SCAN`.
+             * @description Value to suppress, e.g. `ET SCAN`, an IP/CIDR, a port or a domain.
              * @example ET SCAN
              */
             match_value: string;
             /** @description Optional reason shown in the WebUI. */
             reason?: string | null;
+            /**
+             * @description Optional local window start `HH:MM` in `rules.timezone` (default UTC);
+             *     must be paired with `end_time`. Omit both for all day.
+             */
+            start_time?: string | null;
+            weekdays?: number[] | null;
         };
         /** @description `POST /api/v1/settings/syslog/test` response. */
         SyslogTestResponse: {
@@ -2945,6 +4203,79 @@ export interface components {
              */
             high_count: number;
         };
+        /** @description `POST /api/v1/users` request. */
+        UserCreateRequest: {
+            /**
+             * @description Optional password. Omitted, `null` or an empty string: the backend
+             *     generates a temporary password and returns it once in
+             *     `temporary_password`; any other value must satisfy the password policy.
+             */
+            password?: string | null;
+            /** @description `admin`, `analyst` or `viewer`. */
+            role: components["schemas"]["Role"];
+            /**
+             * @description Username; control characters rejected anywhere, leading/trailing
+             *     whitespace trimmed, then 1-64 UTF-8 bytes with no internal whitespace.
+             *     Duplicate checks are ASCII case-insensitive.
+             * @example alice
+             */
+            username: string;
+        };
+        /**
+         * @description `POST /api/v1/users` response. `temporary_password` is present only when
+         *     the backend generated one and is shown exactly once.
+         */
+        UserCreateResponse: {
+            /** @description Creation time, RFC 3339. */
+            created_at: string;
+            /** @description Whether the account starts disabled (always false for a new user). */
+            disabled: boolean;
+            /** @description `users.id`. */
+            id: string;
+            /** @description `admin`, `analyst` or `viewer`. */
+            role: components["schemas"]["Role"];
+            /** @description One-time temporary password when no `password` was supplied. */
+            temporary_password?: string | null;
+            /** @description Last update time, RFC 3339. */
+            updated_at: string;
+            /** @description `users.username`. */
+            username: string;
+        };
+        /** @description `GET /api/v1/users` response. */
+        UserListResponse: {
+            /** @description Users ordered by username. */
+            items: components["schemas"]["UserView"][];
+        };
+        /**
+         * @description `PATCH /api/v1/users/{id}` request.
+         *
+         *     At least one of `role` or `disabled` must be present; an empty object is
+         *     rejected with 400 `invalid_argument` (`field: "body"`).
+         */
+        UserUpdateRequest: {
+            /**
+             * @description Enable or disable the account; omitted keeps the current state.
+             *     Any role/disabled change (including enabling) revokes that user's
+             *     sessions and API tokens.
+             */
+            disabled?: boolean | null;
+            role?: components["schemas"]["Role"] | null;
+        };
+        /** @description One user without credentials. */
+        UserView: {
+            /** @description Creation time, RFC 3339. */
+            created_at: string;
+            /** @description Whether login and credentials are disabled. */
+            disabled: boolean;
+            /** @description `users.id`. */
+            id: string;
+            /** @description `admin`, `analyst` or `viewer`. */
+            role: components["schemas"]["Role"];
+            /** @description Last update time, RFC 3339. */
+            updated_at: string;
+            /** @description `users.username`. */
+            username: string;
+        };
         /** @description Workbench summary. */
         Workbench: {
             /**
@@ -3001,6 +4332,8 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
                 /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
                 src_ip?: string;
                 /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
@@ -3009,6 +4342,8 @@ export interface operations {
                 dst_port?: number;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
                 asset_group?: string;
+                /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null */
+                status?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility; full-text search is not available */
                 q?: string;
             };
@@ -3018,7 +4353,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Alerts, newest first */
+            /** @description Alerts, newest first, each with merged triage_status/assignee_id/triage_updated_at. A status filter with more than 1000 triage ids scans ClickHouse in bounded batches (max 50000 rows/request) and may return a partial or empty page with a non-null next_cursor */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3054,7 +4389,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description ClickHouse query failed */
+            /** @description ClickHouse or SQLite query failed */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -3064,6 +4399,171 @@ export interface operations {
                 };
             };
             /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    batch_set_alert_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AlertBatchStateRequest"];
+            };
+        };
+        responses: {
+            /** @description All alerts updated together with their audit rows in one SQLite transaction */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertBatchStateResponse"];
+                };
+            };
+            /** @description Invalid alert_ids, status, assignee_id or note; or one or more alert_ids do not exist in the retained alert window */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed; nothing was changed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable, or alert id verification timed out (recent 7-day check first, then older part of the 180-day window; capped at 5 s) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    alert_timeseries: {
+        parameters: {
+            query?: {
+                /** @description Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; defaults to now */
+                to?: string;
+                /** @description Bucket width; omitted or 300 (5 minutes) only */
+                bucket_seconds?: number;
+                /** @description Sensor that recorded the alert */
+                sensor_id?: string;
+                /** @description One integer or a comma separated list */
+                signature_id?: string;
+                /** @description One severity or a comma separated list (1 = high) */
+                severity?: string;
+                /** @description One event type or a comma separated list */
+                event_type?: string;
+                /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
+                asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
+                dst_port?: number;
+                /** @description Target asset group (non-empty, at most 256 bytes) */
+                asset_group?: string;
+                /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly */
+                status?: string;
+                /** @description Not implemented: accepted and ignored for client compatibility */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 5-minute alert counts, oldest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertTimeseriesResponse"];
+                };
+            };
+            /** @description Invalid parameter, or status filter scan reached the row limit for the requested window */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow, or the status scan timed out */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3100,6 +4600,176 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AlertItem"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No alert matches */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    export_alert: {
+        parameters: {
+            query?: {
+                /** @description Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to` */
+                sensor_id?: string;
+                /** @description Lower bound on the base alert `ts`, RFC 3339 */
+                from?: string;
+                /** @description Upper bound on the base alert `ts`, RFC 3339 */
+                to?: string;
+                /** @description Correlation/timeline window around the alert (default 3600, max 86400) */
+                window_seconds?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description JSON report download */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertExportReport"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No alert matches */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_alert_raw: {
+        parameters: {
+            query?: {
+                /** @description Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to` */
+                sensor_id?: string;
+                /** @description Lower bound on the base alert `ts`, RFC 3339 */
+                from?: string;
+                /** @description Upper bound on the base alert `ts`, RFC 3339 */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sanitized raw EVE JSON */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertRawResponse"];
                 };
             };
             /** @description Invalid parameter */
@@ -3499,20 +5169,36 @@ export interface operations {
     };
     list_assets: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page size, 1-500 (default 50) */
+                limit?: number;
+                /** @description Opaque `next_cursor` from the previous page (at most 2048 bytes) */
+                cursor?: string;
+                /** @description Case-insensitive substring search over name, group, owner, tags array elements, description and network CIDR/note (at most 256 UTF-8 bytes); trimmed, empty/whitespace means no search */
+                q?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Assets ordered by name */
+            /** @description Assets ordered by (name, id); items and optional next_cursor (omitted on the last page) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["AssetListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Authentication required */
@@ -4031,6 +5717,90 @@ export interface operations {
             };
         };
     };
+    get_asset_profile: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-180 (default 30); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to to - 30 days */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to now */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Asset id or name; an exact asset id match wins over a name match */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Asset profile. Alerts match exact src_asset/dst_asset name; flow/DNS/TLS/HTTP events correlate by IP against asset networks. Table retention is returned in `retention` (alerts 180d, flows 14d, dns/tls/http 90d), so a wider window cannot return rows older than each table's TTL */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetProfileResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such asset */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_audit: {
         parameters: {
             query?: {
@@ -4330,6 +6100,8 @@ export interface operations {
                 event_type?: string;
                 /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
                 asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
                 /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
                 src_ip?: string;
                 /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
@@ -4418,6 +6190,20 @@ export interface operations {
                 sensor_id?: string;
                 /** @description Only this flow (decimal u64 string) */
                 flow_id?: string;
+                /** @description Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                ip?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact source port, 0-65535 */
+                src_port?: number;
+                /** @description Exact destination port, 0-65535 */
+                dst_port?: number;
+                /** @description Exact port matching src_port or dest_port, 0-65535 */
+                port?: number;
+                /** @description Domain matching the table's name column case-insensitively: DNS query, TLS SNI or HTTP hostname; at most 253 UTF-8 bytes */
+                domain?: string;
             };
             header?: never;
             path: {
@@ -4499,6 +6285,22 @@ export interface operations {
                 sensor_id?: string;
                 /** @description Only this flow (decimal u64 string) */
                 flow_id?: string;
+                /** @description Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                ip?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact source port, 0-65535 */
+                src_port?: number;
+                /** @description Exact destination port, 0-65535 */
+                dst_port?: number;
+                /** @description Exact port matching src_port or dest_port, 0-65535 */
+                port?: number;
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                proto?: string;
+                /** @description Exact, case-sensitive application protocol, e.g. tls or http; at most 64 UTF-8 bytes */
+                app_proto?: string;
             };
             header?: never;
             path?: never;
@@ -4823,6 +6625,92 @@ export interface operations {
             };
         };
     };
+    rules_effectiveness: {
+        parameters: {
+            query?: {
+                /** @description UTC calendar days to include, 1-90 (default 7) */
+                days?: number;
+                /** @description Case-insensitive substring over signature_id, description, category, source or direction (max 256 bytes) */
+                q?: string;
+                /** @description Exact rule source filter (max 128 bytes) */
+                source?: string;
+                /** @description Verdict filter: active (>=10 hits), stale (1-9 hits) or no_hits (0 hits) */
+                status?: string;
+                /** @description Filter by membership in the current rule catalog (true/false) */
+                enabled?: boolean;
+                /** @description Only count alerts from this sensor (max 256 bytes) */
+                sensor_id?: string;
+                /** @description Sort key: signature_id (default), hits or last_hit */
+                sort?: string;
+                /** @description Sort order: asc (default) or desc; null last_hit values always sort last */
+                order?: string;
+                /** @description Page size, 1-500 (default 50); caps items only, while summary and total cover the full window */
+                limit?: number;
+                /** @description Row offset, 0-1000000 (default 0); offset paging over live alert data can repeat or skip rows between pages */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rule effectiveness summary and paginated rows; daily trends are returned for the current page only (UTC day buckets) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleEffectivenessResponse"];
+                };
+            };
+            /** @description Invalid parameter or effectiveness window exceeds the distinct-signature/daily-row limits */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or catalog query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     rollback_rules: {
         parameters: {
             query?: never;
@@ -4969,6 +6857,212 @@ export interface operations {
             };
             /** @description Another update is already running */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_rule_versions: {
+        parameters: {
+            query?: {
+                /** @description Page size, 1-500 (default 50) */
+                limit?: number;
+                /** @description Row offset, 0-1000000 (default 0) */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rule versions, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleVersionListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The rules directory is unreadable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_rule_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Version directory name from GET /rules/versions */
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rule version manifest summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleVersionDetail"];
+                };
+            };
+            /** @description Invalid version name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such version */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The rules directory or manifest is unreadable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rule_version_diff: {
+        parameters: {
+            query?: {
+                /** @description Baseline: previous (default), current, or another listed version name */
+                against?: string;
+                /** @description Comma separated change filter: added, removed, changed (default all) */
+                change?: string;
+                /** @description Page size, 1-500 (default 50) */
+                limit?: number;
+                /** @description Row offset, 0-1000000 (default 0) */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Target version directory name from GET /rules/versions */
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-rule diff rows with full counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleDiffResponse"];
+                };
+            };
+            /** @description Invalid parameter or version/against name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Version not found or not readable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The rules directory is unreadable */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5828,6 +7922,284 @@ export interface operations {
                 };
             };
             /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Users ordered by username; password hashes are never returned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserListResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may list users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description User created; a generated `temporary_password` is returned once */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserCreateResponse"];
+                };
+            };
+            /** @description Invalid username, role or password policy violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may create users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Username already exists (ASCII case-insensitive) or SQLite is busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite or password hashing failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"];
+                };
+            };
+            /** @description Empty or invalid update body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may update users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Guard conflict (self disable/demote or last enabled admin) or SQLite busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    reset_password: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ResetPasswordRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Password reset; generated `temporary_password` is returned once and all sessions/tokens are revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetPasswordResponse"];
+                };
+            };
+            /** @description Invalid password policy or body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may reset passwords */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite is busy; retry the operation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite or password hashing failure */
             500: {
                 headers: {
                     [name: string]: unknown;

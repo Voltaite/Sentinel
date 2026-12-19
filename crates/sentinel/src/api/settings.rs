@@ -153,7 +153,9 @@ pub struct SettingsResponse {
     pub ingest_eve_max_line_bytes: u64,
     /// UIDs allowed to connect to the EVE socket.
     pub ingest_accept_uids: Vec<u32>,
-    /// Whether PCAP extraction is on.
+    /// Effective PCAP mode: `alerts`, `all` or `off`.
+    pub pcap_mode: String,
+    /// Whether PCAP extraction is on (effective mode is not `off`).
     pub pcap_enabled: bool,
     /// Directory extracted captures are written to.
     pub pcap_flows_dir: String,
@@ -171,8 +173,14 @@ pub struct SettingsResponse {
     pub pcap_extract_before_sec: u32,
     /// Seconds kept after the trigger packet.
     pub pcap_extract_after_sec: u32,
-    /// Full-traffic ring flag.
+    /// Full-traffic ring flag (effective mode is `all`).
     pub pcap_full_capture_ring: bool,
+    /// Per-file size limit rendered into pcap-log (bytes).
+    pub pcap_ring_file_bytes: u64,
+    /// Number of ring files Suricata keeps per worker.
+    pub pcap_ring_max_files: u32,
+    /// Retention budget for the ring directory (bytes).
+    pub pcap_ring_budget_bytes: u64,
     /// Whether the daily rule update scheduler runs.
     pub rules_enabled: bool,
     /// Version directory.
@@ -434,7 +442,8 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         ingest_queue_capacity: config.ingest.queue_capacity,
         ingest_eve_max_line_bytes: config.ingest.eve_max_line_bytes,
         ingest_accept_uids: config.ingest.accept_uids.clone(),
-        pcap_enabled: config.pcap.enabled,
+        pcap_mode: config.pcap.effective_mode().as_str().to_owned(),
+        pcap_enabled: config.pcap.effective_mode() != crate::config::PcapMode::Off,
         pcap_flows_dir: config.pcap.flows_dir.display().to_string(),
         pcap_ring_dir: config
             .pcap
@@ -447,7 +456,10 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         pcap_per_flow_max_bytes: config.pcap.per_flow_max_bytes,
         pcap_extract_before_sec: config.pcap.extract_before_sec,
         pcap_extract_after_sec: config.pcap.extract_after_sec,
-        pcap_full_capture_ring: config.pcap.full_capture_ring,
+        pcap_full_capture_ring: config.pcap.effective_mode() == crate::config::PcapMode::All,
+        pcap_ring_file_bytes: config.pcap.ring_file_bytes,
+        pcap_ring_max_files: config.pcap.ring_max_files,
+        pcap_ring_budget_bytes: config.pcap.ring_budget_bytes,
         rules_enabled: config.rules.enabled,
         rules_dir: config.rules.rules_dir.display().to_string(),
         rule_sources: config

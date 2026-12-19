@@ -512,14 +512,14 @@ async fn migration_0005_upgrades_a_populated_0004_database_and_is_idempotent() {
     .unwrap();
     pool.close().await;
 
-    // Starting with the real migrator upgrades to 5 and imports the seed.
+    // Starting with the real migrator upgrades to 7 and imports the seed.
     let store = SqliteStore::connect(&db_path).await.unwrap();
     store.migrate().await.unwrap();
     let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
         .fetch_one(store.pool())
         .await
         .unwrap();
-    assert_eq!(applied, 5);
+    assert_eq!(applied, 7);
     let legacy: String =
         sqlx::query_scalar("SELECT event_type FROM event_type_map WHERE id = 'legacy-map'")
             .fetch_one(store.pool())

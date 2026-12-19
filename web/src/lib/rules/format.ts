@@ -135,6 +135,20 @@ export function rulesReadOnlyReason(
 	return '当前账号为分析员（analyst），可查看规则集与源状态，仅管理员（admin）可执行规则更新、检查与回滚。';
 }
 
+/**
+ * Shared refresh failure semantics: keep existing data and show an inline
+ * error when data is already present, otherwise show the full error state.
+ */
+export function describeRefreshFailure(
+	hadData: boolean,
+	message: string
+): { keepData: boolean; inlineError: string | null; fullError: string | null } {
+	if (hadData) {
+		return { keepData: true, inlineError: message, fullError: null };
+	}
+	return { keepData: false, inlineError: null, fullError: message };
+}
+
 /** Chinese message for a failed rule action; 409 is the common busy conflict. */
 export function ruleActionErrorMessage(error: unknown): string {
 	if (error instanceof ApiError) {

@@ -4,6 +4,7 @@ import type { AuditItem, SettingsExport, SettingsVersionItem } from '../api/clie
 import {
 	auditActionText,
 	auditActorLabel,
+	auditDetailsText,
 	auditObjectLabel,
 	auditResultMeta,
 	auditSourceLabel,
@@ -52,6 +53,7 @@ function audit(overrides: Partial<AuditItem> = {}): AuditItem {
 		object_id: '3',
 		result: 'success',
 		source_ip: '10.0.0.1',
+		details: null,
 		created_at: '2026-12-16T00:00:00Z',
 		...overrides
 	};
@@ -96,6 +98,10 @@ describe('audit formatting', () => {
 		expect(auditObjectLabel(audit({ object_type: 'api_token', object_id: null }))).toBe('API 令牌');
 		expect(auditSourceLabel(audit())).toBe('10.0.0.1');
 		expect(auditSourceLabel(audit({ source_ip: null }))).toBe('—');
+		expect(auditDetailsText(null)).toBe('—');
+		expect(auditDetailsText('  ')).toBe('—');
+		expect(auditDetailsText('{"username":"alice","role":"viewer"}')).toContain('"username": "alice"');
+		expect(auditDetailsText('<script>alert(1)</script>')).toBe('<script>alert(1)</script>');
 	});
 });
 

@@ -6,6 +6,7 @@
 
 	import {
 		ApiError,
+		batchSetAlertState,
 		describeApiError,
 		getAlert,
 		getAlertState,
@@ -17,7 +18,29 @@
 		type AlertState,
 		type AlertStateStatus
 	} from '$lib/api/client';
-	import { buildAlertStateRequest, triageErrorMessage } from '$lib/alerts/actions';
+	import {
+		MAX_BATCH_ALERTS,
+		batchErrorMessage,
+		batchNeedsEmptyNoteConfirm,
+		buildAlertStateRequest,
+		buildBatchStateRequest,
+		triageErrorMessage,
+		validateNote
+	} from '$lib/alerts/actions';
+	import {
+		applyStateToAlert,
+		mergeTriageStates,
+		reconcileSelectedAlertIds
+	} from '$lib/alerts/state';
+	import {
+		ALERT_COLUMN_DEFS,
+		DEFAULT_ALERT_COLUMNS,
+		alertGridTemplate,
+		loadAlertColumnPrefs,
+		saveAlertColumnPrefs,
+		type AlertColumnId,
+		type AlertColumnPrefs
+	} from '$lib/alerts/columns';
 	import {
 		activeFilterCount,
 		buildAlertListQuery,
@@ -62,6 +85,7 @@
 	} from '$lib/alerts/stream';
 	import { sessionStore } from '$lib/auth/session';
 	import AlertDrawer from '$lib/components/alerts/AlertDrawer.svelte';
+	import AlertTimeseries from '$lib/components/alerts/AlertTimeseries.svelte';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	const PAGE_SIZE = 50;
@@ -82,6 +106,7 @@
 		| 'signature_id'
 		| 'event_type'
 		| 'asset'
+		| 'asset_name'
 		| 'src_ip'
 		| 'dst_ip'
 		| 'dst_port'
@@ -115,6 +140,16 @@
 	let triageError = $state<string | null>(null);
 	let triageNotice = $state<string | null>(null);
 
+	// Batch triage selection and column preferences.
+	let selectedBatchIds = $state<string[]>([]);
+	let batchStatus = $state<AlertStateStatus>('acknowledged');
+	let batchNote = $state('');
+	let batchAssignee = $state('');
+	let batchBusy = $state(false);
+	let batchError = $state<string | null>(null);
+	let batchNotice = $state<string | null>(null);
+	let columnPrefs = $state<AlertColumnPrefs>({ ...DEFAULT_ALERT_COLUMNS });
+
 	let pendingAlerts = $state<AlertItem[]>([]);
 	let lagSkipped = $state(0);
 	let reconnectGap = $state(false);
@@ -126,6 +161,13 @@
 	let activeCount = $derived(activeFilterCount(filters));
 	let selectedIndex = $derived(
 		selectedKey ? alerts.findIndex((alert) => alertKey(alert) === selectedKey) : -1
+	);
+	let allPageSelected = $derived(
+		alerts.length > 0 && alerts.every((alert) => selectedBatchIds.includes(alert.alert_id))
+	);
+	let gridTemplate = $derived(alertGridTemplate(columnPrefs));
+	let visibleColumnCount = $derived(
+		ALERT_COLUMN_DEFS.filter((column) => columnPrefs[column.id]).length
 	);
 
 	let bannerText = $derived.by(() => {
@@ -195,6 +237,9 @@
 			focusAlertId = null;
 			filters = cloneAlertFilters(decision.filters);
 			draft = cloneAlertFilters(decision.filters);
+			selectedBatchIds = [];
+			batchError = null;
+			batchNotice = null;
 			resetDrawerSelection();
 			filterError = decision.validationError;
 			firstLoadError = null;
@@ -215,6 +260,9 @@
 		if (decision.action === 'reload') {
 			filters = cloneAlertFilters(decision.filters);
 			draft = cloneAlertFilters(decision.filters);
+			selectedBatchIds = [];
+			batchError = null;
+			batchNotice = null;
 			resetDrawerSelection();
 			if (decision.focus.error) {
 				focusAlertId = null;
@@ -277,6 +325,9 @@
 		filterError = null;
 		filters = next;
 		draft = cloneAlertFilters(next);
+		selectedBatchIds = [];
+		batchError = null;
+		batchNotice = null;
 		writeFiltersToUrl(next);
 		void loadFirstPage(next);
 	}
@@ -357,10 +408,22 @@
 			alerts = result.items;
 			nextCursor = result.next_cursor ?? null;
 			firstLoadError = null;
+			const preservedId = selectedAlert?.alert_id;
+			const nextStates = mergeTriageStates(
+				alerts,
+				triageStates,
+				preservedId ? [preservedId] : []
+			);
+			triageStates = nextStates;
+			selectedBatchIds = reconcileSelectedAlertIds(selectedBatchIds, alerts);
 			pendingAlerts = reconcilePendingAlerts(pendingAlerts, alerts);
 			if (selectedKey) {
 				const match = alerts.find((alert) => alertKey(alert) === selectedKey);
 				if (match) selectedAlert = match;
+			}
+			if (selectedAlert) {
+				const state = nextStates[selectedAlert.alert_id];
+				if (state) selectedAlert = applyStateToAlert(selectedAlert, state);
 			}
 		} catch (error) {
 			if (!isLatestRequest(current, requestId)) return;
@@ -449,6 +512,9 @@
 		if (filterError) return;
 		triageError = null;
 		triageNotice = null;
+		selectedBatchIds = [];
+		batchError = null;
+		batchNotice = null;
 		clearPendingAlerts();
 		void loadFirstPage(filters);
 	}
@@ -511,6 +577,117 @@
 		}
 	}
 
+	function setBatchSelection(alertId: string, selected: boolean): void {
+		if (selected) {
+			if (!selectedBatchIds.includes(alertId)) {
+				selectedBatchIds = [...selectedBatchIds, alertId];
+			}
+		} else {
+			selectedBatchIds = selectedBatchIds.filter((id) => id !== alertId);
+		}
+		batchError = null;
+		batchNotice = null;
+	}
+
+	function toggleAllPage(event: Event): void {
+		const checked = (event.currentTarget as HTMLInputElement).checked;
+		const pageIds = alerts.map((alert) => alert.alert_id);
+		if (checked) {
+			const next = [...selectedBatchIds];
+			for (const id of pageIds) {
+				if (!next.includes(id)) next.push(id);
+			}
+			selectedBatchIds = next;
+		} else {
+			selectedBatchIds = selectedBatchIds.filter((id) => !pageIds.includes(id));
+		}
+		batchError = null;
+		batchNotice = null;
+	}
+
+	function onBatchStatusChange(event: Event): void {
+		batchStatus = (event.currentTarget as HTMLSelectElement).value as AlertStateStatus;
+		if (batchStatus === 'open') batchAssignee = '';
+	}
+
+	function clearBatchSelection(): void {
+		selectedBatchIds = [];
+		batchError = null;
+		batchNotice = null;
+	}
+
+	function toggleColumn(id: AlertColumnId, event: Event): void {
+		const input = event.currentTarget as HTMLInputElement;
+		const next = { ...columnPrefs, [id]: input.checked };
+		if (!ALERT_COLUMN_DEFS.some((column) => next[column.id])) {
+			// Rejected: restore the DOM checkbox to match the kept preference.
+			input.checked = columnPrefs[id];
+			return;
+		}
+		columnPrefs = next;
+		if (typeof localStorage !== 'undefined') {
+			saveAlertColumnPrefs(localStorage, next);
+		}
+	}
+
+	async function submitBatchTriage(): Promise<void> {
+		if (!canWrite) {
+			batchError = readOnlyMessage;
+			return;
+		}
+		if (batchBusy) return;
+		const ids = [...selectedBatchIds];
+		if (ids.length === 0) {
+			batchError = '请先选择至少一条告警';
+			return;
+		}
+		if (ids.length > MAX_BATCH_ALERTS) {
+			batchError = `单次批量处置最多 ${MAX_BATCH_ALERTS} 条告警`;
+			return;
+		}
+		const noteValidation = batchNote.trim() ? validateNote(batchNote) : null;
+		if (noteValidation) {
+			batchError = noteValidation;
+			return;
+		}
+		if (
+			batchNeedsEmptyNoteConfirm(batchNote) &&
+			typeof confirm === 'function' &&
+			!confirm('备注留空会清空所选告警的原备注，是否继续？')
+		) {
+			return;
+		}
+		batchBusy = true;
+		batchError = null;
+		batchNotice = null;
+		try {
+			const result = await batchSetAlertState(
+				buildBatchStateRequest(ids, batchStatus, batchNote, batchAssignee)
+			);
+			let nextStates = { ...triageStates };
+			for (const item of result.items) {
+				if (!item.alert_id) continue;
+				nextStates = { ...nextStates, [item.alert_id]: item };
+				alerts = alerts.map((alert) =>
+					alert.alert_id === item.alert_id ? applyStateToAlert(alert, item) : alert
+				);
+				if (selectedAlert && selectedAlert.alert_id === item.alert_id) {
+					selectedAlert = applyStateToAlert(selectedAlert, item);
+				}
+			}
+			triageStates = nextStates;
+			batchNotice = `已批量更新 ${formatNumber(result.updated)} 条告警`;
+			batchNote = '';
+			batchAssignee = '';
+			selectedBatchIds = [];
+			await loadFirstPage(undefined, true);
+		} catch (error) {
+			batchError = batchErrorMessage(error);
+		} finally {
+			batchBusy = false;
+		}
+	}
+
 	async function performTriage(
 		alert: AlertItem,
 		status: AlertStateStatus,
@@ -535,6 +712,12 @@
 			const noteToSend = note !== undefined ? note : (current?.note ?? null);
 			const updated = await setAlertState(id, buildAlertStateRequest(status, noteToSend));
 			triageStates = { ...triageStates, [id]: updated };
+			alerts = alerts.map((item) =>
+				item.alert_id === id ? applyStateToAlert(item, updated) : item
+			);
+			if (selectedAlert && selectedAlert.alert_id === id) {
+				selectedAlert = applyStateToAlert(selectedAlert, updated);
+			}
 			triageNotice = triageNoticeLabel(status);
 			await loadFirstPage(undefined, true);
 			return true;
@@ -586,6 +769,9 @@
 
 	onMount(() => {
 		window.addEventListener('keydown', handleKeydown);
+		if (typeof localStorage !== 'undefined') {
+			columnPrefs = loadAlertColumnPrefs(localStorage);
+		}
 
 		const stream = createAlertStream({
 			url: ALERT_STREAM_URL,
@@ -655,6 +841,29 @@
 				{streamStatusLabel[streamStatus]}
 			</span>
 			<span class="text-xs text-slate-500">已加载 {formatNumber(alerts.length)} 条</span>
+			<details class="relative">
+				<summary
+					class="cursor-pointer list-none rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50"
+				>
+					列显示
+				</summary>
+				<div
+					class="absolute right-0 z-20 mt-1 w-44 space-y-1 rounded-md border border-slate-200 bg-white p-2 shadow-lg"
+				>
+					<p class="px-1 pb-1 text-[11px] font-medium text-slate-500">显示列（本地记忆）</p>
+					{#each ALERT_COLUMN_DEFS as column (column.id)}
+						<label class="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-xs text-slate-600 hover:bg-slate-50">
+							<input
+								type="checkbox"
+								checked={columnPrefs[column.id]}
+								disabled={columnPrefs[column.id] && visibleColumnCount <= 1}
+								onchange={(event) => toggleColumn(column.id, event)}
+							/>
+							<span>{column.label}</span>
+						</label>
+					{/each}
+				</div>
+			</details>
 			<button
 				type="button"
 				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
@@ -787,6 +996,18 @@
 			</label>
 
 			<label class="block min-w-0 text-xs">
+				<span class="text-slate-500">精确资产名（asset_name，不拆逗号）</span>
+				<input
+					type="text"
+					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					placeholder="完全匹配 src_asset/dst_asset（可含逗号）"
+					value={draft.asset_name}
+					oninput={(event) => onTextFilterInput('asset_name', event)}
+					onkeydown={handleFilterKeydown}
+				/>
+			</label>
+
+			<label class="block min-w-0 text-xs">
 				<span class="text-slate-500">签名 ID</span>
 				<input
 					type="text"
@@ -845,6 +1066,25 @@
 					oninput={(event) => onTextFilterInput('asset_group', event)}
 					onkeydown={handleFilterKeydown}
 				/>
+			</label>
+
+			<label class="block min-w-0 text-xs">
+				<span class="text-slate-500">处置状态（status）</span>
+				<select
+					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					value={draft.status}
+					onchange={(event) => {
+						draft.status = (event.currentTarget as HTMLSelectElement).value;
+						applyNow();
+					}}
+				>
+					<option value="">全部</option>
+					<option value="open">待处理（open，含未处置）</option>
+					<option value="untriaged">未处置（untriaged）</option>
+					<option value="acknowledged">已确认（acknowledged）</option>
+					<option value="closed">已关闭（closed）</option>
+					<option value="false_positive">误报（false_positive）</option>
+				</select>
 			</label>
 		</div>
 
@@ -913,6 +1153,8 @@
 		{/if}
 	</section>
 
+	<AlertTimeseries {filters} />
+
 	<!-- List -->
 	{#if loading}
 		<div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
@@ -949,7 +1191,7 @@
 				重试
 			</button>
 		</div>
-	{:else if alerts.length === 0}
+	{:else if alerts.length === 0 && !nextCursor}
 		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center shadow-sm">
 			{#if hasActiveFilters(filters)}
 				<p class="text-sm font-medium text-slate-700">没有符合筛选条件的告警</p>
@@ -966,23 +1208,144 @@
 				<p class="mt-1 text-xs text-slate-500">当前时间窗口内没有匹配的告警记录。</p>
 			{/if}
 		</div>
+	{:else if alerts.length === 0}
+		<div class="rounded-lg border border-slate-200 bg-white p-6 text-center shadow-sm">
+			<p class="text-sm font-medium text-slate-700">当前页没有匹配的告警</p>
+			<p class="mt-1 text-xs text-slate-500">状态筛选需要分批扫描，可继续加载后续记录。</p>
+			{#if loadMoreError}
+				<div
+					class="mx-auto mt-3 flex max-w-xl flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-left text-xs text-red-800"
+					role="alert"
+				>
+					<p class="break-words">加载更多失败：{loadMoreError}</p>
+					<button
+						type="button"
+						class="rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60"
+						onclick={() => void loadMore()}
+						disabled={loadingMore}
+					>
+						{loadingMore ? '重试中…' : '重试加载更多'}
+					</button>
+				</div>
+			{:else}
+				<button
+					type="button"
+					class="mt-3 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+					onclick={() => void loadMore()}
+					disabled={loadingMore}
+				>
+					{loadingMore ? '扫描中…' : '继续加载'}
+				</button>
+			{/if}
+		</div>
 	{:else}
+		<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
+			<div class="flex flex-wrap items-center gap-2 text-xs">
+				<label class="inline-flex cursor-pointer items-center gap-1.5 text-slate-600">
+					<input
+						type="checkbox"
+						class="h-3.5 w-3.5"
+						checked={allPageSelected}
+						onchange={toggleAllPage}
+					/>
+					<span>全选当前页</span>
+				</label>
+				<span class="text-slate-500">已选 {formatNumber(selectedBatchIds.length)} 条</span>
+				{#if selectedBatchIds.length > 0}
+					<button
+						type="button"
+						class="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+						onclick={clearBatchSelection}
+					>
+						清空选择
+					</button>
+				{/if}
+			</div>
+			{#if canWrite}
+				<div class="flex flex-wrap items-center gap-1.5">
+					<select
+						class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
+						value={batchStatus}
+						onchange={onBatchStatusChange}
+						aria-label="批量处置状态"
+					>
+						<option value="acknowledged">已确认</option>
+						<option value="closed">已关闭</option>
+						<option value="false_positive">标记为误报</option>
+						<option value="open">重新打开</option>
+					</select>
+					<input
+						type="text"
+						class="w-36 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:bg-slate-50 disabled:text-slate-400"
+						placeholder={batchStatus === 'open' ? '重新打开不指定负责人' : '负责人用户 ID（可选）'}
+						aria-label="批量处置负责人"
+						bind:value={batchAssignee}
+						disabled={batchStatus === 'open'}
+					/>
+					<input
+						type="text"
+						class="w-48 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
+						placeholder="备注（可选，留空将清空原备注）"
+						aria-label="批量处置备注"
+						bind:value={batchNote}
+					/>
+					<button
+						type="button"
+						class="rounded-md bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+						disabled={batchBusy || selectedBatchIds.length === 0}
+						onclick={() => void submitBatchTriage()}
+					>
+						{batchBusy ? '批量处置中…' : `批量处置（${selectedBatchIds.length}）`}
+					</button>
+				</div>
+			{:else}
+				<span class="text-[11px] text-slate-400">只读账号不可批量处置</span>
+			{/if}
+		</div>
+
+		{#if batchError || batchNotice}
+			<div
+				class="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs {batchError
+					? 'border-red-200 bg-red-50 text-red-700'
+					: 'border-emerald-200 bg-emerald-50 text-emerald-700'}"
+				role={batchError ? 'alert' : 'status'}
+			>
+				<span class="break-words">{batchError ?? batchNotice}</span>
+				<button
+					type="button"
+					class="rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+					onclick={() => {
+						batchError = null;
+						batchNotice = null;
+					}}
+				>
+					关闭
+				</button>
+			</div>
+		{/if}
+
 		<div class="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
 			<div
 				data-testid="alerts-list-columns"
-				class="hidden border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-500 md:grid md:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,170px)_76px] md:gap-3 xl:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,240px)_72px_76px]"
+				class="hidden items-center border-b border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-[11px] font-medium uppercase tracking-wide text-slate-500 md:grid md:gap-3"
+				style="grid-template-columns: {gridTemplate}"
 			>
-				<span data-column="time">时间</span>
-				<span data-column="severity">级别</span>
-				<span data-column="signature">签名</span>
-				<span
-					data-column="count"
-					title={ALERT_COUNT_HINT}
-					aria-label={`告警次数：${ALERT_COUNT_HINT}`}>告警次数</span
-				>
-				<span data-column="endpoints">源 → 目的</span>
-				<span data-column="protocol" class="hidden xl:block">协议</span>
-				<span data-column="status">确认状态</span>
+				{#if columnPrefs.time}<span data-column="time">时间</span>{/if}
+				{#if columnPrefs.severity}<span data-column="severity">级别</span>{/if}
+				{#if columnPrefs.signature}<span data-column="signature">签名</span>{/if}
+				{#if columnPrefs.count}
+					<span
+						data-column="count"
+						title={ALERT_COUNT_HINT}
+						aria-label={`告警次数：${ALERT_COUNT_HINT}`}>告警次数</span
+					>
+				{/if}
+				{#if columnPrefs.endpoints}<span data-column="endpoints">源 → 目的</span>{/if}
+				{#if columnPrefs.protocol}
+					<span data-column="protocol" class="hidden xl:block">协议</span>
+				{/if}
+				{#if columnPrefs.status}<span data-column="status">确认状态</span>{/if}
+				{#if columnPrefs.assignee}<span data-column="assignee">负责人 / 更新时间</span>{/if}
 			</div>
 
 			<ul class="divide-y divide-slate-100">
@@ -994,96 +1357,159 @@
 						resolveTriageStatus(stateInfo?.status, alert.triage_status)
 					)}
 					{@const countLabel = alertCountLabel(alert.alert_count)}
-					<li>
+					{@const triageUpdated = alert.triage_updated_at ?? stateInfo?.updated_at ?? null}
+					{@const assignee = alert.assignee_id ?? stateInfo?.assignee_id ?? null}
+					{@const batchSelected = selectedBatchIds.includes(alert.alert_id)}
+					<li
+						class="flex min-w-0 items-start gap-2 px-3 py-2 transition-colors {selected
+							? 'bg-sky-50/80 ring-1 ring-inset ring-sky-100'
+							: 'hover:bg-slate-50'}"
+					>
+						<input
+							type="checkbox"
+							class="mt-1 h-3.5 w-3.5 shrink-0"
+							aria-label={`选择告警 ${alert.signature}`}
+							checked={batchSelected}
+							onchange={(event) =>
+								setBatchSelection(
+									alert.alert_id,
+									(event.currentTarget as HTMLInputElement).checked
+								)}
+						/>
 						<button
 							type="button"
-							class="grid w-full min-w-0 gap-1 px-3 py-2 text-left text-sm transition-colors md:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,170px)_76px] md:items-center md:gap-3 xl:grid-cols-[150px_56px_minmax(0,1fr)_56px_minmax(0,240px)_72px_76px] {selected
-								? 'bg-sky-50/80 ring-1 ring-inset ring-sky-100'
-								: 'hover:bg-slate-50'}"
+							class="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-left text-sm md:grid md:items-center md:gap-3"
+							style="grid-template-columns: {gridTemplate}"
 							aria-current={selected ? 'true' : undefined}
 							onclick={() => openAlert(alert)}
 						>
-							<span data-column="time" class="hidden font-mono text-xs text-slate-500 md:block">
-								{formatTimestamp(alert.ts)}
-							</span>
-
-							<span data-column="severity" class="flex w-fit flex-wrap items-center gap-1">
+							{#if columnPrefs.time}
 								<span
-									class="rounded-full px-2 py-0.5 text-[11px] font-medium {severityBadge(
-										alert.severity
-									).className}"
+									data-column="time"
+									class="hidden font-mono text-xs text-slate-500 md:block"
 								>
-									{severityBadge(alert.severity).label}
+									{formatTimestamp(alert.ts)}
 								</span>
-							</span>
+							{/if}
 
-							<div data-column="signature" class="min-w-0">
-								<p class="break-words text-slate-900">
-									{signatureLabel(alert.signature, alert.signature_zh)}
-								</p>
-								<p
-									data-testid="alert-mobile-summary"
-									class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 md:hidden"
+							{#if columnPrefs.severity}
+								<span
+									data-column="severity"
+									class="flex w-fit shrink-0 flex-wrap items-center gap-1"
 								>
-									<span class="font-mono">{formatTimestamp(alert.ts)}</span>
-									<span class="break-all font-mono">
-										{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
-									</span>
-									<span>{protocolLabel(alert)}</span>
-									<span data-testid="alert-mobile-count" title={ALERT_COUNT_HINT}
-										>告警次数 {countLabel}</span
+									<span
+										class="rounded-full px-2 py-0.5 text-[11px] font-medium {severityBadge(
+											alert.severity
+										).className}"
 									>
+										{severityBadge(alert.severity).label}
+									</span>
+								</span>
+							{/if}
+
+							{#if columnPrefs.signature}
+								<div data-column="signature" class="min-w-0">
+									<p class="break-words text-slate-900">
+										{signatureLabel(alert.signature, alert.signature_zh)}
+									</p>
+									<p
+										data-testid="alert-mobile-summary"
+										class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 md:hidden"
+									>
+										{#if columnPrefs.time}
+											<span class="font-mono">{formatTimestamp(alert.ts)}</span>
+										{/if}
+										{#if columnPrefs.endpoints}
+											<span class="break-all font-mono">
+												{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
+											</span>
+										{/if}
+										{#if columnPrefs.protocol}
+											<span>{protocolLabel(alert)}</span>
+										{/if}
+										{#if columnPrefs.count}
+											<span data-testid="alert-mobile-count" title={ALERT_COUNT_HINT}
+												>告警次数 {countLabel}</span
+											>
+										{/if}
+										<span
+											data-testid="alert-mobile-status"
+											class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {statusMeta.className}"
+										>
+											{statusMeta.label}
+										</span>
+										{#if columnPrefs.assignee}
+											<span>
+												{assignee ?? '—'}
+												{#if triageUpdated}· {formatTimestamp(triageUpdated)}{/if}
+											</span>
+										{/if}
+									</p>
+								</div>
+							{/if}
+
+							{#if columnPrefs.count}
+								<span
+									data-column="count"
+									title={ALERT_COUNT_HINT}
+									class="hidden truncate font-mono text-xs text-slate-600 md:block"
+								>
+									{countLabel}
+								</span>
+							{/if}
+
+							{#if columnPrefs.endpoints}
+								<div data-column="endpoints" class="hidden min-w-0 md:block">
+									<p class="truncate font-mono text-xs text-slate-600">
+										{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
+									</p>
+									<p class="truncate text-[11px] text-slate-400">
+										{#if alert.event_type && alert.sensor_id}
+											{eventTypeLabel(alert.event_type)} · sensor {alert.sensor_id}
+										{:else if alert.event_type}
+											{eventTypeLabel(alert.event_type)}
+										{:else if alert.sensor_id}
+											sensor {alert.sensor_id}
+										{/if}
+									</p>
+								</div>
+							{/if}
+
+							{#if columnPrefs.protocol}
+								<span
+									data-column="protocol"
+									class="hidden truncate text-xs text-slate-500 xl:block"
+								>
+									{protocolLabel(alert)}
+								</span>
+							{/if}
+
+							{#if columnPrefs.status}
+								<span data-column="status" class="hidden w-fit md:flex">
 									<span
 										class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {statusMeta.className}"
 									>
 										{statusMeta.label}
 									</span>
-								</p>
-							</div>
-
-							<span
-								data-column="count"
-								title={ALERT_COUNT_HINT}
-								class="hidden truncate font-mono text-xs text-slate-600 md:block"
-							>
-								{countLabel}
-							</span>
-
-							<div data-column="endpoints" class="hidden min-w-0 md:block">
-								<p class="truncate font-mono text-xs text-slate-600">
-									{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
-								</p>
-								<p class="truncate text-[11px] text-slate-400">
-									{#if alert.event_type && alert.sensor_id}
-										{eventTypeLabel(alert.event_type)} · sensor {alert.sensor_id}
-									{:else if alert.event_type}
-										{eventTypeLabel(alert.event_type)}
-									{:else if alert.sensor_id}
-										sensor {alert.sensor_id}
-									{/if}
-								</p>
-							</div>
-
-							<span
-								data-column="protocol"
-								class="hidden truncate text-xs text-slate-500 xl:block"
-							>
-								{protocolLabel(alert)}
-							</span>
-
-							<span data-column="status" class="hidden w-fit md:flex">
-								<span
-									class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {statusMeta.className}"
-								>
-									{statusMeta.label}
 								</span>
-							</span>
+							{/if}
+
+							{#if columnPrefs.assignee}
+								<span
+									data-column="assignee"
+									class="hidden min-w-0 truncate text-[11px] text-slate-500 md:block"
+								>
+									{assignee ?? '—'}
+									{#if triageUpdated}
+										· {formatTimestamp(triageUpdated)}
+									{/if}
+								</span>
+							{/if}
 						</button>
 					</li>
 				{/each}
 			</ul>
 		</div>
-
 		{#if loadMoreError}
 			<div
 				class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"

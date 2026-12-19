@@ -33,6 +33,8 @@ pub struct AuditItem {
     pub result: Option<String>,
     /// Peer address, or `cli` for local commands.
     pub source_ip: Option<String>,
+    /// Optional JSON details (non-secret context); `null` when absent.
+    pub details: Option<String>,
     /// When it happened, RFC 3339.
     pub created_at: String,
 }
@@ -80,8 +82,8 @@ pub async fn list_audit(
         .transpose()?;
 
     let mut sql = String::from(
-        "SELECT id, actor_id, action, object_type, object_id, result, source_ip, created_at \
-         FROM audit_log WHERE 1 = 1",
+        "SELECT id, actor_id, action, object_type, object_id, result, source_ip, details, \
+         created_at FROM audit_log WHERE 1 = 1",
     );
     if cursor.is_some() {
         sql.push_str(" AND (created_at, id) < (?, ?)");
@@ -144,6 +146,7 @@ fn audit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AuditItem, ApiError> 
         object_id: optional("object_id")?,
         result: optional("result")?,
         source_ip: optional("source_ip")?,
+        details: optional("details")?,
         created_at: text("created_at")?,
     })
 }

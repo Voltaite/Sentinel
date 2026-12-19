@@ -24,11 +24,12 @@ Sentinel 不启动 Suricata：生产由打包的 `suricata.service` 直接运行
 | `{{disable_promisc}}` | `capture.promisc`（取反） | `no`（即开启 promisc） |
 | `{{eve_socket}}` | `suricata.eve_socket` | `/run/sentinel/eve.sock` |
 | `{{command_socket}}` | `suricata.command_socket` | `/var/run/suricata/suricata-command.socket` |
-| `{{ring_dir}}` | `capture.ring_dir` | `/var/lib/sentinel/pcap/ring` |
+| `{{ring_dir}}` | `pcap.ring_dir`，未设置时 `capture.ring_dir` | `/var/lib/sentinel/pcap/ring` |
 | `{{rule_dir}}` | `rules.rules_dir` 下的 `current` | `<rules.rules_dir>/current` |
 | `{{log_dir}}` | `paths.log_dir` 下的 `suricata-log` | `<paths.log_dir>/suricata-log` |
 | `{{stats_interval}}` | 渲染参数 `--stats-interval` | `10` |
 | `{{home_net}}` | `sensor.home_net` | 逗号分隔的三个 RFC 1918 网段 |
+| `{{pcap_log_block}}` | `pcap.mode`/`ring_dir`/`ring_file_bytes`/`ring_max_files` | 按有效模式生成 `pcap-log` 输出块或省略 |
 
 `default-log-dir` 指向 `paths.log_dir` 下的 `suricata-log`，渲染时会创建该目录
 （Suricata 在目录不存在时拒绝启动）；`suricata -T` 校验时会再用 `-l` 指到 staging
@@ -47,7 +48,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 # 指定输出和引擎
 sentinel capture render --out /tmp/suricata.yaml --engine af-packet
 
-# 临时覆盖抓包参数（dev 脚本用它）
+# 临时覆盖抓包参数（dev 脚本用它；--ring-dir 覆盖解析后的 pcap ring 目录）
 sentinel capture render --out /tmp/s.yaml --threads 3 --promisc no \
     --ring-dir /tmp/ring --rule-dir /tmp/rules
 ```
@@ -107,13 +108,25 @@ trying)`）。因此先起 `sentinel serve`（它负责创建并监听 socket）
 Suricata 也可以反过来——Suricata 会等 Sentinel 出现。`sentinel` 退出时会
 删除 socket，Suricata 继续重试，不会丢配置。
 
-`pcap-log` 用 `conditional: alerts` 只在告警时写 ring 目录，`mode: multi`
-下一个 worker 一个文件，文件名取 `sentinel-alert-%n-%t.pcap`：`%n` 是
-worker 编号、`%t` 是文件开始的 Unix 时间戳。ring buffer 模式下 `%n` 和
+`{{pcap_log_block}}` 按 `[pcap]` 的有效模式渲染（显式 `mode` 优先；旧配置
+`enabled=false` → `off`、`full_capture_ring=true` → `all`、否则 `alerts`）：
+
+- `mode = "alerts"`：保留 `conditional: alerts`，只在告警时写 ring 目录；
+- `mode = "all"`：去掉 `conditional: alerts`，全流量写入 ring 目录，Sentinel 的
+  留存任务（仅 `all` 模式）按 `retention_days`/`ring_budget_bytes`/磁盘水位清理旧
+  文件；当前每个 worker 最新的文件与 120 秒内修改过的文件受保护不删；
+- `mode = "off"`：模板不渲染 `pcap-log` 输出块，Suricata 不写 ring，Sentinel 也
+  不启动提取与留存任务。
+
+`mode: multi` 下一个 worker 一个文件，文件名取 `sentinel-alert-%n-%t.pcap`：
+`%n` 是 worker 编号、`%t` 是文件开始的 Unix 时间戳。ring buffer 模式下 `%n` 和
 `%t` 都允许（只有 `%i`，即线程 id，会被拒绝）；把 worker 编号放进文件名，
-多个 worker 在同一秒开始写时也不会互相覆盖/截断。容量按 PLAN §6.1 的预算：
-`limit: 128 MiB`、`max-files: 32`，即 2 个 worker 约 8 GiB 上限，而不是旧
-模板的 256 MiB × 2000。
+多个 worker 在同一秒开始写时也不会互相覆盖/截断。`limit` 取
+`pcap.ring_file_bytes`（按字节渲染，Suricata 8 最小 4 MiB / 4194304），
+`max-files` 取 `pcap.ring_max_files`（默认 32）；默认 128 MiB × 32 × 2 worker
+约 8 GiB 上限，与 `pcap.ring_budget_bytes` 默认值一致。配置校验要求
+`ring_file_bytes * ring_max_files <= ring_budget_bytes`，`ring_file_bytes >= 4 MiB`。
+`suricata -T` 校验三种模式渲染后的 YAML 均需可加载（`off` 模式不含 `pcap-log`）。
 
 EVE 类型包含 `alert/flow/http/dns/tls/anomaly/stats`。规则 metadata 必须嵌
 在 alert 类型里面：

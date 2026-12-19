@@ -181,7 +181,8 @@
 				· 令牌明文只在创建响应中出现一次，数据库只保存哈希；关闭提示或离开页面后无法再次查看。
 			</li>
 			<li>
-				· 本地用户管理没有 HTTP 接口，只能通过 CLI 操作：<code class="font-mono">sentinel user add/reset/...</code>。
+				· 用户管理见“用户”标签页（<code class="font-mono">/api/v1/users</code>，仅管理员）；本机 CLI 仍可用
+				<code class="font-mono">sentinel user add/reset/...</code> 做初始化与应急。
 			</li>
 			<li>
 				· read scope 令牌即使属于 admin 也按 viewer 处理；write scope 仍受账号角色限制。

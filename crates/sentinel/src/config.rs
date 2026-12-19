@@ -67,8 +67,8 @@ pub const DEFAULT_LOG_DIR: &str = "/var/log/sentinel";
 pub const DEFAULT_RUN_DIR: &str = "/run/sentinel";
 /// Default PCAP root (PLAN.md §7.3 places `ring/` and `flows/` below it).
 pub const DEFAULT_PCAP_DIR: &str = "/var/lib/sentinel/pcap";
-/// Full-flow PCAP extraction is on by default; the extraction itself lands in
-/// the next slice, this switch only gates it.
+/// Legacy PCAP enable switch; on by default (with `mode` absent this maps to
+/// `alerts`).
 pub const DEFAULT_PCAP_ENABLED: bool = true;
 /// Default directory for extracted per-flow captures.
 pub const DEFAULT_PCAP_FLOWS_DIR: &str = "/var/lib/sentinel/pcap/flows";
@@ -87,6 +87,15 @@ pub const DEFAULT_PCAP_EXTRACT_AFTER_SEC: u32 = 60;
 /// A full-traffic PCAP ring is off by default; only alert-triggered captures
 /// are written unless the operator asks for everything.
 pub const DEFAULT_PCAP_FULL_CAPTURE_RING: bool = false;
+/// Default per-file size limit for the Suricata `pcap-log` ring (128 MiB).
+pub const DEFAULT_PCAP_RING_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Suricata `pcap-log.limit` minimum accepted by Suricata 8 (4 MiB).
+pub const MIN_PCAP_RING_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Default number of files Suricata keeps per pcap-log worker (32).
+pub const DEFAULT_PCAP_RING_MAX_FILES: u32 = 32;
+/// Default total retention budget for the ring directory (8 GiB: 128 MiB x
+/// 32 files x 2 workers by default).
+pub const DEFAULT_PCAP_RING_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Syslog forwarding is off by default.
 pub const DEFAULT_SYSLOG_ENABLED: bool = false;
 /// Default syslog collector host, used only when forwarding is enabled.
@@ -256,7 +265,7 @@ pub struct Config {
     pub capture: CaptureConfig,
     /// EVE consumption and ingest queue settings.
     pub ingest: IngestConfig,
-    /// Per-flow PCAP extraction (configuration only until the next slice).
+    /// Per-flow PCAP extraction, ring capture mode and retention budgets.
     pub pcap: PcapConfig,
     /// Alert forwarding to a remote syslog collector.
     pub syslog: SyslogConfig,
@@ -364,7 +373,8 @@ pub struct CaptureConfig {
     pub threads: u32,
     /// Put the interface into promiscuous mode.
     pub promisc: bool,
-    /// Suricata `pcap-log` ring directory for alert-triggered captures.
+    /// Suricata `pcap-log` ring directory (alert-triggered or full, depending
+    /// on `[pcap].mode`).
     pub ring_dir: PathBuf,
 }
 
@@ -406,16 +416,57 @@ impl Default for IngestConfig {
     }
 }
 
-/// Per-flow PCAP extraction (PLAN.md §7.3). These keys are validated and
-/// exposed from P2 on; the extraction pipeline that consumes them lands in the
-/// next slice, so nothing reads them yet.
+/// What the PCAP ring captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PcapMode {
+    /// Only alert-triggered captures (`pcap-log conditional: alerts`).
+    Alerts,
+    /// Capture all traffic into the ring (`pcap-log` without conditional).
+    All,
+    /// Disable the PCAP ring and extraction entirely.
+    Off,
+}
+
+impl PcapMode {
+    /// Stable string used in configuration, logs and the API.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PcapMode::Alerts => "alerts",
+            PcapMode::All => "all",
+            PcapMode::Off => "off",
+        }
+    }
+
+    /// Parse the three accepted spellings.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "alerts" => Some(PcapMode::Alerts),
+            "all" => Some(PcapMode::All),
+            "off" => Some(PcapMode::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Per-flow PCAP extraction and ring retention (PLAN.md §7.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct PcapConfig {
-    /// Turn per-flow extraction on. Off leaves `pcap_ref` empty.
+    /// Canonical capture mode: `alerts`, `all` or `off`. When present it takes
+    /// precedence over the legacy `enabled`/`full_capture_ring` flags; when
+    /// absent (old configurations) `enabled = false` maps to `off`,
+    /// `full_capture_ring = true` maps to `all`, and everything else maps to
+    /// `alerts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PcapMode>,
+    /// Legacy switch: turn PCAP extraction on. Kept for compatibility; ignored
+    /// for mode resolution when `mode` is explicitly set.
     pub enabled: bool,
-    /// Directory with the alert-triggered ring. `None` reuses
-    /// `capture.ring_dir`, so the ring has a single source of truth.
+    /// Directory with the ring. `None` reuses `capture.ring_dir`, so the ring
+    /// has a single source of truth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ring_dir: Option<PathBuf>,
     /// Directory for extracted per-flow captures. An absolute path is
@@ -423,7 +474,7 @@ pub struct PcapConfig {
     /// directory when the extractor builds paths (new `pcap.path` rows store
     /// the absolute result).
     pub flows_dir: PathBuf,
-    /// Delete extracted captures older than this many days.
+    /// Delete extracted captures and ring files older than this many days.
     pub retention_days: u32,
     /// Total size budget for `flows_dir`, in bytes.
     pub max_bytes: u64,
@@ -436,13 +487,22 @@ pub struct PcapConfig {
     pub extract_before_sec: u32,
     /// Seconds of context kept after the trigger packet.
     pub extract_after_sec: u32,
-    /// Write a full-traffic ring instead of only alert-triggered captures.
+    /// Legacy full-ring switch: `true` maps to `all` when `mode` is absent.
+    /// Kept in sync by settings writes; ignored for mode resolution when
+    /// `mode` is explicitly set.
     pub full_capture_ring: bool,
+    /// Per-file size limit rendered into Suricata `pcap-log.limit`, in bytes.
+    pub ring_file_bytes: u64,
+    /// Number of ring files Suricata keeps per worker (`pcap-log.max-files`).
+    pub ring_max_files: u32,
+    /// Total retention budget for the ring directory, in bytes.
+    pub ring_budget_bytes: u64,
 }
 
 impl Default for PcapConfig {
     fn default() -> Self {
         Self {
+            mode: None,
             enabled: DEFAULT_PCAP_ENABLED,
             ring_dir: None,
             flows_dir: PathBuf::from(DEFAULT_PCAP_FLOWS_DIR),
@@ -453,6 +513,9 @@ impl Default for PcapConfig {
             extract_before_sec: DEFAULT_PCAP_EXTRACT_BEFORE_SEC,
             extract_after_sec: DEFAULT_PCAP_EXTRACT_AFTER_SEC,
             full_capture_ring: DEFAULT_PCAP_FULL_CAPTURE_RING,
+            ring_file_bytes: DEFAULT_PCAP_RING_FILE_BYTES,
+            ring_max_files: DEFAULT_PCAP_RING_MAX_FILES,
+            ring_budget_bytes: DEFAULT_PCAP_RING_BUDGET_BYTES,
         }
     }
 }
@@ -463,6 +526,23 @@ impl PcapConfig {
     #[must_use]
     pub fn resolved_ring_dir<'a>(&'a self, capture: &'a CaptureConfig) -> &'a Path {
         self.ring_dir.as_deref().unwrap_or(&capture.ring_dir)
+    }
+
+    /// Effective capture mode, applying the documented precedence: explicit
+    /// `mode` wins; otherwise legacy `enabled = false` is `off`,
+    /// `full_capture_ring = true` is `all`, and the fallback is `alerts`.
+    #[must_use]
+    pub fn effective_mode(&self) -> PcapMode {
+        if let Some(mode) = self.mode {
+            return mode;
+        }
+        if !self.enabled {
+            PcapMode::Off
+        } else if self.full_capture_ring {
+            PcapMode::All
+        } else {
+            PcapMode::Alerts
+        }
     }
 }
 
@@ -1279,6 +1359,33 @@ impl Config {
                     .to_owned(),
             );
         }
+        if self.pcap.ring_file_bytes < MIN_PCAP_RING_FILE_BYTES {
+            problems.push(format!(
+                "pcap.ring_file_bytes: must be at least {MIN_PCAP_RING_FILE_BYTES} (Suricata pcap-log limit minimum)"
+            ));
+        }
+        if self.pcap.ring_max_files == 0 {
+            problems.push("pcap.ring_max_files: must be greater than 0".to_owned());
+        }
+        if self.pcap.ring_budget_bytes == 0 {
+            problems.push("pcap.ring_budget_bytes: must be greater than 0".to_owned());
+        }
+        let ring_capacity =
+            u128::from(self.pcap.ring_file_bytes) * u128::from(self.pcap.ring_max_files);
+        if ring_capacity > u128::from(self.pcap.ring_budget_bytes) {
+            problems.push(format!(
+                "pcap.ring_budget_bytes: must be at least pcap.ring_file_bytes * pcap.ring_max_files ({ring_capacity})"
+            ));
+        }
+        let resolved_ring = self.pcap.resolved_ring_dir(&self.capture);
+        if resolved_ring == Path::new("/") {
+            problems.push("pcap.ring_dir: must not be the filesystem root".to_owned());
+        }
+        if self.pcap.flows_dir.as_path() == resolved_ring {
+            problems.push(
+                "pcap.ring_dir: must not equal pcap.flows_dir (resolved ring directory)".to_owned(),
+            );
+        }
         if !(self.pcap.disk_high_watermark > 0.0 && self.pcap.disk_high_watermark <= 1.0) {
             problems.push(format!(
                 "pcap.disk_high_watermark: {} must be in (0.0, 1.0]",
@@ -1884,6 +1991,8 @@ mod tests {
     #[test]
     fn pcap_defaults_and_validation() {
         let pcap = Config::default().pcap;
+        assert_eq!(pcap.mode, None, "default omits explicit mode");
+        assert_eq!(pcap.effective_mode(), PcapMode::Alerts);
         assert!(pcap.enabled);
         assert!(pcap.ring_dir.is_none(), "the ring reuses capture.ring_dir");
         assert_eq!(pcap.retention_days, 90);
@@ -1893,6 +2002,9 @@ mod tests {
         assert_eq!(pcap.extract_before_sec, 60);
         assert_eq!(pcap.extract_after_sec, 60);
         assert!(!pcap.full_capture_ring);
+        assert_eq!(pcap.ring_file_bytes, 128 * 1024 * 1024);
+        assert_eq!(pcap.ring_max_files, 32);
+        assert_eq!(pcap.ring_budget_bytes, 8 * 1024 * 1024 * 1024);
 
         // The ring follows `capture.ring_dir` until `pcap.ring_dir` overrides.
         let mut config = Config::default();
@@ -1907,6 +2019,9 @@ mod tests {
             "[pcap]\nflows_dir = \"\"\n",
             "[pcap]\ndisk_high_watermark = 0.0\n",
             "[pcap]\ndisk_high_watermark = 1.5\n",
+            "[pcap]\nring_file_bytes = 0\n",
+            "[pcap]\nring_max_files = 0\n",
+            "[pcap]\nring_budget_bytes = 0\n",
         ] {
             let err = Config::from_toml_str(snippet).unwrap_err();
             assert!(
@@ -1920,10 +2035,79 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("per_flow_max_bytes"), "{err}");
 
+        // Present/absent [pcap] sections deserialize to the same defaults.
+        let empty = Config::from_toml_str("").unwrap();
+        let empty_pcap_table = Config::from_toml_str("[pcap]\n").unwrap();
+        assert_eq!(empty, Config::default());
+        assert_eq!(empty_pcap_table, Config::default());
+        assert_eq!(empty_pcap_table.pcap.mode, None);
+        let round_tripped = Config::from_toml_str(&empty.to_toml_string().unwrap()).unwrap();
+        assert_eq!(round_tripped, Config::default());
+
         // A partial table keeps the other defaults.
         let config = Config::from_toml_str("[pcap]\nenabled = false\n").unwrap();
         assert!(!config.pcap.enabled);
+        assert_eq!(
+            config.pcap.mode, None,
+            "legacy configs have no explicit mode"
+        );
+        assert_eq!(config.pcap.effective_mode(), PcapMode::Off);
         assert_eq!(config.pcap.flows_dir, PathBuf::from(DEFAULT_PCAP_FLOWS_DIR));
+
+        // Legacy flags map to the effective mode; explicit mode wins.
+        let legacy_full = Config::from_toml_str("[pcap]\nfull_capture_ring = true\n").unwrap();
+        assert_eq!(legacy_full.pcap.effective_mode(), PcapMode::All);
+        let legacy_off =
+            Config::from_toml_str("[pcap]\nenabled = false\nfull_capture_ring = true\n").unwrap();
+        assert_eq!(legacy_off.pcap.effective_mode(), PcapMode::Off);
+        let explicit = Config::from_toml_str(
+            "[pcap]\nmode = \"all\"\nenabled = false\nfull_capture_ring = false\n",
+        )
+        .unwrap();
+        assert_eq!(explicit.pcap.effective_mode(), PcapMode::All);
+        for (text, expected) in [
+            ("alerts", PcapMode::Alerts),
+            ("all", PcapMode::All),
+            ("off", PcapMode::Off),
+        ] {
+            let config = Config::from_toml_str(&format!("[pcap]\nmode = \"{text}\"\n")).unwrap();
+            assert_eq!(config.pcap.mode, Some(expected));
+            assert_eq!(expected.as_str(), text);
+        }
+        assert!(Config::from_toml_str("[pcap]\nmode = \"bogus\"\n").is_err());
+
+        // The rendered ring file size x file count must fit the ring budget.
+        let too_small = Config::from_toml_str("[pcap]\nring_file_bytes = 1048576\n").unwrap_err();
+        assert!(
+            too_small.to_string().contains("ring_file_bytes"),
+            "{too_small}"
+        );
+        let over = Config::from_toml_str(
+            "[pcap]\nring_file_bytes = 4194304\nring_max_files = 32\nring_budget_bytes = 4194304\n",
+        )
+        .unwrap_err();
+        assert!(over.to_string().contains("ring_budget_bytes"), "{over}");
+        let fits = Config::from_toml_str(
+            "[pcap]\nring_file_bytes = 4194304\nring_max_files = 32\nring_budget_bytes = 134217728\n",
+        )
+        .unwrap();
+        assert_eq!(fits.pcap.ring_budget_bytes, 134_217_728);
+
+        // ring_dir must not be the filesystem root or equal flows_dir.
+        let root = Config::from_toml_str("[pcap]\nring_dir = \"/\"\n").unwrap_err();
+        assert!(root.to_string().contains("pcap.ring_dir"), "{root}");
+        let overlap = Config::from_toml_str(
+            "[pcap]\nflows_dir = \"/var/lib/sentinel/pcap/same\"\nring_dir = \"/var/lib/sentinel/pcap/same\"\n",
+        )
+        .unwrap_err();
+        assert!(overlap.to_string().contains("pcap.ring_dir"), "{overlap}");
+        let default_overlap =
+            Config::from_toml_str("[capture]\nring_dir = \"/var/lib/sentinel/pcap/flows\"\n")
+                .unwrap_err();
+        assert!(
+            default_overlap.to_string().contains("pcap.ring_dir"),
+            "{default_overlap}"
+        );
     }
 
     #[test]

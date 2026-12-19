@@ -2,13 +2,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
 	ApiError,
+	batchSetAlertState,
 	clearCsrfToken,
 	createApiClient,
 	createSuppression,
 	deleteSuppression,
+	downloadAlertExport,
 	downloadPcap,
 	getAlert,
+	getAlertExport,
+	getAlertRaw,
 	getAlertState,
+	getAlertTimeseries,
 	getAlertTimeline,
 	getRelatedAlerts,
 	listAlerts,
@@ -80,7 +85,8 @@ describe('alert list filters', () => {
 				src_ip: '10.0.0.5',
 				dst_ip: '2001:db8::1',
 				dst_port: '443',
-				asset_group: 'core'
+				asset_group: 'core',
+				status: 'acknowledged'
 			},
 			makeClient(fetchMock)
 		);
@@ -99,6 +105,7 @@ describe('alert list filters', () => {
 		expect(url.searchParams.get('dst_ip')).toBe('2001:db8::1');
 		expect(url.searchParams.get('dst_port')).toBe('443');
 		expect(url.searchParams.get('asset_group')).toBe('core');
+		expect(url.searchParams.get('status')).toBe('acknowledged');
 	});
 });
 
@@ -203,15 +210,18 @@ describe('suppression endpoints', () => {
 		expect(url.searchParams.get('cursor')).toBe('prev');
 	});
 
-	it('creates a suppression with CSRF and parses 201', async () => {
+	it('creates a suppression with CSRF, window fields and parses 201', async () => {
 		setCsrfToken('csrf-token');
 		let seenBody: unknown;
 		const created = {
 			id: 'sup-1',
-			match_type: 'signature',
-			match_value: '9001',
+			match_type: 'cidr',
+			match_value: '10.0.0.0/8',
 			reason: 'noisy',
 			expires_at: null,
+			weekdays: [1, 3, 5],
+			start_time: '22:00',
+			end_time: '06:00',
 			created_by: 'u-1',
 			created_at: '2026-12-16T03:05:00Z'
 		};
@@ -222,7 +232,15 @@ describe('suppression endpoints', () => {
 
 		await expect(
 			createSuppression(
-				{ match_type: 'signature', match_value: '9001', reason: 'noisy', expires_at: null },
+				{
+					match_type: 'cidr',
+					match_value: '10.0.0.0/8',
+					reason: 'noisy',
+					expires_at: null,
+					weekdays: [1, 3, 5],
+					start_time: '22:00',
+					end_time: '06:00'
+				},
 				makeClient(fetchMock)
 			)
 		).resolves.toEqual(created);
@@ -232,10 +250,13 @@ describe('suppression endpoints', () => {
 		expect(new URL(request.url).pathname).toBe('/api/v1/suppressions');
 		expect(request.headers.get('x-csrf-token')).toBe('csrf-token');
 		expect(seenBody).toEqual({
-			match_type: 'signature',
-			match_value: '9001',
+			match_type: 'cidr',
+			match_value: '10.0.0.0/8',
 			reason: 'noisy',
-			expires_at: null
+			expires_at: null,
+			weekdays: [1, 3, 5],
+			start_time: '22:00',
+			end_time: '06:00'
 		});
 	});
 
@@ -322,5 +343,118 @@ describe('pcap endpoints', () => {
 			status: 404,
 			code: 'not_found'
 		});
+	});
+});
+
+describe('alert timeseries, batch and export endpoints', () => {
+	it('GET /alerts/timeseries forwards filters, status and bucket_seconds', async () => {
+		const fetchMock = vi.fn(async () =>
+			jsonResponse({
+				bucket_seconds: 300,
+				from: '2026-12-09T00:00:00.000000Z',
+				to: '2026-12-16T00:00:00.000000Z',
+				items: []
+			})
+		);
+		await getAlertTimeseries(
+			{
+				from: '2026-12-09T00:00:00Z',
+				sensor_id: 'sensor-a',
+				severity: '1,2',
+				status: 'open',
+				bucket_seconds: 300
+			},
+			makeClient(fetchMock)
+		);
+		const url = new URL(requestFrom(fetchMock).url);
+		expect(url.pathname).toBe('/api/v1/alerts/timeseries');
+		expect(url.searchParams.get('from')).toBe('2026-12-09T00:00:00Z');
+		expect(url.searchParams.get('sensor_id')).toBe('sensor-a');
+		expect(url.searchParams.get('severity')).toBe('1,2');
+		expect(url.searchParams.get('status')).toBe('open');
+		expect(url.searchParams.get('bucket_seconds')).toBe('300');
+	});
+
+	it('POST /alerts/batch-state sends CSRF and the exact body', async () => {
+		setCsrfToken('csrf-token');
+		let seenBody: unknown;
+		const responseBody = {
+			updated: 2,
+			items: [stateFixture, { ...stateFixture, alert_id: '2' }]
+		};
+		const fetchMock = vi.fn(async (request: Request) => {
+			seenBody = await request.clone().json();
+			return jsonResponse(responseBody);
+		});
+		await expect(
+			batchSetAlertState(
+				{ alert_ids: [bigAlertId, '2'], status: 'acknowledged', note: 'bulk' },
+				makeClient(fetchMock)
+			)
+		).resolves.toEqual(responseBody);
+		const request = requestFrom(fetchMock);
+		expect(request.method).toBe('POST');
+		expect(new URL(request.url).pathname).toBe('/api/v1/alerts/batch-state');
+		expect(request.headers.get('x-csrf-token')).toBe('csrf-token');
+		expect(seenBody).toEqual({
+			alert_ids: [bigAlertId, '2'],
+			status: 'acknowledged',
+			note: 'bulk'
+		});
+	});
+
+	it('GET /alerts/{id}/export returns JSON or a downloadable blob with filename', async () => {
+		const report = {
+			exported_at: '2026-12-16T03:06:00.000000Z',
+			alert: { alert_id: bigAlertId },
+			raw: '{}',
+			state: stateFixture,
+			related: {
+				window_seconds: 3600,
+				same_flow: [],
+				same_five_tuple: [],
+				same_src: [],
+				same_dst: [],
+				truncated: false
+			},
+			timeline: { alert_id: bigAlertId, sensor_id: 's', flow_id: '1', window_seconds: 3600, items: [], truncated: false },
+			pcap: { items: [], truncated: false }
+		};
+		const jsonMock = vi.fn(async () => jsonResponse(report));
+		await expect(
+			getAlertExport(bigAlertId, { sensor_id: 'sensor-a', window_seconds: 600 }, makeClient(jsonMock))
+		).resolves.toEqual(report);
+		const jsonUrl = new URL(requestFrom(jsonMock).url);
+		expect(jsonUrl.pathname).toBe(`/api/v1/alerts/${bigAlertId}/export`);
+		expect(jsonUrl.searchParams.get('sensor_id')).toBe('sensor-a');
+		expect(jsonUrl.searchParams.get('window_seconds')).toBe('600');
+
+		const blobMock = vi.fn(async () =>
+			new Response(new Blob([new Uint8Array([1, 2])]), {
+				status: 200,
+				headers: {
+					'content-type': 'application/json',
+					'content-disposition': `attachment; filename="alert-${bigAlertId}.json"`
+				}
+			})
+		);
+		const result = await downloadAlertExport(bigAlertId, {}, makeClient(blobMock));
+		expect(result.filename).toBe(`alert-${bigAlertId}.json`);
+		expect(result.blob.size).toBe(2);
+		expect(new URL(requestFrom(blobMock).url).pathname).toBe(
+			`/api/v1/alerts/${bigAlertId}/export`
+		);
+	});
+
+	it('GET /alerts/{id}/raw returns the lightweight sanitized row', async () => {
+		const body = { alert_id: bigAlertId, raw: '{"alert":{"signature":"sig"}}' };
+		const fetchMock = vi.fn(async () => jsonResponse(body));
+		await expect(
+			getAlertRaw(bigAlertId, { sensor_id: 'sensor-a' }, makeClient(fetchMock))
+		).resolves.toEqual(body);
+		const url = new URL(requestFrom(fetchMock).url);
+		expect(url.pathname).toBe(`/api/v1/alerts/${bigAlertId}/raw`);
+		expect(url.searchParams.get('sensor_id')).toBe('sensor-a');
+		expect(requestFrom(fetchMock).method).toBe('GET');
 	});
 });

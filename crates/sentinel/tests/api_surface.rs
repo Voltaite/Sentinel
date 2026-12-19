@@ -380,6 +380,21 @@ async fn reads_are_open_to_every_role_and_settings_are_admin_only() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
+    // New read-only rule endpoints validate parameters before touching
+    // ClickHouse/rules_dir, so viewer gets 400 (never 403) on bad input.
+    for path in [
+        "/api/v1/rules/effectiveness?days=0",
+        "/api/v1/rules/versions?limit=0",
+        "/api/v1/rules/versions/a.b",
+        "/api/v1/rules/versions/a.b/diff?change=bad",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(with_cookie(get(path), &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
 
     // `/audit*` and `/settings*` are admin-only for reads as well as writes.
     let response = app
@@ -469,15 +484,23 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/health", &["get"]),
     ("/api/v1/sensor", &["get"]),
     ("/api/v1/alerts", &["get"]),
+    ("/api/v1/alerts/timeseries", &["get"]),
+    ("/api/v1/alerts/batch-state", &["post"]),
     ("/api/v1/dashboard", &["get"]),
     ("/api/v1/alerts/{alert_id}", &["get"]),
     ("/api/v1/alerts/{alert_id}/related", &["get"]),
     ("/api/v1/alerts/{alert_id}/timeline", &["get"]),
+    ("/api/v1/alerts/{alert_id}/export", &["get"]),
+    ("/api/v1/alerts/{alert_id}/raw", &["get"]),
     ("/api/v1/alerts/{alert_id}/state", &["get", "patch", "post"]),
     ("/api/v1/pcap", &["get"]),
     ("/api/v1/pcap/{flow_id}", &["get"]),
     ("/api/v1/rules", &["get"]),
     ("/api/v1/rules/sources", &["get"]),
+    ("/api/v1/rules/effectiveness", &["get"]),
+    ("/api/v1/rules/versions", &["get"]),
+    ("/api/v1/rules/versions/{version}", &["get"]),
+    ("/api/v1/rules/versions/{version}/diff", &["get"]),
     ("/api/v1/rules/update", &["post"]),
     ("/api/v1/rules/rollback", &["post"]),
     ("/api/v1/stream/alerts", &["get"]),
@@ -487,6 +510,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/suppressions/{id}", &["delete"]),
     ("/api/v1/assets", &["get", "post"]),
     ("/api/v1/assets/{id}", &["get", "patch", "put", "delete"]),
+    ("/api/v1/assets/{id}/profile", &["get"]),
     ("/api/v1/assets/{id}/networks", &["post"]),
     ("/api/v1/assets/{id}/networks/{network_id}", &["delete"]),
     ("/api/v1/audit", &["get"]),
@@ -503,6 +527,9 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/auth/me", &["get"]),
     ("/api/v1/auth/tokens", &["get", "post"]),
     ("/api/v1/auth/tokens/{id}", &["delete"]),
+    ("/api/v1/users", &["get", "post"]),
+    ("/api/v1/users/{id}", &["patch"]),
+    ("/api/v1/users/{id}/reset-password", &["post"]),
     ("/api/v1/openapi.json", &["get"]),
 ];
 
@@ -601,6 +628,61 @@ async fn extractor_rejections_use_the_json_envelope() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = body_json(response).await;
     assert_eq!(body["error"]["field"], "from");
+}
+
+#[tokio::test]
+async fn flow_and_event_filters_reject_bad_values_before_clickhouse() {
+    let app = app().await;
+    let viewer = login(&app, "viewer1").await;
+
+    let cases = [
+        ("/api/v1/flows?ip=not-an-ip", "ip"),
+        ("/api/v1/flows?src_ip=10.0.0.0%2F24", "src_ip"),
+        ("/api/v1/flows?dst_ip=", "dst_ip"),
+        ("/api/v1/flows?src_port=65536", "src_port"),
+        ("/api/v1/flows?dst_port=abc", "dst_port"),
+        ("/api/v1/flows?port=65536", "port"),
+        ("/api/v1/flows?proto=", "proto"),
+        ("/api/v1/flows?app_proto=%20", "app_proto"),
+        ("/api/v1/flows?cursor=1%3A2", "cursor"),
+        ("/api/v1/events/dns?domain=", "domain"),
+        ("/api/v1/events/tls?ip=not-an-ip", "ip"),
+        ("/api/v1/events/http?port=x", "port"),
+        ("/api/v1/events/http?src_port=-1", "src_port"),
+        ("/api/v1/events/ssh", "event_type"),
+    ];
+    for (uri, field) in cases {
+        let response = app
+            .clone()
+            .oneshot(with_cookie(get(uri), &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument", "{uri}");
+        assert_eq!(body["error"]["field"], field, "{uri}");
+    }
+
+    // Text filters have explicit UTF-8 byte limits; over-long raw values are
+    // rejected before any query runs.
+    let long_proto = format!("/api/v1/flows?proto={}", "a".repeat(65));
+    let long_app = format!("/api/v1/flows?app_proto={}", "a".repeat(65));
+    let long_domain = format!("/api/v1/events/dns?domain={}", "a".repeat(254));
+    for (uri, field) in [
+        (long_proto.as_str(), "proto"),
+        (long_app.as_str(), "app_proto"),
+        (long_domain.as_str(), "domain"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(with_cookie(get(uri), &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument", "{uri}");
+        assert_eq!(body["error"]["field"], field, "{uri}");
+    }
 }
 
 #[tokio::test]

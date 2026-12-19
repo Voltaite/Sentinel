@@ -1,6 +1,7 @@
 //! Process health, sensor metadata and the PCAP counter hand-off.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
@@ -41,6 +42,70 @@ pub fn install_pcap_metrics(metrics: Arc<PcapMetrics>) {
     let _ = PCAP_METRICS.set(metrics);
 }
 
+/// `/sensor` directory scans are cached briefly so repeated polling does not
+/// walk large flows/ring trees on every request.
+const PCAP_USAGE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct CachedPcapUsage {
+    flows_key: String,
+    ring_key: String,
+    captured_at: Instant,
+    flows: crate::pcap::DirectoryUsage,
+    ring: crate::pcap::DirectoryUsage,
+}
+
+#[derive(Default)]
+struct PcapUsageCache {
+    slot: Mutex<Option<CachedPcapUsage>>,
+}
+
+impl PcapUsageCache {
+    fn lookup(
+        &self,
+        flows_key: &str,
+        ring_key: &str,
+        now: Instant,
+    ) -> Option<(crate::pcap::DirectoryUsage, crate::pcap::DirectoryUsage)> {
+        let guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = guard.as_ref()?;
+        if slot.flows_key == flows_key
+            && slot.ring_key == ring_key
+            && now.saturating_duration_since(slot.captured_at) < PCAP_USAGE_CACHE_TTL
+        {
+            Some((slot.flows, slot.ring))
+        } else {
+            None
+        }
+    }
+
+    fn store(
+        &self,
+        flows_key: String,
+        ring_key: String,
+        captured_at: Instant,
+        flows: crate::pcap::DirectoryUsage,
+        ring: crate::pcap::DirectoryUsage,
+    ) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(CachedPcapUsage {
+            flows_key,
+            ring_key,
+            captured_at,
+            flows,
+            ring,
+        });
+    }
+}
+
+static PCAP_USAGE_CACHE: LazyLock<PcapUsageCache> = LazyLock::new(PcapUsageCache::default);
+
 /// `GET /api/v1/health` response.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct HealthResponse {
@@ -79,9 +144,12 @@ pub struct SensorResponse {
     pub spool: SpoolStatus,
     /// ClickHouse reachability and schema state.
     pub storage: StorageStatus,
-    /// PCAP extraction counters; `null` when `pcap.enabled = false` or the
-    /// PCAP service is not running.
+    /// PCAP extraction counters; `null` when `pcap.mode = off` or the PCAP
+    /// service is not running.
     pub pcap: Option<PcapStatus>,
+    /// Effective PCAP mode, retention/ring policy and current directory
+    /// occupancy (always present, including when `pcap` is `null`).
+    pub pcap_policy: PcapPolicyStatus,
     /// Time the EVE consumer last accepted any event, RFC 3339; `null` before
     /// the first event.
     pub last_event_at: Option<String>,
@@ -97,7 +165,8 @@ pub struct SensorResponse {
     pub interface_up: Option<bool>,
     /// Filesystem usage of `paths.data_dir`; `null` when `df -Pk` failed.
     pub disk: Option<DiskStatus>,
-    /// Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`.
+    /// Distinct filesystem targets for `paths.data_dir`, `pcap.flows_dir` and
+    /// the resolved ring directory.
     pub disks: Vec<DiskTargetStatus>,
     /// Flow/stream memcap status; `not_collected` while the schema has no
     /// memcap columns.
@@ -268,10 +337,14 @@ pub struct PcapStatus {
     pub no_packets: u64,
     /// Extractions that failed.
     pub extraction_failures: u64,
-    /// Files deleted by retention.
+    /// Flow files deleted by retention.
     pub retention_deleted_files: u64,
-    /// Bytes deleted by retention.
+    /// Flow bytes deleted by retention.
     pub retention_deleted_bytes: u64,
+    /// Ring files deleted by retention (`pcap.mode = all`).
+    pub retention_ring_deleted_files: u64,
+    /// Ring bytes deleted by retention (`pcap.mode = all`).
+    pub retention_ring_deleted_bytes: u64,
     /// Retention passes that failed.
     pub retention_failures: u64,
 }
@@ -290,9 +363,58 @@ impl From<PcapSnapshot> for PcapStatus {
             extraction_failures: snapshot.extraction_failures,
             retention_deleted_files: snapshot.retention_deleted_files,
             retention_deleted_bytes: snapshot.retention_deleted_bytes,
+            retention_ring_deleted_files: snapshot.retention_ring_deleted_files,
+            retention_ring_deleted_bytes: snapshot.retention_ring_deleted_bytes,
             retention_failures: snapshot.retention_failures,
         }
     }
+}
+
+/// Effective PCAP mode, retention policy, ring limits and directory occupancy.
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+pub struct PcapPolicyStatus {
+    /// Effective mode of the running PCAP tasks: `alerts`, `all` or `off`.
+    pub mode: String,
+    /// Effective mode of the applied configuration; differs from `mode` until
+    /// the service is restarted after a mode change.
+    pub configured_mode: String,
+    /// Whether non-hot PCAP settings (mode, directories, rendered ring limits)
+    /// differ between the running service and the applied configuration, so a
+    /// `sentinel serve` restart is needed.
+    pub restart_required: bool,
+    /// Days after which retained ring/flow files are deleted.
+    pub retention_days: u32,
+    /// Filesystem usage ratio above which retention deletes oldest files and
+    /// extraction stops.
+    pub disk_high_watermark: f64,
+    /// Cap for one extracted flow capture.
+    pub per_flow_max_bytes: u64,
+    /// Seconds of context kept before the trigger packet.
+    pub extract_before_sec: u32,
+    /// Seconds of context kept after the trigger packet.
+    pub extract_after_sec: u32,
+    /// Directory holding extracted per-flow captures (absolutised).
+    pub flows_dir: String,
+    /// Bytes currently stored under `flows_dir`.
+    pub flows_bytes: u64,
+    /// `*.pcap.zst` files currently under `flows_dir`.
+    pub flows_files: u64,
+    /// Configured flow budget (`pcap.max_bytes`).
+    pub flows_max_bytes: u64,
+    /// Effective ring directory (absolutised).
+    pub ring_dir: String,
+    /// Bytes of top-level `*.pcap` files in `ring_dir`.
+    pub ring_bytes: u64,
+    /// Top-level `*.pcap` files in `ring_dir`.
+    pub ring_files: u64,
+    /// Configured ring retention budget (`pcap.ring_budget_bytes`).
+    pub ring_budget_bytes: u64,
+    /// Rendered pcap-log per-file size limit (`pcap.ring_file_bytes`).
+    pub ring_file_bytes: u64,
+    /// Rendered pcap-log files per worker (`pcap.ring_max_files`).
+    pub ring_max_files: u32,
+    /// Whether ring cleanup runs (only in effective mode `all`).
+    pub ring_cleanup_enabled: bool,
 }
 
 /// ClickHouse answers and the schema is migrated.
@@ -493,6 +615,61 @@ pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
         geoip_enabled: geoip.enabled,
         geoip_expired: geoip.expired,
     });
+    let running = state.settings.running_pcap_policy();
+    let configured_mode = config.pcap.effective_mode();
+    let restart_required = running.restart_required(config.as_ref());
+    let pcap_mode = running.mode;
+    let flows_dir = running.flows_dir.clone();
+    let ring_dir = running.ring_dir.clone();
+    let flows_key = flows_dir.display().to_string();
+    let ring_key = ring_dir.display().to_string();
+    let usage_now = Instant::now();
+    let (flows_usage, ring_usage) =
+        if let Some(cached) = PCAP_USAGE_CACHE.lookup(&flows_key, &ring_key, usage_now) {
+            cached
+        } else {
+            let flows_for_usage = flows_dir.clone();
+            let ring_for_usage = ring_dir.clone();
+            let (flows_usage, ring_usage) = tokio::join!(
+                tokio::task::spawn_blocking(move || {
+                    crate::pcap::retention::flows_usage(&flows_for_usage)
+                }),
+                tokio::task::spawn_blocking(move || {
+                    crate::pcap::retention::ring_usage(&ring_for_usage)
+                }),
+            );
+            let flows_usage = flows_usage.ok().unwrap_or_default();
+            let ring_usage = ring_usage.ok().unwrap_or_default();
+            PCAP_USAGE_CACHE.store(
+                flows_key.clone(),
+                ring_key.clone(),
+                usage_now,
+                flows_usage,
+                ring_usage,
+            );
+            (flows_usage, ring_usage)
+        };
+    let pcap_policy = PcapPolicyStatus {
+        mode: pcap_mode.as_str().to_owned(),
+        configured_mode: configured_mode.as_str().to_owned(),
+        restart_required,
+        retention_days: running.retention_days,
+        disk_high_watermark: running.disk_high_watermark,
+        per_flow_max_bytes: running.per_flow_max_bytes,
+        extract_before_sec: running.extract_before_sec,
+        extract_after_sec: running.extract_after_sec,
+        flows_dir: flows_key,
+        flows_bytes: flows_usage.bytes,
+        flows_files: flows_usage.files,
+        flows_max_bytes: running.max_bytes,
+        ring_dir: ring_key,
+        ring_bytes: ring_usage.bytes,
+        ring_files: ring_usage.files,
+        ring_budget_bytes: running.ring_budget_bytes,
+        ring_file_bytes: running.ring_file_bytes,
+        ring_max_files: running.ring_max_files,
+        ring_cleanup_enabled: pcap_mode == crate::config::PcapMode::All,
+    };
     let capture = snapshot.capture;
     Json(SensorResponse {
         id: config.sensor.id.clone(),
@@ -551,6 +728,7 @@ pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
         pcap: PCAP_METRICS
             .get()
             .map(|metrics| PcapStatus::from(metrics.snapshot())),
+        pcap_policy,
         last_event_at: snapshot.last_event_at.map(rfc3339),
         eve_lag_ms: capture.map(|counters| counters.eve_lag_ms),
         capture_pps: snapshot.capture_pps,
@@ -588,9 +766,34 @@ mod tests {
             extraction_failures: 9,
             retention_deleted_files: 10,
             retention_deleted_bytes: 11,
+            retention_ring_deleted_files: 13,
+            retention_ring_deleted_bytes: 14,
             retention_failures: 12,
         });
         assert_eq!(status.written_files, 3);
+        assert_eq!(status.retention_ring_deleted_files, 13);
+        assert_eq!(status.retention_ring_deleted_bytes, 14);
         assert_eq!(status.retention_failures, 12);
+    }
+
+    #[test]
+    fn pcap_usage_cache_hits_within_ttl_and_expires() {
+        let cache = PcapUsageCache::default();
+        let start = Instant::now();
+        let flows = crate::pcap::DirectoryUsage {
+            bytes: 13,
+            files: 1,
+        };
+        let ring = crate::pcap::DirectoryUsage {
+            bytes: 29,
+            files: 1,
+        };
+        cache.store("f".to_owned(), "r".to_owned(), start, flows, ring);
+        assert_eq!(
+            cache.lookup("f", "r", start + Duration::from_secs(1)),
+            Some((flows, ring))
+        );
+        assert_eq!(cache.lookup("f", "r", start + PCAP_USAGE_CACHE_TTL), None);
+        assert_eq!(cache.lookup("other", "r", start), None);
     }
 }

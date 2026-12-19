@@ -33,8 +33,8 @@ use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
-use crate::config::{CaptureMode, Config, ConfigError, SyslogFacility, SyslogProtocol};
-use crate::pcap::PcapRuntimeSettings;
+use crate::config::{CaptureMode, Config, ConfigError, PcapMode, SyslogFacility, SyslogProtocol};
+use crate::pcap::{PcapRunningPolicy, PcapRuntimeSettings};
 use crate::syslog::{AlertFilter, AlertForwarder, SyslogSender, SyslogService};
 use crate::telemetry::Telemetry;
 
@@ -1137,6 +1137,20 @@ impl SettingsRuntime {
             )
     }
 
+    /// Policy of the PCAP tasks actually running in this process. When no
+    /// PCAP service is attached (for example `pcap.mode = off`), this falls
+    /// back to the startup configuration so non-hot differences from the
+    /// applied config still show up as `restart_required`.
+    #[must_use]
+    pub fn running_pcap_policy(&self) -> PcapRunningPolicy {
+        self.pcap
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .map(|settings| settings.running_policy())
+            .unwrap_or_else(|| PcapRuntimeSettings::from_config(&self.startup).running_policy())
+    }
+
     fn hooks(&self) -> Option<RuntimeHooks> {
         let guard = self
             .hooks
@@ -1392,7 +1406,12 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         old.ingest.accept_uids,
         new.ingest.accept_uids
     );
-    check!("pcap.enabled", false, old.pcap.enabled, new.pcap.enabled);
+    check!(
+        "pcap.mode",
+        false,
+        old.pcap.effective_mode(),
+        new.pcap.effective_mode()
+    );
     check!("pcap.ring_dir", false, old.pcap.ring_dir, new.pcap.ring_dir);
     check!(
         "pcap.flows_dir",
@@ -1437,10 +1456,22 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         new.pcap.extract_after_sec
     );
     check!(
-        "pcap.full_capture_ring",
+        "pcap.ring_file_bytes",
         false,
-        old.pcap.full_capture_ring,
-        new.pcap.full_capture_ring
+        old.pcap.ring_file_bytes,
+        new.pcap.ring_file_bytes
+    );
+    check!(
+        "pcap.ring_max_files",
+        false,
+        old.pcap.ring_max_files,
+        new.pcap.ring_max_files
+    );
+    check!(
+        "pcap.ring_budget_bytes",
+        true,
+        old.pcap.ring_budget_bytes,
+        new.pcap.ring_budget_bytes
     );
     check!(
         "syslog.enabled",
@@ -2049,6 +2080,7 @@ fn generated_files(config: &Config) -> Result<Vec<(PathBuf, Vec<u8>)>, SettingsE
 
     #[derive(Serialize)]
     struct RetentionPolicy<'a> {
+        mode: &'a str,
         flows_dir: String,
         retention_days: u32,
         max_bytes: u64,
@@ -2059,13 +2091,20 @@ fn generated_files(config: &Config) -> Result<Vec<(PathBuf, Vec<u8>)>, SettingsE
         enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         ring_dir: Option<&'a str>,
+        effective_ring_dir: String,
+        ring_cleanup_enabled: bool,
+        ring_file_bytes: u64,
+        ring_max_files: u32,
+        ring_budget_bytes: u64,
     }
+    let effective_mode = config.pcap.effective_mode();
     let ring = config
         .pcap
         .ring_dir
         .as_ref()
         .map(|path| path.to_string_lossy());
     let retention = RetentionPolicy {
+        mode: effective_mode.as_str(),
         flows_dir: config.pcap.flows_dir.display().to_string(),
         retention_days: config.pcap.retention_days,
         max_bytes: config.pcap.max_bytes,
@@ -2073,8 +2112,13 @@ fn generated_files(config: &Config) -> Result<Vec<(PathBuf, Vec<u8>)>, SettingsE
         per_flow_max_bytes: config.pcap.per_flow_max_bytes,
         extract_before_sec: config.pcap.extract_before_sec,
         extract_after_sec: config.pcap.extract_after_sec,
-        enabled: config.pcap.enabled,
+        enabled: effective_mode != PcapMode::Off,
         ring_dir: ring.as_deref(),
+        effective_ring_dir: config.pcap_ring_dir().display().to_string(),
+        ring_cleanup_enabled: effective_mode == PcapMode::All,
+        ring_file_bytes: config.pcap.ring_file_bytes,
+        ring_max_files: config.pcap.ring_max_files,
+        ring_budget_bytes: config.pcap.ring_budget_bytes,
     };
     files.push((
         generated_dir.join("retention-policy.json"),
@@ -3031,7 +3075,10 @@ pub struct SettingsPatch {
     pub ingest_eve_max_line_bytes: Option<u64>,
     /// `ingest.accept_uids`.
     pub ingest_accept_uids: Option<Vec<u32>>,
-    /// `pcap.enabled`.
+    /// `pcap.mode`: `alerts`, `all` or `off`. Explicit mode wins over the
+    /// legacy `pcap_enabled` / `pcap_full_capture_ring` flags.
+    pub pcap_mode: Option<String>,
+    /// `pcap.enabled` (legacy compatibility flag).
     pub pcap_enabled: Option<bool>,
     /// `pcap.flows_dir`.
     pub pcap_flows_dir: Option<String>,
@@ -3049,8 +3096,14 @@ pub struct SettingsPatch {
     pub pcap_extract_before_sec: Option<u32>,
     /// `pcap.extract_after_sec`.
     pub pcap_extract_after_sec: Option<u32>,
-    /// `pcap.full_capture_ring`.
+    /// `pcap.full_capture_ring` (legacy compatibility flag).
     pub pcap_full_capture_ring: Option<bool>,
+    /// `pcap.ring_file_bytes`.
+    pub pcap_ring_file_bytes: Option<u64>,
+    /// `pcap.ring_max_files`.
+    pub pcap_ring_max_files: Option<u32>,
+    /// `pcap.ring_budget_bytes`.
+    pub pcap_ring_budget_bytes: Option<u64>,
     /// `rules.enabled`.
     pub rules_enabled: Option<bool>,
     /// `rules.rules_dir`.
@@ -3206,8 +3259,56 @@ fn apply_patch(
     if let Some(value) = &patch.ingest_accept_uids {
         config.ingest.accept_uids = value.clone();
     }
-    if let Some(value) = patch.pcap_enabled {
-        config.pcap.enabled = value;
+    let requested_mode =
+        match &patch.pcap_mode {
+            Some(value) => Some(PcapMode::parse(value).ok_or_else(|| {
+                invalid_field("pcap_mode", "pcap.mode: must be alerts, all or off")
+            })?),
+            None => None,
+        };
+    if let Some(mode) = requested_mode {
+        let expected_enabled = mode != PcapMode::Off;
+        let expected_full = mode == PcapMode::All;
+        if let Some(enabled) = patch.pcap_enabled
+            && enabled != expected_enabled
+        {
+            return Err(invalid_field(
+                "pcap_mode",
+                "pcap.mode conflicts with pcap_enabled; omit the legacy flag or make it consistent",
+            ));
+        }
+        if let Some(full) = patch.pcap_full_capture_ring
+            && full != expected_full
+        {
+            return Err(invalid_field(
+                "pcap_mode",
+                "pcap.mode conflicts with pcap_full_capture_ring; omit the legacy flag or make it consistent",
+            ));
+        }
+        config.pcap.mode = Some(mode);
+        config.pcap.enabled = expected_enabled;
+        config.pcap.full_capture_ring = expected_full;
+    } else if patch.pcap_enabled.is_some() || patch.pcap_full_capture_ring.is_some() {
+        let before_effective = config.pcap.effective_mode();
+        if let Some(enabled) = patch.pcap_enabled {
+            config.pcap.enabled = enabled;
+        }
+        if let Some(full) = patch.pcap_full_capture_ring {
+            config.pcap.full_capture_ring = full;
+        }
+        // Legacy precedence: enabled=false wins over full_capture_ring=true.
+        let effective = if !config.pcap.enabled {
+            PcapMode::Off
+        } else if config.pcap.full_capture_ring {
+            PcapMode::All
+        } else {
+            PcapMode::Alerts
+        };
+        if effective != before_effective {
+            config.pcap.mode = Some(effective);
+            config.pcap.enabled = effective != PcapMode::Off;
+            config.pcap.full_capture_ring = effective == PcapMode::All;
+        }
     }
     if let Some(value) = &patch.pcap_flows_dir {
         config.pcap.flows_dir = non_empty_path("pcap_flows_dir", value)?;
@@ -3233,8 +3334,14 @@ fn apply_patch(
     if let Some(value) = patch.pcap_extract_after_sec {
         config.pcap.extract_after_sec = value;
     }
-    if let Some(value) = patch.pcap_full_capture_ring {
-        config.pcap.full_capture_ring = value;
+    if let Some(value) = patch.pcap_ring_file_bytes {
+        config.pcap.ring_file_bytes = value;
+    }
+    if let Some(value) = patch.pcap_ring_max_files {
+        config.pcap.ring_max_files = value;
+    }
+    if let Some(value) = patch.pcap_ring_budget_bytes {
+        config.pcap.ring_budget_bytes = value;
     }
     if let Some(value) = patch.rules_enabled {
         config.rules.enabled = value;
@@ -3404,6 +3511,49 @@ fn apply_patch(
     Ok(())
 }
 
+/// Map a ring budget validation error back to the field the PATCH actually
+/// changed when exactly one of the three ring fields moved; otherwise keep
+/// the relation's `pcap.ring_budget_bytes` field.
+fn patch_validation_error(err: ConfigError, previous: &Config, updated: &Config) -> SettingsError {
+    let mapped = config_validation_error(err);
+    if let SettingsError::InvalidConfig {
+        field: Some(field),
+        message,
+    } = &mapped
+        && field == "pcap.ring_budget_bytes"
+    {
+        let changed_file = previous.pcap.ring_file_bytes != updated.pcap.ring_file_bytes;
+        let changed_max = previous.pcap.ring_max_files != updated.pcap.ring_max_files;
+        let changed_budget = previous.pcap.ring_budget_bytes != updated.pcap.ring_budget_bytes;
+        let changed_count =
+            usize::from(changed_file) + usize::from(changed_max) + usize::from(changed_budget);
+        let target = if changed_count == 1 {
+            if changed_file {
+                Some("pcap.ring_file_bytes")
+            } else if changed_max {
+                Some("pcap.ring_max_files")
+            } else {
+                Some("pcap.ring_budget_bytes")
+            }
+        } else if changed_budget {
+            Some("pcap.ring_budget_bytes")
+        } else if changed_file {
+            Some("pcap.ring_file_bytes")
+        } else if changed_max {
+            Some("pcap.ring_max_files")
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            return SettingsError::InvalidConfig {
+                field: Some(target.to_owned()),
+                message: message.clone(),
+            };
+        }
+    }
+    mapped
+}
+
 fn parse_syslog_facility(value: &str) -> Option<SyslogFacility> {
     let facility = match value {
         "kern" => SyslogFacility::Kern,
@@ -3490,10 +3640,11 @@ pub async fn patch_desired(
     let store = SecretStore::for_config(file_config);
     ensure_initialized(pool, file_config, &store).await?;
     let (mut config, _toml, mut keys) = read_desired_effective(pool, file_config, true).await?;
+    let previous = config.clone();
     let mut actions = Vec::new();
     apply_patch(&mut config, patch, &mut actions, &mut keys)?;
     if let Err(err) = config.validate() {
-        return Err(config_validation_error(err));
+        return Err(patch_validation_error(err, &previous, &config));
     }
     keys.sort();
     keys.dedup();

@@ -100,7 +100,7 @@ test('alert list shows count and persisted triage status columns with fixed noti
 		.first();
 	const filteredResponse = page.waitForResponse(
 		(res) =>
-			res.url().includes('/api/v1/alerts') &&
+			new URL(res.url()).pathname === '/api/v1/alerts' &&
 			res.url().includes(`signature_id=${COUNT_SIGNATURE_ID}`) &&
 			res.request().method() === 'GET'
 	);
@@ -162,7 +162,7 @@ test('alert list shows count and persisted triage status columns with fixed noti
 	// triage_status and alert_count from GET /api/v1/alerts, not local cache.
 	const reloadedResponsePromise = page.waitForResponse(
 		(res) =>
-			res.url().includes('/api/v1/alerts') &&
+			new URL(res.url()).pathname === '/api/v1/alerts' &&
 			res.url().includes(`signature_id=${COUNT_SIGNATURE_ID}`) &&
 			res.request().method() === 'GET'
 	);

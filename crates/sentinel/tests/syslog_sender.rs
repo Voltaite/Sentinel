@@ -327,6 +327,115 @@ async fn active_suppressions_filter_matching_alerts_but_not_others() {
 }
 
 #[tokio::test]
+async fn extended_suppressions_time_windows_and_refresh_filter_forwarding() {
+    let store = SqliteStore::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    let pool = store.pool().clone();
+    for (id, match_type, match_value, mask, start, end) in [
+        (
+            "domain-rule",
+            "domain",
+            "mail.example.test",
+            1 << 4,
+            Some(540),
+            Some(600),
+        ),
+        ("bad-cidr", "cidr", "not-a-cidr", 127, None, None),
+        ("port-rule", "port", "4444", 127, None, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO suppressions
+             (id, match_type, match_value, weekday_mask, start_minute, end_minute, reason)
+             VALUES (?, ?, ?, ?, ?, ?, 'test')",
+        )
+        .bind(id)
+        .bind(match_type)
+        .bind(match_value)
+        .bind(mask)
+        .bind(start)
+        .bind(end)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let concrete_filter = SuppressionFilter::load_with_timezone(pool.clone(), "Asia/Shanghai")
+        .await
+        .unwrap();
+    let filter_utc = SuppressionFilter::load_with_timezone(pool.clone(), "UTC")
+        .await
+        .unwrap();
+    let filter: Arc<dyn AlertFilter> = Arc::clone(&concrete_filter) as Arc<dyn AlertFilter>;
+
+    let mut matched = fixture_alert(1, 6_001);
+    matched.ts = chrono::DateTime::parse_from_rfc3339("2026-12-18T01:30:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc); // Friday 09:30 Asia/Shanghai, 01:30 UTC
+    matched.raw =
+        r#"{"event_type":"alert","dns":{"queries":[{"rrname":"Mail.Example.Test."}]}}"#.to_owned();
+    matched.dest_port = 80;
+    assert!(
+        filter.is_suppressed(&matched),
+        "domain + Friday 09:00-10:00 window matches in Asia/Shanghai"
+    );
+    assert!(
+        !filter_utc.is_suppressed(&matched),
+        "the same UTC timestamp is outside the local window"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = base_config(SyslogProtocol::Tcp, port);
+    let service = SyslogService::start(
+        &config,
+        Arc::new(Telemetry::new(16)),
+        Some(Arc::clone(&filter)),
+    )
+    .expect("syslog.enabled is true");
+
+    let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+    assert!(
+        !service.sender().try_forward(&matched),
+        "domain/window suppression must not forward"
+    );
+    let mut allowed = fixture_alert(2, 6_002);
+    allowed.raw = r#"{"event_type":"alert"}"#.to_owned();
+    allowed.dest_port = 81;
+    assert!(
+        service.sender().try_forward(&allowed),
+        "non-matching alert must still forward"
+    );
+    let mut stream = timeout(Duration::from_secs(5), accepted)
+        .await
+        .expect("collector sees a connection")
+        .unwrap();
+    let message = next_frame(&mut stream).await;
+    assert_eq!(json_of(&message)["alert_id"], "6002");
+
+    // A later rule is picked up by refresh (the 15s loop calls this).
+    let mut later = fixture_alert(3, 6_003);
+    later.src_ip = std::net::Ipv4Addr::new(203, 0, 113, 9)
+        .to_ipv6_mapped()
+        .octets();
+    later.dest_port = 81;
+    later.raw = r#"{"event_type":"alert"}"#.to_owned();
+    assert!(!filter.is_suppressed(&later));
+    sqlx::query(
+        "INSERT INTO suppressions (id, match_type, match_value) \
+         VALUES ('src-rule', 'src_ip', '203.0.113.9')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    concrete_filter.refresh().await.unwrap();
+    assert!(
+        filter.is_suppressed(&later),
+        "refresh picks up the new rule"
+    );
+    stop(service).await;
+}
+
+#[tokio::test]
 async fn shutdown_drains_alerts_queued_before_it() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

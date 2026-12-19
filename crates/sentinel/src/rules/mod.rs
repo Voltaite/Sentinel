@@ -1578,6 +1578,20 @@ async fn rollback_to(
     notes.join("; ")
 }
 
+/// Process-local generation of successful `rule_sids` replacements.
+///
+/// The rules API uses this together with SQLite file metadata (and a heavy
+/// fallback snapshot for in-memory test databases) to invalidate its parsed
+/// catalog cache without scanning `rule_sids` on every request.
+static RULE_SIDS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current `rule_sids` generation; increments after each committed
+/// [`replace_rule_sids`].
+#[must_use]
+pub(crate) fn rule_sids_generation() -> u64 {
+    RULE_SIDS_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Replace the contents of `rule_sids` with `rules`.
 ///
 /// The upserts and the stale-SID deletes run inside one SQLite transaction,
@@ -1631,6 +1645,7 @@ async fn replace_rule_sids(pool: &SqlitePool, rules: &[StoredRule]) -> Result<()
     tx.commit()
         .await
         .context("cannot commit rule_sids transaction")?;
+    RULE_SIDS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     info!(
         target: "sentinel::rules",
         "rule_sids: {written} rows upserted, {} stale removed in {} ms",

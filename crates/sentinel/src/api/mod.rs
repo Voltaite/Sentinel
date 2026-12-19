@@ -28,8 +28,10 @@ pub mod settings;
 pub mod stream;
 pub mod suppressions;
 pub mod system;
+pub mod users;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::Json;
@@ -38,7 +40,7 @@ use axum::extract::OriginalUri;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use tokio::time::timeout;
@@ -47,6 +49,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder
 use utoipa::{Modify, OpenApi, ToSchema};
 
 use crate::auth::{self, AuthState, ClientIp, Principal};
+use crate::enrich::asset::canonical_ip;
 use crate::observe;
 use crate::server::AppState;
 
@@ -64,10 +67,14 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/health", get(system::health))
         .route("/sensor", get(system::sensor))
         .route("/alerts", get(alerts::list_alerts))
+        .route("/alerts/timeseries", get(alerts::alert_timeseries))
+        .route("/alerts/batch-state", post(alerts::batch_set_alert_state))
         .route("/dashboard", get(dashboard::get_dashboard))
         .route("/alerts/{alert_id}", get(alerts::get_alert))
         .route("/alerts/{alert_id}/related", get(alerts::related_alerts))
         .route("/alerts/{alert_id}/timeline", get(alerts::alert_timeline))
+        .route("/alerts/{alert_id}/export", get(alerts::export_alert))
+        .route("/alerts/{alert_id}/raw", get(alerts::get_alert_raw))
         .route(
             "/alerts/{alert_id}/state",
             // PATCH is the documented verb; POST is kept for PLAN.md §7.4's
@@ -80,6 +87,13 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/pcap/{flow_id}", get(pcap::download_pcap))
         .route("/rules", get(rules::rules_status))
         .route("/rules/sources", get(rules::rule_sources))
+        .route("/rules/effectiveness", get(rules::rules_effectiveness))
+        .route("/rules/versions", get(rules::list_rule_versions))
+        .route("/rules/versions/{version}", get(rules::get_rule_version))
+        .route(
+            "/rules/versions/{version}/diff",
+            get(rules::rule_version_diff),
+        )
         .route("/rules/update", post(rules::update_rules))
         .route("/rules/rollback", post(rules::rollback_rules))
         .route("/stream/alerts", get(stream::alerts_stream))
@@ -104,6 +118,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
                 .put(assets::update_asset)
                 .delete(assets::delete_asset),
         )
+        .route("/assets/{id}/profile", get(assets::get_asset_profile))
         .route("/assets/{id}/networks", post(assets::add_network))
         .route(
             "/assets/{id}/networks/{network_id}",
@@ -134,6 +149,9 @@ pub fn router(auth: AuthState) -> Router<AppState> {
             get(auth::list_tokens).post(auth::create_token),
         )
         .route("/auth/tokens/{id}", delete(auth::delete_token))
+        .route("/users", get(users::list_users).post(users::create_user))
+        .route("/users/{id}", patch(users::update_user))
+        .route("/users/{id}/reset-password", post(users::reset_password))
         .route("/openapi.json", get(openapi_json))
         .fallback(api_fallback)
         .method_not_allowed_fallback(api_method_not_allowed)
@@ -199,21 +217,30 @@ pub(crate) async fn timed<T>(
     let limit = query_timeout(state);
     match timeout(limit, work).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(clickhouse::error::Error::Network(err))) => {
-            tracing::warn!(
-                target: "sentinel::api",
-                "{what}: ClickHouse is unreachable: {err}"
-            );
-            Err(ApiError::unavailable("clickhouse is unavailable"))
-        }
-        Ok(Err(clickhouse::error::Error::TimedOut)) => Err(ApiError::unavailable(format!(
-            "{what}: ClickHouse timed out"
-        ))),
-        Ok(Err(err)) => Err(ApiError::internal(what, &err)),
+        Ok(Err(err)) => Err(clickhouse_error(what, err)),
         Err(_) => Err(ApiError::unavailable(format!(
             "{what} timed out after {} ms",
             limit.as_millis()
         ))),
+    }
+}
+
+/// Map a ClickHouse client error to the API envelope. Network failures and
+/// ClickHouse-side timeouts become 503 `unavailable`; other errors are 500
+/// with the detail logged only.
+pub(crate) fn clickhouse_error(what: &str, err: clickhouse::error::Error) -> ApiError {
+    match err {
+        clickhouse::error::Error::Network(err) => {
+            tracing::warn!(
+                target: "sentinel::api",
+                "{what}: ClickHouse is unreachable: {err}"
+            );
+            ApiError::unavailable("clickhouse is unavailable")
+        }
+        clickhouse::error::Error::TimedOut => {
+            ApiError::unavailable(format!("{what}: ClickHouse timed out"))
+        }
+        other => ApiError::internal(what, &other),
     }
 }
 
@@ -342,6 +369,70 @@ pub(crate) fn parse_text(
     Ok(Some(trimmed.to_owned()))
 }
 
+/// Optional IP address filter. The value is parsed and canonicalized the
+/// same way asset enrichment canonicalizes addresses: IPv4-mapped IPv6
+/// becomes dotted IPv4 and IPv6 is rewritten to its canonical compressed form.
+pub(crate) fn parse_ip_filter(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    let address = trimmed.parse::<IpAddr>().map_err(|_| {
+        ApiError::invalid_argument(field, format!("{field} must be an IPv4 or IPv6 address"))
+    })?;
+    Ok(Some(canonical_ip(address).to_string()))
+}
+
+/// Optional port filter, 0-65535 (0 is the unset/missing port value).
+pub(crate) fn parse_port_filter(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<u16>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    trimmed.parse::<u16>().map(Some).map_err(|_| {
+        ApiError::invalid_argument(
+            field,
+            format!("{field} must be an integer between 0 and 65535"),
+        )
+    })
+}
+
+/// Optional non-empty text query parameter with a UTF-8 byte length limit.
+pub(crate) fn parse_text_bounded(
+    params: &HashMap<String, String>,
+    field: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = parse_text(params, field)? else {
+        return Ok(None);
+    };
+    if value.len() > max_bytes {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must be at most {max_bytes} UTF-8 bytes"),
+        ));
+    }
+    Ok(Some(value))
+}
+
 /// Comma separated list of unsigned integers.
 pub(crate) fn parse_u32_list(
     params: &HashMap<String, String>,
@@ -440,8 +531,25 @@ pub(crate) async fn audit(
     object_type: &str,
     object_id: Option<&str>,
 ) {
+    audit_with_details(state, principal, ip, action, object_type, object_id, None).await;
+}
+
+/// Append one audit row with optional structured, non-secret details.
+///
+/// Details are sanitised and bounded by [`auth::audit::record_with_details`];
+/// audit write failures are logged but never fail the completed operation,
+/// matching [`audit`].
+pub(crate) async fn audit_with_details(
+    state: &AppState,
+    principal: &Principal,
+    ip: &ClientIp,
+    action: &str,
+    object_type: &str,
+    object_id: Option<&str>,
+    details: Option<serde_json::Value>,
+) {
     let actor = (!principal.user_id.is_empty()).then_some(principal.user_id.as_str());
-    auth::audit::record_best_effort(
+    auth::audit::record_best_effort_with_details(
         state.auth.pool(),
         actor,
         action,
@@ -449,6 +557,7 @@ pub(crate) async fn audit(
         object_id,
         auth::audit::SUCCESS,
         Some(&ip.0),
+        details.as_ref(),
     )
     .await;
 }
@@ -697,9 +806,13 @@ impl Modify for SecurityAddon {
         system::health,
         system::sensor,
         alerts::list_alerts,
+        alerts::alert_timeseries,
+        alerts::batch_set_alert_state,
         alerts::get_alert,
         alerts::related_alerts,
         alerts::alert_timeline,
+        alerts::export_alert,
+        alerts::get_alert_raw,
         alerts::get_alert_state,
         alerts::set_alert_state,
         alerts::set_alert_state_post,
@@ -708,6 +821,10 @@ impl Modify for SecurityAddon {
         pcap::download_pcap,
         rules::rules_status,
         rules::rule_sources,
+        rules::rules_effectiveness,
+        rules::list_rule_versions,
+        rules::get_rule_version,
+        rules::rule_version_diff,
         rules::update_rules,
         rules::rollback_rules,
         stream::alerts_stream,
@@ -718,6 +835,7 @@ impl Modify for SecurityAddon {
         suppressions::delete_suppression,
         assets::list_assets,
         assets::get_asset,
+        assets::get_asset_profile,
         assets::create_asset,
         assets::update_asset,
         assets::update_asset_patch,
@@ -734,7 +852,11 @@ impl Modify for SecurityAddon {
         settings::rollback_settings,
         settings::export_settings,
         settings::import_settings,
-        settings::test_syslog
+        settings::test_syslog,
+        users::list_users,
+        users::create_user,
+        users::update_user,
+        users::reset_password
     ),
     components(schemas(
         ErrorDetail,
@@ -760,6 +882,15 @@ impl Modify for SecurityAddon {
         alerts::TimelineEntry,
         alerts::AlertStateResponse,
         alerts::AlertStateRequest,
+        alerts::AlertBatchStateRequest,
+        alerts::AlertBatchStateResponse,
+        alerts::AlertTimeseriesResponse,
+        alerts::AlertTimeseriesPoint,
+        alerts::AlertSeverityCount,
+        alerts::AlertExportReport,
+        alerts::AlertExportRelated,
+        alerts::AlertExportPcap,
+        alerts::AlertRawResponse,
         dashboard::DashboardResponse,
         dashboard::DashboardWindow,
         dashboard::Workbench,
@@ -780,6 +911,20 @@ impl Modify for SecurityAddon {
         rules::RuleUpdateView,
         rules::RuleTaskView,
         rules::RuleActionResponse,
+        rules::RuleEffectivenessWindow,
+        rules::RuleEffectivenessDay,
+        rules::RuleEffectivenessSummary,
+        rules::RuleEffectivenessItem,
+        rules::RuleEffectivenessResponse,
+        rules::RuleVersionSourceSummary,
+        rules::RuleVersionOverrides,
+        rules::RuleVersionItem,
+        rules::RuleVersionListResponse,
+        rules::RuleVersionDetail,
+        rules::RuleDiffCounts,
+        rules::RuleDiffSide,
+        rules::RuleDiffItem,
+        rules::RuleDiffResponse,
         flows::FlowListResponse,
         flows::FlowItem,
         flows::EventListResponse,
@@ -792,6 +937,18 @@ impl Modify for SecurityAddon {
         assets::AssetNetworkView,
         assets::AssetRequest,
         assets::AssetNetworkRequest,
+        assets::AssetProfileResponse,
+        assets::AssetProfileWindow,
+        assets::AssetProfileAlerts,
+        assets::ProfileSeverityCount,
+        assets::ProfileEventTypeCount,
+        assets::ProfileSignatureItem,
+        assets::ProfilePortItem,
+        assets::ProfileTargetItem,
+        assets::ProfileRecentAlert,
+        assets::AssetProfileEvents,
+        assets::ProfileEventKindStats,
+        assets::ProfileRetention,
         audit::AuditListResponse,
         audit::AuditItem,
         settings::SettingsResponse,
@@ -815,7 +972,14 @@ impl Modify for SecurityAddon {
         auth::TokenCreatedResponse,
         auth::Role,
         auth::Scope,
-        auth::TokenSummary
+        auth::TokenSummary,
+        users::UserView,
+        users::UserListResponse,
+        users::UserCreateRequest,
+        users::UserCreateResponse,
+        users::UserUpdateRequest,
+        users::ResetPasswordRequest,
+        users::ResetPasswordResponse
     )),
     tags(
         (name = "system", description = "Process health and sensor metadata"),
@@ -829,7 +993,8 @@ impl Modify for SecurityAddon {
         (name = "assets", description = "Asset inventory used for enrichment"),
         (name = "audit", description = "Security-relevant actions"),
         (name = "settings", description = "Configuration desired state, apply, versions, rollback and drift"),
-        (name = "auth", description = "Local login, sessions and API tokens")
+        (name = "auth", description = "Local login, sessions and API tokens"),
+        (name = "users", description = "Local user administration (admin only)")
     )
 )]
 pub struct ApiDoc;
@@ -892,14 +1057,22 @@ mod tests {
             "/api/v1/health",
             "/api/v1/sensor",
             "/api/v1/alerts",
+            "/api/v1/alerts/timeseries",
+            "/api/v1/alerts/batch-state",
             "/api/v1/alerts/{alert_id}",
             "/api/v1/alerts/{alert_id}/related",
             "/api/v1/alerts/{alert_id}/timeline",
+            "/api/v1/alerts/{alert_id}/export",
+            "/api/v1/alerts/{alert_id}/raw",
             "/api/v1/alerts/{alert_id}/state",
             "/api/v1/pcap",
             "/api/v1/pcap/{flow_id}",
             "/api/v1/rules",
             "/api/v1/rules/sources",
+            "/api/v1/rules/effectiveness",
+            "/api/v1/rules/versions",
+            "/api/v1/rules/versions/{version}",
+            "/api/v1/rules/versions/{version}/diff",
             "/api/v1/rules/update",
             "/api/v1/rules/rollback",
             "/api/v1/stream/alerts",
@@ -909,6 +1082,7 @@ mod tests {
             "/api/v1/suppressions/{id}",
             "/api/v1/assets",
             "/api/v1/assets/{id}",
+            "/api/v1/assets/{id}/profile",
             "/api/v1/assets/{id}/networks",
             "/api/v1/audit",
             "/api/v1/settings",
@@ -925,10 +1099,126 @@ mod tests {
             "/api/v1/auth/me",
             "/api/v1/auth/tokens",
             "/api/v1/auth/tokens/{id}",
+            "/api/v1/users",
+            "/api/v1/users/{id}",
+            "/api/v1/users/{id}/reset-password",
         ] {
             assert!(paths.contains_key(path), "missing {path}");
         }
 
+        let suppression_item = &doc["components"]["schemas"]["SuppressionItem"];
+        assert!(
+            suppression_item["properties"].get("weekdays").is_some(),
+            "SuppressionItem missing weekdays"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["type"], "array",
+            "SuppressionItem.weekdays must be an array"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["items"]["type"], "integer",
+            "SuppressionItem.weekdays items must be integers"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["items"]["minimum"], 1,
+            "SuppressionItem.weekdays minimum must be 1"
+        );
+        assert_eq!(
+            suppression_item["properties"]["weekdays"]["items"]["maximum"], 7,
+            "SuppressionItem.weekdays maximum must be 7"
+        );
+        for field in ["start_time", "end_time"] {
+            assert!(
+                suppression_item["properties"].get(field).is_some(),
+                "SuppressionItem missing {field}"
+            );
+        }
+        let suppression_request = &doc["components"]["schemas"]["SuppressionRequest"]["properties"];
+        for field in ["weekdays", "start_time", "end_time"] {
+            assert!(
+                suppression_request.get(field).is_some(),
+                "SuppressionRequest missing {field}"
+            );
+        }
+        let request_weekdays = &suppression_request["weekdays"];
+        assert_eq!(
+            request_weekdays["items"]["type"], "integer",
+            "SuppressionRequest.weekdays items must be integers"
+        );
+        assert_eq!(
+            request_weekdays["items"]["minimum"], 1,
+            "SuppressionRequest.weekdays minimum must be 1"
+        );
+        assert_eq!(
+            request_weekdays["items"]["maximum"], 7,
+            "SuppressionRequest.weekdays maximum must be 7"
+        );
+        let sensor_props = &doc["components"]["schemas"]["SensorResponse"]["properties"];
+        assert_eq!(
+            sensor_props["pcap_policy"]["$ref"], "#/components/schemas/PcapPolicyStatus",
+            "SensorResponse.pcap_policy must reference PcapPolicyStatus"
+        );
+        let pcap_policy = &doc["components"]["schemas"]["PcapPolicyStatus"]["properties"];
+        for field in [
+            "mode",
+            "configured_mode",
+            "restart_required",
+            "retention_days",
+            "disk_high_watermark",
+            "per_flow_max_bytes",
+            "extract_before_sec",
+            "extract_after_sec",
+            "flows_dir",
+            "flows_bytes",
+            "flows_files",
+            "flows_max_bytes",
+            "ring_dir",
+            "ring_bytes",
+            "ring_files",
+            "ring_budget_bytes",
+            "ring_file_bytes",
+            "ring_max_files",
+            "ring_cleanup_enabled",
+        ] {
+            assert!(
+                pcap_policy.get(field).is_some(),
+                "PcapPolicyStatus missing {field}"
+            );
+        }
+        let pcap_status = &doc["components"]["schemas"]["PcapStatus"]["properties"];
+        for field in [
+            "retention_ring_deleted_files",
+            "retention_ring_deleted_bytes",
+        ] {
+            assert!(
+                pcap_status.get(field).is_some(),
+                "PcapStatus missing {field}"
+            );
+        }
+        let patch_props = &doc["components"]["schemas"]["SettingsPatch"]["properties"];
+        for field in [
+            "pcap_mode",
+            "pcap_ring_file_bytes",
+            "pcap_ring_max_files",
+            "pcap_ring_budget_bytes",
+        ] {
+            assert!(
+                patch_props.get(field).is_some(),
+                "SettingsPatch missing {field}"
+            );
+        }
+        let settings_props = &doc["components"]["schemas"]["SettingsResponse"]["properties"];
+        for field in [
+            "pcap_mode",
+            "pcap_ring_file_bytes",
+            "pcap_ring_max_files",
+            "pcap_ring_budget_bytes",
+        ] {
+            assert!(
+                settings_props.get(field).is_some(),
+                "SettingsResponse missing {field}"
+            );
+        }
         let schemes = doc["components"]["securitySchemes"]
             .as_object()
             .expect("security schemes");
@@ -979,7 +1269,11 @@ mod tests {
                 "{schema}.flow_id must be a string"
             );
         }
-        for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
+        for path in [
+            "/api/v1/alerts",
+            "/api/v1/alerts/timeseries",
+            "/api/v1/dashboard",
+        ] {
             let params = doc["paths"][path]["get"]["parameters"]
                 .as_array()
                 .expect("parameters");
@@ -997,6 +1291,65 @@ mod tests {
             assert_eq!(dst_port["schema"]["minimum"], 0);
             assert_eq!(dst_port["schema"]["maximum"], 65535);
         }
+        for path in ["/api/v1/alerts", "/api/v1/alerts/timeseries"] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters");
+            assert!(
+                params.iter().any(|parameter| parameter["name"] == "status"),
+                "{path} missing status"
+            );
+        }
+        for path in [
+            "/api/v1/alerts",
+            "/api/v1/alerts/timeseries",
+            "/api/v1/dashboard",
+        ] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|parameter| parameter["name"] == "asset_name"),
+                "{path} missing asset_name"
+            );
+        }
+        let timeseries_params = doc["paths"]["/api/v1/alerts/timeseries"]["get"]["parameters"]
+            .as_array()
+            .expect("timeseries parameters");
+        let bucket = timeseries_params
+            .iter()
+            .find(|parameter| parameter["name"] == "bucket_seconds")
+            .expect("bucket_seconds parameter");
+        assert_eq!(bucket["schema"]["minimum"], 300);
+        assert_eq!(bucket["schema"]["maximum"], 300);
+        for field in ["triage_status", "assignee_id", "triage_updated_at"] {
+            assert!(
+                doc["components"]["schemas"]["AlertItem"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "AlertItem missing {field}"
+            );
+        }
+        assert!(
+            doc["components"]["schemas"]
+                .get("AlertBatchStateRequest")
+                .is_some(),
+            "missing AlertBatchStateRequest"
+        );
+        assert!(
+            doc["components"]["schemas"]
+                .get("AlertExportReport")
+                .is_some(),
+            "missing AlertExportReport"
+        );
+        assert!(
+            doc["components"]["schemas"]
+                .get("AlertRawResponse")
+                .is_some(),
+            "missing AlertRawResponse"
+        );
         let assert_string_param = |path: &str, method: &str, name: &str, location: &str| {
             let params = doc["paths"][path][method]["parameters"]
                 .as_array()
@@ -1016,6 +1369,52 @@ mod tests {
         }
         assert_string_param("/api/v1/flows", "get", "flow_id", "query");
         assert_string_param("/api/v1/events/{event_type}", "get", "flow_id", "query");
+        let params_for = |path: &str| -> Vec<&serde_json::Value> {
+            doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters")
+                .iter()
+                .collect()
+        };
+        for name in [
+            "ip",
+            "src_ip",
+            "dst_ip",
+            "src_port",
+            "dst_port",
+            "port",
+            "proto",
+            "app_proto",
+        ] {
+            assert!(
+                params_for("/api/v1/flows")
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/flows missing {name}"
+            );
+        }
+        for name in [
+            "ip", "src_ip", "dst_ip", "src_port", "dst_port", "port", "domain",
+        ] {
+            assert!(
+                params_for("/api/v1/events/{event_type}")
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/events/{{event_type}} missing {name}"
+            );
+        }
+        for path in ["/api/v1/flows", "/api/v1/events/{event_type}"] {
+            for name in ["src_port", "dst_port", "port"] {
+                let port = params_for(path)
+                    .into_iter()
+                    .find(|parameter| parameter["name"] == name)
+                    .unwrap_or_else(|| panic!("{path} missing {name}"));
+                assert_eq!(port["schema"]["type"], "integer", "{path} {name}");
+                assert_eq!(port["schema"]["minimum"], 0, "{path} {name}");
+                assert_eq!(port["schema"]["maximum"], 65535, "{path} {name}");
+            }
+        }
+        assert_string_param("/api/v1/events/{event_type}", "get", "domain", "query");
         assert_string_param("/api/v1/alerts/{alert_id}", "get", "alert_id", "path");
         assert_string_param(
             "/api/v1/alerts/{alert_id}/related",
@@ -1046,6 +1445,183 @@ mod tests {
             .expect("limit parameter");
         assert_eq!(limit["schema"]["minimum"], 1);
         assert_eq!(limit["schema"]["maximum"], 500);
+
+        let effectiveness_params = params_for("/api/v1/rules/effectiveness");
+        for name in [
+            "days",
+            "q",
+            "source",
+            "status",
+            "enabled",
+            "sensor_id",
+            "sort",
+            "order",
+            "limit",
+            "offset",
+        ] {
+            assert!(
+                effectiveness_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/rules/effectiveness missing {name}"
+            );
+        }
+        let days = effectiveness_params
+            .iter()
+            .find(|parameter| parameter["name"] == "days")
+            .expect("days parameter");
+        assert_eq!(days["schema"]["minimum"], 1);
+        assert_eq!(days["schema"]["maximum"], 90);
+        for path in [
+            "/api/v1/rules/versions",
+            "/api/v1/rules/versions/{version}/diff",
+        ] {
+            let params = params_for(path);
+            for name in ["limit", "offset"] {
+                assert!(
+                    params.iter().any(|parameter| parameter["name"] == name),
+                    "{path} missing {name}"
+                );
+            }
+        }
+        let diff_params = params_for("/api/v1/rules/versions/{version}/diff");
+        for name in ["against", "change"] {
+            assert!(
+                diff_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "diff missing {name}"
+            );
+        }
+        assert!(
+            params_for("/api/v1/rules/versions/{version}")
+                .iter()
+                .any(|parameter| parameter["name"] == "version" && parameter["in"] == "path"),
+            "version detail missing version path parameter"
+        );
+        for schema in [
+            "RuleEffectivenessResponse",
+            "RuleVersionListResponse",
+            "RuleDiffResponse",
+            "UserView",
+            "UserListResponse",
+            "UserCreateRequest",
+            "UserCreateResponse",
+            "UserUpdateRequest",
+            "ResetPasswordRequest",
+            "ResetPasswordResponse",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing {schema}"
+            );
+        }
+        let user_view = &doc["components"]["schemas"]["UserView"]["properties"];
+        for field in [
+            "id",
+            "username",
+            "role",
+            "disabled",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(user_view.get(field).is_some(), "UserView missing {field}");
+        }
+        assert!(
+            user_view.get("password_hash").is_none(),
+            "UserView must not expose password_hash"
+        );
+        let audit_item = &doc["components"]["schemas"]["AuditItem"]["properties"];
+        assert!(
+            audit_item.get("details").is_some(),
+            "AuditItem must expose details"
+        );
+        let update_schema = &doc["components"]["schemas"]["UserUpdateRequest"];
+        assert!(
+            update_schema["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("At least one")),
+            "UserUpdateRequest description must state the at-least-one-field rule"
+        );
+        let reset_post = &doc["paths"]["/api/v1/users/{id}/reset-password"]["post"];
+        assert!(
+            !reset_post["requestBody"]["required"]
+                .as_bool()
+                .unwrap_or(false),
+            "reset-password request body must be optional"
+        );
+        for (path, method) in [
+            ("/api/v1/users", "get"),
+            ("/api/v1/users", "post"),
+            ("/api/v1/users/{id}", "patch"),
+            ("/api/v1/users/{id}/reset-password", "post"),
+        ] {
+            assert!(
+                doc["paths"][path].get(method).is_some(),
+                "missing {method} {path}"
+            );
+        }
+
+        let asset_list_params = params_for("/api/v1/assets");
+        for name in ["limit", "cursor", "q"] {
+            assert!(
+                asset_list_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/assets missing {name}"
+            );
+        }
+        assert!(
+            doc["components"]["schemas"]["AssetListResponse"]["properties"]
+                .get("next_cursor")
+                .is_some(),
+            "AssetListResponse missing next_cursor"
+        );
+        let profile_params = params_for("/api/v1/assets/{id}/profile");
+        for name in ["days", "from", "to"] {
+            assert!(
+                profile_params
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "/api/v1/assets/{{id}}/profile missing {name}"
+            );
+        }
+        let days = profile_params
+            .iter()
+            .find(|parameter| parameter["name"] == "days")
+            .expect("profile days parameter");
+        assert_eq!(days["schema"]["minimum"], 1);
+        assert_eq!(days["schema"]["maximum"], 180);
+        for schema in [
+            "AssetProfileResponse",
+            "AssetProfileWindow",
+            "AssetProfileAlerts",
+            "ProfileSeverityCount",
+            "ProfileEventTypeCount",
+            "ProfileSignatureItem",
+            "ProfilePortItem",
+            "ProfileTargetItem",
+            "ProfileRecentAlert",
+            "AssetProfileEvents",
+            "ProfileEventKindStats",
+            "ProfileRetention",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing {schema}"
+            );
+        }
+        assert!(
+            doc["components"]["schemas"]["AssetProfileResponse"]["properties"]
+                .get("retention")
+                .is_some(),
+            "AssetProfileResponse missing retention"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["ProfileRecentAlert"]["properties"]["alert_id"]["type"],
+            "string",
+            "ProfileRecentAlert.alert_id must be a string"
+        );
     }
 
     #[test]

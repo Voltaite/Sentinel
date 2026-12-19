@@ -37,12 +37,32 @@ export type AlertRelated = components['schemas']['AlertRelatedResponse'];
 export type AlertTimeline = components['schemas']['AlertTimelineResponse'];
 export type AlertState = components['schemas']['AlertStateResponse'];
 export type AlertStateStatus = 'open' | 'acknowledged' | 'closed' | 'false_positive';
+export type AlertTimeseries = components['schemas']['AlertTimeseriesResponse'];
+export type AlertTimeseriesPoint = components['schemas']['AlertTimeseriesPoint'];
+export type AlertExportReport = components['schemas']['AlertExportReport'];
+export type AlertRaw = components['schemas']['AlertRawResponse'];
+export type AlertBatchStateInput = components['schemas']['AlertBatchStateRequest'];
+export type AlertBatchStateResponse = components['schemas']['AlertBatchStateResponse'];
 export type TimelineEntry = components['schemas']['TimelineEntry'];
 export type Suppression = components['schemas']['SuppressionItem'];
 export type SuppressionList = components['schemas']['SuppressionListResponse'];
-export type SuppressionMatchType = 'category' | 'tag' | 'mitre_tactic' | 'signature';
+export type SuppressionMatchType =
+	| 'category'
+	| 'tag'
+	| 'mitre_tactic'
+	| 'signature'
+	| 'src_ip'
+	| 'dst_ip'
+	| 'cidr'
+	| 'port'
+	| 'domain';
 export type PcapItem = components['schemas']['PcapItem'];
 export type PcapList = components['schemas']['PcapListResponse'];
+export type FlowItem = components['schemas']['FlowItem'];
+export type FlowList = components['schemas']['FlowListResponse'];
+export type EventItem = components['schemas']['EventItem'];
+export type EventList = components['schemas']['EventListResponse'];
+export type EventKind = 'dns' | 'tls' | 'http';
 export type Dashboard = components['schemas']['DashboardResponse'];
 export type DashboardWindow = components['schemas']['DashboardWindow'];
 export type DashboardWorkbench = components['schemas']['Workbench'];
@@ -64,11 +84,28 @@ export type RuleUpdate = components['schemas']['RuleUpdateView'];
 export type RuleTask = components['schemas']['RuleTaskView'];
 export type RulesStatus = components['schemas']['RuleStatusResponse'];
 export type RuleAction = components['schemas']['RuleActionResponse'];
+export type RuleEffectiveness = components['schemas']['RuleEffectivenessResponse'];
+export type RuleEffectivenessItem = components['schemas']['RuleEffectivenessItem'];
+export type RuleEffectivenessDay = components['schemas']['RuleEffectivenessDay'];
+export type RuleEffectivenessSummary = components['schemas']['RuleEffectivenessSummary'];
+export type RuleEffectivenessWindow = components['schemas']['RuleEffectivenessWindow'];
+export type RuleVersionItem = components['schemas']['RuleVersionItem'];
+export type RuleVersionList = components['schemas']['RuleVersionListResponse'];
+export type RuleVersionDetail = components['schemas']['RuleVersionDetail'];
+export type RuleVersionSourceSummary = components['schemas']['RuleVersionSourceSummary'];
+export type RuleVersionOverrides = components['schemas']['RuleVersionOverrides'];
+export type RuleDiff = components['schemas']['RuleDiffResponse'];
+export type RuleDiffItem = components['schemas']['RuleDiffItem'];
+export type RuleDiffSide = components['schemas']['RuleDiffSide'];
+export type RuleDiffCounts = components['schemas']['RuleDiffCounts'];
 export type AssetNetwork = components['schemas']['AssetNetworkView'];
 export type Asset = components['schemas']['AssetView'];
 export type AssetList = components['schemas']['AssetListResponse'];
 export type AssetInput = components['schemas']['AssetRequest'];
 export type AssetNetworkInput = components['schemas']['AssetNetworkRequest'];
+export type AssetProfile = components['schemas']['AssetProfileResponse'];
+export type AssetProfileAlert = components['schemas']['ProfileRecentAlert'];
+export type AssetProfileWindow = components['schemas']['AssetProfileWindow'];
 export type SettingsSummary = components['schemas']['SettingsResponse'];
 /** Partial desired-state body accepted by `PATCH`/`PUT /api/v1/settings`. */
 export type SettingsPatch = Partial<components['schemas']['SettingsPatch']>;
@@ -89,6 +126,13 @@ export type TokenList = components['schemas']['TokenListResponse'];
 export type TokenCreated = components['schemas']['TokenCreatedResponse'];
 export type TokenCreateInput = components['schemas']['TokenCreateRequest'];
 export type TokenScope = components['schemas']['Scope'];
+export type UserView = components['schemas']['UserView'];
+export type UserList = components['schemas']['UserListResponse'];
+export type UserCreateInput = components['schemas']['UserCreateRequest'];
+export type UserCreated = components['schemas']['UserCreateResponse'];
+export type UserUpdateInput = components['schemas']['UserUpdateRequest'];
+export type ResetPasswordInput = components['schemas']['ResetPasswordRequest'];
+export type ResetPasswordResult = components['schemas']['ResetPasswordResponse'];
 export type ApiClient = Client<paths>;
 type ErrorEnvelope = components['schemas']['ErrorResponse'];
 
@@ -351,6 +395,8 @@ export interface AlertFilterQuery {
 	event_type?: string;
 	/** One asset name or a comma-separated list (src_asset or dst_asset). */
 	asset?: string;
+	/** Single exact asset name (commas kept as part of the name). */
+	asset_name?: string;
 	/** Exact source IP address (IPv4 or IPv6). */
 	src_ip?: string;
 	/** Exact destination IP address (IPv4 or IPv6). */
@@ -359,6 +405,8 @@ export interface AlertFilterQuery {
 	dst_port?: string;
 	/** Target asset group, non-empty, at most 256 UTF-8 bytes. */
 	asset_group?: string;
+	/** Triage status filter: open, acknowledged, closed, false_positive or untriaged. */
+	status?: string;
 	/** Accepted and ignored by the backend; full-text search is not implemented. */
 	q?: string;
 }
@@ -386,6 +434,58 @@ export interface TimelineOptions extends AlertFocusQuery {
 	window_seconds?: number;
 }
 
+/** Options accepted by {@link getAlertTimeseries}. */
+export interface AlertTimeseriesOptions extends AlertFilterQuery {
+	/** Bucket width; omitted or 300 (5 minutes) only. */
+	bucket_seconds?: number;
+}
+
+/** Options accepted by alert export downloads. */
+export interface AlertExportOptions extends AlertFocusQuery {
+	window_seconds?: number;
+}
+
+/** Filters accepted by `GET /api/v1/flows`. */
+export interface FlowFilterQuery {
+	from?: string;
+	to?: string;
+	sensor_id?: string;
+	flow_id?: string;
+	ip?: string;
+	src_ip?: string;
+	dst_ip?: string;
+	src_port?: string;
+	dst_port?: string;
+	port?: string;
+	proto?: string;
+	app_proto?: string;
+}
+
+export interface ListFlowsOptions extends FlowFilterQuery {
+	limit?: number;
+	cursor?: string;
+}
+
+/** Filters accepted by `GET /api/v1/events/{event_type}`. */
+export interface EventFilterQuery {
+	from?: string;
+	to?: string;
+	sensor_id?: string;
+	flow_id?: string;
+	ip?: string;
+	src_ip?: string;
+	dst_ip?: string;
+	src_port?: string;
+	dst_port?: string;
+	port?: string;
+	domain?: string;
+}
+
+export interface ListEventsOptions extends EventFilterQuery {
+	limit?: number;
+	cursor?: string;
+}
+
 export interface ListSuppressionsOptions {
 	limit?: number;
 	cursor?: string;
@@ -396,6 +496,12 @@ export interface SuppressionInput {
 	match_value: string;
 	reason?: string | null;
 	expires_at?: string | null;
+	/** 1 = Monday .. 7 = Sunday; omitted or [] means every day. */
+	weekdays?: number[] | null;
+	/** Local HH:MM in the backend rules.timezone; pair with end_time. */
+	start_time?: string | null;
+	/** Local HH:MM; earlier than start_time spans midnight. */
+	end_time?: string | null;
 }
 
 export interface ListPcapOptions {
@@ -447,6 +553,27 @@ export async function listAlerts(
 	return data;
 }
 
+/** `GET /api/v1/alerts/timeseries`: fixed 5-minute alert counts with the list filters. */
+export async function getAlertTimeseries(
+	options: AlertTimeseriesOptions = {},
+	client: Client<paths> = api
+): Promise<AlertTimeseries> {
+	const { bucket_seconds, ...filters } = options;
+	const query: Record<string, unknown> = {};
+	if (bucket_seconds !== undefined) query.bucket_seconds = bucket_seconds;
+	Object.assign(query, compactQuery(filters));
+	type TimeseriesQuery = NonNullable<
+		paths['/api/v1/alerts/timeseries']['get']['parameters']['query']
+	>;
+	const { data, error, response } = await client.GET('/api/v1/alerts/timeseries', {
+		params: { query: query as TimeseriesQuery }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
 /** `GET /api/v1/dashboard`, sharing the `/api/v1/alerts` filter parameters. */
 export async function listDashboard(
 	options: AlertFilterQuery = {},
@@ -458,6 +585,87 @@ export async function listDashboard(
 			query: query as NonNullable<
 				paths['/api/v1/dashboard']['get']['parameters']['query']
 			>
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** Convert a validated port filter string to the backend's numeric query type. */
+function portNumber(raw: string | undefined): number | undefined {
+	if (raw === undefined || raw === '') return undefined;
+	const value = Number(raw);
+	if (!Number.isInteger(value) || value < 0 || value > 65535) return undefined;
+	return value;
+}
+
+/** `GET /api/v1/flows`, newest first, with optional filters and keyset paging. */
+export async function listFlows(
+	options: ListFlowsOptions = {},
+	client: Client<paths> = api
+): Promise<FlowList> {
+	const { limit, cursor, ...filters } = options;
+	type FlowQuery = NonNullable<paths['/api/v1/flows']['get']['parameters']['query']>;
+	const query: FlowQuery = {};
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+	if (filters.from) query.from = filters.from;
+	if (filters.to) query.to = filters.to;
+	if (filters.sensor_id) query.sensor_id = filters.sensor_id;
+	if (filters.flow_id) query.flow_id = filters.flow_id;
+	if (filters.ip) query.ip = filters.ip;
+	if (filters.src_ip) query.src_ip = filters.src_ip;
+	if (filters.dst_ip) query.dst_ip = filters.dst_ip;
+	const srcPort = portNumber(filters.src_port);
+	if (srcPort !== undefined) query.src_port = srcPort;
+	const dstPort = portNumber(filters.dst_port);
+	if (dstPort !== undefined) query.dst_port = dstPort;
+	const port = portNumber(filters.port);
+	if (port !== undefined) query.port = port;
+	if (filters.proto) query.proto = filters.proto;
+	if (filters.app_proto) query.app_proto = filters.app_proto;
+	const { data, error, response } = await client.GET('/api/v1/flows', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/events/{event_type}` for dns/tls/http, newest first. */
+export async function listEvents(
+	eventType: EventKind | string,
+	options: ListEventsOptions = {},
+	client: Client<paths> = api
+): Promise<EventList> {
+	const { limit, cursor, ...filters } = options;
+	type EventQuery = NonNullable<
+		paths['/api/v1/events/{event_type}']['get']['parameters']['query']
+	>;
+	const query: EventQuery = {};
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+	if (filters.from) query.from = filters.from;
+	if (filters.to) query.to = filters.to;
+	if (filters.sensor_id) query.sensor_id = filters.sensor_id;
+	if (filters.flow_id) query.flow_id = filters.flow_id;
+	if (filters.ip) query.ip = filters.ip;
+	if (filters.src_ip) query.src_ip = filters.src_ip;
+	if (filters.dst_ip) query.dst_ip = filters.dst_ip;
+	const srcPort = portNumber(filters.src_port);
+	if (srcPort !== undefined) query.src_port = srcPort;
+	const dstPort = portNumber(filters.dst_port);
+	if (dstPort !== undefined) query.dst_port = dstPort;
+	const port = portNumber(filters.port);
+	if (port !== undefined) query.port = port;
+	if (filters.domain) query.domain = filters.domain;
+	const { data, error, response } = await client.GET('/api/v1/events/{event_type}', {
+		params: {
+			path: { event_type: eventType },
+			query
 		}
 	});
 	if (error || !data) {
@@ -548,6 +756,78 @@ export async function setAlertState(
 		throw toError(response.status, error, response);
 	}
 	return data;
+}
+
+/** `POST /api/v1/alerts/batch-state`: all-or-nothing triage update for up to 200 alerts. */
+export async function batchSetAlertState(
+	body: AlertBatchStateInput,
+	client: Client<paths> = api
+): Promise<AlertBatchStateResponse> {
+	const { data, error, response } = await client.POST('/api/v1/alerts/batch-state', {
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/export`: full JSON report for one alert. */
+export async function getAlertExport(
+	alertId: string,
+	query: AlertExportOptions = {},
+	client: Client<paths> = api
+): Promise<AlertExportReport> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/export', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/raw`: lightweight sanitized raw EVE row. */
+export async function getAlertRaw(
+	alertId: string,
+	query: AlertFocusQuery = {},
+	client: Client<paths> = api
+): Promise<AlertRaw> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/raw', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/export` as a downloadable JSON blob. */
+export async function downloadAlertExport(
+	alertId: string,
+	query: AlertExportOptions = {},
+	client: Client<paths> = api
+): Promise<PcapDownload> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/export', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		},
+		parseAs: 'blob'
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return {
+		blob: data,
+		filename: filenameFromDisposition(response.headers.get('content-disposition'))
+	};
 }
 
 /** `GET /api/v1/suppressions`, newest first. */
@@ -748,11 +1028,179 @@ export async function rollbackRules(client: Client<paths> = api): Promise<RuleAc
 	return data;
 }
 
+/** Options accepted by {@link getRuleEffectiveness}. */
+export interface RuleEffectivenessOptions {
+	/** UTC calendar days, 1-90 (backend default 7). */
+	days?: number;
+	/** Case-insensitive search over SID/description/category/source/direction. */
+	q?: string;
+	/** Exact source filter. */
+	source?: string;
+	/** Verdict filter: active, stale or no_hits. */
+	status?: string;
+	/** Filter by membership in the current catalog. */
+	enabled?: boolean;
+	/** Only count alerts from this sensor. */
+	sensor_id?: string;
+	/** signature_id, hits or last_hit. */
+	sort?: string;
+	/** asc or desc. */
+	order?: string;
+	/** Page size, 1-500 (backend default 50); caps items only, not summary/total. */
+	limit?: number;
+	/** Row offset, 0-1000000; offset paging over live data can repeat/skip rows. */
+	offset?: number;
+}
+
+/** `GET /api/v1/rules/effectiveness`: window summary and paginated rule hits. */
+export async function getRuleEffectiveness(
+	options: RuleEffectivenessOptions = {},
+	client: Client<paths> = api
+): Promise<RuleEffectiveness> {
+	const query: Record<string, unknown> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.source?.trim()) query.source = options.source.trim();
+	if (options.status) query.status = options.status;
+	if (options.enabled !== undefined) query.enabled = options.enabled;
+	if (options.sensor_id?.trim()) query.sensor_id = options.sensor_id.trim();
+	if (options.sort) query.sort = options.sort;
+	if (options.order) query.order = options.order;
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.offset !== undefined) query.offset = options.offset;
+	const { data, error, response } = await client.GET('/api/v1/rules/effectiveness', {
+		params: { query: query as NonNullable<paths['/api/v1/rules/effectiveness']['get']['parameters']['query']> }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/rules/versions`: complete version directories, newest first. */
+export async function listRuleVersions(
+	options: { limit?: number; offset?: number } = {},
+	client: Client<paths> = api
+): Promise<RuleVersionList> {
+	const query: NonNullable<
+		paths['/api/v1/rules/versions']['get']['parameters']['query']
+	> = {};
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.offset !== undefined) query.offset = options.offset;
+	const { data, error, response } = await client.GET('/api/v1/rules/versions', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/rules/versions/{version}`: manifest summary for one version. */
+export async function getRuleVersion(
+	version: string,
+	client: Client<paths> = api
+): Promise<RuleVersionDetail> {
+	const { data, error, response } = await client.GET('/api/v1/rules/versions/{version}', {
+		params: { path: { version } }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** Options accepted by {@link getRuleVersionDiff}. */
+export interface RuleDiffOptions {
+	/** previous (default), current or another listed version name. */
+	against?: string;
+	/** Comma separated added/removed/changed filter. */
+	change?: string;
+	/** Page size, 1-500 (backend default 50); caps items only, not full counts. */
+	limit?: number;
+	/** Row offset, 0-1000000. */
+	offset?: number;
+}
+
+/** `GET /api/v1/rules/versions/{version}/diff`: per-rule diff rows. */
+export async function getRuleVersionDiff(
+	version: string,
+	options: RuleDiffOptions = {},
+	client: Client<paths> = api
+): Promise<RuleDiff> {
+	const query: NonNullable<
+		paths['/api/v1/rules/versions/{version}/diff']['get']['parameters']['query']
+	> = {};
+	if (options.against) query.against = options.against;
+	if (options.change) query.change = options.change;
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.offset !== undefined) query.offset = options.offset;
+	const { data, error, response } = await client.GET('/api/v1/rules/versions/{version}/diff', {
+		params: { path: { version }, query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
 // --- Assets endpoints -------------------------------------------------------
 
-/** `GET /api/v1/assets`: every asset with its networks, ordered by name. */
-export async function listAssets(client: Client<paths> = api): Promise<AssetList> {
-	const { data, error, response } = await client.GET('/api/v1/assets');
+/** Keyset pagination and search options for `GET /api/v1/assets`. */
+export interface AssetListOptions {
+	/** Page size, 1-500 (backend default 50). */
+	limit?: number;
+	/** Opaque `next_cursor` from the previous page. */
+	cursor?: string;
+	/** Case-insensitive substring search; empty/whitespace means no search. */
+	q?: string;
+}
+
+/** Window options for `GET /api/v1/assets/{id}/profile`. */
+export interface AssetProfileOptions {
+	/** Window length in days, 1-180 (backend default 30); not combined with from/to. */
+	days?: number;
+	/** Inclusive lower bound, RFC 3339. */
+	from?: string;
+	/** Exclusive upper bound, RFC 3339. */
+	to?: string;
+}
+
+/** `GET /api/v1/assets`: assets with networks, ordered by (name, id). */
+export async function listAssets(
+	options: AssetListOptions = {},
+	client: Client<paths> = api
+): Promise<AssetList> {
+	const query: NonNullable<
+		paths['/api/v1/assets']['get']['parameters']['query']
+	> = {};
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor) query.cursor = options.cursor;
+	if (options.q) query.q = options.q;
+	const { data, error, response } = await client.GET('/api/v1/assets', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/assets/{id}/profile`: asset info plus alert/event aggregates. */
+export async function getAssetProfile(
+	id: string,
+	options: AssetProfileOptions = {},
+	client: Client<paths> = api
+): Promise<AssetProfile> {
+	const query: NonNullable<
+		paths['/api/v1/assets/{id}/profile']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	const { data, error, response } = await client.GET('/api/v1/assets/{id}/profile', {
+		params: { path: { id }, query }
+	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
 	}
@@ -1033,6 +1481,64 @@ export async function deleteToken(id: string, client: Client<paths> = api): Prom
 	});
 	if (response.status === 204) return;
 	throw toError(response.status, error, response);
+}
+
+// --- User endpoints ---------------------------------------------------------
+
+/** `GET /api/v1/users`: every user ordered by username (admin). */
+export async function listUsers(client: Client<paths> = api): Promise<UserList> {
+	const { data, error, response } = await client.GET('/api/v1/users');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/users`: create a user; a generated password is returned once. */
+export async function createUser(
+	body: UserCreateInput,
+	client: Client<paths> = api
+): Promise<UserCreated> {
+	const { data, error, response } = await client.POST('/api/v1/users', { body });
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PATCH /api/v1/users/{id}`: update role and/or disabled state (admin). */
+export async function updateUser(
+	id: string,
+	body: UserUpdateInput,
+	client: Client<paths> = api
+): Promise<UserView> {
+	const { data, error, response } = await client.PATCH('/api/v1/users/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/users/{id}/reset-password`: reset and revoke credentials (admin). */
+export async function resetUserPassword(
+	id: string,
+	body: ResetPasswordInput = {},
+	client: Client<paths> = api
+): Promise<ResetPasswordResult> {
+	const { data, error, response } = await client.POST(
+		'/api/v1/users/{id}/reset-password',
+		{
+			params: { path: { id } },
+			body
+		}
+	);
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
 }
 
 // --- Sensor endpoints -------------------------------------------------------

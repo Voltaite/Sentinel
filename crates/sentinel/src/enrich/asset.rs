@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 
 /// The `assets.asset_type` enum. PLAN.md §6.5 names the types in Chinese
@@ -176,6 +177,44 @@ pub struct Asset {
     pub description: Option<String>,
     /// Networks assigned to this asset.
     pub networks: Vec<Network>,
+}
+
+/// Default page size for [`AssetService::list_assets_page`].
+pub const DEFAULT_ASSET_PAGE_LIMIT: u32 = 50;
+/// Maximum page size for [`AssetService::list_assets_page`].
+pub const MAX_ASSET_PAGE_LIMIT: u32 = 500;
+
+/// One keyset page request for [`AssetService::list_assets_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetPageRequest {
+    /// Search text matched case-insensitively against name, group, owner,
+    /// tags, description and network CIDR/note. `None` or whitespace means no
+    /// search filter.
+    pub q: Option<String>,
+    /// Keyset position `(name, id)` of the last row on the previous page.
+    pub after: Option<(String, String)>,
+    /// Maximum rows to return. `0` falls back to [`DEFAULT_ASSET_PAGE_LIMIT`]
+    /// and values above [`MAX_ASSET_PAGE_LIMIT`] are capped.
+    pub limit: u32,
+}
+
+impl Default for AssetPageRequest {
+    fn default() -> Self {
+        Self {
+            q: None,
+            after: None,
+            limit: DEFAULT_ASSET_PAGE_LIMIT,
+        }
+    }
+}
+
+/// One page of assets with networks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetPage {
+    /// Rows on this page, ordered by `(name, id)` ascending.
+    pub assets: Vec<Asset>,
+    /// True when at least one more row follows this page.
+    pub has_more: bool,
 }
 
 /// Fields accepted when creating or replacing an asset.
@@ -908,41 +947,126 @@ impl AssetService {
             .fetch_all(&self.pool)
             .await?
         {
-            let asset_id: String = row.try_get("asset_id")?;
-            networks.entry(asset_id).or_default().push(Network {
-                id: row.try_get("id")?,
-                asset_id: row.try_get("asset_id")?,
-                cidr: row.try_get("cidr")?,
-                prefix_len: 0,
-                note: row.try_get("note")?,
-            });
+            let network = parse_network_row(&row)?;
+            networks
+                .entry(network.asset_id.clone())
+                .or_default()
+                .push(network);
         }
 
         let mut assets = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.try_get("id")?;
-            let asset_type: String = row.try_get("asset_type")?;
-            let criticality: String = row.try_get("criticality")?;
-            let tags: String = row.try_get("tags")?;
-            let mut asset_networks = networks.remove(&id).unwrap_or_default();
-            for network in &mut asset_networks {
-                if let Ok((_, prefix_len)) = normalize_cidr(&network.cidr) {
-                    network.prefix_len = prefix_len;
-                }
-            }
-            assets.push(Asset {
-                id,
-                name: row.try_get("name")?,
-                asset_type: AssetType::from_str(&asset_type).map_err(AssetError::Invalid)?,
-                group: row.try_get("asset_group")?,
-                owner: row.try_get("owner")?,
-                criticality: Criticality::from_str(&criticality).map_err(AssetError::Invalid)?,
-                tags: serde_json::from_str(&tags).unwrap_or_default(),
-                description: row.try_get("description")?,
-                networks: asset_networks,
-            });
+            let asset_networks = networks.remove(&id).unwrap_or_default();
+            assets.push(parse_asset_row(&row, asset_networks)?);
         }
         Ok(assets)
+    }
+
+    /// One keyset page of assets ordered by `(name, id)` ascending, with
+    /// optional case-insensitive substring search.
+    ///
+    /// The search matches `name`, `asset_group`, `owner`, each `tags` JSON
+    /// array element (never JSON punctuation such as quotes/brackets),
+    /// `description`, and the CIDR/note of assigned networks. `%`, `_` and
+    /// `\` in the search text are escaped for a SQLite `LIKE ... ESCAPE '\'`
+    /// pattern and every value is bound as a parameter.
+    ///
+    /// # Errors
+    ///
+    /// [`AssetError::Database`] when the rows cannot be read.
+    pub async fn list_assets_page(
+        &self,
+        request: &AssetPageRequest,
+    ) -> Result<AssetPage, AssetError> {
+        let limit = match request.limit {
+            0 => DEFAULT_ASSET_PAGE_LIMIT,
+            value => value.min(MAX_ASSET_PAGE_LIMIT),
+        };
+        let mut conditions: Vec<String> = Vec::new();
+        let mut pattern: Option<String> = None;
+        if let Some(q) = request
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            pattern = Some(format!("%{}%", escape_like(q)));
+            conditions.push(
+                "(LOWER(a.name) LIKE LOWER(?) ESCAPE '\\' \
+                 OR LOWER(COALESCE(a.asset_group, '')) LIKE LOWER(?) ESCAPE '\\' \
+                 OR LOWER(COALESCE(a.owner, '')) LIKE LOWER(?) ESCAPE '\\' \
+                 OR (json_valid(a.tags) AND EXISTS ( \
+                    SELECT 1 FROM json_each(a.tags) AS tag \
+                    WHERE LOWER(CAST(tag.value AS TEXT)) LIKE LOWER(?) ESCAPE '\\')) \
+                 OR LOWER(COALESCE(a.description, '')) LIKE LOWER(?) ESCAPE '\\' \
+                 OR EXISTS (SELECT 1 FROM asset_networks n WHERE n.asset_id = a.id \
+                    AND (LOWER(n.cidr) LIKE LOWER(?) ESCAPE '\\' \
+                         OR LOWER(COALESCE(n.note, '')) LIKE LOWER(?) ESCAPE '\\')))"
+                    .to_owned(),
+            );
+        }
+        if request.after.is_some() {
+            conditions.push("(a.name, a.id) > (?, ?)".to_owned());
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT a.id, a.name, a.asset_type, a.asset_group, a.owner, a.criticality, \
+             a.tags, a.description FROM assets a{where_clause} \
+             ORDER BY a.name ASC, a.id ASC LIMIT ?"
+        );
+        // Only static condition fragments and bind placeholders are formatted
+        // into `sql`; every user value is bound below.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(pattern) = &pattern {
+            for _ in 0..7 {
+                query = query.bind(pattern);
+            }
+        }
+        if let Some((name, id)) = &request.after {
+            query = query.bind(name).bind(id);
+        }
+        let fetch_limit = i64::from(limit.saturating_add(1));
+        let rows = query.bind(fetch_limit).fetch_all(&self.pool).await?;
+        let has_more = rows.len() > limit as usize;
+        let rows: Vec<SqliteRow> = rows.into_iter().take(limit as usize).collect::<Vec<_>>();
+
+        let ids: Vec<String> = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("id"))
+            .collect::<Result<_, _>>()?;
+        let mut networks: HashMap<String, Vec<Network>> = HashMap::new();
+        if !ids.is_empty() {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            let sql = format!(
+                "SELECT id, asset_id, cidr, note FROM asset_networks \
+                 WHERE asset_id IN ({placeholders}) ORDER BY cidr"
+            );
+            // The formatted part is only the placeholder list; ids are bound.
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in &ids {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                let network = parse_network_row(&row)?;
+                networks
+                    .entry(network.asset_id.clone())
+                    .or_default()
+                    .push(network);
+            }
+        }
+
+        let mut assets = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let id: String = row.try_get("id")?;
+            let asset_networks = networks.remove(&id).unwrap_or_default();
+            assets.push(parse_asset_row(row, asset_networks)?);
+        }
+        Ok(AssetPage { assets, has_more })
     }
 
     /// One asset by id or name.
@@ -962,10 +1086,17 @@ impl AssetService {
             .find(|asset| asset.id == id))
     }
 
-    /// Resolve an asset id from either its id or its name.
+    /// Resolve an asset id from either its id or its name; an exact id match
+    /// always wins so a name that equals another asset's id is unambiguous.
     async fn resolve(&self, id_or_name: &str) -> Result<Option<String>, AssetError> {
-        let row = sqlx::query("SELECT id FROM assets WHERE id = ? OR name = ?")
+        if let Some(row) = sqlx::query("SELECT id FROM assets WHERE id = ?")
             .bind(id_or_name)
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some(row.get::<String, _>("id")));
+        }
+        let row = sqlx::query("SELECT id FROM assets WHERE name = ?")
             .bind(id_or_name)
             .fetch_optional(&self.pool)
             .await?;
@@ -1053,6 +1184,49 @@ impl AssetService {
             .ok_or_else(|| AssetError::NotFound(format!("asset {asset:?}")))?;
         Ok(asset.networks)
     }
+}
+
+/// Escape `%`, `_` and `\` for a SQLite `LIKE ... ESCAPE '\'` pattern.
+fn escape_like(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn parse_network_row(row: &SqliteRow) -> Result<Network, AssetError> {
+    let cidr: String = row.try_get("cidr")?;
+    let prefix_len = normalize_cidr(&cidr)
+        .ok()
+        .map_or(0, |(_, prefix_len)| prefix_len);
+    Ok(Network {
+        id: row.try_get("id")?,
+        asset_id: row.try_get("asset_id")?,
+        cidr,
+        prefix_len,
+        note: row.try_get("note")?,
+    })
+}
+
+fn parse_asset_row(row: &SqliteRow, networks: Vec<Network>) -> Result<Asset, AssetError> {
+    let asset_type: String = row.try_get("asset_type")?;
+    let criticality: String = row.try_get("criticality")?;
+    let tags: String = row.try_get("tags")?;
+    Ok(Asset {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        asset_type: AssetType::from_str(&asset_type).map_err(AssetError::Invalid)?,
+        group: row.try_get("asset_group")?,
+        owner: row.try_get("owner")?,
+        criticality: Criticality::from_str(&criticality).map_err(AssetError::Invalid)?,
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        description: row.try_get("description")?,
+        networks,
+    })
 }
 
 /// Refuse a network that another row already owns, comparing normalised
@@ -1629,5 +1803,38 @@ mod tests {
                 "{bad} should be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn id_lookup_wins_over_a_name_that_matches_another_id() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        store.migrate().await.unwrap();
+        sqlx::query("INSERT INTO assets (id, name, asset_type) VALUES (?, ?, 'host')")
+            .bind("dup-id")
+            .bind("first-name")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO assets (id, name, asset_type) VALUES (?, ?, 'host')")
+            .bind("other-id")
+            .bind("dup-id")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let service = AssetService::load(store.pool().clone()).await.unwrap();
+
+        let by_id = service.get_asset("dup-id").await.unwrap().unwrap();
+        assert_eq!(by_id.id, "dup-id");
+        assert_eq!(by_id.name, "first-name");
+        let by_name = service.get_asset("other-id").await.unwrap().unwrap();
+        assert_eq!(by_name.id, "other-id");
+        assert_eq!(by_name.name, "dup-id");
+    }
+
+    #[test]
+    fn asset_page_request_defaults_to_fifty_from_an_unsafe_zero_limit() {
+        let default = AssetPageRequest::default();
+        assert_eq!(default.limit, DEFAULT_ASSET_PAGE_LIMIT);
+        assert_eq!(default.q, None);
     }
 }

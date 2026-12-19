@@ -1,5 +1,8 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 
 	import {
 		createAsset,
@@ -10,6 +13,15 @@
 		type Asset,
 		type AssetInput
 	} from '$lib/api/client';
+	import {
+		ASSET_LIMIT_OPTIONS,
+		assetListQueryEqual,
+		defaultAssetListQuery,
+		parseAssetListSearch,
+		serializeAssetListQuery,
+		validateAssetListQuery,
+		type AssetListQuery
+	} from '$lib/assets/listParams';
 	import {
 		assetActionsDisabled,
 		assetMutationBusy,
@@ -23,6 +35,7 @@
 	import { sessionStore } from '$lib/auth/session';
 	import AssetForm from '$lib/components/assets/AssetForm.svelte';
 	import AssetNetworks from '$lib/components/assets/AssetNetworks.svelte';
+	import AssetProfilePanel from '$lib/components/assets/AssetProfilePanel.svelte';
 	import { formatNumber } from '$lib/utils/format';
 
 	interface EditorState {
@@ -31,10 +44,14 @@
 		key: number;
 	}
 
+	const assetsPath = resolve('/assets');
+
 	let assets = $state<Asset[]>([]);
+	let nextCursor = $state<string | null>(null);
 	let loading = $state(true);
 	let refreshing = $state(false);
 	let loadError = $state<string | null>(null);
+	let paramError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
 	let actionNotice = $state<string | null>(null);
 	let editor = $state<EditorState | null>(null);
@@ -44,26 +61,101 @@
 	let saving = $state(false);
 	let networkBusyById = $state<Record<string, boolean>>({});
 	let requestId = 0;
-	let alive = false;
+	let alive = true;
+
+	let query = $state<AssetListQuery>(defaultAssetListQuery());
+	let searchInput = $state('');
+	let cursorStack = $state<string[]>(['']);
+	let profileAssetId = $state<string | null>(null);
+	let lastSeenSearch: string | null = null;
+	let urlInitialized = false;
 
 	let canWrite = $derived(canWriteAssets($sessionStore.user));
 	let readOnlyMessage = $derived(assetReadOnlyReason($sessionStore.user));
 	let networkBusy = $derived(Object.values(networkBusyById).some(Boolean));
 	let mutationBusy = $derived(assetMutationBusy({ saving, deletingId, networkBusy }));
 	let writeDisabled = $derived(assetActionsDisabled($sessionStore.user, mutationBusy));
+	let pageNumber = $derived(cursorStack.length);
+	let hasPrev = $derived(cursorStack.length > 1);
+	let hasNext = $derived(nextCursor !== null);
+	let limitOptions = $derived(
+		[...new Set([...ASSET_LIMIT_OPTIONS, query.limit])].sort((left, right) => left - right)
+	);
 
-	async function load(initial = false): Promise<void> {
+	function writeQueryToUrl(next: AssetListQuery): void {
+		const search = serializeAssetListQuery(next).toString();
+		const target = `${assetsPath}${search ? `?${search}` : ''}${page.url.hash}`;
+		// Keep page.url/history in sync with the list query (same reason as
+		// /alerts: $app/navigation's replaceState does not update page.url).
+		// lastSeenSearch is only advanced by the URL effect, never prewritten
+		// here: an async goto must not hide a later external URL change.
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(target, { replaceState: true, noScroll: true, keepFocus: true }).catch(() => {
+			// A failed same-page navigation leaves the current query intact.
+		});
+	}
+
+	function syncFromUrl(search: string): void {
+		const parsed = parseAssetListSearch(search);
+		if (parsed.error) {
+			requestId += 1;
+			urlInitialized = true;
+			paramError = parsed.error;
+			loadError = null;
+			actionError = null;
+			assets = [];
+			nextCursor = null;
+			loading = false;
+			refreshing = false;
+			return;
+		}
+		const hadError = paramError !== null;
+		paramError = null;
+		const next = parsed.query;
+		if (urlInitialized && !hadError && assetListQueryEqual(next, query)) return;
+		urlInitialized = true;
+		query = next;
+		searchInput = next.q;
+		cursorStack = next.cursor ? ['', next.cursor] : [''];
+		void load(true, next);
+	}
+
+	// Follow externally changed query strings (initial load, AppShell links,
+	// manual URL edits). Everything except page.url.search runs inside untrack
+	// so updating query during page navigation cannot retrigger this effect
+	// with a stale URL.
+	$effect(() => {
+		const search = page.url.search;
+		if (search === lastSeenSearch) return;
+		untrack(() => {
+			lastSeenSearch = search;
+			syncFromUrl(search);
+		});
+	});
+
+	async function load(
+		initial = false,
+		active: AssetListQuery = query
+	): Promise<void> {
 		const current = ++requestId;
 		if (initial) {
 			loading = true;
 			loadError = null;
+			paramError = null;
+			assets = [];
+			nextCursor = null;
 		} else {
 			refreshing = true;
 		}
 		try {
-			const list = await listAssets();
+			const list = await listAssets({
+				limit: active.limit,
+				cursor: active.cursor || undefined,
+				q: active.q || undefined
+			});
 			if (!alive || current !== requestId) return;
 			assets = list.items;
+			nextCursor = list.next_cursor ?? null;
 			loadError = null;
 			if (actionError?.startsWith('刷新资产列表失败：')) actionError = null;
 		} catch (error) {
@@ -82,7 +174,61 @@
 		}
 	}
 
+	function applyQuery(next: AssetListQuery, resetStack: boolean): void {
+		paramError = null;
+		actionError = null;
+		loadError = null;
+		if (resetStack) cursorStack = [''];
+		query = next;
+		writeQueryToUrl(next);
+		void load(true, next);
+	}
+
+	function submitSearch(event?: SubmitEvent): void {
+		event?.preventDefault();
+		const next = { ...query, q: searchInput.trim(), cursor: '' };
+		const error = validateAssetListQuery(next);
+		if (error) {
+			actionError = error;
+			return;
+		}
+		applyQuery(next, true);
+	}
+
+	function clearSearch(): void {
+		searchInput = '';
+		submitSearch();
+	}
+
+	function changeLimit(raw: string): void {
+		const nextLimit = Number(raw);
+		const limit =
+			Number.isInteger(nextLimit) && nextLimit >= 1 && nextLimit <= 500 ? nextLimit : 50;
+		applyQuery({ ...query, limit, cursor: '' }, true);
+	}
+
+	function goNext(): void {
+		if (!nextCursor) return;
+		const cursor = nextCursor;
+		cursorStack = [...cursorStack, cursor];
+		applyQuery({ ...query, cursor }, false);
+	}
+
+	function goPrev(): void {
+		if (cursorStack.length <= 1) return;
+		const stack = cursorStack.slice(0, -1);
+		const cursor = stack[stack.length - 1] ?? '';
+		cursorStack = stack;
+		applyQuery({ ...query, cursor }, false);
+	}
+
+	function resetToDefault(): void {
+		searchInput = '';
+		applyQuery(defaultAssetListQuery(), true);
+	}
+
 	function manualRefresh(): void {
+		if (paramError) return;
 		actionError = null;
 		void load(assets.length === 0 && !editor);
 	}
@@ -131,6 +277,10 @@
 
 	function closeEditor(): void {
 		editor = null;
+	}
+
+	function toggleProfile(assetId: string): void {
+		profileAssetId = profileAssetId === assetId ? null : assetId;
 	}
 
 	async function saveAsset(input: AssetInput): Promise<{
@@ -183,6 +333,7 @@
 		try {
 			await deleteAsset(asset.id);
 			if (editor?.asset?.id === asset.id) editor = null;
+			if (profileAssetId === asset.id) profileAssetId = null;
 			pendingDeleteId = null;
 			actionNotice = `已删除资产「${asset.name}」及其网段`;
 			await load(false);
@@ -199,7 +350,6 @@
 
 	onMount(() => {
 		alive = true;
-		void load(true);
 		return () => {
 			alive = false;
 			requestId += 1;
@@ -216,18 +366,18 @@
 		<div class="min-w-0">
 			<h1 class="text-xl font-semibold text-slate-900">资产管理</h1>
 			<p class="mt-0.5 text-xs text-slate-500">
-				资产清单与网段 · 按名称排序 · GET /api/v1/assets（后端无分页参数，一次返回全部资产）
+				资产清单与网段 · 按 (name, id) 排序 · GET /api/v1/assets（keyset 分页与搜索）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			<span class="text-xs text-slate-500">
-				共 {formatNumber(assets.length)} 个资产
+				本页 {formatNumber(assets.length)} 个资产{hasNext ? ' · 还有下一页' : ''}
 			</span>
 			<button
 				type="button"
 				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
 				onclick={manualRefresh}
-				disabled={loading || refreshing}
+				disabled={loading || refreshing || paramError !== null}
 			>
 				{refreshing ? '刷新中…' : '刷新'}
 			</button>
@@ -246,6 +396,52 @@
 			</button>
 		</div>
 	</header>
+
+	<form
+		class="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+		onsubmit={(event) => submitSearch(event)}
+	>
+		<label class="min-w-0 flex-1 text-[11px] text-slate-500">
+			<span>搜索资产（名称 / 分组 / 负责人 / 标签 / 描述 / 网段，不区分大小写）</span>
+			<input
+				type="search"
+				class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				placeholder="输入关键词后回车或点搜索"
+				bind:value={searchInput}
+				disabled={loading || refreshing}
+			/>
+		</label>
+		<label class="text-[11px] text-slate-500">
+			<span>每页数量</span>
+			<select
+				class="mt-1 block rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-sky-500"
+				value={query.limit}
+				onchange={(event) => changeLimit(event.currentTarget.value)}
+				disabled={loading || refreshing}
+			>
+				{#each limitOptions as option (option)}
+					<option value={option}>{option} 条/页</option>
+				{/each}
+			</select>
+		</label>
+		<button
+			type="submit"
+			class="rounded-md bg-sky-600 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+			disabled={loading || refreshing}
+		>
+			搜索
+		</button>
+		{#if query.q || searchInput.trim()}
+			<button
+				type="button"
+				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				onclick={clearSearch}
+				disabled={loading || refreshing}
+			>
+				清空搜索
+			</button>
+		{/if}
+	</form>
 
 	{#if !canWrite}
 		<p class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
@@ -286,7 +482,48 @@
 		{/key}
 	{/if}
 
-	{#if loading}
+	{#if !loading && !paramError && !(loadError && assets.length === 0)}
+		<div
+			class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-600"
+		>
+			<span>
+				第 {formatNumber(pageNumber)} 页 · 本页 {formatNumber(assets.length)} 个资产
+				{#if query.q}· 搜索：{query.q}{/if}
+			</span>
+			<span class="flex items-center gap-1">
+				<button
+					type="button"
+					class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+					onclick={goPrev}
+					disabled={!hasPrev || loading || refreshing}
+				>
+					上一页
+				</button>
+				<button
+					type="button"
+					class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+					onclick={goNext}
+					disabled={!hasNext || loading || refreshing}
+				>
+					下一页
+				</button>
+			</span>
+		</div>
+	{/if}
+
+	{#if paramError}
+		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+			<p class="font-medium">列表参数无效</p>
+			<p class="mt-1 break-words text-xs text-red-700">{paramError}</p>
+			<button
+				type="button"
+				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
+				onclick={resetToDefault}
+			>
+				重置筛选
+			</button>
+		</div>
+	{:else if loading}
 		<div class="space-y-3" aria-busy="true">
 			<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
 				{#each [0, 1] as slot (slot)}
@@ -309,18 +546,36 @@
 		</div>
 	{:else if assets.length === 0}
 		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
-			<p>暂无资产。</p>
-			<p class="mt-1">
-				{canWrite
-					? '点击右上角「新增资产」创建第一个资产，然后在资产卡片中添加网段。'
-					: '管理员创建资产后会显示在这里。'}
-			</p>
+			{#if query.q}
+				<p>没有匹配「{query.q}」的资产。</p>
+				<button
+					type="button"
+					class="mt-2 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+					onclick={clearSearch}
+				>
+					清空搜索
+				</button>
+			{:else if pageNumber > 1}
+				<p>当前页暂无资产，请返回上一页。</p>
+			{:else}
+				<p>暂无资产。</p>
+				<p class="mt-1">
+					{canWrite
+						? '点击右上角「新增资产」创建第一个资产，然后在资产卡片中添加网段。'
+						: '管理员创建资产后会显示在这里。'}
+				</p>
+			{/if}
 		</div>
 	{:else}
 		<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
 			{#each assets as asset (asset.id)}
 				{@const typeCriticality = criticalityMeta(asset.criticality)}
-				<article class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm">
+				{@const profileOpen = profileAssetId === asset.id}
+				<article
+					class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm {profileOpen
+						? 'xl:col-span-2'
+						: ''}"
+				>
 					<header class="flex flex-wrap items-start justify-between gap-2 px-3 py-2">
 						<div class="min-w-0">
 							<div class="flex flex-wrap items-center gap-1.5">
@@ -343,6 +598,14 @@
 							<p class="mt-0.5 break-all font-mono text-[10px] text-slate-400">id: {asset.id}</p>
 						</div>
 						<div class="flex shrink-0 flex-wrap items-center gap-1">
+							<button
+								type="button"
+								class="rounded border border-sky-200 bg-white px-2 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-50"
+								onclick={() => toggleProfile(asset.id)}
+								title="查看资产画像"
+							>
+								{profileOpen ? '收起画像' : '画像'}
+							</button>
 							<button
 								type="button"
 								class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
@@ -437,6 +700,12 @@
 							<dd class="break-words text-slate-700">{asset.description || '—'}</dd>
 						</div>
 					</dl>
+
+					{#if profileOpen}
+						{#key `${asset.id}:${asset.name}:${asset.networks.map((network) => network.cidr).join('|')}`}
+							<AssetProfilePanel {asset} onClose={() => (profileAssetId = null)} />
+						{/key}
+					{/if}
 
 					<AssetNetworks
 						{asset}

@@ -44,9 +44,15 @@ export function serializeDashboardFilters(filters: AlertFilters): URLSearchParam
 	return serializeAlertFilters(filters);
 }
 
-/** Visible dashboard filter state → `GET /api/v1/dashboard` query parameters. */
+/**
+ * Visible dashboard filter state → `GET /api/v1/dashboard` query parameters.
+ * `status` is an alerts-list-only filter and is explicitly dropped so the
+ * dashboard contract stays unchanged even if an old URL carries it.
+ */
 export function buildDashboardQuery(filters: AlertFilters): AlertFilterQuery {
-	return buildAlertListQuery(filters);
+	const query = buildAlertListQuery(filters);
+	delete query.status;
+	return query;
 }
 
 export function validateDashboardQueryString(input: URLSearchParams | string): string | null {

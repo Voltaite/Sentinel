@@ -33,9 +33,9 @@ sudo bash sentinel-1.0.0-linux-x86_64/share/sentinel/scripts/install.sh \
 
 ### 1.2 管理员初始化与改密
 
-应用**没有默认账号**，也没有页面自助注册。管理员只能通过本机 CLI 创建/管理
-（CLI 直接读写本机 SQLite，不需要 HTTP 服务运行；`user add` 会自动初始化并迁移
-SQLite）：
+应用**没有默认账号**，也没有页面自助注册。首个管理员与紧急恢复可通过本机 CLI
+创建/管理（CLI 直接读写本机 SQLite，不需要 HTTP 服务运行；`user add` 会自动初始化
+并迁移 SQLite）：
 
 ```sh
 # 交互式输入口令（推荐；口令不进 shell history）
@@ -63,7 +63,22 @@ sudo sentinel --config /etc/sentinel/sentinel.toml user disable alice
   §3。PLAN 中的 `operator` 对应实现中的 `analyst`。
 - 首次登录强制改密字段尚未实现（见 `KNOWN_ISSUES.md`），安装流程只提示立即
   `user passwd`。
-- 用户/口令管理没有 HTTP 接口，WebUI `/settings` 只能管理当前账号的 API token。
+- 管理员登录 WebUI 后也可在 `/settings → 用户` 页签管理用户（等效 HTTP API
+  `/api/v1/users*`，仅 `effective_role=admin` 可用；cookie 写请求需要
+  `X-CSRF-Token`）：列出用户（不返回口令哈希）、创建、修改角色、启用/禁用、重置
+  口令。创建/重置时口令字段省略、`null` 或空字符串都生成一次性临时口令（只在
+  响应/UI 出现一次），自定义口令校验 `[auth].password_min_length` 与弱口令策略。
+  用户名控制字符在任何位置（含首尾）都会拒绝；首尾普通空白会 trim，trim 后要求
+  1–64 UTF-8 字节且不能含内部空白/控制字符；重复仅大小写不同的用户名按
+  `COLLATE NOCASE` 拒绝（409），登录仍按存储拼写精确匹配。
+  任何角色或 disabled 变化（含禁用、改角色与重新启用）都会在同一事务撤销该用户
+  全部会话与 API token，因此 CLI `user disable` 保留的旧 token 也不会在 HTTP 启用
+  后复活；禁止管理员禁用/降级自己，禁止禁用或降级最后一个启用的 admin（409；
+  PATCH 用 `BEGIN IMMEDIATE` 串行化，并发失败方或 SQLite busy 也映射为 409 而非
+  500）。用户不存在 404，重复用户名 409，非法角色/用户名/口令 400。审计记录
+  `user.create`、`user.update`、`user.reset_password` 及非敏感 `details`
+  （不含口令/令牌/hash）。没有删除用户接口；CLI 仍可用于本机初始化与应急（`user
+  list --json` 含 `updated_at`）。
 
 ### 1.3 管理员改密与令牌
 
@@ -78,7 +93,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml user token delete <token-id>
 - `scope=read` 的 token 即使属于 admin 也最多按 viewer 只读处理；`scope=write`
   仍受所属用户角色限制。
 - 管理员登录 WebUI 后也可在“设置 → 令牌”查看本人令牌、创建（仅 admin 角色）与
-  吊销；一次性明文只在创建响应中出现一次。
+  吊销；一次性明文只在创建响应中出现一次。用户管理在“设置 → 用户”页签（见 §1.2）。
 - 令牌与会话都只保存 SHA-256 哈希；`/auth/tokens` 只列出调用者本人令牌。
 
 ## 2. 配置管理
@@ -102,8 +117,11 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
   公网（见 §8）。
 - `[storage.clickhouse]`：URL、库名、用户、密码、flush/spool/timeout。
 - `[auth].require_auth`：生产必须为 `true`；`false` 是显式本地开发降级。
-- `[pcap].enabled`、`flows_dir`、`disk_high_watermark` 等；`flows_dir` 建议绝对
-  路径，运行时目录 `0700`/文件 `0600`。
+- `[pcap].mode`（`alerts`/`all`/`off`）、`enabled`/`full_capture_ring`（兼容旧
+  字段）、`flows_dir`、`ring_dir`、`retention_days`、`max_bytes`、`ring_file_bytes`、
+  `ring_max_files`、`ring_budget_bytes`、`disk_high_watermark` 等；`flows_dir`
+  建议绝对路径，运行时目录 `0700`/文件 `0600`。显式 `mode` 优先，旧配置
+  `enabled=false` → `off`、`full_capture_ring=true` → `all`、否则 `alerts`。
 - `[rules].enabled` 默认 `false`：不自动联网更新规则；手工更新不受影响。
 - `[geoip]`：不自动下载数据库，需自行放入已获授权的 `.mmdb`（MaxMind GeoLite2
   或 DB-IP Lite），并遵守署名条款（见 `THIRD_PARTY.md`）。
@@ -120,9 +138,17 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    只写 `settings_desired`，不生成文件、不生效。
 2. **查看 diff**：显示当前草稿相对 applied 配置的差异。
 3. **apply**：生成运行时文件并生效（`POST /settings/apply`），成功后产生新版本；
-   响应 `applied_runtime` 列出已热生效的字段（`syslog.*` 与部分 `pcap.*`），
-   `needs_restart` 中的字段需重启 `sentinel serve`。响应列出生成文件哈希；若磁盘
-   文件与版本记录不一致（drift），页面提供 `regenerate=true` 修复。
+   响应 `applied_runtime` 列出已热生效的字段（`syslog.*` 与部分 `pcap.*`：
+   `retention_days`/`max_bytes`/`ring_budget_bytes`/`disk_high_watermark`/
+   `per_flow_max_bytes`/`extract_before_sec`/`extract_after_sec`），
+   `needs_restart` 中的字段需重启 `sentinel serve`（`pcap.mode`、
+   `pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
+   `pcap.flows_dir` 等；旧 `pcap.enabled`/`pcap_full_capture_ring` 仅在其改变
+   有效 mode 时以 `pcap.mode` 报告，无实际变化的旧字段不触发重启）。生成的
+   `retention-policy.json` 会带有效 `mode`、`effective_ring_dir`、
+   `ring_cleanup_enabled` 与 ring 预算字段；`suricata.yaml` 按有效模式渲染。响应
+   列出生成文件哈希；若磁盘文件与版本记录不一致（drift），页面提供
+   `regenerate=true` 修复。
 4. **版本历史与回滚**：可查看各版本状态（`applied`/`superseded`/`rejected`）、
    diff 与脱敏快照；选择 `applied`/`superseded` 版本回滚（`POST
    /settings/rollback`）会生成一个新版本（`source_version` 指向被回滚版本）。
@@ -291,6 +317,86 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 # 默认写到 <paths.run_dir>/suricata.yaml；可用 --out/--engine/... 覆盖
 ```
 
+### 2.5 告警抑制（syslog 外发过滤）
+
+抑制规则存放在 SQLite `suppressions`（迁移 `0007_suppressions_window.sql`），只作用于
+后端 syslog 外发过滤，不改变 ClickHouse 告警入库，也不影响列表/驾驶舱/SSE；告警
+列表不会标记“已抑制”。`serve` 启动加载规则并每 15 秒刷新，加载时无效的
+`match_value`/时间窗行会被安全跳过，不会阻止服务启动；被抑制的告警不入 syslog
+队列也不计 `syslog_dropped`。
+
+- **匹配类型（9 种）**：原有 `category`、`tag`、`mitre_tactic`、`signature` 行为
+  不变；新增 `src_ip`/`dst_ip`（匹配告警源/目标 IP，IPv4-mapped IPv6 折叠为
+  IPv4、IPv6 压缩小写）；`cidr`（告警源 IP **或**目标 IP 落入网段即命中，主机位
+  自动掩掉，接受裸 IP 按 `/32` 或 `/128`）；`port`（仅匹配告警目标端口
+  `dest_port`，`0..65535`，`0` 为 ingest 缺失端口的默认值）；`domain`（精确匹配
+  告警 raw EVE 中的 `dns.queries[].rrname` / 旧形状 `dns.rrname` / `tls.sni` /
+  `http.hostname`，trim、大小写不敏感、去掉一个末尾点；不支持通配符/子域匹配，
+  无这些字段的告警不命中；IDN 需用 punycode）。
+- **生效时间窗**：请求/响应字段为 `weekdays`（1=周一…7=周日，去重排序；省略、
+  `null` 或 `[]` 表示每天，响应固定返回 `[1,2,3,4,5,6,7]`）、`start_time`/
+  `end_time`（`HH:MM`，必须成对或都省略；`start_time == end_time` 400；区间为
+  `start <= 本地分钟 < end`；`start_time > end_time` 表示跨午夜，跨午夜的后半夜
+  星期归属按**窗口开始日**计算）。DB 存 `weekday_mask`（bit0=Mon…bit6=Sun，默认
+  127）与 `start_minute`/`end_minute`（0..1439，NULL 表示全天）。
+- **时区口径**：时间窗按配置 `rules.timezone` 解释（默认 **UTC**，不是服务器
+  本地时区；无效时区名回退 UTC 并记 warn），告警 `ts` 先转该时区再取本地星期/
+  分钟。`expires_at` 仍按 UTC 判断，过期规则不匹配。前端表单使用浏览器本地时间
+  输入过期时间并转换为 UTC 提交，时间窗输入按上述配置时区提示。
+- **唯一性与兼容**：保留 `UNIQUE(match_type, match_value)`（值为规范化后的文本）；
+  同一类型+规范化值重复返回 409，要改时间窗需先删除旧规则。旧请求省略新字段仍
+  可用，旧行升级后默认每天/全天。字段校验失败统一 400 带 `field`
+  （`match_type`/`match_value`/`weekdays`/`start_time`/`end_time`/`expires_at`）。
+- **权限与审计**：`GET` 对所有已认证角色开放，创建/删除需要 `analyst` 或 `admin`，
+  cookie 写请求仍需 CSRF；审计写 `suppression.create`/`suppression.delete`（`details`
+  含 match_type/match_value/weekdays/start_time/end_time/timezone/has_expiry，不含
+  秘密）。列表按 `(created_at, id)` keyset 分页，WebUI 抽屉只取最近 50 条；时间窗
+  只影响外发过滤，告警列表不显示 suppressed 标记。
+
+### 2.6 PCAP 模式、预算校验与留存分级
+
+- **模式语义**：`[pcap].mode`：
+  - `alerts`（默认）：Suricata `pcap-log` 带 `conditional: alerts`，只保留告警触发
+    流的 ring；提取器按告警从 ring 提取 `flows_dir/YYYY/MM/DD/<flow_id>.pcap.zst`，
+    flows 留存照旧运行；ring 本身由 Suricata `max-files` 轮转，Sentinel 不做 ring
+    目录清理。
+  - `all`：渲染去掉 `conditional: alerts`，全流量写入 ring；提取/下载/flows 留存
+    不变，另由 60s 留存周期按 `retention_days`、`ring_budget_bytes` 与
+    `disk_high_watermark` 清理 `ring_dir` 中最旧 `*.pcap`。每个 worker 最新的文件
+    （`sentinel-alert-<worker>-<ts>.pcap` 命名）与 120 秒内修改过的文件受保护，不
+    会被删除；ring 文件不进 `pcap` 表，清理只删文件不删索引行。ring 清理失败只
+    记日志/计数，不影响 flows 留存。
+  - `off`：渲染不含 `pcap-log` 输出块；`sentinel serve` 不启动 PCAP 提取与留存
+    任务（不会清理 flows/ring）。`pcap.enabled`/`pcap.full_capture_ring` 仅作旧
+    配置兼容映射，显式 `mode` 优先。
+- **预算校验**（`config check` 与 settings PATCH 400 带 field）：`ring_file_bytes`
+  ≥ 4194304（Suricata 8 `pcap-log.limit` 最小 4 MiB）、`ring_max_files` > 0、
+  `ring_budget_bytes` > 0，且 `ring_file_bytes * ring_max_files <= ring_budget_bytes`；
+  `per_flow_max_bytes > 0` 且 `<= max_bytes`；`retention_days` 1..36500；
+  `disk_high_watermark` 在 (0, 1]；`extract_before_sec`/`extract_after_sec`
+  ≤ 86400。默认 `ring_file_bytes=128 MiB`、`ring_max_files=32`、
+  `ring_budget_bytes=8 GiB`。
+- **模式冲突/校验补充**：`pcap.ring_dir` 不能是文件系统根 `/`、不能等于解析后的
+  `pcap.flows_dir`（启动校验与清理前双重保护）；旧字段同时设置时 `enabled=false`
+  优先于 `full_capture_ring=true`（映射 off）。同一 PATCH 同时传显式 `pcap_mode`
+  与冲突的 `pcap_enabled`/`pcap_full_capture_ring` 返回 400 `field=pcap_mode`（不
+  静默忽略）；TOML 中显式 `mode` 始终优先于旧字段（已文档化并由测试覆盖）。旧
+  字段无实际有效 mode 变化时不会写入 `mode`，也不会触发 `needs_restart`。
+- **可观测性**：`GET /api/v1/sensor` 新增必返 `pcap_policy`：报告**运行中**任务的
+  实际 `mode`、`ring_cleanup_enabled`、启动时固定并热更新的目录/预算/留存策略
+  （`flows_dir`/`ring_dir` 为运行中路径，flows/ring 占用来自该运行中目录），并
+  额外返回 `configured_mode` 与 `restart_required`（mode/目录/ring 文件参数与已
+  applied 配置不一致时为 true，需重启 `sentinel serve`）；即使 `pcap=null` 也会
+  返回。目录占用扫描有 5 秒短 TTL 缓存，避免轮询反复遍历大目录。`pcap` 计数器
+  新增 `retention_ring_deleted_files`/`retention_ring_deleted_bytes`；
+  `/api/v1/sensor` 的 `disks` 采样同时包含 `paths.data_dir`、`pcap.flows_dir` 与
+  解析后的 ring 目录（同文件系统去重）。`GET /api/v1/settings` 与 PATCH 暴露
+  `pcap_mode`、`pcap_ring_file_bytes`、`pcap_ring_max_files`、
+  `pcap_ring_budget_bytes`，旧 `pcap_enabled`/`pcap_full_capture_ring` 保留并由
+  后端同步。
+- **未验证边界**：真实 SPAN 环境不可用；全量 ring 在真实线速下的磁盘写放大、
+  丢包/性能影响未验证，相关风险见 `KNOWN_ISSUES.md`。
+
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
@@ -306,11 +412,20 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 - HTTP 来源 IP 默认只用连接对端；只有对端落在 `[auth].trusted_proxies` 时才取
   `X-Forwarded-For` 最右非可信跳。反向代理部署要把代理地址/CIDR 加进
   `trusted_proxies`，否则审计里是代理 IP。
-- 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用、令牌
-  创建/删除、设置操作、资产/规则写等）。管理员可在 WebUI“设置 → 审计”查询，或
-  使用 API：`GET /api/v1/audit?action=&actor_id=&limit=&cursor=`（仅 admin）。
-  当前没有独立 CLI 审计子命令；排障时可用只读方式查询 SQLite。审计记录没有独立
-  `details` 字段，只有 id/actor/action/object/result/source_ip/created_at。
+- 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用/角色
+  更新/管理员重置口令、令牌创建/删除、设置操作、资产/规则写等）。管理员可在
+  WebUI“设置 → 审计”查询，或使用 API：
+  `GET /api/v1/audit?action=&actor_id=&limit=&cursor=`（仅 admin）。当前没有独立
+  CLI 审计子命令；排障时可用只读方式查询 SQLite。审计行除
+  id/actor/action/object/result/source_ip/created_at 外还有可空的 `details`
+  JSON 字符串（SQLite 列由迁移 0006 增加）；新用户 API 会记录 username、变更前后
+  role/disabled、撤销数量等非敏感上下文。details 在写入时统一脱敏：键名按
+  camelCase/分隔符归一化后移除 password/token/secret/hash/credential 类键与
+  `*_key`/`*_password`/`*_token`/`*_secret`/`*_hash` 等后缀键，字符串值脱敏
+  `$argon2*`/bcrypt（`$2a$`/`$2b$`/`$2x$`/`$2y$`/`$2$`）/`snl_`/`Bearer `，嵌套
+  对象与数组递归处理；上限 `MAX_DETAILS_BYTES=2048`（超限写成
+  `{"truncated":true}`）。审计写入失败只记 error、不让已完成的操作失败
+  （best-effort，与既有约定一致）。
 
 ## 4. 健康巡检
 

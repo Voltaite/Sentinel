@@ -2,16 +2,24 @@ import { describe, expect, it } from 'vitest';
 
 import { ApiError, type AlertItem } from '../api/client';
 import {
+	alertExportFilename,
+	batchErrorMessage,
+	batchNeedsEmptyNoteConfirm,
 	buildAlertStateRequest,
+	buildBatchStateRequest,
 	buildSuppressionRequest,
 	normalizeNote,
+	normalizeSuppressionValue,
 	pcapDownloadFilename,
 	resolveSuppressionExpiry,
 	suppressionErrorMessage,
 	suppressionSuggestions,
+	suppressionWindowLabel,
+	suppressionWindowText,
 	triageErrorMessage,
 	validateNote,
-	validateSuppressionForm
+	validateSuppressionForm,
+	weekdaysText
 } from './actions';
 
 function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
@@ -50,6 +58,9 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 		asset_group: 'core',
 		criticality: 'high',
 		pcap_ref: '',
+		triage_status: 'open',
+		assignee_id: null,
+		triage_updated_at: null,
 		...overrides
 	};
 }
@@ -90,6 +101,56 @@ describe('triage state requests', () => {
 	});
 });
 
+describe('batch triage and export helpers', () => {
+	it('deduplicates ids and omits blank optional fields', () => {
+		expect(
+			buildBatchStateRequest([' 1 ', '1', '2', ''], 'acknowledged', '  note  ', ' u-1 ')
+		).toEqual({
+			alert_ids: ['1', '2'],
+			status: 'acknowledged',
+			note: '  note  ',
+			assignee_id: 'u-1'
+		});
+		expect(buildBatchStateRequest(['3'], 'closed', '   ', '   ')).toEqual({
+			alert_ids: ['3'],
+			status: 'closed'
+		});
+		expect(buildBatchStateRequest(['4'], 'open', null, null)).toEqual({
+			alert_ids: ['4'],
+			status: 'open'
+		});
+		// `open` clears assignment; an assignee is never sent for it.
+		expect(buildBatchStateRequest(['4'], 'open', null, 'u-1')).toEqual({
+			alert_ids: ['4'],
+			status: 'open'
+		});
+		expect(batchNeedsEmptyNoteConfirm('')).toBe(true);
+		expect(batchNeedsEmptyNoteConfirm('   ')).toBe(true);
+		expect(batchNeedsEmptyNoteConfirm('note')).toBe(false);
+	});
+
+	it('maps batch errors to Chinese messages', () => {
+		expect(batchErrorMessage(new ApiError(403, 'forbidden', 'role viewer'))).toContain('无权');
+		expect(batchErrorMessage(new ApiError(403, 'csrf_failed', 'bad token'))).toBe(
+			'凭证已过期，请刷新页面或重新登录'
+		);
+		expect(batchErrorMessage(new ApiError(400, 'invalid_argument', 'bad ids'))).toBe(
+			'批量处置参数无效：bad ids'
+		);
+		expect(batchErrorMessage(new ApiError(500, 'internal', 'internal server error'))).toContain(
+			'所有告警均未修改'
+		);
+		expect(batchErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toContain('ClickHouse');
+		expect(batchErrorMessage('boom')).toBe('请求失败');
+	});
+
+	it('falls back to the server filename or a safe alert id filename', () => {
+		expect(alertExportFilename('42', 'alert-42.json')).toBe('alert-42.json');
+		expect(alertExportFilename('42', null)).toBe('alert-42.json');
+		expect(pcapDownloadFilename('7', null)).toBe('7.pcap.zst');
+	});
+});
+
 describe('suppression forms', () => {
 	const alert = makeAlert();
 
@@ -98,13 +159,21 @@ describe('suppression forms', () => {
 			signature: '9001',
 			category: 'Malware',
 			tag: 'malware',
-			mitre_tactic: 'TA0011'
+			mitre_tactic: 'TA0011',
+			src_ip: '10.0.0.5',
+			dst_ip: '192.168.1.10',
+			cidr: '10.0.0.5/32',
+			port: '443',
+			domain: ''
 		});
 		expect(
 			suppressionSuggestions(makeAlert({ tags: [], mitre_tactic_id: '', mitre_tactic_name: 'Recon' }))
 				.mitre_tactic
 		).toBe('Recon');
 		expect(suppressionSuggestions(makeAlert({ tags: [] })).tag).toBe('');
+		expect(suppressionSuggestions(makeAlert({ src_ip: '2001:db8::1' })).cidr).toBe(
+			'2001:db8::1/128'
+		);
 	});
 
 	it('validates the suppression form', () => {
@@ -285,6 +354,158 @@ describe('suppression forms', () => {
 		expect(suppressionErrorMessage(new ApiError(403, 'csrf_failed', 'csrf'))).toBe(
 			'凭证已过期，请刷新页面或重新登录'
 		);
+	});
+
+	it('validates and normalizes the new IP, CIDR, port and domain match types', () => {
+		expect(normalizeSuppressionValue('src_ip', ' ::ffff:10.0.0.1 ')).toEqual({
+			value: '10.0.0.1',
+			error: null
+		});
+		expect(normalizeSuppressionValue('dst_ip', '2001:0DB8::0001')).toEqual({
+			value: '2001:db8::1',
+			error: null
+		});
+		expect(normalizeSuppressionValue('cidr', '10.0.0.0/8')).toEqual({
+			value: '10.0.0.0/8',
+			error: null
+		});
+		expect(normalizeSuppressionValue('cidr', '10.1.2.3/16')).toEqual({
+			value: '10.1.0.0/16',
+			error: null
+		});
+		expect(normalizeSuppressionValue('cidr', '::ffff:192.0.2.0/120')).toEqual({
+			value: '192.0.2.0/24',
+			error: null
+		});
+		expect(normalizeSuppressionValue('cidr', '192.0.2.9')).toEqual({
+			value: '192.0.2.9/32',
+			error: null
+		});
+		expect(normalizeSuppressionValue('cidr', '2001:0DB8::1')).toEqual({
+			value: '2001:db8::1/128',
+			error: null
+		});
+		expect(normalizeSuppressionValue('cidr', '2001:0db8::1/64')).toEqual({
+			value: '2001:db8::/64',
+			error: null
+		});
+		expect(normalizeSuppressionValue('cidr', '10.0.0.0/33').error).toContain('0-32');
+		expect(normalizeSuppressionValue('cidr', '2001:db8::/129').error).toContain('0-128');
+		expect(normalizeSuppressionValue('port', ' 0080 ')).toEqual({
+			value: '80',
+			error: null
+		});
+		expect(normalizeSuppressionValue('port', '0')).toEqual({ value: '0', error: null });
+		expect(normalizeSuppressionValue('port', '65536').error).toContain('0-65535');
+		expect(normalizeSuppressionValue('port', 'http').error).toContain('0-65535');
+		expect(normalizeSuppressionValue('domain', ' Example.COM. ')).toEqual({
+			value: 'example.com',
+			error: null
+		});
+		expect(normalizeSuppressionValue('domain', '*.example.com').error).toContain('通配符');
+		expect(normalizeSuppressionValue('domain', 'a b.example.com').error).toContain('空白');
+		expect(normalizeSuppressionValue('domain', 'a..example.com').error).toContain('空标签');
+		expect(normalizeSuppressionValue('domain', '').error).toBe('请输入域名');
+	});
+
+	it('validates weekdays and the paired local time window', () => {
+		const now = Date.parse('2026-12-16T00:00:00Z');
+		const base = {
+			match_type: 'port' as const,
+			match_value: '443',
+			reason: '',
+			expires_at: ''
+		};
+		expect(
+			validateSuppressionForm(
+				{ ...base, weekdays: [1, 3, 5], start_time: '09:00', end_time: '17:00' },
+				now
+			)
+		).toBeNull();
+		expect(
+			validateSuppressionForm(
+				{ ...base, weekdays: [1, 2, 3, 4, 5, 6, 7], start_time: '22:00', end_time: '06:00' },
+				now
+			)
+		).toBeNull();
+		expect(validateSuppressionForm({ ...base, weekdays: [0] }, now)).toContain('星期');
+		expect(validateSuppressionForm({ ...base, start_time: '09:00' }, now)).toBe(
+			'开始时间和结束时间必须同时填写或同时留空'
+		);
+		expect(validateSuppressionForm({ ...base, end_time: '09:00' }, now)).toBe(
+			'开始时间和结束时间必须同时填写或同时留空'
+		);
+		expect(
+			validateSuppressionForm({ ...base, start_time: '9:00', end_time: '17:00' }, now)
+		).toContain('HH:MM');
+		expect(
+			validateSuppressionForm({ ...base, start_time: '09:00', end_time: '24:00' }, now)
+		).toContain('HH:MM');
+		expect(
+			validateSuppressionForm({ ...base, start_time: '09:00', end_time: '09:00' }, now)
+		).toContain('不能相同');
+	});
+
+	it('builds window payloads and omits all-day defaults', () => {
+		const payload = buildSuppressionRequest(
+			{
+				match_type: 'cidr',
+				match_value: ' 10.1.2.3/16 ',
+				reason: 'noise',
+				expires_at: '',
+				weekdays: [5, 1, 1, 3],
+				start_time: '22:00',
+				end_time: '06:00'
+			},
+			''
+		);
+		expect(payload).toEqual({
+			match_type: 'cidr',
+			match_value: '10.1.0.0/16',
+			reason: 'noise',
+			expires_at: null,
+			weekdays: [1, 3, 5],
+			start_time: '22:00',
+			end_time: '06:00'
+		});
+		const defaults = buildSuppressionRequest(
+			{
+				match_type: 'domain',
+				match_value: ' Example.COM. ',
+				reason: '',
+				expires_at: '',
+				weekdays: [],
+				start_time: '',
+				end_time: ''
+			},
+			''
+		);
+		expect(defaults).toEqual({
+			match_type: 'domain',
+			match_value: 'example.com',
+			reason: null,
+			expires_at: null
+		});
+	});
+
+	it('formats weekday and time-window summaries', () => {
+		expect(weekdaysText([1, 2, 3, 4, 5, 6, 7])).toBe('每天');
+		expect(weekdaysText([])).toBe('每天');
+		expect(weekdaysText([5, 1, 2, 3, 4])).toBe('周一至周五');
+		expect(weekdaysText([6, 7])).toBe('周末');
+		expect(weekdaysText([1, 3])).toBe('周一、周三');
+		expect(suppressionWindowText([1, 2, 3, 4, 5], null, null)).toBe('周一至周五 全天');
+		expect(suppressionWindowText([1, 3, 5], '09:00', '17:00')).toBe(
+			'周一、周三、周五 09:00–17:00'
+		);
+		expect(suppressionWindowText([1, 3, 5], '22:00', '06:00')).toContain('跨午夜');
+		expect(
+			suppressionWindowLabel({
+				weekdays: undefined,
+				start_time: null,
+				end_time: null
+			})
+		).toBe('每天 全天');
 	});
 
 	it('falls back to a flow-id filename for PCAP downloads', () => {

@@ -106,6 +106,15 @@
             }
           },
           {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "src_ip",
             "in": "query",
             "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
@@ -145,6 +154,15 @@
             }
           },
           {
+            "name": "status",
+            "in": "query",
+            "description": "Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "q",
             "in": "query",
             "description": "Not implemented: accepted and ignored for client compatibility; full-text search is not available",
@@ -156,7 +174,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Alerts, newest first",
+            "description": "Alerts, newest first, each with merged triage_status/assignee_id/triage_updated_at. A status filter with more than 1000 triage ids scans ClickHouse in bounded batches (max 50000 rows/request) and may return a partial or empty page with a non-null next_cursor",
             "content": {
               "application/json": {
                 "schema": {
@@ -196,7 +214,7 @@
             }
           },
           "500": {
-            "description": "ClickHouse query failed",
+            "description": "ClickHouse or SQLite query failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -207,6 +225,318 @@
           },
           "503": {
             "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/batch-state": {
+      "post": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Batch triage update: apply one status/assignee/note to up to 200 alerts.",
+        "description": "Validation runs before any write, and every `alert_ids` entry must exist in\nthe retained ClickHouse `alerts` table (last 180 days) so triaging unknown\nids cannot bloat SQLite. Verification checks the recent 7-day partitions\nfirst and only scans the older part of the 180-day window when needed,\nunder a short shared timeout (min of `operation_timeout_ms` and 5 s); ids\nolder than the 180-day retention window are rejected. The single PATCH\nendpoint intentionally does not perform this ClickHouse check (documented\ncompatibility boundary). All state updates and their per-alert\n`alert.state` audit rows commit in one SQLite transaction\n(all-or-nothing); on failure a generic 500 is returned and nothing is\nstored.",
+        "operationId": "batch_set_alert_state",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertBatchStateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "All alerts updated together with their audit rows in one SQLite transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertBatchStateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid alert_ids, status, assignee_id or note; or one or more alert_ids do not exist in the retained alert window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not perform this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed; nothing was changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable, or alert id verification timed out (recent 7-day check first, then older part of the 180-day window; capped at 5 s)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/timeseries": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Alert counts in fixed 5-minute buckets.",
+        "operationId": "alert_timeseries",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; defaults to now",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket_seconds",
+            "in": "query",
+            "description": "Bucket width; omitted or 300 (5 minutes) only",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 300,
+              "minimum": 300
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Sensor that recorded the alert",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "signature_id",
+            "in": "query",
+            "description": "One integer or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "One severity or a comma separated list (1 = high)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "description": "One event type or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535 (0 is the unset/missing port value)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "asset_group",
+            "in": "query",
+            "description": "Target asset group (non-empty, at most 256 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Not implemented: accepted and ignored for client compatibility",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "5-minute alert counts, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertTimeseriesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter, or status filter scan reached the row limit for the requested window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow, or the status scan timed out",
             "content": {
               "application/json": {
                 "schema": {
@@ -278,6 +608,273 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AlertItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/export": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Download one alert's complete JSON investigation report.",
+        "description": "Read-only endpoint: any authenticated role that may read alerts (viewer,\nanalyst, admin; read-scoped tokens included) may export. The lookup is\nscoped to the single `alert_id` in the path (plus optional base-alert\nwindow parameters); related/timeline/PCAP data hangs off that alert only.\nSuccessful exports write an `alert.export` audit row.",
+        "operationId": "export_alert",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "window_seconds",
+            "in": "query",
+            "description": "Correlation/timeline window around the alert (default 3600, max 86400)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON report download",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertExportReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/raw": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Lightweight sanitized raw EVE row for one alert.",
+        "description": "Read-only endpoint (same auth/read permission as the alert detail):\nviewer/analyst/admin and read-scoped tokens may read it. Successful reads\nwrite an `alert.raw` audit row.",
+        "operationId": "get_alert_raw",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sanitized raw EVE JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertRawResponse"
                 }
               }
             }
@@ -643,7 +1240,7 @@
           "alerts"
         ],
         "summary": "Acknowledge, close, mark as false positive or reopen one alert.",
-        "description": "Writes SQLite `alert_state`; the ClickHouse alert row is never modified.\n`analyst` and `admin` may call this, `viewer` gets 403 from the RBAC\nmiddleware. POST is accepted as an alias for PATCH (PLAN.md §7.4 lists\nPOST).",
+        "description": "Writes SQLite `alert_state`; the ClickHouse alert row is never modified.\n`analyst` and `admin` may call this, `viewer` gets 403 from the RBAC\nmiddleware. POST is accepted as an alias for PATCH (PLAN.md §7.4 lists\nPOST). Unlike the batch endpoint this single-alert PATCH does not verify\nClickHouse existence (documented compatibility boundary; see\nKNOWN_ISSUES.md).",
         "operationId": "set_alert_state",
         "parameters": [
           {
@@ -871,15 +1468,58 @@
         "tags": [
           "assets"
         ],
-        "summary": "Every asset with its networks.",
+        "summary": "Assets with their networks, keyset paginated and searchable.",
+        "description": "Ordered by `(name, id)` ascending. `q` matches name, group, owner, each\ntags array element, description and network CIDR/note case-insensitively\n(SQLite `LOWER`/`LIKE` ASCII case folding); whitespace-only `q` means no\nsearch. `total` is not returned, so the endpoint never runs a full\n`COUNT(*)` over the search.",
         "operationId": "list_assets",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page (at most 2048 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring search over name, group, owner, tags array elements, description and network CIDR/note (at most 256 UTF-8 bytes); trimmed, empty/whitespace means no search",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Assets ordered by name",
+            "description": "Assets ordered by (name, id); items and optional next_cursor (omitted on the last page)",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1571,6 +2211,136 @@
         ]
       }
     },
+    "/api/v1/assets/{id}/profile": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Asset profile: basic info plus alert and event aggregates in a bounded\nwindow, matched to the asset by exact `src_asset`/`dst_asset` name for\nalerts and by configured networks for flow/DNS/TLS/HTTP events.",
+        "operationId": "get_asset_profile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Asset id or name; an exact asset id match wins over a name match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-180 (default 30); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 180,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to to - 30 days",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339 between 1970-01-01T00:00:00Z and 2100-01-01T00:00:00Z; defaults to now",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Asset profile. Alerts match exact src_asset/dst_asset name; flow/DNS/TLS/HTTP events correlate by IP against asset networks. Table retention is returned in `retention` (alerts 180d, flows 14d, dns/tls/http 90d), so a wider window cannot return rows older than each table's TTL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "tags": [
@@ -1971,7 +2741,7 @@
           "dashboard"
         ],
         "summary": "Dashboard aggregates for every cockpit module.",
-        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`, `src_ip`,\n`dst_ip`, `dst_port`, `asset_group`, and the ignored compatibility\nparameter `q`) and reuses its parser and validator.",
+        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,\n`asset_name`, `src_ip`, `dst_ip`, `dst_port`, `asset_group`, and the\nignored compatibility parameter `q`) and reuses its parser and validator.",
         "operationId": "get_dashboard",
         "parameters": [
           {
@@ -2032,6 +2802,15 @@
             "name": "asset",
             "in": "query",
             "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
             "required": false,
             "schema": {
               "type": "string"
@@ -2231,6 +3010,78 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "ip",
+            "in": "query",
+            "description": "Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_port",
+            "in": "query",
+            "description": "Exact source port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "port",
+            "in": "query",
+            "description": "Exact port matching src_port or dest_port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "domain",
+            "in": "query",
+            "description": "Domain matching the table's name column case-insensitively: DNS query, TLS SNI or HTTP hostname; at most 253 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2365,6 +3216,87 @@
             "name": "flow_id",
             "in": "query",
             "description": "Only this flow (decimal u64 string)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ip",
+            "in": "query",
+            "description": "Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_port",
+            "in": "query",
+            "description": "Exact source port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "port",
+            "in": "query",
+            "description": "Exact port matching src_port or dest_port, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "proto",
+            "in": "query",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app_proto",
+            "in": "query",
+            "description": "Exact, case-sensitive application protocol, e.g. tls or http; at most 64 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -2798,6 +3730,186 @@
         ]
       }
     },
+    "/api/v1/rules/effectiveness": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Rule effectiveness within a window: ClickHouse alert counts per signature\njoined with the current rule catalog (`rule_sids` with `rules.jsonl`\nfallback). Daily buckets are UTC calendar days including today; `active`\nmeans at least 10 hits, `stale` 1-9 hits, `no_hits` 0.",
+        "operationId": "rules_effectiveness",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "UTC calendar days to include, 1-90 (default 7)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 90,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring over signature_id, description, category, source or direction (max 256 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Exact rule source filter (max 128 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Verdict filter: active (>=10 hits), stale (1-9 hits) or no_hits (0 hits)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "enabled",
+            "in": "query",
+            "description": "Filter by membership in the current rule catalog (true/false)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Only count alerts from this sensor (max 256 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Sort key: signature_id (default), hits or last_hit",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort order: asc (default) or desc; null last_hit values always sort last",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50); caps items only, while summary and total cover the full window",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Row offset, 0-1000000 (default 0); offset paging over live alert data can repeat or skip rows between pages",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 1000000,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rule effectiveness summary and paginated rows; daily trends are returned for the current page only (UTC day buckets)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleEffectivenessResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter or effectiveness window exceeds the distinct-signature/daily-row limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or catalog query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/rules/rollback": {
       "post": {
         "tags": [
@@ -2987,6 +4099,324 @@
           },
           "409": {
             "description": "Another update is already running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/versions": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "List complete rule version directories, newest first.",
+        "description": "A complete version is a real (non-symlink) directory under\n`<rules.rules_dir>/versions` named with safe ASCII letters/digits/`-`/`_`\n(not reserved `current`/`previous`), containing regular `sentinel.rules`,\nregular `rules.jsonl` (<=256 MiB) and a readable regular `manifest.json`\n(<=1 MiB); older manifests missing `accepted`/`verified` still default to\ntrue. Symlinked directories/files, reserved names, missing rule files and\nunreadable manifests are skipped (details/diff return 404), while a\ncorrupt/non-UTF-8 `rules.jsonl` can still show the manifest summary and is\nrejected by diff. No absolute paths are returned.",
+        "operationId": "list_rule_versions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Row offset, 0-1000000 (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 1000000,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rule versions, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleVersionListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory is unreadable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/versions/{version}": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "One rule version's manifest summary.",
+        "operationId": "get_rule_version",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "path",
+            "description": "Version directory name from GET /rules/versions",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rule version manifest summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleVersionDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid version name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory or manifest is unreadable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/rules/versions/{version}/diff": {
+      "get": {
+        "tags": [
+          "rules"
+        ],
+        "summary": "Per-rule diff between `version` (target) and a baseline selected by\n`against`: `previous` (default; the next older listed version), `current`\n(the version `current` points at), or any listed version name. `added`\nmeans the SID is only in the target, `removed` only in the baseline,\n`changed` both with a different rev/source/rule text. When `against=previous`\nand no older version exists, `from_version` is `null` and every target rule\nis `added`. Read-only; no writes are performed.",
+        "operationId": "rule_version_diff",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "path",
+            "description": "Target version directory name from GET /rules/versions",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "against",
+            "in": "query",
+            "description": "Baseline: previous (default), current, or another listed version name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "change",
+            "in": "query",
+            "description": "Comma separated change filter: added, removed, changed (default all)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-500 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Row offset, 0-1000000 (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 1000000,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-rule diff rows with full counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleDiffResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter or version/against name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Version not found or not readable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The rules directory is unreadable",
             "content": {
               "application/json": {
                 "schema": {
@@ -4140,6 +5570,379 @@
           }
         ]
       }
+    },
+    "/api/v1/users": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "List every user, ordered by username.",
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "description": "Users ordered by username; password hashes are never returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may list users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Create a user. When `password` is omitted a temporary password is generated\nand returned once in the response.",
+        "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "User created; a generated `temporary_password` is returned once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserCreateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid username, role or password policy violation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may create users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Username already exists (ASCII case-insensitive) or SQLite is busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite or password hashing failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}": {
+      "patch": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Update a user's role and/or disabled flag.",
+        "description": "Disabling an account or changing its role revokes all of that user's\nsessions and API tokens in the same transaction. The last enabled admin\ncannot be disabled or demoted, and an admin cannot disable or demote\nthemselves.",
+        "operationId": "update_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty or invalid update body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may update users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Guard conflict (self disable/demote or last enabled admin) or SQLite busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}/reset-password": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Reset a user's password (generated temporary password by default) and\nrevoke every session and API token of that user.",
+        "operationId": "reset_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ResetPasswordRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password reset; generated `temporary_password` is returned once and all sessions/tokens are revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetPasswordResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid password policy or body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may reset passwords",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SQLite is busy; retry the operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite or password hashing failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -4159,6 +5962,181 @@
           "message": {
             "type": "string",
             "description": "Human-readable explanation with the observed values."
+          }
+        }
+      },
+      "AlertBatchStateRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/batch-state` body.",
+        "required": [
+          "alert_ids",
+          "status"
+        ],
+        "properties": {
+          "alert_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Alert ids as decimal u64 strings. Duplicates are removed; after\ndeduplication at most 200 ids are accepted per request."
+          },
+          "assignee_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional assignee (`users.id`). Omitted means the caller for any\nnon-`open` status; must be omitted for `open`."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional operator note stored with every state (at most 4096 bytes)."
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive`.",
+            "example": "acknowledged"
+          }
+        }
+      },
+      "AlertBatchStateResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/batch-state` response.\n\nThe write is all-or-nothing: every valid id is updated in one SQLite\ntransaction, or nothing is written and a generic 500 is returned.",
+        "required": [
+          "updated",
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertStateResponse"
+            },
+            "description": "Stored states, in deduplicated request order."
+          },
+          "updated": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of alerts updated (deduplicated ids).",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertExportPcap": {
+        "type": "object",
+        "description": "PCAP metadata block included in an export report.",
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PcapItem"
+            },
+            "description": "Capture rows linked to the alert's `(sensor, flow, ts)` window."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when more captures exist than the export included."
+          }
+        }
+      },
+      "AlertExportRelated": {
+        "type": "object",
+        "description": "Correlation groups included in an export report.",
+        "required": [
+          "window_seconds",
+          "same_flow",
+          "same_five_tuple",
+          "same_src",
+          "same_dst",
+          "truncated"
+        ],
+        "properties": {
+          "same_dst": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same destination address inside the window."
+          },
+          "same_five_tuple": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same five-tuple inside the window."
+          },
+          "same_flow": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and flow id."
+          },
+          "same_src": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertItem"
+            },
+            "description": "Same sensor and the same source address inside the window."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether any correlation group reached the row limit."
+          },
+          "window_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Correlation window actually used, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertExportReport": {
+        "type": "object",
+        "description": "Complete JSON investigation report for one alert.",
+        "required": [
+          "exported_at",
+          "alert",
+          "raw",
+          "state",
+          "related",
+          "timeline",
+          "pcap"
+        ],
+        "properties": {
+          "alert": {
+            "$ref": "#/components/schemas/AlertItem",
+            "description": "The alert itself, with the same fields as `GET /alerts/{alert_id}`."
+          },
+          "exported_at": {
+            "type": "string",
+            "description": "Time the export was generated, UTC RFC 3339."
+          },
+          "pcap": {
+            "$ref": "#/components/schemas/AlertExportPcap",
+            "description": "PCAP metadata for the alert's flow."
+          },
+          "raw": {
+            "type": "string",
+            "description": "Original EVE JSON line from `alerts.raw`, with credential-like keys and\nURL userinfo/secret query values redacted."
+          },
+          "related": {
+            "$ref": "#/components/schemas/AlertExportRelated",
+            "description": "Correlated alerts (same four groups as `/related`)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/AlertStateResponse",
+            "description": "Triage state from SQLite `alert_state` (implicit `open` when untriaged)."
+          },
+          "timeline": {
+            "$ref": "#/components/schemas/AlertTimelineResponse",
+            "description": "Merged flow timeline (same shape as `/timeline`)."
           }
         }
       },
@@ -4227,6 +6205,13 @@
           "asset_group": {
             "type": "string",
             "description": "Group of the destination asset."
+          },
+          "assignee_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User id that last changed the triage state; `null` for `open` or when\nthe alert has never been triaged."
           },
           "category": {
             "type": "string",
@@ -4384,7 +6369,14 @@
               "string",
               "null"
             ],
-            "description": "Persistent triage state: `open`, `acknowledged`, `closed` or\n`false_positive`. Only present on alert list items; alerts without a\nstored state are `open`."
+            "description": "Persistent triage state: `open`, `acknowledged`, `closed` or\n`false_positive`; `None` when not enriched (e.g. SSE rows) or not\napplicable (detail/list handlers fill the effective state, default\n`open` when the alert has no stored state)."
+          },
+          "triage_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last triage change, RFC 3339; `null` when never triaged."
           },
           "ts": {
             "type": "string",
@@ -4413,6 +6405,24 @@
               "null"
             ],
             "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "AlertRawResponse": {
+        "type": "object",
+        "description": "Sanitized original EVE row for one alert.",
+        "required": [
+          "alert_id",
+          "raw"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as a decimal string."
+          },
+          "raw": {
+            "type": "string",
+            "description": "Sanitized `alerts.raw` JSON; empty when the row has no raw data or the\nstored value is not valid JSON."
           }
         }
       },
@@ -4469,6 +6479,28 @@
             "type": "integer",
             "format": "int32",
             "description": "Correlation window actually used, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertSeverityCount": {
+        "type": "object",
+        "description": "Alert count for one severity in one bucket.",
+        "required": [
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with this severity.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata severity, 1 = high.",
             "minimum": 0
           }
         }
@@ -4582,6 +6614,67 @@
           }
         }
       },
+      "AlertTimeseriesPoint": {
+        "type": "object",
+        "description": "One 5-minute bucket of alert counts.",
+        "required": [
+          "bucket_start",
+          "count"
+        ],
+        "properties": {
+          "bucket_start": {
+            "type": "string",
+            "description": "Bucket start (epoch aligned to 300 seconds), UTC RFC 3339.",
+            "example": "2026-12-14T03:00:00.000000Z"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the bucket matching every filter.",
+            "minimum": 0
+          },
+          "severity_counts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertSeverityCount"
+            },
+            "description": "Counts split by Suricata severity; empty when the bucket has no alerts."
+          }
+        }
+      },
+      "AlertTimeseriesResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts/timeseries` response.",
+        "required": [
+          "bucket_seconds",
+          "from",
+          "to",
+          "items"
+        ],
+        "properties": {
+          "bucket_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Bucket width in seconds; always 300 (5 minutes).",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "Effective inclusive lower bound, UTC RFC 3339."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertTimeseriesPoint"
+            },
+            "description": "Buckets, oldest first. Empty when the window has no matching alerts."
+          },
+          "to": {
+            "type": "string",
+            "description": "Effective exclusive upper bound, UTC RFC 3339."
+          }
+        }
+      },
       "AssetListResponse": {
         "type": "object",
         "description": "`GET /api/v1/assets` response.",
@@ -4594,7 +6687,14 @@
             "items": {
               "$ref": "#/components/schemas/AssetView"
             },
-            "description": "Assets ordered by name."
+            "description": "Assets ordered by `(name, id)` ascending."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
           }
         }
       },
@@ -4641,6 +6741,181 @@
               "null"
             ],
             "description": "Operator note."
+          }
+        }
+      },
+      "AssetProfileAlerts": {
+        "type": "object",
+        "description": "Alert aggregates for one asset in the profile window. Alerts are matched\nby exact asset name in `alerts.src_asset` / `alerts.dst_asset`; the asset\ngroup is returned on the asset and used for links but does not mix other\nassets' alerts into this profile.",
+        "required": [
+          "total",
+          "source_count",
+          "destination_count",
+          "by_severity",
+          "by_event_type",
+          "top_signatures",
+          "top_ports",
+          "top_targets",
+          "recent"
+        ],
+        "properties": {
+          "by_event_type": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileEventTypeCount"
+            },
+            "description": "Top event types (up to 50), ordered by count descending then name."
+          },
+          "by_severity": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileSeverityCount"
+            },
+            "description": "Counts grouped by severity, ascending severity."
+          },
+          "destination_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts where `dst_asset` equals the asset name. An alert\nwhere both ends match is counted in both source and destination counts.",
+            "minimum": 0
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileRecentAlert"
+            },
+            "description": "Newest matching alerts (up to 20)."
+          },
+          "source_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts where `src_asset` equals the asset name.",
+            "minimum": 0
+          },
+          "top_ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfilePortItem"
+            },
+            "description": "Top destination ports (up to 10), ordered by count descending then port."
+          },
+          "top_signatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileSignatureItem"
+            },
+            "description": "Top signatures (up to 10), ordered by count descending then signature id."
+          },
+          "top_targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileTargetItem"
+            },
+            "description": "Top destination addresses (up to 10), ordered by count descending then address."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts where `src_asset` or `dst_asset` equals the asset name.",
+            "minimum": 0
+          }
+        }
+      },
+      "AssetProfileEvents": {
+        "type": "object",
+        "description": "Flow/DNS/TLS/HTTP event totals correlated to an asset's networks. These\ntables have no asset columns in ClickHouse, so events are matched by IP\nagainst the asset's configured CIDR networks (`src_ip`/`dest_ip`).",
+        "required": [
+          "scope",
+          "networks_used",
+          "truncated",
+          "flows",
+          "dns",
+          "tls",
+          "http"
+        ],
+        "properties": {
+          "dns": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "DNS totals."
+          },
+          "flows": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "Flow totals."
+          },
+          "http": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "HTTP totals."
+          },
+          "networks_used": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of valid asset networks used for the IP correlation.",
+            "minimum": 0
+          },
+          "scope": {
+            "type": "string",
+            "description": "`asset_networks`, `asset_networks_truncated`, `no_asset_networks` or\n`no_valid_asset_networks`."
+          },
+          "tls": {
+            "$ref": "#/components/schemas/ProfileEventKindStats",
+            "description": "TLS totals."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the asset has more than 64 valid networks and only the first\n64 (ordered by CIDR) were used."
+          }
+        }
+      },
+      "AssetProfileResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/assets/{id}/profile` response.",
+        "required": [
+          "asset",
+          "window",
+          "retention",
+          "alerts",
+          "events"
+        ],
+        "properties": {
+          "alerts": {
+            "$ref": "#/components/schemas/AssetProfileAlerts",
+            "description": "Alert aggregates."
+          },
+          "asset": {
+            "$ref": "#/components/schemas/AssetView",
+            "description": "Asset basic info and networks."
+          },
+          "events": {
+            "$ref": "#/components/schemas/AssetProfileEvents",
+            "description": "Event totals correlated by asset networks."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source; a window longer than a table's TTL\ncannot return older rows from that table."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
+          }
+        }
+      },
+      "AssetProfileWindow": {
+        "type": "object",
+        "description": "Effective time window of an asset profile (UTC RFC 3339).",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Inclusive lower bound.",
+            "example": "2026-11-18T00:00:00.000000Z"
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive upper bound.",
+            "example": "2026-12-18T00:00:00.000000Z"
           }
         }
       },
@@ -4791,6 +7066,13 @@
           "created_at": {
             "type": "string",
             "description": "When it happened, RFC 3339."
+          },
+          "details": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional JSON details (non-secret context); `null` when absent."
           },
           "id": {
             "type": "string",
@@ -5184,7 +7466,7 @@
       },
       "DiskTargetStatus": {
         "type": "object",
-        "description": "Used filesystem target shared by CLI and `/api/v1/sensor`.\n\n`paths.data_dir` and `pcap.flows_dir` are sampled; targets on the same\n`df` filesystem are merged into one entry whose `paths` lists every\nconfigured path on that filesystem.",
+        "description": "Used filesystem target shared by CLI and `/api/v1/sensor`.\n\n`paths.data_dir`, `pcap.flows_dir` and the resolved `pcap.ring_dir`\n(`pcap.ring_dir` or `capture.ring_dir`) are sampled; targets on the same\n`df` filesystem are merged into one entry whose `paths` lists every\nconfigured path on that filesystem.",
         "required": [
           "paths",
           "threshold_ratio"
@@ -6039,6 +8321,134 @@
           }
         }
       },
+      "PcapPolicyStatus": {
+        "type": "object",
+        "description": "Effective PCAP mode, retention policy, ring limits and directory occupancy.",
+        "required": [
+          "mode",
+          "configured_mode",
+          "restart_required",
+          "retention_days",
+          "disk_high_watermark",
+          "per_flow_max_bytes",
+          "extract_before_sec",
+          "extract_after_sec",
+          "flows_dir",
+          "flows_bytes",
+          "flows_files",
+          "flows_max_bytes",
+          "ring_dir",
+          "ring_bytes",
+          "ring_files",
+          "ring_budget_bytes",
+          "ring_file_bytes",
+          "ring_max_files",
+          "ring_cleanup_enabled"
+        ],
+        "properties": {
+          "configured_mode": {
+            "type": "string",
+            "description": "Effective mode of the applied configuration; differs from `mode` until\nthe service is restarted after a mode change."
+          },
+          "disk_high_watermark": {
+            "type": "number",
+            "format": "double",
+            "description": "Filesystem usage ratio above which retention deletes oldest files and\nextraction stops."
+          },
+          "extract_after_sec": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds of context kept after the trigger packet.",
+            "minimum": 0
+          },
+          "extract_before_sec": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds of context kept before the trigger packet.",
+            "minimum": 0
+          },
+          "flows_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes currently stored under `flows_dir`.",
+            "minimum": 0
+          },
+          "flows_dir": {
+            "type": "string",
+            "description": "Directory holding extracted per-flow captures (absolutised)."
+          },
+          "flows_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`*.pcap.zst` files currently under `flows_dir`.",
+            "minimum": 0
+          },
+          "flows_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured flow budget (`pcap.max_bytes`).",
+            "minimum": 0
+          },
+          "mode": {
+            "type": "string",
+            "description": "Effective mode of the running PCAP tasks: `alerts`, `all` or `off`."
+          },
+          "per_flow_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cap for one extracted flow capture.",
+            "minimum": 0
+          },
+          "restart_required": {
+            "type": "boolean",
+            "description": "Whether non-hot PCAP settings (mode, directories, rendered ring limits)\ndiffer between the running service and the applied configuration, so a\n`sentinel serve` restart is needed."
+          },
+          "retention_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Days after which retained ring/flow files are deleted.",
+            "minimum": 0
+          },
+          "ring_budget_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured ring retention budget (`pcap.ring_budget_bytes`).",
+            "minimum": 0
+          },
+          "ring_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes of top-level `*.pcap` files in `ring_dir`.",
+            "minimum": 0
+          },
+          "ring_cleanup_enabled": {
+            "type": "boolean",
+            "description": "Whether ring cleanup runs (only in effective mode `all`)."
+          },
+          "ring_dir": {
+            "type": "string",
+            "description": "Effective ring directory (absolutised)."
+          },
+          "ring_file_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rendered pcap-log per-file size limit (`pcap.ring_file_bytes`).",
+            "minimum": 0
+          },
+          "ring_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Top-level `*.pcap` files in `ring_dir`.",
+            "minimum": 0
+          },
+          "ring_max_files": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rendered pcap-log files per worker (`pcap.ring_max_files`).",
+            "minimum": 0
+          }
+        }
+      },
       "PcapStatus": {
         "type": "object",
         "description": "PCAP extraction counters.",
@@ -6054,6 +8464,8 @@
           "extraction_failures",
           "retention_deleted_files",
           "retention_deleted_bytes",
+          "retention_ring_deleted_files",
+          "retention_ring_deleted_bytes",
           "retention_failures"
         ],
         "properties": {
@@ -6090,19 +8502,31 @@
           "retention_deleted_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "Bytes deleted by retention.",
+            "description": "Flow bytes deleted by retention.",
             "minimum": 0
           },
           "retention_deleted_files": {
             "type": "integer",
             "format": "int64",
-            "description": "Files deleted by retention.",
+            "description": "Flow files deleted by retention.",
             "minimum": 0
           },
           "retention_failures": {
             "type": "integer",
             "format": "int64",
             "description": "Retention passes that failed.",
+            "minimum": 0
+          },
+          "retention_ring_deleted_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ring bytes deleted by retention (`pcap.mode = all`).",
+            "minimum": 0
+          },
+          "retention_ring_deleted_files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ring files deleted by retention (`pcap.mode = all`).",
             "minimum": 0
           },
           "reused_files": {
@@ -6128,6 +8552,313 @@
             "format": "int64",
             "description": "New `.pcap.zst` files written.",
             "minimum": 0
+          }
+        }
+      },
+      "ProfileEventKindStats": {
+        "type": "object",
+        "description": "Totals for one event table in the profile window.",
+        "required": [
+          "total",
+          "as_source",
+          "as_destination"
+        ],
+        "properties": {
+          "as_destination": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events where `dest_ip` falls inside an asset network.",
+            "minimum": 0
+          },
+          "as_source": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events where `src_ip` falls inside an asset network.",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events where `src_ip` or `dest_ip` falls inside an asset network.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileEventTypeCount": {
+        "type": "object",
+        "description": "One event type bucket of an asset profile.",
+        "required": [
+          "event_type",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts with this event type.",
+            "minimum": 0
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type (`scan_probe`, ...)."
+          }
+        }
+      },
+      "ProfilePortItem": {
+        "type": "object",
+        "description": "One top destination port of an asset profile.",
+        "required": [
+          "dest_port",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts to this port.",
+            "minimum": 0
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileRecentAlert": {
+        "type": "object",
+        "description": "One recent alert in an asset profile.",
+        "required": [
+          "alert_id",
+          "ts",
+          "sensor_id",
+          "src_ip",
+          "src_port",
+          "dest_ip",
+          "dest_port",
+          "proto",
+          "app_proto",
+          "signature_id",
+          "signature",
+          "category",
+          "severity",
+          "action",
+          "event_type",
+          "src_asset",
+          "dst_asset",
+          "asset_group",
+          "criticality"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Suricata action."
+          },
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as a decimal string.",
+            "example": "1234567890123456789"
+          },
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "asset_group": {
+            "type": "string",
+            "description": "Destination asset group as enriched on the alert."
+          },
+          "category": {
+            "type": "string",
+            "description": "Signature category."
+          },
+          "criticality": {
+            "type": "string",
+            "description": "Criticality as enriched on the alert."
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "dst_asset": {
+            "type": "string",
+            "description": "Destination asset name as enriched on the alert."
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type."
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that recorded the alert."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rule severity, 1 = high.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Suricata signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "src_asset": {
+            "type": "string",
+            "description": "Source asset name as enriched on the alert."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address (IPv4 without the `::ffff:` prefix)."
+          },
+          "src_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source port.",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC, microsecond precision."
+          }
+        }
+      },
+      "ProfileRetention": {
+        "type": "object",
+        "description": "ClickHouse TTL in days per source table used by the profile. A window\nlonger than a table's retention cannot return older rows from that table.",
+        "required": [
+          "alerts_days",
+          "flows_days",
+          "dns_days",
+          "tls_days",
+          "http_days"
+        ],
+        "properties": {
+          "alerts_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`alerts` TTL in days.",
+            "minimum": 0
+          },
+          "dns_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`dns` TTL in days.",
+            "minimum": 0
+          },
+          "flows_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`flows` TTL in days.",
+            "minimum": 0
+          },
+          "http_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`http` TTL in days.",
+            "minimum": 0
+          },
+          "tls_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`tls` TTL in days.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileSeverityCount": {
+        "type": "object",
+        "description": "One severity bucket of an asset profile.",
+        "required": [
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts with this severity.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata severity (1 = high).",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileSignatureItem": {
+        "type": "object",
+        "description": "One top signature of an asset profile.",
+        "required": [
+          "signature_id",
+          "signature",
+          "category",
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Signature category."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts for the signature.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Lowest severity number (highest priority) seen for the signature.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProfileTargetItem": {
+        "type": "object",
+        "description": "One top destination address of an asset profile.",
+        "required": [
+          "dest_ip",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts to this address.",
+            "minimum": 0
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address (IPv4 without the `::ffff:` prefix)."
           }
         }
       },
@@ -6209,6 +8940,63 @@
           }
         }
       },
+      "ResetPasswordRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/users/{id}/reset-password` request.\n\nThe request body itself is optional; an empty body, `{}` or\n`{\"password\": null}` generate a temporary password. An empty-string\npassword is treated like an omitted password; any other value must satisfy\nthe configured password policy.",
+        "properties": {
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional explicit password. Omitted/`null`/empty: a temporary password\nis generated and returned once in `temporary_password`."
+          }
+        }
+      },
+      "ResetPasswordResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/users/{id}/reset-password` response.",
+        "required": [
+          "id",
+          "username",
+          "password_generated",
+          "sessions_revoked",
+          "tokens_revoked"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`users.id`."
+          },
+          "password_generated": {
+            "type": "boolean",
+            "description": "Whether a temporary password was generated and returned."
+          },
+          "sessions_revoked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sessions revoked by the reset.",
+            "minimum": 0
+          },
+          "temporary_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One-time temporary password; omitted when the caller supplied one."
+          },
+          "tokens_revoked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "API tokens revoked by the reset.",
+            "minimum": 0
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
+          }
+        }
+      },
       "Role": {
         "type": "string",
         "description": "A user role. Ordering is `viewer < analyst < admin`, which the RBAC checks\nrely on.",
@@ -6233,6 +9021,432 @@
           "task": {
             "$ref": "#/components/schemas/RuleTaskView",
             "description": "Task id and its state; poll `GET /api/v1/rules` for progress."
+          }
+        }
+      },
+      "RuleDiffCounts": {
+        "type": "object",
+        "description": "Counts of a full version-to-version diff (before `change` filtering).",
+        "required": [
+          "added",
+          "removed",
+          "changed",
+          "total"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs only in the target version.",
+            "minimum": 0
+          },
+          "changed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs in both versions whose rev/source/rule text differs.",
+            "minimum": 0
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SIDs only in the baseline version.",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`added + removed + changed`.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleDiffItem": {
+        "type": "object",
+        "description": "One per-rule diff row.",
+        "required": [
+          "signature_id",
+          "change"
+        ],
+        "properties": {
+          "after": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuleDiffSide",
+                "description": "Target side; present for `added` and `changed`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "before": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuleDiffSide",
+                "description": "Baseline side; present for `removed` and `changed`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "change": {
+            "type": "string",
+            "description": "`added`, `removed` or `changed`."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleDiffResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/versions/{version}/diff` response.",
+        "required": [
+          "version",
+          "against",
+          "to_version",
+          "counts",
+          "total",
+          "offset",
+          "limit",
+          "has_more",
+          "items"
+        ],
+        "properties": {
+          "against": {
+            "type": "string",
+            "description": "Requested `against` value (`previous`, `current` or a version name)."
+          },
+          "counts": {
+            "$ref": "#/components/schemas/RuleDiffCounts",
+            "description": "Full diff counts, independent of `change` filtering and pagination."
+          },
+          "from_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resolved baseline version; `null` when `against=previous` had no older\nversion (the target's rules are then all `added`)."
+          },
+          "has_more": {
+            "type": "boolean",
+            "description": "Whether more rows follow this page."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleDiffItem"
+            },
+            "description": "Diff rows ordered by `signature_id` ascending."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested page size.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested offset.",
+            "minimum": 0
+          },
+          "to_version": {
+            "type": "string",
+            "description": "Resolved target version."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows matching the `change` filter before pagination.",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string",
+            "description": "Target version (path parameter)."
+          }
+        }
+      },
+      "RuleDiffSide": {
+        "type": "object",
+        "description": "One side of a changed rule (signature text is sanitized and capped).",
+        "required": [
+          "source",
+          "direction",
+          "signature_truncated"
+        ],
+        "properties": {
+          "direction": {
+            "type": "string",
+            "description": "Direction text."
+          },
+          "rev": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Revision when known."
+          },
+          "signature": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Full rule line, control characters replaced and at most 2048 bytes;\n`null` when the stored row has no signature text."
+          },
+          "signature_truncated": {
+            "type": "boolean",
+            "description": "Whether `signature` was shortened to the 2048-byte limit."
+          },
+          "source": {
+            "type": "string",
+            "description": "Rule source name."
+          }
+        }
+      },
+      "RuleEffectivenessDay": {
+        "type": "object",
+        "description": "One UTC daily bucket of a rule's hit trend.",
+        "required": [
+          "date",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with this signature id on that date.",
+            "minimum": 0
+          },
+          "date": {
+            "type": "string",
+            "description": "UTC date, `YYYY-MM-DD`."
+          }
+        }
+      },
+      "RuleEffectivenessItem": {
+        "type": "object",
+        "description": "One rule row of `GET /api/v1/rules/effectiveness`.",
+        "required": [
+          "signature_id",
+          "description",
+          "category",
+          "source",
+          "enabled",
+          "direction",
+          "window_hits",
+          "verdict",
+          "daily"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Suricata `classtype`, empty when unknown."
+          },
+          "daily": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleEffectivenessDay"
+            },
+            "description": "Zero-filled daily hit counts (UTC calendar-day buckets), oldest UTC\nday first; populated only for the current page's rows."
+          },
+          "description": {
+            "type": "string",
+            "description": "Rule message/description; parsed from the rule text, falling back to\nthe alert signature text for signatures no longer in the catalog."
+          },
+          "direction": {
+            "type": "string",
+            "description": "Direction (`to_server`, `to_client`, `->`, ...); empty when unknown."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the signature is present in the current rule catalog. Alerts\nfrom retired/disabled rules have `false`."
+          },
+          "last_hit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Most recent alert for this signature inside the window, RFC 3339."
+          },
+          "rev": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Revision when known."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "description": "Rule source (`et/open`, `local`, ...); empty when unknown."
+          },
+          "verdict": {
+            "type": "string",
+            "description": "`active`, `stale` or `no_hits`."
+          },
+          "window_hits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with this signature id inside the window.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleEffectivenessResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/effectiveness` response.",
+        "required": [
+          "window",
+          "summary",
+          "total",
+          "offset",
+          "limit",
+          "has_more",
+          "items"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean",
+            "description": "Whether more rows follow this page."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleEffectivenessItem"
+            },
+            "description": "Rule rows for this page, ordered by `sort`/`order` with `signature_id`\ntie-break. Daily trends are queried only for these page SIDs; `limit`\ncaps this list while `summary` and `total` cover the full window."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested page size (1-500). It caps `items` only: `summary` and\n`total` always cover the full window, and daily trends are queried\nonly for the returned page SIDs.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Offset of the first returned row (0-1000000); offset paging over live\nalert data can repeat or skip rows between pages.",
+            "minimum": 0
+          },
+          "summary": {
+            "$ref": "#/components/schemas/RuleEffectivenessSummary",
+            "description": "Overall summary before table filters/search."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules matching the filters/search (before pagination).",
+            "minimum": 0
+          },
+          "window": {
+            "$ref": "#/components/schemas/RuleEffectivenessWindow",
+            "description": "Effective window and verdict thresholds."
+          }
+        }
+      },
+      "RuleEffectivenessSummary": {
+        "type": "object",
+        "description": "Overall summary across the current catalog plus signatures observed in the\nwindow (unaffected by `q`/`source`/`status`/`enabled` table filters).",
+        "required": [
+          "catalog_rules",
+          "observed_rules",
+          "total_rules",
+          "active_rules",
+          "stale_rules",
+          "no_hits_rules",
+          "total_hits"
+        ],
+        "properties": {
+          "active_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules with at least `active_min_hits` hits in the window.",
+            "minimum": 0
+          },
+          "catalog_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules in the current catalog (`rule_sids`, or current version fallback).",
+            "minimum": 0
+          },
+          "no_hits_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules with no hits in the window.",
+            "minimum": 0
+          },
+          "observed_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct signature ids with at least one alert in the window.",
+            "minimum": 0
+          },
+          "stale_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules with 1..`active_min_hits - 1` hits in the window.",
+            "minimum": 0
+          },
+          "total_hits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the window (respecting `sensor_id` when supplied).",
+            "minimum": 0
+          },
+          "total_rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Union of catalog rules and observed signatures.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleEffectivenessWindow": {
+        "type": "object",
+        "description": "Effective window of `GET /api/v1/rules/effectiveness`.",
+        "required": [
+          "days",
+          "from",
+          "to",
+          "timezone",
+          "active_min_hits"
+        ],
+        "properties": {
+          "active_min_hits": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hits at or above this value are `active`; 1..active_min_hits-1 are\n`stale`; 0 is `no_hits`.",
+            "minimum": 0
+          },
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested window length in UTC calendar days (1-90).",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "Inclusive lower bound, start of the earliest UTC day in the window."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "Always `UTC`; daily buckets are UTC dates."
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive upper bound, request time (UTC)."
           }
         }
       },
@@ -6512,6 +9726,257 @@
           }
         }
       },
+      "RuleVersionDetail": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/versions/{version}` response.",
+        "required": [
+          "version",
+          "current",
+          "accepted",
+          "verified",
+          "rules_total",
+          "sensor_id",
+          "max_failed_rules",
+          "sources",
+          "overrides"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Whether the version passed switch, reload and stats verification."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Manifest creation time, RFC 3339; `null` when unreadable."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether `current` points at this version."
+          },
+          "max_failed_rules": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed-rule threshold used after reload.",
+            "minimum": 0
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/RuleVersionOverrides",
+            "description": "Override counters recorded when the version was built."
+          },
+          "previous_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next older complete version, used as the default diff baseline."
+          },
+          "rules_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules recorded in the manifest.",
+            "minimum": 0
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor id recorded in the manifest; empty when unreadable."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleVersionSourceSummary"
+            },
+            "description": "Per-source summary (no filesystem paths)."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "Whether a running Suricata verified the ruleset."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version directory name."
+          }
+        }
+      },
+      "RuleVersionItem": {
+        "type": "object",
+        "description": "One version directory in `GET /api/v1/rules/versions`.",
+        "required": [
+          "version",
+          "current",
+          "accepted",
+          "verified",
+          "rules_total",
+          "sensor_id",
+          "max_failed_rules",
+          "sources",
+          "overrides"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Whether the version passed switch, reload and stats verification."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Manifest creation time, RFC 3339; `null` when the manifest is unreadable."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether `current` points at this version."
+          },
+          "max_failed_rules": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed-rule threshold used after reload.",
+            "minimum": 0
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/RuleVersionOverrides",
+            "description": "Override counters recorded when the version was built."
+          },
+          "rules_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules recorded in the manifest.",
+            "minimum": 0
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor id recorded in the manifest; empty when unreadable."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleVersionSourceSummary"
+            },
+            "description": "Per-source summary (no filesystem paths)."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "Whether a running Suricata verified the ruleset."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version directory name."
+          }
+        }
+      },
+      "RuleVersionListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/rules/versions` response.",
+        "required": [
+          "total",
+          "offset",
+          "limit",
+          "items"
+        ],
+        "properties": {
+          "current_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version `current` points at, when it names a listed version."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleVersionItem"
+            },
+            "description": "Versions, newest first (manifest `created_at`, then name descending)."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested page size.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested offset.",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total complete version directories.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleVersionOverrides": {
+        "type": "object",
+        "description": "Override report recorded in a version manifest.",
+        "required": [
+          "disabled",
+          "enabled",
+          "modified",
+          "local"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules removed by `disable.conf`.",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules kept by `enable.conf`.",
+            "minimum": 0
+          },
+          "local": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Local rules loaded from `*.rules`.",
+            "minimum": 0
+          },
+          "modified": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules changed by `modify.conf`.",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleVersionSourceSummary": {
+        "type": "object",
+        "description": "One source summary recorded in a version manifest.\n\nFailure messages are deliberately omitted: source errors can contain local\nfilesystem paths and the version API must not expose server paths.",
+        "required": [
+          "name",
+          "url",
+          "rules",
+          "status"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Source name."
+          },
+          "rules": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rules contributed by this source.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`success`, `not-modified` or `failed`."
+          },
+          "url": {
+            "type": "string",
+            "description": "Public URL with credentials and query strings stripped."
+          }
+        }
+      },
       "RulesSummary": {
         "type": "object",
         "description": "Summary of the rules status file, shared by the CLI and `/api/v1/sensor`.",
@@ -6671,6 +10136,7 @@
           "ingest",
           "spool",
           "storage",
+          "pcap_policy",
           "disks",
           "memcap",
           "clickhouse_storage",
@@ -6720,7 +10186,7 @@
             "items": {
               "$ref": "#/components/schemas/DiskTargetStatus"
             },
-            "description": "Distinct filesystem targets for `paths.data_dir` and `pcap.flows_dir`."
+            "description": "Distinct filesystem targets for `paths.data_dir`, `pcap.flows_dir` and\nthe resolved ring directory."
           },
           "eve_lag_ms": {
             "type": [
@@ -6765,12 +10231,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PcapStatus",
-                "description": "PCAP extraction counters; `null` when `pcap.enabled = false` or the\nPCAP service is not running."
+                "description": "PCAP extraction counters; `null` when `pcap.mode = off` or the PCAP\nservice is not running."
               },
               {
                 "type": "null"
               }
             ]
+          },
+          "pcap_policy": {
+            "$ref": "#/components/schemas/PcapPolicyStatus",
+            "description": "Effective PCAP mode, retention/ring policy and current directory\noccupancy (always present, including when `pcap` is `null`)."
           },
           "rules": {
             "oneOf": [
@@ -7162,7 +10632,7 @@
               "boolean",
               "null"
             ],
-            "description": "`pcap.enabled`.",
+            "description": "`pcap.enabled` (legacy compatibility flag).",
             "default": null
           },
           "pcap_extract_after_sec": {
@@ -7198,7 +10668,7 @@
               "boolean",
               "null"
             ],
-            "description": "`pcap.full_capture_ring`.",
+            "description": "`pcap.full_capture_ring` (legacy compatibility flag).",
             "default": null
           },
           "pcap_max_bytes": {
@@ -7210,6 +10680,14 @@
             "description": "`pcap.max_bytes`.",
             "default": null,
             "minimum": 0
+          },
+          "pcap_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`pcap.mode`: `alerts`, `all` or `off`. Explicit mode wins over the\nlegacy `pcap_enabled` / `pcap_full_capture_ring` flags.",
+            "default": null
           },
           "pcap_per_flow_max_bytes": {
             "type": [
@@ -7231,6 +10709,16 @@
             "default": null,
             "minimum": 0
           },
+          "pcap_ring_budget_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`pcap.ring_budget_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
           "pcap_ring_dir": {
             "type": [
               "string",
@@ -7238,6 +10726,26 @@
             ],
             "description": "`pcap.ring_dir`; empty string clears the override.",
             "default": null
+          },
+          "pcap_ring_file_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`pcap.ring_file_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "pcap_ring_max_files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`pcap.ring_max_files`.",
+            "default": null,
+            "minimum": 0
           },
           "rule_source_auth_keys": {
             "type": [
@@ -7507,6 +11015,7 @@
           "ingest_queue_capacity",
           "ingest_eve_max_line_bytes",
           "ingest_accept_uids",
+          "pcap_mode",
           "pcap_enabled",
           "pcap_flows_dir",
           "pcap_retention_days",
@@ -7516,6 +11025,9 @@
           "pcap_extract_before_sec",
           "pcap_extract_after_sec",
           "pcap_full_capture_ring",
+          "pcap_ring_file_bytes",
+          "pcap_ring_max_files",
+          "pcap_ring_budget_bytes",
           "rules_enabled",
           "rules_dir",
           "rule_sources",
@@ -7683,7 +11195,7 @@
           },
           "pcap_enabled": {
             "type": "boolean",
-            "description": "Whether PCAP extraction is on."
+            "description": "Whether PCAP extraction is on (effective mode is not `off`)."
           },
           "pcap_extract_after_sec": {
             "type": "integer",
@@ -7703,13 +11215,17 @@
           },
           "pcap_full_capture_ring": {
             "type": "boolean",
-            "description": "Full-traffic ring flag."
+            "description": "Full-traffic ring flag (effective mode is `all`)."
           },
           "pcap_max_bytes": {
             "type": "integer",
             "format": "int64",
             "description": "Total size budget for the capture directory.",
             "minimum": 0
+          },
+          "pcap_mode": {
+            "type": "string",
+            "description": "Effective PCAP mode: `alerts`, `all` or `off`."
           },
           "pcap_per_flow_max_bytes": {
             "type": "integer",
@@ -7723,12 +11239,30 @@
             "description": "How long captures are kept.",
             "minimum": 0
           },
+          "pcap_ring_budget_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Retention budget for the ring directory (bytes).",
+            "minimum": 0
+          },
           "pcap_ring_dir": {
             "type": [
               "string",
               "null"
             ],
             "description": "Explicit PCAP ring override, if any."
+          },
+          "pcap_ring_file_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Per-file size limit rendered into pcap-log (bytes).",
+            "minimum": 0
+          },
+          "pcap_ring_max_files": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of ring files Suricata keeps per worker.",
+            "minimum": 0
           },
           "rule_sources": {
             "type": "array",
@@ -8254,6 +11788,7 @@
           "id",
           "match_type",
           "match_value",
+          "weekdays",
           "created_at"
         ],
         "properties": {
@@ -8268,6 +11803,13 @@
             ],
             "description": "User that created it, `null` for rows written before auth existed."
           },
+          "end_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Local window end `HH:MM` in `rules.timezone`; `null` means all day.\nAn end earlier than `start_time` spans midnight."
+          },
           "expires_at": {
             "type": [
               "string",
@@ -8281,11 +11823,11 @@
           },
           "match_type": {
             "type": "string",
-            "description": "`category`, `tag`, `mitre_tactic` or `signature`."
+            "description": "`category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,\n`cidr`, `port` or `domain`."
           },
           "match_value": {
             "type": "string",
-            "description": "Value matched against the alert field."
+            "description": "Canonical value matched against the alert field."
           },
           "reason": {
             "type": [
@@ -8293,6 +11835,22 @@
               "null"
             ],
             "description": "Why the suppression exists."
+          },
+          "start_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Local window start `HH:MM` in `rules.timezone`; `null` means all day."
+          },
+          "weekdays": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 7,
+              "minimum": 1
+            }
           }
         }
       },
@@ -8327,6 +11885,13 @@
           "match_value"
         ],
         "properties": {
+          "end_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional local window end `HH:MM` in `rules.timezone` (exclusive);\nearlier than `start_time` means the window crosses midnight."
+          },
           "expires_at": {
             "type": [
               "string",
@@ -8336,12 +11901,12 @@
           },
           "match_type": {
             "type": "string",
-            "description": "`category`, `tag`, `mitre_tactic` or `signature`.",
+            "description": "`category`, `tag`, `mitre_tactic`, `signature`, `src_ip`, `dst_ip`,\n`cidr`, `port` or `domain`.",
             "example": "category"
           },
           "match_value": {
             "type": "string",
-            "description": "Value to suppress, e.g. `ET SCAN`.",
+            "description": "Value to suppress, e.g. `ET SCAN`, an IP/CIDR, a port or a domain.",
             "example": "ET SCAN"
           },
           "reason": {
@@ -8350,6 +11915,25 @@
               "null"
             ],
             "description": "Optional reason shown in the WebUI."
+          },
+          "start_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional local window start `HH:MM` in `rules.timezone` (default UTC);\nmust be paired with `end_time`. Omit both for all day."
+          },
+          "weekdays": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 7,
+              "minimum": 1
+            }
           }
         }
       },
@@ -8626,6 +12210,155 @@
           }
         }
       },
+      "UserCreateRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/users` request.",
+        "required": [
+          "username",
+          "role"
+        ],
+        "properties": {
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional password. Omitted, `null` or an empty string: the backend\ngenerates a temporary password and returns it once in\n`temporary_password`; any other value must satisfy the password policy."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "`admin`, `analyst` or `viewer`."
+          },
+          "username": {
+            "type": "string",
+            "description": "Username; control characters rejected anywhere, leading/trailing\nwhitespace trimmed, then 1-64 UTF-8 bytes with no internal whitespace.\nDuplicate checks are ASCII case-insensitive.",
+            "example": "alice"
+          }
+        }
+      },
+      "UserCreateResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/users` response. `temporary_password` is present only when\nthe backend generated one and is shown exactly once.",
+        "required": [
+          "id",
+          "username",
+          "role",
+          "disabled",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time, RFC 3339."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether the account starts disabled (always false for a new user)."
+          },
+          "id": {
+            "type": "string",
+            "description": "`users.id`."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "`admin`, `analyst` or `viewer`."
+          },
+          "temporary_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One-time temporary password when no `password` was supplied."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Last update time, RFC 3339."
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
+          }
+        }
+      },
+      "UserListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/users` response.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserView"
+            },
+            "description": "Users ordered by username."
+          }
+        }
+      },
+      "UserUpdateRequest": {
+        "type": "object",
+        "description": "`PATCH /api/v1/users/{id}` request.\n\nAt least one of `role` or `disabled` must be present; an empty object is\nrejected with 400 `invalid_argument` (`field: \"body\"`).",
+        "properties": {
+          "disabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Enable or disable the account; omitted keeps the current state.\nAny role/disabled change (including enabling) revokes that user's\nsessions and API tokens."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Role",
+                "description": "New role; omitted keeps the current role."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "UserView": {
+        "type": "object",
+        "description": "One user without credentials.",
+        "required": [
+          "id",
+          "username",
+          "role",
+          "disabled",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time, RFC 3339."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether login and credentials are disabled."
+          },
+          "id": {
+            "type": "string",
+            "description": "`users.id`."
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "`admin`, `analyst` or `viewer`."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Last update time, RFC 3339."
+          },
+          "username": {
+            "type": "string",
+            "description": "`users.username`."
+          }
+        }
+      },
       "Workbench": {
         "type": "object",
         "description": "Workbench summary.",
@@ -8729,6 +12462,10 @@
     {
       "name": "auth",
       "description": "Local login, sessions and API tokens"
+    },
+    {
+      "name": "users",
+      "description": "Local user administration (admin only)"
     }
   ]
 }

@@ -8,7 +8,8 @@
 # the AF_PACKET template.
 #
 # Everything besides the capture block matches the AF_PACKET template so the
-# EVE socket and the pcap-log ring behave identically.
+# EVE socket and the PCAP ring behave identically. The ring output block is
+# rendered from `[pcap]` (mode alerts/all/off).
 
 vars:
   address-groups:
@@ -70,14 +71,7 @@ outputs:
         - anomaly
         - stats
 
-  - pcap-log:
-      enabled: yes
-      filename: sentinel-alert-%n-%t.pcap
-      dir: {{ring_dir}}
-      limit: 128 MiB
-      max-files: 32
-      mode: multi
-      conditional: alerts
+{{pcap_log_block}}
 
 logging:
   default-log-level: notice
