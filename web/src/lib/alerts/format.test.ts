@@ -12,8 +12,10 @@ import {
 	mitreTechniqueLabel,
 	resolveTriageStatus,
 	ruleDirectionLabel,
+	severityBadge,
 	signatureLabel,
 	statusActionLabel,
+	TRIAGE_STATUS_COLORS,
 	triageNoticeLabel,
 	triageStatusMeta
 } from './format';
@@ -49,6 +51,34 @@ describe('presentation helpers', () => {
 		expect(triageStatusMeta('false_positive').label).toBe('误报');
 		expect(eventTypeLabel('scan_probe')).toBe('扫描探测');
 		expect(eventTypeLabel('custom_type')).toBe('custom_type');
+	});
+
+	it('maps triage statuses to LED dot classes and status chart colors', () => {
+		expect(triageStatusMeta('open').className).toBe('bg-st-open');
+		expect(triageStatusMeta('acknowledged').className).toBe('bg-st-ack');
+		expect(triageStatusMeta('closed').className).toBe('bg-st-closed');
+		expect(triageStatusMeta('false_positive').className).toBe('bg-st-fp');
+		for (const status of ['open', 'acknowledged', 'closed', 'false_positive'] as const) {
+			expect(triageStatusMeta(status).className).not.toContain('text-st-');
+		}
+		expect(TRIAGE_STATUS_COLORS).toEqual({
+			open: '#B45309',
+			acknowledged: '#1F5FBF',
+			closed: '#5B6B78',
+			false_positive: '#0B6E4F'
+		});
+	});
+
+	it('uses square thin-border severity badges for every level', () => {
+		expect(severityBadge(1)).toEqual({
+			label: '严重',
+			className: 'border border-sev1-line bg-sev1-bg text-sev1'
+		});
+		expect(severityBadge(2).className).toBe('border border-sev2-line bg-sev2-bg text-sev2');
+		expect(severityBadge(3).className).toBe('border border-sev3-line bg-sev3-bg text-sev3');
+		expect(severityBadge(4).className).toBe('border border-sev4-line bg-sev4-bg text-sev4');
+		expect(severityBadge(0).label).toBe('未知');
+		expect(severityBadge(0).className).not.toContain('text-on-primary');
 	});
 
 	it('maps actions and rule directions to Chinese labels and falls back to the raw value', () => {

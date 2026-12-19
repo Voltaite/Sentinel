@@ -530,17 +530,17 @@
 	};
 
 	function severityBandClass(code: number): string {
-		if (code === 1) return 'bg-sev1';
-		if (code === 2) return 'bg-sev2';
-		if (code === 3) return 'bg-sev3';
-		return 'bg-sev4';
+		if (code === 1) return 'bg-sev1-signal';
+		if (code === 2) return 'bg-sev2-signal';
+		if (code === 3) return 'bg-sev3-signal';
+		return 'bg-sev4-signal';
 	}
 </script>
 
 <div class="fixed inset-0 z-40 flex justify-end">
 	<button
 		type="button"
-		class="absolute inset-0 cursor-default bg-[rgba(14,27,37,.32)]"
+		class="absolute inset-0 cursor-default bg-overlay"
 		aria-label="关闭告警详情"
 		onclick={onClose}
 	></button>
@@ -551,6 +551,10 @@
 		aria-modal="true"
 		aria-label="告警详情"
 	>
+		<span
+			aria-hidden="true"
+			class="h-[3px] w-full shrink-0 {severityBandClass(detail.severity)}"
+		></span>
 		<header
 			class="sticky top-0 z-10 flex items-start gap-3 border-b border-line bg-surface px-4 py-3"
 		>
@@ -592,13 +596,15 @@
 
 		<div class="min-h-0 flex-1 overflow-y-auto">
 			{#if detailError}
-				<div class="border-b border-warn-line bg-warn-bg px-4 py-2 text-[12px] text-warn">
+				<div
+					class="border-b border-l-[3px] border-warn-line border-l-warn bg-warn-bg px-4 py-2 text-[12px] text-warn"
+				>
 					{detailError}
 				</div>
 			{/if}
 			{#if exportError}
 				<div
-					class="break-words border-b border-danger-line bg-danger-bg px-4 py-2 text-[12px] text-danger"
+					class="break-words border-b border-l-[3px] border-danger-line border-l-danger bg-danger-bg px-4 py-2 text-[12px] text-danger"
 					role="alert"
 				>
 					{exportError}
@@ -627,7 +633,7 @@
 
 				{#if stateError}
 					<div
-						class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 						role="alert"
 					>
 						<span class="break-words">状态加载失败：{stateError}</span>
@@ -642,7 +648,7 @@
 				{/if}
 
 				{#if !canWrite}
-					<div class="rounded-sm border border-line bg-sunken px-3 py-2 text-[12px] text-ink-3">
+					<div class="border border-line bg-sunken px-3 py-2 text-[12px] text-ink-3">
 						{readOnlyReason}
 					</div>
 				{/if}
@@ -666,7 +672,7 @@
 					</button>
 					<button
 						type="button"
-						class="btn btn-md btn-secondary"
+						class="btn btn-md btn-danger"
 						disabled={!canWrite || busy}
 						onclick={() => void triage('false_positive')}
 					>
@@ -686,14 +692,17 @@
 
 				{#if actionError}
 					<p
-						class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+						class="break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 						role="alert"
 					>
 						{actionError}
 					</p>
 				{/if}
 				{#if actionNotice}
-					<p class="rounded-sm bg-ok-bg px-2.5 py-1.5 text-[12px] text-ok" role="status">
+					<p
+						class="border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-2.5 py-1.5 text-[12px] text-ok"
+						role="status"
+					>
 						{actionNotice}
 					</p>
 				{/if}
@@ -703,7 +712,7 @@
 					<textarea
 						id="alert-note"
 						rows="3"
-						class="w-full rounded-sm border border-line-strong bg-surface px-2 py-1.5 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus:outline-none focus:ring-[3px] focus:ring-primary/15 disabled:opacity-60"
+						class="w-full border border-line-strong bg-surface px-2 py-1.5 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60"
 						placeholder="记录处置结论、误报原因或后续动作"
 						value={noteDraft}
 						oninput={(event) => {
@@ -783,7 +792,7 @@
 					<p class="text-[12px] text-ink-3">正在加载关联告警…</p>
 				{:else if relatedError}
 					<p
-						class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 						role="alert"
 					>
 						{relatedError}
@@ -799,7 +808,7 @@
 										{group.label}（{formatNumber(group.items.length)}）
 									</p>
 									<ul
-										class="divide-y divide-line overflow-hidden rounded-sm border border-line bg-surface"
+										class="divide-y divide-line overflow-hidden border border-line bg-surface"
 									>
 										{#each group.items.slice(0, 20) as item, index (`${group.label}:${item.sensor_id}:${item.alert_id}:${item.ts}:${index}`)}
 											<li class="relative">
@@ -811,7 +820,7 @@
 												></span>
 												<button
 													type="button"
-													class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-sunken"
+													class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6]"
 													onclick={() => onOpenAlert(item)}
 												>
 													<span class="badge shrink-0 {severityBadge(item.severity).className}">
@@ -856,7 +865,7 @@
 					<p class="text-[12px] text-ink-3">正在加载时间线…</p>
 				{:else if timelineError}
 					<p
-						class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 						role="alert"
 					>
 						{timelineError}
@@ -865,7 +874,7 @@
 					<p class="text-[12px] text-ink-3">该时间窗口内没有时间线事件。</p>
 				{:else if timeline}
 					<ol
-						class="max-h-64 overflow-y-auto rounded-sm border border-line bg-sunken px-2 py-1"
+						class="max-h-64 overflow-y-auto border border-line bg-sunken px-2 py-1"
 					>
 						{#each timeline.items as entry, index (`${entry.ts}:${entry.kind}:${entry.flow_id}:${index}`)}
 							<li class="relative flex min-w-0 gap-2 py-1 pl-4 text-[12px]">
@@ -875,7 +884,7 @@
 								></span>
 								<span
 									aria-hidden="true"
-									class="absolute top-[7px] left-[3px] h-[6px] w-[6px] rounded-full bg-ink-4"
+									class="absolute top-[7px] left-[3px] h-[6px] w-[6px] bg-ink-4"
 								></span>
 								<span class="num w-14 shrink-0 text-[11px] text-ink-3">
 									{formatTimestamp(entry.ts).slice(11)}
@@ -902,7 +911,7 @@
 					<p class="text-[12px] text-ink-3">正在查询 PCAP…</p>
 				{:else if pcapError}
 					<p
-						class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 						role="alert"
 					>
 						{pcapError}
@@ -937,7 +946,7 @@
 				{/if}
 				{#if pcapDownloadError}
 					<p
-						class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+						class="break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 						role="alert"
 					>
 						{pcapDownloadError}
@@ -1002,7 +1011,7 @@
 							<div class="mt-1 flex flex-wrap gap-1.5">
 								{#each SUPPRESSION_STATUS_WEEKDAYS as day (day)}
 									<label
-										class="inline-flex items-center gap-1 rounded-sm border border-line bg-surface px-2 py-1 text-[11px] text-ink-2"
+										class="inline-flex items-center gap-1 border border-line bg-surface px-2 py-1 text-[11px] text-ink-2"
 									>
 										<input
 											type="checkbox"
@@ -1053,14 +1062,17 @@
 				</form>
 				{#if suppressionError}
 					<p
-						class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+						class="break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 						role="alert"
 					>
 						{suppressionError}
 					</p>
 				{/if}
 				{#if suppressionNotice}
-					<p class="rounded-sm bg-ok-bg px-2.5 py-1.5 text-[12px] text-ok" role="status">
+					<p
+						class="border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-2.5 py-1.5 text-[12px] text-ok"
+						role="status"
+					>
 						{suppressionNotice}
 					</p>
 				{/if}
@@ -1071,7 +1083,7 @@
 						<p class="text-[12px] text-ink-3">正在加载抑制规则…</p>
 					{:else if suppressionsError}
 						<div
-							class="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+							class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 							role="alert"
 						>
 							<span class="break-words">抑制规则加载失败：{suppressionsError}</span>
@@ -1089,16 +1101,16 @@
 						<ul class="max-h-40 space-y-1 overflow-y-auto">
 							{#each suppressions as item (item.id)}
 								<li
-									class="flex min-w-0 flex-wrap items-center gap-2 rounded-sm border border-line bg-surface px-2 py-1 text-[11px]"
+									class="flex min-w-0 flex-wrap items-center gap-2 border border-line bg-surface px-2 py-1 text-[11px]"
 								>
-									<span class="shrink-0 rounded-sm border border-line bg-sunken px-1.5 py-0.5 text-ink-3">
+									<span class="shrink-0 border border-line bg-sunken px-1.5 py-0.5 text-ink-3">
 										{Object.hasOwn(matchTypeLabels, item.match_type)
 											? matchTypeLabels[item.match_type]
 											: item.match_type}
 									</span>
 									<span class="num min-w-0 flex-1 break-all text-ink-2">{item.match_value}</span>
 									<span
-										class="shrink-0 rounded-sm border border-primary-line bg-primary-tint px-1.5 py-0.5 text-[11px] text-primary"
+										class="shrink-0 border border-primary-line bg-primary-tint px-1.5 py-0.5 text-[11px] text-primary"
 										title="时间窗按后端 rules.timezone（默认 UTC）计算"
 									>
 										{suppressionWindowLabel(item)}
@@ -1170,15 +1182,18 @@
 						</div>
 						{#if rawEveError}
 							<p
-								class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+								class="break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 								role="alert"
 							>
 								{rawEveError}
 							</p>
 						{:else if rawEveLoaded}
 							{#if rawEve}
-								<pre
-									class="panel-sunken max-h-64 overflow-auto p-2 font-mono text-[12px] text-ink-2">{rawEve}</pre>
+								<div class="term-block">
+									<div class="term-bar">原始 EVE</div>
+									<pre
+										class="term-body max-h-64 overflow-auto break-all whitespace-pre-wrap">{rawEve}</pre>
+								</div>
 							{:else}
 								<p class="text-[12px] text-ink-3">该告警没有可用的原始 EVE 行。</p>
 							{/if}

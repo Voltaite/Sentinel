@@ -51,10 +51,10 @@ describe('workbenchSummary', () => {
 		expect(summary.segments[0].count).toBe(6);
 		expect(summary.segments[0].ratio).toBeCloseTo(0.6);
 		expect(summary.segments.map((segment) => segment.color)).toEqual([
-			'#c56a00',
-			'#0e5a8a',
-			'#6b7b88',
-			'#1e7a4d'
+			'#B45309',
+			'#1F5FBF',
+			'#5B6B78',
+			'#0B6E4F'
 		]);
 	});
 

@@ -101,13 +101,13 @@
 
 	{#if loading}
 		<div
-			class="mt-3 flex h-[200px] items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
+			class="mt-3 flex h-[200px] items-center justify-center border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 		>
 			正在加载告警趋势…
 		</div>
 	{:else if error}
 		<div
-			class="mt-3 flex h-[200px] flex-col items-center justify-center gap-2 rounded-sm border border-danger-line bg-danger-bg text-[12px] text-danger"
+			class="mt-3 flex h-[200px] flex-col items-center justify-center gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg text-[12px] text-danger"
 			role="alert"
 		>
 			<span class="break-words px-4 text-center">告警趋势加载失败：{error}</span>
@@ -121,7 +121,7 @@
 		</div>
 	{:else if !hasData}
 		<div
-			class="mt-3 flex h-[200px] items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
+			class="mt-3 flex h-[200px] items-center justify-center border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 		>
 			当前时间范围暂无告警
 		</div>

@@ -148,6 +148,24 @@ body {
 	input[type='radio'] {
 		accent-color: var(--color-primary);
 	}
+
+	input[type='checkbox'].chk-input:indeterminate {
+		appearance: none;
+		position: relative;
+		border: 1px solid var(--color-primary);
+		background-color: var(--color-primary-tint);
+	}
+
+	input[type='checkbox'].chk-input:indeterminate::after {
+		content: '';
+		position: absolute;
+		top: 50%;
+		right: 2px;
+		left: 2px;
+		height: 2px;
+		margin-top: -1px;
+		background-color: var(--color-primary);
+	}
 }
 
 @layer components {

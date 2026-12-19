@@ -10,7 +10,7 @@ export function severityBadge(code: number): SeverityBadge {
 	if (code === 1) {
 		return {
 			label: '严重',
-			className: 'border border-sev1 bg-sev1 text-on-primary'
+			className: 'border border-sev1-line bg-sev1-bg text-sev1'
 		};
 	}
 	if (code === 2) {
@@ -225,36 +225,37 @@ export interface TriageStatusMeta {
 	className: string;
 }
 
-/** Solid triage status dot/text colors shared by lists, drawers and charts. */
+/** Triage status colors shared by KPI bars, progress segments and charts. */
 export const TRIAGE_STATUS_COLORS: Record<AlertStateStatus, string> = {
-	open: '#c56a00',
-	acknowledged: '#0e5a8a',
-	closed: '#6b7b88',
-	false_positive: '#1e7a4d'
+	open: '#B45309',
+	acknowledged: '#1F5FBF',
+	closed: '#5B6B78',
+	false_positive: '#0B6E4F'
 };
 
+/** LED dot background class for each triage status (never used as body text color). */
 export function triageStatusMeta(status: string): TriageStatusMeta {
 	switch (status) {
 		case 'acknowledged':
 			return {
 				label: '已确认',
-				className: 'text-st-ack'
+				className: 'bg-st-ack'
 			};
 		case 'closed':
 			return {
 				label: '已关闭',
-				className: 'text-st-closed'
+				className: 'bg-st-closed'
 			};
 		case 'false_positive':
 			return {
 				label: '误报',
-				className: 'text-st-fp'
+				className: 'bg-st-fp'
 			};
 		case 'open':
 		default:
 			return {
 				label: '待处理',
-				className: 'text-st-open'
+				className: 'bg-st-open'
 			};
 	}
 }
