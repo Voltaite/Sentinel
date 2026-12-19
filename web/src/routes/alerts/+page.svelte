@@ -83,6 +83,7 @@
 		createAlertStream,
 		type AlertStreamStatus
 	} from '$lib/alerts/stream';
+	import { buildTriageReadout, derivePresetHours } from '$lib/alerts/triage';
 	import { sessionStore } from '$lib/auth/session';
 	import AlertDrawer from '$lib/components/alerts/AlertDrawer.svelte';
 	import AlertTimeseries from '$lib/components/alerts/AlertTimeseries.svelte';
@@ -122,6 +123,7 @@
 
 	let filters = $state<AlertFilters>(emptyAlertFilters());
 	let draft = $state<AlertFilters>(emptyAlertFilters());
+	let activePresetHours = $state<number | null>(null);
 	let filterError = $state<string | null>(null);
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 	let focusAlertId: string | null = null;
@@ -159,6 +161,24 @@
 	let readOnlyMessage = $derived(readOnlyReason($sessionStore.user));
 	let newCount = $derived(countMatchingAlerts(pendingAlerts, filters));
 	let activeCount = $derived(activeFilterCount(filters));
+	let triageReadout = $derived(
+		buildTriageReadout(
+			alerts.map((alert) => ({
+				severity: alert.severity,
+				status: resolveTriageStatus(
+					triageStates[alert.alert_id]?.status,
+					alert.triage_status
+				)
+			}))
+		)
+	);
+	let statusCounts = $derived({
+		open: triageReadout.pending,
+		acknowledged: triageReadout.acknowledged,
+		closed: triageReadout.closed
+	});
+	let severityCounts = $derived(triageReadout.severityCounts);
+	let severityTotal = $derived(triageReadout.severityTotal);
 	let selectedIndex = $derived(
 		selectedKey ? alerts.findIndex((alert) => alertKey(alert) === selectedKey) : -1
 	);
@@ -186,11 +206,32 @@
 		closed: '实时已断开'
 	};
 	const streamStatusDot: Record<AlertStreamStatus, string> = {
-		connecting: 'bg-amber-400',
-		open: 'bg-emerald-500',
-		reconnecting: 'bg-amber-400',
-		closed: 'bg-slate-400'
+		connecting: 'bg-warn',
+		open: 'bg-ok',
+		reconnecting: 'bg-warn',
+		closed: 'bg-danger'
 	};
+	const statusDot: Record<AlertStateStatus, string> = {
+		open: 'bg-st-open',
+		acknowledged: 'bg-st-ack',
+		closed: 'bg-st-closed',
+		false_positive: 'bg-st-fp'
+	};
+
+	function severityBandClass(code: number): string {
+		if (code === 1) return 'bg-sev1';
+		if (code === 2) return 'bg-sev2';
+		if (code === 3) return 'bg-sev3';
+		return 'bg-sev4';
+	}
+
+	function severityFilterClass(code: number, active: boolean): string {
+		if (!active) return 'border-line-strong bg-surface text-ink-2 hover:bg-sunken';
+		if (code === 1) return 'border-sev1-line bg-sev1-bg text-sev1';
+		if (code === 2) return 'border-sev2-line bg-sev2-bg text-sev2';
+		if (code === 3) return 'border-sev3-line bg-sev3-bg text-sev3';
+		return 'border-sev4-line bg-sev4-bg text-sev4';
+	}
 
 	// --- URL sync -----------------------------------------------------------
 
@@ -237,6 +278,7 @@
 			focusAlertId = null;
 			filters = cloneAlertFilters(decision.filters);
 			draft = cloneAlertFilters(decision.filters);
+			activePresetHours = null;
 			selectedBatchIds = [];
 			batchError = null;
 			batchNotice = null;
@@ -260,6 +302,10 @@
 		if (decision.action === 'reload') {
 			filters = cloneAlertFilters(decision.filters);
 			draft = cloneAlertFilters(decision.filters);
+			activePresetHours = derivePresetHours(
+				decision.filters.from,
+				decision.filters.to
+			);
 			selectedBatchIds = [];
 			batchError = null;
 			batchNotice = null;
@@ -354,18 +400,21 @@
 	function onDateFilterChange(field: 'from' | 'to', event: Event): void {
 		const raw = (event.currentTarget as HTMLInputElement).value;
 		draft[field] = localInputToRfc3339(raw);
+		activePresetHours = null;
 		applyNow();
 	}
 
 	function setTimePreset(hours: number): void {
 		draft.from = presetFrom(hours);
 		draft.to = '';
+		activePresetHours = hours;
 		applyNow();
 	}
 
 	function clearTimeRange(): void {
 		draft.from = '';
 		draft.to = '';
+		activePresetHours = null;
 		applyNow();
 	}
 
@@ -380,6 +429,7 @@
 
 	function resetFilters(): void {
 		draft = emptyAlertFilters();
+		activePresetHours = null;
 		applyNow();
 	}
 
@@ -816,45 +866,46 @@
 		};
 	});
 </script>
-
 <svelte:head>
 	<title>告警 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-3">
-	<header class="flex flex-wrap items-start justify-between gap-2">
-		<div>
-			<h1 class="text-xl font-semibold text-slate-900">告警 Triage</h1>
-			<p class="mt-0.5 text-xs text-slate-500">
-				首屏待处理队列 · 筛选条件同步 URL · 快捷键 <kbd class="font-mono">/</kbd>
-				<kbd class="font-mono">j/k</kbd> <kbd class="font-mono">Enter</kbd>
-				<kbd class="font-mono">a</kbd> <kbd class="font-mono">c</kbd>
-				<kbd class="font-mono">Esc</kbd>
+<div class="space-y-4">
+	<header class="flex flex-wrap items-start justify-between gap-3">
+		<div class="min-w-0">
+			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">告警 Triage</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
+				首屏待处理队列 · 筛选条件同步 URL · 快捷键
+				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">/</kbd>
+				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">j/k</kbd>
+				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">Enter</kbd>
+				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">a</kbd>
+				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">c</kbd>
+				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">Esc</kbd>
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			<span
-				class="inline-flex items-center gap-1.5 rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-500 ring-1 ring-slate-200"
+				class="inline-flex items-center gap-1.5 text-[12px] text-ink-3"
 				title="GET /api/v1/stream/alerts"
 			>
 				<span class="h-1.5 w-1.5 rounded-full {streamStatusDot[streamStatus]}"></span>
 				{streamStatusLabel[streamStatus]}
 			</span>
-			<span class="text-xs text-slate-500">已加载 {formatNumber(alerts.length)} 条</span>
+			<span class="text-[12px] text-ink-3">已加载 {formatNumber(alerts.length)} 条</span>
 			<details class="relative">
-				<summary
-					class="cursor-pointer list-none rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50"
-				>
-					列显示
-				</summary>
+				<summary class="btn btn-md btn-secondary cursor-pointer list-none">列显示</summary>
 				<div
-					class="absolute right-0 z-20 mt-1 w-44 space-y-1 rounded-md border border-slate-200 bg-white p-2 shadow-lg"
+					class="absolute right-0 z-20 mt-1 w-44 space-y-1 rounded-sm border border-line bg-surface p-2 shadow-[0_8px_24px_rgba(14,27,37,0.12)]"
 				>
-					<p class="px-1 pb-1 text-[11px] font-medium text-slate-500">显示列（本地记忆）</p>
+					<p class="px-1 pb-1 text-[11px] font-medium text-ink-3">显示列（本地记忆）</p>
 					{#each ALERT_COLUMN_DEFS as column (column.id)}
-						<label class="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-xs text-slate-600 hover:bg-slate-50">
+						<label
+							class="flex cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-[12px] text-ink-2 hover:bg-sunken"
+						>
 							<input
 								type="checkbox"
+								class="accent-primary"
 								checked={columnPrefs[column.id]}
 								disabled={columnPrefs[column.id] && visibleColumnCount <= 1}
 								onchange={(event) => toggleColumn(column.id, event)}
@@ -866,7 +917,7 @@
 			</details>
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				class="btn btn-md btn-secondary"
 				onclick={manualRefresh}
 				disabled={loading || filterError !== null}
 			>
@@ -875,36 +926,95 @@
 		</div>
 	</header>
 
+	<!-- Triage readout strip (derived from the currently loaded list) -->
+	<section class="panel flex min-h-16 flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2" aria-label="Triage 概览">
+		<div class="min-w-0">
+			<div class="flex items-baseline gap-2">
+				<span class="text-[12px] leading-snug text-ink-3">待处理</span>
+				<span class="text-[11px] leading-snug text-ink-3">当前已加载范围</span>
+			</div>
+			<p
+				class="num text-[28px] leading-8 font-semibold {statusCounts.open > 0
+					? 'text-st-open'
+					: 'text-ink-3'}"
+			>
+				{formatNumber(statusCounts.open)}
+			</p>
+		</div>
+		<div class="min-w-[12rem] flex-1">
+			<div class="flex h-2 w-full overflow-hidden rounded-sm bg-line" aria-hidden="true">
+				{#if severityCounts[1] > 0}
+					<span
+						class="h-full bg-sev1"
+						style="width: {(severityCounts[1] / severityTotal) * 100}%"
+					></span>
+				{/if}
+				{#if severityCounts[2] > 0}
+					<span
+						class="h-full bg-sev2"
+						style="width: {(severityCounts[2] / severityTotal) * 100}%"
+					></span>
+				{/if}
+				{#if severityCounts[3] > 0}
+					<span
+						class="h-full bg-sev3"
+						style="width: {(severityCounts[3] / severityTotal) * 100}%"
+					></span>
+				{/if}
+				{#if severityCounts[4] > 0}
+					<span
+						class="h-full bg-sev4"
+						style="width: {(severityCounts[4] / severityTotal) * 100}%"
+					></span>
+				{/if}
+			</div>
+			<p class="mt-1 text-[11px] leading-snug text-ink-3">
+				严重 {formatNumber(severityCounts[1])} / 高危 {formatNumber(severityCounts[2])} / 中危
+				{formatNumber(severityCounts[3])} / 低危 {formatNumber(severityCounts[4])}
+			</p>
+		</div>
+		<div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-ink-3">
+			<span>
+				已确认
+				<span class="num font-medium text-ink-2">{formatNumber(statusCounts.acknowledged)}</span>
+			</span>
+			<span>
+				已关闭
+				<span class="num font-medium text-ink-2">{formatNumber(statusCounts.closed)}</span>
+			</span>
+		</div>
+	</section>
+
 	{#if bannerText}
 		<div aria-live="polite">
 			<button
 				type="button"
-				class="flex w-full items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-left text-xs font-medium text-sky-800 transition-colors hover:bg-sky-100"
+				class="flex min-h-9 w-full items-center justify-between gap-2 border border-primary-line border-l-[3px] border-l-primary bg-primary-tint px-3 py-1 text-left text-[12px] font-medium text-primary transition-colors duration-150 hover:bg-primary-tint/70"
 				onclick={manualRefresh}
 			>
-				<span>{bannerText}</span>
-				<span class="shrink-0 rounded bg-sky-600 px-2 py-0.5 text-[11px] text-white">刷新</span>
+				<span class="min-w-0 break-words">{bannerText}</span>
+				<span class="btn btn-sm btn-primary shrink-0">刷新</span>
 			</button>
 		</div>
 	{/if}
 
 	{#if !canWrite}
-		<p class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+		<p class="rounded-sm border border-line bg-sunken px-3 py-1.5 text-[12px] text-ink-3">
 			{readOnlyMessage}
 		</p>
 	{/if}
 
 	{#if (triageError || triageNotice) && !drawerOpen}
 		<div
-			class="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs {triageError
-				? 'border-red-200 bg-red-50 text-red-700'
-				: 'border-emerald-200 bg-emerald-50 text-emerald-700'}"
+			class="flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3 py-1.5 text-[12px] {triageError
+				? 'border-danger-line bg-danger-bg text-danger'
+				: 'border-ok-line bg-ok-bg text-ok'}"
 			role={triageError ? 'alert' : 'status'}
 		>
 			<span class="break-words">{triageError ?? triageNotice}</span>
 			<button
 				type="button"
-				class="rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+				class="btn btn-sm btn-ghost"
 				onclick={() => {
 					triageError = null;
 					triageNotice = null;
@@ -916,34 +1026,50 @@
 	{/if}
 
 	<!-- Filters -->
-	<section class="space-y-2 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+	<section class="panel-sunken space-y-3 p-3">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">筛选</h2>
+			<div class="flex items-center gap-2">
+				<span class="text-[12px] text-ink-3">已启用 {activeCount} 项筛选</span>
+				<button
+					type="button"
+					class="btn btn-sm btn-ghost"
+					disabled={!hasActiveFilters(draft) && activeCount === 0}
+					onclick={resetFilters}
+				>
+					重置筛选
+				</button>
+			</div>
+		</div>
+
 		<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
-			<label class="block min-w-0 text-xs sm:col-span-2">
-				<span class="text-slate-500">搜索（q，后端暂未实现全文检索）</span>
+			<label class="block min-w-0 sm:col-span-2">
+				<span class="field-label">搜索（q，后端暂未实现全文检索）</span>
 				<input
 					bind:this={searchInput}
 					type="search"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="按 / 聚焦；q 会写入 URL，但后端当前忽略"
 					value={draft.q}
 					oninput={(event) => onTextFilterInput('q', event)}
 					onkeydown={handleFilterKeydown}
 				/>
-				<span class="mt-0.5 block text-[10px] text-amber-600">q 已透传但后端忽略，不计入筛选计数</span>
+				<span class="mt-0.5 block text-[12px] leading-snug text-ink-3">
+					q 已透传但后端忽略，不计入筛选计数
+				</span>
 			</label>
 
-			<div class="block min-w-0 text-xs">
-				<span class="text-slate-500">严重级别</span>
+			<div class="block min-w-0">
+				<span class="field-label">严重级别</span>
 				<div class="mt-1 flex flex-wrap gap-1">
 					{#each [1, 2, 3, 4] as code (code)}
 						{@const badge = severityBadge(code)}
 						<button
 							type="button"
-							class="rounded-full px-2 py-1 text-[11px] font-medium transition-colors {draft.severity.includes(
-								code
-							)
-								? badge.className
-								: 'bg-slate-50 text-slate-500 ring-1 ring-slate-200 hover:bg-slate-100'}"
+							class="btn btn-sm border {severityFilterClass(
+								code,
+								draft.severity.includes(code)
+							)}"
 							aria-pressed={draft.severity.includes(code)}
 							onclick={() => toggleSeverity(code)}
 						>
@@ -953,12 +1079,12 @@
 				</div>
 			</div>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">事件类型</span>
+			<label class="block min-w-0">
+				<span class="field-label">事件类型</span>
 				<input
 					type="text"
 					list="alert-event-types"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="全部（可逗号分隔）"
 					value={draft.event_type}
 					oninput={(event) => onTextFilterInput('event_type', event)}
@@ -971,11 +1097,11 @@
 				</datalist>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">传感器</span>
+			<label class="block min-w-0">
+				<span class="field-label">传感器</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="sensor_id"
 					value={draft.sensor_id}
 					oninput={(event) => onTextFilterInput('sensor_id', event)}
@@ -983,11 +1109,11 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">资产（源或目标）</span>
+			<label class="block min-w-0">
+				<span class="field-label">资产（源或目标）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="asset（可逗号分隔）"
 					value={draft.asset}
 					oninput={(event) => onTextFilterInput('asset', event)}
@@ -995,11 +1121,11 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">精确资产名（asset_name，不拆逗号）</span>
+			<label class="block min-w-0">
+				<span class="field-label">精确资产名（asset_name，不拆逗号）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="完全匹配 src_asset/dst_asset（可含逗号）"
 					value={draft.asset_name}
 					oninput={(event) => onTextFilterInput('asset_name', event)}
@@ -1007,11 +1133,11 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">签名 ID</span>
+			<label class="block min-w-0">
+				<span class="field-label">签名 ID</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="signature_id（可逗号分隔）"
 					value={draft.signature_id}
 					oninput={(event) => onTextFilterInput('signature_id', event)}
@@ -1019,11 +1145,11 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">源 IP（src_ip）</span>
+			<label class="block min-w-0">
+				<span class="field-label">源 IP（src_ip）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="如 10.0.0.5 或 2001:db8::1"
 					value={draft.src_ip}
 					oninput={(event) => onTextFilterInput('src_ip', event)}
@@ -1031,11 +1157,11 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">目标 IP（dst_ip）</span>
+			<label class="block min-w-0">
+				<span class="field-label">目标 IP（dst_ip）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="如 10.0.0.10 或 2001:db8::10"
 					value={draft.dst_ip}
 					oninput={(event) => onTextFilterInput('dst_ip', event)}
@@ -1043,12 +1169,12 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">目标端口（dst_port）</span>
+			<label class="block min-w-0">
+				<span class="field-label">目标端口（dst_port）</span>
 				<input
 					type="text"
 					inputmode="numeric"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="0-65535"
 					value={draft.dst_port}
 					oninput={(event) => onTextFilterInput('dst_port', event)}
@@ -1056,11 +1182,11 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">资产组（asset_group）</span>
+			<label class="block min-w-0">
+				<span class="field-label">资产组（asset_group）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="目标资产所属分组"
 					value={draft.asset_group}
 					oninput={(event) => onTextFilterInput('asset_group', event)}
@@ -1068,10 +1194,10 @@
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">处置状态（status）</span>
+			<label class="block min-w-0">
+				<span class="field-label">处置状态（status）</span>
 				<select
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					value={draft.status}
 					onchange={(event) => {
 						draft.status = (event.currentTarget as HTMLSelectElement).value;
@@ -1088,14 +1214,17 @@
 			</label>
 		</div>
 
-		<div class="grid grid-cols-1 gap-2 border-t border-slate-100 pt-2 sm:grid-cols-2 lg:grid-cols-4">
-			<div class="flex min-w-0 flex-col gap-1">
-				<span class="text-[11px] text-slate-500">时间范围（输入均为北京时间 UTC+8）</span>
+		<div class="grid grid-cols-1 gap-2 border-t border-line pt-3 sm:grid-cols-2 lg:grid-cols-4">
+			<div class="flex min-w-0 flex-col gap-1 sm:col-span-2">
+				<span class="field-label">时间范围（输入均为北京时间 UTC+8）</span>
 				<div class="flex flex-wrap gap-1">
 					{#each timePresets as preset (preset.hours)}
 						<button
 							type="button"
-							class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50"
+							class="btn btn-sm border {activePresetHours === preset.hours
+								? 'border-primary-line bg-primary-tint text-primary'
+								: 'border-line-strong bg-surface text-ink-2 hover:bg-sunken'}"
+							aria-pressed={activePresetHours === preset.hours}
 							onclick={() => setTimePreset(preset.hours)}
 						>
 							{preset.label}
@@ -1103,7 +1232,7 @@
 					{/each}
 					<button
 						type="button"
-						class="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100"
+						class="btn btn-sm border border-line bg-surface text-ink-3 hover:bg-sunken"
 						onclick={clearTimeRange}
 					>
 						清除时间
@@ -1111,43 +1240,34 @@
 				</div>
 			</div>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">开始时间（from，北京时间（UTC+8））</span>
+			<label class="block min-w-0">
+				<span class="field-label">开始时间（from，北京时间（UTC+8））</span>
 				<input
 					type="datetime-local"
 					step="1"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					value={rfc3339ToLocalInput(draft.from)}
 					onchange={(event) => onDateFilterChange('from', event)}
 				/>
 			</label>
 
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">结束时间（to，留空 = 当前）</span>
+			<label class="block min-w-0">
+				<span class="field-label">结束时间（to，留空 = 当前）</span>
 				<input
 					type="datetime-local"
 					step="1"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					value={rfc3339ToLocalInput(draft.to)}
 					onchange={(event) => onDateFilterChange('to', event)}
 				/>
 			</label>
-
-			<div class="flex flex-wrap items-center justify-end gap-2">
-				<span class="text-[11px] text-slate-400">已启用 {activeCount} 项筛选</span>
-				<button
-					type="button"
-					class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-					disabled={!hasActiveFilters(draft) && activeCount === 0}
-					onclick={resetFilters}
-				>
-					重置筛选
-				</button>
-			</div>
 		</div>
 
 		{#if filterError}
-			<p class="rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+			<p
+				class="rounded-sm border border-danger-line bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+				role="alert"
+			>
 				{filterError}
 			</p>
 		{/if}
@@ -1157,70 +1277,68 @@
 
 	<!-- List -->
 	{#if loading}
-		<div class="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+		<div class="panel p-4">
 			<div class="space-y-2" aria-hidden="true">
-				<div class="h-5 animate-pulse rounded bg-slate-100"></div>
-				<div class="h-5 animate-pulse rounded bg-slate-100"></div>
-				<div class="h-5 animate-pulse rounded bg-slate-100"></div>
-				<div class="h-5 animate-pulse rounded bg-slate-100"></div>
-				<div class="h-5 animate-pulse rounded bg-slate-100"></div>
+				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
+				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
+				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
+				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
+				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
 			</div>
-			<p class="mt-3 text-xs text-slate-500">正在加载告警…</p>
+			<p class="mt-3 text-[12px] text-ink-3">正在加载告警…</p>
 		</div>
 	{:else if filterError && alerts.length === 0}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">筛选条件无效</p>
-			<p class="mt-1 break-words text-xs text-red-700">{filterError}</p>
+			<p class="mt-1 break-words text-[12px]">{filterError}</p>
 			<button
 				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
+				class="btn btn-md btn-secondary mt-3"
 				onclick={resetFilters}
 			>
 				清除筛选并重试
 			</button>
 		</div>
 	{:else if firstLoadError}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">告警加载失败</p>
-			<p class="mt-1 break-words text-xs text-red-700">{firstLoadError}</p>
-			<button
-				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-				onclick={manualRefresh}
-			>
+			<p class="mt-1 break-words text-[12px]">{firstLoadError}</p>
+			<button type="button" class="btn btn-md btn-secondary mt-3" onclick={manualRefresh}>
 				重试
 			</button>
 		</div>
 	{:else if alerts.length === 0 && !nextCursor}
-		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center shadow-sm">
+		<div class="panel p-8 text-center">
 			{#if hasActiveFilters(filters)}
-				<p class="text-sm font-medium text-slate-700">没有符合筛选条件的告警</p>
-				<p class="mt-1 text-xs text-slate-500">调整筛选条件或重置后重试。</p>
-				<button
-					type="button"
-					class="mt-3 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-					onclick={resetFilters}
-				>
+				<p class="text-[13px] font-medium text-ink">没有符合筛选条件的告警</p>
+				<p class="mt-1 text-[12px] text-ink-3">调整筛选条件或重置后重试。</p>
+				<button type="button" class="btn btn-md btn-secondary mt-3" onclick={resetFilters}>
 					清除筛选
 				</button>
 			{:else}
-				<p class="text-sm font-medium text-slate-700">暂无告警</p>
-				<p class="mt-1 text-xs text-slate-500">当前时间窗口内没有匹配的告警记录。</p>
+				<p class="text-[13px] font-medium text-ink">暂无告警</p>
+				<p class="mt-1 text-[12px] text-ink-3">当前时间窗口内没有匹配的告警记录。</p>
 			{/if}
 		</div>
 	{:else if alerts.length === 0}
-		<div class="rounded-lg border border-slate-200 bg-white p-6 text-center shadow-sm">
-			<p class="text-sm font-medium text-slate-700">当前页没有匹配的告警</p>
-			<p class="mt-1 text-xs text-slate-500">状态筛选需要分批扫描，可继续加载后续记录。</p>
+		<div class="panel p-6 text-center">
+			<p class="text-[13px] font-medium text-ink">当前页没有匹配的告警</p>
+			<p class="mt-1 text-[12px] text-ink-3">状态筛选需要分批扫描，可继续加载后续记录。</p>
 			{#if loadMoreError}
 				<div
-					class="mx-auto mt-3 flex max-w-xl flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-left text-xs text-red-800"
+					class="mx-auto mt-3 flex max-w-xl flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-left text-[12px] text-danger"
 					role="alert"
 				>
 					<p class="break-words">加载更多失败：{loadMoreError}</p>
 					<button
 						type="button"
-						class="rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60"
+						class="btn btn-md btn-secondary"
 						onclick={() => void loadMore()}
 						disabled={loadingMore}
 					>
@@ -1230,7 +1348,7 @@
 			{:else}
 				<button
 					type="button"
-					class="mt-3 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+					class="btn btn-md btn-secondary mt-3"
 					onclick={() => void loadMore()}
 					disabled={loadingMore}
 				>
@@ -1239,95 +1357,10 @@
 			{/if}
 		</div>
 	{:else}
-		<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-sm">
-			<div class="flex flex-wrap items-center gap-2 text-xs">
-				<label class="inline-flex cursor-pointer items-center gap-1.5 text-slate-600">
-					<input
-						type="checkbox"
-						class="h-3.5 w-3.5"
-						checked={allPageSelected}
-						onchange={toggleAllPage}
-					/>
-					<span>全选当前页</span>
-				</label>
-				<span class="text-slate-500">已选 {formatNumber(selectedBatchIds.length)} 条</span>
-				{#if selectedBatchIds.length > 0}
-					<button
-						type="button"
-						class="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
-						onclick={clearBatchSelection}
-					>
-						清空选择
-					</button>
-				{/if}
-			</div>
-			{#if canWrite}
-				<div class="flex flex-wrap items-center gap-1.5">
-					<select
-						class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
-						value={batchStatus}
-						onchange={onBatchStatusChange}
-						aria-label="批量处置状态"
-					>
-						<option value="acknowledged">已确认</option>
-						<option value="closed">已关闭</option>
-						<option value="false_positive">标记为误报</option>
-						<option value="open">重新打开</option>
-					</select>
-					<input
-						type="text"
-						class="w-36 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:bg-slate-50 disabled:text-slate-400"
-						placeholder={batchStatus === 'open' ? '重新打开不指定负责人' : '负责人用户 ID（可选）'}
-						aria-label="批量处置负责人"
-						bind:value={batchAssignee}
-						disabled={batchStatus === 'open'}
-					/>
-					<input
-						type="text"
-						class="w-48 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
-						placeholder="备注（可选，留空将清空原备注）"
-						aria-label="批量处置备注"
-						bind:value={batchNote}
-					/>
-					<button
-						type="button"
-						class="rounded-md bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
-						disabled={batchBusy || selectedBatchIds.length === 0}
-						onclick={() => void submitBatchTriage()}
-					>
-						{batchBusy ? '批量处置中…' : `批量处置（${selectedBatchIds.length}）`}
-					</button>
-				</div>
-			{:else}
-				<span class="text-[11px] text-slate-400">只读账号不可批量处置</span>
-			{/if}
-		</div>
-
-		{#if batchError || batchNotice}
-			<div
-				class="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs {batchError
-					? 'border-red-200 bg-red-50 text-red-700'
-					: 'border-emerald-200 bg-emerald-50 text-emerald-700'}"
-				role={batchError ? 'alert' : 'status'}
-			>
-				<span class="break-words">{batchError ?? batchNotice}</span>
-				<button
-					type="button"
-					class="rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
-					onclick={() => {
-						batchError = null;
-						batchNotice = null;
-					}}
-				>
-					关闭
-				</button>
-			</div>
-		{/if}
-
-		<div class="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
+		<div class="panel overflow-hidden">
 			<div
 				data-testid="alerts-list-columns"
-				class="hidden items-center border-b border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-[11px] font-medium uppercase tracking-wide text-slate-500 md:grid md:gap-3"
+				class="hidden h-8 items-center border-b border-line bg-sunken pr-3 pl-9 text-[12px] font-medium text-ink-3 md:grid md:gap-3"
 				style="grid-template-columns: {gridTemplate}"
 			>
 				{#if columnPrefs.time}<span data-column="time">时间</span>{/if}
@@ -1348,26 +1381,35 @@
 				{#if columnPrefs.assignee}<span data-column="assignee">负责人 / 更新时间</span>{/if}
 			</div>
 
-			<ul class="divide-y divide-slate-100">
+			<ul class="divide-y divide-line">
 				{#each alerts as alert (alertKey(alert))}
 					{@const key = alertKey(alert)}
 					{@const selected = selectedKey === key}
 					{@const stateInfo = triageStates[alert.alert_id]}
-					{@const statusMeta = triageStatusMeta(
-						resolveTriageStatus(stateInfo?.status, alert.triage_status)
-					)}
+					{@const status = resolveTriageStatus(stateInfo?.status, alert.triage_status)}
+					{@const statusMeta = triageStatusMeta(status)}
 					{@const countLabel = alertCountLabel(alert.alert_count)}
 					{@const triageUpdated = alert.triage_updated_at ?? stateInfo?.updated_at ?? null}
 					{@const assignee = alert.assignee_id ?? stateInfo?.assignee_id ?? null}
 					{@const batchSelected = selectedBatchIds.includes(alert.alert_id)}
+					{@const tsText = formatTimestamp(alert.ts)}
+					{@const endpointText = `${alert.src_ip}:${alert.src_port} → ${alert.dest_ip}:${alert.dest_port}`}
 					<li
-						class="flex min-w-0 items-start gap-2 px-3 py-2 transition-colors {selected
-							? 'bg-sky-50/80 ring-1 ring-inset ring-sky-100'
-							: 'hover:bg-slate-50'}"
+						class="relative flex min-w-0 items-start gap-2 px-3 py-1.5 transition-colors duration-150 md:min-h-11 md:items-center {selected
+							? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
+							: 'hover:bg-sunken'}"
 					>
+						<span
+							aria-hidden="true"
+							class="absolute top-0 left-0 h-full w-[3px] {severityBandClass(
+								alert.severity
+							)} {status === 'closed' || status === 'false_positive'
+								? 'opacity-[0.35]'
+								: ''}"
+						></span>
 						<input
 							type="checkbox"
-							class="mt-1 h-3.5 w-3.5 shrink-0"
+							class="mt-1 h-3.5 w-3.5 shrink-0 accent-primary md:mt-0"
 							aria-label={`选择告警 ${alert.signature}`}
 							checked={batchSelected}
 							onchange={(event) =>
@@ -1378,17 +1420,19 @@
 						/>
 						<button
 							type="button"
-							class="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-left text-sm md:grid md:items-center md:gap-3"
+							class="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-left md:grid md:items-center md:gap-3"
 							style="grid-template-columns: {gridTemplate}"
 							aria-current={selected ? 'true' : undefined}
 							onclick={() => openAlert(alert)}
 						>
 							{#if columnPrefs.time}
-								<span
-									data-column="time"
-									class="hidden font-mono text-xs text-slate-500 md:block"
-								>
-									{formatTimestamp(alert.ts)}
+								<span data-column="time" class="hidden min-w-0 md:block">
+									<span class="num block text-[11px] leading-4 text-ink-3"
+										>{tsText.slice(0, 10)}</span
+									>
+									<span class="num block text-[12px] leading-4 text-ink-2"
+										>{tsText.slice(11)}</span
+									>
 								</span>
 							{/if}
 
@@ -1397,11 +1441,7 @@
 									data-column="severity"
 									class="flex w-fit shrink-0 flex-wrap items-center gap-1"
 								>
-									<span
-										class="rounded-full px-2 py-0.5 text-[11px] font-medium {severityBadge(
-											alert.severity
-										).className}"
-									>
+									<span class="badge {severityBadge(alert.severity).className}">
 										{severityBadge(alert.severity).label}
 									</span>
 								</span>
@@ -1409,18 +1449,24 @@
 
 							{#if columnPrefs.signature}
 								<div data-column="signature" class="min-w-0">
-									<p class="break-words text-slate-900">
+									<p
+										class="break-words text-[13px] leading-[18px] md:truncate {alert.severity === 1 ||
+										alert.severity === 2
+											? 'font-medium text-ink'
+											: 'text-ink'}"
+										title={signatureLabel(alert.signature, alert.signature_zh)}
+									>
 										{signatureLabel(alert.signature, alert.signature_zh)}
 									</p>
 									<p
 										data-testid="alert-mobile-summary"
-										class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 md:hidden"
+										class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3 md:hidden"
 									>
 										{#if columnPrefs.time}
-											<span class="font-mono">{formatTimestamp(alert.ts)}</span>
+											<span class="num">{tsText}</span>
 										{/if}
 										{#if columnPrefs.endpoints}
-											<span class="break-all font-mono">
+											<span class="num break-all">
 												{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
 											</span>
 										{/if}
@@ -1434,8 +1480,11 @@
 										{/if}
 										<span
 											data-testid="alert-mobile-status"
-											class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {statusMeta.className}"
+											class="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-2"
 										>
+											<span
+												class="h-1.5 w-1.5 shrink-0 rounded-full {statusDot[status]}"
+											></span>
 											{statusMeta.label}
 										</span>
 										{#if columnPrefs.assignee}
@@ -1452,7 +1501,7 @@
 								<span
 									data-column="count"
 									title={ALERT_COUNT_HINT}
-									class="hidden truncate font-mono text-xs text-slate-600 md:block"
+									class="num hidden truncate text-[12px] text-ink-2 md:block"
 								>
 									{countLabel}
 								</span>
@@ -1460,10 +1509,12 @@
 
 							{#if columnPrefs.endpoints}
 								<div data-column="endpoints" class="hidden min-w-0 md:block">
-									<p class="truncate font-mono text-xs text-slate-600">
-										{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
+									<p class="num truncate text-[12px] text-ink-2" title={endpointText}>
+										{alert.src_ip}:{alert.src_port}
+										<span class="text-ink-4">→</span>
+										{alert.dest_ip}:{alert.dest_port}
 									</p>
-									<p class="truncate text-[11px] text-slate-400">
+									<p class="truncate text-[11px] text-ink-3">
 										{#if alert.event_type && alert.sensor_id}
 											{eventTypeLabel(alert.event_type)} · sensor {alert.sensor_id}
 										{:else if alert.event_type}
@@ -1478,26 +1529,25 @@
 							{#if columnPrefs.protocol}
 								<span
 									data-column="protocol"
-									class="hidden truncate text-xs text-slate-500 xl:block"
+									class="num hidden items-center rounded-sm border border-line px-1 text-[11px] leading-4 text-ink-2 xl:inline-flex"
 								>
 									{protocolLabel(alert)}
 								</span>
 							{/if}
 
 							{#if columnPrefs.status}
-								<span data-column="status" class="hidden w-fit md:flex">
+								<span data-column="status" class="hidden w-fit items-center gap-1.5 md:flex">
 									<span
-										class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {statusMeta.className}"
-									>
-										{statusMeta.label}
-									</span>
+										class="h-1.5 w-1.5 shrink-0 rounded-full {statusDot[status]}"
+									></span>
+									<span class="text-[12px] text-ink-2">{statusMeta.label}</span>
 								</span>
 							{/if}
 
 							{#if columnPrefs.assignee}
 								<span
 									data-column="assignee"
-									class="hidden min-w-0 truncate text-[11px] text-slate-500 md:block"
+									class="hidden min-w-0 truncate text-[12px] text-ink-3 md:block"
 								>
 									{assignee ?? '—'}
 									{#if triageUpdated}
@@ -1512,13 +1562,13 @@
 		</div>
 		{#if loadMoreError}
 			<div
-				class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+				class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
 				role="alert"
 			>
 				<p class="break-words">加载更多失败：{loadMoreError}</p>
 				<button
 					type="button"
-					class="rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60"
+					class="btn btn-md btn-secondary"
 					onclick={() => void loadMore()}
 					disabled={loadingMore}
 				>
@@ -1529,11 +1579,98 @@
 			<div class="flex justify-center">
 				<button
 					type="button"
-					class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+					class="btn btn-ghost btn-md"
 					onclick={() => void loadMore()}
 					disabled={loadingMore}
 				>
 					{loadingMore ? '加载中…' : '加载更多'}
+				</button>
+			</div>
+		{/if}
+
+		<div
+			class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-3 py-2"
+		>
+			<div class="flex flex-wrap items-center gap-2 text-[12px]">
+				<label class="inline-flex cursor-pointer items-center gap-1.5 text-ink-2">
+					<input
+						type="checkbox"
+						class="h-3.5 w-3.5 accent-primary"
+						checked={allPageSelected}
+						onchange={toggleAllPage}
+					/>
+					<span>全选当前页</span>
+				</label>
+				<span class="text-ink-3">
+					已选
+					<span class="num">{formatNumber(selectedBatchIds.length)}</span>
+					条
+				</span>
+				{#if selectedBatchIds.length > 0}
+					<button type="button" class="btn btn-sm btn-ghost" onclick={clearBatchSelection}>
+						清空选择
+					</button>
+				{/if}
+			</div>
+			{#if canWrite}
+				<div class="flex flex-wrap items-center gap-1.5">
+					<select
+						class="input h-8 w-auto"
+						value={batchStatus}
+						onchange={onBatchStatusChange}
+						aria-label="批量处置状态"
+					>
+						<option value="acknowledged">已确认</option>
+						<option value="closed">已关闭</option>
+						<option value="false_positive">标记为误报</option>
+						<option value="open">重新打开</option>
+					</select>
+					<input
+						type="text"
+						class="input w-36 min-w-0"
+						placeholder={batchStatus === 'open' ? '重新打开不指定负责人' : '负责人用户 ID（可选）'}
+						aria-label="批量处置负责人"
+						bind:value={batchAssignee}
+						disabled={batchStatus === 'open'}
+					/>
+					<input
+						type="text"
+						class="input w-48 min-w-0"
+						placeholder="备注（可选，留空将清空原备注）"
+						aria-label="批量处置备注"
+						bind:value={batchNote}
+					/>
+					<button
+						type="button"
+						class="btn btn-md btn-primary"
+						disabled={batchBusy || selectedBatchIds.length === 0}
+						onclick={() => void submitBatchTriage()}
+					>
+						{batchBusy ? '批量处置中…' : `批量处置（${selectedBatchIds.length}）`}
+					</button>
+				</div>
+			{:else}
+				<span class="text-[12px] text-ink-3">只读账号不可批量处置</span>
+			{/if}
+		</div>
+
+		{#if batchError || batchNotice}
+			<div
+				class="flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3 py-1.5 text-[12px] {batchError
+					? 'border-danger-line bg-danger-bg text-danger'
+					: 'border-ok-line bg-ok-bg text-ok'}"
+				role={batchError ? 'alert' : 'status'}
+			>
+				<span class="break-words">{batchError ?? batchNotice}</span>
+				<button
+					type="button"
+					class="btn btn-sm btn-ghost"
+					onclick={() => {
+						batchError = null;
+						batchNotice = null;
+					}}
+				>
+					关闭
 				</button>
 			</div>
 		{/if}

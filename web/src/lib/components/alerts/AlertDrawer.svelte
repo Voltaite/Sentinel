@@ -521,41 +521,58 @@
 
 	let stateStatus = $derived(resolveTriageStatus(triageState?.status, alert.triage_status));
 	let stateMeta = $derived(triageStatusMeta(stateStatus));
+
+	const statusDotClass: Record<AlertStateStatus, string> = {
+		open: 'bg-st-open',
+		acknowledged: 'bg-st-ack',
+		closed: 'bg-st-closed',
+		false_positive: 'bg-st-fp'
+	};
+
+	function severityBandClass(code: number): string {
+		if (code === 1) return 'bg-sev1';
+		if (code === 2) return 'bg-sev2';
+		if (code === 3) return 'bg-sev3';
+		return 'bg-sev4';
+	}
 </script>
 
 <div class="fixed inset-0 z-40 flex justify-end">
 	<button
 		type="button"
-		class="absolute inset-0 cursor-default bg-slate-900/30"
+		class="absolute inset-0 cursor-default bg-[rgba(14,27,37,.32)]"
 		aria-label="关闭告警详情"
 		onclick={onClose}
 	></button>
 
 	<div
-		class="relative z-50 flex h-full w-full max-w-2xl min-w-0 flex-col border-l border-slate-200 bg-white shadow-xl"
+		class="relative z-50 flex h-full w-full max-w-[min(92vw,560px)] min-w-0 flex-col border-l border-line bg-surface shadow-[var(--shadow-drawer)]"
 		role="dialog"
 		aria-modal="true"
 		aria-label="告警详情"
 	>
-		<header class="flex items-start gap-3 border-b border-slate-200 px-4 py-3">
+		<header
+			class="sticky top-0 z-10 flex items-start gap-3 border-b border-line bg-surface px-4 py-3"
+		>
 			<div class="min-w-0 flex-1">
 				<div class="flex flex-wrap items-center gap-1.5">
-					<span
-						class="rounded-full px-2 py-0.5 text-[11px] font-medium {severityBadge(
-							detail.severity
-						).className}"
-					>
+					<span class="badge {severityBadge(detail.severity).className}">
 						{severityBadge(detail.severity).label}
 					</span>
-					<span class="rounded-full px-2 py-0.5 text-[11px] font-medium {stateMeta.className}">
+					<span class="inline-flex items-center gap-1.5 text-[12px] text-ink-2">
+						<span
+							class="h-1.5 w-1.5 shrink-0 rounded-full {statusDotClass[stateStatus]}"
+						></span>
 						{stateMeta.label}
 					</span>
-					<span class="text-[11px] text-slate-400">{detail.sensor_id} · {detail.alert_id}</span>
 				</div>
-				<h2 class="mt-1 break-words text-base font-semibold text-slate-900">
+				<h2 class="mt-1 break-words text-[15px] leading-5 font-semibold text-ink">
 					{signatureLabel(detail.signature, detail.signature_zh)}
 				</h2>
-				<p class="mt-0.5 break-all font-mono text-[11px] text-slate-500">
+				<p class="num mt-0.5 break-all text-[12px] text-ink-3">
+					{detail.sensor_id} · {detail.alert_id}
+				</p>
+				<p class="num mt-0.5 break-all text-[12px] text-ink-2">
 					{detail.src_ip}:{detail.src_port} → {detail.dest_ip}:{detail.dest_port} ·
 					{protocolLabel(detail)}
 				</p>
@@ -563,39 +580,38 @@
 			<div class="flex shrink-0 items-center gap-1.5">
 				<button
 					type="button"
-					class="rounded-md border border-sky-300 bg-sky-50 px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60"
+					class="btn btn-sm btn-secondary"
 					disabled={exportBusy}
 					onclick={() => void handleExport()}
 				>
 					{exportBusy ? '导出中…' : '导出 JSON'}
 				</button>
-				<button
-					type="button"
-					class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-					onclick={onClose}
-				>
-					关闭
-				</button>
+				<button type="button" class="btn btn-sm btn-ghost" onclick={onClose}>关闭</button>
 			</div>
 		</header>
 
-		<div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+		<div class="min-h-0 flex-1 overflow-y-auto">
 			{#if detailError}
-				<div class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+				<div class="border-b border-warn-line bg-warn-bg px-4 py-2 text-[12px] text-warn">
 					{detailError}
 				</div>
 			{/if}
 			{#if exportError}
-				<div class="break-words rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+				<div
+					class="break-words border-b border-danger-line bg-danger-bg px-4 py-2 text-[12px] text-danger"
+					role="alert"
+				>
 					{exportError}
 				</div>
 			{/if}
 
+			<div class="divide-y divide-line">
+
 			<!-- Triage -->
-			<section class="space-y-3 rounded-lg border border-slate-200 p-3">
+			<section class="space-y-3 px-4 py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-sm font-semibold text-slate-900">处置</h3>
-					<div class="text-[11px] text-slate-500">
+					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">处置</h3>
+					<div class="text-[11px] text-ink-3">
 						{#if stateLoading && !triageState}
 							正在加载处置状态…
 						{:else if triageState?.updated_at}
@@ -611,13 +627,13 @@
 
 				{#if stateError}
 					<div
-						class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+						class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
 						role="alert"
 					>
 						<span class="break-words">状态加载失败：{stateError}</span>
 						<button
 							type="button"
-							class="rounded-md border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100"
+							class="btn btn-sm btn-secondary"
 							onclick={onReloadState}
 						>
 							重试
@@ -626,7 +642,7 @@
 				{/if}
 
 				{#if !canWrite}
-					<div class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+					<div class="rounded-sm border border-line bg-sunken px-3 py-2 text-[12px] text-ink-3">
 						{readOnlyReason}
 					</div>
 				{/if}
@@ -634,7 +650,7 @@
 				<div class="flex flex-wrap gap-2">
 					<button
 						type="button"
-						class="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+						class="btn btn-md btn-primary"
 						disabled={!canWrite || busy}
 						onclick={() => void triage('acknowledged')}
 					>
@@ -642,7 +658,7 @@
 					</button>
 					<button
 						type="button"
-						class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+						class="btn btn-md btn-secondary"
 						disabled={!canWrite || busy}
 						onclick={() => void triage('closed')}
 					>
@@ -650,7 +666,7 @@
 					</button>
 					<button
 						type="button"
-						class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+						class="btn btn-md btn-secondary"
 						disabled={!canWrite || busy}
 						onclick={() => void triage('false_positive')}
 					>
@@ -659,7 +675,7 @@
 					{#if stateStatus !== 'open'}
 						<button
 							type="button"
-							class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+							class="btn btn-md btn-ghost"
 							disabled={!canWrite || busy}
 							onclick={() => void triage('open')}
 						>
@@ -669,22 +685,25 @@
 				</div>
 
 				{#if actionError}
-					<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+					<p
+						class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+						role="alert"
+					>
 						{actionError}
 					</p>
 				{/if}
 				{#if actionNotice}
-					<p class="rounded-md bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-700" role="status">
+					<p class="rounded-sm bg-ok-bg px-2.5 py-1.5 text-[12px] text-ok" role="status">
 						{actionNotice}
 					</p>
 				{/if}
 
 				<div class="space-y-1.5">
-					<label for="alert-note" class="block text-xs font-medium text-slate-600">备注</label>
+					<label for="alert-note" class="block text-[12px] font-medium text-ink-2">备注</label>
 					<textarea
 						id="alert-note"
 						rows="3"
-						class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 disabled:bg-slate-50"
+						class="w-full rounded-sm border border-line-strong bg-surface px-2 py-1.5 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus:outline-none focus:ring-[3px] focus:ring-primary/15 disabled:opacity-60"
 						placeholder="记录处置结论、误报原因或后续动作"
 						value={noteDraft}
 						oninput={(event) => {
@@ -695,12 +714,14 @@
 						disabled={!canWrite || busy}
 					></textarea>
 					<div class="flex flex-wrap items-center justify-between gap-2">
-						<span class="text-[11px] {noteBytes > 4096 ? 'text-red-600' : 'text-slate-400'}">
+						<span
+							class="text-[11px] {noteBytes > 4096 ? 'text-danger' : 'text-ink-3'}"
+						>
 							{noteBytes} / 4096 字节
 						</span>
 						<button
 							type="button"
-							class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+							class="btn btn-sm btn-secondary"
 							disabled={!canWrite || busy || noteBytes > 4096 || !triageState}
 							onclick={() => void saveNote()}
 						>
@@ -708,10 +729,10 @@
 						</button>
 					</div>
 					{#if noteError}
-						<p class="text-xs text-red-700" role="alert">{noteError}</p>
+						<p class="text-[12px] text-danger" role="alert">{noteError}</p>
 					{/if}
 					{#if triageState?.note}
-						<p class="break-words text-[11px] text-slate-500">
+						<p class="break-words text-[12px] text-ink-3">
 							已保存备注：{triageState?.note}
 						</p>
 					{/if}
@@ -719,78 +740,89 @@
 			</section>
 
 			<!-- Summary fields -->
-			<section class="space-y-2">
-				<h3 class="text-sm font-semibold text-slate-900">基本字段</h3>
-				<dl class="grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2">
-					<div>
-						<dt class="text-slate-400">时间</dt>
-						<dd class="break-words font-mono text-slate-700">{formatTimestamp(detail.ts)}</dd>
+			<section class="space-y-2 px-4 py-4">
+				<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">基本字段</h3>
+				<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+					<div class="min-w-0">
+						<dt class="text-[12px] text-ink-3">时间</dt>
+						<dd class="num break-words text-[13px] text-ink-2">
+							{formatTimestamp(detail.ts)}
+						</dd>
 					</div>
-					<div>
-						<dt class="text-slate-400">分类</dt>
-						<dd class="break-words text-slate-700">
+					<div class="min-w-0">
+						<dt class="text-[12px] text-ink-3">分类</dt>
+						<dd class="break-words text-[13px] text-ink-2">
 							{categoryLabel(detail.category, detail.category_zh) || '—'}
 						</dd>
 					</div>
-					<div>
-						<dt class="text-slate-400">源 → 目的</dt>
-						<dd class="break-all font-mono text-slate-700">
+					<div class="min-w-0">
+						<dt class="text-[12px] text-ink-3">源 → 目的</dt>
+						<dd class="num break-all text-[13px] text-ink-2">
 							{detail.src_ip}:{detail.src_port} → {detail.dest_ip}:{detail.dest_port}
 						</dd>
 					</div>
-					<div>
-						<dt class="text-slate-400">协议</dt>
-						<dd class="text-slate-700">{protocolLabel(detail)}</dd>
+					<div class="min-w-0">
+						<dt class="text-[12px] text-ink-3">协议</dt>
+						<dd class="text-[13px] text-ink-2">{protocolLabel(detail)}</dd>
 					</div>
 				</dl>
 			</section>
 
 			<!-- Related alerts -->
-			<section class="space-y-2">
+			<section class="space-y-2 px-4 py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-sm font-semibold text-slate-900">关联告警</h3>
+					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">关联告警</h3>
 					{#if related}
-						<span class="text-[11px] text-slate-400">
+						<span class="text-[11px] text-ink-3">
 							窗口 ±{formatNumber(related.window_seconds)} 秒 · 共 {formatNumber(relatedTotal)} 条
 							{#if related.truncated}· 结果已截断{/if}
 						</span>
 					{/if}
 				</div>
 				{#if relatedLoading}
-					<p class="text-xs text-slate-500">正在加载关联告警…</p>
+					<p class="text-[12px] text-ink-3">正在加载关联告警…</p>
 				{:else if relatedError}
-					<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+					<p
+						class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						role="alert"
+					>
 						{relatedError}
 					</p>
 				{:else if related && relatedTotal === 0}
-					<p class="text-xs text-slate-500">窗口内未发现关联告警。</p>
+					<p class="text-[12px] text-ink-3">窗口内未发现关联告警。</p>
 				{:else if related}
 					<div class="space-y-2">
 						{#each relatedGroups as group (group.label)}
 							{#if group.items.length > 0}
 								<div>
-									<p class="mb-1 text-[11px] font-medium text-slate-500">
+									<p class="mb-1 text-[11px] font-medium text-ink-3">
 										{group.label}（{formatNumber(group.items.length)}）
 									</p>
-									<ul class="divide-y divide-slate-100 rounded-md border border-slate-200">
+									<ul
+										class="divide-y divide-line overflow-hidden rounded-sm border border-line bg-surface"
+									>
 										{#each group.items.slice(0, 20) as item, index (`${group.label}:${item.sensor_id}:${item.alert_id}:${item.ts}:${index}`)}
-											<li>
+											<li class="relative">
+												<span
+													aria-hidden="true"
+													class="absolute top-0 left-0 h-full w-[3px] {severityBandClass(
+														item.severity
+													)}"
+												></span>
 												<button
 													type="button"
-													class="flex w-full min-w-0 items-center gap-2 px-2 py-1.5 text-left text-xs hover:bg-slate-50"
+													class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-sunken"
 													onclick={() => onOpenAlert(item)}
 												>
-													<span
-														class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium {severityBadge(
-															item.severity
-														).className}"
-													>
+													<span class="badge shrink-0 {severityBadge(item.severity).className}">
 														{severityBadge(item.severity).label}
 													</span>
-													<span class="min-w-0 flex-1 truncate text-slate-700">
+													<span class="min-w-0 flex-1 truncate text-ink">
 														{signatureLabel(item.signature, item.signature_zh)}
 													</span>
-													<span class="hidden shrink-0 font-mono text-[10px] text-slate-400 sm:inline">
+													<span
+														class="num hidden shrink-0 text-[11px] text-ink-3 sm:inline"
+													>
 														{formatTimestamp(item.ts)}
 													</span>
 												</button>
@@ -798,7 +830,7 @@
 										{/each}
 									</ul>
 									{#if group.items.length > 20}
-										<p class="mt-1 text-[11px] text-slate-400">
+										<p class="mt-1 text-[11px] text-ink-3">
 											仅显示前 20 条，共 {formatNumber(group.items.length)} 条
 										</p>
 									{/if}
@@ -810,37 +842,50 @@
 			</section>
 
 			<!-- Timeline -->
-			<section class="space-y-2">
+			<section class="space-y-2 px-4 py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-sm font-semibold text-slate-900">时间线</h3>
+					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">时间线</h3>
 					{#if timeline}
-						<span class="text-[11px] text-slate-400">
+						<span class="num text-[11px] text-ink-3">
 							流 {formatFlowId(timeline.flow_id)} · ±{formatNumber(timeline.window_seconds)} 秒
 							{#if timeline.truncated}· 结果已截断{/if}
 						</span>
 					{/if}
 				</div>
 				{#if timelineLoading}
-					<p class="text-xs text-slate-500">正在加载时间线…</p>
+					<p class="text-[12px] text-ink-3">正在加载时间线…</p>
 				{:else if timelineError}
-					<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+					<p
+						class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						role="alert"
+					>
 						{timelineError}
 					</p>
 				{:else if timeline && timeline.items.length === 0}
-					<p class="text-xs text-slate-500">该时间窗口内没有时间线事件。</p>
+					<p class="text-[12px] text-ink-3">该时间窗口内没有时间线事件。</p>
 				{:else if timeline}
-					<ol class="max-h-64 space-y-1 overflow-y-auto rounded-md border border-slate-200 p-2">
+					<ol
+						class="max-h-64 overflow-y-auto rounded-sm border border-line bg-sunken px-2 py-1"
+					>
 						{#each timeline.items as entry, index (`${entry.ts}:${entry.kind}:${entry.flow_id}:${index}`)}
-							<li class="flex min-w-0 gap-2 text-xs">
-								<span class="w-14 shrink-0 font-mono text-[10px] text-slate-400">
+							<li class="relative flex min-w-0 gap-2 py-1 pl-4 text-[12px]">
+								<span
+									aria-hidden="true"
+									class="absolute top-0 left-[5px] h-full w-[2px] bg-line"
+								></span>
+								<span
+									aria-hidden="true"
+									class="absolute top-[7px] left-[3px] h-[6px] w-[6px] rounded-full bg-ink-4"
+								></span>
+								<span class="num w-14 shrink-0 text-[11px] text-ink-3">
 									{formatTimestamp(entry.ts).slice(11)}
 								</span>
 								<span
-									class="h-fit shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
+									class="badge h-[18px] shrink-0 border-line bg-surface px-1.5 text-[11px] text-ink-3"
 								>
 									{timelineKindLabel(entry.kind)}
 								</span>
-								<span class="min-w-0 flex-1 break-words text-slate-700">{entry.summary}</span>
+								<span class="min-w-0 flex-1 break-words text-ink-2">{entry.summary}</span>
 							</li>
 						{/each}
 					</ol>
@@ -848,39 +893,42 @@
 			</section>
 
 			<!-- PCAP -->
-			<section class="space-y-2">
+			<section class="space-y-2 px-4 py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-sm font-semibold text-slate-900">PCAP 取证</h3>
-					<span class="text-[11px] text-slate-400">zstd 压缩包，下载后解压得到 pcap</span>
+					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">PCAP 取证</h3>
+					<span class="text-[11px] text-ink-3">zstd 压缩包，下载后解压得到 pcap</span>
 				</div>
 				{#if pcapLoading}
-					<p class="text-xs text-slate-500">正在查询 PCAP…</p>
+					<p class="text-[12px] text-ink-3">正在查询 PCAP…</p>
 				{:else if pcapError}
-					<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+					<p
+						class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						role="alert"
+					>
 						{pcapError}
 					</p>
 				{:else if pcapItems.length === 0}
-					<p class="text-xs text-slate-500">该告警没有可用的 PCAP 捕获。</p>
+					<p class="text-[12px] text-ink-3">该告警没有可用的 PCAP 捕获。</p>
 				{:else}
 					<ul class="space-y-1.5">
 						{#each pcapItems as item, index (`${item.sensor_id}:${item.flow_id}:${item.signature_id}:${item.ts}:${index}`)}
-							<li class="rounded-md border border-slate-200 px-2.5 py-2 text-xs">
+							<li class="panel-sunken px-3 py-2 text-[12px]">
 								<div class="flex flex-wrap items-center justify-between gap-2">
-									<span class="min-w-0 break-all font-mono text-slate-700">{item.path}</span>
+									<span class="num min-w-0 break-all text-ink-2">{item.path}</span>
 									<button
 										type="button"
-										class="shrink-0 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+										class="btn btn-md btn-secondary shrink-0"
 										disabled={pcapDownloading !== null}
 										onclick={() => void handleDownload(item)}
 									>
 										{pcapDownloading === item.flow_id ? '下载中…' : '下载 PCAP'}
 									</button>
 								</div>
-								<p class="mt-1 text-[11px] text-slate-500">
+								<p class="mt-1 text-[11px] text-ink-3">
 									{formatBytes(item.size)} · {formatNumber(item.packets)} 包 · 流 {formatFlowId(item.flow_id)}
 									{#if item.truncated}· 已截断{/if}
 								</p>
-								<p class="mt-0.5 break-all font-mono text-[10px] text-slate-400">
+								<p class="num mt-0.5 break-all text-[11px] text-ink-3">
 									SHA-256 {item.sha256}
 								</p>
 							</li>
@@ -888,24 +936,27 @@
 					</ul>
 				{/if}
 				{#if pcapDownloadError}
-					<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+					<p
+						class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+						role="alert"
+					>
 						{pcapDownloadError}
 					</p>
 				{/if}
 			</section>
 
 			<!-- Suppression -->
-			<section class="space-y-3 rounded-lg border border-slate-200 p-3">
-				<h3 class="text-sm font-semibold text-slate-900">抑制</h3>
+			<section class="space-y-3 px-4 py-4">
+				<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">抑制</h3>
 				{#if !canWrite}
-					<p class="text-xs text-slate-500">{readOnlyReason}</p>
+					<p class="text-[12px] text-ink-3">{readOnlyReason}</p>
 				{/if}
 				<form class="space-y-2" onsubmit={submitSuppression}>
 					<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-						<label class="block text-xs">
-							<span class="text-slate-500">匹配类型</span>
+						<label class="block min-w-0">
+							<span class="field-label">匹配类型</span>
 							<select
-								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								class="input mt-1"
 								value={matchType}
 								onchange={handleMatchTypeChange}
 								disabled={!canWrite || suppressionBusy}
@@ -915,43 +966,43 @@
 								{/each}
 							</select>
 						</label>
-						<label class="block text-xs">
-							<span class="text-slate-500">匹配值</span>
+						<label class="block min-w-0">
+							<span class="field-label">匹配值</span>
 							<input
 								type="text"
-								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								class="input mt-1"
 								bind:value={matchValue}
 								disabled={!canWrite || suppressionBusy}
 								placeholder={matchTypeMeta[matchType].placeholder}
 							/>
 						</label>
-						<label class="block text-xs">
-							<span class="text-slate-500">原因（可选）</span>
+						<label class="block min-w-0">
+							<span class="field-label">原因（可选）</span>
 							<input
 								type="text"
-								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								class="input mt-1"
 								bind:value={suppressionReason}
 								disabled={!canWrite || suppressionBusy}
 							/>
 						</label>
-						<label class="block text-xs">
-							<span class="text-slate-500">过期时间（可选，留空永不过期，北京时间（UTC+8））</span>
+						<label class="block min-w-0">
+							<span class="field-label">过期时间（可选，留空永不过期，北京时间（UTC+8））</span>
 							<input
 								type="datetime-local"
 								step="1"
-								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								class="input mt-1"
 								bind:value={expiresLocal}
 								disabled={!canWrite || suppressionBusy}
 							/>
 						</label>
-						<div class="sm:col-span-2">
-							<span class="text-xs text-slate-500">
+						<div class="min-w-0 sm:col-span-2">
+							<span class="field-label">
 								生效星期（1=周一…7=周日；全不选=每天）
 							</span>
 							<div class="mt-1 flex flex-wrap gap-1.5">
 								{#each SUPPRESSION_STATUS_WEEKDAYS as day (day)}
 									<label
-										class="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-700"
+										class="inline-flex items-center gap-1 rounded-sm border border-line bg-surface px-2 py-1 text-[11px] text-ink-2"
 									>
 										<input
 											type="checkbox"
@@ -964,98 +1015,101 @@
 								{/each}
 							</div>
 						</div>
-						<label class="block text-xs">
-							<span class="text-slate-500">生效开始时间（可选，HH:MM）</span>
+						<label class="block min-w-0">
+							<span class="field-label">生效开始时间（可选，HH:MM）</span>
 							<input
 								type="time"
-								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								class="input mt-1"
 								bind:value={startTime}
 								disabled={!canWrite || suppressionBusy}
 							/>
 						</label>
-						<label class="block text-xs">
-							<span class="text-slate-500">生效结束时间（可选，早于开始时间表示跨午夜）</span>
+						<label class="block min-w-0">
+							<span class="field-label">生效结束时间（可选，早于开始时间表示跨午夜）</span>
 							<input
 								type="time"
-								class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:bg-slate-50"
+								class="input mt-1"
 								bind:value={endTime}
 								disabled={!canWrite || suppressionBusy}
 							/>
 						</label>
 					</div>
-					<p class="text-[11px] text-slate-400">{matchTypeMeta[matchType].hint}</p>
-					<p class="text-[11px] text-slate-400">
+					<p class="text-[11px] text-ink-3">{matchTypeMeta[matchType].hint}</p>
+					<p class="text-[11px] text-ink-3">
 						时间窗按后端配置的 rules.timezone 解释（默认 UTC，不随浏览器本地时区）；起止时间需同时填写或同时留空，跨午夜时段按窗口开始日的星期归属。过期时间按浏览器本地时间转换为 UTC 提交。
 					</p>
 					<div class="flex flex-wrap items-center gap-2">
 						<button
 							type="submit"
-							class="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+							class="btn btn-md btn-primary"
 							disabled={!canWrite || suppressionBusy}
 						>
 							{suppressionBusy ? '创建中…' : '创建抑制规则'}
 						</button>
-						<span class="text-[11px] text-slate-400">
+						<span class="text-[11px] text-ink-3">
 							抑制只作用于 syslog 外发过滤；不改变告警入库，不影响列表/驾驶舱/SSE，列表也不会标记已抑制。
 						</span>
 					</div>
 				</form>
 				{#if suppressionError}
-					<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+					<p
+						class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+						role="alert"
+					>
 						{suppressionError}
 					</p>
 				{/if}
 				{#if suppressionNotice}
-					<p class="rounded-md bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-700" role="status">
+					<p class="rounded-sm bg-ok-bg px-2.5 py-1.5 text-[12px] text-ok" role="status">
 						{suppressionNotice}
 					</p>
 				{/if}
 
 				<div class="space-y-1.5">
-					<h4 class="text-xs font-medium text-slate-600">现有抑制规则</h4>
+					<h4 class="text-[12px] font-medium text-ink-3">现有抑制规则</h4>
 					{#if suppressionsLoading}
-						<p class="text-xs text-slate-500">正在加载抑制规则…</p>
+						<p class="text-[12px] text-ink-3">正在加载抑制规则…</p>
 					{:else if suppressionsError}
 						<div
-							class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700"
+							class="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 							role="alert"
 						>
 							<span class="break-words">抑制规则加载失败：{suppressionsError}</span>
 							<button
 								type="button"
-								class="rounded border border-red-300 bg-white px-2 py-0.5 text-[10px] font-medium text-red-700 hover:bg-red-100"
+								class="btn btn-sm btn-secondary"
 								onclick={() => void loadSuppressions()}
 							>
 								重试
 							</button>
 						</div>
 					{:else if suppressions.length === 0}
-						<p class="text-xs text-slate-500">暂无抑制规则。</p>
+						<p class="text-[12px] text-ink-3">暂无抑制规则。</p>
 					{:else}
 						<ul class="max-h-40 space-y-1 overflow-y-auto">
 							{#each suppressions as item (item.id)}
 								<li
-									class="flex min-w-0 flex-wrap items-center gap-2 rounded border border-slate-100 px-2 py-1 text-[11px]"
+									class="flex min-w-0 flex-wrap items-center gap-2 rounded-sm border border-line bg-surface px-2 py-1 text-[11px]"
 								>
-									<span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+									<span class="shrink-0 rounded-sm border border-line bg-sunken px-1.5 py-0.5 text-ink-3">
 										{Object.hasOwn(matchTypeLabels, item.match_type)
 											? matchTypeLabels[item.match_type]
 											: item.match_type}
 									</span>
-									<span class="min-w-0 flex-1 break-all text-slate-700">{item.match_value}</span>
+									<span class="num min-w-0 flex-1 break-all text-ink-2">{item.match_value}</span>
 									<span
-										class="shrink-0 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-700"
+										class="shrink-0 rounded-sm border border-primary-line bg-primary-tint px-1.5 py-0.5 text-[11px] text-primary"
 										title="时间窗按后端 rules.timezone（默认 UTC）计算"
 									>
 										{suppressionWindowLabel(item)}
 									</span>
 									{#if item.reason}
-										<span class="hidden max-w-32 truncate text-slate-400 sm:inline" title={item.reason}>
+										<span class="hidden max-w-32 truncate text-ink-3 sm:inline" title={item.reason}>
 											{item.reason}
 										</span>
 									{/if}
 									<span
-										class="shrink-0 text-[10px] text-slate-400"
+										class="num shrink-0 text-[11px] text-ink-3"
 										title={item.expires_at ? formatTimestamp(item.expires_at) : '永不过期'}
 									>
 										{item.expires_at
@@ -1065,7 +1119,7 @@
 									{#if canWrite}
 										<button
 											type="button"
-											class="shrink-0 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] text-red-600 hover:bg-red-50 disabled:opacity-50"
+											class="btn btn-sm btn-danger h-6 shrink-0 px-1.5"
 											disabled={suppressionDeleting !== null}
 											onclick={() => void removeSuppression(item)}
 										>
@@ -1076,7 +1130,7 @@
 							{/each}
 						</ul>
 						{#if suppressionHasMore}
-							<p class="text-[11px] text-slate-400">
+							<p class="text-[11px] text-ink-3">
 								仅显示最近 50 条抑制规则，其余规则可通过 API 分页查看。
 							</p>
 						{/if}
@@ -1085,16 +1139,16 @@
 			</section>
 
 			<!-- Extended fields + raw JSON -->
-			<section class="space-y-2">
+			<section class="space-y-2 px-4 py-4">
 				<details>
-					<summary class="cursor-pointer text-sm font-semibold text-slate-900">
+					<summary class="cursor-pointer text-[13px] leading-[18px] font-semibold text-ink">
 						扩展字段与原始数据
 					</summary>
-					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2">
+					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
 						{#each detailFields as field (field.label)}
 							<div class="min-w-0">
-								<dt class="text-slate-400">{field.label}</dt>
-								<dd class="break-words {field.mono ? 'font-mono' : ''} text-slate-700">
+								<dt class="text-[12px] text-ink-3">{field.label}</dt>
+								<dd class="break-words text-[12px] text-ink-2 {field.mono ? 'num' : ''}">
 									{field.value}
 								</dd>
 							</div>
@@ -1104,35 +1158,38 @@
 						<div class="flex flex-wrap items-center gap-2">
 							<button
 								type="button"
-								class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+								class="btn btn-sm btn-secondary"
 								disabled={rawEveLoading}
 								onclick={() => void loadRawEve()}
 							>
 								{rawEveLoading ? '加载原始 EVE 中…' : '查看原始 EVE'}
 							</button>
-							<span class="text-[11px] text-slate-400">
+							<span class="text-[11px] text-ink-3">
 								来自轻量只读接口（审计 alert.raw），仅在点击后加载；常见敏感键与 URL 凭据已脱敏
 							</span>
 						</div>
 						{#if rawEveError}
-							<p class="break-words rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700" role="alert">
+							<p
+								class="break-words rounded-sm bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+								role="alert"
+							>
 								{rawEveError}
 							</p>
 						{:else if rawEveLoaded}
 							{#if rawEve}
 								<pre
-									class="max-h-64 overflow-auto rounded-md bg-slate-50 p-2 text-[10px] text-slate-700">{rawEve}</pre>
+									class="panel-sunken max-h-64 overflow-auto p-2 font-mono text-[12px] text-ink-2">{rawEve}</pre>
 							{:else}
-								<p class="text-[11px] text-slate-500">该告警没有可用的原始 EVE 行。</p>
+								<p class="text-[12px] text-ink-3">该告警没有可用的原始 EVE 行。</p>
 							{/if}
 						{/if}
 					</div>
 					<details class="mt-3">
-						<summary class="cursor-pointer text-xs font-medium text-slate-600">
+						<summary class="cursor-pointer text-[12px] font-medium text-ink-3">
 							原始 JSON（API 返回字段）
 						</summary>
 						<pre
-							class="mt-2 max-h-64 overflow-auto rounded-md bg-slate-50 p-2 text-[10px] text-slate-700">{JSON.stringify(
+							class="panel-sunken mt-2 max-h-64 overflow-auto p-2 font-mono text-[12px] text-ink-2">{JSON.stringify(
 								detail,
 								null,
 								2
@@ -1140,6 +1197,7 @@
 					</details>
 				</details>
 			</section>
+			</div>
 		</div>
 	</div>
 </div>

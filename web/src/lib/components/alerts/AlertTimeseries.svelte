@@ -73,11 +73,11 @@
 	});
 </script>
 
-<section class="rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-	<header class="flex flex-wrap items-start justify-between gap-2">
+<section class="panel p-3">
+	<header class="flex flex-wrap items-center justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-sm font-semibold text-slate-900">告警时序</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">告警时序</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				固定 5 分钟粒度，联动当前筛选；时间窗口由下方范围切换决定
 			</p>
 		</div>
@@ -85,10 +85,9 @@
 			{#each ALERT_TIMESERIES_RANGES as range (range.days)}
 				<button
 					type="button"
-					class="rounded-md border px-2 py-1 text-[11px] font-medium transition-colors {days ===
-					range.days
-						? 'border-sky-300 bg-sky-50 text-sky-700'
-						: 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'}"
+					class="btn btn-sm border {days === range.days
+						? 'border-primary-line bg-primary-tint text-primary'
+						: 'border-line-strong bg-surface text-ink-2 hover:bg-sunken'}"
 					aria-pressed={days === range.days}
 					onclick={() => {
 						days = range.days;
@@ -102,19 +101,19 @@
 
 	{#if loading}
 		<div
-			class="mt-3 flex h-[220px] items-center justify-center rounded-md border border-dashed border-slate-200 bg-slate-50 text-xs text-slate-500"
+			class="mt-3 flex h-[200px] items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 		>
 			正在加载告警趋势…
 		</div>
 	{:else if error}
 		<div
-			class="mt-3 flex h-[220px] flex-col items-center justify-center gap-2 rounded-md border border-red-200 bg-red-50 text-xs text-red-700"
+			class="mt-3 flex h-[200px] flex-col items-center justify-center gap-2 rounded-sm border border-danger-line bg-danger-bg text-[12px] text-danger"
 			role="alert"
 		>
 			<span class="break-words px-4 text-center">告警趋势加载失败：{error}</span>
 			<button
 				type="button"
-				class="rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100"
+				class="btn btn-sm btn-secondary"
 				onclick={() => void load()}
 			>
 				重试
@@ -122,15 +121,15 @@
 		</div>
 	{:else if !hasData}
 		<div
-			class="mt-3 flex h-[220px] items-center justify-center rounded-md border border-dashed border-slate-200 bg-slate-50 text-xs text-slate-500"
+			class="mt-3 flex h-[200px] items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 		>
 			当前时间范围暂无告警
 		</div>
 	{:else}
 		<div class="mt-2 min-w-0">
-			<EChart {option} heightClass="h-[220px]" ariaLabel="告警时序图" />
+			<EChart {option} heightClass="h-[200px]" ariaLabel="告警时序图" />
 		</div>
-		<p class="mt-1 text-[11px] text-slate-400">
+		<p class="mt-1 text-[12px] leading-snug text-ink-3">
 			最近 {days} 天共 {formatNumber(total)} 条告警；图中包含告警总数与严重（severity = 1）数量
 		</p>
 	{/if}
