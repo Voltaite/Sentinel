@@ -3471,7 +3471,6 @@ export interface components {
              * @default null
              */
             pcap_ring_max_files: number | null;
-
             /**
              * @description Write-only rule source `auth_key` values keyed by source name.
              *     `"***"` keeps the current value, `""` clears it and any other value

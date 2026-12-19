@@ -863,7 +863,9 @@ describe('additional local validation', () => {
 			{
 				fields: { ...initial.fields, pcap_mode: 'bogus' },
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -880,7 +882,9 @@ describe('additional local validation', () => {
 					pcap_ring_budget_bytes: '4194304'
 				},
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -896,7 +900,9 @@ describe('additional local validation', () => {
 			{
 				fields: { ...initial.fields, pcap_ring_file_bytes: '500000000' },
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -909,7 +915,9 @@ describe('additional local validation', () => {
 			{
 				fields: { ...initial.fields, pcap_ring_max_files: '100' },
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -922,7 +930,9 @@ describe('additional local validation', () => {
 			{
 				fields: { ...initial.fields, pcap_ring_budget_bytes: '4194304' },
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -941,7 +951,9 @@ describe('additional local validation', () => {
 					pcap_ring_budget_bytes: '33554432'
 				},
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
