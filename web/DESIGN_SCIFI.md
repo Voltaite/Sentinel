@@ -1,6 +1,6 @@
 # SENTINEL 前端改版设计提案：SENTINEL / 监听栅格（SIGNAL GRID）
 
-状态：阶段 1 设计提案。本文只定义方向、token、组件规则、逐页改法与实施边界，不改业务代码。基线为 main `5d3053e` 的「方向 A 信号带」浅色驾驶舱。旧 `web/DESIGN_PROPOSAL.md` 已被本提案取代（不修改旧文件）。
+状态：阶段 2 已实施，实施基线为 main `b43d974`（含 PR #13 服务重启 UI；设计方向基于 `5d3053e` 的「方向 A 信号带」浅色驾驶舱）。本文记录方向、token、组件规则、逐页改法、实施偏差与已知缺口；阶段 2 由 7 个提交 `bd726e0`（设计提案与静态草图）、`a9e4cde`（token 与外壳/登录页）、`8ca16e8`（告警 Triage 与抽屉）、`04a6f59`（驾驶舱与流量/事件）、`325d3e5`（资产与传感器）、`aeaac31`（规则页与规则源列表）、`a7a9fcf`（设置页与服务控制）完成。旧 `web/DESIGN_PROPOSAL.md` 已被本提案取代（不修改旧文件）。
 
 实现顺序建议：先读第 2、4、7 节建立 token 与迁移口径，再按第 5 节逐页落地，最后用第 9 节清单核对测试契约。
 
@@ -169,7 +169,7 @@
 - `--color-sev1..4` 是文字/边框 ink；3px 信号带、关联告警信号带、KPI/Triage 比例条段必须改用 `--color-sev1-signal..sev4-signal`。现有 `severityBandClass()`、Triage 比例条段和图表里若引用了 `bg-sevN`，一并切到 `-signal`；告警时序/趋势的严重折线仍用 `--color-danger` `#A51F15`。
 - **严重级别徽标统一**：所有 `severityBadge()` 与资产关键级别 `criticalityMeta()` 改为方角薄边 `sevN-bg` 底 + `sevN-line` 边 + `sevN-ink` 文字（可加 2px 左 `sevN-signal` 条），不再使用实心 `bg-sev1 text-on-primary`（避免白字配浅底和新 token 下的同色问题）。必须同步 `web/src/lib/alerts/format.ts:9-38`、`web/src/lib/assets/model.ts:96-124` 及对应单测（见 8.3）；`assets/profile.ts` 与列表/抽屉组件通过这两个函数复用，不要另写一套颜色。
 - **danger hover（两类，不要全改实心）**：新 token 下 `--color-danger` 与 `--color-sev1` 同为 `#A51F15`，旧 `hover:bg-sev1` 会失去 hover 反馈。新增 `--color-danger-hover: #7F1710`（白字 10.33:1）与浅底 `--color-danger-hover-bg: #FAD9D4`（`#7F1710` 压在其上实算 7.84:1）。
-  - **实心危险确认按钮**：`web/src` 中 `hover:bg-sev1` 共 **7 个文件的 8 处**，阶段 2 全部改为 `hover:bg-danger-hover`（保留 `bg-danger text-on-primary`）：`routes/assets/+page.svelte:721`、`routes/rules/+page.svelte:553`、`routes/settings/+page.svelte:537`、`components/settings/SettingsUsersPanel.svelte:655,732`、`components/settings/SettingsTransferPanel.svelte:411`、`components/settings/SettingsVersionsPanel.svelte:368`、`components/settings/SettingsTokensPanel.svelte:451`。
+  - **实心危险确认按钮**：基线 `b43d974` 共 **9 个文件 10 处**涉及危险 hover 迁移：8 个 Svelte 文件的 10 处 `bg-danger text-on-primary hover:bg-sev1` 实心按钮改为 `.btn-danger-solid`（`hover:bg-danger-hover`，保留实心底），另有 `app.css` 的 `.btn-danger` tint 规则由旧 `hover:bg-sev1-bg` 迁移。10 处位置（基线行号）：`components/settings/ServiceControlPanel.svelte:381,509`（含 PR #13）、`routes/assets/+page.svelte:721`、`routes/rules/+page.svelte:553`、`routes/settings/+page.svelte:550`、`components/settings/SettingsUsersPanel.svelte:655,732`、`components/settings/SettingsTransferPanel.svelte:411`、`components/settings/SettingsVersionsPanel.svelte:368`、`components/settings/SettingsTokensPanel.svelte:451`。其中 `ServiceControlPanel.svelte:381` 的触发按钮「重启 Sentinel 服务」按 tint 触发按钮处理为 `.btn-danger`，`:509` 的「确认重启」保持实心 `.btn-danger-solid`。
   - **`.btn-danger`（tint 触发按钮，源码约 34 处，如重试/重置/清除/移除）**：hover 保持浅底，不改成实心；改为 `border-color/color: var(--color-danger-hover)` + `background: var(--color-danger-hover-bg)`（对应类名 `hover:border-danger-hover hover:text-danger-hover hover:bg-danger-hover-bg`）。两类在 §4.1、§7.2 与 8.2 迁移说明同步。
 - **图表色板**：`web/src/lib/dashboard/charts.ts` 的图表色是 ECharts option 里的 JS 字符串，无法直接读 CSS 变量。集中放在该文件的常量中，并在注释里标明与 `app.css` 的 `--color-chart-*` / Sankey 分类映射保持一致。色板扩展为 `chart-1..10`，保持 `EVENT_TYPE_PALETTE_INDEX` 现有索引顺序（`charts.ts:50-61`），完整映射如下：
 
@@ -372,12 +372,13 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 
 ### 4.2 暗色终端块的允许范围
 
-只允许以下四处使用 `.term-block`，其余页面/面板都是浅色：
+只允许以下五处使用 `.term-block`，其余页面/面板都是浅色：
 
 1. AlertDrawer 的原始 EVE 展示（唯一深色终端块；原始 JSON（API 返回字段）保留现有嵌套 `<details>` 与浅色 `panel-sunken` `<pre>`，标题不改，不新增第二个深色块）；
-2. `/settings` 导入导出中的 TOML 展示与输入（导出的脱敏 TOML、导入 TOML 文本框、可选 secrets 行输入若紧邻 TOML 可同风格）；
-3. `/sensor` 的原始 JSON `<details>`（正常响应与结构异常时的原始响应）；
-4. `/rules` 版本历史里的原始规则文本/diff（可选，若当前没有原始文本接口则不做；做了也用终端块，不把普通状态摘要改成深色）。
+2. `/settings` 导入导出中的 TOML 展示与输入（`SettingsTransferPanel` 导出的脱敏 TOML、导入 TOML 文本框、可选 secrets 行输入若紧邻 TOML 可同风格）；
+3. `/settings` 版本历史详情中的脱敏配置快照（`SettingsVersionsPanel` 的 `config_toml`，已去除所有 secret 值；用 `<details class="term-block">` + `.term-bar` 展示）；
+4. `/sensor` 的原始 JSON `<details>`（正常响应与结构异常时的原始响应）；
+5. `/rules` 版本历史里的原始规则文本/diff（可选，若当前没有原始文本接口则不做；做了也用终端块，不把普通状态摘要改成深色）。
 
 终端块内文字使用 `--color-term-ink`，次要提示 `--color-term-muted`，错误 `--color-term-danger`，成功/强调 `--color-term-accent`，警告 `--color-term-warn`。不要在浅色表单里嵌入大面积深色背景作为装饰。
 
@@ -395,10 +396,10 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 - **Triage 读数条**：
   - 保留 `section aria-label="Triage 概览"`、`min-h-16`，改成白底方角 `.panel`，内部用 1px 竖线分隔三组信息（`divide-x divide-line`），不嵌套卡片。
   - 左侧保留 28px/32 semibold mono 待处理数与「待处理 / 当前已加载范围」标签；大数字颜色统一 `text-ink`（待处理为 0 时可用 `text-ink-3`），不再用状态色/橙色作正文。
-  - 中间保留四段比例条（严重/高危/中危/低危）：比例条统一 **8px 高（`h-2`）** 方角、轨道 `bg-line`，四段使用 `bg-sev1-signal`…`bg-sev4-signal`，段间用 1px 白缝（`gap-px`），不用圆角。
+  - 中间保留四段比例条（严重/高危/中危/低危）：比例条统一 **8px 高（`h-2`）** 方角、轨道 `bg-line`，四段使用 `bg-sev1-signal`…`bg-sev4-signal`，段间用 1px 白缝（实际实现为每段 `border-r border-surface`，末段 `last:border-r-0`），不用圆角。
   - 在比例条下方加一条 **8px 高刻度尺**（仅此页）：用内联 SVG `height=8`（`viewBox="0 0 1000 8"`，`preserveAspectRatio="none"`），底线 1px `line-strong`；按 **1% 细刻度**绘制共 **101 条**竖线（0%–100% 每 1% 一条），其中每 10% 一条主刻度（11 条）更高/更深：主刻度 6px 高、`line-strong`，次刻度 3px 高、`line`；竖线宽 1px（`vector-effect="non-scaling-stroke"`），`aria-hidden="true"`，不要用 CSS 渐变模拟。刻度尺与比例条同宽，下方仍保留「严重 N / 高危 N / 中危 N / 低危 N」文案；再加一排小方角色块图例（`h-2 w-2` 方块 + 中文级别名/数字），色块为装饰，文本承担语义。
   - 右侧保留已确认/已关闭计数，数字 mono、文本 `text-ink-3`；整体不加胶囊。
-- **筛选区**：`panel-sunken` 改方角；保留「筛选」「已启用 N 项筛选」「重置筛选」及所有输入。预设时间与级别切换钮用方角分段按钮，选中项统一 `border-primary bg-primary-tint text-primary`（不用链接蓝填充，保留 `aria-pressed`）；时间预设默认「最近 7 天」，与下方告警时序的默认窗口一致；输入框统一 `.input` 方角；`q` 的后端忽略说明保留。筛选区底部分隔线 `border-line`。
+- **筛选区**：`panel-sunken` 改方角；保留「筛选」「已启用 N 项筛选」「重置筛选」及所有输入。预设时间与级别切换钮用方角分段按钮，选中项统一 `border-primary bg-primary-tint text-primary`（不用链接蓝填充，保留 `aria-pressed`）；**`/alerts` 初始筛选保持全保留期（空 `from`/`to`），不自动写入时间预设**；告警时序默认独立显示最近 7 天。这是为保持 URL/重置筛选/E2E 契约的已确认偏差（详见 §8.1），不把「默认时间筛选」与告警时序统一到最近 7 天；输入框统一 `.input` 方角；`q` 的后端忽略说明保留。筛选区底部分隔线 `border-line`。
 - **列表表格**：
   - 外层 `.panel` 方角；表头保留 `data-testid="alerts-list-columns"`、`data-column=time/severity/signature/count/endpoints/protocol/status/assignee`、1440 7 列 / 1080 6 列 / 720 隐藏表头逻辑和所有列文字，只把表头高度 32px、背景 `bg-sunken`、12px `text-ink-3`、底线 1px；时间/计数/协议/端点列加 `.num` 或 mono。
   - 行保留 `li > button`、左侧 3px 级别信号带 `w-[3px] bg-sevN-signal`（关闭/误报可保持 0.35 透明度但不能移除语义文本）；hover 用固定浅绿 `#F3FAF6`（`hover:bg-[#F3FAF6]`；不要用 primary-tint 透明度叠加，40% 叠白实算为 `#F5FBF8` 而非 `#F3FAF6`），选中行用 `bg-primary-tint` + 2px 主色内嵌左条，保持 120–150ms 颜色过渡。
@@ -407,7 +408,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
   - 确认状态列保留 6px 状态 LED 圆点 + 状态文字（文字用 ink，不用状态色作正文，`triageStatusMeta()` 不再输出 `text-st-*`）；`data-testid="alert-mobile-summary"`、`alert-mobile-count`、`alert-mobile-status` 保留。移动端摘要保持可读、无横向溢出。
   - 按钮、徽标、下拉、列显示菜单全部无圆角；列显示下拉仍可有 1px 边线，但去掉圆角/大阴影，改用细边线或轻遮罩。
 - **粘性批量条**：保留 `sticky`、多选逻辑、英文签名 label、批量处置文案和控件；改为白底/浅色条、顶部 1px `line`，有选中项时变为 2px `primary` 顶线（取代粗阴影）；控件方角，主按钮绿色，次按钮白底薄边。
-- **告警时序图**（`AlertTimeseries.svelte` + `lib/alerts/chart.ts`）：保留 7/15/30 天切换、`AlertTimeseries` 容器与空态；默认选中「最近 7 天」，与筛选区默认时间范围「最近 7 天」一致，并联动当前筛选（副标题写「最近 7 天 · 柱为告警总数，线为严重（severity = 1）数量 · 联动当前筛选」）；面板与空态/错误占位改方角（去 `rounded-sm`），去 `borderRadius: [2,2,0,0]`（改 0），柱使用 `chart-trend` `#2E7D5B`，严重折线用 `danger` `#A51F15`；tooltip 加 `borderRadius: 0` 与 `extraCssText: 'border-radius:0;box-shadow:none;'`，白底 1px `line` 方角无阴影；轴线/分割线 `line`/`hairline` 1px、分割线虚线，轴标 11px mono `ink-3`；`option.color` 与系列 `itemStyle`/`lineStyle` 统一为 `['#2E7D5B','#A51F15']`，不保留渐变。
+- **告警时序图**（`AlertTimeseries.svelte` + `lib/alerts/chart.ts`）：保留 7/15/30 天切换、`AlertTimeseries` 容器与空态；默认选中「最近 7 天」（独立于筛选区初始空 `from`/`to`），并联动当前筛选；范围按钮在标题栏右侧（不在下方），副标题随当前选择显示「固定 5 分钟粒度 · 最近 {days} 天 · 柱为告警总数，线为严重（severity = 1）数量 · 联动当前筛选」；面板与空态/错误占位改方角（去 `rounded-sm`），去 `borderRadius: [2,2,0,0]`（改 0），柱使用 `chart-trend` `#2E7D5B`，严重折线用 `danger` `#A51F15`；tooltip 加 `borderRadius: 0` 与 `extraCssText: 'border-radius:0;box-shadow:none;'`，白底 1px `line` 方角无阴影；轴线/分割线 `line`/`hairline` 1px、分割线虚线，轴标 11px mono `ink-3`；`option.color` 与系列 `itemStyle`/`lineStyle` 统一为 `['#2E7D5B','#A51F15']`，不保留渐变。
 
 测试约束：1440 表头 7 列文字数组与顺序、1080 6 列、720 隐藏表头、`data-column=count/severity/status/protocol`、`data-testid=alert-mobile-summary/alert-mobile-count`、`li>button`、`#alert-note`、`role=status` 文案不重复（不得出现「已已确认」等）、localStorage `sentinel.alerts.columns.v1`、导出 JSON/查看原始 EVE 全部保留。
 
@@ -454,7 +455,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 
 ### 5.5 `/events`（`routes/events/+page.svelte`）
 
-保留：DNS/TLS/HTTP 事件类型标签页、筛选区、表格/移动卡片、空态/错误、分页，以及所有 `role="tab"`/`role="tabpanel"` 和标签文案。
+保留：DNS/TLS/HTTP 事件类型标签页、筛选区、表格/移动卡片、空态/错误、分页，以及现有 `role="tablist"`/`role="tab"`/`aria-selected` 与标签文案。实际实现没有 `role="tabpanel"`/`aria-controls`，作为已知缺口记录（见 §8.1），不改动现有 tab 角色与文案。
 
 - 事件类型 tab 使用 `.tab`/`.tab-active`：当前项蓝字 `text-link` + 2px 蓝底线；非当前 `text-ink-3` hover `text-ink`；标签栏底 1px `line`；不要用胶囊 segmented。
 - 筛选面板方角 `.panel-sunken`，所有输入与按钮方角；域名字段可 mono。
@@ -475,10 +476,10 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 
 ### 5.7 `/assets`（`routes/assets/+page.svelte` + 3 个 assets 组件）
 
-保留：资产列表 `article` + `h2` 卡片结构、搜索/分页（如已有）、资产画像、网段列表/增删、新增/编辑表单、删除确认 `role="alertdialog"`、只读/管理员权限与所有模型校验错误映射。
+保留：资产列表 `article` + `h2` 卡片结构、搜索/分页（如已有）、资产画像、网段列表/增删、新增/编辑表单、删除资产确认 `role="alertdialog"`、只读/管理员权限与所有模型校验错误映射。
 
 - 资产 `article` 改 `.panel` 方角，`h2` 14px semibold `text-ink`，卡片间 1px 或 8px 间距；去掉所有 `rounded-md/sm`；资产关键级别由 `criticalityMeta()` 统一为薄边方角 `sevN-bg/line/ink` badge（不再实心 `bg-sev1 text-on-primary`），IP/CIDR/ID 用 mono。
-- `AssetForm` / `AssetNetworks`：输入、标签、网段 chip 全部方角；表单分组用 1px 细线分割，不再嵌套圆角盒；网段删除/移除确认 dialog 方角 + `shadow-dialog`，保留 alertdialog 与错误文案；删除资产确认按钮 `hover:bg-danger-hover`。
+- `AssetForm` / `AssetNetworks`：输入、标签、网段 chip 全部方角；表单分组用 1px 细线分割，不再嵌套圆角盒；`AssetNetworks` 的网段移除使用行内「确认移除？」+「确认」/「取消」按钮组（不是 dialog/alertdialog），保持方角按钮与错误文案；只有删除资产使用 `role="alertdialog"` 的方角 `.dialog-panel` + `shadow-dialog`，删除资产确认按钮 `hover:bg-danger-hover`。
 - `AssetProfilePanel`：按真实实现是「无 32px 表头」的指标块/列表/分节结构：顶部 4 个 `panel-sunken` 指标块（告警总数、作为源、作为目标、高危；数值 15px mono，高危用 `sev1` ink），随后按严重级别（级别 badge + 方角占比条）、按事件类型、Top 签名/端口/目标列表，以及流量/DNS/TLS/HTTP 事件小卡；全部改方角、1px 分隔、badge 走统一薄边规则，不硬造表格头；无暗色终端块。
 
 ### 5.8 `/sensor`（`routes/sensor/+page.svelte` + `SensorStat.svelte`）
@@ -490,16 +491,16 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 - 警告/错误提示保留左 3px 语义条，方角；累计计数器告警着色保留语义色但正文尽量 ink/语义 ink，满足对比度。
 - 原始 JSON `<details>`：正常响应与结构异常（`malformedResponse`）的 `<pre>` 改 `.term-block`（标题条 + 终端内容）；`formatSensorJson` 逻辑、`details/summary` 文案和折叠行为不变；不要改整个页面背景。
 
-### 5.9 `/settings`（`routes/settings/+page.svelte` + 9 个 settings 组件）
+### 5.9 `/settings`（`routes/settings/+page.svelte` + 10 个 settings 组件）
 
 保留：非管理员拒绝视图（「仅管理员可访问配置管理」、角色说明、返回 `/alerts` 链接）、4 个汇总卡、drift / draft_pending 警告与一键 regenerate、apply 结果（版本/热生效键/待重启/diff）、6 个顶层 tab（配置编辑 / 应用与版本 / 导入导出 / 用户 / 审计日志 / API 令牌）及 `role="tab"`、`SettingsForm` 的 7 个分组 tab 与 `role="tab"`、保存条、`SettingsDiff`、所有用户/令牌/导入导出/回滚的 `role="alertdialog"` 确认框、审计筛选占位符「例如 settings.apply」、权限/匿名限制说明、所有字段标签与错误映射。
 
 - 页头/汇总卡：4 卡改方角 `.panel`，数值 mono，状态 badge 方角；drift/draft 警告保留左 3px 条和浅色语义底，方角；apply/回滚按钮方角主/次/危险。
-- 6 个顶层 tab：`.tab` 当前项蓝字 + 2px 蓝底线；tab 栏 1px 底线；移动端允许横向换行或可滚动但不得造成页面横向溢出（使用 `flex-wrap`/`overflow-x-auto` 容器，保持 720px `scrollWidth <= innerWidth + 1`）。
+- 6 个顶层 tab：`.tab` 当前项蓝字 + 2px 蓝底线；tab 栏 1px 底线；移动端使用 `flex-wrap` 换行且不得横向溢出（保持 720px `scrollWidth <= innerWidth + 1`）；不使用 `overflow-x-auto` 裁切 `.tab` 的 2px 焦点环。
 - **SettingsForm**：分组 tab 同样蓝线/方角；表单字段 `.input` 方角；分组容器用 1px 边线/分隔，不再用多个圆角边框盒；密码三态控件方角；bootstrap 只读列表方角；底部 sticky 保存条白底、1px 顶线、方角按钮，保留按钮文案/disabled/脏状态逻辑。规则源区块（`SettingsForm.svelte:440-545`；Auth-Key 输入与错误 440-515，清除勾选 518-545）保留 `role="list"` 名「规则源列表」、Auth-Key 输入 `type="password"`、`autocomplete="new-password"`、`aria-label`（`规则源 <name> Auth-Key`）、`aria-describedby` 与错误提示；规则源 URL 与启停只读；Auth-Key 保持 write-only/不回显（空值不回显、不是掩码 value；已保存值不显示、留空不变、填写覆盖、勾选清除），不把该表单写进 RuleSourcesPanel；草图在 `group-rules`（设置-规则调度分组）展示；与另一会话并行改规则源时先 rebase 本文件。
 - **SettingsDiff**：保留浅色 diff（不得改成深色终端块）；新增行 `ok-bg` 底、删除行 `danger-bg` 底、note 行 `warn-bg` 底、header 行 `bg-sunken` 粗体；标签 badge 方角；未变/上下文行保持白底正常字（现状无背景），滚动区不横向溢出。
-- **SettingsTransferPanel**：导出 TOML 展示 `<pre>` 和导入 TOML `<textarea>` 改 `.term-block` / 终端输入风格（深色底 `term-bg`、浅字 `term-ink`、1px `term-line`、mono、方角、focus 用 `term-accent` 边）；下载/复制/导入按钮和确认 alertdialog 仍浅色方角，确认按钮 `hover:bg-danger-hover`。导入 secrets 行输入可保持浅色 `.input` 或与 TOML 一致的终端输入；状态/错误提示仍浅色，不放进深色块。不要把其他表单改成暗色。
-- **用户 / 审计 / 令牌 / 版本 / syslog / apply 结果面板**：按实际结构改，不要泛称「全部 32px 表头」。`SettingsAuditPanel` 有 32px `bg-sunken` 网格表头与窄屏卡片降级；用户列表、令牌列表、版本历史/详情、apply 结果（热生效/待重启键 chips、diff）是 1px 分隔列表/方角卡片与 `<dl>` 字段，无 32px 表头；syslog 测试面板是表单卡片；行/列表 hover 用固定 `#F3FAF6` 或 `sunken`，数字/时间/IP/token ID mono。tokens、用户禁用/重置、版本回滚、apply/回滚等 `alertdialog` 用 `.dialog-panel` 方角 + `shadow-dialog` + overlay，确认按钮 `hover:bg-danger-hover`；保留 `aria-label`、`role="alertdialog"`、占位符与屏蔽 secret 的行为。审计日志窄屏不得溢出；一次性 token 明文区域可用浅色 ok 提示 + mono 文本（不强制终端块）。
+- **SettingsTransferPanel**：导出 TOML 展示 `<pre>` 和导入 TOML `<textarea>` 改 `.term-block` / 终端输入风格（深色底 `term-bg`、浅字 `term-ink`、1px `term-line`、mono、方角；聚焦时边框 `focus:border-term-accent`，`focus-visible` 外框用 `outline-primary` 保证浅色画布上的可见焦点）；下载/复制/导入按钮和确认 alertdialog 仍浅色方角，确认按钮 `hover:bg-danger-hover`。导入 secrets 行输入可保持浅色 `.input` 或与 TOML 一致的终端输入；状态/错误提示仍浅色，不放进深色块。不要把其他表单改成暗色。
+- **用户 / 审计 / 令牌 / 版本 / syslog / apply 结果面板**：按实际结构改，不要泛称「全部 32px 表头」。`SettingsAuditPanel` 有 32px `bg-sunken` 网格表头与窄屏卡片降级；用户列表、令牌列表、版本历史/详情、apply 结果（热生效/待重启键 chips、diff）是 1px 分隔列表/方角卡片与 `<dl>` 字段，无 32px 表头；`SettingsVersionsPanel` 版本详情中的脱敏配置快照（`config_toml`，已去除所有 secret 值）用 `.term-block` + `.term-bar` 的 `<details>` 展示；syslog 测试面板是表单卡片；行/列表 hover 用固定 `#F3FAF6` 或 `sunken`，数字/时间/IP/token ID mono。`ServiceControlPanel` 的触发按钮用 `.btn-danger` tint、确认按钮用 `.btn-danger-solid` 实心。tokens、用户禁用/重置、版本回滚、apply/回滚等 `alertdialog` 用 `.dialog-panel` 方角 + `shadow-dialog` + overlay，确认按钮 `hover:bg-danger-hover`；保留 `aria-label`、`role="alertdialog"`、占位符与屏蔽 secret 的行为。审计日志窄屏不得溢出；一次性 token 明文区域可用浅色 ok 提示 + mono 文本（不强制终端块）。
 - 不改任何 secret 掩码/三态、Bootstrap 校验、版本逻辑、审计筛选快照和权限逻辑。
 
 ### 5.10 登录页（`routes/login/+page.svelte`）
@@ -521,7 +522,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 2. 方角徽标与芯片：级别、状态、协议、角色、版本状态都用 1px 边线方角，不用胶囊。
 3. 1px 细线框和 hairline 分隔：面板/表格/分节优先用线而不是阴影。
 4. 2px 硬边选中条：侧栏当前项左竖条、选中行左条、顶部/底部导航下划线；不用模糊光晕。
-5. Triage 比例条下的 8px 高刻度尺（1% 细刻度共 101 条，每 10% 主刻度更高/更深；主刻度 6px `line-strong`、次刻度 3px `line`，底线 1px）：仅 `/alerts` 使用；SVG 实现，不用渐变；比例条 8px 高、段间 1px 白缝。
+5. Triage 比例条下的 8px 高刻度尺（1% 细刻度共 101 条，每 10% 主刻度更高/更深；主刻度 6px `line-strong`、次刻度 3px `line`，底线 1px）：仅 `/alerts` 使用；SVG 实现，不用渐变；比例条 8px 高、段间 1px 白缝（`border-r border-surface`，末段 `last:border-r-0`）。
 6. hover 只变边色/底色，120–150ms；不位移、不放大。
 7. 焦点环 2px 实线，高对比；深色顶栏使用 topbar-accent 焦点色。
 8. 终端块标题条：`term-surface` 条 + 1px 底线 + mono 小标题，内容区 `term-bg`。
@@ -571,7 +572,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 | 抽屉 `-16px 0 40px`、下拉/对话框潜在阴影 | 抽屉 `-12px 0 32px rgba(7,13,20,.22)`、对话框 `0 18px 48px rgba(7,13,20,.22)`，其余无阴影 |
 | 旧弱化文字 `#7a8995`（白底仅约 3.5:1） | `ink-4 #5B6B78`（白底 5.50:1、画布 4.89:1）；控件边框 `line-strong #7B8B9A`（白底 3.50:1、画布 3.11:1） |
 | 告警级别仅一个色值同时做文字与信号带 | 级别 ink（文字/边框/浅底）与信号 signal 色分离；3px 带与比例条用 signal；级别徽标统一方角薄边 `sevN-bg/line/ink`（不再实心 `bg-sev1 text-on-primary`） |
-| 实心危险确认按钮 `bg-danger hover:bg-sev1`（7 个文件 8 处；新 token 下 danger==sev1 无 hover 变化） | 保留 `bg-danger text-on-primary`，hover 改 `hover:bg-danger-hover`（`#7F1710`，白字 10.33:1） |
+| 实心危险确认按钮 `bg-danger hover:bg-sev1`（基线 b43d974 共 9 个文件 10 处，含 PR #13 `ServiceControlPanel.svelte:381,509`；新 token 下 danger==sev1 无 hover 变化） | 保留 `bg-danger text-on-primary`，改为 `.btn-danger-solid` 的 `hover:bg-danger-hover`（`#7F1710`，白字 10.33:1）；`ServiceControlPanel` 触发按钮改 tint `.btn-danger`、确认按钮保持实心 |
 | `.btn-danger` tint 触发按钮（约 34 处：重试/重置/清除/移除等） | 保持浅底 `danger-bg`，hover 改 `border-color/color: var(--color-danger-hover)` + `background: var(--color-danger-hover-bg)`（`#FAD9D4`，`#7F1710` 对比 7.84:1），不改成实心 |
 | 旧图表色：`#0e5a8a/#b42318/#9fc3dc`、旧 Sankey 分类色、旧环图 10 色 | `chart-1..10` 新色板、`chart-trend #2E7D5B`、新 Sankey 分类色（来源 `#B04A0B`、事件类型 `#1F5FBF`、目标 `#8A6200`、资产组 `#0B6E4F`、未分组特判 `#5B6B78`；未知 kind 回退「其他」独立） |
 | 白色背景上的扁平提示条 / 暗色 toast 草图 | 保留浅色语义底 + 1px `line-strong` 边 + 左 3px 语义条，方角；机器数据仅允许列出的终端块；Toast 统一浅色表面提示 |
@@ -583,30 +584,38 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 
 ### 8.1 不改项与测试契约
 
-阶段 1 产物为设计文档 `web/DESIGN_SCIFI.md` 与自包含草图 HTML `web/design-preview/scifi-console.html`，未改业务代码/测试/`docs/PLAN.md`，未改 `CONTEXT.md`（本阶段范围限制，缺口记录在本文档）；旧 `web/DESIGN_PROPOSAL.md` 已被本提案取代但不修改旧文件。不加依赖、不提交。阶段 2 实施同样不改以下逻辑/契约：
+阶段 1 产物为设计文档 `web/DESIGN_SCIFI.md` 与自包含草图 HTML `web/design-preview/scifi-console.html`；阶段 2 已在基线 `b43d974` 上按第 8.5 节完成 7 个提交（`bd726e0`、`a9e4cde`、`8ca16e8`、`04a6f59`、`325d3e5`、`aeaac31`、`a7a9fcf`）。按用户要求，草图 `web/design-preview/scifi-console.html` 保留在阶段 2 分支与 PR 中，随业务改动一并提交；旧 `web/DESIGN_PROPOSAL.md` 已被本提案取代但不修改旧文件；`CONTEXT.md` 未在本变更中修改。不加依赖。阶段 2 实施不改以下逻辑/契约：
 
 - **响应式**：`web/e2e/specs/responsive.spec.ts` 固定 1920×1080 / 1440×900 / 1366×768 / 1080×1080 / 720×900，断言 `scrollWidth <= innerWidth + 1`；自动矩阵页面只有 `/alerts`、`/dashboard`、`/settings`、`/rules`、`/assets`、`/sensor` 六页（`PAGES` 数组）。`/flows`、`/events`、`/login` 不在自动矩阵，**S5 必须手测 720–1920**（或扩展测试需另议）；必须保持六页及手测页（含表格、tab 栏、终端块、长 URL/IPv6）不产生页面级横向滚动。Dashboard 工作台网格类名链 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4` 与 4 个直接子卡不改；行分组容差 2px 的断言不改。
 - **告警列表**：`alerts-list.spec.ts` 1440 7 列 `['时间','级别','签名','告警次数','源 → 目的','协议','确认状态']`、1080 6 列、720 隐藏表头；`data-column=count/severity/status/protocol`、`data-testid=alert-mobile-summary/alert-mobile-count`、`li>button`、`#alert-note`、`role=status` 文案不重复（如不得出现「已已确认」）全部保留。
 - **Triage**：`z-alerts-triage.spec.ts` 多选 label 用英文签名、批量处置文案、`localStorage` key `sentinel.alerts.columns.v1`、导出 JSON/查看原始 EVE 保留。
 - **认证与页面文案**：`auth-flow.spec.ts` 的登录 `#username/#password`、筛选 `aria-pressed`、「实时已连接」、「已加载 N 条」、北京时间文案、抽屉、驾驶舱标题与热点 title 前缀不改；`roles.spec.ts` 只读/分析员提示全文与角色 badge 不改。页面 `<title>登录 · Sentinel</title>` 等 title 字符串保持不变；品牌可见文案 `Sentinel`/`安全驾驶舱` → `SENTINEL`/`被动网络 IDS · 监听台`（含页脚）是明确例外，E2E 未断言旧品牌字串，落实前需用户确认。
-- **设置与规则源**：设置 6 tab 与分组 tab 的 `role=tab`、回滚 `role=alertdialog`、审计占位符「例如 settings.apply」保留。`role=list` 名「规则源列表」、Auth-Key `type=password`/`autocomplete=new-password`、`aria-label`/`aria-describedby`、错误提示与清除勾选实际在 `SettingsForm.svelte:440-545`（输入与错误 440-515、清除 518-545；E2E 见 `web/e2e/flows.ts:60-74`）并全部保留，规则源 URL 只读，Auth-Key 保持 write-only/不回显（空值不回显，不是掩码 value）；`RuleSourcesPanel` 只是只读源状态展示，不承担表单/Auth-Key/`role=list`。`assets.spec.ts` 的 `article h2` 保留。E2E 时区仍固定 `America/New_York`，界面继续显示北京时间文案，不改时间逻辑。
+- **设置与规则源**：设置 6 tab 与分组 tab 的 `role=tab`、回滚 `role=alertdialog`、审计占位符「例如 settings.apply」保留。`role=list` 名「规则源列表」（已在本次修复中为 `SettingsForm.svelte` 规则源 `<ul>` 补齐显式 `role="list"`）、Auth-Key `type=password`/`autocomplete=new-password`、`aria-label`/`aria-describedby`、错误提示与清除勾选实际在 `SettingsForm.svelte:440-545`（输入与错误 440-515、清除 518-545；E2E 见 `web/e2e/flows.ts:60-74`）并全部保留，规则源 URL 只读，Auth-Key 保持 write-only/不回显（空值不回显，不是掩码 value）；`RuleSourcesPanel` 只是只读源状态展示，不承担表单/Auth-Key/`role=list`。`assets.spec.ts` 的 `article h2` 保留。E2E 时区仍固定 `America/New_York`，界面继续显示北京时间文案，不改时间逻辑。
 - **键盘/可达性**：`/` 聚焦搜索、`j/k/Enter/a/c/Esc` 快捷键、dialog 焦点管理、`aria-current`/`role`/label 全部保留；焦点环 2px 实线满足可见性；颜色不单独承载信息。
 - **颜色不是唯一语义**：级别、告警状态、通过/警告/错误、当前 tab/导航都必须有中文文本或数字；LED/信号带只辅助。
-- **已核对但本阶段不修的已知缺口（记录于此）**：时间预设目前是 `aria-pressed` 按钮组，不是完整 radiogroup；`/alerts` 的 Triage 读数条不展示误报（`false_positive`），只在驾驶舱处置进度中展示；模态焦点由 `lib/ui/dialog.ts` 做最小实现（打开移入焦点、Esc 取消、关闭恢复触发元素），没有完整 focus trap；`/flows`、`/events`、`/login` 不在 `responsive.spec.ts` 自动矩阵，S5 需手测 720–1920 或另议扩展测试。以上不把未验证项写成已验证，后续需要单独开变更。
+- **已核对但本阶段不修的已知缺口（记录于此）**：
+  - `/alerts` 初始筛选保持全保留期（空 `from`/`to`），不自动写入时间预设；告警时序默认独立显示最近 7 天。这是为保持 `auth-flow.spec.ts:107-110`「重置筛选后 URL search 为空」契约的已确认偏差，不把两者统一到最近 7 天。
+  - **AlertDrawer 焦点**：目前没有初始焦点移入和关闭后焦点归还，依赖 `/alerts` 页面的 Esc 处理与既有 DOM 结构；模态焦点由 `lib/ui/dialog.ts` 做最小实现（打开移入焦点、Esc 取消、关闭恢复触发元素），没有完整 focus trap。
+  - `/events` 事件类型标签页目前只有 `role="tablist"`/`role="tab"`/`aria-selected`，没有 `role="tabpanel"`/`aria-controls`；文档只承诺保留现有 tab 角色与文案。
+  - **筛选激活态**：`/alerts`、`/events`、`/flows`、驾驶舱筛选栏及告警时序范围按钮的激活 chip 使用 `border-primary-line`（浅绿细边），未统一为文档示例中的 `border-primary`；本次不改代码，记为已知偏差。
+  - **数字列右对齐**：表格数字/ID/时间等已使用 mono/tabular-nums，但 `num` 列右对齐尚未覆盖 `/alerts` 的告警次数列与 `/flows` 的字节列。
+  - `/alerts` 的 Triage 读数条不展示误报（`false_positive`），只在驾驶舱处置进度中展示；时间预设目前是 `aria-pressed` 按钮组，不是完整 radiogroup。
+  - `/flows`、`/events`、`/login` 不在 `responsive.spec.ts` 自动矩阵，S5 需手测 720–1920 或另议扩展测试。
+  - 以上不把未验证项写成已验证，后续需要单独开变更。
 
 ### 8.2 风险与并行协作
 
 1. **颜色/类名断言单测需阶段 2 同步更新**：不是改 E2E 选择器，而是把硬编码旧色更新为新 token；具体见 8.3。E2E 不应为视觉改版改断言结构。
 2. **设置与规则源并行改动**：另两个会话正在改 settings/rules 与规则源；合入后先 rebase 本分支，再落 S3/S4。冲突重点在 `SettingsForm.svelte`（Auth-Key/规则源表单）和 `RuleSourcesPanel.svelte`（只读展示）；`RuleSourcesPanel` 只重放展示列表样式，不搬入 Auth-Key；尽量把纯 token/类名替换与业务变更分开提交，冲突时以对方最新逻辑为准，只重放样式。
-3. **danger hover 迁移（两类）**：新 token 下 `danger == sev1`，实心确认按钮必须逐处替换旧 `hover:bg-sev1` 为 `hover:bg-danger-hover`，共 7 个文件 8 处位置见 2.1 与 8.5 的逐文件标注；`.btn-danger`（约 34 处 tint 触发按钮）保持浅底，只改 `border-color/color: var(--color-danger-hover)` + `background: var(--color-danger-hover-bg)`（新增 `--color-danger-hover-bg: #FAD9D4`），不要全改实心；不能只改 token 不改按钮类。
+3. **danger hover 迁移（两类）**：新 token 下 `danger == sev1`，实心确认按钮必须逐处替换旧 `hover:bg-sev1` 为 `hover:bg-danger-hover`，基线 `b43d974` 共 9 个文件 10 处位置（含 PR #13 `ServiceControlPanel.svelte:381,509`，见 2.1 与 8.5 的逐文件标注）；`ServiceControlPanel` 的触发按钮用 tint `.btn-danger`、确认按钮用实心 `.btn-danger-solid`；`.btn-danger`（约 34 处 tint 触发按钮）保持浅底，只改 `border-color/color: var(--color-danger-hover)` + `background: var(--color-danger-hover-bg)`（新增 `--color-danger-hover-bg: #FAD9D4`），不要全改实心；不能只改 token 不改按钮类。
 4. **顶栏换行**：56px 顶栏在 720/1080 视口放不下品牌 + 搜索 + 账号时允许换行，禁止裁切或把所有文字缩成不可读。实现后必须在 720×900 检查；必要时在 `lg` 以下隐藏品牌副标题、缩短搜索框宽度（不删 role/输入）。
 5. **长内容撑宽**：TOML/JSON/规则 diff、IPv6 端点、长 URL、tab 栏和审计表是 720px 溢出高风险点；统一 `min-w-0`、`break-words`/`break-all`、终端块内部 `overflow-auto`，容器不能向外溢出。
-6. **暗色块范围**：严格限制在第 4.2 节四处；不要因为终端块好看就把设置 diff、日志摘要或抽屉整块改暗色。AlertDrawer 仅原始 EVE 一个深色块，原始 JSON（API 返回字段）保持浅色；终端块内也要满足 ≥4.5:1 文字对比度。
+6. **暗色块范围**：严格限制在第 4.2 节五处；不要因为终端块好看就把设置 diff、日志摘要或抽屉整块改暗色。AlertDrawer 仅原始 EVE 一个深色块，原始 JSON（API 返回字段）保持浅色；终端块内也要满足 ≥4.5:1 文字对比度。
 7. **Tailwind `rounded-*` 残留**：`--radius-sm/md/lg` 归零不会消掉 `rounded-full`；需全局检查并逐项保留仅允许的 LED / 语义圆形。装载骨架 `animate-pulse` 是否保留为现有加载状态可保留，但不新增装饰动画。
 8. **CSP 与 data URI**：不新增 JS 库、不引入外部字体/图标库/CDN；SVG 全部内联；ECharts 仍按现有动态 import 加载。实现阶段避免 CSS/data URI 背景和图标，草图 `scifi-console.html` 自包含所用的 data URI 仅草图使用，不复制进生产代码；登录页网格用内联 SVG，避免 CSP 额外放行。
 9. **ECharts tooltip 实现**：所有 tooltip option 统一加 `borderRadius: 0` + `extraCssText: 'border-radius:0;box-shadow:none;'`（Sankey/环图/趋势/告警时序），并把 `dashboard/charts.ts` 趋势 `option.color` 同步 `['#2E7D5B','#A51F15']`、`alerts/chart.ts` 同步 `['#2E7D5B','#A51F15']` 及系列色；对应 `charts.test.ts`/`chart.test.ts` 同步断言。
 10. **`.input:focus-visible` 覆盖**：`app.css:114-116` 的 `outline:none` 与 `.input` 的 `focus:outline-none focus:ring-[3px]` 必须删除/改写，恢复 2px 可见 focus outline（兼容 Windows 高对比）；所有输入/按钮的 focus-visible 都走同一可见方案。
-11. **工作量与清点口径**：逐项清点为 37 个 Svelte 文件 + `web/src/app.css` + 4 个必改 TS 模块 + 3 个必改单测 = **45 个必改路径**；另有 5 个条件检查路径（`lib/dashboard/format.ts`、`lib/rules/effectiveness.ts`、`lib/rules/effectiveness.test.ts`、`lib/alerts/format.test.ts`、`lib/assets/model.test.ts`），共 **50 个核心路径**；`PlaceholderPage.svelte` 与 `app.html` 为合入后确认的可选文件，不计入（详见 8.5）。预计 **7–9 人日**：S0 0.5–0.75、S1 1–1.5、S2 1.5–1.75、S3 1.5–2、S4 1.75–2、S5 0.75–1；S2/S3 因 dashboard 10 文件与 rules/assets/sensor 徽标/面板逐文件核对、图表与单测同步而偏重，风险仍在响应式回归、两个并行组件 rebase、危险按钮 hover 遗漏与 E2E 视口核查。
+11. **工作量与清点口径**：逐项清点为 38 个 Svelte 文件（含 PR #13 的 `ServiceControlPanel.svelte`）+ `web/src/app.css` + 4 个必改 TS 模块 + 3 个必改单测 = **46 个必改路径**；另有 5 个条件检查路径（`lib/dashboard/format.ts`、`lib/rules/effectiveness.ts`、`lib/rules/effectiveness.test.ts`、`lib/alerts/format.test.ts`、`lib/assets/model.test.ts`），共 **51 个核心路径**；`PlaceholderPage.svelte` 与 `app.html` 为合入后确认的可选文件，不计入（详见 8.5）。预计 **7–9 人日**：S0 0.5–0.75、S1 1–1.5、S2 1.5–1.75、S3 1.5–2、S4 1.75–2、S5 0.75–1；S2/S3 因 dashboard 10 文件与 rules/assets/sensor 徽标/面板逐文件核对、图表与单测同步而偏重，风险仍在响应式回归、两个并行组件 rebase、危险按钮 hover 遗漏与 E2E 视口核查。
 
 ### 8.3 单测颜色/类名断言更新清单
 
@@ -638,12 +647,12 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 | S1 | `/alerts` 全页 + AlertDrawer + AlertTimeseries + 告警图表色/严重徽标/状态色 + 单测 | `routes/alerts/+page.svelte`、`AlertDrawer.svelte`、`AlertTimeseries.svelte`、`lib/alerts/chart.ts`、`lib/alerts/format.ts`、`lib/alerts/chart.test.ts`（条件：`format.test.ts`） |
 | S2 | `/dashboard` 页面与 9 个组件 + `chart-1..10`/Sankey/趋势/tooltip + 单测；`/flows`、`/events`（偏重） | `routes/dashboard/+page.svelte`、`components/dashboard/*`（9）、`lib/dashboard/charts.ts`、`lib/dashboard/format.ts`（条件）、`lib/dashboard/charts.test.ts`、`lib/dashboard/format.test.ts`、`routes/flows/+page.svelte`、`routes/events/+page.svelte` |
 | S3 | `/rules`（+3 组件）与 `/assets`（+3 组件）与 `/sensor`（+SensorStat）+ 严重/关键级别徽标 + 危险按钮 hover（偏重）；合入前先 rebase 规则源改动 | `routes/rules/+page.svelte`、`components/rules/*`、`lib/rules/effectiveness.ts`（条件）及单测（条件）、`routes/assets/+page.svelte`、`components/assets/*`、`lib/assets/model.ts` 及单测（条件）、`routes/sensor/+page.svelte`、`components/sensor/SensorStat.svelte` |
-| S4 | `/settings` 与 9 个 settings 组件 + Auth-Key/终端块/diff/危险按钮 hover；合入前先 rebase settings 改动 | `routes/settings/+page.svelte`、`components/settings/*`（9） |
+| S4 | `/settings` 与 10 个 settings 组件 + Auth-Key/终端块/diff/危险按钮 hover（含 `ServiceControlPanel`）；合入前先 rebase settings 改动 | `routes/settings/+page.svelte`、`components/settings/*`（10） |
 | S5 | 自动矩阵 720–1920 核查（6 页）+ 手测 `/flows`、`/events`、`/login` 720–1920、E2E/视觉回归、修正残留圆角/阴影/溢出与危险按钮漏改 | 全站 + `web/e2e/specs/*` 只跑不改语义；色值单测已在 S1–S4 更新 |
 
 ### 8.5 预计改动文件清单
 
-按目录分组，区分 **必改（45）** 与 **条件检查（5）**，共 **50 个核心路径**；末尾 2 个可选确认文件不计入。标「S0–S4」为实施片，`app.css` 属 S0 并贯穿全站。
+按目录分组，区分 **必改（46）** 与 **条件检查（5）**，共 **51 个核心路径**；末尾 2 个可选确认文件不计入。标「S0–S4」为实施片，`app.css` 属 S0 并贯穿全站。
 
 **样式与外壳（3 必改）**
 
@@ -706,31 +715,32 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 - `web/src/routes/sensor/+page.svelte` — S3 分组、进度条、提示、原始 JSON 终端块
 - `web/src/lib/components/sensor/SensorStat.svelte` — S3 指标卡方角、固定 15px/20 mono 数值
 
-**设置（10 必改）**
+**设置（11 必改）**
 
 - `web/src/routes/settings/+page.svelte` — S4 4 卡、drift/draft、6 tab、保存条、提示、确认按钮 `hover:bg-danger-hover`
-- `web/src/lib/components/settings/SettingsForm.svelte` — S4 分组 tab、表单方角、sticky 保存条、规则源列表 Auth-Key write-only 保留（rebase 后改）
+- `web/src/lib/components/settings/ServiceControlPanel.svelte` — S4 服务控制面板（PR #13 基线）：重启 Sentinel 触发按钮用 tint `.btn-danger`、确认重启用实心 `.btn-danger-solid`，重载 Suricata 规则确认按钮 `hover:bg-danger-hover`
+- `web/src/lib/components/settings/SettingsForm.svelte` — S4 分组 tab、表单方角、sticky 保存条、规则源列表 `role="list"` 与 Auth-Key write-only 保留（rebase 后改）
 - `web/src/lib/components/settings/SettingsDiff.svelte` — S4 浅色 diff（add ok-bg / del danger-bg / note warn-bg / header sunken 粗体；未变白底）
 - `web/src/lib/components/settings/SettingsApplyResultPanel.svelte` — S4 apply 结果卡片/键列表（无 32px 表头）
 - `web/src/lib/components/settings/SettingsTransferPanel.svelte` — S4 导出/导入 TOML 终端块、确认 dialog 与 `hover:bg-danger-hover`
-- `web/src/lib/components/settings/SettingsVersionsPanel.svelte` — S4 版本历史/详情列表/卡片、回滚 dialog 与 `hover:bg-danger-hover`
+- `web/src/lib/components/settings/SettingsVersionsPanel.svelte` — S4 版本历史/详情列表/卡片、`config_toml` 脱敏快照 `.term-block`、回滚 dialog 与 `hover:bg-danger-hover`
 - `web/src/lib/components/settings/SettingsAuditPanel.svelte` — S4 审计筛选/32px 网格表头与窄屏卡片
 - `web/src/lib/components/settings/SettingsUsersPanel.svelte` — S4 用户列表/卡片、确认 dialog、两处 `hover:bg-danger-hover`
 - `web/src/lib/components/settings/SettingsTokensPanel.svelte` — S4 令牌列表/卡片/一次性明文/吊销 dialog、`hover:bg-danger-hover`
 - `web/src/lib/components/settings/SettingsSyslogTestPanel.svelte` — S4 测试按钮与提示
 
-**可选/阶段 2 合入后确认（2，不计入 50）**
+**可选/阶段 2 合入后确认（2，不计入 51）**
 
 - `web/src/lib/components/PlaceholderPage.svelte` — 若仍有残留占位使用方角样式则同步；否则不动
 - `web/src/app.html` — 只有需要补 `theme-color` 时才改；默认不改
 
-计数核对：必改按组为样式外壳 3、告警 6（5 代码 + 1 单测）、驾驶舱 13（10 Svelte + `charts.ts` 1 + 2 单测）、流量事件 2、规则 4、资产 5、传感器 2、设置 10 = **45**；条件检查为告警 1、驾驶舱 1、规则 2、资产 1 = **5**；合计 **50**。其中 37 个 Svelte + `app.css` + 4 个必改 TS 模块（`alerts/chart.ts`、`alerts/format.ts`、`dashboard/charts.ts`、`assets/model.ts`）+ 3 个必改单测（`alerts/chart.test.ts`、`dashboard/charts.test.ts`、`dashboard/format.test.ts`）= 45。
+计数核对：必改按组为样式外壳 3、告警 6（5 代码 + 1 单测）、驾驶舱 13（10 Svelte + `charts.ts` 1 + 2 单测）、流量事件 2、规则 4、资产 5、传感器 2、设置 11 = **46**；条件检查为告警 1、驾驶舱 1、规则 2、资产 1 = **5**；合计 **51**。其中 38 个 Svelte + `app.css` + 4 个必改 TS 模块（`alerts/chart.ts`、`alerts/format.ts`、`dashboard/charts.ts`、`assets/model.ts`）+ 3 个必改单测（`alerts/chart.test.ts`、`dashboard/charts.test.ts`、`dashboard/format.test.ts`）= 46。
 
 ---
 
 ## 9. 草图与截图
 
-阶段 1 产物是设计文档 `web/DESIGN_SCIFI.md` 与自包含草图 HTML `web/design-preview/scifi-console.html`，未改业务代码；`CONTEXT.md` 本阶段暂未改（范围限制），缺口记录在本文档 §8.1。静态草图与截图是设计验证产物，不是业务代码；合入时业务代码仍只有第 8.5 节实现改动，草图文件不随业务提交进入 main（除非项目明确要求保留）。草图自包含的 data URI 仅草图使用，生产实现避免 CSS data URI（见 8.2）。
+阶段 1 产物是设计文档 `web/DESIGN_SCIFI.md` 与自包含草图 HTML `web/design-preview/scifi-console.html`；阶段 2 已按第 8.5 节落地业务代码与文档更新，缺口记录在本文档 §8.1。按用户要求，`web/design-preview/scifi-console.html` 保留在当前分支与 PR 中，不再按「不随业务提交」处理；静态草图与截图仍是设计验证产物，草图自包含的 data URI 仅草图使用，生产实现避免 CSS data URI（见 8.2）。
 
 - HTML 草图（自包含、无外部资源）：`web/design-preview/scifi-console.html`
 - 截图已生成，均位于 `/tmp/opencode/scifi-preview/`。1440 视口首屏截图均为 1000 高（1440×1000）；全页截图高度按内容。以下尺寸为实际文件尺寸。

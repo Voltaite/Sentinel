@@ -618,7 +618,7 @@
 			{/if}
 
 			<div
-				class="flex flex-wrap items-center gap-1 border-b border-line overflow-x-auto"
+				class="flex flex-wrap items-center gap-1 border-b border-line"
 				role="tablist"
 				aria-label="系统设置分区"
 			>

@@ -293,7 +293,7 @@
 			<span class="field-label font-medium text-ink-2">配置 TOML（<span class="num text-[11px]">config_toml</span>）</span>
 			<textarea
 				rows="10"
-				class="term-block term-body num mt-1 block min-h-[200px] w-full min-w-0 resize-y whitespace-pre-wrap text-[12px] leading-relaxed placeholder:text-term-muted focus:border-term-accent focus-visible:outline-term-accent disabled:opacity-60 {configTomlError
+				class="term-block term-body num mt-1 block min-h-[200px] w-full min-w-0 resize-y whitespace-pre-wrap text-[12px] leading-relaxed placeholder:text-term-muted focus:border-term-accent focus-visible:outline-primary disabled:opacity-60 {configTomlError
 					? 'border-danger'
 					: ''}"
 				placeholder="粘贴从“导出配置”得到的完整 TOML 快照…"

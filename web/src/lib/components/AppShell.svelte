@@ -202,7 +202,7 @@
 		<aside class="hidden w-48 shrink-0 border-r border-line bg-surface lg:block">
 			<div class="flex h-full flex-col">
 				<nav class="flex flex-col gap-0.5 p-2" aria-label="主导航">
-					<p class="px-2 pb-1 pt-1 text-[11px] font-medium tracking-widest text-ink-4">
+					<p class="px-2 pb-1 pt-1 text-[11px] font-medium text-ink-4">
 						导航
 					</p>
 					{#each navItems as item (item.href)}

@@ -78,7 +78,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">告警时序</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				固定 5 分钟粒度，联动当前筛选；时间窗口由下方范围切换决定
+				固定 5 分钟粒度 · 最近 {days} 天 · 柱为告警总数，线为严重（severity = 1）数量 · 联动当前筛选
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-1">

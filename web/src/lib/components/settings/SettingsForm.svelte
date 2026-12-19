@@ -438,6 +438,7 @@
 								<p class="mt-2 text-[12px] text-ink-3">暂无配置的规则源。</p>
 							{:else}
 								<ul
+									role="list"
 									aria-label="规则源列表"
 									class="mt-2.5 divide-y divide-line overflow-hidden border border-line bg-surface"
 								>
