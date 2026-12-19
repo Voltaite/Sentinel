@@ -22,7 +22,7 @@ export interface BadgeMeta {
 
 const neutral: BadgeMeta = {
 	label: '未知',
-	className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+	className: 'border border-line bg-sunken text-ink-3'
 };
 
 /** Version row `status` from `config_versions`. */
@@ -31,17 +31,17 @@ export function versionStatusMeta(status: string): BadgeMeta {
 		case 'applied':
 			return {
 				label: '已应用',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			};
 		case 'superseded':
 			return {
 				label: '已被取代',
-				className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+				className: 'border border-line bg-sunken text-ink-3'
 			};
 		case 'rejected':
-			return { label: '被拒绝', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+			return { label: '被拒绝', className: 'border border-danger-line bg-danger-bg text-danger' };
 		case 'draft':
-			return { label: '草稿', className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' };
+			return { label: '草稿', className: 'border border-primary-line bg-primary-tint text-primary' };
 		default:
 			return { label: status || '未知', className: neutral.className };
 	}
@@ -53,14 +53,14 @@ export function auditResultMeta(result: string | null | undefined): BadgeMeta {
 		case 'success':
 			return {
 				label: '成功',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			};
 		case 'failure':
-			return { label: '失败', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+			return { label: '失败', className: 'border border-danger-line bg-danger-bg text-danger' };
 		case 'rate_limited':
 			return {
 				label: '限速',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 		default:
 			return { label: '—', className: neutral.className };
@@ -139,11 +139,11 @@ export function auditDetailsText(details: string | null | undefined): string {
 export function tokenScopeMeta(scope: TokenScope | string): BadgeMeta {
 	switch (scope) {
 		case 'read':
-			return { label: '只读（read）', className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' };
+			return { label: '只读（read）', className: 'border border-primary-line bg-primary-tint text-primary' };
 		case 'write':
 			return {
 				label: '读写（write）',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 		default:
 			return { label: scope || '未知', className: neutral.className };

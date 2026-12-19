@@ -24,21 +24,23 @@
 	}
 </script>
 
-<section class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm">
+<section class="panel min-w-0 overflow-hidden">
 	<header class="flex flex-wrap items-start justify-between gap-2 px-3 pb-2 pt-3">
 		<div class="min-w-0">
-			<h2 class="text-sm font-semibold text-slate-900">事件类型统计</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">事件类型统计</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				点击行切换事件类型筛选；多选时点击已选类型会将其移除 · 环比对照上一等长窗口（change_rate 为 null 显示“—”）
 			</p>
 		</div>
-		<span class="text-[11px] text-slate-400">总计 {formatNumber(total)}</span>
+		<span class="shrink-0 text-[12px] leading-snug text-ink-3">
+			总计 <span class="num text-ink-2">{formatNumber(total)}</span>
+		</span>
 	</header>
 
 	{#if eventTypes.length > 0 && total > 0}
-		<div class="overflow-hidden border-t border-slate-200">
+		<div class="overflow-hidden border-t border-line">
 			<div
-				class="hidden border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 sm:grid sm:grid-cols-[minmax(0,1.6fr)_70px_58px_64px_64px_70px] sm:items-center sm:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1.6fr)_70px_58px_64px_64px_70px] sm:items-center sm:gap-2"
 				aria-hidden="true"
 			>
 				<span>类型</span>
@@ -48,16 +50,16 @@
 				<span class="text-right">处置率</span>
 				<span class="text-right">环比</span>
 			</div>
-			<ul class="divide-y divide-slate-100">
+			<ul class="divide-y divide-line">
 				{#each eventTypes as item (item.event_type)}
 					<li>
 						<button
 							type="button"
-							class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-left text-xs transition-colors sm:grid-cols-[minmax(0,1.6fr)_70px_58px_64px_64px_70px] sm:items-center sm:gap-2 {isActive(
+							class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 sm:h-[34px] sm:grid-cols-[minmax(0,1.6fr)_70px_58px_64px_64px_70px] sm:items-center sm:gap-2 sm:py-0 {isActive(
 								item.event_type
 							)
-								? 'bg-sky-50/80 ring-1 ring-inset ring-sky-100'
-								: 'hover:bg-slate-50'}"
+								? 'bg-primary-tint ring-1 ring-inset ring-primary-line'
+								: 'hover:bg-sunken'}"
 							aria-pressed={isActive(item.event_type)}
 							title="{isActive(item.event_type) ? '从 event_type 筛选移除' : '加入 event_type 筛选'}：{eventTypeLabel(
 								item.event_type
@@ -65,44 +67,44 @@
 							onclick={() => onSelectEventType(item.event_type)}
 						>
 							<span class="min-w-0 sm:col-auto">
-								<span class="block text-[10px] text-slate-400 sm:hidden">类型</span>
+								<span class="block text-[11px] text-ink-3 sm:hidden">类型</span>
 								<span class="flex min-w-0 items-center gap-1.5">
 									<span
 										class="h-2 w-2 shrink-0 rounded-sm"
 										style="background-color: {eventTypeColor(item.event_type)}"
 									></span>
-									<span class="truncate font-medium text-slate-800 sm:font-normal">
+									<span class="truncate font-medium text-ink sm:font-normal">
 										{eventTypeLabel(item.event_type)}
 									</span>
 								</span>
 							</span>
-							<span class="text-right tabular-nums text-slate-800">
-								<span class="block text-[10px] text-slate-400 sm:hidden">数量</span>
-								<span class="font-mono">{formatNumber(item.alert_count)}</span>
+							<span class="text-right text-ink">
+								<span class="block text-[11px] text-ink-3 sm:hidden">数量</span>
+								<span class="num">{formatNumber(item.alert_count)}</span>
 							</span>
-							<span class="text-[11px] text-slate-600 sm:text-right">
-								<span class="block text-[10px] text-slate-400 sm:hidden">占比</span>
-								<span class="font-mono tabular-nums">{formatPercent(item.share)}</span>
+							<span class="text-right text-ink-2">
+								<span class="block text-[11px] text-ink-3 sm:hidden">占比</span>
+								<span class="num">{formatPercent(item.share)}</span>
 							</span>
-							<span class="text-[11px] text-slate-600 sm:text-right">
-								<span class="block text-[10px] text-slate-400 sm:hidden">高危数</span>
-								<span class="font-mono tabular-nums">{formatNumber(item.high_count)}</span>
+							<span class="text-right text-ink-2">
+								<span class="block text-[11px] text-ink-3 sm:hidden">高危数</span>
+								<span class="num">{formatNumber(item.high_count)}</span>
 							</span>
 							<span
-								class="text-[11px] text-slate-600 sm:text-right"
+								class="text-right text-ink-2"
 								title="已处置 {formatNumber(item.handled_count)} / {formatNumber(
 									item.alert_count
 								)}"
 							>
-								<span class="block text-[10px] text-slate-400 sm:hidden">处置率</span>
-								<span class="font-mono tabular-nums">{formatPercent(item.handled_rate)}</span>
+								<span class="block text-[11px] text-ink-3 sm:hidden">处置率</span>
+								<span class="num">{formatPercent(item.handled_rate)}</span>
 							</span>
 							<span
-								class="text-[11px] sm:text-right"
+								class="text-right"
 								title="上一周期 {formatNumber(item.previous_count)} 条"
 							>
-								<span class="block text-[10px] text-slate-400 sm:hidden">环比</span>
-								<span class="font-mono tabular-nums {changeRateClass(item.change_rate)}">
+								<span class="block text-[11px] text-ink-3 sm:hidden">环比</span>
+								<span class="num {changeRateClass(item.change_rate)}">
 									{formatChangeRate(item.change_rate)}
 								</span>
 							</span>
@@ -112,7 +114,7 @@
 			</ul>
 		</div>
 	{:else}
-		<div class="border-t border-slate-100 px-3 py-8 text-center text-xs text-slate-500">
+		<div class="border-t border-line px-3 py-8 text-center text-[12px] text-ink-3">
 			当前窗口暂无事件类型统计
 		</div>
 	{/if}

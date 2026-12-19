@@ -96,23 +96,29 @@ export interface BadgeMeta {
 export function criticalityMeta(value: string): BadgeMeta {
 	switch (value) {
 		case 'critical':
-			return { label: '关键', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+			return {
+				label: '关键',
+				className: 'border border-sev1 bg-sev1 text-on-primary'
+			};
 		case 'high':
 			return {
 				label: '高',
-				className: 'bg-orange-50 text-orange-700 ring-1 ring-orange-200'
+				className: 'border border-sev2-line bg-sev2-bg text-sev2'
 			};
 		case 'medium':
 			return {
 				label: '中',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-sev3-line bg-sev3-bg text-sev3'
 			};
 		case 'low':
-			return { label: '低', className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' };
+			return {
+				label: '低',
+				className: 'border border-sev4-line bg-sev4-bg text-sev4'
+			};
 		default:
 			return {
 				label: value || '未知',
-				className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+				className: 'border border-sev4-line bg-sev4-bg text-sev4'
 			};
 	}
 }

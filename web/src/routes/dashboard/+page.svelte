@@ -230,33 +230,30 @@
 	<title>统计 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-3">
-	<header class="flex flex-wrap items-start justify-between gap-2">
+<div class="space-y-4">
+	<header class="flex flex-wrap items-start justify-between gap-3">
 		<div class="min-w-0">
-			<h1 class="text-xl font-semibold text-slate-900">统计驾驶舱</h1>
-			<p class="mt-0.5 text-xs text-slate-500">
+			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">统计驾驶舱</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				次要统计视图 · 首屏 triage 在
-				<a href={alertsBase} class="text-sky-600 hover:underline">告警 Triage</a>
+				<a href={alertsBase} class="text-primary hover:underline">告警 Triage</a>
 				· 所有模块共用同一有效窗口与筛选条件
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-sky-700 transition-colors hover:bg-slate-50"
+				class="btn btn-md btn-secondary"
 				onclick={() => navigateTo(windowAlertsHref)}
 			>
 				在告警页查看当前筛选
 			</button>
-			<span
-				class="rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-500 ring-1 ring-slate-200"
-				title="GET /api/v1/dashboard"
-			>
+			<span class="num text-[11px] leading-snug text-ink-4" title="GET /api/v1/dashboard">
 				数据源 GET /api/v1/dashboard
 			</span>
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				class="btn btn-md btn-secondary"
 				onclick={refresh}
 				disabled={loading || filterError !== null}
 			>
@@ -274,77 +271,76 @@
 	/>
 
 	{#if filterError}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger" role="alert">
 			<p class="font-medium">筛选条件无效</p>
-			<p class="mt-1 break-words text-xs text-red-700">{filterError}</p>
-			<button
-				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-				onclick={resetFilters}
-			>
+			<p class="mt-1 break-words text-[12px]">{filterError}</p>
+			<button type="button" class="btn btn-md btn-secondary mt-3" onclick={resetFilters}>
 				清除筛选并重试
 			</button>
 		</div>
 	{:else if loading}
-		<div class="space-y-3" aria-busy="true">
+		<div class="space-y-4" aria-busy="true">
 			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
 				{#each [0, 1, 2, 3] as slot (slot)}
-					<div data-slot={slot} class="h-24 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+					<div
+						data-slot={slot}
+						class="h-24 animate-pulse rounded-md border border-line bg-sunken"
+					></div>
 				{/each}
 			</div>
-			<div class="h-80 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+			<div class="h-80 animate-pulse rounded-md border border-line bg-sunken"></div>
 			<div class="grid grid-cols-1 gap-3 lg:grid-cols-12">
-				<div class="h-64 animate-pulse rounded-lg border border-slate-200 bg-white lg:col-span-7"></div>
-				<div class="h-64 animate-pulse rounded-lg border border-slate-200 bg-white lg:col-span-5"></div>
+				<div
+					class="h-64 animate-pulse rounded-md border border-line bg-sunken lg:col-span-7"
+				></div>
+				<div
+					class="h-64 animate-pulse rounded-md border border-line bg-sunken lg:col-span-5"
+				></div>
 			</div>
-			<div class="h-56 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+			<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
 			<div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-				<div class="h-56 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
-				<div class="h-56 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+				<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
+				<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
 			</div>
-			<p class="text-xs text-slate-500">正在加载统计…</p>
+			<p class="text-[12px] text-ink-3">正在加载统计…</p>
 		</div>
 	{:else if error}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger" role="alert">
 			<p class="font-medium">统计加载失败</p>
-			<p class="mt-1 break-words text-xs text-red-700">{error}</p>
-			<button
-				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-				onclick={refresh}
-			>
+			<p class="mt-1 break-words text-[12px]">{error}</p>
+			<button type="button" class="btn btn-md btn-secondary mt-3" onclick={refresh}>
 				重试
 			</button>
 		</div>
 	{:else if dashboard}
 		<div
-			class="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-500 shadow-sm"
+			class="panel flex flex-wrap items-center gap-y-1 px-3 py-2 text-[12px] leading-snug text-ink-3"
 		>
-			<span>
+			<span class="border-l border-line px-2.5 first:border-l-0 first:pl-0">
 				有效窗口（北京时间）：
-				<span class="font-mono text-slate-700">
+				<span class="num text-ink-2">
 					{formatDashboardTime(dashboard.window.from)} – {formatDashboardTime(dashboard.window.to)}
 				</span>
 			</span>
-			<span>
+			<span class="border-l border-line px-2.5">
 				趋势粒度：
-				<span class="font-medium text-slate-700">{bucketLabel(dashboard.window.bucket_seconds)}</span>
-				<span class="font-mono text-slate-400">({dashboard.window.bucket_seconds}s)</span>
+				<span class="font-medium text-ink-2">{bucketLabel(dashboard.window.bucket_seconds)}</span>
+				<span class="num text-ink-3">({dashboard.window.bucket_seconds}s)</span>
 			</span>
-			<span>
+			<span class="border-l border-line px-2.5">
 				环比对照：
-				<span class="font-mono text-slate-700">
+				<span class="num text-ink-2">
 					{formatDashboardTime(dashboard.window.previous_from)} – {formatDashboardTime(
 						dashboard.window.previous_to
 					)}
 				</span>
 			</span>
 			{#if loadedAt}
-				<span>
-					查询于 <span class="font-mono text-slate-700">{formatDashboardTime(loadedAt)}</span>
+				<span class="border-l border-line px-2.5">
+					查询于 <span class="num text-ink-2">{formatDashboardTime(loadedAt)}</span>
 				</span>
 			{/if}
-			<span class="text-slate-400">时间均为北京时间（UTC+8）</span>
+			<span class="border-l border-line px-2.5 last:pr-0">时间均为北京时间（UTC+8）</span>
 		</div>
 
 		<DashboardWorkbench workbench={dashboard.workbench} />
@@ -391,7 +387,7 @@
 			onOpenAlert={openRecentAlert}
 		/>
 	{:else}
-		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+		<div class="panel p-8 text-center text-[12px] text-ink-3">
 			暂无可展示的统计数据
 		</div>
 	{/if}

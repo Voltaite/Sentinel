@@ -377,17 +377,17 @@
 	<title>系统设置 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-3">
+<div class="space-y-4">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h1 class="text-xl font-semibold text-slate-900">系统设置</h1>
-			<p class="mt-0.5 text-xs text-slate-500">
+			<h1 class="text-xl leading-7 font-semibold text-ink">系统设置</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				配置查看/草稿编辑、应用与回滚、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			<span
-				class="rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-500 ring-1 ring-slate-200"
+				class="badge border-line bg-sunken text-ink-3"
 				title="GET /api/v1/settings 与 /api/v1/settings/versions"
 			>
 				数据源 /api/v1/settings
@@ -395,7 +395,7 @@
 			{#if canAccess}
 				<button
 					type="button"
-					class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+					class="btn btn-md btn-secondary"
 					onclick={() => void manualRefresh()}
 					disabled={loading || refreshing || busy}
 				>
@@ -406,34 +406,34 @@
 	</header>
 
 	{#if !canAccess}
-		<section class="rounded-lg border border-slate-200 bg-white p-6 text-center shadow-sm">
-			<h2 class="text-base font-semibold text-slate-900">仅管理员可访问配置管理</h2>
-			<p class="mt-2 text-xs text-slate-600">{accessMessage}</p>
-			<p class="mt-1 text-[11px] text-slate-400">当前页面未发送任何配置写请求。</p>
+		<section class="panel min-w-0 p-6 text-center">
+			<h2 class="text-[15px] leading-6 font-semibold text-ink">仅管理员可访问配置管理</h2>
+			<p class="mt-2 break-words text-[12px] text-ink-2">{accessMessage}</p>
+			<p class="mt-1 text-[11px] text-ink-3">当前页面未发送任何配置写请求。</p>
 			<a
 				href={resolve('/alerts')}
-				class="mt-4 inline-flex rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-sky-700"
+				class="btn btn-md btn-primary mt-4"
 			>
 				返回告警页
 			</a>
 		</section>
 	{:else}
-		<p class="rounded-md border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-600">
-			用户管理可在“用户”标签页通过 <code class="font-mono">/api/v1/users</code> 完成（仅管理员）；本机 CLI
-			<code class="font-mono">sentinel user add/reset/passwd/disable</code> 仍可用于初始化与应急。API 令牌管理见“API 令牌”标签页。
+		<p class="panel-sunken px-3 py-2 text-[12px] leading-snug text-ink-2">
+			用户管理可在“用户”标签页通过 <code class="num">/api/v1/users</code> 完成（仅管理员）；本机 CLI
+			<code class="num">sentinel user add/reset/passwd/disable</code> 仍可用于初始化与应急。API 令牌管理见“API 令牌”标签页。
 		</p>
 
 		{#if actionError || actionNotice}
 			<div
-				class="flex flex-wrap items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs {actionError
-					? 'border-red-200 bg-red-50 text-red-700'
-					: 'border-emerald-200 bg-emerald-50 text-emerald-700'}"
+				class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-l-[3px] px-3 py-2 text-[12px] {actionError
+					? 'border-danger-line border-l-danger bg-danger-bg text-danger'
+					: 'border-ok-line border-l-ok bg-ok-bg text-ok'}"
 				role={actionError ? 'alert' : 'status'}
 			>
 				<span class="min-w-0 break-words">{actionError ?? actionNotice}</span>
 				<button
 					type="button"
-					class="shrink-0 rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+					class="btn btn-sm btn-secondary shrink-0"
 					onclick={() => {
 						actionError = null;
 						actionNotice = null;
@@ -448,19 +448,22 @@
 			<div class="space-y-3" aria-busy="true">
 				<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 					{#each [0, 1, 2, 3] as slot (slot)}
-						<div class="h-20 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+						<div class="h-20 animate-pulse rounded-md border border-line bg-sunken"></div>
 					{/each}
 				</div>
-				<div class="h-32 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
-				<p class="text-xs text-slate-500">正在加载系统配置…</p>
+				<div class="h-32 animate-pulse rounded-md border border-line bg-sunken"></div>
+				<p class="text-[12px] text-ink-3">正在加载系统配置…</p>
 			</div>
 		{:else if loadError && !settings}
-			<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+			<div
+				class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+				role="alert"
+			>
 				<p class="font-medium">系统配置加载失败</p>
-				<p class="mt-1 break-words text-xs text-red-700">{loadError}</p>
+				<p class="break-words text-[12px]">{loadError}</p>
 				<button
 					type="button"
-					class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
+					class="btn btn-sm btn-danger"
 					onclick={() => void loadAll(true)}
 				>
 					重试
@@ -469,51 +472,45 @@
 		{:else if settings}
 			<!-- Summary -->
 			<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-				<div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-					<p class="text-[11px] font-medium text-slate-500">已应用版本</p>
-					<p class="mt-1 font-mono text-lg font-semibold text-slate-900">
+				<div class="panel min-w-0 p-3">
+					<p class="text-[12px] leading-[17px] text-ink-3">已应用版本</p>
+					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
 						{settings.applied_version != null ? `v${settings.applied_version}` : '尚未应用'}
 					</p>
-					<p class="mt-0.5 break-words text-[11px] text-slate-400">
-						最近应用：{settings.last_applied_at
-							? formatTimestamp(settings.last_applied_at)
-							: '—'}
+					<p class="mt-1 break-words text-[11px] text-ink-3">
+						最近应用：{#if settings.last_applied_at}<span class="num">{formatTimestamp(settings.last_applied_at)}</span>{:else}—{/if}
 					</p>
 				</div>
 				<div
-					class="min-w-0 rounded-lg border bg-white p-3 shadow-sm {settings.draft_pending
-						? 'border-amber-300'
-						: 'border-slate-200'}"
+					class="panel min-w-0 p-3 {settings.draft_pending ? 'border-warn-line' : ''}"
 				>
-					<p class="text-[11px] font-medium text-slate-500">草稿状态（desired）</p>
-					<p class="mt-1 text-sm font-semibold {settings.draft_pending ? 'text-amber-700' : 'text-slate-900'}">
+					<p class="text-[12px] leading-[17px] text-ink-3">草稿状态（desired）</p>
+					<p class="num mt-1 text-[20px] leading-7 font-semibold {settings.draft_pending ? 'text-warn' : 'text-ink'}">
 						{settings.draft_pending ? '草稿待应用' : '与已应用版本一致'}
 					</p>
-					<p class="mt-0.5 text-[11px] text-slate-400">
+					<p class="mt-1 text-[11px] text-ink-3">
 						{settings.draft_pending ? '需在“应用与版本”执行应用' : 'draft_pending=false'}
 					</p>
 				</div>
 				<div
-					class="min-w-0 rounded-lg border bg-white p-3 shadow-sm {settings.drift
-						? 'border-red-300'
-						: 'border-slate-200'}"
+					class="panel min-w-0 p-3 {settings.drift ? 'border-danger-line' : ''}"
 				>
-					<p class="text-[11px] font-medium text-slate-500">生成文件状态</p>
-					<p class="mt-1 text-sm font-semibold {settings.drift ? 'text-red-700' : 'text-slate-900'}">
+					<p class="text-[12px] leading-[17px] text-ink-3">生成文件状态</p>
+					<p class="num mt-1 text-[20px] leading-7 font-semibold {settings.drift ? 'text-danger' : 'text-ink'}">
 						{settings.drift ? `检测到 ${driftFiles.length} 个文件漂移` : '生成文件一致'}
 					</p>
-					<p class="mt-0.5 text-[11px] text-slate-400">
+					<p class="mt-1 text-[11px] text-ink-3">
 						已跟踪 {settings.drift_files.length} 个运行时生成文件
 					</p>
 				</div>
-				<div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-					<p class="text-[11px] font-medium text-slate-500">需要重启才能生效</p>
-					<p class="mt-1 text-sm font-semibold {settings.needs_restart.length > 0 ? 'text-amber-700' : 'text-slate-900'}">
+				<div class="panel min-w-0 p-3">
+					<p class="text-[12px] leading-[17px] text-ink-3">需要重启才能生效</p>
+					<p class="num mt-1 text-[20px] leading-7 font-semibold {settings.needs_restart.length > 0 ? 'text-warn' : 'text-ink'}">
 						{settings.needs_restart.length > 0
 							? `${settings.needs_restart.length} 项待重启`
 							: '无待重启项'}
 					</p>
-					<p class="mt-0.5 break-words text-[11px] text-slate-400">
+					<p class="mt-1 break-words text-[11px] text-ink-3">
 						{settings.needs_restart.length > 0
 							? settings.needs_restart.join(', ')
 							: 'needs_restart 为空'}
@@ -521,23 +518,23 @@
 				</div>
 			</div>
 
-			<p class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+			<p class="panel-sunken px-3 py-2 text-[12px] leading-snug text-ink-2">
 				后端说明：{settings.note}
 			</p>
 
 			{#if settings.drift}
-				<section class="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900">
+				<section class="min-w-0 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[13px] text-danger">
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
-							<h2 class="text-sm font-semibold">生成文件漂移（drift）：磁盘文件与已应用版本记录的 SHA-256 不一致</h2>
-							<p class="mt-0.5 text-[11px]">
+							<h2 class="text-[13px] leading-[18px] font-semibold">生成文件漂移（drift）：磁盘文件与已应用版本记录的 SHA-256 不一致</h2>
+							<p class="mt-1 text-[12px] leading-snug">
 								可能是生成文件被手工修改或丢失。可一键重新生成：以当前 desired 状态重写全部运行时文件并记录新版本（POST
 								/api/v1/settings/apply?regenerate=true）。
 							</p>
 						</div>
 						<button
 							type="button"
-							class="shrink-0 rounded-md bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+							class="btn btn-md shrink-0 bg-danger text-on-primary hover:bg-sev1"
 							onclick={() => void runApply(true)}
 							disabled={busy || saving}
 						>
@@ -547,22 +544,20 @@
 					<ul class="mt-2 space-y-1.5">
 						{#each settings.drift_files as file (file.path)}
 							<li
-								class="min-w-0 rounded-md border bg-white px-2.5 py-1.5 {file.drift
-									? 'border-red-200'
-									: 'border-slate-200'}"
+								class="min-w-0 rounded-sm border bg-surface px-2.5 py-1.5 text-[12px] text-ink-2 {file.drift
+									? 'border-danger-line'
+									: 'border-line'}"
 							>
 								<div class="flex flex-wrap items-center gap-1.5">
-									<span
-										class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 {file.drift
-											? 'bg-red-50 text-red-700 ring-red-200'
-											: 'bg-emerald-50 text-emerald-700 ring-emerald-200'}"
-									>
+									<span class="badge {file.drift
+										? 'border-danger-line bg-danger-bg text-danger'
+										: 'border-ok-line bg-ok-bg text-ok'}">
 										{file.drift ? (file.exists ? '已修改' : '文件缺失') : '一致'}
 									</span>
-									<span class="min-w-0 break-all font-mono text-[11px] text-slate-800">{file.path}</span>
+									<span class="num min-w-0 break-all text-[12px] text-ink">{file.path}</span>
 								</div>
 								{#if file.drift}
-									<p class="mt-0.5 break-all font-mono text-[10px] text-slate-500">
+									<p class="num mt-1 break-all text-[11px] text-ink-3">
 										期望 {file.expected_sha256} · 实际 {file.actual_sha256 ?? '文件不存在'}
 									</p>
 								{/if}
@@ -573,17 +568,17 @@
 			{/if}
 
 			{#if settings.draft_pending}
-				<section class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+				<section class="min-w-0 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg p-3 text-[13px] text-warn">
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
-							<h2 class="text-sm font-semibold">draft_pending：desired 草稿与已应用版本不同，尚未生效</h2>
-							<p class="mt-0.5 text-[11px]">
+							<h2 class="text-[13px] leading-[18px] font-semibold">draft_pending：desired 草稿与已应用版本不同，尚未生效</h2>
+							<p class="mt-1 text-[12px] leading-snug">
 								草稿已保存到 settings_desired；点击“应用配置”后才会校验并生成文件、记录新版本。
 							</p>
 						</div>
 						<button
 							type="button"
-							class="shrink-0 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
+							class="btn btn-md shrink-0 bg-warn text-on-primary hover:bg-warn/85"
 							onclick={() => void runApply(false)}
 							disabled={busy || saving}
 						>
@@ -608,7 +603,7 @@
 			{/if}
 
 			<div
-				class="flex flex-wrap gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1.5"
+				class="flex flex-wrap items-center gap-1 border-b border-line"
 				role="tablist"
 				aria-label="系统设置分区"
 			>
@@ -619,10 +614,9 @@
 						id={`settings-tab-${tab.id}`}
 						aria-selected={activeTab === tab.id}
 						aria-controls={`settings-panel-${tab.id}`}
-						class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 {activeTab ===
-						tab.id
-							? 'bg-white text-sky-700 shadow-sm ring-1 ring-slate-200'
-							: 'text-slate-600 hover:bg-white/70'}"
+						class="tab disabled:cursor-not-allowed disabled:opacity-50 {activeTab === tab.id
+							? 'tab-active'
+							: ''}"
 						onclick={() => {
 							if (!busy) activeTab = tab.id;
 						}}
@@ -639,11 +633,11 @@
 					id="settings-panel-config"
 					role="tabpanel"
 					aria-labelledby="settings-tab-config"
-					class="min-w-0 space-y-3"
+					class="min-w-0 space-y-4"
 				>
 					{#if formStale}
 						<div
-							class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+							class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] text-warn"
 							role="status"
 						>
 							<span class="min-w-0 break-words">
@@ -651,7 +645,7 @@
 							</span>
 							<button
 								type="button"
-								class="shrink-0 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+								class="btn btn-sm btn-secondary shrink-0"
 								onclick={reloadLatestForm}
 								disabled={busy}
 							>
@@ -679,13 +673,13 @@
 					id="settings-panel-apply"
 					role="tabpanel"
 					aria-labelledby="settings-tab-apply"
-					class="min-w-0 space-y-3"
+					class="min-w-0 space-y-4"
 				>
-					<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+					<section class="panel min-w-0 p-3">
 						<header class="flex flex-wrap items-start justify-between gap-2">
 							<div class="min-w-0">
-								<h2 class="text-sm font-semibold text-slate-900">应用与重新生成</h2>
-								<p class="mt-0.5 text-[11px] text-slate-500">
+								<h2 class="text-[13px] leading-[18px] font-semibold text-ink">应用与重新生成</h2>
+								<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 									POST /api/v1/settings/apply?regenerate=true|false ·
 									应用会校验 desired、生成运行时文件、记录 config_versions 版本并激活热更新项；失败时保留上一版本并记录 rejected 版本。
 								</p>
@@ -693,7 +687,7 @@
 							<div class="flex flex-wrap items-center gap-2">
 								<button
 									type="button"
-									class="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+									class="btn btn-md btn-primary"
 									onclick={() => void runApply(false)}
 									disabled={busy || saving}
 								>
@@ -701,7 +695,7 @@
 								</button>
 								<button
 									type="button"
-									class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+									class="btn btn-md btn-secondary"
 									onclick={() => void runApply(true)}
 									disabled={busy || saving}
 									title="POST /api/v1/settings/apply?regenerate=true：即使无草稿变更也重新生成运行时文件，用于修复 drift"
@@ -710,12 +704,12 @@
 								</button>
 							</div>
 						</header>
-						<p class="mt-2 text-[11px] text-slate-500">
+						<p class="mt-2 text-[12px] leading-snug text-ink-3">
 							重新生成会以当前 desired 状态重写 suricata.yaml、rules-include.yaml、retention-policy.json、syslog.json 与
 							sentinel.toml，并记录一个新版本；用于修复磁盘生成文件被手工修改或丢失的 drift。
 						</p>
 						{#if settings.needs_restart.length > 0}
-							<p class="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800">
+							<p class="mt-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
 								当前仍需重启 serve 才能生效的配置项：{settings.needs_restart.join(', ')}
 							</p>
 						{/if}
@@ -784,7 +778,7 @@
 				</div>
 			{/if}
 		{:else}
-			<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+			<div class="panel p-8 text-center text-[12px] text-ink-3">
 				暂无配置数据，请点击刷新重试。
 			</div>
 		{/if}

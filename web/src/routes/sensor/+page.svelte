@@ -148,31 +148,29 @@
 	<title>传感器 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-3">
+<div class="space-y-4">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h1 class="text-xl font-semibold text-slate-900">传感器状态</h1>
-			<p class="mt-0.5 text-xs text-slate-500">
+			<h1 class="text-xl leading-7 font-semibold text-ink">传感器状态</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				采集、EVE 管线、spool 与 ClickHouse 依赖状态 · 数据源 GET /api/v1/sensor
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			{#if health}
-				<span
-					class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium {health.badge.className}"
-				>
+				<span class="badge {health.badge.className}">
 					总体：{health.badge.label}
 				</span>
 			{/if}
 			{#if loadedAt}
-				<span class="hidden text-[11px] text-slate-400 sm:inline">
-					更新于 <span class="font-mono">{formatTimestamp(loadedAt)}</span>
+				<span class="hidden text-[11px] text-ink-3 sm:inline">
+					更新于 <span class="num">{formatTimestamp(loadedAt)}</span>
 				</span>
 			{/if}
-			<label class="inline-flex items-center gap-1 text-[11px] text-slate-500">
+			<label class="inline-flex items-center gap-1.5 text-[12px] text-ink-3">
 				<span class="sr-only">自动刷新间隔</span>
 				<select
-					class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-600 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input h-8 w-auto py-0 text-[12px]"
 					value={String(autoRefreshMs)}
 					onchange={(event) => setAutoRefresh(Number(event.currentTarget.value))}
 				>
@@ -183,7 +181,7 @@
 			</label>
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				class="btn btn-md btn-secondary"
 				onclick={manualRefresh}
 				disabled={loading || refreshing}
 			>
@@ -194,13 +192,13 @@
 
 	{#if refreshError}
 		<div
-			class="flex flex-wrap items-start justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+			class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 			role="alert"
 		>
 			<span class="min-w-0 break-words">{refreshError}</span>
 			<button
 				type="button"
-				class="shrink-0 rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+				class="btn btn-sm btn-secondary shrink-0"
 				onclick={() => (refreshError = null)}
 			>
 				关闭
@@ -210,45 +208,43 @@
 
 	{#if loading}
 		<div class="space-y-3" aria-busy="true">
-			<div class="h-24 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+			<div class="h-24 animate-pulse rounded-md border border-line bg-sunken"></div>
 			<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
 				{#each [0, 1, 2, 3] as slot (slot)}
-					<div class="h-40 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+					<div class="h-40 animate-pulse rounded-md border border-line bg-sunken"></div>
 				{/each}
 			</div>
-			<p class="text-xs text-slate-500">正在加载传感器状态…</p>
+			<p class="text-[12px] text-ink-3">正在加载传感器状态…</p>
 		</div>
 	{:else if loadError && !sensor}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">传感器状态加载失败</p>
-			<p class="mt-1 break-words text-xs text-red-700">{loadError}</p>
-			<button
-				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-				onclick={() => void load(true)}
-			>
+			<p class="break-words text-[12px]">{loadError}</p>
+			<button type="button" class="btn btn-sm btn-danger" onclick={() => void load(true)}>
 				重试
 			</button>
 		</div>
 	{:else if structureError && !sensor}
 		<div class="space-y-3">
-			<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+			<div
+				class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+				role="alert"
+			>
 				<p class="font-medium">传感器响应结构异常</p>
-				<p class="mt-1 break-words text-xs text-red-700">{structureError}</p>
-				<button
-					type="button"
-					class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-					onclick={() => void load(true)}
-				>
+				<p class="break-words text-[12px]">{structureError}</p>
+				<button type="button" class="btn btn-sm btn-danger" onclick={() => void load(true)}>
 					重试
 				</button>
 			</div>
 			{#if malformedResponse !== undefined}
-				<details class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-					<summary class="cursor-pointer text-xs font-medium text-slate-700">
+				<details class="panel min-w-0 p-3">
+					<summary class="cursor-pointer text-[12px] font-medium text-ink-2">
 						原始响应 JSON（结构异常）
 					</summary>
-					<pre class="mt-2 max-h-96 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-slate-50 p-2 font-mono text-[10px] leading-relaxed text-slate-600">{formatSensorJson(
+					<pre class="panel-sunken num mt-2 max-h-96 overflow-y-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2">{formatSensorJson(
 							malformedResponse
 						)}</pre>
 				</details>
@@ -256,39 +252,31 @@
 		</div>
 	{:else if sensor && health && queue && spool}
 		<!-- Identity -->
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+		<section class="panel min-w-0 p-3">
 			<header class="flex flex-wrap items-center justify-between gap-2">
-				<h2 class="text-sm font-semibold text-slate-900">传感器身份</h2>
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">传感器身份</h2>
 				<div class="flex flex-wrap items-center gap-1.5">
-					<span
-						class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium {health.badge.className}"
-					>
+					<span class="badge {health.badge.className}">
 						{health.badge.label}
 					</span>
 					{#if storageBadge}
-						<span
-							class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium {storageBadge.className}"
-						>
+						<span class="badge {storageBadge.className}">
 							{storageBadge.label}
 						</span>
 					{/if}
 					{#if schemaBadge}
-						<span
-							class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium {schemaBadge.className}"
-						>
+						<span class="badge {schemaBadge.className}">
 							{schemaBadge.label}
 						</span>
 					{/if}
 					{#if eveBadge}
-						<span
-							class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium {eveBadge.className}"
-						>
+						<span class="badge {eveBadge.className}">
 							{eveBadge.label}
 						</span>
 					{/if}
 				</div>
 			</header>
-			<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+			<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 				<SensorStat label="传感器 ID（sensor.id）" value={sensor.id} />
 				<SensorStat label="抓包网卡（interface）" value={sensor.interface || '—'} />
 				<SensorStat label="版本（version）" value={sensor.version} />
@@ -297,28 +285,26 @@
 		</section>
 
 		<!-- Capture -->
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+		<section class="panel min-w-0 p-3">
 			<header class="flex flex-wrap items-center justify-between gap-2">
 				<div class="min-w-0">
-					<h2 class="text-sm font-semibold text-slate-900">采集引擎与 Suricata 计数</h2>
-					<p class="mt-0.5 text-[11px] text-slate-500">
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">采集引擎与 Suricata 计数</h2>
+					<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 						接口 {sensor.capture.interface || '—'} · 模式 {sensor.capture.mode || '—'} ·
 						{#if sensor.capture.stats_at}
-							最近 stats：<span class="font-mono">{formatTimestamp(sensor.capture.stats_at)}</span>
+							最近 stats：<span class="num">{formatTimestamp(sensor.capture.stats_at)}</span>
 						{:else}
 							尚未收到 stats 记录
 						{/if}
 					</p>
 				</div>
 				{#if eveBadge}
-					<span
-						class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium {eveBadge.className}"
-					>
+					<span class="badge {eveBadge.className}">
 						{eveBadge.label}
 					</span>
 				{/if}
 			</header>
-			<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+			<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 				<SensorStat
 					label="Suricata 运行时长（uptime_seconds）"
 					value={formatUptime(sensor.capture.uptime_seconds)}
@@ -356,45 +342,43 @@
 		</section>
 
 		<!-- Ingest -->
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+		<section class="panel min-w-0 p-3">
 			<header class="flex flex-wrap items-center justify-between gap-2">
 				<div class="min-w-0">
-					<h2 class="text-sm font-semibold text-slate-900">EVE → ClickHouse 管线</h2>
-					<p class="mt-0.5 text-[11px] text-slate-500">
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">EVE → ClickHouse 管线</h2>
+					<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 						常驻管线累计计数（自进程启动）· 队列与写盘状态
 					</p>
 				</div>
 				{#if healthyBadge}
-					<span
-						class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium {healthyBadge.className}"
-					>
+					<span class="badge {healthyBadge.className}">
 						{healthyBadge.label}
 					</span>
 				{/if}
 			</header>
 
-			<div class="mt-2 rounded-md border border-slate-200 bg-slate-50 p-2 text-[11px]">
-				<div class="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+			<div class="panel-sunken mt-3 p-2.5 text-[12px]">
+				<div class="flex flex-wrap items-center justify-between gap-1 text-ink-3">
 					<span>队列深度（queue_depth / queue_capacity）</span>
-					<span class="font-mono tabular-nums text-slate-800">
+					<span class="num text-ink">
 						{formatNumber(queue.depth)} / {formatNumber(queue.capacity)} · {formatRatioPercent(
 							queue.ratio
 						)}
 					</span>
 				</div>
-				<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+				<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
 					<div
 						class="h-full rounded-full {queue.ratio !== null && queue.ratio >= 0.8
-							? 'bg-red-500'
+							? 'bg-danger'
 							: queue.ratio !== null && queue.ratio >= 0.5
-								? 'bg-amber-500'
-								: 'bg-sky-500'}"
+								? 'bg-warn'
+								: 'bg-primary'}"
 						style="width: {Math.min(100, Math.max(0, (queue.ratio ?? 0) * 100))}%"
 					></div>
 				</div>
 			</div>
 
-			<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+			<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 				<SensorStat label="EVE 事件总数（events_total）" value={formatNumber(sensor.ingest.events_total)} />
 				<SensorStat label="告警事件（alerts_total）" value={formatNumber(sensor.ingest.alerts_total)} />
 				<SensorStat label="流事件（flows_total）" value={formatNumber(sensor.ingest.flows_total)} />
@@ -445,48 +429,48 @@
 
 		<!-- Spool & storage -->
 		<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
-			<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-				<h2 class="text-sm font-semibold text-slate-900">Spool 目录压力</h2>
-				<p class="mt-0.5 text-[11px] text-slate-500">本地 spool 使用量与丢弃/失败计数</p>
+			<section class="panel min-w-0 p-3">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Spool 目录压力</h2>
+				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">本地 spool 使用量与丢弃/失败计数</p>
 
-				<div class="mt-2 space-y-2 text-[11px]">
+				<div class="mt-3 space-y-2.5 text-[12px]">
 					<div>
-						<div class="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+						<div class="flex flex-wrap items-center justify-between gap-1 text-ink-3">
 							<span>空间占用（bytes / max_bytes）</span>
-							<span class="font-mono tabular-nums text-slate-800">
+							<span class="num text-ink">
 								{formatBytes(sensor.spool.bytes)} / {formatBytes(sensor.spool.max_bytes)} ·
 								{formatRatioPercent(spool.byteRatio)}
 							</span>
 						</div>
-						<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
 							<div
 								class="h-full rounded-full {spool.byteRatio !== null && spool.byteRatio >= 0.8
-									? 'bg-red-500'
-									: 'bg-sky-500'}"
+									? 'bg-danger'
+									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (spool.byteRatio ?? 0) * 100))}%"
 							></div>
 						</div>
 					</div>
 					<div>
-						<div class="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+						<div class="flex flex-wrap items-center justify-between gap-1 text-ink-3">
 							<span>文件数（files / max_files）</span>
-							<span class="font-mono tabular-nums text-slate-800">
+							<span class="num text-ink">
 								{formatNumber(sensor.spool.files)} / {formatNumber(sensor.spool.max_files)} ·
 								{formatRatioPercent(spool.fileRatio)}
 							</span>
 						</div>
-						<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
 							<div
 								class="h-full rounded-full {spool.fileRatio !== null && spool.fileRatio >= 0.8
-									? 'bg-red-500'
-									: 'bg-sky-500'}"
+									? 'bg-danger'
+									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (spool.fileRatio ?? 0) * 100))}%"
 							></div>
 						</div>
 					</div>
 				</div>
 
-				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+				<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
 					<SensorStat
 						label="损坏文件（corrupt_files）"
 						value={formatNumber(sensor.spool.corrupt_files)}
@@ -510,11 +494,11 @@
 				</div>
 			</section>
 
-			<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-				<h2 class="text-sm font-semibold text-slate-900">存储与 PCAP 提取</h2>
-				<p class="mt-0.5 text-[11px] text-slate-500">ClickHouse 连通性与可选 PCAP 服务计数</p>
+			<section class="panel min-w-0 p-3">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">存储与 PCAP 提取</h2>
+				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">ClickHouse 连通性与可选 PCAP 服务计数</p>
 
-				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+				<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
 					<SensorStat
 						label="ClickHouse（storage.clickhouse）"
 						value={sensor.storage.clickhouse}
@@ -537,7 +521,7 @@
 				</div>
 
 				{#if sensor.pcap}
-					<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+					<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
 						<SensorStat label="入队（queued）" value={formatNumber(sensor.pcap.queued)} />
 						<SensorStat
 							label="队列满跳过（queue_full_drops）"
@@ -580,13 +564,13 @@
 			</section>
 		</div>
 
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-			<h2 class="text-sm font-semibold text-slate-900">PCAP 模式、预算与目录占用</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+		<section class="panel min-w-0 p-3">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">PCAP 模式、预算与目录占用</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				来自 GET /api/v1/sensor 的 pcap_policy：有效模式、留存策略、ring/flows 占用与预算
 			</p>
 			{#if sensor.pcap_policy}
-				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+				<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 					<SensorStat
 						label="运行中模式（mode）"
 						value={pcapModeLabel(sensor.pcap_policy.mode)}
@@ -608,11 +592,11 @@
 					/>
 				</div>
 				{#if sensor.pcap_policy.restart_required}
-					<p class="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800">
+					<p class="mt-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
 						运行中 PCAP 策略与已应用配置不一致（mode/目录/ring 文件参数为非热生效项），请重启 sentinel serve 后再刷新；当前占用与 ring 清理仍按运行中 mode 统计。
 					</p>
 				{/if}
-				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+				<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 					<SensorStat
 						label="留存天数（retention_days）"
 						value="{sensor.pcap_policy.retention_days} 天"
@@ -624,54 +608,54 @@
 				</div>
 
 				<div class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
-					<div class="text-[11px]">
-						<div class="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+					<div class="panel-sunken p-2.5 text-[12px]">
+						<div class="flex flex-wrap items-center justify-between gap-1 text-ink-3">
 							<span>flows 空间占用（flows_bytes / flows_max_bytes）</span>
-							<span class="font-mono tabular-nums text-slate-800">
+							<span class="num text-ink">
 								{formatBytes(sensor.pcap_policy.flows_bytes)} / {formatBytes(sensor.pcap_policy.flows_max_bytes)} ·
 								{formatRatioPercent(pcap?.flowsByteRatio ?? null)}
 							</span>
 						</div>
-						<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
 							<div
 								class="h-full rounded-full {pcap?.flowsByteRatio !== null && (pcap?.flowsByteRatio ?? 0) >= 0.8
-									? 'bg-red-500'
-									: 'bg-sky-500'}"
+									? 'bg-danger'
+									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (pcap?.flowsByteRatio ?? 0) * 100))}%"
 							></div>
 						</div>
-						<div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-slate-500">
-							<span>文件数：{formatNumber(sensor.pcap_policy.flows_files)}</span>
-							<span class="font-mono break-all">{sensor.pcap_policy.flows_dir}</span>
+						<div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-ink-3">
+							<span>文件数：<span class="num">{formatNumber(sensor.pcap_policy.flows_files)}</span></span>
+							<span class="num break-all">{sensor.pcap_policy.flows_dir}</span>
 						</div>
 					</div>
 
-					<div class="text-[11px]">
-						<div class="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+					<div class="panel-sunken p-2.5 text-[12px]">
+						<div class="flex flex-wrap items-center justify-between gap-1 text-ink-3">
 							<span>ring 空间占用（ring_bytes / ring_budget_bytes）</span>
-							<span class="font-mono tabular-nums text-slate-800">
+							<span class="num text-ink">
 								{formatBytes(sensor.pcap_policy.ring_bytes)} / {formatBytes(sensor.pcap_policy.ring_budget_bytes)} ·
 								{formatRatioPercent(pcap?.ringByteRatio ?? null)}
 							</span>
 						</div>
-						<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
 							<div
 								class="h-full rounded-full {pcap?.ringByteRatio !== null && (pcap?.ringByteRatio ?? 0) >= 0.8
-									? 'bg-red-500'
-									: 'bg-sky-500'}"
+									? 'bg-danger'
+									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (pcap?.ringByteRatio ?? 0) * 100))}%"
 							></div>
 						</div>
-						<div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-slate-500">
-							<span>文件数：{formatNumber(sensor.pcap_policy.ring_files)}</span>
-							<span>单文件上限：{formatBytes(sensor.pcap_policy.ring_file_bytes)}</span>
-							<span>每 worker 文件数：{formatNumber(sensor.pcap_policy.ring_max_files)}</span>
-							<span class="font-mono break-all">{sensor.pcap_policy.ring_dir}</span>
+						<div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-ink-3">
+							<span>文件数：<span class="num">{formatNumber(sensor.pcap_policy.ring_files)}</span></span>
+							<span>单文件上限：<span class="num">{formatBytes(sensor.pcap_policy.ring_file_bytes)}</span></span>
+							<span>每 worker 文件数：<span class="num">{formatNumber(sensor.pcap_policy.ring_max_files)}</span></span>
+							<span class="num break-all">{sensor.pcap_policy.ring_dir}</span>
 						</div>
 					</div>
 				</div>
 
-				<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+				<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
 					<SensorStat
 						label="单流上限（per_flow_max_bytes）"
 						value={formatBytes(sensor.pcap_policy.per_flow_max_bytes)}
@@ -690,58 +674,58 @@
 					/>
 				</div>
 			{:else}
-				<p class="mt-2 text-xs text-slate-500">后端响应未包含 pcap_policy 字段。</p>
+				<p class="mt-2 text-[12px] text-ink-3">后端响应未包含 pcap_policy 字段。</p>
 			{/if}
 		</section>
 
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-			<h2 class="text-sm font-semibold text-slate-900">指标说明与契约缺口</h2>
-			<ul class="mt-2 space-y-1">
+		<section class="panel-sunken min-w-0 p-3 text-[12px] text-ink-2">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">指标说明与契约缺口</h2>
+			<ul class="mt-2 space-y-1.5">
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">没有瞬时 pps / 带宽 / 丢包率 / EVE 延迟 / 磁盘剩余字段：</strong>
+						<strong class="font-medium text-ink">没有瞬时 pps / 带宽 / 丢包率 / EVE 延迟 / 磁盘剩余字段：</strong>
 						后端暂未提供这些指标；页面上的“平均包速率”由累计 kernel_packets ÷ capture.uptime_seconds 推算，
 						kernel_drops 与 kernel_packets 的比值也基于累计计数器。
 					</span>
 				</li>
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">EVE 延迟：</strong>后端暂未提供延迟字段，仅返回 eve_connected 与统计时间 stats_at。
+						<strong class="font-medium text-ink">EVE 延迟：</strong>后端暂未提供延迟字段，仅返回 eve_connected 与统计时间 stats_at。
 					</span>
 				</li>
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">磁盘：</strong>后端暂未提供磁盘剩余空间，仅返回 spool 的 bytes / max_bytes 与 files / max_files 预算占用。
+						<strong class="font-medium text-ink">磁盘：</strong>后端暂未提供磁盘剩余空间，仅返回 spool 的 bytes / max_bytes 与 files / max_files 预算占用。
 					</span>
 				</li>
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">u64 精度与时间显示：</strong>
+						<strong class="font-medium text-ink">u64 精度与时间显示：</strong>
 						后端 u64 计数器以 JSON number 传输，超过 2^53 时会损失精度（已知技术债，当前计数器通常远低于该值）；
 						无效或空时间戳显示为“—”。
 					</span>
 				</li>
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">原始响应：</strong>以下 JSON 折叠展示 GET /api/v1/sensor 的完整返回，便于核对未知字段。
+						<strong class="font-medium text-ink">原始响应：</strong>以下 JSON 折叠展示 GET /api/v1/sensor 的完整返回，便于核对未知字段。
 					</span>
 				</li>
 			</ul>
 		</section>
 
-		<details class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-			<summary class="cursor-pointer text-xs font-medium text-slate-700">
+		<details class="panel min-w-0 p-3">
+			<summary class="cursor-pointer text-[12px] font-medium text-ink-2">
 				原始响应 JSON（GET /api/v1/sensor）
 			</summary>
-			<pre class="mt-2 max-h-96 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-slate-50 p-2 font-mono text-[10px] leading-relaxed text-slate-600">{formatSensorJson(sensor)}</pre>
+			<pre class="panel-sunken num mt-2 max-h-96 overflow-y-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2">{formatSensorJson(sensor)}</pre>
 		</details>
 	{:else}
-		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+		<div class="panel p-8 text-center text-[12px] text-ink-3">
 			暂无传感器状态，请点击刷新重试
 		</div>
 	{/if}

@@ -13,23 +13,21 @@
 <div class="space-y-4">
 	<header class="flex flex-wrap items-end justify-between gap-2">
 		<div>
-			<h1 class="text-xl font-semibold text-slate-900">{title}</h1>
-			<p class="mt-0.5 text-xs text-slate-500">{description}</p>
+			<h1 class="text-xl leading-7 font-semibold text-ink">{title}</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">{description}</p>
 		</div>
-		<span
-			class="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700 ring-1 ring-amber-200"
-		>
+		<span class="badge border-warn-line bg-warn-bg text-warn">
 			建设中
 		</span>
 	</header>
 
-	<section class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-		<p class="text-sm text-slate-600">此页面为占位，后续切片接入真实数据与操作。</p>
+	<section class="panel p-5">
+		<p class="text-[13px] text-ink-2">此页面为占位，后续切片接入真实数据与操作。</p>
 		{#if details.length > 0}
-			<ul class="mt-3 space-y-1 text-xs text-slate-500">
+			<ul class="mt-3 space-y-1 text-[12px] text-ink-3">
 				{#each details as detail (detail)}
 					<li class="flex gap-2">
-						<span class="text-slate-300">·</span>
+						<span class="text-ink-4">·</span>
 						<span>{detail}</span>
 					</li>
 				{/each}

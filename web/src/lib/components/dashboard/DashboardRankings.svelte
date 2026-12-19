@@ -18,20 +18,20 @@
 </script>
 
 <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-	<section class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm">
+	<section class="panel min-w-0 overflow-hidden">
 		<header class="flex flex-wrap items-start justify-between gap-2 px-3 pb-2 pt-3">
 			<div class="min-w-0">
-				<h2 class="text-sm font-semibold text-slate-900">Top 10 威胁来源</h2>
-				<p class="mt-0.5 text-[11px] text-slate-500">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 10 威胁来源</h2>
+				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 					按告警数排序 · 点击行写入 src_ip 筛选并联动所有模块
 				</p>
 			</div>
 		</header>
 
 		{#if sources.length > 0}
-			<div class="overflow-hidden border-t border-slate-200">
+			<div class="overflow-hidden border-t border-line">
 				<div
-					class="hidden border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 sm:grid sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2"
+					class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2"
 					aria-hidden="true"
 				>
 					<span>源 IP</span>
@@ -39,35 +39,35 @@
 					<span class="text-right">高危数</span>
 					<span class="text-right">最后出现</span>
 				</div>
-				<ul class="divide-y divide-slate-100">
+				<ul class="divide-y divide-line">
 					{#each sources as item (item.src_ip)}
 						<li>
 							<button
 								type="button"
-								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-2 text-left text-xs transition-colors hover:bg-slate-50 sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2"
+								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-sunken sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2 sm:py-0"
 								title="按来源 IP {item.src_ip} 筛选（写入 src_ip，所有模块同步刷新）"
 								onclick={() => onSourceClick(item)}
 							>
 								<span class="min-w-0">
-									<span class="block text-[10px] text-slate-400 sm:hidden">源 IP</span>
-									<span class="break-all font-mono text-[11px] text-slate-800">
+									<span class="block text-[11px] text-ink-3 sm:hidden">源 IP</span>
+									<span class="num block truncate text-[12px] text-ink">
 										{item.src_ip}
 									</span>
 								</span>
-								<span class="text-right sm:text-right">
-									<span class="block text-[10px] text-slate-400 sm:hidden">告警数</span>
-									<span class="font-mono tabular-nums text-slate-800">
+								<span class="text-right">
+									<span class="block text-[11px] text-ink-3 sm:hidden">告警数</span>
+									<span class="num text-ink">
 										{formatNumber(item.alert_count)}
 									</span>
 								</span>
-								<span class="text-[11px] sm:text-right">
-									<span class="block text-[10px] text-slate-400 sm:hidden">高危数</span>
-									<span class="font-mono tabular-nums text-red-600">
+								<span class="text-right">
+									<span class="block text-[11px] text-ink-3 sm:hidden">高危数</span>
+									<span class="num text-danger">
 										{formatNumber(item.high_count)}
 									</span>
 								</span>
-								<span class="font-mono text-[10px] text-slate-500 sm:text-right">
-									<span class="block text-slate-400 sm:hidden">最后出现</span>
+								<span class="num text-[12px] text-ink-3 sm:text-right">
+									<span class="block font-sans text-[11px] sm:hidden">最后出现</span>
 									{formatDashboardTime(item.last_seen)}
 								</span>
 							</button>
@@ -76,54 +76,59 @@
 				</ul>
 			</div>
 		{:else}
-			<div class="border-t border-slate-100 px-3 py-8 text-center text-xs text-slate-500">
+			<div class="border-t border-line px-3 py-8 text-center text-[12px] text-ink-3">
 				当前窗口暂无来源排行
 			</div>
 		{/if}
 	</section>
 
-	<section class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm">
+	<section class="panel min-w-0 overflow-hidden">
 		<header class="flex flex-wrap items-start justify-between gap-2 px-3 pb-2 pt-3">
 			<div class="min-w-0">
-				<h2 class="text-sm font-semibold text-slate-900">Top 10 受害目标</h2>
-				<p class="mt-0.5 text-[11px] text-slate-500">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 10 受害目标</h2>
+				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 					目标 IP:端口与资产组 · 点击行写入 dst_ip + dst_port 筛选并联动所有模块
 				</p>
 			</div>
 		</header>
 
 		{#if targets.length > 0}
-			<div class="overflow-hidden border-t border-slate-200">
+			<div class="overflow-hidden border-t border-line">
 				<div
-					class="hidden border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2"
+					class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2"
 					aria-hidden="true"
 				>
 					<span>目标 IP:端口</span>
 					<span>资产组</span>
 					<span class="text-right">告警数</span>
 				</div>
-				<ul class="divide-y divide-slate-100">
+				<ul class="divide-y divide-line">
 					{#each targets as item (`${item.dst_ip}:${item.dst_port}`)}
 						<li>
 							<button
 								type="button"
-								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-2 text-left text-xs transition-colors hover:bg-slate-50 sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2"
+								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-sunken sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2 sm:py-0"
 								title="按目标 {formatHostPort(item.dst_ip, item.dst_port)} 筛选（写入 dst_ip 与 dst_port，所有模块同步刷新）"
 								onclick={() => onTargetClick(item)}
 							>
 								<span class="min-w-0">
-									<span class="block text-[10px] text-slate-400 sm:hidden">目标 IP:端口</span>
-									<span class="break-all font-mono text-[11px] text-slate-800">
+									<span class="block text-[11px] text-ink-3 sm:hidden">目标 IP:端口</span>
+									<span class="num block truncate text-[12px] text-ink">
 										{formatHostPort(item.dst_ip, item.dst_port)}
 									</span>
 								</span>
-								<span class="text-[11px] text-slate-600">
-									<span class="block text-[10px] text-slate-400 sm:hidden">资产组</span>
-									<span class="break-words">{formatAssetGroup(item.asset_group)}</span>
+								<span class="min-w-0 text-ink-2">
+									<span class="block text-[11px] text-ink-3 sm:hidden">资产组</span>
+									<span
+										class="block truncate"
+										title={formatAssetGroup(item.asset_group)}
+									>
+										{formatAssetGroup(item.asset_group)}
+									</span>
 								</span>
 								<span class="text-right">
-									<span class="block text-[10px] text-slate-400 sm:hidden">告警数</span>
-									<span class="font-mono tabular-nums text-slate-800">
+									<span class="block text-[11px] text-ink-3 sm:hidden">告警数</span>
+									<span class="num text-ink">
 										{formatNumber(item.alert_count)}
 									</span>
 								</span>
@@ -133,7 +138,7 @@
 				</ul>
 			</div>
 		{:else}
-			<div class="border-t border-slate-100 px-3 py-8 text-center text-xs text-slate-500">
+			<div class="border-t border-line px-3 py-8 text-center text-[12px] text-ink-3">
 				当前窗口暂无受害目标排行
 			</div>
 		{/if}

@@ -274,26 +274,26 @@
 	<title>事件 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-3">
-	<header class="flex flex-wrap items-start justify-between gap-2">
+<div class="space-y-4">
+	<header class="flex flex-wrap items-start justify-between gap-3">
 		<div class="min-w-0">
-			<h1 class="text-xl font-semibold text-slate-900">事件</h1>
-			<p class="mt-0.5 text-xs text-slate-500">
+			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">事件</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				DNS / TLS / HTTP 应用层事件 · 数据源 GET /api/v1/events/&#123;event_type&#125; · 支持顶层统一检索或下方精确筛选
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
-			<span class="rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-500 ring-1 ring-slate-200">
-				已加载 {formatNumber(events.length)} 条
+			<span class="badge border-line bg-surface text-ink-3">
+				已加载 <span class="num ml-1 text-ink-2">{formatNumber(events.length)}</span> 条
 			</span>
 			{#if activeCount > 0}
-				<span class="rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200">
+				<span class="badge border-primary-line bg-primary-tint text-primary">
 					已启用 {activeCount} 项筛选
 				</span>
 			{/if}
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				class="btn btn-md btn-secondary"
 				onclick={refresh}
 				disabled={loading || filterError !== null}
 			>
@@ -302,32 +302,30 @@
 		</div>
 	</header>
 
-	<div class="flex flex-wrap items-center gap-1" role="tablist" aria-label="事件类型">
+	<div class="flex flex-wrap items-center gap-x-3 border-b border-line" role="tablist" aria-label="事件类型">
 		{#each EVENT_KINDS as option (option)}
 			<button
 				type="button"
 				role="tab"
 				aria-selected={kind === option}
-				class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors {kind === option
-					? 'bg-sky-600 text-white'
-					: 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}"
+				class="tab {kind === option ? 'tab-active' : ''}"
 				onclick={() => selectKind(option)}
 			>
 				{EVENT_KIND_LABELS[option]}
 			</button>
 		{/each}
-		<span class="ml-1 text-[11px] text-slate-400">
+		<span class="px-1 text-[11px] leading-snug text-ink-3">
 			当前：{eventKindLabel(kind)} · 切换类型保留筛选条件并写入 URL 的 type 参数
 		</span>
 	</div>
 
-	<section class="space-y-2 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-		<div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-			<span class="text-slate-500">时间：</span>
+	<section class="panel-sunken space-y-3 p-3">
+		<div class="flex flex-wrap items-center gap-1.5 text-[12px]">
+			<span class="text-ink-3">时间：</span>
 			{#each timePresets as preset (preset.hours)}
 				<button
 					type="button"
-					class="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-slate-600 transition-colors hover:bg-slate-100"
+					class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
 					onclick={() => setTimePreset(preset.hours)}
 				>
 					{preset.label}
@@ -335,130 +333,132 @@
 			{/each}
 			<button
 				type="button"
-				class="rounded-md border border-slate-200 bg-white px-2 py-1 text-slate-500 transition-colors hover:bg-slate-50"
+				class="btn btn-sm border border-line bg-surface text-ink-3 hover:bg-sunken"
 				onclick={clearTimeRange}
 			>
 				清除时间
 			</button>
-			<span class="ml-1 text-slate-400">时间按 RFC 3339 严格校验（本地输入自动转 UTC）</span>
+			<span class="ml-1 text-[11px] leading-snug text-ink-3">
+				时间按 RFC 3339 严格校验（本地输入自动转 UTC）
+			</span>
 		</div>
 		<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">开始时间（from）</span>
+			<label class="block min-w-0">
+				<span class="field-label">开始时间（from）</span>
 				<input
 					type="datetime-local"
 					step="1"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					value={rfc3339ToLocalInput(draft.from)}
 					onchange={(event) => onDateFilterChange('from', event)}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">结束时间（to，不含）</span>
+			<label class="block min-w-0">
+				<span class="field-label">结束时间（to，不含）</span>
 				<input
 					type="datetime-local"
 					step="1"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					value={rfc3339ToLocalInput(draft.to)}
 					onchange={(event) => onDateFilterChange('to', event)}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">传感器（sensor_id）</span>
+			<label class="block min-w-0">
+				<span class="field-label">传感器（sensor_id）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input mt-1 min-w-0"
 					placeholder="sensor_id"
 					value={draft.sensor_id}
 					oninput={(event) => onTextFilterInput('sensor_id', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">流 ID（flow_id）</span>
+			<label class="block min-w-0">
+				<span class="field-label">流 ID（flow_id）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="十进制 u64 字符串"
 					value={draft.flow_id}
 					oninput={(event) => onTextFilterInput('flow_id', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">域名（domain：query / SNI / Host）</span>
+			<label class="block min-w-0">
+				<span class="field-label">域名（domain：query / SNI / Host）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="如 example.com（大小写不敏感）"
 					value={draft.domain}
 					oninput={(event) => onTextFilterInput('domain', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">任意 IP（ip，源或目标）</span>
+			<label class="block min-w-0">
+				<span class="field-label">任意 IP（ip，源或目标）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="如 10.0.0.5 或 2001:db8::1"
 					value={draft.ip}
 					oninput={(event) => onTextFilterInput('ip', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">源 IP（src_ip）</span>
+			<label class="block min-w-0">
+				<span class="field-label">源 IP（src_ip）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="如 10.0.0.5"
 					value={draft.src_ip}
 					oninput={(event) => onTextFilterInput('src_ip', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">目标 IP（dst_ip）</span>
+			<label class="block min-w-0">
+				<span class="field-label">目标 IP（dst_ip）</span>
 				<input
 					type="text"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="如 10.0.0.10"
 					value={draft.dst_ip}
 					oninput={(event) => onTextFilterInput('dst_ip', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">任意端口（port，0-65535）</span>
+			<label class="block min-w-0">
+				<span class="field-label">任意端口（port，0-65535）</span>
 				<input
 					type="text"
 					inputmode="numeric"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="源或目标端口"
 					value={draft.port}
 					oninput={(event) => onTextFilterInput('port', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">源端口（src_port）</span>
+			<label class="block min-w-0">
+				<span class="field-label">源端口（src_port）</span>
 				<input
 					type="text"
 					inputmode="numeric"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="0-65535"
 					value={draft.src_port}
 					oninput={(event) => onTextFilterInput('src_port', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
-			<label class="block min-w-0 text-xs">
-				<span class="text-slate-500">目标端口（dst_port）</span>
+			<label class="block min-w-0">
+				<span class="field-label">目标端口（dst_port）</span>
 				<input
 					type="text"
 					inputmode="numeric"
-					class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input num mt-1 min-w-0"
 					placeholder="0-65535"
 					value={draft.dst_port}
 					oninput={(event) => onTextFilterInput('dst_port', event)}
@@ -467,72 +467,52 @@
 			</label>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
-			<button
-				type="button"
-				class="rounded-md bg-sky-600 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-sky-700"
-				onclick={applyNow}
-			>
-				应用筛选
-			</button>
-			<button
-				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50"
-				onclick={resetFilters}
-			>
-				重置筛选
-			</button>
-			<span class="text-[11px] text-slate-400">筛选条件同步到 URL，可刷新、收藏与分享</span>
+			<button type="button" class="btn btn-md btn-primary" onclick={applyNow}>应用筛选</button>
+			<button type="button" class="btn btn-md btn-secondary" onclick={resetFilters}>重置筛选</button>
+			<span class="text-[11px] leading-snug text-ink-3">筛选条件同步到 URL，可刷新、收藏与分享</span>
 		</div>
 	</section>
 
 	{#if filterError}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">筛选条件无效</p>
-			<p class="mt-1 break-words text-xs text-red-700">{filterError}</p>
-			<button
-				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-				onclick={resetFilters}
-			>
+			<p class="mt-1 break-words text-[12px]">{filterError}</p>
+			<button type="button" class="btn btn-sm btn-danger mt-3" onclick={resetFilters}>
 				清除筛选并重试
 			</button>
 		</div>
 	{:else if loading}
 		<div class="space-y-2" aria-busy="true">
 			{#each [0, 1, 2, 3, 4] as slot (slot)}
-				<div class="h-16 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+				<div class="h-14 animate-pulse rounded-md border border-line bg-sunken"></div>
 			{/each}
-			<p class="text-xs text-slate-500">正在加载事件…</p>
+			<p class="text-[12px] text-ink-3">正在加载事件…</p>
 		</div>
 	{:else if firstLoadError}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">事件加载失败</p>
-			<p class="mt-1 break-words text-xs text-red-700">{firstLoadError}</p>
-			<button
-				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-				onclick={refresh}
-			>
-				重试
-			</button>
+			<p class="mt-1 break-words text-[12px]">{firstLoadError}</p>
+			<button type="button" class="btn btn-sm btn-danger mt-3" onclick={refresh}>重试</button>
 		</div>
 	{:else if events.length === 0}
-		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+		<div class="panel p-8 text-center text-[12px] text-ink-3">
 			<p>没有匹配的 {eventKindLabel(kind)} 事件</p>
 			{#if activeCount > 0}
-				<button
-					type="button"
-					class="mt-3 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50"
-					onclick={resetFilters}
-				>
+				<button type="button" class="btn btn-md btn-secondary mt-3" onclick={resetFilters}>
 					清除筛选
 				</button>
 			{/if}
 		</div>
 	{:else}
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm">
+		<section class="panel min-w-0 overflow-hidden">
 			<div
-				class="hidden border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 lg:grid lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-center lg:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
 				<span>时间</span>
@@ -542,49 +522,49 @@
 				<span>{nameLabel}</span>
 				<span>操作</span>
 			</div>
-			<ul class="divide-y divide-slate-100">
+			<ul class="divide-y divide-line">
 				{#each events as event (eventKey(kind, event))}
 					{@const name = eventNameValue(kind, event)}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-xs lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-start lg:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-10 lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-start lg:gap-2"
 					>
-						<div class="min-w-0 lg:text-[11px]">
-							<span class="block text-[10px] text-slate-400 lg:hidden">时间</span>
-							<span class="font-mono break-words text-slate-700">{formatTimestamp(event.ts)}</span>
+						<div class="min-w-0">
+							<span class="block text-[11px] text-ink-3 lg:hidden">时间</span>
+							<span class="num break-words text-ink-2">{formatTimestamp(event.ts)}</span>
 						</div>
-						<div class="min-w-0 lg:text-[11px]">
-							<span class="block text-[10px] text-slate-400 lg:hidden">传感器 / flow_id</span>
-							<span class="block truncate text-slate-700" title={event.sensor_id}>{event.sensor_id}</span>
-							<span class="block break-all font-mono text-[10px] text-slate-400" title={event.flow_id}>
+						<div class="min-w-0">
+							<span class="block text-[11px] text-ink-3 lg:hidden">传感器 / flow_id</span>
+							<span class="block truncate text-ink" title={event.sensor_id}>{event.sensor_id}</span>
+							<span class="block break-all font-mono text-[11px] text-ink-3" title={event.flow_id}>
 								{formatFlowId(event.flow_id)}
 							</span>
 						</div>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
-							<span class="block text-[10px] text-slate-400 lg:hidden">源 → 目标</span>
-							<span class="block break-all font-mono text-[11px] text-slate-800">
+							<span class="block text-[11px] text-ink-3 lg:hidden">源 → 目标</span>
+							<span class="num block break-all text-[12px] text-ink">
 								{event.src_ip}:{event.src_port} → {event.dest_ip}:{event.dest_port}
 							</span>
 						</div>
-						<div class="min-w-0 lg:text-[11px]">
-							<span class="block text-[10px] text-slate-400 lg:hidden">协议</span>
-							<span class="text-slate-700">{trafficProtocolLabel(event)}</span>
+						<div class="min-w-0">
+							<span class="block text-[11px] text-ink-3 lg:hidden">协议</span>
+							<span class="text-ink-2">{trafficProtocolLabel(event)}</span>
 						</div>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
-							<span class="block text-[10px] text-slate-400 lg:hidden">{name.label}</span>
-							<span class="block break-all text-[11px] font-medium text-slate-800">{name.value}</span>
-							<span class="block break-all text-[10px] text-slate-500">{name.detail}</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">{name.label}</span>
+							<span class="block break-all text-[12px] font-medium text-ink">{name.value}</span>
+							<span class="block break-all text-[11px] text-ink-3">{name.detail}</span>
 							{#if kind === 'dns' && event.answers && event.answers.length > 0}
-								<span class="mt-0.5 block break-all font-mono text-[10px] text-slate-400">
+								<span class="mt-0.5 block break-all font-mono text-[11px] text-ink-3">
 									应答：{event.answers.join(', ')}
 								</span>
 							{/if}
 							{#if kind === 'tls' && (event.subject || event.issuer)}
-								<span class="mt-0.5 block break-all text-[10px] text-slate-400">
+								<span class="mt-0.5 block break-all text-[11px] text-ink-3">
 									{event.subject || '—'} / {event.issuer || '—'}
 								</span>
 							{/if}
 							{#if kind === 'http' && event.user_agent}
-								<span class="mt-0.5 block break-all text-[10px] text-slate-400">
+								<span class="mt-0.5 block break-all text-[11px] text-ink-3">
 									UA：{event.user_agent}
 								</span>
 							{/if}
@@ -593,7 +573,7 @@
 							<!-- eslint-disable svelte/no-navigation-without-resolve -->
 							<a
 								href={alertHref(event)}
-								class="inline-flex rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-50"
+								class="btn btn-sm btn-secondary text-primary"
 								title="按源/目标 IP、目标端口与传感器筛选告警"
 							>
 								查看告警
@@ -607,13 +587,13 @@
 
 		{#if loadMoreError}
 			<div
-				class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+				class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
 				role="alert"
 			>
 				<span class="min-w-0 break-words">加载更多失败：{loadMoreError}</span>
 				<button
 					type="button"
-					class="shrink-0 rounded border border-current px-2 py-0.5 text-[11px] font-medium"
+					class="btn btn-sm btn-danger shrink-0"
 					onclick={() => void loadMore()}
 					disabled={loadingMore}
 				>
@@ -626,7 +606,7 @@
 			<div class="flex justify-center">
 				<button
 					type="button"
-					class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60"
+					class="btn btn-md btn-secondary"
 					onclick={() => void loadMore()}
 					disabled={loadingMore}
 				>

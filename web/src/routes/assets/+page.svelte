@@ -36,6 +36,7 @@
 	import AssetForm from '$lib/components/assets/AssetForm.svelte';
 	import AssetNetworks from '$lib/components/assets/AssetNetworks.svelte';
 	import AssetProfilePanel from '$lib/components/assets/AssetProfilePanel.svelte';
+	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatNumber } from '$lib/utils/format';
 
 	interface EditorState {
@@ -361,21 +362,21 @@
 	<title>资产 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-3">
+<div class="space-y-4">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h1 class="text-xl font-semibold text-slate-900">资产管理</h1>
-			<p class="mt-0.5 text-xs text-slate-500">
+			<h1 class="text-xl leading-7 font-semibold text-ink">资产管理</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				资产清单与网段 · 按 (name, id) 排序 · GET /api/v1/assets（keyset 分页与搜索）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
-			<span class="text-xs text-slate-500">
-				本页 {formatNumber(assets.length)} 个资产{hasNext ? ' · 还有下一页' : ''}
+			<span class="text-[12px] text-ink-3">
+				本页 <span class="num">{formatNumber(assets.length)}</span> 个资产{hasNext ? ' · 还有下一页' : ''}
 			</span>
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				class="btn btn-md btn-secondary"
 				onclick={manualRefresh}
 				disabled={loading || refreshing || paramError !== null}
 			>
@@ -383,7 +384,7 @@
 			</button>
 			<button
 				type="button"
-				class="rounded-md bg-sky-600 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+				class="btn btn-md btn-primary"
 				onclick={openCreate}
 				disabled={writeDisabled}
 				title={!canWrite
@@ -398,23 +399,25 @@
 	</header>
 
 	<form
-		class="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+		class="panel flex flex-wrap items-end gap-2 px-3 py-2.5"
 		onsubmit={(event) => submitSearch(event)}
 	>
-		<label class="min-w-0 flex-1 text-[11px] text-slate-500">
-			<span>搜索资产（名称 / 分组 / 负责人 / 标签 / 描述 / 网段，不区分大小写）</span>
+		<label class="block min-w-[220px] flex-1">
+			<span class="field-label">
+				搜索资产（名称 / 分组 / 负责人 / 标签 / 描述 / 网段，不区分大小写）
+			</span>
 			<input
 				type="search"
-				class="mt-1 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				class="input mt-1 min-w-0"
 				placeholder="输入关键词后回车或点搜索"
 				bind:value={searchInput}
 				disabled={loading || refreshing}
 			/>
 		</label>
-		<label class="text-[11px] text-slate-500">
-			<span>每页数量</span>
+		<label class="block">
+			<span class="field-label">每页数量</span>
 			<select
-				class="mt-1 block rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-sky-500"
+				class="input num mt-1 w-auto"
 				value={query.limit}
 				onchange={(event) => changeLimit(event.currentTarget.value)}
 				disabled={loading || refreshing}
@@ -426,7 +429,7 @@
 		</label>
 		<button
 			type="submit"
-			class="rounded-md bg-sky-600 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+			class="btn btn-md btn-primary"
 			disabled={loading || refreshing}
 		>
 			搜索
@@ -434,7 +437,7 @@
 		{#if query.q || searchInput.trim()}
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				class="btn btn-md btn-secondary"
 				onclick={clearSearch}
 				disabled={loading || refreshing}
 			>
@@ -444,22 +447,22 @@
 	</form>
 
 	{#if !canWrite}
-		<p class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+		<p class="panel-sunken px-3 py-2 text-[12px] text-ink-2">
 			{readOnlyMessage}
 		</p>
 	{/if}
 
 	{#if actionError || actionNotice}
 		<div
-			class="flex flex-wrap items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs {actionError
-				? 'border-red-200 bg-red-50 text-red-700'
-				: 'border-emerald-200 bg-emerald-50 text-emerald-700'}"
+			class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-l-[3px] px-3 py-2 text-[12px] {actionError
+				? 'border-danger-line border-l-danger bg-danger-bg text-danger'
+				: 'border-ok-line border-l-ok bg-ok-bg text-ok'}"
 			role={actionError ? 'alert' : 'status'}
 		>
 			<span class="min-w-0 break-words">{actionError ?? actionNotice}</span>
 			<button
 				type="button"
-				class="shrink-0 rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+				class="btn btn-sm btn-secondary shrink-0"
 				onclick={() => {
 					actionError = null;
 					actionNotice = null;
@@ -484,16 +487,16 @@
 
 	{#if !loading && !paramError && !(loadError && assets.length === 0)}
 		<div
-			class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-600"
+			class="panel flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[12px] text-ink-2"
 		>
-			<span>
+			<span class="num">
 				第 {formatNumber(pageNumber)} 页 · 本页 {formatNumber(assets.length)} 个资产
 				{#if query.q}· 搜索：{query.q}{/if}
 			</span>
-			<span class="flex items-center gap-1">
+			<span class="flex items-center gap-1.5">
 				<button
 					type="button"
-					class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+					class="btn btn-sm btn-secondary"
 					onclick={goPrev}
 					disabled={!hasPrev || loading || refreshing}
 				>
@@ -501,7 +504,7 @@
 				</button>
 				<button
 					type="button"
-					class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+					class="btn btn-sm btn-secondary"
 					onclick={goNext}
 					disabled={!hasNext || loading || refreshing}
 				>
@@ -512,12 +515,15 @@
 	{/if}
 
 	{#if paramError}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">列表参数无效</p>
-			<p class="mt-1 break-words text-xs text-red-700">{paramError}</p>
+			<p class="break-words text-[12px]">{paramError}</p>
 			<button
 				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
+				class="btn btn-sm btn-danger"
 				onclick={resetToDefault}
 			>
 				重置筛选
@@ -527,30 +533,33 @@
 		<div class="space-y-3" aria-busy="true">
 			<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
 				{#each [0, 1] as slot (slot)}
-					<div class="h-48 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+					<div class="h-48 animate-pulse rounded-md border border-line bg-sunken"></div>
 				{/each}
 			</div>
-			<p class="text-xs text-slate-500">正在加载资产…</p>
+			<p class="text-[12px] text-ink-3">正在加载资产…</p>
 		</div>
 	{:else if loadError && assets.length === 0}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">资产列表加载失败</p>
-			<p class="mt-1 break-words text-xs text-red-700">{loadError}</p>
+			<p class="break-words text-[12px]">{loadError}</p>
 			<button
 				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
+				class="btn btn-sm btn-danger"
 				onclick={() => void load(true)}
 			>
 				重试
 			</button>
 		</div>
 	{:else if assets.length === 0}
-		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+		<div class="panel p-8 text-center text-[12px] text-ink-3">
 			{#if query.q}
 				<p>没有匹配「{query.q}」的资产。</p>
 				<button
 					type="button"
-					class="mt-2 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+					class="btn btn-sm btn-secondary mt-2"
 					onclick={clearSearch}
 				>
 					清空搜索
@@ -572,35 +581,31 @@
 				{@const typeCriticality = criticalityMeta(asset.criticality)}
 				{@const profileOpen = profileAssetId === asset.id}
 				<article
-					class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm {profileOpen
+					class="panel min-w-0 p-4 transition-colors duration-150 {profileOpen
 						? 'xl:col-span-2'
 						: ''}"
 				>
-					<header class="flex flex-wrap items-start justify-between gap-2 px-3 py-2">
+					<header class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
 							<div class="flex flex-wrap items-center gap-1.5">
-								<h2 class="min-w-0 break-all text-sm font-semibold text-slate-900">
+								<h2 class="min-w-0 break-all text-[15px] leading-6 font-semibold text-ink">
 									{asset.name}
 								</h2>
-								<span
-									class="inline-flex rounded-full bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-sky-200"
-								>
+								<span class="badge border-primary-line bg-primary-tint text-primary">
 									{assetTypeLabel(asset.asset_type)}
-									<span class="ml-1 font-mono text-[9px] text-sky-500">{asset.asset_type}</span>
+									<span class="num ml-1 text-[11px] opacity-70">{asset.asset_type}</span>
 								</span>
-								<span
-									class="inline-flex rounded-full px-1.5 py-0.5 text-[10px] font-medium {typeCriticality.className}"
-								>
+								<span class="badge {typeCriticality.className}">
 									关键级别：{typeCriticality.label}
-									<span class="ml-1 font-mono text-[9px] opacity-70">{asset.criticality}</span>
+									<span class="num ml-1 text-[11px] opacity-70">{asset.criticality}</span>
 								</span>
 							</div>
-							<p class="mt-0.5 break-all font-mono text-[10px] text-slate-400">id: {asset.id}</p>
+							<p class="num mt-1 break-all text-[11px] text-ink-3">id: {asset.id}</p>
 						</div>
 						<div class="flex shrink-0 flex-wrap items-center gap-1">
 							<button
 								type="button"
-								class="rounded border border-sky-200 bg-white px-2 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-50"
+								class="btn btn-sm btn-secondary"
 								onclick={() => toggleProfile(asset.id)}
 								title="查看资产画像"
 							>
@@ -608,7 +613,7 @@
 							</button>
 							<button
 								type="button"
-								class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+								class="btn btn-sm btn-ghost"
 								onclick={() => openEdit(asset)}
 								disabled={writeDisabled}
 								title={!canWrite
@@ -621,7 +626,7 @@
 							</button>
 							<button
 								type="button"
-								class="rounded border border-red-200 bg-white px-2 py-0.5 text-[11px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+								class="btn btn-sm btn-ghost text-danger hover:bg-danger-bg"
 								onclick={() => {
 									if (writeDisabled) return;
 									pendingDeleteId = asset.id;
@@ -640,64 +645,34 @@
 						</div>
 					</header>
 
-					{#if pendingDeleteId === asset.id}
-						<div
-							class="mx-3 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-700"
-							role="alertdialog"
-							aria-label="确认删除资产"
-						>
-							<span class="min-w-0 break-words">
-								确认删除资产「{asset.name}」及其 {asset.networks.length} 个网段？此操作不可撤销。
-							</span>
-							<span class="flex shrink-0 gap-1">
-								<button
-									type="button"
-									class="rounded bg-red-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
-									onclick={() => void confirmDelete(asset)}
-									disabled={mutationBusy}
-								>
-									{deletingId === asset.id ? '删除中…' : '确认删除'}
-								</button>
-								<button
-									type="button"
-									class="rounded border border-red-300 bg-white px-2 py-0.5 text-[10px] font-medium text-red-700 hover:bg-red-100"
-									onclick={() => (pendingDeleteId = null)}
-									disabled={deletingId !== null}
-								>
-									取消
-								</button>
-							</span>
-						</div>
-					{/if}
-
-					<dl class="grid grid-cols-1 gap-x-3 gap-y-1.5 px-3 pb-2 text-[11px] sm:grid-cols-2">
+					<dl class="mt-3 grid grid-cols-1 gap-x-4 gap-y-2 text-[12px] sm:grid-cols-2">
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">分组（group）</dt>
-							<dd class="break-words text-slate-700">{asset.group || '—'}</dd>
+							<dt class="text-[11px] text-ink-3">分组（group）</dt>
+							<dd class="break-words text-ink-2">{asset.group || '—'}</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">负责人（owner）</dt>
-							<dd class="break-words text-slate-700">{asset.owner || '—'}</dd>
+							<dt class="text-[11px] text-ink-3">负责人（owner）</dt>
+							<dd class="break-words text-ink-2">{asset.owner || '—'}</dd>
 						</div>
 						<div class="min-w-0 sm:col-span-2">
-							<dt class="text-[10px] text-slate-400">标签（tags）</dt>
+							<dt class="text-[11px] text-ink-3">标签（tags）</dt>
 							<dd class="mt-0.5 flex flex-wrap gap-1">
 								{#if asset.tags.length > 0}
 									{#each asset.tags as tag (tag)}
 										<span
-											class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200"
+											class="inline-flex items-center rounded-sm border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-ink-2"
 										>
 											{tag}
 										</span>
 									{/each}
 								{:else}
-									<span class="text-slate-400">—</span>
+									<span class="text-ink-3">—</span>
 								{/if}
 							</dd>
 						</div>
 						<div class="min-w-0 sm:col-span-2">
-							<dt class="text-[10px] text-slate-400">描述（description）</dt>
-							<dd class="break-words text-slate-700">{asset.description || '—'}</dd>
+							<dt class="text-[11px] text-ink-3">描述（description）</dt>
+							<dd class="break-words text-ink-2">{asset.description || '—'}</dd>
 						</div>
 					</dl>
 
@@ -714,6 +689,45 @@
 						onBusyChange={(busy) => setNetworkBusy(asset.id, busy)}
 						onChanged={refreshAfterNetworkChange}
 					/>
+
+					{#if pendingDeleteId === asset.id}
+						<div
+							class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+							role="alertdialog"
+							aria-modal="true"
+							aria-label="确认删除资产"
+							use:dialogFocus={{
+								onCancel: () => {
+									if (deletingId === null) pendingDeleteId = null;
+								}
+							}}
+						>
+							<div class="dialog-panel w-full max-w-[440px] p-4">
+								<h3 class="text-[15px] leading-snug font-semibold text-ink">确认删除资产</h3>
+								<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+									确认删除资产「{asset.name}」及其 {asset.networks.length} 个网段？此操作不可撤销。
+								</p>
+								<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+									<button
+										type="button"
+										class="btn btn-md btn-secondary"
+										onclick={() => (pendingDeleteId = null)}
+										disabled={deletingId !== null}
+									>
+										取消
+									</button>
+									<button
+										type="button"
+										class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+										onclick={() => void confirmDelete(asset)}
+										disabled={mutationBusy}
+									>
+										{deletingId === asset.id ? '删除中…' : '确认删除'}
+									</button>
+								</div>
+							</div>
+						</div>
+					{/if}
 				</article>
 			{/each}
 		</div>

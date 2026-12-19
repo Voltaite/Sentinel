@@ -69,20 +69,22 @@
 	}
 </script>
 
-<div class="flex min-h-screen flex-col bg-slate-100 text-slate-900">
-	<header class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-		<div class="flex h-auto min-h-12 flex-wrap items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-4">
+<div class="flex min-h-screen flex-col bg-canvas text-ink">
+	<header class="sticky top-0 z-30 border-b border-line bg-surface">
+		<div
+			class="flex min-h-[52px] flex-wrap items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-4"
+		>
 			<a href={resolve('/alerts')} class="flex shrink-0 items-center gap-2">
 				<span
-					class="inline-flex h-6 w-6 items-center justify-center rounded bg-sky-600 text-[11px] font-bold text-white"
+					class="inline-flex h-6 w-6 items-center justify-center rounded-sm bg-primary text-[11px] font-bold text-on-primary"
 					> S</span
 				>
-				<span class="text-sm font-semibold tracking-tight text-slate-900">Sentinel</span>
-				<span class="hidden text-[11px] text-slate-400 xl:inline">安全驾驶舱</span>
+				<span class="text-sm font-semibold tracking-tight text-ink">Sentinel</span>
+				<span class="hidden text-[11px] text-ink-4 xl:inline">安全驾驶舱</span>
 			</a>
 
 			<form
-				class="order-3 flex min-w-0 basis-full items-center gap-1.5 sm:order-none sm:flex-1 sm:basis-auto lg:mx-auto lg:max-w-xl"
+				class="order-3 flex min-w-0 basis-full items-center gap-1.5 sm:order-none sm:flex-1 sm:basis-auto lg:mx-auto lg:max-w-md"
 				role="search"
 				onsubmit={handleSearchSubmit}
 			>
@@ -90,7 +92,7 @@
 				<input
 					id="global-search"
 					type="search"
-					class="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input min-w-0 flex-1 bg-sunken focus:bg-surface"
 					placeholder="统一检索：IP / 端口 / 域名 / IP 端口 / IP>端口 / IP:端口"
 					title="支持 IP、端口、域名、IP 端口、IP>端口（如 10.0.0.1>443）、IP:端口（如 10.0.0.1:443）"
 					autocomplete="off"
@@ -100,11 +102,7 @@
 						if (searchError) searchError = null;
 					}}
 				/>
-				<button
-					type="submit"
-					class="shrink-0 rounded-md bg-sky-600 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:opacity-60"
-					disabled={searching}
-				>
+				<button type="submit" class="btn btn-primary btn-md shrink-0" disabled={searching}>
 					{searching ? '跳转中…' : '检索'}
 				</button>
 			</form>
@@ -112,28 +110,24 @@
 			<div class="ml-auto flex min-w-0 items-center gap-2">
 				{#if $sessionStore.user}
 					{#if $sessionStore.user.auth === 'anonymous'}
-						<span
-							class="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 ring-1 ring-slate-200"
-						>
+						<span class="badge border-line bg-sunken text-ink-3">
 							开放模式 · 匿名
 						</span>
 					{:else}
-						<span class="hidden max-w-32 truncate text-xs font-medium text-slate-700 sm:inline">
+						<span class="hidden max-w-32 truncate text-xs font-medium text-ink-2 sm:inline">
 							{$sessionStore.user.username}
 						</span>
-						<span
-							class="rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200"
-						>
+						<span class="badge border-primary-line bg-primary-tint text-primary">
 							{roleLabels[$sessionStore.user.effective_role]}
 						</span>
 						{#if $sessionStore.user.effective_role !== $sessionStore.user.role}
-							<span class="hidden text-[11px] text-slate-400 md:inline">
+							<span class="hidden text-[11px] text-ink-3 md:inline">
 								账号角色 {roleLabels[$sessionStore.user.role]}
 							</span>
 						{/if}
 						<button
 							type="button"
-							class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+							class="btn btn-ghost btn-sm"
 							onclick={() => void handleLogout()}
 							disabled={loggingOut}
 						>
@@ -147,13 +141,13 @@
 
 	{#if searchError}
 		<div
-			class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800 sm:px-4"
+			class="flex flex-wrap items-center justify-between gap-2 border-b border-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-1.5 text-[12px] text-warn sm:px-4"
 			role="alert"
 		>
 			<span class="min-w-0 break-words">{searchError}</span>
 			<button
 				type="button"
-				class="shrink-0 rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+				class="btn btn-sm btn-ghost shrink-0"
 				onclick={() => (searchError = null)}
 			>
 				关闭
@@ -163,58 +157,60 @@
 
 	{#if logoutError}
 		<div
-			class="border-b border-red-200 bg-red-50 px-3 py-1.5 text-[11px] text-red-700 sm:px-4"
+			class="border-b border-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-1.5 text-[12px] text-danger sm:px-4"
 			role="alert"
 		>
 			<span class="font-medium">{logoutError}</span>
 			{#if logoutErrorDetail}
-				<span class="ml-1 text-red-600">· {logoutErrorDetail}</span>
+				<span class="ml-1 text-danger">· {logoutErrorDetail}</span>
 			{/if}
 		</div>
 	{/if}
 
 	<div class="flex min-w-0 flex-1">
-		<aside class="hidden w-48 shrink-0 border-r border-slate-200 bg-white lg:block xl:w-52">
+		<aside class="hidden w-44 shrink-0 border-r border-line bg-surface lg:block xl:w-48">
 			<div class="flex h-full flex-col">
 				<nav class="flex flex-col gap-0.5 p-2" aria-label="主导航">
-					<p class="px-2 pb-1 pt-1 text-[10px] font-medium uppercase tracking-widest text-slate-400">
+					<p class="px-2 pb-1 pt-1 text-[11px] font-medium tracking-widest text-ink-4">
 						导航
 					</p>
 					{#each navItems as item (item.href)}
 						<a
 							href={resolve(item.href)}
 							aria-current={isActive(item.href) ? 'page' : undefined}
-							class="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors {isActive(
+							class="flex h-8 items-center gap-2 rounded-sm px-2 text-[13px] transition-colors {isActive(
 								item.href
 							)
-								? 'bg-sky-50 font-medium text-sky-700'
-								: 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'}"
+								? 'bg-primary-tint font-medium text-primary shadow-[inset_2px_0_0_var(--color-primary)]'
+								: 'text-ink-2 hover:bg-sunken hover:text-ink'}"
 						>
 							<span class="truncate">{item.label}</span>
 							{#if item.pending}
-								<span class="ml-auto rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-400">
+								<span class="ml-auto rounded-sm bg-sunken px-1.5 py-0.5 text-[11px] text-ink-3">
 									建设中
 								</span>
 							{/if}
 						</a>
 					{/each}
 				</nav>
-				<div class="mt-auto border-t border-slate-100 px-3 py-2 text-[11px] text-slate-400">
+				<div class="mt-auto border-t border-line px-3 py-2 text-[11px] text-ink-4">
 					Sentinel P3 · WebUI
 				</div>
 			</div>
 		</aside>
 
 		<div class="flex min-w-0 flex-1 flex-col">
-			<div class="border-b border-slate-200 bg-white lg:hidden">
+			<div class="border-b border-line bg-surface lg:hidden">
 				<nav class="flex flex-wrap gap-1 px-2 py-1.5" aria-label="主导航">
 					{#each navItems as item (item.href)}
 						<a
 							href={resolve(item.href)}
 							aria-current={isActive(item.href) ? 'page' : undefined}
-							class="rounded-md px-2 py-1 text-xs transition-colors {isActive(item.href)
-								? 'bg-sky-50 font-medium text-sky-700'
-								: 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'}"
+							class="inline-flex h-8 items-center rounded-sm px-2.5 text-[13px] transition-colors {isActive(
+								item.href
+							)
+								? 'bg-primary-tint font-medium text-primary'
+								: 'text-ink-2 hover:bg-sunken hover:text-ink'}"
 						>
 							{item.label}
 						</a>
@@ -222,14 +218,16 @@
 				</nav>
 			</div>
 
-			<main class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 sm:p-4 lg:p-5">
+			<main class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 sm:p-4 lg:p-6">
 				{@render children()}
 			</main>
-			<footer class="break-words border-t border-slate-200 bg-white px-3 py-2 text-[10px] leading-relaxed text-slate-400 sm:px-4">
+			<footer
+				class="break-words border-t border-line bg-surface px-3 py-2 text-[11px] leading-relaxed text-ink-4 sm:px-4"
+			>
 				GeoIP 数据署名（按部署所选数据库）：MaxMind GeoLite2 需账号并遵守 GeoLite2 EULA，署名
 				“This product includes GeoLite Data created by MaxMind, available from
 				https://www.maxmind.com”；DB-IP Lite 为 CC BY 4.0，需展示
-				<a class="underline hover:text-slate-600" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>。
+				<a class="underline hover:text-ink-2" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>。
 				规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch Feodo Tracker/SSLBL 为 CC0-1.0，
 				URLhaus 按 abuse.ch Terms of Use（公平使用，商业使用可能需订阅）。
 			</footer>

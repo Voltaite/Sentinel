@@ -35,22 +35,22 @@ export function userRoleMeta(role: UserRole | string): UserRoleBadge {
 		case 'admin':
 			return {
 				label: '管理员（admin）',
-				className: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200'
+				className: 'border border-primary-line bg-primary-tint text-primary'
 			};
 		case 'analyst':
 			return {
 				label: '分析员（analyst）',
-				className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200'
+				className: 'border border-line bg-sunken text-ink-2'
 			};
 		case 'viewer':
 			return {
 				label: '只读（viewer）',
-				className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+				className: 'border border-line bg-sunken text-ink-3'
 			};
 		default:
 			return {
 				label: role || '未知角色',
-				className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+				className: 'border border-line bg-sunken text-ink-3'
 			};
 	}
 }

@@ -34,7 +34,7 @@ describe('alert timeseries chart helpers', () => {
 
 	it('builds an ECharts option with total bars and high severity line', () => {
 		const option = buildAlertTimeseriesOption(points, 300);
-		expect(option.color).toEqual(['#0284c7', '#dc2626']);
+		expect(option.color).toEqual(['#0e5a8a', '#b42318']);
 		const series = option.series as Array<{ name: string; type: string; data: number[] }>;
 		expect(series[0].name).toBe('告警总数');
 		expect(series[0].type).toBe('bar');

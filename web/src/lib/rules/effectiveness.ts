@@ -49,22 +49,22 @@ export function verdictMeta(verdict: string): BadgeMeta {
 		case 'active':
 			return {
 				label: '有效',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			};
 		case 'stale':
 			return {
 				label: '低频',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 		case 'no_hits':
 			return {
 				label: '零检出',
-				className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+				className: 'border border-line bg-sunken text-ink-3'
 			};
 		default:
 			return {
 				label: verdict || '未知',
-				className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+				className: 'border border-line bg-sunken text-ink-3'
 			};
 	}
 }

@@ -13,6 +13,7 @@
 		versionStatusMeta
 	} from '$lib/settings/format';
 	import { settingsErrorMessage } from '$lib/settings/model';
+	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
 
 	const LIMIT_OPTIONS = [50, 100, 200, 500] as const;
@@ -98,21 +99,21 @@
 	}
 </script>
 
-<section class="min-w-0 space-y-3 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+<section class="panel min-w-0 space-y-3 p-3">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-sm font-semibold text-slate-900">配置版本历史</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置版本历史</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				来源 GET /api/v1/settings/versions?limit={limit}（最新在前，后端上限 500，无更高分页）·
 				回滚会恢复非敏感配置并生成新版本，secret 值保留当前不随版本恢复。
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			{#if onLimitChange}
-				<label class="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+				<label class="inline-flex items-center gap-1.5 text-[12px] text-ink-3">
 					<span>显示条数</span>
 					<select
-						class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 disabled:opacity-60"
+						class="input num h-8 w-auto py-0 text-[12px]"
 						value={limit}
 						onchange={(event) => onLimitChange(Number(event.currentTarget.value))}
 						disabled={loading || busy}
@@ -126,7 +127,7 @@
 			{/if}
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+				class="btn btn-md btn-secondary"
 				onclick={() => void onRefresh()}
 				disabled={loading || busy}
 			>
@@ -135,55 +136,16 @@
 		</div>
 	</header>
 
-	{#if pendingRollback !== null}
-		<div
-			class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-			role="alertdialog"
-			aria-label="确认回滚配置版本"
-		>
-			<span class="min-w-0 break-words">
-				确认回滚到版本 v{pendingRollback}？会将该版本的非敏感配置恢复为 desired
-				并立即应用生成新版本；已保存的 secret 值保留当前，不随版本恢复。
-			</span>
-			<span class="flex shrink-0 flex-wrap gap-2">
-				<button
-					type="button"
-					class="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-					onclick={() => void confirmRollback()}
-					disabled={rollbackBusy || busy || !canManage}
-				>
-					{rollbackBusy ? '回滚中…' : '确认回滚'}
-				</button>
-				<button
-					type="button"
-					class="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-100 disabled:opacity-50"
-					onclick={() => {
-						pendingRollback = null;
-						rollbackError = null;
-					}}
-					disabled={rollbackBusy || busy}
-				>
-					取消
-				</button>
-			</span>
-		</div>
-		{#if rollbackError}
-			<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
-				{rollbackError}
-			</p>
-		{/if}
-	{/if}
-
 	{#if detailLoading}
-		<div class="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500" aria-busy="true">
+		<div class="panel-sunken p-3 text-[12px] text-ink-3" aria-busy="true">
 			正在加载版本详情…
 		</div>
 	{:else if detailError}
-		<div class="rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-800" role="alert">
+		<div class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
 			<p class="break-words">加载版本详情失败：{detailError}</p>
 			<button
 				type="button"
-				class="mt-2 rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-100"
+				class="btn btn-sm btn-danger mt-2"
 				onclick={closeDetail}
 			>
 				关闭
@@ -191,24 +153,22 @@
 		</div>
 	{:else if detail}
 		{@const detailBadge = versionStatusMeta(detail.status)}
-		<section class="min-w-0 space-y-2 rounded-md border border-sky-200 bg-sky-50/40 p-3">
+		<section class="panel-sunken min-w-0 space-y-3 p-3">
 			<header class="flex flex-wrap items-start justify-between gap-2">
 				<div class="min-w-0">
-					<h3 class="text-sm font-semibold text-slate-900">版本 v{detail.version} 详情</h3>
-					<p class="mt-0.5 break-words text-[11px] text-slate-500">
-						{formatTimestamp(detail.created_at)} · {versionActorLabel(detail)} ·
+					<h3 class="text-[13px] leading-[18px] font-semibold text-ink">版本 v{detail.version} 详情</h3>
+					<p class="mt-0.5 break-words text-[12px] text-ink-3">
+						<span class="num">{formatTimestamp(detail.created_at)}</span> · {versionActorLabel(detail)} ·
 						{versionSourceLabel(detail.source_version)}
 					</p>
 				</div>
 				<div class="flex flex-wrap items-center gap-2">
-					<span
-						class="rounded-full px-2 py-0.5 text-[10px] font-medium {detailBadge.className}"
-					>
+					<span class="badge {detailBadge.className}">
 						{detailBadge.label}（{detail.status}）
 					</span>
 					<button
 						type="button"
-						class="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+						class="btn btn-sm btn-secondary"
 						onclick={closeDetail}
 					>
 						关闭详情
@@ -216,34 +176,34 @@
 				</div>
 			</header>
 
-			<dl class="grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2 xl:grid-cols-3">
+			<dl class="grid grid-cols-1 gap-x-4 gap-y-2 text-[12px] sm:grid-cols-2 xl:grid-cols-3">
 				<div class="min-w-0">
-					<dt class="text-[10px] text-slate-400">摘要 / 结果说明</dt>
-					<dd class="break-words text-slate-700">{versionStatusMessage(detail)}</dd>
+					<dt class="text-[11px] text-ink-3">摘要 / 结果说明</dt>
+					<dd class="break-words text-ink-2">{versionStatusMessage(detail)}</dd>
 				</div>
 				<div class="min-w-0">
-					<dt class="text-[10px] text-slate-400">已配置密钥键名（不回显值）</dt>
-					<dd class="break-all font-mono text-[11px] text-slate-700">
+					<dt class="text-[11px] text-ink-3">已配置密钥键名（不回显值）</dt>
+					<dd class="num break-all text-[11px] text-ink-2">
 						{detail.secret_keys.length > 0 ? detail.secret_keys.join(', ') : '无'}
 					</dd>
 				</div>
 				<div class="min-w-0">
-					<dt class="text-[10px] text-slate-400">记录时间</dt>
-					<dd class="font-mono text-[11px] text-slate-700">
+					<dt class="text-[11px] text-ink-3">记录时间</dt>
+					<dd class="num text-[11px] text-ink-2">
 						创建 {formatTimestamp(detail.created_at)} / 更新 {formatTimestamp(detail.updated_at)}
 					</dd>
 				</div>
 				<div class="min-w-0 sm:col-span-2 xl:col-span-3">
-					<dt class="text-[10px] text-slate-400">生成文件（{detail.files.length} 个）</dt>
+					<dt class="text-[11px] text-ink-3">生成文件（{detail.files.length} 个）</dt>
 					<dd>
 						{#if detail.files.length === 0}
-							<span class="text-[11px] text-slate-500">无记录</span>
+							<span class="text-[12px] text-ink-3">无记录</span>
 						{:else}
-							<ul class="mt-1 space-y-1">
+							<ul class="mt-1.5 space-y-1">
 								{#each detail.files as file (file.path)}
-									<li class="break-all font-mono text-[10px] text-slate-600">
-										<span class="text-slate-800">{file.path}</span>
-										<span class="ml-1 text-slate-400">sha256={file.sha256}</span>
+									<li class="num break-all text-[11px] text-ink-3">
+										<span class="text-ink-2">{file.path}</span>
+										<span class="ml-1 text-ink-3">sha256={file.sha256}</span>
 									</li>
 								{/each}
 							</ul>
@@ -255,15 +215,15 @@
 			<SettingsDiff diff={detail.diff} title="版本差异（相对其上一已应用版本）" />
 
 			{#if detail.config_toml}
-				<details class="min-w-0 rounded-md border border-slate-200 bg-white p-2.5">
-					<summary class="cursor-pointer text-xs font-medium text-slate-700">
+				<details class="panel min-w-0 bg-surface p-2.5">
+					<summary class="cursor-pointer text-[12px] font-medium text-ink-2">
 						脱敏配置快照（config_toml，已去除所有 secret 值）
 					</summary>
 					<pre
-						class="mt-2 max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-50 p-2 font-mono text-[11px] text-slate-700">{detail.config_toml}</pre>
+						class="panel-sunken num mt-2 max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2">{detail.config_toml}</pre>
 				</details>
 			{:else}
-				<p class="text-[11px] text-slate-500">
+				<p class="text-[12px] text-ink-3">
 					该版本没有配置快照（可能创建于配置管理接入之前），不可用于回滚。
 				</p>
 			{/if}
@@ -273,64 +233,64 @@
 	{#if loading && versions.length === 0}
 		<div class="space-y-2" aria-busy="true">
 			{#each [0, 1, 2] as slot (slot)}
-				<div class="h-16 animate-pulse rounded-md border border-slate-200 bg-slate-50"></div>
+				<div class="h-16 animate-pulse rounded-sm border border-line bg-sunken"></div>
 			{/each}
-			<p class="text-xs text-slate-500">正在加载配置版本…</p>
+			<p class="text-[12px] text-ink-3">正在加载配置版本…</p>
 		</div>
 	{:else if error && versions.length === 0}
-		<div class="rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-800" role="alert">
+		<div class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
 			<p class="break-words">版本历史加载失败：{error}</p>
 			<button
 				type="button"
-				class="mt-2 rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-100"
+				class="btn btn-sm btn-danger mt-2"
 				onclick={() => void onRefresh()}
 			>
 				重试
 			</button>
 		</div>
 	{:else if versions.length === 0}
-		<p class="rounded-md border border-slate-200 bg-slate-50 px-3 py-4 text-center text-xs text-slate-500">
+		<p class="panel-sunken px-3 py-4 text-center text-[12px] text-ink-3">
 			暂无配置版本记录；保存草稿并执行“应用”后会生成第一个版本。
 		</p>
 	{:else}
 		{#if error}
-			<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+			<p class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				{error}
 			</p>
 		{/if}
-		<ul class="space-y-2">
+		<ul class="divide-y divide-line overflow-hidden rounded-sm border border-line">
 			{#each versions as item (item.id)}
 				{@const badge = versionStatusMeta(item.status)}
 				{@const rollbackable =
 					(item.status === 'applied' || item.status === 'superseded') && canManage}
-				<li class="min-w-0 rounded-md border border-slate-200 p-2.5">
+				<li class="min-w-0 px-3 py-2.5 transition-colors duration-150 hover:bg-sunken">
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
 							<div class="flex flex-wrap items-center gap-1.5">
-								<span class="font-mono text-sm font-semibold text-slate-900">
+								<span class="num text-[13px] leading-[18px] font-semibold text-ink">
 									v{item.version}
 								</span>
 								<span
-									class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {badge.className}"
+									class="badge {badge.className}"
 									title={item.status}
 								>
 									{badge.label}（{item.status}）
 								</span>
 								{#if item.source_version != null}
-									<span class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-sky-200">
+									<span class="badge border-primary-line bg-primary-tint text-primary">
 										回滚来源 v{item.source_version}
 									</span>
 								{/if}
 							</div>
-							<p class="mt-1 break-words text-[11px] text-slate-500">
-								{formatTimestamp(item.created_at)} · {versionActorLabel(item)} · 差异
+							<p class="num mt-1 break-words text-[11px] leading-snug text-ink-3">
+								<span>{formatTimestamp(item.created_at)}</span> · {versionActorLabel(item)} · 差异
 								{diffChangeSummary(item.diff)} · 文件 {item.files.length} 个
 							</p>
 							{#if item.status_message}
 								<p
-									class="mt-1 break-words text-[11px] {item.status === 'rejected'
-										? 'text-red-700'
-										: 'text-slate-600'}"
+									class="mt-1 break-words text-[12px] {item.status === 'rejected'
+										? 'text-danger'
+										: 'text-ink-2'}"
 								>
 									{item.status_message}
 								</p>
@@ -339,7 +299,7 @@
 						<div class="flex shrink-0 flex-wrap items-center gap-1.5">
 							<button
 								type="button"
-								class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:bg-slate-50"
+								class="btn btn-sm btn-secondary"
 								onclick={() => void openDetail(item.version)}
 							>
 								查看详情
@@ -347,14 +307,14 @@
 							{#if rollbackable}
 								<button
 									type="button"
-									class="rounded-md border border-amber-300 bg-white px-2 py-1 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-50 disabled:opacity-50"
+									class="btn btn-sm btn-danger"
 									onclick={() => requestRollback(item.version)}
 									disabled={rollbackBusy || busy}
 								>
 									回滚到此版本…
 								</button>
 							{:else}
-								<span class="text-[10px] text-slate-400" title="仅 applied/superseded 版本可回滚">
+								<span class="text-[11px] text-ink-3" title="仅 applied/superseded 版本可回滚">
 									不可回滚
 								</span>
 							{/if}
@@ -363,5 +323,56 @@
 				</li>
 			{/each}
 		</ul>
+	{/if}
+
+	{#if pendingRollback !== null}
+		<div
+			class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+			role="alertdialog"
+			aria-modal="true"
+			aria-label="确认回滚配置版本"
+			use:dialogFocus={{
+				onCancel: () => {
+					if (!rollbackBusy && !busy) {
+						pendingRollback = null;
+						rollbackError = null;
+					}
+				}
+			}}
+		>
+			<div class="dialog-panel w-full max-w-[440px] p-4">
+				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认回滚配置版本</h3>
+				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+					确认回滚到版本 v{pendingRollback}？会将该版本的非敏感配置恢复为 desired
+					并立即应用生成新版本；已保存的 secret 值保留当前，不随版本恢复。
+				</p>
+				{#if rollbackError}
+					<p class="mt-3 rounded-sm border border-danger-line bg-danger-bg px-2.5 py-2 text-[12px] text-danger" role="alert">
+						{rollbackError}
+					</p>
+				{/if}
+				<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+					<button
+						type="button"
+						class="btn btn-md btn-secondary"
+						onclick={() => {
+							pendingRollback = null;
+							rollbackError = null;
+						}}
+						disabled={rollbackBusy || busy}
+					>
+						取消
+					</button>
+					<button
+						type="button"
+						class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+						onclick={() => void confirmRollback()}
+						disabled={rollbackBusy || busy || !canManage}
+					>
+						{rollbackBusy ? '回滚中…' : '确认回滚'}
+					</button>
+				</div>
+			</div>
+		</div>
 	{/if}
 </section>

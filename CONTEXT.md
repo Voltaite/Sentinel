@@ -3173,3 +3173,10 @@
   无操作旧字段/off retention-policy/ring field 归因；retention 单测补 flows 读取
   与删除失败、半开+水位、symlink/根/重叠/条目过滤；前端 model/format 单测补归因
   与重启提示。
+
+## 前端方向 A「信号带」视觉重构（已完成切片）
+
+- **视觉体系**：`web/src/app.css` 用 Tailwind v4 `@theme` 定义冷白画布/表面、墨色层级（ink–ink-4）、深青蓝主色、严重级别与语义色、Triage 状态点色与等宽字体；`@layer components` 提供 `.panel`/`.panel-sunken`/`.field-label`/`.input`/`.btn`（primary/secondary/ghost/danger + sm/md）/`.badge`/`.num`/`.tab`/`.dialog-backdrop`/`.dialog-panel` 语义类。全局 `:focus-visible` 收回 `@layer base`，输入框只显示 ring。
+- **页面与组件**：AppShell、9 个路由（告警、驾驶舱、流量、事件、规则、资产、设置、传感器、登录）与约 20 个组件按方向 A 统一样式；旧调色板（`slate/sky/red/amber/emerald/rose/orange`）、`shadow-sm`、`rounded-lg`、`text-[10px]` 清理；告警页新增「Triage 概览」读数条（按当前已加载列表派生）、协议描边小标签与 sticky 批量处置条在列表之后；`AlertDrawer` 是贴右侧面板并带 `aria-modal`/Esc 关闭，并未使用 `.dialog-*`；7 处 `role="alertdialog"`（设置/资产/规则回滚确认与用户管理确认框）统一 `.dialog-backdrop`/`.dialog-panel` 外观并补 `aria-modal`、初始焦点、Esc 取消与焦点归还，新增 `web/src/lib/ui/dialog.ts`（Esc 处理忽略输入法组合态与已 `defaultPrevented` 事件）；`derivePresetHours` 纯函数移入 `web/src/lib/alerts/triage.ts`（仅 `to` 为空且偏差在 ±2 分钟内时匹配预设）并在 `web/src/lib/alerts/triage.test.ts` 补用例；`dashboard/format.ts` 复用 `alerts/format.ts` 的 `TRIAGE_STATUS_COLORS`；3 处单测断言（`alerts/chart.test.ts`、`dashboard/format.test.ts`、`rules/effectiveness.test.ts`）同步新色值/类名。
+- **验证结果**：最终本地 `pnpm lint`、`pnpm check`（0 errors / 2 既有 `AlertDrawer.svelte` warnings）、`pnpm test`（39 files / 437 tests passed）、`pnpm build` 通过；`sentinel-dev` 最终门禁（`web/openapi/replay/clickhouse/e2e/embed`）通过，E2E 15 passed，临时测试库与运行目录清理完成；`geoip` 阶段 SKIP（未设置 `SENTINEL_GEOIP_TEST_DIR`，环境无 `.mmdb` fixture）；`rust` 阶段本次未重跑——首轮仅 `backup` 测试因 sentinel-dev `/var/lib/sentinel` 权限既有环境问题失败，`fmt`/`clippy` 通过；多视口（720–1920）截图无横向溢出，sticky 批量处置条与对话框焦点实测通过。
+- **已知偏差 / 未做项**：时间预设按钮仍使用 `aria-pressed` 单选语义（非完整 tab/radiogroup）；误报读数（`falsePositive`）未在 Triage 读数条展示；模态焦点为最小实现（初始焦点/Esc/焦点归还，未完整做 focus trap）；新增 triage 读数条与新确认框无 E2E 断言；`flows/events/login` 不在 `responsive.spec.ts` 溢出矩阵（仅手测 720 宽）。

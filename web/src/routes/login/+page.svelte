@@ -37,33 +37,29 @@
 	<title>登录 · Sentinel</title>
 </svelte:head>
 
-<div class="flex min-h-screen flex-col items-center justify-center bg-slate-100 px-4 py-8">
-	<div class="w-full max-w-sm">
+<div class="flex min-h-screen flex-col items-center justify-center bg-canvas px-4 py-8">
+	<div class="w-full max-w-[360px]">
 		<div class="mb-5 flex items-center justify-center gap-2">
 			<span
-				class="inline-flex h-8 w-8 items-center justify-center rounded-md bg-sky-600 text-sm font-bold text-white"
+				class="inline-flex h-8 w-8 items-center justify-center rounded-sm bg-primary text-sm font-bold text-on-primary"
 			>
 				S
 			</span>
 			<div>
-				<p class="text-base font-semibold tracking-tight text-slate-900">Sentinel</p>
-				<p class="text-[11px] text-slate-500">被动网络 IDS · 安全驾驶舱</p>
+				<p class="text-base font-semibold tracking-tight text-ink">Sentinel</p>
+				<p class="text-[11px] text-ink-3">被动网络 IDS · 安全驾驶舱</p>
 			</div>
 		</div>
 
-		<form
-			method="post"
-			class="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
-			onsubmit={handleSubmit}
-		>
+		<form method="post" class="panel space-y-4 p-5" onsubmit={handleSubmit}>
 			<div>
-				<h1 class="text-lg font-semibold text-slate-900">登录</h1>
-				<p class="mt-0.5 text-xs text-slate-500">使用本地账号进入告警 triage。</p>
+				<h1 class="text-xl font-semibold text-ink">登录</h1>
+				<p class="mt-0.5 text-xs text-ink-3">使用本地账号进入告警 triage。</p>
 			</div>
 
 			{#if errorMessage}
 				<div
-					class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+					class="rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger"
 					role="alert"
 				>
 					{errorMessage}
@@ -71,7 +67,7 @@
 			{/if}
 
 			<div class="space-y-1">
-				<label for="username" class="block text-xs font-medium text-slate-600">用户名</label>
+				<label for="username" class="field-label font-medium">用户名</label>
 				<input
 					id="username"
 					name="username"
@@ -82,12 +78,12 @@
 					required
 					bind:value={username}
 					disabled={submitting}
-					class="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100 disabled:bg-slate-50"
+					class="input h-9"
 				/>
 			</div>
 
 			<div class="space-y-1">
-				<label for="password" class="block text-xs font-medium text-slate-600">密码</label>
+				<label for="password" class="field-label font-medium">密码</label>
 				<input
 					id="password"
 					name="password"
@@ -96,19 +92,15 @@
 					required
 					bind:value={password}
 					disabled={submitting}
-					class="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100 disabled:bg-slate-50"
+					class="input h-9"
 				/>
 			</div>
 
-			<button
-				type="submit"
-				disabled={submitting}
-				class="w-full rounded-md bg-sky-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-60"
-			>
+			<button type="submit" disabled={submitting} class="btn btn-primary btn-md h-9 w-full">
 				{submitting ? '登录中…' : '登录'}
 			</button>
 
-			<p class="text-center text-[11px] text-slate-400">本地会话认证 · Cookie + CSRF</p>
+			<p class="text-center text-[11px] text-ink-3">本地会话认证 · Cookie + CSRF</p>
 		</form>
 	</div>
 </div>

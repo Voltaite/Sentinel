@@ -3,11 +3,78 @@
 @theme {
 	/* 90rem = 1440px: four workbench cards at 1440/1920, 2x2 at 1366/1080. */
 	--breakpoint-wide: 90rem;
+
+	/* Surfaces and lines */
+	--color-canvas: #f3f5f7;
+	--color-surface: #ffffff;
+	--color-sunken: #f7f9fa;
+	--color-line: #dde4e9;
+	--color-line-strong: #c3ced6;
+
+	/* Ink scale */
+	--color-ink: #0e1b25;
+	--color-ink-2: #36454f;
+	--color-ink-3: #566673;
+	--color-ink-4: #7a8995;
+
+	/* Interactive primary */
+	--color-primary: #0e5a8a;
+	--color-primary-hover: #0b4870;
+	--color-primary-tint: #e9f2f8;
+	--color-primary-line: #bcd6e7;
+	--color-on-primary: #ffffff;
+
+	/* Severity (1 critical / 2 high / 3 medium / 4 low) */
+	--color-sev1: #a51f15;
+	--color-sev1-bg: #fdeceb;
+	--color-sev1-line: #f1bdb6;
+	--color-sev2: #b04a0b;
+	--color-sev2-bg: #fff2e8;
+	--color-sev2-line: #f2c9a8;
+	--color-sev3: #8a6200;
+	--color-sev3-bg: #fff7dd;
+	--color-sev3-line: #e9d28f;
+	--color-sev4: #4b5b68;
+	--color-sev4-bg: #eff3f6;
+	--color-sev4-line: #d4dee5;
+
+	/* Semantic */
+	--color-ok: #1c7a4b;
+	--color-ok-bg: #e9f5ee;
+	--color-ok-line: #b9ddc8;
+	--color-warn: #8a6200;
+	--color-warn-bg: #fff7dd;
+	--color-warn-line: #e9d28f;
+	--color-danger: #b42318;
+	--color-danger-bg: #fdeceb;
+	--color-danger-line: #f1bdb6;
+
+	/* Chart trend bar */
+	--color-chart-trend: #9fc3dc;
+
+	/* Triage status dots */
+	--color-st-open: #c56a00;
+	--color-st-ack: #0e5a8a;
+	--color-st-closed: #6b7b88;
+	--color-st-fp: #1e7a4d;
+
+	/* Fonts */
+	--font-sans:
+		ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+		'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+	--font-mono:
+		ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, 'Liberation Mono',
+		monospace;
+
+	/* Radii and shadows */
+	--radius-sm: 4px;
+	--radius-md: 6px;
+	--shadow-drawer: -16px 0 40px rgba(14, 27, 37, 0.14);
 }
 
 html {
 	color-scheme: light;
-	background-color: #f1f5f9;
+	background-color: var(--color-canvas);
 }
 
 html,
@@ -17,4 +84,97 @@ body {
 
 body {
 	min-width: 320px;
+	font-family: var(--font-sans);
+}
+
+@layer base {
+	:focus-visible {
+		outline: 2px solid var(--color-primary);
+		outline-offset: 2px;
+	}
+}
+
+@layer components {
+	.panel {
+		@apply rounded-md border border-line bg-surface;
+	}
+
+	.panel-sunken {
+		@apply rounded-sm border border-line bg-sunken;
+	}
+
+	.field-label {
+		@apply block text-[12px] leading-snug text-ink-3;
+	}
+
+	.input {
+		@apply h-8 w-full rounded-sm border border-line-strong bg-surface px-2 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus:outline-none focus:ring-[3px] focus:ring-primary/15 disabled:opacity-60;
+	}
+
+	.input:focus-visible {
+		outline: none;
+	}
+
+	.btn {
+		@apply inline-flex items-center justify-center gap-1 rounded-sm px-2.5 text-[13px] font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+	}
+
+	.btn-sm {
+		@apply h-7;
+	}
+
+	.btn-md {
+		@apply h-8;
+	}
+
+	.btn-primary {
+		@apply bg-primary text-on-primary hover:bg-primary-hover;
+	}
+
+	.btn-secondary {
+		@apply border border-line-strong bg-surface text-ink-2 hover:bg-sunken;
+	}
+
+	.btn-ghost {
+		@apply text-ink-2 hover:bg-sunken;
+	}
+
+	.btn-danger {
+		@apply border border-danger-line bg-danger-bg text-danger hover:bg-sev1-bg;
+	}
+
+	.badge {
+		@apply inline-flex h-[20px] items-center rounded-sm border px-1.5 text-[12px] leading-none font-medium whitespace-nowrap;
+	}
+
+	.num {
+		@apply font-mono tabular-nums;
+	}
+
+	.tab {
+		@apply -mb-px inline-flex h-9 items-center border-b-2 border-transparent px-3 text-[13px] text-ink-3 hover:text-ink;
+	}
+
+	.tab-active {
+		@apply border-primary font-medium text-primary;
+	}
+
+	.dialog-backdrop {
+		@apply fixed inset-0 z-50 bg-[rgba(14,27,37,.32)];
+	}
+
+	.dialog-panel {
+		@apply rounded-md border border-line bg-surface;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	::before,
+	::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
 }
