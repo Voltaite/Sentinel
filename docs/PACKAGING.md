@@ -21,13 +21,15 @@ sentinel-<version>-linux-x86_64/
 ├── etc/sentinel/sentinel.toml                    # 来自 config/sentinel.example.toml（0640）
 ├── lib/systemd/system/
 │   ├── sentinel.service
+│   ├── sentinel-control.socket
+│   ├── sentinel-control@.service
 │   ├── suricata.service.d/sentinel.conf
 │   └── clickhouse-server.service.d/sentinel.conf
 ├── share/sentinel/
 │   ├── rules/{README.md,LICENSES.md,overrides/{disable,enable,modify}.conf}
 │   ├── suricata/{README.md,*.yaml.tmpl,rules/sentinel.rules}
 │   └── scripts/
-│       ├── backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh
+│       ├── backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh service-control-helper.py
 │       └── lib/{archive.sh,archive_check.py,paths.sh}
 ├── share/doc/sentinel/
 │   ├── LICENSE
@@ -49,7 +51,8 @@ sentinel-<version>-linux-x86_64/
 - 不包含 `docs/PLAN.md`、源码树、`Cargo.lock`、`node_modules`、构建目录、任何
   `*-drill.sh` 演练脚本或测试脚本。
 - P5/发布必需项缺失时 `package.sh` 直接失败：运维脚本
-  `backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh`、共享库
+  `backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh
+  service-control-helper.py`、共享库
   `scripts/lib/{archive.sh,archive_check.py,paths.sh}`、文档
   `LICENSE docs/THIRD_PARTY.md docs/SUPPLY_CHAIN.md docs/INSTALL.md
   docs/PACKAGING.md docs/UPGRADE.md docs/ADMIN.md docs/USER.md docs/RUNBOOK.md
@@ -197,8 +200,15 @@ scripts/verify-package.sh <tarball> --keep
    `NO_WEB_BUILD`；
 9. 运行主机/构建路径泄漏扫描（文本、文档、脚本与二进制）；
 10. `systemd-analyze` 可用时，检查主单元只有一个 `ExecStart` 且等于
-    `/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml`，再复制到临时
-    目录把 `ExecStart` 指向解包后的 `bin/sentinel` 运行
+    `/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml`，检查
+    `sentinel-control.socket` 的 `ListenStream=/run/sentinel-control/control.sock`/
+    `Accept=yes`/`MaxConnections=8`/`MaxConnectionsPerSource=2`/
+    `TriggerLimitIntervalSec=10`/`TriggerLimitBurst=20`/`SocketUser=sentinel`/
+    `SocketGroup=sentinel-capture`/`SocketMode=0600` 等字段，以及
+    `sentinel-control@.service` 只有一个
+    `ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py` 与
+    socket/oneshot/超时字段；再复制到临时目录把 `ExecStart` 指向解包后的
+    `bin/sentinel` 与 `share/sentinel/scripts/service-control-helper.py`，分别运行
     `systemd-analyze verify --man=no`；同时检查两个 drop-in 结构。未安装
     `systemd-analyze` 时记录 SKIP，不失败。
 
@@ -218,7 +228,13 @@ root helper 逐级 symlink 拒绝、`--destdir` 自动 no-user 且不调用宿�
 staging（tarball、解包目录、仓库根）安装后 `/usr/share/doc/sentinel` 含全部必需文档
 与 SBOM 且权限 0644、拒绝 `--init-admin`、配置保护与 `--force` 备份（含 dangling
 symlink 备份路径）、解包包内脚本无 `--from` 自动探测与安装副本清晰报错、`uninstall.sh --purge`
-护栏与 symlink 安全删除。`install.sh` 另有测试专用环境变量组合
+护栏与 symlink 安全删除、staging 安装/卸载的 `sentinel-control` 两个 unit 与
+helper 脚本断言；并调用 `scripts/test-service-control.sh` 在临时目录用假
+`systemctl`（记录调用时间）与临时锁路径验证 helper 三条命令、guard `release`/EOF
+释放锁与 `restart-sentinel` commit 前不重启、commit 后立即第二个 `ok` 与 2 秒
+延迟、busy/unknown/参数拒绝、错误单行化
+（无控制字符）与状态目录安全（symlink/非目录/权限过宽）检查（不碰宿主
+`/var/lib/sentinel` 或正式服务）。`install.sh` 另有测试专用环境变量组合
 `SENTINEL_TEST_LIVE_ROOT=<dir> SENTINEL_INSTALL_TEST_LIVE_ROOT=1`（要求
 `--no-systemd --no-admin`，自动强制 `no_user=1` 并在未传 `--no-user` 时 WARN，
 不能与 `--destdir` 同用），只用于让 live-root `dest_path` 逐级 symlink 检查走

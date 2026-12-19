@@ -82,6 +82,70 @@ sudo systemctl disable --now sentinel.service
 - 检查运行中配置：`curl -fsS http://127.0.0.1:8080/api/v1/settings`（admin）或
   WebUI“设置”；CLI `config check` 只校验文件，不启动服务。
 
+### 2.1 WebUI 管理员服务控制
+
+WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重载 Suricata 规则」
+按钮，调用 `POST /api/v1/system/restart`、
+`POST /api/v1/system/suricata/reload` 并用 `GET /api/v1/system/operations/{id}`
+轮询结果（`analyst`/`viewer` 不可见且 403）。后端不做 sudo/systemctl，通过
+`/run/sentinel-control/control.sock` 请求 root helper：
+
+- 重启：helper 取得升级锁后先回 `ok`，等待后端写入受理审计并发来 `commit`；收到
+  `commit` 立即回第二个 `ok`（后端收到后才返回 HTTP 202 并启动 120 秒 watchdog；
+  连接关闭或 5 秒超时兜底时没有第二个 `ok`），然后固定等待 2 秒执行
+  `systemctl restart sentinel.service`。重启会中断当前 `serve` 进程、SSE 连接与
+  正在进行的 HTTP 请求，内存中的登录限速/任务状态/操作记录会丢失；
+  SQLite/ClickHouse/spool 落盘数据保留，进程退出前尽量排空队列与 spool。
+- 重载 Suricata 规则：优先通过 Suricata 命令 socket 执行
+  `ruleset-reload-rules`；命令 socket 不可达时回退 helper 的固定命令
+  `systemctl reload suricata.service`。规则重载不中断抓包，也**不重新读取
+  Suricata 主配置**；修改主配置仍需重启 Suricata。
+- 控制通道只接受固定动作（`guard-upgrade`、`restart-sentinel`、
+  `reload-suricata`），不改 `sentinel.service` 的 `NoNewPrivileges`/空
+  `CapabilityBoundingSet`/`ProtectSystem=strict`，也不安装 sudoers。
+
+与升级锁的关系：helper 的 `guard-upgrade`/`restart-sentinel`/`reload-suricata` 都
+对 `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 做非阻塞排他 `flock`，与
+`upgrade.sh`/`rollback.sh` 共用同一把锁。`guard-upgrade` 回 `ok` 后保持锁，直到
+客户端发送 `release`（helper 先关闭锁 fd 再回 `ok`）或断开 EOF（上限 300 秒）；
+后端在回退 `reload-suricata` 前应发送 `release` 并等待该 `ok`，确保锁已真正释放。
+升级/回滚运行期间 WebUI 控制返回 409（helper 回 `busy`）；WebUI 重载/重启持有锁时
+升级/回滚也会立即因锁被占用而退出。等待维护窗口结束后重试即可。
+
+手动等效命令（不依赖 helper；以下命令会真实重启服务或重载规则，仅用于授权排障/手动操作）：
+
+```sh
+sudo systemctl restart sentinel.service
+sudo systemctl reload suricata.service
+# 或直接检查 Suricata 命令 socket 的规则重载路径（默认路径见 [suricata].command_socket）
+sudo suricatasc -c ruleset-reload-rules
+```
+
+排障（只读检查；不要随意向控制 socket 发送动作请求，
+`reload-suricata`/`restart-sentinel` 会真实触发规则重载或服务重启）：
+
+```sh
+# socket 单元与监听文件
+systemctl status sentinel-control.socket --no-pager
+journalctl -u 'sentinel-control@*' -n 100 --no-pager
+stat -c '%a %U:%G %n' /run/sentinel-control /run/sentinel-control/control.sock
+ss -xl | grep -F /run/sentinel-control/control.sock || true
+# 应看到目录 755 root:root、control.sock 600 sentinel:sentinel-capture
+
+# WebUI 控制返回 503：通常表示 helper/socket 未安装或 socket 未启动
+systemctl cat sentinel-control.socket sentinel-control@.service
+systemctl is-active sentinel-control.socket
+ls -l /usr/lib/sentinel/scripts/service-control-helper.py
+```
+
+常见返回：503 表示控制通道未安装/不可用（缺少 socket/helper 或被停止）；409 表示
+升级锁/规则任务/另一操作占用；429 表示重载（无论成功或失败）后或重启失败后的
+冷却期未结束；202 表示动作已受理。helper 的 `restart-sentinel` 先回 `ok`，收到
+`commit` 后立即回第二个 `ok`，再延迟 2 秒重启服务（连接关闭/超时兜底无第二个
+`ok`）；客户端不需要等待 systemctl 完成；systemctl 失败只写 helper 的 journald
+（`journalctl -u 'sentinel-control@*'`），重启若在 120 秒监视窗口内未发生，操作
+会被标记失败。
+
 ## 3. 备份与恢复
 
 ### 3.1 前置：ClickHouse 备份暂存目录
@@ -262,6 +326,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 journalctl -u sentinel.service -f
 journalctl -u sentinel.service --since "1 hour ago" | grep -iE "error|warn|panic|failed"
 journalctl -u suricata.service --since "1 hour ago" -p warning
+journalctl -u 'sentinel-control@*' --since "1 hour ago" --no-pager  # WebUI 重启/重载 helper 结果
 # 临时提高日志级别（不改单元）：编辑 drop-in 或
 sudo systemctl set-environment SENTINEL_LOG=debug   # 仅对新启动进程生效，排障后恢复
 ```
@@ -296,10 +361,11 @@ clickhouse-client --query "SELECT * FROM sentinel.schema_migrations ORDER BY ver
 
 ```sh
 # 进程/端口/socket
-systemctl status sentinel.service suricata.service clickhouse-server.service --no-pager
+systemctl status sentinel.service suricata.service clickhouse-server.service sentinel-control.socket --no-pager
 ss -ltnp | grep -E ':8080|:8123|:9000'
 ls -l /run/sentinel/eve.sock /run/suricata/suricata-command.socket 2>/dev/null
-stat -c '%a %U:%G %n' /run/sentinel /var/lib/sentinel /var/lib/sentinel/pcap /var/lib/sentinel/pcap/flows
+ls -l /run/sentinel-control/control.sock 2>/dev/null
+stat -c '%a %U:%G %n' /run/sentinel /run/sentinel-control /run/sentinel-control/control.sock /var/lib/sentinel /var/lib/sentinel/pcap /var/lib/sentinel/pcap/flows 2>/dev/null
 
 # 配置/规则/GeoIP/模式
 sudo sentinel --config "$CFG" config check

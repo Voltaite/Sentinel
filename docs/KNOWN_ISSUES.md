@@ -249,6 +249,46 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - 演练脚本/测试脚本/仓库证据文档（`PLAN.md`、`FAULT_DRILLS.md`、`STABILITY.md`、
   UAT/验收/移交文档与证据）不进入发布包；包内只带运行/管理文档与许可/SBOM。
 
+### 3.6 WebUI 服务控制 helper 的部署与边界（限制/未验证）
+
+- **现状**：WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮依赖
+  `sentinel-control.socket`（`/run/sentinel-control/control.sock`，
+  `sentinel:sentinel-capture 0600`，仅 `sentinel` 可连）、
+  `sentinel-control@.service`（独立 root 单元，不在 `sentinel.service` cgroup 内）
+  与 `/usr/lib/sentinel/scripts/service-control-helper.py`（Python 3）；helper 只接受
+  `guard-upgrade`/`restart-sentinel`/`reload-suricata` 三个固定请求
+  （`guard-upgrade` 等待 `release` 或 EOF，`restart-sentinel` 收到 `commit` 立即
+  回第二个 `ok` 再延迟 2 秒重启，EOF/超时兜底无第二个 `ok`），不安装 sudoers，也不放宽 `sentinel.service` 的
+  `NoNewPrivileges=yes`、空 `CapabilityBoundingSet`、`ProtectSystem=strict`。
+  helper 与 `upgrade.sh`/`rollback.sh` 共用
+  `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 的非阻塞 `flock`（状态目录与锁
+  通过 openat/O_NOFOLLOW 逐级打开并 fstat 校验：拒绝 symlink 组件；状态目录属主须
+  为当前 euid（live helper 为 root），拒绝 group/other 写位（`0o022`），不强制
+  必须恰好 0700——root 属主且组/其他不可写的 0750/0755 可接受；不按路径 chmod；
+  锁文件属主==euid 且必要时通过 fd `fchmod` 收紧到 0600）。
+- **未安装时的行为**：`upgrade.sh`/`rollback.sh` 只替换二进制，**不会自动安装**
+  新 unit 与 helper；旧交付包升级后若未补齐，WebUI 控制接口明确返回 503
+  （`service control channel is not installed`），不会假装成功，手动
+  `systemctl restart sentinel.service` / `systemctl reload suricata.service` 仍可
+  使用。补齐步骤见 `UPGRADE.md` §10（新包 `install.sh --from ... --no-start
+  --no-admin` 后 `systemctl start sentinel-control.socket`）。
+- **开放模式**：显式设置 `[auth].require_auth=false` 时匿名身份按 `effective_role=admin`
+  处理，同样可触发重启 Sentinel / 重载 Suricata 规则，与既有权设置/用户管理写操作
+  一致；这只用于本地开发/显式降级，生产部署应保持认证开启。
+- **功能边界**：重启会中断当前 HTTP/SSE 连接并清空进程内限速/任务/操作记录；
+  PCAP 目录/模式、bootstrap 配置与 Suricata 主配置变更仍需重启对应服务，重载
+  Suricata 规则不会重新读取 Suricata 主配置。仓库内 `suricata.config_path` 默认
+  未指向实际部署的 `/etc/suricata/sentinel-suricata.yaml`，该历史问题本次未解决，
+  文案与按钮不承诺校验/重读主配置。控制通道只覆盖这三个固定动作，不提供任意
+  unit 控制或命令执行。
+- **验证边界**：隔离测试与打包/安装/校验脚本覆盖了 helper 三命令、`busy`/
+  `unknown`/错误路径（临时 PATH 的假 `systemctl`、临时状态目录，不碰真实
+  `/var/lib/sentinel` 或正式服务）、`--destdir` staging 单元安装/卸载与
+  `systemd-analyze verify`；真实 root 主机上的 socket 激活、0600 权限、helper
+  单元加固下 `systemctl` 通过 `/run/systemd`/D-Bus 的实际调用与完整升级演练
+  仍未在目标 systemd 主机实测（测试环境无 root/不触碰系统服务），首次启用按
+  `RUNBOOK.md` §2.1 / `INSTALL.md` §2 人工确认。
+
 ## 4. WebUI 与 API 功能缺口
 
 ### 4.1 流量/事件页面（已落地；剩余限制）
@@ -525,8 +565,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
 - **现状**：`cargo test -p sentinel --test api_surface` 中
-  `reads_are_open_to_every_role_and_settings_are_admin_only` 在测试服务器
-  `sentinel-dev` 上失败（`GET /api/v1/rules` 返回 500，期望 200）；其余 9 项通过，
+  `reads_are_open_to_every_role_and_settings_are_admin_only` 在测试服务器上失败
+  （`GET /api/v1/rules` 返回 500，期望 200）；其余 9 项通过，
   `old_alert_window_cursor_and_timeline_truncation` 按设计 ignored。
 - **实际代码路径与根因**：失败与 ClickHouse 无关。`GET /api/v1/rules`
   （`api/rules.rs` 的 `rules_status`）调用 `rules::status(&config)`
