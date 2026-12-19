@@ -223,12 +223,12 @@
 	{#if loading && items.length === 0}
 		<div class="space-y-2" aria-busy="true">
 			{#each [0, 1, 2, 3] as slot (slot)}
-				<div class="h-12 animate-pulse rounded-sm border border-line bg-sunken"></div>
+				<div class="h-12 animate-pulse border border-line bg-sunken"></div>
 			{/each}
 			<p class="text-[12px] text-ink-3">正在加载审计日志…</p>
 		</div>
 	{:else if error && items.length === 0}
-		<div class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
+		<div class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
 			<p class="break-words">审计日志加载失败：{error}</p>
 			<button
 				type="button"
@@ -248,13 +248,13 @@
 		</p>
 	{:else}
 		{#if error}
-			<p class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
+			<p class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				{error}
 			</p>
 		{/if}
-		<div class="overflow-hidden rounded-sm border border-line">
+		<div class="overflow-hidden border border-line">
 			<div
-				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-center lg:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 lg:grid lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
 				<span>时间</span>
@@ -269,7 +269,7 @@
 				{#each items as item (item.id)}
 					{@const resultMeta = auditResultMeta(item.result)}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-10 lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-start lg:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] lg:min-h-10 lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-start lg:gap-2"
 					>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
 							<span class="block text-[11px] text-ink-3 lg:hidden">时间</span>
@@ -345,7 +345,7 @@
 			</div>
 		</div>
 		{#if moreError}
-			<div class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
+			<div class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				<span class="min-w-0 break-words">{moreError}</span>
 				<button
 					type="button"

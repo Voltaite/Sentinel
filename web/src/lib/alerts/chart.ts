@@ -5,6 +5,14 @@ import { formatNumber } from '../utils/format';
 
 export const ALERT_TIMESERIES_BUCKET_SECONDS = 300;
 
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+const CHART_TEXT = '#52616E';
+const CHART_LABEL = '#33424F';
+const CHART_AXIS = '#D7DFE7';
+const CHART_GRID = '#E4E9EE';
+const CHART_TREND = '#2E7D5B';
+const CHART_DANGER = '#A51F15';
+
 export const ALERT_TIMESERIES_RANGES = [
 	{ label: '最近 7 天', days: 7 },
 	{ label: '最近 15 天', days: 15 },
@@ -36,7 +44,7 @@ function seriesTooltip(points: AlertTimeseriesPoint[], params: unknown): string 
 			return `<div>${escapeHtml(p.seriesName ?? '')}：<b>${value}</b></div>`;
 		})
 		.join('');
-	return `<div style="font-size:12px"><div style="color:#566673">${escapeHtml(header)}</div>${lines}</div>`;
+	return `<div style="font-size:12px"><div style="color:${CHART_TEXT}">${escapeHtml(header)}</div>${lines}</div>`;
 }
 
 /**
@@ -50,13 +58,15 @@ export function buildAlertTimeseriesOption(
 	const categories = points.map((point) => formatBucketAxis(point.bucket_start, bucketSeconds));
 	return {
 		animationDuration: 250,
-		color: ['#0e5a8a', '#b42318'],
+		color: [CHART_TREND, CHART_DANGER],
 		tooltip: {
 			trigger: 'axis',
 			confine: true,
 			backgroundColor: '#ffffff',
-			borderColor: '#dde4e9',
+			borderColor: CHART_AXIS,
 			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: 'border-radius:0;box-shadow:none;',
 			axisPointer: { type: 'shadow' },
 			formatter: (params: unknown) => seriesTooltip(points, params)
 		},
@@ -65,7 +75,7 @@ export function buildAlertTimeseriesOption(
 			right: 0,
 			itemWidth: 10,
 			itemHeight: 8,
-			textStyle: { fontSize: 11, color: '#36454f' }
+			textStyle: { fontSize: 11, color: CHART_LABEL }
 		},
 		grid: { left: 8, right: 8, top: 28, bottom: 8, containLabel: true },
 		xAxis: {
@@ -73,21 +83,26 @@ export function buildAlertTimeseriesOption(
 			data: categories,
 			boundaryGap: true,
 			axisTick: { show: false },
-			axisLine: { lineStyle: { color: '#dde4e9' } },
-			axisLabel: { color: '#566673', fontSize: 11, hideOverlap: true }
+			axisLine: { lineStyle: { color: CHART_AXIS, width: 1 } },
+			axisLabel: {
+				color: CHART_TEXT,
+				fontSize: 11,
+				fontFamily: MONO_FONT,
+				hideOverlap: true
+			}
 		},
 		yAxis: {
 			type: 'value',
 			minInterval: 1,
-			axisLabel: { color: '#566673', fontSize: 11 },
-			splitLine: { lineStyle: { color: '#e6ebef', type: 'dashed' } }
+			axisLabel: { color: CHART_TEXT, fontSize: 11, fontFamily: MONO_FONT },
+			splitLine: { lineStyle: { color: CHART_GRID, width: 1, type: 'dashed' } }
 		},
 		series: [
 			{
 				name: '告警总数',
 				type: 'bar',
 				barMaxWidth: 18,
-				itemStyle: { color: '#9fc3dc', borderRadius: [2, 2, 0, 0] },
+				itemStyle: { color: CHART_TREND, borderRadius: 0 },
 				data: points.map((point) => point.count)
 			},
 			{
@@ -96,8 +111,8 @@ export function buildAlertTimeseriesOption(
 				symbol: 'circle',
 				symbolSize: 4,
 				showSymbol: false,
-				lineStyle: { color: '#b42318', width: 2 },
-				itemStyle: { color: '#b42318' },
+				lineStyle: { color: CHART_DANGER, width: 2 },
+				itemStyle: { color: CHART_DANGER },
 				data: points.map((point) => highSeverityCount(point))
 			}
 		]

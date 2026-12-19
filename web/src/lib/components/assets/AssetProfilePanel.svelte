@@ -28,6 +28,12 @@
 	let { asset, onClose }: Props = $props();
 
 	const alertsBase = resolve('/alerts');
+	const severityBarClass: Record<number, string> = {
+		1: 'bg-sev1-signal',
+		2: 'bg-sev2-signal',
+		3: 'bg-sev3-signal',
+		4: 'bg-sev4-signal'
+	};
 
 	let days = $state<number>(DEFAULT_ASSET_PROFILE_DAYS);
 	let profile = $state<AssetProfile | null>(null);
@@ -114,12 +120,12 @@
 
 	{#if loading}
 		<div class="mt-3 space-y-2" aria-busy="true">
-			<div class="h-16 animate-pulse rounded-sm border border-line bg-sunken"></div>
+			<div class="h-16 animate-pulse border border-line bg-sunken"></div>
 			<p class="text-[12px] text-ink-3">正在加载资产画像…</p>
 		</div>
 	{:else if error}
 		<div
-			class="mt-3 flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger"
+			class="mt-3 flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">资产画像加载失败</p>
@@ -220,9 +226,9 @@
 											</span>
 											<span class="num text-ink-2">{formatNumber(row.count)}</span>
 										</div>
-										<div class="mt-1 h-1 overflow-hidden rounded-full bg-line">
+										<div class="mt-1 h-1 overflow-hidden bg-line">
 											<div
-												class="h-1 rounded-full bg-primary"
+												class="h-1 {severityBarClass[row.code] ?? 'bg-sev4-signal'}"
 												style={`width: ${Math.round(row.share * 100)}%`}
 											></div>
 										</div>
@@ -313,7 +319,7 @@
 				<p class="mt-0.5 break-words text-[11px] text-ink-3">{view.retentionLabel}</p>
 				<div class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
 					{#each view.events as row (row.key)}
-						<div class="rounded-sm border border-line bg-surface px-2 py-1.5 text-[12px]">
+						<div class="border border-line bg-surface px-2 py-1.5 text-[12px]">
 							<p class="text-[11px] text-ink-3">{row.label}</p>
 							<p class="num mt-0.5 font-semibold text-ink">{formatNumber(row.total)}</p>
 							<p class="mt-0.5 text-[11px] text-ink-3">
@@ -337,7 +343,7 @@
 				{:else}
 					<ul class="mt-1 divide-y divide-line">
 						{#each view.recent as alert (`${alert.sensor_id}:${alert.alert_id}:${alert.ts}`)}
-							<li class="flex flex-wrap items-start justify-between gap-2 py-2 text-[12px]">
+							<li class="-mx-1.5 flex flex-wrap items-start justify-between gap-2 px-1.5 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6]">
 								<div class="min-w-0 flex-1 space-y-1">
 									<div class="flex flex-wrap items-center gap-1">
 										<span class="badge {alert.severityClass}">
@@ -360,7 +366,7 @@
 								</div>
 								<!-- eslint-disable svelte/no-navigation-without-resolve -->
 								<a
-									class="shrink-0 text-[11px] text-primary hover:underline"
+									class="shrink-0 text-[11px] text-link hover:text-link-hover hover:underline"
 									href={buildProfileAlertHref(asset.name, alert, profile.window, alertsBase)}
 								>
 									在告警页打开

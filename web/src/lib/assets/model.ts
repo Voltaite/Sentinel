@@ -98,7 +98,7 @@ export function criticalityMeta(value: string): BadgeMeta {
 		case 'critical':
 			return {
 				label: '关键',
-				className: 'border border-sev1 bg-sev1 text-on-primary'
+				className: 'border border-sev1-line bg-sev1-bg text-sev1'
 			};
 		case 'high':
 			return {

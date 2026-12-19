@@ -94,13 +94,13 @@
 	<div bind:this={container} class="h-full w-full" role="img" aria-label={ariaLabel}></div>
 	{#if !ready && !failed}
 		<div
-			class="pointer-events-none absolute inset-0 animate-pulse rounded-sm bg-sunken"
+			class="pointer-events-none absolute inset-0 animate-pulse border border-line bg-sunken"
 			aria-hidden="true"
 		></div>
 	{/if}
 	{#if failed}
 		<div
-			class="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-sm bg-sunken text-[12px] text-ink-3"
+			class="absolute inset-0 flex flex-col items-center justify-center gap-2 border border-line bg-sunken text-[12px] text-ink-3"
 		>
 			<span>图表加载失败</span>
 			<button type="button" class="btn btn-sm btn-secondary" onclick={retry}>

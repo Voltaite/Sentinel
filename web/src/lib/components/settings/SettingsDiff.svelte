@@ -19,15 +19,15 @@
 	function lineClass(kind: string): string {
 		switch (kind) {
 			case 'add':
-				return 'border-l-2 border-ok-line bg-ok-bg text-ok';
+				return 'bg-ok-bg text-ok';
 			case 'del':
-				return 'border-l-2 border-danger-line bg-danger-bg text-sev1';
+				return 'bg-danger-bg text-danger';
 			case 'note':
-				return 'border-l-2 border-warn-line bg-warn-bg text-warn';
+				return 'bg-warn-bg text-warn';
 			case 'header':
 				return 'bg-sunken font-semibold text-ink-2';
 			default:
-				return 'text-ink-2';
+				return 'bg-surface text-ink-2';
 		}
 	}
 
@@ -36,7 +36,7 @@
 			case 'add':
 				return 'border border-ok-line bg-ok-bg text-ok';
 			case 'del':
-				return 'border border-danger-line bg-danger-bg text-sev1';
+				return 'border border-danger-line bg-danger-bg text-danger';
 			case 'note':
 				return 'border border-warn-line bg-warn-bg text-warn';
 			case 'header':
@@ -54,7 +54,7 @@
 			<span class="badge border-ok-line bg-ok-bg text-ok">
 				新增 +{parsed.added}
 			</span>
-			<span class="badge border-danger-line bg-danger-bg text-sev1">
+			<span class="badge border-danger-line bg-danger-bg text-danger">
 				删除 -{parsed.removed}
 			</span>
 			<span class="badge border-line bg-sunken text-ink-3">
@@ -69,7 +69,7 @@
 		</p>
 	{:else}
 		<div
-			class="panel-sunken num mt-2 max-h-96 min-w-0 overflow-x-hidden overflow-y-auto text-[12px] leading-relaxed"
+			class="border border-line bg-surface num mt-2 max-h-96 min-w-0 overflow-x-hidden overflow-y-auto text-[12px] leading-relaxed"
 			role="region"
 			aria-label={title}
 		>
@@ -79,7 +79,7 @@
 				{:else}
 					<div class="flex min-w-0 items-start gap-2 px-2 py-0.5 {lineClass(line.kind)}">
 						<span
-							class="mt-0.5 w-11 shrink-0 rounded-sm px-1 text-center font-sans text-[11px] leading-4 font-medium {badgeClass(
+							class="mt-0.5 w-11 shrink-0 px-1 text-center font-sans text-[11px] leading-4 font-medium {badgeClass(
 								line.kind
 							)}"
 						>

@@ -57,11 +57,11 @@
 		若 syslog 未启用会返回 409；收集端不可达返回 503。修改 syslog 配置后需先应用（热生效）再测试。
 	</p>
 	{#if error}
-		<div class="mt-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
+		<div class="mt-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 			<p class="break-words">{error}</p>
 		</div>
 	{:else if result}
-		<p class="mt-2 rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
+		<p class="mt-2 border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
 			测试消息已发送到 {result.host}:{result.port}（{result.protocol}）。
 		</p>
 	{/if}

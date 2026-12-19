@@ -27,6 +27,26 @@ describe('asset labels and tag parsing', () => {
 		expect(criticalityMeta('custom').label).toBe('custom');
 	});
 
+	it('uses thin sev tokens for criticality badges instead of solid fills', () => {
+		expect(criticalityMeta('critical').className).toBe(
+			'border border-sev1-line bg-sev1-bg text-sev1'
+		);
+		expect(criticalityMeta('high').className).toBe(
+			'border border-sev2-line bg-sev2-bg text-sev2'
+		);
+		expect(criticalityMeta('medium').className).toBe(
+			'border border-sev3-line bg-sev3-bg text-sev3'
+		);
+		expect(criticalityMeta('low').className).toBe(
+			'border border-sev4-line bg-sev4-bg text-sev4'
+		);
+		for (const level of ['critical', 'high', 'medium', 'low', 'custom']) {
+			const className = criticalityMeta(level).className;
+			expect(className).not.toContain('text-on-primary');
+			expect(className).not.toMatch(/\bbg-sev\d\b(?!-)/);
+		}
+	});
+
 	it('parses tags split by ASCII comma, Chinese comma or newlines', () => {
 		expect(parseTags(' pci, 生产，对外\n  , ')).toEqual(['pci', '生产', '对外']);
 		expect(parseTags('   ')).toEqual([]);

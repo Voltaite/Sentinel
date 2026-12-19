@@ -92,15 +92,55 @@ describe('escapeHtml', () => {
 	});
 });
 
+function fallbackColor(value: string): string {
+	let hash = 0;
+	for (const char of value) {
+		hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+	}
+	return EVENT_TYPE_PALETTE[hash % EVENT_TYPE_PALETTE.length];
+}
+
 describe('eventTypeColor', () => {
-	it('is deterministic for known and unknown event types', () => {
-		expect(eventTypeColor('scan_probe')).toBe(EVENT_TYPE_PALETTE[0]);
-		expect(eventTypeColor('brute_force')).toBe(EVENT_TYPE_PALETTE[1]);
+	it('uses the chart-1..10 palette in fixed order', () => {
+		expect(EVENT_TYPE_PALETTE).toEqual([
+			'#0B6E4F',
+			'#1F5FBF',
+			'#B04A0B',
+			'#8A6200',
+			'#3D5A73',
+			'#6B4FA3',
+			'#0F7C89',
+			'#8B3A62',
+			'#7A5C2E',
+			'#4B5563'
+		]);
+	});
+
+	it('maps every known event type to its exact chart token', () => {
+		const expected: Record<string, string> = {
+			scan_probe: '#0B6E4F',
+			brute_force: '#1F5FBF',
+			network_attack: '#B04A0B',
+			malware_c2: '#8A6200',
+			anomalous_service: '#3D5A73',
+			anomalous_traffic: '#6B4FA3',
+			exfiltration: '#0F7C89',
+			dns_event: '#8B3A62',
+			mining: '#7A5C2E',
+			other: '#4B5563'
+		};
+		for (const [eventType, color] of Object.entries(expected)) {
+			expect(eventTypeColor(eventType)).toBe(color);
+		}
+	});
+
+	it('is deterministic for unknown event types with the hash fallback', () => {
 		const first = eventTypeColor('custom_type');
 		expect(first).toBe(eventTypeColor('custom_type'));
+		expect(first).toBe(fallbackColor('custom_type'));
 		expect(EVENT_TYPE_PALETTE).toContain(first);
-		expect(EVENT_TYPE_PALETTE).toContain(eventTypeColor('constructor'));
-		expect(EVENT_TYPE_PALETTE).toContain(eventTypeColor('__proto__'));
+		expect(eventTypeColor('constructor')).toBe(fallbackColor('constructor'));
+		expect(eventTypeColor('__proto__')).toBe(fallbackColor('__proto__'));
 	});
 
 	it('falls back to the default meta for prototype-chain kind keys', () => {
@@ -121,18 +161,65 @@ describe('buildSankeyOption', () => {
 		expect(nodes[0].displayLabel).toBe('10.0.0.1');
 		expect(nodes[0].kind).toBe('source');
 		expect(nodes[0].value).toBe(5);
-		expect((nodes[0].itemStyle as { color: string }).color).toBe(SANKEY_KIND_META.source.color);
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#B04A0B');
+		expect(nodes[0].itemStyle).toMatchObject({ borderColor: '#FFFFFF', borderWidth: 1 });
+		expect((nodes[1].itemStyle as { color: string }).color).toBe('#1F5FBF');
 		expect(nodes[1].eventType).toBe('scan_probe');
 		expect(nodes[1].displayLabel).toBe('扫描探测');
 		expect(nodes[1].value).toBe(5);
 		expect(nodes[2].kind).toBe('target');
 		expect(nodes[2].depth).toBe(2);
 		expect(nodes[2].value).toBe(5);
+		expect((nodes[2].itemStyle as { color: string }).color).toBe('#8A6200');
 		expect(nodes[3].displayLabel).toBe('未分组');
 		expect(nodes[3].value).toBe(5);
+		expect((nodes[3].itemStyle as { color: string }).color).toBe('#5B6B78');
 		expect(nodes[3].label).toEqual({ position: 'left' });
+		expect(SANKEY_KIND_META.asset_group.color).toBe('#0B6E4F');
 		expect(series.label?.show).toBe(true);
 		expect(series.label?.formatter?.({ data: { displayLabel: '10.0.0.1' } })).toBe('10.0.0.1');
+	});
+
+	it('only treats asset_group nodes labelled 未分组 as the muted ungrouped color', () => {
+		const option = buildSankeyOption({
+			nodes: [
+				{ id: 'src:x', kind: 'source', label: '未分组' },
+				{ id: 'group:missing', kind: 'asset_group', label: '__ungrouped__' }
+			],
+			links: [],
+			truncated: false
+		});
+		const nodes = firstSeries(option).data ?? [];
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#B04A0B');
+		expect((nodes[1].itemStyle as { color: string }).color).toBe('#5B6B78');
+	});
+
+	it('keeps the independent fallback meta for unknown kinds', () => {
+		const option = buildSankeyOption({
+			nodes: [{ id: 'x:1', kind: 'mystery', label: 'Mystery' }],
+			links: [],
+			truncated: false
+		});
+		const nodes = firstSeries(option).data ?? [];
+		expect(nodes[0].displayLabel).toBe('Mystery');
+		expect(nodes[0].kind).toBe('mystery');
+		expect(nodes[0].depth).toBe(0);
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#94A3AE');
+		expect(SANKEY_FALLBACK_META.label).toBe('其他');
+		const html = tooltipFormatter(option)({ dataType: 'node', data: nodes[0] });
+		expect(html).toContain('其他');
+		expect(html).toContain('Mystery');
+	});
+
+	it('uses the flat square tooltip style', () => {
+		const option = buildSankeyOption(sankeyFixture);
+		expect(option.tooltip).toMatchObject({
+			backgroundColor: '#FFFFFF',
+			borderColor: '#D7DFE7',
+			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: 'border-radius:0;box-shadow:none;'
+		});
 	});
 
 	it('computes node counts from the aggregated links instead of relying on ECharts', () => {
@@ -249,11 +336,20 @@ describe('buildDistributionOption', () => {
 			value: 10,
 			eventType: 'scan_probe'
 		});
+		expect((data[0].itemStyle as { color: string }).color).toBe('#0B6E4F');
 		expect((data[0].itemStyle as { color: string }).color).toBe(eventTypeColor('scan_probe'));
 		expect(data[1]).toMatchObject({
 			name: '暴力破解',
 			value: 5,
 			eventType: 'brute_force'
+		});
+		expect((data[1].itemStyle as { color: string }).color).toBe('#1F5FBF');
+		expect(option.tooltip).toMatchObject({
+			backgroundColor: '#FFFFFF',
+			borderColor: '#D7DFE7',
+			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: 'border-radius:0;box-shadow:none;'
 		});
 	});
 
@@ -299,8 +395,34 @@ describe('buildTrendOption', () => {
 		expect(xAxisData(option)).toEqual(['12-16 08:00', '12-16 09:00', '12-16 10:00']);
 		const seriesList = option.series as SeriesRecord[];
 		expect(seriesList).toHaveLength(2);
-		expect(seriesList[0]).toMatchObject({ name: '告警总数', type: 'bar', data: [2, 0, 3] });
-		expect(seriesList[1]).toMatchObject({ name: '高危告警', type: 'line', data: [1, 0, 2] });
+		expect(seriesList[0]).toMatchObject({
+			name: '告警总数',
+			type: 'bar',
+			data: [2, 0, 3],
+			itemStyle: { color: '#2E7D5B', borderRadius: 0 }
+		});
+		expect(seriesList[1]).toMatchObject({
+			name: '高危告警',
+			type: 'line',
+			data: [1, 0, 2],
+			lineStyle: { color: '#A51F15', width: 2 },
+			itemStyle: { color: '#A51F15' }
+		});
+		expect(option.color).toEqual(['#2E7D5B', '#A51F15']);
+		expect(option.tooltip).toMatchObject({
+			backgroundColor: '#FFFFFF',
+			borderColor: '#D7DFE7',
+			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: 'border-radius:0;box-shadow:none;'
+		});
+		expect((option.xAxis as { axisLine?: { lineStyle?: { color?: string } } }).axisLine?.lineStyle?.color).toBe(
+			'#D7DFE7'
+		);
+		expect((option.yAxis as { splitLine?: { lineStyle?: { color?: string; type?: string } } }).splitLine?.lineStyle).toMatchObject({
+			color: '#E4E9EE',
+			type: 'dashed'
+		});
 
 		expect(xAxisData(buildTrendOption(trendFixture, 60))).toEqual(['08:00', '09:00', '10:00']);
 		expect(xAxisData(buildTrendOption(trendFixture, 86400))).toEqual(['12-16', '12-16', '12-16']);

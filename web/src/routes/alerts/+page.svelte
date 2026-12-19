@@ -134,6 +134,7 @@
 	let selectedAlert = $state<AlertItem | null>(null);
 	let drawerOpen = $state(false);
 	let searchInput: HTMLInputElement | undefined = $state();
+	let selectAllInput: HTMLInputElement | undefined = $state();
 
 	let triageStates = $state<Record<string, AlertState>>({});
 	let stateLoadingId = $state<string | null>(null);
@@ -185,6 +186,12 @@
 	let allPageSelected = $derived(
 		alerts.length > 0 && alerts.every((alert) => selectedBatchIds.includes(alert.alert_id))
 	);
+	let somePageSelected = $derived(
+		!allPageSelected && alerts.some((alert) => selectedBatchIds.includes(alert.alert_id))
+	);
+	$effect(() => {
+		if (selectAllInput) selectAllInput.indeterminate = somePageSelected;
+	});
 	let gridTemplate = $derived(alertGridTemplate(columnPrefs));
 	let visibleColumnCount = $derived(
 		ALERT_COLUMN_DEFS.filter((column) => columnPrefs[column.id]).length
@@ -219,10 +226,10 @@
 	};
 
 	function severityBandClass(code: number): string {
-		if (code === 1) return 'bg-sev1';
-		if (code === 2) return 'bg-sev2';
-		if (code === 3) return 'bg-sev3';
-		return 'bg-sev4';
+		if (code === 1) return 'bg-sev1-signal';
+		if (code === 2) return 'bg-sev2-signal';
+		if (code === 3) return 'bg-sev3-signal';
+		return 'bg-sev4-signal';
 	}
 
 	function severityFilterClass(code: number, active: boolean): string {
@@ -876,12 +883,12 @@
 			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">告警 Triage</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				首屏待处理队列 · 筛选条件同步 URL · 快捷键
-				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">/</kbd>
-				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">j/k</kbd>
-				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">Enter</kbd>
-				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">a</kbd>
-				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">c</kbd>
-				<kbd class="num rounded-sm border border-line bg-surface px-1 text-[11px]">Esc</kbd>
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">/</kbd>
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">j/k</kbd>
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">Enter</kbd>
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">a</kbd>
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">c</kbd>
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">Esc</kbd>
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -896,16 +903,16 @@
 			<details class="relative">
 				<summary class="btn btn-md btn-secondary cursor-pointer list-none">列显示</summary>
 				<div
-					class="absolute right-0 z-20 mt-1 w-44 space-y-1 rounded-sm border border-line bg-surface p-2 shadow-[0_8px_24px_rgba(14,27,37,0.12)]"
+					class="absolute right-0 z-20 mt-1 w-44 space-y-1 border border-line bg-surface p-2"
 				>
 					<p class="px-1 pb-1 text-[11px] font-medium text-ink-3">显示列（本地记忆）</p>
 					{#each ALERT_COLUMN_DEFS as column (column.id)}
 						<label
-							class="flex cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-[12px] text-ink-2 hover:bg-sunken"
+							class="flex cursor-pointer items-center gap-1.5 px-1 py-0.5 text-[12px] text-ink-2 hover:bg-sunken"
 						>
 							<input
 								type="checkbox"
-								class="accent-primary"
+								class="chk-input accent-primary"
 								checked={columnPrefs[column.id]}
 								disabled={columnPrefs[column.id] && visibleColumnCount <= 1}
 								onchange={(event) => toggleColumn(column.id, event)}
@@ -927,53 +934,105 @@
 	</header>
 
 	<!-- Triage readout strip (derived from the currently loaded list) -->
-	<section class="panel flex min-h-16 flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2" aria-label="Triage 概览">
-		<div class="min-w-0">
+	<section
+		class="panel flex min-h-16 flex-wrap items-stretch divide-x divide-line"
+		aria-label="Triage 概览"
+	>
+		<div class="min-w-0 px-4 py-2">
 			<div class="flex items-baseline gap-2">
 				<span class="text-[12px] leading-snug text-ink-3">待处理</span>
 				<span class="text-[11px] leading-snug text-ink-3">当前已加载范围</span>
 			</div>
 			<p
 				class="num text-[28px] leading-8 font-semibold {statusCounts.open > 0
-					? 'text-st-open'
+					? 'text-ink'
 					: 'text-ink-3'}"
 			>
 				{formatNumber(statusCounts.open)}
 			</p>
 		</div>
-		<div class="min-w-[12rem] flex-1">
-			<div class="flex h-2 w-full overflow-hidden rounded-sm bg-line" aria-hidden="true">
+		<div class="min-w-[12rem] flex-1 px-4 py-2">
+			<div class="flex h-2 w-full bg-line" aria-hidden="true">
 				{#if severityCounts[1] > 0}
 					<span
-						class="h-full bg-sev1"
+						class="h-full border-r border-surface bg-sev1-signal last:border-r-0"
 						style="width: {(severityCounts[1] / severityTotal) * 100}%"
 					></span>
 				{/if}
 				{#if severityCounts[2] > 0}
 					<span
-						class="h-full bg-sev2"
+						class="h-full border-r border-surface bg-sev2-signal last:border-r-0"
 						style="width: {(severityCounts[2] / severityTotal) * 100}%"
 					></span>
 				{/if}
 				{#if severityCounts[3] > 0}
 					<span
-						class="h-full bg-sev3"
+						class="h-full border-r border-surface bg-sev3-signal last:border-r-0"
 						style="width: {(severityCounts[3] / severityTotal) * 100}%"
 					></span>
 				{/if}
 				{#if severityCounts[4] > 0}
 					<span
-						class="h-full bg-sev4"
+						class="h-full border-r border-surface bg-sev4-signal last:border-r-0"
 						style="width: {(severityCounts[4] / severityTotal) * 100}%"
 					></span>
 				{/if}
+			</div>
+			<svg
+				class="mt-1 block h-2 w-full"
+				viewBox="0 0 1000 8"
+				height="8"
+				preserveAspectRatio="none"
+				aria-hidden="true"
+				focusable="false"
+			>
+				<line
+					x1="0"
+					y1="7.5"
+					x2="1000"
+					y2="7.5"
+					stroke="var(--color-line-strong)"
+					stroke-width="1"
+					vector-effect="non-scaling-stroke"
+				/>
+				{#each Array.from({ length: 101 }, (_, index) => index) as tick (tick)}
+					<line
+						x1={tick * 10}
+						y1={tick % 10 === 0 ? 2 : 5}
+						x2={tick * 10}
+						y2="8"
+						stroke={tick % 10 === 0 ? 'var(--color-line-strong)' : 'var(--color-line)'}
+						stroke-width="1"
+						vector-effect="non-scaling-stroke"
+					/>
+				{/each}
+			</svg>
+			<div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-snug text-ink-3">
+				<span class="inline-flex items-center gap-1">
+					<span class="h-2 w-2 shrink-0 bg-sev1-signal" aria-hidden="true"></span>
+					严重 {formatNumber(severityCounts[1])}
+				</span>
+				<span class="inline-flex items-center gap-1">
+					<span class="h-2 w-2 shrink-0 bg-sev2-signal" aria-hidden="true"></span>
+					高危 {formatNumber(severityCounts[2])}
+				</span>
+				<span class="inline-flex items-center gap-1">
+					<span class="h-2 w-2 shrink-0 bg-sev3-signal" aria-hidden="true"></span>
+					中危 {formatNumber(severityCounts[3])}
+				</span>
+				<span class="inline-flex items-center gap-1">
+					<span class="h-2 w-2 shrink-0 bg-sev4-signal" aria-hidden="true"></span>
+					低危 {formatNumber(severityCounts[4])}
+				</span>
 			</div>
 			<p class="mt-1 text-[11px] leading-snug text-ink-3">
 				严重 {formatNumber(severityCounts[1])} / 高危 {formatNumber(severityCounts[2])} / 中危
 				{formatNumber(severityCounts[3])} / 低危 {formatNumber(severityCounts[4])}
 			</p>
 		</div>
-		<div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-ink-3">
+		<div
+			class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 text-[12px] text-ink-3"
+		>
 			<span>
 				已确认
 				<span class="num font-medium text-ink-2">{formatNumber(statusCounts.acknowledged)}</span>
@@ -999,16 +1058,16 @@
 	{/if}
 
 	{#if !canWrite}
-		<p class="rounded-sm border border-line bg-sunken px-3 py-1.5 text-[12px] text-ink-3">
+		<p class="border border-line bg-sunken px-3 py-1.5 text-[12px] text-ink-3">
 			{readOnlyMessage}
 		</p>
 	{/if}
 
 	{#if (triageError || triageNotice) && !drawerOpen}
 		<div
-			class="flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3 py-1.5 text-[12px] {triageError
-				? 'border-danger-line bg-danger-bg text-danger'
-				: 'border-ok-line bg-ok-bg text-ok'}"
+			class="flex flex-wrap items-center justify-between gap-2 border px-3 py-1.5 text-[12px] {triageError
+				? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg text-danger'
+				: 'border-ok-line border-l-[3px] border-l-ok bg-ok-bg text-ok'}"
 			role={triageError ? 'alert' : 'status'}
 		>
 			<span class="break-words">{triageError ?? triageNotice}</span>
@@ -1232,7 +1291,7 @@
 					{/each}
 					<button
 						type="button"
-						class="btn btn-sm border border-line bg-surface text-ink-3 hover:bg-sunken"
+						class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
 						onclick={clearTimeRange}
 					>
 						清除时间
@@ -1265,7 +1324,7 @@
 
 		{#if filterError}
 			<p
-				class="rounded-sm border border-danger-line bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+				class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 				role="alert"
 			>
 				{filterError}
@@ -1279,17 +1338,17 @@
 	{#if loading}
 		<div class="panel p-4">
 			<div class="space-y-2" aria-hidden="true">
-				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
-				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
-				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
-				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
-				<div class="h-5 animate-pulse rounded-sm bg-sunken"></div>
+				<div class="h-5 animate-pulse bg-sunken"></div>
+				<div class="h-5 animate-pulse bg-sunken"></div>
+				<div class="h-5 animate-pulse bg-sunken"></div>
+				<div class="h-5 animate-pulse bg-sunken"></div>
+				<div class="h-5 animate-pulse bg-sunken"></div>
 			</div>
 			<p class="mt-3 text-[12px] text-ink-3">正在加载告警…</p>
 		</div>
 	{:else if filterError && alerts.length === 0}
 		<div
-			class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">筛选条件无效</p>
@@ -1304,7 +1363,7 @@
 		</div>
 	{:else if firstLoadError}
 		<div
-			class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">告警加载失败</p>
@@ -1332,7 +1391,7 @@
 			<p class="mt-1 text-[12px] text-ink-3">状态筛选需要分批扫描，可继续加载后续记录。</p>
 			{#if loadMoreError}
 				<div
-					class="mx-auto mt-3 flex max-w-xl flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-left text-[12px] text-danger"
+					class="mx-auto mt-3 flex max-w-xl flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-left text-[12px] text-danger"
 					role="alert"
 				>
 					<p class="break-words">加载更多失败：{loadMoreError}</p>
@@ -1363,19 +1422,22 @@
 				class="hidden h-8 items-center border-b border-line bg-sunken pr-3 pl-9 text-[12px] font-medium text-ink-3 md:grid md:gap-3"
 				style="grid-template-columns: {gridTemplate}"
 			>
-				{#if columnPrefs.time}<span data-column="time">时间</span>{/if}
+				{#if columnPrefs.time}<span data-column="time" class="num">时间</span>{/if}
 				{#if columnPrefs.severity}<span data-column="severity">级别</span>{/if}
 				{#if columnPrefs.signature}<span data-column="signature">签名</span>{/if}
 				{#if columnPrefs.count}
 					<span
 						data-column="count"
+						class="num"
 						title={ALERT_COUNT_HINT}
 						aria-label={`告警次数：${ALERT_COUNT_HINT}`}>告警次数</span
 					>
 				{/if}
-				{#if columnPrefs.endpoints}<span data-column="endpoints">源 → 目的</span>{/if}
+				{#if columnPrefs.endpoints}
+					<span data-column="endpoints" class="num">源 → 目的</span>
+				{/if}
 				{#if columnPrefs.protocol}
-					<span data-column="protocol" class="hidden xl:block">协议</span>
+					<span data-column="protocol" class="num hidden xl:block">协议</span>
 				{/if}
 				{#if columnPrefs.status}<span data-column="status">确认状态</span>{/if}
 				{#if columnPrefs.assignee}<span data-column="assignee">负责人 / 更新时间</span>{/if}
@@ -1397,7 +1459,7 @@
 					<li
 						class="relative flex min-w-0 items-start gap-2 px-3 py-1.5 transition-colors duration-150 md:min-h-11 md:items-center {selected
 							? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
-							: 'hover:bg-sunken'}"
+							: 'hover:bg-[#F3FAF6]'}"
 					>
 						<span
 							aria-hidden="true"
@@ -1409,7 +1471,7 @@
 						></span>
 						<input
 							type="checkbox"
-							class="mt-1 h-3.5 w-3.5 shrink-0 accent-primary md:mt-0"
+							class="chk-input mt-1 h-3.5 w-3.5 shrink-0 accent-primary md:mt-0"
 							aria-label={`选择告警 ${alert.signature}`}
 							checked={batchSelected}
 							onchange={(event) =>
@@ -1480,7 +1542,7 @@
 										{/if}
 										<span
 											data-testid="alert-mobile-status"
-											class="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-2"
+											class="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink"
 										>
 											<span
 												class="h-1.5 w-1.5 shrink-0 rounded-full {statusDot[status]}"
@@ -1490,7 +1552,7 @@
 										{#if columnPrefs.assignee}
 											<span>
 												{assignee ?? '—'}
-												{#if triageUpdated}· {formatTimestamp(triageUpdated)}{/if}
+												{#if triageUpdated}<span class="num">· {formatTimestamp(triageUpdated)}</span>{/if}
 											</span>
 										{/if}
 									</p>
@@ -1529,7 +1591,7 @@
 							{#if columnPrefs.protocol}
 								<span
 									data-column="protocol"
-									class="num hidden items-center rounded-sm border border-line px-1 text-[11px] leading-4 text-ink-2 xl:inline-flex"
+									class="num hidden items-center border border-line bg-sunken px-1 text-[11px] leading-4 text-ink-2 xl:inline-flex"
 								>
 									{protocolLabel(alert)}
 								</span>
@@ -1540,7 +1602,7 @@
 									<span
 										class="h-1.5 w-1.5 shrink-0 rounded-full {statusDot[status]}"
 									></span>
-									<span class="text-[12px] text-ink-2">{statusMeta.label}</span>
+									<span class="text-[12px] text-ink">{statusMeta.label}</span>
 								</span>
 							{/if}
 
@@ -1551,7 +1613,7 @@
 								>
 									{assignee ?? '—'}
 									{#if triageUpdated}
-										· {formatTimestamp(triageUpdated)}
+										<span class="num">· {formatTimestamp(triageUpdated)}</span>
 									{/if}
 								</span>
 							{/if}
@@ -1562,7 +1624,7 @@
 		</div>
 		{#if loadMoreError}
 			<div
-				class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+				class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 				role="alert"
 			>
 				<p class="break-words">加载更多失败：{loadMoreError}</p>
@@ -1589,16 +1651,29 @@
 		{/if}
 
 		<div
-			class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-3 py-2"
+			class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 border-x border-b border-line bg-surface px-3 py-2 {selectedBatchIds.length > 0
+				? 'border-t-2 border-t-primary'
+				: 'border-t border-t-line'}"
 		>
 			<div class="flex flex-wrap items-center gap-2 text-[12px]">
 				<label class="inline-flex cursor-pointer items-center gap-1.5 text-ink-2">
-					<input
-						type="checkbox"
-						class="h-3.5 w-3.5 accent-primary"
-						checked={allPageSelected}
-						onchange={toggleAllPage}
-					/>
+					<span class="relative inline-flex h-3.5 w-3.5 shrink-0">
+						<input
+							bind:this={selectAllInput}
+							type="checkbox"
+							class="chk-input h-3.5 w-3.5 accent-primary"
+							checked={allPageSelected}
+							onchange={toggleAllPage}
+						/>
+						{#if somePageSelected}
+							<span
+								aria-hidden="true"
+								class="pointer-events-none absolute inset-0 border border-primary bg-primary-tint"
+							>
+								<span class="absolute top-[6px] right-[2px] left-[2px] h-0.5 bg-primary"></span>
+							</span>
+						{/if}
+					</span>
 					<span>全选当前页</span>
 				</label>
 				<span class="text-ink-3">
@@ -1656,9 +1731,9 @@
 
 		{#if batchError || batchNotice}
 			<div
-				class="flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3 py-1.5 text-[12px] {batchError
-					? 'border-danger-line bg-danger-bg text-danger'
-					: 'border-ok-line bg-ok-bg text-ok'}"
+				class="flex flex-wrap items-center justify-between gap-2 border px-3 py-1.5 text-[12px] {batchError
+					? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg text-danger'
+					: 'border-ok-line border-l-[3px] border-l-ok bg-ok-bg text-ok'}"
 				role={batchError ? 'alert' : 'status'}
 			>
 				<span class="break-words">{batchError ?? batchNotice}</span>

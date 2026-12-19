@@ -1,0 +1,2923 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel WebUI 视觉重构草图 · 监听栅格 SIGNAL GRID</title>
+<style>
+:root {
+  /* 顶栏（近黑监听台） */
+  --topbar: #0B1219;
+  --topbar-line: #24313E;
+  --topbar-ink: #F1F5F9;
+  --topbar-muted: #9FB0BE;
+  --topbar-accent: #34D399;
+  --brand: #149D66;
+  --brand-ink: #07130D;
+  --topbar-field: #0F1A24;
+  --topbar-field-line: #2A3946;
+  /* 画布与表面 */
+  --canvas: #EEF2F6;
+  --surface: #FFFFFF;
+  --sunken: #F6F8FA;
+  --surface-2: #F9FBFC;
+  --line: #D7DFE7;
+  --line-strong: #7B8B9A;
+  --hairline: #E4E9EE;
+  --grid: #E4E9EE;
+  /* 文字 */
+  --ink: #0C1720;
+  --ink-2: #33424F;
+  --ink-3: #52616E;
+  --ink-4: #5B6B78;
+  /* 主色（绿）与链接（蓝） */
+  --primary: #0B6E4F;
+  --primary-hover: #095940;
+  --primary-tint: #E6F4ED;
+  --primary-line: #B7DCCB;
+  --on-primary: #FFFFFF;
+  --link: #175DA8;
+  --link-hover: #104A87;
+  --link-tint: #EAF2FB;
+  --link-line: #BBD4EC;
+  /* 语义色 */
+  --ok: #0B6E4F; --ok-bg: #E6F4ED; --ok-line: #B7DCCB;
+  --warn: #8A6200; --warn-bg: #FFF7D6; --warn-line: #E3CB7D;
+  --danger: #A51F15; --danger-hover: #7F1710; --danger-hover-bg: #FAD9D4; --danger-bg: #FDECEA; --danger-line: #F0B5AE;
+  /* 严重级别 */
+  --sev1: #A51F15; --sev1-signal: #D92D20; --sev1-bg: #FDECEA; --sev1-line: #F0B5AE;
+  --sev2: #B04A0B; --sev2-signal: #C4510A; --sev2-bg: #FFF2E6; --sev2-line: #F1C29C;
+  --sev3: #8A6200; --sev3-signal: #A97900; --sev3-bg: #FFF7D6; --sev3-line: #E3CB7D;
+  --sev4: #3D5A73; --sev4-signal: #5B86A8; --sev4-bg: #EDF2F6; --sev4-line: #C9D6E0;
+  /* 处置状态 LED */
+  --st-open: #B45309;
+  --st-ack: #1F5FBF;
+  --st-closed: #5B6B78;
+  --st-fp: #0B6E4F;
+  /* 图表 */
+  --chart-1: #0B6E4F;
+  --chart-2: #1F5FBF;
+  --chart-3: #B04A0B;
+  --chart-4: #8A6200;
+  --chart-5: #3D5A73;
+  --chart-6: #6B4FA3;
+  --chart-7: #0F7C89;
+  --chart-8: #8B3A62;
+  --chart-9: #7A5C2E;
+  --chart-10: #4B5563;
+  --chart-trend: #2E7D5B;
+  --sankey-source: #B04A0B;
+  --sankey-type: #1F5FBF;
+  --sankey-target: #8A6200;
+  --sankey-group: #0B6E4F;
+  --sankey-other: #5B6B78;
+  /* 终端块 */
+  --term-bg: #0C141C;
+  --term-surface: #111B25;
+  --term-line: #2A3948;
+  --term-ink: #D7E1EA;
+  --term-muted: #9FB0BE;
+  --term-accent: #5EE6A8;
+  --term-warn: #F0B45A;
+  --term-danger: #FF8A80;
+  /* 遮罩与阴影（仅抽屉与确认对话框） */
+  --scrim: rgba(6, 12, 18, .48);
+  --shadow-drawer: -12px 0 32px rgba(7, 13, 20, .22);
+  --shadow-dialog: 0 18px 48px rgba(7, 13, 20, .22);
+  /* 字体：仅系统字体，不引外链 */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", "WenQuanYi Zen Hei Mono", monospace;
+  --ctrl-h: 32px;
+  --btn-sm-h: 28px;
+  --row-h: 42px;
+  --topbar-h: 56px;
+}
+
+*, *::before, *::after { box-sizing: border-box; border-radius: 0; }
+[hidden] { display: none !important; }
+html {
+  -webkit-text-size-adjust: 100%;
+  scrollbar-color: var(--line-strong) var(--sunken);
+}
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--link); text-decoration: none; }
+a:hover { color: var(--link-hover); text-decoration: underline; }
+button, input, select, textarea { font-family: inherit; font-size: inherit; line-height: inherit; color: inherit; }
+button { cursor: pointer; }
+h1, h2, h3, p, ul, ol, dl, dd, dt, pre { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+svg { overflow: visible; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: var(--sunken); }
+::-webkit-scrollbar-thumb { background: var(--line-strong); border: 0; }
+
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.micro { font-size: 11px; line-height: 16px; color: var(--ink-4); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.topbar :focus-visible { outline-color: var(--topbar-accent); }
+
+/* ============ 顶栏：56px 近黑横栏 ============ */
+.topbar {
+  position: sticky; top: 0; z-index: 50;
+  min-height: 56px; padding: 0 16px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  background: var(--topbar);
+  border-bottom: 1px solid var(--topbar-line);
+  color: var(--topbar-ink);
+}
+.brand {
+  display: flex; align-items: center; gap: 9px; flex: none;
+  color: var(--topbar-ink); text-decoration: none;
+}
+.brand:hover { color: var(--topbar-ink); text-decoration: none; }
+.brand-mark { width: 30px; height: 30px; display: block; flex: none; }
+.brand-text { display: flex; flex-direction: column; gap: 2px; line-height: 1; }
+.brand-name {
+  font-size: 13px; line-height: 15px; font-weight: 700; letter-spacing: .09em;
+  color: var(--topbar-ink); white-space: nowrap;
+}
+.brand-sub {
+  font-size: 10.5px; line-height: 13px; letter-spacing: .02em;
+  color: var(--topbar-muted); white-space: nowrap;
+}
+.top-search {
+  flex: 1 1 320px; max-width: 540px; margin: 0 auto;
+  display: flex; align-items: center; min-width: 0;
+}
+.top-input {
+  flex: 1; min-width: 0; height: 36px; padding: 0 10px;
+  background: var(--topbar-field);
+  border: 1px solid var(--topbar-field-line);
+  color: var(--topbar-ink); font-size: 12px;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.top-input::placeholder { color: var(--topbar-muted); }
+.top-input:hover { border-color: var(--topbar-muted); }
+.top-input:focus { border-color: var(--topbar-accent); }
+.top-input:focus-visible { outline: 2px solid var(--topbar-accent); outline-offset: 1px; }
+.top-submit {
+  flex: none; height: 36px; padding: 0 12px; margin-left: -1px;
+  background: var(--primary); border: 1px solid var(--primary);
+  color: var(--on-primary); font-size: 12px; font-weight: 700;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.top-submit:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+.top-right {
+  margin-left: auto; display: flex; align-items: center; gap: 10px;
+  flex: none; white-space: nowrap; font-size: 12px; color: var(--topbar-muted);
+}
+.top-user { color: var(--topbar-ink); font-size: 12px; }
+.top-role {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
+  border: 1px solid var(--topbar-field-line); background: var(--topbar-field);
+  color: var(--topbar-ink); font-size: 11px; line-height: 1;
+}
+.top-logout {
+  height: 26px; padding: 0 8px; background: transparent;
+  border: 1px solid var(--topbar-line); color: var(--topbar-muted);
+  font-size: 11.5px;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.top-logout:hover { background: var(--term-surface); border-color: var(--topbar-muted); }
+
+/* ============ 外壳与侧栏 ============ */
+.app { min-height: 100vh; background: var(--canvas); }
+.shell { display: flex; align-items: flex-start; min-height: calc(100vh - 56px); }
+.sidebar {
+  width: 192px; flex: 0 0 192px;
+  background: var(--surface); border-right: 1px solid var(--line);
+  position: sticky; top: 56px; height: calc(100vh - 56px);
+  display: flex; flex-direction: column; overflow-y: auto;
+}
+.side-label {
+  padding: 12px 16px 6px; font-size: 11px; line-height: 16px;
+  color: var(--ink-4); letter-spacing: .04em;
+}
+.nav { display: flex; flex-direction: column; }
+.nav-item {
+  display: flex; align-items: center; gap: 9px; height: 36px;
+  padding: 0 12px 0 14px;
+  border-left: 2px solid transparent; border-bottom: 2px solid transparent;
+  color: var(--ink-2); font-size: 12.5px; text-decoration: none; white-space: nowrap;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.nav-item:hover { background: var(--sunken); color: var(--ink-2); text-decoration: none; }
+.nav-item[aria-current="page"] {
+  background: var(--primary-tint); border-left-color: var(--primary);
+  color: var(--primary); font-weight: 600;
+}
+.nav-item[aria-current="page"]:hover { background: var(--primary-tint); }
+.nav-ico { width: 16px; height: 16px; flex: none; display: block; }
+.side-foot {
+  margin-top: auto; padding: 10px 14px;
+  border-top: 1px solid var(--hairline);
+  font-size: 10.5px; line-height: 15px; color: var(--ink-4);
+}
+.side-foot .mono { display: block; margin-top: 2px; font-size: 10px; letter-spacing: .04em; }
+.main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+main { flex: 1; min-width: 0; padding: 16px 20px 0; }
+.page { min-width: 0; }
+.stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+#page-settings .stack {
+  min-height: calc(100vh - 56px - 16px);
+}
+
+/* ============ 页头与通用 ============ */
+.page-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 8px 16px; flex-wrap: wrap; min-width: 0;
+}
+h1 {
+  font-size: 20px; line-height: 26px; font-weight: 700; letter-spacing: .01em;
+  color: var(--ink);
+}
+.page-sub { margin-top: 3px; font-size: 12px; line-height: 17px; color: var(--ink-3); }
+kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 4px;
+  border: 1px solid var(--line-strong); background: var(--surface-2);
+  font-family: var(--font-mono); font-size: 10.5px; line-height: 1;
+  color: var(--ink-2); vertical-align: 1px;
+}
+.head-meta {
+  display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap;
+  justify-content: flex-end; padding-top: 3px; font-size: 12px; color: var(--ink-3);
+}
+.sse { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); }
+.dot {
+  width: 6px; height: 6px; border-radius: 3px;
+  display: inline-block; flex: none; background: var(--ink-4);
+}
+.dot-ok { background: var(--ok); }
+.dot-accent { background: var(--topbar-accent); }
+.dot-open { background: var(--st-open); }
+.dot-ack { background: var(--st-ack); }
+.dot-closed { background: var(--st-closed); }
+.dot-fp { background: var(--st-fp); }
+.dot-warn { background: var(--warn); }
+.card {
+  background: var(--surface); border: 1px solid var(--line);
+  min-width: 0;
+}
+.sec-title { font-size: 13px; line-height: 18px; font-weight: 700; color: var(--ink); }
+.sec-sub { margin-top: 2px; font-size: 11.5px; line-height: 16px; color: var(--ink-3); }
+.card-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 8px 12px; flex-wrap: wrap; min-width: 0;
+}
+.link { color: var(--link); text-decoration: none; }
+.link:hover { color: var(--link-hover); text-decoration: underline; }
+
+/* ============ 控件 ============ */
+.btn {
+  height: var(--ctrl-h); padding: 0 12px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border: 1px solid transparent; background: var(--surface); color: var(--ink-2);
+  font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap; text-decoration: none;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.btn:hover { text-decoration: none; }
+.btn-sm { height: var(--btn-sm-h); padding: 0 10px; }
+.btn-primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-primary); }
+.btn-secondary { background: var(--surface); border-color: var(--line-strong); color: var(--ink-2); }
+.btn-secondary:hover { background: var(--sunken); border-color: var(--ink-4); }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--ink-2); }
+.btn-ghost:hover { background: var(--sunken); border-color: transparent; }
+.btn-danger { background: var(--danger-bg); border-color: var(--danger-line); color: var(--danger); }
+.btn-danger:hover { background: var(--danger-hover-bg); border-color: var(--danger-hover); color: var(--danger-hover); }
+.btn-danger-solid { background: var(--danger); border-color: var(--danger); color: var(--on-primary); }
+.btn-danger-solid:hover { background: var(--danger-hover); border-color: var(--danger-hover); color: var(--on-primary); }
+.btn[disabled] { opacity: .45; cursor: not-allowed; }
+
+.input {
+  width: 100%; min-width: 0; height: var(--ctrl-h); padding: 0 8px;
+  border: 1px solid var(--line-strong); background: var(--surface);
+  color: var(--ink); font-size: 12px;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.input::placeholder { color: var(--ink-4); }
+.input:hover { border-color: var(--ink-4); }
+.input:focus { border-color: var(--primary); }
+.input:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+select.input {
+  appearance: none; -webkit-appearance: none; padding-right: 24px;
+  background-color: var(--surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2352616E' stroke-width='1.4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 8px center; background-size: 10px 6px;
+}
+.textarea { height: auto; padding: 6px 8px; resize: none; line-height: 17px; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.field .lbl {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font-size: 11.5px; line-height: 16px; color: var(--ink-3);
+}
+.field .lbl .req { color: var(--ink-4); font-size: 10.5px; }
+.field-help { font-size: 10.5px; line-height: 15px; color: var(--ink-4); }
+
+.seg-group { display: flex; gap: 4px; height: var(--ctrl-h); min-width: 0; }
+.seg-btn {
+  flex: 1; min-width: 0; height: var(--ctrl-h); padding: 0 4px;
+  border: 1px solid var(--line-strong); background: var(--surface);
+  color: var(--ink-2); font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.seg-btn:hover { background: var(--sunken); border-color: var(--ink-4); }
+.seg-btn[aria-pressed="true"].sev1 { background: var(--sev1-bg); border-color: var(--sev1-line); color: var(--sev1); }
+.seg-btn[aria-pressed="true"].sev2 { background: var(--sev2-bg); border-color: var(--sev2-line); color: var(--sev2); }
+.seg-btn[aria-pressed="true"].sev3 { background: var(--sev3-bg); border-color: var(--sev3-line); color: var(--sev3); }
+.seg-btn[aria-pressed="true"].sev4 { background: var(--sev4-bg); border-color: var(--sev4-line); color: var(--sev4); }
+.chip-row { display: flex; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.chip {
+  height: var(--ctrl-h); padding: 0 9px;
+  border: 1px solid var(--line-strong); background: var(--surface);
+  color: var(--ink-2); font-size: 11.5px; white-space: nowrap;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.chip:hover { background: var(--sunken); border-color: var(--ink-4); }
+.chip[aria-pressed="true"] { background: var(--primary-tint); border-color: var(--primary-line); color: var(--primary); }
+
+.mini-seg { display: inline-flex; gap: 4px; }
+.mini-btn {
+  height: 24px; padding: 0 8px; border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--ink-2); font-size: 11px; white-space: nowrap;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.mini-btn:hover { background: var(--sunken); border-color: var(--ink-4); }
+.mini-btn[aria-pressed="true"] { background: var(--primary-tint); border-color: var(--primary-line); color: var(--primary); }
+
+/* 自定义方角复选框 */
+.chk-input {
+  appearance: none; -webkit-appearance: none;
+  width: 14px; height: 14px; margin: 0; display: block; flex: none;
+  border: 1px solid var(--line-strong); background-color: var(--surface);
+  background-repeat: no-repeat; background-position: center; background-size: 10px 10px;
+  cursor: pointer;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.chk-input:hover { border-color: var(--ink-4); background-color: var(--sunken); }
+.chk-input:checked {
+  background-color: var(--primary); border-color: var(--primary);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 6.4 4.7 9 10 3.2' fill='none' stroke='%23FFFFFF' stroke-width='1.8'/%3E%3C/svg%3E");
+}
+.chk-input:indeterminate {
+  background-color: var(--primary-tint); border-color: var(--primary);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6h7' fill='none' stroke='%230B6E4F' stroke-width='2'/%3E%3C/svg%3E");
+}
+.chk-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); cursor: pointer; }
+
+/* 徽标、标签、协议 chip */
+.badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px; padding: 0 7px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--ink-2);
+  font-size: 11.5px; font-weight: 600; line-height: 1; white-space: nowrap;
+}
+.badge.sev1 { background: var(--sev1-bg); border-color: var(--sev1-line); color: var(--sev1); }
+.badge.sev2 { background: var(--sev2-bg); border-color: var(--sev2-line); color: var(--sev2); }
+.badge.sev3 { background: var(--sev3-bg); border-color: var(--sev3-line); color: var(--sev3); }
+.badge.sev4 { background: var(--sev4-bg); border-color: var(--sev4-line); color: var(--sev4); }
+.tag-ok {
+  display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px;
+  border: 1px solid var(--ok-line); background: var(--ok-bg); color: var(--ok);
+  font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap;
+}
+.tag-ok .dot { background: var(--ok); }
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.proto {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px; padding: 0 6px; border: 1px solid var(--line-strong);
+  background: var(--surface-2); color: var(--ink-2);
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 10.5px; line-height: 1; white-space: nowrap;
+}
+
+/* ============ 告警 Triage ============ */
+.triage {
+  display: flex; align-items: center; gap: 18px; flex-wrap: nowrap;
+  min-height: 84px; padding: 10px 14px;
+  background: var(--surface); border: 1px solid var(--line); min-width: 0;
+}
+.triage-main { flex: none; display: flex; flex-direction: column; gap: 1px; }
+.triage-top { display: flex; align-items: baseline; gap: 8px; }
+.triage-k { font-size: 11.5px; line-height: 16px; color: var(--ink-3); }
+.triage-count {
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 28px; line-height: 30px; font-weight: 700; color: var(--ink);
+}
+.triage-scope { font-size: 10.5px; line-height: 14px; color: var(--ink-4); white-space: nowrap; }
+.triage-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.triage-bar { display: flex; gap: 1px; height: 8px; background: var(--surface); }
+.triage-bar span { display: block; height: 8px; }
+.ruler { display: block; width: 100%; height: 8px; }
+.triage-legend { display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; font-size: 11px; line-height: 15px; color: var(--ink-3); }
+.tl-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.triage-legend .sw { width: 8px; height: 8px; }
+.sw { width: 7px; height: 7px; display: inline-block; flex: none; }
+.tl-num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.triage-side { flex: none; display: flex; gap: 16px; padding-left: 16px; border-left: 1px solid var(--line); }
+.mini-read { display: flex; flex-direction: column; gap: 1px; }
+.mini-read .k { font-size: 11px; line-height: 15px; color: var(--ink-3); white-space: nowrap; }
+.mini-read .v {
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 16px; line-height: 20px; font-weight: 700; color: var(--ink-2);
+}
+
+/* 筛选区 */
+.filter-card {
+  background: var(--surface); border: 1px solid var(--line);
+  padding: 9px 12px 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+.filter-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 6px 10px; flex-wrap: wrap; min-width: 0;
+}
+.filter-title { font-size: 12.5px; line-height: 18px; font-weight: 700; color: var(--ink); }
+.filter-head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.filter-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.3fr) minmax(210px, 1.15fr) 128px 142px minmax(230px, 1.25fr);
+  gap: 8px 10px; align-items: end; min-width: 0;
+}
+
+/* 告警时序 */
+.ts-card { padding: 10px 12px 8px; }
+.chart-scroll { overflow-x: auto; max-width: 100%; min-width: 0; margin-top: 6px; }
+.chart-scroll .chart-svg { margin-top: 0; }
+.chart-svg { display: block; width: 100%; height: auto; margin-top: 6px; }
+#alert-series { min-width: 620px; }
+#dashboard-trend { min-width: 520px; }
+#sankey-svg { min-width: 900px; }
+.axis-label { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11px; fill: var(--ink-3); }
+
+/* 告警表格：7 列 */
+.list-card { background: var(--surface); border: 1px solid var(--line); min-width: 0; }
+.tbl-head {
+  display: grid;
+  grid-template-columns: 148px 66px minmax(0, 1fr) 62px 226px 62px 96px;
+  gap: 8px; align-items: center;
+  height: 32px; padding: 0 10px 0 36px;
+  background: var(--sunken); border-bottom: 1px solid var(--line);
+  font-size: 11.5px; font-weight: 600; color: var(--ink-3); white-space: nowrap;
+}
+.alert-list { display: block; }
+.alert-item {
+  position: relative; display: grid; grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 8px; align-items: center;
+  min-height: var(--row-h); padding: 0 10px;
+  border-bottom: 1px solid var(--hairline);
+  border-left: 2px solid transparent;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.alert-item::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+  background: var(--sev-signal, var(--line));
+}
+.alert-item:hover { background: #F3FAF6; }
+.alert-item.is-selected { background: var(--primary-tint); border-left-color: var(--primary); }
+.alert-item.is-selected:hover { background: var(--primary-tint); }
+.row-check { margin: 0; }
+.alert-row-btn {
+  display: grid;
+  grid-template-columns: 148px 66px minmax(0, 1fr) 62px 226px 62px 96px;
+  gap: 8px; align-items: center;
+  width: 100%; min-width: 0; min-height: 41px; padding: 0;
+  border: 0; background: transparent; color: var(--ink);
+  font-family: inherit; font-size: 12px; text-align: left;
+}
+.alert-row-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.mobile-summary { display: none; }
+.cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.cell-time { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11px; color: var(--ink-2); }
+.cell-sig { font-weight: 600; color: var(--ink); }
+.alert-item[data-sev="1"] .cell-sig, .alert-item[data-sev="2"] .cell-sig { font-weight: 700; }
+.cell-count { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.cell-count .unit { margin-left: 2px; font-size: 10.5px; color: var(--ink-4); }
+.ep-cell {
+  display: flex; align-items: center; gap: 0 4px; flex-wrap: nowrap; white-space: nowrap;
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 11.5px; color: var(--ink-2);
+}
+.ep-cell .arrow { color: var(--ink-4); }
+.list-more {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding: 6px 10px; border-top: 1px solid var(--hairline);
+  font-size: 11px; line-height: 16px; color: var(--ink-4);
+}
+
+/* 底部粘性批量操作条 */
+.batch-bar {
+  position: sticky; bottom: 0; z-index: 25;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 12px; flex-wrap: wrap;
+  padding: 8px 12px; min-height: 48px;
+  background: var(--surface); border: 1px solid var(--line); border-top: 1px solid var(--line);
+  min-width: 0;
+  transition: border-color 120ms linear;
+}
+.batch-bar.has-selection { border-top: 2px solid var(--primary); }
+.batch-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--ink-3); }
+.batch-count { color: var(--ink-2); white-space: nowrap; }
+.batch-count .mono { font-weight: 700; color: var(--ink); }
+.batch-right { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0; }
+.batch-select { width: 112px; height: var(--btn-sm-h); font-size: 12px; }
+.batch-note { width: 190px; height: var(--btn-sm-h); font-size: 12px; }
+
+/* ============ 抽屉（右侧 560px） ============ */
+.drawer-layer { position: fixed; inset: 0; z-index: 80; }
+.scrim {
+  position: absolute; inset: 0; display: block; width: 100%; height: 100%;
+  padding: 0; margin: 0; border: 0; background: var(--scrim); cursor: pointer;
+}
+.drawer {
+  position: absolute; top: 0; right: 0; bottom: 0;
+  width: 560px; max-width: 100vw;
+  background: var(--surface); border-left: 1px solid var(--line);
+  box-shadow: var(--shadow-drawer);
+  display: flex; flex-direction: column; min-width: 0;
+}
+.drawer:focus { outline: none; }
+.drawer-band { flex: none; height: 3px; background: var(--sev1-signal); }
+.drawer-head {
+  flex: none; display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 10px; padding: 10px 14px 9px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.drawer-title { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.drawer-meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--ink-3); }
+.drawer-id { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
+.drawer-title h2 { font-size: 15px; line-height: 20px; font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
+.drawer-endpoint {
+  font-size: 10.5px; line-height: 15px; color: var(--ink-3); overflow-wrap: anywhere;
+}
+.drawer-head-actions { flex: none; display: flex; gap: 6px; }
+.drawer-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 10px 16px 12px;
+  display: flex; flex-direction: column; gap: 10px;
+  scrollbar-width: thin;
+}
+.dsec { min-width: 0; }
+.dsec + .dsec { border-top: 1px solid var(--hairline); padding-top: 9px; }
+.dsec-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 6px; min-width: 0;
+}
+.dsec-title { font-size: 12px; line-height: 17px; font-weight: 700; color: var(--ink); margin-bottom: 5px; }
+.dsec-head .dsec-title { margin-bottom: 0; }
+.note-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.dl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 14px; }
+.dl-grid > div { display: grid; grid-template-columns: 66px minmax(0, 1fr); gap: 6px; align-items: baseline; font-size: 11.5px; line-height: 17px; min-width: 0; }
+.dl-grid dt { color: var(--ink-4); }
+.dl-grid dd { color: var(--ink-2); min-width: 0; overflow-wrap: anywhere; }
+.dl-grid .df-span { grid-column: 1 / -1; }
+.rel-list { display: flex; flex-direction: column; }
+.rel-list li {
+  position: relative; display: grid; grid-template-columns: 46px minmax(0, 1fr) 126px;
+  gap: 8px; align-items: center;
+  padding: 4px 0 4px 9px; border-bottom: 1px solid var(--hairline);
+  font-size: 11.5px; line-height: 17px;
+}
+.rel-list li:last-child { border-bottom: 0; }
+.rel-list li::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; width: 3px; background: var(--sev-signal, var(--line)); }
+.rel-sig { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 600; }
+.rel-time { font-size: 10.5px; color: var(--ink-3); text-align: right; white-space: nowrap; }
+.timeline { position: relative; padding-left: 14px; }
+.timeline::before { content: ""; position: absolute; left: 3px; top: 6px; bottom: 6px; width: 1px; background: var(--line-strong); }
+.timeline li {
+  position: relative; display: grid; grid-template-columns: 126px 34px minmax(0, 1fr);
+  gap: 6px; align-items: baseline; padding: 2px 0;
+  font-size: 11.5px; line-height: 16px; color: var(--ink-2);
+}
+.timeline li::before {
+  content: ""; position: absolute; left: -14px; top: 6px;
+  width: 7px; height: 7px; background: var(--ink-3);
+}
+.timeline li:first-child::before { background: var(--sev1-signal); }
+.tl-time { font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
+.tl-kind { font-size: 10.5px; color: var(--ink-4); white-space: nowrap; }
+.tl-text { min-width: 0; overflow-wrap: anywhere; }
+.pcap-box {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 9px; border: 1px solid var(--line); background: var(--surface-2); min-width: 0;
+}
+.pcap-info { min-width: 0; }
+.pcap-file { font-size: 11px; line-height: 16px; color: var(--ink); overflow-wrap: anywhere; }
+.drawer-foot {
+  flex: none; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 10px; flex-wrap: wrap;
+  padding: 8px 14px 8px 16px;
+  border-top: 1px solid var(--line-strong); background: var(--surface);
+}
+.drawer-foot-status { display: flex; flex-direction: column; gap: 1px; min-width: 0; font-size: 10.5px; line-height: 14px; color: var(--ink-3); }
+.drawer-foot-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* ============ 终端块 ============ */
+.term { border: 1px solid var(--term-line); background: var(--term-bg); min-width: 0; overflow: hidden; }
+.term-bar {
+  height: 28px; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 0 10px;
+  background: var(--term-surface); border-bottom: 1px solid var(--term-line);
+  font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .05em;
+  color: var(--term-muted); white-space: nowrap;
+}
+.term-label { color: var(--term-accent); font-weight: 700; letter-spacing: .08em; }
+.term pre {
+  margin: 0; padding: 7px 10px;
+  font-family: var(--font-mono); font-size: 10.5px; line-height: 14px;
+  color: var(--term-ink); white-space: pre; overflow-x: auto; tab-size: 2;
+  scrollbar-color: var(--term-line) var(--term-bg);
+}
+.term pre::-webkit-scrollbar-track { background: var(--term-bg); }
+.term pre::-webkit-scrollbar-thumb { background: var(--term-line); }
+.tk { color: var(--term-accent); }
+.ts { color: var(--term-warn); }
+.tc { color: var(--term-muted); }
+.td { color: var(--term-danger); }
+
+/* ============ 统计驾驶舱 ============ */
+.dash-filter {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 10px;
+  padding: 8px 10px; background: var(--surface); border: 1px solid var(--line); min-width: 0;
+}
+.dash-filter .field { flex: 1 1 134px; }
+.dash-filter .field.f-search { flex: 1.25 1 180px; }
+.dash-filter .field.f-sev { flex: 1.1 1 208px; }
+.dash-filter .field.f-chips { flex: 1.2 1 256px; }
+.dash-filter .f-chips .chip-row { flex-wrap: nowrap; }
+.dash-filter .chip { padding: 0 7px; }
+.dash-filter .input, .dash-filter .seg-group, .dash-filter .seg-btn, .dash-filter .chip { height: 30px; }
+.dash-filter .dash-actions { display: flex; gap: 6px; align-items: center; padding-bottom: 1px; }
+.win-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 3px 16px;
+  padding: 7px 10px; background: var(--surface-2); border: 1px solid var(--line);
+  font-size: 11.5px; line-height: 16px; color: var(--ink-3); min-width: 0;
+}
+.win-bar .win-k { color: var(--ink-4); }
+.win-bar .win-v { color: var(--ink-2); }
+.kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.kpi-card {
+  position: relative; display: flex; flex-direction: column; min-width: 0;
+  background: var(--surface); border: 1px solid var(--line);
+  padding: 13px 14px 10px;
+}
+.kpi-card::before {
+  content: ""; position: absolute; left: 0; top: 0; right: 0; height: 3px;
+  background: var(--kpi-color, var(--line-strong));
+}
+.kpi-label { font-size: 11.5px; line-height: 16px; color: var(--ink-3); }
+.kpi-value {
+  margin-top: 4px;
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 28px; line-height: 34px; font-weight: 700; color: var(--ink);
+}
+.kpi-foot { margin-top: auto; padding-top: 5px; font-size: 11px; line-height: 15px; color: var(--ink-3); }
+.pbar { display: flex; gap: 2px; height: 8px; margin: 6px 0 4px; background: var(--hairline); }
+.pbar span { display: block; height: 8px; }
+.kpi-legend {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px;
+  margin-top: 2px; font-size: 10.5px; line-height: 14px; color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.kpi-legend li { display: flex; align-items: center; gap: 4px; white-space: nowrap; min-width: 0; }
+.kpi-legend .sw { width: 6px; height: 6px; }
+.kpi-legend .n { margin-left: auto; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--ink-2); }
+
+.sankey-card { padding: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; line-height: 16px; color: var(--ink-3); }
+.legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.legend .sw { width: 7px; height: 7px; }
+.sankey-scroll { overflow-x: auto; max-width: 100%; min-width: 0; margin-top: 4px; }
+.sankey-scroll .sankey-svg { margin-top: 0; }
+.sankey-svg { display: block; width: 100%; height: auto; margin-top: 4px; }
+.sankey-hint { display: none; margin-top: 4px; font-size: 10.5px; line-height: 15px; color: var(--ink-3); text-align: center; }
+.sk-col-title { font-family: var(--font-sans); font-size: 11px; font-weight: 600; fill: var(--ink-3); }
+.sk-node-label {
+  font-family: var(--font-sans); font-size: 11px; fill: var(--ink-2);
+  paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-opacity: .9;
+}
+.sk-node-label.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+.grid-7-5 { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 12px; align-items: stretch; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.chart-card { padding: 12px; min-width: 0; }
+.donut-layout { display: flex; align-items: center; gap: 16px; min-width: 0; margin-top: 6px; }
+.donut-wrap { position: relative; width: 180px; height: 180px; flex: 0 0 180px; }
+.donut-wrap svg { display: block; width: 100%; height: 100%; }
+.donut-center {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; pointer-events: none;
+}
+.donut-center .k { font-size: 10.5px; line-height: 14px; color: var(--ink-3); }
+.donut-center .v {
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 24px; line-height: 28px; font-weight: 700; color: var(--ink);
+}
+.donut-legend { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; line-height: 17px; color: var(--ink-2); }
+.donut-legend li { min-width: 0; }
+.donut-legend .dleg {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0;
+  height: 24px; padding: 0 4px; border: 0; background: transparent;
+  color: var(--ink-2); font-family: inherit; font-size: 11.5px; line-height: 17px; text-align: left;
+  transition: background-color 120ms linear;
+}
+.donut-legend .dleg:hover { background: var(--sunken); }
+.donut-legend .dleg[aria-pressed="true"] { background: var(--primary-tint); color: var(--primary); box-shadow: inset 2px 0 0 var(--primary); }
+.donut-legend .dleg:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.donut-legend .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.donut-legend .n { width: 24px; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--ink); font-weight: 600; }
+.donut-legend .pct { width: 46px; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ink-3); }
+
+.data-card { padding: 0; overflow: hidden; }
+.data-title { padding: 10px 12px 8px; }
+.data-head {
+  display: grid; gap: 8px; align-items: center;
+  min-height: 32px; padding: 0 12px;
+  background: var(--sunken); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  font-size: 11px; font-weight: 600; color: var(--ink-3); white-space: nowrap;
+}
+.data-row {
+  display: grid; gap: 8px; align-items: center;
+  min-height: 30px; padding: 4px 12px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 12px; line-height: 18px; color: var(--ink-2); min-width: 0;
+  transition: background-color 120ms linear;
+}
+.data-row:last-child { border-bottom: 0; }
+.data-row:hover { background: var(--sunken); }
+.data-row.dash-selectable { cursor: pointer; transition: background-color 120ms linear; }
+.data-row.dash-selectable:hover { background: var(--primary-tint); }
+.data-row.dash-selectable[aria-pressed="true"] { background: var(--primary-tint); box-shadow: inset 2px 0 0 var(--primary); }
+.data-row.dash-selectable[aria-pressed="true"]:hover { background: var(--primary-tint); }
+.data-row.dash-selectable:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.card-head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.filter-note { color: var(--primary); font-weight: 600; }
+.data-row .name { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.data-row .name .txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 600; }
+.data-row .num, .data-head .num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.data-row .strong { font-weight: 700; color: var(--ink); }
+.t-time { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
+.t-signal { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.etype-head, .etype-row { grid-template-columns: minmax(0, 1.5fr) 58px 60px 60px 64px 68px; }
+.top-head, .top-row { grid-template-columns: minmax(0, 1fr) 58px 52px 126px; }
+.recent-head, .recent-row { grid-template-columns: 148px 86px 58px minmax(0, 1fr) 200px; }
+.recent-row .sig { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 600; }
+.recent-row .ep { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); }
+.dash-foot { font-size: 11px; line-height: 16px; color: var(--ink-4); padding: 2px 2px 0; }
+
+/* ============ 系统设置 ============ */
+.summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.summary-card {
+  display: flex; flex-direction: column; gap: 3px; min-width: 0;
+  background: var(--surface); border: 1px solid var(--line); padding: 10px 12px;
+}
+.summary-k { font-size: 11.5px; line-height: 16px; color: var(--ink-3); }
+.summary-v { font-size: 15px; line-height: 21px; font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
+.summary-v.mono { font-size: 14px; }
+.summary-v.is-warn { color: var(--warn); }
+.summary-v.is-ok { color: var(--primary); }
+.summary-sub { font-size: 10.5px; line-height: 14px; color: var(--ink-4); }
+.warn-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
+  padding: 8px 10px 8px 12px;
+  background: var(--warn-bg); border: 1px solid var(--warn-line); border-left: 3px solid var(--warn);
+  font-size: 12px; line-height: 17px; color: var(--ink-2); min-width: 0;
+}
+.warn-bar strong { color: var(--warn); font-weight: 700; }
+.warn-bar .warn-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.settings-panel { background: var(--surface); border: 1px solid var(--line); min-width: 0; }
+.tabs {
+  display: flex; align-items: flex-end; gap: 2px;
+  padding: 0 10px; border-bottom: 1px solid var(--line);
+  overflow-x: auto; min-width: 0;
+}
+.tab {
+  appearance: none; -webkit-appearance: none;
+  flex: none; height: 36px; padding: 0 11px; margin-bottom: -1px;
+  background: transparent; border: 0; border-bottom: 2px solid transparent;
+  color: var(--ink-3); font-size: 12.5px; font-weight: 600; white-space: nowrap;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.tab:hover { background: var(--surface-2); border-bottom-color: var(--line-strong); }
+.tab[aria-selected="true"] { color: var(--link); border-bottom-color: var(--link); }
+.tab[aria-selected="true"]:hover { background: transparent; border-bottom-color: var(--link); }
+.tab-panel { padding: 10px 12px 12px; min-width: 0; }
+.subtabs {
+  display: flex; align-items: flex-end; gap: 2px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto; min-width: 0;
+}
+.subtab {
+  appearance: none; -webkit-appearance: none;
+  flex: none; height: 32px; padding: 0 10px; margin-bottom: -1px;
+  background: transparent; border: 0; border-bottom: 2px solid transparent;
+  color: var(--ink-3); font-size: 12px; font-weight: 600; white-space: nowrap;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+.subtab:hover { background: var(--surface-2); border-bottom-color: var(--line-strong); }
+.subtab[aria-selected="true"] { color: var(--link); border-bottom-color: var(--link); }
+.subtab[aria-selected="true"]:hover { background: transparent; border-bottom-color: var(--link); }
+.form-stack { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; min-width: 0; }
+.form-sec { border: 1px solid var(--line); padding: 10px 12px 12px; min-width: 0; background: var(--surface); }
+.form-sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.form-sec-title { font-size: 12.5px; line-height: 18px; font-weight: 700; color: var(--ink); }
+.form-sec-sub { font-size: 11px; line-height: 16px; color: var(--ink-3); }
+.form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px 12px; min-width: 0; }
+.form-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.form-grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.input-wrap { display: flex; align-items: stretch; min-width: 0; }
+.input-wrap .input { flex: 1; }
+.input-wrap .addon {
+  flex: none; display: inline-flex; align-items: center; padding: 0 8px;
+  border: 1px solid var(--line-strong); border-left: 0; background: var(--surface-2);
+  font-size: 11px; color: var(--ink-3); white-space: nowrap;
+}
+.ro-val { display: flex; align-items: center; min-height: var(--ctrl-h); padding: 4px 8px; border: 1px solid var(--line); background: var(--sunken); color: var(--ink-2); font-size: 11.5px; line-height: 17px; overflow-wrap: anywhere; }
+.form-note { margin-top: 8px; font-size: 10.5px; line-height: 15px; color: var(--ink-4); }
+.form-note .mono { color: var(--ink-3); }
+.save-bar {
+  position: sticky; bottom: 0; z-index: 20; margin-top: auto;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 12px; flex-wrap: wrap;
+  padding: 8px 12px; min-height: 48px;
+  background: var(--surface); border: 1px solid var(--line); border-top: 1px solid var(--line); min-width: 0;
+}
+.save-status { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); }
+.save-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.transfer-toolbar {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 8px 12px; flex-wrap: wrap; margin-bottom: 10px; min-width: 0;
+}
+.transfer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.transfer-term pre { font-size: 11.5px; line-height: 17px; padding: 10px 12px; }
+.simple-table { border: 1px solid var(--line); min-width: 0; overflow: hidden; }
+.simple-head, .simple-row {
+  display: grid; gap: 8px; align-items: center; padding: 0 10px;
+  min-height: 30px; font-size: 11.5px; line-height: 17px; min-width: 0;
+}
+.simple-head { min-height: 32px; background: var(--sunken); border-bottom: 1px solid var(--line); color: var(--ink-3); font-weight: 600; white-space: nowrap; }
+.simple-row { border-bottom: 1px solid var(--hairline); color: var(--ink-2); }
+.simple-row:last-child { border-bottom: 0; }
+.simple-row .strong { color: var(--ink); font-weight: 600; }
+.hint-box { border: 1px solid var(--line); background: var(--surface-2); padding: 9px 10px; font-size: 11.5px; line-height: 17px; color: var(--ink-3); }
+
+/* ============ 确认对话框（alertdialog） ============ */
+.dialog-layer { position: fixed; inset: 0; z-index: 120; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.dialog-layer .scrim { z-index: 0; }
+.dialog {
+  position: relative; z-index: 1;
+  width: 430px; max-width: 100%;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-dialog);
+  padding: 14px 16px 12px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.dialog h2 { font-size: 15px; line-height: 22px; font-weight: 700; color: var(--ink); }
+.dialog p { font-size: 12px; line-height: 18px; color: var(--ink-2); }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
+/* ============ 轻提示 ============ */
+.toast {
+  position: fixed; top: calc(var(--topbar-h) + 12px); right: 16px; z-index: 160;
+  max-width: min(430px, calc(100vw - 24px));
+  padding: 8px 12px;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--primary);
+  color: var(--ink); font-size: 12px; line-height: 18px;
+}
+.toast.is-error { border-left-color: var(--danger); }
+
+/* ============ 响应式 ============ */
+@media (max-width: 1279px) {
+  .sankey-hint { display: block; }
+  .tbl-head, .alert-row-btn {
+    grid-template-columns: 140px 64px minmax(0, 1fr) 62px 210px 94px;
+  }
+  .col-proto { display: none; }
+  .filter-row {
+    grid-template-columns: minmax(170px, 1.2fr) minmax(200px, 1.1fr) 124px minmax(210px, 1.2fr);
+  }
+  .filter-row .f-type { display: none; }
+}
+@media (max-width: 1023px) {
+  .shell { display: block; }
+  .sidebar {
+    position: static; width: 100%; height: auto; flex: none;
+    border-right: 0; border-bottom: 1px solid var(--line); overflow: visible;
+  }
+  .side-label, .side-foot { display: none; }
+  .nav { flex-direction: row; padding: 0 6px; overflow-x: auto; gap: 0; }
+  .nav-item {
+    height: 42px; padding: 0 10px; flex: 0 0 auto;
+    border-left: 0; border-bottom: 2px solid transparent;
+  }
+  .nav-item[aria-current="page"] { border-left-color: transparent; border-bottom-color: var(--primary); }
+  main { padding: 12px 12px 0; }
+  #page-settings .stack { min-height: calc(100vh - 56px - 16px); }
+  .triage { flex-wrap: wrap; gap: 8px 14px; padding: 10px 12px; }
+  .triage-mid { order: 3; flex: 1 0 100%; }
+  .triage-side { margin-left: auto; padding-left: 0; border-left: 0; }
+  .filter-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filter-row .f-search { grid-column: 1 / -1; }
+  .filter-row .f-type { display: flex; }
+  .tbl-head, .alert-row-btn { grid-template-columns: 132px 56px minmax(0, 1fr) 56px 158px 74px; gap: 6px; }
+  .tbl-head { padding-left: 36px; }
+  .ep-cell { flex-wrap: wrap; font-size: 10.5px; line-height: 13px; white-space: normal; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-7-5 { grid-template-columns: minmax(0, 1fr); }
+  .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .form-grid, .form-grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .drawer-body { padding: 9px 14px 10px; }
+}
+@media (max-width: 900px) {
+  :root { --topbar-h: 96px; }
+  .topbar { padding: 8px 12px; gap: 8px 12px; }
+  .top-search { order: 3; flex: 1 0 100%; max-width: none; margin: 0; }
+  .top-right { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; white-space: normal; }
+}
+@media (max-width: 760px) {
+  .tbl-head { display: none; }
+  .alert-item { align-items: start; padding: 8px 10px; }
+  .row-pick { padding-top: 2px; }
+  .alert-row-btn { display: block; min-height: 0; }
+  .alert-row-btn > .cell { display: none; }
+  .mobile-summary { display: flex; flex-direction: column; gap: 4px; min-width: 0; text-align: left; }
+  .ms-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .ms-time { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11px; color: var(--ink-3); white-space: nowrap; }
+  .ms-status { margin-left: auto; }
+  .ms-bottom { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+  .ms-sig { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ink); font-size: 12.5px; }
+  .ms-count { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+  .filter-row { grid-template-columns: minmax(0, 1.25fr) 124px minmax(0, 1.1fr); }
+  .filter-row .f-search { grid-column: 1 / -1; }
+  .filter-row .f-type { display: none; }
+  .filter-row .f-chips { grid-column: auto; }
+  .dash-filter .f-chips .chip-row { flex-wrap: wrap; }
+  .batch-note { display: none; }
+  .batch-bar { padding: 8px 10px; }
+  .batch-right { flex-wrap: wrap; }
+  .dash-filter .field.f-chips { flex: 1 1 100%; }
+  .recent-head, .recent-row { grid-template-columns: 128px 54px minmax(0, 1fr); }
+  .recent-head .c-type, .recent-row .c-type, .recent-head .c-ep, .recent-row .c-ep { display: none; }
+  .etype-head, .etype-row { grid-template-columns: minmax(0, 1.4fr) 48px 52px 50px 56px 58px; gap: 6px; }
+  .top-head, .top-row { grid-template-columns: minmax(0, 1fr) 52px 48px 118px; gap: 6px; }
+  .form-grid.cols-2 { grid-template-columns: minmax(0, 1fr); }
+  .timeline li { grid-template-columns: 118px 32px minmax(0, 1fr); }
+  .rel-list li { grid-template-columns: 42px minmax(0, 1fr) 118px; }
+}
+@media (max-width: 640px) {
+  .filter-row { grid-template-columns: minmax(0, 1fr); }
+  .filter-row .f-search, .filter-row .f-chips { grid-column: auto; }
+  .filter-row .f-type { display: flex; }
+  .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .summary-grid { grid-template-columns: minmax(0, 1fr); }
+  .form-grid, .form-grid.cols-4 { grid-template-columns: minmax(0, 1fr); }
+  .dash-filter .field { flex: 1 1 100%; }
+  .donut-layout { flex-wrap: wrap; }
+  .batch-right .batch-select { width: 104px; }
+  .top-role { display: none; }
+  .drawer-head { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class="app" id="app" data-view="alerts">
+  <!-- ============ 顶栏 ============ -->
+  <header class="topbar">
+    <a class="brand" href="#alerts" data-nav-home aria-label="Sentinel 首页">
+      <svg class="brand-mark" viewBox="0 0 30 30" width="30" height="30" aria-hidden="true" focusable="false">
+        <rect x="0" y="0" width="30" height="30" fill="#149D66"/>
+        <path d="M21 8H9v5h12v4H9v5h12" fill="none" stroke="#07130D" stroke-width="2.5"/>
+      </svg>
+      <span class="brand-text">
+        <span class="brand-name">SENTINEL</span>
+        <span class="brand-sub">被动网络 IDS · 监听台</span>
+      </span>
+    </a>
+    <div class="top-search" role="search">
+      <label class="sr-only" for="global-search">统一检索</label>
+      <input id="global-search" class="top-input" type="search" autocomplete="off"
+        placeholder="统一检索：IP / 端口 / 域名 / IP 端口 / IP&gt;端口 / IP:端口"
+        title="支持 IP、端口、域名、IP 端口、IP&gt;端口（如 10.0.0.1&gt;443）、IP:端口（如 10.0.0.1:443）">
+      <button type="button" class="top-submit" id="search-submit">检索</button>
+    </div>
+    <div class="top-right">
+      <span class="top-user mono">admin</span>
+      <span class="top-role">管理员</span>
+      <button type="button" class="top-logout" id="logout-btn">退出登录</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <!-- ============ 左侧栏（小屏转为横向导航） ============ -->
+    <aside class="sidebar">
+      <div class="side-label">导航</div>
+      <nav class="nav" aria-label="主导航">
+        <a class="nav-item" href="#alerts" data-nav="alerts" aria-current="page">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M1.5 8h3l1.8-4.5L9 12.5 10.8 8h3.7"/></svg>
+          <span>告警 Triage</span>
+        </a>
+        <a class="nav-item" href="#dashboard" data-nav="dashboard">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 14V2M2 14h12M5 12V8M8 12V4M11 12V6.5M14 12V3"/></svg>
+          <span>统计</span>
+        </a>
+        <a class="nav-item" href="#flows" data-nav="flows" data-stub="本草图仅展开告警 / 驾驶舱 / 设置；流量页不在草图中展开。">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 5h9M8.5 2.5 11 5 8.5 7.5M14 11H5M7.5 8.5 5 11l2.5 2.5"/></svg>
+          <span>流量</span>
+        </a>
+        <a class="nav-item" href="#events" data-nav="events" data-stub="本草图仅展开告警 / 驾驶舱 / 设置；事件页不在草图中展开。">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M5 4h9M5 8h9M5 12h9M2 4h1M2 8h1M2 12h1"/></svg>
+          <span>事件</span>
+        </a>
+        <a class="nav-item" href="#rules" data-nav="rules" data-stub="本草图仅展开告警 / 驾驶舱 / 设置；规则页不在草图中展开。">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M5.5 2.5C4 2.5 4.2 4 4.2 5c0 1.2-.6 2.2-2.2 3 1.6.8 2.2 1.8 2.2 3 0 1-.2 2.5 1.3 2.5M10.5 2.5C12 2.5 11.8 4 11.8 5c0 1.2.6 2.2 2.2 3-1.6.8-2.2 1.8-2.2 3 0 1 .2 2.5-1.3 2.5"/></svg>
+          <span>规则</span>
+        </a>
+        <a class="nav-item" href="#assets" data-nav="assets" data-stub="本草图仅展开告警 / 驾驶舱 / 设置；资产页不在草图中展开。">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 4.8 8 2l6 2.8v6.8L8 14.5 2 11.6zM2 4.8 8 7.6l6-2.8M8 7.6v6.9"/></svg>
+          <span>资产</span>
+        </a>
+        <a class="nav-item" href="#sensor" data-nav="sensor" data-stub="本草图仅展开告警 / 驾驶舱 / 设置；传感器页不在草图中展开。">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M1 8h2l1.5-4 2.5 8 2-6 1.5 2h4.5"/></svg>
+          <span>传感器</span>
+        </a>
+        <a class="nav-item" href="#settings" data-nav="settings">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 5h12M2 11h12M5.5 3v4M10.5 9v4"/></svg>
+          <span>设置</span>
+        </a>
+      </nav>
+      <div class="side-foot">
+        SENTINEL · 监听栅格
+        <span class="mono">SIGNAL GRID · P3</span>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <main>
+        <!-- ==================== 告警 Triage ==================== -->
+        <section id="page-alerts" class="page" data-page="alerts" aria-label="告警 Triage">
+          <div class="stack">
+            <header class="page-head">
+              <div>
+                <h1>告警 Triage</h1>
+                <p class="page-sub">首屏待处理队列 · 快捷键 <kbd>/</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>Enter</kbd> <kbd>a</kbd> <kbd>c</kbd> <kbd>Esc</kbd> · 时间均为北京时间（UTC+8）</p>
+              </div>
+              <div class="head-meta">
+                <span class="sse"><span class="dot dot-ok"></span>实时已连接</span>
+                <span>已加载 <span class="mono">60</span> 条</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="columns-btn">列显示</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="refresh-btn">刷新</button>
+              </div>
+            </header>
+
+            <!-- Triage 读数条：待处理 18 + 四段级别比例条 + 1px 刻度尺 + 级别计数 + 已确认/已关闭 -->
+            <section class="triage" aria-label="Triage 概览">
+              <div class="triage-main">
+                <div class="triage-top"><span class="triage-k">待处理</span><span class="triage-count">18</span></div>
+                <span class="triage-scope">当前已加载范围 · 60 条 · 北京时间</span>
+              </div>
+              <div class="triage-mid">
+                <div class="triage-bar" role="img" aria-label="级别比例：严重 12、高危 14、中危 22、低危 12">
+                  <span style="flex:12;background:var(--sev1-signal)"></span>
+                  <span style="flex:14;background:var(--sev2-signal)"></span>
+                  <span style="flex:22;background:var(--sev3-signal)"></span>
+                  <span style="flex:12;background:var(--sev4-signal)"></span>
+                </div>
+                <svg class="ruler" id="triage-ruler" viewBox="0 0 1000 8" preserveAspectRatio="none" aria-hidden="true" focusable="false"></svg>
+                <div class="triage-legend">
+                  <span class="tl-item"><span class="sw" style="background:var(--sev1-signal)"></span>严重 <span class="tl-num">12</span></span>
+                  <span class="tl-item"><span class="sw" style="background:var(--sev2-signal)"></span>高危 <span class="tl-num">14</span></span>
+                  <span class="tl-item"><span class="sw" style="background:var(--sev3-signal)"></span>中危 <span class="tl-num">22</span></span>
+                  <span class="tl-item"><span class="sw" style="background:var(--sev4-signal)"></span>低危 <span class="tl-num">12</span></span>
+                </div>
+              </div>
+              <div class="triage-side">
+                <div class="mini-read"><span class="k">已确认</span><span class="v">15</span></div>
+                <div class="mini-read"><span class="k">已关闭</span><span class="v">22</span></div>
+              </div>
+            </section>
+
+            <!-- 筛选区 -->
+            <section class="filter-card" aria-label="筛选">
+              <div class="filter-head">
+                <div class="filter-title">筛选</div>
+                <div class="filter-head-right">
+                  <span class="micro">已启用 <span class="mono">1</span> 项筛选 · 时间均为北京时间（UTC+8）</span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="reset-filter">重置筛选</button>
+                </div>
+              </div>
+              <div class="filter-row">
+                <label class="field f-search">
+                  <span class="lbl">搜索（q）</span>
+                  <input class="input" type="search" placeholder="签名 / IP / 资产，例如 10.0.0.5" aria-label="搜索筛选">
+                </label>
+                <div class="field f-sev">
+                  <span class="lbl">严重级别</span>
+                  <div class="seg-group" role="group" aria-label="严重级别">
+                    <button type="button" class="seg-btn sev1" aria-pressed="false">严重</button>
+                    <button type="button" class="seg-btn sev2" aria-pressed="false">高危</button>
+                    <button type="button" class="seg-btn sev3" aria-pressed="false">中危</button>
+                    <button type="button" class="seg-btn sev4" aria-pressed="false">低危</button>
+                  </div>
+                </div>
+                <label class="field f-status">
+                  <span class="lbl">处置状态</span>
+                  <select class="input" aria-label="处置状态">
+                    <option>全部</option>
+                    <option>待处理</option>
+                    <option>已确认</option>
+                    <option>已关闭</option>
+                    <option>误报</option>
+                  </select>
+                </label>
+                <label class="field f-type">
+                  <span class="lbl">事件类型</span>
+                  <select class="input" aria-label="事件类型">
+                    <option>全部</option>
+                    <option>恶意软件 / C2</option>
+                    <option>网络攻击</option>
+                    <option>扫描探测</option>
+                    <option>DNS 事件</option>
+                    <option>暴力破解</option>
+                    <option>其他</option>
+                  </select>
+                </label>
+                <div class="field f-chips">
+                  <span class="lbl">时间范围</span>
+                  <div class="chip-row" role="group" aria-label="时间范围">
+                    <button type="button" class="chip" aria-pressed="false">最近 1 小时</button>
+                    <button type="button" class="chip" aria-pressed="false">最近 24 小时</button>
+                    <button type="button" class="chip" aria-pressed="true">最近 7 天</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 告警时序 -->
+            <section class="card ts-card" aria-label="告警时序">
+              <div class="card-head">
+                <div>
+                  <h2 class="sec-title">告警时序</h2>
+                  <p class="sec-sub">最近 7 天 · 柱为告警总数，线为严重（severity = 1）数量 · 联动当前筛选</p>
+                </div>
+                <div class="mini-seg" role="group" aria-label="时序范围">
+                  <button type="button" class="mini-btn" aria-pressed="true">最近 7 天</button>
+                  <button type="button" class="mini-btn" aria-pressed="false">最近 15 天</button>
+                  <button type="button" class="mini-btn" aria-pressed="false">最近 30 天</button>
+                </div>
+              </div>
+              <div class="chart-scroll">
+                <svg class="chart-svg" id="alert-series" viewBox="0 0 1160 150" role="img" aria-label="告警时序柱线图：最近 7 天共 188 条告警"></svg>
+              </div>
+            </section>
+
+            <!-- 告警列表：7 列（时间 / 级别 / 签名 / 告警次数 / 源 → 目的 / 协议 / 确认状态） -->
+            <section class="list-card" aria-label="告警列表">
+              <div class="tbl-head" data-testid="alerts-list-columns">
+                <span class="col-time" data-column="time">时间</span>
+                <span class="col-sev" data-column="severity">级别</span>
+                <span class="col-sig" data-column="signature">签名</span>
+                <span class="col-count" data-column="count">告警次数</span>
+                <span class="col-ep" data-column="endpoints">源 → 目的</span>
+                <span class="col-proto" data-column="protocol">协议</span>
+                <span class="col-status" data-column="status">确认状态</span>
+              </div>
+              <ul class="alert-list">
+                <li class="alert-item is-selected" data-sev="1" style="--sev-signal:var(--sev1-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：ET 漏洞利用：尝试获取管理员权限" checked></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:32:08</span></span>
+                    <span class="cell col-sev"><span class="badge sev1">严重</span></span>
+                    <span class="cell col-sig cell-sig" title="ET 漏洞利用：尝试获取管理员权限">ET 漏洞利用：尝试获取管理员权限</span>
+                    <span class="cell col-count cell-count">6<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.5</span><span class="arrow">→</span><span>10.0.0.10:443</span></span>
+                    <span class="cell col-proto"><span class="proto">TCP</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-open"></span>待处理</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:32:08</span><span class="badge sev1">严重</span><span class="status ms-status"><span class="dot dot-open"></span>待处理</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="ET 漏洞利用：尝试获取管理员权限">ET 漏洞利用：尝试获取管理员权限</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 6 次" aria-label="告警次数 6 次">6 次</span></span>
+                    </span>
+                  </button>
+                </li>
+                <li class="alert-item is-selected" data-sev="2" style="--sev-signal:var(--sev2-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：DNS 隧道特征" checked></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:31:42</span></span>
+                    <span class="cell col-sev"><span class="badge sev2">高危</span></span>
+                    <span class="cell col-sig cell-sig" title="DNS 隧道特征">DNS 隧道特征</span>
+                    <span class="cell col-count cell-count">14<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.21</span><span class="arrow">→</span><span>10.0.0.53:53</span></span>
+                    <span class="cell col-proto"><span class="proto">UDP</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-open"></span>待处理</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:31:42</span><span class="badge sev2">高危</span><span class="status ms-status"><span class="dot dot-open"></span>待处理</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="DNS 隧道特征">DNS 隧道特征</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 14 次" aria-label="告警次数 14 次">14 次</span></span>
+                    </span>
+                  </button>
+                </li>
+                <li class="alert-item" data-sev="2" style="--sev-signal:var(--sev2-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：疑似 Cobalt Strike 回连特征"></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:30:18</span></span>
+                    <span class="cell col-sev"><span class="badge sev2">高危</span></span>
+                    <span class="cell col-sig cell-sig" title="疑似 Cobalt Strike 回连特征">疑似 Cobalt Strike 回连特征</span>
+                    <span class="cell col-count cell-count">8<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.5</span><span class="arrow">→</span><span>203.0.113.77:443</span></span>
+                    <span class="cell col-proto"><span class="proto">TLS</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-open"></span>待处理</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:30:18</span><span class="badge sev2">高危</span><span class="status ms-status"><span class="dot dot-open"></span>待处理</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="疑似 Cobalt Strike 回连特征">疑似 Cobalt Strike 回连特征</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 8 次" aria-label="告警次数 8 次">8 次</span></span>
+                    </span>
+                  </button>
+                </li>
+                <li class="alert-item" data-sev="3" style="--sev-signal:var(--sev3-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：疑似 Nmap 扫描出站"></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:29:04</span></span>
+                    <span class="cell col-sev"><span class="badge sev3">中危</span></span>
+                    <span class="cell col-sig cell-sig" title="疑似 Nmap 扫描出站">疑似 Nmap 扫描出站</span>
+                    <span class="cell col-count cell-count">9<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.5</span><span class="arrow">→</span><span>10.0.0.10:22</span></span>
+                    <span class="cell col-proto"><span class="proto">TCP</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-ack"></span>已确认</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:29:04</span><span class="badge sev3">中危</span><span class="status ms-status"><span class="dot dot-ack"></span>已确认</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="疑似 Nmap 扫描出站">疑似 Nmap 扫描出站</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 9 次" aria-label="告警次数 9 次">9 次</span></span>
+                    </span>
+                  </button>
+                </li>
+                <li class="alert-item" data-sev="3" style="--sev-signal:var(--sev3-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：TLS 自签名证书"></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:27:36</span></span>
+                    <span class="cell col-sev"><span class="badge sev3">中危</span></span>
+                    <span class="cell col-sig cell-sig" title="TLS 自签名证书">TLS 自签名证书</span>
+                    <span class="cell col-count cell-count">2<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.31</span><span class="arrow">→</span><span>10.0.0.10:443</span></span>
+                    <span class="cell col-proto"><span class="proto">TLS</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-open"></span>待处理</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:27:36</span><span class="badge sev3">中危</span><span class="status ms-status"><span class="dot dot-open"></span>待处理</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="TLS 自签名证书">TLS 自签名证书</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 2 次" aria-label="告警次数 2 次">2 次</span></span>
+                    </span>
+                  </button>
+                </li>
+                <li class="alert-item" data-sev="4" style="--sev-signal:var(--sev4-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：内网 DNS 查询异常增长"></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:25:12</span></span>
+                    <span class="cell col-sev"><span class="badge sev4">低危</span></span>
+                    <span class="cell col-sig cell-sig" title="内网 DNS 查询异常增长">内网 DNS 查询异常增长</span>
+                    <span class="cell col-count cell-count">27<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.21</span><span class="arrow">→</span><span>10.0.0.53:53</span></span>
+                    <span class="cell col-proto"><span class="proto">UDP</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-closed"></span>已关闭</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:25:12</span><span class="badge sev4">低危</span><span class="status ms-status"><span class="dot dot-closed"></span>已关闭</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="内网 DNS 查询异常增长">内网 DNS 查询异常增长</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 27 次" aria-label="告警次数 27 次">27 次</span></span>
+                    </span>
+                  </button>
+                </li>
+                <li class="alert-item" data-sev="4" style="--sev-signal:var(--sev4-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：HTTP 明文凭据传输"></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:22:47</span></span>
+                    <span class="cell col-sev"><span class="badge sev4">低危</span></span>
+                    <span class="cell col-sig cell-sig" title="HTTP 明文凭据传输">HTTP 明文凭据传输</span>
+                    <span class="cell col-count cell-count">3<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.44</span><span class="arrow">→</span><span>10.0.0.31:8080</span></span>
+                    <span class="cell col-proto"><span class="proto">HTTP</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-fp"></span>误报</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:22:47</span><span class="badge sev4">低危</span><span class="status ms-status"><span class="dot dot-fp"></span>误报</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="HTTP 明文凭据传输">HTTP 明文凭据传输</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 3 次" aria-label="告警次数 3 次">3 次</span></span>
+                    </span>
+                  </button>
+                </li>
+                <li class="alert-item" data-sev="4" style="--sev-signal:var(--sev4-signal)">
+                  <span class="row-pick"><input class="chk-input row-check" type="checkbox" aria-label="选择告警：内网主机访问外部 DNS"></span>
+                  <button type="button" class="alert-row-btn" data-action="open-drawer">
+                    <span class="cell col-time cell-time"><span class="t-date">2026-12-19</span> <span class="t-clock">14:18:55</span></span>
+                    <span class="cell col-sev"><span class="badge sev4">低危</span></span>
+                    <span class="cell col-sig cell-sig" title="内网主机访问外部 DNS">内网主机访问外部 DNS</span>
+                    <span class="cell col-count cell-count">1<span class="unit"> 次</span></span>
+                    <span class="cell col-ep ep-cell"><span>10.0.0.31</span><span class="arrow">→</span><span>203.0.113.53:53</span></span>
+                    <span class="cell col-proto"><span class="proto">UDP</span></span>
+                    <span class="cell col-status"><span class="status"><span class="dot dot-open"></span>待处理</span></span>
+                    <span class="mobile-summary" data-testid="alert-mobile-summary">
+                      <span class="ms-top"><span class="ms-time">2026-12-19 14:18:55</span><span class="badge sev4">低危</span><span class="status ms-status"><span class="dot dot-open"></span>待处理</span></span>
+                      <span class="ms-bottom"><span class="ms-sig" title="内网主机访问外部 DNS">内网主机访问外部 DNS</span><span class="ms-count" data-testid="alert-mobile-count" title="告警次数 1 次" aria-label="告警次数 1 次">1 次</span></span>
+                    </span>
+                  </button>
+                </li>
+              </ul>
+              <div class="list-more">
+                <span>显示 8 条 · 共 60 条 · 按时间倒序 · 北京时间（UTC+8）</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="load-more">加载更多</button>
+              </div>
+            </section>
+
+            <!-- 底部粘性批量操作条（默认选中 2 行） -->
+            <section class="batch-bar has-selection" aria-label="批量处置">
+              <div class="batch-left">
+                <label class="chk-label"><input class="chk-input" type="checkbox" id="check-all">全选当前页</label>
+                <span class="batch-count">已选 <span class="mono" data-selected-count>2</span> 条</span>
+              </div>
+              <div class="batch-right">
+                <select class="input batch-select" id="batch-status" aria-label="批量处置状态">
+                  <option>已确认</option>
+                  <option>已关闭</option>
+                  <option>标记为误报</option>
+                  <option>重新打开</option>
+                </select>
+                <input class="input batch-note" type="text" id="batch-note" placeholder="备注（可选）" aria-label="批量处置备注">
+                <button type="button" class="btn btn-primary btn-sm" id="batch-submit">批量处置（2）</button>
+              </div>
+            </section>
+            <p class="dash-foot">快捷键为真实页面行为，本草图仅演示 <kbd>Esc</kbd> 与检索 <kbd>Enter</kbd>；其余组合键不在草图中触发。</p>
+          </div>
+        </section>
+        <!-- ==================== 统计驾驶舱 ==================== -->
+        <section id="page-dashboard" class="page" data-page="dashboard" aria-label="统计驾驶舱" hidden>
+          <div class="stack">
+            <header class="page-head">
+              <div>
+                <h1>统计驾驶舱</h1>
+                <p class="page-sub">次要统计视图 · 首屏 triage 在 <a class="link" href="#alerts">告警 Triage</a> · 所有模块共用同一有效窗口与筛选条件</p>
+              </div>
+              <div class="head-meta">
+                <a class="link" href="#alerts">在告警页查看当前筛选</a>
+                <span class="micro mono" title="GET /api/v1/dashboard">数据源 GET /api/v1/dashboard</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="dash-refresh">刷新</button>
+              </div>
+            </header>
+
+            <!-- 紧凑筛选条 -->
+            <section class="dash-filter" aria-label="驾驶舱筛选">
+              <label class="field f-search">
+                <span class="lbl">搜索（q）</span>
+                <input class="input" type="search" placeholder="签名 / IP / 资产" aria-label="驾驶舱搜索">
+              </label>
+              <div class="field f-sev">
+                <span class="lbl">严重级别</span>
+                <div class="seg-group" role="group" aria-label="驾驶舱严重级别">
+                  <button type="button" class="seg-btn sev1" aria-pressed="false">严重</button>
+                  <button type="button" class="seg-btn sev2" aria-pressed="false">高危</button>
+                  <button type="button" class="seg-btn sev3" aria-pressed="false">中危</button>
+                  <button type="button" class="seg-btn sev4" aria-pressed="false">低危</button>
+                </div>
+              </div>
+              <label class="field">
+                <span class="lbl">事件类型</span>
+                <select class="input" aria-label="驾驶舱事件类型">
+                  <option>全部事件类型</option>
+                  <option>恶意软件 / C2</option>
+                  <option>网络攻击</option>
+                  <option>扫描探测</option>
+                  <option>DNS 事件</option>
+                  <option>暴力破解</option>
+                  <option>其他</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="lbl">传感器</span>
+                <select class="input" aria-label="驾驶舱传感器">
+                  <option>全部传感器</option>
+                  <option>sensor-01</option>
+                  <option>sensor-02</option>
+                </select>
+              </label>
+              <div class="field f-chips">
+                <span class="lbl">时间范围（北京时间）</span>
+                <div class="chip-row" role="group" aria-label="驾驶舱时间范围">
+                  <button type="button" class="chip" aria-pressed="false">最近 1 小时</button>
+                  <button type="button" class="chip" aria-pressed="true">最近 24 小时</button>
+                  <button type="button" class="chip" aria-pressed="false">最近 7 天</button>
+                </div>
+              </div>
+              <div class="dash-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="dash-apply">应用</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="dash-reset">重置</button>
+              </div>
+            </section>
+
+            <!-- Effective window bar -->
+            <section class="win-bar" aria-label="有效窗口信息">
+              <span><span class="win-k">有效窗口（北京时间）：</span><span class="win-v mono">2026-12-18 14:32:08 – 2026-12-19 14:32:08</span></span>
+              <span><span class="win-k">趋势粒度：</span><span class="win-v mono">5 分钟（300s）</span></span>
+              <span><span class="win-k">环比对照：</span><span class="win-v mono">2026-12-17 14:32:08 – 2026-12-18 14:32:08</span></span>
+              <span><span class="win-k">查询于 </span><span class="win-v mono">2026-12-19 14:32:08</span></span>
+            </section>
+
+            <!-- 工作台 4 KPI：.kpi-grid 的 4 个直接子卡 -->
+            <section class="kpi-grid" aria-label="工作台关键指标">
+              <div class="kpi-card" style="--kpi-color: var(--st-open)">
+                <div class="kpi-label">待处理告警</div>
+                <div class="kpi-value">18</div>
+                <div class="kpi-foot">待处理状态 · 占当前窗口 30.0% · 较上窗 -11.1%</div>
+              </div>
+              <div class="kpi-card" style="--kpi-color: var(--primary)">
+                <div class="kpi-label">总告警</div>
+                <div class="kpi-value">60</div>
+                <div class="kpi-foot">当前筛选与有效窗口内匹配 · 较上窗 +9.1%</div>
+              </div>
+              <div class="kpi-card" style="--kpi-color: var(--danger)">
+                <div class="kpi-label">高危告警</div>
+                <div class="kpi-value">12</div>
+                <div class="kpi-foot">严重级别（severity = 1）· 占当前窗口 20.0%</div>
+              </div>
+              <div class="kpi-card" style="--kpi-color: var(--line-strong)">
+                <div class="kpi-label">处置进度</div>
+                <div class="kpi-value">70.0%</div>
+                <div class="pbar" role="img" aria-label="处置进度分布：待处理 18、已确认 15、已关闭 22、误报 5">
+                  <span style="flex:18;background:var(--st-open)"></span>
+                  <span style="flex:15;background:var(--st-ack)"></span>
+                  <span style="flex:22;background:var(--st-closed)"></span>
+                  <span style="flex:5;background:var(--st-fp)"></span>
+                </div>
+                <div class="kpi-foot">已处置 42 / 60 · 待处理 18</div>
+                <ul class="kpi-legend">
+                  <li><span class="sw" style="background:var(--st-open)"></span>待处理<span class="n">18</span></li>
+                  <li><span class="sw" style="background:var(--st-ack)"></span>已确认<span class="n">15</span></li>
+                  <li><span class="sw" style="background:var(--st-closed)"></span>已关闭<span class="n">22</span></li>
+                  <li><span class="sw" style="background:var(--st-fp)"></span>误报<span class="n">5</span></li>
+                </ul>
+              </div>
+            </section>
+
+            <!-- Sankey -->
+            <section class="card sankey-card" aria-label="攻击关系 Sankey">
+              <div class="card-head">
+                <div>
+                  <h2 class="sec-title">攻击关系 Sankey</h2>
+                  <p class="sec-sub">示意：威胁来源 → 事件类型 → 受害目标 → 资产组（草图中节点不响应点击）</p>
+                </div>
+                <section class="legend" aria-label="Sankey 图例">
+                  <span><span class="sw" style="background:var(--sankey-source)"></span>威胁来源</span>
+                  <span><span class="sw" style="background:var(--sankey-type)"></span>事件类型</span>
+                  <span><span class="sw" style="background:var(--sankey-target)"></span>受害目标</span>
+                  <span><span class="sw" style="background:var(--sankey-group)"></span>资产组</span>
+                  <span><span class="sw" style="background:var(--sankey-other)"></span>未分组</span>
+                </section>
+              </div>
+              <div class="sankey-scroll">
+                <svg class="sankey-svg" id="sankey-svg" viewBox="0 0 1160 300" role="img" aria-label="攻击关系桑基图：威胁来源到资产组"></svg>
+              </div>
+              <p class="sankey-hint" data-sankey-hint>← 可横向滑动查看完整链路 →</p>
+            </section>
+
+            <!-- 事件时间趋势 + 事件类型分布 -->
+            <div class="grid-7-5">
+              <section class="card chart-card" aria-label="事件时间趋势">
+                <div class="card-head">
+                  <div>
+                    <h2 class="sec-title">事件时间趋势</h2>
+                    <p class="sec-sub">每个时间桶的告警总数与严重（severity = 1）数 · 北京时间</p>
+                  </div>
+                  <span class="micro">粒度：5 分钟（300s）</span>
+                </div>
+                <div class="chart-scroll">
+                  <svg class="chart-svg" id="dashboard-trend" viewBox="0 0 660 210" role="img" aria-label="事件时间趋势柱线图"></svg>
+                </div>
+              </section>
+
+              <section class="card chart-card" aria-label="事件类型分布">
+                <div class="card-head">
+                  <div>
+                    <h2 class="sec-title">事件类型分布</h2>
+                    <p class="sec-sub">点击图例切换选中态（草图演示） · 当前窗口共 60 条</p>
+                  </div>
+                  <span class="micro filter-note" data-filter-note="etype">当前筛选：全部事件类型</span>
+                </div>
+                <div class="donut-layout">
+                  <div class="donut-wrap">
+                    <svg id="donut-svg" viewBox="0 0 180 180" role="img" aria-label="事件类型分布环图"></svg>
+                    <div class="donut-center"><span class="k">告警总数</span><span class="v">60</span></div>
+                  </div>
+                  <ul class="donut-legend">
+                    <li><button type="button" class="dleg" data-etype-index="0" aria-pressed="false"><span class="sw" style="background:var(--chart-4)"></span><span class="name">恶意软件 / C2</span><span class="n">15</span><span class="pct">25.0%</span></button></li>
+                    <li><button type="button" class="dleg" data-etype-index="1" aria-pressed="false"><span class="sw" style="background:var(--chart-3)"></span><span class="name">网络攻击</span><span class="n">12</span><span class="pct">20.0%</span></button></li>
+                    <li><button type="button" class="dleg" data-etype-index="2" aria-pressed="false"><span class="sw" style="background:var(--chart-1)"></span><span class="name">扫描探测</span><span class="n">11</span><span class="pct">18.3%</span></button></li>
+                    <li><button type="button" class="dleg" data-etype-index="3" aria-pressed="false"><span class="sw" style="background:var(--chart-8)"></span><span class="name">DNS 事件</span><span class="n">9</span><span class="pct">15.0%</span></button></li>
+                    <li><button type="button" class="dleg" data-etype-index="4" aria-pressed="false"><span class="sw" style="background:var(--chart-2)"></span><span class="name">暴力破解</span><span class="n">7</span><span class="pct">11.7%</span></button></li>
+                    <li><button type="button" class="dleg" data-etype-index="5" aria-pressed="false"><span class="sw" style="background:var(--chart-10)"></span><span class="name">其他</span><span class="n">6</span><span class="pct">10.0%</span></button></li>
+                  </ul>
+                </div>
+              </section>
+            </div>
+
+            <!-- 事件类型统计 -->
+            <section class="card data-card" aria-label="事件类型统计">
+              <div class="data-title">
+                <div class="card-head">
+                  <div>
+                    <h2 class="sec-title">事件类型统计</h2>
+                    <p class="sec-sub">点击行切换选中态（草图演示） · 环比对照上一等长窗口（change_rate 为空显示“—”）</p>
+                  </div>
+                  <div class="card-head-right">
+                    <span class="micro filter-note" data-filter-note="etype">当前筛选：全部事件类型</span>
+                    <span class="micro">总计 <span class="mono">60</span></span>
+                  </div>
+                </div>
+              </div>
+              <div class="data-head etype-head">
+                <span>类型</span><span class="num">数量</span><span class="num">占比</span><span class="num">高危数</span><span class="num">处置率</span><span class="num">环比</span>
+              </div>
+              <div class="data-row etype-row dash-selectable" role="button" tabindex="0" aria-pressed="false" data-etype-index="0">
+                <span class="name"><span class="sw" style="background:var(--chart-4)"></span><span class="txt">恶意软件 / C2</span></span>
+                <span class="num strong">15</span><span class="num">25.0%</span><span class="num">7</span><span class="num">73.3%</span><span class="num">+25.0%</span>
+              </div>
+              <div class="data-row etype-row dash-selectable" role="button" tabindex="0" aria-pressed="false" data-etype-index="1">
+                <span class="name"><span class="sw" style="background:var(--chart-3)"></span><span class="txt">网络攻击</span></span>
+                <span class="num strong">12</span><span class="num">20.0%</span><span class="num">5</span><span class="num">83.3%</span><span class="num">+20.0%</span>
+              </div>
+              <div class="data-row etype-row dash-selectable" role="button" tabindex="0" aria-pressed="false" data-etype-index="2">
+                <span class="name"><span class="sw" style="background:var(--chart-1)"></span><span class="txt">扫描探测</span></span>
+                <span class="num strong">11</span><span class="num">18.3%</span><span class="num">0</span><span class="num">72.7%</span><span class="num">-8.3%</span>
+              </div>
+              <div class="data-row etype-row dash-selectable" role="button" tabindex="0" aria-pressed="false" data-etype-index="3">
+                <span class="name"><span class="sw" style="background:var(--chart-8)"></span><span class="txt">DNS 事件</span></span>
+                <span class="num strong">9</span><span class="num">15.0%</span><span class="num">0</span><span class="num">88.9%</span><span class="num">+12.5%</span>
+              </div>
+              <div class="data-row etype-row dash-selectable" role="button" tabindex="0" aria-pressed="false" data-etype-index="4">
+                <span class="name"><span class="sw" style="background:var(--chart-2)"></span><span class="txt">暴力破解</span></span>
+                <span class="num strong">7</span><span class="num">11.7%</span><span class="num">0</span><span class="num">57.1%</span><span class="num">0.0%</span>
+              </div>
+              <div class="data-row etype-row dash-selectable" role="button" tabindex="0" aria-pressed="false" data-etype-index="5">
+                <span class="name"><span class="sw" style="background:var(--chart-10)"></span><span class="txt">其他</span></span>
+                <span class="num strong">6</span><span class="num">10.0%</span><span class="num">0</span><span class="num">83.3%</span><span class="num">-14.3%</span>
+              </div>
+            </section>
+
+            <!-- Top 10 两栏 -->
+            <div class="grid-2">
+              <section class="card data-card" aria-label="Top 10 威胁来源" data-rank-group="source">
+                <div class="data-title">
+                  <div class="card-head">
+                    <div>
+                      <h2 class="sec-title">Top 10 威胁来源</h2>
+                      <p class="sec-sub">按告警数排序 · 点击行选中来源（草图演示） · 展示前 5 条</p>
+                    </div>
+                    <div class="card-head-right">
+                      <span class="micro filter-note" data-filter-note="rank-source">当前选中：无</span>
+                      <span class="micro">共 <span class="mono">10</span> 个来源</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="data-head top-head">
+                  <span>源 IP</span><span class="num">告警数</span><span class="num">高危数</span><span class="num">最后出现（北京时间）</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">10.0.0.5</span></span><span class="num strong">24</span><span class="num" style="color:var(--danger)">10</span><span class="num t-time">2026-12-19 14:32:08</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">203.0.113.77</span></span><span class="num strong">14</span><span class="num" style="color:var(--danger)">7</span><span class="num t-time">2026-12-19 14:30:18</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">198.51.100.24</span></span><span class="num strong">9</span><span class="num" style="color:var(--danger)">3</span><span class="num t-time">2026-12-19 14:21:40</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">10.0.0.44</span></span><span class="num strong">7</span><span class="num" style="color:var(--danger)">1</span><span class="num t-time">2026-12-19 14:22:47</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">10.0.0.21</span></span><span class="num strong">6</span><span class="num" style="color:var(--danger)">1</span><span class="num t-time">2026-12-19 14:25:12</span>
+                </div>
+              </section>
+
+              <section class="card data-card" aria-label="Top 10 受害目标" data-rank-group="target">
+                <div class="data-title">
+                  <div class="card-head">
+                    <div>
+                      <h2 class="sec-title">Top 10 受害目标</h2>
+                      <p class="sec-sub">按告警数排序 · 点击行选中目标（草图演示） · 展示前 5 条</p>
+                    </div>
+                    <div class="card-head-right">
+                      <span class="micro filter-note" data-filter-note="rank-target">当前选中：无</span>
+                      <span class="micro">共 <span class="mono">10</span> 个目标</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="data-head top-head">
+                  <span>受害目标</span><span class="num">告警数</span><span class="num">高危数</span><span class="num">最后出现（北京时间）</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">10.0.0.10:443</span></span><span class="num strong">16</span><span class="num" style="color:var(--danger)">6</span><span class="num t-time">2026-12-19 14:32:08</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">10.0.0.53:53</span></span><span class="num strong">12</span><span class="num" style="color:var(--danger)">1</span><span class="num t-time">2026-12-19 14:31:42</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">10.0.0.10:22</span></span><span class="num strong">9</span><span class="num" style="color:var(--danger)">3</span><span class="num t-time">2026-12-19 14:29:04</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt mono">10.0.0.31:8080</span></span><span class="num strong">9</span><span class="num" style="color:var(--danger)">1</span><span class="num t-time">2026-12-19 14:22:47</span>
+                </div>
+                <div class="data-row top-row dash-selectable" role="button" tabindex="0" aria-pressed="false">
+                  <span class="name"><span class="txt">其他目标</span></span><span class="num strong">14</span><span class="num" style="color:var(--danger)">1</span><span class="num t-time">2026-12-19 14:18:55</span>
+                </div>
+              </section>
+            </div>
+
+            <!-- 最近事件 -->
+            <section class="card data-card" aria-label="最近事件">
+              <div class="data-title">
+                <div class="card-head">
+                  <div>
+                    <h2 class="sec-title">最近事件</h2>
+                    <p class="sec-sub">按时间倒序 · 展示最近 5 条 · 北京时间（UTC+8）</p>
+                  </div>
+                  <a class="link" href="#alerts">在告警页查看全部</a>
+                </div>
+              </div>
+              <div class="data-head recent-head">
+                <span class="c-time">时间</span><span class="c-type">事件类型</span><span class="c-sev">级别</span><span class="c-sig">签名</span><span class="c-ep">源 → 目的</span>
+              </div>
+              <div class="data-row recent-row">
+                <span class="t-time c-time">2026-12-19 14:32:08</span><span class="t-signal c-type">网络攻击</span><span class="badge sev1 c-sev">严重</span><span class="sig c-sig" title="ET 漏洞利用：尝试获取管理员权限">ET 漏洞利用：尝试获取管理员权限</span><span class="ep c-ep">10.0.0.5 → 10.0.0.10:443</span>
+              </div>
+              <div class="data-row recent-row">
+                <span class="t-time c-time">2026-12-19 14:31:42</span><span class="t-signal c-type">DNS 事件</span><span class="badge sev2 c-sev">高危</span><span class="sig c-sig" title="DNS 隧道特征">DNS 隧道特征</span><span class="ep c-ep">10.0.0.21 → 10.0.0.53:53</span>
+              </div>
+              <div class="data-row recent-row">
+                <span class="t-time c-time">2026-12-19 14:30:18</span><span class="t-signal c-type">恶意软件 / C2</span><span class="badge sev2 c-sev">高危</span><span class="sig c-sig" title="疑似 Cobalt Strike 回连特征">疑似 Cobalt Strike 回连特征</span><span class="ep c-ep">10.0.0.5 → 203.0.113.77:443</span>
+              </div>
+              <div class="data-row recent-row">
+                <span class="t-time c-time">2026-12-19 14:29:04</span><span class="t-signal c-type">扫描探测</span><span class="badge sev3 c-sev">中危</span><span class="sig c-sig" title="疑似 Nmap 扫描出站">疑似 Nmap 扫描出站</span><span class="ep c-ep">10.0.0.5 → 10.0.0.10:22</span>
+              </div>
+              <div class="data-row recent-row">
+                <span class="t-time c-time">2026-12-19 14:25:12</span><span class="t-signal c-type">DNS 事件</span><span class="badge sev4 c-sev">低危</span><span class="sig c-sig" title="内网 DNS 查询异常增长">内网 DNS 查询异常增长</span><span class="ep c-ep">10.0.0.21 → 10.0.0.53:53</span>
+              </div>
+            </section>
+            <p class="dash-foot">所有时间均为北京时间（UTC+8）；趋势与统计均受当前有效窗口与筛选条件约束。</p>
+          </div>
+        </section>
+        <!-- ==================== 系统设置 ==================== -->
+        <section id="page-settings" class="page" data-page="settings" aria-label="系统设置" hidden>
+          <div class="stack">
+            <header class="page-head">
+              <div>
+                <h1>系统设置</h1>
+                <p class="page-sub">配置采用“草稿 → 校验 → 应用”流程 · 修改先保存草稿，再应用到运行配置 · 时间均为北京时间（UTC+8）</p>
+              </div>
+              <div class="head-meta">
+                <span class="micro mono">数据源 GET /api/v1/config</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="settings-refresh">刷新</button>
+              </div>
+            </header>
+
+            <!-- 4 汇总卡 -->
+            <section class="summary-grid" aria-label="设置汇总">
+              <div class="summary-card">
+                <div class="summary-k">已应用版本</div>
+                <div class="summary-v mono">2026.12.18-3</div>
+                <div class="summary-sub">配置哈希 3f9a2c1e · 应用时间 2026-12-19 09:12:40</div>
+              </div>
+              <div class="summary-card">
+                <div class="summary-k">草稿状态</div>
+                <div class="summary-v is-warn">待应用 · 1 项变更</div>
+                <div class="summary-sub">保存于 2026-12-19 14:15:22 · 草稿未生效</div>
+              </div>
+              <div class="summary-card">
+                <div class="summary-k">生成文件状态</div>
+                <div class="summary-v is-ok">已生成 · 6 个文件</div>
+                <div class="summary-sub">suricata.yaml · 最近检查 2026-12-19 14:20:05</div>
+              </div>
+              <div class="summary-card">
+                <div class="summary-k">需要重启</div>
+                <div class="summary-v is-warn">是 · 采集服务</div>
+                <div class="summary-sub">应用草稿后生效 · 规则调度无需重启</div>
+              </div>
+            </section>
+
+            <!-- 草稿待应用警告条 -->
+            <div class="warn-bar">
+              <span role="status"><strong>草稿待应用：</strong>配置草稿已保存，但尚未应用到运行配置；当前采集仍使用已应用版本 <span class="mono">2026.12.18-3</span>。</span>
+              <div class="warn-right">
+                <button type="button" class="btn btn-secondary btn-sm" id="view-diff">查看差异</button>
+                <button type="button" class="btn btn-primary btn-sm" id="apply-draft-2">应用草稿</button>
+              </div>
+            </div>
+
+            <div class="settings-panel">
+              <!-- 蓝色下划线页签 -->
+              <div class="tabs" role="tablist" aria-label="系统设置分区">
+                <button type="button" class="tab" role="tab" id="tab-config" aria-selected="true" aria-controls="panel-config" data-settings-tab="config">配置编辑</button>
+                <button type="button" class="tab" role="tab" id="tab-versions" aria-selected="false" aria-controls="panel-versions" data-settings-tab="versions" tabindex="-1">应用与版本</button>
+                <button type="button" class="tab" role="tab" id="tab-transfer" aria-selected="false" aria-controls="panel-transfer" data-settings-tab="transfer" tabindex="-1">导入导出</button>
+                <button type="button" class="tab" role="tab" id="tab-users" aria-selected="false" aria-controls="panel-users" data-settings-tab="users" tabindex="-1">用户</button>
+                <button type="button" class="tab" role="tab" id="tab-audit" aria-selected="false" aria-controls="panel-audit" data-settings-tab="audit" tabindex="-1">审计日志</button>
+                <button type="button" class="tab" role="tab" id="tab-tokens" aria-selected="false" aria-controls="panel-tokens" data-settings-tab="tokens" tabindex="-1">API 令牌</button>
+              </div>
+
+              <!-- 配置编辑 -->
+              <div class="tab-panel" id="panel-config" role="tabpanel" aria-labelledby="tab-config" data-settings-panel="config">
+                <!-- 分组 tab -->
+                <div class="subtabs" role="tablist" aria-label="配置分组">
+                  <button type="button" class="subtab" role="tab" id="subtab-basic" aria-controls="group-basic" aria-selected="false" data-group="basic" tabindex="-1">基础</button>
+                  <button type="button" class="subtab" role="tab" id="subtab-storage" aria-controls="group-storage" aria-selected="false" data-group="storage" tabindex="-1">采集与存储</button>
+                  <button type="button" class="subtab" role="tab" id="subtab-syslog" aria-controls="group-syslog" aria-selected="true" data-group="syslog">syslog 外发</button>
+                  <button type="button" class="subtab" role="tab" id="subtab-rules" aria-controls="group-rules" aria-selected="false" data-group="rules" tabindex="-1">规则调度</button>
+                </div>
+
+                <div class="form-stack" data-group-panel="basic" id="group-basic" role="tabpanel" aria-labelledby="subtab-basic" hidden>
+                  <section class="form-sec">
+                    <div class="form-sec-head">
+                      <div><h3 class="form-sec-title">基础设置</h3><p class="form-sec-sub">监听地址、站点标识与界面默认时区</p></div>
+                      <span class="micro mono">server.*</span>
+                    </div>
+                    <div class="form-grid">
+                      <label class="field"><span class="lbl">站点名称</span><input class="input" name="server.site_name" type="text" value="Sentinel 监听台"></label>
+                      <label class="field"><span class="lbl">界面时区</span><select class="input" name="server.timezone"><option selected>Asia/Shanghai（UTC+8，北京时间）</option><option>UTC</option></select></label>
+                      <label class="field"><span class="lbl">监听地址（server.listen）</span><input class="input mono" name="server.listen" type="text" value="0.0.0.0:8080"></label>
+                      <label class="field"><span class="lbl">开放模式（server.open_mode）</span><select class="input" name="server.open_mode"><option selected>已启用（匿名只读）</option><option>已停用（需登录）</option></select></label>
+                      <label class="field"><span class="lbl">会话超时（分钟）</span><input class="input mono" name="server.session_timeout_min" type="text" inputmode="numeric" value="480"></label>
+                      <label class="field"><span class="lbl">API 基路径</span><input class="input mono" name="server.api_base" type="text" value="/api/v1"></label>
+                    </div>
+                    <p class="form-note">开放模式仅适用于隔离内网；启用登录后管理员角色可修改配置与用户。</p>
+                  </section>
+                </div>
+
+                <div class="form-stack" data-group-panel="storage" id="group-storage" role="tabpanel" aria-labelledby="subtab-storage" hidden>
+                  <section class="form-sec">
+                    <div class="form-sec-head">
+                      <div><h3 class="form-sec-title">采集与存储</h3><p class="form-sec-sub">ClickHouse 连接、写入批量与数据保留周期</p></div>
+                      <span class="micro mono">storage.clickhouse.*</span>
+                    </div>
+                    <div class="form-grid">
+                      <label class="field"><span class="lbl">ClickHouse 地址</span><input class="input mono" name="storage.clickhouse.url" type="text" value="http://127.0.0.1:8123"></label>
+                      <label class="field"><span class="lbl">数据库名</span><input class="input mono" name="storage.clickhouse.database" type="text" value="sentinel"></label>
+                      <label class="field"><span class="lbl">写入批量（行）</span><input class="input mono" name="storage.clickhouse.flush_max_rows" type="text" value="5000"></label>
+                      <label class="field"><span class="lbl">告警保留天数</span><input class="input mono" name="storage.clickhouse.alerts_ttl_days" type="text" value="90"></label>
+                      <label class="field"><span class="lbl">流量保留天数</span><input class="input mono" name="storage.clickhouse.flows_ttl_days" type="text" value="30"></label>
+                      <label class="field"><span class="lbl">Flush 间隔（毫秒）</span><input class="input mono" name="storage.clickhouse.flush_interval_ms" type="text" value="1000"></label>
+                    </div>
+                    <p class="form-note">修改 ClickHouse 地址或库名后需要重启采集服务；保留天数在下次 TTL 合并时生效。</p>
+                  </section>
+                </div>
+
+                <div class="form-stack" data-group-panel="syslog" id="group-syslog" role="tabpanel" aria-labelledby="subtab-syslog">
+                  <section class="form-sec">
+                    <div class="form-sec-head">
+                      <div><h3 class="form-sec-title">syslog 外发</h3><p class="form-sec-sub">将告警与事件外发至 SIEM 收集器 · 支持 UDP / TCP / TLS</p></div>
+                      <span class="micro mono">syslog.*</span>
+                    </div>
+                    <div class="form-grid">
+                      <label class="field"><span class="lbl">syslog.host（SIEM 地址）</span><input class="input mono" name="syslog.host" type="text" value="10.0.0.20"></label>
+                      <label class="field"><span class="lbl">syslog.port（端口）</span><input class="input mono" name="syslog.port" type="text" inputmode="numeric" value="514"></label>
+                      <label class="field"><span class="lbl">syslog.protocol（传输协议）</span><select class="input" name="syslog.protocol"><option selected>UDP</option><option>TCP</option><option>TLS</option></select></label>
+                      <label class="field"><span class="lbl">syslog.facility</span><select class="input" name="syslog.facility"><option selected>local4</option><option>local0</option><option>local1</option><option>local2</option><option>local3</option><option>local5</option></select></label>
+                      <label class="field"><span class="lbl">syslog.format（报文格式）</span><select class="input" name="syslog.format"><option selected>RFC 5424</option><option>RFC 3164</option><option>JSON</option></select></label>
+                      <label class="field"><span class="lbl">syslog.min_severity（最低外发级别）</span><select class="input" name="syslog.min_severity"><option>全部级别</option><option>低危及以上</option><option selected>中危及以上</option><option>高危及以上</option></select></label>
+                    </div>
+                  </section>
+
+                  <section class="form-sec">
+                    <div class="form-sec-head">
+                      <div><h3 class="form-sec-title">外发过滤与缓冲</h3><p class="form-sec-sub">控制外发事件范围与批量发送间隔</p></div>
+                      <span class="micro mono">syslog.enabled / batch_interval_ms</span>
+                    </div>
+                    <div class="form-grid">
+                      <label class="field"><span class="lbl">syslog.enabled（启用外发）</span><select class="input" name="syslog.enabled"><option selected>已启用</option><option>已停用</option></select></label>
+                      <label class="field"><span class="lbl">syslog.batch_interval_ms（批量间隔）</span><input class="input mono" name="syslog.batch_interval_ms" type="text" inputmode="numeric" value="1000"></label>
+                      <label class="field"><span class="lbl">syslog.queue_limit（队列上限）</span><input class="input mono" name="syslog.queue_limit" type="text" inputmode="numeric" value="4096"></label>
+                    </div>
+                  </section>
+                </div>
+
+                <div class="form-stack" data-group-panel="rules" id="group-rules" role="tabpanel" aria-labelledby="subtab-rules" hidden>
+                  <section class="form-sec">
+                    <div class="form-sec-head">
+                      <div><h3 class="form-sec-title">规则调度</h3><p class="form-sec-sub">自动更新周期、候选规则下限与 reload 校验参数</p></div>
+                      <span class="micro mono">rules.*</span>
+                    </div>
+                    <div class="form-grid">
+                      <label class="field"><span class="lbl">rules.enabled（自动更新）</span><select class="input" name="rules.enabled"><option selected>已停用</option><option>已启用</option></select></label>
+                      <label class="field"><span class="lbl">更新周期（小时）</span><input class="input mono" name="rules.update_interval_hours" type="text" value="24"></label>
+                      <label class="field"><span class="lbl">rules.min_rules_ratio（候选下限）</span><input class="input mono" name="rules.min_rules_ratio" type="text" value="0.5"></label>
+                      <label class="field"><span class="lbl">rules.max_failed_rules（失败阈值）</span><input class="input mono" name="rules.max_failed_rules" type="text" value="5"></label>
+                      <label class="field"><span class="lbl">rules.reload_settle_ms（稳定等待）</span><input class="input mono" name="rules.reload_settle_ms" type="text" value="5000"></label>
+                      <label class="field"><span class="lbl">规则目录（rules.rules_dir）</span><input class="input mono" name="rules.rules_dir" type="text" value="/var/lib/sentinel/rules"></label>
+                    </div>
+                    <p class="form-note">自动更新默认停用；手动执行 <span class="mono">sentinel rules update</span> 不受该开关影响。规则调度变更不需要重启采集服务。</p>
+                  </section>
+
+                  <section class="form-sec" id="rule-sources-sec">
+                    <div class="form-sec-head">
+                      <div><h3 class="form-sec-title">规则源凭据</h3><p class="form-sec-sub">abuse.ch 规则源通过 Auth-Key 请求头发送，不把密钥放进 URL 查询参数</p></div>
+                      <span class="micro mono">rules.sources[0]</span>
+                    </div>
+                    <div class="form-grid cols-2">
+                      <div class="field">
+                        <span class="lbl"><span>规则源 URL</span><span class="badge">只读</span></span>
+                        <span class="ro-val mono" data-rule-source-url>https://feodotracker.abuse.ch/downloads/ipblocklist.csv</span>
+                      </div>
+                      <label class="field">
+                        <span class="lbl"><span>Auth-Key</span><span class="tag-ok"><span class="dot"></span>已配置</span></span>
+                        <span class="input-wrap">
+                          <input class="input mono" name="rules.sources[0].auth_key" type="password" placeholder="留空保持不变" autocomplete="new-password" aria-label="规则源 abuse.ch Auth-Key" aria-describedby="auth-key-help">
+                          <span class="addon">仅写入，不回显</span>
+                        </span>
+                      </label>
+                    </div>
+                    <label class="chk-label" style="margin-top:8px">
+                      <input type="checkbox" class="chk-input" name="rules.sources[0].clear_auth_key" value="1">
+                      <span>清除规则源 abuse.ch 的 Auth-Key</span>
+                    </label>
+                    <p class="form-note" id="auth-key-help">Auth-Key 仅保存在密钥后端；界面、审计日志与脱敏导出均不回显明文，留空保持不变，填写时整串覆盖写入，勾选清除后提交即删除已保存密钥。</p>
+                  </section>
+                </div>
+              </div>
+
+              <!-- 应用与版本 -->
+              <div class="tab-panel" id="panel-versions" role="tabpanel" aria-labelledby="tab-versions" data-settings-panel="versions" hidden>
+                <div class="card-head" style="margin-bottom:10px">
+                  <div>
+                    <h2 class="sec-title">应用与版本</h2>
+                    <p class="sec-sub">已应用配置版本、生成文件与回滚入口 · 回滚前会再次校验并重新生成配置</p>
+                  </div>
+                  <div class="transfer-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" id="open-rollback">回滚到上一版本…</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="apply-draft">应用草稿</button>
+                  </div>
+                </div>
+                <div class="simple-table" role="table" aria-label="配置版本列表">
+                  <div class="simple-head" role="row" style="grid-template-columns: 118px 104px 152px minmax(0, 1fr)">
+                    <span>版本</span><span>状态</span><span>应用时间（北京时间）</span><span>说明</span>
+                  </div>
+                  <div class="simple-row" role="row" style="grid-template-columns: 118px 104px 152px minmax(0, 1fr)">
+                    <span class="mono strong">2026.12.18-3</span><span><span class="tag-ok"><span class="dot"></span>当前已应用</span></span><span class="mono">2026-12-19 09:12:40</span><span>syslog.host / syslog.port 变更；suricata.yaml 已重新生成</span>
+                  </div>
+                  <div class="simple-row" role="row" style="grid-template-columns: 118px 104px 152px minmax(0, 1fr)">
+                    <span class="mono strong">2026.12.17-2</span><span>上一版本</span><span class="mono">2026-12-18 09:10:12</span><span>调整高危告警外发级别为“中危及以上”</span>
+                  </div>
+                  <div class="simple-row" role="row" style="grid-template-columns: 118px 104px 152px minmax(0, 1fr)">
+                    <span class="mono strong">2026.12.16-1</span><span>历史版本</span><span class="mono">2026-12-17 09:08:55</span><span>初始基线配置</span>
+                  </div>
+                </div>
+                <p class="form-note">回滚只接受已通过校验的版本；当前采集连接不会中断，需重启的变更会在应用后提示。</p>
+              </div>
+
+              <!-- 导入导出：脱敏 TOML 终端块 -->
+              <div class="tab-panel" id="panel-transfer" role="tabpanel" aria-labelledby="tab-transfer" data-settings-panel="transfer" hidden>
+                <div class="transfer-toolbar">
+                  <div>
+                    <h2 class="sec-title">导入导出</h2>
+                    <p class="sec-sub">导出内容已脱敏；导入前执行完整校验，只接受白名单配置键</p>
+                  </div>
+                  <div class="transfer-actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="copy-toml">复制 TOML</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="download-toml">下载 .toml</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="import-toml">导入配置文件…</button>
+                  </div>
+                </div>
+                <section class="term transfer-term" aria-label="脱敏 TOML 导出">
+                  <div class="term-bar">
+                    <span class="term-label">TOML</span>
+                    <span>config.export.sanitized.toml · 2026-12-19 14:32:08</span>
+                  </div>
+                  <pre id="toml-pre"><span class="tc"># sentinel.toml · 脱敏导出 · 生成时间 2026-12-19 14:32:08</span>
+<span class="tc"># auth_key / password / token 等敏感字段已替换为 ***，不包含明文凭据</span>
+
+<span class="tk">[server]</span>
+listen = "0.0.0.0:8080"
+timezone = "Asia/Shanghai"
+
+<span class="tk">[syslog]</span>
+host = "10.0.0.20"
+port = 514
+protocol = "udp"
+format = "rfc5424"
+enabled = true
+
+<span class="tk">[storage.clickhouse]</span>
+url = "http://127.0.0.1:8123"
+database = "sentinel"
+alerts_ttl_days = 90
+
+<span class="tk">[[rules.sources]]</span>
+name = "abuse.ch"
+url = "https://feodotracker.abuse.ch/downloads/ipblocklist.csv"
+auth_key = "***"
+enabled = true</pre>
+                </section>
+                <p class="form-note">脱敏规则：<span class="mono">auth_key</span>、<span class="mono">password</span>、<span class="mono">token</span>、<span class="mono">secret</span> 导出时统一输出为 <span class="mono">"***"</span>；URL 查询参数中的凭据会被移除。</p>
+              </div>
+
+              <!-- 用户 -->
+              <div class="tab-panel" id="panel-users" role="tabpanel" aria-labelledby="tab-users" data-settings-panel="users" hidden>
+                <div class="card-head" style="margin-bottom:10px">
+                  <div><h2 class="sec-title">用户</h2><p class="sec-sub">开放模式下仅管理员可修改配置与处置告警</p></div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="add-user">新建用户</button>
+                </div>
+                <div class="simple-table" role="table" aria-label="用户列表">
+                  <div class="simple-head" style="grid-template-columns: 120px 84px 88px minmax(0, 1fr)">
+                    <span>用户名</span><span>角色</span><span>状态</span><span>说明</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 120px 84px 88px minmax(0, 1fr)">
+                    <span class="mono strong">admin</span><span>管理员</span><span><span class="tag-ok"><span class="dot"></span>已启用</span></span><span>负责告警处置与规则更新</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 120px 84px 88px minmax(0, 1fr)">
+                    <span class="mono strong">viewer</span><span>只读</span><span><span class="tag-ok"><span class="dot"></span>已启用</span></span><span>只读查看告警、统计与资产</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 120px 84px 88px minmax(0, 1fr)">
+                    <span class="mono strong">匿名访客</span><span>只读</span><span>开放模式</span><span>无需登录，处置操作需管理员身份</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 审计日志 -->
+              <div class="tab-panel" id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" data-settings-panel="audit" hidden>
+                <div class="card-head" style="margin-bottom:10px">
+                  <div><h2 class="sec-title">审计日志</h2><p class="sec-sub">配置变更、告警处置与登录事件均写入审计日志 · 北京时间（UTC+8）</p></div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="export-audit">导出审计日志</button>
+                </div>
+                <div class="simple-table" role="table" aria-label="审计日志列表">
+                  <div class="simple-head" style="grid-template-columns: 152px 80px 120px minmax(0, 1fr)">
+                    <span>时间（北京时间）</span><span>操作者</span><span>动作</span><span>对象与结果</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 152px 80px 120px minmax(0, 1fr)">
+                    <span class="mono">2026-12-19 14:15:22</span><span>admin</span><span>保存草稿</span><span>syslog.host 变更写入草稿（1 项）</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 152px 80px 120px minmax(0, 1fr)">
+                    <span class="mono">2026-12-19 14:10:05</span><span>admin</span><span>处置告警</span><span>告警 8421307795 标记为已确认</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 152px 80px 120px minmax(0, 1fr)">
+                    <span class="mono">2026-12-19 09:12:40</span><span>admin</span><span>应用配置</span><span>版本 2026.12.18-3 应用成功</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 152px 80px 120px minmax(0, 1fr)">
+                    <span class="mono">2026-12-19 08:00:02</span><span>system</span><span>规则更新</span><span>规则集校验通过，SID 2034647 已加载</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- API 令牌 -->
+              <div class="tab-panel" id="panel-tokens" role="tabpanel" aria-labelledby="tab-tokens" data-settings-panel="tokens" hidden>
+                <div class="card-head" style="margin-bottom:10px">
+                  <div><h2 class="sec-title">API 令牌</h2><p class="sec-sub">令牌仅在创建时显示一次完整值，列表只保留前缀与校验位</p></div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="add-token">新建令牌</button>
+                </div>
+                <div class="simple-table" role="table" aria-label="API 令牌列表">
+                  <div class="simple-head" style="grid-template-columns: 130px 160px 88px 152px minmax(0, 1fr)">
+                    <span>名称</span><span>令牌前缀</span><span>状态</span><span>最近使用（北京时间）</span><span>权限</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 130px 160px 88px 152px minmax(0, 1fr)">
+                    <span class="strong">siem-export</span><span class="mono">sent_••••••••3f2a</span><span><span class="tag-ok"><span class="dot"></span>已启用</span></span><span class="mono">2026-12-19 14:30:11</span><span>只读：告警、事件查询</span>
+                  </div>
+                  <div class="simple-row" style="grid-template-columns: 130px 160px 88px 152px minmax(0, 1fr)">
+                    <span class="strong">ops-automation</span><span class="mono">sent_••••••••9c7e</span><span>已停用</span><span class="mono">2026-12-18 17:44:09</span><span>读写：处置告警、规则更新</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 底部粘性保存草稿条 -->
+            <section class="save-bar" aria-label="保存草稿">
+              <div class="save-status">
+                <span class="dot dot-warn"></span>
+                <span>草稿已保存 · 1 项变更待应用</span>
+                <span class="micro mono">上次保存 2026-12-19 14:15:22</span>
+              </div>
+              <div class="save-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="discard-draft">重置更改</button>
+                <button type="button" class="btn btn-primary btn-sm" id="save-draft">保存草稿（PATCH）</button>
+              </div>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <!-- ============ 告警详情抽屉 ============ -->
+  <div class="drawer-layer" id="drawer-layer" hidden>
+    <button type="button" class="scrim" data-action="close-drawer" aria-label="关闭告警详情"></button>
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" aria-describedby="drawer-desc" tabindex="-1">
+      <div class="drawer-band" aria-hidden="true"></div>
+      <header class="drawer-head">
+        <div class="drawer-title">
+          <div class="drawer-meta-row">
+            <span class="badge sev1">严重</span>
+            <span class="status"><span class="dot dot-open" data-drawer-dot></span><span data-drawer-status>待处理</span></span>
+            <span class="drawer-id">alert_id 8421307795 · sensor-01</span>
+          </div>
+          <h2 id="drawer-title">ET 漏洞利用：尝试获取管理员权限</h2>
+          <div class="drawer-endpoint mono" id="drawer-desc">eth1 / 10.0.0.5:53124 → 10.0.0.10:443 · TCP/TLS</div>
+        </div>
+        <div class="drawer-head-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="export-json">导出 JSON</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="close-drawer">关闭</button>
+        </div>
+      </header>
+
+      <div class="drawer-body">
+        <section class="dsec">
+          <div class="dsec-head">
+            <h3 class="dsec-title">处置与备注</h3>
+            <span class="micro mono" id="note-count">0 / 4096 字节</span>
+          </div>
+          <label class="sr-only" for="alert-note">处置备注</label>
+          <textarea id="alert-note" class="input textarea" rows="2" maxlength="4096" placeholder="记录处置结论、误报原因或后续动作"></textarea>
+          <div class="note-foot">
+            <span class="micro" id="disposition-hint">当前状态：待处理 · 处置记录写入审计日志</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="save-note">保存备注</button>
+          </div>
+        </section>
+
+        <section class="dsec">
+          <h3 class="dsec-title">基本字段</h3>
+          <dl class="dl-grid">
+            <div><dt>时间</dt><dd class="mono">2026-12-19 14:32:08</dd></div>
+            <div><dt>分类</dt><dd>网络攻击</dd></div>
+            <div class="df-span"><dt>源 → 目的</dt><dd class="mono">10.0.0.5:53124 → 10.0.0.10:443</dd></div>
+            <div><dt>协议</dt><dd class="mono">TCP / TLS</dd></div>
+            <div><dt>告警次数</dt><dd class="mono">6 次</dd></div>
+            <div><dt>源资产</dt><dd>web-1（10.0.0.5）</dd></div>
+            <div><dt>目标资产</dt><dd>db-1（10.0.0.10）</dd></div>
+            <div><dt>资产组</dt><dd>核心区</dd></div>
+            <div><dt>规则来源</dt><dd>ET Open · SID <span class="mono">2034647</span></dd></div>
+          </dl>
+        </section>
+
+        <section class="dsec">
+          <div class="dsec-head">
+            <h3 class="dsec-title">关联告警</h3>
+            <span class="micro">同源 10.0.0.5 · 3 条</span>
+          </div>
+          <ul class="rel-list">
+            <li style="--sev-signal:var(--sev2-signal)">
+              <span class="badge sev2">高危</span>
+              <span class="rel-sig" title="DNS 隧道特征">DNS 隧道特征</span>
+              <span class="mono rel-time">2026-12-19 14:31:42</span>
+            </li>
+            <li style="--sev-signal:var(--sev2-signal)">
+              <span class="badge sev2">高危</span>
+              <span class="rel-sig" title="疑似 Cobalt Strike 回连特征">疑似 Cobalt Strike 回连特征</span>
+              <span class="mono rel-time">2026-12-19 14:30:18</span>
+            </li>
+            <li style="--sev-signal:var(--sev3-signal)">
+              <span class="badge sev3">中危</span>
+              <span class="rel-sig" title="疑似 Nmap 扫描出站">疑似 Nmap 扫描出站</span>
+              <span class="mono rel-time">2026-12-19 14:29:04</span>
+            </li>
+          </ul>
+        </section>
+
+        <section class="dsec">
+          <h3 class="dsec-title">时间线</h3>
+          <ol class="timeline">
+            <li>
+              <span class="tl-time mono">2026-12-19 14:32:08</span>
+              <span class="tl-kind">告警</span>
+              <span class="tl-text">命中规则“ET 漏洞利用：尝试获取管理员权限”，严重级别 1</span>
+            </li>
+            <li>
+              <span class="tl-time mono">2026-12-19 14:32:07</span>
+              <span class="tl-kind">TLS</span>
+              <span class="tl-text">TLS 握手完成，SNI db-1.internal，证书自签名</span>
+            </li>
+            <li>
+              <span class="tl-time mono">2026-12-19 14:32:06</span>
+              <span class="tl-kind">流</span>
+              <span class="tl-text">TCP 流建立 10.0.0.5:53124 → 10.0.0.10:443，共 18 个包</span>
+            </li>
+            <li>
+              <span class="tl-time mono">2026-12-19 14:31:58</span>
+              <span class="tl-kind">规则</span>
+              <span class="tl-text">规则集 2026.12.18-3 加载完成，SID 2034647 启用</span>
+            </li>
+          </ol>
+        </section>
+
+        <section class="dsec">
+          <div class="dsec-head">
+            <h3 class="dsec-title">PCAP 取证</h3>
+            <span class="micro">zstd 压缩包 · 下载后解压得到 pcap</span>
+          </div>
+          <div class="pcap-box">
+            <div class="pcap-info">
+              <div class="pcap-file mono">2026-12-19/10.0.0.5_53124-10.0.0.10_443.pcap.zst</div>
+              <div class="micro"><span class="mono">2.4 MB</span> · <span class="mono">1,284</span> 包 · 流 <span class="mono">7f3a9c</span> · SHA-256 <span class="mono">9c1f0d6e…e8f90</span></div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="download-pcap">下载 PCAP</button>
+          </div>
+        </section>
+
+        <section class="dsec">
+          <section class="term" aria-label="原始 EVE JSON">
+            <div class="term-bar">
+              <span class="term-label">EVE RAW</span>
+              <span>JSON · 北京时间 2026-12-19 14:32:08</span>
+            </div>
+            <pre>{
+  "event_type": "alert",
+  "timestamp": "2026-12-19T06:32:08.284512+0000",
+  "src_ip": "10.0.0.5", "src_port": 53124,
+  "dest_ip": "10.0.0.10", "dest_port": 443,
+  "proto": "TCP", "app_proto": "tls",
+  "alert": {
+    "signature": "ET 漏洞利用：尝试获取管理员权限",
+    "signature_id": 2034647, "severity": 1
+  }
+}</pre>
+          </section>
+        </section>
+      </div>
+
+      <footer class="drawer-foot">
+        <div class="drawer-foot-status">
+          <span class="status"><span class="dot dot-open" data-drawer-dot></span><span>当前：<span data-drawer-status>待处理</span></span></span>
+          <span>处置结果即时写入审计日志</span>
+        </div>
+        <div class="drawer-foot-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-disposition="ack">已确认</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-disposition="closed">已关闭</button>
+          <button type="button" class="btn btn-danger btn-sm" data-disposition="fp">标记为误报</button>
+        </div>
+      </footer>
+    </aside>
+  </div>
+
+  <!-- ============ 回滚确认对话框（role=alertdialog，默认隐藏） ============ -->
+  <div class="dialog-layer" id="dialog-layer" hidden>
+    <button type="button" class="scrim" id="dialog-scrim" aria-label="关闭确认对话框"></button>
+    <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc" tabindex="-1">
+      <h2 id="confirm-title">确认回滚到上一版本？</h2>
+      <p id="confirm-desc">将把运行配置从 <span class="mono">2026.12.18-3</span> 回滚到 <span class="mono">2026.12.17-2</span>，并重新生成 <span class="mono">suricata.yaml</span>。采集服务可能需要重启，回滚操作会写入审计日志。</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="dialog-cancel">取消</button>
+        <button type="button" class="btn btn-danger-solid btn-sm" id="dialog-confirm">确认回滚</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 轻提示 ============ -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  var app = document.getElementById('app');
+  var drawerLayer = document.getElementById('drawer-layer');
+  var dialogLayer = document.getElementById('dialog-layer');
+  var toastEl = document.getElementById('toast');
+  var toastTimer = null;
+
+  function showToast(msg, isError) {
+    if (!toastEl) return;
+    toastEl.textContent = msg;
+    toastEl.classList.toggle('is-error', !!isError);
+    toastEl.hidden = false;
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(function () { toastEl.hidden = true; }, 2600);
+  }
+
+  /* ---------------- SVG 工具 ---------------- */
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  function svgEl(tag, attrs, parent) {
+    var node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+    }
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+  function clearSvg(svg) {
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+  }
+
+  /* ---------------- Triage 1px 刻度尺（仅 Triage 使用） ---------------- */
+  function buildRuler() {
+    var svg = document.getElementById('triage-ruler');
+    if (!svg) return;
+    clearSvg(svg);
+    svgEl('line', { x1: 0, y1: 7.5, x2: 1000, y2: 7.5, stroke: '#7B8B9A', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' }, svg);
+    for (var x = 0; x <= 1000; x += 10) {
+      var major = x % 100 === 0;
+      var h = major ? 6 : 3;
+      svgEl('line', {
+        x1: x, y1: 7.5 - h, x2: x, y2: 7.5,
+        stroke: major ? '#7B8B9A' : '#D7DFE7',
+        'stroke-width': 1, 'vector-effect': 'non-scaling-stroke'
+      }, svg);
+    }
+  }
+
+  function chartWidth(svg, minW) {
+    var host = svg.parentElement;
+    var w = host ? host.clientWidth : 0;
+    return Math.max(minW, Math.round(w || minW));
+  }
+
+  /* ---------------- 告警时序：柱 + 折线 ---------------- */
+  function buildAlertSeries() {
+    var svg = document.getElementById('alert-series');
+    if (!svg) return;
+    clearSvg(svg);
+    var W = chartWidth(svg, 620), H = 150;
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    var L = 36, R = W - 10, T = 10, B = 122, yMax = 12;
+    var totals = [3, 5, 4, 6, 5, 8, 4, 6, 7, 4, 9, 5, 8, 6, 10, 5, 8, 6, 7, 11, 10, 6, 8, 7, 6, 10, 8, 6];
+    var severe = [0, 1, 0, 1, 1, 2, 0, 1, 1, 0, 2, 1, 1, 1, 3, 1, 2, 1, 1, 3, 2, 1, 2, 1, 1, 3, 2, 1];
+    var ticks = [0, 4, 8, 12];
+    ticks.forEach(function (t) {
+      var y = B - (t / yMax) * (B - T);
+      svgEl('line', { x1: L, y1: y, x2: R, y2: y, stroke: '#E4E9EE', 'stroke-width': 1 }, svg);
+      var tx = svgEl('text', { x: L - 6, y: y + 4, 'text-anchor': 'end', 'class': 'axis-label' }, svg);
+      tx.textContent = String(t);
+    });
+    var n = totals.length;
+    var slot = (R - L) / n;
+    var bw = Math.max(8, slot * 0.5);
+    var days = ['12-13', '12-14', '12-15', '12-16', '12-17', '12-18', '12-19'];
+    for (var i = 0; i < n; i++) {
+      var cx = L + slot * (i + 0.5);
+      if (i % 4 === 0) {
+        svgEl('line', { x1: cx, y1: T, x2: cx, y2: B, stroke: '#E4E9EE', 'stroke-width': 1, 'stroke-dasharray': '3 3' }, svg);
+        var lab = svgEl('text', { x: cx, y: B + 19, 'text-anchor': 'middle', 'class': 'axis-label' }, svg);
+        lab.textContent = days[Math.floor(i / 4)];
+      }
+      var h = (totals[i] / yMax) * (B - T);
+      svgEl('rect', { x: (cx - bw / 2).toFixed(1), y: (B - h).toFixed(1), width: bw.toFixed(1), height: h.toFixed(1), fill: '#2E7D5B' }, svg);
+    }
+    var pts = [];
+    for (var j = 0; j < n; j++) {
+      var cx2 = L + slot * (j + 0.5);
+      var py = B - (severe[j] / yMax) * (B - T);
+      pts.push(cx2.toFixed(1) + ',' + py.toFixed(1));
+    }
+    svgEl('polyline', { points: pts.join(' '), fill: 'none', stroke: '#A51F15', 'stroke-width': 1.5, 'stroke-linejoin': 'miter' }, svg);
+  }
+
+  /* ---------------- 驾驶舱：事件时间趋势 ---------------- */
+  function buildTrend() {
+    var svg = document.getElementById('dashboard-trend');
+    if (!svg) return;
+    clearSvg(svg);
+    var W = chartWidth(svg, 520), H = 210;
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    var L = 34, R = W - 12, T = 12, B = 178, yMax = 8;
+    var totals = [3, 4, 2, 5, 4, 6, 3, 5, 7, 6, 8, 7];
+    var severe = [0, 1, 0, 1, 1, 1, 0, 1, 2, 1, 2, 2];
+    var ticks = [0, 4, 8];
+    ticks.forEach(function (t) {
+      var y = B - (t / yMax) * (B - T);
+      svgEl('line', { x1: L, y1: y, x2: R, y2: y, stroke: '#E4E9EE', 'stroke-width': 1 }, svg);
+      var tx = svgEl('text', { x: L - 6, y: y + 4, 'text-anchor': 'end', 'class': 'axis-label' }, svg);
+      tx.textContent = String(t);
+    });
+    var n = totals.length;
+    var slot = (R - L) / n;
+    var bw = slot * 0.5;
+    for (var i = 0; i < n; i++) {
+      var cx = L + slot * (i + 0.5);
+      if (i % 2 === 0) {
+        svgEl('line', { x1: cx, y1: T, x2: cx, y2: B, stroke: '#E4E9EE', 'stroke-width': 1, 'stroke-dasharray': '3 3' }, svg);
+      }
+      var h = (totals[i] / yMax) * (B - T);
+      svgEl('rect', { x: (cx - bw / 2).toFixed(1), y: (B - h).toFixed(1), width: bw.toFixed(1), height: h.toFixed(1), fill: '#2E7D5B' }, svg);
+      var hour = i * 2;
+      var lab = svgEl('text', { x: cx, y: B + 20, 'text-anchor': 'middle', 'class': 'axis-label' }, svg);
+      lab.textContent = (hour < 10 ? '0' : '') + hour + ':00';
+    }
+    var pts = [];
+    for (var j = 0; j < n; j++) {
+      var cx2 = L + slot * (j + 0.5);
+      var py = B - (severe[j] / yMax) * (B - T);
+      pts.push(cx2.toFixed(1) + ',' + py.toFixed(1));
+    }
+    svgEl('polyline', { points: pts.join(' '), fill: 'none', stroke: '#A51F15', 'stroke-width': 1.5, 'stroke-linejoin': 'miter' }, svg);
+  }
+
+  /* ---------------- 驾驶舱：事件类型分布环图 ---------------- */
+  function buildDonut() {
+    var svg = document.getElementById('donut-svg');
+    if (!svg) return;
+    clearSvg(svg);
+    var cx = 90, cy = 90, r = 58, sw = 22, total = 60;
+    svgEl('circle', { cx: cx, cy: cy, r: r, fill: 'none', stroke: '#E4E9EE', 'stroke-width': sw }, svg);
+    svgEl('circle', { cx: cx, cy: cy, r: r - sw / 2 - 1, fill: '#FFFFFF' }, svg);
+    var data = [
+      { v: 15, color: '#8A6200', name: '恶意软件 / C2' },
+      { v: 12, color: '#B04A0B', name: '网络攻击' },
+      { v: 11, color: '#0B6E4F', name: '扫描探测' },
+      { v: 9, color: '#8B3A62', name: 'DNS 事件' },
+      { v: 7, color: '#1F5FBF', name: '暴力破解' },
+      { v: 6, color: '#4B5563', name: '其他' }
+    ];
+    var C = 2 * Math.PI * r;
+    var offset = 0;
+    data.forEach(function (d) {
+      var len = C * d.v / total;
+      var gap = Math.min(1.6, len * 0.2);
+      var dash = Math.max(0, len - gap);
+      var circle = svgEl('circle', {
+        cx: cx, cy: cy, r: r, fill: 'none', stroke: d.color, 'stroke-width': sw,
+        'stroke-dasharray': dash.toFixed(2) + ' ' + (C - dash).toFixed(2),
+        'stroke-dashoffset': (-offset).toFixed(2),
+        transform: 'rotate(-90 ' + cx + ' ' + cy + ')'
+      }, svg);
+      var title = svgEl('title', {}, circle);
+      title.textContent = d.name + '：' + d.v + '（' + (d.v / total * 100).toFixed(1) + '%）';
+      offset += len;
+    });
+  }
+
+  /* ---------------- 驾驶舱：攻击关系 Sankey ---------------- */
+  function buildSankey() {
+    var svg = document.getElementById('sankey-svg');
+    if (!svg) return;
+    clearSvg(svg);
+    var W = chartWidth(svg, 900), H = 300;
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    var top = 38, bottom = 14, gap = 7, total = 60, nodeW = 10;
+    var cols = [
+      { title: '威胁来源', x: 8, color: '#B04A0B', nodes: [
+        { id: 's1', label: '10.0.0.5', v: 24, mono: true },
+        { id: 's2', label: '203.0.113.77', v: 14, mono: true },
+        { id: 's3', label: '198.51.100.24', v: 9, mono: true },
+        { id: 's4', label: '10.0.0.44', v: 7, mono: true },
+        { id: 's5', label: '其他来源', v: 6 }
+      ] },
+      { title: '事件类型', x: 300, color: '#1F5FBF', nodes: [
+        { id: 't1', label: '恶意软件 / C2', v: 15 },
+        { id: 't2', label: '网络攻击', v: 12 },
+        { id: 't3', label: '扫描探测', v: 11 },
+        { id: 't4', label: 'DNS 事件', v: 9 },
+        { id: 't5', label: '暴力破解', v: 7 },
+        { id: 't6', label: '其他类型', v: 6 }
+      ] },
+      { title: '受害目标', x: 592, color: '#8A6200', nodes: [
+        { id: 'd1', label: '10.0.0.10:443', v: 16, mono: true },
+        { id: 'd2', label: '10.0.0.53:53', v: 12, mono: true },
+        { id: 'd3', label: '10.0.0.10:22', v: 9, mono: true },
+        { id: 'd4', label: '10.0.0.31:8080', v: 9, mono: true },
+        { id: 'd5', label: '其他目标', v: 14 }
+      ] },
+      { title: '资产组', x: 884, color: '#0B6E4F', nodes: [
+        { id: 'g1', label: '核心区', v: 27 },
+        { id: 'g2', label: '办公网', v: 15 },
+        { id: 'g3', label: 'DMZ', v: 11 },
+        { id: 'g4', label: '未分组', v: 7, color: '#5B6B78' }
+      ] }
+    ];
+    var flows = [
+      ['s1', 't1', 10], ['s1', 't2', 6], ['s1', 't3', 5], ['s1', 't4', 3],
+      ['s2', 't1', 3], ['s2', 't2', 4], ['s2', 't5', 4], ['s2', 't6', 3],
+      ['s3', 't2', 2], ['s3', 't3', 4], ['s3', 't4', 3],
+      ['s4', 't3', 2], ['s4', 't4', 3], ['s4', 't6', 2],
+      ['s5', 't1', 2], ['s5', 't5', 3], ['s5', 't6', 1],
+      ['t1', 'd1', 9], ['t1', 'd4', 2], ['t1', 'd5', 4],
+      ['t2', 'd1', 7], ['t2', 'd3', 3], ['t2', 'd5', 2],
+      ['t3', 'd3', 6], ['t3', 'd4', 3], ['t3', 'd2', 1], ['t3', 'd5', 1],
+      ['t4', 'd2', 9],
+      ['t5', 'd2', 2], ['t5', 'd4', 2], ['t5', 'd5', 3],
+      ['t6', 'd4', 2], ['t6', 'd5', 4],
+      ['d1', 'g1', 12], ['d1', 'g3', 4],
+      ['d2', 'g1', 4], ['d2', 'g2', 8],
+      ['d3', 'g1', 7], ['d3', 'g3', 2],
+      ['d4', 'g2', 2], ['d4', 'g3', 5], ['d4', 'g4', 2],
+      ['d5', 'g1', 4], ['d5', 'g2', 5], ['d5', 'g4', 5]
+    ];
+    var scale = (H - top - bottom - gap * 5) / total;
+    var nodeMap = {};
+    var order = {};
+    var colOf = {};
+    var idx = 0;
+    cols.forEach(function (col, ci) {
+      col.x = 8 + ci * ((W - 120 - 8) / 3);
+      col.titleY = 17;
+      var title = svgEl('text', { x: col.x, y: col.titleY, 'class': 'sk-col-title' }, svg);
+      title.textContent = col.title;
+      var y = top;
+      col.nodes.forEach(function (n) {
+        n.col = ci;
+        n.x = col.x;
+        n.y = y;
+        n.span = n.v * scale;
+        n.h = Math.max(1, n.span - 1.4);
+        n.color = n.color || col.color;
+        y += n.span + gap;
+        nodeMap[n.id] = n;
+        order[n.id] = idx++;
+        colOf[n.id] = ci;
+      });
+    });
+    var sorted = flows.slice().sort(function (a, b) {
+      return (order[a[0]] - order[b[0]]) || (order[a[1]] - order[b[1]]);
+    });
+    var outCur = {}, inCur = {};
+    var flowNodes = [];
+    sorted.forEach(function (f) {
+      var from = nodeMap[f[0]], to = nodeMap[f[1]], v = f[2];
+      var fromCol = cols[from.col], toCol = cols[to.col];
+      outCur[f[0]] = outCur[f[0]] || 0;
+      inCur[f[1]] = inCur[f[1]] || 0;
+      var span = v * scale;
+      var y1 = from.y + outCur[f[0]] + span / 2;
+      var y2 = to.y + inCur[f[1]] + span / 2;
+      outCur[f[0]] += span;
+      inCur[f[1]] += span;
+      var x1 = fromCol.x + nodeW;
+      var x2 = toCol.x;
+      var mx = (x1 + x2) / 2;
+      var path = svgEl('path', {
+        d: 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) + ' C ' + mx.toFixed(1) + ' ' + y1.toFixed(1) + ', ' + mx.toFixed(1) + ' ' + y2.toFixed(1) + ', ' + x2.toFixed(1) + ' ' + y2.toFixed(1),
+        fill: 'none', stroke: fromCol.color, 'stroke-opacity': '0.15',
+        'stroke-width': Math.max(1.5, span - 1.4).toFixed(1)
+      }, null);
+      flowNodes.push(path);
+    });
+    flowNodes.forEach(function (p) { svg.appendChild(p); });
+    cols.forEach(function (col) {
+      col.nodes.forEach(function (n) {
+        svgEl('rect', { x: n.x, y: n.y.toFixed(1), width: nodeW, height: n.h.toFixed(1), fill: n.color }, svg);
+        var label = svgEl('text', { x: n.x + nodeW + 6, y: (n.y + n.span / 2 + 3.7).toFixed(1), 'class': 'sk-node-label' + (n.mono ? ' mono' : '') }, svg);
+        label.textContent = n.label;
+      });
+    });
+  }
+
+  /* ---------------- 路由：#alerts / #dashboard / #settings / #drawer ---------------- */
+  var pages = $all('.page');
+  var navItems = $all('.nav-item');
+  var currentView = 'alerts';
+  var drawerEl = $('.drawer');
+  var dialogEl = $('.dialog');
+  var topbarEl = $('.topbar');
+  var shellEl = $('.shell');
+  var lastDrawerTrigger = null;
+  var lastDialogTrigger = null;
+
+  function syncInert() {
+    var modalOpen = (drawerLayer && !drawerLayer.hidden) || (dialogLayer && !dialogLayer.hidden);
+    [topbarEl, shellEl].forEach(function (el) {
+      if (!el) return;
+      if (modalOpen) el.setAttribute('inert', '');
+      else el.removeAttribute('inert');
+    });
+  }
+
+  function parseHash() {
+    var h = (window.location.hash || '').replace(/^#/, '');
+    if (h === 'drawer') return { view: 'alerts', drawer: true };
+    if (h === 'dashboard') return { view: 'dashboard', drawer: false };
+    if (h === 'settings') return { view: 'settings', drawer: false };
+    return { view: 'alerts', drawer: false };
+  }
+  function closeDialog() {
+    if (!dialogLayer || dialogLayer.hidden) return;
+    dialogLayer.hidden = true;
+    syncInert();
+    var trig = lastDialogTrigger;
+    lastDialogTrigger = null;
+    if (trig && document.contains(trig)) trig.focus();
+  }
+  function applyRoute() {
+    var r = parseHash();
+    var wasDrawer = drawerLayer && !drawerLayer.hidden;
+    app.setAttribute('data-view', r.drawer ? 'drawer' : r.view);
+    pages.forEach(function (p) { p.hidden = p.getAttribute('data-page') !== r.view; });
+    drawerLayer.hidden = !r.drawer;
+    var navKey = r.view === 'dashboard' ? 'dashboard' : (r.view === 'settings' ? 'settings' : 'alerts');
+    navItems.forEach(function (a) {
+      if (a.getAttribute('data-nav') === navKey) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+    if (!r.drawer) closeDialog();
+    syncInert();
+    rebuildCharts();
+    if (r.drawer && !wasDrawer && drawerEl) drawerEl.focus();
+    if (!r.drawer && wasDrawer) {
+      var trig = lastDrawerTrigger;
+      lastDrawerTrigger = null;
+      if (trig && document.contains(trig)) trig.focus();
+    }
+    if (r.view !== currentView) {
+      currentView = r.view;
+      window.scrollTo(0, 0);
+    }
+  }
+  function navigate(hash) {
+    if (window.location.hash === hash) applyRoute();
+    else window.location.hash = hash;
+  }
+  window.addEventListener('hashchange', applyRoute);
+
+  navItems.forEach(function (a) {
+    var stub = a.getAttribute('data-stub');
+    if (stub) {
+      a.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        showToast(stub);
+      });
+    }
+  });
+
+  /* ---------------- 告警行与批量选择 ---------------- */
+  var rowChecks = $all('.row-check');
+  var checkAll = document.getElementById('check-all');
+  var batchSubmit = document.getElementById('batch-submit');
+  var batchBar = $('.batch-bar');
+  var selectedEls = $all('[data-selected-count]');
+
+  function selectedCount() {
+    return rowChecks.filter(function (cb) { return cb.checked; }).length;
+  }
+  function syncSelection() {
+    var count = 0;
+    rowChecks.forEach(function (cb) {
+      var li = cb.closest('.alert-item');
+      if (cb.checked) count++;
+      if (li) li.classList.toggle('is-selected', cb.checked);
+    });
+    selectedEls.forEach(function (el) { el.textContent = String(count); });
+    if (batchSubmit) {
+      batchSubmit.textContent = '批量处置（' + count + '）';
+      batchSubmit.disabled = count === 0;
+    }
+    if (checkAll) {
+      checkAll.checked = count > 0 && count === rowChecks.length;
+      checkAll.indeterminate = count > 0 && count < rowChecks.length;
+    }
+    if (batchBar) batchBar.classList.toggle('has-selection', count > 0);
+  }
+  rowChecks.forEach(function (cb) { cb.addEventListener('change', syncSelection); });
+  if (checkAll) {
+    checkAll.addEventListener('change', function () {
+      rowChecks.forEach(function (cb) { cb.checked = checkAll.checked; });
+      syncSelection();
+    });
+  }
+  if (batchSubmit) {
+    batchSubmit.addEventListener('click', function () {
+      var count = selectedCount();
+      if (!count) return;
+      var st = document.getElementById('batch-status');
+      showToast('已提交批量处置：' + count + ' 条告警 → ' + (st ? st.value : '已确认') + '（草图演示，未写入后端）');
+    });
+  }
+
+  /* ---------------- 抽屉交互 ---------------- */
+  $all('[data-action="open-drawer"]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      lastDrawerTrigger = btn;
+      navigate('drawer');
+    });
+  });
+  $all('[data-action="close-drawer"]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (window.location.hash === '#drawer') navigate('alerts');
+      else drawerLayer.hidden = true;
+    });
+  });
+
+  var noteEl = document.getElementById('alert-note');
+  var noteCount = document.getElementById('note-count');
+  if (noteEl && noteCount) {
+    noteEl.addEventListener('input', function () {
+      var bytes = 0;
+      var val = noteEl.value;
+      if (window.TextEncoder) bytes = new TextEncoder().encode(val).length;
+      else bytes = val.length;
+      noteCount.textContent = bytes + ' / 4096 字节';
+    });
+  }
+  var dispositionMap = {
+    ack: { text: '已确认', dot: 'dot-ack', label: '已确认' },
+    closed: { text: '已关闭', dot: 'dot-closed', label: '已关闭' },
+    fp: { text: '误报', dot: 'dot-fp', label: '标记为误报' }
+  };
+  $all('[data-disposition]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var cfg = dispositionMap[btn.getAttribute('data-disposition')];
+      if (!cfg) return;
+      $all('[data-drawer-status]').forEach(function (el) { el.textContent = cfg.text; });
+      $all('[data-drawer-dot]').forEach(function (el) {
+        el.classList.remove('dot-open', 'dot-ack', 'dot-closed', 'dot-fp');
+        el.classList.add(cfg.dot);
+      });
+      var hint = document.getElementById('disposition-hint');
+      if (hint) hint.textContent = '已处置为「' + cfg.label + '」· 2026-12-19 14:32:08 · 处置记录写入审计日志（草图演示）';
+      showToast('告警已处置为「' + cfg.label + '」（草图演示）');
+    });
+  });
+  var saveNoteBtn = document.getElementById('save-note');
+  if (saveNoteBtn) saveNoteBtn.addEventListener('click', function () { showToast('备注已保存（草图演示）'); });
+  var exportJsonBtn = document.getElementById('export-json');
+  if (exportJsonBtn) exportJsonBtn.addEventListener('click', function () { showToast('已生成告警 JSON 导出（草图演示）'); });
+  var downloadPcapBtn = document.getElementById('download-pcap');
+  if (downloadPcapBtn) downloadPcapBtn.addEventListener('click', function () { showToast('开始下载 PCAP 压缩包（草图演示）'); });
+
+  /* ---------------- 筛选与分段控件 ---------------- */
+  $all('.seg-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      btn.setAttribute('aria-pressed', btn.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
+    });
+  });
+  $all('.chip-row').forEach(function (row) {
+    $all('.chip', row).forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        $all('.chip', row).forEach(function (c) { c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
+      });
+    });
+  });
+  $all('.mini-seg').forEach(function (row) {
+    $all('.mini-btn', row).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        $all('.mini-btn', row).forEach(function (b) { b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'); });
+      });
+    });
+  });
+  var resetFilter = document.getElementById('reset-filter');
+  if (resetFilter) {
+    resetFilter.addEventListener('click', function () {
+      $all('.filter-card .seg-btn').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+      $all('.filter-card .chip-row').forEach(function (row) {
+        $all('.chip', row).forEach(function (c, i) { c.setAttribute('aria-pressed', i === 2 ? 'true' : 'false'); });
+      });
+      var f = $('.filter-card input[type="search"]');
+      if (f) f.value = '';
+      $all('.filter-card select').forEach(function (s) { s.selectedIndex = 0; });
+      showToast('筛选条件已重置');
+    });
+  }
+
+  /* ---------------- 驾驶舱：事件类型与 Top 10 选中态（草图演示） ---------------- */
+  var etypeNames = ['恶意软件 / C2', '网络攻击', '扫描探测', 'DNS 事件', '暴力破解', '其他'];
+  var etypeSelected = -1;
+  var etypeControls = $all('[data-etype-index]');
+  function applyEtypeSelection() {
+    etypeControls.forEach(function (el) {
+      var on = Number(el.getAttribute('data-etype-index')) === etypeSelected;
+      el.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    var text = etypeSelected >= 0 ? '当前筛选：' + etypeNames[etypeSelected] : '当前筛选：全部事件类型';
+    $all('[data-filter-note="etype"]').forEach(function (el) { el.textContent = text; });
+  }
+  function toggleEtype(idx) {
+    etypeSelected = etypeSelected === idx ? -1 : idx;
+    applyEtypeSelection();
+  }
+  etypeControls.forEach(function (el) {
+    el.addEventListener('click', function () { toggleEtype(Number(el.getAttribute('data-etype-index'))); });
+    if (el.tagName !== 'BUTTON') {
+      el.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          toggleEtype(Number(el.getAttribute('data-etype-index')));
+        }
+      });
+    }
+  });
+
+  var rankResetters = [];
+  $all('[data-rank-group]').forEach(function (section) {
+    var group = section.getAttribute('data-rank-group');
+    var rows = $all('.top-row', section);
+    var note = $('[data-filter-note="rank-' + group + '"]');
+    var selected = -1;
+    function apply() {
+      rows.forEach(function (row, i) { row.setAttribute('aria-pressed', i === selected ? 'true' : 'false'); });
+      if (note) {
+        var txt = selected >= 0 && rows[selected] ? rows[selected].querySelector('.name .txt') : null;
+        note.textContent = '当前选中：' + (txt ? txt.textContent : '无');
+      }
+    }
+    rankResetters.push(function () { selected = -1; apply(); });
+    rows.forEach(function (row, i) {
+      row.addEventListener('click', function () {
+        selected = selected === i ? -1 : i;
+        apply();
+      });
+      row.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          selected = selected === i ? -1 : i;
+          apply();
+        }
+      });
+    });
+  });
+
+  /* ---------------- 表格最小 ARIA 补全 ---------------- */
+  $all('.simple-table[role="table"]').forEach(function (tbl) {
+    $all('.simple-head', tbl).forEach(function (row) {
+      row.setAttribute('role', 'row');
+      $all(':scope > span', row).forEach(function (cell) { cell.setAttribute('role', 'columnheader'); });
+    });
+    $all('.simple-row', tbl).forEach(function (row) {
+      row.setAttribute('role', 'row');
+      $all(':scope > span', row).forEach(function (cell) { cell.setAttribute('role', 'cell'); });
+    });
+  });
+
+  /* ---------------- 窗口尺寸变化时重绘图表（维持标签像素字号） ---------------- */
+  function rebuildCharts() {
+    buildAlertSeries();
+    buildTrend();
+    buildSankey();
+  }
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(rebuildCharts, 80);
+  });
+
+  /* ---------------- 设置页签与分组页签 ---------------- */
+  var settingsTabs = $all('[data-settings-tab]');
+  var settingsPanels = $all('[data-settings-panel]');
+  function selectSettingsTab(key) {
+    settingsTabs.forEach(function (t) {
+      var sel = t.getAttribute('data-settings-tab') === key;
+      t.setAttribute('aria-selected', sel ? 'true' : 'false');
+      t.tabIndex = sel ? 0 : -1;
+    });
+    settingsPanels.forEach(function (p) { p.hidden = p.getAttribute('data-settings-panel') !== key; });
+  }
+  settingsTabs.forEach(function (t) {
+    t.addEventListener('click', function () { selectSettingsTab(t.getAttribute('data-settings-tab')); });
+  });
+
+  var groupTabs = $all('[data-group]');
+  var groupPanels = $all('[data-group-panel]');
+  function selectGroup(key) {
+    groupTabs.forEach(function (t) {
+      var sel = t.getAttribute('data-group') === key;
+      t.setAttribute('aria-selected', sel ? 'true' : 'false');
+      t.tabIndex = sel ? 0 : -1;
+    });
+    groupPanels.forEach(function (p) { p.hidden = p.getAttribute('data-group-panel') !== key; });
+  }
+  groupTabs.forEach(function (t) {
+    t.addEventListener('click', function () { selectGroup(t.getAttribute('data-group')); });
+  });
+
+  $all('[role="tablist"]').forEach(function (list) {
+    list.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+      var tabs = $all('[role="tab"]', list);
+      var idx = tabs.indexOf(document.activeElement);
+      if (idx < 0) return;
+      ev.preventDefault();
+      var next = tabs[(idx + (ev.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+      next.focus();
+      next.click();
+    });
+  });
+
+  /* ---------------- 对话框 ---------------- */
+  function openDialog() {
+    if (!dialogLayer) return;
+    lastDialogTrigger = document.activeElement;
+    dialogLayer.hidden = false;
+    syncInert();
+    if (dialogEl) dialogEl.focus();
+  }
+  var openRollback = document.getElementById('open-rollback');
+  if (openRollback) openRollback.addEventListener('click', openDialog);
+  var dialogCancel = document.getElementById('dialog-cancel');
+  if (dialogCancel) dialogCancel.addEventListener('click', closeDialog);
+  var dialogScrim = document.getElementById('dialog-scrim');
+  if (dialogScrim) dialogScrim.addEventListener('click', closeDialog);
+  var dialogConfirm = document.getElementById('dialog-confirm');
+  if (dialogConfirm) {
+    dialogConfirm.addEventListener('click', function () {
+      closeDialog();
+      showToast('已确认回滚到 2026.12.17-2（草图演示，未实际执行）');
+    });
+  }
+
+  /* ---------------- 复制与下载（TOML） ---------------- */
+  function fallbackCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy') === true; } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+  function copyText(text, onOk, onErr) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { onOk(); }, function () {
+        if (fallbackCopy(text)) onOk(); else onErr();
+      });
+    } else {
+      if (fallbackCopy(text)) onOk(); else onErr();
+    }
+  }
+  var copyTomlBtn = document.getElementById('copy-toml');
+  if (copyTomlBtn) {
+    copyTomlBtn.addEventListener('click', function () {
+      var pre = document.getElementById('toml-pre');
+      if (!pre) return;
+      copyText(pre.textContent, function () {
+        showToast('已复制脱敏 TOML（auth_key 已替换为 ***）');
+      }, function () {
+        showToast('复制失败：请手动选择 TOML 文本后复制', true);
+      });
+    });
+  }
+  var downloadTomlBtn = document.getElementById('download-toml');
+  if (downloadTomlBtn) downloadTomlBtn.addEventListener('click', function () { showToast('已生成脱敏导出文件 config.export.sanitized.toml（草图演示）'); });
+  var importTomlBtn = document.getElementById('import-toml');
+  if (importTomlBtn) importTomlBtn.addEventListener('click', function () { showToast('导入前需通过 sentinel config check 校验（草图演示）'); });
+
+  /* ---------------- 其它按钮：统一轻提示 ---------------- */
+  function bindToast(id, msg) {
+    var el = document.getElementById(id);
+    if (el) el.addEventListener('click', function () { showToast(msg); });
+  }
+  bindToast('search-submit', '统一检索已提交（草图演示）：支持 IP、端口、域名、IP 端口、IP>端口、IP:端口');
+  bindToast('logout-btn', '已退出登录（草图演示）');
+  bindToast('columns-btn', '列显示设置：7 列全部启用，负责人列默认隐藏（草图演示）');
+  bindToast('refresh-btn', '列表已刷新 · 最新告警时间 2026-12-19 14:32:08（草图演示）');
+  bindToast('load-more', '已加载全部 60 条告警（草图演示）');
+  bindToast('dash-refresh', '驾驶舱数据已刷新 · 查询于 2026-12-19 14:32:08（草图演示）');
+  bindToast('dash-apply', '已应用驾驶舱筛选（草图演示）');
+  var dashReset = document.getElementById('dash-reset');
+  if (dashReset) {
+    dashReset.addEventListener('click', function () {
+      etypeSelected = -1;
+      applyEtypeSelection();
+      rankResetters.forEach(function (fn) { fn(); });
+      var dashChipRow = $('.dash-filter .chip-row');
+      if (dashChipRow) {
+        $all('.chip', dashChipRow).forEach(function (c, i) { c.setAttribute('aria-pressed', i === 1 ? 'true' : 'false'); });
+      }
+      showToast('驾驶舱筛选已重置为最近 24 小时（草图演示）');
+    });
+  }
+  bindToast('settings-refresh', '配置状态已刷新 · 草稿待应用（草图演示）');
+  bindToast('view-diff', '差异预览：syslog.host 10.0.0.21 → 10.0.0.20（草图演示）');
+  bindToast('apply-draft-2', '草稿应用需在真实控制台二次确认（草图演示）');
+  bindToast('apply-draft', '草稿应用需在真实控制台二次确认（草图演示）');
+  bindToast('save-draft', '草稿已保存（PATCH /api/v1/config/draft）· 2026-12-19 14:32:08（草图演示）');
+  bindToast('discard-draft', '已重置未保存的表单修改（草图演示）');
+  bindToast('add-user', '新建用户需管理员在真实控制台操作（草图演示）');
+  bindToast('export-audit', '已生成审计日志导出（草图演示）');
+  bindToast('add-token', '新建令牌时完整值仅显示一次（草图演示）');
+
+  var topSearch = document.getElementById('global-search');
+  if (topSearch) {
+    topSearch.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        var hit = document.getElementById('search-submit');
+        if (hit) hit.click();
+      }
+    });
+  }
+
+  /* ---------------- Esc 关闭 ---------------- */
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape') return;
+    if (dialogLayer && !dialogLayer.hidden) { closeDialog(); return; }
+    if (drawerLayer && !drawerLayer.hidden) navigate('alerts');
+  });
+
+  /* ---------------- 初始化 ---------------- */
+  buildRuler();
+  buildAlertSeries();
+  buildTrend();
+  buildDonut();
+  buildSankey();
+  syncSelection();
+  applyRoute();
+  syncInert();
+})();
+</script>
+</body>
+</html>

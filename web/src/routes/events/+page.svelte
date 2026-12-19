@@ -11,6 +11,7 @@
 		rfc3339ToLocalInput
 	} from '$lib/alerts/filters';
 	import { isLatestRequest, nextRequestTicket, shouldClearLoading } from '$lib/alerts/listRequest';
+	import { derivePresetHours } from '$lib/alerts/triage';
 	import {
 		buildAlertLinkQuery,
 		buildEventQuery,
@@ -72,6 +73,7 @@
 	let lastSeenSearch: string | null = null;
 
 	let activeCount = $derived([...serializeEventFilters(kind, filters).keys()].filter((k) => k !== 'type').length);
+	let activePresetHours = $derived(derivePresetHours(draft.from, draft.to));
 	let nameLabel = $derived(
 		kind === 'dns' ? '查询域名 / 应答' : kind === 'tls' ? 'SNI / 指纹' : 'Host / URL'
 	);
@@ -325,7 +327,10 @@
 			{#each timePresets as preset (preset.hours)}
 				<button
 					type="button"
-					class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
+					class="btn btn-sm border {activePresetHours === preset.hours
+						? 'border-primary-line bg-primary-tint text-primary'
+						: 'border-line-strong bg-surface text-ink-2 hover:bg-sunken'}"
+					aria-pressed={activePresetHours === preset.hours}
 					onclick={() => setTimePreset(preset.hours)}
 				>
 					{preset.label}
@@ -333,7 +338,7 @@
 			{/each}
 			<button
 				type="button"
-				class="btn btn-sm border border-line bg-surface text-ink-3 hover:bg-sunken"
+				class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
 				onclick={clearTimeRange}
 			>
 				清除时间
@@ -475,7 +480,7 @@
 
 	{#if filterError}
 		<div
-			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">筛选条件无效</p>
@@ -487,13 +492,13 @@
 	{:else if loading}
 		<div class="space-y-2" aria-busy="true">
 			{#each [0, 1, 2, 3, 4] as slot (slot)}
-				<div class="h-14 animate-pulse rounded-md border border-line bg-sunken"></div>
+				<div class="h-14 animate-pulse border border-line bg-sunken"></div>
 			{/each}
 			<p class="text-[12px] text-ink-3">正在加载事件…</p>
 		</div>
 	{:else if firstLoadError}
 		<div
-			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">事件加载失败</p>
@@ -512,7 +517,7 @@
 	{:else}
 		<section class="panel min-w-0 overflow-hidden">
 			<div
-				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-center lg:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 lg:grid lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
 				<span>时间</span>
@@ -526,7 +531,7 @@
 				{#each events as event (eventKey(kind, event))}
 					{@const name = eventNameValue(kind, event)}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-10 lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-start lg:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] lg:min-h-10 lg:grid-cols-[150px_90px_minmax(0,1.5fr)_96px_minmax(0,1.6fr)_80px] lg:items-start lg:gap-2"
 					>
 						<div class="min-w-0">
 							<span class="block text-[11px] text-ink-3 lg:hidden">时间</span>
@@ -547,12 +552,16 @@
 						</div>
 						<div class="min-w-0">
 							<span class="block text-[11px] text-ink-3 lg:hidden">协议</span>
-							<span class="text-ink-2">{trafficProtocolLabel(event)}</span>
+							<span
+								class="inline-flex items-center border border-line bg-sunken px-1 font-mono text-[11px] leading-4 text-ink-2"
+							>
+								{trafficProtocolLabel(event)}
+							</span>
 						</div>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
 							<span class="block text-[11px] text-ink-3 lg:hidden">{name.label}</span>
-							<span class="block break-all text-[12px] font-medium text-ink">{name.value}</span>
-							<span class="block break-all text-[11px] text-ink-3">{name.detail}</span>
+							<span class="block break-all font-mono text-[12px] font-medium text-ink">{name.value}</span>
+							<span class="block break-all font-mono text-[11px] text-ink-3">{name.detail}</span>
 							{#if kind === 'dns' && event.answers && event.answers.length > 0}
 								<span class="mt-0.5 block break-all font-mono text-[11px] text-ink-3">
 									应答：{event.answers.join(', ')}
@@ -573,7 +582,7 @@
 							<!-- eslint-disable svelte/no-navigation-without-resolve -->
 							<a
 								href={alertHref(event)}
-								class="btn btn-sm btn-secondary text-primary"
+								class="btn btn-sm btn-secondary text-link"
 								title="按源/目标 IP、目标端口与传感器筛选告警"
 							>
 								查看告警
@@ -587,7 +596,7 @@
 
 		{#if loadMoreError}
 			<div
-				class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+				class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 				role="alert"
 			>
 				<span class="min-w-0 break-words">加载更多失败：{loadMoreError}</span>

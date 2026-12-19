@@ -88,7 +88,7 @@
 					required
 				/>
 				{#if errors.name}
-					<span class="mt-1 block text-[11px] text-danger">{errors.name}</span>
+					<span class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger">{errors.name}</span>
 				{/if}
 			</label>
 
@@ -105,7 +105,7 @@
 					{/each}
 				</select>
 				{#if errors.asset_type}
-					<span class="mt-1 block text-[11px] text-danger">{errors.asset_type}</span>
+					<span class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger">{errors.asset_type}</span>
 				{/if}
 			</label>
 
@@ -123,7 +123,7 @@
 					{/each}
 				</select>
 				{#if errors.criticality}
-					<span class="mt-1 block text-[11px] text-danger">{errors.criticality}</span>
+					<span class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger">{errors.criticality}</span>
 				{/if}
 			</label>
 
@@ -199,7 +199,7 @@
 				取消
 			</button>
 			{#if Object.keys(errors).length > 0}
-				<span class="text-[12px] text-danger" role="alert">请修正表单标出的字段</span>
+				<span class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger" role="alert">请修正表单标出的字段</span>
 			{/if}
 		</div>
 	</form>

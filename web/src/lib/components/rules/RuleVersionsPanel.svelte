@@ -281,7 +281,7 @@
 
 	{#if versionMeta && versionsError}
 		<div
-			class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+			class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 			role="alert"
 		>
 			<span class="min-w-0 break-words">刷新版本列表失败，当前展示上次结果：{versionsError}</span>
@@ -298,12 +298,12 @@
 
 	{#if versionsLoading && !versionMeta}
 		<div class="space-y-2" aria-busy="true">
-			<div class="h-48 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<div class="h-48 animate-pulse border border-line bg-sunken"></div>
 			<p class="text-[12px] text-ink-3">正在加载规则版本历史…</p>
 		</div>
 	{:else if versionsError && !versionMeta}
 		<div
-			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">版本历史加载失败</p>
@@ -338,7 +338,7 @@
 								class="w-full px-3 py-2 text-left text-[12px] transition-colors duration-150 {selectedVersion ===
 								item.version
 									? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
-									: 'hover:bg-sunken'}"
+									: 'hover:bg-[#F3FAF6]'}"
 								onclick={() => selectVersion(item.version)}
 								aria-pressed={selectedVersion === item.version}
 							>
@@ -371,7 +371,7 @@
 				</ul>
 				{#if versionsMoreError}
 					<div
-						class="flex flex-wrap items-center gap-2 border-t border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+						class="flex flex-wrap items-center gap-2 border-t border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 						role="alert"
 					>
 						加载更多版本失败：{versionsMoreError}
@@ -407,12 +407,12 @@
 
 				{#if selectedVersion && detailLoading && !detail}
 					<div
-						class="h-32 animate-pulse rounded-md border border-line bg-sunken"
+						class="h-32 animate-pulse border border-line bg-sunken"
 						aria-busy="true"
 					></div>
 				{:else if detailError && !detail}
 					<div
-						class="flex flex-wrap items-center gap-2 rounded-sm border border-danger-line bg-danger-bg p-4 text-[12px] text-danger"
+						class="flex flex-wrap items-center gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[12px] text-danger"
 						role="alert"
 					>
 						版本摘要加载失败：{detailError}
@@ -487,7 +487,7 @@
 							{:else}
 								<ul class="mt-1 space-y-1">
 									{#each detail.sources as source (source.name)}
-										<li class="rounded-sm border border-line bg-sunken px-2 py-1 text-[11px]">
+										<li class="border border-line bg-sunken px-2 py-1 text-[11px]">
 											<span class="font-medium text-ink">{source.name}</span>
 											<span class="num ml-1 text-ink-2">
 												{formatNumber(source.rules)} 条 · {source.status}
@@ -562,13 +562,13 @@
 
 						{#if diffLoading && !diff}
 							<div
-								class="mt-3 flex h-32 items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
+								class="mt-3 flex h-32 items-center justify-center border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 							>
 								正在计算差异…
 							</div>
 						{:else if diffError && !diff}
 							<div
-								class="mt-3 flex flex-wrap items-center gap-2 rounded-sm border border-danger-line bg-danger-bg p-3 text-[12px] text-danger"
+								class="mt-3 flex flex-wrap items-center gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger"
 								role="alert"
 							>
 								规则差异加载失败：{diffError}
@@ -583,7 +583,7 @@
 						{:else if diff}
 							{#if diffError}
 								<div
-									class="mt-3 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+									class="mt-3 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 									role="alert"
 								>
 									刷新失败，当前展示上次结果：{diffError}
@@ -617,7 +617,7 @@
 							</div>
 							{#if diffItems.length === 0}
 								<div
-									class="mt-3 rounded-sm border border-dashed border-line bg-sunken px-3 py-8 text-center text-[12px] text-ink-3"
+									class="mt-3 border border-dashed border-line bg-sunken px-3 py-8 text-center text-[12px] text-ink-3"
 								>
 									该版本与所选基线在当前筛选下没有规则差异。
 								</div>
@@ -626,7 +626,7 @@
 									{#each diffItems as item (item.signature_id)}
 										{@const badge = changeMeta(item.change)}
 										<li class="min-w-0 px-1 py-2 text-[12px]">
-											<div class="flex flex-wrap items-center gap-1.5">
+											<div class="flex flex-wrap items-center gap-1.5 bg-sunken px-2 py-1 font-semibold">
 												<span class="num font-semibold text-ink">
 													#{item.signature_id}
 												</span>
@@ -637,32 +637,40 @@
 											</div>
 											<div class="mt-1 grid grid-cols-1 gap-1.5 md:grid-cols-2">
 												{#if item.before}
-													<div class="min-w-0 rounded-sm border border-danger-line bg-danger-bg p-2">
-														<p class="text-[11px] font-medium text-sev1">变更前（基线）</p>
-														<p class="num mt-0.5 break-words text-[11px] text-sev1">
+													<div
+														class="min-w-0 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-2"
+													>
+														<p class="text-[11px] font-medium text-danger">变更前（基线）</p>
+														<p class="num mt-0.5 break-words text-[11px] text-danger">
 															{sideSummary(item.before)}
 														</p>
-														<p class="mt-1 break-all whitespace-pre-wrap font-mono text-[12px] text-sev1">
+														<p
+															class="mt-1 break-all whitespace-pre-wrap font-mono text-[12px] text-danger"
+														>
 															{item.before.signature ?? '（无规则文本）'}
 														</p>
 														{#if item.before.signature_truncated}
-															<p class="mt-0.5 text-[11px] text-sev1">规则文本已截断</p>
+															<p class="mt-0.5 text-[11px] text-danger">规则文本已截断</p>
 														{/if}
 													</div>
 												{:else}
 													<div
-														class="hidden rounded-sm border border-dashed border-line bg-sunken p-2 text-[11px] text-ink-3 md:block"
+														class="hidden border border-dashed border-line bg-sunken p-2 text-[11px] text-ink-3 md:block"
 													>
 														变更前：无（新增规则）
 													</div>
 												{/if}
 												{#if item.after}
-													<div class="min-w-0 rounded-sm border border-ok-line bg-ok-bg p-2">
+													<div
+														class="min-w-0 border border-ok-line border-l-[3px] border-l-ok bg-ok-bg p-2"
+													>
 														<p class="text-[11px] font-medium text-ok">变更后（目标版本）</p>
 														<p class="num mt-0.5 break-words text-[11px] text-ok">
 															{sideSummary(item.after)}
 														</p>
-														<p class="mt-1 break-all whitespace-pre-wrap font-mono text-[12px] text-ok">
+														<p
+															class="mt-1 break-all whitespace-pre-wrap font-mono text-[12px] text-ok"
+														>
 															{item.after.signature ?? '（无规则文本）'}
 														</p>
 														{#if item.after.signature_truncated}
@@ -671,7 +679,7 @@
 													</div>
 												{:else}
 													<div
-														class="hidden rounded-sm border border-dashed border-line bg-sunken p-2 text-[11px] text-ink-3 md:block"
+														class="hidden border border-dashed border-line bg-sunken p-2 text-[11px] text-ink-3 md:block"
 													>
 														变更后：无（已删除规则）
 													</div>
@@ -683,7 +691,7 @@
 							{/if}
 							{#if diffMoreError}
 								<div
-									class="mt-2 flex flex-wrap items-center gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+									class="mt-2 flex flex-wrap items-center gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 									role="alert"
 								>
 									加载更多 diff 失败：{diffMoreError}

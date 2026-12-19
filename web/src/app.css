@@ -4,72 +4,123 @@
 	/* 90rem = 1440px: four workbench cards at 1440/1920, 2x2 at 1366/1080. */
 	--breakpoint-wide: 90rem;
 
-	/* Surfaces and lines */
-	--color-canvas: #f3f5f7;
+	/* 机架顶栏 */
+	--color-topbar: #0b1219;
+	--color-topbar-line: #24313e;
+	--color-topbar-ink: #f1f5f9;
+	--color-topbar-muted: #9fb0be;
+	--color-topbar-accent: #34d399;
+	--color-topbar-field: #0f1a24;
+	--color-topbar-field-line: #2a3946;
+	--color-brand: #149d66;
+	--color-brand-ink: #07130d;
+
+	/* 表面与线 */
+	--color-canvas: #eef2f6;
 	--color-surface: #ffffff;
-	--color-sunken: #f7f9fa;
-	--color-line: #dde4e9;
-	--color-line-strong: #c3ced6;
+	--color-sunken: #f6f8fa;
+	--color-surface-2: #f9fbfc;
+	--color-line: #d7dfe7;
+	--color-line-strong: #7b8b9a;
+	--color-hairline: #e4e9ee;
+	--color-grid: #e4e9ee;
 
-	/* Ink scale */
-	--color-ink: #0e1b25;
-	--color-ink-2: #36454f;
-	--color-ink-3: #566673;
-	--color-ink-4: #7a8995;
+	/* 墨色 */
+	--color-ink: #0c1720;
+	--color-ink-2: #33424f;
+	--color-ink-3: #52616e;
+	--color-ink-4: #5b6b78;
 
-	/* Interactive primary */
-	--color-primary: #0e5a8a;
-	--color-primary-hover: #0b4870;
-	--color-primary-tint: #e9f2f8;
-	--color-primary-line: #bcd6e7;
+	/* 主色绿：当前项、主按钮、通过态 */
+	--color-primary: #0b6e4f;
+	--color-primary-hover: #095940;
+	--color-primary-tint: #e6f4ed;
+	--color-primary-line: #b7dccb;
 	--color-on-primary: #ffffff;
 
-	/* Severity (1 critical / 2 high / 3 medium / 4 low) */
-	--color-sev1: #a51f15;
-	--color-sev1-bg: #fdeceb;
-	--color-sev1-line: #f1bdb6;
-	--color-sev2: #b04a0b;
-	--color-sev2-bg: #fff2e8;
-	--color-sev2-line: #f2c9a8;
-	--color-sev3: #8a6200;
-	--color-sev3-bg: #fff7dd;
-	--color-sev3-line: #e9d28f;
-	--color-sev4: #4b5b68;
-	--color-sev4-bg: #eff3f6;
-	--color-sev4-line: #d4dee5;
+	/* 信息蓝：链接、当前标签页下划线、信息提示 */
+	--color-link: #175da8;
+	--color-link-hover: #104a87;
+	--color-link-tint: #eaf2fb;
+	--color-link-line: #bbd4ec;
 
-	/* Semantic */
-	--color-ok: #1c7a4b;
-	--color-ok-bg: #e9f5ee;
-	--color-ok-line: #b9ddc8;
+	/* 语义状态 */
+	--color-ok: #0b6e4f;
+	--color-ok-bg: #e6f4ed;
+	--color-ok-line: #b7dccb;
 	--color-warn: #8a6200;
-	--color-warn-bg: #fff7dd;
-	--color-warn-line: #e9d28f;
-	--color-danger: #b42318;
-	--color-danger-bg: #fdeceb;
-	--color-danger-line: #f1bdb6;
+	--color-warn-bg: #fff7d6;
+	--color-warn-line: #e3cb7d;
+	--color-danger: #a51f15;
+	--color-danger-hover: #7f1710;
+	--color-danger-hover-bg: #fad9d4;
+	--color-danger-bg: #fdecea;
+	--color-danger-line: #f0b5ae;
 
-	/* Chart trend bar */
-	--color-chart-trend: #9fc3dc;
+	/* 告警四级：ink 用于文字/边框，signal 用于 3px 信号带和比例图例色块 */
+	--color-sev1: #a51f15;
+	--color-sev1-signal: #d92d20;
+	--color-sev1-bg: #fdecea;
+	--color-sev1-line: #f0b5ae;
+	--color-sev2: #b04a0b;
+	--color-sev2-signal: #c4510a;
+	--color-sev2-bg: #fff2e6;
+	--color-sev2-line: #f1c29c;
+	--color-sev3: #8a6200;
+	--color-sev3-signal: #a97900;
+	--color-sev3-bg: #fff7d6;
+	--color-sev3-line: #e3cb7d;
+	--color-sev4: #3d5a73;
+	--color-sev4-signal: #5b86a8;
+	--color-sev4-bg: #edf2f6;
+	--color-sev4-line: #c9d6e0;
 
-	/* Triage status dots */
-	--color-st-open: #c56a00;
-	--color-st-ack: #0e5a8a;
-	--color-st-closed: #6b7b88;
-	--color-st-fp: #1e7a4d;
+	/* 处置状态：状态 LED、KPI 顶条/进度段，不当作正文文字颜色 */
+	--color-st-open: #b45309;
+	--color-st-ack: #1f5fbf;
+	--color-st-closed: #5b6b78;
+	--color-st-fp: #0b6e4f;
 
-	/* Fonts */
+	/* 图表 */
+	--color-chart-1: #0b6e4f;
+	--color-chart-2: #1f5fbf;
+	--color-chart-3: #b04a0b;
+	--color-chart-4: #8a6200;
+	--color-chart-5: #3d5a73;
+	--color-chart-6: #6b4fa3;
+	--color-chart-7: #0f7c89;
+	--color-chart-8: #8b3a62;
+	--color-chart-9: #7a5c2e;
+	--color-chart-10: #4b5563;
+	--color-chart-trend: #2e7d5b;
+
+	/* 遮罩与终端块 */
+	--color-overlay: rgba(6, 12, 18, 0.48);
+	--color-term-bg: #0c141c;
+	--color-term-surface: #111b25;
+	--color-term-line: #2a3948;
+	--color-term-ink: #d7e1ea;
+	--color-term-muted: #9fb0be;
+	--color-term-accent: #5ee6a8;
+	--color-term-warn: #f0b45a;
+	--color-term-danger: #ff8a80;
+
+	/* 字体：只使用系统字体，不引入外部字体或 CDN */
 	--font-sans:
 		ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
-		'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+		'Microsoft YaHei', 'Noto Sans SC', 'WenQuanYi Zen Hei', sans-serif;
 	--font-mono:
 		ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, 'Liberation Mono',
 		monospace;
 
-	/* Radii and shadows */
-	--radius-sm: 4px;
-	--radius-md: 6px;
-	--shadow-drawer: -16px 0 40px rgba(14, 27, 37, 0.14);
+	/* 圆角全部归零；只有 6px 状态 LED 圆点与环图/桑基图的语义形状例外 */
+	--radius-sm: 0px;
+	--radius-md: 0px;
+	--radius-lg: 0px;
+
+	/* 阴影只留给抽屉和对话框 */
+	--shadow-drawer: -12px 0 32px rgba(7, 13, 20, 0.22);
+	--shadow-dialog: 0 18px 48px rgba(7, 13, 20, 0.22);
 }
 
 html {
@@ -92,15 +143,38 @@ body {
 		outline: 2px solid var(--color-primary);
 		outline-offset: 2px;
 	}
+
+	input[type='checkbox'],
+	input[type='radio'] {
+		accent-color: var(--color-primary);
+	}
+
+	input[type='checkbox'].chk-input:indeterminate {
+		appearance: none;
+		position: relative;
+		border: 1px solid var(--color-primary);
+		background-color: var(--color-primary-tint);
+	}
+
+	input[type='checkbox'].chk-input:indeterminate::after {
+		content: '';
+		position: absolute;
+		top: 50%;
+		right: 2px;
+		left: 2px;
+		height: 2px;
+		margin-top: -1px;
+		background-color: var(--color-primary);
+	}
 }
 
 @layer components {
 	.panel {
-		@apply rounded-md border border-line bg-surface;
+		@apply rounded-none border border-line bg-surface;
 	}
 
 	.panel-sunken {
-		@apply rounded-sm border border-line bg-sunken;
+		@apply rounded-none border border-line bg-sunken;
 	}
 
 	.field-label {
@@ -108,15 +182,11 @@ body {
 	}
 
 	.input {
-		@apply h-8 w-full rounded-sm border border-line-strong bg-surface px-2 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus:outline-none focus:ring-[3px] focus:ring-primary/15 disabled:opacity-60;
-	}
-
-	.input:focus-visible {
-		outline: none;
+		@apply h-8 w-full rounded-none border border-line-strong bg-surface px-2 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60;
 	}
 
 	.btn {
-		@apply inline-flex items-center justify-center gap-1 rounded-sm px-2.5 text-[13px] font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+		@apply inline-flex items-center justify-center gap-1 rounded-none px-2.5 text-[13px] font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50;
 	}
 
 	.btn-sm {
@@ -140,11 +210,15 @@ body {
 	}
 
 	.btn-danger {
-		@apply border border-danger-line bg-danger-bg text-danger hover:bg-sev1-bg;
+		@apply border border-danger bg-danger-bg text-danger hover:border-danger-hover hover:bg-danger-hover-bg hover:text-danger-hover;
+	}
+
+	.btn-danger-solid {
+		@apply border border-danger bg-danger text-on-primary hover:border-danger-hover hover:bg-danger-hover;
 	}
 
 	.badge {
-		@apply inline-flex h-[20px] items-center rounded-sm border px-1.5 text-[12px] leading-none font-medium whitespace-nowrap;
+		@apply inline-flex h-[20px] items-center rounded-none border px-1.5 text-[12px] leading-none font-medium whitespace-nowrap;
 	}
 
 	.num {
@@ -152,19 +226,43 @@ body {
 	}
 
 	.tab {
-		@apply -mb-px inline-flex h-9 items-center border-b-2 border-transparent px-3 text-[13px] text-ink-3 hover:text-ink;
+		@apply -mb-px inline-flex h-9 items-center border-b-2 border-transparent px-3 text-[13px] text-ink-3 transition-colors hover:text-ink;
 	}
 
 	.tab-active {
-		@apply border-primary font-medium text-primary;
+		@apply border-link font-medium text-link;
 	}
 
 	.dialog-backdrop {
-		@apply fixed inset-0 z-50 bg-[rgba(14,27,37,.32)];
+		@apply fixed inset-0 z-50 bg-overlay;
 	}
 
 	.dialog-panel {
-		@apply rounded-md border border-line bg-surface;
+		@apply rounded-none border border-line bg-surface shadow-dialog;
+	}
+
+	.term-block {
+		@apply rounded-none border border-term-line bg-term-bg font-mono text-[12px] leading-[18px] text-term-ink;
+	}
+
+	.term-bar {
+		@apply border-b border-term-line bg-term-surface px-2.5 py-1.5 text-[11px] text-term-muted;
+	}
+
+	.term-body {
+		@apply overflow-auto p-2.5;
+	}
+
+	.term-danger {
+		@apply text-term-danger;
+	}
+
+	.term-warn {
+		@apply text-term-warn;
+	}
+
+	.term-accent {
+		@apply text-term-accent;
 	}
 }
 

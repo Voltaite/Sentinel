@@ -11,6 +11,7 @@
 		rfc3339ToLocalInput
 	} from '$lib/alerts/filters';
 	import { isLatestRequest, nextRequestTicket, shouldClearLoading } from '$lib/alerts/listRequest';
+	import { derivePresetHours } from '$lib/alerts/triage';
 	import {
 		buildAlertLinkQuery,
 		buildFlowQuery,
@@ -69,6 +70,7 @@
 	let lastSeenSearch: string | null = null;
 
 	let activeCount = $derived([...serializeFlowFilters(filters).keys()].length);
+	let activePresetHours = $derived(derivePresetHours(draft.from, draft.to));
 
 	function alertHref(flow: FlowItem): string {
 		const query = buildAlertLinkQuery(flow);
@@ -282,7 +284,10 @@
 			{#each timePresets as preset (preset.hours)}
 				<button
 					type="button"
-					class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
+					class="btn btn-sm border {activePresetHours === preset.hours
+						? 'border-primary-line bg-primary-tint text-primary'
+						: 'border-line-strong bg-surface text-ink-2 hover:bg-sunken'}"
+					aria-pressed={activePresetHours === preset.hours}
 					onclick={() => setTimePreset(preset.hours)}
 				>
 					{preset.label}
@@ -290,7 +295,7 @@
 			{/each}
 			<button
 				type="button"
-				class="btn btn-sm border border-line bg-surface text-ink-3 hover:bg-sunken"
+				class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
 				onclick={clearTimeRange}
 			>
 				清除时间
@@ -443,7 +448,7 @@
 
 	{#if filterError}
 		<div
-			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">筛选条件无效</p>
@@ -455,13 +460,13 @@
 	{:else if loading}
 		<div class="space-y-2" aria-busy="true">
 			{#each [0, 1, 2, 3, 4] as slot (slot)}
-				<div class="h-14 animate-pulse rounded-md border border-line bg-sunken"></div>
+				<div class="h-14 animate-pulse border border-line bg-sunken"></div>
 			{/each}
 			<p class="text-[12px] text-ink-3">正在加载流量…</p>
 		</div>
 	{:else if firstLoadError}
 		<div
-			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">流量加载失败</p>
@@ -480,7 +485,7 @@
 	{:else}
 		<section class="panel min-w-0 overflow-hidden">
 			<div
-				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 xl:grid xl:grid-cols-[150px_90px_minmax(0,1.7fr)_100px_90px_120px_minmax(0,170px)_80px] xl:items-center xl:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 xl:grid xl:grid-cols-[150px_90px_minmax(0,1.7fr)_100px_90px_120px_minmax(0,170px)_80px] xl:items-center xl:gap-2"
 				aria-hidden="true"
 			>
 				<span>时间</span>
@@ -495,7 +500,7 @@
 			<ul class="divide-y divide-line">
 				{#each flows as flow (flowKey(flow))}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-sunken xl:min-h-10 xl:grid-cols-[150px_90px_minmax(0,1.7fr)_100px_90px_120px_minmax(0,170px)_80px] xl:items-start xl:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] xl:min-h-10 xl:grid-cols-[150px_90px_minmax(0,1.7fr)_100px_90px_120px_minmax(0,170px)_80px] xl:items-start xl:gap-2"
 					>
 						<div class="min-w-0">
 							<span class="block text-[11px] text-ink-3 xl:hidden">时间</span>
@@ -521,7 +526,11 @@
 						</div>
 						<div class="min-w-0">
 							<span class="block text-[11px] text-ink-3 xl:hidden">协议</span>
-							<span class="text-ink-2">{trafficProtocolLabel(flow)}</span>
+							<span
+								class="inline-flex items-center border border-line bg-sunken px-1 font-mono text-[11px] leading-4 text-ink-2"
+							>
+								{trafficProtocolLabel(flow)}
+							</span>
 						</div>
 						<div class="min-w-0">
 							<span class="block text-[11px] text-ink-3 xl:hidden">状态</span>
@@ -549,7 +558,7 @@
 							<!-- eslint-disable svelte/no-navigation-without-resolve -->
 							<a
 								href={alertHref(flow)}
-								class="btn btn-sm btn-secondary text-primary"
+								class="btn btn-sm btn-secondary text-link"
 								title="按源/目标 IP、目标端口与传感器筛选告警"
 							>
 								查看告警
@@ -563,7 +572,7 @@
 
 		{#if loadMoreError}
 			<div
-				class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line bg-danger-bg px-3 py-2 text-[12px] text-danger"
+				class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 				role="alert"
 			>
 				<span class="min-w-0 break-words">加载更多失败：{loadMoreError}</span>

@@ -236,7 +236,7 @@
 			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">统计驾驶舱</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				次要统计视图 · 首屏 triage 在
-				<a href={alertsBase} class="text-primary hover:underline">告警 Triage</a>
+				<a href={alertsBase} class="text-link hover:text-link-hover hover:underline">告警 Triage</a>
 				· 所有模块共用同一有效窗口与筛选条件
 			</p>
 		</div>
@@ -271,7 +271,10 @@
 	/>
 
 	{#if filterError}
-		<div class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger" role="alert">
+		<div
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">筛选条件无效</p>
 			<p class="mt-1 break-words text-[12px]">{filterError}</p>
 			<button type="button" class="btn btn-md btn-secondary mt-3" onclick={resetFilters}>
@@ -284,28 +287,27 @@
 				{#each [0, 1, 2, 3] as slot (slot)}
 					<div
 						data-slot={slot}
-						class="h-24 animate-pulse rounded-md border border-line bg-sunken"
+						class="h-24 animate-pulse border border-line bg-sunken"
 					></div>
 				{/each}
 			</div>
-			<div class="h-80 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<div class="h-80 animate-pulse border border-line bg-sunken"></div>
 			<div class="grid grid-cols-1 gap-3 lg:grid-cols-12">
-				<div
-					class="h-64 animate-pulse rounded-md border border-line bg-sunken lg:col-span-7"
-				></div>
-				<div
-					class="h-64 animate-pulse rounded-md border border-line bg-sunken lg:col-span-5"
-				></div>
+				<div class="h-64 animate-pulse border border-line bg-sunken lg:col-span-7"></div>
+				<div class="h-64 animate-pulse border border-line bg-sunken lg:col-span-5"></div>
 			</div>
-			<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<div class="h-56 animate-pulse border border-line bg-sunken"></div>
 			<div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-				<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
-				<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
+				<div class="h-56 animate-pulse border border-line bg-sunken"></div>
+				<div class="h-56 animate-pulse border border-line bg-sunken"></div>
 			</div>
 			<p class="text-[12px] text-ink-3">正在加载统计…</p>
 		</div>
 	{:else if error}
-		<div class="rounded-md border border-danger-line bg-danger-bg p-4 text-[13px] text-danger" role="alert">
+		<div
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">统计加载失败</p>
 			<p class="mt-1 break-words text-[12px]">{error}</p>
 			<button type="button" class="btn btn-md btn-secondary mt-3" onclick={refresh}>

@@ -16,7 +16,7 @@
 
 <div class="space-y-2">
 	<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
-		<div class="relative overflow-hidden rounded-md border border-line bg-surface p-3">
+		<div class="relative overflow-hidden border border-line bg-surface p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-st-open" aria-hidden="true"></span>
 			<p class="text-[12px] leading-snug font-medium text-ink-3">待处理告警</p>
 			<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
@@ -27,7 +27,7 @@
 			</p>
 		</div>
 
-		<div class="relative overflow-hidden rounded-md border border-line bg-surface p-3">
+		<div class="relative overflow-hidden border border-line bg-surface p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-primary" aria-hidden="true"></span>
 			<p class="text-[12px] leading-snug font-medium text-ink-3">总告警</p>
 			<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
@@ -36,7 +36,7 @@
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">当前筛选与有效窗口内匹配</p>
 		</div>
 
-		<div class="relative overflow-hidden rounded-md border border-line bg-surface p-3">
+		<div class="relative overflow-hidden border border-line bg-surface p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-danger" aria-hidden="true"></span>
 			<p class="text-[12px] leading-snug font-medium text-ink-3">高危告警</p>
 			<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
@@ -47,7 +47,7 @@
 			</p>
 		</div>
 
-		<div class="relative overflow-hidden rounded-md border border-line bg-surface p-3">
+		<div class="relative overflow-hidden border border-line bg-surface p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-line-strong" aria-hidden="true"></span>
 			<div class="flex items-baseline justify-between gap-2">
 				<p class="text-[12px] leading-snug font-medium text-ink-3">处置进度</p>
@@ -56,7 +56,7 @@
 				</p>
 			</div>
 			<div
-				class="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-line"
+				class="mt-2 flex h-1.5 w-full overflow-hidden bg-line"
 				role="img"
 				aria-label="按状态分布的处置进度"
 			>
@@ -77,7 +77,7 @@
 				{#each summary.segments as segment (segment.status)}
 					<li class="flex min-w-0 items-center gap-1.5">
 						<span
-							class="h-2 w-2 shrink-0 rounded-full"
+							class="h-2 w-2 shrink-0"
 							style="background-color: {segment.color}"
 						></span>
 						<span class="truncate">{segment.label}</span>
@@ -92,7 +92,7 @@
 
 	{#if workbench.triage_truncated}
 		<p
-			class="rounded-sm border border-warn-line bg-warn-bg px-3 py-2 text-[12px] leading-snug text-warn"
+			class="border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] leading-snug text-warn"
 			role="status"
 		>
 			处置状态已截断（triage_truncated）：仅合并了最近 5000 条非 open 状态记录，较早的已处置告警在此按待处理（open）统计。

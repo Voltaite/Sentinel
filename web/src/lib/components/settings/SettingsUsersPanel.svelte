@@ -324,7 +324,7 @@
 
 	{#if actionError || actionNotice}
 		<div
-			class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-l-[3px] px-3 py-2 text-[12px] {actionError
+			class="flex flex-wrap items-start justify-between gap-2 border border-l-[3px] px-3 py-2 text-[12px] {actionError
 				? 'border-danger-line border-l-danger bg-danger-bg text-danger'
 				: 'border-ok-line border-l-ok bg-ok-bg text-ok'}"
 			role={actionError ? 'alert' : 'status'}
@@ -344,7 +344,7 @@
 	{/if}
 
 	{#if oneTimeSecret}
-		<section class="min-w-0 rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg p-3 text-[12px] text-ok" role="status">
+		<section class="min-w-0 border border-ok-line border-l-[3px] border-l-ok bg-ok-bg p-3 text-[12px] text-ok" role="status">
 			<header class="flex flex-wrap items-start justify-between gap-2">
 				<div class="min-w-0">
 					<h3 class="text-[13px] leading-[18px] font-semibold">
@@ -365,7 +365,7 @@
 					class="panel-sunken num min-w-0 flex-1 basis-64 overflow-x-auto break-all px-2.5 py-2 text-[12px] text-ink select-all">{oneTimeSecret.password}</code>
 				<button
 					type="button"
-					class="btn btn-md shrink-0 bg-ok text-on-primary hover:bg-ok/85"
+					class="btn btn-md btn-primary shrink-0"
 					onclick={() => void copySecret()}
 				>
 					复制临时口令
@@ -487,12 +487,12 @@
 		{#if loading && users.length === 0}
 			<div class="mt-3 space-y-2" aria-busy="true">
 				{#each [0, 1, 2] as slot (slot)}
-					<div class="h-16 animate-pulse rounded-sm border border-line bg-sunken"></div>
+					<div class="h-16 animate-pulse border border-line bg-sunken"></div>
 				{/each}
 				<p class="text-[12px] text-ink-3">正在加载用户列表…</p>
 			</div>
 		{:else if error && users.length === 0}
-			<div class="mt-3 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
+			<div class="mt-3 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
 				<p class="break-words">用户列表加载失败：{error}</p>
 				<button
 					type="button"
@@ -508,16 +508,16 @@
 			</p>
 		{:else}
 			{#if error}
-				<p class="mt-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
+				<p class="mt-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 					{error}
 				</p>
 			{/if}
-			<ul class="mt-3 divide-y divide-line overflow-hidden rounded-sm border border-line">
+			<ul class="mt-3 divide-y divide-line overflow-hidden border border-line">
 				{#each users as target (target.id)}
 					{@const badge = userRoleMeta(target.role)}
 					{@const draftRole = roleDrafts[target.id] ?? (target.role as UserRole)}
 					{@const restriction = userRestrictionReason(users, user, target)}
-					<li class="min-w-0 px-3 py-2.5 text-[12px] transition-colors duration-150 hover:bg-sunken">
+					<li class="min-w-0 px-3 py-2.5 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6]">
 						<div class="flex flex-wrap items-start justify-between gap-2">
 							<div class="min-w-0">
 								<div class="flex flex-wrap items-center gap-1.5">
@@ -607,7 +607,7 @@
 								{/if}
 								<button
 									type="button"
-									class="btn btn-sm btn-secondary"
+									class="btn btn-sm btn-danger"
 									onclick={() => beginReset(target)}
 									disabled={controlsDisabled || resettingId === target.id}
 								>
@@ -652,7 +652,7 @@
 					</button>
 					<button
 						type="button"
-						class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+						class="btn btn-md btn-danger-solid"
 						onclick={() => void confirmDisable()}
 						disabled={controlsDisabled}
 					>
@@ -729,7 +729,7 @@
 					</button>
 					<button
 						type="button"
-						class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+						class="btn btn-md btn-danger-solid"
 						onclick={() => void confirmReset()}
 						disabled={controlsDisabled}
 					>

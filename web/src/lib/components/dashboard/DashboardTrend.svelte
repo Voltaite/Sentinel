@@ -36,7 +36,7 @@
 		</div>
 	{:else}
 		<div
-			class="mt-3 flex h-[240px] items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
+			class="mt-3 flex h-[240px] items-center justify-center border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 		>
 			当前窗口暂无告警趋势数据
 		</div>

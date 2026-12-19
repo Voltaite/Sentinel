@@ -218,7 +218,7 @@
 
 	{#if actionError || actionNotice}
 		<div
-			class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-l-[3px] px-3 py-2 text-[12px] {actionError
+			class="flex flex-wrap items-start justify-between gap-2 border border-l-[3px] px-3 py-2 text-[12px] {actionError
 				? 'border-danger-line border-l-danger bg-danger-bg text-danger'
 				: 'border-ok-line border-l-ok bg-ok-bg text-ok'}"
 			role={actionError ? 'alert' : 'status'}
@@ -263,16 +263,16 @@
 		<div class="space-y-4" aria-busy="true">
 			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
 				{#each [0, 1, 2, 3] as slot (slot)}
-					<div class="h-20 animate-pulse rounded-md border border-line bg-sunken"></div>
+					<div class="h-20 animate-pulse border border-line bg-sunken"></div>
 				{/each}
 			</div>
-			<div class="h-32 animate-pulse rounded-md border border-line bg-sunken"></div>
-			<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<div class="h-32 animate-pulse border border-line bg-sunken"></div>
+			<div class="h-56 animate-pulse border border-line bg-sunken"></div>
 			<p class="text-[12px] text-ink-3">正在加载规则状态…</p>
 		</div>
 	{:else if loadError && !status}
 		<div
-			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">规则状态加载失败</p>
@@ -300,8 +300,14 @@
 			</div>
 			<div class="panel min-w-0 p-3">
 				<p class="text-[12px] leading-snug font-medium text-ink-3">每日调度</p>
-				<p class="mt-1 text-[13px] leading-5 font-semibold text-ink">
-					{status.enabled ? '已启用' : '未启用'}
+				<p class="mt-1">
+					<span
+						class="badge {status.enabled
+							? 'border-ok-line bg-ok-bg text-ok'
+							: 'border-line bg-sunken text-ink-3'}"
+					>
+						{status.enabled ? '已启用' : '未启用'}
+					</span>
 				</p>
 				<p class="mt-0.5 break-words text-[11px] leading-snug text-ink-3">
 					{status.enabled
@@ -334,7 +340,7 @@
 
 		{#if status.last_error}
 			<div
-				class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
+				class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 				role="alert"
 			>
 				<span class="font-medium">最近错误：</span>
@@ -550,7 +556,7 @@
 							</button>
 							<button
 								type="button"
-								class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+								class="btn btn-md btn-danger-solid"
 								onclick={() => void runRollback()}
 								disabled={actionBusy || taskRunning}
 							>
