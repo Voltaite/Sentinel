@@ -2,6 +2,43 @@
 
 ## 未发布
 
+### 规则源：可选 IPsum 示例源与 ip-list 格式
+
+- 新增可选示例规则源 IPsum（`ipsum`，**默认不启用**，默认四源
+  `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`
+  不变）：示例 URL
+  `https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt`
+  （score ≥ 3，约 2.1 万行/IP，约 300 KB；`levels/4.txt` 更严格约 1 万条，
+  `levels/2.txt` 约 4.4 万条）。`config/sentinel.example.toml` 添加注释形式示例；
+  `enabled = true` 才实际拉取，源名须唯一；IPsum 含大量扫描器（Censys/Shodan
+  等），噪声偏高，建议先观察或选 `levels/4.txt`。
+- 新增 `ip-list` 格式解析器（serde kebab-case，`format = "ip-list"`，缓存扩展名
+  `.list`）：逐行 trim，跳过空行与 `#` 注释；接受 IPv4 单地址与 IPv4 CIDR
+  （前缀只接受纯 ASCII 十进制 `/1`..`/32`，拒绝 `/024`、`/+24`、`/032`、`/0`、
+  `/33`；`/32` 归一化为裸 IP；非 `/32` 主机位不归一，按解析后的 IP 文本 +
+  前缀去重）；容忍 `IP<TAB>score`（多余 token 须全为十进制数字，如 IPsum master
+  `ipsum.txt`）；IPv6/畸形行宽松跳过并汇总一条 warn（不失败）；规范化去重并按
+  IP 数值+前缀排序。0 条有效条目按空 payload 处理（源失败，回退 `last_good`；
+  首次无缓存则失败）；唯一项一超过上限即提前报解析错误。
+- SID 段 `908000000..=908999999`（上限 1,000,000 条，`sid = 908000000 + index`），
+  配置校验强制最多允许 1 个 `ip-list` 源；该段不禁止其他格式源或本地规则占用，
+  冲突时更新由 `find_sid_conflicts` 报 fatal 并拒绝候选。规则模板为
+  `alert ip any any -> {addr} any (msg:"IPsum listed scanner or abusive host"; classtype:attempted-recon; sid:<sid>; rev:1; metadata: source <name>;)`，
+  方向为目标匹配；`classtype:attempted-recon` 已在 Suricata 8.0.8 用 `-T` 验证。
+- 许可：源名 `ipsum` → `Unlicense`（The Unlicense，公共领域；后端 `license_for`、
+  ClickHouse `rule_sources.license`、前端映射一致）。
+- API/UI：`/api/v1/rules/sources`、规则状态与 `/api/v1/settings` 的规则源返回
+  只读 `format` 字段（`RuleSourceView.format`、`SettingsRuleSource.format`、
+  OpenAPI 与前端类型同步）；规则源面板与设置页展示源类型，不再显示“后端暂未
+  提供”。
+- 启用需修改配置并由 WebUI 导入配置 TOML/apply 或 CLI apply 后在
+  `needs_restart` 提示下重启 sentinel（`rules.sources` 非热配置）；WebUI 设置页
+  仍不能直接增删规则源。文档同步 `deploy/rules/README.md`、
+  `deploy/rules/LICENSES.md`、`docs/ADMIN.md`、`docs/USER.md`、
+  `docs/UPGRADE.md`、`docs/KNOWN_ISSUES.md`、`docs/THIRD_PARTY.md`、
+  `docs/INSTALL.md`、`docs/HANDOVER.md`、`docs/SUPPLY_CHAIN.md`、`CONTEXT.md`
+  与 `web/README.md`。
+
 ### WebUI 管理员服务控制（部署、打包与文档）
 
 - 新增 systemd socket 激活的 root 窄权限控制通道：`sentinel-control.socket`

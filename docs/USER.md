@@ -197,13 +197,16 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
 ### 4.1 概览与更新
 
 - 展示规则总览：是否自动启用、当前版本、规则条数、下次调度、下次重试、连续失败
-  次数、`last_error` 与最近更新/任务状态；源表展示每个源的启用状态、许可、规则
-  数、最近成功、消息、连续失败与下次重试。默认四个源为 `et/open`（ET Open，
-  `tar.gz`）、`abuse.ch/sslbl-cert`（SSLBL 证书黑名单）、`abuse.ch/threatfox`
-  与 `abuse.ch/urlhaus`（后两者 URL 模板含 `{auth_key}`）；配置未写
-  `[[rules.sources]]` 时使用该默认列表。需要 Auth-Key 但未配置的源状态显示
-  `needs_auth_key`（界面显示“需要 Auth-Key”，提示到“设置 → 规则调度”配置），
-  更新时跳过且不计该源失败。
+  次数、`last_error` 与最近更新/任务状态；源表展示每个源的启用状态、源类型
+  （只读 `format` 字段）、许可、规则数、最近成功、消息、连续失败与下次重试。
+  默认四个源为 `et/open`（ET Open，`tar.gz`）、`abuse.ch/sslbl-cert`（SSLBL
+  证书黑名单）、`abuse.ch/threatfox` 与 `abuse.ch/urlhaus`（后两者 URL 模板含
+  `{auth_key}`）；配置未写 `[[rules.sources]]` 时使用该默认列表。可选示例源
+  IPsum（`ipsum`，`format = "ip-list"`，The Unlicense，默认不启用）只有手工加入
+  配置并重启后才出现，且最多 1 个 `ip-list` 源；IPsum 含大量扫描器（Censys/
+  Shodan 等），噪声与告警量偏高，建议先观察或选用 `levels/4.txt`。需要 Auth-Key
+  但未配置的源状态显示 `needs_auth_key`（界面显示“需要 Auth-Key”，提示到
+  “设置 → 规则调度”配置），更新时跳过且不计该源失败。
 - 管理员可点击“更新”：可选只读“检查”（`check=true`，不写文件/不切换）与“强制”
   （`force=true`，跳过最小规则比例检查）；更新运行中每 1.5 秒轮询状态，409 表示
   已有任务在跑。
@@ -213,12 +216,13 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
   中文提示。
 - 源行显示许可摘要（ET Open：BSD/GPLv2 混合；`abuse.ch/sslbl-cert`：CC0-1.0；
   `abuse.ch/threatfox`、`abuse.ch/urlhaus`：abuse.ch Terms of Use，公平使用，
-  商业使用可能需 Spamhaus 付费订阅；旧 `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3`
-  已从默认列表移除）与 GeoIP 页脚署名。`needs_auth_key` 的源提示去“设置 → 规则调度”
-  的“规则源 Auth-Key”配置，不触发该源失败告警。
-- 仍存在的缺口：本地覆盖/自定义规则没有 HTTP 读写接口，源行无独立源类型字段；
-  任务状态只在进程内，重启丢失。需要手工覆盖或查看规则目录时请用 CLI 与规则目录
-  （见 `ADMIN.md`）。
+  商业使用可能需 Spamhaus 付费订阅；可选示例源 `ipsum` 显示 `Unlicense`；
+  旧 `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3` 已从默认列表移除）与 GeoIP
+  页脚署名。`needs_auth_key` 的源提示去“设置 → 规则调度”的“规则源 Auth-Key”
+  配置，不触发该源失败告警。
+- 仍存在的缺口：本地覆盖/自定义规则没有 HTTP 读写接口；任务状态只在进程内，
+  重启丢失。源类型（`format`）已由后端只读提供并在源行展示。需要手工覆盖或查看
+  规则目录时请用 CLI 与规则目录（见 `ADMIN.md`）。
 
 ### 4.2 有效性页签
 
@@ -353,12 +357,16 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
   ring 乘积错误按实际改动字段归因，多字段同时改动会同时提示），后端 400 field 与
   中文校验提示会回填到对应字段；旧 `enabled`/`full_capture_ring` 仍由后端兼容映射，
   显式 `mode` 优先，同请求传冲突组合会返回 400。ClickHouse 密码三态为“保持不变/设置新值/
-  清除”，已配置值不回填；规则源 URL/启停只读展示（`{auth_key}` 保留模板字面），
+  清除”，已配置值不回填；规则源 URL/源类型（只读 `format`，如 `rules`/`tar.gz`/
+  `ip-list`）/启停只读展示（`{auth_key}` 保留模板字面），
   每个规则源提供“规则源 Auth-Key”密码框与三态（保持不变/设置新值/清除），已配置
   值不回填、页面与响应不回显，配置状态显示“已配置/未配置”，保存 PATCH 只写
   `rule_source_auth_keys`；bootstrap 键只读说明。保存后展示 diff，需点击
   “应用”才生成文件并生效。`rules.sources`（含规则源 Auth-Key）非热更新，apply
-  后需按 `needs_restart` 提示重启 `sentinel serve` 才生效；未配置 Auth-Key 的
+  后需按 `needs_restart` 提示重启 `sentinel serve` 才生效；WebUI 设置页不能直接
+  增删规则源，启用可选示例源 IPsum（`format = "ip-list"`，The Unlicense，默认
+  不启用；噪声偏高，建议先观察或选 `levels/4.txt`）需在配置 TOML 中加入条目后
+  导入配置 TOML/apply 并重启。未配置 Auth-Key 的
   `{auth_key}` 模板源在规则页显示“需要 Auth-Key”，不参与网络请求也不计该源失败，
   不影响 ET Open 与 SSLBL 证书源更新。
 - **应用结果/版本**：显示 apply 的版本、热生效键、待重启键、生成文件哈希与漂移修复

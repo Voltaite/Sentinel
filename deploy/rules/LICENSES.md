@@ -10,12 +10,14 @@
 | `abuse.ch/sslbl-cert` | abuse.ch SSLBL 证书黑名单（<https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules>） | CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>） | 保留 abuse.ch/SSLBL 来源说明；不使用 `sslblacklist.rules` 与 `sslblacklist_tls_cert.rules` 混载 |
 | `abuse.ch/threatfox` | abuse.ch ThreatFox（<https://threatfox.abuse.ch/>，v2 导出需 URL 路径 Auth-Key） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>；公平使用/用量限制，社区主机导出有每日下载字节限额，商业或营利使用可能需要 Spamhaus 付费订阅；**不是 CC0-1.0**） | 注明来源（abuse.ch/Spamhaus 署名）；商业部署自行确认 Spamhaus 订阅要求；未经许可不得用数据训练 AI 模型 |
 | `abuse.ch/urlhaus` | abuse.ch URLhaus（<https://urlhaus.abuse.ch/>，v2 导出需 URL 路径 Auth-Key） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>；§3 公平使用 / 非商业，§4.1 商业或营利使用可能需要付费订阅；社区主机导出的每日字节限额与 HTTP 429；**不是 CC0-1.0**） | 同上 |
+| `ipsum`（可选示例源，默认不启用） | IPsum（<https://github.com/stamparm/ipsum>，示例取 `levels/3.txt`） | **The Unlicense**（公共领域，<https://unlicense.org/>） | 注明来源即可；上游许可为 The Unlicense，不随默认源分发 |
 | `local` | 部署方本地 `*.rules` | 由部署方自行确定 | 部署方负责 |
 
 说明：
 
 - 默认规则源列表已调整为上表四个源（`et/open`、`abuse.ch/sslbl-cert`、
-  `abuse.ch/threatfox`、`abuse.ch/urlhaus`）。旧的 `abuse.ch/feodotracker` 与
+  `abuse.ch/threatfox`、`abuse.ch/urlhaus`）；`ipsum` 只是可选示例源，默认不启用，
+  需手工加入配置并重启后生效。旧的 `abuse.ch/feodotracker` 与
   `abuse.ch/sslbl-ja3` 已从默认列表移除（数据集为空/长期未更新）；若作为自定义
   源使用，其许可仍为 CC0-1.0（abuse.ch Terms of Use §3.4），`feodo-csv` 格式
   解析器保留兼容。Feodo/SSLBL/YARAify 目前按 CC0 原则商用与非商用均免费无限制。
@@ -30,13 +32,15 @@
   → `mixed GPLv2/BSD`；`abuse.ch/sslbl-cert`（含作为自定义源使用的旧
   `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus`
   与 `abuse.ch/threatfox` → `abuse.ch Terms of Use (commercial use may require
-  subscription)`；其他 `abuse.ch/*` 源 → `abuse.ch Terms of Use`；其他名字为空串。
+  subscription)`；`ipsum` → `Unlicense`；其他 `abuse.ch/*` 源 → `abuse.ch Terms of Use`；
+  其他名字为空串。UI 规则源列表按源名显示同样映射（`ipsum` 显示 `Unlicense`）。
 - 本仓库不包含 ET Open 或 abuse.ch 的许可全文；ET Open 许可文本以上游归档
   内的文件及其官网说明为准，abuse.ch 条款见 <https://abuse.ch/terms-of-use/>，
   请勿凭猜测填写。分发规则包时从最新上游归档或官方页面获取并原样附带。
 - UI 的 `/rules` 规则源列表按源名显示真实许可：`et/open` 显示
   “BSD/GPLv2 混合（按规则文件头部）”，`abuse.ch/sslbl-cert` 显示 `CC0-1.0`，
   `abuse.ch/threatfox` 与 `abuse.ch/urlhaus` 显示 abuse.ch Terms of Use（公平
-  使用；商业使用可能需订阅）。
+  使用；商业使用可能需订阅）；可选示例源 `ipsum`（默认不启用）显示
+  `Unlicense`（The Unlicense，公共领域）。
 - 更完整的第三方组件、GeoIP 数据库与 Suricata 许可见仓库根目录
   `docs/THIRD_PARTY.md`。

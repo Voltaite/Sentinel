@@ -70,6 +70,7 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
 | abuse.ch SSLBL 证书黑名单（`abuse.ch/sslbl-cert`，<https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules>） | CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>；<https://creativecommons.org/publicdomain/zero/1.0/>） | 运行时下载；仓库不包含规则内容。UI 显示 `CC0-1.0`，后端 `license_for` 返回 `CC0-1.0`。无 Auth-Key；Suricata ≥4.1.0 语法 `tls_cert_fingerprint`，不要与旧语法 `sslblacklist.rules` 同时加载。 |
 | abuse.ch ThreatFox（`abuse.ch/threatfox`，<https://threatfox.abuse.ch/>） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21 更新；**不是 CC0-1.0**）：平台免费但受公平使用/用量限制，非营利/非商用可访问，超出限额可能限流（账号可被临时限制最长 72 小时）；§4.1 公司/商业用途可能需要 Spamhaus 付费订阅（<https://www.spamhaus.com/data-access/abusech-api/>）；社区主机导出（threatfox-api）有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分下载） | 运行时通过 v2 URL 路径 Auth-Key 下载（URL 模板 `{auth_key}`）；仓库不包含规则内容。UI 显示 abuse.ch Terms of Use（公平使用；商业使用可能需订阅），后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；需注明来源（abuse.ch/Spamhaus 署名），未经许可不得用数据训练 AI 模型；商业部署按 abuse.ch 条款自行确认订阅要求。 |
 | abuse.ch URLhaus（`abuse.ch/urlhaus`，<https://urlhaus.abuse.ch/>） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21 更新；**不是 CC0-1.0**）：§3 为公平使用/非商业原则，§4.1 规定商业或营利使用可能需要付费订阅（由 Spamhaus 管理）；社区主机导出（urlhaus-api）有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分下载） | 运行时通过 v2 URL 路径 Auth-Key 下载（URL 模板 `{auth_key}`）；仓库不包含规则内容。UI 显示“abuse.ch Terms of Use（公平使用；商业使用可能需订阅）”，后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；需注明来源（abuse.ch/Spamhaus 署名），未经许可不得用数据训练 AI 模型；商业部署按 abuse.ch 条款自行确认订阅要求。 |
+| IPsum（`ipsum`，可选示例源，**默认不启用**；<https://github.com/stamparm/ipsum>） | **The Unlicense**（公共领域，<https://unlicense.org/>） | 仅在部署方显式配置 `format = "ip-list"` 并启用后运行时下载（示例 `levels/3.txt`）；仓库不包含规则内容。UI 与后端 `license_for` 映射为 `Unlicense`，ClickHouse `rule_sources.license = "Unlicense"`；含大量扫描器，噪声偏高。 |
 | 本地自定义规则（`local`） | 由部署方自行确定 | 放在 `rules.overrides_dir` 的 `*.rules`；仓库只含占位 `deploy/suricata/rules/sentinel.rules`（Apache-2.0）。 |
 | Suricata（外部进程） | GPLv2+（<https://suricata.io/>） | Sentinel 不链接也不内嵌 Suricata，通过 EVE socket / command socket 与其交互；仓库不含 Suricata 源码或二进制。若交付介质同时打包 Suricata，需按 GPLv2 附带许可证与源码获取方式（PLAN.md §15 风险表）。`deploy/suricata/*.yaml.tmpl` 与 `deploy/systemd/*` 为 Sentinel 配置模板，随 Sentinel 以 Apache-2.0 发布。 |
 
@@ -84,7 +85,9 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
 > `abuse.ch/threatfox`、`abuse.ch/urlhaus`；旧的 `abuse.ch/feodotracker`
 > （数据集为空，CSV 头 2026-03-04 仅 5 条）与 `abuse.ch/sslbl-ja3`（头停在
 > 2021-08-03，97 条）已从默认列表移除，如作为自定义源使用其历史许可仍为
-> CC0-1.0，`feodo-csv` 格式解析器保留兼容。PLAN 原文保留不改，以本文、
+> CC0-1.0，`feodo-csv` 格式解析器保留兼容。可选示例源 IPsum（`ipsum`，
+> `format = "ip-list"`，The Unlicense）默认不启用，不属于默认四源；启用需手工
+> 加入配置并重启。PLAN 原文保留不改，以本文、
 > `deploy/rules/LICENSES.md` 与 `docs/SUPPLY_CHAIN.md` 的现行评估为准。
 
 ## 5. GeoIP 数据
@@ -135,6 +138,7 @@ Sentinel 的处理：
   `mixed GPLv2/BSD`，SSLBL 证书源（及旧 `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3`）
   → `CC0-1.0`，ThreatFox/URLhaus → `abuse.ch Terms of Use (commercial use may
   require subscription)`（公平使用/每日导出字节限额，商业用途可能需要
-  Spamhaus 付费订阅），旧源退出默认列表但 `feodo-csv` 解析器保留；详见
+  Spamhaus 付费订阅），可选示例源 `ipsum`（默认不启用）→ `Unlicense`，旧源退出
+  默认列表但 `feodo-csv` 解析器保留；详见
   `deploy/rules/LICENSES.md`、
   `deploy/rules/README.md` 与 `config/sentinel.example.toml`。

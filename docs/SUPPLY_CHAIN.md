@@ -215,8 +215,10 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
   `rule_sources.license` 的固定字符串为：`et/open` → `mixed GPLv2/BSD`，
   `abuse.ch/sslbl-cert`（及旧 `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3`）→
   `CC0-1.0`，`abuse.ch/urlhaus`/`abuse.ch/threatfox` → `abuse.ch Terms of Use
-  (commercial use may require subscription)`；规则页、`deploy/rules/LICENSES.md`
-  与 `docs/THIRD_PARTY.md` 已按现行条款展示；PLAN 原文不改。
+  (commercial use may require subscription)`；可选示例源 `ipsum`（`ip-list`，
+  默认不启用）→ `Unlicense`（The Unlicense，公共领域）。规则页、
+  `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md` 已按现行条款展示；PLAN
+  原文不改。
 
 - `cargo-deny` 的 `ignore` 列表含 3 个未维护 crate；其中 `chrono` 被
   `clickhouse`/`sqlx` 等传递依赖使用，迁移成本高，暂无排期。

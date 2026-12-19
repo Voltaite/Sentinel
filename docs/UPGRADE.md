@@ -385,3 +385,33 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
   rules 可能滞后约 6 周（原因未核实，已知疑点/风险）。许可与署名要求见
   `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`，未经许可不得用数据训练
   AI 模型。
+
+## 12. 可选示例源：手动启用 IPsum（ip-list）
+
+本版本默认规则源仍是四个（`et/open`、`abuse.ch/sslbl-cert`、
+`abuse.ch/threatfox`、`abuse.ch/urlhaus`），**没有强制迁移**；IPsum 是可选示例源，
+默认不启用。仅当需要额外扫描器/滥用主机 IP 黑名单时按下面步骤手动加入。
+
+1. 在配置 TOML 的 `rules.sources` 中加入条目（源名须唯一，最多允许 1 个
+   `ip-list` 源；SID 段 `908000000..=908999999`，上限 1,000,000 条）：
+   ```toml
+   [[rules.sources]]
+   name = "ipsum"
+   url = "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"
+   format = "ip-list"
+   enabled = true
+   ```
+   `levels/3.txt` 为 score ≥ 3（约 2.1 万行/IP，约 300 KB）；`levels/4.txt`
+   更严格（约 1 万条），`levels/2.txt` 约 4.4 万条。IPsum 含大量扫描器
+   （Censys/Shodan 等），噪声与告警量偏高，建议先观察或选 `levels/4.txt`。
+   许可为 The Unlicense（公共领域）；`ip-list` 解析 IPv4 单地址与 CIDR，容忍
+   `IP<TAB>score`，IPv6/畸形行宽松跳过并汇总 warn，0 条有效条目按空 payload
+   失败并回退 last good，缓存扩展名 `.list`。
+2. 应用配置：WebUI 设置页不能直接增删规则源；通过设置页“导入”配置 TOML/apply，
+   或 CLI apply/导入 TOML（若使用 settings applied 配置，只改磁盘 TOML 不生效）。
+   `rules.sources` 非热更新，apply 响应/页面会列入 `needs_restart`。
+3. 重启 `sentinel serve`（`sudo systemctl restart sentinel.service`）使新源生效。
+4. 验证：执行 `sentinel --config /etc/sentinel/sentinel.toml rules update --check`
+   与 `rules update` 拉取，再用 `rules status`、`/rules` 页面或
+   `/api/v1/rules/sources` 确认出现 `ipsum` 且只读 `format` 为 `ip-list`（规则
+   来源面板与设置页展示源类型）。

@@ -108,6 +108,11 @@
   截到 200 字符并去掉 URL query。2026-10-21 起旧 URLhaus/ThreatFox 导出返回
   410，默认源改为 v2 模板，不再指向旧地址；Feodo Tracker 从 CSV 转换，SID 从
   907000000 起按 IP 排序稳定分配（已退出默认列表，`feodo-csv` 解析器保留）。
+  可选示例源 IPsum 使用 `ip-list` 格式（默认不启用），SID 从 908000000 起按 IP
+  数值+前缀排序稳定分配，上限 1,000,000 条；配置校验强制最多只允许 1 个
+  `ip-list` 源（避免多个 ip-list 源共享同一 SID 范围）。该范围不保留给其他
+  格式源或本地规则：若其他源或本地规则占用 908000000..=908999999，更新时由
+  `find_sid_conflicts` 报 fatal 并拒绝候选。
 - **Suricata 命令 socket 权限**：`suricata.command_socket` 默认
   `/var/run/suricata/suricata-command.socket`。探测方式是尝试连接：`NotFound`
   视为 Suricata 未运行（切换照常、下次启动生效）；权限错误/其他 IO 错误是
@@ -579,7 +584,8 @@
 - **规则契约缺口（页面显式标注“后端暂未提供”）**：没有版本历史列表/可用
   回滚版本查询接口；逐条规则 diff 明细/规则级历史后端仅有 `last_update` 的
   `rules`/`added`/`removed`/`changed` 计数与 `task.message` 摘要；没有
-  本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立源类型字段；任务状态
+  本地覆盖/自定义规则读写接口；`RuleSourceView` 无独立源类型字段（后续 IPsum/
+  `ip-list` 切片已暴露只读 `format` 字段，见文末）；任务状态
   为进程内状态，重启丢失。
 - **资产页 `/assets`**：`GET /api/v1/assets` 一次返回全部资产（后端无分页
   参数；流影切片 5 已补 keyset 分页/搜索与资产画像，见文末），按后端顺序展示名称、类型、关键级别、group/owner/tags/description
@@ -1551,7 +1557,9 @@
   全局页脚展示；ClickHouse `rule_sources.license` 写入固定字符串：`et/open` →
   `mixed GPLv2/BSD`；`abuse.ch/sslbl-cert`（及旧 `abuse.ch/feodotracker`、
   `abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus` 与 `abuse.ch/threatfox`
-  → `abuse.ch Terms of Use (commercial use may require subscription)`。默认源列表
+  → `abuse.ch Terms of Use (commercial use may require subscription)`；可选示例源
+  `ipsum`（默认不启用）→ `Unlicense`（The Unlicense，公共领域；后端 `license_for`、
+  ClickHouse `rule_sources.license` 与前端映射一致）。默认源列表
   调整为 `et/open`、`abuse.ch/sslbl-cert`、
   `abuse.ch/threatfox`、`abuse.ch/urlhaus`，旧 `feodotracker`/`sslbl-ja3` 退出
   默认列表（`feodo-csv` 解析器保留）。GeoIP 不打包数据库；MaxMind GeoLite2（EULA/署名示例）与 DB-IP
@@ -3466,6 +3474,56 @@
   URLhaus 文件大小为第三方报告（未用有效 key 实测）；真实下载速度/abuse.ch 429
   与 `max_failed_rules` 拒绝风险未在有效 key 环境验证；本切片文档不记录测试
   通过数字。`docs/PACKAGING.md`（示例配置说明）仍有旧规则源表述，待后续补改。
+
+## 规则源可选示例 IPsum 与 ip-list 格式（切片）
+
+- **可选示例源（默认不启用）**：默认四源 et/open、abuse.ch/sslbl-cert、
+  abuse.ch/threatfox、abuse.ch/urlhaus 不变。IPsum 仅为可选示例源，示例 URL
+  `https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt`
+  （score ≥ 3，约 2.1 万行/IP，约 300 KB；`levels/4.txt` 更严格约 1 万条、
+  `levels/2.txt` 约 4.4 万条）。`config/sentinel.example.toml` 增加注释形式示例，
+  `enabled = true` 才实际拉取；名字须唯一。IPsum 含大量扫描器（Censys/Shodan
+  等），噪声偏高，建议先观察或选 `levels/4.txt`。
+- **`ip-list` 格式解析**：serde kebab-case，配置 `format = "ip-list"`，缓存扩展名
+  `.list`。逐行 trim，跳过空行与 `#` 开头注释；接受 IPv4 单地址与 IPv4 CIDR
+  （`/1`..`/32`，`/32` 归一化为裸 IP）；容忍 `IP<TAB>score`（如 IPsum master
+  `ipsum.txt`，多余 token 须全为十进制数字）；IPv6/畸形行宽松跳过并汇总一条 warn
+  （不失败）；规范化去重后按 IP 数值+前缀排序。0 条有效条目按空 payload 处理
+  （源失败、回退 `last_good`，首次无缓存则失败）；超上限报解析错误。
+- **SID 与模板**：SID 段 `908000000..=908999999`，上限 1,000,000 条，
+  `sid = 908000000 + index`；配置校验最多允许 1 个 `ip-list` 源；SID 范围
+  `908000000..=908999999` 并不阻止其他格式源或本地规则使用相同 SID，冲突时
+  更新由 `find_sid_conflicts` fatal 拒绝。CIDR 前缀只接受纯 ASCII 十进制
+  （`/1`..`/32`，拒绝 `/024`、`/+24`、`/032`、`/0`、`/33`）；非 `/32` 的主机位
+  不归一，按解析后的 IP 文本 + 前缀去重。规则模板：
+  `alert ip any any -> {addr} any (msg:"IPsum listed scanner or abusive host"; classtype:attempted-recon; sid:<sid>; rev:1; metadata: source <name>;)`，
+  方向为目标匹配（避免入站扫描器刷屏）；`classtype:attempted-recon` 已在
+  Suricata 8.0.8 用 `-T` 验证。
+- **许可**：源名 `ipsum` → `Unlicense`（The Unlicense，公共领域；后端
+  `license_for`、ClickHouse `rule_sources.license`、前端映射一致）。
+- **启用方式与生效**：在配置 TOML 加入 `[[rules.sources]]`（`name = "ipsum"`、
+  `format = "ip-list"`、`enabled = true`）；`rules.sources` 非热配置，需通过
+  WebUI 导入配置 TOML/apply 或 CLI apply 后在 `needs_restart` 提示下重启 sentinel
+  才生效，之后 `rules update` 即可拉取。WebUI 设置页仍不能直接增删规则源，只能
+  导入配置 TOML/apply。
+- **API/UI**：`/api/v1/rules/sources` 与规则状态、`/api/v1/settings` 的规则源
+  返回只读 `format` 字段，规则源面板与设置页展示源类型（不再写“后端暂未提供”）；
+  `RuleSourceView.format`、`SettingsRuleSource.format`、OpenAPI 与前端类型同步。
+- **文档同步**：`deploy/rules/README.md`、`deploy/rules/LICENSES.md`、
+  `docs/CHANGELOG.md`、`docs/ADMIN.md`、`docs/USER.md`、`docs/UPGRADE.md`、
+  `docs/KNOWN_ISSUES.md`、`docs/THIRD_PARTY.md`、`docs/INSTALL.md`、
+  `docs/HANDOVER.md`、`docs/SUPPLY_CHAIN.md`、`web/README.md` 已补充 IPsum/ip-list
+  事实与 format 展示说明；未改 `docs/PLAN.md`。
+- **缓存与输入健壮性修复**：`SourceState` 记录 `format`（`RuleSourceFormat::as_str`），
+  状态文件 URL 或格式变化时清空该源缓存（只读检查只忽略不清空）；旧 state 缺
+  `format` 视为与当前格式匹配，以保留升级前的缓存。`ip-list` 畸形行告警先对
+  原始行脱敏密钥再截断到 80 字符并做 debug 转义，避免跨截断边界或含引号/
+  反斜杠的密钥泄漏；规则源 `name` 校验拒绝控制字符；`ip-list` 新增唯一条目
+  超过 1,000,000 条上限时立即报错停止解析，不先收集并排序全表。
+- **未决项**：无强制迁移，默认源与配置不变；IPsum 的实际误报率/日志量未在真实
+  环境长期观测（按上游特性提示高噪声），本切片文档不记录测试通过数字；旧 state
+  无 `format` 时若在同一升级中切换格式，可能持续 304 失败直到上游变化（可用性
+  边界）。
 
 ## 短/常见 secret 脱敏与只读 manifest 脱敏修复（切片）
 

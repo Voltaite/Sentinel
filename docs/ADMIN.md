@@ -137,6 +137,15 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
   默认列表（`feodo-csv` 解析器保留兼容）。ThreatFox/URLhaus 适用 abuse.ch Terms
   of Use 而非 CC0-1.0（公平使用/每日导出字节限额、商业使用可能需要 Spamhaus
   付费订阅；见 `THIRD_PARTY.md`/`deploy/rules/LICENSES.md`）。
+- 可选示例源 IPsum（`ipsum`，`format = "ip-list"`，The Unlicense，**默认不启用**）
+  不在默认四源内。需要时在配置 TOML 手动加入 `[[rules.sources]]`（示例 URL
+  `https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt`，
+  `enabled = true`，源名唯一，最多只允许 1 个 `ip-list` 源、SID 段
+  `908000000..=908999999`），通过 WebUI 设置页导入配置 TOML/apply 或 CLI apply
+  后在 `needs_restart` 提示下重启 `sentinel serve`，再执行 `rules update` 拉取。
+  WebUI 设置页不能直接增删规则源，只能导入配置 TOML/apply。IPsum 含大量扫描器
+  （Censys/Shodan 等），噪声与日志量偏高，建议先观察或改用 `levels/4.txt`
+  （详见 `deploy/rules/README.md`）。
 
 ### 2.2 WebUI 配置：草稿、版本、apply 与回滚
 
@@ -611,7 +620,8 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 - 出站：规则更新需要访问规则源（https；`allow_insecure_http` 默认 false；包括
   `rules.emergingthreats.net`、`sslbl.abuse.ch`，以及 v2 导出需要的
   `urlhaus-api.abuse.ch`、`threatfox-api.abuse.ch`；Auth-Key 在
-  <https://auth.abuse.ch/> 免费注册）、syslog 收集端与 ClickHouse；不需要
+  <https://auth.abuse.ch/> 免费注册；若启用可选 IPsum 示例源还需访问
+  `raw.githubusercontent.com`）、syslog 收集端与 ClickHouse；不需要
   Sentinel 自身抓包权限（无 `CAP_NET_RAW`/`CAP_NET_ADMIN`）。注意 abuse.ch
   社区主机导出的每日下载字节限额（超限 HTTP 429，带 `Retry-After`，重置
   00:00 UTC；同一文件每日上限约为文件大小 4 倍）与商业使用可能需要 Spamhaus

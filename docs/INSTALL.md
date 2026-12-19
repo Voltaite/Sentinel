@@ -134,7 +134,9 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   重启 `sentinel serve`；未配置 Auth-Key 的 `{auth_key}` 源状态为
   `needs_auth_key`，不会发请求也不计该源失败；Auth-Key 可在 <https://auth.abuse.ch/>
   免费注册）。旧 URLhaus/ThreatFox 导出地址已返回 410，需使用示例中的 v2 模板；
-  许可与署名要求见 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`。
+  示例配置另含可选示例源 IPsum（`ipsum`，`format = "ip-list"`，The Unlicense，
+  **默认不启用**，仅注释形式；启用需手工加入配置并重启，噪声偏高）；许可与署名
+  要求见 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`。
 - 修改配置后先校验：`sudo sentinel --config /etc/sentinel/sentinel.toml config check`。
 
 ### WebUI 服务控制通道（root helper）

@@ -468,10 +468,13 @@ sudo sentinel --config "$CFG" rules rollback 2>&1 | tee <evidence>/rules-rollbac
 sudo sentinel --config "$CFG" rules status --json > <evidence>/rules-status-rolledback.json
 ```
 
-预期：`list-sources`/`status` 显示四个源 `et/open`、`abuse.ch/feodotracker`、
-`abuse.ch/urlhaus`、`abuse.ch/sslbl-ja3` 的状态/规则数/失败与重试；CLI 的
-`rules list-sources`/`rules status --json` 与 API `RuleSourceView` **不含
-license 字段**。许可需另行核对：浏览器 `/rules` 页源行显示的许可摘要，或
+预期：`list-sources`/`status` 显示四个默认源 `et/open`、`abuse.ch/sslbl-cert`、
+`abuse.ch/threatfox`、`abuse.ch/urlhaus` 的状态/规则数/失败与重试（两个 abuse.ch
+v2 源未配置 Auth-Key 时显示 `needs_auth_key`）；`rules list-sources --json` 与
+API 源列表/规则状态响应带只读 `format` 字段，CLI `rules status --json` 不含
+`format`/`license`；可选示例源 IPsum（`format = "ip-list"`，默认不启用）见
+`deploy/rules/README.md`。CLI 的 `rules list-sources` 与 API `RuleSourceView`
+**不含 license 字段**。许可需另行核对：浏览器 `/rules` 页源行显示的许可摘要，或
 ClickHouse `rule_sources.license`（需先至少执行一次真实更新生成快照；查询方式见
 §7.10 的只读认证说明）：
 `SELECT source, license FROM <database>.rule_sources FINAL ORDER BY source`；
