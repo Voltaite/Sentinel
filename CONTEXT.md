@@ -3286,3 +3286,69 @@
   （测试环境无 root/不碰系统服务）；隔离测试覆盖 helper 协议（含 release ack
   后立即重新获取锁、commit 前不重启、commit 后立即收到第二个 `ok` 且 2 秒后才
   调用 systemctl、无控制字符错误）、openat/fstat 状态目录安全与 staging 安装/卸载。
+
+## 前端方向 B「SENTINEL / 监听栅格」阶段 2（2026-12-19，分支 `ui-scifi`）
+
+- **分支/基线/提交**：分支 `ui-scifi`，基于 `origin/main` `b43d974`（已含
+  PR #13 管理员服务控制 `ServiceControlPanel`）。提交按序：`bd726e0`
+  docs(design) 新增设计文档与静态草图；`a9e4cde` S0 token/外壳/登录；`8ca16e8`
+  S1 告警/抽屉；`04a6f59` S2 驾驶舱/flows/events；`325d3e5` S3 资产/传感器；
+  `aeaac31` S4a 规则；`a7a9fcf` S4b 设置/ServiceControlPanel；`4b71121`
+  审查修复（设置 tab 焦点/规则源 `role=list`/时序副标题/文档同步）。本次追加
+  `CONTEXT.md` 的提交单独记录。
+- **设计依据与新品牌**：`web/DESIGN_SCIFI.md` 为设计依据；静态草图
+  `web/design-preview/scifi-console.html` 按用户要求保留在分支与 PR 中。新品牌
+  `SENTINEL` / `被动网络 IDS · 监听台`，登录页同品牌，页面 `<title>` 不变。
+- **实施范围**：S0–S4b 覆盖全部 9 个页面（告警、驾驶舱、流量、事件、规则、
+  资产、传感器、设置、登录）与 `AppShell`/登录/`AlertDrawer`/驾驶舱/flows/
+  events/rules/assets/sensor/settings/`ServiceControlPanel`；建立新设计 token、
+  零圆角、近黑顶栏、蓝字标签页、终端块范围、图表 10 色与工具提示；同步 6 处
+  单测（`alerts/chart`、`alerts/format`、`assets/model`、`dashboard/charts`、
+  `dashboard/format`、`rules/effectiveness`）。PR #13 的
+  `ServiceControlPanel.svelte` 仅改样式 class，功能/选择器/弹窗保留；
+  `web/e2e/**` 未改。
+- **验证结果（本地 + `sentinel-dev` 隔离目录）**：
+  - 每片本地 `pnpm --pm-on-fail=ignore lint/check/test/build` 通过；最终
+    `pnpm test` 41 文件 / 485 测试通过；`svelte-check` 0 errors / 2 个既有
+    `AlertDrawer.svelte:94,131` `state_referenced_locally` 警告；build 通过
+    （既有大 chunk 提示）。
+  - 远端 `sentinel-dev` 隔离目录 `/home/debian/work/sentinel-ui-scifi`
+    （REMOTE_DIR 独立，rsync 自本 worktree）：`rust` 阶段 `cargo fmt --check`
+    通过、`cargo clippy -- -D warnings` 通过；`cargo test` 533 passed / 1 failed /
+    2 ignored，唯一失败为既有环境问题
+    `backup::tests::force_cleanup_guard_rejects_dangerous_directories`
+    （`/var/lib/sentinel` 权限，见 `CONTEXT.md:2100`、`CONTEXT.md:3181` 既有
+    记录，非本次改动）。
+  - 其余阶段最终全部通过：`web`（lint/svelte-check/test 41 文件 485 测试）、
+    `openapi`、`replay`、`clickhouse`（6 passed；首轮因共享 ClickHouse 并发出现
+    2 个锁时序 flaky，重跑 6/6 通过）、`e2e`（17 passed，1.8m）、`embed`
+    （release 内嵌 WebUI 校验通过）；`geoip` SKIP（未设
+    `SENTINEL_GEOIP_TEST_DIR`）。
+  - 真实页面截图/响应式：用真实构建 + e2e 隔离服务（临时 spec，随后清理）截
+    17 张图到 `/tmp/opencode/scifi-real/`（alerts/drawer/drawer-eve/dashboard/
+    flows/events/rules/assets/sensor/settings/settings-transfer/login
+    1440×1000，alerts/dashboard/flows/events/login 720×900）；5 视口
+    （1920/1440/1366/1080/720）× 9 页（含 flows/events/login）= 45 项横向溢出
+    检查全部 `scrollWidth == innerWidth`、0 失败；抽样圆角 0px（仅状态 LED
+    圆点例外）；控制台仅登录前 `/api/v1/auth/me` 401 资源日志，无 pageerror/
+    无 404；截图目视中文正常、无重叠、无旧蓝主色、顶栏与终端块样式正确。
+- **审查**：两个独立 Saturn 三轨审查。安全/正确性结论通过（无 Blocker/Major）；
+  标准/视觉结论无 Blocker、3 个 Major 已修：`/alerts` 默认时间预设与文档不一致
+  （决策保留空筛选以守住 URL/重置 E2E，已在 `DESIGN_SCIFI.md` 记为偏差）、
+  设置页 tablist `overflow-x-auto` 裁焦点环（已移除）、CONTEXT/DESIGN_SCIFI
+  未同步（已更新）；另补 `role="list"`、TOML 输入焦点、时序副标题、去中文
+  `tracking-widest` 等小项。修后 `4b71121` 已复测本地与远端门禁。
+- **已知缺口/偏差**：`/alerts` 初始 from/to 为空（全保留期），告警时序默认独立
+  7 天；`AlertDrawer` 无初始焦点移入/关闭归还（既有）；events 页无
+  `role=tabpanel`/aria-controls（既有）；`AssetNetworks` 为行内确认按钮组而非
+  alertdialog；筛选激活 chip 使用 `border-primary-line` 而非 `border-primary`；
+  数字列右对齐未覆盖 alerts count / flows 字节包列；新视觉状态
+  （indeterminate、版本选中高亮）无 DOM 单测；草图 HTML 随分支保留（用户要求）。
+- **后续 rebase**：`rule-sources-v2` 合入 main 时本分支需 rebase，冲突热点
+  `SettingsForm.svelte` 规则源区块与 `RuleSourcesPanel.svelte`；只重放样式，保留
+  对方 `needs_auth_key` 徽标/提示、新默认源、Auth-Key write-only 三态与校验逻辑；
+  不要把 Auth-Key 表单移入 `RuleSourcesPanel`；保持 `role="list"` 名「规则源列表」
+  及既有 E2E 文案精确匹配。
+- **规模**：最终 diff `b43d974..4b71121` 共 51 个文件（49 个 `web/` 源码/测试
+  文件 + `web/DESIGN_SCIFI.md` + `web/design-preview/scifi-console.html`），
+  4778 insertions / 533 deletions。
