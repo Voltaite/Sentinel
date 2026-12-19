@@ -192,7 +192,7 @@
 
 	{#if refreshError}
 		<div
-			class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
+			class="flex flex-wrap items-start justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 			role="alert"
 		>
 			<span class="min-w-0 break-words">{refreshError}</span>
@@ -208,17 +208,17 @@
 
 	{#if loading}
 		<div class="space-y-3" aria-busy="true">
-			<div class="h-24 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<div class="h-24 animate-pulse border border-line bg-sunken"></div>
 			<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
 				{#each [0, 1, 2, 3] as slot (slot)}
-					<div class="h-40 animate-pulse rounded-md border border-line bg-sunken"></div>
+					<div class="h-40 animate-pulse border border-line bg-sunken"></div>
 				{/each}
 			</div>
 			<p class="text-[12px] text-ink-3">正在加载传感器状态…</p>
 		</div>
 	{:else if loadError && !sensor}
 		<div
-			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">传感器状态加载失败</p>
@@ -230,7 +230,7 @@
 	{:else if structureError && !sensor}
 		<div class="space-y-3">
 			<div
-				class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+				class="flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 				role="alert"
 			>
 				<p class="font-medium">传感器响应结构异常</p>
@@ -240,11 +240,11 @@
 				</button>
 			</div>
 			{#if malformedResponse !== undefined}
-				<details class="panel min-w-0 p-3">
-					<summary class="cursor-pointer text-[12px] font-medium text-ink-2">
+				<details class="term-block min-w-0">
+					<summary class="term-bar cursor-pointer font-medium">
 						原始响应 JSON（结构异常）
 					</summary>
-					<pre class="panel-sunken num mt-2 max-h-96 overflow-y-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2">{formatSensorJson(
+					<pre class="term-body num max-h-96 overflow-y-auto whitespace-pre-wrap break-words">{formatSensorJson(
 							malformedResponse
 						)}</pre>
 				</details>
@@ -366,9 +366,9 @@
 						)}
 					</span>
 				</div>
-				<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
+				<div class="mt-1.5 h-1.5 w-full overflow-hidden bg-line">
 					<div
-						class="h-full rounded-full {queue.ratio !== null && queue.ratio >= 0.8
+						class="h-full {queue.ratio !== null && queue.ratio >= 0.8
 							? 'bg-danger'
 							: queue.ratio !== null && queue.ratio >= 0.5
 								? 'bg-warn'
@@ -442,9 +442,9 @@
 								{formatRatioPercent(spool.byteRatio)}
 							</span>
 						</div>
-						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden bg-line">
 							<div
-								class="h-full rounded-full {spool.byteRatio !== null && spool.byteRatio >= 0.8
+								class="h-full {spool.byteRatio !== null && spool.byteRatio >= 0.8
 									? 'bg-danger'
 									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (spool.byteRatio ?? 0) * 100))}%"
@@ -459,9 +459,9 @@
 								{formatRatioPercent(spool.fileRatio)}
 							</span>
 						</div>
-						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden bg-line">
 							<div
-								class="h-full rounded-full {spool.fileRatio !== null && spool.fileRatio >= 0.8
+								class="h-full {spool.fileRatio !== null && spool.fileRatio >= 0.8
 									? 'bg-danger'
 									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (spool.fileRatio ?? 0) * 100))}%"
@@ -592,7 +592,7 @@
 					/>
 				</div>
 				{#if sensor.pcap_policy.restart_required}
-					<p class="mt-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
+					<p class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
 						运行中 PCAP 策略与已应用配置不一致（mode/目录/ring 文件参数为非热生效项），请重启 sentinel serve 后再刷新；当前占用与 ring 清理仍按运行中 mode 统计。
 					</p>
 				{/if}
@@ -616,9 +616,9 @@
 								{formatRatioPercent(pcap?.flowsByteRatio ?? null)}
 							</span>
 						</div>
-						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden bg-line">
 							<div
-								class="h-full rounded-full {pcap?.flowsByteRatio !== null && (pcap?.flowsByteRatio ?? 0) >= 0.8
+								class="h-full {pcap?.flowsByteRatio !== null && (pcap?.flowsByteRatio ?? 0) >= 0.8
 									? 'bg-danger'
 									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (pcap?.flowsByteRatio ?? 0) * 100))}%"
@@ -638,9 +638,9 @@
 								{formatRatioPercent(pcap?.ringByteRatio ?? null)}
 							</span>
 						</div>
-						<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-line">
+						<div class="mt-1.5 h-1.5 w-full overflow-hidden bg-line">
 							<div
-								class="h-full rounded-full {pcap?.ringByteRatio !== null && (pcap?.ringByteRatio ?? 0) >= 0.8
+								class="h-full {pcap?.ringByteRatio !== null && (pcap?.ringByteRatio ?? 0) >= 0.8
 									? 'bg-danger'
 									: 'bg-primary'}"
 								style="width: {Math.min(100, Math.max(0, (pcap?.ringByteRatio ?? 0) * 100))}%"
@@ -718,11 +718,11 @@
 			</ul>
 		</section>
 
-		<details class="panel min-w-0 p-3">
-			<summary class="cursor-pointer text-[12px] font-medium text-ink-2">
+		<details class="term-block min-w-0">
+			<summary class="term-bar cursor-pointer font-medium">
 				原始响应 JSON（GET /api/v1/sensor）
 			</summary>
-			<pre class="panel-sunken num mt-2 max-h-96 overflow-y-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2">{formatSensorJson(sensor)}</pre>
+			<pre class="term-body num max-h-96 overflow-y-auto whitespace-pre-wrap break-words">{formatSensorJson(sensor)}</pre>
 		</details>
 	{:else}
 		<div class="panel p-8 text-center text-[12px] text-ink-3">

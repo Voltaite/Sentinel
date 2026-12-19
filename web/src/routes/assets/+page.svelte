@@ -454,7 +454,7 @@
 
 	{#if actionError || actionNotice}
 		<div
-			class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-l-[3px] px-3 py-2 text-[12px] {actionError
+			class="flex flex-wrap items-start justify-between gap-2 border border-l-[3px] px-3 py-2 text-[12px] {actionError
 				? 'border-danger-line border-l-danger bg-danger-bg text-danger'
 				: 'border-ok-line border-l-ok bg-ok-bg text-ok'}"
 			role={actionError ? 'alert' : 'status'}
@@ -516,7 +516,7 @@
 
 	{#if paramError}
 		<div
-			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">列表参数无效</p>
@@ -533,14 +533,14 @@
 		<div class="space-y-3" aria-busy="true">
 			<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
 				{#each [0, 1] as slot (slot)}
-					<div class="h-48 animate-pulse rounded-md border border-line bg-sunken"></div>
+					<div class="h-48 animate-pulse border border-line bg-sunken"></div>
 				{/each}
 			</div>
 			<p class="text-[12px] text-ink-3">正在加载资产…</p>
 		</div>
 	{:else if loadError && assets.length === 0}
 		<div
-			class="flex flex-col items-start gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			class="flex flex-col items-start gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
 		>
 			<p class="font-medium">资产列表加载失败</p>
@@ -588,7 +588,7 @@
 					<header class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
 							<div class="flex flex-wrap items-center gap-1.5">
-								<h2 class="min-w-0 break-all text-[15px] leading-6 font-semibold text-ink">
+								<h2 class="min-w-0 break-all text-[14px] leading-5 font-semibold text-ink">
 									{asset.name}
 								</h2>
 								<span class="badge border-primary-line bg-primary-tint text-primary">
@@ -626,7 +626,7 @@
 							</button>
 							<button
 								type="button"
-								class="btn btn-sm btn-ghost text-danger hover:bg-danger-bg"
+								class="btn btn-sm btn-danger"
 								onclick={() => {
 									if (writeDisabled) return;
 									pendingDeleteId = asset.id;
@@ -660,7 +660,7 @@
 								{#if asset.tags.length > 0}
 									{#each asset.tags as tag (tag)}
 										<span
-											class="inline-flex items-center rounded-sm border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-ink-2"
+											class="inline-flex items-center border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-ink-2"
 										>
 											{tag}
 										</span>
@@ -718,7 +718,7 @@
 									</button>
 									<button
 										type="button"
-										class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+										class="btn btn-md btn-danger-solid"
 										onclick={() => void confirmDelete(asset)}
 										disabled={mutationBusy}
 									>

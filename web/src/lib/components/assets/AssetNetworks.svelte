@@ -162,7 +162,7 @@
 					}}
 				/>
 				{#if errors.cidr}
-					<span class="mt-1 block text-[11px] text-danger">{errors.cidr}</span>
+					<span class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger">{errors.cidr}</span>
 				{/if}
 			</label>
 			<label class="block min-w-0">
@@ -175,7 +175,7 @@
 					disabled={disabled || adding || removingId !== null}
 				/>
 				{#if errors.note}
-					<span class="mt-1 block text-[11px] text-danger">{errors.note}</span>
+					<span class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger">{errors.note}</span>
 				{/if}
 			</label>
 			<button
@@ -189,9 +189,9 @@
 	{/if}
 
 	{#if error}
-		<p class="mt-2 break-words text-[12px] text-danger" role="alert">{error}</p>
+		<p class="mt-2 break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger" role="alert">{error}</p>
 	{/if}
 	{#if notice}
-		<p class="mt-2 break-words text-[12px] text-ok" role="status">{notice}</p>
+		<p class="mt-2 break-words border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-2.5 py-1.5 text-[12px] text-ok" role="status">{notice}</p>
 	{/if}
 </div>
