@@ -26,6 +26,9 @@ const LOGIN_PATH = '/api/v1/auth/login';
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 export type Health = components['schemas']['HealthResponse'];
+export type ServiceAction = components['schemas']['ServiceAction'];
+export type ServiceOperationStatus = components['schemas']['ServiceOperationStatus'];
+export type ServiceOperation = components['schemas']['ServiceOperationResponse'];
 export type Sensor = components['schemas']['SensorResponse'];
 /**
  * One alert row. `alert_id` and `flow_id` are decimal strings, not numbers:
@@ -300,7 +303,9 @@ export function createApiFetch(
 			}
 		}
 
-		const outgoing = new Request(request, { headers });
+		// Preserve the caller's AbortSignal explicitly so request timeouts and
+		// component teardown can really abort the underlying fetch.
+		const outgoing = new Request(request, { headers, signal: request.signal });
 		const requestEpoch = epochProvider();
 		const response = await fetchImpl(outgoing);
 		if (response.status === 401 && !isLogin) {
@@ -527,6 +532,118 @@ function compactQuery<T extends object>(input: T): T {
  */
 export async function getHealth(client: Client<paths> = api): Promise<Health> {
 	const { data, error, response } = await client.GET('/api/v1/health');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/**
+ * Result of {@link probeHealth}: never throws. `data` is present on 200 and
+ * also on the 503 degraded response, whose body is still a `HealthResponse`.
+ */
+export interface HealthProbe {
+	ok: boolean;
+	status: number | null;
+	data?: Health;
+	error?: string;
+}
+
+function asHealthPayload(value: unknown): Health | undefined {
+	if (!value || typeof value !== 'object') return undefined;
+	const candidate = value as Record<string, unknown>;
+	if (
+		typeof candidate.status !== 'string' ||
+		typeof candidate.clickhouse !== 'string' ||
+		typeof candidate.schema_ready !== 'boolean' ||
+		typeof candidate.uptime_seconds !== 'number'
+	) {
+		return undefined;
+	}
+	return candidate as unknown as Health;
+}
+
+/** Optional per-request abort signal accepted by the service-control wrappers. */
+export interface ApiCallOptions {
+	signal?: AbortSignal;
+}
+
+/**
+ * `GET /api/v1/health` without throwing: network errors and 503 degraded
+ * responses come back as `{ ok: false }` and, when the 503 body is a
+ * `HealthResponse`, `data` still carries it for the restart poller.
+ */
+export async function probeHealth(
+	client: Client<paths> = api,
+	options: ApiCallOptions = {}
+): Promise<HealthProbe> {
+	try {
+		const { data, error, response } = await client.GET('/api/v1/health', {
+			cache: 'no-store',
+			signal: options.signal
+		});
+		const health = asHealthPayload(data) ?? asHealthPayload(error);
+		const status = response.status;
+		if (response.ok && health) {
+			return { ok: true, status, data: health };
+		}
+		if (health) {
+			return { ok: false, status, data: health, error: `HTTP ${status}` };
+		}
+		return { ok: false, status, error: `HTTP ${status}` };
+	} catch (err) {
+		return {
+			ok: false,
+			status: null,
+			error: err instanceof Error ? err.message : String(err)
+		};
+	}
+}
+
+// --- Service control endpoints ---------------------------------------------
+
+/** `POST /api/v1/system/restart`: 202 with the accepted restart operation. */
+export async function restartSentinel(
+	client: Client<paths> = api,
+	options: ApiCallOptions = {}
+): Promise<ServiceOperation> {
+	const { data, error, response } = await client.POST('/api/v1/system/restart', {
+		signal: options.signal
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/system/suricata/reload`: 202 with the reload operation. */
+export async function reloadSuricataRules(
+	client: Client<paths> = api,
+	options: ApiCallOptions = {}
+): Promise<ServiceOperation> {
+	const { data, error, response } = await client.POST('/api/v1/system/suricata/reload', {
+		signal: options.signal
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/**
+ * `GET /api/v1/system/operations/{id}`: poll one service operation.
+ * `cache: 'no-store'` keeps proxies/browsers from replaying a stale `running`.
+ */
+export async function getServiceOperation(
+	id: string,
+	client: Client<paths> = api,
+	options: ApiCallOptions = {}
+): Promise<ServiceOperation> {
+	const { data, error, response } = await client.GET('/api/v1/system/operations/{id}', {
+		params: { path: { id } },
+		cache: 'no-store',
+		signal: options.signal
+	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
 	}

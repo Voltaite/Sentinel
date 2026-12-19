@@ -14,6 +14,7 @@
 		type SettingsVersionItem
 	} from '$lib/api/client';
 	import { sessionStore } from '$lib/auth/session';
+	import ServiceControlPanel from '$lib/components/settings/ServiceControlPanel.svelte';
 	import SettingsApplyResultPanel from '$lib/components/settings/SettingsApplyResultPanel.svelte';
 	import SettingsAuditPanel from '$lib/components/settings/SettingsAuditPanel.svelte';
 	import SettingsDiff from '$lib/components/settings/SettingsDiff.svelte';
@@ -65,6 +66,7 @@
 	let tokenBusy = $state(false);
 	let userBusy = $state(false);
 	let syslogBusy = $state(false);
+	let serviceBusy = $state(false);
 
 	let applying = $state<'apply' | 'regenerate' | null>(null);
 	let rollingBack = $state(false);
@@ -85,7 +87,8 @@
 			transferBusy ||
 			tokenBusy ||
 			userBusy ||
-			syslogBusy
+			syslogBusy ||
+			serviceBusy
 	);
 	let driftFiles = $derived(settings?.drift_files.filter((file) => file.drift) ?? []);
 
@@ -254,6 +257,10 @@
 
 	function setSyslogBusy(value: boolean): void {
 		syslogBusy = value;
+	}
+
+	function setServiceBusy(value: boolean): void {
+		serviceBusy = value;
 	}
 
 	async function handleSave(patch: SettingsPatch): Promise<boolean> {
@@ -517,6 +524,12 @@
 					</p>
 				</div>
 			</div>
+
+			<ServiceControlPanel
+				disabled={busy}
+				onBusyChange={setServiceBusy}
+				onRefresh={() => loadAll(false)}
+			/>
 
 			<p class="panel-sunken px-3 py-2 text-[12px] leading-snug text-ink-2">
 				后端说明：{settings.note}
