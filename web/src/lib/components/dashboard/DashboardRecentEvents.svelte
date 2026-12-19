@@ -11,21 +11,23 @@
 	let { events, onOpenAlert }: Props = $props();
 </script>
 
-<section class="min-w-0 rounded-lg border border-slate-200 bg-white shadow-sm">
+<section class="panel min-w-0 overflow-hidden">
 	<header class="flex flex-wrap items-start justify-between gap-2 px-3 pb-2 pt-3">
 		<div class="min-w-0">
-			<h2 class="text-sm font-semibold text-slate-900">最近事件</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">最近事件</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				最新 20 条匹配告警 · 点击在 /alerts 打开详情（alert_id 深链）
 			</p>
 		</div>
-		<span class="text-[11px] text-slate-400">共 {events.length} 条</span>
+		<span class="shrink-0 text-[12px] leading-snug text-ink-3">
+			共 <span class="num text-ink-2">{events.length}</span> 条
+		</span>
 	</header>
 
 	{#if events.length > 0}
-		<div class="overflow-hidden border-t border-slate-200">
+		<div class="overflow-hidden border-t border-line">
 			<div
-				class="hidden border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
 				<span>规则描述</span>
@@ -36,55 +38,60 @@
 				<span>时间</span>
 				<span>ID</span>
 			</div>
-			<ul class="divide-y divide-slate-100">
+			<ul class="divide-y divide-line">
 				{#each events as event (`${event.alert_id}:${event.ts}`)}
 					<li>
 						<button
 							type="button"
-							class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-left text-xs transition-colors hover:bg-slate-50 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2"
+							class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-[34px] lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2 lg:py-0"
 							onclick={() => onOpenAlert(event.alert_id)}
 						>
 							<span class="col-span-2 min-w-0 lg:col-span-1">
-								<span class="block text-[10px] text-slate-400 lg:hidden">规则描述</span>
-								<span class="break-words text-slate-900">
+								<span class="block text-[11px] text-ink-3 lg:hidden">规则描述</span>
+								<span
+									class="block truncate text-ink"
+									title={signatureLabel(event.signature, event.signature_zh)}
+								>
 									{signatureLabel(event.signature, event.signature_zh)}
 								</span>
 							</span>
 							<span class="min-w-0">
-								<span class="block text-[10px] text-slate-400 lg:hidden">来源</span>
-								<span class="break-all font-mono text-[11px] text-slate-600">
+								<span class="block text-[11px] text-ink-3 lg:hidden">来源</span>
+								<span
+									class="num block truncate text-[12px] text-ink-2"
+									title={formatHostPort(event.src_ip, event.src_port)}
+								>
 									{formatHostPort(event.src_ip, event.src_port)}
 								</span>
 							</span>
 							<span class="min-w-0">
-								<span class="block text-[10px] text-slate-400 lg:hidden">目标</span>
-								<span class="break-all font-mono text-[11px] text-slate-600">
+								<span class="block text-[11px] text-ink-3 lg:hidden">目标</span>
+								<span
+									class="num block truncate text-[12px] text-ink-2"
+									title={formatHostPort(event.dst_ip, event.dst_port)}
+								>
 									{formatHostPort(event.dst_ip, event.dst_port)}
 								</span>
 							</span>
 							<span class="min-w-0">
-								<span class="block text-[10px] text-slate-400 lg:hidden">类型</span>
-								<span class="block break-words text-[11px] text-slate-700">
+								<span class="block text-[11px] text-ink-3 lg:hidden">类型</span>
+								<span class="block break-words text-[12px] text-ink-2">
 									{eventTypeLabel(event.event_type)}
 								</span>
 							</span>
 							<span>
-								<span class="block text-[10px] text-slate-400 lg:hidden">级别</span>
-								<span
-									class="inline-block rounded-full px-1.5 py-0.5 text-[10px] font-medium {severityBadge(
-										event.severity
-									).className}"
-								>
+								<span class="block text-[11px] text-ink-3 lg:hidden">级别</span>
+								<span class="badge {severityBadge(event.severity).className}">
 									{severityBadge(event.severity).label}
 								</span>
 							</span>
-							<span class="font-mono text-[10px] text-slate-500">
-								<span class="block text-slate-400 lg:hidden">时间</span>
+							<span class="num text-[12px] text-ink-3 lg:whitespace-nowrap">
+								<span class="block font-sans text-[11px] lg:hidden">时间</span>
 								{formatDashboardTime(event.ts)}
 							</span>
 							<span class="col-span-2 min-w-0 lg:col-span-1">
-								<span class="block text-[10px] text-slate-400 lg:hidden">ID</span>
-								<span class="break-all font-mono text-[10px] text-slate-500">
+								<span class="block text-[11px] text-ink-3 lg:hidden">ID</span>
+								<span class="num break-all text-[11px] text-ink-3">
 									{event.alert_id}
 								</span>
 							</span>
@@ -94,7 +101,7 @@
 			</ul>
 		</div>
 	{:else}
-		<div class="border-t border-slate-100 px-3 py-8 text-center text-xs text-slate-500">
+		<div class="border-t border-line px-3 py-8 text-center text-[12px] text-ink-3">
 			当前窗口暂无最近事件
 		</div>
 	{/if}

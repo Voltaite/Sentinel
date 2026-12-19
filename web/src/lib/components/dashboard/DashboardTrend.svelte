@@ -17,15 +17,15 @@
 	);
 </script>
 
-<section class="h-full rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+<section class="panel h-full p-3">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-sm font-semibold text-slate-900">事件时间趋势</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">事件时间趋势</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				每个时间桶的告警总数与高危数（severity = 1）
 			</p>
 		</div>
-		<span class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-500">
+		<span class="num shrink-0 text-[12px] leading-snug text-ink-3">
 			粒度：{bucketLabel(bucketSeconds)}（{bucketSeconds}s）
 		</span>
 	</header>
@@ -35,7 +35,9 @@
 			<EChart {option} heightClass="h-[240px]" ariaLabel="事件时间趋势图" />
 		</div>
 	{:else}
-		<div class="mt-3 flex h-[240px] items-center justify-center rounded-md border border-dashed border-slate-200 bg-slate-50 text-xs text-slate-500">
+		<div
+			class="mt-3 flex h-[240px] items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
+		>
 			当前窗口暂无告警趋势数据
 		</div>
 	{/if}
