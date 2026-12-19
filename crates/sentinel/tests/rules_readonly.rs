@@ -562,6 +562,66 @@ async fn missing_corrupt_and_symlinked_version_files_map_to_404_not_500() {
 }
 
 #[tokio::test]
+async fn rule_source_views_include_configured_format() {
+    use sentinel::config::{RuleSourceConfig, RuleSourceFormat};
+
+    let temp = TempDir(std::env::temp_dir().join(format!(
+        "sentinel-rules-source-format-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&temp.0);
+    let app = test_app_with_sources(
+        temp.0.join("rules"),
+        vec![
+            RuleSourceConfig {
+                name: "ipsum".to_owned(),
+                url: "https://example.test/levels/3.txt".to_owned(),
+                auth_key: None,
+                enabled: true,
+                format: RuleSourceFormat::IpList,
+            },
+            RuleSourceConfig {
+                name: "et/open".to_owned(),
+                url: "https://example.test/et.tar.gz".to_owned(),
+                auth_key: None,
+                enabled: false,
+                format: RuleSourceFormat::TarGz,
+            },
+            RuleSourceConfig {
+                name: "custom".to_owned(),
+                url: "https://example.test/custom.rules".to_owned(),
+                auth_key: None,
+                enabled: true,
+                format: RuleSourceFormat::Rules,
+            },
+        ],
+    )
+    .await;
+    let viewer = login(&app).await;
+
+    for uri in ["/api/v1/rules/sources", "/api/v1/rules"] {
+        let (status, body) = get_json(&app, &viewer, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let items = body["items"]
+            .as_array()
+            .or_else(|| body["sources"].as_array())
+            .unwrap_or_else(|| panic!("{uri}: missing source array in {body}"));
+        let format_of = |name: &str| {
+            items
+                .iter()
+                .find(|source| source["name"] == name)
+                .unwrap_or_else(|| panic!("{uri}: {name} missing in {body}"))["format"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{uri}: format missing in {body}"))
+                .to_owned()
+        };
+        assert_eq!(format_of("ipsum"), "ip-list", "{uri}: {body}");
+        assert_eq!(format_of("et/open"), "tar.gz", "{uri}: {body}");
+        assert_eq!(format_of("custom"), "rules", "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn effectiveness_validates_parameters_and_maps_unavailable_clickhouse() {
     let temp = TempDir(std::env::temp_dir().join(format!(
         "sentinel-rules-effectiveness-{}",

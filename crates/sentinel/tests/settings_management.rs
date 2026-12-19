@@ -493,6 +493,68 @@ async fn patch_validates_persists_and_masks_secrets() {
 }
 
 #[tokio::test]
+async fn settings_rule_sources_expose_readonly_format() {
+    let root = TempRoot::new("ruleformat");
+    let mut config = test_config(&root);
+    config.rules.sources = vec![
+        RuleSourceConfig {
+            name: "ipsum".to_owned(),
+            url: "https://example.test/levels/3.txt".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::IpList,
+        },
+        RuleSourceConfig {
+            name: "legacy".to_owned(),
+            url: "https://example.test/et.tar.gz".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::TarGz,
+        },
+    ];
+    let test = test_app_with_config(root, config).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let sources = body["rule_sources"].as_array().unwrap();
+    let find = |name: &str| {
+        sources
+            .iter()
+            .find(|source| source["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing in {body}"))
+    };
+    assert_eq!(find("ipsum")["format"], "ip-list", "{body}");
+    assert_eq!(find("legacy")["format"], "tar.gz", "{body}");
+
+    // The format is a read-only response field: PATCH still saves and returns
+    // it, and the desired TOML keeps the ip-list format instead of treating
+    // it as an input field.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "rules_enabled": true })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["rule_sources"][0]["format"], "ip-list", "{body}");
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(
+        desired_toml.contains("format = \"ip-list\""),
+        "{desired_toml}"
+    );
+}
+
+#[tokio::test]
 async fn patch_rule_source_auth_keys_is_write_only_and_manages_masks() {
     let test = test_app("rulekeypatch", false).await;
     let (admin, csrf) = login(&test.app, "admin1").await;

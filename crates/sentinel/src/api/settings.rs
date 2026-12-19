@@ -36,6 +36,8 @@ pub struct SettingsRuleSource {
     pub url: String,
     /// Whether the source is switched on.
     pub enabled: bool,
+    /// Configured payload format (`rules`, `tar.gz`, `feodo-csv` or `ip-list`).
+    pub format: String,
     /// Whether a write-only `auth_key` is configured for this source.
     pub auth_key_configured: bool,
 }
@@ -473,6 +475,7 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
                 name: source.name.clone(),
                 url: crate::rules::source::source_public_url(source),
                 enabled: source.enabled,
+                format: source.format.as_str().to_owned(),
                 auth_key_configured: source
                     .auth_key
                     .as_deref()
