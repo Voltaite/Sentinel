@@ -23,6 +23,7 @@
 		taskStateMeta,
 		updateStatusMeta
 	} from '$lib/rules/format';
+	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	const POLL_MS = 1500;
@@ -180,17 +181,17 @@
 	<title>规则 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-3">
-	<header class="flex flex-wrap items-start justify-between gap-2">
+<div class="space-y-4">
+	<header class="flex flex-wrap items-start justify-between gap-3">
 		<div class="min-w-0">
-			<h1 class="text-xl font-semibold text-slate-900">规则管理</h1>
-			<p class="mt-0.5 text-xs text-slate-500">
+			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">规则管理</h1>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				规则源与当前版本状态 · 更新/检查/回滚为后台任务（进程内状态，重启后任务记录清空）· 新增规则有效性与版本历史只读页签
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			<span
-				class="rounded-full bg-white px-2 py-0.5 text-[11px] text-slate-500 ring-1 ring-slate-200"
+				class="badge num border-line bg-surface text-ink-3"
 				title="GET /api/v1/rules 与 GET /api/v1/rules/sources"
 			>
 				数据源 /api/v1/rules
@@ -199,7 +200,7 @@
 				<button
 					id="rules-top-refresh"
 					type="button"
-					class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+					class="btn btn-md btn-secondary"
 					onclick={manualRefresh}
 					disabled={loading || refreshing}
 				>
@@ -210,22 +211,22 @@
 	</header>
 
 	{#if !canManage}
-		<p class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+		<p class="panel-sunken px-3 py-2 text-[12px] text-ink-3">
 			{readOnlyMessage}
 		</p>
 	{/if}
 
 	{#if actionError || actionNotice}
 		<div
-			class="flex flex-wrap items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs {actionError
-				? 'border-red-200 bg-red-50 text-red-700'
-				: 'border-emerald-200 bg-emerald-50 text-emerald-700'}"
+			class="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-l-[3px] px-3 py-2 text-[12px] {actionError
+				? 'border-danger-line border-l-danger bg-danger-bg text-danger'
+				: 'border-ok-line border-l-ok bg-ok-bg text-ok'}"
 			role={actionError ? 'alert' : 'status'}
 		>
 			<span class="min-w-0 break-words">{actionError ?? actionNotice}</span>
 			<button
 				type="button"
-				class="shrink-0 rounded border border-current px-1.5 py-0.5 text-[10px] opacity-80 hover:opacity-100"
+				class="btn btn-sm btn-ghost shrink-0"
 				onclick={() => {
 					actionError = null;
 					actionNotice = null;
@@ -237,7 +238,7 @@
 	{/if}
 
 	<div
-		class="flex flex-wrap gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1.5"
+		class="flex flex-wrap gap-1 border-b border-line"
 		role="tablist"
 		aria-label="规则管理分区"
 	>
@@ -248,9 +249,7 @@
 				id={`rules-tab-${tab.id}`}
 				aria-selected={activeTab === tab.id}
 				aria-controls={`rules-panel-${tab.id}`}
-				class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors {activeTab === tab.id
-					? 'bg-white text-sky-700 shadow-sm ring-1 ring-slate-200'
-					: 'text-slate-600 hover:bg-white/70'}"
+				class="tab {activeTab === tab.id ? 'tab-active' : ''}"
 				onclick={() => (activeTab = tab.id)}
 			>
 				{tab.label}
@@ -259,72 +258,71 @@
 	</div>
 
 	{#if activeTab === 'overview'}
-	<div id="rules-panel-overview" role="tabpanel" aria-labelledby="rules-tab-overview" class="min-w-0 space-y-3">
+	<div id="rules-panel-overview" role="tabpanel" aria-labelledby="rules-tab-overview" class="min-w-0 space-y-4">
 	{#if loading}
-		<div class="space-y-3" aria-busy="true">
+		<div class="space-y-4" aria-busy="true">
 			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
 				{#each [0, 1, 2, 3] as slot (slot)}
-					<div class="h-20 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
+					<div class="h-20 animate-pulse rounded-md border border-line bg-sunken"></div>
 				{/each}
 			</div>
-			<div class="h-32 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
-			<div class="h-56 animate-pulse rounded-lg border border-slate-200 bg-white"></div>
-			<p class="text-xs text-slate-500">正在加载规则状态…</p>
+			<div class="h-32 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<div class="h-56 animate-pulse rounded-md border border-line bg-sunken"></div>
+			<p class="text-[12px] text-ink-3">正在加载规则状态…</p>
 		</div>
 	{:else if loadError && !status}
-		<div class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+		<div
+			class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
+			role="alert"
+		>
 			<p class="font-medium">规则状态加载失败</p>
-			<p class="mt-1 break-words text-xs text-red-700">{loadError}</p>
-			<button
-				type="button"
-				class="mt-3 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
-				onclick={() => void load(true)}
-			>
+			<p class="mt-1 break-words text-[12px]">{loadError}</p>
+			<button type="button" class="btn btn-sm btn-danger mt-3" onclick={() => void load(true)}>
 				重试
 			</button>
 		</div>
 	{:else if status}
 		<!-- Overview cards -->
 		<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-			<div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-				<p class="text-[11px] font-medium text-slate-500">当前版本</p>
-				<p class="mt-1 break-all font-mono text-sm font-semibold text-slate-900">
+			<div class="panel min-w-0 p-3">
+				<p class="text-[12px] leading-snug font-medium text-ink-3">当前版本</p>
+				<p class="num mt-1 break-all text-[13px] leading-5 font-semibold text-ink">
 					{status.current_version ?? '暂无版本'}
 				</p>
-				<p class="mt-0.5 text-[11px] text-slate-400">current 指向的版本目录名</p>
+				<p class="mt-0.5 text-[11px] leading-snug text-ink-3">current 指向的版本目录名</p>
 			</div>
-			<div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-				<p class="text-[11px] font-medium text-slate-500">当前规则数</p>
-				<p class="mt-1 text-2xl font-semibold tabular-nums text-slate-900">
+			<div class="panel min-w-0 p-3">
+				<p class="text-[12px] leading-snug font-medium text-ink-3">当前规则数</p>
+				<p class="num mt-1 text-[26px] leading-8 font-semibold text-ink">
 					{formatNumber(status.rules)}
 				</p>
-				<p class="mt-0.5 text-[11px] text-slate-400">来自当前版本 manifest</p>
+				<p class="mt-0.5 text-[11px] leading-snug text-ink-3">来自当前版本 manifest</p>
 			</div>
-			<div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-				<p class="text-[11px] font-medium text-slate-500">每日调度</p>
-				<p class="mt-1 text-sm font-semibold text-slate-900">
+			<div class="panel min-w-0 p-3">
+				<p class="text-[12px] leading-snug font-medium text-ink-3">每日调度</p>
+				<p class="mt-1 text-[13px] leading-5 font-semibold text-ink">
 					{status.enabled ? '已启用' : '未启用'}
 				</p>
-				<p class="mt-0.5 break-words text-[11px] text-slate-400">
+				<p class="mt-0.5 break-words text-[11px] leading-snug text-ink-3">
 					{status.enabled
 						? `下次调度：${status.next_scheduled ? formatTimestamp(status.next_scheduled) : '—'}`
 						: 'rules.enabled=false，仅手动更新可用'}
 				</p>
 			</div>
 			<div
-				class="min-w-0 rounded-lg border bg-white p-3 shadow-sm {status.consecutive_failures > 0
-					? 'border-red-200'
-					: 'border-slate-200'}"
+				class="panel min-w-0 p-3 {status.consecutive_failures > 0
+					? 'border-danger-line'
+					: 'border-line'}"
 			>
-				<p class="text-[11px] font-medium text-slate-500">连续失败</p>
+				<p class="text-[12px] leading-snug font-medium text-ink-3">连续失败</p>
 				<p
-					class="mt-1 text-2xl font-semibold tabular-nums {status.consecutive_failures > 0
-						? 'text-red-600'
-						: 'text-slate-900'}"
+					class="num mt-1 text-[26px] leading-8 font-semibold {status.consecutive_failures > 0
+						? 'text-danger'
+						: 'text-ink'}"
 				>
 					{formatNumber(status.consecutive_failures)}
 				</p>
-				<p class="mt-0.5 break-words text-[11px] text-slate-400">
+				<p class="mt-0.5 break-words text-[11px] leading-snug text-ink-3">
 					{#if status.next_retry}
 						下次重试：{formatTimestamp(status.next_retry)}
 					{:else}
@@ -335,7 +333,10 @@
 		</div>
 
 		{#if status.last_error}
-			<div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800" role="alert">
+			<div
+				class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
+				role="alert"
+			>
 				<span class="font-medium">最近错误：</span>
 				<span class="break-words">{status.last_error}</span>
 			</div>
@@ -343,104 +344,99 @@
 
 		<!-- Task and last update -->
 		<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
-			<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+			<section class="panel min-w-0 p-3">
 				<header class="flex flex-wrap items-center justify-between gap-2">
-					<h2 class="text-sm font-semibold text-slate-900">后台任务</h2>
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">后台任务</h2>
 					{#if taskRunning}
-						<span class="text-[11px] text-sky-600">每 {POLL_MS / 1000} 秒自动刷新进度</span>
+						<span class="text-[11px] text-primary">每 {POLL_MS / 1000} 秒自动刷新进度</span>
 					{/if}
 				</header>
 				{#if status.task}
 					{@const taskBadge = taskStateMeta(status.task.state)}
-					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2">
+					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-[12px] sm:grid-cols-2">
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">类型</dt>
-							<dd class="text-slate-800">
+							<dt class="text-[11px] text-ink-3">类型</dt>
+							<dd class="text-ink-2">
 								{taskKindLabel(status.task.kind)}
 								{#if status.task.check}
-									<span class="text-[10px] text-slate-400">（check 只读）</span>
+									<span class="text-[11px] text-ink-3">（check 只读）</span>
 								{/if}
 							</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">状态</dt>
+							<dt class="text-[11px] text-ink-3">状态</dt>
 							<dd>
-								<span
-									class="inline-flex rounded-full px-1.5 py-0.5 text-[10px] font-medium {taskBadge.className}"
-								>
+								<span class="badge {taskBadge.className}">
 									{taskBadge.label}
 								</span>
 							</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">开始时间</dt>
-							<dd class="font-mono break-words text-slate-700">
+							<dt class="text-[11px] text-ink-3">开始时间</dt>
+							<dd class="num break-words text-ink-2">
 								{formatTimestamp(status.task.started_at)}
 							</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">结束时间</dt>
-							<dd class="font-mono break-words text-slate-700">
+							<dt class="text-[11px] text-ink-3">结束时间</dt>
+							<dd class="num break-words text-ink-2">
 								{status.task.finished_at ? formatTimestamp(status.task.finished_at) : '进行中'}
 							</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">任务 ID</dt>
-							<dd class="break-all font-mono text-[11px] text-slate-600">{status.task.id}</dd>
+							<dt class="text-[11px] text-ink-3">任务 ID</dt>
+							<dd class="num break-all text-[11px] text-ink-3">{status.task.id}</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">目标版本</dt>
-							<dd class="break-all font-mono text-[11px] text-slate-700">
+							<dt class="text-[11px] text-ink-3">目标版本</dt>
+							<dd class="num break-all text-[11px] text-ink-2">
 								{status.task.version ?? '—'}
 							</dd>
 						</div>
 						<div class="min-w-0 sm:col-span-2">
-							<dt class="text-[10px] text-slate-400">消息 / 失败原因</dt>
+							<dt class="text-[11px] text-ink-3">消息 / 失败原因</dt>
 							<dd
 								class="break-words text-[11px] {status.task.state === 'failed'
-									? 'text-red-700'
-									: 'text-slate-700'}"
+									? 'text-danger'
+									: 'text-ink-2'}"
 							>
 								{status.task.message ?? '—'}
 							</dd>
 						</div>
 					</dl>
 				{:else}
-					<p class="mt-2 text-xs text-slate-500">当前进程还没有更新/检查/回滚任务记录。</p>
+					<p class="mt-2 text-[12px] text-ink-3">当前进程还没有更新/检查/回滚任务记录。</p>
 				{/if}
 			</section>
 
-			<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-				<h2 class="text-sm font-semibold text-slate-900">最近一次更新结果</h2>
+			<section class="panel min-w-0 p-3">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">最近一次更新结果</h2>
 				{#if status.last_update}
 					{@const updateBadge = updateStatusMeta(status.last_update.status)}
-					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2">
+					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-[12px] sm:grid-cols-2">
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">结果</dt>
+							<dt class="text-[11px] text-ink-3">结果</dt>
 							<dd>
-								<span
-									class="inline-flex rounded-full px-1.5 py-0.5 text-[10px] font-medium {updateBadge.className}"
-									title={status.last_update.status}
-								>
+								<span class="badge {updateBadge.className}" title={status.last_update.status}>
 									{updateBadge.label}
 								</span>
 							</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">完成时间</dt>
-							<dd class="font-mono break-words text-slate-700">
+							<dt class="text-[11px] text-ink-3">完成时间</dt>
+							<dd class="num break-words text-ink-2">
 								{formatTimestamp(status.last_update.at)}
 							</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">版本</dt>
-							<dd class="break-all font-mono text-[11px] text-slate-700">
+							<dt class="text-[11px] text-ink-3">版本</dt>
+							<dd class="num break-all text-[11px] text-ink-2">
 								{status.last_update.version ?? '—'}
 							</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[10px] text-slate-400">规则 / 新增 / 删除 / 变更</dt>
-							<dd class="font-mono tabular-nums text-slate-700">
+							<dt class="text-[11px] text-ink-3">规则 / 新增 / 删除 / 变更</dt>
+							<dd class="num text-ink-2">
 								{formatNumber(status.last_update.rules)} / +{formatNumber(
 									status.last_update.added
 								)} / -{formatNumber(status.last_update.removed)} / ~{formatNumber(
@@ -449,39 +445,39 @@
 							</dd>
 						</div>
 						<div class="min-w-0 sm:col-span-2">
-							<dt class="text-[10px] text-slate-400">摘要</dt>
-							<dd class="break-words text-[11px] text-slate-700">
+							<dt class="text-[11px] text-ink-3">摘要</dt>
+							<dd class="break-words text-[11px] text-ink-2">
 								{status.last_update.message || '—'}
 							</dd>
 						</div>
 					</dl>
 				{:else}
-					<p class="mt-2 text-xs text-slate-500">暂无更新记录（status.json 中还没有 last_update）。</p>
+					<p class="mt-2 text-[12px] text-ink-3">暂无更新记录（status.json 中还没有 last_update）。</p>
 				{/if}
 			</section>
 		</div>
 
 		<!-- Actions -->
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+		<section class="panel min-w-0 p-3">
 			<header class="flex flex-wrap items-start justify-between gap-2">
 				<div class="min-w-0">
-					<h2 class="text-sm font-semibold text-slate-900">操作</h2>
-					<p class="mt-0.5 text-[11px] text-slate-500">
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">操作</h2>
+					<p class="mt-0.5 text-[11px] leading-snug text-ink-3">
 						仅管理员可执行 · POST /api/v1/rules/update（202 后台任务）与 POST /api/v1/rules/rollback
 					</p>
 				</div>
 				{#if taskRunning}
-					<span class="rounded-full bg-sky-50 px-2 py-0.5 text-[11px] text-sky-700 ring-1 ring-sky-200">
+					<span class="badge border-primary-line bg-primary-tint text-primary">
 						任务进行中，按钮已禁用
 					</span>
 				{/if}
 			</header>
 
-			<div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600">
+			<div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-ink-2">
 				<label class="inline-flex items-center gap-1.5">
 					<input
 						type="checkbox"
-						class="h-3.5 w-3.5 rounded border-slate-300 text-sky-600"
+						class="h-3.5 w-3.5 accent-primary"
 						bind:checked={checkOnly}
 						disabled={!canManage || actionBusy || taskRunning}
 					/>
@@ -490,7 +486,7 @@
 				<label class="inline-flex items-center gap-1.5 {checkOnly ? 'opacity-50' : ''}">
 					<input
 						type="checkbox"
-						class="h-3.5 w-3.5 rounded border-slate-300 text-sky-600"
+						class="h-3.5 w-3.5 accent-primary"
 						bind:checked={force}
 						disabled={!canManage || actionBusy || taskRunning || checkOnly}
 					/>
@@ -501,7 +497,7 @@
 			<div class="mt-3 flex flex-wrap items-center gap-2">
 				<button
 					type="button"
-					class="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+					class="btn btn-md btn-primary"
 					onclick={() => void runUpdate()}
 					disabled={!canManage || actionBusy || taskRunning}
 				>
@@ -515,7 +511,7 @@
 				</button>
 				<button
 					type="button"
-					class="rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50"
+					class="btn btn-md btn-danger"
 					onclick={() => {
 						confirmRollback = true;
 						actionError = null;
@@ -528,73 +524,82 @@
 
 			{#if confirmRollback}
 				<div
-					class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+					class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
 					role="alertdialog"
+					aria-modal="true"
 					aria-label="确认回滚规则"
+					use:dialogFocus={{
+						onCancel: () => {
+							if (!actionBusy) confirmRollback = false;
+						}
+					}}
 				>
-					<span class="min-w-0 break-words">
-						确认回滚到上一个已接受的规则版本？操作将在后台切换 current 并 reload Suricata。
-					</span>
-					<span class="flex shrink-0 gap-2">
-						<button
-							type="button"
-							class="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-							onclick={() => void runRollback()}
-							disabled={actionBusy || taskRunning}
-						>
-							确认回滚
-						</button>
-						<button
-							type="button"
-							class="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-100"
-							onclick={() => (confirmRollback = false)}
-							disabled={actionBusy}
-						>
-							取消
-						</button>
-					</span>
+					<div class="dialog-panel w-full max-w-[440px] p-4">
+						<h3 class="text-[15px] leading-snug font-semibold text-ink">确认回滚规则</h3>
+						<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+							确认回滚到上一个已接受的规则版本？操作将在后台切换 current 并 reload Suricata。
+						</p>
+						<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+							<button
+								type="button"
+								class="btn btn-md btn-secondary"
+								onclick={() => (confirmRollback = false)}
+								disabled={actionBusy}
+							>
+								取消
+							</button>
+							<button
+								type="button"
+								class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+								onclick={() => void runRollback()}
+								disabled={actionBusy || taskRunning}
+							>
+								确认回滚
+							</button>
+						</div>
+					</div>
 				</div>
 			{/if}
 
 			{#if !canManage}
-				<p class="mt-2 text-[11px] text-slate-500">{readOnlyMessage}</p>
+				<p class="mt-2 text-[11px] text-ink-3">{readOnlyMessage}</p>
 			{/if}
 		</section>
 
 		<RuleSourcesPanel {sources} />
 
 		<!-- Remaining contract gaps on the overview tab -->
-		<section class="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-			<h2 class="text-sm font-semibold text-slate-900">仍存在的契约缺口</h2>
-			<p class="mt-1 text-[11px] text-slate-500">
+		<section class="panel-sunken min-w-0 p-3 text-[12px] text-ink-2">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">仍存在的契约缺口</h2>
+			<p class="mt-1 text-[11px] leading-snug text-ink-3">
 				版本历史与逐条 diff 已由“版本历史”页签只读展示；概览页仍只管理上游规则源的更新、检查与回滚。
 			</p>
 			<ul class="mt-2 space-y-1">
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">本地覆盖 / 自定义规则：</strong>后端暂未提供本地覆盖规则的读取或写入接口，
+						<strong class="font-medium text-ink">本地覆盖 / 自定义规则：</strong>后端暂未提供本地覆盖规则的读取或写入接口，
 						当前规则页面只能管理上游规则源的更新、检查与回滚。
 					</span>
 				</li>
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">可回滚版本预检：</strong>版本列表已展示每个版本的 accepted/current 标记，
+						<strong class="font-medium text-ink">可回滚版本预检：</strong>版本列表已展示每个版本的 accepted/current 标记，
 						但回滚按钮仍直接调用 POST /api/v1/rules/rollback，由后台任务返回结果或失败原因。
 					</span>
 				</li>
 				<li class="flex gap-2">
-					<span class="text-slate-400">·</span>
+					<span class="text-ink-4">·</span>
 					<span>
-						<strong class="font-medium text-slate-700">规则源类型：</strong>RuleSourceView 没有独立的类型字段，
+						<strong class="font-medium text-ink">规则源类型：</strong>RuleSourceView 没有独立的类型字段，
 						仅展示实际返回的 name / url / enabled / status / rules / last_success / message / consecutive_failures / next_retry。
 					</span>
 				</li>
 			</ul>
 		</section>
 	{:else}
-		<div class="rounded-lg border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+		<div class="panel p-8 text-center text-[12px] text-ink-3">
 			暂无规则状态，请点击刷新重试
 		</div>
 	{/if}
