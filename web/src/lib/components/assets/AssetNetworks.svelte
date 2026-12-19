@@ -83,30 +83,30 @@
 	}
 </script>
 
-<div class="border-t border-slate-100 px-3 py-2">
+<div class="mt-3 border-t border-line pt-3">
 	<div class="flex flex-wrap items-center justify-between gap-1">
-		<h3 class="text-[11px] font-medium text-slate-600">
+		<h3 class="text-[12px] leading-[17px] font-medium text-ink-2">
 			网段（{asset.networks.length}）
 		</h3>
 		{#if !canWrite}
-			<span class="text-[10px] text-slate-400">只读账号不可新增或移除网段</span>
+			<span class="text-[11px] text-ink-3">只读账号不可新增或移除网段</span>
 		{/if}
 	</div>
 
 	{#if asset.networks.length > 0}
-		<ul class="mt-1.5 space-y-1">
+		<ul class="mt-2 space-y-1.5">
 			{#each asset.networks as network (network.id)}
-				<li class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-slate-50 px-2 py-1 text-[11px]">
-					<span class="break-all font-mono text-slate-800">{network.cidr}</span>
+				<li class="panel-sunken flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 text-[12px]">
+					<span class="num break-all text-ink">{network.cidr}</span>
 					{#if network.note}
-						<span class="min-w-0 break-words text-slate-500">· {network.note}</span>
+						<span class="min-w-0 break-words text-ink-3">· {network.note}</span>
 					{/if}
 					<span class="ml-auto flex shrink-0 items-center gap-1">
 						{#if confirmRemoveId === network.id}
-							<span class="text-[10px] text-red-600">确认移除？</span>
+							<span class="text-[11px] text-danger">确认移除？</span>
 							<button
 								type="button"
-								class="rounded border border-red-300 bg-white px-1.5 py-0.5 text-[10px] text-red-700 hover:bg-red-50 disabled:opacity-50"
+								class="btn btn-sm btn-danger"
 								onclick={() => void removeNetwork(network)}
 								disabled={disabled || adding || removingId !== null}
 							>
@@ -114,7 +114,7 @@
 							</button>
 							<button
 								type="button"
-								class="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-50"
+								class="btn btn-sm btn-secondary"
 								onclick={() => (confirmRemoveId = null)}
 								disabled={disabled || adding || removingId !== null}
 							>
@@ -123,7 +123,7 @@
 						{:else}
 							<button
 								type="button"
-								class="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+								class="btn btn-sm btn-secondary"
 								onclick={() => {
 									confirmRemoveId = network.id;
 									error = null;
@@ -140,18 +140,16 @@
 			{/each}
 		</ul>
 	{:else}
-		<p class="mt-1 text-[11px] text-slate-400">暂无网段</p>
+		<p class="mt-1.5 text-[12px] text-ink-3">暂无网段</p>
 	{/if}
 
 	{#if canWrite}
-		<form class="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto] sm:items-start" onsubmit={(event) => void addNetwork(event)}>
-			<label class="block min-w-0 text-[11px]">
+		<form class="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto] sm:items-start" onsubmit={(event) => void addNetwork(event)}>
+			<label class="block min-w-0">
 				<span class="sr-only">CIDR</span>
 				<input
 					type="text"
-					class="w-full min-w-0 rounded-md border bg-white px-2 py-1 font-mono text-[11px] text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 {errors.cidr
-						? 'border-red-300'
-						: 'border-slate-300'}"
+					class="input num min-w-0 {errors.cidr ? 'border-danger' : ''}"
 					placeholder="CIDR，例如 10.1.0.0/16 或 2001:db8::/32"
 					bind:value={cidr}
 					disabled={disabled || adding || removingId !== null}
@@ -164,25 +162,25 @@
 					}}
 				/>
 				{#if errors.cidr}
-					<span class="mt-0.5 block text-[10px] text-red-600">{errors.cidr}</span>
+					<span class="mt-1 block text-[11px] text-danger">{errors.cidr}</span>
 				{/if}
 			</label>
-			<label class="block min-w-0 text-[11px]">
+			<label class="block min-w-0">
 				<span class="sr-only">备注</span>
 				<input
 					type="text"
-					class="w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+					class="input min-w-0 {errors.note ? 'border-danger' : ''}"
 					placeholder="备注（可选）"
 					bind:value={note}
 					disabled={disabled || adding || removingId !== null}
 				/>
 				{#if errors.note}
-					<span class="mt-0.5 block text-[10px] text-red-600">{errors.note}</span>
+					<span class="mt-1 block text-[11px] text-danger">{errors.note}</span>
 				{/if}
 			</label>
 			<button
 				type="submit"
-				class="rounded-md border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-50"
+				class="btn btn-md btn-primary"
 				disabled={disabled || adding || removingId !== null}
 			>
 				{adding ? '添加中…' : '添加网段'}
@@ -191,9 +189,9 @@
 	{/if}
 
 	{#if error}
-		<p class="mt-1.5 break-words text-[11px] text-red-600" role="alert">{error}</p>
+		<p class="mt-2 break-words text-[12px] text-danger" role="alert">{error}</p>
 	{/if}
 	{#if notice}
-		<p class="mt-1.5 break-words text-[11px] text-emerald-700" role="status">{notice}</p>
+		<p class="mt-2 break-words text-[12px] text-ok" role="status">{notice}</p>
 	{/if}
 </div>

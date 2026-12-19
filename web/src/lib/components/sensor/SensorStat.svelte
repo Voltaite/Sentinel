@@ -9,19 +9,19 @@
 	let { label, value, hint = '', tone = 'default' }: Props = $props();
 
 	const toneClass: Record<NonNullable<Props['tone']>, string> = {
-		default: 'text-slate-900',
-		danger: 'text-red-600',
-		warn: 'text-amber-700',
-		good: 'text-emerald-700'
+		default: 'text-ink',
+		danger: 'text-danger',
+		warn: 'text-warn',
+		good: 'text-ok'
 	};
 </script>
 
-<div class="min-w-0 rounded-md border border-slate-200 bg-white px-2.5 py-2">
-	<p class="text-[10px] font-medium text-slate-500">{label}</p>
-	<p class="mt-0.5 break-words font-mono text-sm font-semibold tabular-nums {toneClass[tone]}">
+<div class="panel-sunken min-w-0 px-2.5 py-2">
+	<p class="text-[11px] leading-4 font-medium text-ink-3">{label}</p>
+	<p class="num mt-1 break-words text-[15px] leading-5 font-semibold {toneClass[tone]}">
 		{value}
 	</p>
 	{#if hint}
-		<p class="mt-0.5 break-words text-[10px] text-slate-400">{hint}</p>
+		<p class="mt-1 break-words text-[11px] leading-4 text-ink-3">{hint}</p>
 	{/if}
 </div>

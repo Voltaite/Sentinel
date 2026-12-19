@@ -138,18 +138,18 @@
 	});
 </script>
 
-<section class="min-w-0 space-y-3 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+<section class="panel min-w-0 space-y-3 p-3">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-sm font-semibold text-slate-900">审计日志</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">审计日志</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				GET /api/v1/audit（仅管理员）· 最新在前，keyset 游标分页 · 每页返回 {formatNumber(items.length)}
 				条；details 仅记录非敏感上下文（不含口令、令牌或 hash），以纯文本转义展示。
 			</p>
 		</div>
 		<button
 			type="button"
-			class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-60"
+			class="btn btn-md btn-secondary"
 			onclick={() => void loadAudit(true)}
 			disabled={loading}
 		>
@@ -158,18 +158,18 @@
 	</header>
 
 	<form
-		class="flex flex-wrap items-end gap-2 rounded-md border border-slate-200 bg-slate-50 p-2.5 text-xs"
+		class="panel-sunken flex flex-wrap items-end gap-2 p-2.5"
 		onsubmit={(event) => {
 			event.preventDefault();
 			applyFilters();
 		}}
 	>
 		<label class="block min-w-0 flex-1 basis-40">
-			<span class="text-[11px] text-slate-500">动作（精确匹配，action）</span>
+			<span class="field-label">动作（精确匹配，action）</span>
 			<input
 				type="text"
 				list="audit-action-options"
-				class="mt-0.5 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				class="input mt-1 min-w-0"
 				placeholder="例如 settings.apply"
 				bind:value={actionFilter}
 				disabled={loading}
@@ -181,19 +181,19 @@
 			{/each}
 		</datalist>
 		<label class="block min-w-0 flex-1 basis-40">
-			<span class="text-[11px] text-slate-500">操作者用户 ID（actor_id）</span>
+			<span class="field-label">操作者用户 ID（actor_id）</span>
 			<input
 				type="text"
-				class="mt-0.5 w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				class="input mt-1 min-w-0"
 				placeholder="留空表示全部"
 				bind:value={actorFilter}
 				disabled={loading}
 			/>
 		</label>
-		<label class="block text-[11px]">
-			<span class="text-slate-500">每页条数</span>
+		<label class="block">
+			<span class="field-label">每页条数</span>
 			<select
-				class="mt-0.5 block rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+				class="input num mt-1 w-auto"
 				bind:value={limit}
 				disabled={loading}
 			>
@@ -205,14 +205,14 @@
 		</label>
 		<button
 			type="submit"
-			class="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+			class="btn btn-md btn-primary"
 			disabled={loading}
 		>
 			查询
 		</button>
 		<button
 			type="button"
-			class="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+			class="btn btn-md btn-secondary"
 			onclick={resetFilters}
 			disabled={loading}
 		>
@@ -223,23 +223,23 @@
 	{#if loading && items.length === 0}
 		<div class="space-y-2" aria-busy="true">
 			{#each [0, 1, 2, 3] as slot (slot)}
-				<div class="h-12 animate-pulse rounded-md border border-slate-200 bg-slate-50"></div>
+				<div class="h-12 animate-pulse rounded-sm border border-line bg-sunken"></div>
 			{/each}
-			<p class="text-xs text-slate-500">正在加载审计日志…</p>
+			<p class="text-[12px] text-ink-3">正在加载审计日志…</p>
 		</div>
 	{:else if error && items.length === 0}
-		<div class="rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-800" role="alert">
+		<div class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[12px] text-danger" role="alert">
 			<p class="break-words">审计日志加载失败：{error}</p>
 			<button
 				type="button"
-				class="mt-2 rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-100"
+				class="btn btn-sm btn-danger mt-2"
 				onclick={() => void loadAudit(true)}
 			>
 				重试
 			</button>
 		</div>
 	{:else if items.length === 0}
-		<p class="rounded-md border border-slate-200 bg-slate-50 px-3 py-5 text-center text-xs text-slate-500">
+		<p class="panel-sunken px-3 py-5 text-center text-[12px] text-ink-3">
 			{#if actionFilter.trim() || actorFilter.trim()}
 				当前筛选条件下没有审计记录。
 			{:else}
@@ -248,13 +248,13 @@
 		</p>
 	{:else}
 		{#if error}
-			<p class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+			<p class="rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				{error}
 			</p>
 		{/if}
-		<div class="overflow-hidden rounded-md border border-slate-200">
+		<div class="overflow-hidden rounded-sm border border-line">
 			<div
-				class="hidden border-b border-slate-100 bg-slate-50 px-2.5 py-1.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 lg:grid lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-center lg:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
 				<span>时间</span>
@@ -265,55 +265,55 @@
 				<span>来源 IP</span>
 				<span>细节（行 ID）</span>
 			</div>
-			<ul class="divide-y divide-slate-100">
+			<ul class="divide-y divide-line">
 				{#each items as item (item.id)}
 					{@const resultMeta = auditResultMeta(item.result)}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-2.5 py-2 text-xs lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-start lg:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-10 lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-start lg:gap-2"
 					>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
-							<span class="block text-[10px] text-slate-400 lg:hidden">时间</span>
-							<span class="font-mono text-[11px] text-slate-700">
+							<span class="block text-[11px] text-ink-3 lg:hidden">时间</span>
+							<span class="num text-[11px] text-ink-2">
 								{formatTimestamp(item.created_at)}
 							</span>
 						</div>
 						<div class="min-w-0">
-							<span class="block text-[10px] text-slate-400 lg:hidden">操作者 (actor)</span>
-							<span class="break-all text-slate-700">{auditActorLabel(item)}</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">操作者 (actor)</span>
+							<span class="break-all text-ink-2">{auditActorLabel(item)}</span>
 						</div>
 						<div class="min-w-0">
-							<span class="block text-[10px] text-slate-400 lg:hidden">动作</span>
-							<span class="break-words text-slate-800">{auditActionText(item.action)}</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">动作</span>
+							<span class="break-words text-ink">{auditActionText(item.action)}</span>
 						</div>
 						<div class="min-w-0">
-							<span class="block text-[10px] text-slate-400 lg:hidden">对象</span>
-							<span class="break-all text-slate-700">{auditObjectLabel(item)}</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">对象</span>
+							<span class="break-all text-ink-2">{auditObjectLabel(item)}</span>
 						</div>
 						<div class="min-w-0">
-							<span class="block text-[10px] text-slate-400 lg:hidden">结果</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">结果</span>
 							<span
-								class="inline-flex rounded-full px-1.5 py-0.5 text-[10px] font-medium {resultMeta.className}"
+								class="badge {resultMeta.className}"
 								title={item.result ?? ''}
 							>
 								{resultMeta.label}
 							</span>
 						</div>
 						<div class="min-w-0">
-							<span class="block text-[10px] text-slate-400 lg:hidden">来源 IP</span>
-							<span class="break-all font-mono text-[11px] text-slate-600">
+							<span class="block text-[11px] text-ink-3 lg:hidden">来源 IP</span>
+							<span class="num break-all text-[11px] text-ink-2">
 								{auditSourceLabel(item)}
 							</span>
 						</div>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
-							<span class="block text-[10px] text-slate-400 lg:hidden">细节（行 ID）</span>
-							<span class="break-all font-mono text-[10px] text-slate-400" title={item.id}>
+							<span class="block text-[11px] text-ink-3 lg:hidden">细节（行 ID）</span>
+							<span class="num break-all text-[11px] text-ink-3" title={item.id}>
 								{item.id}
 							</span>
 						</div>
 						<div class="col-span-2 min-w-0 lg:col-span-7">
-							<span class="block text-[10px] text-slate-400 lg:hidden">详情（details）</span>
-							<span class="hidden text-[10px] text-slate-400 lg:inline">详情（details）：</span>
-							<code class="block whitespace-pre-wrap break-all font-mono text-[10px] text-slate-600">
+							<span class="block text-[11px] text-ink-3 lg:hidden">详情（details）</span>
+							<span class="hidden text-[11px] text-ink-3 lg:inline">详情（details）：</span>
+							<code class="num block whitespace-pre-wrap break-all text-[11px] text-ink-2">
 								{auditDetailsText(item.details)}
 							</code>
 						</div>
@@ -323,33 +323,33 @@
 		</div>
 
 		<div class="flex flex-wrap items-center justify-between gap-2">
-			<span class="text-[11px] text-slate-500">已加载 {formatNumber(items.length)} 条</span>
+			<span class="num text-[12px] text-ink-3">已加载 {formatNumber(items.length)} 条</span>
 			<div class="flex flex-wrap items-center gap-2">
 				{#if filtersDirty && nextCursor}
-					<span class="text-[11px] text-amber-700">
+					<span class="text-[12px] text-warn">
 						筛选条件已修改，请先点击“查询”；加载更多仍使用上次查询条件（limit={appliedFilters.limit}）。
 					</span>
 				{/if}
 				{#if nextCursor}
 					<button
 						type="button"
-						class="rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+						class="btn btn-md btn-secondary"
 						onclick={() => void loadAudit(false)}
 						disabled={loadingMore || loading || filtersDirty}
 					>
 						{loadingMore ? '加载中…' : '加载更多'}
 					</button>
 				{:else}
-					<span class="text-[11px] text-slate-400">已到达末页</span>
+					<span class="text-[12px] text-ink-3">已到达末页</span>
 				{/if}
 			</div>
 		</div>
 		{#if moreError}
-			<div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+			<div class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				<span class="min-w-0 break-words">{moreError}</span>
 				<button
 					type="button"
-					class="shrink-0 rounded border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100"
+					class="btn btn-sm btn-danger shrink-0"
 					onclick={() => void loadAudit(false)}
 					disabled={loadingMore || loading || filtersDirty}
 					title={filtersDirty ? '筛选条件已修改，请先点击“查询”' : undefined}

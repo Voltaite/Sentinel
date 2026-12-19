@@ -20,6 +20,7 @@
 		translateValidationDetail,
 		utf8ByteLength
 	} from '$lib/settings/model';
+	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
 
 	interface Props {
@@ -172,17 +173,17 @@
 </script>
 
 <div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
-	<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+	<section class="panel min-w-0 p-3">
 		<header class="flex flex-wrap items-start justify-between gap-2">
 			<div class="min-w-0">
-				<h2 class="text-sm font-semibold text-slate-900">导出配置</h2>
-				<p class="mt-0.5 text-[11px] text-slate-500">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">导出配置</h2>
+				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 					GET /api/v1/settings/export · 返回脱敏 TOML（secret 值替换为 *** 或省略）与已配置密钥键名
 				</p>
 			</div>
 			<button
 				type="button"
-				class="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-sky-700 disabled:opacity-50"
+				class="btn btn-md btn-primary"
 				onclick={() => void loadExport()}
 				disabled={exportLoading || disabled}
 			>
@@ -191,35 +192,35 @@
 		</header>
 
 		{#if exportError}
-			<div class="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" role="alert">
+			<div class="mt-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				<p class="break-words">导出失败：{exportError}</p>
 			</div>
 		{/if}
 		{#if exportNotice}
-			<p class="mt-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700" role="status">
+			<p class="mt-2 rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
 				{exportNotice}
 			</p>
 		{/if}
 
 		{#if !exportData}
-			<p class="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-4 text-center text-xs text-slate-500">
+			<p class="panel-sunken mt-3 px-3 py-4 text-center text-[12px] text-ink-3">
 				尚未加载导出内容；点击“获取导出配置”读取当前已应用版本的脱敏 TOML。
 			</p>
 		{:else}
-			<dl class="mt-3 grid grid-cols-1 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-2">
+			<dl class="panel-sunken mt-3 grid grid-cols-1 gap-x-4 gap-y-2 p-3 text-[12px] sm:grid-cols-2">
 				<div class="min-w-0">
-					<dt class="text-[10px] text-slate-400">格式 / 导出时间</dt>
-					<dd class="break-words text-slate-700">
+					<dt class="text-[11px] text-ink-3">格式 / 导出时间</dt>
+					<dd class="num break-words text-ink-2">
 						{exportData.format} · {formatTimestamp(exportData.exported_at)}
 					</dd>
 				</div>
 				<div class="min-w-0">
-					<dt class="text-[10px] text-slate-400">来源版本</dt>
-					<dd class="text-slate-700">{exportVersionLabel(exportData.version)}</dd>
+					<dt class="text-[11px] text-ink-3">来源版本</dt>
+					<dd class="text-ink-2">{exportVersionLabel(exportData.version)}</dd>
 				</div>
 				<div class="min-w-0 sm:col-span-2">
-					<dt class="text-[10px] text-slate-400">已配置密钥键名（值永不导出）</dt>
-					<dd class="break-all font-mono text-[11px] text-slate-700">
+					<dt class="text-[11px] text-ink-3">已配置密钥键名（值永不导出）</dt>
+					<dd class="num break-all text-[11px] text-ink-2">
 						{secretsConfiguredLabel(exportData.secrets_configured)}
 					</dd>
 				</div>
@@ -228,7 +229,7 @@
 			<div class="mt-2 flex flex-wrap items-center gap-2">
 				<button
 					type="button"
-					class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+					class="btn btn-sm btn-secondary"
 					onclick={() => void copyExport()}
 					disabled={disabled}
 				>
@@ -236,62 +237,62 @@
 				</button>
 				<button
 					type="button"
-					class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+					class="btn btn-sm btn-secondary"
 					onclick={downloadExport}
 					disabled={disabled}
 				>
 					下载文件
 				</button>
-				<span class="text-[10px] text-slate-400">文件名：{exportFilename(exportData)}</span>
+				<span class="num text-[11px] text-ink-3">文件名：{exportFilename(exportData)}</span>
 			</div>
 
 			<pre
-				class="mt-2 max-h-96 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-md border border-slate-200 bg-slate-50 p-2 font-mono text-[11px] text-slate-700"
+				class="panel-sunken num mt-2 max-h-96 min-w-0 overflow-auto whitespace-pre-wrap break-words p-2 text-[12px] leading-relaxed text-ink-2"
 				aria-label="脱敏配置 TOML">{exportData.config_toml}</pre>
 		{/if}
 	</section>
 
-	<section class="min-w-0 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+	<section class="panel min-w-0 p-3">
 		<header class="min-w-0">
-			<h2 class="text-sm font-semibold text-slate-900">导入配置</h2>
-			<p class="mt-0.5 text-[11px] text-slate-500">
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">导入配置</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				POST /api/v1/settings/import · 导入会校验配置并立即应用生成新版本（危险操作，需两步确认）
 			</p>
 		</header>
 
-		<div class="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-snug text-amber-900">
+		<div class="mt-2 rounded-sm border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[11px] leading-snug text-warn">
 			<p>
-				bootstrap 键（<code class="font-mono">paths.*</code>、<code class="font-mono">server.bind/web_root</code>、<code
-					class="font-mono">storage.sqlite.*</code
-				>、<code class="font-mono">suricata.*</code>、<code class="font-mono">doctor.*</code>）必须与当前配置文件一致，修改会被
+				bootstrap 键（<code class="num">paths.*</code>、<code class="num">server.bind/web_root</code>、<code
+					class="num">storage.sqlite.*</code
+				>、<code class="num">suricata.*</code>、<code class="num">doctor.*</code>）必须与当前配置文件一致，修改会被
 				400 拒绝。
 			</p>
 			<p class="mt-1">
-				内联的 <code class="font-mono">storage.clickhouse.password</code> 与
-				<code class="font-mono">rules.sources[].auth_key</code> 以及 secrets 覆盖遵循相同语义：<code
-					class="font-mono">***</code
+				内联的 <code class="num">storage.clickhouse.password</code> 与
+				<code class="num">rules.sources[].auth_key</code> 以及 secrets 覆盖遵循相同语义：<code
+					class="num">***</code
 				> 保持、空串清除、其他值设置新值。密钥值不会回显。
 			</p>
 		</div>
 
 		{#if importPageError}
-			<div class="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800" role="alert">
+			<div class="mt-2 rounded-sm border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
 				<p class="break-words">{importPageError}</p>
 			</div>
 		{/if}
 		{#if importNotice}
-			<p class="mt-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700" role="status">
+			<p class="mt-2 rounded-sm border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
 				{importNotice}
 			</p>
 		{/if}
 
-		<label class="mt-3 block min-w-0 text-xs">
-			<span class="font-medium text-slate-700">配置 TOML（<span class="font-mono text-[10px]">config_toml</span>）</span>
+		<label class="mt-3 block min-w-0">
+			<span class="field-label font-medium text-ink-2">配置 TOML（<span class="num text-[11px]">config_toml</span>）</span>
 			<textarea
 				rows="10"
-				class="mt-1 w-full min-w-0 rounded-md border bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 {configTomlError
-					? 'border-red-300'
-					: 'border-slate-300'}"
+				class="input num mt-1 h-auto min-h-[200px] min-w-0 text-[12px] leading-relaxed {configTomlError
+					? 'border-danger'
+					: ''}"
 				placeholder="粘贴从“导出配置”得到的完整 TOML 快照…"
 				bind:value={importToml}
 				oninput={resetPrepared}
@@ -300,22 +301,22 @@
 				aria-describedby={configTomlError ? 'import-config-error' : undefined}
 			></textarea>
 			{#if configTomlError}
-				<span id="import-config-error" class="mt-1 block text-[11px] text-red-600" role="alert">
+				<span id="import-config-error" class="mt-1 block text-[11px] text-danger" role="alert">
 					{configTomlError}
 				</span>
 			{/if}
-			<span class="mt-0.5 block text-[10px] text-slate-400">
+			<span class="num mt-1 block text-[11px] text-ink-3">
 				当前 {importToml.length} 字符 / {utf8ByteLength(importToml)} 字节（上限 256 KiB）
 			</span>
 		</label>
 
-		<label class="mt-3 block min-w-0 text-xs">
-			<span class="font-medium text-slate-700">secrets 覆盖（可选，每行 <span class="font-mono text-[10px]">key=value</span>）</span>
+		<label class="mt-3 block min-w-0">
+			<span class="field-label font-medium text-ink-2">secrets 覆盖（可选，每行 <span class="num text-[11px]">key=value</span>）</span>
 			<textarea
 				rows="3"
-				class="mt-1 w-full min-w-0 rounded-md border bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 {secretsError
-					? 'border-red-300'
-					: 'border-slate-300'}"
+				class="input num mt-1 h-auto min-h-20 min-w-0 text-[12px] leading-relaxed {secretsError
+					? 'border-danger'
+					: ''}"
 				placeholder="storage.clickhouse.password=***&#10;rules.sources.et_open.auth_key=***"
 				bind:value={secretsText}
 				oninput={resetPrepared}
@@ -324,11 +325,11 @@
 				aria-describedby={secretsError ? 'import-secrets-error' : undefined}
 			></textarea>
 			{#if secretsError}
-				<span id="import-secrets-error" class="mt-1 block text-[11px] text-red-600" role="alert">
+				<span id="import-secrets-error" class="mt-1 block text-[11px] text-danger" role="alert">
 					{secretsError}
 				</span>
 			{/if}
-			<span class="mt-0.5 block text-[10px] text-slate-400">
+			<span class="mt-1 block text-[11px] leading-snug text-ink-3">
 				以 # 开头的行是注释；等号两侧空白会被忽略。*** 表示保持不变，空值表示清除，其他值为新密钥。
 			</span>
 		</label>
@@ -336,7 +337,7 @@
 		{#if exportData && exportData.secrets_configured.length > 0}
 			<button
 				type="button"
-				class="mt-2 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+				class="btn btn-sm btn-secondary mt-2"
 				onclick={fillSecretsFromExport}
 				disabled={importBusy || disabled}
 			>
@@ -344,51 +345,10 @@
 			</button>
 		{/if}
 
-		{#if confirmOpen && preparedRequest}
-			<div
-				class="mt-3 min-w-0 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
-				role="alertdialog"
-				aria-label="确认导入并应用配置"
-			>
-				<p class="font-semibold">确认导入并立即应用配置？</p>
-				<ul class="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px]">
-					<li>TOML 大小：{utf8ByteLength(preparedRequest.config_toml)} 字节</li>
-					<li>
-						secrets 条目：{preparedSecrets.length} 个
-						{#if preparedSecrets.length > 0}
-							<span class="break-all font-mono">
-								（{preparedSecrets.map((item) => `${item.key}: ${secretActionLabel(item.value)}`).join('；')}）
-							</span>
-						{/if}
-					</li>
-					<li>成功后生成新版本并立即生效；失败则保留上一版本。</li>
-					<li>secret 值不会显示在确认框中，也不会写入版本快照与审计日志。</li>
-				</ul>
-				<div class="mt-2 flex flex-wrap items-center gap-2">
-					<button
-						type="button"
-						class="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-						onclick={() => void confirmImport()}
-						disabled={importBusy || disabled}
-					>
-						{importBusy ? '导入并应用中…' : '确认导入并应用'}
-					</button>
-					<button
-						type="button"
-						class="rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
-						onclick={cancelImport}
-						disabled={importBusy || disabled}
-					>
-						取消
-					</button>
-				</div>
-			</div>
-		{/if}
-
 		<div class="mt-3 flex flex-wrap items-center gap-2">
 			<button
 				type="button"
-				class="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
+				class="btn btn-md btn-danger"
 				onclick={prepareImport}
 				disabled={importBusy || disabled || !importToml.trim()}
 			>
@@ -396,7 +356,7 @@
 			</button>
 			<button
 				type="button"
-				class="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+				class="btn btn-md btn-secondary"
 				onclick={() => {
 					importToml = '';
 					secretsText = '';
@@ -409,5 +369,54 @@
 				清空
 			</button>
 		</div>
+
+		{#if confirmOpen && preparedRequest}
+			<div
+				class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+				role="alertdialog"
+				aria-modal="true"
+				aria-label="确认导入并应用配置"
+				use:dialogFocus={{
+					onCancel: () => {
+						if (!importBusy && !disabled) cancelImport();
+					}
+				}}
+			>
+				<div class="dialog-panel w-full max-w-[440px] p-4">
+					<h3 class="text-[15px] leading-snug font-semibold text-ink">确认导入并立即应用配置？</h3>
+					<ul class="mt-2 list-disc space-y-1 pl-4 text-[13px] leading-relaxed text-ink-2">
+						<li>TOML 大小：{utf8ByteLength(preparedRequest.config_toml)} 字节</li>
+						<li>
+							secrets 条目：{preparedSecrets.length} 个
+							{#if preparedSecrets.length > 0}
+								<span class="num break-all text-[12px]">
+									（{preparedSecrets.map((item) => `${item.key}: ${secretActionLabel(item.value)}`).join('；')}）
+								</span>
+							{/if}
+						</li>
+						<li>成功后生成新版本并立即生效；失败则保留上一版本。</li>
+						<li>secret 值不会显示在确认框中，也不会写入版本快照与审计日志。</li>
+					</ul>
+					<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+						<button
+							type="button"
+							class="btn btn-md btn-secondary"
+							onclick={cancelImport}
+							disabled={importBusy || disabled}
+						>
+							取消
+						</button>
+						<button
+							type="button"
+							class="btn btn-md bg-danger text-on-primary hover:bg-sev1"
+							onclick={() => void confirmImport()}
+							disabled={importBusy || disabled}
+						>
+							{importBusy ? '导入并应用中…' : '确认导入并应用'}
+						</button>
+					</div>
+				</div>
+			</div>
+		{/if}
 	</section>
 </div>
