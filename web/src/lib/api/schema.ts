@@ -946,6 +946,73 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/operations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Poll a service operation by id. Running operations advertise
+         *     `Retry-After`.
+         */
+        get: operations["get_operation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restart `sentinel.service`.
+         * @description The helper acknowledges after taking the upgrade lock and restarts the
+         *     unit about two seconds later from outside this process's cgroup. The
+         *     operation is accepted with 202 and a watchdog marks it failed (and
+         *     releases the rules lock) if the process is still alive after the
+         *     configured timeout.
+         */
+        post: operations["restart_sentinel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/suricata/reload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reload Suricata's rules.
+         * @description Acquires the upgrade guard and the rules lock synchronously, then reloads
+         *     through the Suricata command socket in the background. Only an unreachable
+         *     socket (probe/connect failure) falls back to the helper's `reload-suricata`;
+         *     a rejected, timed-out or malformed command fails with Suricata's reason.
+         */
+        post: operations["reload_suricata"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/users": {
         parameters: {
             query?: never;
@@ -3214,6 +3281,37 @@ export interface components {
             /** @description Binary version. */
             version: string;
         };
+        /**
+         * @description Administrative action tracked as an operation.
+         * @enum {string}
+         */
+        ServiceAction: "restart_sentinel" | "reload_suricata";
+        /** @description Response body of the three `/api/v1/system/*` endpoints. */
+        ServiceOperationResponse: {
+            /** @description `restart_sentinel` or `reload_suricata`. */
+            action: components["schemas"]["ServiceAction"];
+            /** @description When the operation finished (RFC 3339, seconds); `null` while running. */
+            finished_at?: string | null;
+            /** @description Operation id, also used in `Location`. */
+            id: string;
+            /** @description Readable technical reason when an operation failed; `null` otherwise. */
+            message?: string | null;
+            /**
+             * Format: int64
+             * @description Uptime of the process before it was asked to restart; only present in
+             *     the `POST /api/v1/system/restart` response.
+             */
+            previous_uptime_seconds?: number | null;
+            /** @description When the operation started (RFC 3339, seconds). */
+            started_at: string;
+            /** @description `running`, `succeeded` or `failed`. */
+            status: components["schemas"]["ServiceOperationStatus"];
+        };
+        /**
+         * @description Lifecycle state of one service operation.
+         * @enum {string}
+         */
+        ServiceOperationStatus: "running" | "succeeded" | "failed";
         /** @description `POST /api/v1/auth/login` response; the cookie is set on the same response. */
         SessionResponse: {
             /**
@@ -7923,6 +8021,200 @@ export interface operations {
             };
             /** @description SQLite write failed */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_operation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Operation id from the 202 response */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation state */
+            200: {
+                headers: {
+                    /** @description Present while the operation is running */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceOperationResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may read service operations */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unknown operation id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    restart_sentinel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Restart accepted; the process will exit shortly */
+            202: {
+                headers: {
+                    /** @description URL of the operation to poll */
+                    Location?: string;
+                    /** @description Seconds before polling the operation */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceOperationResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may restart the service */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Another operation, a rule task or an upgrade is in progress */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A recent failed restart is still in cooldown */
+            429: {
+                headers: {
+                    /** @description Seconds before retrying the restart */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The service control helper is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    reload_suricata: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Reload accepted and running */
+            202: {
+                headers: {
+                    /** @description URL of the operation to poll */
+                    Location?: string;
+                    /** @description Seconds before polling the operation */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceOperationResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may reload Suricata rules */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Another operation, a rule task or an upgrade is in progress */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A recent reload is still in cooldown */
+            429: {
+                headers: {
+                    /** @description Seconds before retrying the reload */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The service control helper is unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -65,6 +65,7 @@ async fn app_with_store() -> (Router, SqliteStore) {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     };
     (router(state), store)
 }

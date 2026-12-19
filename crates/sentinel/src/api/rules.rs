@@ -414,6 +414,27 @@ fn current_task() -> Option<RuleTaskView> {
     lock().as_ref().map(|slot| slot.view.clone())
 }
 
+/// The rule update/check/rollback task currently running in this process, if
+/// any. Service control uses this to refuse overlapping work before taking
+/// [`crate::rules::RulesLock`].
+pub(crate) fn active_task() -> Option<RuleTaskView> {
+    current_task().filter(|task| task.state == "running")
+}
+
+/// Refuse a rule task while an administrative service operation (restart or
+/// Suricata reload) is running, so the API answers 409 before accepting a 202
+/// that would only fail later on the rules lock.
+fn ensure_no_service_operation(state: &AppState) -> Result<(), ApiError> {
+    if let Some((action, id)) = state.control.running_operation() {
+        return Err(ApiError::conflict(format!(
+            "a {} service operation is running (operation {})",
+            action.as_str(),
+            id
+        )));
+    }
+    Ok(())
+}
+
 fn begin(kind: &str, check: bool) -> Result<RuleTaskView, ApiError> {
     let mut guard = lock();
     if let Some(slot) = guard.as_ref()
@@ -617,6 +638,7 @@ pub async fn update_rules(
 ) -> Result<(StatusCode, Json<RuleActionResponse>), ApiError> {
     let check = parse_bool(&params, "check")?.unwrap_or(false);
     let force = parse_bool(&params, "force")?.unwrap_or(false);
+    ensure_no_service_operation(&state)?;
     let task = begin(if check { "check" } else { "update" }, check)?;
 
     super::audit(
@@ -677,6 +699,7 @@ pub async fn rollback_rules(
     Extension(principal): Extension<Principal>,
     Extension(ip): Extension<ClientIp>,
 ) -> Result<(StatusCode, Json<RuleActionResponse>), ApiError> {
+    ensure_no_service_operation(&state)?;
     let task = begin("rollback", false)?;
     super::audit(
         &state,
@@ -2696,6 +2719,17 @@ mod tests {
         assert!(after.message.unwrap().contains("boom"));
         assert!(begin("rollback", false).is_ok());
         finish("not-the-id", Err(anyhow::anyhow!("ignored")));
+    }
+
+    #[test]
+    fn active_task_reports_only_running_tasks() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        *lock() = None;
+        assert!(active_task().is_none());
+        let task = begin("update", false).unwrap();
+        assert_eq!(active_task().unwrap().id, task.id);
+        finish(&task.id, Err(anyhow::anyhow!("done")));
+        assert!(active_task().is_none());
     }
 
     #[test]

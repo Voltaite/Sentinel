@@ -28,6 +28,7 @@ pub mod settings;
 pub mod stream;
 pub mod suppressions;
 pub mod system;
+pub mod system_control;
 pub mod users;
 
 use std::collections::HashMap;
@@ -66,6 +67,15 @@ pub fn router(auth: AuthState) -> Router<AppState> {
     Router::new()
         .route("/health", get(system::health))
         .route("/sensor", get(system::sensor))
+        .route("/system/restart", post(system_control::restart_sentinel))
+        .route(
+            "/system/suricata/reload",
+            post(system_control::reload_suricata),
+        )
+        .route(
+            "/system/operations/{id}",
+            get(system_control::get_operation),
+        )
         .route("/alerts", get(alerts::list_alerts))
         .route("/alerts/timeseries", get(alerts::alert_timeseries))
         .route("/alerts/batch-state", post(alerts::batch_set_alert_state))
@@ -805,6 +815,9 @@ impl Modify for SecurityAddon {
         auth::delete_token,
         system::health,
         system::sensor,
+        system_control::restart_sentinel,
+        system_control::reload_suricata,
+        system_control::get_operation,
         alerts::list_alerts,
         alerts::alert_timeseries,
         alerts::batch_set_alert_state,
@@ -869,6 +882,9 @@ impl Modify for SecurityAddon {
         system::PcapStatus,
         system::StorageStatus,
         system::DiskStatus,
+        system_control::ServiceOperationResponse,
+        crate::service_control::ServiceAction,
+        crate::service_control::ServiceOperationStatus,
         observe::ActiveAlert,
         observe::RulesSummary,
         observe::DiskTargetStatus,
@@ -982,7 +998,7 @@ impl Modify for SecurityAddon {
         users::ResetPasswordResponse
     )),
     tags(
-        (name = "system", description = "Process health and sensor metadata"),
+        (name = "system", description = "Process health, sensor metadata and service control"),
         (name = "alerts", description = "Suricata alerts stored in ClickHouse"),
         (name = "dashboard", description = "Cockpit aggregates over alerts"),
         (name = "pcap", description = "Extracted per-flow captures"),
@@ -1056,6 +1072,9 @@ mod tests {
         for path in [
             "/api/v1/health",
             "/api/v1/sensor",
+            "/api/v1/system/restart",
+            "/api/v1/system/suricata/reload",
+            "/api/v1/system/operations/{id}",
             "/api/v1/alerts",
             "/api/v1/alerts/timeseries",
             "/api/v1/alerts/batch-state",
@@ -1106,6 +1125,32 @@ mod tests {
             assert!(paths.contains_key(path), "missing {path}");
         }
 
+        for schema in [
+            "ServiceOperationResponse",
+            "ServiceAction",
+            "ServiceOperationStatus",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing schema {schema}"
+            );
+        }
+        let operation_props =
+            &doc["components"]["schemas"]["ServiceOperationResponse"]["properties"];
+        for field in [
+            "id",
+            "action",
+            "status",
+            "message",
+            "started_at",
+            "finished_at",
+            "previous_uptime_seconds",
+        ] {
+            assert!(
+                operation_props.get(field).is_some(),
+                "ServiceOperationResponse missing {field}"
+            );
+        }
         let suppression_item = &doc["components"]["schemas"]["SuppressionItem"];
         assert!(
             suppression_item["properties"].get("weekdays").is_some(),

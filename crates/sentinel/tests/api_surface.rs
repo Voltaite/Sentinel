@@ -46,6 +46,7 @@ async fn state(store: SqliteStore) -> AppState {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     }
 }
 
@@ -483,6 +484,9 @@ async fn path_traversal_cannot_reach_a_file() {
 const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/health", &["get"]),
     ("/api/v1/sensor", &["get"]),
+    ("/api/v1/system/restart", &["post"]),
+    ("/api/v1/system/suricata/reload", &["post"]),
+    ("/api/v1/system/operations/{id}", &["get"]),
     ("/api/v1/alerts", &["get"]),
     ("/api/v1/alerts/timeseries", &["get"]),
     ("/api/v1/alerts/batch-state", &["post"]),
@@ -916,6 +920,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     });
     let admin = login(&app, "admin1").await;
 

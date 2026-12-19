@@ -156,6 +156,7 @@ async fn security_app(tag: &str) -> SecurityApp {
         telemetry,
         settings: runtime,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
     });
     SecurityApp { app, root, store }
 }
