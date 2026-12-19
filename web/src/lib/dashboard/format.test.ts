@@ -51,10 +51,10 @@ describe('workbenchSummary', () => {
 		expect(summary.segments[0].count).toBe(6);
 		expect(summary.segments[0].ratio).toBeCloseTo(0.6);
 		expect(summary.segments.map((segment) => segment.color)).toEqual([
-			'#f59e0b',
-			'#0284c7',
-			'#64748b',
-			'#10b981'
+			'#c56a00',
+			'#0e5a8a',
+			'#6b7b88',
+			'#1e7a4d'
 		]);
 	});
 
@@ -92,10 +92,10 @@ describe('dashboard value formatting', () => {
 		expect(changeRateTone(-0.2)).toBe('down');
 		expect(changeRateTone(0)).toBe('flat');
 		expect(changeRateTone(null)).toBe('unknown');
-		expect(changeRateClass(0.2)).toContain('red');
-		expect(changeRateClass(-0.2)).toContain('emerald');
-		expect(changeRateClass(0)).toContain('slate');
-		expect(changeRateClass(null)).toContain('slate');
+		expect(changeRateClass(0.2)).toContain('danger');
+		expect(changeRateClass(-0.2)).toContain('ok');
+		expect(changeRateClass(0)).toContain('ink-3');
+		expect(changeRateClass(null)).toContain('ink-4');
 	});
 
 	it('formats shares/rates and guards null/non-finite values', () => {

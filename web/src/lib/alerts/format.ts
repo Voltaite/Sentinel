@@ -8,18 +8,33 @@ export interface SeverityBadge {
 /** Suricata severities are 1 (high) to 4 (low); 0 means the rule had none. */
 export function severityBadge(code: number): SeverityBadge {
 	if (code === 1) {
-		return { label: '严重', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+		return {
+			label: '严重',
+			className: 'border border-sev1 bg-sev1 text-on-primary'
+		};
 	}
 	if (code === 2) {
-		return { label: '高', className: 'bg-orange-50 text-orange-700 ring-1 ring-orange-200' };
+		return {
+			label: '高',
+			className: 'border border-sev2-line bg-sev2-bg text-sev2'
+		};
 	}
 	if (code === 3) {
-		return { label: '中', className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200' };
+		return {
+			label: '中',
+			className: 'border border-sev3-line bg-sev3-bg text-sev3'
+		};
 	}
 	if (code === 4) {
-		return { label: '低', className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' };
+		return {
+			label: '低',
+			className: 'border border-sev4-line bg-sev4-bg text-sev4'
+		};
 	}
-	return { label: '未知', className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200' };
+	return {
+		label: '未知',
+		className: 'border border-sev4-line bg-sev4-bg text-sev4'
+	};
 }
 
 /** Stable key for list selection/dedup; JSON keeps colons inside fields unambiguous. */
@@ -210,20 +225,37 @@ export interface TriageStatusMeta {
 	className: string;
 }
 
+/** Solid triage status dot/text colors shared by lists, drawers and charts. */
+export const TRIAGE_STATUS_COLORS: Record<AlertStateStatus, string> = {
+	open: '#c56a00',
+	acknowledged: '#0e5a8a',
+	closed: '#6b7b88',
+	false_positive: '#1e7a4d'
+};
+
 export function triageStatusMeta(status: string): TriageStatusMeta {
 	switch (status) {
 		case 'acknowledged':
-			return { label: '已确认', className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' };
+			return {
+				label: '已确认',
+				className: 'text-st-ack'
+			};
 		case 'closed':
-			return { label: '已关闭', className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200' };
+			return {
+				label: '已关闭',
+				className: 'text-st-closed'
+			};
 		case 'false_positive':
 			return {
 				label: '误报',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'text-st-fp'
 			};
 		case 'open':
 		default:
-			return { label: '待处理', className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200' };
+			return {
+				label: '待处理',
+				className: 'text-st-open'
+			};
 	}
 }
 

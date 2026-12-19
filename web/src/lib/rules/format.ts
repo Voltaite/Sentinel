@@ -7,7 +7,7 @@ export interface BadgeMeta {
 
 const neutral: BadgeMeta = {
 	label: '未知',
-	className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+	className: 'border border-line bg-sunken text-ink-3'
 };
 
 /** `RuleSourceView.status` values from the backend. */
@@ -16,17 +16,17 @@ export function sourceStatusMeta(status: string): BadgeMeta {
 		case 'success':
 			return {
 				label: '正常',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			};
 		case 'not-modified':
-			return { label: '未变更', className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' };
+			return { label: '未变更', className: 'border border-primary-line bg-primary-tint text-primary' };
 		case 'cached':
 			return {
 				label: '缓存回退',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 		case 'failed':
-			return { label: '失败', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+			return { label: '失败', className: 'border border-danger-line bg-danger-bg text-danger' };
 		case 'disabled':
 			return { label: '已禁用', className: neutral.className };
 		case 'unknown':
@@ -60,21 +60,21 @@ export function updateStatusMeta(status: string): BadgeMeta {
 		case 'success':
 			return {
 				label: '成功',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			};
 		case 'partial':
 			return {
 				label: '部分成功',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 		case 'failed':
-			return { label: '失败', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+			return { label: '失败', className: 'border border-danger-line bg-danger-bg text-danger' };
 		case 'error':
-			return { label: '错误', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+			return { label: '错误', className: 'border border-danger-line bg-danger-bg text-danger' };
 		case 'rolled-back':
 			return {
 				label: '已回滚',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 		default:
 			return { label: status || '未知', className: neutral.className };
@@ -85,14 +85,14 @@ export function updateStatusMeta(status: string): BadgeMeta {
 export function taskStateMeta(state: string): BadgeMeta {
 	switch (state) {
 		case 'running':
-			return { label: '进行中', className: 'bg-sky-50 text-sky-700 ring-1 ring-sky-200' };
+			return { label: '进行中', className: 'border border-primary-line bg-primary-tint text-primary' };
 		case 'success':
 			return {
 				label: '成功',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			};
 		case 'failed':
-			return { label: '失败', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+			return { label: '失败', className: 'border border-danger-line bg-danger-bg text-danger' };
 		default:
 			return { label: state || '未知', className: neutral.className };
 	}

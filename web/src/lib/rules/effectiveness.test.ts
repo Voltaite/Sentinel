@@ -62,7 +62,7 @@ describe('rule effectiveness helpers', () => {
 		expect(verdictMeta('stale').label).toBe('低频');
 		expect(verdictMeta('no_hits').label).toBe('零检出');
 		expect(verdictMeta('custom').label).toBe('custom');
-		expect(verdictMeta('no_hits').className).toContain('slate');
+		expect(verdictMeta('no_hits').className).toContain('ink');
 	});
 
 	it('scales inline daily bars and renders hover text', () => {

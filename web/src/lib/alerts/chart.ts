@@ -36,7 +36,7 @@ function seriesTooltip(points: AlertTimeseriesPoint[], params: unknown): string 
 			return `<div>${escapeHtml(p.seriesName ?? '')}：<b>${value}</b></div>`;
 		})
 		.join('');
-	return `<div style="font-size:12px"><div style="color:#64748b">${escapeHtml(header)}</div>${lines}</div>`;
+	return `<div style="font-size:12px"><div style="color:#566673">${escapeHtml(header)}</div>${lines}</div>`;
 }
 
 /**
@@ -50,10 +50,13 @@ export function buildAlertTimeseriesOption(
 	const categories = points.map((point) => formatBucketAxis(point.bucket_start, bucketSeconds));
 	return {
 		animationDuration: 250,
-		color: ['#0284c7', '#dc2626'],
+		color: ['#0e5a8a', '#b42318'],
 		tooltip: {
 			trigger: 'axis',
 			confine: true,
+			backgroundColor: '#ffffff',
+			borderColor: '#dde4e9',
+			borderWidth: 1,
 			axisPointer: { type: 'shadow' },
 			formatter: (params: unknown) => seriesTooltip(points, params)
 		},
@@ -62,7 +65,7 @@ export function buildAlertTimeseriesOption(
 			right: 0,
 			itemWidth: 10,
 			itemHeight: 8,
-			textStyle: { fontSize: 11, color: '#475569' }
+			textStyle: { fontSize: 11, color: '#36454f' }
 		},
 		grid: { left: 8, right: 8, top: 28, bottom: 8, containLabel: true },
 		xAxis: {
@@ -70,21 +73,21 @@ export function buildAlertTimeseriesOption(
 			data: categories,
 			boundaryGap: true,
 			axisTick: { show: false },
-			axisLine: { lineStyle: { color: '#cbd5e1' } },
-			axisLabel: { color: '#64748b', fontSize: 10, hideOverlap: true }
+			axisLine: { lineStyle: { color: '#dde4e9' } },
+			axisLabel: { color: '#566673', fontSize: 11, hideOverlap: true }
 		},
 		yAxis: {
 			type: 'value',
 			minInterval: 1,
-			axisLabel: { color: '#64748b', fontSize: 10 },
-			splitLine: { lineStyle: { color: '#e2e8f0', type: 'dashed' } }
+			axisLabel: { color: '#566673', fontSize: 11 },
+			splitLine: { lineStyle: { color: '#e6ebef', type: 'dashed' } }
 		},
 		series: [
 			{
 				name: '告警总数',
 				type: 'bar',
 				barMaxWidth: 18,
-				itemStyle: { color: '#93c5fd', borderRadius: [2, 2, 0, 0] },
+				itemStyle: { color: '#9fc3dc', borderRadius: [2, 2, 0, 0] },
 				data: points.map((point) => point.count)
 			},
 			{
@@ -93,8 +96,8 @@ export function buildAlertTimeseriesOption(
 				symbol: 'circle',
 				symbolSize: 4,
 				showSymbol: false,
-				lineStyle: { color: '#dc2626', width: 2 },
-				itemStyle: { color: '#dc2626' },
+				lineStyle: { color: '#b42318', width: 2 },
+				itemStyle: { color: '#b42318' },
 				data: points.map((point) => highSeverityCount(point))
 			}
 		]

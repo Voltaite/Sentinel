@@ -74,11 +74,11 @@ export function acceptedMeta(accepted: boolean): BadgeMeta {
 	return accepted
 		? {
 				label: '已接受',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			}
 		: {
 				label: '未接受',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 }
 
@@ -86,11 +86,11 @@ export function verifiedMeta(verified: boolean): BadgeMeta {
 	return verified
 		? {
 				label: '已验证',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			}
 		: {
 				label: '未验证',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 }
 
@@ -99,22 +99,22 @@ export function changeMeta(change: string): BadgeMeta {
 		case 'added':
 			return {
 				label: '新增',
-				className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+				className: 'border border-ok-line bg-ok-bg text-ok'
 			};
 		case 'removed':
 			return {
 				label: '删除',
-				className: 'bg-red-50 text-red-700 ring-1 ring-red-200'
+				className: 'border border-danger-line bg-danger-bg text-danger'
 			};
 		case 'changed':
 			return {
 				label: '变更',
-				className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+				className: 'border border-warn-line bg-warn-bg text-warn'
 			};
 		default:
 			return {
 				label: change || '未知',
-				className: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200'
+				className: 'border border-line bg-sunken text-ink-3'
 			};
 	}
 }

@@ -1,14 +1,14 @@
-import type { DashboardWorkbench, SankeyNode } from '../api/client';
-import { eventTypeLabel } from '../alerts/format';
+import type { AlertStateStatus, DashboardWorkbench, SankeyNode } from '../api/client';
+import { eventTypeLabel, TRIAGE_STATUS_COLORS } from '../alerts/format';
 import { formatShanghaiTimeParts, formatTimestamp } from '../utils/format';
 
 export const STATUS_ORDER = ['open', 'acknowledged', 'closed', 'false_positive'] as const;
 
-const STATUS_META: Record<string, { label: string; color: string }> = {
-	open: { label: '待处理', color: '#f59e0b' },
-	acknowledged: { label: '已确认', color: '#0284c7' },
-	closed: { label: '已关闭', color: '#64748b' },
-	false_positive: { label: '误报', color: '#10b981' }
+const STATUS_META: Record<AlertStateStatus, { label: string; color: string }> = {
+	open: { label: '待处理', color: TRIAGE_STATUS_COLORS.open },
+	acknowledged: { label: '已确认', color: TRIAGE_STATUS_COLORS.acknowledged },
+	closed: { label: '已关闭', color: TRIAGE_STATUS_COLORS.closed },
+	false_positive: { label: '误报', color: TRIAGE_STATUS_COLORS.false_positive }
 };
 
 export interface StatusSegment {
@@ -108,13 +108,13 @@ export function changeRateTone(rate: number | null | undefined): ChangeTone {
 export function changeRateClass(rate: number | null | undefined): string {
 	switch (changeRateTone(rate)) {
 		case 'up':
-			return 'text-red-600';
+			return 'text-danger';
 		case 'down':
-			return 'text-emerald-600';
+			return 'text-ok';
 		case 'flat':
-			return 'text-slate-500';
+			return 'text-ink-3';
 		default:
-			return 'text-slate-400';
+			return 'text-ink-4';
 	}
 }
 

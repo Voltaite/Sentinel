@@ -71,33 +71,33 @@ export function sensorHealth(status: {
 	) {
 		return {
 			state: 'degraded',
-			badge: { label: '降级', className: 'bg-red-50 text-red-700 ring-1 ring-red-200' }
+			badge: { label: '降级', className: 'border border-danger-line bg-danger-bg text-danger' }
 		};
 	}
 	if (!status.capture.eve_connected) {
 		return {
 			state: 'attention',
-			badge: { label: 'EVE 未连接', className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200' }
+			badge: { label: 'EVE 未连接', className: 'border border-warn-line bg-warn-bg text-warn' }
 		};
 	}
 	return {
 		state: 'healthy',
-		badge: { label: '健康', className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' }
+		badge: { label: '健康', className: 'border border-ok-line bg-ok-bg text-ok' }
 	};
 }
 
 export function okBadge(ok: boolean, okLabel = '正常', badLabel = '降级'): BadgeMeta {
 	if (ok) {
-		return { label: okLabel, className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' };
+		return { label: okLabel, className: 'border border-ok-line bg-ok-bg text-ok' };
 	}
-	return { label: badLabel, className: 'bg-red-50 text-red-700 ring-1 ring-red-200' };
+	return { label: badLabel, className: 'border border-danger-line bg-danger-bg text-danger' };
 }
 
 export function yesNoBadge(ok: boolean, yesLabel = '已连接', noLabel = '未连接'): BadgeMeta {
 	if (ok) {
-		return { label: yesLabel, className: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' };
+		return { label: yesLabel, className: 'border border-ok-line bg-ok-bg text-ok' };
 	}
-	return { label: noLabel, className: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200' };
+	return { label: noLabel, className: 'border border-warn-line bg-warn-bg text-warn' };
 }
 
 /** Ratio numerator/denominator, or null when the denominator is not positive. */
