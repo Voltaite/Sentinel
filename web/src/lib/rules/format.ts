@@ -50,6 +50,7 @@ export function sourceStatusMeta(status: string): BadgeMeta {
  */
 export function sourceLicenseLabel(name: string): string {
 	if (name === 'et/open') return 'ET Open：BSD/GPLv2 混合（按规则文件头部）';
+	if (name === 'ipsum') return 'Unlicense（公共领域）';
 	if (
 		name === 'abuse.ch/sslbl-cert' ||
 		name === 'abuse.ch/feodotracker' ||
@@ -63,6 +64,22 @@ export function sourceLicenseLabel(name: string): string {
 	if (name.startsWith('abuse.ch/')) return 'abuse.ch Terms of Use';
 	if (name === 'local') return '本地自定义规则';
 	return '未标注';
+}
+
+/** Human label for `RuleSourceView.format` / `SettingsRuleSource.format`. */
+export function sourceFormatLabel(format: string): string {
+	switch (format) {
+		case 'rules':
+			return 'Suricata 规则';
+		case 'tar.gz':
+			return '规则归档 (tar.gz)';
+		case 'feodo-csv':
+			return 'Feodo CSV';
+		case 'ip-list':
+			return 'IP/CIDR 列表';
+		default:
+			return format || '未知';
+	}
 }
 
 /** `RuleUpdateView.status` values from the backend. */

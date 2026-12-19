@@ -6,6 +6,7 @@ import {
 	ruleActionErrorMessage,
 	rulesReadOnlyReason,
 	shouldPollRules,
+	sourceFormatLabel,
 	sourceLicenseLabel,
 	sourceStatusMeta,
 	taskKindLabel,
@@ -64,7 +65,17 @@ describe('rule status mapping', () => {
 		expect(sourceLicenseLabel('abuse.ch/threatfox')).not.toContain('CC0');
 		expect(sourceLicenseLabel('abuse.ch/other')).toBe('abuse.ch Terms of Use');
 		expect(sourceLicenseLabel('local')).toBe('本地自定义规则');
+		expect(sourceLicenseLabel('ipsum')).toBe('Unlicense（公共领域）');
 		expect(sourceLicenseLabel('custom')).toBe('未标注');
+	});
+
+	it('maps configured source formats to labels and passes unknown values through', () => {
+		expect(sourceFormatLabel('rules')).toBe('Suricata 规则');
+		expect(sourceFormatLabel('tar.gz')).toBe('规则归档 (tar.gz)');
+		expect(sourceFormatLabel('feodo-csv')).toBe('Feodo CSV');
+		expect(sourceFormatLabel('ip-list')).toBe('IP/CIDR 列表');
+		expect(sourceFormatLabel('future-format')).toBe('future-format');
+		expect(sourceFormatLabel('')).toBe('未知');
 	});
 
 	it('maps update and task states and task kinds', () => {
