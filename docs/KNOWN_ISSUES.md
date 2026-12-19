@@ -68,19 +68,71 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **后续阶段**：如需要完整 CycloneDX 依赖图，可引入 `cargo-cyclonedx`/
   `cyclonedx-npm` 或扩展 `scripts/sbom.py` 输出传递边（P5/后续增强）。
 
-### 1.4 规则源许可与 URLhaus 旧表述（限制）
+### 1.4 规则源许可、abuse.ch 导出与默认源调整（限制）
 
 - **现状**：`docs/PLAN.md` §6.3/§9 仍写 abuse.ch 为 CC0-1.0（PLAN 原文保留不改）；
-  实际 `abuse.ch/urlhaus` 已改为 abuse.ch Terms of Use（公平使用，商业使用可能需
-  订阅），代码/UI/`THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/`deploy/rules/LICENSES.md`
-  已按现行条款展示与记录；URLhaus 旧导出 URL 自 2026-10-21 起返回 410。
-- **影响**：商业部署若使用 URLhaus 规则需自行确认 Spamhaus/abuse.ch 订阅要求；
-  默认 URLhaus 源会持续 410 并触发第三次失败告警（整轮仍可用其他源）。
-- **规避**：商用评估后禁用或替换 URLhaus 源/提供 Auth-Key；分发已下载规则集时
-  附带 ET Open 上游许可与 abuse.ch 来源说明（`THIRD_PARTY.md` §4/§6）。
-- **后续阶段**：P5 已按现行条款在代码/UI/`THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/
-  规则页/页脚展示并记录复核；URLhaus 订阅/替换/禁用策略与许可确认仍待用户在验收
-  时拍板（`docs/P5_ACCEPTANCE.md` §8.3），必要时更新 PLAN 决策记录（P5 不改
+  实际 `abuse.ch/urlhaus` 与 `abuse.ch/threatfox` 按 abuse.ch Terms of Use
+  （2025-11-04 生效、2026-10-21 更新；公平使用/用量限制，商业使用可能需 Spamhaus
+  付费订阅，不是 CC0-1.0），`abuse.ch/sslbl-cert`（以及 Feodo/SSLBL/YARAify）
+  为 CC0-1.0；ClickHouse `rule_sources.license` 写入固定字符串：`et/open` →
+  `mixed GPLv2/BSD`，`abuse.ch/sslbl-cert`（及旧 `abuse.ch/feodotracker`/
+  `abuse.ch/sslbl-ja3`）→ `CC0-1.0`，`abuse.ch/urlhaus` 与
+  `abuse.ch/threatfox` → `abuse.ch Terms of Use (commercial use may require
+  subscription)`。旧 URLhaus 导出
+  `https://urlhaus.abuse.ch/downloads/rules/`、`/downloads/suricata/` 自
+  2026-10-21 起返回 HTTP 410，旧 ThreatFox `/downloads/` 也 410；abuse.ch 所有
+  v2 文件导出要求 Auth-Key 放在 URL 路径中（`/v2/files/exports/{auth_key}/{file}`），
+  默认规则源改用 `{auth_key}` 模板并由“设置 → 规则调度”write-only 配置 Auth-Key。
+  默认列表已调整为 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、
+  `abuse.ch/urlhaus`（均 enabled）；`abuse.ch/feodotracker` 数据集为空（官方 FAQ
+  说明已空，CSV 头 2026-03-04 仅 5 条）与 `abuse.ch/sslbl-ja3`（ja3_fingerprints
+  头停在 2021-08-03，97 条）已移除默认地位，`feodo-csv` 解析器保留供旧配置兼容。
+- **已知疑点**：`abuse.ch/sslbl-cert` 的 `sslblacklist_tls_cert.rules` 文件头
+  `Last updated: 2026-10-21`，而 `sslblacklist.csv` 头更新到 2026-12-02
+  （11,413 条），rules 可能滞后约 6 周、原因未核实；旧语法 `sslblacklist.rules`
+  （`tls.fingerprint`）与新文件不要同时加载。
+- **影响**：商业部署使用 ThreatFox/URLhaus 需自行确认 Spamhaus/abuse.ch 订阅
+  要求；社区主机导出（urlhaus-api/threatfox-api）有每日下载字节限额，超限返回
+  HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，
+  含部分下载）。ThreatFox 规则约 29–38 MB、URLhaus 约 58–60 MB（第三方报告，未用
+  有效 key 实测），单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB），
+  下载超时默认 75 分钟、每轮更新总预算 3 小时、`rules.check_timeout_ms` 默认
+  900000（15 分钟）、`rules.min_rules_ratio` 默认 0.5（以配置/代码为准）。
+  2026-12-19 实测：到 abuse.ch/ET Open 约 15–36 KiB/s，58 MiB 最慢约 68 分钟、
+  整轮最慢约 128 分钟、合成 142.6 MB 候选 `suricata -T` 537s；60 MB 合成规则
+  解析约 0.8s、整轮峰值内存约 1–2 GiB（含 `suricata -T` 最大约 2.5 GiB），
+  29–60 MB 文件现有流程可行。下载源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松
+  解析：畸形行跳过并在日志 warning 计数（最多保留前 3 条行错误，日志展示首条
+  并脱敏），header 含非 ASCII 视为畸形行，`|xx|` 转义/CRLF/空行注释正常处理，
+  有效规则保留；本地 `overrides_dir` 仍严格解析。ThreatFox/URLhaus 在 429 或失败
+  时因 `rules.min_rules_ratio`（默认 0.5）可能整轮保留 last good，不承诺自动部分
+  更新，空 payload 或全部行畸形仍视为失败并回退 last good。带 `{auth_key}` 的源
+  未配置 Auth-Key 时合法：单个源更新时跳过（状态 `needs_auth_key`，不发请求，
+  不计该源连续失败、不触发该源失败告警，不用 last good 回退），需在“设置 →
+  规则调度”的“规则源 Auth-Key”配置后 apply 并重启 `sentinel serve`
+  （`rules.sources` 非热更新）。迁移注意项：旧显式配置若写了
+  `rules.check_timeout_ms = 120000`，需改为 `900000` 或删键取新默认（15 分钟）；
+  若配置中只有占位符源且都未配置 Auth-Key（无 key 源被移除/禁用），整轮更新会
+  明确失败（`no source produced rules: enabled sources require an Auth-Key...`）并
+  保留 last good，全局失败计数与第三次失败告警照常记录；默认含 ET Open/SSLBL
+  证书源时不会触发该边界。
+  - 风险补充：规则源真实下载受慢链路/abuse.ch 429 影响；`rules.max_failed_rules`
+    默认 0 时，若真实 ThreatFox/URLhaus 含被 `suricata -T` 拒绝的规则会令整轮
+    失败（可按需调高）；ThreatFox/URLhaus 真实 38 MB/58 MB 文件无有效 key 未实测；
+    SSLBL rules 滞后疑点保持“未核实”。
+- **规避**：在 <https://auth.abuse.ch/> 免费注册 Auth-Key 并在“设置 → 规则调度”
+  的“规则源 Auth-Key”配置；旧 URLhaus 410 地址必须替换；旧配置若把 key 直接写进
+  URL（无 `{auth_key}` 占位符），展示/清洗会在 URL 的 path/query 内把已配置 key
+  字面值替换为 `***`（带 `{auth_key}` 模板的 URL 原样保留，不做字面遮盖），应
+  迁移到 `{auth_key}` 模板。显式
+  `[[rules.sources]]` 配置不会自动变更，需按 `UPGRADE.md` 迁移；settings applied
+  配置（SQLite `config_versions` 覆盖启动时 TOML）需经设置页导入/apply 更新后重启。
+  商用评估后确认订阅或替换/禁用对应源；分发已下载规则集时附带 ET Open 上游许可
+  与 abuse.ch/Spamhaus 来源说明（`THIRD_PARTY.md` §4/§6）；未经许可不得用数据
+  训练 AI 模型。
+- **后续阶段**：默认源、许可、`needs_auth_key` 行为与 v2 URL 模板已在代码/配置/
+  UI/`THIRD_PARTY.md`/`deploy/rules/LICENSES.md` 记录；商业使用/订阅策略与
+  SSLBL rules 滞后原因仍待用户/上游确认，必要时更新 PLAN 决策记录（P5 不改
   `docs/PLAN.md`）。
 
 ### 1.5 许可证与发布签名（限制）
@@ -654,7 +706,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 - **现状**：
   - 设置页版本历史无翻页、单次最多 `limit=500`；导入 TOML 字节数本地按 trim 后
-    估算（后端校验原始请求体）；PATCH 不包含规则源，GET 不返回 bootstrap 字段；
+    估算（后端校验原始请求体）；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态
+    字段 `rule_source_auth_keys`），GET 不返回 bootstrap 字段；
     本地校验只是前置提示，后端配置校验是最终裁决；
   - `svelte-check` 保留 `AlertDrawer.svelte` 的 2 个 `state_referenced_locally`
     警告（有意重挂载行为）；
@@ -758,8 +811,13 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 6.2 规则/资产/通知的已知限制（限制）
 
 - 规则源失败第三次告警内存去重（重启重复发）；规则 `flock` 需本地文件系统；
-  `rules.status.json` 状态快照而非历史（历史看 `rule_updates`）；URLhaus 旧 URL
-  410。
+  `rules.status.json` 状态快照而非历史（历史看 `rule_updates`）；旧 URLhaus/
+  ThreatFox 导出 410（v2 用 `{auth_key}` URL 路径模板），未配置 Auth-Key 的源
+  以 `needs_auth_key` 跳过且不计失败；ThreatFox/URLhaus 导出超每日字节限额返回
+  429，可能整轮保留 last good；下载源畸形行跳过并 warning 计数（本地覆盖严格
+  解析），空或全畸形仍失败回退；`max_failed_rules` 默认 0 时真实大源若含被
+  `suricata -T` 拒绝的规则会整轮失败（可调，见 §1.4）；SSLBL 证书 rules 可能
+  滞后（见 §1.4）。
 - syslog 外发仅 live 插入路径（重放/spool 重试不外发，at-most-once）；队列满丢弃
   计 `syslog_dropped`、发送失败计 `syslog_send_failures`；已确认/已关闭 triage
   状态不过滤外发（抑制过滤已实现但不看 triage 状态）。抑制扩展为

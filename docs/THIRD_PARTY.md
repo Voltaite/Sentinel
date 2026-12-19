@@ -66,19 +66,26 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
 
 | 来源/组件 | 许可 | 归属与分发要求 |
 |---|---|---|
-| ET Open（`et/open`，<https://rules.emergingthreats.net/open/>） | **混合许可**：部分规则 GPLv2、部分 BSD，逐条以规则文件头部为准（参见 ET 官方 FAQ <https://community.emergingthreats.net/t/frequently-asked-questions/56>） | 规则由部署方运行时下载，仓库不包含规则本体。UI `/rules` 规则源页显示“ET Open：BSD/GPLv2 混合（按规则文件头部）”；后端 `rules::source::license_for` 写入 `rule_sources.license = "mixed GPLv2/BSD"`。Sentinel 解包时忽略上游归档内的许可文件，**分发已下载规则集时必须从最新上游归档附带许可文件/说明原文与归属**。 |
-| abuse.ch Feodo Tracker / SSLBL JA3（`abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`） | CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>；<https://creativecommons.org/publicdomain/zero/1.0/>） | 运行时下载；仓库不包含规则内容。UI 显示 `CC0-1.0`，后端 `license_for` 返回 `CC0-1.0`。 |
-| abuse.ch URLhaus（`abuse.ch/urlhaus`） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，**不是 CC0-1.0**）：§3 为公平使用/非商业原则，§4.1 规定商业或营利使用可能需要付费订阅（由 Spamhaus 管理） | 运行时下载；仓库不包含规则内容。UI 显示“abuse.ch Terms of Use（公平使用；商业使用可能需订阅）”，后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；商业部署按 abuse.ch 条款自行确认订阅要求。 |
+| ET Open（`et/open`，<https://rules.emergingthreats.net/open/>） | **混合许可**：部分规则 GPLv2、部分 BSD，逐条以规则文件头部为准（参见 ET 官方 FAQ <https://community.emergingthreats.net/t/frequently-asked-questions/56>） | 规则由部署方运行时下载，仓库不包含规则本体（每日更新，已含 `emerging-ja3.rules`、`threatview_CS_c2.rules` 等，不含 URLhaus/ThreatFox 规则文件）。UI `/rules` 规则源页显示“ET Open：BSD/GPLv2 混合（按规则文件头部）”；后端 `rules::source::license_for` 写入 `rule_sources.license = "mixed GPLv2/BSD"`。Sentinel 解包时忽略上游归档内的许可文件，**分发已下载规则集时必须从最新上游归档附带许可文件/说明原文与归属**。 |
+| abuse.ch SSLBL 证书黑名单（`abuse.ch/sslbl-cert`，<https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules>） | CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>；<https://creativecommons.org/publicdomain/zero/1.0/>） | 运行时下载；仓库不包含规则内容。UI 显示 `CC0-1.0`，后端 `license_for` 返回 `CC0-1.0`。无 Auth-Key；Suricata ≥4.1.0 语法 `tls_cert_fingerprint`，不要与旧语法 `sslblacklist.rules` 同时加载。 |
+| abuse.ch ThreatFox（`abuse.ch/threatfox`，<https://threatfox.abuse.ch/>） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21 更新；**不是 CC0-1.0**）：平台免费但受公平使用/用量限制，非营利/非商用可访问，超出限额可能限流（账号可被临时限制最长 72 小时）；§4.1 公司/商业用途可能需要 Spamhaus 付费订阅（<https://www.spamhaus.com/data-access/abusech-api/>）；社区主机导出（threatfox-api）有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分下载） | 运行时通过 v2 URL 路径 Auth-Key 下载（URL 模板 `{auth_key}`）；仓库不包含规则内容。UI 显示 abuse.ch Terms of Use（公平使用；商业使用可能需订阅），后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；需注明来源（abuse.ch/Spamhaus 署名），未经许可不得用数据训练 AI 模型；商业部署按 abuse.ch 条款自行确认订阅要求。 |
+| abuse.ch URLhaus（`abuse.ch/urlhaus`，<https://urlhaus.abuse.ch/>） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21 更新；**不是 CC0-1.0**）：§3 为公平使用/非商业原则，§4.1 规定商业或营利使用可能需要付费订阅（由 Spamhaus 管理）；社区主机导出（urlhaus-api）有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分下载） | 运行时通过 v2 URL 路径 Auth-Key 下载（URL 模板 `{auth_key}`）；仓库不包含规则内容。UI 显示“abuse.ch Terms of Use（公平使用；商业使用可能需订阅）”，后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；需注明来源（abuse.ch/Spamhaus 署名），未经许可不得用数据训练 AI 模型；商业部署按 abuse.ch 条款自行确认订阅要求。 |
 | 本地自定义规则（`local`） | 由部署方自行确定 | 放在 `rules.overrides_dir` 的 `*.rules`；仓库只含占位 `deploy/suricata/rules/sentinel.rules`（Apache-2.0）。 |
 | Suricata（外部进程） | GPLv2+（<https://suricata.io/>） | Sentinel 不链接也不内嵌 Suricata，通过 EVE socket / command socket 与其交互；仓库不含 Suricata 源码或二进制。若交付介质同时打包 Suricata，需按 GPLv2 附带许可证与源码获取方式（PLAN.md §15 风险表）。`deploy/suricata/*.yaml.tmpl` 与 `deploy/systemd/*` 为 Sentinel 配置模板，随 Sentinel 以 Apache-2.0 发布。 |
 
 规则目录的部署说明另见 `deploy/rules/LICENSES.md` 与 `deploy/rules/README.md`。
 
 > 注：`docs/PLAN.md` §6.3/§9 中“abuse.ch 为 CC0-1.0”是旧表述。自 abuse.ch
-> Terms of Use 更新后，URLhaus 不再适用 CC0-1.0，须按上方表格的 abuse.ch
-> Terms of Use（公平使用，商业/营利使用可能需订阅）处理；Feodo Tracker 与
-> SSLBL JA3 当前条款仍为 CC0-1.0。PLAN 原文保留不改，以本文和
-> `docs/SUPPLY_CHAIN.md` 的现行评估为准。
+> Terms of Use 更新后，URLhaus 与 ThreatFox 不适用 CC0-1.0，须按上方表格的
+> abuse.ch Terms of Use（公平使用/用量限制，商业/营利使用可能需 Spamhaus 付费
+> 订阅，社区主机导出有每日下载字节限额）处理；Feodo Tracker、SSLBL 证书与
+> SSLBL JA3 当前条款仍为 CC0-1.0（Feodo/SSLBL/YARAify 目前商用非商用均免费
+> 无限制）。默认规则源已改为 `et/open`、`abuse.ch/sslbl-cert`、
+> `abuse.ch/threatfox`、`abuse.ch/urlhaus`；旧的 `abuse.ch/feodotracker`
+> （数据集为空，CSV 头 2026-03-04 仅 5 条）与 `abuse.ch/sslbl-ja3`（头停在
+> 2021-08-03，97 条）已从默认列表移除，如作为自定义源使用其历史许可仍为
+> CC0-1.0，`feodo-csv` 格式解析器保留兼容。PLAN 原文保留不改，以本文、
+> `deploy/rules/LICENSES.md` 与 `docs/SUPPLY_CHAIN.md` 的现行评估为准。
 
 ## 5. GeoIP 数据
 
@@ -106,7 +113,8 @@ Sentinel 的处理：
 1. 根 `LICENSE`（Apache-2.0）与 `docs/THIRD_PARTY.md`；
 2. `docs/sbom/sentinel-sbom.cdx.json`；
 3. `deploy/rules/LICENSES.md`（若附带规则包，另加上游 ET Open 归档内的
-   许可文件原文与 abuse.ch 来源说明）；
+   许可文件原文与 abuse.ch/Spamhaus 来源说明，并保留 abuse.ch Terms of Use
+   的商业使用/限额与署名条款说明）；
 4. 若附带 Suricata 二进制/源码：其 GPLv2 许可证与源码获取说明；
 5. 若附带 GeoIP 数据库：对应来源的许可文本/链接；WebUI 页脚保留 DB-IP
    链接或 MaxMind 署名。
@@ -121,3 +129,12 @@ Sentinel 的处理：
   `config/sentinel.example.toml` 默认规则源与 GeoIP 注释、WebUI 规则源页
   与全局页脚；`cargo deny check licenses`、`pnpm audit --prod` 结果见
   `docs/SUPPLY_CHAIN.md`。
+- 2026-12-19：默认规则源调整为 `et/open`、`abuse.ch/sslbl-cert`、
+  `abuse.ch/threatfox`、`abuse.ch/urlhaus`（后两者为 v2 URL 路径 Auth-Key，
+  `{auth_key}` 模板）；`rule_sources.license` 写入固定字符串：`et/open` →
+  `mixed GPLv2/BSD`，SSLBL 证书源（及旧 `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3`）
+  → `CC0-1.0`，ThreatFox/URLhaus → `abuse.ch Terms of Use (commercial use may
+  require subscription)`（公平使用/每日导出字节限额，商业用途可能需要
+  Spamhaus 付费订阅），旧源退出默认列表但 `feodo-csv` 解析器保留；详见
+  `deploy/rules/LICENSES.md`、
+  `deploy/rules/README.md` 与 `config/sentinel.example.toml`。

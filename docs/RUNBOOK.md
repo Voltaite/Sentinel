@@ -58,8 +58,19 @@ journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | ta
   `max-files` 轮转，默认 32），`off` 模式不启动 PCAP 提取/留存。`disks` 同时采样
   data_dir、flows_dir 与解析后的 ring 目录。
 - 规则源：`sentinel rules status` 与 `/rules` 页看 `last_update`、
-  `consecutive_failures`、`next_retry`、`last_error`；URLhaus 旧地址 410 时需
-  提供带 Auth-Key 的导出来源或禁用该源。
+  `consecutive_failures`、`next_retry`、`last_error`。状态 `needs_auth_key`
+  （界面“需要 Auth-Key”）表示 `{auth_key}` 模板源未配置 Auth-Key：更新跳过该源，
+  不发请求、不计该源失败也不触发该源告警；在“设置 → 规则调度”的“规则源
+  Auth-Key”配置并 apply 后需重启 `sentinel serve` 生效。旧 URLhaus（`/downloads/rules/`、`/downloads/suricata/`）
+  与旧 ThreatFox `/downloads/` 自 2026-10-21 起 410，需改用
+  `https://.../v2/files/exports/{auth_key}/...` 模板（Auth-Key 在
+  <https://auth.abuse.ch/> 免费注册）；出现 HTTP 429 表示超每日下载字节限额
+  （带 `Retry-After`，重置 00:00 UTC，同一文件每日上限约为文件大小 4 倍），
+  等次日重置或检查调度频率；ThreatFox/URLhaus 因 `min_rules_ratio` 或失败可能
+  整轮保留 last good。下载源畸形行跳过并 warning 计数（本地覆盖严格解析），空
+  或全畸形仍失败回退；`max_failed_rules` 默认 0 时真实大源若含被 `suricata -T`
+  拒绝的规则会整轮失败（可调），下载超时 75 分钟/每轮更新预算 3 小时，详见
+  `deploy/rules/README.md`。
 - GeoIP：`sentinel geoip show` 看数据库是否过期（默认 45 天告警）。
 
 ## 2. 启动、停止与重启
@@ -75,8 +86,10 @@ sudo systemctl disable --now sentinel.service
 - 升级/备份脚本只操作 Sentinel，不停止 Suricata 和 ClickHouse。需要停写做严格
   一致性备份时，先 `systemctl stop sentinel`，或安排低写入窗口。
 - 重启会重新加载 applied 配置；bootstrap 键（`paths.*`、`bind`、`sqlite.path`、
-  `suricata.*` 等）只能在配置文件中修改后重启生效。Suricata 单元与 drop-in 修改
-  后执行 `sudo systemctl daemon-reload`。
+  `suricata.*` 等）只能在配置文件中修改后重启生效。`rules.sources`（含规则源
+  URL、启停与 Auth-Key）不是热更新字段：设置页 apply 后按 `needs_restart` 提示
+  重启 `sentinel serve` 才生效；修改配置文件后同样需要重启。Suricata 单元与
+  drop-in 修改后执行 `sudo systemctl daemon-reload`。
 - `require_auth=false` 仅本地开发使用，生产保持 `true`；`sentinel serve` 启动日志
   会给出 warn 提示。
 - 检查运行中配置：`curl -fsS http://127.0.0.1:8080/api/v1/settings`（admin）或
@@ -429,10 +442,20 @@ flows/ring 目录读取失败或 symlink/重叠危险路径会在统计与日志
 
 若 ClickHouse 鉴权失败：核对 `/etc/sentinel/sentinel.toml`（或 settings applied
 配置）与 `secrets/active/storage-clickhouse-password`（secret 文件名由键
-`storage.clickhouse.password` 按 slug 规则转换，规则源 `auth_key` 同理）；
-`sentinel sensor status` 会给出脱敏错误分类（authentication/connection/schema/
-timeout/query）。SQLite
+`storage.clickhouse.password` 按 slug 规则转换，规则源 `auth_key` 的
+`rules.sources.<name>.auth_key` 同理）；`sentinel sensor status` 会给出脱敏错误
+分类（authentication/connection/schema/timeout/query）。SQLite
 `-wal` 缺失 `-shm` 或只有 `-shm` 时会降级回退，不创建 sidecar。
+
+规则源 Auth-Key 排查：在“设置 → 规则调度”的“规则源 Auth-Key”或 secret store 配置（write-only，
+不回显，不写入 TOML/版本/导出/日志/状态/manifest/ClickHouse）；GET `/api/v1/settings`
+只返回 `rule_sources[].auth_key_configured`，URL 保留 `{auth_key}` 模板字面。
+配置后需 apply 并重启 `sentinel serve`（`rules.sources` 非热更新），再用
+`sentinel rules status`/`/rules` 确认不再是 `needs_auth_key`。占位符模式下 key
+须为路径安全字符（ASCII 字母数字与 `-._~`）；若旧配置把 key 直接写在 URL（无
+占位符），展示/清洗会在 URL 的 path/query 内用 `***` 替换该已配置字面值（带
+`{auth_key}` 模板的 URL 原样保留），应迁移为 `{auth_key}` 模板；URL query
+含 `auth/key/token/secret/password/sig` 等敏感参数仍会被拒绝。
 
 ### 6.4 告警签名仍显示英文 / 分类未中文
 

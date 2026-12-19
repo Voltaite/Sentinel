@@ -62,8 +62,16 @@
   勿重定向/采集 stdout 到持久日志，安装后立即用
   `sentinel --config /etc/sentinel/sentinel.toml user passwd admin` 改密
   （见 `docs/INSTALL.md:147-149` 与 `docs/KNOWN_ISSUES.md` §2.1）；口令不写入
-  命令行参数、持久日志、证据目录或提交记录。规则源 `auth_key` 通过独立配置字段
-  发送 `Auth-Key` 请求头，不进入 URL/日志/状态文件。
+  命令行参数、持久日志、证据目录或提交记录。规则源 `auth_key` 支持两种模式：
+  URL 带 `{auth_key}` 占位符时只在请求时于内存展开（展示与持久化 URL 保留模板
+  字面），无占位符旧用法仍作为 `Auth-Key` 请求头发送（仅同 origin）；key 在
+  “设置 → 规则调度”的“规则源 Auth-Key”密码框或 secret store `rules.sources.<name>.auth_key` 中
+  write-only 配置，不进入生成的 TOML/版本/导出/API/日志/状态文件/manifest/
+  ClickHouse，也不回显；`rules.sources` 非热更新，apply 后需重启 `sentinel serve`。
+  `auth_key` 两种模式都拒绝 `{`/`}`；占位符模式还须为路径安全字符（ASCII 字母
+  数字与 `-._~`）且不能是 `.`/`..`，旧 header key 含花括号需更换；旧配置把 key
+  直接写进 URL（无 `{auth_key}` 占位符）时展示/清洗会在 path/query 内把已配置
+  key 字面值替换为 `***`，带 `{auth_key}` 模板的 URL 原样保留，应迁移到占位符。
 
 ### 3.2 路径、服务与日志
 
@@ -134,7 +142,7 @@
 |---|---|---|---|
 | 1 | 架构与数据流 | 45 分钟 / 讲授 + 架构图 | SPAN → Suricata（EVE socket + PCAP ring）→ Sentinel 常驻管线（spool/背压）→ ClickHouse → API/WebUI/syslog；组件边界与单传感器假设 |
 | 2 | 日常巡检与告警 triage | 60 分钟 / 演示 + 动手 | `doctor` 0 fail、`sensor status` 告警与指标、journald、Suricata 丢事件日志；`/alerts` 筛选/详情/关联/时间线、确认/关闭/误报/备注/抑制、角色权限与审计 |
-| 3 | 规则更新与回滚 | 45 分钟 / 演示 | 四源配置与许可（ET Open/Feodo/URLhaus/SSLBL）、`rules update --check`/`update`/`rollback`、`suricata -T` 与 reload/stats、坏规则/失败回退、URLhaus 410 与 `auth_key`；`/rules` 页与 CLI/CH 核对 |
+| 3 | 规则更新与回滚 | 45 分钟 / 演示 | 默认四源与许可（ET Open、SSLBL 证书 CC0、ThreatFox/URLhaus abuse.ch Terms）、`rules update --check`/`update`/`rollback`、`suricata -T` 与 reload/stats、坏规则/失败回退、abuse.ch v2 路径 `{auth_key}` 模板与“设置 → 规则调度”Auth-Key（apply/重启、`needs_auth_key` 跳过）、旧导出 410 与 429 限额；`/rules` 页与 CLI/CH 核对 |
 | 4 | 配置 apply 与回滚 | 45 分钟 / 演示 + 动手 | `/settings` 草稿/diff/apply/版本/回滚/导入导出、5 个生成文件、`needs_restart`、secret 脱敏、bootstrap 键；`config check`/`config export` 与审计 |
 | 5 | PCAP 与隐私边界 | 30 分钟 / 讲授 + 演示 | PCAP 提取/下载/retention、`0700`/`0600` 权限与 RBAC/审计、`pcap.path`、敏感数据与证据脱敏/访问控制；外发 syslog 内容与 at-most-once 边界 |
 | 6 | 备份与恢复 | 45 分钟 / 演示 + 演练 | `backups.allowed_path`/暂存目录权限、严格一致性备份与 `--allow-concurrent-writes`、`backup verify`、`restore.sh --force`、季度恢复演练、备份不加密不签名与介质控制 |
@@ -166,9 +174,12 @@
 - **供应链与许可**：3 条 Rust unmaintained（`chrono 0.4.46`、
   `chrono-tz 0.10.4`、`rustls-pemfile 2.2.0`，无可用修复）与 dev 工具链
   `@sveltejs/kit 2.70.4` 正式豁免 `G4-DEV-SVELTEKIT-2.70.4`（`--strict` 预期
-  失败以保持可见）；SBOM 依赖图仅直接依赖边、npm 仅 linux-x64；URLhaus 适用
-  abuse.ch Terms of Use（商业使用可能需订阅/替换/禁用）；GeoIP 不打包不自动
-  下载，需遵守 MaxMind/DB-IP 署名与许可；PLAN 旧 CC0 表述已注明过时。
+  失败以保持可见）；SBOM 依赖图仅直接依赖边、npm 仅 linux-x64；ThreatFox 与
+  URLhaus 适用 abuse.ch Terms of Use（公平使用/每日导出字节限额、商业使用可能
+  需 Spamhaus 付费订阅/替换/禁用），SSLBL 证书（及 Feodo/SSLBL/YARAify）为
+  CC0-1.0；默认源已移除 Feodo/SSLBL JA3（`feodo-csv` 解析器保留），SSLBL 证书
+  rules 可能滞后（文件头 2026-10-21 对 CSV 2026-12-02，原因未核实）；GeoIP 不
+  打包不自动下载，需遵守 MaxMind/DB-IP 署名与许可；PLAN 旧 CC0 表述已注明过时。
 - **产品/功能边界**：WebUI 已新增 `/flows`、`/events`、统一检索与告警研判增强
   （状态筛选/列表合并状态、批量处置、5 分钟时序、JSON 导出与轻量脱敏 raw 接口）；
   仍存在 WebUI 未消费 P4 新传感器字段、大 u64 number 精度限制、规则页版本历史/
