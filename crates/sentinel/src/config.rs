@@ -1300,7 +1300,7 @@ impl Default for RuleSourceConfig {
     }
 }
 
-/// The four supported payload shapes.
+/// The supported payload shapes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuleSourceFormat {
@@ -1313,6 +1313,10 @@ pub enum RuleSourceFormat {
     /// Feodo Tracker CSV export (`first_seen,dst_ip,dst_port,...`), converted
     /// to `alert ip` rules with generated, stable SIDs.
     FeodoCsv,
+    /// Plain IPv4/CIDR list (for example IPsum levels), converted to
+    /// `alert ip` rules with generated, stable SIDs. At most one source may
+    /// use this format because all such rules share one SID range.
+    IpList,
 }
 
 impl RuleSourceFormat {
@@ -1323,6 +1327,7 @@ impl RuleSourceFormat {
             RuleSourceFormat::Rules => "rules",
             RuleSourceFormat::TarGz => "tar.gz",
             RuleSourceFormat::FeodoCsv => "feodo-csv",
+            RuleSourceFormat::IpList => "ip-list",
         }
     }
 }
@@ -1864,7 +1869,23 @@ impl Config {
         }
         let mut seen_sources = std::collections::HashSet::new();
         let mut seen_slugs = std::collections::HashSet::new();
+        let mut ip_list_sources = 0usize;
         for (index, source) in self.rules.sources.iter().enumerate() {
+            if source.format == RuleSourceFormat::IpList {
+                ip_list_sources += 1;
+                if ip_list_sources > 1 {
+                    let sid_base = crate::rules::source::IP_LIST_SID_BASE;
+                    let sid_end = sid_base + crate::rules::source::IP_LIST_MAX_ENTRIES as u32 - 1;
+                    problems.push(format!(
+                        "rules.sources[{index}].format: at most one source may use format \"ip-list\" because generated rules share the SID range {sid_base}..={sid_end}"
+                    ));
+                }
+            }
+            if source.name.chars().any(char::is_control) {
+                problems.push(format!(
+                    "rules.sources[{index}].name: must not contain control characters"
+                ));
+            }
             if source.name.trim().is_empty() {
                 problems.push(format!("rules.sources[{index}].name: must not be empty"));
             } else {
@@ -2500,6 +2521,21 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("collides"), "{err}");
 
+        for bad_name in ["a\\nb", "a\\tb", "a\\u0007b", "a\\rb"] {
+            let toml = format!(
+                "[[rules.sources]]\nname = \"{bad_name}\"\nurl = \"https://example.test/a.rules\"\n"
+            );
+            let err = Config::from_toml_str(&toml).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("rules.sources[0].name"), "{message}");
+            assert!(message.contains("control"), "{message}");
+        }
+        let normal = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"abuse.ch/threatfox\"\nurl = \"https://example.test/a.rules\"\n",
+        )
+        .unwrap();
+        assert_eq!(normal.rules.sources[0].name, "abuse.ch/threatfox");
+
         let err = Config::from_toml_str(
             "[[rules.sources]]\nname = \"plain\"\nurl = \"http://example.test/a.rules\"\n",
         )
@@ -2521,6 +2557,34 @@ mod tests {
         assert_eq!(config.rules.sources.len(), 4);
         assert_eq!(config.rules.sources[0].format, RuleSourceFormat::TarGz);
         assert_eq!(config.rules.sources[1].format, RuleSourceFormat::Rules);
+    }
+
+    #[test]
+    fn at_most_one_ip_list_source_is_allowed() {
+        let one = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"ipsum\"\nurl = \"https://example.test/levels/3.txt\"\n\
+             format = \"ip-list\"\n",
+        )
+        .unwrap();
+        assert_eq!(one.rules.sources[0].format, RuleSourceFormat::IpList);
+        assert_eq!(RuleSourceFormat::IpList.as_str(), "ip-list");
+        assert!(
+            one.to_toml_string()
+                .unwrap()
+                .contains("format = \"ip-list\"")
+        );
+
+        let err = Config::from_toml_str(
+            "[[rules.sources]]\nname = \"ipsum-a\"\nurl = \"https://example.test/a.txt\"\n\
+             format = \"ip-list\"\n\
+             [[rules.sources]]\nname = \"ipsum-b\"\nurl = \"https://example.test/b.txt\"\n\
+             format = \"ip-list\"\n",
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("rules.sources[1].format"), "{message}");
+        assert!(message.contains("ip-list"), "{message}");
+        assert!(message.contains("SID range"), "{message}");
     }
 
     #[test]

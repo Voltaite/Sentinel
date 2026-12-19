@@ -1777,6 +1777,18 @@ fn cached_fetch(
         );
         return None;
     }
+    if !state.matches_format(source.format) {
+        warn!(
+            target: "sentinel::rules",
+            "{}: cached last_good was parsed as format {}, not {}; ignoring it",
+            source.name,
+            state.format.as_deref().unwrap_or("unknown"),
+            source.format.as_str()
+        );
+        return None;
+    }
+    let mut state = state;
+    state.format = Some(source.format.as_str().to_owned());
     let good = state.last_good.clone()?;
     let path = sources_dir.join(&good.raw_file);
     let body = fs::read(path).ok()?;
@@ -2400,6 +2412,47 @@ mod tests {
     }
 
     #[test]
+    fn cached_last_good_from_another_format_is_not_used() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-cached-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = RuleSourceConfig {
+            name: "s".to_owned(),
+            url: "https://example.test/feed".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: crate::config::RuleSourceFormat::IpList,
+        };
+        let payload = source::PayloadState {
+            sha256: "x".to_owned(),
+            etag: None,
+            last_modified: None,
+            fetched_at: Utc::now(),
+            rules: 1,
+            raw_file: "s.good.rules".to_owned(),
+        };
+        std::fs::write(
+            dir.join("s.good.rules"),
+            "alert ip any any -> any any (sid:1;)\n",
+        )
+        .unwrap();
+        source::save_state(
+            &dir,
+            &source::SourceState {
+                name: "s".to_owned(),
+                url: "https://example.test/feed".to_owned(),
+                format: Some("rules".to_owned()),
+                last_good: Some(payload.clone()),
+                last_download: Some(payload),
+            },
+        )
+        .unwrap();
+        assert!(cached_fetch(&source, &dir, false).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn cached_last_good_from_another_url_is_not_used() {
         let dir = std::env::temp_dir().join(format!("sentinel-cached-url-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2429,6 +2482,7 @@ mod tests {
             &source::SourceState {
                 name: "s".to_owned(),
                 url: "https://example.test/old.rules".to_owned(),
+                format: None,
                 last_good: Some(payload.clone()),
                 last_download: Some(payload),
             },
