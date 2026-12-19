@@ -6,6 +6,7 @@
 		rfc3339ToLocalInput
 	} from '$lib/alerts/filters';
 	import { EVENT_TYPE_LABELS, severityBadge } from '$lib/alerts/format';
+	import { derivePresetHours } from '$lib/alerts/triage';
 	import {
 		DASHBOARD_TIME_PRESETS,
 		presetFrom,
@@ -34,6 +35,7 @@
 		| 'asset_group';
 
 	let activeCount = $derived(activeFilterCount(draft));
+	let activePresetHours = $derived(derivePresetHours(draft.from, draft.to));
 
 	function onTextInput(field: TextFilterField, event: Event): void {
 		draft[field] = (event.currentTarget as HTMLInputElement).value;
@@ -224,7 +226,10 @@
 				{#each DASHBOARD_TIME_PRESETS as preset (preset.hours)}
 					<button
 						type="button"
-						class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
+						class="btn btn-sm border {activePresetHours === preset.hours
+							? 'border-primary-line bg-primary-tint text-primary'
+							: 'border-line-strong bg-surface text-ink-2 hover:bg-sunken'}"
+						aria-pressed={activePresetHours === preset.hours}
 						onclick={() => setTimePreset(preset.hours)}
 					>
 						{preset.label}
@@ -232,7 +237,7 @@
 				{/each}
 				<button
 					type="button"
-					class="btn btn-sm border border-line bg-surface text-ink-3 hover:bg-sunken"
+					class="btn btn-sm border border-line-strong bg-surface text-ink-2 hover:bg-sunken"
 					onclick={clearTimeRange}
 				>
 					清除时间
@@ -277,7 +282,7 @@
 
 	{#if filterError}
 		<p
-			class="rounded-sm border border-danger-line bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
 			role="alert"
 		>
 			{filterError}

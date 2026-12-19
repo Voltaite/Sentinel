@@ -49,7 +49,7 @@
 		<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] leading-snug text-ink-3">
 			{#each SANKEY_KIND_LEGEND as entry (entry.kind)}
 				<span class="inline-flex items-center gap-1">
-					<span class="h-2 w-2 shrink-0 rounded-sm" style="background-color: {entry.color}"></span>
+					<span class="h-2 w-2 shrink-0" style="background-color: {entry.color}"></span>
 					{entry.label}
 				</span>
 			{/each}
@@ -58,7 +58,7 @@
 
 	{#if data.truncated}
 		<p
-			class="mt-2 rounded-sm border border-warn-line bg-warn-bg px-2.5 py-1.5 text-[12px] leading-snug text-warn"
+			class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-1.5 text-[12px] leading-snug text-warn"
 			role="status"
 		>
 			关系超过 100 条，仅展示 Top 关系（sankey.truncated=true），其余关系未绘入。
@@ -79,7 +79,7 @@
 		</p>
 	{:else}
 		<div
-			class="mt-3 flex h-40 items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
+			class="mt-3 flex h-40 items-center justify-center border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 		>
 			当前窗口没有可展示的攻击关系
 		</div>

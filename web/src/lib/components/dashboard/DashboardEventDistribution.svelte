@@ -62,17 +62,17 @@
 					<li>
 						<button
 							type="button"
-							class="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-left text-[12px] transition-colors duration-150 {isActive(
+							class="flex h-7 w-full min-w-0 items-center gap-1.5 px-1.5 text-left text-[12px] transition-colors duration-150 {isActive(
 								item.event_type
 							)
-								? 'bg-primary-tint text-primary ring-1 ring-primary-line'
+								? 'bg-primary-tint text-primary ring-1 ring-primary-line ring-inset'
 								: 'text-ink-2 hover:bg-sunken'}"
 							title={isActive(item.event_type) ? '从 event_type 筛选移除该类型' : '将该类型加入 event_type 筛选'}
 							aria-pressed={isActive(item.event_type)}
 							onclick={() => onSelectEventType(item.event_type)}
 						>
 							<span
-								class="h-2 w-2 shrink-0 rounded-sm"
+								class="h-2 w-2 shrink-0"
 								style="background-color: {eventTypeColor(item.event_type)}"
 							></span>
 							<span class="min-w-0 flex-1 truncate">{eventTypeLabel(item.event_type)}</span>
@@ -89,7 +89,7 @@
 		</div>
 	{:else}
 		<div
-			class="mt-3 flex h-[220px] items-center justify-center rounded-sm border border-dashed border-line bg-sunken text-[12px] text-ink-3"
+			class="mt-3 flex h-[220px] items-center justify-center border border-dashed border-line bg-sunken text-[12px] text-ink-3"
 		>
 			当前窗口暂无事件类型分布
 		</div>

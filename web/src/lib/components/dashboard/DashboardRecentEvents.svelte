@@ -27,7 +27,7 @@
 	{#if events.length > 0}
 		<div class="overflow-hidden border-t border-line">
 			<div
-				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
 				<span>规则描述</span>
@@ -43,7 +43,7 @@
 					<li>
 						<button
 							type="button"
-							class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-sunken lg:min-h-[34px] lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2 lg:py-0"
+							class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] lg:min-h-[34px] lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_88px_52px_148px_140px] lg:items-center lg:gap-2 lg:py-0"
 							onclick={() => onOpenAlert(event.alert_id)}
 						>
 							<span class="col-span-2 min-w-0 lg:col-span-1">

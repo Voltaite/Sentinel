@@ -34,18 +34,27 @@ export function escapeHtml(value: unknown): string {
 		.replace(/'/g, '&#39;');
 }
 
+/** Mirrors --color-chart-1..10 in app.css (order matches the table in DESIGN_SCIFI.md §2.1). */
 export const EVENT_TYPE_PALETTE = [
-	'#0e5a8a',
-	'#c25e1a',
-	'#b42318',
-	'#6b4fa8',
-	'#0e7c6b',
-	'#9a7412',
-	'#a63d73',
-	'#3f5ea8',
-	'#2f7d3c',
-	'#5b6b78'
+	'#0B6E4F',
+	'#1F5FBF',
+	'#B04A0B',
+	'#8A6200',
+	'#3D5A73',
+	'#6B4FA3',
+	'#0F7C89',
+	'#8B3A62',
+	'#7A5C2E',
+	'#4B5563'
 ];
+
+const MONO_FONT =
+	'ui-monospace, SFMono-Regular, Cascadia Mono, Menlo, Consolas, Liberation Mono, monospace';
+const AXIS_LINE_COLOR = '#D7DFE7';
+const GRID_LINE_COLOR = '#E4E9EE';
+const AXIS_LABEL_COLOR = '#52616E';
+const TEXT_COLOR = '#33424F';
+const TOOLTIP_EXTRA_CSS = 'border-radius:0;box-shadow:none;';
 
 const EVENT_TYPE_PALETTE_INDEX: Record<string, number> = {
 	scan_probe: 0,
@@ -81,18 +90,21 @@ export interface SankeyKindMeta {
 }
 
 export const SANKEY_KIND_META: Record<string, SankeyKindMeta> = {
-	source: { label: '威胁来源', color: '#b42318', depth: 0, labelPosition: 'right' },
-	event_type: { label: '事件类型', color: '#0e5a8a', depth: 1, labelPosition: 'right' },
-	target: { label: '受害目标', color: '#b77400', depth: 2, labelPosition: 'right' },
-	asset_group: { label: '资产组', color: '#0e7c6b', depth: 3, labelPosition: 'left' }
+	source: { label: '威胁来源', color: '#B04A0B', depth: 0, labelPosition: 'right' },
+	event_type: { label: '事件类型', color: '#1F5FBF', depth: 1, labelPosition: 'right' },
+	target: { label: '受害目标', color: '#8A6200', depth: 2, labelPosition: 'right' },
+	asset_group: { label: '资产组', color: '#0B6E4F', depth: 3, labelPosition: 'left' }
 };
 
 export const SANKEY_FALLBACK_META: SankeyKindMeta = {
 	label: '其他',
-	color: '#94a3ae',
+	color: '#94A3AE',
 	depth: 0,
 	labelPosition: 'right'
 };
+
+/** Muted color for the synthetic "未分组" asset-group node (not a kind meta entry). */
+const SANKEY_UNGROUPED_COLOR = '#5B6B78';
 
 export function sankeyKindMeta(kind: string): SankeyKindMeta {
 	return Object.hasOwn(SANKEY_KIND_META, kind) ? SANKEY_KIND_META[kind] : SANKEY_FALLBACK_META;
@@ -148,9 +160,9 @@ function sankeyTooltip(params: unknown): string {
 			nodeId.startsWith('group:') &&
 			nodeId !== 'group:__ungrouped__');
 	const hint = clickable
-		? '<div style="color:#566673">点击写入对应筛选</div>'
+		? `<div style="color:${AXIS_LABEL_COLOR}">点击写入对应筛选</div>`
 		: '';
-	return `<div style="font-size:12px"><span style="color:#566673">${kind}</span><br/><b>${label}</b>${suffix}${hint}</div>`;
+	return `<div style="font-size:12px"><span style="color:${AXIS_LABEL_COLOR}">${kind}</span><br/><b>${label}</b>${suffix}${hint}</div>`;
 }
 
 export function buildSankeyOption(data: SankeyData): ChartOption {
@@ -175,6 +187,7 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 		const displayLabel = sankeyNodeDisplayLabel(node);
 		const totals = nodeTotals.get(node.id);
 		const value = totals ? Math.max(totals.incoming, totals.outgoing) : 0;
+		const ungrouped = node.kind === 'asset_group' && displayLabel === '未分组';
 		nodeMeta.set(node.id, { label: displayLabel, kind: node.kind });
 		const eventType = node.kind === 'event_type' ? node.id.replace(/^type:/, '') : '';
 		return {
@@ -186,7 +199,11 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 			eventType: eventType || undefined,
 			value,
 			depth: meta.depth,
-			itemStyle: { color: meta.color, borderColor: '#ffffff', borderWidth: 1 },
+			itemStyle: {
+				color: ungrouped ? SANKEY_UNGROUPED_COLOR : meta.color,
+				borderColor: '#FFFFFF',
+				borderWidth: 1
+			},
 			label: { position: meta.labelPosition }
 		};
 	});
@@ -210,9 +227,11 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 		tooltip: {
 			trigger: 'item',
 			confine: true,
-			backgroundColor: '#ffffff',
-			borderColor: '#dde4e9',
+			backgroundColor: '#FFFFFF',
+			borderColor: AXIS_LINE_COLOR,
 			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: TOOLTIP_EXTRA_CSS,
 			formatter: sankeyTooltip
 		},
 		series: [
@@ -230,7 +249,7 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 				label: {
 					show: data.nodes.length <= SANKEY_LABEL_LIMIT,
 					fontSize: 11,
-					color: '#36454f',
+					color: TEXT_COLOR,
 					formatter: (params: { data?: { displayLabel?: string }; name?: string }) =>
 						params.data?.displayLabel ?? params.name ?? ''
 				},
@@ -274,7 +293,7 @@ export function buildDistributionOption(
 			eventType: item.event_type,
 			itemStyle: {
 				color: eventTypeColor(item.event_type),
-				borderColor: '#ffffff',
+				borderColor: '#FFFFFF',
 				borderWidth: 2
 			}
 		}));
@@ -284,9 +303,11 @@ export function buildDistributionOption(
 		tooltip: {
 			trigger: 'item',
 			confine: true,
-			backgroundColor: '#ffffff',
-			borderColor: '#dde4e9',
+			backgroundColor: '#FFFFFF',
+			borderColor: AXIS_LINE_COLOR,
 			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: TOOLTIP_EXTRA_CSS,
 			formatter: (params: unknown) => distributionTooltip(effectiveTotal, params)
 		},
 		series: [
@@ -299,7 +320,7 @@ export function buildDistributionOption(
 				minAngle: 2,
 				label: { show: false },
 				labelLine: { show: false },
-				emphasis: { scale: true, scaleSize: 4 },
+				emphasis: { scale: false },
 				data: items
 			}
 		]
@@ -321,20 +342,22 @@ function trendTooltip(trend: TrendPoint[], params: unknown): string {
 			return `<div>${escapeHtml(p.seriesName ?? '')}：<b>${value}</b></div>`;
 		})
 		.join('');
-	return `<div style="font-size:12px"><div style="color:#566673">${escapeHtml(header)}</div>${lines}</div>`;
+	return `<div style="font-size:12px"><div style="color:${AXIS_LABEL_COLOR}">${escapeHtml(header)}</div>${lines}</div>`;
 }
 
 export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): ChartOption {
 	const categories = trend.map((point) => formatBucketAxis(point.bucket, bucketSeconds));
 	return {
 		animationDuration: 250,
-		color: ['#0e5a8a', '#b42318'],
+		color: ['#2E7D5B', '#A51F15'],
 		tooltip: {
 			trigger: 'axis',
 			confine: true,
-			backgroundColor: '#ffffff',
-			borderColor: '#dde4e9',
+			backgroundColor: '#FFFFFF',
+			borderColor: AXIS_LINE_COLOR,
 			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: TOOLTIP_EXTRA_CSS,
 			axisPointer: { type: 'shadow' },
 			formatter: (params: unknown) => trendTooltip(trend, params)
 		},
@@ -343,7 +366,7 @@ export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): Ch
 			right: 0,
 			itemWidth: 10,
 			itemHeight: 8,
-			textStyle: { fontSize: 11, color: '#36454f' }
+			textStyle: { fontSize: 11, color: TEXT_COLOR }
 		},
 		grid: { left: 8, right: 8, top: 28, bottom: 8, containLabel: true },
 		xAxis: {
@@ -351,21 +374,28 @@ export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): Ch
 			data: categories,
 			boundaryGap: true,
 			axisTick: { show: false },
-			axisLine: { lineStyle: { color: '#dde4e9' } },
-			axisLabel: { color: '#566673', fontSize: 11, hideOverlap: true }
+			axisLine: { lineStyle: { color: AXIS_LINE_COLOR, width: 1 } },
+			axisLabel: {
+				color: AXIS_LABEL_COLOR,
+				fontSize: 11,
+				fontFamily: MONO_FONT,
+				hideOverlap: true
+			}
 		},
 		yAxis: {
 			type: 'value',
 			minInterval: 1,
-			axisLabel: { color: '#566673', fontSize: 11 },
-			splitLine: { lineStyle: { color: '#e6ebef', type: 'dashed' } }
+			axisLine: { lineStyle: { color: AXIS_LINE_COLOR, width: 1 } },
+			axisTick: { show: false },
+			axisLabel: { color: AXIS_LABEL_COLOR, fontSize: 11, fontFamily: MONO_FONT },
+			splitLine: { lineStyle: { color: GRID_LINE_COLOR, type: 'dashed' } }
 		},
 		series: [
 			{
 				name: '告警总数',
 				type: 'bar',
 				barMaxWidth: 18,
-				itemStyle: { color: '#9fc3dc', borderRadius: [2, 2, 0, 0] },
+				itemStyle: { color: '#2E7D5B', borderRadius: 0 },
 				data: trend.map((point) => point.alert_count)
 			},
 			{
@@ -373,8 +403,8 @@ export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): Ch
 				type: 'line',
 				symbol: 'circle',
 				symbolSize: 4,
-				lineStyle: { color: '#b42318', width: 2 },
-				itemStyle: { color: '#b42318' },
+				lineStyle: { color: '#A51F15', width: 2 },
+				itemStyle: { color: '#A51F15' },
 				data: trend.map((point) => point.high_count)
 			}
 		]

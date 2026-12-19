@@ -40,7 +40,7 @@
 	{#if eventTypes.length > 0 && total > 0}
 		<div class="overflow-hidden border-t border-line">
 			<div
-				class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1.6fr)_70px_58px_64px_64px_70px] sm:items-center sm:gap-2"
+				class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1.6fr)_70px_58px_64px_64px_70px] sm:items-center sm:gap-2"
 				aria-hidden="true"
 			>
 				<span>类型</span>
@@ -58,8 +58,8 @@
 							class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 sm:h-[34px] sm:grid-cols-[minmax(0,1.6fr)_70px_58px_64px_64px_70px] sm:items-center sm:gap-2 sm:py-0 {isActive(
 								item.event_type
 							)
-								? 'bg-primary-tint ring-1 ring-inset ring-primary-line'
-								: 'hover:bg-sunken'}"
+								? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
+								: 'hover:bg-[#F3FAF6]'}"
 							aria-pressed={isActive(item.event_type)}
 							title="{isActive(item.event_type) ? '从 event_type 筛选移除' : '加入 event_type 筛选'}：{eventTypeLabel(
 								item.event_type
@@ -70,7 +70,7 @@
 								<span class="block text-[11px] text-ink-3 sm:hidden">类型</span>
 								<span class="flex min-w-0 items-center gap-1.5">
 									<span
-										class="h-2 w-2 shrink-0 rounded-sm"
+										class="h-2 w-2 shrink-0"
 										style="background-color: {eventTypeColor(item.event_type)}"
 									></span>
 									<span class="truncate font-medium text-ink sm:font-normal">

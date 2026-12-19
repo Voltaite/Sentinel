@@ -31,7 +31,7 @@
 		{#if sources.length > 0}
 			<div class="overflow-hidden border-t border-line">
 				<div
-					class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2"
+					class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2"
 					aria-hidden="true"
 				>
 					<span>源 IP</span>
@@ -44,7 +44,7 @@
 						<li>
 							<button
 								type="button"
-								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-sunken sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2 sm:py-0"
+								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2 sm:py-0"
 								title="按来源 IP {item.src_ip} 筛选（写入 src_ip，所有模块同步刷新）"
 								onclick={() => onSourceClick(item)}
 							>
@@ -95,7 +95,7 @@
 		{#if targets.length > 0}
 			<div class="overflow-hidden border-t border-line">
 				<div
-					class="hidden h-8 border-b border-line bg-sunken px-3 text-[11px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2"
+					class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2"
 					aria-hidden="true"
 				>
 					<span>目标 IP:端口</span>
@@ -107,7 +107,7 @@
 						<li>
 							<button
 								type="button"
-								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-sunken sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2 sm:py-0"
+								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2 sm:py-0"
 								title="按目标 {formatHostPort(item.dst_ip, item.dst_port)} 筛选（写入 dst_ip 与 dst_port，所有模块同步刷新）"
 								onclick={() => onTargetClick(item)}
 							>
