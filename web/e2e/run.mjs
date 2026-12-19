@@ -236,6 +236,7 @@ async function cleanup() {
 		if (Array.isArray(state?.pids)) pids.push(...state.pids);
 		if (state?.auth?.pid) pids.push(state.auth.pid);
 		if (state?.open?.pid) pids.push(state.open.pid);
+		if (state?.rules?.pid) pids.push(state.rules.pid);
 		const databaseNames = new Set([dbName]);
 		if (state?.dbName !== undefined) {
 			if (TEST_DATABASE_PATTERN.test(state.dbName)) databaseNames.add(state.dbName);

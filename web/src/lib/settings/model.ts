@@ -3,6 +3,7 @@ import {
 	describeApiError,
 	type Me,
 	type SettingsPatch,
+	type SettingsRuleSource,
 	type SettingsSummary
 } from '../api/client';
 import { configKeyLabel } from './labels';
@@ -16,6 +17,15 @@ const utf8Encoder = new TextEncoder();
 /** UTF-8 byte length, matching Rust's `String::len()` checks. */
 export function utf8ByteLength(text: string): number {
 	return utf8Encoder.encode(text).length;
+}
+
+/** True unless every character is visible ASCII (`0x20..=0x7e`, matching `HeaderValue::from_str`). */
+function hasNonVisibleAscii(text: string): boolean {
+	for (const char of text) {
+		const code = char.codePointAt(0) ?? 0;
+		if (code < 0x20 || code > 0x7e) return true;
+	}
+	return false;
 }
 export type PasswordMode = 'keep' | 'set' | 'clear';
 
@@ -556,10 +566,43 @@ export function fieldsForGroup(group: SettingsGroupId): FormFieldDef[] {
 	return SETTINGS_FIELDS.filter((field) => field.group === group) as FormFieldDef[];
 }
 
+export const RULE_AUTH_KEY_PREFIX = 'rule_source_auth_keys.';
+/** Maximum secret length accepted by the backend (`MAX_SECRET_LENGTH`). */
+export const MAX_SECRET_LENGTH = 4096;
+export type RuleAuthKeyIntent = 'keep' | 'set' | 'clear';
+export const RULE_AUTH_KEY_INTENT_LABELS: Record<RuleAuthKeyIntent, string> = {
+	keep: '保持不变',
+	set: '本次将设置',
+	clear: '清除'
+};
+
+/** Form/error key for one rule source's write-only Auth-Key input. */
+export function ruleAuthKeyFieldKey(sourceName: string): string {
+	return `${RULE_AUTH_KEY_PREFIX}${sourceName}`;
+}
+
+const RULE_AUTH_KEY_SLOT_PREFIX = 'source:';
+
+/**
+ * Stable draft slot for a source name. The prefix keeps names such as
+ * `__proto__` away from inherited object properties.
+ */
+export function ruleAuthKeySlot(sourceName: string): string {
+	return `${RULE_AUTH_KEY_SLOT_PREFIX}${sourceName}`;
+}
+
+function sourceNameFromSlot(slot: string): string | null {
+	if (!slot.startsWith(RULE_AUTH_KEY_SLOT_PREFIX)) return null;
+	const name = slot.slice(RULE_AUTH_KEY_SLOT_PREFIX.length);
+	return name === '' ? null : name;
+}
+
 export interface SettingsDraft {
 	fields: Record<FormFieldKey, FieldValue>;
 	passwordMode: PasswordMode;
 	passwordValue: string;
+	ruleAuthKeyValues: Record<string, string>;
+	ruleAuthKeyClear: Record<string, boolean>;
 }
 
 export interface SettingsFormErrorMap {
@@ -571,7 +614,24 @@ export function emptyDraft(): SettingsDraft {
 	for (const field of SETTINGS_FIELDS) {
 		fields[field.key] = field.kind === 'boolean' ? false : '';
 	}
-	return { fields, passwordMode: 'keep', passwordValue: '' };
+	return {
+		fields,
+		passwordMode: 'keep',
+		passwordValue: '',
+		ruleAuthKeyValues: {},
+		ruleAuthKeyClear: {}
+	};
+}
+
+/** Fresh form draft after a reset; never carries secret input values. */
+export function resetDraftToInitial(initial: SettingsDraft): SettingsDraft {
+	return {
+		fields: { ...initial.fields },
+		passwordMode: 'keep',
+		passwordValue: '',
+		ruleAuthKeyValues: { ...initial.ruleAuthKeyValues },
+		ruleAuthKeyClear: { ...initial.ruleAuthKeyClear }
+	};
 }
 
 function rawToFieldValue(field: SettingsFieldDef, raw: unknown): FieldValue {
@@ -589,7 +649,58 @@ export function settingsToDraft(settings: SettingsSummary): SettingsDraft {
 		const raw = (settings as unknown as Record<string, unknown>)[field.key];
 		fields[field.key] = rawToFieldValue(field, raw);
 	}
-	return { fields, passwordMode: 'keep', passwordValue: '' };
+	const ruleAuthKeyValues: Record<string, string> = {};
+	const ruleAuthKeyClear: Record<string, boolean> = {};
+	const sources = Array.isArray(settings.rule_sources) ? settings.rule_sources : [];
+	for (const source of sources) {
+		// Write-only: never prefill from the API; leave blank to keep.
+		const slot = ruleAuthKeySlot(source.name);
+		ruleAuthKeyValues[slot] = '';
+		ruleAuthKeyClear[slot] = false;
+	}
+	return {
+		fields,
+		passwordMode: 'keep',
+		passwordValue: '',
+		ruleAuthKeyValues,
+		ruleAuthKeyClear
+	};
+}
+
+export function ruleAuthKeyValue(
+	draft: Pick<SettingsDraft, 'ruleAuthKeyValues'>,
+	sourceName: string
+): string {
+	return draft.ruleAuthKeyValues[ruleAuthKeySlot(sourceName)] ?? '';
+}
+
+export function ruleAuthKeyClearChecked(
+	draft: Pick<SettingsDraft, 'ruleAuthKeyClear'>,
+	sourceName: string
+): boolean {
+	return draft.ruleAuthKeyClear[ruleAuthKeySlot(sourceName)] === true;
+}
+
+/** Current intended action for one rule source's Auth-Key control. */
+export function ruleAuthKeyIntent(
+	source: Pick<SettingsRuleSource, 'name'>,
+	draft: Pick<SettingsDraft, 'ruleAuthKeyValues' | 'ruleAuthKeyClear'>
+): RuleAuthKeyIntent {
+	if (ruleAuthKeyClearChecked(draft, source.name)) return 'clear';
+	if (ruleAuthKeyValue(draft, source.name) !== '') return 'set';
+	return 'keep';
+}
+
+export function isRuleAuthKeyDirty(
+	sourceName: string,
+	initial: SettingsDraft,
+	draft: SettingsDraft
+): boolean {
+	const initClear = ruleAuthKeyClearChecked(initial, sourceName);
+	const draftClear = ruleAuthKeyClearChecked(draft, sourceName);
+	if (initClear !== draftClear) return true;
+	if (draftClear) return false;
+	return ruleAuthKeyValue(initial, sourceName) !== ruleAuthKeyValue(draft, sourceName);
 }
 
 function normalizeStringField(field: SettingsFieldDef, raw: string): string {
@@ -670,7 +781,31 @@ export function dirtyFieldsByGroup(
 		}
 	}
 	if (draft.passwordMode !== 'keep') counts.storage += 1;
+	for (const name of ruleAuthKeyNames(initial, draft)) {
+		if (isRuleAuthKeyDirty(name, initial, draft)) counts.rules += 1;
+	}
 	return counts;
+}
+
+function ruleAuthKeyNames(
+	initial: SettingsDraft,
+	draft: SettingsDraft,
+	ruleSources?: ReadonlyArray<Pick<SettingsRuleSource, 'name'>>
+): string[] {
+	const names = new Set<string>();
+	for (const source of ruleSources ?? []) names.add(source.name);
+	for (const map of [
+		initial.ruleAuthKeyValues,
+		initial.ruleAuthKeyClear,
+		draft.ruleAuthKeyValues,
+		draft.ruleAuthKeyClear
+	]) {
+		for (const slot of Object.keys(map)) {
+			const name = sourceNameFromSlot(slot);
+			if (name !== null) names.add(name);
+		}
+	}
+	return [...names];
 }
 
 export interface ValidatedField {
@@ -786,8 +921,8 @@ export function validatePasswordDraft(
 			error: '新密码不能是 ***；如需保持现有密码请选择“保持不变”。'
 		};
 	}
-	if (value.length > 4096) {
-		return { changed: true, error: '密码长度不能超过 4096 个字符。' };
+	if (value.length > MAX_SECRET_LENGTH) {
+		return { changed: true, error: `密码长度不能超过 ${MAX_SECRET_LENGTH} 个字符。` };
 	}
 	return { value, changed: true };
 }
@@ -800,10 +935,15 @@ export interface PatchBuildResult {
 	passwordAction: PasswordMode;
 }
 
+export interface BuildPatchOptions {
+	passwordConfigured: boolean;
+	ruleSources?: ReadonlyArray<Pick<SettingsRuleSource, 'name' | 'auth_key_configured'>>;
+}
+
 export function buildPatch(
 	initial: SettingsDraft,
 	draft: SettingsDraft,
-	options: { passwordConfigured: boolean }
+	options: BuildPatchOptions
 ): PatchBuildResult {
 	const patch: SettingsPatch = {};
 	const errors: SettingsFormErrorMap = {};
@@ -844,6 +984,49 @@ export function buildPatch(
 		} else {
 			patch.storage_clickhouse_password = password.value ?? '';
 		}
+	}
+
+	const configuredByName = new Map<string, boolean>();
+	for (const source of options.ruleSources ?? []) {
+		configuredByName.set(source.name, source.auth_key_configured);
+	}
+	// Null prototype so source names like `__proto__` become normal own keys.
+	const ruleAuthKeysPatch: Record<string, string> = Object.create(null);
+	for (const name of ruleAuthKeyNames(initial, draft, options.ruleSources)) {
+		if (!isRuleAuthKeyDirty(name, initial, draft)) continue;
+		const fieldKey = ruleAuthKeyFieldKey(name);
+		changed.push(fieldKey);
+		if (options.ruleSources && !configuredByName.has(name)) {
+			errors[fieldKey] = '未找到该规则源（可能已从配置中移除）。';
+			continue;
+		}
+		if (ruleAuthKeyClearChecked(draft, name)) {
+			if (configuredByName.get(name) === false) {
+				errors[fieldKey] = '当前未配置 Auth-Key，无需清除。';
+				continue;
+			}
+			ruleAuthKeysPatch[name] = '';
+			continue;
+		}
+		const value = ruleAuthKeyValue(draft, name);
+		if (value === '') continue;
+		if (value === SECRET_MASK) {
+			errors[fieldKey] = 'Auth-Key 不能是 ***；如需保持现有值请留空（不发送该字段）。';
+			continue;
+		}
+		if (value.length > MAX_SECRET_LENGTH) {
+			errors[fieldKey] = `Auth-Key 长度不能超过 ${MAX_SECRET_LENGTH} 个字符。`;
+			continue;
+		}
+		if (hasNonVisibleAscii(value)) {
+			errors[fieldKey] =
+				'Auth-Key 只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。';
+			continue;
+		}
+		ruleAuthKeysPatch[name] = value;
+	}
+	if (Object.keys(ruleAuthKeysPatch).length > 0) {
+		patch.rule_source_auth_keys = ruleAuthKeysPatch;
 	}
 
 	return { patch, errors, changed, passwordAction: draft.passwordMode };
@@ -911,6 +1094,9 @@ export function settingsFieldKeyForError(
 	if (raw === 'syslog.tls_cert and syslog.tls_key') {
 		return 'syslog_tls_cert';
 	}
+	if (raw.startsWith(RULE_AUTH_KEY_PREFIX) && raw.length > RULE_AUTH_KEY_PREFIX.length) {
+		return raw;
+	}
 	if (SETTINGS_FIELD_BY_KEY[raw]) return raw;
 	for (const def of SETTINGS_FIELDS) {
 		if (def.configKey === raw) return def.key;
@@ -949,6 +1135,11 @@ const validationRules: Array<{
 		pattern: /^([a-z0-9_.]+)\s+is a bootstrap-only key/i,
 		format: (match) =>
 			`${configKeyLabel(match[1])}（${match[1]}）是 bootstrap 只读键，不能通过设置或导入修改；只能修改配置文件并重启 serve。`
+	},
+	{
+		pattern: /^(.+?): must be a valid (?:visible-ASCII )?HTTP header value$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。`
 	},
 	{
 		pattern: /^(.+?): must not be empty when set$/i,
@@ -1059,6 +1250,16 @@ export function translateValidationDetail(detail: string): string {
 	}
 	if (/secret .* value is too long/i.test(trimmed)) {
 		return '密钥值过长（最多 4096 个字符）。';
+	}
+	if (/unknown rule source/i.test(trimmed)) {
+		return '未找到该规则源（名称未知）。';
+	}
+	const bareMaxCharacters = /^must be at most (\d+) characters$/i.exec(trimmed);
+	if (bareMaxCharacters) {
+		return `长度不能超过 ${bareMaxCharacters[1]} 个字符。`;
+	}
+	if (/^must be a valid (?:visible-ASCII )?HTTP header value$/i.test(trimmed)) {
+		return '必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。';
 	}
 	if (/configuration could not be serialised to TOML/i.test(trimmed)) {
 		return '配置无法序列化为 TOML。';

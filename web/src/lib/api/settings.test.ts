@@ -121,6 +121,18 @@ describe('settings endpoints', () => {
 		await expect(patchRequest.clone().json()).resolves.toEqual(patch);
 	});
 
+	it('PATCH /settings passes rule_source_auth_keys through unchanged', async () => {
+		const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse(settingsFixture));
+		const client = makeClient(fetchMock, { getCsrfToken: () => 'csrf-1' });
+		const patch = { rule_source_auth_keys: { 'feed-a': 'new-key', 'feed-b': '' } };
+		await expect(patchSettings(patch, client)).resolves.toEqual(settingsFixture);
+		const patchRequest = requestFrom(fetchMock, 0);
+		expect(patchRequest.method).toBe('PATCH');
+		expect(requestUrl(patchRequest)).toBe('/api/v1/settings');
+		expect(patchRequest.headers.get('x-csrf-token')).toBe('csrf-1');
+		await expect(patchRequest.clone().json()).resolves.toEqual(patch);
+	});
+
 	it('PATCH /settings surfaces 400 field errors and does not send omitted secrets', async () => {
 		const fetchMock = vi
 			.fn()

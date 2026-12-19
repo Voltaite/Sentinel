@@ -18,6 +18,8 @@ export interface E2EState {
 	clickhouse: ClickHouseSettings;
 	auth: ServerState;
 	open: ServerState;
+	/** Isolated open-mode server for the rules Auth-Key spec (no shared settings state). */
+	rules: ServerState;
 	flowsDir: string;
 	pcapPath: string;
 	pcapSize: number;

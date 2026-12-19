@@ -179,6 +179,12 @@ rules_dir = ${tomlString(path.join(dir, 'rules'))}
 staging_dir = ${tomlString(path.join(dir, 'rules', 'staging'))}
 overrides_dir = ${tomlString(path.join(dir, 'rules', 'overrides'))}
 
+[[rules.sources]]
+name = ${tomlString('e2e-rules')}
+url = ${tomlString('https://example.test/e2e.rules')}
+enabled = false
+format = "rules"
+
 [geoip]
 enabled = false
 dir = ${tomlString(path.join(dir, 'geoip'))}
@@ -364,8 +370,10 @@ export default async function globalSetup(): Promise<void> {
 
 		const authDir = path.join(runDir, 'auth');
 		const openDir = path.join(runDir, 'open');
+		const rulesDir = path.join(runDir, 'rules-isolated');
 		makeServerDirs(authDir);
 		makeServerDirs(openDir);
+		makeServerDirs(rulesDir);
 		const flowsDir = path.join(runDir, 'flows');
 		fs.mkdirSync(flowsDir, { recursive: true });
 
@@ -380,6 +388,7 @@ export default async function globalSetup(): Promise<void> {
 
 		const authPort = await freePort();
 		const openPort = await freePort();
+		const rulesPort = await freePort();
 		const authConfig = writeConfig({
 			dir: authDir,
 			bindPort: authPort,
@@ -392,6 +401,15 @@ export default async function globalSetup(): Promise<void> {
 		const openConfig = writeConfig({
 			dir: openDir,
 			bindPort: openPort,
+			webRoot,
+			flowsDir,
+			database: dbName,
+			clickhouse,
+			requireAuth: false
+		});
+		const rulesConfig = writeConfig({
+			dir: rulesDir,
+			bindPort: rulesPort,
 			webRoot,
 			flowsDir,
 			database: dbName,
@@ -517,20 +535,26 @@ export default async function globalSetup(): Promise<void> {
 
 		const authLog = path.join(authDir, 'serve.log');
 		const openLog = path.join(openDir, 'serve.log');
+		const rulesLog = path.join(rulesDir, 'serve.log');
 		const startedAuth = spawnServer(binary, authConfig, authLog);
 		pids.push(startedAuth.pid);
 		writeStateFile(stateFile, { runDir, dbName, clickhouse, pids });
 		const startedOpen = spawnServer(binary, openConfig, openLog);
 		pids.push(startedOpen.pid);
 		writeStateFile(stateFile, { runDir, dbName, clickhouse, pids });
+		const startedRules = spawnServer(binary, rulesConfig, rulesLog);
+		pids.push(startedRules.pid);
+		writeStateFile(stateFile, { runDir, dbName, clickhouse, pids });
 
 		const authUrl = `http://127.0.0.1:${authPort}`;
 		const openUrl = `http://127.0.0.1:${openPort}`;
+		const rulesUrl = `http://127.0.0.1:${rulesPort}`;
 		await Promise.all([
 			waitForHealth(startedAuth, authUrl, authLog),
-			waitForHealth(startedOpen, openUrl, openLog)
+			waitForHealth(startedOpen, openUrl, openLog),
+			waitForHealth(startedRules, rulesUrl, rulesLog)
 		]);
-		log(`servers ready: auth=${authUrl} open=${openUrl}`);
+		log(`servers ready: auth=${authUrl} open=${openUrl} rules=${rulesUrl}`);
 
 		const authServer: ServerState = {
 			url: authUrl,
@@ -546,12 +570,20 @@ export default async function globalSetup(): Promise<void> {
 			logPath: openLog,
 			pid: startedOpen.pid
 		};
+		const rulesServer: ServerState = {
+			url: rulesUrl,
+			dir: rulesDir,
+			configPath: rulesConfig,
+			logPath: rulesLog,
+			pid: startedRules.pid
+		};
 		const state: E2EState = {
 			runDir,
 			dbName,
 			clickhouse,
 			auth: authServer,
 			open: openServer,
+			rules: rulesServer,
 			flowsDir,
 			pcapPath,
 			pcapSize: pcapBytes.length,

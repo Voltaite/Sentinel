@@ -630,11 +630,11 @@
 ## P3 S6 前端设置页（S6，已完成切片）
 
 - **路由与权限**：`/settings` 替换占位页，`nav.ts` 去掉 `pending` 标记；页面按 `effective_role === 'admin'` 判定权限（viewer/analyst 显示“仅管理员可访问配置管理”、角色说明与返回 `/alerts` 链接，不渲染表单也不发配置请求）。开放模式匿名身份（`effective_role=admin`）可查看配置，但令牌创建被禁用并显示匿名限制说明。所有请求经 `client.ts` 统一客户端（CSRF、Bearer、401 epoch、ApiError 字段保持原语义）。
-- **配置编辑**：字段目录与中文标签在 `web/src/lib/settings/model.ts`，按采集与传感器、PCAP 提取、ClickHouse 存储、syslog 外发、GeoIP、规则调度、认证安全 7 组切换，覆盖当前 `SettingsPatch` 全部可编辑字段；`rule_sources` 只读展示（PATCH 无规则源字段），bootstrap 键列表只读说明（GET 不返回）。表单保存时只提交相对初始快照有改动的字段并做本地中文校验（含 pcap 单流上限 ≤ 总容量预算联合校验、ClickHouse URL 仅接受小写 http/https、syslog 主机 ≤255 字符、URL 模板 ≤4096 字符、导入 TOML ≤256 KiB / secrets ≤128 条）；ClickHouse 密码以“保持不变（省略）/设置新值/清除（发送空串）”三态处理，已配置值绝不回填，新密码拒绝空串与 `***`；导入/确认框不显示 secret 值。服务端 400 的扁平字段名（如 `capture_threads`）、点分键（`capture.threads`）、组合字段（`syslog.tls_cert and syslog.tls_key`）映射到表单字段，bootstrap/`body`/`config_toml`/`secrets` 作为页级或导入字段错误；修改字段或密码模式时清除该字段旧 server error；错误文案按上下文中文映射（含后端 `0.9 must be in (0.0, 1.0]` 形式、导入 262144 字节/128 条上限、回滚 409 的 rejected/无快照原因、403/404/409/500 apply_failed/503 syslog 等）。手动刷新成功后若无未保存草稿则 remount 表单显示最新 desired；有草稿则保留并提示表单基于旧快照，“重置更改”与横幅按钮都会放弃草稿并 remount 最新配置。编辑 `syslog_tls_key`/`syslog_tls_cert` 任一字段会同时清除两者的旧组合 server error。
+- **配置编辑**：字段目录与中文标签在 `web/src/lib/settings/model.ts`，按采集与传感器、PCAP 提取、ClickHouse 存储、syslog 外发、GeoIP、规则调度、认证安全 7 组切换，覆盖当前 `SettingsPatch` 全部可编辑字段；`rule_sources` 展示规则源摘要，URL/启停只读，Auth-Key 通过 write-only 字段 `rule_source_auth_keys` 三态提交（见文末切片），bootstrap 键列表只读说明（GET 不返回）。表单保存时只提交相对初始快照有改动的字段并做本地中文校验（含 pcap 单流上限 ≤ 总容量预算联合校验、ClickHouse URL 仅接受小写 http/https、syslog 主机 ≤255 字符、URL 模板 ≤4096 字符、导入 TOML ≤256 KiB / secrets ≤128 条）；ClickHouse 密码以“保持不变（省略）/设置新值/清除（发送空串）”三态处理，已配置值绝不回填，新密码拒绝空串与 `***`；导入/确认框不显示 secret 值。服务端 400 的扁平字段名（如 `capture_threads`）、点分键（`capture.threads`）、组合字段（`syslog.tls_cert and syslog.tls_key`）映射到表单字段，bootstrap/`body`/`config_toml`/`secrets` 作为页级或导入字段错误；修改字段或密码模式时清除该字段旧 server error；错误文案按上下文中文映射（含后端 `0.9 must be in (0.0, 1.0]` 形式、导入 262144 字节/128 条上限、回滚 409 的 rejected/无快照原因、403/404/409/500 apply_failed/503 syslog 等）。手动刷新成功后若无未保存草稿则 remount 表单显示最新 desired；有草稿则保留并提示表单基于旧快照，“重置更改”与横幅按钮都会放弃草稿并 remount 最新配置。编辑 `syslog_tls_key`/`syslog_tls_cert` 任一字段会同时清除两者的旧组合 server error。
 - **Diff、应用、漂移与版本**：`web/src/lib/settings/diff.ts` 解析后端 `--- applied/+++ desired`、`#` 注释、`+/-/ ` 行，输出新增/删除/未变/备注中文标签、字段中文标签与计数（滚动区、折行，无横向滚动）；PATCH 后展示 `draft_pending` 与 diff 提醒需 apply。apply 结果展示响应字段 `version`/`status`/`message`、`applied_runtime` 热生效键、`needs_restart` 待重启键（附中文标签）、生成文件哈希与 diff（`applied_version` 是 GET /settings 摘要字段，不是 apply 响应字段）；drift=true 时列出文件（期望/实际哈希/缺失）并提供一键 `regenerate=true` 修复。版本历史展示时间、操作人（用户名/用户 ID/CLI）、状态徽标（applied/superseded/rejected）、来源版本、摘要、文件数；默认 `limit=50`，页面提供 50/100/200/500 条选择（契约上限 500，无更高分页，超过所选条数的历史需调大 limit 或直接按版本号查询详情）；详情按需 `GET /settings/versions/{version}` 展示 diff、`config_toml` 快照、secret 键名与文件哈希；回滚仅对 applied/superseded 提供两步确认，成功后提示并刷新，明确说明 secret 值保留当前、不随版本恢复；失败后刷新以便看到 rejected 记录。版本加载（loadAll/loadVersions）用独立票据避免并发写状态，标签切换与其它写操作在 saving/applying/rollingBack/导入/令牌写/syslog 测试进行中被禁用。
 - **导入导出与 syslog 测试**：导出调用 `GET /settings/export` 展示格式/时间/版本/已配置密钥键名/脱敏 TOML，可复制或下载 `sentinel-settings-v<version>.toml`；导入粘贴 `config_toml` 与可选 `key=value` secrets 行（`***` 保持、空串清除、其他新值），校验并展示两步确认摘要（TOML 字节数、secret 键名与动作标签，不显示值），确认后 `POST /settings/import` 并立即刷新结果；bootstrap 只读键与 `***`/空串语义在页面明示，400/500 中文错误展示。syslog 测试卡片调用 `POST /settings/syslog/test`，展示目标 host:port/protocol 或 409/503 中文提示。
 - **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板都说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
-- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源；审计行无独立 details 字段；令牌列表不返回他人令牌；无 HTTP 用户管理接口；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
+- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段，规则源 URL/启停仍需导入配置 TOML）；审计行无独立 details 字段；令牌列表不返回他人令牌；无 HTTP 用户管理接口；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
 
 
 ## P3 S9 flow_id 字符串化与驾驶舱筛选联动（已完成切片）
@@ -769,7 +769,7 @@
     （Debian 13）。
   - 运行：`SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=... pnpm -C web test:e2e`，
     或 `SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=... bash scripts/ci.sh e2e`。
-  - 用例（11 个，workers=1 顺序执行）：`auth-flow.spec.ts` 覆盖未登录跳转
+  - 用例（13 个，6 个 spec 文件，workers=1 顺序执行）：`alerts-list.spec.ts` 覆盖告警列表的确认状态/告警次数列与筛选；`rules-auth-key.spec.ts` 覆盖设置页规则源 Auth-Key 草稿保存、apply、清除与 write-only 不回显；`auth-flow.spec.ts` 覆盖未登录跳转
     `/login` → admin 登录 → 真实告警列表 → SSE 插入新告警出现“N 条新告警”且
     不自动跳/点击刷新出现 → severity/event_type 写 URL、刷新与浏览器前进后退
     一致 → 抽屉关联告警/时间线 → 确认/备注/关闭并通过 API 与刷新验证持久化 →
@@ -863,7 +863,7 @@
     read scope 令牌按 viewer 上限处理；前端 `/settings` 仅 admin 展示，匿名身份
     可查看配置但不能创建令牌。
   - **设置页/前端测试**：版本历史无翻页、单次最多 `limit=500`；导入 TOML 字节数
-    本地按 trim 后估算；PATCH 不包含规则源，GET 不返回 bootstrap 字段；本地
+    本地按 trim 后估算；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段），GET 不返回 bootstrap 字段；本地
     校验只是前置提示、后端仍是权威裁决；`svelte-check` 保留 `AlertDrawer.svelte`
     的 2 个 `state_referenced_locally` 警告；Vitest 仍是 node 环境，没有组件级
     DOM 单元测试（E2E 为浏览器级集成测试，不替代组件单测）；ECharts 全量 chunk
@@ -2204,3 +2204,10 @@
   随数据量变慢（失败时次数列显示 `—`）；`triage_status` 仍按 `alert_id` 单键
   存储（不同 sensor 同 `alert_id` 共享，既有语义）；无按 triage 状态筛选；默认
   列表时间窗、预聚合/物化视图与计数缓存均未实现。
+
+## 规则源 Auth-Key 设置（已完成切片）
+
+- **PATCH/PUT 三态**：`PATCH/PUT /api/v1/settings` 接受 `rule_source_auth_keys`（JSON 对象，键为规则源 `name`）：`***` 保持现有 key、`""` 清除、其他值设置/覆盖；未知源返回 400 `invalid_argument`，字段为 `rule_source_auth_keys.<name>`；同一次请求含未知源或非法值时整次失败，desired 与 pending secret 均不落变更。
+- **secret 链路**：值与 `rules.sources.<name>.auth_key` 逻辑键走既有 pending/active secret 存储；只有 apply 才提交到 active 并清空 pending，清除时 apply 删除 active secret 文件并在 diff 写 `# secret rules.sources.<name>.auth_key: cleared`，失败按既有 `pending_undo`/`SecretCommit` 回滚。`rules.sources` 属于非 hot 键，apply 后进入 `needs_restart`。
+- **write-only 与校验**：该字段永不回显，GET 仅返回 `rule_sources[].auth_key_configured`；SQLite desired/版本快照、diff、export、生成文件与 `Debug` 均脱敏。校验由 `config::validate_rule_auth_key_value` 统一：非空、≤ `MAX_SECRET_LENGTH`（4096）、仅可见 ASCII（`0x20..=0x7e`）且可作 HTTP header 值；PATCH 返回 `rule_source_auth_keys.<name>` 字段错误，`Config::validate`（配置加载与 import 的 TOML 内联）同样拒绝，错误文案不含原值。import 的 `secrets` 对所有非空且非 `***` 的 `rules.sources.*.auth_key` 值（包括配置中不存在的 orphan 源）先做同一校验，非法值返回 400 字段 `secrets` 且不写 pending/版本；合法 orphan 键沿用既有行为（参与 secret key 冲突校验与存储）。
+- **测试**：Rust 单测/集成覆盖三态、多源混合批次原子性、清除 apply 删除 active、未知源/非法 header/超长值 400 且不回显、apply 失败回滚、RBAC 与 import 非法值；E2E 新增 `rules-auth-key.spec.ts`。

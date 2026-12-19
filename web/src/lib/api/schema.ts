@@ -2254,6 +2254,16 @@ export interface components {
              */
             pcap_ring_dir: string | null;
             /**
+             * @description Write-only rule source `auth_key` values keyed by source name.
+             *     `"***"` keeps the current value, `""` clears it and any other value
+             *     sets or replaces it. Values are never returned by GET and never stored
+             *     in SQLite, versions, exports, diffs or generated files.
+             * @default null
+             */
+            rule_source_auth_keys: {
+                [key: string]: string;
+            } | null;
+            /**
              * @description `rules.rules_dir`.
              * @default null
              */

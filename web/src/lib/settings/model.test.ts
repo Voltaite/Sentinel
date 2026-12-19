@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 
-import { ApiError, type SettingsSummary } from '../api/client';
+import { ApiError, type SettingsPatch, type SettingsSummary } from '../api/client';
 import {
+	RULE_AUTH_KEY_INTENT_LABELS,
 	canAccessSettings,
 	canManageTokens,
 	dirtyFieldsByGroup,
 	errorFieldErrors,
+	resetDraftToInitial,
+	ruleAuthKeyClearChecked,
+	ruleAuthKeyFieldKey,
+	ruleAuthKeyIntent,
+	ruleAuthKeySlot,
+	ruleAuthKeyValue,
 	settingsErrorMessage,
 	settingsFieldKeyForError,
 	settingsToDraft,
@@ -17,6 +24,24 @@ import {
 	translateValidationDetail,
 	type SettingsDraft
 } from './model';
+
+function withRuleAuthKeyValues(
+	initial: SettingsDraft,
+	values: Record<string, string>
+): SettingsDraft['ruleAuthKeyValues'] {
+	const next = { ...initial.ruleAuthKeyValues };
+	for (const [name, value] of Object.entries(values)) next[ruleAuthKeySlot(name)] = value;
+	return next;
+}
+
+function withRuleAuthKeyClear(
+	initial: SettingsDraft,
+	clearNames: string[]
+): SettingsDraft['ruleAuthKeyClear'] {
+	const next = { ...initial.ruleAuthKeyClear };
+	for (const name of clearNames) next[ruleAuthKeySlot(name)] = true;
+	return next;
+}
 
 function makeSettings(overrides: Partial<Record<string, unknown>> = {}): SettingsSummary {
 	return {
@@ -110,6 +135,36 @@ describe('settingsToDraft', () => {
 		expect(draft.passwordValue).toBe('');
 		expect(JSON.stringify(draft)).not.toContain('***');
 	});
+
+	it('initializes blank rule source Auth-Key drafts and never prefills saved values', () => {
+		const draft = settingsToDraft(
+			makeSettings({
+				rule_sources: [
+					{
+						name: 'feed-a',
+						url: 'https://example.test/a.rules',
+						enabled: true,
+						auth_key_configured: false
+					},
+					{
+						name: 'feed-b',
+						url: 'https://example.test/b.rules',
+						enabled: false,
+						auth_key_configured: true
+					}
+				]
+			})
+		);
+		expect(ruleAuthKeyValue(draft, 'feed-a')).toBe('');
+		expect(ruleAuthKeyValue(draft, 'feed-b')).toBe('');
+		expect(ruleAuthKeyClearChecked(draft, 'feed-a')).toBe(false);
+		expect(ruleAuthKeyClearChecked(draft, 'feed-b')).toBe(false);
+		expect(Object.keys(draft.ruleAuthKeyValues)).toEqual([
+			ruleAuthKeySlot('feed-a'),
+			ruleAuthKeySlot('feed-b')
+		]);
+		expect(JSON.stringify(draft)).not.toContain('***');
+	});
 });
 
 describe('buildPatch', () => {
@@ -140,7 +195,9 @@ describe('buildPatch', () => {
 				syslog_alert_url_template: 'http://x/{alert_id}'
 			},
 			passwordMode: 'keep',
-			passwordValue: ''
+			passwordValue: '',
+			ruleAuthKeyValues: {},
+			ruleAuthKeyClear: {}
 		};
 		const result = buildPatch(initial, draft, { passwordConfigured: false });
 		expect(result.errors).toEqual({});
@@ -172,7 +229,9 @@ describe('buildPatch', () => {
 				ingest_accept_uids: '0，1000'
 			},
 			passwordMode: 'keep',
-			passwordValue: ''
+			passwordValue: '',
+			ruleAuthKeyValues: {},
+			ruleAuthKeyClear: {}
 		};
 		const result = buildPatch(initial, draft, { passwordConfigured: false });
 		expect(result.changed).toEqual([]);
@@ -195,7 +254,9 @@ describe('buildPatch', () => {
 				pcap_ring_dir: ' /tmp/ring '
 			},
 			passwordMode: 'keep',
-			passwordValue: ''
+			passwordValue: '',
+			ruleAuthKeyValues: {},
+			ruleAuthKeyClear: {}
 		};
 		const result = buildPatch(initial, draft, { passwordConfigured: false });
 		expect(result.errors.sensor_id).toBe('不能为空。');
@@ -277,13 +338,262 @@ describe('dirtyFieldsByGroup', () => {
 		const draft: SettingsDraft = {
 			fields: { ...initial.fields, capture_promisc: true, syslog_enabled: true },
 			passwordMode: 'clear',
-			passwordValue: ''
+			passwordValue: '',
+			ruleAuthKeyValues: {},
+			ruleAuthKeyClear: {}
 		};
 		const counts = dirtyFieldsByGroup(initial, draft);
 		expect(counts.capture).toBe(1);
 		expect(counts.syslog).toBe(1);
 		expect(counts.storage).toBe(1);
 		expect(counts.geoip).toBe(0);
+	});
+});
+
+describe('rule source Auth-Key draft and patch', () => {
+	const sources = [
+		{
+			name: 'feed-a',
+			url: 'https://example.test/a.rules',
+			enabled: true,
+			auth_key_configured: false
+		},
+		{
+			name: 'feed-b',
+			url: 'https://example.test/b.rules',
+			enabled: false,
+			auth_key_configured: true
+		}
+	] as const;
+
+	function setup() {
+		const settings = makeSettings({ rule_sources: sources });
+		return {
+			initial: settingsToDraft(settings),
+			ruleSources: settings.rule_sources
+		};
+	}
+
+	function options(ruleSources: SettingsSummary['rule_sources']) {
+		return { passwordConfigured: false, ruleSources };
+	}
+
+	it('omits rule_source_auth_keys when every input is left blank', () => {
+		const { initial, ruleSources } = setup();
+		const result = buildPatch(initial, initial, options(ruleSources));
+		expect(result.patch).toEqual({});
+		expect(result.changed).toEqual([]);
+		expect(result.errors).toEqual({});
+	});
+
+	it('sends a new value for a source and marks it dirty in the rules group', () => {
+		const { initial, ruleSources } = setup();
+		const draft: SettingsDraft = {
+			...initial,
+			ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': 'new-auth-key' })
+		};
+		const result = buildPatch(initial, draft, options(ruleSources));
+		expect(result.errors).toEqual({});
+		expect(result.changed).toEqual(['rule_source_auth_keys.feed-a']);
+		expect(result.patch).toEqual({
+			rule_source_auth_keys: { 'feed-a': 'new-auth-key' }
+		});
+		const patch: SettingsPatch = result.patch;
+		expect(patch.rule_source_auth_keys?.['feed-a']).toBe('new-auth-key');
+		expect(dirtyFieldsByGroup(initial, draft).rules).toBe(1);
+	});
+
+	it('sends an empty string to clear a configured source and rejects clearing an unconfigured one', () => {
+		const { initial, ruleSources } = setup();
+		const clearDraft: SettingsDraft = {
+			...initial,
+			ruleAuthKeyClear: withRuleAuthKeyClear(initial, ['feed-b'])
+		};
+		const cleared = buildPatch(initial, clearDraft, options(ruleSources));
+		expect(cleared.errors).toEqual({});
+		expect(cleared.patch).toEqual({
+			rule_source_auth_keys: { 'feed-b': '' }
+		});
+
+		const badDraft: SettingsDraft = {
+			...initial,
+			ruleAuthKeyClear: withRuleAuthKeyClear(initial, ['feed-a'])
+		};
+		const rejected = buildPatch(initial, badDraft, options(ruleSources));
+		expect(rejected.errors['rule_source_auth_keys.feed-a']).toContain('未配置');
+		expect(rejected.patch.rule_source_auth_keys).toBeUndefined();
+	});
+
+	it('handles multiple sources independently and counts each change under rules', () => {
+		const { initial, ruleSources } = setup();
+		const draft: SettingsDraft = {
+			...initial,
+			fields: { ...initial.fields, rules_enabled: true },
+			ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': 'key-a' }),
+			ruleAuthKeyClear: withRuleAuthKeyClear(initial, ['feed-b'])
+		};
+		const result = buildPatch(initial, draft, options(ruleSources));
+		expect(result.errors).toEqual({});
+		expect(result.changed).toEqual([
+			'rules_enabled',
+			'rule_source_auth_keys.feed-a',
+			'rule_source_auth_keys.feed-b'
+		]);
+		expect(result.patch).toEqual({
+			rules_enabled: true,
+			rule_source_auth_keys: { 'feed-a': 'key-a', 'feed-b': '' }
+		});
+		const counts = dirtyFieldsByGroup(initial, draft);
+		expect(counts.rules).toBe(3);
+		expect(counts.storage).toBe(0);
+	});
+
+	it('rejects literal *** and invalid values locally without sending them', () => {
+		const { initial, ruleSources } = setup();
+		const mask = buildPatch(
+			initial,
+			{
+				...initial,
+				ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': '***' })
+			},
+			options(ruleSources)
+		);
+		expect(mask.errors['rule_source_auth_keys.feed-a']).toContain('不能是 ***');
+		expect(mask.patch.rule_source_auth_keys).toBeUndefined();
+		expect(mask.changed).toContain('rule_source_auth_keys.feed-a');
+
+		const tooLongValue = 'secret-value-' + 'x'.repeat(4097);
+		const tooLong = buildPatch(
+			initial,
+			{
+				...initial,
+				ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': tooLongValue })
+			},
+			options(ruleSources)
+		);
+		expect(tooLong.errors['rule_source_auth_keys.feed-a']).toContain('4096');
+		expect(tooLong.errors['rule_source_auth_keys.feed-a']).not.toContain(tooLongValue);
+		expect(tooLong.patch.rule_source_auth_keys).toBeUndefined();
+
+		const control = buildPatch(
+			initial,
+			{
+				...initial,
+				ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': 'bad\nvalue' })
+			},
+			options(ruleSources)
+		);
+		expect(control.errors['rule_source_auth_keys.feed-a']).toContain('控制字符');
+		expect(control.errors['rule_source_auth_keys.feed-a']).not.toContain('bad');
+		expect(control.patch.rule_source_auth_keys).toBeUndefined();
+	});
+
+	it('rejects non-ASCII Auth-Key values locally without echoing them', () => {
+		const { initial, ruleSources } = setup();
+		const nonAsciiValue = '密钥-key';
+		const nonAscii = buildPatch(
+			initial,
+			{
+				...initial,
+				ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': nonAsciiValue })
+			},
+			options(ruleSources)
+		);
+		expect(nonAscii.errors['rule_source_auth_keys.feed-a']).toBe(
+			'Auth-Key 只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。'
+		);
+		expect(nonAscii.errors['rule_source_auth_keys.feed-a']).not.toContain(nonAsciiValue);
+		expect(nonAscii.errors['rule_source_auth_keys.feed-a']).not.toContain('密钥');
+		expect(nonAscii.patch.rule_source_auth_keys).toBeUndefined();
+	});
+
+	it('handles a source named __proto__ without prototype pollution', () => {
+		const protoSource = {
+			name: '__proto__',
+			url: 'https://example.test/proto.rules',
+			enabled: true,
+			auth_key_configured: false
+		};
+		const settings = makeSettings({ rule_sources: [protoSource] });
+		const initial = settingsToDraft(settings);
+		expect(ruleAuthKeyValue(initial, '__proto__')).toBe('');
+		expect(ruleAuthKeyClearChecked(initial, '__proto__')).toBe(false);
+		expect(Object.hasOwn(initial.ruleAuthKeyValues, ruleAuthKeySlot('__proto__'))).toBe(true);
+		expect(Object.hasOwn(initial.ruleAuthKeyClear, ruleAuthKeySlot('__proto__'))).toBe(true);
+		expect(JSON.stringify(initial.ruleAuthKeyValues)).not.toContain('[object Object]');
+
+		const draft: SettingsDraft = {
+			...initial,
+			ruleAuthKeyValues: withRuleAuthKeyValues(initial, { ['__proto__']: 'proto-key' })
+		};
+		const result = buildPatch(initial, draft, options(settings.rule_sources));
+		expect(result.errors).toEqual({});
+		expect(result.changed).toEqual(['rule_source_auth_keys.__proto__']);
+		expect(
+			Object.hasOwn(result.patch.rule_source_auth_keys ?? {}, '__proto__')
+		).toBe(true);
+		expect(result.patch.rule_source_auth_keys?.['__proto__']).toBe('proto-key');
+		expect(JSON.parse(JSON.stringify(result.patch))).toEqual({
+			rule_source_auth_keys: { ['__proto__']: 'proto-key' }
+		});
+
+		const configured = makeSettings({
+			rule_sources: [{ ...protoSource, auth_key_configured: true }]
+		});
+		const configuredInitial = settingsToDraft(configured);
+		const cleared = buildPatch(
+			configuredInitial,
+			{
+				...configuredInitial,
+				ruleAuthKeyClear: withRuleAuthKeyClear(configuredInitial, ['__proto__'])
+			},
+			options(configured.rule_sources)
+		);
+		expect(cleared.errors).toEqual({});
+		expect(cleared.patch.rule_source_auth_keys?.['__proto__']).toBe('');
+		expect(Object.hasOwn(cleared.patch.rule_source_auth_keys ?? {}, '__proto__')).toBe(true);
+	});
+
+	it('resets draft Auth-Key inputs back to blank and keep', () => {
+		const { initial, ruleSources } = setup();
+		const dirty: SettingsDraft = {
+			...initial,
+			ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': 'secret-value' }),
+			ruleAuthKeyClear: withRuleAuthKeyClear(initial, ['feed-b'])
+		};
+		const reset = resetDraftToInitial(initial);
+		expect(ruleAuthKeyValue(reset, 'feed-a')).toBe('');
+		expect(ruleAuthKeyValue(reset, 'feed-b')).toBe('');
+		expect(ruleAuthKeyClearChecked(reset, 'feed-a')).toBe(false);
+		expect(ruleAuthKeyClearChecked(reset, 'feed-b')).toBe(false);
+		expect(JSON.stringify(reset)).not.toContain('secret-value');
+		const result = buildPatch(initial, reset, options(ruleSources));
+		expect(result.patch).toEqual({});
+		expect(result.changed).toEqual([]);
+		expect(dirty.ruleAuthKeyValues[ruleAuthKeySlot('feed-a')]).toBe('secret-value');
+	});
+
+	it('reports the current intent label for each source', () => {
+		const { initial } = setup();
+		expect(ruleAuthKeyFieldKey('feed/a')).toBe('rule_source_auth_keys.feed/a');
+		expect(RULE_AUTH_KEY_INTENT_LABELS).toEqual({
+			keep: '保持不变',
+			set: '本次将设置',
+			clear: '清除'
+		});
+		expect(ruleAuthKeyIntent({ name: 'feed-a' }, initial)).toBe('keep');
+		expect(
+			ruleAuthKeyIntent(
+				{ name: 'feed-a' },
+				{ ...initial, ruleAuthKeyValues: withRuleAuthKeyValues(initial, { 'feed-a': 'k' }) }
+			)
+		).toBe('set');
+		expect(
+			ruleAuthKeyIntent(
+				{ name: 'feed-b' },
+				{ ...initial, ruleAuthKeyClear: withRuleAuthKeyClear(initial, ['feed-b']) }
+			)
+		).toBe('clear');
 	});
 });
 
@@ -322,6 +632,42 @@ describe('validation error mapping', () => {
 		expect(settingsFieldKeyForError('server.bind')).toBeNull();
 		expect(settingsFieldKeyForError('body')).toBeNull();
 		expect(settingsFieldKeyForError(null)).toBeNull();
+		expect(settingsFieldKeyForError('rule_source_auth_keys.feed-a')).toBe(
+			'rule_source_auth_keys.feed-a'
+		);
+	});
+
+	it('maps rule source Auth-Key backend errors without echoing secret values', () => {
+		const header = new ApiError(
+			400,
+			'invalid_argument',
+			'must be a valid visible-ASCII HTTP header value',
+			{ field: 'rule_source_auth_keys.feed-a' }
+		);
+		const headerMapped = errorFieldErrors(header);
+		expect(headerMapped).toEqual({
+			'rule_source_auth_keys.feed-a':
+				'必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。'
+		});
+		expect(headerMapped['rule_source_auth_keys.feed-a']).not.toContain('must be');
+		expect(headerMapped['rule_source_auth_keys.feed-a']).not.toContain('visible-ASCII');
+
+		const unknown = new ApiError(400, 'invalid_argument', 'unknown rule source', {
+			field: 'rule_source_auth_keys.missing'
+		});
+		expect(errorFieldErrors(unknown)).toEqual({
+			'rule_source_auth_keys.missing': '未找到该规则源（名称未知）。'
+		});
+
+		const tooLong = new ApiError(
+			400,
+			'invalid_argument',
+			'must be at most 4096 characters',
+			{ field: 'rule_source_auth_keys.feed-a' }
+		);
+		const mapped = errorFieldErrors(tooLong);
+		expect(mapped['rule_source_auth_keys.feed-a']).toBe('长度不能超过 4096 个字符。');
+		expect(mapped['rule_source_auth_keys.feed-a']).not.toContain('must be');
 	});
 
 	it('builds field errors from an ApiError envelope', () => {
@@ -362,6 +708,29 @@ describe('validation error mapping', () => {
 		expect(
 			translateValidationDetail('syslog.tls_cert and syslog.tls_key: must be set together or both omitted')
 		).toContain('必须同时设置或同时省略');
+		expect(translateValidationDetail('must be at most 4096 characters')).toBe(
+			'长度不能超过 4096 个字符。'
+		);
+		expect(translateValidationDetail('must be a valid HTTP header value')).toBe(
+			'必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。'
+		);
+		const prefixedHeader = translateValidationDetail(
+			'rules.sources[0].auth_key: must be a valid visible-ASCII HTTP header value'
+		);
+		expect(prefixedHeader).toBe(
+			'规则源 Auth-Key（密钥）（rules.sources[0].auth_key）必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。'
+		);
+		expect(prefixedHeader).not.toContain('must be');
+		const prefixedTooLong = translateValidationDetail(
+			'rules.sources[0].auth_key: must be at most 4096 characters'
+		);
+		expect(prefixedTooLong).toBe(
+			'规则源 Auth-Key（密钥）（rules.sources[0].auth_key）长度不能超过 4096 个字符。'
+		);
+		expect(prefixedTooLong).not.toContain('must be');
+		expect(
+			translateValidationDetail('secret rules.sources[0].auth_key value is too long')
+		).toBe('密钥值过长（最多 4096 个字符）。');
 	});
 });
 
@@ -431,7 +800,9 @@ describe('additional local validation', () => {
 			{
 				fields: { ...initial.fields, pcap_per_flow_max_bytes: '2000000000' },
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -444,7 +815,9 @@ describe('additional local validation', () => {
 			{
 				fields: { ...initial.fields, pcap_max_bytes: '100' },
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -464,7 +837,9 @@ describe('additional local validation', () => {
 					syslog_alert_url_template: 't'.repeat(4097)
 				},
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -484,7 +859,9 @@ describe('additional local validation', () => {
 					storage_clickhouse_url: 'http://127.0.0.1:8123/path?email=a@b'
 				},
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -501,7 +878,9 @@ describe('additional local validation', () => {
 					storage_clickhouse_url: 'http://127.0.0.1:8123?email=a@b'
 				},
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);
@@ -515,7 +894,9 @@ describe('additional local validation', () => {
 					storage_clickhouse_url: 'http://user@127.0.0.1:8123'
 				},
 				passwordMode: 'keep',
-				passwordValue: ''
+				passwordValue: '',
+				ruleAuthKeyValues: {},
+				ruleAuthKeyClear: {}
 			},
 			{ passwordConfigured: false }
 		);

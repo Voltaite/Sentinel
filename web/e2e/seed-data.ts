@@ -105,4 +105,9 @@ export const PCAP_CONTENT = 'SENTINEL_E2E_PCAP_PAYLOAD_v1\n0001020304050607\n';
 
 export const SYSLOG_HOST_A = 'siem-a.e2e.test';
 export const SYSLOG_HOST_B = 'siem-b.e2e.test';
+
+export const RULE_SOURCE = {
+	name: 'e2e-rules',
+	url: 'https://example.test/e2e.rules'
+};
 export const SYSLOG_HOST_OPEN = 'siem-open.e2e.test';
