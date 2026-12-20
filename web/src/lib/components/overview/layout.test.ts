@@ -94,3 +94,115 @@ describe('overview card heights', () => {
 		}
 	});
 });
+
+const timelineComponentPath = 'src/lib/components/overview/OverviewTimeline.svelte';
+const timelineComponent = readWebFile(timelineComponentPath);
+const timelineModule = readWebFile('src/lib/overview/timeline.ts');
+const overviewHeader = readWebFile('src/lib/components/overview/OverviewHeader.svelte');
+const dashboardPage = readWebFile('src/routes/dashboard/+page.svelte');
+
+describe('overview timeline static contract', () => {
+	it('exposes the data-testid hooks on an accessible root without hiding the block', () => {
+		const root = timelineComponent.match(
+			/<div\b[^>]*data-testid="overview-timeline"[^>]*>/
+		);
+		expect(root, 'missing overview-timeline root').not.toBeNull();
+		expect(root![0]).toContain('role="group"');
+		expect(root![0]).toContain('aria-label="时间分布"');
+		expect(root![0]).not.toContain('aria-hidden');
+		expect(root![0]).toContain('class="relative mt-2 min-w-0"');
+		expect(timelineComponent).toContain('data-bucket-count={buckets.length}');
+		expect(timelineComponent).toContain("data-empty={isEmpty ? 'true' : 'false'}");
+		expect(timelineComponent).toContain('class="sr-only" data-testid="overview-timeline-summary"');
+		expect(timelineComponent).toContain('data-testid="overview-timeline-tick"');
+		expect(timelineComponent).toContain('data-testid="overview-timeline-alert-bar"');
+		expect(timelineComponent).toContain('data-testid="overview-timeline-alert-segment"');
+		expect(timelineComponent).toContain('data-testid="overview-timeline-traffic-bar"');
+		expect(timelineComponent).toContain('data-testid="overview-timeline-bucket"');
+		expect(timelineComponent).toContain('data-testid="overview-timeline-tooltip"');
+		expect(timelineComponent).toContain('id="overview-timeline-tooltip"');
+		expect(timelineComponent).toContain('role="tooltip"');
+		expect(timelineComponent).toContain('aria-describedby=');
+		expect(timelineComponent).toContain('data-bucket-index');
+		expect(timelineComponent).toContain('data-height');
+		expect(timelineComponent).toContain('data-severity');
+		expect(timelineComponent).toContain('data-flows');
+		expect(timelineComponent).toContain('data-bytes');
+	});
+
+	it('keeps the SVG decorative while buttons and sr-only text carry accessibility', () => {
+		const svg = timelineComponent.match(/<svg\b[^>]*>/);
+		expect(svg).not.toBeNull();
+		expect(svg![0]).toContain('aria-hidden="true"');
+		expect(timelineComponent).toContain('vector-effect="non-scaling-stroke"');
+		expect(timelineComponent).toContain('focus-visible:');
+		expect(timelineComponent).toContain('Escape');
+		expect(timelineComponent).toContain('onfocus=');
+		expect(timelineComponent).toContain('onblur=');
+		expect(timelineComponent).toContain('onmouseenter=');
+		expect(timelineComponent).toContain('onmouseleave=');
+		expect(timelineComponent).toContain('onclick=');
+	});
+
+	it('uses theme signal tokens, keeps the tooltip in-container and print/quiet-motion safe', () => {
+		for (const token of [
+			'var(--color-sev1-signal)',
+			'var(--color-sev2-signal)',
+			'var(--color-sev3-signal)',
+			'var(--color-sev4-signal)',
+			'var(--color-ink-4)',
+			'var(--color-signal-cyan)',
+			'var(--color-line)',
+			'var(--color-line-strong)',
+			'bg-surface',
+			'text-ink',
+			'var(--color-primary-tint)',
+			'focus-visible:outline-primary'
+		]) {
+			expect(timelineComponent, `missing token ${token}`).toContain(token);
+		}
+		expect(timelineComponent).toContain('pointer-events-none');
+		expect(timelineComponent).toContain('z-20');
+		expect(timelineComponent).toContain('w-[min(18rem,100%)]');
+		expect(timelineComponent).toContain('max-w-full');
+		expect(timelineComponent).toContain('top-full');
+		expect(timelineComponent).toContain('print:hidden');
+		expect(timelineComponent).toContain('motion-reduce:transition-none');
+		expect(timelineComponent).not.toContain('echarts');
+		expect(timelineModule).not.toContain('echarts');
+	});
+
+	it('renders the timeline only inside the header custom-range guard and passes timeline through', () => {
+		expect(overviewHeader).toContain('timeline?: OverviewTimelineData | null');
+		const guardIndex = overviewHeader.indexOf('{#if !customRange}');
+		expect(guardIndex, 'missing {#if !customRange} guard').toBeGreaterThanOrEqual(0);
+		const guardEnd = overviewHeader.indexOf('{/if}', guardIndex);
+		expect(guardEnd, 'missing closing {/if} after custom-range guard').toBeGreaterThan(
+			guardIndex
+		);
+		expect(overviewHeader.split('<OverviewTimeline').length - 1).toBe(1);
+		const componentIndex = overviewHeader.indexOf('<OverviewTimeline');
+		expect(componentIndex).toBeGreaterThan(guardIndex);
+		expect(componentIndex).toBeLessThan(guardEnd);
+		const componentTagEnd = overviewHeader.indexOf('/>', componentIndex);
+		expect(componentTagEnd).toBeGreaterThan(componentIndex);
+		expect(overviewHeader.slice(componentIndex, componentTagEnd)).toContain('{timeline}');
+	});
+
+	it('feeds overview trends only in overview mode and keeps filtered views null', () => {
+		expect(dashboardPage).toContain('timeline={timelineData}');
+		const derivedMatch = dashboardPage.match(
+			/let timelineData = \$derived<OverviewTimelineData \| null>\(([\s\S]*?)\n\t\);/
+		);
+		expect(derivedMatch, 'missing timelineData derived declaration').not.toBeNull();
+		const derived = derivedMatch![1];
+		expect(derived).toContain("viewMode === 'overview' && overview");
+		expect(derived).toContain(': null');
+		expect(derived).toContain('alertsTrend: overview.alerts.trend');
+		expect(derived).toContain('trafficTrend: overview.traffic.trend');
+		expect(derived).toContain('from: overview.window.from');
+		expect(derived).toContain('to: overview.window.to');
+		expect(derived).toContain('bucketSeconds: overview.window.bucket_seconds');
+		expect(derived).not.toContain("viewMode === 'filtered'");
+	});
+});

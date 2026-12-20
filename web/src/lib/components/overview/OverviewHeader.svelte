@@ -12,6 +12,7 @@
 	} from '$lib/overview/window';
 	import { queueUsage } from '$lib/sensor/format';
 	import { formatNumber, formatShanghai } from '$lib/utils/format';
+	import type { OverviewTimelineData } from '$lib/overview/timeline';
 	import OverviewTimeline from './OverviewTimeline.svelte';
 
 	interface Props {
@@ -28,6 +29,7 @@
 		onPresetChange: (preset: OverviewWindowPreset) => void;
 		onRefresh: () => void;
 		onToggleAuto: () => void;
+		timeline?: OverviewTimelineData | null;
 	}
 
 	let {
@@ -43,7 +45,8 @@
 		sensorError,
 		onPresetChange,
 		onRefresh,
-		onToggleAuto
+		onToggleAuto,
+		timeline = null
 	}: Props = $props();
 
 	let capture = $derived(captureStatus(sensor));
@@ -126,6 +129,7 @@
 					{preset}
 					from={windowRange?.from ?? null}
 					to={windowRange?.to ?? null}
+					{timeline}
 				/>
 			{/if}
 		</div>
