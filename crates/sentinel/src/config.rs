@@ -13,7 +13,7 @@
 //! Defaults mirror [`Config::default`] and the checked-in example at
 //! `config/sentinel.example.toml`; a test keeps the two from drifting.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -476,6 +476,18 @@ pub const DEFAULT_RULES_MIN_RULES_RATIO: f64 = 0.5;
 pub const DEFAULT_RULES_RELOAD_SETTLE_MS: u64 = 5_000;
 /// Plain `http://` source URLs are refused unless explicitly allowed.
 pub const DEFAULT_RULES_ALLOW_INSECURE_HTTP: bool = false;
+/// Whether Sentinel manages host NTP configuration by default.
+pub const DEFAULT_NTP_ENABLED: bool = true;
+/// Default NTP servers. The list mixes domestically reachable servers with
+/// redundancy and one international Cloudflare server. Order is fixed.
+pub const DEFAULT_NTP_SERVERS: &[&str] = &[
+    "ntp.aliyun.com",
+    "ntp.tencent.com",
+    "cn.pool.ntp.org",
+    "time.cloudflare.com",
+];
+/// Maximum number of configured NTP servers.
+pub const MAX_NTP_SERVERS: usize = 8;
 
 /// Root configuration document.
 ///
@@ -507,6 +519,8 @@ pub struct Config {
     pub geoip: GeoIpConfig,
     /// Rule sources, version directories and the update schedule.
     pub rules: RulesConfig,
+    /// Host NTP configuration settings.
+    pub ntp: NtpConfig,
     /// Preflight checks run by `sentinel doctor`.
     pub doctor: DoctorConfig,
 }
@@ -1373,6 +1387,31 @@ pub fn default_rule_sources() -> Vec<RuleSourceConfig> {
     ]
 }
 
+/// Host NTP configuration.
+///
+/// Classic NTP has no client authentication; operators should keep the
+/// configured servers on trusted networks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct NtpConfig {
+    /// Whether NTP management/configuration is enabled.
+    pub enabled: bool,
+    /// Ordered NTP server hostnames or IP addresses (1-8 when enabled).
+    pub servers: Vec<String>,
+}
+
+impl Default for NtpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_NTP_ENABLED,
+            servers: DEFAULT_NTP_SERVERS
+                .iter()
+                .map(|server| (*server).to_owned())
+                .collect(),
+        }
+    }
+}
+
 /// `sentinel doctor` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -1935,6 +1974,27 @@ impl Config {
             }
         }
 
+        if self.ntp.servers.len() > MAX_NTP_SERVERS {
+            problems.push(format!(
+                "ntp.servers: too many servers (max {MAX_NTP_SERVERS})"
+            ));
+        } else {
+            if self.ntp.enabled && self.ntp.servers.is_empty() {
+                problems.push(
+                    "ntp.servers: at least one server is required when ntp is enabled".to_owned(),
+                );
+            }
+            let mut seen_ntp_servers = std::collections::HashSet::new();
+            for server in &self.ntp.servers {
+                if let Err(message) = validate_ntp_server(server) {
+                    problems.push(format!("ntp.servers: {message}"));
+                }
+                if !seen_ntp_servers.insert(server.to_ascii_lowercase()) {
+                    problems.push("ntp.servers: duplicate server".to_owned());
+                }
+            }
+        }
+
         if self.doctor.required_kernel_major == 0 {
             problems.push("doctor.required_kernel_major: must be greater than 0".to_owned());
         }
@@ -1971,6 +2031,52 @@ impl Config {
         config.validate()?;
         Ok(config)
     }
+}
+
+/// Validate one NTP server entry: a hostname, IPv4 address or IPv6 address.
+///
+/// Rejects option-like values (leading `-`) or `.`, whitespace, control
+/// characters, shell/URL metacharacters, IPv6 zones/brackets/ports, malformed
+/// dotted quads and invalid hostname labels. Values made only of digits and
+/// dots must parse strictly as IPv4, so `123`, `1.2.3` and `123.` are
+/// rejected instead of falling into the hostname branch. The error text is
+/// fixed and safe to return to the client.
+pub(crate) fn validate_ntp_server(server: &str) -> Result<(), &'static str> {
+    const INVALID: &str = "is not a valid hostname or IP address";
+    if server.is_empty() || server.len() > 253 {
+        return Err(INVALID);
+    }
+    if !server
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'-'))
+    {
+        return Err(INVALID);
+    }
+    if matches!(server.as_bytes()[0], b'-' | b'.') {
+        return Err(INVALID);
+    }
+    if server
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return server.parse::<Ipv4Addr>().map(|_| ()).map_err(|_| INVALID);
+    }
+    if server.contains(':') {
+        return server.parse::<Ipv6Addr>().map(|_| ()).map_err(|_| INVALID);
+    }
+    for label in server.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
 }
 
 /// Parse `HH:MM` in 24-hour form. Returns seconds since midnight.
@@ -3231,5 +3337,214 @@ mod tests {
             let err = Config::from_toml_str(snippet).unwrap_err();
             assert!(err.to_string().contains(field), "{snippet}: {err}");
         }
+    }
+
+    fn ntp_config(enabled: bool, servers: &[&str]) -> Config {
+        Config {
+            ntp: NtpConfig {
+                enabled,
+                servers: servers.iter().map(|server| (*server).to_owned()).collect(),
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn ntp_defaults_and_missing_section_are_backward_compatible() {
+        let defaults = Config::default();
+        assert_eq!(defaults.ntp.enabled, DEFAULT_NTP_ENABLED);
+        assert!(defaults.ntp.enabled);
+        assert_eq!(
+            defaults.ntp.servers,
+            vec![
+                "ntp.aliyun.com".to_owned(),
+                "ntp.tencent.com".to_owned(),
+                "cn.pool.ntp.org".to_owned(),
+                "time.cloudflare.com".to_owned(),
+            ]
+        );
+        assert_eq!(defaults.ntp.servers.len(), DEFAULT_NTP_SERVERS.len());
+
+        // Old configurations without an `[ntp]` table fall back to defaults.
+        let legacy = Config::from_toml_str("[sensor]\nid = \"edge-1\"\n").unwrap();
+        assert_eq!(legacy.ntp, NtpConfig::default());
+        assert_eq!(legacy.sensor.id, "edge-1");
+
+        // A partial `[ntp]` table keeps the default server list.
+        let partial = Config::from_toml_str("[ntp]\nenabled = false\n").unwrap();
+        assert!(!partial.ntp.enabled);
+        assert_eq!(partial.ntp.servers, NtpConfig::default().servers);
+    }
+
+    #[test]
+    fn ntp_validation_accepts_hostnames_and_ip_addresses() {
+        let long_hostname = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long_hostname.len(), 253);
+        let valid = [
+            "ntp.aliyun.com",
+            "NTP.EXAMPLE.COM",
+            "time-1.example.test",
+            "localhost",
+            "192.0.2.10",
+            "203.0.113.254",
+            "2001:db8::1234",
+            "2001:4860:4860::8888",
+            "fe80::1",
+            "::1",
+            "::",
+            "::ffff:192.0.2.1",
+            "2001:db8::1",
+            "123.example.com",
+            "123abc",
+            long_hostname.as_str(),
+        ];
+        for server in valid {
+            let config = ntp_config(true, &[server]);
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{server}: {err}"));
+        }
+        assert!(validate_ntp_server("192.0.2.1").is_ok());
+        assert!(validate_ntp_server("2001:db8::1").is_ok());
+        assert!(validate_ntp_server("::1").is_ok());
+        assert!(validate_ntp_server("::").is_ok());
+        assert!(validate_ntp_server("::ffff:192.0.2.1").is_ok());
+        assert!(validate_ntp_server("pool.ntp.org").is_ok());
+    }
+
+    #[test]
+    fn ntp_validation_rejects_malformed_and_unsafe_servers() {
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let long_server = "a".repeat(254);
+        let invalid = [
+            "",
+            " ntp.example.com",
+            "ntp.example.com ",
+            "ntp example.com",
+            "ntp.example.com\n",
+            "ntp.example.com\r",
+            "ntp.example.com\t",
+            "-x",
+            "--config=/etc/passwd",
+            ".example.com",
+            ":",
+            ":1",
+            "-::1",
+            "::1 ",
+            "::1:zz",
+            "ntp/example",
+            "ntp;example",
+            "ntp$example",
+            "ntp`example",
+            "ntp\"example",
+            "ntp'example",
+            "ntp%example",
+            "123",
+            "123.",
+            "123.456",
+            "999.1.1.1",
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.0.0.1",
+            "fe80::1%eth0",
+            "[2001:db8::1]",
+            "ntp.example.com:123",
+            "2001:db8::zz",
+            "2001:db8:::1",
+            "a..b.example.com",
+            "ntp.example.com.",
+            ".ntp.example.com",
+            "-ntp.example.com",
+            "ntp-.example.com",
+            "ntp_example.com",
+            "例子.example.com",
+            long_label.as_str(),
+            long_server.as_str(),
+        ];
+        for server in invalid {
+            let err = validate_ntp_server(server).unwrap_err();
+            assert_eq!(err, "is not a valid hostname or IP address", "{server:?}");
+            let config = ntp_config(true, &[server]);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("ntp.servers:"), "{server:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn ntp_validation_enforces_count_duplicates_and_enabled() {
+        // Duplicate detection is case-insensitive.
+        let error = ntp_config(true, &["ntp.example.com", "NTP.EXAMPLE.COM"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ntp.servers: duplicate server"), "{error}");
+
+        // More than 8 servers is rejected.
+        let servers: Vec<String> = (0..9)
+            .map(|index| format!("ntp{index}.example.com"))
+            .collect();
+        let config = Config {
+            ntp: NtpConfig {
+                servers,
+                ..NtpConfig::default()
+            },
+            ..Config::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("ntp.servers: too many servers (max 8)"),
+            "{error}"
+        );
+
+        // Enabled requires at least one server.
+        let error = ntp_config(true, &[]).validate().unwrap_err().to_string();
+        assert!(
+            error.contains("ntp.servers: at least one server is required when ntp is enabled"),
+            "{error}"
+        );
+
+        // Disabled allows an empty list and still validates non-empty lists.
+        ntp_config(false, &[]).validate().unwrap();
+        ntp_config(false, &["192.0.2.1", "2001:db8::1"])
+            .validate()
+            .unwrap();
+        assert!(
+            ntp_config(false, &["-oops"])
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ntp.servers:")
+        );
+    }
+
+    #[test]
+    fn ntp_too_many_servers_short_circuits_item_checks() {
+        let config = Config {
+            ntp: NtpConfig {
+                enabled: true,
+                servers: vec!["-bad server".to_owned(); 100],
+            },
+            server: ServerConfig {
+                bind: "not-a-socket-address".to_owned(),
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("ntp.servers: too many servers (max 8)"),
+            "{error}"
+        );
+        assert!(error.contains("server.bind:"), "{error}");
+        assert_eq!(error.matches("ntp.servers:").count(), 1, "{error}");
+        assert!(!error.contains("not a valid hostname"), "{error}");
+        assert!(!error.contains("duplicate"), "{error}");
+        assert!(error.len() < 300, "validation error too long: {error}");
     }
 }
