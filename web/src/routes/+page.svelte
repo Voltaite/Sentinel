@@ -4,7 +4,7 @@
 	import { resolve } from '$app/paths';
 
 	onMount(() => {
-		void goto(resolve('/alerts'), { replaceState: true });
+		void goto(resolve('/dashboard'), { replaceState: true });
 	});
 </script>
 
@@ -13,5 +13,5 @@
 </svelte:head>
 
 <div class="flex min-h-screen items-center justify-center bg-canvas px-4 text-sm text-ink-3">
-	正在跳转到告警页…
+	正在跳转到总览…
 </div>

@@ -2,22 +2,32 @@
 	import type { SankeyData } from '$lib/api/client';
 	import {
 		buildSankeyOption,
-		SANKEY_KIND_LEGEND,
+		sankeyKindLegend,
 		type ChartClickParams
 	} from '$lib/dashboard/charts';
+	import { sankeyNodeDisplayLabel } from '$lib/dashboard/format';
+	import { isUngroupedSankeyNode } from '$lib/dashboard/links';
+	import { chartThemeStore } from '$lib/theme/theme';
 	import EChart from './EChart.svelte';
 
 	interface Props {
 		data: SankeyData;
 		onEventTypeClick: (eventType: string) => void;
 		onNodeClick: (node: { kind: string; id: string }) => void;
+		title?: string;
 	}
 
-	let { data, onEventTypeClick, onNodeClick }: Props = $props();
+	let { data, onEventTypeClick, onNodeClick, title = '攻击关系 Sankey' }: Props = $props();
 
-	let option = $derived(buildSankeyOption(data));
+	let option = $derived(buildSankeyOption(data, $chartThemeStore));
+	let legend = $derived(sankeyKindLegend($chartThemeStore));
 	let hasData = $derived(
 		data.nodes.length > 0 && data.links.some((link) => link.value > 0)
+	);
+	let assetGroups = $derived(
+		data.nodes
+			.filter((node) => node.kind === 'asset_group' && !isUngroupedSankeyNode(node))
+			.map((node) => ({ node, label: sankeyNodeDisplayLabel(node) }))
 	);
 
 	function handleChartClick(params: ChartClickParams): void {
@@ -38,7 +48,7 @@
 <section class="panel p-3">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">攻击关系 Sankey</h2>
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">{title}</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				威胁来源 → 事件类型 → 受害目标 → 资产组 · 点击节点写入筛选并联动所有模块
 			</p>
@@ -47,7 +57,7 @@
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] leading-snug text-ink-3">
-			{#each SANKEY_KIND_LEGEND as entry (entry.kind)}
+			{#each legend as entry (entry.kind)}
 				<span class="inline-flex items-center gap-1">
 					<span class="h-2 w-2 shrink-0" style="background-color: {entry.color}"></span>
 					{entry.label}
@@ -77,6 +87,21 @@
 		<p class="mt-1 text-[12px] leading-snug text-ink-3">
 			节点超过 48 个时自动隐藏文字标签，悬停节点或连线查看详情。“未分组”节点没有对应筛选值，不可点击筛选。
 		</p>
+		{#if assetGroups.length > 0}
+			<div class="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="按资产组下钻">
+				<span class="text-[11px] leading-snug text-ink-3">按资产组下钻：</span>
+				{#each assetGroups as group (group.node.id)}
+					<button
+						type="button"
+						class="btn btn-sm border border-line-strong bg-surface px-2 text-[11px] text-ink-2 hover:bg-sunken"
+						title="按资产组 {group.label} 筛选（写入 asset_group）"
+						onclick={() => onNodeClick({ kind: group.node.kind, id: group.node.id })}
+					>
+						{group.label}
+					</button>
+				{/each}
+			</div>
+		{/if}
 	{:else}
 		<div
 			class="mt-3 flex h-40 items-center justify-center border border-dashed border-line bg-sunken text-[12px] text-ink-3"

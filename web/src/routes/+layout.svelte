@@ -8,6 +8,12 @@
 	import { sanitizeRedirect } from '$lib/auth/login';
 	import { restoreSession, sessionStore } from '$lib/auth/session';
 	import AppShell from '$lib/components/AppShell.svelte';
+	import {
+		initPrintTheme,
+		initTheme,
+		syncThemeFromStorage,
+		THEME_STORAGE_KEY
+	} from '$lib/theme/theme';
 
 	let { children } = $props();
 
@@ -15,7 +21,17 @@
 	let status = $derived($sessionStore.status);
 
 	onMount(() => {
+		initTheme();
+		const cleanupPrint = initPrintTheme();
+		const handleStorage = (event: StorageEvent) => {
+			if (event.key === THEME_STORAGE_KEY) syncThemeFromStorage(event.newValue);
+		};
+		window.addEventListener('storage', handleStorage);
 		void restoreSession();
+		return () => {
+			cleanupPrint();
+			window.removeEventListener('storage', handleStorage);
+		};
 	});
 
 	// Revalidate the session when the route path changes (not on the initial
@@ -34,7 +50,7 @@
 
 	$effect(() => {
 		if (pathname === '/') {
-			navigate('/alerts');
+			navigate('/dashboard');
 			return;
 		}
 		if (pathname === '/login') {

@@ -87,12 +87,41 @@ export function withAssetGroupFilter(filters: AlertFilters, group: string): Aler
 	return next;
 }
 
+/** Set one signature-id filter (replacing any previous value). */
+export function withSignatureFilter(
+	filters: AlertFilters,
+	signatureId: number | string
+): AlertFilters {
+	const next = cloneAlertFilters(filters);
+	next.signature_id = String(signatureId).trim();
+	return next;
+}
+
+/** Set one destination-port filter; invalid ports clear the field. */
+export function withDestPortFilter(filters: AlertFilters, port: number | string): AlertFilters {
+	const next = cloneAlertFilters(filters);
+	const raw = String(port).trim();
+	const value = Number(raw);
+	const valid = raw !== '' && Number.isInteger(value) && value >= 0 && value <= 65535;
+	next.dst_port = valid ? String(value) : '';
+	return next;
+}
+
 /** Filter patch derived from a Sankey node kind/id (`src:`, `target:`, `group:`). */
 export interface SankeyNodeFilterPatch {
 	src_ip?: string;
 	dst_ip?: string;
 	dst_port?: string;
 	asset_group?: string;
+}
+
+/**
+ * Whether a Sankey node is the synthetic ungrouped bucket. Only the reserved
+ * `group:__ungrouped__` id is ungrouped; a real asset group named 「未分组」
+ * (id `group:未分组`) remains filterable.
+ */
+export function isUngroupedSankeyNode(node: { kind: string; id: string }): boolean {
+	return node.kind === 'asset_group' && node.id.trim() === 'group:__ungrouped__';
 }
 
 /**
@@ -121,8 +150,9 @@ export function filterFromSankeyNode(node: {
 		return { dst_ip: dstIp, dst_port: String(portNumber) };
 	}
 	if (node.kind === 'asset_group' && id.startsWith('group:')) {
+		if (isUngroupedSankeyNode(node)) return null;
 		const group = id.slice(6).trim();
-		if (!group || group === '__ungrouped__') return null;
+		if (!group) return null;
 		return { asset_group: group };
 	}
 	return null;
