@@ -365,6 +365,9 @@ pub async fn serve(config: Config) -> Result<()> {
         .with_context(|| format!("failed to bind {bind}"))?;
 
     let settings_runtime = Arc::new(SettingsRuntime::new((*config).clone()));
+    let control = ServiceControl::default();
+    settings_runtime.attach_control_backend(control.backend());
+    settings_runtime.attach_ntp_gate(control.ntp_gate());
     let telemetry = Arc::new(Telemetry::new(config.ingest.queue_capacity));
     let queue_capacity = usize::try_from(config.ingest.queue_capacity)
         .unwrap_or(usize::MAX)
@@ -478,7 +481,7 @@ pub async fn serve(config: Config) -> Result<()> {
         auth,
         settings: Arc::clone(&settings_runtime),
         labels,
-        control: ServiceControl::default(),
+        control,
     };
 
     if config.auth.require_auth {

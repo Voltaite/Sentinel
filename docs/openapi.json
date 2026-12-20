@@ -4766,6 +4766,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Applying the NTP configuration on the host failed; previous version preserved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4904,6 +4914,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Applying the NTP configuration on the host failed; previous version preserved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4996,6 +5016,16 @@
           },
           "500": {
             "description": "Apply failed; previous version preserved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Applying the NTP configuration on the host failed; previous version preserved",
             "content": {
               "application/json": {
                 "schema": {
@@ -5552,6 +5582,235 @@
           },
           "500": {
             "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/ntp/apply": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Push the currently applied NTP configuration to the host.",
+        "description": "Refuses with 409 while a settings draft is pending. Helper failures map to\n503 (`host_control_failed` for a rejected command, `unavailable` for a\nmissing/unreachable helper) and a busy helper maps to 409.",
+        "operationId": "apply_ntp",
+        "responses": {
+          "200": {
+            "description": "NTP configuration pushed to the host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NtpApplyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may push NTP configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A settings draft is pending or the helper is busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A recent NTP control request is still in cooldown",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds before retrying"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The control helper rejected the command or is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/ntp/resync": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Force the host to resynchronise its clock.",
+        "operationId": "resync_ntp",
+        "responses": {
+          "200": {
+            "description": "NTP resynchronisation requested",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NtpResyncResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may resynchronise host time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The helper is busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A recent NTP control request is still in cooldown",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds before retrying"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The control helper rejected the command or is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/ntp/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Host NTP status.",
+        "description": "Helper/transport failures do not become 5xx: the response is HTTP 200 with\n`available=false` and the sanitised reason in `message`.",
+        "operationId": "ntp_status",
+        "responses": {
+          "200": {
+            "description": "Host NTP status (degraded with available=false on helper failure)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NtpStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an admin may read host NTP status",
             "content": {
               "application/json": {
                 "schema": {
@@ -8520,6 +8779,118 @@
           }
         }
       },
+      "NtpApplyResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/system/ntp/apply` response.",
+        "required": [
+          "applied",
+          "enabled",
+          "servers"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "description": "Always `true`; a failure is an error response."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether NTP management is enabled in the pushed configuration."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Servers pushed to the host, in order."
+          }
+        }
+      },
+      "NtpResyncResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/system/ntp/resync` response.",
+        "required": [
+          "resynced"
+        ],
+        "properties": {
+          "resynced": {
+            "type": "boolean",
+            "description": "Always `true`; a failure is an error response."
+          }
+        }
+      },
+      "NtpStatusResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/system/ntp/status` response.",
+        "required": [
+          "available",
+          "active",
+          "managed"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "description": "Whether the NTP service is active."
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Whether an NTP implementation/binary is available on the host."
+          },
+          "last_sync": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last successful synchronisation timestamp, when known."
+          },
+          "managed": {
+            "type": "boolean",
+            "description": "Whether Sentinel manages the host NTP configuration."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human readable status/diagnostic message."
+          },
+          "offset_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Clock offset in milliseconds, when known."
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Configured/current NTP server name, when known."
+          },
+          "server_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resolved address of the current NTP server, when known."
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "NTP service name on the host (`systemd-timesyncd`, ...), when known."
+          },
+          "synchronized": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the host clock is synchronised, when known."
+          }
+        }
+      },
       "PcapItem": {
         "type": "object",
         "description": "One `pcap` row.",
@@ -10983,6 +11354,25 @@
             "default": null,
             "minimum": 0
           },
+          "ntp_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`ntp.enabled`: whether Sentinel manages host NTP configuration.",
+            "default": null
+          },
+          "ntp_servers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "`ntp.servers`: ordered NTP server hostnames or IP addresses (max 8).",
+            "default": null
+          },
           "pcap_disk_high_watermark": {
             "type": [
               "number",
@@ -11424,6 +11814,8 @@
           "geoip_enabled",
           "geoip_dir",
           "geoip_warning_days",
+          "ntp_enabled",
+          "ntp_servers",
           "draft_pending",
           "diff",
           "drift",
@@ -11552,6 +11944,17 @@
           "note": {
             "type": "string",
             "description": "How to apply an edit."
+          },
+          "ntp_enabled": {
+            "type": "boolean",
+            "description": "Whether Sentinel manages host NTP configuration."
+          },
+          "ntp_servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered NTP servers configured for the host."
           },
           "pcap_disk_high_watermark": {
             "type": "number",

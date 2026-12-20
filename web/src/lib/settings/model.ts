@@ -6,6 +6,7 @@ import {
 	type SettingsRuleSource,
 	type SettingsSummary
 } from '../api/client';
+import { translateNtpControlError } from '../ntp/ntp';
 import { configKeyLabel } from './labels';
 
 export const SECRET_MASK = '***';
@@ -1222,6 +1223,8 @@ export function settingsFieldKeyForError(
 	if (raw === 'syslog.tls_cert and syslog.tls_key') {
 		return 'syslog_tls_cert';
 	}
+	if (raw === 'ntp.servers' || raw === 'ntp_servers') return 'ntp_servers';
+	if (raw === 'ntp.enabled' || raw === 'ntp_enabled') return 'ntp_enabled';
 	if (raw.startsWith(RULE_AUTH_KEY_PREFIX) && raw.length > RULE_AUTH_KEY_PREFIX.length) {
 		return raw;
 	}
@@ -1412,6 +1415,22 @@ const validationRules: Array<{
 	{
 		pattern: /^(.+?): "?([^"]+)"? must be non-empty and use only A-Z, a-z, 0-9 or _$/i,
 		format: (match) => `${labelAndKey(match[1])}不能为空，且只能包含字母、数字和下划线。`
+	},
+	{
+		pattern: /^(.+?):\s*is not a valid hostname or IP address$/i,
+		format: (match) => `${labelAndKey(match[1])}不是有效的主机名或 IP 地址。`
+	},
+	{
+		pattern: /^(.+?):\s*too many servers \(max (\d+)\)$/i,
+		format: (match) => `最多配置 ${match[2]} 个 NTP 服务器。`
+	},
+	{
+		pattern: /^(.+?):\s*at least one server is required when ntp is enabled$/i,
+		format: () => '启用时间同步时至少需要 1 个 NTP 服务器。'
+	},
+	{
+		pattern: /^(.+?):\s*duplicate server$/i,
+		format: () => '服务器地址不能重复。'
 	}
 ];
 
@@ -1562,6 +1581,14 @@ export function settingsErrorMessage(
 			return `目标不存在：${error.detail || error.message}`;
 		}
 		if (error.status === 409) {
+			const conflictDetail = (error.detail || '').trim();
+			if (
+				/^pending settings draft must be applied before pushing NTP configuration to the host$/i.test(
+					conflictDetail
+				)
+			) {
+				return '存在未应用的配置草稿，请先到「应用」页应用配置后再下发到主机。';
+			}
 			if (context === 'syslogTest') {
 				return 'syslog 未启用：请先在配置中启用 syslog 并应用，再发送测试消息。';
 			}
@@ -1577,6 +1604,10 @@ export function settingsErrorMessage(
 			return `服务端错误：${error.detail || error.message}`;
 		}
 		if (error.status === 503) {
+			if (error.code === 'host_control_failed') {
+				const reason = translateNtpControlError(error.detail || error.message);
+				return `NTP 配置未应用到主机：${reason}（已保留上一版本，可在版本历史查看 rejected 记录）。`;
+			}
 			if (context === 'syslogTest') {
 				const detail = error.detail.trim();
 				return detail

@@ -22,6 +22,7 @@ pub mod assets;
 pub mod audit;
 pub mod dashboard;
 pub mod flows;
+pub mod ntp;
 pub mod pcap;
 pub mod rules;
 pub mod settings;
@@ -72,6 +73,9 @@ pub fn router(auth: AuthState) -> Router<AppState> {
             "/system/suricata/reload",
             post(system_control::reload_suricata),
         )
+        .route("/system/ntp/status", get(ntp::ntp_status))
+        .route("/system/ntp/apply", post(ntp::apply_ntp))
+        .route("/system/ntp/resync", post(ntp::resync_ntp))
         .route(
             "/system/operations/{id}",
             get(system_control::get_operation),
@@ -721,6 +725,18 @@ impl ApiError {
         }
     }
 
+    /// 503 when the privileged host-control helper rejected an NTP apply or
+    /// resync; `message` is the sanitised helper reason.
+    pub fn host_control_failed(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "host_control_failed",
+            message: message.into(),
+            field: None,
+            retry_after: None,
+        }
+    }
+
     /// 500 for a dependency failure. The detail is logged, not returned.
     pub fn internal(context: &str, err: &dyn std::fmt::Display) -> Self {
         error!(target: "sentinel::api", "{context}: {err}");
@@ -818,6 +834,9 @@ impl Modify for SecurityAddon {
         system_control::restart_sentinel,
         system_control::reload_suricata,
         system_control::get_operation,
+        ntp::ntp_status,
+        ntp::apply_ntp,
+        ntp::resync_ntp,
         alerts::list_alerts,
         alerts::alert_timeseries,
         alerts::batch_set_alert_state,
@@ -885,6 +904,9 @@ impl Modify for SecurityAddon {
         system_control::ServiceOperationResponse,
         crate::service_control::ServiceAction,
         crate::service_control::ServiceOperationStatus,
+        ntp::NtpStatusResponse,
+        ntp::NtpApplyResponse,
+        ntp::NtpResyncResponse,
         observe::ActiveAlert,
         observe::RulesSummary,
         observe::DiskTargetStatus,
@@ -1075,6 +1097,9 @@ mod tests {
             "/api/v1/system/restart",
             "/api/v1/system/suricata/reload",
             "/api/v1/system/operations/{id}",
+            "/api/v1/system/ntp/status",
+            "/api/v1/system/ntp/apply",
+            "/api/v1/system/ntp/resync",
             "/api/v1/alerts",
             "/api/v1/alerts/timeseries",
             "/api/v1/alerts/batch-state",
@@ -1129,6 +1154,9 @@ mod tests {
             "ServiceOperationResponse",
             "ServiceAction",
             "ServiceOperationStatus",
+            "NtpStatusResponse",
+            "NtpApplyResponse",
+            "NtpResyncResponse",
         ] {
             assert!(
                 doc["components"]["schemas"].get(schema).is_some(),

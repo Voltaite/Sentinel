@@ -206,8 +206,9 @@ scripts/verify-package.sh <tarball> --keep
     `TriggerLimitIntervalSec=10`/`TriggerLimitBurst=20`/`SocketUser=sentinel`/
     `SocketGroup=sentinel-capture`/`SocketMode=0600` 等字段，以及
     `sentinel-control@.service` 只有一个
-    `ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py` 与
-    socket/oneshot/超时字段；再复制到临时目录把 `ExecStart` 指向解包后的
+    `ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py`、
+    `ReadWritePaths=-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d -/etc/chrony/sources.d`
+    与 socket/oneshot/超时字段；再复制到临时目录把 `ExecStart` 指向解包后的
     `bin/sentinel` 与 `share/sentinel/scripts/service-control-helper.py`，分别运行
     `systemd-analyze verify --man=no`；同时检查两个 drop-in 结构。未安装
     `systemd-analyze` 时记录 SKIP，不失败。
@@ -229,12 +230,27 @@ staging（tarball、解包目录、仓库根）安装后 `/usr/share/doc/sentine
 与 SBOM 且权限 0644、拒绝 `--init-admin`、配置保护与 `--force` 备份（含 dangling
 symlink 备份路径）、解包包内脚本无 `--from` 自动探测与安装副本清晰报错、`uninstall.sh --purge`
 护栏与 symlink 安全删除、staging 安装/卸载的 `sentinel-control` 两个 unit 与
-helper 脚本断言；并调用 `scripts/test-service-control.sh` 在临时目录用假
-`systemctl`（记录调用时间）与临时锁路径验证 helper 三条命令、guard `release`/EOF
-释放锁与 `restart-sentinel` commit 前不重启、commit 后立即第二个 `ok` 与 2 秒
-延迟、busy/unknown/参数拒绝、错误单行化
-（无控制字符）与状态目录安全（symlink/非目录/权限过宽）检查（不碰宿主
-`/var/lib/sentinel` 或正式服务）。`install.sh` 另有测试专用环境变量组合
+helper 脚本断言；staging 安装创建空的 `/etc/systemd/timesyncd.conf.d`（`0755`，
+不写 NTP 配置文件），仅当 `/etc/chrony` 已存在时创建空的 `/etc/chrony/sources.d`；
+staging 卸载只删除 `sentinel.conf`/`sentinel.sources` 与空目录，保留非 Sentinel
+文件和调用宿主 `systemctl` 的断言同步覆盖。并调用
+`scripts/test-service-control.sh` 在临时目录用假 `systemctl`（记录调用时间）、
+假 `timedatectl`/`chronyc`、临时锁路径（`SENTINEL_CONTROL_NTP_LOCK` 等）与临时
+NTP 配置根（`SENTINEL_CONTROL_NTP_ETC`）验证 helper 六个固定动作
+（`guard-upgrade`/`restart-sentinel`/`reload-suricata`/`ntp-status`/`apply-ntp`/
+`ntp-resync`）：guard `release`/EOF 释放锁与 `restart-sentinel` commit 前不重启、
+commit 后立即第二个 `ok` 与 2 秒延迟、busy/unknown/参数拒绝、错误单行化
+（无控制字符）与状态目录安全（symlink/非目录/权限过宽）；NTP 部分覆盖服务检测
+优先级、状态字段解析与降级、timesyncd/chrony drop-in 内容与 0644、启用/禁用
+systemctl 调用顺序、chrony.conf 缺少 `sourcedir` 拒绝、目录缺失/符号链接/权限
+过宽拒绝、旧配置与 `UnitFileState`/`ActiveState` 恢复、`apply-ntp` 输入校验
+（含数字单标签 `123`/`1.2.3` 拒绝与 `123abc`/`123.example.com` 接受）与第二行
+超时、NTP 控制锁 `busy`（`apply-ntp`/`ntp-resync` 回 `busy`，`ntp-status` 只读
+不受影响）、超时常量（`systemctl show`/`timedatectl`/`chronyc` 3 秒、NTP
+systemctl 15 秒、既有动作 `run_program` 默认无超时）、`ntp-resync` 仅重启活跃服务
+（已安装但 inactive 返回 `ntp_no_service: no active NTP service found`）、错误码
+与单行 OSError 处理（不碰宿主 `/var/lib/sentinel`、`/etc` 或正式服务）。
+`install.sh` 另有测试专用环境变量组合
 `SENTINEL_TEST_LIVE_ROOT=<dir> SENTINEL_INSTALL_TEST_LIVE_ROOT=1`（要求
 `--no-systemd --no-admin`，自动强制 `no_user=1` 并在未传 `--no-user` 时 WARN，
 不能与 `--destdir` 同用），只用于让 live-root `dest_path` 逐级 symlink 检查走

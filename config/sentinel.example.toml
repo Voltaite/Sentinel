@@ -287,6 +287,14 @@ url = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suri
 enabled = true
 format = "rules"
 
+[ntp]
+# Manage host NTP configuration through Sentinel (systemd-timesyncd or chrony).
+enabled = true
+# Ordered server list (max 8): domestic Aliyun/Tencent, the CN pool for
+# redundancy and Cloudflare as an international fallback.
+# Classic NTP has no authentication; keep the servers on trusted networks.
+servers = ["ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org", "time.cloudflare.com"]
+
 [doctor]
 # 10 GiB.
 min_free_bytes = 10737418240

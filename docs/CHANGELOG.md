@@ -2,6 +2,115 @@
 
 ## 未发布
 
+### NTP 时间同步设置与主机下发
+
+- 新增 `[ntp]` 配置表：`enabled`（默认 `true`）与 `servers`（默认
+  `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
+  最多 8 个，启用时至少 1 个；仅接受合法主机名/IPv4/IPv6 字面量（IPv6 可写
+  `2001:db8::1`/`::1`），拒绝端口、空格、控制/选项/命令字符与大小写不敏感重复；
+  全部由数字和点组成的条目（含无点 `"123"`、`"1.2.3"`、`"123."`）必须是合法
+  IPv4，`123abc`/`123.example.com` 按主机名接受；超过 8 个只报一条数量错误并短路
+  逐项/重复校验）。默认列表兼顾国内可达（阿里/腾讯 DNS）、国内公共池与国际
+  anycast 冗余；企业内网应改为可信内网 NTP 服务器。`config/sentinel.example.toml`
+  同步示例与安全注释（说明同时支持 systemd-timesyncd/chrony）；旧配置/导出缺
+  `[ntp]` 时使用默认值（向后兼容）。
+- 设置管理 API/版本：`GET/PATCH /api/v1/settings` 新增 `ntp_enabled`、
+  `ntp_servers`（校验错误 `field=ntp_servers`）；版本、diff、回滚、导入/导出与
+  脱敏快照自动包含 `[ntp]`；`POST /settings/apply` 仅在 NTP 配置相对上次已应用/
+  启动基线变化时经 helper 下发主机，成功把 `ntp.enabled`/`ntp.servers` 归入
+  `applied_runtime`（无需重启 `sentinel serve`），未变化不触碰主机（首次安装/普通
+  apply 不会自动改主机 NTP）；下发失败返回新错误码 `host_control_failed`（HTTP
+  503），保留上一版本并记录 `rejected` 版本、审计 failure，草稿回退到上一基线。
+  并发与补偿：settings apply 等待并持有共享 `ntp_gate` 直到 SQLite 提交/runtime
+  commit 完成；主机下发成功但随后本地版本提交失败时，用上一已应用 NTP 配置补偿
+  回滚主机并在 rejected 版本 `status_message` 追加 `(host NTP rolled back)` 或
+  `(host NTP rollback failed)`（API 返回 500 `apply_failed`，上一 applied 版本
+  保留）；仅补偿失败或进程在主机下发后/SQLite 提交前崩溃、被
+  `system/restart` 重启（不检查 NTP gate）时残留不一致，恢复需核对主机 drop-in/
+  状态后在“时间同步”标签页用“下发配置到主机”对齐当前已应用配置，重试失败目标
+  需重新 PATCH/导入后再 apply。
+- 新增仅 admin 的 NTP 控制 API：`GET /api/v1/system/ntp/status`（10 字段状态；
+  helper 失败/无服务/旧 helper 仍返回 HTTP 200 `available=false` 与净化 message，
+  不写审计、不取 gate）、`POST /api/v1/system/ntp/apply`（下发当前已应用配置；
+  未应用草稿 409；成功 200 `{applied,enabled,servers}`；审计 `system.ntp_apply`）、
+  `POST /api/v1/system/ntp/resync`（仅重启活跃同步服务，已安装但 inactive 返回
+  `ntp_no_service: no active NTP service found` 且不启动；审计
+  `system.ntp_resync`）；写接口 cookie 需 CSRF，helper 拒绝 503
+  `host_control_failed`、通道未装/不可达/超时 503 `unavailable`、helper busy 409；
+  与 settings apply 共享 `ntp_gate`，系统接口 `try_lock` 占用立即 409
+  `conflict`（审计 outcome busy、reason `ntp_busy`），两个写接口另共用 5 秒冷却
+  仅做限流（仅实际调用 helper 的尝试写入冷却，草稿 409/读取配置失败 500 不写冷却；
+  429 `rate_limited` + `Retry-After`）；Rust 客户端 NTP 状态超时 30 秒、
+  apply/resync 90 秒单 deadline（helper apply 成功最坏约 36 秒、回滚最坏约 69 秒，
+  resync 最坏约 21 秒）。所有 NTP 接口含 GET 均要求 admin
+  （viewer/read token 403，未登录 401）。
+- root helper `scripts/service-control-helper.py` 新增三项 NTP 固定动作：
+  `ntp-status`（只读返回 `ok {json}` 状态 JSON，不加锁）、`apply-ntp`（第二行
+  严格 JSON `{"enabled":bool,"servers":[...]}`，≤4096 字节、超时 5 秒）、
+  `ntp-resync`（仅重启活跃服务）；现有 `guard-upgrade`/`restart-sentinel`/
+  `reload-suricata` 不变且 subprocess 仍无超时。NTP 动作不取升级锁；
+  `apply-ntp`/`ntp-resync` 获取独立 NTP 控制锁
+  `/var/lib/sentinel/upgrade/.ntp-control.lock`（被占用回 `busy` 并退出 0），
+  `ntp-status` 不加锁。自动检测服务优先级 chrony active > systemd-timesyncd
+  active > 已加载 chrony > 已加载 systemd-timesyncd；systemd-timesyncd 写
+  `/etc/systemd/timesyncd.conf.d/sentinel.conf`（`[Time]` + `NTP=...`，0644），
+  chrony 先校验 `/etc/chrony/chrony.conf` 含 `sourcedir /etc/chrony/sources.d`
+  再写 `/etc/chrony/sources.d/sentinel.sources`（`server <host> iburst`）；启用
+  `enable --now` 后 `restart`/`reload-or-restart`，禁用删除 drop-in 并
+  `disable --now`；同目录 O_EXCL|O_NOFOLLOW 临时文件 + fsync + rename 原子写，
+  逐级 openat/O_NOFOLLOW 并拒绝 symlink/非 root 属主/group-other 可写目录，目录
+  缺失不创建；systemctl 失败恢复旧文件、尽力恢复服务之前的 `UnitFileState`/
+  `ActiveState`（start/stop/enable/disable，失败记 journal），仅原服务 active 时
+  尝试旧配置 reload/restart；文件系统 OSError 统一转单行 `ntp_write_failed`
+  （`ntp-resync` 转 `ntp_service_failed`）或状态 JSON 降级，不冒泡 traceback。
+  helper 超时：`systemctl show`/`timedatectl`/`chronyc` 3 秒，NTP `systemctl`
+  变更 15 秒。错误码固定 `ntp_invalid_request`/`ntp_no_service`/
+  `ntp_dir_missing`/`ntp_write_failed`/`ntp_service_failed`/
+  `ntp_chrony_include_missing`（单行、去控制字符、约 300 字符，stderr→journald
+  不记录完整配置内容）；测试钩子新增 `SENTINEL_CONTROL_NTP_ETC` 与
+  `SENTINEL_CONTROL_NTP_LOCK`（仅 `SENTINEL_CONTROL_TESTING=1` 生效）。
+- systemd/安装/卸载：`sentinel-control@.service` 的 `ReadWritePaths` 扩展为
+  `-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d -/etc/chrony/sources.d`；
+  `install.sh` 创建空目录 `/etc/systemd/timesyncd.conf.d`（0755 root:root）并在
+  `/etc/chrony` 已存在且非 symlink 时创建空的 `/etc/chrony/sources.d`（不写 NTP
+  配置、不改主机时间同步）；`uninstall.sh --systemd` 删除两个 Sentinel drop-in
+  文件、回收空目录，并在 live root 对 active 的 timesyncd/chrony 执行
+  `restart`/`reload-or-restart`（保留非 Sentinel 文件，`--destdir` 不调用宿主
+  systemctl）。
+- WebUI：设置页新增“时间同步”标签页（`NtpPanel.svelte`，仅管理员），展示状态
+  字段（最后同步时间按 24 小时制北京时间显示）、保存/应用 NTP 配置（启用开关、
+  服务器列表增删/上移/下移、草稿 PATCH/重置）、二次确认的“下发配置到主机”与
+  “重新同步”，处理草稿/未保存拦截及 409/429/503、错误翻译与降级提示；保存草稿
+  只更新页面配置，apply/rollback/import 后才刷新主机状态。外部刷新在非 dirty 时
+  同步草稿，dirty 时保留草稿并标记 stale，显示提示条与“放弃草稿并加载最新配置”
+  按钮（重置采用最新配置而非旧基线），保存成功后按 PATCH 响应更新基线；前端校验
+  同步数字单标签规则；`settingsErrorMessage` 将 503 `host_control_failed` 映射为
+  “NTP 配置未应用到主机：<中文原因>（已保留上一版本，可在版本历史查看 rejected
+  记录）”，409 待应用草稿映射中文提示。新增 `web/src/lib/ntp/ntp.ts` 与 Vitest
+  用例（`web/src/lib/ntp/ntp.test.ts`、`web/src/lib/api/ntp.test.ts`、
+  `web/src/lib/settings/model.test.ts` 的 NTP 错误映射），客户端封装
+  `getNtpStatus`/`applyNtpToHost`/`resyncNtp`，前端 OpenAPI 类型
+  `web/src/lib/api/schema.ts` 已同步。契约 `docs/openapi.json` 更新，
+  `scripts/openapi-check.sh` 校验。
+- 测试与打包：`config.rs` 补 NTP 默认值/校验单测（含数字单标签与超过 8 个短路）；
+  `settings_management.rs` 补 NTP 设置 PATCH/apply/失败 rejected/回滚/导入导出/
+  主机补偿回滚与补偿失败摘要/`ntp_gate` 并发 409 `ntp_busy`/API 错误映射/冷却/
+  审计/RBAC/CSRF 用例；`scripts/test-service-control.sh` 增加隔离 NTP 测试（假
+  `systemctl`/`timedatectl`/`chronyc` + 临时 NTP 等根/临时 NTP 锁路径，覆盖
+  NTP 锁 busy 与 status 不受影响、超时常量、服务状态恢复、resync 仅 active、
+  数字单标签与第二行超时）；`test-packaging.sh` 与 `verify-package.sh` 增加 NTP
+  空目录创建/仅清理 Sentinel 文件/`ReadWritePaths` 断言。新增
+  `web/e2e/specs/ntp-settings.spec.ts`（5 个用例，覆盖交互/PATCH 请求体、状态卡
+  与降级/下发/重新同步、viewer 不可见、stale 重置、多视口与焦点/键盘；使用 route
+  mock 阻断系统 NTP 端点，不触真实 NTP；受 ClickHouse 认证/测试库凭据尚未就绪
+  影响，尚未在真实浏览器环境执行）。
+- 文档同步 `docs/ADMIN.md`、`docs/INSTALL.md`、`docs/RUNBOOK.md`、
+  `docs/UPGRADE.md`、`docs/USER.md`、`docs/PACKAGING.md`、
+  `docs/KNOWN_ISSUES.md`、`CONTEXT.md` 与 `deploy/systemd/README.md`：配置/
+  校验/安全提示（NTP 无认证、只使用可信源、限制 UDP 123 出向）、主机生效方式与
+  状态含义、错误码/降级/审计/限流/超时/一致性补偿、卸载清理、升级补齐与回滚、
+  已知边界。
+
 ### 规则源：可选 IPsum 示例源与 ip-list 格式
 
 - 新增可选示例规则源 IPsum（`ipsum`，**默认不启用**，默认四源

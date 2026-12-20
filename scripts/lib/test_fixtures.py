@@ -246,7 +246,9 @@ def cmd_fake_package(dst_tar):
         ),
         "lib/systemd/system/sentinel-control@.service": (
             b"[Service]\nType=oneshot\n"
-            b"ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py\n",
+            b"ExecStart=/usr/lib/sentinel/scripts/service-control-helper.py\n"
+            b"ReadWritePaths=-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d "
+            b"-/etc/chrony/sources.d\n",
             0o644,
         ),
         "lib/systemd/system/suricata.service.d/sentinel.conf": (b"[Service]\nNice=10\n", 0o644),

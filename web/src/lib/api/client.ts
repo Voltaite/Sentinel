@@ -109,6 +109,9 @@ export type AssetNetworkInput = components['schemas']['AssetNetworkRequest'];
 export type AssetProfile = components['schemas']['AssetProfileResponse'];
 export type AssetProfileAlert = components['schemas']['ProfileRecentAlert'];
 export type AssetProfileWindow = components['schemas']['AssetProfileWindow'];
+export type NtpStatusResponse = components['schemas']['NtpStatusResponse'];
+export type NtpApplyResponse = components['schemas']['NtpApplyResponse'];
+export type NtpResyncResponse = components['schemas']['NtpResyncResponse'];
 export type SettingsSummary = components['schemas']['SettingsResponse'];
 /** Partial desired-state body accepted by `PATCH`/`PUT /api/v1/settings`. */
 export type SettingsPatch = Partial<components['schemas']['SettingsPatch']>;
@@ -642,6 +645,55 @@ export async function getServiceOperation(
 	const { data, error, response } = await client.GET('/api/v1/system/operations/{id}', {
 		params: { path: { id } },
 		cache: 'no-store',
+		signal: options.signal
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+// --- Host NTP endpoints -----------------------------------------------------
+
+/**
+ * `GET /api/v1/system/ntp/status`: host NTP status through the control helper.
+ * Helper failures degrade to HTTP 200 with `available=false` and `message`, so
+ * this still resolves to a status payload in that case.
+ */
+export async function getNtpStatus(
+	client: Client<paths> = api,
+	options: ApiCallOptions = {}
+): Promise<NtpStatusResponse> {
+	const { data, error, response } = await client.GET('/api/v1/system/ntp/status', {
+		cache: 'no-store',
+		signal: options.signal
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/system/ntp/apply`: push the applied NTP config to the host (admin). */
+export async function applyNtpToHost(
+	client: Client<paths> = api,
+	options: ApiCallOptions = {}
+): Promise<NtpApplyResponse> {
+	const { data, error, response } = await client.POST('/api/v1/system/ntp/apply', {
+		signal: options.signal
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/system/ntp/resync`: force the host to resynchronise time (admin). */
+export async function resyncNtp(
+	client: Client<paths> = api,
+	options: ApiCallOptions = {}
+): Promise<NtpResyncResponse> {
+	const { data, error, response } = await client.POST('/api/v1/system/ntp/resync', {
 		signal: options.signal
 	});
 	if (error || !data) {

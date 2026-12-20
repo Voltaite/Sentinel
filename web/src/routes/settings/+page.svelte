@@ -14,6 +14,7 @@
 		type SettingsVersionItem
 	} from '$lib/api/client';
 	import { sessionStore } from '$lib/auth/session';
+	import NtpPanel from '$lib/components/settings/NtpPanel.svelte';
 	import ServiceControlPanel from '$lib/components/settings/ServiceControlPanel.svelte';
 	import SettingsApplyResultPanel from '$lib/components/settings/SettingsApplyResultPanel.svelte';
 	import SettingsAuditPanel from '$lib/components/settings/SettingsAuditPanel.svelte';
@@ -32,10 +33,11 @@
 	} from '$lib/settings/model';
 	import { formatTimestamp } from '$lib/utils/format';
 
-	type TabId = 'config' | 'apply' | 'transfer' | 'users' | 'audit' | 'tokens';
+	type TabId = 'config' | 'ntp' | 'apply' | 'transfer' | 'users' | 'audit' | 'tokens';
 
 	const TABS: { id: TabId; label: string }[] = [
 		{ id: 'config', label: '配置编辑' },
+		{ id: 'ntp', label: '时间同步' },
 		{ id: 'apply', label: '应用与版本' },
 		{ id: 'transfer', label: '导入导出' },
 		{ id: 'users', label: '用户' },
@@ -67,6 +69,8 @@
 	let userBusy = $state(false);
 	let syslogBusy = $state(false);
 	let serviceBusy = $state(false);
+	let ntpBusy = $state(false);
+	let ntpStatusRefreshKey = $state(0);
 
 	let applying = $state<'apply' | 'regenerate' | null>(null);
 	let rollingBack = $state(false);
@@ -88,7 +92,8 @@
 			tokenBusy ||
 			userBusy ||
 			syslogBusy ||
-			serviceBusy
+			serviceBusy ||
+			ntpBusy
 	);
 	let driftFiles = $derived(settings?.drift_files.filter((file) => file.drift) ?? []);
 
@@ -263,6 +268,20 @@
 		serviceBusy = value;
 	}
 
+	function setNtpBusy(value: boolean): void {
+		ntpBusy = value;
+	}
+
+	function bumpNtpStatusRefresh(): void {
+		ntpStatusRefreshKey += 1;
+	}
+
+	async function handleNtpSaved(next: SettingsSummary): Promise<void> {
+		if (!alive) return;
+		settings = next;
+		await loadAll(false);
+	}
+
 	async function handleSave(patch: SettingsPatch): Promise<boolean> {
 		if (!canAccess) return false;
 		if (saving || applying !== null || rollingBack || transferBusy || tokenBusy || userBusy) return false;
@@ -323,6 +342,7 @@
 				actionNotice += ` 有 ${result.needs_restart.length} 项需重启 serve 才会生效。`;
 			}
 			await loadAll(false);
+			bumpNtpStatusRefresh();
 		} catch (error) {
 			if (!alive) return;
 			applyResult = null;
@@ -332,6 +352,7 @@
 			)}`;
 			resetFormAfterLoad = true;
 			await loadAll(false);
+			bumpNtpStatusRefresh();
 		} finally {
 			if (alive) applying = null;
 		}
@@ -353,6 +374,7 @@
 			actionNotice = `配置已回滚：新版本 v${result.version}（来源 v${version}），secret 值保持当前。`;
 			resetFormAfterLoad = true;
 			await loadAll(false);
+			bumpNtpStatusRefresh();
 			return { ok: true };
 		} catch (error) {
 			if (!alive) return { ok: false, error: '页面已离开。' };
@@ -360,6 +382,7 @@
 			actionError = `回滚到版本 v${version} 失败：${message}`;
 			resetFormAfterLoad = true;
 			await loadAll(false);
+			bumpNtpStatusRefresh();
 			return { ok: false, error: message };
 		} finally {
 			if (alive) rollingBack = false;
@@ -373,6 +396,7 @@
 		actionNotice = `导入并应用成功：版本 v${result.version}。`;
 		resetFormAfterLoad = true;
 		await loadAll(false);
+		bumpNtpStatusRefresh();
 	}
 
 	function handleTransferRefresh(): void {
@@ -389,7 +413,7 @@
 		<div class="min-w-0">
 			<h1 class="text-xl leading-7 font-semibold text-ink">系统设置</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				配置查看/草稿编辑、应用与回滚、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
+				配置查看/草稿编辑、NTP 时间同步、应用与回滚、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -682,6 +706,22 @@
 						/>
 					{/key}
 					<SettingsSyslogTestPanel disabled={busy} onBusyChange={setSyslogBusy} />
+				</div>
+			{:else if activeTab === 'ntp'}
+				<div
+					id="settings-panel-ntp"
+					role="tabpanel"
+					aria-labelledby="settings-tab-ntp"
+					class="min-w-0 space-y-4"
+				>
+					<NtpPanel
+						{settings}
+						disabled={busy}
+						statusRefreshKey={ntpStatusRefreshKey}
+						onBusyChange={setNtpBusy}
+						onSaved={handleNtpSaved}
+						onRefresh={() => loadAll(false)}
+					/>
 				</div>
 			{:else if activeTab === 'apply'}
 				<div
