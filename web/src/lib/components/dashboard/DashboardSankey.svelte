@@ -45,7 +45,7 @@
 	}
 </script>
 
-<section class="panel p-3">
+<section class="panel h-full p-3">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">{title}</h2>

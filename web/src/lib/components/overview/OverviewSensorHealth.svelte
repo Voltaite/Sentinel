@@ -66,7 +66,7 @@
 	});
 </script>
 
-<section class="ov-panel min-w-0 p-3" aria-label="传感器与摄取健康">
+<section class="ov-panel h-full min-w-0 p-3" aria-label="传感器与摄取健康">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">传感器与摄取健康</h2>
