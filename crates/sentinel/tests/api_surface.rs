@@ -494,6 +494,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/alerts/timeseries", &["get"]),
     ("/api/v1/alerts/batch-state", &["post"]),
     ("/api/v1/dashboard", &["get"]),
+    ("/api/v1/overview", &["get"]),
     ("/api/v1/alerts/{alert_id}", &["get"]),
     ("/api/v1/alerts/{alert_id}/related", &["get"]),
     ("/api/v1/alerts/{alert_id}/timeline", &["get"]),

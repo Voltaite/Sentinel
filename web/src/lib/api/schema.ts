@@ -507,6 +507,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read-only overview aggregates for a fixed time window.
+         * @description `window` selects the preset (`1h`, `24h` or `7d`; default `24h`). No
+         *     arbitrary `from`/`to` or alert filter parameters are accepted.
+         */
+        get: operations["get_overview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/pcap": {
         parameters: {
             query?: never;
@@ -1374,6 +1395,53 @@ export interface components {
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
         };
+        /** @description Alert aggregates for one overview window. */
+        AlertOverview: {
+            /**
+             * Format: int64
+             * @description Alerts with `severity = 1`.
+             */
+            high: number;
+            /**
+             * Format: int64
+             * @description Alerts still `open` (no triage row or an explicit `open` row).
+             */
+            pending: number;
+            /** @description Newest high-severity alerts (`severity = 1`), up to 10. */
+            recent_high: components["schemas"]["RecentEvent"][];
+            /** @description Top attack relations for the Sankey diagram. */
+            sankey: components["schemas"]["SankeyData"];
+            /** @description Alert count per severity present in the window, ordered by severity. */
+            severity_distribution: components["schemas"]["AlertSeverityCount"][];
+            /** @description Counts for every triage status, including zeros. */
+            status_counts: components["schemas"]["StatusCount"][];
+            /** @description Top 10 event types by alert count. */
+            top_event_types: components["schemas"]["OverviewEventTypeItem"][];
+            /** @description Top 10 destination ports. */
+            top_ports: components["schemas"]["PortCountItem"][];
+            /** @description Top 10 signatures by alert count. */
+            top_signatures: components["schemas"]["SignatureRankItem"][];
+            /** @description Top 10 threat sources. */
+            top_sources: components["schemas"]["SourceRankItem"][];
+            /** @description Top 10 victim targets. */
+            top_targets: components["schemas"]["TargetRankItem"][];
+            /**
+             * Format: int64
+             * @description Alerts in the window.
+             */
+            total: number;
+            /**
+             * @description Alert count time series, oldest bucket first, zero-filled. Each
+             *     `severity_counts` entry is `[severity 1, 2, 3, 4]` counts.
+             */
+            trend: components["schemas"]["OverviewTrendPoint"][];
+            /**
+             * @description True when more than 5000 non-`open` triage rows exist; only the 5000
+             *     most recently updated are joined and older non-open states count as
+             *     `open`.
+             */
+            triage_truncated: boolean;
+        };
         /** @description Sanitized original EVE row for one alert. */
         AlertRawResponse: {
             /** @description Alert id as a decimal string. */
@@ -2008,6 +2076,16 @@ export interface components {
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
         };
+        /** @description Count and top values for one application-layer event table. */
+        EventTypeOverview: {
+            /**
+             * Format: int64
+             * @description Event records in the window.
+             */
+            count: number;
+            /** @description Top 10 non-empty values by count. */
+            top: components["schemas"]["EventValueCount"][];
+        };
         /** @description Event type distribution and comparison statistics. */
         EventTypeStats: {
             /**
@@ -2048,6 +2126,25 @@ export interface components {
              * @description Share of all matching alerts, 0.0..=1.0.
              */
             share: number;
+        };
+        /** @description One value of an application-layer event ranking. */
+        EventValueCount: {
+            /**
+             * Format: int64
+             * @description Number of records with this value.
+             */
+            count: number;
+            /** @description `query`, `sni` or `hostname` value. */
+            value: string;
+        };
+        /** @description Application-layer event aggregates for the window. */
+        EventsOverview: {
+            /** @description DNS queries. */
+            dns: components["schemas"]["EventTypeOverview"];
+            /** @description HTTP host names. */
+            http: components["schemas"]["EventTypeOverview"];
+            /** @description TLS server names. */
+            tls: components["schemas"]["EventTypeOverview"];
         };
         /** @description One row of the `flows` table. */
         FlowItem: {
@@ -2313,6 +2410,80 @@ export interface components {
             /** @description Whether the host clock is synchronised, when known. */
             synchronized?: boolean | null;
         };
+        /** @description One row of the overview event type ranking. */
+        OverviewEventTypeItem: {
+            /**
+             * Format: int64
+             * @description Alert count for this type.
+             */
+            count: number;
+            /** @description Sentinel event type (`scan_probe`, ...). */
+            event_type: string;
+            /**
+             * Format: int64
+             * @description Alerts with `severity = 1`.
+             */
+            high_count: number;
+            /**
+             * Format: double
+             * @description Share of all alerts in the window, 0.0..=1.0.
+             */
+            share: number;
+        };
+        /** @description `GET /api/v1/overview` response. */
+        OverviewResponse: {
+            /** @description Alert aggregates for the window. */
+            alerts: components["schemas"]["AlertOverview"];
+            /** @description Application-layer event aggregates for the window. */
+            events: components["schemas"]["EventsOverview"];
+            /** @description Flow traffic aggregates for the window. */
+            traffic: components["schemas"]["TrafficOverview"];
+            /** @description Effective time window and trend bucket width. */
+            window: components["schemas"]["OverviewWindow"];
+        };
+        /** @description One point of the overview alert trend. */
+        OverviewTrendPoint: {
+            /**
+             * @description Bucket start, UTC RFC 3339. Buckets are aligned to the epoch-based
+             *     bucket grid; the first partial bucket is labelled with `window.from`.
+             */
+            bucket: string;
+            /**
+             * Format: int64
+             * @description Alerts in the bucket.
+             */
+            count: number;
+            /**
+             * Format: int64
+             * @description Alerts in the bucket with `severity = 1`.
+             */
+            high_count: number;
+            /** @description Counts indexed by severity 1..4 (four elements, always present). */
+            severity_counts: number[];
+        };
+        /** @description Effective overview time window (UTC RFC 3339). */
+        OverviewWindow: {
+            /**
+             * Format: int32
+             * @description Trend bucket width in seconds: 300 (1h), 3600 (24h) or 86400 (7d).
+             */
+            bucket_seconds: number;
+            /**
+             * @description Inclusive lower bound (`to - window`).
+             * @example 2026-12-14T00:00:00.000000Z
+             */
+            from: string;
+            /**
+             * @description Fixed overview window presets.
+             * @enum {string}
+             */
+            preset: "1h" | "24h" | "7d";
+            /**
+             * @description Exclusive upper bound (request time).
+             * @example 2026-12-15T00:00:00.000000Z
+             */
+            to: string;
+        };
         /** @description One `pcap` row. */
         PcapItem: {
             /** @description Timestamp of the first packet in the file. */
@@ -2518,6 +2689,19 @@ export interface components {
              */
             written_files: number;
         };
+        /** @description One row of the destination port ranking. */
+        PortCountItem: {
+            /**
+             * Format: int64
+             * @description Alerts on this port.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dest_port: number;
+        };
         /** @description Totals for one event table in the profile window. */
         ProfileEventKindStats: {
             /**
@@ -2690,6 +2874,28 @@ export interface components {
             count: number;
             /** @description Destination address (IPv4 without the `::ffff:` prefix). */
             dest_ip: string;
+        };
+        /** @description One row of the traffic protocol breakdown. */
+        ProtocolTrafficItem: {
+            /** @description Application protocol; empty when unknown. */
+            app_proto: string;
+            /**
+             * Format: int64
+             * @description Total bytes in both directions.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Number of flow records.
+             */
+            flows: number;
+            /**
+             * Format: int64
+             * @description Total packets in both directions.
+             */
+            packets: number;
+            /** @description Transport protocol. */
+            proto: string;
         };
         /** @description One row of the recent event table. */
         RecentEvent: {
@@ -4169,6 +4375,31 @@ export interface components {
             /** @description Versions, newest first. */
             items: components["schemas"]["SettingsVersionItem"][];
         };
+        /** @description One row of the top signature ranking. */
+        SignatureRankItem: {
+            /**
+             * Format: int64
+             * @description Alerts with this signature.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Most severe (minimum) severity value seen for this signature.
+             */
+            severity: number;
+            /** @description Signature text (the newest text observed for this id in the window). */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /**
+             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
+        };
         /** @description One row of the threat source ranking. */
         SourceRankItem: {
             /**
@@ -4419,6 +4650,26 @@ export interface components {
             /** @description Effective scope. */
             scope: components["schemas"]["Scope"];
         };
+        /** @description Flow traffic aggregates for the window. */
+        TrafficOverview: {
+            /**
+             * Format: int64
+             * @description Total bytes in both directions.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Number of flow records in the window.
+             */
+            flows: number;
+            /**
+             * Format: int64
+             * @description Total packets in both directions.
+             */
+            packets: number;
+            /** @description Top 12 `(proto, app_proto)` groups by flow count. */
+            protocols: components["schemas"]["ProtocolTrafficItem"][];
+        };
         /** @description One point of the time trend. */
         TrendPoint: {
             /**
@@ -4510,6 +4761,11 @@ export interface components {
             /** @description `users.username`. */
             username: string;
         };
+        /**
+         * @description Fixed overview window presets.
+         * @enum {string}
+         */
+        WindowPreset: "1h" | "24h" | "7d";
         /** @description Workbench summary. */
         Workbench: {
             /**
@@ -6643,6 +6899,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_overview: {
+        parameters: {
+            query?: {
+                /** @description Time window preset: 1h, 24h or 7d; defaults to 24h; exact match, at most once */
+                window?: "1h" | "24h" | "7d";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Overview aggregates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverviewResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
