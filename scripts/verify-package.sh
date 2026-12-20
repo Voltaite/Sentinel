@@ -545,7 +545,8 @@ for expected in \
     'StandardInput=socket' \
     'StandardOutput=socket' \
     'StandardError=journal' \
-    'Type=oneshot'; do
+    'Type=oneshot' \
+    'ReadWritePaths=-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d -/etc/chrony/sources.d'; do
     grep -Fxq -- "${expected}" "${control_unit}" \
         || fail "sentinel-control@.service missing '${expected}'"
 done

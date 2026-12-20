@@ -440,6 +440,16 @@ log "creating directories"
 ensure_dir /etc/sentinel 0750 root sentinel-capture
 ensure_dir /etc/sentinel/rules 0750 root sentinel-capture
 ensure_dir /etc/sentinel/rules/overrides 0750 root sentinel-capture
+# Installation only creates the empty NTP drop-in directories and never writes
+# NTP configuration; the helper refuses to create directories below /etc
+# itself. The first delivery is triggered by an administrator using "apply
+# configuration to host" (下发配置到主机) on the settings page, or by a later
+# apply after NTP configuration changes.
+ensure_dir /etc/systemd/timesyncd.conf.d 0755 root root
+chrony_etc="$(dest_path /etc/chrony)"
+if [[ -d "${chrony_etc}" && ! -L "${chrony_etc}" ]]; then
+    ensure_dir /etc/chrony/sources.d 0755 root root
+fi
 ensure_dir /var/lib/sentinel 0750 sentinel sentinel
 ensure_dir /var/lib/sentinel/upgrade 0700 root root
 ensure_dir /var/lib/sentinel/pcap 0750 sentinel sentinel

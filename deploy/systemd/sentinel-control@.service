@@ -19,9 +19,10 @@ TimeoutStartSec=1800
 
 # Minimal hardening. systemctl reaches systemd through /run/systemd and D-Bus
 # through AF_UNIX sockets, which do not need writable filesystem paths. The
-# only writable tree the helper needs is /var/lib/sentinel, which is where the
-# shared upgrade lock/state directory lives; the whole tree is writable to the
-# helper, not just the lock file.
+# writable trees the helper needs are /var/lib/sentinel (shared upgrade
+# lock/state directory) and the two NTP drop-in directories it manages
+# (systemd-timesyncd and chrony). The "-" prefix tolerates hosts where a
+# directory does not exist yet.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -31,4 +32,4 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
-ReadWritePaths=-/var/lib/sentinel
+ReadWritePaths=-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d -/etc/chrony/sources.d

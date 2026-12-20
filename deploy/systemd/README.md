@@ -1,8 +1,8 @@
 # Sentinel systemd 单元与安装约定
 
 本目录提供 `sentinel.service`、`sentinel-control.socket`/`sentinel-control@.service`
-（WebUI 管理员服务控制的 socket 激活 root helper）与 Suricata/ClickHouse 的
-drop-in。P4 已提供安装脚本、发布包与运维文档：`scripts/install.sh`（从发布包或仓库安装）、
+（WebUI 管理员服务控制与 NTP 状态/下发/重新同步的 socket 激活 root helper）与
+Suricata/ClickHouse 的 drop-in。P4 已提供安装脚本、发布包与运维文档：`scripts/install.sh`（从发布包或仓库安装）、
 `scripts/package.sh`、`scripts/backup.sh`、`scripts/restore.sh`、
 `scripts/upgrade.sh`、`scripts/rollback.sh`、`scripts/uninstall.sh`，以及
 `docs/INSTALL.md`、`docs/PACKAGING.md`、`docs/UPGRADE.md`、`docs/RUNBOOK.md`、
@@ -13,7 +13,9 @@ drop-in。P4 已提供安装脚本、发布包与运维文档：`scripts/install
 | `/usr/bin/sentinel` | 单二进制（API + 嵌入的 WebUI） |
 | `/etc/sentinel/sentinel.toml` | 主配置（见 `config/sentinel.example.toml`） |
 | `/etc/sentinel/rules/overrides/` | 规则覆盖文件（`disable/enable/modify.conf`） |
-| `/var/lib/sentinel` | SQLite、spool、GeoIP、规则版本、PCAP、备份暂存目录 |
+| `/etc/systemd/timesyncd.conf.d` | 空目录；NTP helper 写 `sentinel.conf`（安装不写文件） |
+| `/etc/chrony/sources.d` | 仅当安装时 `/etc/chrony` 存在且非 symlink 时创建的空目录；helper 写 `sentinel.sources` |
+| `/var/lib/sentinel` | SQLite、spool、GeoIP、规则版本、PCAP、备份暂存目录、升级/NTP 控制锁 |
 | `/var/lib/sentinel/backups/clickhouse` | ClickHouse 备份/恢复暂存目录（`backups.allowed_path`） |
 | `/var/log/sentinel` | 日志 |
 | `/run/sentinel` | EVE socket、渲染出的 `suricata.yaml`、pid 文件 |
@@ -35,10 +37,20 @@ ClickHouse 密码与规则源 `auth_key` 可通过 WebUI 或 HTTP settings API
   `MaxConnectionsPerSource=2`、`TriggerLimitIntervalSec=10`、
   `TriggerLimitBurst=20`，仅 `sentinel` 用户可连接）。
 - `sentinel-control@.service`：socket 激活的 root helper 模板（Python 3
-  `service-control-helper.py`；固定动作 `guard-upgrade`（`release`/EOF 释放锁）、
-  `restart-sentinel`（收到 `commit` 立即回第二个 `ok` 再延迟 2 秒重启，
-  EOF/超时兜底无第二个 `ok`）、`reload-suricata`，独立 cgroup，不改主服务权限
-  边界，不安装 sudoers）。
+  `service-control-helper.py`；六个固定动作：`guard-upgrade`（`release`/EOF 释放
+  升级锁）、`restart-sentinel`（收到 `commit` 立即回第二个 `ok` 再延迟 2 秒重启，
+  EOF/超时兜底无第二个 `ok`）、`reload-suricata`、`ntp-status`（只读返回状态
+  JSON）、`apply-ntp`（写固定 NTP drop-in 并启停/重载服务，失败恢复旧文件与
+  UnitFileState/ActiveState）、`ntp-resync`（仅重启 active NTP 服务；已安装但
+  inactive 时返回 `ntp_no_service`）。`apply-ntp`/`ntp-resync` 使用独立 NTP 锁
+  `/var/lib/sentinel/upgrade/.ntp-control.lock`，不取升级锁，`ntp-status` 不加锁；
+  独立 cgroup，不改主服务权限边界，不安装 sudoers）。
+  单元 `ReadWritePaths=-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d
+  -/etc/chrony/sources.d`：`ProtectSystem=strict` 下只允许 helper 写
+  `/var/lib/sentinel`（升级锁/NTP 锁/状态目录）与两处固定 NTP drop-in 目录
+  （`sentinel.conf`/`sentinel.sources`，不存在的路径以 `-` 忽略）；NTP 配置
+  目录由 `install.sh` 创建为空目录（`0755 root:root`），helper 不自行创建
+  `/etc` 下目录。
 - `suricata.service.d/sentinel.conf`：Suricata 的 resource drop-in。
 - `clickhouse-server.service.d/sentinel.conf`：ClickHouse 的 resource drop-in。
 
@@ -165,6 +177,10 @@ sudo install -D -m 0644 deploy/systemd/clickhouse-server.service.d/sentinel.conf
 sudo install -D -m 0644 deploy/systemd/suricata.service.d/sentinel.conf \
     /etc/systemd/system/suricata.service.d/sentinel.conf
 sudo install -d -o root -g root -m 0700 /var/lib/sentinel/upgrade
+# NTP drop-in 目录只创建空目录，首次下发前不写配置；chrony 目录仅在已安装时创建
+sudo install -d -o root -g root -m 0755 /etc/systemd/timesyncd.conf.d
+[[ -d /etc/chrony && ! -L /etc/chrony ]] && \
+    sudo install -d -o root -g root -m 0755 /etc/chrony/sources.d
 sudo systemctl daemon-reload
 sudo systemctl enable --now sentinel-control.socket sentinel.service
 ```
@@ -228,6 +244,9 @@ journalctl -u sentinel.service -f
 - `ProtectSystem=strict` 只放行 `/var/lib/sentinel`、`/var/log/sentinel`、
   `/run/sentinel`；配置 apply 的生成文件写入 `run_dir`/`data_dir`，不写
   `/etc/sentinel`。如未来需要写 `/etc/sentinel`，要单独列 `ReadWritePaths`。
+  控制 helper 是独立单元，另有 `ReadWritePaths` 放行 `/var/lib/sentinel` 与两个
+  NTP drop-in 目录（`/etc/systemd/timesyncd.conf.d`、`/etc/chrony/sources.d`），
+  不修改 `sentinel.service` 的路径边界。
 - CSP 目前为兼容 SvelteKit 引导脚本和组件/ECharts 内联样式保留
   `script-src 'unsafe-inline'` 与 `style-src 'unsafe-inline'`；后续可评估改用
   nonce/hash 收紧。

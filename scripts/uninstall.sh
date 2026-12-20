@@ -28,10 +28,14 @@
 # Always removed: the sentinel binary, installed operations scripts (including
 # service-control-helper.py), installed share/doc and share/sentinel trees,
 # and (with --systemd) the unit and drop-in files including
-# sentinel-control.socket and sentinel-control@.service. Symlinks at a target
-# path are removed as links; their targets are never followed. The script is
-# idempotent: missing files are ignored, but systemd stop/disable failures are
-# reported and abort before file removal.
+# sentinel-control.socket and sentinel-control@.service, plus the two
+# Sentinel-managed NTP drop-in files
+# (/etc/systemd/timesyncd.conf.d/sentinel.conf and
+# /etc/chrony/sources.d/sentinel.sources) and their empty directories. On the
+# live root, active NTP services are restarted so they drop the Sentinel
+# configuration. Symlinks at a target path are removed as links; their targets
+# are never followed. The script is idempotent: missing files are ignored, but
+# systemd stop/disable failures are reported and abort before file removal.
 set -euo pipefail
 umask 022
 
@@ -176,8 +180,26 @@ if ((systemd_enabled)); then
     remove_file /etc/systemd/system/clickhouse-server.service.d/sentinel.conf
     rmdir_if_empty /etc/systemd/system/suricata.service.d
     rmdir_if_empty /etc/systemd/system/clickhouse-server.service.d
+    remove_file /etc/systemd/timesyncd.conf.d/sentinel.conf
+    remove_file /etc/chrony/sources.d/sentinel.sources
+    rmdir_if_empty /etc/systemd/timesyncd.conf.d
+    rmdir_if_empty /etc/chrony/sources.d
     if ((live_systemd)); then
         systemctl daemon-reload || die "systemctl daemon-reload failed after unit removal"
+        if systemctl is-active --quiet systemd-timesyncd.service; then
+            if ! systemctl restart systemd-timesyncd.service; then
+                warn "failed to restart systemd-timesyncd.service after removing sentinel NTP drop-in"
+            else
+                log "restarted systemd-timesyncd.service"
+            fi
+        fi
+        if systemctl is-active --quiet chrony.service; then
+            if ! systemctl reload-or-restart chrony.service; then
+                warn "failed to reload-or-restart chrony.service after removing sentinel NTP drop-in"
+            else
+                log "reloaded chrony.service"
+            fi
+        fi
     elif [[ -n "${destdir}" ]]; then
         log "staged systemd units removed; systemctl not run"
     fi

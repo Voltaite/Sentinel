@@ -404,6 +404,15 @@ fi
     || fail "staged upgrade state directory is not a directory"
 [[ "$(stat -c %a "${stage}/var/lib/sentinel/upgrade")" == "700" ]] \
     || fail "staged upgrade state directory mode is not 700"
+[[ -d "${stage}/etc/systemd/timesyncd.conf.d" \
+    && ! -L "${stage}/etc/systemd/timesyncd.conf.d" ]] \
+    || fail "staged NTP timesyncd.conf.d directory missing"
+[[ "$(stat -c %a "${stage}/etc/systemd/timesyncd.conf.d")" == "755" ]] \
+    || fail "staged NTP timesyncd.conf.d mode is $(stat -c %a "${stage}/etc/systemd/timesyncd.conf.d"), expected 755"
+[[ -z "$(ls -A "${stage}/etc/systemd/timesyncd.conf.d")" ]] \
+    || fail "staging install wrote NTP configuration content"
+[[ ! -e "${stage}/etc/chrony/sources.d" ]] \
+    || fail "staging install created chrony sources.d without /etc/chrony"
 [[ ! -e "${stage}/etc/systemd/system/sentinel-control.socket" ]] \
     || fail "staging --no-systemd installed control socket unit"
 assert_staged_docs "${stage}" "staging install"
@@ -607,6 +616,64 @@ expect_ok "staged unit uninstall" \
 [[ ! -e "${local_stage}/usr/local/lib/sentinel/scripts/service-control-helper.py" ]] \
     || fail "staged control helper script not removed"
 [[ ! -s "${fakecalls}" ]] || fail "staging/uninstall invoked host user/systemd commands:\n$(cat "${fakecalls}")"
+
+# NTP drop-in directories on install and sentinel-only cleanup on uninstall
+ntp_stage="${work}/stage-ntp"
+mkdir -p "${ntp_stage}/etc/chrony"
+expect_ok "staging install creates NTP drop-in directories" \
+    env PATH="${fakebin}:${PATH}" "${install[@]}" --from "${base_tar}" \
+    --destdir "${ntp_stage}" --no-systemd --no-admin
+ntp_ts_dir="${ntp_stage}/etc/systemd/timesyncd.conf.d"
+ntp_chrony_dir="${ntp_stage}/etc/chrony/sources.d"
+[[ -d "${ntp_ts_dir}" && ! -L "${ntp_ts_dir}" ]] \
+    || fail "staged timesyncd.conf.d missing"
+[[ "$(stat -c %a "${ntp_ts_dir}")" == "755" ]] \
+    || fail "staged timesyncd.conf.d mode is $(stat -c %a "${ntp_ts_dir}"), expected 755"
+[[ -d "${ntp_chrony_dir}" && ! -L "${ntp_chrony_dir}" ]] \
+    || fail "staged chrony sources.d missing when /etc/chrony exists"
+[[ "$(stat -c %a "${ntp_chrony_dir}")" == "755" ]] \
+    || fail "staged chrony sources.d mode is $(stat -c %a "${ntp_chrony_dir}"), expected 755"
+[[ -z "$(ls -A "${ntp_ts_dir}")" && -z "$(ls -A "${ntp_chrony_dir}")" ]] \
+    || fail "staging install wrote NTP configuration files"
+printf 'managed\n' > "${ntp_ts_dir}/sentinel.conf"
+printf 'managed\n' > "${ntp_chrony_dir}/sentinel.sources"
+expect_ok "staged uninstall removes sentinel NTP drop-ins and empty dirs" \
+    env PATH="${fakebin}:${PATH}" "${uninstall[@]}" --destdir "${ntp_stage}" \
+    --systemd --no-user
+[[ ! -e "${ntp_ts_dir}/sentinel.conf" && ! -e "${ntp_ts_dir}" ]] \
+    || fail "staged uninstall left sentinel timesyncd drop-in or empty dir"
+[[ ! -e "${ntp_chrony_dir}/sentinel.sources" && ! -e "${ntp_chrony_dir}" ]] \
+    || fail "staged uninstall left sentinel chrony drop-in or empty dir"
+[[ ! -s "${fakecalls}" ]] || fail "staged NTP uninstall invoked host commands"
+ok "staged uninstall removes only sentinel NTP drop-ins"
+
+ntp_keep_stage="${work}/stage-ntp-keep"
+mkdir -p "${ntp_keep_stage}/etc/chrony"
+expect_ok "staging install for NTP keep test" \
+    env PATH="${fakebin}:${PATH}" "${install[@]}" --from "${base_tar}" \
+    --destdir "${ntp_keep_stage}" --no-systemd --no-admin
+keep_ts_dir="${ntp_keep_stage}/etc/systemd/timesyncd.conf.d"
+keep_chrony_dir="${ntp_keep_stage}/etc/chrony/sources.d"
+printf 'managed\n' > "${keep_ts_dir}/sentinel.conf"
+printf 'keep\n' > "${keep_ts_dir}/other.conf"
+printf 'managed\n' > "${keep_chrony_dir}/sentinel.sources"
+printf 'keep\n' > "${keep_chrony_dir}/other.sources"
+expect_ok "staged uninstall keeps non-sentinel NTP files" \
+    env PATH="${fakebin}:${PATH}" "${uninstall[@]}" --destdir "${ntp_keep_stage}" \
+    --systemd --no-user
+[[ ! -e "${keep_ts_dir}/sentinel.conf" ]] \
+    || fail "staged uninstall left sentinel.conf"
+[[ -f "${keep_ts_dir}/other.conf" && "$(cat "${keep_ts_dir}/other.conf")" == "keep" ]] \
+    || fail "staged uninstall removed or changed non-sentinel timesyncd file"
+[[ ! -e "${keep_chrony_dir}/sentinel.sources" ]] \
+    || fail "staged uninstall left sentinel.sources"
+[[ -f "${keep_chrony_dir}/other.sources" \
+    && "$(cat "${keep_chrony_dir}/other.sources")" == "keep" ]] \
+    || fail "staged uninstall removed or changed non-sentinel chrony file"
+[[ -d "${keep_ts_dir}" && -d "${keep_chrony_dir}" ]] \
+    || fail "staged uninstall removed non-empty NTP directories"
+[[ ! -s "${fakecalls}" ]] || fail "staged NTP keep uninstall invoked host commands"
+ok "staged uninstall keeps non-sentinel NTP drop-in files"
 
 # uninstall staged auto mode (no --no-user) never invokes user commands
 expect_ok "staging uninstall without --no-user avoids host users" \
