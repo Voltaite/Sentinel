@@ -17,6 +17,11 @@
 			? 'border-topbar-field-line bg-topbar-field text-topbar-ink hover:border-topbar-accent hover:bg-topbar-line/40 focus-visible:outline-topbar-accent'
 			: 'border-line-strong bg-surface text-ink-2 hover:bg-sunken hover:text-ink focus-visible:outline-primary'
 	);
+	let labelClass = $derived(
+		variant === 'topbar'
+			? 'hidden text-[12px] leading-none sm:inline'
+			: 'text-[12px] leading-none'
+	);
 </script>
 
 <button
@@ -60,5 +65,5 @@
 			<path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1" />
 		</svg>
 	{/if}
-	<span class="text-[12px] leading-none">{currentLabel}</span>
+	<span class={labelClass}>{currentLabel}</span>
 </button>
