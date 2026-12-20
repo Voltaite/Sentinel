@@ -842,7 +842,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     **51 文件 / 587 tests**（原 44 / 530），最终全量门禁由 `scripts/ci.sh`
     验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段），本文件不预记
     通过数字。`DashboardFilterBar` 已删除；
-    E2E 断言已更新（现有 10 个 spec，新增 `theme.spec.ts`；`auth-flow` 增加
+    E2E 断言已更新（当时 10 个 spec，新增 `theme.spec.ts`；后续加入
+    `ntp-settings.spec.ts`、`overview-card-height.spec.ts` 与 `top-nav.spec.ts` 后当前 13 个；`auth-flow` 增加
     1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
     完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
     clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
@@ -882,7 +883,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     的 `beforeprint` 到 ECharts 重绘时序未做人工端到端验证，Linux 打印/PDF 未验证；
     显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、
     `prefers-reduced-motion` 下 ECharts 重绘目前仅由单测/静态覆盖，无专门 E2E；
-    1280 宽与 320/375 窄屏未人工复查（现有 `responsive.spec.ts` 为 1920/1440/1366/
+    除顶部导航由 `top-nav.spec.ts` 覆盖 320×640 外，1280 宽与其余页面 320/375 窄屏未人工复查（现有 `responsive.spec.ts` 为 1920/1440/1366/
     1080/720 五视口、六页面无横向溢出 + KPI 网格断言）。
 - **影响**：极端配置值/超大版本历史/导入边界仍需依赖后端错误；组件级回归依赖
   E2E 与纯函数单测；首次进入总览/含图表页面图表加载体积较大；跨设备主题选择
@@ -1180,7 +1181,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（10 个 spec，含 `theme.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 12 个，新增 `ntp-settings.spec.ts` 与 `top-nav.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 

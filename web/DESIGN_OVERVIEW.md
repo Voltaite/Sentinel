@@ -95,7 +95,7 @@
 ### 5.1 方向 A：深色甲板 / Signal Deck（主推，最终作为默认深色主题）
 > 已实施差异（见 §17）：不再局限于总览主区域，也没有固定黑块 `.overview-deck`；方向 A 由**全局深色主题的语义 token** 提供（`web/src/app.css` 的 `:root[data-theme='dark']`），全站页面与总览一起切换。下列 `--color-deck-*` 为设计期草案名，最终未使用（实际 token 名为 `--color-row-hover`、`--color-signal`/`--color-signal-cyan`/`--color-signal-amber` 及既有语义 token 的深色覆盖）。
 
-设计期描述：浅色外壳（深色顶栏、浅色侧栏、`#eef2f6` 画布边距）不变；主内容区是一整块深色监听甲板，像嵌在驾驶舱里的监听屏。
+设计期描述：浅色外壳（深色顶栏、`#eef2f6` 画布边距；设计期为左侧栏导航，2026-12-20 顶部导航改造后已改为顶栏第二行横向导航、无侧栏，见 §17.3）不变；主内容区是一整块深色监听甲板，像嵌在驾驶舱里的监听屏。
 
 | Token | 值（草案） | 用途 |
 |---|---|---|
@@ -126,7 +126,7 @@
 切换浅色主题后的最终形态：保留现有浅色 `.panel` 与 token，遵循 `DESIGN_SCIFI.md` 的克制原则，增加仪表化细节（细刻度尺、等宽微标签、mono 读数、信号绿/青数据线、LED、极淡网格、细进度条）；终端块仍只用于既有允许位置。浅色主题与方向 A 共用同一套 DOM，只替换语义 token。
 
 ### 5.3 深色/浅色边界（最终：全站双主题）
-- 最终实现为**全站**双主题：顶栏、侧栏、页脚、告警页/抽屉/弹窗/Toast 与总览都随 `data-theme` 切换；默认深色，浅色保留原监听栅格外观。共享组件（含 AlertDrawer）走语义 token 自动适配，不存在“总览深、抽屉浅”的双轨。
+- 最终实现为**全站**双主题：顶栏（含第二行顶部导航）、页脚、告警页/抽屉/弹窗/Toast 与总览都随 `data-theme` 切换；默认深色，浅色保留原监听栅格外观。共享组件（含 AlertDrawer）走语义 token 自动适配，不存在“总览深、抽屉浅”的双轨。
 - 主题切换入口：在 `AppShell` 顶栏账号区与登录页右上角的 `ThemeToggle`（可见「深色/浅色」标签、`aria-pressed`/`aria-label`、键盘可达）；选择写入 `localStorage['sentinel.theme.v1']`，`app.html` 首屏前内联脚本预置 `data-theme`/`theme-color`。
 - 打印媒体下深色覆盖被 `@media screen` 排除，回落浅色默认。草图里的方向切换仍只用于设计对比；实际由用户切换主题决定。
 
@@ -144,7 +144,7 @@
 [传感器与摄取健康 12：横向读数格 + sparkline]
 ```
 - 1080（`md`）：KPI 2×2（现有 E2E 断点行为）；其余模块 6/6 或整行重排，保持 2 列，不出现横向滚动。
-- 720：单列；KPI 1 列 4 行（现有 E2E 断言）；侧栏变顶部横向导航；图表按容器宽度自适应；表格类若无法压窄则仅其容器内 `overflow-x-auto`，页面本身不得溢出。
+- 720：单列；KPI 1 列 4 行（现有 E2E 断言）；顶部导航位于顶栏第二行，窄屏在导航行容器内 `overflow-x-auto` 横向滚动（不折行、不遮挡内容，页面本身无横向溢出）；图表按容器宽度自适应；表格类若无法压窄则仅其容器内 `overflow-x-auto`，页面本身不得溢出。
 - 加载态：骨架保持现有面板形状（KPI 4 卡骨架沿用同一类名链）；分区加载允许 overview 先出、rules/sensor 后到（各自骨架/重试）。
 - 错误态：overview 503 显示「数据暂不可用，ClickHouse 超时」+ 重试；rules/sensor 各自独立错误条，不拖垮整页。
 
@@ -227,7 +227,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 前端（改）：
 - `web/src/app.css`：设计稿拟新增 `--color-deck-*`/`.overview-deck`；最终改为 `@theme static` + `:root[data-theme='dark']` 全站双主题、`--color-row-hover`/`--color-signal*` 与 `.ov-panel` 角标；新增 `web/src/lib/theme/motion.ts` 与 `theme.ts` 的打印调色板（见 §17）。
 - `web/src/routes/dashboard/+page.svelte`：总览/筛选视图双模式；去掉 `DashboardFilterBar` 渲染；页头重做；并行取数、自动刷新、错误/骨架。
-- `web/src/routes/+page.svelte`、`web/src/routes/+layout.svelte`、`web/src/lib/auth/login.ts`、`web/src/lib/nav.ts`：落地页与导航顺序/标签。
+- `web/src/routes/+page.svelte`、`web/src/routes/+layout.svelte`、`web/src/lib/auth/login.ts`、`web/src/lib/nav.ts`（`navItems`/`isNavActive`，单测 `nav.test.ts`）：落地页与导航顺序/标签。
 - `web/src/lib/dashboard/params.ts`（与 `params.test.ts`）：新增 `window` 参数的解析/序列化，与旧参数共存。
 - `web/src/lib/dashboard/links.ts`、`charts.ts`、`format.ts`（与对应单测）：主题色板参数、Sankey 深色主题、新模块格式化函数。
 - `web/src/lib/api/client.ts`、`web/src/lib/api/schema.ts`（生成）：`listOverview`。
@@ -239,7 +239,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 
 ## 12. 测试影响与调整建议
 
-> 最终结果（2026-12-20）：`DashboardFilterBar` 已删除，原筛选输入框断言改为筛选视图的 chips +「重置筛选」+「在告警页查看当前筛选」；总览标题「总览」、导航「总览」第一、默认落地 `/dashboard`；KPI 网格类名链与 4 直接子卡保留；旧 14 个筛选参数仍兼容。E2E 断言已更新：现有 10 个 spec（新增 `theme.spec.ts`），`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言，`responsive` 覆盖五种视口与 KPI 网格；完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），本文不预记门禁通过数字。后端新增 `crates/sentinel/tests/overview.rs`（非 ignored：401/400/503、viewer RBAC；ignored：真实 ClickHouse 聚合）并同步 `docs/openapi.json`/`schema.ts`。
+> 最终结果（2026-12-20）：`DashboardFilterBar` 已删除，原筛选输入框断言改为筛选视图的 chips +「重置筛选」+「在告警页查看当前筛选」；总览标题「总览」、导航「总览」第一、默认落地 `/dashboard`；KPI 网格类名链与 4 直接子卡保留；旧 14 个筛选参数仍兼容。E2E 断言已更新：当时 10 个 spec（新增 `theme.spec.ts`），`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言，`responsive` 覆盖五种视口与 KPI 网格；加入 NTP 与顶部导航（`top-nav.spec.ts`）后当前共 12 个 spec。完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），本文不预记门禁通过数字。后端新增 `crates/sentinel/tests/overview.rs`（非 ignored：401/400/503、viewer RBAC；ignored：真实 ClickHouse 聚合）并同步 `docs/openapi.json`/`schema.ts`。
 
 | 测试 | 依赖 | 调整 |
 |---|---|---|
@@ -259,7 +259,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 | 风险 | 说明 | 缓解 |
 |---|---|---|
 | 与 DESIGN_SCIFI 现有禁令冲突 | 原 `DESIGN_SCIFI.md` 禁止暗黑/主题切换器；最终用户确认改为全站双主题 | 已解决：`DESIGN_SCIFI.md` 改写为双主题规范（§1.2/§6），默认深色、浅色保留监听栅格；对比度由 `tokens.test.ts` 自动校验；不写死局部黑块 |
-| 深色甲板嵌在浅色外壳里的观感 | 顶栏深、侧栏浅、主区深，可能显割裂 | 草图已画 A 两版对比；不满意可回落方向 B 或仅图表深色屏 |
+| 深色甲板嵌在浅色外壳里的观感 | 设计期顾虑：顶栏深、侧栏浅、主区深，可能显割裂 | 草图已画 A 两版对比；不满意可回落方向 B 或仅图表深色屏。最终为全站双主题且顶部导航改造后无侧栏（§17.3） |
 | 7d 窗口查询成本 | `flows`/`dns`/`tls`/`http` 原始表扫描；现有单预算 10s、无连接池上限、无通用缓存 | 固定窗口枚举 + LIMIT + 20–30s 后端缓存 + 60s 前端轮询；超时分别显示错误；升级路径为拆端点/写 `flows_1m` |
 | 数据极少（现网 ~7 条告警） | 大屏容易只剩空壳 | 空态/稀疏态专门设计；演示数据在草图里明确标注合成 |
 | E2E 硬契约 | FilterBar 控件、标题、默认落地、KPI 网格 | 保留 KPI 网格链与 4 子卡、保留重置按钮与导出；FilterBar 输入框断言改为筛选视图 chips/按钮；测试改动逐条列入 PR；不碰告警页钩子 |
@@ -302,7 +302,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 ### 17.1 主题与视觉
 - **默认深色**：全站默认 `data-theme="dark"`；方向 A 由全局深色语义 token 提供（`--color-canvas #071019`、`--color-surface #0b1723`、`--color-line #1c3142`、`--color-ink #e8f3f9`、`--color-signal #3bf0b0`、`--color-sev1 #ff8a80`、`--color-chart-1 #3bf0b0`、`--color-term-bg #060d14` 等），不是总览专用黑块或 `.overview-deck`。切换浅色主题即方向 B（保留原浅色监听栅格外观）。
 - **双主题实现**：`web/src/app.css` 用 `@theme static` 定义浅色默认（全部 token 输出，供内联 style/SVG 读取 CSS 变量），`@media screen { :root[data-theme='dark'] { ... } }` 只覆盖语义 token；`html { color-scheme: light }`、深色下 `color-scheme: dark`；`@media (prefers-contrast: more)` 提升 `ink-3`/`ink-4`；`prefers-reduced-motion` 保留。审查后调整浅色 token：`--color-topbar-field-line` `#2a3946` → `#556a80`（对 `topbar-field` 3.15:1）、`--color-sev3-signal` `#a97900` → `#8a6200`、`--color-sev4-signal` `#5b86a8` → `#3d5a73`（在 `line` 轨道上 ≥3:1）；`--color-topbar-line` 保持 `#24313e`（仅顶栏与页面间的装饰分隔线，测试注明不作控件边界）；`ThemeToggle` 顶栏变体边框改用 `topbar-field-line`；筛选 chip 移除按钮 hover 改为 `hover:bg-primary hover:text-on-primary`（对 `on-primary`/`primary` ≥4.5:1）；`LIGHT_PALETTE.severity` 同步为 `sev3 #8a6200`、`sev4 #3d5a73`。新增 token 实际名只有 `--color-row-hover`、`--color-signal`、`--color-signal-cyan`、`--color-signal-amber`（**没有** `--color-deck-*`，§5.1 的 `--color-deck-*` 是草案名）；`web/src/app.html` 预绘脚本读 `sentinel.theme.v1` 并同步 `meta[name=theme-color]`；`web/src/lib/theme/{theme,palette,contrast,motion}.ts` 提供 `themeStore`/`initTheme`/`setTheme`/`toggleTheme`/`chartPalette(theme)`/`chartThemeStore`/`resolveChartTheme`/`printingStore`/`initPrintTheme`/`applyMotionPreference`。
-- **主题入口与持久化**：`ThemeToggle.svelte` 出现在 `AppShell` 顶栏（`variant="topbar"`）与登录页右上角（`variant="page"`）；默认深色、切换写入 `localStorage['sentinel.theme.v1']`、跨标签页同步；组件用 `chartPalette($chartThemeStore)` 在主题变化时重绘（趋势/Sankey/环图/告警时序/总览）。
+- **主题入口与持久化**：`ThemeToggle.svelte` 出现在 `AppShell` 顶栏第一行右侧（`variant="topbar"`，位于账号区最左）与登录页右上角（`variant="page"`）；默认深色、切换写入 `localStorage['sentinel.theme.v1']`、跨标签页同步；组件用 `chartPalette($chartThemeStore)` 在主题变化时重绘（趋势/Sankey/环图/告警时序/总览）。
 - **打印与减弱动效**：打印媒体下 CSS token 由 `@media screen` 排除深色覆盖，同时 ECharts/DOM 调色板经 `resolveChartTheme(theme, printing)`/`chartThemeStore` 强制切换为浅色（`initPrintTheme` 在根布局 `onMount` 监听 `matchMedia('print')` 与 `beforeprint`/`afterprint`，维护 `printingStore`，卸载时清理）；`EChart.svelte` 通过 `theme/motion.ts` 的 `applyMotionPreference` 在 `(prefers-reduced-motion: reduce)` 下强制 `animation: false` 并监听变化。打印调色板与 motion 均有单测（`theme.test.ts`、`motion.test.ts`），但 Linux 系统打印/PDF 与真实打印机未做端到端人工复核。
 - **克制细节**：零圆角、1px 细线、`.ov-panel` 右上/左下 8px L 形角标（纯装饰）；发光/渐变只出现在 LED、级别点/徽标、细进度线与 ≤12% 填充；无扫描线、无循环闪烁、无大面积发光。硬编码浅色已清理（16 处 `hover:bg-[#F3FAF6]`→`hover:bg-row-hover`、`TRIAGE_STATUS_COLORS`→CSS 变量、`AppShell` 的 `bg-white/5` 换 token）。
 - **对比度自动校验**：`web/src/lib/theme/tokens.test.ts` 解析 `app.css`/`app.html`，校验浅/深 token 完整性、只覆盖已知 token、`@media screen` 作用域、色板与 token 对齐、两套 WCAG 对比度阈值（正文/语义文字、填充按钮与 chip hover、级别对徽标底、信号条对表面与 `line` 轨道、`topbar-field-line` 对 `topbar-field`、`topbar-line` 装饰值等）。该测试**不**校验 `prefers-contrast`/打印样式（打印由 `theme.test.ts` 覆盖）。
@@ -333,7 +333,8 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 - 切换窗口/筛选/视图或校验失败时清空旧数据进入错误/骨架，仅同 key 刷新失败保留旧数据并提示；手动刷新/切换窗口/筛选重置 60s 自动刷新倒计时（`autoRefreshResetKey`）。
 - 总览点击事件类型/签名/来源/目标/端口/Sankey 节点或资产组下钻按钮写 URL 进筛选视图（保留当前 `window`）；最近高危行跳 `/alerts?...&alert_id=` 打开详情抽屉。
 - `DashboardFilterBar.svelte` 已删除，不再有筛选输入控件。
-- 导航顺序：总览（`/dashboard`）、告警 Triage（`/alerts`）、流量、事件、规则、资产、传感器、设置；`/`、登录成功默认、`DEFAULT_LANDING` 均为 `/dashboard`；品牌链接指向 `/dashboard`。
+- 导航：位于 sticky 顶部 `<header>` 第二行，全站唯一 `nav[aria-label="主导航"]`；8 项顺序为总览（`/dashboard`）、告警 Triage（`/alerts`）、流量、事件、规则、资产、传感器、设置；当前项 `aria-current="page"`（`isNavActive` 判定：精确路径或嵌套子路径），激活样式为底部 2px `topbar-accent` 信号条 + 半透明 `bg-topbar-line/40` 底 + `font-semibold text-topbar-ink`，非当前 `text-topbar-muted`；每项带 16×16 图标，`pending` 项显示「建设中」。窄屏在导航行容器内 `overflow-x-auto` 横向滚动（不折行、不遮挡内容、无页面级横向溢出；不用汉堡折叠菜单，入口始终可见）。原左侧栏 `aside w-48` 与 lg 以下换行导航已删除；`/`、登录成功默认、`DEFAULT_LANDING` 均为 `/dashboard`；品牌链接指向 `/dashboard`。
+- 顶栏与可访问性：第一行保留品牌链接、统一检索（`form role="search"` + `#global-search` +「检索」/「跳转中…」）、`ThemeToggle variant="topbar"`、开放模式 badge「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+「账号角色 …」+「退出登录」/「退出中…」；错误提示条仍在 header 之后。新增 skip link「跳到主要内容」→ `#main-content`（sr-only、聚焦可见，Enter 后落点不被 sticky header 遮挡），`<main id="main-content" tabindex="-1">` 兜底类名 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6`；`<header bind:clientHeight={headerHeight}>` 实测两行 header 高度后由 `<main>` 写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight` 为 0 时不写，用类名兜底），覆盖窄屏 320 已登录账号区折行、经典滚动条占用导航行等情况；页脚包含 `SENTINEL P3 · WebUI` 与 GeoIP/规则源许可外链。顶栏不新增传感器/摄取状态指示（仍在总览页 `OverviewHeader`）。
 
 ### 17.4 后端 `/api/v1/overview` 最终字段与行为
 响应结构（以 `crates/sentinel/src/api/overview.rs`、`docs/openapi.json`、`web/src/lib/api/schema.ts` 为准）：
@@ -347,5 +348,6 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 
 ### 17.5 测试与文档
 - 前端单测新增/更新：`theme/theme`（含打印调色板/`initPrintTheme`）、`theme/motion`、`theme/tokens`（token 对齐 + 对比度 + `app.html` 脚本）、`theme/palette`、`overview/{window,mode,format,filters,charts,requests}`，并更新 `dashboard/charts`、`alerts/chart`、`alerts/format`、`dashboard/format`、`dashboard/params`（含 `windowPresetRange`/`buildDashboardWindowQuery`/`dashboardFilterKey`）、`auth/login`；此前隔离远端 `pnpm test` 真实输出为 **51 文件 / 587 tests**；最终全量门禁由 `scripts/ci.sh` 验证（本文不预记通过数字）。后端新增 `crates/sentinel/tests/overview.rs`（非 ignored 覆盖 401/400/503/RBAC/重复 window；ignored 真 ClickHouse 空库/窗口/Top/缓存）；`docs/openapi.json` 与 `schema.ts` 再生成（纯新增 + enum）。
-- E2E：现有 10 个 spec，`theme.spec.ts` 验证默认深色、切换浅色持久化与图表重绘、登录页主题；`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格（KPI 网格链与 4 直接子卡保留）。完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），本文不预记 E2E/门禁通过数字。
+- E2E：现有 13 个 spec（总览与双主题时 10 个，另有 `ntp-settings.spec.ts`、`overview-card-height.spec.ts` 与本次新增的 `top-nav.spec.ts`）；`theme.spec.ts` 验证默认深色、切换浅色持久化与图表重绘、登录页主题；`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格（KPI 网格链与 4 直接子卡保留）；`top-nav.spec.ts`（5 个用例）覆盖桌面唯一 `nav[aria-label="主导航"]`、8 项顺序/href、`aria-current="page"` 切换与品牌链接回 `/dashboard`，1920/1440/1080/720 无页面级横向溢出、720 与 320×640 窄视口中「设置」位于导航可视范围内并可点击（320 显式断言导航行溢出且可横向滚动：`scrollWidth > clientWidth`/`scrollLeft > 0`），键盘 Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（`expect.poll` 断言 hash/焦点、`scrollY < scrolledFromTop`、`mainTop >= headerBottom - 2`、`scrollMarginTop >= headerHeight + 2`），以及顶栏既有元素在 1440/720/320×640 两种模式的断言（320 已登录跑完整 skip-link 流程）。完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），本文不预记 E2E/门禁通过数字。
+- 顶部导航（2026-12-20）：`web/src/lib/nav.ts` 新增 `isNavActive(pathname, href)` 纯函数（精确路径/嵌套子路径，相似前缀不误判），`web/src/lib/nav.test.ts` 单测覆盖 8 项顺序与中文标签及判定边界（嵌套子路径肯定断言单列，含 `/dashboardx` 相同前缀负例）；本轮 Vitest 55 文件 / 630 tests 通过（合并 #19 的 `layout.test.ts` 后）。未改 token 值/未新增语义 token/未改 `app.css`，打印样式与主题持久化/预绘脚本未动，后端/API/OpenAPI 未改。
 - 文档：`web/DESIGN_SCIFI.md`（双主题规范 + 总览页重写）、`docs/USER.md` §3 总览、`docs/KNOWN_ISSUES.md`、`docs/PLAN.md`、`docs/CHANGELOG.md`、`CONTEXT.md`、`web/README.md` 同步。
