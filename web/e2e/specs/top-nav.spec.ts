@@ -64,6 +64,220 @@ async function nextLayoutFrame(page: Page): Promise<void> {
 	);
 }
 
+interface Rect {
+	top: number;
+	bottom: number;
+	left: number;
+	right: number;
+	width: number;
+	height: number;
+}
+
+interface NavLinkGeometry extends Rect {
+	label: string;
+	inNav: boolean;
+	inViewport: boolean;
+}
+
+interface TopbarGeometry {
+	viewportWidth: number;
+	viewportHeight: number;
+	scrollWidth: number;
+	header: Rect;
+	brand: Rect;
+	nav: Rect & { scrollWidth: number; clientWidth: number; overflowX: string };
+	search: Rect;
+	theme: Rect;
+	right: Rect;
+	searchInRightGroup: boolean;
+	links: NavLinkGeometry[];
+	navIconVisible: boolean;
+}
+
+async function readTopbarGeometry(page: Page): Promise<TopbarGeometry> {
+	return await page.evaluate(() => {
+		function rectOf(element: Element): Rect {
+			const rect = element.getBoundingClientRect();
+			return {
+				top: rect.top,
+				bottom: rect.bottom,
+				left: rect.left,
+				right: rect.right,
+				width: rect.width,
+				height: rect.height
+			};
+		}
+		const header = document.querySelector('header');
+		const brand = header?.querySelector('a[aria-label="SENTINEL 总览"]');
+		const nav = header?.querySelector<HTMLElement>('nav[aria-label="主导航"]');
+		const search = header?.querySelector('button[aria-label="统一检索"]');
+		const theme = header?.querySelector('button[aria-label^="当前为"]');
+		if (!header || !brand || !nav || !search || !theme) {
+			throw new Error('topbar elements missing');
+		}
+		const right = theme.parentElement;
+		if (!right) throw new Error('right-side controls group missing');
+		const headerRect = rectOf(header);
+		const navRect = rectOf(nav);
+		const links = Array.from(nav.querySelectorAll('a')).map((link) => {
+			const rect = rectOf(link);
+			return {
+				...rect,
+				label: (link.textContent ?? '').replace(/\s+/g, ' ').trim(),
+				inNav:
+					rect.width > 0 &&
+					rect.height > 0 &&
+					rect.left >= navRect.left - 1 &&
+					rect.right <= navRect.right + 1 &&
+					rect.top >= navRect.top - 1 &&
+					rect.bottom <= navRect.bottom + 1,
+				inViewport:
+					rect.width > 0 &&
+					rect.height > 0 &&
+					rect.left >= -1 &&
+					rect.right <= window.innerWidth + 1 &&
+					rect.top >= -1 &&
+					rect.bottom <= window.innerHeight + 1
+			};
+		});
+		const icon = nav.querySelector('a svg');
+		const iconRect = icon ? rectOf(icon) : null;
+		const navIconVisible =
+			icon !== null &&
+			iconRect !== null &&
+			iconRect.width > 0 &&
+			iconRect.height > 0 &&
+			getComputedStyle(icon).display !== 'none';
+		return {
+			viewportWidth: window.innerWidth,
+			viewportHeight: window.innerHeight,
+			scrollWidth: document.documentElement.scrollWidth,
+			header: headerRect,
+			brand: rectOf(brand),
+			nav: {
+				...navRect,
+				scrollWidth: nav.scrollWidth,
+				clientWidth: nav.clientWidth,
+				overflowX: getComputedStyle(nav).overflowX
+			},
+			search: rectOf(search),
+			theme: rectOf(theme),
+			right: rectOf(right),
+			searchInRightGroup: search.parentElement === right,
+			links,
+			navIconVisible
+		};
+	});
+}
+
+function assertSingleRowTopbar(geometry: TopbarGeometry, label: string): void {
+	expect(
+		geometry.scrollWidth,
+		`${label}: page horizontal overflow (scrollWidth=${geometry.scrollWidth}, innerWidth=${geometry.viewportWidth})`
+	).toBeLessThanOrEqual(geometry.viewportWidth + 1);
+	expect(
+		geometry.header.height,
+		`${label}: header should stay single-row (height=${geometry.header.height})`
+	).toBeLessThanOrEqual(65);
+	expect(geometry.brand.width, `${label}: brand should be measurable`).toBeGreaterThan(0);
+	expect(geometry.brand.top, `${label}: brand should overlap nav vertically`).toBeLessThan(
+		geometry.nav.bottom
+	);
+	expect(geometry.brand.bottom, `${label}: brand should overlap nav vertically`).toBeGreaterThan(
+		geometry.nav.top
+	);
+	expect(geometry.nav.top, `${label}: nav top should be inside header`).toBeGreaterThanOrEqual(
+		geometry.header.top - 1
+	);
+	expect(
+		geometry.nav.bottom,
+		`${label}: nav bottom should be inside header`
+	).toBeLessThanOrEqual(geometry.header.bottom + 1);
+	expect(geometry.search.top, `${label}: search trigger top inside header`).toBeGreaterThanOrEqual(
+		geometry.header.top - 1
+	);
+	expect(
+		geometry.search.bottom,
+		`${label}: search trigger bottom inside header`
+	).toBeLessThanOrEqual(geometry.header.bottom + 1);
+	expect(geometry.theme.top, `${label}: theme toggle top inside header`).toBeGreaterThanOrEqual(
+		geometry.header.top - 1
+	);
+	expect(
+		geometry.theme.bottom,
+		`${label}: theme toggle bottom inside header`
+	).toBeLessThanOrEqual(geometry.header.bottom + 1);
+	const searchCenter = (geometry.search.top + geometry.search.bottom) / 2;
+	const themeCenter = (geometry.theme.top + geometry.theme.bottom) / 2;
+	expect(
+		Math.abs(searchCenter - themeCenter),
+		`${label}: search trigger and theme toggle should share a vertical centre ` +
+			`(search=${searchCenter}, theme=${themeCenter})`
+	).toBeLessThanOrEqual(2);
+	expect(geometry.searchInRightGroup, `${label}: search trigger in right controls group`).toBe(
+		true
+	);
+	expect(
+		geometry.search.right,
+		`${label}: search trigger should sit left of theme toggle ` +
+			`(search.right=${geometry.search.right}, theme.left=${geometry.theme.left})`
+	).toBeLessThanOrEqual(geometry.theme.left + 1);
+	expect(
+		geometry.nav.right,
+		`${label}: nav should end before the search trigger ` +
+			`(nav.right=${geometry.nav.right}, search.left=${geometry.search.left})`
+	).toBeLessThanOrEqual(geometry.search.left + 1);
+	for (const [name, control] of [
+		['search trigger', geometry.search],
+		['theme toggle', geometry.theme],
+		['right controls group', geometry.right]
+	] as const) {
+		expect(control.width, `${label}: ${name} should be measurable`).toBeGreaterThan(0);
+		expect(control.left, `${label}: ${name} should not overflow left`).toBeGreaterThanOrEqual(-1);
+		expect(control.right, `${label}: ${name} should not overflow the viewport`).toBeLessThanOrEqual(
+			geometry.viewportWidth + 1
+		);
+		expect(control.top, `${label}: ${name} should sit inside the header`).toBeGreaterThanOrEqual(
+			geometry.header.top - 1
+		);
+		expect(
+			control.bottom,
+			`${label}: ${name} should sit inside the header`
+		).toBeLessThanOrEqual(geometry.header.bottom + 1);
+	}
+}
+
+async function expectSearchTriggerLeftOfThemeToggle(page: Page, label: string): Promise<void> {
+	const trigger = page.getByRole('button', { name: '统一检索', exact: true });
+	const themeToggle = page.getByRole('button', { name: THEME_BUTTON_NAME });
+	await expect(trigger, `${label}: search trigger should be visible`).toBeVisible();
+	await expect(themeToggle, `${label}: theme toggle should be visible`).toBeVisible();
+	const triggerBox = await trigger.boundingBox();
+	const themeBox = await themeToggle.boundingBox();
+	expect(triggerBox, `${label}: search trigger should have a box`).not.toBeNull();
+	expect(themeBox, `${label}: theme toggle should have a box`).not.toBeNull();
+	expect(triggerBox!.width, `${label}: search trigger width`).toBeGreaterThan(0);
+	expect(triggerBox!.height, `${label}: search trigger height`).toBeGreaterThan(0);
+	expect(
+		triggerBox!.x + triggerBox!.width,
+		`${label}: search trigger should sit left of theme toggle`
+	).toBeLessThanOrEqual(themeBox!.x + 1);
+	expect(
+		Math.abs(triggerBox!.y + triggerBox!.height / 2 - (themeBox!.y + themeBox!.height / 2)),
+		`${label}: search trigger and theme toggle centres should align`
+	).toBeLessThanOrEqual(2);
+	const viewport = page.viewportSize();
+	if (viewport) {
+		expect(triggerBox!.x, `${label}: search trigger should stay in viewport`).toBeGreaterThanOrEqual(
+			-1
+		);
+		expect(
+			triggerBox!.x + triggerBox!.width,
+			`${label}: search trigger should stay in viewport`
+		).toBeLessThanOrEqual(viewport.width + 1);
+	}
+}
+
 interface ScrollMarginInfo {
 	headerHeight: number;
 	scrollMarginTop: number;
@@ -198,7 +412,7 @@ function hasVisibleFocus(info: FocusInfo): boolean {
 	return hasOutline || hasShadow;
 }
 
-test('desktop top navigation: single nav row, eight ordered links, active state and brand link', async ({
+test('desktop top navigation: single-row topbar, eight ordered links, active state and brand link', async ({
 	page
 }) => {
 	test.setTimeout(90_000);
@@ -239,7 +453,7 @@ test('desktop top navigation: single nav row, eight ordered links, active state 
 	await expectActiveNav(page, '总览');
 });
 
-test('narrow viewports: navigation stays visible, scrolls in its own row and reaches 设置', async ({
+test('narrow viewports: single-row topbar navigation stays visible, scrolls horizontally and reaches 设置', async ({
 	page
 }) => {
 	test.setTimeout(90_000);
@@ -258,6 +472,10 @@ test('narrow viewports: navigation stays visible, scrolls in its own row and rea
 
 		const nav = page.locator('header').locator(NAV_SELECTOR);
 		await expect(nav, `nav visible at ${viewport.width}x${viewport.height}`).toBeVisible();
+		await expectSearchTriggerLeftOfThemeToggle(
+			page,
+			`narrow ${viewport.width}x${viewport.height}`
+		);
 
 		const layout = await page.evaluate(() => {
 			const element = document.querySelector<HTMLElement>('header nav[aria-label="主导航"]');
@@ -345,10 +563,10 @@ test('narrow viewports: navigation stays visible, scrolls in its own row and rea
 	}
 });
 
-test('top navigation stays inside the viewport without page overflow across desktop and tablet widths', async ({
+test('single-row topbar geometry: controls share one row and the full nav fits at 1920, 1440 and 1080', async ({
 	page
 }) => {
-	test.setTimeout(90_000);
+	test.setTimeout(120_000);
 	const state = readState();
 	const base = state.open.url;
 
@@ -358,39 +576,141 @@ test('top navigation stays inside the viewport without page overflow across desk
 		{ width: 1080, height: 1080 },
 		{ width: 720, height: 900 }
 	]) {
+		const label = `${viewport.width}x${viewport.height}`;
 		await page.setViewportSize(viewport);
 		await page.goto(`${base}/dashboard`);
 		await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+		await nextLayoutFrame(page);
 
 		const nav = page.locator('header').locator(NAV_SELECTOR);
-		await expect(nav, `nav visible at ${viewport.width}x${viewport.height}`).toBeVisible();
+		await expect(nav, `nav visible at ${label}`).toBeVisible();
 
-		const layout = await page.evaluate(() => {
-			const element = document.querySelector<HTMLElement>('header nav[aria-label="主导航"]');
-			if (!element) throw new Error('main navigation not found');
-			const rect = element.getBoundingClientRect();
-			return {
-				scrollWidth: document.documentElement.scrollWidth,
-				innerWidth: window.innerWidth,
-				left: rect.left,
-				right: rect.right,
-				top: rect.top,
-				bottom: rect.bottom,
-				width: rect.width,
-				height: rect.height
-			};
-		});
-		expect(
-			layout.scrollWidth,
-			`${viewport.width}x${viewport.height}: page horizontal overflow`
-		).toBeLessThanOrEqual(layout.innerWidth + 1);
-		expect(layout.width, 'nav should have a measurable width').toBeGreaterThan(0);
-		expect(layout.height, 'nav should have a measurable height').toBeGreaterThan(0);
-		expect(layout.left).toBeGreaterThanOrEqual(-1);
-		expect(layout.right).toBeLessThanOrEqual(layout.innerWidth + 1);
-		expect(layout.top).toBeGreaterThanOrEqual(-1);
-		expect(layout.bottom).toBeLessThanOrEqual(viewport.height + 1);
+		const geometry = await readTopbarGeometry(page);
+		assertSingleRowTopbar(geometry, label);
+		expect(geometry.nav.width, `${label}: nav should have a measurable width`).toBeGreaterThan(0);
+		expect(geometry.nav.height, `${label}: nav should have a measurable height`).toBeGreaterThan(0);
+		expect(geometry.nav.left, `${label}: nav should stay inside viewport`).toBeGreaterThanOrEqual(
+			-1
+		);
+		expect(geometry.nav.right, `${label}: nav should stay inside viewport`).toBeLessThanOrEqual(
+			geometry.viewportWidth + 1
+		);
+		expect(geometry.nav.top, `${label}: nav should stay inside viewport`).toBeGreaterThanOrEqual(
+			-1
+		);
+		expect(geometry.nav.bottom, `${label}: nav should stay inside viewport`).toBeLessThanOrEqual(
+			viewport.height + 1
+		);
+		expect(['auto', 'scroll'], `${label}: nav overflow mode`).toContain(geometry.nav.overflowX);
+
+		if (viewport.width >= 1080) {
+			expect(
+				geometry.nav.scrollWidth,
+				`${label}: all eight nav links should fit without scrolling ` +
+					`(scrollWidth=${geometry.nav.scrollWidth}, clientWidth=${geometry.nav.clientWidth})`
+			).toBeLessThanOrEqual(geometry.nav.clientWidth + 1);
+			expect(geometry.links, `${label}: nav link count`).toHaveLength(NAV_LABELS.length);
+			for (const link of geometry.links) {
+				expect(
+					link.inNav,
+					`${label}: ${link.label} should sit fully inside the nav viewport ` +
+						`(link=${link.left.toFixed(1)}..${link.right.toFixed(1)}, ` +
+						`nav=${geometry.nav.left.toFixed(1)}..${geometry.nav.right.toFixed(1)})`
+				).toBe(true);
+				expect(
+					link.inViewport,
+					`${label}: ${link.label} should sit fully inside the viewport`
+				).toBe(true);
+			}
+			expect(
+				geometry.navIconVisible,
+				`${label}: nav icons should be ${viewport.width === 1080 ? 'hidden' : 'visible'}`
+			).toBe(viewport.width !== 1080);
+		}
 	}
+});
+
+test('authenticated 1080x1080: full nav, role badge and right controls fit on one row without scrolling', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	const state = readState();
+
+	await page.setViewportSize({ width: 1080, height: 1080 });
+	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
+	await page.goto(`${state.auth.url}/dashboard`);
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+	await nextLayoutFrame(page);
+
+	const label = 'auth 1080x1080';
+	const nav = page.locator('header').locator(NAV_SELECTOR);
+	await expect(nav, `${label}: nav visible`).toBeVisible();
+	const geometry = await readTopbarGeometry(page);
+	assertSingleRowTopbar(geometry, label);
+	expect(
+		geometry.nav.scrollWidth,
+		`${label}: all eight nav links should fit without scrolling ` +
+			`(scrollWidth=${geometry.nav.scrollWidth}, clientWidth=${geometry.nav.clientWidth})`
+	).toBeLessThanOrEqual(geometry.nav.clientWidth + 1);
+	expect(geometry.links, `${label}: nav link count`).toHaveLength(NAV_LABELS.length);
+	for (const link of geometry.links) {
+		expect(
+			link.inNav,
+			`${label}: ${link.label} should sit fully inside the nav viewport ` +
+				`(link=${link.left.toFixed(1)}..${link.right.toFixed(1)}, ` +
+				`nav=${geometry.nav.left.toFixed(1)}..${geometry.nav.right.toFixed(1)})`
+		).toBe(true);
+		expect(
+			link.inViewport,
+			`${label}: ${link.label} should sit fully inside the viewport`
+		).toBe(true);
+	}
+
+	const search = page.getByRole('button', { name: '统一检索', exact: true });
+	const themeToggle = page.getByRole('button', { name: THEME_BUTTON_NAME });
+	const adminBadge = page.locator('header').getByText('管理员', { exact: true });
+	const logout = page.getByRole('button', { name: '退出登录', exact: true });
+	await expect(page.getByText(state.admin.username, { exact: true })).toBeVisible();
+	await expect(search, `${label}: search trigger visible`).toBeVisible();
+	await expect(themeToggle, `${label}: theme toggle visible`).toBeVisible();
+	await expect(adminBadge, `${label}: admin badge visible`).toBeVisible();
+	await expect(logout, `${label}: logout visible`).toBeVisible();
+
+	const controls = await page.evaluate(() => {
+		const header = document.querySelector('header');
+		if (!header) throw new Error('header missing');
+		const headerRect = header.getBoundingClientRect();
+		const badge = [...header.querySelectorAll('span')].find(
+			(span) => (span.textContent ?? '').trim() === '管理员'
+		);
+		const logoutButton = [...header.querySelectorAll('button')].find(
+			(button) => (button.textContent ?? '').replace(/\s+/g, ' ').trim() === '退出登录'
+		);
+		const fit = (element: Element | undefined) => {
+			if (!element) return false;
+			const rect = element.getBoundingClientRect();
+			return (
+				rect.width > 0 &&
+				rect.height > 0 &&
+				rect.left >= -1 &&
+				rect.right <= window.innerWidth + 1 &&
+				rect.top >= headerRect.top - 1 &&
+				rect.bottom <= headerRect.bottom + 1
+			);
+		};
+		return {
+			innerWidth: window.innerWidth,
+			scrollWidth: document.documentElement.scrollWidth,
+			badgeFits: fit(badge),
+			logoutFits: fit(logoutButton)
+		};
+	});
+	expect(
+		controls.scrollWidth,
+		`${label}: page horizontal overflow (scrollWidth=${controls.scrollWidth}, innerWidth=${controls.innerWidth})`
+	).toBeLessThanOrEqual(controls.innerWidth + 1);
+	expect(controls.badgeFits, `${label}: admin badge inside header/viewport`).toBe(true);
+	expect(controls.logoutFits, `${label}: logout inside header/viewport`).toBe(true);
 });
 
 test('keyboard: skip link and nav links are reachable with visible focus and skip link targets main', async ({
@@ -441,7 +761,7 @@ test('keyboard: skip link and nav links are reachable with visible focus and ski
 		`main scroll-margin-top (${skipResult.scrollMarginTop}) should clear the sticky header height (${skipResult.headerHeight})`
 	).toBeGreaterThanOrEqual(skipResult.headerHeight! + 2);
 
-	// 2. Tabbing from the top reaches the brand/search/theme controls and then every nav link.
+	// 2. Tabbing from the top reaches the brand and then every nav link in order.
 	await page.goto(`${base}/dashboard`);
 	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
 	await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
@@ -474,7 +794,7 @@ test('keyboard: skip link and nav links are reachable with visible focus and ski
 	expect(reachedLast, 'Tab should reach the last nav link').toBe(true);
 });
 
-test('topbar keeps theme toggle, logout and open-mode badge at 1440, 720 and 320 and skip link clears the wrapped header', async ({
+test('single-row topbar keeps search, theme toggle, logout and open-mode badge at 1440, 720 and 320 and skip link clears the header', async ({
 	page
 }) => {
 	test.setTimeout(150_000);
@@ -493,6 +813,7 @@ test('topbar keeps theme toggle, logout and open-mode badge at 1440, 720 and 320
 	const logoutButton = page.getByRole('button', { name: '退出登录', exact: true });
 	await expect(logoutButton).toBeVisible();
 	await expect(page.locator(NAV_SELECTOR)).toBeVisible();
+	await expectSearchTriggerLeftOfThemeToggle(page, 'auth 1440x900');
 	await expectScrollMarginCoversHeader(page, 'auth 1440x900');
 
 	await page.setViewportSize({ width: 720, height: 900 });
@@ -501,6 +822,7 @@ test('topbar keeps theme toggle, logout and open-mode badge at 1440, 720 and 320
 	await expect(page.getByText('管理员', { exact: true })).toBeVisible();
 	await expect(logoutButton).toBeVisible();
 	await expect(page.locator(NAV_SELECTOR)).toBeVisible();
+	await expectSearchTriggerLeftOfThemeToggle(page, 'auth 720x900');
 	const authLayout = await page.evaluate(() => ({
 		scrollWidth: document.documentElement.scrollWidth,
 		innerWidth: window.innerWidth
@@ -514,9 +836,18 @@ test('topbar keeps theme toggle, logout and open-mode badge at 1440, 720 and 320
 	await expect(page.getByText('管理员', { exact: true })).toBeVisible();
 	await expect(logoutButton).toBeVisible();
 	await expect(page.locator(NAV_SELECTOR)).toBeVisible();
+	await expectSearchTriggerLeftOfThemeToggle(page, 'auth 320x640');
+	const narrowAuthLayout = await page.evaluate(() => ({
+		scrollWidth: document.documentElement.scrollWidth,
+		innerWidth: window.innerWidth
+	}));
+	expect(
+		narrowAuthLayout.scrollWidth,
+		'auth 320x640: page horizontal overflow'
+	).toBeLessThanOrEqual(narrowAuthLayout.innerWidth + 1);
 	await expectScrollMarginCoversHeader(page, 'auth 320x640');
 
-	// Skip link must clear the wrapped sticky header on the narrow authenticated shell.
+	// Skip link must clear the sticky single-row header on the narrow authenticated shell.
 	const narrowSkipLink = page.getByRole('link', { name: '跳到主要内容', exact: true });
 	await expect(narrowSkipLink).toHaveCount(1);
 	await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
@@ -551,6 +882,7 @@ test('topbar keeps theme toggle, logout and open-mode badge at 1440, 720 and 320
 	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
 	await expect(themeToggle).toBeVisible();
 	await expect(page.locator(NAV_SELECTOR)).toBeVisible();
+	await expectSearchTriggerLeftOfThemeToggle(page, 'open 1440x900');
 	await expectScrollMarginCoversHeader(page, 'open 1440x900');
 
 	await page.setViewportSize({ width: 720, height: 900 });
@@ -558,6 +890,7 @@ test('topbar keeps theme toggle, logout and open-mode badge at 1440, 720 and 320
 	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
 	await expect(themeToggle).toBeVisible();
 	await expect(page.locator(NAV_SELECTOR)).toBeVisible();
+	await expectSearchTriggerLeftOfThemeToggle(page, 'open 720x900');
 	const openLayout = await page.evaluate(() => ({
 		scrollWidth: document.documentElement.scrollWidth,
 		innerWidth: window.innerWidth
@@ -570,5 +903,6 @@ test('topbar keeps theme toggle, logout and open-mode badge at 1440, 720 and 320
 	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
 	await expect(themeToggle).toBeVisible();
 	await expect(page.locator(NAV_SELECTOR)).toBeVisible();
+	await expectSearchTriggerLeftOfThemeToggle(page, 'open 320x640');
 	await expectScrollMarginCoversHeader(page, 'open 320x640');
 });
