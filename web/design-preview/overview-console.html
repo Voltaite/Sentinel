@@ -1,0 +1,2317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总览 · 监听甲板草图 · SENTINEL</title>
+<style>
+/* ============================================================
+   SENTINEL 总览草图 · 自包含（内联 CSS/JS/SVG，无外链资源）
+   方向 A（deck 深色甲板）/ 方向 B（daylight 浅色仪器台）
+   同一套 DOM + CSS 变量切换，零圆角（LED 圆点除外）
+   ============================================================ */
+:root{
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", "WenQuanYi Zen Hei Mono", monospace;
+
+  /* 外壳（沿用 app.css token） */
+  --canvas:#eef2f6;
+  --surface:#ffffff;
+  --sunken:#f6f8fa;
+  --line:#d7dfe7;
+  --line-strong:#7b8b9a;
+  --hairline:#e4e9ee;
+  --ink:#0c1720;
+  --ink-2:#33424f;
+  --ink-3:#52616e;
+  --ink-4:#5b6b78;
+  --primary:#0b6e4f;
+  --primary-hover:#095940;
+  --primary-tint:#e6f4ed;
+  --primary-line:#b7dccb;
+  --link:#175da8;
+  --link-tint:#eaf2fb;
+
+  /* 顶栏 */
+  --topbar:#0b1219;
+  --topbar-line:#24313e;
+  --topbar-ink:#f1f5f9;
+  --topbar-muted:#9fb0be;
+  --topbar-accent:#34d399;
+  --topbar-field:#0f1a24;
+  --topbar-field-line:#2a3946;
+  --brand:#149d66;
+  --brand-ink:#07130d;
+
+  /* 处置状态默认 */
+  --st-open:#b45309;
+  --st-ack:#1f5fbf;
+  --st-closed:#5b6b78;
+  --st-fp:#0b6e4f;
+}
+
+/* ---------- 方向 A：深色甲板 Signal Deck ---------- */
+body[data-dir="deck"]{
+  --page-bg:#eef2f6;
+  --deck-bg:#071019;
+  --deck-border:#1c3142;
+  --deck-grid-line:rgba(73,203,255,.055);
+  --panel-bg:#0b1723;
+  --panel-line:#1c3142;
+  --panel-line-strong:#2b4a5f;
+  --panel-ink:#e8f3f9;
+  --panel-ink-2:#b3c8d6;
+  --panel-muted:#8aa4b6;
+  --corner:#2b4a5f;
+  --track:#14293a;
+  --row-line:#152a3b;
+  --row-hover:#0f2233;
+  --cell-bg:#091622;
+  --plot-bg:#08131f;
+  --chart-grid:#142b3d;
+  --chart-axis:#98b1c2;
+  --empty-bg:rgba(73,203,255,.035);
+  --filter-bg:#0c1c2a;
+
+  --sig-green:#3bf0b0;
+  --sig-cyan:#49cbff;
+  --sig-amber:#f4b54b;
+  --sig-red:#ff6b5e;
+  --sev1:#ff6b5e;
+  --sev2:#f7a34b;
+  --sev3:#f5d565;
+  --sev4:#5cc8f5;
+
+  --st-open:#f4b54b;
+  --st-ack:#49cbff;
+  --st-closed:#7f99ab;
+  --st-fp:#3bf0b0;
+
+  --sk-source:#49cbff;
+  --sk-type:#3bf0b0;
+  --sk-target:#f4b54b;
+  --sk-group:#ff8a7a;
+  --ribbon-opacity:.28;
+
+  --btn-bg:#0c1c2a;
+  --btn-line:#2b4a5f;
+  --btn-ink:#d6e5ef;
+  --btn-hover:#12283a;
+  --seg-on-bg:#0e2823;
+  --seg-on-ink:#3bf0b0;
+  --seg-on-line:#3bf0b0;
+  --chip-bg:#10283a;
+  --chip-line:#2b4a5f;
+  --chip-ink:#d9ecf5;
+  --link-color:#5cc8f5;
+  --focus:#3bf0b0;
+  --marker:#3bf0b0;
+}
+
+/* ---------- 方向 B：浅色仪器台 Daylight Instrument ---------- */
+body[data-dir="daylight"]{
+  --page-bg:#eef2f6;
+  --deck-bg:transparent;
+  --deck-border:transparent;
+  --deck-grid-line:transparent;
+  --panel-bg:#ffffff;
+  --panel-line:#d7dfe7;
+  --panel-line-strong:#7b8b9a;
+  --panel-ink:#0c1720;
+  --panel-ink-2:#33424f;
+  --panel-muted:#52616e;
+  --corner:#9aa9b6;
+  --track:#e4e9ee;
+  --row-line:#e4e9ee;
+  --row-hover:#f3faf6;
+  --cell-bg:#f9fbfc;
+  --plot-bg:#f6f8fa;
+  --chart-grid:#e4e9ee;
+  --chart-axis:#52616e;
+  --empty-bg:#f9fbfc;
+  --filter-bg:#f6f8fa;
+
+  --sig-green:#0b6e4f;
+  --sig-cyan:#0e6f8f;
+  --sig-amber:#8a6200;
+  --sig-red:#a51f15;
+  --sev1:#d92d20;
+  --sev2:#c4510a;
+  --sev3:#a97900;
+  --sev4:#5b86a8;
+
+  --st-open:#b45309;
+  --st-ack:#1f5fbf;
+  --st-closed:#5b6b78;
+  --st-fp:#0b6e4f;
+
+  --sk-source:#b04a0b;
+  --sk-type:#1f5fbf;
+  --sk-target:#8a6200;
+  --sk-group:#0b6e4f;
+  --ribbon-opacity:.24;
+
+  --btn-bg:#ffffff;
+  --btn-line:#7b8b9a;
+  --btn-ink:#33424f;
+  --btn-hover:#f6f8fa;
+  --seg-on-bg:#e6f4ed;
+  --seg-on-ink:#0b6e4f;
+  --seg-on-line:#0b6e4f;
+  --chip-bg:#e6f4ed;
+  --chip-line:#b7dccb;
+  --chip-ink:#0b6e4f;
+  --link-color:#175da8;
+  --focus:#0b6e4f;
+  --marker:#0b6e4f;
+}
+
+*,*::before,*::after{box-sizing:border-box;border-radius:0}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0;
+  min-height:100vh;
+  background:var(--page-bg);
+  color:var(--ink);
+  font-family:var(--font-sans);
+  font-size:13px;
+  line-height:1.45;
+}
+body[data-dir="daylight"]{background:var(--canvas)}
+[hidden]{display:none !important}
+button{font:inherit;color:inherit}
+a{color:inherit}
+img,svg{max-width:100%}
+.mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.topbar :focus-visible{outline-color:var(--topbar-accent)}
+.deck :focus-visible{outline-color:var(--focus)}
+
+/* ============ 预览控制条（非产品界面） ============ */
+.preview-bar{
+  display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;
+  padding:6px 12px;
+  background:#f3f5f7;
+  border-bottom:1px dashed #9aa5b1;
+  color:#33424f;font-size:11.5px;line-height:1.4;
+  position:relative;z-index:40;
+}
+.pb-group{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.pb-badge{background:#e3e9ef;border:1px solid #8f9ba7;padding:1px 6px;font-weight:600;color:#0c1720;font-size:11px;white-space:nowrap}
+.pb-note{color:#52616e;font-size:11px}
+.pb-label{color:#52616e;font-size:11px;white-space:nowrap}
+.pb-btn{height:24px;padding:0 8px;font-size:11px;border:1px solid #8f9ba7;background:#fff;color:#33424f;cursor:pointer;font-family:inherit;white-space:nowrap;transition:background-color .12s,color .12s,border-color .12s}
+.pb-btn:hover{background:#e6f4ed;color:#0b6e4f;border-color:#0b6e4f}
+.pb-btn[aria-pressed="true"]{background:#0b6e4f;border-color:#0b6e4f;color:#fff;font-weight:600}
+.pb-btn[aria-pressed="true"]:hover{background:#095940;border-color:#095940;color:#fff}
+.pb-legend-note{margin-left:auto;color:#52616e;font-size:11px}
+
+/* ============ 产品外壳 ============ */
+.shell{display:flex;min-height:100vh;flex-direction:column;background:var(--canvas)}
+.topbar{
+  position:sticky;top:0;z-index:30;
+  display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;
+  min-height:56px;padding:8px 12px;
+  background:var(--topbar);border-bottom:1px solid var(--topbar-line);color:var(--topbar-ink);
+}
+.brand{display:flex;align-items:center;gap:8px;text-decoration:none;color:var(--topbar-ink);flex:none}
+.brand-text{display:flex;flex-direction:column;line-height:1.2}
+.brand-name{font-size:13px;font-weight:600;letter-spacing:.08em;color:var(--topbar-ink)}
+.brand-sub{display:none;font-size:11px;color:var(--topbar-muted)}
+@media (min-width:1024px){.brand-sub{display:block}}
+.topbar-search{display:flex;align-items:center;gap:6px;flex:1;min-width:0;max-width:520px;margin:0 auto}
+.topbar-search input{
+  flex:1;min-width:0;height:36px;padding:0 8px;
+  background:var(--topbar-field);border:1px solid var(--topbar-field-line);
+  color:var(--topbar-ink);font-family:inherit;font-size:13px;
+}
+.topbar-search input::placeholder{color:var(--topbar-muted)}
+.topbar-search input:focus{border-color:var(--topbar-accent);outline:none}
+.topbar-search input:focus-visible{outline:2px solid var(--topbar-accent);outline-offset:0}
+.tb-submit{height:36px;padding:0 12px;background:var(--primary);border:1px solid var(--primary);color:#fff;font-size:13px;font-weight:500;cursor:pointer;flex:none;transition:background-color .12s}
+.tb-submit:hover{background:var(--primary-hover)}
+.topbar-user{margin-left:auto;display:flex;align-items:center;gap:8px;min-width:0}
+.tb-user{font-size:12px;font-weight:500;color:var(--topbar-ink);white-space:nowrap}
+.tb-role{font-size:11px;border:1px solid var(--topbar-line);background:rgba(36,49,62,.4);padding:2px 6px;color:var(--topbar-ink);white-space:nowrap}
+.tb-logout{height:28px;padding:0 8px;background:transparent;border:1px solid transparent;color:var(--topbar-muted);font-size:12px;cursor:pointer;white-space:nowrap;transition:background-color .12s,color .12s}
+.tb-logout:hover{color:var(--topbar-ink);background:rgba(255,255,255,.06)}
+@media (max-width:760px){
+  .topbar-search{display:none}
+  .topbar{padding:8px 10px}
+}
+@media (max-width:430px){
+  .tb-role{display:none}
+}
+
+.shell-body{display:flex;flex:1;min-width:0}
+.sidebar{
+  width:192px;flex:none;background:var(--surface);border-right:1px solid var(--line);
+  display:flex;flex-direction:column;
+}
+.side-nav{display:flex;flex-direction:column;gap:2px;padding:8px}
+.side-label{margin:0;padding:2px 8px 4px;font-size:11px;font-weight:500;color:var(--ink-4)}
+.nav-item{
+  display:flex;align-items:center;gap:8px;height:36px;width:100%;padding:0 8px;
+  background:transparent;border:0;color:var(--ink-2);font-size:13px;text-align:left;text-decoration:none;
+  cursor:pointer;transition:background-color .12s,color .12s;
+}
+.nav-item svg{width:16px;height:16px;flex:none}
+.nav-item:hover{background:var(--sunken);color:var(--ink)}
+.nav-item.active{background:var(--primary-tint);color:var(--primary);font-weight:600;box-shadow:inset 2px 0 0 var(--primary)}
+.side-foot{margin-top:auto;border-top:1px solid var(--line);padding:8px 12px;font-size:11px;color:var(--ink-4)}
+
+.shell-main{display:flex;flex:1;min-width:0;flex-direction:column}
+.mobile-nav-wrap{display:none;background:var(--surface);border-bottom:1px solid var(--line)}
+.mobile-nav{display:flex;flex-wrap:wrap;gap:4px;padding:6px 8px}
+.mnav-item{
+  display:inline-flex;align-items:center;height:32px;padding:0 10px;
+  border:0;border-bottom:2px solid transparent;background:transparent;
+  color:var(--ink-2);font-size:13px;text-decoration:none;cursor:pointer;
+  transition:background-color .12s,color .12s;
+}
+.mnav-item:hover{background:var(--sunken);color:var(--ink)}
+.mnav-item.active{border-bottom-color:var(--primary);background:var(--primary-tint);color:var(--primary);font-weight:600}
+
+@media (max-width:1023.98px){
+  .sidebar{display:none}
+  .mobile-nav-wrap{display:block}
+}
+.main{
+  width:100%;min-width:0;max-width:1600px;margin:0 auto;flex:1;
+  padding:12px;
+}
+@media (min-width:640px){.main{padding:16px}}
+@media (min-width:1024px){.main{padding:24px}}
+
+.footer{
+  border-top:1px solid var(--line);background:var(--surface);
+  padding:8px 12px;font-size:11px;line-height:1.6;color:var(--ink-4);
+  overflow-wrap:anywhere;
+}
+@media (min-width:640px){.footer{padding:8px 16px}}
+.footer a{color:var(--ink-3);text-decoration:underline;text-underline-offset:2px}
+.footer .foot-note{display:block;margin-top:2px;color:var(--ink-3)}
+
+/* ============ 监听甲板容器 ============ */
+.deck{
+  position:relative;overflow:hidden;
+  color:var(--panel-ink);
+  background-color:var(--deck-bg);
+  border:1px solid var(--deck-border);
+  padding:16px;
+  background-image:
+    linear-gradient(var(--deck-grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--deck-grid-line) 1px, transparent 1px);
+  background-size:32px 32px;
+  animation:deck-in .24s ease-out both;
+}
+body[data-dir="daylight"] .deck{border:0;padding:0;background:transparent;background-image:none}
+@keyframes deck-in{from{opacity:.55}to{opacity:1}}
+.deck::after{
+  content:"";position:absolute;left:0;right:0;top:0;height:2px;pointer-events:none;
+  background:linear-gradient(90deg,transparent,rgba(59,240,176,.42),transparent);
+  opacity:0;animation:sweep 1.15s ease-out .08s 1 both;
+}
+@keyframes sweep{0%{top:0;opacity:.85}100%{top:100%;opacity:0}}
+
+/* ============ 面板 ============ */
+.panel{
+  position:relative;min-width:0;
+  background:var(--panel-bg);border:1px solid var(--panel-line);
+  padding:10px 12px 12px;
+}
+.panel::before{
+  content:"";position:absolute;inset:-1px;pointer-events:none;
+  background:
+    linear-gradient(var(--corner),var(--corner)) left top/8px 1px no-repeat,
+    linear-gradient(var(--corner),var(--corner)) left top/1px 8px no-repeat,
+    linear-gradient(var(--corner),var(--corner)) right top/8px 1px no-repeat,
+    linear-gradient(var(--corner),var(--corner)) right top/1px 8px no-repeat,
+    linear-gradient(var(--corner),var(--corner)) left bottom/8px 1px no-repeat,
+    linear-gradient(var(--corner),var(--corner)) left bottom/1px 8px no-repeat,
+    linear-gradient(var(--corner),var(--corner)) right bottom/8px 1px no-repeat,
+    linear-gradient(var(--corner),var(--corner)) right bottom/1px 8px no-repeat;
+}
+body[data-dir="daylight"] .panel{box-shadow:none}
+
+.sec-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:8px}
+.sec-head h2{margin:0;font-size:13px;font-weight:600;line-height:1.3;color:var(--panel-ink);letter-spacing:0}
+.sec-sub{margin:2px 0 0;font-size:11px;line-height:1.4;color:var(--panel-muted)}
+.sec-right{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.micro{font-size:10.5px;font-family:var(--font-mono);color:var(--panel-muted);white-space:nowrap}
+.panel-note{margin:8px 0 0;font-size:10.5px;line-height:1.55;color:var(--panel-muted)}
+.deck .link{color:var(--link-color);text-decoration:underline;text-underline-offset:2px;font-size:11.5px}
+.deck .link:hover{color:var(--panel-ink)}
+
+/* ---------- 控件 ---------- */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;
+  height:28px;padding:0 10px;
+  border:1px solid var(--btn-line);background:var(--btn-bg);color:var(--btn-ink);
+  font-family:inherit;font-size:12px;cursor:pointer;white-space:nowrap;
+  transition:background-color .12s,color .12s,border-color .12s;
+}
+.btn:hover{background:var(--btn-hover);color:var(--panel-ink)}
+.btn.sm{height:24px;padding:0 8px;font-size:11px}
+.seg{display:inline-flex;border:1px solid var(--btn-line);background:var(--btn-bg)}
+.seg-btn{
+  height:28px;padding:0 10px;border:0;border-left:1px solid var(--btn-line);
+  background:transparent;color:var(--panel-ink-2);font-family:inherit;font-size:12px;
+  cursor:pointer;white-space:nowrap;transition:background-color .12s,color .12s;
+}
+.seg-btn:first-child{border-left:0}
+.seg-btn:hover{background:var(--btn-hover);color:var(--panel-ink)}
+.seg-btn[aria-pressed="true"]{background:var(--seg-on-bg);color:var(--seg-on-ink);font-weight:600;box-shadow:inset 0 -2px 0 var(--seg-on-line)}
+.auto-note{font-size:11px;font-family:var(--font-mono);color:var(--panel-muted);white-space:nowrap}
+
+/* ---------- 页头 ---------- */
+.ov-head{margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--panel-line)}
+.ov-head-row{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:10px 16px}
+.ov-head-main{min-width:0;flex:1 1 380px}
+.ov-title-row{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px}
+.ov-title-row h1{margin:0;font-size:20px;line-height:1.25;font-weight:600;color:var(--panel-ink)}
+.ov-sub{font-size:12px;color:var(--panel-muted)}
+.ov-range{margin:4px 0 0;font-size:12px;color:var(--panel-ink-2)}
+.ov-leds{list-style:none;display:flex;flex-wrap:wrap;gap:3px 14px;margin:8px 0 0;padding:0;font-size:11.5px;color:var(--panel-ink-2)}
+.ov-leds li{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.ov-leds strong{color:var(--sig-green);font-weight:600}
+.led{width:6px;height:6px;border-radius:50%;display:inline-block;flex:none;background:var(--led-color,var(--sig-green))}
+body[data-dir="deck"] .led{box-shadow:0 0 5px var(--led-color,var(--sig-green))}
+.led-ok{--led-color:var(--sig-green)}
+.ov-head-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.alerts-link{white-space:nowrap}
+
+/* 细刻度时间轴 */
+.ov-timeline{margin-top:8px}
+.tl-labels{position:relative;height:15px;line-height:15px}
+.tl-now{position:absolute;top:0;left:0;font-family:var(--font-mono);font-size:10.5px;color:var(--marker);white-space:nowrap;transform:translateX(-50%)}
+.tl-now.edge-start{transform:translateX(0)}
+.tl-now.edge-end{transform:translateX(-100%)}
+.tl-bar{position:relative;height:12px}
+.tl-bar svg{display:block;width:100%;height:12px}
+.tl-tick{stroke:var(--panel-line-strong);stroke-width:1;vector-effect:non-scaling-stroke}
+.tl-tick.major{stroke:var(--panel-muted)}
+.tl-cursor{position:absolute;top:-1px;bottom:-1px;width:1px;background:var(--marker);left:50%}
+.tl-range{display:flex;justify-content:space-between;gap:8px;margin-top:2px;font-size:10.5px;color:var(--panel-muted)}
+
+/* 筛选深链示例条 */
+.filter-bar{
+  position:relative;margin:0 0 10px;padding:8px 10px;
+  border:1px solid var(--panel-line-strong);background:var(--filter-bg);
+}
+.fb-main{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.fb-title{font-size:12px;font-weight:600;color:var(--panel-ink);white-space:nowrap}
+.chip{
+  display:inline-flex;align-items:center;gap:2px;padding:1px 2px 1px 6px;
+  border:1px solid var(--chip-line);background:var(--chip-bg);color:var(--chip-ink);
+  font-family:var(--font-mono);font-size:11px;line-height:1.4;white-space:nowrap;
+}
+.chip-x{
+  width:18px;height:18px;padding:0;border:0;background:transparent;color:inherit;
+  font-family:var(--font-mono);font-size:13px;line-height:1;cursor:pointer;
+}
+.chip-x:hover{background:rgba(255,255,255,.12)}
+body[data-dir="daylight"] .chip-x:hover{background:rgba(11,110,79,.14)}
+.fb-empty{font-size:11.5px;color:var(--panel-muted)}
+.fb-note{margin:6px 0 0;font-size:11px;color:var(--panel-muted)}
+
+/* ---------- KPI 网格：保持既有类名链与 4 个直接子卡 ---------- */
+.grid{display:grid}
+.grid-cols-1{grid-template-columns:repeat(1,minmax(0,1fr))}
+.gap-2{gap:8px}
+@media (min-width:768px){
+  .md\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (min-width:1440px){
+  .wide\:grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+}
+.kpi-grid{margin-top:10px}
+.kpi-card{padding:13px 12px 10px;overflow:hidden}
+.kpi-top{position:absolute;left:0;right:0;top:0;height:3px;background:var(--kpi-color)}
+body[data-dir="deck"] .kpi-card.glow .kpi-top{box-shadow:0 0 9px var(--kpi-color)}
+.kpi-label{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;color:var(--panel-ink-2)}
+.kpi-value{margin-top:3px;font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:28px;font-weight:600;line-height:1.15;color:var(--panel-ink);letter-spacing:-.01em}
+.kpi-foot{margin-top:4px;font-size:11px;line-height:1.4;color:var(--panel-muted)}
+.kpi-meter{height:3px;margin-top:6px;background:var(--track);position:relative;overflow:hidden}
+.kpi-meter span{display:block;height:100%;background:var(--kpi-color)}
+body[data-dir="deck"] .kpi-meter.glow span{box-shadow:0 0 7px var(--kpi-color)}
+.kpi-progress{height:4px;margin-top:6px;background:var(--track);position:relative}
+.kpi-progress span{display:block;height:100%;background:var(--sig-green)}
+
+/* ---------- 12 列栅格 ---------- */
+.grid12{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:8px;margin-top:8px}
+.grid12 > *{min-width:0}
+.c12{grid-column:span 12}
+.c8{grid-column:span 8}
+.c7{grid-column:span 7}
+.c5{grid-column:span 5}
+.c4{grid-column:span 4}
+.c3{grid-column:span 3}
+@media (max-width:1439.98px){
+  .grid12 > .c3,.grid12 > .c4,.grid12 > .c5,.grid12 > .c7,.grid12 > .c8{grid-column:span 12}
+  .grid12 > .m7{grid-column:span 7}
+  .grid12 > .m6{grid-column:span 6}
+  .grid12 > .m5{grid-column:span 5}
+  .grid12 > .m12{grid-column:span 12}
+}
+@media (max-width:767.98px){
+  .grid12 > .c12,.grid12 > .c8,.grid12 > .c7,.grid12 > .c5,.grid12 > .c4,.grid12 > .c3,
+  .grid12 > .m12,.grid12 > .m7,.grid12 > .m6,.grid12 > .m5{grid-column:1 / -1}
+}
+
+/* ---------- 通用图表 ---------- */
+.chart-wrap{width:100%;overflow:hidden}
+.chart-svg{display:block;width:100%;height:auto}
+.plot-bg{fill:var(--plot-bg)}
+.chart-grid{stroke:var(--chart-grid);stroke-width:1;vector-effect:non-scaling-stroke}
+.chart-axis{stroke:var(--panel-line-strong);stroke-width:1;vector-effect:non-scaling-stroke}
+.axis-text{fill:var(--chart-axis);font-family:var(--font-mono);font-size:10px}
+.empty-title{fill:var(--panel-ink);font-family:var(--font-sans);font-size:12px;font-weight:600}
+.empty-sub{fill:var(--panel-muted);font-family:var(--font-sans);font-size:10.5px}
+.trend-bar{transition:opacity .12s}
+.trend-col:hover .trend-bar,.trend-col:focus-visible .trend-bar{opacity:.8}
+.b-sev1{fill:var(--sev1)}
+.b-sev2{fill:var(--sev2)}
+.b-sev3{fill:var(--sev3)}
+.b-sev4{fill:var(--sev4)}
+.legend-inline{display:flex;flex-wrap:wrap;align-items:center;gap:3px 10px;margin:6px 0 0;padding:0;list-style:none;font-size:10.5px;color:var(--panel-ink-2)}
+.legend-inline li{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.sw{width:8px;height:8px;display:inline-block;flex:none}
+
+/* ---------- 级别分布 ---------- */
+.sev-list{display:flex;flex-direction:column;gap:6px}
+.sev-row{display:grid;grid-template-columns:58px minmax(0,1fr) 54px 44px;align-items:center;gap:6px;font-size:12px}
+.sev-row.is-zero{opacity:.55}
+.sev-name{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.bar-track{display:block;height:4px;background:var(--track);overflow:hidden}
+.bar-fill{display:block;height:100%;background:var(--bar-color,var(--sig-green))}
+.sev-count{text-align:right;font-weight:600;color:var(--panel-ink)}
+.sev-pct{text-align:right;font-size:11px;color:var(--panel-muted)}
+.st-block{margin-top:10px;padding-top:8px;border-top:1px solid var(--row-line)}
+.st-head{display:flex;justify-content:space-between;align-items:baseline;font-size:11px;color:var(--panel-muted)}
+.st-bar{display:flex;height:8px;margin-top:4px;background:var(--track);overflow:hidden}
+.st-bar span{display:block;height:100%}
+.st-legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 10px;margin:6px 0 0;padding:0;list-style:none;font-size:11px;color:var(--panel-ink-2)}
+.st-legend li{display:flex;align-items:center;justify-content:space-between;gap:6px;white-space:nowrap}
+.st-legend .st-name{display:inline-flex;align-items:center;gap:4px}
+
+/* ---------- Sankey ---------- */
+.sankey-wrap{width:100%;overflow:hidden}
+#sankey-svg{display:block;width:100%;height:auto}
+.sk-link{fill-opacity:var(--ribbon-opacity);transition:fill-opacity .12s}
+.sk-link:hover{fill-opacity:.5}
+.sk-link.c0{fill:var(--sk-source)}
+.sk-link.c1{fill:var(--sk-type)}
+.sk-link.c2{fill:var(--sk-target)}
+.plot-bg{pointer-events:none}
+.sk-node{cursor:pointer}
+.sk-hit{fill:transparent;pointer-events:all;stroke:none}
+.sk-node .sk-bar{stroke:var(--panel-bg);stroke-width:1;transition:stroke .12s}
+.sk-node.c0 .sk-bar{fill:var(--sk-source)}
+.sk-node.c1 .sk-bar{fill:var(--sk-type)}
+.sk-node.c2 .sk-bar{fill:var(--sk-target)}
+.sk-node.c3 .sk-bar{fill:var(--sk-group)}
+.sk-node:hover .sk-bar{stroke:var(--panel-ink);stroke-width:1.5}
+.sk-node:focus-visible{outline:none}
+.sk-node:focus-visible .sk-bar{stroke:var(--focus);stroke-width:2}
+.sk-label{fill:var(--panel-ink);font-family:var(--font-sans);font-size:13px;paint-order:stroke;stroke:var(--panel-bg);stroke-width:3px;stroke-linejoin:miter;pointer-events:none}
+.sk-label.mono{font-family:var(--font-mono);font-size:12px}
+.sk-empty-box{fill:none;stroke:var(--panel-line-strong);stroke-width:1;stroke-dasharray:3 3}
+.sk-empty-col{fill:var(--panel-muted);font-family:var(--font-mono);font-size:10px}
+
+/* ---------- 列表行按钮 ---------- */
+.row-btn{
+  display:grid;align-items:center;gap:6px;width:100%;
+  padding:6px 4px;background:transparent;border:0;border-bottom:1px solid var(--row-line);
+  color:var(--panel-ink);font-family:inherit;font-size:12px;text-align:left;cursor:pointer;
+  transition:background-color .12s;
+}
+.row-btn:last-child{border-bottom:0}
+.row-btn:hover{background:var(--row-hover)}
+.row-count{text-align:right;font-size:12px;font-weight:600;color:var(--panel-ink);white-space:nowrap}
+.row-muted{color:var(--panel-muted)}
+
+/* 事件类型 */
+.etype-row{grid-template-columns:minmax(0,1.2fr) minmax(24px,.7fr) 38px 42px 54px 48px}
+.etype-name{display:flex;flex-direction:column;min-width:0;line-height:1.25}
+.etype-name .key{font-family:var(--font-mono);font-size:11px;color:var(--panel-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.etype-name .zh{font-size:10px;color:var(--panel-muted)}
+.etype-bar{height:3px;background:var(--track)}
+.etype-bar span{display:block;height:100%;background:var(--sig-cyan)}
+.etype-high{font-size:10.5px;color:var(--panel-ink-2);text-align:right;white-space:nowrap}
+.etype-delta{font-size:10.5px;text-align:right;white-space:nowrap}
+.etype-delta.up{color:var(--sig-red)}
+.etype-delta.down{color:var(--sig-green)}
+.etype-delta.flat{color:var(--panel-muted)}
+@media (max-width:1439.98px){
+  .etype-row{grid-template-columns:minmax(0,1fr) 36px 40px 50px 44px;gap:5px}
+  .etype-row .etype-bar{display:none}
+}
+.etype-row.is-zero{opacity:.55}
+
+/* Top 签名 / 来源 / 目标 */
+.sig-row{grid-template-columns:12px minmax(0,1fr) 46px}
+.sig-text{display:flex;flex-direction:column;min-width:0;line-height:1.3}
+.sig-zh{display:block;font-size:12px;color:var(--panel-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sig-en{display:block;font-family:var(--font-mono);font-size:10px;color:var(--panel-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.src-row2{grid-template-columns:22px minmax(0,1fr) 52px}
+.rank{font-family:var(--font-mono);font-size:10px;color:var(--panel-muted)}
+.ip{font-family:var(--font-mono);font-size:11.5px;color:var(--panel-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tgt-row{grid-template-columns:minmax(0,1.25fr) minmax(0,.85fr) 48px}
+.tgt-group{font-size:10.5px;color:var(--panel-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
+.tgt-row .row-count{text-align:right}
+
+/* 空态块 */
+.empty-note{
+  display:flex;flex-direction:column;justify-content:center;gap:4px;min-height:96px;
+  border:1px dashed var(--panel-line-strong);background:var(--empty-bg);
+  padding:12px 10px;text-align:center;font-size:11.5px;line-height:1.5;color:var(--panel-muted);
+}
+.empty-note strong{display:block;font-size:12.5px;font-weight:600;color:var(--panel-ink)}
+.empty-note .en-led{display:inline-flex;align-items:center;justify-content:center;gap:5px;color:var(--sig-green);font-size:11px}
+.empty-actions{display:flex;flex-wrap:wrap;gap:6px 10px;justify-content:center;margin-top:4px}
+.empty-actions .link{font-size:11px}
+
+/* 流量与协议 */
+.tr-readouts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:8px}
+.tr-k{display:block;font-size:10.5px;color:var(--panel-muted)}
+.tr-v{display:block;font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:21px;line-height:1.25;font-weight:600;color:var(--panel-ink);white-space:nowrap}
+.tr-sub-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:8px 0 3px;font-size:10.5px;color:var(--panel-muted)}
+.stack-bar{display:flex;height:6px;background:var(--track);overflow:hidden}
+.stack-bar span{display:block;height:100%}
+.stack-bar.is-empty span{display:none}
+
+/* 应用层信号 */
+.app-block{padding:6px 0;border-bottom:1px solid var(--row-line)}
+.app-block:first-child{padding-top:0}
+.app-block:last-child{border-bottom:0;padding-bottom:0}
+.app-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.app-name{font-size:12px;font-weight:600;color:var(--panel-ink);white-space:nowrap}
+.app-name small{font-size:10px;font-weight:400;color:var(--panel-muted);margin-left:4px}
+.app-count{font-family:var(--font-mono);font-size:16px;font-weight:600;color:var(--panel-ink);white-space:nowrap}
+.app-items{list-style:none;margin:3px 0 0;padding:0;display:flex;flex-direction:column;gap:1px}
+.app-items li{display:flex;justify-content:space-between;gap:8px;font-size:10.5px}
+.app-items .host{font-family:var(--font-mono);color:var(--panel-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.app-items .n{font-family:var(--font-mono);color:var(--panel-muted);flex:none}
+.app-items .app-zero-foot{display:flex;justify-content:space-between;width:100%;color:var(--panel-muted)}
+
+/* 端口 */
+.port-row{grid-template-columns:40px minmax(0,1fr) 46px 42px}
+.port-mono{font-family:var(--font-mono);font-size:11.5px;color:var(--panel-ink)}
+.port-pct{font-size:10.5px;text-align:right;color:var(--panel-muted)}
+.ports-foot{display:flex;justify-content:space-between;gap:8px;margin-top:6px;padding-top:5px;border-top:1px solid var(--row-line);font-size:10.5px;color:var(--panel-muted)}
+
+/* 最近高危告警 */
+.rc-head,.rc-row{display:grid;grid-template-columns:78px 14px minmax(0,1.35fr) minmax(0,1.15fr) 72px 50px 50px;gap:6px;align-items:center}
+.rc-head{padding:0 4px 5px;border-bottom:1px solid var(--row-line);font-size:10.5px;color:var(--panel-muted)}
+.rc-row{padding:6px 4px}
+.rc-time{font-family:var(--font-mono);font-size:10.5px;color:var(--panel-ink-2);white-space:nowrap}
+.rc-led{display:flex;align-items:center;justify-content:center}
+.rc-sig{min-width:0;display:flex;flex-direction:column;line-height:1.3}
+.rc-ep{font-family:var(--font-mono);font-size:10.5px;color:var(--panel-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rc-type{font-size:10.5px;color:var(--panel-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rc-state{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;color:var(--panel-ink-2);white-space:nowrap}
+.rc-go{font-size:10px;color:var(--link-color);text-align:right;white-space:nowrap;opacity:0;transition:opacity .12s}
+.rc-row:hover .rc-go,.rc-row:focus-visible .rc-go{opacity:1}
+@media (max-width:767.98px){
+  .rc-head{display:none}
+  .rc-row{
+    grid-template-columns:72px 12px minmax(0,1fr) 52px;
+    grid-template-areas:"time led sig state" "time led ep type";
+    row-gap:2px;column-gap:6px;align-items:start;
+  }
+  .rc-time{grid-area:time}
+  .rc-led{grid-area:led;padding-top:3px}
+  .rc-sig{grid-area:sig}
+  .rc-ep{grid-area:ep}
+  .rc-type{grid-area:type;text-align:right}
+  .rc-state{grid-area:state}
+  .rc-go{display:none}
+}
+
+/* 规则与情报源 */
+.rules-kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 10px;margin:0 0 8px}
+.rk{min-width:0}
+.rk.span2{grid-column:span 2}
+.rk-k{display:block;font-size:10.5px;color:var(--panel-muted)}
+.rk-v{display:block;font-family:var(--font-mono);font-size:12px;font-weight:600;color:var(--panel-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.src-list{list-style:none;margin:0;padding:0}
+.src-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:6px;align-items:center;padding:4px 0;border-bottom:1px solid var(--row-line)}
+.src-row:last-child{border-bottom:0}
+.src-name{font-family:var(--font-mono);font-size:10.5px;color:var(--panel-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.src-meta{display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.src-state{font-size:10.5px;color:var(--sig-green)}
+.src-count{font-family:var(--font-mono);font-size:10.5px;color:var(--panel-ink-2)}
+.rules-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;padding-top:6px;border-top:1px solid var(--row-line)}
+
+/* 传感器与摄取健康 */
+.sensor-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr)) 176px;gap:8px}
+.s-cell{border:1px solid var(--panel-line);background:var(--cell-bg);padding:6px 8px;min-width:0}
+.s-k{display:block;font-size:10.5px;color:var(--panel-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.s-v{display:flex;align-items:baseline;gap:4px;margin-top:1px;font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:15px;font-weight:600;line-height:1.35;color:var(--panel-ink);white-space:nowrap}
+.s-v small{font-family:var(--font-mono);font-size:10px;font-weight:400;color:var(--panel-muted)}
+.s-v .led{align-self:center}
+.s-meter{height:3px;margin-top:4px;background:var(--track)}
+.s-meter span{display:block;height:100%;background:var(--sig-green)}
+.sensor-spark{border:1px solid var(--panel-line);background:var(--cell-bg);padding:6px 8px;display:flex;flex-direction:column;justify-content:space-between;min-width:0}
+.sensor-spark svg{display:block;width:100%;height:30px}
+.spark-line{fill:none;stroke:var(--sig-cyan);stroke-width:1.4;vector-effect:non-scaling-stroke}
+.spark-area{fill:var(--sig-cyan);fill-opacity:.12}
+.spark-ref{stroke:var(--panel-line-strong);stroke-width:1;stroke-dasharray:3 3;vector-effect:non-scaling-stroke}
+@media (max-width:1439.98px){
+  .sensor-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .sensor-spark{grid-column:span 4}
+}
+@media (max-width:767.98px){
+  .sensor-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .sensor-spark{grid-column:span 2}
+}
+
+/* Toast */
+.toast{
+  position:fixed;right:14px;bottom:14px;z-index:60;
+  max-width:min(440px,calc(100vw - 28px));
+  padding:8px 12px;border:1px solid var(--panel-line-strong);
+  background:var(--panel-bg);color:var(--panel-ink);
+  font-size:12px;line-height:1.5;
+  opacity:0;transform:translateY(4px);pointer-events:none;
+  transition:opacity .15s,transform .15s;
+}
+.toast.show{opacity:1;transform:none}
+
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none !important;transition:none !important}
+  .deck::after{display:none !important}
+}
+</style>
+</head>
+<body data-dir="deck" data-scene="demo" data-window="24h" data-filtered="0">
+<a class="sr-only" href="#overview-main">跳到主要内容</a>
+
+<!-- ============ 预览控制条（非产品界面） ============ -->
+<div class="preview-bar" role="region" aria-label="静态草图预览控制条">
+  <div class="pb-group">
+    <span class="pb-badge">静态草图 · 预览</span>
+    <span class="pb-note">非产品界面</span>
+  </div>
+  <div class="pb-group" role="group" aria-label="视觉方向">
+    <span class="pb-label">方向</span>
+    <button type="button" class="pb-btn" data-set-dir="deck" aria-pressed="true">A 深色甲板</button>
+    <button type="button" class="pb-btn" data-set-dir="daylight" aria-pressed="false">B 浅色仪器台</button>
+  </div>
+  <div class="pb-group" role="group" aria-label="数据场景">
+    <span class="pb-label">场景</span>
+    <button type="button" class="pb-btn" data-set-scene="demo" aria-pressed="true">演示数据</button>
+    <button type="button" class="pb-btn" data-set-scene="empty" aria-pressed="false">空态</button>
+  </div>
+  <div class="pb-group" role="group" aria-label="预览时间窗口">
+    <span class="pb-label">窗口</span>
+    <button type="button" class="pb-btn" data-set-window="1h" aria-pressed="false">1 小时</button>
+    <button type="button" class="pb-btn" data-set-window="24h" aria-pressed="true">24 小时</button>
+    <button type="button" class="pb-btn" data-set-window="7d" aria-pressed="false">7 天</button>
+  </div>
+  <div class="pb-group" role="group" aria-label="筛选深链示例">
+    <span class="pb-label">筛选深链</span>
+    <button type="button" class="pb-btn" data-set-filtered="0" aria-pressed="true">关</button>
+    <button type="button" class="pb-btn" data-set-filtered="1" aria-pressed="false">开</button>
+  </div>
+  <div class="pb-group">
+    <span class="pb-label">刷新时间</span>
+    <span class="mono" id="pb-refresh">09:32:05</span>
+  </div>
+  <div class="pb-group pb-legend-note">演示数据为合成示意；空态展示零值</div>
+</div>
+
+<!-- ============ 产品外壳 ============ -->
+<div class="shell">
+  <header class="topbar">
+    <a class="brand" href="/dashboard" data-nav="/dashboard" aria-label="SENTINEL 总览">
+      <svg viewBox="0 0 30 30" width="30" height="30" aria-hidden="true" focusable="false">
+        <rect width="30" height="30" fill="var(--brand)"/>
+        <path d="M21 8H9v5h12v4H9v5h12" fill="none" stroke="var(--brand-ink)" stroke-width="2.5"/>
+      </svg>
+      <span class="brand-text">
+        <span class="brand-name">SENTINEL</span>
+        <span class="brand-sub">监听栅格</span>
+      </span>
+    </a>
+
+    <form class="topbar-search" role="search" id="global-search-form">
+      <label class="sr-only" for="global-search">统一检索</label>
+      <input id="global-search" type="search" autocomplete="off"
+        placeholder="统一检索 IP / 域名 / 签名…"
+        title="草图仅演示总览；统一检索在正式产品中跳转到事件或流量页">
+      <button type="submit" class="tb-submit">检索</button>
+    </form>
+
+    <div class="topbar-user">
+      <span class="tb-user">SENTINEL</span>
+      <span class="tb-role">管理员</span>
+      <button type="button" class="tb-logout" id="tb-logout">退出登录</button>
+    </div>
+  </header>
+
+  <div class="shell-body">
+    <aside class="sidebar" aria-label="侧栏">
+      <nav class="side-nav" aria-label="主导航">
+        <p class="side-label">导航</p>
+        <a class="nav-item active" href="/dashboard" aria-current="page" data-nav="/dashboard">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 14V2M2 14h12M5 12V8M8 12V4M11 12V6.5M14 12V3"/></svg>
+          <span>总览</span>
+        </a>
+        <a class="nav-item" href="/alerts" data-nav="/alerts">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M1.5 8h3l1.8-4.5L9 12.5 10.8 8h3.7"/></svg>
+          <span>告警 Triage</span>
+        </a>
+        <a class="nav-item" href="/flows" data-nav="/flows">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 5h9M8.5 2.5 11 5 8.5 7.5M14 11H5M7.5 8.5 5 11l2.5 2.5"/></svg>
+          <span>流量</span>
+        </a>
+        <a class="nav-item" href="/events" data-nav="/events">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M5 4h9M5 8h9M5 12h9M2 4h1M2 8h1M2 12h1"/></svg>
+          <span>事件</span>
+        </a>
+        <a class="nav-item" href="/rules" data-nav="/rules">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M5.5 2.5C4 2.5 4.2 4 4.2 5c0 1.2-.6 2.2-2.2 3 1.6.8 2.2 1.8 2.2 3 0 1-.2 2.5 1.3 2.5M10.5 2.5C12 2.5 11.8 4 11.8 5c0 1.2.6 2.2 2.2 3-1.6.8-2.2 1.8-2.2 3 0 1 .2 2.5-1.3 2.5"/></svg>
+          <span>规则</span>
+        </a>
+        <a class="nav-item" href="/assets" data-nav="/assets">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 4.8 8 2l6 2.8v6.8L8 14.5 2 11.6zM2 4.8 8 7.6l6-2.8M8 7.6v6.9"/></svg>
+          <span>资产</span>
+        </a>
+        <a class="nav-item" href="/sensor" data-nav="/sensor">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M1 8h2l1.5-4 2.5 8 2-6 1.5 2h4.5"/></svg>
+          <span>传感器</span>
+        </a>
+        <a class="nav-item" href="/settings" data-nav="/settings">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M2 5h12M2 11h12M5.5 3v4M10.5 9v4"/></svg>
+          <span>设置</span>
+        </a>
+      </nav>
+      <div class="side-foot">SENTINEL P3 · WebUI</div>
+    </aside>
+
+    <div class="shell-main">
+      <div class="mobile-nav-wrap">
+        <nav class="mobile-nav" aria-label="主导航">
+          <a class="mnav-item active" href="/dashboard" aria-current="page" data-nav="/dashboard">总览</a>
+          <a class="mnav-item" href="/alerts" data-nav="/alerts">告警 Triage</a>
+          <a class="mnav-item" href="/flows" data-nav="/flows">流量</a>
+          <a class="mnav-item" href="/events" data-nav="/events">事件</a>
+          <a class="mnav-item" href="/rules" data-nav="/rules">规则</a>
+          <a class="mnav-item" href="/assets" data-nav="/assets">资产</a>
+          <a class="mnav-item" href="/sensor" data-nav="/sensor">传感器</a>
+          <a class="mnav-item" href="/settings" data-nav="/settings">设置</a>
+        </nav>
+      </div>
+
+      <main class="main" id="overview-main">
+        <div class="deck" id="deck">
+
+          <!-- ============ 页头 ============ -->
+          <header class="ov-head">
+            <div class="ov-head-row">
+              <div class="ov-head-main">
+                <div class="ov-title-row">
+                  <h1>总览</h1>
+                  <span class="ov-sub">被动监听态势</span>
+                </div>
+                <p class="ov-range mono" id="ov-range">北京时间 2026-12-19 10:00 — 2026-12-20 10:00 窗口</p>
+                <ul class="ov-leds" aria-label="监听状态摘要">
+                  <li><span class="led led-ok" aria-hidden="true"></span>采集 <strong>正常</strong></li>
+                  <li>EVE 延迟 <span class="mono" id="hd-eve">0.4s</span></li>
+                  <li>最新事件 <span class="mono" id="hd-last">09:31:42</span></li>
+                  <li>入库队列 <span class="mono" id="hd-queue">0/8192</span></li>
+                </ul>
+              </div>
+              <div class="ov-head-actions">
+                <div class="seg" role="group" aria-label="时间窗口">
+                  <button type="button" class="seg-btn" data-win="1h" aria-pressed="false">1 小时</button>
+                  <button type="button" class="seg-btn" data-win="24h" aria-pressed="true">24 小时</button>
+                  <button type="button" class="seg-btn" data-win="7d" aria-pressed="false">7 天</button>
+                </div>
+                <button type="button" class="btn" id="btn-refresh">刷新</button>
+                <span class="auto-note">自动 60s</span>
+                <a href="/alerts" class="link alerts-link" id="hd-alerts-link" data-alerts-link hidden>在告警页查看当前筛选</a>
+              </div>
+            </div>
+            <div class="ov-timeline" aria-hidden="true">
+              <div class="tl-labels"><span class="tl-now" id="tl-marker">当前 09:32</span></div>
+              <div class="tl-bar">
+                <svg id="tl-ticks" viewBox="0 0 1000 12" preserveAspectRatio="none"></svg>
+                <i class="tl-cursor" id="tl-cursor"></i>
+              </div>
+              <div class="tl-range"><span class="mono" id="tl-start">19日 10:00</span><span class="mono" id="tl-end">20日 10:00</span></div>
+            </div>
+          </header>
+
+          <!-- ============ 筛选深链示例条（默认隐藏） ============ -->
+          <section class="filter-bar" id="filter-bar" aria-label="筛选视图" hidden>
+            <div class="fb-main">
+              <span class="fb-title">筛选视图</span>
+              <span id="fb-chips" style="display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center"></span>
+              <button type="button" class="btn sm" id="fb-reset">重置筛选</button>
+              <a class="link" href="/alerts" data-alerts-link>在告警页查看当前筛选</a>
+            </div>
+            <p class="fb-note">来自分享链接，点击图表可追加条件；清除后回到总览。</p>
+          </section>
+
+          <!-- ============ 1. KPI 四联 ============ -->
+          <section class="kpi-grid grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4" aria-label="关键指标">
+            <article class="panel kpi-card" style="--kpi-color: var(--st-open)">
+              <span class="kpi-top" aria-hidden="true"></span>
+              <div class="kpi-label">待处理告警</div>
+              <div class="kpi-value" id="kpi-pending">86</div>
+              <div class="kpi-foot" id="kpi-pending-foot">占窗口 6.7% · 等待处置</div>
+            </article>
+            <article class="panel kpi-card" style="--kpi-color: var(--sig-green)">
+              <span class="kpi-top" aria-hidden="true"></span>
+              <div class="kpi-label">总告警</div>
+              <div class="kpi-value" id="kpi-total">1,284</div>
+              <div class="kpi-foot" id="kpi-total-foot">较前窗口 +12.4%</div>
+            </article>
+            <article class="panel kpi-card glow" style="--kpi-color: var(--sig-red)">
+              <span class="kpi-top" aria-hidden="true"></span>
+              <div class="kpi-label">高危告警</div>
+              <div class="kpi-value" id="kpi-high">37</div>
+              <div class="kpi-foot" id="kpi-high-foot">占窗口 2.9% · severity = 1</div>
+              <div class="kpi-meter glow" aria-hidden="true"><span id="kpi-high-bar" style="width:2.9%"></span></div>
+            </article>
+            <article class="panel kpi-card" style="--kpi-color: var(--panel-muted)">
+              <span class="kpi-top" aria-hidden="true"></span>
+              <div class="kpi-label">处置进度</div>
+              <div class="kpi-value" id="kpi-progress">93.3%</div>
+              <div class="kpi-foot" id="kpi-progress-foot">已处置 1,198 / 1,284</div>
+              <div class="kpi-progress" aria-hidden="true"><span id="kpi-progress-bar" style="width:93.3%"></span></div>
+            </article>
+          </section>
+
+          <div class="grid12">
+            <!-- ============ 2. 告警趋势 span 8 ============ -->
+            <section class="panel c8 m7" aria-label="告警趋势">
+              <div class="sec-head">
+                <div>
+                  <h2>告警趋势</h2>
+                  <p class="sec-sub">按时间桶堆叠 sev1–sev4 · 北京时间</p>
+                </div>
+                <div class="sec-right">
+                  <span class="micro" id="trend-meta">合计 1,284 · 峰值 114</span>
+                  <span class="micro" id="trend-unit">1 小时 / 桶</span>
+                </div>
+              </div>
+              <div class="chart-wrap">
+                <svg class="chart-svg" id="trend-svg" viewBox="0 0 660 230" role="img" aria-label="告警趋势堆叠柱状图"></svg>
+              </div>
+              <ul class="legend-inline" aria-label="趋势图例">
+                <li><span class="sw" style="background:var(--sev1)"></span>高危 sev1</li>
+                <li><span class="sw" style="background:var(--sev2)"></span>中危 sev2</li>
+                <li><span class="sw" style="background:var(--sev3)"></span>低危 sev3</li>
+                <li><span class="sw" style="background:var(--sev4)"></span>信息 sev4</li>
+                <li class="row-muted" id="trend-summary">24 桶 · 合计 1,284 条</li>
+              </ul>
+            </section>
+
+            <!-- ============ 3. 告警级别分布 span 4 ============ -->
+            <section class="panel c4 m5" aria-label="告警级别分布">
+              <div class="sec-head">
+                <div>
+                  <h2>告警级别分布</h2>
+                  <p class="sec-sub">窗口内按级别与处置状态</p>
+                </div>
+                <span class="micro" id="sev-meta">四级占比</span>
+              </div>
+              <div class="sev-list" id="sev-list"></div>
+              <div class="st-block">
+                <div class="st-head"><span>处置状态</span><span class="mono" id="st-total">合计 1,284</span></div>
+                <div class="st-bar" id="st-bar" role="img" aria-label="处置状态分布"></div>
+                <ul class="st-legend" id="st-legend"></ul>
+              </div>
+              <p class="panel-note" id="sev-note" hidden>窗口内无告警记录，级别与处置状态保持为空。</p>
+            </section>
+
+            <!-- ============ 4. 攻击关系 Sankey span 7 ============ -->
+            <section class="panel c7 m7" aria-label="攻击关系 Sankey">
+              <div class="sec-head">
+                <div>
+                  <h2>攻击关系 Sankey</h2>
+                  <p class="sec-sub">来源 IP → 事件类型 → 目标 IP:端口 → 资产组</p>
+                </div>
+                <span class="micro">点击节点下钻</span>
+              </div>
+              <div class="sankey-wrap">
+                <svg id="sankey-svg" viewBox="0 0 650 252" role="img" aria-label="攻击关系 Sankey 图"></svg>
+              </div>
+              <ul class="legend-inline" aria-label="Sankey 图例">
+                <li><span class="sw" style="background:var(--sk-source)"></span>威胁来源</li>
+                <li><span class="sw" style="background:var(--sk-type)"></span>事件类型</li>
+                <li><span class="sw" style="background:var(--sk-target)"></span>受害目标</li>
+                <li><span class="sw" style="background:var(--sk-group)"></span>资产组</li>
+              </ul>
+              <p class="panel-note" id="sankey-note">仅展示 Top 链路，其余已截断 · 点击节点写 URL 并下钻到 /alerts。</p>
+              <div class="empty-actions" id="sankey-empty-actions" hidden>
+                <button type="button" class="btn sm" data-nav-toast="/alerts">查看告警 Triage</button>
+                <button type="button" class="btn sm" data-nav-toast="/rules">检查规则源</button>
+              </div>
+            </section>
+
+            <!-- ============ 5. 事件类型分布 span 5 ============ -->
+            <section class="panel c5 m5" aria-label="事件类型分布">
+              <div class="sec-head">
+                <div>
+                  <h2>事件类型分布</h2>
+                  <p class="sec-sub">点击行追加 event_type 筛选</p>
+                </div>
+                <span class="micro" id="etype-meta">合计 1,284</span>
+              </div>
+              <div id="etype-list"></div>
+              <p class="panel-note" id="etype-note" hidden>窗口内没有告警事件，保留事件类型骨架。</p>
+            </section>
+
+            <!-- ============ 6–8. Top 签名 / 来源 / 目标 ============ -->
+            <section class="panel c4 m6" aria-label="Top 签名">
+              <div class="sec-head">
+                <div>
+                  <h2>Top 签名</h2>
+                  <p class="sec-sub">按命中次数 · 点击写入 signature 筛选</p>
+                </div>
+                <span class="micro">Top 5</span>
+              </div>
+              <div id="sig-list"></div>
+            </section>
+
+            <section class="panel c4 m6" aria-label="Top 威胁来源">
+              <div class="sec-head">
+                <div>
+                  <h2>Top 威胁来源</h2>
+                  <p class="sec-sub">按告警数 · 点击追加 src_ip</p>
+                </div>
+                <span class="micro">Top 5</span>
+              </div>
+              <div id="src-list"></div>
+            </section>
+
+            <section class="panel c4 m12" aria-label="Top 受害目标">
+              <div class="sec-head">
+                <div>
+                  <h2>Top 受害目标</h2>
+                  <p class="sec-sub">按告警数 · 点击追加 dst_ip / dst_port</p>
+                </div>
+                <span class="micro">Top 5</span>
+              </div>
+              <div id="tgt-list"></div>
+            </section>
+
+            <!-- ============ 9. 流量与协议 span 5 ============ -->
+            <section class="panel c5 m7" aria-label="流量与协议">
+              <div class="sec-head">
+                <div>
+                  <h2>流量与协议</h2>
+                  <p class="sec-sub">窗口内 flows 聚合 · 来自 /api/v1/overview</p>
+                </div>
+                <span class="micro" id="traffic-window-tag">24h</span>
+              </div>
+              <div class="tr-readouts">
+                <div><span class="tr-k">会话 flows</span><span class="tr-v" id="tr-flows">42,318</span></div>
+                <div><span class="tr-k">字节 bytes</span><span class="tr-v" id="tr-bytes">18.4 GB</span></div>
+                <div><span class="tr-k">包 packets</span><span class="tr-v" id="tr-packets">26.7M</span></div>
+              </div>
+              <div class="tr-sub-head"><span>传输协议</span><span class="mono" id="proto-tag">TCP 68% · UDP 27%</span></div>
+              <div class="stack-bar" id="proto-bar" role="img" aria-label="传输协议分布"></div>
+              <ul class="legend-inline" id="proto-legend"></ul>
+              <div class="tr-sub-head"><span>应用协议</span><span class="mono" id="appproto-tag">TLS 39% · DNS 21%</span></div>
+              <div class="stack-bar" id="appproto-bar" role="img" aria-label="应用协议分布"></div>
+              <ul class="legend-inline" id="appproto-legend"></ul>
+              <p class="panel-note" id="traffic-note">flows 原始表，保留 14 天；本面板为窗口聚合读数。</p>
+            </section>
+
+            <!-- ============ 10. 应用层信号 span 4 ============ -->
+            <section class="panel c4 m5" aria-label="应用层信号">
+              <div class="sec-head">
+                <div>
+                  <h2>应用层信号</h2>
+                  <p class="sec-sub">DNS / TLS / HTTP 事件与 Top 3</p>
+                </div>
+                <span class="micro">overview</span>
+              </div>
+              <div id="app-layer"></div>
+            </section>
+
+            <!-- ============ 11. Top 目的端口 span 3 ============ -->
+            <section class="panel c3 m12" aria-label="Top 目的端口">
+              <div class="sec-head">
+                <div>
+                  <h2>Top 目的端口</h2>
+                  <p class="sec-sub">点击追加 dst_port</p>
+                </div>
+                <span class="micro">Top 5</span>
+              </div>
+              <div id="ports-list"></div>
+              <div class="ports-foot" id="ports-foot"><span>其他端口</span><span class="mono">99（7.7%）</span></div>
+            </section>
+
+            <!-- ============ 12. 最近高危告警 span 8 ============ -->
+            <section class="panel c8 m12" aria-label="最近高危告警">
+              <div class="sec-head">
+                <div>
+                  <h2>最近高危告警</h2>
+                  <p class="sec-sub">severity = 1 · 最近 6 条 · 北京时间（UTC+8）</p>
+                </div>
+                <a class="link" href="/alerts" data-alerts-link>查看全部</a>
+              </div>
+              <div class="rc-head" aria-hidden="true">
+                <span>时间</span><span>级</span><span>签名</span><span>源 → 目标:端口</span><span>类型</span><span>状态</span><span></span>
+              </div>
+              <div id="recent-list" aria-label="最近高危告警列表"></div>
+            </section>
+
+            <!-- ============ 13. 规则与情报源 span 4 ============ -->
+            <section class="panel c4 m12" aria-label="规则与情报源">
+              <div class="sec-head">
+                <div>
+                  <h2>规则与情报源</h2>
+                  <p class="sec-sub">来自 /api/v1/rules</p>
+                </div>
+                <span class="micro">每日调度</span>
+              </div>
+              <div class="rules-kv" id="rules-kv"></div>
+              <ul class="src-list" id="rules-sources" aria-label="规则源状态"></ul>
+              <div class="rules-foot">
+                <span class="micro" id="rules-next">下次调度 2026-12-21 09:12</span>
+                <a class="link" href="/rules" data-nav="/rules">前往规则页</a>
+              </div>
+            </section>
+
+            <!-- ============ 14. 传感器与摄取健康 span 12 ============ -->
+            <section class="panel c12" aria-label="传感器与摄取健康">
+              <div class="sec-head">
+                <div>
+                  <h2>传感器与摄取健康</h2>
+                  <p class="sec-sub">来自 /api/v1/sensor · 实时健康读数（与告警计数无关，空态下仍展示正常状态）</p>
+                </div>
+                <span class="micro">实时</span>
+              </div>
+              <div class="sensor-grid" id="sensor-grid"></div>
+              <p class="panel-note">sensor 来自 /api/v1/sensor，接口没有 CPU / 内存 / 带宽字段，因此不展示假的 CPU / 内存 / 带宽。</p>
+            </section>
+          </div>
+
+          <p class="sr-only" id="live-region" aria-live="polite"></p>
+        </div>
+      </main>
+
+      <footer class="footer">
+        <span>GeoIP：MaxMind GeoLite2 需账号并遵守 GeoLite2 EULA；DB-IP Lite 为 CC BY 4.0（<a href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>）。规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch SSLBL 为 CC0-1.0，URLhaus / ThreatFox 按 abuse.ch Terms of Use。</span>
+        <span class="foot-note">演示数据为合成示意，并非 20.99 实测；空态展示零值。静态草图无外链字体、CDN 或脚本。</span>
+      </footer>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ============================================================
+     状态与 URL 参数
+     ============================================================ */
+  var q = new URLSearchParams(location.search);
+  var state = {
+    dir: q.get('dir') === 'daylight' ? 'daylight' : 'deck',
+    scene: q.get('scene') === 'empty' ? 'empty' : 'demo',
+    win: (q.get('window') === '1h' || q.get('window') === '7d') ? q.get('window') : '24h',
+    filtered: q.get('filtered') === '1' ? 1 : 0,
+    chips: [
+      { k: 'event_type', v: 'network_attack' },
+      { k: 'dst_ip', v: '10.0.0.10' },
+      { k: 'dst_port', v: '443' }
+    ],
+    refresh: '09:32:05'
+  };
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+  function fmt(n) { return Number(n).toLocaleString('en-US'); }
+  function pctNum(a, b) { return b > 0 ? (a / b) * 100 : 0; }
+  function pctStr(a, b) { return (b > 0 ? ((a / b) * 100).toFixed(1) : '0.0') + '%'; }
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  /* ============================================================
+     时间窗口元数据
+     ============================================================ */
+  var WIN_META = {
+    '1h': {
+      range: '北京时间 2026-12-20 09:00 — 10:00 窗口',
+      start: '09:00', end: '10:00',
+      marker: '当前 09:32', markerPct: 53.3,
+      unit: '5 分钟 / 桶'
+    },
+    '24h': {
+      range: '北京时间 2026-12-19 10:00 — 2026-12-20 10:00 窗口',
+      start: '19日 10:00', end: '20日 10:00',
+      marker: '当前 09:32', markerPct: 98.1,
+      unit: '1 小时 / 桶'
+    },
+    '7d': {
+      range: '北京时间 2026-12-13 10:00 — 2026-12-20 10:00 窗口',
+      start: '13日 10:00', end: '20日 10:00',
+      marker: '当前 09:32', markerPct: 99.7,
+      unit: '1 天 / 桶'
+    }
+  };
+
+  /* ============================================================
+     传感器与规则源（演示中始终正常；与告警计数无关）
+     ============================================================ */
+  var SENSOR = {
+    iface: 'eth0', pps: 1284, drops: 0, eveLag: 0.4,
+    queueUsed: 0, queueCap: 8192, lastEvent: '09:31:42',
+    diskPct: 42.1, diskPath: '/var/lib/sentinel',
+    spark: [0.34,0.36,0.33,0.38,0.41,0.39,0.35,0.34,0.37,0.42,0.44,0.40,0.36,0.33,0.35,0.38,0.40,0.39,0.37,0.35,0.34,0.36,0.39,0.43,0.46,0.42,0.38,0.35,0.34,0.32,0.31,0.33,0.36,0.38,0.41,0.45,0.49,0.44,0.39,0.36,0.34,0.33,0.35,0.37,0.40,0.42,0.39,0.36,0.35,0.34,0.36,0.38,0.41,0.44,0.47,0.43,0.40,0.38,0.39,0.41]
+  };
+  var RULES = {
+    version: 'v2026.12.18-20388',
+    ruleCount: 47204,
+    sources: [
+      { name: 'et/open', count: 42318 },
+      { name: 'abuse.ch/feodotracker', count: 1842 },
+      { name: 'abuse.ch/urlhaus', count: 2516 },
+      { name: 'abuse.ch/sslbl-ja3', count: 528 }
+    ],
+    lastUpdate: '2026-12-20 09:12',
+    failures: 0,
+    nextSchedule: '2026-12-21 09:12'
+  };
+
+  /* ============================================================
+     趋势桶（3 套预置合成数据；空态由 buildData 清零）
+     ============================================================ */
+  var L1H = [];
+  for (var i1 = 0; i1 < 12; i1++) {
+    var mins = i1 * 5;
+    L1H.push('09:' + pad2(mins));
+  }
+  var L24H = [];
+  for (var i2 = 0; i2 < 24; i2++) {
+    var absH = 10 + i2;
+    var hh = absH % 24;
+    L24H.push(pad2(hh) + ':00');
+  }
+  var L7D = ['12-14', '12-15', '12-16', '12-17', '12-18', '12-19', '12-20'];
+
+  var TREND_RAW = {
+    '1h': {
+      labels: L1H,
+      totals: [4, 3, 6, 3, 5, 2, 4, 4, 3, 5, 4, 5],
+      s1: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+      s2: [1, 0, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1],
+      s3: [2, 1, 2, 1, 2, 1, 1, 1, 1, 2, 2, 1]
+    },
+    '24h': {
+      labels: L24H,
+      totals: [42, 48, 60, 52, 49, 59, 52, 66, 74, 70, 57, 46, 43, 39, 33, 30, 28, 114, 37, 32, 36, 49, 72, 96],
+      s1: [1, 1, 2, 1, 1, 2, 1, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 2, 3, 3],
+      s2: [5, 6, 7, 6, 5, 7, 6, 7, 8, 8, 6, 5, 5, 4, 4, 3, 3, 10, 4, 4, 4, 5, 8, 11],
+      s3: [14, 16, 24, 18, 17, 20, 18, 26, 31, 28, 20, 16, 15, 13, 11, 10, 9, 62, 13, 11, 12, 17, 25, 40]
+    },
+    '7d': {
+      labels: L7D,
+      totals: [1108, 1284, 1420, 1312, 1496, 1608, 1618],
+      s1: [34, 39, 48, 41, 51, 55, 44],
+      s2: [121, 140, 156, 143, 165, 178, 179],
+      s3: [402, 468, 512, 476, 541, 582, 586]
+    }
+  };
+
+  function fullBucketLabel(win, idx, label) {
+    if (win === '1h') {
+      var startMin = idx * 5;
+      var endMin = startMin + 5;
+      var eh = 9 + Math.floor(endMin / 60);
+      var em = endMin % 60;
+      return '2026-12-20 ' + label + ' — ' + pad2(eh) + ':' + pad2(em);
+    }
+    if (win === '24h') {
+      var abs = 10 + idx;
+      var h1 = abs % 24;
+      var h2 = (abs + 1) % 24;
+      var d1 = abs < 24 ? '12-19' : '12-20';
+      var d2 = (abs + 1) < 24 ? '12-19' : '12-20';
+      var endPart = d2 === d1 ? pad2(h2) + ':00' : '2026-' + d2 + ' ' + pad2(h2) + ':00';
+      return '2026-' + d1 + ' ' + pad2(h1) + ':00 — ' + endPart;
+    }
+    return idx < 6 ? '2026-' + label + ' 全天' : '2026-12-20 00:00 — 10:00';
+  }
+
+  function axisShort(win, idx, label) {
+    if (win === '24h') {
+      var abs = 10 + idx;
+      var h = abs % 24;
+      var day = abs < 24 ? '19' : '20';
+      return day + '日' + pad2(h) + '时';
+    }
+    return label;
+  }
+
+  function makeBuckets(win) {
+    var raw = TREND_RAW[win];
+    return raw.labels.map(function (label, i) {
+      var t = raw.totals[i];
+      var a = raw.s1[i], b = raw.s2[i], c = raw.s3[i];
+      var d = t - a - b - c;
+      return {
+        label: label,
+        axis: axisShort(win, i, label),
+        full: fullBucketLabel(win, i, label),
+        s1: a, s2: b, s3: c, s4: d, total: t
+      };
+    });
+  }
+
+  /* ============================================================
+     Sankey 拓扑（24h 基准；1h / 7d 按总量等比缩放，四舍五入）
+     ============================================================ */
+  var SK_NODES = [
+    { id: 's1', col: 0, label: '203.0.113.77', kind: 'source', cls: 'c0', q: 'src_ip=203.0.113.77' },
+    { id: 's2', col: 0, label: '198.51.100.24', kind: 'source', cls: 'c0', q: 'src_ip=198.51.100.24' },
+    { id: 's3', col: 0, label: '10.0.0.5', kind: 'source', cls: 'c0', q: 'src_ip=10.0.0.5' },
+    { id: 's4', col: 0, label: '10.0.0.21', kind: 'source', cls: 'c0', q: 'src_ip=10.0.0.21' },
+    { id: 't1', col: 1, label: 'network_attack', kind: 'type', cls: 'c1', q: 'event_type=network_attack' },
+    { id: 't2', col: 1, label: 'dns_event', kind: 'type', cls: 'c1', q: 'event_type=dns_event' },
+    { id: 't3', col: 1, label: 'scan_probe', kind: 'type', cls: 'c1', q: 'event_type=scan_probe' },
+    { id: 't4', col: 1, label: 'http_event', kind: 'type', cls: 'c1', q: 'event_type=http_event' },
+    { id: 't5', col: 1, label: 'tls_event', kind: 'type', cls: 'c1', q: 'event_type=tls_event' },
+    { id: 'd1', col: 2, label: '10.0.0.10:443', kind: 'target', cls: 'c2', q: 'dst_ip=10.0.0.10&dst_port=443' },
+    { id: 'd2', col: 2, label: '10.0.0.53:53', kind: 'target', cls: 'c2', q: 'dst_ip=10.0.0.53&dst_port=53' },
+    { id: 'd3', col: 2, label: '10.0.0.10:22', kind: 'target', cls: 'c2', q: 'dst_ip=10.0.0.10&dst_port=22' },
+    { id: 'd4', col: 2, label: '10.0.0.31:8080', kind: 'target', cls: 'c2', q: 'dst_ip=10.0.0.31&dst_port=8080' },
+    { id: 'd5', col: 2, label: '10.0.0.21:445', kind: 'target', cls: 'c2', q: 'dst_ip=10.0.0.21&dst_port=445' },
+    { id: 'g1', col: 3, label: '服务器区', kind: 'group', cls: 'c3', q: 'asset_group=服务器区' },
+    { id: 'g2', col: 3, label: '基础设施', kind: 'group', cls: 'c3', q: 'asset_group=基础设施' },
+    { id: 'g3', col: 3, label: 'DMZ/Web', kind: 'group', cls: 'c3', q: 'asset_group=DMZ/Web' },
+    { id: 'g4', col: 3, label: '办公网', kind: 'group', cls: 'c3', q: 'asset_group=办公网' }
+  ];
+  var SK_LINKS_BASE = [
+    { from: 's1', to: 't1', v: 110 }, { from: 's1', to: 't2', v: 20 }, { from: 's1', to: 't3', v: 70 }, { from: 's1', to: 't4', v: 30 }, { from: 's1', to: 't5', v: 60 },
+    { from: 's2', to: 't1', v: 90 }, { from: 's2', to: 't2', v: 36 }, { from: 's2', to: 't3', v: 40 }, { from: 's2', to: 't4', v: 50 }, { from: 's2', to: 't5', v: 26 },
+    { from: 's3', to: 't1', v: 60 }, { from: 's3', to: 't2', v: 54 }, { from: 's3', to: 't3', v: 80 }, { from: 's3', to: 't4', v: 30 }, { from: 's3', to: 't5', v: 20 },
+    { from: 's4', to: 't1', v: 10 }, { from: 's4', to: 't2', v: 95 }, { from: 's4', to: 't3', v: 20 }, { from: 's4', to: 't4', v: 20 }, { from: 's4', to: 't5', v: 10 },
+    { from: 't1', to: 'd1', v: 120 }, { from: 't1', to: 'd4', v: 50 }, { from: 't1', to: 'd3', v: 45 }, { from: 't1', to: 'd5', v: 25 }, { from: 't1', to: 'd2', v: 30 },
+    { from: 't2', to: 'd2', v: 185 }, { from: 't2', to: 'd1', v: 20 },
+    { from: 't3', to: 'd3', v: 95 }, { from: 't3', to: 'd4', v: 45 }, { from: 't3', to: 'd1', v: 55 }, { from: 't3', to: 'd5', v: 15 },
+    { from: 't4', to: 'd4', v: 70 }, { from: 't4', to: 'd1', v: 40 }, { from: 't4', to: 'd5', v: 20 },
+    { from: 't5', to: 'd1', v: 90 }, { from: 't5', to: 'd4', v: 26 },
+    { from: 'd1', to: 'g1', v: 325 }, { from: 'd2', to: 'g2', v: 215 }, { from: 'd3', to: 'g1', v: 140 },
+    { from: 'd4', to: 'g3', v: 191 }, { from: 'd5', to: 'g4', v: 60 }
+  ];
+  var SK_SCALE = { '1h': 48 / 931, '24h': 1, '7d': 9846 / 931 };
+
+  function scaledSankeyLinks(win) {
+    var f = SK_SCALE[win] || 1;
+    return SK_LINKS_BASE.map(function (l) {
+      return { from: l.from, to: l.to, v: Math.max(1, Math.round(l.v * f)) };
+    });
+  }
+
+  /* ============================================================
+     三套合成演示数据（BASE）+ 空态
+     ============================================================ */
+  var BASE = {
+    '1h': {
+      pending: 7, total: 48, high: 2, delta: '+3.2%',
+      status: { open: 7, ack: 3, closed: 37, fp: 1 },
+      events: [
+        { key: 'network_attack', zh: '网络攻击', count: 17, high: 1, delta: '+12.5%' },
+        { key: 'dns_event', zh: 'DNS 事件', count: 11, high: 1, delta: '+4.0%' },
+        { key: 'scan_probe', zh: '扫描探测', count: 9, high: 0, delta: '+50.0%' },
+        { key: 'http_event', zh: 'HTTP 事件', count: 6, high: 0, delta: '0.0%' },
+        { key: 'tls_event', zh: 'TLS 事件', count: 4, high: 0, delta: '-20.0%' },
+        { key: 'other', zh: '其他', count: 1, high: 0, delta: '-50.0%' }
+      ],
+      signatures: [
+        { sev: 1, zh: '疑似 Cobalt Strike 回连特征', en: 'ET MALWARE Cobalt Strike Beacon Observed', n: 2 },
+        { sev: 2, zh: 'DNS 查询 .onion 代理域名', en: 'ET TROJAN DNS Query to .onion Proxy Domain', n: 3 },
+        { sev: 2, zh: 'SSH 扫描探测', en: 'ET SCAN Potential SSH Scan', n: 2 },
+        { sev: 3, zh: '出站 SSH 连接策略', en: 'ET POLICY Outbound SSH Connection', n: 1 },
+        { sev: 3, zh: 'DynDNS 域名查询', en: 'ET INFO Observed DNS Query to DynDNS', n: 1 }
+      ],
+      sources: [
+        { ip: '203.0.113.77', n: 18 }, { ip: '198.51.100.24', n: 11 }, { ip: '10.0.0.5', n: 8 },
+        { ip: '203.0.113.41', n: 5 }, { ip: '10.0.0.21', n: 3 }
+      ],
+      targets: [
+        { dst: '10.0.0.10:443', group: '服务器区', n: 22 }, { dst: '10.0.0.53:53', group: '基础设施', n: 8 },
+        { dst: '10.0.0.10:22', group: '服务器区', n: 6 }, { dst: '10.0.0.31:8080', group: 'DMZ/Web', n: 4 },
+        { dst: '10.0.0.21:445', group: '办公网', n: 3 }
+      ],
+      traffic: {
+        flows: '1,842', bytes: '742 MB', packets: '1.08M',
+        proto: [ { name: 'TCP', p: 68 }, { name: 'UDP', p: 26 }, { name: 'ICMP', p: 3 }, { name: '其他', p: 3 } ],
+        app: [ { name: 'TLS', p: 38 }, { name: 'HTTP', p: 14 }, { name: 'DNS', p: 22 }, { name: 'SSH', p: 5 }, { name: '未知', p: 21 } ]
+      },
+      appLayer: [
+        { proto: 'DNS', meta: 'UDP/53 查询', count: 128, items: [['update.sentinel-lab.example', 38], ['cdn.static.example', 24], ['telemetry.example.org', 18]] },
+        { proto: 'TLS', meta: 'SNI 握手', count: 44, items: [['api.example.com', 14], ['cdn.static.example', 11], ['mail.example.org', 7]] },
+        { proto: 'HTTP', meta: 'Host 请求', count: 29, items: [['intranet.example', 12], ['update.example', 8], ['files.example', 5]] }
+      ],
+      ports: { list: [['443', 18], ['53', 11], ['80', 7], ['22', 6], ['3389', 3]], other: 3 },
+      recent: [
+        { time: '09:31:42', full: '2026-12-20 09:31:42', zh: '疑似 Cobalt Strike 回连特征', en: 'ET MALWARE Cobalt Strike Beacon Observed', src: '203.0.113.77', dst: '10.0.0.10:443', type: 'network_attack', typeZh: '网络攻击', status: '待处理', st: 'open' },
+        { time: '09:26:18', full: '2026-12-20 09:26:18', zh: '可疑 SNI 域名 TLS 连接', en: 'ET POLICY TLS SNI Suspicious Domain', src: '203.0.113.77', dst: '10.0.0.10:443', type: 'tls_event', typeZh: 'TLS 事件', status: '待处理', st: 'open' },
+        { time: '09:18:44', full: '2026-12-20 09:18:44', zh: 'Apache Struts OGNL 远程执行尝试', en: 'ET EXPLOIT Apache Struts OGNL RCE Attempt', src: '198.51.100.24', dst: '10.0.0.31:8080', type: 'http_event', typeZh: 'HTTP 事件', status: '待处理', st: 'open' },
+        { time: '09:12:05', full: '2026-12-20 09:12:05', zh: 'DNS 查询 .onion 代理域名', en: 'ET TROJAN DNS Query to .onion Proxy Domain', src: '10.0.0.21', dst: '10.0.0.53:53', type: 'dns_event', typeZh: 'DNS 事件', status: '已确认', st: 'ack' },
+        { time: '09:04:37', full: '2026-12-20 09:04:37', zh: 'SSH 服务扫描探测', en: 'ET SCAN Potential SSH Scan', src: '203.0.113.41', dst: '10.0.0.10:22', type: 'scan_probe', typeZh: '扫描探测', status: '待处理', st: 'open' },
+        { time: '09:01:22', full: '2026-12-20 09:01:22', zh: '疑似木马 C2 心跳通信', en: 'ET MALWARE Generic Trojan C2 Checkin', src: '198.51.100.24', dst: '10.0.0.10:443', type: 'network_attack', typeZh: '网络攻击', status: '已关闭', st: 'closed' }
+      ]
+    },
+    '24h': {
+      pending: 86, total: 1284, high: 37, delta: '+12.4%',
+      status: { open: 86, ack: 24, closed: 1166, fp: 8 },
+      events: [
+        { key: 'network_attack', zh: '网络攻击', count: 412, high: 19, delta: '+18.2%' },
+        { key: 'dns_event', zh: 'DNS 事件', count: 298, high: 6, delta: '+9.6%' },
+        { key: 'scan_probe', zh: '扫描探测', count: 236, high: 5, delta: '-4.1%' },
+        { key: 'http_event', zh: 'HTTP 事件', count: 175, high: 4, delta: '+12.0%' },
+        { key: 'tls_event', zh: 'TLS 事件', count: 112, high: 3, delta: '+6.4%' },
+        { key: 'other', zh: '其他', count: 51, high: 0, delta: '-8.3%' }
+      ],
+      signatures: [
+        { sev: 1, zh: '疑似 Cobalt Strike 回连特征', en: 'ET MALWARE Cobalt Strike Beacon Observed', n: 28 },
+        { sev: 2, zh: 'DNS 查询 .onion 代理域名', en: 'ET TROJAN DNS Query to .onion Proxy Domain', n: 54 },
+        { sev: 2, zh: 'SSH 扫描探测', en: 'ET SCAN Potential SSH Scan', n: 47 },
+        { sev: 3, zh: '出站 SSH 连接策略', en: 'ET POLICY Outbound SSH Connection', n: 41 },
+        { sev: 3, zh: 'DynDNS 域名查询', en: 'ET INFO Observed DNS Query to DynDNS', n: 36 }
+      ],
+      sources: [
+        { ip: '203.0.113.77', n: 214 }, { ip: '198.51.100.24', n: 168 }, { ip: '203.0.113.41', n: 132 },
+        { ip: '10.0.0.5', n: 97 }, { ip: '10.0.0.21', n: 76 }
+      ],
+      targets: [
+        { dst: '10.0.0.10:443', group: '服务器区', n: 246 }, { dst: '10.0.0.53:53', group: '基础设施', n: 198 },
+        { dst: '10.0.0.10:22', group: '服务器区', n: 151 }, { dst: '10.0.0.31:8080', group: 'DMZ/Web', n: 139 },
+        { dst: '10.0.0.21:445', group: '办公网', n: 88 }
+      ],
+      traffic: {
+        flows: '42,318', bytes: '18.4 GB', packets: '26.7M',
+        proto: [ { name: 'TCP', p: 68 }, { name: 'UDP', p: 27 }, { name: 'ICMP', p: 2 }, { name: '其他', p: 3 } ],
+        app: [ { name: 'TLS', p: 39 }, { name: 'HTTP', p: 15 }, { name: 'DNS', p: 21 }, { name: 'SSH', p: 5 }, { name: '未知', p: 20 } ]
+      },
+      appLayer: [
+        { proto: 'DNS', meta: 'UDP/53 查询', count: 3214, items: [['update.sentinel-lab.example', 986], ['cdn.static.example', 704], ['telemetry.example.org', 512]] },
+        { proto: 'TLS', meta: 'SNI 握手', count: 1086, items: [['api.example.com', 328], ['cdn.static.example', 246], ['mail.example.org', 172]] },
+        { proto: 'HTTP', meta: 'Host 请求', count: 742, items: [['intranet.example', 241], ['update.example', 168], ['files.example', 112]] }
+      ],
+      ports: { list: [['443', 468], ['53', 301], ['80', 214], ['22', 138], ['3389', 64]], other: 99 },
+      recent: [
+        { time: '09:31:42', full: '2026-12-20 09:31:42', zh: '疑似 Cobalt Strike 回连特征', en: 'ET MALWARE Cobalt Strike Beacon Observed', src: '203.0.113.77', dst: '10.0.0.10:443', type: 'network_attack', typeZh: '网络攻击', status: '待处理', st: 'open' },
+        { time: '09:28:17', full: '2026-12-20 09:28:17', zh: 'Apache Struts OGNL 远程执行尝试', en: 'ET EXPLOIT Apache Struts OGNL RCE Attempt', src: '198.51.100.24', dst: '10.0.0.31:8080', type: 'http_event', typeZh: 'HTTP 事件', status: '待处理', st: 'open' },
+        { time: '09:14:03', full: '2026-12-20 09:14:03', zh: 'DNS 查询 .onion 代理域名', en: 'ET TROJAN DNS Query to .onion Proxy Domain', src: '10.0.0.21', dst: '10.0.0.53:53', type: 'dns_event', typeZh: 'DNS 事件', status: '已确认', st: 'ack' },
+        { time: '08:57:26', full: '2026-12-20 08:57:26', zh: 'SSH 服务扫描探测', en: 'ET SCAN Potential SSH Scan', src: '203.0.113.41', dst: '10.0.0.10:22', type: 'scan_probe', typeZh: '扫描探测', status: '待处理', st: 'open' },
+        { time: '08:42:51', full: '2026-12-20 08:42:51', zh: '可疑 SNI 域名 TLS 连接', en: 'ET POLICY TLS SNI Suspicious Domain', src: '203.0.113.77', dst: '10.0.0.10:443', type: 'tls_event', typeZh: 'TLS 事件', status: '已关闭', st: 'closed' },
+        { time: '08:21:09', full: '2026-12-20 08:21:09', zh: '疑似木马 C2 心跳通信', en: 'ET MALWARE Generic Trojan C2 Checkin', src: '198.51.100.24', dst: '10.0.0.10:443', type: 'network_attack', typeZh: '网络攻击', status: '误报', st: 'fp' }
+      ]
+    },
+    '7d': {
+      pending: 641, total: 9846, high: 312, delta: '+8.1%',
+      status: { open: 641, ack: 204, closed: 8867, fp: 134 },
+      events: [
+        { key: 'network_attack', zh: '网络攻击', count: 3198, high: 148, delta: '+9.4%' },
+        { key: 'dns_event', zh: 'DNS 事件', count: 2236, high: 52, delta: '+6.8%' },
+        { key: 'scan_probe', zh: '扫描探测', count: 1884, high: 41, delta: '-2.2%' },
+        { key: 'http_event', zh: 'HTTP 事件', count: 1298, high: 33, delta: '+11.5%' },
+        { key: 'tls_event', zh: 'TLS 事件', count: 836, high: 28, delta: '+4.9%' },
+        { key: 'other', zh: '其他', count: 394, high: 10, delta: '-6.1%' }
+      ],
+      signatures: [
+        { sev: 1, zh: '疑似 Cobalt Strike 回连特征', en: 'ET MALWARE Cobalt Strike Beacon Observed', n: 216 },
+        { sev: 2, zh: 'DNS 查询 .onion 代理域名', en: 'ET TROJAN DNS Query to .onion Proxy Domain', n: 412 },
+        { sev: 2, zh: 'SSH 扫描探测', en: 'ET SCAN Potential SSH Scan', n: 386 },
+        { sev: 3, zh: '出站 SSH 连接策略', en: 'ET POLICY Outbound SSH Connection', n: 328 },
+        { sev: 3, zh: 'DynDNS 域名查询', en: 'ET INFO Observed DNS Query to DynDNS', n: 274 }
+      ],
+      sources: [
+        { ip: '203.0.113.77', n: 1642 }, { ip: '198.51.100.24', n: 1288 }, { ip: '203.0.113.41', n: 1036 },
+        { ip: '10.0.0.5', n: 812 }, { ip: '10.0.0.21', n: 640 }
+      ],
+      targets: [
+        { dst: '10.0.0.10:443', group: '服务器区', n: 1884 }, { dst: '10.0.0.53:53', group: '基础设施', n: 1512 },
+        { dst: '10.0.0.10:22', group: '服务器区', n: 1128 }, { dst: '10.0.0.31:8080', group: 'DMZ/Web', n: 1064 },
+        { dst: '10.0.0.21:445', group: '办公网', n: 688 }
+      ],
+      traffic: {
+        flows: '318,462', bytes: '138.2 GB', packets: '201.4M',
+        proto: [ { name: 'TCP', p: 71 }, { name: 'UDP', p: 23 }, { name: 'ICMP', p: 2 }, { name: '其他', p: 4 } ],
+        app: [ { name: 'TLS', p: 41 }, { name: 'HTTP', p: 13 }, { name: 'DNS', p: 20 }, { name: 'SSH', p: 5 }, { name: '未知', p: 21 } ]
+      },
+      appLayer: [
+        { proto: 'DNS', meta: 'UDP/53 查询', count: 24186, items: [['cdn.static.example', 6214], ['update.sentinel-lab.example', 4308], ['telemetry.example.org', 3116]] },
+        { proto: 'TLS', meta: 'SNI 握手', count: 8412, items: [['api.example.com', 2412], ['cdn.static.example', 1908], ['mail.example.org', 1204]] },
+        { proto: 'HTTP', meta: 'Host 请求', count: 5680, items: [['intranet.example', 1842], ['update.example', 1216], ['files.example', 884]] }
+      ],
+      ports: { list: [['443', 3592], ['53', 2308], ['80', 1640], ['22', 1058], ['3389', 492]], other: 756 },
+      recent: [
+        { time: '20日 09:31', full: '2026-12-20 09:31:42', zh: '疑似 Cobalt Strike 回连特征', en: 'ET MALWARE Cobalt Strike Beacon Observed', src: '203.0.113.77', dst: '10.0.0.10:443', type: 'network_attack', typeZh: '网络攻击', status: '待处理', st: 'open' },
+        { time: '20日 08:52', full: '2026-12-20 08:52:10', zh: 'Apache Struts OGNL 远程执行尝试', en: 'ET EXPLOIT Apache Struts OGNL RCE Attempt', src: '198.51.100.24', dst: '10.0.0.31:8080', type: 'http_event', typeZh: 'HTTP 事件', status: '待处理', st: 'open' },
+        { time: '19日 22:14', full: '2026-12-19 22:14:36', zh: 'DNS 查询 .onion 代理域名', en: 'ET TROJAN DNS Query to .onion Proxy Domain', src: '10.0.0.21', dst: '10.0.0.53:53', type: 'dns_event', typeZh: 'DNS 事件', status: '已确认', st: 'ack' },
+        { time: '19日 17:44', full: '2026-12-19 17:44:02', zh: 'SSH 服务扫描探测', en: 'ET SCAN Potential SSH Scan', src: '203.0.113.41', dst: '10.0.0.10:22', type: 'scan_probe', typeZh: '扫描探测', status: '已关闭', st: 'closed' },
+        { time: '19日 11:26', full: '2026-12-19 11:26:48', zh: '可疑 SNI 域名 TLS 连接', en: 'ET POLICY TLS SNI Suspicious Domain', src: '203.0.113.77', dst: '10.0.0.10:443', type: 'tls_event', typeZh: 'TLS 事件', status: '已关闭', st: 'closed' },
+        { time: '18日 21:09', full: '2026-12-18 21:09:15', zh: '疑似木马 C2 心跳通信', en: 'ET MALWARE Generic Trojan C2 Checkin', src: '198.51.100.24', dst: '10.0.0.10:443', type: 'network_attack', typeZh: '网络攻击', status: '误报', st: 'fp' }
+      ]
+    }
+  };
+
+  function buildData(win, scene) {
+    var meta = WIN_META[win];
+    var allBuckets = makeBuckets(win);
+    if (scene === 'empty') {
+      var b0 = BASE[win];
+      return {
+        empty: true, win: win, meta: meta,
+        pending: 0, total: 0, high: 0, disposed: 0, delta: '—',
+        buckets: allBuckets.map(function (b) { return { label: b.label, axis: b.axis, full: b.full, s1: 0, s2: 0, s3: 0, s4: 0, total: 0 }; }),
+        sev: { s1: 0, s2: 0, s3: 0, s4: 0 },
+        status: { open: 0, ack: 0, closed: 0, fp: 0 },
+        events: b0.events.map(function (e) { return { key: e.key, zh: e.zh, count: 0, high: 0, delta: '—' }; }),
+        signatures: [], sources: [], targets: [],
+        sankey: null,
+        traffic: {
+          flows: '0', bytes: '0 B', packets: '0',
+          proto: b0.traffic.proto.map(function (x) { return { name: x.name, p: 0 }; }),
+          app: b0.traffic.app.map(function (x) { return { name: x.name, p: 0 }; })
+        },
+        appLayer: b0.appLayer.map(function (a) { return { proto: a.proto, meta: a.meta, count: 0, items: [] }; }),
+        ports: { list: b0.ports.list.map(function (x) { return [x[0], 0]; }), other: 0, empty: true },
+        recent: []
+      };
+    }
+    var base = BASE[win];
+    var sev = allBuckets.reduce(function (acc, b) {
+      acc.s1 += b.s1; acc.s2 += b.s2; acc.s3 += b.s3; acc.s4 += b.s4;
+      return acc;
+    }, { s1: 0, s2: 0, s3: 0, s4: 0 });
+    var disposed = base.status.ack + base.status.closed + base.status.fp;
+    return {
+      empty: false, win: win, meta: meta,
+      pending: base.pending, total: base.total, high: base.high, disposed: disposed, delta: base.delta,
+      buckets: allBuckets,
+      sev: sev,
+      status: base.status,
+      events: base.events,
+      signatures: base.signatures,
+      sources: base.sources,
+      targets: base.targets,
+      sankey: { links: scaledSankeyLinks(win) },
+      traffic: base.traffic,
+      appLayer: base.appLayer,
+      ports: base.ports,
+      recent: base.recent
+    };
+  }
+
+  /* ============================================================
+     Toast
+     ============================================================ */
+  var toastTimer = null;
+  function toast(msg) {
+    var t = $('#toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('show'); }, 2800);
+    var live = $('#live-region');
+    if (live) live.textContent = msg;
+  }
+
+  /* ============================================================
+     渲染：预览控制条 / URL
+     ============================================================ */
+  function syncURL() {
+    var p = new URLSearchParams();
+    p.set('dir', state.dir);
+    p.set('scene', state.scene);
+    p.set('window', state.win);
+    p.set('filtered', state.filtered ? '1' : '0');
+    try { history.replaceState(null, '', '?' + p.toString() + location.hash); } catch (e) { /* file:// 下可能受限 */ }
+  }
+
+  function renderControls() {
+    $$('[data-set-dir]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-set-dir') === state.dir)); });
+    $$('[data-set-scene]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-set-scene') === state.scene)); });
+    $$('[data-set-window]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-set-window') === state.win)); });
+    $$('[data-set-filtered]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-set-filtered') === (state.filtered ? '1' : '0'))); });
+    $$('[data-win]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-win') === state.win)); });
+    $('#pb-refresh').textContent = state.refresh;
+  }
+
+  /* ============================================================
+     渲染：页头 + 筛选条
+     ============================================================ */
+  function renderHeader(d) {
+    $('#ov-range').textContent = d.meta.range;
+    $('#tl-start').textContent = d.meta.start;
+    $('#tl-end').textContent = d.meta.end;
+    var mk = $('#tl-marker');
+    mk.textContent = d.meta.marker;
+    mk.style.left = d.meta.markerPct + '%';
+    mk.classList.toggle('edge-start', d.meta.markerPct < 12);
+    mk.classList.toggle('edge-end', d.meta.markerPct > 80);
+    $('#tl-cursor').style.left = d.meta.markerPct + '%';
+
+    var ticks = '';
+    for (var i = 0; i <= 48; i++) {
+      var x = (i / 48) * 1000;
+      var major = (i % 12 === 0);
+      ticks += '<line class="tl-tick' + (major ? ' major' : '') + '" x1="' + x.toFixed(1) + '" x2="' + x.toFixed(1) + '" y1="12" y2="' + (major ? 1 : 5) + '"/>';
+    }
+    $('#tl-ticks').innerHTML = ticks;
+
+    $('#hd-eve').textContent = SENSOR.eveLag.toFixed(1) + 's';
+    $('#hd-last').textContent = SENSOR.lastEvent;
+    $('#hd-queue').textContent = SENSOR.queueUsed + '/' + SENSOR.queueCap;
+
+    $('#hd-alerts-link').hidden = !state.filtered;
+    renderFilterBar();
+  }
+
+  function renderFilterBar() {
+    var bar = $('#filter-bar');
+    bar.hidden = !state.filtered;
+    var wrap = $('#fb-chips');
+    if (state.chips.length === 0) {
+      wrap.innerHTML = '<span class="fb-empty">未设置筛选条件</span>';
+    } else {
+      wrap.innerHTML = state.chips.map(function (c, i) {
+        var label = c.k + '=' + c.v;
+        return '<span class="chip mono">' + esc(label) +
+          '<button type="button" class="chip-x" data-chip-index="' + i + '" aria-label="移除筛选 ' + esc(label) + '">×</button></span>';
+      }).join('');
+    }
+  }
+
+  /* ============================================================
+     渲染：KPI
+     ============================================================ */
+  function renderKpi(d) {
+    $('#kpi-pending').textContent = fmt(d.pending);
+    $('#kpi-total').textContent = fmt(d.total);
+    $('#kpi-high').textContent = fmt(d.high);
+    if (d.empty) {
+      $('#kpi-pending-foot').textContent = '窗口内无告警';
+      $('#kpi-total-foot').textContent = '窗口内无告警';
+      $('#kpi-high-foot').textContent = '窗口内无告警';
+      $('#kpi-progress').textContent = '0.0%';
+      $('#kpi-progress-foot').textContent = '窗口内无告警';
+      $('#kpi-high-bar').style.width = '0%';
+      $('#kpi-progress-bar').style.width = '0%';
+      return;
+    }
+    $('#kpi-pending-foot').textContent = '占窗口 ' + pctStr(d.pending, d.total) + ' · 等待处置';
+    $('#kpi-total-foot').textContent = '较前窗口 ' + d.delta;
+    var highP = pctNum(d.high, d.total);
+    $('#kpi-high-foot').textContent = '占窗口 ' + pctStr(d.high, d.total) + ' · severity = 1';
+    var hb = $('#kpi-high-bar');
+    hb.style.width = highP + '%';
+    hb.style.minWidth = highP > 0 ? '4px' : '0';
+    var progP = pctNum(d.disposed, d.total);
+    $('#kpi-progress').textContent = progP.toFixed(1) + '%';
+    $('#kpi-progress-foot').textContent = '已处置 ' + fmt(d.disposed) + ' / ' + fmt(d.total);
+    $('#kpi-progress-bar').style.width = progP + '%';
+  }
+
+  /* ============================================================
+     渲染：级别分布 + 处置状态
+     ============================================================ */
+  function renderSev(d) {
+    var rows = [
+      { key: 's1', label: '高危', cls: 'sev1', count: d.sev.s1 },
+      { key: 's2', label: '中危', cls: 'sev2', count: d.sev.s2 },
+      { key: 's3', label: '低危', cls: 'sev3', count: d.sev.s3 },
+      { key: 's4', label: '信息', cls: 'sev4', count: d.sev.s4 }
+    ];
+    $('#sev-meta').textContent = d.empty ? '四级占比' : '高危 ' + pctStr(d.sev.s1, d.total);
+    $('#sev-list').innerHTML = rows.map(function (r) {
+      var p = pctNum(r.count, d.total);
+      return '<div class="sev-row' + (r.count === 0 ? ' is-zero' : '') + '">' +
+        '<span class="sev-name"><span class="led" style="--led-color:var(--' + r.cls + ')" aria-hidden="true"></span>' + r.label + '</span>' +
+        '<span class="bar-track"><span class="bar-fill" style="width:' + p.toFixed(1) + '%;--bar-color:var(--' + r.cls + ');' + (r.count > 0 ? 'min-width:2px' : '') + '"></span></span>' +
+        '<span class="sev-count mono">' + fmt(r.count) + '</span>' +
+        '<span class="sev-pct mono">' + (d.total > 0 ? ((r.count / d.total) * 100).toFixed(1) + '%' : '0.0%') + '</span>' +
+        '</div>';
+    }).join('');
+
+    var st = [
+      { label: '待处理', n: d.status.open, color: 'var(--st-open)' },
+      { label: '已确认', n: d.status.ack, color: 'var(--st-ack)' },
+      { label: '已关闭', n: d.status.closed, color: 'var(--st-closed)' },
+      { label: '误报', n: d.status.fp, color: 'var(--st-fp)' }
+    ];
+    $('#st-total').textContent = '合计 ' + fmt(d.total);
+    var bar = $('#st-bar');
+    if (d.total > 0) {
+      bar.innerHTML = st.map(function (s) {
+        return '<span style="flex:' + s.n + ';background:' + s.color + '" title="' + s.label + ' ' + fmt(s.n) + '"></span>';
+      }).join('');
+    } else {
+      bar.innerHTML = '';
+    }
+    bar.setAttribute('aria-label', '处置状态分布：' + st.map(function (s) { return s.label + ' ' + fmt(s.n); }).join('、'));
+    $('#st-legend').innerHTML = st.map(function (s) {
+      return '<li><span class="st-name"><span class="sw" style="background:' + s.color + '"></span>' + s.label + '</span>' +
+        '<span class="mono">' + fmt(s.n) + '</span></li>';
+    }).join('');
+    $('#sev-note').hidden = !d.empty;
+  }
+
+  /* ============================================================
+     渲染：告警趋势（堆叠柱 SVG）
+     ============================================================ */
+  function niceMax(v) {
+    if (v <= 0) return 4;
+    var rough = v / 4;
+    var mag = Math.pow(10, Math.floor(Math.log10(rough)));
+    var norm = rough / mag;
+    var step = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 3 ? 3 : norm <= 4 ? 4 : norm <= 5 ? 5 : norm <= 6 ? 6 : norm <= 8 ? 8 : 10;
+    var st = step * mag;
+    return st * 4 * Math.ceil(v / (st * 4));
+  }
+
+  function renderTrend(d) {
+    var svg = $('#trend-svg');
+    var W = 660, H = 230, padL = 38, padR = 10, padT = 12, padB = 34;
+    var plotW = W - padL - padR;
+    var plotH = H - padT - padB;
+    var buckets = d.buckets;
+    var n = buckets.length;
+    var maxV = buckets.reduce(function (m, b) { return Math.max(m, b.total); }, 0);
+    var yMax = d.empty ? 4 : niceMax(maxV);
+    var parts = [];
+    parts.push('<rect class="plot-bg" x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + plotH + '"/>');
+
+    if (d.empty) {
+      for (var g = 0; g <= 4; g++) {
+        var gy = padT + (plotH * g) / 4;
+        parts.push('<line class="chart-grid" x1="' + padL + '" x2="' + (padL + plotW) + '" y1="' + gy.toFixed(1) + '" y2="' + gy.toFixed(1) + '"/>');
+      }
+      parts.push('<text class="axis-text" x="' + (padL - 5) + '" y="' + (padT + plotH + 3) + '" text-anchor="end">0</text>');
+      parts.push('<text class="empty-title" x="' + (padL + plotW / 2) + '" y="' + (padT + plotH / 2 - 4) + '" text-anchor="middle">窗口内没有告警，监听运行中</text>');
+      parts.push('<text class="empty-sub" x="' + (padL + plotW / 2) + '" y="' + (padT + plotH / 2 + 14) + '" text-anchor="middle">采集与入库管线正常；新的告警会出现在这里</text>');
+    } else {
+      var ticks = 4;
+      for (var t = 0; t <= ticks; t++) {
+        var val = (yMax / ticks) * t;
+        var ty = padT + plotH - (plotH * t) / ticks;
+        parts.push('<line class="chart-grid" x1="' + padL + '" x2="' + (padL + plotW) + '" y1="' + ty.toFixed(1) + '" y2="' + ty.toFixed(1) + '"/>');
+        parts.push('<text class="axis-text" x="' + (padL - 5) + '" y="' + (ty + 3).toFixed(1) + '" text-anchor="end">' + fmt(Math.round(val)) + '</text>');
+      }
+      var band = plotW / n;
+      var barW = Math.max(2, Math.min(band * 0.62, 26));
+      buckets.forEach(function (b, i) {
+        var x = padL + band * i + (band - barW) / 2;
+        var baseY = padT + plotH;
+        var y = baseY;
+        var segs = '';
+        var stack = [
+          { k: 's4', cls: 'b-sev4' }, { k: 's3', cls: 'b-sev3' }, { k: 's2', cls: 'b-sev2' }, { k: 's1', cls: 'b-sev1' }
+        ];
+        stack.forEach(function (s) {
+          var v = b[s.k];
+          var h = (v / yMax) * plotH;
+          if (h > 0) {
+            y -= h;
+            segs += '<rect class="trend-bar ' + s.cls + '" x="' + x.toFixed(2) + '" y="' + y.toFixed(2) + '" width="' + barW.toFixed(2) + '" height="' + h.toFixed(2) + '"/>';
+          }
+        });
+        var title = b.full + '：合计 ' + fmt(b.total) + '（高危 ' + fmt(b.s1) + ' / 中危 ' + fmt(b.s2) + ' / 低危 ' + fmt(b.s3) + ' / 信息 ' + fmt(b.s4) + '）';
+        parts.push('<g class="trend-col"><title>' + esc(title) + '</title>' + segs + '</g>');
+      });
+    }
+
+    /* 横轴标签 */
+    var step = n === 24 ? 3 : n === 12 ? 2 : 1;
+    var band0 = plotW / n;
+    for (var xi = 0; xi < n; xi += step) {
+      var cx = padL + band0 * xi + band0 / 2;
+      parts.push('<text class="axis-text" x="' + cx.toFixed(1) + '" y="' + (padT + plotH + 15) + '" text-anchor="middle">' + esc(d.buckets[xi].axis) + '</text>');
+    }
+    parts.push('<line class="chart-axis" x1="' + padL + '" x2="' + (padL + plotW) + '" y1="' + (padT + plotH) + '" y2="' + (padT + plotH) + '"/>');
+    svg.innerHTML = parts.join('');
+
+    if (d.empty) {
+      $('#trend-meta').textContent = '合计 0';
+      $('#trend-summary').textContent = n + ' 桶 · 窗口内无告警，监听运行中';
+      svg.setAttribute('aria-label', '空告警趋势图：窗口内没有告警，监听运行中');
+    } else {
+      var peak = buckets.reduce(function (best, b) { return b.total > best.total ? b : best; }, buckets[0]);
+      var peakIdx = buckets.indexOf(peak);
+      var peakLabel = d.win === '24h' ? (peakIdx + 10) % 24 + ':00' : peak.label;
+      $('#trend-meta').textContent = '合计 ' + fmt(d.total) + ' · 峰值 ' + fmt(peak.total) + '（' + peakLabel + '）';
+      $('#trend-summary').textContent = n + ' 桶 · 合计 ' + fmt(d.total) + ' 条 · 高危 ' + fmt(d.high) + ' 条';
+      svg.setAttribute('aria-label', '告警趋势堆叠柱状图：' + n + ' 个时间桶，合计 ' + fmt(d.total) + ' 条，高危 ' + fmt(d.high) + ' 条，峰值 ' + fmt(peak.total) + '（' + peakLabel + '）');
+    }
+    $('#trend-unit').textContent = d.meta.unit;
+  }
+
+  /* ============================================================
+     渲染：Sankey
+     ============================================================ */
+  var SK_X = [98, 242, 420, 580];
+  var SK_VBW = 650;
+  var SK_W = 8;
+  var SK_TOP = 14;
+  var SK_BOTTOM = 238;
+  var SK_GAP = { 0: 8, 1: 6, 2: 6, 3: 10 };
+
+  function renderSankey(d) {
+    var svg = $('#sankey-svg');
+    if (!d.sankey) {
+      var out = [];
+      out.push('<rect class="plot-bg" x="0" y="0" width="' + SK_VBW + '" height="252"/>');
+      for (var gx = 0; gx <= SK_VBW; gx += 65) {
+        out.push('<line class="chart-grid" x1="' + gx + '" x2="' + gx + '" y1="0" y2="252"/>');
+      }
+      for (var gy = 0; gy <= 252; gy += 42) {
+        out.push('<line class="chart-grid" x1="0" x2="' + SK_VBW + '" y1="' + gy + '" y2="' + gy + '"/>');
+      }
+      var cols = [
+        { x: 102, label: '来源 IP' }, { x: 246, label: '事件类型' },
+        { x: 424, label: '目标 IP:端口' }, { x: 592, label: '资产组' }
+      ];
+      cols.forEach(function (c) {
+        out.push('<text class="sk-empty-col" x="' + c.x + '" y="13" text-anchor="middle">' + c.label + '</text>');
+        for (var bi = 0; bi < 3; bi++) {
+          var by = 26 + bi * 70;
+          out.push('<rect class="sk-empty-box" x="' + (c.x - 36) + '" y="' + by + '" width="72" height="52"/>');
+        }
+      });
+      out.push('<rect x="155" y="106" width="340" height="44" fill="var(--plot-bg)" stroke="var(--panel-line-strong)"/>');
+      out.push('<text class="empty-title" x="325" y="124" text-anchor="middle">窗口内没有关系数据</text>');
+      out.push('<text class="empty-sub" x="325" y="140" text-anchor="middle">监听运行中 · 可查看告警 Triage 或检查规则源</text>');
+      svg.innerHTML = out.join('');
+      svg.setAttribute('aria-label', '空攻击关系 Sankey 图：窗口内没有关系数据，监听运行中');
+      $('#sankey-note').textContent = '窗口内没有可绘制的关系数据；保留四列骨架与刻度，监听仍在运行。';
+      $('#sankey-empty-actions').hidden = false;
+      return;
+    }
+    $('#sankey-note').textContent = '仅展示 Top 链路，其余已截断 · 点击节点写 URL 并下钻到 /alerts。';
+    $('#sankey-empty-actions').hidden = true;
+
+    var links = d.sankey.links.slice();
+    var nodeMap = {};
+    SK_NODES.forEach(function (n) {
+      nodeMap[n.id] = {
+        id: n.id, col: n.col, label: n.label, kind: n.kind, cls: n.cls, q: n.q,
+        inSum: 0, outSum: 0, value: 0, h: 0, y: 0
+      };
+    });
+    links.forEach(function (l) {
+      nodeMap[l.from].outSum += l.v;
+      nodeMap[l.to].inSum += l.v;
+    });
+    SK_NODES.forEach(function (n) {
+      var nn = nodeMap[n.id];
+      nn.value = Math.max(nn.inSum, nn.outSum);
+    });
+
+    /* 每列排版 */
+    for (var col = 0; col < 4; col++) {
+      var nodes = SK_NODES.map(function (n) { return nodeMap[n.id]; }).filter(function (n) { return n.col === col; });
+      var total = nodes.reduce(function (s, n) { return s + n.value; }, 0) || 1;
+      var gap = SK_GAP[col];
+      var avail = (SK_BOTTOM - SK_TOP) - gap * (nodes.length - 1);
+      var scale = avail / total;
+      var cy = SK_TOP;
+      nodes.forEach(function (n) {
+        n.h = Math.max(2, n.value * scale);
+        n.y = cy;
+        cy += n.h + gap;
+      });
+    }
+
+    /* 分配连线在节点上的纵向偏移 */
+    var outOff = {}, inOff = {};
+    SK_NODES.forEach(function (n) { outOff[n.id] = 0; inOff[n.id] = 0; });
+    links.sort(function (a, b) {
+      if (a.from === b.from) return nodeMap[a.to].col - nodeMap[b.to].col || SK_NODES.findIndex(function (n) { return n.id === a.to; }) - SK_NODES.findIndex(function (n) { return n.id === b.to; });
+      return nodeMap[a.from].col - nodeMap[b.from].col;
+    });
+
+    var linksOut = [];
+    links.forEach(function (l) {
+      var s = nodeMap[l.from];
+      var t = nodeMap[l.to];
+      var ts = s.outSum > 0 ? s.h * (l.v / s.outSum) : 0;
+      var tt = t.inSum > 0 ? t.h * (l.v / t.inSum) : 0;
+      var ys = s.y + outOff[s.id];
+      var yt = t.y + inOff[t.id];
+      outOff[s.id] += ts;
+      inOff[t.id] += tt;
+      var x0 = SK_X[s.col] + SK_W;
+      var x1 = SK_X[t.col];
+      var xm = (x0 + x1) / 2;
+      var path = 'M ' + x0.toFixed(1) + ' ' + ys.toFixed(1) +
+        ' C ' + xm.toFixed(1) + ' ' + ys.toFixed(1) + ', ' + xm.toFixed(1) + ' ' + yt.toFixed(1) + ', ' + x1.toFixed(1) + ' ' + yt.toFixed(1) +
+        ' L ' + x1.toFixed(1) + ' ' + (yt + tt).toFixed(1) +
+        ' C ' + xm.toFixed(1) + ' ' + (yt + tt).toFixed(1) + ', ' + xm.toFixed(1) + ' ' + (ys + ts).toFixed(1) + ', ' + x0.toFixed(1) + ' ' + (ys + ts).toFixed(1) + ' Z';
+      var tip = s.label + ' → ' + t.label + '：' + fmt(l.v) + ' 条';
+      linksOut.push('<path class="sk-link c' + s.col + '" d="' + path + '" fill-rule="evenodd"><title>' + esc(tip) + '</title></path>');
+    });
+
+    var nodesOut = [];
+    var kindZh = { source: '威胁来源', type: '事件类型', target: '受害目标', group: '资产组' };
+    SK_NODES.forEach(function (n) {
+      var nn = nodeMap[n.id];
+      if (!(nn.value > 0) || !(nn.h > 0)) return;
+      var lx = n.col === 0 ? (SK_X[n.col] - 8) : (SK_X[n.col] + SK_W + 4);
+      var anchor = n.col === 0 ? 'end' : 'start';
+      var labelCls = 'sk-label' + (n.kind === 'source' || n.kind === 'type' || n.kind === 'target' ? ' mono' : '');
+      var aria = n.label + '，' + kindZh[n.kind] + '，' + fmt(nn.value) + ' 条，点击下钻到告警页';
+      var hitX, hitW;
+      if (n.col === 0) { hitX = 2; hitW = SK_X[0] + SK_W - 2; }
+      else if (n.col === 1) { hitX = SK_X[1]; hitW = 116; }
+      else if (n.col === 2) { hitX = SK_X[2]; hitW = 120; }
+      else { hitX = SK_X[3]; hitW = 68; }
+      var hitH = Math.max(nn.h, 10);
+      var hitY = nn.y + (nn.h - hitH) / 2;
+      nodesOut.push(
+        '<g class="sk-node ' + n.cls + '" role="button" tabindex="0" data-query="' + esc(n.q) + '" aria-label="' + esc(aria) + '">' +
+          '<title>' + esc(n.label + ' · ' + kindZh[n.kind] + ' · ' + fmt(nn.value) + ' 条（点击下钻）') + '</title>' +
+          '<rect class="sk-hit" x="' + hitX + '" y="' + hitY.toFixed(1) + '" width="' + hitW + '" height="' + hitH.toFixed(1) + '"/>' +
+          '<rect class="sk-bar" x="' + SK_X[n.col] + '" y="' + nn.y.toFixed(1) + '" width="' + SK_W + '" height="' + nn.h.toFixed(1) + '"/>' +
+          '<text class="' + labelCls + '" x="' + lx + '" y="' + (nn.y + nn.h / 2 + 3.5).toFixed(1) + '" text-anchor="' + anchor + '">' + esc(n.label) + '</text>' +
+        '</g>'
+      );
+    });
+    svg.innerHTML = '<rect class="plot-bg" x="0" y="0" width="' + SK_VBW + '" height="252"/>' + linksOut.join('') + nodesOut.join('');
+    svg.setAttribute('aria-label', '攻击关系 Sankey 图：来源 IP、事件类型、目标 IP:端口与资产组四列，共 ' + fmt(nodeMap.g1.value + nodeMap.g2.value + nodeMap.g3.value + nodeMap.g4.value) + ' 条链路，点击节点可下钻');
+  }
+
+  /* ============================================================
+     渲染：事件类型
+     ============================================================ */
+  function renderEventTypes(d) {
+    var el = $('#etype-list');
+    var deltaCls = function (v) {
+      if (v === '—') return 'flat';
+      if (v.charAt(0) === '+') return 'up';
+      if (v.charAt(0) === '-') return 'down';
+      return 'flat';
+    };
+    el.innerHTML = d.events.map(function (e) {
+      var p = d.total > 0 ? (e.count / d.total) * 100 : 0;
+      var label = e.key + '，' + e.zh + '，' + fmt(e.count) + ' 条，占比 ' + p.toFixed(1) + '%，高危 ' + fmt(e.high) + ' 条，环比 ' + e.delta;
+      return '<button type="button" class="row-btn etype-row' + (e.count === 0 ? ' is-zero' : '') + '" data-query="event_type=' + esc(e.key) + '" title="将带 event_type=' + esc(e.key) + ' 跳转 /alerts" aria-label="' + esc(label) + '，点击追加筛选">' +
+        '<span class="etype-name"><span class="key">' + esc(e.key) + '</span><span class="zh">' + esc(e.zh) + '</span></span>' +
+        '<span class="etype-bar" aria-hidden="true"><span style="width:' + p.toFixed(1) + '%"></span></span>' +
+        '<span class="mono row-count">' + fmt(e.count) + '</span>' +
+        '<span class="mono sev-pct" style="text-align:right">' + (d.total > 0 ? p.toFixed(1) + '%' : '0.0%') + '</span>' +
+        '<span class="mono etype-high">高危 ' + fmt(e.high) + '</span>' +
+        '<span class="mono etype-delta ' + deltaCls(e.delta) + '">' + esc(e.delta) + '</span>' +
+        '</button>';
+    }).join('');
+    $('#etype-meta').textContent = d.empty ? '合计 0' : '合计 ' + fmt(d.total);
+    $('#etype-note').hidden = !d.empty;
+  }
+
+  /* ============================================================
+     渲染：Top 签名 / 来源 / 目标
+     ============================================================ */
+  function emptyBlock(text) {
+    return '<div class="empty-note"><span class="en-led"><span class="led led-ok" aria-hidden="true"></span>监听中</span>' +
+      '<strong>暂无数据</strong><span>' + esc(text || '窗口内无告警记录') + '</span></div>';
+  }
+
+  function renderTops(d) {
+    /* 签名 */
+    var sig = $('#sig-list');
+    if (d.empty) {
+      sig.innerHTML = emptyBlock('窗口内无告警记录');
+    } else {
+      sig.innerHTML = d.signatures.map(function (s) {
+        var sevName = ['', '高危', '中危', '低危', '信息'][s.sev];
+        var tip = sevName + ' · ' + s.zh + '（' + s.en + '）· ' + fmt(s.n) + ' 次 · 点击写入 signature 筛选';
+        return '<button type="button" class="row-btn sig-row" data-query="signature=' + encodeURIComponent(s.en) + '" title="' + esc(tip) + '" aria-label="' + esc(tip) + '">' +
+          '<span class="led" style="--led-color:var(--sev' + s.sev + ')" aria-hidden="true"></span>' +
+          '<span class="sig-text"><span class="sig-zh">' + esc(s.zh) + '</span><span class="sig-en" title="' + esc(s.en) + '">' + esc(s.en) + '</span></span>' +
+          '<span class="row-count mono">' + fmt(s.n) + '</span>' +
+          '</button>';
+      }).join('');
+    }
+    /* 来源 */
+    var src = $('#src-list');
+    if (d.empty) {
+      src.innerHTML = emptyBlock('窗口内无威胁来源记录');
+    } else {
+      src.innerHTML = d.sources.map(function (s, i) {
+        var tip = '将带 src_ip=' + s.ip + ' 跳转 /alerts · ' + fmt(s.n) + ' 条';
+        return '<button type="button" class="row-btn src-row2" data-query="src_ip=' + esc(s.ip) + '" title="' + esc(tip) + '" aria-label="' + esc('第 ' + (i + 1) + ' 名 ' + s.ip + '，' + fmt(s.n) + ' 条，点击追加来源筛选') + '">' +
+          '<span class="rank mono">' + pad2(i + 1) + '</span>' +
+          '<span class="ip">' + esc(s.ip) + '</span>' +
+          '<span class="row-count mono">' + fmt(s.n) + '</span>' +
+          '</button>';
+      }).join('');
+    }
+    /* 目标 */
+    var tgt = $('#tgt-list');
+    if (d.empty) {
+      tgt.innerHTML = emptyBlock('窗口内无受害目标记录');
+    } else {
+      tgt.innerHTML = d.targets.map(function (t) {
+        var tip = '将带 dst_ip=' + t.dst.split(':')[0] + '&dst_port=' + t.dst.split(':')[1] + ' 跳转 /alerts · ' + t.group + ' · ' + fmt(t.n) + ' 条';
+        return '<button type="button" class="row-btn tgt-row" data-query="' + esc('dst_ip=' + t.dst.split(':')[0] + '&dst_port=' + t.dst.split(':')[1]) + '" title="' + esc(tip) + '" aria-label="' + esc(t.dst + '，' + t.group + '，' + fmt(t.n) + ' 条，点击追加目标筛选') + '">' +
+          '<span class="ip">' + esc(t.dst) + '</span>' +
+          '<span class="tgt-group">' + esc(t.group) + '</span>' +
+          '<span class="row-count mono">' + fmt(t.n) + '</span>' +
+          '</button>';
+      }).join('');
+    }
+  }
+
+  /* ============================================================
+     渲染：流量与协议
+     ============================================================ */
+  var PROTO_COLORS = ['var(--sig-cyan)', 'var(--sig-green)', 'var(--sig-amber)', 'var(--st-closed)', 'var(--sev4)'];
+  var APP_COLORS = ['var(--sig-green)', 'var(--sig-cyan)', 'var(--sig-amber)', 'var(--st-closed)', 'var(--sev4)'];
+
+  function renderStack(barSel, legendSel, items, colors) {
+    var bar = $(barSel);
+    var legend = $(legendSel);
+    var sum = items.reduce(function (s, x) { return s + x.p; }, 0);
+    bar.classList.toggle('is-empty', sum === 0);
+    if (sum > 0) {
+      bar.innerHTML = items.map(function (x, i) {
+        return '<span style="flex:' + x.p + ';background:' + colors[i % colors.length] + '" title="' + esc(x.name) + ' ' + x.p + '%"></span>';
+      }).join('');
+    } else {
+      bar.innerHTML = '';
+    }
+    bar.setAttribute('aria-label', items.map(function (x) { return x.name + ' ' + x.p + '%'; }).join('，'));
+    legend.innerHTML = items.map(function (x, i) {
+      return '<li><span class="sw" style="background:' + colors[i % colors.length] + '"></span>' + esc(x.name) + ' <span class="mono row-muted">' + x.p + '%</span></li>';
+    }).join('');
+  }
+
+  function renderTraffic(d) {
+    $('#tr-flows').textContent = d.traffic.flows;
+    $('#tr-bytes').textContent = d.traffic.bytes;
+    $('#tr-packets').textContent = d.traffic.packets;
+    $('#traffic-window-tag').textContent = d.win;
+    renderStack('#proto-bar', '#proto-legend', d.traffic.proto, PROTO_COLORS);
+    renderStack('#appproto-bar', '#appproto-legend', d.traffic.app, APP_COLORS);
+    if (d.empty) {
+      $('#proto-tag').textContent = '未采集到记录';
+      $('#appproto-tag').textContent = '未采集到记录';
+      $('#traffic-note').textContent = '未采集到记录 · 监听运行中；flows 原始表保留 14 天。';
+    } else {
+      var topP = d.traffic.proto.slice().sort(function (a, b) { return b.p - a.p; });
+      var topA = d.traffic.app.slice().sort(function (a, b) { return b.p - a.p; });
+      $('#proto-tag').textContent = topP[0].name + ' ' + topP[0].p + '% · ' + topP[1].name + ' ' + topP[1].p + '%';
+      $('#appproto-tag').textContent = topA[0].name + ' ' + topA[0].p + '% · ' + topA[1].name + ' ' + topA[1].p + '%';
+      $('#traffic-note').textContent = 'flows 原始表，保留 14 天；本面板为窗口聚合读数。';
+    }
+    $('#proto-bar').setAttribute('role', 'img');
+    $('#appproto-bar').setAttribute('role', 'img');
+  }
+
+  /* ============================================================
+     渲染：应用层信号
+     ============================================================ */
+  function renderAppLayer(d) {
+    var el = $('#app-layer');
+    el.innerHTML = d.appLayer.map(function (a) {
+      var items;
+      if (a.items.length === 0) {
+        items = '<li class="app-zero-foot"><span>未采集到记录</span><span class="mono">0</span></li>';
+      } else {
+        items = a.items.map(function (it) {
+          return '<li><span class="host" title="' + esc(it[0]) + '">' + esc(it[0]) + '</span><span class="n">' + fmt(it[1]) + '</span></li>';
+        }).join('');
+      }
+      return '<div class="app-block">' +
+        '<div class="app-head"><span class="app-name">' + esc(a.proto) + '<small>' + esc(a.meta) + '</small></span><span class="app-count">' + fmt(a.count) + '</span></div>' +
+        '<ul class="app-items">' + items + '</ul>' +
+        '</div>';
+    }).join('');
+  }
+
+  /* ============================================================
+     渲染：Top 目的端口
+     ============================================================ */
+  function renderPorts(d) {
+    var el = $('#ports-list');
+    var total = d.empty ? 0 : d.total;
+    if (d.empty) {
+      el.innerHTML = '<div class="empty-note" style="min-height:84px"><span class="en-led"><span class="led led-ok" aria-hidden="true"></span>监听中</span><strong>暂无数据</strong><span>窗口内无告警目的端口记录</span></div>';
+      $('#ports-foot').innerHTML = '<span>其他端口</span><span class="mono">0（0.0%）</span>';
+      return;
+    }
+    var maxN = d.ports.list.reduce(function (m, x) { return Math.max(m, x[1]); }, 1);
+    el.innerHTML = d.ports.list.map(function (p) {
+      var port = p[0], n = p[1];
+      var pctv = pctStr(n, total);
+      var w = maxN > 0 ? (n / maxN) * 100 : 0;
+      var tip = '将带 dst_port=' + port + ' 跳转 /alerts · ' + fmt(n) + ' 条（' + pctv + '）';
+      return '<button type="button" class="row-btn port-row" data-query="dst_port=' + port + '" title="' + esc(tip) + '" aria-label="' + esc('端口 ' + port + '，' + fmt(n) + ' 条，占比 ' + pctv + '，点击追加筛选') + '">' +
+        '<span class="port-mono">' + port + '</span>' +
+        '<span class="bar-track"><span class="bar-fill" style="width:' + w.toFixed(1) + '%;--bar-color:var(--sig-green)"></span></span>' +
+        '<span class="row-count mono">' + fmt(n) + '</span>' +
+        '<span class="port-pct mono">' + pctv + '</span>' +
+        '</button>';
+    }).join('');
+    $('#ports-foot').innerHTML = '<span>其他端口</span><span class="mono">' + fmt(d.ports.other) + '（' + pctStr(d.ports.other, total) + '）</span>';
+  }
+
+  /* ============================================================
+     渲染：最近高危告警
+     ============================================================ */
+  function renderRecent(d) {
+    var el = $('#recent-list');
+    if (d.empty) {
+      el.innerHTML = '<div class="empty-note" style="min-height:120px">' +
+        '<span class="en-led"><span class="led led-ok" aria-hidden="true"></span>监听中</span>' +
+        '<strong>窗口内没有高危告警</strong>' +
+        '<span>采集与入库管线正常；新的高危告警会出现在这里。</span>' +
+        '<div class="empty-actions">' +
+          '<button type="button" class="btn sm" data-nav-toast="/alerts">查看告警 Triage</button>' +
+          '<button type="button" class="btn sm" data-nav-toast="/rules">检查规则源</button>' +
+        '</div>' +
+        '</div>';
+      return;
+    }
+    el.innerHTML = d.recent.map(function (r) {
+      var aria = r.full + '，高危，' + r.zh + '，' + r.src + ' 到 ' + r.dst + '，' + r.typeZh + '，' + r.status + '，打开详情';
+      return '<button type="button" class="row-btn rc-row" data-recent="' + esc(r.zh) + '" title="打开详情" aria-label="' + esc(aria) + '">' +
+        '<span class="rc-time" title="' + esc(r.full) + '">' + esc(r.time) + '</span>' +
+        '<span class="rc-led" aria-hidden="true"><span class="led" style="--led-color:var(--sev1)"></span></span>' +
+        '<span class="rc-sig"><span class="sig-zh">' + esc(r.zh) + '</span><span class="sig-en" title="' + esc(r.en) + '">' + esc(r.en) + '</span></span>' +
+        '<span class="rc-ep" title="' + esc(r.src + ' → ' + r.dst) + '">' + esc(r.src) + ' → ' + esc(r.dst) + '</span>' +
+        '<span class="rc-type">' + esc(r.typeZh) + '</span>' +
+        '<span class="rc-state"><span class="led" style="--led-color:var(--st-' + r.st + ')" aria-hidden="true"></span>' + esc(r.status) + '</span>' +
+        '<span class="rc-go" aria-hidden="true">打开详情</span>' +
+        '</button>';
+    }).join('');
+  }
+
+  /* ============================================================
+     渲染：规则与情报源（不随场景/窗口变化）
+     ============================================================ */
+  function renderRules() {
+    $('#rules-kv').innerHTML =
+      '<div class="rk span2"><span class="rk-k">当前版本</span><span class="rk-v" title="' + RULES.version + '">' + RULES.version + '</span></div>' +
+      '<div class="rk"><span class="rk-k">规则数</span><span class="rk-v">' + fmt(RULES.ruleCount) + '</span></div>' +
+      '<div class="rk"><span class="rk-k">最近更新</span><span class="rk-v">' + RULES.lastUpdate + '</span></div>' +
+      '<div class="rk"><span class="rk-k">连续失败</span><span class="rk-v" style="color:var(--sig-green)">' + RULES.failures + '</span></div>' +
+      '<div class="rk"><span class="rk-k">下次调度</span><span class="rk-v" title="' + RULES.nextSchedule + '">' + RULES.nextSchedule + '</span></div>';
+    $('#rules-sources').innerHTML = RULES.sources.map(function (s) {
+      return '<li class="src-row">' +
+        '<span class="led led-ok" aria-hidden="true"></span>' +
+        '<span class="src-name" title="' + esc(s.name) + '">' + esc(s.name) + '</span>' +
+        '<span class="src-meta"><span class="src-state">正常</span><span class="src-count">' + fmt(s.count) + '</span></span>' +
+        '</li>';
+    }).join('');
+    $('#rules-next').textContent = '下次调度 ' + RULES.nextSchedule;
+  }
+
+  /* ============================================================
+     渲染：传感器与摄取健康
+     ============================================================ */
+  function renderSensor() {
+    var queuePct = (SENSOR.queueUsed / SENSOR.queueCap) * 100;
+    var cells = [
+      '<div class="s-cell"><span class="s-k">接口 ' + SENSOR.iface + '</span><span class="s-v"><span class="led led-ok" aria-hidden="true"></span>up <small>正常</small></span></div>',
+      '<div class="s-cell"><span class="s-k">捕获速率</span><span class="s-v">' + fmt(SENSOR.pps) + ' <small>pps</small></span></div>',
+      '<div class="s-cell"><span class="s-k">内核丢包</span><span class="s-v">' + fmt(SENSOR.drops) + ' <small>pkt</small></span></div>',
+      '<div class="s-cell"><span class="s-k">EVE 延迟</span><span class="s-v">' + SENSOR.eveLag.toFixed(1) + ' <small>s</small></span></div>',
+      '<div class="s-cell"><span class="s-k">入库队列</span><span class="s-v">' + fmt(SENSOR.queueUsed) + ' <small>/ ' + fmt(SENSOR.queueCap) + '</small></span>' +
+        '<div class="s-meter" aria-hidden="true"><span style="width:' + queuePct.toFixed(2) + '%"></span></div></div>',
+      '<div class="s-cell"><span class="s-k">最新事件</span><span class="s-v">' + SENSOR.lastEvent + '</span></div>',
+      '<div class="s-cell"><span class="s-k">存储 ' + SENSOR.diskPath + '</span><span class="s-v">' + SENSOR.diskPct.toFixed(1) + '%</span>' +
+        '<div class="s-meter" aria-hidden="true"><span style="width:' + SENSOR.diskPct.toFixed(1) + '%"></span></div></div>'
+    ];
+    /* Sparkline：近 60 分钟 EVE 延迟 */
+    var sw = 160, sh = 30, lo = 0.28, hi = 0.54;
+    var pts = SENSOR.spark.map(function (v, i) {
+      var x = (i / (SENSOR.spark.length - 1)) * sw;
+      var y = sh - ((v - lo) / (hi - lo)) * (sh - 4) - 2;
+      return { x: x, y: y };
+    });
+    var line = pts.map(function (p, i) { return (i === 0 ? 'M' : 'L') + p.x.toFixed(1) + ' ' + p.y.toFixed(1); }).join(' ');
+    var area = line + ' L ' + sw + ' ' + sh + ' L 0 ' + sh + ' Z';
+    var refY = sh - ((0.4 - lo) / (hi - lo)) * (sh - 4) - 2;
+    var minV = Math.min.apply(null, SENSOR.spark);
+    var maxV = Math.max.apply(null, SENSOR.spark);
+    var sparkLabel = '近 60 分钟 EVE 延迟折线，范围 ' + minV.toFixed(2) + ' 至 ' + maxV.toFixed(2) + ' 秒，最新 ' + SENSOR.spark[SENSOR.spark.length - 1].toFixed(2) + ' 秒';
+    cells.push(
+      '<div class="sensor-spark">' +
+        '<span class="s-k">EVE 延迟 · 近 60 分钟</span>' +
+        '<svg viewBox="0 0 160 30" preserveAspectRatio="none" role="img" aria-label="' + esc(sparkLabel) + '">' +
+          '<title>' + esc(sparkLabel) + '</title>' +
+          '<line class="spark-ref" x1="0" x2="160" y1="' + refY.toFixed(1) + '" y2="' + refY.toFixed(1) + '"/>' +
+          '<path class="spark-area" d="' + area + '"/>' +
+          '<path class="spark-line" d="' + line + '"/>' +
+        '</svg>' +
+        '<span class="s-k mono" style="text-align:right">' + minV.toFixed(2) + '–' + maxV.toFixed(2) + ' s · 0 丢包</span>' +
+      '</div>'
+    );
+    $('#sensor-grid').innerHTML = cells.join('');
+  }
+
+  /* ============================================================
+     主渲染
+     ============================================================ */
+  function render() {
+    document.body.dataset.dir = state.dir;
+    document.body.dataset.scene = state.scene;
+    document.body.dataset.window = state.win;
+    document.body.dataset.filtered = String(state.filtered);
+    var d = buildData(state.win, state.scene);
+    renderControls();
+    renderHeader(d);
+    renderKpi(d);
+    renderSev(d);
+    renderTrend(d);
+    renderSankey(d);
+    renderEventTypes(d);
+    renderTops(d);
+    renderTraffic(d);
+    renderAppLayer(d);
+    renderPorts(d);
+    renderRecent(d);
+    renderRules();
+    renderSensor();
+    syncURL();
+  }
+
+  /* ============================================================
+     交互事件
+     ============================================================ */
+  document.addEventListener('click', function (ev) {
+    var t = ev.target;
+    var dirBtn = t.closest ? t.closest('[data-set-dir]') : null;
+    if (dirBtn) {
+      state.dir = dirBtn.getAttribute('data-set-dir');
+      render();
+      toast('已切换到方向 ' + (state.dir === 'deck' ? 'A 深色甲板' : 'B 浅色仪器台'));
+      return;
+    }
+    var sceneBtn = t.closest ? t.closest('[data-set-scene]') : null;
+    if (sceneBtn) {
+      state.scene = sceneBtn.getAttribute('data-set-scene');
+      render();
+      toast(state.scene === 'empty' ? '已切换到空态场景（计数归零，规则源与传感器仍正常）' : '已切换到演示数据（合成示意）');
+      return;
+    }
+    var winBtn = t.closest ? t.closest('[data-set-window],[data-win]') : null;
+    if (winBtn) {
+      var w = winBtn.getAttribute('data-set-window') || winBtn.getAttribute('data-win');
+      state.win = w;
+      render();
+      return;
+    }
+    var fBtn = t.closest ? t.closest('[data-set-filtered]') : null;
+    if (fBtn) {
+      state.filtered = fBtn.getAttribute('data-set-filtered') === '1' ? 1 : 0;
+      if (state.filtered && state.chips.length === 0) {
+        state.chips = [
+          { k: 'event_type', v: 'network_attack' },
+          { k: 'dst_ip', v: '10.0.0.10' },
+          { k: 'dst_port', v: '443' }
+        ];
+      }
+      render();
+      toast(state.filtered ? '已显示筛选深链条（来自分享链接）' : '已隐藏筛选条，回到总览');
+      return;
+    }
+    var chipX = t.closest ? t.closest('.chip-x') : null;
+    if (chipX) {
+      var idx = Number(chipX.getAttribute('data-chip-index'));
+      var removed = state.chips.splice(idx, 1);
+      renderFilterBar();
+      toast('已移除筛选条件 ' + (removed[0] ? removed[0].k + '=' + removed[0].v : ''));
+      return;
+    }
+    if (t.closest && t.closest('#fb-reset')) {
+      state.chips = [
+        { k: 'event_type', v: 'network_attack' },
+        { k: 'dst_ip', v: '10.0.0.10' },
+        { k: 'dst_port', v: '443' }
+      ];
+      state.filtered = 0;
+      render();
+      toast('已清除筛选，回到总览');
+      return;
+    }
+    if (t.closest && t.closest('#btn-refresh')) {
+      var sec = parseInt(state.refresh.slice(6, 8), 10) + 1;
+      if (sec >= 60) sec = 0;
+      state.refresh = state.refresh.slice(0, 6) + pad2(sec);
+      $('#pb-refresh').textContent = state.refresh;
+      toast('已刷新（静态草图数据未变化）');
+      return;
+    }
+    var alertsLink = t.closest ? t.closest('[data-alerts-link]') : null;
+    if (alertsLink) {
+      ev.preventDefault();
+      var qs = state.filtered && state.chips.length ? '?' + state.chips.map(function (c) { return c.k + '=' + c.v; }).join('&') : '';
+      toast('将跳转 /alerts' + qs);
+      return;
+    }
+    var navLink = t.closest ? t.closest('[data-nav]') : null;
+    if (navLink) {
+      ev.preventDefault();
+      var dest = navLink.getAttribute('data-nav');
+      toast(dest === '/dashboard' ? '当前为「总览」静态草图' : '静态草图仅包含总览；实际跳转 ' + dest);
+      return;
+    }
+    var navToast = t.closest ? t.closest('[data-nav-toast]') : null;
+    if (navToast) {
+      ev.preventDefault();
+      toast('将跳转 ' + navToast.getAttribute('data-nav-toast') + '（草图演示）');
+      return;
+    }
+    var skNode = t.closest ? t.closest('.sk-node') : null;
+    if (skNode) {
+      toast('将带 ' + skNode.getAttribute('data-query') + ' 跳转 /alerts');
+      return;
+    }
+    var rowQuery = t.closest ? t.closest('[data-query]') : null;
+    if (rowQuery) {
+      toast('将带 ' + rowQuery.getAttribute('data-query') + ' 跳转 /alerts');
+      return;
+    }
+    var recent = t.closest ? t.closest('.rc-row') : null;
+    if (recent) {
+      toast('将打开告警详情：' + recent.getAttribute('data-recent') + '（草图演示）');
+      return;
+    }
+  });
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    var t = ev.target;
+    if (t && t.classList && t.classList.contains('sk-node')) {
+      ev.preventDefault();
+      t.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    }
+  });
+
+  $('#global-search-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    toast('草图为单页总览；统一检索在正式产品中跳转到事件 / 流量页');
+  });
+  $('#tb-logout').addEventListener('click', function () {
+    toast('草图中不执行退出登录');
+  });
+
+  /* 初始渲染 */
+  render();
+})();
+</script>
+</body>
+</html>
