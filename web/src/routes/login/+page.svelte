@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { loginErrorMessage, validateLoginForm } from '$lib/auth/login';
 	import { loginSession } from '$lib/auth/session';
+	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 
 	let username = $state('');
 	let password = $state('');
@@ -38,6 +39,9 @@
 </svelte:head>
 
 <div class="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-canvas px-4 py-8">
+	<div class="absolute top-3 right-3 z-10">
+		<ThemeToggle variant="page" />
+	</div>
 	<svg
 		class="pointer-events-none absolute inset-0 h-full w-full opacity-[0.35]"
 		aria-hidden="true"
@@ -78,7 +82,7 @@
 		<form method="post" class="panel space-y-4 border-t-2 border-t-primary p-5" onsubmit={handleSubmit}>
 			<div>
 				<h1 class="text-xl leading-7 font-semibold text-ink">登录</h1>
-				<p class="mt-0.5 text-xs text-ink-3">使用本地账号进入告警 triage。</p>
+				<p class="mt-0.5 text-xs text-ink-3">使用本地账号登录，进入监听总览。</p>
 			</div>
 
 			{#if errorMessage}

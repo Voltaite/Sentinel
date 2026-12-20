@@ -1,10 +1,21 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 	<head>
 		<meta charset="utf-8" />
 		<link rel="icon" href="%sveltekit.assets%/favicon.svg" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
-		<meta name="theme-color" content="#0B1219" />
+		<meta name="theme-color" content="#071019" />
+		<script>
+			(function () {
+				var theme = 'dark';
+				try {
+					if (localStorage.getItem('sentinel.theme.v1') === 'light') theme = 'light';
+				} catch (e) {}
+				document.documentElement.setAttribute('data-theme', theme);
+				var meta = document.querySelector('meta[name="theme-color"]');
+				if (meta) meta.setAttribute('content', theme === 'light' ? '#0B1219' : '#071019');
+			})();
+		</script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover" class="bg-canvas text-ink antialiased">

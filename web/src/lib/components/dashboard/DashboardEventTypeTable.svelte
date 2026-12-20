@@ -8,6 +8,7 @@
 		formatPercent
 	} from '$lib/dashboard/format';
 	import { isEventTypeActive } from '$lib/dashboard/links';
+	import { chartThemeStore } from '$lib/theme/theme';
 	import { formatNumber } from '$lib/utils/format';
 
 	interface Props {
@@ -59,7 +60,7 @@
 								item.event_type
 							)
 								? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
-								: 'hover:bg-[#F3FAF6]'}"
+								: 'hover:bg-row-hover'}"
 							aria-pressed={isActive(item.event_type)}
 							title="{isActive(item.event_type) ? '从 event_type 筛选移除' : '加入 event_type 筛选'}：{eventTypeLabel(
 								item.event_type
@@ -71,7 +72,7 @@
 								<span class="flex min-w-0 items-center gap-1.5">
 									<span
 										class="h-2 w-2 shrink-0"
-										style="background-color: {eventTypeColor(item.event_type)}"
+										style="background-color: {eventTypeColor(item.event_type, $chartThemeStore)}"
 									></span>
 									<span class="truncate font-medium text-ink sm:font-normal">
 										{eventTypeLabel(item.event_type)}

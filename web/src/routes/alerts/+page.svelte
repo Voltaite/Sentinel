@@ -1459,7 +1459,7 @@
 					<li
 						class="relative flex min-w-0 items-start gap-2 px-3 py-1.5 transition-colors duration-150 md:min-h-11 md:items-center {selected
 							? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
-							: 'hover:bg-[#F3FAF6]'}"
+							: 'hover:bg-row-hover'}"
 					>
 						<span
 							aria-hidden="true"

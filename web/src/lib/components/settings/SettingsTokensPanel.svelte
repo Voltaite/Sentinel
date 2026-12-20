@@ -371,7 +371,7 @@
 			<ul class="mt-3 divide-y divide-line overflow-hidden border border-line">
 				{#each tokens as token (token.id)}
 					{@const scopeMeta = tokenScopeMeta(token.scope)}
-					<li class="min-w-0 px-3 py-2.5 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6]">
+					<li class="min-w-0 px-3 py-2.5 text-[12px] transition-colors duration-150 hover:bg-row-hover">
 						<div class="flex flex-wrap items-start justify-between gap-2">
 							<div class="min-w-0">
 								<div class="flex flex-wrap items-center gap-1.5">

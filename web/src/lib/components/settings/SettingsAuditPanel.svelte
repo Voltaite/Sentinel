@@ -269,7 +269,7 @@
 				{#each items as item (item.id)}
 					{@const resultMeta = auditResultMeta(item.result)}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] lg:min-h-10 lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-start lg:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover lg:min-h-10 lg:grid-cols-[140px_minmax(0,0.9fr)_minmax(0,1.2fr)_minmax(0,1.1fr)_86px_minmax(0,0.8fr)_minmax(0,0.9fr)] lg:items-start lg:gap-2"
 					>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
 							<span class="block text-[11px] text-ink-3 lg:hidden">时间</span>

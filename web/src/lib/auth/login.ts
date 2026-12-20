@@ -1,7 +1,7 @@
 import { ApiError } from '../api/client';
 
 /** Default landing page after a successful login or when visiting /login signed in. */
-export const DEFAULT_LANDING = '/alerts';
+export const DEFAULT_LANDING = '/dashboard';
 
 /** Basic client-side validation of the login form; returns a message or null. */
 export function validateLoginForm(username: string, password: string): string | null {

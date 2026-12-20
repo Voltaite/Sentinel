@@ -63,7 +63,7 @@ const STATE_CHUNK_SIZE: usize = 1000;
 /// Hard cap on ClickHouse state-join chunks per request.
 const MAX_STATE_CHUNKS: usize = 5;
 /// Hard cap on non-`open` triage state rows joined into ClickHouse.
-const MAX_STATE_IDS: usize = STATE_CHUNK_SIZE * MAX_STATE_CHUNKS;
+pub(crate) const MAX_STATE_IDS: usize = STATE_CHUNK_SIZE * MAX_STATE_CHUNKS;
 /// Default dashboard window when `from`/`to` are omitted.
 const DEFAULT_WINDOW_HOURS: i64 = 24;
 /// Maximum accepted dashboard window span.
@@ -77,7 +77,7 @@ const TARGET_BUCKETS: i64 = 60;
 /// Triage states in the order the workbench reports them.
 const STATUSES: [&str; 4] = ["open", "acknowledged", "closed", "false_positive"];
 /// `severity` value that means high in Suricata (1 = high).
-const HIGH_SEVERITY: u8 = 1;
+pub(crate) const HIGH_SEVERITY: u8 = 1;
 
 // --- response schemas -----------------------------------------------------
 
@@ -286,7 +286,7 @@ struct SummaryRow {
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
-struct SourceRow {
+pub(crate) struct SourceRow {
     src_ip: String,
     alert_count: u64,
     high_count: u64,
@@ -295,7 +295,7 @@ struct SourceRow {
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
-struct TargetRow {
+pub(crate) struct TargetRow {
     dst_ip: String,
     dst_port: u16,
     alert_count: u64,
@@ -324,7 +324,7 @@ struct TrendRow {
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
-struct SankeyRelationRow {
+pub(crate) struct SankeyRelationRow {
     src_ip: String,
     event_type: String,
     dst_ip: String,
@@ -433,52 +433,10 @@ async fn run_dashboard(
         load_non_open_states(state.auth.pool(), MAX_STATE_IDS).await?;
 
     // 3. Top threat sources.
-    let source_sql = format!(
-        "SELECT toString(src_ip) AS src_ip, count() AS alert_count, \
-         countIf(severity = {HIGH_SEVERITY}) AS high_count, max(ts) AS last_seen \
-         FROM alerts{base_where} GROUP BY src_ip \
-         ORDER BY alert_count DESC, src_ip ASC LIMIT 10"
-    );
-    let source_query = bind_all(state.store.client().query(&source_sql), binds.clone());
-    let source_rows = dashboard_ch("failed to query dashboard top sources", async move {
-        source_query.fetch_all::<SourceRow>().await
-    })
-    .await?;
-    let top_sources = source_rows
-        .into_iter()
-        .map(|row| SourceRankItem {
-            src_ip: display_ip(&row.src_ip),
-            alert_count: row.alert_count,
-            high_count: row.high_count,
-            last_seen: rfc3339(row.last_seen),
-        })
-        .collect();
+    let top_sources = query_top_sources(state, &conditions, &binds).await?;
 
     // 4. Top victim targets, with the asset group resolved from assets.
-    let target_sql = format!(
-        "SELECT toString(dest_ip) AS dst_ip, dest_port AS dst_port, \
-         count() AS alert_count, any(dst_asset) AS dst_asset_name \
-         FROM alerts{base_where} GROUP BY dest_ip, dest_port \
-         ORDER BY alert_count DESC, dst_ip ASC, dst_port ASC LIMIT 10"
-    );
-    let target_query = bind_all(state.store.client().query(&target_sql), binds.clone());
-    let target_rows = dashboard_ch("failed to query dashboard top targets", async move {
-        target_query.fetch_all::<TargetRow>().await
-    })
-    .await?;
-    let top_targets = target_rows
-        .into_iter()
-        .map(|row| {
-            let dst_ip = display_ip(&row.dst_ip);
-            let asset_group = assets.lookup(&dst_ip, &row.dst_asset_name);
-            TargetRankItem {
-                dst_ip,
-                dst_port: row.dst_port,
-                asset_group,
-                alert_count: row.alert_count,
-            }
-        })
-        .collect();
+    let top_targets = query_top_targets(state, &conditions, &binds, &assets).await?;
 
     // 5. Event type distribution for the current window.
     let event_type_sql = format!(
@@ -518,36 +476,10 @@ async fn run_dashboard(
 
     // 7. Cross-store triage join: ClickHouse only looks up the capped set of
     //    non-open alert ids, in at most `MAX_STATE_CHUNKS` chunks.
-    let mut non_open_counts: HashMap<String, u64> = HashMap::new();
-    let mut handled_by_type: HashMap<String, u64> = HashMap::new();
-    let mut state_ids: Vec<String> = status_by_alert.keys().cloned().collect();
-    state_ids.sort();
-    for chunk in state_ids.chunks(STATE_CHUNK_SIZE).take(MAX_STATE_CHUNKS) {
-        let mut chunk_conditions = conditions.clone();
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-        chunk_conditions.push(format!("toString(alert_id) IN ({placeholders})"));
-        let mut chunk_binds = binds.clone();
-        for alert_id in chunk {
-            chunk_binds.push(Bind::Text(alert_id.clone()));
-        }
-        let sql = format!(
-            "SELECT toString(alert_id) AS alert_id_text, event_type, \
-             count() AS alert_count FROM alerts{} GROUP BY alert_id, event_type",
-            where_clause(&chunk_conditions)
-        );
-        let query = bind_all(state.store.client().query(&sql), chunk_binds);
-        let rows = dashboard_ch("failed to query dashboard triage counts", async move {
-            query.fetch_all::<StateTypeRow>().await
-        })
-        .await?;
-        for row in rows {
-            let Some(status) = status_by_alert.get(&row.alert_id_text) else {
-                continue;
-            };
-            *non_open_counts.entry(status.clone()).or_insert(0) += row.alert_count;
-            *handled_by_type.entry(row.event_type).or_insert(0) += row.alert_count;
-        }
-    }
+    let TriageCounts {
+        non_open: non_open_counts,
+        handled_by_type,
+    } = count_triage_rows(state, &conditions, &binds, &status_by_alert).await?;
 
     // 8. Trend: one ClickHouse group by the chosen bucket size.
     let trend_sql = format!(
@@ -583,71 +515,14 @@ async fn run_dashboard(
     .await?;
     let recent_events = recent_rows
         .into_iter()
-        .map(|row| {
-            let item = row.into_item(&state.labels);
-            let status = status_by_alert
-                .get(&item.alert_id.to_string())
-                .cloned()
-                .unwrap_or_else(|| "open".to_owned());
-            RecentEvent {
-                alert_id: item.alert_id,
-                ts: item.ts,
-                signature: item.signature,
-                signature_zh: item.signature_zh,
-                src_ip: item.src_ip,
-                src_port: item.src_port,
-                dst_ip: item.dest_ip,
-                dst_port: item.dest_port,
-                proto: item.proto,
-                event_type: item.event_type,
-                severity: item.severity,
-                status,
-            }
-        })
+        .map(|row| build_recent_event(row, &status_by_alert, &state.labels))
         .collect();
 
     // 10. Sankey top relations (one extra row detects truncation).
-    let sankey_sql = format!(
-        "SELECT toString(src_ip) AS src_ip, event_type, toString(dest_ip) AS dst_ip, \
-         dest_port, count() AS alert_count, any(dst_asset) AS dst_asset_name \
-         FROM alerts{base_where} GROUP BY src_ip, event_type, dest_ip, dest_port \
-         ORDER BY alert_count DESC, src_ip ASC, event_type ASC, dst_ip ASC, dest_port ASC \
-         LIMIT {SANKEY_QUERY_LIMIT}"
-    );
-    let sankey_query = bind_all(state.store.client().query(&sankey_sql), binds.clone());
-    let sankey_rows = dashboard_ch("failed to query dashboard sankey", async move {
-        sankey_query.fetch_all::<SankeyRelationRow>().await
-    })
-    .await?;
-    let sankey = build_sankey(sankey_rows, &assets);
+    let sankey = query_sankey(state, &conditions, &binds, &assets).await?;
 
     // 11. Assemble response.
-    let status_value = |status: &str| non_open_counts.get(status).copied().unwrap_or(0);
-    let acknowledged = status_value("acknowledged");
-    let closed = status_value("closed");
-    let false_positive = status_value("false_positive");
-    let non_open = acknowledged
-        .saturating_add(closed)
-        .saturating_add(false_positive);
-    let open = summary.total.saturating_sub(non_open);
-    let status_counts = vec![
-        StatusCount {
-            status: STATUSES[0].to_owned(),
-            count: open,
-        },
-        StatusCount {
-            status: STATUSES[1].to_owned(),
-            count: acknowledged,
-        },
-        StatusCount {
-            status: STATUSES[2].to_owned(),
-            count: closed,
-        },
-        StatusCount {
-            status: STATUSES[3].to_owned(),
-            count: false_positive,
-        },
-    ];
+    let (status_counts, open) = build_status_counts(summary.total, &non_open_counts);
 
     let event_types = event_type_rows
         .into_iter()
@@ -712,7 +587,7 @@ async fn run_dashboard(
 /// Map a ClickHouse error to the API envelope. The whole request runs under
 /// one `operation_timeout_ms` budget, so transport failures and the outer
 /// timeout both become the fixed 503 message.
-async fn dashboard_ch<T>(
+pub(crate) async fn dashboard_ch<T>(
     what: &str,
     work: impl Future<Output = Result<T, clickhouse::error::Error>>,
 ) -> Result<T, ApiError> {
@@ -732,12 +607,212 @@ async fn dashboard_ch<T>(
     }
 }
 
-fn where_clause(conditions: &[String]) -> String {
+pub(crate) fn where_clause(conditions: &[String]) -> String {
     if conditions.is_empty() {
         String::new()
     } else {
         format!(" WHERE {}", conditions.join(" AND "))
     }
+}
+
+/// Cross-store triage counts for the current conditions.
+pub(crate) struct TriageCounts {
+    /// Alert rows per non-`open` triage status (ClickHouse row counts).
+    pub(crate) non_open: HashMap<String, u64>,
+    /// Alert rows per `event_type` that have any non-`open` triage status.
+    pub(crate) handled_by_type: HashMap<String, u64>,
+}
+
+/// Cross-store triage join: ClickHouse only looks up the capped set of
+/// non-open alert ids, in at most `MAX_STATE_CHUNKS` chunks.
+pub(crate) async fn count_triage_rows(
+    state: &AppState,
+    conditions: &[String],
+    binds: &[Bind],
+    status_by_alert: &HashMap<String, String>,
+) -> Result<TriageCounts, ApiError> {
+    let mut non_open_counts: HashMap<String, u64> = HashMap::new();
+    let mut handled_by_type: HashMap<String, u64> = HashMap::new();
+    let mut state_ids: Vec<String> = status_by_alert.keys().cloned().collect();
+    state_ids.sort();
+    for chunk in state_ids.chunks(STATE_CHUNK_SIZE).take(MAX_STATE_CHUNKS) {
+        let mut chunk_conditions = conditions.to_vec();
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        chunk_conditions.push(format!("toString(alert_id) IN ({placeholders})"));
+        let mut chunk_binds = binds.to_vec();
+        for alert_id in chunk {
+            chunk_binds.push(Bind::Text(alert_id.clone()));
+        }
+        let sql = format!(
+            "SELECT toString(alert_id) AS alert_id_text, event_type, \
+             count() AS alert_count FROM alerts{} GROUP BY alert_id, event_type",
+            where_clause(&chunk_conditions)
+        );
+        let query = bind_all(state.store.client().query(&sql), chunk_binds);
+        let rows = dashboard_ch("failed to query dashboard triage counts", async move {
+            query.fetch_all::<StateTypeRow>().await
+        })
+        .await?;
+        for row in rows {
+            let Some(status) = status_by_alert.get(&row.alert_id_text) else {
+                continue;
+            };
+            *non_open_counts.entry(status.clone()).or_insert(0) += row.alert_count;
+            *handled_by_type.entry(row.event_type).or_insert(0) += row.alert_count;
+        }
+    }
+    Ok(TriageCounts {
+        non_open: non_open_counts,
+        handled_by_type,
+    })
+}
+
+/// Four triage status rows (`open`, `acknowledged`, `closed`,
+/// `false_positive`) plus the open count.
+pub(crate) fn build_status_counts(
+    total: u64,
+    non_open_counts: &HashMap<String, u64>,
+) -> (Vec<StatusCount>, u64) {
+    let status_value = |status: &str| non_open_counts.get(status).copied().unwrap_or(0);
+    let acknowledged = status_value("acknowledged");
+    let closed = status_value("closed");
+    let false_positive = status_value("false_positive");
+    let non_open = acknowledged
+        .saturating_add(closed)
+        .saturating_add(false_positive);
+    let open = total.saturating_sub(non_open);
+    let status_counts = vec![
+        StatusCount {
+            status: STATUSES[0].to_owned(),
+            count: open,
+        },
+        StatusCount {
+            status: STATUSES[1].to_owned(),
+            count: acknowledged,
+        },
+        StatusCount {
+            status: STATUSES[2].to_owned(),
+            count: closed,
+        },
+        StatusCount {
+            status: STATUSES[3].to_owned(),
+            count: false_positive,
+        },
+    ];
+    (status_counts, open)
+}
+
+/// Map one alert row to the recent-event shape, merging its triage status.
+pub(crate) fn build_recent_event(
+    row: AlertRow,
+    status_by_alert: &HashMap<String, String>,
+    labels: &crate::labels::SignatureLabels,
+) -> RecentEvent {
+    let item = row.into_item(labels);
+    let status = status_by_alert
+        .get(&item.alert_id.to_string())
+        .cloned()
+        .unwrap_or_else(|| "open".to_owned());
+    RecentEvent {
+        alert_id: item.alert_id,
+        ts: item.ts,
+        signature: item.signature,
+        signature_zh: item.signature_zh,
+        src_ip: item.src_ip,
+        src_port: item.src_port,
+        dst_ip: item.dest_ip,
+        dst_port: item.dest_port,
+        proto: item.proto,
+        event_type: item.event_type,
+        severity: item.severity,
+        status,
+    }
+}
+
+/// Top 10 threat sources for the given conditions.
+pub(crate) async fn query_top_sources(
+    state: &AppState,
+    conditions: &[String],
+    binds: &[Bind],
+) -> Result<Vec<SourceRankItem>, ApiError> {
+    let source_sql = format!(
+        "SELECT toString(src_ip) AS src_ip, count() AS alert_count, \
+         countIf(severity = {HIGH_SEVERITY}) AS high_count, max(ts) AS last_seen \
+         FROM alerts{} GROUP BY src_ip \
+         ORDER BY alert_count DESC, src_ip ASC LIMIT 10",
+        where_clause(conditions)
+    );
+    let source_query = bind_all(state.store.client().query(&source_sql), binds.to_vec());
+    let source_rows = dashboard_ch("failed to query dashboard top sources", async move {
+        source_query.fetch_all::<SourceRow>().await
+    })
+    .await?;
+    Ok(source_rows
+        .into_iter()
+        .map(|row| SourceRankItem {
+            src_ip: display_ip(&row.src_ip),
+            alert_count: row.alert_count,
+            high_count: row.high_count,
+            last_seen: rfc3339(row.last_seen),
+        })
+        .collect())
+}
+
+/// Top 10 victim targets with the asset group resolved from the asset table.
+pub(crate) async fn query_top_targets(
+    state: &AppState,
+    conditions: &[String],
+    binds: &[Bind],
+    assets: &AssetGroups,
+) -> Result<Vec<TargetRankItem>, ApiError> {
+    let target_sql = format!(
+        "SELECT toString(dest_ip) AS dst_ip, dest_port AS dst_port, \
+         count() AS alert_count, any(dst_asset) AS dst_asset_name \
+         FROM alerts{} GROUP BY dest_ip, dest_port \
+         ORDER BY alert_count DESC, dst_ip ASC, dst_port ASC LIMIT 10",
+        where_clause(conditions)
+    );
+    let target_query = bind_all(state.store.client().query(&target_sql), binds.to_vec());
+    let target_rows = dashboard_ch("failed to query dashboard top targets", async move {
+        target_query.fetch_all::<TargetRow>().await
+    })
+    .await?;
+    Ok(target_rows
+        .into_iter()
+        .map(|row| {
+            let dst_ip = display_ip(&row.dst_ip);
+            let asset_group = assets.lookup(&dst_ip, &row.dst_asset_name);
+            TargetRankItem {
+                dst_ip,
+                dst_port: row.dst_port,
+                asset_group,
+                alert_count: row.alert_count,
+            }
+        })
+        .collect())
+}
+
+/// Sankey top relations (one extra row detects truncation).
+pub(crate) async fn query_sankey(
+    state: &AppState,
+    conditions: &[String],
+    binds: &[Bind],
+    assets: &AssetGroups,
+) -> Result<SankeyData, ApiError> {
+    let sankey_sql = format!(
+        "SELECT toString(src_ip) AS src_ip, event_type, toString(dest_ip) AS dst_ip, \
+         dest_port, count() AS alert_count, any(dst_asset) AS dst_asset_name \
+         FROM alerts{} GROUP BY src_ip, event_type, dest_ip, dest_port \
+         ORDER BY alert_count DESC, src_ip ASC, event_type ASC, dst_ip ASC, dest_port ASC \
+         LIMIT {SANKEY_QUERY_LIMIT}",
+        where_clause(conditions)
+    );
+    let sankey_query = bind_all(state.store.client().query(&sankey_sql), binds.to_vec());
+    let sankey_rows = dashboard_ch("failed to query dashboard sankey", async move {
+        sankey_query.fetch_all::<SankeyRelationRow>().await
+    })
+    .await?;
+    Ok(build_sankey(sankey_rows, assets))
 }
 
 /// Effective dashboard window and its comparison window.
@@ -750,7 +825,7 @@ struct WindowRange {
     bucket_seconds: u32,
 }
 
-fn utc_now_micros() -> DateTime<Utc> {
+pub(crate) fn utc_now_micros() -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap_or_else(Utc::now)
 }
 
@@ -796,7 +871,11 @@ fn resolve_window(
 }
 
 /// Number of epoch-aligned trend buckets touched by `[from, to)`.
-fn trend_bucket_count(from: DateTime<Utc>, to: DateTime<Utc>, bucket_seconds: u32) -> usize {
+pub(crate) fn trend_bucket_count(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    bucket_seconds: u32,
+) -> usize {
     let bucket_micros = i128::from(bucket_seconds) * 1_000_000;
     if bucket_micros <= 0 {
         return 0;
@@ -814,14 +893,14 @@ fn trend_bucket_count(from: DateTime<Utc>, to: DateTime<Utc>, bucket_seconds: u3
 
 /// Current asset table lookup for destination groups and `asset_group`
 /// filter resolution.
-struct AssetGroups {
+pub(crate) struct AssetGroups {
     service: Arc<AssetService>,
     by_name: HashMap<String, String>,
     assets: Vec<Asset>,
 }
 
 impl AssetGroups {
-    async fn load(state: &AppState) -> Result<Self, ApiError> {
+    pub(crate) async fn load(state: &AppState) -> Result<Self, ApiError> {
         let service = AssetService::load(state.auth.pool().clone())
             .await
             .map_err(|err| ApiError::internal("failed to load assets", &err))?;
@@ -842,7 +921,7 @@ impl AssetGroups {
 
     /// Longest-prefix lookup on the destination address, then the enriched
     /// `dst_asset` name. Both come from the asset table; no match is empty.
-    fn lookup(&self, ip: &str, asset_name: &str) -> String {
+    pub(crate) fn lookup(&self, ip: &str, asset_name: &str) -> String {
         if let Ok(address) = ip.parse::<IpAddr>()
             && let Some(hit) = self.service.lookup(address)
         {
@@ -859,7 +938,7 @@ impl AssetGroups {
 
 /// Read at most `limit` non-`open` triage states, newest `updated_at` first.
 /// Returns `truncated = true` when an additional row exists.
-async fn load_non_open_states(
+pub(crate) async fn load_non_open_states(
     pool: &sqlx::SqlitePool,
     limit: usize,
 ) -> Result<(HashMap<String, String>, bool), ApiError> {
@@ -947,11 +1026,11 @@ fn build_trend(
     trend
 }
 
-fn build_sankey(rows: Vec<SankeyRelationRow>, assets: &AssetGroups) -> SankeyData {
+pub(crate) fn build_sankey(rows: Vec<SankeyRelationRow>, assets: &AssetGroups) -> SankeyData {
     build_sankey_with(rows, |ip, asset_name| assets.lookup(ip, asset_name))
 }
 
-fn build_sankey_with<F>(mut rows: Vec<SankeyRelationRow>, resolve_group: F) -> SankeyData
+pub(crate) fn build_sankey_with<F>(mut rows: Vec<SankeyRelationRow>, resolve_group: F) -> SankeyData
 where
     F: Fn(&str, &str) -> String,
 {

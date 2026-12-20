@@ -338,7 +338,7 @@
 								class="w-full px-3 py-2 text-left text-[12px] transition-colors duration-150 {selectedVersion ===
 								item.version
 									? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
-									: 'hover:bg-[#F3FAF6]'}"
+									: 'hover:bg-row-hover'}"
 								onclick={() => selectVersion(item.version)}
 								aria-pressed={selectedVersion === item.version}
 							>

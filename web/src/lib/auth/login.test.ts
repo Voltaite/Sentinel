@@ -24,14 +24,14 @@ describe('sanitizeRedirect', () => {
 		expect(sanitizeRedirect('/alerts?severity=1')).toBe('/alerts?severity=1');
 	});
 
-	it('falls back to /alerts when missing or unsafe', () => {
-		expect(sanitizeRedirect(null)).toBe('/alerts');
-		expect(sanitizeRedirect('')).toBe('/alerts');
-		expect(sanitizeRedirect('/login')).toBe('/alerts');
-		expect(sanitizeRedirect('/login?redirectTo=/alerts')).toBe('/alerts');
-		expect(sanitizeRedirect('//evil.example/alerts')).toBe('/alerts');
-		expect(sanitizeRedirect('https://evil.example/alerts')).toBe('/alerts');
-		expect(sanitizeRedirect('/alerts\r\nSet-Cookie: x')).toBe('/alerts');
+	it('falls back to /dashboard when missing or unsafe', () => {
+		expect(sanitizeRedirect(null)).toBe('/dashboard');
+		expect(sanitizeRedirect('')).toBe('/dashboard');
+		expect(sanitizeRedirect('/login')).toBe('/dashboard');
+		expect(sanitizeRedirect('/login?redirectTo=/alerts')).toBe('/dashboard');
+		expect(sanitizeRedirect('//evil.example/alerts')).toBe('/dashboard');
+		expect(sanitizeRedirect('https://evil.example/alerts')).toBe('/dashboard');
+		expect(sanitizeRedirect('/alerts\r\nSet-Cookie: x')).toBe('/dashboard');
 	});
 });
 

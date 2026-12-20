@@ -12,20 +12,31 @@ import {
 	eventTypeTokens,
 	filterFromSankeyNode,
 	isEventTypeActive,
+	isUngroupedSankeyNode,
 	withAssetGroupFilter,
+	withDestPortFilter,
 	withEventTypeFilter,
 	withSankeyNodeFilter,
+	withSignatureFilter,
 	withSourceFilter,
 	withTargetFilter
 } from './links';
 import {
 	DASHBOARD_TIME_PRESETS,
 	buildDashboardQuery,
+	buildDashboardWindowQuery,
+	dashboardFilterKey,
 	decideDashboardUrlSync,
+	hasExplicitDashboardRange,
 	parseDashboardFilters,
+	parseDashboardSearch,
+	parseOverviewWindow,
 	presetFrom,
 	serializeDashboardFilters,
-	validateDashboardQueryString
+	serializeDashboardSearch,
+	serializeOverviewWindow,
+	validateDashboardQueryString,
+	windowPresetRange
 } from './params';
 
 describe('dashboard filter parameter reuse', () => {
@@ -263,6 +274,12 @@ describe('dashboard click filters and alert links', () => {
 			asset_group: 'dmz'
 		});
 		expect(filterFromSankeyNode({ kind: 'asset_group', id: 'group:__ungrouped__' })).toBeNull();
+		expect(isUngroupedSankeyNode({ kind: 'asset_group', id: 'group:__ungrouped__' })).toBe(true);
+		expect(isUngroupedSankeyNode({ kind: 'asset_group', id: 'group:未分组' })).toBe(false);
+		expect(isUngroupedSankeyNode({ kind: 'source', id: 'group:__ungrouped__' })).toBe(false);
+		expect(filterFromSankeyNode({ kind: 'asset_group', id: 'group:未分组' })).toEqual({
+			asset_group: '未分组'
+		});
 		expect(filterFromSankeyNode({ kind: 'event_type', id: 'type:scan_probe' })).toBeNull();
 		expect(filterFromSankeyNode({ kind: 'target', id: 'target:10.0.0.5:bad' })).toBeNull();
 
@@ -321,5 +338,139 @@ describe('dashboard click filters and alert links', () => {
 		expect(params.get('dst_ip')).toBe('2001:db8::10');
 		expect(params.get('dst_port')).toBe('443');
 		expect(params.get('asset_group')).toBe('dmz');
+	});
+});
+
+describe('dashboard window parameter coexistence', () => {
+	it('parses window alongside legacy alert filters', () => {
+		const state = parseDashboardSearch('window=7d&event_type=scan_probe&severity=1%2C3&dst_port=443');
+		expect(state.window).toBe('7d');
+		expect(state.mode).toBe('filtered');
+		expect(state.validationError).toBeNull();
+		expect(state.filters.event_type).toBe('scan_probe');
+		expect(state.filters.severity).toEqual([1, 3]);
+		expect(state.filters.dst_port).toBe('443');
+	});
+
+	it('defaults window to 24h and opens the overview for a window-only URL', () => {
+		expect(parseDashboardSearch('').window).toBe('24h');
+		expect(parseDashboardSearch('').mode).toBe('overview');
+		expect(parseDashboardSearch('window=1h')).toMatchObject({
+			window: '1h',
+			mode: 'overview',
+			validationError: null
+		});
+		expect(parseDashboardSearch('window=bogus').window).toBe('24h');
+	});
+
+	it('reports invalid filters and keeps them in filtered mode', () => {
+		const invalid = parseDashboardSearch('window=1h&severity=abc');
+		expect(invalid.mode).toBe('filtered');
+		expect(invalid.window).toBe('1h');
+		expect(invalid.validationError).toContain('严重级别');
+	});
+
+	it('round-trips filters and window; default 24h is omitted from the URL', () => {
+		const filters = parseDashboardFilters('event_type=scan_probe&sensor_id=sensor-a');
+		expect(serializeDashboardSearch(filters, '24h').toString()).toBe(
+			'sensor_id=sensor-a&event_type=scan_probe'
+		);
+		const withWindow = serializeDashboardSearch(filters, '7d');
+		expect(withWindow.get('window')).toBe('7d');
+		expect(withWindow.get('event_type')).toBe('scan_probe');
+		expect(withWindow.get('sensor_id')).toBe('sensor-a');
+		expect(serializeOverviewWindow('24h')).toBeNull();
+		expect(parseOverviewWindow('1h')).toBe('1h');
+	});
+});
+
+describe('overview click filters', () => {
+	it('sets signature_id and dst_port filters without dropping other conditions', () => {
+		const base = { ...emptyAlertFilters(), event_type: 'scan_probe', severity: [1] };
+		const bySignature = withSignatureFilter(base, 2001);
+		expect(bySignature.signature_id).toBe('2001');
+		expect(bySignature.event_type).toBe('scan_probe');
+		expect(base.signature_id).toBe('');
+
+		const byPort = withDestPortFilter(bySignature, 443);
+		expect(byPort.dst_port).toBe('443');
+		expect(byPort.signature_id).toBe('2001');
+		expect(withDestPortFilter(bySignature, '0').dst_port).toBe('0');
+		expect(withDestPortFilter(bySignature, '65535').dst_port).toBe('65535');
+		expect(withDestPortFilter(bySignature, '70000').dst_port).toBe('');
+		expect(withDestPortFilter(bySignature, 'abc').dst_port).toBe('');
+		expect(withDestPortFilter(bySignature, '').dst_port).toBe('');
+	});
+});
+
+describe('filtered view window semantics', () => {
+	const now = Date.parse('2026-12-20T12:00:00.000Z');
+
+	it('maps 1h / 24h / 7d presets to exact RFC 3339 ranges', () => {
+		for (const [preset, hours] of [
+			['1h', 1],
+			['24h', 24],
+			['7d', 24 * 7]
+		] as const) {
+			const range = windowPresetRange(preset, now);
+			expect(range.to).toBe('2026-12-20T12:00:00.000Z');
+			expect(Date.parse(range.to) - Date.parse(range.from)).toBe(hours * 3_600_000);
+			expect(range.from).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+		}
+	});
+
+	it('derives from/to from the preset when the URL has no explicit range', () => {
+		const filters = {
+			...emptyAlertFilters(),
+			event_type: 'network_attack',
+			signature_id: '2001',
+			status: 'open'
+		};
+		expect(hasExplicitDashboardRange(filters)).toBe(false);
+		const sevenDay = buildDashboardWindowQuery(filters, '7d', now);
+		expect(sevenDay).toEqual({
+			event_type: 'network_attack',
+			signature_id: '2001',
+			from: '2026-12-13T12:00:00.000Z',
+			to: '2026-12-20T12:00:00.000Z'
+		});
+		expect(sevenDay).not.toHaveProperty('status');
+
+		const oneHour = buildDashboardWindowQuery(emptyAlertFilters(), '1h', now);
+		expect(oneHour.from).toBe('2026-12-20T11:00:00.000Z');
+		expect(oneHour.to).toBe('2026-12-20T12:00:00.000Z');
+	});
+
+	it('keeps explicit from/to ahead of the window preset', () => {
+		const explicit = {
+			...emptyAlertFilters(),
+			from: '2026-12-01T00:00:00Z',
+			to: '2026-12-02T00:00:00Z',
+			event_type: 'scan_probe'
+		};
+		expect(hasExplicitDashboardRange(explicit)).toBe(true);
+		const query = buildDashboardWindowQuery(explicit, '1h', now);
+		expect(query).toEqual({
+			from: '2026-12-01T00:00:00Z',
+			to: '2026-12-02T00:00:00Z',
+			event_type: 'scan_probe'
+		});
+
+		const onlyFrom = { ...emptyAlertFilters(), from: '2026-12-01T00:00:00Z' };
+		expect(hasExplicitDashboardRange(onlyFrom)).toBe(true);
+		expect(buildDashboardWindowQuery(onlyFrom, '7d', now)).toEqual({
+			from: '2026-12-01T00:00:00Z'
+		});
+	});
+
+	it('includes the preset, filters and explicit from/to in the reload key', () => {
+		const filters = { ...emptyAlertFilters(), event_type: 'scan_probe' };
+		const base = dashboardFilterKey(filters, '24h');
+		expect(dashboardFilterKey({ ...filters }, '24h')).toBe(base);
+		expect(dashboardFilterKey(filters, '7d')).not.toBe(base);
+		expect(
+			dashboardFilterKey({ ...filters, from: '2026-12-19T00:00:00Z' }, '24h')
+		).not.toBe(base);
+		expect(dashboardFilterKey({ ...filters, src_ip: '10.0.0.5' }, '24h')).not.toBe(base);
 	});
 });

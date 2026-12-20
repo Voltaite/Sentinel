@@ -110,6 +110,82 @@
   校验/安全提示（NTP 无认证、只使用可信源、限制 UDP 123 出向）、主机生效方式与
   状态含义、错误码/降级/审计/限流/超时/一致性补偿、卸载清理、升级补齐与回滚、
   已知边界。
+### 总览页、默认落地与全站深色主题
+
+- 新增只读聚合接口 `GET /api/v1/overview?window=1h|24h|7d`（默认 `24h`；只接受
+  `window` 严格枚举 `1h`/`24h`/`7d`，精确匹配不 trim 不做大小写折叠，非法值或
+  重复 `window` 返回 400 `invalid_argument` `field=window`，`from`/`to` 与其他
+  参数被忽略；未认证 401，所有已登录角色可读；ClickHouse 不可用/超时 503
+  `clickhouse is unavailable`；告警/流量/应用层三组查询 `tokio::join!` 并发并
+  共用 `operation_timeout_ms` 预算；三个固定 preset 槽互不驱逐。同一 preset 的
+  并发 miss 共享一次 in-flight 装载，所有等待者收到同一结果（成功、错误或空结果
+  都会共享一次）；装载结束即清除 in-flight，错误/空结果不持久缓存，下一次请求可
+  重试；只有非空成功结果从装载完成时刻起缓存 30s。每个请求的 `query_timeout`
+  覆盖等待加加载全过程；发起请求被取消或超时时，守卫立即清除 in-flight 并以固定
+  503 `clickhouse is unavailable` 唤醒等待者（不挂起、不缓存）；不同 preset 的槽位
+  独立、互不阻塞、互不驱逐。共享错误仍映射：503 固定文案，其它 500
+  `internal server error`（500 路径等待请求可能各自记录一次日志））。返回窗口内告警级别分布/趋势/Top 签名/事件类型/来源/
+  目标/目的端口/最近高危/Sankey、流量与协议 Top、DNS/TLS/HTTP 计数与 Top；
+  Top 列表 LIMIT 10（协议 Top 12），趋势桶零填充（名义 12/24/7，按 epoch 对齐
+  可能为 13/25/8）。`/api/v1/dashboard` 行为与字段不变（仅抽共用 helper）；
+  OpenAPI、前端 TypeScript schema（`window`/`OverviewWindow.preset`/
+  `WindowPreset` 均为 `"1h" | "24h" | "7d"` 枚举）与路由表同步。
+- `/dashboard` 重写为登录后第一眼「总览」（h1「总览」、副标「被动监听态势」、
+  `<title>总览 · Sentinel</title>`）：页头北京时间窗口范围/刻度、状态 LED
+  （`/api/v1/sensor`）、窗口分段 1h/24h/7d、刷新、自动 60s 开关；模块含 KPI 四联
+  （保留网格类名链与 4 直接子卡）、告警趋势堆叠柱、级别分布+处置状态、攻击关系
+  Sankey、事件类型分布、Top 签名/威胁来源/受害目标/目的端口、流量与协议、应用层
+  DNS/TLS/HTTP、最近高危告警（点击跳 `/alerts?alert_id=` 开抽屉）、规则与情报源、
+  传感器与摄取健康；空态/稀疏/错误态分别设计。删除原筛选面板
+  `DashboardFilterBar.svelte`；带任一旧 14 个告警筛选参数进入「筛选视图」，沿用
+  `/api/v1/dashboard` 并显示中文 chips（可单删；`status=untriaged` 显示「未处置」）、
+  「重置筛选」、「在告警页查看当前筛选」，旧分享链接兼容；总览点击图表/排行/
+  端口/节点/资产组下钻按钮（总览 Sankey 额外渲染可聚焦 DOM 资产组按钮，仅排除合成未分组节点 `group:__ungrouped__`，真实同名「未分组」组仍可下钻；事件类型/来源/目标走排行 DOM 按钮，Sankey 本体鼠标点击）写 URL 进入筛选视图。筛选视图无显式 `from`/`to` 时把 `window` 预设换算为
+  同刻起算的 RFC 3339 `[from,to]` 发给 `/api/v1/dashboard`（24h 也显式下发）并在
+  筛选视图内切窗口时重新请求；URL 显式 `from`/`to` 优先，页头隐藏窗口分段并显示
+  「自定义时间范围」徽标；切换窗口/筛选失败清空旧数据转错误/骨架，仅同窗口刷新
+  失败保留旧数据；手动刷新/切换窗口/筛选重置 60s 自动刷新计时。总览级别分布对
+  1–4 之外追加「未知」行、趋势存在未知级别时加小注（不单独堆叠）；流量协议展示
+  后端最多 12 条且标题动态「Top N 协议」；应用层 `count>0 && top 为空` 显示
+  「暂无有效域名/SNI/Host」。
+- `/`、登录成功默认与 `DEFAULT_LANDING` 改为 `/dashboard`（`redirectTo` 优先）；
+  导航 8 项顺序改为总览（`/dashboard`）、告警 Triage、流量、事件、规则、资产、
+  传感器、设置，告警 Triage 功能与 URL 参数不变；品牌区链接指向 `/dashboard`。
+- 全站双主题：默认深色、浅色保留原「监听栅格」外观；`web/src/app.css` 改
+  `@theme static` 浅色默认 + `:root[data-theme='dark']` 深色覆盖（`@media screen`
+  内，打印回落浅色），新增 `--color-row-hover`、`--color-signal`、
+  `--color-signal-cyan`、`--color-signal-amber`，`color-scheme` 与
+  `prefers-contrast: more` 适配；`app.html` 首屏前内联脚本读取
+  `localStorage['sentinel.theme.v1']` 并同步 `meta[name=theme-color]`；顶栏与
+  登录页新增 `ThemeToggle`（可见标签、`aria-pressed`、`aria-label`、键盘可达）。
+  ECharts/DOM 调色板通过 `chartPalette` 与 `chartThemeStore`/`resolveChartTheme`
+  随主题及打印媒体重绘（打印统一回落浅色，`initPrintTheme` 监听打印媒体）；
+  `EChart.svelte` 在 `prefers-reduced-motion: reduce` 下通过 `applyMotionPreference`
+  强制 `animation: false`；清理 16 处 `hover:bg-[#F3FAF6]` 硬编码（改
+  `hover:bg-row-hover`）、`TRIAGE_STATUS_COLORS` 改 CSS 变量、`AppShell` 的
+  `bg-white/5` 换 token；审查后调整浅色 `topbar-field-line #556a80`、
+  `sev3-signal #8a6200`、`sev4-signal #3d5a73`（`topbar-line #24313e` 保留为
+  装饰分隔线），筛选 chip 移除按钮 hover 改 `hover:bg-primary hover:text-on-primary`，
+  `ThemeToggle` 顶栏边框用 `topbar-field-line`，`LIGHT_PALETTE` 同步。总览不使用
+  固定黑块，由语义 token 在深色=甲板、浅色=仪器台间切换；发光/渐变保持克制。
+- 测试与实现：前端新增 theme/tokens 对比度与色板对齐、theme/theme（含打印
+  调色板）、theme/motion、theme/palette、overview 纯函数/图表/请求单测与后端
+  `tests/overview.rs`（401/400/503/RBAC/重复 window 与真 ClickHouse ignored
+  聚合）；同步更新 dashboard/alerts 图表与格式单测、登录默认落地单测；隔离远端
+  此前隔离远端 `pnpm test` 真实输出前端单测 51 文件 / 587 tests；最终全量门禁由
+  `scripts/ci.sh` 验证；浏览器 E2E 断言已更新（10 个 spec，新增
+  `theme.spec.ts`，`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言，`responsive`
+  覆盖五种视口与 KPI 网格），完整门禁见 `scripts/ci.sh`（含
+  `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段）。
+- 修复审查发现的问题：缓存改为三个独立 preset 槽 + 同 preset in-flight 共享（等待受每请求超时约束，取消/超时唤醒等待者 503）；
+  `window` 严格枚举与重复参数 400、OpenAPI/schema enum；筛选视图窗口换算与
+  自定义时间范围、失败不保留旧窗口数据、自动刷新计时重置；打印浅色调色板与
+  减弱动效；Sankey 资产组键盘下钻；未知级别、流量 Top N、应用层空 Top 文案；
+  对比度 token 与 chip hover 调整。
+- 文档同步：`web/DESIGN_SCIFI.md`（双主题规范 + 总览页重写）、
+  `web/DESIGN_OVERVIEW.md`（实施差异与最终形态）、`docs/USER.md` §3 总览、
+  `docs/KNOWN_ISSUES.md`（CSP、前端限制与浏览器支持）、`docs/PLAN.md`、
+  `web/README.md`、`CONTEXT.md`。
 
 ### 规则源：可选 IPsum 示例源与 ip-list 格式
 

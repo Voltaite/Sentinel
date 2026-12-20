@@ -179,12 +179,17 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 - **现状**：安全头层统一添加 CSP，但 `script-src 'self' 'unsafe-inline'` 与
   `style-src 'self' 'unsafe-inline'` 保留，以兼容 SvelteKit 内联引导脚本和组件/
-  ECharts 内联样式；其余指令限制同源、禁用 object/frame/media/frame-ancestors。
+  ECharts 内联样式；2026-12-20 起 `web/src/app.html` 另有一段首屏前主题预绘内联
+  脚本（读取 `localStorage['sentinel.theme.v1']` 设置 `html[data-theme]` 并同步
+  `meta[name="theme-color"]`），同样依赖 `script-src` 的 `'unsafe-inline'`；其余
+  指令限制同源、禁用 object/frame/media/frame-ancestors。
 - **影响**：若出现 HTML/脚本注入，内联脚本不受 CSP 阻止；API 为 JSON-only 且
   `nosniff`/HTML 转义降低风险，但纵深防御未到最强。
 - **规避**：保持 API JSON-only、输出转义、`nosniff`、`X-Frame-Options: DENY`；
   默认只监听回环；不把不可信 HTML 注入页面。
-- **后续阶段**：评估 hash/nonce 或把内联脚本/样式外置后收紧 CSP（后续安全加固）。
+- **后续阶段**：评估 hash/nonce 或把内联脚本/样式外置后收紧 CSP（后续安全加固）；
+  收紧时必须同时处理 `app.html` 主题预绘脚本（移入外置静态脚本或用构建时 hash/
+  nonce），否则浅色用户首屏会闪深色或 `data-theme` 不同步。
 
 ### 2.5 secret 非系统 keyring（延期/设计限制）
 
@@ -621,11 +626,25 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - `/alerts`、`/alerts/timeseries`、`/dashboard` 新增单值精确筛选 `asset_name`
     （≤1024 字节，不拆逗号，匹配 `src_asset`/`dst_asset` 完全相等）；原 `asset`
     逗号列表语义保留不变。含逗号资产名（如 `web,db`）画像跳转/筛选一致性由
-    API + 前端 + 浏览器 E2E 覆盖。
+    API + 前端 + 浏览器 E2E 覆盖。2026-12-20 起 `/dashboard` 无筛选参数时为「总览」
+    （总览模式数据来自 `GET /api/v1/overview`；`/api/v1/overview` 只接受 `window`
+    严格枚举 `1h`/`24h`/`7d`，精确匹配不 trim，重复 `window` 返回 400
+    `invalid_argument` `field=window`，`from`/`to`、`asset_name` 与其他筛选参数等
+    未知参数被忽略）；带旧筛选参数（含 `asset_name` / `asset_group`）仍进入筛选
+    视图并沿用 `/api/v1/dashboard`。筛选视图无显式 `from`/`to` 时把 `window` 预设
+    从同一时刻起算换算为 RFC 3339 `[from,to]` 发给 `/api/v1/dashboard`（24h 也显式
+    下发）；URL 显式带 `from`/`to` 时显式范围优先，页头隐藏窗口分段并显示「自定义
+    时间范围」徽标（移除「时间范围」chip 才能回到预设窗口）；`status=untriaged`
+    的筛选 chip 显示「未处置」。切换窗口/筛选失败清空旧数据转错误/骨架，只有同
+    key 刷新失败保留旧数据；手动刷新/切换窗口/筛选会重置 60 秒自动刷新计时。
+    `/api/v1/overview` 的缓存/超时语义见 §4.6（同 preset 并发共享一次 in-flight
+    装载，发起请求取消/超时以固定 503 唤醒等待者且不缓存）。
   - `/alerts?q=` 接受但忽略；已补 `status` 筛选（`open`/`acknowledged`/`closed`/
     `false_positive`/`untriaged`）：无 `alert_state` 行的告警有效状态为 `open`，
     因此 `status=open` 含未处置告警，`untriaged` 仅匹配无行告警；`api/mod.rs`
-    的 `Get /api/v1/dashboard` 仍忽略 `status`（仪表盘未新增该参数）；
+    的 `Get /api/v1/dashboard` 仍忽略 `status`（筛选视图/仪表盘未新增该参数），
+    `/api/v1/overview` 也不接受 `status`/筛选参数（多余参数不参与查询，`window`
+    枚举之外或重复 `window` 返回 400）；
   - `GET /api/v1/alerts` 返回合并后的 `triage_status`/`assignee_id`/
     `triage_updated_at` 与 `alert_count`，前端列表直接显示状态徽标与告警次数列
     （优先采用最新列表返回值，刷新时合并/清理抽屉缓存）；`POST /api/v1/alerts/
@@ -814,22 +833,85 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     测试，不替代组件单测；
   - ECharts 全量 chunk 构建超 500 kB 提示（仅图表挂载时动态加载，加载失败可重试）；
   - 响应式：已在 1920×1080、1440×900、1366×768、1080×1080、720×900 验证六个
-    主页面无横向滚动；驾驶舱工作台 1920/1440 四块一排、1366/1080 2×2、720 单列；
-    未覆盖更多移动设备/横竖屏组合与旧浏览器。
+    主页面无横向滚动；总览/驾驶舱 KPI 网格 1920/1440 四块一排、1366/1080 2×2、
+    720 单列；未覆盖更多移动设备/横竖屏组合与旧浏览器；
+  - 2026-12-20 总览与双主题（含三轨审查修复）：新增
+    `web/src/lib/theme/{theme,palette,contrast,motion}.ts` 与
+    token/对比度/色板/打印调色板/motion 测试、`web/src/lib/overview/*`
+    纯函数/图表/请求测试；此前隔离远端 `pnpm test` 真实输出为
+    **51 文件 / 587 tests**（原 44 / 530），最终全量门禁由 `scripts/ci.sh`
+    验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段），本文件不预记
+    通过数字。`DashboardFilterBar` 已删除；
+    E2E 断言已更新（现有 10 个 spec，新增 `theme.spec.ts`；`auth-flow` 增加
+    1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
+    完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
+    clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
+    子卡仍是测试契约（`OverviewKpi` 与筛选视图 `DashboardWorkbench` 均保留）；
+  - 已实现并有单测的行为：打印媒体下 CSS token 与 ECharts/DOM 调色板一起回落
+    浅色（`initPrintTheme`/`printingStore`/`chartThemeStore`/`resolveChartTheme`）；
+    `prefers-reduced-motion: reduce` 下 `EChart.svelte` 通过
+    `applyMotionPreference` 强制 `animation: false`；级别分布对 1–4 之外追加
+    「未知」行，趋势存在未知级别时加小注；流量协议展示后端最多 12 条且标题动态
+    「Top N 协议」；应用层 `count>0 && top 为空` 区分「暂无有效域名/SNI/Host」；
+    总览 Sankey 提供资产组 DOM 下钻按钮（仅排除合成未分组节点
+    `group:__ungrouped__`，真实资产组同名「未分组」仍可下钻；事件类型/来源/目标
+    通过对应排行 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）；自动刷新在手动刷新/
+    切换窗口/筛选后重置 60s 计时；
+  - 总览已知限制：无环比（`overview` 不返回前一窗口）；无传感器历史 sparkline
+    （`/api/v1/sensor` 只返回当前值/累计值）；Top 列表最多 10 条（协议 Top 12）；
+    筛选视图不显示全局流量/应用层/Top 端口/最近高危模块（总览才显示）；默认
+    窗口 24h；趋势桶名义 1h=12/24h=24/7d=7，按 epoch 对齐可能为 13/25/8（与
+    `/api/v1/dashboard` 同口径，首桶为部分桶）；筛选视图 URL 显式带 `from`/`to`
+    时页头不显示窗口分段，需移除「时间范围」chip 才能切换预设；总览趋势中的
+    未知告警级别不单独堆叠（只计入总数并有文字注记）；
+  - `/api/v1/overview` 缓存与超时：三个固定 preset 槽互不驱逐；同一 preset 的并发 miss 共享一次 in-flight 装载，所有等待者收到同一结果（成功、错误或空结果都会共享一次）；装载结束即清除 in-flight，错误/空结果不持久缓存，下一次请求可重试；只有非空成功结果从装载完成时刻起缓存 30s。每个请求的 `query_timeout` 覆盖等待加加载全过程；发起请求被取消或超时时，守卫立即清除 in-flight 并以固定 503 `clickhouse is unavailable` 唤醒等待者（不挂起、不缓存）；不同 preset 的槽位独立、互不阻塞、互不驱逐。共享错误仍映射：503 固定文案，其它 500 `internal server error`（500 路径等待请求可能各自记录一次日志）。
+    缓存仅在进程内，重启后清空、多实例不共享；开发服务器两个既有 `/var/lib/sentinel`
+    权限环境失败保持记录（`backup::tests::force_cleanup_guard_rejects_dangerous_directories`
+    与 `api_surface::reads_are_open_to_every_role_and_settings_are_admin_only`，见
+    §4.4），本轮未改目录权限或测试逻辑；
+  - 双主题工程限制：主题预绘内联脚本依赖 CSP `'unsafe-inline'`（§2.2）；默认
+    深色主题下 `chartPalette('dark')` 的 hex 与 `app.css` 深色 token 必须同步，
+    由 `tokens.test.ts` 校验但新增图表色仍需两边同改；`tokens.test.ts` 不校验
+    `prefers-contrast`（仅 `app.css` 的 CSS 规则）与打印样式；浅色/深色切换只在
+    浏览器本地持久化（`sentinel.theme.v1`），不随用户/服务端同步；未做跨浏览器
+    主题截图回归（仅 Chromium 验证）；
+  - 遗留限制（2026-12-20 复审后）：流量协议最多 12 条但协议色板只有 10 色
+    （`chartPalette.eventType`/事件类型色板 10 色循环），第 11/12 条会复用第
+    1/2 条颜色（不影响文本/计数区分；如需唯一色需扩展色板 token）；打印时 CSS
+    token 与 `chartThemeStore` 回落浅色已实现并有单测，但真实浏览器打印预览/PDF
+    的 `beforeprint` 到 ECharts 重绘时序未做人工端到端验证，Linux 打印/PDF 未验证；
+    显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、
+    `prefers-reduced-motion` 下 ECharts 重绘目前仅由单测/静态覆盖，无专门 E2E；
+    1280 宽与 320/375 窄屏未人工复查（现有 `responsive.spec.ts` 为 1920/1440/1366/
+    1080/720 五视口、六页面无横向溢出 + KPI 网格断言）。
 - **影响**：极端配置值/超大版本历史/导入边界仍需依赖后端错误；组件级回归依赖
-  E2E 与纯函数单测；首次进入驾驶舱图表加载体积较大。
+  E2E 与纯函数单测；首次进入总览/含图表页面图表加载体积较大；跨设备主题选择
+  不一致由浏览器本地存储决定；未知告警级别在趋势中不可见（仅级别分布与文字
+  注记）；打印/窄屏仍需目标环境目视确认。
 - **规避**：页面本地校验作为预检，最终看后端 400 `field` 中文提示；版本历史超过
-  500 条用版本号详情查询或直接查 API；无 DOM 单测处用 E2E 与后续补测。
+  500 条用版本号详情查询或直接查 API；无 DOM 单测处用 E2E 与后续补测；新增 token/
+  图表色时同步 `app.css` 与 `palette.ts` 并跑 `pnpm test` 的 `tokens.test.ts`；
+  显式 `from`/`to` 的筛选视图先移除「时间范围」chip 再切换预设窗口。
 - **后续阶段**：补组件 DOM 测试（如引入 happy-dom/jsdom）、ECharts 按需打包、
-  `AlertDrawer` 警告清理、设置分页（后续迭代）。
+  `AlertDrawer` 警告清理、设置分页、总览环比/sparkline 数据源、未知级别趋势堆叠、
+  CSP 收紧（后续迭代）。
 
 ### 4.7 浏览器支持（限制）
 
 - **现状**：E2E 在 Playwright Chromium 1.66.0 上验证；未验证 Firefox/Safari/旧版
-  浏览器。前端要求现代常青浏览器。
-- **影响**：极旧浏览器可能不兼容 Svelte/Tailwind 输出。
-- **规避**：使用当前主流版本 Chromium/Chrome/Edge/Firefox/Safari；不提供 IE。
-- **后续阶段**：如有明确客户浏览器矩阵，再补跨浏览器 E2E。
+  浏览器。前端要求现代常青浏览器（需支持 CSS 自定义属性、`:root[data-theme]`、
+  `color-scheme`、`localStorage`、`matchMedia`/`beforeprint`/`afterprint`、
+  `@media (prefers-contrast: more)` 与 `@media (prefers-reduced-motion: reduce)`；
+  不支持者会忽略增强样式，回落到默认可读状态）。打印媒体下 CSS token 与
+  ECharts/DOM 调色板均回落浅色（有打印调色板单测），`prefers-reduced-motion`
+  下 ECharts 动画关闭。
+- **影响**：极旧浏览器可能不兼容 Svelte/Tailwind 输出或主题 token；**Linux 系统
+  打印/PDF 与真实打印机未做端到端人工验证**，1280 宽与部分窄屏组合也未人工复查；
+  纸张/PDF 视觉与分页可能因浏览器而异。
+- **规避**：使用当前主流版本 Chromium/Chrome/Edge/Firefox/Safari；不提供 IE；
+  打印前在目标浏览器预览，必要时手动切浅色或调整缩放。
+- **后续阶段**：如有明确客户浏览器矩阵，再补跨浏览器 E2E、1280/窄屏与打印/PDF
+  目视回归。
 
 ## 5. 备份、恢复与升级
 
@@ -928,7 +1010,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `src_ip`/`dst_ip`/`cidr`/`port`/`domain` 与周/时段/跨午夜时间窗（按 `rules.timezone`，
   默认 UTC，跨午夜后半夜按窗口开始日算星期；域名为 raw EVE DNS query/TLS SNI/
   HTTP Host 精确匹配、不支持通配符、无域名不命中）；抑制只过滤 syslog 外发，
-  不改变告警入库/列表/驾驶舱/SSE，列表不标记 suppressed；唯一键仍为
+  不改变告警入库/列表/总览/SSE，列表不标记 suppressed；唯一键仍为
   `(match_type, match_value)`，时间窗字段随旧库升级默认每天/全天；切片 6 说明见
   `CONTEXT.md` 文末。
 - 抑制过滤边界：`serve` 启动时若整次 `suppressions` 查询失败（SQLite 锁/损坏），
@@ -1098,7 +1180,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/驾驶舱/设置/角色/开放模式/响应式；P4 全量门禁重跑 | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（10 个 spec，含 `theme.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 

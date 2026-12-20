@@ -78,6 +78,20 @@ export type RecentEvent = components['schemas']['RecentEvent'];
 export type SankeyData = components['schemas']['SankeyData'];
 export type SankeyNode = components['schemas']['SankeyNode'];
 export type SankeyLink = components['schemas']['SankeyLink'];
+export type Overview = components['schemas']['OverviewResponse'];
+export type OverviewWindow = components['schemas']['OverviewWindow'];
+export type OverviewAlerts = components['schemas']['AlertOverview'];
+export type OverviewSeverityCount = components['schemas']['AlertSeverityCount'];
+export type OverviewTrendPoint = components['schemas']['OverviewTrendPoint'];
+export type OverviewSignature = components['schemas']['SignatureRankItem'];
+export type OverviewEventType = components['schemas']['OverviewEventTypeItem'];
+export type OverviewPort = components['schemas']['PortCountItem'];
+export type OverviewTraffic = components['schemas']['TrafficOverview'];
+export type OverviewProtocol = components['schemas']['ProtocolTrafficItem'];
+export type OverviewEvents = components['schemas']['EventsOverview'];
+export type OverviewEventTypeOverview = components['schemas']['EventTypeOverview'];
+export type OverviewEventValue = components['schemas']['EventValueCount'];
+export type OverviewWindowPreset = '1h' | '24h' | '7d';
 export type Me = components['schemas']['MeResponse'];
 export type Session = components['schemas']['SessionResponse'];
 export type Role = components['schemas']['Role'];
@@ -755,6 +769,27 @@ export async function listDashboard(
 				paths['/api/v1/dashboard']['get']['parameters']['query']
 			>
 		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+export interface OverviewOptions {
+	/** Fixed overview window preset; the backend defaults to `24h`. */
+	window?: OverviewWindowPreset;
+}
+
+/** `GET /api/v1/overview`: fixed-window aggregates for the overview screen. */
+export async function listOverview(
+	options: OverviewOptions = {},
+	client: Client<paths> = api
+): Promise<Overview> {
+	const query: { window?: OverviewWindowPreset } = {};
+	if (options.window) query.window = options.window;
+	const { data, error, response } = await client.GET('/api/v1/overview', {
+		params: { query }
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);

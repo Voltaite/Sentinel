@@ -62,10 +62,10 @@ describe('presentation helpers', () => {
 			expect(triageStatusMeta(status).className).not.toContain('text-st-');
 		}
 		expect(TRIAGE_STATUS_COLORS).toEqual({
-			open: '#B45309',
-			acknowledged: '#1F5FBF',
-			closed: '#5B6B78',
-			false_positive: '#0B6E4F'
+			open: 'var(--color-st-open)',
+			acknowledged: 'var(--color-st-ack)',
+			closed: 'var(--color-st-closed)',
+			false_positive: 'var(--color-st-fp)'
 		});
 	});
 

@@ -2,6 +2,7 @@
 	import type { TrendPoint } from '$lib/api/client';
 	import { buildTrendOption } from '$lib/dashboard/charts';
 	import { bucketLabel } from '$lib/dashboard/format';
+	import { chartThemeStore } from '$lib/theme/theme';
 	import EChart from './EChart.svelte';
 
 	interface Props {
@@ -11,7 +12,7 @@
 
 	let { trend, bucketSeconds }: Props = $props();
 
-	let option = $derived(buildTrendOption(trend, bucketSeconds));
+	let option = $derived(buildTrendOption(trend, bucketSeconds, $chartThemeStore));
 	let hasData = $derived(
 		trend.length > 0 && trend.some((point) => point.alert_count > 0 || point.high_count > 0)
 	);

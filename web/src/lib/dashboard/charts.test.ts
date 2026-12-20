@@ -2,14 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import type { EventTypeStats, SankeyData, TrendPoint } from '../api/client';
 import {
-	EVENT_TYPE_PALETTE,
-	SANKEY_FALLBACK_META,
-	SANKEY_KIND_META,
 	buildDistributionOption,
 	buildSankeyOption,
 	buildTrendOption,
 	escapeHtml,
 	eventTypeColor,
+	sankeyKindLegend,
 	sankeyKindMeta,
 	type ChartOption
 } from './charts';
@@ -23,6 +21,32 @@ type SeriesRecord = Record<string, unknown> & {
 		formatter?: (params: { data?: { displayLabel?: string }; name?: string }) => string;
 	};
 };
+
+const LIGHT_EVENT_TYPE_PALETTE = [
+	'#0b6e4f',
+	'#1f5fbf',
+	'#b04a0b',
+	'#8a6200',
+	'#3d5a73',
+	'#6b4fa3',
+	'#0f7c89',
+	'#8b3a62',
+	'#7a5c2e',
+	'#4b5563'
+];
+
+const DARK_EVENT_TYPE_PALETTE = [
+	'#3bf0b0',
+	'#6cb6ff',
+	'#f7a34b',
+	'#f5d565',
+	'#8aa9c0',
+	'#b59cf5',
+	'#49cbff',
+	'#ff8fb8',
+	'#d6a56a',
+	'#8a9aaa'
+];
 
 function firstSeries(option: ChartOption): SeriesRecord {
 	return (option.series as SeriesRecord[])[0];
@@ -92,66 +116,85 @@ describe('escapeHtml', () => {
 	});
 });
 
-function fallbackColor(value: string): string {
+function fallbackColor(value: string, palette: readonly string[]): string {
 	let hash = 0;
 	for (const char of value) {
 		hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
 	}
-	return EVENT_TYPE_PALETTE[hash % EVENT_TYPE_PALETTE.length];
+	return palette[hash % palette.length];
 }
 
 describe('eventTypeColor', () => {
-	it('uses the chart-1..10 palette in fixed order', () => {
-		expect(EVENT_TYPE_PALETTE).toEqual([
-			'#0B6E4F',
-			'#1F5FBF',
-			'#B04A0B',
-			'#8A6200',
-			'#3D5A73',
-			'#6B4FA3',
-			'#0F7C89',
-			'#8B3A62',
-			'#7A5C2E',
-			'#4B5563'
-		]);
+	it('uses the light and dark chart-1..10 palettes in fixed order', () => {
+		expect(LIGHT_EVENT_TYPE_PALETTE).toHaveLength(10);
+		expect(DARK_EVENT_TYPE_PALETTE).toHaveLength(10);
+		expect(LIGHT_EVENT_TYPE_PALETTE).not.toEqual(DARK_EVENT_TYPE_PALETTE);
 	});
 
-	it('maps every known event type to its exact chart token', () => {
-		const expected: Record<string, string> = {
-			scan_probe: '#0B6E4F',
-			brute_force: '#1F5FBF',
-			network_attack: '#B04A0B',
-			malware_c2: '#8A6200',
-			anomalous_service: '#3D5A73',
-			anomalous_traffic: '#6B4FA3',
-			exfiltration: '#0F7C89',
-			dns_event: '#8B3A62',
-			mining: '#7A5C2E',
-			other: '#4B5563'
-		};
-		for (const [eventType, color] of Object.entries(expected)) {
-			expect(eventTypeColor(eventType)).toBe(color);
-		}
+	it('maps every known event type to its exact chart token per theme', () => {
+		const known = [
+			'scan_probe',
+			'brute_force',
+			'network_attack',
+			'malware_c2',
+			'anomalous_service',
+			'anomalous_traffic',
+			'exfiltration',
+			'dns_event',
+			'mining',
+			'other'
+		];
+		known.forEach((eventType, index) => {
+			expect(eventTypeColor(eventType, 'light')).toBe(LIGHT_EVENT_TYPE_PALETTE[index]);
+			expect(eventTypeColor(eventType, 'dark')).toBe(DARK_EVENT_TYPE_PALETTE[index]);
+		});
+	});
+
+	it('defaults to the dark palette', () => {
+		expect(eventTypeColor('scan_probe')).toBe(DARK_EVENT_TYPE_PALETTE[0]);
+		expect(eventTypeColor('scan_probe', 'dark')).toBe(DARK_EVENT_TYPE_PALETTE[0]);
 	});
 
 	it('is deterministic for unknown event types with the hash fallback', () => {
-		const first = eventTypeColor('custom_type');
-		expect(first).toBe(eventTypeColor('custom_type'));
-		expect(first).toBe(fallbackColor('custom_type'));
-		expect(EVENT_TYPE_PALETTE).toContain(first);
-		expect(eventTypeColor('constructor')).toBe(fallbackColor('constructor'));
-		expect(eventTypeColor('__proto__')).toBe(fallbackColor('__proto__'));
+		for (const theme of ['light', 'dark'] as const) {
+			const palette = theme === 'light' ? LIGHT_EVENT_TYPE_PALETTE : DARK_EVENT_TYPE_PALETTE;
+			const first = eventTypeColor('custom_type', theme);
+			expect(first).toBe(eventTypeColor('custom_type', theme));
+			expect(first).toBe(fallbackColor('custom_type', palette));
+			expect(palette).toContain(first);
+			expect(eventTypeColor('constructor', theme)).toBe(fallbackColor('constructor', palette));
+			expect(eventTypeColor('__proto__', theme)).toBe(fallbackColor('__proto__', palette));
+		}
 	});
 
 	it('falls back to the default meta for prototype-chain kind keys', () => {
-		expect(sankeyKindMeta('constructor')).toBe(SANKEY_FALLBACK_META);
-		expect(sankeyKindMeta('__proto__')).toBe(SANKEY_FALLBACK_META);
+		for (const theme of ['light', 'dark'] as const) {
+			expect(sankeyKindMeta('constructor', theme).label).toBe('其他');
+			expect(sankeyKindMeta('__proto__', theme).label).toBe('其他');
+		}
+	});
+});
+
+describe('sankeyKindLegend', () => {
+	it('uses theme-specific colors and stable labels', () => {
+		expect(sankeyKindLegend('light')).toEqual([
+			{ kind: 'source', label: '威胁来源', color: '#b04a0b' },
+			{ kind: 'event_type', label: '事件类型', color: '#1f5fbf' },
+			{ kind: 'target', label: '受害目标', color: '#8a6200' },
+			{ kind: 'asset_group', label: '资产组', color: '#0b6e4f' }
+		]);
+		expect(sankeyKindLegend('dark')).toEqual([
+			{ kind: 'source', label: '威胁来源', color: '#49cbff' },
+			{ kind: 'event_type', label: '事件类型', color: '#3bf0b0' },
+			{ kind: 'target', label: '受害目标', color: '#f4b54b' },
+			{ kind: 'asset_group', label: '资产组', color: '#9db2c2' }
+		]);
 	});
 });
 
 describe('buildSankeyOption', () => {
 	it('maps nodes by kind to depth/color/label and keeps 未分组 for empty groups', () => {
-		const option = buildSankeyOption(sankeyFixture);
+		const option = buildSankeyOption(sankeyFixture, 'light');
 		const series = firstSeries(option);
 		expect(series.type).toBe('sankey');
 		const nodes = series.data ?? [];
@@ -161,37 +204,58 @@ describe('buildSankeyOption', () => {
 		expect(nodes[0].displayLabel).toBe('10.0.0.1');
 		expect(nodes[0].kind).toBe('source');
 		expect(nodes[0].value).toBe(5);
-		expect((nodes[0].itemStyle as { color: string }).color).toBe('#B04A0B');
-		expect(nodes[0].itemStyle).toMatchObject({ borderColor: '#FFFFFF', borderWidth: 1 });
-		expect((nodes[1].itemStyle as { color: string }).color).toBe('#1F5FBF');
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#b04a0b');
+		expect(nodes[0].itemStyle).toMatchObject({ borderColor: '#ffffff', borderWidth: 1 });
+		expect((nodes[1].itemStyle as { color: string }).color).toBe('#1f5fbf');
 		expect(nodes[1].eventType).toBe('scan_probe');
 		expect(nodes[1].displayLabel).toBe('扫描探测');
 		expect(nodes[1].value).toBe(5);
 		expect(nodes[2].kind).toBe('target');
 		expect(nodes[2].depth).toBe(2);
 		expect(nodes[2].value).toBe(5);
-		expect((nodes[2].itemStyle as { color: string }).color).toBe('#8A6200');
+		expect((nodes[2].itemStyle as { color: string }).color).toBe('#8a6200');
 		expect(nodes[3].displayLabel).toBe('未分组');
 		expect(nodes[3].value).toBe(5);
-		expect((nodes[3].itemStyle as { color: string }).color).toBe('#5B6B78');
+		expect((nodes[3].itemStyle as { color: string }).color).toBe('#5b6b78');
 		expect(nodes[3].label).toEqual({ position: 'left' });
-		expect(SANKEY_KIND_META.asset_group.color).toBe('#0B6E4F');
+		expect(sankeyKindMeta('asset_group', 'light').color).toBe('#0b6e4f');
 		expect(series.label?.show).toBe(true);
 		expect(series.label?.formatter?.({ data: { displayLabel: '10.0.0.1' } })).toBe('10.0.0.1');
 	});
 
-	it('only treats asset_group nodes labelled 未分组 as the muted ungrouped color', () => {
-		const option = buildSankeyOption({
-			nodes: [
-				{ id: 'src:x', kind: 'source', label: '未分组' },
-				{ id: 'group:missing', kind: 'asset_group', label: '__ungrouped__' }
-			],
-			links: [],
-			truncated: false
+	it('uses the dark deck palette by default', () => {
+		const option = buildSankeyOption(sankeyFixture);
+		const series = firstSeries(option);
+		const nodes = series.data ?? [];
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#49cbff');
+		expect(nodes[0].itemStyle).toMatchObject({ borderColor: '#0b1723', borderWidth: 1 });
+		expect((nodes[1].itemStyle as { color: string }).color).toBe('#3bf0b0');
+		expect((nodes[2].itemStyle as { color: string }).color).toBe('#f4b54b');
+		expect((nodes[3].itemStyle as { color: string }).color).toBe('#8a9aaa');
+		expect(sankeyKindMeta('asset_group', 'dark').color).toBe('#9db2c2');
+		expect(series.label).toMatchObject({ color: '#c2d4e0' });
+		expect(option.tooltip).toMatchObject({
+			backgroundColor: '#0b1723',
+			borderColor: '#54738a',
+			textStyle: { color: '#c2d4e0' }
 		});
+	});
+
+	it('only treats asset_group nodes labelled 未分组 as the muted ungrouped color', () => {
+		const option = buildSankeyOption(
+			{
+				nodes: [
+					{ id: 'src:x', kind: 'source', label: '未分组' },
+					{ id: 'group:missing', kind: 'asset_group', label: '__ungrouped__' }
+				],
+				links: [],
+				truncated: false
+			},
+			'light'
+		);
 		const nodes = firstSeries(option).data ?? [];
-		expect((nodes[0].itemStyle as { color: string }).color).toBe('#B04A0B');
-		expect((nodes[1].itemStyle as { color: string }).color).toBe('#5B6B78');
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#b04a0b');
+		expect((nodes[1].itemStyle as { color: string }).color).toBe('#5b6b78');
 	});
 
 	it('keeps the independent fallback meta for unknown kinds', () => {
@@ -204,18 +268,27 @@ describe('buildSankeyOption', () => {
 		expect(nodes[0].displayLabel).toBe('Mystery');
 		expect(nodes[0].kind).toBe('mystery');
 		expect(nodes[0].depth).toBe(0);
-		expect((nodes[0].itemStyle as { color: string }).color).toBe('#94A3AE');
-		expect(SANKEY_FALLBACK_META.label).toBe('其他');
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#8098aa');
+		expect(sankeyKindMeta('mystery', 'dark').label).toBe('其他');
+		expect(sankeyKindMeta('mystery', 'light').color).toBe('#94a3ae');
 		const html = tooltipFormatter(option)({ dataType: 'node', data: nodes[0] });
 		expect(html).toContain('其他');
 		expect(html).toContain('Mystery');
 	});
 
-	it('uses the flat square tooltip style', () => {
-		const option = buildSankeyOption(sankeyFixture);
-		expect(option.tooltip).toMatchObject({
-			backgroundColor: '#FFFFFF',
-			borderColor: '#D7DFE7',
+	it('uses the flat square tooltip style per theme', () => {
+		expect(buildSankeyOption(sankeyFixture, 'light').tooltip).toMatchObject({
+			backgroundColor: '#ffffff',
+			borderColor: '#d7dfe7',
+			textStyle: { color: '#33424f' },
+			borderWidth: 1,
+			borderRadius: 0,
+			extraCssText: 'border-radius:0;box-shadow:none;'
+		});
+		expect(buildSankeyOption(sankeyFixture, 'dark').tooltip).toMatchObject({
+			backgroundColor: '#0b1723',
+			borderColor: '#54738a',
+			textStyle: { color: '#c2d4e0' },
 			borderWidth: 1,
 			borderRadius: 0,
 			extraCssText: 'border-radius:0;box-shadow:none;'
@@ -297,6 +370,7 @@ describe('buildSankeyOption', () => {
 		expect(nodeHtml).toContain('5');
 		expect(nodeHtml).toContain('点击写入对应筛选');
 		expect(nodeHtml).not.toContain('告警数：<b>12</b>');
+		expect(nodeHtml).toContain('#9db2c2');
 
 		const existingNodeHtml = formatter({
 			dataType: 'node',
@@ -325,7 +399,7 @@ describe('buildSankeyOption', () => {
 
 describe('buildDistributionOption', () => {
 	it('maps event types to donut slices with Chinese labels and stable colors', () => {
-		const option = buildDistributionOption(eventTypeFixture, 15);
+		const option = buildDistributionOption(eventTypeFixture, 15, 'light');
 		const series = firstSeries(option);
 		expect(series.type).toBe('pie');
 		expect(series.radius).toEqual(['58%', '82%']);
@@ -336,20 +410,40 @@ describe('buildDistributionOption', () => {
 			value: 10,
 			eventType: 'scan_probe'
 		});
-		expect((data[0].itemStyle as { color: string }).color).toBe('#0B6E4F');
-		expect((data[0].itemStyle as { color: string }).color).toBe(eventTypeColor('scan_probe'));
+		expect((data[0].itemStyle as { color: string }).color).toBe('#0b6e4f');
+		expect(data[0].itemStyle).toMatchObject({ borderColor: '#ffffff', borderWidth: 2 });
+		expect((data[0].itemStyle as { color: string }).color).toBe(
+			eventTypeColor('scan_probe', 'light')
+		);
 		expect(data[1]).toMatchObject({
 			name: '暴力破解',
 			value: 5,
 			eventType: 'brute_force'
 		});
-		expect((data[1].itemStyle as { color: string }).color).toBe('#1F5FBF');
+		expect((data[1].itemStyle as { color: string }).color).toBe('#1f5fbf');
 		expect(option.tooltip).toMatchObject({
-			backgroundColor: '#FFFFFF',
-			borderColor: '#D7DFE7',
+			backgroundColor: '#ffffff',
+			borderColor: '#d7dfe7',
+			textStyle: { color: '#33424f' },
 			borderWidth: 1,
 			borderRadius: 0,
 			extraCssText: 'border-radius:0;box-shadow:none;'
+		});
+	});
+
+	it('uses the dark palette by default', () => {
+		const option = buildDistributionOption(eventTypeFixture, 15);
+		const data = firstSeries(option).data ?? [];
+		expect((data[0].itemStyle as { color: string }).color).toBe('#3bf0b0');
+		expect((data[0].itemStyle as { color: string }).color).toBe(
+			eventTypeColor('scan_probe', 'dark')
+		);
+		expect(data[0].itemStyle).toMatchObject({ borderColor: '#0b1723', borderWidth: 2 });
+		expect((data[1].itemStyle as { color: string }).color).toBe('#6cb6ff');
+		expect(option.tooltip).toMatchObject({
+			backgroundColor: '#0b1723',
+			borderColor: '#54738a',
+			textStyle: { color: '#c2d4e0' }
 		});
 	});
 
@@ -391,7 +485,7 @@ describe('buildDistributionOption', () => {
 
 describe('buildTrendOption', () => {
 	it('builds category labels from bucket_seconds and maps both series', () => {
-		const option = buildTrendOption(trendFixture, 3600);
+		const option = buildTrendOption(trendFixture, 3600, 'light');
 		expect(xAxisData(option)).toEqual(['12-16 08:00', '12-16 09:00', '12-16 10:00']);
 		const seriesList = option.series as SeriesRecord[];
 		expect(seriesList).toHaveLength(2);
@@ -399,37 +493,91 @@ describe('buildTrendOption', () => {
 			name: '告警总数',
 			type: 'bar',
 			data: [2, 0, 3],
-			itemStyle: { color: '#2E7D5B', borderRadius: 0 }
+			itemStyle: { color: '#2e7d5b', borderRadius: 0 }
 		});
 		expect(seriesList[1]).toMatchObject({
 			name: '高危告警',
 			type: 'line',
 			data: [1, 0, 2],
-			lineStyle: { color: '#A51F15', width: 2 },
-			itemStyle: { color: '#A51F15' }
+			lineStyle: { color: '#a51f15', width: 2 },
+			itemStyle: { color: '#a51f15' }
 		});
-		expect(option.color).toEqual(['#2E7D5B', '#A51F15']);
+		expect(option.color).toEqual(['#2e7d5b', '#a51f15']);
 		expect(option.tooltip).toMatchObject({
-			backgroundColor: '#FFFFFF',
-			borderColor: '#D7DFE7',
+			backgroundColor: '#ffffff',
+			borderColor: '#d7dfe7',
+			textStyle: { color: '#33424f' },
 			borderWidth: 1,
 			borderRadius: 0,
 			extraCssText: 'border-radius:0;box-shadow:none;'
 		});
-		expect((option.xAxis as { axisLine?: { lineStyle?: { color?: string } } }).axisLine?.lineStyle?.color).toBe(
-			'#D7DFE7'
-		);
-		expect((option.yAxis as { splitLine?: { lineStyle?: { color?: string; type?: string } } }).splitLine?.lineStyle).toMatchObject({
-			color: '#E4E9EE',
+		expect(
+			(option.xAxis as { axisLine?: { lineStyle?: { color?: string } } }).axisLine?.lineStyle
+				?.color
+		).toBe('#d7dfe7');
+		expect(
+			(option.yAxis as { splitLine?: { lineStyle?: { color?: string; type?: string } } })
+				.splitLine?.lineStyle
+		).toMatchObject({
+			color: '#e4e9ee',
 			type: 'dashed'
 		});
+		expect(
+			(option.xAxis as { axisLabel?: { color?: string } }).axisLabel?.color
+		).toBe('#52616e');
+		expect(
+			(option.legend as { textStyle?: { color?: string } }).textStyle?.color
+		).toBe('#33424f');
 
-		expect(xAxisData(buildTrendOption(trendFixture, 60))).toEqual(['08:00', '09:00', '10:00']);
-		expect(xAxisData(buildTrendOption(trendFixture, 86400))).toEqual(['12-16', '12-16', '12-16']);
+		expect(xAxisData(buildTrendOption(trendFixture, 60, 'light'))).toEqual([
+			'08:00',
+			'09:00',
+			'10:00'
+		]);
+		expect(xAxisData(buildTrendOption(trendFixture, 86400, 'light'))).toEqual([
+			'12-16',
+			'12-16',
+			'12-16'
+		]);
+	});
+
+	it('uses the dark palette by default', () => {
+		const option = buildTrendOption(trendFixture, 3600);
+		const seriesList = option.series as SeriesRecord[];
+		expect(option.color).toEqual(['#5ef4bd', '#ff8a80']);
+		expect(seriesList[0]).toMatchObject({
+			itemStyle: { color: '#5ef4bd', borderRadius: 0 }
+		});
+		expect(seriesList[1]).toMatchObject({
+			lineStyle: { color: '#ff8a80', width: 2 },
+			itemStyle: { color: '#ff8a80' }
+		});
+		expect(option.tooltip).toMatchObject({
+			backgroundColor: '#0b1723',
+			borderColor: '#54738a',
+			textStyle: { color: '#c2d4e0' }
+		});
+		expect(
+			(option.xAxis as { axisLine?: { lineStyle?: { color?: string } } }).axisLine?.lineStyle
+				?.color
+		).toBe('#1c3142');
+		expect(
+			(option.xAxis as { axisLabel?: { color?: string } }).axisLabel?.color
+		).toBe('#9db2c2');
+		expect(
+			(option.yAxis as { splitLine?: { lineStyle?: { color?: string; type?: string } } })
+				.splitLine?.lineStyle
+		).toMatchObject({
+			color: '#142635',
+			type: 'dashed'
+		});
+		expect(
+			(option.legend as { textStyle?: { color?: string } }).textStyle?.color
+		).toBe('#c2d4e0');
 	});
 
 	it('renders an axis tooltip with the full bucket timestamp and escaped series names', () => {
-		const option = buildTrendOption(trendFixture, 3600);
+		const option = buildTrendOption(trendFixture, 3600, 'light');
 		const html = tooltipFormatter(option)([
 			{ dataIndex: 0, seriesName: '告警总数', value: 2 },
 			{ dataIndex: 0, seriesName: '<高危>', value: 1 }
@@ -439,6 +587,7 @@ describe('buildTrendOption', () => {
 		expect(html).toContain('2');
 		expect(html).toContain('&lt;高危&gt;');
 		expect(html).not.toContain('<高危>');
+		expect(html).toContain('#52616e');
 	});
 
 	it('handles an empty trend without throwing', () => {

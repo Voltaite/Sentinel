@@ -23,6 +23,7 @@ pub mod audit;
 pub mod dashboard;
 pub mod flows;
 pub mod ntp;
+pub mod overview;
 pub mod pcap;
 pub mod rules;
 pub mod settings;
@@ -84,6 +85,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/alerts/timeseries", get(alerts::alert_timeseries))
         .route("/alerts/batch-state", post(alerts::batch_set_alert_state))
         .route("/dashboard", get(dashboard::get_dashboard))
+        .route("/overview", get(overview::get_overview))
         .route("/alerts/{alert_id}", get(alerts::get_alert))
         .route("/alerts/{alert_id}/related", get(alerts::related_alerts))
         .route("/alerts/{alert_id}/timeline", get(alerts::alert_timeline))
@@ -849,6 +851,7 @@ impl Modify for SecurityAddon {
         alerts::set_alert_state,
         alerts::set_alert_state_post,
         dashboard::get_dashboard,
+        overview::get_overview,
         pcap::list_pcap,
         pcap::download_pcap,
         rules::rules_status,
@@ -941,6 +944,19 @@ impl Modify for SecurityAddon {
         dashboard::SankeyData,
         dashboard::SankeyNode,
         dashboard::SankeyLink,
+        overview::OverviewResponse,
+        overview::OverviewWindow,
+        overview::WindowPreset,
+        overview::AlertOverview,
+        overview::OverviewTrendPoint,
+        overview::SignatureRankItem,
+        overview::OverviewEventTypeItem,
+        overview::PortCountItem,
+        overview::TrafficOverview,
+        overview::ProtocolTrafficItem,
+        overview::EventsOverview,
+        overview::EventTypeOverview,
+        overview::EventValueCount,
         pcap::PcapListResponse,
         pcap::PcapItem,
         rules::RuleStatusResponse,
@@ -1023,6 +1039,7 @@ impl Modify for SecurityAddon {
         (name = "system", description = "Process health, sensor metadata and service control"),
         (name = "alerts", description = "Suricata alerts stored in ClickHouse"),
         (name = "dashboard", description = "Cockpit aggregates over alerts"),
+        (name = "overview", description = "Read-only overview aggregates for fixed time windows"),
         (name = "pcap", description = "Extracted per-flow captures"),
         (name = "rules", description = "Rule sources, versions and updates"),
         (name = "stream", description = "Server-sent events for new alerts"),
@@ -1103,6 +1120,8 @@ mod tests {
             "/api/v1/alerts",
             "/api/v1/alerts/timeseries",
             "/api/v1/alerts/batch-state",
+            "/api/v1/dashboard",
+            "/api/v1/overview",
             "/api/v1/alerts/{alert_id}",
             "/api/v1/alerts/{alert_id}/related",
             "/api/v1/alerts/{alert_id}/timeline",
@@ -1695,6 +1714,93 @@ mod tests {
             "string",
             "ProfileRecentAlert.alert_id must be a string"
         );
+
+        let overview_params = params_for("/api/v1/overview");
+        let window = overview_params
+            .iter()
+            .find(|parameter| parameter["name"] == "window")
+            .expect("overview window parameter");
+        assert_eq!(window["schema"]["type"], "string");
+        let preset_values = serde_json::json!(["1h", "24h", "7d"]);
+        assert_eq!(
+            window["schema"]["enum"], preset_values,
+            "overview window parameter must be a strict enum"
+        );
+        assert!(
+            !overview_params
+                .iter()
+                .any(|parameter| ["from", "to", "sensor_id", "severity"]
+                    .contains(&parameter["name"].as_str().unwrap_or_default())),
+            "/api/v1/overview must not document alert filters"
+        );
+        for schema in [
+            "OverviewResponse",
+            "OverviewWindow",
+            "WindowPreset",
+            "AlertOverview",
+            "OverviewTrendPoint",
+            "SignatureRankItem",
+            "OverviewEventTypeItem",
+            "PortCountItem",
+            "TrafficOverview",
+            "ProtocolTrafficItem",
+            "EventsOverview",
+            "EventTypeOverview",
+            "EventValueCount",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing schema {schema}"
+            );
+        }
+        let overview_window = &doc["components"]["schemas"]["OverviewWindow"]["properties"];
+        for field in ["preset", "from", "to", "bucket_seconds"] {
+            assert!(
+                overview_window.get(field).is_some(),
+                "OverviewWindow missing {field}"
+            );
+        }
+        assert_eq!(
+            overview_window["preset"]["type"], "string",
+            "OverviewWindow.preset must be a string enum"
+        );
+        assert_eq!(
+            overview_window["preset"]["enum"], preset_values,
+            "OverviewWindow.preset must be a strict enum"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["WindowPreset"]["type"], "string",
+            "WindowPreset must be a string enum"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["WindowPreset"]["enum"], preset_values,
+            "WindowPreset must be a strict enum"
+        );
+        let alert_overview = &doc["components"]["schemas"]["AlertOverview"]["properties"];
+        for field in [
+            "total",
+            "high",
+            "pending",
+            "status_counts",
+            "severity_distribution",
+            "trend",
+            "top_signatures",
+            "top_event_types",
+            "top_sources",
+            "top_targets",
+            "top_ports",
+            "recent_high",
+            "sankey",
+        ] {
+            assert!(
+                alert_overview.get(field).is_some(),
+                "AlertOverview missing {field}"
+            );
+        }
+        let severity_counts =
+            &doc["components"]["schemas"]["OverviewTrendPoint"]["properties"]["severity_counts"];
+        assert_eq!(severity_counts["type"], "array");
+        assert_eq!(severity_counts["items"]["type"], "integer");
     }
 
     #[test]

@@ -16,8 +16,8 @@ export interface NavItem {
 }
 
 export const navItems: NavItem[] = [
+	{ href: '/dashboard', label: '总览', description: '态势总览与统计' },
 	{ href: '/alerts', label: '告警 Triage', description: '实时告警队列' },
-	{ href: '/dashboard', label: '统计', description: '告警统计视图' },
 	{ href: '/flows', label: '流量', description: '流记录检索' },
 	{ href: '/events', label: '事件', description: 'DNS/TLS/HTTP 事件' },
 	{ href: '/rules', label: '规则', description: '规则集与更新' },

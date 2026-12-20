@@ -500,7 +500,7 @@
 			<ul class="divide-y divide-line">
 				{#each flows as flow (flowKey(flow))}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] xl:min-h-10 xl:grid-cols-[150px_90px_minmax(0,1.7fr)_100px_90px_120px_minmax(0,170px)_80px] xl:items-start xl:gap-2"
+						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover xl:min-h-10 xl:grid-cols-[150px_90px_minmax(0,1.7fr)_100px_90px_120px_minmax(0,170px)_80px] xl:items-start xl:gap-2"
 					>
 						<div class="min-w-0">
 							<span class="block text-[11px] text-ink-3 xl:hidden">时间</span>

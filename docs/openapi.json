@@ -3426,6 +3426,103 @@
         }
       }
     },
+    "/api/v1/overview": {
+      "get": {
+        "tags": [
+          "overview"
+        ],
+        "summary": "Read-only overview aggregates for a fixed time window.",
+        "description": "`window` selects the preset (`1h`, `24h` or `7d`; default `24h`). No\narbitrary `from`/`to` or alert filter parameters are accepted.",
+        "operationId": "get_overview",
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "description": "Time window preset: 1h, 24h or 7d; defaults to 24h; exact match, at most once",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Fixed overview window presets.",
+              "enum": [
+                "1h",
+                "24h",
+                "7d"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Overview aggregates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/pcap": {
       "get": {
         "tags": [
@@ -6959,6 +7056,117 @@
           }
         }
       },
+      "AlertOverview": {
+        "type": "object",
+        "description": "Alert aggregates for one overview window.",
+        "required": [
+          "total",
+          "high",
+          "pending",
+          "status_counts",
+          "triage_truncated",
+          "severity_distribution",
+          "trend",
+          "top_signatures",
+          "top_event_types",
+          "top_sources",
+          "top_targets",
+          "top_ports",
+          "recent_high",
+          "sankey"
+        ],
+        "properties": {
+          "high": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with `severity = 1`.",
+            "minimum": 0
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts still `open` (no triage row or an explicit `open` row).",
+            "minimum": 0
+          },
+          "recent_high": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecentEvent"
+            },
+            "description": "Newest high-severity alerts (`severity = 1`), up to 10."
+          },
+          "sankey": {
+            "$ref": "#/components/schemas/SankeyData",
+            "description": "Top attack relations for the Sankey diagram."
+          },
+          "severity_distribution": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertSeverityCount"
+            },
+            "description": "Alert count per severity present in the window, ordered by severity."
+          },
+          "status_counts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatusCount"
+            },
+            "description": "Counts for every triage status, including zeros."
+          },
+          "top_event_types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverviewEventTypeItem"
+            },
+            "description": "Top 10 event types by alert count."
+          },
+          "top_ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortCountItem"
+            },
+            "description": "Top 10 destination ports."
+          },
+          "top_signatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SignatureRankItem"
+            },
+            "description": "Top 10 signatures by alert count."
+          },
+          "top_sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceRankItem"
+            },
+            "description": "Top 10 threat sources."
+          },
+          "top_targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetRankItem"
+            },
+            "description": "Top 10 victim targets."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the window.",
+            "minimum": 0
+          },
+          "trend": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverviewTrendPoint"
+            },
+            "description": "Alert count time series, oldest bucket first, zero-filled. Each\n`severity_counts` entry is `[severity 1, 2, 3, 4]` counts."
+          },
+          "triage_truncated": {
+            "type": "boolean",
+            "description": "True when more than 5000 non-`open` triage rows exist; only the 5000\nmost recently updated are joined and older non-open states count as\n`open`."
+          }
+        }
+      },
       "AlertRawResponse": {
         "type": "object",
         "description": "Sanitized original EVE row for one alert.",
@@ -8322,6 +8530,29 @@
           }
         }
       },
+      "EventTypeOverview": {
+        "type": "object",
+        "description": "Count and top values for one application-layer event table.",
+        "required": [
+          "count",
+          "top"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Event records in the window.",
+            "minimum": 0
+          },
+          "top": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EventValueCount"
+            },
+            "description": "Top 10 non-empty values by count."
+          }
+        }
+      },
       "EventTypeStats": {
         "type": "object",
         "description": "Event type distribution and comparison statistics.",
@@ -8380,6 +8611,49 @@
             "type": "number",
             "format": "double",
             "description": "Share of all matching alerts, 0.0..=1.0."
+          }
+        }
+      },
+      "EventValueCount": {
+        "type": "object",
+        "description": "One value of an application-layer event ranking.",
+        "required": [
+          "value",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of records with this value.",
+            "minimum": 0
+          },
+          "value": {
+            "type": "string",
+            "description": "`query`, `sni` or `hostname` value."
+          }
+        }
+      },
+      "EventsOverview": {
+        "type": "object",
+        "description": "Application-layer event aggregates for the window.",
+        "required": [
+          "dns",
+          "tls",
+          "http"
+        ],
+        "properties": {
+          "dns": {
+            "$ref": "#/components/schemas/EventTypeOverview",
+            "description": "DNS queries."
+          },
+          "http": {
+            "$ref": "#/components/schemas/EventTypeOverview",
+            "description": "HTTP host names."
+          },
+          "tls": {
+            "$ref": "#/components/schemas/EventTypeOverview",
+            "description": "TLS server names."
           }
         }
       },
@@ -8891,6 +9165,143 @@
           }
         }
       },
+      "OverviewEventTypeItem": {
+        "type": "object",
+        "description": "One row of the overview event type ranking.",
+        "required": [
+          "event_type",
+          "count",
+          "high_count",
+          "share"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alert count for this type.",
+            "minimum": 0
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type (`scan_probe`, ...)."
+          },
+          "high_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with `severity = 1`.",
+            "minimum": 0
+          },
+          "share": {
+            "type": "number",
+            "format": "double",
+            "description": "Share of all alerts in the window, 0.0..=1.0."
+          }
+        }
+      },
+      "OverviewResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/overview` response.",
+        "required": [
+          "window",
+          "alerts",
+          "traffic",
+          "events"
+        ],
+        "properties": {
+          "alerts": {
+            "$ref": "#/components/schemas/AlertOverview",
+            "description": "Alert aggregates for the window."
+          },
+          "events": {
+            "$ref": "#/components/schemas/EventsOverview",
+            "description": "Application-layer event aggregates for the window."
+          },
+          "traffic": {
+            "$ref": "#/components/schemas/TrafficOverview",
+            "description": "Flow traffic aggregates for the window."
+          },
+          "window": {
+            "$ref": "#/components/schemas/OverviewWindow",
+            "description": "Effective time window and trend bucket width."
+          }
+        }
+      },
+      "OverviewTrendPoint": {
+        "type": "object",
+        "description": "One point of the overview alert trend.",
+        "required": [
+          "bucket",
+          "count",
+          "high_count",
+          "severity_counts"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "description": "Bucket start, UTC RFC 3339. Buckets are aligned to the epoch-based\nbucket grid; the first partial bucket is labelled with `window.from`."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the bucket.",
+            "minimum": 0
+          },
+          "high_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts in the bucket with `severity = 1`.",
+            "minimum": 0
+          },
+          "severity_counts": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Counts indexed by severity 1..4 (four elements, always present).",
+            "maxItems": 4,
+            "minItems": 4
+          }
+        }
+      },
+      "OverviewWindow": {
+        "type": "object",
+        "description": "Effective overview time window (UTC RFC 3339).",
+        "required": [
+          "preset",
+          "from",
+          "to",
+          "bucket_seconds"
+        ],
+        "properties": {
+          "bucket_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Trend bucket width in seconds: 300 (1h), 3600 (24h) or 86400 (7d).",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "Inclusive lower bound (`to - window`).",
+            "example": "2026-12-14T00:00:00.000000Z"
+          },
+          "preset": {
+            "type": "string",
+            "description": "Fixed overview window presets.",
+            "enum": [
+              "1h",
+              "24h",
+              "7d"
+            ]
+          },
+          "to": {
+            "type": "string",
+            "description": "Exclusive upper bound (request time).",
+            "example": "2026-12-15T00:00:00.000000Z"
+          }
+        }
+      },
       "PcapItem": {
         "type": "object",
         "description": "One `pcap` row.",
@@ -9218,6 +9629,28 @@
           }
         }
       },
+      "PortCountItem": {
+        "type": "object",
+        "description": "One row of the destination port ranking.",
+        "required": [
+          "dest_port",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts on this port.",
+            "minimum": 0
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          }
+        }
+      },
       "ProfileEventKindStats": {
         "type": "object",
         "description": "Totals for one event table in the profile window.",
@@ -9522,6 +9955,45 @@
           "dest_ip": {
             "type": "string",
             "description": "Destination address (IPv4 without the `::ffff:` prefix)."
+          }
+        }
+      },
+      "ProtocolTrafficItem": {
+        "type": "object",
+        "description": "One row of the traffic protocol breakdown.",
+        "required": [
+          "proto",
+          "app_proto",
+          "flows",
+          "bytes",
+          "packets"
+        ],
+        "properties": {
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol; empty when unknown."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total bytes in both directions.",
+            "minimum": 0
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of flow records.",
+            "minimum": 0
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total packets in both directions.",
+            "minimum": 0
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
           }
         }
       },
@@ -12413,6 +12885,48 @@
           }
         }
       },
+      "SignatureRankItem": {
+        "type": "object",
+        "description": "One row of the top signature ranking.",
+        "required": [
+          "signature_id",
+          "signature",
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Alerts with this signature.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Most severe (minimum) severity value seen for this signature.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Signature text (the newest text observed for this id in the window)."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
+          }
+        }
+      },
       "SourceRankItem": {
         "type": "object",
         "description": "One row of the threat source ranking.",
@@ -12956,6 +13470,43 @@
           }
         }
       },
+      "TrafficOverview": {
+        "type": "object",
+        "description": "Flow traffic aggregates for the window.",
+        "required": [
+          "flows",
+          "bytes",
+          "packets",
+          "protocols"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total bytes in both directions.",
+            "minimum": 0
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of flow records in the window.",
+            "minimum": 0
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total packets in both directions.",
+            "minimum": 0
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProtocolTrafficItem"
+            },
+            "description": "Top 12 `(proto, app_proto)` groups by flow count."
+          }
+        }
+      },
       "TrendPoint": {
         "type": "object",
         "description": "One point of the time trend.",
@@ -13132,6 +13683,15 @@
           }
         }
       },
+      "WindowPreset": {
+        "type": "string",
+        "description": "Fixed overview window presets.",
+        "enum": [
+          "1h",
+          "24h",
+          "7d"
+        ]
+      },
       "Workbench": {
         "type": "object",
         "description": "Workbench summary.",
@@ -13199,6 +13759,10 @@
     {
       "name": "dashboard",
       "description": "Cockpit aggregates over alerts"
+    },
+    {
+      "name": "overview",
+      "description": "Read-only overview aggregates for fixed time windows"
     },
     {
       "name": "pcap",

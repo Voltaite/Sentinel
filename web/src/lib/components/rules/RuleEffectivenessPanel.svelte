@@ -341,7 +341,7 @@
 							{@const badge = verdictMeta(item.verdict)}
 							{@const heights = dailyBarHeights(item.daily)}
 							<li
-								class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6] lg:min-h-10 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-start lg:gap-2"
+								class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover lg:min-h-10 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-start lg:gap-2"
 							>
 								<div class="col-span-2 min-w-0 lg:col-span-1">
 									<span class="block text-[11px] text-ink-3 lg:hidden">SID / 描述</span>

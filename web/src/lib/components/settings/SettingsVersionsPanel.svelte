@@ -270,7 +270,7 @@
 				<li
 					class="min-w-0 px-3 py-2.5 transition-colors duration-150 {selectedVersion === item.version
 						? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
-						: 'hover:bg-[#F3FAF6]'}"
+						: 'hover:bg-row-hover'}"
 				>
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
