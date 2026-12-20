@@ -31,7 +31,7 @@ function searchParam(page: Page, key: string): string | null {
 	return new URL(page.url()).searchParams.get(key);
 }
 
-test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, settings and audit', async ({
+test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, settings and audit', async ({
 	page
 }) => {
 	test.setTimeout(240_000);
@@ -49,6 +49,13 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await page.locator('#username').fill(state.admin.username);
 	await page.locator('#password').fill(state.admin.password);
 	await page.getByRole('button', { name: '登录', exact: true }).click();
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+	await expect(page.getByText(state.admin.username)).toBeVisible();
+	await expect(page.getByText('待处理告警').first()).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警趋势' })).toBeVisible();
+
+	await clickNav(page, '告警 Triage');
 	await expect(page).toHaveURL(/\/alerts$/);
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
@@ -56,7 +63,6 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 		page.locator('main li button').filter({ hasText: HIGH_ALERT.signature })
 	).toHaveCount(0);
 	await expect(page.getByText(`已加载 ${state.seedAlertCount} 条`)).toBeVisible();
-	await expect(page.getByText(state.admin.username)).toBeVisible();
 
 	// --- 2. SSE: live insert shows the pending banner, no auto-jump, refresh adds it ---
 	await expect(page.getByText('实时已连接')).toBeVisible({ timeout: 20_000 });
@@ -94,9 +100,9 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	const severityFilterSection = page.locator('section').filter({ hasText: '严重级别' });
 	await expect(severityFilterSection.locator('button[aria-pressed="true"]')).toHaveText('严重');
 
-	await clickNav(page, '统计');
+	await clickNav(page, '总览');
 	await expect(page).toHaveURL(/\/dashboard$/);
-	await expect(page.getByRole('heading', { name: '统计驾驶舱' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
 	await page.goBack();
 	await expect(page).toHaveURL(/\/alerts\?.*severity=1.*event_type=network_attack/);
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
@@ -179,127 +185,311 @@ test('authenticated main flow: login, alerts, SSE, triage, PCAP, dashboard, sett
 	await expect(drawer.getByText('已保存备注：e2e triage note')).toBeVisible();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
 
-	// --- 6. Dashboard modules and click-to-filter URL updates ---
-	await clickNav(page, '统计');
+	// --- 6. Overview modules, filtered view, drill-down links and deep-links ---
+	const [overviewResponse] = await Promise.all([
+		page.waitForResponse(
+			(res) => new URL(res.url()).pathname === '/api/v1/overview'
+		),
+		clickNav(page, '总览')
+	]);
+	expect(overviewResponse.status()).toBe(200);
+	expect(
+		new URL(overviewResponse.url()).searchParams.get('window'),
+		'24h default overview request'
+	).toBe('24h');
 	await expect(page).toHaveURL(/\/dashboard$/);
-	await expect(page.getByRole('heading', { name: '统计驾驶舱' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警趋势' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警级别分布' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '攻击关系' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Top 签名' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Top 威胁来源' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Top 受害目标' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '流量与协议' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '应用层信号' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Top 目的端口' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '规则与情报源' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '传感器与摄取健康' })).toBeVisible();
 	await expect(page.getByText('待处理告警').first()).toBeVisible();
 	await expect(page.getByText('总告警').first()).toBeVisible();
 	await expect(page.getByText('高危告警').first()).toBeVisible();
 	await expect(page.getByText('处置进度').first()).toBeVisible();
-	await expect(page.getByRole('heading', { name: '攻击关系 Sankey' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: 'Top 10 威胁来源' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: 'Top 10 受害目标' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '最近事件' })).toBeVisible();
+	await expect(
+		page.locator('[role="img"][aria-label="告警趋势堆叠柱状图"] svg')
+	).toBeVisible({ timeout: 20_000 });
 
-	const distribution = page.locator('section').filter({
-		has: page.getByRole('heading', { name: '事件类型分布' })
-	});
+	// Window presets update the URL and request; 24h is omitted from the URL.
+	const [oneHourResponse] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/overview' &&
+				url.searchParams.get('window') === '1h'
+			);
+		}),
+		page.getByRole('button', { name: '1 小时', exact: true }).click()
+	]);
+	expect(oneHourResponse.status()).toBe(200);
+	await expect.poll(() => new URL(page.url()).search).toBe('?window=1h');
+	await expect(page.getByRole('button', { name: '1 小时', exact: true })).toHaveAttribute(
+		'aria-pressed',
+		'true'
+	);
+	const [dayResponse] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/overview' &&
+				url.searchParams.get('window') === '24h'
+			);
+		}),
+		page.getByRole('button', { name: '24 小时', exact: true }).click()
+	]);
+	expect(dayResponse.status()).toBe(200);
+	await expect.poll(() => new URL(page.url()).search).toBe('');
+
+	// Clicking an event type row writes event_type and opens the filtered view.
 	const authMeBeforeFilter = authMeRequests;
+	const overviewEventTypes = page.locator('section[aria-label="事件类型分布"]');
 	const [dashEventType] = await Promise.all([
-		page.waitForResponse(
-			(res) =>
-				res.url().includes('/api/v1/dashboard') && res.url().includes('event_type=network_attack')
-		),
-		distribution.getByRole('button').filter({ hasText: HIGH_ALERT.eventTypeLabel }).click()
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('event_type') === HIGH_ALERT.eventType
+			);
+		}),
+		overviewEventTypes
+			.getByRole('button')
+			.filter({ hasText: HIGH_ALERT.eventTypeLabel })
+			.first()
+			.click()
 	]);
 	expect(dashEventType.status()).toBe(200);
-	await expect.poll(() => searchParam(page, 'event_type')).toBe('network_attack');
+	await expect.poll(() => searchParam(page, 'event_type')).toBe(HIGH_ALERT.eventType);
+	const filterBar = page.locator('section[aria-label="筛选视图"]');
+	await expect(filterBar).toBeVisible();
+	await expect(filterBar.getByText(`事件类型：${HIGH_ALERT.eventTypeLabel}`)).toBeVisible();
+	await expect(filterBar.getByRole('button', { name: '重置筛选' })).toBeVisible();
+	await expect(
+		filterBar.getByRole('button', { name: '在告警页查看当前筛选' })
+	).toBeVisible();
+	await expect(
+		filterBar.getByText(
+			'筛选视图仅展示可筛选的告警模块；全局流量、应用层信号、Top 目的端口与最近高危模块在总览中查看，清除筛选后回到总览。'
+		)
+	).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
 	expect(authMeRequests, 'query-only goto should not re-fetch /auth/me').toBe(authMeBeforeFilter);
 
-	const [dashReset1] = await Promise.all([
-		page.waitForResponse(
-			(res) => res.url().includes('/api/v1/dashboard') && !res.url().includes('event_type=')
-		),
-		page.getByRole('button', { name: '重置筛选' }).click()
-	]);
-	expect(dashReset1.status()).toBe(200);
-	await expect.poll(() => new URL(page.url()).search).toBe('');
-	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
+	async function resetToOverview(): Promise<void> {
+		const [response] = await Promise.all([
+			page.waitForResponse(
+				(res) => new URL(res.url()).pathname === '/api/v1/overview'
+			),
+			filterBar.getByRole('button', { name: '重置筛选' }).click()
+		]);
+		expect(response.status()).toBe(200);
+		await expect.poll(() => new URL(page.url()).search).toBe('');
+		await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+		await expect(page.getByText('待处理告警').first()).toBeVisible();
+		await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'Top 威胁来源' })).toBeVisible();
+	}
+	await resetToOverview();
 
+	// Overview window=7d carries into the filtered view as the dashboard range.
+	const [sevenDayOverview] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return url.pathname === '/api/v1/overview' && url.searchParams.get('window') === '7d';
+		}),
+		page.getByRole('button', { name: '7 天', exact: true }).click()
+	]);
+	expect(sevenDayOverview.status()).toBe(200);
+	await expect.poll(() => searchParam(page, 'window')).toBe('7d');
+
+	const [filteredSevenDay] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('event_type') === HIGH_ALERT.eventType
+			);
+		}),
+		page
+			.locator('section[aria-label="事件类型分布"]')
+			.getByRole('button')
+			.filter({ hasText: HIGH_ALERT.eventTypeLabel })
+			.first()
+			.click()
+	]);
+	expect(filteredSevenDay.status()).toBe(200);
+	const filteredSevenUrl = new URL(filteredSevenDay.url());
+	const sevenFrom = Date.parse(filteredSevenUrl.searchParams.get('from') ?? '');
+	const sevenTo = Date.parse(filteredSevenUrl.searchParams.get('to') ?? '');
+	expect(Number.isFinite(sevenFrom) && Number.isFinite(sevenTo)).toBe(true);
+	expect(Math.abs(sevenTo - sevenFrom - 7 * 24 * 3600 * 1000)).toBeLessThan(120_000);
+	await expect.poll(() => searchParam(page, 'window')).toBe('7d');
+	await expect(page.getByRole('button', { name: '7 天', exact: true })).toHaveAttribute(
+		'aria-pressed',
+		'true'
+	);
+
+	// Changing the window inside the filtered view reloads /api/v1/dashboard with a 1h range.
+	const [filteredOneHour] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('event_type') === HIGH_ALERT.eventType &&
+				url.searchParams.get('from') !== null
+			);
+		}),
+		page.getByRole('button', { name: '1 小时', exact: true }).click()
+	]);
+	expect(filteredOneHour.status()).toBe(200);
+	const filteredOneUrl = new URL(filteredOneHour.url());
+	const oneFrom = Date.parse(filteredOneUrl.searchParams.get('from') ?? '');
+	const oneTo = Date.parse(filteredOneUrl.searchParams.get('to') ?? '');
+	expect(Number.isFinite(oneFrom) && Number.isFinite(oneTo)).toBe(true);
+	expect(Math.abs(oneTo - oneFrom - 3600 * 1000)).toBeLessThan(120_000);
+	await expect.poll(() => searchParam(page, 'window')).toBe('1h');
+	await expect(page.getByRole('button', { name: '1 小时', exact: true })).toHaveAttribute(
+		'aria-pressed',
+		'true'
+	);
+
+	// Reset filters preserves window=1h and returns to the overview.
+	const [overviewOneHour] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return url.pathname === '/api/v1/overview' && url.searchParams.get('window') === '1h';
+		}),
+		filterBar.getByRole('button', { name: '重置筛选' }).click()
+	]);
+	expect(overviewOneHour.status()).toBe(200);
+	await expect.poll(() => searchParam(page, 'window')).toBe('1h');
+
+	// Back to the default 24h window for the rest of the flow.
+	const [overviewTwentyFour] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return url.pathname === '/api/v1/overview' && url.searchParams.get('window') === '24h';
+		}),
+		page.getByRole('button', { name: '24 小时', exact: true }).click()
+	]);
+	expect(overviewTwentyFour.status()).toBe(200);
+	await expect.poll(() => new URL(page.url()).search).toBe('');
+
+	// Top source row writes src_ip.
 	const [dashSource] = await Promise.all([
-		page.waitForResponse(
-			(res) =>
-				res.url().includes('/api/v1/dashboard') && res.url().includes('src_ip=10.0.0.5')
-		),
-		page.locator('button[title^="按来源 IP 10.0.0.5 筛选"]').click()
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('src_ip') === HIGH_ALERT.srcIp
+			);
+		}),
+		page.locator(`button[title^="按来源 IP ${HIGH_ALERT.srcIp} 筛选"]`).click()
 	]);
 	expect(dashSource.status()).toBe(200);
-	await expect.poll(() => searchParam(page, 'src_ip')).toBe('10.0.0.5');
-	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
+	await expect.poll(() => searchParam(page, 'src_ip')).toBe(HIGH_ALERT.srcIp);
+	await expect(filterBar.getByText(`来源 IP：${HIGH_ALERT.srcIp}`)).toBeVisible();
+	await resetToOverview();
 
-	const [dashReset2] = await Promise.all([
-		page.waitForResponse(
-			(res) => res.url().includes('/api/v1/dashboard') && !res.url().includes('src_ip=')
-		),
-		page.getByRole('button', { name: '重置筛选' }).click()
+	// Top signature row writes signature_id.
+	const [dashSignature] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('signature_id') === String(HIGH_ALERT.signatureId)
+			);
+		}),
+		page.locator(`button[title^="按签名 ID ${HIGH_ALERT.signatureId} 筛选"]`).click()
 	]);
-	expect(dashReset2.status()).toBe(200);
-	await expect.poll(() => new URL(page.url()).search).toBe('');
-	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
+	expect(dashSignature.status()).toBe(200);
+	await expect.poll(() => searchParam(page, 'signature_id')).toBe(
+		String(HIGH_ALERT.signatureId)
+	);
+	await expect(filterBar.getByText(`签名 ID：${HIGH_ALERT.signatureId}`)).toBeVisible();
+	await resetToOverview();
 
+	// Top destination port row writes dst_port only.
+	const [dashPort] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('dst_port') === String(HIGH_ALERT.dstPort) &&
+				url.searchParams.get('dst_ip') === null
+			);
+		}),
+		page.locator(`button[title^="按目的端口 ${HIGH_ALERT.dstPort} 筛选"]`).click()
+	]);
+	expect(dashPort.status()).toBe(200);
+	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
+	await expect(searchParam(page, 'dst_ip')).toBeNull();
+	await expect(filterBar.getByText(`目标端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
+	await resetToOverview();
+
+	// Top target row writes dst_ip + dst_port.
 	const [dashTarget] = await Promise.all([
-		page.waitForResponse(
-			(res) =>
-				res.url().includes('/api/v1/dashboard') &&
-				res.url().includes('dst_ip=10.0.0.10') &&
-				res.url().includes('dst_port=443')
-		),
-		page.locator('button[title^="按目标 10.0.0.10:443 筛选"]').click()
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('dst_ip') === HIGH_ALERT.dstIp &&
+				url.searchParams.get('dst_port') === String(HIGH_ALERT.dstPort)
+			);
+		}),
+		page.locator(
+			`button[title^="按目标 ${HIGH_ALERT.dstIp}:${HIGH_ALERT.dstPort} 筛选"]`
+		).click()
 	]);
 	expect(dashTarget.status()).toBe(200);
-	await expect.poll(() => searchParam(page, 'dst_ip')).toBe('10.0.0.10');
-	await expect.poll(() => searchParam(page, 'dst_port')).toBe('443');
-	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
+	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
+	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
+	await expect(filterBar.getByText(`目标 IP：${HIGH_ALERT.dstIp}`)).toBeVisible();
+	await expect(filterBar.getByText(`目标端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
 
-	// Dashboard filtered URL survives browser back/forward when leaving for
-	// /alerts via the carry-filters link and returning.
-	await page.getByRole('button', { name: '在告警页查看当前筛选' }).click();
+	// Filtered URL survives browser back/forward when leaving for /alerts via
+	// the carry-filters link and returning.
+	await filterBar.getByRole('button', { name: '在告警页查看当前筛选' }).click();
 	await expect(page).toHaveURL(/\/alerts\?/);
-	await expect.poll(() => searchParam(page, 'dst_ip')).toBe('10.0.0.10');
-	await expect.poll(() => searchParam(page, 'dst_port')).toBe('443');
+	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
+	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	await page.goBack();
 	await expect(page).toHaveURL(/\/dashboard\?/);
-	await expect.poll(() => searchParam(page, 'dst_ip')).toBe('10.0.0.10');
-	await expect.poll(() => searchParam(page, 'dst_port')).toBe('443');
+	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
+	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
+	await expect(filterBar).toBeVisible();
+	await expect(filterBar.getByText(`目标 IP：${HIGH_ALERT.dstIp}`)).toBeVisible();
+	await expect(filterBar.getByText(`目标端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
-	await expect(
-		page.locator('label').filter({ hasText: '目标 IP（dst_ip）' }).locator('input').first()
-	).toHaveValue('10.0.0.10');
-	await expect(
-		page.locator('label').filter({ hasText: '目标端口（dst_port）' }).locator('input').first()
-	).toHaveValue('443');
 
 	await page.goForward();
 	await expect(page).toHaveURL(/\/alerts\?/);
-	await expect.poll(() => searchParam(page, 'dst_ip')).toBe('10.0.0.10');
+	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	await page.goBack();
 	await expect(page).toHaveURL(/\/dashboard\?/);
-	await expect.poll(() => searchParam(page, 'dst_ip')).toBe('10.0.0.10');
+	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
+	await expect(filterBar).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
 
-	const [dashReset3] = await Promise.all([
-		page.waitForResponse(
-			(res) => res.url().includes('/api/v1/dashboard') && !res.url().includes('dst_ip=')
-		),
-		page.getByRole('button', { name: '重置筛选' }).click()
-	]);
-	expect(dashReset3.status()).toBe(200);
-	await expect.poll(() => new URL(page.url()).search).toBe('');
-	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
+	await resetToOverview();
 
-	// Recent events deep-link to /alerts?...&alert_id=... and open the drawer.
-	const recentSection = page.locator('section').filter({
-		has: page.getByRole('heading', { name: '最近事件' })
-	});
+	// Recent high-severity alert rows deep-link to /alerts?...&alert_id=... and open the drawer.
+	const recentSection = page.locator('section[aria-label="最近高危告警"]');
 	await recentSection
 		.locator('button')
 		.filter({ hasText: HIGH_ALERT.signatureZh })

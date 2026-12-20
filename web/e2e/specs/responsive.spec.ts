@@ -14,7 +14,7 @@ const VIEWPORTS = [
 
 const PAGES = [
 	{ path: '/alerts', label: '告警' },
-	{ path: '/dashboard', label: '统计' },
+	{ path: '/dashboard', label: '总览' },
 	{ path: '/settings', label: '设置' },
 	{ path: '/rules', label: '规则' },
 	{ path: '/assets', label: '资产' },
@@ -30,9 +30,10 @@ async function waitPageReady(page: Page, pagePath: string): Promise<void> {
 			).toBeVisible();
 			break;
 		case '/dashboard':
-			await expect(page.getByRole('heading', { name: '统计驾驶舱' })).toBeVisible();
-			await expect(page.getByRole('heading', { name: '最近事件' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
 			await expect(page.getByText('待处理告警').first()).toBeVisible();
+			await expect(page.getByRole('heading', { name: '告警趋势' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
 			break;
 		case '/settings':
 			await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
@@ -97,7 +98,7 @@ test.describe('responsive layout', () => {
 		});
 	}
 
-	test('dashboard workbench grid is 4-in-a-row at 1920/1440 and 2x2 at 1366/1080', async ({
+	test('overview KPI grid is 4-in-a-row at 1920/1440 and 2x2 at 1366/1080', async ({
 		page
 	}) => {
 		test.setTimeout(120_000);

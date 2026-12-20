@@ -17,10 +17,10 @@ import {
 import { HIGH_ALERT, SYSLOG_HOST_OPEN } from '../seed-data';
 import { readState } from '../state';
 
-test('open mode (require_auth=false): anonymous app shell, triage, dashboard and settings writes', async ({
+test('open mode (require_auth=false): anonymous app shell, overview, triage and settings writes', async ({
 	page
 }) => {
-	test.setTimeout(150_000);
+	test.setTimeout(180_000);
 	const state = readState();
 	const base = state.open.url;
 
@@ -30,12 +30,54 @@ test('open mode (require_auth=false): anonymous app shell, triage, dashboard and
 	expect(me.effective_role).toBe('admin');
 
 	await page.goto(`${base}/`);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
+	await expect(page.getByText('待处理告警').first()).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警趋势' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+
+	// Anonymous visitors can drill into the filtered view and reset back.
+	const overviewEventTypes = page.locator('section[aria-label="事件类型分布"]');
+	const [openEventType] = await Promise.all([
+		page.waitForResponse((res) => {
+			const url = new URL(res.url());
+			return (
+				url.pathname === '/api/v1/dashboard' &&
+				url.searchParams.get('event_type') === HIGH_ALERT.eventType
+			);
+		}),
+		overviewEventTypes
+			.getByRole('button')
+			.filter({ hasText: HIGH_ALERT.eventTypeLabel })
+			.first()
+			.click()
+	]);
+	expect(openEventType.status()).toBe(200);
+	await expect
+		.poll(() => new URL(page.url()).searchParams.get('event_type'))
+		.toBe(HIGH_ALERT.eventType);
+	const openFilterBar = page.locator('section[aria-label="筛选视图"]');
+	await expect(openFilterBar).toBeVisible();
+	await expect(openFilterBar.getByText(`事件类型：${HIGH_ALERT.eventTypeLabel}`)).toBeVisible();
+	const [openReset] = await Promise.all([
+		page.waitForResponse(
+			(res) => new URL(res.url()).pathname === '/api/v1/overview'
+		),
+		openFilterBar.getByRole('button', { name: '重置筛选' }).click()
+	]);
+	expect(openReset.status()).toBe(200);
+	await expect.poll(() => new URL(page.url()).search).toBe('');
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+
+	// Alert triage is operable without a login.
+	await clickNav(page, '告警 Triage');
 	await expect(page).toHaveURL(/\/alerts$/);
 	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
 	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
-	// Alert triage is operable without a login.
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toBeEnabled();
 	const [triageResponse] = await Promise.all([
@@ -57,12 +99,13 @@ test('open mode (require_auth=false): anonymous app shell, triage, dashboard and
 	);
 	expect(triageState.status).toBe('acknowledged');
 
-	// Dashboard works with the anonymous identity.
-	await clickNav(page, '统计');
+	// Overview still works with the anonymous identity.
+	await clickNav(page, '总览');
 	await expect(page).toHaveURL(/\/dashboard$/);
-	await expect(page.getByRole('heading', { name: '统计驾驶舱' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '最近事件' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+	await expect(page.getByText('待处理告警').first()).toBeVisible();
 
 	// Settings page loads and PATCH + apply work in open mode (anonymous admin).
 	await clickNav(page, '设置');
