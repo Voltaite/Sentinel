@@ -9,7 +9,7 @@ export const THEME_STORAGE_KEY = 'sentinel.theme.v1';
 /** Browser chrome color for `<meta name="theme-color">`, matched by the inline app.html script. */
 export const THEME_COLORS: Record<Theme, string> = {
 	dark: '#071019',
-	light: '#0B1219'
+	light: '#F8FAFC'
 };
 
 export interface ThemeStorage {

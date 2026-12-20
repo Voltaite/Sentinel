@@ -5,15 +5,15 @@
 	/* 90rem = 1440px: four workbench cards at 1440/1920, 2x2 at 1366/1080. */
 	--breakpoint-wide: 90rem;
 
-	/* 机架顶栏 */
-	--color-topbar: #0b1219;
+	/* 机架顶栏：默认浅色（深色在下方 @media screen 的 dark 块覆盖） */
+	--color-topbar: #f8fafc;
 	/* 顶栏底边：装饰分隔线，非控件边界（控件边界用 topbar-field-line） */
-	--color-topbar-line: #24313e;
-	--color-topbar-ink: #f1f5f9;
-	--color-topbar-muted: #9fb0be;
-	--color-topbar-accent: #34d399;
-	--color-topbar-field: #0f1a24;
-	--color-topbar-field-line: #556a80;
+	--color-topbar-line: #cbd6e0;
+	--color-topbar-ink: #0c1720;
+	--color-topbar-muted: #4b5c69;
+	--color-topbar-accent: #0b6e4f;
+	--color-topbar-field: #ffffff;
+	--color-topbar-field-line: #7b8b9a;
 	--color-brand: #149d66;
 	--color-brand-ink: #07130d;
 
