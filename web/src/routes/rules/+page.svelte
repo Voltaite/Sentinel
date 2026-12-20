@@ -595,13 +595,6 @@
 						但回滚按钮仍直接调用 POST /api/v1/rules/rollback，由后台任务返回结果或失败原因。
 					</span>
 				</li>
-				<li class="flex gap-2">
-					<span class="text-ink-4">·</span>
-					<span>
-						<strong class="font-medium text-ink">规则源类型：</strong>RuleSourceView 没有独立的类型字段，
-						仅展示实际返回的 name / url / enabled / status / rules / last_success / message / consecutive_failures / next_retry。
-					</span>
-				</li>
 			</ul>
 		</section>
 	{:else}

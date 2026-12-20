@@ -51,6 +51,12 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 pub const MAX_REDIRECTS: usize = 5;
 /// Base SID for generated Feodo Tracker rules; the feed itself carries no SIDs.
 pub const FEODO_SID_BASE: u32 = 907_000_000;
+/// Base SID for generated IP list rules (IPsum levels, etc.); the list carries
+/// no SIDs. The range 908000000..=908999999 is reserved for a single ip-list
+/// source because all such entries share this counter.
+pub const IP_LIST_SID_BASE: u32 = 908_000_000;
+/// Maximum number of distinct entries accepted from an ip-list source.
+pub const IP_LIST_MAX_ENTRIES: usize = 1_000_000;
 /// Source status when a URL needs `{auth_key}` but no `auth_key` is configured.
 pub const NEEDS_AUTH_KEY_STATUS: &str = "needs_auth_key";
 /// Operator-facing message for a source missing its required `auth_key`.
@@ -185,6 +191,7 @@ fn http_error(source: &RuleSourceConfig, message: impl Into<String>) -> SourceEr
 pub fn license_for(name: &str) -> &'static str {
     match name {
         "et/open" => "mixed GPLv2/BSD",
+        "ipsum" => "Unlicense",
         "abuse.ch/feodotracker" | "abuse.ch/sslbl-ja3" | "abuse.ch/sslbl-cert" => "CC0-1.0",
         "abuse.ch/urlhaus" | "abuse.ch/threatfox" => {
             "abuse.ch Terms of Use (commercial use may require subscription)"
@@ -582,6 +589,11 @@ pub struct SourceState {
     pub name: String,
     /// Public URL (query stripped, no auth key).
     pub url: String,
+    /// Format that produced the cached payloads (`RuleSourceFormat::as_str`).
+    /// Missing in state files written before format tracking; treated as
+    /// matching the configured format so upgrades keep their cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     /// Last accepted payload.
     #[serde(default)]
     pub last_good: Option<PayloadState>,
@@ -591,6 +603,14 @@ pub struct SourceState {
 }
 
 impl SourceState {
+    /// Whether the cached payloads were parsed with the current source format.
+    #[must_use]
+    pub fn matches_format(&self, format: RuleSourceFormat) -> bool {
+        self.format
+            .as_deref()
+            .is_none_or(|cached| cached == format.as_str())
+    }
+
     /// Conditional headers for the next request. They follow `last_good`, so a
     /// rejected download cannot be resurrected by a later `304`.
     #[must_use]
@@ -730,26 +750,61 @@ async fn obtain_inner(
     }
     let public_url = source_public_url(source);
     let mut previous = load_state(sources_dir, &source.name, read_only)?;
-    if let Some(state) = &previous
-        && state.url != public_url
-    {
-        let previous_url = redact_secret_from_url(&state.url, configured_auth_key(source));
-        tracing::warn!(
-            target: "sentinel::rules",
-            "{}: URL changed from {} to {}{}",
-            source.name,
-            previous_url,
-            public_url,
-            if read_only {
+    if let Some(state) = &previous {
+        let url_changed = state.url != public_url;
+        let format_changed = !state.matches_format(source.format);
+        if url_changed || format_changed {
+            let suffix = if read_only {
                 "; ignoring the cached payload (read-only check)"
             } else {
                 "; clearing the cached payload"
+            };
+            match (url_changed, format_changed) {
+                (true, true) => {
+                    let previous_url =
+                        redact_secret_from_url(&state.url, configured_auth_key(source));
+                    let previous_format = state.format.as_deref().unwrap_or("unknown");
+                    tracing::warn!(
+                        target: "sentinel::rules",
+                        "{}: URL changed from {} to {} and format changed from {} to {}{}",
+                        source.name,
+                        previous_url,
+                        public_url,
+                        previous_format,
+                        source.format.as_str(),
+                        suffix
+                    );
+                }
+                (true, false) => {
+                    let previous_url =
+                        redact_secret_from_url(&state.url, configured_auth_key(source));
+                    tracing::warn!(
+                        target: "sentinel::rules",
+                        "{}: URL changed from {} to {}{}",
+                        source.name,
+                        previous_url,
+                        public_url,
+                        suffix
+                    );
+                }
+                (false, true) => {
+                    let previous_format = state.format.as_deref().unwrap_or("unknown");
+                    tracing::warn!(
+                        target: "sentinel::rules",
+                        "{}: format changed from {} to {}{}",
+                        source.name,
+                        previous_format,
+                        source.format.as_str(),
+                        suffix
+                    );
+                }
+                (false, false) => unreachable!(),
             }
-        );
-        if !read_only {
-            clear_state(sources_dir, &source.name);
+            if !read_only {
+                clear_state(sources_dir, &source.name);
+            }
+            previous = None;
         }
-        previous = None;
     }
 
     let auth_key = configured_auth_key(source);
@@ -773,7 +828,7 @@ async fn obtain_inner(
     let response = fetcher.fetch(source, &conditional).await?;
 
     if response.not_modified() {
-        let state = previous.ok_or_else(|| SourceError::NotModifiedWithoutCache {
+        let mut state = previous.ok_or_else(|| SourceError::NotModifiedWithoutCache {
             name: source.name.clone(),
         })?;
         let good = state
@@ -782,6 +837,7 @@ async fn obtain_inner(
             .ok_or_else(|| SourceError::NotModifiedWithoutCache {
                 name: source.name.clone(),
             })?;
+        state.format = Some(source.format.as_str().to_owned());
         let path = sources_dir.join(&good.raw_file);
         let body = std::fs::read(&path).map_err(|source_error| SourceError::Io {
             path: path.display().to_string(),
@@ -831,10 +887,12 @@ async fn obtain_inner(
     let mut state = previous.unwrap_or_else(|| SourceState {
         name: source.name.clone(),
         url: public_url.clone(),
+        format: None,
         last_good: None,
         last_download: None,
     });
     state.url = public_url;
+    state.format = Some(source.format.as_str().to_owned());
     state.last_download = Some(payload.clone());
     Ok(SourceFetch {
         state,
@@ -875,6 +933,7 @@ pub fn commit_good(
     payload.raw_file = good_file_name(source);
     write_atomic(&sources_dir.join(&payload.raw_file), &fetch.body)?;
     let mut state = fetch.state.clone();
+    state.format = Some(source.format.as_str().to_owned());
     state.last_good = Some(payload);
     save_state(sources_dir, &state)
 }
@@ -977,6 +1036,7 @@ fn extension(source: &RuleSourceConfig) -> &'static str {
         RuleSourceFormat::Rules => "rules",
         RuleSourceFormat::TarGz => "tar.gz",
         RuleSourceFormat::FeodoCsv => "csv",
+        RuleSourceFormat::IpList => "list",
     }
 }
 
@@ -1064,6 +1124,7 @@ pub fn parse_payload(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Ru
         }
         RuleSourceFormat::TarGz => parse_archive(source, payload),
         RuleSourceFormat::FeodoCsv => parse_feodo_csv(source, payload),
+        RuleSourceFormat::IpList => parse_ip_list(source, payload),
     }
 }
 
@@ -1366,6 +1427,161 @@ fn parse_feodo_csv(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule
     Ok(rules)
 }
 
+/// Convert a plain IPv4 list (IPsum levels) into `alert ip` rules.
+///
+/// Each non-blank, non-`#` line is trimmed and parsed as an IPv4 address or
+/// CIDR block (`/1`..`/32`; `/32` is normalized to the bare address) with an
+/// optional whitespace-separated numeric score. CIDR prefixes must be plain
+/// ASCII decimal digits without a leading `+` or leading zeros, so `/024`,
+/// `/+24` and `/032` are malformed. Host bits of non-`/32` CIDRs are not
+/// normalized: entries are deduplicated by parsed IP text plus prefix.
+/// Malformed lines (including IPv6) are skipped and summarized in one warning.
+/// Unique entries are sorted by address then prefix and receive stable SIDs
+/// `908000000 + index`. Adding a unique entry past [`IP_LIST_MAX_ENTRIES`]
+/// fails immediately instead of collecting and sorting the whole list.
+fn parse_ip_list(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>, SourceError> {
+    let text = String::from_utf8_lossy(payload);
+    let mut by_entry: std::collections::HashMap<String, (u32, u8)> =
+        std::collections::HashMap::new();
+    let mut skipped = 0usize;
+    let mut first_error: Option<String> = None;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match parse_ip_list_line(line) {
+            Ok((normalized, address, prefix)) => {
+                let existing = by_entry.len();
+                if existing >= IP_LIST_MAX_ENTRIES && !by_entry.contains_key(&normalized) {
+                    let sid_end = IP_LIST_SID_BASE + IP_LIST_MAX_ENTRIES as u32 - 1;
+                    return Err(SourceError::Parse {
+                        name: source.name.clone(),
+                        message: format!(
+                            "{} entries exceed the generated SID range {IP_LIST_SID_BASE}..={sid_end}",
+                            existing + 1
+                        ),
+                    });
+                }
+                by_entry.insert(normalized, (address, prefix));
+            }
+            Err(reason) => {
+                skipped += 1;
+                if first_error.is_none() {
+                    first_error = Some(ip_list_first_error(source, index + 1, line, reason));
+                }
+            }
+        }
+    }
+    if skipped > 0 {
+        let first = first_error.as_deref().unwrap_or("malformed IP list line");
+        tracing::warn!(
+            target: "sentinel::rules",
+            "{}",
+            ip_list_warning(source, skipped, first)
+        );
+    }
+
+    let mut entries: Vec<(u32, u8, String)> = by_entry
+        .into_iter()
+        .map(|(normalized, (address, prefix))| (address, prefix, normalized))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    let mut rules = Vec::with_capacity(entries.len());
+    let message = parse::escape_option_value("IPsum listed scanner or abusive host");
+    let metadata = parse::escape_option_value(&source.name);
+    for (index, (_, _, address)) in entries.iter().enumerate() {
+        let sid = IP_LIST_SID_BASE + index as u32;
+        let line = format!(
+            "alert ip any any -> {address} any (msg:\"{message}\"; \
+             classtype:attempted-recon; sid:{sid}; rev:1; \
+             metadata: source {metadata};)"
+        );
+        let rule = parse::parse_rule_line(&line, &source.name, &format!("{}:{sid}", source.name))
+            .map_err(|err| SourceError::Parse {
+            name: source.name.clone(),
+            message: err.to_string(),
+        })?;
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
+/// Parse one IP list line into `(normalized, numeric address, prefix)`.
+///
+/// The first token must be IPv4 or IPv4 CIDR; any remaining tokens must be
+/// decimal digits (an optional score column such as `IP<TAB>score`).
+fn parse_ip_list_line(line: &str) -> Result<(String, u32, u8), &'static str> {
+    let mut tokens = line.split_ascii_whitespace();
+    let address = tokens.next().ok_or("missing address")?;
+    for token in tokens {
+        if !token.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("unexpected token after address (only a numeric score is allowed)");
+        }
+    }
+    let (ip_text, prefix_text) = match address.split_once('/') {
+        Some((ip_text, prefix_text)) => (ip_text, Some(prefix_text)),
+        None => (address, None),
+    };
+    let ip: std::net::Ipv4Addr = ip_text
+        .parse()
+        .map_err(|_| "not an IPv4 address or CIDR block")?;
+    let prefix: u8 = match prefix_text {
+        Some(text) => parse_ip_list_prefix(text)?,
+        None => 32,
+    };
+    let normalized = if prefix == 32 {
+        ip.to_string()
+    } else {
+        format!("{ip}/{prefix}")
+    };
+    Ok((normalized, u32::from(ip), prefix))
+}
+
+/// Strict CIDR prefix: ASCII decimal digits only, no leading `+`, no leading
+/// zeros (`/024`, `/+24`, `/032` are rejected), and the value must be 1..=32.
+fn parse_ip_list_prefix(text: &str) -> Result<u8, &'static str> {
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err("CIDR prefix must be 1..=32");
+    }
+    let value: u8 = text.parse().map_err(|_| "CIDR prefix must be 1..=32")?;
+    if !(1..=32).contains(&value) {
+        return Err("CIDR prefix must be 1..=32");
+    }
+    Ok(value)
+}
+
+/// Format the first malformed-line diagnostic. The raw line is redacted
+/// before truncation and debug escaping, so a long key, a key crossing the
+/// 80-character boundary, or a key containing quotes/backslashes cannot leak
+/// a prefix into the warning.
+fn ip_list_first_error(
+    source: &RuleSourceConfig,
+    line_number: usize,
+    line: &str,
+    reason: &str,
+) -> String {
+    let redacted = redact_error_text(source, line);
+    let snippet: String = redacted.chars().take(80).collect();
+    format!("line {line_number}: {snippet:?}: {reason}")
+}
+
+/// Warning line for skipped malformed IP list lines. Redaction happens both
+/// when the first error is formatted and here as defense in depth, so a key
+/// in a malformed line never reaches the log. Kept pure so tests can assert
+/// the exact text.
+fn ip_list_warning(source: &RuleSourceConfig, skipped: usize, first_error: &str) -> String {
+    format!(
+        "{}: skipped {skipped} malformed IP list line(s); first: {}",
+        source.name,
+        redact_error_text(source, first_error)
+    )
+}
+
 /// Minimal CSV field splitter: quoted fields may contain commas and `""`.
 fn csv_fields(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
@@ -1598,14 +1814,45 @@ mod tests {
         let state = SourceState {
             name: "et/open".to_owned(),
             url: "https://example.test/a".to_owned(),
+            format: Some("rules".to_owned()),
             last_good: Some(payload.clone()),
             last_download: Some(payload),
         };
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir, "et/open", false).unwrap().unwrap();
         assert_eq!(loaded, state);
+        assert_eq!(loaded.format.as_deref(), Some("rules"));
         assert_eq!(loaded.conditional().etag.as_deref(), Some("\"abc\""));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_state_without_format_deserializes_and_matches_the_current_format() {
+        let legacy = serde_json::json!({
+            "name": "feed",
+            "url": "https://example.test/feed.rules",
+            "last_good": {
+                "sha256": "abc",
+                "etag": "\"old\"",
+                "last_modified": null,
+                "fetched_at": "2026-01-01T00:00:00Z",
+                "rules": 1,
+                "raw_file": "feed.good.rules"
+            }
+        });
+        let state: SourceState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(state.format, None);
+        assert!(state.matches_format(RuleSourceFormat::Rules));
+        assert_eq!(
+            serde_json::to_value(&state).unwrap().get("format"),
+            None,
+            "missing format stays omitted when serialized"
+        );
+
+        let mut tracked = state;
+        tracked.format = Some("ip-list".to_owned());
+        assert!(tracked.matches_format(RuleSourceFormat::IpList));
+        assert!(!tracked.matches_format(RuleSourceFormat::Rules));
     }
 
     #[tokio::test]
@@ -2821,6 +3068,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_format_change_clears_the_cached_state_and_does_not_send_the_old_etag() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-source-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        let first = FakeFetcher::ok(b"alert ip any any -> any any (sid:1;)\n", "\"one\"");
+        let fetch = obtain(&first, &source, &dir, false, false).await.unwrap();
+        commit_download(&dir, &fetch).unwrap();
+        commit_good(&dir, &source, &fetch).unwrap();
+        let saved = load_state(&dir, "feed", false).unwrap().unwrap();
+        assert_eq!(saved.format.as_deref(), Some("rules"));
+
+        source.format = RuleSourceFormat::IpList;
+        // A read-only check ignores the cache without deleting it.
+        let read_only = FakeFetcher::ok(b"203.0.113.9\n", "\"two\"");
+        let fetch = obtain(&read_only, &source, &dir, false, true)
+            .await
+            .unwrap();
+        assert_eq!(fetch.state.format.as_deref(), Some("ip-list"));
+        assert!(fetch.state.last_good.is_none());
+        assert_eq!(
+            read_only.seen_conditional.lock().unwrap().as_ref().unwrap(),
+            &ConditionalHeaders::default()
+        );
+        assert_eq!(
+            load_state(&dir, "feed", false)
+                .unwrap()
+                .unwrap()
+                .format
+                .as_deref(),
+            Some("rules")
+        );
+
+        // A 304 after a format change must not reuse the old payload: with the
+        // cache cleared there is no conditional header to revalidate.
+        let not_modified = FakeFetcher::not_modified();
+        let error = obtain(&not_modified, &source, &dir, false, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SourceError::NotModifiedWithoutCache { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            not_modified
+                .seen_conditional
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap(),
+            &ConditionalHeaders::default()
+        );
+        assert!(load_state(&dir, "feed", false).unwrap().is_none());
+
+        // The next full download parses with the new format and saves it.
+        let second = FakeFetcher::ok(b"203.0.113.9\n", "\"two\"");
+        let fetch = obtain(&second, &source, &dir, false, false).await.unwrap();
+        commit_download(&dir, &fetch).unwrap();
+        let rules = parse_payload(&source, &fetch.body).unwrap();
+        assert_eq!(rules[0].sid, IP_LIST_SID_BASE);
+        assert_eq!(
+            load_state(&dir, "feed", false)
+                .unwrap()
+                .unwrap()
+                .format
+                .as_deref(),
+            Some("ip-list")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn plain_http_is_refused_unless_opted_in() {
         let dir = std::env::temp_dir().join(format!("sentinel-source-http-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2859,6 +3179,7 @@ mod tests {
         }
         assert_eq!(license_for("abuse.ch/other"), "abuse.ch Terms of Use");
         assert_eq!(license_for("custom"), "");
+        assert_eq!(license_for("ipsum"), "Unlicense");
     }
 
     #[test]
@@ -2897,5 +3218,240 @@ mod tests {
                 .unwrap()
                 .contains("Feodo Tracker C2")
         );
+    }
+
+    #[test]
+    fn ip_list_becomes_sorted_stable_rules() {
+        let payload = b"# IPsum sample\n\n\
+            203.0.113.9\n\
+            198.51.100.0/24\n\
+            203.0.113.9\n\
+            203.0.113.5\t9\n\
+            198.51.100.7/32\n\
+            198.51.100.7\n";
+        let source = source("ipsum", RuleSourceFormat::IpList);
+        let rules = parse_payload(&source, payload).unwrap();
+        let addresses: Vec<&str> = rules.iter().map(|rule| rule.dest_addr.as_str()).collect();
+        assert_eq!(
+            addresses,
+            vec![
+                "198.51.100.0/24",
+                "198.51.100.7",
+                "203.0.113.5",
+                "203.0.113.9"
+            ]
+        );
+        for (index, rule) in rules.iter().enumerate() {
+            assert_eq!(rule.sid, IP_LIST_SID_BASE + index as u32);
+            assert_eq!(rule.protocol, "ip");
+            assert_eq!(rule.direction, "->");
+            assert_eq!(rule.source, "ipsum");
+            assert_eq!(
+                rule.msg.as_deref(),
+                Some("IPsum listed scanner or abusive host")
+            );
+            assert_eq!(rule.classtype.as_deref(), Some("attempted-recon"));
+            assert_eq!(
+                rule.metadata,
+                vec![("source".to_owned(), "ipsum".to_owned())]
+            );
+            let reread = parse::parse_rule_line(&rule.raw, "ipsum", "test").unwrap();
+            assert_eq!(reread, *rule);
+        }
+
+        // Input order and duplicates do not change SIDs or normalized entries.
+        let reordered = b"203.0.113.9\n203.0.113.5 9\n198.51.100.7\n198.51.100.0/24\n";
+        let again = parse_payload(&source, reordered).unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .map(|rule| (rule.sid, rule.dest_addr.clone()))
+                .collect::<Vec<_>>(),
+            rules
+                .iter()
+                .map(|rule| (rule.sid, rule.dest_addr.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(good_file_name(&source).ends_with(".list"));
+    }
+
+    #[test]
+    fn ip_list_skips_malformed_lines_and_ipv6() {
+        let payload = b"# comment\n\
+            \n\
+            not-an-ip\n\
+            2001:db8::1\n\
+            1.2.3.4/0\n\
+            1.2.3.4/33\n\
+            1.2.3.4/024\n\
+            1.2.3.4/+24\n\
+            1.2.3.4/032\n\
+            1.2.3.4/24 extra\n\
+            1.2.3.4 12 x\n\
+            1.2.3.4/abc\n\
+            1.2.3.4/24/8\n\
+            10.0.0.1\t7\n";
+        let rules = parse_payload(&source("ipsum", RuleSourceFormat::IpList), payload).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].dest_addr, "10.0.0.1");
+        assert_eq!(rules[0].sid, IP_LIST_SID_BASE);
+    }
+
+    #[test]
+    fn ip_list_rejects_non_canonical_cidr_prefixes_and_keeps_valid_edges() {
+        let payload = b"192.0.2.1/024\n\
+            192.0.2.2/+24\n\
+            192.0.2.3/032\n\
+            192.0.2.4/0\n\
+            192.0.2.5/33\n\
+            192.0.2.6/1\n\
+            192.0.2.7/32\n";
+        let rules = parse_payload(&source("ipsum", RuleSourceFormat::IpList), payload).unwrap();
+        let addresses: Vec<&str> = rules.iter().map(|rule| rule.dest_addr.as_str()).collect();
+        assert_eq!(addresses, vec!["192.0.2.6/1", "192.0.2.7"]);
+    }
+
+    fn capture_warnings<F: FnOnce() -> R, R>(run: F) -> (R, String) {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = Buffer(buffer.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, run);
+        let text = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
+        (result, text)
+    }
+
+    #[test]
+    fn ip_list_warnings_redact_long_boundary_and_quoted_keys_before_truncation() {
+        let long_key = format!("leaklong-{}", "Q".repeat(120));
+        let crossing_key = format!("leakcross-{}", "W".repeat(100));
+        let quoted_key = "leaks3cr\"et\\k3y";
+
+        let cases: Vec<(String, Vec<&str>, String)> = vec![
+            (
+                long_key.clone(),
+                vec![&long_key[..12], &long_key[long_key.len() - 12..]],
+                format!("not-an-ip {long_key}"),
+            ),
+            (
+                crossing_key.clone(),
+                // 70 "x" + space leaves 9 key characters inside the 80-char
+                // snippet; a prefix longer than that can never appear.
+                vec![&crossing_key[..9]],
+                format!("{} {crossing_key}", "x".repeat(70)),
+            ),
+            (
+                quoted_key.to_owned(),
+                vec!["leaks3cr", "et\\k3y", "s3cr"],
+                format!("not-an-ip {quoted_key}"),
+            ),
+        ];
+
+        for (key, forbidden_fragments, line) in cases {
+            let mut source = source("ipsum", RuleSourceFormat::IpList);
+            source.url = "https://example.test/levels/3.txt".to_owned();
+            source.auth_key = Some(key.clone());
+            let payload = format!("{line}\n10.0.0.1\n");
+            let (rules, logs) =
+                capture_warnings(|| parse_payload(&source, payload.as_bytes()).unwrap());
+            assert_eq!(rules.len(), 1, "valid line still yields a rule");
+            assert!(
+                logs.contains("skipped 1 malformed IP list line(s)"),
+                "{logs}"
+            );
+            assert!(logs.contains("***"), "{logs}");
+            assert!(!logs.contains(key.as_str()), "key leaked: {logs}");
+            for fragment in forbidden_fragments {
+                assert!(
+                    !logs.contains(fragment),
+                    "key fragment {fragment:?} leaked: {logs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ip_list_warning_reports_first_error_and_redacts_keys() {
+        let mut source = source("ipsum", RuleSourceFormat::IpList);
+        source.url = "https://example.test/exports/{auth_key}/levels/3.txt".to_owned();
+        source.auth_key = Some("secret-key".to_owned());
+        let first = ip_list_first_error(&source, 2, "not-an-ip secret-key", "bad token");
+        assert!(!first.contains("secret-key"), "{first}");
+        assert!(first.contains("***"), "{first}");
+        let warning = ip_list_warning(&source, 3, &first);
+        assert!(
+            warning.contains("ipsum: skipped 3 malformed IP list line(s); first:"),
+            "{warning}"
+        );
+        assert!(!warning.contains("secret-key"), "{warning}");
+        assert!(
+            warning.contains("line 2: \"not-an-ip ***\": bad token"),
+            "{warning}"
+        );
+
+        let long_key = format!("key-{}", "A".repeat(400));
+        source.auth_key = Some(long_key.clone());
+        let long_first = ip_list_first_error(&source, 7, &format!("bad {long_key}"), "bad token");
+        assert!(!long_first.contains("AAAA"), "{long_first}");
+        let warning = ip_list_warning(&source, 1, &long_first);
+        assert!(!warning.contains(long_key.as_str()), "{warning}");
+    }
+
+    #[test]
+    fn ip_list_empty_payload_yields_no_rules() {
+        for payload in [&b""[..], b"# only comment\n\n"] {
+            let rules = parse_payload(&source("ipsum", RuleSourceFormat::IpList), payload).unwrap();
+            assert!(rules.is_empty());
+        }
+    }
+
+    #[test]
+    fn ip_list_over_one_million_entries_is_rejected() {
+        use std::fmt::Write as _;
+
+        let mut payload = String::with_capacity(16 * 1024 * 1024);
+        for index in 0..=1_000_000u32 {
+            writeln!(
+                payload,
+                "10.{}.{}.{}",
+                index >> 16,
+                (index >> 8) & 0xFF,
+                index & 0xFF
+            )
+            .unwrap();
+        }
+        let error = parse_payload(
+            &source("ipsum", RuleSourceFormat::IpList),
+            payload.as_bytes(),
+        )
+        .unwrap_err();
+        match error {
+            SourceError::Parse { name, message } => {
+                assert_eq!(name, "ipsum");
+                assert!(message.contains("1000001"), "{message}");
+                assert!(message.contains(&IP_LIST_SID_BASE.to_string()), "{message}");
+                assert!(message.contains("SID range"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 }

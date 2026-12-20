@@ -22,7 +22,7 @@ use sentinel::config::{
     SuricataConfig,
 };
 use sentinel::rules::reload::{CommandFuture, CommandSender, ReloadError};
-use sentinel::rules::source::{FetchFuture, FetchResponse, Fetcher};
+use sentinel::rules::source::{FetchFuture, FetchResponse, Fetcher, IP_LIST_SID_BASE};
 use sentinel::rules::{
     RulesLock, UpdateOptions, read_status, run_rollback, run_update, run_update_with_budget,
     verify_current, versions,
@@ -933,6 +933,7 @@ async fn placeholder_source_without_key_is_skipped_and_reported_as_needs_auth_ke
         &sentinel::rules::source::SourceState {
             name: "urlhaus".to_owned(),
             url: template.to_owned(),
+            format: None,
             last_good: Some(cached_payload.clone()),
             last_download: Some(cached_payload),
         },
@@ -1506,5 +1507,430 @@ async fn a_stuck_reload_times_out_and_releases_the_lock() {
     drop(lock);
     let status = read_status(&config.rules).unwrap();
     assert_eq!(status.consecutive_failures, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn ip_list_source(name: &str) -> RuleSourceConfig {
+    RuleSourceConfig {
+        name: name.to_owned(),
+        url: "https://example.test/ipsum/levels/3.txt".to_owned(),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::IpList,
+    }
+}
+
+#[tokio::test]
+async fn ip_list_source_generates_expected_rules_and_sids() {
+    let dir = temp_dir("ip-list");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![ip_list_source("ipsum")];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(4, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([(
+        "ipsum".to_owned(),
+        b"# levels/3 sample\n\
+          203.0.113.9\n\
+          198.51.100.0/24\n\
+          203.0.113.9\n\
+          198.51.100.7/32\n\
+          203.0.113.5\t4\n"
+            .to_vec(),
+    )]));
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.rules, 4);
+    assert!(!outcome.rolled_back);
+
+    let rows = rule_rows(&store).await;
+    let ipsum_rows: Vec<(i64, String, String)> = rows
+        .into_iter()
+        .filter(|(_, source, _)| source == "ipsum")
+        .collect();
+    assert_eq!(ipsum_rows.len(), 4, "{ipsum_rows:?}");
+    assert_eq!(
+        ipsum_rows
+            .iter()
+            .map(|(sid, _, _)| *sid)
+            .collect::<Vec<_>>(),
+        vec![
+            i64::from(IP_LIST_SID_BASE),
+            i64::from(IP_LIST_SID_BASE + 1),
+            i64::from(IP_LIST_SID_BASE + 2),
+            i64::from(IP_LIST_SID_BASE + 3),
+        ]
+    );
+
+    let version = outcome.version.clone().unwrap();
+    let rules_text = std::fs::read_to_string(
+        versions::version_dir(&config.rules.rules_dir, &version).join("sentinel.rules"),
+    )
+    .unwrap();
+    assert!(
+        rules_text.contains(
+            "alert ip any any -> 198.51.100.0/24 any (msg:\"IPsum listed scanner or abusive host\";"
+        ),
+        "{rules_text}"
+    );
+    assert!(
+        rules_text.contains(&format!("sid:{};", IP_LIST_SID_BASE)),
+        "{rules_text}"
+    );
+    assert!(
+        rules_text.contains("metadata: source ipsum;"),
+        "{rules_text}"
+    );
+    let listed = sentinel::rules::list_sources(&config).unwrap();
+    let ipsum = listed.iter().find(|source| source.name == "ipsum").unwrap();
+    assert_eq!(ipsum.format, "ip-list");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn ip_list_empty_or_malformed_payload_falls_back_to_last_good() {
+    let dir = temp_dir("ip-list-fallback");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![ip_list_source("ipsum")];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(2, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([(
+        "ipsum".to_owned(),
+        b"198.51.100.10\n203.0.113.20\n".to_vec(),
+    )]));
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.rules, 2);
+    let first_version = first.version.clone().unwrap();
+
+    // Empty payload: the source fails, falls back to last_good and the
+    // current version stays in place.
+    fetcher.set("ipsum", Vec::new());
+    let cached = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached.rules, 2);
+    let cached_source = cached
+        .sources
+        .iter()
+        .find(|source| source.name == "ipsum")
+        .unwrap();
+    assert_eq!(cached_source.status, "cached");
+    assert!(
+        cached_source
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("no rules")),
+        "{cached_source:?}"
+    );
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+
+    // All-malformed payload with no cache left fails outright and keeps the
+    // current version.
+    let _ = std::fs::remove_dir_all(&config.rules.sources_dir);
+    fetcher.set("ipsum", b"not-an-ip\n2001:db8::1\n1.2.3.4/33\n".to_vec());
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("no source produced rules"),
+        "{error}"
+    );
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn ip_list_source_coexists_with_a_rules_source_without_sid_conflict() {
+    let dir = temp_dir("ip-list-coexist");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![
+        RuleSourceConfig {
+            name: "et/open".to_owned(),
+            url: "https://example.test/et.rules".to_owned(),
+            auth_key: None,
+            enabled: true,
+            format: RuleSourceFormat::Rules,
+        },
+        ip_list_source("ipsum"),
+    ];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(4, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        (
+            "ipsum".to_owned(),
+            b"203.0.113.9\n198.51.100.0/24\n".to_vec(),
+        ),
+    ]));
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.rules, 4);
+    let rows = rule_rows(&store).await;
+    let unique_sids: HashSet<i64> = rows.iter().map(|(sid, _, _)| *sid).collect();
+    assert_eq!(unique_sids.len(), 4, "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|(sid, source, _)| { *sid == 2010935 && source == "et/open" })
+    );
+    let ipsum_sids: HashSet<i64> = rows
+        .iter()
+        .filter(|(_, source, _)| source == "ipsum")
+        .map(|(sid, _, _)| *sid)
+        .collect();
+    assert_eq!(
+        ipsum_sids,
+        HashSet::from([i64::from(IP_LIST_SID_BASE), i64::from(IP_LIST_SID_BASE + 1)])
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn ip_list_pipeline_keeps_valid_rules_when_some_lines_are_malformed() {
+    let dir = temp_dir("ip-list-malformed");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![ip_list_source("ipsum")];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(2, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([(
+        "ipsum".to_owned(),
+        b"not-an-ip\n\
+          2001:db8::1\n\
+          192.0.2.1/024\n\
+          203.0.113.9\n\
+          198.51.100.0/24\n\
+          203.0.113.9\n"
+            .to_vec(),
+    )]));
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.rules, 2);
+    let rows = rule_rows(&store).await;
+    let ipsum_rows: Vec<(i64, String)> = rows
+        .into_iter()
+        .filter(|(_, source, _)| source == "ipsum")
+        .map(|(sid, _, _)| (sid, "ipsum".to_owned()))
+        .collect();
+    assert_eq!(ipsum_rows.len(), 2, "{ipsum_rows:?}");
+    assert!(
+        ipsum_rows
+            .iter()
+            .any(|(sid, _)| *sid == i64::from(IP_LIST_SID_BASE))
+    );
+    assert!(
+        ipsum_rows
+            .iter()
+            .any(|(sid, _)| *sid == i64::from(IP_LIST_SID_BASE + 1))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn switching_format_with_same_name_and_url_ignores_stale_cache_on_304() {
+    let dir = temp_dir("format-switch");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![RuleSourceConfig {
+        name: "feed".to_owned(),
+        url: "https://example.test/feed".to_owned(),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::Rules,
+    }];
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(1, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([(
+        "feed".to_owned(),
+        b"alert ip any any -> any any (sid:2010935; rev:1;)\n".to_vec(),
+    )]));
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.rules, 1);
+    let first_version = first.version.clone().unwrap();
+    let state_text = std::fs::read_to_string(config.rules.sources_dir.join("feed.json")).unwrap();
+    assert!(state_text.contains("\"format\": \"rules\""), "{state_text}");
+
+    // Format unchanged: a 304 still reuses the cached payload.
+    fetcher.mark_not_modified("feed");
+    let unchanged = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged.version.as_deref(), Some(first_version.as_str()));
+    let unchanged_source = unchanged
+        .sources
+        .iter()
+        .find(|source| source.name == "feed")
+        .unwrap();
+    assert_eq!(unchanged_source.status, "not-modified");
+    assert_eq!(
+        fetcher.conditional("feed").unwrap().etag.as_deref(),
+        Some("\"4\""),
+        "the 304 was conditional on last_good"
+    );
+
+    // Same name and URL with a new format: the stale cache and ETag must not
+    // be used. A 304 with no conditional header is an explicit failure, not a
+    // stale rules payload parsed as an ip-list.
+    config.rules.sources[0].format = RuleSourceFormat::IpList;
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("no source produced rules"),
+        "{error}"
+    );
+    let conditional = fetcher.conditional("feed").unwrap();
+    assert_eq!(
+        conditional.etag, None,
+        "old ETag must not be sent: {conditional:?}"
+    );
+    assert_eq!(conditional.last_modified, None);
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+    assert!(
+        !config.rules.sources_dir.join("feed.json").exists(),
+        "the stale cache state was cleared"
+    );
+
+    // Once the server answers 200, the source recovers as ip-list instead of
+    // staying in a 304/failure loop.
+    fetcher.allow_modified("feed");
+    fetcher.set("feed", b"203.0.113.9\n198.51.100.0/24\n".to_vec());
+    sender.set_rules_loaded(2);
+    let recovered = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.rules, 2);
+    let rows = rule_rows(&store).await;
+    assert!(
+        rows.iter()
+            .any(|(sid, source, _)| { *sid == i64::from(IP_LIST_SID_BASE) && source == "feed" })
+    );
+    assert!(
+        rows.iter().any(|(sid, source, _)| {
+            *sid == i64::from(IP_LIST_SID_BASE + 1) && source == "feed"
+        })
+    );
+    assert!(
+        !rows.iter().any(|(sid, ..)| *sid == 2010935),
+        "the old rules-format SID is gone"
+    );
+    let state_text = std::fs::read_to_string(config.rules.sources_dir.join("feed.json")).unwrap();
+    assert!(
+        state_text.contains("\"format\": \"ip-list\""),
+        "{state_text}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

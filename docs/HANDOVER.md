@@ -142,7 +142,7 @@
 |---|---|---|---|
 | 1 | 架构与数据流 | 45 分钟 / 讲授 + 架构图 | SPAN → Suricata（EVE socket + PCAP ring）→ Sentinel 常驻管线（spool/背压）→ ClickHouse → API/WebUI/syslog；组件边界与单传感器假设 |
 | 2 | 日常巡检与告警 triage | 60 分钟 / 演示 + 动手 | `doctor` 0 fail、`sensor status` 告警与指标、journald、Suricata 丢事件日志；`/alerts` 筛选/详情/关联/时间线、确认/关闭/误报/备注/抑制、角色权限与审计 |
-| 3 | 规则更新与回滚 | 45 分钟 / 演示 | 默认四源与许可（ET Open、SSLBL 证书 CC0、ThreatFox/URLhaus abuse.ch Terms）、`rules update --check`/`update`/`rollback`、`suricata -T` 与 reload/stats、坏规则/失败回退、abuse.ch v2 路径 `{auth_key}` 模板与“设置 → 规则调度”Auth-Key（apply/重启、`needs_auth_key` 跳过）、旧导出 410 与 429 限额；`/rules` 页与 CLI/CH 核对 |
+| 3 | 规则更新与回滚 | 45 分钟 / 演示 | 默认四源与许可（ET Open、SSLBL 证书 CC0、ThreatFox/URLhaus abuse.ch Terms）、可选示例源 IPsum（`ip-list`，The Unlicense，默认不启用，噪声/阈值与单源限制）、`rules update --check`/`update`/`rollback`、`suricata -T` 与 reload/stats、坏规则/失败回退、abuse.ch v2 路径 `{auth_key}` 模板与“设置 → 规则调度”Auth-Key（apply/重启、`needs_auth_key` 跳过）、旧导出 410 与 429 限额；`/rules` 页（含只读 `format` 源类型）与 CLI/CH 核对 |
 | 4 | 配置 apply 与回滚 | 45 分钟 / 演示 + 动手 | `/settings` 草稿/diff/apply/版本/回滚/导入导出、5 个生成文件、`needs_restart`、secret 脱敏、bootstrap 键；`config check`/`config export` 与审计 |
 | 5 | PCAP 与隐私边界 | 30 分钟 / 讲授 + 演示 | PCAP 提取/下载/retention、`0700`/`0600` 权限与 RBAC/审计、`pcap.path`、敏感数据与证据脱敏/访问控制；外发 syslog 内容与 at-most-once 边界 |
 | 6 | 备份与恢复 | 45 分钟 / 演示 + 演练 | `backups.allowed_path`/暂存目录权限、严格一致性备份与 `--allow-concurrent-writes`、`backup verify`、`restore.sh --force`、季度恢复演练、备份不加密不签名与介质控制 |
@@ -177,7 +177,8 @@
   失败以保持可见）；SBOM 依赖图仅直接依赖边、npm 仅 linux-x64；ThreatFox 与
   URLhaus 适用 abuse.ch Terms of Use（公平使用/每日导出字节限额、商业使用可能
   需 Spamhaus 付费订阅/替换/禁用），SSLBL 证书（及 Feodo/SSLBL/YARAify）为
-  CC0-1.0；默认源已移除 Feodo/SSLBL JA3（`feodo-csv` 解析器保留），SSLBL 证书
+  CC0-1.0；默认源已移除 Feodo/SSLBL JA3（`feodo-csv` 解析器保留），可选示例源
+  IPsum 为 The Unlicense（默认不启用，噪声偏高），SSLBL 证书
   rules 可能滞后（文件头 2026-10-21 对 CSV 2026-12-02，原因未核实）；GeoIP 不
   打包不自动下载，需遵守 MaxMind/DB-IP 署名与许可；PLAN 旧 CC0 表述已注明过时。
 - **产品/功能边界**：WebUI 已新增 `/flows`、`/events`、统一检索与告警研判增强

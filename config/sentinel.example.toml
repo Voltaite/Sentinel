@@ -249,6 +249,17 @@ allow_insecure_http = false
 #   Removed defaults: abuse.ch/feodotracker (dataset empty) and
 #   abuse.ch/sslbl-ja3 (ja3_fingerprints stale since 2021-08-03); the
 #   `feodo-csv` format parser stays for explicit legacy configurations.
+#   Optional IPsum example (not enabled by default): IPsum aggregates many
+#   public blocklists (Unlicense), so expect scanner noise and false
+#   positives. Use `format = "ip-list"` with an IPv4/CIDR list such as
+#   https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt
+#   (levels/4.txt is stricter but smaller). At most one ip-list source may
+#   be configured; its rules use SIDs from 908000000.
+# [[rules.sources]]
+# name = "ipsum"
+# url = "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"
+# enabled = true
+# format = "ip-list"
 # See https://abuse.ch/terms-of-use/ and docs/THIRD_PARTY.md.
 [[rules.sources]]
 name = "et/open"

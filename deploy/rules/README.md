@@ -28,6 +28,47 @@ sudo install -d /etc/sentinel/rules/overrides
 sudo install -m 0644 deploy/rules/overrides/*.conf /etc/sentinel/rules/overrides/
 ```
 
+## 可选示例源：IPsum（ip-list）
+
+默认四个源保持不变；IPsum 是可选示例源，**默认不启用**，需在配置中显式加入
+`[[rules.sources]]` 并设 `enabled = true` 才会拉取。示例 URL 为
+`https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt`
+（score ≥ 3，约 2.1 万行/IP，约 300 KB）；`levels/4.txt` 更严格（约 1 万条），
+`levels/2.txt` 约 4.4 万条。`config/sentinel.example.toml` 已附注释形式的示例。
+
+```toml
+[[rules.sources]]
+name = "ipsum"
+url = "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"
+format = "ip-list"
+enabled = true
+```
+
+- `format = "ip-list"`（serde kebab-case）解析 IPv4 列表，缓存扩展名为 `.list`。
+  配置校验强制最多允许 **1 个** `ip-list` 源，避免多个 ip-list 源共用同一 SID
+  段；SID 段为 `908000000..=908999999`，上限 1,000,000 条，
+  `sid = 908000000 + index`。该段不保留给其他格式源或本地规则，若它们占用
+  相同 SID，更新时由 `find_sid_conflicts` 报 fatal 并拒绝候选。
+- 解析规则：逐行 trim，跳过空行与 `#` 开头注释；接受 IPv4 单地址与 IPv4 CIDR
+  （前缀只接受纯 ASCII 十进制 `/1`..`/32`，无前导 `+` 或前导零，`/024`、`/+24`、
+  `/032`、`/0`、`/33` 均视为畸形行；`/32` 归一化为裸 IP）；非 `/32` 的 CIDR
+  主机位不归一，条目按解析后的 IP 文本 + 前缀去重；容忍 `IP<TAB>score`（如
+  IPsum master `ipsum.txt`，多余 token 必须全为十进制数字）；IPv6 与畸形行
+  宽松跳过并汇总一条 warn（不失败）；规范化后按 IP 数值+前缀排序去重。0 条
+  有效条目按空 payload 处理（源失败，回退 `last_good`；首次无缓存则失败）；
+  超上限报解析错误（唯一项一超过上限即停止解析）。
+- 生成的规则模板为
+  `alert ip any any -> {addr} any (msg:"IPsum listed scanner or abusive host"; classtype:attempted-recon; sid:<sid>; rev:1; metadata: source <name>;)`，
+  方向为目标匹配（避免入站扫描器刷屏）；`classtype:attempted-recon` 已在
+  Suricata 8.0.8 用 `-T` 验证。源许可为 **The Unlicense**（公共领域）。
+- IPsum 汇总多个公共黑名单，含大量扫描器（Censys/Shodan 等）与噪声地址，误报
+  与日志量偏高；建议先观察，或改用更严格的 `levels/4.txt`。
+- 启用流程：`rules.sources` 非热配置，需通过 WebUI 设置页导入配置 TOML/apply
+  （WebUI 目前不能直接增删规则源）或 CLI apply/导入 TOML，在 `needs_restart`
+  提示下重启 `sentinel` 后才生效，之后 `rules update` 即可拉取。源名须唯一。
+  `/api/v1/rules/sources`、规则状态与 `/api/v1/settings` 的规则源返回只读
+  `format` 字段，规则页与设置页展示源类型。
+
 ## 覆盖文件
 
 三个文件在每次更新（包括回滚后的下一次更新）都会重新读取：
@@ -180,12 +221,15 @@ abuse.ch v2 文件导出把 Auth-Key 放在 URL 路径中
   （urlhaus-api/threatfox-api）有每日下载字节限额，超限返回 HTTP 429（带
   `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分
   下载）。需注明来源（abuse.ch/Spamhaus 署名）；未经许可不得用数据训练 AI 模型。
+- 可选示例源 `ipsum`（IPsum，默认不启用）：**The Unlicense**（公共领域，
+  <https://unlicense.org/>）；源文件来自
+  <https://github.com/stamparm/ipsum>。
 - 本地 `local.rules`：由部署方自行负责其许可与来源。
 - 后端写入 ClickHouse `rule_sources.license` 的固定字符串：`et/open` →
   `mixed GPLv2/BSD`；`abuse.ch/sslbl-cert`（及旧 `abuse.ch/feodotracker`、
   `abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus` 与 `abuse.ch/threatfox`
-  → `abuse.ch Terms of Use (commercial use may require subscription)`；完整映射
-  见 `deploy/rules/LICENSES.md`。
+  → `abuse.ch Terms of Use (commercial use may require subscription)`；`ipsum`
+  → `Unlicense`；完整映射见 `deploy/rules/LICENSES.md`。
 
 ## 上游可用性
 

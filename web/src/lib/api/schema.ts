@@ -2932,6 +2932,8 @@ export interface components {
             consecutive_failures: number;
             /** @description Whether the source is switched on. */
             enabled: boolean;
+            /** @description Configured payload format (`rules`, `tar.gz`, `feodo-csv` or `ip-list`). */
+            format: string;
             /** @description Last successful use, RFC 3339. */
             last_success?: string | null;
             /** @description Failure or fallback reason. */
@@ -3970,6 +3972,8 @@ export interface components {
             auth_key_configured: boolean;
             /** @description Whether the source is switched on. */
             enabled: boolean;
+            /** @description Configured payload format (`rules`, `tar.gz`, `feodo-csv` or `ip-list`). */
+            format: string;
             /** @description Source name. */
             name: string;
             /**

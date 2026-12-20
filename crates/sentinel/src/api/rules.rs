@@ -38,6 +38,8 @@ pub struct RuleSourceView {
     pub url: String,
     /// Whether the source is switched on.
     pub enabled: bool,
+    /// Configured payload format (`rules`, `tar.gz`, `feodo-csv` or `ip-list`).
+    pub format: String,
     /// `success`, `not-modified`, `cached`, `failed`, `needs_auth_key`,
     /// `disabled` or `unknown`.
     pub status: String,
@@ -597,6 +599,7 @@ pub async fn rule_sources(
                 name: source.name,
                 url: source.url,
                 enabled: source.enabled,
+                format: source.format.to_owned(),
                 status: source.status,
                 rules: source.rules,
                 last_success: source.last_success.map(rfc3339_secs),
@@ -2702,19 +2705,34 @@ pub async fn rule_version_diff(
 // --- response assembly ----------------------------------------------------
 
 fn build_status(state: &AppState, status: RuleStatus, rules: u64) -> RuleStatusResponse {
+    let formats: HashMap<&str, &'static str> = state
+        .config
+        .rules
+        .sources
+        .iter()
+        .map(|source| (source.name.as_str(), source.format.as_str()))
+        .collect();
     let sources: Vec<RuleSourceView> = status
         .sources_for(&state.config.rules)
         .into_iter()
-        .map(|source| RuleSourceView {
-            name: source.name,
-            url: source.url,
-            enabled: source.enabled,
-            status: source.status,
-            rules: source.rules,
-            last_success: source.last_success.map(rfc3339_secs),
-            message: source.message,
-            consecutive_failures: source.consecutive_failures,
-            next_retry: source.next_retry.map(rfc3339_secs),
+        .map(|source| {
+            let format = formats
+                .get(source.name.as_str())
+                .copied()
+                .unwrap_or_else(|| crate::config::RuleSourceFormat::default().as_str())
+                .to_owned();
+            RuleSourceView {
+                name: source.name,
+                url: source.url,
+                enabled: source.enabled,
+                format,
+                status: source.status,
+                rules: source.rules,
+                last_success: source.last_success.map(rfc3339_secs),
+                message: source.message,
+                consecutive_failures: source.consecutive_failures,
+                next_retry: source.next_retry.map(rfc3339_secs),
+            }
         })
         .collect();
     RuleStatusResponse {

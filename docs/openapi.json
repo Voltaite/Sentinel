@@ -9765,6 +9765,7 @@
           "name",
           "url",
           "enabled",
+          "format",
           "status",
           "rules",
           "consecutive_failures"
@@ -9779,6 +9780,10 @@
           "enabled": {
             "type": "boolean",
             "description": "Whether the source is switched on."
+          },
+          "format": {
+            "type": "string",
+            "description": "Configured payload format (`rules`, `tar.gz`, `feodo-csv` or `ip-list`)."
           },
           "last_success": {
             "type": [
@@ -11796,6 +11801,7 @@
           "name",
           "url",
           "enabled",
+          "format",
           "auth_key_configured"
         ],
         "properties": {
@@ -11806,6 +11812,10 @@
           "enabled": {
             "type": "boolean",
             "description": "Whether the source is switched on."
+          },
+          "format": {
+            "type": "string",
+            "description": "Configured payload format (`rules`, `tar.gz`, `feodo-csv` or `ip-list`)."
           },
           "name": {
             "type": "string",

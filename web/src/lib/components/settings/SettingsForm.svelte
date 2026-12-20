@@ -2,6 +2,7 @@
 	import { onDestroy, untrack } from 'svelte';
 
 	import type { SettingsPatch, SettingsSummary } from '$lib/api/client';
+	import { sourceFormatLabel } from '$lib/rules/format';
 	import {
 		BOOTSTRAP_READONLY_KEYS
 	} from '$lib/settings/labels';
@@ -460,6 +461,9 @@
 												<div class="min-w-0">
 													<p class="font-medium text-ink">{source.name}</p>
 													<p class="num break-all text-[11px] text-ink-3">{source.url}</p>
+													<p class="text-[11px] text-ink-3">
+														源类型：{sourceFormatLabel(source.format)}
+													</p>
 													{#if authKeyHint}
 														<p
 															class="mt-1 min-w-0 break-words text-[11px] leading-snug text-warn"

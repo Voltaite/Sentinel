@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { RuleSource } from '$lib/api/client';
-	import { sourceLicenseLabel, sourceStatusMeta } from '$lib/rules/format';
+	import { sourceFormatLabel, sourceLicenseLabel, sourceStatusMeta } from '$lib/rules/format';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	let { sources }: { sources: RuleSource[] } = $props();
@@ -11,7 +11,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">规则源状态</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				来源 GET /api/v1/rules/sources · 源类型：后端暂未提供（仅 name / url / enabled 等字段）· 许可按源名标注（ET Open 混合、SSLBL cert 为 CC0-1.0、URLhaus/ThreatFox 按 abuse.ch Terms of Use）
+				来源 GET /api/v1/rules/sources · 源类型取自 format 字段（rules / tar.gz / feodo-csv / ip-list）· 许可按源名标注（ET Open 混合、SSLBL cert 为 CC0-1.0、URLhaus/ThreatFox 按 abuse.ch Terms of Use、IPsum 为 Unlicense）
 			</p>
 		</div>
 		<span class="shrink-0 text-[12px] text-ink-3">共 <span class="num text-ink-2">{formatNumber(sources.length)}</span> 个源</span>
@@ -45,6 +45,9 @@
 							<span class="block text-[11px] text-ink-3 lg:hidden">源名 / URL</span>
 							<span class="font-medium text-ink">{source.name}</span>
 							<span class="num mt-0.5 block break-all text-[11px] text-ink-3">{source.url}</span>
+							<span class="mt-0.5 block break-words text-[11px] text-ink-3">
+								源类型：{sourceFormatLabel(source.format)}
+							</span>
 							<span class="mt-0.5 block break-words text-[11px] text-ink-3">
 								许可：{sourceLicenseLabel(source.name)}
 							</span>

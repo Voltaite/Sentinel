@@ -87,6 +87,17 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `abuse.ch/urlhaus`（均 enabled）；`abuse.ch/feodotracker` 数据集为空（官方 FAQ
   说明已空，CSV 头 2026-03-04 仅 5 条）与 `abuse.ch/sslbl-ja3`（ja3_fingerprints
   头停在 2021-08-03，97 条）已移除默认地位，`feodo-csv` 解析器保留供旧配置兼容。
+  可选示例源 IPsum（`ipsum`，`format = "ip-list"`，The Unlicense，默认不启用）
+  不在默认四源内；源许可映射为 `Unlicense`，示例 `levels/3.txt`（score ≥ 3）约
+  2.1 万行/IP、`levels/4.txt` 约 1 万条、`levels/2.txt` 约 4.4 万条。IPsum 汇总
+  多个公共黑名单，含大量扫描器（Censys/Shodan 等），噪声、误报与告警/日志量
+  偏高；配置校验最多允许 1 个 `ip-list` 源（避免多个 ip-list 源共用同一 SID
+  段），SID 段 `908000000..=908999999`（上限 1,000,000 条）并未禁止其他格式源
+  或本地规则占用相同 SID；一旦冲突，更新时由 `find_sid_conflicts` 报 fatal 并
+  拒绝候选；`ip-list` 缓存扩展名 `.list`，CIDR 前缀只接受纯十进制 `/1`..`/32`
+  （拒绝 `/024`、`/+24`、`/032`、`/0`、`/33`），非 `/32` 主机位不归一，
+  IPv6/畸形行宽松跳过并汇总 warn，0 条有效条目按空 payload 失败并回退 last good，
+  启用需在配置中加入条目、apply 后重启 `sentinel serve` 再 `rules update`。
 - **已知疑点**：`abuse.ch/sslbl-cert` 的 `sslblacklist_tls_cert.rules` 文件头
   `Last updated: 2026-10-21`，而 `sslblacklist.csv` 头更新到 2026-12-02
   （11,413 条），rules 可能滞后约 6 周、原因未核实；旧语法 `sslblacklist.rules`
@@ -129,7 +140,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   配置（SQLite `config_versions` 覆盖启动时 TOML）需经设置页导入/apply 更新后重启。
   商用评估后确认订阅或替换/禁用对应源；分发已下载规则集时附带 ET Open 上游许可
   与 abuse.ch/Spamhaus 来源说明（`THIRD_PARTY.md` §4/§6）；未经许可不得用数据
-  训练 AI 模型。
+  训练 AI 模型。IPsum 默认不启用：如误报/日志量偏高，先观察或改用更严格的
+  `levels/4.txt`（或保持在默认四源之外）；不要通过绕过配置校验添加第二个
+  `ip-list` 源（配置校验会拒绝；也不要让其他格式源或本地规则占用
+  `908000000..=908999999`，否则更新时 SID 冲突检查会 fatal）。
 - **后续阶段**：默认源、许可、`needs_auth_key` 行为与 v2 URL 模板已在代码/配置/
   UI/`THIRD_PARTY.md`/`deploy/rules/LICENSES.md` 记录；商业使用/订阅策略与
   SSLBL rules 滞后原因仍待用户/上游确认，必要时更新 PLAN 决策记录（P5 不改
@@ -392,7 +406,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `signature_truncated`）。`/rules` 页面新增中文“有效性”“版本历史”只读页签；
   顶部刷新按钮只在概览页签显示，新页签使用各自刷新按钮。
 - **剩余缺口/限制**：
-  - 仍无本地覆盖/自定义规则读写接口，`RuleSourceView` 无独立源类型字段；版本列表/
+  - 仍无本地覆盖/自定义规则读写接口；源类型缺口已收敛：`/api/v1/rules/sources`、
+    规则状态与 `/api/v1/settings` 的规则源返回只读 `format` 字段
+    （`RuleSourceView.format`、`SettingsRuleSource.format`，OpenAPI/前端类型同步），
+    规则页与设置页已展示源类型（含可选 `ip-list`）。版本列表/
     diff/效果列表均为 offset 分页（上限 1000000），动态数据或版本目录在翻页间变化时
     可能重复/漏行（m7），未改 keyset；版本 diff 响应不返回完整 `sentinel.rules` 文件，
     只返回规则行摘要；版本 API 不返回 manifest 中每个来源的失败 `message`（避免泄漏
@@ -817,7 +834,12 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   429，可能整轮保留 last good；下载源畸形行跳过并 warning 计数（本地覆盖严格
   解析），空或全畸形仍失败回退；`max_failed_rules` 默认 0 时真实大源若含被
   `suricata -T` 拒绝的规则会整轮失败（可调，见 §1.4）；SSLBL 证书 rules 可能
-  滞后（见 §1.4）。
+  滞后（见 §1.4）。可选示例源 IPsum（`format = "ip-list"`，默认不启用）噪声与
+  误报偏高（含 Censys/Shodan 等扫描器），告警/日志量可能明显增加，建议先观察或
+  选 `levels/4.txt`；最多 1 个 `ip-list` 源（SID 段 `908000000..=908999999`），
+  超限/畸形行按宽松解析并汇总 warn，0 条有效条目按空 payload 失败回退 last good；
+  旧版缓存 state 无 `format` 字段时，同一升级中同源同 URL 切换格式可能持续 304
+  失败直到上游变化（可用性边界，见 §1.4）。
 - syslog 外发仅 live 插入路径（重放/spool 重试不外发，at-most-once）；队列满丢弃
   计 `syslog_dropped`、发送失败计 `syslog_send_failures`；已确认/已关闭 triage
   状态不过滤外发（抑制过滤已实现但不看 triage 状态）。抑制扩展为
@@ -988,7 +1010,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 |---|---|---|
 | 密钥非 keyring（文件存储 `secrets/active`） | 保留并加固：目录 0700/文件 0600、pending→active、备份含 active、不在 SQLite/diff/日志；文档说明不做的理由 | 后续阶段（headless 无 session bus、credential 只读不可作主存储；P5 未改） |
 | 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端补齐筛选参数与 OpenAPI | 已处置（§4.1 仅余限制） |
-| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 流影切片 3 新增只读 `/rules/effectiveness`、`/rules/versions`、`/rules/versions/{version}`、`/rules/versions/{version}/diff` 与 `/rules` 有效性/版本历史页签；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径） | 版本历史/逐条 diff/有效性已落地；本地覆盖读写/源类型/游标分页/新页签提交的 E2E 仍延期（§4.2） |
+| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 流影切片 3 新增只读 `/rules/effectiveness`、`/rules/versions`、`/rules/versions/{version}`、`/rules/versions/{version}/diff` 与 `/rules` 有效性/版本历史页签；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径）；规则源 `format` 只读字段已暴露到 API/OpenAPI/UI | 版本历史/逐条 diff/有效性已落地，源类型已收敛；本地覆盖读写/游标分页/新页签提交的 E2E 仍延期（§4.2） |
 | 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
 | 资产与告警筛选（q 忽略/triage 状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏 raw EVE）；切片 5 补 `GET /assets` keyset 分页/搜索与 `GET /assets/{id}/profile` 资产画像（告警按名称聚合，事件按网段 IP 关联）；`q`（告警列表）仍忽略、关联仍四组/200 上限、抑制/PCAP 仍无分页 | 部分处置，其余仍延期（§4.4） |
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
