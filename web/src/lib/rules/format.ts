@@ -66,6 +66,34 @@ export function sourceLicenseLabel(name: string): string {
 	return '未标注';
 }
 
+/**
+ * Short Chinese description for a known rule source, shown under the source
+ * name in the settings and rules pages. Unknown or custom sources return
+ * `null` so the UI renders nothing instead of guessing.
+ */
+export function sourceDescription(name: string): string | null {
+	switch (name) {
+		case 'et/open':
+			return 'Emerging Threats 开源 Suricata 规则集（通用威胁与攻击规则）';
+		case 'abuse.ch/sslbl-cert':
+			return 'abuse.ch SSLBL 恶意 TLS 证书黑名单（按证书指纹拦截）';
+		case 'abuse.ch/threatfox':
+			return 'abuse.ch ThreatFox 恶意软件 IOC 库（IP / 域名 / URL 等威胁指标）';
+		case 'abuse.ch/urlhaus':
+			return 'abuse.ch URLhaus 恶意 URL 规则（HTTP 精确 URL 匹配）';
+		case 'ipsum':
+			return 'IPsum 多黑名单汇总的恶意 / 扫描器 IP 列表（ip-list 转换）';
+		case 'local':
+			return '本地自定义规则（部署方自行维护）';
+		case 'abuse.ch/feodotracker':
+			return 'abuse.ch Feodo Tracker 僵尸网络 C2 黑名单（历史兼容源）';
+		case 'abuse.ch/sslbl-ja3':
+			return 'abuse.ch SSLBL JA3 恶意 TLS 指纹黑名单（历史兼容源）';
+		default:
+			return null;
+	}
+}
+
 /** Human label for `RuleSourceView.format` / `SettingsRuleSource.format`. */
 export function sourceFormatLabel(format: string): string {
 	switch (format) {

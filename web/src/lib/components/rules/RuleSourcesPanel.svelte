@@ -1,6 +1,11 @@
 <script lang="ts">
 	import type { RuleSource } from '$lib/api/client';
-	import { sourceFormatLabel, sourceLicenseLabel, sourceStatusMeta } from '$lib/rules/format';
+	import {
+		sourceDescription,
+		sourceFormatLabel,
+		sourceLicenseLabel,
+		sourceStatusMeta
+	} from '$lib/rules/format';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	let { sources }: { sources: RuleSource[] } = $props();
@@ -38,12 +43,21 @@
 			<ul class="divide-y divide-line">
 				{#each sources as source (source.name)}
 					{@const badge = sourceStatusMeta(source.status)}
+					{@const description = sourceDescription(source.name)}
 					<li
 						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover lg:min-h-10 lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-start lg:gap-2"
 					>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
 							<span class="block text-[11px] text-ink-3 lg:hidden">源名 / URL</span>
 							<span class="font-medium text-ink">{source.name}</span>
+							{#if description}
+								<span
+									class="mt-0.5 block break-words text-[11px] leading-snug text-ink-3"
+									data-rule-source-description
+								>
+									{description}
+								</span>
+							{/if}
 							<span class="num mt-0.5 block break-all text-[11px] text-ink-3">{source.url}</span>
 							<span class="mt-0.5 block break-words text-[11px] text-ink-3">
 								源类型：{sourceFormatLabel(source.format)}
