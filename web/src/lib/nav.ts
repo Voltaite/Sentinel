@@ -25,3 +25,7 @@ export const navItems: NavItem[] = [
 	{ href: '/sensor', label: '传感器', description: '管线与传感器状态' },
 	{ href: '/settings', label: '设置', description: '配置、审计与令牌' }
 ];
+
+export function isNavActive(pathname: string, href: NavHref): boolean {
+	return pathname === href || pathname.startsWith(`${href}/`);
+}

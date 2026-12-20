@@ -5,7 +5,7 @@
 
 	import { describeApiError, type Role } from '$lib/api/client';
 	import { logoutSession, sessionStore } from '$lib/auth/session';
-	import { navItems, type NavHref } from '$lib/nav';
+	import { isNavActive, navItems, type NavHref } from '$lib/nav';
 	import { parseSearchQuery } from '$lib/traffic/search';
 	import ThemeToggle from './ThemeToggle.svelte';
 
@@ -17,6 +17,9 @@
 	let searchInput = $state('');
 	let searchError = $state<string | null>(null);
 	let searching = $state(false);
+	// Sticky header can wrap to more rows on narrow viewports; measure it live
+	// so the skip-link scroll margin always clears the real header height.
+	let headerHeight = $state(0);
 
 	const navIcons: Record<NavHref, string> = {
 		'/alerts': 'M1.5 8h3l1.8-4.5L9 12.5 10.8 8h3.7',
@@ -59,11 +62,6 @@
 		viewer: '只读'
 	};
 
-	function isActive(href: NavHref): boolean {
-		const pathname = page.url.pathname;
-		return pathname === href || pathname.startsWith(`${href}/`);
-	}
-
 	async function handleLogout(): Promise<void> {
 		if (loggingOut) return;
 		loggingOut = true;
@@ -83,7 +81,17 @@
 </script>
 
 <div class="flex min-h-screen flex-col bg-canvas text-ink">
-	<header class="sticky top-0 z-30 border-b border-topbar-line bg-topbar">
+	<a
+		href="#main-content"
+		class="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-2 focus:z-50 focus:rounded-none focus:border focus:border-topbar-field-line focus:bg-topbar-field focus:px-3 focus:py-1.5 focus:text-[13px] focus:font-medium focus:text-topbar-ink focus-visible:outline-topbar-accent"
+	>
+		跳到主要内容
+	</a>
+
+	<header
+		class="sticky top-0 z-30 border-b border-topbar-line bg-topbar"
+		bind:clientHeight={headerHeight}
+	>
 		<div class="flex min-h-14 flex-wrap items-center gap-2 px-3 py-2 sm:gap-3 sm:px-4">
 			<a
 				href={resolve('/dashboard')}
@@ -170,6 +178,45 @@
 				{/if}
 			</div>
 		</div>
+		<nav
+			class="flex min-w-0 items-stretch gap-1 overflow-x-auto border-t border-topbar-line px-2 sm:px-3"
+			aria-label="主导航"
+		>
+			{#each navItems as item (item.href)}
+				{@const active = isNavActive(page.url.pathname, item.href)}
+				<a
+					href={resolve(item.href)}
+					aria-current={active ? 'page' : undefined}
+					class="flex h-10 shrink-0 items-center gap-1.5 border-b-2 px-2.5 text-[13px] whitespace-nowrap transition-colors focus-visible:outline-topbar-accent focus-visible:-outline-offset-2 {active
+						? 'border-topbar-accent bg-topbar-line/40 font-semibold text-topbar-ink'
+						: 'border-transparent text-topbar-muted hover:bg-topbar-line/30 hover:text-topbar-ink'}"
+				>
+					<svg
+						width="16"
+						height="16"
+						viewBox="0 0 16 16"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+						stroke-linecap="square"
+						stroke-linejoin="miter"
+						aria-hidden="true"
+						focusable="false"
+						class="h-4 w-4 shrink-0"
+					>
+						<path d={navIcons[item.href]} />
+					</svg>
+					<span>{item.label}</span>
+					{#if item.pending}
+						<span
+							class="rounded-none border border-topbar-line bg-topbar-field px-1.5 py-0.5 text-[11px] leading-none text-topbar-muted"
+						>
+							建设中
+						</span>
+					{/if}
+				</a>
+			{/each}
+		</nav>
 	</header>
 
 	{#if searchError}
@@ -200,85 +247,27 @@
 		</div>
 	{/if}
 
-	<div class="flex min-w-0 flex-1">
-		<aside class="hidden w-48 shrink-0 border-r border-line bg-surface lg:block">
-			<div class="flex h-full flex-col">
-				<nav class="flex flex-col gap-0.5 p-2" aria-label="主导航">
-					<p class="px-2 pb-1 pt-1 text-[11px] font-medium text-ink-4">
-						导航
-					</p>
-					{#each navItems as item (item.href)}
-						<a
-							href={resolve(item.href)}
-							aria-current={isActive(item.href) ? 'page' : undefined}
-							class="flex h-9 items-center gap-2 rounded-none px-2 text-[13px] transition-colors {isActive(
-								item.href
-							)
-								? 'bg-primary-tint font-medium text-primary shadow-[inset_2px_0_0_var(--color-primary)]'
-								: 'text-ink-2 hover:bg-sunken hover:text-ink'}"
-						>
-							<svg
-								width="16"
-								height="16"
-								viewBox="0 0 16 16"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.5"
-								stroke-linecap="square"
-								stroke-linejoin="miter"
-								aria-hidden="true"
-								focusable="false"
-								class="h-4 w-4 shrink-0"
-							>
-								<path d={navIcons[item.href]} />
-							</svg>
-							<span class="truncate">{item.label}</span>
-							{#if item.pending}
-								<span class="ml-auto rounded-none bg-sunken px-1.5 py-0.5 text-[11px] text-ink-3">
-									建设中
-								</span>
-							{/if}
-						</a>
-					{/each}
-				</nav>
-				<div class="mt-auto border-t border-line px-3 py-2 text-[11px] text-ink-4">
-					SENTINEL P3 · WebUI
-				</div>
-			</div>
-		</aside>
-
-		<div class="flex min-w-0 flex-1 flex-col">
-			<div class="border-b border-line bg-surface lg:hidden">
-				<nav class="flex flex-wrap gap-1 px-2 py-1.5" aria-label="主导航">
-					{#each navItems as item (item.href)}
-						<a
-							href={resolve(item.href)}
-							aria-current={isActive(item.href) ? 'page' : undefined}
-							class="inline-flex h-8 items-center rounded-none border-b-2 px-2.5 text-[13px] transition-colors {isActive(
-								item.href
-							)
-								? 'border-primary bg-primary-tint font-medium text-primary'
-								: 'border-transparent text-ink-2 hover:bg-sunken hover:text-ink'}"
-						>
-							{item.label}
-						</a>
-					{/each}
-				</nav>
-			</div>
-
-			<main class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 sm:p-4 lg:p-6">
-				{@render children()}
-			</main>
-			<footer
-				class="break-words border-t border-line bg-surface px-3 py-2 text-[11px] leading-relaxed text-ink-4 sm:px-4"
-			>
-				GeoIP 数据署名（按部署所选数据库）：MaxMind GeoLite2 需账号并遵守 GeoLite2 EULA，署名
-				“This product includes GeoLite Data created by MaxMind, available from
-				https://www.maxmind.com”；DB-IP Lite 为 CC BY 4.0，需展示
-				<a class="underline hover:text-ink-2" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>。
-				规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch SSLBL cert 为 CC0-1.0，
-				URLhaus/ThreatFox 按 abuse.ch Terms of Use（公平使用，商业使用可能需订阅）。
-			</footer>
-		</div>
-	</div>
+	<main
+		id="main-content"
+		tabindex="-1"
+		class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6"
+		style={headerHeight > 0
+			? `scroll-margin-top: ${Math.ceil(headerHeight) + 16}px`
+			: undefined}
+	>
+		{@render children()}
+	</main>
+	<footer
+		class="break-words border-t border-line bg-surface px-3 py-2 text-[11px] leading-relaxed text-ink-4 sm:px-4"
+	>
+		<p class="font-medium text-ink-3">SENTINEL P3 · WebUI</p>
+		<p>
+			GeoIP 数据署名（按部署所选数据库）：MaxMind GeoLite2 需账号并遵守 GeoLite2 EULA，署名
+			“This product includes GeoLite Data created by MaxMind, available from
+			https://www.maxmind.com”；DB-IP Lite 为 CC BY 4.0，需展示
+			<a class="underline hover:text-ink-2" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>。
+			规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch SSLBL cert 为 CC0-1.0，
+			URLhaus/ThreatFox 按 abuse.ch Terms of Use（公平使用，商业使用可能需订阅）。
+		</p>
+	</footer>
 </div>
