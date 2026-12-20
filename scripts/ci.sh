@@ -174,12 +174,15 @@ stage_embed() {
 
 # --- ClickHouse integration tests (opt-in) --------------------------------
 
-# The migration/writer tests need a live ClickHouse. They stay #[ignore]d for
-# the default CI job; set SENTINEL_TEST_CLICKHOUSE=1 to run them here.
+# The migration/writer and overview aggregation tests need a live ClickHouse.
+# They stay #[ignore]d for the default CI job; set SENTINEL_TEST_CLICKHOUSE=1
+# to run them here.
 stage_clickhouse() {
     if [[ "${SENTINEL_TEST_CLICKHOUSE:-}" == "1" ]]; then
         run 'ClickHouse integration tests' \
             cargo test --workspace --test clickhouse_migrate -- --ignored
+        run 'ClickHouse overview tests' \
+            cargo test --workspace --test overview -- --ignored
     else
         skip 'ClickHouse integration tests' 'set SENTINEL_TEST_CLICKHOUSE=1 and provide a server'
     fi
