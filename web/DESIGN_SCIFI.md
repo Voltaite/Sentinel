@@ -4,6 +4,8 @@
 
 **2026-12-20 增量（总览与全站双主题）**：`/dashboard` 已改为登录后第一眼的「总览」，导航顺序与默认落地页同步调整（§3.2、§5.3、§7、§8.1）；全站新增语义 token 双主题（默认深色、浅色保留原「监听栅格」外观，顶栏与登录页有切换器），原「禁止暗黑模式、主题切换器」的禁令已由用户确认解除（§1.2、§2.1、§6）。深色不是第二套 CSS：所有页面仍由同一套语义 token 适配，ECharts/DOM 图表调色板通过 `chartThemeStore`/`resolveChartTheme` 随主题与打印状态重绘（打印时统一回落浅色）；打印媒体下 CSS 深色覆盖也不生效、回落浅色默认（§1.2、§2.1）。`prefers-reduced-motion: reduce` 下 ECharts 也通过 `applyMotionPreference` 强制关闭动画（§1.2、§6）。
 
+**2026-12-20 增量（顶部导航）**：WebUI 外壳从「顶栏 + 左侧栏 + lg 以下换行导航」改为单一 sticky `<header>` 两行结构：第一行为原有品牌、统一检索、主题切换与账号区，第二行为全站唯一的 `nav[aria-label="主导航"]` 横向导航（窄屏在导航行容器内 `overflow-x-auto` 横向滚动）；删除侧栏与旧换行导航；新增「跳到主要内容」skip link 与 `<main id="main-content">`（§3、§3.2、§7、§8.1）。
+
 实现顺序建议：先读第 2、4、7 节建立 token 与迁移口径，再按第 5 节逐页落地，最后用第 9 节清单核对测试契约。
 
 ## 1. 概念与视觉原则
@@ -354,12 +356,13 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 
 ## 3. 外壳与品牌（`AppShell.svelte`）
 
-保留现有 DOM 骨架、路由结构、`nav[aria-label="主导航"]`、`role="search"`、`#global-search`、退出登录、匿名/角色 badge 文案与 `aria-current`；只换外观和图标。导航顺序/文案的唯一增量见 §3.2（2026-12-20 起「总览」第一，其余 7 项不变）；品牌可见文案变更（需用户确认）：`Sentinel` → `SENTINEL`、`安全驾驶舱` → `被动网络 IDS · 监听台`；页面 `<title>` 字符串（如 `登录 · Sentinel`）保持，例外是总览页 `<title>总览 · Sentinel</title>`（§5.3）；E2E 未断言旧品牌字串（已核对 `web/e2e` 无 `Sentinel`/`安全驾驶舱` 断言）。
+保留路由结构、`nav[aria-label="主导航"]`（2026-12-20 顶部导航起全站唯一，位于顶栏第二行）、`role="search"`、`#global-search`、退出登录、匿名/角色 badge 文案与 `aria-current`；只换外观和图标。2026-12-20 的外壳变更：改为单一 sticky `<header>` 两行结构并删除左侧栏与 lg 以下换行导航（§3.1、§3.2）；导航顺序/文案的唯一增量见 §3.2（「总览」第一，其余 7 项不变）；品牌可见文案变更（需用户确认）：`Sentinel` → `SENTINEL`、`安全驾驶舱` → `被动网络 IDS · 监听台`；页面 `<title>` 字符串（如 `登录 · Sentinel`）保持，例外是总览页 `<title>总览 · Sentinel</title>`（§5.3）；E2E 未断言旧品牌字串（已核对 `web/e2e` 无 `Sentinel`/`安全驾驶舱` 断言）。
 
 ### 3.1 顶栏
 
-- `header`：sticky 顶部，桌面高度 56px，背景 `--color-topbar`，1px 底边 `--color-topbar-line`；无圆角、无渐变、无阴影。
-- ≤1023px 允许换行，禁止 `overflow-hidden` 裁切；搜索框可换行到第二行。保留 `flex-wrap`，把 `min-h-[52px]` 改为 `min-h-14`（56px），`py-1.5` 改 `py-2`。
+- `header`：单一 sticky 顶部容器（`sticky top-0 z-30`），背景 `--color-topbar`，底部 1px `--color-topbar-line`；无圆角、无渐变、无阴影。内部两行：第一行是品牌/统一检索/主题切换/账号区（`min-h-14`，`px-3 py-2 sm:px-4`），第二行是全局唯一的 `nav[aria-label="主导航"]` 横向导航（§3.2）。
+- 第一行 ≤1023px 允许换行，禁止 `overflow-hidden` 裁切；检索表单在 `<sm` 以 `order-3 basis-full` 落到下一行，`sm` 起回到行内。保留 `flex-wrap` 与 `min-h-14`（56px）、`py-2`。
+- 跳过链接「跳到主要内容」→ `#main-content`：`sr-only`，聚焦时可见（`focus:not-sr-only focus:fixed`，方角、`topbar` 系配色、`focus-visible:outline-topbar-accent`），键盘用户可直接跳过顶栏进入主内容；`<main>` 的滚动落点由 `let headerHeight = $state(0)` 配合 `<header ... bind:clientHeight={headerHeight}>`（Svelte 5 维度绑定，ResizeObserver 驱动）实测 sticky header 高度，测量后写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight` 为 0 时不写，使用兜底类名 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]`），窄屏 320 已登录账号区折行、经典滚动条占用导航行等情况下也不会被顶栏遮挡。
 - 品牌区：
   - 左侧 30×30 直角方块的绿底品牌图标，右侧两行文字：第一行 `SENTINEL`（白色 `--color-topbar-ink`，13px semibold，`tracking-[0.08em]`），第二行 `被动网络 IDS · 监听台`（11px，`--color-topbar-muted`）。在窄屏可以只留第一行和图标，但不要截断品牌图标。
   - 图标使用内联 SVG，禁止外部图片和 `currentColor` 误用到品牌绿：
@@ -381,29 +384,28 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
   - `searchError`/`logoutError` 提示条仍在顶栏下方，方角、左 3px 语义条，浅色背景放在深色顶栏下方，不要改成深色。
 - **`ThemeToggle`（2026-12-20）**：顶栏账号区最左放 `ThemeToggle variant="topbar"`（`web/src/lib/components/ThemeToggle.svelte`）：方角次按钮，显示当前主题文字「深色/浅色」与 14px 内联 SVG 图标，带 `aria-pressed`（`true` 表示深色）、`aria-label`/`title`（「当前为深色主题，切换到浅色主题」等）与 `focus-visible:outline-topbar-accent`，键盘可达；登录页右上角放 `variant="page"`（`outline-primary`、`hover:bg-sunken`、`border-line-strong`）。切换调用 `toggleTheme()` 写 `localStorage['sentinel.theme.v1']`，`html data-theme` 与 `meta[name=theme-color]` 同步更新；默认深色。
 
-### 3.2 侧栏与导航
+### 3.2 顶部导航
 
-- lg 及以上左侧栏宽度固定为 `w-48`（192px），`bg-surface`（随主题），右侧 1px `border-line`；底部文案随品牌可见文案改为 `SENTINEL P3 · WebUI`（需用户确认），上方用 1px 顶线分隔。
-- 分组标题仍是「导航」，样式为 11px `text-ink-4`，左对齐，不加英文。
-- 8 个导航项 href 与中文标签在 2026-12-20 调整为：**总览**（`/dashboard`，第一项，取代原「统计」）、告警 Triage（`/alerts`）、流量、事件、规则、资产、传感器、设置；其余 7 项顺序、href、文案不变。总览图标沿用三柱统计图标，告警 Triage 图标为脉冲折线叠盾形（`AppShell.svelte` 的 `navIcons` 按 href 映射）。
+- 导航是 `<header>` 第二行的全站唯一 `nav[aria-label="主导航"]`（`AppShell.svelte`），位于品牌/检索/账号行下方、由 1px `border-topbar-line` 分隔；容器 `flex min-w-0 items-stretch gap-1 overflow-x-auto border-t border-topbar-line px-2 sm:px-3`。2026-12-20 顶部导航改造已删除桌面侧栏（原 `aside w-48`）与 lg 以下的第二套换行导航；DOM 中只有这一套 `nav`。
+- 8 个导航项 href 与中文标签（2026-12-20 总览改动后顺序如下）：**总览**（`/dashboard`，第一项）、告警 Triage（`/alerts`）、流量（`/flows`）、事件（`/events`）、规则（`/rules`）、资产（`/assets`）、传感器（`/sensor`）、设置（`/settings`）；「总览」取代原「统计」，其余 7 项顺序、href、文案不变。`navItems` 与 `isNavActive(pathname, href)` 均在 `web/src/lib/nav.ts`；`isNavActive` 匹配精确路径与嵌套子路径（`/dashboard/...`），不把前缀相似的兄弟路径（如 `/alertsx`）判为当前项。
 - 默认落地：`/`、登录成功默认、`DEFAULT_LANDING` 均为 `/dashboard`（`routes/+page.svelte`、`routes/+layout.svelte`、`lib/auth/login.ts`）；`redirectTo` 仍优先。品牌区链接指向 `/dashboard`。
-- 每项新增 16px 细线内联 SVG 图标（`width=16 height=16 viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"`），与文字间距 8px：
-  - 告警 Triage：脉冲折线叠盾形（或脉冲折线）；
-  - 统计：三根高低柱；
-  - 流量：双向/右向箭头；
+- 每项含 16×16 细线内联 SVG 图标（`width=16 height=16 viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"`，`AppShell.svelte` 的 `navIcons` 按 href 映射），与文字间距 6px；图标序列：
+  - 总览：三根高低柱；
+  - 告警 Triage：脉冲折线；
+  - 流量：双向箭头；
   - 事件：三行列表；
   - 规则：花括号 `{ }`；
   - 资产：方盒/立方体轮廓；
   - 传感器：波形折线；
   - 设置：三条滑杆。
-- 导航项统一 36px 高（`h-9`），方角。当前项：`bg-primary-tint text-primary font-medium shadow-[inset_2px_0_0_var(--color-primary)]`（浅绿底 + 2px 绿左竖条 + 绿字）；非当前：`text-ink-2 hover:bg-sunken hover:text-ink`。保留 `aria-current="page"`。
-- lg 以下横向导航：方角，当前项浅绿底 + 2px 绿色底边（`border-b-2 border-primary`），非当前灰字，保留 `flex-wrap`，不裁切。
-- `nav.ts` 的 `pending` 标记保留原样，若仍有页面处于建设中有同样的方角小标签，不用胶囊样式。
+- 导航项高 40px（`h-10`）、`shrink-0`、`whitespace-nowrap`，方角，13px。当前项由 `isNavActive(page.url.pathname, item.href)` 判定并写 `aria-current="page"`：底部 2px `topbar-accent` 信号条 + `bg-topbar-line/40` 半透明底 + `font-semibold text-topbar-ink`；非当前 `text-topbar-muted`，hover `bg-topbar-line/30 text-topbar-ink`；`focus-visible` outline 用 `topbar-accent`（负偏移 `-outline-offset-2`）。
+- 窄屏/移动端策略：导航行容器内 `overflow-x-auto` 横向滚动，不折行、不遮挡内容、不产生页面级横向溢出；不使用汉堡折叠菜单（取舍：全部入口始终可见、不引入开合状态与新交互，并兼容 E2E 的 `nav[aria-label="主导航"] a:visible` 选择器）。
+- `nav.ts` 的 `pending` 标记保留；建设中的页面在导航项旁显示方角小标签「建设中」（不用胶囊样式）。
 
 ### 3.3 主内容与页脚
 
-- 主线仍为 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 sm:p-4 lg:p-6`。
-- 页脚保留现有 GeoIP 与规则源许可全部文案和外链，`bg-surface`、1px 顶线 `border-line`、`text-ink-4`（随主题），不删许可说明。
+- 主线为 `<main id="main-content" tabindex="-1">`，兜底类名 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6`，并在 `headerHeight > 0` 时写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（未测量时用类名兜底），保证 skip link 落点不被 sticky 两行 header 遮挡；作为 skip link「跳到主要内容」的落点可被程序聚焦。
+- 页脚保留现有 GeoIP 与规则源许可全部文案和外链（`bg-surface`、1px 顶线 `border-line`、`text-ink-4`，随主题，不删许可说明），并包含 `SENTINEL P3 · WebUI` 文案（原位于侧栏底部）。
 
 ---
 
@@ -601,7 +603,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 1. 数字/ID/时间/IP/端口/协议/日志一律等宽 + tabular-nums；数值列右对齐。
 2. 方角徽标与芯片：级别、状态、协议、角色、版本状态都用 1px 边线方角，不用胶囊。
 3. 1px 细线框和 hairline 分隔：面板/表格/分节优先用线而不是阴影。
-4. 2px 硬边选中条：侧栏当前项左竖条、选中行左条、顶部/底部导航下划线；不用模糊光晕。
+4. 2px 硬边选中条：顶部导航当前项底边、选中行左条、顶部/底部导航下划线；不用模糊光晕。
 5. Triage 比例条下的 8px 高刻度尺（1% 细刻度共 101 条，每 10% 主刻度更高/更深；主刻度 6px `line-strong`、次刻度 3px `line`，底线 1px）：仅 `/alerts` 使用；SVG 实现，不用渐变；比例条 8px 高、段间 1px 白缝（`border-r border-surface`，末段 `last:border-r-0`）。
 6. hover 只变边色/底色，120–150ms；不位移、不放大。
 7. 焦点环 2px 实线，高对比；深色顶栏使用 topbar-accent 焦点色。
@@ -634,9 +636,9 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
   - 抽屉关联告警 3px 级别带；
   - 各页错误/警告/成功提示的 3px 左侧语义提示带；
   - 总览/驾驶舱 4 个 KPI 顶部 3px 色条（KPI 网格类名链与 4 直接子卡仍是测试契约）；
-  - 侧栏/列表选中态 2px 内嵌条。
+  - 列表选中态 2px 内嵌条；顶部导航当前项 2px 底边信号条。
 - **数据与排版**：`.num` 等宽数字、高密度方角布局、响应式策略（5 个自动视口 + S5 对 flows/events/login 的手测 720–1920）、所有表格移动端卡片降级；总览 KPI 断点 1440/1920 四列、1366/1080 2×2、720 单列。
-- **结构与语义**：AppShell DOM 骨架、导航 href（顺序/文案按 2026-12-20 变更：总览第一、默认落地 `/dashboard`，见 §3.2）、所有 `role=search`/`role=tab`/`role=alertdialog`/`role=status`/`aria-label`/`aria-pressed`、`data-testid`、`data-column`、`li>button`、`article h2`、`#global-search`、`#username/#password`、`#alert-note`、`localStorage` key（含新增 `sentinel.theme.v1`）、快捷键与 URL 深链逻辑。
+- **结构与语义**：路由结构与 AppShell 的核心语义契约（2026-12-20 顶部导航起为单一 sticky `<header>` 两行结构、唯一 `nav[aria-label="主导航"]`、skip link「跳到主要内容」→ `#main-content`）、导航 href（顺序/文案按 2026-12-20 变更：总览第一、默认落地 `/dashboard`，见 §3.2）、所有 `role=search`/`role=tab`/`role=alertdialog`/`role=status`/`aria-label`/`aria-pressed`、`data-testid`、`data-column`、`li>button`、`article h2`、`#global-search`、`#username/#password`、`#alert-note`、`localStorage` key（含新增 `sentinel.theme.v1`）、快捷键与 URL 深链逻辑。
 - **文案与时间**：所有中文标题/按钮/提示/许可、实时连接与条数文案、北京时间（Asia/Shanghai）显示逻辑、后端接口契约。
 - **页面 `<title>`**：`<title>登录 · Sentinel</title>` 等保持；例外是总览页 `<title>总览 · Sentinel</title>`（随 h1 由「统计驾驶舱」改为「总览」，2026-12-20）。品牌可见文案的例外见 7.2。
 
@@ -648,9 +650,9 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 | 圆角 4px/6px（`rounded-sm/md`）与进度条/标签 `rounded-full` | 全部 UI 圆角 0px；仅 6px 状态 LED 圆点和语义图形保留圆形 |
 | 圆点/胶囊进度条 | 方角轨道 + 方角填充，必要时用 1px 白缝分段 |
 | 白色 sticky 顶栏 | 56px 近黑顶栏 `#0B1219`，1px `topbar-line`，深色终端风搜索框与方角绿提交按钮 |
-| 品牌可见文案 `Sentinel` / `安全驾驶舱`（需用户确认；页面 `<title>` 不变） | `SENTINEL` / `被动网络 IDS · 监听台`（侧栏页脚 `SENTINEL P3 · WebUI`）；E2E 未断言旧品牌字串 |
+| 品牌可见文案 `Sentinel` / `安全驾驶舱`（需用户确认；页面 `<title>` 不变） | `SENTINEL` / `被动网络 IDS · 监听台`（页脚 `SENTINEL P3 · WebUI`）；E2E 未断言旧品牌字串 |
 | 品牌 S 文字方块 | 30×30（登录 32×32）内联 SVG 绿方块 + 近黑折线 S 路径，使用 `brand`/`brand-ink` token |
-| 无图标侧栏 | 192px `bg-surface` 侧栏（随主题）+ 16px 1.5px 细线内联 SVG 图标，导航项 36px 高 |
+| 无图标侧栏 | 顶栏第二行横向导航（唯一 `nav[aria-label="主导航"]`）+ 16px 1.5px 细线内联 SVG 图标，导航项 40px 高；删除 192px 侧栏与 lg 以下换行导航（窄屏导航行内横向滚动） |
 | 抽屉 `-16px 0 40px`、下拉/对话框潜在阴影 | 抽屉 `-12px 0 32px rgba(7,13,20,.22)`、对话框 `0 18px 48px rgba(7,13,20,.22)`，其余无阴影 |
 | 旧弱化文字 `#7a8995`（白底仅约 3.5:1） | `ink-4 #5B6B78`（白底 5.50:1、画布 4.89:1）；控件边框 `line-strong #7B8B9A`（白底 3.50:1、画布 3.11:1） |
 | 告警级别仅一个色值同时做文字与信号带 | 级别 ink（文字/边框/浅底）与信号 signal 色分离；3px 带与比例条用 signal；级别徽标统一方角薄边 `sevN-bg/line/ink`（不再实心 `bg-sev1 text-on-primary`） |
@@ -670,12 +672,12 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 
 阶段 1 产物为设计文档 `web/DESIGN_SCIFI.md` 与自包含草图 HTML `web/design-preview/scifi-console.html`；阶段 2 已在基线 `b43d974` 上按第 8.5 节完成 7 个提交（`bd726e0`、`a9e4cde`、`8ca16e8`、`04a6f59`、`325d3e5`、`aeaac31`、`a7a9fcf`）。按用户要求，草图 `web/design-preview/scifi-console.html` 保留在阶段 2 分支与 PR 中，随业务改动一并提交；旧 `web/DESIGN_PROPOSAL.md` 已被本提案取代但不修改旧文件；`CONTEXT.md` 未在本变更中修改。不加依赖。阶段 2 实施不改以下逻辑/契约：
 
-- **响应式**：`web/e2e/specs/responsive.spec.ts` 固定 1920×1080 / 1440×900 / 1366×768 / 1080×1080 / 720×900，断言 `scrollWidth <= innerWidth + 1`；自动矩阵页面只有 `/alerts`、`/dashboard`、`/settings`、`/rules`、`/assets`、`/sensor` 六页（`PAGES` 数组）。`/flows`、`/events`、`/login` 不在自动矩阵，**S5 必须手测 720–1920**（或扩展测试需另议）；必须保持六页及手测页（含表格、tab 栏、终端块、长 URL/IPv6）不产生页面级横向滚动。**KPI 网格类名链 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4` 与 4 个直接子卡仍保留**（总览模式 `OverviewKpi` 与筛选视图 `DashboardWorkbench` 都是同一类名链）；行分组容差 2px 的断言不改。
+- **响应式**：`web/e2e/specs/responsive.spec.ts` 固定 1920×1080 / 1440×900 / 1366×768 / 1080×1080 / 720×900，断言 `scrollWidth <= innerWidth + 1`；自动矩阵页面只有 `/alerts`、`/dashboard`、`/settings`、`/rules`、`/assets`、`/sensor` 六页（`PAGES` 数组）。`/flows`、`/events`、`/login` 不在自动矩阵，**S5 必须手测 720–1920**（或扩展测试需另议）；必须保持六页及手测页（含表格、tab 栏、终端块、长 URL/IPv6）不产生页面级横向滚动。**KPI 网格类名链 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4` 与 4 个直接子卡仍保留**（总览模式 `OverviewKpi` 与筛选视图 `DashboardWorkbench` 都是同一类名链）；行分组容差 2px 的断言不改。**顶部导航（2026-12-20）**：新增 `web/e2e/specs/top-nav.spec.ts`（5 个用例）：桌面断言唯一 `nav[aria-label="主导航"]`、8 项顺序与 href、`aria-current="page"` 随点击切换、品牌链接回 `/dashboard`；视口覆盖 1920/1440/1080/720 无页面级横向溢出，以及 720 与 320×640 窄视口中「设置」位于导航可视范围并可点击（320×640 显式断言导航 `scrollWidth > clientWidth` 且可滚到 `scrollLeft > 0`，不再条件跳过；页面无横向溢出）；键盘用例覆盖 skip link「跳到主要内容」→ `#main-content` 与 Tab 顺序经过全部 8 个导航链接且焦点可见，`readScrollMargin`/`expectScrollMarginCoversHeader` 与 `readSkipLinkState`/`expectSkipLinkSettled` 通过 `expect.poll` 断言 `scrollMarginTop > 0 && >= headerHeight + 2`、hash/焦点落到主内容、`scrollY < scrolledFromTop`、`mainTop >= headerBottom - 2`；顶栏既有元素（主题切换、用户名/角色/退出登录、开放模式匿名 badge）在 1440/720/320×640 两种模式下断言，并在 320×640 已登录场景跑完整 skip-link 流程。导航行容器内的 `overflow-x-auto` 只产生局部横向滚动，不算页面级溢出。E2E spec 总数由 11 变为 12（与 `overview-card-height.spec.ts` 合计 13）。
 - **告警列表**：`alerts-list.spec.ts` 1440 7 列 `['时间','级别','签名','告警次数','源 → 目的','协议','确认状态']`、1080 6 列、720 隐藏表头；`data-column=count/severity/status/protocol`、`data-testid=alert-mobile-summary/alert-mobile-count`、`li>button`、`#alert-note`、`role=status` 文案不重复（如不得出现「已已确认」）全部保留。
 - **Triage**：`z-alerts-triage.spec.ts` 多选 label 用英文签名、批量处置文案、`localStorage` key `sentinel.alerts.columns.v1`、导出 JSON/查看原始 EVE 保留。
 - **认证与页面文案**：`auth-flow.spec.ts` 的登录 `#username/#password`、筛选 `aria-pressed`、「实时已连接」、「已加载 N 条」、北京时间文案、抽屉、热点 title 前缀不改；`roles.spec.ts` 只读/分析员提示全文与角色 badge 不改。2026-12-20 的明确变更：总览标题由「统计驾驶舱」改为「总览」（`h1`「总览」、副标「被动监听态势」、`<title>总览 · Sentinel</title>`）；导航第一项由「统计」改为「总览」；`/`、登录成功默认落地与 `DEFAULT_LANDING` 改为 `/dashboard`（`login.test.ts` 与 E2E 同步）；总览页强调色/级别/状态均走语义 token，浅/深主题共用一套断言。E2E 断言已更新（`auth-flow`/`open-mode`/`responsive`/`theme` 等；`theme.spec.ts` 验证默认深色、切换持久化与图表重绘，`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言，`responsive` 覆盖五视口与 KPI 网格）；完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），本文不在此记录门禁通过数字。页面 `<title>登录 · Sentinel</title>` 等其余 title 字符串保持不变；品牌可见文案 `Sentinel`/`安全驾驶舱` → `SENTINEL`/`被动网络 IDS · 监听台`（含页脚）是既有例外。
 - **设置与规则源**：设置 6 tab 与分组 tab 的 `role=tab`、回滚 `role=alertdialog`、审计占位符「例如 settings.apply」保留。`role=list` 名「规则源列表」（已在本次修复中为 `SettingsForm.svelte` 规则源 `<ul>` 补齐显式 `role="list"`）、Auth-Key `type=password`/`autocomplete=new-password`、`aria-label`/`aria-describedby`、错误提示与清除勾选实际在 `SettingsForm.svelte:440-545`（输入与错误 440-515、清除 518-545；E2E 见 `web/e2e/flows.ts:60-74`）并全部保留，规则源 URL 只读，Auth-Key 保持 write-only/不回显（空值不回显，不是掩码 value）；`RuleSourcesPanel` 只是只读源状态展示，不承担表单/Auth-Key/`role=list`。`assets.spec.ts` 的 `article h2` 保留。E2E 时区仍固定 `America/New_York`，界面继续显示北京时间文案，不改时间逻辑。
-- **键盘/可达性**：`/` 聚焦搜索、`j/k/Enter/a/c/Esc` 快捷键、dialog 焦点管理、`aria-current`/`role`/label 全部保留；焦点环 2px 实线满足可见性；颜色不单独承载信息。
+- **键盘/可达性**：`/` 聚焦搜索、`j/k/Enter/a/c/Esc` 快捷键、dialog 焦点管理、`aria-current`/`role`/label 全部保留；焦点环 2px 实线满足可见性，顶栏与导航项焦点使用 `topbar-accent`；新增 skip link「跳到主要内容」→ `#main-content`（sr-only、聚焦可见，Enter 后主内容不被 sticky header 遮挡：`<header bind:clientHeight={headerHeight}>` 实测高度后由 `<main>` inline `scroll-margin-top: ${Math.ceil(headerHeight) + 16}px` 保证，未测量时用 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]` 兜底）；Tab 顺序经过全部 8 个导航链接；颜色不单独承载信息。**顶部导航（2026-12-20）**：`nav[aria-label="主导航"]` 为全站唯一导航（删除侧栏与旧换行导航），当前项 `aria-current="page"` 由 `isNavActive` 判定；窄屏导航行容器内横向滚动，不折行、不遮挡内容；E2E 新增 `top-nav.spec.ts`（5 个用例，含 320×640 窄视口与 320 已登录 skip-link 流程；总数 11 → 12）。
 - **颜色不是唯一语义**：级别、告警状态、通过/警告/错误、当前 tab/导航都必须有中文文本或数字；LED/信号带只辅助。
 - **总览与双主题契约（2026-12-20）**：
   - 保留：KPI 网格类名链与 4 直接子卡；筛选视图的点击写 URL、`alert_id` 深链、「在告警页查看当前筛选」、前进/后退与 URL 往返；旧 14 个筛选参数仍兼容（带任一参数打开筛选视图，复用 `/api/v1/dashboard` 与同一套 `alerts/filters.ts` 校验）。
@@ -684,6 +686,12 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
   - 筛选视图：无显式 `from/to` 时 `window` 预设换算为同刻起算的 RFC3339 `[from,to]` 发给 `/api/v1/dashboard`（24h 也显式下发）；筛选视图切换窗口会重新请求；显式 `from/to` 优先于预设，页头隐藏窗口分段并显示「自定义时间范围」徽标（移除时间范围 chip 回到预设）；切换窗口/筛选失败清空旧数据转错误/骨架，仅同窗口刷新失败保留旧数据；手动刷新/切换窗口/筛选重置 60s 自动刷新计时（`autoRefreshResetKey`）。
   - 显示细节：级别分布对 1–4 之外的告警按 `total - 已知` 追加「未知」行（占比按 total）；趋势存在未知级别时加小注说明仅计入总数、未单独堆叠；流量协议展示后端最多 12 条、标题动态「Top N 协议」；应用层 `count>0 && top 为空` 显示「暂无有效域名/SNI/Host」；`status=untriaged` chip 显示「未处置」；总览 Sankey 卡片为 `asset_group` 节点提供可聚焦 DOM 下钻按钮（仅排除合成节点 `group:__ungrouped__`，真实同名「未分组」组仍可下钻；事件类型/来源/目标走对应排行 DOM 按钮，Sankey 本体鼠标点击）。
   - 打印/减弱动效：打印媒体下 CSS 与 ECharts/DOM 调色板一起回落浅色（`initPrintTheme`/`printingStore`/`chartThemeStore`/`resolveChartTheme`）；`prefers-reduced-motion: reduce` 下 `applyMotionPreference` 强制 `animation: false`。已有单测，但未做 Linux 系统打印/PDF 与真实打印机人工复核。
+- **顶部导航契约（2026-12-20）**：
+  - 外壳为单一 sticky `<header>` 两行：第一行保留品牌链接 → `/dashboard`、统一检索 `form role="search"` + `#global-search` +「检索」/「跳转中…」按钮、`ThemeToggle variant="topbar"`、开放模式 badge「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+「账号角色 …」+「退出登录」/「退出中…」；`searchError`/`logoutError` 提示条仍在 header 之后。
+  - 第二行为全站唯一 `nav[aria-label="主导航"]`，8 项顺序与中文标签不变（总览、告警 Triage、流量、事件、规则、资产、传感器、设置），带 16×16 图标，`pending` 项显示「建设中」；当前项 `aria-current="page"`，激活样式为底部 2px `topbar-accent` 信号条 + `bg-topbar-line/40` + `font-semibold text-topbar-ink`，非当前 `text-topbar-muted`，`focus-visible` 使用 `topbar-accent`（负偏移）。
+  - 删除桌面 `aside w-48` 与 lg 以下换行导航；窄屏在导航行容器内 `overflow-x-auto` 横向滚动，不折行、不遮挡内容、无页面级横向溢出；不使用汉堡折叠菜单（取舍：入口始终可见、无开合状态、兼容 `nav[aria-label="主导航"] a:visible`）。
+  - 新增 skip link「跳到主要内容」→ `#main-content`，`<main id="main-content" tabindex="-1">` 兜底类名 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6`，并由 `<header bind:clientHeight={headerHeight}>` 实测两行 sticky header 高度后写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight` 为 0 时不写，用类名兜底），确保 Enter 后滚动落点在 header 下方，覆盖窄屏 320 已登录账号区折行、经典滚动条占用导航行等场景；页脚新增 `SENTINEL P3 · WebUI`，GeoIP/规则源许可全文外链保留。顶栏不新增传感器/摄取状态指示（仍在总览页 `OverviewHeader`）。
+  - 纯逻辑：`isNavActive(pathname, href)` 在 `web/src/lib/nav.ts`，新增 `web/src/lib/nav.test.ts` 单测；未改 token 值/未新增语义 token/未改 `app.css`，打印样式、主题持久化与预绘脚本均未动。
 - **已核对但本阶段不修的已知缺口（记录于此）**：
   - `/alerts` 初始筛选保持全保留期（空 `from`/`to`），不自动写入时间预设；告警时序默认独立显示最近 7 天。这是为保持 `auth-flow.spec.ts:107-110`「重置筛选后 URL search 为空」契约的已确认偏差，不把两者统一到最近 7 天。
   - **AlertDrawer 焦点**：目前没有初始焦点移入和关闭后焦点归还，依赖 `/alerts` 页面的 Esc 处理与既有 DOM 结构；模态焦点由 `lib/ui/dialog.ts` 做最小实现（打开移入焦点、Esc 取消、关闭恢复触发元素），没有完整 focus trap。
@@ -691,11 +699,11 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
   - **筛选激活态**：`/alerts`、`/events`、`/flows`、总览/筛选视图页头窗口分段及告警时序范围按钮的激活 chip 使用 `border-primary-line`（浅绿细边），未统一为文档示例中的 `border-primary`；本次不改代码，记为已知偏差。
   - **数字列右对齐**：表格数字/ID/时间等已使用 mono/tabular-nums，但 `num` 列右对齐尚未覆盖 `/alerts` 的告警次数列与 `/flows` 的字节列。
   - `/alerts` 的 Triage 读数条不展示误报（`false_positive`），只在驾驶舱处置进度中展示；时间预设目前是 `aria-pressed` 按钮组，不是完整 radiogroup。
-  - `/flows`、`/events`、`/login` 不在 `responsive.spec.ts` 自动矩阵，S5 需手测 720–1920 或另议扩展测试；1280 宽、320/375 窄屏与部分窄屏组合未人工复查。
+  - `/flows`、`/events`、`/login` 不在 `responsive.spec.ts` 自动矩阵，S5 需手测 720–1920 或另议扩展测试；除顶部导航由 `top-nav.spec.ts` 覆盖 320×640 外，1280 宽、其余页面 320/375 窄屏与部分窄屏组合未人工复查。
   - 筛选视图 URL 显式带 `from/to` 时，页头不再显示窗口分段控件，需要移除「时间范围」chip 才能回到预设窗口切换；总览趋势的未知级别不单独堆叠（仅总数与本注说明）。
   - 流量协议最多 12 条但 `chartPalette.eventType` 仅 10 色，第 11/12 条循环复用第 1/2 色（不影响文本/计数区分；如需唯一色需扩展色板 token）。
   - 真实浏览器打印预览/PDF 的 `beforeprint` 到 ECharts 重绘时序、Linux 打印/PDF 与真实打印机未做人工端到端验证（打印调色板与 motion 只有单测与 CSS `@media screen` 回落）。
-  - 显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、`prefers-reduced-motion` 下 ECharts 重绘无专门 E2E（由单测/静态覆盖）；现有 responsive E2E 为 1920/1440/1366/1080/720 五视口六页面无横向溢出 + KPI 网格断言。
+  - 显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、`prefers-reduced-motion` 下 ECharts 重绘无专门 E2E（由单测/静态覆盖）；现有 responsive E2E 为 1920/1440/1366/1080/720 五视口六页面无横向溢出 + KPI 网格断言；顶部导航另由 `top-nav.spec.ts`（5 个用例）覆盖 1920/1440/1080/720 视口、720 与 320×640 窄视口中「设置」位于导航可视范围内并可点击（320 显式断言导航行溢出且可横向滚动：`scrollWidth > clientWidth`/`scrollLeft > 0`，且「设置」在导航边界内）、导航顺序/`aria-current`/点击、Tab 经过全部 8 个导航链接、skip link hash/焦点与 `mainTop >= headerBottom - 2`/`scrollMarginTop >= headerHeight + 2` 断言、顶栏既有元素 1440/720/320 两种模式（含 320 已登录完整 skip-link 流程）（E2E spec 共 13 个）。
   - 以上不把未验证项写成已验证，后续需要单独开变更。
 
 ### 8.2 风险与并行协作
@@ -703,7 +711,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 1. **颜色/类名断言单测需阶段 2 同步更新**：不是改 E2E 选择器，而是把硬编码旧色更新为新 token；具体见 8.3。E2E 不应为视觉改版改断言结构。
 2. **设置与规则源并行改动**：另两个会话正在改 settings/rules 与规则源；合入后先 rebase 本分支，再落 S3/S4。冲突重点在 `SettingsForm.svelte`（Auth-Key/规则源表单）和 `RuleSourcesPanel.svelte`（只读展示）；`RuleSourcesPanel` 只重放展示列表样式，不搬入 Auth-Key；尽量把纯 token/类名替换与业务变更分开提交，冲突时以对方最新逻辑为准，只重放样式。
 3. **danger hover 迁移（两类）**：新 token 下 `danger == sev1`，实心确认按钮必须逐处替换旧 `hover:bg-sev1` 为 `hover:bg-danger-hover`，基线 `b43d974` 共 9 个文件 10 处位置（含 PR #13 `ServiceControlPanel.svelte:381,509`，见 2.1 与 8.5 的逐文件标注）；`ServiceControlPanel` 的触发按钮用 tint `.btn-danger`、确认按钮用实心 `.btn-danger-solid`；`.btn-danger`（约 34 处 tint 触发按钮）保持浅底，只改 `border-color/color: var(--color-danger-hover)` + `background: var(--color-danger-hover-bg)`（新增 `--color-danger-hover-bg: #FAD9D4`），不要全改实心；不能只改 token 不改按钮类。
-4. **顶栏换行**：56px 顶栏在 720/1080 视口放不下品牌 + 搜索 + 账号时允许换行，禁止裁切或把所有文字缩成不可读。实现后必须在 720×900 检查；必要时在 `lg` 以下隐藏品牌副标题、缩短搜索框宽度（不删 role/输入）。
+4. **顶栏换行**：第一行（品牌 + 搜索 + 主题切换 + 账号）在 720/1080 视口放不下时允许换行，禁止裁切或把所有文字缩成不可读；检索表单在 `<sm` 落到下一行。第二行导航不折行，窄屏只在导航行容器内 `overflow-x-auto` 横向滚动，不能把页面撑出横向滚动条。实现后必须在 720×900 检查；必要时在 `lg` 以下隐藏品牌副标题、缩短搜索框宽度（不删 role/输入、不删 `#global-search`）。
 5. **长内容撑宽**：TOML/JSON/规则 diff、IPv6 端点、长 URL、tab 栏和审计表是 720px 溢出高风险点；统一 `min-w-0`、`break-words`/`break-all`、终端块内部 `overflow-auto`，容器不能向外溢出。
 6. **终端块范围**：严格限制在第 4.2 节五处；双主题下普通页面/面板由语义 token 自动变深或变浅，不要借主题切换把设置 diff、日志摘要或抽屉整块改终端块。AlertDrawer 仅原始 EVE 一个终端块，原始 JSON（API 返回字段）保持普通表面；终端块内也要满足 ≥4.5:1 文字对比度。
 7. **Tailwind `rounded-*` 残留**：`--radius-sm/md/lg` 归零不会消掉 `rounded-full`；需全局检查并逐项保留仅允许的 LED / 语义圆形。装载骨架 `animate-pulse` 是否保留为现有加载状态可保留，但不新增装饰动画。
@@ -744,11 +752,15 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 - `web/src/lib/overview/{window,mode,format,filters,charts,requests}.test.ts`：窗口枚举解析/序列化（默认 24h 省略）、总览/筛选模式判定（14 个参数任一非空或校验失败进筛选视图）、中文 chips 与单删（`untriaged`→「未处置」）、格式化（北京时间、EVE 延迟、协议标签、级别行标签、采集状态、刻度轴、未知级别「未知」行/趋势注判断、`overviewProtocolRows` 保留 12 条不截断、应用层空 top 文案）、堆叠趋势图 option（深浅色板/空数据）、自动刷新 tick 与 `autoRefreshResetKey`（视图/窗口/筛选/手动刷新触发重置）。
 - 更新：`dashboard/charts.test.ts`（色板随 theme 参数、Sankey 深浅映射、tooltip 颜色/方角）、`alerts/chart.test.ts`（告警时序双主题）、`alerts/format.test.ts`（`TRIAGE_STATUS_COLORS` 改 `var(--color-st-*)`）、`dashboard/format.test.ts`（状态段色为 CSS 变量）、`dashboard/params.test.ts`（`window` 与旧参数共存、`windowPresetRange` 1h/24h/7d 精确 RFC 3339 范围、`buildDashboardWindowQuery` 无显式 from/to 时下发预设范围/显式 from/to 优先、`dashboardFilterKey` 含 preset 与显式范围）、`auth/login.test.ts`（`DEFAULT_LANDING='/dashboard'`）。
 
+**2026-12-20 增量：顶部导航单测**
+
+- 新增 `web/src/lib/nav.test.ts`：8 项导航顺序与中文标签（总览、告警 Triage、流量、事件、规则、资产、传感器、设置）、href 唯一且每项有描述；`isNavActive` 覆盖精确路径、嵌套子路径肯定断言单列（`/alerts/alert-123`、`/dashboard/`、`/dashboard/overview`、`/settings/users`）、相似前缀兄弟路径不误判（`/alertsx`、`/dashboardx`、`/flows-archive`、`/sensored`）、根路径与 `/login` 不激活总览、无关目标不激活。本轮 Vitest 54 文件 / 628 通过。E2E 新增 `top-nav.spec.ts`（5 个用例，spec 总数 11 → 12，与 `overview-card-height.spec.ts` 合计 13）。
+
 ### 8.4 分片实施计划
 
 | 片 | 内容 | 主要文件 |
 | --- | --- | --- |
-| S0 | 新 token → 语义类（含 danger-hover、焦点覆盖修正）→ AppShell 顶栏/侧栏/图标/搜索/账号 → 登录页 | `app.css`、`AppShell.svelte`、`routes/login/+page.svelte` |
+| S0 | 新 token → 语义类（含 danger-hover、焦点覆盖修正）→ AppShell 顶栏/横向导航/图标/搜索/账号 → 登录页 | `app.css`、`AppShell.svelte`、`routes/login/+page.svelte` |
 | S1 | `/alerts` 全页 + AlertDrawer + AlertTimeseries + 告警图表色/严重徽标/状态色 + 单测 | `routes/alerts/+page.svelte`、`AlertDrawer.svelte`、`AlertTimeseries.svelte`、`lib/alerts/chart.ts`、`lib/alerts/format.ts`、`lib/alerts/chart.test.ts`（条件：`format.test.ts`） |
 | S2 | `/dashboard` 页面与 9 个组件 + `chart-1..10`/Sankey/趋势/tooltip + 单测；`/flows`、`/events`（偏重） | `routes/dashboard/+page.svelte`、`components/dashboard/*`（9）、`lib/dashboard/charts.ts`、`lib/dashboard/format.ts`（条件）、`lib/dashboard/charts.test.ts`、`lib/dashboard/format.test.ts`、`routes/flows/+page.svelte`、`routes/events/+page.svelte` |
 | S3 | `/rules`（+3 组件）与 `/assets`（+3 组件）与 `/sensor`（+SensorStat）+ 严重/关键级别徽标 + 危险按钮 hover（偏重）；合入前先 rebase 规则源改动 | `routes/rules/+page.svelte`、`components/rules/*`、`lib/rules/effectiveness.ts`（条件）及单测（条件）、`routes/assets/+page.svelte`、`components/assets/*`、`lib/assets/model.ts` 及单测（条件）、`routes/sensor/+page.svelte`、`components/sensor/SensorStat.svelte` |
@@ -762,7 +774,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 **样式与外壳（3 必改）**
 
 - `web/src/app.css` — S0 新 token（含 `danger-hover`/`danger-hover-bg`/`line-strong`/signal/chart-1..10/topbar-field/grid/brand）、语义类、终端类、圆角/阴影、删除 `.input:focus-visible { outline:none }`
-- `web/src/lib/components/AppShell.svelte` — S0 顶栏、品牌 SVG token、搜索框 token/36px、账号区、侧栏、36px 导航图标项、移动导航、页脚品牌文案（需确认）
+- `web/src/lib/components/AppShell.svelte` — S0 顶栏、品牌 SVG token、搜索框 token/36px、账号区、顶部横向导航（唯一 `nav[aria-label="主导航"]`，2026-12-20 取代侧栏与移动导航）、40px 导航图标项、skip link 与 `#main-content`（`bind:clientHeight` 实测 header 高度写 inline `scroll-margin-top`，兜底 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]` 避免落点被 sticky header 遮挡）、页脚品牌文案（需确认）
 - `web/src/routes/login/+page.svelte` — S0 品牌 token/文案（需确认）、`--color-grid` 网格背景、方角登录卡片、36px 输入
 
 **告警（5 必改 + 1 必改单测 + 1 条件检查 = 7）**

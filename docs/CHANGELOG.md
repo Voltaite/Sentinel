@@ -2,6 +2,74 @@
 
 ## 未发布
 
+### WebUI 顶部导航（2026-12-20）
+
+- 外壳布局：`web/src/lib/components/AppShell.svelte` 把左侧纵向导航栏改为单一
+  sticky 顶部 `<header>`（`bg-topbar` 系）两行结构。第一行保留品牌链接 →
+  `/dashboard`、统一检索表单（`role="search"` + `#global-search` +「检索」/
+  「跳转中…」按钮）、`ThemeToggle variant="topbar"`、开放模式 badge
+  「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+「账号角色 …」
+  +「退出登录」/「退出中…」；`searchError`/`logoutError` 提示条仍在 header
+  之后。第二行为全站唯一的 `nav[aria-label="主导航"]` 横向导航，8 项顺序与
+  中文标签不变（总览、告警 Triage、流量、事件、规则、资产、传感器、设置），
+  每项带 16×16 内联图标，`pending` 项显示「建设中」；当前项 `aria-current="page"`，
+  激活样式为底部 2px `topbar-accent` 信号条 + 半透明 `bg-topbar-line/40` 底 +
+  `font-semibold text-topbar-ink`，非当前 `text-topbar-muted`，hover
+  `bg-topbar-line/30 text-topbar-ink`，`focus-visible` outline 用
+  `topbar-accent`（负偏移）。已删除桌面侧栏（`aside w-48`）与 lg 以下换行导航，
+  DOM 只保留这一套 nav。
+- 窄屏策略：导航行容器内 `overflow-x-auto` 横向滚动，不折行、不遮挡内容、无
+  页面级横向溢出；不使用汉堡折叠菜单（取舍：全部入口始终可见、不引入开合状态
+  与新交互，并兼容 E2E 的 `nav[aria-label="主导航"] a:visible` 选择器）。
+- 可访问性与其它：新增 skip link「跳到主要内容」→ `#main-content`（sr-only、
+  聚焦可见）；`<header ... bind:clientHeight={headerHeight}>` 实测 sticky header
+  高度（`let headerHeight = $state(0)`，Svelte 5 维度绑定、ResizeObserver 驱动），
+  `<main id="main-content" tabindex="-1">` 兜底类名
+  `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6`，并在测量后写 inline
+  `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight`
+  为 0 时不写 inline，用类名兜底）。Enter 后滚动落点在两行 sticky header 下方，
+  覆盖窄屏 320 已登录账号区折行、经典滚动条占用导航行等情况。页脚新增
+  `SENTINEL P3 · WebUI` 文案（原侧栏底部），GeoIP/规则源许可全文外链保留。
+  顶栏不新增传感器/摄取状态指示（仍只在总览页 `OverviewHeader` 展示）。未改
+  token 值/未新增语义 token/未改 `web/src/app.css`；打印样式未变（深色 token
+  覆盖仍在 `@media screen` 内）；主题持久化与预绘脚本未动；后端/API/OpenAPI
+  未改。
+- 测试与文档：`web/src/lib/nav.ts` 新增 `isNavActive(pathname, href)` 纯函数，
+  `AppShell.svelte` 使用该函数判定当前项；新增 `web/src/lib/nav.test.ts` 单测
+  覆盖 8 项导航顺序/中文标签/href 唯一及 `isNavActive` 精确/嵌套子路径/相似
+  前缀边界（嵌套子路径肯定断言单列，含 `/dashboardx` 相同前缀负例；测试总数
+  不变）；Vitest 54 文件 / 628 通过。E2E 新增
+  `web/e2e/specs/top-nav.spec.ts`（5 个用例）：桌面唯一主导航、8 项顺序/href、
+  `aria-current="page"` 切换与品牌链接回 `/dashboard`；1920/1440/1080/720 无
+  页面级横向溢出，720 与 320×640 窄视口中「设置」在导航可视范围内并可点击
+  （320 显式断言导航 `scrollWidth > clientWidth`、可滚到 `scrollLeft > 0` 且
+  「设置」矩形落在 nav 左右边界内，不再条件跳过）；键盘 Tab 经过全部 8 个导航
+  链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（helper
+  `readScrollMargin`/`expectScrollMarginCoversHeader` 与
+  `readSkipLinkState`/`expectSkipLinkSettled` 通过 `expect.poll` 断言
+  `scrollMarginTop > 0 && >= headerHeight + 2`、hash/焦点、`scrollY < scrolledFromTop`、
+  `mainTop >= headerBottom - 2` 等）；顶栏既有元素（主题切换、用户名/角色/
+  退出登录、开放模式匿名 badge）在 1440/720/320×640 两种模式下均有断言，并在
+  320×640 已登录场景跑完整 skip-link 流程；并复核既有 spec。E2E spec 总数由
+  11 变为 12（与 #19 的 `overview-card-height.spec.ts` 合计 13）。文档同步
+  `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`（E2E 清单
+  13 个）、`docs/USER.md`、`docs/PLAN.md`、`CONTEXT.md` 与本文件。
+
+### 总览卡片空态等高对齐（2026-12-20）
+
+- `web/src/lib/components/overview/OverviewRecentHigh.svelte` 根补 `.ov-panel`
+  `flex h-full min-w-0 flex-col overflow-hidden`，空态容器补 `flex-1`（`py-6`、
+  保留 `border-t`）并让内容在剩余高度内垂直居中，数据容器补 `min-h-0 flex-1`
+  并保留 `overflow-x-auto`；`DashboardSankey.svelte` 与
+  `OverviewSensorHealth.svelte` 根补 `h-full`，网格行内卡片等高对齐。
+- 新增 `web/src/lib/components/overview/layout.test.ts`（Vitest/node 读取 Svelte
+  源码按 class token 断言根/空态/数据体布局类，并要求定位 marker 唯一）与
+  `web/e2e/specs/overview-card-height.spec.ts`（`page.route` 改写
+  `/api/v1/overview` 的 `recent_high`、mock `/api/v1/rules`；1440/1080/1024/720
+  视口 × 浅/深主题覆盖空态、1 行数据 + 多 source 规则与 7d 10 行数据：同排两卡
+  等高、空态内容居中且底边贴合卡片、720px 堆叠不重叠、列表不裁剪且页面无横向
+  溢出）。文档同步 `CONTEXT.md` 与 `web/README.md`。
+
 ### NTP 时间同步设置与主机下发
 
 - 新增 `[ntp]` 配置表：`enabled`（默认 `true`）与 `servers`（默认
