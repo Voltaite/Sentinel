@@ -490,9 +490,20 @@ async fn csrf_bearer_roles_and_authentication_boundaries_hold() {
         "/api/v1/alerts",
         "/api/v1/settings",
         "/api/v1/audit",
+        "/api/v1/system/ntp/status",
         "/api/v1/does-not-exist",
     ] {
         let response = test.app.clone().oneshot(get(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(body_json(response).await["error"]["code"], "unauthorized");
+    }
+    for uri in ["/api/v1/system/ntp/apply", "/api/v1/system/ntp/resync"] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let response = test.app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
         assert_eq!(body_json(response).await["error"]["code"], "unauthorized");
     }

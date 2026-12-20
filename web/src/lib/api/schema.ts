@@ -946,6 +946,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/ntp/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Push the currently applied NTP configuration to the host.
+         * @description Refuses with 409 while a settings draft is pending. Helper failures map to
+         *     503 (`host_control_failed` for a rejected command, `unavailable` for a
+         *     missing/unreachable helper) and a busy helper maps to 409.
+         */
+        post: operations["apply_ntp"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/ntp/resync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Force the host to resynchronise its clock. */
+        post: operations["resync_ntp"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/ntp/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Host NTP status.
+         * @description Helper/transport failures do not become 5xx: the response is HTTP 200 with
+         *     `available=false` and the sanitised reason in `message`.
+         */
+        get: operations["ntp_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/operations/{id}": {
         parameters: {
             query?: never;
@@ -2212,6 +2272,46 @@ export interface components {
              * @description Stream memcap, if collected.
              */
             stream?: number | null;
+        };
+        /** @description `POST /api/v1/system/ntp/apply` response. */
+        NtpApplyResponse: {
+            /** @description Always `true`; a failure is an error response. */
+            applied: boolean;
+            /** @description Whether NTP management is enabled in the pushed configuration. */
+            enabled: boolean;
+            /** @description Servers pushed to the host, in order. */
+            servers: string[];
+        };
+        /** @description `POST /api/v1/system/ntp/resync` response. */
+        NtpResyncResponse: {
+            /** @description Always `true`; a failure is an error response. */
+            resynced: boolean;
+        };
+        /** @description `GET /api/v1/system/ntp/status` response. */
+        NtpStatusResponse: {
+            /** @description Whether the NTP service is active. */
+            active: boolean;
+            /** @description Whether an NTP implementation/binary is available on the host. */
+            available: boolean;
+            /** @description Last successful synchronisation timestamp, when known. */
+            last_sync?: string | null;
+            /** @description Whether Sentinel manages the host NTP configuration. */
+            managed: boolean;
+            /** @description Optional human readable status/diagnostic message. */
+            message?: string | null;
+            /**
+             * Format: double
+             * @description Clock offset in milliseconds, when known.
+             */
+            offset_ms?: number | null;
+            /** @description Configured/current NTP server name, when known. */
+            server?: string | null;
+            /** @description Resolved address of the current NTP server, when known. */
+            server_address?: string | null;
+            /** @description NTP service name on the host (`systemd-timesyncd`, ...), when known. */
+            service?: string | null;
+            /** @description Whether the host clock is synchronised, when known. */
+            synchronized?: boolean | null;
         };
         /** @description One `pcap` row. */
         PcapItem: {
@@ -3505,6 +3605,16 @@ export interface components {
              */
             ingest_queue_capacity: number | null;
             /**
+             * @description `ntp.enabled`: whether Sentinel manages host NTP configuration.
+             * @default null
+             */
+            ntp_enabled: boolean | null;
+            /**
+             * @description `ntp.servers`: ordered NTP server hostnames or IP addresses (max 8).
+             * @default null
+             */
+            ntp_servers: string[] | null;
+            /**
              * Format: double
              * @description `pcap.disk_high_watermark`.
              * @default null
@@ -3814,6 +3924,10 @@ export interface components {
             needs_restart: string[];
             /** @description How to apply an edit. */
             note: string;
+            /** @description Whether Sentinel manages host NTP configuration. */
+            ntp_enabled: boolean;
+            /** @description Ordered NTP servers configured for the host. */
+            ntp_servers: string[];
             /**
              * Format: double
              * @description Stop extraction when the filesystem is this full.
@@ -7454,6 +7568,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Applying the NTP configuration on the host failed; previous version preserved */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     export_settings: {
@@ -7561,6 +7684,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Applying the NTP configuration on the host failed; previous version preserved */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     rollback_settings: {
@@ -7632,6 +7764,15 @@ export interface operations {
             };
             /** @description Apply failed; previous version preserved */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Applying the NTP configuration on the host failed; previous version preserved */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8043,6 +8184,178 @@ export interface operations {
             };
             /** @description SQLite write failed */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    apply_ntp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description NTP configuration pushed to the host */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NtpApplyResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may push NTP configuration */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A settings draft is pending or the helper is busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A recent NTP control request is still in cooldown */
+            429: {
+                headers: {
+                    /** @description Seconds before retrying */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The control helper rejected the command or is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    resync_ntp: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description NTP resynchronisation requested */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NtpResyncResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may resynchronise host time */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The helper is busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A recent NTP control request is still in cooldown */
+            429: {
+                headers: {
+                    /** @description Seconds before retrying */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The control helper rejected the command or is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ntp_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Host NTP status (degraded with available=false on helper failure) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NtpStatusResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an admin may read host NTP status */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

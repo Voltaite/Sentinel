@@ -5,9 +5,11 @@
 //! under `std::env::temp_dir()`; nothing touches the host's `/var/lib` or
 //! `/run` paths.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -15,6 +17,10 @@ use axum::http::{Request, StatusCode, header};
 use sentinel::auth::{self, AuthState, Role};
 use sentinel::config::{Config, RuleSourceConfig, RuleSourceFormat};
 use sentinel::server::{AppState, WebSource, router};
+use sentinel::service_control::{
+    ControlBackend, ControlError, ControlFuture, ControlGuard, ControlResult, ControlTimings,
+    NtpStatusReport, RestartTicket, ServiceControl,
+};
 use sentinel::settings::{SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsRuntime};
 use sentinel::store::{ClickHouseStore, SqliteStore};
 use sentinel::telemetry::Telemetry;
@@ -53,6 +59,154 @@ struct TestApp {
     config: Config,
     store: SqliteStore,
     runtime: Arc<SettingsRuntime>,
+    backend: Arc<FakeControl>,
+}
+
+struct FakeControl {
+    status_reply: Mutex<Option<ControlResult<NtpStatusReport>>>,
+    apply_reply: Mutex<Option<ControlResult<()>>>,
+    apply_sequence: Mutex<VecDeque<ControlResult<()>>>,
+    resync_reply: Mutex<Option<ControlResult<()>>>,
+    calls: Mutex<Vec<&'static str>>,
+    apply_calls: Mutex<Vec<(bool, Vec<String>)>>,
+    status_calls: Mutex<usize>,
+    resync_calls: Mutex<usize>,
+    block_apply: AtomicBool,
+    apply_started: tokio::sync::Semaphore,
+    apply_release: tokio::sync::Semaphore,
+}
+
+impl Default for FakeControl {
+    fn default() -> Self {
+        Self {
+            status_reply: Mutex::new(None),
+            apply_reply: Mutex::new(None),
+            apply_sequence: Mutex::new(VecDeque::new()),
+            resync_reply: Mutex::new(None),
+            calls: Mutex::new(Vec::new()),
+            apply_calls: Mutex::new(Vec::new()),
+            status_calls: Mutex::new(0),
+            resync_calls: Mutex::new(0),
+            block_apply: AtomicBool::new(false),
+            apply_started: tokio::sync::Semaphore::new(0),
+            apply_release: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
+
+impl FakeControl {
+    fn set_status_report(&self, report: NtpStatusReport) {
+        *self.status_reply.lock().unwrap() = Some(Ok(report));
+    }
+
+    fn set_status_error(&self, error: ControlError) {
+        *self.status_reply.lock().unwrap() = Some(Err(error));
+    }
+
+    fn set_apply_error(&self, error: ControlError) {
+        *self.apply_reply.lock().unwrap() = Some(Err(error));
+    }
+
+    fn set_resync_error(&self, error: ControlError) {
+        *self.resync_reply.lock().unwrap() = Some(Err(error));
+    }
+
+    fn queue_apply_results(&self, results: Vec<ControlResult<()>>) {
+        *self.apply_sequence.lock().unwrap() = results.into();
+    }
+
+    fn block_next_apply(&self) {
+        self.block_apply.store(true, Ordering::SeqCst);
+    }
+
+    async fn wait_for_apply_started(&self) {
+        let permit = self.apply_started.acquire().await.unwrap();
+        permit.forget();
+    }
+
+    fn release_blocked_apply(&self) {
+        self.apply_release.add_permits(1);
+    }
+
+    fn clear_replies(&self) {
+        *self.status_reply.lock().unwrap() = None;
+        *self.apply_reply.lock().unwrap() = None;
+        *self.apply_sequence.lock().unwrap() = VecDeque::new();
+        *self.resync_reply.lock().unwrap() = None;
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn apply_calls(&self) -> Vec<(bool, Vec<String>)> {
+        self.apply_calls.lock().unwrap().clone()
+    }
+
+    fn status_calls(&self) -> usize {
+        *self.status_calls.lock().unwrap()
+    }
+
+    fn resync_calls(&self) -> usize {
+        *self.resync_calls.lock().unwrap()
+    }
+}
+
+impl ControlBackend for FakeControl {
+    fn guard_upgrade(&self) -> ControlFuture<'_, ControlResult<Box<dyn ControlGuard>>> {
+        Box::pin(async { Err(ControlError::Failed("unused".to_owned())) })
+    }
+
+    fn begin_restart(&self) -> ControlFuture<'_, ControlResult<Box<dyn RestartTicket>>> {
+        Box::pin(async { Err(ControlError::Failed("unused".to_owned())) })
+    }
+
+    fn reload_suricata(&self) -> ControlFuture<'_, ControlResult<()>> {
+        Box::pin(async { Err(ControlError::Failed("unused".to_owned())) })
+    }
+
+    fn ntp_status(&self) -> ControlFuture<'_, ControlResult<NtpStatusReport>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push("ntp-status");
+            *self.status_calls.lock().unwrap() += 1;
+            self.status_reply
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| Ok(NtpStatusReport::default()))
+        })
+    }
+
+    fn apply_ntp<'a>(
+        &'a self,
+        enabled: bool,
+        servers: &'a [String],
+    ) -> ControlFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push("apply-ntp");
+            self.apply_calls
+                .lock()
+                .unwrap()
+                .push((enabled, servers.to_vec()));
+            if self.block_apply.swap(false, Ordering::SeqCst) {
+                self.apply_started.add_permits(1);
+                let permit = self.apply_release.acquire().await.unwrap();
+                permit.forget();
+            }
+            if let Some(result) = self.apply_sequence.lock().unwrap().pop_front() {
+                return result;
+            }
+            self.apply_reply.lock().unwrap().clone().unwrap_or(Ok(()))
+        })
+    }
+
+    fn resync_ntp(&self) -> ControlFuture<'_, ControlResult<()>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push("ntp-resync");
+            *self.resync_calls.lock().unwrap() += 1;
+            self.resync_reply.lock().unwrap().clone().unwrap_or(Ok(()))
+        })
+    }
 }
 
 fn test_config(root: &TempRoot) -> Config {
@@ -95,6 +249,14 @@ async fn test_app_with_clickhouse(
 }
 
 async fn test_app_with_config(root: TempRoot, config: Config) -> TestApp {
+    test_app_with_config_timings(root, config, ControlTimings::default()).await
+}
+
+async fn test_app_with_config_timings(
+    root: TempRoot,
+    config: Config,
+    timings: ControlTimings,
+) -> TestApp {
     let store = SqliteStore::connect(&config.storage.sqlite.path)
         .await
         .unwrap();
@@ -114,6 +276,12 @@ async fn test_app_with_config(root: TempRoot, config: Config) -> TestApp {
         .unwrap();
     }
     let runtime = Arc::new(SettingsRuntime::new(config.clone()));
+    let backend = Arc::new(FakeControl::default());
+    let backend_dyn: Arc<dyn ControlBackend> = Arc::clone(&backend) as Arc<dyn ControlBackend>;
+    runtime.attach_control_backend(Arc::clone(&backend_dyn));
+    let ntp_gate = Arc::new(tokio::sync::Mutex::new(()));
+    runtime.attach_ntp_gate(Arc::clone(&ntp_gate));
+    let control = ServiceControl::with_timings_and_gate(backend_dyn, timings, ntp_gate);
     let telemetry = Arc::new(Telemetry::new(16));
     runtime.enable_hot_runtime(Arc::clone(&telemetry), None);
     runtime.attach_pcap_settings(Some(sentinel::pcap::PcapRuntimeSettings::from_config(
@@ -133,7 +301,7 @@ async fn test_app_with_config(root: TempRoot, config: Config) -> TestApp {
         telemetry,
         settings: Arc::clone(&runtime),
         labels: sentinel::labels::SignatureLabels::empty_shared(),
-        control: sentinel::service_control::ServiceControl::default(),
+        control,
     });
     TestApp {
         app,
@@ -141,6 +309,7 @@ async fn test_app_with_config(root: TempRoot, config: Config) -> TestApp {
         config,
         store,
         runtime,
+        backend,
     }
 }
 
@@ -4405,4 +4574,1421 @@ async fn initialize_for_serve_seeds_desired_without_a_literal_path_key() {
         desired.contains("https://example.test/***/feed.rules"),
         "{desired}"
     );
+}
+
+fn default_ntp_servers() -> Vec<String> {
+    sentinel::config::DEFAULT_NTP_SERVERS
+        .iter()
+        .map(|server| (*server).to_owned())
+        .collect()
+}
+
+async fn settings_audit_rows(
+    store: &SqliteStore,
+    action: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT result, details FROM audit_log WHERE action = ? ORDER BY rowid")
+            .bind(action)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    rows.into_iter()
+        .map(|(result, details)| {
+            let details = details
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or(serde_json::Value::Null);
+            (result, details)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn ntp_settings_defaults_and_patch_validation() {
+    let test = test_app("ntp-defaults", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["ntp_enabled"], true);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+    assert_eq!(body["draft_pending"], false);
+
+    for (payload, field, needle) in [
+        (
+            serde_json::json!({ "ntp_servers": ["999.1.1.1"] }),
+            "ntp_servers",
+            "ntp.servers:",
+        ),
+        (
+            serde_json::json!({ "ntp_servers": ["ntp.example.com", "NTP.EXAMPLE.COM"] }),
+            "ntp_servers",
+            "duplicate",
+        ),
+        (
+            serde_json::json!({ "ntp_servers": [] }),
+            "ntp_servers",
+            "at least one server",
+        ),
+        (
+            serde_json::json!({ "ntp_servers": [
+                "a.example.com", "b.example.com", "c.example.com", "d.example.com",
+                "e.example.com", "f.example.com", "g.example.com", "h.example.com",
+                "i.example.com"
+            ] }),
+            "ntp_servers",
+            "too many servers",
+        ),
+        (
+            serde_json::json!({ "ntp_servers": ["-option"] }),
+            "ntp_servers",
+            "not a valid hostname or IP address",
+        ),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "field {field}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["field"], field);
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains(needle),
+            "{body}"
+        );
+    }
+
+    // A large list reports only the count error, not one error per entry.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": vec!["-bad server"; 100] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(body["error"]["field"], "ntp_servers");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("too many servers"), "{message}");
+    assert_eq!(message.matches("ntp.servers:").count(), 1, "{message}");
+    assert!(!message.contains("not a valid hostname"), "{message}");
+    assert!(!message.contains("duplicate"), "{message}");
+    assert!(message.len() < 300, "{message}");
+
+    // Rejected PATCHes did not create a draft or any configuration version.
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["ntp_enabled"], true);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+    let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM config_versions")
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(versions, 0);
+    let succeeded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'settings.update' AND result = 'success'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(succeeded, 0);
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'settings.update' AND result = 'failure'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert!(failed >= 1);
+
+    // Disabling allows an empty server list; enabling again is rejected
+    // against the `ntp_servers` field even when only the flag changed.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_enabled": false, "ntp_servers": [] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["ntp_enabled"], false);
+    assert_eq!(body["ntp_servers"], serde_json::json!([]));
+    assert_eq!(body["draft_pending"], true);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_enabled": true })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "ntp_servers");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("at least one server")
+    );
+}
+
+#[tokio::test]
+async fn ntp_settings_patch_apply_pushes_and_records_versions_export() {
+    let root = TempRoot::new("ntp-push");
+    let mut config = test_config(&root);
+    config.ntp.enabled = false;
+    let test = test_app_with_config(root, config).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["ntp_enabled"], false);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+
+    let servers = vec![
+        "192.0.2.10".to_owned(),
+        "2001:db8::53".to_owned(),
+        "ntp.example.test".to_owned(),
+    ];
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "ntp_enabled": true,
+            "ntp_servers": servers,
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["ntp_enabled"], true);
+    assert_eq!(body["ntp_servers"], serde_json::json!(servers));
+    assert_eq!(body["draft_pending"], true);
+    let diff = body["diff"].as_str().unwrap();
+    assert!(diff.contains("[ntp]"), "{diff}");
+    assert!(diff.contains("192.0.2.10"), "{diff}");
+    assert!(test.backend.calls().is_empty());
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let applied_runtime = body["applied_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(applied_runtime.contains(&"ntp.enabled"), "{body}");
+    assert!(applied_runtime.contains(&"ntp.servers"), "{body}");
+    let needs_restart = body["needs_restart"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        !needs_restart.iter().any(|key| key.starts_with("ntp.")),
+        "{body}"
+    );
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(test.backend.apply_calls(), vec![(true, servers.clone())]);
+    assert_eq!(test.backend.calls(), vec!["apply-ntp"]);
+
+    // The exported TOML and version snapshot carry `[ntp]`.
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let export = body_json(response).await;
+    let export_toml = export["config_toml"].as_str().unwrap();
+    assert!(export_toml.contains("[ntp]"), "{export_toml}");
+    assert!(export_toml.contains("192.0.2.10"), "{export_toml}");
+    assert!(export_toml.contains("2001:db8::53"), "{export_toml}");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions",
+        None,
+    )
+    .await;
+    let versions = body_json(response).await;
+    assert_eq!(versions["items"].as_array().unwrap().len(), 1);
+    assert_eq!(versions["items"][0]["status"], "applied");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/1",
+        None,
+    )
+    .await;
+    let detail = body_json(response).await;
+    assert_eq!(detail["status"], "applied");
+    let snapshot = detail["config_toml"].as_str().unwrap();
+    assert!(snapshot.contains("[ntp]"), "{snapshot}");
+    assert!(snapshot.contains("192.0.2.10"), "{snapshot}");
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["ntp_servers"], serde_json::json!(servers));
+}
+
+#[tokio::test]
+async fn ntp_first_apply_without_change_does_not_call_host() {
+    let test = test_app("ntp-noop", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let applied_runtime = body["applied_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(!applied_runtime.iter().any(|key| key.starts_with("ntp.")));
+    assert!(
+        test.backend.calls().is_empty(),
+        "{:?}",
+        test.backend.calls()
+    );
+    assert!(test.backend.apply_calls().is_empty());
+
+    // A later unrelated apply still does not touch the host NTP config.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "syslog_host": "127.0.0.2" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        test.backend.calls().is_empty(),
+        "{:?}",
+        test.backend.calls()
+    );
+}
+
+#[tokio::test]
+async fn ntp_apply_helper_failure_rejects_version_and_restores_desired() {
+    let test = test_app("ntp-failure", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": ["192.0.2.50"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["draft_pending"], true);
+
+    test.backend.set_apply_error(ControlError::Failed(
+        "ntp_no_service: systemd-timesyncd is not installed\nretry later".to_owned(),
+    ));
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "host_control_failed");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("ntp_no_service"), "{message}");
+    assert!(!message.contains('\n'), "{message}");
+    assert_eq!(test.backend.apply_calls().len(), 1);
+
+    let versions = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions",
+        None,
+    )
+    .await;
+    let versions = body_json(versions).await;
+    assert_eq!(versions["items"].as_array().unwrap().len(), 1);
+    assert_eq!(versions["items"][0]["status"], "rejected");
+    assert!(
+        versions["items"][0]["status_message"]
+            .as_str()
+            .unwrap()
+            .contains("ntp_no_service")
+    );
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'settings.apply' AND result = 'failure'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed, 1);
+
+    // fail_apply restored desired state to the previous applied baseline.
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["applied_version"], serde_json::Value::Null);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+
+    // Once the host is healthy a retry with unchanged NTP does not call it.
+    test.backend.clear_replies();
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["version"], 2);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(test.backend.apply_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn ntp_rollback_pushes_old_configuration_to_host() {
+    let test = test_app("ntp-rollback", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(test.backend.apply_calls().is_empty());
+
+    let custom = vec!["192.0.2.60".to_owned()];
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": custom })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(test.backend.apply_calls(), vec![(true, custom)]);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/rollback",
+        Some(serde_json::json!({ "version": 1 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["version"], 3);
+    assert_eq!(body["source_version"], 1);
+    assert_eq!(body["status"], "applied");
+    let applied_runtime = body["applied_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(applied_runtime.contains(&"ntp.servers"), "{body}");
+
+    let calls = test.backend.apply_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1], (true, default_ntp_servers()));
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+}
+
+#[tokio::test]
+async fn ntp_import_without_section_uses_defaults() {
+    let test = test_app("ntp-import", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let export = body_json(response).await;
+    let exported = export["config_toml"].as_str().unwrap();
+    assert!(exported.contains("[ntp]"), "{exported}");
+
+    // Drop the entire `[ntp]` section to emulate an older exported config.
+    let mut stripped = String::new();
+    let mut skipping = false;
+    for line in exported.lines() {
+        if line.trim_start().starts_with('[') {
+            skipping = line.trim() == "[ntp]";
+        }
+        if !skipping {
+            stripped.push_str(line);
+            stripped.push('\n');
+        }
+    }
+    assert!(!stripped.contains("[ntp]"), "{stripped}");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": stripped })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "applied");
+    assert_eq!(body["version"], 1);
+    // Missing NTP falls back to defaults, equal to the startup baseline, so
+    // the host is not touched.
+    assert!(
+        test.backend.calls().is_empty(),
+        "{:?}",
+        test.backend.calls()
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["ntp_enabled"], true);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "GET",
+        "/api/v1/settings/versions/1",
+        None,
+    )
+    .await;
+    let detail = body_json(response).await;
+    let snapshot = detail["config_toml"].as_str().unwrap();
+    assert!(snapshot.contains("[ntp]"), "{snapshot}");
+}
+
+#[tokio::test]
+async fn system_ntp_status_reports_state_and_degrades_on_helper_error() {
+    let test = test_app("sys-ntp-status", false).await;
+    let (admin, _csrf) = login(&test.app, "admin1").await;
+    let (viewer, viewer_csrf) = login(&test.app, "viewer1").await;
+
+    // GET does not need CSRF.
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/system/ntp/status"), &admin, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["available"], false);
+    assert_eq!(body["active"], false);
+    assert_eq!(body["managed"], false);
+    assert!(body["service"].is_null());
+
+    test.backend.set_status_report(NtpStatusReport {
+        service: Some("systemd-timesyncd".to_owned()),
+        available: true,
+        active: true,
+        synchronized: Some(true),
+        server: Some("ntp.aliyun.com".to_owned()),
+        server_address: Some("203.0.113.1".to_owned()),
+        offset_ms: Some(1.25),
+        last_sync: Some("2026-12-20T00:00:00Z".to_owned()),
+        managed: true,
+        message: Some("synchronised".to_owned()),
+    });
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/system/ntp/status"), &admin, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["service"], "systemd-timesyncd");
+    assert_eq!(body["available"], true);
+    assert_eq!(body["active"], true);
+    assert_eq!(body["synchronized"], true);
+    assert_eq!(body["server"], "ntp.aliyun.com");
+    assert_eq!(body["server_address"], "203.0.113.1");
+    assert_eq!(body["offset_ms"].as_f64(), Some(1.25));
+    assert_eq!(body["last_sync"], "2026-12-20T00:00:00Z");
+    assert_eq!(body["managed"], true);
+    assert_eq!(body["message"], "synchronised");
+
+    // A helper command failure degrades to HTTP 200 with available=false.
+    test.backend.set_status_error(ControlError::Failed(
+        "ntp_status_failed: boom\nline".to_owned(),
+    ));
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/system/ntp/status"), &admin, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["available"], false);
+    assert_eq!(body["active"], false);
+    assert!(body["service"].is_null());
+    assert!(body["synchronized"].is_null());
+    assert!(body["server"].is_null());
+    assert!(body["server_address"].is_null());
+    assert!(body["offset_ms"].is_null());
+    assert!(body["last_sync"].is_null());
+    assert_eq!(body["managed"], false);
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("ntp_status_failed: boom"), "{message}");
+    assert!(!message.contains('\n'), "{message}");
+
+    // Unavailable also degrades to HTTP 200.
+    test.backend.set_status_error(ControlError::Unavailable(
+        "service control channel is not installed".to_owned(),
+    ));
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(get("/api/v1/system/ntp/status"), &admin, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["available"], false);
+    assert!(body["message"].as_str().unwrap().contains("not installed"));
+
+    // Viewer and unauthenticated callers are rejected; status is not audited.
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(
+            get("/api/v1/system/ntp/status"),
+            &viewer,
+            Some(&viewer_csrf),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = test
+        .app
+        .clone()
+        .oneshot(get("/api/v1/system/ntp/status"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(test.backend.status_calls(), 4);
+    assert!(
+        settings_audit_rows(&test.store, "system.ntp_status")
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn system_ntp_apply_pushes_current_config_and_cools_down() {
+    let test = test_app("sys-ntp-apply", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let (viewer, viewer_csrf) = login(&test.app, "viewer1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["applied"], true);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["servers"], serde_json::json!(default_ntp_servers()));
+    assert_eq!(
+        test.backend.apply_calls(),
+        vec![(true, default_ntp_servers())]
+    );
+    let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "success");
+    assert_eq!(rows[0].1["outcome"], "applied");
+
+    // The process-wide cooldown rejects an immediate second call.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1);
+    assert_eq!(body_json(response).await["error"]["code"], "rate_limited");
+    let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].0, "rate_limited");
+    assert_eq!(rows[1].1["outcome"], "rate_limited");
+    assert_eq!(test.backend.apply_calls().len(), 1);
+
+    // Viewer is forbidden; a cookie write without CSRF is rejected.
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(
+            post("/api/v1/system/ntp/apply"),
+            &viewer,
+            Some(&viewer_csrf),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(post("/api/v1/system/ntp/apply"), &admin, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(response).await["error"]["code"], "csrf_failed");
+
+    let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
+    assert_eq!(rows.len(), 2);
+}
+
+#[tokio::test]
+async fn system_ntp_apply_refuses_pending_draft() {
+    let test = test_app("sys-ntp-draft", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": ["192.0.2.70"] })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["draft_pending"], true);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(
+        body["error"]["message"],
+        "pending settings draft must be applied before pushing NTP configuration to the host"
+    );
+    assert!(test.backend.calls().is_empty());
+    let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "failure");
+    assert_eq!(rows[0].1["outcome"], "conflict");
+
+    // The 409 did not consume the NTP cooldown: apply the draft and push.
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["applied"], true);
+    assert_eq!(body["servers"], serde_json::json!(["192.0.2.70"]));
+    let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].0, "success");
+    assert_eq!(rows[1].1["outcome"], "applied");
+}
+
+#[tokio::test]
+async fn system_ntp_apply_maps_helper_errors() {
+    let root = TempRoot::new("sys-ntp-apply-errors");
+    let config = test_config(&root);
+    let timings = ControlTimings {
+        ntp_cooldown: Duration::ZERO,
+        ..ControlTimings::default()
+    };
+    let test = test_app_with_config_timings(root, config, timings).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    test.backend.set_apply_error(ControlError::Failed(
+        "ntp_no_service: systemd-timesyncd is not installed\nretry later".to_owned(),
+    ));
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "host_control_failed");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("ntp_no_service"), "{message}");
+    assert!(!message.contains('\n'), "{message}");
+
+    test.backend.set_apply_error(ControlError::Unavailable(
+        "service control channel is not installed".to_owned(),
+    ));
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["error"]["code"], "unavailable");
+
+    test.backend.set_apply_error(ControlError::Busy);
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["error"]["code"], "conflict");
+
+    let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].0, "failure");
+    assert_eq!(rows[0].1["outcome"], "failed");
+    assert_eq!(rows[1].1["outcome"], "unavailable");
+    assert_eq!(rows[2].1["outcome"], "busy");
+}
+
+#[tokio::test]
+async fn system_ntp_resync_succeeds_cools_down_and_maps_errors() {
+    let test = test_app("sys-ntp-resync", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let (viewer, viewer_csrf) = login(&test.app, "viewer1").await;
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/resync",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["resynced"], true);
+    assert_eq!(test.backend.resync_calls(), 1);
+    let rows = settings_audit_rows(&test.store, "system.ntp_resync").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "success");
+    assert_eq!(rows[0].1["outcome"], "resynced");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/resync",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1);
+    assert_eq!(body_json(response).await["error"]["code"], "rate_limited");
+    let rows = settings_audit_rows(&test.store, "system.ntp_resync").await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].0, "rate_limited");
+
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(
+            post("/api/v1/system/ntp/resync"),
+            &viewer,
+            Some(&viewer_csrf),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = test
+        .app
+        .clone()
+        .oneshot(with_cookie(post("/api/v1/system/ntp/resync"), &admin, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(response).await["error"]["code"], "csrf_failed");
+
+    // Error mapping with a zero cooldown so each attempt reaches the helper.
+    let root = TempRoot::new("sys-ntp-resync-errors");
+    let config = test_config(&root);
+    let timings = ControlTimings {
+        ntp_cooldown: Duration::ZERO,
+        ..ControlTimings::default()
+    };
+    let errors_app = test_app_with_config_timings(root, config, timings).await;
+    let (error_admin, error_csrf) = login(&errors_app.app, "admin1").await;
+
+    errors_app.backend.set_resync_error(ControlError::Failed(
+        "ntp_resync_failed: timed out\nwaiting".to_owned(),
+    ));
+    let response = admin_call(
+        &errors_app,
+        &error_admin,
+        &error_csrf,
+        "POST",
+        "/api/v1/system/ntp/resync",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "host_control_failed");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("ntp_resync_failed"), "{message}");
+    assert!(!message.contains('\n'), "{message}");
+
+    errors_app
+        .backend
+        .set_resync_error(ControlError::Unavailable(
+            "service control channel is not installed".to_owned(),
+        ));
+    let response = admin_call(
+        &errors_app,
+        &error_admin,
+        &error_csrf,
+        "POST",
+        "/api/v1/system/ntp/resync",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["error"]["code"], "unavailable");
+
+    errors_app.backend.set_resync_error(ControlError::Busy);
+    let response = admin_call(
+        &errors_app,
+        &error_admin,
+        &error_csrf,
+        "POST",
+        "/api/v1/system/ntp/resync",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["error"]["code"], "conflict");
+
+    let rows = settings_audit_rows(&errors_app.store, "system.ntp_resync").await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].1["outcome"], "failed");
+    assert_eq!(rows[1].1["outcome"], "unavailable");
+    assert_eq!(rows[2].1["outcome"], "busy");
+}
+
+#[tokio::test]
+async fn ntp_import_with_changed_servers_pushes_to_host() {
+    let test = test_app("ntp-import-push", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let export = body_json(response).await;
+    let mut table: toml::Table = toml::from_str(export["config_toml"].as_str().unwrap()).unwrap();
+    let ntp = table["ntp"].as_table_mut().expect("ntp table in export");
+    ntp.insert(
+        "servers".to_owned(),
+        toml::Value::Array(vec![toml::Value::String("192.0.2.99".to_owned())]),
+    );
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": table.to_string() })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "applied");
+    assert_eq!(body["version"], 1);
+    let applied_runtime = body["applied_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(applied_runtime.contains(&"ntp.servers"), "{body}");
+    assert_eq!(
+        test.backend.apply_calls(),
+        vec![(true, vec!["192.0.2.99".to_owned()])]
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["ntp_servers"], serde_json::json!(["192.0.2.99"]));
+}
+
+#[tokio::test]
+async fn ntp_apply_existing_applied_helper_failure_keeps_previous_version() {
+    let test = test_app("ntp-host-fail-applied", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["version"], 1);
+    assert!(test.backend.apply_calls().is_empty());
+
+    let new_servers = vec!["192.0.2.51".to_owned()];
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": new_servers })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    test.backend.set_apply_error(ControlError::Failed(
+        "ntp_apply_failed: systemctl failed\nretry".to_owned(),
+    ));
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "host_control_failed");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ntp_apply_failed")
+    );
+    assert_eq!(
+        test.backend.apply_calls(),
+        vec![(true, new_servers.clone())]
+    );
+
+    let versions: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT version, status, status_message FROM config_versions ORDER BY version",
+    )
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].0, 1);
+    assert_eq!(versions[0].1, "applied");
+    assert_eq!(versions[1].0, 2);
+    assert_eq!(versions[1].1, "rejected");
+    assert!(
+        versions[1]
+            .2
+            .as_deref()
+            .unwrap()
+            .contains("ntp_apply_failed")
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+    assert_eq!(
+        test.runtime.applied_config().ntp.servers,
+        default_ntp_servers()
+    );
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'settings.apply' AND result = 'failure'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed, 1);
+}
+
+#[tokio::test]
+async fn ntp_rollback_helper_failure_keeps_previous_version() {
+    let test = test_app("ntp-rollback-fail", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let custom = vec!["192.0.2.61".to_owned()];
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": custom })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["version"], 2);
+    assert_eq!(test.backend.apply_calls(), vec![(true, custom.clone())]);
+
+    test.backend.set_apply_error(ControlError::Failed(
+        "ntp_rollback_failed: old config rejected".to_owned(),
+    ));
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/rollback",
+        Some(serde_json::json!({ "version": 1 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "host_control_failed");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ntp_rollback_failed")
+    );
+    let calls = test.backend.apply_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1], (true, default_ntp_servers()));
+
+    let versions: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT version, status, source_version FROM config_versions ORDER BY version",
+    )
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        versions,
+        vec![
+            (1, "superseded".to_owned(), None),
+            (2, "applied".to_owned(), None),
+            (3, "rejected".to_owned(), Some(1)),
+        ]
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["applied_version"], 2);
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["ntp_servers"], serde_json::json!(custom));
+    assert_eq!(test.runtime.applied_config().ntp.servers, custom);
+}
+
+#[tokio::test]
+async fn ntp_db_commit_failure_rolls_back_host_configuration() {
+    let test = test_app("ntp-db-rollback", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(test.backend.apply_calls().is_empty());
+
+    sqlx::query(
+        "CREATE TRIGGER block_applied BEFORE INSERT ON config_versions \
+         WHEN NEW.status = 'applied' AND NEW.version = 2 \
+         BEGIN SELECT RAISE(ABORT, 'simulated db failure'); END",
+    )
+    .execute(test.store.pool())
+    .await
+    .unwrap();
+
+    let new_servers = vec!["192.0.2.90".to_owned()];
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": new_servers })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "apply_failed");
+    assert_eq!(
+        body["error"]["message"],
+        "configuration apply failed; previous version preserved"
+    );
+
+    let calls = test.backend.apply_calls();
+    assert_eq!(
+        calls,
+        vec![(true, new_servers.clone()), (true, default_ntp_servers())],
+        "{calls:?}"
+    );
+
+    let versions: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT version, status, status_message FROM config_versions ORDER BY version",
+    )
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].0, 1);
+    assert_eq!(versions[0].1, "applied");
+    assert_eq!(versions[1].0, 2);
+    assert_eq!(versions[1].1, "rejected");
+    assert_eq!(
+        versions[1].2.as_deref(),
+        Some("cannot record configuration version (host NTP rolled back)")
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+    assert_eq!(
+        test.runtime.applied_config().ntp.servers,
+        default_ntp_servers()
+    );
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(desired_toml.contains("ntp.aliyun.com"), "{desired_toml}");
+    assert!(!desired_toml.contains("192.0.2.90"), "{desired_toml}");
+}
+
+#[tokio::test]
+async fn ntp_db_commit_failure_reports_host_rollback_failure() {
+    let test = test_app("ntp-db-rollback-fail", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    sqlx::query(
+        "CREATE TRIGGER block_applied BEFORE INSERT ON config_versions \
+         WHEN NEW.status = 'applied' AND NEW.version = 2 \
+         BEGIN SELECT RAISE(ABORT, 'simulated db failure'); END",
+    )
+    .execute(test.store.pool())
+    .await
+    .unwrap();
+
+    let new_servers = vec!["192.0.2.91".to_owned()];
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": new_servers })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    test.backend.queue_apply_results(vec![
+        Ok(()),
+        Err(ControlError::Failed(
+            "ntp_host_failed: cannot restore\nline".to_owned(),
+        )),
+    ]);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "apply_failed");
+    assert_eq!(
+        body["error"]["message"],
+        "configuration apply failed; previous version preserved"
+    );
+
+    let calls = test.backend.apply_calls();
+    assert_eq!(
+        calls,
+        vec![(true, new_servers), (true, default_ntp_servers())],
+        "{calls:?}"
+    );
+    let versions: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT version, status, status_message FROM config_versions ORDER BY version",
+    )
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[1].1, "rejected");
+    assert_eq!(
+        versions[1].2.as_deref(),
+        Some("cannot record configuration version (host NTP rollback failed)")
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let body = body_json(response).await;
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["draft_pending"], false);
+    assert_eq!(
+        body["ntp_servers"],
+        serde_json::json!(default_ntp_servers())
+    );
+}
+
+#[tokio::test]
+async fn ntp_gate_serialises_settings_apply_and_system_apply() {
+    let test = test_app("ntp-gate", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let new_servers = vec!["192.0.2.77".to_owned()];
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ntp_servers": new_servers })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    test.backend.block_next_apply();
+    let app = test.app.clone();
+    let cookie = admin.clone();
+    let csrf_token = csrf.clone();
+    let apply_task = tokio::spawn(async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/settings/apply")
+            .body(Body::empty())
+            .unwrap();
+        app.oneshot(with_cookie(request, &cookie, Some(&csrf_token)))
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        test.backend.wait_for_apply_started(),
+    )
+    .await
+    .expect("settings apply did not reach the host NTP call");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/system/ntp/apply",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "conflict");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("another NTP operation")
+    );
+    let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "failure");
+    assert_eq!(rows[0].1["outcome"], "busy");
+    assert_eq!(rows[0].1["reason"], "ntp_busy");
+
+    test.backend.release_blocked_apply();
+    let response = tokio::time::timeout(Duration::from_secs(5), apply_task)
+        .await
+        .expect("settings apply task hung")
+        .expect("settings apply join");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "applied");
+    assert_eq!(test.backend.apply_calls(), vec![(true, new_servers)]);
 }

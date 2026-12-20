@@ -10,7 +10,15 @@
 //! `guard-upgrade` answers `ok` and then accepts a `release` line (or client
 //! EOF) to drop the lock; `restart-sentinel` answers `ok` and waits for a
 //! `commit` line (or EOF) before its fixed restart delay; `reload-suricata`
-//! answers `ok`, `busy` or `error <reason>`.
+//! answers `ok`, `busy` or `error <reason>`; `ntp-status` answers
+//! `ok <json>` or an error; `apply-ntp` reads a second line with
+//! `{"enabled":bool,"servers":[...]}` before answering; `ntp-resync` forces a
+//! clock resynchronisation and answers `ok`, `busy` or `error <reason>`.
+//!
+//! NTP commands use [`NTP_STATUS_TIMEOUT`] / [`NTP_COMMAND_TIMEOUT`] as one
+//! deadline across connect, write and read. Host NTP operations are
+//! serialised through [`ServiceControl::ntp_gate`]; [`ControlTimings::ntp_cooldown`]
+//! only rate-limits repeated requests and is recorded before the helper call.
 //!
 //! [`ControlBackend`] abstracts that socket so integration tests can inject a
 //! fake without ever touching a real systemd unit or service command.
@@ -22,7 +30,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use utoipa::ToSchema;
@@ -36,6 +44,12 @@ pub const CONTROL_SOCKET_ENV: &str = "SENTINEL_CONTROL_SOCKET";
 /// Default connect/read/write timeout for `guard-upgrade` and
 /// `restart-sentinel`, which answer promptly.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for the read-only `ntp-status` command (helper worst case 15s).
+pub const NTP_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Deadline for `apply-ntp` and `ntp-resync`, which may restart the NTP
+/// service or run several `systemctl` commands. Helper worst case is about
+/// 69s for an `apply-ntp` failure rollback and 21s for `ntp-resync`.
+pub const NTP_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
 /// Upper bound of one helper response line.
 const MAX_RESPONSE_LINE: usize = 4096;
 /// Upper bound of a sanitised error message kept in memory, API responses or
@@ -142,6 +156,33 @@ impl StartError {
     }
 }
 
+/// Host NTP status reported by the privileged helper.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct NtpStatusReport {
+    /// NTP service name reported by the host (for example
+    /// `systemd-timesyncd`), when known.
+    pub service: Option<String>,
+    /// Whether an NTP implementation/binary is available on the host.
+    pub available: bool,
+    /// Whether the NTP service is currently active.
+    pub active: bool,
+    /// Whether the host clock is synchronised, when known.
+    pub synchronized: Option<bool>,
+    /// Configured/selected NTP server name, when known.
+    pub server: Option<String>,
+    /// Resolved address of the current NTP peer, when known.
+    pub server_address: Option<String>,
+    /// Current clock offset in milliseconds, when known.
+    pub offset_ms: Option<f64>,
+    /// Last successful synchronisation timestamp, when known.
+    pub last_sync: Option<String>,
+    /// Whether the host NTP configuration is managed by Sentinel.
+    pub managed: bool,
+    /// Optional human readable status/diagnostic message.
+    pub message: Option<String>,
+}
+
 /// Failure of the root-side control helper or its transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
@@ -193,6 +234,20 @@ pub trait ControlBackend: Send + Sync {
     /// Ask the helper to reload `suricata.service` (fallback when the
     /// Suricata command socket is unreachable).
     fn reload_suricata(&self) -> ControlFuture<'_, ControlResult<()>>;
+
+    /// Query host NTP status through the helper's `ntp-status` command.
+    fn ntp_status(&self) -> ControlFuture<'_, ControlResult<NtpStatusReport>>;
+
+    /// Apply `enabled`/`servers` to the host NTP configuration through the
+    /// helper's `apply-ntp` command.
+    fn apply_ntp<'a>(
+        &'a self,
+        enabled: bool,
+        servers: &'a [String],
+    ) -> ControlFuture<'a, ControlResult<()>>;
+
+    /// Ask the helper to force an NTP resynchronisation (`ntp-resync`).
+    fn resync_ntp(&self) -> ControlFuture<'_, ControlResult<()>>;
 }
 
 /// Timing knobs for [`ServiceControl`]; tests shorten these.
@@ -206,6 +261,11 @@ pub struct ControlTimings {
     /// failed. Covers the helper's 2-second delay, `TimeoutStopSec=90s` for
     /// stopping the unit and startup margin after the service is restarted.
     pub restart_watchdog: Duration,
+    /// Cooldown shared by `POST /api/v1/system/ntp/apply` and
+    /// `POST /api/v1/system/ntp/resync`; recorded before the helper call so
+    /// both success and failure are throttled. Mutual exclusion is provided
+    /// separately by the NTP gate.
+    pub ntp_cooldown: Duration,
 }
 
 impl Default for ControlTimings {
@@ -214,6 +274,7 @@ impl Default for ControlTimings {
             reload_cooldown: Duration::from_secs(5),
             restart_cooldown: Duration::from_secs(10),
             restart_watchdog: Duration::from_secs(120),
+            ntp_cooldown: Duration::from_secs(5),
         }
     }
 }
@@ -278,6 +339,7 @@ struct Inner {
     backend: Arc<dyn ControlBackend>,
     timings: ControlTimings,
     registry: Mutex<Registry>,
+    ntp_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct ActiveOperation {
@@ -288,6 +350,7 @@ struct ActiveOperation {
 struct Registry {
     active: Option<ActiveOperation>,
     cooldowns: [Option<Instant>; 2],
+    ntp_cooldown: Option<Instant>,
     operations: VecDeque<ServiceOperation>,
 }
 
@@ -310,6 +373,18 @@ impl ServiceControl {
     /// Build a control registry with injected timings.
     #[must_use]
     pub fn with_timings(backend: Arc<dyn ControlBackend>, timings: ControlTimings) -> Self {
+        Self::with_timings_and_gate(backend, timings, Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    /// Build a control registry with injected timings and NTP gate. Sharing
+    /// the `Arc<tokio::sync::Mutex<()>>` lets settings apply and the system
+    /// NTP endpoints serialise host NTP operations.
+    #[must_use]
+    pub fn with_timings_and_gate(
+        backend: Arc<dyn ControlBackend>,
+        timings: ControlTimings,
+        ntp_gate: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 backend,
@@ -317,8 +392,10 @@ impl ServiceControl {
                 registry: Mutex::new(Registry {
                     active: None,
                     cooldowns: [None; 2],
+                    ntp_cooldown: None,
                     operations: VecDeque::new(),
                 }),
+                ntp_gate,
             }),
         }
     }
@@ -326,6 +403,12 @@ impl ServiceControl {
     /// Backend handle used by the API handlers.
     pub(crate) fn backend(&self) -> Arc<dyn ControlBackend> {
         Arc::clone(&self.inner.backend)
+    }
+
+    /// Shared gate serialising host NTP operations across settings apply and
+    /// the system NTP endpoints.
+    pub(crate) fn ntp_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.inner.ntp_gate)
     }
 
     /// Current timings.
@@ -388,6 +471,31 @@ impl ServiceControl {
             published: false,
             armed: true,
         })
+    }
+
+    /// Check and start the shared NTP apply/resync cooldown. The cooldown is
+    /// recorded before the helper call so both success and failure are
+    /// throttled; it only rate-limits repeated requests, while mutual
+    /// exclusion is provided by the shared NTP gate.
+    pub(crate) fn begin_ntp(&self) -> Result<(), StartError> {
+        let mut registry = self.lock();
+        let now = Instant::now();
+        if let Some(until) = registry.ntp_cooldown
+            && until > now
+        {
+            let remaining = until.saturating_duration_since(now);
+            let retry_after = u64::try_from(remaining.as_millis())
+                .unwrap_or(u64::MAX)
+                .div_ceil(1000)
+                .max(1);
+            return Err(StartError::RateLimited {
+                reason: "cooldown",
+                retry_after,
+                message: format!("NTP control was requested recently; retry in {retry_after}s"),
+            });
+        }
+        registry.ntp_cooldown = Some(now + self.inner.timings.ntp_cooldown);
+        Ok(())
     }
 
     /// Release a reservation that never became an operation.
@@ -499,6 +607,8 @@ pub struct RealControlBackend {
     path: PathBuf,
     timeout: Duration,
     reload_timeout: Duration,
+    ntp_status_timeout: Duration,
+    ntp_command_timeout: Duration,
 }
 
 impl RealControlBackend {
@@ -509,6 +619,8 @@ impl RealControlBackend {
             path: path.into(),
             timeout: CONTROL_TIMEOUT,
             reload_timeout: COMMAND_TIMEOUT,
+            ntp_status_timeout: NTP_STATUS_TIMEOUT,
+            ntp_command_timeout: NTP_COMMAND_TIMEOUT,
         }
     }
 
@@ -538,18 +650,27 @@ impl RealControlBackend {
         self
     }
 
+    /// Override the read timeouts of `ntp-status` and of the mutating NTP
+    /// commands (`apply-ntp`, `ntp-resync`).
+    #[must_use]
+    pub fn with_ntp_timeouts(
+        mut self,
+        status_timeout: Duration,
+        command_timeout: Duration,
+    ) -> Self {
+        self.ntp_status_timeout = status_timeout;
+        self.ntp_command_timeout = command_timeout;
+        self
+    }
+
     /// Helper socket path.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    async fn exchange(
-        &self,
-        command: &str,
-        timeout: Duration,
-    ) -> ControlResult<(UnixStream, String)> {
-        let mut stream = tokio::time::timeout(timeout, UnixStream::connect(&self.path))
+    async fn connect(&self, timeout: Duration) -> ControlResult<UnixStream> {
+        tokio::time::timeout(timeout, UnixStream::connect(&self.path))
             .await
             .map_err(|_| {
                 ControlError::Unavailable(
@@ -564,12 +685,81 @@ impl RealControlBackend {
                     "service control channel is unavailable: {}",
                     sanitize_message(&err.to_string())
                 )),
-            })?;
+            })
+    }
 
+    async fn exchange(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> ControlResult<(UnixStream, String)> {
+        let mut stream = self.connect(timeout).await?;
         write_control_line(&mut stream, command, timeout).await?;
         let line = read_response_line(&mut stream, timeout).await?;
         Ok((stream, line))
     }
+
+    async fn connect_until(&self, deadline: Instant) -> ControlResult<UnixStream> {
+        let remaining = remaining_before(
+            deadline,
+            "service control channel timed out while connecting",
+        )?;
+        tokio::time::timeout(remaining, UnixStream::connect(&self.path))
+            .await
+            .map_err(|_| {
+                ControlError::Unavailable(
+                    "service control channel timed out while connecting".to_owned(),
+                )
+            })?
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => {
+                    ControlError::Unavailable("service control channel is not installed".to_owned())
+                }
+                _ => ControlError::Unavailable(format!(
+                    "service control channel is unavailable: {}",
+                    sanitize_message(&err.to_string())
+                )),
+            })
+    }
+
+    /// Run one request/response exchange under a single deadline shared by
+    /// connect, write and read.
+    async fn exchange_until(
+        &self,
+        command: &str,
+        deadline: Instant,
+    ) -> ControlResult<(UnixStream, String)> {
+        let mut stream = self.connect_until(deadline).await?;
+        write_control_line_until(&mut stream, command, deadline).await?;
+        let line = read_response_line_until(&mut stream, deadline).await?;
+        Ok((stream, line))
+    }
+}
+
+fn remaining_before(deadline: Instant, timeout_message: &str) -> ControlResult<Duration> {
+    let now = Instant::now();
+    deadline
+        .checked_duration_since(now)
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| ControlError::Unavailable(timeout_message.to_owned()))
+}
+
+async fn write_control_line_body(stream: &mut UnixStream, line: &str) -> ControlResult<()> {
+    let mut request = Vec::with_capacity(line.len() + 1);
+    request.extend_from_slice(line.as_bytes());
+    request.push(b'\n');
+    stream.write_all(&request).await.map_err(|err| {
+        ControlError::Unavailable(format!(
+            "service control channel write failed: {}",
+            sanitize_message(&err.to_string())
+        ))
+    })?;
+    stream.flush().await.map_err(|err| {
+        ControlError::Unavailable(format!(
+            "service control channel write failed: {}",
+            sanitize_message(&err.to_string())
+        ))
+    })
 }
 
 async fn write_control_line(
@@ -577,67 +767,87 @@ async fn write_control_line(
     line: &str,
     timeout: Duration,
 ) -> ControlResult<()> {
-    let mut request = Vec::with_capacity(line.len() + 1);
-    request.extend_from_slice(line.as_bytes());
-    request.push(b'\n');
-    let write = tokio::time::timeout(timeout, async {
-        stream.write_all(&request).await.map_err(|err| {
-            ControlError::Unavailable(format!(
-                "service control channel write failed: {}",
-                sanitize_message(&err.to_string())
-            ))
-        })?;
-        stream.flush().await.map_err(|err| {
-            ControlError::Unavailable(format!(
-                "service control channel write failed: {}",
-                sanitize_message(&err.to_string())
-            ))
-        })
-    })
-    .await;
+    let write = tokio::time::timeout(timeout, write_control_line_body(stream, line)).await;
     match write {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(err),
+        Ok(result) => result,
         Err(_) => Err(ControlError::Unavailable(
             "service control channel timed out while writing".to_owned(),
         )),
     }
 }
 
-async fn read_response_line(stream: &mut UnixStream, timeout: Duration) -> ControlResult<String> {
-    let read = tokio::time::timeout(timeout, async {
-        let mut buffer = Vec::new();
-        loop {
-            let mut chunk = [0u8; 256];
-            let count = stream.read(&mut chunk).await.map_err(|err| {
-                ControlError::Unavailable(format!(
-                    "service control channel read failed: {}",
-                    sanitize_message(&err.to_string())
-                ))
-            })?;
-            if count == 0 {
-                if buffer.is_empty() {
-                    return Err(ControlError::Unavailable(
-                        "service control closed the connection without a response".to_owned(),
-                    ));
-                }
-                break;
+async fn write_control_line_until(
+    stream: &mut UnixStream,
+    line: &str,
+    deadline: Instant,
+) -> ControlResult<()> {
+    let remaining = remaining_before(deadline, "service control channel timed out while writing")?;
+    let write = tokio::time::timeout(remaining, write_control_line_body(stream, line)).await;
+    match write {
+        Ok(result) => result,
+        Err(_) => Err(ControlError::Unavailable(
+            "service control channel timed out while writing".to_owned(),
+        )),
+    }
+}
+
+async fn read_response_line_body(stream: &mut UnixStream) -> ControlResult<String> {
+    let mut buffer = Vec::new();
+    loop {
+        let mut chunk = [0u8; 256];
+        let count = stream.read(&mut chunk).await.map_err(|err| {
+            ControlError::Unavailable(format!(
+                "service control channel read failed: {}",
+                sanitize_message(&err.to_string())
+            ))
+        })?;
+        if count == 0 {
+            if buffer.is_empty() {
+                return Err(ControlError::Unavailable(
+                    "service control closed the connection without a response".to_owned(),
+                ));
             }
-            if let Some(newline) = chunk[..count].iter().position(|byte| *byte == b'\n') {
-                buffer.extend_from_slice(&chunk[..newline]);
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..count]);
-            if buffer.len() > MAX_RESPONSE_LINE {
+            break;
+        }
+        if let Some(newline) = chunk[..count].iter().position(|byte| *byte == b'\n') {
+            if buffer.len() + newline > MAX_RESPONSE_LINE {
                 return Err(ControlError::Failed(
                     "service control response line is too long".to_owned(),
                 ));
             }
+            buffer.extend_from_slice(&chunk[..newline]);
+            break;
         }
-        String::from_utf8(buffer)
-            .map_err(|_| ControlError::Failed("service control response is not UTF-8".to_owned()))
-    })
-    .await;
+        buffer.extend_from_slice(&chunk[..count]);
+        if buffer.len() > MAX_RESPONSE_LINE {
+            return Err(ControlError::Failed(
+                "service control response line is too long".to_owned(),
+            ));
+        }
+    }
+    String::from_utf8(buffer)
+        .map_err(|_| ControlError::Failed("service control response is not UTF-8".to_owned()))
+}
+
+async fn read_response_line(stream: &mut UnixStream, timeout: Duration) -> ControlResult<String> {
+    let read = tokio::time::timeout(timeout, read_response_line_body(stream)).await;
+    match read {
+        Ok(result) => result,
+        Err(_) => Err(ControlError::Unavailable(
+            "service control channel timed out while reading the response".to_owned(),
+        )),
+    }
+}
+
+async fn read_response_line_until(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> ControlResult<String> {
+    let remaining = remaining_before(
+        deadline,
+        "service control channel timed out while reading the response",
+    )?;
+    let read = tokio::time::timeout(remaining, read_response_line_body(stream)).await;
     match read {
         Ok(result) => result,
         Err(_) => Err(ControlError::Unavailable(
@@ -668,6 +878,54 @@ fn map_response_line(line: &str) -> ControlResult<()> {
     }
     Err(ControlError::Failed(format!(
         "unexpected response from service control: {}",
+        sanitize_message(trimmed)
+    )))
+}
+
+#[derive(Serialize)]
+struct ApplyNtpPayload<'a> {
+    enabled: bool,
+    servers: &'a [String],
+}
+
+fn parse_ntp_status_line(line: &str) -> ControlResult<NtpStatusReport> {
+    let trimmed = line.trim();
+    if trimmed == "busy" {
+        return Err(ControlError::Busy);
+    }
+    if let Some(payload) = trimmed.strip_prefix("ok ") {
+        let payload = payload.trim();
+        if payload.is_empty() {
+            return Err(ControlError::Failed(
+                "invalid ntp-status response: missing status payload".to_owned(),
+            ));
+        }
+        return serde_json::from_str::<NtpStatusReport>(payload).map_err(|err| {
+            ControlError::Failed(format!(
+                "invalid ntp-status response: {}",
+                sanitize_message(&err.to_string())
+            ))
+        });
+    }
+    if trimmed == "ok" {
+        return Err(ControlError::Failed(
+            "invalid ntp-status response: missing status payload".to_owned(),
+        ));
+    }
+    if trimmed == "error" {
+        return Err(ControlError::Failed("service control failed".to_owned()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("error ") {
+        let reason = sanitize_message(rest);
+        let reason = if reason.is_empty() {
+            "service control failed".to_owned()
+        } else {
+            reason
+        };
+        return Err(ControlError::Failed(reason));
+    }
+    Err(ControlError::Failed(format!(
+        "invalid ntp-status response: {}",
         sanitize_message(trimmed)
     )))
 }
@@ -736,6 +994,44 @@ impl ControlBackend for RealControlBackend {
             let (_stream, line) = self
                 .exchange("reload-suricata", self.reload_timeout)
                 .await?;
+            map_response_line(&line)
+        })
+    }
+
+    fn ntp_status(&self) -> ControlFuture<'_, ControlResult<NtpStatusReport>> {
+        Box::pin(async move {
+            let deadline = Instant::now() + self.ntp_status_timeout;
+            let (_stream, line) = self.exchange_until("ntp-status", deadline).await?;
+            parse_ntp_status_line(&line)
+        })
+    }
+
+    fn apply_ntp<'a>(
+        &'a self,
+        enabled: bool,
+        servers: &'a [String],
+    ) -> ControlFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            let deadline = Instant::now() + self.ntp_command_timeout;
+            let payload =
+                serde_json::to_string(&ApplyNtpPayload { enabled, servers }).map_err(|err| {
+                    ControlError::Failed(format!(
+                        "cannot encode apply-ntp payload: {}",
+                        sanitize_message(&err.to_string())
+                    ))
+                })?;
+            let mut stream = self.connect_until(deadline).await?;
+            write_control_line_until(&mut stream, "apply-ntp", deadline).await?;
+            write_control_line_until(&mut stream, &payload, deadline).await?;
+            let line = read_response_line_until(&mut stream, deadline).await?;
+            map_response_line(&line)
+        })
+    }
+
+    fn resync_ntp(&self) -> ControlFuture<'_, ControlResult<()>> {
+        Box::pin(async move {
+            let deadline = Instant::now() + self.ntp_command_timeout;
+            let (_stream, line) = self.exchange_until("ntp-resync", deadline).await?;
             map_response_line(&line)
         })
     }
@@ -894,11 +1190,18 @@ mod tests {
         let backend = RealControlBackend::new("/tmp/control.sock");
         assert_eq!(backend.timeout, CONTROL_TIMEOUT);
         assert_eq!(backend.reload_timeout, COMMAND_TIMEOUT);
+        assert_eq!(NTP_STATUS_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(NTP_COMMAND_TIMEOUT, Duration::from_secs(90));
+        assert_eq!(backend.ntp_status_timeout, NTP_STATUS_TIMEOUT);
+        assert_eq!(backend.ntp_command_timeout, NTP_COMMAND_TIMEOUT);
         let custom = backend.with_timeout(Duration::from_secs(1));
         assert_eq!(custom.timeout, Duration::from_secs(1));
         assert_eq!(custom.reload_timeout, COMMAND_TIMEOUT);
         let custom = custom.with_reload_timeout(Duration::from_secs(42));
         assert_eq!(custom.reload_timeout, Duration::from_secs(42));
+        let custom = custom.with_ntp_timeouts(Duration::from_secs(3), Duration::from_secs(4));
+        assert_eq!(custom.ntp_status_timeout, Duration::from_secs(3));
+        assert_eq!(custom.ntp_command_timeout, Duration::from_secs(4));
     }
 
     #[tokio::test]
@@ -1137,6 +1440,22 @@ mod tests {
                 Ok(())
             })
         }
+
+        fn ntp_status(&self) -> ControlFuture<'_, ControlResult<NtpStatusReport>> {
+            Box::pin(async { Err(ControlError::Failed("unused".to_owned())) })
+        }
+
+        fn apply_ntp<'a>(
+            &'a self,
+            _enabled: bool,
+            _servers: &'a [String],
+        ) -> ControlFuture<'a, ControlResult<()>> {
+            Box::pin(async { Err(ControlError::Failed("unused".to_owned())) })
+        }
+
+        fn resync_ntp(&self) -> ControlFuture<'_, ControlResult<()>> {
+            Box::pin(async { Err(ControlError::Failed("unused".to_owned())) })
+        }
     }
 
     #[tokio::test]
@@ -1233,6 +1552,229 @@ mod tests {
         let backend = RealControlBackend::new(&path).with_timeout(Duration::from_millis(200));
         assert!(matches!(
             backend.begin_restart().await,
+            Err(ControlError::Unavailable(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ntp_status_line_parses_json_and_maps_errors() {
+        let report = parse_ntp_status_line(
+            "ok {\"service\":\"systemd-timesyncd\",\"available\":true,\"active\":true,\
+             \"synchronized\":true,\"server\":\"ntp.aliyun.com\",\"server_address\":\"203.0.113.1\",\
+             \"offset_ms\":1.25,\"last_sync\":\"2026-12-20T00:00:00Z\",\"managed\":true,\
+             \"message\":\"ok\"}\n",
+        )
+        .unwrap();
+        assert_eq!(report.service.as_deref(), Some("systemd-timesyncd"));
+        assert!(report.available);
+        assert!(report.active);
+        assert_eq!(report.synchronized, Some(true));
+        assert_eq!(report.server.as_deref(), Some("ntp.aliyun.com"));
+        assert_eq!(report.server_address.as_deref(), Some("203.0.113.1"));
+        assert_eq!(report.offset_ms, Some(1.25));
+        assert_eq!(report.last_sync.as_deref(), Some("2026-12-20T00:00:00Z"));
+        assert!(report.managed);
+        assert_eq!(report.message.as_deref(), Some("ok"));
+
+        // Missing fields fall back to defaults.
+        let minimal = parse_ntp_status_line("ok {}\n").unwrap();
+        assert_eq!(minimal, NtpStatusReport::default());
+
+        assert_eq!(
+            parse_ntp_status_line("error ntp_no_service: no timesyncd\n"),
+            Err(ControlError::Failed(
+                "ntp_no_service: no timesyncd".to_owned()
+            ))
+        );
+        assert_eq!(parse_ntp_status_line("busy\n"), Err(ControlError::Busy));
+        assert!(matches!(
+            parse_ntp_status_line("ok {not json}\n"),
+            Err(ControlError::Failed(message)) if message.contains("invalid ntp-status response")
+        ));
+        assert!(matches!(
+            parse_ntp_status_line("ok\n"),
+            Err(ControlError::Failed(message)) if message.contains("missing status payload")
+        ));
+        assert!(matches!(
+            parse_ntp_status_line("garbage\n"),
+            Err(ControlError::Failed(message)) if message.contains("invalid ntp-status response")
+        ));
+    }
+
+    #[tokio::test]
+    async fn real_backend_ntp_status_sends_command_and_reads_json() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-control-ntp-status-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            for reply in [
+                "ok {\"available\":true,\"active\":true,\"managed\":true,\"server\":\"ntp.aliyun.com\"}\n",
+                "error ntp_status_failed: boom\n",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "ntp-status\n");
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let backend = RealControlBackend::new(&path);
+        let report = backend.ntp_status().await.unwrap();
+        assert!(report.available);
+        assert!(report.active);
+        assert!(report.managed);
+        assert_eq!(report.server.as_deref(), Some("ntp.aliyun.com"));
+        assert_eq!(
+            backend.ntp_status().await,
+            Err(ControlError::Failed("ntp_status_failed: boom".to_owned()))
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn real_backend_apply_ntp_writes_command_and_compact_json_line() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-control-apply-ntp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            // Accepted apply: command line then one JSON line.
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "apply-ntp\n");
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.ends_with('\n'));
+            let payload = line.strip_suffix('\n').unwrap();
+            assert!(!payload.contains('\n'));
+            let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(value["enabled"], true);
+            assert_eq!(
+                value["servers"],
+                serde_json::json!(["192.0.2.1", "2001:db8::1"])
+            );
+            write.write_all(b"ok\n").await.unwrap();
+
+            // Error and busy replies map like the other commands.
+            for reply in ["error ntp_no_service: missing timesyncd\n", "busy\n"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "apply-ntp\n");
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(serde_json::from_str::<serde_json::Value>(line.trim()).is_ok());
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let backend = RealControlBackend::new(&path);
+        let servers = vec!["192.0.2.1".to_owned(), "2001:db8::1".to_owned()];
+        backend.apply_ntp(true, &servers).await.unwrap();
+        assert_eq!(
+            backend.apply_ntp(false, &servers).await,
+            Err(ControlError::Failed(
+                "ntp_no_service: missing timesyncd".to_owned()
+            ))
+        );
+        assert_eq!(
+            backend.apply_ntp(false, &servers).await,
+            Err(ControlError::Busy)
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn real_backend_ntp_resync_and_timeouts() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-control-ntp-resync-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            for (expected, reply) in [
+                ("ntp-resync\n", "ok\n"),
+                ("ntp-resync\n", "error ntp_resync_failed: nope\n"),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, expected);
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+            // Timeout: ntp-status reads the command then stalls.
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let _write = write;
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "ntp-status\n");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+        let backend = RealControlBackend::new(&path);
+        backend.resync_ntp().await.unwrap();
+        assert_eq!(
+            backend.resync_ntp().await,
+            Err(ControlError::Failed("ntp_resync_failed: nope".to_owned()))
+        );
+        let slow = RealControlBackend::new(&path)
+            .with_ntp_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+        assert!(matches!(
+            slow.ntp_status().await,
+            Err(ControlError::Unavailable(message)) if message.contains("timed out")
+        ));
+        server.abort();
+        let missing = dir.join("missing.sock");
+        let missing_backend = RealControlBackend::new(&missing);
+        assert!(matches!(
+            missing_backend.ntp_status().await,
+            Err(ControlError::Unavailable(_))
+        ));
+        assert!(matches!(
+            missing_backend.apply_ntp(true, &[]).await,
+            Err(ControlError::Unavailable(_))
+        ));
+        assert!(matches!(
+            missing_backend.resync_ntp().await,
             Err(ControlError::Unavailable(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);

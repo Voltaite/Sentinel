@@ -18,7 +18,7 @@ use sentinel::rules::RulesLock;
 use sentinel::server::{AppState, WebSource, router};
 use sentinel::service_control::{
     ControlBackend, ControlError, ControlFuture, ControlGuard, ControlResult, ControlTimings,
-    RestartTicket, ServiceControl,
+    NtpStatusReport, RestartTicket, ServiceControl,
 };
 use sentinel::settings::SettingsRuntime;
 use sentinel::store::{ClickHouseStore, SqliteStore};
@@ -192,6 +192,22 @@ impl ControlBackend for FakeBackend {
             reply.into_result(())
         })
     }
+
+    fn ntp_status(&self) -> ControlFuture<'_, ControlResult<NtpStatusReport>> {
+        Box::pin(async { Ok(NtpStatusReport::default()) })
+    }
+
+    fn apply_ntp<'a>(
+        &'a self,
+        _enabled: bool,
+        _servers: &'a [String],
+    ) -> ControlFuture<'a, ControlResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resync_ntp(&self) -> ControlFuture<'_, ControlResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct TempRoot {
@@ -236,6 +252,7 @@ fn timings(
         reload_cooldown,
         restart_cooldown,
         restart_watchdog,
+        ntp_cooldown: Duration::from_secs(5),
     }
 }
 

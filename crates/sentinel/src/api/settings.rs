@@ -254,6 +254,10 @@ pub struct SettingsResponse {
     pub geoip_dir: String,
     /// GeoIP warning threshold in days.
     pub geoip_warning_days: u32,
+    /// Whether Sentinel manages host NTP configuration.
+    pub ntp_enabled: bool,
+    /// Ordered NTP servers configured for the host.
+    pub ntp_servers: Vec<String>,
     /// Latest applied configuration version.
     pub applied_version: Option<i64>,
     /// Whether the desired state differs from the latest applied version.
@@ -348,6 +352,10 @@ fn map_error(err: SettingsError) -> ApiError {
         SettingsError::ApplyFailed(message) => {
             tracing::error!(target: "sentinel::api", "settings apply failed: {message}");
             ApiError::apply_failed("configuration apply failed; previous version preserved")
+        }
+        SettingsError::HostControl(message) => {
+            tracing::warn!(target: "sentinel::api", "settings apply host control failed: {message}");
+            ApiError::host_control_failed(message)
         }
         SettingsError::Internal(message) => {
             tracing::error!(target: "sentinel::api", "settings operation failed: {message}");
@@ -529,6 +537,8 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         geoip_enabled: config.geoip.enabled,
         geoip_dir: config.geoip.dir.display().to_string(),
         geoip_warning_days: config.geoip.warning_days,
+        ntp_enabled: config.ntp.enabled,
+        ntp_servers: config.ntp.servers.clone(),
         applied_version: snapshot.applied_version,
         draft_pending: snapshot.draft_pending,
         diff: snapshot.diff,
@@ -685,7 +695,8 @@ pub async fn replace_settings(
         (status = 400, description = "Invalid parameter or configuration", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Only an admin may apply settings", body = super::ErrorResponse),
-        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse)
+        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse),
+        (status = 503, description = "Applying the NTP configuration on the host failed; previous version preserved", body = super::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]
@@ -810,7 +821,8 @@ pub async fn get_settings_version(
         (status = 403, description = "Only an admin may roll back settings", body = super::ErrorResponse),
         (status = 404, description = "No such version", body = super::ErrorResponse),
         (status = 409, description = "Version is not applied/superseded", body = super::ErrorResponse),
-        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse)
+        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse),
+        (status = 503, description = "Applying the NTP configuration on the host failed; previous version preserved", body = super::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]
@@ -920,7 +932,8 @@ pub async fn export_settings(
         (status = 400, description = "Invalid TOML, secret key or configuration value", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Only an admin may import settings", body = super::ErrorResponse),
-        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse)
+        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse),
+        (status = 503, description = "Applying the NTP configuration on the host failed; previous version preserved", body = super::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]

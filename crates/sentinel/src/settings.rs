@@ -33,8 +33,11 @@ use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
-use crate::config::{CaptureMode, Config, ConfigError, PcapMode, SyslogFacility, SyslogProtocol};
+use crate::config::{
+    CaptureMode, Config, ConfigError, NtpConfig, PcapMode, SyslogFacility, SyslogProtocol,
+};
 use crate::pcap::{PcapRunningPolicy, PcapRuntimeSettings};
+use crate::service_control::{ControlBackend, ControlError, sanitize_message};
 use crate::syslog::{AlertFilter, AlertForwarder, SyslogSender, SyslogService};
 use crate::telemetry::Telemetry;
 
@@ -84,6 +87,9 @@ pub enum SettingsError {
     Conflict(String),
     /// Apply failed after validation; previous runtime state is preserved.
     ApplyFailed(String),
+    /// Pushing the configuration to the host through the control helper
+    /// failed (HTTP 503 `host_control_failed`).
+    HostControl(String),
     /// Internal storage or file-system failure.
     Internal(String),
 }
@@ -98,6 +104,7 @@ impl std::fmt::Display for SettingsError {
             SettingsError::NotFound(message)
             | SettingsError::Conflict(message)
             | SettingsError::ApplyFailed(message)
+            | SettingsError::HostControl(message)
             | SettingsError::Internal(message) => formatter.write_str(message),
         }
     }
@@ -1482,6 +1489,8 @@ pub struct SettingsRuntime {
     hooks: RwLock<Option<HotHooks>>,
     pcap: RwLock<Option<PcapRuntimeSettings>>,
     syslog: AsyncMutex<Option<SyslogService>>,
+    control: RwLock<Option<Arc<dyn ControlBackend>>>,
+    ntp_gate: RwLock<Option<Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct HotHooks {
@@ -1551,7 +1560,42 @@ impl SettingsRuntime {
             hooks: RwLock::new(None),
             pcap: RwLock::new(None),
             syslog: AsyncMutex::new(None),
+            control: RwLock::new(None),
+            ntp_gate: RwLock::new(None),
         }
+    }
+
+    /// Attach the privileged control backend used to push NTP changes to the
+    /// host during apply/rollback/import.
+    pub fn attach_control_backend(&self, backend: Arc<dyn ControlBackend>) {
+        *self
+            .control
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(backend);
+    }
+
+    /// Attach the shared NTP gate used to serialise settings apply with the
+    /// system NTP control endpoints. When absent, apply uses a private gate.
+    pub fn attach_ntp_gate(&self, gate: Arc<tokio::sync::Mutex<()>>) {
+        *self
+            .ntp_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+    }
+
+    fn ntp_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.ntp_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    fn control_backend(&self) -> Option<Arc<dyn ControlBackend>> {
+        self.control
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Attach the telemetry/filter needed to start a syslog service on apply.
@@ -1758,6 +1802,9 @@ impl SettingsRuntime {
     /// Whether a hot-classified key has a live runtime hook attached.
     #[must_use]
     pub fn can_hot(&self, key: &str) -> bool {
+        if key.starts_with("ntp.") {
+            return true;
+        }
         if key.starts_with("syslog.") {
             return self
                 .hooks
@@ -2283,6 +2330,8 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         new.rules.allow_insecure_http
     );
     check!("rules.sources", false, old.rules.sources, new.rules.sources);
+    check!("ntp.enabled", true, old.ntp.enabled, new.ntp.enabled);
+    check!("ntp.servers", true, old.ntp.servers, new.ntp.servers);
     check!(
         "doctor.min_free_bytes",
         false,
@@ -2954,6 +3003,55 @@ async fn apply_prepared(
             return Err(SettingsError::ApplyFailed(summary.to_owned()));
         }
     };
+    let ntp_backend = runtime.control_backend();
+    let ntp_gate = runtime.ntp_gate();
+    let ntp_guard = ntp_gate.lock().await;
+    let mut host_ntp_applied = false;
+    if previous_effective.ntp != candidate.ntp {
+        let host_result = match ntp_backend.as_ref() {
+            Some(backend) => {
+                backend
+                    .apply_ntp(candidate.ntp.enabled, &candidate.ntp.servers)
+                    .await
+            }
+            None => Err(ControlError::Unavailable(
+                "service control channel is not available".to_owned(),
+            )),
+        };
+        match host_result {
+            Ok(()) => host_ntp_applied = true,
+            Err(err) => {
+                let reason = match err {
+                    ControlError::Busy => "service control is busy".to_owned(),
+                    ControlError::Unavailable(message) | ControlError::Failed(message) => {
+                        sanitize_message(&message)
+                    }
+                };
+                warn!(
+                    target: "sentinel::settings",
+                    "cannot apply NTP configuration on the host: {reason}"
+                );
+                secret_commit.rollback();
+                file_tx.rollback();
+                runtime.abort_apply(plan).await;
+                let summary = format!("cannot apply NTP configuration on the host: {reason}");
+                fail_apply(
+                    pool,
+                    store,
+                    candidate_toml,
+                    candidate_keys,
+                    previous_toml,
+                    previous_keys,
+                    &diff,
+                    actor_id,
+                    source_version,
+                    &summary,
+                )
+                .await;
+                return Err(SettingsError::HostControl(reason));
+            }
+        }
+    }
     let now = timestamp();
     let db_result: Result<i64, String> = async {
         let mut db_tx = pool.begin().await.map_err(|err| err.to_string())?;
@@ -3010,11 +3108,48 @@ async fn apply_prepared(
     let version = match db_result {
         Ok(version) => version,
         Err(detail) => {
+            let mut summary = "cannot record configuration version".to_owned();
+            if host_ntp_applied {
+                let rollback = match ntp_backend.as_ref() {
+                    Some(backend) => {
+                        backend
+                            .apply_ntp(
+                                previous_effective.ntp.enabled,
+                                &previous_effective.ntp.servers,
+                            )
+                            .await
+                    }
+                    None => Err(ControlError::Unavailable(
+                        "service control channel is not available".to_owned(),
+                    )),
+                };
+                match rollback {
+                    Ok(()) => {
+                        info!(
+                            target: "sentinel::settings",
+                            "rolled back host NTP configuration after version commit failure"
+                        );
+                        summary.push_str(" (host NTP rolled back)");
+                    }
+                    Err(err) => {
+                        let reason = match err {
+                            ControlError::Busy => "service control is busy".to_owned(),
+                            ControlError::Unavailable(message) | ControlError::Failed(message) => {
+                                sanitize_message(&message)
+                            }
+                        };
+                        warn!(
+                            target: "sentinel::settings",
+                            "cannot roll back host NTP configuration after version commit failure: {reason}"
+                        );
+                        summary.push_str(" (host NTP rollback failed)");
+                    }
+                }
+            }
             warn!(target: "sentinel::settings", "cannot record configuration version: {detail}");
             secret_commit.rollback();
             file_tx.rollback();
             runtime.abort_apply(plan).await;
-            let summary = "cannot record configuration version";
             fail_apply(
                 pool,
                 store,
@@ -3025,10 +3160,10 @@ async fn apply_prepared(
                 &diff,
                 actor_id,
                 source_version,
-                summary,
+                &summary,
             )
             .await;
-            return Err(SettingsError::ApplyFailed(summary.to_owned()));
+            return Err(SettingsError::ApplyFailed(summary));
         }
     };
 
@@ -3038,6 +3173,7 @@ async fn apply_prepared(
     file_tx.commit();
     store.discard_pending();
     runtime.commit_apply(plan).await;
+    drop(ntp_guard);
 
     let (applied_runtime, needs_restart) = runtime.classify_apply(&previous_effective, candidate);
     let drift = drift_for_files(&hashes);
@@ -3691,6 +3827,10 @@ pub struct SettingsPatch {
     pub geoip_dir: Option<String>,
     /// `geoip.warning_days`.
     pub geoip_warning_days: Option<u32>,
+    /// `ntp.enabled`: whether Sentinel manages host NTP configuration.
+    pub ntp_enabled: Option<bool>,
+    /// `ntp.servers`: ordered NTP server hostnames or IP addresses (max 8).
+    pub ntp_servers: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -4025,6 +4165,12 @@ fn apply_patch(
     if let Some(value) = patch.geoip_warning_days {
         config.geoip.warning_days = value;
     }
+    if let Some(value) = patch.ntp_enabled {
+        config.ntp.enabled = value;
+    }
+    if let Some(value) = &patch.ntp_servers {
+        config.ntp.servers = value.clone();
+    }
     Ok(())
 }
 
@@ -4067,6 +4213,17 @@ fn patch_validation_error(err: ConfigError, previous: &Config, updated: &Config)
                 message: message.clone(),
             };
         }
+    }
+    if let SettingsError::InvalidConfig {
+        field: Some(field),
+        message,
+    } = &mapped
+        && field == "ntp.servers"
+    {
+        return SettingsError::InvalidConfig {
+            field: Some("ntp_servers".to_owned()),
+            message: message.clone(),
+        };
     }
     mapped
 }
@@ -4722,6 +4879,26 @@ pub async fn current_snapshot(
     runtime: &SettingsRuntime,
 ) -> Result<SettingsSnapshot, SettingsError> {
     snapshot(pool, file_config, runtime).await
+}
+
+/// Effective NTP section for `POST /api/v1/system/ntp/apply`.
+///
+/// Refuses while a settings draft has not been applied. With no applied
+/// version the desired state (initialised from the startup configuration)
+/// is returned so the first explicit host push uses the configured values.
+pub async fn ntp_config_for_push(
+    pool: &SqlitePool,
+    file_config: &Config,
+    runtime: &SettingsRuntime,
+) -> Result<NtpConfig, SettingsError> {
+    let snapshot = snapshot(pool, file_config, runtime).await?;
+    if snapshot.draft_pending {
+        return Err(SettingsError::Conflict(
+            "pending settings draft must be applied before pushing NTP configuration to the host"
+                .to_owned(),
+        ));
+    }
+    Ok(snapshot.desired.ntp)
 }
 
 /// Load the applied configuration snapshot for a read-only CLI command.
