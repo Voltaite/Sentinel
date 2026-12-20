@@ -37,8 +37,8 @@
 - 测试与文档：`web/src/lib/nav.ts` 新增 `isNavActive(pathname, href)` 纯函数，
   `AppShell.svelte` 使用该函数判定当前项；新增 `web/src/lib/nav.test.ts` 单测
   覆盖 8 项导航顺序/中文标签/href 唯一及 `isNavActive` 精确/嵌套子路径/相似
-  前缀边界（嵌套子路径肯定断言单列，含 `/dashboardx` 相同前缀负例；测试总数
-  不变）；Vitest 54 文件 / 628 通过。E2E 新增
+  前缀边界（嵌套子路径肯定断言单列，含 `/dashboardx` 相同前缀负例；#20 自身测试
+  总数不变）；合并 #19 的 `layout.test.ts` 后 Vitest 55 文件 / 630 通过。E2E 新增
   `web/e2e/specs/top-nav.spec.ts`（5 个用例）：桌面唯一主导航、8 项顺序/href、
   `aria-current="page"` 切换与品牌链接回 `/dashboard`；1920/1440/1080/720 无
   页面级横向溢出，720 与 320×640 窄视口中「设置」在导航可视范围内并可点击

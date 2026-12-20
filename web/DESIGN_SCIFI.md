@@ -754,7 +754,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 
 **2026-12-20 增量：顶部导航单测**
 
-- 新增 `web/src/lib/nav.test.ts`：8 项导航顺序与中文标签（总览、告警 Triage、流量、事件、规则、资产、传感器、设置）、href 唯一且每项有描述；`isNavActive` 覆盖精确路径、嵌套子路径肯定断言单列（`/alerts/alert-123`、`/dashboard/`、`/dashboard/overview`、`/settings/users`）、相似前缀兄弟路径不误判（`/alertsx`、`/dashboardx`、`/flows-archive`、`/sensored`）、根路径与 `/login` 不激活总览、无关目标不激活。本轮 Vitest 54 文件 / 628 通过。E2E 新增 `top-nav.spec.ts`（5 个用例，spec 总数 11 → 12，与 `overview-card-height.spec.ts` 合计 13）。
+- 新增 `web/src/lib/nav.test.ts`：8 项导航顺序与中文标签（总览、告警 Triage、流量、事件、规则、资产、传感器、设置）、href 唯一且每项有描述；`isNavActive` 覆盖精确路径、嵌套子路径肯定断言单列（`/alerts/alert-123`、`/dashboard/`、`/dashboard/overview`、`/settings/users`）、相似前缀兄弟路径不误判（`/alertsx`、`/dashboardx`、`/flows-archive`、`/sensored`）、根路径与 `/login` 不激活总览、无关目标不激活。本轮 Vitest 55 文件 / 630 通过（合并 #19 的 `layout.test.ts` 后）。E2E 新增 `top-nav.spec.ts`（5 个用例，spec 总数 11 → 12，与 `overview-card-height.spec.ts` 合计 13）。
 
 ### 8.4 分片实施计划
 
