@@ -141,7 +141,7 @@ sudo scripts/rollback.sh \
 
 ## 6. 配置回滚与规则回滚
 
-- **配置回滚**：`config_versions` 保留 applied/superseded 快照。管理员通过 WebUI 设置页或 API 选择上一版 apply，会产生一个新版本（`POST /api/v1/settings/rollback` 请求体 `{"version": <旧版本号>}`，响应 `version` 为新版本号、`source_version` 为被回滚到的版本）。回滚只恢复非 secret 配置，active secret 保持当前值；热更新字段立即生效，标记 `needs_restart` 的字段需重启 `serve`。升级/回滚二进制不会修改 `config_versions`，升级后 applied 版本与配置内容保持不变。
+- **配置回滚**：`config_versions` 保留 applied/superseded 快照。管理员通过 WebUI 设置页或 API 选择上一版 apply，会产生一个新版本（`POST /api/v1/settings/rollback` 请求体 `{"version": <旧版本号>}`，响应 `version` 为新版本号、`source_version` 为被回滚到的版本）。回滚只恢复非 secret 配置，active secret 保持当前值；热更新字段立即生效，标记 `needs_restart` 的字段需重启 `serve`。若回滚版本中的 `[ntp]` 与当前已应用基线不同，回滚会经 `sentinel-control` helper 将旧 NTP 配置下发主机（缺失 `[ntp]` 的旧快照使用默认值），helper 失败则回滚失败（503 `host_control_failed`）并保留原版本、记录 rejected 版本；主机下发成功但随后本地版本提交失败时会补偿回滚主机 NTP 配置（见 `ADMIN.md` §2.7 与 `KNOWN_ISSUES.md`）；NTP 成功下发不需要重启 `sentinel serve`。若出现 NTP 下发失败/补偿失败/崩溃或重启中断，恢复对齐需先核对主机 drop-in/状态，再用“下发配置到主机”重下当前已应用配置，重试失败目标需重新 PATCH/导入后 apply（不要直接再次 settings/apply，见 `ADMIN.md` §2.7 与 `RUNBOOK.md` §2.1）。升级/回滚二进制不会修改 `config_versions`，升级后 applied 版本与配置内容保持不变。
 - **规则回滚**：`sentinel rules rollback` 把 `current` 符号链接切到最新的其它 `accepted` 版本并更新 `rule_sids` 与 `status.json`（`last_update.status=rolled-back`），Suricata command socket 可用时触发 reload 并检查 stats，不可用（`NotFound`）时记录警告、下次启动生效；失败会切回原版本并记录 error。回滚二进制不修改规则目录。
 - 演练同时覆盖了这两条路径（见第 8 节）。
 
@@ -221,41 +221,71 @@ bash scripts/upgrade-drill.sh
 - 签名/完整性校验：脚本只比较 sha256 与本地元数据，不验证发布包签名；发布包完整性依赖 tarball `.sha256` sidecar 与包内 `SHA256SUMS`/`manifest.json`（校验流程见 `PACKAGING.md`），当前不提供代码签名/公证。
 - 演练使用 debug 二进制（构建更快）；生产升级使用交付包 release 二进制，流程相同。
 
-## 10. 含 WebUI 服务控制（sentinel-control）版本的部署
+## 10. 含 WebUI 服务控制与 NTP 下发（sentinel-control）版本的部署
 
-本版本新增 WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮，通过 root 侧
-socket 激活 helper 执行固定动作（架构、权限与排障见 `INSTALL.md` §2 与
-`RUNBOOK.md` §2.1）。需要一起部署的交付物：
+本版本新增 WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮与 NTP
+状态/下发/重新同步接口，通过 root 侧 socket 激活 helper 执行固定动作（架构、权限
+与排障见 `INSTALL.md` §2、`ADMIN.md` §2.7/§8.4 与 `RUNBOOK.md` §2.1）。需要一起
+部署的交付物：
 
 - `/etc/systemd/system/sentinel-control.socket`：监听 `/run/sentinel-control/control.sock`，
   `Accept=yes`、`SocketUser=sentinel`、`SocketGroup=sentinel-capture`、
   `SocketMode=0600`，只有 `sentinel` 可连接。
 - `/etc/systemd/system/sentinel-control@.service`：socket 激活的 root helper 模板，
   `ExecStart` 指向 `<prefix>/lib/sentinel/scripts/service-control-helper.py`（默认
-  `/usr/lib/sentinel/scripts/service-control-helper.py`，按安装前缀重写）。
+  `/usr/lib/sentinel/scripts/service-control-helper.py`，按安装前缀重写）；本版本
+  的 `ReadWritePaths` 必须包含
+  `-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d -/etc/chrony/sources.d`
+  （`-` 表示目录不存在时忽略），否则 `ProtectSystem=strict` 下 NTP 写入会失败。
 - `/usr/lib/sentinel/scripts/service-control-helper.py`：Python 3 脚本，root
-  `0755`，只接受 `guard-upgrade`、`restart-sentinel`、`reload-suricata` 三个固定
-  请求；用 openat/O_NOFOLLOW 逐级打开状态目录并 fstat 校验目录与锁 fd，与
+  `0755`，只接受六个固定请求：`guard-upgrade`、`restart-sentinel`、
+  `reload-suricata`、`ntp-status`、`apply-ntp`、`ntp-resync`；用
+  openat/O_NOFOLLOW 逐级打开状态目录并 fstat 校验目录与锁 fd，与
   `upgrade.sh`/`rollback.sh` 共用
-  `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 的非阻塞 `flock`。
-  `guard-upgrade` 回 `ok` 后等待客户端 `release`（先释放锁再回 `ok`）或 EOF；
-  `restart-sentinel` 回 `ok` 后等待客户端 `commit`，收到即回第二个 `ok` 再延迟
-  2 秒重启（EOF/5 秒超时兜底时无第二个 `ok`）；后端需同步这两个确认协议（见
-  `RUNBOOK.md` §2.1 与后端实现）。
+  `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 的非阻塞 `flock`（NTP 动作
+  不取升级锁）。`guard-upgrade` 回 `ok` 后等待客户端 `release`（先释放锁再回
+  `ok`）或 EOF；`restart-sentinel` 回 `ok` 后等待客户端 `commit`，收到即回第二个
+  `ok` 再延迟 2 秒重启（EOF/5 秒超时兜底时无第二个 `ok`）；后端需同步这两个确认
+  协议（见 `RUNBOOK.md` §2.1 与后端实现）。NTP 动作为：`ntp-status` 只读返回
+  状态 JSON（不加锁）；`apply-ntp`/`ntp-resync` 获取独立 NTP 控制锁
+  `/var/lib/sentinel/upgrade/.ntp-control.lock`（被占用回 `busy` 并退出 0），
+  `apply-ntp` 写固定的 `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
+  `/etc/chrony/sources.d/sentinel.sources` 并启停/重载服务（失败恢复旧文件与
+  `UnitFileState`/`ActiveState`），`ntp-resync` 仅重启 active 同步服务（已安装
+  但 inactive 时回 `ntp_no_service: no active NTP service found`，不启动服务）；
+  错误码固定为 `ntp_invalid_request`/`ntp_no_service`/`ntp_dir_missing`/
+  `ntp_write_failed`/`ntp_service_failed`/`ntp_chrony_include_missing`。helper
+  对 `systemctl show`/`timedatectl`/`chronyc` 设 3 秒超时、NTP `systemctl` 变更
+  设 15 秒超时（apply 成功最坏约 36 秒、失败回滚最坏约 69 秒，resync 最坏约
+  21 秒），既有 restart/reload 的 subprocess 不设超时；Rust 客户端 NTP 状态
+  30 秒、apply/resync 90 秒单 deadline。测试钩子
+  `SENTINEL_CONTROL_NTP_LOCK` 与 `SENTINEL_CONTROL_NTP_ETC` 等一样仅在
+  `SENTINEL_CONTROL_TESTING=1` 时生效。
+- NTP 配置目录：`install.sh` 创建 `/etc/systemd/timesyncd.conf.d`（`0755
+  root:root`），并在 `/etc/chrony` 已存在且非 symlink 时创建
+  `/etc/chrony/sources.d`（`0755 root:root`）；两目录保持为空直到显式下发。
+  `/etc/chrony/chrony.conf` 需含有效 `sourcedir /etc/chrony/sources.d` 才能写
+  chrony drop-in（chrony 包通常自带）。
 
 `scripts/upgrade.sh` 与 `scripts/rollback.sh` 仍只替换二进制并停/启
-`sentinel.service`，**不会**自动安装这两个 unit 或 helper 脚本。从旧交付包升级后
-补齐控制通道（保留现有配置、不启动/重启服务、不初始化管理员）：
+`sentinel.service`，**不会**自动安装这两个 unit、更新 helper 或创建 NTP 目录/
+drop-in。从旧交付包升级前先备份配置（例如
+`sudo cp -a /etc/sentinel/sentinel.toml /etc/sentinel/sentinel.toml.bak.<UTC>`），
+旧配置缺少 `[ntp]` 时新版本按默认值加载（向后兼容）；补齐控制通道与 NTP 目录
+（保留现有配置、不启动/重启服务、不初始化管理员）：
 
 ```sh
 # 先按第 4/5 节正常升级或回滚二进制（upgrade.sh/rollback.sh 不改单元与 helper）
-# 再用新交付包的 install.sh 补齐 unit/helper（--no-start 只 enable，不启动服务）
+# 再用新交付包的 install.sh 补齐 unit/helper 与空 NTP 目录（--no-start 只 enable，不启动服务）
 tar -xzf sentinel-<new>-linux-x86_64.tar.gz
 sudo bash sentinel-<new>-linux-x86_64/share/sentinel/scripts/install.sh \
     --from sentinel-<new>-linux-x86_64.tar.gz --no-start --no-admin
+sudo systemctl daemon-reload
 sudo systemctl start sentinel-control.socket
 systemctl status sentinel-control.socket --no-pager
 stat -c '%a %U:%G %n' /run/sentinel-control /run/sentinel-control/control.sock
+ls -ld /etc/systemd/timesyncd.conf.d /etc/chrony/sources.d 2>/dev/null || true
+systemctl cat sentinel-control@.service | grep -F 'ReadWritePaths='
 ```
 
 说明：
@@ -271,19 +301,41 @@ stat -c '%a %U:%G %n' /run/sentinel-control /run/sentinel-control/control.sock
   `/usr/lib/sentinel/scripts/service-control-helper.py`（`root:root` `0755`），把
   `lib/systemd/system/sentinel-control.socket` 与
   `lib/systemd/system/sentinel-control@.service` 安装到
-  `/etc/systemd/system/`（`0644`），再 `systemctl daemon-reload`、
-  `systemctl enable --now sentinel-control.socket`。
-- 兼容降级：未安装 socket/helper 时，WebUI 控制接口（`POST /api/v1/system/restart`、
-  `POST /api/v1/system/suricata/reload` 及轮询接口）明确返回 503（`service control
-  channel is not installed`），不会假装成功；手动 `systemctl restart sentinel.service`
-  与 `systemctl reload suricata.service` 仍可照常使用。旧版二进制不调用该通道，
-  保留已安装的 socket/helper 无影响；`rollback.sh` 只回滚二进制，不会移除新 unit
-  与 helper，如需移除按 `INSTALL.md` §4 卸载流程或由运维按受控变更清理。
+  `/etc/systemd/system/`（`0644`，确认新 `ReadWritePaths`），创建空目录
+  `sudo install -d -m 0755 -o root -g root /etc/systemd/timesyncd.conf.d`
+  （`/etc/chrony` 已存在时同理创建 `/etc/chrony/sources.d`），再
+  `systemctl daemon-reload`、`systemctl enable --now sentinel-control.socket`。
+- 更新 unit/helper 并 `daemon-reload` 后无需重启已运行的 `sentinel` 即可使用 NTP
+  接口（新 helper 在下次 socket 激活时启动；如仍在使用旧单元/脚本可重启
+  `sentinel-control.socket`）。安装不会自动写 NTP drop-in 或改动主机
+  时间同步；首次需在设置页“时间同步”标签页点击“下发配置到主机”或在设置中修改/
+  确认后 apply，否则主机继续使用发行版默认 NTP（status `managed=false`）。
+- 兼容降级：未安装 socket/helper 时，WebUI 服务控制接口（`POST
+  /api/v1/system/restart`、`POST /api/v1/system/suricata/reload` 及轮询接口）与 NTP
+  下发/重新同步返回 503（`service control channel is not installed`/`unavailable`），
+  不会假装成功；旧 helper 不支持 `ntp-status`/`apply-ntp` 时，NTP status 仍返回
+  HTTP 200 但降级为 `available=false` 并带错误 message，apply/resync 返回 503
+  `host_control_failed`，NTP 配置变更触发的 settings apply 返回 503
+  `host_control_failed` 并保留上一版本、记录 rejected 版本；Sentinel 其余功能
+  （含不涉及 NTP 的 settings apply）不受影响。手动 `systemctl restart
+  sentinel.service`、`systemctl reload suricata.service` 与按 `RUNBOOK.md` §2.1 的
+  NTP 手动命令仍可照常使用。旧版二进制不调用新通道，保留已安装的 socket/helper
+  无影响。
+- 回滚说明：`rollback.sh` 只回滚二进制，不会移除新 unit、helper、NTP 目录或已写入
+  的 Sentinel NTP drop-in。回滚到旧版本后旧版 Sentinel 不管理 NTP，drop-in 保留在
+  主机上继续生效（由最后一次写入的值决定）；如需清理，由管理员删除两个
+  `sentinel` drop-in 并 restart/reload 对应服务，或运行新版 `uninstall.sh`（按
+  `INSTALL.md` §4 的受控流程）。支持 NTP 的版本执行配置版本回滚时，若目标快照的
+  `[ntp]` 与当前基线不同会经 helper 下发旧值（见第 6 节）。
 - 升级/回滚期间：`upgrade.sh`/`rollback.sh` 持有 `.upgrade-rollback.lock` 时，
-  WebUI 控制动作会因 helper 返回 `busy` 得到 409（升级/回滚进行中），不会并发
+  WebUI 服务控制动作会因 helper 返回 `busy` 得到 409（升级/回滚进行中），不会并发
   重启 Sentinel 或 reload Suricata；反过来，WebUI 的 `guard-upgrade`/重载/重启
-  持有该锁时，`upgrade.sh`/`rollback.sh` 也会因锁占用立即非零退出。维护窗口结束
-  后重试即可。
+  持有该锁时，`upgrade.sh`/`rollback.sh` 也会因锁占用立即非零退出。NTP 动作不取
+  升级锁，但 `apply-ntp`/`ntp-resync` 使用独立 NTP 控制锁
+  `.ntp-control.lock`，API 层由共享 NTP gate 串行化（settings apply 等待，
+  系统接口占用时 409 `conflict`/审计 reason `ntp_busy`），5 秒冷却仅对实际调用
+  helper 的尝试限流（草稿 409/读取配置失败 500 不占用冷却）；维护窗口内避免同时
+  下发 NTP。维护窗口结束后重试即可。
 
 ## 11. 规则源迁移：abuse.ch v2 路径 Auth-Key 与默认源调整
 

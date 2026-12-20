@@ -317,43 +317,125 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 ### 3.6 WebUI 服务控制 helper 的部署与边界（限制/未验证）
 
-- **现状**：WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮依赖
+- **现状**：WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮与 NTP 状态/
+  下发/重新同步（设置页“时间同步”标签页与 `/api/v1/system/ntp/*`）依赖
   `sentinel-control.socket`（`/run/sentinel-control/control.sock`，
   `sentinel:sentinel-capture 0600`，仅 `sentinel` 可连）、
   `sentinel-control@.service`（独立 root 单元，不在 `sentinel.service` cgroup 内）
   与 `/usr/lib/sentinel/scripts/service-control-helper.py`（Python 3）；helper 只接受
-  `guard-upgrade`/`restart-sentinel`/`reload-suricata` 三个固定请求
-  （`guard-upgrade` 等待 `release` 或 EOF，`restart-sentinel` 收到 `commit` 立即
-  回第二个 `ok` 再延迟 2 秒重启，EOF/超时兜底无第二个 `ok`），不安装 sudoers，也不放宽 `sentinel.service` 的
+  六个固定请求：`guard-upgrade`/`restart-sentinel`/`reload-suricata` 与
+  `ntp-status`/`apply-ntp`/`ntp-resync`（`guard-upgrade` 等待 `release` 或 EOF，
+  `restart-sentinel` 收到 `commit` 立即回第二个 `ok` 再延迟 2 秒重启，EOF/超时
+  兜底无第二个 `ok`）。不安装 sudoers，也不放宽 `sentinel.service` 的
   `NoNewPrivileges=yes`、空 `CapabilityBoundingSet`、`ProtectSystem=strict`。
   helper 与 `upgrade.sh`/`rollback.sh` 共用
   `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 的非阻塞 `flock`（状态目录与锁
   通过 openat/O_NOFOLLOW 逐级打开并 fstat 校验：拒绝 symlink 组件；状态目录属主须
   为当前 euid（live helper 为 root），拒绝 group/other 写位（`0o022`），不强制
   必须恰好 0700——root 属主且组/其他不可写的 0750/0755 可接受；不按路径 chmod；
-  锁文件属主==euid 且必要时通过 fd `fchmod` 收紧到 0600）。
-- **未安装时的行为**：`upgrade.sh`/`rollback.sh` 只替换二进制，**不会自动安装**
-  新 unit 与 helper；旧交付包升级后若未补齐，WebUI 控制接口明确返回 503
-  （`service control channel is not installed`），不会假装成功，手动
-  `systemctl restart sentinel.service` / `systemctl reload suricata.service` 仍可
-  使用。补齐步骤见 `UPGRADE.md` §10（新包 `install.sh --from ... --no-start
-  --no-admin` 后 `systemctl start sentinel-control.socket`）。
+  锁文件属主==euid 且必要时通过 fd `fchmod` 收紧到 0600）。NTP 动作不取升级锁：
+  `ntp-status` 只读不加锁；`apply-ntp`/`ntp-resync` 获取独立 NTP 控制锁
+  `/var/lib/sentinel/upgrade/.ntp-control.lock`（同目录安全校验、非阻塞 `flock`，
+  被占用回 `busy` 并退出 0，Rust 系统 API 映射 409、settings apply 映射 503
+  `host_control_failed`）。Rust 侧 `ntp_gate`（tokio Mutex）串行化 settings apply
+  与系统 NTP 接口：系统接口 `try_lock` 占用立即 409 `conflict`（审计 reason
+  `ntp_busy`），settings apply 等待 gate 并持有到 SQLite 提交/runtime commit
+  完成；5 秒冷却只做限流，仅实际调用 helper 的尝试写入冷却（含 helper 失败/
+  `busy`），`/system/ntp/apply` 草稿 409/读取配置失败 500 不写冷却，`resync` 无
+  配置读取；gate 占用 409 与已有冷却 429 也不写新冷却。`POST
+  /api/v1/system/restart` 不检查 NTP gate。
+- **超时边界**：既有 `guard-upgrade`/`restart-sentinel`/`reload-suricata` 的
+  subprocess 调用不设超时（行为不变，受单元 `TimeoutStartSec=1800` 约束）；NTP
+  新动作在 helper 内对 `systemctl show` 与 `timedatectl`/`chronyc` 读取设 3 秒
+  超时、对 NTP `systemctl` 变更（enable/disable/restart/reload-or-restart/
+  start/stop 等）设 15 秒超时（helper `apply-ntp` 成功路径最坏约 36 秒、失败
+  回滚路径最坏约 69 秒，`ntp-resync` 最坏约 21 秒）；Rust 客户端 `ntp-status`
+  30 秒、`apply-ntp`/`ntp-resync` 90 秒单 deadline 覆盖连接/写/读，超时映射
+  503 `unavailable`。
+- **NTP 写入沙箱与边界**：`sentinel-control@.service` 的 `ReadWritePaths` 扩展为
+  `-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d -/etc/chrony/sources.d`（`-`
+  表示目录不存在时忽略），helper 在 `ProtectSystem=strict` 下只被允许写这两处
+  NTP drop-in 目录（以及 `/var/lib/sentinel` 的升级锁/状态与 NTP 控制锁）；不会
+  修改 `/etc/systemd/timesyncd.conf`、`/etc/chrony/chrony.conf` 或创建 `/etc`
+  下目录。固定写入文件仅为 `/etc/systemd/timesyncd.conf.d/sentinel.conf` 与
+  `/etc/chrony/sources.d/sentinel.sources`，不执行任意命令、路径或服务名。helper
+  文件系统 `OSError` 统一转 `ntp_write_failed` 单行错误（`ntp-resync` 转
+  `ntp_service_failed`）或状态 JSON 降级，不冒泡 traceback。
+- **未安装/旧 helper 时的行为**：`upgrade.sh`/`rollback.sh` 只替换二进制，
+  **不会自动安装**新 unit、helper 或创建 NTP 目录；旧交付包升级后若未补齐，WebUI
+  服务控制接口明确返回 503（`service control channel is not installed`），不会假装
+  成功；NTP `GET /api/v1/system/ntp/status` 仍返回 HTTP 200 但降级为
+  `available=false` 并带净化后的 `message`，`apply`/`resync` 返回 503
+  `host_control_failed`/`unavailable`，NTP 配置变更触发的 settings apply 返回 503
+  `host_control_failed` 并保留上一版本、记录 `rejected` 版本；手动
+  `systemctl restart sentinel.service` / `systemctl reload suricata.service` 与
+  `RUNBOOK.md` §2.1 的 NTP 手动命令仍可使用。补齐步骤见 `UPGRADE.md` §10（新包
+  `install.sh --from ... --no-start --no-admin` 后 `systemctl start
+  sentinel-control.socket`）。安装/卸载不自动写主机 NTP 配置；首次需显式下发或
+  修改/确认后 apply。
 - **开放模式**：显式设置 `[auth].require_auth=false` 时匿名身份按 `effective_role=admin`
-  处理，同样可触发重启 Sentinel / 重载 Suricata 规则，与既有权设置/用户管理写操作
-  一致；这只用于本地开发/显式降级，生产部署应保持认证开启。
+  处理，同样可触发重启 Sentinel / 重载 Suricata 规则 / NTP 下发与重新同步，与既有
+  设置/用户管理写操作一致；这只用于本地开发/显式降级，生产部署应保持认证开启。
 - **功能边界**：重启会中断当前 HTTP/SSE 连接并清空进程内限速/任务/操作记录；
   PCAP 目录/模式、bootstrap 配置与 Suricata 主配置变更仍需重启对应服务，重载
   Suricata 规则不会重新读取 Suricata 主配置。仓库内 `suricata.config_path` 默认
   未指向实际部署的 `/etc/suricata/sentinel-suricata.yaml`，该历史问题本次未解决，
-  文案与按钮不承诺校验/重读主配置。控制通道只覆盖这三个固定动作，不提供任意
-  unit 控制或命令执行。
-- **验证边界**：隔离测试与打包/安装/校验脚本覆盖了 helper 三命令、`busy`/
-  `unknown`/错误路径（临时 PATH 的假 `systemctl`、临时状态目录，不碰真实
-  `/var/lib/sentinel` 或正式服务）、`--destdir` staging 单元安装/卸载与
-  `systemd-analyze verify`；真实 root 主机上的 socket 激活、0600 权限、helper
-  单元加固下 `systemctl` 通过 `/run/systemd`/D-Bus 的实际调用与完整升级演练
-  仍未在目标 systemd 主机实测（测试环境无 root/不触碰系统服务），首次启用按
-  `RUNBOOK.md` §2.1 / `INSTALL.md` §2 人工确认。
+  文案与按钮不承诺校验/重读主配置。控制通道只覆盖上述六个固定动作，不提供任意
+  unit 控制或命令执行。NTP 只支持 `chrony` 与 `systemd-timesyncd`（优先 chrony
+  active，其次 systemd-timesyncd active，其次已加载者），不支持 `ntpd`/`ntpsec`
+  等其他实现；chrony 要求 `/etc/chrony/chrony.conf` 含有效
+  `sourcedir /etc/chrony/sources.d` 行；helper 不在 `/etc` 下自建目录，缺失返回
+  `ntp_dir_missing`。`ntp-resync` 只重启活跃同步服务；已安装但 inactive 时返回
+  `ntp_no_service: no active NTP service found` 且不启动服务；`apply-ntp` 仍可对
+  已安装但 inactive 的服务启用/禁用。NTP 校验拒绝全部由数字和点组成但非合法
+  IPv4 的条目（含无点 `"123"`、`"1.2.3"`、`"123."`），`123abc`/`123.example.com`
+  按主机名接受；超过 8 个只报一条数量错误并短路逐项/重复校验；前端镜像同一规则。
+  NTP 配置 apply 采用“先下发主机、后提交 SQLite 版本”的顺序：若主机下发成功而
+  随后本地事务失败，后端会持有 NTP gate 调用 helper 用上一已应用配置补偿回滚
+  主机，并在 rejected 版本 `status_message` 追加 `(host NTP rolled back)` 或
+  `(host NTP rollback failed)`（API 仍返回 500 `apply_failed`，此前 applied 版本
+  保留）；补偿成功时无残留不一致，**补偿本身失败**（helper busy/不可达/拒绝）时
+  才残留主机 NTP 已更新而版本记为 rejected 的窗口。**崩溃/重启窗口**：若进程在
+  “主机 NTP 下发成功之后、SQLite 版本提交之前”崩溃或被 `POST
+  /api/v1/system/restart` 重启，补偿不会执行（`system/restart` 不检查 NTP gate，
+  也没有自动对账），重启后主机 NTP 可能与已应用版本不一致。首次 `apply-ntp` 的
+  systemctl 步骤失败时 helper 会恢复旧 Sentinel 文件并尽力恢复服务之前的
+  `UnitFileState`/`ActiveState`（失败记 journal），仅原服务 active 时尝试旧配置
+  reload/restart；若旧文件、服务状态或旧配置恢复失败，同样存在主机配置/状态与
+  版本不一致的残余风险。
+  **恢复对齐**（helper 下发失败、补偿失败、崩溃或重启中断后）：不要直接再次
+  `POST /api/v1/settings/apply`——`fail_apply` 已把 desired 恢复到上一基线，因
+  NTP 无变化该调用不会触碰主机（若出现 `(host NTP rollback failed)`，主机仍是
+  被拒绝的新配置）。统一做法：① 用 `GET /api/v1/system/ntp/status` 与查看
+  `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
+  `/etc/chrony/sources.d/sentinel.sources` 核对主机；② 在设置页“时间同步”标签页
+  点“下发配置到主机”（`POST /api/v1/system/ntp/apply`）强制把当前已应用配置
+  重新下发，使主机与已应用版本对齐；③ 要重试原先失败的目标配置，必须重新
+  PATCH 或导入该配置后再 apply。经典 NTP 无客户端认证，可被伪造/欺骗（time
+  spoofing），应只使用可信源并在必要时限制 UDP 123 出向；`apply-ntp` 成功下发
+  后重启仍生效，禁用会删除 Sentinel drop-in 并停用对应服务。
+- **验证边界**：隔离测试与打包/安装/校验脚本覆盖了 helper 六命令、`busy`/
+  `unknown`/错误路径（临时 PATH 的假 `systemctl`、`timedatectl`、`chronyc`，临时
+  状态目录、临时锁路径与临时 NTP 配置根 `SENTINEL_CONTROL_NTP_ETC`/
+  `SENTINEL_CONTROL_NTP_LOCK`，不碰真实 `/var/lib/sentinel`、`/etc` 或正式
+  服务）、NTP 服务检测优先级/状态解析降级/drop-in 内容与 0644/启用禁用调用顺序/
+  chrony include 缺失/目录缺失与符号链接拒绝/旧配置恢复/服务
+  `UnitFileState`/`ActiveState` 恢复/NTP 控制锁 `busy` 且 status 不受影响/超时
+  常量/数字单标签校验/`ntp-resync` 仅重启 active 且 inactive 报错/输入校验与第二行
+  超时、`--destdir` staging 单元安装/卸载、NTP 空目录创建与仅清理 Sentinel 文件、
+  `systemd-analyze verify`；Rust 测试覆盖配置校验（含超过 8 个短路与数字单标签）、
+  设置版本/回滚/导入导出、helper 失败 rejected 版本、数据库提交失败的主机 NTP
+  补偿与补偿失败摘要、`ntp_gate` 串行化（settings apply 与系统 apply 冲突
+  409/`ntp_busy`）、NTP API 错误映射/冷却/审计/CSRF/RBAC。前端 Vitest 覆盖校验/
+  状态模型/错误映射/stale 重置；`web/e2e/specs/ntp-settings.spec.ts` 已加入 E2E
+  清单（5 个用例，route mock 阻断系统 NTP 端点，不触真实 NTP），但受 ClickHouse
+  认证/测试库凭据尚未就绪影响尚未在真实浏览器环境执行。真实 root 主机上的 socket
+  激活、0600 权限、helper 单元加固下 `systemctl` 通过 `/run/systemd`/D-Bus 的实际
+  调用、NTP 写入/重启/状态恢复与完整升级演练仍未在目标 systemd 主机实测（测试
+  环境无 root/不触碰系统服务）。开发机 `192.168.20.99` 上已有只读检测可见
+  `systemd-timesyncd` 的事实，但未在该机执行实际下发/写入验证，`chrony` 路径也未
+  在该机验证；首次启用按 `RUNBOOK.md` §2.1 / `INSTALL.md` §2 / `UPGRADE.md` §10
+  在维护窗口人工确认。
 
 ## 4. WebUI 与 API 功能缺口
 

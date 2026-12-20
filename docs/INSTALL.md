@@ -98,6 +98,8 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
 | `/etc/systemd/system/sentinel-control@.service` | `root:root` `0644` | socket 激活的 root 控制 helper 模板单元（固定动作） |
 | `/etc/systemd/system/suricata.service.d/sentinel.conf` | `root:root` `0644` | Suricata 资源限制 drop-in |
 | `/etc/systemd/system/clickhouse-server.service.d/sentinel.conf` | `root:root` `0644` | ClickHouse 资源限制 drop-in |
+| `/etc/systemd/timesyncd.conf.d` | `root:root` `0755` | 空目录；NTP helper 写 `sentinel.conf`（安装不写文件，helper 不自建目录） |
+| `/etc/chrony/sources.d` | `root:root` `0755` | 仅当安装时 `/etc/chrony` 已存在且非 symlink 时创建的空目录；helper 写 `sentinel.sources` |
 | `/usr/lib/sentinel/scripts/` | `root:root` `0755` | `backup.sh`、`restore.sh`、`upgrade.sh`、`rollback.sh`、`install.sh`、`uninstall.sh`、`service-control-helper.py` 与 `lib/` 共享校验库 |
 | `/usr/share/sentinel/rules/` | `root:root` `0755` | 规则覆盖模板、README、许可说明 |
 | `/usr/share/sentinel/suricata/` | `root:root` `0755` | `suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`、占位规则与 README |
@@ -138,11 +140,19 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   **默认不启用**，仅注释形式；启用需手工加入配置并重启，噪声偏高）；许可与署名
   要求见 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`。
 - 修改配置后先校验：`sudo sentinel --config /etc/sentinel/sentinel.toml config check`。
+- NTP 配置在 `[ntp]`（`enabled` 默认 `true`，`servers` 默认
+  `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
+  最多 8 个；全部由数字和点组成的条目必须是合法 IPv4）。**安装不会写入 NTP
+  drop-in，也不修改主机时间同步服务**；首次安装后如需让配置中的 NTP 生效，在
+  设置页“时间同步”标签页点击“下发配置到主机”（`POST
+  /api/v1/system/ntp/apply`，有未应用草稿会 409），或在设置中修改/确认后保存并
+  应用。经典 NTP 无认证、可被伪造/欺骗，只使用可信 NTP 源，企业内网应改为可信
+  内网 NTP 服务器，必要时限制 UDP 123 出向（详见 `ADMIN.md` §2.7）。
 
 ### WebUI 服务控制通道（root helper）
 
-WebUI 管理员的「重启 Sentinel」「重载 Suricata 规则」按钮通过 root 侧的窄权限
-控制通道执行，不使用 sudoers，也不修改 `sentinel.service` 的
+WebUI 管理员的「重启 Sentinel」「重载 Suricata 规则」以及 NTP 状态/下发/重新同步
+通过 root 侧的窄权限控制通道执行，不使用 sudoers，也不修改 `sentinel.service` 的
 `NoNewPrivileges=yes`、空 `CapabilityBoundingSet` 或 `ProtectSystem=strict`：
 
 - `sentinel-control.socket` 监听 `/run/sentinel-control/control.sock`（目录
@@ -158,20 +168,24 @@ WebUI 管理员的「重启 Sentinel」「重载 Suricata 规则」按钮通过 
   `TimeoutStartSec=1800`。单元带最小加固（`NoNewPrivileges=yes`、
   `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、
   `ProtectKernelTunables/Modules/ControlGroups=yes`、`RestrictSUIDSGID=yes`），
-  `ReadWritePaths=-/var/lib/sentinel` 让整棵 `/var/lib/sentinel` 在
-  `ProtectSystem=strict` 下对该 helper 可写（不是只放行单个锁目录，helper 实际
-  只写其中 `upgrade` 状态/锁文件）；`systemctl` 通过 `/run/systemd` 与 D-Bus
+  `ReadWritePaths=-/var/lib/sentinel -/etc/systemd/timesyncd.conf.d
+  -/etc/chrony/sources.d`：`ProtectSystem=strict` 下只允许 helper 写
+  `/var/lib/sentinel`（实际只写其中 `upgrade` 状态/锁文件）与两处 NTP drop-in
+  目录（`-` 前缀表示目录不存在时忽略）；`systemctl` 通过 `/run/systemd` 与 D-Bus
   （AF_UNIX）工作，不依赖可写文件系统路径。
 - 安装路径 `<prefix>/lib/sentinel/scripts/service-control-helper.py`（默认
   `/usr/lib/sentinel/scripts/service-control-helper.py`，`root:root` `0755`，
   Python 3 脚本；systemd 安装路径已依赖 `python3`）。安装脚本按 `--prefix`
   安全重写模板单元的 `ExecStart`（与 `sentinel.service` 的 `ExecStart` 一样保留
-  唯一 `ExecStart` 严格断言）。仅测试用环境变量（`SENTINEL_CONTROL_UPGRADE_LOCK`、
-  `SENTINEL_CONTROL_TEST_PATH`）只在 `SENTINEL_CONTROL_TESTING=1` 时生效；systemd
-  单元不设置这些变量，生产固定使用默认锁路径与固定 `PATH`/真实 `systemctl`。
+  唯一 `ExecStart` 严格断言）。仅测试用环境变量
+  （`SENTINEL_CONTROL_UPGRADE_LOCK`、`SENTINEL_CONTROL_TEST_PATH`、
+  `SENTINEL_CONTROL_NTP_ETC`、`SENTINEL_CONTROL_NTP_LOCK`）只在
+  `SENTINEL_CONTROL_TESTING=1` 时生效；systemd 单元不设置这些变量，生产固定使用
+  默认锁路径（`upgrade/.upgrade-rollback.lock` 与 `upgrade/.ntp-control.lock`）、
+  `/etc` NTP 根与固定 `PATH`/真实 `systemctl`/`timedatectl`/`chronyc`。
 - helper 从 stdin 读取**一行**请求（首行读取超时 5 秒）并逐字精确匹配，不拼接/
-  求值输入、拒绝任何命令行参数、使用固定 `PATH` 与固定 `systemctl` 参数，只支持
-  三个固定动作：
+  求值输入、拒绝任何命令行参数、使用固定 `PATH` 与固定命令参数，只支持六个固定
+  动作：
   - `guard-upgrade`：对 `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 做
     非阻塞排他 `flock`，成功后回 `ok` 并持有锁，等待下一行（上限 300 秒）：
     收到 `release` 时**先关闭锁 fd（释放 flock）再回 `ok`** 并退出 0；stdin EOF
@@ -189,6 +203,46 @@ WebUI 管理员的「重启 Sentinel」「重载 Suricata 规则」按钮通过 
   - `reload-suricata`：尝试同锁，执行固定命令 `systemctl reload suricata.service`；
     成功回 `ok`，失败回单行 `error ...`（systemctl 输出去除控制字符并截断到约
     300 字符）。
+  - `ntp-status`：检测受支持 NTP 服务（chrony active 优先，其次
+    systemd-timesyncd active，其次已加载 chrony，其次已加载 systemd-timesyncd），
+    用固定命令读取状态并回单行 `ok {json}`（10 字段：service/available/active/
+    synchronized/server/server_address/offset_ms/last_sync/managed/message）；
+    无受支持服务也回 `ok` 降级 JSON（`available=false`），只有协议/输入错误回
+    `error <code>: <detail>`。不写任何文件，不加任何锁（只读）。
+  - `apply-ntp`：再读一行严格 JSON
+    `{"enabled":true|false,"servers":["..."]}`（仅两键、无重复键、最多 8 个、
+    校验主机名/IPv4/IPv6，全部由数字和点组成的条目必须是合法 IPv4、启用时非空、
+    ≤4096 字节、第二行超时 5 秒），校验后获取独立 NTP 控制锁
+    `/var/lib/sentinel/upgrade/.ntp-control.lock`（同状态目录校验，非阻塞
+    `flock`；被占用回 `busy` 并退出 0），再检测服务并写固定 drop-in：
+    systemd-timesyncd 写 `/etc/systemd/timesyncd.conf.d/sentinel.conf`（`[Time]`
+    + `NTP=...`，`0644`），`systemctl enable --now systemd-timesyncd.service` +
+    `restart`；chrony 先校验 `/etc/chrony/chrony.conf` 含有效
+    `sourcedir /etc/chrony/sources.d`，写 `/etc/chrony/sources.d/sentinel.sources`
+    （每行 `server <host> iburst`），`systemctl enable --now chrony.service` +
+    `reload-or-restart`；`enabled=false` 删除对应 Sentinel 文件并 `disable --now`
+    （chrony 仍先校验 include）。写入用同目录 `O_EXCL|O_NOFOLLOW` 临时文件 +
+    `fsync` + `rename`，目录逐级 openat/O_NOFOLLOW 并拒绝 symlink/非 root 属主/
+    group-other 可写目录；目录缺失不创建并返回 `ntp_dir_missing`；systemctl 失败
+    先恢复旧文件、再尽力恢复服务之前的 `UnitFileState`/`ActiveState`
+    （`start`/`stop`/`enable`/`disable`，失败记 journal），仅原服务 active 时才
+    尝试旧配置 reload/restart，返回 `ntp_service_failed`。不取升级锁。
+  - `ntp-resync`：获取 NTP 控制锁后仅重启**活跃**服务（固定 `systemctl restart
+    systemd-timesyncd.service` 或 `systemctl restart chrony.service`）；检测到
+    已安装但 inactive 的服务时回 `error ntp_no_service: no active NTP service
+    found` 且不启动它；成功回 `ok`，失败回 `error ntp_service_failed: ...`。不取
+    升级锁。
+  - 超时：`systemctl show` 与 `timedatectl`/`chronyc` 读取为 3 秒，NTP
+    `systemctl` 变更（`enable/disable/restart/reload-or-restart/start/stop` 等）
+    为 15 秒；helper `apply-ntp` 成功路径最坏约 36 秒、失败回滚最坏约 69 秒，
+    `ntp-resync` 最坏约 21 秒。Rust 客户端 NTP 状态 30 秒、apply/resync 90 秒
+    单 deadline；既有 `guard-upgrade`/`restart-sentinel`/`reload-suricata` 的
+    subprocess 调用不设超时（行为不变）。文件系统 `OSError` 统一转
+    `ntp_write_failed` 单行错误（`ntp-resync` 转 `ntp_service_failed`）或状态
+    JSON 降级（`status unavailable: ...`），不冒泡 traceback。
+  - NTP 错误码固定：`ntp_invalid_request`、`ntp_no_service`、`ntp_dir_missing`、
+    `ntp_write_failed`、`ntp_service_failed`、`ntp_chrony_include_missing`，格式
+    `error <code>: <detail>`（单行、去控制字符、约 300 字符内）。
   - 其他输入一律 `error unknown request` 并非零退出；带命令行参数回
     `error unexpected arguments` 并非零退出。
 
@@ -204,9 +258,14 @@ journalctl -u 'sentinel-control@*' -n 50 --no-pager
 ```
 
 socket 正常时 `/run/sentinel-control/control.sock` 为 `sentinel:sentinel-capture`
-`0600`；`/run/sentinel-control` 为 `0755`。若在目标机上升级前未安装这套单元与
-helper，socket 不存在，WebUI 控制接口会明确返回 503（服务控制通道未安装），不会
-静默假装成功；补齐步骤见 `UPGRADE.md`。`--no-start` 只 enable 不启动任何服务，
+`0600`；`/run/sentinel-control` 为 `0755`；NTP 目录检查可用
+`ls -ld /etc/systemd/timesyncd.conf.d /etc/chrony/sources.d`（应为 `root:root`
+`0755`，`/etc/chrony` 未安装时后者可不创建）。安装脚本只创建空目录，不写
+NTP drop-in。若在目标机上升级前未安装这套单元与 helper，socket 不存在，WebUI
+服务控制接口会明确返回 503（服务控制通道未安装），不会
+静默假装成功；旧 helper 不支持 NTP 动作时状态接口降级为 `available=false`
+（HTTP 200），下发/重新同步返回 503。补齐步骤见 `UPGRADE.md`。`--no-start`
+只 enable 不启动任何服务，
 之后需手动 `sudo systemctl start sentinel-control.socket`（以及
 `sentinel.service`）。`--destdir` 只把两个 unit 暂存到
 `<destdir>/etc/systemd/system/`，绝不会调用宿主 `systemctl`；`--no-systemd`
@@ -327,11 +386,18 @@ sudo bash /usr/lib/sentinel/scripts/uninstall.sh --purge
   始终表示 live root，不会把 `/` 或空值隐式当作 live root。
 - 默认删除：二进制、运维脚本（含 `service-control-helper.py`）、
   `/usr/share/sentinel`、`/usr/share/doc/sentinel`、systemd 单元与 drop-in（含
-  `sentinel-control.socket`、`sentinel-control@.service`）。live root 上先确认
+  `sentinel-control.socket`、`sentinel-control@.service`）。`--systemd` 时还会
+  删除两个 Sentinel 管理的 NTP drop-in
+  `/etc/systemd/timesyncd.conf.d/sentinel.conf`、
+  `/etc/chrony/sources.d/sentinel.sources` 并回收空目录（即使目录在安装前已存在，
+  卸载时为空也会被删除；非空目录与非 Sentinel 文件保留；`--no-systemd` 不清理这
+  两个文件）。live root 上先确认
   systemd 可用，再根据 active/enabled 状态执行
   `systemctl disable --now sentinel-control.socket` 与
   `systemctl disable --now sentinel.service`；失败会报错并退出，不再继续删文件；
-  停止后再次确认 inactive 才移除单元文件并 `daemon-reload`。`--destdir` 只移除
+  停止后再次确认 inactive 才移除单元文件并 `daemon-reload`；随后对 active 的
+  `systemd-timesyncd.service`/`chrony.service` 执行 `restart`/`reload-or-restart`
+  使发行版默认配置重新生效（失败只 WARN，不中止卸载）。`--destdir` 只移除
   staging 目录内的对应文件，不调用宿主 `systemctl`。
 - 默认保留：`/etc/sentinel`（配置与规则覆盖）、`/var/lib/sentinel`、
   `/var/log/sentinel`、`/run/sentinel`。

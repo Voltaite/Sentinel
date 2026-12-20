@@ -113,29 +113,84 @@ WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重�
   `ruleset-reload-rules`；命令 socket 不可达时回退 helper 的固定命令
   `systemctl reload suricata.service`。规则重载不中断抓包，也**不重新读取
   Suricata 主配置**；修改主配置仍需重启 Suricata。
-- 控制通道只接受固定动作（`guard-upgrade`、`restart-sentinel`、
-  `reload-suricata`），不改 `sentinel.service` 的 `NoNewPrivileges`/空
-  `CapabilityBoundingSet`/`ProtectSystem=strict`，也不安装 sudoers。
+- 控制通道只接受六个固定动作（`guard-upgrade`、`restart-sentinel`、
+  `reload-suricata`、`ntp-status`、`apply-ntp`、`ntp-resync`），不改
+  `sentinel.service` 的 `NoNewPrivileges`/空 `CapabilityBoundingSet`/
+  `ProtectSystem=strict`，也不安装 sudoers。
+- NTP 控制接口：`GET /api/v1/system/ntp/status`（仅 admin，含 GET；不写审计、
+  不取 NTP gate；helper 失败也返回 200、`available=false` 与净化后的 `message`）、
+  `POST /api/v1/system/ntp/apply`（下发当前已应用 NTP 配置；有未应用草稿 409；
+  helper 失败 503 `host_control_failed`，通道未装/不可达/超时 503
+  `unavailable`，helper `busy` 409）、`POST /api/v1/system/ntp/resync`（仅在
+  存在活跃同步服务时重启；已安装但 inactive 时 helper 回
+  `ntp_no_service: no active NTP service found`，不会启动服务）。两个写接口
+  cookie 需 CSRF；与 settings apply 共享进程内 NTP gate：系统接口用 `try_lock`，
+  占用时立即 409 `conflict`（message `another NTP operation is in progress; retry
+  after it finishes`，审计 `outcome=busy`/`reason=ntp_busy`），settings apply
+  等待 gate 并持有到提交完成；helper 的 `apply-ntp`/`ntp-resync` 另有独立 NTP
+  文件锁 `/var/lib/sentinel/upgrade/.ntp-control.lock`（被占用回 `busy`，系统 API
+  409、settings apply 503 `host_control_failed`），`ntp-status` 不加锁。两个写接口
+  另有共享 5 秒冷却（只做限流，429 `rate_limited` + `Retry-After`；仅实际调用
+  helper 的尝试写入冷却，`/system/ntp/apply` 草稿 409/读取配置失败 500 不写冷却，
+  `resync` 无配置读取；gate 冲突 409/已有冷却 429 也不写新冷却），审计
+  `system.ntp_apply`/`system.ntp_resync`。超时：Rust NTP 状态 30 秒、apply/resync
+  90 秒单 deadline；helper `systemctl show`/`timedatectl`/`chronyc` 3 秒、NTP
+  `systemctl` 变更 15 秒（apply 成功最坏约 36 秒、回滚最坏约 69 秒，resync 最坏
+  约 21 秒；既有 restart/reload 的 subprocess 无超时）。`apply-ntp`
+  只写固定 drop-in `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
+  `/etc/chrony/sources.d/sentinel.sources`；helper 不会在 `/etc` 下自建目录
+  （缺失 `ntp_dir_missing`），chrony 还要求 `/etc/chrony/chrony.conf` 含有效
+  `sourcedir /etc/chrony/sources.d`（否则 `ntp_chrony_include_missing`）。NTP
+  动作不获取升级锁。状态字段与安全提示见 `ADMIN.md` §2.7。
 
 与升级锁的关系：helper 的 `guard-upgrade`/`restart-sentinel`/`reload-suricata` 都
 对 `/var/lib/sentinel/upgrade/.upgrade-rollback.lock` 做非阻塞排他 `flock`，与
 `upgrade.sh`/`rollback.sh` 共用同一把锁。`guard-upgrade` 回 `ok` 后保持锁，直到
 客户端发送 `release`（helper 先关闭锁 fd 再回 `ok`）或断开 EOF（上限 300 秒）；
 后端在回退 `reload-suricata` 前应发送 `release` 并等待该 `ok`，确保锁已真正释放。
-升级/回滚运行期间 WebUI 控制返回 409（helper 回 `busy`）；WebUI 重载/重启持有锁时
+升级/回滚运行期间 WebUI 服务控制返回 409（helper 回 `busy`）；WebUI 重载/重启持有锁时
 升级/回滚也会立即因锁被占用而退出。等待维护窗口结束后重试即可。
 
-手动等效命令（不依赖 helper；以下命令会真实重启服务或重载规则，仅用于授权排障/手动操作）：
+手动等效命令（不依赖 helper；以下命令会真实重启服务、重载规则或写入主机 NTP
+配置，仅用于授权排障/手动操作）：
 
 ```sh
 sudo systemctl restart sentinel.service
 sudo systemctl reload suricata.service
 # 或直接检查 Suricata 命令 socket 的规则重载路径（默认路径见 [suricata].command_socket）
 sudo suricatasc -c ruleset-reload-rules
+
+# NTP（systemd-timesyncd）：先备份/确认原配置，再写 Sentinel 风格 drop-in
+sudo install -d -m 0755 -o root -g root /etc/systemd/timesyncd.conf.d
+sudo tee /etc/systemd/timesyncd.conf.d/sentinel.conf >/dev/null <<'EOF'
+[Time]
+NTP=ntp.aliyun.com ntp.tencent.com cn.pool.ntp.org time.cloudflare.com
+EOF
+sudo chmod 0644 /etc/systemd/timesyncd.conf.d/sentinel.conf
+sudo systemctl enable --now systemd-timesyncd.service
+sudo systemctl restart systemd-timesyncd.service
+
+# 回退 timesyncd：删除 Sentinel drop-in 并恢复发行版默认同步
+sudo rm -f /etc/systemd/timesyncd.conf.d/sentinel.conf
+sudo systemctl restart systemd-timesyncd.service   # 或 systemctl disable --now systemd-timesyncd.service
+
+# NTP（chrony）：确认 chrony.conf 有 sourcedir /etc/chrony/sources.d 后再写
+sudo install -d -m 0755 -o root -g root /etc/chrony/sources.d
+sudo tee /etc/chrony/sources.d/sentinel.sources >/dev/null <<'EOF'
+server ntp.aliyun.com iburst
+server ntp.tencent.com iburst
+server cn.pool.ntp.org iburst
+server time.cloudflare.com iburst
+EOF
+sudo chmod 0644 /etc/chrony/sources.d/sentinel.sources
+sudo systemctl enable --now chrony.service
+sudo systemctl reload-or-restart chrony.service
+# 回退 chrony：删除 sentinel.sources 后 reload-or-restart（或 disable --now）
 ```
 
 排障（只读检查；不要随意向控制 socket 发送动作请求，
-`reload-suricata`/`restart-sentinel` 会真实触发规则重载或服务重启）：
+`reload-suricata`/`restart-sentinel`/`apply-ntp`/`ntp-resync` 会真实触发规则重载、
+服务重启或 NTP 配置写入）：
 
 ```sh
 # socket 单元与监听文件
@@ -145,19 +200,110 @@ stat -c '%a %U:%G %n' /run/sentinel-control /run/sentinel-control/control.sock
 ss -xl | grep -F /run/sentinel-control/control.sock || true
 # 应看到目录 755 root:root、control.sock 600 sentinel:sentinel-capture
 
-# WebUI 控制返回 503：通常表示 helper/socket 未安装或 socket 未启动
+# WebUI 服务控制返回 503：通常表示 helper/socket 未安装或 socket 未启动
 systemctl cat sentinel-control.socket sentinel-control@.service
 systemctl is-active sentinel-control.socket
 ls -l /usr/lib/sentinel/scripts/service-control-helper.py
+
+# NTP 只读检查（status 接口要求 admin 会话 cookie 或 admin write-scope Bearer
+# token；只读 token 按 viewer 处理返回 403，无凭据返回 401；status 不写审计）
+curl -fsS http://127.0.0.1:8080/api/v1/system/ntp/status \
+    -H "Authorization: Bearer ${SENTINEL_ADMIN_TOKEN:?需管理员 write-scope token}"
+# 或使用已登录管理员会话 cookie（示例按 curl cookie jar 读取）：
+# curl -fsS http://127.0.0.1:8080/api/v1/system/ntp/status \
+#     -H "Cookie: sentinel_session=${SENTINEL_SESSION_COOKIE}"
+timedatectl timesync-status --no-pager 2>/dev/null || true
+timedatectl show -p NTPSynchronized 2>/dev/null || true
+timedatectl show-timesync --all 2>/dev/null || true
+chronyc tracking 2>/dev/null || true
+systemctl status systemd-timesyncd.service chrony.service --no-pager 2>/dev/null || true
+ls -ld /etc/systemd/timesyncd.conf.d /etc/chrony/sources.d 2>/dev/null || true
+cat /etc/systemd/timesyncd.conf.d/sentinel.conf 2>/dev/null || true
+cat /etc/chrony/sources.d/sentinel.sources 2>/dev/null || true
+grep -nE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony/sources\.d([[:space:]]|$)' \
+    /etc/chrony/chrony.conf 2>/dev/null || true
+systemctl cat systemd-timesyncd.service chrony.service --no-pager 2>/dev/null || true
+journalctl -u sentinel.service --since "1 hour ago" --no-pager | grep -i ntp || true
 ```
 
-常见返回：503 表示控制通道未安装/不可用（缺少 socket/helper 或被停止）；409 表示
-升级锁/规则任务/另一操作占用；429 表示重载（无论成功或失败）后或重启失败后的
-冷却期未结束；202 表示动作已受理。helper 的 `restart-sentinel` 先回 `ok`，收到
+常见返回：503 表示控制通道未安装/不可用（缺少 socket/helper 或被停止）或
+helper 拒绝命令（看错误码 `host_control_failed`/`unavailable`）；409 表示
+未应用设置草稿、另一 NTP 操作占用（`ntp_busy` 或 helper NTP 锁 `busy`）、升级锁/
+规则任务/另一控制操作占用；429 表示冷却期未结束（重载完成后 5 秒、重启失败后
+10 秒、NTP 写接口共用 5 秒且仅实际调用 helper 的尝试计入，仅限流）；202 表示服务控制动作已受理，NTP 写接口成功
+直接返回 200。helper 的 `restart-sentinel` 先回 `ok`，收到
 `commit` 后立即回第二个 `ok`，再延迟 2 秒重启服务（连接关闭/超时兜底无第二个
 `ok`）；客户端不需要等待 systemctl 完成；systemctl 失败只写 helper 的 journald
 （`journalctl -u 'sentinel-control@*'`），重启若在 120 秒监视窗口内未发生，操作
 会被标记失败。
+
+NTP 常见错误排查：
+
+- **409 `conflict`**：`POST /api/v1/system/ntp/apply` 遇到未应用草稿（先
+  `POST /api/v1/settings/apply` 或丢弃改回）；另一 NTP 操作正在进行（settings
+  apply 或系统 NTP API 持有共享 NTP gate 时，系统接口立即 409，message 含
+  `another NTP operation`，审计 `outcome=busy`/`reason=ntp_busy`）；或 helper
+  返回 `busy`（独立 NTP 锁 `/var/lib/sentinel/upgrade/.ntp-control.lock` 被占用，
+  审计 reason `helper_busy`）。NTP 不取升级锁；cookie 写缺 CSRF 是 403
+  `csrf_failed`，不是 409。settings apply 遇到 gate 占用会等待而非 409。
+- **429 `rate_limited`**：`apply`/`resync` 共用 5 秒冷却，属于进程内限流，不与
+  互斥等价；只有实际调用 helper 的尝试写入冷却（含 helper 失败/`busy`），
+  `/system/ntp/apply` 因草稿返回 409、读取配置失败 500 时不写冷却，`resync` 无
+  配置读取；gate 占用 409 与已有冷却 429 也不写新冷却。按 `Retry-After` 等待后
+  重试。
+- **503 `host_control_failed`**：helper 可达但拒绝命令，看 `error.code` 的
+  `message` 中的 helper 错误：`ntp_no_service`（未安装/未加载 chrony 与
+  systemd-timesyncd，或 unit 不可识别，安装并确认 `systemctl status`，status 接口
+  会显示 `available=false`；`ntp-resync` 在检测到已安装但 inactive 的服务时也返回
+  该码，detail 为 `no active NTP service found`——它不会启动服务，需先
+  `systemctl start`/`enable --now` 或通过 `apply-ntp` 启用）；`ntp_dir_missing`
+  （`/etc/systemd/timesyncd.conf.d` 或 `/etc/chrony/sources.d` 不存在或路径组件
+  缺失；由 `install.sh` 创建为空目录 `0755 root:root`，helper 不会自建）；
+  `ntp_chrony_include_missing`（`/etc/chrony/chrony.conf` 缺少有效
+  `sourcedir /etc/chrony/sources.d` 行，注释无效；补上后重试，停用 chrony 路径
+  也要求该行）；`ntp_write_failed`（目录/文件是 symlink、非目录、属主非 root、
+  目录 group/other 可写、写入/读取失败，或 NTP 控制锁获取/校验失败；按上面
+  `ls -ld` / `ls -l` 检查）；`ntp_service_failed`（`systemctl enable/restart/
+  reload-or-restart/disable/start/stop` 失败或超时；helper 已尝试恢复旧 drop-in、
+  服务之前的 `UnitFileState`/`ActiveState`，且仅原服务 active 时尝试旧配置
+  reload/restart；检查 `systemctl status`/journald 与磁盘/unit 状态）；
+  `ntp_invalid_request`（协议 JSON/长度/第二行 5 秒超时异常，通常为后端/helper
+  版本不匹配）。NTP 配置变更的 settings apply 返回 503 `host_control_failed` 时，
+  上一版本保留、记录 rejected 版本、desired 回退到上一基线并清草稿；修复主机后
+  按下方“恢复对齐”步骤处理（不要直接再次 settings apply）。
+- **settings apply 返回 500 `apply_failed`**：若 NTP 配置已成功下发主机但随后
+  SQLite 版本提交失败，后端会尝试用上一已应用 NTP 配置回滚主机并记录 rejected
+  版本；查看版本历史 `status_message` 是否含 `(host NTP rolled back)` 或
+  `(host NTP rollback failed)`（后者表示主机仍是被拒绝的新配置、与已应用版本
+  不一致；日志见 `journalctl -u sentinel.service`），并按下方“恢复对齐”步骤处理。
+- **恢复对齐（NTP 下发失败/补偿失败/崩溃或重启中断后）**：
+  1. 先核对主机：`GET /api/v1/system/ntp/status` 查看状态，并查看
+     `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
+     `/etc/chrony/sources.d/sentinel.sources` 的内容。
+  2. 在设置页“时间同步”标签页点“下发配置到主机”（`POST
+     /api/v1/system/ntp/apply`）强制把**当前已应用配置**重新下发，使主机与已应用
+     版本对齐。失败后 `fail_apply` 已把 desired 恢复到上一基线，直接再次
+     `POST /api/v1/settings/apply` 因 NTP 无变化不会触碰主机，不能靠它恢复主机。
+  3. 若要重试原先失败的目标配置：必须重新 PATCH 或导入该配置后再
+     `POST /api/v1/settings/apply`。
+  若进程在主机 NTP 下发成功之后、SQLite 版本提交之前崩溃或被 `POST
+  /api/v1/system/restart` 重启，补偿不会执行（`system/restart` 不检查 NTP
+  gate），重启后主机 NTP 可能与已应用版本不一致且无自动对账，同样按上述步骤
+  核对后用“下发配置到主机”对齐，或重新 PATCH/导入目标配置后 apply。
+- **503 `unavailable`**：控制通道未安装/socket 不可达/读写超时（Rust NTP 状态
+  30 秒、apply/resync 90 秒单 deadline；helper 单条 `systemctl show`/
+  `timedatectl`/`chronyc` 3 秒、NTP `systemctl` 变更 15 秒；apply 成功最坏约
+  36 秒、失败回滚最坏约 69 秒，resync 最坏约 21 秒）；检查
+  `sentinel-control.socket`、`/usr/lib/sentinel/scripts/service-control-helper.py`
+  与 `journalctl -u 'sentinel-control@*'`，或按 `UPGRADE.md` §10 补齐/更新 helper。
+- **状态接口 HTTP 200 但 `available=false`**：可能无受支持 NTP 服务（message
+  `no supported NTP service found`）、helper 未安装/超时/旧版不支持
+  `ntp-status`（message 含 `service control channel is not installed` 或 helper
+  错误）或检测命令失败；按 `message` 与上面只读命令定位。`managed=false` 表示
+  没有 Sentinel drop-in（尚未显式下发或配置未变化），看到 `server` 仍可能是发行版
+  默认 NTP 源。
+- **安全提示**：NTP 无认证，可被伪造/欺骗；只使用可信源，必要时限制 UDP 123
+  出向。
 
 ## 3. 备份与恢复
 
@@ -339,7 +485,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 journalctl -u sentinel.service -f
 journalctl -u sentinel.service --since "1 hour ago" | grep -iE "error|warn|panic|failed"
 journalctl -u suricata.service --since "1 hour ago" -p warning
-journalctl -u 'sentinel-control@*' --since "1 hour ago" --no-pager  # WebUI 重启/重载 helper 结果
+journalctl -u 'sentinel-control@*' --since "1 hour ago" --no-pager  # WebUI 重启/重载与 NTP helper 结果
 # 临时提高日志级别（不改单元）：编辑 drop-in 或
 sudo systemctl set-environment SENTINEL_LOG=debug   # 仅对新启动进程生效，排障后恢复
 ```
@@ -399,6 +545,14 @@ sudo -u sentinel sqlite3 -readonly /var/lib/sentinel/sentinel.db 'SELECT id, act
 
 # Suricata 规则/捕获
 sudo suricata -T -c /run/sentinel/suricata.yaml -S /var/lib/sentinel/rules/current/sentinel.rules
+
+# NTP 只读检查（状态接口需 admin 会话 cookie 或 admin write-scope Bearer token，
+# 否则 401/403；timedatectl/chronyc 按实际服务择一）
+curl -fsS http://127.0.0.1:8080/api/v1/system/ntp/status \
+    -H "Authorization: Bearer ${SENTINEL_ADMIN_TOKEN:?需管理员 write-scope token}"
+timedatectl timesync-status --no-pager 2>/dev/null || chronyc tracking 2>/dev/null || true
+systemctl status systemd-timesyncd.service chrony.service --no-pager 2>/dev/null || true
+cat /etc/systemd/timesyncd.conf.d/sentinel.conf /etc/chrony/sources.d/sentinel.sources 2>/dev/null || true
 ```
 
 管理员口令重置/用户管理：管理员登录 WebUI 后在“设置 → 用户”页签操作（禁止
