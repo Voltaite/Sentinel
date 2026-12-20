@@ -16,6 +16,7 @@ export const CONFIG_SECTION_LABELS: Record<string, string> = {
 	geoip: 'GeoIP 富化',
 	rules: '规则调度',
 	'rules.sources': '规则源',
+	ntp: 'NTP 时间同步',
 	suricata: 'Suricata（只读 bootstrap）',
 	doctor: '诊断（只读 bootstrap）',
 	auth: '认证与安全'
@@ -110,6 +111,9 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
 	'rules.min_rules_ratio': '最小规则比例',
 	'rules.reload_settle_ms': 'Reload 等待（毫秒）',
 
+	'ntp.enabled': '启用系统时间同步',
+	'ntp.servers': 'NTP 服务器列表',
+
 	'auth.require_auth': '要求认证',
 	'auth.session_ttl_minutes': '会话有效期（分钟）',
 	'auth.token_ttl_days': '令牌有效期（天）',
@@ -189,6 +193,10 @@ export function auditActionLabel(action: string): string {
 			return '重启 Sentinel 服务';
 		case 'system.reload_suricata':
 			return '重载 Suricata 规则';
+		case 'system.ntp_apply':
+			return '下发 NTP 配置';
+		case 'system.ntp_resync':
+			return '重新同步主机时间';
 		case 'settings.update':
 			return '保存配置草稿';
 		case 'settings.apply':

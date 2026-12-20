@@ -997,6 +997,41 @@ describe('settingsErrorMessage', () => {
 		const tokenMissing = new ApiError(404, 'not_found', 'no token x');
 		expect(settingsErrorMessage(tokenMissing, 'tokens')).toContain('令牌不存在');
 	});
+
+	it('surfaces NTP host-control failures and pending draft conflicts', () => {
+		const noService = new ApiError(
+			503,
+			'host_control_failed',
+			'ntp_no_service: no supported NTP service found'
+		);
+		expect(settingsErrorMessage(noService, 'apply')).toBe(
+			'NTP 配置未应用到主机：主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。（已保留上一版本，可在版本历史查看 rejected 记录）。'
+		);
+		const missingDir = new ApiError(
+			503,
+			'host_control_failed',
+			'ntp_dir_missing: NTP configuration directory is missing: /etc/chrony'
+		);
+		expect(settingsErrorMessage(missingDir, 'rollback')).toContain(
+			'NTP 配置未应用到主机：缺少 NTP 配置目录，请确认已运行 install.sh：'
+		);
+		expect(settingsErrorMessage(missingDir, 'rollback')).toContain('已保留上一版本');
+
+		const pendingDraft = new ApiError(
+			409,
+			'conflict',
+			'pending settings draft must be applied before pushing NTP configuration to the host'
+		);
+		expect(settingsErrorMessage(pendingDraft, 'apply')).toBe(
+			'存在未应用的配置草稿，请先到「应用」页应用配置后再下发到主机。'
+		);
+		expect(settingsErrorMessage(pendingDraft, 'patch')).toBe(
+			'存在未应用的配置草稿，请先到「应用」页应用配置后再下发到主机。'
+		);
+
+		const plainUnavailable = new ApiError(503, 'unavailable', 'backend down');
+		expect(settingsErrorMessage(plainUnavailable, 'apply')).toBe('服务暂不可用，请稍后重试。');
+	});
 });
 
 describe('additional local validation', () => {
