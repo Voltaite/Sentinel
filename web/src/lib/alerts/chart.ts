@@ -1,17 +1,13 @@
 import type { AlertTimeseriesPoint } from '../api/client';
 import { escapeHtml, type ChartOption } from '../dashboard/charts';
 import { formatBucketAxis, formatDashboardTime } from '../dashboard/format';
+import { chartPalette, type ThemePalette } from '../theme/palette';
+import { DEFAULT_THEME, type Theme } from '../theme/theme';
 import { formatNumber } from '../utils/format';
 
 export const ALERT_TIMESERIES_BUCKET_SECONDS = 300;
 
 const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-const CHART_TEXT = '#52616E';
-const CHART_LABEL = '#33424F';
-const CHART_AXIS = '#D7DFE7';
-const CHART_GRID = '#E4E9EE';
-const CHART_TREND = '#2E7D5B';
-const CHART_DANGER = '#A51F15';
 
 export const ALERT_TIMESERIES_RANGES = [
 	{ label: '最近 7 天', days: 7 },
@@ -27,7 +23,7 @@ export function hasTimeseriesData(points: AlertTimeseriesPoint[]): boolean {
 	return points.some((point) => point.count > 0);
 }
 
-function seriesTooltip(points: AlertTimeseriesPoint[], params: unknown): string {
+function seriesTooltip(palette: ThemePalette, points: AlertTimeseriesPoint[], params: unknown): string {
 	const list = Array.isArray(params) ? params : [params];
 	const first = (list[0] ?? {}) as { dataIndex?: number; axisValue?: string };
 	const index = typeof first.dataIndex === 'number' ? first.dataIndex : -1;
@@ -44,7 +40,7 @@ function seriesTooltip(points: AlertTimeseriesPoint[], params: unknown): string 
 			return `<div>${escapeHtml(p.seriesName ?? '')}：<b>${value}</b></div>`;
 		})
 		.join('');
-	return `<div style="font-size:12px"><div style="color:${CHART_TEXT}">${escapeHtml(header)}</div>${lines}</div>`;
+	return `<div style="font-size:12px"><div style="color:${palette.axisLabel}">${escapeHtml(header)}</div>${lines}</div>`;
 }
 
 /**
@@ -53,29 +49,32 @@ function seriesTooltip(points: AlertTimeseriesPoint[], params: unknown): string 
  */
 export function buildAlertTimeseriesOption(
 	points: AlertTimeseriesPoint[],
-	bucketSeconds = ALERT_TIMESERIES_BUCKET_SECONDS
+	bucketSeconds = ALERT_TIMESERIES_BUCKET_SECONDS,
+	theme: Theme = DEFAULT_THEME
 ): ChartOption {
+	const palette = chartPalette(theme);
 	const categories = points.map((point) => formatBucketAxis(point.bucket_start, bucketSeconds));
 	return {
 		animationDuration: 250,
-		color: [CHART_TREND, CHART_DANGER],
+		color: [palette.trend, palette.high],
 		tooltip: {
 			trigger: 'axis',
 			confine: true,
-			backgroundColor: '#ffffff',
-			borderColor: CHART_AXIS,
+			backgroundColor: palette.tooltipBg,
+			borderColor: palette.tooltipBorder,
 			borderWidth: 1,
 			borderRadius: 0,
+			textStyle: { color: palette.tooltipText },
 			extraCssText: 'border-radius:0;box-shadow:none;',
 			axisPointer: { type: 'shadow' },
-			formatter: (params: unknown) => seriesTooltip(points, params)
+			formatter: (params: unknown) => seriesTooltip(palette, points, params)
 		},
 		legend: {
 			top: 0,
 			right: 0,
 			itemWidth: 10,
 			itemHeight: 8,
-			textStyle: { fontSize: 11, color: CHART_LABEL }
+			textStyle: { fontSize: 11, color: palette.text }
 		},
 		grid: { left: 8, right: 8, top: 28, bottom: 8, containLabel: true },
 		xAxis: {
@@ -83,9 +82,9 @@ export function buildAlertTimeseriesOption(
 			data: categories,
 			boundaryGap: true,
 			axisTick: { show: false },
-			axisLine: { lineStyle: { color: CHART_AXIS, width: 1 } },
+			axisLine: { lineStyle: { color: palette.axisLine, width: 1 } },
 			axisLabel: {
-				color: CHART_TEXT,
+				color: palette.axisLabel,
 				fontSize: 11,
 				fontFamily: MONO_FONT,
 				hideOverlap: true
@@ -94,15 +93,15 @@ export function buildAlertTimeseriesOption(
 		yAxis: {
 			type: 'value',
 			minInterval: 1,
-			axisLabel: { color: CHART_TEXT, fontSize: 11, fontFamily: MONO_FONT },
-			splitLine: { lineStyle: { color: CHART_GRID, width: 1, type: 'dashed' } }
+			axisLabel: { color: palette.axisLabel, fontSize: 11, fontFamily: MONO_FONT },
+			splitLine: { lineStyle: { color: palette.gridLine, width: 1, type: 'dashed' } }
 		},
 		series: [
 			{
 				name: '告警总数',
 				type: 'bar',
 				barMaxWidth: 18,
-				itemStyle: { color: CHART_TREND, borderRadius: 0 },
+				itemStyle: { color: palette.trend, borderRadius: 0 },
 				data: points.map((point) => point.count)
 			},
 			{
@@ -111,8 +110,8 @@ export function buildAlertTimeseriesOption(
 				symbol: 'circle',
 				symbolSize: 4,
 				showSymbol: false,
-				lineStyle: { color: CHART_DANGER, width: 2 },
-				itemStyle: { color: CHART_DANGER },
+				lineStyle: { color: palette.high, width: 2 },
+				itemStyle: { color: palette.high },
 				data: points.map((point) => highSeverityCount(point))
 			}
 		]

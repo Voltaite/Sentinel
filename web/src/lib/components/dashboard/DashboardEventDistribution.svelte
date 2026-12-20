@@ -8,6 +8,7 @@
 	} from '$lib/dashboard/charts';
 	import { formatPercent } from '$lib/dashboard/format';
 	import { isEventTypeActive } from '$lib/dashboard/links';
+	import { chartThemeStore } from '$lib/theme/theme';
 	import { formatNumber } from '$lib/utils/format';
 	import EChart from './EChart.svelte';
 
@@ -20,7 +21,7 @@
 
 	let { eventTypes, total, activeEventType, onSelectEventType }: Props = $props();
 
-	let option = $derived(buildDistributionOption(eventTypes, total));
+	let option = $derived(buildDistributionOption(eventTypes, total, $chartThemeStore));
 	let hasData = $derived(total > 0 && eventTypes.length > 0);
 
 	function isActive(eventType: string): boolean {
@@ -73,7 +74,7 @@
 						>
 							<span
 								class="h-2 w-2 shrink-0"
-								style="background-color: {eventTypeColor(item.event_type)}"
+								style="background-color: {eventTypeColor(item.event_type, $chartThemeStore)}"
 							></span>
 							<span class="min-w-0 flex-1 truncate">{eventTypeLabel(item.event_type)}</span>
 							<span class="shrink-0 font-mono text-[12px] tabular-nums text-ink-2">

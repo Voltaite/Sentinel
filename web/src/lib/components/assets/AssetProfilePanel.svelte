@@ -343,7 +343,7 @@
 				{:else}
 					<ul class="mt-1 divide-y divide-line">
 						{#each view.recent as alert (`${alert.sensor_id}:${alert.alert_id}:${alert.ts}`)}
-							<li class="-mx-1.5 flex flex-wrap items-start justify-between gap-2 px-1.5 py-2 text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6]">
+							<li class="-mx-1.5 flex flex-wrap items-start justify-between gap-2 px-1.5 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover">
 								<div class="min-w-0 flex-1 space-y-1">
 									<div class="flex flex-wrap items-center gap-1">
 										<span class="badge {alert.severityClass}">

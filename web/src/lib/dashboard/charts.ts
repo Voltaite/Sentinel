@@ -1,5 +1,7 @@
 import type { EventTypeStats, SankeyData, TrendPoint } from '../api/client';
 import { eventTypeLabel } from '../alerts/format';
+import { chartPalette, type ThemePalette } from '../theme/palette';
+import { DEFAULT_THEME, type Theme } from '../theme/theme';
 import { formatNumber } from '../utils/format';
 import {
 	formatBucketAxis,
@@ -34,26 +36,8 @@ export function escapeHtml(value: unknown): string {
 		.replace(/'/g, '&#39;');
 }
 
-/** Mirrors --color-chart-1..10 in app.css (order matches the table in DESIGN_SCIFI.md §2.1). */
-export const EVENT_TYPE_PALETTE = [
-	'#0B6E4F',
-	'#1F5FBF',
-	'#B04A0B',
-	'#8A6200',
-	'#3D5A73',
-	'#6B4FA3',
-	'#0F7C89',
-	'#8B3A62',
-	'#7A5C2E',
-	'#4B5563'
-];
-
 const MONO_FONT =
 	'ui-monospace, SFMono-Regular, Cascadia Mono, Menlo, Consolas, Liberation Mono, monospace';
-const AXIS_LINE_COLOR = '#D7DFE7';
-const GRID_LINE_COLOR = '#E4E9EE';
-const AXIS_LABEL_COLOR = '#52616E';
-const TEXT_COLOR = '#33424F';
 const TOOLTIP_EXTRA_CSS = 'border-radius:0;box-shadow:none;';
 
 const EVENT_TYPE_PALETTE_INDEX: Record<string, number> = {
@@ -70,16 +54,17 @@ const EVENT_TYPE_PALETTE_INDEX: Record<string, number> = {
 };
 
 /** Stable event-type color shared by the donut, its legend and the type table. */
-export function eventTypeColor(eventType: string): string {
+export function eventTypeColor(eventType: string, theme: Theme = DEFAULT_THEME): string {
+	const palette = chartPalette(theme).eventType;
 	const known = Object.hasOwn(EVENT_TYPE_PALETTE_INDEX, eventType)
 		? EVENT_TYPE_PALETTE_INDEX[eventType]
 		: undefined;
-	if (known !== undefined) return EVENT_TYPE_PALETTE[known];
+	if (known !== undefined) return palette[known];
 	let hash = 0;
 	for (const char of eventType) {
 		hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
 	}
-	return EVENT_TYPE_PALETTE[hash % EVENT_TYPE_PALETTE.length];
+	return palette[hash % palette.length];
 }
 
 export interface SankeyKindMeta {
@@ -89,45 +74,59 @@ export interface SankeyKindMeta {
 	labelPosition: 'left' | 'right';
 }
 
-export const SANKEY_KIND_META: Record<string, SankeyKindMeta> = {
-	source: { label: '威胁来源', color: '#B04A0B', depth: 0, labelPosition: 'right' },
-	event_type: { label: '事件类型', color: '#1F5FBF', depth: 1, labelPosition: 'right' },
-	target: { label: '受害目标', color: '#8A6200', depth: 2, labelPosition: 'right' },
-	asset_group: { label: '资产组', color: '#0B6E4F', depth: 3, labelPosition: 'left' }
-};
-
-export const SANKEY_FALLBACK_META: SankeyKindMeta = {
-	label: '其他',
-	color: '#94A3AE',
-	depth: 0,
-	labelPosition: 'right'
-};
-
-/** Muted color for the synthetic "未分组" asset-group node (not a kind meta entry). */
-const SANKEY_UNGROUPED_COLOR = '#5B6B78';
-
-export function sankeyKindMeta(kind: string): SankeyKindMeta {
-	return Object.hasOwn(SANKEY_KIND_META, kind) ? SANKEY_KIND_META[kind] : SANKEY_FALLBACK_META;
+function sankeyKindMetaFromPalette(kind: string, palette: ThemePalette): SankeyKindMeta {
+	const meta: Record<string, SankeyKindMeta> = {
+		source: {
+			label: '威胁来源',
+			color: palette.sankey.source,
+			depth: 0,
+			labelPosition: 'right'
+		},
+		event_type: {
+			label: '事件类型',
+			color: palette.sankey.eventType,
+			depth: 1,
+			labelPosition: 'right'
+		},
+		target: {
+			label: '受害目标',
+			color: palette.sankey.target,
+			depth: 2,
+			labelPosition: 'right'
+		},
+		asset_group: {
+			label: '资产组',
+			color: palette.sankey.assetGroup,
+			depth: 3,
+			labelPosition: 'left'
+		}
+	};
+	if (Object.hasOwn(meta, kind)) return meta[kind];
+	return {
+		label: '其他',
+		color: palette.sankey.fallback,
+		depth: 0,
+		labelPosition: 'right'
+	};
 }
 
-export const SANKEY_KIND_LEGEND: Array<{ kind: string; label: string; color: string }> = [
-	{ kind: 'source', label: SANKEY_KIND_META.source.label, color: SANKEY_KIND_META.source.color },
-	{
-		kind: 'event_type',
-		label: SANKEY_KIND_META.event_type.label,
-		color: SANKEY_KIND_META.event_type.color
-	},
-	{ kind: 'target', label: SANKEY_KIND_META.target.label, color: SANKEY_KIND_META.target.color },
-	{
-		kind: 'asset_group',
-		label: SANKEY_KIND_META.asset_group.label,
-		color: SANKEY_KIND_META.asset_group.color
-	}
-];
+export function sankeyKindMeta(kind: string, theme: Theme = DEFAULT_THEME): SankeyKindMeta {
+	return sankeyKindMetaFromPalette(kind, chartPalette(theme));
+}
+
+export function sankeyKindLegend(
+	theme: Theme = DEFAULT_THEME
+): Array<{ kind: string; label: string; color: string }> {
+	const palette = chartPalette(theme);
+	return ['source', 'event_type', 'target', 'asset_group'].map((kind) => {
+		const meta = sankeyKindMetaFromPalette(kind, palette);
+		return { kind, label: meta.label, color: meta.color };
+	});
+}
 
 const SANKEY_LABEL_LIMIT = 48;
 
-function sankeyTooltip(params: unknown): string {
+function sankeyTooltip(palette: ThemePalette, params: unknown): string {
 	const p = (params ?? {}) as {
 		dataType?: string;
 		data?: Record<string, unknown>;
@@ -144,7 +143,7 @@ function sankeyTooltip(params: unknown): string {
 		return `<div style="font-size:12px">${source} → ${target}<br/>告警数：<b>${value}</b></div>`;
 	}
 	const label = escapeHtml(data.displayLabel ?? p.name ?? '');
-	const kind = escapeHtml(sankeyKindMeta(String(data.kind ?? '')).label);
+	const kind = escapeHtml(sankeyKindMetaFromPalette(String(data.kind ?? ''), palette).label);
 	const raw = data.value ?? p.value;
 	const suffix =
 		typeof raw === 'number' && Number.isFinite(raw)
@@ -160,12 +159,16 @@ function sankeyTooltip(params: unknown): string {
 			nodeId.startsWith('group:') &&
 			nodeId !== 'group:__ungrouped__');
 	const hint = clickable
-		? `<div style="color:${AXIS_LABEL_COLOR}">点击写入对应筛选</div>`
+		? `<div style="color:${palette.axisLabel}">点击写入对应筛选</div>`
 		: '';
-	return `<div style="font-size:12px"><span style="color:${AXIS_LABEL_COLOR}">${kind}</span><br/><b>${label}</b>${suffix}${hint}</div>`;
+	return `<div style="font-size:12px"><span style="color:${palette.axisLabel}">${kind}</span><br/><b>${label}</b>${suffix}${hint}</div>`;
 }
 
-export function buildSankeyOption(data: SankeyData): ChartOption {
+export function buildSankeyOption(
+	data: SankeyData,
+	theme: Theme = DEFAULT_THEME
+): ChartOption {
+	const palette = chartPalette(theme);
 	const nodeIds = new Set(data.nodes.map((node) => node.id));
 	const validLinks = data.links.filter(
 		(link) => nodeIds.has(link.source) && nodeIds.has(link.target) && link.value > 0
@@ -183,7 +186,7 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 
 	const nodeMeta = new Map<string, { label: string; kind: string }>();
 	const nodes = data.nodes.map((node) => {
-		const meta = sankeyKindMeta(node.kind);
+		const meta = sankeyKindMetaFromPalette(node.kind, palette);
 		const displayLabel = sankeyNodeDisplayLabel(node);
 		const totals = nodeTotals.get(node.id);
 		const value = totals ? Math.max(totals.incoming, totals.outgoing) : 0;
@@ -200,8 +203,8 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 			value,
 			depth: meta.depth,
 			itemStyle: {
-				color: ungrouped ? SANKEY_UNGROUPED_COLOR : meta.color,
-				borderColor: '#FFFFFF',
+				color: ungrouped ? palette.sankey.ungrouped : meta.color,
+				borderColor: palette.sankey.nodeBorder,
 				borderWidth: 1
 			},
 			label: { position: meta.labelPosition }
@@ -227,12 +230,13 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 		tooltip: {
 			trigger: 'item',
 			confine: true,
-			backgroundColor: '#FFFFFF',
-			borderColor: AXIS_LINE_COLOR,
+			backgroundColor: palette.tooltipBg,
+			borderColor: palette.tooltipBorder,
 			borderWidth: 1,
 			borderRadius: 0,
+			textStyle: { color: palette.tooltipText },
 			extraCssText: TOOLTIP_EXTRA_CSS,
-			formatter: sankeyTooltip
+			formatter: (params: unknown) => sankeyTooltip(palette, params)
 		},
 		series: [
 			{
@@ -249,7 +253,7 @@ export function buildSankeyOption(data: SankeyData): ChartOption {
 				label: {
 					show: data.nodes.length <= SANKEY_LABEL_LIMIT,
 					fontSize: 11,
-					color: TEXT_COLOR,
+					color: palette.text,
 					formatter: (params: { data?: { displayLabel?: string }; name?: string }) =>
 						params.data?.displayLabel ?? params.name ?? ''
 				},
@@ -283,8 +287,10 @@ function distributionTooltip(total: number, params: unknown): string {
 
 export function buildDistributionOption(
 	eventTypes: EventTypeStats[],
-	total: number
+	total: number,
+	theme: Theme = DEFAULT_THEME
 ): ChartOption {
+	const palette = chartPalette(theme);
 	const items = eventTypes
 		.filter((item) => item.alert_count > 0)
 		.map((item) => ({
@@ -292,8 +298,8 @@ export function buildDistributionOption(
 			value: item.alert_count,
 			eventType: item.event_type,
 			itemStyle: {
-				color: eventTypeColor(item.event_type),
-				borderColor: '#FFFFFF',
+				color: eventTypeColor(item.event_type, theme),
+				borderColor: palette.surface,
 				borderWidth: 2
 			}
 		}));
@@ -303,10 +309,11 @@ export function buildDistributionOption(
 		tooltip: {
 			trigger: 'item',
 			confine: true,
-			backgroundColor: '#FFFFFF',
-			borderColor: AXIS_LINE_COLOR,
+			backgroundColor: palette.tooltipBg,
+			borderColor: palette.tooltipBorder,
 			borderWidth: 1,
 			borderRadius: 0,
+			textStyle: { color: palette.tooltipText },
 			extraCssText: TOOLTIP_EXTRA_CSS,
 			formatter: (params: unknown) => distributionTooltip(effectiveTotal, params)
 		},
@@ -327,7 +334,7 @@ export function buildDistributionOption(
 	};
 }
 
-function trendTooltip(trend: TrendPoint[], params: unknown): string {
+function trendTooltip(palette: ThemePalette, trend: TrendPoint[], params: unknown): string {
 	const list = Array.isArray(params) ? params : [params];
 	const first = (list[0] ?? {}) as { dataIndex?: number; axisValue?: string };
 	const index = typeof first.dataIndex === 'number' ? first.dataIndex : -1;
@@ -342,31 +349,37 @@ function trendTooltip(trend: TrendPoint[], params: unknown): string {
 			return `<div>${escapeHtml(p.seriesName ?? '')}：<b>${value}</b></div>`;
 		})
 		.join('');
-	return `<div style="font-size:12px"><div style="color:${AXIS_LABEL_COLOR}">${escapeHtml(header)}</div>${lines}</div>`;
+	return `<div style="font-size:12px"><div style="color:${palette.axisLabel}">${escapeHtml(header)}</div>${lines}</div>`;
 }
 
-export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): ChartOption {
+export function buildTrendOption(
+	trend: TrendPoint[],
+	bucketSeconds: number,
+	theme: Theme = DEFAULT_THEME
+): ChartOption {
+	const palette = chartPalette(theme);
 	const categories = trend.map((point) => formatBucketAxis(point.bucket, bucketSeconds));
 	return {
 		animationDuration: 250,
-		color: ['#2E7D5B', '#A51F15'],
+		color: [palette.trend, palette.high],
 		tooltip: {
 			trigger: 'axis',
 			confine: true,
-			backgroundColor: '#FFFFFF',
-			borderColor: AXIS_LINE_COLOR,
+			backgroundColor: palette.tooltipBg,
+			borderColor: palette.tooltipBorder,
 			borderWidth: 1,
 			borderRadius: 0,
+			textStyle: { color: palette.tooltipText },
 			extraCssText: TOOLTIP_EXTRA_CSS,
 			axisPointer: { type: 'shadow' },
-			formatter: (params: unknown) => trendTooltip(trend, params)
+			formatter: (params: unknown) => trendTooltip(palette, trend, params)
 		},
 		legend: {
 			top: 0,
 			right: 0,
 			itemWidth: 10,
 			itemHeight: 8,
-			textStyle: { fontSize: 11, color: TEXT_COLOR }
+			textStyle: { fontSize: 11, color: palette.text }
 		},
 		grid: { left: 8, right: 8, top: 28, bottom: 8, containLabel: true },
 		xAxis: {
@@ -374,9 +387,9 @@ export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): Ch
 			data: categories,
 			boundaryGap: true,
 			axisTick: { show: false },
-			axisLine: { lineStyle: { color: AXIS_LINE_COLOR, width: 1 } },
+			axisLine: { lineStyle: { color: palette.axisLine, width: 1 } },
 			axisLabel: {
-				color: AXIS_LABEL_COLOR,
+				color: palette.axisLabel,
 				fontSize: 11,
 				fontFamily: MONO_FONT,
 				hideOverlap: true
@@ -385,17 +398,17 @@ export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): Ch
 		yAxis: {
 			type: 'value',
 			minInterval: 1,
-			axisLine: { lineStyle: { color: AXIS_LINE_COLOR, width: 1 } },
+			axisLine: { lineStyle: { color: palette.axisLine, width: 1 } },
 			axisTick: { show: false },
-			axisLabel: { color: AXIS_LABEL_COLOR, fontSize: 11, fontFamily: MONO_FONT },
-			splitLine: { lineStyle: { color: GRID_LINE_COLOR, type: 'dashed' } }
+			axisLabel: { color: palette.axisLabel, fontSize: 11, fontFamily: MONO_FONT },
+			splitLine: { lineStyle: { color: palette.gridLine, type: 'dashed' } }
 		},
 		series: [
 			{
 				name: '告警总数',
 				type: 'bar',
 				barMaxWidth: 18,
-				itemStyle: { color: '#2E7D5B', borderRadius: 0 },
+				itemStyle: { color: palette.trend, borderRadius: 0 },
 				data: trend.map((point) => point.alert_count)
 			},
 			{
@@ -403,8 +416,8 @@ export function buildTrendOption(trend: TrendPoint[], bucketSeconds: number): Ch
 				type: 'line',
 				symbol: 'circle',
 				symbolSize: 4,
-				lineStyle: { color: '#A51F15', width: 2 },
-				itemStyle: { color: '#A51F15' },
+				lineStyle: { color: palette.high, width: 2 },
+				itemStyle: { color: palette.high },
 				data: trend.map((point) => point.high_count)
 			}
 		]

@@ -820,7 +820,7 @@
 												></span>
 												<button
 													type="button"
-													class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-[#F3FAF6]"
+													class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover"
 													onclick={() => onOpenAlert(item)}
 												>
 													<span class="badge shrink-0 {severityBadge(item.severity).className}">

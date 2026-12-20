@@ -1,17 +1,19 @@
 @import 'tailwindcss';
 
-@theme {
+/* static：内联 style 与 SVG 会直接引用 var(--color-*)，所有 token 都必须输出。 */
+@theme static {
 	/* 90rem = 1440px: four workbench cards at 1440/1920, 2x2 at 1366/1080. */
 	--breakpoint-wide: 90rem;
 
 	/* 机架顶栏 */
 	--color-topbar: #0b1219;
+	/* 顶栏底边：装饰分隔线，非控件边界（控件边界用 topbar-field-line） */
 	--color-topbar-line: #24313e;
 	--color-topbar-ink: #f1f5f9;
 	--color-topbar-muted: #9fb0be;
 	--color-topbar-accent: #34d399;
 	--color-topbar-field: #0f1a24;
-	--color-topbar-field-line: #2a3946;
+	--color-topbar-field-line: #556a80;
 	--color-brand: #149d66;
 	--color-brand-ink: #07130d;
 
@@ -24,6 +26,7 @@
 	--color-line-strong: #7b8b9a;
 	--color-hairline: #e4e9ee;
 	--color-grid: #e4e9ee;
+	--color-row-hover: #f3faf6;
 
 	/* 墨色 */
 	--color-ink: #0c1720;
@@ -67,11 +70,11 @@
 	--color-sev2-bg: #fff2e6;
 	--color-sev2-line: #f1c29c;
 	--color-sev3: #8a6200;
-	--color-sev3-signal: #a97900;
+	--color-sev3-signal: #8a6200;
 	--color-sev3-bg: #fff7d6;
 	--color-sev3-line: #e3cb7d;
 	--color-sev4: #3d5a73;
-	--color-sev4-signal: #5b86a8;
+	--color-sev4-signal: #3d5a73;
 	--color-sev4-bg: #edf2f6;
 	--color-sev4-line: #c9d6e0;
 
@@ -93,6 +96,11 @@
 	--color-chart-9: #7a5c2e;
 	--color-chart-10: #4b5563;
 	--color-chart-trend: #2e7d5b;
+
+	/* 信号色：图表强调、状态灯、总览仪表（浅色沿用 primary/link/warn 色系） */
+	--color-signal: #0b6e4f;
+	--color-signal-cyan: #175da8;
+	--color-signal-amber: #8a6200;
 
 	/* 遮罩与终端块 */
 	--color-overlay: rgba(6, 12, 18, 0.48);
@@ -126,6 +134,134 @@
 html {
 	color-scheme: light;
 	background-color: var(--color-canvas);
+}
+
+/*
+ * 深色甲板主题：只覆盖语义 token，组件类名与布局保持同一套。
+ * 包在 @media screen 中，打印时回落到 @theme 的浅色默认值，避免浅色纸面上出现亮字。
+ */
+@media screen {
+	:root[data-theme='dark'] {
+		color-scheme: dark;
+
+		/* 顶栏：与甲板同色系 */
+		--color-topbar: #08111a;
+		--color-topbar-line: #1c3142;
+		--color-topbar-ink: #f1f5f9;
+		--color-topbar-muted: #9fb0be;
+		--color-topbar-accent: #3bf0b0;
+		--color-topbar-field: #0b1723;
+		--color-topbar-field-line: #54738a;
+
+		/* 表面与线 */
+		--color-canvas: #071019;
+		--color-surface: #0b1723;
+		--color-sunken: #08131d;
+		--color-surface-2: #0d1a27;
+		--color-line: #1c3142;
+		--color-line-strong: #54738a;
+		--color-hairline: #142635;
+		--color-grid: #142635;
+		--color-row-hover: #10202d;
+
+		/* 墨色 */
+		--color-ink: #e8f3f9;
+		--color-ink-2: #c2d4e0;
+		--color-ink-3: #9db2c2;
+		--color-ink-4: #8098aa;
+
+		/* 主色绿 */
+		--color-primary: #3bf0b0;
+		--color-primary-hover: #5ef4bd;
+		--color-primary-tint: #0d2a22;
+		--color-primary-line: #1f5a48;
+		--color-on-primary: #04140d;
+
+		/* 信息蓝 */
+		--color-link: #6cc9ff;
+		--color-link-hover: #93d8ff;
+		--color-link-tint: #0d2231;
+		--color-link-line: #1f4a66;
+
+		/* 语义状态 */
+		--color-ok: #4ade9f;
+		--color-ok-bg: #0e2a20;
+		--color-ok-line: #1f5a48;
+		--color-warn: #f4b54b;
+		--color-warn-bg: #2c2110;
+		--color-warn-line: #6b4a16;
+		--color-danger: #ff8a80;
+		--color-danger-hover: #ffa9a0;
+		--color-danger-hover-bg: #3a1a16;
+		--color-danger-bg: #2e1512;
+		--color-danger-line: #6b2a24;
+
+		/* 告警四级 */
+		--color-sev1: #ff8a80;
+		--color-sev1-signal: #ff6b5e;
+		--color-sev1-bg: #2e1512;
+		--color-sev1-line: #7a2e27;
+		--color-sev2: #f7a34b;
+		--color-sev2-signal: #f7a34b;
+		--color-sev2-bg: #2e1f0f;
+		--color-sev2-line: #6b4a16;
+		--color-sev3: #f5d565;
+		--color-sev3-signal: #e8c14a;
+		--color-sev3-bg: #2a2410;
+		--color-sev3-line: #5c511e;
+		--color-sev4: #9fbfe0;
+		--color-sev4-signal: #5cc8f5;
+		--color-sev4-bg: #0f2230;
+		--color-sev4-line: #1f4a66;
+
+		/* 处置状态 */
+		--color-st-open: #f4b54b;
+		--color-st-ack: #6cb6ff;
+		--color-st-closed: #8a9aaa;
+		--color-st-fp: #3bf0b0;
+
+		/* 图表 */
+		--color-chart-1: #3bf0b0;
+		--color-chart-2: #6cb6ff;
+		--color-chart-3: #f7a34b;
+		--color-chart-4: #f5d565;
+		--color-chart-5: #8aa9c0;
+		--color-chart-6: #b59cf5;
+		--color-chart-7: #49cbff;
+		--color-chart-8: #ff8fb8;
+		--color-chart-9: #d6a56a;
+		--color-chart-10: #8a9aaa;
+		--color-chart-trend: #5ef4bd;
+
+		/* 信号色 */
+		--color-signal: #3bf0b0;
+		--color-signal-cyan: #49cbff;
+		--color-signal-amber: #f4b54b;
+
+		/* 遮罩与终端块：终端底比面板更沉，边框与面板保持 3:1 边界 */
+		--color-overlay: rgba(2, 6, 10, 0.68);
+		--color-term-bg: #060d14;
+		--color-term-surface: #0b1723;
+		--color-term-line: #4c6b82;
+		--color-term-ink: #d7e1ea;
+		--color-term-muted: #9fb0be;
+		--color-term-accent: #5ee6a8;
+		--color-term-warn: #f0b45a;
+		--color-term-danger: #ff8a80;
+
+		/* 阴影 */
+		--shadow-drawer: -12px 0 32px rgba(0, 0, 0, 0.55);
+		--shadow-dialog: 0 18px 48px rgba(0, 0, 0, 0.55);
+	}
+}
+
+@media (prefers-contrast: more) {
+	:root,
+	:root[data-theme='dark'],
+	:root[data-theme='light'] {
+		--color-ink-3: var(--color-ink-2);
+		--color-ink-4: var(--color-ink-2);
+	}
 }
 
 html,
@@ -274,5 +410,35 @@ body {
 		animation-iteration-count: 1 !important;
 		transition-duration: 0.01ms !important;
 		scroll-behavior: auto !important;
+	}
+}
+
+@layer components {
+	/* 总览仪表面板：语义 token 面板 + 右上/左下 8px L 形角标（纯装饰，不承载信息） */
+	.ov-panel {
+		@apply relative rounded-none border border-line bg-surface;
+	}
+
+	.ov-panel::before,
+	.ov-panel::after {
+		content: '';
+		position: absolute;
+		width: 8px;
+		height: 8px;
+		border-color: var(--color-line-strong);
+		border-style: solid;
+		pointer-events: none;
+	}
+
+	.ov-panel::before {
+		top: -1px;
+		left: -1px;
+		border-width: 1px 0 0 1px;
+	}
+
+	.ov-panel::after {
+		right: -1px;
+		bottom: -1px;
+		border-width: 0 1px 1px 0;
 	}
 }

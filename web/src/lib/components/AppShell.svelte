@@ -7,6 +7,7 @@
 	import { logoutSession, sessionStore } from '$lib/auth/session';
 	import { navItems, type NavHref } from '$lib/nav';
 	import { parseSearchQuery } from '$lib/traffic/search';
+	import ThemeToggle from './ThemeToggle.svelte';
 
 	let { children } = $props();
 
@@ -85,7 +86,7 @@
 	<header class="sticky top-0 z-30 border-b border-topbar-line bg-topbar">
 		<div class="flex min-h-14 flex-wrap items-center gap-2 px-3 py-2 sm:gap-3 sm:px-4">
 			<a
-				href={resolve('/alerts')}
+				href={resolve('/dashboard')}
 				class="flex shrink-0 items-center gap-2 rounded-none text-topbar-ink focus-visible:outline-topbar-accent"
 			>
 				<svg
@@ -139,6 +140,7 @@
 			</form>
 
 			<div class="ml-auto flex min-w-0 items-center gap-2">
+				<ThemeToggle variant="topbar" />
 				{#if $sessionStore.user}
 					{#if $sessionStore.user.auth === 'anonymous'}
 						<span class="badge border-topbar-line bg-transparent text-topbar-muted">
@@ -158,7 +160,7 @@
 						{/if}
 						<button
 							type="button"
-							class="btn btn-ghost btn-sm text-topbar-muted hover:bg-white/5 hover:text-topbar-ink focus-visible:outline-topbar-accent"
+							class="btn btn-ghost btn-sm text-topbar-muted hover:bg-topbar-line/40 hover:text-topbar-ink focus-visible:outline-topbar-accent"
 							onclick={() => void handleLogout()}
 							disabled={loggingOut}
 						>

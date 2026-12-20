@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 
 	import type { ChartClickParams, ChartOption } from '$lib/dashboard/charts';
+	import { applyMotionPreference } from '$lib/theme/motion';
 
 	type EChartsModule = typeof import('echarts');
 	type EChartsInstance = ReturnType<EChartsModule['init']>;
@@ -20,9 +21,11 @@
 	let failed = $state(false);
 	let chart: EChartsInstance | null = null;
 	let observer: ResizeObserver | null = null;
+	let reducedMotion = $state(false);
 	let disposed = false;
 	let loading = false;
 	let attempt = 0;
+	let resolvedOption = $derived(applyMotionPreference(option, reducedMotion));
 
 	function cleanupInstance(): void {
 		observer?.disconnect();
@@ -43,7 +46,7 @@
 			cleanupInstance();
 			const instance = echarts.init(container, undefined, { renderer: 'svg' });
 			instance.setOption(
-				option as unknown as Parameters<EChartsInstance['setOption']>[0]
+				resolvedOption as unknown as Parameters<EChartsInstance['setOption']>[0]
 			);
 			instance.on('click', (params: unknown) => {
 				onClick?.(params as ChartClickParams);
@@ -69,7 +72,7 @@
 	}
 
 	$effect(() => {
-		const next = option;
+		const next = resolvedOption;
 		if (!ready || !chart) return;
 		chart.setOption(
 			next as unknown as Parameters<EChartsInstance['setOption']>[0],
@@ -79,9 +82,19 @@
 
 	onMount(() => {
 		disposed = false;
+		let media: MediaQueryList | null = null;
+		const onReducedMotionChange = (event: MediaQueryListEvent): void => {
+			reducedMotion = event.matches;
+		};
+		if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+			media = window.matchMedia('(prefers-reduced-motion: reduce)');
+			reducedMotion = media.matches;
+			media.addEventListener?.('change', onReducedMotionChange);
+		}
 		void loadChart();
 
 		return () => {
+			media?.removeEventListener?.('change', onReducedMotionChange);
 			disposed = true;
 			attempt += 1;
 			loading = false;

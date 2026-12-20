@@ -225,12 +225,16 @@ export interface TriageStatusMeta {
 	className: string;
 }
 
-/** Triage status colors shared by KPI bars, progress segments and charts. */
+/**
+ * Triage status colors for DOM inline bars and legends. CSS custom properties
+ * follow the active theme automatically; ECharts options should use
+ * `chartPalette(theme).status` for concrete hex values.
+ */
 export const TRIAGE_STATUS_COLORS: Record<AlertStateStatus, string> = {
-	open: '#B45309',
-	acknowledged: '#1F5FBF',
-	closed: '#5B6B78',
-	false_positive: '#0B6E4F'
+	open: 'var(--color-st-open)',
+	acknowledged: 'var(--color-st-ack)',
+	closed: 'var(--color-st-closed)',
+	false_positive: 'var(--color-st-fp)'
 };
 
 /** LED dot background class for each triage status (never used as body text color). */

@@ -12,6 +12,7 @@
 	} from '$lib/alerts/chart';
 	import { buildAlertListQuery, type AlertFilters } from '$lib/alerts/filters';
 	import EChart from '$lib/components/dashboard/EChart.svelte';
+	import { chartThemeStore } from '$lib/theme/theme';
 	import { formatNumber } from '$lib/utils/format';
 
 	interface Props {
@@ -34,7 +35,9 @@
 		delete query.to;
 		return JSON.stringify(query);
 	});
-	let option = $derived(buildAlertTimeseriesOption(points, ALERT_TIMESERIES_BUCKET_SECONDS));
+	let option = $derived(
+		buildAlertTimeseriesOption(points, ALERT_TIMESERIES_BUCKET_SECONDS, $chartThemeStore)
+	);
 	let hasData = $derived(hasTimeseriesData(points));
 	let total = $derived(points.reduce((sum, point) => sum + point.count, 0));
 
