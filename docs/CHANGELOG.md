@@ -2,6 +2,51 @@
 
 ## 未发布
 
+### WebUI 说明浮层 InfoHint 与 NTP 设置试点（2026-12-21）
+
+- 新增通用说明浮层 `web/src/lib/components/InfoHint.svelte`（定位纯函数
+  `web/src/lib/components/infohint-position.ts`）：把字段/区块旁常显的次要说明收进
+  圆圈感叹号（`!`）图标触发器（24×24 按钮，`aria-label` 为 `查看「{label}」说明`
+  或 `查看说明`），默认不占版面；支持 hover/focus 显示、点击常显切换、移开鼠标保持
+  常显、再次点击关闭、动态空 `text` 自动关闭并清理监听、全页单实例
+  （`window` CustomEvent `sentinel:infohint-open`）、`role="tooltip"`、稳定 marker
+  `data-info-hint-root/trigger/tooltip` 与 `data-placement`（`bottom`/`top`）。
+  `aria-controls` 仅打开时指向浮层；字符串内容额外渲染常驻
+  `<span id="${id}-desc" class="sr-only">` 描述并由触发器 `aria-describedby` 常驻
+  关联，snippet 打开时指向浮层 `id`；空/纯空白 `id` 回落 `info-hint-${$props.id()}`；
+  `title` 仅原生透传，避免与浮现文案重复。
+- 浮层通过 `use:portal` Svelte action 挂载到 `document.body`（卸载时移除，源码中与
+  根 span 平级，根元素不再含 `div`）：`fixed z-[60]` 不受 sticky 顶栏 `z-30` 等
+  父级堆叠上下文限制，也不受祖先 `overflow`/`transform`/`contain` 的裁剪与 fixed
+  包含块影响；保留 CSS 宽度约束 `w-[min(18rem,calc(100vw-16px))]`（不写内联宽度），
+  字号统一 `text-[12px]`；位置计算改用 `getBoundingClientRect` 实测 tooltip 宽高
+  参与 `computeInfoHintPosition`（视口取 `documentElement.clientWidth/clientHeight`，
+  边距 8px、间距 6px、实测宽度夹紧、下方空间不足翻转），根字号 20px 下 320/1024
+  视口也不溢出；文案变化时重新测量（snippet 内部变化依赖 prop 身份，已记技术债）。
+- 交互与焦点策略：`window` capture `keydown` 仅在浮层打开期间注册，先检查 `open`、
+  `isComposing`、`Escape`、`event.defaultPrevented`，且仅当焦点位于触发器或组件根内
+  才 `preventDefault`+`stopPropagation`+`stopImmediatePropagation` 并关闭归还焦点；
+  焦点在外部（对话框/抽屉/搜索浮层）时只关闭浮层不阻止事件、不抢焦点。键盘焦点
+  离开组件根（`relatedTarget` 不在 root 内）一律关闭（含常显），避免浮层压在模态框
+  上或残留 capture 监听；外部 `pointerdown`、`scroll`、`resize` 关闭，打开后 100ms
+  内的滚动事件忽略（避免聚焦屏外触发器时刚打开即关）。
+- 试点：设置页「时间同步」标签页 `web/src/lib/components/settings/NtpPanel.svelte`
+  的 `NTP 服务器配置` 标题旁（原常显保存/安全提示）与每行 NTP 服务器输入框右侧
+  （原常显格式帮助；行内保留 `<span id="ntp-server-N-help" class="sr-only">` 与
+  `input[aria-describedby]` 契约），文案逐字不变；不改后端/API/OpenAPI/保存流程。
+- 测试与文档：`web/src/lib/components/infohint.test.ts`（24 个用例：锚定
+  `data-info-hint-*` 的静态契约、portal、Escape 焦点策略、焦点离开关闭、动态空
+  文本、滚动守卫、位置纯函数含 `tooltip.width=360` 在 1024 视口夹到 `left=656`）；
+  `web/e2e/specs/info-hint.spec.ts`（15 个常规用例 + 截图用例：新增焦点移出后
+  Escape 不被吞且不抢焦点、NtpPanel 真实确认对话框与浮层共存时 Escape 关闭对话框并
+  归还焦点、滚动后键盘聚焦屏外触发器仍保持浮层、短视口底部翻转 `data-placement="top"`
+  与 6px 间距、8px 水平夹紧/居中、20px 根字号 320/1024 不溢出；E2E spec 共 17 个）；
+  Vitest **58 个测试文件 / 699 个用例**全部通过，`scripts/ci.sh e2e` Playwright
+  **66 passed**，`scripts/ci.sh web openapi`、`embed` 退出码 0；12 张截图输出
+  `/tmp/opencode/infohint-shots/`（`infohint-{theme}-{width}x{height}-{title|server}.png`）。
+  文档同步 `CONTEXT.md`、`web/README.md`、`web/DESIGN_SCIFI.md`、`docs/USER.md`
+  与本文件。
+
 ### 总览页头时间分布条与 traffic.trend（2026-12-20）
 
 - 接口数据：`GET /api/v1/overview?window=1h|24h|7d` 的 `traffic` 新增

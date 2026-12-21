@@ -3893,3 +3893,57 @@
 - **展示位置与样式**：设置页 `SettingsForm.svelte` 规则源卡片源名下方与规则页 `RuleSourcesPanel.svelte` 源名列（源名与 URL 之间）各增加一行 `text-[11px] leading-snug text-ink-3 break-words`（`data-rule-source-description`），位于 `min-w-0` 容器内；禁用/未配置 Auth-Key 源仍显示，不挤压右侧 `flex shrink-0 flex-wrap` 徽标组，不改变启停/状态/Auth-Key 逻辑、`role="list"` 名「规则源列表」、既有 `data-*` 与 RuleSourcesPanel grid 列模板。总览 `OverviewRules`、版本详情 `RuleVersionsPanel` 来源摘要、有效性窄表与告警抽屉未加入长文案（保留既有总览等高/溢出断言与窄列布局）。
 - **文案**：`et/open`「Emerging Threats 开源 Suricata 规则集（通用威胁与攻击规则）」；`abuse.ch/sslbl-cert`「abuse.ch SSLBL 恶意 TLS 证书黑名单（按证书指纹拦截）」；`abuse.ch/threatfox`「abuse.ch ThreatFox 恶意软件 IOC 库（IP / 域名 / URL 等威胁指标）」；`abuse.ch/urlhaus`「abuse.ch URLhaus 恶意 URL 规则（HTTP 精确 URL 匹配）」；`ipsum`「IPsum 多黑名单汇总的恶意 / 扫描器 IP 列表（ip-list 转换）」；`local`「本地自定义规则（部署方自行维护）」；`abuse.ch/feodotracker`「abuse.ch Feodo Tracker 僵尸网络 C2 黑名单（历史兼容源）」；`abuse.ch/sslbl-ja3`「abuse.ch SSLBL JA3 恶意 TLS 指纹黑名单（历史兼容源）」。依据 `deploy/rules/README.md`、`deploy/rules/LICENSES.md`、`docs/THIRD_PARTY.md`。
 - **测试与文档**：`web/src/lib/rules/format.test.ts` 增加默认四源关键词、`ipsum`/`local`/历史源与未知源 `null` 断言；新增 `web/e2e/specs/rule-source-labels.spec.ts`（`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，含禁用源、`auth_key_configured=false`/`needs_auth_key` 源与未知自定义源 `custom/rules`；设置页与规则页均显示四条默认源说明，未知源行可见且无 `[data-rule-source-description]`/兜底说明；1920/720 视口 × 深/浅主题无横向溢出与行/面板不溢出），E2E spec 文件数 13 → 14（合并 #22 的 `topbar-search.spec.ts` 后共 15，合并 #23 的 `overview-timeline.spec.ts` 后共 16）。文档同步 `docs/CHANGELOG.md`、`docs/USER.md`（§4.1/§7）、`web/README.md`、`web/DESIGN_SCIFI.md`（§5.6/§8 E2E 计数）、`web/DESIGN_OVERVIEW.md`（仅同步 E2E spec 计数 14 个，未改 `OverviewRules`）与本文件。
+
+## WebUI 说明浮层 InfoHint 与 NtpPanel 试点（2026-12-21，分支 `infohint`）
+
+- **组件 API 与结构**：新增 `web/src/lib/components/InfoHint.svelte` 与定位纯函数
+  `web/src/lib/components/infohint-position.ts`。props：`text: string |
+  Snippet`（空/纯空白不渲染 DOM）、`label?`（`aria-label` 为 `查看「${label}」说明` 或
+  `查看说明`）、`placement?: 'top' | 'bottom'`（默认 `bottom`，空间不足翻转）、`variant?:
+  'default' | 'topbar'`、`id?`（空/空白回落
+  `info-hint-${$props.id()}`）、`class?`、`title?`（原生透传，避免与浮现文案重复）。稳定
+  marker：`data-info-hint-root`、`data-info-hint-trigger`、`data-info-hint-tooltip`，浮层带
+  `data-placement`。触发器为 24×24 `type="button"` + 内联 14px
+  圆圈感叹号（`!`）SVG；`aria-controls` 仅打开时指向浮层 `id`；字符串 `text` 额外渲染常驻 `<span
+  id="${resolvedId}-desc" class="sr-only">{text}</span>` 且 `aria-describedby`
+  常驻指向它，snippet 打开时 `aria-describedby` 指向浮层 `id`。浮层 `role="tooltip"`、`fixed
+  z-[60]`、`pointer-events-none`、`w-[min(18rem,calc(100vw-16px))]`（不写内联宽度覆盖
+  CSS）、`text-[12px]`、方角无阴影、`print:hidden`。
+- **portal 与定位**：浮层通过组件内 `portal` Svelte
+  action（`document.body.appendChild(node)`，destroy 时 `node.remove()`）挂到
+  `document.body`，源码中与根 span 平级（根元素无 `span>div`）；`z-[60]` 不再被困在 `AppShell`
+  sticky header（`z-30`）等堆叠上下文，也不受祖先 `overflow`/`transform`/`contain` 影响。位置计算以
+  `getBoundingClientRect()` 实测 trigger 与 tooltip 宽高，视口取
+  `document.documentElement.clientWidth/clientHeight`；`computeInfoHintPosition`
+  在 `tooltip.width > 0` 时用实测宽度夹紧（仅未测量时回退 CSS 公式 `min(288px,
+  viewport-16px)`），保留 8px 边距、6px 间距与上下翻转；`text`/snippet prop 变化会重测。
+- **交互、焦点与 Escape 策略**：hover/focus
+  显示；点击常显（`pinned`，鼠标移开保持）、再次点击关闭；键盘焦点离开组件根（blur 的 `relatedTarget` 不在 root
+  内）**一律关闭（包括 pinned）**；外部 `pointerdown`（trigger/root/tooltip
+  之外）、`scroll`、`resize` 关闭；`SCROLL_DISMISS_GUARD_MS=100` 忽略打开后 100ms
+  内的滚动事件（避免聚焦屏外触发器时刚打开即关）；动态 `text` 变空时自动关闭并清监听；全页单实例靠 `window` CustomEvent
+  `sentinel:infohint-open`。Escape 仅在浮层打开期间注册 `window` capture `keydown`，先检查
+  `open`/`isComposing`/`Escape`/`event.defaultPrevented`，仅当焦点在 trigger 或 root
+  内才 `preventDefault`+`stopPropagation`+`stopImmediatePropagation`
+  并关闭归还焦点；焦点在外部（对话框/抽屉/搜索浮层）只 `closeHint(false)`，不阻止、不抢焦点、不拉回 trigger。卸载
+  effect 只移除监听，不再写 state。
+- **试点位置**：`web/src/lib/components/settings/NtpPanel.svelte` 两处——`NTP 服务器配置`
+  标题旁（原常显保存/安全提示 `NTP_CONFIG_HELP`）与每行 NTP 服务器输入框右侧（原常显格式帮助
+  `NTP_SERVER_HELP`，行内保留 `<span id="ntp-server-N-help" class="sr-only">` 与
+  `input[aria-describedby]` 契约）；文案逐字不变，未改后端/API/OpenAPI/保存流程。
+- **测试与文档**：`web/src/lib/components/infohint.test.ts` 24 个用例（锚定唯一
+  `data-info-hint-*` 的静态契约、portal、Escape 焦点策略、焦点离开关闭、动态空文本、滚动守卫、位置纯函数含
+  `tooltip.width=360` 在 1024 视口夹到
+  `left=656`）；`web/e2e/specs/info-hint.spec.ts` 15 个常规用例 + 截图用例（新增焦点移出后 Escape
+  探针 ≥1 且不抢焦点、NtpPanel 真实确认对话框共存时 Escape 正常关闭并归还打开按钮、滚动后聚焦屏外触发器等待 200ms
+  仍可见、720×360 底部翻转 `data-placement="top"` 与 6px 间距、1440/720/320 水平居中/8px 夹紧与
+  6px 垂直间距、20px 根字号 1024/320 实测宽度不溢出），E2E spec 共 17 个。最终 `scripts/ci.sh web
+  openapi e2e embed`（`SENTINEL_TEST_CLICKHOUSE=1`）结果：Vitest **58 个测试文件 / 699
+  个用例**通过、Playwright **66 passed**、OpenAPI up to date、embed 退出码 0；12 张真实截图在
+  `/tmp/opencode/infohint-shots/`（`infohint-{theme}-{width}x{height}-{title|server}.png`）。文档同步
+  `docs/CHANGELOG.md`、`docs/USER.md`、`web/README.md`、`web/DESIGN_SCIFI.md`（顶部增量、§4.3、§8.1
+  spec 计数、§9）与本文件。
+- **已知未覆盖/技术债**：snippet 内部内容变化若 snippet 函数身份不变无法自动重测（依赖 `text` prop 身份，已在
+  effect 跟踪）；E2E 仅覆盖 NtpPanel 的字符串 text 试点，snippet/空 text/自定义 id/class/title
+  运行时由静态契约覆盖；未在 Firefox/Windows 经典滚动条平台实测 `documentElement.clientWidth` 与
+  `100vw` 差值；`scroll` 守卫 100ms 为经验值，超长平滑滚动仍可能关闭浮层（预期行为）。
