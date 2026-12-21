@@ -50,8 +50,8 @@
   裁剪、重复点累加、乱序排序、窗口外过滤、微秒解析、60 桶/400 刻度上限、
   缩放与最小高度、未知级别 other 段、全零空态、对齐刻度、7d 08:00、
   tooltip/aria/汇总），`web/src/lib/components/overview/layout.test.ts`
-  增加时间条静态契约；前端 `pnpm -C web test` 为 56 test files / 663 passed
-  （`timeline.test.ts` 28 个用例，含重复同网格 + 未知组合）。后端
+  增加时间条静态契约；前端 `pnpm -C web test` 为 57 test files / 675 passed
+  （`timeline.test.ts` 28 个用例，含重复同网格 + 未知组合；合并 #21/#22/#23 后最终全量）。后端
   `crates/sentinel/src/api/overview.rs` 单测与
   `crates/sentinel/tests/overview.rs` ignored 真 ClickHouse 用例覆盖
   `traffic.trend` 同网格、零填充、边界桶、`[from, to)` 半开区间与按桶求和；
@@ -61,8 +61,8 @@
   `SENTINEL_TEST_CLICKHOUSE=1 … cargo test -p sentinel --test overview -- --ignored --nocapture`
   单独运行。新增 E2E `web/e2e/specs/overview-timeline.spec.ts`（8 个常规用例 +
   1 个受 `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例），`web/e2e/specs/` 共
-  14 个 spec；远端真实环境 `pnpm -C web test:e2e` 全量 40 passed（新增 8 个
-  时间条用例 + 既有 13 spec 32 个用例无回归），`pnpm -C web lint`、
+  16 个 spec；隔离远端全量 `scripts/ci.sh e2e` Playwright 51 passed（约 1.9m；
+  新增 8 个时间条用例 + 既有 15 spec 43 个用例无回归），`pnpm -C web lint`、
   `pnpm -C web build` 通过。真实截图已生成到
   `/tmp/opencode/overview-timeline-bars/`（8 张：深浅 1440×900 24h 峰值、
   深浅 1080×1080 1h 峰值、深浅 720×900 24h 空态、深色 1440×900 tooltip、
@@ -149,7 +149,7 @@
   `defaultPrevented` 的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关
   闭、有效查询跳转关闭且触发按钮重新获得焦点、非法输入浮层内 `role="alert"`
   （正常检索流程页面仅一处，`logoutError` 横幅独立）并可修正、错误态关闭后重
-  新展开无残留 alert/旧错误文本、路由/历史后浮层关闭）；spec 总数 13 → 14（#21 新增 `rule-source-labels.spec.ts`）→ 15（本次新增 `topbar-search.spec.ts`）。真实截图仍为
+  新展开无残留 alert/旧错误文本、路由/历史后浮层关闭）；spec 总数 13 → 14（#21 新增 `rule-source-labels.spec.ts`）→ 15（本次新增 `topbar-search.spec.ts`）→ 16（总览时间分布条新增 `overview-timeline.spec.ts`）。真实截图仍为
   `/tmp/opencode/topbar-v2/`（共 16 张：`topbar-v2-{dark,light}-{1920,1440,1080,720,320}.png`
   10 张 dashboard、`topbar-v2-search-{dark,light}-{1440,320}.png` 4 张搜索展开
   态、`topbar-v2-auth-{dark,light}-1440.png` 2 张登录态；远端与本机一致，审查修
@@ -165,8 +165,8 @@
 
 - `web/src/lib/rules/format.ts` 新增 `sourceDescription(name)`：按源名映射简短中文说明（默认四源 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，以及 `ipsum`、`local`、旧 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`）；未知或自定义源返回 `null`，界面不渲染说明、不猜测。仅前端映射，未改后端、API、OpenAPI、`schema.ts`、配置或源行为。
 - 展示：设置页规则源卡片在源名下方增加一行次要说明（`text-[11px] leading-snug text-ink-3 break-words`，禁用或未配置 Auth-Key 的源仍显示；不改变启停/状态/Auth-Key 逻辑与既有 `data-*` 属性）；规则页 `RuleSourcesPanel` 在源名列增加说明行（grid 列模板与表头/列宽不变）。总览 `OverviewRules`、版本详情来源摘要、有效性窄表与告警抽屉未塞入长文案（保持布局与既有总览高度断言稳定）。
-- 测试：`web/src/lib/rules/format.test.ts` 增加 `sourceDescription` 断言（默认四源关键词、`ipsum`/`local`/历史源、未知源返回 `null`）。新增 E2E `web/e2e/specs/rule-source-labels.spec.ts`（2 个用例，`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，覆盖一个已禁用源、一个 `auth_key_configured=false`/`needs_auth_key` 源与一个未知自定义源 `custom/rules`）：设置页规则源列表与规则页规则源表均显示四条默认源说明，禁用/未配置源仍显示，未知源行可见且不渲染 `[data-rule-source-description]` 或兜底说明；在 1920×1080 与 720×900 视口及深/浅主题断言无页面横向溢出、行/面板不溢出。E2E spec 文件数由 13 变为 14（合并 #22 的 `topbar-search.spec.ts` 后共 15）。
-- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个；合并 #22 后 15 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个；合并 #22 后 15 个）、本文件。
+- 测试：`web/src/lib/rules/format.test.ts` 增加 `sourceDescription` 断言（默认四源关键词、`ipsum`/`local`/历史源、未知源返回 `null`）。新增 E2E `web/e2e/specs/rule-source-labels.spec.ts`（2 个用例，`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，覆盖一个已禁用源、一个 `auth_key_configured=false`/`needs_auth_key` 源与一个未知自定义源 `custom/rules`）：设置页规则源列表与规则页规则源表均显示四条默认源说明，禁用/未配置源仍显示，未知源行可见且不渲染 `[data-rule-source-description]` 或兜底说明；在 1920×1080 与 720×900 视口及深/浅主题断言无页面横向溢出、行/面板不溢出。E2E spec 文件数由 13 变为 14（合并 #22 的 `topbar-search.spec.ts` 后共 15，合并 #23 的 `overview-timeline.spec.ts` 后共 16）。
+- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个；合并 #22 后 15 个，合并 #23 后 16 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个；合并 #22 后 15 个，合并 #23 后 16 个）、本文件。
 
 ### WebUI 顶部导航（2026-12-20）
 
@@ -222,7 +222,8 @@
   320×640 已登录场景跑完整 skip-link 流程；并复核既有 spec。E2E spec 总数由
   11 变为 12（与 #19 的 `overview-card-height.spec.ts` 合计 13；#21 的
   `rule-source-labels.spec.ts` 后 14；单行顶栏改造新增 `topbar-search.spec.ts`
-  后 15 个 spec、合并后 E2E 43 passed）。文档同步
+  后 15 个 spec、合并后 E2E 43 passed；总览时间分布条合并后 spec 共 16 个、
+  最终 E2E 51 passed、Vitest 57 文件 / 675 用例）。文档同步
   `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`（E2E 清单）、
   `docs/USER.md`、`docs/PLAN.md`、`CONTEXT.md` 与本文件。
 
