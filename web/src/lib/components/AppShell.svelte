@@ -8,6 +8,7 @@
 	import { logoutSession, sessionStore } from '$lib/auth/session';
 	import { isNavActive, navItems, type NavHref } from '$lib/nav';
 	import { parseSearchQuery } from '$lib/traffic/search';
+	import AppFooter from './AppFooter.svelte';
 	import ThemeToggle from './ThemeToggle.svelte';
 
 	let { children } = $props();
@@ -136,7 +137,8 @@
 		try {
 			await logoutSession();
 			// On success the session store becomes anonymous and the root
-			// layout guard navigates to /login.
+			// layout guard navigates to /login, except on the public /about
+			// route where the anonymous frame stays in place.
 		} catch (error) {
 			logoutError = '退出失败，请重试';
 			logoutErrorDetail = describeApiError(error);
@@ -389,17 +391,5 @@
 	>
 		{@render children()}
 	</main>
-	<footer
-		class="break-words border-t border-line bg-surface px-3 py-2 text-[11px] leading-relaxed text-ink-4 sm:px-4"
-	>
-		<p class="font-medium text-ink-3">SENTINEL P3 · WebUI</p>
-		<p>
-			GeoIP 数据署名（按部署所选数据库）：MaxMind GeoLite2 需账号并遵守 GeoLite2 EULA，署名
-			“This product includes GeoLite Data created by MaxMind, available from
-			https://www.maxmind.com”；DB-IP Lite 为 CC BY 4.0，需展示
-			<a class="underline hover:text-ink-2" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>。
-			规则源许可：ET Open 为 BSD/GPLv2 混合；abuse.ch SSLBL cert 为 CC0-1.0，
-			URLhaus/ThreatFox 按 abuse.ch Terms of Use（公平使用，商业使用可能需订阅）。
-		</p>
-	</footer>
+	<AppFooter />
 </div>
