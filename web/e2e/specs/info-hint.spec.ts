@@ -22,8 +22,8 @@ const SYNCED_STATUS = {
 };
 
 const CONFIG_HELP =
-	'更改先保存为草稿（PATCH /api/v1/settings），再到“应用与版本”页应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
-const SERVER_HELP = '主机名、IPv4 或 IPv6 地址（不允许方括号、端口或 %zone）。';
+	'更改先保存为草稿，再到“应用与版本”页应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
+const SERVER_HELP = '主机名、IPv4 或 IPv6 地址（不允许方括号、端口或区域标识）。';
 
 const THEMES = ['dark', 'light'] as const;
 const SHOT_VIEWPORTS = [
@@ -90,7 +90,7 @@ async function openNtpTab(page: Page, base: string): Promise<Locator> {
 	await mockApis(page, base);
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const panel = page.getByTestId('ntp-panel');
 	await expect(panel).toBeVisible();

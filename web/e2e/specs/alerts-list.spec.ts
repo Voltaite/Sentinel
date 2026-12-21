@@ -36,14 +36,14 @@ function duplicateAlert(
 const XL_COLUMNS = [
 	'时间',
 	'级别',
-	'签名',
+	'规则签名',
 	'告警次数',
 	'源 → 目的',
 	'协议',
-	'确认状态'
+	'处置状态'
 ];
 
-const MD_COLUMNS = ['时间', '级别', '签名', '告警次数', '源 → 目的', '确认状态'];
+const MD_COLUMNS = ['时间', '级别', '规则签名', '告警次数', '源 → 目的', '处置状态'];
 
 function alertRow(page: Page, endpointText: string) {
 	return page
@@ -91,11 +91,11 @@ test('alert list shows count and persisted triage status columns with fixed noti
 
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await page.goto(`${base}/alerts`);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 
 	const signatureInput = page
 		.locator('label')
-		.filter({ hasText: '签名 ID' })
+		.filter({ hasText: '规则编号' })
 		.locator('input')
 		.first();
 	const filteredResponse = page.waitForResponse(
@@ -119,7 +119,7 @@ test('alert list shows count and persisted triage status columns with fixed noti
 	const countHeader = header.locator('[data-column="count"]');
 	await expect(countHeader).toHaveAttribute('title', /不含端口与协议/);
 	await expect(countHeader).toHaveAttribute('title', /不受其他筛选影响/);
-	await expect(countHeader).toHaveAttribute('aria-label', /同一源 IP 与目的 IP 的告警条数/);
+	await expect(countHeader).toHaveAttribute('aria-label', /同一来源 IP 与目标 IP 的告警条数/);
 	await expect(countHeader).toHaveAttribute('aria-label', /不含端口与协议/);
 
 	const rowA = alertRow(page, '10.0.0.41:443');
@@ -184,7 +184,7 @@ test('alert list shows count and persisted triage status columns with fixed noti
 	expect(persistedB?.triage_status).toBe('open');
 	expect(persistedB?.alert_count).toBe(2);
 
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await expect(rows).toHaveCount(2);
 	await expect(rowA.locator('[data-column="status"]')).toHaveText('已确认');
 	await expect(rowB.locator('[data-column="status"]')).toHaveText('待处理');

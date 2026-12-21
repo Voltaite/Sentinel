@@ -55,9 +55,9 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page.getByText('待处理告警').first()).toBeVisible();
 	await expect(page.getByRole('heading', { name: '告警趋势' })).toBeVisible();
 
-	await clickNav(page, '告警 Triage');
+	await clickNav(page, '告警处置');
 	await expect(page).toHaveURL(/\/alerts$/);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	await expect(
 		page.locator('main li button').filter({ hasText: HIGH_ALERT.signature })
@@ -90,14 +90,16 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh })).toHaveCount(1);
 
 	await page.reload();
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	expect(new URL(page.url()).searchParams.get('severity')).toBe('1');
 	expect(new URL(page.url()).searchParams.get('event_type')).toBe('network_attack');
 	await expect(
 		page.locator('label').filter({ hasText: '事件类型' }).locator('input').first()
 	).toHaveValue('network_attack');
-	const severityFilterSection = page.locator('section').filter({ hasText: '严重级别' });
+	const severityFilterSection = page
+		.locator('section')
+		.filter({ has: page.getByRole('heading', { name: '筛选', exact: true }) });
 	await expect(severityFilterSection.locator('button[aria-pressed="true"]')).toHaveText('严重');
 
 	await clickNav(page, '总览');
@@ -105,7 +107,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
 	await page.goBack();
 	await expect(page).toHaveURL(/\/alerts\?.*severity=1.*event_type=network_attack/);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	await expect(page.getByText('已加载 1 条')).toBeVisible();
 	expect(new URL(page.url()).searchParams.get('event_type')).toBe('network_attack');
@@ -119,7 +121,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	let drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	await expect(drawer.getByText(RELATED_ALERT.signatureZh).first()).toBeVisible();
 	await expect(drawer.getByText('尝试获取管理员权限').first()).toBeVisible();
-	await expect(drawer.getByText(/流 1234567890123456789/).first()).toBeVisible();
+	await expect(drawer.getByText(/流记录 1234567890123456789/).first()).toBeVisible();
 	await expect(
 		drawer.getByText(/流 已关闭（发往服务器 1200 字节，发往客户端 3400 字节）/)
 	).toBeVisible();
@@ -165,7 +167,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 
 	// --- 5. PCAP download (19-digit flow_id string, real bytes) ---
 	await expect(drawer.getByText(/1234567890123456789/).first()).toBeVisible();
-	const downloadButton = drawer.getByRole('button', { name: '下载 PCAP' });
+	const downloadButton = drawer.getByRole('button', { name: '下载抓包文件' });
 	await expect(downloadButton).toBeVisible();
 	const [download] = await Promise.all([page.waitForEvent('download'), downloadButton.click()]);
 	expect(download.suggestedFilename()).toBe(`${HIGH_ALERT.flowId}.pcap.zst`);
@@ -203,15 +205,15 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page.getByRole('heading', { name: '告警级别分布' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '攻击关系' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: 'Top 签名' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '高频规则签名' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Top 威胁来源' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Top 受害目标' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '流量与协议' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '应用层信号' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Top 目的端口' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '规则与情报源' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '传感器与摄取健康' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '规则与规则源' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '传感器与采集健康' })).toBeVisible();
 	await expect(page.getByText('待处理告警').first()).toBeVisible();
 	await expect(page.getByText('总告警').first()).toBeVisible();
 	await expect(page.getByText('高危告警').first()).toBeVisible();
@@ -409,13 +411,13 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 				url.searchParams.get('signature_id') === String(HIGH_ALERT.signatureId)
 			);
 		}),
-		page.locator(`button[title^="按签名 ID ${HIGH_ALERT.signatureId} 筛选"]`).click()
+		page.locator(`button[title^="按规则编号 ${HIGH_ALERT.signatureId} 筛选"]`).click()
 	]);
 	expect(dashSignature.status()).toBe(200);
 	await expect.poll(() => searchParam(page, 'signature_id')).toBe(
 		String(HIGH_ALERT.signatureId)
 	);
-	await expect(filterBar.getByText(`签名 ID：${HIGH_ALERT.signatureId}`)).toBeVisible();
+	await expect(filterBar.getByText(`规则编号：${HIGH_ALERT.signatureId}`)).toBeVisible();
 	await resetToOverview();
 
 	// Top destination port row writes dst_port only.
@@ -433,7 +435,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	expect(dashPort.status()).toBe(200);
 	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
 	await expect(searchParam(page, 'dst_ip')).toBeNull();
-	await expect(filterBar.getByText(`目标端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
+	await expect(filterBar.getByText(`目的端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
 	await resetToOverview();
 
 	// Top target row writes dst_ip + dst_port.
@@ -454,7 +456,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
 	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
 	await expect(filterBar.getByText(`目标 IP：${HIGH_ALERT.dstIp}`)).toBeVisible();
-	await expect(filterBar.getByText(`目标端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
+	await expect(filterBar.getByText(`目的端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
 
 	// Filtered URL survives browser back/forward when leaving for /alerts via
 	// the carry-filters link and returning.
@@ -462,7 +464,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page).toHaveURL(/\/alerts\?/);
 	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
 	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	await page.goBack();
@@ -471,13 +473,13 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect.poll(() => searchParam(page, 'dst_port')).toBe(String(HIGH_ALERT.dstPort));
 	await expect(filterBar).toBeVisible();
 	await expect(filterBar.getByText(`目标 IP：${HIGH_ALERT.dstIp}`)).toBeVisible();
-	await expect(filterBar.getByText(`目标端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
+	await expect(filterBar.getByText(`目的端口：${HIGH_ALERT.dstPort}`)).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
 
 	await page.goForward();
 	await expect(page).toHaveURL(/\/alerts\?/);
 	await expect.poll(() => searchParam(page, 'dst_ip')).toBe(HIGH_ALERT.dstIp);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	await page.goBack();
@@ -497,7 +499,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 		.click();
 	await expect(page).toHaveURL(/\/alerts\?/);
 	await expect.poll(() => searchParam(page, 'alert_id')).toBe(HIGH_ALERT.alertId);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	const deepDrawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(deepDrawer).toBeVisible();
 	await expect(deepDrawer.getByRole('heading', { name: HIGH_ALERT.signatureZh })).toBeVisible();
@@ -508,7 +510,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await clickNav(page, '设置');
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill(SYSLOG_HOST_A);
@@ -518,7 +520,8 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	const applyV1 = await applySettingsFromBanner(page);
 	expect(applyV1.version).toBe(1);
 	expect(applyV1.status).toBe('applied');
-	await expect(page.getByText(/版本 v1 · applied/)).toBeVisible();
+	await expect(page.getByText(/版本 v1 · 已应用/)).toBeVisible();
+	await expect(page.locator('[data-config-key]')).toHaveCount(0);
 
 	const settingsV1 = await fetchJson(page, `${base}/api/v1/settings`);
 	expect(settingsV1.applied_version).toBe(1);
@@ -558,6 +561,9 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page.getByRole('heading', { name: '版本 v1 详情' })).toBeVisible();
 	await expect(page.getByText('版本差异（相对其上一已应用版本）')).toBeVisible();
 	await expect(page.getByText(new RegExp(SYSLOG_HOST_A.replaceAll('.', '\\.'))).first()).toBeVisible();
+	await expect(versionsSection.getByText('Syslog 配置').first()).toBeVisible();
+	await expect(page.getByText(/syslog\.host/)).toHaveCount(0);
+	await expect(page.getByText(/syslog\.json/)).toHaveCount(0);
 	await page.getByRole('button', { name: '关闭详情' }).click();
 
 	// Second version, then roll back to v1.
@@ -568,7 +574,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	const applyV2 = await applySettingsFromBanner(page);
 	expect(applyV2.version).toBe(2);
 	expect(applyV2.status).toBe('applied');
-	await expect(page.getByText(/版本 v2 · applied/)).toBeVisible();
+	await expect(page.getByText(/版本 v2 · 已应用/)).toBeVisible();
 	const settingsV2 = await fetchJson(page, `${base}/api/v1/settings`);
 	expect(settingsV2.applied_version).toBe(2);
 	expect(settingsV2.syslog_host).toBe(SYSLOG_HOST_B);
@@ -599,7 +605,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	expect(rollbackBody.version).toBe(3);
 	expect(rollbackBody.status).toBe('applied');
 	expect(rollbackBody.source_version).toBe(1);
-	await expect(page.getByText(/版本 v3 · applied/)).toBeVisible();
+	await expect(page.getByText(/版本 v3 · 已应用/)).toBeVisible();
 	await expect(page.getByText('回滚来源 v1').first()).toBeVisible();
 
 	const settingsV3 = await fetchJson(page, `${base}/api/v1/settings`);
@@ -616,24 +622,25 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 		has: page.getByRole('heading', { name: '审计日志' })
 	});
 	await expect(auditSection.getByRole('heading', { name: '审计日志' })).toBeVisible();
-	await expect(auditSection.getByText(/已加载 \d+ 条/)).toBeVisible();
+	await expect(auditSection.getByText(/已加载 \d+ 条/).first()).toBeVisible();
+	await expect(auditSection.getByText('操作者用户 ID', { exact: true })).toBeVisible();
 
-	const actionInput = auditSection.locator('input[placeholder="例如 settings.apply"]');
-	await actionInput.fill('settings.apply');
+	const actionInput = auditSection.locator('input[placeholder="例如 应用配置"]');
+	await actionInput.fill('应用配置');
 	const [auditApplyResponse] = await Promise.all([
 		page.waitForResponse((res) => res.url().includes('/api/v1/audit') && res.url().includes('action=settings.apply')),
 		auditSection.getByRole('button', { name: '查询' }).click()
 	]);
 	expect(auditApplyResponse.status()).toBe(200);
-	await expect(auditSection.getByText(/settings\.apply/).first()).toBeVisible();
+	await expect(auditSection.locator('li').filter({ hasText: '应用配置' }).first()).toBeVisible();
 
-	await actionInput.fill('settings.rollback');
+	await actionInput.fill('回滚配置');
 	const [auditRollbackResponse] = await Promise.all([
 		page.waitForResponse((res) => res.url().includes('/api/v1/audit') && res.url().includes('action=settings.rollback')),
 		auditSection.getByRole('button', { name: '查询' }).click()
 	]);
 	expect(auditRollbackResponse.status()).toBe(200);
-	await expect(auditSection.getByText(/settings\.rollback/).first()).toBeVisible();
+	await expect(auditSection.locator('li').filter({ hasText: '回滚配置' }).first()).toBeVisible();
 
 	const auditApi = await fetchJson(page, `${base}/api/v1/audit?action=settings.apply&limit=20`);
 	const auditItems = auditApi.items as { action: string }[];

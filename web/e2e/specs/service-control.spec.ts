@@ -23,15 +23,15 @@ test('admin sees service control dialogs and can cancel them without side effect
 	await loginAs(page, base, state.admin.username, state.admin.password);
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 
 	const panel = page.getByTestId('service-control-panel');
 	await expect(panel).toBeVisible();
 	await expect(panel.getByRole('heading', { name: '服务控制' })).toBeVisible();
 	const restartButton = page.getByTestId('restart-sentinel-button');
-	const reloadButton = page.getByTestId('reload-suricata-button');
+	const reloadButton = page.getByTestId('reload-rules-button');
 	await expect(restartButton).toHaveText('重启 Sentinel 服务');
-	await expect(reloadButton).toHaveText('重载 Suricata 规则');
+	await expect(reloadButton).toHaveText('重载检测规则');
 	await expect(restartButton).toBeEnabled();
 	await expect(reloadButton).toBeEnabled();
 
@@ -39,12 +39,12 @@ test('admin sees service control dialogs and can cancel them without side effect
 	await restartButton.click();
 	let restartDialog = page.getByRole('alertdialog', { name: '确认重启 Sentinel 服务' });
 	await expect(restartDialog).toBeVisible();
-	await expect(restartDialog).toContainText('WebUI 与 API 会短暂中断');
+	await expect(restartDialog).toContainText('页面与数据请求会短暂中断');
 	await expect(restartDialog).toContainText('通常数秒，最长可能接近 90 秒或更久');
-	await expect(restartDialog).toContainText('Suricata 继续抓包');
+	await expect(restartDialog).toContainText('检测引擎继续抓包');
 	await expect(restartDialog).toContainText('配置、规则与数据不变');
 	await expect(restartDialog).toContainText('已应用并标记「待重启」的设置会在服务恢复后生效');
-	await expect(restartDialog).toContainText('不会重新加载 Suricata 主配置');
+	await expect(restartDialog).toContainText('不会重新加载检测引擎主配置');
 	await restartDialog.getByRole('button', { name: '取消', exact: true }).click();
 	await expect(restartDialog).toHaveCount(0);
 	await expect(restartButton).toBeFocused();
@@ -59,11 +59,11 @@ test('admin sees service control dialogs and can cancel them without side effect
 
 	// Reload dialog: open, assert the caveats, cancel.
 	await reloadButton.click();
-	const reloadDialog = page.getByRole('alertdialog', { name: '确认重载 Suricata 规则' });
+	const reloadDialog = page.getByRole('alertdialog', { name: '确认重载检测规则' });
 	await expect(reloadDialog).toBeVisible();
 	await expect(reloadDialog).toContainText('重新加载当前规则集');
 	await expect(reloadDialog).toContainText('不中断抓包，也不重启 Sentinel 服务');
-	await expect(reloadDialog).toContainText('不会重新读取 Suricata 主配置');
+	await expect(reloadDialog).toContainText('不会重新读取检测引擎主配置');
 	await reloadDialog.getByRole('button', { name: '取消', exact: true }).click();
 	await expect(reloadDialog).toHaveCount(0);
 	await expect(reloadButton).toBeFocused();
@@ -79,5 +79,5 @@ test('viewer cannot see service control on the settings page', async ({ page }) 
 	await expect(page.getByRole('heading', { name: '仅管理员可访问配置管理' })).toBeVisible();
 	await expect(page.getByTestId('service-control-panel')).toHaveCount(0);
 	await expect(page.getByTestId('restart-sentinel-button')).toHaveCount(0);
-	await expect(page.getByTestId('reload-suricata-button')).toHaveCount(0);
+	await expect(page.getByTestId('reload-rules-button')).toHaveCount(0);
 });

@@ -11,7 +11,7 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 	await expect(page.getByText('只读', { exact: true })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	await expect(
-		page.getByText(/当前账号为只读（viewer），可查看告警与下载 PCAP，但不能确认、关闭、备注或创建抑制规则。/)
+		page.getByText(/当前账号为只读账号，可查看告警与下载 PCAP，但不能确认、关闭、备注或创建抑制规则。/)
 	).toBeVisible();
 
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
@@ -26,9 +26,9 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '仅管理员可访问配置管理' })).toBeVisible();
 	await expect(
-		page.getByText(/当前账号为只读（viewer），仅管理员（admin）可访问配置管理与审计日志。/)
+		page.getByText(/当前账号为只读，仅管理员可访问配置管理与审计日志。/)
 	).toBeVisible();
-	await expect(page.getByRole('button', { name: '保存草稿（PATCH）' })).toHaveCount(0);
+	await expect(page.getByRole('button', { name: '保存草稿' })).toHaveCount(0);
 	const denied = await page.request.get(`${base}/api/v1/settings`);
 	expect(denied.status()).toBe(403);
 });
@@ -61,7 +61,7 @@ test('analyst can triage alerts but cannot open settings', async ({ page }) => {
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '仅管理员可访问配置管理' })).toBeVisible();
 	await expect(
-		page.getByText(/当前账号为分析员（analyst），仅管理员（admin）可访问配置管理与审计日志。/)
+		page.getByText(/当前账号为分析员，仅管理员可访问配置管理与审计日志。/)
 	).toBeVisible();
 	const denied = await page.request.get(`${base}/api/v1/settings`);
 	expect(denied.status()).toBe(403);

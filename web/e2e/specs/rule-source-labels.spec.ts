@@ -1,13 +1,13 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 
-import { ruleSourceRow, selectSettingsGroup } from '../flows';
+import { ruleSourceDisplayName, ruleSourceRow, selectSettingsGroup } from '../flows';
 import { readState } from '../state';
 
 const DESCRIPTIONS: Record<string, string> = {
-	'et/open': 'Emerging Threats 开源 Suricata 规则集（通用威胁与攻击规则）',
-	'abuse.ch/sslbl-cert': 'abuse.ch SSLBL 恶意 TLS 证书黑名单（按证书指纹拦截）',
-	'abuse.ch/threatfox': 'abuse.ch ThreatFox 恶意软件 IOC 库（IP / 域名 / URL 等威胁指标）',
-	'abuse.ch/urlhaus': 'abuse.ch URLhaus 恶意 URL 规则（HTTP 精确 URL 匹配）'
+	'et/open': '覆盖常见攻击与恶意行为的通用检测规则',
+	'abuse.ch/sslbl-cert': '按 TLS 证书指纹拦截已知恶意证书',
+	'abuse.ch/threatfox': '按 IP、域名、URL 等指标识别恶意软件活动',
+	'abuse.ch/urlhaus': '精确匹配并拦截恶意 URL'
 };
 
 const UNKNOWN_SOURCE = {
@@ -205,7 +205,7 @@ test('settings rule sources show Chinese descriptions for all default sources, i
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 	await selectSettingsGroup(page, '规则调度');
 	await expect(page.getByRole('list', { name: '规则源列表' })).toBeVisible();
 
@@ -220,10 +220,17 @@ test('settings rule sources show Chinese descriptions for all default sources, i
 			for (const source of KNOWN_SOURCES) {
 				const row = ruleSourceRow(page, source.name);
 				await expect(row).toBeVisible();
+				await expect(row).toContainText(ruleSourceDisplayName(source.name));
 				await expect(
 					row.getByText(DESCRIPTIONS[source.name], { exact: true }),
 					`${context}: description for ${source.name}`
 				).toBeVisible();
+				await expect(row, `${context}: raw source key ${source.name} must stay hidden`).not.toContainText(
+					source.name
+				);
+				await expect(row, `${context}: upstream URL for ${source.name} must stay hidden`).not.toContainText(
+					source.url
+				);
 				await assertFits(row, `${context}/${source.name}`);
 			}
 			const unknownRow = ruleSourceRow(page, UNKNOWN_SOURCE.name);
@@ -241,7 +248,7 @@ test('settings rule sources show Chinese descriptions for all default sources, i
 				ruleSourceRow(page, 'abuse.ch/threatfox').getByText('未配置', { exact: true })
 			).toBeVisible();
 			await expect(
-				ruleSourceRow(page, 'abuse.ch/threatfox').getByText('需要 Auth-Key', { exact: true })
+				ruleSourceRow(page, 'abuse.ch/threatfox').getByText('需要访问密钥', { exact: true })
 			).toBeVisible();
 			await expect(
 				ruleSourceRow(page, 'abuse.ch/urlhaus').getByText('已禁用', { exact: true })
@@ -275,12 +282,22 @@ test('rules page source table shows Chinese descriptions and stays inside the vi
 			await assertFits(panel, `${context}/panel`);
 
 			for (const source of KNOWN_SOURCES) {
-				const row = panel.getByRole('listitem').filter({ hasText: source.name }).first();
+				const displayName = ruleSourceDisplayName(source.name);
+				const row = panel.getByRole('listitem').filter({ hasText: displayName }).first();
 				await expect(row).toBeVisible();
+				await expect(row).toContainText(displayName);
 				await expect(
 					row.getByText(DESCRIPTIONS[source.name], { exact: true }),
 					`${context}: description for ${source.name}`
 				).toBeVisible();
+				await expect(row, `${context}: raw source key ${source.name} must stay hidden`).not.toContainText(
+					source.name
+				);
+				await expect(row, `${context}: upstream URL for ${source.name} must stay hidden`).not.toContainText(
+					source.url
+				);
+				const aboutLink = row.getByRole('link', { name: '关于与许可' });
+				await expect(aboutLink).toHaveAttribute('href', '/about');
 				await assertFits(row, `${context}/${source.name}`);
 			}
 			const unknownRow = panel
@@ -297,11 +314,19 @@ test('rules page source table shows Chinese descriptions and stays inside the vi
 			}
 			await expect(unknownRow).not.toContainText(/未知|无法识别|暂无说明/);
 			await assertFits(unknownRow, `${context}/${UNKNOWN_SOURCE.name}`);
+			const threatFoxRow = panel
+				.getByRole('listitem')
+				.filter({ hasText: ruleSourceDisplayName('abuse.ch/threatfox') })
+				.first();
+			await expect(threatFoxRow).toContainText('需要访问密钥');
+			await expect(threatFoxRow).toContainText(
+				'需要配置访问密钥，请前往 设置 → 规则调度 配置并保存应用。'
+			);
 			await expect(
-				panel.getByRole('listitem').filter({ hasText: 'abuse.ch/threatfox' }).first()
-			).toContainText('需要 Auth-Key');
-			await expect(
-				panel.getByRole('listitem').filter({ hasText: 'abuse.ch/urlhaus' }).first()
+				panel
+					.getByRole('listitem')
+					.filter({ hasText: ruleSourceDisplayName('abuse.ch/urlhaus') })
+					.first()
 			).toContainText('已禁用');
 		}
 	}

@@ -770,7 +770,7 @@ test('all-zero data and timeline-less filtered view render safe empty states', a
 	await expect(summary).toContainText('无流量');
 	await expect(summary).not.toContainText('暂无时间分布数据');
 	await expect(buttons.first()).toHaveAttribute('aria-label', /告警 0 条/);
-	await expect(buttons.first()).toHaveAttribute('aria-label', /0 条流/);
+	await expect(buttons.first()).toHaveAttribute('aria-label', /0 条流记录/);
 	await expect(buttons.first()).toHaveAttribute('aria-label', /北京时间/);
 
 	// Buttons still exist for zero buckets and expose zero-valued tooltips.
@@ -778,12 +778,12 @@ test('all-zero data and timeline-less filtered view render safe empty states', a
 	const tooltip = page.locator('[data-testid="overview-timeline-tooltip"]');
 	await expect(tooltip).toBeVisible();
 	await expect(tooltip).toContainText(/告警总数：\s*0/);
-	await expect(tooltip).toContainText(/高危 sev1：\s*0/);
-	await expect(tooltip).toContainText(/中危 sev2：\s*0/);
-	await expect(tooltip).toContainText(/低危 sev3：\s*0/);
-	await expect(tooltip).toContainText(/信息 sev4：\s*0/);
+	await expect(tooltip).toContainText(/高危：\s*0/);
+	await expect(tooltip).toContainText(/中危：\s*0/);
+	await expect(tooltip).toContainText(/低危：\s*0/);
+	await expect(tooltip).toContainText(/信息：\s*0/);
 	await expect(tooltip).toContainText('0 B');
-	await expect(tooltip).toContainText('0 条流');
+	await expect(tooltip).toContainText('0 条流记录');
 	await page.keyboard.press('Escape');
 	await expect(tooltip).toHaveCount(0);
 
@@ -852,7 +852,7 @@ test('tooltip, keyboard focus, Escape and screen-reader summary follow the bucke
 	}
 	await expect(buttons.nth(17)).toHaveAttribute(
 		'aria-label',
-		'12-21 01:00 – 12-21 02:00（北京时间）：告警 120 条（高危 60，中危 30，低危 20，信息 10）；流量 5.0 MiB（5,000 条流）'
+		'12-21 01:00 – 12-21 02:00（北京时间）：告警 120 条（高危 60，中危 30，低危 20，信息 10）；流量 5.0 MiB（5,000 条流记录）'
 	);
 
 	// Hover shows the tooltip with Beijing range, four severities, bytes and flows.
@@ -870,16 +870,16 @@ test('tooltip, keyboard focus, Escape and screen-reader summary follow the bucke
 	await expect(tooltip).toContainText('12-21 01:00 – 12-21 02:00（北京时间）');
 	await expect(tooltip).toContainText('告警总数：');
 	await expect(tooltip).toContainText('120');
-	await expect(tooltip).toContainText('高危 sev1：');
+	await expect(tooltip).toContainText('高危：');
 	await expect(tooltip).toContainText('60');
-	await expect(tooltip).toContainText('中危 sev2：');
+	await expect(tooltip).toContainText('中危：');
 	await expect(tooltip).toContainText('30');
-	await expect(tooltip).toContainText('低危 sev3：');
+	await expect(tooltip).toContainText('低危：');
 	await expect(tooltip).toContainText('20');
-	await expect(tooltip).toContainText('信息 sev4：');
+	await expect(tooltip).toContainText('信息：');
 	await expect(tooltip).toContainText('10');
 	await expect(tooltip).toContainText('5.0 MiB');
-	await expect(tooltip).toContainText('5,000 条流');
+	await expect(tooltip).toContainText('5,000 条流记录');
 	await expect(activeBand).toBeVisible();
 	const bandWidth = Number(await activeBand.getAttribute('width'));
 	expect(bandWidth).toBeGreaterThan(0);
@@ -1013,8 +1013,8 @@ test('tooltip, keyboard focus, Escape and screen-reader summary follow the bucke
 	await expect(summary).toContainText('时间分布（北京时间）：窗口内告警 145 条');
 	await expect(summary).toContainText('窗口内告警 145 条');
 	await expect(summary).toContainText('峰值在 12-21 01:00（120 条）');
-	await expect(summary).toContainText('6,001 条流');
-	await expect(summary).toContainText('峰值在 12-21 01:00（5,000 条流）');
+	await expect(summary).toContainText('6,001 条流记录');
+	await expect(summary).toContainText('峰值在 12-21 01:00（5,000 条流记录）');
 	await expect(root).toContainText('12-20 08:00');
 	await expect(root).toContainText('12-21 08:00');
 });
@@ -1032,7 +1032,7 @@ test('unknown severities render a neutral other segment and tooltip row', async 
 	await expect(bars.nth(9)).toHaveAttribute('data-total', '2');
 	await expect(buttons.nth(5)).toHaveAttribute(
 		'aria-label',
-		'12-20 13:00 – 12-20 14:00（北京时间）：告警 5 条（高危 1，中危 1，低危 0，信息 0，其他级别 3）；流量 2.0 KiB（4 条流）'
+		'12-20 13:00 – 12-20 14:00（北京时间）：告警 5 条（高危 1，中危 1，低危 0，信息 0，其他级别 3）；流量 2.0 KiB（4 条流记录）'
 	);
 	await expect(buttons.nth(9)).toHaveAttribute('aria-label', /其他级别 2/);
 
@@ -1073,7 +1073,7 @@ test('unknown severities render a neutral other segment and tooltip row', async 
 	await expect(tooltip).toContainText('其他级别');
 	await expect(tooltip).toContainText(/其他级别：\s*3/);
 	await expect(tooltip).toContainText('2.0 KiB');
-	await expect(tooltip).toContainText('4 条流');
+	await expect(tooltip).toContainText('4 条流记录');
 	const summary = root.locator('[data-testid="overview-timeline-summary"]');
 	await expect(summary).toContainText('时间分布（北京时间）：窗口内告警 7 条');
 	await expect(summary).toContainText('峰值在 12-20 13:00（5 条）');

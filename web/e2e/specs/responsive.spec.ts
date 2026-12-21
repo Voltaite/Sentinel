@@ -24,7 +24,7 @@ const PAGES = [
 async function waitPageReady(page: Page, pagePath: string): Promise<void> {
 	switch (pagePath) {
 		case '/alerts':
-			await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 			await expect(
 				page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh }).first()
 			).toBeVisible();
@@ -37,7 +37,7 @@ async function waitPageReady(page: Page, pagePath: string): Promise<void> {
 			break;
 		case '/settings':
 			await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-			await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+			await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 			break;
 		case '/rules':
 			await expect(page.getByRole('heading', { name: '规则管理' })).toBeVisible();

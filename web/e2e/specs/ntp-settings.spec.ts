@@ -113,7 +113,7 @@ test('NTP tab: defaults, list editing, validation and PATCH draft payload', asyn
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const panel = page.getByTestId('ntp-panel');
 	await expect(panel).toBeVisible();
@@ -270,13 +270,13 @@ test('NTP status card, degraded message, push errors and resync', async ({ page 
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const card = page.getByTestId('ntp-status-card');
 	await expect(card).toBeVisible();
 
 	await expect(card.getByTestId('ntp-status-badge')).toContainText('已同步');
-	await expect(card.getByTestId('ntp-status-service')).toContainText('systemd-timesyncd');
+	await expect(card.getByTestId('ntp-status-service')).toContainText('主机时间同步服务');
 	await expect(card.getByTestId('ntp-status-server')).toContainText('ntp.aliyun.com');
 	await expect(card.getByTestId('ntp-status-server')).toContainText('203.0.113.10');
 	await expect(card.getByTestId('ntp-status-offset')).toHaveText('+52.094 ms');
@@ -291,7 +291,7 @@ test('NTP status card, degraded message, push errors and resync', async ({ page 
 	await page.getByTestId('ntp-refresh-button').click();
 	await expect(card.getByTestId('ntp-status-badge')).toContainText('服务不可用');
 	await expect(card.getByTestId('ntp-status-message')).toContainText(
-		'主机上没有可管理的 NTP 同步服务'
+		'主机上没有可管理的时间同步服务'
 	);
 	expect(statusRequests).toBeGreaterThan(requestsBeforeRefresh);
 
@@ -310,7 +310,7 @@ test('NTP status card, degraded message, push errors and resync', async ({ page 
 	await expect(dialog).toBeVisible();
 	await dialog.getByTestId('ntp-dialog-confirm').click();
 	await expect(dialog.getByTestId('ntp-dialog-error')).toContainText(
-		'主机上没有可管理的 NTP 同步服务'
+		'主机上没有可管理的时间同步服务'
 	);
 	expect(applyRequests).toBe(1);
 	await dialog.getByTestId('ntp-dialog-cancel').click();

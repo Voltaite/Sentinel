@@ -19,7 +19,7 @@ export async function loginAs(
 	await page.locator('#password').fill(password);
 	await page.getByRole('button', { name: '登录', exact: true }).click();
 	await expect(page).toHaveURL(/\/alerts(?:\?.*)?$/);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 }
 
 export async function clickNav(page: Page, label: string): Promise<void> {
@@ -54,27 +54,42 @@ export async function selectSettingsTab(page: Page, label: string): Promise<void
 }
 
 export function syslogHostInput(page: Page) {
-	return page.locator('label').filter({ hasText: 'syslog.host' }).locator('input').first();
+	return page.getByTestId('setting-syslog-host').locator('input').first();
+}
+
+const RULE_SOURCE_DISPLAY_NAMES: Record<string, string> = {
+	'et/open': '通用威胁检测规则',
+	'abuse.ch/sslbl-cert': '恶意证书指纹规则',
+	'abuse.ch/threatfox': '恶意软件情报规则',
+	'abuse.ch/urlhaus': '恶意 URL 拦截规则',
+	ipsum: '恶意扫描 IP 规则',
+	local: '本地自定义规则',
+	'abuse.ch/feodotracker': '僵尸网络 C2 规则（历史兼容）',
+	'abuse.ch/sslbl-ja3': '恶意 TLS 指纹规则（历史兼容）'
+};
+
+/** Customer-facing name for a configured rule source key. */
+export function ruleSourceDisplayName(name: string): string {
+	return RULE_SOURCE_DISPLAY_NAMES[name] ?? name;
 }
 
 export function ruleSourceRow(page: Page, name: string) {
 	return page
-		.getByRole('list', { name: '规则源列表' })
-		.getByRole('listitem')
-		.filter({ hasText: name })
+		.getByTestId('rule-source-row')
+		.filter({ hasText: ruleSourceDisplayName(name) })
 		.first();
 }
 
 export function ruleSourceAuthKeyInput(page: Page, name: string) {
-	return page.getByLabel(`规则源 ${name} Auth-Key`);
+	return ruleSourceRow(page, name).getByTestId(/^rule-source-credential-\d+$/);
 }
 
 export function ruleSourceClearCheckbox(page: Page, name: string) {
-	return ruleSourceRow(page, name).getByLabel(`清除规则源 ${name} 的 Auth-Key`);
+	return ruleSourceRow(page, name).getByTestId(/^rule-source-clear-\d+$/);
 }
 
 export async function saveSettingsDraft(page: Page): Promise<void> {
-	const button = page.getByRole('button', { name: '保存草稿（PATCH）' });
+	const button = page.getByRole('button', { name: '保存草稿', exact: true });
 	await expect(button).toBeEnabled();
 	const [response] = await Promise.all([
 		page.waitForResponse(
@@ -88,7 +103,7 @@ export async function saveSettingsDraft(page: Page): Promise<void> {
 }
 
 export async function applySettingsFromBanner(page: Page): Promise<Record<string, unknown>> {
-	const button = page.getByRole('button', { name: /应用配置（POST \/settings\/apply）/ });
+	const button = page.getByRole('button', { name: '应用配置', exact: true });
 	await expect(button).toBeVisible();
 	const [response] = await Promise.all([
 		page.waitForResponse(
