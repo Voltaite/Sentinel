@@ -82,7 +82,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `https://urlhaus.abuse.ch/downloads/rules/`、`/downloads/suricata/` 自
   2026-10-21 起返回 HTTP 410，旧 ThreatFox `/downloads/` 也 410；abuse.ch 所有
   v2 文件导出要求 Auth-Key 放在 URL 路径中（`/v2/files/exports/{auth_key}/{file}`），
-  默认规则源改用 `{auth_key}` 模板并由“设置 → 规则调度”write-only 配置 Auth-Key。
+  默认规则源改用 `{auth_key}` 模板，并在“设置 → 规则调度”的“规则源访问密钥”中 write-only 配置。
   默认列表已调整为 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、
   `abuse.ch/urlhaus`（均 enabled）；`abuse.ch/feodotracker` 数据集为空（官方 FAQ
   说明已空，CSV 头 2026-03-04 仅 5 条）与 `abuse.ch/sslbl-ja3`（ja3_fingerprints
@@ -120,7 +120,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   更新，空 payload 或全部行畸形仍视为失败并回退 last good。带 `{auth_key}` 的源
   未配置 Auth-Key 时合法：单个源更新时跳过（状态 `needs_auth_key`，不发请求，
   不计该源连续失败、不触发该源失败告警，不用 last good 回退），需在“设置 →
-  规则调度”的“规则源 Auth-Key”配置后 apply 并重启 `sentinel serve`
+  规则调度”的“规则源访问密钥”配置后 apply 并重启 Sentinel 服务
   （`rules.sources` 非热更新）。迁移注意项：旧显式配置若写了
   `rules.check_timeout_ms = 120000`，需改为 `900000` 或删键取新默认（15 分钟）；
   若配置中只有占位符源且都未配置 Auth-Key（无 key 源被移除/禁用），整轮更新会
@@ -132,7 +132,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     失败（可按需调高）；ThreatFox/URLhaus 真实 38 MB/58 MB 文件无有效 key 未实测；
     SSLBL rules 滞后疑点保持“未核实”。
 - **规避**：在 <https://auth.abuse.ch/> 免费注册 Auth-Key 并在“设置 → 规则调度”
-  的“规则源 Auth-Key”配置；旧 URLhaus 410 地址必须替换；旧配置若把 key 直接写进
+  的“规则源访问密钥”配置；旧 URLhaus 410 地址必须替换；旧配置若把 key 直接写进
   URL（无 `{auth_key}` 占位符），展示/清洗会在 URL 的 path/query 内把已配置 key
   字面值替换为 `***`（带 `{auth_key}` 模板的 URL 原样保留，不做字面遮盖），应
   迁移到 `{auth_key}` 模板。显式
@@ -145,7 +145,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `ip-list` 源（配置校验会拒绝；也不要让其他格式源或本地规则占用
   `908000000..=908999999`，否则更新时 SID 冲突检查会 fatal）。
 - **后续阶段**：默认源、许可、`needs_auth_key` 行为与 v2 URL 模板已在代码/配置/
-  UI/`THIRD_PARTY.md`/`deploy/rules/LICENSES.md` 记录；商业使用/订阅策略与
+  `THIRD_PARTY.md`/`deploy/rules/LICENSES.md` 记录；客户主界面规则源行以功能化中文名展示并链接 `/about` 许可与署名入口，不展示上游 URL 与品牌许可长摘要，真实上游与许可事实保留在 `/about` 与许可文档；商业使用/订阅策略与
   SSLBL rules 滞后原因仍待用户/上游确认，必要时更新 PLAN 决策记录（P5 不改
   `docs/PLAN.md`）。
 
@@ -322,7 +322,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 ### 3.6 WebUI 服务控制 helper 的部署与边界（限制/未验证）
 
-- **现状**：WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮与 NTP 状态/
+- **现状**：WebUI 管理员「重启 Sentinel」「重载检测规则」按钮与 NTP 状态/
   下发/重新同步（设置页“时间同步”标签页与 `/api/v1/system/ntp/*`）依赖
   `sentinel-control.socket`（`/run/sentinel-control/control.sock`，
   `sentinel:sentinel-capture 0600`，仅 `sentinel` 可连）、
@@ -379,11 +379,11 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   sentinel-control.socket`）。安装/卸载不自动写主机 NTP 配置；首次需显式下发或
   修改/确认后 apply。
 - **开放模式**：显式设置 `[auth].require_auth=false` 时匿名身份按 `effective_role=admin`
-  处理，同样可触发重启 Sentinel / 重载 Suricata 规则 / NTP 下发与重新同步，与既有
+  处理，同样可触发重启 Sentinel / 重载检测规则 / NTP 下发与重新同步，与既有
   设置/用户管理写操作一致；这只用于本地开发/显式降级，生产部署应保持认证开启。
 - **功能边界**：重启会中断当前 HTTP/SSE 连接并清空进程内限速/任务/操作记录；
   PCAP 目录/模式、bootstrap 配置与 Suricata 主配置变更仍需重启对应服务，重载
-  Suricata 规则不会重新读取 Suricata 主配置。仓库内 `suricata.config_path` 默认
+  检测规则不会重新读取检测引擎主配置。仓库内 `suricata.config_path` 默认
   未指向实际部署的 `/etc/suricata/sentinel-suricata.yaml`，该历史问题本次未解决，
   文案与按钮不承诺校验/重读主配置。控制通道只覆盖上述六个固定动作，不提供任意
   unit 控制或命令执行。NTP 只支持 `chrony` 与 `systemd-timesyncd`（优先 chrony
@@ -462,9 +462,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   或从页面直接下载 PCAP。
 - **规避**：全文检索用告警页或按具体字段精确筛选；PCAP 下载仍从告警详情/时间线
   或 `GET /api/v1/pcap/{flow_id}`；`/alerts` 无 `flow_id` 查询参数，流/事件行跳
-  告警按源/目标 IP、目标端口与传感器过滤。
-- **剩余限制**：统一检索 `IP:端口` 语义为目标 IP+目标端口、`IP>端口` 为源 IP+
-  目标端口，IPv6 带端口需写 `[地址]:端口`，单标签主机名（如 `localhost`）不识别
+  告警按来源 IP、目标 IP、目的端口与传感器过滤。
+- **剩余限制**：统一检索 `IP:端口` 语义为目标 IP+目的端口、`IP>端口` 为来源 IP+
+  目的端口，IPv6 带端口需写 `[地址]:端口`，单标签主机名（如 `localhost`）不识别
   为域名；`proto`/`app_proto` 精确匹配且区分大小写、各限 64 UTF-8 字节，`domain`
   大小写不敏感、限 253 UTF-8 字节；空 `from`/`to`/`sensor_id` 与 `/alerts` 一致
   视为未设置（省略不发），其他筛选空原始 token 进入错误态；`cursor`/`limit` 不
@@ -556,17 +556,17 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 ### 4.3 传感器页契约缺口与未消费新字段（延期）
 
-- **更新（流影切片 7）**：`GET /api/v1/sensor` 新增 `pcap_policy`（有效 PCAP 模式、
-  ring/flows 占用与预算、留存/水位配置），WebUI `/sensor` 已展示该区块与 ring
-  留存删除计数；`pcap` 计数器仍只在服务运行时非 null。
+- **更新（流影切片 7）**：`GET /api/v1/sensor` 新增 `pcap_policy`（有效抓包模式、
+  抓包缓存/流记录占用与预算、留存/水位配置），WebUI `/sensor` 已展示该区块与抓包
+  缓存留存删除计数；`pcap` 计数器仍只在服务运行时非 null。
 
-- **现状**：P4 S2 已在后端 `/api/v1/sensor`/`sensor status` 补齐窗口 pps、EVE
+- **现状**：P4 S2 已在后端 `/api/v1/sensor`/`sensor status` 补齐窗口 pps、事件
   延迟、`last_event_at`、接口 up/down、data/flows 磁盘、规则摘要、活跃告警、
-  ClickHouse parts/磁盘等；WebUI `/sensor` 尚未消费这些新字段，仍展示累计计数
+  数据存储 parts/磁盘等；WebUI `/sensor` 尚未消费这些新字段，仍展示累计计数
   推算的“平均包速率”等。`bandwidth_bps` 与 flow/stream memcap 仍明确标注
   `not_collected`（无数据源）；`/api/v1/sensor` 的 u64 计数器按 JSON number 传输，
   超过 2^53 浏览器会丢精度；空/无效时间统一显示“—”。
-- **影响**：页面能看到整体健康与累计/spool 状态，但看不到新的窗口 pps/延迟/磁盘/
+- **影响**：页面能看到整体健康与累计/待写入缓存状态，但看不到新的窗口 pps/延迟/磁盘/
   规则/告警摘要；超大 u64 计数可能精度不足。
 - **规避**：用 `sentinel sensor status --json`（CLI 用字符串/原值输出）或直接
   `GET /api/v1/sensor` 查看完整字段；生产避免依赖页面超大计数器精度。
@@ -596,7 +596,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     最大 180 天且绝对范围 1970-01-01T00:00:00Z..2100-01-01T00:00:00Z），`days` 与
     `from`/`to` 不可同时使用，非法 400；返回资产基本信息、有效窗口、各表 `retention`、
     告警统计（总数、按严重级别、按方向源/目标、按事件类型最多 50 个、Top 10
-    签名、Top 10 目标端口、Top 10 目标地址、最近 20 条告警）与事件统计
+    规则签名、Top 10 目的端口、Top 10 目标地址、最近 20 条告警）与事件统计
     （flows/dns/tls/http 总数及源/目标方向）。**口径**：
     - 告警只按资产名称精确匹配 ClickHouse `alerts.src_asset` / `alerts.dst_asset`；
       资产组用于返回与跳转链接（`/alerts?asset_group=`，按目标资产所属组、可能含
@@ -680,7 +680,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     脱敏 `raw`、处置状态含备注、相关四组、时间线、PCAP 元数据）；查看权限与
     `GET /alerts/{id}` 相同（viewer 可读，按读权限），成功写 `alert.export` 审计；
     轻量只读 `GET /api/v1/alerts/{alert_id}/raw` 返回脱敏 raw（写 `alert.raw`
-    审计），抽屉“查看原始 EVE”使用该接口而非完整导出；脱敏对 JSON/query/header
+    审计），抽屉“查看原始告警记录”使用该接口而非完整导出；脱敏对 JSON/query/header
     键按规范化 token 匹配（支持 `-`/`_`/token 拆分/camelCase、`x-api-key`/
     `api-key`/`access_key`/`client_key`/任意 `*_key`/`-key`、`key`/`session`
     精确键、`password/passwd/pwd/pass/passphrase/auth/authentication/token/
@@ -700,10 +700,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     的计数口径与实测见 `CONTEXT.md` 文末）；
   - triage 状态仍按 `alert_id` 单键存储，不同 sensor 上相同 `alert_id` 共享
     同一持久状态（既有语义）；
-  - 告警详情不返回原始 EVE 行/原始扩展 JSON（抽屉通过 `/raw` 按需读取脱敏
-    原始 EVE），详情本身仅展示 API 告警对象；
-  - 关联分组只有同流（仅 `flow_id`，不含 `community_id`）、同五元组、同源 IP、
-    同目标 IP（不分端口）四组，无同手法（签名/tag/MITRE technique）分组，每组
+  - 告警详情不返回原始告警记录行/原始扩展 JSON（抽屉通过 `/raw` 按需读取脱敏
+    原始告警记录），详情本身仅展示 API 告警对象；
+  - 关联分组只有同流记录（仅 `flow_id`，`community_id` 以流关联标识展示但不参与分组）、同五元组、同源地址、同目标地址（不分端口）四组，无同手法（规则签名/tag/MITRE technique）分组，每组
     上限 200（PLAN 写 50）；导出报告复用同一逻辑并受同样上限；
   - 抑制列表与 PCAP 列表只取前 50 条（抑制有截断提示，PCAP 无加载更多）；导出报告
     PCAP 元数据最多 100 条并带 `truncated`；抑制列表不标记告警是否被抑制；
@@ -719,8 +718,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   窗口旧数据不可得，同组其他资产告警不混入；画像每个请求并发跑 7 条告警聚合与
   4 条事件查询，64 网段仍有有界绑定成本；状态筛选极大状态集时 `/alerts` 单请求
   扫描/超时有界、`/timeseries` 状态筛选窗口内 10 万行上限；不属于 180 天保留
-  窗口的告警不能批量处置；脱敏不解码不透明 payload；详情原始数据不如 EVE 完整
-  （原始 EVE 走 `/raw` 与导出）；客户端实时匹配与后端资产表动态匹配可能有细小
+  窗口的告警不能批量处置；脱敏不解码不透明 payload；详情原始数据不如原始告警记录完整
+  （原始告警记录走 `/raw` 与导出）；客户端实时匹配与后端资产表动态匹配可能有细小
   差异。
 - **规避**：用 API 分页/筛选参数、时间窗口与敏感字段状态筛选缩小查询；大列表用
   自定义 from/to 或缩小时间窗（缓解无时间窗告警次数聚合成本）；关联/抑制/PCAP
@@ -729,7 +728,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `/alerts?asset_name=`（不拆逗号），组范围请走 `/alerts?asset_group=`；历史过期
   告警如需处置需先确认其仍在 ClickHouse 保留窗口内。
 - **后续阶段**：后续按需补抑制/PCAP 分页、资产画像图表/自定义 from-to UI/更多
-  Top 指标与同手法关联、更完整的原始 EVE 展示（当前随导出/`/raw` 接口提供）；
+  Top 指标与同手法关联、更完整的原始告警记录展示（当前随导出/`/raw` 接口提供）；
   告警次数的默认时间窗、预聚合/物化视图或缓存优化尚未实现。（非 P5 阻塞项）。
 
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
@@ -824,7 +823,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 - **现状**：
   - 设置页版本历史无翻页、单次最多 `limit=500`；导入 TOML 字节数本地按 trim 后
-    估算（后端校验原始请求体）；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态
+    估算（后端校验原始请求体）；PATCH 不包含规则源增删改（仅规则源访问密钥三态
     字段 `rule_source_auth_keys`），GET 不返回 bootstrap 字段；
     本地校验只是前置提示，后端配置校验是最终裁决；
   - `svelte-check` 保留 `AlertDrawer.svelte` 的 2 个 `state_referenced_locally`
@@ -840,10 +839,12 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     token/对比度/色板/打印调色板/motion 测试、`web/src/lib/overview/*`
     纯函数/图表/请求测试；此前隔离远端 `pnpm test` 真实输出为
     **51 文件 / 587 tests**（原 44 / 530），最终全量门禁由 `scripts/ci.sh`
-    验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段），本文件不预记
-    通过数字。`DashboardFilterBar` 已删除；
+    验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段）；最终门禁：Vitest
+    **59 个测试文件 / 731 个用例**全部通过，Playwright E2E **19 个 spec / 72 passed**
+    （含 `no-upstream-names.spec.ts`，断言关键页面不出现开源名，排除 `/about` 与
+    页脚合规区）。`DashboardFilterBar` 已删除；
     E2E 断言已更新（当时 10 个 spec，新增 `theme.spec.ts`；后续加入
-    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts` 与 `about-license.spec.ts` 后当前 17 个；`auth-flow` 增加
+    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`about-license.spec.ts` 与 `no-upstream-names.spec.ts` 后当前 19 个；最终 Vitest 59 个测试文件 / 731 个用例、Playwright 19 个 spec / 72 passed；`auth-flow` 增加
     1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
     完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
     clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
@@ -879,7 +880,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `tests/overview.rs` ignored 真 ClickHouse 用例（`traffic.trend` 同网格、
     零填充、对齐/非对齐桶、`[from, to)` 半开边界与按桶求和）。E2E 新增
     `web/e2e/specs/overview-timeline.spec.ts`（8 个常规用例 + 1 个受
-    `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例），`web/e2e/specs/` 共 16 个
+    `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例），`web/e2e/specs/` 当时共 16 个
     spec；隔离远端全量 `scripts/ci.sh e2e` Playwright 51 passed（约 1.9m；新增 8 +
     既有 15 spec 43 无回归），`pnpm -C web lint`、`pnpm -C web build` 通过；8 张真实
     截图已生成到 `/tmp/opencode/overview-timeline-bars/`（tooltip 图已目视确认
@@ -1038,7 +1039,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   计 `syslog_dropped`、发送失败计 `syslog_send_failures`；已确认/已关闭 triage
   状态不过滤外发（抑制过滤已实现但不看 triage 状态）。抑制扩展为
   `src_ip`/`dst_ip`/`cidr`/`port`/`domain` 与周/时段/跨午夜时间窗（按 `rules.timezone`，
-  默认 UTC，跨午夜后半夜按窗口开始日算星期；域名为 raw EVE DNS query/TLS SNI/
+  默认 UTC，跨午夜后半夜按窗口开始日算星期；域名为原始告警记录 DNS query/TLS SNI/
   HTTP Host 精确匹配、不支持通配符、无域名不命中）；抑制只过滤 syslog 外发，
   不改变告警入库/列表/总览/SSE，列表不标记 suppressed；唯一键仍为
   `(match_type, match_value)`，时间窗字段随旧库升级默认每天/全天；切片 6 说明见
@@ -1204,13 +1205,13 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 |---|---|---|
 | 密钥非 keyring（文件存储 `secrets/active`） | 保留并加固：目录 0700/文件 0600、pending→active、备份含 active、不在 SQLite/diff/日志；文档说明不做的理由 | 后续阶段（headless 无 session bus、credential 只读不可作主存储；P5 未改） |
 | 流量/事件页面 UI 未做 | 后续切片已新增 `/flows`、`/events` 与顶部统一检索，后端补齐筛选参数与 OpenAPI | 已处置（§4.1 仅余限制） |
-| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 流影切片 3 新增只读 `/rules/effectiveness`、`/rules/versions`、`/rules/versions/{version}`、`/rules/versions/{version}/diff` 与 `/rules` 有效性/版本历史页签；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可展示、URLhaus 许可口径）；规则源 `format` 只读字段已暴露到 API/OpenAPI/UI | 版本历史/逐条 diff/有效性已落地，源类型已收敛；本地覆盖读写/游标分页/新页签提交的 E2E 仍延期（§4.2） |
-| 传感器页契约缺口（瞬时 pps/带宽/EVE 延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/EVE 延迟/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
-| 资产与告警筛选（q 忽略/triage 状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏 raw EVE）；切片 5 补 `GET /assets` keyset 分页/搜索与 `GET /assets/{id}/profile` 资产画像（告警按名称聚合，事件按网段 IP 关联）；`q`（告警列表）仍忽略、关联仍四组/200 上限、抑制/PCAP 仍无分页 | 部分处置，其余仍延期（§4.4） |
+| 规则页契约缺口（版本历史/逐条 diff/本地覆盖/源类型） | 流影切片 3 新增只读 `/rules/effectiveness`、`/rules/versions`、`/rules/versions/{version}`、`/rules/versions/{version}/diff` 与 `/rules` 有效性/版本历史页签；P4 补了安全/可观测（规则失败告警、`rule_reload_failed`、源许可归集到 `/about` 与许可文档展示、URLhaus 许可口径）；规则源 `format` 只读字段已暴露到 API/OpenAPI/UI | 版本历史/逐条 diff/有效性已落地，源类型已收敛；本地覆盖读写/游标分页/新页签提交的 E2E 仍延期（§4.2） |
+| 传感器页契约缺口（瞬时 pps/带宽/事件延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/事件延迟（`eve_lag_ms`）/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
+| 资产与告警筛选（q 忽略/处置状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏原始告警记录）；切片 5 补 `GET /assets` keyset 分页/搜索与 `GET /assets/{id}/profile` 资产画像（告警按名称聚合，事件按网段 IP 关联）；`q`（告警列表）仍忽略、关联仍四组/200 上限、抑制/PCAP 仍无分页 | 部分处置，其余仍延期（§4.4） |
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 17 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts` 与 `about-license.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 19 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`about-license.spec.ts` 与 `no-upstream-names.spec.ts`；最终 Vitest 59 个测试文件 / 731 个用例、Playwright 19 个 spec / 72 passed），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 

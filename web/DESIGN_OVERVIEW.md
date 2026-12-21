@@ -9,7 +9,7 @@
 - **目标**：`/dashboard` 去掉整块筛选/搜索面板，变成登录后第一眼的「总览」；12 个数据模块（含 KPI）由真实接口供数；视觉升级为科幻监听控制台，零圆角、中文、可访问、无外部依赖。
 - **主推视觉方向（最终实现）**：A「深色甲板 / Signal Deck」与 B「浅色仪器台」不再二选一，而是全站双主题的两个端点：默认深色主题下总览即 A（由全局语义 token 提供），切换到浅色主题即 B（保留原浅色面板 + 仪表化细节）。总览不再使用固定黑块或局部主题；全站其它页面随同一套 token 适配。
 - **数据方案**：新增一个只读聚合端点 `GET /api/v1/overview?window=1h|24h|7d`（告警级别分布、Top 签名、Top 端口、流量/协议、DNS/TLS/HTTP、最近高危、Sankey 等），前端并行拉现有 `/api/v1/rules`、`/api/v1/sensor`；带筛选参数的旧链接继续走现有 `/api/v1/dashboard`，筛选视图不丢失。
-- **路由**：`/`、登录成功默认跳转、`DEFAULT_LANDING` 三处改为 `/dashboard`；导航「统计」改名「总览」并排第一；告警 Triage 功能与测试钩子不动。
+- **路由**：`/`、登录成功默认跳转、`DEFAULT_LANDING` 三处改为 `/dashboard`；导航「统计」改名「总览」并排第一；告警处置功能与测试钩子不动。
 - **代价**：已由用户确认纳入全站双主题（默认深色），`DESIGN_SCIFI.md` 原「禁止暗黑/主题切换器」禁令已解除并改为「双主题 + 克制的发光/渐变」；E2E 对筛选控件、页标题、默认落地页的断言已同步更新（见 §17）；7 天窗口查 `flows`/`dns`/`tls`/`http` 原始表的成本由窗口枚举、LIMIT、30s 缓存与共享超时控制。
 
 ## 1. 需求理解
@@ -17,8 +17,8 @@
 | 项 | 内容 |
 |---|---|
 | 目标 | `/dashboard` 成为登录后默认落地页「总览」；无筛选面板；12 个模块有真实数据支撑；控制台质感的深色/仪表化视觉 |
-| 验收 | 1440/1080/720 无横向溢出；中文与北京时间；对比度与键盘可达；空态/稀疏数据不露馅；告警 Triage 页面与钩子不动；旧 `/dashboard?...` 分享链接与点击下钻仍可用 |
-| 不做 | 不改告警 Triage 的功能与测试钩子；不引入新框架、外链字体、CDN；不改 ClickHouse schema 与写入链路（`flows_1m` 留作后续）；**已变更**：原定「不做全局主题切换器/暗黑模式开关」在实施中改为全站双主题（默认深色 + 切换 + 持久化，见 §17）；本文设计期不涉及代码，实施已落地到分支 |
+| 验收 | 1440/1080/720 无横向溢出；中文与北京时间；对比度与键盘可达；空态/稀疏数据不露馅；告警处置页面与钩子不动；旧 `/dashboard?...` 分享链接与点击下钻仍可用 |
+| 不做 | 不改告警处置的功能与测试钩子；不引入新框架、外链字体、CDN；不改 ClickHouse schema 与写入链路（`flows_1m` 留作后续）；**已变更**：原定「不做全局主题切换器/暗黑模式开关」在实施中改为全站双主题（默认深色 + 切换 + 持久化，见 §17）；本文设计期不涉及代码，实施已落地到分支 |
 
 ## 2. 现状事实（调研结论）
 
@@ -28,7 +28,7 @@
 - `/dashboard` 现有顺序：页头「统计驾驶舱」+「在告警页查看当前筛选」+ 刷新 → `DashboardFilterBar`（严重级别、事件类型、传感器、资产、签名 ID、源/目标 IP、端口、资产组、时间预设、起止时间）→ 有效窗口条 → 4 KPI（`DashboardWorkbench.svelte:18` 类名链 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4`，4 个直接子卡）→ Sankey → 趋势 + 事件类型环图 → 事件类型表 → Top 来源/目标 → 最近事件。
 - `/dashboard` 与 `/alerts` 共用 14 个 URL 参数（`q,from,to,sensor_id,signature_id,severity,event_type,asset,asset_name,src_ip,dst_ip,dst_port,asset_group,status`，`web/src/lib/alerts/filters.ts:9-24`；dashboard 组装请求时丢弃 `status`，`web/src/lib/dashboard/params.ts:47-56`）。筛选写回 URL，可分享、可前进后退（`auth-flow.spec.ts:266-287`）。
 - 指向 `/dashboard` 的内部入口只有导航栏（`nav.ts:20`），不带参数；带参数的 `/dashboard` URL 来自本页写回或分享。离开 `/dashboard` 的出口是「在告警页查看当前筛选」→ `/alerts?...`（`links.ts:48-61`）与最近事件行 `alert_id`。资产画像等跳的是 `/alerts`，不是 `/dashboard`。
-- 默认落地页是 `/alerts`，三处硬编码：`web/src/routes/+page.svelte:7`、`web/src/routes/+layout.svelte:35-39`、`web/src/lib/auth/login.ts:4`（`DEFAULT_LANDING='/alerts'`）。导航顺序 8 项：告警 Triage / 统计 / 流量 / 事件 / 规则 / 资产 / 传感器 / 设置（`nav.ts:18-27`）。
+- 默认落地页是 `/alerts`，三处硬编码：`web/src/routes/+page.svelte:7`、`web/src/routes/+layout.svelte:35-39`、`web/src/lib/auth/login.ts:4`（`DEFAULT_LANDING='/alerts'`）。导航顺序 8 项：告警处置 / 统计 / 流量 / 事件 / 规则 / 资产 / 传感器 / 设置（`nav.ts:18-27`）。
 - 视觉（设计期现状，已变更）：单主题浅色，无 `dark:`/`data-theme`/`prefers-color-scheme`（后实施为全站双主题：默认深色 + 浅色，见 §17）；`DESIGN_SCIFI.md` 原禁止暗黑/发光/扫描线/渐变（已改写为双主题 + 克制发光）、把 KPI 网格类名链列为不可改测试契约；无全局网格背景类（登录页有内联 SVG 网格）。
 - 既有可复用：`EChart.svelte`（动态加载 ECharts、SVG 渲染、ResizeObserver）、`DashboardSankey/Trend/...`、`AlertTimeseries`、`SensorStat`、`assets/profile.ts`、`alerts/stream.ts`（SSE 新告警）、`utils/format.ts`（北京时间）。
 
@@ -45,7 +45,7 @@
 ### 3.1 页头（去掉筛选面板后）
 - 标题：`h1` 改为「总览」，副标「被动监听态势」；不再叫「统计驾驶舱」。
 - 时间范围一行：`北京时间 2026-12-20 09:00 — 10:00`（随窗口变化），下面一条带数据的时间分布条（由原刻度条升级而来）：上层告警堆叠小柱（y 0..22）、中层流量细柱（y 24..30）、下层时间刻度轴（y 32..40），窗口左右端点时间分别显示在条的两端。
-- 状态 LED 组（来自 `/api/v1/sensor` 与 overview 窗口）：采集 正常/异常、EVE 延迟、最新事件时间（北京时间）、入库队列。
+- 状态 LED 组（来自 `/api/v1/sensor` 与 overview 窗口）：采集 正常/异常、事件延迟、最新事件时间（北京时间）、入库队列。
 - 右侧：窗口分段控件「1 小时 / 24 小时 / 7 天」（`window=1h|24h|7d`，默认 `24h`）、「刷新」按钮、「自动 60s」状态；筛选视图时多一个「在告警页查看当前筛选」按钮。
 - 原筛选面板的删除不改变页面里的点击下钻：点事件类型/排行/端口/图表节点仍会把对应告警筛选参数写进 URL，进入筛选视图（见 3.3 与第 5 节）。
 
@@ -65,7 +65,7 @@
 | # | 模块 | 内容 | 数据来源 | 空态/稀疏态 | 刷新 |
 |---|---|---|---|---|---|
 | 1 | KPI 四联 | 待处理告警 / 总告警 / 高危告警 / 处置进度（保留 4 直接子卡与网格类名链，含占比/环比小字） | overview.alerts（workbench 同口径）或 dashboard.workbench | 显示 0 +「窗口内无告警」 | 同页面 |
-| 2 | 告警趋势 | 按级别堆叠柱（sev1–4），1h 用 5 分钟桶、24h 小时桶、7d 天桶；配总量/高危参考线 | overview.alerts.trend（扩展为按级别；桶宽复用 dashboard 白名单算法） | 空网格 +「窗口内没有告警，监听运行中」 | 同上 |
+| 2 | 告警趋势 | 按严重级别堆叠柱（1–4），1h 用 5 分钟桶、24h 小时桶、7d 天桶；配总量/高危参考线 | overview.alerts.trend（扩展为按级别；桶宽复用 dashboard 白名单算法） | 空网格 +「窗口内没有告警，监听运行中」 | 同上 |
 | 3 | 告警级别分布 + 处置状态 | 高危/中危/低危/信息 4 行：LED、数量、占比、细条；下方待处理/已确认/已关闭/误报分段细条 | overview.alerts.severity_distribution、status_counts | 4 行 0 暗显 | 同上 |
 | 4 | 攻击关系 Sankey | 源 IP → 事件类型 → 目标 IP:端口 → 资产组（Top 100 关系，沿用现有逻辑与截断提示） | overview.alerts.sankey（复用现有 SQL） | 占位网格 + 说明 | 同上 |
 | 5 | 事件类型分布 | Top 5 事件类型：数量、占比条、高危数、环比；「其他」合并 | overview.alerts.top_event_types（复用 dashboard.event_types，加 LIMIT/前 N） | 「暂无事件」 | 同上 |
@@ -76,8 +76,8 @@
 | 10 | 应用层信号 | DNS / TLS / HTTP：事件数 + 各 Top 3 域名 / SNI / Host | overview.events（新增：3 表 `count()` + 分组 Top） | 0 与「未采集到记录」 | 同上 |
 | 11 | Top 目的端口 | 告警目的端口 Top 5 横条（端口、次数、占比）；点击带 `dst_port` 下钻 | overview.alerts.top_ports（新增：`alerts` 按 `dest_port` 聚合） | 「暂无端口数据」 | 同上 |
 | 12 | 最近高危告警 | 最近 6–10 条 `severity=1` 告警：北京时间、级别点、签名（中文/英文）、源→目标:端口、事件类型、状态；点击打开详情抽屉/跳告警页（沿用最近事件行行为） | overview.alerts.recent_high（新增：`WHERE severity=1 ORDER BY ts DESC LIMIT 10`） | 「窗口内没有高危告警」 | 同上 |
-| 13 | 规则与情报源 | 当前规则版本、规则数、各源 LED 状态与规则数、最近更新、连续失败、下次调度 | 现有 `GET /api/v1/rules`（不查 ClickHouse，成本低） | 未加载过规则版本时「尚未加载规则」 | 并行请求，独立失败可重试 |
-| 14 | 传感器与摄取健康 | 接口状态、捕获 pps、内核丢包、EVE 延迟、入库队列、最新事件时间、存储；一条近 60 分钟延迟/丢包 sparkline | 现有 `GET /api/v1/sensor`（10s 粒度 `sensor_stats`，丢包/延迟真实字段；**不展示 CPU/内存/带宽**，因为表里没有） | 传感器离线时红色 LED 与原因 | 并行请求，独立失败可重试 |
+| 13 | 规则与规则源 | 当前规则版本、规则数、各源 LED 状态与规则数、最近更新、连续失败、下次调度 | 现有 `GET /api/v1/rules`（不查 ClickHouse，成本低） | 未加载过规则版本时「尚未加载规则」 | 并行请求，独立失败可重试 |
+| 14 | 传感器与采集健康 | 接口状态、捕获 pps、内核丢包、事件延迟、入库队列、最新事件时间、存储；一条近 60 分钟延迟/丢包 sparkline | 现有 `GET /api/v1/sensor`（10s 粒度 `sensor_stats`，丢包/延迟真实字段；**不展示 CPU/内存/带宽**，因为表里没有） | 传感器离线时红色 LED 与原因 | 并行请求，独立失败可重试 |
 
 模块 2–12 来自 overview 端点；13–14 来自现有接口。没有真实来源的指标（CPU、内存、带宽、资产风险分）不画。**注**：上表 Top 5、最近高危 6–10 条、传感器 sparkline 为设计稿；最终实现为 Top 10（事件类型/Top 签名/Top 来源/Top 目标/Top 端口/Top 协议 12 条）、最近高危最多 10 条且**无 sparkline**（`/api/v1/sensor` 无历史序列），实际模块与字段见 §17。
 
@@ -97,8 +97,8 @@
 |---|---|---|
 | `/` | 跳 `/alerts` | 跳 `/dashboard`（`web/src/routes/+page.svelte`、`+layout.svelte` 两处） |
 | 登录成功默认 | `DEFAULT_LANDING = '/alerts'`（`lib/auth/login.ts:4`） | `'/dashboard'`，`redirectTo` 仍优先 |
-| 导航顺序（8 项不变） | 告警 Triage、统计、流量、事件、规则、资产、传感器、设置 | **总览**（/dashboard，第一）、告警 Triage、流量、事件、规则、资产、传感器、设置 |
-| 告警 Triage | — | 功能、路由、URL 参数、测试钩子不动；它仍是第二项，总览里所有「处置」按钮跳它 |
+| 导航顺序（8 项不变） | 告警处置、统计、流量、事件、规则、资产、传感器、设置 | **总览**（/dashboard，第一）、告警处置、流量、事件、规则、资产、传感器、设置 |
+| 告警处置 | — | 功能、路由、URL 参数、测试钩子不动；它仍是第二项，总览里所有「处置」按钮跳它 |
 | 影响 | — | 书签 `/`、登录后落点变化；E2E `login.test.ts:23-34`、`auth-flow.spec.ts:52`、`open-mode.spec.ts:33`、`flows.ts:21` 与导航点击断言需同步；外部系统若直接访问 `/alerts` 不受影响 |
 
 ## 5. 视觉方向与 token
@@ -151,13 +151,13 @@
 [攻击关系 Sankey 7 | 事件类型分布 5]
 [Top 签名 4 | Top 威胁来源 4 | Top 受害目标 4]
 [流量与协议 5 | 应用层信号 4 | Top 目的端口 3]
-[最近高危告警 8 | 规则与情报源 4]
-[传感器与摄取健康 12：横向读数格 + sparkline]
+[最近高危告警 8 | 规则与规则源 4]
+[传感器与采集健康 12：横向读数格 + sparkline]
 ```
 - 1080（`md`）：KPI 2×2（现有 E2E 断点行为）；其余模块 6/6 或整行重排，保持 2 列，不出现横向滚动。
 - 720：单列；KPI 1 列 4 行（现有 E2E 断言）；顶部导航与品牌同处单行 sticky 顶栏，窄屏在导航容器内 `overflow-x-auto` 横向滚动（不折行、不遮挡内容，页面本身无横向溢出）；图表按容器宽度自适应；表格类若无法压窄则仅其容器内 `overflow-x-auto`，页面本身不得溢出。
 - 加载态：骨架保持现有面板形状（KPI 4 卡骨架沿用同一类名链）；分区加载允许 overview 先出、rules/sensor 后到（各自骨架/重试）。
-- 错误态：overview 503 显示「数据暂不可用，ClickHouse 超时」+ 重试；rules/sensor 各自独立错误条，不拖垮整页。
+- 错误态：overview 503 显示「数据服务暂不可用，请稍后重试」+ 重试；rules/sensor 各自独立错误条，不拖垮整页。
 
 ## 7. 图表与组件选型
 
@@ -170,8 +170,8 @@
 | 流量与协议 | 读数 + 分段细条（DOM），或 ECharts 环图（可选） | 首版 DOM 条，零图表实例开销 |
 | 应用层 DNS/TLS/HTTP | DOM 三栏计数 + Top 列表 | 数字与 Top 域名/SNI/Host |
 | 最近高危告警 | 列表（沿用 `DashboardRecentEvents` 结构与点击行为） | 点击打开抽屉/跳 `/alerts?alert_id=` |
-| 规则与情报源 | DOM 列表 + LED | 数据来自 `/api/v1/rules` |
-| 传感器与摄取健康 | DOM 读数格（参考 `SensorStat`）+ 迷你 sparkline（ECharts 或内联 SVG） | 只用真实字段 |
+| 规则与规则源 | DOM 列表 + LED | 数据来自 `/api/v1/rules` |
+| 传感器与采集健康 | DOM 读数格（参考 `SensorStat`）+ 迷你 sparkline（ECharts 或内联 SVG） | 只用真实字段 |
 | KPI | 现有 `DashboardWorkbench` 改造/新建 `OverviewKpi` | 保留类名链与 4 子卡、保留文案标签 |
 
 ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparkline 可选），其余 DOM；沿用 `EChart` 的按需动态导入与 `ResizeObserver`。
@@ -250,7 +250,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 
 ## 12. 测试影响与调整建议
 
-> 最终结果（2026-12-20）：`DashboardFilterBar` 已删除，原筛选输入框断言改为筛选视图的 chips +「重置筛选」+「在告警页查看当前筛选」；总览标题「总览」、导航「总览」第一、默认落地 `/dashboard`；KPI 网格类名链与 4 直接子卡保留；旧 14 个筛选参数仍兼容。E2E 断言已更新：当时 10 个 spec（新增 `theme.spec.ts`），`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言，`responsive` 覆盖五种视口与 KPI 网格；加入 NTP、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts` 与 `about-license.spec.ts` 后当前共 17 个 spec。完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），本文不预记门禁通过数字。后端新增 `crates/sentinel/tests/overview.rs`（非 ignored：401/400/503、viewer RBAC；ignored：真实 ClickHouse 聚合）并同步 `docs/openapi.json`/`schema.ts`。
+> 最终结果（2026-12-20）：`DashboardFilterBar` 已删除，原筛选输入框断言改为筛选视图的 chips +「重置筛选」+「在告警页查看当前筛选」；总览标题「总览」、导航「总览」第一、默认落地 `/dashboard`；KPI 网格类名链与 4 直接子卡保留；旧 14 个筛选参数仍兼容。E2E 断言已更新：当时 10 个 spec（新增 `theme.spec.ts`），`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言，`responsive` 覆盖五种视口与 KPI 网格；加入 NTP、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`about-license.spec.ts` 与 `no-upstream-names.spec.ts` 后当前共 19 个 spec。完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），本文不预记门禁通过数字。后端新增 `crates/sentinel/tests/overview.rs`（非 ignored：401/400/503、viewer RBAC；ignored：真实 ClickHouse 聚合）并同步 `docs/openapi.json`/`schema.ts`。
 
 | 测试 | 依赖 | 调整 |
 |---|---|---|
@@ -319,33 +319,33 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 - **对比度自动校验**：`web/src/lib/theme/tokens.test.ts` 解析 `app.css`/`app.html`，校验浅/深 token 完整性、只覆盖已知 token、`@media screen` 作用域、色板与 token 对齐、两套 WCAG 对比度阈值（正文/语义文字、填充按钮与 chip hover、级别对徽标底、信号条对表面与 `line` 轨道、`topbar-field-line` 对 `topbar-field`/`topbar`、顶栏文字对 `topbar-field`、浅色顶栏为浅色且与深色不同、`topbar-line` 装饰值等）。该测试**不**校验 `prefers-contrast`/打印样式（打印由 `theme.test.ts` 覆盖）。
 
 ### 17.2 页面模块（最终名称与限制）
-总览模式在页头之外共 14 个模块：12 个来自 `overview`（KPI 四联、趋势、级别分布、Sankey、事件类型、Top 签名、Top 来源、Top 目标、流量协议、应用层、Top 端口、最近高危），2 个来自现有 `/api/v1/rules` 与 `/api/v1/sensor`（规则与情报源、传感器与摄取健康）：
+总览模式在页头之外共 14 个模块：12 个来自 `overview`（KPI 四联、趋势、级别分布、Sankey、事件类型、高频规则签名、Top 来源、Top 目标、流量协议、应用层、Top 端口、最近高危），2 个来自现有 `/api/v1/rules` 与 `/api/v1/sensor`（规则与规则源、传感器与采集健康）：
 - KPI 四联（`OverviewKpi`：待处理告警 / 总告警 / 高危告警 / 处置进度，保留 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4` 与 4 直接子卡）。
-- 告警趋势（`OverviewTrend`：按 sev1–4 堆叠柱，无总量/高危折线参考线；1h 5 分钟桶、24h 小时桶、7d 天桶；若存在未知级别，图下注明「部分告警级别不在 sev1–sev4 内，仅计入总数，未显示在堆叠柱中」，此说明只针对告警趋势图，未知级别在趋势图中**不**单独堆叠；页头时间分布条另将差额堆为「其他级别」段，见 §3.1）。
+- 告警趋势（`OverviewTrend`：按严重级别 1–4 堆叠柱，无总量/高危折线参考线；1h 5 分钟桶、24h 小时桶、7d 天桶；若存在未知级别，图下注明「部分告警的严重级别不在常规范围内，仅计入总数，未显示在堆叠柱中」，此说明只针对告警趋势图，未知级别在趋势图中**不**单独堆叠；页头时间分布条另将差额堆为「其他级别」段，见 §3.1）。
 - 告警级别分布 + 处置状态（`OverviewSeverity`：DOM 实现，四行级别 + 处置四段条；`severityDistributionRows` 对 1–4 之外按 `total - 已知` 追加「未知」行，占比按 total；空窗口只显示四行 0）。
 - 攻击关系（`DashboardSankey` 复用，标题「攻击关系」；卡片内另为 `asset_group` 节点渲染可聚焦 DOM 下钻按钮，`role="group" aria-label="按资产组下钻"`，仅排除合成未分组节点 `group:__ungrouped__`（`isUngroupedSankeyNode`），真实资产组同名「未分组」仍可下钻；键盘可写 `asset_group`。事件类型/来源/目标通过对应排行榜 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）。
 - 事件类型分布（`OverviewEventTypes`，**Top 10**，无“其他”合并/环比）。
-- Top 签名（`OverviewSignatures`，**Top 10**，设计稿 Top 5）。
+- 高频规则签名（`OverviewSignatures`，**Top 10**，设计稿 Top 5）。
 - Top 威胁来源（`OverviewSources`，**Top 10**）。
 - Top 受害目标（`OverviewTargets`，**Top 10**）。
-- 流量与协议（`OverviewTraffic`：flows / 字节 / 包数 + 后端最多 12 条 `(proto, app_proto)`，`overviewProtocolRows` 不截断为 6，标题动态「Top N 协议」；flows=0 显示「未采集到流量记录」，无协议明细显示「暂无协议明细」）。
+- 流量与协议（`OverviewTraffic`：流记录 / 字节 / 包数 + 后端最多 12 条 `(proto, app_proto)`，`overviewProtocolRows` 不截断为 6，标题动态「Top N 协议」；流记录为 0 显示「未采集到流量记录」，无协议明细显示「暂无协议明细」）。
 - 应用层信号（`OverviewAppEvents`：DNS/TLS/HTTP 计数 + 各 Top 3；`count=0` 显示「未采集到记录」，`count>0 && top 为空` 显示「暂无有效域名/SNI/Host」）。
 - Top 目的端口（`OverviewPorts`，**Top 10**）。
 - 最近高危告警（`OverviewRecentHigh`，**最多 10 条** `severity=1`）。
-- 规则与情报源（`OverviewRules`，`/api/v1/rules`）。
-- 传感器与摄取健康（`OverviewSensorHealth`，`/api/v1/sensor`；**无 sparkline**、不展示 CPU/内存/带宽）。
+- 规则与规则源（`OverviewRules`，`/api/v1/rules`）。
+- 传感器与采集健康（`OverviewSensorHealth`，`/api/v1/sensor`；**无 sparkline**、不展示 CPU/内存/带宽）。
 - **总览没有环比列**（`overview` 不返回前一窗口数据）；筛选视图仍保留原 `/api/v1/dashboard` 的环比/对照窗口展示。
 - 页头时间分布条（`OverviewTimeline` + `lib/overview/timeline.ts`）在总览模式展示当前 overview 的告警/流量分布，未知级别以中性色「其他级别」段堆叠在最上层；筛选视图只显示刻度与平基线，自定义 `from`/`to` 时整条隐藏；视觉层次、缩放、tooltip 定位、交互与空态见 §3.1。
 - 空态/稀疏态与错误态按 §10 的设计落地：0 条告警保留页头监听 LED、趋势空网格文案、各 Top 列表「暂无…」；总览加载失败/刷新失败与空态文案区分；切换窗口清空旧数据转错误/骨架，同窗口刷新失败才保留旧数据。
 
 ### 17.3 URL、筛选视图与导航
 - 总览模式：无告警筛选参数（可带 `window=1h|24h|7d`，默认 24h 省略）→ 拉 `/api/v1/overview` + `/api/v1/rules` + `/api/v1/sensor`；切换窗口清空旧窗口数据（不保留旧数据配新预设）。URL 中非法 `window` 前端解析回落 24h，API 侧严格枚举。
-- 筛选视图：带任一旧告警筛选参数（14 个）或非法筛选值 → 复用 `GET /api/v1/dashboard` 与 `params.ts`/`links.ts`；`OverviewFilterBar` 显示中文 chips（可单删；`status=untriaged` chip 显示「未处置」）、「重置筛选」、「在告警页查看当前筛选」；**不复用全局模块**——流量与协议、应用层信号、Top 目的端口、最近高危只在总览显示，条内写明「清除筛选后回到总览」；规则/传感器仍显示。非法筛选沿用错误态并可「清除筛选并重试」。
+- 筛选视图：带任一旧告警筛选参数（14 个）或非法筛选值 → 复用 `GET /api/v1/dashboard` 与 `params.ts`/`links.ts`；`OverviewFilterBar` 显示中文 chips（可单删；`status=untriaged` chip 显示「未处置」）、「重置筛选」、「在告警页查看当前筛选」；**不复用全局模块**——流量与协议、应用层信号、Top 目的端口、最近高危告警只在总览显示，条内写明「清除筛选后回到总览」；规则/传感器仍显示。非法筛选沿用错误态并可「清除筛选并重试」。
 - **筛选视图 window 语义**：URL 无显式 `from/to` 时，当前 `window` 预设从同一时刻起算换算为 RFC 3339 `[from, to]` 发给 `/api/v1/dashboard`（`windowPresetRange`/`buildDashboardWindowQuery`，24h 也显式下发）；在筛选视图内切换窗口会按新预设重新请求（重载 key `dashboardFilterKey` 含 preset 与规范化筛选，含显式 from/to）。URL 显式带 `from`/`to`（任一）时以显式范围为请求窗口（优先于预设），页头隐藏窗口分段并显示「自定义时间范围」徽标（同时隐藏时间轴）；移除「时间范围」chip 后回到预设窗口。
 - 切换窗口/筛选/视图或校验失败时清空旧数据进入错误/骨架，仅同 key 刷新失败保留旧数据并提示；手动刷新/切换窗口/筛选重置 60s 自动刷新倒计时（`autoRefreshResetKey`）。
 - 总览点击事件类型/签名/来源/目标/端口/Sankey 节点或资产组下钻按钮写 URL 进筛选视图（保留当前 `window`）；最近高危行跳 `/alerts?...&alert_id=` 打开详情抽屉。
 - `DashboardFilterBar.svelte` 已删除，不再有筛选输入控件。
-- 导航与单行顶栏：2026-12-20 单行顶栏改造后，sticky 顶部 `<header>` 只有一行不换行容器（`flex min-h-14 items-center gap-1.5 px-2 sm:gap-3 sm:px-4`），左侧品牌（`<md` 仅图标、`md+` 词标、`wide+` 副标题）→ 中间全站唯一 `nav[aria-label="主导航"]`（`flex-1` 同行 `overflow-x-auto`）→ 右侧区（搜索放大镜按钮 → `ThemeToggle` → 开放模式/账号区）。导航 1440/1080 完整显示、更窄在容器内横向滚动、不折行不遮挡内容且无页面级横向溢出（320 同样无页面级溢出）；导航容器 `h-14`、链接不固定 `h-14` 由 `items-stretch` 自适应高度，16×16 图标仅 `wide+` 显示，`pending` 项显示「建设中」。8 项顺序为总览（`/dashboard`）、告警 Triage（`/alerts`）、流量、事件、规则、资产、传感器、设置；当前项 `aria-current="page"`（`isNavActive` 判定：精确路径或嵌套子路径），激活样式为底部 2px `topbar-accent` 信号条 + 半透明 `bg-topbar-line/40` 底 + `font-semibold text-topbar-ink`，非当前 `text-topbar-muted`。原左侧栏 `aside w-48` 与 lg 以下换行导航已删除；不用汉堡折叠菜单（入口始终可见）；`/`、登录成功默认、`DEFAULT_LANDING` 均为 `/dashboard`；品牌链接指向 `/dashboard`（`aria-label="SENTINEL 总览"`）。
+- 导航与单行顶栏：2026-12-20 单行顶栏改造后，sticky 顶部 `<header>` 只有一行不换行容器（`flex min-h-14 items-center gap-1.5 px-2 sm:gap-3 sm:px-4`），左侧品牌（`<md` 仅图标、`md+` 词标、`wide+` 副标题）→ 中间全站唯一 `nav[aria-label="主导航"]`（`flex-1` 同行 `overflow-x-auto`）→ 右侧区（搜索放大镜按钮 → `ThemeToggle` → 开放模式/账号区）。导航 1440/1080 完整显示、更窄在容器内横向滚动、不折行不遮挡内容且无页面级横向溢出（320 同样无页面级溢出）；导航容器 `h-14`、链接不固定 `h-14` 由 `items-stretch` 自适应高度，16×16 图标仅 `wide+` 显示，`pending` 项显示「建设中」。8 项顺序为总览（`/dashboard`）、告警处置（`/alerts`）、流量、事件、规则、资产、传感器、设置；当前项 `aria-current="page"`（`isNavActive` 判定：精确路径或嵌套子路径），激活样式为底部 2px `topbar-accent` 信号条 + 半透明 `bg-topbar-line/40` 底 + `font-semibold text-topbar-ink`，非当前 `text-topbar-muted`。原左侧栏 `aside w-48` 与 lg 以下换行导航已删除；不用汉堡折叠菜单（入口始终可见）；`/`、登录成功默认、`DEFAULT_LANDING` 均为 `/dashboard`；品牌链接指向 `/dashboard`（`aria-label="SENTINEL 总览"`）。
 - 顶栏与可访问性：右侧区顺序为统一检索放大镜按钮 → `ThemeToggle variant="topbar"`（仅顶栏变体文字 `<sm` 隐藏、仅图标；登录页变体所有宽度显示文字）→ 开放模式 badge「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+ 仅 `wide+`（1440）的「账号角色 …」+「退出登录」/「退出中…」；用户名 `<sm` 隐藏（`max-w-24 xl:max-w-32`）。统一检索默认收起，点击按钮（`aria-label="统一检索"`、`aria-expanded`、`aria-controls` 仅展开时指向 `global-search-panel`）后在 header 内展开绝对定位浮层（`absolute inset-x-2 top-full z-40 mt-1 sm:inset-x-auto sm:right-4 sm:w-[28rem]`，`bg-topbar border-topbar-field-line`），内含 `form id="global-search-panel" role="search" aria-label="统一检索"` + `sr-only` label + `#global-search`（`type="search"`，36px）+「检索」/「跳转中…」提交 + 关闭按钮（`aria-label="关闭检索"`）；展开自动聚焦并全选，`Esc` 仅在焦点位于浮层内或触发按钮上时阻止并归还焦点（其他焦点位置只收起、不阻止事件传播，忽略 `isComposing`/`defaultPrevented`）、点击外部收起、关闭按钮归还焦点并清空 `searchError`、路由/历史变化经 `afterNavigate` 自动收起，提交逻辑不变（六种输入经 `parseSearchQuery`），成功后收起并归还焦点；`goto` 失败/中止仅在 `searchOpen` 仍为真时设置 `searchError`，重新展开 `toggleSearch` 清空旧错误；检索错误只在浮层内显示一处（`role="alert"`；`logoutError` 横幅独立、不共存于正常检索流程；已移除 header 下方外部错误条），`logoutError` 仍在 header 下方。Tab 顺序：skip link（首个 Tab）→ 品牌链接 → 8 个导航链接 → 搜索触发按钮 → `ThemeToggle` → 账号操作；打开浮层后浮层 DOM 位于 header 末尾。skip link「跳到主要内容」→ `#main-content`（sr-only、聚焦可见、Enter 后落点不被 sticky header 遮挡），`<main id="main-content" tabindex="-1">` 兜底类名 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-20 p-3 sm:p-4 lg:p-6`；`<header bind:clientHeight={headerHeight}>` 实测单行 header 高度后由 `<main>` 写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight` 为 0 时不写，用 `scroll-mt-20` 兜底），覆盖 320、经典滚动条占用导航容器等情况；页脚为 `AppFooter`（产品名 `Sentinel` +「关于与许可」(`/about`) 链接 + MaxMind 完整署名句与 DB-IP 链接，由 `AppShell` 与 `/about` 匿名独立框架渲染），原 `SENTINEL P3 · WebUI` 与规则源许可长摘要已移除；完整第三方许可、规则源署名与 GeoIP 说明统一在公开只读 `/about`（匿名/登录/开放模式/后端不可达均可访问），登录页底部提供 `/about` 入口。顶栏不新增传感器/摄取状态指示（仍在总览页 `OverviewHeader`）。
 
 ### 17.4 后端 `/api/v1/overview` 最终字段与行为
@@ -360,7 +360,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 
 ### 17.5 测试与文档
 - 前端单测新增/更新：`theme/theme`（含打印调色板/`initPrintTheme`）、`theme/motion`、`theme/tokens`（token 对齐 + 对比度 + `app.html` 脚本）、`theme/palette`、`overview/{window,mode,format,filters,charts,requests}`、`overview/timeline`（桶合并与部分桶裁剪、同网格重复点累加、乱序排序、窗口外点过滤、6 位微秒 RFC3339、60 桶/400 刻度防御上限、告警/流量缩放与最小高度、未知级别 other 段（部分/全未知/`count<sum`/重复+未知组合）、全零空态、对齐刻度与 7d 08:00、tooltip/aria（含其他级别追加）/窗口汇总「时间分布（北京时间）：」前缀），并更新 `dashboard/charts`、`alerts/chart`、`alerts/format`、`dashboard/format`、`dashboard/params`（含 `windowPresetRange`/`buildDashboardWindowQuery`/`dashboardFilterKey`）、`auth/login`；`web/src/lib/components/overview/layout.test.ts` 同时保留卡片等高静态契约并新增时间条静态契约（根 `role="group"`、测试钩子、无障碍、`--color-ink-4` 等 token、tooltip `id`/`aria-describedby`/`w-[min(18rem,100%)]`/`top-full`/`pointer-events-none`/`print:hidden`、motion-reduce、总览/筛选传参）；此前隔离远端 `pnpm test` 真实输出为 **51 文件 / 587 tests**（该阶段历史记录）；合并 #21/#22/#23 后的最终全量门禁见本节末（Vitest **57 文件 / 675 用例全部通过**，`scripts/ci.sh web openapi`、`TZ=America/New_York pnpm -C web test`、`pnpm -C web build` 与 `scripts/ci.sh e2e` 均退出码 0；`embed` 在合并前分支退出码 0）。后端新增 `crates/sentinel/tests/overview.rs`（非 ignored 覆盖 401/400/503/RBAC/重复 window；ignored 真 ClickHouse 空库/窗口/Top/缓存）；`docs/openapi.json` 与 `schema.ts` 再生成（纯新增 + enum）。
-- E2E：现有 17 个 spec（总览与双主题时 10 个，另有 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、总览时间分布条新增的 `overview-timeline.spec.ts` 与关于与许可页新增的 `about-license.spec.ts`）；`theme.spec.ts`（2 个用例）验证默认深色、切换浅色持久化与图表重绘、登录页主题（320 保留文字标签），并新增浅/深顶栏背景/文字/控件色与搜索输入背景变化、`theme-color` 同步断言，通过 `expect.poll` 仅等待 `header` 子树内目标上的动画/过渡结束（不受页面骨架 `animate-pulse` 影响，无固定 sleep）；`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格（KPI 网格链与 4 直接子卡保留）；`top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）覆盖单行顶栏、唯一 `nav[aria-label="主导航"]`、8 项顺序/href、`aria-current="page"` 切换与品牌链接回 `/dashboard`，1920/1440/1080/720 无页面级横向溢出、1440/1080 控件同行且导航完整、1080×1080 认证态完整导航/角色 badge/右侧控件同行不滚动、720 与 320×640 窄视口中「设置」位于导航可视范围内并可点击（320 显式断言导航容器溢出且可横向滚动：`scrollWidth > clientWidth`/`scrollLeft > 0`；320 认证态页面无横向溢出），键盘 Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（`expect.poll` 断言 hash/焦点、`scrollY < scrolledFromTop`、`mainTop >= headerBottom - 2`、`scrollMarginTop >= headerHeight + 2`），以及顶栏既有元素在 1440/720/320×640 的断言；`topbar-search.spec.ts`（8 个用例）覆盖默认收起、1440/720/640/320 展开聚焦与浮层在视口内、`Esc` 仅在焦点位于浮层/触发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未 `defaultPrevented` 的 Escape）、关闭按钮点击并归还焦点、外部 pointerdown/再次点击触发按钮关闭、有效 IP/域名提交跳转并收起且触发按钮重新获得焦点、非法输入保留浮层内 `role=alert`（正常检索流程页面仅一处，`logoutError` 横幅独立）并可修正、错误态关闭后重新展开无残留 alert/旧错误文本、路由/历史后浮层关闭；`rule-source-labels.spec.ts`（2 个用例）覆盖设置页规则源列表与规则页规则源表四条默认源说明、禁用/未配置 Auth-Key 源仍显示、未知源不渲染说明，以及 1920/1080/720 深浅主题无溢出；`overview-timeline.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例）覆盖 24h 高低峰与柱高/最小高度、非对齐 1h/24h/7d 的 13/25/8 桶与首尾窄桶、窗口切换更新桶数与刻度、全零与筛选视图空态、tooltip 键盘 Tab/Escape/blur/click+mouseleave 且定位在端点行下方并夹在容器内、未知级别 other 段与 tooltip 文案、深浅主题 fill/stroke 差异、1440/1080/720 视口无横向溢出与 pageerror；截图用例 mock `/api/v1/overview` 场景输出 8 张截图。2026-12-20 审查修复后复测：`scripts/ci.sh web openapi` 退出码 0（lint 通过、svelte-check 0 errors / 2 条既有 `AlertDrawer.svelte` warning、Vitest **57 个测试文件 / 675 个用例全部通过**（新增 1 条 token 断言，并入 #21 规则源说明测试，并含 #23 时间分布条与布局/契约用例）、OpenAPI contract up to date）；`scripts/ci.sh e2e` 退出码 0（Playwright **51 passed**，约 1.9m，含 `rule-source-labels.spec.ts` 2 个用例与 `overview-timeline.spec.ts` 8 个常规用例，无失败、无 ClickHouse 超时）；`scripts/ci.sh embed` 合并前退出码 0（web build 成功、release 构建通过，`_app/immutable/entry/start.DzDS_K1M.js` 嵌入 `target/release/sentinel` 且无 `NO_WEB_BUILD` 占位）；最终复测日志 `/tmp/opencode/topbar-fix2-{web-openapi,e2e,embed}.remote.log`（已 scp 到本机 `/tmp/opencode/`，上一轮 `topbar-fix-{web-openapi,e2e,embed}.remote.log` 亦保留）；关于与许可页与页脚精简后当前实测 Vitest **58 个测试文件 / 681 个用例**、Playwright **17 个 spec / 56 个用例**全部通过。
+- E2E：当前 19 个 spec（总览与双主题时 10 个，另有 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、总览时间分布条新增的 `overview-timeline.spec.ts`、关于与许可页新增的 `about-license.spec.ts` 与无上游开源名断言新增的 `no-upstream-names.spec.ts`）；`theme.spec.ts`（2 个用例）验证默认深色、切换浅色持久化与图表重绘、登录页主题（320 保留文字标签），并新增浅/深顶栏背景/文字/控件色与搜索输入背景变化、`theme-color` 同步断言，通过 `expect.poll` 仅等待 `header` 子树内目标上的动画/过渡结束（不受页面骨架 `animate-pulse` 影响，无固定 sleep）；`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格（KPI 网格链与 4 直接子卡保留）；`top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）覆盖单行顶栏、唯一 `nav[aria-label="主导航"]`、8 项顺序/href、`aria-current="page"` 切换与品牌链接回 `/dashboard`，1920/1440/1080/720 无页面级横向溢出、1440/1080 控件同行且导航完整、1080×1080 认证态完整导航/角色 badge/右侧控件同行不滚动、720 与 320×640 窄视口中「设置」位于导航可视范围内并可点击（320 显式断言导航容器溢出且可横向滚动：`scrollWidth > clientWidth`/`scrollLeft > 0`；320 认证态页面无横向溢出），键盘 Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（`expect.poll` 断言 hash/焦点、`scrollY < scrolledFromTop`、`mainTop >= headerBottom - 2`、`scrollMarginTop >= headerHeight + 2`），以及顶栏既有元素在 1440/720/320×640 的断言；`topbar-search.spec.ts`（8 个用例）覆盖默认收起、1440/720/640/320 展开聚焦与浮层在视口内、`Esc` 仅在焦点位于浮层/触发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未 `defaultPrevented` 的 Escape）、关闭按钮点击并归还焦点、外部 pointerdown/再次点击触发按钮关闭、有效 IP/域名提交跳转并收起且触发按钮重新获得焦点、非法输入保留浮层内 `role=alert`（正常检索流程页面仅一处，`logoutError` 横幅独立）并可修正、错误态关闭后重新展开无残留 alert/旧错误文本、路由/历史后浮层关闭；`rule-source-labels.spec.ts`（2 个用例）覆盖设置页规则源列表与规则页规则源表功能化中文名/说明、`/about` 许可入口、禁用/未配置访问密钥源仍显示、未知源不渲染说明，以及 1920/1080/720 深浅主题无溢出；`no-upstream-names.spec.ts` 断言 `/login`、`/dashboard`、`/alerts` 与抽屉、`/rules`、`/sensor`、`/settings`、`/assets`、`/flows`、`/events` 等关键页面不出现开源名，排除 `/about` 与页脚合规区；`overview-timeline.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例）覆盖 24h 高低峰与柱高/最小高度、非对齐 1h/24h/7d 的 13/25/8 桶与首尾窄桶、窗口切换更新桶数与刻度、全零与筛选视图空态、tooltip 键盘 Tab/Escape/blur/click+mouseleave 且定位在端点行下方并夹在容器内、未知级别 other 段与 tooltip 文案、深浅主题 fill/stroke 差异、1440/1080/720 视口无横向溢出与 pageerror；截图用例 mock `/api/v1/overview` 场景输出 8 张截图。2026-12-20 审查修复后复测：`scripts/ci.sh web openapi` 退出码 0（lint 通过、svelte-check 0 errors / 2 条既有 `AlertDrawer.svelte` warning、Vitest **57 个测试文件 / 675 个用例全部通过**（新增 1 条 token 断言，并入 #21 规则源说明测试，并含 #23 时间分布条与布局/契约用例）、OpenAPI contract up to date）；`scripts/ci.sh e2e` 退出码 0（Playwright **51 passed**，约 1.9m，含 `rule-source-labels.spec.ts` 2 个用例与 `overview-timeline.spec.ts` 8 个常规用例，无失败、无 ClickHouse 超时）；`scripts/ci.sh embed` 合并前退出码 0（web build 成功、release 构建通过，`_app/immutable/entry/start.DzDS_K1M.js` 嵌入 `target/release/sentinel` 且无 `NO_WEB_BUILD` 占位）；最终复测日志保存在受控测试环境（上一轮日志亦保留）；最终实测 Vitest **59 个测试文件 / 731 个用例全部通过**，Playwright **19 个 spec / 72 passed**（含 `no-upstream-names.spec.ts`）。
 - 顶部导航（2026-12-20）：`web/src/lib/nav.ts` 新增 `isNavActive(pathname, href)` 纯函数（精确路径/嵌套子路径，相似前缀不误判），`web/src/lib/nav.test.ts` 单测覆盖 8 项顺序与中文标签及判定边界（嵌套子路径肯定断言单列，含 `/dashboardx` 相同前缀负例）；此前 Vitest 已通过（合并 #19 的 `layout.test.ts` 后；合并 #21 与单行顶栏改造后为 56 文件 / 642 用例全部通过，合并总览时间分布条后为 57 文件 / 675 用例全部通过）。
 - 单行顶栏与顶栏主题（2026-12-20）：新增 `web/src/lib/components/appshell-topbar.test.ts`（9 个用例，读 Svelte 源码断言单行 sticky header/唯一 nav 同行/品牌响应式退化/导航链接不固定 `h-14`（容器 `items-stretch`）/图标仅 wide/右侧区顺序/用户名 `max-w-24 xl:max-w-32`/「账号角色 …」`wide:inline`/搜索浮层 aria（`aria-controls` 仅展开、`form role=search aria-label`）/焦点与 Esc 范围（忽略 `isComposing`/`defaultPrevented`）/关闭按钮/外部点击/`afterNavigate`/错误仅浮层内/无硬编码色值/ThemeToggle 按 variant 区分标签）；更新 `web/src/lib/theme/tokens.test.ts`（浅色 topbar token 新值、深色 7 个 topbar token 精确值、浅色顶栏与深色不同、`topbar-field-line` 对 `topbar-field`/`topbar` ≥3:1、`topbar-ink`/`topbar-muted` 对 `topbar-field` ≥4.5:1、`topbar-accent` on `topbar-field` ≥4.5:1、`topbar-line #cbd6e0`、`app.html` light theme-color `#F8FAFC`）与 `web/src/lib/theme/theme.test.ts`（`THEME_COLORS.light #F8FAFC`、`theme-color` 同步）；2026-12-20 审查修复后复测 `scripts/ci.sh web openapi`：Vitest **57 文件 / 675 用例全部通过**（新增 1 条 token 断言，并入 #21 规则源说明测试；lint 通过、svelte-check 0 errors / 2 条既有 `AlertDrawer.svelte` warning、OpenAPI contract up to date）。E2E 更新 `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）、`theme.spec.ts`（2 个用例，新增浅/深顶栏与搜索输入背景断言，通过 `expect.poll` 仅等待 `header` 子树内目标上的动画/过渡结束（不受页面骨架 `animate-pulse` 影响）且登录页 320 保留文字标签）并新增 `topbar-search.spec.ts`（8 个用例：默认收起、1440/720/640/320 展开聚焦与视口内定位、Esc 仅在焦点位于浮层/触发按钮时阻止并归还焦点、关闭按钮点击并归还焦点、外部点击/再次点击关闭、有效查询跳转关闭、非法输入浮层内 `role=alert`（正常检索流程页面仅一处，`logoutError` 横幅独立）并可修正、错误态关闭后重新展开无残留 alert/旧错误文本、路由/历史后浮层关闭）；E2E spec 总数 13 → 14（#21 的 `rule-source-labels.spec.ts`）→ 15（本次 `topbar-search.spec.ts`）→ 16（总览时间分布条 `overview-timeline.spec.ts`），`scripts/ci.sh e2e` 退出码 0、合并后 Playwright **51 passed**（约 1.9m，含 `rule-source-labels.spec.ts` 2 个用例；合并前分支 41 passed）；`scripts/ci.sh embed` 合并前退出码 0（`_app/immutable/entry/start.DzDS_K1M.js` 嵌入 `target/release/sentinel` 且无 `NO_WEB_BUILD` 占位）。截图仍为 `/tmp/opencode/topbar-v2/`（共 16 张：`topbar-v2-{dark,light}-{1920,1440,1080,720,320}.png` 10 张 dashboard、`topbar-v2-search-{dark,light}-{1440,320}.png` 4 张搜索展开态、`topbar-v2-auth-{dark,light}-1440.png` 2 张登录态；远端与本机一致，审查修复未改变截图视口的呈现）。 已知未覆盖：角色不一致（`effective_role !== role`）的种子账号 E2E 未做（靠 `wide:inline` 断点与源码断言保证 1080 隐藏）；Firefox/Windows 经典滚动条平台未实测；`Escape` 与告警抽屉/dialog 同时在焦点的组合场景仍无专门 E2E（已补 `window` 冒泡探针验证焦点移出浮层时页面级监听收到未 `defaultPrevented` 的 Escape，并靠焦点范围实现与用例覆盖）。
 - 文档：`web/DESIGN_SCIFI.md`（双主题规范 + 总览页重写 + 单行顶栏/顶栏主题修复）、`docs/USER.md`（§1 顶栏交互、§3 总览、§8 响应式与测试）、`docs/KNOWN_ISSUES.md`、`docs/PLAN.md`、`docs/CHANGELOG.md`、`CONTEXT.md`、`web/README.md`、本文件同步。

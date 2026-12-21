@@ -49,7 +49,7 @@ journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | ta
 - 采集与 EVE：`events_total`/`alerts_total`/`flows_total` 随流量增长；Suricata
   侧自身丢事件（日志 `events were dropped due to slow or disconnected socket`）
   Sentinel 无法计数，需同时看 Suricata 日志与 stats。
-- PCAP 模式与占用：`GET /api/v1/sensor` 的 `pcap_policy`（或 `/sensor` 页面）
+- 抓包模式与占用：`GET /api/v1/sensor` 的 `pcap_policy`（或 `/sensor` 页面“抓包模式、预算与目录占用”）
   给出运行中 `mode`、`configured_mode`、`restart_required`、`ring_cleanup_enabled`、
   `retention_days`、`disk_high_watermark`、运行中 flows/ring 字节与文件数及预算
   （5 秒短缓存）；`mode=all` 时 60s 留存周期会按年龄、`ring_budget_bytes`、磁盘
@@ -59,9 +59,9 @@ journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | ta
   data_dir、flows_dir 与解析后的 ring 目录。
 - 规则源：`sentinel rules status` 与 `/rules` 页看 `last_update`、
   `consecutive_failures`、`next_retry`、`last_error`。状态 `needs_auth_key`
-  （界面“需要 Auth-Key”）表示 `{auth_key}` 模板源未配置 Auth-Key：更新跳过该源，
+  （界面状态“需要访问密钥”，消息提示“需要配置访问密钥，请前往 设置 → 规则调度 配置并保存应用。”）表示 `{auth_key}` 模板源未配置 Auth-Key：更新跳过该源，
   不发请求、不计该源失败也不触发该源告警；在“设置 → 规则调度”的“规则源
-  Auth-Key”配置并 apply 后需重启 `sentinel serve` 生效。旧 URLhaus（`/downloads/rules/`、`/downloads/suricata/`）
+  访问密钥”配置并 apply 后需重启 Sentinel 服务生效。旧 URLhaus（`/downloads/rules/`、`/downloads/suricata/`）
   与旧 ThreatFox `/downloads/` 自 2026-10-21 起 410，需改用
   `https://.../v2/files/exports/{auth_key}/...` 模板（Auth-Key 在
   <https://auth.abuse.ch/> 免费注册）；出现 HTTP 429 表示超每日下载字节限额
@@ -97,7 +97,7 @@ sudo systemctl disable --now sentinel.service
 
 ### 2.1 WebUI 管理员服务控制
 
-WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重载 Suricata 规则」
+WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重载检测规则」
 按钮，调用 `POST /api/v1/system/restart`、
 `POST /api/v1/system/suricata/reload` 并用 `GET /api/v1/system/operations/{id}`
 轮询结果（`analyst`/`viewer` 不可见且 403）。后端不做 sudo/systemctl，通过
@@ -109,7 +109,7 @@ WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重�
   `systemctl restart sentinel.service`。重启会中断当前 `serve` 进程、SSE 连接与
   正在进行的 HTTP 请求，内存中的登录限速/任务状态/操作记录会丢失；
   SQLite/ClickHouse/spool 落盘数据保留，进程退出前尽量排空队列与 spool。
-- 重载 Suricata 规则：优先通过 Suricata 命令 socket 执行
+- 重载检测规则：优先通过 Suricata 命令 socket 执行
   `ruleset-reload-rules`；命令 socket 不可达时回退 helper 的固定命令
   `systemctl reload suricata.service`。规则重载不中断抓包，也**不重新读取
   Suricata 主配置**；修改主配置仍需重启 Suricata。
@@ -498,7 +498,7 @@ sudo systemctl set-environment SENTINEL_LOG=debug   # 仅对新启动进程生�
 ### 6.2 指标与查询
 
 - HTTP 探针：`GET /api/v1/health`（公开，2s 预算）、`GET /api/v1/sensor`（需认证，
-  窗口 pps、EVE 延迟、队列/spool、磁盘目标、规则/告警摘要、CH parts/disks 等）、
+  窗口 pps、事件延迟、队列/spool、磁盘目标、规则/告警摘要、CH parts/disks 等）、
   `GET /api/v1/dashboard`。
 - CLI：`sentinel sensor status --json` 给出口径与告警；`sentinel schema status`
   给 SQLite/ClickHouse schema 与行数；`sentinel config export --format toml` 核实
@@ -571,7 +571,7 @@ live 插入路径外发，只读校验规则：
 时间窗按 `rules.timezone`（默认 UTC）计算，跨午夜后半夜按窗口开始日归属；无效
 规则行会记 warn 并被刷新循环跳过而不会停服；若启动时整次查询失败会 warn 并禁用
 抑制过滤（继续外发，修复 SQLite 后重启）。抑制只过滤 syslog 外发，不改变 ClickHouse
-入库、列表/驾驶舱/SSE，列表不标记 suppressed；确认/关闭 triage 状态仍不过滤外发。
+入库、列表/驾驶舱/SSE，列表不标记 suppressed；确认/关闭处置状态仍不过滤外发。
 修改规则后最迟 15 秒或重启 `sentinel serve` 生效；排查外发时同时检查
 `syslog_sent`/`syslog_dropped` 与收集端日志。
 
@@ -601,7 +601,7 @@ flows/ring 目录读取失败或 symlink/重叠危险路径会在统计与日志
 分类（authentication/connection/schema/timeout/query）。SQLite
 `-wal` 缺失 `-shm` 或只有 `-shm` 时会降级回退，不创建 sidecar。
 
-规则源 Auth-Key 排查：在“设置 → 规则调度”的“规则源 Auth-Key”或 secret store 配置（write-only，
+规则源访问密钥排查：在“设置 → 规则调度”的“规则源访问密钥”或 secret store 配置（write-only，
 不回显，不写入 TOML/版本/导出/日志/状态/manifest/ClickHouse）；GET `/api/v1/settings`
 只返回 `rule_sources[].auth_key_configured`，URL 保留 `{auth_key}` 模板字面。
 配置后需 apply 并重启 `sentinel serve`（`rules.sources` 非热更新），再用

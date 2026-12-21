@@ -77,7 +77,8 @@ sudo sentinel --config /etc/sentinel/sentinel.toml user disable alice
   PATCH 用 `BEGIN IMMEDIATE` 串行化，并发失败方或 SQLite busy 也映射为 409 而非
   500）。用户不存在 404，重复用户名 409，非法角色/用户名/口令 400。审计记录
   `user.create`、`user.update`、`user.reset_password` 及非敏感 `details`
-  （不含口令/令牌/hash）。没有删除用户接口；CLI 仍可用于本机初始化与应急（`user
+  （不含口令/令牌/hash）。WebUI 用户面板的加载/创建/修改/重置错误统一显示中文
+  fallback，不回显后端英文详情或原始异常。没有删除用户接口；CLI 仍可用于本机初始化与应急（`user
   list --json` 含 `updated_at`）。
 
 ### 1.3 管理员改密与令牌
@@ -128,9 +129,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 - 规则源默认四个源（仅未显式写 `[[rules.sources]]` 时生效）：`et/open`、
   `abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`。ThreatFox/
   URLhaus 的 v2 导出要求 Auth-Key 放在 URL 路径中，默认 URL 使用 `{auth_key}`
-  占位符（完整路径段、出现一次），在“设置 → 规则调度”的“规则源 Auth-Key”密码框
+  占位符（完整路径段、出现一次），在“设置 → 规则调度”的“规则源访问密钥”密码框
   或 secret store `rules.sources.<name>.auth_key` 中 write-only 配置；未配置的源
-  状态为 `needs_auth_key`（界面“需要 Auth-Key”），更新时跳过、不计该源失败，
+  状态为 `needs_auth_key`（界面状态“需要访问密钥”，消息提示“需要配置访问密钥，请前往 设置 → 规则调度 配置并保存应用。”），更新时跳过、不计该源失败，
   配置后需 apply 并重启 `sentinel serve`（`rules.sources` 非热更新）。旧 URLhaus
   （`/downloads/rules/`、`/downloads/suricata/`）与旧 ThreatFox `/downloads/`
   自 2026-10-21 起返回 410；`abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3` 已退出
@@ -162,12 +163,12 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 管理员登录 WebUI 后在“设置”页（`/settings`，仅 `effective_role=admin` 可访问）
 操作（后端 API 为 `/api/v1/settings*`）：
 
-1. **编辑草稿**：按“采集与传感器 / PCAP 提取 / ClickHouse 存储 / syslog 外发 /
+1. **编辑草稿**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
    GeoIP / 规则调度 / 认证安全”分组修改可编辑字段（NTP 字段为 `ntp_enabled`/
    `ntp_servers`，位于设置页“时间同步”标签页，可查看主机状态并显式下发，见
    §2.7），点击保存（`PATCH /settings`）只写 `settings_desired`，不生成文件、不改
    主机、不生效。
-2. **查看 diff**：显示当前草稿相对 applied 配置的差异（含 `[ntp]`）。
+2. **查看 diff**：显示当前草稿相对 applied 配置的差异（含 `[ntp]`）；界面差异默认展示清洗后内容（上游地址显示「上游地址见关于与许可」）。
 3. **apply**：生成运行时文件并生效（`POST /settings/apply`），成功后产生新版本；
    响应 `applied_runtime` 列出已热生效的字段（`syslog.*`、部分 `pcap.*`：
    `retention_days`/`max_bytes`/`ring_budget_bytes`/`disk_high_watermark`/
@@ -175,7 +176,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    已应用/基线发生变化的 `ntp.enabled`/`ntp.servers`），`needs_restart` 中的字段
    需重启 `sentinel serve`（`pcap.mode`、
    `pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
-   `pcap.flows_dir`、`rules.sources`（含规则源 Auth-Key）等；旧 `pcap.enabled`/`pcap_full_capture_ring` 仅在其改变
+   `pcap.flows_dir`、`rules.sources`（含规则源访问密钥）等；旧 `pcap.enabled`/`pcap_full_capture_ring` 仅在其改变
    有效 mode 时以 `pcap.mode` 报告，无实际变化的旧字段不触发重启）。NTP 配置
    变化会先经 `sentinel-control` helper 下发主机，失败则本次 apply 失败（`503
    host_control_failed`）、保留上一版本并记录 `rejected` 版本；若主机下发成功但
@@ -183,14 +184,14 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    NTP 不需要重启 `sentinel serve`。生成的
    `retention-policy.json` 会带有效 `mode`、`effective_ring_dir`、
    `ring_cleanup_enabled` 与 ring 预算字段；`suricata.yaml` 按有效模式渲染。响应
-   列出生成文件哈希；若磁盘文件与版本记录不一致（drift），页面提供
+   列出生成文件哈希；界面按功能名展示生成文件（检测引擎配置/规则包含文件/数据保留策略/Syslog 配置/Sentinel 配置）；若磁盘文件与版本记录不一致（drift），页面提供
    `regenerate=true` 修复。
-4. **版本历史与回滚**：可查看各版本状态（`applied`/`superseded`/`rejected`）、
-   diff 与脱敏快照；选择 `applied`/`superseded` 版本回滚（`POST
+4. **版本历史与回滚**：可查看各版本状态（`applied`/`superseded`/`rejected`，界面显示已应用/已被取代/被拒绝）、
+   diff 与脱敏快照（界面默认展示清洗后内容）；选择 `applied`/`superseded` 版本回滚（`POST
    /settings/rollback`）会生成一个新版本（`source_version` 指向被回滚版本）。
    回滚**只恢复非 secret 配置**，当前已保存的 secret 值保留；若回滚后的 `[ntp]`
    与当前基线不同，会经 helper 下发旧值（失败则回滚失败并记录 `rejected`）。
-5. **导入/导出**：`GET /settings/export` 导出脱敏 TOML（`***`）；导入
+5. **导入/导出**：`GET /settings/export` 导出脱敏 TOML（`***`）；界面展示经清洗，复制/下载仍保留原始上游地址（仅密钥脱敏），API 导出契约不变；导入
    `POST /settings/import` 校验后直接 apply，TOML 上限 256 KiB、secrets 上限
    128 项。导入/导出与版本快照包含 `[ntp]`；旧配置或旧导出缺 `[ntp]` 时使用默认
    值，若默认值与当前基线不同会触发主机下发。
@@ -380,7 +381,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   IPv4、IPv6 压缩小写）；`cidr`（告警源 IP **或**目标 IP 落入网段即命中，主机位
   自动掩掉，接受裸 IP 按 `/32` 或 `/128`）；`port`（仅匹配告警目标端口
   `dest_port`，`0..65535`，`0` 为 ingest 缺失端口的默认值）；`domain`（精确匹配
-  告警 raw EVE 中的 `dns.queries[].rrname` / 旧形状 `dns.rrname` / `tls.sni` /
+  告警原始记录中的 `dns.queries[].rrname` / 旧形状 `dns.rrname` / `tls.sni` /
   `http.hostname`，trim、大小写不敏感、去掉一个末尾点；不支持通配符/子域匹配，
   无这些字段的告警不命中；IDN 需用 punycode）。
 - **生效时间窗**：请求/响应字段为 `weekdays`（1=周一…7=周日，去重排序；省略、
@@ -531,7 +532,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
     `ntp-resync` 的 OSError 转 `ntp_service_failed`）或状态 JSON 降级
     （`status unavailable: ...`），不冒泡 traceback。
 - **状态与字段含义**（`GET /api/v1/system/ntp/status`，返回 10 字段）：
-  `service`（检测到的服务名，如 `systemd-timesyncd`/`chrony`）；`available` 是否
+  `service`（检测到的服务名，如 `systemd-timesyncd`/`chrony`，页面统一显示为“主机时间同步服务”）；`available` 是否
   检测到受支持服务（unit `LoadState=loaded`）；`active` 服务是否 active；
   `synchronized` 是否已同步（timesyncd 取 `NTPSynchronized`；chrony 取
   `Leap status: Normal`；未知为 `null`）；`server`/`server_address` 当前选用的
@@ -606,7 +607,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `SENTINEL_CONTROL_TESTING=1` 时生效，生产单元不设置。详见 §8.4。
 - **设置页与降级**：管理员在设置页“时间同步”标签页查看主机状态（“最后同步时间
   （北京时间）”，24 小时制）、修改并保存 NTP 草稿（“启用系统时间同步”、NTP
-  服务器列表的添加/删除/上移/下移、“保存草稿（PATCH）”/“重置更改”）、到“应用与
+  服务器列表的添加/删除/上移/下移、“保存草稿”/“重置更改”）、到“应用与
   版本”标签页应用、执行“刷新状态”“重新同步”“下发配置到主机”（下发/重新同步有
   二次确认）；有草稿或未保存更改时下发按钮禁用并提示，冷却期提示 429，有草稿
   409，另一 NTP 操作占用提示冲突 409，helper 失败/未安装提示 503，状态接口降级
@@ -615,7 +616,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   配置而非旧基线，保存只提交相对基线的改动并用 PATCH 响应更新基线）。保存草稿
   只更新页面 settings，不单独刷新主机状态；apply/rollback/import 后才刷新状态。
   503 `host_control_failed` 提示“NTP 配置未应用到主机：<中文原因>（已保留上一
-  版本，可在版本历史查看 rejected 记录）”，409 待应用草稿映射为中文提示。
+  版本，可在版本历史查看被拒绝记录）”，409 待应用草稿映射为中文提示。
   旧版 helper 不支持 `ntp-status`/`apply-ntp` 时，
   status 接口降级显示（HTTP 200、`available=false`、message 含 helper 错误），
   apply/resync 返回 503 `host_control_failed`；helper/socket 未安装时 apply/resync
@@ -629,7 +630,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
-  告警 triage/抑制写）、`viewer`（只读）。`read` scope token 额外压到只读上限。
+  告警处置/抑制写）、`viewer`（只读）。`read` scope token 额外压到只读上限。
 - 公开路径只有 `GET /api/v1/health`、`GET /api/v1/openapi.json`、
   `POST /api/v1/auth/login`，其余 API 都要求认证；未认证 401，越权 403，统一
   JSON 错误信封。
@@ -646,7 +647,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `system.ntp_apply`/`system.ntp_resync`、资产/规则写、服务控制
   `system.restart_sentinel`/`system.reload_suricata` 等；`GET
   /api/v1/system/ntp/status` 只读不写审计）。管理员可在
-  WebUI“设置 → 审计”查询，或使用 API：
+  WebUI“设置 → 审计日志”查询（动作/对象/结果与详情以中文可读呈现；未知详情字段显示「其他信息」，`match_type`/`weekdays`/`reason` 中文化并清洗内部原因），或使用 API：
   `GET /api/v1/audit?action=&actor_id=&limit=&cursor=`（仅 admin）。当前没有独立
   CLI 审计子命令；排障时可用只读方式查询 SQLite。审计行除
   id/actor/action/object/result/source_ip/created_at 外还有可空的 `details`
@@ -684,7 +685,7 @@ curl -fsS http://127.0.0.1:8080/api/v1/health
 - `sensor status` 会报告 `disk_high`、`clickhouse_unavailable`、`no_events`、
   `kernel_drops`、`interface_down`、`rule_reload_failed`、`geoip_expired` 等告警；
   ClickHouse 不可用时输出脱敏错误分类。`/api/v1/sensor` 提供同样的可观测字段
-  （窗口 pps、EVE 延迟、磁盘目标、规则摘要、CH parts/磁盘等）。`bandwidth_bps`
+  （窗口 pps、事件延迟、磁盘目标、规则摘要、CH parts/磁盘等）。`bandwidth_bps`
   与 flow/stream memcap 当前标注 `not_collected`。
 - `schema status` 同时输出 SQLite 与 ClickHouse 迁移版本/表行数；ClickHouse
   不可达返回非零带脱敏错误。
@@ -841,7 +842,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   （apply 成功后才提交到 active）。只读回退可读 `$CREDENTIALS_DIRECTORY`。
 - secret 值**不写入** SQLite、配置版本快照、diff、导出、日志或审计；只记录键名
   与是否已配置。支持的 secret 键：`storage.clickhouse.password` 与规则源
-  `rules.sources.<name>.auth_key`（可在“设置 → 规则调度”的“规则源 Auth-Key”密码框 write-only
+  `rules.sources.<name>.auth_key`（可在“设置 → 规则调度”的“规则源访问密钥”密码框 write-only
   配置，或通过导入 `secrets`/secret store 写入；URL 中保留 `{auth_key}` 模板
   字面，请求时内存展开；旧配置把 key 直接写进 URL（无占位符）时，展示/清洗会在
   URL 的 path/query 内以 `***` 替换该已配置字面值（带 `{auth_key}` 模板的 URL
@@ -852,7 +853,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 - 不使用系统 keyring/Secret Service 作为主存储：无桌面 session bus、systemd
   credentials 只读挂载；详见 `KNOWN_ISSUES.md`。
 
-### 8.4 WebUI 服务控制（重启 Sentinel / 重载 Suricata 规则 / NTP 下发）
+### 8.4 WebUI 服务控制（重启 Sentinel / 重载检测规则 / NTP 下发）
 
 - **按钮与接口可见性/鉴权**：仅 `effective_role=admin` 可使用；`read` scope token
   与 `analyst`/`viewer` 看不到/不可调用（API 返回 403），未登录 401。服务控制
@@ -908,7 +909,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   版本提交之前触发重启（或进程崩溃），补偿不会执行，重启后主机 NTP 可能与已应用
   版本不一致且无自动对账，按 §2.7“失败后的恢复对齐”核对并用“下发配置到主机”
   重新对齐，或重新 PATCH/导入目标配置后 apply。
-- **重载 Suricata 规则**：优先通过 Suricata 命令 socket 执行
+- **重载检测规则**：优先通过 Suricata 命令 socket 执行
   `ruleset-reload-rules`；命令 socket 不可达时回退 helper 执行
   `systemctl reload suricata.service`。规则重载不中断抓包，且**不会重新读取
   Suricata 主配置**（主配置修改仍需重启 Suricata）。注意仓库内

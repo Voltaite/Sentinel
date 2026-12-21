@@ -223,7 +223,7 @@ bash scripts/upgrade-drill.sh
 
 ## 10. 含 WebUI 服务控制与 NTP 下发（sentinel-control）版本的部署
 
-本版本新增 WebUI 管理员「重启 Sentinel」「重载 Suricata 规则」按钮与 NTP
+本版本新增 WebUI 管理员「重启 Sentinel」「重载检测规则」按钮与 NTP
 状态/下发/重新同步接口，通过 root 侧 socket 激活 helper 执行固定动作（架构、权限
 与排障见 `INSTALL.md` §2、`ADMIN.md` §2.7/§8.4 与 `RUNBOOK.md` §2.1）。需要一起
 部署的交付物：
@@ -348,6 +348,8 @@ systemctl cat sentinel-control@.service | grep -F 'ReadWritePaths='
 ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 文件
 导出要求 Auth-Key 放在 URL 路径中（`/v2/files/exports/{auth_key}/{file}`）。
 
+客户主界面规则源列表以功能化中文名展示（默认四源、`ipsum`、`local` 与历史兼容源均有对应显示名与说明），规则源行提供到 `/about`（「关于与许可」）的许可与署名入口，不展示上游 URL 与品牌许可长摘要；真实上游来源与许可条款以本文、`docs/THIRD_PARTY.md` 与 `deploy/rules/LICENSES.md` 为准。
+
 ### 11.1 哪些配置需要手工迁移
 
 - 配置**未显式写 `[[rules.sources]]`**：直接使用新的四源默认列表（无需改 TOML
@@ -390,7 +392,7 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
 
 1. 在 <https://auth.abuse.ch/> 免费注册并获取 Auth-Key（不要写入仓库、文档或
    发布包；本文件不写值）。
-2. 管理员登录 WebUI `/settings` → “规则调度”分组，在每个规则源的“规则源 Auth-Key”
+2. 管理员登录 WebUI `/settings` → “规则调度”分组，在每个规则源的“规则源访问密钥”
    密码框中设置新值（write-only：不回显，保留/设置/清除三态），保存草稿
    （`PATCH /api/v1/settings`，字段 `rule_source_auth_keys`）后点击“应用”。
    也可以把 key 写入 secret store 的 `rules.sources.<name>.auth_key`（secret 文件
@@ -408,7 +410,7 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
 
 - 带 `{auth_key}` 的源未配置 Auth-Key 时配置仍合法，更新时跳过该源：不发网络
   请求、不计入该源连续失败、不触发该源失败告警、不使用 `last_good` 回退，状态为
-  `needs_auth_key`（界面显示“需要 Auth-Key”，API/`status.json`/CLI 同样反映）；
+  `needs_auth_key`（界面状态“需要访问密钥”，消息提示“需要配置访问密钥，请前往 设置 → 规则调度 配置并保存应用。”，API/`status.json`/CLI 同样反映）；
   ET Open 与 SSLBL 证书源仍正常更新。
 - 若配置里**只有**带 `{auth_key}` 的源且都没配置 Auth-Key（其他无 key 源被移除
   或禁用），`sentinel rules update` 会失败并保留 last good，消息以

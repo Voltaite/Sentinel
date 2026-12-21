@@ -132,7 +132,7 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   （默认 `true`）、规则源（示例配置列出默认四个源：`et/open`、
   `abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，后两者 URL
   模板含 `{auth_key}`，保持 `[rules].enabled = false`；启用前确认网络与规则源
-  许可，并在“设置 → 规则调度”的“规则源 Auth-Key”密码框或 secret store 配置 Auth-Key 后 apply、
+  许可，并在“设置 → 规则调度”的“规则源访问密钥”密码框或 secret store 配置 Auth-Key 后 apply、
   重启 `sentinel serve`；未配置 Auth-Key 的 `{auth_key}` 源状态为
   `needs_auth_key`，不会发请求也不计该源失败；Auth-Key 可在 <https://auth.abuse.ch/>
   免费注册）。旧 URLhaus/ThreatFox 导出地址已返回 410，需使用示例中的 v2 模板；
@@ -151,7 +151,7 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
 
 ### WebUI 服务控制通道（root helper）
 
-WebUI 管理员的「重启 Sentinel」「重载 Suricata 规则」以及 NTP 状态/下发/重新同步
+WebUI 管理员的「重启 Sentinel」「重载检测规则」以及 NTP 状态/下发/重新同步
 通过 root 侧的窄权限控制通道执行，不使用 sudoers，也不修改 `sentinel.service` 的
 `NoNewPrivileges=yes`、空 `CapabilityBoundingSet` 或 `ProtectSystem=strict`：
 
