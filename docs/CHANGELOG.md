@@ -61,13 +61,15 @@
   `web/src/lib/theme/theme.test.ts`（`THEME_COLORS`/`theme-color` 同步）。
   2026-12-20 审查修复后复测：`scripts/ci.sh web openapi` 退出码 0（lint 通过、
   svelte-check 0 errors / 2 条既有 `AlertDrawer.svelte` warning、Vitest **56 个
-  测试文件 / 641 个用例全部通过**（新增 1 条 token 断言）、OpenAPI contract up
-  to date）；`scripts/ci.sh e2e` 退出码 0（Playwright **41 passed**，约 1.4m，无
-  失败、无 ClickHouse 超时）；`scripts/ci.sh embed` 退出码 0（web build 成功、
+  测试文件 / 642 个用例全部通过**（新增 1 条 token 断言，并入 #21 规则源说明
+  测试）、OpenAPI contract up to date）；`scripts/ci.sh e2e` 退出码 0（Playwright
+  **43 passed**，约 1.5m，含 #21 `rule-source-labels.spec.ts` 2 个用例，无失败、
+  无 ClickHouse 超时）；`scripts/ci.sh embed` 合并前退出码 0（web build 成功、
   release 构建通过，`_app/immutable/entry/start.DzDS_K1M.js` 嵌入
   `target/release/sentinel` 且无 `NO_WEB_BUILD` 占位）；日志
-  本机 `/tmp/opencode/topbar-fix2-{web-openapi,e2e,embed}.remote.log`（已 scp；
-  上一轮 `topbar-fix-*` 同目录保留）。E2E 更新
+  `/tmp/opencode/topbar-fix2-{web-openapi,e2e,embed}.remote.log`（单行顶栏分支）
+  与隔离目录 `/home/debian/work/topbar-rebase` 的
+  `/tmp/opencode/topbar-rebase-gates.log`（合并 #21 后）。E2E 更新
   `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例；1080 认证态
   完整导航/角色 badge/右侧控件同行不滚动、320 认证态页面无横向溢出）、
   `theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标上的
@@ -95,7 +97,7 @@
 - `web/src/lib/rules/format.ts` 新增 `sourceDescription(name)`：按源名映射简短中文说明（默认四源 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，以及 `ipsum`、`local`、旧 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`）；未知或自定义源返回 `null`，界面不渲染说明、不猜测。仅前端映射，未改后端、API、OpenAPI、`schema.ts`、配置或源行为。
 - 展示：设置页规则源卡片在源名下方增加一行次要说明（`text-[11px] leading-snug text-ink-3 break-words`，禁用或未配置 Auth-Key 的源仍显示；不改变启停/状态/Auth-Key 逻辑与既有 `data-*` 属性）；规则页 `RuleSourcesPanel` 在源名列增加说明行（grid 列模板与表头/列宽不变）。总览 `OverviewRules`、版本详情来源摘要、有效性窄表与告警抽屉未塞入长文案（保持布局与既有总览高度断言稳定）。
 - 测试：`web/src/lib/rules/format.test.ts` 增加 `sourceDescription` 断言（默认四源关键词、`ipsum`/`local`/历史源、未知源返回 `null`）。新增 E2E `web/e2e/specs/rule-source-labels.spec.ts`（2 个用例，`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，覆盖一个已禁用源、一个 `auth_key_configured=false`/`needs_auth_key` 源与一个未知自定义源 `custom/rules`）：设置页规则源列表与规则页规则源表均显示四条默认源说明，禁用/未配置源仍显示，未知源行可见且不渲染 `[data-rule-source-description]` 或兜底说明；在 1920×1080 与 720×900 视口及深/浅主题断言无页面横向溢出、行/面板不溢出。E2E spec 文件数由 13 变为 14（合并 #22 的 `topbar-search.spec.ts` 后共 15）。
-- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个）、本文件。
+- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个；合并 #22 后 15 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个；合并 #22 后 15 个）、本文件。
 
 ### WebUI 顶部导航（2026-12-20）
 
@@ -136,7 +138,7 @@
   覆盖 8 项导航顺序/中文标签/href 唯一及 `isNavActive` 精确/嵌套子路径/相似
   前缀边界（嵌套子路径肯定断言单列，含 `/dashboardx` 相同前缀负例；#20 自身测试
   总数不变）；合并 #19 的 `layout.test.ts` 后 Vitest 通过（该轮历史基线；单行顶栏
-  改造后为 56 文件 / 641 用例全部通过）。E2E 新增
+  合并 #21 与单行顶栏改造后为 56 文件 / 642 用例全部通过）。E2E 新增
   `web/e2e/specs/top-nav.spec.ts`（当前 6 个用例）：桌面唯一主导航、8 项顺序/href、
   `aria-current="page"` 切换与品牌链接回 `/dashboard`；1920/1440/1080/720 无
   页面级横向溢出，720 与 320×640 窄视口中「设置」在导航可视范围内并可点击
@@ -149,8 +151,9 @@
   `mainTop >= headerBottom - 2` 等）；顶栏既有元素（主题切换、用户名/角色/
   退出登录、开放模式匿名 badge）在 1440/720/320×640 两种模式下均有断言，并在
   320×640 已登录场景跑完整 skip-link 流程；并复核既有 spec。E2E spec 总数由
-  11 变为 12（与 #19 的 `overview-card-height.spec.ts` 合计 13；单行顶栏改造后
-  为 14 个 spec、E2E 41 passed）。文档同步
+  11 变为 12（与 #19 的 `overview-card-height.spec.ts` 合计 13；#21 的
+  `rule-source-labels.spec.ts` 后 14；单行顶栏改造新增 `topbar-search.spec.ts`
+  后 15 个 spec、合并后 E2E 43 passed）。文档同步
   `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`（E2E 清单）、
   `docs/USER.md`、`docs/PLAN.md`、`CONTEXT.md` 与本文件。
 
