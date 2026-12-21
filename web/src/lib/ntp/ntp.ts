@@ -344,71 +344,130 @@ export function formatNtpOffset(offsetMs: number | null | undefined): string {
 	return `${sign}${Math.abs(offsetMs).toFixed(3)} ms`;
 }
 
+/** Replace host-side implementation names and paths in diagnostics with functional Chinese. */
+function sanitizeHostText(text: string): string {
+	return text
+		.replace(/https?:\/\/[^\s"'<>]+/gi, '服务地址')
+		.replace(/\bsentinel-control\.socket\b/gi, '服务控制组件')
+		.replace(/\b[\w.-]+\.(?:socket|sock)\b/gi, '服务控制通道')
+		.replace(
+			/\/(?:etc|var|run|usr|opt|srv|home|tmp|root|proc|sys|dev|lib|mnt|media|data)(?:\/[^\s,;:)]*)?/gi,
+			'本地路径'
+		)
+		.replace(/\b[\w.-]+\.(?:conf|sh|service|yaml|yml|toml|json|rules)\b/gi, '配置文件')
+		.replace(/\bchronyc\b/gi, '主机时间同步服务')
+		.replace(/\b(?:systemd-timesyncd|chronyd?|chrony|ntpsec)\b/gi, '主机时间同步服务')
+		.replace(/\btimedatectl\b/gi, '主机时间同步服务')
+		.replace(/\bsystemctl\b/gi, '系统服务')
+		.replace(/\binstall\.sh\b/gi, '安装脚本')
+		.replace(/\bhelper\b/gi, '服务控制组件')
+		.replace(/\brc=(\d+)\b/gi, '退出码 $1')
+		.replace(/\bconnection refused\b/gi, '连接被拒绝')
+		.replace(/\bconnection reset by peer\b/gi, '连接被重置')
+		.replace(/\bpermission denied\b/gi, '权限不足')
+		.replace(/\bno such file or directory\b/gi, '文件或目录不存在')
+		.replace(/\bdoes not include\b/gi, '未包含')
+		.replace(/\bnot found\b/gi, '未找到')
+		.replace(/\btimed? out\b|\btimeout\b/gi, '超时')
+		.replace(/\b(?:invalid|unrecognized|unrecognised)\b/gi, '无效')
+		.replace(/\b(?:cannot|can't|unable to)\b/gi, '无法')
+		.replace(/\bfailed\b|\bfailure\b/gi, '失败')
+		.replace(/\berror\b/gi, '错误')
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function isSafeChineseDetail(text: string): boolean {
+	const withoutAllowed = text.replace(
+		/\b(?:Sentinel|NTP|HTTP|HTTPS|TLS|URL|CSV|IP|API|IPv4|IPv6)\b/gi,
+		''
+	);
+	if (/[A-Za-z]{2,}/.test(withoutAllowed)) return false;
+	return /[\u4e00-\u9fff]/.test(text);
+}
+
+function cleanHostDetail(detail: string): string | null {
+	const cleaned = sanitizeHostText(detail)
+		.replace(/^[:：\s]+/, '')
+		.replace(/[。.;；\s]+$/, '');
+	if (!cleaned) return null;
+	return isSafeChineseDetail(cleaned) ? cleaned : null;
+}
+
+/** Customer-facing label for the host NTP daemon name returned by the backend. */
+function ntpServiceLabel(service: string | null): string {
+	if (!service) return '未检测到受支持的时间同步服务';
+	return '主机时间同步服务';
+}
+
 function translateStatusPart(part: string): string {
 	const trimmed = part.trim();
 	if (!trimmed) return '';
 	if (/^no supported NTP service found\b/i.test(trimmed)) {
-		return '主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。';
+		return '主机上没有可管理的时间同步服务。';
 	}
 	if (/^service control is busy\b/i.test(trimmed)) {
 		return '服务控制通道正忙（另一项服务操作正在进行），请稍后重试。';
 	}
 	if (/^service control channel is not installed\b/i.test(trimmed)) {
-		return '服务控制通道未安装或未启动，请检查 sentinel-control.socket。';
+		return '服务控制组件未安装或未启动，请联系管理员检查。';
 	}
 	if (/^service control channel is not available\b/i.test(trimmed)) {
-		return '服务控制通道不可用，请检查 sentinel-control.socket。';
+		return '服务控制组件不可用，请联系管理员检查。';
 	}
 	if (/^service control channel timed out\b/i.test(trimmed)) {
 		return '服务控制通道超时，请稍后重试。';
 	}
 	if (/^service control channel (read|write) failed/i.test(trimmed)) {
-		return `服务控制通道通信失败：${trimmed.replace(/^service control channel (read|write) failed:?\s*/i, '') || trimmed}`;
+		const detail = cleanHostDetail(
+			trimmed.replace(/^service control channel (read|write) failed:?\s*/i, '')
+		);
+		return detail ? `服务控制通道通信失败：${detail}` : '服务控制通道通信失败，请稍后重试。';
 	}
 	if (/^service control closed the connection/i.test(trimmed)) {
 		return '服务控制通道未返回响应，请稍后重试。';
 	}
 	if (/^service control channel is unavailable:?\s*/i.test(trimmed)) {
-		const detail = trimmed.replace(/^service control channel is unavailable:?\s*/i, '');
-		return detail ? `服务控制通道不可用：${detail}` : '服务控制通道不可用，请检查 sentinel-control.socket。';
+		return '服务控制组件不可用，请联系管理员检查。';
 	}
 	if (/^invalid ntp-status response:?\s*/i.test(trimmed)) {
-		const detail = trimmed.replace(/^invalid ntp-status response:?\s*/i, '');
-		return detail ? `主机返回的 NTP 状态数据无效：${detail}` : '主机返回的 NTP 状态数据无效。';
+		const detail = cleanHostDetail(trimmed.replace(/^invalid ntp-status response:?\s*/i, ''));
+		return detail
+			? `主机返回的 NTP 状态数据无效：${detail}`
+			: '主机返回的 NTP 状态数据无效，请稍后重试。';
 	}
 	if (/^NTP configuration root is invalid$/i.test(trimmed)) {
-		return 'NTP 配置根目录无效，请检查 helper 配置。';
+		return 'NTP 配置根目录无效，请检查服务控制组件配置。';
 	}
 	if (/^status unavailable:?\s*/i.test(trimmed)) {
-		const detail = trimmed.replace(/^status unavailable:?\s*/i, '');
-		return detail ? `无法读取主机 NTP 状态：${detail}` : '无法读取主机 NTP 状态。';
+		const detail = cleanHostDetail(trimmed.replace(/^status unavailable:?\s*/i, ''));
+		return detail ? `无法读取主机 NTP 状态：${detail}` : '无法读取主机 NTP 状态，请稍后重试。';
 	}
 	if (/^timedatectl returned an unrecognised sync state$/i.test(trimmed)) {
-		return 'timedatectl 返回了无法识别的同步状态。';
+		return '主机时间同步服务返回了无法识别的同步状态。';
 	}
 	if (/^timedatectl did not report NTPSynchronized$/i.test(trimmed)) {
-		return 'timedatectl 未报告 NTPSynchronized 状态。';
+		return '主机时间同步服务未报告已同步状态。';
 	}
 	const timedatectlFailed = /^timedatectl (.+?) failed(?: \(rc=(\d+)\))?:?\s*(.*)$/i.exec(trimmed);
 	if (timedatectlFailed) {
-		const command = timedatectlFailed[1] ?? '';
 		const rc = timedatectlFailed[2];
-		const detail = (timedatectlFailed[3] ?? '').trim();
-		const rcPart = rc ? `（rc=${rc}）` : '';
-		return `主机 timedatectl ${command} 查询失败${rcPart}${detail ? `：${detail}` : '。'}`;
+		const detail = cleanHostDetail(timedatectlFailed[3] ?? '');
+		const rcPart = rc ? `（退出码 ${rc}）` : '';
+		return `主机时间同步服务状态查询失败${rcPart}${detail ? `：${detail}` : '，请稍后重试。'}`;
 	}
 	const chronycFailed = /^chronyc tracking failed(?: \(rc=(\d+)\))?:?\s*(.*)$/i.exec(trimmed);
 	if (chronycFailed) {
 		const rc = chronycFailed[1];
-		const detail = (chronycFailed[2] ?? '').trim();
-		const rcPart = rc ? `（rc=${rc}）` : '';
-		return `主机 chronyc 状态查询失败${rcPart}${detail ? `：${detail}` : '。'}`;
+		const detail = cleanHostDetail(chronycFailed[2] ?? '');
+		const rcPart = rc ? `（退出码 ${rc}）` : '';
+		return `主机时间同步服务偏移查询失败${rcPart}${detail ? `：${detail}` : '，请稍后重试。'}`;
 	}
 	if (/^chronyc tracking did not report Leap status$/i.test(trimmed)) {
-		return 'chronyc 未报告 Leap status。';
+		return '主机时间同步服务未报告同步状态。';
 	}
 	if (/^cannot parse chrony reference time$/i.test(trimmed)) {
-		return '无法解析 chrony 参考时间。';
+		return '无法解析主机时间同步服务的参考时间。';
 	}
 	if (/^pending settings draft must be applied/i.test(trimmed)) {
 		return '请先保存并应用配置草稿，再下发 NTP 配置到主机。';
@@ -416,7 +475,10 @@ function translateStatusPart(part: string): string {
 	if (/^service control failed$/i.test(trimmed)) {
 		return '主机服务控制操作失败。';
 	}
-	return `诊断信息：${trimmed}`;
+	const fallbackDetail = cleanHostDetail(trimmed);
+	return fallbackDetail
+		? `诊断信息：${fallbackDetail}`
+		: '主机时间同步服务返回未知状态，请稍后重试。';
 }
 
 /**
@@ -471,7 +533,7 @@ export function describeNtpStatus(status: NtpStatusResponse): NtpStatusModel {
 	return {
 		tone,
 		statusLabel,
-		serviceLabel: service ?? '未检测到受支持的 NTP 服务',
+		serviceLabel: ntpServiceLabel(service),
 		serverLabel: formatServerLabel(server, serverAddress),
 		offsetLabel: formatNtpOffset(status.offset_ms),
 		lastSyncLabel: formatShanghai(status.last_sync ?? null),
@@ -485,7 +547,7 @@ export function describeNtpStatus(status: NtpStatusResponse): NtpStatusModel {
 	};
 }
 
-const NO_NTP_SERVICE_MESSAGE = '主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。';
+const NO_NTP_SERVICE_MESSAGE = '主机上没有可管理的时间同步服务。';
 
 /**
  * Translate a control-helper failure reason (`ntp_*: detail` or a plain helper
@@ -505,23 +567,19 @@ export function translateNtpControlError(message: string): string {
 				if (!detail || /^no supported NTP service found\b/i.test(detail)) {
 					return NO_NTP_SERVICE_MESSAGE;
 				}
-				return `${NO_NTP_SERVICE_MESSAGE}（${detail}）`;
+				return `${NO_NTP_SERVICE_MESSAGE}（${cleanHostDetail(detail) ?? '请检查主机时间同步服务'}）`;
 			case 'ntp_dir_missing':
-				return detail
-					? `缺少 NTP 配置目录，请确认已运行 install.sh：${detail}`
-					: '缺少 NTP 配置目录，请确认已运行 install.sh。';
+				return '缺少 NTP 配置目录，请确认已正确安装并初始化。';
 			case 'ntp_write_failed':
-				return `写入 NTP 配置失败：${detail || '未知错误'}`;
+				return `写入 NTP 配置失败：${cleanHostDetail(detail) ?? '请检查主机配置目录权限'}`;
 			case 'ntp_service_failed':
-				return `NTP 服务操作失败：${detail || 'systemctl 返回非零退出码'}`;
+				return 'NTP 服务操作失败：服务未能启动或重载，请稍后重试。';
 			case 'ntp_chrony_include_missing':
-				return detail
-					? `chrony 主配置未包含 /etc/chrony/sources.d：${detail}`
-					: 'chrony 主配置未包含 /etc/chrony/sources.d，请添加 sourcedir /etc/chrony/sources.d。';
+				return '主机时间同步服务的主配置未包含附加配置目录，请启用后重试。';
 			case 'ntp_invalid_request':
-				return `NTP 请求无效：${detail || '参数不合法'}`;
+				return `NTP 请求无效：${cleanHostDetail(detail) ?? '参数不合法'}`;
 			default:
-				return `NTP 操作失败（${code}）：${detail || raw}`;
+				return `NTP 操作失败：${cleanHostDetail(detail || raw) ?? '请稍后重试或联系管理员'}`;
 		}
 	}
 
@@ -530,34 +588,37 @@ export function translateNtpControlError(message: string): string {
 		return '服务控制通道正忙（另一项服务操作正在进行），请稍后重试。';
 	}
 	if (/^service control channel is not installed\b/i.test(raw)) {
-		return '服务控制通道未安装或未启动，请检查 sentinel-control.socket。';
+		return '服务控制组件未安装或未启动，请联系管理员检查。';
 	}
 	if (/^service control channel is not available\b/i.test(raw)) {
-		return '服务控制通道不可用，请检查 sentinel-control.socket。';
+		return '服务控制组件不可用，请联系管理员检查。';
 	}
 	if (/^service control channel timed out\b/i.test(raw)) {
 		return '服务控制通道超时，请稍后重试。';
 	}
 	if (/^service control channel (read|write) failed/i.test(raw)) {
-		const detail = raw.replace(/^service control channel (read|write) failed:?\s*/i, '');
+		const detail = cleanHostDetail(
+			raw.replace(/^service control channel (read|write) failed:?\s*/i, '')
+		);
 		return detail ? `服务控制通道通信失败：${detail}` : '服务控制通道通信失败，请稍后重试。';
 	}
 	if (/^service control closed the connection/i.test(raw)) {
 		return '服务控制通道未返回响应，请稍后重试。';
 	}
 	if (/^service control channel is unavailable:?\s*/i.test(raw)) {
-		const detail = raw.replace(/^service control channel is unavailable:?\s*/i, '');
-		return detail ? `服务控制通道不可用：${detail}` : '服务控制通道不可用，请检查 sentinel-control.socket。';
+		return '服务控制组件不可用，请联系管理员检查。';
 	}
 	if (/^invalid ntp-status response:?\s*/i.test(raw)) {
-		const detail = raw.replace(/^invalid ntp-status response:?\s*/i, '');
-		return detail ? `主机返回的 NTP 状态数据无效：${detail}` : '主机返回的 NTP 状态数据无效。';
+		const detail = cleanHostDetail(raw.replace(/^invalid ntp-status response:?\s*/i, ''));
+		return detail
+			? `主机返回的 NTP 状态数据无效：${detail}`
+			: '主机返回的 NTP 状态数据无效，请稍后重试。';
 	}
 	if (/^pending settings draft must be applied/i.test(raw)) {
 		return '请先保存并应用配置草稿，再下发 NTP 配置到主机。';
 	}
 	if (/^service control failed$/i.test(raw)) return '主机服务控制操作失败。';
-	return `主机 NTP 控制失败：${raw}`;
+	return `主机 NTP 控制失败：${cleanHostDetail(raw) ?? '请稍后重试或联系管理员'}`;
 }
 
 const NTP_VALIDATION_PREFIXES = [
@@ -602,7 +663,7 @@ export function translateNtpValidationDetail(detail: string): string {
 		if (/^(?:invalid NTP server list|invalid NTP request)$/i.test(body)) {
 			return 'NTP 服务器列表无效。';
 		}
-		return `NTP 配置校验失败：${body}`;
+		return /[\u4e00-\u9fff]/.test(body) ? `NTP 配置校验失败：${body}` : 'NTP 配置校验未通过。';
 	});
 	return translated.join('；');
 }
@@ -655,7 +716,7 @@ export function describeNtpError(error: unknown): string {
 		if (error.status === 409) {
 			const detail = (error.detail || error.message || '').trim();
 			if (/pending settings draft must be applied/i.test(detail)) {
-				return '请先保存并应用配置草稿：当前 settings 草稿尚未应用，无法下发 NTP 配置到主机。';
+				return '请先保存并应用配置草稿：当前配置草稿尚未应用，无法下发 NTP 配置到主机。';
 			}
 			if (/service control is busy/i.test(detail)) {
 				return '服务控制通道正忙（另一项服务操作正在进行），请稍后重试。';
@@ -675,22 +736,26 @@ export function describeNtpError(error: unknown): string {
 				return translateNtpControlError(detail);
 			}
 			if (error.code === 'unavailable') {
-				if (!detail) return '服务控制通道不可用，请检查 sentinel-control.socket。';
+				if (!detail) return '服务控制组件不可用，请联系管理员检查。';
 				if (/^service control/i.test(detail)) return translateNtpControlError(detail);
-				return `服务控制通道不可用：${detail}`;
+				const cleaned = cleanHostDetail(detail);
+				return cleaned
+					? `服务控制组件不可用：${cleaned}`
+					: '服务控制组件不可用，请联系管理员检查。';
 			}
-			return detail ? `服务暂不可用：${detail}` : '服务暂不可用，请稍后重试。';
+			const cleaned = cleanHostDetail(detail);
+			return cleaned ? `服务暂不可用：${cleaned}` : '服务暂不可用，请稍后重试。';
 		}
 		if (error.status === 400) {
 			return `校验失败：${translateNtpValidationDetail(error.detail || error.message || '')}`;
 		}
 		if (error.status === 500) {
-			return `服务端错误：${error.detail || error.message || '内部错误'}`;
+			return '服务暂不可用，请稍后重试。';
 		}
-		return `请求失败（HTTP ${error.status}）：${error.detail || error.message}`;
+		return `请求失败（HTTP ${error.status}），请稍后重试。`;
 	}
 	if (error instanceof Error) {
-		return error.message ? `无法连接后端服务：${error.message}` : '无法连接后端服务，请稍后重试。';
+		return '无法连接服务，请确认服务已启动或联系管理员。';
 	}
 	return '请求失败，请稍后重试。';
 }

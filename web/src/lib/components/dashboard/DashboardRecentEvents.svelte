@@ -16,7 +16,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">最近事件</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				最新 20 条匹配告警 · 点击在 /alerts 打开详情（alert_id 深链）
+				最新 20 条匹配告警 · 点击打开告警详情
 			</p>
 		</div>
 		<span class="shrink-0 text-[12px] leading-snug text-ink-3">
@@ -36,7 +36,7 @@
 				<span>类型</span>
 				<span>级别</span>
 				<span>时间</span>
-				<span>ID</span>
+				<span>告警 ID</span>
 			</div>
 			<ul class="divide-y divide-line">
 				{#each events as event (`${event.alert_id}:${event.ts}`)}
@@ -90,7 +90,7 @@
 								{formatDashboardTime(event.ts)}
 							</span>
 							<span class="col-span-2 min-w-0 lg:col-span-1">
-								<span class="block text-[11px] text-ink-3 lg:hidden">ID</span>
+								<span class="block text-[11px] text-ink-3 lg:hidden">告警 ID</span>
 								<span class="num break-all text-[11px] text-ink-3">
 									{event.alert_id}
 								</span>

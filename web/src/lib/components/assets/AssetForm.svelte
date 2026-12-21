@@ -68,8 +68,8 @@
 			</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				{mode === 'create'
-					? 'POST /api/v1/assets · 仅管理员可写 · 创建后可在资产卡片中添加网段'
-					: 'PUT /api/v1/assets/{id} · 整份替换：清空的选填字段会置为 null'}
+					? '仅管理员可写 · 创建后可在资产卡片中添加网段'
+					: '完整保存资产信息：清空的选填字段会被移除'}
 			</p>
 		</div>
 	</header>
@@ -81,7 +81,7 @@
 				<input
 					type="text"
 					class="input mt-1 min-w-0 {errors.name ? 'border-danger' : ''}"
-					placeholder="例如 db-1（唯一，告警的 src_asset/dst_asset 使用此名）"
+					placeholder="例如 db-1（唯一，告警关联资产时使用此名）"
 					bind:value={values.name}
 					oninput={() => clearError('name')}
 					disabled={disabled || busy}
@@ -101,7 +101,7 @@
 					disabled={disabled || busy}
 				>
 					{#each ASSET_TYPES as type (type)}
-						<option value={type}>{assetTypeLabel(type)}（{type}）</option>
+						<option value={type}>{assetTypeLabel(type)}</option>
 					{/each}
 				</select>
 				{#if errors.asset_type}
@@ -119,7 +119,7 @@
 				>
 					{#each CRITICALITIES as level (level)}
 						{@const meta = criticalityMeta(level)}
-						<option value={level}>{meta.label}（{level}）</option>
+						<option value={level}>{meta.label}</option>
 					{/each}
 				</select>
 				{#if errors.criticality}
@@ -128,7 +128,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">分组（group）</span>
+				<span class="field-label">分组</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
@@ -139,7 +139,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">负责人（owner）</span>
+				<span class="field-label">负责人</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
@@ -150,7 +150,7 @@
 			</label>
 
 			<label class="block min-w-0 sm:col-span-2 xl:col-span-3">
-				<span class="field-label">标签（tags，逗号或换行分隔）</span>
+				<span class="field-label">标签（逗号或换行分隔）</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
@@ -171,7 +171,7 @@
 			</label>
 
 			<label class="block min-w-0 sm:col-span-2 xl:col-span-4">
-				<span class="field-label">描述（description）</span>
+				<span class="field-label">描述</span>
 				<textarea
 					rows="2"
 					class="input mt-1 h-auto min-h-[56px] min-w-0 py-1.5"

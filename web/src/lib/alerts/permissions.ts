@@ -17,7 +17,7 @@ export function isReadOnlyUser(user: Pick<Me, 'effective_role'> | null | undefin
 export function readOnlyReason(user: Pick<Me, 'effective_role'> | null | undefined): string {
 	if (!user) return '未登录或会话不可用，无法执行处置操作。';
 	if (user.effective_role === 'viewer') {
-		return '当前账号为只读（viewer），可查看告警与下载 PCAP，但不能确认、关闭、备注或创建抑制规则。';
+		return '当前账号为只读账号，可查看告警与下载 PCAP，但不能确认、关闭、备注或创建抑制规则。';
 	}
 	return '当前账号权限不足，无法执行处置操作。';
 }

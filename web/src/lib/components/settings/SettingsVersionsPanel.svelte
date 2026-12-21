@@ -4,14 +4,17 @@
 		type SettingsVersionDetail,
 		type SettingsVersionItem
 	} from '$lib/api/client';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import SettingsDiff from '$lib/components/settings/SettingsDiff.svelte';
-	import { diffChangeSummary } from '$lib/settings/diff';
+	import { diffChangeSummary, sanitizeConfigTomlForDisplay } from '$lib/settings/diff';
 	import {
+		generatedFileNameLabel,
 		versionActorLabel,
 		versionSourceLabel,
 		versionStatusMessage,
 		versionStatusMeta
 	} from '$lib/settings/format';
+	import { configKeyLabel } from '$lib/settings/labels';
 	import { settingsErrorMessage } from '$lib/settings/model';
 	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
@@ -106,10 +109,15 @@
 <section class="panel min-w-0 space-y-3 p-3">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置版本历史</h2>
+			<div class="flex min-w-0 flex-wrap items-center gap-1">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置版本历史</h2>
+				<InfoHint
+					label="配置版本历史"
+					text="每次应用、导入或回滚都会生成一个版本快照（已去除所有密钥值），最多显示 500 条，最新在前。回滚只恢复非敏感配置，已保存的密钥值保留当前，不随版本恢复。"
+				/>
+			</div>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				来源 GET /api/v1/settings/versions?limit={limit}（最新在前，后端上限 500，无更高分页）·
-				回滚会恢复非敏感配置并生成新版本，secret 值保留当前不随版本恢复。
+				最多显示 500 条（当前显示 {limit} 条），最新在前；回滚会恢复非敏感配置并生成新版本，密钥值保持不变。
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -121,7 +129,7 @@
 						value={limit}
 						onchange={(event) => onLimitChange(Number(event.currentTarget.value))}
 						disabled={loading || busy}
-						title="GET /settings/versions?limit= 契约允许 1–500，默认 50"
+						title="每次最多显示 500 条，默认 50 条"
 					>
 						{#each LIMIT_OPTIONS as option (option)}
 							<option value={option}>{option} 条</option>
@@ -168,7 +176,7 @@
 				</div>
 				<div class="flex flex-wrap items-center gap-2">
 					<span class="badge {detailBadge.className}">
-						{detailBadge.label}（{detail.status}）
+						{detailBadge.label}
 					</span>
 					<button
 						type="button"
@@ -186,9 +194,11 @@
 					<dd class="break-words text-ink-2">{versionStatusMessage(detail)}</dd>
 				</div>
 				<div class="min-w-0">
-					<dt class="text-[11px] text-ink-3">已配置密钥键名（不回显值）</dt>
-					<dd class="num break-all text-[11px] text-ink-2">
-						{detail.secret_keys.length > 0 ? detail.secret_keys.join(', ') : '无'}
+					<dt class="text-[11px] text-ink-3">已配置密钥项（不回显值）</dt>
+					<dd class="break-all text-[11px] text-ink-2">
+						{detail.secret_keys.length > 0
+							? detail.secret_keys.map(configKeyLabel).join('、')
+							: '无'}
 					</dd>
 				</div>
 				<div class="min-w-0">
@@ -206,8 +216,8 @@
 							<ul class="mt-1.5 space-y-1">
 								{#each detail.files as file (file.path)}
 									<li class="num break-all text-[11px] text-ink-3">
-										<span class="text-ink-2">{file.path}</span>
-										<span class="ml-1 text-ink-3">sha256={file.sha256}</span>
+										<span class="text-ink-2">{generatedFileNameLabel(file.path)}</span>
+										<span class="ml-1 text-ink-3">校验值：{file.sha256}</span>
 									</li>
 								{/each}
 							</ul>
@@ -221,10 +231,12 @@
 			{#if detail.config_toml}
 				<details class="term-block min-w-0">
 					<summary class="term-bar cursor-pointer text-[12px] font-medium">
-						脱敏配置快照（config_toml，已去除所有 secret 值）
+						脱敏配置快照（已去除所有密钥值）
 					</summary>
 					<pre
-						class="term-body num max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words">{detail.config_toml}</pre>
+						class="term-body num max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words">{sanitizeConfigTomlForDisplay(
+							detail.config_toml
+						)}</pre>
 				</details>
 			{:else}
 				<p class="text-[12px] text-ink-3">
@@ -265,6 +277,7 @@
 		<ul class="divide-y divide-line overflow-hidden border border-line">
 			{#each versions as item (item.id)}
 				{@const badge = versionStatusMeta(item.status)}
+				{@const message = versionStatusMessage(item)}
 				{@const rollbackable =
 					(item.status === 'applied' || item.status === 'superseded') && canManage}
 				<li
@@ -278,11 +291,8 @@
 								<span class="num text-[13px] leading-[18px] font-semibold text-ink">
 									v{item.version}
 								</span>
-								<span
-									class="badge {badge.className}"
-									title={item.status}
-								>
-									{badge.label}（{item.status}）
+								<span class="badge {badge.className}">
+									{badge.label}
 								</span>
 								{#if item.source_version != null}
 									<span class="badge border-primary-line bg-primary-tint text-primary">
@@ -300,7 +310,7 @@
 										? 'text-danger'
 										: 'text-ink-2'}"
 								>
-									{item.status_message}
+									{message}
 								</p>
 							{/if}
 						</div>
@@ -322,7 +332,7 @@
 									回滚到此版本…
 								</button>
 							{:else}
-								<span class="text-[11px] text-ink-3" title="仅 applied/superseded 版本可回滚">
+								<span class="text-[11px] text-ink-3" title="仅已应用或已被取代的版本可回滚">
 									不可回滚
 								</span>
 							{/if}
@@ -351,8 +361,8 @@
 			<div class="dialog-panel w-full max-w-[440px] p-4">
 				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认回滚配置版本</h3>
 				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-					确认回滚到版本 v{pendingRollback}？会将该版本的非敏感配置恢复为 desired
-					并立即应用生成新版本；已保存的 secret 值保留当前，不随版本恢复。
+					确认回滚到版本 v{pendingRollback}？会将该版本的非敏感配置恢复为草稿配置
+					并立即应用生成新版本；已保存的密钥值保留当前，不随版本恢复。
 				</p>
 				{#if rollbackError}
 					<p class="mt-3 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-2 text-[12px] text-danger" role="alert">

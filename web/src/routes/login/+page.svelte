@@ -86,7 +86,7 @@
 			</svg>
 			<div class="flex flex-col leading-tight">
 				<p class="text-[13px] font-semibold tracking-[0.08em] text-ink">SENTINEL</p>
-				<p class="text-[11px] text-ink-3">被动网络 IDS · 监听台</p>
+				<p class="text-[11px] text-ink-3">被动网络安全监测 · 监听台</p>
 			</div>
 		</div>
 
@@ -139,7 +139,7 @@
 				{submitting ? '登录中…' : '登录'}
 			</button>
 
-			<p class="text-center text-[11px] text-ink-3">本地会话认证 · Cookie + CSRF</p>
+			<p class="text-center text-[11px] text-ink-3">使用本地账号安全登录</p>
 		</form>
 
 		<p class="mt-4 text-center text-[12px] text-ink-3">

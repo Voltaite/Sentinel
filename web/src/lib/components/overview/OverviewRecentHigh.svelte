@@ -28,11 +28,11 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">最近高危告警</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				severity = 1 · 最新 {formatNumber(events.length)} 条 · 北京时间（UTC+8）
+				严重级别 · 最新 {formatNumber(events.length)} 条 · 北京时间（UTC+8）
 			</p>
 		</div>
 		<a href={alertsHref} class="shrink-0 text-[12px] leading-snug text-link hover:text-link-hover hover:underline">
-			查看告警 Triage
+			查看告警处置
 		</a>
 	</header>
 
@@ -51,7 +51,7 @@
 			>
 				<span>时间</span>
 				<span>级别</span>
-				<span>签名</span>
+				<span>规则签名</span>
 				<span>源 → 目标:端口</span>
 				<span>类型</span>
 				<span>状态</span>
@@ -76,7 +76,7 @@
 								</span>
 							</span>
 							<span class="col-span-2 min-w-0 xl:col-span-1">
-								<span class="block text-[11px] text-ink-3 xl:hidden">签名</span>
+								<span class="block text-[11px] text-ink-3 xl:hidden">规则签名</span>
 								<span
 									class="block truncate text-ink"
 									title={signatureLabel(event.signature, event.signature_zh)}

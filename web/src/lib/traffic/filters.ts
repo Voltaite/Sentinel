@@ -277,13 +277,13 @@ function validateTime(fromRaw: string, toRaw: string): string | null {
 	if (fromRaw) {
 		fromMs = parseRfc3339Ms(fromRaw);
 		if (fromMs === null) {
-			return '开始时间需为 RFC 3339 时间（包含时刻与时区，如 2026-12-16T00:00:00Z）';
+			return '开始时间需为标准时间格式（包含时刻与时区，如 2026-12-16T00:00:00Z）';
 		}
 	}
 	if (toRaw) {
 		toMs = parseRfc3339Ms(toRaw);
 		if (toMs === null) {
-			return '结束时间需为 RFC 3339 时间（包含时刻与时区，如 2026-12-16T00:00:00Z）';
+			return '结束时间需为标准时间格式（包含时刻与时区，如 2026-12-16T00:00:00Z）';
 		}
 	}
 	if (fromMs !== null && toMs !== null && fromMs >= toMs) {
@@ -304,13 +304,13 @@ function validatePort(label: string, raw: string): string | null {
 
 function validateFlowId(raw: string): string | null {
 	if (!raw) return null;
-	if (!/^\d+$/.test(raw)) return '流 ID 需为 64 位无符号十进制整数';
+	if (!/^\d+$/.test(raw)) return `流编号需为数字（0 到 ${MAX_U64_DECIMAL}）`;
 	const normalized = raw.replace(/^0+/, '') || '0';
 	if (
 		normalized.length > MAX_U64_DECIMAL.length ||
 		(normalized.length === MAX_U64_DECIMAL.length && normalized > MAX_U64_DECIMAL)
 	) {
-		return `流 ID 超出 u64 范围（最大 ${MAX_U64_DECIMAL}）`;
+		return `流编号超出有效范围（最大 ${MAX_U64_DECIMAL}）`;
 	}
 	return null;
 }
@@ -334,14 +334,14 @@ function validateCommon(
 		return '任意 IP 需为有效的 IPv4 或 IPv6 地址';
 	}
 	if (cleanText(srcIp) && normalizeIpAddress(cleanText(srcIp)) === null) {
-		return '源 IP 需为有效的 IPv4 或 IPv6 地址';
+		return '来源 IP 需为有效的 IPv4 或 IPv6 地址';
 	}
 	if (cleanText(dstIp) && normalizeIpAddress(cleanText(dstIp)) === null) {
 		return '目标 IP 需为有效的 IPv4 或 IPv6 地址';
 	}
 	const portError =
-		validatePort('源端口', cleanText(srcPort)) ??
-		validatePort('目标端口', cleanText(dstPort)) ??
+		validatePort('来源端口', cleanText(srcPort)) ??
+		validatePort('目的端口', cleanText(dstPort)) ??
 		validatePort('任意端口', cleanText(port));
 	if (portError) return portError;
 	return null;
@@ -407,12 +407,12 @@ export function parseEventKind(raw: string | null | undefined): {
 
 const COMMON_EMPTY_CHECKS: Array<[string, string]> = [
 	['ip', '任意 IP 不能为空'],
-	['src_ip', '源 IP 不能为空'],
+	['src_ip', '来源 IP 不能为空'],
 	['dst_ip', '目标 IP 不能为空'],
-	['src_port', '源端口不能为空'],
-	['dst_port', '目标端口不能为空'],
+	['src_port', '来源端口不能为空'],
+	['dst_port', '目的端口不能为空'],
 	['port', '任意端口不能为空'],
-	['flow_id', '流 ID 不能为空']
+	['flow_id', '流编号不能为空']
 ];
 
 function emptyRawChecks(params: URLSearchParams, extra: Array<[string, string]>): string | null {

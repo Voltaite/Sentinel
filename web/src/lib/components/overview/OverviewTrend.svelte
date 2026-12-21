@@ -24,7 +24,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">告警趋势</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				按时间桶堆叠 sev1–sev4 · 北京时间（UTC+8）
+				按严重级别堆叠 · 北京时间（UTC+8）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] leading-snug text-ink-3">
@@ -49,7 +49,7 @@
 
 	{#if hasUnknownSeverity}
 		<p class="mt-1 text-[11px] leading-snug text-ink-4">
-			部分告警级别不在 sev1–sev4 内，仅计入总数，未显示在堆叠柱中。
+			部分告警的严重级别不在常规范围内，仅计入总数，未显示在堆叠柱中。
 		</p>
 	{/if}
 

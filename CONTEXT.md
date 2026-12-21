@@ -616,13 +616,13 @@
   并发提交；保存成功仅在 `editor.key` 仍是发起请求的那一份时才关闭表单，
   避免旧请求返回关掉新打开的编辑表单。
 - **传感器页 `/sensor`**：`GET /api/v1/sensor` 全部实际字段按采集、EVE 管线、
-  spool、存储/PCAP 分组展示，提供总体健康徽标（storage/schema/ingest/eve）、
+  spool、存储/抓包分组展示，提供总体健康徽标（storage/schema/ingest/eve）、
   `eve_connected`、ClickHouse 与 schema 徽标、队列与 spool 占用进度条、累计
-  计数器告警着色、`pcap=null` 空态；全部原始响应折叠为 JSON。支持手动刷新
+  计数器告警着色、`pcap=null` 空态；不再显示原始 JSON 折叠区。支持手动刷新
   与 3/5/10 秒可选自动轮询（默认关闭），`$effect` 清理 interval，组件销毁
   废弃在途请求；旧数据刷新失败保留当前内容并显示错误条。页面在渲染前对
   `capture`/`ingest`/`spool`/`storage`（以及非 null 的 `pcap`）做最小存在性
-  判断，异常响应显示结构异常提示与原始 JSON 而不整页崩溃；`formatTimestamp`
+  判断，异常响应仅显示结构异常提示文字而不整页崩溃；`formatTimestamp`
   对空/无效时间显示为“—”。指标格式、结构检查与健康判定纯函数在
   `web/src/lib/sensor/format.ts`。
 - **传感器契约缺口（页面显式标注）**：后端未提供瞬时 pps、带宽、EVE 延迟、
@@ -3422,8 +3422,8 @@
   （`auth/key/token/secret/password/sig` 等）仍禁止。
 - **无 key 行为**：带 `{auth_key}` 的源未配置 Auth-Key 时配置仍合法，单个源更新
   跳过：不发网络请求、不计该源连续失败、不触发该源失败告警、不使用 `last_good`
-  回退，状态 `needs_auth_key`（界面“需要 Auth-Key”，消息提示“设置 → 规则调度”，
-  API/`status.json`/CLI 同样反映）；ET Open 与 SSLBL 证书源仍正常更新。若配置
+  回退，状态 `needs_auth_key`（界面“需要访问密钥”，消息提示“需要配置访问密钥，请前往
+  设置 → 规则调度 配置并保存应用。”，API/`status.json`/CLI 同样反映）；ET Open 与 SSLBL 证书源仍正常更新。若配置
   只有占位符源且均未配置 key（其他无 key 源被移除或禁用），整轮更新明确失败并
   保留 last good，全局失败计数与第三次失败告警照常记录。设置页 PATCH Auth-Key
   后需 apply，且 `rules.sources` 非热更新，需重启 `sentinel serve`（沿用
@@ -3870,7 +3870,7 @@
 ### 单行顶栏布局
 
 - `web/src/lib/components/AppShell.svelte` 顶部 `<header>`（`sticky top-0 z-30 border-b border-topbar-line bg-topbar`，`bind:clientHeight={headerHeight}`）由两行收为单行不换行：内层 `flex min-h-14 items-center gap-1.5 px-2 sm:gap-3 sm:px-4`，无 `flex-wrap`。顺序为品牌链接 → 全站唯一 `nav[aria-label="主导航"]`（`flex h-14 min-w-0 flex-1 items-stretch gap-1 overflow-x-auto`，同行占满中间、无 `border-t` 分隔）→ 右侧区 `flex shrink-0 items-center gap-1 sm:gap-2`。
-- 品牌响应式退化：链接 `aria-label="SENTINEL 总览"`、`shrink-0`；30×30 内联 SVG 图标始终显示，词标容器 `hidden flex-col leading-tight md:flex`（`<md` 仅图标，`md+` 显示 `SENTINEL`），副标题 `被动网络 IDS · 监听台` 为 `hidden text-[11px] text-topbar-muted wide:block`（仅 `wide+` 即 1440px 显示）。导航链接 `shrink-0 whitespace-nowrap`、不固定 `h-14`（由导航容器 `h-14` + `items-stretch` 自适应高度），16×16 图标 `hidden h-4 w-4 shrink-0 wide:block`（仅 `wide+` 显示），文字标签始终显示；8 项顺序与标签不变（总览、告警 Triage、流量、事件、规则、资产、传感器、设置）。1440/1080 视口 8 项完整显示；更窄只在导航容器内横向滚动，不折行、不产生页面级横向溢出；320×640 下同样可滚到「设置」并点击、无页面级溢出。
+- 品牌响应式退化：链接 `aria-label="SENTINEL 总览"`、`shrink-0`；30×30 内联 SVG 图标始终显示，词标容器 `hidden flex-col leading-tight md:flex`（`<md` 仅图标，`md+` 显示 `SENTINEL`），副标题 `被动网络安全监测 · 监听台` 为 `hidden text-[11px] text-topbar-muted wide:block`（仅 `wide+` 即 1440px 显示）。导航链接 `shrink-0 whitespace-nowrap`、不固定 `h-14`（由导航容器 `h-14` + `items-stretch` 自适应高度），16×16 图标 `hidden h-4 w-4 shrink-0 wide:block`（仅 `wide+` 显示），文字标签始终显示；8 项顺序与标签不变（总览、告警处置、流量、事件、规则、资产、传感器、设置）。1440/1080 视口 8 项完整显示；更窄只在导航容器内横向滚动，不折行、不产生页面级横向溢出；320×640 下同样可滚到「设置」并点击、无页面级溢出。
 - 右侧区顺序：统一检索放大镜按钮 → `ThemeToggle variant="topbar"` → 开放模式 badge「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+ 仅 `wide+`（1440）的「账号角色 …」+「退出登录」/「退出中…」。用户名 `<sm` 隐藏（`max-w-24 xl:max-w-32`）；退出按钮 `btn btn-ghost btn-sm px-2`。
 - `ThemeToggle.svelte` 按 `variant` 区分：仅 `variant === 'topbar'` 时文字 `hidden text-[12px] leading-none sm:inline`（`<sm` 仅图标）；登录页 `variant="page"` 使用 `text-[12px] leading-none`，所有宽度保留「深色/浅色」文字；两者均保留 `aria-pressed`/`aria-label`/`title`/`onclick`。
 - skip link「跳到主要内容」与 `#main-content` 保留；`<main>` 兜底类 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-20 p-3 sm:p-4 lg:p-6`（原 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]` 改为 `scroll-mt-20`），`headerHeight > 0` 时仍写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（ResizeObserver 驱动）适配单行实际高度；页脚（2026-12-21 起已精简为产品名 `Sentinel` +「关于与许可」链接 + MaxMind/DB-IP 简要署名，原 `SENTINEL P3 · WebUI` 与规则源摘要移出，见文末）。
@@ -3894,12 +3894,12 @@
 - 截图：真实构建截图仍为 `/tmp/opencode/topbar-v2/`（共 16 张：`topbar-v2-{dark,light}-{1920,1440,1080,720,320}.png` 10 张 dashboard、`topbar-v2-search-{dark,light}-{1440,320}.png` 4 张搜索展开态、`topbar-v2-auth-{dark,light}-1440.png` 2 张登录态；远端与本机一致；审查修复未改变顶栏/主题在截图视口的呈现）。
 - 已知限制/未覆盖：角色不一致（`effective_role !== role`）的种子账号 E2E 未覆盖（靠 `wide:inline` 断点与源码断言保证 1080 隐藏）；Firefox/Windows 经典滚动条平台未实测（导航链接靠容器 `items-stretch` 自适应高度缓解裁切）；`Escape` 与告警抽屉/dialog 同时在焦点的组合场景仍无专门 E2E（已补 `window` 冒泡探针验证焦点移出浮层时页面级监听收到未 `defaultPrevented` 的 Escape，并靠焦点范围实现与用例覆盖）。
 
-## 规则源简短中文说明（2026-12-20，分支 `rule-source-labels`）
+## 规则源功能化中文名、说明与格式标签（2026-12-21 客户界面文案同步）
 
-- **前端纯映射**：`web/src/lib/rules/format.ts` 新增 `sourceDescription(name: string): string | null`，与 `sourceLicenseLabel`/`sourceFormatLabel` 同构；映射默认四源 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus` 与 `ipsum`、`local`、旧 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3` 的简短中文说明；未知或自定义源（如 `e2e-rules`）返回 `null`，前端不渲染空白/错误文案。源说明由前端按源名映射，未知源不显示；后端 `RuleSourceView`/`SettingsRuleSource` 不新增 description 字段，未改 API/OpenAPI/`schema.ts`/配置。
-- **展示位置与样式**：设置页 `SettingsForm.svelte` 规则源卡片源名下方与规则页 `RuleSourcesPanel.svelte` 源名列（源名与 URL 之间）各增加一行 `text-[11px] leading-snug text-ink-3 break-words`（`data-rule-source-description`），位于 `min-w-0` 容器内；禁用/未配置 Auth-Key 源仍显示，不挤压右侧 `flex shrink-0 flex-wrap` 徽标组，不改变启停/状态/Auth-Key 逻辑、`role="list"` 名「规则源列表」、既有 `data-*` 与 RuleSourcesPanel grid 列模板。总览 `OverviewRules`、版本详情 `RuleVersionsPanel` 来源摘要、有效性窄表与告警抽屉未加入长文案（保留既有总览等高/溢出断言与窄列布局）。
-- **文案**：`et/open`「Emerging Threats 开源 Suricata 规则集（通用威胁与攻击规则）」；`abuse.ch/sslbl-cert`「abuse.ch SSLBL 恶意 TLS 证书黑名单（按证书指纹拦截）」；`abuse.ch/threatfox`「abuse.ch ThreatFox 恶意软件 IOC 库（IP / 域名 / URL 等威胁指标）」；`abuse.ch/urlhaus`「abuse.ch URLhaus 恶意 URL 规则（HTTP 精确 URL 匹配）」；`ipsum`「IPsum 多黑名单汇总的恶意 / 扫描器 IP 列表（ip-list 转换）」；`local`「本地自定义规则（部署方自行维护）」；`abuse.ch/feodotracker`「abuse.ch Feodo Tracker 僵尸网络 C2 黑名单（历史兼容源）」；`abuse.ch/sslbl-ja3`「abuse.ch SSLBL JA3 恶意 TLS 指纹黑名单（历史兼容源）」。依据 `deploy/rules/README.md`、`deploy/rules/LICENSES.md`、`docs/THIRD_PARTY.md`。
-- **测试与文档**：`web/src/lib/rules/format.test.ts` 增加默认四源关键词、`ipsum`/`local`/历史源与未知源 `null` 断言；新增 `web/e2e/specs/rule-source-labels.spec.ts`（`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，含禁用源、`auth_key_configured=false`/`needs_auth_key` 源与未知自定义源 `custom/rules`；设置页与规则页均显示四条默认源说明，未知源行可见且无 `[data-rule-source-description]`/兜底说明；1920/720 视口 × 深/浅主题无横向溢出与行/面板不溢出），E2E spec 文件数 13 → 14（合并 #22 的 `topbar-search.spec.ts` 后共 15，合并 #23 的 `overview-timeline.spec.ts` 后共 16）。文档同步 `docs/CHANGELOG.md`、`docs/USER.md`（§4.1/§7）、`web/README.md`、`web/DESIGN_SCIFI.md`（§5.6/§8 E2E 计数）、`web/DESIGN_OVERVIEW.md`（仅同步 E2E spec 计数 14 个，未改 `OverviewRules`）与本文件。
+- **前端纯映射**：`web/src/lib/rules/format.ts` 按源名与 `format` 纯映射功能化中文显示名、简短说明与格式标签；覆盖默认四源 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus` 及 `ipsum`、`local`、历史兼容源 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`；未知或自定义源不渲染固定说明（保留原源名/格式，不做猜测）。后端 `RuleSourceView`/`SettingsRuleSource` 不新增 description 字段，未改 API/OpenAPI/`schema.ts`/配置。
+- **展示位置与样式**：设置页规则源卡片与规则页 `RuleSourcesPanel` 源名列显示功能化中文名与简短说明（`data-rule-source-description`，`text-[11px] leading-snug text-ink-3 break-words`，位于 `min-w-0` 容器内）；禁用或未配置访问密钥的源仍显示，不挤压右侧 `flex shrink-0 flex-wrap` 徽标组，不改变启停/状态/访问密钥逻辑、`role="list"` 名「规则源列表」、既有 `data-*` 与 RuleSourcesPanel grid 列模板。规则源行不再展示上游 URL 与品牌许可长摘要，改为提供到 `/about`（「关于与许可」）的许可与署名入口；真实上游来源与许可映射保留在 `/about`、`docs/THIRD_PARTY.md` 与 `deploy/rules/LICENSES.md`。源类型按 `format` 映射为中文标签：`rules`→检测规则、`tar.gz`→规则归档、`feodo-csv`→CSV 威胁列表、`ip-list`→IP / CIDR 列表。
+- **文案**：`et/open`「通用威胁检测规则」/「覆盖常见攻击与恶意行为的通用检测规则」；`abuse.ch/sslbl-cert`「恶意证书指纹规则」/「按 TLS 证书指纹拦截已知恶意证书」；`abuse.ch/threatfox`「恶意软件情报规则」/「按 IP、域名、URL 等指标识别恶意软件活动」；`abuse.ch/urlhaus`「恶意 URL 拦截规则」/「精确匹配并拦截恶意 URL」；`ipsum`「恶意扫描 IP 规则」/「汇总高风险 IP，拦截扫描与滥用主机」；`local`「本地自定义规则」/「由部署方自行维护的本地规则」；`abuse.ch/feodotracker`「僵尸网络 C2 规则（历史兼容）」/「拦截僵尸网络命令与控制地址（历史兼容来源）」；`abuse.ch/sslbl-ja3`「恶意 TLS 指纹规则（历史兼容）」/「按 TLS 客户端指纹拦截已知恶意程序（历史兼容来源）」。许可与上游事实仍以 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md` 为准。
+- **测试与文档**：`web/src/lib/rules/format.test.ts` 覆盖默认四源、`ipsum`/`local`/历史源与未知源的新显示名、说明与格式标签断言；`web/e2e/specs/rule-source-labels.spec.ts` 更新为功能化中文名/说明、`/about` 许可入口与不展示上游 URL/许可摘要；E2E spec 文件数当前 19 个（含 `no-upstream-names.spec.ts`）；最终门禁 Vitest 59 个测试文件 / 731 个用例、Playwright 19 个 spec / 72 passed。文档同步 `docs/CHANGELOG.md`、`docs/USER.md`（§4.1/§7）、`web/README.md`、`web/DESIGN_SCIFI.md`（§5.6/§8 E2E 计数）、`web/DESIGN_OVERVIEW.md` 与本文件。
 
 ## WebUI 说明浮层 InfoHint 与 NtpPanel 试点（2026-12-21，分支 `infohint`）
 
@@ -3944,9 +3944,9 @@
   `left=656`）；`web/e2e/specs/info-hint.spec.ts` 15 个常规用例 + 截图用例（新增焦点移出后 Escape
   探针 ≥1 且不抢焦点、NtpPanel 真实确认对话框共存时 Escape 正常关闭并归还打开按钮、滚动后聚焦屏外触发器等待 200ms
   仍可见、720×360 底部翻转 `data-placement="top"` 与 6px 间距、1440/720/320 水平居中/8px 夹紧与
-  6px 垂直间距、20px 根字号 1024/320 实测宽度不溢出），E2E spec 当时共 17 个（合并关于与许可页后仓库共 18 个）。最终 `scripts/ci.sh web
-  openapi e2e embed`（`SENTINEL_TEST_CLICKHOUSE=1`）结果：Vitest **58 个测试文件 / 699
-  个用例**通过、Playwright **66 passed**、OpenAPI up to date、embed 退出码 0；12 张真实截图在
+  6px 垂直间距、20px 根字号 1024/320 实测宽度不溢出），E2E spec 当时共 17 个（合并关于与许可页后 18 个，最终 19 个）。`scripts/ci.sh web
+  openapi e2e embed`（`SENTINEL_TEST_CLICKHOUSE=1`）结果：后续最终门禁 Vitest **59 个测试文件 / 731
+  个用例**通过、Playwright **19 个 spec / 72 passed**、OpenAPI up to date、embed 退出码 0；12 张真实截图在
   `/tmp/opencode/infohint-shots/`（`infohint-{theme}-{width}x{height}-{title|server}.png`）。文档同步
   `docs/CHANGELOG.md`、`docs/USER.md`、`web/README.md`、`web/DESIGN_SCIFI.md`（顶部增量、§4.3、§8.1
   spec 计数、§9）与本文件。
@@ -3959,4 +3959,5 @@
 
 - **页面与路由**：新增只读路由 `/about`「关于与许可」（`web/src/routes/about/+page.svelte`），匿名、登录、开放模式（`require_auth=false`）与后端不可达时均可访问；入口为登录页底部链接与全局页脚组件（`web/src/lib/components/AppFooter.svelte`，由 `AppShell.svelte` 与 `/about` 匿名独立框架渲染）的「关于与许可」链接，直接访问 `/about` 亦可。页面展示产品信息（版本由 `GET /api/v1/health` 动态获取，失败降级；自身许可 Apache-2.0 与仓库 <https://github.com/GloamingCN/Sentinel>）、开源组件（WebUI 与 Rust 主要依赖；运行组件 Suricata、ClickHouse 服务端、Debian `trixie-slim` 基础镜像）、威胁情报/规则源许可与署名（ET Open、SSLBL、URLhaus、ThreatFox、IPsum、本地规则与历史 Feodo 源）与 GeoIP 署名（MaxMind 完整署名句 + DB-IP CC BY 4.0 链接）；ClickHouse 以镜像/二进制形式随发行介质附带时的声明义务、Debian 基础镜像许可/归属、Suricata 随发行形态附带义务、ThreatFox/URLhaus 商业使用订阅与历史 Feodo 源当前适用条款等条目标注“待法务确认”。
 - **页脚**：`AppFooter.svelte`（由 `AppShell.svelte` 与 `/about` 匿名独立框架两处渲染的全局页脚）移除 `SENTINEL P3 · WebUI` 文案与规则源许可长摘要，精简为产品名 `Sentinel`、「关于与许可」(`/about`) 链接与 MaxMind/DB-IP 简短署名；合规必须可达的 MaxMind 完整署名句（<https://www.maxmind.com>）与 DB-IP 链接（锚文本「IP Geolocation by DB-IP」，<https://db-ip.com>，CC BY 4.0）保留，`/about` 同样展示这两项。规则源完整许可与署名收拢至 `/about` 与 `docs/THIRD_PARTY.md`。
-- **文档与测试**：`docs/THIRD_PARTY.md` 补录 ClickHouse 服务端、Debian `trixie-slim` 基础镜像、历史 `abuse.ch/feodotracker` 自定义源与依赖许可复核，并在 §5/§6/§7 更新 `/about` 与页脚署名要求、列出待法务确认项；同步 `deploy/rules/LICENSES.md`、`docs/USER.md`（新增 §10「关于与许可（/about）」与 §4.1 页脚描述）、`docs/CHANGELOG.md`、`web/README.md`。新增 E2E `web/e2e/specs/about-license.spec.ts`（覆盖 `/about` 匿名/登录/开放模式与后端不可达入口、页脚精简/署名链接与版本获取失败降级；合并后 spec 文件共 18 个）。旧页脚 `SENTINEL P3 · WebUI` 仅作为 2026-12-20 历史记录保留，不再代表当前实现。
+- **文档与测试**：`docs/THIRD_PARTY.md` 补录 ClickHouse 服务端、Debian `trixie-slim` 基础镜像、历史 `abuse.ch/feodotracker` 自定义源与依赖许可复核，并在 §5/§6/§7 更新 `/about` 与页脚署名要求、列出待法务确认项；同步 `deploy/rules/LICENSES.md`、`docs/USER.md`（新增 §10「关于与许可（/about）」与 §4.1 页脚描述）、`docs/CHANGELOG.md`、`web/README.md`。新增 E2E `web/e2e/specs/about-license.spec.ts`（覆盖 `/about` 匿名/登录/开放模式与后端不可达入口、页脚精简/署名链接与版本获取失败降级；合并后 spec 文件共 19 个，含 `no-upstream-names.spec.ts`）。旧页脚 `SENTINEL P3 · WebUI` 仅作为 2026-12-20 历史记录保留，不再代表当前实现。
+- **客户界面文案同步（2026-12-21）**：客户主界面不再主动展示开源组件/上游情报源名与实现说明，术语统一为功能化中文（检测引擎、数据存储/事件存储、事件、事件延迟、原始告警记录、待写入缓存、规则编号、规则签名、严重级别/严重、待处理状态、流记录、告警处置/处置、访问密钥、Sentinel 服务）；规则源行改为功能化中文名与说明并提供 `/about` 许可与署名入口，不再展示上游 URL 与品牌许可长摘要。`/about` 页面本体、页脚合规区（MaxMind 完整署名句、DB-IP 链接 `https://db-ip.com`）、`docs/THIRD_PARTY.md` 与 `deploy/rules/LICENSES.md` 的许可/署名事实保持不变且可达；相关文档与合规扫描测试同步更新；第二轮修复补齐设置 DOM 属性安全化（移除 `data-config-key`/`data-rule-source` 等原始键/源属性，字段帮助/错误 id 与规则源访问密钥标签使用功能化显示名）、审计未知详情字段「其他信息」与 `match_type`/`weekdays`/`reason` 中文化及原因清洗、用户面板错误中文 fallback、告警处置/批量处置/抑制错误中文映射与未知详情清洗、规则有效性 `q`/来源筛选支持中文显示名或原始标识、设置差异/版本快照展示清洗与导出原始 TOML 契约保留、规则页与设置页规则源均提供 `/about` 入口；最终门禁 Vitest 59 个测试文件 / 731 个用例全部通过，Playwright E2E 19 个 spec / 72 passed（含 `no-upstream-names.spec.ts`）。

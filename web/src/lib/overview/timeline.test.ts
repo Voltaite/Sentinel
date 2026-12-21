@@ -417,13 +417,13 @@ describe('overview timeline tooltip, aria and summary', () => {
 
 	it('writes a complete Chinese aria-label for each bucket', () => {
 		expect(formatTimelineBucketAria(buckets[0])).toBe(
-			'12-20 08:00 – 12-20 09:00（北京时间）：告警 2 条（高危 1，中危 1，低危 0，信息 0）；流量 1.0 KiB（3 条流）'
+			'12-20 08:00 – 12-20 09:00（北京时间）：告警 2 条（高危 1，中危 1，低危 0，信息 0）；流量 1.0 KiB（3 条流记录）'
 		);
 	});
 
 	it('summarizes alert/traffic totals and peaks across the window', () => {
 		expect(formatTimelineSummary(buckets)).toBe(
-			'时间分布（北京时间）：窗口内告警 7 条，峰值在 12-20 09:00（5 条）；流量 2.0 KiB（7 条流），峰值在 12-20 09:00（4 条流）。'
+			'时间分布（北京时间）：窗口内告警 7 条，峰值在 12-20 09:00（5 条）；流量 2.0 KiB（7 条流记录），峰值在 12-20 09:00（4 条流记录）。'
 		);
 	});
 
@@ -703,7 +703,7 @@ describe('overview timeline unknown severities', () => {
 			countLabel: '3'
 		});
 		expect(formatTimelineBucketAria(bucket)).toBe(
-			'12-20 08:00 – 12-20 09:00（北京时间）：告警 5 条（高危 1，中危 1，低危 0，信息 0，其他级别 3）；流量 0 B（0 条流）'
+			'12-20 08:00 – 12-20 09:00（北京时间）：告警 5 条（高危 1，中危 1，低危 0，信息 0，其他级别 3）；流量 0 B（0 条流记录）'
 		);
 		expect(formatTimelineSummary([bucket])).toContain('窗口内告警 5 条，峰值在 12-20 08:00（5 条）');
 	});
@@ -819,7 +819,7 @@ describe('overview timeline unknown severities', () => {
 			countLabel: '7'
 		});
 		expect(formatTimelineBucketAria(bucket)).toBe(
-			'12-20 08:00 – 12-20 09:00（北京时间）：告警 15 条（高危 4，中危 2，低危 2，信息 0，其他级别 7）；流量 0 B（0 条流）'
+			'12-20 08:00 – 12-20 09:00（北京时间）：告警 15 条（高危 4，中危 2，低危 2，信息 0，其他级别 7）；流量 0 B（0 条流记录）'
 		);
 	});
 });
@@ -893,7 +893,7 @@ describe('overview timeline additional ticks and summaries', () => {
 			3600
 		);
 		expect(formatTimelineSummary(trafficOnlyBuckets)).toBe(
-			'时间分布（北京时间）：窗口内告警 0 条；流量 2.0 KiB（8 条流），峰值在 12-20 09:00（5 条流）。'
+			'时间分布（北京时间）：窗口内告警 0 条；流量 2.0 KiB（8 条流记录），峰值在 12-20 09:00（5 条流记录）。'
 		);
 
 		const zeroFlows = makeTrends(
@@ -916,7 +916,7 @@ describe('overview timeline additional ticks and summaries', () => {
 		expect(zeroFlowBuckets.every((bucket) => bucket.trafficHeight === 0)).toBe(true);
 		expect(timelineIsEmpty(zeroFlowBuckets)).toBe(false);
 		expect(formatTimelineSummary(zeroFlowBuckets)).toBe(
-			'时间分布（北京时间）：窗口内告警 0 条；流量 3.0 KiB（0 条流），峰值在 12-20 08:00（0 条流）。'
+			'时间分布（北京时间）：窗口内告警 0 条；流量 3.0 KiB（0 条流记录），峰值在 12-20 08:00（0 条流记录）。'
 		);
 	});
 });

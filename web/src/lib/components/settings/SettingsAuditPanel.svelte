@@ -10,39 +10,9 @@
 		auditResultMeta,
 		auditSourceLabel
 	} from '$lib/settings/format';
+	import { AUDIT_ACTIONS, auditActionFilterValue } from '$lib/settings/labels';
 	import { settingsErrorMessage } from '$lib/settings/model';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
-
-	const ACTION_SUGGESTIONS = [
-		'auth.login',
-		'auth.logout',
-		'token.create',
-		'token.delete',
-		'user.create',
-		'user.update',
-		'user.reset_password',
-		'user.password',
-		'user.disable',
-		'user.reset',
-		'alert.state',
-		'suppression.create',
-		'suppression.delete',
-		'pcap.download',
-		'rules.update',
-		'rules.check',
-		'rules.rollback',
-		'settings.update',
-		'settings.apply',
-		'settings.rollback',
-		'settings.export',
-		'settings.import',
-		'settings.syslog_test',
-		'asset.create',
-		'asset.update',
-		'asset.delete',
-		'asset.network.add',
-		'asset.network.remove'
-	];
 
 	let actionFilter = $state('');
 	let actorFilter = $state('');
@@ -50,7 +20,7 @@
 	/** Filters/limit of the last submitted query; load-more always reuses this snapshot. */
 	let appliedFilters = $state({ limit: 50, action: '', actor_id: '' });
 	let filtersDirty = $derived(
-		actionFilter.trim() !== appliedFilters.action ||
+		auditActionFilterValue(actionFilter) !== appliedFilters.action ||
 			actorFilter.trim() !== appliedFilters.actor_id ||
 			Number(limit) !== appliedFilters.limit
 	);
@@ -114,7 +84,7 @@
 	function applyFilters(): void {
 		appliedFilters = {
 			limit: Number(limit),
-			action: actionFilter.trim(),
+			action: auditActionFilterValue(actionFilter),
 			actor_id: actorFilter.trim()
 		};
 		void loadAudit(true);
@@ -143,8 +113,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">审计日志</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				GET /api/v1/audit（仅管理员）· 最新在前，keyset 游标分页 · 每页返回 {formatNumber(items.length)}
-				条；details 仅记录非敏感上下文（不含口令、令牌或 hash），以纯文本转义展示。
+				仅管理员可查看 · 最新在前 · 已加载 {formatNumber(items.length)} 条；仅记录非敏感上下文（不含口令、令牌或密钥），详情以纯文本展示。
 			</p>
 		</div>
 		<button
@@ -165,27 +134,27 @@
 		}}
 	>
 		<label class="block min-w-0 flex-1 basis-40">
-			<span class="field-label">动作（精确匹配，action）</span>
+			<span class="field-label">动作（精确匹配）</span>
 			<input
 				type="text"
 				list="audit-action-options"
 				class="input mt-1 min-w-0"
-				placeholder="例如 settings.apply"
+				placeholder="例如 应用配置"
 				bind:value={actionFilter}
 				disabled={loading}
 			/>
 		</label>
 		<datalist id="audit-action-options">
-			{#each ACTION_SUGGESTIONS as action (action)}
-				<option value={action}></option>
+			{#each AUDIT_ACTIONS as option (option.value)}
+				<option value={option.label}></option>
 			{/each}
 		</datalist>
 		<label class="block min-w-0 flex-1 basis-40">
-			<span class="field-label">操作者用户 ID（actor_id）</span>
+			<span class="field-label">操作者用户 ID</span>
 			<input
 				type="text"
 				class="input mt-1 min-w-0"
-				placeholder="留空表示全部"
+				placeholder="留空表示全部；填写用户 ID，不是用户名"
 				bind:value={actorFilter}
 				disabled={loading}
 			/>
@@ -258,12 +227,12 @@
 				aria-hidden="true"
 			>
 				<span>时间</span>
-				<span>操作者 (actor)</span>
+				<span>操作者</span>
 				<span>动作</span>
 				<span>对象</span>
 				<span>结果</span>
 				<span>来源 IP</span>
-				<span>细节（行 ID）</span>
+				<span>记录编号</span>
 			</div>
 			<ul class="divide-y divide-line">
 				{#each items as item (item.id)}
@@ -278,7 +247,7 @@
 							</span>
 						</div>
 						<div class="min-w-0">
-							<span class="block text-[11px] text-ink-3 lg:hidden">操作者 (actor)</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">操作者</span>
 							<span class="break-all text-ink-2">{auditActorLabel(item)}</span>
 						</div>
 						<div class="min-w-0">
@@ -291,10 +260,7 @@
 						</div>
 						<div class="min-w-0">
 							<span class="block text-[11px] text-ink-3 lg:hidden">结果</span>
-							<span
-								class="badge {resultMeta.className}"
-								title={item.result ?? ''}
-							>
+							<span class="badge {resultMeta.className}">
 								{resultMeta.label}
 							</span>
 						</div>
@@ -305,14 +271,14 @@
 							</span>
 						</div>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
-							<span class="block text-[11px] text-ink-3 lg:hidden">细节（行 ID）</span>
-							<span class="num break-all text-[11px] text-ink-3" title={item.id}>
+							<span class="block text-[11px] text-ink-3 lg:hidden">记录编号</span>
+							<span class="num break-all text-[11px] text-ink-3" data-audit-id={item.id}>
 								{item.id}
 							</span>
 						</div>
 						<div class="col-span-2 min-w-0 lg:col-span-7">
-							<span class="block text-[11px] text-ink-3 lg:hidden">详情（details）</span>
-							<span class="hidden text-[11px] text-ink-3 lg:inline">详情（details）：</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">详情</span>
+							<span class="hidden text-[11px] text-ink-3 lg:inline">详情：</span>
 							<code class="num block whitespace-pre-wrap break-all text-[11px] text-ink-2">
 								{auditDetailsText(item.details)}
 							</code>
@@ -327,7 +293,7 @@
 			<div class="flex flex-wrap items-center gap-2">
 				{#if filtersDirty && nextCursor}
 					<span class="text-[12px] text-warn">
-						筛选条件已修改，请先点击“查询”；加载更多仍使用上次查询条件（limit={appliedFilters.limit}）。
+						筛选条件已修改，请先点击“查询”；加载更多仍使用上次查询条件（每页 {appliedFilters.limit} 条）。
 					</span>
 				{/if}
 				{#if nextCursor}

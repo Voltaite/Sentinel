@@ -2,7 +2,6 @@
 	import { onMount } from 'svelte';
 
 	import {
-		describeApiError,
 		getRuleVersion,
 		getRuleVersionDiff,
 		listRuleVersions,
@@ -13,6 +12,9 @@
 		type RuleVersionItem,
 		type RuleVersionList
 	} from '$lib/api/client';
+	import InfoHint from '$lib/components/InfoHint.svelte';
+	import { ruleDirectionLabel } from '$lib/alerts/format';
+	import { displayRuleApiError, sourceDisplayName, sourceStatusMeta } from '$lib/rules/format';
 	import {
 		DIFF_CHANGE_FILTERS,
 		RULE_DIFF_PAGE_SIZE,
@@ -111,7 +113,10 @@
 			}
 		} catch (err) {
 			if (!alive || current !== versionsRequestId) return;
-			const message = describeApiError(err);
+			const message = displayRuleApiError(
+				err,
+				'规则版本加载失败，请检查服务状态或联系管理员'
+			);
 			if (initial) {
 				const failure = describeRefreshFailure(versionMeta !== null, message);
 				versionsError = failure.fullError ?? failure.inlineError;
@@ -160,7 +165,10 @@
 		} catch (err) {
 			if (!alive || current !== detailRequestId) return;
 			detail = null;
-			detailError = describeApiError(err);
+			detailError = displayRuleApiError(
+				err,
+				'规则版本摘要加载失败，请检查服务状态或联系管理员'
+			);
 		} finally {
 			if (current === detailRequestId) detailLoading = false;
 		}
@@ -184,7 +192,10 @@
 			diffItems = response.items;
 		} catch (err) {
 			if (!alive || current !== diffRequestId) return;
-			const message = describeApiError(err);
+			const message = displayRuleApiError(
+				err,
+				'规则版本加载失败，请检查服务状态或联系管理员'
+			);
 			const failure = describeRefreshFailure(hadDiff, message);
 			if (failure.keepData) {
 				diffError = failure.inlineError;
@@ -214,7 +225,10 @@
 			diffItems = diff.items;
 		} catch (err) {
 			if (!alive || current !== diffRequestId) return;
-			diffMoreError = describeApiError(err);
+			diffMoreError = displayRuleApiError(
+				err,
+				'规则差异加载失败，请检查服务状态或联系管理员'
+			);
 		} finally {
 			if (current === diffRequestId) diffLoadingMore = false;
 		}
@@ -240,9 +254,9 @@
 
 	function sideSummary(side: RuleDiffSide | null | undefined): string {
 		if (!side) return '—';
-		const parts = [side.source || '未知来源'];
-		if (side.rev !== null && side.rev !== undefined) parts.push(`rev ${side.rev}`);
-		if (side.direction) parts.push(side.direction);
+		const parts = [side.source ? sourceDisplayName(side.source) : '未知来源'];
+		if (side.rev !== null && side.rev !== undefined) parts.push(`修订 ${side.rev}`);
+		if (side.direction) parts.push(ruleDirectionLabel(side.direction));
 		return parts.join(' · ');
 	}
 
@@ -262,10 +276,15 @@
 	<section class="panel min-w-0 p-3">
 		<header class="flex flex-wrap items-start justify-between gap-2">
 			<div class="min-w-0">
-				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">版本历史与逐条差异</h2>
+				<div class="flex items-center gap-1">
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">版本历史与逐条差异</h2>
+					<InfoHint
+						text="版本历史为只读视图，默认与该版本的上一版本对比，可按上一版本、当前版本或指定版本作为基线查看新增、删除与变更规则；本页不提供任何写覆盖操作。"
+						label="版本历史与逐条差异"
+					/>
+				</div>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					只读：GET /api/v1/rules/versions、/versions/&lt;version&gt; 与 /versions/&lt;version&gt;/diff ·
-					默认与该版本的上一版本对比（against=previous）；此页不提供任何写覆盖操作
+					查看规则版本历史与逐条差异 · 默认与上一版本对比 · 只读
 				</p>
 			</div>
 			<button
@@ -401,7 +420,7 @@
 			<div class="min-w-0 space-y-4">
 				{#if !selectedVersion}
 					<div class="panel p-8 text-center text-[12px] text-ink-3">
-						请选择一个版本查看 manifest 摘要与逐条 diff。
+						请选择一个版本查看版本摘要与逐条差异。
 					</div>
 				{/if}
 
@@ -434,7 +453,7 @@
 									版本 {detail.version}
 								</h2>
 								<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-									Manifest 摘要 · 只读 · 上一版本：
+									版本摘要 · 只读 · 上一版本：
 									<span class="num">{detail.previous_version ?? '无'}</span>
 								</p>
 							</div>
@@ -476,7 +495,7 @@
 								</dd>
 							</div>
 							<div class="col-span-2 min-w-0 sm:col-span-4">
-								<dt class="text-[11px] text-ink-3">本地覆盖（disable / enable / modify / local）</dt>
+								<dt class="text-[11px] text-ink-3">本地覆盖</dt>
 								<dd class="break-words text-ink-2">{overrideSummary(detail.overrides)}</dd>
 							</div>
 						</dl>
@@ -487,12 +506,12 @@
 							{:else}
 								<ul class="mt-1 space-y-1">
 									{#each detail.sources as source (source.name)}
+										{@const meta = sourceStatusMeta(source.status)}
 										<li class="border border-line bg-sunken px-2 py-1 text-[11px]">
-											<span class="font-medium text-ink">{source.name}</span>
+											<span class="font-medium text-ink">{sourceDisplayName(source.name)}</span>
 											<span class="num ml-1 text-ink-2">
-												{formatNumber(source.rules)} 条 · {source.status}
+												{formatNumber(source.rules)} 条 · {meta.label}
 											</span>
-											<span class="num mt-0.5 block break-all text-ink-3">{source.url}</span>
 										</li>
 									{/each}
 								</ul>
@@ -505,9 +524,15 @@
 					<section class="panel min-w-0 p-3">
 						<header class="flex flex-wrap items-start justify-between gap-2">
 							<div class="min-w-0">
-								<h2 class="text-[13px] leading-[18px] font-semibold text-ink">逐条规则 diff</h2>
+								<div class="flex items-center gap-1">
+									<h2 class="text-[13px] leading-[18px] font-semibold text-ink">逐条规则差异</h2>
+									<InfoHint
+										text="新增：仅目标版本有的规则；删除：仅基线版本有的规则；变更：双方都有但修订号、来源或规则文本不同。规则文本会转义并截断显示，分页仅作用于差异列表。"
+										label="逐条规则差异"
+									/>
+								</div>
 								<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-									added = 仅目标版本有；removed = 仅基线版本有；changed = 双方都有但 rev/source/规则文本不同 · 规则文本已转义并截断到 2048 字节 · 分页每页 50 条，仅作用于差异列表
+									按新增、删除、变更查看版本之间的规则差异
 								</p>
 							</div>
 							{#if diff}
@@ -519,7 +544,7 @@
 
 						<div class="mt-3 flex flex-wrap items-end gap-2 border-t border-line pt-3">
 							<label class="flex min-w-0 flex-col gap-1">
-								<span class="field-label">对比基线（against）</span>
+								<span class="field-label">对比基线</span>
 								<select
 									class="input h-8 w-auto max-w-full"
 									value={against}
@@ -556,7 +581,7 @@
 								onclick={() => void loadDiffFirst()}
 								disabled={diffLoading}
 							>
-								{diffLoading ? '加载中…' : '重新加载 diff'}
+								{diffLoading ? '加载中…' : '重新加载差异'}
 							</button>
 						</div>
 
@@ -591,19 +616,19 @@
 							{/if}
 							<div class="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
 								<div class="panel-sunken p-2">
-									<p class="text-[11px] leading-snug text-ink-3">新增（added）</p>
+									<p class="text-[11px] leading-snug text-ink-3">新增</p>
 									<p class="num mt-0.5 text-[20px] leading-7 font-semibold text-ok">
 										{formatNumber(diff.counts.added)}
 									</p>
 								</div>
 								<div class="panel-sunken p-2">
-									<p class="text-[11px] leading-snug text-ink-3">删除（removed）</p>
+									<p class="text-[11px] leading-snug text-ink-3">删除</p>
 									<p class="num mt-0.5 text-[20px] leading-7 font-semibold text-danger">
 										{formatNumber(diff.counts.removed)}
 									</p>
 								</div>
 								<div class="panel-sunken p-2">
-									<p class="text-[11px] leading-snug text-ink-3">变更（changed）</p>
+									<p class="text-[11px] leading-snug text-ink-3">变更</p>
 									<p class="num mt-0.5 text-[20px] leading-7 font-semibold text-warn">
 										{formatNumber(diff.counts.changed)}
 									</p>
@@ -633,7 +658,6 @@
 												<span class="badge {badge.className}">
 													{badge.label}
 												</span>
-												<span class="num text-[11px] text-ink-3">{item.change}</span>
 											</div>
 											<div class="mt-1 grid grid-cols-1 gap-1.5 md:grid-cols-2">
 												{#if item.before}
@@ -694,7 +718,7 @@
 									class="mt-2 flex flex-wrap items-center gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
 									role="alert"
 								>
-									加载更多 diff 失败：{diffMoreError}
+									加载更多差异失败：{diffMoreError}
 									<button
 										type="button"
 										class="btn btn-sm btn-danger"
@@ -715,7 +739,7 @@
 										onclick={() => void loadDiffMore()}
 										disabled={diffLoadingMore}
 									>
-										{diffLoadingMore ? '加载中…' : '加载更多 diff'}
+										{diffLoadingMore ? '加载中…' : '加载更多差异'}
 									</button>
 								</div>
 							{:else if diffItems.length > 0}

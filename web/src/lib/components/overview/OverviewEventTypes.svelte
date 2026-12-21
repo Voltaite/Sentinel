@@ -42,7 +42,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">事件类型分布</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				按告警数排序 · 点击行追加 event_type 筛选
+				按告警数排序 · 点击行追加事件类型筛选
 			</p>
 		</div>
 		<span class="shrink-0 text-[12px] leading-snug text-ink-3">
@@ -66,7 +66,7 @@
 							? 'bg-primary-tint'
 							: 'hover:bg-row-hover'}"
 						aria-pressed={isActive(item.event_type)}
-						title="{isActive(item.event_type) ? '从 event_type 筛选移除' : '加入 event_type 筛选'}：{eventTypeLabel(
+						title="{isActive(item.event_type) ? '从事件类型筛选移除' : '加入事件类型筛选'}：{eventTypeLabel(
 							item.event_type
 						)}"
 						onclick={() => onSelect(item.event_type)}

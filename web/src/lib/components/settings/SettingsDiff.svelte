@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { parseDiff } from '$lib/settings/diff';
+	import { displayDiffLineText, parseDiff } from '$lib/settings/diff';
 
 	interface Props {
 		diff: string;
@@ -10,7 +10,7 @@
 
 	let {
 		diff,
-		title = '配置差异（diff）',
+		title = '配置差异',
 		emptyText = '暂无配置差异。'
 	}: Props = $props();
 
@@ -89,7 +89,7 @@
 							{#if line.fieldLabel}
 								<span class="block font-sans text-[11px] text-ink-3">{line.fieldLabel}</span>
 							{/if}
-							<span class="block whitespace-pre-wrap break-words">{line.text}</span>
+							<span class="block whitespace-pre-wrap break-words">{displayDiffLineText(line)}</span>
 						</div>
 					</div>
 				{/if}

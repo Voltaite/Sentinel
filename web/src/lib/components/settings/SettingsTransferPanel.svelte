@@ -20,6 +20,9 @@
 		translateValidationDetail,
 		utf8ByteLength
 	} from '$lib/settings/model';
+	import InfoHint from '$lib/components/InfoHint.svelte';
+	import { sanitizeConfigTomlForDisplay } from '$lib/settings/diff';
+	import { configKeyLabel } from '$lib/settings/labels';
 	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
 
@@ -178,7 +181,7 @@
 			<div class="min-w-0">
 				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">导出配置</h2>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					GET /api/v1/settings/export · 返回脱敏 TOML（secret 值替换为 *** 或省略）与已配置密钥键名
+					导出脱敏配置（密钥值替换为 *** 或省略）与已配置密钥项。
 				</p>
 			</div>
 			<button
@@ -219,7 +222,7 @@
 					<dd class="text-ink-2">{exportVersionLabel(exportData.version)}</dd>
 				</div>
 				<div class="min-w-0 sm:col-span-2">
-					<dt class="text-[11px] text-ink-3">已配置密钥键名（值永不导出）</dt>
+					<dt class="text-[11px] text-ink-3">已配置密钥项（值永不导出）</dt>
 					<dd class="num break-all text-[11px] text-ink-2">
 						{secretsConfiguredLabel(exportData.secrets_configured)}
 					</dd>
@@ -247,34 +250,36 @@
 			</div>
 
 			<div class="term-block mt-2 min-w-0">
-				<div class="term-bar">TOML · 脱敏导出</div>
+				<div class="term-bar">
+					TOML · 展示预览（已隐藏上游地址，复制/下载为可导入 TOML）
+				</div>
 				<pre
 					class="term-body num max-h-96 min-w-0 overflow-auto whitespace-pre-wrap break-words"
-					aria-label="脱敏配置 TOML">{exportData.config_toml}</pre>
+					aria-label="脱敏配置 TOML 展示预览（已隐藏上游地址）">{sanitizeConfigTomlForDisplay(exportData.config_toml)}</pre>
 			</div>
 		{/if}
 	</section>
 
 	<section class="panel min-w-0 p-3">
 		<header class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">导入配置</h2>
+			<div class="flex min-w-0 flex-wrap items-center gap-1">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">导入配置</h2>
+				<InfoHint
+					label="导入配置"
+					text="导入的配置文本不包含密钥明文：*** 表示保持当前值，空值表示清除，其他值表示设置新值。导出的配置中启动期只读项必须与当前环境一致，不能通过导入修改。"
+				/>
+			</div>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				POST /api/v1/settings/import · 导入会校验配置并立即应用生成新版本（危险操作，需两步确认）
+				导入会校验配置并立即应用生成新版本（危险操作，需二次确认）。
 			</p>
 		</header>
 
 		<div class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[11px] leading-snug text-warn">
 			<p>
-				bootstrap 键（<code class="num">paths.*</code>、<code class="num">server.bind/web_root</code>、<code
-					class="num">storage.sqlite.*</code
-				>、<code class="num">suricata.*</code>、<code class="num">doctor.*</code>）必须与当前配置文件一致，修改会被
-				400 拒绝。
+				启动期只读配置（路径、监听地址、本地存储、检测引擎、诊断等）必须与当前配置一致，修改会被拒绝。
 			</p>
 			<p class="mt-1">
-				内联的 <code class="num">storage.clickhouse.password</code> 与
-				<code class="num">rules.sources[].auth_key</code> 以及 secrets 覆盖遵循相同语义：<code
-					class="num">***</code
-				> 保持、空串清除、其他值设置新值。密钥值不会回显。
+				配置中的密钥以及密钥覆盖遵循相同语义：*** 保持原值、空值清除、其他值设置新值。密钥值不会回显。
 			</p>
 		</div>
 
@@ -290,7 +295,7 @@
 		{/if}
 
 		<label class="mt-3 block min-w-0">
-			<span class="field-label font-medium text-ink-2">配置 TOML（<span class="num text-[11px]">config_toml</span>）</span>
+			<span class="field-label font-medium text-ink-2">配置内容（TOML）</span>
 			<textarea
 				rows="10"
 				class="term-block term-body num mt-1 block min-h-[200px] w-full min-w-0 resize-y whitespace-pre-wrap text-[12px] leading-relaxed placeholder:text-term-muted focus:border-term-accent focus-visible:outline-primary disabled:opacity-60 {configTomlError
@@ -314,13 +319,13 @@
 		</label>
 
 		<label class="mt-3 block min-w-0">
-			<span class="field-label font-medium text-ink-2">secrets 覆盖（可选，每行 <span class="num text-[11px]">key=value</span>）</span>
+			<span class="field-label font-medium text-ink-2">密钥覆盖（可选，每行“名称=值”）</span>
 			<textarea
 				rows="3"
 				class="input num mt-1 h-auto min-h-20 min-w-0 text-[12px] leading-relaxed {secretsError
 					? 'border-danger'
 					: ''}"
-				placeholder="storage.clickhouse.password=***&#10;rules.sources.et_open.auth_key=***"
+				placeholder="可点击下方按钮带入已配置的密钥名称，或粘贴导出时生成的密钥覆盖内容"
 				bind:value={secretsText}
 				oninput={resetPrepared}
 				disabled={importBusy || disabled}
@@ -344,7 +349,7 @@
 				onclick={fillSecretsFromExport}
 				disabled={importBusy || disabled}
 			>
-				带入导出中的密钥键名（全部填 *** 保持）
+				带入已配置的密钥项（全部保持原值）
 			</button>
 		{/if}
 
@@ -388,17 +393,17 @@
 				<div class="dialog-panel w-full max-w-[440px] p-4">
 					<h3 class="text-[15px] leading-snug font-semibold text-ink">确认导入并立即应用配置？</h3>
 					<ul class="mt-2 list-disc space-y-1 pl-4 text-[13px] leading-relaxed text-ink-2">
-						<li>TOML 大小：{utf8ByteLength(preparedRequest.config_toml)} 字节</li>
+						<li>配置大小：{utf8ByteLength(preparedRequest.config_toml)} 字节</li>
 						<li>
-							secrets 条目：{preparedSecrets.length} 个
+							密钥覆盖项：{preparedSecrets.length} 个
 							{#if preparedSecrets.length > 0}
-								<span class="num break-all text-[12px]">
-									（{preparedSecrets.map((item) => `${item.key}: ${secretActionLabel(item.value)}`).join('；')}）
+								<span class="break-all text-[12px]">
+									（{preparedSecrets.map((item) => `${configKeyLabel(item.key)}：${secretActionLabel(item.value)}`).join('；')}）
 								</span>
 							{/if}
 						</li>
 						<li>成功后生成新版本并立即生效；失败则保留上一版本。</li>
-						<li>secret 值不会显示在确认框中，也不会写入版本快照与审计日志。</li>
+						<li>密钥值不会显示在确认框中，也不会写入版本快照与审计日志。</li>
 					</ul>
 					<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 						<button

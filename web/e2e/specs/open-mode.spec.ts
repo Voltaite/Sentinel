@@ -72,9 +72,9 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
 
 	// Alert triage is operable without a login.
-	await clickNav(page, '告警 Triage');
+	await clickNav(page, '告警处置');
 	await expect(page).toHaveURL(/\/alerts$/);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
@@ -111,7 +111,7 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	await clickNav(page, '设置');
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill(SYSLOG_HOST_OPEN);
@@ -120,7 +120,7 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	const applyResult = await applySettingsFromBanner(page);
 	expect(applyResult.version).toBe(1);
 	expect(applyResult.status).toBe('applied');
-	await expect(page.getByText(/版本 v1 · applied/)).toBeVisible();
+	await expect(page.getByText(/版本 v1 · 已应用/)).toBeVisible();
 
 	const settings = await fetchJson(page, `${base}/api/v1/settings`);
 	expect(settings.applied_version).toBe(1);

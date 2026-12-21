@@ -401,7 +401,7 @@ true；ClickHouse 查询可见 `alerts/flows/...` 行数增长（只读查询见
 
 ### 7.3 告警列表、详情、关联、时间线与 triage 持久化
 
-目的：确认告警查询、详情抽屉（关联/时间线/原始数据/PCAP/抑制）和 triage 状态
+目的：确认告警查询、详情抽屉（关联/时间线/扩展信息与原始告警记录/抓包取证/抑制）和告警处置状态
 持久化可用。API 部分已由自动 smoke 步骤 g/h 覆盖（含写入、重读、重启后持久化、
 viewer 写入 403）；浏览器界面需人工按 `USER.md` §2 验证。
 
@@ -436,7 +436,7 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 浏览器检查（证据：截图/记录）：`/alerts` 筛选（时间/severity/event_type/asset/
 signature/src_ip/dst_ip/dst_port/asset_group）、列表/加载更多、打开抽屉查看详情/
-关联四组/时间线/原始数据；用 analyst 执行确认/关闭/误报/备注，刷新页面、退出
+关联四组/时间线/扩展信息与原始告警记录；用 analyst 执行确认/关闭/误报/备注，刷新页面、退出
 重登、重启 `sentinel.service`（`sudo systemctl restart sentinel`）后状态与备注
 仍在；viewer 打开同一告警应看到只读限制且写操作 403/禁用；查看审计
 （`GET /api/v1/audit?action=alert.state`，使用 `ADMIN_TOKEN`）含 `alert.state` success 行。
@@ -474,7 +474,7 @@ v2 源未配置 Auth-Key 时显示 `needs_auth_key`）；`rules list-sources --j
 API 源列表/规则状态响应带只读 `format` 字段，CLI `rules status --json` 不含
 `format`/`license`；可选示例源 IPsum（`format = "ip-list"`，默认不启用）见
 `deploy/rules/README.md`。CLI 的 `rules list-sources` 与 API `RuleSourceView`
-**不含 license 字段**。许可需另行核对：浏览器 `/rules` 页源行显示的许可摘要，或
+**不含 license 字段**。许可需另行核对：浏览器 `/about` 页展示的规则源许可与署名（`/rules` 页规则源行以功能化中文名展示并提供 `/about` 入口，不再展示上游 URL 与许可摘要），或
 ClickHouse `rule_sources.license`（需先至少执行一次真实更新生成快照；查询方式见
 §7.10 的只读认证说明）：
 `SELECT source, license FROM <database>.rule_sources FINAL ORDER BY source`；
@@ -483,11 +483,11 @@ ClickHouse `rule_sources.license`（需先至少执行一次真实更新生成�
 `current` 保持上一 accepted、不发布空集；`rules rollback` 将 `current` 切到上一
 accepted 版本（Suricata socket 不可用时警告、下次启动生效）。通过判定：四源
 状态可见；真实更新成功且 `current`/`rule_sources`/`rule_updates`/`rule_sids`
-更新正确；坏规则/失败候选被拒绝且 `current` 不变；回滚成功；许可经 `/rules`
-页面或 CH `rule_sources.license` 核对正确；规则 reload 时间
+更新正确；坏规则/失败候选被拒绝且 `current` 不变；回滚成功；许可经 `/about`
+页面（或 `docs/THIRD_PARTY.md`/`deploy/rules/LICENSES.md`）与 CH `rule_sources.license` 核对正确；规则 reload 时间
 < 60 秒（见 §9 性能 3）。证据：上面各文件、规则目录 `<rules_dir>/versions/`、
 `current` 链接、ClickHouse `rule_sources`（含 `license`）/`rule_updates`/
-`rule_sids` 查询、浏览器 `/rules` 截图、刷新/回滚耗时记录。失败/排障：`RUNBOOK.md` §1/§5（bad-rules）、`ADMIN.md` §2.3、
+`rule_sids` 查询、浏览器 `/rules` 与 `/about` 截图、刷新/回滚耗时记录。失败/排障：`RUNBOOK.md` §1/§5（bad-rules）、`ADMIN.md` §2.3、
 `KNOWN_ISSUES.md` §6.2；确认 `rules.rules_dir` 在本地文件系统、Suricata command
 socket 可用、`auth_key` 通过环境/配置安全提供。
 
@@ -686,7 +686,7 @@ admin/analyst/viewer 登录后 `/dashboard` 四块（待处理、总告警、高
 `/settings` 按角色可见/可写；`/settings` 仅 admin；viewer/analyst 写按钮禁用或
 403；审计页/API 有登录/告警状态/设置/资产/规则等记录；刷新/会话过期/退出行为
 符合 `USER.md` §1。通过判定：认证与 RBAC 矩阵全部符合；CSRF 保护 cookie 写；
-驾驶舱四块与 Sankey 数据一致且筛选联动；无越权读取/写入；审计有记录。证据：
+总览四块与 Sankey 数据一致且筛选联动；无越权读取/写入；审计有记录。证据：
 浏览器截图/操作记录、API 响应、`GET /api/v1/auth/me`、审计查询、响应头
 （`X-Content-Type-Options`/`X-Frame-Options`/CSP 等安全头，见 `KNOWN_ISSUES.md`
 §2.2/§2.5）。失败/排障：`USER.md` §1–§8、`ADMIN.md` §3、`RUNBOOK.md` §6；确认
@@ -827,7 +827,7 @@ systemd 服务 active/enabled 与健康/doctor/`schema status`/`config export`/
 ### 8.5 M5 真实规则更新/回滚与规则 reload 计时
 
 自动 smoke 只核对四源配置与状态；真实规则下载、`suricata -T`、reload/stats
-与失败回滚需在目标环境网络下执行 §7.4 的命令。通过判定：四源状态与许可显示
+与失败回滚需在目标环境网络下执行 §7.4 的命令。通过判定：四源状态与 `/about` 许可显示
 正确；`rules update --check` 只读；`rules update` 成功切换并刷新
 `rule_sources`/`rule_updates`/`rule_sids`；人为/上游坏规则被 `suricata -T` 或
 reload/stats 拒绝且候选删除、`current` 保留上一 accepted、失败计数增长并可
@@ -871,7 +871,7 @@ sudo sentinel --config "$CFG" geoip show | tee <evidence>/geoip-show.txt
 ### 8.7 M7 浏览器人工步骤
 
 自动 smoke 不开浏览器；需按 `USER.md` 完成：登录/退出/会话过期与限速；`/alerts`
-筛选/列表/加载更多/详情抽屉/关联/时间线/原始数据/triage/抑制/PCAP 下载/快捷键；
+筛选/列表/加载更多/详情抽屉/关联/时间线/扩展信息与原始告警记录/告警处置/抑制/抓包文件下载/快捷键；
 `/dashboard` 四块/事件类型/Sankey 四层联动/趋势/Top 10/最近事件点击跳转筛选；
 `/rules` 状态与更新/回滚界面；`/assets` 资产/网络 CRUD；`/sensor` 页面字段与
 刷新/轮询；`/settings` 配置/应用结果/版本/回滚/导入导出/syslog 测试/审计/令牌；
@@ -918,7 +918,7 @@ sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`，见
 | 检查项 | 验证方式（自动脚本步骤/人工步骤/真实环境） | 判定标准 | 结果（待填） | 证据路径 |
 |---|---|---|---|---|
 | SPAN 双向采集正常 | 真实环境 M1（5 天现场 + 双向抓包/Suricata stats）；当前环境无 SPAN，不可由自动 smoke 证明 | 采集口收到双向镜像流量；EVE 事件/告警/流按预期入库；`parse_errors=0`；无单向缺失导致的盲区 |  | `docs/uat-evidence/manual-<date>/M1-D1..D5/`（抓包/Suricata stats/sensor JSON） |
-| ET Open + abuse.ch 四源规则加载 | 自动 step g（当前 PASS：API/CLI 四源状态可见；CLI/API 无 license 字段）+ 人工 M5 真实更新 | 四源名称/状态可见；真实更新后 `current` 指向 accepted 版本、规则数与 `rule_sids`/`rule_sources` 一致；`suricata -T` 通过；四源许可经浏览器 `/rules` 或 CH `rule_sources.license` 核对（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use） |  | `docs/uat-evidence/smoke-6/api-rules.json`、`rules-sources-cli.json`；§7.4 `rules-status-after.json`、`/rules` 截图或 CH `rule_sources` 查询 |
+| ET Open + abuse.ch 四源规则加载 | 自动 step g（当前 PASS：API/CLI 四源状态可见；CLI/API 无 license 字段）+ 人工 M5 真实更新 | 四源名称/状态可见；真实更新后 `current` 指向 accepted 版本、规则数与 `rule_sids`/`rule_sources` 一致；`suricata -T` 通过；四源许可经浏览器 `/about` 或 CH `rule_sources.license` 核对（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use） |  | `docs/uat-evidence/smoke-6/api-rules.json`、`rules-sources-cli.json`；§7.4 `rules-status-after.json`、`/rules` 与 `/about` 截图或 CH `rule_sources` 查询 |
 | 每日规则更新成功，失败可回滚 | 人工 M5（真实网络/`suricata -T`/reload；自动 smoke 只查状态） | 每日/手工更新成功切换并记录 `rule_updates`；坏候选/失败不切 `current`、不发布空集、失败可回滚到上一 accepted |  | §7.4 `rules-update.log`、`rules-status-after.json`、`rules-rollback.log`、CH 查询 |
 | 告警列表、详情、关联、时间线可用 | 自动 step g（当前 PASS：list/detail/related（base/窗口/分组列表结构断言）/timeline 200 且含 alert/flow 条目）+ 人工 M7 浏览器 | 列表筛选/分页/详情/关联四组/时间线可用且字段正确；无 500/超时；UI 抽屉可查看 |  | `docs/uat-evidence/smoke-6/api-alerts.json`；M7 截图/记录 |
 | triage 状态持久化 | 自动 step g/h（当前 PASS：写入+重读+`alert.state` 审计 success + serve 重启后仍为 acknowledged/note，viewer 403）+ 人工 M7 | 状态/备注写入 SQLite；刷新/重登/重启后保持；角色权限正确；审计记录 `alert.state` |  | `docs/uat-evidence/smoke-6/api-triage.json`、`api-triage-persist.json`；M7 记录 |
@@ -926,7 +926,7 @@ sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`，见
 | 资产表可配置，告警能显示资产 | 自动 step g/h（当前 PASS：资产+网段创建/列表，重启后第二条告警 `dst_asset=uat-web`/`asset_group=uat-dmz`/`criticality=high`）+ 人工 M7 | 资产/网段 CRUD 与页面可用；新告警按当前资产表富化 `src_asset`/`dst_asset`/`asset_group`/`criticality`；历史不回溯为已知限制 |  | `docs/uat-evidence/smoke-6/api-assets.json`、`api-alert-asset.json`；M7 记录 |
 | GeoIP 离线匹配正常 | 真实环境/人工 M6（fixture `ci.sh geoip` 或真实 `.mmdb` reload/show；当前环境无 fixture，自动 smoke 未覆盖） | fixture 测试通过；真实库 `geoip reload`/`geoip show` 正常，新告警国家/ASN 字段正确填充；过期告警触发；许可署名可见 |  | M6 输出（`ci.sh geoip`、`geoip-show.txt`、告警 JSON） |
 | syslog 能收到告警 | 自动 step i（当前 PASS：本地 TCP 收到 `<134>1` test 与 `<130>1` alert 帧，`/sensor` `syslog_sent` 增长 1→2、`syslog_send_failures=0`）+ 人工 M9 目标 collector/TLS/UDP | 收集端收到 RFC 5424 test 与真实告警报文，JSON 字段完整；`settings/syslog/test` 200；`syslog_sent` 增长、无持续失败 |  | `docs/uat-evidence/smoke-6/api-syslog.json`、`syslog-received.log`；M9 collector 日志 |
-| 驾驶舱四块统计和 Sankey 正确联动 | 自动 step g（当前 PASS：API 结构/计数/Sankey 节点与链路非空）+ 人工 M7 浏览器 | API 四块/事件类型/Sankey/趋势/最近事件数据一致；浏览器展示正确且点击筛选联动到告警页 |  | `docs/uat-evidence/smoke-6/api-dashboard.json`；M7 截图 |
+| 总览四块统计和 Sankey 正确联动 | 自动 step g（当前 PASS：API 结构/计数/Sankey 节点与链路非空）+ 人工 M7 浏览器 | API 四块/事件类型/Sankey/趋势/最近事件数据一致；浏览器展示正确且点击筛选联动到告警页 |  | `docs/uat-evidence/smoke-6/api-dashboard.json`；M7 截图 |
 | 配置 apply/回滚可用 | 自动 step g（当前 PASS：v1=45、v2=60、rollback v3=45 `source_version=1`；生成文件恰 5 个且哈希一致；apply v1/rollback `needs_restart=[]`；v1 快照 5 文件且密码脱敏）+ 人工 M7 | 设置读取/草稿/apply/版本/回滚/生成文件数量与哈希一致；快照脱敏；secret 不回显/不入日志；`needs_restart` 正确 |  | `docs/uat-evidence/smoke-6/api-settings.json`、`api-settings-cleanup.json`；M7 记录 |
 | 本地认证和 RBAC 生效 | 自动 step g（当前 PASS：未认证 401、viewer/analyst/admin 权限边界、CSRF 缺失 403）+ 人工 M7 | 默认 `require_auth=true`；会话/CSRF/令牌边界与三角色矩阵正确；越权 403、未认证 401；审计记录 |  | `docs/uat-evidence/smoke-6/api-auth.json`、`api-triage.json`、`api-settings.json`；M7 记录 |
 
@@ -958,7 +958,7 @@ sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`，见
 | CSRF/XSS/越权测试通过 | 自动 step g（当前 PASS：401/403、viewer/analyst/admin 越权边界、cookie 写缺 CSRF 403 `csrf_failed`）+ M7 浏览器 + `crates/sentinel/tests/security.rs` 8 项（P4 通过） | 未认证 401、越权 403、cookie 写强制 CSRF、Bearer/会话规则正确；安全响应头/CSP 生效；无已知 XSS/越权缺陷（未做独立浏览器 XSS 扫描为已知边界） |  | `docs/uat-evidence/smoke-6/api-auth.json`、`api-triage.json`；`docs/P4_ACCEPTANCE.md` §3.1；M7 记录 |
 | 依赖无高危漏洞 | 供应链复核：`bash scripts/supply-chain.sh` 与 `python3 scripts/sbom.py --check`（P4 §8.2：cargo audit 0 漏洞、deny 四项 ok、pnpm audit --prod 0、dev `@sveltejs/kit` high 豁免 `G4-DEV-SVELTEKIT-2.70.4`）+ 发布前门禁复查 | 无未豁免高危漏洞；豁免项有补偿控制与升级条件（`KNOWN_ISSUES.md` §1.1）；SBOM `--check` 通过 |  | `docs/SUPPLY_CHAIN.md`、`docs/P4_ACCEPTANCE.md` §8.2；目标/发布前复跑输出 |
 | PCAP 权限和审计生效 | 自动 step h（当前 PASS：文件 0600、目录 0700、下载 RBAC、`pcap.download` 审计 success，下载哈希一致；路径穿越拒绝由 tests 覆盖）+ 人工 M1 | PCAP 文件 0600/目录 0700；下载需认证并按 RBAC；每次下载写审计；越权/穿越拒绝 |  | `docs/uat-evidence/smoke-6/api-pcap.json`、`api-pcap-cleanup.json`；M1 权限 stat/审计查询 |
-| 许可证清单齐全 | 自动 step a/b（当前 PASS：包内 LICENSE/THIRD_PARTY.md/SUPPLY_CHAIN.md/SBOM 存在且校验）+ 人工许可/署名审阅 | `LICENSE` Apache-2.0、第三方许可/规则源许可/GeoIP 署名/SBOM 齐全并在 UI/文档展示；分发不含未授权规则/GeoIP 库 |  | `docs/uat-evidence/smoke-6/step-a.log`、`step-b.log`、包内 `share/doc/sentinel/`；M7 页脚/规则页截图 |
+| 许可证清单齐全 | 自动 step a/b（当前 PASS：包内 LICENSE/THIRD_PARTY.md/SUPPLY_CHAIN.md/SBOM 存在且校验）+ 人工许可/署名审阅 | `LICENSE` Apache-2.0、第三方许可/规则源许可/GeoIP 署名/SBOM 齐全并在 UI/文档展示；分发不含未授权规则/GeoIP 库 |  | `docs/uat-evidence/smoke-6/step-a.log`、`step-b.log`、包内 `share/doc/sentinel/`；M7 页脚/`/about`/规则页截图 |
 
 ### 9.5 P4 未验证项与 P5 待做项对照（`KNOWN_ISSUES.md` §8.2）
 

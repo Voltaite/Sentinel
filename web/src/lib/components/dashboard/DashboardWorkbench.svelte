@@ -23,7 +23,7 @@
 				{formatNumber(workbench.pending_alerts)}
 			</p>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				open 状态 · 占当前窗口 {formatPercent(pendingShare)}
+				待处理状态 · 占当前窗口 {formatPercent(pendingShare)}
 			</p>
 		</div>
 
@@ -43,7 +43,7 @@
 				{formatNumber(workbench.high_alerts)}
 			</p>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				severity = 1 · 占当前窗口 {formatPercent(highShare)}
+				严重级别 · 占当前窗口 {formatPercent(highShare)}
 			</p>
 		</div>
 
@@ -95,7 +95,7 @@
 			class="border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] leading-snug text-warn"
 			role="status"
 		>
-			处置状态已截断（triage_truncated）：仅合并了最近 5000 条非 open 状态记录，较早的已处置告警在此按待处理（open）统计。
+			处置状态已按最近 5000 条记录汇总；更早的已处置告警暂按待处理统计。
 		</p>
 	{/if}
 </div>

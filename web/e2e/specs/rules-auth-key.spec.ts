@@ -13,7 +13,7 @@ import { readState } from '../state';
 
 const FAKE_KEY = 'e2e-test-auth-key-123';
 
-test('settings rules source Auth-Key is write-only across save, apply and clear', async ({
+test('settings rules source access key is write-only across save, apply and clear', async ({
 	page
 }) => {
 	test.setTimeout(120_000);
@@ -33,12 +33,12 @@ test('settings rules source Auth-Key is write-only across save, apply and clear'
 	await page.goto(`${base}/settings`);
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true })).toBeVisible();
+	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 
 	await selectSettingsGroup(page, '规则调度');
 	const row = ruleSourceRow(page, RULE_SOURCE.name);
 	await expect(row).toBeVisible();
-	await expect(row.getByText(RULE_SOURCE.url)).toBeVisible();
+	await expect(row, 'source URL must stay hidden').not.toContainText(RULE_SOURCE.url);
 	await expect(row.getByText('未配置', { exact: true })).toBeVisible();
 	await expect(row.getByText('保持不变', { exact: true })).toBeVisible();
 	await expect(ruleSourceClearCheckbox(page, RULE_SOURCE.name)).toBeDisabled();
@@ -51,7 +51,7 @@ test('settings rules source Auth-Key is write-only across save, apply and clear'
 	// Local validation rejects the literal placeholder without sending a PATCH.
 	await input.fill('***');
 	await expect(row.getByText('本次将设置', { exact: true })).toBeVisible();
-	await page.getByRole('button', { name: '保存草稿（PATCH）' }).click();
+	await page.getByRole('button', { name: '保存草稿', exact: true }).click();
 	await expect(row.getByRole('alert')).toContainText('***');
 	const describedBy = await input.getAttribute('aria-describedby');
 	expect(describedBy, 'error id is wired through aria-describedby').toBeTruthy();
@@ -65,7 +65,7 @@ test('settings rules source Auth-Key is write-only across save, apply and clear'
 		page.waitForResponse(
 			(res) => res.url().endsWith('/api/v1/settings') && res.request().method() === 'PATCH'
 		),
-		page.getByRole('button', { name: '保存草稿（PATCH）' }).click()
+		page.getByRole('button', { name: '保存草稿', exact: true }).click()
 	]);
 	expect(patchResponse.status()).toBe(200);
 	expect(patchRequests, 'only the valid draft triggered PATCH').toBe(1);
@@ -110,7 +110,7 @@ test('settings rules source Auth-Key is write-only across save, apply and clear'
 		page.waitForResponse(
 			(res) => res.url().endsWith('/api/v1/settings') && res.request().method() === 'PATCH'
 		),
-		page.getByRole('button', { name: '保存草稿（PATCH）' }).click()
+		page.getByRole('button', { name: '保存草稿', exact: true }).click()
 	]);
 	expect(clearResponse.status()).toBe(200);
 	const clearBody = clearResponse.request().postDataJSON() as {

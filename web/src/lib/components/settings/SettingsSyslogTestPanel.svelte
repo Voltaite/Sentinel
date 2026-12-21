@@ -41,7 +41,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">syslog 测试发送</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				POST /api/v1/settings/syslog/test · 使用当前已应用配置的 syslog 参数向收集端发送一条测试消息（不依赖草稿）
+				使用当前已应用配置的 syslog 参数向收集端发送一条测试消息（不依赖草稿）。
 			</p>
 		</div>
 		<button
@@ -54,7 +54,7 @@
 		</button>
 	</header>
 	<p class="mt-1 text-[11px] leading-snug text-ink-3">
-		若 syslog 未启用会返回 409；收集端不可达返回 503。修改 syslog 配置后需先应用（热生效）再测试。
+		若 syslog 未启用或收集端不可达，测试会失败并显示原因。修改 syslog 配置后需先应用（热生效）再测试。
 	</p>
 	{#if error}
 		<div class="mt-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">

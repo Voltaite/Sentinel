@@ -332,7 +332,7 @@ describe('describeNtpStatus', () => {
 		const model = describeNtpStatus(statusFixture());
 		expect(model.tone).toBe('ok');
 		expect(model.statusLabel).toBe('已同步');
-		expect(model.serviceLabel).toBe('systemd-timesyncd');
+		expect(model.serviceLabel).toBe('主机时间同步服务');
 		expect(model.serverLabel).toBe('ntp.aliyun.com（203.0.113.10）');
 		expect(model.offsetLabel).toBe('+52.094 ms');
 		expect(model.lastSyncLabel).toBe('2026-12-20 09:02:03');
@@ -354,7 +354,7 @@ describe('describeNtpStatus', () => {
 		);
 		expect(chrony.tone).toBe('warn');
 		expect(chrony.statusLabel).toBe('未同步');
-		expect(chrony.serviceLabel).toBe('chrony');
+		expect(chrony.serviceLabel).toBe('主机时间同步服务');
 		expect(chrony.serverLabel).toBe('time.cloudflare.com');
 		expect(chrony.offsetLabel).toBe('-1.200 ms');
 		expect(chrony.lastSyncLabel).toBe('—');
@@ -378,9 +378,9 @@ describe('describeNtpStatus', () => {
 		);
 		expect(unavailable.tone).toBe('danger');
 		expect(unavailable.statusLabel).toBe('服务不可用');
-		expect(unavailable.serviceLabel).toBe('未检测到受支持的 NTP 服务');
+		expect(unavailable.serviceLabel).toBe('未检测到受支持的时间同步服务');
 		expect(unavailable.serverLabel).toBe('—');
-		expect(unavailable.diagnostic).toBe('主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。');
+		expect(unavailable.diagnostic).toBe('主机上没有可管理的时间同步服务。');
 	});
 
 	it('formats offsets consistently', () => {
@@ -397,48 +397,70 @@ describe('host message translation', () => {
 	it('translates known diagnostics and prefixes unknown ones', () => {
 		expect(translateNtpStatusMessage(null)).toBeNull();
 		expect(translateNtpStatusMessage('no supported NTP service found')).toBe(
-			'主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。'
+			'主机上没有可管理的时间同步服务。'
 		);
-		expect(
-			translateNtpStatusMessage(
-				'timedatectl show failed (rc=1): Connection refused; chronyc tracking did not report Leap status'
-			)
-		).toBe('主机 timedatectl show 查询失败（rc=1）：Connection refused；chronyc 未报告 Leap status。');
-		expect(translateNtpStatusMessage('something odd happened')).toBe('诊断信息：something odd happened');
+		const translated = translateNtpStatusMessage(
+			'timedatectl show failed (rc=1): Connection refused; chronyc tracking did not report Leap status'
+		);
+		expect(translated).toContain('主机时间同步服务状态查询失败（退出码 1）：连接被拒绝');
+		expect(translated).toContain('主机时间同步服务未报告同步状态。');
+		expect(translated).not.toMatch(/timedatectl|chronyc/);
+		const unknown = translateNtpStatusMessage('something odd happened');
+		expect(unknown).not.toContain('something');
+		expect(unknown).toContain('请稍后重试');
+		const sanitized = translateNtpStatusMessage(
+			'service control channel read failed: /etc/chrony/chrony.conf: permission denied; status unavailable: systemd-timesyncd failed; invalid ntp-status response: chronyc bad output'
+		);
+		expect(sanitized).toContain('权限不足');
+		expect(sanitized).not.toMatch(/sentinel-control|chrony|chronyc|timedatectl|systemctl|install\.sh|\/etc\/|status unavailable|invalid ntp-status/i);
 	});
 
 	it('translates helper error codes and plain control messages', () => {
 		expect(translateNtpControlError('ntp_no_service: no supported NTP service found')).toBe(
-			'主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。'
+			'主机上没有可管理的时间同步服务。'
 		);
-		expect(translateNtpControlError('ntp_dir_missing: NTP configuration directory is missing: /etc/chrony')).toBe(
-			'缺少 NTP 配置目录，请确认已运行 install.sh：NTP configuration directory is missing: /etc/chrony'
-		);
+		expect(
+			translateNtpControlError('ntp_dir_missing: NTP configuration directory is missing: /etc/chrony')
+		).toBe('缺少 NTP 配置目录，请确认已正确安装并初始化。');
 		expect(translateNtpControlError('ntp_write_failed: permission denied')).toBe(
-			'写入 NTP 配置失败：permission denied'
+			'写入 NTP 配置失败：权限不足'
 		);
-		expect(translateNtpControlError('ntp_service_failed: systemctl failed (rc=1)')).toBe(
-			'NTP 服务操作失败：systemctl failed (rc=1)'
+		const serviceFailed = translateNtpControlError('ntp_service_failed: systemctl failed (rc=1)');
+		expect(serviceFailed).toContain('NTP 服务操作失败');
+		expect(serviceFailed).not.toContain('systemctl');
+		const includeMissing = translateNtpControlError(
+			'ntp_chrony_include_missing: chrony.conf does not include /etc/chrony/sources.d'
 		);
-		expect(translateNtpControlError('ntp_chrony_include_missing: chrony.conf does not include /etc/chrony/sources.d')).toBe(
-			'chrony 主配置未包含 /etc/chrony/sources.d：chrony.conf does not include /etc/chrony/sources.d'
-		);
+		expect(includeMissing).toContain('附加配置目录');
+		expect(includeMissing).not.toMatch(/chrony/);
 		expect(translateNtpControlError('ntp_invalid_request: invalid NTP request')).toBe(
-			'NTP 请求无效：invalid NTP request'
+			'NTP 请求无效：参数不合法'
 		);
 		expect(translateNtpControlError('no supported NTP service found')).toBe(
-			'主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。'
+			'主机上没有可管理的时间同步服务。'
 		);
-		expect(translateNtpControlError('service control channel is not installed')).toBe(
-			'服务控制通道未安装或未启动，请检查 sentinel-control.socket。'
-		);
+		const notInstalled = translateNtpControlError('service control channel is not installed');
+		expect(notInstalled).toContain('服务控制组件未安装或未启动');
+		expect(notInstalled).not.toContain('sentinel-control');
 		expect(translateNtpControlError('service control is busy')).toBe(
 			'服务控制通道正忙（另一项服务操作正在进行），请稍后重试。'
 		);
 		expect(translateNtpControlError('error ntp_no_service: no supported NTP service found')).toBe(
-			'主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。'
+			'主机上没有可管理的时间同步服务。'
 		);
-		expect(translateNtpControlError('weird failure')).toBe('主机 NTP 控制失败：weird failure');
+		const weird = translateNtpControlError('weird failure');
+		expect(weird).toContain('主机 NTP 控制失败');
+		expect(weird).not.toContain('weird');
+		expect(weird).toContain('请稍后重试或联系管理员');
+		const socketDetail = translateNtpControlError(
+			'service control channel read failed: /run/sentinel/sentinel-control.socket: No such file or directory'
+		);
+		expect(socketDetail).toContain('服务控制通道通信失败');
+		expect(socketDetail).not.toContain('sentinel-control');
+		expect(socketDetail).not.toContain('/run/');
+		const badResponse = translateNtpControlError('invalid ntp-status response: chronyc bad output');
+		expect(badResponse).toContain('NTP 状态数据无效');
+		expect(badResponse).not.toContain('chronyc');
 	});
 
 	it('translates backend validation details and maps rows', () => {
@@ -475,7 +497,10 @@ describe('describeNtpError', () => {
 		expect(describeNtpError(new ApiError(401, 'unauthorized', 'login'))).toContain('登录状态已失效');
 		expect(describeNtpError(new ApiError(403, 'forbidden', 'no'))).toContain('仅管理员');
 		expect(describeNtpError(new ApiError(403, 'csrf_failed', 'csrf'))).toContain('凭证已过期');
-		expect(describeNtpError(new TypeError('fetch failed'))).toContain('无法连接后端服务');
+		expect(describeNtpError(new TypeError('fetch failed'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员。'
+		);
+		expect(describeNtpError(new TypeError('Failed to fetch'))).not.toContain('后端');
 	});
 
 	it('maps 409 draft pending, 429 cooldown and 503 helper failures', () => {
@@ -509,10 +534,19 @@ describe('describeNtpError', () => {
 			describeNtpError(
 				new ApiError(503, 'host_control_failed', 'ntp_no_service: no supported NTP service found')
 			)
-		).toBe('主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。');
-		expect(
-			describeNtpError(new ApiError(503, 'unavailable', 'service control channel is not installed'))
-		).toBe('服务控制通道未安装或未启动，请检查 sentinel-control.socket。');
+		).toBe('主机上没有可管理的时间同步服务。');
+		const unavailable = describeNtpError(
+			new ApiError(503, 'unavailable', 'service control channel is not installed')
+		);
+		expect(unavailable).toContain('服务控制组件未安装或未启动');
+		expect(unavailable).not.toContain('sentinel-control');
+		const rawDetail = describeNtpError(
+			new ApiError(503, 'unavailable', 'systemd-timesyncd exploded: /etc/chrony')
+		);
+		expect(rawDetail).not.toMatch(/systemd-timesyncd|chrony|\/etc\//);
+		const raw500 = describeNtpError(new ApiError(500, 'internal', 'database exploded'));
+		expect(raw500).toBe('服务暂不可用，请稍后重试。');
+		expect(raw500).not.toContain('database');
 	});
 
 	it('maps 400 validation failures', () => {

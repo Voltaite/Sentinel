@@ -30,7 +30,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">事件类型统计</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				点击行切换事件类型筛选；多选时点击已选类型会将其移除 · 环比对照上一等长窗口（change_rate 为 null 显示“—”）
+				点击行切换事件类型筛选；多选时点击已选类型会将其移除 · 环比对照上一等长窗口（无对比数据时显示“—”）
 			</p>
 		</div>
 		<span class="shrink-0 text-[12px] leading-snug text-ink-3">
@@ -62,7 +62,7 @@
 								? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
 								: 'hover:bg-row-hover'}"
 							aria-pressed={isActive(item.event_type)}
-							title="{isActive(item.event_type) ? '从 event_type 筛选移除' : '加入 event_type 筛选'}：{eventTypeLabel(
+							title="{isActive(item.event_type) ? '从事件类型筛选移除' : '加入事件类型筛选'}：{eventTypeLabel(
 								item.event_type
 							)}"
 							onclick={() => onSelectEventType(item.event_type)}

@@ -18,6 +18,7 @@
 		buildProfileAlertHref
 	} from '$lib/assets/profile';
 	import { assetTypeLabel, criticalityMeta } from '$lib/assets/model';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	interface Props {
@@ -88,7 +89,7 @@
 		<div class="min-w-0">
 			<h3 class="text-[13px] leading-[18px] font-semibold text-ink">资产画像</h3>
 			<p class="mt-0.5 break-words text-[11px] leading-snug text-ink-3">
-				{typeLabel}（{asset.asset_type}）· 关键级别：{criticality.label}
+				{typeLabel} · 关键级别：{criticality.label}
 				{#if asset.group}· 分组：{asset.group}{/if}
 				{#if asset.owner}· 负责人：{asset.owner}{/if}
 				· 网段 {asset.networks.length} 个
@@ -143,9 +144,7 @@
 			<div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-ink-3">
 				<span class="break-words">
 					时间窗口：<span class="num">{formatTimestamp(profile.window.from)}</span> ~ <span class="num">{formatTimestamp(profile.window.to)}</span>
-					· 告警口径：按资产名称精确匹配 <code class="num">src_asset</code>/<code
-						class="num">dst_asset</code
-					>（不混入同组其他资产）
+					· 告警口径：按资产名称精确匹配（不混入同组其他资产）
 				</span>
 				<span class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
 					<!-- Dynamic query only; the /alerts base path is resolved via resolve('/alerts') in script. -->
@@ -154,14 +153,14 @@
 						<a
 							class="btn btn-sm btn-secondary"
 							href={alertsHref}
-							title="按精确资产名（asset_name）筛选，资产名中的逗号不会被拆分"
+							title="按精确资产名称筛选，资产名中的逗号不会被拆分"
 						>查看该资产相关告警</a>
 					{/if}
 					{#if groupHref}
 						<a
 							class="btn btn-sm btn-secondary"
 							href={groupHref}
-							title="按目标资产所属资产组（asset_group）筛选，可能包含同组其他资产"
+							title="按目标资产所属分组筛选，可能包含同组其他资产"
 						>查看该资产组告警</a>
 					{/if}
 					<!-- eslint-enable svelte/no-navigation-without-resolve -->
@@ -169,31 +168,37 @@
 			</div>
 			{#if groupHref}
 				<p class="text-[11px] text-ink-3">
-					资产组入口按目标资产所属分组（asset_group）筛选，可能包含同组其他资产；本页画像统计只含本资产名称的告警。
+					资产组入口按目标资产所属分组筛选，可能包含同组其他资产；本页画像统计只含本资产名称的告警。
 				</p>
 			{/if}
 
 			<div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
 				<div class="panel-sunken px-2.5 py-2">
-					<p class="text-[11px] leading-4 text-ink-3">告警总数</p>
+					<div class="flex items-start gap-1">
+						<p class="text-[11px] leading-4 text-ink-3">告警总数</p>
+						<InfoHint
+							label="告警总数"
+							text="“作为来源”与“作为目标”可以重叠：来源和目标均为该资产的告警会在两项中各计一次，因此两项之和可能大于告警总数。"
+						/>
+					</div>
 					<p class="num mt-1 text-[15px] leading-5 font-semibold text-ink">
 						{formatNumber(view.total)}
 					</p>
 				</div>
 				<div class="panel-sunken px-2.5 py-2">
-					<p class="text-[11px] leading-4 text-ink-3">作为源（src_asset）</p>
+					<p class="text-[11px] leading-4 text-ink-3">作为来源</p>
 					<p class="num mt-1 text-[15px] leading-5 font-semibold text-ink">
 						{formatNumber(view.sourceCount)}
 					</p>
 				</div>
 				<div class="panel-sunken px-2.5 py-2">
-					<p class="text-[11px] leading-4 text-ink-3">作为目标（dst_asset）</p>
+					<p class="text-[11px] leading-4 text-ink-3">作为目标</p>
 					<p class="num mt-1 text-[15px] leading-5 font-semibold text-ink">
 						{formatNumber(view.destinationCount)}
 					</p>
 				</div>
 				<div class="panel-sunken px-2.5 py-2">
-					<p class="text-[11px] leading-4 text-ink-3">高危（severity 1）</p>
+					<p class="text-[11px] leading-4 text-ink-3">严重</p>
 					<p class="num mt-1 text-[15px] leading-5 font-semibold text-sev1">
 						{formatNumber(view.highCount)}
 					</p>
@@ -201,8 +206,7 @@
 			</div>
 			{#if view.hasAlerts}
 				<p class="text-[11px] text-ink-3">
-					“作为源”与“作为目标”可重叠：源和目标均为该资产的告警在两项中各计一次（当前重叠
-					<span class="num">{formatNumber(view.overlapCount)}</span> 条，两者之和 − 告警总数）。
+					“作为来源”与“作为目标”可能重叠（当前重叠 <span class="num">{formatNumber(view.overlapCount)}</span> 条）。
 				</p>
 			{/if}
 
@@ -222,7 +226,7 @@
 									<li class="text-[12px]">
 										<div class="flex items-center justify-between gap-2">
 											<span class="badge {row.className}">
-												{row.label}（severity {row.code}）
+												{row.label}
 											</span>
 											<span class="num text-ink-2">{formatNumber(row.count)}</span>
 										</div>
@@ -255,7 +259,7 @@
 
 				<div class="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
 					<div class="panel-sunken min-w-0 p-2.5 md:col-span-2">
-						<h4 class="text-[12px] leading-[17px] font-medium text-ink-2">Top 签名</h4>
+						<h4 class="text-[12px] leading-[17px] font-medium text-ink-2">高频规则签名</h4>
 						{#if view.topSignatures.length === 0}
 							<p class="mt-1 text-[11px] text-ink-3">暂无数据</p>
 						{:else}
@@ -265,7 +269,7 @@
 										<div class="min-w-0 flex-1">
 											<p class="break-words text-ink">{row.signature || '（无签名文本）'}</p>
 											<p class="break-words text-[11px] text-ink-3">
-												<span class="num">sid {row.signatureId}</span>
+												<span class="num">规则编号 {row.signatureId}</span>
 												{#if row.category}· {row.category}{/if}
 											</p>
 										</div>
@@ -281,7 +285,7 @@
 						{/if}
 					</div>
 					<div class="panel-sunken min-w-0 p-2.5">
-						<h4 class="text-[12px] leading-[17px] font-medium text-ink-2">Top 端口</h4>
+						<h4 class="text-[12px] leading-[17px] font-medium text-ink-2">高频端口</h4>
 						{#if view.topPorts.length === 0}
 							<p class="mt-1 text-[11px] text-ink-3">暂无数据</p>
 						{:else}
@@ -296,7 +300,7 @@
 						{/if}
 					</div>
 					<div class="panel-sunken min-w-0 p-2.5">
-						<h4 class="text-[12px] leading-[17px] font-medium text-ink-2">Top 目标</h4>
+						<h4 class="text-[12px] leading-[17px] font-medium text-ink-2">高频目标</h4>
 						{#if view.topTargets.length === 0}
 							<p class="mt-1 text-[11px] text-ink-3">暂无数据</p>
 						{:else}

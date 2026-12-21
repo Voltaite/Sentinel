@@ -65,7 +65,7 @@
   命令行参数、持久日志、证据目录或提交记录。规则源 `auth_key` 支持两种模式：
   URL 带 `{auth_key}` 占位符时只在请求时于内存展开（展示与持久化 URL 保留模板
   字面），无占位符旧用法仍作为 `Auth-Key` 请求头发送（仅同 origin）；key 在
-  “设置 → 规则调度”的“规则源 Auth-Key”密码框或 secret store `rules.sources.<name>.auth_key` 中
+  “设置 → 规则调度”的“规则源访问密钥”密码框或 secret store `rules.sources.<name>.auth_key` 中
   write-only 配置，不进入生成的 TOML/版本/导出/API/日志/状态文件/manifest/
   ClickHouse，也不回显；`rules.sources` 非热更新，apply 后需重启 `sentinel serve`。
   `auth_key` 两种模式都拒绝 `{`/`}`；占位符模式还须为路径安全字符（ASCII 字母
@@ -141,8 +141,8 @@
 | # | 主题 | 建议时长/形式 | 覆盖要点 |
 |---|---|---|---|
 | 1 | 架构与数据流 | 45 分钟 / 讲授 + 架构图 | SPAN → Suricata（EVE socket + PCAP ring）→ Sentinel 常驻管线（spool/背压）→ ClickHouse → API/WebUI/syslog；组件边界与单传感器假设 |
-| 2 | 日常巡检与告警 triage | 60 分钟 / 演示 + 动手 | `doctor` 0 fail、`sensor status` 告警与指标、journald、Suricata 丢事件日志；`/alerts` 筛选/详情/关联/时间线、确认/关闭/误报/备注/抑制、角色权限与审计 |
-| 3 | 规则更新与回滚 | 45 分钟 / 演示 | 默认四源与许可（ET Open、SSLBL 证书 CC0、ThreatFox/URLhaus abuse.ch Terms）、可选示例源 IPsum（`ip-list`，The Unlicense，默认不启用，噪声/阈值与单源限制）、`rules update --check`/`update`/`rollback`、`suricata -T` 与 reload/stats、坏规则/失败回退、abuse.ch v2 路径 `{auth_key}` 模板与“设置 → 规则调度”Auth-Key（apply/重启、`needs_auth_key` 跳过）、旧导出 410 与 429 限额；`/rules` 页（含只读 `format` 源类型）与 CLI/CH 核对 |
+| 2 | 日常巡检与告警处置 | 60 分钟 / 演示 + 动手 | `doctor` 0 fail、`sensor status` 告警与指标、journald、Suricata 丢事件日志；`/alerts` 筛选/详情/关联/时间线、确认/关闭/误报/备注/抑制、角色权限与审计 |
+| 3 | 规则更新与回滚 | 45 分钟 / 演示 | 默认四源与许可（ET Open、SSLBL 证书 CC0、ThreatFox/URLhaus abuse.ch Terms）、可选示例源 IPsum（`ip-list`，The Unlicense，默认不启用，噪声/阈值与单源限制）、`rules update --check`/`update`/`rollback`、`suricata -T` 与 reload/stats、坏规则/失败回退、abuse.ch v2 路径 `{auth_key}` 模板与“设置 → 规则调度”的“规则源访问密钥”（apply/重启、`needs_auth_key` 跳过）、旧导出 410 与 429 限额；`/rules` 页（功能化中文名/说明、只读 `format` 源类型与 `/about` 许可入口）与 CLI/CH 核对 |
 | 4 | 配置 apply 与回滚 | 45 分钟 / 演示 + 动手 | `/settings` 草稿/diff/apply/版本/回滚/导入导出、5 个生成文件、`needs_restart`、secret 脱敏、bootstrap 键；`config check`/`config export` 与审计 |
 | 5 | PCAP 与隐私边界 | 30 分钟 / 讲授 + 演示 | PCAP 提取/下载/retention、`0700`/`0600` 权限与 RBAC/审计、`pcap.path`、敏感数据与证据脱敏/访问控制；外发 syslog 内容与 at-most-once 边界 |
 | 6 | 备份与恢复 | 45 分钟 / 演示 + 演练 | `backups.allowed_path`/暂存目录权限、严格一致性备份与 `--allow-concurrent-writes`、`backup verify`、`restore.sh --force`、季度恢复演练、备份不加密不签名与介质控制 |
@@ -167,8 +167,8 @@
   EVE 事件/s 非网络 Mbps；EVE→CH P95 <1s、告警到 PCAP <5s 需真实环境测量；
   `bandwidth_bps` 与 flow/stream memcap 为 `not_collected`。
 - **安全/合规边界**：CSP 保留 `'unsafe-inline'`；首次登录不强制改密；secret
-  非系统 keyring（`0700`/`0600` 文件 + 备份访问控制）；审计无 `details`、用户
-  仅 CLI 管理；备份不加密不签名、SIGKILL 残留/非跨组件事务、ClickHouse 不支持
+  非系统 keyring（`0700`/`0600` 文件 + 备份访问控制）；审计 `details`（脱敏）与
+  用户管理页面均已落地，初始化与应急可通过服务器运维方式/CLI；备份不加密不签名、SIGKILL 残留/非跨组件事务、ClickHouse 不支持
   跨版本降级；无代码签名/公证，完整性依赖 sidecar/SHA256SUMS；无独立浏览器
   XSS 扫描与组件 DOM 单测；Docker 仅有限验证。
 - **供应链与许可**：3 条 Rust unmaintained（`chrono 0.4.46`、

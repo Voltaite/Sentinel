@@ -148,7 +148,7 @@ test('asset list pagination, URL recovery and profile links stay consistent', as
 	expect(linkUrl.searchParams.has('asset')).toBe(false);
 	await assetLink.click();
 	await page.waitForURL(/\/alerts\?/);
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await expect.poll(() => new URL(page.url()).searchParams.get('asset_name')).toBe(
 		'db-1,web-1'
 	);
@@ -162,7 +162,7 @@ test('asset list pagination, URL recovery and profile links stay consistent', as
 	).toHaveCount(0);
 	const exactAssetInput = page
 		.locator('label')
-		.filter({ hasText: '精确资产名（asset_name' })
+		.filter({ hasText: '精确资产名' })
 		.locator('input');
 	await expect(exactAssetInput).toHaveValue('db-1,web-1');
 });

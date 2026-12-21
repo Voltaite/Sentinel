@@ -43,12 +43,7 @@ describe('buildOverviewTrendOption', () => {
 		const option = buildOverviewTrendOption(trend, 3600, 'light');
 		const list = series(option);
 		expect(list).toHaveLength(4);
-		expect(list.map((entry) => entry.name)).toEqual([
-			'高危 sev1',
-			'中危 sev2',
-			'低危 sev3',
-			'信息 sev4'
-		]);
+		expect(list.map((entry) => entry.name)).toEqual(['高危', '中危', '低危', '信息']);
 		expect(list.every((entry) => entry.type === 'bar' && entry.stack === 'severity')).toBe(true);
 		expect(list.map((entry) => entry.data)).toEqual([
 			[1, 0],
@@ -86,13 +81,14 @@ describe('buildOverviewTrendOption', () => {
 			extraCssText: 'border-radius:0;box-shadow:none;'
 		});
 		const html = tooltipFormatter(light)([
-			{ dataIndex: 0, axisValue: '12-16 08:00', seriesName: '高危 sev1', value: 1 }
+			{ dataIndex: 0, axisValue: '12-16 08:00', seriesName: '高危', value: 1 }
 		]);
 		expect(html).toContain('2026-12-16 08:00:00');
-		expect(html).toContain('高危 sev1');
-		expect(html).toContain('中危 sev2');
-		expect(html).toContain('低危 sev3');
-		expect(html).toContain('信息 sev4');
+		expect(html).toContain('高危');
+		expect(html).toContain('中危');
+		expect(html).toContain('低危');
+		expect(html).toContain('信息');
+		expect(html).not.toContain('sev1');
 		expect(html).toContain('总数：<b>6</b>');
 		expect(html).toContain('#d92d20');
 
@@ -103,7 +99,7 @@ describe('buildOverviewTrendOption', () => {
 			textStyle: { color: '#c2d4e0' },
 			borderRadius: 0
 		});
-		const darkHtml = tooltipFormatter(dark)([{ dataIndex: 1, seriesName: '信息 sev4', value: 2 }]);
+		const darkHtml = tooltipFormatter(dark)([{ dataIndex: 1, seriesName: '信息', value: 2 }]);
 		expect(darkHtml).toContain('2026-12-16 09:00:00');
 		expect(darkHtml).toContain('总数：<b>3</b>');
 		expect(darkHtml).toContain('#5cc8f5');

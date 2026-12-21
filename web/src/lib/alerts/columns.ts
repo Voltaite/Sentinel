@@ -25,7 +25,7 @@ export interface AlertColumnDef {
 export const ALERT_COLUMN_DEFS: AlertColumnDef[] = [
 	{ id: 'time', label: '时间', track: '150px' },
 	{ id: 'severity', label: '级别', track: '64px' },
-	{ id: 'signature', label: '签名', track: 'minmax(0,1fr)' },
+	{ id: 'signature', label: '规则签名', track: 'minmax(0,1fr)' },
 	{ id: 'count', label: '告警次数', track: '84px' },
 	{ id: 'endpoints', label: '源 → 目的', track: 'minmax(0,260px)' },
 	{ id: 'protocol', label: '协议', track: '72px' },

@@ -33,9 +33,9 @@ describe('parseFocusAlertId', () => {
 		}
 		const overflow = parseFocusAlertId('18446744073709551616');
 		expect(overflow.alertId).toBeNull();
-		expect(overflow.error).toContain('u64');
+		expect(overflow.error).toContain('有效范围');
 		expect(overflow.error).toContain(MAX_U64_DECIMAL);
-		expect(parseFocusAlertId('99999999999999999999').error).toContain('u64');
+		expect(parseFocusAlertId('99999999999999999999').error).toContain('有效范围');
 	});
 });
 

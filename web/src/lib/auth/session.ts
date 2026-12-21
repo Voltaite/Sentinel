@@ -5,7 +5,6 @@ import {
 	advanceAuthEpoch,
 	api,
 	clearCsrfToken,
-	describeApiError,
 	getAuthEpoch,
 	getMe,
 	login as apiLogin,
@@ -16,6 +15,7 @@ import {
 	type ApiClient,
 	type Me
 } from '../api/client';
+import { authErrorMessage } from './login';
 
 export type SessionStatus = 'loading' | 'authenticated' | 'anonymous' | 'error';
 
@@ -91,7 +91,11 @@ export function restoreSession(client: ApiClient = api): Promise<void> {
 				// Keep the last known-good identity on a transient navigation error.
 				return;
 			}
-			sessionStore.set({ status: 'error', user: null, error: describeApiError(error) });
+			sessionStore.set({
+				status: 'error',
+				user: null,
+				error: authErrorMessage(error, '无法加载会话，请确认服务已启动或联系管理员')
+			});
 		}
 	})();
 

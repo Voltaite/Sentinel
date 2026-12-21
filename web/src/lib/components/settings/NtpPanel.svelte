@@ -36,8 +36,8 @@
 	import { dialogFocus } from '$lib/ui/dialog';
 
 	const NTP_CONFIG_HELP =
-		'更改先保存为草稿（PATCH /api/v1/settings），再到“应用与版本”页应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
-	const NTP_SERVER_HELP = '主机名、IPv4 或 IPv6 地址（不允许方括号、端口或 %zone）。';
+		'更改先保存为草稿，再到“应用与版本”页应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
+	const NTP_SERVER_HELP = '主机名、IPv4 或 IPv6 地址（不允许方括号、端口或区域标识）。';
 
 	interface Props {
 		settings: SettingsSummary;
@@ -102,7 +102,7 @@
 	let draftPending = $derived(Boolean(settings.draft_pending));
 	let pushBlockedReason = $derived(
 		draftPending
-			? '请先保存并应用配置草稿：当前 settings 草稿尚未应用。'
+			? '请先保存并应用配置草稿：当前配置草稿尚未应用。'
 			: dirty
 				? '请先保存并应用配置草稿：当前有未保存更改。'
 				: null
@@ -460,7 +460,7 @@
 						主机时间同步状态
 					</h2>
 					<p class="mt-0.5 break-words text-[12px] leading-snug text-ink-3">
-						GET /api/v1/system/ntp/status · 读取主机 NTP 服务与已应用配置（仅管理员可操作）
+						读取主机时间同步服务与已应用的 NTP 配置（仅管理员可操作）
 					</p>
 				</div>
 				<div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -479,7 +479,7 @@
 						data-testid="ntp-resync-button"
 						onclick={() => openDialog('resync')}
 						disabled={controlsDisabled}
-						title="POST /api/v1/system/ntp/resync"
+						title="让主机时间同步服务重新同步时钟"
 					>
 						重新同步
 					</button>
@@ -490,7 +490,7 @@
 						onclick={() => openDialog('push')}
 						disabled={pushDisabled}
 						aria-describedby={pushBlockedReason ? 'ntp-push-hint' : undefined}
-						title={pushBlockedReason ?? 'POST /api/v1/system/ntp/apply'}
+						title={pushBlockedReason ?? '将已应用的 NTP 配置写入主机并重载时间同步服务'}
 					>
 						下发配置到主机
 					</button>
@@ -673,8 +673,7 @@
 						disabled={controlsDisabled}
 					/>
 					<span class="min-w-0">
-						<span class="block font-medium text-ink">启用系统时间同步</span>
-						<span class="num block break-all text-[11px] text-ink-3">ntp.enabled</span>
+						<span class="block font-medium text-ink" data-testid="ntp-enabled-label">启用系统时间同步</span>
 						<span class="mt-0.5 block break-words text-[11px] leading-snug text-ink-3">
 							关闭后不会启用 Sentinel 管理的 NTP 配置；禁用时允许服务器列表为空。下发禁用配置到主机会移除
 							Sentinel 管理的 NTP 配置文件并停用对应服务。
@@ -848,7 +847,7 @@
 						data-testid="ntp-save-button"
 						disabled={controlsDisabled || !dirty}
 					>
-						{pending === 'save' ? '保存中…' : '保存草稿（PATCH）'}
+						{pending === 'save' ? '保存中…' : '保存草稿'}
 					</button>
 				</div>
 			</form>
@@ -868,8 +867,7 @@
 		<div class="dialog-panel w-full max-w-[480px] min-w-0 p-4">
 			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认重新同步主机时间</h3>
 			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-				将通过服务控制 helper 重启主机 NTP 服务以强制重新同步时钟（POST
-				/api/v1/system/ntp/resync），期间时间同步可能短暂中断。
+				将通过主机时间同步服务重新同步时钟，期间时间同步可能短暂中断。
 			</p>
 			{#if dialogError}
 				<p
@@ -915,8 +913,7 @@
 		<div class="dialog-panel w-full max-w-[480px] min-w-0 p-4">
 			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认下发 NTP 配置到主机</h3>
 			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-				将把当前已应用的 NTP 配置写入主机并重载 NTP 服务（POST
-				/api/v1/system/ntp/apply）。若主机上没有 systemd-timesyncd 或 chrony，或配置目录不可写，操作会失败并保留原配置。
+				将把当前已应用的 NTP 配置写入主机并重载主机时间同步服务。若主机上没有可用的时间同步服务，或配置目录不可写，操作会失败并保留原配置。
 			</p>
 			<p class="mt-2 break-all text-[12px] leading-relaxed text-ink-3 [overflow-wrap:anywhere]">
 				当前已应用配置：{settings.ntp_enabled ? '已启用' : '已禁用'}，

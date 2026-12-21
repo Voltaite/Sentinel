@@ -10,6 +10,7 @@ import {
 	formatFlowId,
 	mitreTacticLabel,
 	mitreTechniqueLabel,
+	pcapRefStatusLabel,
 	resolveTriageStatus,
 	ruleDirectionLabel,
 	severityBadge,
@@ -79,6 +80,16 @@ describe('presentation helpers', () => {
 		expect(severityBadge(4).className).toBe('border border-sev4-line bg-sev4-bg text-sev4');
 		expect(severityBadge(0).label).toBe('未知');
 		expect(severityBadge(0).className).not.toContain('text-on-primary');
+	});
+
+	it('hides raw pcap paths behind a customer-facing status', () => {
+		expect(pcapRefStatusLabel('capture/2026/101.pcap.zst')).toBe(
+			'已生成，可在下方抓包取证中下载'
+		);
+		expect(pcapRefStatusLabel('capture/2026/101.pcap.zst')).not.toContain('capture');
+		expect(pcapRefStatusLabel('')).toBe('—');
+		expect(pcapRefStatusLabel(null)).toBe('—');
+		expect(pcapRefStatusLabel('   ')).toBe('—');
 	});
 
 	it('maps actions and rule directions to Chinese labels and falls back to the raw value', () => {

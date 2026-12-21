@@ -169,7 +169,7 @@ describe('flows/events endpoints', () => {
 		}
 		expect(caught).toBeInstanceOf(ApiError);
 		expect(caught).toMatchObject({ status: 503, code: 'unavailable' });
-		expect(describeApiError(caught)).toBe('后端存储暂不可用（ClickHouse），请稍后重试');
+		expect(describeApiError(caught)).toBe('数据服务暂不可用，请稍后重试');
 
 		const onUnauthorized = vi.fn();
 		const authFetch = vi.fn(async () =>

@@ -146,9 +146,9 @@ export function eventScopeLabel(profile: AssetProfile): string {
 		return `事件按资产前 ${networksUsed} 个网段 IP 匹配（网段过多已截断）`;
 	}
 	if (scope === 'asset_networks') {
-		return `事件按资产网段 IP 匹配（src_ip 或 dest_ip 命中网段，共 ${networksUsed} 个网段）`;
+		return `事件按资产网段 IP 匹配（来源 IP 或目标 IP 命中网段，共 ${networksUsed} 个网段）`;
 	}
-	return `事件匹配口径：${scope}`;
+	return '事件匹配口径无法确定';
 }
 
 /** ClickHouse TTL hint per source table from the profile response. */
@@ -157,7 +157,7 @@ export function retentionLabel(profile: AssetProfile): string {
 	return (
 		`数据保留期：告警 ${retention.alerts_days} 天、流量 ${retention.flows_days} 天、` +
 		`DNS/TLS/HTTP ${retention.dns_days}/${retention.tls_days}/${retention.http_days} 天；` +
-		'超出各表保留期的数据不可查'
+		'超出保留期的数据不可查'
 	);
 }
 
@@ -214,7 +214,7 @@ export function buildAssetProfileView(profile: AssetProfile): AssetProfileView {
 		asDestination: stats.as_destination
 	});
 	const events: ProfileEventRow[] = [
-		eventRow('flows', '流量（flows）', profile.events.flows),
+		eventRow('flows', '流量', profile.events.flows),
 		eventRow('dns', 'DNS', profile.events.dns),
 		eventRow('tls', 'TLS', profile.events.tls),
 		eventRow('http', 'HTTP', profile.events.http)

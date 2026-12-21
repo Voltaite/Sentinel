@@ -8,7 +8,7 @@ const DESKTOP_VIEWPORT = { width: 1440, height: 900 } as const;
 
 const NAV_LABELS = [
 	'总览',
-	'告警 Triage',
+	'告警处置',
 	'流量',
 	'事件',
 	'规则',

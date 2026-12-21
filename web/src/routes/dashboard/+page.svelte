@@ -73,6 +73,7 @@
 		type DashboardViewMode
 	} from '$lib/dashboard/params';
 	import { removeAlertFilterChip, type AlertFilterChipKey } from '$lib/overview/filters';
+	import { displayRuleApiError } from '$lib/rules/format';
 	import {
 		OVERVIEW_AUTO_REFRESH_MS,
 		autoRefreshResetKey,
@@ -173,7 +174,10 @@
 			})
 			.catch((caught: unknown) => {
 				if (!isLatestRequest(current, rulesRequestId)) return;
-				rulesError = describeApiError(caught);
+				rulesError = displayRuleApiError(
+					caught,
+					'规则状态加载失败，请检查服务状态或联系管理员'
+				);
 			})
 			.finally(() => {
 				if (shouldClearLoading(current, rulesRequestId)) rulesLoading = false;
@@ -192,7 +196,10 @@
 			})
 			.catch((caught: unknown) => {
 				if (!isLatestRequest(current, sensorRequestId)) return;
-				sensorError = describeApiError(caught);
+				sensorError = displayRuleApiError(
+					caught,
+					'传感器状态加载失败，请检查服务状态或联系管理员'
+				);
 			})
 			.finally(() => {
 				if (shouldClearLoading(current, sensorRequestId)) sensorLoading = false;
@@ -552,7 +559,7 @@
 					<span class="font-medium text-ink-2">
 						{bucketLabel(dashboard.window.bucket_seconds)}
 					</span>
-					<span class="num text-ink-3">({dashboard.window.bucket_seconds}s)</span>
+					<span class="num text-ink-3">（{dashboard.window.bucket_seconds} 秒）</span>
 				</span>
 				<span class="border-l border-line px-2.5">
 					环比对照：

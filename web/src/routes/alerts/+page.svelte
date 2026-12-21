@@ -92,7 +92,7 @@
 	const PAGE_SIZE = 50;
 	const MAX_PENDING_ALERTS = 500;
 	const ALERT_COUNT_HINT =
-		'同一传感器、同一签名、同一源 IP 与目的 IP 的告警条数（不含端口与协议，不受其他筛选影响；未选时间窗时为全部保留数据）';
+		'同一传感器、同一规则签名、同一来源 IP 与目标 IP 的告警条数（不含端口与协议，不受其他筛选影响；未选时间窗时为全部保留数据）';
 
 	const timePresets = [
 		{ label: '最近 1 小时', hours: 1 },
@@ -880,7 +880,7 @@
 <div class="space-y-4">
 	<header class="flex flex-wrap items-start justify-between gap-3">
 		<div class="min-w-0">
-			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">告警 Triage</h1>
+			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">告警处置</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				首屏待处理队列 · 筛选条件同步 URL · 快捷键
 				<kbd class="num border border-line bg-surface px-1 text-[11px]">/</kbd>
@@ -892,10 +892,7 @@
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
-			<span
-				class="inline-flex items-center gap-1.5 text-[12px] text-ink-3"
-				title="GET /api/v1/stream/alerts"
-			>
+			<span class="inline-flex items-center gap-1.5 text-[12px] text-ink-3">
 				<span class="h-1.5 w-1.5 rounded-full {streamStatusDot[streamStatus]}"></span>
 				{streamStatusLabel[streamStatus]}
 			</span>
@@ -936,7 +933,7 @@
 	<!-- Triage readout strip (derived from the currently loaded list) -->
 	<section
 		class="panel flex min-h-16 flex-wrap items-stretch divide-x divide-line"
-		aria-label="Triage 概览"
+		aria-label="处置概览"
 	>
 		<div class="min-w-0 px-4 py-2">
 			<div class="flex items-baseline gap-2">
@@ -1103,18 +1100,18 @@
 
 		<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
 			<label class="block min-w-0 sm:col-span-2">
-				<span class="field-label">搜索（q，后端暂未实现全文检索）</span>
+				<span class="field-label">搜索（暂不支持全文检索）</span>
 				<input
 					bind:this={searchInput}
 					type="search"
 					class="input mt-1 min-w-0"
-					placeholder="按 / 聚焦；q 会写入 URL，但后端当前忽略"
+					placeholder="按 / 聚焦"
 					value={draft.q}
 					oninput={(event) => onTextFilterInput('q', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 				<span class="mt-0.5 block text-[12px] leading-snug text-ink-3">
-					q 已透传但后端忽略，不计入筛选计数
+					搜索内容会保留在链接中，暂不参与筛选计数
 				</span>
 			</label>
 
@@ -1161,7 +1158,7 @@
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
-					placeholder="sensor_id"
+					placeholder="输入传感器标识"
 					value={draft.sensor_id}
 					oninput={(event) => onTextFilterInput('sensor_id', event)}
 					onkeydown={handleFilterKeydown}
@@ -1173,7 +1170,7 @@
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
-					placeholder="asset（可逗号分隔）"
+					placeholder="可逗号分隔"
 					value={draft.asset}
 					oninput={(event) => onTextFilterInput('asset', event)}
 					onkeydown={handleFilterKeydown}
@@ -1181,11 +1178,11 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">精确资产名（asset_name，不拆逗号）</span>
+				<span class="field-label">精确资产名（不拆逗号）</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
-					placeholder="完全匹配 src_asset/dst_asset（可含逗号）"
+					placeholder="完全匹配来源或目标资产名（可含逗号）"
 					value={draft.asset_name}
 					oninput={(event) => onTextFilterInput('asset_name', event)}
 					onkeydown={handleFilterKeydown}
@@ -1193,11 +1190,11 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">签名 ID</span>
+				<span class="field-label">规则编号</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
-					placeholder="signature_id（可逗号分隔）"
+					placeholder="规则编号（可逗号分隔）"
 					value={draft.signature_id}
 					oninput={(event) => onTextFilterInput('signature_id', event)}
 					onkeydown={handleFilterKeydown}
@@ -1205,7 +1202,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">源 IP（src_ip）</span>
+				<span class="field-label">来源 IP</span>
 				<input
 					type="text"
 					class="input num mt-1 min-w-0"
@@ -1217,7 +1214,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">目标 IP（dst_ip）</span>
+				<span class="field-label">目标 IP</span>
 				<input
 					type="text"
 					class="input num mt-1 min-w-0"
@@ -1229,7 +1226,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">目标端口（dst_port）</span>
+				<span class="field-label">目的端口</span>
 				<input
 					type="text"
 					inputmode="numeric"
@@ -1242,7 +1239,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">资产组（asset_group）</span>
+				<span class="field-label">资产组</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
@@ -1254,7 +1251,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">处置状态（status）</span>
+				<span class="field-label">处置状态</span>
 				<select
 					class="input mt-1 min-w-0"
 					value={draft.status}
@@ -1264,18 +1261,18 @@
 					}}
 				>
 					<option value="">全部</option>
-					<option value="open">待处理（open，含未处置）</option>
-					<option value="untriaged">未处置（untriaged）</option>
-					<option value="acknowledged">已确认（acknowledged）</option>
-					<option value="closed">已关闭（closed）</option>
-					<option value="false_positive">误报（false_positive）</option>
+					<option value="open">待处理（含未处置）</option>
+					<option value="untriaged">未处置</option>
+					<option value="acknowledged">已确认</option>
+					<option value="closed">已关闭</option>
+					<option value="false_positive">误报</option>
 				</select>
 			</label>
 		</div>
 
 		<div class="grid grid-cols-1 gap-2 border-t border-line pt-3 sm:grid-cols-2 lg:grid-cols-4">
 			<div class="flex min-w-0 flex-col gap-1 sm:col-span-2">
-				<span class="field-label">时间范围（输入均为北京时间 UTC+8）</span>
+				<span class="field-label">时间范围（输入均为北京时间）</span>
 				<div class="flex flex-wrap gap-1">
 					{#each timePresets as preset (preset.hours)}
 						<button
@@ -1300,7 +1297,7 @@
 			</div>
 
 			<label class="block min-w-0">
-				<span class="field-label">开始时间（from，北京时间（UTC+8））</span>
+				<span class="field-label">开始时间（北京时间）</span>
 				<input
 					type="datetime-local"
 					step="1"
@@ -1311,7 +1308,7 @@
 			</label>
 
 			<label class="block min-w-0">
-				<span class="field-label">结束时间（to，留空 = 当前）</span>
+				<span class="field-label">结束时间（留空 = 当前）</span>
 				<input
 					type="datetime-local"
 					step="1"
@@ -1424,7 +1421,7 @@
 			>
 				{#if columnPrefs.time}<span data-column="time" class="num">时间</span>{/if}
 				{#if columnPrefs.severity}<span data-column="severity">级别</span>{/if}
-				{#if columnPrefs.signature}<span data-column="signature">签名</span>{/if}
+				{#if columnPrefs.signature}<span data-column="signature">规则签名</span>{/if}
 				{#if columnPrefs.count}
 					<span
 						data-column="count"
@@ -1439,7 +1436,7 @@
 				{#if columnPrefs.protocol}
 					<span data-column="protocol" class="num hidden xl:block">协议</span>
 				{/if}
-				{#if columnPrefs.status}<span data-column="status">确认状态</span>{/if}
+				{#if columnPrefs.status}<span data-column="status">处置状态</span>{/if}
 				{#if columnPrefs.assignee}<span data-column="assignee">负责人 / 更新时间</span>{/if}
 			</div>
 
@@ -1578,11 +1575,11 @@
 									</p>
 									<p class="truncate text-[11px] text-ink-3">
 										{#if alert.event_type && alert.sensor_id}
-											{eventTypeLabel(alert.event_type)} · sensor {alert.sensor_id}
+											{eventTypeLabel(alert.event_type)} · 传感器 {alert.sensor_id}
 										{:else if alert.event_type}
 											{eventTypeLabel(alert.event_type)}
 										{:else if alert.sensor_id}
-											sensor {alert.sensor_id}
+											传感器 {alert.sensor_id}
 										{/if}
 									</p>
 								</div>

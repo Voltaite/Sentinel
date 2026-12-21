@@ -23,12 +23,12 @@
 	}
 </script>
 
-<section class="ov-panel h-full min-w-0 overflow-hidden" aria-label="Top 签名">
+<section class="ov-panel h-full min-w-0 overflow-hidden" aria-label="高频规则签名">
 	<header class="flex flex-wrap items-start justify-between gap-2 p-3 pb-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 签名</h2>
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">高频规则签名</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				按命中次数 · 点击行写入 signature_id 筛选
+				按命中次数 · 点击行按规则编号筛选
 			</p>
 		</div>
 	</header>
@@ -44,7 +44,7 @@
 					<button
 						type="button"
 						class="flex w-full min-w-0 items-start gap-2 px-3 py-2 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover"
-						title="按签名 ID {item.signature_id} 筛选（写入 signature_id，所有模块同步刷新）"
+						title="按规则编号 {item.signature_id} 筛选（所有模块同步刷新）"
 						onclick={() => onSelect(item.signature_id)}
 					>
 						<span

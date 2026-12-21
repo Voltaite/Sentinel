@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { AuditItem, SettingsExport, SettingsVersionItem } from '../api/client';
+import { auditActionFilterValue, configKeyLabel } from './labels';
 import {
 	auditActionText,
 	auditActorLabel,
@@ -13,6 +14,7 @@ import {
 	emptyTokenCreateForm,
 	exportFilename,
 	exportVersionLabel,
+	generatedFileNameLabel,
 	parseSecretsText,
 	secretsConfiguredLabel,
 	secretsTemplate,
@@ -64,30 +66,72 @@ describe('version formatting', () => {
 		expect(versionStatusMeta('applied').label).toBe('已应用');
 		expect(versionStatusMeta('superseded').label).toBe('已被取代');
 		expect(versionStatusMeta('rejected').label).toBe('被拒绝');
-		expect(versionStatusMeta('other').label).toBe('other');
+		expect(versionStatusMeta('draft').label).toBe('草稿');
+		expect(versionStatusMeta('other').label).toBe('未知');
 	});
 
 	it('formats actor, source version and message', () => {
 		expect(versionActorLabel(version({ actor_username: 'admin' }))).toBe('admin');
 		expect(versionActorLabel(version({ actor_id: 'u-1' }))).toBe('用户 u-1');
-		expect(versionActorLabel(version())).toBe('CLI / 系统');
+		expect(versionActorLabel(version())).toBe('系统任务');
 		expect(versionSourceLabel(2)).toBe('基于 v2');
 		expect(versionSourceLabel(null)).toBe('—');
-		expect(versionStatusMessage(version({ status_message: '  ok  ' }))).toBe('ok');
+		expect(versionStatusMessage(version({ status_message: 'applied' }))).toBe('已应用');
+		expect(versionStatusMessage(version({ status_message: 'configuration version 3 applied' }))).toBe(
+			'配置版本 v3 已应用。'
+		);
+		expect(
+			versionStatusMessage(
+				version({ status: 'rejected', status_message: 'candidate configuration failed validation' })
+			)
+		).toBe('配置校验未通过，已保留上一版本。');
+		expect(
+			versionStatusMessage(
+				version({
+					status: 'rejected',
+					status_message: 'cannot generate runtime configuration files'
+				})
+			)
+		).toBe('无法生成运行配置文件，已保留上一版本。');
+		const ntpRejected = versionStatusMessage(
+			version({
+				status: 'rejected',
+				status_message:
+					'cannot apply NTP configuration on the host: ntp_no_service: no supported NTP service found'
+			})
+		);
+		expect(ntpRejected).toContain('无法将时间同步配置下发到主机');
+		expect(ntpRejected).toContain('主机上没有可管理的时间同步服务');
+		expect(ntpRejected).not.toContain('ntp_no_service');
+		const unknown = versionStatusMessage(
+			version({ status: 'rejected', status_message: 'weird failure detail' })
+		);
+		expect(unknown).not.toContain('weird');
+		expect(unknown).toContain('已保留上一版本');
+		const opaque = versionStatusMessage(version({ status_message: '  ok  ' }));
+		expect(opaque).not.toContain('ok');
 		expect(versionStatusMessage(version())).toBe('—');
+	});
+
+	it('maps generated file names to functional labels without paths', () => {
+		expect(generatedFileNameLabel('/var/lib/sentinel/generated/suricata.yaml')).toBe('检测引擎配置');
+		expect(generatedFileNameLabel('/run/sentinel/suricata.yaml')).toBe('检测引擎配置');
+		expect(generatedFileNameLabel('/data/generated/rules-include.yaml')).toBe('规则包含文件');
+		expect(generatedFileNameLabel('/data/generated/retention-policy.json')).toBe('数据保留策略');
+		expect(generatedFileNameLabel('/data/generated/syslog.json')).toBe('Syslog 配置');
+		expect(generatedFileNameLabel('/data/generated/sentinel.toml')).toBe('Sentinel 配置');
+		expect(generatedFileNameLabel('/data/generated/other.json')).toBe('配置文件');
+		expect(generatedFileNameLabel('')).toBe('配置文件');
 	});
 });
 
 describe('audit formatting', () => {
 	it('labels actions and results in Chinese', () => {
-		expect(auditActionText('settings.apply')).toBe('应用配置（settings.apply）');
-		expect(auditActionText('system.restart_sentinel')).toBe(
-			'重启 Sentinel 服务（system.restart_sentinel）'
-		);
-		expect(auditActionText('system.reload_suricata')).toBe(
-			'重载 Suricata 规则（system.reload_suricata）'
-		);
-		expect(auditActionText('unknown.action')).toBe('unknown.action');
+		expect(auditActionText('settings.apply')).toBe('应用配置');
+		expect(auditActionText('system.restart_sentinel')).toBe('重启 Sentinel 服务');
+		expect(auditActionText('system.reload_suricata')).toBe('重载检测规则');
+		expect(auditActionText('alert.raw')).toBe('查看原始告警记录');
+		expect(auditActionText('unknown.action')).toBe('其他操作');
 		expect(auditResultMeta('success').label).toBe('成功');
 		expect(auditResultMeta('failure').label).toBe('失败');
 		expect(auditResultMeta('rate_limited').label).toBe('限速');
@@ -99,22 +143,109 @@ describe('audit formatting', () => {
 		expect(auditActorLabel(audit({ actor_id: null, action: 'auth.login', object_id: 'admin' }))).toBe(
 			'未认证（admin）'
 		);
-		expect(auditActorLabel(audit({ actor_id: null, action: 'settings.update' }))).toBe('CLI / 未认证');
+		expect(auditActorLabel(audit({ actor_id: null, action: 'settings.update' }))).toBe('系统 / 未认证');
 		expect(auditObjectLabel(audit())).toBe('设置 / 3');
 		expect(auditObjectLabel(audit({ object_type: 'api_token', object_id: null }))).toBe('API 令牌');
 		expect(auditSourceLabel(audit())).toBe('10.0.0.1');
 		expect(auditSourceLabel(audit({ source_ip: null }))).toBe('—');
 		expect(auditDetailsText(null)).toBe('—');
 		expect(auditDetailsText('  ')).toBe('—');
-		expect(auditDetailsText('{"username":"alice","role":"viewer"}')).toContain('"username": "alice"');
+		expect(auditDetailsText('{"username":"alice","role":"viewer"}')).toBe('用户名：alice；角色：只读');
+		expect(auditDetailsText('{"username":"admin","role":"admin"}')).toBe(
+			'用户名：admin；角色：管理员'
+		);
+		const details = auditDetailsText(
+			'{"outcome":"failed","reason":"draft_pending","operation_id":"op-1"}'
+		);
+		expect(details).toContain('结果：失败');
+		expect(details).toContain('原因：存在未应用草稿');
+		expect(details).not.toContain('outcome');
+		expect(details).not.toContain('operation_id');
+		const mapped = auditDetailsText(
+			'{"object_id":"admin","outcome":"succeeded","reason":"operation_in_progress","route":"command_socket","result":"helper","truncated":true}'
+		);
+		expect(mapped).toContain('对象编号：admin');
+		expect(mapped).toContain('结果：成功');
+		expect(mapped).toContain('原因：操作进行中');
+		expect(mapped).toContain('处理通道：控制通道');
+		expect(mapped).toContain('处理结果：系统服务');
+		expect(mapped).toContain('内容是否被截断：是');
+		for (const [raw, zh] of [
+			['succeeded', '成功'],
+			['operation_in_progress', '操作进行中'],
+			['cooldown', '冷却中'],
+			['rule_task_running', '规则任务进行中'],
+			['rules_locked', '规则操作占用中'],
+			['ntp_busy', '时间同步忙碌'],
+			['operation_task_ended_unexpectedly', '操作任务意外结束'],
+			['command_socket', '控制通道'],
+			['helper', '系统服务']
+		] as const) {
+			expect(auditDetailsText(`{"reason":"${raw}"}`), raw).toContain(zh);
+		}
+		const unknownField = auditDetailsText('{"future_field":"值"}');
+		expect(unknownField).toBe('其他信息：值');
+		expect(unknownField).not.toContain('future_field');
 		expect(auditDetailsText('<script>alert(1)</script>')).toBe('<script>alert(1)</script>');
+	});
+
+	it('maps suppression match types, weekdays and unsafe reasons safely', () => {
+		for (const [raw, zh] of [
+			['category', '分类'],
+			['tag', '标签'],
+			['mitre_tactic', 'MITRE 战术'],
+			['signature', '规则签名'],
+			['src_ip', '来源 IP'],
+			['dst_ip', '目标 IP'],
+			['cidr', '网段'],
+			['port', '目的端口'],
+			['domain', '域名']
+		] as const) {
+			expect(auditDetailsText(`{"match_type":"${raw}"}`), raw).toContain(`匹配类型：${zh}`);
+		}
+		expect(auditDetailsText('{"weekdays":[1,2,3,4,5,6,7]}')).toBe(
+			'生效星期：周一、周二、周三、周四、周五、周六、周日'
+		);
+		expect(auditDetailsText('{"weekdays":[1,3,7]}')).toBe('生效星期：周一、周三、周日');
+		const noService = auditDetailsText(
+			'{"outcome":"failed","reason":"ntp_no_service: systemd-timesyncd is not installed retry later"}'
+		);
+		expect(noService).toContain('原因：主机上没有可管理的时间同步服务');
+		expect(noService).not.toMatch(/ntp_no_service|systemd-timesyncd|installed|retry later/i);
+		const chronyReason = auditDetailsText(
+			'{"reason":"chronyc tracking failed: /run/chrony.sock permission denied"}'
+		);
+		expect(chronyReason).not.toMatch(/chronyc|\/run\/|permission denied/i);
+		expect(chronyReason).toContain('原因：');
+		const unknownReason = auditDetailsText('{"reason":"unexpected english detail"}');
+		expect(unknownReason).toContain('原因：');
+		expect(unknownReason).not.toMatch(/unexpected|english|detail/i);
+	});
+
+	it('resolves audit action filter input to raw values and passes unknowns through', () => {
+		expect(auditActionFilterValue('应用配置')).toBe('settings.apply');
+		expect(auditActionFilterValue('settings.apply')).toBe('settings.apply');
+		expect(auditActionFilterValue('  settings.apply  ')).toBe('settings.apply');
+		expect(auditActionFilterValue('unknown.action')).toBe('unknown.action');
+		expect(auditActionFilterValue('   ')).toBe('');
+	});
+
+	it('labels per-source auth keys with functional source names', () => {
+		expect(configKeyLabel('rules.sources.et/open.auth_key')).toBe(
+			'规则源访问密钥（通用威胁检测规则）'
+		);
+		expect(configKeyLabel('rules.sources.abuse.ch/threatfox.auth_key')).toBe(
+			'规则源访问密钥（恶意软件情报规则）'
+		);
+		expect(configKeyLabel('rules.sources.unknown.auth_key')).toBe('规则源访问密钥');
+		expect(configKeyLabel('unknown.config.key')).toBe('配置项');
 	});
 });
 
 describe('token formatting and validation', () => {
 	it('formats scopes, expiry and last-used timestamps', () => {
-		expect(tokenScopeMeta('read').label).toBe('只读（read）');
-		expect(tokenScopeMeta('write').label).toBe('读写（write）');
+		expect(tokenScopeMeta('read').label).toBe('只读');
+		expect(tokenScopeMeta('write').label).toBe('读写');
 		expect(tokenExpiryLabel(null)).toBe('永不过期');
 		expect(tokenExpiryLabel('2027-01-01T00:00:00Z')).toBe('2027-01-01 08:00:00');
 		expect(tokenLastUsedLabel({ last_used_at: null })).toBe('从未使用');
@@ -139,7 +270,7 @@ describe('token formatting and validation', () => {
 			'整数天'
 		);
 		expect(buildTokenCreateInput({ name: '', scope: 'admin' as never, ttl_days: '' }).errors.scope).toContain(
-			'read 或 write'
+			'只读或读写'
 		);
 	});
 });
@@ -158,8 +289,8 @@ describe('import/export helpers', () => {
 		expect(exportFilename({ ...exported, version: null })).toBe('sentinel-settings-current.toml');
 		expect(exportVersionLabel(4)).toBe('已应用版本 v4');
 		expect(exportVersionLabel(null)).toBe('尚未应用版本（当前文件配置）');
-		expect(secretsConfiguredLabel(exported.secrets_configured)).toContain(
-			'storage.clickhouse.password'
+		expect(secretsConfiguredLabel(exported.secrets_configured)).toBe(
+			'数据存储密码、规则源访问密钥（通用威胁检测规则）'
 		);
 		expect(secretsConfiguredLabel([])).toBe('未配置密钥');
 		expect(secretsTemplate(exported.secrets_configured)).toBe(
@@ -186,8 +317,8 @@ describe('import/export helpers', () => {
 		const parsed = parseSecretsText('missing-equals\n=value\na=1\na=2\n');
 		expect(parsed.errors).toHaveLength(3);
 		expect(parsed.errors[0]).toContain('第 1 行');
-		expect(parsed.errors[1]).toContain('缺少密钥键名');
-		expect(parsed.errors[2]).toContain('密钥键重复');
+		expect(parsed.errors[1]).toContain('缺少密钥项名称');
+		expect(parsed.errors[2]).toContain('密钥项重复');
 		expect(parsed.secrets).toEqual({ a: '1' });
 	});
 

@@ -1,6 +1,5 @@
 import {
 	ApiError,
-	describeApiError,
 	type Asset,
 	type AssetInput,
 	type AssetNetworkInput,
@@ -227,10 +226,10 @@ export function validateAssetForm(values: AssetFormValues): AssetValidationResul
 	const name = values.name.trim();
 	if (!name) errors.name = '资产名称不能为空';
 	if (!(ASSET_TYPES as readonly string[]).includes(values.asset_type)) {
-		errors.asset_type = '资产类型必须是 host、network、service、application 或 other 之一';
+		errors.asset_type = '请选择有效的资产类型';
 	}
 	if (!(CRITICALITIES as readonly string[]).includes(values.criticality)) {
-		errors.criticality = '关键级别必须是 low、medium、high 或 critical 之一';
+		errors.criticality = '请选择有效的关键级别';
 	}
 	if (Object.keys(errors).length > 0) {
 		return { errors, input: null };
@@ -285,16 +284,26 @@ export interface AssetErrorView {
 function fieldMessage(field: AssetFieldKey, detail: string): string {
 	switch (field) {
 		case 'name':
-			return detail.includes('empty') ? '资产名称不能为空' : `资产名称无效：${detail}`;
+			return detail.includes('empty') ? '资产名称不能为空' : '资产名称无效，请检查填写内容';
 		case 'asset_type':
-			return '资产类型必须是 host、network、service、application 或 other 之一';
+			return '请选择有效的资产类型';
 		case 'criticality':
-			return '关键级别必须是 low、medium、high 或 critical 之一';
+			return '请选择有效的关键级别';
 		case 'cidr':
-			return detail.includes('empty') ? 'CIDR 不能为空' : `CIDR 无效：${detail}`;
+			return detail.includes('empty') ? 'CIDR 不能为空' : 'CIDR 无效，请检查填写内容';
 		default:
-			return detail || '请求参数无效';
+			return '请求参数无效';
 	}
+}
+
+function assetConflictMessage(detail: string): string {
+	const trimmed = detail.trim();
+	if (/already exists/i.test(trimmed)) return '资产名称或网段已被占用。';
+	if (/overlap/i.test(trimmed)) return '资产网段与已有网段重叠。';
+	if (/[\u4e00-\u9fff]/.test(trimmed) && !/[A-Za-z]{2,}/.test(trimmed)) {
+		return `冲突：${trimmed}`;
+	}
+	return '资产名称或网段已被占用。';
 }
 
 /**
@@ -318,22 +327,35 @@ export function describeAssetError(error: unknown): AssetErrorView {
 					fieldErrors: { [known]: fieldMessage(known, error.detail) }
 				};
 			}
-			const detail = error.detail || error.message;
-			return { message: `提交内容无效：${detail}`, fieldErrors: {} };
+			return { message: '提交内容无效，请检查填写内容。', fieldErrors: {} };
 		}
 		if (error.status === 409) {
-			const detail = error.detail.trim();
-			return {
-				message: detail ? `冲突：${detail}` : '资产名称或网段已被占用',
-				fieldErrors: {}
-			};
+			return { message: assetConflictMessage(error.detail), fieldErrors: {} };
 		}
 		if (error.status === 404) {
 			return { message: '资产不存在或已被删除，请刷新列表。', fieldErrors: {} };
 		}
-		return { message: describeApiError(error), fieldErrors: {} };
+		if (error.status === 401) {
+			return { message: '登录状态已失效，请重新登录。', fieldErrors: {} };
+		}
+		if (error.status === 403) {
+			return {
+				message:
+					error.code === 'csrf_failed'
+						? '凭证已过期，请刷新页面或重新登录。'
+						: '当前账号无权执行此操作。',
+				fieldErrors: {}
+			};
+		}
+		if (error.status === 503) {
+			return { message: '服务暂不可用，请稍后重试。', fieldErrors: {} };
+		}
+		return { message: '请求失败，请稍后重试。', fieldErrors: {} };
 	}
-	return { message: describeApiError(error), fieldErrors: {} };
+	if (error instanceof Error) {
+		return { message: '无法连接服务，请确认服务已启动或联系管理员。', fieldErrors: {} };
+	}
+	return { message: '请求失败，请稍后重试。', fieldErrors: {} };
 }
 
 /** Asset writes are admin-only (backend RBAC); use `effective_role`. */
@@ -364,7 +386,7 @@ export function assetReadOnlyReason(user: Pick<Me, 'effective_role'> | null | un
 	if (!user) return '未登录或会话不可用，资产仅可查看。';
 	if (user.effective_role === 'admin') return '';
 	if (user.effective_role === 'viewer') {
-		return '当前账号为只读（viewer），可查看资产与网段，仅管理员（admin）可新增、编辑、删除资产或调整网段。';
+		return '当前账号为只读，可查看资产与网段，仅管理员可新增、编辑、删除资产或调整网段。';
 	}
-	return '当前账号为分析员（analyst），可查看资产与网段，仅管理员（admin）可新增、编辑、删除资产或调整网段。';
+	return '当前账号为分析员，可查看资产与网段，仅管理员可新增、编辑、删除资产或调整网段。';
 }

@@ -34,21 +34,109 @@ export function buildAlertStateRequest(
 	return { status, note: normalizeNote(note) };
 }
 
+/** Map known backend alert validation details to actionable Chinese. */
+function translateAlertActionDetail(detail: string): string | null {
+	const lower = detail.trim().toLowerCase();
+	if (!lower) return null;
+	if (
+		lower.includes('note must be at most 4096 bytes') ||
+		lower.includes('note too long')
+	) {
+		return '备注内容过长（上限 4096 字节）';
+	}
+	if (lower.includes('status must be one of')) return '处置状态无效，请刷新页面后重试';
+	if (lower.includes('assignee_id must be omitted when status is open')) {
+		return '重新打开告警时不能指定负责人';
+	}
+	if (lower.includes('assignee_id does not refer to an active user')) {
+		return '负责人无效或已停用';
+	}
+	if (lower.includes('assignee_id must not be empty')) return '负责人不能为空';
+	if (
+		lower.includes('alert_ids must be decimal') ||
+		lower.includes('alert_ids must contain at least one')
+	) {
+		return '请重新选择要处置的告警';
+	}
+	if (lower.includes('alert_ids accepts at most')) return '所选告警数量超出上限';
+	if (lower.includes('one or more alert_ids do not exist')) {
+		return '部分告警不存在或已超出查询窗口';
+	}
+	if (lower.includes('from must be before to')) return '开始时间必须早于结束时间';
+	if (lower.includes('status filter scan reached')) {
+		return '查询范围过大，请缩小时间范围或减少筛选条件';
+	}
+	if (lower.includes('time range must not exceed')) return '时间范围超出上限，请缩小时间范围';
+	if (lower.includes('window_seconds must be')) return '关联时间窗口无效';
+	if (lower.includes('cursor')) return '查询分页参数无效，请刷新后重试';
+	return null;
+}
+
+/** Map known backend suppression validation details to actionable Chinese. */
+function translateSuppressionDetail(detail: string): string | null {
+	const lower = detail.trim().toLowerCase();
+	if (!lower) return null;
+	if (
+		lower.includes('match_type must be one of') ||
+		lower.includes('unsupported match_type')
+	) {
+		return '请选择有效的匹配类型';
+	}
+	if (lower.includes('wildcards are not supported')) return '域名不支持通配符，需精确匹配';
+	if (lower.includes('domain must be at most 253 bytes')) return '域名不能超过 253 字节';
+	if (lower.includes('domain must not contain whitespace')) return '域名不能包含空白或控制字符';
+	if (lower.includes('domain must not contain empty labels')) return '域名不能包含空标签';
+	if (lower.includes('domain labels must be at most 63 bytes')) {
+		return '单个域名标签不能超过 63 字节';
+	}
+	if (lower.includes('domain must contain only ascii')) {
+		return '域名格式无效，IDN 请使用 punycode';
+	}
+	if (lower.includes('domain labels must not start or end with a hyphen')) {
+		return '域名标签不能以连字符开头或结尾';
+	}
+	if (lower.includes('must not be empty') || lower.includes('empty domain')) {
+		return '匹配值不能为空';
+	}
+	if (lower.includes('valid ipv4 or ipv6 address')) {
+		return '匹配值需为有效的 IPv4 或 IPv6 地址';
+	}
+	if (lower.includes('valid ipv4 or ipv6 cidr')) {
+		return '匹配值需为有效的 CIDR 网段或 IP 地址';
+	}
+	if (lower.includes('port number between 0 and 65535')) return '端口必须为 0-65535 的整数';
+	if (lower.includes('weekdays must contain integers')) {
+		return '生效星期需为 1（周一）至 7（周日）';
+	}
+	if (lower.includes('provided together')) {
+		return '开始时间和结束时间必须同时填写或同时留空';
+	}
+	if (lower.includes('must differ; omit both for all day')) {
+		return '开始时间和结束时间不能相同；全天请留空';
+	}
+	if (lower.includes('must be a local time in hh:mm')) {
+		return '时间格式需为 HH:MM（00:00-23:59）';
+	}
+	if (lower.includes('must be an rfc 3339 timestamp')) return '过期时间格式无效';
+	if (lower.includes('cursor')) return '查询分页参数无效，请刷新后重试';
+	return null;
+}
+
 /** Chinese message for a failed triage action (state PATCH). */
 export function triageErrorMessage(error: unknown): string {
 	if (error instanceof ApiError) {
 		if (error.status === 403) {
 			if (error.code === 'csrf_failed') return describeApiError(error);
 			if (error.code === 'anonymous') return '开放模式下匿名操作不可用，请登录后重试';
-			return '当前账号无权执行处置操作（需要 analyst 或 admin）';
+			return '当前账号无权执行处置操作（仅分析员或管理员可执行）';
 		}
 		if (error.status === 404) return '告警不存在或已超出查询窗口';
 		if (error.status === 400) {
-			const detail = error.detail || error.message;
-			return `请求参数无效：${detail}`;
+			const translated = translateAlertActionDetail(error.detail);
+			return translated ? `请求参数无效：${translated}` : '请求参数无效，请检查输入后重试';
 		}
 		if (error.status === 409) {
-			return `操作冲突：${error.detail || error.message}`;
+			return '操作冲突，告警可能已被其他操作更新，请刷新后重试';
 		}
 		return describeApiError(error);
 	}
@@ -63,7 +151,8 @@ export function suppressionErrorMessage(error: unknown): string {
 			return '当前账号无权创建或删除抑制规则';
 		}
 		if (error.status === 400) {
-			return `抑制规则无效：${error.detail || error.message}`;
+			const translated = translateSuppressionDetail(error.detail);
+			return translated ? `抑制规则无效：${translated}` : '抑制规则无效，请检查输入后重试';
 		}
 	}
 	return describeApiError(error);
@@ -298,7 +387,7 @@ export function validateSuppressionForm(
 	const expires = form.expires_at.trim();
 	if (expires) {
 		const ms = parseRfc3339Ms(expires);
-		if (ms === null) return '过期时间需为 RFC 3339 时间';
+		if (ms === null) return '过期时间需为标准时间格式';
 		if (ms <= now) return '过期时间必须晚于当前时间';
 	}
 	return null;
@@ -398,18 +487,20 @@ export function batchErrorMessage(error: unknown): string {
 		if (error.status === 403) {
 			if (error.code === 'csrf_failed') return describeApiError(error);
 			if (error.code === 'anonymous') return '开放模式下匿名操作不可用，请登录后重试';
-			return '当前账号无权执行批量处置操作（需要 analyst 或 admin）';
+			return '当前账号无权执行批量处置操作（仅分析员或管理员可执行）';
 		}
 		if (error.status === 400) {
-			const detail = error.detail || error.message;
-			return `批量处置参数无效：${detail}`;
+			const translated = translateAlertActionDetail(error.detail);
+			return translated
+				? `批量处置参数无效：${translated}`
+				: '批量处置参数无效，请检查输入后重试';
 		}
 		if (error.status === 500) {
 			return '批量处置失败：数据库写入失败，所有告警均未修改，请稍后重试';
 		}
 		return describeApiError(error);
 	}
-	return '请求失败';
+	return describeApiError(error);
 }
 
 /** Fallback download filename for an alert export report. */

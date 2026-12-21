@@ -20,9 +20,9 @@ export interface UserRoleOption {
 }
 
 export const USER_ROLE_OPTIONS: UserRoleOption[] = [
-	{ value: 'admin', label: '管理员（admin）' },
-	{ value: 'analyst', label: '分析员（analyst）' },
-	{ value: 'viewer', label: '只读（viewer）' }
+	{ value: 'admin', label: '管理员' },
+	{ value: 'analyst', label: '分析员' },
+	{ value: 'viewer', label: '只读' }
 ];
 
 export interface UserRoleBadge {
@@ -34,22 +34,22 @@ export function userRoleMeta(role: UserRole | string): UserRoleBadge {
 	switch (role) {
 		case 'admin':
 			return {
-				label: '管理员（admin）',
+				label: '管理员',
 				className: 'border border-primary-line bg-primary-tint text-primary'
 			};
 		case 'analyst':
 			return {
-				label: '分析员（analyst）',
+				label: '分析员',
 				className: 'border border-line bg-sunken text-ink-2'
 			};
 		case 'viewer':
 			return {
-				label: '只读（viewer）',
+				label: '只读',
 				className: 'border border-line bg-sunken text-ink-3'
 			};
 		default:
 			return {
-				label: role || '未知角色',
+				label: '未知角色',
 				className: 'border border-line bg-sunken text-ink-3'
 			};
 	}
@@ -64,7 +64,7 @@ export function userRoleLabel(role: UserRole | string): string {
 		case 'viewer':
 			return '只读';
 		default:
-			return role || '未知角色';
+			return '未知角色';
 	}
 }
 
@@ -96,20 +96,20 @@ function hasControlCharacter(value: string): boolean {
 export function buildUserCreateInput(form: UserCreateFormValues): UserCreateBuild {
 	const errors: Record<string, string> = {};
 	if (hasControlCharacter(form.username)) {
-		errors.username = '用户名不能包含控制字符或空白字符。';
+		errors.username = '用户名不能包含控制字符或内部空白字符。';
 	}
 	const username = form.username.trim();
 	if (!username && !errors.username) {
 		errors.username = '请输入用户名。';
 	}
 	if (username && /\s/.test(username)) {
-		errors.username = '用户名不能包含控制字符或空白字符。';
+		errors.username = '用户名不能包含控制字符或内部空白字符。';
 	}
 	if (username && utf8ByteLength(username) > USERNAME_MAX_BYTES) {
 		errors.username = `用户名不能超过 ${USERNAME_MAX_BYTES} 字节（UTF-8）。`;
 	}
 	if (!USER_ROLE_OPTIONS.some((option) => option.value === form.role)) {
-		errors.role = '角色必须为 admin、analyst 或 viewer。';
+		errors.role = '角色必须为管理员、分析员或只读。';
 	}
 	if (!form.generateTemporary && form.password !== '' && form.password.trim() === '') {
 		errors.password = '口令不能为空或仅包含空白字符。';
@@ -261,7 +261,7 @@ function translateWeakReason(reason: string): string {
 		case 'it is empty or whitespace-only':
 			return '空或仅空白';
 		default:
-			return trimmed || '过于简单';
+			return trimmed && /[\u4e00-\u9fff]/.test(trimmed) ? trimmed : '不符合口令强度要求';
 	}
 }
 
@@ -285,10 +285,10 @@ export function translateUserValidationDetail(detail: string): string {
 	const maxBytes = /username must be at most (\d+) UTF-8 bytes/i.exec(trimmed);
 	if (maxBytes) return `用户名不能超过 ${maxBytes[1]} 字节（UTF-8）。`;
 	if (/username must not contain control characters or whitespace/i.test(trimmed)) {
-		return '用户名不能包含控制字符或空白字符。';
+		return '用户名不能包含控制字符或内部空白字符。';
 	}
 	if (/role must be admin, analyst or viewer/i.test(trimmed)) {
-		return '角色必须为 admin、analyst 或 viewer。';
+		return '角色必须为管理员、分析员或只读。';
 	}
 	if (/at least one of role or disabled is required/i.test(trimmed)) {
 		return '至少需要修改角色或禁用状态之一。';
@@ -296,7 +296,7 @@ export function translateUserValidationDetail(detail: string): string {
 	if (/failed to parse JSON body|invalid type:|missing field/i.test(trimmed)) {
 		return '请求体格式无效。';
 	}
-	return `校验失败：${trimmed}`;
+	return '请求参数校验未通过，请检查填写内容。';
 }
 
 function translateUserConflict(detail: string): string {
@@ -314,7 +314,7 @@ function translateUserConflict(detail: string): string {
 	if (/database is busy/i.test(trimmed)) {
 		return '数据库繁忙，请稍后重试。';
 	}
-	return trimmed ? `操作冲突：${trimmed}` : '操作冲突，请刷新后重试。';
+	return /[\u4e00-\u9fff]/.test(trimmed) ? `操作冲突：${trimmed}` : '操作冲突，请刷新后重试。';
 }
 
 /** Chinese description for user management API errors. */
@@ -334,10 +334,9 @@ export function describeUserError(
 		if (error.status === 404) return '用户不存在或已被删除。';
 		if (error.status === 409) return translateUserConflict(error.detail || error.message);
 		if (error.status === 400) return translateUserValidationDetail(error.detail || error.message);
-		const detail = error.detail || error.message;
-		if (context === 'load') return `加载用户列表失败：${detail || `HTTP ${error.status}`}`;
-		return `请求失败（HTTP ${error.status}）：${detail || ''}`.trim();
+		if (context === 'load') return '加载用户列表失败：服务暂不可用，请稍后重试。';
+		return '请求失败，请稍后重试。';
 	}
-	if (error instanceof Error) return error.message || '请求失败';
-	return '请求失败';
+	if (error instanceof Error) return '无法连接服务，请确认服务已启动或联系管理员。';
+	return '请求失败，请稍后重试。';
 }

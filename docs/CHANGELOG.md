@@ -2,6 +2,15 @@
 
 ## 未发布
 
+### 客户主界面文案去开源痕迹（2026-12-21）
+
+- 客户主界面改用功能化中文术语：Suricata→检测引擎、ClickHouse→数据存储（事件上下文用事件存储）、EVE→事件、EVE 延迟→事件延迟、原始 EVE→原始告警记录、spool→缓存/待写入缓存、SID/signature_id→规则编号、signature→规则签名、event_type→事件类型、severity/sev1–sev4/severity=1→严重级别/严重、open 状态→待处理状态、flows→流记录、triage→告警处置/处置、Auth-Key→访问密钥、`sentinel serve`→Sentinel 服务；界面不再主动展示开源组件名与上游情报源实现说明，服务控制确认框中的 Suricata 改为检测引擎、「重载 Suricata 规则」改为「重载检测规则」。
+- 规则源映射为功能化中文名与说明：`et/open`→通用威胁检测规则、`abuse.ch/sslbl-cert`→恶意证书指纹规则、`abuse.ch/threatfox`→恶意软件情报规则、`abuse.ch/urlhaus`→恶意 URL 拦截规则、`ipsum`→恶意扫描 IP 规则、`local`→本地自定义规则、`abuse.ch/feodotracker`→僵尸网络 C2 规则（历史兼容）、`abuse.ch/sslbl-ja3`→恶意 TLS 指纹规则（历史兼容）。格式标签同步为检测规则、规则归档、CSV 威胁列表、IP / CIDR 列表；规则源行不再展示上游 URL 与品牌许可长摘要，改为链接到「关于与许可」（`/about`）。
+- 合规内容保持不变：`/about` 页面本体、页脚合规区（MaxMind 完整署名句、DB-IP 链接 `https://db-ip.com`）保持可达，`docs/THIRD_PARTY.md` 与 `deploy/rules/LICENSES.md` 中的真实上游来源、许可与署名事实保持不变。
+- 同步用户、管理员、部署与设计文档中的界面引用及对应测试断言；测试计数以最终门禁结果为准。
+- 第二轮修复补齐：设置页规则源区块提供「关于与许可」(`/about`) 链接；规则源未配置访问密钥时统一提示「需要配置访问密钥，请前往 设置 → 规则调度 配置并保存应用。」；规则有效性来源筛选支持中文显示名或原始标识；`/sensor` 移除原始 JSON 折叠区（`formatSensorJson` 已删除），界面统一为「抓包模式 / 抓包文件 / 工作进程 / 缓存」与「主机时间同步服务」；告警抽屉标题为「扩展信息与原始告警记录」「原始数据」，抓包文件引用显示为状态文字而不展示路径；设置差异与版本快照默认展示清洗后内容（上游地址显示「上游地址见关于与许可」），导出/复制/下载原始 TOML 的契约仍保留；生成文件名功能化、版本状态中文展示、审计动作/对象/结果/详情与角色显示中文化（未知详情字段显示「其他信息」，`match_type`/`weekdays`/`reason` 中文化并清洗内部原因），审计占位符改为「例如 应用配置」，登录页与 Shell 副标题改为「被动网络安全监测 · 监听台」；设置 DOM 属性移除 `data-config-key`/`data-rule-source` 等原始键/源属性，访问密钥标签使用规则源功能显示名；用户面板错误中文 fallback；告警处置/批量处置/抑制错误统一中文映射；规则有效性搜索 `q` 与来源筛选支持中文显示名或原始标识；设置差异/版本快照继续按展示清洗，导出/复制/下载原始 TOML 契约保留；设置页规则源与规则页均提供 `/about` 入口。
+- 最终门禁：Vitest **59 个测试文件 / 731 个用例**全部通过，Playwright E2E **19 个 spec / 72 passed**（新增 `no-upstream-names.spec.ts`，断言关键页面不出现开源名，排除 `/about` 与页脚合规区）。
+
 ### WebUI 说明浮层 InfoHint 与 NTP 设置试点（2026-12-21）
 
 - 新增通用说明浮层 `web/src/lib/components/InfoHint.svelte`（定位纯函数

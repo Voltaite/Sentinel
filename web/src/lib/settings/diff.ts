@@ -1,4 +1,5 @@
-import { configKeyLabel } from './labels';
+import { sourceDisplayName, sourceFormatLabel } from '../rules/format';
+import { configKeyLabel, UNKNOWN_CONFIG_KEY_LABEL } from './labels';
 
 export type DiffLineKind = 'header' | 'note' | 'add' | 'del' | 'context' | 'empty';
 
@@ -41,29 +42,33 @@ export function localizeDiffNote(note: string): string {
 	const secret = /^secret (.+): (configured|updated \(\*\*\*\)|cleared)$/.exec(text);
 	if (secret) {
 		const label = configKeyLabel(secret[1]);
-		const name = label === secret[1] ? secret[1] : `${label}（${secret[1]}）`;
+		const name = label === UNKNOWN_CONFIG_KEY_LABEL ? '密钥' : label;
 		switch (secret[2]) {
 			case 'configured':
-				return `密钥 ${name}：已配置`;
+				return `${name}：已配置`;
 			case 'cleared':
-				return `密钥 ${name}：将清除`;
+				return `${name}：将清除`;
 			default:
-				return `密钥 ${name}：已更新（值脱敏为 ***）`;
+				return `${name}：已更新（值脱敏为 ***）`;
 		}
 	}
 	if (/^rollback restores non-secret configuration only/i.test(text)) {
 		return '回滚只恢复非敏感配置，已保存的密钥值保持不变';
 	}
 	if (/^regenerate requested/i.test(text)) {
-		return '已请求重新生成运行时文件（regenerate=true）';
+		return '已请求重新生成生成文件';
 	}
-	if (/^diff omitted: input too large/i.test(text)) {
-		return `差异明细已省略：${text.replace(/^diff omitted:\s*/i, '')}`;
+	if (/^diff omitted:\s*input too large/i.test(text)) {
+		const sizes = /old (\d+) bytes\/(\d+) lines,\s*new (\d+) bytes\/(\d+) lines/i.exec(text);
+		if (sizes) {
+			return `差异明细已省略：配置内容过大（原 ${sizes[1]} 字节 / ${sizes[2]} 行，新 ${sizes[3]} 字节 / ${sizes[4]} 行）`;
+		}
+		return '差异明细已省略：配置内容过大';
 	}
 	if (/^diff truncated/i.test(text)) {
 		return '差异输出过长，已截断';
 	}
-	return text;
+	return sanitizeTechnicalText(text);
 }
 
 function sectionFromLine(content: string): string | null {
@@ -89,18 +94,18 @@ function describeContent(
 		const label = configKeyLabel(sectionHeader);
 		return {
 			key: sectionHeader,
-			fieldLabel: label === sectionHeader ? sectionHeader : `${label}（${sectionHeader}）`
+			fieldLabel: label === UNKNOWN_CONFIG_KEY_LABEL ? undefined : label
 		};
 	}
 	const key = keyFromLine(content);
 	if (!key) return {};
 	const fullKey = section ? `${section}.${key}` : key;
 	const label = configKeyLabel(fullKey);
-	if (label !== fullKey) {
-		return { key: fullKey, fieldLabel: `${label}（${fullKey}）` };
+	if (label !== UNKNOWN_CONFIG_KEY_LABEL) {
+		return { key: fullKey, fieldLabel: label };
 	}
 	const bare = configKeyLabel(key);
-	if (bare !== key) return { key: fullKey, fieldLabel: `${bare}（${fullKey}）` };
+	if (bare !== UNKNOWN_CONFIG_KEY_LABEL) return { key: fullKey, fieldLabel: bare };
 	return { key: fullKey };
 }
 
@@ -126,7 +131,7 @@ export function parseDiff(diff: string | null | undefined): DiffSummary {
 		if (raw === '--- applied') {
 			lines.push({
 				kind: 'header',
-				text: '已应用版本（applied）',
+				text: '已应用版本',
 				raw,
 				label: KIND_LABELS.header
 			});
@@ -135,7 +140,7 @@ export function parseDiff(diff: string | null | undefined): DiffSummary {
 		if (raw === '+++ desired') {
 			lines.push({
 				kind: 'header',
-				text: '目标/草稿版本（desired）',
+				text: '草稿版本',
 				raw,
 				label: KIND_LABELS.header
 			});
@@ -196,4 +201,128 @@ export function diffChangeSummary(diff: string | null | undefined): string {
 	const summary = parseDiff(diff);
 	if (summary.added === 0 && summary.removed === 0) return '无内容变更';
 	return `+${summary.added} / -${summary.removed}`;
+}
+
+
+const UPSTREAM_URL_PLACEHOLDER = '上游地址见关于与许可';
+
+function displaySourceName(value: string): string {
+	const trimmed = value.trim();
+	if (!trimmed) return '规则源';
+	const aliases: Record<string, string> = { et: 'et/open', et_open: 'et/open' };
+	const candidate = aliases[trimmed] ?? trimmed;
+	const direct = sourceDisplayName(candidate);
+	if (direct && direct !== candidate) return direct;
+	const normalized = sourceDisplayName(candidate.replaceAll('_', '/'));
+	if (normalized && normalized !== candidate.replaceAll('_', '/')) return normalized;
+	return '自定义规则源';
+}
+
+function sanitizeTechnicalText(text: string): string {
+	return text
+		.replace(/https?:\/\/[^\s"'<>]+/gi, UPSTREAM_URL_PLACEHOLDER)
+		.replace(/\b(?:et\/open|et_open|abuse\.ch\/[A-Za-z0-9._-]+|ipsum)\b/gi, (match) => {
+			const normalized = match.toLowerCase().replaceAll('_', '/');
+			const display = sourceDisplayName(normalized);
+			return display && display !== normalized ? display : '上游规则源（见关于与许可）';
+		})
+		.replace(
+			/\b(?:abuse\.ch|urlhaus|threatfox|sslbl|feodotracker|emergingthreats|emerging\s+threats|et\s+open|maxmind|geolite|db-ip)\b/gi,
+			'上游规则源（见关于与许可）'
+		)
+		.replace(/\brules\.sources\b/gi, '规则源配置')
+		.replace(/\bstorage\.clickhouse\b/gi, '数据存储配置')
+		.replace(/\bsuricata\b/gi, '检测引擎')
+		.replace(/\bclickhouse\b/gi, '数据存储')
+		.replace(/\beve\b/gi, '事件')
+		.replace(/\b[A-Za-z]:\\[^\s,;)]+/g, '本地路径')
+		.replace(
+			/\/(?:etc|var|run|usr|opt|srv|home|tmp|root|proc|sys|dev|lib|mnt|media|data)(?:\/[^\s,;:)]*)?/gi,
+			'本地路径'
+		);
+}
+
+function formatDisplayValue(fullKey: string, valueText: string): string {
+	const trimmed = valueText.trim();
+	if (/(?:^|\.)(?:auth_key|password)$/i.test(fullKey)) {
+		return trimmed ? '"***"' : '';
+	}
+	const quoted = /^"([^"]*)"$/.exec(trimmed) ?? /^'([^']*)'$/.exec(trimmed);
+	if (quoted && /(?:^|\.)urls?$/i.test(fullKey)) {
+		return `"${UPSTREAM_URL_PLACEHOLDER}"`;
+	}
+	if (quoted && /(?:^|\.)name$/i.test(fullKey) && fullKey.startsWith('rules.sources')) {
+		return `"${displaySourceName(quoted[1] ?? '')}"`;
+	}
+	if (quoted && /(?:^|\.)format$/i.test(fullKey) && fullKey.startsWith('rules.sources')) {
+		return `"${sourceFormatLabel(quoted[1] ?? '')}"`;
+	}
+	if (quoted) {
+		const value = sanitizeTechnicalText(quoted[1] ?? '');
+		return `"${value}"`;
+	}
+	return sanitizeTechnicalText(trimmed);
+}
+
+function displayConfigLine(text: string, fullKey: string | undefined): string {
+	const section = sectionFromLine(text);
+	if (section) {
+		const label = configKeyLabel(section);
+		const display = label === UNKNOWN_CONFIG_KEY_LABEL ? '其他配置' : label;
+		return text.trim().startsWith('[[') ? `[[${display}]]` : `[${display}]`;
+	}
+	const keyMatch = /^\s*([A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(text);
+	if (!keyMatch) return sanitizeTechnicalText(text);
+	const rawKey = keyMatch[1] ?? '';
+	const key = fullKey ?? rawKey;
+	const mapped = configKeyLabel(key);
+	const bare = configKeyLabel(rawKey);
+	const label =
+		mapped !== UNKNOWN_CONFIG_KEY_LABEL
+			? mapped
+			: bare !== UNKNOWN_CONFIG_KEY_LABEL
+				? bare
+				: UNKNOWN_CONFIG_KEY_LABEL;
+	const value = formatDisplayValue(key, keyMatch[2] ?? '');
+	return value ? `${label} = ${value}` : label;
+}
+
+/** Customer-facing rendering of one parsed diff line; does not alter diff semantics. */
+export function displayDiffLineText(line: Pick<DiffLine, 'kind' | 'text' | 'key'>): string {
+	if (line.kind === 'header' || line.kind === 'note') return line.text;
+	if (line.kind === 'empty') return '';
+	return displayConfigLine(line.text, line.key);
+}
+
+/** Sanitized TOML snapshot for read-only display; never used for parsing or rollback. */
+export function sanitizeConfigTomlForDisplay(toml: string | null | undefined): string {
+	if (!toml) return '';
+	let section: string | null = null;
+	const output: string[] = [];
+	for (const rawLine of toml.replace(/\r\n/g, '\n').split('\n')) {
+		const trimmed = rawLine.trim();
+		if (!trimmed) {
+			output.push('');
+			continue;
+		}
+		if (trimmed.startsWith('#')) {
+			output.push(sanitizeTechnicalText(trimmed));
+			continue;
+		}
+		const newSection = sectionFromLine(trimmed);
+		if (newSection) {
+			section = newSection;
+			output.push(displayConfigLine(trimmed, undefined));
+			continue;
+		}
+		const keyMatch = /^\s*([A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(rawLine);
+		if (!keyMatch) {
+			output.push(sanitizeTechnicalText(rawLine));
+			continue;
+		}
+		const rawKey = keyMatch[1] ?? '';
+		const fullKey = section ? `${section}.${rawKey}` : rawKey;
+		output.push(displayConfigLine(rawLine, fullKey));
+	}
+	return output.join('\n');
 }

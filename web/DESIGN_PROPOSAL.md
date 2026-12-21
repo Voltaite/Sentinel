@@ -166,20 +166,20 @@
 
 ### 3.5 主要页面改法
 
-#### 告警 Triage（首屏核心，`routes/alerts/+page.svelte` + `AlertTimeseries.svelte` + `AlertDrawer.svelte`）
+#### 告警处置（首屏核心，`routes/alerts/+page.svelte` + `AlertTimeseries.svelte` + `AlertDrawer.svelte`）
 
-1. **页头**（保持 h1 "告警 Triage"）：h1 20px 600；右侧一行 inline meta：SSE 圆点 + "实时已连接"、"已加载 N 条"、"列显示"、刷新按钮，全部 12px / 32px 高，不使用彩色横幅。
-2. **triage 读数条**（新增视觉块，数据取自已加载列表）：一个 64px 高、`bg-surface border-line rounded-[6px]` 的横条，左侧"待处理"标签 12px `ink-3` + 待处理数 28px mono 600（颜色 `#c56a00` 仅当 >0）；右侧按级别四段的 8px 细条（每段宽度按计数占比，颜色 sev1–sev4）+ 各段下方计数标签 11px；末尾给"已确认 / 已关闭"两个小读数。语义写明"当前已加载范围"避免误读为全量。
+1. **页头**（保持 h1 "告警处置"）：h1 20px 600；右侧一行 inline meta：SSE 圆点 + "实时已连接"、"已加载 N 条"、"列显示"、刷新按钮，全部 12px / 32px 高，不使用彩色横幅。
+2. **处置读数条**（新增视觉块，数据取自已加载列表）：一个 64px 高、`bg-surface border-line rounded-[6px]` 的横条，左侧"待处理"标签 12px `ink-3` + 待处理数 28px mono 600（颜色 `#c56a00` 仅当 >0）；右侧按级别四段的 8px 细条（每段宽度按计数占比，颜色 sev1–sev4）+ 各段下方计数标签 11px；末尾给"已确认 / 已关闭"两个小读数。语义写明"当前已加载范围"避免误读为全量。
 3. **SSE 横幅、只读提示、triage 提示**：SSE 横幅改 36px 细条（primary-tint + 左 3px primary），操作按钮 28px；只读提示与快捷键说明降到 12px `ink-3`，可合并为一行。
 4. **筛选区**：`bg-sunken border border-line rounded-[6px] p-3`，无阴影。标题行左侧"筛选"13px 600，右侧"重置筛选"幽灵按钮；字段网格沿用 6 列与所有现有 label/placeholder/字段顺序（E2E 直接按 label 填值，不能折叠）。输入高 32px。严重级别按钮组用分段式（选中：`严重` 用 sev1 浅底 + sev1 边框；其余各自级别色），保留 `aria-pressed` 与"严重"精确按钮文本。时间预设 28px chip。`q 已透传` 警告降到 12px `ink-3` 行内说明。
 5. **告警时序**：卡片 `p-3`，标题行"告警时序"13px 600 + 7/15/30 天分段控件（激活 `bg-primary-tint text-primary border-primary-line`），图高 200px；轴线/配色按 §3.2。
 6. **批量条**：改为 `sticky bottom-0` 的白色横条（`border-t border-line`，无阴影），左侧"已选 N 条" mono，右侧 select/input/批量处置按钮；保留全部 label（"批量处置状态"、"批量处置备注"）与按钮文案。
 7. **列表**：外层 `bg-surface border border-line rounded-[6px]`，无阴影。
    - 表头：32px `bg-sunken`，12px `ink-3` 500；列定义与 `data-column`、`data-testid="alerts-list-columns"`、列宽保持现状（`lib/alerts/columns.ts:25-45`）。
-   - 行：44px 高（`lg` 起），`relative`，最左 3px 严重级别信号带（严重/高危满色，中危、低危同色系；已关闭行带降到 35% 透明度）；文本 13px；时间列 `12-19 12:04:57` mono 12px（日期可小一号 `ink-3`）；签名列 13px，严重/高危 500；源→目的 mono 12px，箭头 `ink-4`；协议 11px mono 描边小标签；处置状态 = 圆点 + 文字；负责人 12px `ink-3`。
+   - 行：44px 高（`lg` 起），`relative`，最左 3px 严重级别信号带（严重/高危满色，中危、低危同色系；已关闭行带降到 35% 透明度）；文本 13px；时间列 `12-19 12:04:57` mono 12px（日期可小一号 `ink-3`）；规则签名列 13px，严重/高危 500；源→目的 mono 12px，箭头 `ink-4`；协议 11px mono 描边小标签；处置状态 = 圆点 + 文字；负责人 12px `ink-3`。
    - 行内按钮仍是 `main li button` 结构；`alert-mobile-summary` / `alert-mobile-count` / `alert-mobile-status` 保留；720 卡片摘要同步用信号带 + mono 时间。
    - 加载更多按钮：幽灵按钮居中，保留文案。
-8. **告警抽屉**：宽 560px，贴右无圆角；头部 sticky：级别徽标 + 签名 15px 600 + 告警 id mono 12px `ink-3` + "关闭"；处置按钮组（已确认 / 已关闭 / 重新打开）保持文本与顺序；各 section 之间 1px 线 + 12px `ink-3` 小节标题（不用全大写、不用装饰标签）；基本字段双列 dl，值中的 IP/时间/端口 mono；"关联告警"行风格同主列表；"时间线"用 2px 竖线 + 6px 节点，时间 mono；"PCAP 取证"按钮 32px；原始 EVE 用 `sunken` 块 + mono 12px 可滚动；`#alert-note`、保存备注、`p[role=status]`、导出 JSON、标记为误报、下载 PCAP 全部保留。
+8. **告警抽屉**：宽 560px，贴右无圆角；头部 sticky：严重级别徽标 + 规则签名 15px 600 + 告警 id mono 12px `ink-3` + "关闭"；处置按钮组（已确认 / 已关闭 / 重新打开）保持文本与顺序；各 section 之间 1px 线 + 12px `ink-3` 小节标题（不用全大写、不用装饰标签）；基本字段双列 dl，值中的 IP/时间/端口 mono；"关联告警"行风格同主列表；"时间线"用 2px 竖线 + 6px 节点，时间 mono；"PCAP 取证"按钮 32px；原始告警记录用 `sunken` 块 + mono 12px 可滚动；`#alert-note`、保存备注、`p[role=status]`、导出 JSON、标记为误报、下载 PCAP 全部保留。
 
 #### 驾驶舱（`routes/dashboard/+page.svelte` + `lib/components/dashboard/*`）
 
@@ -201,7 +201,7 @@
 
 - h1 "规则管理"；三个标签页改为下划线式（概览与更新 / 有效性 / 版本历史）。
 - 概览 4 张统计卡改为读数格（同 KPI 规则，无阴影）；"后台任务 / 最近更新 / 操作 / 契约缺口"区块统一 13px 标题 + 1px 线。
-- 规则源列表（`RuleSourcesPanel`）：行高 40px；Auth-Key 输入框与标签、错误提示节点、状态词（未配置 / 已配置 / 保持不变 / 本次将设置 / 清除）原样保留，仅换输入框样式与按钮层级。
+- 规则源列表（`RuleSourcesPanel`）：行高 40px；只读规则源状态展示，源名使用功能化中文名并附简短中文说明，源类型按 `format` 显示中文标签（检测规则 / 规则归档 / CSV 威胁列表 / IP / CIDR 列表），并提供到 `/about`（「关于与许可」）的许可与署名入口；不展示上游 URL 与品牌许可长摘要。状态词（正常 / 未变更 / 缓存回退 / 需要访问密钥 / 失败 / 已禁用 / 未知）原样保留，仅换样式与按钮层级。
 - 有效性（`RuleEffectivenessPanel`）：判词卡用语义徽标（`verdictMeta` 的 className 需要同步到新 token，单测断言 `'slate'` 要更新）；统计小卡改 `sunken` 格；命中趋势表头 `sunken`。
 - 版本历史（`RuleVersionsPanel`）：diff 删除行 `bg-danger-bg`（`#fdeceb`）字色 `#a51f15`，新增行 `bg-ok-bg`（`#e9f5ee`）字色 `#1c7a4b`，行内 mono 12px；不再用 40% 透明红绿底。
 
@@ -312,7 +312,7 @@
 - 工作台网格类名链 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4` 与 4 个直接子 div。
 - `nav[aria-label="主导航"]` 两套 nav 结构、`role=dialog aria-label="告警详情"`、`role=alertdialog` 及名称、`role=tab`、`p[role=status]`、`[aria-live=polite]`。
 - `#alert-note`、`#username`、`#password`、所有被断言的按钮/标题/占位/状态文案（见调研 §6）。
-- Auth-Key 输入框（label、`aria-describedby`、状态词、不回显明文）；筛选字段集合与顺序（筛选区不默认折叠）。
+- 访问密钥输入框（label、`aria-describedby`、状态词、不回显明文）；筛选字段集合与顺序（筛选区不默认折叠）。
 - 键盘快捷方式（`/ j k Enter a c Esc`）、SSE 行为、URL 筛选回填、导出/下载文件名。
 - 不引入外部字体、CDN、新 UI 框架或依赖；不改 `docs/PLAN.md`；不引入暗色主题。
 - 不改后端与 API 类型。
@@ -348,7 +348,7 @@
 | 告警抽屉 | 1.0 | 0.5 |
 | 驾驶舱（筛选栏 + KPI + 图 + 表） | 1.25 | 0.75 |
 | flows + events | 0.5 | 0.4 |
-| rules（三面板 + Auth-Key） | 0.5 | 0.35 |
+| rules（三面板 + 规则源访问密钥） | 0.5 | 0.35 |
 | assets + sensor | 0.5 | 0.35 |
 | settings（6 标签 + 弹窗统一） | 1.0 | 0.6 |
 | 测试同步 + 窄屏/对比度/截图核对 | 0.5 | 0.35 |

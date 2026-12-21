@@ -4,7 +4,7 @@ import { isNavActive, navItems, type NavHref } from './nav';
 
 const EXPECTED_ITEMS: { href: NavHref; label: string }[] = [
 	{ href: '/dashboard', label: '总览' },
-	{ href: '/alerts', label: '告警 Triage' },
+	{ href: '/alerts', label: '告警处置' },
 	{ href: '/flows', label: '流量' },
 	{ href: '/events', label: '事件' },
 	{ href: '/rules', label: '规则' },

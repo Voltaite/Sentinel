@@ -25,7 +25,7 @@ describe('rule version/diff helpers', () => {
 		expect(changeMeta('added').label).toBe('新增');
 		expect(changeMeta('removed').label).toBe('删除');
 		expect(changeMeta('changed').label).toBe('变更');
-		expect(changeMeta('weird').label).toBe('weird');
+		expect(changeMeta('weird').label).toBe('未知');
 	});
 
 	it('builds diff queries with a tight baseline type and optional change filter', () => {
@@ -97,6 +97,11 @@ describe('rule version/diff helpers', () => {
 			sourcesSummary([
 				{ name: 'et/open', url: 'https://example.test', rules: 10, status: 'success' }
 			])
-		).toBe('et/open: 10 条 (success)');
+		).toBe('通用威胁检测规则：10 条（正常）');
+		expect(
+			sourcesSummary([
+				{ name: 'custom-source', url: 'https://example.test', rules: 3, status: 'failed' }
+			])
+		).toBe('custom-source：3 条（失败）');
 	});
 });

@@ -61,7 +61,7 @@ const RULES_WITH_SOURCES = {
 			format: 'feodo-csv',
 			last_success: '2026-12-19T01:00:00Z',
 			message: null,
-			name: 'abuse.ch/feodo',
+			name: 'abuse.ch/feodotracker',
 			next_retry: null,
 			rules: 800,
 			status: 'cached',
@@ -73,7 +73,7 @@ const RULES_WITH_SOURCES = {
 			format: 'ip-list',
 			last_success: null,
 			message: null,
-			name: 'ipsum/ip-list',
+			name: 'ipsum',
 			next_retry: null,
 			rules: 400,
 			status: 'failed',
@@ -250,7 +250,7 @@ async function waitForDashboard(
 ): Promise<void> {
 	await page.goto(`${base}${path}`);
 	const left = page.locator('section[aria-label="最近高危告警"]');
-	const right = page.locator('section[aria-label="规则与情报源"]');
+	const right = page.locator('section[aria-label="规则与规则源"]');
 	await expect(left).toBeVisible();
 	await expect(right).toBeVisible();
 	await expect(right.getByText(rulesReadyText)).toBeVisible();
@@ -269,7 +269,7 @@ test('empty recent-high card matches rules height, centers its body and avoids h
 	await waitForDashboard(page, base, '/dashboard');
 
 	const left = page.locator('section[aria-label="最近高危告警"]');
-	const right = page.locator('section[aria-label="规则与情报源"]');
+	const right = page.locator('section[aria-label="规则与规则源"]');
 	await expect(left.getByText('窗口内没有高危告警')).toBeVisible();
 
 	for (const theme of THEMES) {
@@ -335,7 +335,7 @@ test('populated 7d recent-high card matches rules height and keeps the long list
 	await waitForDashboard(page, base, '/dashboard?window=7d');
 
 	const left = page.locator('section[aria-label="最近高危告警"]');
-	const right = page.locator('section[aria-label="规则与情报源"]');
+	const right = page.locator('section[aria-label="规则与规则源"]');
 	await expect(left.locator('ul > li')).toHaveCount(rows.length);
 
 	for (const theme of THEMES) {
@@ -385,10 +385,10 @@ test('rules taller than a one-row recent-high card keep equal heights without cl
 
 	await mockRules(page, RULES_WITH_SOURCES);
 	await mockOverviewRecentHigh(page, rows);
-	await waitForDashboard(page, base, '/dashboard?window=7d', 'et/open');
+	await waitForDashboard(page, base, '/dashboard?window=7d', '通用威胁检测规则');
 
 	const left = page.locator('section[aria-label="最近高危告警"]');
-	const right = page.locator('section[aria-label="规则与情报源"]');
+	const right = page.locator('section[aria-label="规则与规则源"]');
 	await expect(left.locator('ul > li')).toHaveCount(rows.length);
 	await expect(right.locator('ul > li')).toHaveCount(3);
 

@@ -241,15 +241,15 @@ describe('alert filter validation', () => {
 
 	it('rejects bad time ranges like the backend', () => {
 		expect(validateAlertFilters({ ...emptyAlertFilters(), from: 'not-a-date' })).toContain(
-			'RFC 3339'
+			'标准时间格式'
 		);
 		expect(validateAlertFilters({ ...emptyAlertFilters(), from: '2026-12-16' })).toContain(
-			'RFC 3339'
+			'标准时间格式'
 		);
 		expect(
 			validateAlertFilters({ ...emptyAlertFilters(), to: '2026-12-16T12:00:00' })
-		).toContain('RFC 3339');
-		expect(validateAlertFilters({ ...emptyAlertFilters(), to: 'nope' })).toContain('RFC 3339');
+		).toContain('标准时间格式');
+		expect(validateAlertFilters({ ...emptyAlertFilters(), to: 'nope' })).toContain('标准时间格式');
 		expect(
 			validateAlertFilters({
 				...emptyAlertFilters(),
@@ -264,24 +264,24 @@ describe('alert filter validation', () => {
 		expect(validateAlertQueryString('severity=1,3&from=2026-12-16T00:00:00Z')).toBeNull();
 		expect(validateAlertQueryString('severity=abc')).toBe('严重级别需为 0-255 的整数（逗号分隔）');
 		expect(validateAlertQueryString('severity=')).toBe('严重级别不能为空');
-		expect(validateAlertQueryString('from=2026-12-16')).toContain('RFC 3339');
+		expect(validateAlertQueryString('from=2026-12-16')).toContain('标准时间格式');
 		expect(validateAlertQueryString('from=2026-12-16T02:00:00Z&to=2026-12-16T01:00:00Z')).toBe(
 			'开始时间必须早于结束时间'
 		);
-		expect(validateAlertQueryString('src_ip=&dst_ip=&dst_port=&asset_group=')).toBe('源 IP 不能为空');
+		expect(validateAlertQueryString('src_ip=&dst_ip=&dst_port=&asset_group=')).toBe('来源 IP 不能为空');
 		expect(validateAlertQueryString('dst_ip=')).toBe('目标 IP 不能为空');
-		expect(validateAlertQueryString('dst_port=')).toBe('目标端口不能为空');
+		expect(validateAlertQueryString('dst_port=')).toBe('目的端口不能为空');
 		expect(validateAlertQueryString('asset_group=%20')).toBe('资产组筛选不能为空');
 	});
 
 	it('rejects invalid signature id lists', () => {
 		expect(validateAlertFilters({ ...emptyAlertFilters(), signature_id: '1,abc' })).toBe(
-			'签名 ID 需为逗号分隔的整数'
+			'规则编号需为逗号分隔的整数'
 		);
 		expect(validateAlertFilters({ ...emptyAlertFilters(), signature_id: '4294967296' })).toContain(
-			'32 位'
+			'有效范围'
 		);
-		expect(validateAlertFilters({ ...emptyAlertFilters(), signature_id: ',' })).toBe('签名 ID 不能为空');
+		expect(validateAlertFilters({ ...emptyAlertFilters(), signature_id: ',' })).toBe('规则编号不能为空');
 	});
 
 	it('rejects an empty comma-only asset or event_type', () => {
@@ -302,7 +302,7 @@ describe('alert filter validation', () => {
 
 	it('validates IP addresses, destination port and asset group like the backend', () => {
 		for (const bad of ['not-an-ip', '10.0.0.0/24', '1.2.3.256', '2001:::1']) {
-			expect(validateAlertFilters({ ...emptyAlertFilters(), src_ip: bad })).toContain('源 IP');
+			expect(validateAlertFilters({ ...emptyAlertFilters(), src_ip: bad })).toContain('来源 IP');
 			expect(validateAlertFilters({ ...emptyAlertFilters(), dst_ip: bad })).toContain('目标 IP');
 		}
 		expect(
@@ -311,7 +311,7 @@ describe('alert filter validation', () => {
 		expect(validateAlertFilters({ ...emptyAlertFilters(), dst_ip: '2001:DB8::1' })).toBeNull();
 		for (const bad of ['65536', 'abc', '1,2', '-1']) {
 			expect(validateAlertFilters({ ...emptyAlertFilters(), dst_port: bad })).toContain(
-				'目标端口'
+				'目的端口'
 			);
 		}
 		expect(validateAlertFilters({ ...emptyAlertFilters(), dst_port: '0' })).toBeNull();

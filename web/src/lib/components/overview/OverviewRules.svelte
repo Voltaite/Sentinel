@@ -3,7 +3,7 @@
 
 	import type { RulesStatus } from '$lib/api/client';
 	import { formatDashboardTime } from '$lib/dashboard/format';
-	import { sourceStatusMeta } from '$lib/rules/format';
+	import { displayRuleMessage, sourceDisplayName, sourceStatusMeta } from '$lib/rules/format';
 	import { formatNumber } from '$lib/utils/format';
 
 	interface Props {
@@ -30,11 +30,11 @@
 	}
 </script>
 
-<section class="ov-panel h-full min-w-0 p-3" aria-label="规则与情报源">
+<section class="ov-panel h-full min-w-0 p-3" aria-label="规则与规则源">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">规则与情报源</h2>
-			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">来自 /api/v1/rules</p>
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">规则与规则源</h2>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">当前规则版本、更新与各规则源状态</p>
 		</div>
 		<a href={resolve('/rules')} class="shrink-0 text-[12px] leading-snug text-link hover:text-link-hover hover:underline">
 			规则页
@@ -107,7 +107,7 @@
 				class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2 py-1 text-[11px] leading-snug text-warn"
 				role="status"
 			>
-				最近错误：{status.last_error}
+				最近错误：{displayRuleMessage(status.last_error)}
 			</p>
 		{/if}
 
@@ -126,7 +126,7 @@
 							></span>
 							<span class="min-w-0 flex-1">
 								<span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-									<span class="num truncate text-ink">{source.name}</span>
+									<span class="num truncate text-ink">{sourceDisplayName(source.name)}</span>
 									<span class="badge {meta.className}">{meta.label}</span>
 								</span>
 								<span class="mt-0.5 block text-[11px] text-ink-3">

@@ -92,11 +92,26 @@ describe('triage state requests', () => {
 			'凭证已过期，请刷新页面或重新登录'
 		);
 		expect(triageErrorMessage(new ApiError(404, 'not_found', 'missing'))).toContain('告警不存在');
-		expect(triageErrorMessage(new ApiError(400, 'invalid_argument', 'note too long'))).toBe(
-			'请求参数无效：note too long'
+		const noteTooLong = triageErrorMessage(new ApiError(400, 'invalid_argument', 'note too long'));
+		expect(noteTooLong).toBe('请求参数无效：备注内容过长（上限 4096 字节）');
+		expect(noteTooLong).not.toContain('note too long');
+		const rawDetail = triageErrorMessage(
+			new ApiError(400, 'invalid_argument', 'Failed to fetch /var/lib/sentinel/secret')
 		);
-		expect(triageErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toContain('ClickHouse');
-		expect(triageErrorMessage(new TypeError('fetch failed'))).toBe('fetch failed');
+		expect(rawDetail).toBe('请求参数无效，请检查输入后重试');
+		expect(rawDetail).not.toMatch(/Failed|fetch|\/var/i);
+		const conflict = triageErrorMessage(
+			new ApiError(409, 'conflict', 'a rule is already running (task abc)')
+		);
+		expect(conflict).toContain('操作冲突');
+		expect(conflict).not.toContain('task abc');
+		expect(triageErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toBe('数据服务暂不可用，请稍后重试');
+		expect(triageErrorMessage(new TypeError('fetch failed'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员'
+		);
+		expect(triageErrorMessage(new Error('Failed to fetch'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员'
+		);
 		expect(triageErrorMessage('boom')).toBe('请求失败');
 	});
 });
@@ -134,13 +149,30 @@ describe('batch triage and export helpers', () => {
 		expect(batchErrorMessage(new ApiError(403, 'csrf_failed', 'bad token'))).toBe(
 			'凭证已过期，请刷新页面或重新登录'
 		);
-		expect(batchErrorMessage(new ApiError(400, 'invalid_argument', 'bad ids'))).toBe(
-			'批量处置参数无效：bad ids'
-		);
+		const badIds = batchErrorMessage(new ApiError(400, 'invalid_argument', 'bad ids'));
+		expect(badIds).toBe('批量处置参数无效，请检查输入后重试');
+		expect(badIds).not.toContain('bad ids');
+		expect(
+			batchErrorMessage(
+				new ApiError(400, 'invalid_argument', 'alert_ids accepts at most 200 unique alert ids')
+			)
+		).toBe('批量处置参数无效：所选告警数量超出上限');
+		expect(
+			batchErrorMessage(
+				new ApiError(
+					400,
+					'invalid_argument',
+					'one or more alert_ids do not exist in the retained alert window'
+				)
+			)
+		).toBe('批量处置参数无效：部分告警不存在或已超出查询窗口');
 		expect(batchErrorMessage(new ApiError(500, 'internal', 'internal server error'))).toContain(
 			'所有告警均未修改'
 		);
-		expect(batchErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toContain('ClickHouse');
+		expect(batchErrorMessage(new ApiError(503, 'unavailable', 'no ch'))).toBe('数据服务暂不可用，请稍后重试');
+		expect(batchErrorMessage(new Error('Failed to fetch'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员'
+		);
 		expect(batchErrorMessage('boom')).toBe('请求失败');
 	});
 
@@ -195,7 +227,7 @@ describe('suppression forms', () => {
 				{ match_type: 'signature', match_value: '9001', reason: '', expires_at: 'bad' },
 				now
 			)
-		).toBe('过期时间需为 RFC 3339 时间');
+		).toBe('过期时间需为标准时间格式');
 		expect(
 			validateSuppressionForm(
 				{
@@ -206,7 +238,7 @@ describe('suppression forms', () => {
 				},
 				now
 			)
-		).toBe('过期时间需为 RFC 3339 时间');
+		).toBe('过期时间需为标准时间格式');
 		expect(
 			validateSuppressionForm(
 				{
@@ -348,8 +380,29 @@ describe('suppression forms', () => {
 			'相同的抑制规则已存在'
 		);
 		expect(suppressionErrorMessage(new ApiError(403, 'forbidden', 'no'))).toContain('无权');
-		expect(suppressionErrorMessage(new ApiError(400, 'invalid_argument', 'bad match'))).toBe(
-			'抑制规则无效：bad match'
+		const badMatch = suppressionErrorMessage(new ApiError(400, 'invalid_argument', 'bad match'));
+		expect(badMatch).toBe('抑制规则无效，请检查输入后重试');
+		expect(badMatch).not.toContain('bad match');
+		expect(
+			suppressionErrorMessage(
+				new ApiError(
+					400,
+					'invalid_argument',
+					'domain wildcards are not supported; matching is exact'
+				)
+			)
+		).toBe('抑制规则无效：域名不支持通配符，需精确匹配');
+		expect(
+			suppressionErrorMessage(
+				new ApiError(
+					400,
+					'invalid_argument',
+					'time range must not exceed 7 days at /var/lib/sentinel'
+				)
+			)
+		).toBe('抑制规则无效，请检查输入后重试');
+		expect(suppressionErrorMessage(new Error('Failed to fetch'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员'
 		);
 		expect(suppressionErrorMessage(new ApiError(403, 'csrf_failed', 'csrf'))).toBe(
 			'凭证已过期，请刷新页面或重新登录'

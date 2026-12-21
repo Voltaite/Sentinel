@@ -7,7 +7,7 @@ import {
 	type SettingsSummary
 } from '../api/client';
 import { translateNtpControlError } from '../ntp/ntp';
-import { configKeyLabel } from './labels';
+import { configKeyLabel, UNKNOWN_CONFIG_KEY_LABEL } from './labels';
 
 export const SECRET_MASK = '***';
 /** Backend import limits (`MAX_IMPORT_CONFIG_BYTES` / `MAX_SECRET_ACTIONS`). */
@@ -46,11 +46,11 @@ export interface SettingsGroupDef {
 }
 
 export const SETTINGS_GROUPS: SettingsGroupDef[] = [
-	{ id: 'capture', label: '采集与传感器', description: '传感器标识、采集网卡与 EVE 管线参数' },
-	{ id: 'pcap', label: 'PCAP 提取', description: 'PCAP 模式、ring/flows 目录、预算与窗口' },
-	{ id: 'storage', label: 'ClickHouse 存储', description: '写入地址、凭据、超时与 spool 预算' },
+	{ id: 'capture', label: '采集与传感器', description: '传感器标识、采集网卡与事件接收管线参数' },
+	{ id: 'pcap', label: '抓包提取', description: '抓包模式、输出目录、容量预算与时间窗口' },
+	{ id: 'storage', label: '数据存储', description: '写入地址、凭据、超时与缓存预算' },
 	{ id: 'syslog', label: 'syslog 外发', description: '收集端、TLS、队列与重试策略' },
-	{ id: 'geoip', label: 'GeoIP 富化', description: 'GeoIP 开关、目录与过期预警' },
+	{ id: 'geoip', label: '地理位置数据补充', description: '地理位置数据开关、目录与过期预警' },
 	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则版本目录' },
 	{ id: 'auth', label: '认证与安全', description: '认证开关与凭据有效期' }
 ];
@@ -92,7 +92,7 @@ export const CAPTURE_MODE_OPTIONS: SelectOption[] = [
 
 export const PCAP_MODE_OPTIONS: SelectOption[] = [
 	{ value: 'alerts', label: '仅告警触发（alerts）' },
-	{ value: 'all', label: '全流量 ring（all）' },
+	{ value: 'all', label: '全流量缓存（all）' },
 	{ value: 'off', label: '关闭（off）' }
 ];
 
@@ -134,7 +134,7 @@ export const SETTINGS_FIELDS = [
 		group: 'capture',
 		kind: 'text',
 		placeholder: '例如 sensor-1',
-		help: '写入 ClickHouse 的 sensor_id；修改后需重启 serve。'
+		help: '写入数据存储的传感器编号；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'capture_interface',
@@ -143,7 +143,7 @@ export const SETTINGS_FIELDS = [
 		group: 'capture',
 		kind: 'text',
 		placeholder: '例如 eth0',
-		help: '空值会被后端拒绝；修改后需重启 serve。'
+		help: '空值会被拒绝；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'capture_mode',
@@ -152,7 +152,7 @@ export const SETTINGS_FIELDS = [
 		group: 'capture',
 		kind: 'select',
 		options: CAPTURE_MODE_OPTIONS,
-		help: 'auto 由渲染模板按配置自动选择引擎。'
+		help: '自动模式按配置自动选择采集方式。'
 	},
 	{
 		key: 'capture_threads',
@@ -173,15 +173,15 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'capture_ring_dir',
 		configKey: 'capture.ring_dir',
-		label: '采集 ring 目录',
+		label: '采集缓存目录',
 		group: 'capture',
 		kind: 'path',
-		placeholder: '例如 /var/lib/sentinel/ring'
+		placeholder: '例如缓存目录路径'
 	},
 	{
 		key: 'ingest_queue_capacity',
 		configKey: 'ingest.queue_capacity',
-		label: 'EVE 队列容量（行）',
+		label: '事件队列容量（行）',
 		group: 'capture',
 		kind: 'number',
 		min: 1,
@@ -190,7 +190,7 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'ingest_eve_max_line_bytes',
 		configKey: 'ingest.eve_max_line_bytes',
-		label: 'EVE 单行上限（字节）',
+		label: '事件单行上限（字节）',
 		group: 'capture',
 		kind: 'number',
 		min: 1,
@@ -203,34 +203,34 @@ export const SETTINGS_FIELDS = [
 		group: 'capture',
 		kind: 'uids',
 		placeholder: '留空表示不限制；多个 UID 用逗号或空格分隔',
-		help: '对应 ingest.accept_uids（u32 数组）；留空表示不限制连接方 UID。'
+		help: '留空表示不限制连接方 UID；多个 UID 用逗号或空格分隔。'
 	},
 
 	// --- pcap ---
 	{
 		key: 'pcap_mode',
 		configKey: 'pcap.mode',
-		label: 'PCAP 模式',
+		label: '抓包模式',
 		group: 'pcap',
 		kind: 'select',
 		options: PCAP_MODE_OPTIONS,
-		help: 'alerts 仅保存告警触发流；all 写入全流量 ring 并启用 ring 留存清理；off 关闭 ring 与提取。旧字段 enabled/full_capture_ring 由后端兼容映射，显式 mode 优先。'
+		help: '仅告警触发：只保存告警触发的流；全流量：写入全流量缓存并按保留策略清理；关闭：停止缓存与提取。'
 	},
 	{
 		key: 'pcap_flows_dir',
 		configKey: 'pcap.flows_dir',
-		label: 'PCAP 输出目录',
+		label: '抓包输出目录',
 		group: 'pcap',
 		kind: 'path'
 	},
 	{
 		key: 'pcap_ring_dir',
 		configKey: 'pcap.ring_dir',
-		label: 'PCAP ring 目录（可选覆盖）',
+		label: '抓包缓存目录（可选覆盖）',
 		group: 'pcap',
 		kind: 'optionalPath',
-		placeholder: '留空表示复用采集 ring 目录',
-		help: '留空会清除该覆盖项，与采集共用 capture.ring_dir。'
+		placeholder: '留空表示复用采集缓存目录',
+		help: '留空会清除该覆盖项，与采集共用缓存目录。'
 	},
 	{
 		key: 'pcap_retention_days',
@@ -289,40 +289,40 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'pcap_ring_file_bytes',
 		configKey: 'pcap.ring_file_bytes',
-		label: 'ring 单文件上限（字节）',
+		label: '缓存单文件上限（字节）',
 		group: 'pcap',
 		kind: 'number',
 		min: 4_194_304,
-		help: '渲染为 pcap-log.limit；Suricata 最小 4 MiB（4194304），单文件上限 × 每 worker 文件数不能超过 ring 总容量预算。'
+		help: '最小 4 MiB（4194304 字节）；单文件上限 × 每采集线程文件数不能超过缓存总容量预算。'
 	},
 	{
 		key: 'pcap_ring_max_files',
 		configKey: 'pcap.ring_max_files',
-		label: 'ring 每 worker 文件数',
+		label: '缓存每采集线程文件数',
 		group: 'pcap',
 		kind: 'number',
 		min: 1,
-		help: '渲染为 pcap-log.max-files；修改后需重启 serve/重渲染 Suricata 配置。'
+		help: '修改后需重启 Sentinel 服务并重新生成检测引擎配置。'
 	},
 	{
 		key: 'pcap_ring_budget_bytes',
 		configKey: 'pcap.ring_budget_bytes',
-		label: 'ring 总容量预算（字节）',
+		label: '缓存总容量预算（字节）',
 		group: 'pcap',
 		kind: 'number',
 		min: 1,
-		help: 'mode=all 时留存清理的 ring 预算，必须至少为单文件上限 × 文件数。'
+		help: '全流量模式下留存清理的缓存预算，必须至少为单文件上限 × 文件数。'
 	},
 
 	// --- storage.clickhouse ---
 	{
 		key: 'storage_clickhouse_url',
 		configKey: 'storage.clickhouse.url',
-		label: 'ClickHouse 地址',
+		label: '数据存储地址',
 		group: 'storage',
 		kind: 'text',
 		placeholder: 'http://127.0.0.1:8123',
-		help: '必须以 http:// 或 https:// 开头，且不能内嵌 user:pass@。'
+		help: '必须以 http:// 或 https:// 开头，且不能内嵌账号密码。'
 	},
 	{
 		key: 'storage_database',
@@ -368,7 +368,7 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'storage_clickhouse_spool_max_bytes',
 		configKey: 'storage.clickhouse.spool_max_bytes',
-		label: 'Spool 字节上限',
+		label: '缓存字节上限',
 		group: 'storage',
 		kind: 'number',
 		min: 1
@@ -376,7 +376,7 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'storage_clickhouse_spool_max_files',
 		configKey: 'storage.clickhouse.spool_max_files',
-		label: 'Spool 文件上限',
+		label: '缓存文件上限',
 		group: 'storage',
 		kind: 'number',
 		min: 1
@@ -384,7 +384,7 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'storage_clickhouse_spool_dir',
 		configKey: 'storage.clickhouse.spool_dir',
-		label: 'Spool 目录',
+		label: '缓存目录',
 		group: 'storage',
 		kind: 'path'
 	},
@@ -396,7 +396,7 @@ export const SETTINGS_FIELDS = [
 		label: '启用 syslog 外发',
 		group: 'syslog',
 		kind: 'boolean',
-		help: '修改属于热生效项；syslog 关闭时测试发送会返回 409。'
+		help: '修改后热生效；syslog 关闭时无法发送测试消息。'
 	},
 	{
 		key: 'syslog_host',
@@ -437,7 +437,7 @@ export const SETTINGS_FIELDS = [
 		label: 'CA 证书路径（可选）',
 		group: 'syslog',
 		kind: 'optionalPath',
-		placeholder: '留空使用内置 Mozilla 根证书',
+		placeholder: '留空使用系统内置受信任根证书',
 		help: '留空会清除该配置；私有 CA 必须显式指定。'
 	},
 	{
@@ -514,14 +514,14 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'geoip_enabled',
 		configKey: 'geoip.enabled',
-		label: '启用 GeoIP 富化',
+		label: '启用地理位置数据补充',
 		group: 'geoip',
 		kind: 'boolean'
 	},
 	{
 		key: 'geoip_dir',
 		configKey: 'geoip.dir',
-		label: 'GeoIP 数据库目录',
+		label: '地理位置库目录',
 		group: 'geoip',
 		kind: 'path'
 	},
@@ -541,7 +541,7 @@ export const SETTINGS_FIELDS = [
 		label: '启用每日规则更新',
 		group: 'rules',
 		kind: 'boolean',
-		help: '关闭时 serve 不启动调度任务，手动更新仍可用。'
+		help: '关闭时 Sentinel 服务不启动每日调度，手动更新仍可用。'
 	},
 	{
 		key: 'rules_dir',
@@ -555,10 +555,10 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'auth_require_auth',
 		configKey: 'auth.require_auth',
-		label: '要求认证（require_auth）',
+		label: '要求认证',
 		group: 'auth',
 		kind: 'boolean',
-		help: '关闭后 API 以匿名 admin 放行，仅用于本地开发；修改后需重启 serve。'
+		help: '关闭后以匿名管理员放行，仅用于本地开发；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'auth_session_ttl_minutes',
@@ -730,9 +730,9 @@ export function ruleSourceNeedsAuthKey(
 }
 
 export const RULE_SOURCE_NEEDS_AUTH_KEY_HINT =
-	'需要 Auth-Key：请在下方填写后保存并应用，应用后需重启 sentinel serve 生效。';
+	'需要访问密钥：请在下方填写后保存并应用，应用后需重启 Sentinel 服务生效。';
 export const RULE_SOURCE_PENDING_AUTH_KEY_HINT =
-	'需要 Auth-Key：已填写新值，保存并应用后需重启 sentinel serve 生效。';
+	'需要访问密钥：已填写新值，保存并应用后需重启 Sentinel 服务生效。';
 
 /**
  * Inline Auth-Key guidance for one rule source row.
@@ -778,7 +778,7 @@ function parseUids(raw: string): { values?: number[]; error?: string } {
 	const values: number[] = [];
 	for (const token of tokens) {
 		if (!/^\d+$/.test(token)) {
-			return { error: '必须是逗号或空格分隔的非负整数列表（u32）。' };
+			return { error: '必须是逗号或空格分隔的非负整数列表。' };
 		}
 		const value = Number(token);
 		if (!Number.isSafeInteger(value) || value > 4_294_967_295) {
@@ -970,7 +970,7 @@ export function validatePasswordDraft(
 	}
 	if (draft.passwordMode === 'clear') {
 		if (!passwordConfigured) {
-			return { changed: true, error: '当前未配置 ClickHouse 密码，无需清除。' };
+			return { changed: true, error: '当前未配置数据存储密码，无需清除。' };
 		}
 		return { value: '', changed: true };
 	}
@@ -1000,20 +1000,20 @@ export function validatePasswordDraft(
  */
 export function validateRuleAuthKeyValue(value: string, sourceUrl?: string): string | null {
 	if (value.length > MAX_SECRET_LENGTH) {
-		return `Auth-Key 长度不能超过 ${MAX_SECRET_LENGTH} 个字符。`;
+		return `访问密钥长度不能超过 ${MAX_SECRET_LENGTH} 个字符。`;
 	}
 	if (value.includes('{') || value.includes('}')) {
-		return 'Auth-Key 不能包含花括号 { 或 }。';
+		return '访问密钥不能包含花括号 { 或 }。';
 	}
 	if (hasNonVisibleAscii(value)) {
-		return 'Auth-Key 只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。';
+		return '访问密钥只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。';
 	}
 	if (sourceUrl?.includes('{auth_key}')) {
 		if (value === '.' || value === '..') {
-			return 'URL 含 {auth_key} 占位符时，Auth-Key 不能是 . 或 ..。';
+			return '规则源地址含密钥占位符时，访问密钥不能是 . 或 ..。';
 		}
 		if (!/^[A-Za-z0-9._~-]+$/.test(value)) {
-			return 'URL 含 {auth_key} 占位符时，Auth-Key 只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。';
+			return '规则源地址含密钥占位符时，访问密钥只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。';
 		}
 	}
 	return null;
@@ -1066,7 +1066,7 @@ export function buildPatch(
 		perFlow.value > maxBytes.value
 	) {
 		errors.pcap_per_flow_max_bytes =
-			'单流上限（pcap.per_flow_max_bytes）不能大于总容量预算（pcap.max_bytes）。';
+			'单流上限不能大于总容量预算。';
 		delete patch.pcap_per_flow_max_bytes;
 	}
 
@@ -1095,7 +1095,7 @@ export function buildPatch(
 			'pcap_ring_budget_bytes'
 		];
 		const message =
-			'ring 总容量预算（pcap.ring_budget_bytes）不能小于单文件上限 × 每 worker 文件数。';
+			'缓存总容量预算不能小于单文件上限 × 每采集线程文件数。';
 		const dirtyKeys = ringKeys.filter((key) =>
 			isFieldDirty(SETTINGS_FIELD_BY_KEY[key] as FormFieldDef, initial, draft)
 		);
@@ -1135,7 +1135,7 @@ export function buildPatch(
 		}
 		if (ruleAuthKeyClearChecked(draft, name)) {
 			if (configuredByName.get(name) === false) {
-				errors[fieldKey] = '当前未配置 Auth-Key，无需清除。';
+				errors[fieldKey] = '当前未配置访问密钥，无需清除。';
 				continue;
 			}
 			ruleAuthKeysPatch[name] = '';
@@ -1144,7 +1144,7 @@ export function buildPatch(
 		const value = ruleAuthKeyValue(draft, name);
 		if (value === '') continue;
 		if (value === SECRET_MASK) {
-			errors[fieldKey] = 'Auth-Key 不能是 ***；如需保持现有值请留空（不发送该字段）。';
+			errors[fieldKey] = '访问密钥不能是 ***；如需保持现有值请留空。';
 			continue;
 		}
 		const problem = validateRuleAuthKeyValue(value, urlByName.get(name));
@@ -1171,9 +1171,9 @@ export function settingsAccessMessage(user: Pick<Me, 'effective_role'> | null | 
 	if (!user) return '未登录或会话不可用，仅管理员可访问配置管理。';
 	if (user.effective_role === 'admin') return '';
 	if (user.effective_role === 'viewer') {
-		return '当前账号为只读（viewer），仅管理员（admin）可访问配置管理与审计日志。';
+		return '当前账号为只读，仅管理员可访问配置管理与审计日志。';
 	}
-	return '当前账号为分析员（analyst），仅管理员（admin）可访问配置管理与审计日志。';
+	return '当前账号为分析员，仅管理员可访问配置管理与审计日志。';
 }
 
 export function isAnonymousIdentity(
@@ -1245,7 +1245,7 @@ export function errorFieldErrors(error: unknown): SettingsFormErrorMap {
 	if (!(error instanceof ApiError) || error.status !== 400 || !error.field) return {};
 	const mapped = settingsFieldKeyForError(error.field);
 	if (!mapped) return {};
-	const message = error.detail || error.message || '字段校验失败';
+	const message = error.detail || error.message || '';
 	return { [mapped]: translateValidationDetail(message) };
 }
 
@@ -1260,17 +1260,17 @@ const validationRules: Array<{
 	},
 	{
 		pattern: /^secrets must have at most (\d+) entries$/i,
-		format: (match) => `secrets 条目数不能超过 ${match[1]} 条。`
+		format: (match) => `密钥覆盖项数不能超过 ${match[1]} 条。`
 	},
 	{
 		pattern: /^([a-z0-9_.]+)\s+is a bootstrap-only key/i,
 		format: (match) =>
-			`${configKeyLabel(match[1])}（${match[1]}）是 bootstrap 只读键，不能通过设置或导入修改；只能修改配置文件并重启 serve。`
+			`${labelAndKey(match[1])}属于启动期只读项，不能通过设置或导入修改；请修改配置文件并重启 Sentinel 服务。`
 	},
 	{
 		pattern: /^(.+?): must be a valid (?:visible-ASCII )?HTTP header value$/i,
 		format: (match) =>
-			`${labelAndKey(match[1])}必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。`
+			`${labelAndKey(match[1])}必须是有效的可见 ASCII 文本（不能包含控制字符、换行或非 ASCII 字符）。`
 	},
 	{
 		pattern: /^(.+?): must not be empty when set$/i,
@@ -1278,25 +1278,25 @@ const validationRules: Array<{
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not be \. or \.\. when the URL contains \{auth_key\}$/i,
-		format: () => 'URL 含 {auth_key} 占位符时，Auth-Key 不能是 . 或 ..。'
+		format: () => '规则源地址含密钥占位符时，访问密钥不能是 . 或 ..。'
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not contain '\{' or '\}'$/i,
-		format: () => 'Auth-Key 不能包含花括号 { 或 }。'
+		format: () => '访问密钥不能包含花括号 { 或 }。'
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must use \{auth_key\} as a complete path segment$/i,
 		format: (match) =>
-			`${labelAndKey(match[1])}中的 {auth_key} 必须作为完整路径段出现一次，不能嵌在其他路径段、域名、query 或 fragment 中。`
+			`${labelAndKey(match[1])}中的密钥占位符必须作为完整路径段出现一次，不能嵌在其他路径段、域名、查询参数或片段中。`
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must contain \{auth_key\} at most once$/i,
-		format: (match) => `${labelAndKey(match[1])}中 {auth_key} 最多出现一次。`
+		format: (match) => `${labelAndKey(match[1])}中密钥占位符最多出现一次。`
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not contain braces other than the \{auth_key\} placeholder$/i,
 		format: (match) =>
-			`${labelAndKey(match[1])}不能包含除 {auth_key} 以外的花括号。`
+			`${labelAndKey(match[1])}不能包含除密钥占位符以外的花括号。`
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not contain braces$/i,
@@ -1305,7 +1305,7 @@ const validationRules: Array<{
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must use only ASCII letters, digits and -._~ when the URL contains \{auth_key\}$/i,
 		format: () =>
-			'URL 含 {auth_key} 占位符时，Auth-Key 只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。'
+			'规则源地址含密钥占位符时，访问密钥只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。'
 	},
 	{
 		pattern: /^(.+?): must be at most (\d+) bytes$/i,
@@ -1334,7 +1334,7 @@ const validationRules: Array<{
 	{
 		pattern: /^(.+?): must be at least (\d+) \(Suricata pcap-log limit minimum\)$/i,
 		format: (match) =>
-			`${labelAndKey(match[1])}不能小于 ${match[2]} 字节（Suricata pcap-log 最小 4 MiB）。`
+			`${labelAndKey(match[1])}不能小于 ${match[2]} 字节（检测引擎最小 4 MiB）。`
 	},
 	{
 		pattern: /^(.+?): must be at least (\d+)(.*)$/i,
@@ -1366,17 +1366,17 @@ const validationRules: Array<{
 	},
 	{
 		pattern: /^pcap\.mode conflicts with pcap_enabled/i,
-		format: () => 'PCAP 模式与旧字段 pcap_enabled 冲突；请只设置 pcap_mode 或保持旧字段一致。'
+		format: () => '抓包模式与旧版启用开关冲突；请只设置抓包模式。'
 	},
 	{
 		pattern: /^pcap\.mode conflicts with pcap_full_capture_ring/i,
 		format: () =>
-			'PCAP 模式与旧字段 pcap_full_capture_ring 冲突；请只设置 pcap_mode 或保持旧字段一致。'
+			'抓包模式与旧版全流量开关冲突；请只设置抓包模式。'
 	},
 	{
 		pattern: /^(.+?): must be at least pcap\.ring_file_bytes \* pcap\.ring_max_files \((\d+)\)$/i,
 		format: (match) =>
-			`${labelAndKey(match[1])}不能小于单文件上限 × 每 worker 文件数（至少 ${match[2]} 字节）。`
+			`${labelAndKey(match[1])}不能小于单文件上限 × 每采集线程文件数（至少 ${match[2]} 字节）。`
 	},
 	{
 		pattern: /^(.+?): unknown syslog facility$/i,
@@ -1389,12 +1389,12 @@ const validationRules: Array<{
 	{
 		pattern: /^(.+?): must not embed credentials/i,
 		format: (match) =>
-			`${labelAndKey(match[1])}不能内嵌凭据；请改用用户名/密码或规则源 auth_key 字段。`
+			`${labelAndKey(match[1])}不能内嵌凭据；请改用用户名/密码或规则源的访问密钥字段。`
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?query must not carry credential\/secret parameters/i,
 		format: () =>
-			'规则源 URL 的查询参数不能携带凭据或密钥类参数（auth/key/token/secret/password/sig 等），请改用 auth_key 字段。'
+			'规则源 URL 的查询参数不能携带凭据或密钥类参数，请改用访问密钥字段。'
 	},
 	{
 		pattern: /^(.+?): must be set together or both omitted$/i,
@@ -1436,7 +1436,7 @@ const validationRules: Array<{
 
 function labelAndKey(key: string): string {
 	const label = configKeyLabel(key.split(/\s+and\s+/)[0] ?? key);
-	return label === key ? key : `${label}（${key}）`;
+	return label === UNKNOWN_CONFIG_KEY_LABEL ? '该配置项' : label;
 }
 
 /** Translate one backend validation detail (possibly `; `-joined) into Chinese. */
@@ -1447,16 +1447,15 @@ export function translateValidationDetail(detail: string): string {
 		const match = /^([a-z0-9_.]+)\s+is a bootstrap-only key/i.exec(trimmed);
 		const key = match?.[1];
 		if (key) {
-			return `${configKeyLabel(key)}（${key}）是 bootstrap 只读键，不能通过设置或导入修改；只能修改配置文件并重启 serve。`;
+			return `${configKeyLabel(key)}属于启动期只读项，不能通过设置或导入修改；请修改配置文件并重启 Sentinel 服务。`;
 		}
-		return '包含 bootstrap 只读键，不能通过设置或导入修改；只能修改配置文件并重启 serve。';
+		return '包含启动期只读项，不能通过设置或导入修改；请修改配置文件并重启 Sentinel 服务。';
 	}
 	if (/not valid TOML/i.test(trimmed)) {
 		return 'TOML 格式无效，请检查语法与字段名。';
 	}
 	if (/unsupported secret key/i.test(trimmed)) {
-		const match = /unsupported secret key\s+"?([^"\s]+)"?/i.exec(trimmed);
-		return match ? `不支持的密钥键：${match[1]}。` : '包含不支持的密钥键。';
+		return '包含不支持的密钥项。';
 	}
 	if (/secret .* value is too long/i.test(trimmed)) {
 		return '密钥值过长（最多 4096 个字符）。';
@@ -1469,28 +1468,28 @@ export function translateValidationDetail(detail: string): string {
 		return `长度不能超过 ${bareMaxCharacters[1]} 个字符。`;
 	}
 	if (/^must be a valid (?:visible-ASCII )?HTTP header value$/i.test(trimmed)) {
-		return '必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。';
+		return '必须是有效的可见 ASCII 文本（不能包含控制字符、换行或非 ASCII 字符）。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?must use only ASCII letters, digits and -._~ when the URL contains \{auth_key\}$/i.test(trimmed)) {
-		return 'URL 含 {auth_key} 占位符时，Auth-Key 只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。';
+		return '规则源地址含密钥占位符时，访问密钥只能包含 ASCII 字母、数字和 -._~（不能包含空格、斜杠、问号、#、% 等）。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?must use \{auth_key\} as a complete path segment$/i.test(trimmed)) {
-		return '规则源 URL 中的 {auth_key} 必须作为完整路径段出现一次，不能嵌在其他路径段、域名、query 或 fragment 中。';
+		return '规则源 URL 中的密钥占位符必须作为完整路径段出现一次，不能嵌在其他路径段、域名、查询参数或片段中。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?must not be \. or \.\. when the URL contains \{auth_key\}$/i.test(trimmed)) {
-		return 'URL 含 {auth_key} 占位符时，Auth-Key 不能是 . 或 ..。';
+		return '规则源地址含密钥占位符时，访问密钥不能是 . 或 ..。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?must not contain '\{' or '\}'$/i.test(trimmed)) {
-		return 'Auth-Key 不能包含花括号 { 或 }。';
+		return '访问密钥不能包含花括号 { 或 }。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?must contain \{auth_key\} at most once$/i.test(trimmed)) {
-		return '规则源 URL 中 {auth_key} 最多出现一次。';
+		return '规则源 URL 中密钥占位符最多出现一次。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?must not contain braces other than the \{auth_key\} placeholder$/i.test(trimmed)) {
-		return '规则源 URL 不能包含除 {auth_key} 以外的花括号。';
+		return '规则源 URL 不能包含除密钥占位符以外的花括号。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?query must not carry credential\/secret parameters/i.test(trimmed)) {
-		return '规则源 URL 的查询参数不能携带凭据或密钥类参数（auth/key/token/secret/password/sig 等），请改用 auth_key 字段。';
+		return '规则源 URL 的查询参数不能携带凭据或密钥类参数，请改用访问密钥字段。';
 	}
 	if (/^(?:.+?:\s*(?:.+?\s+)?)?must be at most \d+ bytes$/i.test(trimmed)) {
 		return '长度不能超过 4096 字节。';
@@ -1506,7 +1505,7 @@ export function translateValidationDetail(detail: string): string {
 			trimmed
 		)
 	) {
-		return `请求体格式无效（${trimmed}）`;
+		return '请求体格式无效，请检查填写内容。';
 	}
 	const parts = trimmed
 		.split('; ')
@@ -1517,7 +1516,7 @@ export function translateValidationDetail(detail: string): string {
 			const match = rule.pattern.exec(part);
 			if (match) return rule.format(match);
 		}
-		return part;
+		return /[\u4e00-\u9fff]/.test(part) ? part : '配置校验未通过，请检查填写内容。';
 	});
 	return translated.join('；');
 }
@@ -1536,15 +1535,47 @@ export function translateRollbackConflict(detail: string): string {
 			draft: '草稿'
 		};
 		const status = labels[state[2]] ?? state[2];
-		return `配置版本 v${state[1]} 状态为${status}（${state[2]}），不可回滚（仅 applied / superseded 且含快照的版本可回滚）。`;
+		return `配置版本 v${state[1]} 状态为${status}，不可回滚（仅已应用或已被取代且含快照的版本可回滚）。`;
 	}
 	const noSnapshot = /^configuration version (\d+) has no snapshot/i.exec(trimmed);
 	if (noSnapshot) {
 		return `配置版本 v${noSnapshot[1]} 没有配置快照（可能创建于配置管理接入之前），不可回滚。`;
 	}
-	return trimmed
+	return /[\u4e00-\u9fff]/.test(trimmed)
 		? `该版本不可回滚：${trimmed}`
-		: '该版本状态不可回滚（仅 applied / superseded 且含快照的版本可回滚）。';
+		: '该版本状态不可回滚（仅已应用或已被取代且含快照的版本可回滚）。';
+}
+
+function sanitizeSettingsDetail(detail: string): string | null {
+	let text = detail
+		.replace(/https?:\/\/[^\s"'<>]+/gi, '服务地址')
+		.replace(/\/(?:etc|var|run|usr|opt|srv|home|tmp|root|proc|sys|dev|lib|mnt|media|data)(?:\/[^\s,;:)]*)?/gi, '本地路径')
+		.replace(/\b[\w.-]+\.(?:conf|sh|service|socket|sock|yaml|yml|toml|json|rules)\b/gi, '配置文件')
+		.replace(/\bsentinel-control\.socket\b/gi, '服务控制组件')
+		.replace(/\bsystemd-timesyncd\b|\bchronyc\b|\bchronyd?\b|\bntpsec\b/gi, '主机时间同步服务')
+		.replace(/\btimedatectl\b/gi, '主机时间同步服务')
+		.replace(/\bsystemctl\b/gi, '系统服务')
+		.replace(/\bhelper\b/gi, '服务控制组件')
+		.replace(/\bsuricata\b/gi, '检测引擎')
+		.replace(/\bclickhouse\b/gi, '数据存储')
+		.replace(/\bconnection refused\b/gi, '连接被拒绝')
+		.replace(/\bconnection reset by peer\b/gi, '连接被重置')
+		.replace(/\bpermission denied\b/gi, '权限不足')
+		.replace(/\bno such file or directory\b/gi, '文件或目录不存在')
+		.replace(/\bfailed to fetch\b|\bfetch failed\b|\bnetwork error\b/gi, '网络请求失败')
+		.replace(/\btimed? out\b|\btimeout\b/gi, '超时')
+		.replace(/\bfailed\b/gi, '失败')
+		.replace(/\berror\b/gi, '错误')
+		.replace(/\s+/g, ' ')
+		.trim();
+	text = text.replace(/^[:：\s]+/, '').replace(/[。.;；\s]+$/, '');
+	if (!text || !/[\u4e00-\u9fff]/.test(text)) return null;
+	const withoutAllowed = text.replace(
+		/\b(?:Sentinel|NTP|HTTP|HTTPS|TLS|URL|CSV|IP|API|TOML|Syslog|ASCII)\b/gi,
+		''
+	);
+	if (/[A-Za-z]{2,}/.test(withoutAllowed)) return null;
+	return text;
 }
 
 export type SettingsErrorContext =
@@ -1578,7 +1609,7 @@ export function settingsErrorMessage(
 				return '配置版本不存在（可能已被清理或尚未生成）。';
 			}
 			if (context === 'tokens') return '令牌不存在或已被吊销。';
-			return `目标不存在：${error.detail || error.message}`;
+			return '请求的资源不存在或已被删除。';
 		}
 		if (error.status === 409) {
 			const conflictDetail = (error.detail || '').trim();
@@ -1595,21 +1626,22 @@ export function settingsErrorMessage(
 			if (context === 'rollback') {
 				return translateRollbackConflict(error.detail);
 			}
-			return `操作冲突：${error.detail || error.message}`;
+			return '操作冲突，请刷新后重试。';
 		}
 		if (error.status === 500) {
 			if (error.code === 'apply_failed') {
-				return '应用失败：已保留上一版本，新配置未生效。可在版本历史中查看本次 rejected 记录与原因。';
+				return '应用失败：已保留上一版本，新配置未生效。可在版本历史中查看本次被拒绝记录与原因。';
 			}
-			return `服务端错误：${error.detail || error.message}`;
+			return '服务暂不可用，请稍后重试。';
 		}
 		if (error.status === 503) {
 			if (error.code === 'host_control_failed') {
 				const reason = translateNtpControlError(error.detail || error.message);
-				return `NTP 配置未应用到主机：${reason}（已保留上一版本，可在版本历史查看 rejected 记录）。`;
+				return `NTP 配置未应用到主机：${reason}（已保留上一版本，可在版本历史查看被拒绝记录）。`;
 			}
 			if (context === 'syslogTest') {
-				const detail = error.detail.trim();
+				const rawDetail = (error.detail || '').replace(/^test message failed:\s*/i, '');
+				const detail = sanitizeSettingsDetail(rawDetail);
 				return detail
 					? `syslog 测试发送失败或收集端不可达：${detail}`
 					: 'syslog 测试发送失败或收集端不可达。';
@@ -1622,8 +1654,8 @@ export function settingsErrorMessage(
 			if (context === 'syslogTest') return `请求无效：${translated}`;
 			return `校验失败：${translated}`;
 		}
-		return `请求失败（HTTP ${error.status}）：${error.detail || error.message}`;
+		return `请求失败（HTTP ${error.status}），请稍后重试。`;
 	}
-	if (error instanceof Error) return error.message || '请求失败';
-	return '请求失败';
+	if (error instanceof Error) return '无法连接服务，请确认服务已启动或联系管理员。';
+	return '请求失败，请稍后重试。';
 }

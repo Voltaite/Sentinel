@@ -24,6 +24,7 @@
 		tokensUnavailableReason,
 		translateValidationDetail
 	} from '$lib/settings/model';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
 
@@ -174,20 +175,10 @@
 	<section class="panel-sunken min-w-0 p-3 text-[12px] text-ink-2">
 		<h2 class="text-[13px] leading-[18px] font-semibold text-ink">关于令牌与用户管理</h2>
 		<ul class="mt-2 space-y-1 leading-snug">
-			<li>
-				· GET/POST <code class="num">/api/v1/auth/tokens</code>、DELETE
-				<code class="num">/api/v1/auth/tokens/{'{id}'}</code>：创建令牌需要管理员；列表只返回当前登录账号名下的令牌（管理员可吊销任意令牌但不列出他人令牌）。
-			</li>
-			<li>
-				· 令牌明文只在创建响应中出现一次，数据库只保存哈希；关闭提示或离开页面后无法再次查看。
-			</li>
-			<li>
-				· 用户管理见“用户”标签页（<code class="num">/api/v1/users</code>，仅管理员）；本机 CLI 仍可用
-				<code class="num">sentinel user add/reset/...</code> 做初始化与应急。
-			</li>
-			<li>
-				· read scope 令牌即使属于 admin 也按 viewer 处理；write scope 仍受账号角色限制。
-			</li>
+			<li>· 创建令牌需要管理员；列表只返回当前登录账号名下的令牌（管理员可吊销任意令牌，但不会列出他人令牌）。</li>
+			<li>· 令牌明文只在创建时显示一次，系统不会以明文保存；关闭提示或离开页面后无法再次查看。</li>
+			<li>· 用户管理见“用户”标签页（仅管理员）；初始化与应急可通过服务器运维方式管理用户。</li>
+			<li>· 只读令牌即使属于管理员也按只读权限处理；读写令牌仍受账号角色限制。</li>
 		</ul>
 	</section>
 
@@ -258,16 +249,22 @@
 	<section class="panel min-w-0 p-3">
 		<header class="flex flex-wrap items-start justify-between gap-2">
 			<div class="min-w-0">
-				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">创建 API 令牌</h2>
+				<div class="flex min-w-0 flex-wrap items-center gap-1">
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">创建 API 令牌</h2>
+					<InfoHint
+						label="创建 API 令牌"
+						text="名称留空时会自动生成一个包含时间的名称；权限范围默认为只读。有效期留空时使用系统默认值，范围为 1 到 3650 天。"
+					/>
+				</div>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					POST /api/v1/auth/tokens · name 留空由后端生成 token-&lt;UTC 时间&gt;；scope 默认 read
+					名称留空时自动生成；权限范围默认为只读。
 				</p>
 			</div>
 		</header>
 
 		<form class="mt-3 grid grid-cols-1 items-end gap-3 sm:grid-cols-2 xl:grid-cols-4" onsubmit={(event) => void submitCreate(event)} novalidate>
 			<label class="block min-w-0">
-				<span class="field-label font-medium text-ink-2">标签名称（name，可选）</span>
+				<span class="field-label font-medium text-ink-2">标签名称（可选）</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0 {createErrors.name ? 'border-danger' : ''}"
@@ -282,14 +279,14 @@
 				{/if}
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label font-medium text-ink-2">权限范围（scope）</span>
+				<span class="field-label font-medium text-ink-2">权限范围</span>
 				<select
 					class="input mt-1 min-w-0"
 					bind:value={form.scope}
 					disabled={controlsDisabled || !canCreate}
 				>
-					<option value="read">只读（read，按 viewer 处理）</option>
-					<option value="write">读写（write，受账号角色限制）</option>
+					<option value="read">只读（按只读权限处理）</option>
+					<option value="write">读写（受账号角色限制）</option>
 				</select>
 				{#if createErrors.scope}
 					<span class="mt-1 block text-[11px] text-danger" role="alert">{createErrors.scope}</span>
@@ -301,13 +298,13 @@
 					type="text"
 					inputmode="numeric"
 					class="input num mt-1 min-w-0 {createErrors.ttl_days ? 'border-danger' : ''}"
-					placeholder="留空使用 auth.token_ttl_days"
+					placeholder="留空使用系统默认有效期"
 					bind:value={form.ttl_days}
 					oninput={() => (createErrors = { ...createErrors, ttl_days: '' })}
 					disabled={controlsDisabled || !canCreate}
 					aria-invalid={createErrors.ttl_days ? 'true' : undefined}
 				/>
-				<span class="mt-1 block text-[11px] text-ink-3">范围 1–3650 天；0 会被后端拒绝。</span>
+				<span class="mt-1 block text-[11px] text-ink-3">范围 1–3650 天；0 无效。</span>
 				{#if createErrors.ttl_days}
 					<span class="mt-1 block text-[11px] text-danger" role="alert">{createErrors.ttl_days}</span>
 				{/if}
@@ -327,7 +324,7 @@
 			<div class="min-w-0">
 				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">我的 API 令牌</h2>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					GET /api/v1/auth/tokens · 仅显示当前账号名下令牌；吊销需两步确认
+					仅显示当前账号名下的令牌；吊销需二次确认。
 				</p>
 			</div>
 			<button

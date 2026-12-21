@@ -36,6 +36,8 @@
 		validateNote,
 		validateSuppressionForm
 	} from '$lib/alerts/actions';
+	import InfoHint from '$lib/components/InfoHint.svelte';
+	import { sourceDisplayName } from '$lib/rules/format';
 	import {
 		actionLabel,
 		categoryLabel,
@@ -44,6 +46,7 @@
 		formatFlowId,
 		mitreTacticLabel,
 		mitreTechniqueLabel,
+		pcapRefStatusLabel,
 		protocolLabel,
 		resolveTriageStatus,
 		ruleDirectionLabel,
@@ -300,7 +303,7 @@
 			rawEve = data.raw || '';
 			rawEveLoaded = true;
 		} catch (error) {
-			rawEveError = `原始 EVE 加载失败：${describeApiError(error)}`;
+			rawEveError = `原始告警记录加载失败：${describeApiError(error)}`;
 		} finally {
 			rawEveLoading = false;
 		}
@@ -415,49 +418,49 @@
 		{ label: string; placeholder: string; hint: string }
 	> = {
 		signature: {
-			label: '规则（SID 或签名文本）',
-			placeholder: '如 2010935 或完整签名文本',
-			hint: '数字优先按 SID 匹配，其余按签名文本精确匹配。'
+			label: '规则（规则编号或规则签名）',
+			placeholder: '如 2010935 或完整规则文本',
+			hint: '数字优先按规则编号匹配，其余按规则签名文本精确匹配。'
 		},
 		category: {
-			label: '分类（category）',
-			placeholder: '如 ET SCAN',
+			label: '分类',
+			placeholder: '输入告警分类名称',
 			hint: '精确匹配告警分类名称（去除首尾空白）。'
 		},
 		tag: {
-			label: '标签（tag）',
+			label: '标签',
 			placeholder: '如 scan',
 			hint: '命中告警任一标签即可。'
 		},
 		mitre_tactic: {
 			label: 'MITRE 战术',
-			placeholder: '如 TA0001 或 Initial_Access',
-			hint: '匹配 MITRE 战术 ID 或名称。'
+			placeholder: '如 TA0001 或 Initial Access',
+			hint: '匹配 MITRE 战术编号或名称。'
 		},
 		src_ip: {
-			label: '源 IP（src_ip）',
+			label: '来源 IP',
 			placeholder: '如 192.0.2.10 或 2001:db8::1',
-			hint: 'IPv4/IPv6 精确匹配告警源地址，自动规范化（IPv4-mapped 折叠为 IPv4）。'
+			hint: 'IPv4/IPv6 精确匹配告警来源地址，自动规范化格式。'
 		},
 		dst_ip: {
-			label: '目标 IP（dst_ip）',
+			label: '目标 IP',
 			placeholder: '如 198.51.100.20 或 2001:db8::2',
-			hint: 'IPv4/IPv6 精确匹配告警目标地址，自动规范化。'
+			hint: 'IPv4/IPv6 精确匹配告警目标地址，自动规范化格式。'
 		},
 		cidr: {
-			label: 'CIDR 网段（cidr）',
+			label: 'CIDR 网段',
 			placeholder: '如 10.0.0.0/8 或 2001:db8::/32',
-			hint: '告警源 IP 或目标 IP 落入任一网段即命中；主机位会被掩掉，支持裸 IP（按 /32 或 /128）。'
+			hint: '告警来源 IP 或目标 IP 落入任一网段即命中；主机位会被掩掉，支持裸 IP（按 /32 或 /128）。'
 		},
 		port: {
-			label: '目标端口（port）',
+			label: '目的端口',
 			placeholder: '0-65535，如 443',
-			hint: '仅匹配告警目标端口（dest_port）；0 表示 ingest 缺失端口的默认值。'
+			hint: '仅匹配告警目的端口；0 表示端口缺失时的默认值。'
 		},
 		domain: {
-			label: '域名（domain）',
+			label: '域名',
 			placeholder: '如 example.com（不支持通配符）',
-			hint: '精确匹配告警 raw EVE 中的 DNS query / TLS SNI / HTTP Host；忽略大小写与末尾点，无域名不命中。'
+			hint: '精确匹配告警原始记录中的 DNS 查询、TLS SNI 或 HTTP Host；忽略大小写与末尾点，无域名不命中。'
 		}
 	};
 
@@ -468,12 +471,12 @@
 	let detailFields = $derived([
 		{ label: '告警 ID', value: detail.alert_id, mono: true },
 		{ label: '传感器', value: detail.sensor_id, mono: true },
-		{ label: '流 ID', value: formatFlowId(detail.flow_id), mono: true },
-		{ label: 'Community ID', value: detail.community_id || '—', mono: true },
-		{ label: '签名 ID', value: String(detail.signature_id), mono: true },
+		{ label: '流记录编号', value: formatFlowId(detail.flow_id), mono: true },
+		{ label: '流关联标识', value: detail.community_id || '—', mono: true },
+		{ label: '规则编号', value: String(detail.signature_id), mono: true },
 		{ label: '事件类型', value: eventTypeLabel(detail.event_type), mono: false },
 		{ label: '动作', value: detail.action ? actionLabel(detail.action) : '—', mono: false },
-		{ label: '规则来源', value: detail.rule_source || '—', mono: false },
+		{ label: '规则来源', value: detail.rule_source ? sourceDisplayName(detail.rule_source) : '—', mono: false },
 		{
 			label: '规则方向',
 			value: detail.rule_direction ? ruleDirectionLabel(detail.rule_direction) : '—',
@@ -502,13 +505,13 @@
 		},
 		{ label: '源国家 / ASN', value: `${detail.src_country || '—'} / ${detail.src_asn || '—'}`, mono: false },
 		{ label: '目标国家 / ASN', value: `${detail.dst_country || '—'} / ${detail.dst_asn || '—'}`, mono: false },
-		{ label: 'PCAP 引用', value: detail.pcap_ref || '—', mono: true }
+		{ label: '抓包文件', value: pcapRefStatusLabel(detail.pcap_ref), mono: false }
 	]);
 
 	const relatedGroups = $derived(
 		related
 			? [
-					{ label: '同流', items: related.same_flow },
+					{ label: '同流记录', items: related.same_flow },
 					{ label: '同五元组', items: related.same_five_tuple },
 					{ label: '同源地址', items: related.same_src },
 					{ label: '同目标地址', items: related.same_dst }
@@ -626,7 +629,7 @@
 								· 处理人 {triageState.assignee_id}
 							{/if}
 						{:else if triageState}
-							尚未处置（隐式 open）
+							尚未处置（默认待处理）
 						{/if}
 					</div>
 				</div>
@@ -750,7 +753,7 @@
 
 			<!-- Summary fields -->
 			<section class="space-y-2 px-4 py-4">
-				<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">基本字段</h3>
+				<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">基本信息</h3>
 				<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
 					<div class="min-w-0">
 						<dt class="text-[12px] text-ink-3">时间</dt>
@@ -856,7 +859,7 @@
 					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">时间线</h3>
 					{#if timeline}
 						<span class="num text-[11px] text-ink-3">
-							流 {formatFlowId(timeline.flow_id)} · ±{formatNumber(timeline.window_seconds)} 秒
+							流记录 {formatFlowId(timeline.flow_id)} · ±{formatNumber(timeline.window_seconds)} 秒
 							{#if timeline.truncated}· 结果已截断{/if}
 						</span>
 					{/if}
@@ -904,11 +907,11 @@
 			<!-- PCAP -->
 			<section class="space-y-2 px-4 py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">PCAP 取证</h3>
-					<span class="text-[11px] text-ink-3">zstd 压缩包，下载后解压得到 pcap</span>
+					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">抓包取证</h3>
+					<span class="text-[11px] text-ink-3">下载压缩包，解压后得到抓包文件</span>
 				</div>
 				{#if pcapLoading}
-					<p class="text-[12px] text-ink-3">正在查询 PCAP…</p>
+					<p class="text-[12px] text-ink-3">正在查询抓包文件…</p>
 				{:else if pcapError}
 					<p
 						class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
@@ -917,20 +920,20 @@
 						{pcapError}
 					</p>
 				{:else if pcapItems.length === 0}
-					<p class="text-[12px] text-ink-3">该告警没有可用的 PCAP 捕获。</p>
+					<p class="text-[12px] text-ink-3">该告警没有可用的抓包文件。</p>
 				{:else}
 					<ul class="space-y-1.5">
 						{#each pcapItems as item, index (`${item.sensor_id}:${item.flow_id}:${item.signature_id}:${item.ts}:${index}`)}
 							<li class="panel-sunken px-3 py-2 text-[12px]">
 								<div class="flex flex-wrap items-center justify-between gap-2">
-									<span class="num min-w-0 break-all text-ink-2">{item.path}</span>
+									<span class="min-w-0 break-words text-ink-2">抓包文件</span>
 									<button
 										type="button"
 										class="btn btn-md btn-secondary shrink-0"
 										disabled={pcapDownloading !== null}
 										onclick={() => void handleDownload(item)}
 									>
-										{pcapDownloading === item.flow_id ? '下载中…' : '下载 PCAP'}
+										{pcapDownloading === item.flow_id ? '下载中…' : '下载抓包文件'}
 									</button>
 								</div>
 								<p class="mt-1 text-[11px] text-ink-3">
@@ -956,7 +959,13 @@
 
 			<!-- Suppression -->
 			<section class="space-y-3 px-4 py-4">
-				<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">抑制</h3>
+				<div class="flex items-center gap-1">
+					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">抑制</h3>
+					<InfoHint
+						text="生效时间窗按服务端时区计算，不随浏览器本地时区；跨午夜时段按窗口开始日的星期归属。"
+						label="抑制规则"
+					/>
+				</div>
 				{#if !canWrite}
 					<p class="text-[12px] text-ink-3">{readOnlyReason}</p>
 				{/if}
@@ -995,7 +1004,7 @@
 							/>
 						</label>
 						<label class="block min-w-0">
-							<span class="field-label">过期时间（可选，留空永不过期，北京时间（UTC+8））</span>
+							<span class="field-label">过期时间（可选，留空永不过期，北京时间）</span>
 							<input
 								type="datetime-local"
 								step="1"
@@ -1045,7 +1054,7 @@
 					</div>
 					<p class="text-[11px] text-ink-3">{matchTypeMeta[matchType].hint}</p>
 					<p class="text-[11px] text-ink-3">
-						时间窗按后端配置的 rules.timezone 解释（默认 UTC，不随浏览器本地时区）；起止时间需同时填写或同时留空，跨午夜时段按窗口开始日的星期归属。过期时间按浏览器本地时间转换为 UTC 提交。
+						起止时间需同时填写或同时留空；过期时间按本地输入自动转换。
 					</p>
 					<div class="flex flex-wrap items-center gap-2">
 						<button
@@ -1056,7 +1065,7 @@
 							{suppressionBusy ? '创建中…' : '创建抑制规则'}
 						</button>
 						<span class="text-[11px] text-ink-3">
-							抑制只作用于 syslog 外发过滤；不改变告警入库，不影响列表/驾驶舱/SSE，列表也不会标记已抑制。
+							抑制仅用于告警外发过滤，不改变告警存储与展示。
 						</span>
 					</div>
 				</form>
@@ -1111,7 +1120,7 @@
 									<span class="num min-w-0 flex-1 break-all text-ink-2">{item.match_value}</span>
 									<span
 										class="shrink-0 border border-primary-line bg-primary-tint px-1.5 py-0.5 text-[11px] text-primary"
-										title="时间窗按后端 rules.timezone（默认 UTC）计算"
+										title="时间窗按服务端时区计算"
 									>
 										{suppressionWindowLabel(item)}
 									</span>
@@ -1143,7 +1152,7 @@
 						</ul>
 						{#if suppressionHasMore}
 							<p class="text-[11px] text-ink-3">
-								仅显示最近 50 条抑制规则，其余规则可通过 API 分页查看。
+								仅显示最近 50 条抑制规则，其余规则未在此列出。
 							</p>
 						{/if}
 					{/if}
@@ -1154,7 +1163,7 @@
 			<section class="space-y-2 px-4 py-4">
 				<details>
 					<summary class="cursor-pointer text-[13px] leading-[18px] font-semibold text-ink">
-						扩展字段与原始数据
+						扩展信息与原始告警记录
 					</summary>
 					<dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
 						{#each detailFields as field (field.label)}
@@ -1174,10 +1183,10 @@
 								disabled={rawEveLoading}
 								onclick={() => void loadRawEve()}
 							>
-								{rawEveLoading ? '加载原始 EVE 中…' : '查看原始 EVE'}
+								{rawEveLoading ? '加载原始告警记录中…' : '查看原始告警记录'}
 							</button>
 							<span class="text-[11px] text-ink-3">
-								来自轻量只读接口（审计 alert.raw），仅在点击后加载；常见敏感键与 URL 凭据已脱敏
+								仅在点击后加载；常见敏感字段与 URL 凭据已脱敏
 							</span>
 						</div>
 						{#if rawEveError}
@@ -1190,18 +1199,18 @@
 						{:else if rawEveLoaded}
 							{#if rawEve}
 								<div class="term-block">
-									<div class="term-bar">原始 EVE</div>
+									<div class="term-bar">原始告警记录</div>
 									<pre
 										class="term-body max-h-64 overflow-auto break-all whitespace-pre-wrap">{rawEve}</pre>
 								</div>
 							{:else}
-								<p class="text-[12px] text-ink-3">该告警没有可用的原始 EVE 行。</p>
+								<p class="text-[12px] text-ink-3">该告警没有可用的原始告警记录。</p>
 							{/if}
 						{/if}
 					</div>
 					<details class="mt-3">
 						<summary class="cursor-pointer text-[12px] font-medium text-ink-3">
-							原始 JSON（API 返回字段）
+							原始数据
 						</summary>
 						<pre
 							class="panel-sunken mt-2 max-h-64 overflow-auto p-2 font-mono text-[12px] text-ink-2">{JSON.stringify(

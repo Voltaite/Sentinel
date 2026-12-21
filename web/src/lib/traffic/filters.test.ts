@@ -146,7 +146,7 @@ describe('flow/event filter validation', () => {
 		).toBeNull();
 		expect(validateFlowFilters({ ...emptyFlowFilters(), ip: 'not-an-ip' })).toContain('任意 IP');
 		expect(validateFlowFilters({ ...emptyFlowFilters(), src_ip: '10.0.0.0/24' })).toContain(
-			'源 IP'
+			'来源 IP'
 		);
 		expect(validateFlowFilters({ ...emptyFlowFilters(), dst_ip: '2001:::1' })).toContain(
 			'目标 IP'
@@ -155,13 +155,14 @@ describe('flow/event filter validation', () => {
 			'源端口'
 		);
 		expect(validateFlowFilters({ ...emptyFlowFilters(), dst_port: 'abc' })).toContain(
-			'目标端口'
+			'目的端口'
 		);
 		expect(validateFlowFilters({ ...emptyFlowFilters(), port: '-1' })).toContain('任意端口');
-		expect(validateFlowFilters({ ...emptyFlowFilters(), flow_id: 'abc' })).toContain('流 ID');
+		expect(validateFlowFilters({ ...emptyFlowFilters(), flow_id: 'abc' })).toContain('流编号');
+		expect(validateFlowFilters({ ...emptyFlowFilters(), flow_id: 'abc' })).toContain('数字');
 		expect(
 			validateFlowFilters({ ...emptyFlowFilters(), flow_id: '18446744073709551616' })
-		).toContain('u64');
+		).toContain('有效范围');
 		expect(
 			validateFlowFilters({
 				...emptyFlowFilters(),
@@ -170,7 +171,7 @@ describe('flow/event filter validation', () => {
 			})
 		).toBe('开始时间必须早于结束时间');
 		expect(validateFlowFilters({ ...emptyFlowFilters(), from: '2026-12-16' })).toContain(
-			'RFC 3339'
+			'标准时间格式'
 		);
 		expect(validateEventFilters({ ...emptyEventFilters(), domain: 'x'.repeat(254) })).toContain(
 			'253'
@@ -229,7 +230,7 @@ describe('flow/event filter validation', () => {
 		expect(validateFlowQueryString('ip=10.0.0.1&port=443')).toBeNull();
 		expect(validateFlowQueryString('from=&to=&sensor_id=')).toBeNull();
 		expect(validateFlowQueryString('ip=')).toBe('任意 IP 不能为空');
-		expect(validateFlowQueryString('src_port=')).toBe('源端口不能为空');
+		expect(validateFlowQueryString('src_port=')).toBe('来源端口不能为空');
 		expect(validateFlowQueryString('proto=%20')).toBe('协议不能为空');
 		expect(validateFlowQueryString('app_proto=')).toBe('应用协议不能为空');
 		expect(validateFlowQueryString('port=65536')).toContain('任意端口');

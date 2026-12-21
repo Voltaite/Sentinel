@@ -34,15 +34,19 @@
   `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus`
   与 `abuse.ch/threatfox` → `abuse.ch Terms of Use (commercial use may require
   subscription)`；`ipsum` → `Unlicense`；其他 `abuse.ch/*` 源 → `abuse.ch Terms of Use`；
-  其他名字为空串。UI 规则源列表按源名显示同样映射（`ipsum` 显示 `Unlicense`）。
+  其他名字为空串。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与品牌许可长摘要；真实上游来源与许可见本文与 `docs/THIRD_PARTY.md`。
 - 本仓库不包含 ET Open 或 abuse.ch 的许可全文；ET Open 许可文本以上游归档
   内的文件及其官网说明为准，abuse.ch 条款见 <https://abuse.ch/terms-of-use/>，
   请勿凭猜测填写。分发规则包时从最新上游归档或官方页面获取并原样附带。
-- UI 的 `/rules` 规则源列表按源名显示真实许可：`et/open` 显示
-  “BSD/GPLv2 混合（按规则文件头部）”，`abuse.ch/sslbl-cert` 显示 `CC0-1.0`，
-  `abuse.ch/threatfox` 与 `abuse.ch/urlhaus` 显示 abuse.ch Terms of Use（公平
-  使用；商业使用可能需订阅）；可选示例源 `ipsum`（默认不启用）显示
-  `Unlicense`（The Unlicense，公共领域）。
+- 客户主界面 `/rules` 规则页与设置页规则源区块以功能化中文名与说明展示各源，
+  并提供到 `/about`（「关于与许可」）的许可与署名入口，不展示上游 URL 与品牌许可长摘要；
+  设置差异与版本快照默认展示清洗后内容（上游地址显示「上游地址见关于与许可」），
+  导出/复制/下载的脱敏 TOML 契约仍保留原始上游地址（仅密钥脱敏），不改变本文许可要求；
+  真实上游来源与许可仍以本文与 `docs/THIRD_PARTY.md` 为准：`et/open` 为
+  BSD/GPLv2 混合（按规则文件头部），`abuse.ch/sslbl-cert` 为 `CC0-1.0`，
+  `abuse.ch/threatfox` 与 `abuse.ch/urlhaus` 为 abuse.ch Terms of Use（公平
+  使用；商业使用可能需订阅），可选示例源 `ipsum`（默认不启用）为
+  `The Unlicense`（公共领域）。
 - 更完整的第三方组件、GeoIP 数据库与 Suricata 许可见仓库根目录
   `docs/THIRD_PARTY.md`。
 - WebUI 只读 `/about`（关于与许可）页面汇总展示规则源许可与署名、GeoIP

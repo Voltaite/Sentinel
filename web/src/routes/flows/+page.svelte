@@ -255,7 +255,7 @@
 		<div class="min-w-0">
 			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">流量</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				流记录检索与 keyset 翻页 · 数据源 GET /api/v1/flows · 支持顶层统一检索或下方精确筛选
+				流记录检索与分页加载 · 支持统一检索或下方精确筛选
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -301,12 +301,12 @@
 				清除时间
 			</button>
 			<span class="ml-1 text-[11px] leading-snug text-ink-3">
-				时间按 RFC 3339 严格校验（本地输入自动转 UTC）
+				时间按本地时区输入并自动转换
 			</span>
 		</div>
 		<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
 			<label class="block min-w-0">
-				<span class="field-label">开始时间（from）</span>
+				<span class="field-label">开始时间</span>
 				<input
 					type="datetime-local"
 					step="1"
@@ -316,7 +316,7 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">结束时间（to，不含）</span>
+				<span class="field-label">结束时间（不含）</span>
 				<input
 					type="datetime-local"
 					step="1"
@@ -326,29 +326,29 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">传感器（sensor_id）</span>
+				<span class="field-label">传感器</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
-					placeholder="sensor_id"
+					placeholder="输入传感器编号"
 					value={draft.sensor_id}
 					oninput={(event) => onTextFilterInput('sensor_id', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">流 ID（flow_id）</span>
+				<span class="field-label">流编号</span>
 				<input
 					type="text"
 					class="input num mt-1 min-w-0"
-					placeholder="十进制 u64 字符串"
+					placeholder="输入流编号"
 					value={draft.flow_id}
 					oninput={(event) => onTextFilterInput('flow_id', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">任意 IP（ip，源或目标）</span>
+				<span class="field-label">任意 IP（来源或目标）</span>
 				<input
 					type="text"
 					class="input num mt-1 min-w-0"
@@ -359,7 +359,7 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">源 IP（src_ip）</span>
+				<span class="field-label">来源 IP</span>
 				<input
 					type="text"
 					class="input num mt-1 min-w-0"
@@ -370,7 +370,7 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">目标 IP（dst_ip）</span>
+				<span class="field-label">目标 IP</span>
 				<input
 					type="text"
 					class="input num mt-1 min-w-0"
@@ -381,19 +381,19 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">任意端口（port，0-65535）</span>
+				<span class="field-label">任意端口（0-65535）</span>
 				<input
 					type="text"
 					inputmode="numeric"
 					class="input num mt-1 min-w-0"
-					placeholder="源或目标端口"
+					placeholder="来源或目的端口"
 					value={draft.port}
 					oninput={(event) => onTextFilterInput('port', event)}
 					onkeydown={handleFilterKeydown}
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">源端口（src_port）</span>
+				<span class="field-label">来源端口</span>
 				<input
 					type="text"
 					inputmode="numeric"
@@ -405,7 +405,7 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">目标端口（dst_port）</span>
+				<span class="field-label">目的端口</span>
 				<input
 					type="text"
 					inputmode="numeric"
@@ -417,7 +417,7 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">传输协议（proto，区分大小写）</span>
+				<span class="field-label">传输协议（区分大小写）</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
@@ -428,7 +428,7 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">应用协议（app_proto，区分大小写）</span>
+				<span class="field-label">应用协议（区分大小写）</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0"
@@ -489,7 +489,7 @@
 				aria-hidden="true"
 			>
 				<span>时间</span>
-				<span>传感器 / flow_id</span>
+				<span>传感器 / 流编号</span>
 				<span>源 → 目标</span>
 				<span>协议</span>
 				<span>状态</span>
@@ -507,7 +507,7 @@
 							<span class="num break-words text-ink-2">{formatTimestamp(flow.ts)}</span>
 						</div>
 						<div class="min-w-0">
-							<span class="block text-[11px] text-ink-3 xl:hidden">传感器 / flow_id</span>
+							<span class="block text-[11px] text-ink-3 xl:hidden">传感器 / 流编号</span>
 							<span class="block truncate text-ink" title={flow.sensor_id}>{flow.sensor_id}</span>
 							<span class="block break-all font-mono text-[11px] text-ink-3" title={flow.flow_id}>
 								{formatFlowId(flow.flow_id)}
@@ -519,9 +519,7 @@
 								{flow.src_ip}:{flow.src_port} → {flow.dest_ip}:{flow.dest_port}
 							</span>
 							{#if flow.pcap_ref}
-								<span class="mt-0.5 block break-all text-[11px] text-ink-3">
-									PCAP：{flow.pcap_ref}
-								</span>
+								<span class="mt-0.5 block text-[11px] text-ink-3">抓包文件已生成</span>
 							{/if}
 						</div>
 						<div class="min-w-0">
@@ -559,7 +557,7 @@
 							<a
 								href={alertHref(flow)}
 								class="btn btn-sm btn-secondary text-link"
-								title="按源/目标 IP、目标端口与传感器筛选告警"
+								title="按来源/目标 IP、目的端口与传感器筛选告警"
 							>
 								查看告警
 							</a>
@@ -595,7 +593,7 @@
 					onclick={() => void loadMore()}
 					disabled={loadingMore}
 				>
-					{loadingMore ? '加载中…' : '加载更多（keyset 游标）'}
+					{loadingMore ? '加载中…' : '加载更多'}
 				</button>
 			</div>
 		{/if}

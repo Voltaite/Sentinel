@@ -53,7 +53,7 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	// --- status filter writes URL, shows merged state without opening the drawer, survives reload ---
 	await page
 		.locator('label')
-		.filter({ hasText: '处置状态（status）' })
+		.filter({ hasText: '处置状态' })
 		.locator('select')
 		.selectOption('closed');
 	await expect.poll(() => new URL(page.url()).searchParams.get('status')).toBe('closed');
@@ -62,7 +62,7 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 		page.locator('main li').filter({ hasText: DNS_ALERT.signatureZh }).first()
 	).toContainText('已关闭');
 	await page.reload();
-	await expect(page.getByRole('heading', { name: '告警 Triage' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await waitForAlertRow(page, DNS_ALERT.signatureZh);
 	expect(new URL(page.url()).searchParams.get('status')).toBe('closed');
 
@@ -110,13 +110,13 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	expect(Array.isArray(report.timeline.items)).toBe(true);
 	expect(Array.isArray(report.pcap.items)).toBe(true);
 
-	await drawer.locator('summary').filter({ hasText: '扩展字段与原始数据' }).click();
+	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
 	const rawResponsePromise = page.waitForResponse(
 		(res) =>
 			res.url().includes(`/api/v1/alerts/${DNS_ALERT.alertId}/raw`) &&
 			res.request().method() === 'GET'
 	);
-	await drawer.getByRole('button', { name: '查看原始 EVE' }).click();
+	await drawer.getByRole('button', { name: '查看原始告警记录' }).click();
 	const rawResponse = await rawResponsePromise;
 	expect(rawResponse.status()).toBe(200);
 	await expect(drawer.locator('pre').filter({ hasText: '{}' }).first()).toBeVisible();
