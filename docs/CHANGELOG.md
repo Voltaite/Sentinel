@@ -2,14 +2,106 @@
 
 ## 未发布
 
+### WebUI 单行顶栏与顶栏主题修复（2026-12-20）
+
+- 单行顶栏：`web/src/lib/components/AppShell.svelte` 把 sticky 顶部 `<header>`
+  由两行收为单行不换行（内层 `flex min-h-14 items-center gap-1.5 px-2
+  sm:gap-3 sm:px-4`，无 `flex-wrap`）。品牌链接（`aria-label="SENTINEL 总览"`）
+  `<md` 仅显示 30×30 图标、`md+` 显示 `SENTINEL` 词标、`wide+`（1440）显示副
+  标题 `被动网络 IDS · 监听台`；全站唯一 `nav[aria-label="主导航"]` 以 `flex
+  h-14 min-w-0 flex-1 items-stretch overflow-x-auto` 与品牌同行（无 `border-t`
+  分隔），8 项顺序/文案不变，图标仅 `wide+` 显示，1440/1080 完整显示、更窄在
+  导航容器内横向滚动，不折行、无页面级横向溢出（320×640 同样可滚到「设置」并
+  点击）。导航链接不再固定 `h-14`，由容器 `items-stretch` 自适应高度（缓解经
+  典滚动条占用底部导致裁切）；右侧区顺序改为搜索放大镜按钮 → `ThemeToggle
+  variant="topbar"` → 开放模式 badge 或用户名/角色 badge/退出。用户名 `<sm` 隐
+  藏，宽度类 `max-w-24 xl:max-w-32`；跨角色「账号角色 …」仅 `wide+`（1440）显
+  示（1080 不显示）。`ThemeToggle.svelte` 按 `variant` 区分：仅 `variant ===
+  'topbar'` 时 `<sm` 隐藏文字、仅图标（`hidden text-[12px] leading-none
+  sm:inline`），登录页 `variant="page"` 所有宽度保留「深色/浅色」文字；保留
+  `aria-pressed`/`aria-label`/`title`。skip link 与 `<main>` 动态 `scroll-margin-top`
+  保留，兜底类由 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]` 改为 `scroll-mt-20`。
+- 统一检索浮层：常驻输入框 + 按钮改为 `ThemeToggle` 左侧放大镜图标按钮
+  （`type="button"`、32×32，`aria-label="统一检索"`、`title="统一检索"`、
+  `aria-expanded={searchOpen}`、`aria-controls` 仅展开时指向
+  `global-search-panel`）；展开时 header 内渲染 `absolute inset-x-2 top-full
+  z-40 mt-1 sm:inset-x-auto sm:right-4 sm:w-[28rem]` 浮层，内含 `form
+  id="global-search-panel" role="search" aria-label="统一检索"`、`sr-only`
+  label、`#global-search`（`type="search"`，36px）、「检索」/「跳转中…」提交按
+  钮与关闭按钮（`aria-label="关闭检索"`，点击归还焦点并清空错误）。展开自动
+  `tick()` 后聚焦并全选输入；`Esc` 仅在焦点位于浮层内或触发按钮上时
+  `preventDefault`+`stopPropagation` 并收起归还焦点，焦点在其他位置时只收起、
+  不阻止事件传播（让告警抽屉/对话框的 `Esc` 继续生效），同时忽略
+  `isComposing`/`defaultPrevented`；`pointerdown` 捕获外部点击收起；路由变化
+  （含浏览器前进/后退）经 `afterNavigate` 自动收起浮层；提交逻辑不变
+  （`parseSearchQuery` 六种输入跳转），成功后收起并聚焦触发按钮。`searchError`
+  只在浮层内显示（`role="alert"`），关闭浮层会清空错误；已移除 header 下方外
+  部错误条，避免开/关浮层时主内容布局跳动；检索错误同一时刻仅在浮层内显示一
+  处，`logoutError` 横幅独立、不共存于正常检索流程，仍在 header 下方。`goto`
+  失败/中止仅在 `searchOpen` 仍为真时设置 `searchError`，重新展开（`toggleSearch`）
+  也清空旧错误。
+- 浅色顶栏根因与修复：`web/src/app.css` 的 `@theme static` 默认块此前沿用深色
+  顶栏 token，导致浅色主题顶栏仍是深色。现将浅色 topbar token 改为 `topbar
+  #f8fafc`、`topbar-line #cbd6e0`、`topbar-ink #0c1720`、`topbar-muted #4b5c69`、
+  `topbar-accent #0b6e4f`、`topbar-field #ffffff`、`topbar-field-line #7b8b9a`；
+  深色覆盖保持 `#08111a / #1c3142 / #f1f5f9 / #9fb0be / #3bf0b0 / #0b1723 /
+  #54738a` 不变。`web/src/lib/theme/theme.ts` 的 `THEME_COLORS.light` 改为
+  `#F8FAFC`，`web/src/app.html` 首屏预绘脚本 light `theme-color` 改为 `#F8FAFC`
+  （dark 仍 `#071019`）。
+- 测试与文档：新增 `web/src/lib/components/appshell-topbar.test.ts`（9 个用例，
+  Vitest/node 读 Svelte 源码断言单行布局/品牌与图标断点/导航链接不固定 `h-14`/
+  右侧区顺序/用户名 `max-w-24 xl:max-w-32`/「账号角色 …」`wide:inline`/搜索浮层
+  aria 与 `aria-controls` 仅展开/关闭按钮/外部点击/`afterNavigate`/`Escape` 仅
+  焦点在浮层或触发按钮时阻止并归还/忽略 `isComposing`/`defaultPrevented`/错误仅
+  浮层内且无外部错误条/ThemeToggle 按 variant 区分标签/无硬编码色值）；更新
+  `web/src/lib/theme/tokens.test.ts`（浅色 topbar token 新值、新增深色 7 个
+  topbar token 精确值断言、浅色顶栏与深色不同、`topbar-field-line` 对
+  `topbar-field`/`topbar` ≥3:1、顶栏文字对 `topbar-field` ≥4.5:1、`topbar-accent`
+  on `topbar-field` ≥4.5:1、`topbar-line #cbd6e0`、`app.html` `#F8FAFC`）与
+  `web/src/lib/theme/theme.test.ts`（`THEME_COLORS`/`theme-color` 同步）。
+  2026-12-20 审查修复后复测：`scripts/ci.sh web openapi` 退出码 0（lint 通过、
+  svelte-check 0 errors / 2 条既有 `AlertDrawer.svelte` warning、Vitest **56 个
+  测试文件 / 642 个用例全部通过**（新增 1 条 token 断言，并入 #21 规则源说明
+  测试）、OpenAPI contract up to date）；`scripts/ci.sh e2e` 退出码 0（Playwright
+  **43 passed**，约 1.5m，含 #21 `rule-source-labels.spec.ts` 2 个用例，无失败、
+  无 ClickHouse 超时）；`scripts/ci.sh embed` 合并前退出码 0（web build 成功、
+  release 构建通过，`_app/immutable/entry/start.DzDS_K1M.js` 嵌入
+  `target/release/sentinel` 且无 `NO_WEB_BUILD` 占位）；日志
+  `/tmp/opencode/topbar-fix2-{web-openapi,e2e,embed}.remote.log`（单行顶栏分支）
+  与隔离目录 `/home/debian/work/topbar-rebase` 的
+  `/tmp/opencode/topbar-rebase-gates.log`（合并 #21 后）。E2E 更新
+  `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例；1080 认证态
+  完整导航/角色 badge/右侧控件同行不滚动、320 认证态页面无横向溢出）、
+  `theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标上的
+  动画/过渡结束（不受页面骨架 `animate-pulse` 影响，无固定 sleep），登录页 320
+  保留文字标签），新增 `topbar-search.spec.ts`（8 个用例：
+  默认收起、1440/720/640/320 展开聚焦与视口内定位、`Esc` 仅在焦点位于浮层/触
+  发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未
+  `defaultPrevented` 的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关
+  闭、有效查询跳转关闭且触发按钮重新获得焦点、非法输入浮层内 `role="alert"`
+  （正常检索流程页面仅一处，`logoutError` 横幅独立）并可修正、错误态关闭后重
+  新展开无残留 alert/旧错误文本、路由/历史后浮层关闭）；spec 总数 13 → 14（#21 新增 `rule-source-labels.spec.ts`）→ 15（本次新增 `topbar-search.spec.ts`）。真实截图仍为
+  `/tmp/opencode/topbar-v2/`（共 16 张：`topbar-v2-{dark,light}-{1920,1440,1080,720,320}.png`
+  10 张 dashboard、`topbar-v2-search-{dark,light}-{1440,320}.png` 4 张搜索展开
+  态、`topbar-v2-auth-{dark,light}-1440.png` 2 张登录态；远端与本机一致，审查修
+  复未改变截图视口呈现）。已知限制/未覆盖：角色不一致（`effective_role !==
+  role`）的种子账号 E2E 未覆盖（靠 `wide:inline` 断点与源码断言保证 1080 隐
+  藏）；Firefox/Windows 经典滚动条平台未实测；`Esc` 与告警抽屉/dialog 同时在
+  焦点的组合场景仍无专门 E2E（已补 window 冒泡探针验证焦点移出浮层时页面级监
+  听收到未 `defaultPrevented` 的 Escape，并靠焦点范围实现与用例覆盖）。文档同步
+  `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`、
+  `docs/USER.md`、`CONTEXT.md` 与本文件。
+
 ### 规则源简短说明（2026-12-20）
 
 - `web/src/lib/rules/format.ts` 新增 `sourceDescription(name)`：按源名映射简短中文说明（默认四源 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，以及 `ipsum`、`local`、旧 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`）；未知或自定义源返回 `null`，界面不渲染说明、不猜测。仅前端映射，未改后端、API、OpenAPI、`schema.ts`、配置或源行为。
 - 展示：设置页规则源卡片在源名下方增加一行次要说明（`text-[11px] leading-snug text-ink-3 break-words`，禁用或未配置 Auth-Key 的源仍显示；不改变启停/状态/Auth-Key 逻辑与既有 `data-*` 属性）；规则页 `RuleSourcesPanel` 在源名列增加说明行（grid 列模板与表头/列宽不变）。总览 `OverviewRules`、版本详情来源摘要、有效性窄表与告警抽屉未塞入长文案（保持布局与既有总览高度断言稳定）。
-- 测试：`web/src/lib/rules/format.test.ts` 增加 `sourceDescription` 断言（默认四源关键词、`ipsum`/`local`/历史源、未知源返回 `null`）。新增 E2E `web/e2e/specs/rule-source-labels.spec.ts`（2 个用例，`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，覆盖一个已禁用源、一个 `auth_key_configured=false`/`needs_auth_key` 源与一个未知自定义源 `custom/rules`）：设置页规则源列表与规则页规则源表均显示四条默认源说明，禁用/未配置源仍显示，未知源行可见且不渲染 `[data-rule-source-description]` 或兜底说明；在 1920×1080 与 720×900 视口及深/浅主题断言无页面横向溢出、行/面板不溢出。E2E spec 文件数由 13 变为 14。
-- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个）、本文件。
+- 测试：`web/src/lib/rules/format.test.ts` 增加 `sourceDescription` 断言（默认四源关键词、`ipsum`/`local`/历史源、未知源返回 `null`）。新增 E2E `web/e2e/specs/rule-source-labels.spec.ts`（2 个用例，`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，覆盖一个已禁用源、一个 `auth_key_configured=false`/`needs_auth_key` 源与一个未知自定义源 `custom/rules`）：设置页规则源列表与规则页规则源表均显示四条默认源说明，禁用/未配置源仍显示，未知源行可见且不渲染 `[data-rule-source-description]` 或兜底说明；在 1920×1080 与 720×900 视口及深/浅主题断言无页面横向溢出、行/面板不溢出。E2E spec 文件数由 13 变为 14（合并 #22 的 `topbar-search.spec.ts` 后共 15）。
+- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个；合并 #22 后 15 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个；合并 #22 后 15 个）、本文件。
 
 ### WebUI 顶部导航（2026-12-20）
+
+> 注：本条的顶部两行结构与常驻检索表单随后由上方「WebUI 单行顶栏与顶栏主题修复」取代，保留作历史记录。
 
 - 外壳布局：`web/src/lib/components/AppShell.svelte` 把左侧纵向导航栏改为单一
   sticky 顶部 `<header>`（`bg-topbar` 系）两行结构。第一行保留品牌链接 →
@@ -45,8 +137,9 @@
   `AppShell.svelte` 使用该函数判定当前项；新增 `web/src/lib/nav.test.ts` 单测
   覆盖 8 项导航顺序/中文标签/href 唯一及 `isNavActive` 精确/嵌套子路径/相似
   前缀边界（嵌套子路径肯定断言单列，含 `/dashboardx` 相同前缀负例；#20 自身测试
-  总数不变）；合并 #19 的 `layout.test.ts` 后 Vitest 55 文件 / 630 通过。E2E 新增
-  `web/e2e/specs/top-nav.spec.ts`（5 个用例）：桌面唯一主导航、8 项顺序/href、
+  总数不变）；合并 #19 的 `layout.test.ts` 后 Vitest 通过（该轮历史基线；单行顶栏
+  合并 #21 与单行顶栏改造后为 56 文件 / 642 用例全部通过）。E2E 新增
+  `web/e2e/specs/top-nav.spec.ts`（当前 6 个用例）：桌面唯一主导航、8 项顺序/href、
   `aria-current="page"` 切换与品牌链接回 `/dashboard`；1920/1440/1080/720 无
   页面级横向溢出，720 与 320×640 窄视口中「设置」在导航可视范围内并可点击
   （320 显式断言导航 `scrollWidth > clientWidth`、可滚到 `scrollLeft > 0` 且
@@ -58,9 +151,11 @@
   `mainTop >= headerBottom - 2` 等）；顶栏既有元素（主题切换、用户名/角色/
   退出登录、开放模式匿名 badge）在 1440/720/320×640 两种模式下均有断言，并在
   320×640 已登录场景跑完整 skip-link 流程；并复核既有 spec。E2E spec 总数由
-  11 变为 12（与 #19 的 `overview-card-height.spec.ts` 合计 13）。文档同步
-  `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`（E2E 清单
-  13 个）、`docs/USER.md`、`docs/PLAN.md`、`CONTEXT.md` 与本文件。
+  11 变为 12（与 #19 的 `overview-card-height.spec.ts` 合计 13；#21 的
+  `rule-source-labels.spec.ts` 后 14；单行顶栏改造新增 `topbar-search.spec.ts`
+  后 15 个 spec、合并后 E2E 43 passed）。文档同步
+  `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`（E2E 清单）、
+  `docs/USER.md`、`docs/PLAN.md`、`CONTEXT.md` 与本文件。
 
 ### 总览卡片空态等高对齐（2026-12-20）
 

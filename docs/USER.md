@@ -36,7 +36,7 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
   请求返回 401，页面自动回到登录页。
 - 写请求（cookie 认证的非 GET/HEAD/OPTIONS）会自动带同源 `X-CSRF-Token`；若提示
   “凭证已过期，请刷新页面或重新登录”，刷新或重新登录即可。
-- 顶部栏右侧显示用户名/角色 badge 与「退出登录」（`POST /api/v1/auth/logout`）；退出失败会提示重试并保留登录态。顶部栏下方第二行是横向主导航（总览、告警 Triage、流量、事件、规则、资产、传感器、设置，当前页高亮并带 `aria-current="page"`）；窄屏时导航行内横向滚动、不换行，页面本身不出现横向滚动条，所有入口始终可见（320×640 下同样可在导航行内滚动到「设置」并点击）。键盘用户可用页面开头聚焦时出现的「跳到主要内容」跳过顶栏直达主内容，回车后落点不会被顶部两行 sticky 顶栏遮挡（主内容滚动边距按实测顶栏高度动态设置，320×640 已登录账号区折行时同样生效）；Tab 顺序会依次经过全部 8 个导航链接且焦点可见。
+- **顶部栏与导航**：单行 sticky 顶部栏从左到右依次为品牌链接（窄屏仅图标，`md` 以上显示 `SENTINEL` 词标，1440 以上显示副标题）、8 项横向主导航（总览、告警 Triage、流量、事件、规则、资产、传感器、设置，当前页高亮并带 `aria-current="page"`；1440/1080 完整显示，更窄时在导航容器内横向滚动、不换行，页面本身不出现横向滚动条，320×640 下同样可滚到「设置」并点击）、右侧区（统一检索放大镜按钮 → 主题切换 → 用户名/角色 badge 与「退出登录」，`POST /api/v1/auth/logout`，退出失败会提示重试并保留登录态；跨角色附加的「账号角色 …」仅 1440 以上显示）。统一检索默认是放大镜图标按钮：点击展开浮层并自动聚焦输入框；`Esc` 仅在焦点位于浮层内或按钮上时阻止事件并收起、焦点回到按钮，焦点在其他位置时只收起浮层（不阻止页面抽屉/对话框的 `Esc`）；点击浮层外或点「关闭检索」收起（关闭会清空错误）；切换路由（含浏览器前进/后退）自动收起；提交后跳转（`IP` / `端口` / `域名` / `IP 端口` / `IP>端口` / `IP:端口` 六种输入），非法输入只在浮层内提示一处（`logoutError` 横幅独立，不共存于正常检索流程；避免主内容布局跳动）；`goto` 失败/中止仅在浮层仍展开时提示，重新展开搜索会清空旧错误。键盘用户可用页面开头聚焦时出现的「跳到主要内容」跳过顶栏直达主内容，回车后落点不会被顶部 sticky 顶栏遮挡（主内容滚动边距按实测顶栏高度动态设置，兜底 `5rem`）；Tab 顺序依次经过 skip link、品牌链接、全部 8 个导航链接、检索按钮、主题切换与账号操作且焦点可见。
 
 角色与权限（`effective_role`）：
 
@@ -533,36 +533,16 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
 - 目标浏览器为现代常青版 Chromium/Chrome/Edge/Firefox/Safari；CI 与浏览器 E2E 使用
   Playwright Chromium 1.66.0 在真实 `sentinel serve` 上验证（登录/告警/总览/
   设置/角色/开放模式），不包含 IE 或旧版浏览器。
-- **主题**：全站支持深色（默认）与浅色两套主题，顶栏右侧与登录页右上角可切换，
-  选择保存在 `localStorage['sentinel.theme.v1']`；浅色保留原监听栅格外观，深色
-  为甲板/终端仪表风格。打印时页面 token 与图表调色板都回落浅色（通过
-  `initPrintTheme`/`chartThemeStore` 跟随打印媒体；打印调色板已有单测，但 Linux
-  系统打印/PDF 与真实打印机未做端到端人工验证）。`prefers-reduced-motion` 下
-  CSS 动画降级且 ECharts 强制关闭动画；`prefers-contrast: more` 增强次要文字
-  对比度（CSS 规则，无自动单测）。主题切换对所有页面生效，包括图表（ECharts
-  色板随主题重绘）。
+- **主题**：全站支持深色（默认）与浅色两套主题，顶部栏右侧区与登录页右上角可切换（顶栏切换按钮在窄屏 `sm` 以下只显图标，保留 `aria-label`/`title`/`aria-pressed`；登录页切换按钮在所有宽度保留「深色/浅色」文字），选择保存在 `localStorage['sentinel.theme.v1']`；浅色保留原监听栅格外观且**顶栏随主题变为浅色**（`topbar #f8fafc` 等浅色 token，深色主题顶栏为 `#08111a` 深色），深色为甲板/终端仪表风格；首屏 `theme-color` 为浅色 `#F8FAFC` / 深色 `#071019`。打印时页面 token 与图表调色板都回落浅色（通过 `initPrintTheme`/`chartThemeStore` 跟随打印媒体；打印调色板已有单测，但 Linux 系统打印/PDF 与真实打印机未做端到端人工验证）。`prefers-reduced-motion` 下 CSS 动画降级且 ECharts 强制关闭动画；`prefers-contrast: more` 增强次要文字对比度（CSS 规则，无自动单测）。主题切换对所有页面生效，包括顶栏与图表（ECharts 色板随主题重绘）。
 - 页面无横向滚动：已在 1920×1080、1440×900、1366×768、1080×1080、720×900
   五种视口验证 `/alerts`、`/dashboard`、`/settings`、`/rules`、`/assets`、
   `/sensor`。总览/驾驶舱 KPI 网格在 1440/1920 四块一排、1366/1080 为 2×2、
   720 单列；总览模块在 720 单列堆叠，表格类宽内容仅容器内横向滚动、不撑破页面；
-  窄屏表格降级为多行标签卡片。顶部导航位于 sticky 顶栏第二行，8 项横向排列：
-  当前页底部 2px 信号条高亮（`aria-current="page"`），窄屏时在导航行容器内
-  横向滚动，不折行、不遮挡内容、不产生页面级横向溢出（无汉堡折叠菜单，入口
-  始终可见）。`top-nav.spec.ts`（5 个用例）覆盖桌面唯一主导航、8 项顺序/href、
-  `aria-current` 切换与品牌链接回 `/dashboard`，1920/1440/1080/720 视口无页面
-  级横向溢出、720 与 320×640 窄视口中「设置」位于导航可视范围内并可点击（320
-  显式断言导航行溢出且可横向滚动），Tab 经过
-  全部 8 个导航链接且焦点可见，skip link「跳到主要内容」→ `#main-content`
-  （Enter 后落点不被 sticky header 遮挡，主内容按实测 header 高度写 inline
-  `scroll-margin-top`，兜底 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]`），以及
-  顶栏既有元素在 1440/720/320×640 两种模式的断言（320 已登录跑完整 skip-link
-  流程；320 显式断言导航行 `scrollWidth > clientWidth` 且可滚到 `scrollLeft > 0`，
-  「设置」落在导航边界内并点击）；`responsive.spec.ts` 继续覆盖五视口六页面与
-  KPI 网格。1280 宽、部分窄屏组合与打印/PDF 输出未做人工复核。
+  窄屏表格降级为多行标签卡片。顶部导航与品牌、检索/主题/账号同处单行 sticky 顶栏（不再分两行），8 项横向排列：当前页底部 2px 信号条高亮（`aria-current="page"`），窄屏时在导航容器内横向滚动，不折行、不遮挡内容、不产生页面级横向溢出（320×640 下也已验证无页面级溢出，无汉堡折叠菜单，入口始终可见）。单行顶栏契约由 Vitest `appshell-topbar.test.ts` 覆盖；`top-nav.spec.ts` 覆盖桌面唯一主导航、8 项顺序/href、`aria-current` 切换与品牌链接回 `/dashboard`、1920/1440/1080/720 视口无页面级横向溢出、1440/1080 控件同行与完整导航、1080×1080 认证态完整导航/角色 badge/右侧控件同行不滚动、窄视口「设置」可滚到并点击、320×640 认证态页面无横向溢出、Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（Enter 后落点不被 sticky header 遮挡，主内容按实测 header 高度写 inline `scroll-margin-top`，兜底 `scroll-mt-20`）；E2E 由 `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）、`theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标动画/过渡结束（不受页面骨架 `animate-pulse` 影响）且登录页 320 保留文字标签）与新增 `topbar-search.spec.ts`（8 个用例：默认收起、1440/720/640/320 展开聚焦与浮层在视口内、Esc 仅在焦点位于浮层/触发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未阻止的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关闭、有效查询跳转且触发按钮重新获得焦点、非法输入错误提示且正常检索流程页面仅一处 `role=alert`（`logoutError` 横幅独立）、错误态关闭后重新展开无残留提示、路由/历史后浮层关闭）覆盖，spec 共 15 个（含 #21 的 `rule-source-labels.spec.ts` 与本次 `topbar-search.spec.ts`）。合并 #21 后复测：Vitest 56 个测试文件 / 642 个用例全部通过，Playwright E2E 43 passed（约 1.5m，含 `rule-source-labels.spec.ts` 2 个用例），`scripts/ci.sh web openapi`、`TZ=America/New_York pnpm -C web test`、`pnpm -C web build` 与 `scripts/ci.sh e2e` 均退出码 0（`embed` 仅在合并前单行顶栏分支复测退出码 0）。已知未覆盖：角色不一致（`effective_role !== role`）的种子账号 E2E 未做；Firefox/Windows 经典滚动条环境未实测；Escape 与告警抽屉/对话框同时在焦点的组合场景仍无专门 E2E（已用 window 冒泡探针验证焦点移出浮层时页面级监听收到未阻止的 Escape）。`responsive.spec.ts` 继续覆盖五视口六页面与 KPI 网格。1280 宽、部分窄屏组合与打印/PDF 输出未做人工复核。
 - 页面使用 Tailwind + SvelteKit 静态产物；图表在进入总览或包含图表的页面时动态
   加载 ECharts（首次加载可能稍慢，体积约 >500 kB 提示，见 `KNOWN_ISSUES.md`）。
 - 浏览器端测试目前为 Vitest（node 环境）覆盖纯函数/请求逻辑 + Playwright 浏览器
-  E2E；没有 DOM 组件级单元测试（见 `KNOWN_ISSUES.md`）。
+  E2E；没有 DOM 组件级单元测试（`appshell-topbar.test.ts` 为读取 Svelte 源码的布局/契约结构断言，见 `KNOWN_ISSUES.md`）。
 
 ## 9. 服务控制按钮与 NTP 控制（仅管理员）
 

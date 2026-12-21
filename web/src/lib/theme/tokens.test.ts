@@ -150,15 +150,15 @@ const SEMANTIC_TOKENS = [
 ];
 
 describe('app.css theme tokens', () => {
-	it('keeps the existing light palette unchanged and adds the new semantic tokens', () => {
+	it('keeps the light palette tokens (including the light topbar) aligned with app.css', () => {
 		const expectedLight: Record<string, string> = {
-			topbar: '#0b1219',
-			'topbar-line': '#24313e',
-			'topbar-ink': '#f1f5f9',
-			'topbar-muted': '#9fb0be',
-			'topbar-accent': '#34d399',
-			'topbar-field': '#0f1a24',
-			'topbar-field-line': '#556a80',
+			topbar: '#f8fafc',
+			'topbar-line': '#cbd6e0',
+			'topbar-ink': '#0c1720',
+			'topbar-muted': '#4b5c69',
+			'topbar-accent': '#0b6e4f',
+			'topbar-field': '#ffffff',
+			'topbar-field-line': '#7b8b9a',
 			brand: '#149d66',
 			'brand-ink': '#07130d',
 			canvas: '#eef2f6',
@@ -240,6 +240,22 @@ describe('app.css theme tokens', () => {
 		};
 		for (const [name, value] of Object.entries(expectedLight)) {
 			expect(color(lightTokens, name), `light --color-${name}`).toBe(value);
+		}
+	});
+
+	it('keeps the dark topbar palette tokens aligned with app.css', () => {
+		const expectedDarkTopbar: Record<string, string> = {
+			topbar: '#08111a',
+			'topbar-line': '#1c3142',
+			'topbar-ink': '#f1f5f9',
+			'topbar-muted': '#9fb0be',
+			'topbar-accent': '#3bf0b0',
+			'topbar-field': '#0b1723',
+			'topbar-field-line': '#54738a'
+		};
+		for (const [name, value] of Object.entries(expectedDarkTopbar)) {
+			expect(color(darkOverrides, name), `dark override --color-${name}`).toBe(value);
+			expect(color(darkTokens, name), `dark --color-${name}`).toBe(value);
 		}
 	});
 
@@ -376,8 +392,9 @@ describe('WCAG contrast in both themes', () => {
 				}
 			});
 
-			it('keeps the topbar control border visible on the topbar field', () => {
+			it('keeps the topbar control border visible on the topbar field and topbar', () => {
 				expect(ratio(tokens, 'topbar-field-line', 'topbar-field')).toBeGreaterThanOrEqual(3);
+				expect(ratio(tokens, 'topbar-field-line', 'topbar')).toBeGreaterThanOrEqual(3);
 			});
 
 			it('keeps filled buttons and semantic status text readable', () => {
@@ -441,9 +458,20 @@ describe('WCAG contrast in both themes', () => {
 				for (const ink of ['topbar-ink', 'topbar-muted', 'topbar-accent']) {
 					expect(ratio(tokens, ink, 'topbar')).toBeGreaterThanOrEqual(4.5);
 				}
+				for (const ink of ['topbar-ink', 'topbar-muted']) {
+					expect(ratio(tokens, ink, 'topbar-field')).toBeGreaterThanOrEqual(4.5);
+				}
+				// Focus ring and focused input border use topbar-accent on topbar-field.
+				expect(ratio(tokens, 'topbar-accent', 'topbar-field')).toBeGreaterThanOrEqual(4.5);
 			});
 		});
 	}
+
+	it('keeps the light topbar surface light and distinct from the dark topbar', () => {
+		expect(contrastRatio(color(lightTokens, 'topbar'), '#000000')).toBeGreaterThan(10);
+		expect(color(lightTokens, 'topbar')).not.toBe(color(darkTokens, 'topbar'));
+		expect(contrastRatio(color(darkTokens, 'topbar'), '#ffffff')).toBeGreaterThan(10);
+	});
 
 	it('keeps dark-only surface-2 and terminal boundary visible; topbar-line is decorative', () => {
 		expect(ratio(darkTokens, 'ink-4', 'surface-2')).toBeGreaterThanOrEqual(4.5);
@@ -451,7 +479,7 @@ describe('WCAG contrast in both themes', () => {
 		expect(ratio(darkTokens, 'term-line', 'term-bg')).toBeGreaterThanOrEqual(3);
 		// topbar-line only separates the topbar from the page; interactive topbar
 		// controls use topbar-field-line (asserted at 3:1 per theme above).
-		expect(color(lightTokens, 'topbar-line')).toBe('#24313e');
+		expect(color(lightTokens, 'topbar-line')).toBe('#cbd6e0');
 	});
 });
 
@@ -460,7 +488,7 @@ describe('app.html pre-paint theme script', () => {
 		expect(appHtml).toContain('<html lang="zh-CN" data-theme="dark">');
 		expect(appHtml).toContain('<meta name="theme-color" content="#071019" />');
 		expect(appHtml).toContain("localStorage.getItem('sentinel.theme.v1') === 'light'");
-		expect(appHtml).toContain("theme === 'light' ? '#0B1219' : '#071019'");
+		expect(appHtml).toContain("theme === 'light' ? '#F8FAFC' : '#071019'");
 		expect(appHtml).toContain('try {');
 		expect(appHtml).toContain('catch (e) {}');
 		const themeColorIndex = appHtml.indexOf('name="theme-color"');

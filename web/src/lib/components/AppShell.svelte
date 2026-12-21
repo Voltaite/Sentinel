@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
+	import { tick } from 'svelte';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 
@@ -17,8 +18,12 @@
 	let searchInput = $state('');
 	let searchError = $state<string | null>(null);
 	let searching = $state(false);
-	// Sticky header can wrap to more rows on narrow viewports; measure it live
-	// so the skip-link scroll margin always clears the real header height.
+	let searchOpen = $state(false);
+	let searchTrigger: HTMLButtonElement | undefined = $state();
+	let searchPanel: HTMLDivElement | undefined = $state();
+	let searchInputEl: HTMLInputElement | undefined = $state();
+	// Single-row sticky header: measure it live so the skip-link scroll margin
+	// always clears the real header height.
 	let headerHeight = $state(0);
 
 	const navIcons: Record<NavHref, string> = {
@@ -48,13 +53,74 @@
 		// The route path is resolved above; only the query string is dynamic.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
 		void goto(target)
+			.then(() => {
+				searchOpen = false;
+				searchTrigger?.focus();
+			})
 			.catch(() => {
-				searchError = '页面跳转失败，请重试';
+				if (searchOpen) searchError = '页面跳转失败，请重试';
 			})
 			.finally(() => {
 				searching = false;
 			});
 	}
+
+	async function toggleSearch(): Promise<void> {
+		if (searchOpen) {
+			closeSearch(true);
+			return;
+		}
+		searchOpen = true;
+		searchError = null;
+		await tick();
+		searchInputEl?.focus();
+		searchInputEl?.select();
+	}
+
+	function closeSearch(returnFocus: boolean): void {
+		searchOpen = false;
+		searchError = null;
+		if (returnFocus) searchTrigger?.focus();
+	}
+
+	afterNavigate(() => {
+		if (searchOpen) closeSearch(false);
+	});
+
+	function handleSearchPointerDown(event: PointerEvent): void {
+		const target = event.target;
+		if (!(target instanceof Node)) return;
+		if (searchPanel?.contains(target)) return;
+		if (searchTrigger?.contains(target)) return;
+		closeSearch(false);
+	}
+
+	function handleSearchKeydown(event: KeyboardEvent): void {
+		if (event.key !== 'Escape' || !searchOpen) return;
+		if (event.isComposing || event.defaultPrevented) return;
+		const active = document.activeElement;
+		const focusInsidePanel = active instanceof Node && (searchPanel?.contains(active) ?? false);
+		const focusOnTrigger = active === searchTrigger;
+		if (focusInsidePanel || focusOnTrigger) {
+			event.preventDefault();
+			event.stopPropagation();
+			closeSearch(true);
+			return;
+		}
+		// Focus is elsewhere: collapse the overlay without claiming Escape, so
+		// alerts/drawers/dialogs on the page still handle it.
+		closeSearch(false);
+	}
+
+	$effect(() => {
+		if (!searchOpen) return;
+		document.addEventListener('pointerdown', handleSearchPointerDown, true);
+		window.addEventListener('keydown', handleSearchKeydown, true);
+		return () => {
+			document.removeEventListener('pointerdown', handleSearchPointerDown, true);
+			window.removeEventListener('keydown', handleSearchKeydown, true);
+		};
+	});
 
 	const roleLabels: Record<Role, string> = {
 		admin: '管理员',
@@ -92,9 +158,10 @@
 		class="sticky top-0 z-30 border-b border-topbar-line bg-topbar"
 		bind:clientHeight={headerHeight}
 	>
-		<div class="flex min-h-14 flex-wrap items-center gap-2 px-3 py-2 sm:gap-3 sm:px-4">
+		<div class="flex min-h-14 items-center gap-1.5 px-2 sm:gap-3 sm:px-4">
 			<a
 				href={resolve('/dashboard')}
+				aria-label="SENTINEL 总览"
 				class="flex shrink-0 items-center gap-2 rounded-none text-topbar-ink focus-visible:outline-topbar-accent"
 			>
 				<svg
@@ -113,83 +180,64 @@
 						stroke-width="2.5"
 					/>
 				</svg>
-				<span class="flex flex-col leading-tight">
+				<span class="hidden flex-col leading-tight md:flex">
 					<span class="text-[13px] font-semibold tracking-[0.08em] text-topbar-ink">SENTINEL</span>
-					<span class="hidden text-[11px] text-topbar-muted lg:block">被动网络 IDS · 监听台</span>
+					<span class="hidden text-[11px] text-topbar-muted wide:block">被动网络 IDS · 监听台</span>
 				</span>
 			</a>
 
-			<form
-				class="order-3 flex min-w-0 basis-full items-center gap-1.5 sm:order-none sm:flex-1 sm:basis-auto lg:mx-auto lg:max-w-md"
-				role="search"
-				onsubmit={handleSearchSubmit}
+			<nav
+				class="flex h-14 min-w-0 flex-1 items-stretch gap-1 overflow-x-auto"
+				aria-label="主导航"
 			>
-				<label class="sr-only" for="global-search">统一检索</label>
-				<input
-					id="global-search"
-					type="search"
-					class="h-9 min-w-0 flex-1 rounded-none border border-topbar-field-line bg-topbar-field px-2 text-[13px] text-topbar-ink placeholder:text-topbar-muted focus:border-topbar-accent focus-visible:border-topbar-accent focus-visible:outline-topbar-accent"
-					placeholder="统一检索：IP / 端口 / 域名 / IP 端口 / IP>端口 / IP:端口"
-					title="支持 IP、端口、域名、IP 端口、IP>端口（如 10.0.0.1>443）、IP:端口（如 10.0.0.1:443）"
-					autocomplete="off"
-					value={searchInput}
-					oninput={(event) => {
-						searchInput = event.currentTarget.value;
-						if (searchError) searchError = null;
-					}}
-				/>
-				<button
-					type="submit"
-					class="btn btn-primary btn-md shrink-0 focus-visible:outline-topbar-accent"
-					disabled={searching}
-				>
-					{searching ? '跳转中…' : '检索'}
-				</button>
-			</form>
-
-			<div class="ml-auto flex min-w-0 items-center gap-2">
-				<ThemeToggle variant="topbar" />
-				{#if $sessionStore.user}
-					{#if $sessionStore.user.auth === 'anonymous'}
-						<span class="badge border-topbar-line bg-transparent text-topbar-muted">
-							开放模式 · 匿名
-						</span>
-					{:else}
-						<span class="hidden max-w-32 truncate text-xs font-medium text-topbar-ink sm:inline">
-							{$sessionStore.user.username}
-						</span>
-						<span class="badge border-topbar-line bg-topbar-line/40 text-topbar-ink">
-							{roleLabels[$sessionStore.user.effective_role]}
-						</span>
-						{#if $sessionStore.user.effective_role !== $sessionStore.user.role}
-							<span class="hidden text-[11px] text-topbar-muted md:inline">
-								账号角色 {roleLabels[$sessionStore.user.role]}
+				{#each navItems as item (item.href)}
+					{@const active = isNavActive(page.url.pathname, item.href)}
+					<a
+						href={resolve(item.href)}
+						aria-current={active ? 'page' : undefined}
+						class="flex shrink-0 items-center gap-1.5 border-b-2 px-2 text-[13px] whitespace-nowrap transition-colors focus-visible:outline-topbar-accent focus-visible:-outline-offset-2 sm:px-2.5 {active
+							? 'border-topbar-accent bg-topbar-line/40 font-semibold text-topbar-ink'
+							: 'border-transparent text-topbar-muted hover:bg-topbar-line/30 hover:text-topbar-ink'}"
+					>
+						<svg
+							width="16"
+							height="16"
+							viewBox="0 0 16 16"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.5"
+							stroke-linecap="square"
+							stroke-linejoin="miter"
+							aria-hidden="true"
+							focusable="false"
+							class="hidden h-4 w-4 shrink-0 wide:block"
+						>
+							<path d={navIcons[item.href]} />
+						</svg>
+						<span>{item.label}</span>
+						{#if item.pending}
+							<span
+								class="rounded-none border border-topbar-line bg-topbar-field px-1.5 py-0.5 text-[11px] leading-none text-topbar-muted"
+							>
+								建设中
 							</span>
 						{/if}
-						<button
-							type="button"
-							class="btn btn-ghost btn-sm text-topbar-muted hover:bg-topbar-line/40 hover:text-topbar-ink focus-visible:outline-topbar-accent"
-							onclick={() => void handleLogout()}
-							disabled={loggingOut}
-						>
-							{loggingOut ? '退出中…' : '退出登录'}
-						</button>
-					{/if}
-				{/if}
-			</div>
-		</div>
-		<nav
-			class="flex min-w-0 items-stretch gap-1 overflow-x-auto border-t border-topbar-line px-2 sm:px-3"
-			aria-label="主导航"
-		>
-			{#each navItems as item (item.href)}
-				{@const active = isNavActive(page.url.pathname, item.href)}
-				<a
-					href={resolve(item.href)}
-					aria-current={active ? 'page' : undefined}
-					class="flex h-10 shrink-0 items-center gap-1.5 border-b-2 px-2.5 text-[13px] whitespace-nowrap transition-colors focus-visible:outline-topbar-accent focus-visible:-outline-offset-2 {active
-						? 'border-topbar-accent bg-topbar-line/40 font-semibold text-topbar-ink'
-						: 'border-transparent text-topbar-muted hover:bg-topbar-line/30 hover:text-topbar-ink'}"
+					</a>
+				{/each}
+			</nav>
+
+			<div class="flex shrink-0 items-center gap-1 sm:gap-2">
+				<button
+					type="button"
+					bind:this={searchTrigger}
+					class="inline-flex h-8 w-8 shrink-0 items-center justify-center border bg-topbar-field text-topbar-ink hover:border-topbar-accent hover:bg-topbar-line/40 focus-visible:outline-topbar-accent {searchOpen
+						? 'border-topbar-accent bg-topbar-line/40'
+						: 'border-topbar-field-line'}"
+					aria-label="统一检索"
+					title="统一检索"
+					aria-expanded={searchOpen}
+					aria-controls={searchOpen ? 'global-search-panel' : undefined}
+					onclick={() => void toggleSearch()}
 				>
 					<svg
 						width="16"
@@ -204,36 +252,120 @@
 						focusable="false"
 						class="h-4 w-4 shrink-0"
 					>
-						<path d={navIcons[item.href]} />
+						<circle cx="7" cy="7" r="4.5" />
+						<path d="m10.5 10.5 4 4" />
 					</svg>
-					<span>{item.label}</span>
-					{#if item.pending}
-						<span
-							class="rounded-none border border-topbar-line bg-topbar-field px-1.5 py-0.5 text-[11px] leading-none text-topbar-muted"
-						>
-							建设中
+				</button>
+				<ThemeToggle variant="topbar" />
+				{#if $sessionStore.user}
+					{#if $sessionStore.user.auth === 'anonymous'}
+						<span class="badge border-topbar-line bg-transparent text-topbar-muted">
+							开放模式 · 匿名
 						</span>
+					{:else}
+						<span
+							class="hidden max-w-24 truncate text-xs font-medium text-topbar-ink sm:inline xl:max-w-32"
+						>
+							{$sessionStore.user.username}
+						</span>
+						<span class="badge border-topbar-line bg-topbar-line/40 text-topbar-ink">
+							{roleLabels[$sessionStore.user.effective_role]}
+						</span>
+						{#if $sessionStore.user.effective_role !== $sessionStore.user.role}
+							<span class="hidden text-[11px] text-topbar-muted wide:inline">
+								账号角色 {roleLabels[$sessionStore.user.role]}
+							</span>
+						{/if}
+						<button
+							type="button"
+							class="btn btn-ghost btn-sm px-2 text-topbar-muted hover:bg-topbar-line/40 hover:text-topbar-ink focus-visible:outline-topbar-accent"
+							onclick={() => void handleLogout()}
+							disabled={loggingOut}
+						>
+							{loggingOut ? '退出中…' : '退出登录'}
+						</button>
 					{/if}
-				</a>
-			{/each}
-		</nav>
-	</header>
-
-	{#if searchError}
-		<div
-			class="flex flex-wrap items-center justify-between gap-2 border-b border-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-1.5 text-[12px] text-warn sm:px-4"
-			role="alert"
-		>
-			<span class="min-w-0 break-words">{searchError}</span>
-			<button
-				type="button"
-				class="btn btn-sm btn-ghost shrink-0"
-				onclick={() => (searchError = null)}
-			>
-				关闭
-			</button>
+				{/if}
+			</div>
 		</div>
-	{/if}
+
+		{#if searchOpen}
+			<div
+				class="absolute inset-x-2 top-full z-40 mt-1 border border-topbar-field-line bg-topbar p-2 sm:inset-x-auto sm:right-4 sm:w-[28rem] sm:p-2.5"
+				bind:this={searchPanel}
+			>
+				<form
+					id="global-search-panel"
+					role="search"
+					aria-label="统一检索"
+					class="flex flex-col gap-2"
+					onsubmit={handleSearchSubmit}
+				>
+					<div class="flex items-center gap-1.5">
+						<label class="sr-only" for="global-search">统一检索</label>
+						<input
+							bind:this={searchInputEl}
+							id="global-search"
+							type="search"
+							class="h-9 min-w-0 flex-1 rounded-none border border-topbar-field-line bg-topbar-field px-2 text-[13px] text-topbar-ink placeholder:text-topbar-muted focus:border-topbar-accent focus-visible:border-topbar-accent focus-visible:outline-topbar-accent"
+							placeholder="统一检索：IP / 端口 / 域名 / IP 端口 / IP>端口 / IP:端口"
+							title="支持 IP、端口、域名、IP 端口、IP>端口（如 10.0.0.1>443）、IP:端口（如 10.0.0.1:443）"
+							autocomplete="off"
+							value={searchInput}
+							oninput={(event) => {
+								searchInput = event.currentTarget.value;
+								if (searchError) searchError = null;
+							}}
+						/>
+						<button
+							type="submit"
+							class="btn btn-primary btn-md shrink-0 focus-visible:outline-topbar-accent"
+							disabled={searching}
+						>
+							{searching ? '跳转中…' : '检索'}
+						</button>
+						<button
+							type="button"
+							class="inline-flex h-8 w-8 shrink-0 items-center justify-center border border-topbar-field-line bg-topbar-field text-topbar-ink hover:border-topbar-accent hover:bg-topbar-line/40 focus-visible:outline-topbar-accent"
+							aria-label="关闭检索"
+							title="关闭检索"
+							onclick={() => closeSearch(true)}
+						>
+							<svg
+								width="14"
+								height="14"
+								viewBox="0 0 16 16"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="1.5"
+								stroke-linecap="square"
+								aria-hidden="true"
+								focusable="false"
+								class="h-3.5 w-3.5 shrink-0"
+							>
+								<path d="m3.5 3.5 9 9M12.5 3.5l-9 9" />
+							</svg>
+						</button>
+					</div>
+					{#if searchError}
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-1.5 text-[12px] text-warn"
+							role="alert"
+						>
+							<span class="min-w-0 break-words">{searchError}</span>
+							<button
+								type="button"
+								class="btn btn-sm btn-ghost shrink-0"
+								onclick={() => (searchError = null)}
+							>
+								关闭
+							</button>
+						</div>
+					{/if}
+				</form>
+			</div>
+		{/if}
+	</header>
 
 	{#if logoutError}
 		<div
@@ -250,7 +382,7 @@
 	<main
 		id="main-content"
 		tabindex="-1"
-		class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6"
+		class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-20 p-3 sm:p-4 lg:p-6"
 		style={headerHeight > 0
 			? `scroll-margin-top: ${Math.ceil(headerHeight) + 16}px`
 			: undefined}

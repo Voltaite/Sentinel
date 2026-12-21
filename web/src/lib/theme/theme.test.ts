@@ -71,9 +71,9 @@ describe('theme constants and pure helpers', () => {
 	it('defaults to dark and uses the project storage key', () => {
 		expect(DEFAULT_THEME).toBe('dark');
 		expect(THEME_STORAGE_KEY).toBe('sentinel.theme.v1');
-		expect(THEME_COLORS).toEqual({ dark: '#071019', light: '#0B1219' });
+		expect(THEME_COLORS).toEqual({ dark: '#071019', light: '#F8FAFC' });
 		expect(themeColor('dark')).toBe('#071019');
-		expect(themeColor('light')).toBe('#0B1219');
+		expect(themeColor('light')).toBe('#F8FAFC');
 	});
 
 	it('normalizes valid and invalid values to the dark default', () => {
@@ -140,7 +140,7 @@ describe('applyTheme', () => {
 		const { doc, root, meta } = fakeDocument();
 		expect(applyTheme('light', doc)).toBe('light');
 		expect(root.get('data-theme')).toBe('light');
-		expect(meta.get('content')).toBe('#0B1219');
+		expect(meta.get('content')).toBe('#F8FAFC');
 
 		expect(applyTheme('dark', doc)).toBe('dark');
 		expect(root.get('data-theme')).toBe('dark');
@@ -171,7 +171,7 @@ describe('theme store actions', () => {
 		expect(initTheme({ storage, doc })).toBe('light');
 		expect(get(themeStore)).toBe('light');
 		expect(root.get('data-theme')).toBe('light');
-		expect(meta.get('content')).toBe('#0B1219');
+		expect(meta.get('content')).toBe('#F8FAFC');
 		expect(storage.data.get(THEME_STORAGE_KEY)).toBe('light');
 
 		const empty = memoryStorage();
@@ -189,7 +189,7 @@ describe('theme store actions', () => {
 		expect(get(themeStore)).toBe('light');
 		expect(storage.data.get(THEME_STORAGE_KEY)).toBe('light');
 		expect(root.get('data-theme')).toBe('light');
-		expect(meta.get('content')).toBe('#0B1219');
+		expect(meta.get('content')).toBe('#F8FAFC');
 
 		expect(toggleTheme({ storage, doc })).toBe('dark');
 		expect(get(themeStore)).toBe('dark');
@@ -215,7 +215,7 @@ describe('theme store actions', () => {
 		expect(syncThemeFromStorage('light', { storage, doc })).toBe('light');
 		expect(get(themeStore)).toBe('light');
 		expect(root.get('data-theme')).toBe('light');
-		expect(meta.get('content')).toBe('#0B1219');
+		expect(meta.get('content')).toBe('#F8FAFC');
 		expect(storage.data.size).toBe(0);
 
 		expect(syncThemeFromStorage(null, { storage, doc })).toBe('dark');
