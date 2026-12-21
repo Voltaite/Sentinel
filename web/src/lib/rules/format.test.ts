@@ -6,6 +6,7 @@ import {
 	ruleActionErrorMessage,
 	rulesReadOnlyReason,
 	shouldPollRules,
+	sourceDescription,
 	sourceFormatLabel,
 	sourceLicenseLabel,
 	sourceStatusMeta,
@@ -67,6 +68,33 @@ describe('rule status mapping', () => {
 		expect(sourceLicenseLabel('local')).toBe('本地自定义规则');
 		expect(sourceLicenseLabel('ipsum')).toBe('Unlicense（公共领域）');
 		expect(sourceLicenseLabel('custom')).toBe('未标注');
+	});
+
+	it('describes the default, optional and legacy sources and ignores unknown ones', () => {
+		expect(sourceDescription('et/open')).toContain('Emerging Threats');
+		expect(sourceDescription('et/open')).toContain('Suricata');
+		expect(sourceDescription('abuse.ch/sslbl-cert')).toContain('SSLBL');
+		expect(sourceDescription('abuse.ch/sslbl-cert')).toContain('证书');
+		expect(sourceDescription('abuse.ch/threatfox')).toContain('ThreatFox');
+		expect(sourceDescription('abuse.ch/threatfox')).toContain('恶意软件');
+		expect(sourceDescription('abuse.ch/threatfox')).toContain('IOC');
+		expect(sourceDescription('abuse.ch/threatfox')).toContain('URL');
+		expect(sourceDescription('abuse.ch/urlhaus')).toContain('URLhaus');
+		expect(sourceDescription('abuse.ch/urlhaus')).toContain('URL');
+		expect(sourceDescription('abuse.ch/urlhaus')).toContain('HTTP');
+
+		expect(sourceDescription('ipsum')).toContain('IPsum');
+		expect(sourceDescription('ipsum')).toContain('ip-list');
+		expect(sourceDescription('local')).toContain('本地');
+		expect(sourceDescription('abuse.ch/feodotracker')).toContain('Feodo');
+		expect(sourceDescription('abuse.ch/feodotracker')).toContain('历史兼容');
+		expect(sourceDescription('abuse.ch/sslbl-ja3')).toContain('JA3');
+		expect(sourceDescription('abuse.ch/sslbl-ja3')).toContain('历史兼容');
+
+		expect(sourceDescription('e2e-rules')).toBeNull();
+		expect(sourceDescription('foo')).toBeNull();
+		expect(sourceDescription('abuse.ch/other')).toBeNull();
+		expect(sourceDescription('')).toBeNull();
 	});
 
 	it('maps configured source formats to labels and passes unknown values through', () => {

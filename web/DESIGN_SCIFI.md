@@ -550,7 +550,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
 - 页头/分节标题按全站层级；3 个 tab 改蓝字 + 2px 蓝底线（当前项），未选灰字。
 - 概览 4 卡：`.panel` 方角，去掉 `rounded-md`，指标数字 mono；状态 badge 用 ok/warn/danger tint 方角。
 - 操作区：保留「仅检查（check=true，只读计算差异）」与「强制更新（force=true，跳过最小规则比例检查）」两个 checkbox 选项（不是独立按钮）；更新按钮仍为方角主操作绿（文案随选项变为 `更新规则/仅检查规则/强制更新规则`）；「回滚到上一版本…」保留 `btn-danger` 危险语义（不得写成白底次按钮），两步确认的回滚确认对话框方角 + `shadow-dialog` + overlay，确认按钮用实心 `bg-danger text-on-primary hover:bg-danger-hover`；保留 alertdialog 语义与焦点行为。
-- **RuleSourcesPanel**：按实际实现只是只读规则源状态展示（无表单/Auth-Key、无具名 `role="list"` 规则源列表）；`section.panel` 方角，表头 32px `bg-sunken`，源 URL 用 mono 并允许换行/截断不撑宽；状态 badge 方角，保留源列表展示与现有文本/data-testid，不改结构；注意与另一会话并行改规则源时先 rebase，只重放样式。
+- **RuleSourcesPanel**：按实际实现只是只读规则源状态展示（无表单/Auth-Key、无具名 `role="list"` 规则源列表）；`section.panel` 方角，表头 32px `bg-sunken`，源 URL 用 mono 并允许换行/截断不撑宽；状态 badge 方角，保留源列表展示与现有文本/data-testid，不改结构；源名下方可有一行按源名映射的简短中文说明（`text-[11px] leading-snug text-ink-3 break-words`，未知源不显示），不改 grid 列模板；注意与另一会话并行改规则源时先 rebase，只重放样式。
 - **Auth-Key 实际归属**：`role="list"` 名「规则源列表」、Auth-Key 输入（`type=password`、`autocomplete="new-password"`、`aria-label`、`aria-describedby`、错误提示与清除勾选）位于 `web/src/lib/components/settings/SettingsForm.svelte:440-545`（输入与错误提示 440-515，清除勾选 518-545；规则源 URL 只读，Auth-Key 为空值不回显而不是回显掩码 value），E2E 见 `web/e2e/flows.ts:60-74`；草图在 `group-rules`（设置-规则调度分组）展示；保留要求见 5.9 的 SettingsForm，不要误写进 RuleSourcesPanel。
 - **RuleEffectivenessPanel**：筛选分段按钮/输入方角；verdict badge 方角，保留 `verdictMeta().className` 中含 `ink` 的语义类（例如 `text-ink`/`text-ink-3`，不要改成仅颜色类导致单测失配）；迷你趋势柱改方角（去掉圆角），柱色使用 `chart-1`/`chart-trend`（`#2E7D5B`），轴/标签 mono，悬停信息保持可读；面板 `.panel` 方角。
 - **RuleVersionsPanel**：版本列表/详情用 1px 分隔、状态 badge 方角；diff 的 +/- 行保持浅色 tint（新增 `ok-bg`、删除 `danger-bg`、note `warn-bg`、header `sunken` 粗体，未变/上下文行白底正常字），版本原始规则文本/diff 若当前/后续有接口，放在 `.term-block` 中（可选，不强制新增数据接口）；无原始文本时保持浅色 diff 卡片。
@@ -703,7 +703,7 @@ LED 圆点仅作辅助提示：所有告警级别、处置状态和健康状态�
   - 筛选视图 URL 显式带 `from/to` 时，页头不再显示窗口分段控件，需要移除「时间范围」chip 才能回到预设窗口切换；总览趋势的未知级别不单独堆叠（仅总数与本注说明）。
   - 流量协议最多 12 条但 `chartPalette.eventType` 仅 10 色，第 11/12 条循环复用第 1/2 色（不影响文本/计数区分；如需唯一色需扩展色板 token）。
   - 真实浏览器打印预览/PDF 的 `beforeprint` 到 ECharts 重绘时序、Linux 打印/PDF 与真实打印机未做人工端到端验证（打印调色板与 motion 只有单测与 CSS `@media screen` 回落）。
-  - 显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、`prefers-reduced-motion` 下 ECharts 重绘无专门 E2E（由单测/静态覆盖）；现有 responsive E2E 为 1920/1440/1366/1080/720 五视口六页面无横向溢出 + KPI 网格断言；顶部导航另由 `top-nav.spec.ts`（5 个用例）覆盖 1920/1440/1080/720 视口、720 与 320×640 窄视口中「设置」位于导航可视范围内并可点击（320 显式断言导航行溢出且可横向滚动：`scrollWidth > clientWidth`/`scrollLeft > 0`，且「设置」在导航边界内）、导航顺序/`aria-current`/点击、Tab 经过全部 8 个导航链接、skip link hash/焦点与 `mainTop >= headerBottom - 2`/`scrollMarginTop >= headerHeight + 2` 断言、顶栏既有元素 1440/720/320 两种模式（含 320 已登录完整 skip-link 流程）（E2E spec 共 13 个）。
+  - 显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、`prefers-reduced-motion` 下 ECharts 重绘无专门 E2E（由单测/静态覆盖）；现有 responsive E2E 为 1920/1440/1366/1080/720 五视口六页面无横向溢出 + KPI 网格断言；顶部导航另由 `top-nav.spec.ts`（5 个用例）覆盖 1920/1440/1080/720 视口、720 与 320×640 窄视口中「设置」位于导航可视范围内并可点击（320 显式断言导航行溢出且可横向滚动：`scrollWidth > clientWidth`/`scrollLeft > 0`，且「设置」在导航边界内）、导航顺序/`aria-current`/点击、Tab 经过全部 8 个导航链接、skip link hash/焦点与 `mainTop >= headerBottom - 2`/`scrollMarginTop >= headerHeight + 2` 断言、顶栏既有元素 1440/720/320 两种模式（含 320 已登录完整 skip-link 流程）；规则源说明由 `rule-source-labels.spec.ts` 覆盖设置页/规则页四条默认源说明与 1920/720 深浅主题无溢出（E2E spec 共 14 个）。
   - 以上不把未验证项写成已验证，后续需要单独开变更。
 
 ### 8.2 风险与并行协作
