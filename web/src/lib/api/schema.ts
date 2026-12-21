@@ -4669,6 +4669,30 @@ export interface components {
             packets: number;
             /** @description Top 12 `(proto, app_proto)` groups by flow count. */
             protocols: components["schemas"]["ProtocolTrafficItem"][];
+            /**
+             * @description Flow count and byte time series, oldest bucket first, zero-filled.
+             *     Uses the same bucket grid and labels as `alerts.trend`.
+             */
+            trend: components["schemas"]["TrafficTrendPoint"][];
+        };
+        /** @description One point of the overview traffic trend. */
+        TrafficTrendPoint: {
+            /**
+             * @description Bucket label in UTC RFC 3339: the epoch-aligned bucket start shared
+             *     with `alerts.trend`, except the first incomplete bucket uses
+             *     `window.from` as its label.
+             */
+            bucket: string;
+            /**
+             * Format: int64
+             * @description Total bytes in both directions in the bucket.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Flow records in the bucket.
+             */
+            flows: number;
         };
         /** @description One point of the time trend. */
         TrendPoint: {

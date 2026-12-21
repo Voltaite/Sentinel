@@ -13477,7 +13477,8 @@
           "flows",
           "bytes",
           "packets",
-          "protocols"
+          "protocols",
+          "trend"
         ],
         "properties": {
           "bytes": {
@@ -13504,6 +13505,40 @@
               "$ref": "#/components/schemas/ProtocolTrafficItem"
             },
             "description": "Top 12 `(proto, app_proto)` groups by flow count."
+          },
+          "trend": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TrafficTrendPoint"
+            },
+            "description": "Flow count and byte time series, oldest bucket first, zero-filled.\nUses the same bucket grid and labels as `alerts.trend`."
+          }
+        }
+      },
+      "TrafficTrendPoint": {
+        "type": "object",
+        "description": "One point of the overview traffic trend.",
+        "required": [
+          "bucket",
+          "flows",
+          "bytes"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "description": "Bucket label in UTC RFC 3339: the epoch-aligned bucket start shared\nwith `alerts.trend`, except the first incomplete bucket uses\n`window.from` as its label."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total bytes in both directions in the bucket.",
+            "minimum": 0
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flow records in the bucket.",
+            "minimum": 0
           }
         }
       },

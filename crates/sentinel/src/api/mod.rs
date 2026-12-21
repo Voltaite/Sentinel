@@ -954,6 +954,7 @@ impl Modify for SecurityAddon {
         overview::PortCountItem,
         overview::TrafficOverview,
         overview::ProtocolTrafficItem,
+        overview::TrafficTrendPoint,
         overview::EventsOverview,
         overview::EventTypeOverview,
         overview::EventValueCount,
@@ -1744,6 +1745,7 @@ mod tests {
             "PortCountItem",
             "TrafficOverview",
             "ProtocolTrafficItem",
+            "TrafficTrendPoint",
             "EventsOverview",
             "EventTypeOverview",
             "EventValueCount",
@@ -1801,6 +1803,59 @@ mod tests {
             &doc["components"]["schemas"]["OverviewTrendPoint"]["properties"]["severity_counts"];
         assert_eq!(severity_counts["type"], "array");
         assert_eq!(severity_counts["items"]["type"], "integer");
+        let traffic_overview_schema = &doc["components"]["schemas"]["TrafficOverview"];
+        let traffic_overview = &traffic_overview_schema["properties"];
+        for field in ["flows", "bytes", "packets", "protocols", "trend"] {
+            assert!(
+                traffic_overview.get(field).is_some(),
+                "TrafficOverview missing {field}"
+            );
+        }
+        let traffic_overview_required = traffic_overview_schema["required"]
+            .as_array()
+            .expect("TrafficOverview.required must be an array");
+        for field in ["flows", "bytes", "packets", "protocols", "trend"] {
+            assert!(
+                traffic_overview_required.iter().any(|entry| entry == field),
+                "TrafficOverview.required missing {field}"
+            );
+        }
+        let traffic_trend = &traffic_overview["trend"];
+        assert_eq!(
+            traffic_trend["type"], "array",
+            "TrafficOverview.trend must be an array"
+        );
+        assert_eq!(
+            traffic_trend["items"]["$ref"], "#/components/schemas/TrafficTrendPoint",
+            "TrafficOverview.trend items must reference TrafficTrendPoint"
+        );
+        let traffic_trend_point_schema = &doc["components"]["schemas"]["TrafficTrendPoint"];
+        let traffic_trend_point = &traffic_trend_point_schema["properties"];
+        for field in ["bucket", "flows", "bytes"] {
+            assert!(
+                traffic_trend_point.get(field).is_some(),
+                "TrafficTrendPoint missing {field}"
+            );
+        }
+        assert_eq!(traffic_trend_point["bucket"]["type"], "string");
+        assert_eq!(traffic_trend_point["flows"]["type"], "integer");
+        assert_eq!(traffic_trend_point["flows"]["format"], "int64");
+        assert_eq!(traffic_trend_point["bytes"]["type"], "integer");
+        assert_eq!(traffic_trend_point["bytes"]["format"], "int64");
+        let traffic_trend_required = traffic_trend_point_schema["required"]
+            .as_array()
+            .expect("TrafficTrendPoint.required must be an array");
+        assert_eq!(
+            traffic_trend_required.len(),
+            3,
+            "TrafficTrendPoint.required must list bucket, flows and bytes"
+        );
+        for field in ["bucket", "flows", "bytes"] {
+            assert!(
+                traffic_trend_required.iter().any(|entry| entry == field),
+                "TrafficTrendPoint.required missing {field}"
+            );
+        }
     }
 
     #[test]

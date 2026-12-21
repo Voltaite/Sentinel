@@ -843,7 +843,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段），本文件不预记
     通过数字。`DashboardFilterBar` 已删除；
     E2E 断言已更新（当时 10 个 spec，新增 `theme.spec.ts`；后续加入
-    `ntp-settings.spec.ts`、`overview-card-height.spec.ts` 与 `top-nav.spec.ts` 后当前 13 个；`auth-flow` 增加
+    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts` 与 `overview-timeline.spec.ts` 后当前 16 个；`auth-flow` 增加
     1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
     完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
     clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
@@ -864,7 +864,36 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     窗口 24h；趋势桶名义 1h=12/24h=24/7d=7，按 epoch 对齐可能为 13/25/8（与
     `/api/v1/dashboard` 同口径，首桶为部分桶）；筛选视图 URL 显式带 `from`/`to`
     时页头不显示窗口分段，需移除「时间范围」chip 才能切换预设；总览趋势中的
-    未知告警级别不单独堆叠（只计入总数并有文字注记）；
+    告警趋势图中未知告警级别不单独堆叠（只计入总数并有文字注记；页头时间分布条另以「其他级别」中性段展示，见下条）；
+  - 总览页头时间分布条（2026-12-20）：测试覆盖包括
+    `web/src/lib/overview/timeline.test.ts`（桶合并与部分桶裁剪、同网格重复点
+    累加、乱序排序、窗口外点过滤、6 位微秒 RFC3339、60 桶/400 刻度防御上限、
+    告警 22px/2px 与流量 6px/1px 缩放、未知级别 other 段（部分/全未知/
+    `count<sum`/重复+未知组合）、全零空态、1h/24h/7d 对齐刻度、7d UTC 日桶
+    显示北京时间 08:00、tooltip/`aria-label`/窗口汇总「时间分布（北京时间）：」）、
+    `web/src/lib/components/overview/layout.test.ts` 的时间条静态契约
+    （`data-testid`、根 `role="group"`/非 `aria-hidden`、SVG `aria-hidden`、
+    主题 token 含 `--color-ink-4`、tooltip `id`/`aria-describedby`/
+    `w-[min(18rem,100%)]`/`top-full`/`pointer-events-none`/`print:hidden`、
+    motion-reduce、总览/筛选传参），以及后端 `overview.rs` 单测与
+    `tests/overview.rs` ignored 真 ClickHouse 用例（`traffic.trend` 同网格、
+    零填充、对齐/非对齐桶、`[from, to)` 半开边界与按桶求和）。E2E 新增
+    `web/e2e/specs/overview-timeline.spec.ts`（8 个常规用例 + 1 个受
+    `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例），`web/e2e/specs/` 共 16 个
+    spec；隔离远端全量 `scripts/ci.sh e2e` Playwright 51 passed（约 1.9m；新增 8 +
+    既有 15 spec 43 无回归），`pnpm -C web lint`、`pnpm -C web build` 通过；8 张真实
+    截图已生成到 `/tmp/opencode/overview-timeline-bars/`（tooltip 图已目视确认
+    提示框在端点行下方、未遮挡端点；未逐张人工视觉审查）。仍存在的限制：
+    时间条只展示当前总览窗口（1h/24h/7d）内的分布，不支持缩放或与下方图表联动
+    选区间；7d 桶按 UTC 日对齐，桶边界在页面上显示为北京时间 08:00；筛选视图
+    不展示告警/流量分布（预设窗口只保留刻度与平基线，自定义 `from`/`to` 隐藏整条
+    时间轴）；「其他级别」在浅色主题下使用中性色 `--color-ink-4`，与 sev4
+    较接近，但 tooltip 与 `aria-label` 文案可区分；`scripts/ci.sh` 的
+    `clickhouse` 阶段在 `SENTINEL_TEST_CLICKHOUSE=1` 时同时运行
+    `clickhouse_migrate --ignored` 与 `overview --ignored`，也可用
+    `SENTINEL_TEST_CLICKHOUSE=1 … cargo test -p sentinel --test overview -- --ignored --nocapture`
+    单独执行；默认并行线程下既有 `clickhouse_migrate` 用例偶发超时，单线程或
+    重跑可通过；
   - `/api/v1/overview` 缓存与超时：三个固定 preset 槽互不驱逐；同一 preset 的并发 miss 共享一次 in-flight 装载，所有等待者收到同一结果（成功、错误或空结果都会共享一次）；装载结束即清除 in-flight，错误/空结果不持久缓存，下一次请求可重试；只有非空成功结果从装载完成时刻起缓存 30s。每个请求的 `query_timeout` 覆盖等待加加载全过程；发起请求被取消或超时时，守卫立即清除 in-flight 并以固定 503 `clickhouse is unavailable` 唤醒等待者（不挂起、不缓存）；不同 preset 的槽位独立、互不阻塞、互不驱逐。共享错误仍映射：503 固定文案，其它 500 `internal server error`（500 路径等待请求可能各自记录一次日志）。
     缓存仅在进程内，重启后清空、多实例不共享；开发服务器两个既有 `/var/lib/sentinel`
     权限环境失败保持记录（`backup::tests::force_cleanup_guard_rejects_dangerous_directories`
@@ -1181,7 +1210,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 12 个，新增 `ntp-settings.spec.ts` 与 `top-nav.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 16 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts` 与 `overview-timeline.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 

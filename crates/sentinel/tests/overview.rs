@@ -400,6 +400,62 @@ fn parse_ts(value: &serde_json::Value) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+fn expected_bucket_label(ts: DateTime<Utc>, from: DateTime<Utc>, bucket_seconds: u32) -> String {
+    let bucket_micros = i64::from(bucket_seconds) * 1_000_000;
+    let aligned = ts.timestamp_micros().div_euclid(bucket_micros) * bucket_micros;
+    let label_micros = aligned.max(from.timestamp_micros());
+    DateTime::<Utc>::from_timestamp_micros(label_micros)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+fn assert_same_trend_grid(
+    alerts: &[serde_json::Value],
+    traffic: &[serde_json::Value],
+    context: &str,
+) {
+    assert_eq!(traffic.len(), alerts.len(), "{context}: trend length");
+    for (alert_point, traffic_point) in alerts.iter().zip(traffic) {
+        assert_eq!(
+            traffic_point["bucket"], alert_point["bucket"],
+            "{context}: bucket grid"
+        );
+    }
+}
+
+fn nonzero_traffic_buckets(points: &[serde_json::Value]) -> BTreeMap<String, (u64, u64)> {
+    points
+        .iter()
+        .filter(|point| {
+            point["flows"].as_u64().unwrap() != 0 || point["bytes"].as_u64().unwrap() != 0
+        })
+        .map(|point| {
+            (
+                point["bucket"].as_str().unwrap().to_owned(),
+                (
+                    point["flows"].as_u64().unwrap(),
+                    point["bytes"].as_u64().unwrap(),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn add_expected_traffic_bucket(
+    expected: &mut BTreeMap<String, (u64, u64)>,
+    ts: DateTime<Utc>,
+    from: DateTime<Utc>,
+    bucket_seconds: u32,
+    flows: u64,
+    bytes: u64,
+) {
+    let entry = expected
+        .entry(expected_bucket_label(ts, from, bucket_seconds))
+        .or_default();
+    entry.0 += flows;
+    entry.1 += bytes;
+}
+
 fn assert_empty_window(
     body: &serde_json::Value,
     preset: &str,
@@ -470,6 +526,16 @@ fn assert_empty_window(
     assert_eq!(body["traffic"]["bytes"], 0);
     assert_eq!(body["traffic"]["packets"], 0);
     assert!(body["traffic"]["protocols"].as_array().unwrap().is_empty());
+    let traffic_trend = body["traffic"]["trend"].as_array().unwrap();
+    assert_same_trend_grid(trend, traffic_trend, preset);
+    assert_eq!(
+        traffic_trend[0]["bucket"].as_str().unwrap(),
+        body["window"]["from"].as_str().unwrap()
+    );
+    for point in traffic_trend {
+        assert_eq!(point["flows"], 0, "{preset}");
+        assert_eq!(point["bytes"], 0, "{preset}");
+    }
     for kind in ["dns", "tls", "http"] {
         assert_eq!(body["events"][kind]["count"], 0, "{kind}");
         assert!(
@@ -852,6 +918,27 @@ async fn overview_aggregates_empty_and_populated_windows() {
     assert_eq!(protocols[1]["bytes"], 80);
     assert_eq!(protocols[1]["packets"], 2);
 
+    let traffic_trend = body["traffic"]["trend"].as_array().unwrap();
+    assert_same_trend_grid(trend, traffic_trend, "24h");
+    assert_eq!(traffic_trend[0]["bucket"], body["window"]["from"]);
+    let trend_flows: u64 = traffic_trend
+        .iter()
+        .map(|point| point["flows"].as_u64().unwrap())
+        .sum();
+    let trend_bytes: u64 = traffic_trend
+        .iter()
+        .map(|point| point["bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(trend_flows, body["traffic"]["flows"]);
+    assert_eq!(trend_bytes, body["traffic"]["bytes"]);
+    let from_24h = parse_ts(&body["window"]["from"]);
+    let mut expected_traffic = BTreeMap::new();
+    for (offset_seconds, bytes) in [(30_i64, 140_u64), (29, 80), (28, 80)] {
+        let ts = now - ChronoDuration::seconds(offset_seconds);
+        add_expected_traffic_bucket(&mut expected_traffic, ts, from_24h, 3600, 1, bytes);
+    }
+    assert_eq!(nonzero_traffic_buckets(traffic_trend), expected_traffic);
+
     assert_eq!(body["events"]["dns"]["count"], 4);
     let dns_top = body["events"]["dns"]["top"].as_array().unwrap();
     assert_eq!(dns_top.len(), 2);
@@ -898,6 +985,20 @@ async fn overview_aggregates_empty_and_populated_windows() {
     assert_eq!(second["alerts"]["total"], 16, "cached 24h response");
     assert_eq!(second, cached, "identical cached response");
 
+    // Insert two flows right around an epoch-aligned 5-minute boundary. They
+    // are inside both the 7d and 1h windows (24h stays on its cached result).
+    let bucket_start_micros = now.timestamp_micros().div_euclid(300 * 1_000_000) * 300 * 1_000_000;
+    let boundary_after = DateTime::<Utc>::from_timestamp_micros(bucket_start_micros).unwrap();
+    let boundary_before = DateTime::<Utc>::from_timestamp_micros(bucket_start_micros - 1).unwrap();
+    let mut boundary_insert = store.client().insert::<FlowRow>("flows").await.unwrap();
+    for row in [
+        flow_row(boundary_after, 4, "TCP", "http", 10, 20, 1, 2),
+        flow_row(boundary_before, 5, "UDP", "dns", 40, 50, 3, 4),
+    ] {
+        boundary_insert.write(&row).await.unwrap();
+    }
+    boundary_insert.end().await.unwrap();
+
     let response = app
         .clone()
         .oneshot(with_cookie(get("/api/v1/overview?window=7d"), &viewer))
@@ -915,6 +1016,47 @@ async fn overview_aggregates_empty_and_populated_windows() {
     assert_eq!(to - from, ChronoDuration::days(7));
     let week_trend = week["alerts"]["trend"].as_array().unwrap();
     assert!((7..=8).contains(&week_trend.len()), "{}", week_trend.len());
+    let week_traffic_trend = week["traffic"]["trend"].as_array().unwrap();
+    assert_same_trend_grid(week_trend, week_traffic_trend, "7d");
+    assert_eq!(week_traffic_trend[0]["bucket"], week["window"]["from"]);
+    for point in week_traffic_trend.iter().skip(1) {
+        let bucket = parse_ts(&point["bucket"]);
+        assert_eq!(
+            bucket.timestamp().rem_euclid(86_400),
+            0,
+            "7d buckets must align to UTC midnight: {bucket}"
+        );
+        assert_eq!(bucket.timestamp_subsec_micros(), 0);
+    }
+    assert_eq!(week["traffic"]["flows"], 5);
+    assert_eq!(week["traffic"]["bytes"], 420);
+    assert_eq!(week["traffic"]["packets"], 19);
+    assert_eq!(
+        week_traffic_trend
+            .iter()
+            .map(|point| point["flows"].as_u64().unwrap())
+            .sum::<u64>(),
+        week["traffic"]["flows"]
+    );
+    assert_eq!(
+        week_traffic_trend
+            .iter()
+            .map(|point| point["bytes"].as_u64().unwrap())
+            .sum::<u64>(),
+        week["traffic"]["bytes"]
+    );
+    let week_from = parse_ts(&week["window"]["from"]);
+    let mut expected_week = BTreeMap::new();
+    for (ts, bytes) in [
+        (now - ChronoDuration::seconds(30), 140_u64),
+        (now - ChronoDuration::seconds(29), 80),
+        (now - ChronoDuration::seconds(28), 80),
+        (boundary_after, 30),
+        (boundary_before, 90),
+    ] {
+        add_expected_traffic_bucket(&mut expected_week, ts, week_from, 86_400, 1, bytes);
+    }
+    assert_eq!(nonzero_traffic_buckets(week_traffic_trend), expected_week);
 
     // 5. 1h preset (its own cache key) sees the new row too.
     let response = app
@@ -936,5 +1078,120 @@ async fn overview_aggregates_empty_and_populated_windows() {
         (12..=13).contains(&hour_trend.len()),
         "{}",
         hour_trend.len()
+    );
+    let hour_traffic_trend = one_hour["traffic"]["trend"].as_array().unwrap();
+    assert_same_trend_grid(hour_trend, hour_traffic_trend, "1h");
+    assert_eq!(hour_traffic_trend[0]["bucket"], one_hour["window"]["from"]);
+    for point in hour_traffic_trend.iter().skip(1) {
+        let bucket = parse_ts(&point["bucket"]);
+        assert_eq!(
+            bucket.timestamp().rem_euclid(300),
+            0,
+            "1h buckets must align to the 300s epoch grid: {bucket}"
+        );
+        assert_eq!(bucket.timestamp_subsec_micros(), 0);
+    }
+    for pair in hour_traffic_trend.windows(2).skip(1) {
+        let earlier = parse_ts(&pair[0]["bucket"]);
+        let later = parse_ts(&pair[1]["bucket"]);
+        assert_eq!((later - earlier).num_seconds(), 300);
+    }
+    assert_eq!(one_hour["traffic"]["flows"], 5);
+    assert_eq!(one_hour["traffic"]["bytes"], 420);
+    assert_eq!(one_hour["traffic"]["packets"], 19);
+    assert_eq!(
+        hour_traffic_trend
+            .iter()
+            .map(|point| point["flows"].as_u64().unwrap())
+            .sum::<u64>(),
+        one_hour["traffic"]["flows"]
+    );
+    assert_eq!(
+        hour_traffic_trend
+            .iter()
+            .map(|point| point["bytes"].as_u64().unwrap())
+            .sum::<u64>(),
+        one_hour["traffic"]["bytes"]
+    );
+    let hour_from = parse_ts(&one_hour["window"]["from"]);
+    let mut expected_hour = BTreeMap::new();
+    for (ts, bytes) in [
+        (now - ChronoDuration::seconds(30), 140_u64),
+        (now - ChronoDuration::seconds(29), 80),
+        (now - ChronoDuration::seconds(28), 80),
+        (boundary_after, 30),
+        (boundary_before, 90),
+    ] {
+        add_expected_traffic_bucket(&mut expected_hour, ts, hour_from, 300, 1, bytes);
+    }
+    assert_eq!(nonzero_traffic_buckets(hour_traffic_trend), expected_hour);
+
+    // 6. Half-open `[from, to)` traffic boundary on an explicit future window
+    //    (no existing fixture rows fall inside it): a flow at exactly `from`
+    //    is included, a flow at exactly `to` is excluded, and both totals and
+    //    the zero-filled trend reflect only the included row.
+    let boundary_bucket_seconds = 300_u32;
+    let boundary_grid = (now + ChronoDuration::hours(1))
+        .timestamp_micros()
+        .div_euclid(300 * 1_000_000)
+        * 300
+        * 1_000_000;
+    let boundary_from =
+        DateTime::<Utc>::from_timestamp_micros(boundary_grid + 60 * 1_000_000).unwrap();
+    let boundary_to = boundary_from + ChronoDuration::seconds(600);
+    let mut boundary_insert = store.client().insert::<FlowRow>("flows").await.unwrap();
+    for row in [
+        flow_row(boundary_from, 6, "TCP", "http", 11, 13, 2, 3),
+        flow_row(boundary_to, 7, "TCP", "http", 100, 103, 4, 5),
+    ] {
+        boundary_insert.write(&row).await.unwrap();
+    }
+    boundary_insert.end().await.unwrap();
+    let mut boundary_config = self::config();
+    boundary_config.storage.clickhouse = clickhouse.clone();
+    let boundary_state = AppState {
+        auth: AuthState::new(sqlite.clone(), boundary_config.auth.clone()),
+        settings: Arc::new(sentinel::settings::SettingsRuntime::new(
+            boundary_config.clone(),
+        )),
+        config: Arc::new(boundary_config),
+        store: Arc::new(ClickHouseStore::connect(&clickhouse).await.unwrap()),
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
+    };
+    let boundary = sentinel::api::overview::load_traffic_overview_window(
+        &boundary_state,
+        boundary_from,
+        boundary_to,
+        boundary_bucket_seconds,
+    )
+    .await
+    .unwrap();
+    assert_eq!(boundary.flows, 1, "ts == from must be included");
+    assert_eq!(boundary.bytes, 24);
+    assert_eq!(boundary.packets, 5);
+    assert_eq!(boundary.protocols.len(), 1);
+    assert_eq!(boundary.protocols[0].flows, 1);
+    assert_eq!(boundary.protocols[0].bytes, 24);
+    assert_eq!(boundary.protocols[0].packets, 5);
+    assert_eq!(boundary.trend.len(), 3);
+    let boundary_point = &boundary.trend[0];
+    assert_eq!(
+        boundary_point.bucket,
+        expected_bucket_label(boundary_from, boundary_from, boundary_bucket_seconds)
+    );
+    assert_eq!((boundary_point.flows, boundary_point.bytes), (1, 24));
+    assert_eq!((boundary.trend[1].flows, boundary.trend[1].bytes), (0, 0));
+    assert_eq!((boundary.trend[2].flows, boundary.trend[2].bytes), (0, 0));
+    assert_eq!(
+        boundary.trend.iter().map(|point| point.flows).sum::<u64>(),
+        1
+    );
+    assert_eq!(
+        boundary.trend.iter().map(|point| point.bytes).sum::<u64>(),
+        24
     );
 }

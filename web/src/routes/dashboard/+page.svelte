@@ -78,6 +78,7 @@
 		autoRefreshResetKey,
 		shouldAutoRefreshTick
 	} from '$lib/overview/requests';
+	import type { OverviewTimelineData } from '$lib/overview/timeline';
 	import type { OverviewWindowPreset } from '$lib/overview/window';
 
 	const alertsBase = resolve('/alerts');
@@ -138,6 +139,17 @@
 			filterKey: viewMode === 'filtered' ? serializeDashboardFilters(filters).toString() : '',
 			manualNonce: refreshNonce
 		})
+	);
+	let timelineData = $derived<OverviewTimelineData | null>(
+		viewMode === 'overview' && overview
+			? {
+					alertsTrend: overview.alerts.trend,
+					trafficTrend: overview.traffic.trend,
+					from: overview.window.from,
+					to: overview.window.to,
+					bucketSeconds: overview.window.bucket_seconds
+				}
+			: null
 	);
 	let activeLoading = $derived(viewMode === 'overview' ? overviewLoading : filteredLoading);
 	let activeRefreshing = $derived(viewMode === 'overview' ? overviewRefreshing : filteredRefreshing);
@@ -460,6 +472,7 @@
 		onPresetChange={setPreset}
 		onRefresh={manualRefresh}
 		onToggleAuto={() => (autoRefresh = !autoRefresh)}
+		timeline={timelineData}
 	/>
 
 	{#if viewMode === 'filtered'}

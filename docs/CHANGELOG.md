@@ -2,6 +2,75 @@
 
 ## 未发布
 
+### 总览页头时间分布条与 traffic.trend（2026-12-20）
+
+- 接口数据：`GET /api/v1/overview?window=1h|24h|7d` 的 `traffic` 新增
+  `trend: TrafficTrendPoint[]`，每点 `{ bucket, flows, bytes }`；与
+  `alerts.trend` 共用同一 epoch 对齐桶网格（1h 300s、24h 3600s、7d 86400s），
+  零填充、最旧桶在前，首桶标签为 `window.from`（部分桶），`bucket` 为 UTC
+  RFC3339 微秒，前端按北京时间显示。原本的 flows totals 查询替换为一条按桶
+  聚合查询（同时返回 flows/bytes/packets 原始桶行），totals 由原始桶行求和，
+  `packets` 只进 totals、不进 `trend`；协议分布查询不变，flows 扫描仍为 2 次；
+  `MAX_TREND_BUCKETS=366`，1h/24h/7d 最多 13/25/8 个桶，均远小于 366。
+  缓存、同 preset 并发共享与 `query_timeout` 语义不变，无新权限或输入参数。
+  新增 schema `TrafficTrendPoint`（overview 相关 OpenAPI schema 共 14 个），
+  `docs/openapi.json` 与 `web/src/lib/api/schema.ts` 已同步。
+- 页头时间刻度条：`web/src/lib/components/overview/OverviewTimeline.svelte`
+  与新增 `web/src/lib/overview/timeline.ts` 从纯装饰升级为带数据的迷你分布图，
+  三层布局：y 0..22 告警堆叠小柱（`severity_counts` sev1..4 从下到上，颜色
+  `--color-sev1-signal`…`--color-sev4-signal`；`alertTotal = max(count, sum)`，
+  `count < sum` 时以 sum 为总数，`count > sum` 的差额作为中性色 `--color-ink-4`
+  的「其他级别」段 `data-severity="other"` 堆在最上层，各段高度之和等于柱高，
+  全未知桶也可见并参与窗口最大值缩放；高度按桶 `alertTotal` 相对窗口最大
+  `alertTotal` 缩放，最大 22px、非零最小 2px）、y 24..30 流量细柱
+  （`--color-signal-cyan`，按桶 flows 相对窗口最大 flows 缩放，最大 6px、
+  非零最小 1px，bytes 只在 tooltip 与汇总给出）、y 32..40 时间刻度轴。柱按
+  真实桶区间裁剪窗口比例，首尾部分桶较窄；同网格重复告警/流量点累加、乱序
+  输入排序、窗口外点过滤、6 位微秒 RFC3339 可解析；防御上限 60 个可见桶/
+  400 个刻度，超限时 `buildTimelineBuckets` 返回空桶（显示空基线与「当前视图
+  暂无时间分布数据」汇总）、`buildTimelineTicks` 返回空数组（回退原相对刻度），
+  正常预设最多 25 桶/61 刻度不会触发。有 `from`/`to` 时按 epoch 生成对齐刻度
+  （1h 1 分钟细/5 分钟主、24h 30 分钟/1 小时、7d 6 小时/24 小时，包含窗口
+  端点，7d UTC 日桶边界显示为北京时间 08:00），无窗口回退原相对刻度。根节点
+  不再 `aria-hidden`（`role="group" aria-label="时间分布"`），SVG `aria-hidden`，
+  每桶为透明可聚焦 button（完整中文 `aria-label`，存在未知级别时追加
+  「其他级别 N」）并有 sr-only 窗口级汇总（前缀「时间分布（北京时间）：」）；
+  hover 进入显示 tooltip、纯 hover 移出关闭；click 聚焦桶按钮，焦点仍在按钮
+  上时 mouseleave 不关闭，blur 或 Escape 关闭；键盘 Tab 聚焦显示、blur/Escape
+  关闭；tooltip 相对根节点定位在左右端时间行下方（不遮挡端点），内层
+  `w-[min(18rem,100%)]`，left 用 CSS `clamp(0%, calc(center% - 9rem), calc(100% - 18rem))`
+  限制容器内，`role="tooltip"`、`id="overview-timeline-tooltip"`，激活桶设置
+  `aria-describedby`，`pointer-events-none`、`print:hidden`，带 `focus-visible`
+  样式、激活桶淡色高亮、`motion-reduce:transition-none`、打印回落浅色 token。
+  无数据或全零时只保留两条平基线、刻度轴与窗口端点（全零桶仍可聚焦查看 0 值，
+  无桶无按钮）；总览模式传当前 overview 的 trend/window，筛选视图传 null
+  （刻度与平基线），自定义 `from`/`to` 的筛选视图仍隐藏整条时间轴与窗口分段；
+  不新增网络请求或依赖。
+- 测试、E2E 与截图：新增 `web/src/lib/overview/timeline.test.ts`（桶合并/
+  裁剪、重复点累加、乱序排序、窗口外过滤、微秒解析、60 桶/400 刻度上限、
+  缩放与最小高度、未知级别 other 段、全零空态、对齐刻度、7d 08:00、
+  tooltip/aria/汇总），`web/src/lib/components/overview/layout.test.ts`
+  增加时间条静态契约；前端 `pnpm -C web test` 为 57 test files / 675 passed
+  （`timeline.test.ts` 28 个用例，含重复同网格 + 未知组合；合并 #21/#22/#23 后最终全量）。后端
+  `crates/sentinel/src/api/overview.rs` 单测与
+  `crates/sentinel/tests/overview.rs` ignored 真 ClickHouse 用例覆盖
+  `traffic.trend` 同网格、零填充、边界桶、`[from, to)` 半开区间与按桶求和；
+  OpenAPI 契约由 `bash scripts/openapi-check.sh` 校验。`scripts/ci.sh` 的
+  `clickhouse` 阶段在 `SENTINEL_TEST_CLICKHOUSE=1` 时同时运行
+  `clickhouse_migrate --ignored` 与 `overview --ignored`，也可用
+  `SENTINEL_TEST_CLICKHOUSE=1 … cargo test -p sentinel --test overview -- --ignored --nocapture`
+  单独运行。新增 E2E `web/e2e/specs/overview-timeline.spec.ts`（8 个常规用例 +
+  1 个受 `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例），`web/e2e/specs/` 共
+  16 个 spec；隔离远端全量 `scripts/ci.sh e2e` Playwright 51 passed（约 1.9m；
+  新增 8 个时间条用例 + 既有 15 spec 43 个用例无回归），`pnpm -C web lint`、
+  `pnpm -C web build` 通过。真实截图已生成到
+  `/tmp/opencode/overview-timeline-bars/`（8 张：深浅 1440×900 24h 峰值、
+  深浅 1080×1080 1h 峰值、深浅 720×900 24h 空态、深色 1440×900 tooltip、
+  浅色 720×900 7d；由真实构建 WebUI + 真实 sentinel/Playwright、mock
+  `/api/v1/overview` 生成；tooltip 图已目视确认在端点行下方未遮挡）。文档同步
+  `CONTEXT.md`、`docs/USER.md`、`web/DESIGN_OVERVIEW.md`、
+  `web/DESIGN_SCIFI.md`、`docs/KNOWN_ISSUES.md` 与本文件。
+
 ### WebUI 单行顶栏与顶栏主题修复（2026-12-20）
 
 - 单行顶栏：`web/src/lib/components/AppShell.svelte` 把 sticky 顶部 `<header>`
@@ -80,7 +149,7 @@
   `defaultPrevented` 的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关
   闭、有效查询跳转关闭且触发按钮重新获得焦点、非法输入浮层内 `role="alert"`
   （正常检索流程页面仅一处，`logoutError` 横幅独立）并可修正、错误态关闭后重
-  新展开无残留 alert/旧错误文本、路由/历史后浮层关闭）；spec 总数 13 → 14（#21 新增 `rule-source-labels.spec.ts`）→ 15（本次新增 `topbar-search.spec.ts`）。真实截图仍为
+  新展开无残留 alert/旧错误文本、路由/历史后浮层关闭）；spec 总数 13 → 14（#21 新增 `rule-source-labels.spec.ts`）→ 15（本次新增 `topbar-search.spec.ts`）→ 16（总览时间分布条新增 `overview-timeline.spec.ts`）。真实截图仍为
   `/tmp/opencode/topbar-v2/`（共 16 张：`topbar-v2-{dark,light}-{1920,1440,1080,720,320}.png`
   10 张 dashboard、`topbar-v2-search-{dark,light}-{1440,320}.png` 4 张搜索展开
   态、`topbar-v2-auth-{dark,light}-1440.png` 2 张登录态；远端与本机一致，审查修
@@ -96,8 +165,8 @@
 
 - `web/src/lib/rules/format.ts` 新增 `sourceDescription(name)`：按源名映射简短中文说明（默认四源 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，以及 `ipsum`、`local`、旧 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`）；未知或自定义源返回 `null`，界面不渲染说明、不猜测。仅前端映射，未改后端、API、OpenAPI、`schema.ts`、配置或源行为。
 - 展示：设置页规则源卡片在源名下方增加一行次要说明（`text-[11px] leading-snug text-ink-3 break-words`，禁用或未配置 Auth-Key 的源仍显示；不改变启停/状态/Auth-Key 逻辑与既有 `data-*` 属性）；规则页 `RuleSourcesPanel` 在源名列增加说明行（grid 列模板与表头/列宽不变）。总览 `OverviewRules`、版本详情来源摘要、有效性窄表与告警抽屉未塞入长文案（保持布局与既有总览高度断言稳定）。
-- 测试：`web/src/lib/rules/format.test.ts` 增加 `sourceDescription` 断言（默认四源关键词、`ipsum`/`local`/历史源、未知源返回 `null`）。新增 E2E `web/e2e/specs/rule-source-labels.spec.ts`（2 个用例，`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，覆盖一个已禁用源、一个 `auth_key_configured=false`/`needs_auth_key` 源与一个未知自定义源 `custom/rules`）：设置页规则源列表与规则页规则源表均显示四条默认源说明，禁用/未配置源仍显示，未知源行可见且不渲染 `[data-rule-source-description]` 或兜底说明；在 1920×1080 与 720×900 视口及深/浅主题断言无页面横向溢出、行/面板不溢出。E2E spec 文件数由 13 变为 14（合并 #22 的 `topbar-search.spec.ts` 后共 15）。
-- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个；合并 #22 后 15 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个；合并 #22 后 15 个）、本文件。
+- 测试：`web/src/lib/rules/format.test.ts` 增加 `sourceDescription` 断言（默认四源关键词、`ipsum`/`local`/历史源、未知源返回 `null`）。新增 E2E `web/e2e/specs/rule-source-labels.spec.ts`（2 个用例，`page.route` mock `/api/v1/settings`、`/api/v1/rules`、`/api/v1/rules/sources`，覆盖一个已禁用源、一个 `auth_key_configured=false`/`needs_auth_key` 源与一个未知自定义源 `custom/rules`）：设置页规则源列表与规则页规则源表均显示四条默认源说明，禁用/未配置源仍显示，未知源行可见且不渲染 `[data-rule-source-description]` 或兜底说明；在 1920×1080 与 720×900 视口及深/浅主题断言无页面横向溢出、行/面板不溢出。E2E spec 文件数由 13 变为 14（合并 #22 的 `topbar-search.spec.ts` 后共 15，合并 #23 的 `overview-timeline.spec.ts` 后共 16）。
+- 文档同步：`docs/USER.md`（规则页与设置页规则源说明）、`web/README.md`（规则页/设置页与 E2E 清单 14 个；合并 #22 后 15 个，合并 #23 后 16 个）、`CONTEXT.md`（规则源 UI 映射说明与本切片）、`web/DESIGN_SCIFI.md`（规则源说明保留结构说明与 E2E 计数）、`web/DESIGN_OVERVIEW.md`（同步 E2E spec 计数 14 个；合并 #22 后 15 个，合并 #23 后 16 个）、本文件。
 
 ### WebUI 顶部导航（2026-12-20）
 
@@ -153,7 +222,8 @@
   320×640 已登录场景跑完整 skip-link 流程；并复核既有 spec。E2E spec 总数由
   11 变为 12（与 #19 的 `overview-card-height.spec.ts` 合计 13；#21 的
   `rule-source-labels.spec.ts` 后 14；单行顶栏改造新增 `topbar-search.spec.ts`
-  后 15 个 spec、合并后 E2E 43 passed）。文档同步
+  后 15 个 spec、合并后 E2E 43 passed；总览时间分布条合并后 spec 共 16 个、
+  最终 E2E 51 passed、Vitest 57 文件 / 675 用例）。文档同步
   `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`（E2E 清单）、
   `docs/USER.md`、`docs/PLAN.md`、`CONTEXT.md` 与本文件。
 

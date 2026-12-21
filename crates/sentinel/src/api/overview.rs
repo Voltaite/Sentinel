@@ -149,6 +149,19 @@ pub struct OverviewTrendPoint {
     pub severity_counts: Vec<u64>,
 }
 
+/// One point of the overview traffic trend.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TrafficTrendPoint {
+    /// Bucket label in UTC RFC 3339: the epoch-aligned bucket start shared
+    /// with `alerts.trend`, except the first incomplete bucket uses
+    /// `window.from` as its label.
+    pub bucket: String,
+    /// Flow records in the bucket.
+    pub flows: u64,
+    /// Total bytes in both directions in the bucket.
+    pub bytes: u64,
+}
+
 /// One row of the top signature ranking.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct SignatureRankItem {
@@ -198,6 +211,9 @@ pub struct TrafficOverview {
     pub packets: u64,
     /// Top 12 `(proto, app_proto)` groups by flow count.
     pub protocols: Vec<ProtocolTrafficItem>,
+    /// Flow count and byte time series, oldest bucket first, zero-filled.
+    /// Uses the same bucket grid and labels as `alerts.trend`.
+    pub trend: Vec<TrafficTrendPoint>,
 }
 
 /// One row of the traffic protocol breakdown.
@@ -285,7 +301,16 @@ struct PortRow {
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
-struct TrafficTotalsRow {
+struct TrafficTrendRow {
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    bucket: DateTime<Utc>,
+    flows: u64,
+    bytes: u64,
+    packets: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TrafficTotals {
     flows: u64,
     bytes: u64,
     packets: u64,
@@ -918,6 +943,39 @@ async fn load_alert_overview(
     })
 }
 
+/// Epoch-aligned bucket starts (microseconds) touched by `[from, to)`, oldest
+/// first, capped at [`MAX_TREND_BUCKETS`]. Shared by alert and traffic trends
+/// so both use the same grid, order and length.
+fn trend_bucket_starts(from: DateTime<Utc>, to: DateTime<Utc>, bucket_seconds: u32) -> Vec<i64> {
+    let bucket_micros = i64::from(bucket_seconds) * 1_000_000;
+    if bucket_micros <= 0 {
+        return Vec::new();
+    }
+    let start = from.timestamp_micros().div_euclid(bucket_micros) * bucket_micros;
+    let end = to.timestamp_micros();
+    let count = trend_bucket_count(from, to, bucket_seconds).min(MAX_TREND_BUCKETS);
+    let mut starts = Vec::with_capacity(count);
+    let mut current = start;
+    for _ in 0..count {
+        if current >= end {
+            break;
+        }
+        starts.push(current);
+        let Some(next) = current.checked_add(bucket_micros) else {
+            break;
+        };
+        current = next;
+    }
+    starts
+}
+
+/// Label for one bucket: the aligned start, except a first partial bucket is
+/// labelled with `window.from`.
+fn trend_bucket_label(bucket_micros: i64, from_micros: i64) -> String {
+    let label_micros = bucket_micros.max(from_micros);
+    DateTime::<Utc>::from_timestamp_micros(label_micros).map_or_else(String::new, rfc3339)
+}
+
 fn build_trend(
     rows: Vec<SeverityTrendRow>,
     from: DateTime<Utc>,
@@ -939,37 +997,74 @@ fn build_trend(
             )
         })
         .collect();
-    let bucket_micros = i64::from(bucket_seconds) * 1_000_000;
-    if bucket_micros <= 0 {
-        return Vec::new();
-    }
-    let start = from.timestamp_micros().div_euclid(bucket_micros) * bucket_micros;
-    let end = to.timestamp_micros();
     let from_micros = from.timestamp_micros();
-    let count = trend_bucket_count(from, to, bucket_seconds).min(MAX_TREND_BUCKETS);
-    let mut current = start;
-    let mut trend = Vec::with_capacity(count);
-    for _ in 0..count {
-        if current >= end {
-            break;
-        }
+    let starts = trend_bucket_starts(from, to, bucket_seconds);
+    let mut trend = Vec::with_capacity(starts.len());
+    for current in starts {
         let (bucket_count, high_count, s2, s3, s4) =
             points.get(&current).copied().unwrap_or((0, 0, 0, 0, 0));
-        let label_micros = current.max(from_micros);
-        let bucket =
-            DateTime::<Utc>::from_timestamp_micros(label_micros).map_or_else(String::new, rfc3339);
         trend.push(OverviewTrendPoint {
-            bucket,
+            bucket: trend_bucket_label(current, from_micros),
             count: bucket_count,
             high_count,
             severity_counts: vec![high_count, s2, s3, s4],
         });
-        let Some(next) = current.checked_add(bucket_micros) else {
-            break;
-        };
-        current = next;
     }
     trend
+}
+
+/// Sums raw bucket rows into window totals and zero-fills them onto the same
+/// bucket grid/labels as the alert trend. `packets` contributes to totals only.
+fn build_traffic_trend(
+    rows: Vec<TrafficTrendRow>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    bucket_seconds: u32,
+) -> (TrafficTotals, Vec<TrafficTrendPoint>) {
+    let mut totals = TrafficTotals::default();
+    let mut points: HashMap<i64, (u64, u64)> = HashMap::new();
+    for row in rows {
+        totals.flows = totals.flows.saturating_add(row.flows);
+        totals.bytes = totals.bytes.saturating_add(row.bytes);
+        totals.packets = totals.packets.saturating_add(row.packets);
+        let entry = points.entry(row.bucket.timestamp_micros()).or_default();
+        entry.0 = entry.0.saturating_add(row.flows);
+        entry.1 = entry.1.saturating_add(row.bytes);
+    }
+    let from_micros = from.timestamp_micros();
+    let starts = trend_bucket_starts(from, to, bucket_seconds);
+    let mut trend = Vec::with_capacity(starts.len());
+    for current in starts {
+        let (flows, bytes) = points.get(&current).copied().unwrap_or((0, 0));
+        trend.push(TrafficTrendPoint {
+            bucket: trend_bucket_label(current, from_micros),
+            flows,
+            bytes,
+        });
+    }
+    (totals, trend)
+}
+
+/// Traffic aggregates for an explicit window.
+///
+/// Exposed for the ClickHouse half-open boundary integration test; not part
+/// of the supported API.
+#[doc(hidden)]
+pub async fn load_traffic_overview_window(
+    state: &AppState,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    bucket_seconds: u32,
+) -> Result<TrafficOverview, ApiError> {
+    load_traffic_overview(
+        state,
+        OverviewWindowRange {
+            from,
+            to,
+            bucket_seconds,
+        },
+    )
+    .await
 }
 
 async fn load_traffic_overview(
@@ -978,17 +1073,25 @@ async fn load_traffic_overview(
 ) -> Result<TrafficOverview, ApiError> {
     let (conditions, binds) = time_conditions(&window);
     let where_sql = where_clause(&conditions);
-    let totals_sql = format!(
-        "SELECT count() AS flows, \
+    // Totals are summed from these bucket rows, so the LIMIT must never
+    // truncate a preset window. Epoch-aligned buckets with both partial ends
+    // need at most 13 (1h), 25 (24h) or 8 (7d) rows, well below 366.
+    let trend_sql = format!(
+        "SELECT toDateTime64(toStartOfInterval(ts, INTERVAL {bucket} SECOND), 6, 'UTC') AS bucket, \
+         count() AS flows, \
          sum(bytes_toserver + bytes_toclient) AS bytes, \
          sum(packets_toserver + packets_toclient) AS packets \
-         FROM flows{where_sql}"
+         FROM flows{where_sql} GROUP BY bucket ORDER BY bucket ASC \
+         LIMIT {MAX_TREND_BUCKETS}",
+        bucket = window.bucket_seconds
     );
-    let totals_query = bind_all(state.store.client().query(&totals_sql), binds.clone());
-    let totals = dashboard_ch("failed to query overview traffic totals", async move {
-        totals_query.fetch_one::<TrafficTotalsRow>().await
+    let trend_query = bind_all(state.store.client().query(&trend_sql), binds.clone());
+    let trend_rows = dashboard_ch("failed to query overview traffic trend", async move {
+        trend_query.fetch_all::<TrafficTrendRow>().await
     })
     .await?;
+    let (totals, trend) =
+        build_traffic_trend(trend_rows, window.from, window.to, window.bucket_seconds);
     let protocols_sql = format!(
         "SELECT proto, app_proto, count() AS flows, \
          sum(bytes_toserver + bytes_toclient) AS bytes, \
@@ -1016,6 +1119,7 @@ async fn load_traffic_overview(
         bytes: totals.bytes,
         packets: totals.packets,
         protocols,
+        trend,
     })
 }
 
@@ -1221,6 +1325,154 @@ mod tests {
         assert_eq!(trend[1].count, 5);
         assert_eq!(trend[1].high_count, 2);
         assert_eq!(trend[1].severity_counts, vec![2, 1, 1, 1]);
+    }
+
+    fn traffic_row(bucket: DateTime<Utc>, flows: u64, bytes: u64, packets: u64) -> TrafficTrendRow {
+        TrafficTrendRow {
+            bucket,
+            flows,
+            bytes,
+            packets,
+        }
+    }
+
+    #[test]
+    fn aligned_windows_produce_twelve_24_and_seven_traffic_buckets_like_alerts() {
+        let end = aligned(1_766_000_000 + 86_400);
+        for (preset, expected_buckets) in [
+            (WindowPreset::H1, 12),
+            (WindowPreset::H24, 24),
+            (WindowPreset::D7, 7),
+        ] {
+            let window = resolve_overview_window(preset, end);
+            let alert_trend =
+                build_trend(Vec::new(), window.from, window.to, window.bucket_seconds);
+            let (totals, traffic_trend) =
+                build_traffic_trend(Vec::new(), window.from, window.to, window.bucket_seconds);
+            assert_eq!(totals, TrafficTotals::default(), "{preset:?}");
+            assert_eq!(traffic_trend.len(), expected_buckets, "{preset:?}");
+            let alert_buckets: Vec<&str> = alert_trend
+                .iter()
+                .map(|point| point.bucket.as_str())
+                .collect();
+            let traffic_buckets: Vec<&str> = traffic_trend
+                .iter()
+                .map(|point| point.bucket.as_str())
+                .collect();
+            assert_eq!(traffic_buckets, alert_buckets, "{preset:?}");
+            assert_eq!(traffic_trend[0].bucket, rfc3339(window.from));
+            assert!(
+                traffic_trend
+                    .iter()
+                    .all(|point| point.flows == 0 && point.bytes == 0),
+                "{preset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_presets_never_reach_the_trend_bucket_limit() {
+        // Totals are summed from the traffic trend query's bucket rows, so
+        // completeness relies on `LIMIT {MAX_TREND_BUCKETS}` never truncating
+        // a preset window. Including both leading and trailing partial buckets,
+        // 1h/24h/7d need at most 13/25/8 rows, strictly below 366.
+        let aligned_end = aligned(1_766_000_000 + 86_400);
+        for (preset, max_buckets) in [
+            (WindowPreset::H1, 13),
+            (WindowPreset::H24, 25),
+            (WindowPreset::D7, 8),
+        ] {
+            for end in [
+                aligned_end,
+                aligned_end + ChronoDuration::microseconds(1),
+                aligned_end - ChronoDuration::microseconds(1),
+            ] {
+                let window = resolve_overview_window(preset, end);
+                let count = trend_bucket_count(window.from, window.to, window.bucket_seconds);
+                assert!(count <= max_buckets, "{preset:?}: {count} buckets");
+                assert!(count < MAX_TREND_BUCKETS, "{preset:?}: {count} buckets");
+                let alert_trend =
+                    build_trend(Vec::new(), window.from, window.to, window.bucket_seconds);
+                let (_, traffic_trend) =
+                    build_traffic_trend(Vec::new(), window.from, window.to, window.bucket_seconds);
+                assert!(alert_trend.len() < MAX_TREND_BUCKETS, "{preset:?}");
+                assert_eq!(traffic_trend.len(), alert_trend.len(), "{preset:?}");
+                assert!(traffic_trend.len() <= max_buckets, "{preset:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn traffic_trend_adds_a_tail_bucket_for_nonaligned_windows() {
+        let grid = DateTime::from_timestamp((1_766_000_000 / 300) * 300, 0).unwrap();
+        let from = grid + ChronoDuration::seconds(120);
+        let to = from + ChronoDuration::hours(1);
+        let alert_trend = build_trend(Vec::new(), from, to, 300);
+        let (_, traffic_trend) = build_traffic_trend(Vec::new(), from, to, 300);
+        assert_eq!(alert_trend.len(), 13);
+        assert_eq!(traffic_trend.len(), 13);
+        let alert_buckets: Vec<&str> = alert_trend
+            .iter()
+            .map(|point| point.bucket.as_str())
+            .collect();
+        let traffic_buckets: Vec<&str> = traffic_trend
+            .iter()
+            .map(|point| point.bucket.as_str())
+            .collect();
+        assert_eq!(traffic_buckets, alert_buckets);
+        assert_eq!(traffic_trend[0].bucket, rfc3339(from));
+        assert_eq!(
+            traffic_trend[1].bucket,
+            rfc3339(grid + ChronoDuration::seconds(300))
+        );
+        assert_eq!(
+            traffic_trend[12].bucket,
+            rfc3339(grid + ChronoDuration::seconds(3600))
+        );
+    }
+
+    #[test]
+    fn traffic_trend_zero_fills_missing_buckets_and_sums_totals_from_rows() {
+        let grid = DateTime::from_timestamp((1_766_000_000 / 3600) * 3600, 0).unwrap();
+        let from = grid + ChronoDuration::seconds(120);
+        let to = grid + ChronoDuration::hours(3);
+        // Out of order, with the middle bucket missing.
+        let rows = vec![
+            traffic_row(grid + ChronoDuration::hours(2), 3, 300, 7),
+            traffic_row(grid, 1, 10, 2),
+        ];
+        let alert_trend = build_trend(Vec::new(), from, to, 3600);
+        let (totals, traffic_trend) = build_traffic_trend(rows, from, to, 3600);
+        assert_eq!(
+            totals,
+            TrafficTotals {
+                flows: 4,
+                bytes: 310,
+                packets: 9,
+            }
+        );
+        assert_eq!(traffic_trend.len(), 3);
+        let alert_buckets: Vec<&str> = alert_trend
+            .iter()
+            .map(|point| point.bucket.as_str())
+            .collect();
+        let traffic_buckets: Vec<&str> = traffic_trend
+            .iter()
+            .map(|point| point.bucket.as_str())
+            .collect();
+        assert_eq!(traffic_buckets, alert_buckets);
+        assert_eq!(traffic_trend[0].bucket, rfc3339(from));
+        assert_eq!((traffic_trend[0].flows, traffic_trend[0].bytes), (1, 10));
+        assert_eq!(
+            traffic_trend[1].bucket,
+            rfc3339(grid + ChronoDuration::hours(1))
+        );
+        assert_eq!((traffic_trend[1].flows, traffic_trend[1].bytes), (0, 0));
+        assert_eq!(
+            traffic_trend[2].bucket,
+            rfc3339(grid + ChronoDuration::hours(2))
+        );
+        assert_eq!((traffic_trend[2].flows, traffic_trend[2].bytes), (3, 300));
     }
 
     #[derive(Clone)]
@@ -1997,6 +2249,7 @@ mod tests {
                 bytes: 0,
                 packets: 0,
                 protocols: Vec::new(),
+                trend: Vec::new(),
             },
             events: EventsOverview {
                 dns: EventTypeOverview {
