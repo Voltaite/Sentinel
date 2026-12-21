@@ -843,7 +843,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段），本文件不预记
     通过数字。`DashboardFilterBar` 已删除；
     E2E 断言已更新（当时 10 个 spec，新增 `theme.spec.ts`；后续加入
-    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts` 与 `overview-timeline.spec.ts` 后当前 16 个；`auth-flow` 增加
+    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts` 与 `about-license.spec.ts` 后当前 17 个；`auth-flow` 增加
     1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
     完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
     clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
@@ -1210,7 +1210,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 16 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts` 与 `overview-timeline.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 17 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts` 与 `about-license.spec.ts`），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 

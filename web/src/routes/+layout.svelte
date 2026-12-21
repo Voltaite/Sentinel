@@ -7,7 +7,9 @@
 	import '../app.css';
 	import { sanitizeRedirect } from '$lib/auth/login';
 	import { restoreSession, sessionStore } from '$lib/auth/session';
+	import AppFooter from '$lib/components/AppFooter.svelte';
 	import AppShell from '$lib/components/AppShell.svelte';
+	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 	import {
 		initPrintTheme,
 		initTheme,
@@ -19,6 +21,14 @@
 
 	let pathname = $derived(page.url.pathname);
 	let status = $derived($sessionStore.status);
+	// Reading query parameters during prerender throws in SvelteKit; resolve
+	// redirectTo in a client-only effect so static /about output stays valid.
+	let redirectTarget = $state('');
+	$effect(() => {
+		const raw = page.url.searchParams.get('redirectTo');
+		redirectTarget = raw ? sanitizeRedirect(raw, '') : '';
+	});
+
 
 	onMount(() => {
 		initTheme();
@@ -59,6 +69,7 @@
 			}
 			return;
 		}
+		if (pathname === '/about') return;
 		if (status === 'anonymous') {
 			const target = pathname + page.url.search;
 			navigate(`/login?redirectTo=${encodeURIComponent(target)}`);
@@ -77,6 +88,56 @@
 		</div>
 	{:else}
 		{@render children()}
+	{/if}
+{:else if pathname === '/about'}
+	{#if status === 'authenticated'}
+		<AppShell>
+			{@render children()}
+		</AppShell>
+	{:else}
+		<div class="flex min-h-screen flex-col bg-canvas text-ink">
+			<a
+				href="#main-content"
+				class="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-2 focus:z-50 focus:rounded-none focus:border focus:border-topbar-field-line focus:bg-topbar-field focus:px-3 focus:py-1.5 focus:text-[13px] focus:font-medium focus:text-topbar-ink focus-visible:outline-topbar-accent"
+			>
+				跳到主要内容
+			</a>
+			<header class="border-b border-line bg-surface px-3 py-2 sm:px-4">
+				<div class="flex min-h-10 flex-wrap items-center justify-between gap-2">
+					<!-- eslint-disable svelte/no-navigation-without-resolve -->
+					<a
+						href={redirectTarget
+							? `${resolve('/login')}?redirectTo=${encodeURIComponent(redirectTarget)}`
+							: resolve('/login')}
+						class="min-w-0 text-[13px] font-semibold tracking-[0.08em] text-ink"
+					>
+						Sentinel
+					</a>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					<div class="flex shrink-0 items-center gap-2">
+						<ThemeToggle />
+						{#if status !== 'loading'}
+							<!-- eslint-disable svelte/no-navigation-without-resolve -->
+							<a
+								class="btn btn-secondary btn-sm"
+								href={redirectTarget
+									? `${resolve('/login')}?redirectTo=${encodeURIComponent(redirectTarget)}`
+									: resolve('/login')}>登录</a
+							>
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						{/if}
+					</div>
+				</div>
+			</header>
+			<main
+				id="main-content"
+				tabindex="-1"
+				class="mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 sm:p-4 lg:p-6"
+			>
+				{@render children()}
+			</main>
+			<AppFooter />
+		</div>
 	{/if}
 {:else if status === 'loading'}
 	<div class="flex min-h-screen items-center justify-center bg-canvas px-4 text-sm text-ink-3">

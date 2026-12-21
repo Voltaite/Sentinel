@@ -1520,6 +1520,9 @@
 - **Sentinel 自身许可**：按 PLAN §9/§16 默认落地 Apache-2.0，根 `LICENSE` 为
   Apache License 2.0 全文，与 `Cargo.toml` 一致，写入 SBOM 根组件与发布包
   `manifest.json.licenses`；`THIRD_PARTY.md` 记录若项目方改许可需同步的地方。
+  WebUI 只读 `/about` 页展示自身许可 Apache-2.0 与仓库链接
+  <https://github.com/GloamingCN/Sentinel>（版本由 `/api/v1/health` 动态获取，
+  失败降级）。
 - **Rust 扫描**：`cargo audit`（advisory-db 1651 条，2026-12-16）0 漏洞、exit 0；
   3 条 unmaintained warning（`RUSTSEC-2026-0543 chrono 0.4.46`、
   `RUSTSEC-2026-0555 chrono-tz 0.10.4`、`RUSTSEC-2025-0134 rustls-pemfile 2.2.0`
@@ -1563,7 +1566,10 @@
   §3/§4.1）——`docs/PLAN.md` §6.3/§9 旧“abuse.ch 为 CC0-1.0”表述已过时，
   PLAN 原文不改，在 `THIRD_PARTY.md`/`SUPPLY_CHAIN.md`/`deploy/rules/LICENSES.md`/
   `config/sentinel.example.toml` 注明并由 `rules::source::license_for`、规则页与
-  全局页脚展示；ClickHouse `rule_sources.license` 写入固定字符串：`et/open` →
+  只读 `/about` 页展示（全局页脚精简为产品名 +「关于与许可」链接 + MaxMind/
+  DB-IP 简要署名，不再放规则源摘要；`/about` 在匿名、登录、开放模式与后端
+  不可达时均可访问，登录页底部与页脚提供入口）；ClickHouse `rule_sources.license`
+  写入固定字符串：`et/open` →
   `mixed GPLv2/BSD`；`abuse.ch/sslbl-cert`（及旧 `abuse.ch/feodotracker`、
   `abuse.ch/sslbl-ja3`）→ `CC0-1.0`；`abuse.ch/urlhaus` 与 `abuse.ch/threatfox`
   → `abuse.ch Terms of Use (commercial use may require subscription)`；可选示例源
@@ -1572,7 +1578,8 @@
   调整为 `et/open`、`abuse.ch/sslbl-cert`、
   `abuse.ch/threatfox`、`abuse.ch/urlhaus`，旧 `feodotracker`/`sslbl-ja3` 退出
   默认列表（`feodo-csv` 解析器保留）。GeoIP 不打包数据库；MaxMind GeoLite2（EULA/署名示例）与 DB-IP
-  Lite（CC BY 4.0，页脚含 DB-IP 链接）署名已进配置注释、WebUI 页脚与
+  Lite（CC BY 4.0，页脚与 `/about` 均含 DB-IP 链接）署名已进配置注释、
+  WebUI 页脚（保留 MaxMind 完整署名句与 DB-IP 链接）、只读 `/about` 页与
   `THIRD_PARTY.md`。`deploy/rules/LICENSES.md` 随包分发。
 - **测试与遗留**：`scripts/test_sbom.py`（stdlib unittest）覆盖双文档 lock 解析/
   平台过滤、`NOASSERTION`/空许可拒绝、SPDX 括号/运算符、严格 mode、`--check`
@@ -3847,7 +3854,7 @@
 - `web/src/lib/components/AppShell.svelte` 将原左侧纵向导航栏改为单一 sticky 顶部 `<header>`（`sticky top-0 z-30 border-b border-topbar-line bg-topbar`）两行结构：第一行保留品牌链接 → `/dashboard`、统一检索表单（`form role="search"` + `#global-search` + 按钮「检索」/「跳转中…」）、`ThemeToggle variant="topbar"`、开放模式 badge「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+「账号角色 …」+「退出登录」/「退出中…」；`searchError`/`logoutError` 提示条仍在 header 之后。第二行为全局唯一的 `nav[aria-label="主导航"]` 横向导航（`flex min-w-0 items-stretch gap-1 overflow-x-auto border-t border-topbar-line px-2 sm:px-3`）。
 - 导航 8 项顺序与中文标签不变：总览（`/dashboard`）、告警 Triage（`/alerts`）、流量（`/flows`）、事件（`/events`）、规则（`/rules`）、资产（`/assets`）、传感器（`/sensor`）、设置（`/settings`）；每项带 16×16 内联 SVG 图标（`AppShell.svelte` 的 `navIcons`），`nav.ts` 的 `pending` 项显示「建设中」小标签。当前项 `aria-current="page"`，激活样式为底部 2px `topbar-accent` 信号条 + `bg-topbar-line/40` 半透明底 + `font-semibold text-topbar-ink`；非当前 `text-topbar-muted`，hover `bg-topbar-line/30 text-topbar-ink`，`focus-visible` outline 用 `topbar-accent`（负偏移 `-outline-offset-2`）；导航项 `h-10 shrink-0 whitespace-nowrap`。
 - 删除桌面侧栏（原 `aside w-48`）与 lg 以下第二套换行导航；DOM 只保留这一套 nav。窄屏/移动端策略为导航行容器内 `overflow-x-auto` 横向滚动：不折行、不遮挡内容、无页面级横向溢出；取舍是不用汉堡折叠菜单（保持全部入口始终可见、不引入开合状态与新交互，并兼容 E2E 的 `nav[aria-label="主导航"] a:visible` 选择器）。
-- 新增 skip link「跳到主要内容」→ `#main-content`（`sr-only`，聚焦可见）；`let headerHeight = $state(0)` + `<header ... bind:clientHeight={headerHeight}>`（Svelte 5 维度绑定，ResizeObserver 驱动）实测 sticky header 高度，`<main id="main-content" tabindex="-1">` 兜底类名 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6`，并在测量后写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight` 为 0 时不写 inline，使用类名兜底）。这样 Enter 后滚动落点在 sticky 两行 header 下方，覆盖窄屏 320 已登录账号区折行、经典滚动条占用导航行等情况。页脚新增 `SENTINEL P3 · WebUI` 文案（原侧栏底部），GeoIP/规则源许可全文外链保留。顶栏不新增传感器/摄取状态指示：传感器健康仍只在总览页 `OverviewHeader` 展示，顶栏右侧保留原有元素。
+- 新增 skip link「跳到主要内容」→ `#main-content`（`sr-only`，聚焦可见）；`let headerHeight = $state(0)` + `<header ... bind:clientHeight={headerHeight}>`（Svelte 5 维度绑定，ResizeObserver 驱动）实测 sticky header 高度，`<main id="main-content" tabindex="-1">` 兜底类名 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-[12rem] p-3 sm:scroll-mt-[6.5rem] sm:p-4 lg:p-6`，并在测量后写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight` 为 0 时不写 inline，使用类名兜底）。这样 Enter 后滚动落点在 sticky 两行 header 下方，覆盖窄屏 320 已登录账号区折行、经典滚动条占用导航行等情况。当时页脚为 `SENTINEL P3 · WebUI` 文案与 GeoIP/规则源许可外链（2026-12-21 起已精简为产品名 `Sentinel` +「关于与许可」(`/about`) 链接 + MaxMind/DB-IP 简要署名，原 `SENTINEL P3 · WebUI` 与规则源摘要已移出，见文末「关于与许可页与页脚精简」）。顶栏不新增传感器/摄取状态指示：传感器健康仍只在总览页 `OverviewHeader` 展示，顶栏右侧保留原有元素。
 - 未改 token 值/未新增语义 token/未改 `web/src/app.css`；打印样式未变（深色 token 覆盖仍在 `@media screen` 内）；主题持久化与 `app.html` 预绘脚本未动；后端/API/OpenAPI 未改。
 
 ### 纯逻辑、测试与文档
@@ -3866,7 +3873,7 @@
 - 品牌响应式退化：链接 `aria-label="SENTINEL 总览"`、`shrink-0`；30×30 内联 SVG 图标始终显示，词标容器 `hidden flex-col leading-tight md:flex`（`<md` 仅图标，`md+` 显示 `SENTINEL`），副标题 `被动网络 IDS · 监听台` 为 `hidden text-[11px] text-topbar-muted wide:block`（仅 `wide+` 即 1440px 显示）。导航链接 `shrink-0 whitespace-nowrap`、不固定 `h-14`（由导航容器 `h-14` + `items-stretch` 自适应高度），16×16 图标 `hidden h-4 w-4 shrink-0 wide:block`（仅 `wide+` 显示），文字标签始终显示；8 项顺序与标签不变（总览、告警 Triage、流量、事件、规则、资产、传感器、设置）。1440/1080 视口 8 项完整显示；更窄只在导航容器内横向滚动，不折行、不产生页面级横向溢出；320×640 下同样可滚到「设置」并点击、无页面级溢出。
 - 右侧区顺序：统一检索放大镜按钮 → `ThemeToggle variant="topbar"` → 开放模式 badge「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+ 仅 `wide+`（1440）的「账号角色 …」+「退出登录」/「退出中…」。用户名 `<sm` 隐藏（`max-w-24 xl:max-w-32`）；退出按钮 `btn btn-ghost btn-sm px-2`。
 - `ThemeToggle.svelte` 按 `variant` 区分：仅 `variant === 'topbar'` 时文字 `hidden text-[12px] leading-none sm:inline`（`<sm` 仅图标）；登录页 `variant="page"` 使用 `text-[12px] leading-none`，所有宽度保留「深色/浅色」文字；两者均保留 `aria-pressed`/`aria-label`/`title`/`onclick`。
-- skip link「跳到主要内容」与 `#main-content` 保留；`<main>` 兜底类 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-20 p-3 sm:p-4 lg:p-6`（原 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]` 改为 `scroll-mt-20`），`headerHeight > 0` 时仍写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（ResizeObserver 驱动）适配单行实际高度；页脚 `SENTINEL P3 · WebUI` 与许可外链不变。
+- skip link「跳到主要内容」与 `#main-content` 保留；`<main>` 兜底类 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-20 p-3 sm:p-4 lg:p-6`（原 `scroll-mt-[12rem] sm:scroll-mt-[6.5rem]` 改为 `scroll-mt-20`），`headerHeight > 0` 时仍写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（ResizeObserver 驱动）适配单行实际高度；页脚（2026-12-21 起已精简为产品名 `Sentinel` +「关于与许可」链接 + MaxMind/DB-IP 简要署名，原 `SENTINEL P3 · WebUI` 与规则源摘要移出，见文末）。
 
 ### 统一检索浮层
 
@@ -3937,7 +3944,7 @@
   `left=656`）；`web/e2e/specs/info-hint.spec.ts` 15 个常规用例 + 截图用例（新增焦点移出后 Escape
   探针 ≥1 且不抢焦点、NtpPanel 真实确认对话框共存时 Escape 正常关闭并归还打开按钮、滚动后聚焦屏外触发器等待 200ms
   仍可见、720×360 底部翻转 `data-placement="top"` 与 6px 间距、1440/720/320 水平居中/8px 夹紧与
-  6px 垂直间距、20px 根字号 1024/320 实测宽度不溢出），E2E spec 共 17 个。最终 `scripts/ci.sh web
+  6px 垂直间距、20px 根字号 1024/320 实测宽度不溢出），E2E spec 当时共 17 个（合并关于与许可页后仓库共 18 个）。最终 `scripts/ci.sh web
   openapi e2e embed`（`SENTINEL_TEST_CLICKHOUSE=1`）结果：Vitest **58 个测试文件 / 699
   个用例**通过、Playwright **66 passed**、OpenAPI up to date、embed 退出码 0；12 张真实截图在
   `/tmp/opencode/infohint-shots/`（`infohint-{theme}-{width}x{height}-{title|server}.png`）。文档同步
@@ -3947,3 +3954,9 @@
   effect 跟踪）；E2E 仅覆盖 NtpPanel 的字符串 text 试点，snippet/空 text/自定义 id/class/title
   运行时由静态契约覆盖；未在 Firefox/Windows 经典滚动条平台实测 `documentElement.clientWidth` 与
   `100vw` 差值；`scroll` 守卫 100ms 为经验值，超长平滑滚动仍可能关闭浮层（预期行为）。
+
+## 关于与许可页与页脚精简（2026-12-21，分支 `about-license`）
+
+- **页面与路由**：新增只读路由 `/about`「关于与许可」（`web/src/routes/about/+page.svelte`），匿名、登录、开放模式（`require_auth=false`）与后端不可达时均可访问；入口为登录页底部链接与全局页脚组件（`web/src/lib/components/AppFooter.svelte`，由 `AppShell.svelte` 与 `/about` 匿名独立框架渲染）的「关于与许可」链接，直接访问 `/about` 亦可。页面展示产品信息（版本由 `GET /api/v1/health` 动态获取，失败降级；自身许可 Apache-2.0 与仓库 <https://github.com/GloamingCN/Sentinel>）、开源组件（WebUI 与 Rust 主要依赖；运行组件 Suricata、ClickHouse 服务端、Debian `trixie-slim` 基础镜像）、威胁情报/规则源许可与署名（ET Open、SSLBL、URLhaus、ThreatFox、IPsum、本地规则与历史 Feodo 源）与 GeoIP 署名（MaxMind 完整署名句 + DB-IP CC BY 4.0 链接）；ClickHouse 以镜像/二进制形式随发行介质附带时的声明义务、Debian 基础镜像许可/归属、Suricata 随发行形态附带义务、ThreatFox/URLhaus 商业使用订阅与历史 Feodo 源当前适用条款等条目标注“待法务确认”。
+- **页脚**：`AppFooter.svelte`（由 `AppShell.svelte` 与 `/about` 匿名独立框架两处渲染的全局页脚）移除 `SENTINEL P3 · WebUI` 文案与规则源许可长摘要，精简为产品名 `Sentinel`、「关于与许可」(`/about`) 链接与 MaxMind/DB-IP 简短署名；合规必须可达的 MaxMind 完整署名句（<https://www.maxmind.com>）与 DB-IP 链接（锚文本「IP Geolocation by DB-IP」，<https://db-ip.com>，CC BY 4.0）保留，`/about` 同样展示这两项。规则源完整许可与署名收拢至 `/about` 与 `docs/THIRD_PARTY.md`。
+- **文档与测试**：`docs/THIRD_PARTY.md` 补录 ClickHouse 服务端、Debian `trixie-slim` 基础镜像、历史 `abuse.ch/feodotracker` 自定义源与依赖许可复核，并在 §5/§6/§7 更新 `/about` 与页脚署名要求、列出待法务确认项；同步 `deploy/rules/LICENSES.md`、`docs/USER.md`（新增 §10「关于与许可（/about）」与 §4.1 页脚描述）、`docs/CHANGELOG.md`、`web/README.md`。新增 E2E `web/e2e/specs/about-license.spec.ts`（覆盖 `/about` 匿名/登录/开放模式与后端不可达入口、页脚精简/署名链接与版本获取失败降级；合并后 spec 文件共 18 个）。旧页脚 `SENTINEL P3 · WebUI` 仅作为 2026-12-20 历史记录保留，不再代表当前实现。

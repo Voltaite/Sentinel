@@ -19,8 +19,9 @@
   `abuse.ch/threatfox`、`abuse.ch/urlhaus`）；`ipsum` 只是可选示例源，默认不启用，
   需手工加入配置并重启后生效。旧的 `abuse.ch/feodotracker` 与
   `abuse.ch/sslbl-ja3` 已从默认列表移除（数据集为空/长期未更新）；若作为自定义
-  源使用，其许可仍为 CC0-1.0（abuse.ch Terms of Use §3.4），`feodo-csv` 格式
-  解析器保留兼容。Feodo/SSLBL/YARAify 目前按 CC0 原则商用与非商用均免费无限制。
+  源使用，其历史许可注记仍为 CC0-1.0（abuse.ch Terms of Use §3.4；Feodo 历史
+  兼容源当前适用条款待法务确认），`feodo-csv` 格式解析器保留兼容。
+  Feodo/SSLBL/YARAify 此前按 CC0 原则商用与非商用均免费无限制。
 - abuse.ch Terms of Use 于 2025-11-04 生效、2026-10-21 更新：平台免费但受公平
   使用/用量限制；非营利/非商用可访问，超出限额可能限流（账号可被临时限制最长
   72 小时）；公司/商业用途（URLhaus/ThreatFox/MalwareBazaar 等）可能需要
@@ -44,3 +45,6 @@
   `Unlicense`（The Unlicense，公共领域）。
 - 更完整的第三方组件、GeoIP 数据库与 Suricata 许可见仓库根目录
   `docs/THIRD_PARTY.md`。
+- WebUI 只读 `/about`（关于与许可）页面汇总展示规则源许可与署名、GeoIP
+  署名及许可入口（匿名/登录/开放模式均可访问，登录页底部与页脚提供入口）；
+  规则源完整许可与分发要求仍以本文与 `docs/THIRD_PARTY.md` 为准。

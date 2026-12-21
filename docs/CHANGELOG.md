@@ -40,12 +40,41 @@
   `web/e2e/specs/info-hint.spec.ts`（15 个常规用例 + 截图用例：新增焦点移出后
   Escape 不被吞且不抢焦点、NtpPanel 真实确认对话框与浮层共存时 Escape 关闭对话框并
   归还焦点、滚动后键盘聚焦屏外触发器仍保持浮层、短视口底部翻转 `data-placement="top"`
-  与 6px 间距、8px 水平夹紧/居中、20px 根字号 320/1024 不溢出；E2E spec 共 17 个）；
+  与 6px 间距、8px 水平夹紧/居中、20px 根字号 320/1024 不溢出；E2E spec 共 17 个，与 `about-license.spec.ts` 合并后共 18 个）；
   Vitest **58 个测试文件 / 699 个用例**全部通过，`scripts/ci.sh e2e` Playwright
   **66 passed**，`scripts/ci.sh web openapi`、`embed` 退出码 0；12 张截图输出
   `/tmp/opencode/infohint-shots/`（`infohint-{theme}-{width}x{height}-{title|server}.png`）。
   文档同步 `CONTEXT.md`、`web/README.md`、`web/DESIGN_SCIFI.md`、`docs/USER.md`
   与本文件。
+
+### 关于与许可页与页脚精简（2026-12-21）
+
+- 新增只读页面 `/about`「关于与许可」：匿名、登录、开放模式与后端不可达时
+  均可访问；登录页底部链接与应用壳页脚「关于与许可」链接为入口。页面展示
+  产品信息（版本经 `GET /api/v1/health` 动态获取，失败降级；自身许可
+  Apache-2.0 与仓库链接 `https://github.com/GloamingCN/Sentinel`）、开源组件
+  （WebUI 与 Rust 主要依赖，以及 Suricata、ClickHouse 服务端、Debian
+  `trixie-slim` 基础镜像等运行组件）、威胁情报/规则源许可与署名、GeoIP 的
+  MaxMind 完整署名句与 DB-IP CC BY 4.0 链接；若 ClickHouse 以镜像/二进制形式
+  随发行介质附带时的声明义务、Debian 基础镜像许可/归属、Suricata 随发行形态
+  附带义务、ThreatFox/URLhaus 商业使用订阅及历史 Feodo 源当前适用条款等标注
+  “待法务确认”。
+- 页脚重构：`web/src/lib/components/AppFooter.svelte`（由 `AppShell.svelte`
+  与 `/about` 匿名独立框架渲染）移除 `SENTINEL P3 · WebUI` 文案与规则源许可长摘要，精简为产品名
+  `Sentinel`、「关于与许可」(`/about`) 链接与 MaxMind/DB-IP 简短署名；保留
+  MaxMind 完整署名句与 DB-IP 链接（锚文本「IP Geolocation by DB-IP」，
+  `https://db-ip.com`），规则源完整许可与署名移入 `/about`。
+- 文档：`docs/THIRD_PARTY.md` 补录 ClickHouse 服务端（Apache-2.0，独立外部
+  服务，不链接不内嵌）、`debian:trixie-slim` 基础镜像（Docker 基础镜像，
+  许可/归属待法务确认，`packaging/Dockerfile` 以 digest 固定）与历史
+  `abuse.ch/feodotracker` 自定义源说明，并复核 Rust 主要 crate 与 WebUI
+  主要直接依赖许可；Suricata 与 abuse.ch 商业使用/署名义务标出待法务确认项，
+  更新 §5/§6 的 `/about` 与页脚署名要求及 §7 2026-12-21 核对记录。同步
+  `deploy/rules/LICENSES.md`、`docs/USER.md` 新增 §10「关于与许可（/about）」
+  并更新页脚描述、`CONTEXT.md`、`web/README.md`。
+- 测试：新增 E2E `web/e2e/specs/about-license.spec.ts`（覆盖 `/about` 在
+  匿名/登录/开放模式与后端不可达时入口可用、页脚精简与署名/链接及版本获取
+  失败降级），E2E spec 合并后共 18 个（含 InfoHint 的 `info-hint.spec.ts`）。
 
 ### 总览页头时间分布条与 traffic.trend（2026-12-20）
 

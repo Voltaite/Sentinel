@@ -1,5 +1,8 @@
 <script lang="ts">
-	import { loginErrorMessage, validateLoginForm } from '$lib/auth/login';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+
+	import { loginErrorMessage, sanitizeRedirect, validateLoginForm } from '$lib/auth/login';
 	import { loginSession } from '$lib/auth/session';
 	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 
@@ -7,6 +10,14 @@
 	let password = $state('');
 	let errorMessage = $state<string | null>(null);
 	let submitting = $state(false);
+	// Reading query parameters during prerender throws in SvelteKit; resolve
+	// redirectTo in a client-only effect so the static login output stays valid.
+	let redirectTarget = $state('');
+	$effect(() => {
+		const raw = page.url.searchParams.get('redirectTo');
+		redirectTarget = raw ? sanitizeRedirect(raw, '') : '';
+	});
+
 
 	async function handleSubmit(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
@@ -130,5 +141,16 @@
 
 			<p class="text-center text-[11px] text-ink-3">本地会话认证 · Cookie + CSRF</p>
 		</form>
+
+		<p class="mt-4 text-center text-[12px] text-ink-3">
+			<!-- eslint-disable svelte/no-navigation-without-resolve -->
+			<a
+				class="underline hover:text-ink-2"
+				href={redirectTarget
+					? `${resolve('/about')}?redirectTo=${encodeURIComponent(redirectTarget)}`
+					: resolve('/about')}>关于与许可</a
+			>
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
+		</p>
 	</div>
 </div>
