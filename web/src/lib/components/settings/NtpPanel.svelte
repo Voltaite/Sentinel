@@ -12,6 +12,7 @@
 		type SettingsSummary
 	} from '$lib/api/client';
 	import { sessionStore } from '$lib/auth/session';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import {
 		MAX_NTP_SERVERS,
 		addNtpServer,
@@ -33,6 +34,10 @@
 	} from '$lib/ntp/ntp';
 	import { canAccessSettings } from '$lib/settings/model';
 	import { dialogFocus } from '$lib/ui/dialog';
+
+	const NTP_CONFIG_HELP =
+		'更改先保存为草稿（PATCH /api/v1/settings），再到“应用与版本”页应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
+	const NTP_SERVER_HELP = '主机名、IPv4 或 IPv6 地址（不允许方括号、端口或 %zone）。';
 
 	interface Props {
 		settings: SettingsSummary;
@@ -612,13 +617,15 @@
 		<section class="panel min-w-0 p-3" aria-labelledby="ntp-config-title">
 			<header class="flex flex-wrap items-start justify-between gap-2">
 				<div class="min-w-0">
-					<h2 id="ntp-config-title" class="text-[13px] leading-[18px] font-semibold text-ink">
-						NTP 服务器配置
-					</h2>
-					<p class="mt-0.5 break-words text-[12px] leading-snug text-ink-3">
-						更改先保存为草稿（PATCH /api/v1/settings），再到“应用与版本”页应用到主机；NTP
-						无认证，可被欺骗，建议使用可信服务器。
-					</p>
+					<div class="flex min-w-0 flex-wrap items-center gap-1">
+						<h2
+							id="ntp-config-title"
+							class="min-w-0 text-[13px] leading-[18px] font-semibold text-ink"
+						>
+							NTP 服务器配置
+						</h2>
+						<InfoHint text={NTP_CONFIG_HELP} label="NTP 服务器配置" />
+					</div>
 				</div>
 				<div class="flex flex-wrap items-center gap-2 text-[11px]">
 					<span
@@ -733,26 +740,27 @@
 										{index + 1}
 									</span>
 									<div class="min-w-0 flex-1 basis-[16rem]">
-										<input
-											id={inputId}
-											type="text"
-											class="input num min-w-0"
-											data-testid={`ntp-server-input-${index}`}
-											value={server}
-											oninput={(event) => updateServer(index, event.currentTarget.value)}
-											placeholder="例如 ntp.aliyun.com 或 2001:db8::1"
-											autocomplete="off"
-											autocapitalize="off"
-											spellcheck="false"
-											inputmode="url"
-											aria-label={`NTP 服务器 ${index + 1}`}
-											aria-invalid={error ? 'true' : undefined}
-											aria-describedby={error ? errorId : helpId}
-											disabled={controlsDisabled}
-										/>
-										<p id={helpId} class="mt-1 break-words text-[11px] leading-snug text-ink-3">
-											主机名、IPv4 或 IPv6 地址（不允许方括号、端口或 %zone）。
-										</p>
+										<div class="flex min-w-0 flex-wrap items-center gap-1">
+											<input
+												id={inputId}
+												type="text"
+												class="input num min-w-0 flex-1"
+												data-testid={`ntp-server-input-${index}`}
+												value={server}
+												oninput={(event) => updateServer(index, event.currentTarget.value)}
+												placeholder="例如 ntp.aliyun.com 或 2001:db8::1"
+												autocomplete="off"
+												autocapitalize="off"
+												spellcheck="false"
+												inputmode="url"
+												aria-label={`NTP 服务器 ${index + 1}`}
+												aria-invalid={error ? 'true' : undefined}
+												aria-describedby={error ? errorId : helpId}
+												disabled={controlsDisabled}
+											/>
+											<InfoHint text={NTP_SERVER_HELP} label={`NTP 服务器 ${index + 1}`} />
+										</div>
+										<span id={helpId} class="sr-only">{NTP_SERVER_HELP}</span>
 										{#if error}
 											<p
 												id={errorId}
