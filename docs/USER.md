@@ -337,9 +337,10 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
 - 源行显示许可摘要（ET Open：BSD/GPLv2 混合；`abuse.ch/sslbl-cert`：CC0-1.0；
   `abuse.ch/threatfox`、`abuse.ch/urlhaus`：abuse.ch Terms of Use，公平使用，
   商业使用可能需 Spamhaus 付费订阅；可选示例源 `ipsum` 显示 `Unlicense`；
-  旧 `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3` 已从默认列表移除）与 GeoIP
-  页脚署名。`needs_auth_key` 的源提示去“设置 → 规则调度”的“规则源 Auth-Key”
-  配置，不触发该源失败告警。
+  旧 `abuse.ch/feodotracker`/`abuse.ch/sslbl-ja3` 已从默认列表移除）。WebUI
+  页脚提供 MaxMind/DB-IP 简短署名与「关于与许可」(`/about`) 入口，完整规则源
+  许可、GeoIP 署名与开源组件信息见 `/about`。`needs_auth_key` 的源提示去
+  “设置 → 规则调度”的“规则源 Auth-Key”配置，不触发该源失败告警。
 - 仍存在的缺口：本地覆盖/自定义规则没有 HTTP 读写接口；任务状态只在进程内，
   重启丢失。源类型（`format`）已由后端只读提供并在源行展示。需要手工覆盖或查看
   规则目录时请用 CLI 与规则目录（见 `ADMIN.md`）。
@@ -574,7 +575,7 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
   五种视口验证 `/alerts`、`/dashboard`、`/settings`、`/rules`、`/assets`、
   `/sensor`。总览/驾驶舱 KPI 网格在 1440/1920 四块一排、1366/1080 为 2×2、
   720 单列；总览模块在 720 单列堆叠，表格类宽内容仅容器内横向滚动、不撑破页面；
-  窄屏表格降级为多行标签卡片。顶部导航与品牌、检索/主题/账号同处单行 sticky 顶栏（不再分两行），8 项横向排列：当前页底部 2px 信号条高亮（`aria-current="page"`），窄屏时在导航容器内横向滚动，不折行、不遮挡内容、不产生页面级横向溢出（320×640 下也已验证无页面级溢出，无汉堡折叠菜单，入口始终可见）。单行顶栏契约由 Vitest `appshell-topbar.test.ts` 覆盖；`top-nav.spec.ts` 覆盖桌面唯一主导航、8 项顺序/href、`aria-current` 切换与品牌链接回 `/dashboard`、1920/1440/1080/720 视口无页面级横向溢出、1440/1080 控件同行与完整导航、1080×1080 认证态完整导航/角色 badge/右侧控件同行不滚动、窄视口「设置」可滚到并点击、320×640 认证态页面无横向溢出、Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（Enter 后落点不被 sticky header 遮挡，主内容按实测 header 高度写 inline `scroll-margin-top`，兜底 `scroll-mt-20`）；E2E 由 `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）、`theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标动画/过渡结束（不受页面骨架 `animate-pulse` 影响）且登录页 320 保留文字标签）与新增 `topbar-search.spec.ts`（8 个用例：默认收起、1440/720/640/320 展开聚焦与浮层在视口内、Esc 仅在焦点位于浮层/触发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未阻止的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关闭、有效查询跳转且触发按钮重新获得焦点、非法输入错误提示且正常检索流程页面仅一处 `role=alert`（`logoutError` 横幅独立）、错误态关闭后重新展开无残留提示、路由/历史后浮层关闭）覆盖，spec 共 17 个（含 #21 的 `rule-source-labels.spec.ts`、单行顶栏的 `topbar-search.spec.ts`、总览时间分布条的 `overview-timeline.spec.ts` 与 InfoHint 的 `info-hint.spec.ts`）。合并 #21 后复测：Vitest 56 个测试文件 / 642 个用例全部通过，Playwright E2E 43 passed（约 1.5m，含 `rule-source-labels.spec.ts` 2 个用例）；合并 #23 后 Vitest 57 个测试文件 / 675 个用例全部通过，Playwright E2E 51 passed（约 1.9m，含 `overview-timeline.spec.ts` 8 个常规用例），`scripts/ci.sh web openapi`、`TZ=America/New_York pnpm -C web test`、`pnpm -C web build` 与 `scripts/ci.sh e2e` 均退出码 0（`embed` 仅在合并前单行顶栏分支复测退出码 0）。已知未覆盖：角色不一致（`effective_role !== role`）的种子账号 E2E 未做；Firefox/Windows 经典滚动条环境未实测；Escape 与告警抽屉/对话框同时在焦点的组合场景仍无专门 E2E（已用 window 冒泡探针验证焦点移出浮层时页面级监听收到未阻止的 Escape）。`responsive.spec.ts` 继续覆盖五视口六页面与 KPI 网格。1280 宽、部分窄屏组合与打印/PDF 输出未做人工复核。
+  窄屏表格降级为多行标签卡片。顶部导航与品牌、检索/主题/账号同处单行 sticky 顶栏（不再分两行），8 项横向排列：当前页底部 2px 信号条高亮（`aria-current="page"`），窄屏时在导航容器内横向滚动，不折行、不遮挡内容、不产生页面级横向溢出（320×640 下也已验证无页面级溢出，无汉堡折叠菜单，入口始终可见）。单行顶栏契约由 Vitest `appshell-topbar.test.ts` 覆盖；`top-nav.spec.ts` 覆盖桌面唯一主导航、8 项顺序/href、`aria-current` 切换与品牌链接回 `/dashboard`、1920/1440/1080/720 视口无页面级横向溢出、1440/1080 控件同行与完整导航、1080×1080 认证态完整导航/角色 badge/右侧控件同行不滚动、窄视口「设置」可滚到并点击、320×640 认证态页面无横向溢出、Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（Enter 后落点不被 sticky header 遮挡，主内容按实测 header 高度写 inline `scroll-margin-top`，兜底 `scroll-mt-20`）；E2E 由 `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）、`theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标动画/过渡结束（不受页面骨架 `animate-pulse` 影响）且登录页 320 保留文字标签）与新增 `topbar-search.spec.ts`（8 个用例：默认收起、1440/720/640/320 展开聚焦与浮层在视口内、Esc 仅在焦点位于浮层/触发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未阻止的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关闭、有效查询跳转且触发按钮重新获得焦点、非法输入错误提示且正常检索流程页面仅一处 `role=alert`（`logoutError` 横幅独立）、错误态关闭后重新展开无残留提示、路由/历史后浮层关闭）覆盖，spec 当前共 18 个（含 #21 的 `rule-source-labels.spec.ts`、单行顶栏的 `topbar-search.spec.ts`、总览时间分布条的 `overview-timeline.spec.ts`、InfoHint 的 `info-hint.spec.ts` 与关于与许可页的 `about-license.spec.ts`）。合并 #21 后复测：Vitest 56 个测试文件 / 642 个用例全部通过，Playwright E2E 43 passed（约 1.5m，含 `rule-source-labels.spec.ts` 2 个用例）；合并 #23 后复测 Vitest 57 个测试文件 / 675 个用例全部通过，Playwright E2E 51 passed（约 1.9m，含 `overview-timeline.spec.ts` 8 个常规用例）；2026-12-21 InfoHint 审查修复后在 main 上复测 Vitest 58 个测试文件 / 699 个用例全部通过，Playwright E2E 66 passed（含 `info-hint.spec.ts` 15 个常规用例）；关于与许可页与页脚精简分支实测 Vitest 58 个测试文件 / 681 个用例全部通过，Playwright E2E 17 个 spec / 56 个用例全部通过（约 2.0m，含 `about-license.spec.ts` 5 个用例）；`scripts/ci.sh web openapi`、`TZ=America/New_York pnpm -C web test`、`pnpm -C web build`、`scripts/ci.sh e2e` 与 `scripts/ci.sh embed` 均退出码 0（新静态资产嵌入 `target/release/sentinel`）；两分支合并后仓库共 59 个 Vitest 测试文件、18 个 E2E spec（`find`/`ls` 静态计数），合并后门禁尚未复跑。已知未覆盖：角色不一致（`effective_role !== role`）的种子账号 E2E 未做；Firefox/Windows 经典滚动条环境未实测；Escape 与告警抽屉/对话框同时在焦点的组合场景仍无专门 E2E（已用 window 冒泡探针验证焦点移出浮层时页面级监听收到未阻止的 Escape；InfoHint 与 NtpPanel 确认对话框共存由 `info-hint.spec.ts` 覆盖）。`responsive.spec.ts` 继续覆盖五视口六页面与 KPI 网格。1280 宽、部分窄屏组合与打印/PDF 输出未做人工复核。
 - 页面使用 Tailwind + SvelteKit 静态产物；图表在进入总览或包含图表的页面时动态
   加载 ECharts（首次加载可能稍慢，体积约 >500 kB 提示，见 `KNOWN_ISSUES.md`）。
 - 浏览器端测试目前为 Vitest（node 环境）覆盖纯函数/请求逻辑 + Playwright 浏览器
@@ -615,3 +616,33 @@ MITRE 战术/技术及常见 Suricata 分类）以中文显示；字典未收录
   §10）；未安装时按钮会明确报服务控制通道不可用（503），可继续在本机用
   `sudo systemctl restart sentinel.service` / `sudo systemctl reload suricata.service`
   手动操作（见 `RUNBOOK.md` §2.1）。
+
+## 10. 关于与许可（`/about`）
+
+- `/about` 是只读的「关于与许可」页面，不需要登录：匿名访问、开放模式
+  （`require_auth=false`）与登录后均可打开，后端 API 不可达时页面仍可访问。
+  入口包括登录页底部的「关于与许可」链接、登录后/开放模式应用壳页脚的同一
+  链接，也可直接访问 `/about`。
+- 页面展示：产品信息（版本从 `/api/v1/health` 动态获取；后端返回 503 降级响应
+  时仍展示版本并标注「服务降级（部分依赖不可用）」，无响应数据时显示「暂时
+  无法获取（后端不可达）」而不阻塞页面；自身许可 Apache-2.0 与仓库
+  <https://github.com/GloamingCN/Sentinel>）、主要开源组件（WebUI 与 Rust
+  后端依赖，以及 Suricata、ClickHouse 服务端、Debian `trixie-slim` 基础镜像
+  等运行组件）、威胁情报/规则源（ET Open、SSLBL、URLhaus、ThreatFox、IPsum、
+  本地规则及历史兼容源说明；附上游/许可条款外链，如 ET 官方规则页与 FAQ、
+  abuse.ch Terms of Use、Spamhaus 付费订阅说明、The Unlicense）的许可与署名，
+  以及 GeoIP 数据署名（MaxMind 完整署名句与 DB-IP 的 CC BY 4.0 链接）。
+- 页脚已精简为产品名 Sentinel、「关于与许可」链接与 MaxMind/DB-IP 简短署名
+  （仍保留 MaxMind 完整署名句与 DB-IP 链接）；规则源许可长摘要与完整说明
+  统一在 `/about` 展示，MaxMind 与 DB-IP 的署名及链接在页脚与 `/about` 均可
+  查到。
+- 页面中标注「待法务确认」的条目（如 ClickHouse 服务端镜像/随包分发声明、
+  Debian `trixie-slim` 基础镜像的许可/归属、Suricata 随发行形态附带时的
+  GPLv2+ 义务、ThreatFox/URLhaus 商业使用是否需 Spamhaus 付费订阅、历史
+  Feodo 源的当前适用条款等）以页面与 `docs/THIRD_PARTY.md` 为准，不构成已
+  确认的法律结论。
+- 完整许可与组件清单见仓库中的 `LICENSE`、`docs/THIRD_PARTY.md`、
+  `docs/sbom/sentinel-sbom.cdx.json` 与 `deploy/rules/LICENSES.md`；安装包内分别位于
+  `/usr/share/doc/sentinel/LICENSE`、`/usr/share/doc/sentinel/THIRD_PARTY.md`、
+  `/usr/share/doc/sentinel/sbom/sentinel-sbom.cdx.json` 与
+  `/usr/share/sentinel/rules/LICENSES.md`。
