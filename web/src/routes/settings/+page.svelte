@@ -31,6 +31,8 @@
 		settingsAccessMessage,
 		settingsErrorMessage
 	} from '$lib/settings/model';
+	import { generatedFileNameLabel } from '$lib/settings/format';
+	import { settingKeyLabel } from '$lib/settings/labels';
 	import { formatTimestamp } from '$lib/utils/format';
 
 	type TabId = 'config' | 'ntp' | 'apply' | 'transfer' | 'users' | 'audit' | 'tokens';
@@ -297,7 +299,7 @@
 			formStale = false;
 			formKey += 1;
 			actionNotice = next.draft_pending
-				? '草稿已保存（draft_pending=true），需要点击“应用配置”后才会生效；下方已显示与已应用版本的 diff。'
+				? '草稿已保存，需要点击“应用配置”后才会生效；下方已显示与已应用版本的差异。'
 				: '草稿已保存，当前没有待应用变更。';
 			return true;
 		} catch (error) {
@@ -336,10 +338,10 @@
 			if (!alive) return;
 			applyResult = result;
 			actionNotice = regenerate
-				? `已重新生成运行时文件并应用：版本 v${result.version}。`
+				? `已重新生成全部文件并应用：版本 v${result.version}。`
 				: `配置已应用：版本 v${result.version}。`;
 			if (result.needs_restart.length > 0) {
-				actionNotice += ` 有 ${result.needs_restart.length} 项需重启 serve 才会生效。`;
+				actionNotice += ` 有 ${result.needs_restart.length} 项需重启 Sentinel 服务才会生效。`;
 			}
 			await loadAll(false);
 			bumpNtpStatusRefresh();
@@ -370,8 +372,8 @@
 			const result = await rollbackSettings(version);
 			if (!alive) return { ok: false, error: '页面已离开。' };
 			applyResult = result;
-			rollbackNotice = `已回滚到版本 v${version} 并生成新版本 v${result.version}；回滚只恢复非敏感配置，已保存的 secret 值保留当前，不随版本恢复。`;
-			actionNotice = `配置已回滚：新版本 v${result.version}（来源 v${version}），secret 值保持当前。`;
+			rollbackNotice = `已回滚到版本 v${version} 并生成新版本 v${result.version}；回滚只恢复非敏感配置，已保存的密钥值保留当前，不随版本恢复。`;
+			actionNotice = `配置已回滚：新版本 v${result.version}（来源 v${version}），密钥值保持当前。`;
 			resetFormAfterLoad = true;
 			await loadAll(false);
 			bumpNtpStatusRefresh();
@@ -419,9 +421,9 @@
 		<div class="flex flex-wrap items-center gap-2">
 			<span
 				class="badge border-line bg-sunken text-ink-3"
-				title="GET /api/v1/settings 与 /api/v1/settings/versions"
+				title="系统配置与版本记录"
 			>
-				数据源 /api/v1/settings
+				配置数据
 			</span>
 			{#if canAccess}
 				<button
@@ -450,8 +452,7 @@
 		</section>
 	{:else}
 		<p class="panel-sunken px-3 py-2 text-[12px] leading-snug text-ink-2">
-			用户管理可在“用户”标签页通过 <code class="num">/api/v1/users</code> 完成（仅管理员）；本机 CLI
-			<code class="num">sentinel user add/reset/passwd/disable</code> 仍可用于初始化与应急。API 令牌管理见“API 令牌”标签页。
+			用户管理可在“用户”标签页完成（仅管理员）；API 令牌管理见“API 令牌”标签页。
 		</p>
 
 		{#if actionError || actionNotice}
@@ -515,12 +516,12 @@
 				<div
 					class="panel min-w-0 p-3 {settings.draft_pending ? 'border-warn-line' : ''}"
 				>
-					<p class="text-[12px] leading-[17px] text-ink-3">草稿状态（desired）</p>
+					<p class="text-[12px] leading-[17px] text-ink-3">草稿状态</p>
 					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
 						{settings.draft_pending ? '草稿待应用' : '与已应用版本一致'}
 					</p>
 					<p class="mt-1 text-[11px] text-ink-3">
-						{settings.draft_pending ? '需在“应用与版本”执行应用' : 'draft_pending=false'}
+						{settings.draft_pending ? '需在“应用与版本”执行应用' : '与已应用版本一致'}
 					</p>
 				</div>
 				<div
@@ -528,10 +529,10 @@
 				>
 					<p class="text-[12px] leading-[17px] text-ink-3">生成文件状态</p>
 					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
-						{settings.drift ? `检测到 ${driftFiles.length} 个文件漂移` : '生成文件一致'}
+						{settings.drift ? `检测到 ${driftFiles.length} 个生成文件不一致` : '生成文件一致'}
 					</p>
 					<p class="mt-1 text-[11px] text-ink-3">
-						已跟踪 {settings.drift_files.length} 个运行时生成文件
+						已跟踪 {settings.drift_files.length} 个生成文件
 					</p>
 				</div>
 				<div
@@ -545,8 +546,8 @@
 					</p>
 					<p class="mt-1 break-words text-[11px] text-ink-3">
 						{settings.needs_restart.length > 0
-							? settings.needs_restart.join(', ')
-							: 'needs_restart 为空'}
+							? settings.needs_restart.map(settingKeyLabel).join('、')
+							: '无需重启'}
 					</p>
 				</div>
 			</div>
@@ -558,17 +559,16 @@
 			/>
 
 			<p class="panel-sunken px-3 py-2 text-[12px] leading-snug text-ink-2">
-				后端说明：{settings.note}
+				说明：保存草稿后不会立即生效，请在“应用与版本”执行应用；部分设置需要重启 Sentinel 服务才能生效。
 			</p>
 
 			{#if settings.drift}
 				<section class="min-w-0 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[13px] text-danger">
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
-							<h2 class="text-[13px] leading-[18px] font-semibold">生成文件漂移（drift）：磁盘文件与已应用版本记录的 SHA-256 不一致</h2>
+							<h2 class="text-[13px] leading-[18px] font-semibold">生成文件不一致：磁盘文件与已应用版本的记录不符</h2>
 							<p class="mt-1 text-[12px] leading-snug">
-								可能是生成文件被手工修改或丢失。可一键重新生成：以当前 desired 状态重写全部运行时文件并记录新版本（POST
-								/api/v1/settings/apply?regenerate=true）。
+								可能是生成文件被手工修改或丢失。可一键重新生成：按当前草稿状态重写全部生成文件并记录新版本。
 							</p>
 						</div>
 						<button
@@ -577,7 +577,7 @@
 							onclick={() => void runApply(true)}
 							disabled={busy || saving}
 						>
-							{applying === 'regenerate' ? '正在重新生成…' : '重新生成并修复（regenerate=true）'}
+							{applying === 'regenerate' ? '正在重新生成…' : '重新生成并修复'}
 						</button>
 					</div>
 					<ul class="mt-2 space-y-1.5">
@@ -593,13 +593,9 @@
 										: 'border-ok-line bg-ok-bg text-ok'}">
 										{file.drift ? (file.exists ? '已修改' : '文件缺失') : '一致'}
 									</span>
-									<span class="num min-w-0 break-all text-[12px] text-ink">{file.path}</span>
+									<span class="num min-w-0 break-all text-[12px] text-ink">{generatedFileNameLabel(file.path)}</span>
 								</div>
-								{#if file.drift}
-									<p class="num mt-1 break-all text-[11px] text-ink-3">
-										期望 {file.expected_sha256} · 实际 {file.actual_sha256 ?? '文件不存在'}
-									</p>
-								{/if}
+
 							</li>
 						{/each}
 					</ul>
@@ -610,9 +606,9 @@
 				<section class="min-w-0 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg p-3 text-[13px] text-warn">
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
-							<h2 class="text-[13px] leading-[18px] font-semibold">draft_pending：desired 草稿与已应用版本不同，尚未生效</h2>
+							<h2 class="text-[13px] leading-[18px] font-semibold">草稿与已应用版本不同，尚未生效</h2>
 							<p class="mt-1 text-[12px] leading-snug">
-								草稿已保存到 settings_desired；点击“应用配置”后才会校验并生成文件、记录新版本。
+								草稿已保存；点击“应用配置”后才会校验并生成文件、记录新版本。
 							</p>
 						</div>
 						<button
@@ -621,7 +617,7 @@
 							onclick={() => void runApply(false)}
 							disabled={busy || saving}
 						>
-							{applying === 'apply' ? '正在应用…' : '应用配置（POST /settings/apply）'}
+							{applying === 'apply' ? '正在应用…' : '应用配置'}
 						</button>
 					</div>
 				</section>
@@ -629,7 +625,7 @@
 
 			<SettingsDiff
 				diff={settings.diff}
-				title="草稿 vs 已应用版本差异（desired ↔ applied；保存 PATCH / 导入 / 回滚后会刷新）"
+				title="草稿与已应用版本差异（保存、导入或回滚后会刷新）"
 				emptyText="暂无配置差异。"
 			/>
 
@@ -735,8 +731,7 @@
 							<div class="min-w-0">
 								<h2 class="text-[13px] leading-[18px] font-semibold text-ink">应用与重新生成</h2>
 								<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-									POST /api/v1/settings/apply?regenerate=true|false ·
-									应用会校验 desired、生成运行时文件、记录 config_versions 版本并激活热更新项；失败时保留上一版本并记录 rejected 版本。
+									应用会校验草稿、生成文件、记录新版本并激活热更新项；失败时保留上一版本并记录被拒绝的版本。
 								</p>
 							</div>
 							<div class="flex flex-wrap items-center gap-2">
@@ -753,19 +748,18 @@
 									class="btn btn-md btn-secondary"
 									onclick={() => void runApply(true)}
 									disabled={busy || saving}
-									title="POST /api/v1/settings/apply?regenerate=true：即使无草稿变更也重新生成运行时文件，用于修复 drift"
+									title="即使无草稿变更也重新生成生成文件，用于修复生成文件不一致"
 								>
-									{applying === 'regenerate' ? '正在重新生成…' : '重新生成文件（regenerate=true）'}
+									{applying === 'regenerate' ? '正在重新生成…' : '重新生成文件'}
 								</button>
 							</div>
 						</header>
 						<p class="mt-2 text-[12px] leading-snug text-ink-3">
-							重新生成会以当前 desired 状态重写 suricata.yaml、rules-include.yaml、retention-policy.json、syslog.json 与
-							sentinel.toml，并记录一个新版本；用于修复磁盘生成文件被手工修改或丢失的 drift。
+							重新生成会按当前草稿状态重写全部生成文件，并记录一个新版本；用于修复磁盘生成文件被手工修改或丢失的情况。
 						</p>
 						{#if settings.needs_restart.length > 0}
 							<p class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
-								当前仍需重启 serve 才能生效的配置项：{settings.needs_restart.join(', ')}
+								当前仍需重启 Sentinel 服务才能生效的配置项：{settings.needs_restart.map(settingKeyLabel).join('、')}
 							</p>
 						{/if}
 					</section>

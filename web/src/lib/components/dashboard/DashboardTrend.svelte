@@ -23,11 +23,11 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">事件时间趋势</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				每个时间桶的告警总数与高危数（severity = 1）
+				每个时间桶的告警总数与高危数（严重级别）
 			</p>
 		</div>
 		<span class="num shrink-0 text-[12px] leading-snug text-ink-3">
-			粒度：{bucketLabel(bucketSeconds)}（{bucketSeconds}s）
+			粒度：{bucketLabel(bucketSeconds)}（{bucketSeconds} 秒）
 		</span>
 	</header>
 

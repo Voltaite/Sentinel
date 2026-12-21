@@ -200,7 +200,7 @@ describe('asset profile view conversion', () => {
 		});
 		expect(view.events.map((row) => row.key)).toEqual(['flows', 'dns', 'tls', 'http']);
 		expect(view.events[0]).toMatchObject({
-			label: '流量（flows）',
+			label: '流量',
 			total: 3,
 			asSource: 2,
 			asDestination: 2

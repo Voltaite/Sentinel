@@ -34,7 +34,7 @@ export function parseFocusAlertId(raw: string | null | undefined): ParsedFocusAl
 	) {
 		return {
 			alertId: null,
-			error: `告警 ID 超出 u64 范围（最大 ${MAX_U64_DECIMAL}）`,
+			error: `告警 ID 超出有效范围（最大 ${MAX_U64_DECIMAL}）`,
 			raw: trimmed
 		};
 	}

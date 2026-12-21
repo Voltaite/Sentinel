@@ -391,11 +391,29 @@ export function describeApiError(error: unknown): string {
 			if (error.code === 'csrf_failed') return '凭证已过期，请刷新页面或重新登录';
 			return '当前账号无权执行此操作';
 		}
-		if (error.status === 503) return '后端存储暂不可用（ClickHouse），请稍后重试';
-		const detail = error.detail || error.message;
-		return `请求失败（HTTP ${error.status}）：${detail}`;
+		if (error.status === 503) return '数据服务暂不可用，请稍后重试';
+		if (error.status === 400) return '请求失败（HTTP 400）：请求参数无效，请检查输入后重试';
+		if (error.status === 404) return '请求失败（HTTP 404）：请求的内容不存在或已不可用';
+		if (error.status === 409) return '请求失败（HTTP 409）：操作冲突，请稍后重试';
+		if (error.status >= 500) {
+			return `请求失败（HTTP ${error.status}）：服务处理失败，请稍后重试`;
+		}
+		if (error.status >= 400) {
+			return `请求失败（HTTP ${error.status}）：请求无法完成，请检查输入后重试`;
+		}
+		return '请求失败';
 	}
-	if (error instanceof Error) return error.message;
+	if (
+		error &&
+		typeof error === 'object' &&
+		'name' in error &&
+		(error as { name?: unknown }).name === 'AbortError'
+	) {
+		return '请求已取消';
+	}
+	if (error instanceof Error) {
+		return '无法连接服务，请确认服务已启动或联系管理员';
+	}
 	return '请求失败';
 }
 

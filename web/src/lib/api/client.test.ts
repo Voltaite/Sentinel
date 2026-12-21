@@ -397,10 +397,19 @@ describe('error descriptions and malformed bodies', () => {
 		expect(describeApiError(new ApiError(403, 'csrf_failed', 'token mismatch'))).toBe(
 			'凭证已过期，请刷新页面或重新登录'
 		);
-		expect(describeApiError(new ApiError(503, 'unavailable', 'clickhouse is unavailable'))).toContain(
-			'ClickHouse'
+		expect(describeApiError(new ApiError(503, 'unavailable', 'clickhouse is unavailable'))).toBe(
+			'数据服务暂不可用，请稍后重试'
 		);
-		expect(describeApiError(new TypeError('fetch failed'))).toBe('fetch failed');
+		expect(describeApiError(new TypeError('fetch failed'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员'
+		);
+		expect(describeApiError({ name: 'AbortError' })).toBe('请求已取消');
+		expect(describeApiError(new ApiError(400, 'invalid_argument', 'raw detail'))).toBe(
+			'请求失败（HTTP 400）：请求参数无效，请检查输入后重试'
+		);
+		expect(describeApiError(new ApiError(500, 'internal', 'raw detail'))).toBe(
+			'请求失败（HTTP 500）：服务处理失败，请稍后重试'
+		);
 		expect(describeApiError('boom')).toBe('请求失败');
 	});
 

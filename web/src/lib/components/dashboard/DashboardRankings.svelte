@@ -23,7 +23,7 @@
 			<div class="min-w-0">
 				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 10 威胁来源</h2>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					按告警数排序 · 点击行写入 src_ip 筛选并联动所有模块
+					按告警数排序 · 点击行按来源 IP 筛选并联动所有模块
 				</p>
 			</div>
 		</header>
@@ -45,7 +45,7 @@
 							<button
 								type="button"
 								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_64px_58px_128px] sm:items-center sm:gap-2 sm:py-0"
-								title="按来源 IP {item.src_ip} 筛选（写入 src_ip，所有模块同步刷新）"
+								title="按来源 IP {item.src_ip} 筛选（所有模块同步刷新）"
 								onclick={() => onSourceClick(item)}
 							>
 								<span class="min-w-0">
@@ -87,7 +87,7 @@
 			<div class="min-w-0">
 				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 10 受害目标</h2>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					目标 IP:端口与资产组 · 点击行写入 dst_ip + dst_port 筛选并联动所有模块
+					目标 IP / 目的端口与资产组 · 点击行按目标筛选并联动所有模块
 				</p>
 			</div>
 		</header>
@@ -98,7 +98,7 @@
 					class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 sm:grid sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2"
 					aria-hidden="true"
 				>
-					<span>目标 IP:端口</span>
+					<span>目标 IP / 目的端口</span>
 					<span>资产组</span>
 					<span class="text-right">告警数</span>
 				</div>
@@ -108,11 +108,11 @@
 							<button
 								type="button"
 								class="grid w-full min-w-0 grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover sm:min-h-[34px] sm:grid-cols-[minmax(0,1fr)_minmax(0,120px)_64px] sm:items-center sm:gap-2 sm:py-0"
-								title="按目标 {formatHostPort(item.dst_ip, item.dst_port)} 筛选（写入 dst_ip 与 dst_port，所有模块同步刷新）"
+								title="按目标 {formatHostPort(item.dst_ip, item.dst_port)} 筛选（所有模块同步刷新）"
 								onclick={() => onTargetClick(item)}
 							>
 								<span class="min-w-0">
-									<span class="block text-[11px] text-ink-3 sm:hidden">目标 IP:端口</span>
+									<span class="block text-[11px] text-ink-3 sm:hidden">目标 IP / 目的端口</span>
 									<span class="num block truncate text-[12px] text-ink">
 										{formatHostPort(item.dst_ip, item.dst_port)}
 									</span>

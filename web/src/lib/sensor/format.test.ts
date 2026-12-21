@@ -5,7 +5,6 @@ import {
 	formatPercentOf,
 	formatRate,
 	formatRatioPercent,
-	formatSensorJson,
 	formatUptime,
 	okBadge,
 	pcapModeLabel,
@@ -28,9 +27,9 @@ const baseStatus = {
 
 describe('sensor response structure and polling guards', () => {
 	it('flags non-objects and missing top-level blocks without throwing', () => {
-		expect(sensorBlockIssues(null)).toEqual(['响应不是 JSON 对象']);
-		expect(sensorBlockIssues([])).toEqual(['响应不是 JSON 对象']);
-		expect(sensorBlockIssues('nope')).toEqual(['响应不是 JSON 对象']);
+		expect(sensorBlockIssues(null)).toEqual(['响应不是有效的数据对象']);
+		expect(sensorBlockIssues([])).toEqual(['响应不是有效的数据对象']);
+		expect(sensorBlockIssues('nope')).toEqual(['响应不是有效的数据对象']);
 
 		const missing = sensorBlockIssues({
 			storage: 'bad',
@@ -39,10 +38,10 @@ describe('sensor response structure and polling guards', () => {
 			spool: []
 		});
 		expect(missing).toHaveLength(4);
-		expect(missing[0]).toContain('capture');
-		expect(missing[1]).toContain('ingest');
-		expect(missing[2]).toContain('spool');
-		expect(missing[3]).toBe('缺少或无效的顶层块：storage');
+		expect(missing[0]).toBe('缺少或无效的数据块：采集');
+		expect(missing[1]).toBe('缺少或无效的数据块：事件采集');
+		expect(missing[2]).toBe('缺少或无效的数据块：待写入缓存');
+		expect(missing[3]).toBe('缺少或无效的数据块：数据存储');
 
 		expect(
 			sensorBlockIssues({
@@ -52,7 +51,7 @@ describe('sensor response structure and polling guards', () => {
 				storage: {},
 				pcap: 'bad'
 			})
-		).toEqual(['顶层块 pcap 不是对象或 null']);
+		).toEqual(['抓包服务数据格式无效']);
 
 		expect(
 			sensorBlockIssues({
@@ -73,7 +72,7 @@ describe('sensor response structure and polling guards', () => {
 				storage: {},
 				pcap_policy: 'bad'
 			})
-		).toEqual(['顶层块 pcap_policy 不是对象']);
+		).toEqual(['抓包策略数据格式无效']);
 	});
 
 	it('runs a poll tick only while mounted and idle', () => {
@@ -97,7 +96,7 @@ describe('sensor health badges', () => {
 			capture: { eve_connected: false }
 		});
 		expect(health.state).toBe('attention');
-		expect(health.badge.label).toContain('EVE');
+		expect(health.badge.label).toBe('事件接收异常');
 	});
 
 	it('reports degraded when storage, schema or the last write is bad', () => {
@@ -174,7 +173,8 @@ describe('sensor metric formatting', () => {
 
 	it('formats PCAP policy mode and directory usage ratios', () => {
 		expect(pcapModeLabel('alerts')).toContain('alerts');
-		expect(pcapModeLabel('all')).toContain('全流量');
+		expect(pcapModeLabel('all')).toContain('全流量缓存');
+		expect(pcapModeLabel('all')).not.toContain('ring');
 		expect(pcapModeLabel('off')).toContain('关闭');
 		expect(pcapModeLabel('weird')).toContain('未知');
 		expect(pcapModeLabel(null)).toBe('—');
@@ -196,9 +196,5 @@ describe('sensor metric formatting', () => {
 				ring_budget_bytes: 0
 			})
 		).toEqual({ flowsByteRatio: null, ringByteRatio: null });
-	});
-
-	it('pretty prints JSON', () => {
-		expect(formatSensorJson({ id: 's1' })).toContain('"id": "s1"');
 	});
 });

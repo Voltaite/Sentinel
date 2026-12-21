@@ -2,7 +2,6 @@
 	import { onMount } from 'svelte';
 
 	import {
-		describeApiError,
 		getRuleSources,
 		getRulesStatus,
 		rollbackRules,
@@ -11,11 +10,14 @@
 		type RulesStatus
 	} from '$lib/api/client';
 	import { sessionStore } from '$lib/auth/session';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import RuleEffectivenessPanel from '$lib/components/rules/RuleEffectivenessPanel.svelte';
 	import RuleSourcesPanel from '$lib/components/rules/RuleSourcesPanel.svelte';
 	import RuleVersionsPanel from '$lib/components/rules/RuleVersionsPanel.svelte';
 	import {
 		canManageRules,
+		displayRuleApiError,
+		displayRuleMessage,
 		ruleActionErrorMessage,
 		rulesReadOnlyReason,
 		shouldPollRules,
@@ -92,7 +94,10 @@
 			if (actionError?.startsWith('刷新规则状态失败：')) actionError = null;
 		} catch (error) {
 			if (!alive || current !== requestId) return;
-			const message = describeApiError(error);
+			const message = displayRuleApiError(
+				error,
+				'规则状态加载失败，请检查服务状态或联系管理员'
+			);
 			if (!status || initial) {
 				status = null;
 				sources = [];
@@ -130,9 +135,9 @@
 		try {
 			await triggerRuleUpdate({ check, force: useForce });
 			actionNotice = check
-				? '已提交规则检查任务（check=true，只读计算差异）'
+				? '已提交规则检查任务（只读计算差异）'
 				: useForce
-					? '已提交强制更新任务（force=true，跳过最小规则比例检查）'
+					? '已提交强制更新任务（跳过最小规则数量检查）'
 					: '已提交规则更新任务，正在后台执行…';
 			await load(false);
 		} catch (error) {
@@ -184,18 +189,18 @@
 <div class="space-y-4">
 	<header class="flex flex-wrap items-start justify-between gap-3">
 		<div class="min-w-0">
-			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">规则管理</h1>
+			<div class="flex items-center gap-1">
+				<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">规则管理</h1>
+				<InfoHint
+					text="规则更新、检查与回滚在后台执行；任务运行期间可查看进度，服务重启后任务记录会清空。另提供规则有效性与版本历史只读页签。"
+					label="规则管理"
+				/>
+			</div>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				规则源与当前版本状态 · 更新/检查/回滚为后台任务（进程内状态，重启后任务记录清空）· 新增规则有效性与版本历史只读页签
+				查看规则源与当前版本状态，执行更新、检查与回滚
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
-			<span
-				class="badge num border-line bg-surface text-ink-3"
-				title="GET /api/v1/rules 与 GET /api/v1/rules/sources"
-			>
-				数据源 /api/v1/rules
-			</span>
 			{#if activeTab === 'overview'}
 				<button
 					id="rules-top-refresh"
@@ -289,14 +294,14 @@
 				<p class="num mt-1 break-all text-[13px] leading-5 font-semibold text-ink">
 					{status.current_version ?? '暂无版本'}
 				</p>
-				<p class="mt-0.5 text-[11px] leading-snug text-ink-3">current 指向的版本目录名</p>
+				<p class="mt-0.5 text-[11px] leading-snug text-ink-3">当前生效的规则版本</p>
 			</div>
 			<div class="panel min-w-0 p-3">
 				<p class="text-[12px] leading-snug font-medium text-ink-3">当前规则数</p>
 				<p class="num mt-1 text-[26px] leading-8 font-semibold text-ink">
 					{formatNumber(status.rules)}
 				</p>
-				<p class="mt-0.5 text-[11px] leading-snug text-ink-3">来自当前版本 manifest</p>
+				<p class="mt-0.5 text-[11px] leading-snug text-ink-3">来自当前版本</p>
 			</div>
 			<div class="panel min-w-0 p-3">
 				<p class="text-[12px] leading-snug font-medium text-ink-3">每日调度</p>
@@ -312,7 +317,7 @@
 				<p class="mt-0.5 break-words text-[11px] leading-snug text-ink-3">
 					{status.enabled
 						? `下次调度：${status.next_scheduled ? formatTimestamp(status.next_scheduled) : '—'}`
-						: 'rules.enabled=false，仅手动更新可用'}
+						: '每日调度未启用，仅可手动更新'}
 				</p>
 			</div>
 			<div
@@ -344,7 +349,7 @@
 				role="alert"
 			>
 				<span class="font-medium">最近错误：</span>
-				<span class="break-words">{status.last_error}</span>
+				<span class="break-words">{displayRuleMessage(status.last_error)}</span>
 			</div>
 		{/if}
 
@@ -365,7 +370,7 @@
 							<dd class="text-ink-2">
 								{taskKindLabel(status.task.kind)}
 								{#if status.task.check}
-									<span class="text-[11px] text-ink-3">（check 只读）</span>
+									<span class="text-[11px] text-ink-3">（只读检查）</span>
 								{/if}
 							</dd>
 						</div>
@@ -406,12 +411,12 @@
 									? 'text-danger'
 									: 'text-ink-2'}"
 							>
-								{status.task.message ?? '—'}
+								{status.task.message ? displayRuleMessage(status.task.message) : '—'}
 							</dd>
 						</div>
 					</dl>
 				{:else}
-					<p class="mt-2 text-[12px] text-ink-3">当前进程还没有更新/检查/回滚任务记录。</p>
+					<p class="mt-2 text-[12px] text-ink-3">暂无更新、检查或回滚任务记录。</p>
 				{/if}
 			</section>
 
@@ -423,7 +428,7 @@
 						<div class="min-w-0">
 							<dt class="text-[11px] text-ink-3">结果</dt>
 							<dd>
-								<span class="badge {updateBadge.className}" title={status.last_update.status}>
+								<span class="badge {updateBadge.className}">
 									{updateBadge.label}
 								</span>
 							</dd>
@@ -453,12 +458,14 @@
 						<div class="min-w-0 sm:col-span-2">
 							<dt class="text-[11px] text-ink-3">摘要</dt>
 							<dd class="break-words text-[11px] text-ink-2">
-								{status.last_update.message || '—'}
+								{status.last_update.message
+									? displayRuleMessage(status.last_update.message)
+									: '—'}
 							</dd>
 						</div>
 					</dl>
 				{:else}
-					<p class="mt-2 text-[12px] text-ink-3">暂无更新记录（status.json 中还没有 last_update）。</p>
+					<p class="mt-2 text-[12px] text-ink-3">暂无更新记录。</p>
 				{/if}
 			</section>
 		</div>
@@ -469,7 +476,7 @@
 				<div class="min-w-0">
 					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">操作</h2>
 					<p class="mt-0.5 text-[11px] leading-snug text-ink-3">
-						仅管理员可执行 · POST /api/v1/rules/update（202 后台任务）与 POST /api/v1/rules/rollback
+						仅管理员可执行 · 更新、检查与回滚在后台运行
 					</p>
 				</div>
 				{#if taskRunning}
@@ -487,7 +494,7 @@
 						bind:checked={checkOnly}
 						disabled={!canManage || actionBusy || taskRunning}
 					/>
-					<span>仅检查（check=true，只读计算差异）</span>
+					<span>仅检查（只读计算差异）</span>
 				</label>
 				<label class="inline-flex items-center gap-1.5 {checkOnly ? 'opacity-50' : ''}">
 					<input
@@ -496,7 +503,7 @@
 						bind:checked={force}
 						disabled={!canManage || actionBusy || taskRunning || checkOnly}
 					/>
-					<span>强制更新（force=true，跳过最小规则比例检查）</span>
+					<span>强制更新（跳过最小规则比例检查）</span>
 				</label>
 			</div>
 
@@ -543,7 +550,7 @@
 					<div class="dialog-panel w-full max-w-[440px] p-4">
 						<h3 class="text-[15px] leading-snug font-semibold text-ink">确认回滚规则</h3>
 						<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-							确认回滚到上一个已接受的规则版本？操作将在后台切换 current 并 reload Suricata。
+							确认回滚到上一个已接受的规则版本？操作将在后台切换版本并重新加载检测引擎。
 						</p>
 						<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 							<button
@@ -574,29 +581,6 @@
 
 		<RuleSourcesPanel {sources} />
 
-		<!-- Remaining contract gaps on the overview tab -->
-		<section class="panel-sunken min-w-0 p-3 text-[12px] text-ink-2">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">仍存在的契约缺口</h2>
-			<p class="mt-1 text-[11px] leading-snug text-ink-3">
-				版本历史与逐条 diff 已由“版本历史”页签只读展示；概览页仍只管理上游规则源的更新、检查与回滚。
-			</p>
-			<ul class="mt-2 space-y-1">
-				<li class="flex gap-2">
-					<span class="text-ink-4">·</span>
-					<span>
-						<strong class="font-medium text-ink">本地覆盖 / 自定义规则：</strong>后端暂未提供本地覆盖规则的读取或写入接口，
-						当前规则页面只能管理上游规则源的更新、检查与回滚。
-					</span>
-				</li>
-				<li class="flex gap-2">
-					<span class="text-ink-4">·</span>
-					<span>
-						<strong class="font-medium text-ink">可回滚版本预检：</strong>版本列表已展示每个版本的 accepted/current 标记，
-						但回滚按钮仍直接调用 POST /api/v1/rules/rollback，由后台任务返回结果或失败原因。
-					</span>
-				</li>
-			</ul>
-		</section>
 	{:else}
 		<div class="panel p-8 text-center text-[12px] text-ink-3">
 			暂无规则状态，请点击刷新重试

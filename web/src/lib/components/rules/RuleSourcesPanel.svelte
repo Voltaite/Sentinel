@@ -1,9 +1,13 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
+
 	import type { RuleSource } from '$lib/api/client';
 	import {
+		displayRuleMessage,
 		sourceDescription,
+		sourceDisplayName,
 		sourceFormatLabel,
-		sourceLicenseLabel,
+		sourceStateToken,
 		sourceStatusMeta
 	} from '$lib/rules/format';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
@@ -16,7 +20,10 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">规则源状态</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				来源 GET /api/v1/rules/sources · 源类型取自 format 字段（rules / tar.gz / feodo-csv / ip-list）· 许可按源名标注（ET Open 混合、SSLBL cert 为 CC0-1.0、URLhaus/ThreatFox 按 abuse.ch Terms of Use、IPsum 为 Unlicense）
+				各规则源的启用状态、规则数量与最近更新情况。许可与署名见
+				<a
+					href={resolve('/about')}
+					class="font-medium text-link hover:text-link-hover hover:underline">关于与许可</a>。
 			</p>
 		</div>
 		<span class="shrink-0 text-[12px] text-ink-3">共 <span class="num text-ink-2">{formatNumber(sources.length)}</span> 个源</span>
@@ -32,7 +39,7 @@
 				class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-center lg:gap-2"
 				aria-hidden="true"
 			>
-				<span>源名 / URL</span>
+				<span>规则源</span>
 				<span>启用</span>
 				<span>状态</span>
 				<span class="text-right">规则数</span>
@@ -48,8 +55,8 @@
 						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover lg:min-h-10 lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-start lg:gap-2"
 					>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
-							<span class="block text-[11px] text-ink-3 lg:hidden">源名 / URL</span>
-							<span class="font-medium text-ink">{source.name}</span>
+							<span class="block text-[11px] text-ink-3 lg:hidden">规则源</span>
+							<span class="font-medium text-ink">{sourceDisplayName(source.name)}</span>
 							{#if description}
 								<span
 									class="mt-0.5 block break-words text-[11px] leading-snug text-ink-3"
@@ -58,12 +65,14 @@
 									{description}
 								</span>
 							{/if}
-							<span class="num mt-0.5 block break-all text-[11px] text-ink-3">{source.url}</span>
 							<span class="mt-0.5 block break-words text-[11px] text-ink-3">
 								源类型：{sourceFormatLabel(source.format)}
 							</span>
 							<span class="mt-0.5 block break-words text-[11px] text-ink-3">
-								许可：{sourceLicenseLabel(source.name)}
+								许可与署名见
+								<a
+									href={resolve('/about')}
+									class="underline hover:text-ink-2">关于与许可</a>
 							</span>
 						</div>
 						<div class="min-w-0">
@@ -82,8 +91,7 @@
 								class="badge {badge.className} {source.status === 'needs_auth_key'
 									? 'h-auto min-h-[20px] max-w-full whitespace-normal py-0.5 text-center text-[11px] leading-[14px]'
 									: ''}"
-								title={source.status}
-								data-source-status={source.status}
+								data-source-status={sourceStateToken(source.status)}
 							>
 								{badge.label}
 							</span>
@@ -113,11 +121,15 @@
 						</div>
 						<div class="col-span-2 min-w-0 break-words text-[12px] text-ink-2 lg:col-span-1">
 							<span class="block text-[11px] text-ink-3 lg:hidden">消息</span>
-							{#if source.message}
-								{source.message}
-							{:else if source.status === 'needs_auth_key'}
-								此源 URL 含 <code class="num">{'{auth_key}'}</code> 占位符：请在“设置 → 规则调度”
-								的“规则源 Auth-Key”填写并应用，重启 sentinel serve 后生效。
+							{#if source.status === 'needs_auth_key'}
+								需要配置访问密钥，请前往 设置 → 规则调度 配置并保存应用。
+							{:else if source.message}
+								{displayRuleMessage(
+									source.message,
+									source.status === 'cached'
+										? '规则源获取失败，已回退到缓存内容'
+										: '规则源获取失败，请检查网络或访问密钥后重试'
+								)}
 							{:else}
 								—
 							{/if}

@@ -81,7 +81,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">告警时序</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				固定 5 分钟粒度 · 最近 {days} 天 · 柱为告警总数，线为严重（severity = 1）数量 · 联动当前筛选
+				固定 5 分钟粒度 · 最近 {days} 天 · 柱为告警总数，线为严重级别数量 · 联动当前筛选
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-1">
@@ -133,7 +133,7 @@
 			<EChart {option} heightClass="h-[200px]" ariaLabel="告警时序图" />
 		</div>
 		<p class="mt-1 text-[12px] leading-snug text-ink-3">
-			最近 {days} 天共 {formatNumber(total)} 条告警；图中包含告警总数与严重（severity = 1）数量
+			最近 {days} 天共 {formatNumber(total)} 条告警；图中包含告警总数与严重级别数量
 		</p>
 	{/if}
 </section>

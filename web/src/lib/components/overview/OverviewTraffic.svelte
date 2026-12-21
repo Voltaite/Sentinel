@@ -26,7 +26,7 @@
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">流量与协议</h2>
-			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">窗口内 flows 聚合</p>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">窗口内流记录汇总</p>
 		</div>
 		<span class="num shrink-0 text-[12px] leading-snug text-ink-3">
 			{traffic.flows > 0 && rows.length > 0 ? `Top ${rows.length} 协议` : ''}
@@ -42,19 +42,19 @@
 	{:else}
 		<div class="mt-3 grid grid-cols-3 gap-2">
 			<div class="panel-sunken min-w-0 px-2 py-2">
-				<p class="text-[11px] leading-4 text-ink-3">会话 flows</p>
+				<p class="text-[11px] leading-4 text-ink-3">流记录</p>
 				<p class="num mt-1 break-words text-[15px] leading-5 font-semibold text-ink">
 					{formatNumber(traffic.flows)}
 				</p>
 			</div>
 			<div class="panel-sunken min-w-0 px-2 py-2">
-				<p class="text-[11px] leading-4 text-ink-3">字节 bytes</p>
+				<p class="text-[11px] leading-4 text-ink-3">字节</p>
 				<p class="num mt-1 break-words text-[15px] leading-5 font-semibold text-ink">
 					{formatBytes(traffic.bytes)}
 				</p>
 			</div>
 			<div class="panel-sunken min-w-0 px-2 py-2">
-				<p class="text-[11px] leading-4 text-ink-3">包 packets</p>
+				<p class="text-[11px] leading-4 text-ink-3">数据包</p>
 				<p class="num mt-1 break-words text-[15px] leading-5 font-semibold text-ink">
 					{formatNumber(traffic.packets)}
 				</p>
@@ -94,5 +94,5 @@
 		{/if}
 	{/if}
 
-	<p class="mt-2 text-[11px] leading-snug text-ink-4">flows 原始表，保留 14 天</p>
+	<p class="mt-2 text-[11px] leading-snug text-ink-4">流记录数据保留 14 天</p>
 </section>

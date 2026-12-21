@@ -367,7 +367,7 @@
 		<div class="min-w-0">
 			<h1 class="text-xl leading-7 font-semibold text-ink">资产管理</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				资产清单与网段 · 按 (name, id) 排序 · GET /api/v1/assets（keyset 分页与搜索）
+				资产清单与网段 · 按名称排列 · 支持搜索与分页加载
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -647,15 +647,15 @@
 
 					<dl class="mt-3 grid grid-cols-1 gap-x-4 gap-y-2 text-[12px] sm:grid-cols-2">
 						<div class="min-w-0">
-							<dt class="text-[11px] text-ink-3">分组（group）</dt>
+							<dt class="text-[11px] text-ink-3">分组</dt>
 							<dd class="break-words text-ink-2">{asset.group || '—'}</dd>
 						</div>
 						<div class="min-w-0">
-							<dt class="text-[11px] text-ink-3">负责人（owner）</dt>
+							<dt class="text-[11px] text-ink-3">负责人</dt>
 							<dd class="break-words text-ink-2">{asset.owner || '—'}</dd>
 						</div>
 						<div class="min-w-0 sm:col-span-2">
-							<dt class="text-[11px] text-ink-3">标签（tags）</dt>
+							<dt class="text-[11px] text-ink-3">标签</dt>
 							<dd class="mt-0.5 flex flex-wrap gap-1">
 								{#if asset.tags.length > 0}
 									{#each asset.tags as tag (tag)}
@@ -671,7 +671,7 @@
 							</dd>
 						</div>
 						<div class="min-w-0 sm:col-span-2">
-							<dt class="text-[11px] text-ink-3">描述（description）</dt>
+							<dt class="text-[11px] text-ink-3">描述</dt>
 							<dd class="break-words text-ink-2">{asset.description || '—'}</dd>
 						</div>
 					</dl>

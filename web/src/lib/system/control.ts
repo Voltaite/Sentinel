@@ -1,6 +1,5 @@
 import {
 	ApiError,
-	describeApiError,
 	type Health,
 	type HealthProbe,
 	type ServiceOperation
@@ -84,8 +83,9 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function errorText(error: unknown): string {
-	if (error instanceof Error) return error.message;
-	return String(error);
+	const raw = error instanceof Error ? error.message : String(error);
+	const cleaned = safeControlDetail(raw);
+	return cleaned ?? '无法连接服务，请确认服务已启动或联系管理员。';
 }
 
 /**
@@ -288,7 +288,7 @@ export async function pollRestartHealth(options: PollRestartOptions): Promise<Re
 				}
 				if (!result.ok) lastError = result.error ?? '健康检查未通过';
 			} else {
-				lastError = result.error ?? '无法连接后端服务';
+				lastError = result.error ?? '无法连接服务';
 			}
 		} else if (attempt.status === 'timeout') {
 			lastError = '健康检查超时';
@@ -410,12 +410,84 @@ export async function pollOperation(options: PollOperationOptions): Promise<Oper
 	}
 }
 
+function sanitizeControlText(text: string): string {
+	return text
+		.replace(/https?:\/\/[^\s"'<>]+/gi, '服务地址')
+		.replace(/\bsentinel-control\.socket\b/gi, '服务控制组件')
+		.replace(/\b[\w.-]+\.(?:socket|sock)\b/gi, '服务控制通道')
+		.replace(
+			/\/(?:etc|var|run|usr|opt|srv|home|tmp|root|proc|sys|dev|lib|mnt|media|data)(?:\/[^\s,;:)]*)?/gi,
+			'本地路径'
+		)
+		.replace(/\b[\w.-]+\.(?:conf|sh|service|yaml|yml|toml|json|rules)\b/gi, '配置文件')
+		.replace(/\bsystemctl\s+(?:reload\s+|restart\s+)?[\w.@-]+(?:\s+failed)?\b/gi, '系统服务操作失败')
+		.replace(/\bsystemctl\b/gi, '系统服务')
+		.replace(/\bchronyc\b/gi, '主机时间同步服务')
+		.replace(/\b(?:systemd-timesyncd|chronyd?|chrony|ntpsec)\b/gi, '主机时间同步服务')
+		.replace(/\btimedatectl\b/gi, '主机时间同步服务')
+		.replace(/\bsuricata\b/gi, '检测引擎')
+		.replace(/\bclickhouse\b/gi, '数据存储')
+		.replace(/\bhelper\b/gi, '服务控制组件')
+		.replace(/\bcommand socket\b/gi, '服务控制通道')
+		.replace(/\bconnection refused\b/gi, '连接被拒绝')
+		.replace(/\bconnection reset by peer\b/gi, '连接被重置')
+		.replace(/\bpermission denied\b/gi, '权限不足')
+		.replace(/\bno such file or directory\b/gi, '文件或目录不存在')
+		.replace(/\bnot found\b/gi, '未找到')
+		.replace(/\btimed? out\b|\btimeout\b/gi, '超时')
+		.replace(/\b(?:invalid|unexpected|unrecognized|unrecognised)\b/gi, '异常')
+		.replace(/\bprotocol\b/gi, '协议')
+		.replace(/\bfailed\b|\bfailure\b/gi, '失败')
+		.replace(/\berror\b/gi, '错误')
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function safeControlDetail(raw: string): string | null {
+	const cleaned = sanitizeControlText(raw)
+		.replace(/^[:：\s]+/, '')
+		.replace(/[。.;；\s]+$/, '');
+	if (!cleaned || !/[\u4e00-\u9fff]/.test(cleaned)) return null;
+	const withoutAllowed = cleaned.replace(
+		/\b(?:Sentinel|NTP|HTTP|HTTPS|TLS|URL|CSV|IP|API|TCP|UDP)\b/gi,
+		''
+	);
+	if (/[A-Za-z]{2,}/.test(withoutAllowed)) return null;
+	return cleaned;
+}
+
+/** Customer-facing failure reason for a service-control operation message. */
+export function translateOperationDetail(message: string): string {
+	const raw = (message ?? '').replace(/\s+/g, ' ').trim();
+	if (!raw) return '';
+	if (/cannot connect to\b[^.]*\bcommand socket|command socket\b[^.]*cannot connect/i.test(raw)) {
+		return '无法连接检测引擎服务控制通道，请确认服务已启动或联系管理员';
+	}
+	if (/Suricata command protocol/i.test(raw)) {
+		return '检测引擎服务控制协议异常，请稍后重试或联系管理员';
+	}
+	if (/service control channel is not installed/i.test(raw)) {
+		return '服务控制组件未安装或未启动，请联系管理员检查';
+	}
+	if (/service control channel is not available|service control channel is unavailable/i.test(raw)) {
+		return '服务控制组件不可用，请联系管理员检查';
+	}
+	if (/service control is busy/i.test(raw)) {
+		return '服务控制通道正忙（另一项服务操作正在进行），请稍后重试';
+	}
+	if (/service control closed the connection|service control channel timed out/i.test(raw)) {
+		return '服务控制通道未返回响应，请稍后重试';
+	}
+	return safeControlDetail(raw) ?? '服务控制操作失败，请稍后重试或联系管理员';
+}
+
 /** Single-line, bounded Operation `message` for display next to a Chinese prefix. */
 export function formatOperationReason(message: string | null | undefined, maxLength = 240): string {
-	const cleaned = (message ?? '').replace(/\s+/g, ' ').trim();
-	if (!cleaned) return '未返回具体原因';
-	const chars = Array.from(cleaned);
-	if (chars.length <= maxLength) return cleaned;
+	const raw = (message ?? '').replace(/\s+/g, ' ').trim();
+	if (!raw) return '未返回具体原因';
+	const translated = translateOperationDetail(raw);
+	const chars = Array.from(translated);
+	if (chars.length <= maxLength) return translated;
 	return `${chars.slice(0, Math.max(1, maxLength - 1)).join('')}…`;
 }
 
@@ -447,19 +519,25 @@ export function describeServiceControlError(error: unknown): string {
 					: '操作过于频繁，请稍后再试。';
 			}
 			case 503: {
-				const detail = formatOperationReason(error.detail || error.message, 160);
-				const suffix = detail === '未返回具体原因' ? '' : `（${detail}）`;
-				return `服务控制通道不可用：控制 helper/socket 可能未安装或未启动，请检查 sentinel-control.socket。${suffix}`;
+				const detail = error.detail || '';
+				if (/service control channel is not installed/i.test(detail)) {
+					return '服务控制组件不可用：服务控制组件可能未安装或未启动，请联系管理员检查。';
+				}
+				const translated = detail ? translateOperationDetail(detail) : '';
+				return `服务控制组件不可用：${
+					translated && translated !== '服务控制操作失败，请稍后重试或联系管理员'
+						? translated
+						: '服务控制组件可能未安装或未启动，请联系管理员检查。'
+				}`;
 			}
-			default:
-				return describeApiError(error);
+			default: {
+				const detail = safeControlDetail(error.detail || '');
+				return detail ? `服务控制操作失败：${detail}` : '服务控制操作失败，请稍后重试。';
+			}
 		}
 	}
 	if (error instanceof Error) {
-		const detail = formatOperationReason(error.message, 160);
-		return detail === '未返回具体原因'
-			? '无法连接后端服务，请检查网络后重试。'
-			: `无法连接后端服务：${detail}`;
+		return '无法连接服务，请确认服务已启动或联系管理员。';
 	}
 	return '请求失败，请稍后重试。';
 }
@@ -485,12 +563,13 @@ export function serviceControlCancelledMessage(action: 'restart' | 'reload'): st
 /** Message for a restart that never showed a reset/healthy process. */
 export function restartTimeoutMessage(elapsedSeconds: number): string {
 	const seconds = Math.max(1, Math.round(elapsedSeconds));
-	return `等待 Sentinel 服务恢复超时（约 ${seconds} 秒）。服务可能未完成重启，请查看 journalctl -u sentinel 与 sentinel-control@*，或稍后手动刷新页面；Suricata 会继续按现有配置运行。`;
+	return `等待 Sentinel 服务恢复超时（约 ${seconds} 秒）。服务可能未完成重启，请稍后手动刷新页面确认，或联系管理员查看服务日志；检测引擎会继续按现有配置运行。`;
 }
 
 /** Message for a restarted process whose health check is still degraded. */
 export function degradedRestartMessage(health: Health): string {
-	return `服务已重启，但健康检查未通过（status=${health.status}, clickhouse=${health.clickhouse}, schema_ready=${health.schema_ready ? 'true' : 'false'}）。请查看 journalctl -u sentinel 与 sentinel-control@*，稍后手动刷新页面确认。`;
+	const detail = health.clickhouse !== 'ok' ? '数据存储尚未就绪' : '基础组件尚未就绪';
+	return `服务已重启，但健康检查未通过（${detail}）。请稍后手动刷新页面确认，或联系管理员查看服务日志。`;
 }
 
 /** Restart success text that does not over-claim a settings refresh. */

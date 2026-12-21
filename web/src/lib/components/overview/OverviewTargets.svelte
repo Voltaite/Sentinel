@@ -16,7 +16,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 受害目标</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				目标 IP:端口与资产组 · 点击行写入 dst_ip + dst_port 筛选
+				目标 IP / 目的端口与资产组 · 点击行按目标筛选
 			</p>
 		</div>
 	</header>
@@ -32,7 +32,7 @@
 					<button
 						type="button"
 						class="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-0.5 px-3 py-2 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover"
-						title="按目标 {formatHostPort(item.dst_ip, item.dst_port)} 筛选（写入 dst_ip 与 dst_port，所有模块同步刷新）"
+						title="按目标 {formatHostPort(item.dst_ip, item.dst_port)} 筛选（所有模块同步刷新）"
 						onclick={() => onTargetClick(item)}
 					>
 						<span class="num min-w-0 truncate text-ink">

@@ -4,7 +4,8 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 
-	import { describeApiError, type Role } from '$lib/api/client';
+	import type { Role } from '$lib/api/client';
+	import { authErrorMessage } from '$lib/auth/login';
 	import { logoutSession, sessionStore } from '$lib/auth/session';
 	import { isNavActive, navItems, type NavHref } from '$lib/nav';
 	import { parseSearchQuery } from '$lib/traffic/search';
@@ -141,7 +142,7 @@
 			// route where the anonymous frame stays in place.
 		} catch (error) {
 			logoutError = '退出失败，请重试';
-			logoutErrorDetail = describeApiError(error);
+			logoutErrorDetail = authErrorMessage(error, '退出失败，请稍后重试');
 		} finally {
 			loggingOut = false;
 		}
@@ -184,7 +185,7 @@
 				</svg>
 				<span class="hidden flex-col leading-tight md:flex">
 					<span class="text-[13px] font-semibold tracking-[0.08em] text-topbar-ink">SENTINEL</span>
-					<span class="hidden text-[11px] text-topbar-muted wide:block">被动网络 IDS · 监听台</span>
+					<span class="hidden text-[11px] text-topbar-muted wide:block">被动网络安全监测 · 监听台</span>
 				</span>
 			</a>
 

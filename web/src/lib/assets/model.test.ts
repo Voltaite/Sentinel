@@ -135,7 +135,7 @@ describe('asset form validation and request mapping', () => {
 			name: 'x',
 			asset_type: 'switch'
 		});
-		expect(badType.errors.asset_type).toContain('host');
+		expect(badType.errors.asset_type).toContain('请选择有效');
 		expect(badType.input).toBeNull();
 
 		const badCriticality = validateAssetForm({
@@ -143,7 +143,7 @@ describe('asset form validation and request mapping', () => {
 			name: 'x',
 			criticality: 'urgent'
 		});
-		expect(badCriticality.errors.criticality).toContain('critical');
+		expect(badCriticality.errors.criticality).toContain('请选择有效');
 	});
 
 	it('trims fields and converts empty optional fields to null', () => {
@@ -213,7 +213,7 @@ describe('asset error mapping and permissions', () => {
 			)
 		);
 		expect(bodyErr.message).toContain('提交内容无效');
-		expect(bodyErr.message).toContain('unknown asset type');
+		expect(bodyErr.message).not.toContain('unknown asset type');
 		expect(bodyErr.fieldErrors).toEqual({});
 
 		const noField = describeAssetError(new ApiError(400, 'invalid_argument', 'name must not be empty'));
@@ -224,7 +224,8 @@ describe('asset error mapping and permissions', () => {
 			new ApiError(400, 'invalid_argument', '"bad/cidr" is not an IP address', { field: 'body' })
 		);
 		expect(invalidCidr.fieldErrors).toEqual({});
-		expect(invalidCidr.message).toContain('is not an IP address');
+		expect(invalidCidr.message).toContain('提交内容无效');
+		expect(invalidCidr.message).not.toContain('is not an IP address');
 	});
 
 	it('maps name, asset_type, criticality and cidr 400 fields onto form fields', () => {
@@ -238,13 +239,13 @@ describe('asset error mapping and permissions', () => {
 			new ApiError(400, 'invalid_argument', 'unknown asset type', { field: 'asset_type' })
 		);
 		expect(typeErr.message).toContain('修正表单');
-		expect(typeErr.fieldErrors.asset_type).toContain('host');
+		expect(typeErr.fieldErrors.asset_type).toContain('请选择有效');
 
 		const criticalityErr = describeAssetError(
 			new ApiError(400, 'invalid_argument', 'unknown criticality', { field: 'criticality' })
 		);
 		expect(criticalityErr.message).toContain('修正表单');
-		expect(criticalityErr.fieldErrors.criticality).toContain('critical');
+		expect(criticalityErr.fieldErrors.criticality).toContain('请选择有效');
 
 		const cidrErr = describeAssetError(
 			new ApiError(400, 'invalid_argument', 'cidr must not be empty', { field: 'cidr' })
@@ -259,21 +260,31 @@ describe('asset error mapping and permissions', () => {
 		);
 		expect(unknown.fieldErrors).toEqual({});
 		expect(unknown.message).toContain('提交内容无效');
-		expect(unknown.message).toContain('something odd');
+		expect(unknown.message).not.toContain('something odd');
 	});
 
 	it('describes conflicts, missing assets and other failures in Chinese', () => {
 		const conflict = describeAssetError(
 			new ApiError(409, 'conflict', 'an asset named "db-1" already exists')
 		);
-		expect(conflict.message).toContain('冲突');
-		expect(conflict.message).toContain('already exists');
+		expect(conflict.message).toContain('已被占用');
+		expect(conflict.message).not.toContain('already exists');
 
 		expect(describeAssetError(new ApiError(404, 'not_found', 'asset x')).message).toContain(
 			'不存在'
 		);
 		expect(describeAssetError(new ApiError(403, 'forbidden', 'no')).message).toContain('无权');
-		expect(describeAssetError(new Error('network down')).message).toBe('network down');
+		const networkError = describeAssetError(new Error('network down'));
+		expect(networkError.message).toBe('无法连接服务，请确认服务已启动或联系管理员。');
+		expect(networkError.message).not.toContain('network down');
+		expect(describeAssetError(new ApiError(500, 'internal', 'boom')).message).toBe(
+			'请求失败，请稍后重试。'
+		);
+		const invalidName = describeAssetError(
+			new ApiError(400, 'invalid_argument', 'name has bad chars', { field: 'name' })
+		);
+		expect(invalidName.fieldErrors.name).toBe('资产名称无效，请检查填写内容');
+		expect(invalidName.fieldErrors.name).not.toContain('name');
 	});
 
 	it('allows writes only for effective_role=admin', () => {
@@ -284,7 +295,9 @@ describe('asset error mapping and permissions', () => {
 		// A read-scope token caps an admin account at viewer.
 		expect(canWriteAssets({ effective_role: 'viewer' })).toBe(false);
 		expect(assetReadOnlyReason({ effective_role: 'viewer' })).toContain('只读');
+		expect(assetReadOnlyReason({ effective_role: 'viewer' })).not.toContain('viewer');
 		expect(assetReadOnlyReason({ effective_role: 'analyst' })).toContain('分析员');
+		expect(assetReadOnlyReason({ effective_role: 'analyst' })).not.toContain('analyst');
 		expect(assetReadOnlyReason(null)).toContain('未登录');
 		expect(assetReadOnlyReason({ effective_role: 'admin' })).toBe('');
 	});

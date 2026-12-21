@@ -42,8 +42,24 @@ export function loginErrorMessage(error: unknown): string {
 		}
 		if (error.status === 403) return '当前账号无法登录';
 		if (error.status === 503) return '服务暂时不可用，请稍后重试';
-		return `登录失败（HTTP ${error.status}）：${error.detail || error.message}`;
+		return '登录失败，请稍后重试';
 	}
-	if (error instanceof Error) return `无法连接后端：${error.message}`;
+	if (error instanceof Error) return '无法连接服务，请确认服务已启动或联系管理员';
 	return '登录失败，请稍后重试';
+}
+
+/** Customer-facing text for an auth/session/logout failure. */
+export function authErrorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
+	if (error instanceof ApiError) {
+		if (error.status === 401) return '登录状态已失效，请重新登录';
+		if (error.status === 403) {
+			return error.code === 'csrf_failed'
+				? '凭证已过期，请刷新页面或重新登录'
+				: '当前账号无权执行此操作';
+		}
+		if (error.status === 503) return '服务暂时不可用，请稍后重试';
+		return fallback;
+	}
+	if (error instanceof Error) return '无法连接服务，请确认服务已启动或联系管理员';
+	return fallback;
 }

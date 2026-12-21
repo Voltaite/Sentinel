@@ -17,7 +17,7 @@
 		title?: string;
 	}
 
-	let { data, onEventTypeClick, onNodeClick, title = '攻击关系 Sankey' }: Props = $props();
+	let { data, onEventTypeClick, onNodeClick, title = '攻击关系' }: Props = $props();
 
 	let option = $derived(buildSankeyOption(data, $chartThemeStore));
 	let legend = $derived(sankeyKindLegend($chartThemeStore));
@@ -53,7 +53,7 @@
 				威胁来源 → 事件类型 → 受害目标 → 资产组 · 点击节点写入筛选并联动所有模块
 			</p>
 			<p class="text-[12px] leading-snug text-ink-3">
-				点击映射：来源→src_ip、目标→dst_ip（+dst_port）、资产组→asset_group、事件类型→切换/移除
+				点击映射：来源 → 来源 IP、目标 → 目标 IP 与目的端口、资产组 → 资产组、事件类型 → 切换/移除
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] leading-snug text-ink-3">
@@ -71,7 +71,7 @@
 			class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-1.5 text-[12px] leading-snug text-warn"
 			role="status"
 		>
-			关系超过 100 条，仅展示 Top 关系（sankey.truncated=true），其余关系未绘入。
+			关系超过 100 条，仅展示前 100 条关系，其余关系未绘入。
 		</p>
 	{/if}
 
@@ -94,7 +94,7 @@
 					<button
 						type="button"
 						class="btn btn-sm border border-line-strong bg-surface px-2 text-[11px] text-ink-2 hover:bg-sunken"
-						title="按资产组 {group.label} 筛选（写入 asset_group）"
+						title="按资产组 {group.label} 筛选"
 						onclick={() => onNodeClick({ kind: group.node.kind, id: group.node.id })}
 					>
 						{group.label}

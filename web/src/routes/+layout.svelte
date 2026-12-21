@@ -154,9 +154,9 @@
 {:else}
 	<div class="flex min-h-screen items-center justify-center bg-canvas px-4">
 		<div class="panel w-full max-w-md p-5">
-			<p class="text-sm font-medium text-ink">无法连接后端</p>
+			<p class="text-sm font-medium text-ink">无法连接服务</p>
 			<p class="mt-1 break-words text-xs text-ink-3">
-				{$sessionStore.error ?? '请检查 sentinel serve 是否在运行。'}
+				{$sessionStore.error ?? '请确认服务已启动，或联系管理员。'}
 			</p>
 			<button
 				type="button"

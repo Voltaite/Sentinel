@@ -100,7 +100,7 @@ describe('listOverview', () => {
 		expect(new URL(requestFrom(fetchMock).url).searchParams.get('window')).toBe('7d');
 	});
 
-	it('surfaces a 503 as the fixed ClickHouse message and keeps the error envelope', async () => {
+	it('surfaces a 503 as the fixed unavailable message and keeps the error envelope', async () => {
 		const fetchMock = vi.fn(async () =>
 			errorResponse(503, 'unavailable', 'clickhouse is unavailable')
 		);
@@ -112,7 +112,7 @@ describe('listOverview', () => {
 		}
 		expect(caught).toBeInstanceOf(ApiError);
 		expect(caught).toMatchObject({ status: 503, code: 'unavailable' });
-		expect(describeApiError(caught)).toBe('后端存储暂不可用（ClickHouse），请稍后重试');
+		expect(describeApiError(caught)).toBe('数据服务暂不可用，请稍后重试');
 	});
 
 	it('reports 401 through the shared unauthorized handler', async () => {

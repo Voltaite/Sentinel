@@ -16,7 +16,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 威胁来源</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				按告警数排序 · 点击行写入 src_ip 筛选
+				按告警数排序 · 点击行按来源 IP 筛选
 			</p>
 		</div>
 	</header>
@@ -32,7 +32,7 @@
 					<button
 						type="button"
 						class="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-0.5 px-3 py-2 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover"
-						title="按来源 IP {item.src_ip} 筛选（写入 src_ip，所有模块同步刷新）"
+						title="按来源 IP {item.src_ip} 筛选（所有模块同步刷新）"
 						onclick={() => onSourceClick(item)}
 					>
 						<span class="num min-w-0 truncate text-ink">{item.src_ip}</span>

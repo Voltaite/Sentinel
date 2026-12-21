@@ -1,8 +1,10 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import { onDestroy, untrack } from 'svelte';
 
 	import type { SettingsPatch, SettingsSummary } from '$lib/api/client';
-	import { sourceDescription, sourceFormatLabel } from '$lib/rules/format';
+	import InfoHint from '$lib/components/InfoHint.svelte';
+	import { sourceDescription, sourceDisplayName, sourceFormatLabel } from '$lib/rules/format';
 	import {
 		BOOTSTRAP_READONLY_KEYS
 	} from '$lib/settings/labels';
@@ -134,26 +136,37 @@
 		await onSave(preview.patch);
 	}
 
+	const FIELD_ID_INDEX: Record<string, number> = Object.fromEntries(
+		SETTINGS_FIELDS.map((field, index) => [field.key, index])
+	);
+
 	function fieldIdPart(key: string): string {
-		if (/^[A-Za-z0-9_-]+$/.test(key)) return key;
-		let encoded = '';
-		for (const char of key) {
-			const code = char.codePointAt(0) ?? 0;
-			encoded += /^[A-Za-z0-9-]$/.test(char) ? char : `_${code.toString(16)}_`;
-		}
-		return `enc-${encoded}`;
+		if (key === PASSWORD_FIELD_KEY) return 'password';
+		const index = FIELD_ID_INDEX[key];
+		return index === undefined ? 'other' : String(index);
 	}
 
 	const fieldHelpId = (key: string): string => `field-${fieldIdPart(key)}-help`;
 	const fieldErrorId = (key: string): string => `field-${fieldIdPart(key)}-error`;
+	const ruleAuthKeyErrorId = (index: number): string => `rule-source-credential-${index}-error`;
+	function fieldTestId(key: string): string {
+		const slug = key
+			.replace(/^storage_clickhouse_/, 'storage_db_')
+			.replace(/^ingest_eve_/, 'ingest_event_')
+			.replace(/^capture_ring_dir$/, 'capture_cache_dir')
+			.replace(/^pcap_ring_/, 'pcap_cache_')
+			.replace(/^geoip_/, 'geo_')
+			.replaceAll('_', '-');
+		return `setting-${slug}`;
+	}
 </script>
 
 <form class="min-w-0 space-y-4" onsubmit={(event) => void handleSubmit(event)} novalidate>
 	<div class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置编辑（desired 草稿）</h2>
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置编辑（草稿）</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				编辑后调用 PATCH /api/v1/settings 保存 desired 草稿，不会立即生效；需再到“应用与版本”执行应用。
+				编辑后保存为草稿，不会立即生效；需再到“应用与版本”执行应用。
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2 text-[11px]">
@@ -165,9 +178,9 @@
 				{dirtyCount > 0 ? `未保存更改 ${dirtyCount} 项` : '没有未保存更改'}
 			</span>
 			{#if settings.editable}
-				<span class="text-ink-3">后端标记配置可编辑</span>
+				<span class="text-ink-3">当前配置可编辑</span>
 			{:else}
-				<span class="text-warn">后端标记配置不可编辑</span>
+				<span class="text-warn">当前配置不可编辑</span>
 			{/if}
 		</div>
 	</div>
@@ -222,6 +235,7 @@
 								class="flex min-w-0 items-start gap-2 border p-2.5 text-[12px] {error
 									? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg'
 									: 'border-line bg-surface'}"
+								data-testid={fieldTestId(field.key)}
 							>
 								<input
 									type="checkbox"
@@ -234,9 +248,6 @@
 								/>
 								<span class="min-w-0">
 									<span class="block font-medium text-ink">{field.label}</span>
-									<span class="num block break-all text-[11px] text-ink-3">
-										{field.configKey}
-									</span>
 									{#if field.help}
 										<span
 											id={fieldHelpId(field.key)}
@@ -257,12 +268,9 @@
 								</span>
 							</label>
 						{:else}
-							<label class="block min-w-0">
+							<label class="block min-w-0" data-testid={fieldTestId(field.key)}>
 								<span class="field-label font-medium text-ink-2">
 									{field.label}
-									<span class="num ml-1 break-all text-[11px] font-normal text-ink-3">
-										{field.configKey}
-									</span>
 								</span>
 								{#if field.kind === 'select'}
 									<select
@@ -335,13 +343,16 @@
 							class="min-w-0 border p-3 text-[12px] md:col-span-2 xl:col-span-3 {passwordError
 								? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg'
 								: 'border-line bg-surface'}"
+							aria-labelledby="storage-password-title"
 						>
-							<legend class="px-1 font-medium text-ink-2">
-								ClickHouse 密码
-								<span class="num ml-1 text-[11px] font-normal text-ink-3">
-									storage.clickhouse.password
-								</span>
-							</legend>
+							<legend class="sr-only">数据存储密码</legend>
+							<div class="flex items-center gap-1 px-1">
+								<span id="storage-password-title" class="font-medium text-ink-2">数据存储密码</span>
+								<InfoHint
+									label="数据存储密码"
+									text="保持不变不会改动现有密码；设置新密码会覆盖现有密码；清除会删除现有密码。已保存的密码不会回显，导入配置时 *** 表示保持原值、空串表示清除。"
+								/>
+							</div>
 							<div class="flex flex-wrap items-center gap-2">
 								<span
 									class="badge {settings.storage_clickhouse_password_configured
@@ -351,25 +362,25 @@
 									{settings.storage_clickhouse_password_configured ? '已配置密码' : '未配置密码'}
 								</span>
 								<span class="text-[11px] text-ink-3">
-									已保存的密码不会回显；GET 只返回 *** 或已配置标记。
+									已保存的密码不会回显，仅显示是否已配置。
 								</span>
 							</div>
 							<div class="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5">
 								<label class="inline-flex items-center gap-1.5">
 									<input
 										type="radio"
-										name="clickhouse-password-mode"
+										name="storage-password-mode"
 										class="h-3.5 w-3.5 accent-primary"
 										checked={draft.passwordMode === 'keep'}
 										onchange={() => setPasswordMode('keep')}
 										disabled={disabled || saving}
 									/>
-									<span>保持不变（不发送该字段）</span>
+									<span>保持不变</span>
 								</label>
 								<label class="inline-flex items-center gap-1.5">
 									<input
 										type="radio"
-										name="clickhouse-password-mode"
+										name="storage-password-mode"
 										class="h-3.5 w-3.5 accent-primary"
 										checked={draft.passwordMode === 'set'}
 										onchange={() => setPasswordMode('set')}
@@ -384,18 +395,18 @@
 								>
 									<input
 										type="radio"
-										name="clickhouse-password-mode"
+										name="storage-password-mode"
 										class="h-3.5 w-3.5 accent-primary"
 										checked={draft.passwordMode === 'clear'}
 										onchange={() => setPasswordMode('clear')}
 										disabled={disabled || saving || !settings.storage_clickhouse_password_configured}
 									/>
-									<span>清除已配置密码（发送空串）</span>
+									<span>清除已配置密码</span>
 								</label>
 							</div>
 							{#if draft.passwordMode === 'set'}
 								<label class="mt-2.5 block min-w-0">
-									<span class="field-label">新密码（提交后仅回显为 ***）</span>
+									<span class="field-label">新密码（保存后不会回显）</span>
 									<input
 										type="password"
 										autocomplete="new-password"
@@ -410,12 +421,11 @@
 								</label>
 							{:else if draft.passwordMode === 'clear'}
 								<p class="mt-2 text-[11px] text-warn">
-									将发送 <code class="num">""</code>（空串）以清除已保存的 ClickHouse 密码；应用后生效。
+									将清除已保存的数据存储密码；应用后生效。
 								</p>
 							{/if}
 							<p class="mt-2 text-[11px] leading-snug text-ink-3">
-								语义：保持不变 = 省略该字段；*** = 保持；""（空串）= 清除；其他值 = 设置新密码。新密码不能输入
-								***。
+								新密码不能输入 ***；如需保留现有密码请选择“保持不变”。
 							</p>
 							{#if passwordError}
 								<span
@@ -431,11 +441,18 @@
 
 					{#if group.id === 'rules'}
 						<div class="min-w-0 border border-line bg-surface p-3 text-[12px] md:col-span-2 xl:col-span-3">
-							<h4 class="text-[12px] leading-[17px] font-semibold text-ink">规则源</h4>
+							<div class="flex min-w-0 flex-wrap items-center gap-1">
+								<h4 class="text-[12px] leading-[17px] font-semibold text-ink">规则源</h4>
+								<InfoHint
+									label="规则源"
+									text="规则源按功能名称展示，具体来源地址与许可署名信息见「关于与许可」页。"
+								/>
+							</div>
 							<p class="mt-1 text-[11px] leading-snug text-ink-3">
-								规则源 URL 与启停为只读，增删改规则源需通过导入配置 TOML 完成。Auth-Key 为
-								write-only：已保存值不会回显，留空保持不变；填写新值表示设置/覆盖（不能输入
-								***），勾选清除会发送 ""（空串）。
+								规则源地址与启停为只读；增删改规则源需通过导入配置完成。访问密钥留空保持不变，填写新值将覆盖，勾选清除会移除已保存的密钥。许可与署名见
+								<a
+									href={resolve('/about')}
+									class="font-medium text-link hover:text-link-hover hover:underline">关于与许可</a>。
 							</p>
 							{#if settings.rule_sources.length === 0}
 								<p class="mt-2 text-[12px] text-ink-3">暂无配置的规则源。</p>
@@ -445,7 +462,9 @@
 									aria-label="规则源列表"
 									class="mt-2.5 divide-y divide-line overflow-hidden border border-line bg-surface"
 								>
-									{#each settings.rule_sources as source (source.name)}
+									{#each settings.rule_sources as source, sourceIndex (source.name)}
+										{@const displayName = sourceDisplayName(source.name)}
+										{@const credentialConfigured = source.auth_key_configured}
 										{@const fieldKey = ruleAuthKeyFieldKey(source.name)}
 										{@const error = fieldError(fieldKey)}
 										{@const intent = ruleAuthKeyIntent(source, draft)}
@@ -457,10 +476,14 @@
 										)}
 										{@const authKeyHint = ruleSourceAuthKeyHint(source, draft)}
 										{@const description = sourceDescription(source.name)}
-										<li class="min-w-0 px-3 py-2.5">
+										<li
+											class="min-w-0 px-3 py-2.5"
+											data-testid="rule-source-row"
+											data-source-index={sourceIndex}
+										>
 											<div class="flex min-w-0 flex-wrap items-start justify-between gap-2">
 												<div class="min-w-0">
-													<p class="font-medium text-ink">{source.name}</p>
+													<p class="font-medium text-ink">{displayName}</p>
 													{#if description}
 														<p
 															class="mt-0.5 break-words text-[11px] leading-snug text-ink-3"
@@ -469,14 +492,13 @@
 															{description}
 														</p>
 													{/if}
-													<p class="num break-all text-[11px] text-ink-3">{source.url}</p>
 													<p class="text-[11px] text-ink-3">
 														源类型：{sourceFormatLabel(source.format)}
 													</p>
 													{#if authKeyHint}
 														<p
 															class="mt-1 min-w-0 break-words text-[11px] leading-snug text-warn"
-															data-rule-auth-key-hint
+															data-rule-credential-hint
 														>
 															{authKeyHint}
 														</p>
@@ -494,16 +516,16 @@
 														class="badge {source.auth_key_configured
 															? 'border-primary-line bg-primary-tint text-primary'
 															: 'border-line bg-sunken text-ink-3'}"
-														aria-label={`Auth-Key 状态：${source.auth_key_configured ? '已配置' : '未配置'}`}
+														aria-label={`访问密钥状态：${credentialConfigured ? '已配置' : '未配置'}`}
 													>
 														{source.auth_key_configured ? '已配置' : '未配置'}
 													</span>
 													{#if needsAuthKey}
 														<span
 															class="badge border-warn-line bg-warn-bg text-warn"
-															data-rule-auth-key-needs-key
+															data-rule-credential-needed
 														>
-															需要 Auth-Key
+															需要访问密钥
 														</span>
 													{/if}
 													<span
@@ -512,7 +534,7 @@
 															: intent === 'clear'
 																? 'border-warn-line bg-warn-bg text-warn'
 																: 'border-line bg-sunken text-ink-3'}"
-														data-rule-auth-key-intent={intent}
+														data-rule-credential-intent={intent}
 													>
 														{RULE_AUTH_KEY_INTENT_LABELS[intent]}
 													</span>
@@ -522,29 +544,30 @@
 												<div class="min-w-0">
 													<label class="block min-w-0">
 														<span class="field-label">
-															Auth-Key（write-only，留空保持不变）
+															访问密钥（留空保持不变）
 														</span>
 														<input
 															type="password"
 															autocomplete="new-password"
 															class="input mt-1 min-w-0 {error ? 'border-danger' : ''}"
-															aria-label={`规则源 ${source.name} Auth-Key`}
+															aria-label={`规则源 ${displayName} 访问密钥`}
+															data-testid={`rule-source-credential-${sourceIndex}`}
 															placeholder={clearChecked
 																? '已勾选清除，输入已禁用'
 																: source.auth_key_configured
 																	? '留空保持不变；输入新值设置或覆盖'
-																	: '输入 Auth-Key 以设置'}
+																	: '输入访问密钥以设置'}
 															value={ruleAuthKeyValue(draft, source.name)}
 															oninput={(event) =>
 																setRuleAuthKeyValue(source.name, event.currentTarget.value)}
 															disabled={disabled || saving || clearChecked}
 															aria-invalid={error ? 'true' : undefined}
-															aria-describedby={error ? fieldErrorId(fieldKey) : undefined}
+															aria-describedby={error ? ruleAuthKeyErrorId(sourceIndex) : undefined}
 														/>
 													</label>
 													{#if error}
 														<span
-															id={fieldErrorId(fieldKey)}
+															id={ruleAuthKeyErrorId(sourceIndex)}
 															class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
 															role="alert"
 														>
@@ -561,21 +584,22 @@
 														<input
 															type="checkbox"
 															class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-primary"
-															aria-label={`清除规则源 ${source.name} 的 Auth-Key`}
+															aria-label={`清除规则源 ${displayName} 的访问密钥`}
+															data-testid={`rule-source-clear-${sourceIndex}`}
 															checked={clearChecked}
 															onchange={(event) =>
 																setRuleAuthKeyClear(source.name, event.currentTarget.checked)}
 															disabled={disabled || saving || !source.auth_key_configured}
 														/>
 														<span class="min-w-0">
-															<span class="block font-medium text-ink-2">清除该源 Auth-Key</span>
+															<span class="block font-medium text-ink-2">清除该源访问密钥</span>
 															<span class="mt-1 block text-[11px] leading-snug text-ink-3">
 																{#if !source.auth_key_configured}
-																	当前未配置 Auth-Key，无可清除的值；填写新值可设置。
+																	当前未配置访问密钥，无可清除的值；填写新值可设置。
 																{:else if clearChecked}
-																	将发送 <code class="num">""</code>（空串）清除已保存的 Auth-Key；应用后生效。
+																	将清除已保存的访问密钥；应用后生效。
 																{:else}
-																	已配置；勾选后本次发送 <code class="num">""</code>（空串）清除，取消勾选可改为输入新值。
+																	已配置；勾选后会清除已保存的访问密钥，取消勾选可改为输入新值。
 																{/if}
 															</span>
 														</span>
@@ -594,16 +618,17 @@
 	{/each}
 
 	<section class="panel-sunken min-w-0 p-3 text-[12px] text-ink-2">
-		<h3 class="text-[13px] leading-[18px] font-semibold text-ink">只读 bootstrap 字段（不可经设置或导入修改）</h3>
+		<h3 class="text-[13px] leading-[18px] font-semibold text-ink">只读启动配置（不可经设置或导入修改）</h3>
 		<p class="mt-1 leading-snug">
-			GET /api/v1/settings 不返回这些进程启动期字段；PATCH/导入如尝试修改会返回 400
-			bootstrap 只读键错误。需要修改时请编辑配置文件并重启 sentinel serve。
+			这些字段在服务启动时读取，设置页面与导入配置均不会返回或修改；尝试修改会被拒绝。需要修改时请编辑配置文件并重启 Sentinel 服务。
 		</p>
 		<ul class="mt-2 flex flex-wrap gap-1.5">
-			{#each BOOTSTRAP_READONLY_KEYS as item (item.key)}
-				<li class="border border-line bg-surface px-1.5 py-0.5">
+			{#each BOOTSTRAP_READONLY_KEYS as item, itemIndex (item.key)}
+				<li
+					class="border border-line bg-surface px-1.5 py-0.5"
+					data-testid={`readonly-setting-${itemIndex}`}
+				>
 					<span class="text-ink-2">{item.label}</span>
-					<span class="num ml-1 text-[11px] text-ink-3">{item.key}</span>
 				</li>
 			{/each}
 		</ul>
@@ -616,7 +641,7 @@
 			{:else if dirtyCount > 0}
 				<span>已修改 {dirtyCount} 项；保存草稿不会自动应用。</span>
 			{:else}
-				<span>修改字段后可保存草稿；保存成功后页面会刷新并显示 diff。</span>
+				<span>修改字段后可保存草稿；保存成功后页面会刷新并显示差异。</span>
 			{/if}
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -633,7 +658,7 @@
 				class="btn btn-md btn-primary"
 				disabled={disabled || saving || dirtyCount === 0 || !settings.editable}
 			>
-				{saving ? '保存中…' : '保存草稿（PATCH）'}
+				{saving ? '保存中…' : '保存草稿'}
 			</button>
 		</div>
 	</div>

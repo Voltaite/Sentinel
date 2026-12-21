@@ -618,16 +618,17 @@ describe('service control messages', () => {
 		const unavailable = describeServiceControlError(
 			new ApiError(503, 'unavailable', 'service control channel is not installed')
 		);
-		expect(unavailable).toContain('控制通道不可用');
+		expect(unavailable).toContain('控制组件不可用');
 		expect(unavailable).toContain('未安装或未启动');
 		expect(
 			describeServiceControlError(
 				new ApiError(503, 'SERVICE_CONTROL_UNAVAILABLE', 'helper missing')
 			)
 		).toContain('未安装或未启动');
-		expect(describeServiceControlError(new TypeError('fetch failed'))).toContain(
-			'无法连接后端服务'
+		expect(describeServiceControlError(new TypeError('fetch failed'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员。'
 		);
+		expect(describeServiceControlError(new TypeError('Failed to fetch'))).not.toContain('后端');
 		expect(describeServiceControlError(null)).toContain('请求失败');
 	});
 
@@ -649,25 +650,60 @@ describe('service control messages', () => {
 		expect(serviceControlCancelledMessage('reload')).toContain('已取消重载操作');
 	});
 
-	it('collapses and truncates operation failure reasons safely', () => {
+	it('cleans operation failure reasons without leaking technical details', () => {
 		expect(formatOperationReason(null)).toBe('未返回具体原因');
-		expect(formatOperationReason('  line one\n\tline two  ')).toBe('line one line two');
-		const truncated = formatOperationReason('x'.repeat(300), 20);
+		const rawEnglish = formatOperationReason('  line one\n\tline two  ');
+		expect(rawEnglish).not.toContain('line one');
+		expect(rawEnglish).toContain('服务控制操作失败');
+
+		const socket = formatOperationReason(
+			"command socket: cannot connect to Suricata's command socket: /run/suricata/suricata-command.socket: No such file or directory"
+		);
+		expect(socket).toContain('无法连接检测引擎服务控制通道');
+		expect(socket).not.toMatch(/suricata|socket|\/run\//i);
+
+		const protocol = formatOperationReason('Suricata command protocol: invalid reply');
+		expect(protocol).toContain('检测引擎服务控制协议异常');
+		expect(protocol).not.toMatch(/suricata|protocol/i);
+
+		const systemctl = formatOperationReason('systemctl reload suricata.service failed');
+		expect(systemctl).toContain('系统服务操作失败');
+		expect(systemctl).not.toMatch(/systemctl|suricata/i);
+
+		const helper = formatOperationReason('helper exploded\nwith lines');
+		expect(helper).toBe('服务控制操作失败，请稍后重试或联系管理员');
+		expect(helper).not.toMatch(/helper|exploded/i);
+
+		const truncated = formatOperationReason('测试失败'.repeat(100), 20);
 		expect(Array.from(truncated).length).toBe(20);
 		expect(truncated.endsWith('…')).toBe(true);
+	});
+
+	it('maps unavailable helper details to Chinese without raw internals', () => {
+		const raw = describeServiceControlError(
+			new ApiError(503, 'unavailable', 'systemd-timesyncd exploded: /run/helper.sock')
+		);
+		expect(raw).toContain('服务控制组件不可用');
+		expect(raw).not.toMatch(/systemd-timesyncd|helper|\/run\//i);
+		const internal = describeServiceControlError(new ApiError(500, 'internal', 'boom error'));
+		expect(internal).toBe('服务控制操作失败，请稍后重试。');
+		expect(internal).not.toContain('boom');
 	});
 
 	it('includes manual recovery hints and honest refresh results', () => {
 		const timeout = restartTimeoutMessage(150);
 		expect(timeout).toContain('150 秒');
-		expect(timeout).toContain('journalctl -u sentinel');
-		expect(timeout).toContain('sentinel-control@*');
+		expect(timeout).toContain('检测引擎');
+		expect(timeout).not.toContain('journalctl');
+		expect(timeout).not.toContain('sentinel-control');
 		const degraded = degradedRestartMessage(
 			health({ status: 'degraded', clickhouse: 'degraded', schema_ready: false })
 		);
 		expect(degraded).toContain('服务已重启');
 		expect(degraded).toContain('健康检查未通过');
-		expect(degraded).toContain('schema_ready=false');
+		expect(degraded).not.toContain('schema_ready');
+		expect(degraded).not.toContain('journalctl');
+		expect(degraded).not.toContain('clickhouse');
 		expect(restartSuccessMessage(true)).toBe('服务已重启。已刷新设置数据。');
 		expect(restartSuccessMessage(false)).toBe('服务已重启；刷新设置数据失败，请稍后手动刷新。');
 	});

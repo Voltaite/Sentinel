@@ -32,6 +32,7 @@
 		type UserCreateFormValues,
 		type UserRole
 	} from '$lib/settings/users';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
 
@@ -305,20 +306,12 @@
 
 <div class="space-y-4">
 	<section class="panel-sunken min-w-0 p-3 text-[12px] text-ink-2">
-		<h2 class="text-[13px] leading-[18px] font-semibold text-ink">关于 HTTP 用户管理</h2>
+		<h2 class="text-[13px] leading-[18px] font-semibold text-ink">关于用户管理</h2>
 		<ul class="mt-2 space-y-1 leading-snug">
-			<li>
-				· <code class="num">GET/POST /api/v1/users</code>、<code class="num">PATCH /api/v1/users/{'{id}'}</code>、<code class="num">POST /api/v1/users/{'{id}'}/reset-password</code> 仅管理员可用；viewer/analyst 返回 403，未认证返回 401。
-			</li>
-			<li>
-				· 临时口令仅在创建或重置响应中出现一次，数据库只保存 Argon2id 哈希；关闭提示后无法再次查看。
-			</li>
-			<li>
-				· 禁用账号或变更角色会撤销该用户的全部会话与 API 令牌；不能禁用/降级自己，也不能移除最后一个启用的管理员。
-			</li>
-			<li>
-				· 本机 CLI <code class="num">sentinel user add/reset/...</code> 仍可用于初始化与应急。
-			</li>
+			<li>· 用户管理仅管理员可用；未登录或权限不足时无法查看或修改用户。</li>
+			<li>· 临时口令仅在创建或重置时显示一次，系统不会以明文保存；关闭提示后无法再次查看。</li>
+			<li>· 禁用账号或变更角色会撤销该用户的全部会话与 API 令牌；不能禁用或降级自己，也不能移除最后一个启用的管理员。</li>
+			<li>· 初始化与应急可通过服务器运维方式管理用户。</li>
 		</ul>
 	</section>
 
@@ -385,9 +378,15 @@
 	<section class="panel min-w-0 p-3">
 		<header class="flex flex-wrap items-start justify-between gap-2">
 			<div class="min-w-0">
-				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">创建用户</h2>
+				<div class="flex min-w-0 flex-wrap items-center gap-1">
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">创建用户</h2>
+					<InfoHint
+						label="创建用户"
+						text="用户名任何位置都不能包含控制字符，首尾空白会被忽略，忽略后长度为 1 到 64 字节且不能包含内部空白或控制字符。口令留空或勾选“生成临时口令”时会自动生成一次性临时口令。"
+					/>
+				</div>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					POST /api/v1/users · 控制字符任何位置拒绝；首尾空白会 trim，trim 后 1–64 字节且不含内部空白/控制字符 · 口令留空或勾选“生成临时口令”时由后端生成一次性临时口令（留空等同于省略）
+					用户名首尾空白会被忽略，忽略后长度为 1–64 字节，且不能包含内部空白或控制字符；口令留空或勾选“生成临时口令”时自动生成一次性临时口令。
 				</p>
 			</div>
 		</header>
@@ -401,7 +400,7 @@
 				<input
 					type="text"
 					class="input mt-1 min-w-0 {createErrors.username ? 'border-danger' : ''}"
-					placeholder="1–64 字节，例如 analyst2"
+					placeholder="例如 ops01"
 					bind:value={createForm.username}
 					oninput={() => (createErrors = { ...createErrors, username: '' })}
 					disabled={controlsDisabled}
@@ -471,7 +470,7 @@
 			<div class="min-w-0">
 				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">用户列表</h2>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					GET /api/v1/users（仅管理员）· 共 {enabledAdmins} 个启用中的管理员 · 不返回口令哈希
+					共 {enabledAdmins} 个启用中的管理员 · 不显示口令信息
 				</p>
 			</div>
 			<button

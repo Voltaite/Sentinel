@@ -95,7 +95,7 @@
 					</strong>
 				</li>
 				<li class="whitespace-nowrap">
-					EVE 延迟
+					事件延迟
 					<span class="num text-ink">
 						{sensor
 							? formatOverviewEveLag(sensor.eve_lag_ms)

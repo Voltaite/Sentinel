@@ -39,9 +39,10 @@ function eventTypeDisplay(raw: string): string {
 export function statusFilterLabel(status: string): string {
 	const trimmed = status.trim();
 	if (trimmed === 'untriaged') return '未处置';
-	const meta = triageStatusMeta(trimmed);
-	if (meta.label === '待处理' && trimmed !== 'open') return trimmed;
-	return meta.label;
+	if (trimmed === 'open' || trimmed === 'acknowledged' || trimmed === 'closed' || trimmed === 'false_positive') {
+		return triageStatusMeta(trimmed).label;
+	}
+	return '未知';
 }
 
 /** Chinese chips describing the active alert filters, one per removable condition. */
@@ -60,10 +61,10 @@ export function describeAlertFilterChips(filters: AlertFilters): AlertFilterChip
 	push('severity', '严重级别', filters.severity.map((code) => severityBadge(code).label).join('、'));
 	push('event_type', '事件类型', filters.event_type ? eventTypeDisplay(filters.event_type) : '');
 	push('sensor_id', '传感器', filters.sensor_id);
-	push('signature_id', '签名 ID', filters.signature_id);
+	push('signature_id', '规则编号', filters.signature_id);
 	push('src_ip', '来源 IP', filters.src_ip);
 	push('dst_ip', '目标 IP', filters.dst_ip);
-	push('dst_port', '目标端口', filters.dst_port);
+	push('dst_port', '目的端口', filters.dst_port);
 	push('asset_group', '资产组', filters.asset_group);
 	push('asset', '资产', filters.asset);
 	push('asset_name', '资产名称', filters.asset_name);

@@ -16,10 +16,10 @@ export interface OverviewSeveritySeries {
 }
 
 export const OVERVIEW_SEVERITY_SERIES: readonly OverviewSeveritySeries[] = [
-	{ severity: 1, name: '高危 sev1' },
-	{ severity: 2, name: '中危 sev2' },
-	{ severity: 3, name: '低危 sev3' },
-	{ severity: 4, name: '信息 sev4' }
+	{ severity: 1, name: '高危' },
+	{ severity: 2, name: '中危' },
+	{ severity: 3, name: '低危' },
+	{ severity: 4, name: '信息' }
 ];
 
 export interface TrendTooltipEntry {
@@ -48,7 +48,7 @@ function trendTooltip(
 		const value =
 			typeof raw === 'number' && Number.isFinite(raw) ? formatNumber(raw) : escapeHtml(raw ?? 0);
 		const color = palette.severity[series.severity];
-		return `<div><span style="display:inline-block;width:6px;height:6px;background:${color};margin-right:4px"></span>${SEVERITY_ROW_LABELS[series.severity]} sev${series.severity}：<b>${value}</b></div>`;
+		return `<div><span style="display:inline-block;width:6px;height:6px;background:${color};margin-right:4px"></span>${SEVERITY_ROW_LABELS[series.severity]}：<b>${value}</b></div>`;
 	}).join('');
 	const totalRaw = point ? point.count : list.reduce((sum, entry) => {
 		const value = (entry as TrendTooltipEntry).value;
@@ -58,7 +58,7 @@ function trendTooltip(
 	return `<div style="font-size:12px"><div style="color:${palette.axisLabel}">${escapeHtml(header)}</div>${rows}<div style="margin-top:2px">总数：<b>${total}</b></div></div>`;
 }
 
-/** Stacked sev1–sev4 bars for the overview trend in Beijing time. */
+/** Stacked severity bars for the overview trend in Beijing time. */
 export function buildOverviewTrendOption(
 	trend: readonly OverviewTrendPoint[],
 	bucketSeconds: number,

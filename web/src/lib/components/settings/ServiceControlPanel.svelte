@@ -277,7 +277,7 @@
 			if (operation.status === 'failed') {
 				reloadPhase = {
 					kind: 'failed',
-					message: `Suricata 规则重载失败：${formatOperationReason(operation.message)}`
+					message: `检测规则重载失败：${formatOperationReason(operation.message)}`
 				};
 				return;
 			}
@@ -300,14 +300,14 @@
 				case 'failed':
 					reloadPhase = {
 						kind: 'failed',
-						message: `Suricata 规则重载失败：${formatOperationReason(result.message)}`
+						message: `检测规则重载失败：${formatOperationReason(result.message)}`
 					};
 					break;
 				case 'not_found':
 					reloadPhase = {
 						kind: 'failed',
 						message:
-							'操作记录不存在（服务可能已重启或记录已过期）。请稍后通过规则状态确认 Suricata 是否已重载。'
+							'操作记录不存在（服务可能已重启或记录已过期）。请稍后通过规则状态确认检测规则是否已重载。'
 					};
 					break;
 				case 'error':
@@ -316,7 +316,7 @@
 				case 'timeout':
 					reloadPhase = {
 						kind: 'failed',
-						message: `等待 Suricata 规则重载结果超时（约 ${Math.max(1, Math.round(result.elapsedSeconds))} 秒）。请稍后查看规则状态或日志确认，必要时重新操作。`
+						message: `等待检测规则重载结果超时（约 ${Math.max(1, Math.round(result.elapsedSeconds))} 秒）。请稍后查看规则状态或日志确认，必要时重新操作。`
 					};
 					break;
 				default:
@@ -372,7 +372,7 @@
 					服务控制
 				</h2>
 				<p class="mt-0.5 break-words text-[12px] leading-snug text-ink-3">
-					重启 Sentinel 服务，或让 Suricata 重新加载当前规则集（仅管理员可操作）。
+					重启 Sentinel 服务，或让检测引擎重新加载当前规则集（仅管理员可操作）。
 				</p>
 			</div>
 			<div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -388,11 +388,11 @@
 				<button
 					type="button"
 					class="btn btn-md btn-secondary"
-					data-testid="reload-suricata-button"
+					data-testid="reload-rules-button"
 					onclick={() => openDialog('reload')}
 					disabled={controlsDisabled}
 				>
-					重载 Suricata 规则
+					重载检测规则
 				</button>
 			</div>
 		</header>
@@ -404,7 +404,7 @@
 						class="border border-line border-l-[3px] border-l-primary bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
 						role="status"
 					>
-						正在重启 Sentinel 服务并等待服务恢复…（通常数秒，最长可能接近 90 秒或更久；期间 WebUI/API 请求可能失败）
+						正在重启 Sentinel 服务并等待服务恢复…（通常数秒，最长可能接近 90 秒或更久；期间页面与数据请求可能失败）
 					</p>
 				{:else if restartPhase.kind === 'succeeded'}
 					<p
@@ -445,14 +445,14 @@
 						class="border border-line border-l-[3px] border-l-primary bg-sunken px-3 py-2 text-[12px] leading-snug break-words text-ink-2 [overflow-wrap:anywhere]"
 						role="status"
 					>
-						正在重载 Suricata 规则，等待结果…（抓包不会中断）
+						正在重载检测规则，等待结果…（抓包不会中断）
 					</p>
 				{:else if reloadPhase.kind === 'succeeded'}
 					<p
 						class="border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] leading-snug break-words text-ok [overflow-wrap:anywhere]"
 						role="status"
 					>
-						Suricata 规则已重载。
+						检测规则已重载。
 					</p>
 				{:else if reloadPhase.kind === 'cancelled'}
 					<p
@@ -485,12 +485,12 @@
 		<div class="dialog-panel w-full max-w-[480px] min-w-0 p-4">
 			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认重启 Sentinel 服务</h3>
 			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-				重启期间 WebUI 与 API 会短暂中断（通常数秒，最长可能接近 90 秒或更久），当前页面操作可能失败。
+				重启期间页面与数据请求会短暂中断（通常数秒，最长可能接近 90 秒或更久），当前页面操作可能失败。
 			</p>
 			<ul class="mt-2 list-disc space-y-1 pl-5 text-[13px] leading-relaxed text-ink-2">
-				<li>Suricata 继续抓包；配置、规则与数据不变。</li>
+				<li>检测引擎继续抓包；配置、规则与数据不变。</li>
 				<li>已应用并标记「待重启」的设置会在服务恢复后生效。</li>
-				<li>不会重新加载 Suricata 主配置（如需重读主配置仍需重启 Suricata）。</li>
+				<li>不会重新加载检测引擎主配置（如需重读主配置仍需重启检测引擎）。</li>
 			</ul>
 			{#if dialogError}
 				<p
@@ -522,17 +522,17 @@
 		class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
 		role="alertdialog"
 		aria-modal="true"
-		aria-label="确认重载 Suricata 规则"
+		aria-label="确认重载检测规则"
 		use:dialogFocus={{ onCancel: () => closeDialog() }}
 	>
 		<div class="dialog-panel w-full max-w-[480px] min-w-0 p-4">
-			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认重载 Suricata 规则</h3>
+			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认重载检测规则</h3>
 			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-				让 Suricata 重新加载当前规则集：
+				让检测引擎重新加载当前规则集：
 			</p>
 			<ul class="mt-2 list-disc space-y-1 pl-5 text-[13px] leading-relaxed text-ink-2">
 				<li>不中断抓包，也不重启 Sentinel 服务。</li>
-				<li>不会重新读取 Suricata 主配置（修改主配置仍需重启 Suricata）。</li>
+				<li>不会重新读取检测引擎主配置（修改主配置仍需重启检测引擎）。</li>
 			</ul>
 			{#if dialogError}
 				<p

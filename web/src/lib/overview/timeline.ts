@@ -400,7 +400,7 @@ export function formatTimelineBucketAria(bucket: TimelineBucket): string {
 	if (bucket.unknownCount > 0) {
 		levels.push(`其他级别 ${formatNumber(bucket.unknownCount)}`);
 	}
-	return `${range}：告警 ${formatNumber(bucket.alertTotal)} 条（${levels.join('，')}）；流量 ${formatBytes(bucket.bytes)}（${formatNumber(bucket.flows)} 条流）`;
+	return `${range}：告警 ${formatNumber(bucket.alertTotal)} 条（${levels.join('，')}）；流量 ${formatBytes(bucket.bytes)}（${formatNumber(bucket.flows)} 条流记录）`;
 }
 
 /**
@@ -443,7 +443,7 @@ export function formatTimelineSummary(buckets: readonly TimelineBucket[]): strin
 	let trafficText = '无流量';
 	if (hasTraffic) {
 		const peakBucket = peakFlowBucket ?? firstByteBucket ?? buckets[0];
-		trafficText = `流量 ${formatBytes(totalBytes)}（${formatNumber(totalFlows)} 条流），峰值在 ${shanghaiShort(peakBucket.startMs)}（${formatNumber(peakFlowValue)} 条流）`;
+		trafficText = `流量 ${formatBytes(totalBytes)}（${formatNumber(totalFlows)} 条流记录），峰值在 ${shanghaiShort(peakBucket.startMs)}（${formatNumber(peakFlowValue)} 条流记录）`;
 	}
 
 	return `时间分布（北京时间）：${alertsText}；${trafficText}。`;

@@ -125,7 +125,7 @@ describe('dashboard filter parameter reuse', () => {
 		expect(validateDashboardQueryString('severity=abc')).toBe(
 			validateAlertQueryString('severity=abc')
 		);
-		expect(validateDashboardQueryString('from=2026-12-16')).toContain('RFC 3339');
+		expect(validateDashboardQueryString('from=2026-12-16')).toContain('标准时间格式');
 		expect(
 			validateDashboardQueryString('from=2026-12-16T02:00:00Z&to=2026-12-16T01:00:00Z')
 		).toBe('开始时间必须早于结束时间');

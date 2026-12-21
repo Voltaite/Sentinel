@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiError } from '../api/client';
-import { loginErrorMessage, sanitizeRedirect, validateLoginForm } from './login';
+import { authErrorMessage, loginErrorMessage, sanitizeRedirect, validateLoginForm } from './login';
 
 describe('validateLoginForm', () => {
 	it('requires a non-empty username', () => {
@@ -54,7 +54,29 @@ describe('loginErrorMessage', () => {
 		expect(loginErrorMessage(error)).toBe('登录尝试过于频繁，请稍后再试');
 	});
 
-	it('reports network failures separately', () => {
-		expect(loginErrorMessage(new TypeError('fetch failed'))).toBe('无法连接后端：fetch failed');
+	it('reports network failures as a service connection message', () => {
+		const message = loginErrorMessage(new TypeError('fetch failed'));
+		expect(message).toBe('无法连接服务，请确认服务已启动或联系管理员');
+		expect(message).not.toContain('后端');
+		expect(message).not.toContain('fetch failed');
+	});
+
+	it('uses a generic message for unexpected HTTP failures without exposing raw details', () => {
+		const message = loginErrorMessage(new ApiError(500, 'internal', 'ClickHouse error: query at /var/lib/x'));
+		expect(message).toBe('登录失败，请稍后重试');
+		expect(message).not.toContain('ClickHouse');
+		expect(message).not.toContain('/var/lib');
+	});
+
+	it('maps auth errors with functional Chinese and a caller fallback', () => {
+		expect(authErrorMessage(new TypeError('fetch failed'))).toBe(
+			'无法连接服务，请确认服务已启动或联系管理员'
+		);
+		expect(authErrorMessage(new ApiError(403, 'csrf_failed', 'bad'))).toBe(
+			'凭证已过期，请刷新页面或重新登录'
+		);
+		expect(authErrorMessage(new ApiError(403, 'forbidden', 'no'))).toBe('当前账号无权执行此操作');
+		expect(authErrorMessage(new ApiError(503, 'unavailable', 'x'))).toBe('服务暂时不可用，请稍后重试');
+		expect(authErrorMessage(new ApiError(500, 'internal', 'boom'), '无法加载会话')).toBe('无法加载会话');
 	});
 });

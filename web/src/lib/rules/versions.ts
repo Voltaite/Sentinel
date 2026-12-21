@@ -4,7 +4,7 @@ import type {
 	RuleVersionOverrides,
 	RuleVersionSourceSummary
 } from '../api/client';
-import type { BadgeMeta } from './format';
+import { sourceDisplayName, sourceStatusMeta, type BadgeMeta } from './format';
 
 export { describeRefreshFailure } from './format';
 
@@ -54,7 +54,7 @@ export function buildBaselineOptions(
 ): DiffBaselineOption[] {
 	const options: DiffBaselineOption[] = [
 		{ value: 'previous', label: '上一版本（默认）' },
-		{ value: 'current', label: '当前版本（current）' }
+		{ value: 'current', label: '当前版本' }
 	];
 	const seen = new Set<string>(options.map((option) => option.value));
 	for (const item of versions) {
@@ -113,7 +113,7 @@ export function changeMeta(change: string): BadgeMeta {
 			};
 		default:
 			return {
-				label: change || '未知',
+				label: '未知',
 				className: 'border border-line bg-sunken text-ink-3'
 			};
 	}
@@ -149,6 +149,9 @@ export function overrideSummary(overrides: RuleVersionOverrides): string {
 export function sourcesSummary(sources: RuleVersionSourceSummary[]): string {
 	if (sources.length === 0) return '无来源记录';
 	return sources
-		.map((source) => `${source.name}: ${source.rules} 条 (${source.status})`)
+		.map(
+			(source) =>
+				`${sourceDisplayName(source.name)}：${source.rules} 条（${sourceStatusMeta(source.status).label}）`
+		)
 		.join('；');
 }

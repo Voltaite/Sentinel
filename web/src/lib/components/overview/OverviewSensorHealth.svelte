@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Sensor } from '$lib/api/client';
 	import { formatBytes } from '$lib/alerts/format';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import SensorStat from '$lib/components/sensor/SensorStat.svelte';
 	import { formatOverviewEveLag } from '$lib/overview/format';
 	import {
@@ -34,7 +35,7 @@
 		if (sensor.disk) {
 			return {
 				value: `${sensor.disk.used_percent.toFixed(1)}%`,
-				hint: `${formatBytes(sensor.disk.used_bytes)} / ${formatBytes(sensor.disk.total_bytes)} · ${sensor.disk.path}`,
+				hint: `${formatBytes(sensor.disk.used_bytes)} / ${formatBytes(sensor.disk.total_bytes)}`,
 				tone: sensor.disk.used_percent >= sensor.disk.alert_threshold_percent ? ('warn' as const) : ('default' as const)
 			};
 		}
@@ -42,13 +43,13 @@
 		if (parts !== null && parts !== undefined) {
 			return {
 				value: formatBytes(parts),
-				hint: `ClickHouse 活跃分片 · ${sensor.clickhouse_database || '—'}`,
+				hint: `数据存储活跃分片 · ${sensor.clickhouse_database || '—'}`,
 				tone: 'default' as const
 			};
 		}
 		return {
-			value: sensor.storage.clickhouse === 'ok' ? 'ClickHouse 正常' : 'ClickHouse 降级',
-			hint: sensor.storage.schema_ready ? '表结构已就绪' : '表结构未迁移',
+			value: sensor.storage.clickhouse === 'ok' ? '数据存储正常' : '数据存储降级',
+			hint: sensor.storage.schema_ready ? '数据结构已就绪' : '数据结构未初始化',
 			tone: sensor.storage.clickhouse === 'ok' && sensor.storage.schema_ready ? ('good' as const) : ('danger' as const)
 		};
 	});
@@ -61,17 +62,27 @@
 	let interfaceText = $derived.by(() => {
 		if (!sensor) return '—';
 		const state =
-			sensor.interface_up === true ? 'up' : sensor.interface_up === false ? 'down' : '未知';
+			sensor.interface_up === true
+				? '正常'
+				: sensor.interface_up === false
+					? '异常'
+					: '未知';
 		return `${sensor.interface || '—'} · ${state}`;
 	});
 </script>
 
-<section class="ov-panel h-full min-w-0 p-3" aria-label="传感器与摄取健康">
+<section class="ov-panel h-full min-w-0 p-3" aria-label="传感器与采集健康">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">传感器与摄取健康</h2>
+			<div class="flex items-center gap-1">
+				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">传感器与采集健康</h2>
+				<InfoHint
+					text="实时展示采集、事件接收、队列、磁盘与数据存储等健康读数；当前不包含 CPU、内存与带宽指标。"
+					label="传感器与采集健康"
+				/>
+			</div>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				来自 /api/v1/sensor · 实时健康读数（与告警计数无关）
+				实时健康读数（与告警计数无关）
 			</p>
 		</div>
 		{#if sensor && health}
@@ -105,12 +116,12 @@
 				tone={interfaceTone}
 			/>
 			<SensorStat
-				label="捕获 pps"
+				label="捕获速率"
 				value={formatRate(pps)}
-				hint="Suricata 平均包速率"
+				hint="平均包速率"
 			/>
 			<SensorStat
-				label="内核丢包（drops / ifdrops）"
+				label="内核丢包"
 				value="{formatNumber(sensor.capture.kernel_drops)} / {formatNumber(
 					sensor.capture.kernel_ifdrops
 				)}"
@@ -118,9 +129,9 @@
 				tone={kernelDrops > 0 ? 'warn' : 'default'}
 			/>
 			<SensorStat
-				label="EVE 延迟"
+				label="事件延迟"
 				value={formatOverviewEveLag(sensor.eve_lag_ms)}
-				hint={sensor.capture.eve_connected ? 'EVE 已连接' : 'EVE 未连接'}
+				hint={sensor.capture.eve_connected ? '事件接收正常' : '事件接收异常'}
 				tone={!sensor.capture.eve_connected ? 'danger' : 'default'}
 			/>
 			<SensorStat
@@ -136,7 +147,7 @@
 			<SensorStat
 				label="最新事件时间（北京时间）"
 				value={formatShanghai(sensor.last_event_at)}
-				hint={sensor.last_event_at ? 'EVE 最近接收事件' : '尚未收到事件'}
+				hint={sensor.last_event_at ? '最近接收到事件' : '尚未收到事件'}
 			/>
 			<SensorStat
 				label="磁盘 / 存储"
@@ -150,9 +161,6 @@
 				hint="版本 {sensor.version}"
 			/>
 		</div>
-		<p class="mt-2 text-[11px] leading-snug text-ink-4">
-			sensor 接口没有 CPU / 内存 / 带宽字段，因此不展示这些指标。
-		</p>
 	{:else}
 		<p class="mt-3 text-[12px] text-ink-3">暂无传感器状态</p>
 	{/if}

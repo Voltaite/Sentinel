@@ -127,7 +127,8 @@ describe('restoreSession', () => {
 		const state = get(sessionStore);
 		expect(state.status).toBe('error');
 		expect(state.user).toBeNull();
-		expect(state.error).toContain('boom');
+		expect(state.error).toBe('无法加载会话，请确认服务已启动或联系管理员');
+		expect(state.error).not.toContain('boom');
 	});
 
 	it('does not flash loading when revalidating an anonymous session', async () => {

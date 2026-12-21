@@ -28,7 +28,7 @@
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">Top 目的端口</h2>
-			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">按告警数 · 点击写入 dst_port 筛选</p>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">按告警数 · 点击按目的端口筛选</p>
 		</div>
 	</header>
 
@@ -43,7 +43,7 @@
 					<button
 						type="button"
 						class="block w-full min-w-0 text-left transition-colors duration-150 hover:bg-row-hover"
-						title="按目的端口 {item.dest_port} 筛选（写入 dst_port，所有模块同步刷新）"
+						title="按目的端口 {item.dest_port} 筛选（所有模块同步刷新）"
 						onclick={() => onPortClick(item.dest_port)}
 					>
 						<div class="flex items-center gap-2 text-[12px] leading-snug">

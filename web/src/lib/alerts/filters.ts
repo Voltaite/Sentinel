@@ -458,13 +458,13 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 	if (fromRaw) {
 		fromMs = parseRfc3339Ms(fromRaw);
 		if (fromMs === null) {
-			return '开始时间需为 RFC 3339 时间（包含时刻与时区，如 2026-12-16T00:00:00Z）';
+			return '开始时间需为标准时间格式（包含日期、时刻与时区）';
 		}
 	}
 	if (toRaw) {
 		toMs = parseRfc3339Ms(toRaw);
 		if (toMs === null) {
-			return '结束时间需为 RFC 3339 时间（包含时刻与时区，如 2026-12-16T00:00:00Z）';
+			return '结束时间需为标准时间格式（包含日期、时刻与时区）';
 		}
 	}
 	if (fromMs !== null && toMs !== null && fromMs >= toMs) {
@@ -474,13 +474,13 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 	const signatureRaw = cleanText(filters.signature_id);
 	if (signatureRaw) {
 		const tokens = splitList(signatureRaw);
-		if (tokens.length === 0) return '签名 ID 不能为空';
-		if (tokens.length > MAX_FILTER_VALUES) return `签名 ID 最多 ${MAX_FILTER_VALUES} 个`;
+		if (tokens.length === 0) return '规则编号不能为空';
+		if (tokens.length > MAX_FILTER_VALUES) return `规则编号最多 ${MAX_FILTER_VALUES} 个`;
 		for (const token of tokens) {
-			if (!/^\d+$/.test(token)) return '签名 ID 需为逗号分隔的整数';
+			if (!/^\d+$/.test(token)) return '规则编号需为逗号分隔的整数';
 			const value = Number(token);
 			if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
-				return '签名 ID 超出 32 位无符号整数范围';
+				return '规则编号超出有效范围';
 			}
 		}
 	}
@@ -515,7 +515,7 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 
 	const srcIpRaw = cleanText(filters.src_ip);
 	if (srcIpRaw && normalizeIpAddress(srcIpRaw) === null) {
-		return '源 IP 需为有效的 IPv4 或 IPv6 地址';
+		return '来源 IP 需为有效的 IPv4 或 IPv6 地址';
 	}
 	const dstIpRaw = cleanText(filters.dst_ip);
 	if (dstIpRaw && normalizeIpAddress(dstIpRaw) === null) {
@@ -523,10 +523,10 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 	}
 	const dstPortRaw = cleanText(filters.dst_port);
 	if (dstPortRaw) {
-		if (!/^\d+$/.test(dstPortRaw)) return '目标端口需为 0-65535 的整数';
+		if (!/^\d+$/.test(dstPortRaw)) return '目的端口需为 0-65535 的整数';
 		const port = Number(dstPortRaw);
 		if (!Number.isInteger(port) || port < 0 || port > 65535) {
-			return '目标端口需为 0-65535 的整数';
+			return '目的端口需为 0-65535 的整数';
 		}
 	}
 	const assetGroupRaw = cleanText(filters.asset_group);
@@ -541,7 +541,7 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 		statusRaw &&
 		!(TRIAGE_FILTER_VALUES as readonly string[]).includes(statusRaw)
 	) {
-		return '处置状态需为 open、acknowledged、closed、false_positive 或 untriaged';
+		return '处置状态取值无效';
 	}
 
 	return null;
@@ -629,9 +629,9 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
 export function validateAlertQueryString(input: URLSearchParams | string): string | null {
 	const params = typeof input === 'string' ? new URLSearchParams(input) : input;
 	for (const [field, message] of [
-		['src_ip', '源 IP 不能为空'],
+		['src_ip', '来源 IP 不能为空'],
 		['dst_ip', '目标 IP 不能为空'],
-		['dst_port', '目标端口不能为空'],
+		['dst_port', '目的端口不能为空'],
 		['asset_group', '资产组筛选不能为空'],
 		['asset_name', '资产名称筛选不能为空'],
 		['status', '处置状态不能为空']

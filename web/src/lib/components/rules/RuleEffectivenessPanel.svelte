@@ -2,22 +2,25 @@
 	import { onMount } from 'svelte';
 
 	import {
-		describeApiError,
 		getRuleEffectiveness,
 		type RuleEffectiveness,
 		type RuleEffectivenessItem
 	} from '$lib/api/client';
+	import { ruleDirectionLabel } from '$lib/alerts/format';
+	import InfoHint from '$lib/components/InfoHint.svelte';
 	import {
 		EFFECTIVENESS_RANGES,
 		buildEffectivenessQuery,
 		dailyBarHeights,
 		dailyTrendTitle,
 		defaultEffectivenessFilters,
+		effectivenessOrderLabel,
+		effectivenessSortLabel,
 		effectivenessWindowLabel,
 		verdictMeta,
 		type EffectivenessFilterState
 	} from '$lib/rules/effectiveness';
-	import { describeRefreshFailure } from '$lib/rules/format';
+	import { describeRefreshFailure, displayRuleApiError, sourceDisplayName } from '$lib/rules/format';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	let filters = $state<EffectivenessFilterState>(defaultEffectivenessFilters(7));
@@ -50,7 +53,10 @@
 			error = null;
 		} catch (err) {
 			if (!alive || current !== requestId) return;
-			const failure = describeRefreshFailure(hadData, describeApiError(err));
+			const failure = describeRefreshFailure(
+				hadData,
+				displayRuleApiError(err, '规则有效性加载失败，请检查服务状态或联系管理员')
+			);
 			if (failure.keepData) {
 				error = failure.inlineError;
 			} else {
@@ -77,7 +83,10 @@
 			items = meta.items;
 		} catch (err) {
 			if (!alive || current !== requestId) return;
-			loadMoreError = describeApiError(err);
+			loadMoreError = displayRuleApiError(
+				err,
+				'规则有效性加载失败，请检查服务状态或联系管理员'
+			);
 		} finally {
 			if (current === requestId) loadingMore = false;
 		}
@@ -115,10 +124,15 @@
 	<section class="panel min-w-0 p-3">
 		<header class="flex flex-wrap items-start justify-between gap-2">
 			<div class="min-w-0">
-				<h2 class="text-[13px] leading-[18px] font-semibold text-ink">规则有效性</h2>
+				<div class="flex items-center gap-1">
+					<h2 class="text-[13px] leading-[18px] font-semibold text-ink">规则有效性</h2>
+					<InfoHint
+						text="按所选时间范围统计规则命中：窗口内命中达到有效阈值为有效，有检出但低于阈值为低频，零次为零检出；是否启用表示规则编号是否仍在当前规则集中，历史告警中的已下线规则显示为未启用。汇总不受下方表格筛选影响；每页 50 条，列表持续更新时翻页可能重复或漏行。"
+						label="规则有效性"
+					/>
+				</div>
 				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-					数据源 GET /api/v1/rules/effectiveness · ClickHouse 告警按 signature_id 聚合，合并当前规则目录
-					（rule_sids，缺失或版本切换时回退当前版本 rules.jsonl）· 每日趋势按 UTC 自然日分桶；最近检出时间沿用页面统一时间格式化（rebase 后为北京时间）
+					按时间范围统计规则命中、频率分布与每日趋势；每日趋势按自然日统计，最近检出时间按页面统一时间显示。
 				</p>
 			</div>
 			<div class="flex flex-wrap items-center gap-1">
@@ -153,21 +167,21 @@
 			}}
 		>
 			<label class="flex min-w-0 flex-col gap-1">
-				<span class="field-label">搜索（SID / 描述 / 分类 / 来源 / 方向）</span>
+				<span class="field-label">搜索（规则编号 / 描述 / 分类 / 来源 / 方向）</span>
 				<input
 					type="search"
 					class="input min-w-0"
-					placeholder="例如 2030000 / trojan / to_server"
+					placeholder="规则编号、描述或来源"
 					maxlength="256"
 					bind:value={qDraft}
 				/>
 			</label>
 			<label class="flex min-w-0 flex-col gap-1">
-				<span class="field-label">来源（精确匹配）</span>
+				<span class="field-label">来源（显示名或标识，精确匹配）</span>
 				<input
 					type="text"
 					class="input min-w-0"
-					placeholder="例如 et/open"
+					placeholder="输入来源名称或标识"
 					maxlength="128"
 					bind:value={sourceDraft}
 				/>
@@ -182,17 +196,17 @@
 				</select>
 			</label>
 			<label class="flex min-w-0 flex-col gap-1">
-				<span class="field-label">当前目录状态</span>
+				<span class="field-label">当前规则集状态</span>
 				<select class="input min-w-0" bind:value={filters.enabled} onchange={() => void loadFirstPage()}>
 					<option value="">全部</option>
-					<option value="true">当前启用（在规则目录中）</option>
-					<option value="false">已下线/不在目录（仅历史告警）</option>
+					<option value="true">当前启用（在规则集中）</option>
+					<option value="false">已下线/不在规则集（仅历史告警）</option>
 				</select>
 			</label>
 			<label class="flex min-w-0 flex-col gap-1">
 				<span class="field-label">排序</span>
 				<select class="input min-w-0" bind:value={filters.sort} onchange={() => void loadFirstPage()}>
-					<option value="signature_id">按 SID</option>
+					<option value="signature_id">按规则编号</option>
 					<option value="hits">按窗口命中数</option>
 					<option value="last_hit">按最近检出时间</option>
 				</select>
@@ -215,7 +229,7 @@
 					重置筛选
 				</button>
 				<span class="text-[11px] leading-snug text-ink-3">
-					分页每页 50 条且仅限制当前页行数，汇总覆盖完整窗口；告警持续写入时 offset 翻页可能重复或漏行
+					每页 50 条；列表持续更新时翻页可能重复或漏行
 				</span>
 			</div>
 		</form>
@@ -255,18 +269,18 @@
 			<div class="flex flex-wrap items-baseline justify-between gap-2">
 				<p class="text-[12px] leading-snug text-ink-3">{effectivenessWindowLabel(meta.window)}</p>
 				<p class="num text-[11px] text-ink-3">
-					{meta.window.from} ~ {meta.window.to}
+					{formatTimestamp(meta.window.from)} ~ {formatTimestamp(meta.window.to)}
 				</p>
 			</div>
 			<div class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7">
 				<div class="panel-sunken p-2">
-					<p class="text-[11px] leading-snug text-ink-3">规则总数（目录∪窗口）</p>
+					<p class="text-[11px] leading-snug text-ink-3">规则总数（当前规则集与窗口）</p>
 					<p class="num mt-0.5 text-[20px] leading-7 font-semibold text-ink">
 						{formatNumber(meta.summary.total_rules)}
 					</p>
 				</div>
 				<div class="panel-sunken p-2">
-					<p class="text-[11px] leading-snug text-ink-3">当前目录规则数</p>
+					<p class="text-[11px] leading-snug text-ink-3">当前规则集规则数</p>
 					<p class="num mt-0.5 text-[20px] leading-7 font-semibold text-ink">
 						{formatNumber(meta.summary.catalog_rules)}
 					</p>
@@ -302,11 +316,6 @@
 					</p>
 				</div>
 			</div>
-			<p class="mt-2 text-[12px] leading-snug text-ink-3">
-				判定定义：窗口内命中 ≥ {meta.window.active_min_hits} 次为有效（active）；1–{meta.window.active_min_hits -
-					1} 次为低频（stale）；0 次为零检出（no_hits）。“是否启用”表示 SID 是否在当前规则目录（rule_sids）中，
-				历史告警中的已下线规则显示为未启用。汇总不受下方表格筛选影响。
-			</p>
 		</section>
 
 		<section class="panel min-w-0 overflow-hidden">
@@ -317,7 +326,9 @@
 						筛选匹配 {formatNumber(meta.total)} 条，已加载 {formatNumber(items.length)} 条（每页 {meta.limit}）
 					</p>
 				</div>
-				<span class="num text-[11px] text-ink-3">排序：{filters.sort} {filters.order}</span>
+				<span class="num text-[11px] text-ink-3">
+					排序：{effectivenessSortLabel(filters.sort)} · {effectivenessOrderLabel(filters.order)}
+				</span>
 			</header>
 			{#if items.length === 0}
 				<div class="border-t border-line px-3 py-8 text-center text-[12px] text-ink-3">
@@ -329,12 +340,12 @@
 						class="hidden h-8 border-b border-line bg-sunken px-3 text-[12px] font-medium text-ink-3 lg:grid lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-center lg:gap-2"
 						aria-hidden="true"
 					>
-						<span>SID / 描述</span>
+						<span>规则编号 / 描述</span>
 						<span>分类 / 来源</span>
 						<span>有效性</span>
 						<span class="text-right">窗口次数</span>
 						<span>最近检出</span>
-						<span>每日趋势（UTC 日桶）</span>
+						<span>每日趋势</span>
 					</div>
 					<ul class="divide-y divide-line">
 						{#each items as item (item.signature_id)}
@@ -344,13 +355,13 @@
 								class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover lg:min-h-10 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_78px_76px_136px_168px] lg:items-start lg:gap-2"
 							>
 								<div class="col-span-2 min-w-0 lg:col-span-1">
-									<span class="block text-[11px] text-ink-3 lg:hidden">SID / 描述</span>
+									<span class="block text-[11px] text-ink-3 lg:hidden">规则编号 / 描述</span>
 									<span class="num font-semibold text-ink">{item.signature_id}</span>
 									<span
 										class="badge ml-1 {item.enabled
 											? 'border-ok-line bg-ok-bg text-ok'
 											: 'border-line bg-sunken text-ink-3'}"
-										title={item.enabled ? '在当前规则目录中' : '不在当前规则目录（历史告警）'}
+										title={item.enabled ? '在当前规则集中' : '不在当前规则集（历史告警）'}
 									>
 										{item.enabled ? '启用' : '未启用'}
 									</span>
@@ -359,11 +370,11 @@
 									</span>
 									{#if item.rev !== null && item.rev !== undefined}
 										<span class="num mt-0.5 block text-[11px] text-ink-3">
-											rev {item.rev}{item.direction ? ` · ${item.direction}` : ''}
+											修订 {item.rev}{item.direction ? ` · ${ruleDirectionLabel(item.direction)}` : ''}
 										</span>
 									{:else if item.direction}
 										<span class="num mt-0.5 block text-[11px] text-ink-3">
-											{item.direction}
+											{ruleDirectionLabel(item.direction)}
 										</span>
 									{/if}
 								</div>
@@ -371,12 +382,12 @@
 									<span class="block text-[11px] text-ink-3 lg:hidden">分类 / 来源</span>
 									<span class="block break-words text-ink-2">{item.category || '—'}</span>
 									<span class="mt-0.5 block break-words text-[11px] text-ink-3">
-										{item.source || '—'}
+										{item.source ? sourceDisplayName(item.source) : '—'}
 									</span>
 								</div>
 								<div class="min-w-0">
 									<span class="block text-[11px] text-ink-3 lg:hidden">有效性</span>
-									<span class="badge {badge.className}" title={item.verdict}>
+									<span class="badge {badge.className}">
 										{badge.label}
 									</span>
 								</div>
@@ -391,7 +402,7 @@
 									</span>
 								</div>
 								<div class="col-span-2 min-w-0 lg:col-span-1">
-									<span class="block text-[11px] text-ink-3 lg:hidden">每日趋势（UTC 日桶）</span>
+									<span class="block text-[11px] text-ink-3 lg:hidden">每日趋势</span>
 									<div
 										class="flex h-7 items-end gap-0.5"
 										title={dailyTrendTitle(item.daily)}

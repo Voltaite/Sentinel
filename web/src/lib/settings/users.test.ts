@@ -43,11 +43,15 @@ describe('user role and form helpers', () => {
 			'analyst',
 			'viewer'
 		]);
+		expect(USER_ROLE_OPTIONS.map((option) => option.label)).toEqual(['管理员', '分析员', '只读']);
 		expect(userRoleLabel('admin')).toBe('管理员');
 		expect(userRoleLabel('analyst')).toBe('分析员');
 		expect(userRoleLabel('viewer')).toBe('只读');
-		expect(userRoleMeta('admin').label).toContain('admin');
-		expect(userRoleMeta('unknown').label).toBe('unknown');
+		expect(userRoleLabel('other' as never)).toBe('未知角色');
+		expect(userRoleMeta('admin').label).toBe('管理员');
+		expect(userRoleMeta('analyst').label).toBe('分析员');
+		expect(userRoleMeta('viewer').label).toBe('只读');
+		expect(userRoleMeta('unknown').label).toBe('未知角色');
 	});
 
 	it('validates the create form and omits the password when generating one', () => {
@@ -237,7 +241,14 @@ describe('one-time password and error text', () => {
 			translateUserValidationDetail(
 				'username must not contain control characters or whitespace'
 			)
-		).toContain('控制字符');
+		).toContain('内部空白');
+		expect(translateUserValidationDetail('role must be admin, analyst or viewer')).toBe(
+			'角色必须为管理员、分析员或只读。'
+		);
+		expect(translateUserValidationDetail('some unknown english failure')).toBe(
+			'请求参数校验未通过，请检查填写内容。'
+		);
+		expect(translateUserValidationDetail('some unknown english failure')).not.toContain('unknown');
 	});
 
 	it('maps user API errors with conflicts and auth failures', () => {
@@ -285,8 +296,17 @@ describe('one-time password and error text', () => {
 		expect(describeUserError(new ApiError(401, 'unauthorized', 'auth'), 'load')).toContain(
 			'登录状态已失效'
 		);
-		expect(describeUserError(new ApiError(500, 'internal', 'boom'), 'load')).toContain(
-			'加载用户列表失败'
+		const internal = describeUserError(new ApiError(500, 'internal', 'boom'), 'load');
+		expect(internal).toContain('加载用户列表失败');
+		expect(internal).not.toContain('boom');
+		const internalAction = describeUserError(
+			new ApiError(500, 'internal', 'internal server error'),
+			'create'
 		);
+		expect(internalAction).not.toMatch(/internal server error/i);
+		expect(internalAction).toContain('请稍后重试');
+		const network = describeUserError(new TypeError('Failed to fetch'), 'load');
+		expect(network).toBe('无法连接服务，请确认服务已启动或联系管理员。');
+		expect(network).not.toMatch(/failed to fetch/i);
 	});
 });

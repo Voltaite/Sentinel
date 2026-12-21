@@ -13,8 +13,8 @@ describe('alert triage permissions', () => {
 	it('keeps viewer read-only with a Chinese reason', () => {
 		expect(canWriteAlerts({ effective_role: 'viewer' })).toBe(false);
 		expect(isReadOnlyUser({ effective_role: 'viewer' })).toBe(true);
-		expect(readOnlyReason({ effective_role: 'viewer' })).toContain('viewer');
 		expect(readOnlyReason({ effective_role: 'viewer' })).toContain('只读');
+		expect(readOnlyReason({ effective_role: 'viewer' })).not.toContain('viewer');
 	});
 
 	it('treats missing or anonymous-unavailable users as read-only', () => {

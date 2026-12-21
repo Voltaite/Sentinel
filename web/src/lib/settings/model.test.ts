@@ -27,6 +27,7 @@ import {
 	validateRuleAuthKeyValue,
 	type SettingsDraft
 } from './model';
+import { settingKeyLabel } from './labels';
 
 function withRuleAuthKeyValues(
 	initial: SettingsDraft,
@@ -511,10 +512,10 @@ describe('rule source Auth-Key draft and patch', () => {
 			options(ruleSources)
 		);
 		expect(nonAscii.errors['rule_source_auth_keys.feed-a']).toBe(
-			'Auth-Key 只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。'
+			'访问密钥只能包含可见 ASCII 字符，不能包含控制字符、换行或非 ASCII 字符。'
 		);
 		expect(nonAscii.errors['rule_source_auth_keys.feed-a']).not.toContain(nonAsciiValue);
-		expect(nonAscii.errors['rule_source_auth_keys.feed-a']).not.toContain('密钥');
+		expect(nonAscii.errors['rule_source_auth_keys.feed-a']).not.toContain('密钥-key');
 		expect(nonAscii.patch.rule_source_auth_keys).toBeUndefined();
 	});
 
@@ -635,8 +636,8 @@ describe('rule source Auth-Key draft and patch', () => {
 			auth_key_configured: false
 		};
 
-		expect(ruleSourceAuthKeyHint(unconfigured, draft)).toContain('需要 Auth-Key');
-		expect(ruleSourceAuthKeyHint(unconfigured, draft)).toContain('sentinel serve');
+		expect(ruleSourceAuthKeyHint(unconfigured, draft)).toContain('需要访问密钥');
+		expect(ruleSourceAuthKeyHint(unconfigured, draft)).toContain('Sentinel 服务');
 		expect(ruleSourceAuthKeyHint(configured, draft)).toBeNull();
 		expect(ruleSourceAuthKeyHint(plain, draft)).toBeNull();
 
@@ -693,7 +694,7 @@ describe('rule source Auth-Key draft and patch', () => {
 		expect(ruleSourceNeedsAuthKey(template, false, false)).toBe(false);
 		expect(ruleSourceNeedsAuthKey(template, false, true)).toBe(true);
 		expect(ruleSourceAuthKeyHint(disabled, draft)).toBeNull();
-		expect(ruleSourceAuthKeyHint(enabled, draft)).toContain('需要 Auth-Key');
+		expect(ruleSourceAuthKeyHint(enabled, draft)).toContain('需要访问密钥');
 	});
 
 	it('validates placeholder keys as one path-safe segment but keeps header mode permissive', () => {
@@ -793,7 +794,7 @@ describe('validation error mapping', () => {
 		const headerMapped = errorFieldErrors(header);
 		expect(headerMapped).toEqual({
 			'rule_source_auth_keys.feed-a':
-				'必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。'
+				'必须是有效的可见 ASCII 文本（不能包含控制字符、换行或非 ASCII 字符）。'
 		});
 		expect(headerMapped['rule_source_auth_keys.feed-a']).not.toContain('must be');
 		expect(headerMapped['rule_source_auth_keys.feed-a']).not.toContain('visible-ASCII');
@@ -821,7 +822,7 @@ describe('validation error mapping', () => {
 			field: 'capture.threads'
 		});
 		expect(errorFieldErrors(error)).toEqual({
-			capture_threads: '采集线程数（capture.threads）必须大于 0。'
+			capture_threads: '采集线程数必须大于 0。'
 		});
 		const bootstrap = new ApiError(
 			400,
@@ -838,21 +839,19 @@ describe('validation error mapping', () => {
 		expect(translateValidationDetail('config_toml is not valid TOML')).toBe(
 			'TOML 格式无效，请检查语法与字段名。'
 		);
-		expect(translateValidationDetail('unsupported secret key "foo.bar"')).toBe(
-			'不支持的密钥键：foo.bar。'
-		);
+		expect(translateValidationDetail('unsupported secret key "foo.bar"')).toBe('包含不支持的密钥项。');
 		expect(
 			translateValidationDetail(
 				'capture.threads: must be greater than 0; pcap.retention_days: must be at most 36500'
 			)
-		).toBe('采集线程数（capture.threads）必须大于 0。；保留天数（pcap.retention_days）不能超过 36500。');
+		).toBe('采集线程数必须大于 0。；保留天数不能超过 36500。');
 		expect(
 			translateValidationDetail(
 				'storage.clickhouse.url: must not embed credentials; set user and password instead'
 			)
 		).toContain('不能内嵌凭据');
 		expect(translateValidationDetail('pcap.mode: must be alerts, all or off')).toBe(
-			'PCAP 模式（pcap.mode）必须为 alerts、all 或 off。'
+			'抓包模式必须为 alerts、all 或 off。'
 		);
 		for (const raw of [
 			'rules.sources[0].auth_key: must use only ASCII letters, digits and -._~ when the URL contains {auth_key}',
@@ -897,20 +896,20 @@ describe('validation error mapping', () => {
 			translateValidationDetail(
 				'pcap.ring_budget_bytes: must be at least pcap.ring_file_bytes * pcap.ring_max_files (33554432)'
 			)
-		).toContain('不能小于单文件上限 × 每 worker 文件数');
+		).toContain('不能小于单文件上限 × 每采集线程文件数');
 		expect(
 			translateValidationDetail(
 				'pcap.ring_file_bytes: must be at least 4194304 (Suricata pcap-log limit minimum)'
 			)
-		).toContain('Suricata pcap-log 最小 4 MiB');
+		).toContain('检测引擎最小 4 MiB');
 		expect(
 			translateValidationDetail('pcap.mode conflicts with pcap_enabled; omit the legacy flag')
-		).toContain('pcap_enabled 冲突');
+		).toContain('旧版启用开关冲突');
 		expect(
 			translateValidationDetail(
 				'pcap.mode conflicts with pcap_full_capture_ring; omit the legacy flag'
 			)
-		).toContain('pcap_full_capture_ring 冲突');
+		).toContain('旧版全流量开关冲突');
 		expect(settingsFieldKeyForError('pcap.ring_budget_bytes')).toBe('pcap_ring_budget_bytes');
 		expect(settingsFieldKeyForError('pcap.mode')).toBe('pcap_mode');
 		expect(
@@ -920,21 +919,19 @@ describe('validation error mapping', () => {
 			'长度不能超过 4096 个字符。'
 		);
 		expect(translateValidationDetail('must be a valid HTTP header value')).toBe(
-			'必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。'
+			'必须是有效的可见 ASCII 文本（不能包含控制字符、换行或非 ASCII 字符）。'
 		);
 		const prefixedHeader = translateValidationDetail(
 			'rules.sources[0].auth_key: must be a valid visible-ASCII HTTP header value'
 		);
 		expect(prefixedHeader).toBe(
-			'规则源 Auth-Key（密钥）（rules.sources[0].auth_key）必须是有效的可见 ASCII HTTP 头值（不能包含控制字符、换行或非 ASCII 字符）。'
+			'规则源访问密钥必须是有效的可见 ASCII 文本（不能包含控制字符、换行或非 ASCII 字符）。'
 		);
 		expect(prefixedHeader).not.toContain('must be');
 		const prefixedTooLong = translateValidationDetail(
 			'rules.sources[0].auth_key: must be at most 4096 characters'
 		);
-		expect(prefixedTooLong).toBe(
-			'规则源 Auth-Key（密钥）（rules.sources[0].auth_key）长度不能超过 4096 个字符。'
-		);
+		expect(prefixedTooLong).toBe('规则源访问密钥长度不能超过 4096 个字符。');
 		expect(prefixedTooLong).not.toContain('must be');
 		expect(
 			translateValidationDetail('secret rules.sources[0].auth_key value is too long')
@@ -956,12 +953,13 @@ describe('settingsErrorMessage', () => {
 			'storage.sqlite.path is a bootstrap-only key and cannot be changed through settings',
 			{ field: 'storage.sqlite.path' }
 		);
-		expect(settingsErrorMessage(bootstrap, 'import')).toContain('bootstrap 只读键');
-		expect(settingsErrorMessage(bootstrap, 'import')).toContain('storage.sqlite.path');
+		expect(settingsErrorMessage(bootstrap, 'import')).toContain('启动期只读项');
+		expect(settingsErrorMessage(bootstrap, 'import')).not.toContain('storage.sqlite.path');
+		expect(settingsErrorMessage(bootstrap, 'import')).toContain('Sentinel 服务');
 		const badSecret = new ApiError(400, 'invalid_argument', 'unsupported secret key "x"', {
 			field: 'secrets'
 		});
-		expect(settingsErrorMessage(badSecret, 'import')).toContain('不支持的密钥键：x');
+		expect(settingsErrorMessage(badSecret, 'import')).toContain('不支持的密钥项');
 	});
 
 	it('maps apply, rollback, syslog and auth failures by context', () => {
@@ -1005,7 +1003,7 @@ describe('settingsErrorMessage', () => {
 			'ntp_no_service: no supported NTP service found'
 		);
 		expect(settingsErrorMessage(noService, 'apply')).toBe(
-			'NTP 配置未应用到主机：主机上没有可管理的 NTP 同步服务（systemd-timesyncd 或 chrony）。（已保留上一版本，可在版本历史查看 rejected 记录）。'
+			'NTP 配置未应用到主机：主机上没有可管理的时间同步服务。（已保留上一版本，可在版本历史查看被拒绝记录）。'
 		);
 		const missingDir = new ApiError(
 			503,
@@ -1013,7 +1011,7 @@ describe('settingsErrorMessage', () => {
 			'ntp_dir_missing: NTP configuration directory is missing: /etc/chrony'
 		);
 		expect(settingsErrorMessage(missingDir, 'rollback')).toContain(
-			'NTP 配置未应用到主机：缺少 NTP 配置目录，请确认已运行 install.sh：'
+			'NTP 配置未应用到主机：缺少 NTP 配置目录，请确认已正确安装并初始化。'
 		);
 		expect(settingsErrorMessage(missingDir, 'rollback')).toContain('已保留上一版本');
 
@@ -1031,6 +1029,43 @@ describe('settingsErrorMessage', () => {
 
 		const plainUnavailable = new ApiError(503, 'unavailable', 'backend down');
 		expect(settingsErrorMessage(plainUnavailable, 'apply')).toBe('服务暂不可用，请稍后重试。');
+	});
+
+	it('uses functional Chinese fallbacks for unknown errors without leaking raw details', () => {
+		const unknown400 = new ApiError(400, 'invalid', 'some unknown validation detail');
+		expect(settingsErrorMessage(unknown400, 'patch')).toBe('校验失败：配置校验未通过，请检查填写内容。');
+		expect(settingsErrorMessage(unknown400, 'patch')).not.toContain('some unknown');
+		expect(translateValidationDetail('some unknown validation detail')).toBe(
+			'配置校验未通过，请检查填写内容。'
+		);
+		const unknown404 = new ApiError(404, 'not_found', 'missing thing');
+		expect(settingsErrorMessage(unknown404, 'load')).toBe('请求的资源不存在或已被删除。');
+		const unknown409 = new ApiError(409, 'conflict', 'some conflict detail');
+		expect(settingsErrorMessage(unknown409, 'patch')).toBe('操作冲突，请刷新后重试。');
+		const unknown500 = new ApiError(500, 'internal', 'internal server error');
+		expect(settingsErrorMessage(unknown500, 'load')).toBe('服务暂不可用，请稍后重试。');
+		const unknownStatus = new ApiError(418, 'teapot', 'short and stout');
+		expect(settingsErrorMessage(unknownStatus, 'load')).toBe('请求失败（HTTP 418），请稍后重试。');
+		expect(unknownStatus.detail ? settingsErrorMessage(unknownStatus, 'load') : '').not.toContain(
+			'short and stout'
+		);
+		const network = new TypeError('Failed to fetch');
+		expect(settingsErrorMessage(network, 'load')).toBe('无法连接服务，请确认服务已启动或联系管理员。');
+		expect(settingsErrorMessage(network, 'load')).not.toContain('后端');
+		const syslogDown = new ApiError(503, 'unavailable', 'test message failed: helper exploded');
+		expect(settingsErrorMessage(syslogDown, 'syslogTest')).toBe(
+			'syslog 测试发送失败或收集端不可达。'
+		);
+		const syslogRefused = new ApiError(503, 'unavailable', 'test message failed: connection refused');
+		expect(settingsErrorMessage(syslogRefused, 'syslogTest')).toContain('连接被拒绝');
+	});
+});
+
+describe('settings terminology labels', () => {
+	it('uses the unified functional terminology', () => {
+		expect(settingKeyLabel('pcap.mode')).toBe('抓包模式');
+		expect(settingKeyLabel('geoip.dir')).toBe('地理位置库目录');
+		expect(settingKeyLabel('capture.ring_dir')).toBe('采集缓存目录');
 	});
 });
 
@@ -1258,7 +1293,7 @@ describe('additional backend message mapping', () => {
 	it('maps watermark range with a value prefix', () => {
 		expect(
 			translateValidationDetail('pcap.disk_high_watermark: 0.9 must be in (0.0, 1.0]')
-		).toBe('磁盘高水位阈值（pcap.disk_high_watermark）必须在 (0.0, 1.0] 范围内。');
+		).toBe('磁盘高水位阈值必须在 (0.0, 1.0] 范围内。');
 	});
 
 	it('maps import size and secrets count limits', () => {
@@ -1269,7 +1304,7 @@ describe('additional backend message mapping', () => {
 			'256 KiB'
 		);
 		expect(translateValidationDetail('secrets must have at most 128 entries')).toBe(
-			'secrets 条目数不能超过 128 条。'
+			'密钥覆盖项数不能超过 128 条。'
 		);
 	});
 

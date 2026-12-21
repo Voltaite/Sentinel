@@ -14,14 +14,20 @@ export type OverallHealth = 'healthy' | 'attention' | 'degraded';
  */
 export function sensorBlockIssues(value: unknown): string[] {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) {
-		return ['响应不是 JSON 对象'];
+		return ['响应不是有效的数据对象'];
 	}
 	const record = value as Record<string, unknown>;
 	const issues: string[] = [];
+	const blockLabels: Record<string, string> = {
+		capture: '采集',
+		ingest: '事件采集',
+		spool: '待写入缓存',
+		storage: '数据存储'
+	};
 	for (const key of ['capture', 'ingest', 'spool', 'storage'] as const) {
 		const block = record[key];
 		if (!block || typeof block !== 'object' || Array.isArray(block)) {
-			issues.push(`缺少或无效的顶层块：${key}`);
+			issues.push(`缺少或无效的数据块：${blockLabels[key]}`);
 		}
 	}
 	if (
@@ -29,7 +35,7 @@ export function sensorBlockIssues(value: unknown): string[] {
 		record.pcap !== null &&
 		(typeof record.pcap !== 'object' || Array.isArray(record.pcap))
 	) {
-		issues.push('顶层块 pcap 不是对象或 null');
+		issues.push('抓包服务数据格式无效');
 	}
 	if (
 		record.pcap_policy !== undefined &&
@@ -37,7 +43,7 @@ export function sensorBlockIssues(value: unknown): string[] {
 			record.pcap_policy === null ||
 			Array.isArray(record.pcap_policy))
 	) {
-		issues.push('顶层块 pcap_policy 不是对象');
+		issues.push('抓包策略数据格式无效');
 	}
 	return issues;
 }
@@ -77,7 +83,7 @@ export function sensorHealth(status: {
 	if (!status.capture.eve_connected) {
 		return {
 			state: 'attention',
-			badge: { label: 'EVE 未连接', className: 'border border-warn-line bg-warn-bg text-warn' }
+			badge: { label: '事件接收异常', className: 'border border-warn-line bg-warn-bg text-warn' }
 		};
 	}
 	return {
@@ -180,7 +186,7 @@ export function pcapModeLabel(mode: string | null | undefined): string {
 		case 'alerts':
 			return '仅告警触发（alerts）';
 		case 'all':
-			return '全流量 ring（all）';
+			return '全流量缓存（all）';
 		case 'off':
 			return '关闭（off）';
 		default:
@@ -190,7 +196,7 @@ export function pcapModeLabel(mode: string | null | undefined): string {
 
 /** Chinese label for `pcap_policy.restart_required`. */
 export function pcapRestartLabel(restartRequired: boolean): string {
-	return restartRequired ? '是（需重启 serve 生效）' : '否';
+	return restartRequired ? '是（需重启服务生效）' : '否';
 }
 
 /** Flow/ring occupancy ratios from `sensor.pcap_policy`. */
@@ -204,13 +210,4 @@ export function pcapUsage(policy: {
 		flowsByteRatio: safeRatio(policy.flows_bytes, policy.flows_max_bytes),
 		ringByteRatio: safeRatio(policy.ring_bytes, policy.ring_budget_bytes)
 	};
-}
-
-/** Pretty JSON for the raw response fold; tolerates circular values. */
-export function formatSensorJson(value: unknown): string {
-	try {
-		return JSON.stringify(value, null, 2);
-	} catch {
-		return String(value);
-	}
 }

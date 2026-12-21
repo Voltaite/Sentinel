@@ -68,7 +68,7 @@
 							)
 								? 'bg-primary-tint text-primary ring-1 ring-primary-line ring-inset'
 								: 'text-ink-2 hover:bg-sunken'}"
-							title={isActive(item.event_type) ? '从 event_type 筛选移除该类型' : '将该类型加入 event_type 筛选'}
+							title={isActive(item.event_type) ? '从事件类型筛选移除该类型' : '将该类型加入事件类型筛选'}
 							aria-pressed={isActive(item.event_type)}
 							onclick={() => onSelectEventType(item.event_type)}
 						>

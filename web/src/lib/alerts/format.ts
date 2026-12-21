@@ -37,6 +37,11 @@ export function severityBadge(code: number): SeverityBadge {
 	};
 }
 
+/** Customer-facing status for a detail `pcap_ref`; never expose the raw storage path. */
+export function pcapRefStatusLabel(ref: string | null | undefined): string {
+	return ref && ref.trim() ? '已生成，可在下方抓包取证中下载' : '—';
+}
+
 /** Stable key for list selection/dedup; JSON keeps colons inside fields unambiguous. */
 export function alertKey(alert: Pick<AlertItem, 'sensor_id' | 'alert_id' | 'ts'>): string {
 	return JSON.stringify([alert.sensor_id, alert.alert_id, alert.ts]);
@@ -339,7 +344,7 @@ export function timelineKindLabel(kind: string): string {
 		case 'alert':
 			return '告警';
 		case 'flow':
-			return '流';
+			return '流记录';
 		case 'dns':
 			return 'DNS';
 		case 'tls':

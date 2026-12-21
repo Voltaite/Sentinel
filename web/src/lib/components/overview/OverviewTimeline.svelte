@@ -268,7 +268,7 @@
 								style="background-color: {SEVERITY_FILL[row.severity]}"
 								aria-hidden="true"
 							></span>
-							<span>{row.label} sev{row.severity}：</span>
+							<span>{row.label}：</span>
 							<span class="num font-medium text-ink">{row.countLabel}</span>
 						</li>
 					{/each}
@@ -287,7 +287,7 @@
 				<div class="mt-1">
 					流量：
 					<strong class="num font-semibold text-ink">{activeTooltip.bytesLabel}</strong>
-					（<span class="num">{activeTooltip.flowsLabel}</span> 条流）
+					（<span class="num">{activeTooltip.flowsLabel}</span> 条流记录）
 				</div>
 			</div>
 		</div>
