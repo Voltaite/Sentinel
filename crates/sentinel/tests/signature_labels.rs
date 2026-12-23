@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sentinel::labels::{
-    LabelEntry, LabelSource, MAX_IMPORT_BYTES, MAX_IMPORT_LINES, SEED_TSV, SignatureLabels,
-    clear_rows, ensure_seed_imported, import_entries, list_rows, parse_tsv,
+    LabelEntry, LabelSource, MAX_IMPORT_BYTES, MAX_IMPORT_LINES, SEED_TSV, SEED_VERSION,
+    SignatureLabels, clear_rows, ensure_seed_imported, import_entries, list_rows, parse_tsv,
+    translate_signature,
 };
 use sentinel::store::SqliteStore;
 
@@ -65,7 +66,7 @@ async fn seed_import_covers_required_signatures_and_writes_marker() {
             .fetch_optional(pool)
             .await
             .unwrap();
-    assert_eq!(marker.as_deref(), Some("1"));
+    assert_eq!(marker.as_deref(), Some(SEED_VERSION));
 
     let rows = list_rows(pool).await.unwrap();
     assert!(rows.len() >= 60, "seed rows: {}", rows.len());
@@ -112,6 +113,36 @@ async fn seed_import_covers_required_signatures_and_writes_marker() {
             9000002,
             "SENTINEL P1 test http host example.test",
             Some("Sentinel P1 测试 HTTP 主机 example.test"),
+        ),
+        (
+            2013926,
+            "ET INFO HTTP traffic on port 443 (POST)",
+            Some("ET 信息 443 端口上的 HTTP 通信（POST）"),
+        ),
+        (
+            2035892,
+            "ET REMOTE_ACCESS NetSupport Remote Admin Checkin",
+            Some("ET 远程访问 NetSupport 远程管理签入"),
+        ),
+        (
+            2035895,
+            "ET REMOTE_ACCESS NetSupport Remote Admin Response",
+            Some("ET 远程访问 NetSupport 远程管理响应"),
+        ),
+        (
+            2031071,
+            "ET INFO Microsoft Connection Test",
+            Some("ET 信息 Microsoft 连接测试"),
+        ),
+        (
+            2033355,
+            "ET INFO Windows Powershell User-Agent Usage",
+            Some("ET 信息 Windows PowerShell User-Agent 使用"),
+        ),
+        (
+            2071744,
+            "ET INFO Observed WindowsPowerShell/5.1 User Agent Usage",
+            Some("ET 信息 检测到 WindowsPowerShell/5.1 User-Agent 使用"),
         ),
         (
             9000001,
@@ -226,16 +257,271 @@ async fn legacy_rows_without_marker_are_kept_and_marked() {
     .await
     .unwrap();
 
-    assert!(!ensure_seed_imported(pool).await.unwrap());
+    assert!(ensure_seed_imported(pool).await.unwrap());
     let rows = list_rows(pool).await.unwrap();
-    assert_eq!(rows.len(), 1, "the seed must not overwrite legacy rows");
-    assert_eq!(rows[0].signature, "legacy");
+    assert_eq!(
+        rows.len(),
+        parse_tsv(SEED_TSV).unwrap().len() + 1,
+        "the seed must be added without overwriting legacy rows"
+    );
+    let legacy = rows
+        .iter()
+        .find(|row| row.signature_id == 77)
+        .expect("legacy row kept");
+    assert_eq!(legacy.signature, "legacy");
+    assert_eq!(legacy.label_zh, "旧数据");
+    assert_eq!(legacy.source, "manual");
     let marker: Option<String> =
         sqlx::query_scalar("SELECT value FROM signature_label_meta WHERE key = 'seed_imported'")
             .fetch_optional(pool)
             .await
             .unwrap();
-    assert!(marker.is_some());
+    assert_eq!(marker.as_deref(), Some(SEED_VERSION));
+}
+
+#[tokio::test]
+async fn current_seed_marker_skips_reimport_and_leaves_rows_untouched() {
+    let store = migrated_memory().await;
+    let pool = store.pool();
+    let rows_before = list_rows(pool).await.unwrap();
+    let marker_before: String =
+        sqlx::query_scalar("SELECT value FROM signature_label_meta WHERE key = 'seed_imported'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let marker_updated_before: String =
+        sqlx::query_scalar("SELECT updated_at FROM signature_label_meta WHERE key='seed_imported'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(marker_before, SEED_VERSION);
+    assert!(!rows_before.is_empty());
+
+    assert!(!ensure_seed_imported(pool).await.unwrap());
+
+    let rows_after = list_rows(pool).await.unwrap();
+    let marker_after: String =
+        sqlx::query_scalar("SELECT value FROM signature_label_meta WHERE key = 'seed_imported'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let marker_updated_after: String =
+        sqlx::query_scalar("SELECT updated_at FROM signature_label_meta WHERE key='seed_imported'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows_after, rows_before,
+        "current marker must not touch seed rows"
+    );
+    assert_eq!(
+        marker_after, SEED_VERSION,
+        "current marker stays on SEED_VERSION"
+    );
+    assert_eq!(
+        marker_updated_after, marker_updated_before,
+        "marker updated_at unchanged"
+    );
+}
+
+#[tokio::test]
+async fn old_seed_marker_upgrade_imports_new_seed_and_keeps_operator_rows() {
+    let store = migrated_memory().await;
+    let pool = store.pool();
+
+    // Simulate an older installation: marker "1", one stale seed row, one
+    // manual row sharing a seeded key, and one imported row.
+    sqlx::query("UPDATE signature_label_meta SET value = '1' WHERE key = 'seed_imported'")
+        .execute(pool)
+        .await
+        .unwrap();
+    clear_rows(pool, Some(LabelSource::Seed)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO signature_labels (signature_id, signature, label_zh, source) \
+         VALUES (2010935, 'ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt', ?, 'manual')",
+    )
+    .bind("人工译文")
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO signature_labels (signature_id, signature, label_zh, source) \
+         VALUES (555, 'imported signature', '导入译文', 'import')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    // An existing seed row whose stored label is stale must be refreshed.
+    sqlx::query(
+        "INSERT INTO signature_labels (signature_id, signature, label_zh, source) \
+         VALUES (2013926, 'ET INFO HTTP traffic on port 443 (POST)', '旧译文', 'seed')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    assert!(ensure_seed_imported(pool).await.unwrap());
+    let rows = list_rows(pool).await.unwrap();
+    let seed_count = parse_tsv(SEED_TSV).unwrap().len();
+    assert_eq!(rows.len(), seed_count + 1);
+    let labels = SignatureLabels::load(pool).await.unwrap();
+    assert_eq!(
+        labels
+            .signature_zh(2013926, "ET INFO HTTP traffic on port 443 (POST)")
+            .as_deref(),
+        Some("ET 信息 443 端口上的 HTTP 通信（POST）")
+    );
+    assert_eq!(
+        labels
+            .signature_zh(
+                2071744,
+                "ET INFO Observed WindowsPowerShell/5.1 User Agent Usage"
+            )
+            .as_deref(),
+        Some("ET 信息 检测到 WindowsPowerShell/5.1 User-Agent 使用")
+    );
+    assert_eq!(
+        labels
+            .signature_zh(2010935, "ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt")
+            .as_deref(),
+        Some("人工译文")
+    );
+    let manual = rows
+        .iter()
+        .find(|row| row.signature_id == 2010935)
+        .expect("manual row");
+    assert_eq!(manual.source, "manual");
+    let imported = rows
+        .iter()
+        .find(|row| row.signature_id == 555)
+        .expect("import row");
+    assert_eq!(imported.label_zh, "导入译文");
+    assert_eq!(imported.source, "import");
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT value FROM signature_label_meta WHERE key = 'seed_imported'")
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some(SEED_VERSION));
+
+    // Current marker: a second run neither re-imports nor overwrites edits.
+    sqlx::query("DELETE FROM signature_labels WHERE signature_id = 2071744")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!ensure_seed_imported(pool).await.unwrap());
+    assert!(
+        list_rows(pool)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.signature_id != 2071744)
+    );
+}
+
+#[tokio::test]
+async fn template_signatures_translate_without_upstream_brand_names() {
+    let store = migrated_memory().await;
+    let labels = SignatureLabels::load(store.pool()).await.unwrap();
+    let cases = [
+        (
+            2013926,
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "ET 信息 443 端口上的 HTTP 通信（POST）",
+        ),
+        (
+            2035892,
+            "ET REMOTE_ACCESS NetSupport Remote Admin Checkin",
+            "ET 远程访问 NetSupport 远程管理签入",
+        ),
+        (
+            2035895,
+            "ET REMOTE_ACCESS NetSupport Remote Admin Response",
+            "ET 远程访问 NetSupport 远程管理响应",
+        ),
+        (
+            2031071,
+            "ET INFO Microsoft Connection Test",
+            "ET 信息 Microsoft 连接测试",
+        ),
+        (
+            2033355,
+            "ET INFO Windows Powershell User-Agent Usage",
+            "ET 信息 Windows PowerShell User-Agent 使用",
+        ),
+        (
+            2071744,
+            "ET INFO Observed WindowsPowerShell/5.1 User Agent Usage",
+            "ET 信息 检测到 WindowsPowerShell/5.1 User-Agent 使用",
+        ),
+        (
+            92024574,
+            "ThreatFox NetSupportManager RAT botnet C2 traffic \
+             (ip:port - confidence level: 99%)",
+            "恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 99%）",
+        ),
+    ];
+    let forbidden = [
+        "ThreatFox",
+        "SSLBL",
+        "abuse.ch",
+        "ET Open",
+        "Emerging Threats",
+        "URLhaus",
+        "Feodo",
+        "IPsum",
+        "Suricata",
+        "ClickHouse",
+        "MaxMind",
+    ];
+    for (sid, signature, expected) in cases {
+        let label = labels
+            .signature_zh(sid, signature)
+            .unwrap_or_else(|| panic!("no Chinese label for {sid} {signature:?}"));
+        assert_eq!(label, expected, "{sid}");
+        let lower = label.to_ascii_lowercase();
+        for name in forbidden {
+            let needle = name.to_ascii_lowercase();
+            assert!(
+                !lower.contains(needle.as_str()),
+                "{sid} label {label:?} leaks {name}"
+            );
+        }
+    }
+    // Exact table rows win over template translations.
+    import_entries(
+        store.pool(),
+        &[LabelEntry {
+            signature_id: 92024574,
+            signature: "ThreatFox NetSupportManager RAT botnet C2 traffic \
+                       (ip:port - confidence level: 99%)"
+                .to_owned(),
+            label_zh: "人工覆盖".to_owned(),
+        }],
+        true,
+        LabelSource::Manual,
+    )
+    .await
+    .unwrap();
+    let labels = SignatureLabels::load(store.pool()).await.unwrap();
+    assert_eq!(
+        labels
+            .signature_zh(
+                92024574,
+                "ThreatFox NetSupportManager RAT botnet C2 traffic \
+                 (ip:port - confidence level: 99%)"
+            )
+            .as_deref(),
+        Some("人工覆盖")
+    );
+    assert_eq!(
+        translate_signature(
+            "ThreatFox NetSupportManager RAT botnet C2 traffic \
+             (ip:port - confidence level: 99%)"
+        )
+        .as_deref(),
+        Some("恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 99%）")
+    );
 }
 
 #[tokio::test]

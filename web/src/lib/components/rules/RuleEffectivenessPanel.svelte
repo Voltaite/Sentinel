@@ -6,7 +6,12 @@
 		type RuleEffectiveness,
 		type RuleEffectivenessItem
 	} from '$lib/api/client';
-	import { ruleDirectionLabel } from '$lib/alerts/format';
+	import {
+		ruleDirectionLabel,
+		signatureLabel,
+		signatureOriginal,
+		signatureTitle
+	} from '$lib/alerts/format';
 	import InfoHint from '$lib/components/InfoHint.svelte';
 	import {
 		EFFECTIVENESS_RANGES,
@@ -167,11 +172,11 @@
 			}}
 		>
 			<label class="flex min-w-0 flex-col gap-1">
-				<span class="field-label">搜索（规则编号 / 描述 / 分类 / 来源 / 方向）</span>
+				<span class="field-label">搜索（规则编号 / 描述 / 中文标签 / 分类 / 来源 / 方向）</span>
 				<input
 					type="search"
 					class="input min-w-0"
-					placeholder="规则编号、描述或来源"
+					placeholder="规则编号、描述、中文标签或来源"
 					maxlength="256"
 					bind:value={qDraft}
 				/>
@@ -365,9 +370,20 @@
 									>
 										{item.enabled ? '启用' : '未启用'}
 									</span>
-									<span class="mt-0.5 block break-words text-ink-2">
-										{item.description || '（无描述）'}
+									<span
+										class="mt-0.5 block break-words text-ink-2"
+										title={signatureTitle(item.description, item.signature_zh)}
+									>
+										{signatureLabel(item.description, item.signature_zh) || '（无描述）'}
 									</span>
+									{#if signatureOriginal(item.description, item.signature_zh)}
+										<span
+											class="mt-0.5 block break-words text-[11px] text-ink-3"
+											data-testid="rule-description-original"
+										>
+											原文：{signatureOriginal(item.description, item.signature_zh)}
+										</span>
+									{/if}
 									{#if item.rev !== null && item.rev !== undefined}
 										<span class="num mt-0.5 block text-[11px] text-ink-3">
 											修订 {item.rev}{item.direction ? ` · ${ruleDirectionLabel(item.direction)}` : ''}

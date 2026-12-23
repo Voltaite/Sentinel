@@ -29,8 +29,8 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	await expect(page.getByText(/告警时序/).first()).toBeVisible();
 
 	// --- multi-select and batch triage ---
-	const dnsCheckbox = page.getByLabel(`选择告警 ${DNS_ALERT.signature}`);
-	const relatedCheckbox = page.getByLabel(`选择告警 ${RELATED_ALERT.signature}`);
+	const dnsCheckbox = page.getByLabel(`选择告警 ${DNS_ALERT.signatureZh}`);
+	const relatedCheckbox = page.getByLabel(`选择告警 ${RELATED_ALERT.signatureZh}`);
 	await dnsCheckbox.check();
 	await relatedCheckbox.check();
 	await expect(page.getByText('已选 2 条')).toBeVisible();

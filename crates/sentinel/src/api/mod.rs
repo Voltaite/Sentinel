@@ -1333,6 +1333,9 @@ mod tests {
             ("AlertItem", "signature_zh"),
             ("AlertItem", "category_zh"),
             ("RecentEvent", "signature_zh"),
+            ("RuleEffectivenessItem", "signature_zh"),
+            ("ProfileSignatureItem", "signature_zh"),
+            ("ProfileRecentAlert", "signature_zh"),
         ] {
             let property = &doc["components"]["schemas"][schema]["properties"][field];
             assert!(
@@ -1343,10 +1346,21 @@ mod tests {
                 "{schema}.{field} must be a nullable string: {property}"
             );
             let description = property["description"].as_str().unwrap_or_default();
-            assert!(
-                description.contains("前端回退英文原值"),
-                "{schema}.{field} description must explain the fallback: {description}"
-            );
+            if field == "category_zh" {
+                // Categories only come from the mapping table; there is no
+                // signature-template fallback for them.
+                assert!(
+                    description.contains("未命中映射表")
+                        && description.contains("前端回退英文原值"),
+                    "{schema}.{field} must explain mapping fallback: {description}"
+                );
+            } else {
+                assert!(
+                    description.contains("精确映射未命中且内置签名模板未匹配")
+                        && description.contains("前端回退英文原值"),
+                    "{schema}.{field} must explain mapping/template fallback: {description}"
+                );
+            }
         }
         let flow_id = &doc["components"]["schemas"]["AlertItem"]["properties"]["flow_id"];
         assert_eq!(flow_id["type"], "string", "flow_id must be a string");

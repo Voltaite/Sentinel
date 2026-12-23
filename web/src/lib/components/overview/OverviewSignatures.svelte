@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { OverviewSignature } from '$lib/api/client';
-	import { signatureLabel } from '$lib/alerts/format';
+	import { signatureLabel, signatureOriginal, signatureTitle } from '$lib/alerts/format';
 	import { severityRowLabel } from '$lib/overview/format';
 	import { formatNumber } from '$lib/utils/format';
 
@@ -53,12 +53,15 @@
 						></span>
 						<span class="sr-only">{severityRowLabel(item.severity)}级别</span>
 						<span class="min-w-0 flex-1">
-							<span class="block break-words text-ink">
+							<span
+								class="block break-words text-ink"
+								title={signatureTitle(item.signature, item.signature_zh)}
+							>
 								{signatureLabel(item.signature, item.signature_zh)}
 							</span>
-							{#if item.signature_zh && item.signature.trim()}
+							{#if signatureOriginal(item.signature, item.signature_zh)}
 								<span class="mt-0.5 block break-words text-[11px] leading-snug text-ink-3">
-									{item.signature}
+									{signatureOriginal(item.signature, item.signature_zh)}
 								</span>
 							{/if}
 						</span>

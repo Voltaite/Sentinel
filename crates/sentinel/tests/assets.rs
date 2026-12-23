@@ -834,6 +834,26 @@ async fn asset_profile_aggregates_match_clickhouse_and_alerts_filter() {
     )
     .await
     .unwrap();
+    for (sid, signature, label) in [
+        (9001_i64, "sig one", "签名一"),
+        (9003_i64, "sig three", "签名三"),
+    ] {
+        sqlx::query(
+            "INSERT INTO signature_labels (signature_id, signature, label_zh, source) \
+             VALUES (?, ?, ?, 'manual')",
+        )
+        .bind(sid)
+        .bind(signature)
+        .bind(label)
+        .execute(sqlite.pool())
+        .await
+        .unwrap();
+    }
+    let labels = Arc::new(
+        sentinel::labels::SignatureLabels::load(sqlite.pool())
+            .await
+            .unwrap(),
+    );
     let mut config = config();
     config.storage.clickhouse = clickhouse.clone();
     let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
@@ -845,7 +865,7 @@ async fn asset_profile_aggregates_match_clickhouse_and_alerts_filter() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
-        labels: sentinel::labels::SignatureLabels::empty_shared(),
+        labels,
         control: sentinel::service_control::ServiceControl::default(),
     });
     let viewer = login(&app, "viewer1").await;
@@ -1232,11 +1252,14 @@ async fn asset_profile_aggregates_match_clickhouse_and_alerts_filter() {
     assert_eq!(signatures.len(), 3);
     assert_eq!(signatures[0]["signature_id"], 9001);
     assert_eq!(signatures[0]["signature"], "sig one");
+    assert_eq!(signatures[0]["signature_zh"], "签名一");
     assert_eq!(signatures[0]["count"], 2);
     assert_eq!(signatures[0]["severity"], 1);
     assert_eq!(signatures[1]["signature_id"], 9002);
+    assert!(signatures[1]["signature_zh"].is_null());
     assert_eq!(signatures[1]["count"], 1);
     assert_eq!(signatures[2]["signature_id"], 9003);
+    assert_eq!(signatures[2]["signature_zh"], "签名三");
     assert_eq!(signatures[2]["count"], 1);
     assert_eq!(
         body["alerts"]["top_ports"],
@@ -1263,6 +1286,7 @@ async fn asset_profile_aggregates_match_clickhouse_and_alerts_filter() {
     assert_eq!(recent_ids, vec!["1004", "1003", "1002", "1001"]);
     let newest = &body["alerts"]["recent"][0];
     assert_eq!(newest["signature"], "sig three");
+    assert_eq!(newest["signature_zh"], "签名三");
     assert_eq!(newest["src_ip"], "10.0.0.10");
     assert_eq!(newest["dest_ip"], "10.0.0.99");
     assert_eq!(newest["dest_port"], 8080);
@@ -1270,6 +1294,16 @@ async fn asset_profile_aggregates_match_clickhouse_and_alerts_filter() {
     assert_eq!(newest["src_asset"], "web-1");
     assert_eq!(newest["dst_asset"], "other");
     assert_eq!(newest["asset_group"], "other");
+    let recent_zh: Vec<Option<&str>> = body["alerts"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["signature_zh"].as_str())
+        .collect();
+    assert_eq!(
+        recent_zh,
+        vec![Some("签名三"), Some("签名一"), None, Some("签名一")]
+    );
 
     assert_eq!(body["events"]["scope"], "asset_networks");
     assert_eq!(body["events"]["networks_used"], 1);

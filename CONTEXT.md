@@ -2164,10 +2164,13 @@
   `signature_labels(id, signature_id, signature, label_zh, source, created_at,
   updated_at, UNIQUE(signature_id, signature))` 与标记表
   `signature_label_meta`；命中要求 SID 与签名原文完全一致。种子
-  `deploy/labels/signature_zh.tsv`（UTF-8/制表符三列，67 条：本地 3、fixtures 4、
-  E2E 5、常见 ET 55）由 `crates/sentinel/src/labels.rs` 编译内嵌。首次迁移或升级后
-  `ensure_seed_imported`：无标记且表空时导入种子；无标记但已有行时保留并补标记；
-  已有标记后清空不回灌。`serve` 启动加载整表到 `ArcSwap` 并每 15 秒重读热替换（改
+  `deploy/labels/signature_zh.tsv`（UTF-8/制表符三列，73 条：SENTINEL 3、E2E 5、
+  ET 65）由 `crates/sentinel/src/labels.rs` 编译内嵌。版本化导入：
+  `signature_label_meta.seed_imported` 保存已导入的 `SEED_VERSION`（当前 `2`）；
+  标记不等于当前版本（缺失或旧值）时 `ensure_seed_imported` 在单个事务内 upsert
+  种子（新键插入、已有 `source='seed'` 行刷新 `label_zh`），不覆盖/删除
+  `manual`/`import` 行，随后写入当前版本标记；标记等于当前版本则跳过（清空后同版本
+  重启不回灌）。`serve` 启动加载整表到 `ArcSwap` 并每 15 秒重读热替换（改
   表/删行/`clear` ≤15s 生效），`rules update/rollback` 不触碰该表。CLI
   `sentinel labels import [--file PATH] [--overwrite]`（默认 INSERT OR IGNORE 不覆盖，
   `--overwrite` 更新）、`labels list [--json]`、`labels clear [--source
@@ -3902,7 +3905,7 @@
 - **前端纯映射**：`web/src/lib/rules/format.ts` 按源名与 `format` 纯映射功能化中文显示名、简短说明与格式标签；覆盖默认四源 `et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus` 及 `ipsum`、`local`、历史兼容源 `abuse.ch/feodotracker`、`abuse.ch/sslbl-ja3`；未知或自定义源不渲染固定说明（保留原源名/格式，不做猜测）。后端 `RuleSourceView`/`SettingsRuleSource` 不新增 description 字段，未改 API/OpenAPI/`schema.ts`/配置。
 - **展示位置与样式**：设置页规则源卡片与规则页 `RuleSourcesPanel` 源名列显示功能化中文名与简短说明（`data-rule-source-description`，`text-[11px] leading-snug text-ink-3 break-words`，位于 `min-w-0` 容器内）；禁用或未配置访问密钥的源仍显示，不挤压右侧 `flex shrink-0 flex-wrap` 徽标组，不改变启停/状态/访问密钥逻辑、`role="list"` 名「规则源列表」、既有 `data-*` 与 RuleSourcesPanel grid 列模板。规则源行不再展示上游 URL 与品牌许可长摘要，改为提供到 `/about`（「关于与许可」）的许可与署名入口；真实上游来源与许可映射保留在 `/about`、`docs/THIRD_PARTY.md` 与 `deploy/rules/LICENSES.md`。源类型按 `format` 映射为中文标签：`rules`→检测规则、`tar.gz`→规则归档、`feodo-csv`→CSV 威胁列表、`ip-list`→IP / CIDR 列表。
 - **文案**：`et/open`「通用威胁检测规则」/「覆盖常见攻击与恶意行为的通用检测规则」；`abuse.ch/sslbl-cert`「恶意证书指纹规则」/「按 TLS 证书指纹拦截已知恶意证书」；`abuse.ch/threatfox`「恶意软件情报规则」/「按 IP、域名、URL 等指标识别恶意软件活动」；`abuse.ch/urlhaus`「恶意 URL 拦截规则」/「精确匹配并拦截恶意 URL」；`ipsum`「恶意扫描 IP 规则」/「汇总高风险 IP，拦截扫描与滥用主机」；`local`「本地自定义规则」/「由部署方自行维护的本地规则」；`abuse.ch/feodotracker`「僵尸网络 C2 规则（历史兼容）」/「拦截僵尸网络命令与控制地址（历史兼容来源）」；`abuse.ch/sslbl-ja3`「恶意 TLS 指纹规则（历史兼容）」/「按 TLS 客户端指纹拦截已知恶意程序（历史兼容来源）」。许可与上游事实仍以 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md` 为准。
-- **测试与文档**：`web/src/lib/rules/format.test.ts` 覆盖默认四源、`ipsum`/`local`/历史源与未知源的新显示名、说明与格式标签断言；`web/e2e/specs/rule-source-labels.spec.ts` 更新为功能化中文名/说明、`/about` 许可入口与不展示上游 URL/许可摘要；E2E spec 文件数当前 19 个（含 `no-upstream-names.spec.ts`）；最终门禁 Vitest 59 个测试文件 / 731 个用例、Playwright 19 个 spec / 72 passed。文档同步 `docs/CHANGELOG.md`、`docs/USER.md`（§4.1/§7）、`web/README.md`、`web/DESIGN_SCIFI.md`（§5.6/§8 E2E 计数）、`web/DESIGN_OVERVIEW.md` 与本文件。
+- **测试与文档**：`web/src/lib/rules/format.test.ts` 覆盖默认四源、`ipsum`/`local`/历史源与未知源的新显示名、说明与格式标签断言；`web/e2e/specs/rule-source-labels.spec.ts` 更新为功能化中文名/说明、`/about` 许可入口与不展示上游 URL/许可摘要；E2E spec 文件数当时 19 个（含 `no-upstream-names.spec.ts`；告警详情抽屉重排新增 `alert-detail-layout.spec.ts` 后 20 个（20 spec / 81 passed）；签名中文化新增 `signature-localization.spec.ts` 后当前 21 个）；当时门禁 Vitest 59 个测试文件 / 731 个用例、Playwright 19 个 spec / 72 passed。文档同步 `docs/CHANGELOG.md`、`docs/USER.md`（§4.1/§7）、`web/README.md`、`web/DESIGN_SCIFI.md`（§5.6/§8 E2E 计数）、`web/DESIGN_OVERVIEW.md` 与本文件。
 
 ## WebUI 说明浮层 InfoHint 与 NtpPanel 试点（2026-12-21，分支 `infohint`）
 
@@ -3962,7 +3965,7 @@
 
 - **页面与路由**：新增只读路由 `/about`「关于与许可」（`web/src/routes/about/+page.svelte`），匿名、登录、开放模式（`require_auth=false`）与后端不可达时均可访问；入口为登录页底部链接与全局页脚组件（`web/src/lib/components/AppFooter.svelte`，由 `AppShell.svelte` 与 `/about` 匿名独立框架渲染）的「关于与许可」链接，直接访问 `/about` 亦可。页面展示产品信息（版本由 `GET /api/v1/health` 动态获取，失败降级；自身许可 Apache-2.0 与仓库 <https://github.com/GloamingCN/Sentinel>）、开源组件（WebUI 与 Rust 主要依赖；运行组件 Suricata、ClickHouse 服务端、Debian `trixie-slim` 基础镜像）、威胁情报/规则源许可与署名（ET Open、SSLBL、URLhaus、ThreatFox、IPsum、本地规则与历史 Feodo 源）与 GeoIP 署名（MaxMind 完整署名句 + DB-IP CC BY 4.0 链接）；ClickHouse 以镜像/二进制形式随发行介质附带时的声明义务、Debian 基础镜像许可/归属、Suricata 随发行形态附带义务、ThreatFox/URLhaus 商业使用订阅与历史 Feodo 源当前适用条款等条目标注“待法务确认”。
 - **页脚**：`AppFooter.svelte`（由 `AppShell.svelte` 与 `/about` 匿名独立框架两处渲染的全局页脚）移除 `SENTINEL P3 · WebUI` 文案与规则源许可长摘要，精简为产品名 `Sentinel`、「关于与许可」(`/about`) 链接与 MaxMind/DB-IP 简短署名；合规必须可达的 MaxMind 完整署名句（<https://www.maxmind.com>）与 DB-IP 链接（锚文本「IP Geolocation by DB-IP」，<https://db-ip.com>，CC BY 4.0）保留，`/about` 同样展示这两项。规则源完整许可与署名收拢至 `/about` 与 `docs/THIRD_PARTY.md`。
-- **文档与测试**：`docs/THIRD_PARTY.md` 补录 ClickHouse 服务端、Debian `trixie-slim` 基础镜像、历史 `abuse.ch/feodotracker` 自定义源与依赖许可复核，并在 §5/§6/§7 更新 `/about` 与页脚署名要求、列出待法务确认项；同步 `deploy/rules/LICENSES.md`、`docs/USER.md`（新增 §10「关于与许可（/about）」与 §4.1 页脚描述）、`docs/CHANGELOG.md`、`web/README.md`。新增 E2E `web/e2e/specs/about-license.spec.ts`（覆盖 `/about` 匿名/登录/开放模式与后端不可达入口、页脚精简/署名链接与版本获取失败降级；合并后 spec 文件共 19 个，含 `no-upstream-names.spec.ts`）。旧页脚 `SENTINEL P3 · WebUI` 仅作为 2026-12-20 历史记录保留，不再代表当前实现。
+- **文档与测试**：`docs/THIRD_PARTY.md` 补录 ClickHouse 服务端、Debian `trixie-slim` 基础镜像、历史 `abuse.ch/feodotracker` 自定义源与依赖许可复核，并在 §5/§6/§7 更新 `/about` 与页脚署名要求、列出待法务确认项；同步 `deploy/rules/LICENSES.md`、`docs/USER.md`（新增 §10「关于与许可（/about）」与 §4.1 页脚描述）、`docs/CHANGELOG.md`、`web/README.md`。新增 E2E `web/e2e/specs/about-license.spec.ts`（覆盖 `/about` 匿名/登录/开放模式与后端不可达入口、页脚精简/署名链接与版本获取失败降级；合并后 spec 文件当时共 19 个，含 `no-upstream-names.spec.ts`；告警详情抽屉重排新增 `alert-detail-layout.spec.ts` 后 20 个（20 spec / 81 passed）；签名中文化新增 `signature-localization.spec.ts` 后当前 21 个）。旧页脚 `SENTINEL P3 · WebUI` 仅作为 2026-12-20 历史记录保留，不再代表当前实现。
 - **客户界面文案同步（2026-12-21）**：客户主界面不再主动展示开源组件/上游情报源名与实现说明，术语统一为功能化中文（检测引擎、数据存储/事件存储、事件、事件延迟、原始告警记录、待写入缓存、规则编号、规则签名、严重级别/严重、待处理状态、流记录、告警处置/处置、访问密钥、Sentinel 服务）；规则源行改为功能化中文名与说明并提供 `/about` 许可与署名入口，不再展示上游 URL 与品牌许可长摘要。`/about` 页面本体、页脚合规区（MaxMind 完整署名句、DB-IP 链接 `https://db-ip.com`）、`docs/THIRD_PARTY.md` 与 `deploy/rules/LICENSES.md` 的许可/署名事实保持不变且可达；相关文档与合规扫描测试同步更新；第二轮修复补齐设置 DOM 属性安全化（移除 `data-config-key`/`data-rule-source` 等原始键/源属性，字段帮助/错误 id 与规则源访问密钥标签使用功能化显示名）、审计未知详情字段「其他信息」与 `match_type`/`weekdays`/`reason` 中文化及原因清洗、用户面板错误中文 fallback、告警处置/批量处置/抑制错误中文映射与未知详情清洗、规则有效性 `q`/来源筛选支持中文显示名或原始标识、设置差异/版本快照展示清洗与导出原始 TOML 契约保留、规则页与设置页规则源均提供 `/about` 入口；最终门禁 Vitest 59 个测试文件 / 731 个用例全部通过，Playwright E2E 19 个 spec / 72 passed（含 `no-upstream-names.spec.ts`）。
 
 ## 告警详情抽屉重排与焦点管理（2026-12-23，分支 `alert-detail-ui`）
@@ -3973,3 +3976,84 @@
 - **模态焦点与 Esc**：`web/src/lib/ui/dialog.ts` 的 `modalFocus` action（共享 `FOCUSABLE_SELECTOR` 保持不含 `<summary>` 以维持 `dialogFocus` 行为不变，modal 专用 `MODAL_FOCUSABLE_SELECTOR` 额外含原生 `<summary>`）打开时聚焦 `[data-drawer-title]` 标题，Tab/Shift+Tab 在面板可聚焦元素内循环（过滤关闭 details 内不可见项与嵌套 closed details 内容，再按 `getClientRects` 判断）。`Escape` 在 `window` 捕获阶段先判断事件目标或当前焦点是否位于打开的 InfoHint（`[data-info-hint-root]` 内且 `[data-info-hint-trigger][aria-expanded="true"]`）：若是则不 `preventDefault`/不 `stopPropagation`、不关闭抽屉，由 InfoHint 关闭浮层并归还触发器焦点；否则 `preventDefault` + `stopPropagation` 后调 `onClose`，页面级 `Esc` 快捷键不二次处理（textarea/input 内同样生效）。抽屉打开时页面级快捷键（`/`、`j`/`k`、`Enter`、`a`、`c`）全部屏蔽，仅 `Esc` 关闭抽屉。关闭或卸载时焦点归还打开前的触发元素；`/alerts` 页面额外记住最初打开抽屉的列表行/告警 ID（行按钮带 `data-alert-row-id`），经关联行切换告警重挂载后最终关闭仍聚焦列表对应行（原元素断开时按告警 ID 查找当前行）。`AlertDrawer` 的 `detail` 与 `matchValue` 初始值改用 `untrack` 捕获，消除原有 2 条 `state_referenced_locally` 警告；svelte-check 0 errors / 0 warnings。
 - **测试与文档**：`web/src/lib/alerts/related.test.ts`（9 个用例，含中性 DOM key、自排序 `primarySignature` 与未排序输入、空态空串）与 `shortcuts.test.ts`（12 个用例，新增抽屉打开时全部页面级快捷键屏蔽）；`web/e2e/specs/alert-detail-layout.spec.ts`（9 个常规用例 + 受 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 控制的截图用例：摘要/折叠/键盘切换与关联行导航、25 条 mock 关联的 3 条预览与 20 条增量展开/末批焦点/截断重叠提示、标题初始焦点/Tab 边界循环/textarea Escape 归还焦点/确认-备注-重新打开、抽屉打开时 `/`/`a`/`c`/`j`/`k` 被屏蔽且无写请求与状态提示、InfoHint 打开的抽屉内第一次 Escape 只关浮层并归还触发器焦点/第二次关闭抽屉、空关联单处提示、关联行切换告警后关闭焦点归还列表行、时间线末批展开焦点、1440/720/320 × 深浅主题无横向溢出；截图输出 `alert-detail-{theme}-{width}x{height}-{preview,expanded}.png`）。后端 `crates/sentinel/tests/overview.rs` 增加 `now - 2d` 边界告警：1h/24h 的 `recent_high` 排除、7d 计入总数且 10 条上限/时间倒序仍成立。同步 `web/DESIGN_SCIFI.md`（§5.2、§8.1、§9 与顶部增量）、`web/README.md`、`docs/USER.md`（§2.2/§2.3/§2.4/InfoHint 说明）、`docs/CHANGELOG.md`、`docs/KNOWN_ISSUES.md` 与本文件。最终门禁（在隔离远程目录用 `scripts/lib/env.sh` 工具链）：`pnpm -C web lint`、`pnpm -C web check`（0 errors / 0 warnings）、`pnpm -C web test`（60 文件 / 741 用例全部通过）、`pnpm -C web build`、`cargo check -p sentinel`、`cargo test -p sentinel --test overview`（1 passed / 1 ignored）、完整 Playwright E2E（20 spec / 81 passed；含截图用例 82 passed）与真实 ClickHouse 的 ignored `overview_aggregates_empty_and_populated_windows`（1 passed）通过；`cargo test -p sentinel --lib` 为 599 passed / 1 failed / 3 ignored，唯一失败是既有环境用例 `backup::tests::force_cleanup_guard_rejects_dangerous_directories`（测试机存在 `/var/lib/sentinel` 导致，与本次改动无关，按既有约定不改权限/测试逻辑）。
 - **已知限制/未覆盖**：`modalFocus` 与 InfoHint `Esc` 优先级无 Vitest DOM 组件单测（node 环境），仅由 `alert-detail-layout.spec.ts` 浏览器 E2E 覆盖（依赖 `InfoHint` 触发器 `aria-expanded="true"` 与 `data-info-hint-root` 标记）；E2E 依赖种子数据 `HIGH_ALERT`/`RELATED_ALERT`/`SENSOR_ID` 与 `e2e/ch.ts` 写入的固定告警/流，新增 `page.route` mock 假定 `RELATED_PATTERN`/`TIMELINE_PATTERN` 的查询串与种子 `sensor_id` 一致，改种子需同步更新；抽屉内只保留四组 `/related` 结果（每组上限 200，无游标分页）；焦点归还在原列表行因筛选/刷新消失时回退按 `alert_id` 查找当前列表行，找不到则浏览器默认行为（不聚焦 `body` 之外的特定控件）；共享 `FOCUSABLE_SELECTOR` 与 modal 选择器分离，后续新增加可聚焦原生元素需同步 modal 选择器；DOM 中性 key 仅用于锚点/面板 id，`RelatedGroupKey` 在纯函数内部仍保留后端键名。
+
+## 规则签名中文化、模板翻译与客户界面去痕（2026-12-23，分支 `signature-zh`）
+
+- **种子与版本化重导入**：`deploy/labels/signature_zh.tsv` 新增 6 条，当前 73 条；
+  `SEED_VERSION="2"`。`ensure_seed_imported` 以版本标记为准：缺失/旧值（如 `1`）时
+  单事务 upsert 种子并只刷新 `source='seed'` 行，保留 `manual`/`import` 行并写当前
+  版本标记；当前版本跳过。`SqliteStore::migrate` 文档与 `deploy/labels/README.md`、
+  `docs/ADMIN.md` 同步该语义，并注明 TSV 删除旧行不会清理库内旧 `seed` 行、种子
+  变化须手工递增 `SEED_VERSION`（当前无自动哈希/版本检测）。
+- **固定句式模板**：`crates/sentinel/src/labels.rs` 的 `translate_signature` 在精确
+  `(signature_id, signature)` 映射未命中时翻译常见规则源签名：ThreatFox
+  （`botnet C2 traffic` / `payload delivery` / `credit card skimming`，`ip:port` /
+  `domain` / `url`，家族可缺省，`Unknown malware` 输出无空格“未知恶意软件载荷投递”）、
+  SSLBL 证书（`C&C` / `MITM` / `malware distribution` 或纯家族名）、URLhaus 下载
+  链接、Feodo C2（仅 `online`/`offline`）与 IPsum 固定消息。精确表行优先于模板，
+  模板输出不含上游品牌名；未匹配签名的检测/采集/导出字段保持不变。
+- **规则目录覆盖实测（测试服务器）**：启用规则 171078 条（ET Open 53257 + ThreatFox
+  106864 + SSLBL 10957）；ThreatFox 106864 条与 SSLBL 10957 条经修复后的模板
+  100% 命中；模板合计覆盖约 117821 条（约 68.9%）；ET Open 仍仅精确种子覆盖；
+  URLhaus 287139 条位于禁用源且为固定句式（已由模板覆盖）。具体数字以最终实测为准。
+- **API 契约**：`RuleEffectivenessItem`、`ProfileSignatureItem`、`ProfileRecentAlert`
+  新增可空 `signature_zh`（`Option<String>`，精确映射未命中且模板未匹配，或签名/
+  描述为空时为 `null`）；`docs/openapi.json` 与 `web/src/lib/api/schema.ts` 同步，
+  `api/mod.rs` OpenAPI 契约测试纳入 `ProfileRecentAlert` 并断言新说明文案。资产画像
+  近期告警后端按 `state.labels.signature_zh(alert.signature_id, &alert.signature)` 填充。
+- **规则有效性中文搜索**：`select_effectiveness_rows` 接收 `SignatureLabels`，`q`
+  过滤除原有 sid/英文描述/分类/来源/方向外同时匹配 `signature_zh(sid, description)`
+  （trim/大小写不敏感；种子与模板均可搜，英文仍可搜）；过滤/分页/`total` 与汇总口径
+  不变（汇总仍覆盖完整窗口）。`docs/USER.md` 与 OpenAPI 参数说明同步。
+- **前端显示**：告警列表、详情抽屉、关联告警、规则有效性、总览、驾驶舱、资产画像
+  （含近期告警）以中文标签为主标题；英文原文清洗后可查（列表 `title`、抽屉/规则
+  有效性下方「原文：…」、总览/画像次要行或 `title`）；告警列表复选框 `aria-label`
+  使用中文主标题（无中文时用清洗后英文）。未翻译签名保留清洗后英文并在列表标注
+  「中文分类 · 中文规则来源」；时间线告警摘要前端按 `sanitizeSignatureText` 清洗。
+- **客户界面去痕**：`web/src/lib/alerts/format.ts` 新增并导出
+  `sanitizeSignatureText` 与保留换行/缩进的 `redactUpstreamNames`：大小写不敏感
+  移除上游品牌词（ThreatFox、SSLBL、URLhaus、Feodo Tracker/Feodo、abuse.ch 及其
+  域名/源路径含 `*.abuse.ch`、ET Open、Emerging Threats/`emergingthreats.net`、
+  `et/open`、Suricata、ClickHouse），IPsum 大小写不敏感清洗（含小写 `ipsum`，仅在独立
+  token 且后接引号/空白/逗号/`}`/`]` 或行尾时移除，URL 如 `/ipsum.txt` 保留；保留
+  普通英文短语 `lorem ipsum`/`Lorem Ipsum`），MaxMind/GeoLite/DB-IP 替换为中性中文，保留 `ET <class>` 等合法前缀与
+  其余英文语义，压缩空白，仅品牌被清空时回退「规则签名」，空签名在 `signatureLabel`
+  返回空串以便调用处使用「（无描述）」/「（无签名文本）」。`signatureOriginal` 返回
+  清洗后原文（空/占位/与中文相同为 `null`）；`signatureTitle` 拼接中文 + 清洗后
+  原文。API/导出保留原始 `signature`，仅在客户界面展示前清洗；告警详情「原文」与
+  `title` 仍可查；抽屉“原始数据” JSON 与“原始告警记录” `<pre>` 展示前也经
+  `redactUpstreamNames` 去痕（不折叠空白）。规则版本 diff 的完整规则原文保持原样，
+  不做去痕。
+- **测试**：`format.test.ts` 覆盖清洗函数（5 类品牌、ET 前缀、中性替换、空/仅品牌）
+  与三个辅助函数；`profile.test.ts` 覆盖 `signatureZh`；Rust 补 `labels` 模板
+  `Unknown malware` 空格、unmatched 测试修正（`ThreatFox botnet C2 traffic (domain ...)`
+  已由模板命中）、`current_seed_marker_skips_reimport_and_leaves_rows_untouched`、
+  `effectiveness_search_matches_chinese_labels_and_template_translations`（种子 SID
+  2013926/英文/模板中文 + 分页 + DTO `signature_zh`）、assets 测试近期告警
+  `signature_zh`；`format.test.ts` 覆盖 `redactUpstreamNames` JSON/EVE 去痕保留格式
+  与边界（`*.abuse.ch`/`emergingthreats.net`/IPsum 大小写不敏感清洗与 `lorem ipsum` 保留）。E2E
+  `signature-localization.spec.ts` 增加真实 ThreatFox 模板与模板未命中带品牌英文
+  告警，展开“原始数据”并加载原始告警记录后仍断言可见文本与 DOM 属性无禁词，以及
+  规则有效性中文搜索；可见文本扫描跳过闭合 `<details>` 下非 summary 内容。
+- **文档**：`docs/CHANGELOG.md`、`docs/USER.md`、`docs/ADMIN.md`、
+  `deploy/labels/README.md`、`docs/UPGRADE.md`（迁移 0001–0007、升级自动版本化导入
+  种子不覆盖 manual/import、规则更新不触碰映射表）与本文件同步。
+- **合并 #27 后门禁（2026-12-23）**：`scripts/ci.sh fmt clippy openapi web e2e embed`
+  与真实 ClickHouse 的 `clickhouse` 阶段全部通过；Vitest 60 个测试文件 / 746 个用例，
+  Playwright E2E 21 个 spec / 84 passed；`sentinel` lib 607 passed / 3 ignored；独立
+  集成测试 `api_surface`（`crates/sentinel/tests/api_surface.rs`）9 passed / 1 ignored /
+  1 filtered（按既有约定 `--skip` 掉读取测试机 `/var/lib/sentinel` 的
+  `reads_are_open_to_every_role_and_settings_are_admin_only`，见 `docs/KNOWN_ISSUES.md`
+  §4.8）；两条既有测试机环境失败用例
+  （`backup::tests::force_cleanup_guard_rejects_dangerous_directories` 与上述
+  `api_surface` 读取 `/var/lib/sentinel` 的用例）属测试机既有环境问题，与本次改动无关，
+  按约定跳过；真实 ClickHouse 的 `clickhouse_migrate` 6 passed 与 ignored
+  `overview_aggregates_empty_and_populated_windows` 1 passed。
+- **已知限制/技术债**：`SEED_VERSION` 需在种子增删改时手工递增（迁移 0005 注释
+  保留旧布尔描述，因 sqlx 校验和包含文件字节/注释，不改迁移文件而在 `labels.rs`/
+  `store/sqlite.rs` 文档说明）；TSV 删除旧行不会自动清理库内旧 `seed` 行（未实现
+  按种子集合删除）；未命中模板的未知 ET/本地签名保留英文并标类别/来源；客户界面
+  去痕为前端展示层清洗（原始数据/原始告警记录展示前也去痕），API/导出仍含上游品牌
+  原文；测试服务器存在正式部署目录时
+  `backup::tests::force_cleanup_guard_rejects_dangerous_directories` 等既有环境测试
+  失败仍存在，未修改测试与权限，门禁按既有 `--skip`/记录处理。

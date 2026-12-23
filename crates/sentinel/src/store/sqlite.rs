@@ -79,9 +79,15 @@ impl SqliteStore {
     /// Apply all pending migrations, creating the schema on a fresh database.
     ///
     /// After migrating, the embedded Chinese signature-label seed is imported
-    /// when this database has never run the seed step and the table is empty
-    /// (see [`crate::labels::ensure_seed_imported`]). The marker row prevents
-    /// a cleared table from being repopulated on the next start.
+    /// (or upgraded to the current seed version) unless the `seed_imported`
+    /// marker already equals [`crate::labels::SEED_VERSION`]; operator
+    /// `manual`/`import` rows are kept and rows removed from the TSV but still
+    /// present as `seed` stay in place (see
+    /// [`crate::labels::ensure_seed_imported`]). Legacy `"1"` markers trigger
+    /// the current-seed upsert, which restores missing seed rows. A current
+    /// marker prevents a cleared table from being repopulated on the next
+    /// start. Migration 0005 keeps its original comment because sqlx checksums
+    /// migration bytes.
     pub async fn migrate(&self) -> Result<()> {
         MIGRATOR
             .run(&self.pool)
@@ -175,6 +181,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied, 7, "each migration file must be recorded once");
+    }
+
+    #[tokio::test]
+    async fn migrate_writes_and_upgrades_the_seed_version_marker() {
+        let store = migrated_memory_store().await;
+        let pool = store.pool();
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM signature_label_meta WHERE key = 'seed_imported'",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        assert_eq!(marker.as_deref(), Some(crate::labels::SEED_VERSION));
+
+        sqlx::query(
+            "INSERT INTO signature_labels (signature_id, signature, label_zh, source) \
+             VALUES (4242, 'operator row', '人工', 'manual')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE signature_label_meta SET value = '1' WHERE key = 'seed_imported'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM signature_labels WHERE signature_id = 2071744")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        store.migrate().await.unwrap();
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM signature_label_meta WHERE key = 'seed_imported'",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        assert_eq!(marker.as_deref(), Some(crate::labels::SEED_VERSION));
+        let manual: (String, String) = sqlx::query_as(
+            "SELECT label_zh, source FROM signature_labels WHERE signature_id = 4242",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(manual.0, "人工");
+        assert_eq!(manual.1, "manual");
+        let upgraded: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM signature_labels WHERE signature_id = 2071744",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(upgraded, 1);
     }
 
     #[tokio::test]

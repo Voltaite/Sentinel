@@ -619,9 +619,11 @@ flows/ring 目录读取失败或 symlink/重叠危险路径会在统计与日志
    `signature_id`、`signature`（大小写、空格、标点）与 `category`。`signature_zh`/
    `category_zh` 为 `null` 表示后端未命中。
 2. **查映射表**：用 §6.3 的 `sentinel labels list --json` 或 `sqlite3` 按
-   `(signature_id, signature)` 精确查询；核对 `signature_label_meta` 是否仍有
-   `seed_imported=1`，以及是否是 `serve` 配置的同一个 SQLite 文件
-   （`storage.sqlite.path` 或 applied 配置）。
+   `(signature_id, signature)` 精确查询；核对 `signature_label_meta.seed_imported` 是否
+   等于当前种子版本（旧库为 `1`，缺失或旧版本会在启动时自动导入新种子），以及是否是
+   `serve` 配置的同一个 SQLite 文件（`storage.sqlite.path` 或 applied 配置）。
+   固定句式规则源签名（恶意软件情报、SSL 证书、下载链接、C2、IP 列表）由后端模板
+   翻译，无需建行；表里没有行时先确认签名原文是否匹配模板。
 3. **补映射**：编辑/新增 TSV 行后在服务上导入（已存在的键必须加 `--overwrite`），或
    直接 `sqlite3` 插入/更新并设 `source='manual'`：
 

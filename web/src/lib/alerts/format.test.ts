@@ -13,8 +13,13 @@ import {
 	pcapRefStatusLabel,
 	resolveTriageStatus,
 	ruleDirectionLabel,
+	redactUpstreamNames,
+	sanitizeSignatureText,
 	severityBadge,
+	hasTranslatedSignature,
 	signatureLabel,
+	signatureOriginal,
+	signatureTitle,
 	statusActionLabel,
 	TRIAGE_STATUS_COLORS,
 	triageNoticeLabel,
@@ -123,7 +128,7 @@ describe('presentation helpers', () => {
 		expect(mitreTechniqueLabel('toString', 'Custom Technique')).toBe('toString · Custom Technique');
 	});
 
-	it('prefers Chinese signature/category labels and falls back to the raw value', () => {
+	it('prefers Chinese signature/category labels and falls back to the debranded value', () => {
 		expect(signatureLabel('E2E High Severity Exploit', 'E2E 高危漏洞利用')).toBe(
 			'E2E 高危漏洞利用'
 		);
@@ -132,6 +137,8 @@ describe('presentation helpers', () => {
 		expect(signatureLabel('E2E High Severity Exploit', '   ')).toBe('E2E High Severity Exploit');
 		expect(signatureLabel('', null)).toBe('');
 		expect(signatureLabel(null, null)).toBe('');
+		expect(signatureLabel('   ', null)).toBe('');
+		expect(signatureLabel('ThreatFox SSLBL URLhaus', null)).toBe('规则签名');
 
 		expect(categoryLabel('Attempted Administrator Privilege Gain', '尝试获取管理员权限')).toBe(
 			'尝试获取管理员权限'
@@ -140,6 +147,184 @@ describe('presentation helpers', () => {
 		expect(categoryLabel('Custom Category', ' ')).toBe('Custom Category');
 		expect(categoryLabel('', null)).toBe('');
 		expect(categoryLabel(null, undefined)).toBe('');
+	});
+
+	it('keeps the original signature reachable only when a distinct Chinese label exists', () => {
+		expect(hasTranslatedSignature('ET 信息 443 端口上的 HTTP 通信（POST）')).toBe(true);
+		expect(hasTranslatedSignature('   ')).toBe(false);
+		expect(hasTranslatedSignature(null)).toBe(false);
+
+		expect(signatureOriginal('ET INFO HTTP traffic on port 443 (POST)', 'ET 信息 443 端口上的 HTTP 通信（POST）')).toBe(
+			'ET INFO HTTP traffic on port 443 (POST)'
+		);
+		expect(signatureOriginal('ET INFO HTTP traffic on port 443 (POST)', null)).toBeNull();
+		expect(signatureOriginal('ET INFO HTTP traffic on port 443 (POST)', '  ')).toBeNull();
+		expect(signatureOriginal('Same text', 'Same text')).toBeNull();
+		expect(signatureOriginal('', '中文标签')).toBeNull();
+		expect(signatureOriginal(null, '中文标签')).toBeNull();
+		expect(signatureOriginal('ThreatFox SSLBL URLhaus', '中文标签')).toBeNull();
+		expect(signatureOriginal('规则签名', '中文标签')).toBeNull();
+		expect(signatureOriginal('规则签名', null)).toBeNull();
+
+		expect(signatureTitle('ET INFO HTTP traffic on port 443 (POST)', 'ET 信息 443 端口上的 HTTP 通信（POST）')).toBe(
+			'ET 信息 443 端口上的 HTTP 通信（POST） · ET INFO HTTP traffic on port 443 (POST)'
+		);
+		expect(signatureTitle('Unknown Signature Probe', null)).toBe('Unknown Signature Probe');
+		expect(signatureTitle(null, null)).toBe('规则签名');
+	});
+
+	it('sanitizes upstream brand names from customer-facing signature text', () => {
+		expect(
+			sanitizeSignatureText(
+				'ThreatFox NetSupportManager RAT botnet C2 traffic (ip:port - confidence level: 99%)'
+			)
+		).toBe('NetSupportManager RAT botnet C2 traffic (ip:port - confidence level: 99%)');
+		expect(
+			sanitizeSignatureText('SSLBL: Malicious SSL certificate detected (Amadey C&C)')
+		).toBe('Malicious SSL certificate detected (Amadey C&C)');
+		expect(sanitizeSignatureText('URLhaus Known malware download URL detected (4238478)')).toBe(
+			'Known malware download URL detected (4238478)'
+		);
+		expect(sanitizeSignatureText('Feodo Tracker C2 203.0.113.9 (online) Dridex')).toBe(
+			'C2 203.0.113.9 (online) Dridex'
+		);
+		expect(sanitizeSignatureText('IPsum listed scanner or abusive host')).toBe(
+			'listed scanner or abusive host'
+		);
+		expect(
+			sanitizeSignatureText(
+				'ET Open Emerging Threats abuse.ch abuse.ch/sslbl ET MALWARE Cobalt Strike'
+			)
+		).toBe('ET MALWARE Cobalt Strike');
+		expect(sanitizeSignatureText('ET INFO HTTP traffic on port 443 (POST)')).toBe(
+			'ET INFO HTTP traffic on port 443 (POST)'
+		);
+		expect(sanitizeSignatureText('MaxMind GeoLite2 DB-IP location data')).toBe(
+			'地理位置数据 location data'
+		);
+		expect(sanitizeSignatureText('ThreatFox SSLBL URLhaus Feodo Tracker IPsum')).toBe('规则签名');
+		expect(sanitizeSignatureText('   ')).toBe('规则签名');
+		expect(sanitizeSignatureText(null)).toBe('规则签名');
+		// Case-insensitive and whitespace-collapsing.
+		expect(sanitizeSignatureText('  threatfox   unknown   action (domain) ')).toBe(
+			'unknown action (domain)'
+		);
+		// Domains are removed as a unit (no orphan dots) and feed hostnames vanish.
+		expect(sanitizeSignatureText('urlhaus.abuse.ch')).toBe('规则签名');
+		expect(sanitizeSignatureText('sslbl.abuse.ch threat activity')).toBe('threat activity');
+		expect(sanitizeSignatureText('see urlhaus.abuse.ch and sslbl.abuse.ch now')).toBe(
+			'see and now'
+		);
+		expect(sanitizeSignatureText('see emergingthreats.net now')).toBe('see now');
+		expect(sanitizeSignatureText('rules.emergingthreats.net')).toBe('规则签名');
+		// Compact spellings without a space are removed too; ET prefixes stay.
+		expect(sanitizeSignatureText('emergingthreats ET MALWARE Cobalt Strike')).toBe(
+			'ET MALWARE Cobalt Strike'
+		);
+		expect(sanitizeSignatureText('feodotracker C2 203.0.113.9 (online) Dridex')).toBe(
+			'C2 203.0.113.9 (online) Dridex'
+		);
+		// Lowercase `ipsum` is an upstream rule_source value and is cleaned,
+		// while the ordinary English phrase "lorem ipsum" is untouched.
+		expect(sanitizeSignatureText('lorem ipsum dolor sit amet')).toBe('lorem ipsum dolor sit amet');
+		expect(sanitizeSignatureText('Lorem Ipsum Dolor')).toBe('Lorem Ipsum Dolor');
+		expect(sanitizeSignatureText('source ipsum')).toBe('source');
+		expect(sanitizeSignatureText('IPSUM listed scanner')).toBe('listed scanner');
+		expect(sanitizeSignatureText('IPsum listed scanner')).toBe('listed scanner');
+		expect(sanitizeSignatureText('ipsum listed scanner')).toBe('listed scanner');
+	});
+
+	it('redacts brand names in JSON/EVE previews without reformatting', () => {
+		const rawJson = JSON.stringify(
+			{
+				event_type: 'alert',
+				alert: {
+					signature:
+						'ThreatFox NetSupportManager RAT botnet C2 traffic (ip:port - confidence level: 99%)',
+					rule_source: 'abuse.ch/threatfox'
+				},
+				rule_source: 'et/open',
+				source_url: 'https://urlhaus.abuse.ch/downloads/a',
+				geo: 'MaxMind GeoLite2 DB-IP',
+				note: 'keep   spacing'
+			},
+			null,
+			2
+		);
+		const cleaned = redactUpstreamNames(rawJson);
+		expect(cleaned).not.toMatch(
+			/threatfox|sslbl|urlhaus|feodo|ipsum|abuse\.ch|et\/open|maxmind|geolite|db-?ip/i
+		);
+		expect(cleaned.split('\n')).toHaveLength(rawJson.split('\n').length);
+		expect(cleaned).toContain('\n  "alert": {\n');
+		const parsed = JSON.parse(cleaned) as {
+			alert: { signature: string; rule_source: string };
+			rule_source: string;
+			note: string;
+		};
+		expect(parsed.alert.signature).toBe(
+			'NetSupportManager RAT botnet C2 traffic (ip:port - confidence level: 99%)'
+		);
+		expect(parsed.alert.rule_source).toBe('');
+		expect(parsed.rule_source).toBe('');
+		expect(parsed.note).toBe('keep   spacing');
+		expect((JSON.parse(cleaned) as { source_url: string }).source_url).toBe('');
+
+		// Real IPsum rule_source JSON value (lowercase) is cleaned; lorem ipsum
+		// notes are preserved.
+		const ipsumRaw = JSON.stringify(
+			{
+				alert: { signature: 'listed scanner or abusive host' },
+				rule_source: 'ipsum',
+				note: 'lorem ipsum keep'
+			},
+			null,
+			2
+		);
+		const ipsumCleaned = redactUpstreamNames(ipsumRaw);
+		expect(ipsumCleaned).not.toMatch(/"ipsum"|: "ipsum"/i);
+		const ipsumParsed = JSON.parse(ipsumCleaned) as {
+			rule_source: string;
+			note: string;
+		};
+		expect(ipsumParsed.rule_source).toBe('');
+		expect(ipsumParsed.note).toBe('lorem ipsum keep');
+		expect(redactUpstreamNames('"rule_source": "ipsum"')).toBe('"rule_source": ""');
+		expect(sanitizeSignatureText('emergingthreats.net rules')).toBe('rules');
+		expect(sanitizeSignatureText('see https://urlhaus.abuse.ch/downloads/a now')).toBe(
+			'see now'
+		);
+
+		const rawEve =
+			'{"alert":{"signature":"SSLBL: Malicious SSL certificate detected (Amadey C&C)","rule_source":"abuse.ch/sslbl-cert"},"note":"keep   spaces"}';
+		const cleanedEve = redactUpstreamNames(rawEve);
+		expect(cleanedEve).not.toMatch(/sslbl|abuse\.ch/i);
+		expect(cleanedEve).toContain('Malicious SSL certificate detected (Amadey C&C)');
+		expect(cleanedEve).toContain('"note":"keep   spaces"');
+		expect(cleanedEve).not.toContain('\n');
+		expect(redactUpstreamNames('ET INFO HTTP traffic on port 443 (POST)')).toBe(
+			'ET INFO HTTP traffic on port 443 (POST)'
+		);
+	});
+
+	it('never returns upstream brand names in labels, originals or titles', () => {
+		const raw = 'ThreatFox NetSupportManager RAT botnet C2 traffic (ip:port - confidence level: 99%)';
+		const cleaned = 'NetSupportManager RAT botnet C2 traffic (ip:port - confidence level: 99%)';
+		expect(signatureLabel(raw, null)).toBe(cleaned);
+		expect(signatureLabel(raw, '恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 99%）')).toBe(
+			'恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 99%）'
+		);
+		for (const text of [
+			signatureLabel(raw, null),
+			signatureOriginal(raw, '中文标签') ?? '',
+			signatureTitle(raw, '中文标签')
+		]) {
+			expect(text).not.toMatch(/threatfox|sslbl|urlhaus|feodo|ipsum|abuse\.ch/i);
+		}
+		expect(signatureOriginal(raw, '中文标签')).toBe(cleaned);
+		expect(signatureTitle(raw, '中文标签')).toBe(`中文标签 · ${cleaned}`);
+		expect(signatureOriginal('SSLBL: Malicious SSL certificate detected (Amadey C&C)', null)).toBeNull();
+		expect(signatureOriginal('   ', '中文标签')).toBeNull();
 	});
 
 	it('labels known MITRE tactics/techniques in Chinese and keeps the id · name shape', () => {

@@ -1,6 +1,11 @@
 <script lang="ts">
 	import type { RecentEvent } from '$lib/api/client';
-	import { eventTypeLabel, severityBadge, signatureLabel } from '$lib/alerts/format';
+	import {
+		eventTypeLabel,
+		severityBadge,
+		signatureLabel,
+		signatureTitle
+	} from '$lib/alerts/format';
 	import { formatDashboardTime, formatHostPort } from '$lib/dashboard/format';
 
 	interface Props {
@@ -50,7 +55,7 @@
 								<span class="block text-[11px] text-ink-3 lg:hidden">规则描述</span>
 								<span
 									class="block truncate text-ink"
-									title={signatureLabel(event.signature, event.signature_zh)}
+									title={signatureTitle(event.signature, event.signature_zh)}
 								>
 									{signatureLabel(event.signature, event.signature_zh)}
 								</span>

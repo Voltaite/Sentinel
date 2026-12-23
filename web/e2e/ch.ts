@@ -134,6 +134,8 @@ export interface SeedAlert {
 	proto: string;
 	appProto: string;
 	category: string;
+	ruleSource?: string;
+	raw?: string;
 	action?: string;
 	dstAsset?: string;
 	assetGroup?: string;
@@ -200,7 +202,7 @@ export async function insertAlert(
 		String(alert.severity),
 		sqlString(alert.action ?? 'allowed'),
 		sqlString(alert.eventType),
-		sqlString('e2e/rules'),
+		sqlString(alert.ruleSource ?? 'e2e/rules'),
 		sqlString('to_server'),
 		`[${(alert.tags ?? ['e2e']).map(sqlString).join(', ')}]`,
 		`[${sqlString('CVE-2026-0001')}]`,
@@ -209,7 +211,7 @@ export async function insertAlert(
 		sqlString(alert.assetGroup ?? ''),
 		sqlString(alert.criticality ?? ''),
 		sqlString(alert.pcapRef ?? ''),
-		sqlString('{}')
+		sqlString(alert.raw ?? '{}')
 	];
 	await chExec(
 		clickhouse,

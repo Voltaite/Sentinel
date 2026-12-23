@@ -275,7 +275,10 @@ WebUI 的中文显示分两层，未命中都回退英文/原始值，不隐藏�
   值。分类表随代码发布，当前没有在线编辑入口，新增分类需更新代码。
 - **B 层（告警签名中文映射）**：SQLite 表 `signature_labels` 按
   `(signature_id, signature)` 双键把签名原文映射为中文标签，告警 API 返回
-  `signature_zh`；未命中（含字段为 `null`）时前端回退显示英文签名原文。
+  `signature_zh`；精确行未命中时后端再按固定句式模板翻译常见规则源签名（见下），
+  仍未命中（含字段为 `null`）时前端回退显示英文（并标注类别/来源）。英文原文展示前
+  按去痕规范清洗上游品牌名，抽屉“原始数据” JSON 与“原始告警记录” `<pre>` 展示前也
+  去痕（保留换行/缩进）；API/导出字段保留原始 `signature` 文本。
 - 协议名（`proto`/`app_proto`，如 TCP/UDP/HTTP/TLS）、域名/URL、CVE、原始签名文本、
   IP/端口等始终保留原值；中文字段只新增展示文本，不替换原始字段，也不改变既有
   OpenAPI 字段语义。
@@ -288,8 +291,8 @@ SQLite migration 0005（`crates/sentinel/migrations/sqlite/0005_signature_labels
 - `signature_labels(id, signature_id, signature, label_zh, source, created_at,
   updated_at)`，`UNIQUE(signature_id, signature)`；`source` 取 `seed`（内嵌种子）、
   `manual`（手工改库）或 `import`（`labels import --file`）。
-- `signature_label_meta(key, value, updated_at)`：标记表；`seed_imported=1` 表示首次
-  种子步骤已执行。
+- `signature_label_meta(key, value, updated_at)`：标记表；`seed_imported` 保存已导入
+  的种子版本号（当前 `SEED_VERSION=2`，旧库可能是 `1` 或缺失）。
 
 命中要求 **SID 与签名原文完全一致**：同一 SID 在不同规则版本可能对应不同原文，只按
 SID 匹配会把译文套到错误规则上，因此任一不匹配都按未命中回退英文。
@@ -297,8 +300,8 @@ SID 匹配会把译文套到错误规则上，因此任一不匹配都按未命�
 #### 种子文件与 TSV 格式
 
 仓库种子 `deploy/labels/signature_zh.tsv` 编译时内嵌进二进制（`include_str!`，实现见
-`crates/sentinel/src/labels.rs`），当前 67 条（本地规则 3、fixtures 4、E2E 5、常见 ET
-55），用于开发/验收，生产也可直接使用。文件为 UTF-8、制表符分隔三列：
+`crates/sentinel/src/labels.rs`），当前 73 条（SENTINEL 3、E2E 5、ET 65），用于
+开发/验收，生产也可直接使用。文件为 UTF-8、制表符分隔三列：
 
 ```text
 # 注释行与空行忽略
@@ -310,22 +313,58 @@ signature_id<TAB>signature<TAB>label_zh
 - `label_zh`：非空中文标签；`signature` 与 `label_zh` 拒绝 NUL 及其他控制字符。
 - 每行必须恰好三列，`#` 开头行与空行忽略；错误信息带 1-based 行号。
 - 导入文件上限为 **4 MiB、10000 行**，超限会被拒绝且不写入任何行。
-- 规则更新后新增的签名未收录时回退英文，按需补充 TSV 后重新导入即可。
+- 规则更新后新增的签名先尝试固定句式模板，仍未命中时回退英文；按需补充 TSV 后
+  提升 `SEED_VERSION` 或重新导入即可。
+
+#### 固定句式模板翻译
+
+除精确映射行外，后端在查询时（`SignatureLabels::signature_zh`）对以下固定句式的
+签名按内置正则模板生成中文标签，无需在 `signature_labels` 建行；精确表行优先于
+模板，人工/导入的覆盖行可以压过模板。模板输出不包含上游品牌名：
+
+- 恶意软件情报源（`botnet C2 traffic` / `payload delivery` / `credit card skimming`，
+  `ip:port` / `domain` / `url`，家族可缺省，`Unknown malware` 显示为“未知恶意软件”）：
+  `恶意软件情报：<家族> <类型>（<ioc>，置信度 <N>%）`；
+- SSLBL 证书签名（括号后缀 `C&C` / `MITM` / `malware distribution` 分别译为
+  `命令与控制` / `中间人攻击` / `恶意软件分发`，纯家族名原样保留）：
+  `恶意 SSL 证书：<内容>`；
+- URLhaus 下载链接：`已知恶意软件下载链接（编号 <id>）`；
+- Feodo C2（仅 `online`/`offline` 状态，分别译为 `在线`/`离线`）：
+  `恶意软件情报：C2 服务器 <ip>（<状态>，<malware>）`；
+- IPsum 固定消息：`IP 情报：已知扫描或滥用主机`。
+
+未匹配模板的签名继续返回 `null`，前端回退英文原文。检测规则、规则解析与规则源内容
+不因模板而改变。
 
 #### 首次启动、升级与热生效
 
 打开并迁移 SQLite 时（`serve` 启动、`sentinel migrate` 或多数 CLI 子命令），
 `SqliteStore::migrate()` 后调用 `labels::ensure_seed_imported()`：
 
-- 标记表无 `seed_imported` 且 `signature_labels` 为空：导入内嵌种子（`source=seed`）
-  并写标记；从 0004 升级到 0005 时表是新建且为空的，因此也走这一步导入种子；
-- 无标记但表中已有行（对应手工预置，或旧构建已导入过的库）：保留原有数据，只补写标记；
-- 已有标记：不再自动导入；因此操作员 `labels clear` 后重启不会回灌种子。
+- `signature_label_meta.seed_imported` 等于当前 `SEED_VERSION`：跳过，不重导；因此
+  操作员 `labels clear` 后重启不会回灌种子（同一版本内）。
+- 标记缺失或等于旧版本（例如已部署库的 `seed_imported=1`）：在一个事务里导入当前
+  内嵌种子（`source=seed`）并写入 `SEED_VERSION`：缺失键插入，已存在且
+  `source='seed'` 的键刷新 `label_zh`；`source='manual'`/`source='import'` 的行绝不
+  被覆盖，表中其它行保留。从 0004 升级到 0005 时表为空，也走同一流程。
 
 `serve` 启动时加载整表到内存 `ArcSwap`，随后每 **15 秒**重读全表并在内容变化时替换，
 因此改表、删行或 `clear` 后最多 15 秒生效，无需重启；读取失败会保留旧映射并在日志
 记录 `cannot reload signature_labels`。`rules update`/`rules rollback` 不触碰
-`signature_labels` 表（规则版本切换不会清空已有译文）。
+`signature_labels` 表（规则版本切换不会清空已有译文，也不会改写模板）。
+
+#### 如何新增标签
+
+- 新增固定句式规则源签名：在 `crates/sentinel/src/labels.rs` 的 `translate_signature`
+  增加模板与单元测试（保持无上游品牌名），随代码发布。
+- 补充种子映射：在 `deploy/labels/signature_zh.tsv` 增加/修改行，并把 `labels.rs`
+  的 `SEED_VERSION` 加一；已部署库下次启动/迁移会自动导入新种子而不覆盖人工/导入行。
+- 维护注意：只要种子的增删改导致 TSV 变化，必须递增 `SEED_VERSION`，否则已部署库
+  不会重新导入；版本化导入只插入新键和刷新 `source='seed'` 行，**不会删除**库内旧
+  `seed` 行（从 TSV 删除某行后旧行仍留在库里），需要时用
+  `sentinel labels clear --source seed` 后重新导入，或用 `sqlite3` 手工删除。
+- 线上临时补充：用上方 `sentinel labels import --file ...` 或直接改 SQLite 并设
+  `source='manual'`；无需重启，≤15 秒生效。
 
 #### CLI 维护命令
 
@@ -353,8 +392,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml labels clear
 - `clear --source seed|manual|import` 只删除该来源的行；不带 `--source` 清空全表。
   **清空不可恢复且不会自动备份人工翻译**：执行前先备份 SQLite（停写后用
   `sentinel backup create`，或在线用 `sqlite3 <db> ".backup <path>"`）。清空后可用
-  `sentinel labels import` 重新导入内嵌种子恢复默认映射；`seed_imported` 标记只阻止
-  重启时自动回灌，不阻止显式 `import`。
+  `sentinel labels import` 重新导入内嵌种子恢复默认映射；`seed_imported` 等于当前
+  `SEED_VERSION` 时阻止重启自动回灌，不阻止显式 `import`；版本升级会再次导入新种子，
+  但仍不覆盖 `manual`/`import` 行。
 - 也可在停写窗口用 `sqlite3` 直接 `INSERT`/`UPDATE` 并设 `source='manual'`（注意
   `updated_at`），同样在 ≤15 秒内被 `serve` 热加载。CLI 与 `serve` 应使用同一配置文件
   与同一个 SQLite 路径，否则改的是另一个库。

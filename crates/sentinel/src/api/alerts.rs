@@ -120,7 +120,7 @@ pub struct AlertItem {
     pub signature_id: u32,
     /// Suricata signature text.
     pub signature: String,
-    /// 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+    /// 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
     #[schema(example = "ET Web 应用 Apache Log4j 远程代码执行尝试")]
     pub signature_zh: Option<String>,
     /// Suricata category (classtype).
@@ -4201,6 +4201,15 @@ mod tests {
         assert_eq!(
             timeline_alert_summary(&labels, 9001, "unmapped signature"),
             "告警：unmapped signature"
+        );
+        assert_eq!(
+            timeline_alert_summary(
+                &labels,
+                92024574,
+                "ThreatFox NetSupportManager RAT botnet C2 traffic \
+                 (ip:port - confidence level: 99%)",
+            ),
+            "告警：恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 99%）"
         );
 
         let row = AlertRow {

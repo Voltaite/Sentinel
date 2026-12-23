@@ -3850,7 +3850,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "Case-insensitive substring over signature_id, description, category, source or direction (max 256 bytes)",
+            "description": "Case-insensitive substring over signature_id, description, Chinese label, category, source or direction (max 256 bytes)",
             "required": false,
             "schema": {
               "type": "string"
@@ -6978,7 +6978,7 @@
               "string",
               "null"
             ],
-            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
             "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           },
           "src_asn": {
@@ -9814,6 +9814,14 @@
             "description": "Suricata signature id.",
             "minimum": 0
           },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
+          },
           "src_asset": {
             "type": "string",
             "description": "Source asset name as enriched on the alert."
@@ -9935,6 +9943,14 @@
             "format": "int32",
             "description": "Suricata signature id.",
             "minimum": 0
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           }
         }
       },
@@ -10052,7 +10068,7 @@
               "string",
               "null"
             ],
-            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
             "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           },
           "src_ip": {
@@ -10422,6 +10438,14 @@
             "format": "int32",
             "description": "Suricata signature id.",
             "minimum": 0
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或描述为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           },
           "source": {
             "type": "string",
@@ -12922,7 +12946,7 @@
               "string",
               "null"
             ],
-            "description": "规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。",
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
             "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
           }
         }
