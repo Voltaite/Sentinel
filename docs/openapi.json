@@ -7093,7 +7093,7 @@
             "items": {
               "$ref": "#/components/schemas/RecentEvent"
             },
-            "description": "Newest high-severity alerts (`severity = 1`), up to 10."
+            "description": "Newest alerts in the window (any severity), up to 10."
           },
           "sankey": {
             "$ref": "#/components/schemas/SankeyData",

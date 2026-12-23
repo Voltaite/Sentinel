@@ -658,6 +658,19 @@ async fn overview_aggregates_empty_and_populated_windows() {
             &format!("sig unique {i}"),
         ));
     }
+    // One boundary row two days ago: outside the 1h/24h windows, inside 7d.
+    alerts.push(test_alert(
+        now - ChronoDuration::days(2),
+        1999,
+        [10, 0, 0, 9],
+        [10, 0, 0, 99],
+        8443,
+        "beacon",
+        2,
+        "",
+        9999,
+        "sig old boundary",
+    ));
     insert_test_alerts(&store, &alerts).await;
 
     // Flows: TCP/http x2 and UDP/dns x1.
@@ -877,11 +890,31 @@ async fn overview_aggregates_empty_and_populated_windows() {
     assert_eq!(ports[0]["count"], 5);
     assert_eq!(ports[1]["dest_port"], 5000);
 
+    // Recent alerts include every severity, newest first, capped at 10:
+    // fixture rows 0..4 (severities 1,2,3,4,2, newest five) followed by the
+    // newest five unique rows (2005..2009, all severity 2).
     let recent_high = alerts_body["recent_high"].as_array().unwrap();
-    assert_eq!(recent_high.len(), 1);
-    assert_eq!(recent_high[0]["alert_id"], "2000");
+    assert_eq!(recent_high.len(), 10);
+    let recent_ids: Vec<&str> = recent_high
+        .iter()
+        .map(|row| row["alert_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        recent_ids,
+        vec![
+            "2000", "2001", "2002", "2003", "2004", "2005", "2006", "2007", "2008", "2009"
+        ]
+    );
+    assert!(
+        !recent_ids.contains(&"1999"),
+        "24h recent_high must exclude rows older than 24h"
+    );
+    let recent_severities: Vec<u64> = recent_high
+        .iter()
+        .map(|row| row["severity"].as_u64().unwrap())
+        .collect();
+    assert_eq!(recent_severities, vec![1, 2, 3, 4, 2, 2, 2, 2, 2, 2]);
     assert_eq!(recent_high[0]["status"], "acknowledged");
-    assert_eq!(recent_high[0]["severity"], 1);
     assert_eq!(recent_high[0]["signature"], "sig dup high");
     assert!(recent_high[0]["signature_zh"].is_null());
     assert_eq!(recent_high[0]["src_ip"], "10.0.0.1");
@@ -889,6 +922,17 @@ async fn overview_aggregates_empty_and_populated_windows() {
     assert_eq!(recent_high[0]["dst_port"], 443);
     assert_eq!(recent_high[0]["event_type"], "scan_probe");
     assert_eq!(recent_high[0]["ts"], sources[0]["last_seen"]);
+    assert_eq!(recent_high[1]["status"], "closed");
+    assert_eq!(recent_high[2]["status"], "open");
+    assert_eq!(recent_high[3]["signature"], "sig dup two");
+    assert_eq!(recent_high[3]["severity"], 4);
+    assert_eq!(recent_high[9]["alert_id"], "2009");
+    assert_eq!(recent_high[9]["signature"], "sig unique 4");
+    assert_eq!(recent_high[9]["src_ip"], "10.0.0.6");
+    assert_eq!(recent_high[9]["dst_ip"], "10.0.0.24");
+    assert_eq!(recent_high[9]["dst_port"], 5004);
+    assert_eq!(recent_high[9]["event_type"], "mining");
+    assert_eq!(recent_high[9]["status"], "open");
 
     let links = alerts_body["sankey"]["links"].as_array().unwrap();
     let link_value = |source: &str, target: &str| -> u64 {
@@ -1009,8 +1053,37 @@ async fn overview_aggregates_empty_and_populated_windows() {
     assert_eq!(status, StatusCode::OK, "{week}");
     assert_eq!(week["window"]["preset"], "7d");
     assert_eq!(week["window"]["bucket_seconds"], 86_400);
-    assert_eq!(week["alerts"]["total"], 17, "uncached 7d sees new row");
+    assert_eq!(
+        week["alerts"]["total"], 18,
+        "uncached 7d sees the new row and the two-day-old boundary row"
+    );
     assert_eq!(week["alerts"]["high"], 2);
+    let week_recent_ids: Vec<&str> = week["alerts"]["recent_high"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["alert_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        week_recent_ids,
+        vec![
+            "3000", "2000", "2001", "2002", "2003", "2004", "2005", "2006", "2007", "2008"
+        ]
+    );
+    assert!(
+        !week_recent_ids.contains(&"1999"),
+        "7d recent_high keeps its 10-row newest-first cap; the two-day-old row is included in totals but behind newer rows"
+    );
+    let week_recent_ts: Vec<DateTime<Utc>> = week["alerts"]["recent_high"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| parse_ts(&row["ts"]))
+        .collect();
+    assert!(
+        week_recent_ts.windows(2).all(|pair| pair[0] > pair[1]),
+        "7d recent_high stays newest first"
+    );
     let from = parse_ts(&week["window"]["from"]);
     let to = parse_ts(&week["window"]["to"]);
     assert_eq!(to - from, ChronoDuration::days(7));
@@ -1069,7 +1142,24 @@ async fn overview_aggregates_empty_and_populated_windows() {
     assert_eq!(status, StatusCode::OK, "{one_hour}");
     assert_eq!(one_hour["window"]["preset"], "1h");
     assert_eq!(one_hour["window"]["bucket_seconds"], 300);
-    assert_eq!(one_hour["alerts"]["total"], 17);
+    assert_eq!(
+        one_hour["alerts"]["total"], 17,
+        "1h excludes the two-day-old boundary row"
+    );
+    let hour_recent_ids: Vec<&str> = one_hour["alerts"]["recent_high"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["alert_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(hour_recent_ids.len(), 10);
+    assert_eq!(
+        hour_recent_ids,
+        vec![
+            "3000", "2000", "2001", "2002", "2003", "2004", "2005", "2006", "2007", "2008"
+        ]
+    );
+    assert!(!hour_recent_ids.contains(&"1999"));
     let from = parse_ts(&one_hour["window"]["from"]);
     let to = parse_ts(&one_hour["window"]["to"]);
     assert_eq!(to - from, ChronoDuration::hours(1));

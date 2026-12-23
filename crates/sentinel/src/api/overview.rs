@@ -48,7 +48,7 @@ use super::{ApiError, Bind, bind_all, query_timeout, rfc3339};
 
 /// Default window preset when `window` is omitted.
 const DEFAULT_WINDOW: WindowPreset = WindowPreset::H24;
-/// Number of rows in the recent high-severity event list.
+/// Number of rows in the recent alert event list.
 const RECENT_HIGH_LIMIT: u32 = 10;
 /// Number of signatures in the top-signature ranking.
 const TOP_SIGNATURE_LIMIT: u32 = 10;
@@ -128,7 +128,7 @@ pub struct AlertOverview {
     pub top_targets: Vec<TargetRankItem>,
     /// Top 10 destination ports.
     pub top_ports: Vec<PortCountItem>,
-    /// Newest high-severity alerts (`severity = 1`), up to 10.
+    /// Newest alerts in the window (any severity), up to 10.
     pub recent_high: Vec<RecentEvent>,
     /// Top attack relations for the Sankey diagram.
     pub sankey: SankeyData,
@@ -897,21 +897,18 @@ async fn load_alert_overview(
         })
         .collect();
 
-    // 8. Recent high-severity events.
-    let mut recent_conditions = conditions.clone();
-    recent_conditions.push(format!("severity = {HIGH_SEVERITY}"));
+    // 8. Recent alerts of any severity.
     let recent_sql = format!(
         "SELECT {ALERT_COLUMNS} FROM alerts{} \
          ORDER BY ts DESC, alert_id DESC, sensor_id DESC LIMIT ?",
-        where_clause(&recent_conditions)
+        where_clause(&conditions)
     );
     let mut recent_binds = binds.clone();
     recent_binds.push(Bind::U64(u64::from(RECENT_HIGH_LIMIT)));
     let recent_query = bind_all(state.store.client().query(&recent_sql), recent_binds);
-    let recent_rows = dashboard_ch(
-        "failed to query overview recent high-severity alerts",
-        async move { recent_query.fetch_all::<AlertRow>().await },
-    )
+    let recent_rows = dashboard_ch("failed to query overview recent alerts", async move {
+        recent_query.fetch_all::<AlertRow>().await
+    })
     .await?;
     let recent_high = recent_rows
         .into_iter()

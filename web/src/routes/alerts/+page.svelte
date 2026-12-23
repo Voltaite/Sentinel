@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -133,6 +133,11 @@
 	let selectedKey = $state<string | null>(null);
 	let selectedAlert = $state<AlertItem | null>(null);
 	let drawerOpen = $state(false);
+	// Element/alert that opened the drawer from the list; kept across remounts
+	// when a related row switches the selected alert so closing returns focus
+	// to the list row rather than <body>.
+	let drawerOpener: HTMLElement | null = null;
+	let drawerOriginAlertId: string | null = null;
 	let searchInput: HTMLInputElement | undefined = $state();
 	let selectAllInput: HTMLInputElement | undefined = $state();
 
@@ -262,6 +267,8 @@
 
 	function resetDrawerSelection(): void {
 		drawerOpen = false;
+		drawerOpener = null;
+		drawerOriginAlertId = null;
 		selectedKey = null;
 		selectedAlert = null;
 	}
@@ -602,6 +609,12 @@
 			alertKey(selectedAlert) === alertKey(alert) &&
 			selectedAlert.alert_id === alert.alert_id;
 		const wasOpen = drawerOpen;
+		if (!wasOpen) {
+			drawerOriginAlertId = alert.alert_id;
+			const active = typeof document !== 'undefined' ? document.activeElement : null;
+			drawerOpener =
+				active instanceof HTMLElement && active.closest('main li') ? active : null;
+		}
 		selectedKey = alertKey(alert);
 		selectedAlert = alert;
 		drawerOpen = true;
@@ -615,7 +628,25 @@
 	}
 
 	function closeDrawer(): void {
+		const opener = drawerOpener;
+		const originId = drawerOriginAlertId;
 		drawerOpen = false;
+		drawerOpener = null;
+		drawerOriginAlertId = null;
+		if (typeof document === 'undefined') return;
+		// Wait for the drawer to unmount (its modalFocus destroy may run first),
+		// then return focus to the original trigger or the matching list row.
+		void tick().then(() => {
+			if (opener && opener.isConnected && !opener.closest('[role="dialog"]')) {
+				opener.focus({ preventScroll: true });
+				return;
+			}
+			if (!originId) return;
+			const row = document.querySelector<HTMLElement>(
+				`main li button[data-alert-row-id="${CSS.escape(originId)}"]`
+			);
+			row?.focus({ preventScroll: true });
+		});
 	}
 
 	function selectAlertAt(index: number): void {
@@ -1482,6 +1513,7 @@
 							class="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-left md:grid md:items-center md:gap-3"
 							style="grid-template-columns: {gridTemplate}"
 							aria-current={selected ? 'true' : undefined}
+							data-alert-row-id={alert.alert_id}
 							onclick={() => openAlert(alert)}
 						>
 							{#if columnPrefs.time}

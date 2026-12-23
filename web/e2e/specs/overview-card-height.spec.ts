@@ -249,7 +249,7 @@ async function waitForDashboard(
 	rulesReadyText = '尚未配置规则源'
 ): Promise<void> {
 	await page.goto(`${base}${path}`);
-	const left = page.locator('section[aria-label="最近高危告警"]');
+	const left = page.locator('section[aria-label="最近告警"]');
 	const right = page.locator('section[aria-label="规则与规则源"]');
 	await expect(left).toBeVisible();
 	await expect(right).toBeVisible();
@@ -257,7 +257,7 @@ async function waitForDashboard(
 	await expect(page.getByText('待处理告警').first()).toBeVisible();
 }
 
-test('empty recent-high card matches rules height, centers its body and avoids horizontal scroll', async ({
+test('empty recent-alert card matches rules height, centers its body and avoids horizontal scroll', async ({
 	page
 }) => {
 	test.setTimeout(180_000);
@@ -268,9 +268,9 @@ test('empty recent-high card matches rules height, centers its body and avoids h
 	await mockOverviewRecentHigh(page, []);
 	await waitForDashboard(page, base, '/dashboard');
 
-	const left = page.locator('section[aria-label="最近高危告警"]');
+	const left = page.locator('section[aria-label="最近告警"]');
 	const right = page.locator('section[aria-label="规则与规则源"]');
-	await expect(left.getByText('窗口内没有高危告警')).toBeVisible();
+	await expect(left.getByText('窗口内没有告警')).toBeVisible();
 
 	for (const theme of THEMES) {
 		await ensureTheme(page, theme);
@@ -286,7 +286,7 @@ test('empty recent-high card matches rules height, centers its body and avoids h
 			const empty = await left.evaluate((section) => {
 				const card = section.getBoundingClientRect();
 				const body = Array.from(section.querySelectorAll('div')).find((element) =>
-					element.textContent?.includes('窗口内没有高危告警')
+					element.textContent?.includes('窗口内没有告警')
 				);
 				if (!body) return null;
 				const bodyRect = body.getBoundingClientRect();
@@ -322,7 +322,7 @@ test('empty recent-high card matches rules height, centers its body and avoids h
 	}
 });
 
-test('populated 7d recent-high card matches rules height and keeps the long list inside the card', async ({
+test('populated 7d recent-alert card matches rules height and keeps the long list inside the card', async ({
 	page
 }) => {
 	test.setTimeout(180_000);
@@ -334,7 +334,7 @@ test('populated 7d recent-high card matches rules height and keeps the long list
 	await mockOverviewRecentHigh(page, rows);
 	await waitForDashboard(page, base, '/dashboard?window=7d');
 
-	const left = page.locator('section[aria-label="最近高危告警"]');
+	const left = page.locator('section[aria-label="最近告警"]');
 	const right = page.locator('section[aria-label="规则与规则源"]');
 	await expect(left.locator('ul > li')).toHaveCount(rows.length);
 
@@ -375,7 +375,7 @@ test('populated 7d recent-high card matches rules height and keeps the long list
 	}
 });
 
-test('rules taller than a one-row recent-high card keep equal heights without clipping the list', async ({
+test('rules taller than a one-row recent-alert card keep equal heights without clipping the list', async ({
 	page
 }) => {
 	test.setTimeout(180_000);
@@ -387,7 +387,7 @@ test('rules taller than a one-row recent-high card keep equal heights without cl
 	await mockOverviewRecentHigh(page, rows);
 	await waitForDashboard(page, base, '/dashboard?window=7d', '通用威胁检测规则');
 
-	const left = page.locator('section[aria-label="最近高危告警"]');
+	const left = page.locator('section[aria-label="最近告警"]');
 	const right = page.locator('section[aria-label="规则与规则源"]');
 	await expect(left.locator('ul > li')).toHaveCount(rows.length);
 	await expect(right.locator('ul > li')).toHaveCount(3);

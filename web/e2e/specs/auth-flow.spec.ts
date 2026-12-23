@@ -211,7 +211,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page.getByRole('heading', { name: '流量与协议' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '应用层信号' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Top 目的端口' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近告警' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '规则与规则源' })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '传感器与采集健康' })).toBeVisible();
 	await expect(page.getByText('待处理告警').first()).toBeVisible();
@@ -280,7 +280,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	).toBeVisible();
 	await expect(
 		filterBar.getByText(
-			'筛选视图仅展示可筛选的告警模块；全局流量、应用层信号、Top 目的端口与最近高危模块在总览中查看，清除筛选后回到总览。'
+			'筛选视图仅展示可筛选的告警模块；全局流量、应用层信号、Top 目的端口与最近告警模块在总览中查看，清除筛选后回到总览。'
 		)
 	).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
@@ -490,8 +490,8 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 
 	await resetToOverview();
 
-	// Recent high-severity alert rows deep-link to /alerts?...&alert_id=... and open the drawer.
-	const recentSection = page.locator('section[aria-label="最近高危告警"]');
+	// Recent alert rows (any severity) deep-link to /alerts?...&alert_id=... and open the drawer.
+	const recentSection = page.locator('section[aria-label="最近告警"]');
 	await recentSection
 		.locator('button')
 		.filter({ hasText: HIGH_ALERT.signatureZh })

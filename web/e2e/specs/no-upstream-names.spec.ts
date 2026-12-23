@@ -416,7 +416,7 @@ test('customer pages hide upstream and open-source component names outside /abou
 	await expect(rulesCard.getByText('通用威胁检测规则')).toBeVisible();
 	await expect(page.getByText('正在加载总览…')).toHaveCount(0);
 	await expectNoLegacyRawAttributes(page, '/dashboard');
-	await expectNoUpstreamNames(page, '/dashboard', '最近高危告警');
+	await expectNoUpstreamNames(page, '/dashboard', '最近告警');
 	await expectFooterCompliance(page);
 
 	// --- Alerts list, drawer, extended fields and raw alert record ---

@@ -35,7 +35,7 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	await expect(page.getByText('开放模式 · 匿名')).toBeVisible();
 	await expect(page.getByText('待处理告警').first()).toBeVisible();
 	await expect(page.getByRole('heading', { name: '告警趋势' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近告警' })).toBeVisible();
 
 	// Anonymous visitors can drill into the filtered view and reset back.
 	const overviewEventTypes = page.locator('section[aria-label="事件类型分布"]');
@@ -69,7 +69,7 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	expect(openReset.status()).toBe(200);
 	await expect.poll(() => new URL(page.url()).search).toBe('');
 	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近告警' })).toBeVisible();
 
 	// Alert triage is operable without a login.
 	await clickNav(page, '告警处置');
@@ -104,7 +104,7 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	await expect(page).toHaveURL(/\/dashboard$/);
 	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '事件类型分布' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: '最近告警' })).toBeVisible();
 	await expect(page.getByText('待处理告警').first()).toBeVisible();
 
 	// Settings page loads and PATCH + apply work in open mode (anonymous admin).
