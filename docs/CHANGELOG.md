@@ -100,7 +100,7 @@
 - 根因：三份 Suricata 配置（AF_PACKET/AF_XDP 模板与回放内嵌 `replay.yaml`）的 eve-log 为裸 `- tls`，无 `extended: yes`，也没有 `app-layer.protocols.tls` 的 ja3/ja4 开关；线上 EVE TLS 事件因此只有基础证书字段、无证书流一直为 `tls:{}`，缺 SNI/version/fingerprint/serial/notbefore/notafter 与 JA3/JA3S/JA4（SAN 本来在裸 `- tls` 就输出）。
 - 修复：三份配置改为 `- tls` 并设置 `extended: yes`，同时新增 `app-layer.protocols.tls` 的 `enabled`/`ja3-fingerprints`/`ja4-fingerprints`；`sentinel-eve` 的 `Tls` 新增 `subjectaltname`（兼容字符串数组与单个字符串，缺失/`null` 为空列表），`tls_row` 映射到 `subject_alt_names`；`fixtures/eve/tls.jsonl` 增加 `"tls":{}`、basic 与 extended 样例；补充模型/入库/渲染/回放断言；Web 流事件空 SNI 显示改为 `—`。
 - 影响与上线要求：已有部署需重新 render/apply Suricata 配置并重启 Suricata 后，新事件才输出扩展字段；历史 ClickHouse 数据不回填。
-- 验证结果：`cargo fmt --check` 通过；`cargo test -p sentinel-eve` 通过；`cargo test -p sentinel --lib` 609 passed（既有 backup 环境用例跳过）；`settings_management` 测试通过；web `pnpm lint`/`pnpm check`/`pnpm test` 通过；隔离测试目录渲染 `suricata -T` 与离线 pcap 验证通过，临时目录已清理。
+- 验证结果（rebase 到 #29 合并后的 main）：`scripts/ci.sh fmt clippy openapi replay web e2e embed` 与真实 ClickHouse 的 `clickhouse` 阶段全部通过；Vitest **67 个测试文件 / 881 个用例**全部通过（新增 `format.test.ts` 2 个用例）；Playwright E2E **22 个 spec / 92 passed**；svelte-check 0 errors / 0 warnings；`cargo test -p sentinel-eve` 9 unit + 13 integration + 1 doctest 通过；`cargo test -p sentinel` 按既有约定跳过两条测试机 `/var/lib/sentinel` 既有环境失败用例，`sentinel` lib 609 passed / 3 ignored / 1 filtered、`settings_management` 54 passed、`api_surface` 9 passed / 1 ignored / 1 filtered；真实 ClickHouse 的 `clickhouse_migrate` 6 passed、ignored `overview_aggregates_empty_and_populated_windows` 1 passed；隔离渲染三份配置 `suricata -T` 均通过，临时目录已清理。
 
 ### 规则签名中文显示与原文可查（2026-12-23）
 

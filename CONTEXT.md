@@ -4096,3 +4096,15 @@
   `subject_alt_names`；非字符串数组元素按 fail-closed 解析失败。
 - **已知未覆盖**：`session_resumed` 未建模；API/前端尚未暴露 `ja3s`、`fingerprint`、
   `subject_alt_names`。
+- **合并 #29 后门禁（2026-12-23）**：`scripts/ci.sh fmt clippy openapi replay web e2e embed` 与
+  真实 ClickHouse 的 `clickhouse` 阶段全部通过；Vitest **67 个测试文件 / 881 个用例**
+  全部通过（新增 `web/src/lib/traffic/format.test.ts` 2 个用例）；Playwright E2E
+  **22 个 spec / 92 passed**；svelte-check 0 errors / 0 warnings；`cargo test -p sentinel-eve`
+  9 unit + 13 integration + 1 doctest 通过；`cargo test -p sentinel` 按既有约定跳过两条
+  测试机 `/var/lib/sentinel` 环境失败用例
+  （`backup::tests::force_cleanup_guard_rejects_dangerous_directories`、
+  `api_surface` 的 `reads_are_open_to_every_role_and_settings_are_admin_only`）：
+  `sentinel` lib 609 passed / 3 ignored / 1 filtered、`settings_management` 54 passed、
+  `api_surface` 9 passed / 1 ignored / 1 filtered；真实 ClickHouse 的
+  `clickhouse_migrate` 6 passed 与 ignored `overview_aggregates_empty_and_populated_windows`
+  1 passed；隔离渲染 AF_PACKET/AF_XDP/`replay.yaml` 三份配置 `suricata -T` 均通过。
