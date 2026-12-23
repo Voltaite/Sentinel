@@ -35,7 +35,7 @@
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">syslog 测试发送</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				使用当前已应用配置的 syslog 参数向收集端发送一条测试消息（不依赖草稿）。
+				使用当前生效的 syslog 配置参数向收集端发送一条测试消息（不受未保存修改影响）。
 			</p>
 		</div>
 		<button

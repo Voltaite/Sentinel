@@ -34,6 +34,9 @@
 	// Ignore scroll events right after opening so a focus/click that brings an
 	// off-screen trigger into view does not dismiss the tooltip it just opened.
 	const SCROLL_DISMISS_GUARD_MS = 100;
+	// A closing modal can move the trigger back under a stationary pointer and
+	// fire pointerenter right after Escape; keep the dismissed hint closed.
+	const HOVER_REOPEN_GUARD_MS = 250;
 
 	const TRIGGER_BASE_CLASS =
 		'inline-flex h-6 w-6 shrink-0 items-center justify-center border-0 bg-transparent p-0 transition-colors motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-offset-2';
@@ -50,6 +53,7 @@
 	let position = $state<InfoHintPosition | null>(null);
 	let restoringFocus = false;
 	let openedAt = 0;
+	let hoverReopenBlockedUntil = 0;
 
 	let hasContent = $derived(
 		typeof text === 'string' ? text.trim().length > 0 : text != null
@@ -112,6 +116,7 @@
 	}
 
 	function handlePointerEnter(): void {
+		if (performance.now() < hoverReopenBlockedUntil) return;
 		if (!pinned) showHint();
 	}
 
@@ -144,7 +149,13 @@
 
 	function handleWindowKeydown(event: KeyboardEvent): void {
 		if (!open || event.isComposing || event.key !== 'Escape') return;
-		if (event.defaultPrevented) return;
+		if (event.defaultPrevented) {
+			// Another surface (for example a confirmation dialog) already claimed this
+			// Escape; collapse the tooltip without preventing or stopping the event.
+			hoverReopenBlockedUntil = performance.now() + HOVER_REOPEN_GUARD_MS;
+			closeHint(false);
+			return;
+		}
 		const active = document.activeElement;
 		const focusOnTrigger = triggerEl !== null && (active === triggerEl || triggerEl.contains(active));
 		const focusInRoot =
@@ -158,6 +169,7 @@
 		}
 		// Focus is elsewhere (dialog, drawer, search overlay): collapse without
 		// claiming Escape, so the outer surface still handles it.
+		hoverReopenBlockedUntil = performance.now() + HOVER_REOPEN_GUARD_MS;
 		closeHint(false);
 	}
 

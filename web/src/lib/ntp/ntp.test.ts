@@ -521,16 +521,16 @@ describe('describeNtpError', () => {
 		expect(describeNtpError(new TypeError('Failed to fetch'))).not.toContain('后端');
 	});
 
-	it('maps 409 draft pending, 429 cooldown and 503 helper failures', () => {
+	it('maps 409 pending changes, 429 cooldown and 503 helper failures', () => {
 		expect(
 			describeNtpError(
 				new ApiError(
 					409,
 					'conflict',
-					'pending settings draft must be applied before pushing NTP configuration to the host'
+					'pending settings changes must be applied before pushing NTP configuration to the host'
 				)
 			)
-		).toContain('请先保存并应用配置草稿');
+		).toContain('存在尚未保存生效的配置更改');
 		expect(
 			describeNtpError(
 				new ApiError(

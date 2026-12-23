@@ -700,7 +700,7 @@
 						onclick={resetChanges}
 						disabled={controlsDisabled}
 					>
-						放弃草稿并加载最新配置
+						放弃更改并加载最新配置
 					</button>
 				</div>
 			{/if}
@@ -864,7 +864,7 @@
 						onclick={resetChanges}
 						disabled={controlsDisabled || !dirty}
 					>
-						{staleDirty ? '放弃草稿并加载最新配置' : '重置更改'}
+						{staleDirty ? '放弃更改并加载最新配置' : '重置更改'}
 					</button>
 				</div>
 			</form>
@@ -884,7 +884,7 @@
 		<div class="dialog-panel w-full max-w-[440px] p-4">
 			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认替换整份替换项</h3>
 			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-				已暂存整份替换（导入/回滚/重新生成），继续修改字段将替换该整份替换项，是否继续？
+				已暂存整份替换（导入/重新生成），继续修改字段将替换该整份替换项，是否继续？
 			</p>
 			<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 				<button

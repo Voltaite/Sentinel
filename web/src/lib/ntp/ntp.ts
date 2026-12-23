@@ -469,8 +469,8 @@ function translateStatusPart(part: string): string {
 	if (/^cannot parse chrony reference time$/i.test(trimmed)) {
 		return '无法解析主机时间同步服务的参考时间。';
 	}
-	if (/^pending settings draft must be applied/i.test(trimmed)) {
-		return '请先保存并应用配置草稿，再下发 NTP 配置到主机。';
+	if (/^pending settings (?:draft|changes) must be applied/i.test(trimmed)) {
+		return '存在尚未保存生效的配置更改，请先保存配置后再下发 NTP 配置到主机。';
 	}
 	if (/^service control failed$/i.test(trimmed)) {
 		return '主机服务控制操作失败。';
@@ -614,8 +614,8 @@ export function translateNtpControlError(message: string): string {
 			? `主机返回的 NTP 状态数据无效：${detail}`
 			: '主机返回的 NTP 状态数据无效，请稍后重试。';
 	}
-	if (/^pending settings draft must be applied/i.test(raw)) {
-		return '请先保存并应用配置草稿，再下发 NTP 配置到主机。';
+	if (/^pending settings (?:draft|changes) must be applied/i.test(raw)) {
+		return '存在尚未保存生效的配置更改，请先保存配置后再下发 NTP 配置到主机。';
 	}
 	if (/^service control failed$/i.test(raw)) return '主机服务控制操作失败。';
 	return `主机 NTP 控制失败：${cleanHostDetail(raw) ?? '请稍后重试或联系管理员'}`;
@@ -715,8 +715,8 @@ export function describeNtpError(error: unknown): string {
 		}
 		if (error.status === 409) {
 			const detail = (error.detail || error.message || '').trim();
-			if (/pending settings draft must be applied/i.test(detail)) {
-				return '请先保存并应用配置草稿：当前配置草稿尚未应用，无法下发 NTP 配置到主机。';
+			if (/pending settings (?:draft|changes) must be applied/i.test(detail)) {
+				return '存在尚未保存生效的配置更改：请先通过顶栏保存应用配置，再下发 NTP 配置到主机。';
 			}
 			if (/service control is busy/i.test(detail)) {
 				return '服务控制通道正忙（另一项服务操作正在进行），请稍后重试。';

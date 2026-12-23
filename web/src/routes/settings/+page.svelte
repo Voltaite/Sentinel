@@ -2,25 +2,16 @@
 	import { resolve } from '$app/paths';
 	import { onMount, tick, untrack } from 'svelte';
 
-	import {
-		getSettings,
-		listSettingsVersions,
-		type SettingsApplyResult,
-		type SettingsSummary,
-		type SettingsVersionItem
-	} from '$lib/api/client';
+	import { getSettings, type SettingsSummary } from '$lib/api/client';
 	import { sessionStore } from '$lib/auth/session';
 	import NtpPanel from '$lib/components/settings/NtpPanel.svelte';
 	import ServiceControlPanel from '$lib/components/settings/ServiceControlPanel.svelte';
-	import SettingsApplyResultPanel from '$lib/components/settings/SettingsApplyResultPanel.svelte';
 	import SettingsAuditPanel from '$lib/components/settings/SettingsAuditPanel.svelte';
-	import SettingsDiff from '$lib/components/settings/SettingsDiff.svelte';
 	import SettingsForm from '$lib/components/settings/SettingsForm.svelte';
 	import SettingsSyslogTestPanel from '$lib/components/settings/SettingsSyslogTestPanel.svelte';
 	import SettingsTokensPanel from '$lib/components/settings/SettingsTokensPanel.svelte';
 	import SettingsTransferPanel from '$lib/components/settings/SettingsTransferPanel.svelte';
 	import SettingsUsersPanel from '$lib/components/settings/SettingsUsersPanel.svelte';
-	import SettingsVersionsPanel from '$lib/components/settings/SettingsVersionsPanel.svelte';
 	import {
 		clearConfigFieldGroup,
 		clearLocate,
@@ -34,15 +25,12 @@
 	import { settingKeyLabel } from '$lib/settings/labels';
 	import { canAccessSettings, settingsAccessMessage, settingsErrorMessage } from '$lib/settings/model';
 	import { dialogFocus } from '$lib/ui/dialog';
-	import { formatTimestamp } from '$lib/utils/format';
 
-	type TabId = 'config' | 'ntp' | 'apply' | 'transfer' | 'users' | 'audit' | 'tokens';
-	type RegenerateSource = 'drift' | 'apply';
+	type TabId = 'config' | 'ntp' | 'transfer' | 'users' | 'audit' | 'tokens';
 
 	const TABS: { id: TabId; label: string }[] = [
 		{ id: 'config', label: '配置编辑' },
 		{ id: 'ntp', label: '时间同步' },
-		{ id: 'apply', label: '应用与版本' },
 		{ id: 'transfer', label: '导入导出' },
 		{ id: 'users', label: '用户' },
 		{ id: 'audit', label: '审计日志' },
@@ -50,31 +38,24 @@
 	];
 
 	let settings = $state<SettingsSummary | null>(null);
-	let versions = $state<SettingsVersionItem[]>([]);
-	let versionsLoading = $state(false);
-	let versionsError = $state<string | null>(null);
-	let versionsLimit = $state(50);
 
 	let loading = $state(true);
 	let refreshing = $state(false);
 	let loadError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
 	let actionNotice = $state<string | null>(null);
-	let applyResult = $state<SettingsApplyResult | null>(null);
-	let rollbackNotice = $state<string | null>(null);
 
 	let formKey = $state(0);
 	let formStale = $state(false);
 	let tokenBusy = $state(false);
 	let userBusy = $state(false);
 	let ntpStatusRefreshKey = $state(0);
-	let regenerateDialog = $state<RegenerateSource | null>(null);
+	let regenerateDialog = $state(false);
 	let activeTab = $state<TabId>('config');
 
 	let alive = true;
 	let loadStarted = false;
 	let requestId = 0;
-	let versionsRequestId = 0;
 
 	let canAccess = $derived(canAccessSettings($sessionStore.user));
 	let accessMessage = $derived(settingsAccessMessage($sessionStore.user));
@@ -102,7 +83,6 @@
 		return () => {
 			alive = false;
 			requestId += 1;
-			versionsRequestId += 1;
 		};
 	});
 
@@ -130,84 +110,39 @@
 		bumpNtpStatusRefresh();
 	});
 
-	$effect(() => {
-		const result = pendingState.summary?.applyResult ?? null;
-		if (!result) return;
-		applyResult = result;
-		rollbackNotice =
-			result.source_version != null
-				? `已回滚到版本 v${result.source_version} 并生成新版本 v${result.version}；回滚只恢复非敏感配置，已保存的密钥值保留当前，不随版本恢复。`
-				: null;
-	});
-
-	async function loadVersions(limit = versionsLimit): Promise<void> {
-		const ticket = ++versionsRequestId;
-		versionsLoading = true;
-		try {
-			const result = await listSettingsVersions({ limit });
-			if (!alive || ticket !== versionsRequestId) return;
-			versions = result.items;
-			versionsError = null;
-		} catch (error) {
-			if (!alive || ticket !== versionsRequestId) return;
-			versionsError = settingsErrorMessage(error, 'versions');
-		} finally {
-			if (alive && ticket === versionsRequestId) versionsLoading = false;
-		}
-	}
-
 	async function loadAll(initial = false): Promise<boolean> {
 		if (!canAccess) return false;
 		const current = ++requestId;
-		const versionsTicket = ++versionsRequestId;
-		const limitSnapshot = versionsLimit;
 		if (initial) {
 			loading = true;
 			loadError = null;
 		} else {
 			refreshing = true;
 		}
-		versionsLoading = true;
 
-		const [settingsOutcome, versionsOutcome] = await Promise.allSettled([
-			getSettings(),
-			listSettingsVersions({ limit: limitSnapshot })
-		]);
-		if (!alive) return false;
-
-		const settingsCurrent = current === requestId;
-		const versionsCurrent = versionsTicket === versionsRequestId;
 		let settingsOk = false;
-
-		if (settingsCurrent) {
-			if (settingsOutcome.status === 'fulfilled') {
-				settings = settingsOutcome.value;
-				loadError = null;
-				actionError = null;
-				settingsOk = true;
+		try {
+			const result = await getSettings();
+			if (!alive || current !== requestId) return false;
+			settings = result;
+			loadError = null;
+			actionError = null;
+			settingsOk = true;
+		} catch (reason) {
+			if (!alive || current !== requestId) return false;
+			const message = settingsErrorMessage(reason, 'load');
+			if (!settings || initial) {
+				settings = null;
+				loadError = message;
 			} else {
-				const message = settingsErrorMessage(settingsOutcome.reason, 'load');
-				if (!settings || initial) {
-					settings = null;
-					loadError = message;
-				} else {
-					actionError = `刷新配置失败：${message}`;
-				}
+				actionError = `刷新配置失败：${message}`;
 			}
-			loading = false;
-			refreshing = false;
-		}
-
-		if (versionsCurrent) {
-			if (versionsOutcome.status === 'fulfilled') {
-				versions = versionsOutcome.value.items;
-				versionsError = null;
-			} else {
-				versionsError = settingsErrorMessage(versionsOutcome.reason, 'versions');
+		} finally {
+			if (alive && current === requestId) {
+				loading = false;
+				refreshing = false;
 			}
-			versionsLoading = false;
 		}
-
 		return settingsOk;
 	}
 
@@ -224,7 +159,7 @@
 		} else {
 			formStale = true;
 			actionNotice =
-				'已刷新服务器配置，但表单保留了待保存更改（基于刷新前的快照）；点击顶栏保存、重置更改或“放弃草稿并加载最新配置”后表单会同步最新配置。';
+				'已刷新服务器配置，但表单保留了待保存更改（基于刷新前的配置）；点击顶栏保存、重置更改或“放弃更改并加载最新配置”后表单会同步最新配置。';
 		}
 	}
 
@@ -248,20 +183,6 @@
 		formKey += 1;
 		formStale = false;
 		actionNotice = null;
-	}
-
-	function refreshVersions(): void {
-		void loadVersions();
-	}
-
-	function handleVersionsLimitChange(limit: number): void {
-		if (numberInvalid(limit)) return;
-		versionsLimit = limit;
-		void loadVersions(limit);
-	}
-
-	function numberInvalid(value: number): boolean {
-		return !Number.isFinite(value) || value < 1 || value > 500;
 	}
 
 	function setTokenBusy(value: boolean): void {
@@ -290,7 +211,7 @@
 			if (pendingState.items.some((item) => item.key === 'settings:config')) {
 				formStale = true;
 				actionNotice =
-					'已刷新服务器配置，但表单保留了待保存更改（基于刷新前的快照）；点击顶栏保存、重置更改或“放弃草稿并加载最新配置”后表单会同步最新配置。';
+					'已刷新服务器配置，但表单保留了待保存更改（基于刷新前的配置）；点击顶栏保存、重置更改或“放弃更改并加载最新配置”后表单会同步最新配置。';
 			} else {
 				formStale = false;
 				formKey += 1;
@@ -317,31 +238,27 @@
 		}
 	}
 
-	function requestRegenerate(source: RegenerateSource): void {
+	function requestRegenerate(): void {
 		if (!canAccess || saving) return;
-		regenerateDialog = source;
+		regenerateDialog = true;
 	}
 
 	function cancelRegenerate(): void {
 		if (saving) return;
-		regenerateDialog = null;
+		regenerateDialog = false;
 	}
 
 	function confirmRegenerate(): void {
-		const source = regenerateDialog;
-		if (!source || saving) return;
+		if (!regenerateDialog || saving) return;
 		try {
 			stageConfigReplace({
 				kind: 'regenerate',
-				target:
-					source === 'drift'
-						? { tab: 'apply', anchor: 'settings-drift' }
-						: { tab: 'apply' }
+				target: { tab: 'config', anchor: 'settings-drift' }
 			});
 		} catch {
 			return;
 		}
-		regenerateDialog = null;
+		regenerateDialog = false;
 	}
 
 	let handledLocateNonce = 0;
@@ -431,18 +348,18 @@
 	<title>系统设置 · Sentinel</title>
 </svelte:head>
 
-<div class="space-y-4">
+<div class="space-y-4" data-testid="settings-page">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
 			<h1 class="text-xl leading-7 font-semibold text-ink">系统设置</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				配置编辑、NTP 时间同步、应用与回滚、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
+				配置编辑、NTP 时间同步、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			<span
 				class="badge border-line bg-sunken text-ink-3"
-				title="系统配置与版本记录"
+				title="系统配置"
 			>
 				配置数据
 			</span>
@@ -524,38 +441,32 @@
 			</div>
 		{:else if settings}
 			<!-- Summary -->
-			<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-				<div class="panel min-w-0 p-3">
-					<p class="text-[12px] leading-[17px] text-ink-3">已应用版本</p>
-					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
-						{settings.applied_version != null ? `v${settings.applied_version}` : '尚未应用'}
-					</p>
-					<p class="mt-1 break-words text-[11px] text-ink-3">
-						最近应用：{#if settings.last_applied_at}<span class="num">{formatTimestamp(settings.last_applied_at)}</span>{:else}—{/if}
-					</p>
-				</div>
-				<div
-					class="panel min-w-0 p-3 {settings.draft_pending ? 'border-warn-line' : ''}"
-				>
-					<p class="text-[12px] leading-[17px] text-ink-3">草稿状态</p>
-					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
-						{settings.draft_pending ? '草稿待应用' : '与已应用版本一致'}
-					</p>
-					<p class="mt-1 text-[11px] text-ink-3">
-						{settings.draft_pending ? '请通过顶栏保存统一应用' : '与已应用版本一致'}
-					</p>
-				</div>
-				<div
+			<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+				<section
 					class="panel min-w-0 p-3 {settings.drift ? 'border-danger-line' : ''}"
+					data-anchor="settings-drift"
 				>
-					<p class="text-[12px] leading-[17px] text-ink-3">生成文件状态</p>
-					<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
-						{settings.drift ? `检测到 ${driftFiles.length} 个生成文件不一致` : '生成文件一致'}
-					</p>
-					<p class="mt-1 text-[11px] text-ink-3">
-						已跟踪 {settings.drift_files.length} 个生成文件
-					</p>
-				</div>
+					<div class="flex flex-wrap items-start justify-between gap-2">
+						<div class="min-w-0">
+							<p class="text-[12px] leading-[17px] text-ink-3">生成文件状态</p>
+							<p class="num mt-1 text-[20px] leading-7 font-semibold text-ink">
+								{settings.drift ? `检测到 ${driftFiles.length} 个生成文件不一致` : '生成文件一致'}
+							</p>
+							<p class="mt-1 text-[11px] text-ink-3">
+								已跟踪 {settings.drift_files.length} 个生成文件
+							</p>
+						</div>
+						<button
+							type="button"
+							class="btn btn-md btn-secondary shrink-0"
+							onclick={requestRegenerate}
+							disabled={saving}
+							title="按当前配置重新生成生成文件，用于修复生成文件不一致"
+						>
+							重新生成配置文件
+						</button>
+					</div>
+				</section>
 				<div
 					class="panel min-w-0 p-3 {settings.needs_restart.length > 0 ? 'border-warn-line' : ''}"
 				>
@@ -582,23 +493,12 @@
 			{#if settings.drift}
 				<section
 					class="min-w-0 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[13px] text-danger"
-					data-anchor="settings-drift"
 				>
-					<div class="flex flex-wrap items-start justify-between gap-2">
-						<div class="min-w-0">
-							<h2 class="text-[13px] leading-[18px] font-semibold">生成文件不一致：磁盘文件与已应用版本的记录不符</h2>
-							<p class="mt-1 text-[12px] leading-snug">
-								可能是生成文件被手工修改或丢失。可一键重新生成：将加入待保存队列，点击顶栏保存后按当前配置重写全部生成文件并记录新版本。
-							</p>
-						</div>
-						<button
-							type="button"
-							class="btn btn-md btn-danger-solid shrink-0"
-							onclick={() => requestRegenerate('drift')}
-							disabled={saving}
-						>
-							重新生成并修复
-						</button>
+					<div class="min-w-0">
+						<h2 class="text-[13px] leading-[18px] font-semibold">生成文件与已保存配置的记录不一致</h2>
+						<p class="mt-1 text-[12px] leading-snug">
+							可能是生成文件被手工修改或丢失。可点击「重新生成配置文件」：将加入待保存队列，点击顶栏保存后按当前配置重写全部生成文件。
+						</p>
 					</div>
 					<ul class="mt-2 space-y-1.5">
 						{#each settings.drift_files as file (file.path)}
@@ -620,33 +520,6 @@
 						{/each}
 					</ul>
 				</section>
-			{/if}
-
-			{#if settings.draft_pending}
-				<section class="min-w-0 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg p-3 text-[13px] text-warn">
-					<div class="flex flex-wrap items-start justify-between gap-2">
-						<div class="min-w-0">
-							<h2 class="text-[13px] leading-[18px] font-semibold">草稿与已应用版本不同，尚未生效</h2>
-							<p class="mt-1 text-[12px] leading-snug">
-								存在尚未应用的配置草稿；请通过顶栏保存统一应用（若待保存队列为空，说明是此前保存的历史草稿）。
-							</p>
-						</div>
-					</div>
-				</section>
-			{/if}
-
-			<SettingsDiff
-				diff={settings.diff}
-				title="草稿与已应用版本差异（保存、导入或回滚后会刷新）"
-				emptyText="暂无配置差异。"
-			/>
-
-			{#if applyResult}
-				<SettingsApplyResultPanel
-					result={applyResult}
-					title="最近一次应用/回滚结果"
-					{rollbackNotice}
-				/>
 			{/if}
 
 			<div
@@ -688,7 +561,7 @@
 							role="status"
 						>
 							<span class="min-w-0 break-words">
-								当前表单仍基于刷新前的旧快照（已保留你的待保存更改）；点击顶栏保存、重置更改或“放弃草稿并加载最新配置”后会同步最新配置。
+								当前表单仍基于刷新前的旧配置（已保留你的待保存更改）；点击顶栏保存、重置更改或“放弃更改并加载最新配置”后会同步最新配置。
 							</span>
 							<button
 								type="button"
@@ -696,7 +569,7 @@
 								onclick={reloadLatestForm}
 								disabled={busy}
 							>
-								放弃草稿并加载最新配置
+								放弃更改并加载最新配置
 							</button>
 						</div>
 					{/if}
@@ -722,54 +595,6 @@
 						{settings}
 						disabled={busy}
 						statusRefreshKey={ntpStatusRefreshKey}
-					/>
-				</div>
-			{:else if activeTab === 'apply'}
-				<div
-					id="settings-panel-apply"
-					role="tabpanel"
-					aria-labelledby="settings-tab-apply"
-					class="min-w-0 space-y-4"
-				>
-					<section class="panel min-w-0 p-3">
-						<header class="flex flex-wrap items-start justify-between gap-2">
-							<div class="min-w-0">
-								<h2 class="text-[13px] leading-[18px] font-semibold text-ink">应用与重新生成</h2>
-								<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-									通过顶栏保存会统一校验并应用暂存更改、生成文件、记录新版本并激活热更新项；失败时保留上一版本并记录被拒绝的版本。
-								</p>
-							</div>
-							<div class="flex flex-wrap items-center gap-2">
-								<button
-									type="button"
-									class="btn btn-md btn-secondary"
-									onclick={() => requestRegenerate('apply')}
-									disabled={saving}
-									title="即使无草稿变更也重新生成生成文件，用于修复生成文件不一致"
-								>
-									重新生成文件
-								</button>
-							</div>
-						</header>
-						<p class="mt-2 text-[12px] leading-snug text-ink-3">
-							重新生成会按当前配置重写全部生成文件，并记录一个新版本；用于修复磁盘生成文件被手工修改或丢失的情况。点击后会加入待保存队列，由顶栏保存统一执行。
-						</p>
-						{#if settings.needs_restart.length > 0}
-							<p class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
-								当前仍需重启 Sentinel 服务才能生效的配置项：{settings.needs_restart.map(settingKeyLabel).join('、')}
-							</p>
-						{/if}
-					</section>
-
-					<SettingsVersionsPanel
-						{versions}
-						loading={versionsLoading}
-						error={versionsError}
-						canManage={canAccess}
-						limit={versionsLimit}
-						{busy}
-						onRefresh={refreshVersions}
-						onLimitChange={handleVersionsLimitChange}
 					/>
 				</div>
 			{:else if activeTab === 'transfer'}
@@ -836,7 +661,7 @@
 			<div class="dialog-panel w-full max-w-[440px] p-4">
 				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认重新生成配置文件</h3>
 				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-					确认后将加入待保存队列，点击顶栏保存后按当前配置重新生成全部生成文件并修复漂移并生成新版本；将整份替换当前配置。
+					确认后将加入待保存队列，点击顶栏保存后按当前配置重新生成全部生成文件并修复不一致；将整份替换当前配置。
 				</p>
 				{#if regenerateReplacesStaged}
 					<p

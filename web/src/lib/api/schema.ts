@@ -768,7 +768,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Current configuration summary, desired/applied state and drift. */
+        /** Current configuration summary, desired state and drift. */
         get: operations["get_settings"];
         /** Alias of PATCH for clients that send the whole editable document (PLAN §7.4). */
         put: operations["replace_settings"];
@@ -789,7 +789,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Validate desired state, generate runtime files, record a version and apply. */
+        /** Validate desired state, generate runtime files and apply it. */
         post: operations["apply_settings"];
         delete?: never;
         options?: never;
@@ -831,23 +831,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/settings/rollback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Restore desired state from an applied/superseded version and apply it. */
-        post: operations["rollback_settings"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/settings/syslog/test": {
         parameters: {
             query?: never;
@@ -865,40 +848,6 @@ export interface paths {
          *     service. The outcome (success or failure) is written to `audit_log`.
          */
         post: operations["test_syslog"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/settings/versions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Recent configuration versions, newest first. */
-        get: operations["list_settings_versions"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/settings/versions/{version}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** One configuration version with its non-secret snapshot and diff. */
-        get: operations["get_settings_version"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3660,36 +3609,20 @@ export interface components {
             /** @description The signed-in user. */
             user: components["schemas"]["MeResponse"];
         };
-        /** @description `POST /api/v1/settings/apply` (and rollback/import) response. */
+        /** @description `POST /api/v1/settings/apply` (and `/import`) response. */
         SettingsApplyResponse: {
             /** @description Config keys applied to live runtime components. */
             applied_runtime: string[];
-            /** @description Diff against the previous applied configuration. */
-            diff: string;
-            /** @description Whether desired still differs from the applied version. */
-            draft_pending: boolean;
             /** @description Drift state after apply (normally false). */
             drift: boolean;
             /** @description Per-file drift detail after apply. */
             drift_files: components["schemas"]["SettingsFileState"][];
-            /** @description Generated files written by this version. */
+            /** @description Generated files written by this apply. */
             files: components["schemas"]["SettingsFileHash"][];
             /** @description Human readable summary. */
             message: string;
             /** @description Config keys whose change still needs a restart. */
             needs_restart: string[];
-            /**
-             * Format: int64
-             * @description Version restored by a rollback; `null` for apply/import.
-             */
-            source_version?: number | null;
-            /** @description `applied`. */
-            status: string;
-            /**
-             * Format: int64
-             * @description New version number.
-             */
-            version: number;
         };
         /** @description `GET /api/v1/settings/export` response. */
         SettingsExportResponse: {
@@ -3701,20 +3634,15 @@ export interface components {
             format: string;
             /** @description Secret key names that were configured (values are never exported). */
             secrets_configured: string[];
-            /**
-             * Format: int64
-             * @description Applied version whose snapshot was exported, when one exists.
-             */
-            version?: number | null;
         };
-        /** @description One generated file hash recorded by an applied version. */
+        /** @description One generated file hash recorded by an apply. */
         SettingsFileHash: {
             /** @description Absolute path of the generated file. */
             path: string;
             /** @description Lower-case hex SHA-256. */
             sha256: string;
         };
-        /** @description One generated file tracked by the last applied version and its drift. */
+        /** @description One generated file tracked by the last applied configuration and its drift. */
         SettingsFileState: {
             /** @description Current SHA-256 on disk, `null` when the file is missing. */
             actual_sha256?: string | null;
@@ -3722,7 +3650,7 @@ export interface components {
             drift: boolean;
             /** @description Whether the file exists on disk. */
             exists: boolean;
-            /** @description SHA-256 recorded when the version was applied. */
+            /** @description SHA-256 recorded when the configuration was applied. */
             expected_sha256: string;
             /** @description Absolute path of the generated file. */
             path: string;
@@ -3746,6 +3674,22 @@ export interface components {
             secrets?: {
                 [key: string]: string;
             };
+        };
+        /** @description Latest applied, rejected or superseded configuration attempt. */
+        SettingsLastApply: {
+            /** @description When this attempt was recorded, RFC 3339. */
+            at: string;
+            /** @description Generated files written by this attempt. */
+            files: components["schemas"]["SettingsFileHash"][];
+            /** @description Apply summary or rejection reason. */
+            message?: string | null;
+            /** @description `applied`, `rejected` or `superseded`. */
+            status: string;
+            /**
+             * Format: int64
+             * @description Internal row version number used to verify an apply result.
+             */
+            version: number;
         };
         /** @description Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`. */
         SettingsPatch: {
@@ -4080,7 +4024,7 @@ export interface components {
         SettingsResponse: {
             /**
              * Format: int64
-             * @description Latest applied configuration version.
+             * @description Internal applied version number, used to verify save results.
              */
             applied_version?: number | null;
             /** @description Whether `/api/v1` requires a credential. */
@@ -4108,10 +4052,6 @@ export interface components {
              * @description AF_PACKET threads.
              */
             capture_threads: number;
-            /** @description Diff between the latest applied snapshot and the desired state. */
-            diff: string;
-            /** @description Whether the desired state differs from the latest applied version. */
-            draft_pending: boolean;
             /** @description Whether any generated file drifted from its applied hash. */
             drift: boolean;
             /** @description Per-file drift detail. */
@@ -4139,8 +4079,7 @@ export interface components {
              * @description Ingest queue capacity in rows.
              */
             ingest_queue_capacity: number;
-            /** @description When the last version was applied, RFC 3339. */
-            last_applied_at?: string | null;
+            last_apply?: components["schemas"]["SettingsLastApply"] | null;
             /** @description Config keys whose applied change needs a process restart. */
             needs_restart: string[];
             /** @description How to apply an edit. */
@@ -4293,14 +4232,6 @@ export interface components {
             /** @description Client key path, if configured. */
             syslog_tls_key?: string | null;
         };
-        /** @description `POST /api/v1/settings/rollback` body. */
-        SettingsRollbackRequest: {
-            /**
-             * Format: int64
-             * @description Version to restore as desired state and apply as a new version.
-             */
-            version: number;
-        };
         /** @description One rule source in the settings summary. */
         SettingsRuleSource: {
             /** @description Whether a write-only `auth_key` is configured for this source. */
@@ -4318,77 +4249,6 @@ export interface components {
              *     masked as `***` within the path and query.
              */
             url: string;
-        };
-        /** @description `GET /api/v1/settings/versions/{version}` response. */
-        SettingsVersionDetail: {
-            /** @description Actor user id, when known. */
-            actor_id?: string | null;
-            /** @description Actor username, when known. */
-            actor_username?: string | null;
-            /** @description Sanitized non-secret TOML snapshot. */
-            config_toml?: string | null;
-            /** @description When the attempt was recorded, RFC 3339. */
-            created_at: string;
-            /** @description Line diff against the previous applied configuration. */
-            diff: string;
-            /** @description Generated files written by this version. */
-            files: components["schemas"]["SettingsFileHash"][];
-            /** @description Row UUID. */
-            id: string;
-            /** @description Secret keys configured when this version was applied. */
-            secret_keys: string[];
-            /**
-             * Format: int64
-             * @description Version this rollback/import was based on.
-             */
-            source_version?: number | null;
-            /** @description `applied`, `superseded` or `rejected`. */
-            status: string;
-            /** @description Apply summary or rejection reason. */
-            status_message?: string | null;
-            /** @description When the row was last updated, RFC 3339. */
-            updated_at: string;
-            /**
-             * Format: int64
-             * @description Version number.
-             */
-            version: number;
-        };
-        /** @description One configuration version row. */
-        SettingsVersionItem: {
-            /** @description Actor user id, when known. */
-            actor_id?: string | null;
-            /** @description Actor username, when known. */
-            actor_username?: string | null;
-            /** @description When the attempt was recorded, RFC 3339. */
-            created_at: string;
-            /** @description Line diff against the previous applied configuration. */
-            diff: string;
-            /** @description Generated files written by this version. */
-            files: components["schemas"]["SettingsFileHash"][];
-            /** @description Row UUID. */
-            id: string;
-            /**
-             * Format: int64
-             * @description Version this rollback/import was based on.
-             */
-            source_version?: number | null;
-            /** @description `applied`, `superseded` or `rejected`. */
-            status: string;
-            /** @description Apply summary or rejection reason. */
-            status_message?: string | null;
-            /** @description When the row was last updated, RFC 3339. */
-            updated_at: string;
-            /**
-             * Format: int64
-             * @description Monotonic version number.
-             */
-            version: number;
-        };
-        /** @description `GET /api/v1/settings/versions` response. */
-        SettingsVersionListResponse: {
-            /** @description Versions, newest first. */
-            items: components["schemas"]["SettingsVersionItem"][];
         };
         /** @description One row of the top signature ranking. */
         SignatureRankItem: {
@@ -7767,7 +7627,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Desired state updated (draft, not yet applied) */
+            /** @description Configuration saved; apply with POST /api/v1/settings/apply */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7827,7 +7687,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Desired state updated (draft, not yet applied) */
+            /** @description Configuration saved; apply with POST /api/v1/settings/apply */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7877,7 +7737,7 @@ export interface operations {
     apply_settings: {
         parameters: {
             query?: {
-                /** @description Regenerate files even when no draft change is pending */
+                /** @description Regenerate files even when no configuration change is pending */
                 regenerate?: boolean;
             };
             header?: never;
@@ -7922,7 +7782,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Apply failed; previous version preserved */
+            /** @description Apply failed; previous configuration preserved */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -7931,7 +7791,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Applying the NTP configuration on the host failed; previous version preserved */
+            /** @description Applying the NTP configuration on the host failed; previous configuration preserved */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -8038,7 +7898,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Apply failed; previous version preserved */
+            /** @description Apply failed; previous configuration preserved */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -8047,94 +7907,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Applying the NTP configuration on the host failed; previous version preserved */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    rollback_settings: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SettingsRollbackRequest"];
-            };
-        };
-        responses: {
-            /** @description Rollback applied as a new version */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SettingsApplyResponse"];
-                };
-            };
-            /** @description Invalid body */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Only an admin may roll back settings */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description No such version */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Version is not applied/superseded */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Apply failed; previous version preserved */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Applying the NTP configuration on the host failed; previous version preserved */
+            /** @description Applying the NTP configuration on the host failed; previous configuration preserved */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -8192,133 +7965,6 @@ export interface operations {
             };
             /** @description The collector could not be reached */
             503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    list_settings_versions: {
-        parameters: {
-            query?: {
-                /** @description Page size, 1-500 (default 50) */
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Configuration versions */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SettingsVersionListResponse"];
-                };
-            };
-            /** @description Invalid limit */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Only an admin may read settings */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description SQLite query failed */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    get_settings_version: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Version number */
-                version: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Configuration version */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SettingsVersionDetail"];
-                };
-            };
-            /** @description Version is not a number */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Only an admin may read settings */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description No such version */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description SQLite query failed */
-            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -21,7 +21,6 @@ const ntp = readWebFile('src/lib/components/settings/NtpPanel.svelte');
 const service = readWebFile('src/lib/components/settings/ServiceControlPanel.svelte');
 const syslog = readWebFile('src/lib/components/settings/SettingsSyslogTestPanel.svelte');
 const transfer = readWebFile('src/lib/components/settings/SettingsTransferPanel.svelte');
-const versions = readWebFile('src/lib/components/settings/SettingsVersionsPanel.svelte');
 const page = readWebFile('src/routes/settings/+page.svelte');
 
 const MIGRATED: Record<string, string> = {
@@ -30,7 +29,6 @@ const MIGRATED: Record<string, string> = {
 	'ServiceControlPanel.svelte': service,
 	'SettingsSyslogTestPanel.svelte': syslog,
 	'SettingsTransferPanel.svelte': transfer,
-	'SettingsVersionsPanel.svelte': versions,
 	'settings/+page.svelte': page
 };
 
@@ -59,7 +57,6 @@ describe('settings pending migration', () => {
 		}
 		expect(transfer).toContain('exportSettings');
 		expect(transfer).not.toContain('importSettings');
-		expect(versions).toContain('getSettingsVersion');
 		expect(ntp).toContain('getNtpStatus');
 		expect(service).not.toContain('pollRestartHealth');
 		expect(service).not.toContain('pollOperation');
@@ -68,7 +65,6 @@ describe('settings pending migration', () => {
 		expect(syslog).not.toContain('onBusyChange');
 		expect(transfer).not.toContain('onImported');
 		expect(transfer).not.toContain('onBusyChange');
-		expect(versions).not.toContain('onRollback');
 		expect(ntp).not.toContain('onBusyChange');
 		expect(ntp).not.toContain('onSaved');
 		expect(form).not.toContain('onSave');
@@ -96,7 +92,7 @@ describe('settings pending migration', () => {
 				'aria-label="确认替换整份替换项"'
 			);
 			expect(source, `${name} should explain the replace conflict`).toContain(
-				'已暂存整份替换（导入/回滚/重新生成）'
+				'已暂存整份替换（导入/重新生成）'
 			);
 			expect(source, `${name} should observe locate requests`).toContain(
 				'pendingState.locateRequest'
@@ -156,7 +152,7 @@ describe('settings pending migration', () => {
 		expect(syslog).toContain('发送测试消息');
 	});
 
-	it('stages import, rollback, and regenerate full replacements with warnings', () => {
+	it('stages import and regenerate full replacements with warnings', () => {
 		expect(transfer).toContain('stageConfigReplace(');
 		expect(transfer).toContain("kind: 'import'");
 		expect(transfer).toContain('importRequest: request');
@@ -169,25 +165,16 @@ describe('settings pending migration', () => {
 		expect(transfer).toContain('aria-label="确认导入并应用配置"');
 		expect(transfer).toContain('secr\u0065tsText = \'\'');
 
-		expect(versions).toContain('stageConfigReplace(');
-		expect(versions).toContain("kind: 'rollback'");
-		expect(versions).toContain('data-testid="versions-queued-notice"');
-		expect(versions).toContain('data-anchor="settings-versions-panel"');
-		expect(versions).toContain('当前存在暂存的字段更改');
-		expect(versions).toContain('hasStagedConfigReplace');
-		expect(versions).toContain('stagedReplace.summary');
-		expect(versions).toContain('{#if stagedFieldChanges || hasStagedReplace}');
-		expect(versions).toContain('将替换该整份替换项');
-		expect(versions).toContain('aria-label="确认回滚配置版本"');
-
 		expect(page).toContain('stageConfigReplace(');
 		expect(page).toContain("kind: 'regenerate'");
 		expect(page).toContain('aria-label="确认重新生成配置文件"');
+		expect(page).toContain('重新生成配置文件');
 		expect(page).toContain('当前存在暂存的字段更改或整份替换项');
 		expect(page).toContain('hasStagedConfigReplace');
 		expect(page).toContain('stagedReplace.summary');
 		expect(page).toContain('本次重新生成将替换该整份替换项');
 		expect(page).toContain('data-anchor="settings-drift"');
+		expect(page).toContain('data-testid="settings-page"');
 		expect(page).not.toContain('runApply');
 		expect(page).toContain('pendingState.dataRevision.settings');
 		expect(page).toContain('pendingState.dataRevision.ntp');
@@ -197,7 +184,7 @@ describe('settings pending migration', () => {
 
 	it('clears stale refresh errors and keeps refreshed snapshots stale with staged config', () => {
 		expect(page).toMatch(
-			/settingsOutcome\.status === 'fulfilled'[\s\S]{0,240}actionError = null;/
+			/const result = await getSettings\(\);[\s\S]{0,160}settings = result;[\s\S]{0,120}actionError = null;/
 		);
 		expect(page).toContain('const configItemAtStart = pendingState.items.some');
 		expect(page).toMatch(
@@ -206,8 +193,6 @@ describe('settings pending migration', () => {
 		expect(page).toContain('formStale = false;');
 		expect(page).toContain('formKey += 1;');
 		expect(page).toContain('actionNotice = null;');
-		expect(page).toMatch(/pendingState\.summary\?\.applyResult/);
-		expect(page).toContain('applyResult = result;');
 	});
 
 	it('waits for settings to load before consuming a cross-route locate request', () => {
@@ -271,7 +256,6 @@ describe('settings pending migration', () => {
 		expect(ntp).toContain('class="input num min-w-0 flex-1"');
 		expect(transfer).toContain('class="input-area num mt-1 min-w-0');
 		expect(transfer).toContain('term-block term-body num');
-		expect(versions).toContain('class="input num w-auto"');
 	});
 
 	it('keeps existing test ids and InfoHint structures intact', () => {
@@ -328,9 +312,76 @@ describe('settings pending migration', () => {
 		expect(syslog).toContain('syslog-test-panel');
 		expect(syslog).toContain('syslog-test-notice');
 		expect(transfer).toContain('transfer-queued-notice');
-		expect(versions).toContain('versions-queued-notice');
 		expect(page).toContain('id={`settings-tab-${tab.id}`}');
 		expect(page).toContain('系统设置');
+	});
+
+	it('removes version, draft and rollback concepts from settings UI and pending sources', () => {
+		const pendingFiles = [
+			'src/lib/pending/types.ts',
+			'src/lib/pending/queue-core.ts',
+			'src/lib/pending/executor.ts',
+			'src/lib/pending/save.svelte.ts'
+		];
+		const sources: Record<string, string> = { ...MIGRATED };
+		for (const file of pendingFiles) {
+			sources[file] = readWebFile(file);
+		}
+		const forbiddenCopy = [
+			'应用与版本',
+			'配置版本历史',
+			'草稿状态',
+			'已应用版本',
+			'草稿待应用',
+			'版本历史',
+			'版本差异',
+			'回滚到',
+			'来源版本',
+			'配置编辑（草稿）',
+			'放弃草稿',
+			'保存配置草稿'
+		];
+		for (const [name, source] of Object.entries(sources)) {
+			const text = name.endsWith('.svelte')
+				? source.slice(source.indexOf('<script'), source.indexOf('</script>') + 9) +
+					source.slice(source.indexOf('</script>') + 9)
+				: source;
+			for (const phrase of forbiddenCopy) {
+				expect(text, `${name} must not expose ${phrase}`).not.toContain(phrase);
+			}
+		}
+		expect(page).toContain("label: '配置编辑'");
+		expect(page).toContain("label: '时间同步'");
+		expect(page).toContain("label: '导入导出'");
+		expect(page).toContain("label: '用户'");
+		expect(page).toContain("label: '审计日志'");
+		expect(page).toContain("label: 'API 令牌'");
+		expect(page).not.toContain("id: 'apply'");
+		expect(page).not.toContain('SettingsVersionsPanel');
+		expect(page).not.toContain('SettingsApplyResultPanel');
+		expect(page).not.toContain('SettingsDiff');
+		expect(page).not.toContain('applied_version');
+		expect(page).not.toContain('last_apply');
+		expect(page).not.toContain('draft_pending');
+
+		const types = sources['src/lib/pending/types.ts'] ?? '';
+		expect(types).not.toContain('rollback');
+		expect(types).not.toContain('version?: number');
+		expect(types).toContain("kind: 'import' | 'regenerate'");
+		const queueCore = sources['src/lib/pending/queue-core.ts'] ?? '';
+		expect(queueCore).not.toContain("kind === 'rollback'");
+		expect(queueCore).not.toContain('回滚');
+		const executor = sources['src/lib/pending/executor.ts'] ?? '';
+		expect(executor).not.toContain('rollbackSettings');
+		expect(executor).not.toContain('listSettingsVersions');
+		expect(executor).not.toContain('SettingsVersion');
+		expect(executor).not.toContain('已保留草稿');
+		expect(executor).toContain('last_apply');
+		expect(executor).toContain('baseline.latestVersion');
+		expect(executor).toContain('baseline.appliedVersion');
+		const save = sources['src/lib/pending/save.svelte.ts'] ?? '';
+		expect(save).not.toContain('rollbackSettings');
+		expect(save).not.toContain('listSettingsVersions');
 	});
 
 	it('keeps new visible copy and attributes free of upstream names and paths', () => {

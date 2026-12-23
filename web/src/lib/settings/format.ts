@@ -2,7 +2,6 @@ import type {
 	AuditItem,
 	SettingsExport,
 	SettingsImportRequest,
-	SettingsVersionItem,
 	TokenCreateInput,
 	TokenScope,
 	TokenSummary
@@ -26,28 +25,6 @@ const neutral: BadgeMeta = {
 	className: 'border border-line bg-sunken text-ink-3'
 };
 
-/** Version row `status` from `config_versions`. */
-export function versionStatusMeta(status: string): BadgeMeta {
-	switch (status) {
-		case 'applied':
-			return {
-				label: '已应用',
-				className: 'border border-ok-line bg-ok-bg text-ok'
-			};
-		case 'superseded':
-			return {
-				label: '已被取代',
-				className: 'border border-line bg-sunken text-ink-3'
-			};
-		case 'rejected':
-			return { label: '被拒绝', className: 'border border-danger-line bg-danger-bg text-danger' };
-		case 'draft':
-			return { label: '草稿', className: 'border border-primary-line bg-primary-tint text-primary' };
-		default:
-			return { label: '未知', className: neutral.className };
-	}
-}
-
 /** Audit row `result` values. */
 export function auditResultMeta(result: string | null | undefined): BadgeMeta {
 	switch (result) {
@@ -70,19 +47,6 @@ export function auditResultMeta(result: string | null | undefined): BadgeMeta {
 
 export function auditActionText(action: string): string {
 	return auditActionLabel(action);
-}
-
-/** Actor label for a version row: username first, then id, then CLI. */
-export function versionActorLabel(
-	item: Pick<SettingsVersionItem, 'actor_username' | 'actor_id'>
-): string {
-	if (item.actor_username) return item.actor_username;
-	if (item.actor_id) return `用户 ${item.actor_id}`;
-	return '系统任务';
-}
-
-export function versionSourceLabel(sourceVersion: number | null | undefined): string {
-	return sourceVersion == null ? '—' : `基于 v${sourceVersion}`;
 }
 
 /** Customer-facing label for a generated runtime file; never expose directories. */
@@ -110,7 +74,7 @@ function isSafeChineseDetail(text: string): boolean {
 	return /[\u4e00-\u9fff]/.test(text);
 }
 
-function sanitizeVersionDetail(text: string): string | null {
+function sanitizeStatusDetail(text: string): string | null {
 	let cleaned = text
 		.replace(/https?:\/\/[^\s"'<>]+/gi, '服务地址')
 		.replace(/\/(?:etc|var|run|usr|opt|srv|home|tmp|root|proc|sys|dev|lib|mnt|media|data)(?:\/[^\s,;:)]*)?/gi, '本地路径')
@@ -139,47 +103,6 @@ function sanitizeVersionDetail(text: string): string | null {
 	if (!cleaned) return null;
 	if (!isSafeChineseDetail(cleaned)) return null;
 	return cleaned;
-}
-
-const VERSION_STATUS_MESSAGES: Record<string, string> = {
-	applied: '已应用',
-	'candidate configuration failed validation': '配置校验未通过，已保留上一版本。',
-	'bootstrap-only keys cannot be changed through settings':
-		'启动期只读配置项不可通过设置修改，已保留上一版本。',
-	'cannot record secret key list': '无法记录密钥项，已保留上一版本。',
-	'cannot generate runtime configuration files': '无法生成运行配置文件，已保留上一版本。',
-	'cannot install generated configuration files': '无法写入生成配置文件，已保留上一版本。',
-	'cannot update stored secrets': '无法更新已保存的密钥，已保留上一版本。',
-	'cannot prepare runtime configuration': '无法准备运行配置，已保留上一版本。',
-	'cannot record generated file hashes': '无法记录生成文件校验值，已保留上一版本。',
-	'cannot record configuration version': '无法记录配置版本，已保留上一版本。',
-	'cannot record configuration version (host ntp rolled back)':
-		'无法记录配置版本，已恢复主机时间同步配置。',
-	'cannot record configuration version (host ntp rollback failed)':
-		'无法记录配置版本，且主机时间同步配置恢复失败。'
-};
-
-export function versionStatusMessage(item: Pick<SettingsVersionItem, 'status_message'> & { status?: string }): string {
-	const raw = item.status_message?.trim();
-	if (!raw) return '—';
-	const lower = raw.toLowerCase();
-	const direct = VERSION_STATUS_MESSAGES[lower];
-	if (direct) return direct;
-	const applied = /^configuration version (\d+) applied$/i.exec(raw);
-	if (applied) return `配置版本 v${applied[1]} 已应用。`;
-	const ntpFailure = /^cannot apply NTP configuration on the host:\s*([\s\S]*)$/i.exec(raw);
-	if (ntpFailure) {
-		const reason = (ntpFailure[1] ?? '').trim();
-		if (/^service control is busy\b/i.test(reason)) {
-			return '无法将时间同步配置下发到主机：服务控制通道正忙，请稍后重试（已保留上一版本）。';
-		}
-		const translated = translateNtpControlError(reason);
-		const safe = sanitizeVersionDetail(translated) ?? '主机时间同步服务操作失败，请稍后重试';
-		return `无法将时间同步配置下发到主机：${safe}（已保留上一版本）。`;
-	}
-	const cleaned = sanitizeVersionDetail(raw);
-	if (cleaned) return cleaned;
-	return item.status === 'rejected' ? '配置应用未通过，已保留上一版本。' : '状态说明不可用。';
 }
 
 export function auditActorLabel(item: Pick<AuditItem, 'actor_id' | 'action' | 'object_id'>): string {
@@ -252,7 +175,7 @@ const AUDIT_DETAIL_VALUE_LABELS: Record<string, string> = {
 	unavailable: '服务控制组件不可用',
 	accepted: '已受理',
 	conflict: '配置冲突',
-	draft_pending: '存在未应用草稿',
+	draft_pending: '存在未生效的配置更改',
 	helper_busy: '服务控制组件正忙',
 	control_unavailable: '服务控制组件不可用',
 	control_failed: '服务控制操作失败',
@@ -312,7 +235,7 @@ function sanitizeAuditReason(value: string): string {
 	const candidate = /^(?:ntp_[a-z_]+|service control|chronyc|systemd-timesyncd|chronyd|ntpsec)/i.test(raw)
 		? translateNtpControlError(raw)
 		: raw;
-	const cleaned = sanitizeVersionDetail(candidate) ?? sanitizeVersionDetail(raw);
+	const cleaned = sanitizeStatusDetail(candidate) ?? sanitizeStatusDetail(raw);
 	return cleaned ?? '操作未完成，请稍后重试或联系管理员';
 }
 
@@ -415,13 +338,9 @@ export function secretActionLabel(value: string): string {
 
 // --- import / export -------------------------------------------------------
 
-export function exportFilename(entry: SettingsExport): string {
-	const suffix = entry.version != null ? `v${entry.version}` : 'current';
-	return `sentinel-settings-${suffix}.toml`;
-}
-
-export function exportVersionLabel(version: number | null | undefined): string {
-	return version != null ? `已应用版本 v${version}` : '尚未应用版本（当前文件配置）';
+export function exportFilename(entry: Pick<SettingsExport, 'exported_at'>): string {
+	const stamp = entry.exported_at?.replace(/[^0-9A-Za-z]/g, '') || 'current';
+	return `sentinel-settings-${stamp}.toml`;
 }
 
 export function secretsConfiguredLabel(keys: string[]): string {

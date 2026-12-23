@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -9,21 +11,16 @@ import {
 	deleteToken,
 	exportSettings,
 	getSettings,
-	getSettingsVersion,
 	importSettings,
 	listAudit,
-	listSettingsVersions,
 	listTokens,
 	patchSettings,
-	rollbackSettings,
 	testSyslog,
 	type ApiClientOptions,
 	type AuditList,
 	type SettingsApplyResult,
 	type SettingsExport,
 	type SettingsSummary,
-	type SettingsVersionDetail,
-	type SettingsVersionList,
 	type SyslogTestResult,
 	type TokenCreated,
 	type TokenList
@@ -70,10 +67,25 @@ afterEach(() => {
 	clearCsrfToken();
 });
 
-const settingsFixture = { sensor_id: 'sensor-1', applied_version: 3 } as unknown as SettingsSummary;
-const applyFixture = { version: 4, status: 'applied' } as unknown as SettingsApplyResult;
-const versionListFixture = { items: [] } as SettingsVersionList;
-const versionDetailFixture = { version: 3, status: 'applied' } as SettingsVersionDetail;
+const settingsFixture = {
+	sensor_id: 'sensor-1',
+	applied_version: 3,
+	last_apply: {
+		version: 3,
+		status: 'applied',
+		message: 'configuration applied',
+		files: [],
+		at: '2026-12-23T12:00:00Z'
+	}
+} as unknown as SettingsSummary;
+const applyFixture = {
+	applied_runtime: ['capture_threads'],
+	needs_restart: [],
+	files: [{ path: '/run/sentinel/sentinel.toml', sha256: 'a'.repeat(64) }],
+	drift: false,
+	drift_files: [],
+	message: 'configuration applied'
+} as unknown as SettingsApplyResult;
 const exportFixture = {
 	format: 'sentinel-settings/v1',
 	config_toml: '[sensor]\n',
@@ -177,40 +189,24 @@ describe('settings endpoints', () => {
 		expect(requestUrl(requestFrom(fetchMock, 1))).toBe('/api/v1/settings/apply?regenerate=true');
 	});
 
-	it('GET versions, GET version detail and POST rollback use the right paths/body', async () => {
-		const fetchMock = vi
-			.fn()
-			.mockResolvedValueOnce(jsonResponse(versionListFixture))
-			.mockResolvedValueOnce(jsonResponse(versionListFixture))
-			.mockResolvedValueOnce(jsonResponse(versionDetailFixture))
-			.mockResolvedValueOnce(jsonResponse(applyFixture));
-		const client = makeClient(fetchMock, { getCsrfToken: () => 'csrf-1' });
-
-		await listSettingsVersions({}, client);
-		expect(requestUrl(requestFrom(fetchMock, 0))).toBe('/api/v1/settings/versions');
-		await listSettingsVersions({ limit: 25 }, client);
-		expect(requestUrl(requestFrom(fetchMock, 1))).toBe('/api/v1/settings/versions?limit=25');
-
-		await getSettingsVersion(3, client);
-		expect(requestUrl(requestFrom(fetchMock, 2))).toBe('/api/v1/settings/versions/3');
-
-		await expect(rollbackSettings(3, client)).resolves.toEqual(applyFixture);
-		const rollback = requestFrom(fetchMock, 3);
-		expect(rollback.method).toBe('POST');
-		expect(requestUrl(rollback)).toBe('/api/v1/settings/rollback');
-		expect(rollback.headers.get('x-csrf-token')).toBe('csrf-1');
-		await expect(rollback.clone().json()).resolves.toEqual({ version: 3 });
-	});
-
-	it('rollback surfaces 409/404 errors', async () => {
-		const fetchMock = vi
-			.fn()
-			.mockResolvedValueOnce(errorResponse(409, 'conflict', 'configuration version 2 is rejected'))
-			.mockResolvedValueOnce(errorResponse(404, 'not_found', 'configuration version 9 not found'));
-		const client = makeClient(fetchMock);
-
-		await expect(rollbackSettings(2, client)).rejects.toMatchObject({ status: 409 });
-		await expect(rollbackSettings(9, client)).rejects.toMatchObject({ status: 404 });
+	it('does not expose version list/detail or rollback endpoints', async () => {
+		const clientSource = [
+			resolve(process.cwd(), 'src/lib/api/client.ts'),
+			resolve(process.cwd(), 'web/src/lib/api/client.ts')
+		].map((path) => {
+			try {
+				return readFileSync(path, 'utf8');
+			} catch {
+				return '';
+			}
+		}).find(Boolean) ?? '';
+		expect(clientSource).not.toBe('');
+		expect(clientSource).not.toContain('listSettingsVersions');
+		expect(clientSource).not.toContain('getSettingsVersion');
+		expect(clientSource).not.toContain('rollbackSettings');
+		expect(clientSource).not.toContain('SettingsVersion');
+		expect(clientSource).not.toContain('/settings/versions');
+		expect(clientSource).not.toContain('/settings/rollback');
 	});
 
 	it('exports and imports configuration, mapping import 400 fields', async () => {
@@ -225,6 +221,7 @@ describe('settings endpoints', () => {
 
 		await expect(exportSettings(client)).resolves.toEqual(exportFixture);
 		expect(requestUrl(requestFrom(fetchMock, 0))).toBe('/api/v1/settings/export');
+		expect(exportFixture).not.toHaveProperty('version');
 
 		const body = {
 			config_toml: '[sensor]\nid = "s1"\n',

@@ -51,7 +51,7 @@ export const SETTINGS_GROUPS: SettingsGroupDef[] = [
 	{ id: 'storage', label: '数据存储', description: '写入地址、凭据、超时与缓存预算' },
 	{ id: 'syslog', label: 'syslog 外发', description: '收集端、TLS、队列与重试策略' },
 	{ id: 'geoip', label: '地理位置数据补充', description: '地理位置数据开关、目录与过期预警' },
-	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则版本目录' },
+	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则目录' },
 	{ id: 'auth', label: '认证与安全', description: '认证开关与凭据有效期' }
 ];
 
@@ -546,7 +546,7 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'rules_dir',
 		configKey: 'rules.rules_dir',
-		label: '规则版本目录',
+		label: '规则目录',
 		group: 'rules',
 		kind: 'path'
 	},
@@ -1521,31 +1521,6 @@ export function translateValidationDetail(detail: string): string {
 	return translated.join('；');
 }
 
-/** Translate the two backend rollback 409 messages into Chinese. */
-export function translateRollbackConflict(detail: string): string {
-	const trimmed = detail.trim();
-	const state = /^configuration version (\d+) is ([a-z_]+) and cannot be rolled back to$/i.exec(
-		trimmed
-	);
-	if (state) {
-		const labels: Record<string, string> = {
-			applied: '已应用',
-			superseded: '已被取代',
-			rejected: '被拒绝',
-			draft: '草稿'
-		};
-		const status = labels[state[2]] ?? state[2];
-		return `配置版本 v${state[1]} 状态为${status}，不可回滚（仅已应用或已被取代且含快照的版本可回滚）。`;
-	}
-	const noSnapshot = /^configuration version (\d+) has no snapshot/i.exec(trimmed);
-	if (noSnapshot) {
-		return `配置版本 v${noSnapshot[1]} 没有配置快照（可能创建于配置管理接入之前），不可回滚。`;
-	}
-	return /[\u4e00-\u9fff]/.test(trimmed)
-		? `该版本不可回滚：${trimmed}`
-		: '该版本状态不可回滚（仅已应用或已被取代且含快照的版本可回滚）。';
-}
-
 export function sanitizeSettingsDetail(detail: string): string | null {
 	let text = detail
 		.replace(/https?:\/\/[^\s"'<>]+/gi, '服务地址')
@@ -1582,8 +1557,6 @@ export type SettingsErrorContext =
 	| 'load'
 	| 'patch'
 	| 'apply'
-	| 'versions'
-	| 'rollback'
 	| 'export'
 	| 'import'
 	| 'syslogTest'
@@ -1605,39 +1578,33 @@ export function settingsErrorMessage(
 			return '当前账号无权执行配置管理操作（仅管理员）。';
 		}
 		if (error.status === 404) {
-			if (context === 'rollback' || context === 'versions') {
-				return '配置版本不存在（可能已被清理或尚未生成）。';
-			}
 			if (context === 'tokens') return '令牌不存在或已被吊销。';
 			return '请求的资源不存在或已被删除。';
 		}
 		if (error.status === 409) {
 			const conflictDetail = (error.detail || '').trim();
 			if (
-				/^pending settings draft must be applied before pushing NTP configuration to the host$/i.test(
+				/^pending settings (?:draft|changes) must be applied before pushing NTP configuration to the host$/i.test(
 					conflictDetail
 				)
 			) {
-				return '存在未应用的配置草稿，请先到「应用」页应用配置后再下发到主机。';
+				return '存在尚未保存生效的配置更改，请先保存配置后再下发到主机。';
 			}
 			if (context === 'syslogTest') {
 				return 'syslog 未启用：请先在配置中启用 syslog 并应用，再发送测试消息。';
-			}
-			if (context === 'rollback') {
-				return translateRollbackConflict(error.detail);
 			}
 			return '操作冲突，请刷新后重试。';
 		}
 		if (error.status === 500) {
 			if (error.code === 'apply_failed') {
-				return '应用失败：已保留上一版本，新配置未生效。可在版本历史中查看本次被拒绝记录与原因。';
+				return '配置未应用，已保留当前生效配置；请修正后重试。';
 			}
 			return '服务暂不可用，请稍后重试。';
 		}
 		if (error.status === 503) {
 			if (error.code === 'host_control_failed') {
 				const reason = translateNtpControlError(error.detail || error.message);
-				return `NTP 配置未应用到主机：${reason}（已保留上一版本，可在版本历史查看被拒绝记录）。`;
+				return `NTP 配置未应用到主机：${reason}（已保留当前生效配置；主机控制失败详情见审计日志）。`;
 			}
 			if (context === 'syslogTest') {
 				const rawDetail = (error.detail || '').replace(/^test message failed:\s*/i, '');
