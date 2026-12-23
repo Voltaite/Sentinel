@@ -56,8 +56,7 @@ test('staging config and NTP edits sends no write request; panel lists danger/re
 	const mockSettings: JsonRecord = {
 		...current,
 		ntp_enabled: true,
-		ntp_servers: [...NTP_SERVERS],
-		draft_pending: false
+		ntp_servers: [...NTP_SERVERS]
 	};
 
 	const writes = trackWrites(page);
@@ -84,6 +83,7 @@ test('staging config and NTP edits sends no write request; panel lists danger/re
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	const saveButton = topbarSaveButton(page);
 
 	// Edit a config field: staged immediately, no PATCH/apply.
@@ -178,11 +178,9 @@ test('saving a hot setting runs PATCH then apply without restart and clears the 
 		before.syslog_host === 'siem-save-hot.e2e.test'
 			? 'siem-save-hot-2.e2e.test'
 			: 'siem-save-hot.e2e.test';
-	const currentApplied =
-		typeof before.applied_version === 'number' ? before.applied_version : 0;
-
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	const saveButton = topbarSaveButton(page);
 	const writes = trackWrites(page);
 
@@ -200,14 +198,12 @@ test('saving a hot setting runs PATCH then apply without restart and clears the 
 	await saveAll(page, { closePanel: false, timeout: 30_000 });
 	const applyResponse = await applyResponsePromise;
 	expect(applyResponse.status()).toBe(200);
-	const applyBody = (await applyResponse.json()) as {
-		version: number;
-		status: string;
-		needs_restart?: string[];
-	};
-	expect(applyBody.status).toBe('applied');
-	expect(applyBody.version).toBe(currentApplied + 1);
+	const applyBody = (await applyResponse.json()) as JsonRecord;
+	expect(applyBody.message).toBe('configuration applied');
 	expect(applyBody.needs_restart ?? []).toEqual([]);
+	for (const removed of ['version', 'status', 'diff', 'draft_pending', 'source_version']) {
+		expect(applyBody, `apply response must not include ${removed}`).not.toHaveProperty(removed);
+	}
 
 	expect(writes, 'hot save must PATCH then apply with no restart').toEqual([
 		'PATCH /api/v1/settings',
@@ -230,7 +226,6 @@ test('saving a hot setting runs PATCH then apply without restart and clears the 
 	await closeSavePanel(page);
 
 	const after = await fetchJson(page, `${base}/api/v1/settings`);
-	expect(after.applied_version).toBe(currentApplied + 1);
 	expect(after.syslog_host).toBe(nextHost);
 
 	// The remounted form shows the applied value.
@@ -272,6 +267,7 @@ test('undoing a queued edit resets local drafts so old fields do not reappear in
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	const saveButton = topbarSaveButton(page);
 
 	// Edit a config field (A) and an NTP field; both merge into one queued item.
@@ -345,7 +341,6 @@ test('undoing a queued edit resets local drafts so old fields do not reappear in
 	const after = await fetchJson(page, `${base}/api/v1/settings`);
 	expect(after.syslog_port).toBe(nextPort);
 	expect(after.syslog_host).toBe(baselineHost);
-	expect(after.applied_version).toBe(Number(before.applied_version) + 1);
 });
 
 test('failed save keeps the draft and item in the panel, then retry clears it', async ({
@@ -356,13 +351,11 @@ test('failed save keeps the draft and item in the panel, then retry clears it', 
 	const base = state.auth.url;
 	await loginAs(page, base, state.admin.username, state.admin.password);
 
-	const before = await fetchJson(page, `${base}/api/v1/settings`);
 	const nextHost = 'siem-retry.e2e.test';
-	const currentApplied =
-		typeof before.applied_version === 'number' ? before.applied_version : 0;
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	const saveButton = topbarSaveButton(page);
 
 	let failPatch = true;
@@ -435,7 +428,6 @@ test('failed save keeps the draft and item in the panel, then retry clears it', 
 	await expect(reopened.getByTestId('save-summary')).toContainText('失败 0');
 
 	const after = await fetchJson(page, `${base}/api/v1/settings`);
-	expect(after.applied_version).toBe(currentApplied + 1);
 	expect(after.syslog_host).toBe(nextHost);
 	await closeSavePanel(page);
 });
@@ -451,6 +443,7 @@ test('locating a validation failure from another route returns to settings and f
 	const writes = trackWrites(page);
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	const saveButton = topbarSaveButton(page);
 
 	await selectSettingsGroup(page, 'syslog 外发');
@@ -491,6 +484,7 @@ test('locating a validation failure from another route returns to settings and f
 	// Cross-route locate returns to /settings, selects the right group and focuses the field.
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await expect(
 		page.getByRole('tab', { name: /syslog 外发/ }).first()
 	).toHaveAttribute('aria-selected', 'true');
@@ -520,6 +514,7 @@ test('saving a setting that needs restart runs PATCH, apply, one restart and ref
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsGroup(page, '认证与安全');
 	const ttlInput = page
 		.getByTestId('setting-auth-session-ttl-minutes')
@@ -575,12 +570,11 @@ test('saving a setting that needs restart runs PATCH, apply, one restart and ref
 
 	const applyResponse = await applyResponsePromise;
 	expect(applyResponse.status()).toBe(200);
-	const applyBody = (await applyResponse.json()) as {
-		status: string;
-		needs_restart?: string[];
-	};
-	expect(applyBody.status).toBe('applied');
+	const applyBody = (await applyResponse.json()) as JsonRecord;
+	expect(applyBody.message).toBe('configuration applied');
 	expect(applyBody.needs_restart ?? []).toContain('auth.session_ttl_minutes');
+	expect(applyBody).not.toHaveProperty('version');
+	expect(applyBody).not.toHaveProperty('status');
 
 	await expect(saveButton).toHaveAttribute('data-save-state', 'success', { timeout: 30_000 });
 	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
@@ -639,6 +633,7 @@ test('logout with pending changes asks to discard, keeps the queue on cancel and
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	const saveButton = topbarSaveButton(page);
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill('siem-logout-discard.e2e.test');
@@ -765,6 +760,7 @@ test('dangerous service/rule/NTP confirmations only queue and run once after top
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	const saveButton = topbarSaveButton(page);
 
 	// Reload confirmation only queues.

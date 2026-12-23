@@ -21,7 +21,7 @@ test('admin sees service control dialogs, cancels without side effects, and queu
 	await loginAs(page, base, state.admin.username, state.admin.password);
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 
 	const panel = page.getByTestId('service-control-panel');
 	await expect(panel).toBeVisible();

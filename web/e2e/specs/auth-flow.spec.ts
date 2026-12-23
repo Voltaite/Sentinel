@@ -5,6 +5,7 @@ import { expect, test, type Page } from '@playwright/test';
 
 import {
 	clickNav,
+	closeSavePanel,
 	fetchJson,
 	insertLiveAlert,
 	openAlertDrawer,
@@ -506,11 +507,12 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await deepDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(deepDrawer).toHaveCount(0);
 
-	// --- 7. Settings: edit -> staged queue -> topbar save PATCH+apply -> version diff -> rollback -> audit ---
+	// --- 7. Settings: edit -> staged queue -> topbar save PATCH+apply -> audit ---
 	await clickNav(page, '设置');
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
+	await expect(page.getByRole('tab', { name: '应用与版本' })).toHaveCount(0);
 
 	const saveButton = topbarSaveButton(page);
 	const settingsWrites: string[] = [];
@@ -539,17 +541,15 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 				new URL(res.url()).pathname === '/api/v1/settings/apply' &&
 				res.request().method() === 'POST'
 		),
-		saveAll(page)
+		saveAll(page, { closePanel: false })
 	]);
 	expect(applyResponseV1.status(), 'POST /api/v1/settings/apply').toBe(200);
-	const applyV1 = (await applyResponseV1.json()) as {
-		version: number;
-		status: string;
-		needs_restart?: string[];
-	};
-	expect(applyV1.version).toBe(1);
-	expect(applyV1.status).toBe('applied');
+	const applyV1 = (await applyResponseV1.json()) as Record<string, unknown>;
+	expect(applyV1.message).toBe('configuration applied');
 	expect(applyV1.needs_restart ?? []).toEqual([]);
+	for (const removed of ['version', 'status', 'diff', 'draft_pending', 'source_version']) {
+		expect(applyV1, `apply response must not include ${removed}`).not.toHaveProperty(removed);
+	}
 	expect(settingsWrites, 'save must PATCH then apply').toEqual([
 		'PATCH /api/v1/settings',
 		'POST /api/v1/settings/apply'
@@ -557,12 +557,18 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(saveButton).toHaveAttribute('data-save-state', 'success');
 	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
 	await expect(page.getByText('草稿待应用')).toHaveCount(0);
-	await expect(page.getByText(/版本 v1 · 已应用/)).toBeVisible();
+	const savePanelV1 = page.getByTestId('save-panel');
+	await expect(savePanelV1.getByTestId('save-summary')).toContainText('配置已应用');
+	await closeSavePanel(page);
 	await expect(page.locator('[data-config-key]')).toHaveCount(0);
 
 	const settingsV1 = await fetchJson(page, `${base}/api/v1/settings`);
-	expect(settingsV1.applied_version).toBe(1);
 	expect(settingsV1.syslog_host).toBe(SYSLOG_HOST_A);
+	expect((settingsV1.last_apply as { status?: string } | null)?.status).toBe('applied');
+
+	const exported = await fetchJson(page, `${base}/api/v1/settings/export`);
+	expect(exported).not.toHaveProperty('version');
+	expect(exported.format).toBe('sentinel-settings/v1');
 
 	const generatedDir = path.join(state.auth.dir, 'data', 'generated');
 	for (const file of [
@@ -584,27 +590,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 		);
 	}
 
-	await selectSettingsTab(page, '应用与版本');
-	const versionsSection = page.locator('section').filter({
-		has: page.getByRole('heading', { name: '配置版本历史' })
-	});
-	await expect(versionsSection.getByRole('heading', { name: '配置版本历史' })).toBeVisible();
-	const v1Item = versionsSection
-		.locator('ul > li')
-		.filter({ hasText: 'v1' })
-		.filter({ has: page.locator('button', { hasText: '查看详情' }) })
-		.first();
-	await v1Item.getByRole('button', { name: '查看详情' }).click();
-	await expect(page.getByRole('heading', { name: '版本 v1 详情' })).toBeVisible();
-	await expect(page.getByText('版本差异（相对其上一已应用版本）')).toBeVisible();
-	await expect(page.getByText(new RegExp(SYSLOG_HOST_A.replaceAll('.', '\\.'))).first()).toBeVisible();
-	await expect(versionsSection.getByText('Syslog 配置').first()).toBeVisible();
-	await expect(page.getByText(/syslog\.host/)).toHaveCount(0);
-	await expect(page.getByText(/syslog\.json/)).toHaveCount(0);
-	await page.getByRole('button', { name: '关闭详情' }).click();
-
-	// Second version, then roll back to v1.
-	await selectSettingsTab(page, '配置编辑');
+	// Second save applies directly without any version history or rollback UI.
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill(SYSLOG_HOST_B);
 	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
@@ -615,63 +601,22 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 				new URL(res.url()).pathname === '/api/v1/settings/apply' &&
 				res.request().method() === 'POST'
 		),
-		saveAll(page)
+		saveAll(page, { closePanel: false })
 	]);
 	expect(applyResponseV2.status(), 'POST /api/v1/settings/apply').toBe(200);
-	const applyV2 = (await applyResponseV2.json()) as { version: number; status: string };
-	expect(applyV2.version).toBe(2);
-	expect(applyV2.status).toBe('applied');
-	await expect(page.getByText(/版本 v2 · 已应用/)).toBeVisible();
+	const applyV2 = (await applyResponseV2.json()) as Record<string, unknown>;
+	expect(applyV2.message).toBe('configuration applied');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'success');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	await expect(page.getByTestId('save-summary')).toContainText('配置已应用');
+	await closeSavePanel(page);
 	const settingsV2 = await fetchJson(page, `${base}/api/v1/settings`);
-	expect(settingsV2.applied_version).toBe(2);
 	expect(settingsV2.syslog_host).toBe(SYSLOG_HOST_B);
-
-	await selectSettingsTab(page, '应用与版本');
-	await expect(versionsSection.getByRole('heading', { name: '配置版本历史' })).toBeVisible();
-	const rollbackItem = versionsSection
-		.locator('ul > li')
-		.filter({ hasText: 'v1' })
-		.filter({ has: page.locator('button', { hasText: '回滚到此版本' }) })
-		.first();
-	await rollbackItem.getByRole('button', { name: '回滚到此版本…' }).click();
-	const rollbackDialog = page.getByRole('alertdialog', { name: '确认回滚配置版本' });
-	await expect(rollbackDialog).toBeVisible();
-	await rollbackDialog.getByRole('button', { name: '确认回滚' }).click();
-	await expect(rollbackDialog).toHaveCount(0);
-	// Confirming only queues the rollback; nothing is sent until the topbar save.
-	await expect(page.getByTestId('versions-queued-notice')).toBeVisible();
-	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
-	await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
-	expect(settingsWrites, 'rollback confirmation must not send a request').toHaveLength(4);
-
-	const [rollbackResponse] = await Promise.all([
-		page.waitForResponse(
-			(res) =>
-				res.url().endsWith('/api/v1/settings/rollback') && res.request().method() === 'POST'
-		),
-		saveAll(page)
-	]);
-	expect(rollbackResponse.status()).toBe(200);
-	const rollbackBody = (await rollbackResponse.json()) as {
-		version: number;
-		status: string;
-		source_version?: number;
-	};
-	expect(rollbackBody.version).toBe(3);
-	expect(rollbackBody.status).toBe('applied');
-	expect(rollbackBody.source_version).toBe(1);
-	await expect(page.getByText(/版本 v3 · 已应用/)).toBeVisible();
-	await expect(page.getByText('回滚来源 v1').first()).toBeVisible();
-
-	const settingsV3 = await fetchJson(page, `${base}/api/v1/settings`);
-	expect(settingsV3.applied_version).toBe(3);
-	expect(settingsV3.syslog_host).toBe(SYSLOG_HOST_A);
-
 	await selectSettingsTab(page, '配置编辑');
 	await selectSettingsGroup(page, 'syslog 外发');
-	await expect(syslogHostInput(page)).toHaveValue(SYSLOG_HOST_A);
+	await expect(syslogHostInput(page)).toHaveValue(SYSLOG_HOST_B);
 
-	// Audit log exposes the settings apply and rollback entries.
+	// Audit log exposes the settings save and apply entries, with no rollback entry.
 	await selectSettingsTab(page, '审计日志');
 	const auditSection = page.locator('section').filter({
 		has: page.getByRole('heading', { name: '审计日志' })
@@ -683,29 +628,42 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	const actionInput = auditSection.locator('input[placeholder="例如 应用配置"]');
 	await actionInput.fill('应用配置');
 	const [auditApplyResponse] = await Promise.all([
-		page.waitForResponse((res) => res.url().includes('/api/v1/audit') && res.url().includes('action=settings.apply')),
+		page.waitForResponse(
+			(res) =>
+				res.url().includes('/api/v1/audit') && res.url().includes('action=settings.apply')
+		),
 		auditSection.getByRole('button', { name: '查询' }).click()
 	]);
 	expect(auditApplyResponse.status()).toBe(200);
 	await expect(auditSection.locator('li').filter({ hasText: '应用配置' }).first()).toBeVisible();
 
-	await actionInput.fill('回滚配置');
-	const [auditRollbackResponse] = await Promise.all([
-		page.waitForResponse((res) => res.url().includes('/api/v1/audit') && res.url().includes('action=settings.rollback')),
+	await actionInput.fill('保存配置');
+	const [auditUpdateResponse] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				res.url().includes('/api/v1/audit') && res.url().includes('action=settings.update')
+		),
 		auditSection.getByRole('button', { name: '查询' }).click()
 	]);
-	expect(auditRollbackResponse.status()).toBe(200);
-	await expect(auditSection.locator('li').filter({ hasText: '回滚配置' }).first()).toBeVisible();
+	expect(auditUpdateResponse.status()).toBe(200);
+	await expect(auditSection.locator('li').filter({ hasText: '保存配置' }).first()).toBeVisible();
 
 	const auditApi = await fetchJson(page, `${base}/api/v1/audit?action=settings.apply&limit=20`);
-	const auditItems = auditApi.items as { action: string }[];
+	const auditItems = auditApi.items as { action: string; object_id?: string | null }[];
 	expect(auditItems.some((item) => item.action === 'settings.apply')).toBe(true);
+	expect(auditItems.every((item) => item.object_id == null)).toBe(true);
+	const updateAuditApi = await fetchJson(
+		page,
+		`${base}/api/v1/audit?action=settings.update&limit=20`
+	);
+	const updateAuditItems = updateAuditApi.items as { action: string }[];
+	expect(updateAuditItems.some((item) => item.action === 'settings.update')).toBe(true);
 	const rollbackAuditApi = await fetchJson(
 		page,
 		`${base}/api/v1/audit?action=settings.rollback&limit=20`
 	);
 	const rollbackAuditItems = rollbackAuditApi.items as { action: string }[];
-	expect(rollbackAuditItems.some((item) => item.action === 'settings.rollback')).toBe(true);
+	expect(rollbackAuditItems.some((item) => item.action === 'settings.rollback')).toBe(false);
 
 	// --- 8. CSRF rejection and logout through the real shell ---
 	const csrfRejected = await page.request.post(

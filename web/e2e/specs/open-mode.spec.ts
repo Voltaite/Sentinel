@@ -5,6 +5,7 @@ import { expect, test } from '@playwright/test';
 
 import {
 	clickNav,
+	closeSavePanel,
 	fetchJson,
 	openAlertDrawer,
 	saveAll,
@@ -111,7 +112,7 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	await clickNav(page, '设置');
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill(SYSLOG_HOST_OPEN);
@@ -123,20 +124,25 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 				new URL(res.url()).pathname === '/api/v1/settings/apply' &&
 				res.request().method() === 'POST'
 		),
-		saveAll(page)
+		saveAll(page, { closePanel: false })
 	]);
 	expect(applyResponse.status(), 'POST /api/v1/settings/apply').toBe(200);
-	const applyResult = (await applyResponse.json()) as { version: number; status: string };
-	expect(applyResult.version).toBe(1);
-	expect(applyResult.status).toBe('applied');
-	await expect(page.getByText(/版本 v1 · 已应用/)).toBeVisible();
+	const applyResult = (await applyResponse.json()) as Record<string, unknown>;
+	expect(applyResult.message).toBe('configuration applied');
+	expect(applyResult.needs_restart ?? []).toEqual([]);
+	for (const removed of ['version', 'status', 'diff', 'draft_pending', 'source_version']) {
+		expect(applyResult, `apply response must not include ${removed}`).not.toHaveProperty(removed);
+	}
+	await expect(page.getByTestId('save-summary')).toContainText('配置已应用');
+	await closeSavePanel(page);
 	await expect(page.getByText('草稿待应用')).toHaveCount(0);
+	await expect(page.getByRole('tab', { name: '应用与版本' })).toHaveCount(0);
 	await expect(topbarSaveButton(page)).toHaveAttribute('data-save-state', 'success');
 	await expect(topbarSaveButton(page)).toHaveAttribute('data-pending-count', '0');
 
 	const settings = await fetchJson(page, `${base}/api/v1/settings`);
-	expect(settings.applied_version).toBe(1);
 	expect(settings.syslog_host).toBe(SYSLOG_HOST_OPEN);
+	expect((settings.last_apply as { status?: string } | null)?.status).toBe('applied');
 	const syslogJson = JSON.parse(
 		fs.readFileSync(
 			path.join(state.open.dir, 'data', 'generated', 'syslog.json'),
