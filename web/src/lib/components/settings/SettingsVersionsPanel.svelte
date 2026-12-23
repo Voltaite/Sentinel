@@ -6,6 +6,12 @@
 	} from '$lib/api/client';
 	import InfoHint from '$lib/components/InfoHint.svelte';
 	import SettingsDiff from '$lib/components/settings/SettingsDiff.svelte';
+	import {
+		hasStagedConfigFields,
+		hasStagedConfigReplace,
+		pendingState,
+		stageConfigReplace
+	} from '$lib/pending/queue.svelte';
 	import { diffChangeSummary, sanitizeConfigTomlForDisplay } from '$lib/settings/diff';
 	import {
 		generatedFileNameLabel,
@@ -29,7 +35,6 @@
 		limit?: number;
 		busy?: boolean;
 		onRefresh: () => void;
-		onRollback: (version: number) => Promise<{ ok: boolean; error?: string }>;
 		onLimitChange?: (limit: number) => void;
 	}
 
@@ -41,7 +46,6 @@
 		limit = 50,
 		busy = false,
 		onRefresh,
-		onRollback,
 		onLimitChange
 	}: Props = $props();
 
@@ -52,8 +56,30 @@
 	let detailRequestId = 0;
 
 	let pendingRollback = $state<number | null>(null);
-	let rollbackBusy = $state(false);
-	let rollbackError = $state<string | null>(null);
+	let locked = $derived(
+		busy ||
+			['saving', 'applying', 'restarting'].includes(pendingState.saveState) ||
+			pendingState.restartCheckInFlight
+	);
+	let stagedFieldChanges = $derived(
+		pendingState.items.some(
+			(item) => item.key === 'settings:config' && item.op === 'settings.patch'
+		) || hasStagedConfigFields()
+	);
+	let stagedReplace = $derived(
+		pendingState.items.find(
+			(item) => item.key === 'settings:config' && item.op === 'settings.replace'
+		) ?? null
+	);
+	let hasStagedReplace = $derived(Boolean(stagedReplace) || hasStagedConfigReplace());
+	let queuedRollback = $derived(
+		pendingState.items.some(
+			(item) =>
+				item.key === 'settings:config' &&
+				item.op === 'settings.replace' &&
+				item.payload?.kind === 'rollback'
+		)
+	);
 
 	async function openDetail(version: number): Promise<void> {
 		const current = ++detailRequestId;
@@ -83,30 +109,33 @@
 	}
 
 	function requestRollback(version: number): void {
-		if (busy) return;
+		if (locked) return;
 		pendingRollback = version;
-		rollbackError = null;
 	}
 
-	async function confirmRollback(): Promise<void> {
-		if (pendingRollback === null || rollbackBusy || busy || !canManage) return;
+	function cancelRollback(): void {
+		if (locked) return;
+		pendingRollback = null;
+	}
+
+	function confirmRollback(): void {
+		if (pendingRollback === null || locked || !canManage) return;
 		const version = pendingRollback;
-		rollbackBusy = true;
-		rollbackError = null;
 		try {
-			const result = await onRollback(version);
-			if (!result.ok) {
-				rollbackError = result.error ?? '回滚失败';
-				return;
-			}
-			pendingRollback = null;
-		} finally {
-			rollbackBusy = false;
+			stageConfigReplace({
+				kind: 'rollback',
+				version,
+				target: { tab: 'apply', anchor: 'settings-versions-panel' },
+				detail: `回滚到版本 v${version} 并生成新版本`
+			});
+		} catch {
+			return;
 		}
+		pendingRollback = null;
 	}
 </script>
 
-<section class="panel min-w-0 space-y-3 p-3">
+<section class="panel min-w-0 space-y-3 p-3" data-anchor="settings-versions-panel">
 	<header class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
 			<div class="flex min-w-0 flex-wrap items-center gap-1">
@@ -122,13 +151,13 @@
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			{#if onLimitChange}
-				<label class="inline-flex items-center gap-1.5 text-[12px] text-ink-3">
-					<span>显示条数</span>
+				<label class="inline-flex items-center gap-1.5">
+					<span class="field-label">显示条数</span>
 					<select
-						class="input num h-8 w-auto py-0 text-[12px]"
+						class="input num w-auto"
 						value={limit}
 						onchange={(event) => onLimitChange(Number(event.currentTarget.value))}
-						disabled={loading || busy}
+						disabled={loading || locked}
 						title="每次最多显示 500 条，默认 50 条"
 					>
 						{#each LIMIT_OPTIONS as option (option)}
@@ -141,12 +170,22 @@
 				type="button"
 				class="btn btn-md btn-secondary"
 				onclick={() => void onRefresh()}
-				disabled={loading || busy}
+				disabled={loading || locked}
 			>
 				{loading ? '刷新中…' : '刷新版本'}
 			</button>
 		</div>
 	</header>
+
+	{#if queuedRollback}
+		<p
+			class="border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok"
+			role="status"
+			data-testid="versions-queued-notice"
+		>
+			已加入待保存队列，点击顶栏保存后回滚并应用。
+		</p>
+	{/if}
 
 	{#if detailLoading}
 		<div class="panel-sunken p-3 text-[12px] text-ink-3" aria-busy="true">
@@ -266,7 +305,7 @@
 		</div>
 	{:else if versions.length === 0}
 		<p class="panel-sunken px-3 py-4 text-center text-[12px] text-ink-3">
-			暂无配置版本记录；保存草稿并执行“应用”后会生成第一个版本。
+			暂无配置版本记录；点击顶栏保存应用配置后会生成第一个版本。
 		</p>
 	{:else}
 		{#if error}
@@ -327,7 +366,7 @@
 									type="button"
 									class="btn btn-sm btn-danger"
 									onclick={() => requestRollback(item.version)}
-									disabled={rollbackBusy || busy}
+									disabled={locked}
 								>
 									回滚到此版本…
 								</button>
@@ -351,43 +390,47 @@
 			aria-label="确认回滚配置版本"
 			use:dialogFocus={{
 				onCancel: () => {
-					if (!rollbackBusy && !busy) {
-						pendingRollback = null;
-						rollbackError = null;
-					}
+					if (!locked) cancelRollback();
 				}
 			}}
 		>
 			<div class="dialog-panel w-full max-w-[440px] p-4">
 				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认回滚配置版本</h3>
 				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-					确认回滚到版本 v{pendingRollback}？会将该版本的非敏感配置恢复为草稿配置
-					并立即应用生成新版本；已保存的密钥值保留当前，不随版本恢复。
+					确认将版本 v{pendingRollback} 加入待保存队列？点击顶栏保存后会将该版本的非敏感配置恢复并应用生成新版本；已保存的密钥值保留当前，不随版本恢复。
 				</p>
-				{#if rollbackError}
-					<p class="mt-3 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-2 text-[12px] text-danger" role="alert">
-						{rollbackError}
+				{#if stagedFieldChanges || hasStagedReplace}
+					<p
+						class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] leading-snug text-warn"
+						role="alert"
+						data-testid="versions-staged-warning"
+					>
+						{#if stagedFieldChanges}
+							当前存在暂存的字段更改，本次回滚会整份替换它们。
+						{/if}
+						{#if stagedReplace}
+							当前已有暂存的整份替换项（{stagedReplace.summary}），本次回滚将替换该整份替换项。
+						{:else if hasStagedReplace}
+							当前已有暂存的整份替换项，本次回滚将替换该整份替换项。
+						{/if}
 					</p>
 				{/if}
 				<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 					<button
 						type="button"
 						class="btn btn-md btn-secondary"
-						onclick={() => {
-							pendingRollback = null;
-							rollbackError = null;
-						}}
-						disabled={rollbackBusy || busy}
+						onclick={cancelRollback}
+						disabled={locked}
 					>
 						取消
 					</button>
 					<button
 						type="button"
 						class="btn btn-md btn-danger-solid"
-						onclick={() => void confirmRollback()}
-						disabled={rollbackBusy || busy || !canManage}
+						onclick={confirmRollback}
+						disabled={locked || !canManage}
 					>
-						{rollbackBusy ? '回滚中…' : '确认回滚'}
+						确认回滚
 					</button>
 				</div>
 			</div>

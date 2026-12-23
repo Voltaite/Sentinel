@@ -2,12 +2,8 @@
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
 
 	import {
-		ApiError,
 		api,
-		applyNtpToHost,
 		getNtpStatus,
-		patchSettings,
-		resyncNtp,
 		type NtpStatusResponse,
 		type SettingsSummary
 	} from '$lib/api/client';
@@ -16,49 +12,50 @@
 	import {
 		MAX_NTP_SERVERS,
 		addNtpServer,
-		applyNtpSavedValues,
 		buildNtpPatch,
 		describeNtpError,
 		describeNtpStatus,
-		mapNtpServerDetailToRows,
+		isNtpDirty,
 		moveNtpServer,
 		ntpValuesEqual,
 		removeNtpServer,
 		resetNtpDraftToLatest,
 		resolveNtpDraftSync,
-		translateNtpValidationDetail,
 		validateNtpForm,
 		type NtpDraftState,
 		type NtpSettingsValues,
 		type NtpTone
 	} from '$lib/ntp/ntp';
+	import {
+		clearConfigFieldGroup,
+		clearLocate,
+		enqueueAction,
+		hasStagedConfigReplace,
+		pendingState,
+		removeConfigReplace,
+		stageConfigFields
+	} from '$lib/pending/queue.svelte';
+	import type {
+		LocateTarget,
+		StageConfigFieldsInput,
+		ValidationIssue
+	} from '$lib/pending/types';
 	import { canAccessSettings } from '$lib/settings/model';
 	import { dialogFocus } from '$lib/ui/dialog';
 
 	const NTP_CONFIG_HELP =
-		'更改先保存为草稿，再到“应用与版本”页应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
+		'更改会加入待保存队列，点击顶栏保存后应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
 	const NTP_SERVER_HELP = '主机名、IPv4 或 IPv6 地址（不允许方括号、端口或区域标识）。';
 
 	interface Props {
 		settings: SettingsSummary;
 		disabled?: boolean;
 		statusRefreshKey?: number;
-		onBusyChange?: (busy: boolean) => void;
-		onSaved?: (settings: SettingsSummary) => unknown;
-		onRefresh?: () => unknown;
 	}
 
-	let {
-		settings,
-		disabled = false,
-		statusRefreshKey = 0,
-		onBusyChange,
-		onSaved,
-		onRefresh
-	}: Props = $props();
+	let { settings, disabled = false, statusRefreshKey = 0 }: Props = $props();
 
 	type DialogKind = 'resync' | 'push';
-	type PendingAction = 'save' | 'push' | 'resync';
 
 	const TONE_LED: Record<NtpTone, string> = {
 		ok: 'bg-st-fp',
@@ -74,39 +71,64 @@
 	};
 
 	let canManage = $derived(canAccessSettings($sessionStore.user));
+	let saveBusy = $derived(
+		disabled ||
+			['saving', 'applying', 'restarting'].includes(pendingState.saveState) ||
+			pendingState.restartCheckInFlight
+	);
+	let controlsDisabled = $derived(!canManage || saveBusy);
+	let panelEl: HTMLDivElement | undefined = $state();
 
 	function settingsValues(source: SettingsSummary): NtpSettingsValues {
 		return { enabled: source.ntp_enabled, servers: [...source.ntp_servers] };
+	}
+
+	function hydrateDraftFromQueue(baseValues: NtpSettingsValues): {
+		draft: NtpSettingsValues;
+		hadContribution: boolean;
+	} {
+		const item = pendingState.items.find(
+			(entry) => entry.key === 'settings:config' && entry.op === 'settings.patch'
+		);
+		const contribution = item?.contributions?.ntp;
+		if (!contribution) return { draft: baseValues, hadContribution: false };
+		const patch = contribution.patch as Record<string, unknown>;
+		return {
+			draft: {
+				enabled:
+					typeof patch.ntp_enabled === 'boolean' ? patch.ntp_enabled : baseValues.enabled,
+				servers: Array.isArray(patch.ntp_servers)
+					? (patch.ntp_servers as unknown[]).map((server) => String(server ?? ''))
+					: [...baseValues.servers]
+			},
+			hadContribution: true
+		};
 	}
 
 	// Configuration draft. `base` is the baseline dirty checks compare against,
 	// `draft` is the editable form, `latest` is the newest server snapshot, and
 	// `stale` marks a dirty draft that was not rebased onto a newer `latest`.
 	let base = $state<NtpSettingsValues>(untrack(() => settingsValues(settings)));
-	let draft = $state<NtpSettingsValues>(untrack(() => settingsValues(settings)));
+	const hydrated = untrack(() => hydrateDraftFromQueue(settingsValues(settings)));
+	let draft = $state<NtpSettingsValues>(hydrated.draft);
 	let latest = $state<NtpSettingsValues>(untrack(() => settingsValues(settings)));
 	let stale = $state(false);
-	let fieldErrors = $state<(string | null)[]>([]);
-	let formError = $state<string | null>(null);
-	let saveError = $state<string | null>(null);
-	let saveNotice = $state<string | null>(null);
+	let replaceConflictOpen = $state(false);
+	let lastConfigResetNonce = untrack(() => pendingState.configResetNonce);
 
 	// Snapshot of the last NTP fields seen on props so the effect only reacts
 	// to real settings refreshes (not to local dirty transitions or stale
-	// props arriving before/after our own PATCH response).
+	// props arriving before/after our own writes).
 	let lastPropValues = untrack(() => settingsValues(settings));
 
 	let dirtyPatch = $derived(buildNtpPatch(base, draft));
-	let dirty = $derived(Object.keys(dirtyPatch).length > 0);
-	let staleDirty = $derived(stale && dirty);
-	let draftPending = $derived(Boolean(settings.draft_pending));
-	let pushBlockedReason = $derived(
-		draftPending
-			? '请先保存并应用配置草稿：当前配置草稿尚未应用。'
-			: dirty
-				? '请先保存并应用配置草稿：当前有未保存更改。'
-				: null
+	let dirty = $derived(isNtpDirty(base, draft));
+	let validation = $derived(
+		validateNtpForm({ enabled: draft.enabled, servers: draft.servers })
 	);
+	let fieldErrors = $derived(validation.errors.servers);
+	let formError = $derived(validation.errors.form);
+	let staleDirty = $derived(stale && dirty);
 
 	$effect(() => {
 		const incoming = settingsValues(settings);
@@ -118,11 +140,102 @@
 		draft = next.draft;
 		latest = next.latest;
 		stale = next.stale;
-		if (!next.stale) {
-			fieldErrors = [];
-			formError = null;
-		}
 	});
+
+	let skipFirstSync = hydrated.hadContribution;
+
+	$effect(() => {
+		const nonce = pendingState.configResetNonce;
+		if (nonce === lastConfigResetNonce) return;
+		lastConfigResetNonce = nonce;
+		resetDraftFromQueue();
+	});
+
+	function resetDraftFromQueue(): void {
+		const current: NtpDraftState = untrack(() => ({ base, draft, latest, stale }));
+		const reset = resetNtpDraftToLatest(current);
+		base = reset.base;
+		draft = reset.draft;
+		latest = reset.latest;
+		stale = reset.stale;
+		replaceConflictOpen = false;
+		skipFirstSync = false;
+	}
+
+	$effect(() => {
+		void dirtyPatch;
+		void dirty;
+		untrack(() => {
+			if (skipFirstSync) {
+				skipFirstSync = false;
+				return;
+			}
+			syncNtpToQueue();
+		});
+	});
+
+	function ntpContributionExists(): boolean {
+		return pendingState.items.some(
+			(item) =>
+				item.key === 'settings:config' &&
+				item.op === 'settings.patch' &&
+				Boolean(item.contributions?.ntp)
+		);
+	}
+
+	function buildContribution(): StageConfigFieldsInput {
+		const patch = dirtyPatch;
+		const dirtyFields = Object.keys(patch);
+		const baseValues: Record<string, unknown> = {};
+		if ('ntp_enabled' in patch) baseValues.ntp_enabled = base.enabled;
+		if ('ntp_servers' in patch) baseValues.ntp_servers = [...base.servers];
+		const issues: ValidationIssue[] = [];
+		validation.errors.servers.forEach((message) => {
+			if (!message) return;
+			issues.push({
+				message,
+				field: 'ntp_servers',
+				target: { tab: 'ntp', field: 'ntp_servers' }
+			});
+		});
+		if (validation.errors.form) {
+			issues.push({
+				message: validation.errors.form,
+				field: 'ntp_servers',
+				target: { tab: 'ntp', field: 'ntp_servers' }
+			});
+		}
+		return {
+			patch,
+			dirtyFields,
+			base: baseValues,
+			validation: issues,
+			target: { tab: 'ntp' }
+		};
+	}
+
+	function syncNtpToQueue(): void {
+		if (saveBusy || replaceConflictOpen) return;
+		if (!dirty) {
+			if (!hasStagedConfigReplace() && ntpContributionExists()) {
+				try {
+					clearConfigFieldGroup('ntp');
+				} catch {
+					// A concurrent save may have made the queue busy.
+				}
+			}
+			return;
+		}
+		if (hasStagedConfigReplace()) {
+			replaceConflictOpen = true;
+			return;
+		}
+		try {
+			stageConfigFields('ntp', buildContribution());
+		} catch {
+			// The store rejects staging while saving; inputs are disabled then.
+		}
+	}
 
 	// Host status state.
 	let status = $state<NtpStatusResponse | null>(null);
@@ -132,19 +245,13 @@
 	let statusController: AbortController | null = null;
 	let statusView = $derived(status ? describeNtpStatus(status) : null);
 
-	// Action state shared across save/push/resync so the settings page can
-	// disable tab switching while a write is in flight.
-	let pending = $state<PendingAction | null>(null);
-	let actionBusy = $derived(pending !== null);
 	let dialog = $state<DialogKind | null>(null);
-	let dialogError = $state<string | null>(null);
-	let controlNotice = $state<string | null>(null);
-	let activeController: AbortController | null = null;
-	let cancelled = false;
-	let runToken = 0;
-
-	let controlsDisabled = $derived(!canManage || disabled || actionBusy);
-	let pushDisabled = $derived(controlsDisabled || pushBlockedReason !== null);
+	let queuedAction = $derived(
+		pendingState.items.some((item) => item.key === 'ntp:push' || item.key === 'ntp:resync')
+	);
+	let controlNotice = $derived(
+		queuedAction ? '已加入待保存队列，点击顶栏保存后执行。' : null
+	);
 
 	let alive = true;
 	const controllers: AbortController[] = [];
@@ -157,10 +264,6 @@
 		const index = controllers.indexOf(controller);
 		if (index !== -1) controllers.splice(index, 1);
 	}
-
-	$effect(() => {
-		onBusyChange?.(actionBusy);
-	});
 
 	let lastRefreshKey = untrack(() => statusRefreshKey);
 	$effect(() => {
@@ -176,15 +279,13 @@
 
 	onDestroy(() => {
 		alive = false;
-		runToken += 1;
 		statusRequestId += 1;
-		if (activeController) {
-			activeController.abort();
-			activeController = null;
+		if (statusController) {
+			statusController.abort();
+			statusController = null;
 		}
 		for (const controller of controllers) controller.abort();
 		controllers.length = 0;
-		onBusyChange?.(false);
 	});
 
 	function ledClass(tone: NtpTone | undefined): string {
@@ -219,30 +320,21 @@
 	}
 
 	function updateServer(index: number, value: string): void {
+		if (controlsDisabled) return;
 		draft = {
 			enabled: draft.enabled,
 			servers: draft.servers.map((server, current) => (current === index ? value : server))
 		};
-		fieldErrors = fieldErrors.map((error, current) => (current === index ? null : error));
-		formError = null;
-		saveError = null;
-		saveNotice = null;
 	}
 
 	function toggleEnabled(checked: boolean): void {
+		if (controlsDisabled) return;
 		draft = { enabled: checked, servers: [...draft.servers] };
-		formError = null;
-		saveError = null;
-		saveNotice = null;
 	}
 
 	async function addServer(): Promise<void> {
 		if (controlsDisabled || draft.servers.length >= MAX_NTP_SERVERS) return;
 		draft = { enabled: draft.enabled, servers: addNtpServer(draft.servers) };
-		fieldErrors = [];
-		formError = null;
-		saveError = null;
-		saveNotice = null;
 		const index = draft.servers.length - 1;
 		await tick();
 		const element = document.getElementById(`ntp-server-${index}`);
@@ -255,199 +347,155 @@
 	function removeServer(index: number): void {
 		if (controlsDisabled) return;
 		draft = { enabled: draft.enabled, servers: removeNtpServer(draft.servers, index) };
-		fieldErrors = [];
-		formError = null;
-		saveError = null;
-		saveNotice = null;
 	}
 
 	function moveServer(index: number, delta: number): void {
 		if (controlsDisabled) return;
 		draft = { enabled: draft.enabled, servers: moveNtpServer(draft.servers, index, delta) };
-		fieldErrors = [];
-		formError = null;
-		saveError = null;
-		saveNotice = null;
 	}
 
 	function resetChanges(): void {
 		if (controlsDisabled) return;
+		if (!hasStagedConfigReplace() && ntpContributionExists()) {
+			try {
+				clearConfigFieldGroup('ntp');
+			} catch {
+				// Ignore a queue that became busy.
+			}
+		}
 		const current: NtpDraftState = untrack(() => ({ base, draft, latest, stale }));
 		const reset = resetNtpDraftToLatest(current);
 		base = reset.base;
 		draft = reset.draft;
 		latest = reset.latest;
 		stale = reset.stale;
-		fieldErrors = [];
-		formError = null;
-		saveError = null;
-		saveNotice = null;
+		replaceConflictOpen = false;
+		skipFirstSync = false;
 	}
 
-	async function handleSubmit(event: SubmitEvent): Promise<void> {
-		event.preventDefault();
-		if (controlsDisabled || !dirty) return;
-		const validation = validateNtpForm({ enabled: draft.enabled, servers: draft.servers });
-		if (!validation.valid) {
-			fieldErrors = validation.errors.servers;
-			formError = validation.errors.form ?? '请修正 NTP 服务器配置中的错误。';
-			saveError = null;
-			saveNotice = null;
+	function cancelReplaceConflict(): void {
+		replaceConflictOpen = false;
+		draft = { enabled: base.enabled, servers: [...base.servers] };
+	}
+
+	function confirmReplaceConflict(): void {
+		if (saveBusy) return;
+		replaceConflictOpen = false;
+		try {
+			removeConfigReplace();
+		} catch {
 			return;
 		}
-		const patch = buildNtpPatch(base, draft);
-		if (Object.keys(patch).length === 0) return;
-		const token = ++runToken;
-		const controller = new AbortController();
-		trackController(controller);
-		pending = 'save';
-		fieldErrors = [];
-		formError = null;
-		saveError = null;
-		saveNotice = null;
+		// Removing the replace item bumps configResetNonce; this edit intentionally
+		// replaces it, so keep the local draft instead of resetting to baseline.
+		lastConfigResetNonce = pendingState.configResetNonce;
+		if (!dirty) return;
 		try {
-			const next = await patchSettings(patch);
-			if (!alive || token !== runToken) return;
-			const rebased = applyNtpSavedValues(settingsValues(next));
-			base = rebased.base;
-			draft = rebased.draft;
-			latest = rebased.latest;
-			stale = rebased.stale;
-			fieldErrors = [];
-			formError = null;
-			saveNotice = next.draft_pending
-				? 'NTP 配置已保存到草稿，请到「应用」页应用配置。'
-				: 'NTP 配置已保存（当前没有待应用变更）。';
-			await Promise.resolve(onSaved?.(next));
-		} catch (error) {
-			if (!alive || token !== runToken) return;
-			if (error instanceof ApiError && error.status === 400) {
-				const detail = error.detail || error.message || '';
-				fieldErrors = mapNtpServerDetailToRows(detail, draft.servers);
-				formError = translateNtpValidationDetail(detail);
-				saveError = null;
-			} else {
-				saveError = `保存草稿失败：${describeNtpError(error)}`;
-			}
-		} finally {
-			releaseController(controller);
-			if (alive && token === runToken) pending = null;
+			stageConfigFields('ntp', buildContribution());
+		} catch {
+			// Ignore a queue that became busy.
 		}
 	}
 
 	function openDialog(kind: DialogKind): void {
 		if (controlsDisabled) return;
-		if (kind === 'push' && pushBlockedReason) return;
-		dialogError = null;
 		dialog = kind;
 	}
 
 	function closeDialog(): void {
-		if (dialog !== null && pending !== null) {
-			cancelled = true;
-			activeController?.abort();
+		dialog = null;
+	}
+
+	function confirmPush(): void {
+		if (controlsDisabled) return;
+		try {
+			enqueueAction('ntp.push', undefined, { target: { tab: 'ntp' } });
+		} catch {
 			return;
 		}
 		dialog = null;
-		dialogError = null;
 	}
 
-	async function confirmPush(): Promise<void> {
-		if (pending !== null || pushBlockedReason) return;
-		if (!canManage || disabled) return;
-		cancelled = false;
-		dialogError = null;
-		controlNotice = null;
-		const token = ++runToken;
-		const controller = new AbortController();
-		activeController = controller;
-		trackController(controller);
-		pending = 'push';
+	function confirmResync(): void {
+		if (controlsDisabled) return;
 		try {
-			const result = await applyNtpToHost(api, { signal: controller.signal });
-			if (!alive || token !== runToken) return;
-			if (cancelled) {
-				dialog = null;
-				dialogError = null;
-				controlNotice = '已取消下发操作（主机可能未完成该操作），请稍后刷新状态确认。';
-				return;
-			}
-			dialog = null;
-			dialogError = null;
-			controlNotice = result.enabled
-				? `NTP 配置已下发到主机（已启用，共 ${result.servers.length} 个服务器）。`
-				: 'NTP 配置已下发到主机（已关闭 Sentinel 管理的系统时间同步）。';
-			await refreshStatus();
-			try {
-				await Promise.resolve(onRefresh?.());
-			} catch {
-				// The push itself succeeded; a page refresh failure is reported by the page.
-			}
-		} catch (error) {
-			if (!alive || token !== runToken) return;
-			if (cancelled) {
-				dialog = null;
-				dialogError = null;
-				controlNotice = '已取消下发操作（主机可能未完成该操作），请稍后刷新状态确认。';
-				return;
-			}
-			const message = `下发配置失败：${describeNtpError(error)}`;
-			if (dialog) dialogError = message;
-			else controlNotice = message;
-		} finally {
-			releaseController(controller);
-			if (activeController === controller) activeController = null;
-			if (alive && token === runToken) pending = null;
+			enqueueAction('ntp.resync', undefined, { target: { tab: 'ntp' } });
+		} catch {
+			return;
 		}
+		dialog = null;
 	}
 
-	async function confirmResync(): Promise<void> {
-		if (pending !== null) return;
-		if (!canManage || disabled) return;
-		cancelled = false;
-		dialogError = null;
-		controlNotice = null;
-		const token = ++runToken;
-		const controller = new AbortController();
-		activeController = controller;
-		trackController(controller);
-		pending = 'resync';
-		try {
-			const result = await resyncNtp(api, { signal: controller.signal });
-			if (!alive || token !== runToken) return;
-			if (cancelled) {
-				dialog = null;
-				dialogError = null;
-				controlNotice = '已取消重新同步请求（主机可能未完成该操作），请稍后刷新状态确认。';
-				return;
-			}
-			dialog = null;
-			dialogError = null;
-			controlNotice = result.resynced
-				? '已请求主机重新同步时间，正在刷新状态…'
-				: '重新同步请求已提交。';
-			await refreshStatus();
-		} catch (error) {
-			if (!alive || token !== runToken) return;
-			if (cancelled) {
-				dialog = null;
-				dialogError = null;
-				controlNotice = '已取消重新同步请求（主机可能未完成该操作），请稍后刷新状态确认。';
-				return;
-			}
-			const message = `重新同步失败：${describeNtpError(error)}`;
-			if (dialog) dialogError = message;
-			else controlNotice = message;
-		} finally {
-			releaseController(controller);
-			if (activeController === controller) activeController = null;
-			if (alive && token === runToken) pending = null;
+	function focusNtpElement(element: Element | null): boolean {
+		if (!(element instanceof HTMLElement)) return false;
+		element.scrollIntoView({ block: 'center' });
+		element.focus();
+		return true;
+	}
+
+	let handledLocateNonce = 0;
+	$effect(() => {
+		const request = pendingState.locateRequest;
+		if (!request || request.target.tab !== 'ntp') return;
+		if (request.target.anchor && !request.target.field && request.target.anchor !== 'ntp-panel') {
+			return;
 		}
+		if (request.nonce === handledLocateNonce) return;
+		handledLocateNonce = request.nonce;
+		void locateInPanel(request.target);
+	});
+
+	async function locateInPanel(target: LocateTarget): Promise<void> {
+		await tick();
+		const root = panelEl ?? document.querySelector<HTMLElement>('[data-testid="ntp-panel"]');
+		let focused = false;
+		if (target.field === 'ntp_enabled') {
+			focused = focusNtpElement(
+				root?.querySelector('[data-testid="ntp-enabled-toggle"]') ?? null
+			);
+		} else if (target.field === 'ntp_servers' || target.field?.startsWith('ntp_server')) {
+			const invalidIndex = fieldErrors.findIndex((error) => Boolean(error));
+			const index = invalidIndex >= 0 ? invalidIndex : 0;
+			const input =
+				root?.querySelector(`[data-testid="ntp-server-input-${index}"]`) ??
+				root?.querySelector(`[data-testid="ntp-server-row-${index}"] input`);
+			focused = focusNtpElement(input ?? null);
+			if (!focused) {
+				focused = focusNtpElement(
+					root?.querySelector('[data-testid="ntp-add-server-button"]') ?? null
+				);
+			}
+		} else if (target.anchor) {
+			const anchor = target.anchor.replace(/[^a-zA-Z0-9_-]/g, '');
+			const element = anchor ? document.querySelector(`[data-anchor="${anchor}"]`) : null;
+			if (element instanceof HTMLElement) {
+				element.scrollIntoView({ block: 'center' });
+				focused = true;
+			}
+		}
+		if (!focused) {
+			const invalidIndex = fieldErrors.findIndex((error) => Boolean(error));
+			if (invalidIndex >= 0) {
+				focused = focusNtpElement(
+					root?.querySelector(`[data-testid="ntp-server-input-${invalidIndex}"]`) ?? null
+				);
+			} else if (formError) {
+				const errorElement = root?.querySelector<HTMLElement>('[data-testid="ntp-form-error"]');
+				if (errorElement) {
+					errorElement.scrollIntoView({ block: 'center' });
+					focused = true;
+				}
+			}
+		}
+		if (!focused) {
+			root?.scrollIntoView({ block: 'start' });
+		}
+		clearLocate();
 	}
 </script>
 
 {#if canManage}
-	<div class="min-w-0 space-y-4" data-testid="ntp-panel">
+	<div class="min-w-0 space-y-4" data-testid="ntp-panel" bind:this={panelEl}>
 		<section
 			class="panel min-w-0 p-3"
 			data-testid="ntp-status-card"
@@ -488,25 +536,22 @@
 						class="btn btn-md btn-primary"
 						data-testid="ntp-push-button"
 						onclick={() => openDialog('push')}
-						disabled={pushDisabled}
-						aria-describedby={pushBlockedReason ? 'ntp-push-hint' : undefined}
-						title={pushBlockedReason ?? '将已应用的 NTP 配置写入主机并重载时间同步服务'}
+						disabled={controlsDisabled}
+						aria-describedby="ntp-push-hint"
+						title="将当前已应用的 NTP 配置写入主机并重载时间同步服务"
 					>
 						下发配置到主机
 					</button>
 				</div>
 			</header>
 
-			{#if pushBlockedReason}
-				<p
-					id="ntp-push-hint"
-					class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-3 py-2 text-[12px] leading-snug break-words text-warn [overflow-wrap:anywhere]"
-					role="status"
-					data-testid="ntp-push-hint"
-				>
-					{pushBlockedReason}
-				</p>
-			{/if}
+			<p
+				id="ntp-push-hint"
+				class="panel-sunken mt-2 px-3 py-2 text-[12px] leading-snug break-words text-ink-3 [overflow-wrap:anywhere]"
+				data-testid="ntp-push-hint"
+			>
+				显式下发使用当前已应用的 NTP 配置；表单中的更改请点击顶栏保存统一应用。
+			</p>
 
 			{#if statusError}
 				<div
@@ -633,7 +678,7 @@
 							? 'border-warn-line bg-warn-bg text-warn'
 							: 'border-line bg-sunken text-ink-3'}"
 					>
-						{dirty ? '有未保存更改' : '没有未保存更改'}
+						{dirty ? '有待保存更改' : '没有待保存更改'}
 					</span>
 					<span class="num text-ink-3">{draft.servers.length}/{MAX_NTP_SERVERS}</span>
 				</div>
@@ -646,7 +691,7 @@
 					data-testid="ntp-stale-banner"
 				>
 					<span class="min-w-0 break-words [overflow-wrap:anywhere]">
-						配置已在其他位置更新；保存将只提交你修改的字段，重置更改可加载最新配置。
+						配置已在其他位置更新；继续暂存将只提交你修改的字段，重置更改可加载最新配置。
 					</span>
 					<button
 						type="button"
@@ -660,20 +705,20 @@
 				</div>
 			{/if}
 
-			<form class="mt-3 min-w-0 space-y-3" onsubmit={(event) => void handleSubmit(event)} novalidate>
+			<form class="mt-3 min-w-0 space-y-3" onsubmit={(event) => event.preventDefault()} novalidate>
 				<label
 					class="flex min-w-0 items-start gap-2 border border-line bg-surface p-2.5 text-[12px]"
 				>
 					<input
 						type="checkbox"
-						class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-primary"
+						class="checkbox mt-0.5"
 						data-testid="ntp-enabled-toggle"
 						checked={draft.enabled}
 						onchange={(event) => toggleEnabled(event.currentTarget.checked)}
 						disabled={controlsDisabled}
 					/>
 					<span class="min-w-0">
-						<span class="block font-medium text-ink" data-testid="ntp-enabled-label">启用系统时间同步</span>
+						<span class="field-label" data-testid="ntp-enabled-label">启用系统时间同步</span>
 						<span class="mt-0.5 block break-words text-[11px] leading-snug text-ink-3">
 							关闭后不会启用 Sentinel 管理的 NTP 配置；禁用时允许服务器列表为空。下发禁用配置到主机会移除
 							Sentinel 管理的 NTP 配置文件并停用对应服务。
@@ -811,26 +856,6 @@
 					</ul>
 				</div>
 
-				{#if saveError}
-					<p
-						class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] leading-snug break-words text-danger [overflow-wrap:anywhere]"
-						role="alert"
-						data-testid="ntp-save-error"
-					>
-						{saveError}
-					</p>
-				{/if}
-
-				{#if saveNotice}
-					<p
-						class="border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] leading-snug break-words text-ok [overflow-wrap:anywhere]"
-						role="status"
-						data-testid="ntp-save-notice"
-					>
-						{saveNotice}
-					</p>
-				{/if}
-
 				<div class="flex flex-wrap items-center justify-end gap-2">
 					<button
 						type="button"
@@ -841,17 +866,45 @@
 					>
 						{staleDirty ? '放弃草稿并加载最新配置' : '重置更改'}
 					</button>
-					<button
-						type="submit"
-						class="btn btn-md btn-primary"
-						data-testid="ntp-save-button"
-						disabled={controlsDisabled || !dirty}
-					>
-						{pending === 'save' ? '保存中…' : '保存草稿'}
-					</button>
 				</div>
 			</form>
 		</section>
+	</div>
+{/if}
+
+{#if canManage && replaceConflictOpen}
+	<div
+		class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+		role="alertdialog"
+		aria-modal="true"
+		aria-label="确认替换整份替换项"
+		data-testid="replace-conflict-dialog"
+		use:dialogFocus={{ onCancel: cancelReplaceConflict }}
+	>
+		<div class="dialog-panel w-full max-w-[440px] p-4">
+			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认替换整份替换项</h3>
+			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+				已暂存整份替换（导入/回滚/重新生成），继续修改字段将替换该整份替换项，是否继续？
+			</p>
+			<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+				<button
+					type="button"
+					class="btn btn-md btn-secondary"
+					onclick={cancelReplaceConflict}
+					disabled={saveBusy}
+				>
+					取消
+				</button>
+				<button
+					type="button"
+					class="btn btn-md btn-danger-solid"
+					onclick={confirmReplaceConflict}
+					disabled={saveBusy}
+				>
+					确认替换
+				</button>
+			</div>
+		</div>
 	</div>
 {/if}
 
@@ -862,22 +915,13 @@
 		aria-modal="true"
 		aria-label="确认重新同步主机时间"
 		data-testid="ntp-resync-dialog"
-		use:dialogFocus={{ onCancel: () => closeDialog() }}
+		use:dialogFocus={{ onCancel: closeDialog }}
 	>
 		<div class="dialog-panel w-full max-w-[480px] min-w-0 p-4">
 			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认重新同步主机时间</h3>
 			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-				将通过主机时间同步服务重新同步时钟，期间时间同步可能短暂中断。
+				确认后将加入待保存队列，点击顶栏保存后执行：将通过主机时间同步服务重新同步时钟，期间时间同步可能短暂中断。
 			</p>
-			{#if dialogError}
-				<p
-					class="mt-3 break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-2 text-[12px] text-danger [overflow-wrap:anywhere]"
-					role="alert"
-					data-testid="ntp-dialog-error"
-				>
-					{dialogError}
-				</p>
-			{/if}
 			<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 				<button
 					type="button"
@@ -885,16 +929,16 @@
 					data-testid="ntp-dialog-cancel"
 					onclick={closeDialog}
 				>
-					{pending === 'resync' ? '取消等待' : '取消'}
+					取消
 				</button>
 				<button
 					type="button"
 					class="btn btn-md btn-primary"
 					data-testid="ntp-dialog-confirm"
-					onclick={() => void confirmResync()}
-					disabled={pending !== null}
+					onclick={confirmResync}
+					disabled={controlsDisabled}
 				>
-					{pending === 'resync' ? '提交中…' : '确认重新同步'}
+					确认重新同步
 				</button>
 			</div>
 		</div>
@@ -908,26 +952,17 @@
 		aria-modal="true"
 		aria-label="确认下发 NTP 配置到主机"
 		data-testid="ntp-push-dialog"
-		use:dialogFocus={{ onCancel: () => closeDialog() }}
+		use:dialogFocus={{ onCancel: closeDialog }}
 	>
 		<div class="dialog-panel w-full max-w-[480px] min-w-0 p-4">
 			<h3 class="text-[15px] leading-snug font-semibold text-ink">确认下发 NTP 配置到主机</h3>
 			<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-				将把当前已应用的 NTP 配置写入主机并重载主机时间同步服务。若主机上没有可用的时间同步服务，或配置目录不可写，操作会失败并保留原配置。
+				确认后将加入待保存队列，点击顶栏保存后执行。保存后会把当前已应用的 NTP 配置写入主机并重载主机时间同步服务。若主机上没有可用的时间同步服务，或配置目录不可写，操作会失败并保留原配置。
 			</p>
 			<p class="mt-2 break-all text-[12px] leading-relaxed text-ink-3 [overflow-wrap:anywhere]">
 				当前已应用配置：{settings.ntp_enabled ? '已启用' : '已禁用'}，
 				{settings.ntp_servers.length} 个服务器（{settings.ntp_servers.join('、') || '无'}）。
 			</p>
-			{#if dialogError}
-				<p
-					class="mt-3 break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-2 text-[12px] text-danger [overflow-wrap:anywhere]"
-					role="alert"
-					data-testid="ntp-dialog-error"
-				>
-					{dialogError}
-				</p>
-			{/if}
 			<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 				<button
 					type="button"
@@ -935,16 +970,16 @@
 					data-testid="ntp-dialog-cancel"
 					onclick={closeDialog}
 				>
-					{pending === 'push' ? '取消等待' : '取消'}
+					取消
 				</button>
 				<button
 					type="button"
 					class="btn btn-md btn-primary"
 					data-testid="ntp-dialog-confirm"
-					onclick={() => void confirmPush()}
-					disabled={pending !== null}
+					onclick={confirmPush}
+					disabled={controlsDisabled}
 				>
-					{pending === 'push' ? '提交中…' : '确认下发'}
+					确认下发
 				</button>
 			</div>
 		</div>

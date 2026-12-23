@@ -396,7 +396,7 @@
 			novalidate
 		>
 			<label class="block min-w-0">
-				<span class="field-label font-medium text-ink-2">用户名</span>
+				<span class="field-label">用户名</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0 {createErrors.username ? 'border-danger' : ''}"
@@ -411,7 +411,7 @@
 				{/if}
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label font-medium text-ink-2">角色</span>
+				<span class="field-label">角色</span>
 				<select
 					class="input mt-1 min-w-0"
 					bind:value={createForm.role}
@@ -426,12 +426,12 @@
 				{/if}
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label flex flex-wrap items-center gap-2 font-medium text-ink-2">
+				<span class="field-label flex flex-wrap items-center gap-2">
 					<span>口令（可选）</span>
 					<span class="flex items-center gap-1 text-[11px] font-normal text-ink-3">
 						<input
 							type="checkbox"
-							class="h-3.5 w-3.5 accent-primary"
+							class="checkbox"
 							bind:checked={createForm.generateTemporary}
 							onchange={() => (createErrors = { ...createErrors, password: '' })}
 							disabled={controlsDisabled}
@@ -457,7 +457,7 @@
 			</label>
 			<button
 				type="submit"
-				class="btn btn-md btn-primary h-fit"
+				class="btn btn-md btn-primary self-end justify-self-start"
 				disabled={controlsDisabled}
 			>
 				{createBusy ? '创建中…' : '创建用户'}
@@ -557,7 +557,7 @@
 							</div>
 							<div class="flex flex-wrap items-center gap-1.5">
 								<select
-									class="input h-7 w-auto py-0 text-[12px]"
+									class="input-sm"
 									value={draftRole}
 									onchange={(event) => {
 										roleDrafts = {
@@ -686,7 +686,7 @@
 					<label class="flex items-start gap-1.5 text-[12px] font-medium text-ink-2">
 						<input
 							type="checkbox"
-							class="mt-0.5 h-3.5 w-3.5 accent-primary"
+							class="checkbox mt-0.5"
 							bind:checked={resetForm.generateTemporary}
 							onchange={() => {
 								resetErrors = {};
@@ -700,7 +700,7 @@
 							<span class="field-label">新口令</span>
 							<input
 								type="password"
-								class="input mt-1 min-w-0"
+								class="input mt-1 min-w-0 {resetErrors.password ? 'border-danger' : ''}"
 								bind:value={resetForm.password}
 								oninput={() => (resetErrors = { ...resetErrors, password: '' })}
 								disabled={controlsDisabled}

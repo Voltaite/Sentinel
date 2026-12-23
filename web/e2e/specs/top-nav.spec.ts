@@ -441,6 +441,15 @@ test('desktop top navigation: single-row topbar, eight ordered links, active sta
 
 	await expectActiveNav(page, '总览');
 
+	const saveButton = page.getByTestId('topbar-save');
+	await expect(saveButton).toBeVisible();
+	await expect(saveButton).toHaveAttribute('aria-label', '保存更改');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'idle');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	const queueButton = page.getByTestId('topbar-save-queue');
+	await expect(queueButton).toBeVisible();
+	await expect(queueButton).toHaveAttribute('aria-label', '查看保存队列');
+
 	await navLink(page, '设置').click();
 	await expect(page).toHaveURL(/\/settings$/);
 	await expectActiveNav(page, '设置');
@@ -478,11 +487,28 @@ test('narrow viewports: single-row topbar navigation stays visible, scrolls hori
 		);
 
 		const layout = await page.evaluate(() => {
+			const header = document.querySelector<HTMLElement>('header');
 			const element = document.querySelector<HTMLElement>('header nav[aria-label="主导航"]');
-			if (!element) throw new Error('main navigation not found');
+			const save = document.querySelector<HTMLElement>('header [data-testid="topbar-save"]');
+			const queue = document.querySelector<HTMLElement>('header [data-testid="topbar-save-queue"]');
+			if (!header || !element || !save || !queue) throw new Error('main navigation not found');
+			const toRect = (target: HTMLElement) => {
+				const rect = target.getBoundingClientRect();
+				return {
+					left: rect.left,
+					right: rect.right,
+					top: rect.top,
+					bottom: rect.bottom,
+					width: rect.width,
+					height: rect.height
+				};
+			};
 			return {
 				scrollWidth: document.documentElement.scrollWidth,
 				innerWidth: window.innerWidth,
+				header: toRect(header),
+				save: toRect(save),
+				queue: toRect(queue),
 				navScrollWidth: element.scrollWidth,
 				navClientWidth: element.clientWidth,
 				overflowX: getComputedStyle(element).overflowX
@@ -493,8 +519,43 @@ test('narrow viewports: single-row topbar navigation stays visible, scrolls hori
 			`${viewport.width}x${viewport.height}: page horizontal overflow`
 		).toBeLessThanOrEqual(layout.innerWidth + 1);
 		expect(['auto', 'scroll']).toContain(layout.overflowX);
+		expect(
+			layout.header.height,
+			`${viewport.width}x${viewport.height}: header should stay single-row`
+		).toBeLessThanOrEqual(65);
+		for (const [name, control] of [
+			['save button', layout.save],
+			['queue button', layout.queue]
+		] as const) {
+			expect(control.width, `${viewport.width}x${viewport.height}: ${name} measurable`).toBeGreaterThan(0);
+			expect(control.height, `${viewport.width}x${viewport.height}: ${name} measurable`).toBeGreaterThan(0);
+			expect(
+				control.left,
+				`${viewport.width}x${viewport.height}: ${name} should stay in viewport`
+			).toBeGreaterThanOrEqual(-1);
+			expect(
+				control.right,
+				`${viewport.width}x${viewport.height}: ${name} should stay in viewport`
+			).toBeLessThanOrEqual(layout.innerWidth + 1);
+			expect(
+				control.top,
+				`${viewport.width}x${viewport.height}: ${name} should sit inside the header`
+			).toBeGreaterThanOrEqual(layout.header.top - 1);
+			expect(
+				control.bottom,
+				`${viewport.width}x${viewport.height}: ${name} should sit inside the header`
+			).toBeLessThanOrEqual(layout.header.bottom + 1);
+		}
 
 		if (viewport.width === 320) {
+			expect(
+				layout.queue.width,
+				`${viewport.width}x${viewport.height}: queue button stays compact 28px wide`
+			).toBeGreaterThanOrEqual(24);
+			expect(
+				layout.queue.height,
+				`${viewport.width}x${viewport.height}: queue button stays compact 28px tall`
+			).toBeGreaterThanOrEqual(24);
 			expect(
 				layout.navScrollWidth,
 				`${viewport.width}x${viewport.height}: nav must overflow so it is a horizontal scroll container`
@@ -510,6 +571,12 @@ test('narrow viewports: single-row topbar navigation stays visible, scrolls hori
 				scrolled,
 				`${viewport.width}x${viewport.height}: nav row should scroll horizontally`
 			).toBeGreaterThan(0);
+			const queueButton = page.getByTestId('topbar-save-queue');
+			await expect(queueButton, '320x640: queue button should be visible').toBeVisible();
+			await queueButton.click();
+			await expect(page.getByTestId('save-panel'), '320x640: queue button opens save panel').toBeVisible();
+			await page.getByTestId('save-panel-close').click();
+			await expect(page.getByTestId('save-panel')).toHaveCount(0);
 		}
 
 		const settings = navLink(page, '设置');

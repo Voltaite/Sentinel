@@ -12,7 +12,13 @@ import {
 	type Me,
 	type Session
 } from '../api/client';
-import { loginSession, logoutSession, restoreSession, sessionStore } from './session';
+import {
+	loginSession,
+	logoutSession,
+	refreshSession,
+	restoreSession,
+	sessionStore
+} from './session';
 
 function makeClient(
 	fetchMock: (request: Request) => Promise<Response>,
@@ -147,6 +153,64 @@ describe('restoreSession', () => {
 		resolveFetch(errorResponse(401, 'unauthorized', 'authentication required'));
 		await pending;
 		expect(get(sessionStore).status).toBe('anonymous');
+	});
+});
+
+describe('refreshSession', () => {
+	it('updates the identity without ever entering loading', async () => {
+		sessionStore.set({ status: 'authenticated', user: alice, error: null });
+		const statuses: string[] = [];
+		const unsubscribe = sessionStore.subscribe((state) => statuses.push(state.status));
+		const client = makeClient(async () => jsonResponse(bob));
+
+		const refreshed = await refreshSession(client);
+		unsubscribe();
+
+		expect(refreshed).toBe(true);
+		expect(statuses).not.toContain('loading');
+		const state = get(sessionStore);
+		expect(state.status).toBe('authenticated');
+		expect(state.user?.username).toBe('bob');
+		expect(state.error).toBeNull();
+	});
+
+	it('turns a 401 into the existing anonymous state', async () => {
+		sessionStore.set({ status: 'authenticated', user: alice, error: null });
+		const client = makeClient(async () =>
+			errorResponse(401, 'unauthorized', 'authentication required')
+		);
+
+		await expect(refreshSession(client)).resolves.toBe(false);
+
+		const state = get(sessionStore);
+		expect(state.status).toBe('anonymous');
+		expect(state.user).toBeNull();
+	});
+
+	it('keeps the last known identity on a transient failure', async () => {
+		sessionStore.set({ status: 'authenticated', user: alice, error: null });
+		const client = makeClient(async () => errorResponse(500, 'internal', 'boom'));
+
+		await expect(refreshSession(client)).resolves.toBe(false);
+
+		expect(get(sessionStore)).toEqual({
+			status: 'authenticated',
+			user: alice,
+			error: null
+		});
+	});
+
+	it('does not set the error screen when the session was never established', async () => {
+		sessionStore.set({ status: 'loading', user: null, error: null });
+		const client = makeClient(async () => errorResponse(503, 'unavailable', 'down'));
+
+		await expect(refreshSession(client)).resolves.toBe(false);
+
+		expect(get(sessionStore)).toEqual({
+			status: 'loading',
+			user: null,
+			error: null
+		});
 	});
 });
 

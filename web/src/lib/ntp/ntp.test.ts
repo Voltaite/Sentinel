@@ -289,6 +289,24 @@ describe('NTP draft sync with external refreshes', () => {
 		expect(synced.base).not.toBe(dirtyState.base);
 	});
 
+	it('adopts an incoming snapshot that matches the dirty draft as clean baseline', () => {
+		const draft = { enabled: initial.enabled, servers: ['ntp.one.example', 'ntp.local.example'] };
+		const dirtyState: NtpDraftState = {
+			base: initial,
+			draft,
+			latest: { enabled: initial.enabled, servers: [...initial.servers] },
+			stale: false
+		};
+		const synced = resolveNtpDraftSync(dirtyState, draft);
+		expect(synced).toEqual({
+			base: draft,
+			draft,
+			latest: draft,
+			stale: false
+		});
+		expect(isNtpDirty(synced.base, synced.draft)).toBe(false);
+	});
+
 	it('ignores an incoming snapshot identical to latest', () => {
 		const state = cleanState(initial);
 		expect(resolveNtpDraftSync(state, initial)).toBe(state);

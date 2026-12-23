@@ -266,7 +266,7 @@ export function resolveNtpDraftSync(
 ): NtpDraftState {
 	if (ntpValuesEqual(state.latest, incomingLatest)) return state;
 	const latest = cloneNtpValues(incomingLatest);
-	if (!isNtpDirty(state.base, state.draft)) {
+	if (!isNtpDirty(state.base, state.draft) || ntpValuesEqual(state.draft, latest)) {
 		return {
 			base: cloneNtpValues(latest),
 			draft: cloneNtpValues(latest),

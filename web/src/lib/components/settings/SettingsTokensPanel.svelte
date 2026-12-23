@@ -264,7 +264,7 @@
 
 		<form class="mt-3 grid grid-cols-1 items-end gap-3 sm:grid-cols-2 xl:grid-cols-4" onsubmit={(event) => void submitCreate(event)} novalidate>
 			<label class="block min-w-0">
-				<span class="field-label font-medium text-ink-2">标签名称（可选）</span>
+				<span class="field-label">标签名称（可选）</span>
 				<input
 					type="text"
 					class="input mt-1 min-w-0 {createErrors.name ? 'border-danger' : ''}"
@@ -279,7 +279,7 @@
 				{/if}
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label font-medium text-ink-2">权限范围</span>
+				<span class="field-label">权限范围</span>
 				<select
 					class="input mt-1 min-w-0"
 					bind:value={form.scope}
@@ -293,7 +293,7 @@
 				{/if}
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label font-medium text-ink-2">有效期（天，可选）</span>
+				<span class="field-label">有效期（天，可选）</span>
 				<input
 					type="text"
 					inputmode="numeric"
@@ -311,7 +311,7 @@
 			</label>
 			<button
 				type="submit"
-				class="btn btn-md btn-primary h-fit"
+				class="btn btn-md btn-primary self-end justify-self-start"
 				disabled={controlsDisabled || !canCreate}
 			>
 				{createBusy ? '创建中…' : '创建令牌'}

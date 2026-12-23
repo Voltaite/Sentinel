@@ -314,11 +314,27 @@ body {
 	}
 
 	.field-label {
-		@apply block text-[12px] leading-snug text-ink-3;
+		@apply block text-[12px] leading-snug font-medium text-ink-2;
 	}
 
 	.input {
-		@apply h-8 w-full rounded-none border border-line-strong bg-surface px-2 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60;
+		@apply h-8 w-full rounded-none border border-line-strong bg-surface px-2 text-[13px] text-ink transition-colors duration-150 placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60;
+	}
+
+	.input-sm {
+		@apply h-7 w-auto rounded-none border border-line-strong bg-surface px-2 py-0 text-[12px] text-ink transition-colors duration-150 placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60;
+	}
+
+	.input-area {
+		@apply block min-h-20 w-full resize-y rounded-none border border-line-strong bg-surface px-2 py-1.5 text-[12px] leading-relaxed text-ink transition-colors duration-150 placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60;
+	}
+
+	.checkbox {
+		@apply h-3.5 w-3.5 shrink-0 accent-primary;
+	}
+
+	.radio {
+		@apply h-3.5 w-3.5 accent-primary;
 	}
 
 	.btn {

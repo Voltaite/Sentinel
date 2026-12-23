@@ -4057,3 +4057,28 @@
   原文；测试服务器存在正式部署目录时
   `backup::tests::force_cleanup_guard_rejects_dangerous_directories` 等既有环境测试
   失败仍存在，未修改测试与权限，门禁按既有 `--skip`/记录处理。
+
+## 暂存内核与顶栏统一保存（PR4，已完成）
+
+- **目标与范围**：全站写操作统一“编辑/确认入队 → 顶栏保存统一执行”的暂存内核与交互；本轮接入设置域（配置字段、NTP 字段、服务重启、规则重载、syslog 测试、NTP 显式下发/重新同步、导入、版本回滚、重新生成与 drift 修复），并统一设置页控件样式类；未改后端/API/OpenAPI/迁移。
+- **架构**：
+  - `web/src/lib/pending/types.ts`：`PendingItem`（id/domain/op/key/summary/detail/payload/base/fields/dependsOn/danger/target/validation/status/attempts/operation/contributions）、`PendingState`（items、saveState、stage、summary、globalNotice、restartWatch、panelOpen、locateRequest、configResetNonce、resetEpoch、restartCheckInFlight、dataRevision、owner）、`SaveState`（`idle/staged/saving/applying/restarting/success/partial-failure/error`）、`SaveStage`（`validate/business/config/restart/post-config/rule-tasks/credentials/done`）、错误/结果/重启跟踪模型。
+  - `queue-core.ts`：纯逻辑；`stageConfigFields` 按 `config`/`ntp` 分组贡献合并为同一个 `settings:config` 项（后写覆盖、清空未变字段、保留 secret 三态原值），`stageConfigReplace` 处理 import/rollback/regenerate 整份替换并与字段暂存互斥；`ACTION_CATALOG`/`applyEnqueueAction` 定义 `service.restart`、`rules.reload`、`ntp.push`、`ntp.resync`、`syslog.test` 的 key/danger/target/dependsOn 与按 key 去重；撤销/清空/失败重试重置、成功项清除/失败保留、`resetEpoch` 竞态守卫、用户属主切换重置、`shouldWarnBeforeUnload` 与各项 selector。
+  - `queue.svelte.ts`：runes `$state` store 封装（不持久化），运行期挂载/卸载 `beforeunload`（仅浏览器、幂等），导出定位/撤销/清空/动作入队/面板开关/owner/resetForLogout 等 API。
+  - `executor.ts`：固定阶段管线 `executePendingSave`；校验→业务写入（占位）→配置（PATCH/apply/import/rollback/regenerate）→重启→配置后动作（服务重启/规则重载/NTP 下发与重同步/syslog 测试）→规则任务（占位）→一次性凭据（占位）→完成；配置阶段合并 `needs_restart` 与手动重启只重启一次；重启等待健康恢复（轮询健康、约 150 秒超时、未知结果 3 秒宽限与 409 重试确认、401/403 暂停、停机期间保守处理）；apply 未知结果先查版本基线核对（新已应用版本按成功、更新的 `rejected` 版本判失败并保留草稿、基线不可用时保守重试）；重试分类（短 429 ≤30 秒等待重试一次、5xx/网络退避重试、401/CSRF/离线全局停止、409 等不重试）；202 操作轮询与 `paused` 重启跟踪；`isDeleteOp` 404 幂等与扩展点（`businessStage`/`ruleTasksStage`/`credentialsStage`/`actionHandlers`）。
+  - `save.svelte.ts`：单飞控制器（`startSave`/`retryFailedItems`/`discardFailedItems`/`refreshBaseline`/`continueRestartWait`/`retryRestartCheck`），重启检查 epoch 守卫与不重复 POST 续跑；执行器通过 `ExecutorApi` 使用真实 API client 与 `refreshSession`。
+  - `components/save/`：`SaveButton.svelte`（顶栏保存+队列按钮，`topbar-save`/`topbar-save-queue`、`data-save-state`/`data-pending-count`/`data-failed-count`/`data-blocked-count`/`aria-busy`，窄屏图标+圆点、队列按钮紧凑可见）、`SavePanel.svelte`（`role="dialog"` `aria-modal="false"` 跨路由浮层，计数/分组队列/阶段进度/危险汇总/重启提示与等待诊断/定位/撤销/撤销全部确认/重试失败项/丢弃失败项/刷新基线/全局通知）、`save-display.ts`（中文标签与颜色映射）。
+  - `AppShell.svelte` 集成：顶栏右侧顺序 检索→主题→保存/队列→账号；挂载 `SavePanel`；`startPendingRuntime` 生命周期；按用户名同步 owner（切换用户清空队列）；退出前队列非空确认丢弃（`logout-discard-dialog`）、保存/重启检查中提示等待（`logout-busy-dialog`）；窄屏 `<sm` 隐藏品牌区保留导航宽度。
+  - 设置域入口：`SettingsForm`/`NtpPanel` 字段暂存合并与 `replace-conflict-dialog`、定位（按字段/分组/`data-anchor`：`settings-drift`、`service-control-panel`、`syslog-test-panel`、`settings-versions-panel` 等）、刷新 stale 与队列贡献同步；`SettingsTransferPanel` 导入整份替换、中文字段别名模板/还原、secrets 仅内存；`SettingsVersionsPanel` 回滚整份替换；`ServiceControlPanel`/`SettingsSyslogTestPanel` 动作入队；`routes/settings/+page.svelte` 7 个标签页、队列替换/定位/保存中锁定；样式共享类 `.field-label`（font-medium `ink-2`）/`.input`（过渡）/`.input-sm`/`.input-area`/`.checkbox`/`.radio` 覆盖迁移组件与用户/令牌/审计三个未迁移面板，不新增 JS 表单组件。
+- **关键决策**：
+  - 队列只放浏览器内存、不持久化；刷新/关闭会丢失未保存更改，只用 `beforeunload` 尽力提醒。
+  - 危险操作确认放在加入队列时；保存时不再二次确认，自动 apply 并在需要时自动重启。
+  - apply 返回 `needs_restart` 与手动重启合并为一次重启；重启等待期间阻断操作，超时后由用户继续等待/重试检查/看诊断，不自动回滚、不重复 POST。
+  - 部分成功不自动回滚；成功项清除、失败/阻塞项保留；依赖失败的动作跳过并标阻塞；apply 失败/被拒绝版本保留草稿可修改重试。
+  - 全局停止类型仅 auth/CSRF/offline；429 短等待重试一次、长等待/第二次失败只失败该项；5xx/网络有界重试；202 任务轮询有超时与 `lost` 处理。
+  - 导入密钥模板中文别名 `secretsTemplateDisplay` 生成、`resolveSecretAliases` 还原（原始键优先于别名），密钥只留内存；导出/复制/下载保持只读即时。
+  - 未迁移域保持原有即时写：告警处置/批量处置/抑制、资产/网段、用户/令牌、规则页更新/回滚。
+- **测试与门禁**：Vitest **66 个测试文件 / 879 个用例**全部通过（新增 `lib/pending/{queue-core,executor,save-contract}.test.ts`、`components/save/save-ui.test.ts`、`components/settings/{settings-pending,settings-controls}.test.ts`，并更新 `appshell-topbar.test.ts` 等）；Playwright E2E **22 个 spec / 92 passed**（新增 `e2e/mocks.ts` 与 `e2e/specs/save-flow.spec.ts` 8 个用例；更新 `ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav`/`info-hint` 等）。门禁 `scripts/ci.sh web openapi e2e embed` 通过：lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date、embed 退出码 0。
+- **已知限制**：E2E 的真实重启与真实 NTP 主机下发用路由 mock（避免触发宿主机 root helper，NTP apply 不在真实后端执行）；内存队列刷新/关闭丢失、`beforeunload` 不保证弹窗；重启超时约 150 秒且服务优雅停止可能更久；基线完全不可用时结果未知核对保守重试可能多生成一个版本（不会误判成功）；健康探测/重启检查期间设置页控件锁定；未迁移域与后续扩展点（`rule-tasks` 202 任务、`credentials` 一次性凭据、`business` 业务写入、`actionHandlers`）见 `docs/KNOWN_ISSUES.md` §4.6。
+- **关于与许可测试/去痕**：本轮未改 `/about`、页脚合规区、`no-upstream-names.spec.ts` 的去痕口径；新增可见文案/DOM 属性由 `save-ui.test.ts`/`settings-pending.test.ts` 与 `no-upstream-names.spec.ts` 约束，不新增上游开源名。
+- **文档同步**：`docs/USER.md`（§1/§7/§8/§9）、`docs/CHANGELOG.md`（未发布顶部 PR4 条目）、`docs/KNOWN_ISSUES.md`（§4.6/§8.1）、`docs/ADMIN.md`（§2.2/§2.7/§8.4）、`docs/INSTALL.md`、`docs/UPGRADE.md`、`docs/RUNBOOK.md`、`web/README.md`、`web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md` 与本文件。

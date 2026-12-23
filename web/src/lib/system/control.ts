@@ -443,7 +443,7 @@ function sanitizeControlText(text: string): string {
 		.trim();
 }
 
-function safeControlDetail(raw: string): string | null {
+export function safeControlDetail(raw: string): string | null {
 	const cleaned = sanitizeControlText(raw)
 		.replace(/^[:：\s]+/, '')
 		.replace(/[。.;；\s]+$/, '');

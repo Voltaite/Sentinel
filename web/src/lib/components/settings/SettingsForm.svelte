@@ -1,19 +1,33 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { onDestroy, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 
-	import type { SettingsPatch, SettingsSummary } from '$lib/api/client';
+	import type { SettingsSummary } from '$lib/api/client';
 	import InfoHint from '$lib/components/InfoHint.svelte';
-	import { sourceDescription, sourceDisplayName, sourceFormatLabel } from '$lib/rules/format';
 	import {
-		BOOTSTRAP_READONLY_KEYS
-	} from '$lib/settings/labels';
+		clearConfigFieldGroup,
+		clearLocate,
+		hasStagedConfigReplace,
+		pendingState,
+		removeConfigReplace,
+		stageConfigFields
+	} from '$lib/pending/queue.svelte';
+	import type {
+		LocateTarget,
+		StageConfigFieldsInput,
+		ValidationIssue
+	} from '$lib/pending/types';
+	import { sourceDescription, sourceDisplayName, sourceFormatLabel } from '$lib/rules/format';
+	import { BOOTSTRAP_READONLY_KEYS } from '$lib/settings/labels';
 	import {
 		PASSWORD_FIELD_KEY,
 		RULE_AUTH_KEY_INTENT_LABELS,
+		RULE_AUTH_KEY_PREFIX,
 		SETTINGS_FIELDS,
+		SETTINGS_FIELD_BY_KEY,
 		SETTINGS_GROUPS,
 		buildPatch,
+		canonicalFieldValue,
 		dirtyFieldsByGroup,
 		fieldsForGroup,
 		resetDraftToInitial,
@@ -30,14 +44,12 @@
 		type SettingsDraft,
 		type SettingsGroupId
 	} from '$lib/settings/model';
+	import { dialogFocus } from '$lib/ui/dialog';
 
 	interface Props {
 		settings: SettingsSummary;
 		disabled?: boolean;
 		saving?: boolean;
-		serverFieldErrors?: Record<string, string>;
-		onSave: (patch: SettingsPatch) => Promise<boolean>;
-		onClearFieldError?: (key: string) => void;
 		onDirtyChange?: (dirty: boolean) => void;
 		stale?: boolean;
 		onResetToLatest?: () => void;
@@ -47,18 +59,69 @@
 		settings,
 		disabled = false,
 		saving = false,
-		serverFieldErrors = {},
-		onSave,
-		onClearFieldError,
 		onDirtyChange,
 		stale = false,
 		onResetToLatest
 	}: Props = $props();
 
 	const initial: SettingsDraft = untrack(() => settingsToDraft(settings));
-	let draft = $state<SettingsDraft>(untrack(() => settingsToDraft(settings)));
+
+	function hydrateDraftFromQueue(baseDraft: SettingsDraft): {
+		draft: SettingsDraft;
+		hadContribution: boolean;
+	} {
+		const item = pendingState.items.find(
+			(entry) => entry.key === 'settings:config' && entry.op === 'settings.patch'
+		);
+		const contribution = item?.contributions?.config;
+		if (!contribution) return { draft: baseDraft, hadContribution: false };
+		const patch = contribution.patch as Record<string, unknown>;
+		for (const field of SETTINGS_FIELDS) {
+			if (!(field.key in patch)) continue;
+			const value = patch[field.key];
+			if (field.kind === 'boolean') {
+				baseDraft.fields[field.key] = Boolean(value);
+			} else if (field.kind === 'uids') {
+				baseDraft.fields[field.key] = Array.isArray(value)
+					? value.join(', ')
+					: String(value ?? '');
+			} else {
+				baseDraft.fields[field.key] =
+					value === null || value === undefined ? '' : String(value);
+			}
+		}
+		if ('storage_clickhouse_password' in patch) {
+			const password = patch.storage_clickhouse_password;
+			if (password === '') {
+				baseDraft.passwordMode = 'clear';
+				baseDraft.passwordValue = '';
+			} else {
+				baseDraft.passwordMode = 'set';
+				baseDraft.passwordValue = String(password ?? '');
+			}
+		}
+		const ruleKeys = patch.rule_source_auth_keys;
+		if (ruleKeys && typeof ruleKeys === 'object') {
+			for (const [name, value] of Object.entries(ruleKeys as Record<string, unknown>)) {
+				const slot = ruleAuthKeySlot(name);
+				if (value === '') {
+					baseDraft.ruleAuthKeyClear[slot] = true;
+					baseDraft.ruleAuthKeyValues[slot] = '';
+				} else {
+					baseDraft.ruleAuthKeyClear[slot] = false;
+					baseDraft.ruleAuthKeyValues[slot] = String(value ?? '');
+				}
+			}
+		}
+		return { draft: baseDraft, hadContribution: true };
+	}
+
+	const hydrated = untrack(() => hydrateDraftFromQueue(settingsToDraft(settings)));
+	let draft = $state<SettingsDraft>(hydrated.draft);
 	let activeGroup = $state<SettingsGroupId>('capture');
-	let submitAttempted = $state(false);
+	let formEl: HTMLFormElement | undefined = $state();
+	let replaceConflictOpen = $state(false);
+	let lastConfigResetNonce = untrack(() => pendingState.configResetNonce);
 
 	let preview = $derived(
 		buildPatch(initial, draft, {
@@ -70,6 +133,22 @@
 	let dirtyByGroup = $derived(dirtyFieldsByGroup(initial, draft));
 	let activeFields = $derived(fieldsForGroup(activeGroup));
 	let validationErrorCount = $derived(Object.keys(preview.errors).length);
+	let saveBusy = $derived(
+		saving ||
+			['saving', 'applying', 'restarting'].includes(pendingState.saveState) ||
+			pendingState.restartCheckInFlight
+	);
+	let controlsDisabled = $derived(disabled || saveBusy);
+	let stagedContribution = $derived(
+		pendingState.items.some(
+			(item) =>
+				item.key === 'settings:config' &&
+				item.op === 'settings.patch' &&
+				Boolean(item.contributions?.config)
+		)
+	);
+
+	let skipFirstSync = hydrated.hadContribution;
 
 	$effect(() => {
 		onDirtyChange?.(dirtyCount > 0);
@@ -79,61 +158,155 @@
 		onDirtyChange?.(false);
 	});
 
+	$effect(() => {
+		const nonce = pendingState.configResetNonce;
+		if (nonce === lastConfigResetNonce) return;
+		lastConfigResetNonce = nonce;
+		resetDraftFromQueue();
+	});
+
+	function resetDraftFromQueue(): void {
+		draft = resetDraftToInitial(initial);
+		replaceConflictOpen = false;
+		skipFirstSync = false;
+	}
+
+	$effect(() => {
+		// Track edits through the derived preview; queue reads/writes stay untracked
+		// so store mutations never feed back into this effect.
+		void preview.changed;
+		untrack(() => {
+			if (skipFirstSync) {
+				skipFirstSync = false;
+				return;
+			}
+			syncDraftToQueue();
+		});
+	});
+
+	function configContributionExists(): boolean {
+		return pendingState.items.some(
+			(item) =>
+				item.key === 'settings:config' &&
+				item.op === 'settings.patch' &&
+				Boolean(item.contributions?.config)
+		);
+	}
+
+	function buildContribution(): StageConfigFieldsInput {
+		const validation: ValidationIssue[] = [];
+		for (const field of Object.keys(preview.errors)) {
+			const message = preview.errors[field];
+			if (!message) continue;
+			validation.push({ message, field, target: { tab: 'config', field } });
+		}
+		const base: Record<string, unknown> = {};
+		for (const key of preview.changed) {
+			if (key === PASSWORD_FIELD_KEY || key.startsWith(RULE_AUTH_KEY_PREFIX)) {
+				base[key] = '';
+				continue;
+			}
+			const field = SETTINGS_FIELD_BY_KEY[key];
+			if (field) base[key] = canonicalFieldValue(field, initial.fields[field.key as FormFieldKey]);
+		}
+		return {
+			patch: preview.patch,
+			dirtyFields: [...preview.changed],
+			base,
+			validation,
+			target: { tab: 'config' }
+		};
+	}
+
+	function syncDraftToQueue(): void {
+		if (saveBusy || replaceConflictOpen) return;
+		if (preview.changed.length === 0) {
+			if (!hasStagedConfigReplace() && configContributionExists()) {
+				try {
+					clearConfigFieldGroup('config');
+				} catch {
+					// A concurrent save may have made the queue busy.
+				}
+			}
+			return;
+		}
+		if (hasStagedConfigReplace()) {
+			replaceConflictOpen = true;
+			return;
+		}
+		try {
+			stageConfigFields('config', buildContribution());
+		} catch {
+			// The store rejects staging while saving; inputs are disabled then.
+		}
+	}
+
 	function setField(key: FormFieldKey, value: FieldValue): void {
 		draft.fields[key] = value;
-		onClearFieldError?.(key);
 	}
 
 	function setPasswordMode(mode: SettingsDraft['passwordMode']): void {
 		draft.passwordMode = mode;
 		if (mode !== 'set') draft.passwordValue = '';
-		onClearFieldError?.(PASSWORD_FIELD_KEY);
 	}
 
 	function setPasswordValue(value: string): void {
 		draft.passwordValue = value;
-		onClearFieldError?.(PASSWORD_FIELD_KEY);
 	}
 
 	function setRuleAuthKeyValue(sourceName: string, value: string): void {
 		draft.ruleAuthKeyValues[ruleAuthKeySlot(sourceName)] = value;
-		onClearFieldError?.(ruleAuthKeyFieldKey(sourceName));
 	}
 
 	function setRuleAuthKeyClear(sourceName: string, clear: boolean): void {
 		const slot = ruleAuthKeySlot(sourceName);
 		draft.ruleAuthKeyClear[slot] = clear;
 		if (clear) draft.ruleAuthKeyValues[slot] = '';
-		onClearFieldError?.(ruleAuthKeyFieldKey(sourceName));
 	}
 
 	function resetDraft(): void {
-		if (stale && onResetToLatest) {
-			onResetToLatest();
-			return;
+		if (controlsDisabled) return;
+		if (!hasStagedConfigReplace() && configContributionExists()) {
+			try {
+				clearConfigFieldGroup('config');
+			} catch {
+				// Ignore a queue that became busy.
+			}
 		}
 		draft = resetDraftToInitial(initial);
-		submitAttempted = false;
-		for (const field of SETTINGS_FIELDS) onClearFieldError?.(field.key);
-		onClearFieldError?.(PASSWORD_FIELD_KEY);
-		for (const source of settings.rule_sources) {
-			onClearFieldError?.(ruleAuthKeyFieldKey(source.name));
+		replaceConflictOpen = false;
+		skipFirstSync = false;
+		if (stale && onResetToLatest) {
+			onResetToLatest();
+		}
+	}
+
+	function cancelReplaceConflict(): void {
+		replaceConflictOpen = false;
+		draft = resetDraftToInitial(initial);
+	}
+
+	function confirmReplaceConflict(): void {
+		if (saveBusy) return;
+		replaceConflictOpen = false;
+		try {
+			removeConfigReplace();
+		} catch {
+			return;
+		}
+		// Removing the replace item bumps configResetNonce; this edit intentionally
+		// replaces it, so keep the local draft instead of resetting to initial.
+		lastConfigResetNonce = pendingState.configResetNonce;
+		if (preview.changed.length === 0) return;
+		try {
+			stageConfigFields('config', buildContribution());
+		} catch {
+			// Ignore a queue that became busy.
 		}
 	}
 
 	function fieldError(key: string): string | undefined {
-		if (serverFieldErrors[key]) return serverFieldErrors[key];
-		if (submitAttempted && preview.errors[key]) return preview.errors[key];
-		return undefined;
-	}
-
-	async function handleSubmit(event: SubmitEvent): Promise<void> {
-		event.preventDefault();
-		submitAttempted = true;
-		if (disabled || saving) return;
-		if (preview.changed.length === 0) return;
-		if (Object.keys(preview.errors).length > 0) return;
-		await onSave(preview.patch);
+		return preview.errors[key];
 	}
 
 	const FIELD_ID_INDEX: Record<string, number> = Object.fromEntries(
@@ -159,14 +332,110 @@
 			.replaceAll('_', '-');
 		return `setting-${slug}`;
 	}
+
+	function isRuleAuthFieldKey(key: string): boolean {
+		return key.startsWith(RULE_AUTH_KEY_PREFIX);
+	}
+
+	function isLocatableFieldKey(key: string): boolean {
+		return (
+			key === PASSWORD_FIELD_KEY ||
+			isRuleAuthFieldKey(key) ||
+			Boolean(SETTINGS_FIELD_BY_KEY[key])
+		);
+	}
+
+	function groupForFieldKey(key: string): SettingsGroupId | null {
+		if (key === PASSWORD_FIELD_KEY) return 'storage';
+		if (isRuleAuthFieldKey(key)) return 'rules';
+		return SETTINGS_FIELD_BY_KEY[key]?.group ?? null;
+	}
+
+	function fieldElementFor(key: string): HTMLElement | null {
+		const root = formEl;
+		if (!root) return null;
+		if (key === PASSWORD_FIELD_KEY) {
+			return root.querySelector<HTMLElement>('[data-testid="setting-storage-password"]');
+		}
+		if (isRuleAuthFieldKey(key)) {
+			const name = key.slice(RULE_AUTH_KEY_PREFIX.length);
+			const index = settings.rule_sources.findIndex((source) => source.name === name);
+			if (index < 0) return null;
+			return root.querySelector<HTMLElement>(`[data-testid="rule-source-credential-${index}"]`);
+		}
+		if (!SETTINGS_FIELD_BY_KEY[key]) return null;
+		return root.querySelector<HTMLElement>(`[data-testid="${fieldTestId(key)}"]`);
+	}
+
+	function focusFieldElement(key: string): boolean {
+		const wrapper = fieldElementFor(key);
+		if (!wrapper) return false;
+		wrapper.scrollIntoView({ block: 'center' });
+		let target: HTMLElement | null;
+		if (key === PASSWORD_FIELD_KEY) {
+			target =
+				wrapper.querySelector<HTMLElement>('input[type="password"]') ??
+				wrapper.querySelector<HTMLElement>('input[type="radio"]:checked') ??
+				wrapper.querySelector<HTMLElement>('input[type="radio"]');
+		} else if (isRuleAuthFieldKey(key)) {
+			const name = key.slice(RULE_AUTH_KEY_PREFIX.length);
+			const index = settings.rule_sources.findIndex((source) => source.name === name);
+			if (wrapper instanceof HTMLInputElement && wrapper.disabled && index >= 0) {
+				target =
+					formEl?.querySelector<HTMLElement>(`[data-testid="rule-source-clear-${index}"]`) ??
+					wrapper;
+			} else {
+				target = wrapper;
+			}
+		} else if (wrapper.matches('input,select,textarea,button')) {
+			target = wrapper;
+		} else {
+			target = wrapper.querySelector<HTMLElement>('input,select,textarea,button');
+		}
+		const element = target ?? wrapper;
+		element.focus();
+		return true;
+	}
+
+	let handledLocateNonce = 0;
+	$effect(() => {
+		const request = pendingState.locateRequest;
+		if (!request || request.target.tab !== 'config') return;
+		if (request.target.anchor && !request.target.field) return;
+		if (request.nonce === handledLocateNonce) return;
+		handledLocateNonce = request.nonce;
+		void locateField(request.target);
+	});
+
+	async function locateField(target: LocateTarget): Promise<void> {
+		const errorKeys = Object.keys(preview.errors);
+		let key: string | undefined = errorKeys[0] ?? target.field;
+		if (!key || !isLocatableFieldKey(key)) key = undefined;
+		if (key) {
+			const group = groupForFieldKey(key);
+			if (group && group !== activeGroup) {
+				activeGroup = group;
+				await tick();
+			}
+		}
+		await tick();
+		const focused = key ? focusFieldElement(key) : false;
+		if (!focused) formEl?.scrollIntoView({ block: 'start' });
+		clearLocate();
+	}
 </script>
 
-<form class="min-w-0 space-y-4" onsubmit={(event) => void handleSubmit(event)} novalidate>
+<form
+	bind:this={formEl}
+	class="min-w-0 space-y-4"
+	onsubmit={(event) => event.preventDefault()}
+	novalidate
+>
 	<div class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
 			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置编辑（草稿）</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				编辑后保存为草稿，不会立即生效；需再到“应用与版本”执行应用。
+				编辑后更改会加入待保存队列，不会立即生效；点击顶栏保存后统一应用。
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2 text-[11px]">
@@ -175,7 +444,7 @@
 					? 'border-warn-line bg-warn-bg text-warn'
 					: 'border-line bg-sunken text-ink-3'}"
 			>
-				{dirtyCount > 0 ? `未保存更改 ${dirtyCount} 项` : '没有未保存更改'}
+				{dirtyCount > 0 ? `待保存更改 ${dirtyCount} 项` : '没有待保存更改'}
 			</span>
 			{#if settings.editable}
 				<span class="text-ink-3">当前配置可编辑</span>
@@ -197,14 +466,17 @@
 				role="tab"
 				aria-selected={activeGroup === group.id}
 				aria-controls={`settings-group-${group.id}`}
-				class="tab gap-1.5 {activeGroup === group.id ? 'tab-active' : ''}"
+				class="tab gap-1.5 disabled:cursor-not-allowed disabled:opacity-50 {activeGroup === group.id
+					? 'tab-active'
+					: ''}"
 				onclick={() => (activeGroup = group.id)}
+				disabled={controlsDisabled}
 			>
 				<span>{group.label}</span>
 				{#if dirty > 0}
 					<span
 						class="num inline-flex h-4 items-center border border-warn-line bg-warn-bg px-1 text-[11px] leading-none font-semibold text-warn"
-						title={`${dirty} 项未保存更改`}
+						title={`${dirty} 项待保存更改`}
 					>
 						{dirty}
 					</span>
@@ -229,7 +501,6 @@
 				<div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
 					{#each activeFields as field (field.key)}
 						{@const error = fieldError(field.key)}
-						{@const disabledControl = disabled || saving}
 						{#if field.kind === 'boolean'}
 							<label
 								class="flex min-w-0 items-start gap-2 border p-2.5 text-[12px] {error
@@ -239,15 +510,15 @@
 							>
 								<input
 									type="checkbox"
-									class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-primary"
+									class="checkbox mt-0.5"
 									checked={draft.fields[field.key] === true}
 									onchange={(event) => setField(field.key, event.currentTarget.checked)}
-									disabled={disabledControl}
+									disabled={controlsDisabled}
 									aria-invalid={error ? 'true' : undefined}
 									aria-describedby={error ? fieldErrorId(field.key) : undefined}
 								/>
 								<span class="min-w-0">
-									<span class="block font-medium text-ink">{field.label}</span>
+									<span class="field-label">{field.label}</span>
 									{#if field.help}
 										<span
 											id={fieldHelpId(field.key)}
@@ -269,7 +540,7 @@
 							</label>
 						{:else}
 							<label class="block min-w-0" data-testid={fieldTestId(field.key)}>
-								<span class="field-label font-medium text-ink-2">
+								<span class="field-label">
 									{field.label}
 								</span>
 								{#if field.kind === 'select'}
@@ -277,7 +548,7 @@
 										class="input mt-1 min-w-0 {error ? 'border-danger' : ''}"
 										value={String(draft.fields[field.key] ?? '')}
 										onchange={(event) => setField(field.key, event.currentTarget.value)}
-										disabled={disabledControl}
+										disabled={controlsDisabled}
 										aria-invalid={error ? 'true' : undefined}
 										aria-describedby={
 											error
@@ -305,7 +576,7 @@
 										placeholder={field.placeholder}
 										value={String(draft.fields[field.key] ?? '')}
 										oninput={(event) => setField(field.key, event.currentTarget.value)}
-										disabled={disabledControl}
+										disabled={controlsDisabled}
 										aria-invalid={error ? 'true' : undefined}
 										aria-describedby={
 											error
@@ -344,10 +615,11 @@
 								? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg'
 								: 'border-line bg-surface'}"
 							aria-labelledby="storage-password-title"
+							data-testid="setting-storage-password"
 						>
 							<legend class="sr-only">数据存储密码</legend>
 							<div class="flex items-center gap-1 px-1">
-								<span id="storage-password-title" class="font-medium text-ink-2">数据存储密码</span>
+								<span id="storage-password-title" class="field-label">数据存储密码</span>
 								<InfoHint
 									label="数据存储密码"
 									text="保持不变不会改动现有密码；设置新密码会覆盖现有密码；清除会删除现有密码。已保存的密码不会回显，导入配置时 *** 表示保持原值、空串表示清除。"
@@ -370,10 +642,10 @@
 									<input
 										type="radio"
 										name="storage-password-mode"
-										class="h-3.5 w-3.5 accent-primary"
+										class="radio"
 										checked={draft.passwordMode === 'keep'}
 										onchange={() => setPasswordMode('keep')}
-										disabled={disabled || saving}
+										disabled={controlsDisabled}
 									/>
 									<span>保持不变</span>
 								</label>
@@ -381,10 +653,10 @@
 									<input
 										type="radio"
 										name="storage-password-mode"
-										class="h-3.5 w-3.5 accent-primary"
+										class="radio"
 										checked={draft.passwordMode === 'set'}
 										onchange={() => setPasswordMode('set')}
-										disabled={disabled || saving}
+										disabled={controlsDisabled}
 									/>
 									<span>设置新密码</span>
 								</label>
@@ -396,10 +668,10 @@
 									<input
 										type="radio"
 										name="storage-password-mode"
-										class="h-3.5 w-3.5 accent-primary"
+										class="radio"
 										checked={draft.passwordMode === 'clear'}
 										onchange={() => setPasswordMode('clear')}
-										disabled={disabled || saving || !settings.storage_clickhouse_password_configured}
+										disabled={controlsDisabled || !settings.storage_clickhouse_password_configured}
 									/>
 									<span>清除已配置密码</span>
 								</label>
@@ -414,14 +686,14 @@
 										placeholder="输入新密码；不会预填已有密码"
 										value={draft.passwordValue}
 										oninput={(event) => setPasswordValue(event.currentTarget.value)}
-										disabled={disabled || saving}
+										disabled={controlsDisabled}
 										aria-invalid={passwordError ? 'true' : undefined}
 										aria-describedby={passwordError ? fieldErrorId(PASSWORD_FIELD_KEY) : undefined}
 									/>
 								</label>
 							{:else if draft.passwordMode === 'clear'}
 								<p class="mt-2 text-[11px] text-warn">
-									将清除已保存的数据存储密码；应用后生效。
+									将清除已保存的数据存储密码；点击顶栏保存应用后生效。
 								</p>
 							{/if}
 							<p class="mt-2 text-[11px] leading-snug text-ink-3">
@@ -560,7 +832,7 @@
 															value={ruleAuthKeyValue(draft, source.name)}
 															oninput={(event) =>
 																setRuleAuthKeyValue(source.name, event.currentTarget.value)}
-															disabled={disabled || saving || clearChecked}
+															disabled={controlsDisabled || clearChecked}
 															aria-invalid={error ? 'true' : undefined}
 															aria-describedby={error ? ruleAuthKeyErrorId(sourceIndex) : undefined}
 														/>
@@ -583,21 +855,21 @@
 													>
 														<input
 															type="checkbox"
-															class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-primary"
+															class="checkbox mt-0.5"
 															aria-label={`清除规则源 ${displayName} 的访问密钥`}
 															data-testid={`rule-source-clear-${sourceIndex}`}
 															checked={clearChecked}
 															onchange={(event) =>
 																setRuleAuthKeyClear(source.name, event.currentTarget.checked)}
-															disabled={disabled || saving || !source.auth_key_configured}
+															disabled={controlsDisabled || !source.auth_key_configured}
 														/>
 														<span class="min-w-0">
-															<span class="block font-medium text-ink-2">清除该源访问密钥</span>
+															<span class="field-label">清除该源访问密钥</span>
 															<span class="mt-1 block text-[11px] leading-snug text-ink-3">
 																{#if !source.auth_key_configured}
 																	当前未配置访问密钥，无可清除的值；填写新值可设置。
 																{:else if clearChecked}
-																	将清除已保存的访问密钥；应用后生效。
+																	将清除已保存的访问密钥；点击顶栏保存应用后生效。
 																{:else}
 																	已配置；勾选后会清除已保存的访问密钥，取消勾选可改为输入新值。
 																{/if}
@@ -636,12 +908,12 @@
 
 	<div class="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-3 py-2">
 		<div class="min-w-0 text-[12px] text-ink-3">
-			{#if submitAttempted && validationErrorCount > 0}
+			{#if validationErrorCount > 0}
 				<span class="text-danger" role="alert">请修正标出的 {validationErrorCount} 处字段错误。</span>
 			{:else if dirtyCount > 0}
-				<span>已修改 {dirtyCount} 项；保存草稿不会自动应用。</span>
+				<span>已修改 {dirtyCount} 项；更改已加入待保存队列，点击顶栏保存后生效。</span>
 			{:else}
-				<span>修改字段后可保存草稿；保存成功后页面会刷新并显示差异。</span>
+				<span>修改字段后会加入待保存队列，点击顶栏保存后生效。</span>
 			{/if}
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -649,17 +921,46 @@
 				type="button"
 				class="btn btn-md btn-secondary"
 				onclick={resetDraft}
-				disabled={disabled || saving || (dirtyCount === 0 && !stale)}
+				disabled={controlsDisabled || (dirtyCount === 0 && !stale && !stagedContribution)}
 			>
 				{stale ? '放弃草稿并加载最新配置' : '重置更改'}
 			</button>
-			<button
-				type="submit"
-				class="btn btn-md btn-primary"
-				disabled={disabled || saving || dirtyCount === 0 || !settings.editable}
-			>
-				{saving ? '保存中…' : '保存草稿'}
-			</button>
 		</div>
 	</div>
+
+	{#if replaceConflictOpen}
+		<div
+			class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+			role="alertdialog"
+			aria-modal="true"
+			aria-label="确认替换整份替换项"
+			data-testid="replace-conflict-dialog"
+			use:dialogFocus={{ onCancel: cancelReplaceConflict }}
+		>
+			<div class="dialog-panel w-full max-w-[440px] p-4">
+				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认替换整份替换项</h3>
+				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+					已暂存整份替换（导入/回滚/重新生成），继续修改字段将替换该整份替换项，是否继续？
+				</p>
+				<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+					<button
+						type="button"
+						class="btn btn-md btn-secondary"
+						onclick={cancelReplaceConflict}
+						disabled={saveBusy}
+					>
+						取消
+					</button>
+					<button
+						type="button"
+						class="btn btn-md btn-danger-solid"
+						onclick={confirmReplaceConflict}
+						disabled={saveBusy}
+					>
+						确认替换
+					</button>
+				</div>
+			</div>
+		</div>
+	{/if}
 </form>

@@ -40,8 +40,12 @@ function elementSlice(source: string, startMarker: string, closeTag: string): st
 
 const appShellPath = 'src/lib/components/AppShell.svelte';
 const themeTogglePath = 'src/lib/components/ThemeToggle.svelte';
+const saveButtonPath = 'src/lib/components/save/SaveButton.svelte';
+const savePanelPath = 'src/lib/components/save/SavePanel.svelte';
 const appShell = readWebFile(appShellPath);
 const themeToggle = readWebFile(themeTogglePath);
+const saveButton = readWebFile(saveButtonPath);
+const savePanel = readWebFile(savePanelPath);
 
 describe('AppShell topbar layout contract', () => {
 	it('renders a single sticky tokenized header with one main nav', () => {
@@ -86,6 +90,8 @@ describe('AppShell topbar layout contract', () => {
 		expect(brandSlice).toContain('aria-label="SENTINEL 总览"');
 		expect(brandSlice).toContain('shrink-0');
 		expect(brandSlice).toContain('SENTINEL');
+		expect(brandSlice).toContain('hidden shrink-0 items-center gap-2');
+		expect(brandSlice).toContain('sm:flex');
 		expect(brandSlice).toContain('hidden flex-col leading-tight md:flex');
 		expect(brandSlice).toContain('hidden text-[11px] text-topbar-muted wide:block');
 
@@ -99,14 +105,17 @@ describe('AppShell topbar layout contract', () => {
 
 		const triggerIndex = appShell.indexOf('bind:this={searchTrigger}');
 		const themeIndex = appShell.indexOf('<ThemeToggle variant="topbar" />');
-		const sessionIndex = appShell.indexOf('$sessionStore.user');
+		const saveIndex = appShell.indexOf('<SaveButton />');
+		const sessionIndex = appShell.indexOf('{#if $sessionStore.user}');
 		expect(triggerIndex).toBeGreaterThan(-1);
 		expect(themeIndex).toBeGreaterThan(triggerIndex);
-		expect(sessionIndex).toBeGreaterThan(themeIndex);
+		expect(saveIndex).toBeGreaterThan(themeIndex);
+		expect(sessionIndex).toBeGreaterThan(saveIndex);
 
 		const rightSlice = appShell.slice(appShell.lastIndexOf('<div class="flex shrink-0', triggerIndex));
 		expect(rightSlice).toContain('flex shrink-0 items-center gap-1 sm:gap-2');
-		const logoutSlice = elementSlice(appShell, 'onclick={() => void handleLogout()}', '</button>');
+		expect(rightSlice).toContain('<SavePanel />');
+		const logoutSlice = elementSlice(appShell, 'onclick={requestLogout}', '</button>');
 		expect(parseClassTokens(logoutSlice, 'logout button')).toContain('px-2');
 
 		const usernameSlice = elementSlice(appShell, '{$sessionStore.user.username}', '</span>');
@@ -233,7 +242,7 @@ describe('AppShell search overlay contract', () => {
 	});
 
 	it('handles open/close focus, Escape and outside pointerdown', () => {
-		expect(appShell).toContain("import { tick } from 'svelte'");
+		expect(appShell).toMatch(/import \{[^}]*\btick\b[^}]*\} from 'svelte'/);
 		expect(appShell).toContain('await tick()');
 		expect(appShell).toContain('searchInputEl?.focus()');
 		expect(appShell).toContain('searchInputEl?.select()');
@@ -259,11 +268,135 @@ describe('AppShell search overlay contract', () => {
 	});
 });
 
+describe('AppShell save queue integration', () => {
+	it('references SaveButton and SavePanel inside the header before the session block', () => {
+		expect(appShell).toContain("import SaveButton from './save/SaveButton.svelte'");
+		expect(appShell).toContain("import SavePanel from './save/SavePanel.svelte'");
+		const headerStart = appShell.indexOf('<header');
+		const headerEnd = appShell.indexOf('</header>');
+		const saveButtonPos = appShell.indexOf('<SaveButton />', headerStart);
+		const savePanelPos = appShell.indexOf('<SavePanel />', headerStart);
+		const sessionPos = appShell.indexOf('{#if $sessionStore.user}', headerStart);
+		expect(saveButtonPos).toBeGreaterThan(headerStart);
+		expect(saveButtonPos).toBeLessThan(headerEnd);
+		expect(savePanelPos).toBeGreaterThan(headerStart);
+		expect(savePanelPos).toBeLessThan(headerEnd);
+		expect(sessionPos).toBeGreaterThan(saveButtonPos);
+
+		// The save controls stay inside the existing non-wrapping right-side group
+		// so the search trigger and ThemeToggle keep sharing one parent.
+		const rightGroupStart = appShell.lastIndexOf(
+			'<div class="flex shrink-0 items-center gap-1 sm:gap-2">',
+			saveButtonPos
+		);
+		expect(rightGroupStart).toBeGreaterThan(-1);
+		expect(appShell.slice(rightGroupStart, sessionPos)).toContain('<ThemeToggle variant="topbar" />');
+		expect(appShell.slice(rightGroupStart, sessionPos)).toContain('<SaveButton />');
+		const rowStart = appShell.indexOf('<div class="flex min-h-14', headerStart);
+		const rowOpenTag = appShell.slice(rowStart, appShell.indexOf('>', rowStart) + 1);
+		expect(rowOpenTag).not.toContain('flex-wrap');
+	});
+
+	it('starts the pending runtime lifecycle and syncs the queue owner from the session', () => {
+		expect(appShell).toContain("from '$lib/pending/queue.svelte'");
+		expect(appShell).toContain('startPendingRuntime()');
+		expect(appShell).toContain('onMount(() => {');
+		expect(appShell).toContain('onDestroy(() => {');
+		expect(appShell).toContain('stopPendingRuntime?.();');
+		expect(appShell).toContain('setOwner(owner)');
+		expect(appShell).toContain('pendingState.owner !== owner');
+		expect(appShell).toContain('untrack(() => {');
+		expect(appShell).toContain('if (!user || !user.username) return;');
+		expect(appShell).not.toContain('setOwner(null)');
+	});
+
+	it('blocks logout while saving and only resets session state when actually logging out', () => {
+		expect(appShell).toContain('function requestLogout()');
+		expect(appShell).toContain("from '$lib/pending/queue.svelte'");
+		expect(appShell).toContain('resetForLogout()');
+		expect(appShell).not.toContain('clearAll');
+
+		const requestStart = appShell.indexOf('function requestLogout()');
+		const requestBody = appShell.slice(requestStart, appShell.indexOf('\n\t}', requestStart));
+		expect(requestBody).toContain('if (saveBusy() || pendingState.restartCheckInFlight)');
+		expect(requestBody.indexOf('logoutBusyOpen = true')).toBeGreaterThan(-1);
+		expect(requestBody.indexOf('pendingCount() > 0')).toBeGreaterThan(-1);
+		expect(requestBody.indexOf('logoutConfirmOpen = true')).toBeGreaterThan(-1);
+		const busyBranch = requestBody.slice(
+			requestBody.indexOf('if (saveBusy()'),
+			requestBody.indexOf('if (pendingCount() > 0)')
+		);
+		expect(busyBranch).not.toContain('handleLogout');
+		expect(busyBranch).not.toContain('resetForLogout');
+		expect(busyBranch).toContain('logoutBusyOpen = true');
+		const directBranch = requestBody.slice(requestBody.indexOf('resetForLogout()'));
+		expect(directBranch).toContain('resetForLogout();');
+		expect(directBranch).toContain('void handleLogout()');
+
+		expect(appShell).toContain('data-testid="logout-busy-dialog"');
+		expect(appShell).toContain('data-testid="logout-busy-close"');
+		expect(appShell).toContain('aria-label="保存进行中"');
+		expect(appShell).toContain('保存进行中，请等待保存完成后再退出登录。关闭页面可能中断保存。');
+		expect(appShell).toContain('{#if pendingState.restartCheckInFlight}');
+		expect(appShell).toContain('正在检查服务恢复，请稍候。');
+		expect(appShell).toContain('use:dialogFocus={{ onCancel: closeLogoutBusy }}');
+		expect(appShell).toContain('function closeLogoutBusy()');
+		expect(appShell).toContain('logoutBusyOpen = false');
+		expect(appShell).toContain('知道了');
+		expect(appShell).toContain('btn btn-md btn-secondary');
+		const busyDialogStart = appShell.indexOf('data-testid="logout-busy-dialog"');
+		const busyDialogSlice = appShell.slice(
+			appShell.lastIndexOf('<div', busyDialogStart),
+			appShell.indexOf('</div>\n\t{/if}', busyDialogStart)
+		);
+		expect(busyDialogSlice.match(/<button/g)?.length ?? 0).toBe(1);
+		expect(busyDialogSlice).not.toContain('handleLogout');
+
+		expect(appShell).toContain('data-testid="logout-discard-dialog"');
+		expect(appShell).toContain('role="alertdialog"');
+		expect(appShell).toContain('aria-modal="true"');
+		expect(appShell).toContain('aria-label="确认退出登录"');
+		expect(appShell).toContain('use:dialogFocus={{ onCancel: cancelLogoutDiscard }}');
+		expect(appShell).toContain('data-testid="logout-cancel"');
+		expect(appShell).toContain('data-testid="logout-confirm"');
+		expect(appShell).toContain('btn btn-md btn-secondary');
+		expect(appShell).toContain('btn btn-md btn-danger-solid');
+		expect(appShell).toContain('退出登录后将丢弃这些更改');
+		const confirmStart = appShell.indexOf('function confirmLogoutDiscard()');
+		const confirmBody = appShell.slice(confirmStart, appShell.indexOf('\n\t}', confirmStart));
+		expect(confirmBody.indexOf('resetForLogout()')).toBeGreaterThan(-1);
+		expect(confirmBody.indexOf('resetForLogout()')).toBeLessThan(confirmBody.indexOf('handleLogout()'));
+		expect(confirmBody).not.toContain('clearAll');
+		const cancelStart = appShell.indexOf('function cancelLogoutDiscard()');
+		const cancelBody = appShell.slice(cancelStart, appShell.indexOf('\n\t}', cancelStart));
+		expect(cancelBody).toContain('logoutConfirmOpen = false');
+		expect(cancelBody).not.toContain('resetForLogout');
+		expect(cancelBody).not.toContain('clearAll');
+		expect(cancelBody).not.toContain('handleLogout');
+		expect(appShell).toContain('退出失败，请重试');
+	});
+});
+
 describe('topbar components avoid hardcoded colors', () => {
-	it('uses only theme token classes in AppShell and ThemeToggle', () => {
+	it('uses only theme token classes in AppShell and topbar components', () => {
 		const hardcoded = /#[0-9a-fA-F]{3,8}\b|rgba?\(|oklch\(/;
 		expect(appShell).not.toMatch(hardcoded);
 		expect(themeToggle).not.toMatch(hardcoded);
+		expect(saveButton).not.toMatch(hardcoded);
+		expect(savePanel).not.toMatch(hardcoded);
+		for (const [label, source] of [
+			['AppShell', appShell],
+			['SaveButton', saveButton],
+			['SavePanel', savePanel],
+			['ThemeToggle', themeToggle]
+		] as const) {
+			expect(source, `${label} should not paint inline background colors`).not.toMatch(
+				/style=\{`?[^}]*background/i
+			);
+			expect(source, `${label} should not use bg-[#...] arbitrary colors`).not.toMatch(
+				/bg-\[#/
+			);
+		}
 	});
 
 	it('keeps ThemeToggle topbar tokens, aria attributes and compact label', () => {

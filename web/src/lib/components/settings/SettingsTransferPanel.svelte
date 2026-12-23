@@ -1,39 +1,36 @@
 <script lang="ts">
 	import {
-		ApiError,
 		exportSettings,
-		importSettings,
-		type SettingsApplyResult,
 		type SettingsExport,
 		type SettingsImportRequest
 	} from '$lib/api/client';
+	import InfoHint from '$lib/components/InfoHint.svelte';
+	import {
+		hasStagedConfigFields,
+		hasStagedConfigReplace,
+		pendingState,
+		stageConfigReplace
+	} from '$lib/pending/queue.svelte';
+	import { sanitizeConfigTomlForDisplay } from '$lib/settings/diff';
 	import {
 		buildImportRequest,
 		exportFilename,
 		exportVersionLabel,
+		resolveSecretAliases,
 		secretsConfiguredLabel,
-		secretActionLabel,
-		secretsTemplate
+		secretsTemplateDisplay,
+		secretActionLabel
 	} from '$lib/settings/format';
-	import {
-		settingsErrorMessage,
-		translateValidationDetail,
-		utf8ByteLength
-	} from '$lib/settings/model';
-	import InfoHint from '$lib/components/InfoHint.svelte';
-	import { sanitizeConfigTomlForDisplay } from '$lib/settings/diff';
 	import { configKeyLabel } from '$lib/settings/labels';
+	import { settingsErrorMessage, utf8ByteLength } from '$lib/settings/model';
 	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
 
 	interface Props {
 		disabled?: boolean;
-		onImported: (result: SettingsApplyResult) => void;
-		onRefresh: () => void;
-		onBusyChange?: (busy: boolean) => void;
 	}
 
-	let { disabled = false, onImported, onRefresh, onBusyChange }: Props = $props();
+	let { disabled = false }: Props = $props();
 
 	let exportData = $state<SettingsExport | null>(null);
 	let exportLoading = $state(false);
@@ -42,13 +39,37 @@
 
 	let importToml = $state('');
 	let secretsText = $state('');
+	let secretAliases = $state<Record<string, string>>({});
 	let configTomlError = $state<string | null>(null);
 	let secretsError = $state<string | null>(null);
-	let importPageError = $state<string | null>(null);
-	let importNotice = $state<string | null>(null);
 	let preparedRequest = $state<SettingsImportRequest | null>(null);
 	let confirmOpen = $state(false);
-	let importBusy = $state(false);
+
+	let saveBusy = $derived(
+		disabled ||
+			['saving', 'applying', 'restarting'].includes(pendingState.saveState) ||
+			pendingState.restartCheckInFlight
+	);
+	let importLocked = $derived(saveBusy);
+	let stagedFieldChanges = $derived(
+		pendingState.items.some(
+			(item) => item.key === 'settings:config' && item.op === 'settings.patch'
+		) || hasStagedConfigFields()
+	);
+	let stagedReplace = $derived(
+		pendingState.items.find(
+			(item) => item.key === 'settings:config' && item.op === 'settings.replace'
+		) ?? null
+	);
+	let hasStagedReplace = $derived(Boolean(stagedReplace) || hasStagedConfigReplace());
+	let queuedImport = $derived(
+		pendingState.items.some(
+			(item) =>
+				item.key === 'settings:config' &&
+				item.op === 'settings.replace' &&
+				item.payload?.kind === 'import'
+		)
+	);
 
 	let preparedSecrets = $derived(
 		preparedRequest?.secrets
@@ -63,6 +84,9 @@
 		exportNotice = null;
 		try {
 			exportData = await exportSettings();
+			secretAliases = {};
+			secretsText = '';
+			resetPrepared();
 		} catch (error) {
 			exportError = settingsErrorMessage(error, 'export');
 		} finally {
@@ -104,23 +128,22 @@
 	}
 
 	function fillSecretsFromExport(): void {
-		if (!exportData) return;
-		secretsText = secretsTemplate(exportData.secrets_configured);
+		if (!exportData || importLocked) return;
+		const template = secretsTemplateDisplay(exportData.secrets_configured);
+		secretsText = template.text;
+		secretAliases = { ...template.aliases };
 		resetPrepared();
 	}
 
 	function resetPrepared(): void {
 		confirmOpen = false;
 		preparedRequest = null;
-		importPageError = null;
-		importNotice = null;
 	}
 
 	function prepareImport(): void {
+		if (importLocked) return;
 		configTomlError = null;
 		secretsError = null;
-		importPageError = null;
-		importNotice = null;
 		const result = buildImportRequest(importToml, secretsText);
 		if (!result.request) {
 			configTomlError = result.errors.config_toml ?? null;
@@ -129,7 +152,8 @@
 			preparedRequest = null;
 			return;
 		}
-		preparedRequest = result.request;
+		const resolvedSecrets = resolveSecretAliases(result.request.secrets ?? {}, secretAliases);
+		preparedRequest = { ...result.request, secrets: resolvedSecrets };
 		confirmOpen = true;
 	}
 
@@ -138,40 +162,29 @@
 		preparedRequest = null;
 	}
 
-	async function confirmImport(): Promise<void> {
-		if (!preparedRequest || importBusy) return;
-		importBusy = true;
-		onBusyChange?.(true);
+	function confirmImport(): void {
+		if (!preparedRequest || importLocked) return;
+		const request = preparedRequest;
+		const secretsCount = request.secrets ? Object.keys(request.secrets).length : 0;
+		const detail = `整份替换当前配置（导入配置 ${utf8ByteLength(request.config_toml)} 字节${
+			secretsCount > 0 ? `，包含 ${secretsCount} 项密钥（仅保存在内存中）` : ''
+		}）`;
+		try {
+			stageConfigReplace({
+				kind: 'import',
+				importRequest: request,
+				target: { tab: 'transfer' },
+				detail
+			});
+		} catch {
+			return;
+		}
+		confirmOpen = false;
+		preparedRequest = null;
+		secretsText = '';
+		secretAliases = {};
 		configTomlError = null;
 		secretsError = null;
-		importPageError = null;
-		importNotice = null;
-		try {
-			const result = await importSettings(preparedRequest);
-			importNotice = `导入并应用成功：已生成版本 v${result.version}。`;
-			confirmOpen = false;
-			preparedRequest = null;
-			onImported(result);
-		} catch (error) {
-			confirmOpen = false;
-			preparedRequest = null;
-			if (error instanceof ApiError && error.status === 400) {
-				const detail = translateValidationDetail(error.detail || error.message);
-				if (error.field === 'config_toml') {
-					configTomlError = detail;
-				} else if (error.field === 'secrets') {
-					secretsError = detail;
-				} else {
-					importPageError = settingsErrorMessage(error, 'import');
-				}
-			} else {
-				importPageError = settingsErrorMessage(error, 'import');
-			}
-			void onRefresh();
-		} finally {
-			importBusy = false;
-			onBusyChange?.(false);
-		}
 	}
 </script>
 
@@ -270,7 +283,7 @@
 				/>
 			</div>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				导入会校验配置并立即应用生成新版本（危险操作，需二次确认）。
+				导入会校验配置并加入待保存队列，点击顶栏保存后应用并生成新版本（危险操作，需二次确认）。
 			</p>
 		</header>
 
@@ -283,19 +296,18 @@
 			</p>
 		</div>
 
-		{#if importPageError}
-			<div class="mt-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger" role="alert">
-				<p class="break-words">{importPageError}</p>
-			</div>
-		{/if}
-		{#if importNotice}
-			<p class="mt-2 border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok" role="status">
-				{importNotice}
+		{#if queuedImport}
+			<p
+				class="mt-2 border border-ok-line border-l-[3px] border-l-ok bg-ok-bg px-3 py-2 text-[12px] text-ok"
+				role="status"
+				data-testid="transfer-queued-notice"
+			>
+				已加入待保存队列，点击顶栏保存后应用；导入的密钥只保存在内存中，不会写入页面存储。
 			</p>
 		{/if}
 
 		<label class="mt-3 block min-w-0">
-			<span class="field-label font-medium text-ink-2">配置内容（TOML）</span>
+			<span class="field-label">配置内容（TOML）</span>
 			<textarea
 				rows="10"
 				class="term-block term-body num mt-1 block min-h-[200px] w-full min-w-0 resize-y whitespace-pre-wrap text-[12px] leading-relaxed placeholder:text-term-muted focus:border-term-accent focus-visible:outline-primary disabled:opacity-60 {configTomlError
@@ -304,7 +316,7 @@
 				placeholder="粘贴从“导出配置”得到的完整 TOML 快照…"
 				bind:value={importToml}
 				oninput={resetPrepared}
-				disabled={importBusy || disabled}
+				disabled={importLocked}
 				aria-invalid={configTomlError ? 'true' : undefined}
 				aria-describedby={configTomlError ? 'import-config-error' : undefined}
 			></textarea>
@@ -319,16 +331,14 @@
 		</label>
 
 		<label class="mt-3 block min-w-0">
-			<span class="field-label font-medium text-ink-2">密钥覆盖（可选，每行“名称=值”）</span>
+			<span class="field-label">密钥覆盖（可选，每行“名称=值”）</span>
 			<textarea
 				rows="3"
-				class="input num mt-1 h-auto min-h-20 min-w-0 text-[12px] leading-relaxed {secretsError
-					? 'border-danger'
-					: ''}"
-				placeholder="可点击下方按钮带入已配置的密钥名称，或粘贴导出时生成的密钥覆盖内容"
+				class="input-area num mt-1 min-w-0 {secretsError ? 'border-danger' : ''}"
+				placeholder="可点击下方按钮带入当前已配置的密钥项（以中文名称显示），或粘贴导出时生成的密钥覆盖内容"
 				bind:value={secretsText}
 				oninput={resetPrepared}
-				disabled={importBusy || disabled}
+				disabled={importLocked}
 				aria-invalid={secretsError ? 'true' : undefined}
 				aria-describedby={secretsError ? 'import-secrets-error' : undefined}
 			></textarea>
@@ -347,7 +357,7 @@
 				type="button"
 				class="btn btn-sm btn-secondary mt-2"
 				onclick={fillSecretsFromExport}
-				disabled={importBusy || disabled}
+				disabled={importLocked}
 			>
 				带入已配置的密钥项（全部保持原值）
 			</button>
@@ -358,7 +368,7 @@
 				type="button"
 				class="btn btn-md btn-danger"
 				onclick={prepareImport}
-				disabled={importBusy || disabled || !importToml.trim()}
+				disabled={importLocked || !importToml.trim()}
 			>
 				校验并准备导入…
 			</button>
@@ -368,11 +378,12 @@
 				onclick={() => {
 					importToml = '';
 					secretsText = '';
+					secretAliases = {};
 					configTomlError = null;
 					secretsError = null;
 					resetPrepared();
 				}}
-				disabled={importBusy || disabled || (!importToml && !secretsText)}
+				disabled={importLocked || (!importToml && !secretsText)}
 			>
 				清空
 			</button>
@@ -386,12 +397,31 @@
 				aria-label="确认导入并应用配置"
 				use:dialogFocus={{
 					onCancel: () => {
-						if (!importBusy && !disabled) cancelImport();
+						if (!importLocked) cancelImport();
 					}
 				}}
 			>
 				<div class="dialog-panel w-full max-w-[440px] p-4">
-					<h3 class="text-[15px] leading-snug font-semibold text-ink">确认导入并立即应用配置？</h3>
+					<h3 class="text-[15px] leading-snug font-semibold text-ink">确认导入配置并加入待保存队列？</h3>
+					<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+						确认后将加入待保存队列，点击顶栏保存后导入并应用，并生成新版本；将整份替换当前配置（若存在暂存字段更改也会被替换）。
+					</p>
+					{#if stagedFieldChanges || hasStagedReplace}
+						<p
+							class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] leading-snug text-warn"
+							role="alert"
+							data-testid="transfer-staged-warning"
+						>
+							{#if stagedFieldChanges}
+								当前存在暂存的字段更改，本次导入会整份替换它们。
+							{/if}
+							{#if stagedReplace}
+								当前已有暂存的整份替换项（{stagedReplace.summary}），本次导入将替换该整份替换项。
+							{:else if hasStagedReplace}
+								当前已有暂存的整份替换项，本次导入将替换该整份替换项。
+							{/if}
+						</p>
+					{/if}
 					<ul class="mt-2 list-disc space-y-1 pl-4 text-[13px] leading-relaxed text-ink-2">
 						<li>配置大小：{utf8ByteLength(preparedRequest.config_toml)} 字节</li>
 						<li>
@@ -402,25 +432,25 @@
 								</span>
 							{/if}
 						</li>
-						<li>成功后生成新版本并立即生效；失败则保留上一版本。</li>
-						<li>密钥值不会显示在确认框中，也不会写入版本快照与审计日志。</li>
+						<li>点击顶栏保存后导入并立即应用并生成新版本；失败则保留上一版本。</li>
+						<li>密钥值只保存在内存中，不会显示在确认框中，也不会写入页面存储、版本快照与审计日志。</li>
 					</ul>
 					<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 						<button
 							type="button"
 							class="btn btn-md btn-secondary"
 							onclick={cancelImport}
-							disabled={importBusy || disabled}
+							disabled={importLocked}
 						>
 							取消
 						</button>
 						<button
 							type="button"
 							class="btn btn-md btn-danger-solid"
-							onclick={() => void confirmImport()}
-							disabled={importBusy || disabled}
+							onclick={confirmImport}
+							disabled={importLocked}
 						>
-							{importBusy ? '导入并应用中…' : '确认导入并应用'}
+							确认导入并应用
 						</button>
 					</div>
 				</div>

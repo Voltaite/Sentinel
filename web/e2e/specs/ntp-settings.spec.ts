@@ -1,6 +1,14 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
-import { fetchJson, loginAs, selectSettingsTab } from '../flows';
+import {
+	fetchJson,
+	loginAs,
+	saveAll,
+	selectSettingsGroup,
+	selectSettingsTab,
+	topbarSaveButton
+} from '../flows';
+import { errorBody, fulfillJson, type JsonRecord } from '../mocks';
 import { readState } from '../state';
 
 const DEFAULT_SERVERS = [
@@ -36,26 +44,6 @@ const DEGRADED_STATUS = {
 	message: 'no supported NTP service found'
 };
 
-type JsonRecord = Record<string, unknown>;
-
-async function fulfillJson(
-	route: Route,
-	body: unknown,
-	status = 200,
-	headers: Record<string, string> = {}
-): Promise<void> {
-	await route.fulfill({
-		status,
-		contentType: 'application/json',
-		headers,
-		body: JSON.stringify(body)
-	});
-}
-
-function errorBody(code: string, message: string): JsonRecord {
-	return { error: { code, message, field: null } };
-}
-
 async function baseSettings(page: Page, base: string): Promise<JsonRecord> {
 	const current = await fetchJson(page, `${base}/api/v1/settings`);
 	return {
@@ -66,40 +54,95 @@ async function baseSettings(page: Page, base: string): Promise<JsonRecord> {
 	} as JsonRecord;
 }
 
-test('NTP tab: defaults, list editing, validation and PATCH draft payload', async ({ page }) => {
-	test.setTimeout(90_000);
-	const state = readState();
-	const base = state.auth.url;
-	await loginAs(page, base, state.admin.username, state.admin.password);
+interface SettingsMocks {
+	settings: JsonRecord;
+	patchBodies: JsonRecord[];
+	applyBodies: JsonRecord[];
+	writes: string[];
+}
 
-	let mockSettings = await baseSettings(page, base);
-	const patchBodies: JsonRecord[] = [];
-	const systemRequests: string[] = [];
-
+/** Mock GET/PATCH /api/v1/settings and POST /api/v1/settings/apply in memory. */
+async function installSettingsMocks(
+	page: Page,
+	initial: JsonRecord
+): Promise<SettingsMocks> {
+	const state: SettingsMocks = {
+		settings: { ...initial },
+		patchBodies: [],
+		applyBodies: [],
+		writes: []
+	};
 	await page.route('**/api/v1/settings', async (route) => {
 		const request = route.request();
-		if (new URL(request.url()).pathname !== '/api/v1/settings') {
+		const pathname = new URL(request.url()).pathname;
+		if (pathname !== '/api/v1/settings') {
 			await route.continue();
 			return;
 		}
 		if (request.method() === 'GET') {
-			await fulfillJson(route, mockSettings);
+			await fulfillJson(route, state.settings);
 			return;
 		}
 		if (request.method() === 'PATCH') {
 			const body = request.postDataJSON() as JsonRecord;
-			patchBodies.push(body);
-			mockSettings = {
-				...mockSettings,
-				...(typeof body.ntp_enabled === 'boolean' ? { ntp_enabled: body.ntp_enabled } : {}),
-				...(Array.isArray(body.ntp_servers) ? { ntp_servers: body.ntp_servers } : {}),
+			state.patchBodies.push(body);
+			state.writes.push('PATCH /api/v1/settings');
+			state.settings = {
+				...state.settings,
+				...body,
 				draft_pending: true
 			};
-			await fulfillJson(route, mockSettings);
+			await fulfillJson(route, state.settings);
 			return;
 		}
 		await route.abort();
 	});
+	await page.route('**/api/v1/settings/apply', async (route) => {
+		const request = route.request();
+		if (request.method() !== 'POST') {
+			await route.continue();
+			return;
+		}
+		state.applyBodies.push((request.postDataJSON() ?? {}) as JsonRecord);
+		state.writes.push('POST /api/v1/settings/apply');
+		const previousApplied =
+			typeof state.settings.applied_version === 'number'
+				? state.settings.applied_version
+				: 0;
+		const version = previousApplied + 1;
+		state.settings = {
+			...state.settings,
+			applied_version: version,
+			draft_pending: false,
+			last_applied_at: new Date().toISOString()
+		};
+		await fulfillJson(route, {
+			version,
+			status: 'applied',
+			diff: '',
+			applied_runtime: [],
+			needs_restart: [],
+			files: [],
+			draft_pending: false,
+			drift: false,
+			drift_files: [],
+			message: `配置已应用（版本 v${version}）`
+		});
+	});
+	return state;
+}
+
+test('NTP tab: defaults, list editing, validation blocking save and merged PATCH payload', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	const state = readState();
+	const base = state.auth.url;
+	await loginAs(page, base, state.admin.username, state.admin.password);
+
+	const initialSettings = await baseSettings(page, base);
+	const settingsMocks = await installSettingsMocks(page, initialSettings);
+	const systemRequests: string[] = [];
 	await page.route('**/api/v1/system/**', async (route) => {
 		const request = route.request();
 		const pathname = new URL(request.url()).pathname;
@@ -118,6 +161,7 @@ test('NTP tab: defaults, list editing, validation and PATCH draft payload', asyn
 	const panel = page.getByTestId('ntp-panel');
 	await expect(panel).toBeVisible();
 	await expect(page.getByTestId('ntp-status-card')).toBeVisible();
+	const saveButton = topbarSaveButton(page);
 
 	const toggle = page.getByTestId('ntp-enabled-toggle');
 	await expect(toggle).toBeChecked();
@@ -132,6 +176,11 @@ test('NTP tab: defaults, list editing, validation and PATCH draft payload', asyn
 		'aria-describedby',
 		'ntp-server-1-help'
 	);
+	await expect(page.getByTestId('ntp-push-button')).toBeEnabled();
+	await expect(page.getByTestId('ntp-push-hint')).toHaveText(
+		'显式下发使用当前已应用的 NTP 配置；表单中的更改请点击顶栏保存统一应用。'
+	);
+	await expect(page.getByTestId('ntp-save-button')).toHaveCount(0);
 
 	// Add appends an empty input and focuses it; delete removes it again.
 	await page.getByTestId('ntp-add-server-button').click();
@@ -153,10 +202,10 @@ test('NTP tab: defaults, list editing, validation and PATCH draft payload', asyn
 	await expect(page.getByTestId('ntp-server-input-0')).toHaveValue('ntp.aliyun.com');
 	await expect(page.getByTestId('ntp-server-input-1')).toHaveValue('ntp.tencent.com');
 
-	// Invalid hostname: local validation shows the Chinese error and sends no PATCH.
+	// Invalid hostname: local validation shows the Chinese error in real time and
+	// the save is blocked in the validate stage without sending PATCH/apply.
 	const firstInput = page.getByTestId('ntp-server-input-0');
 	await firstInput.fill('bad_host');
-	await page.getByTestId('ntp-save-button').click();
 	await expect(page.getByTestId('ntp-server-row-0').getByRole('alert')).toContainText(
 		'只能包含字母、数字、点、冒号和连字符。'
 	);
@@ -166,39 +215,92 @@ test('NTP tab: defaults, list editing, validation and PATCH draft payload', asyn
 	await expect(page.locator(`#${errorId}`)).toContainText(
 		'只能包含字母、数字、点、冒号和连字符。'
 	);
-	await expect(page.getByTestId('ntp-form-error')).toBeVisible();
-	expect(patchBodies, 'invalid input must not send PATCH').toHaveLength(0);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
+	expect(settingsMocks.patchBodies).toHaveLength(0);
+	expect(settingsMocks.applyBodies).toHaveLength(0);
 
-	// Editing clears that row's error.
-	await page.getByTestId('ntp-server-input-0').fill('ntp.aliyun.com');
+	await saveAll(page, { expectState: 'error', timeout: 15_000 });
+	expect(settingsMocks.patchBodies, 'invalid input must not send PATCH').toHaveLength(0);
+	expect(settingsMocks.applyBodies, 'invalid input must not send apply').toHaveLength(0);
+	expect(settingsMocks.writes).toEqual([]);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-failed-count', '1');
+	const savePanel = page.getByTestId('save-panel');
+	await expect(savePanel).toBeVisible();
+	await expect(savePanel.getByTestId('save-global-notice')).toContainText('校验');
+	const failedItem = savePanel.getByTestId('save-item').first();
+	await expect(failedItem).toHaveAttribute('data-item-status', 'failed');
+	await expect(failedItem).toContainText('只能包含字母、数字、点、冒号和连字符');
+
+	// Locating the failed item switches to the NTP tab and focuses the bad row.
+	await failedItem.getByTestId('save-item-locate').click();
+	await expect(savePanel).toHaveCount(0);
+	await expect(firstInput).toBeFocused();
+
+	// Editing clears that row's error; reverting to the original value removes
+	// the contribution from the queue.
+	await firstInput.fill('ntp.aliyun.com');
 	await expect(page.getByTestId('ntp-server-row-0').getByRole('alert')).toHaveCount(0);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	await expect(saveButton).toHaveAttribute('data-failed-count', '0');
 
-	// Add a valid fifth server and save the draft.
+	// Add a valid fifth server and stage it again.
 	await page.getByTestId('ntp-add-server-button').click();
 	await page.getByTestId('ntp-server-input-4').fill('ntp.example.com');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
+	// Combine with a config field edit: both groups merge into one
+	// settings:config item and one PATCH payload.
+	await selectSettingsTab(page, '配置编辑');
+	await selectSettingsGroup(page, 'syslog 外发');
+	const syslogInput = page.getByTestId('setting-syslog-host').locator('input').first();
+	await syslogInput.fill('siem-ntp-merge.e2e.test');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+
 	const [patchResponse] = await Promise.all([
 		page.waitForResponse(
 			(res) =>
 				new URL(res.url()).pathname === '/api/v1/settings' &&
 				res.request().method() === 'PATCH'
 		),
-		page.getByTestId('ntp-save-button').click()
+		saveAll(page)
 	]);
 	expect(patchResponse.status()).toBe(200);
-	expect(patchBodies).toEqual([{ ntp_servers: [...DEFAULT_SERVERS, 'ntp.example.com'] }]);
-	await expect(page.getByTestId('ntp-save-notice')).toContainText('NTP 配置已保存到草稿');
-	await expect(page.getByTestId('ntp-save-notice')).toContainText('请到「应用」页应用配置');
+	expect(settingsMocks.patchBodies).toEqual([
+		{
+			ntp_servers: [...DEFAULT_SERVERS, 'ntp.example.com'],
+			syslog_host: 'siem-ntp-merge.e2e.test'
+		}
+	]);
+	expect(settingsMocks.applyBodies).toHaveLength(1);
+	expect(settingsMocks.writes).toEqual([
+		'PATCH /api/v1/settings',
+		'POST /api/v1/settings/apply'
+	]);
+	await expect(saveButton).toHaveAttribute('data-save-state', 'success');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	await expect(saveButton).toHaveAttribute('data-failed-count', '0');
 
-	// After saving, draft_pending disables host push with a Chinese hint.
-	await expect(page.getByTestId('ntp-push-button')).toBeDisabled();
-	await expect(page.getByTestId('ntp-push-hint')).toContainText('请先保存并应用配置草稿');
+	// After applying, the remounted forms show the saved values and push stays
+	// enabled regardless of any earlier draft state.
+	await selectSettingsGroup(page, 'syslog 外发');
+	await expect(
+		page.getByTestId('setting-syslog-host').locator('input').first()
+	).toHaveValue('siem-ntp-merge.e2e.test');
+	await selectSettingsTab(page, '时间同步');
+	await expect(page.getByTestId('ntp-server-input-4')).toHaveValue('ntp.example.com');
+	await expect(page.getByTestId('ntp-push-button')).toBeEnabled();
+	await expect(page.getByTestId('ntp-push-hint')).toContainText('表单中的更改请点击顶栏保存统一应用');
 	expect(systemRequests.filter((entry) => !entry.startsWith('GET /api/v1/system/ntp/status'))).toEqual(
 		[]
 	);
 });
 
-test('NTP status card, degraded message, push errors and resync', async ({ page }) => {
-	test.setTimeout(90_000);
+test('NTP status card, degraded message, push/resync queueing and save-panel errors', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
 	const state = readState();
 	const base = state.auth.url;
 	await loginAs(page, base, state.admin.username, state.admin.password);
@@ -247,9 +349,9 @@ test('NTP status card, degraded message, push errors and resync', async ({ page 
 			if (applyMode === 'rate_limited') {
 				await fulfillJson(
 					route,
-					errorBody('rate_limited', 'NTP control was requested recently; retry in 7s'),
+					errorBody('rate_limited', 'NTP control was requested recently; retry in 60s'),
 					429,
-					{ 'retry-after': '7' }
+					{ 'retry-after': '60' }
 				);
 				return;
 			}
@@ -274,6 +376,7 @@ test('NTP status card, degraded message, push errors and resync', async ({ page 
 	await selectSettingsTab(page, '时间同步');
 	const card = page.getByTestId('ntp-status-card');
 	await expect(card).toBeVisible();
+	const saveButton = topbarSaveButton(page);
 
 	await expect(card.getByTestId('ntp-status-badge')).toContainText('已同步');
 	await expect(card.getByTestId('ntp-status-service')).toContainText('主机时间同步服务');
@@ -299,58 +402,116 @@ test('NTP status card, degraded message, push errors and resync', async ({ page 
 	await page.getByTestId('ntp-push-button').click();
 	let dialog = page.getByRole('alertdialog', { name: '确认下发 NTP 配置到主机' });
 	await expect(dialog).toBeVisible();
+	await expect(dialog).toContainText('确认后将加入待保存队列');
 	await expect(dialog.getByTestId('ntp-dialog-cancel')).toBeFocused();
 	await page.keyboard.press('Escape');
 	await expect(dialog).toHaveCount(0);
 	await expect(page.getByTestId('ntp-push-button')).toBeFocused();
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
 
-	// Push 503 host_control_failed -> Chinese helper error inside the dialog.
+	// Confirming push only enqueues the action: no network call until topbar save.
 	await page.getByTestId('ntp-push-button').click();
 	dialog = page.getByRole('alertdialog', { name: '确认下发 NTP 配置到主机' });
 	await expect(dialog).toBeVisible();
 	await dialog.getByTestId('ntp-dialog-confirm').click();
-	await expect(dialog.getByTestId('ntp-dialog-error')).toContainText(
-		'主机上没有可管理的时间同步服务'
+	await expect(dialog).toHaveCount(0);
+	await expect(page.getByTestId('ntp-control-notice')).toContainText(
+		'已加入待保存队列，点击顶栏保存后执行'
 	);
-	expect(applyRequests).toBe(1);
-	await dialog.getByTestId('ntp-dialog-cancel').click();
-	await expect(dialog).toHaveCount(0);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
+	expect(applyRequests, 'confirming push must not call the host').toBe(0);
+	await expect(page.getByTestId('ntp-push-button')).toBeEnabled();
+	await expect(page.getByTestId('ntp-push-hint')).toContainText('表单中的更改请点击顶栏保存统一应用');
 
-	// Push 429 rate_limited -> cooldown message with Retry-After seconds.
+	// Saving runs the action; 503 host_control_failed fails after retries and
+	// shows the Chinese error in the save panel (no dialog-local error).
+	await saveAll(page, { expectState: 'error', timeout: 20_000 });
+	expect(applyRequests).toBe(3);
+	const savePanel = page.getByTestId('save-panel');
+	await expect(savePanel).toBeVisible();
+	const failedItem = savePanel.getByTestId('save-item').first();
+	await expect(failedItem).toHaveAttribute('data-item-status', 'failed');
+	await expect(failedItem).toContainText('主机上没有可管理的时间同步服务');
+	await expect(savePanel.getByTestId('save-summary')).toContainText('失败 1');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-failed-count', '1');
+	await expect(page.getByTestId('ntp-dialog-error')).toHaveCount(0);
+
+	// Retry with 429 (Retry-After above the auto-wait threshold) surfaces the
+	// Chinese cooldown message in the panel.
 	applyMode = 'rate_limited';
-	await page.getByTestId('ntp-push-button').click();
-	dialog = page.getByRole('alertdialog', { name: '确认下发 NTP 配置到主机' });
-	await dialog.getByTestId('ntp-dialog-confirm').click();
-	await expect(dialog.getByTestId('ntp-dialog-error')).toContainText('7 秒后再试');
-	expect(applyRequests).toBe(2);
-	await dialog.getByTestId('ntp-dialog-cancel').click();
-	await expect(dialog).toHaveCount(0);
+	const retryFailed = savePanel.getByTestId('save-retry-failed');
+	await expect(retryFailed).toBeVisible();
+	const [rateLimitedResponse] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				new URL(res.url()).pathname === '/api/v1/system/ntp/apply' &&
+				res.request().method() === 'POST'
+		),
+		retryFailed.click()
+	]);
+	expect(rateLimitedResponse.status()).toBe(429);
+	expect(applyRequests).toBe(4);
+	await expect(saveButton).toHaveAttribute('data-save-state', 'error');
+	await expect(savePanel.getByTestId('save-item').first()).toContainText('60 秒后再试');
+	await expect(saveButton).toHaveAttribute('data-failed-count', '1');
 
-	// Push succeeds, refreshes status and shows the success notice.
+	// Retry again with a successful mock; the item clears and status refreshes.
 	applyMode = 'ok';
 	statusPayload = SYNCED_STATUS;
-	await page.getByTestId('ntp-push-button').click();
-	dialog = page.getByRole('alertdialog', { name: '确认下发 NTP 配置到主机' });
-	await dialog.getByTestId('ntp-dialog-confirm').click();
-	await expect(page.getByTestId('ntp-control-notice')).toContainText('NTP 配置已下发到主机');
+	const statusBeforeSuccess = statusRequests;
+	const [successResponse] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				new URL(res.url()).pathname === '/api/v1/system/ntp/apply' &&
+				res.request().method() === 'POST'
+		),
+		savePanel.getByTestId('save-retry-failed').click()
+	]);
+	expect(successResponse.status()).toBe(200);
+	await expect(saveButton).toHaveAttribute('data-save-state', 'success');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	await expect(saveButton).toHaveAttribute('data-failed-count', '0');
+	await expect(savePanel.getByTestId('save-summary')).toContainText('成功 1');
+	await expect(savePanel.getByTestId('save-summary')).toContainText('失败 0');
+	await expect(savePanel.getByTestId('save-summary')).toContainText('时间同步配置已下发到主机');
+	await expect.poll(() => statusRequests).toBeGreaterThan(statusBeforeSuccess);
 	await expect(card.getByTestId('ntp-status-badge')).toContainText('已同步');
-	expect(applyRequests).toBe(3);
+	await expect(page.getByTestId('ntp-control-notice')).toHaveCount(0);
+	await savePanel.getByTestId('save-panel-close').click();
+	await expect(savePanel).toHaveCount(0);
 
-	// Resync is mocked and never reaches the real control helper.
+	// Resync: cancel does nothing; confirm enqueues and save executes it once.
 	await page.getByTestId('ntp-resync-button').click();
 	const resyncDialog = page.getByRole('alertdialog', { name: '确认重新同步主机时间' });
 	await expect(resyncDialog).toBeVisible();
+	await expect(resyncDialog).toContainText('确认后将加入待保存队列');
+	await resyncDialog.getByTestId('ntp-dialog-cancel').click();
+	await expect(resyncDialog).toHaveCount(0);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	expect(resyncRequests).toBe(0);
+
+	await page.getByTestId('ntp-resync-button').click();
+	const resyncConfirm = page.getByRole('alertdialog', { name: '确认重新同步主机时间' });
+	await resyncConfirm.getByTestId('ntp-dialog-confirm').click();
+	await expect(resyncConfirm).toHaveCount(0);
+	await expect(page.getByTestId('ntp-control-notice')).toBeVisible();
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	expect(resyncRequests, 'confirming resync must not call the host').toBe(0);
+
 	const [resyncResponse] = await Promise.all([
 		page.waitForResponse(
 			(res) =>
 				new URL(res.url()).pathname === '/api/v1/system/ntp/resync' &&
 				res.request().method() === 'POST'
 		),
-		resyncDialog.getByTestId('ntp-dialog-confirm').click()
+		saveAll(page)
 	]);
 	expect(resyncResponse.status()).toBe(200);
-	await expect(page.getByTestId('ntp-control-notice')).toContainText('已请求主机重新同步时间');
 	expect(resyncRequests).toBe(1);
+	await expect(saveButton).toHaveAttribute('data-save-state', 'success');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
 
 	for (const entry of systemRequests) {
 		expect(
@@ -364,7 +525,7 @@ test('NTP status card, degraded message, push errors and resync', async ({ page 
 	}
 });
 
-test('NTP draft marks stale on external refresh and reset loads the latest config', async ({
+test('NTP draft marks stale on external refresh, reset clears its queue contribution', async ({
 	page
 }) => {
 	test.setTimeout(90_000);
@@ -400,12 +561,15 @@ test('NTP draft marks stale on external refresh and reset loads the latest confi
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const firstInput = page.getByTestId('ntp-server-input-0');
+	const saveButton = topbarSaveButton(page);
 	await expect(firstInput).toHaveValue('ntp.aliyun.com');
 	await expect(page.getByTestId('ntp-stale-banner')).toHaveCount(0);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
 
-	// Make a local dirty edit.
+	// Make a local dirty edit; it is staged in the queue.
 	await firstInput.fill('ntp.local.example');
-	await expect(page.getByTestId('ntp-save-button')).toBeEnabled();
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
 
 	// Simulate an external settings refresh through the page header refresh.
 	serverSettings = {
@@ -430,15 +594,18 @@ test('NTP draft marks stale on external refresh and reset loads the latest confi
 	await expect(page.getByTestId('ntp-stale-banner')).toBeVisible();
 	await expect(page.getByTestId('ntp-stale-banner')).toContainText('配置已在其他位置更新');
 	await expect(page.getByTestId('ntp-reset-button')).toHaveText('放弃草稿并加载最新配置');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
 
-	// Reset adopts the latest server snapshot instead of the old baseline.
+	// Reset adopts the latest server snapshot and clears the queue contribution.
 	await page.getByTestId('ntp-reset-button').click();
 	await expect(page.getByTestId('ntp-server-input-0')).toHaveValue('ntp.external.example');
 	await expect(page.getByTestId('ntp-server-input-1')).toHaveValue('time.cloudflare.com');
 	await expect(page.getByTestId('ntp-server-input-2')).toHaveCount(0);
 	await expect(page.getByTestId('ntp-stale-banner')).toHaveCount(0);
 	await expect(page.getByTestId('ntp-reset-button')).toHaveText('重置更改');
-	await expect(page.getByTestId('ntp-save-button')).toBeDisabled();
+	await expect(page.getByTestId('ntp-reset-button')).toBeDisabled();
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'idle');
 
 	// A clean refresh after reset syncs directly without becoming stale.
 	serverSettings = {
@@ -455,6 +622,7 @@ test('NTP draft marks stale on external refresh and reset loads the latest confi
 	]);
 	await expect(page.getByTestId('ntp-server-input-0')).toHaveValue('ntp.aliyun.com');
 	await expect(page.getByTestId('ntp-stale-banner')).toHaveCount(0);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
 });
 
 test('NTP panel has no horizontal overflow at target viewports', async ({ page }) => {
@@ -492,6 +660,7 @@ test('NTP panel has no horizontal overflow at target viewports', async ({ page }
 	await selectSettingsTab(page, '时间同步');
 	await expect(page.getByTestId('ntp-panel')).toBeVisible();
 	await expect(page.getByTestId('ntp-status-badge')).toContainText('已同步');
+	const saveButton = topbarSaveButton(page);
 
 	const viewports = [
 		{ width: 720, height: 900 },
@@ -527,9 +696,12 @@ test('NTP panel has no horizontal overflow at target viewports', async ({ page }
 		const edited = `host-${viewport.width}.example.com`;
 		await input.fill(edited);
 		await expect(input).toHaveValue(edited);
-		await expect(page.getByTestId('ntp-save-button')).toBeEnabled();
+		await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+		await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
 		await page.getByTestId('ntp-reset-button').click();
 		await expect(input).toHaveValue('ntp.aliyun.com');
+		await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+		await expect(saveButton).toHaveAttribute('data-save-state', 'idle');
 
 		const addButton = page.getByTestId('ntp-add-server-button');
 		await expect(addButton).toBeVisible();

@@ -4,16 +4,16 @@ import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
 import {
-	applySettingsFromBanner,
 	clickNav,
 	fetchJson,
 	insertLiveAlert,
 	openAlertDrawer,
 	readDownloadedFile,
-	saveSettingsDraft,
+	saveAll,
 	selectSettingsGroup,
 	selectSettingsTab,
 	syslogHostInput,
+	topbarSaveButton,
 	waitForAlertRow
 } from '../flows';
 import {
@@ -506,20 +506,57 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await deepDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(deepDrawer).toHaveCount(0);
 
-	// --- 7. Settings: edit -> PATCH draft -> apply -> version diff -> rollback -> audit ---
+	// --- 7. Settings: edit -> staged queue -> topbar save PATCH+apply -> version diff -> rollback -> audit ---
 	await clickNav(page, '设置');
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
 	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
 
+	const saveButton = topbarSaveButton(page);
+	const settingsWrites: string[] = [];
+	page.on('request', (request) => {
+		const url = new URL(request.url());
+		const method = request.method();
+		if (
+			method !== 'GET' &&
+			method !== 'HEAD' &&
+			(url.pathname === '/api/v1/settings' ||
+				url.pathname.startsWith('/api/v1/settings/'))
+		) {
+			settingsWrites.push(`${method} ${url.pathname}`);
+		}
+	});
+
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill(SYSLOG_HOST_A);
-	await saveSettingsDraft(page);
-	await expect(page.getByText('草稿待应用')).toBeVisible();
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
+	expect(settingsWrites, 'editing must only stage the change').toEqual([]);
 
-	const applyV1 = await applySettingsFromBanner(page);
+	const [applyResponseV1] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				new URL(res.url()).pathname === '/api/v1/settings/apply' &&
+				res.request().method() === 'POST'
+		),
+		saveAll(page)
+	]);
+	expect(applyResponseV1.status(), 'POST /api/v1/settings/apply').toBe(200);
+	const applyV1 = (await applyResponseV1.json()) as {
+		version: number;
+		status: string;
+		needs_restart?: string[];
+	};
 	expect(applyV1.version).toBe(1);
 	expect(applyV1.status).toBe('applied');
+	expect(applyV1.needs_restart ?? []).toEqual([]);
+	expect(settingsWrites, 'save must PATCH then apply').toEqual([
+		'PATCH /api/v1/settings',
+		'POST /api/v1/settings/apply'
+	]);
+	await expect(saveButton).toHaveAttribute('data-save-state', 'success');
+	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
+	await expect(page.getByText('草稿待应用')).toHaveCount(0);
 	await expect(page.getByText(/版本 v1 · 已应用/)).toBeVisible();
 	await expect(page.locator('[data-config-key]')).toHaveCount(0);
 
@@ -570,8 +607,18 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await selectSettingsTab(page, '配置编辑');
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill(SYSLOG_HOST_B);
-	await saveSettingsDraft(page);
-	const applyV2 = await applySettingsFromBanner(page);
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	expect(settingsWrites, 'second edit must not send writes').toHaveLength(2);
+	const [applyResponseV2] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				new URL(res.url()).pathname === '/api/v1/settings/apply' &&
+				res.request().method() === 'POST'
+		),
+		saveAll(page)
+	]);
+	expect(applyResponseV2.status(), 'POST /api/v1/settings/apply').toBe(200);
+	const applyV2 = (await applyResponseV2.json()) as { version: number; status: string };
 	expect(applyV2.version).toBe(2);
 	expect(applyV2.status).toBe('applied');
 	await expect(page.getByText(/版本 v2 · 已应用/)).toBeVisible();
@@ -589,12 +636,20 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await rollbackItem.getByRole('button', { name: '回滚到此版本…' }).click();
 	const rollbackDialog = page.getByRole('alertdialog', { name: '确认回滚配置版本' });
 	await expect(rollbackDialog).toBeVisible();
+	await rollbackDialog.getByRole('button', { name: '确认回滚' }).click();
+	await expect(rollbackDialog).toHaveCount(0);
+	// Confirming only queues the rollback; nothing is sent until the topbar save.
+	await expect(page.getByTestId('versions-queued-notice')).toBeVisible();
+	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
+	await expect(saveButton).toHaveAttribute('data-save-state', 'staged');
+	expect(settingsWrites, 'rollback confirmation must not send a request').toHaveLength(4);
+
 	const [rollbackResponse] = await Promise.all([
 		page.waitForResponse(
 			(res) =>
 				res.url().endsWith('/api/v1/settings/rollback') && res.request().method() === 'POST'
 		),
-		rollbackDialog.getByRole('button', { name: '确认回滚' }).click()
+		saveAll(page)
 	]);
 	expect(rollbackResponse.status()).toBe(200);
 	const rollbackBody = (await rollbackResponse.json()) as {

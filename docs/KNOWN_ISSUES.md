@@ -826,6 +826,19 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     估算（后端校验原始请求体）；PATCH 不包含规则源增删改（仅规则源访问密钥三态
     字段 `rule_source_auth_keys`），GET 不返回 bootstrap 字段；
     本地校验只是前置提示，后端配置校验是最终裁决；
+  - 暂存保存队列（本轮）：队列仅保存在浏览器内存、不持久化，刷新/关闭页面会
+    丢失未保存更改；`beforeunload` 只尝试提醒，不保证所有浏览器都会弹窗。真实
+    服务重启与真实 NTP 主机下发在 E2E 中用 `page.route` mock（`e2e/mocks.ts`
+    的 `installRestartMocks` 等与各 spec 路由，避免触发宿主机 root helper，NTP
+    apply 不在真实后端执行）；真实重启恢复/超时/阻塞场景由 Vitest 与后续手工
+    验证覆盖。重启健康等待约 150 秒，若服务优雅停止耗时更久会显示超时并由用户
+    「继续等待/重试检查」，不自动回滚或重复重启。结果未知的 apply 先查版本核对，
+    基线完全不可用时保守重试可能多生成一个版本（不会误判成功）。健康探测/重启
+    检查期间设置页控件与标签锁定；用户/令牌/审计等未迁移面板不做队列前的行为
+    不变。未迁移域清单与后续扩展点：告警处置/抑制、资产/网段、用户/令牌、规则
+    页动作仍为即时写；后续可在执行器预留的 `business`/`rule-tasks`（规则 202
+    任务）/`credentials`（一次性凭据）阶段与 `actionHandlers` 接入。本轮无后端/
+    API/迁移变更（OpenAPI 不变）。
   - `svelte-check` 保留 `AlertDrawer.svelte` 的 2 个 `state_referenced_locally`
     警告（有意重挂载行为）；
   - Vitest 仍为 node 环境，没有 DOM/Svelte 组件级单元测试；E2E 为浏览器级集成
@@ -839,12 +852,12 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     token/对比度/色板/打印调色板/motion 测试、`web/src/lib/overview/*`
     纯函数/图表/请求测试；此前隔离远端 `pnpm test` 真实输出为
     **51 文件 / 587 tests**（原 44 / 530），最终全量门禁由 `scripts/ci.sh`
-    验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段）；最终门禁：Vitest
+    验证（含 `pnpm lint/check/test/build` 与 clickhouse/e2e 阶段）；2026-12-20 当时最终门禁：Vitest
     **59 个测试文件 / 731 个用例**全部通过，Playwright E2E **19 个 spec / 72 passed**
     （含 `no-upstream-names.spec.ts`，断言关键页面不出现开源名，排除 `/about` 与
     页脚合规区）。`DashboardFilterBar` 已删除；
     E2E 断言已更新（当时 10 个 spec，新增 `theme.spec.ts`；后续加入
-    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts` 与 `signature-localization.spec.ts` 后当前 21 个（告警详情抽屉重排后 20 spec / 81 passed）；2026-12-23 合并门禁为 Vitest 60 个测试文件 / 746 个用例、Playwright 21 个 spec / 84 passed；`auth-flow` 增加
+    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts` 与 `signature-localization.spec.ts` 后 #27/#28 为 21 个（告警详情抽屉重排后 20 spec / 81 passed）；本轮新增 `save-flow.spec.ts` 8 个用例并更新 `ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等 spec 为队列语义，当前 22 个 spec；`scripts/ci.sh web openapi e2e embed` 通过，合并后最终门禁 Vitest 66 个测试文件 / 879 个用例全部通过、Playwright 22 个 spec / 92 passed（lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date）；`auth-flow` 增加
     1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
     完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
     clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
@@ -918,14 +931,17 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **影响**：极端配置值/超大版本历史/导入边界仍需依赖后端错误；组件级回归依赖
   E2E 与纯函数单测；首次进入总览/含图表页面图表加载体积较大；跨设备主题选择
   不一致由浏览器本地存储决定；未知告警级别在趋势中不可见（仅级别分布与文字
-  注记）；打印/窄屏仍需目标环境目视确认。
+  注记）；打印/窄屏仍需目标环境目视确认；统一暂存队列仅存在内存，刷新/关闭会
+  丢失未保存更改，重启健康等待超时与真实控制通道行为需目标环境复核。
 - **规避**：页面本地校验作为预检，最终看后端 400 `field` 中文提示；版本历史超过
   500 条用版本号详情查询或直接查 API；无 DOM 单测处用 E2E 与后续补测；新增 token/
   图表色时同步 `app.css` 与 `palette.ts` 并跑 `pnpm test` 的 `tokens.test.ts`；
-  显式 `from`/`to` 的筛选视图先移除「时间范围」chip 再切换预设窗口。
+  显式 `from`/`to` 的筛选视图先移除「时间范围」chip 再切换预设窗口；保存前检查
+  队列并留在页面等待重启恢复，超时先用面板诊断/继续等待与重试检查，不直接刷新。
 - **后续阶段**：补组件 DOM 测试（如引入 happy-dom/jsdom）、ECharts 按需打包、
   `AlertDrawer` 警告清理、设置分页、总览环比/sparkline 数据源、未知级别趋势堆叠、
-  CSP 收紧（后续迭代）。
+  CSP 收紧、未迁移域（告警处置/抑制、资产/网段、用户/令牌、规则页动作）接入统一
+  队列与真实重启/NTP 宿主验证（后续迭代）。
 
 ### 4.7 浏览器支持（限制）
 
@@ -1211,7 +1227,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 21 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts` 与 `signature-localization.spec.ts`（告警详情抽屉重排后 20 spec / 81 passed，合并后 21 spec / 84 passed）；2026-12-23 合并门禁 Vitest 60 个测试文件 / 746 个用例、Playwright 21 个 spec / 84 passed），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 22 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts`、`signature-localization.spec.ts` 与 `save-flow.spec.ts`（8 个用例；`e2e/mocks.ts` 提供重启/operations/health mock），`ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等更新为队列语义；2026-12-23 合并后门禁 Vitest 66 个测试文件 / 879 个用例、Playwright 22 个 spec / 92 passed），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 

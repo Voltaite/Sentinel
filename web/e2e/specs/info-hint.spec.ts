@@ -22,7 +22,7 @@ const SYNCED_STATUS = {
 };
 
 const CONFIG_HELP =
-	'更改先保存为草稿，再到“应用与版本”页应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
+	'更改会加入待保存队列，点击顶栏保存后应用到主机；NTP 无认证，可被欺骗，建议使用可信服务器。';
 const SERVER_HELP = '主机名、IPv4 或 IPv6 地址（不允许方括号、端口或区域标识）。';
 
 const THEMES = ['dark', 'light'] as const;
@@ -429,7 +429,7 @@ test('NTP pilot keeps descriptions accessible and removes the old always-visible
 
 	// Title hint replaces the old always-visible paragraph; copy lives in the
 	// sr-only description and the tooltip only.
-	await expect(page.locator('p', { hasText: '更改先保存为草稿' })).toHaveCount(0);
+	await expect(page.locator('p', { hasText: '更改会加入待保存队列，点击顶栏保存后应用到主机' })).toHaveCount(0);
 	await expect(tooltip(page)).toHaveCount(0);
 	const configTrigger = titleHint(page);
 	await expect(configTrigger).toHaveAttribute('aria-expanded', 'false');

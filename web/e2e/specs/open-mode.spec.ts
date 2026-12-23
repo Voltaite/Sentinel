@@ -4,14 +4,14 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
 import {
-	applySettingsFromBanner,
 	clickNav,
 	fetchJson,
 	openAlertDrawer,
-	saveSettingsDraft,
+	saveAll,
 	selectSettingsGroup,
 	selectSettingsTab,
 	syslogHostInput,
+	topbarSaveButton,
 	waitForAlertRow
 } from '../flows';
 import { HIGH_ALERT, SYSLOG_HOST_OPEN } from '../seed-data';
@@ -115,12 +115,24 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 
 	await selectSettingsGroup(page, 'syslog 外发');
 	await syslogHostInput(page).fill(SYSLOG_HOST_OPEN);
-	await saveSettingsDraft(page);
-	await expect(page.getByText('草稿待应用')).toBeVisible();
-	const applyResult = await applySettingsFromBanner(page);
+	await expect(topbarSaveButton(page)).toHaveAttribute('data-pending-count', '1');
+	await expect(topbarSaveButton(page)).toHaveAttribute('data-save-state', 'staged');
+	const [applyResponse] = await Promise.all([
+		page.waitForResponse(
+			(res) =>
+				new URL(res.url()).pathname === '/api/v1/settings/apply' &&
+				res.request().method() === 'POST'
+		),
+		saveAll(page)
+	]);
+	expect(applyResponse.status(), 'POST /api/v1/settings/apply').toBe(200);
+	const applyResult = (await applyResponse.json()) as { version: number; status: string };
 	expect(applyResult.version).toBe(1);
 	expect(applyResult.status).toBe('applied');
 	await expect(page.getByText(/版本 v1 · 已应用/)).toBeVisible();
+	await expect(page.getByText('草稿待应用')).toHaveCount(0);
+	await expect(topbarSaveButton(page)).toHaveAttribute('data-save-state', 'success');
+	await expect(topbarSaveButton(page)).toHaveAttribute('data-pending-count', '0');
 
 	const settings = await fetchJson(page, `${base}/api/v1/settings`);
 	expect(settings.applied_version).toBe(1);
