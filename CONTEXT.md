@@ -651,24 +651,26 @@
 
 ## P3 S4 后端配置管理（已提交，契约与约定）
 
-- **desired 与版本表**：`settings_desired` 是单行（`id=1`）的脱敏 TOML（`config_toml`）、已配置密钥键名 JSON（`secret_keys`）与更新者/时间；首次 PATCH/导入/启动 seed 时从配置文件初始化（`ensure_initialized`），未初始化的 GET 直接以文件配置作为 desired 只读视图且不写库。`config_versions` 每次 apply/rollback/import 尝试递增 `version`：成功行 `status='applied'` 并把旧 `applied` 改为 `superseded`，成功后 `settings_desired` 对齐到该版本；校验/生成/提交失败记录 `status='rejected'`（`status_message` 为摘要），并把 `settings_desired` 与 pending secret 恢复到上一 applied 基线。版本行包含 `diff`、`config_toml`（脱敏快照）、`secret_keys`、`files`（路径+SHA-256）、`source_version`、`actor_id`/`actor_username`；列表按 `version DESC`，`limit` 1–500（默认 50）。
-- **PATCH/PUT 与 apply**：`PATCH /api/v1/settings`（PUT 别名）按 `SettingsPatch` 字段部分合并到 desired、校验 `Config::validate` 并落库，不生成文件也不激活；`POST /api/v1/settings/apply` 再校验配置、生成运行时文件、以临时文件+rename 原子替换、记录版本、提交 pending secrets 并激活热更新项；`?regenerate=true` 即使无草稿变更也重生成文件，作为 drift 修复入口。rejected 记录时机需要区分：`PATCH` 的字段/配置校验失败直接返回 400，不写 `config_versions`；`rollback` 目标状态不符或无快照的 409（以及版本不存在的 404）在进入 apply 前返回，也不产生 rejected 行；`import` 的 TOML 解析、大小（≤256 KiB）/secrets 条数（≤128）、密钥键、bootstrap 与候选配置校验都在进入 `apply_locked` 前返回 400，不产生 rejected。只有 `apply` 的候选 `Config::validate`/bootstrap 校验失败（先 `fail_apply` 记录 rejected 并把 desired/pending secret 恢复到上一 applied 基线，再返回 400），以及 `import`/`rollback` 已写入 desired 并进入 apply 流程后的校验、生成文件、写入文件、secret 提交或 SQLite 版本事务失败才记录 rejected 版本。校验类错误统一 400 `invalid_argument`（带 `field`，`config_validation_error` 取第一条问题冒号前的键，多个问题用 `; ` 拼接）；校验通过之后的生成文件/写入/secret 提交/事务失败才返回 500 `code=apply_failed` 固定文案 `configuration apply failed; previous version preserved`，具体详情只写日志。进入 apply 流程后的失败保留上一版本并留 rejected 版本供查看。
+- **desired 与版本表（内部记录；对外版本/回滚 API 已移除，见文末 settings-simple）**：`settings_desired` 是单行（`id=1`）的脱敏 TOML（`config_toml`）、已配置密钥键名 JSON（`secret_keys`）与更新者/时间；首次 PATCH/导入/启动 seed 时从配置文件初始化（`ensure_initialized`），未初始化的 GET 直接以文件配置作为 desired 只读视图且不写库。`config_versions` 每次 apply/import 尝试递增 `version`：成功行 `status='applied'` 并把旧 `applied` 改为 `superseded`，成功后 `settings_desired` 对齐到该版本；校验/生成/提交失败记录 `status='rejected'`（`status_message` 为摘要），并把 `settings_desired` 与 pending secret 恢复到上一 applied 基线。版本行包含内部 `diff`、`config_toml`（脱敏快照）、`secret_keys`、`files`（路径+SHA-256）、`source_version`、`actor_id`/`actor_username`；内部查询按 `version DESC`，不再向用户/API 暴露 `GET /settings/versions*` 或 `POST /settings/rollback`。
+- **PATCH/PUT 与 apply**：`PATCH /api/v1/settings`（PUT 别名）按 `SettingsPatch` 字段部分合并到 desired、校验 `Config::validate` 并落库，不生成文件也不激活；`POST /api/v1/settings/apply` 再校验配置、生成运行时文件、以临时文件+rename 原子替换、记录内部应用快照、提交 pending secrets 并激活热更新项；`?regenerate=true` 即使无待生效变更也重生成文件，作为 drift 修复入口。rejected 记录时机需要区分：`PATCH` 的字段/配置校验失败直接返回 400，不写 `config_versions`；回滚 API 已移除（不再有回滚前置 404/409 分支）；`import` 的 TOML 解析、大小（≤256 KiB）/secrets 条数（≤128）、密钥键、bootstrap 与候选配置校验都在进入 `apply_locked` 前返回 400，不产生 rejected。只有 `apply` 的候选 `Config::validate`/bootstrap 校验失败（先 `fail_apply` 记录 rejected 并把 desired/pending secret 恢复到上一 applied 基线，再返回 400），以及 `import` 已写入 desired 并进入 apply 流程后的校验、生成文件、写入文件、secret 提交或 SQLite 事务失败才记录 rejected 行。校验类错误统一 400 `invalid_argument`（带 `field`，`config_validation_error` 取第一条问题冒号前的键，多个问题用 `; ` 拼接）；校验通过之后的生成文件/写入/secret 提交/事务失败才返回 500 `code=apply_failed` 固定文案 `configuration apply failed; previous version preserved`，具体详情只写日志。进入 apply 流程后的失败保留当前生效配置并留内部 rejected 行（不再有用户可见版本历史/回滚）。
 - **bootstrap 键不可改**：`paths.{data_dir,log_dir,run_dir,pcap_dir}`、`server.bind`、`server.web_root`、`storage.sqlite.path`、`suricata.{binary,eve_socket,socket_group,command_socket,config_path,reload_command}`、`doctor` 由 `ensure_bootstrap_unchanged` 在 apply 与 import 时拒绝修改（400 `invalid_argument`，`field` 为该键）；PATCH schema 本身不暴露这些键。`GET /api/v1/settings` 也不返回 bootstrap 字段，只返回可编辑摘要与规则源摘要。
-- **secret 存储与掩码语义**：secret 值不写入 SQLite、版本快照、diff、导出、日志或审计。活动值在 `paths.data_dir/secrets/active`（目录 0700/文件 0600，可用 `SENTINEL_SECRET_DIR` 重定位），草稿值在 `secrets/pending`（`*.clear` 标记显式清除），只读回退可读 `$CREDENTIALS_DIRECTORY`。PATCH/import 省略或 `"***"` 保持、`""` 清除、其他值设置；只有成功 apply 才把 pending 提交到 active 并清空 pending，apply 失败回滚 pending。GET 仅返回 `storage_clickhouse_password="***"`（或空串）+ `storage_clickhouse_password_configured`，规则源只返回 `auth_key_configured` 与脱敏 URL（保留 `{auth_key}` 模板字面且不做字面遮盖；旧配置无占位符时，已配置 key 的字面值在 URL 的 path/query 内以 `***` 替换）。diff 只出现 `# secret <key>: configured / updated (***) / cleared` 注释；回滚只恢复非 secret 配置，当前已保存的 secret 值保留（`apply_secrets` 用当前 keys），diff 带 `# rollback restores non-secret configuration only; stored secret values are kept`。
+- **secret 存储与掩码语义**：secret 值不写入 SQLite、内部应用快照、导出、日志或审计。活动值在 `paths.data_dir/secrets/active`（目录 0700/文件 0600，可用 `SENTINEL_SECRET_DIR` 重定位），待生效值在 `secrets/pending`（`*.clear` 标记显式清除），只读回退可读 `$CREDENTIALS_DIRECTORY`。PATCH/import 省略或 `"***"` 保持、`""` 清除、其他值设置；只有成功 apply 才把 pending 提交到 active 并清空 pending，apply 失败回滚 pending。GET 仅返回 `storage_clickhouse_password="***"`（或空串）+ `storage_clickhouse_password_configured`，规则源只返回 `auth_key_configured` 与脱敏 URL（保留 `{auth_key}` 模板字面且不做字面遮盖；旧配置无占位符时，已配置 key 的字面值在 URL 的 path/query 内以 `***` 替换）。内部构建 diff 时 secret 只出现 `# secret <key>: configured / updated (***) / cleared` 注释；对外响应不再返回 diff，回滚 API 已移除。
 - **生成文件与 drift**：每次 apply 生成 5 个文件：`<paths.run_dir>/suricata.yaml`、`<paths.data_dir>/generated/rules-include.yaml`、`retention-policy.json`、`syslog.json`、`sentinel.toml`（脱敏）。写入前校验目标位于受控目录、拒绝符号链接/非普通文件，保留旧内容以便失败回滚；每版本记录文件路径与 SHA-256。GET/apply 后按 `drift_for_files` 比较磁盘实际哈希，文件缺失或内容不同即 `drift=true` 并在 `drift_files` 列出（expected/actual/exists）；修复入口是 `POST /api/v1/settings/apply?regenerate=true`。
 - **热改 vs 需要重启**：`changed_keys` 把 `syslog.*` 与 `pcap.{retention_days,max_bytes,disk_high_watermark,per_flow_max_bytes,extract_before_sec,extract_after_sec}` 标为 hot，其余（采集、ingest、storage、auth、rules、geoip、`pcap.enabled/ring_dir/flows_dir/full_capture_ring` 等）非 hot。hot 键只有在对应 runtime hook 已挂载（syslog forwarder/service、PCAP runtime）时才进 apply 响应的 `applied_runtime`（syslog 重建 sender 并优雅关闭旧实例，PCAP 更新 runtime）；`needs_restart` 按进程启动配置与当前 applied 快照的差异计算（不限于本次 apply），GET 与 apply 都返回，必须重启 `sentinel serve` 才生效。
-- **错误摘要化与校验**：`SettingsError::InvalidField`/`InvalidConfig` 映射 400 并带 `field`（配置校验取第一条消息冒号前的键，例如 `capture.threads`，多个问题以 `; ` 拼接）；`ApplyFailed`/`Internal` 只回固定摘要，详情写 tracing error；404/409 分别用于不存在的版本与不可回滚版本（仅 `applied`/`superseded` 且有快照可回滚）。diff 构建上限 512 KiB / 2000 行 / 1e6 LCS 单元，超出时省略或截断并写中文/英文注释；读取版本时再次 sanitize 快照与 diff 中的 URL 凭据。
-- **导入导出**：`GET /settings/export` 取最新 applied 快照（无则当前文件配置），`export_toml` 把已配置 ClickHouse 密码替换为 `"***"` 并列出 `secrets_configured` 键名；`POST /settings/import` 限制 TOML ≤256 KiB、secrets ≤128 项，校验 TOML、bootstrap、支持密钥键（`storage.clickhouse.password`、`rules.sources.<name>.auth_key`），内联密码/auth_key 与 `secrets` 覆盖使用同一 `***`/空串/新值语义，移除规则源时清理其 auth_key；先写 desired 再 apply，校验失败 400 保留旧 desired。
-- **审计与令牌**：settings 相关审计 `object_type='settings'`：`settings.update`（成功/失败）、`settings.apply`（成功 `object_id`=新版本号）、`settings.rollback`（`object_id`=目标版本号，成功/失败都记）、`settings.export`、`settings.import`（成功 `object_id`=新版本号）、`settings.syslog_test`（`object_id='syslog'`）；不记录任何 secret 值。`/api/v1/audit*` 与 `/api/v1/settings*` 读写都仅 admin（analyst/viewer 403 forbidden），`/audit` 为 `created_at DESC, id DESC` keyset 游标分页并支持 `action`/`actor_id` 精确过滤。`POST /settings/syslog/test` 用当前 applied config 构造 throwaway sender，`syslog.enabled=false` 回 409，收集端失败回 503。令牌：`GET /auth/tokens` 返回调用者名下令牌（任意已认证角色）；`POST /auth/tokens` 仅 admin（open 模式匿名回 403 `anonymous`），明文只在创建响应出现一次；`DELETE /auth/tokens/{id}` admin 可删任意、其他角色仅删自己的，成功 204；本地用户管理当时只有 CLI，流影切片 4 已新增 HTTP 用户管理（见文末）。
+- **错误摘要化与校验**：`SettingsError::InvalidField`/`InvalidConfig` 映射 400 并带 `field`（配置校验取第一条消息冒号前的键，例如 `capture.threads`，多个问题以 `; ` 拼接）；`ApplyFailed`/`Internal` 只回固定摘要，详情写 tracing error；版本/回滚相关 404/409 分支已随 API 移除。内部 diff 构建上限 512 KiB / 2000 行 / 1e6 LCS 单元，超出时省略或截断并写中文/英文注释；读取内部快照时再次 sanitize URL 凭据。
+- **导入导出**：`GET /settings/export` 取最新 applied 快照（无则当前文件配置），`export_toml` 把已配置 ClickHouse 密码替换为 `"***"` 并列出 `secrets_configured` 键名；对外响应不含 `version` 字段（内部 `SettingsExport.version` 保留给 CLI `sentinel config export` 与 backup manifest）。`POST /settings/import` 限制 TOML ≤256 KiB、secrets ≤128 项，校验 TOML、bootstrap、支持密钥键（`storage.clickhouse.password`、`rules.sources.<name>.auth_key`），内联密码/auth_key 与 `secrets` 覆盖使用同一 `***`/空串/新值语义，移除规则源时清理其 auth_key；先写 desired 再 apply，校验失败 400 保留旧 desired。
+- **审计与令牌**：settings 相关审计 `object_type='settings'`：`settings.update`（成功/失败）、`settings.apply`（成功 `object_id=None`）、`settings.export`、`settings.import`（成功 `object_id=None`）、`settings.syslog_test`（`object_id='syslog'`）；不记录任何 secret 值。`settings.rollback` 代码路径已删除（历史审计记录仍可能带 rollback）。`/api/v1/audit*` 与 `/api/v1/settings*` 读写都仅 admin（analyst/viewer 403 forbidden），`/audit` 为 `created_at DESC, id DESC` keyset 游标分页并支持 `action`/`actor_id` 精确过滤。`POST /settings/syslog/test` 用当前生效 config 构造 throwaway sender，`syslog.enabled=false` 回 409，收集端失败回 503。令牌：`GET /auth/tokens` 返回调用者名下令牌（任意已认证角色）；`POST /auth/tokens` 仅 admin（open 模式匿名回 403 `anonymous`），明文只在创建响应出现一次；`DELETE /auth/tokens/{id}` admin 可删任意、其他角色仅删自己的，成功 204；本地用户管理当时只有 CLI，流影切片 4 已新增 HTTP 用户管理（见文末）。
 
-## P3 S6 前端设置页（S6，已完成切片）
+## P3 S6 前端设置页（历史切片，已被 settings-simple 取代；现状见文末）
+
+> **历史记录（非现状）**：本节正文为 S6 当时的设置页实现记录（含 `draft_pending`/diff/版本历史/回滚描述），已被 `settings-simple` 取代；当前为 6 标签页与顶栏保存即生效、无版本/草稿/回滚入口与 API，现状见文末「设置页简化：保存生效、移除版本/草稿/回滚（settings-simple）」节。内部 `config_versions` 表仍保留供重启恢复/备份/CLI/drift 使用。
 
 - **路由与权限**：`/settings` 替换占位页，`nav.ts` 去掉 `pending` 标记；页面按 `effective_role === 'admin'` 判定权限（viewer/analyst 显示“仅管理员可访问配置管理”、角色说明与返回 `/alerts` 链接，不渲染表单也不发配置请求）。开放模式匿名身份（`effective_role=admin`）可查看配置，但令牌创建被禁用并显示匿名限制说明。所有请求经 `client.ts` 统一客户端（CSRF、Bearer、401 epoch、ApiError 字段保持原语义）。
 - **配置编辑**：字段目录与中文标签在 `web/src/lib/settings/model.ts`，按采集与传感器、PCAP 提取、ClickHouse 存储、syslog 外发、GeoIP、规则调度、认证安全 7 组切换，覆盖当前 `SettingsPatch` 全部可编辑字段；`rule_sources` 展示规则源摘要，URL/启停只读（URL 保留 `{auth_key}` 模板字面），Auth-Key 通过 write-only 字段 `rule_source_auth_keys` 三态提交（占位符模式要求路径安全字符，见文末切片），`rules.sources` 非热更新需 apply 后重启，bootstrap 键列表只读说明（GET 不返回）。表单保存时只提交相对初始快照有改动的字段并做本地中文校验（含 pcap 单流上限 ≤ 总容量预算联合校验、ClickHouse URL 仅接受小写 http/https、syslog 主机 ≤255 字符、URL 模板 ≤4096 字符、导入 TOML ≤256 KiB / secrets ≤128 条）；ClickHouse 密码以“保持不变（省略）/设置新值/清除（发送空串）”三态处理，已配置值绝不回填，新密码拒绝空串与 `***`；导入/确认框不显示 secret 值。服务端 400 的扁平字段名（如 `capture_threads`）、点分键（`capture.threads`）、组合字段（`syslog.tls_cert and syslog.tls_key`）映射到表单字段，bootstrap/`body`/`config_toml`/`secrets` 作为页级或导入字段错误；修改字段或密码模式时清除该字段旧 server error；错误文案按上下文中文映射（含后端 `0.9 must be in (0.0, 1.0]` 形式、导入 262144 字节/128 条上限、回滚 409 的 rejected/无快照原因、403/404/409/500 apply_failed/503 syslog 等）。手动刷新成功后若无未保存草稿则 remount 表单显示最新 desired；有草稿则保留并提示表单基于旧快照，“重置更改”与横幅按钮都会放弃草稿并 remount 最新配置。编辑 `syslog_tls_key`/`syslog_tls_cert` 任一字段会同时清除两者的旧组合 server error。
 - **Diff、应用、漂移与版本**：`web/src/lib/settings/diff.ts` 解析后端 `--- applied/+++ desired`、`#` 注释、`+/-/ ` 行，输出新增/删除/未变/备注中文标签、字段中文标签与计数（滚动区、折行，无横向滚动）；PATCH 后展示 `draft_pending` 与 diff 提醒需 apply。apply 结果展示响应字段 `version`/`status`/`message`、`applied_runtime` 热生效键、`needs_restart` 待重启键（附中文标签）、生成文件哈希与 diff（`applied_version` 是 GET /settings 摘要字段，不是 apply 响应字段）；drift=true 时列出文件（期望/实际哈希/缺失）并提供一键 `regenerate=true` 修复。版本历史展示时间、操作人（用户名/用户 ID/CLI）、状态徽标（applied/superseded/rejected）、来源版本、摘要、文件数；默认 `limit=50`，页面提供 50/100/200/500 条选择（契约上限 500，无更高分页，超过所选条数的历史需调大 limit 或直接按版本号查询详情）；详情按需 `GET /settings/versions/{version}` 展示 diff、`config_toml` 快照、secret 键名与文件哈希；回滚仅对 applied/superseded 提供两步确认，成功后提示并刷新，明确说明 secret 值保留当前、不随版本恢复；失败后刷新以便看到 rejected 记录。版本加载（loadAll/loadVersions）用独立票据避免并发写状态，标签切换与其它写操作在 saving/applying/rollingBack/导入/令牌写/syslog 测试进行中被禁用。
 - **导入导出与 syslog 测试**：导出调用 `GET /settings/export` 展示格式/时间/版本/已配置密钥键名/脱敏 TOML，可复制或下载 `sentinel-settings-v<version>.toml`；导入粘贴 `config_toml` 与可选 `key=value` secrets 行（`***` 保持、空串清除、其他新值），校验并展示两步确认摘要（TOML 字节数、secret 键名与动作标签，不显示值），确认后 `POST /settings/import` 并立即刷新结果；bootstrap 只读键与 `***`/空串语义在页面明示，400/500 中文错误展示。syslog 测试卡片调用 `POST /settings/syslog/test`，展示目标 host:port/protocol 或 409/503 中文提示。
 - **审计与令牌**：审计标签页按 `GET /audit` 的 `limit`/`cursor`/`action`/`actor_id` 查询（每页 20/50/100/200）；点击“查询”时记录实际提交的 `{limit, action, actor_id}` 快照，“加载更多”只用该快照加 `next_cursor`，若筛选输入与快照不一致则禁用加载更多并提示先重新查询，首屏错误与加载更多错误分离；展示时间、操作者、动作中文标签、对象、结果徽标、来源 IP 与行 ID，不展示未返回的敏感细节。令牌标签页列出当前账号令牌（列表加载与创建后刷新用 requestId 防竞态）、创建表单（name/scope/ttl_days 1–3650 校验）、创建成功后高亮一次性明文并提示只显示一次（可复制，关闭后不可再查看）、吊销两步确认（204 才成功，404 提示并刷新）。页面顶部（所有标签页可见）和令牌面板当时说明本地用户管理仅通过 CLI `sentinel user add/reset/...`、无 HTTP 用户接口（流影切片 4 已改为 `/settings → 用户` + CLI 应急，见文末）；令牌列表只含本人令牌。后端 RBAC 现状：GET /auth/tokens 与 DELETE /auth/tokens/{id}（仅本人）对任意已认证角色可用，POST /auth/tokens 仅 admin、DELETE 允许 admin 删任意（open 模式匿名写返回 403 `anonymous`）；前端 `/settings` 页面只对 admin 展示，非 admin 看不到令牌区域。
-- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/回滚 409 中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（版本/审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/versions/rollback/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段，规则源 URL/启停仍需导入配置 TOML）；审计行当时无独立 details 字段（流影切片 4 已补，见文末）；令牌列表不返回他人令牌；当时无 HTTP 用户管理接口（流影切片 4 已补，见文末）；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）；版本历史无翻页、单次最多取 limit=500。
+- **测试与已知缺口**：新增 `settings/model.test.ts`（表单映射、dirty 只传改动字段、本地校验含 pcap 联合/URL 小写/syslog 长度、secret 三态与边界、分组计数、权限/匿名令牌限制、错误字段映射、范围/导入上限/错误中文映射）、`settings/diff.test.ts`（diff 解析、标签、注释本地化、计数）、`settings/format.test.ts`（审计/令牌格式化、导入 secrets 解析与动作、导出文件名/模板、导入字节/条数上限、令牌表单输入构建）、`api/settings.test.ts`（settings/apply/export/import/syslog/audit/tokens 端点 URL、query、body、CSRF、204/400/409/401 epoch；versions/rollback 端点已移除，见文末 settings-simple）。`ci.sh web` 全通过且 `svelte-check` 0 errors（仅保留原有 `AlertDrawer.svelte` 2 个警告），`pnpm -C web build` 通过；Vitest 仍为 node 环境，未做 DOM/浏览器 E2E 与 1920/1440/1080/720 视觉验收，未对测试服务器 running `sentinel serve` 做真实交互冒烟。契约与已知缺口：本地校验只是前置提示，后端配置校验仍是最终裁决，部分约束（URL 完整语法/端口/跨字段关系等）以后端 400 field 映射与中文文案为准；导入 TOML 字节数按 trim 后的文本估算（后端最终校验原始请求体）；GET /settings 不返回 bootstrap 字段；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段，规则源 URL/启停仍需导入配置 TOML）；审计行当时无独立 details 字段（流影切片 4 已补，见文末）；令牌列表不返回他人令牌；当时无 HTTP 用户管理接口（流影切片 4 已补，见文末）；导入 secrets 文本行首尾空白会被忽略（不适合需要保留首尾空白的密钥）。
 
 
 ## P3 S9 flow_id 字符串化与驾驶舱筛选联动（已完成切片）
@@ -757,13 +759,16 @@
   「P3 S8 端到端测试、全量门禁与文档收口」）。
 
 
-## P3 S8 端到端测试、全量门禁与文档收口（已完成切片）
+## P3 S8 端到端测试、全量门禁与文档收口（历史切片，设置页流程已被后续 #29 与 settings-simple 取代；现状见文末）
+
+> **历史记录（非现状）**：以下设置页 E2E 流程（草稿/版本详情 diff/回滚等）描述的是 S8 当时实现，已被后续 #29 统一保存队列与文末 `settings-simple` 取代；当前 6 标签页、保存即生效、无版本/草稿/回滚入口与 API，现状见文末「设置页简化：保存生效、移除版本/草稿/回滚（settings-simple）」节。
 
 - **G3 对应实现**：登录/session/CSRF/401 见 S1（后端认证/RBAC 见 P2）；告警
   triage（筛选进 URL、SSE、详情抽屉、确认/关闭/备注/抑制、PCAP 下载、快捷键、
   角色只读）见 S3，`flow_id`/`alert_id` 字符串化与共享筛选参数见 S9；驾驶舱
   统计模块与点击筛选联动见 S5/S9；规则/资产/传感器页见 S7；设置页（查看/编辑/
-  脱敏/apply/rollback/版本/导入导出/审计/令牌）见 S4 后端与 S6 前端。响应式与
+  脱敏/保存生效/导入导出/审计/令牌；版本/回滚入口已移除，见文末 settings-simple）
+  见 S4 后端与 S6 前端。响应式与
   浏览器 E2E 由本切片补齐。
 - **E2E 位置与运行方式**：
   - 配置 `web/playwright.config.ts`；用例 `web/e2e/specs/`；初始化/清理由
@@ -865,7 +870,7 @@
   或显式评估调整 `minimumReleaseAge`。
 - **P3 遗留已知缺口与延期项（按真实实现核实）**：
   - **密钥不落 SQLite 但仍非 keyring**：活动值在 `paths.data_dir/secrets/active`
-    （目录 0700/文件 0600，`SENTINEL_SECRET_DIR` 可重定位），草稿在
+    （目录 0700/文件 0600，`SENTINEL_SECRET_DIR` 可重定位），待生效值在
     `secrets/pending`，只读回退读 `$CREDENTIALS_DIRECTORY`；不实现系统
     keyring/Secret Service（headless 守护进程无桌面 session bus，systemd
     credentials 只读挂载无法作为可写主存储）。见 `crates/sentinel/src/settings.rs`。
@@ -898,7 +903,8 @@
     403 `anonymous`），DELETE admin 可删任意、其他角色仅删本人（匿名 403），
     read scope 令牌按 viewer 上限处理；前端 `/settings` 仅 admin 展示，匿名身份
     可查看配置但不能创建令牌。
-  - **设置页/前端测试**：版本历史无翻页、单次最多 `limit=500`；导入 TOML 字节数
+  - **设置页/前端测试**：设置页已改为 6 个标签页保存生效，无版本历史/回滚入口与
+    版本 API（见文末 settings-simple）；导入 TOML 字节数
     本地按 trim 后估算；PATCH 不包含规则源增删改（仅规则源 Auth-Key 三态字段），GET 不返回 bootstrap 字段；本地
     校验只是前置提示、后端仍是权威裁决；`svelte-check` 曾在 `AlertDrawer.svelte`
     有 2 个 `state_referenced_locally` 警告（已于 2026-12-23 用 `untrack` 消除，当前 0 errors / 0 warnings）；Vitest 仍是 node 环境，没有组件级
@@ -1135,7 +1141,7 @@
     `Config::validate()`，拒绝未掩码/明文密码、规则源 `auth_key`、含
     userinfo/敏感 query 的规则 URL 与 ClickHouse URL userinfo。
   - `secrets/active/<key>`：只备份 active 文件（0600/0700），复制字节并记录
-    哈希。**明文敏感，备份介质需访问控制**。pending 草稿不备份（manifest 记
+    哈希。**明文敏感，备份介质需访问控制**。待生效 secret（`secrets/pending`）不备份（manifest 记
     `pending_present`/`pending_excluded=true`）；`$CREDENTIALS_DIRECTORY`
     只读回退目录不读取内容，仅记 `credentials_dir_present`。无 secret 时保留
     空 `secrets/active` 目录并在 manifest 记空列表。
@@ -1358,9 +1364,11 @@
   复制到 run 目录作检查工具（退出清理），也可 `--inspect-binary`；都不可用
   时降级为直接读 SQLite 并跳过 CH 行数检查。写
   `<state-dir>/rollback-<ts>.json`（0600）；失败保留现场并退出 1。
-- **配置/规则回滚**：升级/回滚二进制不改 `config_versions` 与规则目录；配置
-  回滚走 WebUI/`POST /api/v1/settings/rollback`（恢复旧快照并生成新版本，
-  响应 `source_version`），规则回滚走 `sentinel rules rollback`（切到上一
+- **配置/规则回滚**：升级/回滚二进制不改内部 `config_versions` 与规则目录；设置页
+  配置版本回滚入口与 API 已移除（见文末 settings-simple），需要恢复旧配置时通过
+  导出当前生效配置后修改/导入并保存应用，或在维护窗口按备份恢复；内部
+  `config_versions` applied 快照与 `applied_version` 仍供重启恢复、备份与 CLI
+  使用；规则回滚走 `sentinel rules rollback`（切到上一
   accepted 版本、更新 `rule_sids`/`status.json`，Suricata 命令 socket 缺失时
   警告并在下次启动生效）。当前 P4 未新增迁移（SQLite 0001-0004、CH
   0001-0003），迁移只做向前兼容；未来破坏性变更必须带降级脚本或使用
@@ -1368,7 +1376,8 @@
 - **演练**：`scripts/upgrade-drill.sh` 使用随机临时目录/端口/临时 ClickHouse
   容器与独立测试库（随机密码），构建自 `main 04f9f9f` 的旧二进制与当前新版
   演练：旧实例数据/配置/规则/PCAP/告警 → `upgrade.sh` 升级并验证报告与备份
-  `backup verify` → HTTP API 配置 v1→v2→rollback v3、`rules rollback` 两版切换
+  `backup verify` → 配置保存/导入验证（历史演练曾含 v1→v2→rollback v3 API，
+  该 API 现已移除，见文末 settings-simple）、`rules rollback` 两版切换
   → `rollback.sh` 默认回滚验证数据/配置/规则/PCAP 保留 → 再次升级并
   `rollback.sh --restore-backup --force` 验证备份恢复分支 → 迁移失败包装脚本
   验证 `upgrade.sh` 自动回滚（报告 `ok=false`、`rollback.performed/ok=true`、
@@ -3610,6 +3619,8 @@
 
 ## NTP 设置与主机下发（切片）
 
+> 当前状态（文末 settings-simple）：设置页保存即生效，无用户可见版本/草稿/回滚入口与 API；本节中的“草稿/版本/回滚”措辞指内部记录或历史切片，当前行为见文末。
+
 - **默认服务器与取舍**：`[ntp]` 默认 `enabled = true`、`servers =
   ["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`。
   选择理由：阿里/腾讯 DNS 的 NTP 在国内通常可达，`cn.pool.ntp.org` 为国内公共池
@@ -3632,31 +3643,31 @@
   `/etc/systemd/timesyncd.conf.d`（0755 root:root）与在 `/etc/chrony` 已存在且非
   symlink 时的 `/etc/chrony/sources.d`，不写 drop-in、不启停主机 NTP 服务。首次安装
   后需管理员在设置页“时间同步”标签页点“下发配置到主机”（`POST
-  /api/v1/system/ntp/apply`，使用当前已应用配置；尚无已应用版本时用启动配置/
-  desired；有未应用草稿返回 409），或修改/确认设置后 apply。`apply_prepared` 持有
+  /api/v1/system/ntp/apply`，使用当前生效配置；尚无生效记录时用启动配置/
+  desired；存在尚未保存生效的配置更改返回 409），或修改/确认设置后 apply。`apply_prepared` 持有
   `ntp_gate`（tokio Mutex；调用前等待）到 SQLite 提交与 runtime commit 完成
   （失败路径在记录 rejected/补偿后释放）。只有在 `previous_effective.ntp !=
-  candidate.ntp`（相对上一已应用版本，或尚未 apply 时的启动基线）时才调用 helper
+  candidate.ntp`（相对上一生效配置，或尚未 apply 时的启动基线）时才调用 helper
   `apply-ntp`；首次/普通 apply 未变化时不触碰主机。成功时 `ntp.enabled`/
   `ntp.servers` 在 `applied_runtime` 中，不需重启 `sentinel serve`；下发失败则本次
-  apply 返回 503 `host_control_failed`，上一版本保留，记录 `rejected` 版本（含脱敏
-  原因）并写 `settings.apply` failure 审计，`fail_apply` 把 desired 恢复到上一基线
-  并清草稿。回滚/导入（含回滚失败路径）走同一 apply 路径，NTP 变化也下发；旧导出
+  apply 返回 503 `host_control_failed`，保留当前生效配置，记录内部 `rejected` 行（含脱敏
+  原因）并写 `settings.apply` failure 审计，`fail_apply` 把 desired 恢复到上一基线。
+  导入走同一 apply 路径，NTP 变化也下发；旧导出
   缺 `[ntp]` 用默认值，若默认值与基线不同也会触发下发。`[ntp]` 与服务器地址不是
-  secret，版本/diff/导出/API 可见；审计 `system.ntp_apply` 仅记 `enabled`/
+  secret，导出/API 可见；审计 `system.ntp_apply` 仅记 `enabled`/
   `server_count`（失败记 outcome/reason），helper 不记录完整配置内容。
-- **apply 一致性与补偿**：主机 NTP 下发发生在 SQLite 版本提交之前。`apply_ntp`
-  成功后若后续 SQLite 记录版本/提交失败，`apply_prepared` 持有 `ntp_gate` 到
+- **apply 一致性与补偿**：主机 NTP 下发发生在 SQLite 提交之前。`apply_ntp`
+  成功后若后续 SQLite 内部记录/提交失败，`apply_prepared` 持有 `ntp_gate` 到
   SQLite 提交与 runtime commit 完成，并在仍持锁时调用 helper 用
-  `previous_effective.ntp` 回滚主机 NTP 配置：成功时 rejected 版本
+  `previous_effective.ntp` 回滚主机 NTP 配置：成功时内部 rejected 行
   `status_message` 追加 `(host NTP rolled back)`；失败时追加
-  `(host NTP rollback failed)` 并记日志（`warn!`）。随后 `fail_apply` 记录 rejected
-  版本、恢复 desired 到上一基线并清草稿，API 返回 500 `apply_failed`（message
-  `configuration apply failed; previous version preserved`），此前 applied 版本与
+  `(host NTP rollback failed)` 并记日志（`warn!`）。随后 `fail_apply` 记录内部 rejected
+  行、恢复 desired 到上一基线，API 返回 500 `apply_failed`（message
+  `configuration apply failed; previous version preserved`），此前当前生效配置与
   runtime 配置保留。只有在补偿本身失败（helper busy/不可达/拒绝）时才残留主机 NTP
-  与已应用版本不一致的窗口。若进程在主机 NTP 下发成功之后、SQLite 版本提交之前
+  与当前生效配置不一致的窗口。若进程在主机 NTP 下发成功之后、SQLite 提交之前
   崩溃或被 `POST /api/v1/system/restart` 重启，补偿不会执行（`system/restart` 不
-  检查 NTP gate，也没有自动对账），重启后主机 NTP 可能与已应用版本不一致。
+  检查 NTP gate，也没有自动对账），重启后主机 NTP 可能与当前生效配置不一致。
   若首次下发 helper 失败，helper 自身会恢复旧 Sentinel 文件并尽力恢复服务之前的
   `UnitFileState`/`ActiveState`（失败只记 journal；仅原服务 active 时才尝试旧配置
   reload/restart），残余风险同样记入已知问题。
@@ -3666,8 +3677,8 @@
   `GET /api/v1/system/ntp/status` 核对主机状态，并查看
   `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
   `/etc/chrony/sources.d/sentinel.sources`；② 在设置页“时间同步”标签页点“下发配置
-  到主机”（`POST /api/v1/system/ntp/apply`）强制把当前已应用配置重新下发，使主机
-  与已应用版本对齐；③ 若要重试原先失败的目标配置，必须重新 PATCH/导入该配置后
+  到主机”（`POST /api/v1/system/ntp/apply`）强制把当前生效配置重新下发，使主机
+  与当前生效配置对齐；③ 若要重试原先失败的目标配置，必须重新 PATCH/导入该配置后
   再 apply。
 - **timesyncd/chrony 支持边界**：检测优先级固定为 chrony active >
   systemd-timesyncd active > 已加载 chrony > 已加载 systemd-timesyncd，无其他实现
@@ -3708,8 +3719,8 @@
   WebUI 按既有约定以 24 小时制北京时间展示。
 - **API/权限/审计/并发/限流**：`GET /api/v1/system/ntp/status`（含 GET 在内
   admin-only；viewer/read token 403、未登录 401；只读、不写审计、不取 gate）、
-  `POST .../ntp/apply`（成功 200 `{applied:true,enabled,servers}`；草稿 409
-  conflict；helper 返回失败 503 `host_control_failed`、通道不可达/超时 503
+  `POST .../ntp/apply`（成功 200 `{applied:true,enabled,servers}`；存在尚未保存
+  生效的配置更改 409 conflict、reason `pending_changes`；helper 返回失败 503 `host_control_failed`、通道不可达/超时 503
   `unavailable`、helper `busy` 409 conflict；审计 `system.ntp_apply` outcome
   applied/failed/unavailable/busy/conflict/rate_limited，details 只含 enabled/
   server_count 或 reason）、`POST .../ntp/resync`（仅重启**活跃**同步服务；检测到
@@ -3723,8 +3734,8 @@
   `busy`（NTP 锁）在系统接口映射 409 conflict（审计 outcome busy、reason
   helper_busy），在 settings apply 映射 503 `host_control_failed`。
   两个写接口另有共用进程内 5 秒冷却：仅实际调用 helper 的尝试记录冷却（含 helper
-  返回失败或 `busy`），`POST .../ntp/apply` 因待应用草稿 409 或读取配置失败 500
-  不写冷却，`ntp-resync` 无配置读取；gate 冲突 409/已有冷却 429 也不写新冷却。
+  返回失败或 `busy`），`POST .../ntp/apply` 因存在尚未保存生效的配置更改返回 409
+  或读取配置失败 500 不写冷却，`ntp-resync` 无配置读取；gate 冲突 409/已有冷却 429 也不写新冷却。
   冷却期内 429 `rate_limited` + `Retry-After` 并写 rate_limited 审计；冷却只做
   限流，不负责互斥。
 - **超时**：Rust 客户端 `NTP_STATUS_TIMEOUT = 30s`、`NTP_COMMAND_TIMEOUT = 90s`，
@@ -3772,12 +3783,13 @@
   apply/resync/settings NTP apply 返回 503 `host_control_failed`（通道未装为
   `unavailable`），其余功能不受影响。`rollback.sh` 只换二进制，新 unit/helper 与
   主机 Sentinel NTP drop-in 保留；旧版本不管理这些 drop-in，需管理员清理或运行新版
-  uninstall.sh；配置版本回滚若 NTP 配置不同会经 helper 下发旧值。升级/回滚锁与
+  uninstall.sh；设置页配置版本回滚入口/API 已移除（见文末 settings-simple），通过
+  导出/导入恢复旧配置时若 NTP 配置不同会在保存应用时经 helper 下发。升级/回滚锁与
   NTP 锁相互独立，NTP 动作在升级窗口内仍可能由管理员触发。
 - **测试/契约/前端**：Rust 测试覆盖配置默认值/向后兼容/接受与拒绝输入（含数字单
   标签 `123`/`1.2.3` 拒绝与 `123abc`/`123.example.com` 接受）/数量与重复/超过 8 个
   只报一条数量错误短路、settings 管理的 PATCH/apply 变更才下发/未变化不调用/失败
-  rejected 与 desired 恢复/回滚与导入下发/缺 `[ntp]` 默认、数据库提交失败时主机 NTP
+  rejected 与 desired 恢复/导入下发/缺 `[ntp]` 默认、数据库提交失败时主机 NTP
   补偿（`host NTP rolled back` 与 `host NTP rollback failed` 两种 rejected summary）、
   `ntp_gate` 串行化 settings apply 与系统 apply（占用时 409 conflict / 审计 reason
   `ntp_busy`）、NTP 三端点状态降级/错误映射/冷却/CSRF/RBAC/审计（status 不审计）；
@@ -3790,17 +3802,16 @@
   Sentinel 文件；`docs/openapi.json` 与 `web/src/lib/api/schema.ts` 已同步，
   `scripts/openapi-check.sh` 校验。
 - **前端实现**：`web/src/routes/settings/+page.svelte` 增加“时间同步”标签页
-  （`TABS` 含 `ntp`，连接 `NtpPanel`）；仅在 apply（成功/失败）、rollback（成功/
-  失败）与 import 后递增 `ntpStatusRefreshKey` 触发状态刷新，保存草稿只把 PATCH
+  （`TABS` 含 `ntp`，连接 `NtpPanel`）；仅在 apply（成功/失败）与 import 后递增
+  `ntpStatusRefreshKey` 触发状态刷新，保存待生效修改只把 PATCH
   响应的 settings 写回页面/重新加载配置（`handleNtpSaved`），不单独刷新主机状态。
-  `NtpPanel` 维护 `base`（脏检查基线）、`draft`、`latest`（最新配置快照）与
-  `stale`：外部 props 刷新在非 dirty 时自动同步草稿并清 stale；dirty 时保留用户
-  草稿、只更新 `latest` 并置 `stale=true`，显示“配置已在其他位置更新”提示条与
-  “放弃草稿并加载最新配置”按钮（重置采用最新快照作为基线，不是旧基线）；stale
-  状态下保存只提交相对 `base` 的用户改动，保存成功后用 PATCH 响应重置 base/draft/
-  latest 并清 stale。`settingsErrorMessage` 将 409 待应用草稿映射为中文提示，将
-  503 `host_control_failed` 渲染为“NTP 配置未应用到主机：<中文原因>（已保留上一
-  版本，可在版本历史查看 rejected 记录）”。前端校验镜像后端（严格 IPv4/IPv6 与
+  `NtpPanel` 维护 `base`（脏检查基线）、表单状态、`latest`（最新配置快照）与
+  `stale`：外部 props 刷新在非 dirty 时自动同步并清 stale；dirty 时保留用户
+  未保存修改、只更新 `latest` 并置 `stale=true`，显示“配置已在其他位置更新”提示条与
+  “放弃更改并加载最新配置”按钮（重置采用最新快照作为基线，不是旧基线）；stale
+  状态下保存只提交相对 `base` 的用户改动，保存成功后用 PATCH 响应重置 base/latest 并清 stale。`settingsErrorMessage` 将 409 尚未保存生效的配置更改映射为中文提示，将
+  503 `host_control_failed` 渲染为“NTP 配置未应用到主机：<中文原因>（已保留当前
+  生效配置；主机控制失败详情见审计日志）”。前端校验镜像后端（严格 IPv4/IPv6 与
   主机名、数字和点组成的字符串按严格 IPv4、最多 8、启用至少 1、大小写不敏感
   去重）；`web/src/lib/ntp/ntp.ts` 提供状态/错误中文模型（`formatShanghai` 显示
   北京时间、偏移 `+x.xxx ms`、`managed` 文案、6 个 NTP 错误码翻译）。API client
@@ -3811,8 +3822,8 @@
 - **E2E 测试边界**：已新增 `web/e2e/specs/ntp-settings.spec.ts`（随 E2E 清单加入，
   使用 `page.route` mock `/api/v1/settings` 与 `/api/v1/system/ntp/*`，不触碰真实
   NTP/控制 helper），5 个用例覆盖：时间同步标签页默认值、服务器列表增删/键盘移动、
-  校验与只发送变化字段的 PATCH 草稿体；状态卡/降级诊断/确认对话框焦点与 Esc/503
-  与 429 错误/下发成功刷新/重新同步；外部刷新使 dirty 草稿 stale 与重置加载最新
+  校验与只发送变化字段的 PATCH 请求体；状态卡/降级诊断/确认对话框焦点与 Esc/503
+  与 429 错误/下发成功刷新/重新同步；外部刷新使未保存修改 stale 与重置加载最新
   配置/clean 刷新直接同步；720–1920 四个视口无横向溢出与输入/按钮/刷新可用；
   viewer 看不到标签页与面板。受 ClickHouse 认证/测试库凭据尚未就绪影响，该 spec
   尚未在真实浏览器/目标主机环境执行验证（不视为已通过）。
@@ -4062,26 +4073,26 @@
 
 ## 暂存内核与顶栏统一保存（PR4，已完成）
 
-- **目标与范围**：全站写操作统一“编辑/确认入队 → 顶栏保存统一执行”的暂存内核与交互；本轮接入设置域（配置字段、NTP 字段、服务重启、规则重载、syslog 测试、NTP 显式下发/重新同步、导入、版本回滚、重新生成与 drift 修复），并统一设置页控件样式类；未改后端/API/OpenAPI/迁移。
+- **目标与范围**：全站写操作统一“编辑/确认入队 → 顶栏保存统一执行”的暂存内核与交互；接入设置域（配置字段、NTP 字段、服务重启、规则重载、syslog 测试、NTP 显式下发/重新同步、导入、重新生成与 drift 修复；版本回滚入口已由文末 settings-simple 移除），并统一设置页控件样式类；PR4 当时未改后端/API/OpenAPI/迁移（settings-simple 随后删除版本/回滚 API 并调整响应字段，见文末）。
 - **架构**：
   - `web/src/lib/pending/types.ts`：`PendingItem`（id/domain/op/key/summary/detail/payload/base/fields/dependsOn/danger/target/validation/status/attempts/operation/contributions）、`PendingState`（items、saveState、stage、summary、globalNotice、restartWatch、panelOpen、locateRequest、configResetNonce、resetEpoch、restartCheckInFlight、dataRevision、owner）、`SaveState`（`idle/staged/saving/applying/restarting/success/partial-failure/error`）、`SaveStage`（`validate/business/config/restart/post-config/rule-tasks/credentials/done`）、错误/结果/重启跟踪模型。
-  - `queue-core.ts`：纯逻辑；`stageConfigFields` 按 `config`/`ntp` 分组贡献合并为同一个 `settings:config` 项（后写覆盖、清空未变字段、保留 secret 三态原值），`stageConfigReplace` 处理 import/rollback/regenerate 整份替换并与字段暂存互斥；`ACTION_CATALOG`/`applyEnqueueAction` 定义 `service.restart`、`rules.reload`、`ntp.push`、`ntp.resync`、`syslog.test` 的 key/danger/target/dependsOn 与按 key 去重；撤销/清空/失败重试重置、成功项清除/失败保留、`resetEpoch` 竞态守卫、用户属主切换重置、`shouldWarnBeforeUnload` 与各项 selector。
+  - `queue-core.ts`：纯逻辑；`stageConfigFields` 按 `config`/`ntp` 分组贡献合并为同一个 `settings:config` 项（后写覆盖、清空未变字段、保留 secret 三态原值），`stageConfigReplace` 处理 import/regenerate 整份替换并与字段暂存互斥（rollback 整份替换分支已随 API 移除，见文末 settings-simple）；`ACTION_CATALOG`/`applyEnqueueAction` 定义 `service.restart`、`rules.reload`、`ntp.push`、`ntp.resync`、`syslog.test` 的 key/danger/target/dependsOn 与按 key 去重；撤销/清空/失败重试重置、成功项清除/失败保留、`resetEpoch` 竞态守卫、用户属主切换重置、`shouldWarnBeforeUnload` 与各项 selector。
   - `queue.svelte.ts`：runes `$state` store 封装（不持久化），运行期挂载/卸载 `beforeunload`（仅浏览器、幂等），导出定位/撤销/清空/动作入队/面板开关/owner/resetForLogout 等 API。
-  - `executor.ts`：固定阶段管线 `executePendingSave`；校验→业务写入（占位）→配置（PATCH/apply/import/rollback/regenerate）→重启→配置后动作（服务重启/规则重载/NTP 下发与重同步/syslog 测试）→规则任务（占位）→一次性凭据（占位）→完成；配置阶段合并 `needs_restart` 与手动重启只重启一次；重启等待健康恢复（轮询健康、约 150 秒超时、未知结果 3 秒宽限与 409 重试确认、401/403 暂停、停机期间保守处理）；apply 未知结果先查版本基线核对（新已应用版本按成功、更新的 `rejected` 版本判失败并保留草稿、基线不可用时保守重试）；重试分类（短 429 ≤30 秒等待重试一次、5xx/网络退避重试、401/CSRF/离线全局停止、409 等不重试）；202 操作轮询与 `paused` 重启跟踪；`isDeleteOp` 404 幂等与扩展点（`businessStage`/`ruleTasksStage`/`credentialsStage`/`actionHandlers`）。
+  - `executor.ts`：固定阶段管线 `executePendingSave`；校验→业务写入（占位）→配置（PATCH/apply/import/regenerate）→重启→配置后动作（服务重启/规则重载/NTP 下发与重同步/syslog 测试）→规则任务（占位）→一次性凭据（占位）→完成；配置阶段合并 `needs_restart` 与手动重启只重启一次；重启等待健康恢复（轮询健康、约 150 秒超时、未知结果 3 秒宽限与 409 重试确认、401/403 暂停、停机期间保守处理）；apply 未知结果先重新读取设置与 `last_apply`/`applied_version` 基线核对（新的 applied 按成功、更新的 rejected 判失败并保留队列项、基线不可用时保守重试；不再查版本列表）；重试分类（短 429 ≤30 秒等待重试一次、5xx/网络退避重试、401/CSRF/离线全局停止、409 等不重试）；202 操作轮询与 `paused` 重启跟踪；`isDeleteOp` 404 幂等与扩展点（`businessStage`/`ruleTasksStage`/`credentialsStage`/`actionHandlers`）。
   - `save.svelte.ts`：单飞控制器（`startSave`/`retryFailedItems`/`discardFailedItems`/`refreshBaseline`/`continueRestartWait`/`retryRestartCheck`），重启检查 epoch 守卫与不重复 POST 续跑；执行器通过 `ExecutorApi` 使用真实 API client 与 `refreshSession`。
   - `components/save/`：`SaveButton.svelte`（顶栏保存+队列按钮，`topbar-save`/`topbar-save-queue`、`data-save-state`/`data-pending-count`/`data-failed-count`/`data-blocked-count`/`aria-busy`，窄屏图标+圆点、队列按钮紧凑可见）、`SavePanel.svelte`（`role="dialog"` `aria-modal="false"` 跨路由浮层，计数/分组队列/阶段进度/危险汇总/重启提示与等待诊断/定位/撤销/撤销全部确认/重试失败项/丢弃失败项/刷新基线/全局通知）、`save-display.ts`（中文标签与颜色映射）。
   - `AppShell.svelte` 集成：顶栏右侧顺序 检索→主题→保存/队列→账号；挂载 `SavePanel`；`startPendingRuntime` 生命周期；按用户名同步 owner（切换用户清空队列）；退出前队列非空确认丢弃（`logout-discard-dialog`）、保存/重启检查中提示等待（`logout-busy-dialog`）；窄屏 `<sm` 隐藏品牌区保留导航宽度。
-  - 设置域入口：`SettingsForm`/`NtpPanel` 字段暂存合并与 `replace-conflict-dialog`、定位（按字段/分组/`data-anchor`：`settings-drift`、`service-control-panel`、`syslog-test-panel`、`settings-versions-panel` 等）、刷新 stale 与队列贡献同步；`SettingsTransferPanel` 导入整份替换、中文字段别名模板/还原、secrets 仅内存；`SettingsVersionsPanel` 回滚整份替换；`ServiceControlPanel`/`SettingsSyslogTestPanel` 动作入队；`routes/settings/+page.svelte` 7 个标签页、队列替换/定位/保存中锁定；样式共享类 `.field-label`（font-medium `ink-2`）/`.input`（过渡）/`.input-sm`/`.input-area`/`.checkbox`/`.radio` 覆盖迁移组件与用户/令牌/审计三个未迁移面板，不新增 JS 表单组件。
+  - 设置域入口：`SettingsForm`/`NtpPanel` 字段暂存合并与 `replace-conflict-dialog`、定位（按字段/分组/`data-anchor`：`settings-drift`、`service-control-panel`、`syslog-test-panel` 等）、刷新 stale 与队列贡献同步；`SettingsTransferPanel` 导入整份替换、中文字段别名模板/还原、secrets 仅内存；`ServiceControlPanel`/`SettingsSyslogTestPanel` 动作入队；`routes/settings/+page.svelte` 6 个标签页（配置编辑/时间同步/导入导出/用户/审计日志/API 令牌；「应用与版本」与 `SettingsVersionsPanel`/`SettingsApplyResultPanel` 已在 settings-simple 删除）、队列替换/定位/保存中锁定；样式共享类 `.field-label`（font-medium `ink-2`）/`.input`（过渡）/`.input-sm`/`.input-area`/`.checkbox`/`.radio` 覆盖迁移组件与用户/令牌/审计三个未迁移面板，不新增 JS 表单组件。
 - **关键决策**：
   - 队列只放浏览器内存、不持久化；刷新/关闭会丢失未保存更改，只用 `beforeunload` 尽力提醒。
   - 危险操作确认放在加入队列时；保存时不再二次确认，自动 apply 并在需要时自动重启。
   - apply 返回 `needs_restart` 与手动重启合并为一次重启；重启等待期间阻断操作，超时后由用户继续等待/重试检查/看诊断，不自动回滚、不重复 POST。
-  - 部分成功不自动回滚；成功项清除、失败/阻塞项保留；依赖失败的动作跳过并标阻塞；apply 失败/被拒绝版本保留草稿可修改重试。
+  - 部分成功不自动回滚；成功项清除、失败/阻塞项保留；依赖失败的动作跳过并标阻塞；apply 失败/被拒绝时保留当前生效配置与待保存队列项，可修改后重试。
   - 全局停止类型仅 auth/CSRF/offline；429 短等待重试一次、长等待/第二次失败只失败该项；5xx/网络有界重试；202 任务轮询有超时与 `lost` 处理。
   - 导入密钥模板中文别名 `secretsTemplateDisplay` 生成、`resolveSecretAliases` 还原（原始键优先于别名），密钥只留内存；导出/复制/下载保持只读即时。
   - 未迁移域保持原有即时写：告警处置/批量处置/抑制、资产/网段、用户/令牌、规则页更新/回滚。
 - **测试与门禁**：Vitest **66 个测试文件 / 879 个用例**全部通过（新增 `lib/pending/{queue-core,executor,save-contract}.test.ts`、`components/save/save-ui.test.ts`、`components/settings/{settings-pending,settings-controls}.test.ts`，并更新 `appshell-topbar.test.ts` 等）；Playwright E2E **22 个 spec / 92 passed**（新增 `e2e/mocks.ts` 与 `e2e/specs/save-flow.spec.ts` 8 个用例；更新 `ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav`/`info-hint` 等）。门禁 `scripts/ci.sh web openapi e2e embed` 通过：lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date、embed 退出码 0。
-- **已知限制**：E2E 的真实重启与真实 NTP 主机下发用路由 mock（避免触发宿主机 root helper，NTP apply 不在真实后端执行）；内存队列刷新/关闭丢失、`beforeunload` 不保证弹窗；重启超时约 150 秒且服务优雅停止可能更久；基线完全不可用时结果未知核对保守重试可能多生成一个版本（不会误判成功）；健康探测/重启检查期间设置页控件锁定；未迁移域与后续扩展点（`rule-tasks` 202 任务、`credentials` 一次性凭据、`business` 业务写入、`actionHandlers`）见 `docs/KNOWN_ISSUES.md` §4.6。
+- **已知限制**：E2E 的真实重启与真实 NTP 主机下发用路由 mock（避免触发宿主机 root helper，NTP apply 不在真实后端执行）；内存队列刷新/关闭丢失、`beforeunload` 不保证弹窗；重启超时约 150 秒且服务优雅停止可能更久；基线完全不可用时结果未知核对保守重试可能重复应用一次（不会误判成功）；健康探测/重启检查期间设置页控件锁定；未迁移域与后续扩展点（`rule-tasks` 202 任务、`credentials` 一次性凭据、`business` 业务写入、`actionHandlers`）见 `docs/KNOWN_ISSUES.md` §4.6。
 - **关于与许可测试/去痕**：本轮未改 `/about`、页脚合规区、`no-upstream-names.spec.ts` 的去痕口径；新增可见文案/DOM 属性由 `save-ui.test.ts`/`settings-pending.test.ts` 与 `no-upstream-names.spec.ts` 约束，不新增上游开源名。
 - **文档同步**：`docs/USER.md`（§1/§7/§8/§9）、`docs/CHANGELOG.md`（未发布顶部 PR4 条目）、`docs/KNOWN_ISSUES.md`（§4.6/§8.1）、`docs/ADMIN.md`（§2.2/§2.7/§8.4）、`docs/INSTALL.md`、`docs/UPGRADE.md`、`docs/RUNBOOK.md`、`web/README.md`、`web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md` 与本文件。
 ## TLS EVE 扩展字段与 SAN 映射（2026-12-23，分支 `detection-audit`）
@@ -4214,3 +4225,13 @@
   warnings、Vitest 75 files / 956 tests、OpenAPI contract up to date、release 二进制嵌入
   WebUI）；Playwright `--list` 默认 23 files / 102 tests（设
   `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时 23 files / 103 tests）。
+
+## 设置页简化：保存生效、移除版本/草稿/回滚（settings-simple）
+
+- **目标**：设置页去掉「配置文件版本 / 应用版本 / 草稿状态 / 版本历史 / 版本差异 / 回滚」概念与入口；修改配置后点顶栏「保存」即生效（沿用 #29：字段/密钥编辑入队 → `PATCH /api/v1/settings` → `POST /api/v1/settings/apply` → `needs_restart` 自动重启 → 失败重试暂存队列）。保留导入/导出、NTP、规则源/Auth-Key、syslog、服务控制、用户/令牌、审计、drift（生成文件校验）与重新生成配置文件。
+- **页面与文案**：设置页标签页改为 6 个：配置编辑 / 时间同步 / 导入导出 / 用户 / 审计日志 / API 令牌（删除「应用与版本」）；删除 `SettingsVersionsPanel`、`SettingsApplyResultPanel` 及无调用方的 `SettingsDiff` 组件（`settings/diff.ts` 纯函数保留给导入导出清洗）；摘要卡只保留「生成文件状态」（drift）与「需要重启才能生效」；「重新生成配置文件」移入配置页 drift 卡片（仍走 `stageConfigReplace({ kind: 'regenerate' })` 入队/冲突确认）；页头副标题与 badge 去掉版本/回滚措辞；根容器加 `data-testid="settings-page"` 供 E2E 加载标志；用户可见中文不含草稿/版本/回滚/差异（表单内部 `draft` 变量名可保留）；「放弃草稿并加载最新配置」改为「放弃更改并加载最新配置」；导入/导出说明与确认框改为保存应用语义，导出为当前生效配置的脱敏 TOML（无版本号，文件名去掉版本后缀）。
+- **保存队列**：`pending/types.ts` 的 `StageConfigReplaceInput.kind` 收窄为 `'import' | 'regenerate'`（删除 `version`）；`queue-core.ts` 删除 rollback replace 分支；`executor.ts` 删除 `rollbackSettings`/`listSettingsVersions`；未知 apply 结果核对改为重新 `getSettings()` 比较 `last_apply.version > baseline.latestVersion`（`rejected` 取 `last_apply.message` 判失败；`applied` 合成成功结果）或 `applied_version > baseline.appliedVersion`；不再把历史版本当成本次成功证据；成功/失败文案去掉版本号与“草稿”；其余重试/自动重启/撤销/放弃/定位/syslog/服务控制逻辑不变。
+- **后端 API 契约**：删除 `GET /api/v1/settings/versions`、`GET /api/v1/settings/versions/{version}`、`POST /api/v1/settings/rollback` 路由/handler/DTO 与只被它们使用的 `settings::list_versions`/`get_version`/`get_version_raw`/`rollback`。`SettingsResponse` 删除 `draft_pending`、`diff`、`last_applied_at`；保留 `applied_version`（内部 apply 序号，仅保存流程核对，UI 不展示）、`drift`、`drift_files`、`needs_restart`；新增 `last_apply`（最新一条 `config_versions` 行：`version`/`status`/`message`/`files`/`at`，读取时脱敏）。`SettingsApplyResponse` 删除 `version`、`status`、`diff`、`draft_pending`、`source_version`，保留 `applied_runtime`/`needs_restart`/`files`/`drift`/`drift_files`/`message`；`ApplyOutcome.message` 为 `configuration applied`（无版本号）。`SettingsExportResponse` 删除 `version`（内部 `SettingsExport.version` 保留给 CLI `sentinel config export` 与 backup manifest）。`note` 改为 save/apply 语义。审计 `settings.apply`/`settings.import` 的 `object_id=None`；`settings.rollback` 代码路径删除；`api/ntp.rs` 409 审计 reason 改为 `pending_changes`，错误文案为 `pending settings changes must be applied before pushing NTP configuration to the host`（状态码 409 不变）。OpenAPI 与 `web/src/lib/api/schema.ts` 重新生成。
+- **内部保留（不做破坏性迁移）**：SQLite `config_versions`/`settings_desired`、递增序号、applied/rejected/superseded 行、`files` 哈希、内部 diff 计算、failed apply 写 rejected 行、CLI `config export`/`schema status`（含 `applied_config_version`）、backup manifest 的 `applied_version`、升级/回滚脚本与 drift 检测继续依赖 applied 快照与内部记录；设置页/API 不再暴露版本历史/详情/回滚或响应中的 `draft_pending`/`diff`/`version`/`last_applied_at`/`source_version`。`draft_pending` 仍在内部用于 NTP 409 门控与 desired 状态判断。
+- **前端错误映射与翻译**：删除 `translateRollbackConflict`、rollback 错误映射、`'versions' | 'rollback'` 上下文；409 提示改「存在尚未保存生效的配置更改，请先保存配置后再下发」语义；500 `apply_failed` 改「配置未应用，已保留当前生效配置；请修正后重试」；503 `host_control_failed` 去掉版本历史措辞（「已保留当前生效配置；主机控制失败详情见审计日志」）；`AUDIT_ACTIONS.settings.update` 改「保存配置」，`settings.rollback` 保留为历史审计翻译，历史审计 details `draft_pending` 文案改为「存在未生效的配置更改」；`format.ts`/`labels.ts` 删除版本状态/来源/导出文件名版本标签。
+- **测试与文档**：同步 `settings-pending`/`diff`/`format`/`model`/`api/settings`/`pending/queue-core`/`pending/executor`/`ntp` 等 Vitest、Rust 受影响测试与 E2E（页面加载标志、保存流、`no-upstream-names` 6 tab 与文本扫描、rules-auth-key 通过现存 API 验证密钥不回显）；`scripts/lib/uat_tool.py` 同步新契约。用户/管理员/升级/运维/安装/交接/已知问题/UAT 当前步骤与 `web/README.md`、`web/DESIGN_SCIFI.md`、`deploy/rules/README.md` 同步；`docs/CHANGELOG.md` 顶部新增条目并保留历史原文；测试计数待后续门禁实跑后统一更新，本节不预填计数。

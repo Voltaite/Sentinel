@@ -1,6 +1,6 @@
 # 升级与回滚（PLAN §11.2、§11.4）
 
-本文面向运维和交付包使用者，说明 Sentinel 的原地升级、应用版本回滚、配置回滚和规则回滚。
+本文面向运维和交付包使用者，说明 Sentinel 的原地升级、应用版本回滚、配置恢复和规则回滚。
 所有脚本都在运行时显式接收路径（`--config`、`--state-dir`、`--binary-target` 等），不依赖固定主机名或安装前缀；交付包默认路径与仓库内 `deploy/systemd/README.md`（不随发布包分发）的目录约定一致（与 `INSTALL.md` 的安装布局相同）。
 
 ## 1. 范围与边界
@@ -42,7 +42,7 @@ sentinel --config /etc/sentinel/sentinel.toml migrate --sqlite-only --json
 
 只读检查，不迁移、不创建 SQLite 文件（使用只读 SQLite 打开逻辑）。输出：
 
-- SQLite：`_sqlx_migrations` 列表、`config_versions` 中 `status='applied'` 的最新版本（`applied_config_version`）、所有表（含 `_sqlx_migrations`）行数；
+- SQLite：`_sqlx_migrations` 列表、`config_versions` 中 `status='applied'` 的最新版本（`applied_config_version`；内部 CLI 字段，设置页不再暴露版本 API）、所有表（含 `_sqlx_migrations`）行数；
 - ClickHouse：是否可达（`ping` + `list_tables`）、`schema_migrations` 版本、数据库内所有表行数；不可达时带脱敏后的 `error` 并退出 1。
 
 升级/回滚脚本用它与升级前备份 `manifest.json` 的行数/版本做前后对比。
@@ -139,11 +139,14 @@ sudo scripts/rollback.sh \
 - 恢复模式验证以实际 `--restore-backup` bundle 的 `manifest.json` 为准（不是 metadata 里记录的升级前备份）：SQLite/ClickHouse 每表行数等于 manifest（瞬态协调表 `schema_migrations_lock` 除外，它可能因启动时迁移锁检查出现 1 行）、applied 配置版本等于 manifest 的 `applied_version`、备份中的 PCAP 文件哈希存在、`backup restore` 报告 OK。
 - 恢复只还原升级前备份里的状态，升级后新增的数据会被覆盖，这是破坏性回滚的预期代价。
 
-## 6. 配置回滚与规则回滚
+## 6. 配置恢复与规则回滚
 
-- **配置回滚**：`config_versions` 保留 applied/superseded 快照。管理员通过 WebUI 设置页或 API 选择上一版 apply，会产生一个新版本（`POST /api/v1/settings/rollback` 请求体 `{"version": <旧版本号>}`，响应 `version` 为新版本号、`source_version` 为被回滚到的版本）。回滚只恢复非 secret 配置，active secret 保持当前值；热更新字段立即生效，标记 `needs_restart` 的字段需重启 `serve`。若回滚版本中的 `[ntp]` 与当前已应用基线不同，回滚会经 `sentinel-control` helper 将旧 NTP 配置下发主机（缺失 `[ntp]` 的旧快照使用默认值），helper 失败则回滚失败（503 `host_control_failed`）并保留原版本、记录 rejected 版本；主机下发成功但随后本地版本提交失败时会补偿回滚主机 NTP 配置（见 `ADMIN.md` §2.7 与 `KNOWN_ISSUES.md`）；NTP 成功下发不需要重启 `sentinel serve`。若出现 NTP 下发失败/补偿失败/崩溃或重启中断，恢复对齐需先核对主机 drop-in/状态，再用“下发配置到主机”重下当前已应用配置，重试失败目标需重新 PATCH/导入后 apply（不要直接再次 settings/apply，见 `ADMIN.md` §2.7 与 `RUNBOOK.md` §2.1）。升级/回滚二进制不会修改 `config_versions`，升级后 applied 版本与配置内容保持不变。
+- **配置恢复**：设置页的配置版本回滚入口与 API（`GET /api/v1/settings/versions*`、`POST /api/v1/settings/rollback`）已移除，保存配置即生效，不再有用户可见的版本历史/差异/回滚界面；后端仍保留 `config_versions` 内部 `applied`/`superseded`/`rejected` 快照与递增序号（供 `serve` 重启恢复、备份 manifest 的 `applied_version`、CLI `config export`/`schema status` 与 drift 校验使用，不对外暴露版本 API）。需要恢复到旧配置时：
+  1. 用 `GET /api/v1/settings/export`（或 `sentinel config export`）取得当前生效配置的脱敏 TOML，修改/还原非 secret 配置后通过设置页导入或 `POST /api/v1/settings/import` 入队保存并应用；secret 值需在导入的 secrets 行或 secret store 中提供，当前 active secret 不会自动恢复。热更新字段立即生效，标记 `needs_restart` 的字段需重启 `serve`。
+  2. 或在维护窗口用 `sentinel backup restore --force` / `rollback.sh --restore-backup <bundle> --force` 按升级前备份整体恢复（同时恢复 SQLite、active secrets 与该备份的 `applied_version`），见 §5.2 与 `RUNBOOK.md`。
+  若恢复的 `[ntp]` 与当前生效配置不同，保存应用（导入路径）会经 `sentinel-control` helper 下发主机（缺失 `[ntp]` 的旧导出使用默认值）；helper 失败则本次 apply 失败（503 `host_control_failed`）并保留当前生效配置、内部记录 `rejected` 行；主机下发成功但随后本地提交失败时会补偿回滚主机 NTP 配置（见 `ADMIN.md` §2.7 与 `KNOWN_ISSUES.md`）；NTP 成功下发不需要重启 `sentinel serve`。若出现 NTP 下发失败/补偿失败/崩溃或重启中断，恢复对齐需先核对主机 drop-in/状态，再用“下发配置到主机”重下当前生效配置，重试失败目标需重新 PATCH/导入后保存应用（不要直接再次 settings/apply，见 `ADMIN.md` §2.7 与 `RUNBOOK.md` §2.1）。升级/回滚二进制不会修改 `config_versions`，升级后当前生效配置保持不变。
 - **规则回滚**：`sentinel rules rollback` 把 `current` 符号链接切到最新的其它 `accepted` 版本并更新 `rule_sids` 与 `status.json`（`last_update.status=rolled-back`），Suricata command socket 可用时触发 reload 并检查 stats，不可用（`NotFound`）时记录警告、下次启动生效；失败会切回原版本并记录 error。回滚二进制不修改规则目录。
-- 演练同时覆盖了这两条路径（见第 8 节）。
+- 演练覆盖了配置保存/导入、规则回滚与备份恢复路径（见第 8 节）。
 
 ## 7. 数据库迁移策略
 
@@ -177,14 +180,14 @@ bash scripts/upgrade-drill.sh
 
 演练内容：
 
-1. 用旧版二进制启动临时实例（临时 SQLite/secrets/rules/PCAP、临时 ClickHouse 库、admin 用户、告警/流/PCAP/配置版本 v1/规则两版等数据），确认健康。
+1. 用旧版二进制启动临时实例（临时 SQLite/secrets/rules/PCAP、临时 ClickHouse 库、admin 用户、告警/流/PCAP/配置/规则两版等数据），确认健康。
 2. 运行 `scripts/upgrade.sh`（pidfile 模式）真实执行严格备份、保存旧二进制、原子替换、`migrate`、启动新版、健康/doctor/数据验证并写报告；核对新旧 sha256 不同、升级前备份 `backup verify` 通过、上一版二进制/metadata 权限与 sha256 正确。
-3. 配置回滚路径：admin 登录 + CSRF，PATCH `syslog_host`/`syslog_port` 后 apply 产生 v2，`POST /api/v1/settings/rollback {"version":1}` 产生 v3（`source_version=1`），验证 applied 配置恢复为 v1 的 `10.10.10.10`。
+3. 配置保存生效路径：admin 登录 + CSRF，PATCH `syslog_host`/`syslog_port` 后在顶栏保存触发 apply，验证当前生效配置更新；再通过 `GET /api/v1/settings/export` 导出、修改后导入并保存应用，验证导入配置生效（无版本历史/回滚 API）。
 4. 规则回滚路径：`sentinel rules rollback` 从当前版本（2 条规则）切到上一 accepted 版本（1 条规则），验证 `current`/`status.json`/`rule_sids`。
-5. 运行 `scripts/rollback.sh` 回滚二进制（默认不回滚数据），验证旧版 sha256/版本生效、健康、配置 applied 版本 v3/数据/规则/PCAP 保留。
-6. 再做一次升级，并用 `scripts/rollback.sh --restore-backup <升级前备份> --force` 验证数据恢复分支（恢复 manifest 行数/配置版本/PCAP 哈希）；结束时清理全部临时资源。
+5. 运行 `scripts/rollback.sh` 回滚二进制（默认不回滚数据），验证旧版 sha256/版本生效、健康、内部 applied 记录（`schema status` 的 `applied_config_version`）/数据/规则/PCAP 保留。
+6. 再做一次升级，并用 `scripts/rollback.sh --restore-backup <升级前备份> --force` 验证数据恢复分支（恢复 manifest 行数/配置/内部 applied 版本/PCAP 哈希）；结束时清理全部临时资源。
 
-演练实际命令、输出摘要与 sha256 记录见本节下方（由 S9 整理进运行手册/验收报告时保留原始输出）。
+演练实际命令、输出摘要与 sha256 记录见本节下方（由 S9 整理进运行手册/验收报告时保留原始输出）。以下 2026-12-16 演练记录属于历史证据：当时设置页仍提供配置版本回滚 API，相关步骤与输出原样保留，不代表当前行为。
 
 演练记录（2026-12-16，测试服务器独立工作目录 `REMOTE_DIR`；旧版 main `04f9f9f` 导出到 `<old-source-dir>` 并用独立 target 目录 `<old-target-dir>` 编译 debug 二进制，新版为当前分支 debug 二进制）：
 
@@ -317,7 +320,7 @@ systemctl cat sentinel-control@.service | grep -F 'ReadWritePaths='
   不会假装成功；旧 helper 不支持 `ntp-status`/`apply-ntp` 时，NTP status 仍返回
   HTTP 200 但降级为 `available=false` 并带错误 message，apply/resync 返回 503
   `host_control_failed`，NTP 配置变更触发的 settings apply 返回 503
-  `host_control_failed` 并保留上一版本、记录 rejected 版本；Sentinel 其余功能
+  `host_control_failed` 并保留当前生效配置、内部记录 rejected 行；Sentinel 其余功能
   （含不涉及 NTP 的 settings apply）不受影响。手动 `systemctl restart
   sentinel.service`、`systemctl reload suricata.service` 与按 `RUNBOOK.md` §2.1 的
   NTP 手动命令仍可照常使用。旧版二进制不调用新通道，保留已安装的 socket/helper
@@ -326,8 +329,9 @@ systemctl cat sentinel-control@.service | grep -F 'ReadWritePaths='
   的 Sentinel NTP drop-in。回滚到旧版本后旧版 Sentinel 不管理 NTP，drop-in 保留在
   主机上继续生效（由最后一次写入的值决定）；如需清理，由管理员删除两个
   `sentinel` drop-in 并 restart/reload 对应服务，或运行新版 `uninstall.sh`（按
-  `INSTALL.md` §4 的受控流程）。支持 NTP 的版本执行配置版本回滚时，若目标快照的
-  `[ntp]` 与当前基线不同会经 helper 下发旧值（见第 6 节）。
+  `INSTALL.md` §4 的受控流程）。设置页配置回滚入口与 API 已移除；若通过导出/导入
+  恢复旧配置，导入的 `[ntp]` 与当前生效基线不同时会在保存应用时经 helper 下发
+  （见第 6 节）。
 - 升级/回滚期间：`upgrade.sh`/`rollback.sh` 持有 `.upgrade-rollback.lock` 时，
   WebUI 服务控制动作会因 helper 返回 `busy` 得到 409（升级/回滚进行中），不会并发
   重启 Sentinel 或 reload Suricata；反过来，WebUI 的 `guard-upgrade`/重载/重启
@@ -335,8 +339,8 @@ systemctl cat sentinel-control@.service | grep -F 'ReadWritePaths='
   升级锁，但 `apply-ntp`/`ntp-resync` 使用独立 NTP 控制锁
   `.ntp-control.lock`，API 层由共享 NTP gate 串行化（settings apply 等待，
   系统接口占用时 409 `conflict`/审计 reason `ntp_busy`），5 秒冷却仅对实际调用
-  helper 的尝试限流（草稿 409/读取配置失败 500 不占用冷却）；维护窗口内避免同时
-  下发 NTP。维护窗口结束后重试即可。
+  helper 的尝试限流（存在尚未保存生效的配置更改返回 409/读取配置失败 500 不占用
+  冷却）；维护窗口内避免同时下发 NTP。维护窗口结束后重试即可。
 
 ## 11. 规则源迁移：abuse.ch v2 路径 Auth-Key 与默认源调整
 
@@ -384,10 +388,11 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
   4. 若旧配置显式写了 `rules.check_timeout_ms = 120000`，请改为 `900000`
      （15 分钟，新默认）或删除该键以取默认；120000 在完整默认源集（慢链路下载
      加 `suricata -T`）下不够。
-- 若部署使用 **settings applied 配置**（SQLite `config_versions` 覆盖启动时的
-  `sentinel.toml`）：只改磁盘 TOML 不会改变已应用快照，需在 WebUI 设置页用导入
-  TOML 或导入/apply 更新（`POST /api/v1/settings/import` 或草稿 apply），使新
-  applied 版本包含新的 `rules.sources`。
+- 若部署使用 **settings applied 配置**（SQLite `config_versions` 当前生效快照覆盖
+  启动时的 `sentinel.toml`）：只改磁盘 TOML 不会改变当前生效配置，需在 WebUI
+  设置页导入 TOML 后点击顶栏「保存」（`POST /api/v1/settings/import` 并自动
+  apply）或修改后保存应用，使新的当前生效配置与内部应用快照包含新的
+  `rules.sources`。
 
 ### 11.2 申请与配置 Auth-Key
 
@@ -398,8 +403,8 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
    点击顶栏「保存」（`PATCH /api/v1/settings`，字段 `rule_source_auth_keys`，随后
    自动 apply；规则源变更需重启时会自动重启一次并等待恢复）。
    也可以把 key 写入 secret store 的 `rules.sources.<name>.auth_key`（secret 文件
-   由键按 slug 规则转换，布局见 `RUNBOOK.md` §6）。key 不写入生成的 TOML、版本
-   快照、导出、API、日志、状态文件、manifest 或 ClickHouse，也不回显。
+   由键按 slug 规则转换，布局见 `RUNBOOK.md` §6）。key 不写入生成的 TOML、内部
+   应用快照、导出、API、日志、状态文件、manifest 或 ClickHouse，也不回显。
 3. `auth_key` 校验：占位符与旧 header 两种模式都拒绝 `{`/`}`（避免与
    `{auth_key}` 占位符混淆）；占位符模式还只允许路径安全字符（ASCII 字母数字与
    `-._~`）并额外拒绝 `.`/`..`（要求作为完整路径段出现）。旧无占位符用法仍按
@@ -464,8 +469,8 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
    `IP<TAB>score`，IPv6/畸形行宽松跳过并汇总 warn，0 条有效条目按空 payload
    失败并回退 last good，缓存扩展名 `.list`。
 2. 应用配置：WebUI 设置页不能直接增删规则源；通过设置页“导入”配置 TOML（确认
-   入队后点击顶栏「保存」自动应用），或 CLI apply/导入 TOML（若使用 settings
-   applied 配置，只改磁盘 TOML 不生效）。
+   入队后点击顶栏「保存」自动应用），或 CLI 导入 TOML（若使用 settings applied
+   配置，只改磁盘 TOML 不生效）。
    `rules.sources` 非热更新，apply 响应/页面会列入 `needs_restart`。
 3. 重启 `sentinel serve`（`sudo systemctl restart sentinel.service`）使新源生效。
 4. 验证：执行 `sentinel --config /etc/sentinel/sentinel.toml rules update --check`

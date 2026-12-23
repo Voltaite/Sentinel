@@ -27,7 +27,7 @@
 - 规则四源状态、真实网络更新与回滚；
 - PCAP 提取/下载/清理；
 - syslog 本地接收/外发核对；
-- 配置 apply/回滚；
+- 配置保存生效、apply 与导入导出；
 - 备份/恢复；
 - 驾驶舱、本地认证与 RBAC（API 与浏览器）；
 - 清理残留，以及真实环境专项验证（§7、§8）。
@@ -225,7 +225,7 @@ bash scripts/uat-smoke.sh
 | d | 临时库 `migrate --json` + `schema status --json`（SQLite 迁移、ClickHouse 三迁移、10 业务表） | `migrate.json`、`schema-status.json`、`step-d.log` |
 | e | CLI `user add` 创建 admin/analyst/viewer（随机口令仅存 0600 文件）、启动 `sentinel serve`（127.0.0.1 临时端口、auth 开启）、健康/EVE socket 就绪 | `health-serve1.json`、`step-e.log` |
 | f | 构造合成 ring PCAP（2 个带 payload 的 TCP 帧），经 EVE unix socket 注入 alert/flow/dns/tls/http/stats fixture，核对 ClickHouse 逐表行数 | `db-counts-phase1.txt`、`step-f.log` |
-| g | API：未认证 401/公开 health；admin/analyst/viewer 登录与 CSRF/RBAC；告警列表/详情/related（base/分组结构/窗口/列表项断言）/timeline；triage 写入+重读+`alert.state` 审计行；驾驶舱；资产 add/network/list；规则 API 与 CLI 四源状态（CLI 不含 license 字段）；配置读取 → apply(45) → apply(60) → rollback(v3=45)、生成文件恰为 5 个且哈希匹配、`needs_restart` 断言为空、版本 1 快照 5 文件且密码脱敏 | `api-auth.json`、`api-alerts.json`、`api-triage.json`、`api-dashboard.json`、`api-assets.json`、`api-rules.json`、`rules-status-cli.json`、`rules-sources-cli.json`、`api-settings.json`、`step-g.log` |
+| g | API：未认证 401/公开 health；admin/analyst/viewer 登录与 CSRF/RBAC；告警列表/详情/related（base/分组结构/窗口/列表项断言）/timeline；triage 写入+重读+`alert.state` 审计行；驾驶舱；资产 add/network/list；规则 API 与 CLI 四源状态（CLI 不含 license 字段）；配置读取 → 保存并应用 PATCH 45+apply → PATCH 60+apply、导出当前生效配置（无版本字段）、导入并应用、生成文件恰为 5 个且哈希匹配、`needs_restart` 断言为空、内部快照 5 文件且密码脱敏；确认版本/回滚 API 与响应中的 draft/diff/version 字段已移除 | `api-auth.json`、`api-alerts.json`、`api-triage.json`、`api-dashboard.json`、`api-assets.json`、`api-rules.json`、`rules-status-cli.json`、`rules-sources-cli.json`、`api-settings.json`、`step-g.log` |
 | h | PCAP 提取（合成 ring 匹配告警五元组）→ API 列表 → zstd 下载/sha256/0600/审计 → `/sensor` PCAP 计数；apply 小预算 → 重启 serve 触发 retention → 文件/行删除、下载 404、`retention_deleted_files>=1`；重启后 triage 仍持久化；注入第二条告警验证资产富化（`dst_asset`/`asset_group`/`criticality`） | `api-pcap.json`、`pcap-<flow>.pcap.zst`、`api-sensor.json`、`api-settings-cleanup.json`、`api-pcap-cleanup.json`、`api-triage-persist.json`、`api-alert-asset.json`、`health-serve2.json`、`step-h.log` |
 | i | 本地 TCP RFC 6587 接收器核对 `POST /settings/syslog/test` 的 RFC 5424 test 报文与在线告警报文（`<134>1`/`<130>1`、`sentinel - test/alert -`、JSON 字段），并断言 `/sensor` 的 `syslog_sent` 增长、`syslog_send_failures` 不增 | `api-syslog.json`、`syslog-received.log`、`step-i.log` |
 | j | 用包内二进制运行 `scripts/backup-drill.sh`（临时 ClickHouse 26.8 容器、独立源/目标库、备份 create/verify/restore、SQLite/配置/密钥/PCAP/CH 比对、退出清理；临时配置/`clickhouse.env`/curl 配置 0600、curl 用 0600 `-K` 文件、docker 用 `--env-file`、无口令进 argv）；`backup-drill.log` 运行目录内强制 0600；无 docker、docker CLI 存在但 daemon/权限不可用、无本地镜像或 `SENTINEL_UAT_BACKUP_DRILL=0` 时明确 `SKIP` 并留给人工步骤；尝试启动前写 `drill-started` 标记 | `step-j.log`、`backup-drill.log` |
@@ -251,7 +251,7 @@ ring PCAP 用于覆盖提取链路（与 `crates/sentinel/tests/pcap_extract.rs`
 - 发布包校验（a）、staging 安装落位（b）、临时配置 `config check`/`doctor`（c）、
   临时库 `migrate`/`schema status`（d）、CLI 用户 + serve 启动健康（e）、合成 EVE
   注入与逐表入库（f）、API 认证/CSRF/RBAC/告警/triage/驾驶舱/资产/规则状态/配置
-  apply+rollback（g）、合成 ring PCAP 提取/下载/清理与重启后 triage 持久化/资产
+  保存生效与导入导出（g）、合成 ring PCAP 提取/下载/清理与重启后 triage 持久化/资产
   富化（h）、本地 TCP syslog test+告警核对（i）、CLI 备份恢复演练（j，需 docker
   与本地 `clickhouse-server:26.8` 镜像）、清理与汇总（k）。
 
@@ -365,7 +365,7 @@ doctor、config export、schema/行数、规则 `current`、PCAP 哈希全部通
 破坏性迁移后的数据回滚，按 `UPGRADE.md` §5.2 加
 `--restore-backup <bundle> --force`；`rollback.sh` 报告 `ok=true` 且服务健康、
 配置/数据/规则/PCAP 按预期保留或恢复。通过判定：升级与回滚报告
-`ok=true`、系统服务健康、配置 applied 版本/数据无意外丢失、失败自动回滚演练
+`ok=true`、系统服务健康、内部 applied 配置/数据无意外丢失、失败自动回滚演练
 （可用包装脚本让 migrate 返回失败）恢复旧二进制并健康。证据：升级/回滚报告 JSON、
 `systemctl status`/健康/`doctor`/`schema status`/`config export` 脱敏输出。失败/
 排障：`UPGRADE.md` §9（迁移锁 300 秒窗口、新迁移保护、`state-dir` 权限、旧
@@ -526,8 +526,9 @@ curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
 ```
 
 （上述 curl 若用 cookie 会话需额外带 `X-CSRF-Token` 请求头与 `sentinel_session`
-cookie；Bearer token 不需要 CSRF。清理验证完成后可用设置回滚/重新 apply 恢复
-原来的 `pcap.max_bytes`/`per_flow_max_bytes`，避免后续 PCAP 被误删。）
+cookie；Bearer token 不需要 CSRF。清理验证完成后可通过 PATCH 并 apply 恢复
+原来的 `pcap.max_bytes`/`per_flow_max_bytes`（设置页编辑后点击顶栏保存），
+避免后续 PCAP 被误删。）
 
 预期：提取文件位于 `<flows_dir>/YYYY/MM/DD/<flow_id>.pcap.zst`，文件 0600、
 日期目录与 flows 目录 0700；列表返回 `path` 相对 flows_dir、`size`、64 位
@@ -576,13 +577,16 @@ test 返回 sent=true、收集端收到 test 与 alert 两类报文且格式/字
 `KNOWN_ISSUES.md` §6.2（at-most-once、仅 live 插入外发、已关闭 triage 不参与
 过滤、队列满丢弃计数）；TLS 失败检查 CA/证书/时间同步。
 
-### 7.7 配置读取、apply 修改与回滚
+### 7.7 配置读取、保存生效与导入导出
 
-目的：确认设置读取/草稿/apply/版本/回滚与生成文件一致，secret 不泄漏。自动
-smoke 步骤 g 已覆盖：读取 `pcap_retention_days=90` → PATCH 45/apply v1 →
-PATCH 60/apply v2 → rollback 到 v1 生成 v3（`source_version=1`，恢复 45）、
-生成文件哈希校验与 `retention-policy.json` 恢复；步骤 h 另用 apply 小预算 v4
-驱动 retention。浏览器设置页按 `USER.md` §7 人工检查。
+目的：确认设置读取、编辑后保存即生效（PATCH → apply，需重启项自动重启）、导入
+导出与生成文件一致，secret 不泄漏。当前设置页为 6 个标签页，修改保存即生效，
+已移除配置版本管理与回滚相关入口/API。自动 smoke 步骤 g 按新流程核对：读取
+`pcap_retention_days=90` → PATCH 45/apply → PATCH 60/apply、导出当前生效配置、
+导入并保存应用；步骤 h 另用 apply 小预算驱动 retention。浏览器设置页按
+`USER.md` §7 人工检查（编辑 → 顶栏保存 → 自动 apply/按需自动重启）。
+`docs/uat-evidence/smoke-6/` 中的 settings 证据属于旧版本/回滚流程的历史记录，
+重跑 smoke 后以新流程证据为准。
 
 ```sh
 # 命令行/API 也可以核对（admin 令牌或会话+CSRF）：
@@ -591,28 +595,37 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/v1/s
 curl -fsS -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"pcap_retention_days":45}' http://127.0.0.1:8080/api/v1/settings
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://127.0.0.1:8080/api/v1/settings/apply > <evidence>/settings-apply-v1.json
-# 再次 PATCH 60 + apply 生成 v2；然后回滚到 v1：
-curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
-  -d '{"version":1}' http://127.0.0.1:8080/api/v1/settings/rollback \
-  > <evidence>/settings-rollback.json
+  http://127.0.0.1:8080/api/v1/settings/apply > <evidence>/settings-apply-45.json
+curl -fsS -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"pcap_retention_days":60}' http://127.0.0.1:8080/api/v1/settings
+curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  http://127.0.0.1:8080/api/v1/settings/apply > <evidence>/settings-apply-60.json
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
+  http://127.0.0.1:8080/api/v1/settings/export > <evidence>/settings-export.json
+# 导出响应为 JSON（含 config_toml 字段、不含 version 字段）
+# 取 config_toml（TOML）修改 pcap_retention_days=45 后，通过设置页导入并点击顶栏保存
+# （或调用 POST /api/v1/settings/import），再读取确认当前生效配置：
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/api/v1/settings \
   > <evidence>/settings-after.json
 ```
 
-预期：`GET /settings` 可编辑、secret 字段为 `***`/仅 configured；PATCH 只写草稿
-（`draft_pending=true`），apply 产生新版本（`status=applied`）、返回 `files` 哈希，
-生成 `run/suricata.yaml`、`data/generated/{rules-include.yaml,retention-policy.json,syslog.json,sentinel.toml}`
+预期：`GET /settings` 可编辑、secret 字段为 `***`/仅 configured；响应不含
+`draft_pending`/`diff`/`last_applied_at`，`last_apply`/`applied_version` 仅供内部
+核对（UI 不展示版本）；PATCH 只保存待生效配置，apply 返回 `files` 哈希、
+`applied_runtime`、`needs_restart`、`drift`/`drift_files`/`message`，不再返回
+`version`/`status`/`diff`/`draft_pending`/`source_version`；生成
+`run/suricata.yaml`、`data/generated/{rules-include.yaml,retention-policy.json,syslog.json,sentinel.toml}`
 共 5 个文件（自动 smoke 断言文件数/文件名集合/哈希，且仅改热字段时
-`needs_restart=[]`；版本快照也含 5 个文件且 ClickHouse 密码脱敏为空/`***`）；
-`applied_runtime` 与 `needs_restart` 正确；rollback 产生新版本并恢复非 secret
-配置（`source_version` 指向被回滚版本），生成文件恢复对应值；版本历史中旧版
-变 `superseded`；secret 值不进 diff/导出/日志/审计。通过判定：apply/rollback
-版本链与行为符合预期、生成文件哈希无 drift、敏感值未泄漏。证据：
-`settings-*.json/`、版本列表/详情导出、生成文件哈希核对、审计
-`settings.apply`/`settings.rollback`。失败/排障：`RUNBOOK.md` §2/§8、
-`ADMIN.md` §2.2、`KNOWN_ISSUES.md` §4.6/§2.3；bootstrap 键只能改配置文件重启，
-不能通过设置修改。
+`needs_restart=[]`；内部应用快照也含 5 文件且 ClickHouse 密码脱敏为空/`***`）；
+导出响应 JSON 的 `config_toml` 为当前生效配置的脱敏 TOML（响应无 `version` 字段，
+界面展示经清洗，复制/下载保留原始上游地址、仅密钥脱敏）；导入作为整份替换入队，
+保存应用后生效；`/api/v1/settings/versions*`
+与 `/api/v1/settings/rollback` 已移除，响应/审计不再暴露版本号；secret 值不进
+导出/日志/审计。通过判定：保存/apply/导入导出与生成文件一致、生成文件哈希无
+drift、敏感值未泄漏。证据：`settings-*.json/`、`settings-export.json`、生成文件
+哈希核对、审计 `settings.apply`/`settings.update`/`settings.import`/`settings.export`。
+失败/排障：`RUNBOOK.md` §2/§8、`ADMIN.md` §2.2、`KNOWN_ISSUES.md` §4.6/§2.3；
+bootstrap 键只能改配置文件重启，不能通过设置修改。
 
 ### 7.8 备份与恢复（backup.sh / restore.sh 或 CLI）
 
@@ -874,7 +887,9 @@ sudo sentinel --config "$CFG" geoip show | tee <evidence>/geoip-show.txt
 筛选/列表/加载更多/详情抽屉/关联/时间线/扩展信息与原始告警记录/告警处置/抑制/抓包文件下载/快捷键；
 `/dashboard` 四块/事件类型/Sankey 四层联动/趋势/Top 10/最近事件点击跳转筛选；
 `/rules` 状态与更新/回滚界面；`/assets` 资产/网络 CRUD；`/sensor` 页面字段与
-刷新/轮询；`/settings` 配置/应用结果/版本/回滚/导入导出/syslog 测试/审计/令牌；
+刷新/轮询；`/settings` 6 标签页（配置编辑/时间同步/导入导出/用户/审计日志/API 令牌）、
+编辑→顶栏保存→apply（需重启自动重启）、保存成功提示与生成文件状态（drift）/重新生成、
+导入导出、syslog 测试、审计/令牌，无版本/草稿/回滚入口；
 viewer/analyst 只读视图与 403 提示；五种视口（1920×1080、1440×900、1366×768、
 1080×1080、720×900）无横向滚动（`KNOWN_ISSUES.md` §4.6/§4.7）。证据：截图/
 录屏/操作记录，记录浏览器版本与视口。已知限制：无 DOM 组件单测、无独立浏览器
@@ -927,7 +942,7 @@ sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`，见
 | GeoIP 离线匹配正常 | 真实环境/人工 M6（fixture `ci.sh geoip` 或真实 `.mmdb` reload/show；当前环境无 fixture，自动 smoke 未覆盖） | fixture 测试通过；真实库 `geoip reload`/`geoip show` 正常，新告警国家/ASN 字段正确填充；过期告警触发；许可署名可见 |  | M6 输出（`ci.sh geoip`、`geoip-show.txt`、告警 JSON） |
 | syslog 能收到告警 | 自动 step i（当前 PASS：本地 TCP 收到 `<134>1` test 与 `<130>1` alert 帧，`/sensor` `syslog_sent` 增长 1→2、`syslog_send_failures=0`）+ 人工 M9 目标 collector/TLS/UDP | 收集端收到 RFC 5424 test 与真实告警报文，JSON 字段完整；`settings/syslog/test` 200；`syslog_sent` 增长、无持续失败 |  | `docs/uat-evidence/smoke-6/api-syslog.json`、`syslog-received.log`；M9 collector 日志 |
 | 总览四块统计和 Sankey 正确联动 | 自动 step g（当前 PASS：API 结构/计数/Sankey 节点与链路非空）+ 人工 M7 浏览器 | API 四块/事件类型/Sankey/趋势/最近事件数据一致；浏览器展示正确且点击筛选联动到告警页 |  | `docs/uat-evidence/smoke-6/api-dashboard.json`；M7 截图 |
-| 配置 apply/回滚可用 | 自动 step g（当前 PASS：v1=45、v2=60、rollback v3=45 `source_version=1`；生成文件恰 5 个且哈希一致；apply v1/rollback `needs_restart=[]`；v1 快照 5 文件且密码脱敏）+ 人工 M7 | 设置读取/草稿/apply/版本/回滚/生成文件数量与哈希一致；快照脱敏；secret 不回显/不入日志；`needs_restart` 正确 |  | `docs/uat-evidence/smoke-6/api-settings.json`、`api-settings-cleanup.json`；M7 记录 |
+| 配置保存生效与导入导出可用 | 自动 step g（smoke-6 证据为旧版本/回滚流程历史记录；当前设置页已改为保存生效，重跑 smoke 后按新流程判定）+ 人工 M7 | 设置读取/编辑入队/顶栏保存/apply/导入导出/生成文件数量与哈希一致；响应无 draft/diff/version 字段，版本历史/回滚 UI 与 API 已移除；内部快照脱敏；secret 不回显/不入日志；`needs_restart` 正确 |  | `docs/uat-evidence/smoke-6/api-settings.json`（历史）、重跑后的 `api-settings.json`/`settings-*.json`；M7 记录 |
 | 本地认证和 RBAC 生效 | 自动 step g（当前 PASS：未认证 401、viewer/analyst/admin 权限边界、CSRF 缺失 403）+ 人工 M7 | 默认 `require_auth=true`；会话/CSRF/令牌边界与三角色矩阵正确；越权 403、未认证 401；审计记录 |  | `docs/uat-evidence/smoke-6/api-auth.json`、`api-triage.json`、`api-settings.json`；M7 记录 |
 
 ### 9.2 性能（PLAN §14 性能 5 项）
