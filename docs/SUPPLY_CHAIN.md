@@ -133,7 +133,7 @@ stage 并提供工具即可。
   文件并由 Sentinel 二进制内嵌/提供；生产不运行 SvelteKit 服务端，未启用
   experimental remote functions、`query.batch` 或服务端 form action，该公告
   仅影响 SvelteKit 服务端 remote functions form/query/command 路径，静态
-  产物不可达；`pnpm dev` 仅用于本地开发。生产依赖（4 个 `dependencies`）
+  产物不可达；`pnpm dev` 仅用于本地开发。生产依赖（5 个 `dependencies`，含 `cobe`）
   经 `pnpm -C web audit --prod` 为 0 漏洞。
 - G4 门禁与豁免记录：`pnpm -C web audit --prod` 是阻塞门禁（退出码非零即
   失败）；全 lockfile 审计不是阻塞门禁，发现 dev 高危/严重或解析失败时
@@ -151,7 +151,7 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
 
 - 格式：CycloneDX 1.5 JSON；`metadata.component` 为
   `sentinel@1.0.0`（许可从 `cargo metadata` 的根包 `license` 读取，不硬编码；
-  当前为 Apache-2.0）；`components` 为 372 个 cargo crate + 233 个 npm 包
+  当前为 Apache-2.0）；`components` 为 372 个 cargo crate + 234 个 npm 包
   （Linux `x64`/`glibc` 目标相关），每项含 `name`、`version`、`purl`、
   `licenses`（SPDX 表达式或 license name）与唯一 `bom-ref`。
 - 依赖关系：`dependencies` 目前只列根组件到工作区直接依赖（cargo 工作区
@@ -170,8 +170,8 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
   list --json` 失败、缺失或返回无效 JSON 时直接返回非零；只有调试用的
   `--allow-noassertion` 才放宽。`validate_sbom` 检查 CycloneDX 必填字段、
   唯一 purl 与 bom-ref、依赖引用完整性（含根组件必须在 `dependencies` 中）、
-  licenses 结构与 SPDX 括号配对。生成结果当前 605 个 `components` 组件
-  （372 cargo + 233 npm linux-x64；另加 `metadata.component` 根组件共 606）、
+  licenses 结构与 SPDX 括号配对。生成结果当前 606 个 `components` 组件
+  （372 cargo + 234 npm linux-x64；另加 `metadata.component` 根组件共 607）、
   0 个 `NOASSERTION`。`--check` 不写文件；`--update` 通过同目录临时文件 +
   `os.replace` 原子替换。`--check` 与 `--licenses-report`（写 TSV）互斥，
   同时传入时以参数错误退出、不写任何文件；需要许可清单时使用 `--update` 或
@@ -225,7 +225,7 @@ python3 -m json.tool docs/sbom/sentinel-sbom.cdx.json >/dev/null   # JSON 合法
 - 豁免项 `G4-DEV-SVELTEKIT-2.70.4`（评审日期 2026-12-16）：
   - 包/公告：`@sveltejs/kit 2.70.4`（devDependency）1 high + 1 moderate +
     2 low，以及传递依赖 `cookie 0.6.0` low。
-  - 范围：仅构建/开发工具链，不进入 4 个生产 `dependencies`，静态产物中
+  - 范围：仅构建/开发工具链，不进入 5 个生产 `dependencies`，静态产物中
     不包含 SvelteKit 服务端运行时。
   - 接受理由：`web/src/routes/+layout.ts:1` 为 `prerender = true`，
     `@sveltejs/adapter-static` 输出静态站点；未启用 experimental remote
@@ -260,7 +260,8 @@ Python 3.13.5）对 v1.0.0 代码/锁文件复跑，不改变豁免口径：
 
 - `python3 scripts/sbom.py --check`：通过（exit 0），
   `docs/sbom/sentinel-sbom.cdx.json is up to date`，`checked 605 components`
-  （372 cargo + 233 npm linux-x64，0 `NOASSERTION`），与 P4 S7/S9 结果一致。
+  （372 cargo + 233 npm linux-x64，0 `NOASSERTION`），与 P4 S7/S9 口径一致
+  （2026-12-17 历史验收值为 605；2026-12-23 新增 `cobe@2.2.1` 后当前为 606）。
 - `bash scripts/supply-chain.sh`：`SUPPLY_EXIT=0`。
   - `cargo audit`：`vulnerabilities=0 unmaintained=3`（仍为
     `RUSTSEC-2026-0543 chrono 0.4.46`、`RUSTSEC-2026-0555 chrono-tz 0.10.4`、
@@ -268,7 +269,7 @@ Python 3.13.5）对 v1.0.0 代码/锁文件复跑，不改变豁免口径：
     ignore 不变）。
   - `cargo deny check advisories bans licenses sources`：四项 ok，15 条 duplicate
     warning 同前（`multiple-versions = "warn"`）。
-  - `pnpm -C web audit --prod`：`No known vulnerabilities found`（生产 4 个依赖
+  - `pnpm -C web audit --prod`：`No known vulnerabilities found`（生产 5 个依赖
     0 漏洞）；全 lockfile：1 条 dev high `@sveltejs/kit >=2.42.0 <=3.1.0`
     （`G4-DEV-SVELTEKIT-2.70.4` 正式豁免不变，复评日期 2026-12-17 仍无可用
     无痛升级：`>=3.4.1` 需同步大版本升级与 `openapi-typescript` TS peer 冲突）。
@@ -278,6 +279,6 @@ Python 3.13.5）对 v1.0.0 代码/锁文件复跑，不改变豁免口径：
   `FAIL pnpm audit (full lockfile) has high/critical advisories`（即已豁免的
   dev high `@sveltejs/kit`），无其他失败；`--strict` 保持可见、不作阻塞门禁，
   与 §6 豁免口径一致。
-- **结论**：P5 无新增未豁免高危漏洞；SBOM 与许可证清单最新（605 components）；
+- **结论**：P5 无新增未豁免高危漏洞；SBOM 与许可证清单最新（605 components，当时值）；
   3 条 unmaintained 与 dev 工具链豁免维持原处置。最终定版双构建与全量门禁结果
   由发布前最终校验记录（检查项见 `docs/P5_ACCEPTANCE.md` §7）。

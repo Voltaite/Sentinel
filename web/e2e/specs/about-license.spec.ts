@@ -99,7 +99,25 @@ async function expectAboutContent(main: Locator): Promise<void> {
 	await expect(main).toContainText('/usr/share/doc/sentinel/THIRD_PARTY.md');
 	await expect(main).toContainText('/usr/share/doc/sentinel/sbom/sentinel-sbom.cdx.json');
 	await expect(main).toContainText('/usr/share/sentinel/rules/LICENSES.md');
-	await expect(main).toContainText('2026-12-21');
+	await expect(main).toContainText('cobe');
+	await expect(main).toContainText('Crates');
+	await expect(main).toContainText('CC BY-SA 4.0');
+	await expect(main).toContainText('2026-12-23');
+	const mapSource = main.getByRole('link', { name: 'World map blank without borders' });
+	await expect(mapSource).toBeVisible();
+	await expect(mapSource).toHaveAttribute(
+		'href',
+		'https://de.wikipedia.org/wiki/Datei:World_map_blank_without_borders.svg'
+	);
+	const mapLicense = main.getByRole('link', { name: 'CC BY-SA 4.0' });
+	await expect(mapLicense).toBeVisible();
+	await expect(mapLicense).toHaveAttribute(
+		'href',
+		'https://creativecommons.org/licenses/by-sa/4.0/'
+	);
+	const cobeLicense = main.getByRole('link', { name: 'cobe', exact: true });
+	await expect(cobeLicense).toBeVisible();
+	await expect(cobeLicense).toHaveAttribute('href', 'https://github.com/shuding/cobe');
 
 	const eula = main.getByRole('link', { name: 'GeoLite2 EULA' });
 	await expect(eula).toBeVisible();

@@ -11,6 +11,7 @@
 		{ name: '@tanstack/svelte-query（TanStack Query）', license: 'MIT' },
 		{ name: '@tanstack/svelte-table（TanStack Table）', license: 'MIT' },
 		{ name: 'openapi-fetch', license: 'MIT' },
+		{ name: 'cobe', license: 'MIT' },
 		{ name: 'Vite', license: 'MIT' }
 	];
 
@@ -125,8 +126,26 @@
 						</li>
 					{/each}
 				</ul>
-				<p class="mt-2 text-[12px] text-ink-3">
-					以上为主要依赖；其余构建期与传递依赖的许可见 SBOM。
+				<p class="mt-2 break-words text-[12px] text-ink-3">
+					以上为主要依赖；其余构建期与传递依赖的许可见 SBOM。安全态势大屏的三维地球由
+					<a
+						class="break-words text-link underline hover:text-link-hover"
+						href="https://github.com/shuding/cobe"
+						target="_blank"
+						rel="noreferrer">cobe</a
+					>（MIT，shuding/cobe）渲染；地球点阵使用的地图纹理来自
+					<a
+						class="break-words text-link underline hover:text-link-hover"
+						href="https://de.wikipedia.org/wiki/Datei:World_map_blank_without_borders.svg"
+						target="_blank"
+						rel="noreferrer">World map blank without borders</a
+					>（Wikimedia，作者 Crates，
+					<a
+						class="break-words text-link underline hover:text-link-hover"
+						href="https://creativecommons.org/licenses/by-sa/4.0/"
+						target="_blank"
+						rel="noreferrer">CC BY-SA 4.0</a
+					>）。
 				</p>
 			</div>
 
@@ -357,6 +376,6 @@
 			<code class="break-words font-mono">/usr/share/doc/sentinel/</code>（<code class="font-mono">LICENSE</code>、<code class="font-mono">THIRD_PARTY.md</code>、SBOM）与
 			<code class="break-words font-mono">/usr/share/sentinel/rules/LICENSES.md</code> 为准；本文标注「待法务确认」的条目最终以法务意见为准。
 		</p>
-		<p class="mt-2 text-ink-4">最后更新：2026-12-21（北京时间）</p>
+		<p class="mt-2 text-ink-4">最后更新：2026-12-23（北京时间）</p>
 	</section>
 </div>

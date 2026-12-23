@@ -142,6 +142,8 @@ export interface SeedAlert {
 	criticality?: string;
 	pcapRef?: string;
 	tags?: string[];
+	srcCountry?: string;
+	dstCountry?: string;
 }
 
 function ipv6(ip: string): string {
@@ -182,7 +184,9 @@ export async function insertAlert(
 		'asset_group',
 		'criticality',
 		'pcap_ref',
-		'raw'
+		'raw',
+		'src_country',
+		'dst_country'
 	];
 	const values = [
 		`toDateTime64(${sqlString(chTimestamp(alert.ts))}, 6, 'UTC')`,
@@ -211,7 +215,9 @@ export async function insertAlert(
 		sqlString(alert.assetGroup ?? ''),
 		sqlString(alert.criticality ?? ''),
 		sqlString(alert.pcapRef ?? ''),
-		sqlString(alert.raw ?? '{}')
+		sqlString(alert.raw ?? '{}'),
+		sqlString(alert.srcCountry ?? ''),
+		sqlString(alert.dstCountry ?? '')
 	];
 	await chExec(
 		clickhouse,
