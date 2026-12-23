@@ -51,24 +51,33 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
 ## 3. WebUI 依赖
 
 - 来源：`web/pnpm-lock.yaml` 与 `web/package.json`。SBOM 收录
-  `linux-x64` 部署目标相关的 233 个 npm 组件；其他 OS/CPU 的可选平台二进制
+  `linux-x64` 部署目标相关的 234 个 npm 组件；其他 OS/CPU 的可选平台二进制
   不在已安装树中、没有本地许可元数据，未纳入 SBOM（`metadata.properties`
   记录 `sentinel:web-target=linux-x64`）。
-- 许可分布（2026-12-16）：`MIT`（182）、`Apache-2.0`（23）、`ISC`（9）、
+- 许可分布（2026-12-23，新增 `cobe@2.2.1` 后）：`MIT`（183）、`Apache-2.0`（23）、`ISC`（9）、
   `BSD-2/3-Clause`（11）、`BlueOak-1.0.0`（3）、`MPL-2.0`（2，
   `lightningcss`）、`0BSD`（1）、`Python-2.0`（1，构建期工具链的
   `argparse`）、`(MIT OR CC0-1.0)`（1）。没有 GPL/AGPL 依赖；`MPL-2.0`
   仅用于构建期依赖 `lightningcss`。
 - 主要直接依赖（2026-12-21 按 SBOM 许可字段复核）：`@sveltejs/kit`、
   `svelte`、`tailwindcss`、`@tailwindcss/vite`、`@tanstack/svelte-query`、
-  `@tanstack/svelte-table`、`openapi-fetch`、`vite` 与
-  `@sveltejs/adapter-static` 均为 `MIT`；`echarts` 为 `Apache-2.0`。
+  `@tanstack/svelte-table`、`openapi-fetch`、`vite`、
+  `@sveltejs/adapter-static` 与 `cobe`（2.2.1，安全态势大屏三维地球）均为 `MIT`；
+  `echarts` 为 `Apache-2.0`。
 - 生产依赖（`dependencies`：`@tanstack/svelte-query`、`@tanstack/svelte-table`、
-  `echarts`、`openapi-fetch`）经 `pnpm -C web audit --prod` 扫描为
+  `cobe`、`echarts`、`openapi-fetch`）经 `pnpm -C web audit --prod` 扫描为
   0 漏洞；其余为构建/开发工具链（开发依赖中 `@sveltejs/kit` 存在高危/中危
   公告，评估与处置见 `docs/SUPPLY_CHAIN.md`）。
 - 前端构建产物（`web/build`）由 `@sveltejs/adapter-static` 生成静态文件并
   嵌入二进制；SvelteKit 本身不随生产产物运行。
+- 大屏三维地球（`/screen`）：`cobe@2.2.1`（`shuding/cobe`，MIT，<https://github.com/shuding/cobe>，
+  许可全文见上游仓库 `LICENSE`，版权声明 `Copyright (c) 2021 Shu Ding`）。
+  `cobe` README 标注世界地图素材来自 Wikimedia 文件
+  <https://de.wikipedia.org/wiki/Datei:World_map_blank_without_borders.svg>（`World map blank without borders`）；
+  该文件页标注作者 `Crates`、许可 CC BY-SA 4.0（<https://creativecommons.org/licenses/by-sa/4.0/>），按此署名；
+  `/about` 的 WebUI 组件区同步展示 `cobe`（MIT）与该地图来源链接（作者 Crates，CC BY-SA 4.0 许可链接）。
+  国家坐标中文名表来自 Natural Earth（public domain，无需署名，见 `web/src/lib/screen/README.md`）。
+  除 `/about` 外的客户页面不得出现库名；`/screen` 可见文本与 DOM 属性亦不显示 `cobe` 等库名。
 
 ## 4. 规则源、检测引擎与运行组件
 
@@ -167,6 +176,10 @@ Sentinel 的处理：
   默认列表但 `feodo-csv` 解析器保留；详见
   `deploy/rules/LICENSES.md`、
   `deploy/rules/README.md` 与 `config/sentinel.example.toml`。
+- 2026-12-23：新增 WebUI `/screen` 安全态势大屏使用 `cobe@2.2.1`（MIT）渲染三维地球；
+  在 `/about` WebUI 组件区与本文 §3 补入 `cobe` 许可与 Wikimedia 地图纹理（作者 Crates，CC BY-SA 4.0）
+  署名，SBOM 更新为 606 个 `components`（372 cargo + 234 npm linux-x64，含根组件 607；
+  `cobe` MIT），`pnpm -C web audit --prod` 对 5 个生产依赖仍为 0 漏洞。
 - 2026-12-21：新增 WebUI 只读 `/about`「关于与许可」页（产品版本由
   `/api/v1/health` 动态获取、失败降级；展示自身 Apache-2.0 与仓库链接、开源
   组件、历史规则源与运行组件、规则源与 GeoIP 署名/链接；匿名、登录、开放模式

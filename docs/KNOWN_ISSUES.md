@@ -19,7 +19,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `>=3.1.1`，进一步升级目标为 `>=3.4.1`。`pnpm -C web audit --prod` 为 0 漏洞。
   已按 `docs/SUPPLY_CHAIN.md` §6 记录正式豁免 `G4-DEV-SVELTEKIT-2.70.4`
   （评审日期 2026-12-16）。
-- **影响**：仅构建/开发工具链（devDependency），不进入 4 个生产
+- **影响**：仅构建/开发工具链（devDependency），不进入 5 个生产
   `dependencies`；静态产物由 `@sveltejs/adapter-static` 生成，生产不运行
   SvelteKit 服务端，未启用 experimental remote functions/`query.batch`/服务端
   form action，公告路径在交付静态产物不可达；`pnpm dev` 仅本地开发。
@@ -55,8 +55,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 1.3 SBOM 依赖图不完整（限制）
 
 - **现状**：`docs/sbom/sentinel-sbom.cdx.json` 为 CycloneDX 1.5，`components`
-  605 个组件（372 cargo + 233 npm linux-x64；另加 `metadata.component` 根组件共
-  606），`dependencies` 只列根组件到工作区
+  606 个组件（372 cargo + 234 npm linux-x64；另加 `metadata.component` 根组件共
+  607），`dependencies` 只列根组件到工作区
   直接依赖（cargo 工作区成员 + WebUI 直接依赖）的边，未枚举传递依赖边；npm
   其他 OS/CPU 可选二进制不在已安装树/未纳入 SBOM（`metadata.properties` 记录
   `sentinel:web-target=linux-x64`）。
@@ -857,7 +857,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     （含 `no-upstream-names.spec.ts`，断言关键页面不出现开源名，排除 `/about` 与
     页脚合规区）。`DashboardFilterBar` 已删除；
     E2E 断言已更新（当时 10 个 spec，新增 `theme.spec.ts`；后续加入
-    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts` 与 `signature-localization.spec.ts` 后 #27/#28 为 21 个（告警详情抽屉重排后 20 spec / 81 passed）；本轮新增 `save-flow.spec.ts` 8 个用例并更新 `ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等 spec 为队列语义，当前 22 个 spec；`scripts/ci.sh web openapi e2e embed` 通过，合并 #29/#30 后最终门禁 Vitest 67 个测试文件 / 881 个用例全部通过、Playwright 22 个 spec / 92 passed（lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date）；`auth-flow` 增加
+    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts` 与 `signature-localization.spec.ts` 后 #27/#28 为 21 个（告警详情抽屉重排后 20 spec / 81 passed）；大屏新增 `screen.spec.ts` 与统一保存流程新增 `save-flow.spec.ts` 8 个用例并更新 `ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等 spec 为队列语义，纳入 `save-flow.spec.ts` 与 `screen.spec.ts`，合并 #29/#30 与大屏后全量计数待实测回填（历史基线：合并 #29/#30 后 Vitest 67 个测试文件 / 881 个用例、Playwright 22 个 spec / 92 passed；大屏单分支 Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）；`scripts/ci.sh web openapi e2e embed` 通过（lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date）；`auth-flow` 增加
     1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
     完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
     clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
@@ -872,6 +872,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `group:__ungrouped__`，真实资产组同名「未分组」仍可下钻；事件类型/来源/目标
     通过对应排行 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）；自动刷新在手动刷新/
     切换窗口/筛选后重置 60s 计时；
+  - `/screen` 安全态势大屏（2026-12-23）：三维地球依赖浏览器 WebGL；无 WebGL 或运行中 WebGL 上下文丢失（`webglcontextlost`，`data-webgl-reason="lost"`）时停止循环并显示中文降级提示（「当前环境无法渲染三维地球」/「WebGL 上下文已丢失」），其余面板仍正常；headless Chromium 需在 `screen.spec.ts` 局部以 `--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist` 启用真实 WebGL，其他 21 个 spec 不受影响。地球国家标签最多显示 10 个，按告警数排序，投影重叠时可能相互遮挡（未做标签避让/碰撞检测）；真实模式初始加载与 SSE 的连接竞态由「流首次 `open` 后补拉 + `mergeScreenAlerts` 合并」兜底，`onLag`/`onReconnectGap` 走同一单次在途去重补拉；初始加载失败/重试恢复、无国家码提示与首次 `open` 补拉用 `page.route` mock 的 E2E 覆盖，但真实网络断连后的重连缺口仍无专门 E2E；`?demo=1` 数据为静态演示（不请求告警接口与 SSE），页面可见标记「演示数据 / 非真实告警 / 演示模式」；页面为 full-screen 固定深色布局（不随主题切换，`position: fixed; inset: 0; overflow: hidden`），仅针对 1920×1080、1440×900、1280×720 布局验证，未覆盖更小屏幕；`screen.spec.ts` 的 WebGL 像素断言依赖 SwiftShader 渲染且截图时隐藏标签，真实 GPU/其他浏览器未实测。
   - 总览已知限制：无环比（`overview` 不返回前一窗口）；无传感器历史 sparkline
     （`/api/v1/sensor` 只返回当前值/累计值）；Top 列表最多 10 条（协议 Top 12）；
     筛选视图不显示全局流量/应用层/Top 端口/最近告警模块（总览才显示）；默认
@@ -1234,7 +1235,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
 | 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；当前 22 个，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts`、`signature-localization.spec.ts` 与 `save-flow.spec.ts`（8 个用例；`e2e/mocks.ts` 提供重启/operations/health mock），`ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等更新为队列语义；2026-12-23 合并 #29/#30 后门禁 Vitest 67 个测试文件 / 881 个用例、Playwright 22 个 spec / 92 passed），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；合并前各分支基线 22 个、合并 #29/#30 与大屏后全量计数待实测回填，新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts`、`signature-localization.spec.ts`、`save-flow.spec.ts`（8 个用例；`e2e/mocks.ts` 提供重启/operations/health mock）与 `screen.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_SCREEN_SHOTS_DIR` 控制的截图用例），`ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等更新为队列语义；合并 #29/#30 与大屏后计数待实测回填（历史基线：2026-12-23 合并 #29/#30 后 Vitest 67 个测试文件 / 881 个用例、Playwright 22 个 spec / 92 passed；大屏单分支 Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 
@@ -1253,7 +1254,7 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
    真实 systemd 步骤（`docs/UAT.md` §8.4）；**live root 安装/卸载/升级/自动
    回滚/`--restore-backup`/systemd 后 syslog 投递仍未实测**，属 UAT M4 待执行项。
 5. **发布前依赖复查与正式包**：P5（2026-12-17）已复跑 `supply-chain.sh`（exit 0，
-   `--strict` 预期仅因 dev high 豁免失败）、`sbom.py --check`（605 components）
+   `--strict` 预期仅因 dev high 豁免失败）、`sbom.py --check`（605 components，当时值；2026-12-23 加 cobe 后当前 606）
    与许可证清单生成，无新增未豁免高危；3 条 Rust unmaintained 与
    `G4-DEV-SVELTEKIT-2.70.4` 豁免口径不变（`docs/SUPPLY_CHAIN.md` §7）；正式定版
    包按显式 `SOURCE_DATE_EPOCH`/`SENTINEL_BUILD_COMMIT` 可复现构建（双构建 sha

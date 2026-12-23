@@ -4039,8 +4039,10 @@
   `deploy/labels/README.md`、`docs/UPGRADE.md`（迁移 0001–0007、升级自动版本化导入
   种子不覆盖 manual/import、规则更新不触碰映射表）与本文件同步。
 - **合并 #27 后门禁（2026-12-23）**：`scripts/ci.sh fmt clippy openapi web e2e embed`
-  与真实 ClickHouse 的 `clickhouse` 阶段全部通过；Vitest 60 个测试文件 / 746 个用例，
-  Playwright E2E 21 个 spec / 84 passed；`sentinel` lib 607 passed / 3 ignored；独立
+  与真实 ClickHouse 的 `clickhouse` 阶段全部通过；合并 #27 时为 Vitest 60 个测试文件 /
+  746 个用例、Playwright E2E 21 个 spec / 84 passed（加入 /screen 后 Vitest **66 个
+  测试文件 / 806 个用例**，Playwright E2E **22 个 spec / 92 passed**（测试服务器 20.99
+  实跑 2.7m；设 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图用例 93 passed））；`sentinel` lib 607 passed / 3 ignored；独立
   集成测试 `api_surface`（`crates/sentinel/tests/api_surface.rs`）9 passed / 1 ignored /
   1 filtered（按既有约定 `--skip` 掉读取测试机 `/var/lib/sentinel` 的
   `reads_are_open_to_every_role_and_settings_are_admin_only`，见 `docs/KNOWN_ISSUES.md`
@@ -4108,3 +4110,79 @@
   `api_surface` 9 passed / 1 ignored / 1 filtered；真实 ClickHouse 的
   `clickhouse_migrate` 6 passed 与 ignored `overview_aggregates_empty_and_populated_windows`
   1 passed；隔离渲染 AF_PACKET/AF_XDP/`replay.yaml` 三份配置 `suricata -T` 均通过。
+
+
+## 安全态势大屏 /screen（2026-12-23 实现切片）
+
+- **页面与路由**：新增登录后全屏大屏页 `web/src/routes/screen/+page.svelte`、组件
+  `web/src/lib/components/screen/{ScreenHeader,ScreenGlobe,ScreenLiveFeed,ScreenStatsPanel,ScreenTicker,ScreenTypePanel}.svelte` 与
+  `screen.css`，纯逻辑 `web/src/lib/screen/{aggregate,countries,demo,format,geo,globe,index}.ts`
+  （`src/lib/screen/README.md` 记录国家坐标表来源 Natural Earth public domain）。
+  `+layout.svelte` 增加 `/screen` 独立分支：保留登录守卫（匿名跳
+  `/login?redirectTo=%2Fscreen`），不套 AppShell（无 `nav[aria-label="主导航"]`、
+  无页脚合规区与 skip link）；`OverviewHeader.svelte` 增加「大屏展示」入口
+  `a[href="/screen"][target="_blank"][rel="noopener"]`。
+- **页面行为**：固定全屏深色信号风格（`position: fixed; inset: 0; overflow: hidden`，
+  不随全站主题切换），1920×1080/1440×900/1280×720 无横向与整页纵向滚动；页头北京时间、
+  连接状态与网络状态；态势总览（告警总数/高危告警/攻击源国家/目标国家）、近 60 分钟
+  趋势（每 30s 更新）、攻击来源 TOP5、三维地球（`cobe@2.2.1` 动态加载，最多 10 个
+  中文国家标签、源/目标标记与攻击弧线、自建 RAF 自转、reduced-motion 静态、无 WebGL
+  或上下文丢失中文降级）、实时攻击事件流、攻击类型分布、底部滚动事件条。静态视图
+  （stats/topSources/typeDistribution/markers/arcs/alerts）只在 `alerts` 变化时重算，
+  每秒时钟 tick 不触发地球 markers/arcs 重建；地球逐帧 `globe.update` 只传
+  `phi/markers/arcs`，`width/height` 仅在初始化与 ResizeObserver 尺寸变化时更新
+  （DPR 固定），marker/arc 均不传 cobe 的 `id`，DOM 与 `document.head` 不出现
+  `cobe`/`--cobe-` 痕迹。真实模式首屏 `listAlerts({limit:200})` 与 SSE
+  `/api/v1/stream/alerts`：初始结果与流中告警用 `mergeScreenAlerts` 合并（不覆盖）；
+  流首次 `open`、`onLag` 与 `onReconnectGap` 触发单次在途去重的 `resyncAlerts`
+  （在途时置位补跑）；`createGlobe` 后校验真实 canvas WebGL 上下文，缺失或
+  `webglcontextlost` 时停止循环并显示中文降级（「WebGL 上下文已丢失」）。空数据/
+  无国家码/API 错误分别有提示（无国家码仅提示「告警暂无地理位置信息」其余面板仍统计，
+  错误可重试）。`?demo=1`（或 `demo=true`）使用演示数据，不请求 `/api/v1/alerts` 与
+  SSE，页头显示「演示数据」「非真实告警」「演示模式」。可见文本/DOM 属性（含
+  `style`）与 `document.head` 的 `style`/`link` 不暴露 `cobe`、`--cobe-`、上游库名、
+  `/api/v1` 或原始字段名。
+- **许可与署名**：`/about` WebUI 组件区新增 `cobe`（MIT，链接 `https://github.com/shuding/cobe`），
+  并注明三维地球使用地图纹理来自 Wikimedia `World map blank without borders`
+  （`https://de.wikipedia.org/wiki/Datei:World_map_blank_without_borders.svg`，作者 Crates，
+  CC BY-SA 4.0 链接 `https://creativecommons.org/licenses/by-sa/4.0/`）；
+  `docs/THIRD_PARTY.md` §3 同步 cobe 与地图纹理署名，§7 记录 2026-12-23 核对；
+  `docs/SUPPLY_CHAIN.md` 更新 SBOM 计数与生产依赖为 5 个（含 cobe）；SBOM 重新生成：
+  **606 `components`（372 cargo + 234 npm linux-x64；不含根组件为 606，另加 `metadata.component` 根组件共 607）**，
+  `cobe@2.2.1` 许可 MIT 计入后 npm MIT 183 项，`sbom.py --check` 通过。
+- **测试**：新增 Vitest 6 个文件 `web/src/lib/screen/{aggregate,demo,format,geo,globe,screen-contract}.test.ts`（`screen-contract.test.ts` 读取 Svelte 源码断言静态/趋势依赖拆分、单次在途 resync、逐帧不含宽高与 WebGL 降级/上下文丢失契约；`globe.test.ts` 断言 marker/arc 无 cobe id 与 update 负载；`geo.test.ts` 断言恰好 250 国与关键 ISO 坐标/中文名；`demo.test.ts` 断言全部演示 IP 为合法 RFC 5737 IPv4），
+  本地 Vitest 全量 **66 个测试文件 / 806 个用例全部通过**；`about-footer.test.ts` 与
+  `about-license.spec.ts` 同步 cobe/地图链接/CC BY-SA 4.0 与最后更新日期 2026-12-23；
+  `e2e/ch.ts` 的 `SeedAlert` 增加可选 `srcCountry`/`dstCountry` 并写入 ClickHouse
+  `src_country`/`dst_country` 列（既有种子为空串不变）。新增 E2E
+  `web/e2e/specs/screen.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_SCREEN_SHOTS_DIR` 控制的截图用例，局部 `test.use({ launchOptions: { args:
+  ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist'] } })`，不影响其他 spec）：
+  匿名跳转与独立渲染、`?demo=1` 无告警请求/SSE + 演示标记 + 非零指标 + 中文国家标签 +
+  WebGL canvas 截图像素非空白（测量时隐藏 `.sc-globe-labels` 排除标签边框，`node:zlib`
+  解 PNG 统计青色点阵与暖色弧线）、WebGL 上下文丢失切中文降级提示、真实模式插入
+  RU→CN 实时告警验证 SSE 秒级更新与地球标签/弧线（相对插入前后统计、启动前清理自身
+  告警 id，`--repeat-each`/乱序稳定）+ 去痕扫描（可见文本、含 `style` 的 DOM 属性与
+  `document.head` 的 `style`/`link` 无 `cobe`/`--cobe-`）、`page.route` mock 503→重试
+  恢复 + 无国家码提示 + 流首次打开 `open` 触发补拉（请求数 ≥3）、总览入口新标签与
+  `rel=noopener`、三视口无溢出/无整页纵向滚动、reduced-motion 静态渲染与 900ms 两次
+  标签投影采样一致（地球不旋转）；`afterAll` 用 `deleteAlerts` 清理插入的
+  `9007199254741099` 与 `9007199254742001..2008`。`playwright test --list` 显示
+  **Total: 92 tests in 22 files**；
+  E2E 实跑 **22 个 spec / 92 passed**（设置 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图
+  用例 93 passed，输出 `real-{1920x1080,1440x900,1280x720}.png` 与 `demo-{...}.png`）。
+- **验证**：测试服务器 20.99 隔离目录实跑（`scripts/ci.sh` 分阶段，凭据仅经环境变量传入）：
+  `scripts/ci.sh web openapi` 通过（`eslint .` 通过、`svelte-check` 0 errors / 0
+  warnings、Vitest 66 files / 806 tests passed、OpenAPI contract up to date）；
+  `scripts/ci.sh e2e` 通过（WebUI 构建、`cargo build -p sentinel` 与 Playwright 92
+  passed，约 2.7m）；`scripts/ci.sh embed` 通过（`vite build` 成功、release 二进制嵌入
+  WebUI）；`playwright test --list` 默认 22 files / 92 tests（设
+  `SENTINEL_SCREEN_SHOTS_DIR` 时 22 files / 93 tests）；`python3 scripts/sbom.py --check
+  --output docs/sbom/sentinel-sbom.cdx.json` 通过（606 components）。
+- **已知限制**：地球 WebGL 依赖浏览器环境（无 GPU/headless 需 SwiftShader 参数）；
+  国家标签最多 10 个且未做碰撞避让（可能重叠）；初始列表与 SSE 连接窗口由「流首次
+  open 后补拉 + 合并」兜底，但没有专门模拟真实网络断连/重连竞态的 E2E（`onLag` 与
+  `onReconnectGap` 走同一单次在途去重补拉，错误/重试与首次 open 补拉已由 `page.route`
+  mock E2E 覆盖）；`/screen` 固定全屏布局仅按 1280×720 及以上目标视口验证；像素断言
+  依赖 SwiftShader。
+
+> 注：合并 #29/#30 与大屏后全量计数待实测回填（上方大屏切片中的 Vitest 66 个测试文件 / 806 个用例、Playwright 22 spec / 92 passed 为大屏单分支合并前基线；合并后以实跑门禁为准）。
