@@ -4185,4 +4185,4 @@
   mock E2E 覆盖）；`/screen` 固定全屏布局仅按 1280×720 及以上目标视口验证；像素断言
   依赖 SwiftShader。
 
-> 注：合并 #29/#30 与大屏后全量计数待实测回填（上方大屏切片中的 Vitest 66 个测试文件 / 806 个用例、Playwright 22 spec / 92 passed 为大屏单分支合并前基线；合并后以实跑门禁为准）。
+> 注：合并 #29/#30 与大屏后全量门禁实测（2026-12-23，测试服务器 20.99 隔离目录）：Vitest **73 个测试文件 / 941 个用例**全部通过；Playwright E2E **23 个 spec / 100 passed**（约 3.6m；设 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图用例 101 passed；`playwright test --list` 默认 23 files / 100 tests、设 `SENTINEL_SCREEN_SHOTS_DIR` 时 23 files / 101 tests）；`scripts/ci.sh web openapi e2e embed` 全部通过（lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date、release 二进制嵌入 WebUI）；`python3 scripts/sbom.py --check --output docs/sbom/sentinel-sbom.cdx.json` 通过（606 components = 372 cargo + 234 npm linux-x64，含 `cobe@2.2.1`）。上方大屏切片中的 Vitest 66 个测试文件 / 806 个用例、Playwright 22 spec / 92 passed 为大屏单分支合并前基线。
