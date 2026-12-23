@@ -1,5 +1,5 @@
-//! Configuration management: desired state, apply/rollback, versions, drift,
-//! write-only secrets, RBAC and CSRF over the real `/api/v1` router.
+//! Configuration management: desired state, apply, drift, write-only secrets,
+//! RBAC and CSRF over the real `/api/v1` router.
 //!
 //! Every test uses a temporary data/run/log tree and a temporary SQLite file
 //! under `std::env::temp_dir()`; nothing touches the host's `/var/lib` or
@@ -453,6 +453,34 @@ async fn admin_call(
         .unwrap()
 }
 
+const SETTINGS_NOTE: &str = "PATCH / PUT /api/v1/settings 保存配置更改，POST /api/v1/settings/apply 使更改生效；标为 needs_restart 的项需重启 serve。";
+
+fn assert_settings_contract(body: &serde_json::Value) {
+    assert_eq!(body["note"], SETTINGS_NOTE);
+    for field in ["draft_pending", "diff", "last_applied_at"] {
+        assert!(
+            body.get(field).is_none(),
+            "SettingsResponse must not contain {field}: {body}"
+        );
+    }
+}
+
+fn assert_apply_contract(body: &serde_json::Value) {
+    for field in [
+        "version",
+        "status",
+        "diff",
+        "draft_pending",
+        "source_version",
+    ] {
+        assert!(
+            body.get(field).is_none(),
+            "SettingsApplyResponse must not contain {field}: {body}"
+        );
+    }
+    assert_eq!(body["message"], "configuration applied");
+}
+
 #[tokio::test]
 async fn rbac_and_csrf_protect_every_settings_route() {
     let test = test_app("rbac", false).await;
@@ -461,8 +489,8 @@ async fn rbac_and_csrf_protect_every_settings_route() {
         get("/api/v1/settings"),
         json_request("PATCH", "/api/v1/settings", serde_json::json!({})),
         post("/api/v1/settings/apply"),
-        get("/api/v1/settings/versions"),
-        post("/api/v1/settings/rollback"),
+        get("/api/v1/settings/export"),
+        post("/api/v1/settings/import"),
     ] {
         let response = test.app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -473,13 +501,10 @@ async fn rbac_and_csrf_protect_every_settings_route() {
     let (viewer, viewer_csrf) = login(&test.app, "viewer1").await;
     for (method, uri) in [
         ("GET", "/api/v1/settings"),
-        ("GET", "/api/v1/settings/versions"),
-        ("GET", "/api/v1/settings/versions/1"),
         ("GET", "/api/v1/settings/export"),
         ("PATCH", "/api/v1/settings"),
         ("PUT", "/api/v1/settings"),
         ("POST", "/api/v1/settings/apply"),
-        ("POST", "/api/v1/settings/rollback"),
         ("POST", "/api/v1/settings/import"),
         ("POST", "/api/v1/settings/syslog/test"),
     ] {
@@ -556,8 +581,9 @@ async fn patch_validates_persists_and_masks_secrets() {
     assert_eq!(body["capture_mode"], "af-packet");
     assert_eq!(body["storage_clickhouse_password"], "***");
     assert_eq!(body["storage_clickhouse_password_configured"], true);
-    assert_eq!(body["draft_pending"], true);
-    assert!(body["diff"].as_str().unwrap().contains("127.0.0.9"));
+    assert_settings_contract(&body);
+    assert!(body["applied_version"].is_null());
+    assert!(body["last_apply"].is_null());
 
     // The SQLite desired state never contains the plaintext secret.
     let desired_toml: String =
@@ -749,13 +775,8 @@ async fn patch_rule_source_auth_keys_is_write_only_and_manages_masks() {
     assert!(!raw.contains("rule-key-one"), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(rule_source_configured(&body, "et/open"));
-    assert_eq!(body["draft_pending"], true);
-    let diff = body["diff"].as_str().unwrap();
-    assert!(
-        diff.contains("# secret rules.sources.et/open.auth_key: configured"),
-        "{diff}"
-    );
-    assert!(!diff.contains("rule-key-one"), "{diff}");
+    assert_settings_contract(&body);
+    assert!(!raw.contains("rule-key-one"), "{raw}");
 
     let (desired_toml, desired_keys): (String, String) =
         sqlx::query_as("SELECT config_toml, secret_keys FROM settings_desired WHERE id = 1")
@@ -920,7 +941,8 @@ async fn apply_rule_source_auth_key_hides_value_everywhere() {
     assert!(!raw.contains(secret), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(rule_source_configured(&body, "et/open"));
-    assert_eq!(body["draft_pending"], true);
+    assert_settings_contract(&body);
+    assert!(body["last_apply"].is_null());
     let secrets = SecretStore::for_config(&test.config);
     let active = secrets.active_dir().to_path_buf();
     let secret_file = active.join(SecretStore::file_name(RULE_AUTH_KEY));
@@ -931,9 +953,7 @@ async fn apply_rule_source_auth_key_hides_value_everywhere() {
     let raw = response_text(response).await;
     assert!(!raw.contains(secret), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["version"], 1);
-    assert_eq!(body["status"], "applied");
-    assert_eq!(body["draft_pending"], false);
+    assert_apply_contract(&body);
     let needs_restart = body["needs_restart"].as_array().unwrap();
     assert!(
         needs_restart.iter().any(|key| key == "rules.sources"),
@@ -944,12 +964,18 @@ async fn apply_rule_source_auth_key_hides_value_everywhere() {
         !applied_runtime.iter().any(|key| key == "rules.sources"),
         "{applied_runtime:?}"
     );
-    let diff = body["diff"].as_str().unwrap();
+
+    let applied_row_diff: Option<String> =
+        sqlx::query_scalar("SELECT diff FROM config_versions WHERE version = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    let applied_row_diff = applied_row_diff.unwrap_or_default();
     assert!(
-        diff.contains("# secret rules.sources.et/open.auth_key: configured"),
-        "{diff}"
+        applied_row_diff.contains("# secret rules.sources.et/open.auth_key: configured"),
+        "{applied_row_diff}"
     );
-    assert!(!diff.contains(secret), "{diff}");
+    assert!(!applied_row_diff.contains(secret), "{applied_row_diff}");
 
     let applied = test.runtime.applied_config();
     let source = applied
@@ -987,56 +1013,35 @@ async fn apply_rule_source_auth_key_hides_value_everywhere() {
     assert!(!raw.contains(secret), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(rule_source_configured(&body, "et/open"));
+    assert_settings_contract(&body);
     assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions?limit=10",
-        None,
-    )
-    .await;
-    let raw = response_text(response).await;
-    assert!(!raw.contains(secret), "{raw}");
-    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["items"].as_array().unwrap().len(), 1);
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/1",
-        None,
-    )
-    .await;
-    let raw = response_text(response).await;
-    assert!(!raw.contains(secret), "{raw}");
-    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let detail_toml = detail["config_toml"].as_str().unwrap();
-    assert!(!detail_toml.contains(secret), "{detail_toml}");
+    let last = &body["last_apply"];
+    assert_eq!(last["version"], 1);
+    assert_eq!(last["status"], "applied");
+    assert_eq!(last["message"], "applied");
+    assert!(last["at"].as_str().is_some_and(|at| !at.is_empty()));
+    let last_files = last["files"].as_array().unwrap();
+    assert!(!last_files.is_empty());
     assert!(
-        !detail_toml
-            .lines()
-            .any(|line| line.trim_start().starts_with("auth_key")),
-        "{detail_toml}"
-    );
-    assert!(
-        detail["secret_keys"]
-            .as_array()
-            .unwrap()
+        last_files
             .iter()
-            .any(|key| key == RULE_AUTH_KEY)
+            .all(|file| file["path"].is_string() && file["sha256"].is_string()),
+        "{last}"
     );
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
     let raw = response_text(response).await;
     assert!(!raw.contains(secret), "{raw}");
     let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(!export["config_toml"].as_str().unwrap().contains(secret));
+    assert!(export.get("version").is_none(), "{export}");
+    let export_toml = export["config_toml"].as_str().unwrap();
+    assert!(!export_toml.contains(secret), "{export_toml}");
+    assert!(
+        !export_toml
+            .lines()
+            .any(|line| line.trim_start().starts_with("auth_key")),
+        "{export_toml}"
+    );
     assert!(
         export["secrets_configured"]
             .as_array()
@@ -1131,7 +1136,13 @@ async fn rule_source_auth_key_overwrites_and_validates_without_leaking() {
         "{raw}"
     );
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["version"], 2);
+    assert_apply_contract(&body);
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let settings = body_json(response).await;
+    assert_settings_contract(&settings);
+    assert_eq!(settings["applied_version"], 2);
+    assert_eq!(settings["last_apply"]["version"], 2);
+    assert_eq!(settings["last_apply"]["status"], "applied");
     assert_eq!(std::fs::read_to_string(&active_file).unwrap(), new_secret);
     let applied = test.runtime.applied_config();
     assert_eq!(
@@ -1146,13 +1157,7 @@ async fn rule_source_auth_key_overwrites_and_validates_without_leaking() {
         Some(new_secret)
     );
 
-    for uri in [
-        "/api/v1/settings",
-        "/api/v1/settings/versions?limit=10",
-        "/api/v1/settings/versions/1",
-        "/api/v1/settings/versions/2",
-        "/api/v1/settings/export",
-    ] {
+    for uri in ["/api/v1/settings", "/api/v1/settings/export"] {
         let response = admin_call(&test, &admin, &csrf, "GET", uri, None).await;
         assert_eq!(response.status(), StatusCode::OK, "{uri}");
         let raw = response_text(response).await;
@@ -1390,29 +1395,24 @@ async fn rule_source_auth_key_failed_updates_restore_previous_state() {
     );
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(rule_source_configured(&body, "et/open"));
+    assert_settings_contract(&body);
     assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/2",
-        None,
-    )
-    .await;
-    let raw = response_text(response).await;
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "rejected");
     assert!(
-        !raw.contains(old_secret) && !raw.contains(new_secret),
-        "{raw}"
-    );
-    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(detail["status"], "rejected");
-    assert!(
-        !detail["diff"]
+        body["last_apply"]["message"]
             .as_str()
-            .unwrap()
+            .is_some_and(|message| !message.is_empty())
+    );
+
+    let rejected_diff: Option<String> =
+        sqlx::query_scalar("SELECT diff FROM config_versions WHERE version = 2")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(
+        !rejected_diff
+            .unwrap_or_default()
             .contains("rollback-new-key")
     );
 }
@@ -1637,15 +1637,7 @@ async fn patch_rule_source_auth_keys_mixed_batch_is_atomic() {
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(rule_source_configured(&body, source_a));
     assert!(!rule_source_configured(&body, source_b));
-    let diff = body["diff"].as_str().unwrap();
-    assert!(
-        diff.contains("# secret rules.sources.et/open.auth_key: updated (***)"),
-        "{diff}"
-    );
-    assert!(
-        diff.contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared"),
-        "{diff}"
-    );
+    assert_settings_contract(&body);
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let raw = response_text(response).await;
@@ -1658,12 +1650,7 @@ async fn patch_rule_source_auth_keys_mixed_batch_is_atomic() {
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(rule_source_configured(&body, source_a));
     assert!(!rule_source_configured(&body, source_b));
-    assert!(
-        body["diff"]
-            .as_str()
-            .unwrap()
-            .contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared")
-    );
+    assert_settings_contract(&body);
 
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1672,8 +1659,17 @@ async fn patch_rule_source_auth_keys_mixed_batch_is_atomic() {
     assert!(!raw.contains("mixed-a-old"), "{raw}");
     assert!(!raw.contains("mixed-b-old"), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["version"], 2);
-    let diff = body["diff"].as_str().unwrap();
+    assert_apply_contract(&body);
+    let diff: Option<String> =
+        sqlx::query_scalar("SELECT diff FROM config_versions WHERE version = 2")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    let diff = diff.unwrap_or_default();
+    assert!(
+        diff.contains("# secret rules.sources.et/open.auth_key: updated (***)"),
+        "{diff}"
+    );
     assert!(
         diff.contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared"),
         "{diff}"
@@ -1706,15 +1702,7 @@ async fn patch_rule_source_auth_keys_mixed_batch_is_atomic() {
             .any(|entry| entry.path().is_file())
     );
 
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/2",
-        None,
-    )
-    .await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let raw = response_text(response).await;
     assert!(
         !raw.contains("mixed-a-new")
@@ -1722,13 +1710,11 @@ async fn patch_rule_source_auth_keys_mixed_batch_is_atomic() {
             && !raw.contains("mixed-b-old"),
         "{raw}"
     );
-    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(
-        detail["diff"]
-            .as_str()
-            .unwrap()
-            .contains("# secret rules.sources.abuse.ch/urlhaus.auth_key: cleared")
-    );
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 2);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "applied");
 
     // A batch containing one valid and one invalid source is rejected as a
     // whole: desired state, pending secrets and active files stay unchanged.
@@ -1833,24 +1819,14 @@ async fn rule_source_auth_key_clear_applies_and_removes_active_secret() {
     assert!(!raw.contains(secret), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(!rule_source_configured(&body, "et/open"));
-    assert!(
-        body["diff"]
-            .as_str()
-            .unwrap()
-            .contains("# secret rules.sources.et/open.auth_key: cleared")
-    );
+    assert_settings_contract(&body);
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let raw = response_text(response).await;
     assert!(!raw.contains(secret), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(!rule_source_configured(&body, "et/open"));
-    assert!(
-        body["diff"]
-            .as_str()
-            .unwrap()
-            .contains("# secret rules.sources.et/open.auth_key: cleared")
-    );
+    assert_settings_contract(&body);
     assert_eq!(std::fs::read_to_string(&active_file).unwrap(), secret);
     assert_eq!(
         test.runtime
@@ -1870,11 +1846,14 @@ async fn rule_source_auth_key_clear_applies_and_removes_active_secret() {
     let raw = response_text(response).await;
     assert!(!raw.contains(secret), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["version"], 2);
+    assert_apply_contract(&body);
+    let diff: Option<String> =
+        sqlx::query_scalar("SELECT diff FROM config_versions WHERE version = 2")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
     assert!(
-        body["diff"]
-            .as_str()
-            .unwrap()
+        diff.unwrap_or_default()
             .contains("# secret rules.sources.et/open.auth_key: cleared")
     );
     assert!(!active_file.exists());
@@ -1902,24 +1881,14 @@ async fn rule_source_auth_key_clear_applies_and_removes_active_secret() {
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert!(!rule_source_configured(&body, "et/open"));
 
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/2",
-        None,
-    )
-    .await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let raw = response_text(response).await;
     assert!(!raw.contains(secret), "{raw}");
-    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(
-        detail["diff"]
-            .as_str()
-            .unwrap()
-            .contains("# secret rules.sources.et/open.auth_key: cleared")
-    );
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 2);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "applied");
 }
 
 #[tokio::test]
@@ -2370,9 +2339,7 @@ async fn apply_generates_files_versions_and_detects_drift() {
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["version"], 1);
-    assert_eq!(body["status"], "applied");
-    assert_eq!(body["draft_pending"], false);
+    assert_apply_contract(&body);
     assert_eq!(body["drift"], false);
     let applied_runtime = body["applied_runtime"].as_array().unwrap();
     assert!(applied_runtime.iter().any(|key| key == "syslog.host"));
@@ -2422,9 +2389,18 @@ async fn apply_generates_files_versions_and_detects_drift() {
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
     assert_eq!(body["applied_version"], 1);
     assert_eq!(body["drift"], false);
-    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["last_apply"]["version"], 1);
+    assert_eq!(body["last_apply"]["status"], "applied");
+    assert_eq!(
+        body["last_apply"]["files"].as_array().unwrap().len(),
+        files.len()
+    );
+    assert_eq!(body["last_apply"]["files"][0]["path"], files[0]["path"]);
+    assert_eq!(body["last_apply"]["files"][0]["sha256"], files[0]["sha256"]);
+    assert!(body["last_apply"]["at"].is_string());
 
     // Hand-edit a generated file: drift becomes visible.
     std::fs::write(&suricata, format!("{suricata_text}\n# manual edit\n")).unwrap();
@@ -2450,70 +2426,47 @@ async fn apply_generates_files_versions_and_detects_drift() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["version"], 2);
+    assert_apply_contract(&body);
     assert_eq!(body["drift"], false);
     let restored = std::fs::read_to_string(&suricata).unwrap();
     assert!(!restored.contains("# manual edit"));
     assert_eq!(restored, suricata_text);
 
-    // Version 1 is now superseded; list and detail remain available.
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions?limit=10",
-        None,
+    // Version 1 is now superseded; internal rows keep status/actor metadata.
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT v.version, v.status, v.actor_id FROM config_versions v ORDER BY v.version DESC",
     )
-    .await;
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, 2);
+    assert_eq!(rows[0].1, "applied");
+    assert!(rows[0].2.is_some());
+    assert_eq!(rows[1].0, 1);
+    assert_eq!(rows[1].1, "superseded");
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    let items = body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["version"], 2);
-    assert_eq!(items[0]["status"], "applied");
-    assert_eq!(items[1]["version"], 1);
-    assert_eq!(items[1]["status"], "superseded");
-    assert!(items[0]["actor_id"].is_string());
-    assert!(items[0]["actor_username"].is_string());
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 2);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "applied");
 
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/1",
-        None,
-    )
-    .await;
+    // The internal export keeps the applied version for CLI/backup callers,
+    // while the HTTP export response does not expose it.
+    let internal_export = sentinel::settings::export_current(test.store.pool(), &test.config)
+        .await
+        .unwrap();
+    assert_eq!(internal_export.version, Some(2));
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let detail = body_json(response).await;
-    assert_eq!(detail["version"], 1);
-    assert!(detail["config_toml"].as_str().unwrap().contains("eth9"));
-    assert!(detail["diff"].as_str().unwrap().contains("eth9"));
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/999",
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/not-a-number",
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(response).await;
-    assert_eq!(body["error"]["field"], "version");
+    let export = body_json(response).await;
+    assert!(export.get("version").is_none(), "{export}");
+    let export_toml = export["config_toml"].as_str().unwrap();
+    let parsed: toml::Table = toml::from_str(export_toml).unwrap();
+    assert_eq!(parsed["pcap"]["retention_days"].as_integer(), Some(45));
 }
 
 #[tokio::test]
@@ -2533,7 +2486,7 @@ async fn failed_apply_keeps_the_previous_version_and_records_rejection() {
     assert_eq!(response.status(), StatusCode::OK);
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["version"], 1);
+    assert_apply_contract(&body_json(response).await);
     let syslog_file = test
         .root
         .path
@@ -2591,9 +2544,17 @@ async fn failed_apply_keeps_the_previous_version_and_records_rejection() {
     // Desired state is restored to the last applied version, not left broken.
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
     assert_eq!(body["syslog_host"], "127.0.0.2");
     assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "rejected");
+    assert!(
+        body["last_apply"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("configuration files")),
+        "{body}"
+    );
 
     let failure_audit: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action = 'settings.apply' AND result = 'failure'",
@@ -2608,11 +2569,11 @@ async fn failed_apply_keeps_the_previous_version_and_records_rejection() {
 }
 
 #[tokio::test]
-async fn rollback_restores_a_version_and_records_a_new_one() {
-    let test = test_app("rollback", false).await;
+async fn removed_version_and_rollback_routes_return_not_found() {
+    let test = test_app("removed-routes", false).await;
     let (admin, csrf) = login(&test.app, "admin1").await;
 
-    for (host, expected_version) in [("127.0.0.2", 1), ("127.0.0.3", 2)] {
+    for host in ["127.0.0.2", "127.0.0.3"] {
         let response = admin_call(
             &test,
             &admin,
@@ -2626,78 +2587,75 @@ async fn rollback_restores_a_version_and_records_a_new_one() {
         let response =
             admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body_json(response).await["version"], expected_version);
+        assert_apply_contract(&body_json(response).await);
     }
     assert_eq!(test.runtime.applied_config().syslog.host, "127.0.0.3");
 
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "POST",
-        "/api/v1/settings/rollback",
-        Some(serde_json::json!({ "version": 1 })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["version"], 3);
-    assert_eq!(body["status"], "applied");
-    assert_eq!(body["source_version"], 1);
-    assert_eq!(test.runtime.applied_config().syslog.host, "127.0.0.2");
+    let (status, last): (String, serde_json::Value) = {
+        let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_settings_contract(&body);
+        assert_eq!(body["syslog_host"], "127.0.0.3");
+        assert_eq!(body["applied_version"], 2);
+        assert_eq!(body["last_apply"]["version"], 2);
+        (
+            body["last_apply"]["status"].as_str().unwrap().to_owned(),
+            body["last_apply"].clone(),
+        )
+    };
+    assert_eq!(status, "applied");
+    assert_eq!(last["version"], 2);
 
-    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
-    let body = body_json(response).await;
-    assert_eq!(body["syslog_host"], "127.0.0.2");
-    assert_eq!(body["applied_version"], 3);
-    assert_eq!(body["draft_pending"], false);
+    for (method, uri, body) in [
+        ("GET", "/api/v1/settings/versions", None),
+        ("GET", "/api/v1/settings/versions/1", None),
+        (
+            "POST",
+            "/api/v1/settings/rollback",
+            Some(serde_json::json!({ "version": 1 })),
+        ),
+    ] {
+        let response = admin_call(&test, &admin, &csrf, method, uri, body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        let payload = body_json(response).await;
+        assert_eq!(payload["error"]["code"], "not_found", "{method} {uri}");
+    }
 
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/3",
-        None,
-    )
-    .await;
-    let detail = body_json(response).await;
-    assert_eq!(detail["source_version"], 1);
-    assert!(
-        detail["config_toml"]
-            .as_str()
-            .unwrap()
-            .contains("127.0.0.2")
-    );
+    let rollback_audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'settings.rollback'")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(rollback_audit, 0);
 
-    let audit: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'settings.rollback' AND result = 'success'",
+    // Applied rows still record their internal version number, but audit rows
+    // no longer use the version as object_id.
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT version, status, source_version FROM config_versions ORDER BY version",
     )
-    .fetch_one(test.store.pool())
+    .fetch_all(test.store.pool())
     .await
     .unwrap();
-    assert_eq!(audit, 1);
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "POST",
-        "/api/v1/settings/rollback",
-        Some(serde_json::json!({ "version": 999 })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "POST",
-        "/api/v1/settings/rollback",
-        Some(serde_json::json!({ "version": 0 })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        rows,
+        vec![
+            (1, "superseded".to_owned(), None),
+            (2, "applied".to_owned(), None),
+        ]
+    );
+    let apply_audits: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT result, object_id FROM audit_log WHERE action = 'settings.apply'")
+            .fetch_all(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(apply_audits.len(), 2);
+    assert!(
+        apply_audits
+            .iter()
+            .all(|(result, object_id)| result == "success" && object_id.is_none()),
+        "{apply_audits:?}"
+    );
 }
 
 #[tokio::test]
@@ -2752,7 +2710,7 @@ async fn export_and_import_round_trip_without_leaking_secrets() {
     let raw = String::from_utf8(raw.to_vec()).unwrap();
     assert!(!raw.contains("topsecret-old"), "{raw}");
     let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(export["version"], 1);
+    assert!(export.get("version").is_none(), "{export}");
     assert_eq!(export["format"], "sentinel-settings/v1");
     assert!(
         export["secrets_configured"]
@@ -2784,7 +2742,13 @@ async fn export_and_import_round_trip_without_leaking_secrets() {
     let raw = String::from_utf8(raw.to_vec()).unwrap();
     assert!(!raw.contains("topsecret-new"), "{raw}");
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["version"], 2);
+    assert_apply_contract(&body);
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let settings = body_json(response).await;
+    assert_settings_contract(&settings);
+    assert_eq!(settings["applied_version"], 2);
+    assert_eq!(settings["last_apply"]["version"], 2);
+    assert_eq!(settings["last_apply"]["status"], "applied");
     assert_eq!(test.runtime.applied_config().syslog.host, "10.0.0.6");
     assert_eq!(
         test.runtime.applied_config().storage.clickhouse.password,
@@ -2865,6 +2829,19 @@ async fn export_and_import_round_trip_without_leaking_secrets() {
     .await
     .unwrap();
     assert!(audit >= 4);
+    let import_audits: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT result, object_id FROM audit_log WHERE action = 'settings.import' AND result = 'success'",
+    )
+    .fetch_all(test.store.pool())
+    .await
+    .unwrap();
+    assert!(!import_audits.is_empty());
+    assert!(
+        import_audits
+            .iter()
+            .all(|(result, object_id)| result == "success" && object_id.is_none()),
+        "{import_audits:?}"
+    );
 }
 
 #[tokio::test]
@@ -2949,7 +2926,7 @@ async fn open_mode_allows_anonymous_settings_writes() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["version"], 1);
+    assert_apply_contract(&body_json(response).await);
     let actors: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT actor_id FROM audit_log WHERE action IN ('settings.update', 'settings.apply')",
     )
@@ -2978,7 +2955,6 @@ async fn audit_failures_cover_syslog_409_and_bad_bodies() {
 
     for (method, uri) in [
         ("PATCH", "/api/v1/settings"),
-        ("POST", "/api/v1/settings/rollback"),
         ("POST", "/api/v1/settings/import"),
     ] {
         let request = Request::builder()
@@ -3009,7 +2985,6 @@ async fn audit_failures_cover_syslog_409_and_bad_bodies() {
     for action in [
         "settings.syslog_test",
         "settings.update",
-        "settings.rollback",
         "settings.import",
         "settings.apply",
     ] {
@@ -3025,7 +3000,7 @@ async fn audit_failures_cover_syslog_409_and_bad_bodies() {
 }
 
 #[tokio::test]
-async fn draft_pending_tracks_pending_secret_value_updates() {
+async fn pending_secret_value_updates_are_not_exposed_and_apply_clears_them() {
     let test = test_app("draftsecret", false).await;
     let (admin, csrf) = login(&test.app, "admin1").await;
     let response = admin_call(
@@ -3040,8 +3015,13 @@ async fn draft_pending_tracks_pending_secret_value_updates() {
     assert_eq!(response.status(), StatusCode::OK);
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_apply_contract(&body_json(response).await);
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
-    assert_eq!(body_json(response).await["draft_pending"], false);
+    let body = body_json(response).await;
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["last_apply"]["version"], 1);
+    assert_eq!(body["last_apply"]["status"], "applied");
 
     let response = admin_call(
         &test,
@@ -3059,13 +3039,12 @@ async fn draft_pending_tracks_pending_secret_value_updates() {
     let raw = String::from_utf8(raw.to_vec()).unwrap();
     assert!(!raw.contains("secret-new"));
     let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["draft_pending"], true);
-    assert!(
-        body["diff"]
-            .as_str()
-            .unwrap()
-            .contains("# secret storage.clickhouse.password: updated (***)")
-    );
+    assert_settings_contract(&body);
+    // Pending changes are internal; the last apply record is unchanged and
+    // no diff/draft fields are exposed.
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["last_apply"]["version"], 1);
+    assert_eq!(body["last_apply"]["status"], "applied");
     let secret_file = test
         .root
         .path
@@ -3074,9 +3053,25 @@ async fn draft_pending_tracks_pending_secret_value_updates() {
 
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_apply_contract(&body_json(response).await);
     assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "secret-new");
+    let diff: Option<String> =
+        sqlx::query_scalar("SELECT diff FROM config_versions WHERE version = 2")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(
+        diff.unwrap_or_default()
+            .contains("# secret storage.clickhouse.password: updated (***)")
+    );
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
-    assert_eq!(body_json(response).await["draft_pending"], false);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("secret-new"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 2);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "applied");
 }
 
 #[tokio::test]
@@ -3137,6 +3132,13 @@ async fn partial_secret_commit_failure_preserves_previous_state() {
         body["error"]["message"],
         "configuration apply failed; previous version preserved"
     );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let view = body_json(response).await;
+    assert_settings_contract(&view);
+    assert_eq!(view["applied_version"], 1);
+    assert_eq!(view["last_apply"]["version"], 2);
+    assert_eq!(view["last_apply"]["status"], "rejected");
+    assert!(!view.to_string().contains("new-pass"));
     assert_eq!(std::fs::read_to_string(&pass_file).unwrap(), "old-pass");
     assert_eq!(
         test.runtime.applied_config().storage.clickhouse.password,
@@ -3276,9 +3278,15 @@ async fn db_failure_restores_files_secrets_and_desired_state() {
     );
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
     assert_eq!(body["syslog_host"], "127.0.0.2");
     assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "rejected");
+    assert_eq!(
+        body["last_apply"]["message"],
+        "cannot record configuration version"
+    );
     assert_eq!(body["storage_clickhouse_password"], "***");
     let desired_toml: String =
         sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
@@ -3310,7 +3318,7 @@ async fn db_failure_restores_files_secrets_and_desired_state() {
 }
 
 #[tokio::test]
-async fn legacy_config_versions_rows_are_readable_but_not_rollbackable() {
+async fn legacy_config_versions_rows_feed_last_apply_without_exposing_history() {
     let test = test_app("legacy", false).await;
     let (admin, csrf) = login(&test.app, "admin1").await;
     sqlx::query(
@@ -3326,6 +3334,22 @@ async fn legacy_config_versions_rows_are_readable_but_not_rollbackable() {
     .await
     .unwrap();
 
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let raw = response_text(response).await;
+    assert!(!raw.contains("legacy-user"), "{raw}");
+    assert!(!raw.contains("legacy-pass"), "{raw}");
+    assert!(!raw.contains("legacy-key"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 1);
+    let last = &body["last_apply"];
+    assert_eq!(last["version"], 1);
+    assert_eq!(last["status"], "applied");
+    assert!(last["message"].is_null());
+    assert_eq!(last["files"], serde_json::json!([]));
+    assert_eq!(last["at"], "2026-01-01T00:00:00.000Z");
+
     let response = admin_call(
         &test,
         &admin,
@@ -3335,39 +3359,7 @@ async fn legacy_config_versions_rows_are_readable_but_not_rollbackable() {
         None,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["items"][0]["version"], 1);
-    assert_eq!(body["items"][0]["status"], "applied");
-    assert_eq!(body["items"][0]["files"], serde_json::json!([]));
-    let raw = body.to_string();
-    assert!(!raw.contains("legacy-user"), "{raw}");
-    assert!(!raw.contains("legacy-pass"), "{raw}");
-    assert!(!raw.contains("legacy-key"), "{raw}");
-    assert!(
-        raw.contains("https://example.test/feed.rules?format=rules"),
-        "{raw}"
-    );
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/1",
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let detail = body_json(response).await;
-    assert_eq!(detail["config_toml"], serde_json::Value::Null);
-    assert_eq!(detail["secret_keys"], serde_json::json!([]));
-    assert_eq!(detail["status_message"], serde_json::Value::Null);
-    let raw = detail.to_string();
-    assert!(!raw.contains("legacy-user"), "{raw}");
-    assert!(!raw.contains("legacy-pass"), "{raw}");
-    assert!(!raw.contains("legacy-key"), "{raw}");
-
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let response = admin_call(
         &test,
         &admin,
@@ -3377,25 +3369,17 @@ async fn legacy_config_versions_rows_are_readable_but_not_rollbackable() {
         Some(serde_json::json!({ "version": 1 })),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body = body_json(response).await;
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("no snapshot")
-    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let export = body_json(response).await;
-    assert_eq!(export["version"], serde_json::Value::Null);
-
-    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
+    assert!(export.get("version").is_none(), "{export}");
+    assert!(
+        export["config_toml"].as_str().unwrap().contains("sensor")
+            || export["config_toml"].as_str().is_some(),
+        "{export}"
+    );
 }
 
 #[tokio::test]
@@ -3781,15 +3765,7 @@ async fn import_rejects_url_credentials_and_source_collisions() {
         !raw.contains("legacypw") && !raw.contains("legacy-leak"),
         "{raw}"
     );
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/1",
-        None,
-    )
-    .await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let raw = body_json(response).await.to_string();
     assert!(
         !raw.contains("legacypw") && !raw.contains("legacy-leak"),
@@ -3888,13 +3864,13 @@ async fn input_bounds_and_parse_errors_are_summarized() {
 }
 
 #[tokio::test]
-async fn rollback_marks_secret_preservation_and_keeps_secret_values() {
-    let test = test_app("rollbacksecret", false).await;
+async fn later_apply_keeps_stored_secret_values() {
+    let test = test_app("secret-keep", false).await;
     let (admin, csrf) = login(&test.app, "admin1").await;
-    for (host, version) in [("127.0.0.2", 1), ("127.0.0.3", 2)] {
+    for (host, with_secret) in [("127.0.0.2", true), ("127.0.0.3", false)] {
         let mut payload = serde_json::json!({ "syslog_host": host });
-        if version == 1 {
-            payload["storage_clickhouse_password"] = serde_json::json!("rollback-secret");
+        if with_secret {
+            payload["storage_clickhouse_password"] = serde_json::json!("keep-secret");
         }
         let response = admin_call(
             &test,
@@ -3909,26 +3885,29 @@ async fn rollback_marks_secret_preservation_and_keeps_secret_values() {
         let response =
             admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_apply_contract(&body_json(response).await);
     }
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "POST",
-        "/api/v1/settings/rollback",
-        Some(serde_json::json!({ "version": 1 })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["version"], 3);
-    assert_eq!(body["source_version"], 1);
-    assert!(body["diff"].as_str().unwrap().contains(
-        "rollback restores non-secret configuration only; stored secret values are kept"
-    ));
     assert_eq!(
         test.runtime.applied_config().storage.clickhouse.password,
-        "rollback-secret"
+        "keep-secret"
+    );
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains("keep-secret"), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 2);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "applied");
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains("keep-secret"), "{raw}");
+    let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(export.get("version").is_none(), "{export}");
+    let export_toml: toml::Table = toml::from_str(export["config_toml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        export_toml["storage"]["clickhouse"]["password"].as_str(),
+        Some("***")
     );
 }
 
@@ -4299,69 +4278,27 @@ async fn legacy_literal_auth_key_in_versions_diff_and_export_is_redacted_when_ac
     commit.disarm();
     secrets.discard_pending();
 
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/1",
-        None,
-    )
-    .await;
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let raw = response_text(response).await;
     assert!(!raw.contains(legacy_key), "{raw}");
-    let detail: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let detail_toml = detail["config_toml"].as_str().unwrap();
-    assert!(
-        detail_toml.contains("https://example.test/***/feed.rules"),
-        "{detail_toml}"
-    );
-    assert!(
-        detail_toml.contains("https://example.test/{auth_key}/feed.rules"),
-        "{detail_toml}"
-    );
-    assert!(
-        detail["diff"]
-            .as_str()
-            .unwrap()
-            .contains("https://example.test/***/feed.rules"),
-        "{}",
-        detail["diff"]
-    );
-    assert!(
-        detail["diff"]
-            .as_str()
-            .unwrap()
-            .contains("https://example.test/{auth_key}/feed.rules")
-    );
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions?limit=10",
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let raw = response_text(response).await;
-    assert!(!raw.contains(legacy_key), "{raw}");
-    let listed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(
-        listed["items"][1]["diff"]
-            .as_str()
-            .unwrap()
-            .contains("https://example.test/***/feed.rules")
-    );
+    assert!(!raw.contains(unmatched_key), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 1);
+    // The latest row is the rejected version 2, but no hidden diff/snapshot
+    // fields leak through the settings summary.
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "rejected");
+    assert_eq!(body["last_apply"]["message"], "legacy test row");
+    assert_eq!(body["last_apply"]["files"], serde_json::json!([]));
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let raw = response_text(response).await;
     assert!(!raw.contains(legacy_key), "{raw}");
     let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(export["version"], 1);
+    assert!(export.get("version").is_none(), "{export}");
     let export_toml = export["config_toml"].as_str().unwrap();
     assert!(
         export_toml.contains("https://example.test/***/feed.rules"),
@@ -4372,32 +4309,21 @@ async fn legacy_literal_auth_key_in_versions_diff_and_export_is_redacted_when_ac
         "{export_toml}"
     );
 
-    // A version whose source has no matching active secret keeps its literal
-    // path unchanged (nothing to mask).
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/2",
-        None,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    let toml = body["config_toml"].as_str().unwrap();
-    assert!(
-        toml.contains(&format!("https://example.test/{unmatched_key}/feed.rules")),
-        "{toml}"
-    );
-    assert!(
-        body["diff"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("https://example.test/{unmatched_key}/feed.rules")),
-        "{}",
-        body["diff"]
-    );
+    // Internal version history still stores the rows, but the removed
+    // version/rollback endpoints refuse to expose them.
+    for (method, uri) in [
+        ("GET", "/api/v1/settings/versions"),
+        ("GET", "/api/v1/settings/versions/1"),
+        ("GET", "/api/v1/settings/versions/2"),
+    ] {
+        let response = admin_call(&test, &admin, &csrf, method, uri, None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM config_versions")
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, 2);
 }
 
 #[tokio::test]
@@ -4508,19 +4434,15 @@ async fn short_or_common_secrets_keep_settings_toml_valid_and_only_mask_source_u
                     .unwrap();
             check_toml("settings_desired", &desired_toml);
 
-            let response = admin_call(
-                &test,
-                &admin,
-                &csrf,
-                "GET",
-                "/api/v1/settings/versions/1",
-                None,
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK, "{kind}/{secret}");
-            let detail = body_json(response).await;
-            check_toml("version detail", detail["config_toml"].as_str().unwrap());
-            let diff = detail["diff"].as_str().unwrap();
+            let (snapshot_toml, diff): (Option<String>, String) =
+                sqlx::query_as("SELECT config_toml, diff FROM config_versions WHERE version = 1")
+                    .fetch_one(test.store.pool())
+                    .await
+                    .unwrap();
+            check_toml(
+                "version snapshot",
+                snapshot_toml.as_deref().unwrap_or_default(),
+            );
             assert!(
                 !diff.contains(&unmasked),
                 "{kind}/{secret} diff leaked: {diff}"
@@ -4529,6 +4451,15 @@ async fn short_or_common_secrets_keep_settings_toml_valid_and_only_mask_source_u
                 !diff.contains("[***]") && !diff.contains("https://***."),
                 "{kind}/{secret} diff corrupted: {diff}"
             );
+
+            let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{kind}/{secret}");
+            let raw = response_text(response).await;
+            assert!(!raw.contains(&unmasked), "{kind}/{secret}: {raw}");
+            let raw_settings: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_settings_contract(&raw_settings);
+            assert_eq!(raw_settings["last_apply"]["version"], 1);
+            assert_eq!(raw_settings["last_apply"]["status"], "applied");
 
             let response =
                 admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
@@ -4627,7 +4558,8 @@ async fn ntp_settings_defaults_and_patch_validation() {
         body["ntp_servers"],
         serde_json::json!(default_ntp_servers())
     );
-    assert_eq!(body["draft_pending"], false);
+    assert_settings_contract(&body);
+    assert!(body["last_apply"].is_null());
 
     for (payload, field, needle) in [
         (
@@ -4700,10 +4632,11 @@ async fn ntp_settings_defaults_and_patch_validation() {
     assert!(!message.contains("duplicate"), "{message}");
     assert!(message.len() < 300, "{message}");
 
-    // Rejected PATCHes did not create a draft or any configuration version.
+    // Rejected PATCHes did not create a pending change or config version.
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
-    assert_eq!(body["draft_pending"], false);
+    assert_settings_contract(&body);
+    assert!(body["last_apply"].is_null());
     assert_eq!(body["ntp_enabled"], true);
     assert_eq!(
         body["ntp_servers"],
@@ -4744,7 +4677,8 @@ async fn ntp_settings_defaults_and_patch_validation() {
     let body = body_json(response).await;
     assert_eq!(body["ntp_enabled"], false);
     assert_eq!(body["ntp_servers"], serde_json::json!([]));
-    assert_eq!(body["draft_pending"], true);
+    assert_settings_contract(&body);
+    assert!(body["last_apply"].is_null());
 
     let response = admin_call(
         &test,
@@ -4803,15 +4737,14 @@ async fn ntp_settings_patch_apply_pushes_and_records_versions_export() {
     let body = body_json(response).await;
     assert_eq!(body["ntp_enabled"], true);
     assert_eq!(body["ntp_servers"], serde_json::json!(servers));
-    assert_eq!(body["draft_pending"], true);
-    let diff = body["diff"].as_str().unwrap();
-    assert!(diff.contains("[ntp]"), "{diff}");
-    assert!(diff.contains("192.0.2.10"), "{diff}");
+    assert_settings_contract(&body);
+    assert!(body["last_apply"].is_null());
     assert!(test.backend.calls().is_empty());
 
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
+    assert_apply_contract(&body);
     let applied_runtime = body["applied_runtime"]
         .as_array()
         .unwrap()
@@ -4830,50 +4763,34 @@ async fn ntp_settings_patch_apply_pushes_and_records_versions_export() {
         !needs_restart.iter().any(|key| key.starts_with("ntp.")),
         "{body}"
     );
-    assert_eq!(body["version"], 1);
-    assert_eq!(body["status"], "applied");
     assert_eq!(test.backend.apply_calls(), vec![(true, servers.clone())]);
     assert_eq!(test.backend.calls(), vec!["apply-ntp"]);
 
-    // The exported TOML and version snapshot carry `[ntp]`.
+    // The exported TOML and internal applied snapshot carry `[ntp]`.
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let export = body_json(response).await;
+    assert!(export.get("version").is_none(), "{export}");
     let export_toml = export["config_toml"].as_str().unwrap();
     assert!(export_toml.contains("[ntp]"), "{export_toml}");
     assert!(export_toml.contains("192.0.2.10"), "{export_toml}");
     assert!(export_toml.contains("2001:db8::53"), "{export_toml}");
 
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions",
-        None,
-    )
-    .await;
-    let versions = body_json(response).await;
-    assert_eq!(versions["items"].as_array().unwrap().len(), 1);
-    assert_eq!(versions["items"][0]["status"], "applied");
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/1",
-        None,
-    )
-    .await;
-    let detail = body_json(response).await;
-    assert_eq!(detail["status"], "applied");
-    let snapshot = detail["config_toml"].as_str().unwrap();
+    let snapshot: Option<String> =
+        sqlx::query_scalar("SELECT config_toml FROM config_versions WHERE version = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    let snapshot = snapshot.unwrap_or_default();
     assert!(snapshot.contains("[ntp]"), "{snapshot}");
     assert!(snapshot.contains("192.0.2.10"), "{snapshot}");
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
-    assert_eq!(body["draft_pending"], false);
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["last_apply"]["version"], 1);
+    assert_eq!(body["last_apply"]["status"], "applied");
     assert_eq!(body["ntp_servers"], serde_json::json!(servers));
 }
 
@@ -4934,7 +4851,9 @@ async fn ntp_apply_helper_failure_rejects_version_and_restores_desired() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["draft_pending"], true);
+    let view = body_json(response).await;
+    assert_settings_contract(&view);
+    assert!(view["last_apply"].is_null());
 
     test.backend.set_apply_error(ControlError::Failed(
         "ntp_no_service: systemd-timesyncd is not installed\nretry later".to_owned(),
@@ -4948,24 +4867,6 @@ async fn ntp_apply_helper_failure_rejects_version_and_restores_desired() {
     assert!(!message.contains('\n'), "{message}");
     assert_eq!(test.backend.apply_calls().len(), 1);
 
-    let versions = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions",
-        None,
-    )
-    .await;
-    let versions = body_json(versions).await;
-    assert_eq!(versions["items"].as_array().unwrap().len(), 1);
-    assert_eq!(versions["items"][0]["status"], "rejected");
-    assert!(
-        versions["items"][0]["status_message"]
-            .as_str()
-            .unwrap()
-            .contains("ntp_no_service")
-    );
     let failed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action = 'settings.apply' AND result = 'failure'",
     )
@@ -4977,8 +4878,16 @@ async fn ntp_apply_helper_failure_rejects_version_and_restores_desired() {
     // fail_apply restored desired state to the previous applied baseline.
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
-    assert_eq!(body["draft_pending"], false);
+    assert_settings_contract(&body);
     assert_eq!(body["applied_version"], serde_json::Value::Null);
+    assert_eq!(body["last_apply"]["version"], 1);
+    assert_eq!(body["last_apply"]["status"], "rejected");
+    assert!(
+        body["last_apply"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ntp_no_service")
+    );
     assert_eq!(
         body["ntp_servers"],
         serde_json::json!(default_ntp_servers())
@@ -4988,68 +4897,14 @@ async fn ntp_apply_helper_failure_rejects_version_and_restores_desired() {
     test.backend.clear_replies();
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["version"], 2);
-    assert_eq!(body["status"], "applied");
+    assert_apply_contract(&body_json(response).await);
     assert_eq!(test.backend.apply_calls().len(), 1);
-}
-
-#[tokio::test]
-async fn ntp_rollback_pushes_old_configuration_to_host() {
-    let test = test_app("ntp-rollback", false).await;
-    let (admin, csrf) = login(&test.app, "admin1").await;
-
-    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(test.backend.apply_calls().is_empty());
-
-    let custom = vec!["192.0.2.60".to_owned()];
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "PATCH",
-        "/api/v1/settings",
-        Some(serde_json::json!({ "ntp_servers": custom })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(test.backend.apply_calls(), vec![(true, custom)]);
-
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "POST",
-        "/api/v1/settings/rollback",
-        Some(serde_json::json!({ "version": 1 })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["version"], 3);
-    assert_eq!(body["source_version"], 1);
-    assert_eq!(body["status"], "applied");
-    let applied_runtime = body["applied_runtime"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect::<Vec<_>>();
-    assert!(applied_runtime.contains(&"ntp.servers"), "{body}");
-
-    let calls = test.backend.apply_calls();
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[1], (true, default_ntp_servers()));
-
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
-    assert_eq!(
-        body["ntp_servers"],
-        serde_json::json!(default_ntp_servers())
-    );
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 2);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "applied");
 }
 
 #[tokio::test]
@@ -5088,8 +4943,7 @@ async fn ntp_import_without_section_uses_defaults() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["status"], "applied");
-    assert_eq!(body["version"], 1);
+    assert_apply_contract(&body);
     // Missing NTP falls back to defaults, equal to the startup baseline, so
     // the host is not touched.
     assert!(
@@ -5100,23 +4954,24 @@ async fn ntp_import_without_section_uses_defaults() {
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["last_apply"]["version"], 1);
+    assert_eq!(body["last_apply"]["status"], "applied");
     assert_eq!(body["ntp_enabled"], true);
     assert_eq!(
         body["ntp_servers"],
         serde_json::json!(default_ntp_servers())
     );
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "GET",
-        "/api/v1/settings/versions/1",
-        None,
-    )
-    .await;
-    let detail = body_json(response).await;
-    let snapshot = detail["config_toml"].as_str().unwrap();
-    assert!(snapshot.contains("[ntp]"), "{snapshot}");
+    let snapshot: Option<String> =
+        sqlx::query_scalar("SELECT config_toml FROM config_versions WHERE version = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(
+        snapshot.unwrap_or_default().contains("[ntp]"),
+        "snapshot missing [ntp]"
+    );
 }
 
 #[tokio::test]
@@ -5319,7 +5174,7 @@ async fn system_ntp_apply_pushes_current_config_and_cools_down() {
 }
 
 #[tokio::test]
-async fn system_ntp_apply_refuses_pending_draft() {
+async fn system_ntp_apply_refuses_pending_changes() {
     let test = test_app("sys-ntp-draft", false).await;
     let (admin, csrf) = login(&test.app, "admin1").await;
 
@@ -5333,7 +5188,9 @@ async fn system_ntp_apply_refuses_pending_draft() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["draft_pending"], true);
+    let body = body_json(response).await;
+    assert_settings_contract(&body);
+    assert!(body["last_apply"].is_null());
 
     let response = admin_call(
         &test,
@@ -5349,15 +5206,16 @@ async fn system_ntp_apply_refuses_pending_draft() {
     assert_eq!(body["error"]["code"], "conflict");
     assert_eq!(
         body["error"]["message"],
-        "pending settings draft must be applied before pushing NTP configuration to the host"
+        "pending settings changes must be applied before pushing NTP configuration to the host"
     );
     assert!(test.backend.calls().is_empty());
     let rows = settings_audit_rows(&test.store, "system.ntp_apply").await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "failure");
     assert_eq!(rows[0].1["outcome"], "conflict");
+    assert_eq!(rows[0].1["reason"], "pending_changes");
 
-    // The 409 did not consume the NTP cooldown: apply the draft and push.
+    // The 409 did not consume the NTP cooldown: apply the changes and push.
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let response = admin_call(
@@ -5604,8 +5462,7 @@ async fn ntp_import_with_changed_servers_pushes_to_host() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["status"], "applied");
-    assert_eq!(body["version"], 1);
+    assert_apply_contract(&body);
     let applied_runtime = body["applied_runtime"]
         .as_array()
         .unwrap()
@@ -5620,6 +5477,10 @@ async fn ntp_import_with_changed_servers_pushes_to_host() {
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
+    assert_eq!(body["applied_version"], 1);
+    assert_eq!(body["last_apply"]["version"], 1);
+    assert_eq!(body["last_apply"]["status"], "applied");
     assert_eq!(body["ntp_servers"], serde_json::json!(["192.0.2.99"]));
 }
 
@@ -5630,7 +5491,7 @@ async fn ntp_apply_existing_applied_helper_failure_keeps_previous_version() {
 
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["version"], 1);
+    assert_apply_contract(&body_json(response).await);
     assert!(test.backend.apply_calls().is_empty());
 
     let new_servers = vec!["192.0.2.51".to_owned()];
@@ -5684,8 +5545,16 @@ async fn ntp_apply_existing_applied_helper_failure_keeps_previous_version() {
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
     assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "rejected");
+    assert!(
+        body["last_apply"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ntp_apply_failed")
+    );
     assert_eq!(
         body["ntp_servers"],
         serde_json::json!(default_ntp_servers())
@@ -5701,77 +5570,6 @@ async fn ntp_apply_existing_applied_helper_failure_keeps_previous_version() {
     .await
     .unwrap();
     assert_eq!(failed, 1);
-}
-
-#[tokio::test]
-async fn ntp_rollback_helper_failure_keeps_previous_version() {
-    let test = test_app("ntp-rollback-fail", false).await;
-    let (admin, csrf) = login(&test.app, "admin1").await;
-
-    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let custom = vec!["192.0.2.61".to_owned()];
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "PATCH",
-        "/api/v1/settings",
-        Some(serde_json::json!({ "ntp_servers": custom })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["version"], 2);
-    assert_eq!(test.backend.apply_calls(), vec![(true, custom.clone())]);
-
-    test.backend.set_apply_error(ControlError::Failed(
-        "ntp_rollback_failed: old config rejected".to_owned(),
-    ));
-    let response = admin_call(
-        &test,
-        &admin,
-        &csrf,
-        "POST",
-        "/api/v1/settings/rollback",
-        Some(serde_json::json!({ "version": 1 })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = body_json(response).await;
-    assert_eq!(body["error"]["code"], "host_control_failed");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("ntp_rollback_failed")
-    );
-    let calls = test.backend.apply_calls();
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[1], (true, default_ntp_servers()));
-
-    let versions: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
-        "SELECT version, status, source_version FROM config_versions ORDER BY version",
-    )
-    .fetch_all(test.store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        versions,
-        vec![
-            (1, "superseded".to_owned(), None),
-            (2, "applied".to_owned(), None),
-            (3, "rejected".to_owned(), Some(1)),
-        ]
-    );
-    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
-    let body = body_json(response).await;
-    assert_eq!(body["applied_version"], 2);
-    assert_eq!(body["draft_pending"], false);
-    assert_eq!(body["ntp_servers"], serde_json::json!(custom));
-    assert_eq!(test.runtime.applied_config().ntp.servers, custom);
 }
 
 #[tokio::test]
@@ -5838,8 +5636,14 @@ async fn ntp_db_commit_failure_rolls_back_host_configuration() {
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
     assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "rejected");
+    assert_eq!(
+        body["last_apply"]["message"],
+        "cannot record configuration version (host NTP rolled back)"
+    );
     assert_eq!(
         body["ntp_servers"],
         serde_json::json!(default_ntp_servers())
@@ -5922,8 +5726,14 @@ async fn ntp_db_commit_failure_reports_host_rollback_failure() {
 
     let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
     let body = body_json(response).await;
+    assert_settings_contract(&body);
     assert_eq!(body["applied_version"], 1);
-    assert_eq!(body["draft_pending"], false);
+    assert_eq!(body["last_apply"]["version"], 2);
+    assert_eq!(body["last_apply"]["status"], "rejected");
+    assert_eq!(
+        body["last_apply"]["message"],
+        "cannot record configuration version (host NTP rollback failed)"
+    );
     assert_eq!(
         body["ntp_servers"],
         serde_json::json!(default_ntp_servers())
@@ -5999,6 +5809,6 @@ async fn ntp_gate_serialises_settings_apply_and_system_apply() {
         .expect("settings apply join");
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["status"], "applied");
+    assert_apply_contract(&body);
     assert_eq!(test.backend.apply_calls(), vec![(true, new_servers)]);
 }

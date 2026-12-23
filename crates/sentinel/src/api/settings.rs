@@ -1,4 +1,4 @@
-//! Configuration summary, desired-state editing, apply/rollback and versions
+//! Configuration summary, desired-state editing, apply and export
 //! (PLAN.md §6.11, §7.4).
 //!
 //! All routes under `/api/v1/settings*` are admin-only (RBAC middleware) and
@@ -11,18 +11,18 @@ use std::collections::HashMap;
 use axum::Extension;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use utoipa::ToSchema;
 
 use crate::auth::{ClientIp, Principal};
 use crate::server::AppState;
 use crate::settings::{
     self, ApplyOutcome, FileDrift, FileHash, SECRET_CLICKHOUSE_PASSWORD, SECRET_MASK,
-    SettingsError, SettingsImportRequest, SettingsPatch, VersionRecord,
+    SettingsError, SettingsImportRequest, SettingsPatch,
 };
 
+use super::ApiError;
 use super::alerts::body_error;
-use super::{ApiError, DEFAULT_LIMIT, parse_limit};
 
 /// One rule source in the settings summary.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
@@ -42,12 +42,12 @@ pub struct SettingsRuleSource {
     pub auth_key_configured: bool,
 }
 
-/// One generated file tracked by the last applied version and its drift.
+/// One generated file tracked by the last applied configuration and its drift.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct SettingsFileState {
     /// Absolute path of the generated file.
     pub path: String,
-    /// SHA-256 recorded when the version was applied.
+    /// SHA-256 recorded when the configuration was applied.
     pub expected_sha256: String,
     /// Current SHA-256 on disk, `null` when the file is missing.
     pub actual_sha256: Option<String>,
@@ -57,7 +57,7 @@ pub struct SettingsFileState {
     pub drift: bool,
 }
 
-/// One generated file hash recorded by an applied version.
+/// One generated file hash recorded by an apply.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct SettingsFileHash {
     /// Absolute path of the generated file.
@@ -66,69 +66,19 @@ pub struct SettingsFileHash {
     pub sha256: String,
 }
 
-/// One configuration version row.
+/// Latest applied, rejected or superseded configuration attempt.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
-pub struct SettingsVersionItem {
-    /// Row UUID.
-    pub id: String,
-    /// Monotonic version number.
+pub struct SettingsLastApply {
+    /// Internal row version number used to verify an apply result.
     pub version: i64,
-    /// `applied`, `superseded` or `rejected`.
+    /// `applied`, `rejected` or `superseded`.
     pub status: String,
-    /// Line diff against the previous applied configuration.
-    pub diff: String,
-    /// Actor user id, when known.
-    pub actor_id: Option<String>,
-    /// Actor username, when known.
-    pub actor_username: Option<String>,
-    /// When the attempt was recorded, RFC 3339.
-    pub created_at: String,
-    /// When the row was last updated, RFC 3339.
-    pub updated_at: String,
     /// Apply summary or rejection reason.
-    pub status_message: Option<String>,
-    /// Version this rollback/import was based on.
-    pub source_version: Option<i64>,
-    /// Generated files written by this version.
+    pub message: Option<String>,
+    /// Generated files written by this attempt.
     pub files: Vec<SettingsFileHash>,
-}
-
-/// `GET /api/v1/settings/versions` response.
-#[derive(Debug, Clone, serde::Serialize, ToSchema)]
-pub struct SettingsVersionListResponse {
-    /// Versions, newest first.
-    pub items: Vec<SettingsVersionItem>,
-}
-
-/// `GET /api/v1/settings/versions/{version}` response.
-#[derive(Debug, Clone, serde::Serialize, ToSchema)]
-pub struct SettingsVersionDetail {
-    /// Row UUID.
-    pub id: String,
-    /// Version number.
-    pub version: i64,
-    /// `applied`, `superseded` or `rejected`.
-    pub status: String,
-    /// Line diff against the previous applied configuration.
-    pub diff: String,
-    /// Actor user id, when known.
-    pub actor_id: Option<String>,
-    /// Actor username, when known.
-    pub actor_username: Option<String>,
-    /// When the attempt was recorded, RFC 3339.
-    pub created_at: String,
-    /// When the row was last updated, RFC 3339.
-    pub updated_at: String,
-    /// Apply summary or rejection reason.
-    pub status_message: Option<String>,
-    /// Version this rollback/import was based on.
-    pub source_version: Option<i64>,
-    /// Generated files written by this version.
-    pub files: Vec<SettingsFileHash>,
-    /// Sanitized non-secret TOML snapshot.
-    pub config_toml: Option<String>,
-    /// Secret keys configured when this version was applied.
-    pub secret_keys: Vec<String>,
+    /// When this attempt was recorded, RFC 3339.
+    pub at: String,
 }
 
 /// `GET /api/v1/settings` response: writable configuration summary.
@@ -258,55 +208,33 @@ pub struct SettingsResponse {
     pub ntp_enabled: bool,
     /// Ordered NTP servers configured for the host.
     pub ntp_servers: Vec<String>,
-    /// Latest applied configuration version.
+    /// Internal applied version number, used to verify save results.
     pub applied_version: Option<i64>,
-    /// Whether the desired state differs from the latest applied version.
-    pub draft_pending: bool,
-    /// Diff between the latest applied snapshot and the desired state.
-    pub diff: String,
     /// Whether any generated file drifted from its applied hash.
     pub drift: bool,
     /// Per-file drift detail.
     pub drift_files: Vec<SettingsFileState>,
     /// Config keys whose applied change needs a process restart.
     pub needs_restart: Vec<String>,
-    /// When the last version was applied, RFC 3339.
-    pub last_applied_at: Option<String>,
+    /// Latest configuration attempt record, if any.
+    pub last_apply: Option<SettingsLastApply>,
 }
 
-/// `POST /api/v1/settings/apply` (and rollback/import) response.
+/// `POST /api/v1/settings/apply` (and `/import`) response.
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct SettingsApplyResponse {
-    /// New version number.
-    pub version: i64,
-    /// `applied`.
-    pub status: String,
-    /// Diff against the previous applied configuration.
-    pub diff: String,
     /// Config keys applied to live runtime components.
     pub applied_runtime: Vec<String>,
     /// Config keys whose change still needs a restart.
     pub needs_restart: Vec<String>,
-    /// Generated files written by this version.
+    /// Generated files written by this apply.
     pub files: Vec<SettingsFileHash>,
-    /// Whether desired still differs from the applied version.
-    pub draft_pending: bool,
     /// Drift state after apply (normally false).
     pub drift: bool,
     /// Per-file drift detail after apply.
     pub drift_files: Vec<SettingsFileState>,
     /// Human readable summary.
     pub message: String,
-    /// Version restored by a rollback; `null` for apply/import.
-    pub source_version: Option<i64>,
-}
-
-/// `POST /api/v1/settings/rollback` body.
-#[derive(Debug, Clone, serde::Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsRollbackRequest {
-    /// Version to restore as desired state and apply as a new version.
-    pub version: i64,
 }
 
 /// `GET /api/v1/settings/export` response.
@@ -316,8 +244,6 @@ pub struct SettingsExportResponse {
     pub format: String,
     /// Export time, RFC 3339.
     pub exported_at: String,
-    /// Applied version whose snapshot was exported, when one exists.
-    pub version: Option<i64>,
     /// Sanitized non-secret TOML configuration.
     pub config_toml: String,
     /// Secret key names that were configured (values are never exported).
@@ -387,53 +313,14 @@ fn file_hashes(files: Vec<FileHash>) -> Vec<SettingsFileHash> {
         .collect()
 }
 
-fn version_item(record: VersionRecord) -> SettingsVersionItem {
-    SettingsVersionItem {
-        id: record.id,
-        version: record.version,
-        status: record.status,
-        diff: record.diff,
-        actor_id: record.actor_id,
-        actor_username: record.actor_username,
-        created_at: record.created_at,
-        updated_at: record.updated_at,
-        status_message: record.status_message,
-        source_version: record.source_version,
-        files: file_hashes(record.files),
-    }
-}
-
-fn version_detail(record: VersionRecord) -> SettingsVersionDetail {
-    SettingsVersionDetail {
-        id: record.id,
-        version: record.version,
-        status: record.status,
-        diff: record.diff,
-        actor_id: record.actor_id,
-        actor_username: record.actor_username,
-        created_at: record.created_at,
-        updated_at: record.updated_at,
-        status_message: record.status_message,
-        source_version: record.source_version,
-        files: file_hashes(record.files),
-        config_toml: record.config_toml,
-        secret_keys: record.secret_keys,
-    }
-}
-
 fn apply_response(outcome: ApplyOutcome) -> SettingsApplyResponse {
     SettingsApplyResponse {
-        version: outcome.version,
-        status: outcome.status,
-        diff: outcome.diff,
         applied_runtime: outcome.applied_runtime,
         needs_restart: outcome.needs_restart,
         files: file_hashes(outcome.files),
-        draft_pending: outcome.draft_pending,
         drift: outcome.drift.drift,
         drift_files: file_states(outcome.drift.files),
         message: outcome.message,
-        source_version: outcome.source_version,
     }
 }
 
@@ -445,7 +332,7 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         .any(|key| key == SECRET_CLICKHOUSE_PASSWORD);
     SettingsResponse {
         editable: true,
-        note: "PATCH / PUT /api/v1/settings 保存草稿，POST /api/v1/settings/apply 应用并生成版本；标为 needs_restart 的项需重启 serve。".to_owned(),
+        note: "PATCH / PUT /api/v1/settings 保存配置更改，POST /api/v1/settings/apply 使更改生效；标为 needs_restart 的项需重启 serve。".to_owned(),
         sensor_id: config.sensor.id.clone(),
         capture_interface: config.capture_interface().to_owned(),
         capture_mode: config.capture.mode.as_str().to_owned(),
@@ -540,12 +427,16 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         ntp_enabled: config.ntp.enabled,
         ntp_servers: config.ntp.servers.clone(),
         applied_version: snapshot.applied_version,
-        draft_pending: snapshot.draft_pending,
-        diff: snapshot.diff,
         drift: snapshot.drift.drift,
         drift_files: file_states(snapshot.drift.files),
         needs_restart: snapshot.needs_restart,
-        last_applied_at: snapshot.last_apply.map(|record| record.updated_at),
+        last_apply: snapshot.last_apply.map(|record| SettingsLastApply {
+            version: record.version,
+            status: record.status,
+            message: record.status_message,
+            files: file_hashes(record.files),
+            at: record.created_at,
+        }),
     }
 }
 
@@ -586,7 +477,7 @@ fn parse_regenerate(params: &HashMap<String, String>) -> Result<bool, ApiError> 
 
 // --- handlers -------------------------------------------------------------
 
-/// Current configuration summary, desired/applied state and drift.
+/// Current configuration summary, desired state and drift.
 #[utoipa::path(
     get,
     path = "/api/v1/settings",
@@ -641,7 +532,7 @@ async fn patch_impl(
     tag = "settings",
     request_body = SettingsPatch,
     responses(
-        (status = 200, description = "Desired state updated (draft, not yet applied)", body = SettingsResponse),
+        (status = 200, description = "Configuration saved; apply with POST /api/v1/settings/apply", body = SettingsResponse),
         (status = 400, description = "Invalid body or configuration value", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Only an admin may change settings", body = super::ErrorResponse),
@@ -665,7 +556,7 @@ pub async fn patch_settings(
     tag = "settings",
     request_body = SettingsPatch,
     responses(
-        (status = 200, description = "Desired state updated (draft, not yet applied)", body = SettingsResponse),
+        (status = 200, description = "Configuration saved; apply with POST /api/v1/settings/apply", body = SettingsResponse),
         (status = 400, description = "Invalid body or configuration value", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Only an admin may change settings", body = super::ErrorResponse),
@@ -682,21 +573,21 @@ pub async fn replace_settings(
     patch_impl(state, principal, ip, payload).await
 }
 
-/// Validate desired state, generate runtime files, record a version and apply.
+/// Validate desired state, generate runtime files and apply it.
 #[utoipa::path(
     post,
     path = "/api/v1/settings/apply",
     tag = "settings",
     params(
-        ("regenerate" = Option<bool>, Query, description = "Regenerate files even when no draft change is pending")
+        ("regenerate" = Option<bool>, Query, description = "Regenerate files even when no configuration change is pending")
     ),
     responses(
         (status = 200, description = "Configuration applied", body = SettingsApplyResponse),
         (status = 400, description = "Invalid parameter or configuration", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Only an admin may apply settings", body = super::ErrorResponse),
-        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse),
-        (status = 503, description = "Applying the NTP configuration on the host failed; previous version preserved", body = super::ErrorResponse)
+        (status = 500, description = "Apply failed; previous configuration preserved", body = super::ErrorResponse),
+        (status = 503, description = "Applying the NTP configuration on the host failed; previous configuration preserved", body = super::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]
@@ -724,162 +615,11 @@ pub async fn apply_settings(
     .await
     {
         Ok(outcome) => {
-            let version = outcome.version.to_string();
-            audit_settings(
-                &state,
-                &principal,
-                &ip,
-                "settings.apply",
-                Some(&version),
-                "success",
-            )
-            .await;
+            audit_settings(&state, &principal, &ip, "settings.apply", None, "success").await;
             Ok(Json(apply_response(outcome)))
         }
         Err(err) => {
             audit_settings(&state, &principal, &ip, "settings.apply", None, "failure").await;
-            Err(map_error(err))
-        }
-    }
-}
-
-/// Recent configuration versions, newest first.
-#[utoipa::path(
-    get,
-    path = "/api/v1/settings/versions",
-    tag = "settings",
-    params(
-        ("limit" = Option<u32>, Query, description = "Page size, 1-500 (default 50)", minimum = 1, maximum = 500)
-    ),
-    responses(
-        (status = 200, description = "Configuration versions", body = SettingsVersionListResponse),
-        (status = 400, description = "Invalid limit", body = super::ErrorResponse),
-        (status = 401, description = "Authentication required", body = super::ErrorResponse),
-        (status = 403, description = "Only an admin may read settings", body = super::ErrorResponse),
-        (status = 500, description = "SQLite query failed", body = super::ErrorResponse)
-    ),
-    security(("session_cookie" = []), ("bearer_token" = []))
-)]
-pub async fn list_settings_versions(
-    State(state): State<AppState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<SettingsVersionListResponse>, ApiError> {
-    let limit = parse_limit(&params, DEFAULT_LIMIT)?;
-    let records = settings::list_versions(state.auth.pool(), &state.config, limit)
-        .await
-        .map_err(map_error)?;
-    Ok(Json(SettingsVersionListResponse {
-        items: records.into_iter().map(version_item).collect(),
-    }))
-}
-
-/// One configuration version with its non-secret snapshot and diff.
-#[utoipa::path(
-    get,
-    path = "/api/v1/settings/versions/{version}",
-    tag = "settings",
-    params(("version" = i64, Path, description = "Version number")),
-    responses(
-        (status = 200, description = "Configuration version", body = SettingsVersionDetail),
-        (status = 400, description = "Version is not a number", body = super::ErrorResponse),
-        (status = 401, description = "Authentication required", body = super::ErrorResponse),
-        (status = 403, description = "Only an admin may read settings", body = super::ErrorResponse),
-        (status = 404, description = "No such version", body = super::ErrorResponse),
-        (status = 500, description = "SQLite query failed", body = super::ErrorResponse)
-    ),
-    security(("session_cookie" = []), ("bearer_token" = []))
-)]
-pub async fn get_settings_version(
-    State(state): State<AppState>,
-    Path(version): Path<String>,
-) -> Result<Json<SettingsVersionDetail>, ApiError> {
-    let version = version
-        .parse::<i64>()
-        .map_err(|_| ApiError::invalid_argument("version", "version must be a positive integer"))?;
-    if version <= 0 {
-        return Err(ApiError::invalid_argument(
-            "version",
-            "version must be a positive integer",
-        ));
-    }
-    let record = settings::get_version(state.auth.pool(), &state.config, version)
-        .await
-        .map_err(map_error)?;
-    Ok(Json(version_detail(record)))
-}
-
-/// Restore desired state from an applied/superseded version and apply it.
-#[utoipa::path(
-    post,
-    path = "/api/v1/settings/rollback",
-    tag = "settings",
-    request_body = SettingsRollbackRequest,
-    responses(
-        (status = 200, description = "Rollback applied as a new version", body = SettingsApplyResponse),
-        (status = 400, description = "Invalid body", body = super::ErrorResponse),
-        (status = 401, description = "Authentication required", body = super::ErrorResponse),
-        (status = 403, description = "Only an admin may roll back settings", body = super::ErrorResponse),
-        (status = 404, description = "No such version", body = super::ErrorResponse),
-        (status = 409, description = "Version is not applied/superseded", body = super::ErrorResponse),
-        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse),
-        (status = 503, description = "Applying the NTP configuration on the host failed; previous version preserved", body = super::ErrorResponse)
-    ),
-    security(("session_cookie" = []), ("bearer_token" = []))
-)]
-pub async fn rollback_settings(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    Extension(ip): Extension<ClientIp>,
-    payload: Result<Json<SettingsRollbackRequest>, JsonRejection>,
-) -> Result<Json<SettingsApplyResponse>, ApiError> {
-    let Json(request) = match payload {
-        Ok(payload) => payload,
-        Err(rejection) => {
-            audit_settings(
-                &state,
-                &principal,
-                &ip,
-                "settings.rollback",
-                None,
-                "failure",
-            )
-            .await;
-            return Err(body_error(rejection));
-        }
-    };
-    let actor = (!principal.user_id.is_empty()).then_some(principal.user_id.as_str());
-    let object_id = request.version.to_string();
-    match settings::rollback(
-        state.auth.pool(),
-        &state.config,
-        &state.settings,
-        actor,
-        request.version,
-    )
-    .await
-    {
-        Ok(outcome) => {
-            audit_settings(
-                &state,
-                &principal,
-                &ip,
-                "settings.rollback",
-                Some(&object_id),
-                "success",
-            )
-            .await;
-            Ok(Json(apply_response(outcome)))
-        }
-        Err(err) => {
-            audit_settings(
-                &state,
-                &principal,
-                &ip,
-                "settings.rollback",
-                Some(&object_id),
-                "failure",
-            )
-            .await;
             Err(map_error(err))
         }
     }
@@ -909,7 +649,6 @@ pub async fn export_settings(
             Ok(Json(SettingsExportResponse {
                 format: export.format,
                 exported_at: export.exported_at,
-                version: export.version,
                 config_toml: export.config_toml,
                 secrets_configured: export.secrets_configured,
             }))
@@ -932,8 +671,8 @@ pub async fn export_settings(
         (status = 400, description = "Invalid TOML, secret key or configuration value", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Only an admin may import settings", body = super::ErrorResponse),
-        (status = 500, description = "Apply failed; previous version preserved", body = super::ErrorResponse),
-        (status = 503, description = "Applying the NTP configuration on the host failed; previous version preserved", body = super::ErrorResponse)
+        (status = 500, description = "Apply failed; previous configuration preserved", body = super::ErrorResponse),
+        (status = 503, description = "Applying the NTP configuration on the host failed; previous configuration preserved", body = super::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
 )]
@@ -961,16 +700,7 @@ pub async fn import_settings(
     .await
     {
         Ok(outcome) => {
-            let version = outcome.version.to_string();
-            audit_settings(
-                &state,
-                &principal,
-                &ip,
-                "settings.import",
-                Some(&version),
-                "success",
-            )
-            .await;
+            audit_settings(&state, &principal, &ip, "settings.import", None, "success").await;
             Ok(Json(apply_response(outcome)))
         }
         Err(err) => {

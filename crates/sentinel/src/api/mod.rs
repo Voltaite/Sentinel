@@ -148,12 +148,6 @@ pub fn router(auth: AuthState) -> Router<AppState> {
                 .put(settings::replace_settings),
         )
         .route("/settings/apply", post(settings::apply_settings))
-        .route("/settings/versions", get(settings::list_settings_versions))
-        .route(
-            "/settings/versions/{version}",
-            get(settings::get_settings_version),
-        )
-        .route("/settings/rollback", post(settings::rollback_settings))
         .route("/settings/export", get(settings::export_settings))
         .route("/settings/import", post(settings::import_settings))
         .route("/settings/syslog/test", post(settings::test_syslog))
@@ -882,9 +876,6 @@ impl Modify for SecurityAddon {
         settings::patch_settings,
         settings::replace_settings,
         settings::apply_settings,
-        settings::list_settings_versions,
-        settings::get_settings_version,
-        settings::rollback_settings,
         settings::export_settings,
         settings::import_settings,
         settings::test_syslog,
@@ -1010,11 +1001,8 @@ impl Modify for SecurityAddon {
         settings::SettingsRuleSource,
         settings::SettingsFileState,
         settings::SettingsFileHash,
-        settings::SettingsVersionItem,
-        settings::SettingsVersionListResponse,
-        settings::SettingsVersionDetail,
+        settings::SettingsLastApply,
         settings::SettingsApplyResponse,
-        settings::SettingsRollbackRequest,
         settings::SettingsExportResponse,
         crate::settings::SettingsPatch,
         crate::settings::SettingsImportRequest,
@@ -1048,7 +1036,7 @@ impl Modify for SecurityAddon {
         (name = "suppressions", description = "Alert suppression rules"),
         (name = "assets", description = "Asset inventory used for enrichment"),
         (name = "audit", description = "Security-relevant actions"),
-        (name = "settings", description = "Configuration desired state, apply, versions, rollback and drift"),
+        (name = "settings", description = "Configuration desired state, apply, import/export and drift"),
         (name = "auth", description = "Local login, sessions and API tokens"),
         (name = "users", description = "Local user administration (admin only)")
     )
@@ -1151,9 +1139,6 @@ mod tests {
             "/api/v1/audit",
             "/api/v1/settings",
             "/api/v1/settings/apply",
-            "/api/v1/settings/versions",
-            "/api/v1/settings/versions/{version}",
-            "/api/v1/settings/rollback",
             "/api/v1/settings/export",
             "/api/v1/settings/import",
             "/api/v1/settings/syslog/test",
