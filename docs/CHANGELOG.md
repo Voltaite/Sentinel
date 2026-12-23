@@ -76,13 +76,12 @@
 
 **测试与门禁**
 
-- Vitest **65 个测试文件 / 864 个用例**全部通过；Playwright E2E **20 个 spec /
-  80 passed**（新增 `save-flow.spec.ts` 8 个用例：入队零写请求、顶栏保存
+- Vitest **66 个测试文件 / 879 个用例**全部通过；Playwright E2E **22 个 spec /
+  92 passed**（新增 `save-flow.spec.ts` 8 个用例：入队零写请求、顶栏保存
   PATCH→apply→按需自动重启 mock→health 恢复、撤销同步、失败保留与重试、跨路由
   定位、退出确认、危险操作入队与保存执行）。
 - 门禁 `scripts/ci.sh web openapi e2e embed` 通过：lint 通过、svelte-check 0
-  errors / 2 条既有 `AlertDrawer.svelte` warning、OpenAPI contract up to date、
-  embed 退出码 0。
+  errors / 0 warnings、OpenAPI contract up to date、embed 退出码 0。
 
 **未迁移与限制**
 
