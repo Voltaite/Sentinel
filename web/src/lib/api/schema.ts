@@ -1348,7 +1348,7 @@ export interface components {
              */
             signature_id: number;
             /**
-             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
              * @example ET Web 应用 Apache Log4j 远程代码执行尝试
              */
             signature_zh?: string | null;
@@ -2787,6 +2787,11 @@ export interface components {
              * @description Suricata signature id.
              */
             signature_id: number;
+            /**
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
             /** @description Source asset name as enriched on the alert. */
             src_asset: string;
             /** @description Source address (IPv4 without the `::ffff:` prefix). */
@@ -2864,6 +2869,11 @@ export interface components {
              * @description Suricata signature id.
              */
             signature_id: number;
+            /**
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
         };
         /** @description One top destination address of an asset profile. */
         ProfileTargetItem: {
@@ -2923,7 +2933,7 @@ export interface components {
             /** @description Rule description (`signature`). */
             signature: string;
             /**
-             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
              * @example ET Web 应用 Apache Log4j 远程代码执行尝试
              */
             signature_zh?: string | null;
@@ -3120,6 +3130,11 @@ export interface components {
              * @description Suricata signature id.
              */
             signature_id: number;
+            /**
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或描述为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
             /** @description Rule source (`et/open`, `local`, ...); empty when unknown. */
             source: string;
             /** @description `active`, `stale` or `no_hits`. */
@@ -4395,7 +4410,7 @@ export interface components {
              */
             signature_id: number;
             /**
-             * @description 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
              * @example ET Web 应用 Apache Log4j 远程代码执行尝试
              */
             signature_zh?: string | null;
@@ -7212,7 +7227,7 @@ export interface operations {
             query?: {
                 /** @description UTC calendar days to include, 1-90 (default 7) */
                 days?: number;
-                /** @description Case-insensitive substring over signature_id, description, category, source or direction (max 256 bytes) */
+                /** @description Case-insensitive substring over signature_id, description, Chinese label, category, source or direction (max 256 bytes) */
                 q?: string;
                 /** @description Exact rule source filter (max 128 bytes) */
                 source?: string;

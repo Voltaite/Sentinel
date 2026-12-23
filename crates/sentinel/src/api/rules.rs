@@ -191,6 +191,9 @@ pub struct RuleEffectivenessItem {
     /// Rule message/description; parsed from the rule text, falling back to
     /// the alert signature text for signatures no longer in the catalog.
     pub description: String,
+    /// 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或描述为空时为 `null`，前端回退英文原值。
+    #[schema(example = "ET Web 应用 Apache Log4j 远程代码执行尝试")]
+    pub signature_zh: Option<String>,
     /// Suricata `classtype`, empty when unknown.
     pub category: String,
     /// Rule source (`et/open`, `local`, ...); empty when unknown.
@@ -1673,6 +1676,7 @@ fn select_effectiveness_rows(
     mut observed: HashMap<u32, ObservedRule>,
     query: &EffectivenessQuery,
     window: &EffectivenessWindow,
+    labels: &crate::labels::SignatureLabels,
 ) -> EffectivenessSelection {
     for item in observed.values_mut() {
         item.clean_texts();
@@ -1681,6 +1685,14 @@ fn select_effectiveness_rows(
     sids.extend(observed.keys().copied());
 
     let q_lower = query.q.as_ref().map(|value| value.to_lowercase());
+    // Queries with non-ASCII text or punctuation (e.g. hyphenated terms) may
+    // need Chinese template labels, whose template regex work is costly. Plain
+    // ASCII queries still consult the exact SQLite label map on an English
+    // miss, which is a cheap HashMap lookup and lets ASCII tokens that only
+    // exist in a Chinese label match.
+    let q_may_need_label = q_lower
+        .as_deref()
+        .is_some_and(|q| q.chars().any(|ch| !ch.is_ascii_alphanumeric()));
     let mut filtered: Vec<EffectivenessRow> = Vec::new();
     let mut total_rules = 0u64;
     let mut active_rules = 0u64;
@@ -1718,17 +1730,29 @@ fn select_effectiveness_rows(
             continue;
         }
         if let Some(q) = &q_lower {
+            let description = effective_description(catalog, &observed, sid);
             let matches = sid.to_string().contains(q)
-                || effective_description(catalog, &observed, sid)
-                    .to_lowercase()
-                    .contains(q)
+                || description.to_lowercase().contains(q)
                 || effective_category(catalog, &observed, sid)
                     .to_lowercase()
                     .contains(q)
                 || effective_source(catalog, &observed, sid)
                     .to_lowercase()
                     .contains(q)
-                || effective_direction(catalog, sid).to_lowercase().contains(q);
+                || effective_direction(catalog, sid).to_lowercase().contains(q)
+                // Labels are checked last, only after every English field
+                // misses. Queries that may contain translated text consult
+                // templates too; plain ASCII queries only use the exact map
+                // (no template regex work).
+                || if q_may_need_label {
+                    labels
+                        .signature_zh(sid, description)
+                        .is_some_and(|zh| zh.to_lowercase().contains(q))
+                } else {
+                    labels
+                        .exact_signature_zh(sid, description)
+                        .is_some_and(|zh| zh.to_lowercase().contains(q))
+                };
             if !matches {
                 continue;
             }
@@ -1823,6 +1847,7 @@ fn select_effectiveness_rows(
 fn assemble_effectiveness_response(
     selection: EffectivenessSelection,
     daily: &HashMap<u32, HashMap<String, u64>>,
+    labels: &crate::labels::SignatureLabels,
 ) -> RuleEffectivenessResponse {
     let EffectivenessSelection {
         window,
@@ -1845,9 +1870,11 @@ fn assemble_effectiveness_response(
                     count: day_map.and_then(|map| map.get(date)).copied().unwrap_or(0),
                 })
                 .collect();
+            let signature_zh = labels.signature_zh(row.signature_id, &row.description);
             RuleEffectivenessItem {
                 signature_id: row.signature_id,
                 description: row.description,
+                signature_zh,
                 category: row.category,
                 source: row.source,
                 enabled: row.enabled,
@@ -1887,7 +1914,7 @@ fn assemble_effectiveness_response(
     tag = "rules",
     params(
         ("days" = Option<u32>, Query, description = "UTC calendar days to include, 1-90 (default 7)", minimum = 1, maximum = 90),
-        ("q" = Option<String>, Query, description = "Case-insensitive substring over signature_id, description, category, source or direction (max 256 bytes)"),
+        ("q" = Option<String>, Query, description = "Case-insensitive substring over signature_id, description, Chinese label, category, source or direction (max 256 bytes)"),
         ("source" = Option<String>, Query, description = "Exact rule source filter (max 128 bytes)"),
         ("status" = Option<String>, Query, description = "Verdict filter: active (>=10 hits), stale (1-9 hits) or no_hits (0 hits)"),
         ("enabled" = Option<bool>, Query, description = "Filter by membership in the current rule catalog (true/false)"),
@@ -1920,18 +1947,27 @@ pub async fn rules_effectiveness(
 
     let selection_query = query.clone();
     let selection_window = window.clone();
+    let selection_labels = Arc::clone(&state.labels);
     let selection = tokio::task::spawn_blocking(move || {
-        select_effectiveness_rows(&catalog, observed, &selection_query, &selection_window)
+        select_effectiveness_rows(
+            &catalog,
+            observed,
+            &selection_query,
+            &selection_window,
+            &selection_labels,
+        )
     })
     .await
     .map_err(|err| ApiError::internal("rule effectiveness merge task failed", &err))?;
 
     let page_sids: Vec<u32> = selection.page.iter().map(|row| row.signature_id).collect();
     let daily = fetch_effectiveness_daily(&state, &query, &window, &page_sids).await?;
-    let response =
-        tokio::task::spawn_blocking(move || assemble_effectiveness_response(selection, &daily))
-            .await
-            .map_err(|err| ApiError::internal("rule effectiveness response task failed", &err))?;
+    let labels = Arc::clone(&state.labels);
+    let response = tokio::task::spawn_blocking(move || {
+        assemble_effectiveness_response(selection, &daily, &labels)
+    })
+    .await
+    .map_err(|err| ApiError::internal("rule effectiveness response task failed", &err))?;
     Ok(Json(response))
 }
 
@@ -2761,6 +2797,7 @@ fn build_status(state: &AppState, status: RuleStatus, rules: u64) -> RuleStatusR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::labels::SignatureLabels;
 
     /// The task slot is process-wide; serialise the tests that mutate it.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -2998,8 +3035,10 @@ mod tests {
         query: &EffectivenessQuery,
         window: &EffectivenessWindow,
     ) -> RuleEffectivenessResponse {
-        let selection = select_effectiveness_rows(catalog, observed.clone(), query, window);
-        assemble_effectiveness_response(selection, daily)
+        let labels = SignatureLabels::empty();
+        let selection =
+            select_effectiveness_rows(catalog, observed.clone(), query, window, &labels);
+        assemble_effectiveness_response(selection, daily, &labels)
     }
 
     fn effectiveness_query(overrides: &[(&str, &str)]) -> EffectivenessQuery {
@@ -3075,6 +3114,7 @@ mod tests {
         assert_eq!(first.description, "alpha");
         assert_eq!(first.category, "trojan");
         assert_eq!(first.source, "et/open");
+        assert!(first.signature_zh.is_none());
         assert_eq!(first.rev, Some(2));
         assert_eq!(first.direction, "to_server");
         assert_eq!(first.window_hits, 12);
@@ -3095,6 +3135,7 @@ mod tests {
         assert_eq!(item.description, "retired rule");
         assert_eq!(item.category, "retired-cat");
         assert_eq!(item.source, "old-source");
+        assert!(item.signature_zh.is_none());
         assert_eq!(item.direction, "");
         assert_eq!(item.verdict, "stale");
 
@@ -3185,6 +3226,169 @@ mod tests {
         assert!(beyond.items.is_empty());
         assert!(!beyond.has_more);
         assert_eq!(beyond.total, 4);
+    }
+
+    #[tokio::test]
+    async fn effectiveness_search_matches_chinese_labels_and_template_translations() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let labels = SignatureLabels::load(store.pool()).await.unwrap();
+        assert_eq!(
+            labels
+                .signature_zh(2013926, "ET INFO HTTP traffic on port 443 (POST)")
+                .as_deref(),
+            Some("ET 信息 443 端口上的 HTTP 通信（POST）")
+        );
+        let now = DateTime::parse_from_rfc3339("2026-12-18T09:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let window = resolve_effectiveness_window(7, now).unwrap();
+        let rule = |description: &str, source: &str| CatalogRule {
+            description: description.to_owned(),
+            category: "test".to_owned(),
+            source: source.to_owned(),
+            rev: Some(1),
+            direction: "to_server".to_owned(),
+        };
+        let catalog = RuleCatalog {
+            rules: HashMap::from([
+                (
+                    2013926,
+                    rule("ET INFO HTTP traffic on port 443 (POST)", "et/open"),
+                ),
+                (
+                    92024574,
+                    rule(
+                        "ThreatFox NetSupportManager RAT botnet C2 traffic \
+                         (ip:port - confidence level: 99%)",
+                        "abuse.ch/threatfox",
+                    ),
+                ),
+                (
+                    92024575,
+                    rule(
+                        "ThreatFox Unknown malware payload delivery \
+                         (url - confidence level: 85%)",
+                        "abuse.ch/threatfox",
+                    ),
+                ),
+            ]),
+        };
+        let observed: HashMap<u32, ObservedRule> = HashMap::new();
+
+        let chinese_seed = select_effectiveness_rows(
+            &catalog,
+            observed.clone(),
+            &effectiveness_query(&[("q", "443 端口上的 HTTP")]),
+            &window,
+            &labels,
+        );
+        assert_eq!(chinese_seed.total, 1);
+        assert_eq!(chinese_seed.page[0].signature_id, 2013926);
+        assert_eq!(chinese_seed.summary.total_rules, 3);
+
+        let english = select_effectiveness_rows(
+            &catalog,
+            observed.clone(),
+            &effectiveness_query(&[("q", "HTTP TRAFFIC ON PORT 443")]),
+            &window,
+            &labels,
+        );
+        assert_eq!(english.total, 1);
+        assert_eq!(english.page[0].signature_id, 2013926);
+
+        // "恶意软件情报" only exists in the generated Chinese template labels.
+        let q = "恶意软件情报";
+        let template_query = effectiveness_query(&[("q", q), ("limit", "1")]);
+        let first_page = select_effectiveness_rows(
+            &catalog,
+            observed.clone(),
+            &template_query,
+            &window,
+            &labels,
+        );
+        assert_eq!(first_page.total, 2);
+        assert_eq!(first_page.page.len(), 1);
+        assert_eq!(first_page.page[0].signature_id, 92024574);
+        assert!(first_page.has_more);
+        let response = assemble_effectiveness_response(first_page, &HashMap::new(), &labels);
+        assert_eq!(
+            response.items[0].signature_zh.as_deref(),
+            Some("恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 99%）")
+        );
+
+        let second_query = effectiveness_query(&[("q", q), ("limit", "1"), ("offset", "1")]);
+        let second_page =
+            select_effectiveness_rows(&catalog, observed.clone(), &second_query, &window, &labels);
+        assert_eq!(second_page.total, 2);
+        assert_eq!(second_page.page.len(), 1);
+        assert_eq!(second_page.page[0].signature_id, 92024575);
+        assert!(!second_page.has_more);
+
+        let beyond_query = effectiveness_query(&[("q", q), ("offset", "2")]);
+        let beyond = select_effectiveness_rows(&catalog, observed, &beyond_query, &window, &labels);
+        assert_eq!(beyond.total, 2);
+        assert!(beyond.page.is_empty());
+    }
+
+    #[tokio::test]
+    async fn effectiveness_search_matches_ascii_tokens_in_exact_labels() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let entry = crate::labels::LabelEntry {
+            signature_id: 2013999,
+            signature: "plain english description".to_owned(),
+            label_zh: "中文标签 专属 Token123".to_owned(),
+        };
+        crate::labels::import_entries(
+            store.pool(),
+            &[entry],
+            true,
+            crate::labels::LabelSource::Import,
+        )
+        .await
+        .unwrap();
+        let labels = SignatureLabels::load(store.pool()).await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-18T09:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let window = resolve_effectiveness_window(7, now).unwrap();
+        let catalog = RuleCatalog {
+            rules: HashMap::from([(
+                2013999,
+                CatalogRule {
+                    description: "plain english description".to_owned(),
+                    category: "test".to_owned(),
+                    source: "local".to_owned(),
+                    rev: Some(1),
+                    direction: "to_server".to_owned(),
+                },
+            )]),
+        };
+
+        for q in ["token123", "TOKEN123"] {
+            let selection = select_effectiveness_rows(
+                &catalog,
+                HashMap::new(),
+                &effectiveness_query(&[("q", q)]),
+                &window,
+                &labels,
+            );
+            assert_eq!(selection.total, 1, "q={q}");
+            assert_eq!(selection.page[0].signature_id, 2013999);
+        }
+        let miss = select_effectiveness_rows(
+            &catalog,
+            HashMap::new(),
+            &effectiveness_query(&[("q", "missingtoken")]),
+            &window,
+            &labels,
+        );
+        assert_eq!(miss.total, 0);
     }
 
     fn stored_rule(sid: u32, rev: Option<i64>, signature: Option<&str>) -> StoredRule {
@@ -3442,7 +3646,13 @@ mod tests {
         let catalog = catalog_fixture();
         let (observed, _daily) = observed_fixture(now);
         let query = effectiveness_query(&[("limit", "2"), ("sensor_id", "sensor-a")]);
-        let selection = select_effectiveness_rows(&catalog, observed, &query, &window);
+        let selection = select_effectiveness_rows(
+            &catalog,
+            observed,
+            &query,
+            &window,
+            &crate::labels::SignatureLabels::empty(),
+        );
         let page_sids: Vec<u32> = selection.page.iter().map(|row| row.signature_id).collect();
         assert_eq!(page_sids, vec![100, 200]);
         let (sql, binds) = build_daily_effectiveness_query(&query, &window, &page_sids);
@@ -3508,7 +3718,13 @@ mod tests {
             .collect();
         let query = effectiveness_query(&[("limit", "50"), ("sort", "hits"), ("order", "desc")]);
         let started = std::time::Instant::now();
-        let selection = select_effectiveness_rows(&catalog, observed, &query, &window);
+        let selection = select_effectiveness_rows(
+            &catalog,
+            observed,
+            &query,
+            &window,
+            &crate::labels::SignatureLabels::empty(),
+        );
         let elapsed = started.elapsed();
         assert_eq!(selection.summary.catalog_rules, 50_000);
         assert_eq!(selection.summary.total_rules, 50_000);
@@ -3521,7 +3737,11 @@ mod tests {
             "50k selection took {elapsed:?}"
         );
         // Assembly only builds daily arrays for the 50 page rows.
-        let response = assemble_effectiveness_response(selection, &HashMap::new());
+        let response = assemble_effectiveness_response(
+            selection,
+            &HashMap::new(),
+            &crate::labels::SignatureLabels::empty(),
+        );
         assert_eq!(response.items.len(), 50);
         assert_eq!(response.items[0].daily.len(), 7);
         assert_eq!(

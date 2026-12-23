@@ -67,3 +67,9 @@
 2010993	ET TROJAN Qakbot Malware Activity	ET 木马 Qakbot 恶意活动
 2010994	ET MALWARE Emotet HTTP Activity	ET 恶意软件 Emotet HTTP 活动
 2010995	ET EXPLOIT VNC Authentication Bypass Attempt	ET 漏洞利用 VNC 认证绕过尝试
+2013926	ET INFO HTTP traffic on port 443 (POST)	ET 信息 443 端口上的 HTTP 通信（POST）
+2035892	ET REMOTE_ACCESS NetSupport Remote Admin Checkin	ET 远程访问 NetSupport 远程管理签入
+2035895	ET REMOTE_ACCESS NetSupport Remote Admin Response	ET 远程访问 NetSupport 远程管理响应
+2031071	ET INFO Microsoft Connection Test	ET 信息 Microsoft 连接测试
+2033355	ET INFO Windows Powershell User-Agent Usage	ET 信息 Windows PowerShell User-Agent 使用
+2071744	ET INFO Observed WindowsPowerShell/5.1 User Agent Usage	ET 信息 检测到 WindowsPowerShell/5.1 User-Agent 使用

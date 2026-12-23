@@ -49,10 +49,14 @@
 		mitreTechniqueLabel,
 		pcapRefStatusLabel,
 		protocolLabel,
+		redactUpstreamNames,
+		sanitizeSignatureText,
 		resolveTriageStatus,
 		ruleDirectionLabel,
 		severityBadge,
 		signatureLabel,
+		signatureOriginal,
+		signatureTitle,
 		statusActionLabel,
 		timelineKindLabel,
 		triageStatusMeta
@@ -625,6 +629,14 @@
 				>
 					{signatureLabel(detail.signature, detail.signature_zh)}
 				</h2>
+				{#if signatureOriginal(detail.signature, detail.signature_zh)}
+					<p
+						data-testid="alert-signature-original"
+						class="mt-0.5 break-words text-[11px] leading-4 text-ink-3"
+					>
+						原文：{signatureOriginal(detail.signature, detail.signature_zh)}
+					</p>
+				{/if}
 				<p class="num mt-0.5 break-all text-[12px] text-ink-3">
 					{detail.sensor_id} · {detail.alert_id}
 				</p>
@@ -972,7 +984,9 @@
 																	{severityBadge(item.severity).label}
 																</span>
 																<span class="min-w-0 flex-1">
-																	<span class="block truncate text-ink"
+																	<span
+																		class="block truncate text-ink"
+																		title={signatureTitle(item.signature, item.signature_zh)}
 																		>{signatureLabel(item.signature, item.signature_zh)}</span
 																	>
 																	<span
@@ -1054,7 +1068,7 @@
 								>
 									{timelineKindLabel(entry.kind)}
 								</span>
-								<span class="min-w-0 flex-1 break-words text-ink-2">{entry.summary}</span>
+								<span class="min-w-0 flex-1 break-words text-ink-2">{entry.kind === 'alert' ? sanitizeSignatureText(entry.summary) : entry.summary}</span>
 							</li>
 						{/each}
 					</ol>
@@ -1354,7 +1368,7 @@
 								{rawEveLoading ? '加载原始告警记录中…' : '查看原始告警记录'}
 							</button>
 							<span class="text-[11px] text-ink-3">
-								仅在点击后加载；常见敏感字段与 URL 凭据已脱敏
+								仅在点击后加载；常见敏感字段、URL 凭据与上游品牌名已脱敏
 							</span>
 						</div>
 						{#if rawEveError}
@@ -1369,7 +1383,7 @@
 								<div class="term-block">
 									<div class="term-bar">原始告警记录</div>
 									<pre
-										class="term-body max-h-64 overflow-auto break-all whitespace-pre-wrap">{rawEve}</pre>
+										class="term-body max-h-64 overflow-auto break-all whitespace-pre-wrap">{redactUpstreamNames(rawEve)}</pre>
 								</div>
 							{:else}
 								<p class="text-[12px] text-ink-3">该告警没有可用的原始告警记录。</p>
@@ -1381,11 +1395,7 @@
 							原始数据
 						</summary>
 						<pre
-							class="panel-sunken mt-2 max-h-64 overflow-auto p-2 font-mono text-[12px] text-ink-2">{JSON.stringify(
-								detail,
-								null,
-								2
-							)}</pre>
+							class="panel-sunken mt-2 max-h-64 overflow-auto p-2 font-mono text-[12px] text-ink-2">{redactUpstreamNames(JSON.stringify(detail, null, 2))}</pre>
 					</details>
 				</details>
 			</section>

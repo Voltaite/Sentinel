@@ -2,9 +2,15 @@
 
 `sentinel` 的告警中文标签由 SQLite 表 `signature_labels` 提供，按
 `(signature_id, signature)` 双键匹配；本目录的 `signature_zh.tsv` 是编译进二进制
-的内置种子（`include_str!`，当前 67 条），首次启动或迁移 SQLite（migration 0005）
-后在表为空且未写过 `seed_imported` 标记时自动导入。部署后的日常维护请用
+的内置种子（`include_str!`，当前 73 条：SENTINEL 3、E2E 5、ET 65），随代码版本号 `SEED_VERSION`（当前 `2`）
+在启动或迁移 SQLite（migration 0005）时自动导入/升级。部署后的日常维护请用
 `sentinel labels` CLI 或直接改 SQLite，不需要重新编译。
+
+除了精确映射行，后端还对固定句式的规则源签名做模板翻译（无需 SQLite 行）：
+ThreatFox（`botnet C2 traffic` / `payload delivery` / `credit card skimming`，
+`ip:port` / `domain` / `url`，家族可缺省）、SSLBL 证书（`C&C` / `MITM` /
+`malware distribution` 或纯家族名）、URLhaus（下载链接编号）、Feodo（online /
+offline 状态）和 IPsum 固定消息。精确表行优先于模板，模板输出不含上游品牌名。
 
 ## TSV 格式
 
@@ -50,9 +56,24 @@ UTF-8，制表符分隔三列；`#` 开头行与空行忽略：
 3. 生效：`serve` 每 15 秒重读全表并热替换映射，改表/删行/`clear` 后 ≤15 秒生效，
    无需重启；读取失败保留旧映射并记录 `cannot reload signature_labels`。
 4. 核对：`sentinel labels list [--json]`。清空务必谨慎：`labels clear` 不可恢复且不
-   自动备份人工翻译，先备份 SQLite；清空后重启不会回灌种子（`seed_imported`
-   标记生效），需显式执行 `sentinel labels import` 恢复默认种子。
+   自动备份人工翻译，先备份 SQLite；清空后同一版本重启不会回灌种子（
+   `seed_imported` 标记等于当前 `SEED_VERSION` 生效），需显式执行
+   `sentinel labels import` 恢复默认种子。
 
-`rules update`/`rules rollback` 不会修改 `signature_labels`；规则更新产生新签名时
-需自行补行，未收录前回退英文。管理员命令与排障见 `docs/ADMIN.md` §2.4 与
-`docs/RUNBOOK.md` §6.4（本 README 不在发布包文档清单内）。
+## 自动升级与优先级
+
+- `signature_label_meta.seed_imported` 保存当前已导入的种子版本（`SEED_VERSION`，
+  当前 `2`）。标记缺失或等于旧版本（如 `1`）时，启动/迁移会在一个事务里导入新版
+  种子：新键插入，已存在且 `source='seed'` 的行更新为新 `label_zh`，同时补写当前
+  版本标记；标记已是当前版本则跳过，因此操作员 `clear` 后重启不会回灌。
+- 种子升级只更新 `source='seed'` 的行，绝不覆盖 `source='manual'` 或
+  `source='import'` 的行，也保留表里其它行。人工改库/导入的译文优先于种子和模板。
+- 规则源模板翻译在查询时生效；`rules update`/`rules rollback` 仍不触碰
+  `signature_labels` 表，规则更新新增的签名未收录时按模板命中或回退英文。
+- 维护注意：只要本 TSV 有增删改，必须递增 `crates/sentinel/src/labels.rs` 的
+  `SEED_VERSION`，否则已部署库不会重新导入。从 TSV 删除旧行**不会**删除库内已存在
+  的旧 `seed` 行（版本化导入只插入/刷新，不做删除）；需要时用
+  `sentinel labels clear --source seed` 后重新导入，或用 `sqlite3` 手工删除。
+
+管理员命令与排障见 `docs/ADMIN.md` §2.4 与 `docs/RUNBOOK.md` §6.4（本 README 不在
+发布包文档清单内）。

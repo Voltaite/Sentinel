@@ -18,6 +18,7 @@
 		buildProfileAlertHref
 	} from '$lib/assets/profile';
 	import { assetTypeLabel, criticalityMeta } from '$lib/assets/model';
+	import { signatureLabel, signatureOriginal, signatureTitle } from '$lib/alerts/format';
 	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
@@ -267,7 +268,17 @@
 								{#each view.topSignatures as row (row.signatureId)}
 									<li class="flex flex-wrap items-start justify-between gap-1 py-1.5 text-[12px]">
 										<div class="min-w-0 flex-1">
-											<p class="break-words text-ink">{row.signature || '（无签名文本）'}</p>
+											<p
+												class="break-words text-ink"
+												title={signatureTitle(row.signature, row.signatureZh)}
+											>
+												{signatureLabel(row.signature, row.signatureZh) || '（无签名文本）'}
+											</p>
+											{#if signatureOriginal(row.signature, row.signatureZh)}
+												<p class="break-words text-[11px] text-ink-3">
+													原文：{signatureOriginal(row.signature, row.signatureZh)}
+												</p>
+											{/if}
 											<p class="break-words text-[11px] text-ink-3">
 												<span class="num">规则编号 {row.signatureId}</span>
 												{#if row.category}· {row.category}{/if}
@@ -358,7 +369,17 @@
 											{alert.sensor_id} · {formatTimestamp(alert.ts)}
 										</span>
 									</div>
-									<p class="break-words text-ink">{alert.signature}</p>
+									<p
+										class="break-words text-ink"
+										title={signatureTitle(alert.signature, alert.signatureZh)}
+									>
+										{signatureLabel(alert.signature, alert.signatureZh)}
+									</p>
+									{#if signatureOriginal(alert.signature, alert.signatureZh)}
+										<p class="break-words text-[11px] text-ink-3">
+											原文：{signatureOriginal(alert.signature, alert.signatureZh)}
+										</p>
+									{/if}
 									<p class="num break-all text-[11px] text-ink-3">
 										{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
 										· {alert.protocolLabel} · {alert.action}

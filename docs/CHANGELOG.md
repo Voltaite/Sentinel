@@ -2,6 +2,16 @@
 
 ## 未发布
 
+### 规则签名中文显示与原文可查（2026-12-23）
+
+- 后端签名中文映射：内置种子 `deploy/labels/signature_zh.tsv` 新增 6 条（共 73 条）；`SEED_VERSION` 升至 `2`，升级/启动时按版本标记在一个事务内 upsert 种子并仅刷新 `source='seed'` 行，保留 `manual`/`import` 行，当前版本跳过（操作员清空后同版本重启不回灌）。新增固定句式模板翻译：ThreatFox（`botnet C2 traffic` / `payload delivery` / `credit card skimming`，`ip:port` / `domain` / `url`，家族可缺省，`Unknown malware` 显示为“未知恶意软件”）、SSLBL 证书（`C&C` / `MITM` / `malware distribution` 或家族名）、URLhaus 下载链接、Feodo C2（`online`/`offline`）与 IPsum 固定消息；精确表行优先于模板，模板输出不含上游品牌名。
+- API 契约：`RuleEffectivenessItem`、`ProfileSignatureItem`、`ProfileRecentAlert` 新增可空 `signature_zh`（精确映射未命中且内置签名模板未匹配，或签名为空/描述为空时为 `null`）；规则有效性 `q` 搜索同时匹配种子映射与模板生成的中文标签（与英文原文/分类/来源/方向一样不区分大小写，过滤/分页/统计口径一致）。同步 `docs/openapi.json` 与 `web/src/lib/api/schema.ts`。
+- 前端显示：告警列表、告警详情、规则有效性、总览与资产画像的规则签名以中文标签为主标题；英文原文（上游品牌名按去痕规范脱敏）可查：告警列表签名单元格的 `title` 同时包含中文与清洗后的英文原文，告警详情抽屉与规则有效性在中文标题下方显示「原文：…」，总览与资产画像保留清洗后的英文原文行或 `title`。未命中模板的签名保留清洗后的英文，不编造翻译；告警列表在未翻译签名下方增加次要信息「中文分类 · 中文规则来源」，已翻译签名不加该行。
+- 客户界面去痕：新增 `sanitizeSignatureText` 与保留换行/缩进的 `redactUpstreamNames`，大小写不敏感地移除/替换上游品牌词（ThreatFox、SSLBL、URLhaus、Feodo Tracker/Feodo、abuse.ch 及 `*.abuse.ch` 域名（含 `https://` 整段 URL）、ET Open、Emerging Threats/`emergingthreats.net`、`emergingthreats`/`feodotracker` 紧凑写法、et/open、Suricata、ClickHouse；IPsum 含小写 `ipsum` 的上下文清洗，仅在引号/空白/逗号/括号或行尾边界替换，并保留普通英文短语 `lorem ipsum`；MaxMind/GeoLite/DB-IP 替换为中性中文），保留 `ET <class>` 前缀与其余英文语义；仅品牌被清空时回退「规则签名」，空签名在 `signatureLabel` 返回空串以保留下游空值占位。告警列表 `aria-label`/`title`、详情抽屉（含“原始数据” JSON 与“原始告警记录” `<pre>` 展示前去痕）、关联告警、规则有效性、总览、驾驶舱、资产画像与时间线告警摘要等客户界面统一走清洗后文本或清洗辅助函数。API 与导出字段仍保留原始 `signature`；规则版本 diff 的完整规则原文保持原样以便审计。
+- 资产画像：`ProfileRecentAlert` 返回 `signature_zh`，前端行结构新增 `signatureZh`，近期告警显示中文主标题 + 清洗后的英文原文（`title` 同时包含两者）。
+- 文档：`docs/USER.md`、`docs/ADMIN.md`、`deploy/labels/README.md`、`docs/UPGRADE.md` 同步种子版本化重导入（种子分类计数 73 条 = SENTINEL 3 / E2E 5 / ET 65；旧库 `seed_imported=1` 首次升级恢复缺失种子行且不动 manual/import）、模板翻译、去痕（含原始数据/原始告警记录展示前）与中文搜索说明及维护注意（TSV 删除旧行不删库内旧 `seed` 行；种子变化须递增 `SEED_VERSION`；迁移 0005 注释因 sqlx 校验和保留不改）。
+- 新增/更新测试：`web/src/lib/alerts/format.test.ts` 覆盖 `sanitizeSignatureText`（5 类品牌、`ET` 不受影响、中性替换、空/仅品牌、域名/`emergingthreats.net`/`emergingthreats`/`feodotracker`/IPsum 大小写与 `lorem ipsum` 上下文边界）、`redactUpstreamNames`（JSON/EVE 去痕保留换行缩进与非品牌内容，含小写 `ipsum` 与整段 URL）、`signatureLabel`/`signatureOriginal`/`signatureTitle` 去痕及空值占位；`web/src/lib/assets/profile.test.ts` 覆盖近期告警 `signatureZh`；Rust 单测覆盖纯 ASCII `q` 经精确标签表命中中文标签中的纯 ASCII 词；E2E `web/e2e/specs/signature-localization.spec.ts` 增加真实 ThreatFox 模板中文与模板未命中带品牌英文告警、展开“原始数据”与加载带品牌 raw JSON 的原始告警记录后 `<pre>` 非空且无禁词断言，以及规则有效性中文搜索。2026-12-23 测试服务器门禁：Rust 工作区测试跳过两条既有环境失败项后全部通过（`sentinel` lib 607 passed / 3 ignored），Vitest 59 个测试文件 / 736 个用例，Playwright 20 个 spec / 75 passed。
+
 ### 总览最近告警与告警详情抽屉重排（2026-12-23）
 
 - 总览「最近告警」改为显示窗口内所有级别的最新最多 10 条告警（不再只限高危），标题与空态文案同步为「最近告警」「窗口内没有告警」；`/api/v1/overview?window=1h|24h|7d` 的 `recent_high` 仍按 `ts` 倒序截断 10 条，新增边界回归测试覆盖早于 24 小时（`now - 2d`）的记录在 1h/24h 被排除、在 7d 计入总数且 10 条上限与排序成立；筛选视图的模块说明与文档用语同步为「最近告警」。
@@ -10,6 +20,7 @@
 - 时间线改为前 5 条预览 + 每次 +20 增量展开，保留可滚动高度与截断提示；关联分组与时间线展开到最后一批、按钮消失时，焦点移到新显示的末行按钮/条目。
 - 抽屉模态焦点与快捷键：新增 `modalFocus`（标题初始焦点、面板内 Tab 循环、Escape 单次关闭），modal 专用可聚焦选择器包含原生 `<summary>` 且共享 `FOCUSABLE_SELECTOR` 保持原样；抽屉打开时页面级快捷键（`/`、`j`/`k`、`Enter`、`a`、`c`）全部屏蔽，仅 `Esc` 关闭抽屉；抽屉内打开的 InfoHint 在焦点位于其触发器/说明内时优先消费第一次 `Esc`（关闭浮层并归还触发器焦点，抽屉保持打开），再按一次才关闭抽屉；关闭抽屉会把焦点归还最初打开它的列表行（经关联行切换告警后关闭也回到列表对应行）。相关行为同步至 `web/DESIGN_SCIFI.md`、`docs/USER.md` 与 `CONTEXT.md`。
 - 测试：`related.test.ts` 覆盖中性 DOM key、自排序 `primarySignature` 联合行为与空态文案；`shortcuts.test.ts` 覆盖抽屉打开时全部页面级快捷键屏蔽；E2E `alert-detail-layout.spec.ts` 新增抽屉内快捷键屏蔽、InfoHint `Esc` 优先级、空关联单处提示、关联行切换后关闭焦点归还、末批展开/时间线焦点、并更新中性选择器与键盘断言；后端 `overview.rs` 增加 24h 窗外边界告警与 7d 上限/排序断言。最终门禁：Vitest 60 个测试文件 / 741 个用例通过，Playwright E2E 20 个 spec / 81 passed，真实 ClickHouse 的 ignored `overview_aggregates_empty_and_populated_windows` 1 passed。
+
 ### 客户主界面文案去开源痕迹（2026-12-21）
 
 - 客户主界面改用功能化中文术语：Suricata→检测引擎、ClickHouse→数据存储（事件上下文用事件存储）、EVE→事件、EVE 延迟→事件延迟、原始 EVE→原始告警记录、spool→缓存/待写入缓存、SID/signature_id→规则编号、signature→规则签名、event_type→事件类型、severity/sev1–sev4/severity=1→严重级别/严重、open 状态→待处理状态、flows→流记录、triage→告警处置/处置、Auth-Key→访问密钥、`sentinel serve`→Sentinel 服务；界面不再主动展示开源组件名与上游情报源实现说明，服务控制确认框中的 Suricata 改为检测引擎、「重载 Suricata 规则」改为「重载检测规则」。

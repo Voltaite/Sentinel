@@ -54,13 +54,123 @@ export function protocolLabel(alert: Pick<AlertItem, 'proto' | 'app_proto'>): st
 	return alert.proto;
 }
 
-/** Prefer the backend Chinese label; fall back to the original signature text. */
+/** Fallback label used when a signature is empty or only upstream brand names. */
+export const FALLBACK_SIGNATURE_LABEL = '规则签名';
+
+// Whole domains go first so `urlhaus.abuse.ch`, `threatfox-api.abuse.ch`, etc.
+// are removed as a unit without leaving orphan dots such as `.abuse.ch`.
+const UPSTREAM_DOMAIN_PATTERNS: ReadonlyArray<RegExp> = [
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*abuse\.ch\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi,
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*emergingthreats\.net\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi
+];
+
+const UPSTREAM_REMOVE_PATTERNS: ReadonlyArray<RegExp> = [
+	/\bemerging[ \t]*threats(?:[ \t]*open)?\b[ \t]*/gi,
+	/\bet[ \t]+open\b[ \t]*/gi,
+	/\bet\/open\b[ \t]*/gi,
+	/\bthreatfox(?:-api)?\b[ \t]*/gi,
+	/\bsslbl(?:-cert|-ja3)?\b[ \t]*/gi,
+	/\burlhaus(?:-api)?\b[ \t]*/gi,
+	/\bfeodo(?:[ \t]*tracker)?\b[ \t]*/gi,
+	/\bsuricata\b[ \t]*/gi,
+	/\bclickhouse\b[ \t]*/gi
+];
+
+// IPsum's rule_source is lowercase `ipsum`, so lowercase must be cleaned too
+// while keeping the ordinary English phrase "lorem ipsum" intact. Only treat
+// `ipsum` as a brand when it is a standalone token followed by a quote,
+// whitespace, comma/brace/bracket or end of text (so URLs such as
+// `/ipsum.txt` stay untouched); a preceding `lorem` protects the phrase.
+const IPSUM_BRAND_PATTERN = /(?:\blorem[ \t]+)?\bipsum\b[ \t]*(?=["'\s,}\]]|$)/gi;
+
+const UPSTREAM_NEUTRAL_PATTERN =
+	/\b(?:maxmind|geolite2?|db-?ip)\b(?:[ \t]+(?:maxmind|geolite2?|db-?ip)\b)*/gi;
+const UPSTREAM_NEUTRAL_REPLACEMENT = '地理位置数据';
+
+/**
+ * Remove upstream brand names from raw text while keeping newlines,
+ * indentation and whitespace intact. Used for JSON/EVE previews where
+ * collapsing whitespace would destroy the tool output.
+ */
+export function redactUpstreamNames(text: string): string {
+	let result = text;
+	for (const pattern of UPSTREAM_DOMAIN_PATTERNS) {
+		result = result.replace(pattern, '');
+	}
+	for (const pattern of UPSTREAM_REMOVE_PATTERNS) {
+		result = result.replace(pattern, '');
+	}
+	result = result.replace(IPSUM_BRAND_PATTERN, (match) =>
+		/^lorem[ \t]+ipsum/i.test(match) ? match : ''
+	);
+	return result.replace(UPSTREAM_NEUTRAL_PATTERN, UPSTREAM_NEUTRAL_REPLACEMENT);
+}
+
+function cleanSignatureText(signature: string | null | undefined): string {
+	let text = redactUpstreamNames(signature ?? '');
+	text = text.replace(/\s+/g, ' ').trim();
+	text = text.replace(/(?:地理位置数据\s+)+地理位置数据/g, UPSTREAM_NEUTRAL_REPLACEMENT);
+	return text.replace(/^[:：\-–—|,;]+\s*/, '').trim();
+}
+
+/**
+ * Strip upstream feed/product brand names from customer-facing signature text.
+ *
+ * Chinese labels come from the backend mapping/templates and never contain
+ * these names; English originals shown before/alongside them are cleaned here
+ * so customer pages and DOM attributes stay debranded. `ET <class>` prefixes
+ * are kept. Blank or brand-only input falls back to a neutral placeholder.
+ */
+export function sanitizeSignatureText(signature: string | null | undefined): string {
+	return cleanSignatureText(signature) || FALLBACK_SIGNATURE_LABEL;
+}
+
+/**
+ * Prefer the backend Chinese label; fall back to the debranded English
+ * signature. A blank signature returns `''` so callers can apply their own
+ * empty placeholder; only brand-only text falls back to the neutral label.
+ */
 export function signatureLabel(
 	signature: string | null | undefined,
 	signatureZh: string | null | undefined
 ): string {
 	if (signatureZh && signatureZh.trim()) return signatureZh;
-	return signature ?? '';
+	const raw = (signature ?? '').trim();
+	if (!raw) return '';
+	return cleanSignatureText(raw) || FALLBACK_SIGNATURE_LABEL;
+}
+
+/** True when the backend returned a non-blank Chinese signature label. */
+export function hasTranslatedSignature(signatureZh: string | null | undefined): boolean {
+	return Boolean(signatureZh && signatureZh.trim());
+}
+
+/**
+ * Debranded original signature text when it differs from the Chinese label;
+ * null when blank, brand-only/placeholder or identical to the Chinese label.
+ */
+export function signatureOriginal(
+	signature: string | null | undefined,
+	signatureZh: string | null | undefined
+): string | null {
+	const raw = (signature ?? '').trim();
+	if (!raw) return null;
+	const original = cleanSignatureText(raw);
+	if (!original || original === FALLBACK_SIGNATURE_LABEL) return null;
+	const zh = (signatureZh ?? '').trim();
+	if (!zh || original === zh) return null;
+	return original;
+}
+
+/** Tooltip text keeping both the Chinese label and the debranded original searchable. */
+export function signatureTitle(
+	signature: string | null | undefined,
+	signatureZh: string | null | undefined
+): string {
+	const label = signatureLabel(signature, signatureZh) || FALLBACK_SIGNATURE_LABEL;
+	const original = signatureOriginal(signature, signatureZh);
+	if (!original) return label;
+	return `${label} · ${original}`;
 }
 
 /** Prefer the backend Chinese category; fall back to the original category text. */

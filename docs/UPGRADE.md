@@ -148,7 +148,8 @@ sudo scripts/rollback.sh \
 ## 7. 数据库迁移策略
 
 - **只做向前兼容迁移**：新增列/表、放宽约束、索引/后台重写可以接受；删除列/表、收紧约束、改变列语义属于破坏性变更，必须在该版本附带降级脚本（或明确要求 `rollback.sh --restore-backup <升级前备份> --force`），并在运行手册说明数据损失范围。
-- 当前 SQLite 迁移为 `0001_init`–`0005_signature_labels`（新增 `0005_signature_labels.sql`，创建 `signature_labels` 与 `signature_label_meta` 表），ClickHouse 仍为 `0001_schema`–`0003_rule_sources_snapshot`。历史例外 `0003_rule_sources_snapshot.sql`（P2 直接重建 `rule_sources`）只对 P1 从未写过的表成立，后续不要照抄。旧二进制不能直接回滚过已应用的 0005 新迁移，默认需按下方说明使用 `--restore-backup`（或确认兼容后显式 `--force-schema`）。
+- 当前 SQLite 迁移为 `0001_init`–`0007_suppressions_window`（`0005_signature_labels` 创建 `signature_labels`/`signature_label_meta`，`0006_audit_details` 增加审计详情，`0007_suppressions_window` 增加抑制窗口），ClickHouse 仍为 `0001_schema`–`0003_rule_sources_snapshot`。历史例外 `0003_rule_sources_snapshot.sql`（P2 直接重建 `rule_sources`）只对 P1 从未写过的表成立，后续不要照抄。旧二进制不能直接回滚过已应用的 0005–0007 新迁移，默认需按下方说明使用 `--restore-backup`（或确认兼容后显式 `--force-schema`）。
+- SQLite 迁移后（`migrate` 或启动）会执行版本化签名中文种子导入：`signature_label_meta.seed_imported` 不等于当前 `SEED_VERSION` 时在一个事务内导入新种子并刷新 `source='seed'` 行（新键插入），**不覆盖也不删除** `source='manual'`/`source='import'` 行；标记已是当前版本则跳过。旧库（`seed_imported=1` 或缺失）首次升级会按内嵌种子回填缺失行并刷新已有 `source='seed'` 行，因此被手工删除的种子行会恢复，`manual`/`import` 行不动（详见 `ADMIN.md` §2.4 与 `deploy/labels/README.md`）。升级部署后新增种子自动生效，无需手工导入；`rules update`/`rules rollback` 不触碰映射表。
 - 二进制回滚默认依赖 schema 向前兼容：旧二进制面对升级后的 schema 应能继续读写（新增列有默认值/可空、表结构不删除）；不满足时必须使用备份恢复模式。sqlx 0.9 对高于编译期迁移版本的 `_sqlx_migrations` 记录可能返回 `VersionMissing`，因此只要升级 metadata 显示应用了新迁移，`rollback.sh` 默认拒绝纯二进制回滚并要求 `--restore-backup`（或显式 `--force-schema` 确认兼容）。
 - 升级/回滚的行数核对对 SQLite 控制面表保持严格（`sessions`/`api_tokens` 过期清理允许减少并记录），对 ClickHouse 事件表只要求表仍存在、schema 版本向前包含；TTL/merge 导致的行数减少（如 `alerts`/`flows`/`sensor_stats` 等在升级窗口内过期合并）记录为允许项，不触发自动回滚。
 - `migrate` 默认顺序 SQLite → ClickHouse；ClickHouse 不可用时默认退出 1（升级脚本据此回滚），但 SQLite 可能已经迁移完成，因此 SQLite 迁移必须幂等且不破坏旧版本读取。

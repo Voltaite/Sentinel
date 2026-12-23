@@ -61,15 +61,19 @@
 	import {
 		alertCountLabel,
 		alertKey,
+		categoryLabel,
 		eventTypeLabel,
 		EVENT_TYPE_LABELS,
+		hasTranslatedSignature,
 		protocolLabel,
 		resolveTriageStatus,
 		severityBadge,
 		signatureLabel,
+		signatureTitle,
 		triageNoticeLabel,
 		triageStatusMeta
 	} from '$lib/alerts/format';
+	import { sourceDisplayName } from '$lib/rules/format';
 	import {
 		isLatestRequest,
 		loadingOnStart,
@@ -1500,7 +1504,7 @@
 						<input
 							type="checkbox"
 							class="chk-input mt-1 h-3.5 w-3.5 shrink-0 accent-primary md:mt-0"
-							aria-label={`选择告警 ${alert.signature}`}
+							aria-label={`选择告警 ${signatureLabel(alert.signature, alert.signature_zh)}`}
 							checked={batchSelected}
 							onchange={(event) =>
 								setBatchSelection(
@@ -1541,14 +1545,31 @@
 							{#if columnPrefs.signature}
 								<div data-column="signature" class="min-w-0">
 									<p
+										data-testid="alert-signature-label"
 										class="break-words text-[13px] leading-[18px] md:truncate {alert.severity === 1 ||
 										alert.severity === 2
 											? 'font-medium text-ink'
 											: 'text-ink'}"
-										title={signatureLabel(alert.signature, alert.signature_zh)}
+										title={signatureTitle(alert.signature, alert.signature_zh)}
 									>
 										{signatureLabel(alert.signature, alert.signature_zh)}
 									</p>
+									{#if !hasTranslatedSignature(alert.signature_zh)}
+										{@const signatureMeta = [
+											categoryLabel(alert.category, alert.category_zh),
+											alert.rule_source ? sourceDisplayName(alert.rule_source) : ''
+										]
+											.filter(Boolean)
+											.join(' · ')}
+										{#if signatureMeta}
+											<p
+												data-testid="alert-signature-meta"
+												class="mt-0.5 break-words text-[11px] leading-4 text-ink-3 md:truncate"
+											>
+												{signatureMeta}
+											</p>
+										{/if}
+									{/if}
 									<p
 										data-testid="alert-mobile-summary"
 										class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3 md:hidden"

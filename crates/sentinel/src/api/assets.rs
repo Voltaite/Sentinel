@@ -132,6 +132,9 @@ pub struct ProfileSignatureItem {
     pub signature_id: u32,
     /// Signature text.
     pub signature: String,
+    /// 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
+    #[schema(example = "ET Web 应用 Apache Log4j 远程代码执行尝试")]
+    pub signature_zh: Option<String>,
     /// Signature category.
     pub category: String,
     /// Lowest severity number (highest priority) seen for the signature.
@@ -185,6 +188,9 @@ pub struct ProfileRecentAlert {
     pub signature_id: u32,
     /// Suricata signature text.
     pub signature: String,
+    /// 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
+    #[schema(example = "ET Web 应用 Apache Log4j 远程代码执行尝试")]
+    pub signature_zh: Option<String>,
     /// Signature category.
     pub category: String,
     /// Rule severity, 1 = high.
@@ -998,6 +1004,7 @@ async fn run_profile(
         .into_iter()
         .map(|row| ProfileSignatureItem {
             signature_id: row.signature_id,
+            signature_zh: state.labels.signature_zh(row.signature_id, &row.signature),
             signature: row.signature,
             category: row.category,
             severity: row.severity,
@@ -1031,6 +1038,7 @@ async fn run_profile(
             proto: row.proto,
             app_proto: row.app_proto,
             signature_id: row.signature_id,
+            signature_zh: state.labels.signature_zh(row.signature_id, &row.signature),
             signature: row.signature,
             category: row.category,
             severity: row.severity,

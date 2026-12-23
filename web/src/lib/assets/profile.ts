@@ -93,6 +93,7 @@ export interface ProfileEventTypeRow {
 export interface ProfileSignatureRow {
 	signatureId: number;
 	signature: string;
+	signatureZh: string | null;
 	category: string;
 	severityLabel: string;
 	severityClass: string;
@@ -100,6 +101,7 @@ export interface ProfileSignatureRow {
 }
 
 export interface ProfileRecentAlertView extends AssetProfileAlert {
+	signatureZh: string | null;
 	severityLabel: string;
 	severityClass: string;
 	eventTypeLabel: string;
@@ -186,6 +188,7 @@ export function buildAssetProfileView(profile: AssetProfile): AssetProfileView {
 		return {
 			signatureId: row.signature_id,
 			signature: row.signature,
+			signatureZh: row.signature_zh ?? null,
 			category: row.category,
 			severityLabel: badge.label,
 			severityClass: badge.className,
@@ -196,6 +199,7 @@ export function buildAssetProfileView(profile: AssetProfile): AssetProfileView {
 		const badge = severityBadge(alert.severity);
 		return {
 			...alert,
+			signatureZh: alert.signature_zh ?? null,
 			severityLabel: badge.label,
 			severityClass: badge.className,
 			eventTypeLabel: eventTypeLabel(alert.event_type),

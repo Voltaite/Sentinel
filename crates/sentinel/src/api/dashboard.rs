@@ -220,7 +220,7 @@ pub struct RecentEvent {
     pub ts: String,
     /// Rule description (`signature`).
     pub signature: String,
-    /// 规则签名的中文标签；未命中映射表或签名为空时为 `null`，前端回退英文原值。
+    /// 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
     #[schema(example = "ET Web 应用 Apache Log4j 远程代码执行尝试")]
     pub signature_zh: Option<String>,
     /// Source address.

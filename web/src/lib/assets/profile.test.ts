@@ -57,6 +57,7 @@ const profile: AssetProfile = {
 			{
 				signature_id: 9001,
 				signature: 'sig one',
+				signature_zh: '规则签名一',
 				category: 'test',
 				severity: 1,
 				count: 2
@@ -64,6 +65,7 @@ const profile: AssetProfile = {
 			{
 				signature_id: 9002,
 				signature: 'sig two',
+				signature_zh: null,
 				category: 'test',
 				severity: 2,
 				count: 1
@@ -90,6 +92,7 @@ const profile: AssetProfile = {
 				app_proto: 'http',
 				signature_id: 9002,
 				signature: 'sig two',
+				signature_zh: '规则签名二',
 				category: 'test',
 				severity: 2,
 				action: 'allowed',
@@ -181,8 +184,17 @@ describe('asset profile view conversion', () => {
 		});
 		expect(view.topSignatures[0]).toMatchObject({
 			signatureId: 9001,
+			signature: 'sig one',
+			signatureZh: '规则签名一',
 			severityLabel: '严重',
 			count: 2
+		});
+		expect(view.topSignatures[1]).toMatchObject({
+			signatureId: 9002,
+			signature: 'sig two',
+			signatureZh: null,
+			severityLabel: '高',
+			count: 1
 		});
 		expect(view.topPorts).toEqual([
 			{ port: 443, count: 2 },
@@ -194,6 +206,8 @@ describe('asset profile view conversion', () => {
 		]);
 		expect(view.recent[0]).toMatchObject({
 			alert_id: '18446744073709551615',
+			signature: 'sig two',
+			signatureZh: '规则签名二',
 			severityLabel: '高',
 			eventTypeLabel: '暴力破解',
 			protocolLabel: 'TCP/http'
@@ -211,6 +225,17 @@ describe('asset profile view conversion', () => {
 		expect(view.retentionLabel).toContain('告警 180 天');
 		expect(view.retentionLabel).toContain('流量 14 天');
 		expect(view.retentionLabel).toContain('DNS/TLS/HTTP 90/90/90 天');
+	});
+
+	it('maps missing recent signature_zh to null', () => {
+		const withoutZh: AssetProfile = {
+			...profile,
+			alerts: {
+				...profile.alerts,
+				recent: [{ ...profile.alerts.recent[0]!, signature_zh: undefined }]
+			}
+		};
+		expect(buildAssetProfileView(withoutZh).recent[0]?.signatureZh).toBeNull();
 	});
 
 	it('handles zero alerts and missing networks honestly', () => {

@@ -207,6 +207,18 @@ async fn effectiveness_aggregates_alerts_and_merges_the_rule_catalog() {
         .unwrap();
     }
 
+    sqlx::query(
+        "INSERT INTO signature_labels (signature_id, signature, label_zh, source) \
+         VALUES (100, 'hundred', '百', 'manual')",
+    )
+    .execute(sqlite.pool())
+    .await
+    .unwrap();
+    let labels = Arc::new(
+        sentinel::labels::SignatureLabels::load(sqlite.pool())
+            .await
+            .unwrap(),
+    );
     let mut config = Config::default();
     config.auth.require_auth = true;
     config.storage.clickhouse = clickhouse.clone();
@@ -221,7 +233,7 @@ async fn effectiveness_aggregates_alerts_and_merges_the_rule_catalog() {
         web: WebSource::Embedded,
         telemetry: Arc::new(Telemetry::new(16)),
         settings,
-        labels: sentinel::labels::SignatureLabels::empty_shared(),
+        labels,
         control: sentinel::service_control::ServiceControl::default(),
     });
     let viewer = login(&app).await;
@@ -314,6 +326,7 @@ async fn effectiveness_aggregates_alerts_and_merges_the_rule_catalog() {
 
     let first = &items[0];
     assert_eq!(first["description"], "hundred");
+    assert_eq!(first["signature_zh"], "百");
     assert_eq!(first["category"], "trojan-activity");
     assert_eq!(first["source"], "et/open");
     assert_eq!(first["enabled"], true);
@@ -472,4 +485,16 @@ async fn effectiveness_aggregates_alerts_and_merges_the_rule_catalog() {
         .collect();
     assert_eq!(ids, vec![100, 200, 300]);
     assert_eq!(body["items"][0]["window_hits"], 1);
+
+    // `q` also matches the Chinese label even when the raw English text does not.
+    let (status, body) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/rules/effectiveness?days=7&q=%E7%99%BE",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["items"][0]["signature_id"], 100);
+    assert_eq!(body["items"][0]["signature_zh"], "百");
 }

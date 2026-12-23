@@ -6,6 +6,8 @@
 		eventTypeLabel,
 		severityBadge,
 		signatureLabel,
+		signatureOriginal,
+		signatureTitle,
 		triageStatusMeta
 	} from '$lib/alerts/format';
 	import { formatHostPort } from '$lib/dashboard/format';
@@ -79,13 +81,13 @@
 								<span class="block text-[11px] text-ink-3 xl:hidden">规则签名</span>
 								<span
 									class="block truncate text-ink"
-									title={signatureLabel(event.signature, event.signature_zh)}
+									title={signatureTitle(event.signature, event.signature_zh)}
 								>
 									{signatureLabel(event.signature, event.signature_zh)}
 								</span>
-								{#if event.signature_zh && event.signature.trim()}
+								{#if signatureOriginal(event.signature, event.signature_zh)}
 									<span class="block truncate text-[11px] text-ink-3">
-										{event.signature}
+										{signatureOriginal(event.signature, event.signature_zh)}
 									</span>
 								{/if}
 							</span>

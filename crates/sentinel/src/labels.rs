@@ -11,21 +11,27 @@
 //!
 //! The seed file [`SEED_TSV`] is embedded in the binary
 //! (`deploy/labels/signature_zh.tsv`). [`ensure_seed_imported`] runs right
-//! after SQLite migrations: if the marker table has no `seed_imported` row
-//! and `signature_labels` is empty, the seed is imported and the marker is
-//! written. The marker keeps the seed from coming back after an operator
-//! clears the table.
+//! after SQLite migrations and compares the `seed_imported` marker with
+//! [`SEED_VERSION`]: a missing or older marker imports the current seed
+//! (inserting new rows and refreshing existing `seed` rows, never touching
+//! `manual`/`import` rows) and writes the version. Once the marker equals the
+//! current version, an operator `clear` is not undone by a restart.
+//!
+//! Signatures produced by fixed rule templates (ThreatFox, SSLBL, URLhaus,
+//! Feodo, IPsum) are translated at lookup time by [`translate_signature`]
+//! when the exact SQLite pair misses.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwap;
+use regex::Regex;
 use serde::Serialize;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
@@ -44,7 +50,17 @@ pub const MAX_IMPORT_LINES: usize = 10_000;
 
 /// Marker key written to `signature_label_meta` once the seed step ran.
 pub const SEED_MARKER_KEY: &str = "seed_imported";
-const SEED_MARKER_VALUE: &str = "1";
+/// Current embedded seed revision. Bump this whenever `SEED_TSV` changes so
+/// upgraded databases re-import new rows and refresh still-seed rows; existing
+/// `manual`/`import` rows are never overwritten.
+///
+/// The marker stores this version string, not a boolean. Older databases may
+/// still hold the legacy value `"1"` from migration 0005's original comment;
+/// any value other than the current version is treated as needing an upgrade.
+/// Migration 0005's file is intentionally left byte-for-byte unchanged because
+/// sqlx checksums migration files (comments included) against
+/// `_sqlx_migrations`.
+pub const SEED_VERSION: &str = "2";
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
 /// Where a `signature_labels` row came from.
@@ -279,13 +295,48 @@ pub async fn import_entries(
     })
 }
 
-/// Import the embedded seed when the database has never run the seed step.
+/// Insert new seed rows and refresh existing `source='seed'` rows in one
+/// transaction. Rows owned by an operator (`manual`/`import`) are left
+/// untouched, and unchanged seed rows are not counted as changed.
+async fn upsert_seed_entries(
+    tx: &mut Transaction<'_, Sqlite>,
+    entries: &[LabelEntry],
+) -> Result<u64> {
+    let mut changed = 0u64;
+    for entry in entries {
+        let result = sqlx::query(
+            "INSERT INTO signature_labels \
+             (signature_id, signature, label_zh, source) VALUES (?, ?, ?, ?) \
+             ON CONFLICT (signature_id, signature) DO UPDATE SET \
+             label_zh = excluded.label_zh, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE signature_labels.source = 'seed' \
+             AND signature_labels.label_zh <> excluded.label_zh",
+        )
+        .bind(entry.signature_id)
+        .bind(&entry.signature)
+        .bind(&entry.label_zh)
+        .bind(LabelSource::Seed.as_str())
+        .execute(&mut **tx)
+        .await
+        .context("cannot upsert signature_labels seed row")?;
+        changed += result.rows_affected();
+    }
+    Ok(changed)
+}
+
+/// Import the embedded seed unless `seed_imported` already holds
+/// [`SEED_VERSION`].
 ///
 /// Called by [`crate::store::SqliteStore::migrate`] after migrations. When the
-/// `seed_imported` marker is absent and `signature_labels` is empty, the seed
-/// is imported with source `seed`; when the marker is absent but the table
-/// already holds rows (for example an upgraded database), only the marker is
-/// written. Either way a later `clear` is not undone by a restart.
+/// marker is missing or records an older seed version, new seed entries are
+/// inserted, existing `source='seed'` entries are refreshed to the current
+/// label, and all other rows (including `manual`/`import` rows) are kept; the
+/// marker is then updated to [`SEED_VERSION`]. Everything happens in one
+/// transaction. Once the marker matches the current version, an operator
+/// `clear` is not undone by a restart.
+///
+/// Returns `true` when at least one seed row was inserted or updated.
 ///
 /// # Errors
 ///
@@ -298,28 +349,17 @@ pub async fn ensure_seed_imported(pool: &SqlitePool) -> Result<bool> {
             .fetch_optional(pool)
             .await
             .context("cannot read signature_label_meta")?;
-    if existing.is_some() {
+    if existing.as_deref() == Some(SEED_VERSION) {
         return Ok(false);
     }
 
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM signature_labels")
-        .fetch_one(pool)
+    let entries = parse_tsv(SEED_TSV)
+        .map_err(|message| anyhow!("embedded signature label seed is invalid: {message}"))?;
+    let mut tx = pool
+        .begin()
         .await
-        .context("cannot count signature_labels rows")?;
-    let imported = if count == 0 {
-        let entries = parse_tsv(SEED_TSV)
-            .map_err(|message| anyhow!("embedded signature label seed is invalid: {message}"))?;
-        let stats = import_entries(pool, &entries, false, LabelSource::Seed).await?;
-        info!(
-            target: "sentinel::labels",
-            "imported {} embedded signature labels ({} rows written)",
-            stats.total, stats.changed
-        );
-        true
-    } else {
-        false
-    };
-
+        .context("cannot begin signature_labels seed transaction")?;
+    let changed = upsert_seed_entries(&mut tx, &entries).await?;
     sqlx::query(
         "INSERT INTO signature_label_meta (key, value, updated_at) \
          VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
@@ -327,11 +367,22 @@ pub async fn ensure_seed_imported(pool: &SqlitePool) -> Result<bool> {
          updated_at = excluded.updated_at",
     )
     .bind(SEED_MARKER_KEY)
-    .bind(SEED_MARKER_VALUE)
-    .execute(pool)
+    .bind(SEED_VERSION)
+    .execute(&mut *tx)
     .await
     .context("cannot write signature_label_meta marker")?;
-    Ok(imported)
+    tx.commit()
+        .await
+        .context("cannot commit signature_labels seed transaction")?;
+    if changed > 0 {
+        info!(
+            target: "sentinel::labels",
+            "imported embedded signature labels version {SEED_VERSION} \
+             ({} entries, {changed} rows written)",
+            entries.len()
+        );
+    }
+    Ok(changed > 0)
 }
 
 /// Read every label row.
@@ -418,6 +469,128 @@ async fn load_map(pool: &SqlitePool) -> Result<HashMap<(i64, String), String>> {
     Ok(map)
 }
 
+static THREATFOX_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^ThreatFox (?:(.+?) )?(botnet C2 traffic|payload delivery|credit card skimming) \((ip:port|domain|url) - confidence level: (\d{1,3})%\)$",
+    )
+    .expect("ThreatFox signature template regex")
+});
+static SSLBL_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^SSLBL: Malicious SSL certificate detected \((.+)\)$")
+        .expect("SSLBL signature template regex")
+});
+static URLHAUS_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^URLhaus Known malware download URL detected \((\d+)\)$")
+        .expect("URLhaus signature template regex")
+});
+static FEODO_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Feodo Tracker C2 (\S+) \((online|offline)\) (.+)$")
+        .expect("Feodo signature template regex")
+});
+
+fn strip_ascii_suffix<'a>(content: &'a str, lower: &str, suffix: &str) -> Option<&'a str> {
+    if lower.ends_with(suffix) {
+        Some(&content[..content.len() - suffix.len()])
+    } else {
+        None
+    }
+}
+
+/// Translate a signature that follows one of the fixed feed rule templates.
+///
+/// Returns `None` for signatures that do not match a known template; callers
+/// fall back to the original English signature. The output never contains the
+/// upstream feed brand names (`ThreatFox`, `SSLBL`, `URLhaus`, `Feodo`,
+/// `IPsum`) and keeps only technical family names and indicator types.
+#[must_use]
+pub fn translate_signature(signature: &str) -> Option<String> {
+    if signature == "IPsum listed scanner or abusive host" {
+        return Some("IP 情报：已知扫描或滥用主机".to_owned());
+    }
+
+    if let Some(caps) = THREATFOX_SIGNATURE.captures(signature) {
+        let family = caps
+            .get(1)
+            .map(|value| value.as_str())
+            .filter(|value| !value.is_empty());
+        let action = match caps.get(2)?.as_str() {
+            "botnet C2 traffic" => "僵尸网络 C2 通信",
+            "payload delivery" => "载荷投递",
+            "credit card skimming" => "信用卡盗刷",
+            _ => return None,
+        };
+        let ioc = match caps.get(3)?.as_str() {
+            "ip:port" => "IP:端口",
+            "domain" => "域名",
+            "url" => "URL",
+            _ => return None,
+        };
+        let confidence = caps.get(4)?.as_str();
+        return Some(match family {
+            Some(family) if family.eq_ignore_ascii_case("Unknown malware") => {
+                format!("恶意软件情报：未知恶意软件{action}（{ioc}，置信度 {confidence}%）")
+            }
+            Some(family) => {
+                format!("恶意软件情报：{family} {action}（{ioc}，置信度 {confidence}%）")
+            }
+            None => format!("恶意软件情报：{action}（{ioc}，置信度 {confidence}%）"),
+        });
+    }
+
+    if let Some(caps) = SSLBL_SIGNATURE.captures(signature) {
+        let content = caps.get(1)?.as_str();
+        let lower = content.to_ascii_lowercase();
+        let translated = if let Some(base) = strip_ascii_suffix(content, &lower, " c&c") {
+            if base.is_empty() {
+                "命令与控制".to_owned()
+            } else {
+                format!("{base} 命令与控制")
+            }
+        } else if let Some(base) = strip_ascii_suffix(content, &lower, " mitm") {
+            if base.is_empty() {
+                "中间人攻击".to_owned()
+            } else {
+                format!("{base} 中间人攻击")
+            }
+        } else if let Some(base) = strip_ascii_suffix(content, &lower, " malware distribution") {
+            if base.is_empty() {
+                "恶意软件分发".to_owned()
+            } else {
+                format!("{base} 恶意软件分发")
+            }
+        } else if lower == "malware distribution" {
+            "恶意软件分发".to_owned()
+        } else if lower == "c&c" {
+            "命令与控制".to_owned()
+        } else if lower == "mitm" {
+            "中间人攻击".to_owned()
+        } else {
+            content.to_owned()
+        };
+        return Some(format!("恶意 SSL 证书：{translated}"));
+    }
+
+    if let Some(caps) = URLHAUS_SIGNATURE.captures(signature) {
+        let id = caps.get(1)?.as_str();
+        return Some(format!("已知恶意软件下载链接（编号 {id}）"));
+    }
+
+    if let Some(caps) = FEODO_SIGNATURE.captures(signature) {
+        let ip = caps.get(1)?.as_str();
+        let status = match caps.get(2)?.as_str() {
+            "online" => "在线",
+            "offline" => "离线",
+            _ => return None,
+        };
+        let malware = caps.get(3)?.as_str();
+        return Some(format!(
+            "恶意软件情报：C2 服务器 {ip}（{status}，{malware}）"
+        ));
+    }
+
+    None
+}
+
 /// In-memory signature label cache, hot-swappable through `ArcSwap`.
 #[derive(Debug)]
 pub struct SignatureLabels {
@@ -494,16 +667,28 @@ impl SignatureLabels {
         self.map.load().is_empty()
     }
 
-    /// Look up the Chinese label by the exact `(signature_id, signature)` key.
+    /// Look up the Chinese label strictly from the SQLite map by the exact
+    /// `(signature_id, signature)` key, without the fixed-template fallback.
     ///
-    /// An empty signature always misses.
+    /// Kept separate for search paths that must stay cheap for many rows
+    /// (no template regex work). An empty signature always misses.
     #[must_use]
-    pub fn signature_zh(&self, signature_id: u32, signature: &str) -> Option<String> {
+    pub fn exact_signature_zh(&self, signature_id: u32, signature: &str) -> Option<String> {
         if signature.is_empty() {
             return None;
         }
         let key = (i64::from(signature_id), signature.to_owned());
         self.map.load().get(&key).cloned()
+    }
+
+    /// Look up the Chinese label by the exact `(signature_id, signature)` key,
+    /// falling back to [`translate_signature`] for fixed feed rule templates.
+    ///
+    /// An empty signature always misses.
+    #[must_use]
+    pub fn signature_zh(&self, signature_id: u32, signature: &str) -> Option<String> {
+        self.exact_signature_zh(signature_id, signature)
+            .or_else(|| translate_signature(signature))
     }
 }
 
@@ -552,5 +737,156 @@ pub async fn shutdown_refresh_loop(mut task: tokio::task::JoinHandle<()>) {
             task.abort();
             let _ = task.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_threatfox_template_variants() {
+        for (signature, expected) in [
+            (
+                "ThreatFox NetSupportManager RAT botnet C2 traffic \
+                 (ip:port - confidence level: 99%)",
+                "恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 99%）",
+            ),
+            (
+                "ThreatFox botnet C2 traffic (domain - confidence level: 100%)",
+                "恶意软件情报：僵尸网络 C2 通信（域名，置信度 100%）",
+            ),
+            (
+                "ThreatFox Unknown malware payload delivery \
+                 (url - confidence level: 85%)",
+                "恶意软件情报：未知恶意软件载荷投递（URL，置信度 85%）",
+            ),
+            (
+                "ThreatFox Loki (Mythic) botnet C2 traffic \
+                 (ip:port - confidence level: 75%)",
+                "恶意软件情报：Loki (Mythic) 僵尸网络 C2 通信（IP:端口，置信度 75%）",
+            ),
+            (
+                "ThreatFox credit card skimming (domain - confidence level: 100%)",
+                "恶意软件情报：信用卡盗刷（域名，置信度 100%）",
+            ),
+            (
+                "ThreatFox Hermes (Stealer) credit card skimming \
+                 (url - confidence level: 80%)",
+                "恶意软件情报：Hermes (Stealer) 信用卡盗刷（URL，置信度 80%）",
+            ),
+        ] {
+            assert_eq!(
+                translate_signature(signature).as_deref(),
+                Some(expected),
+                "{signature}"
+            );
+        }
+    }
+
+    #[test]
+    fn translates_sslbl_template_variants() {
+        for (signature, expected) in [
+            (
+                "SSLBL: Malicious SSL certificate detected (Amadey C&C)",
+                "恶意 SSL 证书：Amadey 命令与控制",
+            ),
+            (
+                "SSLBL: Malicious SSL certificate detected (Vawtrak MITM)",
+                "恶意 SSL 证书：Vawtrak 中间人攻击",
+            ),
+            (
+                "SSLBL: Malicious SSL certificate detected \
+                 (NetSupport RAT malware distribution)",
+                "恶意 SSL 证书：NetSupport RAT 恶意软件分发",
+            ),
+            (
+                "SSLBL: Malicious SSL certificate detected (Malware distribution)",
+                "恶意 SSL 证书：恶意软件分发",
+            ),
+            (
+                "SSLBL: Malicious SSL certificate detected (QuasarRAT)",
+                "恶意 SSL 证书：QuasarRAT",
+            ),
+            (
+                "SSLBL: Malicious SSL certificate detected (Sinkhole)",
+                "恶意 SSL 证书：Sinkhole",
+            ),
+            (
+                "SSLBL: Malicious SSL certificate detected (FIN7)",
+                "恶意 SSL 证书：FIN7",
+            ),
+        ] {
+            assert_eq!(
+                translate_signature(signature).as_deref(),
+                Some(expected),
+                "{signature}"
+            );
+        }
+    }
+
+    #[test]
+    fn translates_urlhaus_feodo_and_ipsum_templates() {
+        assert_eq!(
+            translate_signature("URLhaus Known malware download URL detected (1234567)").as_deref(),
+            Some("已知恶意软件下载链接（编号 1234567）")
+        );
+        assert_eq!(
+            translate_signature("Feodo Tracker C2 203.0.113.9 (online) Dridex").as_deref(),
+            Some("恶意软件情报：C2 服务器 203.0.113.9（在线，Dridex）")
+        );
+        assert_eq!(
+            translate_signature("Feodo Tracker C2 203.0.113.9 (offline) Qakbot").as_deref(),
+            Some("恶意软件情报：C2 服务器 203.0.113.9（离线，Qakbot）")
+        );
+        assert_eq!(
+            translate_signature("IPsum listed scanner or abusive host").as_deref(),
+            Some("IP 情报：已知扫描或滥用主机")
+        );
+        // Unknown status stays untranslated so the frontend falls back to English.
+        assert_eq!(
+            translate_signature("Feodo Tracker C2 203.0.113.9 (pending) Dridex"),
+            None
+        );
+    }
+
+    #[test]
+    fn unmatched_signatures_return_none() {
+        for signature in [
+            "ET SCAN Potential SSH Scan",
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "ThreatFox botnet C2 traffic (asn - confidence level: 100%)",
+            "ThreatFox unknown action (domain - confidence level: 100%)",
+            "SSLBL: Malicious SSL certificate detected (",
+            "URLhaus Known malware download URL detected ()",
+            "Feodo Tracker C2 203.0.113.9 (online)",
+            "IPsum listed scanner or abusive host extra",
+            "",
+        ] {
+            assert_eq!(translate_signature(signature), None, "{signature}");
+        }
+    }
+
+    #[test]
+    fn signature_zh_falls_back_to_templates_on_miss() {
+        let labels = SignatureLabels::empty();
+        assert_eq!(
+            labels
+                .signature_zh(
+                    92024574,
+                    "ThreatFox Malware botnet C2 traffic (domain - confidence level: 100%)",
+                )
+                .as_deref(),
+            Some("恶意软件情报：Malware 僵尸网络 C2 通信（域名，置信度 100%）")
+        );
+        assert_eq!(
+            labels.exact_signature_zh(
+                92024574,
+                "ThreatFox Malware botnet C2 traffic (domain - confidence level: 100%)",
+            ),
+            None
+        );
+        assert_eq!(labels.signature_zh(1234, "no such signature"), None);
+        assert_eq!(labels.signature_zh(1234, ""), None);
     }
 }
