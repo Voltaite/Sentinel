@@ -73,7 +73,7 @@ export function eventNameValue(
 	if (kind === 'tls') {
 		return {
 			label: 'SNI',
-			value: item.sni ?? '—',
+			value: item.sni || '—',
 			detail: [
 				item.tls_version,
 				item.ja4 ? `JA4 ${item.ja4}` : item.ja3 ? `JA3 ${item.ja3}` : ''

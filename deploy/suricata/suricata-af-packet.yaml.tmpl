@@ -44,6 +44,15 @@ stats:
   enabled: yes
   interval: {{stats_interval}}
 
+# `extended: yes` on the EVE `tls` type adds SNI/version/fingerprint/serial/
+# validity; JA3/JA3S/JA4 also need the TLS app-layer fingerprint options below.
+app-layer:
+  protocols:
+    tls:
+      enabled: yes
+      ja3-fingerprints: yes
+      ja4-fingerprints: yes
+
 af-packet:
   - interface: {{interface}}
     threads: {{threads}}
@@ -73,7 +82,8 @@ outputs:
         - flow
         - http
         - dns
-        - tls
+        - tls:
+            extended: yes
         - anomaly
         - stats
 

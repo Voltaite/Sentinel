@@ -1036,6 +1036,13 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   memcap 在 Suricata 配置/日志查看；慢查询用日志与 CH 监控。
 - **后续阶段**：如 Plan 要求带宽/memcap 指标，再映射到 `sensor_stats` 与页面。
 
+- **TLS 扩展字段依赖配置**：裸 `- tls` 仍输出基础证书字段（`subject`/`issuerdn`/
+  `subjectaltname`，无证书流为 `tls:{}`），但 SNI/version/fingerprint/serial/
+  notbefore/notafter 需 `extended: yes`，JA3/JA3S/JA4 还需顶层
+  `app-layer.protocols.tls` 的 `ja3-fingerprints: yes`/`ja4-fingerprints: yes`；
+  SAN 不依赖 `extended` 或指纹开关。旧版渲染配置可能缺少这些开关；模板已补齐，
+  已有部署需要重新 render/apply Suricata 配置并重启 Suricata 后生效，历史数据不回填。
+
 ### 6.2 规则/资产/通知的已知限制（限制）
 
 - 规则源失败第三次告警内存去重（重启重复发）；规则 `flock` 需本地文件系统；

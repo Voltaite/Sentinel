@@ -4082,3 +4082,17 @@
 - **已知限制**：E2E 的真实重启与真实 NTP 主机下发用路由 mock（避免触发宿主机 root helper，NTP apply 不在真实后端执行）；内存队列刷新/关闭丢失、`beforeunload` 不保证弹窗；重启超时约 150 秒且服务优雅停止可能更久；基线完全不可用时结果未知核对保守重试可能多生成一个版本（不会误判成功）；健康探测/重启检查期间设置页控件锁定；未迁移域与后续扩展点（`rule-tasks` 202 任务、`credentials` 一次性凭据、`business` 业务写入、`actionHandlers`）见 `docs/KNOWN_ISSUES.md` §4.6。
 - **关于与许可测试/去痕**：本轮未改 `/about`、页脚合规区、`no-upstream-names.spec.ts` 的去痕口径；新增可见文案/DOM 属性由 `save-ui.test.ts`/`settings-pending.test.ts` 与 `no-upstream-names.spec.ts` 约束，不新增上游开源名。
 - **文档同步**：`docs/USER.md`（§1/§7/§8/§9）、`docs/CHANGELOG.md`（未发布顶部 PR4 条目）、`docs/KNOWN_ISSUES.md`（§4.6/§8.1）、`docs/ADMIN.md`（§2.2/§2.7/§8.4）、`docs/INSTALL.md`、`docs/UPGRADE.md`、`docs/RUNBOOK.md`、`web/README.md`、`web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md` 与本文件。
+## TLS EVE 扩展字段与 SAN 映射（2026-12-23，分支 `detection-audit`）
+
+- **配置边界**：Suricata 8 裸 `- tls` 只输出基础证书字段（`subject`/`issuerdn`/
+  `subjectaltname`，无证书流为 `tls:{}`）；SNI/version/fingerprint/serial/
+  notbefore/notafter 需要 EVE `tls` 的 `extended: yes`，JA3/JA3S/JA4 还需要顶层
+  `app-layer.protocols.tls` 的 `ja3-fingerprints: yes` 与 `ja4-fingerprints: yes`。
+  SAN 不依赖 `extended` 或指纹开关。三份 Suricata 配置（AF_PACKET/AF_XDP 模板与
+  回放内嵌 `replay.yaml`）已同步；已有部署需重新 render/apply 并重启 Suricata 才
+  生效，历史数据不回填。
+- **模型与入库**：`sentinel-eve` 的 `Tls.subjectaltname` 兼容字符串数组与单个字符串
+  （缺失/`null` 为空列表），`sentinel` 的 `tls_row` 将其映射到
+  `subject_alt_names`；非字符串数组元素按 fail-closed 解析失败。
+- **已知未覆盖**：`session_resumed` 未建模；API/前端尚未暴露 `ja3s`、`fingerprint`、
+  `subject_alt_names`。

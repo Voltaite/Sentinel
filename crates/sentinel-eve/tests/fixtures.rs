@@ -248,7 +248,7 @@ fn http_fixture_parses_request_fields() {
 #[test]
 fn tls_fixture_parses_certificate_details() {
     let events = parse_all("tls.jsonl");
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 5);
 
     let Event::Tls(first) = &events[0] else {
         panic!("first tls line is not a tls event");
@@ -257,6 +257,7 @@ fn tls_fixture_parses_certificate_details() {
     assert_eq!(first.tls.version.as_deref(), Some("TLSv1.3"));
     assert_eq!(first.tls.subject.as_deref(), Some("CN=www.example.test"));
     assert_eq!(first.tls.serial.as_deref(), Some("01:23:45:67:89:ab:cd:ef"));
+    assert!(first.tls.subjectaltname.is_empty());
 
     let ja3 = first.tls.ja3.as_ref().expect("client ja3");
     assert_eq!(
@@ -304,6 +305,47 @@ fn tls_fixture_parses_certificate_details() {
         Some("b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c")
     );
     assert!(second.tls.ja4.is_none());
+
+    let Event::Tls(empty) = &events[2] else {
+        panic!("empty tls line is not a tls event");
+    };
+    assert!(empty.tls.sni.is_none());
+    assert!(empty.tls.subject.is_none());
+    assert!(empty.tls.ja4.is_none());
+    assert!(empty.tls.subjectaltname.is_empty());
+
+    let Event::Tls(basic) = &events[3] else {
+        panic!("basic tls line is not a tls event");
+    };
+    assert!(basic.tls.sni.is_none());
+    assert_eq!(basic.tls.subject.as_deref(), Some("CN=basic.example.test"));
+    assert_eq!(
+        basic.tls.issuerdn.as_deref(),
+        Some("CN=Example CA, O=Example, C=US")
+    );
+    assert_eq!(
+        basic.tls.subjectaltname,
+        vec![
+            "basic.example.test".to_owned(),
+            "www.basic.example.test".to_owned()
+        ]
+    );
+
+    let Event::Tls(extended) = &events[4] else {
+        panic!("extended tls line is not a tls event");
+    };
+    assert_eq!(extended.tls.sni.as_deref(), Some("repro.example.test"));
+    assert_eq!(extended.tls.version.as_deref(), Some("TLSv1.3"));
+    let bare_ja4 = extended.tls.ja4.as_ref().expect("bare-string ja4");
+    assert_eq!(
+        bare_ja4.hash.as_deref(),
+        Some("t12d270800_abc123def456_7890abcdef12")
+    );
+    assert!(bare_ja4.string.is_none());
+    assert_eq!(
+        extended.tls.subjectaltname,
+        vec!["repro.example.test".to_owned(), "[1, 2, 3, 4]".to_owned()]
+    );
 }
 
 #[test]

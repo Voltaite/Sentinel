@@ -278,6 +278,13 @@ systemd 给 ClickHouse 加 `MemoryMax=5G`、`CPUWeight=100`、`Nice=10`、`IOWei
 Suricata 配置要点：
 
 ```yaml
+app-layer:
+  protocols:
+    tls:
+      enabled: yes
+      ja3-fingerprints: yes
+      ja4-fingerprints: yes
+
 af-xdp:
   - interface: dpi0
     threads: 2
@@ -288,7 +295,15 @@ outputs:
       filetype: unix_stream
       filename: /run/sentinel/eve.sock
       community-id: yes
-      types: [alert, anomaly, http, dns, tls, flow, stats]
+      types:
+        - alert
+        - anomaly
+        - http
+        - dns
+        - tls:
+            extended: yes
+        - flow
+        - stats
   - pcap-log:
       enabled: yes
       filename: threat.pcap
@@ -305,6 +320,7 @@ outputs:
 要求：
 
 - EVE alert 打开 rule metadata，保留 `attack_target`、`tag`、`cve`、`mitre_*`、`confidence`。
+- EVE `tls` 应开启 `extended: yes` 以输出 SNI/version/fingerprint/serial/notbefore/notafter 等扩展字段；JA3/JA3S/JA4 需额外配置 `app-layer.protocols.tls` 的 `ja3-fingerprints`/`ja4-fingerprints`。裸 `- tls` 已输出基础证书字段（`subject`/`issuerdn`/`subjectaltname`，无证书流为 `tls:{}`），SAN 不依赖上述开关。
 - `community-id: yes`，用于跨告警和 PCAP 关联。
 - 采集口只读，Sentinel 不参与转发。
 
@@ -1260,6 +1276,13 @@ vars:
     HOME_NET: "[10.0.0.0/8,192.168.0.0/16,172.16.0.0/12]"
     EXTERNAL_NET: "!$HOME_NET"
 
+app-layer:
+  protocols:
+    tls:
+      enabled: yes
+      ja3-fingerprints: yes
+      ja4-fingerprints: yes
+
 outputs:
   - eve-log:
       filetype: unix_stream
@@ -1275,7 +1298,8 @@ outputs:
         - anomaly
         - http
         - dns
-        - tls
+        - tls:
+            extended: yes
         - flow
         - stats
   - pcap-log:

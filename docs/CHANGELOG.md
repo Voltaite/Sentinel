@@ -95,6 +95,13 @@
   （`credentials`）、业务写入阶段（`business`）以及告警/资产/用户令牌/规则页
   动作接入 `actionHandlers`。
 
+### Suricata TLS EVE extended 与 SAN 入库（2026-12-23，分支 `detection-audit`）
+
+- 根因：三份 Suricata 配置（AF_PACKET/AF_XDP 模板与回放内嵌 `replay.yaml`）的 eve-log 为裸 `- tls`，无 `extended: yes`，也没有 `app-layer.protocols.tls` 的 ja3/ja4 开关；线上 EVE TLS 事件因此只有基础证书字段、无证书流一直为 `tls:{}`，缺 SNI/version/fingerprint/serial/notbefore/notafter 与 JA3/JA3S/JA4（SAN 本来在裸 `- tls` 就输出）。
+- 修复：三份配置改为 `- tls` 并设置 `extended: yes`，同时新增 `app-layer.protocols.tls` 的 `enabled`/`ja3-fingerprints`/`ja4-fingerprints`；`sentinel-eve` 的 `Tls` 新增 `subjectaltname`（兼容字符串数组与单个字符串，缺失/`null` 为空列表），`tls_row` 映射到 `subject_alt_names`；`fixtures/eve/tls.jsonl` 增加 `"tls":{}`、basic 与 extended 样例；补充模型/入库/渲染/回放断言；Web 流事件空 SNI 显示改为 `—`。
+- 影响与上线要求：已有部署需重新 render/apply Suricata 配置并重启 Suricata 后，新事件才输出扩展字段；历史 ClickHouse 数据不回填。
+- 验证结果：`cargo fmt --check` 通过；`cargo test -p sentinel-eve` 通过；`cargo test -p sentinel --lib` 609 passed（既有 backup 环境用例跳过）；`settings_management` 测试通过；web `pnpm lint`/`pnpm check`/`pnpm test` 通过；隔离测试目录渲染 `suricata -T` 与离线 pcap 验证通过，临时目录已清理。
+
 ### 规则签名中文显示与原文可查（2026-12-23）
 
 - 后端签名中文映射：内置种子 `deploy/labels/signature_zh.tsv` 新增 6 条（共 73 条）；`SEED_VERSION` 升至 `2`，升级/启动时按版本标记在一个事务内 upsert 种子并仅刷新 `source='seed'` 行，保留 `manual`/`import` 行，当前版本跳过（操作员清空后同版本重启不回灌）。新增固定句式模板翻译：ThreatFox（`botnet C2 traffic` / `payload delivery` / `credit card skimming`，`ip:port` / `domain` / `url`，家族可缺省，`Unknown malware` 显示为“未知恶意软件”）、SSLBL 证书（`C&C` / `MITM` / `malware distribution` 或家族名）、URLhaus 下载链接、Feodo C2（`online`/`offline`）与 IPsum 固定消息；精确表行优先于模板，模板输出不含上游品牌名。

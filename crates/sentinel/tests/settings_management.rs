@@ -2028,6 +2028,16 @@ async fn pcap_mode_and_ring_budget_validate_render_and_map_legacy_flags() {
     assert!(!suricata.contains("conditional: alerts"), "{suricata}");
     assert!(suricata.contains("limit: 67108864"), "{suricata}");
     assert!(suricata.contains("max-files: 8"), "{suricata}");
+    assert!(
+        suricata.contains("        - tls:\n            extended: yes"),
+        "{suricata}"
+    );
+    assert!(
+        suricata.contains(
+            "app-layer:\n  protocols:\n    tls:\n      enabled: yes\n      ja3-fingerprints: yes\n      ja4-fingerprints: yes"
+        ),
+        "{suricata}"
+    );
     let policy = std::fs::read_to_string(
         test.root
             .path
