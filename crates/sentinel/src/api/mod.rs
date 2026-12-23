@@ -1350,7 +1350,8 @@ mod tests {
                 // Categories only come from the mapping table; there is no
                 // signature-template fallback for them.
                 assert!(
-                    description.contains("未命中映射表") && description.contains("前端回退英文原值"),
+                    description.contains("未命中映射表")
+                        && description.contains("前端回退英文原值"),
                     "{schema}.{field} must explain mapping fallback: {description}"
                 );
             } else {
