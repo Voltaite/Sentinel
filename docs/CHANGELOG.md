@@ -79,7 +79,8 @@
   `schema status`（`applied_config_version`）、backup manifest 的 `applied_version`、
   升级/回滚脚本与 drift 检测继续使用内部记录；仅不再有用户可见版本历史/详情/回滚
   或响应中的版本/草稿/差异字段。
-- 文案与翻译：设置页与 pending 源文件去掉草稿/版本/回滚/差异措辞；409 提示改为
+- 文案与翻译：设置页与 pending 源文件不含配置版本历史/草稿/差异/配置回滚入口与
+  措辞（规则版本字段与历史审计翻译除外）；409 提示改为
   「存在尚未保存生效的配置更改，请先保存配置后再下发」语义；500 `apply_failed`
   提示保留当前生效配置并请修正后重试；503 `host_control_failed` 去掉版本历史措辞
   （主机控制失败详情见审计日志）；审计动作 `settings.update` 中文显示「保存配置」，
@@ -112,8 +113,25 @@
 
 **测试与门禁**
 
-- 受影响 Rust/Vitest/E2E 用例已同步到新契约；测试计数与门禁结果在后续小轮按真实
-  输出统一更新（本轮不预填数字）。
+- Rust：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`
+  通过；`cargo test --workspace` **848 passed / 0 failed / 23 ignored**（`sentinel`
+  lib 610 passed / 3 ignored、`settings_management` 52 passed、`api_surface` 11
+  passed / 1 ignored；其余目标随全量输出通过）。
+- 前端：`scripts/ci.sh web` 通过（`eslint .` 通过、`svelte-check` 0 errors / 0
+  warnings、Vitest **75 个测试文件 / 947 个用例**全部通过）；`pnpm -C web build`
+  与 `scripts/ci.sh embed` 通过（release 构建成功，WebUI 资源嵌入
+  `target/release/sentinel`）。
+- 契约：`bash scripts/openapi-check.sh` 通过（OpenAPI contract up to date）。
+- E2E：Playwright **23 个 spec / 102 passed**（约 3.5m；`SENTINEL_TEST_CLICKHOUSE=1`
+  真实 `sentinel serve` 与 ClickHouse；受控截图用例未开启）。
+- ClickHouse：`SENTINEL_TEST_CLICKHOUSE=1` 时 ignored `clickhouse_migrate`
+  6 passed、`overview` 1 passed；完整 `scripts/ci.sh` 首轮在 clickhouse 阶段因既有
+  并行锁/时序问题失败 2 例（`a_cancelled_migration_releases_the_lock` 15 秒超时、
+  `concurrent_migrations_apply_once` 报锁被接管），单独重跑该阶段全部通过，未放宽
+  断言。
+- UAT：自动 smoke 步骤 g 通过（设置读取 → PATCH/apply → 导出/导入保存应用）。
+- 截图：设置页深浅主题 × 1440×900 / 720×900 / 320×700 共 6 张视口截图验证通过
+  （无横向溢出）。
 
 ### 全站写操作统一暂存内核与顶栏统一保存（PR4）
 

@@ -190,8 +190,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    `ring_cleanup_enabled` 与 ring 预算字段；`suricata.yaml` 按有效模式渲染。响应
    列出生成文件哈希与 `drift`/`drift_files`；设置页摘要卡只显示「生成文件状态」
    （drift）与「需要重启才能生效」，保存成功后由顶栏保存面板显示成功提示，页面
-   不展示热生效键/生成文件列表或差异面板（这些详情与审计详情可在接口响应/审计
-   查看）；若磁盘文件与内部应用记录不一致（drift），页面提供 `regenerate=true`
+   不展示热生效键/生成文件列表或差异面板（`applied_runtime` 与生成文件哈希在
+   apply/import 接口响应中返回；审计日志仅记录操作与结果，不记录这些明细）；若
+   磁盘文件与内部应用记录不一致（drift），页面提供 `regenerate=true`
    （「重新生成配置文件」）修复（确认后作为整份替换入队，点击顶栏保存执行）。
    后端内部保留 `config_versions` 应用快照与递增序号（供 `serve` 重启恢复、备份、
    CLI 与 drift 校验使用），但设置页不再提供版本历史、差异查看或回滚界面，API 也

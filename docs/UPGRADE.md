@@ -182,7 +182,7 @@ bash scripts/upgrade-drill.sh
 
 1. 用旧版二进制启动临时实例（临时 SQLite/secrets/rules/PCAP、临时 ClickHouse 库、admin 用户、告警/流/PCAP/配置/规则两版等数据），确认健康。
 2. 运行 `scripts/upgrade.sh`（pidfile 模式）真实执行严格备份、保存旧二进制、原子替换、`migrate`、启动新版、健康/doctor/数据验证并写报告；核对新旧 sha256 不同、升级前备份 `backup verify` 通过、上一版二进制/metadata 权限与 sha256 正确。
-3. 配置保存生效路径：admin 登录 + CSRF，PATCH `syslog_host`/`syslog_port` 后在顶栏保存触发 apply，验证当前生效配置更新；再通过 `GET /api/v1/settings/export` 导出、修改后导入并保存应用，验证导入配置生效（无版本历史/回滚 API）。
+3. 配置保存生效路径：admin 登录 + CSRF，PATCH `syslog_host`/`syslog_port` 后调用 `POST /api/v1/settings/apply`（等价于 WebUI 顶栏保存），验证当前生效配置更新；再通过 `GET /api/v1/settings/export` 导出、修改后导入并保存应用，验证导入配置生效（无版本历史/回滚 API）。
 4. 规则回滚路径：`sentinel rules rollback` 从当前版本（2 条规则）切到上一 accepted 版本（1 条规则），验证 `current`/`status.json`/`rule_sids`。
 5. 运行 `scripts/rollback.sh` 回滚二进制（默认不回滚数据），验证旧版 sha256/版本生效、健康、内部 applied 记录（`schema status` 的 `applied_config_version`）/数据/规则/PCAP 保留。
 6. 再做一次升级，并用 `scripts/rollback.sh --restore-backup <升级前备份> --force` 验证数据恢复分支（恢复 manifest 行数/配置/内部 applied 版本/PCAP 哈希）；结束时清理全部临时资源。
