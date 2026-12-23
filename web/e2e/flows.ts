@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 
-import { expect, type Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
 
 import { insertAlert, type SeedAlert } from './ch';
 import { LIVE_ALERT } from './seed-data';
@@ -88,32 +88,56 @@ export function ruleSourceClearCheckbox(page: Page, name: string) {
 	return ruleSourceRow(page, name).getByTestId(/^rule-source-clear-\d+$/);
 }
 
-export async function saveSettingsDraft(page: Page): Promise<void> {
-	const button = page.getByRole('button', { name: '保存草稿', exact: true });
-	await expect(button).toBeEnabled();
-	const [response] = await Promise.all([
-		page.waitForResponse(
-			(res) =>
-				res.url().endsWith('/api/v1/settings') && res.request().method() === 'PATCH'
-		),
-		button.click()
-	]);
-	expect(response.status(), 'PATCH /api/v1/settings').toBe(200);
-	await expect(page.getByText(/草稿已保存/).first()).toBeVisible();
+export function topbarSaveButton(page: Page): Locator {
+	return page.getByTestId('topbar-save');
 }
 
-export async function applySettingsFromBanner(page: Page): Promise<Record<string, unknown>> {
-	const button = page.getByRole('button', { name: '应用配置', exact: true });
-	await expect(button).toBeVisible();
-	const [response] = await Promise.all([
-		page.waitForResponse(
-			(res) =>
-				res.url().includes('/api/v1/settings/apply') && res.request().method() === 'POST'
-		),
-		button.click()
-	]);
-	expect(response.status(), 'POST /api/v1/settings/apply').toBe(200);
-	return (await response.json()) as Record<string, unknown>;
+export function savePanelLocator(page: Page): Locator {
+	return page.getByTestId('save-panel');
+}
+
+export async function openSavePanel(page: Page): Promise<Locator> {
+	const panel = savePanelLocator(page);
+	if ((await panel.count()) === 0) {
+		await page.getByTestId('topbar-save-queue').click();
+	}
+	await expect(panel).toBeVisible();
+	return panel;
+}
+
+export async function closeSavePanel(page: Page): Promise<void> {
+	const panel = savePanelLocator(page);
+	if ((await panel.count()) > 0) {
+		await page.getByTestId('save-panel-close').click();
+		await expect(panel).toHaveCount(0);
+	}
+}
+
+export interface SaveAllOptions {
+	expectState?: 'success' | 'partial-failure' | 'error';
+	/** Close the save panel after a successful save (default true). */
+	closePanel?: boolean;
+	timeout?: number;
+}
+
+/**
+ * Click the topbar save button and wait for the save state to settle.
+ * `success` also waits for the pending/failed counters to clear.
+ */
+export async function saveAll(page: Page, options: SaveAllOptions = {}): Promise<void> {
+	const expected = options.expectState ?? 'success';
+	const timeout = options.timeout ?? 30_000;
+	const button = topbarSaveButton(page);
+	await expect(button).toBeEnabled();
+	await button.click();
+	await expect(button).toHaveAttribute('data-save-state', expected, { timeout });
+	if (expected === 'success') {
+		await expect(button).toHaveAttribute('data-pending-count', '0', { timeout });
+		await expect(button).toHaveAttribute('data-failed-count', '0', { timeout });
+	}
+	if (expected === 'success' && options.closePanel !== false) {
+		await closeSavePanel(page);
+	}
 }
 
 export async function fetchJson(page: Page, url: string): Promise<Record<string, unknown>> {
