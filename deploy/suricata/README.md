@@ -128,8 +128,29 @@ Suricata 也可以反过来——Suricata 会等 Sentinel 出现。`sentinel` �
 `ring_file_bytes * ring_max_files <= ring_budget_bytes`，`ring_file_bytes >= 4 MiB`。
 `suricata -T` 校验三种模式渲染后的 YAML 均需可加载（`off` 模式不含 `pcap-log`）。
 
-EVE 类型包含 `alert/flow/http/dns/tls/anomaly/stats`。规则 metadata 必须嵌
-在 alert 类型里面：
+EVE 类型包含 `alert/flow/http/dns/tls/anomaly/stats`。Suricata 8 裸 `- tls`
+本来就会输出基础证书字段（`subject`/`issuerdn`/`subjectaltname`，无证书流为
+`tls:{}`）；SNI/version/fingerprint/serial/notbefore/notafter 需要 `tls` 下的
+`extended: yes`，JA3/JA3S/JA4 还需要顶层 `app-layer.protocols.tls` 打开
+`ja3-fingerprints: yes` / `ja4-fingerprints: yes`（SAN 不依赖 `extended` 或指纹
+开关）：
+
+```yaml
+app-layer:
+  protocols:
+    tls:
+      enabled: yes
+      ja3-fingerprints: yes
+      ja4-fingerprints: yes
+
+outputs:
+  - eve-log:
+      types:
+        - tls:
+            extended: yes
+```
+
+规则 metadata 必须嵌在 alert 类型里面：
 
 ```yaml
       types:

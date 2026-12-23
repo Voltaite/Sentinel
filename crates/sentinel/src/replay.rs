@@ -876,13 +876,13 @@ mod tests {
         // its three bad lines and exits 2.
         let outcome = run(&Config::default(), &options).await.unwrap();
         assert_eq!(outcome.exit_code, 2);
-        assert_eq!(outcome.summary.parsed, 19);
+        assert_eq!(outcome.summary.parsed, 22);
         assert_eq!(outcome.summary.errors, 3);
         assert_eq!(outcome.summary.counts.alert, 4);
         assert_eq!(outcome.summary.counts.flow, 3);
         assert_eq!(outcome.summary.counts.dns, 3);
         assert_eq!(outcome.summary.counts.http, 2);
-        assert_eq!(outcome.summary.counts.tls, 2);
+        assert_eq!(outcome.summary.counts.tls, 5);
         assert_eq!(outcome.summary.counts.anomaly, 2);
         assert_eq!(outcome.summary.counts.stats, 2);
         assert_eq!(outcome.summary.counts.unknown, 1);
@@ -917,6 +917,16 @@ mod tests {
                 "replay config is missing {event_type}"
             );
         }
+        assert!(
+            SURICATA_REPLAY_CONFIG.contains("        - tls:\n            extended: yes"),
+            "replay config tls type must enable extended fields"
+        );
+        assert!(
+            SURICATA_REPLAY_CONFIG.contains(
+                "app-layer:\n  protocols:\n    tls:\n      enabled: yes\n      ja3-fingerprints: yes\n      ja4-fingerprints: yes"
+            ),
+            "replay config must enable TLS JA3/JA4 fingerprints"
+        );
         assert!(SURICATA_REPLAY_CONFIG.contains("{{rule_path}}"));
     }
 

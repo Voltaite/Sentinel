@@ -337,12 +337,38 @@ pub struct Tls {
     pub notafter: Option<DateTime<Utc>>,
     /// Certificate serial number.
     pub serial: Option<String>,
+    /// Certificate Subject Alternative Names. Suricata writes an array of
+    /// strings; hand-written EVE may use a single string. A missing value
+    /// becomes an empty list.
+    #[serde(default, deserialize_with = "deserialize_string_or_list")]
+    pub subjectaltname: Vec<String>,
     /// Client JA3 fingerprint.
     pub ja3: Option<Ja3>,
     /// Server JA3S fingerprint.
     pub ja3s: Option<Ja3>,
     /// JA4 fingerprint, when the Suricata build emits one.
     pub ja4: Option<Ja4>,
+}
+
+/// Accept either a JSON array of strings or one bare string as a string list.
+fn deserialize_string_or_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        List(Vec<String>),
+        Text(String),
+    }
+
+    let Some(repr) = Option::<Repr>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(match repr {
+        Repr::List(items) => items,
+        Repr::Text(text) => vec![text],
+    })
 }
 
 /// Certificate fingerprints.
@@ -553,5 +579,51 @@ impl Event {
             Event::Alert(event) => Some(&event.alert),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tls;
+
+    #[test]
+    fn tls_subject_alt_name_accepts_array_or_string() {
+        let raw = r#"{"subjectaltname":["repro.example.test","[1, 2, 3, 4]"]}"#;
+        let array: Tls = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            array.subjectaltname,
+            vec!["repro.example.test".to_owned(), "[1, 2, 3, 4]".to_owned()]
+        );
+
+        let single: Tls = serde_json::from_str(r#"{"subjectaltname":"example.test"}"#).unwrap();
+        assert_eq!(single.subjectaltname, vec!["example.test".to_owned()]);
+
+        let missing: Tls = serde_json::from_str("{}").unwrap();
+        assert!(missing.subjectaltname.is_empty());
+
+        let null: Tls = serde_json::from_str(r#"{"subjectaltname":null}"#).unwrap();
+        assert!(null.subjectaltname.is_empty());
+    }
+
+    #[test]
+    fn tls_ja4_accepts_bare_string_and_object() {
+        let bare: Tls = serde_json::from_str(r#"{"ja4":"t12d270800_abc_def"}"#).unwrap();
+        assert_eq!(
+            bare.ja4.as_ref().and_then(|ja4| ja4.hash.as_deref()),
+            Some("t12d270800_abc_def")
+        );
+
+        let raw = r#"{"ja4":{"hash":"t13d1516h2_abc_def","string":"raw"}}"#;
+        let object: Tls = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            object.ja4.as_ref().and_then(|ja4| ja4.hash.as_deref()),
+            Some("t13d1516h2_abc_def")
+        );
+    }
+
+    #[test]
+    fn tls_subject_alt_name_rejects_non_string_array_elements() {
+        let raw = r#"{"subjectaltname":["a",1]}"#;
+        assert!(serde_json::from_str::<Tls>(raw).is_err());
     }
 }

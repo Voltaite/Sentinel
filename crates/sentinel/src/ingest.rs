@@ -444,7 +444,8 @@ pub struct TlsRow {
     /// Certificate not-after; falls back to the event time.
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
     pub not_after: DateTime<Utc>,
-    /// Subject alternative names; EVE's model does not expose them, so empty.
+    /// Subject alternative names from EVE `tls.subjectaltname`; empty when
+    /// the event carries none.
     pub subject_alt_names: Vec<String>,
     /// PCAP reference; P1 does not extract PCAP.
     pub pcap_ref: String,
@@ -776,7 +777,7 @@ fn tls_row(
         // time.
         not_before: tls.notbefore.unwrap_or(common.timestamp + shift),
         not_after: tls.notafter.unwrap_or(common.timestamp + shift),
-        subject_alt_names: Vec::new(),
+        subject_alt_names: tls.subjectaltname.clone(),
         pcap_ref: pcap_ref(enrichment),
         raw: common.raw().to_owned(),
     }
@@ -964,6 +965,52 @@ mod tests {
             row.fingerprint,
             "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
         );
+    }
+
+    #[test]
+    fn tls_row_maps_subject_alt_names() {
+        let text = fixture("tls.jsonl");
+        let line = text
+            .lines()
+            .find(|line| line.contains("\"subjectaltname\":[\"repro.example.test\""))
+            .expect("fixture has an extended tls line with SAN");
+        let event = Event::parse_line(line).unwrap();
+        let Some(TableRow::Tls(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("tls event must map to a tls row");
+        };
+        assert_eq!(
+            row.subject_alt_names,
+            vec!["repro.example.test".to_owned(), "[1, 2, 3, 4]".to_owned()]
+        );
+        assert_eq!(row.ja4, "t12d270800_abc123def456_7890abcdef12");
+        assert_eq!(row.sni, "repro.example.test");
+        assert_eq!(
+            row.fingerprint,
+            "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd"
+        );
+    }
+
+    #[test]
+    fn tls_row_with_empty_tls_object_maps_empty_fields() {
+        let text = fixture("tls.jsonl");
+        let line = text
+            .lines()
+            .find(|line| line.contains("\"tls\":{}"))
+            .expect("fixture keeps one empty tls object");
+        let event = Event::parse_line(line).unwrap();
+        let Some(TableRow::Tls(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("tls event must map to a tls row");
+        };
+        assert_eq!(row.sni, "");
+        assert_eq!(row.tls_version, "");
+        assert_eq!(row.ja3, "");
+        assert_eq!(row.ja4, "");
+        assert_eq!(row.fingerprint, "");
+        assert_eq!(row.subject, "");
+        assert!(row.subject_alt_names.is_empty());
+        assert_eq!(row.raw.as_str(), line);
     }
 
     #[test]

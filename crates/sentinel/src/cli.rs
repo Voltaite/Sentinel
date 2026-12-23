@@ -3417,6 +3417,18 @@ mod tests {
                 mode != crate::config::PcapMode::Off,
                 "{rendered}"
             );
+            assert!(
+                rendered.contains("        - tls:\n            extended: yes"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("      ja3-fingerprints: yes"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("      ja4-fingerprints: yes"),
+                "{rendered}"
+            );
             assert!(first_unrendered_placeholder(&rendered).is_none());
         }
     }
