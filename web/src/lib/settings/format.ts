@@ -176,6 +176,7 @@ const AUDIT_DETAIL_VALUE_LABELS: Record<string, string> = {
 	accepted: '已受理',
 	conflict: '配置冲突',
 	draft_pending: '存在未生效的配置更改',
+	pending_changes: '存在未生效的配置更改',
 	helper_busy: '服务控制组件正忙',
 	control_unavailable: '服务控制组件不可用',
 	control_failed: '服务控制操作失败',

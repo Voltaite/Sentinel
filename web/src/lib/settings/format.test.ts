@@ -90,6 +90,9 @@ describe('audit formatting', () => {
 		expect(details).toContain('原因：存在未生效的配置更改');
 		expect(details).not.toContain('outcome');
 		expect(details).not.toContain('operation_id');
+		expect(auditDetailsText('{"reason":"pending_changes"}')).toContain(
+			'原因：存在未生效的配置更改'
+		);
 		const mapped = auditDetailsText(
 			'{"object_id":"admin","outcome":"succeeded","reason":"operation_in_progress","route":"command_socket","result":"helper","truncated":true}'
 		);

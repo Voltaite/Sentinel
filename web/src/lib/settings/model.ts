@@ -51,7 +51,7 @@ export const SETTINGS_GROUPS: SettingsGroupDef[] = [
 	{ id: 'storage', label: '数据存储', description: '写入地址、凭据、超时与缓存预算' },
 	{ id: 'syslog', label: 'syslog 外发', description: '收集端、TLS、队列与重试策略' },
 	{ id: 'geoip', label: '地理位置数据补充', description: '地理位置数据开关、目录与过期预警' },
-	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则目录' },
+	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则版本目录' },
 	{ id: 'auth', label: '认证与安全', description: '认证开关与凭据有效期' }
 ];
 
@@ -546,7 +546,7 @@ export const SETTINGS_FIELDS = [
 	{
 		key: 'rules_dir',
 		configKey: 'rules.rules_dir',
-		label: '规则目录',
+		label: '规则版本目录',
 		group: 'rules',
 		kind: 'path'
 	},

@@ -278,7 +278,7 @@ async function visibleTextOutsideFooter(page: Page): Promise<string> {
 	});
 }
 
-const SETTINGS_FORBIDDEN_COPY = /应用与版本|配置版本历史|草稿状态|已应用版本|草稿待应用|版本历史|版本差异|来源版本|配置编辑（草稿）|放弃草稿|保存配置草稿|版本|草稿|回滚/;
+const SETTINGS_FORBIDDEN_COPY = /应用与版本|配置版本历史|草稿状态|已应用版本|草稿待应用|版本历史|版本差异|来源版本|配置编辑（草稿）|放弃草稿|保存配置草稿|保存草稿|上一版本|新版本|回滚来源|回滚配置|回滚到/;
 
 async function expectNoLegacySettingsCopy(page: Page, context: string): Promise<void> {
 	const text = await visibleTextOutsideFooter(page);

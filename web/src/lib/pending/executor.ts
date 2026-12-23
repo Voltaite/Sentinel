@@ -612,8 +612,9 @@ function sanitizeApplyResult(result: SettingsApplyResult): SettingsApplyResult {
 function rejectedVersionError(lastApply: SettingsLastApply): DescribedError {
 	const raw = (lastApply.message ?? '').trim();
 	let detail = raw ? (sanitizeSettingsDetail(raw) ?? undefined) : undefined;
-	if (!detail && /^ntp_[a-z_]+/i.test(raw)) {
-		detail = cleanDetail(translateNtpControlError(raw));
+	const ntpMatch = /\bntp_[a-z_]+[\s\S]*$/i.exec(raw);
+	if (!detail && ntpMatch) {
+		detail = cleanDetail(translateNtpControlError(ntpMatch[0].trim()));
 	}
 	const rawField = /^([a-z][a-z0-9_.]*)\s*:/.exec(raw)?.[1];
 	const fieldKey = rawField

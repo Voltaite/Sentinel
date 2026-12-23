@@ -98,7 +98,7 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
 	'geoip.warning_days': '过期预警天数',
 
 	'rules.enabled': '启用每日规则更新',
-	'rules.rules_dir': '规则目录',
+	'rules.rules_dir': '规则版本目录',
 	'rules.sources.name': '规则源名称',
 	'rules.sources.url': '规则源 URL',
 	'rules.sources.enabled': '规则源启用',
@@ -109,7 +109,7 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
 	'rules.overrides_dir': '规则覆盖目录',
 	'rules.daily_at': '每日更新时间',
 	'rules.timezone': '调度时区',
-	'rules.max_versions': '保留份数',
+	'rules.max_versions': '保留版本数',
 	'rules.check_timeout_ms': '检查超时（毫秒）',
 	'rules.min_rules_ratio': '最小规则比例',
 	'rules.reload_settle_ms': '规则重载等待（毫秒）',

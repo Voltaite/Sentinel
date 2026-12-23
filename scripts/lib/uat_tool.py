@@ -10,7 +10,7 @@ Subcommands:
   api dashboard   dashboard stat shape/count checks
   api assets      asset add + network + list checks
   api rules       rule status + four source state checks
-  api settings    settings read -> apply -> apply checks (save/apply semantics)
+  api settings    settings read/export/import/apply checks (save/apply semantics)
   api settings-cleanup  apply a tiny pcap budget for the retention check
   api pcap-download     wait for extraction, download and verify PCAP + audit
   api triage-persist    verify triage survived a serve restart
@@ -32,6 +32,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -39,6 +40,7 @@ import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 
 STATE_FILE = "uat-state.json"
@@ -772,6 +774,68 @@ def _check_applied_files(state, apply_body, expected_needs_restart=()):
     return checked
 
 
+def _check_internal_snapshot(state, expected_version):
+    db_path = os.path.join(state["work"], "data", "sentinel.db")
+    check(os.path.isfile(db_path), f"SQLite database missing: {db_path}")
+    db_uri = f"file:{urllib.parse.quote(db_path, safe='/')}?mode=ro"
+    conn = sqlite3.connect(db_uri, uri=True, timeout=5)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute(
+            "SELECT version, files, config_toml FROM config_versions "
+            "WHERE status = 'applied' ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    check(row is not None, "no applied config_versions row")
+    version, files_raw, config_toml = row
+    check(
+        version == expected_version,
+        f"latest applied config_versions.version={version!r}, expected {expected_version}",
+    )
+    check(
+        files_raw is None or isinstance(files_raw, (str, bytes, bytearray)),
+        f"config_versions.files is not text: {type(files_raw).__name__}",
+    )
+    try:
+        files = json.loads(files_raw or "[]")
+    except Exception as exc:  # noqa: BLE001 - diagnostic path
+        raise CheckError(f"config_versions.files is not valid JSON: {exc}") from exc
+    check(isinstance(files, list), "config_versions.files is not a list")
+    for item in files:
+        check(
+            isinstance(item, dict),
+            f"config_versions.files item is not an object: {type(item).__name__}",
+        )
+    basenames = {os.path.basename(str(item.get("path", ""))) for item in files}
+    check(
+        len(files) == 5 and basenames == GENERATED_BASENAMES,
+        f"internal snapshot files mismatch: count={len(files)} names={sorted(basenames)}",
+    )
+    for item in files:
+        path = item.get("path")
+        check(isinstance(path, str) and path, "config_versions.files item path is not a string")
+        check(os.path.isfile(path), f"internal snapshot file missing: {path}")
+        check(_hash_file(path) == item.get("sha256"), f"internal snapshot file hash mismatch: {path}")
+    check(
+        isinstance(config_toml, str) and config_toml.strip(),
+        f"config_versions.config_toml is not a non-empty string: {type(config_toml).__name__}",
+    )
+    try:
+        parsed = tomllib.loads(config_toml)
+    except tomllib.TOMLDecodeError as exc:
+        raise CheckError(f"config_versions.config_toml is not valid TOML: {exc}") from exc
+    storage = parsed.get("storage")
+    clickhouse = storage.get("clickhouse") if isinstance(storage, dict) else None
+    snapshot_password = clickhouse.get("password", "") if isinstance(clickhouse, dict) else ""
+    check(snapshot_password in ("", "***"), "internal snapshot stores a plaintext ClickHouse password")
+    return {
+        "version": version,
+        "files": [{"path": item.get("path"), "sha256": item.get("sha256")} for item in files],
+        "password_sanitized": True,
+    }
+
+
 def cmd_api_settings(args):
     state = load_state(args.work)
     admin, csrf, _ = login(state, "admin", "admin")
@@ -864,20 +928,6 @@ def cmd_api_settings(args):
     check(after1["applied_version"] == 1 and after1["pcap_retention_days"] == 45 and after1["drift"] is False, "settings after v1 mismatch")
     check_last_apply(after1, 1, "settings after v1")
 
-    _h, raw = expect_status(admin, "GET", "/api/v1/settings/export", 200, "GET settings export")
-    export = parse_json(raw, "settings export")
-    check("version" not in export, f"export response still exposes version: {export}")
-    check(export.get("format") == "sentinel-settings/v1", f"export format mismatch: {export.get('format')!r}")
-    export_toml = export.get("config_toml")
-    check(isinstance(export_toml, str) and export_toml.strip(), "export config_toml is empty")
-    exported = tomllib.loads(export_toml)
-    export_password = exported.get("storage", {}).get("clickhouse", {}).get("password", "")
-    check(export_password in ("", "***"), "export contains a plaintext ClickHouse password")
-    secret_keys = export.get("secrets_configured")
-    check(isinstance(secret_keys, list), "export secrets_configured is not a list")
-    if initial.get("storage_clickhouse_password_configured") is True:
-        check("storage.clickhouse.password" in secret_keys, f"export secrets_configured missing storage.clickhouse.password: {secret_keys}")
-
     # apply #2: 60
     _h, raw = expect_status(
         admin,
@@ -904,7 +954,64 @@ def cmd_api_settings(args):
         retention2 = handle.read()
     check('"retention_days": 60' in retention2, f"retention-policy.json did not update to 60: {retention2}")
 
-    state["settings_version"] = 2
+    _h, raw = expect_status(admin, "GET", "/api/v1/settings/export", 200, "GET settings export")
+    export = parse_json(raw, "settings export")
+    check("version" not in export, f"export response still exposes version: {export}")
+    check(export.get("format") == "sentinel-settings/v1", f"export format mismatch: {export.get('format')!r}")
+    export_toml = export.get("config_toml")
+    check(isinstance(export_toml, str) and export_toml.strip(), "export config_toml is empty")
+    exported = tomllib.loads(export_toml)
+    export_password = exported.get("storage", {}).get("clickhouse", {}).get("password", "")
+    check(export_password in ("", "***"), "export contains a plaintext ClickHouse password")
+    check(
+        exported.get("pcap", {}).get("retention_days") == 60,
+        f"export config_toml does not reflect applied retention 60: {exported.get('pcap', {}).get('retention_days')!r}",
+    )
+    secret_keys = export.get("secrets_configured")
+    check(isinstance(secret_keys, list), "export secrets_configured is not a list")
+    if initial.get("storage_clickhouse_password_configured") is True:
+        check("storage.clickhouse.password" in secret_keys, f"export secrets_configured missing storage.clickhouse.password: {secret_keys}")
+
+    # import #3: edit the exported TOML back to retention 45, keeping secrets as *** masks.
+    import_toml, replaced = re.subn(
+        r"(?m)^(\s*retention_days\s*=\s*)60\s*$", r"\g<1>45", export_toml, count=1
+    )
+    check(replaced == 1, "exported config_toml did not contain retention_days = 60")
+    check(
+        tomllib.loads(import_toml).get("pcap", {}).get("retention_days") == 45,
+        "import TOML edit did not set retention_days = 45",
+    )
+    import_secrets = {key: "***" for key in secret_keys if isinstance(key, str)}
+    _h, raw = expect_status(
+        admin,
+        "POST",
+        "/api/v1/settings/import",
+        200,
+        "import settings (45)",
+        body={"config_toml": import_toml, "secrets": import_secrets},
+        csrf=csrf,
+    )
+    imported = parse_json(raw, "import settings")
+    check_apply_view(imported, "import settings")
+    check(imported.get("drift") is False, "import settings left drift")
+    files3 = _check_applied_files(state, imported, expected_needs_restart=())
+    with open(generated_retention, encoding="utf-8") as handle:
+        retention3 = handle.read()
+    check('"retention_days": 45' in retention3, f"retention-policy.json did not update to 45 after import: {retention3}")
+
+    _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings after import")
+    after3 = parse_json(raw, "settings after import")
+    check_settings_view(after3, "settings after import")
+    check(
+        after3["applied_version"] == 3
+        and after3["pcap_retention_days"] == 45
+        and after3["drift"] is False,
+        "settings after import mismatch",
+    )
+    check_last_apply(after3, 3, "settings after import")
+    snapshot = _check_internal_snapshot(state, 3)
+
+    state["settings_version"] = 3
     save_state(args.work, state)
     write_evidence(
         state,
@@ -928,12 +1035,6 @@ def cmd_api_settings(args):
                 "last_apply": after1.get("last_apply"),
                 "drift": after1.get("drift"),
             },
-            "export": {
-                "version_field_present": "version" in export,
-                "secret_keys": secret_keys,
-                "config_toml_len": len(export_toml),
-                "password_sanitized": True,
-            },
             "apply_v2": {
                 "message": applied2.get("message"),
                 "applied_runtime": applied2.get("applied_runtime"),
@@ -944,10 +1045,30 @@ def cmd_api_settings(args):
                 "last_apply": after2.get("last_apply"),
                 "drift": after2.get("drift"),
             },
+            "export": {
+                "version_field_present": "version" in export,
+                "secret_keys": secret_keys,
+                "config_toml_len": len(export_toml),
+                "password_sanitized": True,
+            },
+            "import": {
+                "message": imported.get("message"),
+                "applied_runtime": imported.get("applied_runtime"),
+                "needs_restart": imported.get("needs_restart"),
+                "files": files3,
+                "needs_restart_asserted_empty": True,
+                "retention_days": 45,
+            },
+            "settings_after_import": {
+                "applied_version": after3.get("applied_version"),
+                "last_apply": after3.get("last_apply"),
+                "drift": after3.get("drift"),
+            },
+            "internal_snapshot": snapshot,
             "removed_routes": {"versions": 404, "rollback": 404},
         },
     )
-    print("OK api settings: apply v1=45, apply v2=60 (save/apply contract; version/rollback endpoints removed)")
+    print("OK api settings: apply v1=45, apply v2=60, export+import v3=45 (save/apply contract; version/rollback endpoints removed)")
 
 
 def cmd_api_settings_cleanup(args):

@@ -844,34 +844,40 @@ describe('executePendingSave — partial failures', () => {
 	});
 
 	it('translates an ntp_ rejection message and maps its reason', async () => {
-		const state = stateWithConfig();
-		const clock = makeClock();
-		let settingsCalls = 0;
-		const { api } = createApi({
-			applySettings: async () => {
-				throw new ApiError(500, 'apply_failed', 'apply failed');
-			},
-			getSettings: async () => {
-				settingsCalls += 1;
-				if (settingsCalls === 1) return makeSettings();
-				return makeSettings({
-					last_apply: makeLastApply({
-						version: 2,
-						status: 'rejected',
-						message: 'ntp_no_service: no supported NTP service found'
-					})
-				});
-			}
-		});
+		for (const message of [
+			'cannot apply NTP configuration on the host: ntp_no_service: no supported NTP service found',
+			'ntp_no_service: no supported NTP service found'
+		]) {
+			const state = stateWithConfig();
+			const clock = makeClock();
+			let settingsCalls = 0;
+			const { api } = createApi({
+				applySettings: async () => {
+					throw new ApiError(500, 'apply_failed', 'apply failed');
+				},
+				getSettings: async () => {
+					settingsCalls += 1;
+					if (settingsCalls === 1) return makeSettings();
+					return makeSettings({
+						last_apply: makeLastApply({
+							version: 2,
+							status: 'rejected',
+							message
+						})
+					});
+				}
+			});
 
-		await executePendingSave(runOptions(state, api, clock));
+			await executePendingSave(runOptions(state, api, clock));
 
-		const config = state.items.find((item) => item.key === CONFIG_KEY);
-		expect(config?.error?.message).toContain('应用配置失败');
-		expect(config?.error?.message).toContain('主机上没有可管理的时间同步服务');
-		expect(config?.error?.message).not.toContain('ntp_no_service');
-		expect(config?.error?.code).toBe('apply_rejected');
-		expectCleanTexts(state);
+			const config = state.items.find((item) => item.key === CONFIG_KEY);
+			expect(config?.error?.message, message).toContain('应用配置失败');
+			expect(config?.error?.message, message).toContain('主机上没有可管理的时间同步服务');
+			expect(config?.error?.message, message).not.toContain('ntp_no_service');
+			expect(config?.error?.message, message).not.toContain('cannot apply NTP');
+			expect(config?.error?.code).toBe('apply_rejected');
+			expectCleanTexts(state);
+		}
 	});
 
 	it('uses a Chinese fallback for a rejected last_apply without a sanitized reason', async () => {
