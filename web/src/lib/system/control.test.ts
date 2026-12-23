@@ -22,6 +22,7 @@ import {
 	restartDetected,
 	restartSuccessMessage,
 	restartTimeoutMessage,
+	safeControlDetail,
 	serviceControlCancelledMessage
 } from './control';
 
@@ -706,5 +707,16 @@ describe('service control messages', () => {
 		expect(degraded).not.toContain('clickhouse');
 		expect(restartSuccessMessage(true)).toBe('服务已重启。已刷新设置数据。');
 		expect(restartSuccessMessage(false)).toBe('服务已重启；刷新设置数据失败，请稍后手动刷新。');
+	});
+});
+
+describe('safeControlDetail', () => {
+	it('sanitizes known internals and rejects raw English text', () => {
+		expect(safeControlDetail('Suricata 连接失败: /etc/suricata.yaml')).toContain('检测引擎');
+		expect(safeControlDetail('Suricata 连接失败: /etc/suricata.yaml')).not.toMatch(
+			/suricata|\/etc\//i
+		);
+		expect(safeControlDetail('boom exploded')).toBeNull();
+		expect(safeControlDetail('')).toBeNull();
 	});
 });

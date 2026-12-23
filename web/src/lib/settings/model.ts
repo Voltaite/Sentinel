@@ -1546,7 +1546,7 @@ export function translateRollbackConflict(detail: string): string {
 		: '该版本状态不可回滚（仅已应用或已被取代且含快照的版本可回滚）。';
 }
 
-function sanitizeSettingsDetail(detail: string): string | null {
+export function sanitizeSettingsDetail(detail: string): string | null {
 	let text = detail
 		.replace(/https?:\/\/[^\s"'<>]+/gi, '服务地址')
 		.replace(/\/(?:etc|var|run|usr|opt|srv|home|tmp|root|proc|sys|dev|lib|mnt|media|data)(?:\/[^\s,;:)]*)?/gi, '本地路径')

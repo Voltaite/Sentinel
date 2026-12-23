@@ -106,6 +106,38 @@ export function restoreSession(client: ApiClient = api): Promise<void> {
 	return promise;
 }
 
+/**
+ * Silently re-read the current identity with `GET /api/v1/auth/me`.
+ *
+ * Unlike {@link restoreSession}, this never puts the store into `loading` and
+ * never shows the session error screen. It is meant for post-restart or
+ * data-refresh checks where the UI must keep its last known state:
+ *
+ * - 200 → update to `authenticated` with the fresh identity
+ * - 401 → existing unauthorized handling (advances epoch, clears local
+ *   session to `anonymous`)
+ * - other failures → keep the current store untouched and resolve `false`
+ */
+export async function refreshSession(client: ApiClient = api): Promise<boolean> {
+	const ticket = revision;
+	try {
+		const me = await getMe(client);
+		if (ticket !== revision) return false;
+		sessionStore.set({ status: 'authenticated', user: me, error: null });
+		return true;
+	} catch (error) {
+		if (ticket !== revision) return false;
+		if (error instanceof ApiError && error.status === 401) {
+			advanceAuthEpoch();
+			revision += 1;
+			inflight = null;
+			clearLocalSession();
+			return false;
+		}
+		return false;
+	}
+}
+
 /** `POST /api/v1/auth/login`, then remember the session and CSRF token. */
 export async function loginSession(
 	username: string,
