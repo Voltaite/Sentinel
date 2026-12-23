@@ -139,6 +139,34 @@
 			<AppFooter />
 		</div>
 	{/if}
+{:else if pathname === '/screen'}
+	{#if status === 'authenticated'}
+		{@render children()}
+	{:else if status === 'loading'}
+		<div class="flex min-h-screen items-center justify-center bg-canvas px-4 text-sm text-ink-3">
+			正在检查登录状态…
+		</div>
+	{:else if status === 'anonymous'}
+		<div class="flex min-h-screen items-center justify-center bg-canvas px-4 text-sm text-ink-3">
+			未登录，正在跳转到登录页…
+		</div>
+	{:else}
+		<div class="flex min-h-screen items-center justify-center bg-canvas px-4">
+			<div class="panel w-full max-w-md p-5">
+				<p class="text-sm font-medium text-ink">无法连接服务</p>
+				<p class="mt-1 break-words text-xs text-ink-3">
+					{$sessionStore.error ?? '请确认服务已启动，或联系管理员。'}
+				</p>
+				<button
+					type="button"
+					class="btn btn-primary btn-md mt-4"
+					onclick={() => void restoreSession()}
+				>
+					重试
+				</button>
+			</div>
+		</div>
+	{/if}
 {:else if status === 'loading'}
 	<div class="flex min-h-screen items-center justify-center bg-canvas px-4 text-sm text-ink-3">
 		正在检查登录状态…

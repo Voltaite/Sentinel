@@ -1610,6 +1610,18 @@
       "version": "0.5.4"
     },
     {
+      "bom-ref": "pkg:npm/cobe@2.2.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "cobe",
+      "purl": "pkg:npm/cobe@2.2.1",
+      "type": "library",
+      "version": "2.2.1"
+    },
+    {
       "bom-ref": "pkg:cargo/colorchoice@1.0.6",
       "licenses": [
         {
@@ -7344,6 +7356,7 @@
         "pkg:npm/%40tanstack/svelte-query@6.4.10",
         "pkg:npm/%40tanstack/svelte-table@9.3.2",
         "pkg:npm/%40types/node@24.19.5",
+        "pkg:npm/cobe@2.2.1",
         "pkg:npm/echarts@6.1.0",
         "pkg:npm/eslint-plugin-svelte@3.24.1",
         "pkg:npm/eslint@10.17.0",
@@ -7389,7 +7402,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:f05c36ec-34d1-5369-a33b-17975242a374",
+  "serialNumber": "urn:uuid:c8573247-0bbf-569d-bd90-cbaa5f5f39ad",
   "specVersion": "1.5",
   "version": 1
 }

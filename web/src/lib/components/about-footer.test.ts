@@ -92,7 +92,14 @@ describe('about page', () => {
 		expect(aboutPage).toContain('/usr/share/doc/sentinel/THIRD_PARTY.md');
 		expect(aboutPage).toContain('/usr/share/doc/sentinel/sbom/sentinel-sbom.cdx.json');
 		expect(aboutPage).toContain('/usr/share/sentinel/rules/LICENSES.md');
-		expect(aboutPage).toContain('2026-12-21');
+		expect(aboutPage).toContain('https://github.com/shuding/cobe');
+		expect(aboutPage).toContain(
+			'https://de.wikipedia.org/wiki/Datei:World_map_blank_without_borders.svg'
+		);
+		expect(aboutPage).toContain('Crates');
+		expect(aboutPage).toContain('https://creativecommons.org/licenses/by-sa/4.0/');
+		expect(aboutPage).toContain('CC BY-SA 4.0');
+		expect(aboutPage).toContain('2026-12-23');
 		expect(aboutPage).not.toContain('overflow-hidden');
 	});
 

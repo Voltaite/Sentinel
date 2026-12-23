@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
+
 	import type { Sensor } from '$lib/api/client';
 	import {
 		captureStatus,
@@ -158,6 +160,15 @@
 					{/each}
 				</div>
 			{/if}
+			<a
+				class="btn btn-sm btn-secondary"
+				href={resolve('/screen')}
+				target="_blank"
+				rel="noopener"
+				title="在新标签页打开安全态势大屏"
+			>
+				大屏展示
+			</a>
 			<button
 				type="button"
 				class="btn btn-sm btn-secondary"

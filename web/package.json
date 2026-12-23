@@ -18,6 +18,7 @@
   "dependencies": {
     "@tanstack/svelte-query": "^6.4.10",
     "@tanstack/svelte-table": "^9.3.2",
+    "cobe": "2.2.1",
     "echarts": "^6.1.0",
     "openapi-fetch": "^0.17.0"
   },
