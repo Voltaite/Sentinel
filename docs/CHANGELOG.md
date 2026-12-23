@@ -2,6 +2,100 @@
 
 ## 未发布
 
+### 全站写操作统一暂存内核与顶栏统一保存（PR4）
+
+**主要变化**
+
+- 新增仅浏览器内存的“待保存”队列与顶栏保存交互：设置页写操作编辑/确认后即时
+  进入队列（不持久化、编辑时不发写请求），顶栏主题切换旁新增「保存」按钮与
+  「保存队列」按钮，点击后打开跨路由保持的保存队列面板。保存按钮带状态
+  （`idle`/`staged`/`saving`/`applying`/`restarting`/`success`/`partial-failure`/
+  `error`）、待保存/失败/阻塞计数与忙碌态；面板展示分组队列项、固定阶段进度
+  （校验更改 → 业务写入 → 写入并应用配置 → 重启服务 → 配置后动作 → 规则任务 →
+  一次性凭据 → 完成）、危险操作汇总、自动重启提示、单项定位/撤销、撤销全部、
+  重试失败项、丢弃失败项与刷新基线。
+- 保存自动执行完整阶段管线：配置阶段先 `PATCH` 再自动 apply；需要重启（apply
+  返回 `needs_restart` 或队列含手动重启）时合并为一次自动重启并等待健康恢复，
+  期间页面/接口可能短暂不可用（最长约 90 秒）；约 150 秒未恢复时面板提供继续
+  等待、重试检查与诊断，不自动回滚也不重复发送重启。结果未知的 apply 先查询
+  版本核对（出现新已应用版本按成功，出现更新的被拒绝版本判失败并保留草稿），
+  基线完全不可用时保守重试、不误判成功。
+- 失败语义：部分成功不自动回滚，成功项清除、失败/阻塞项保留可重试；401、403
+  （含 CSRF 失效）与断网停止后续项并保留队列；短 429（`Retry-After` ≤30 秒）
+  自动等待并重试一次，否则该项失败并提示稍后重试；依赖失败的动作标记为阻塞并
+  跳过。危险操作确认移到加入队列时，保存时不再二次确认。
+- 会话与安全：退出登录/切换用户前队列非空需确认丢弃，保存/重启检查中禁止退出；
+  `beforeunload` 提示未保存更改，保存过程提示勿关闭页面。
+- 设置域接入：配置字段与 NTP 字段合并入同一配置队列项；服务重启、规则重载、
+  显式 NTP 下发、重新同步与 syslog 测试改为入队动作；导入、版本回滚、重新生成
+  与 drift 修复作为整份替换项入队（与字段暂存互斥，确认后替换）；导入密钥只保留
+  在内存中，支持按中文别名模板带入并还原为原始键名（原始键亦可）。导出/复制/
+  下载保持只读即时；配置编辑不再提供旧“保存草稿”“应用配置”入口，保留“重置
+  更改”、版本历史、差异与 drift 查看。
+- 设置页控件样式统一：新增 `.input-sm`（28px 紧凑选择/输入）、`.input-area`
+  （多行文本/密钥覆盖）、`.checkbox`/`.radio` 共享类，`.field-label` 统一为
+  12px 中等字重 `ink-2`，`.input` 系列加入 `transition-colors duration-150`；
+  迁移组件与未迁移的用户/令牌/审计面板均改用共享类，不新增 JS 表单组件。
+- 顶栏窄屏适配：保存按钮 `<sm` 只显图标与状态圆点、保存队列按钮在各宽度以紧凑
+  图标按钮可见、品牌区 `<sm` 隐藏以保留导航宽度。
+
+**涉及模块**
+
+- 前端暂存内核：`web/src/lib/pending/`（`types.ts` 项/状态/阶段/错误模型、
+  `queue-core.ts` 合并/互斥/撤销/重置/选择器纯逻辑、`queue.svelte.ts` runes
+  store、`executor.ts` 阶段管线与重试分类、`save.svelte.ts` 单飞控制器）。
+- 保存 UI 与外壳：`web/src/lib/components/save/`（`SaveButton`、`SavePanel`、
+  `save-display`）、`web/src/lib/components/AppShell.svelte`（保存面板挂载、
+  退出确认/保存中提示、用户队列属主、`beforeunload` 生命周期）。
+- 设置域组件：`web/src/routes/settings/+page.svelte` 与 `NtpPanel`、
+  `SettingsForm`、`SettingsTransferPanel`、`SettingsVersionsPanel`、
+  `ServiceControlPanel`、`SettingsSyslogTestPanel` 等改为入队；用户/令牌/审计
+  面板保持即时写并统一样式类。
+- 样式：`web/src/app.css`（`.field-label`/`.input`/`.input-sm`/`.input-area`/
+  `.checkbox`/`.radio`）。
+- 测试：新增 `web/src/lib/pending/{queue-core,executor,save-contract}.test.ts`、
+  `web/src/lib/components/save/save-ui.test.ts`、
+  `web/src/lib/components/settings/{settings-pending,settings-controls}.test.ts`、
+  `web/e2e/mocks.ts` 与 `web/e2e/specs/save-flow.spec.ts`；更新既有 E2E
+  （`ntp-settings`、`service-control`、`rules-auth-key`、`auth-flow`、
+  `open-mode`、`top-nav`、`info-hint` 等）为队列语义。
+- 文档：`docs/USER.md`、`docs/ADMIN.md`、`docs/KNOWN_ISSUES.md`、
+  `web/README.md`、`web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、
+  `docs/INSTALL.md`、`docs/UPGRADE.md`、`docs/RUNBOOK.md`、`CONTEXT.md`。
+- 无后端、API、OpenAPI 或数据库迁移变更。
+
+**行为变化**
+
+- 设置页原先“保存草稿 → 到应用与版本点击应用”“操作后立即请示 helper”的即时
+  写入流程，改为编辑/确认入队 → 顶栏「保存」统一自动应用（按需自动重启）；
+  NTP 字段保存应用时由后端按需自动下发主机，无需再单独点击下发。
+- 导入密钥覆盖支持中文别名模板（`中文别名=***`，原名亦可），提交前还原；密钥
+  只保存在内存，不写本地存储、版本快照或审计。
+- 未迁移域保持原有即时写行为：告警处置/批量处置/抑制、资产与网段、用户管理、
+  API 令牌、规则页的更新/回滚。
+
+**测试与门禁**
+
+- Vitest **65 个测试文件 / 864 个用例**全部通过；Playwright E2E **20 个 spec /
+  80 passed**（新增 `save-flow.spec.ts` 8 个用例：入队零写请求、顶栏保存
+  PATCH→apply→按需自动重启 mock→health 恢复、撤销同步、失败保留与重试、跨路由
+  定位、退出确认、危险操作入队与保存执行）。
+- 门禁 `scripts/ci.sh web openapi e2e embed` 通过：lint 通过、svelte-check 0
+  errors / 2 条既有 `AlertDrawer.svelte` warning、OpenAPI contract up to date、
+  embed 退出码 0。
+
+**未迁移与限制**
+
+- 暂存队列仅存在浏览器内存，刷新/关闭会丢失未保存更改；`beforeunload` 提示不
+  保证所有浏览器都弹窗。
+- E2E 中真实服务重启与真实 NTP 主机下发使用路由 mock，避免触发宿主机控制
+  helper；真实重启恢复/超时/阻塞场景由 Vitest 与后续手工验证覆盖。重启等待超时
+  约 150 秒，优雅停止可能更久；结果未知核对在基线完全不可用时可能保守重试而
+  多生成一个版本（不会误判成功）。
+- 后续扩展点已预留：规则页 202 任务阶段（`rule-tasks`）、一次性凭据阶段
+  （`credentials`）、业务写入阶段（`business`）以及告警/资产/用户令牌/规则页
+  动作接入 `actionHandlers`。
+
 ### 规则签名中文显示与原文可查（2026-12-23）
 
 - 后端签名中文映射：内置种子 `deploy/labels/signature_zh.tsv` 新增 6 条（共 73 条）；`SEED_VERSION` 升至 `2`，升级/启动时按版本标记在一个事务内 upsert 种子并仅刷新 `source='seed'` 行，保留 `manual`/`import` 行，当前版本跳过（操作员清空后同版本重启不回灌）。新增固定句式模板翻译：ThreatFox（`botnet C2 traffic` / `payload delivery` / `credit card skimming`，`ip:port` / `domain` / `url`，家族可缺省，`Unknown malware` 显示为“未知恶意软件”）、SSLBL 证书（`C&C` / `MITM` / `malware distribution` 或家族名）、URLhaus 下载链接、Feodo C2（`online`/`offline`）与 IPsum 固定消息；精确表行优先于模板，模板输出不含上游品牌名。

@@ -144,10 +144,11 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
   最多 8 个；全部由数字和点组成的条目必须是合法 IPv4）。**安装不会写入 NTP
   drop-in，也不修改主机时间同步服务**；首次安装后如需让配置中的 NTP 生效，在
-  设置页“时间同步”标签页点击“下发配置到主机”（`POST
-  /api/v1/system/ntp/apply`，有未应用草稿会 409），或在设置中修改/确认后保存并
-  应用。经典 NTP 无认证、可被伪造/欺骗，只使用可信 NTP 源，企业内网应改为可信
-  内网 NTP 服务器，必要时限制 UDP 123 出向（详见 `ADMIN.md` §2.7）。
+  设置页“时间同步”标签页把“下发配置到主机”确认加入队列并点击顶栏「保存」
+  （执行 `POST /api/v1/system/ntp/apply`，接口在有未应用草稿时会 409，队列会先
+  应用配置），或在设置中修改/确认后点击顶栏「保存」（配置阶段自动 apply 并在需
+  要时自动下发主机）。经典 NTP 无认证、可被伪造/欺骗，只使用可信 NTP 源，企业
+  内网应改为可信内网 NTP 服务器，必要时限制 UDP 123 出向（详见 `ADMIN.md` §2.7）。
 
 ### WebUI 服务控制通道（root helper）
 

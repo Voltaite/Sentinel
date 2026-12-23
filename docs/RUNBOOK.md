@@ -280,10 +280,10 @@ NTP 常见错误排查：
   1. 先核对主机：`GET /api/v1/system/ntp/status` 查看状态，并查看
      `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
      `/etc/chrony/sources.d/sentinel.sources` 的内容。
-  2. 在设置页“时间同步”标签页点“下发配置到主机”（`POST
-     /api/v1/system/ntp/apply`）强制把**当前已应用配置**重新下发，使主机与已应用
-     版本对齐。失败后 `fail_apply` 已把 desired 恢复到上一基线，直接再次
-     `POST /api/v1/settings/apply` 因 NTP 无变化不会触碰主机，不能靠它恢复主机。
+  2. 在设置页“时间同步”标签页把“下发配置到主机”确认加入队列并点击顶栏「保存」
+     （执行 `POST /api/v1/system/ntp/apply`）强制把**当前已应用配置**重新下发，使
+     主机与已应用版本对齐。失败后 `fail_apply` 已把 desired 恢复到上一基线，直接
+     再次 `POST /api/v1/settings/apply` 因 NTP 无变化不会触碰主机，不能靠它恢复主机。
   3. 若要重试原先失败的目标配置：必须重新 PATCH 或导入该配置后再
      `POST /api/v1/settings/apply`。
   若进程在主机 NTP 下发成功之后、SQLite 版本提交之前崩溃或被 `POST

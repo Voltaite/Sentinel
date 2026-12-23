@@ -163,13 +163,18 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 管理员登录 WebUI 后在“设置”页（`/settings`，仅 `effective_role=admin` 可访问）
 操作（后端 API 为 `/api/v1/settings*`）：
 
-1. **编辑草稿**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
+1. **编辑与暂存**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
    GeoIP / 规则调度 / 认证安全”分组修改可编辑字段（NTP 字段为 `ntp_enabled`/
    `ntp_servers`，位于设置页“时间同步”标签页，可查看主机状态并显式下发，见
-   §2.7），点击保存（`PATCH /settings`）只写 `settings_desired`，不生成文件、不改
-   主机、不生效。
+   §2.7）；修改即时加入仅浏览器内存的待保存队列（不持久化、不立即发写请求），
+   顶栏「保存」按钮与保存队列面板展示待保存/失败/阻塞计数与阶段进度。点击顶栏
+   「保存」后统一执行：配置阶段先 `PATCH /settings`（只写 `settings_desired`），
+   再自动 `POST /settings/apply` 生成文件并生效；不再有旧“保存草稿”“应用配置”
+   按钮。危险操作（服务重启/重载、NTP 显式下发/重新同步、导入、回滚、重新生成）
+   在加入队列时确认，保存时不再二次确认。
 2. **查看 diff**：显示当前草稿相对 applied 配置的差异（含 `[ntp]`）；界面差异默认展示清洗后内容（上游地址显示「上游地址见关于与许可」）。
-3. **apply**：生成运行时文件并生效（`POST /settings/apply`），成功后产生新版本；
+3. **apply（顶栏保存后自动执行）**：生成运行时文件并生效
+   （`POST /settings/apply`，由保存管线自动调用），成功后产生新版本；
    响应 `applied_runtime` 列出已热生效的字段（`syslog.*`、部分 `pcap.*`：
    `retention_days`/`max_bytes`/`ring_budget_bytes`/`disk_high_watermark`/
    `per_flow_max_bytes`/`extract_before_sec`/`extract_after_sec`，以及相对上次
@@ -185,18 +190,25 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    `retention-policy.json` 会带有效 `mode`、`effective_ring_dir`、
    `ring_cleanup_enabled` 与 ring 预算字段；`suricata.yaml` 按有效模式渲染。响应
    列出生成文件哈希；界面按功能名展示生成文件（检测引擎配置/规则包含文件/数据保留策略/Syslog 配置/Sentinel 配置）；若磁盘文件与版本记录不一致（drift），页面提供
-   `regenerate=true` 修复。
+   `regenerate=true` 修复（确认后作为整份替换入队，点击顶栏保存执行）。
 4. **版本历史与回滚**：可查看各版本状态（`applied`/`superseded`/`rejected`，界面显示已应用/已被取代/被拒绝）、
-   diff 与脱敏快照（界面默认展示清洗后内容）；选择 `applied`/`superseded` 版本回滚（`POST
+   diff 与脱敏快照（界面默认展示清洗后内容）；选择 `applied`/`superseded` 版本回滚
+   （确认后作为整份替换项入队并替换暂存字段，点击顶栏保存执行 `POST
    /settings/rollback`）会生成一个新版本（`source_version` 指向被回滚版本）。
    回滚**只恢复非 secret 配置**，当前已保存的 secret 值保留；若回滚后的 `[ntp]`
    与当前基线不同，会经 helper 下发旧值（失败则回滚失败并记录 `rejected`）。
-5. **导入/导出**：`GET /settings/export` 导出脱敏 TOML（`***`）；界面展示经清洗，复制/下载仍保留原始上游地址（仅密钥脱敏），API 导出契约不变；导入
-   `POST /settings/import` 校验后直接 apply，TOML 上限 256 KiB、secrets 上限
-   128 项。导入/导出与版本快照包含 `[ntp]`；旧配置或旧导出缺 `[ntp]` 时使用默认
-   值，若默认值与当前基线不同会触发主机下发。
-6. **syslog 测试**：`POST /settings/syslog/test` 用当前 applied 配置发送测试报文，
-   未启用返回 409，收集端失败返回 503。
+5. **导入/导出**：`GET /settings/export` 导出脱敏 TOML（`***`）为只读即时操作；
+   界面展示经清洗，复制/下载仍保留原始上游地址（仅密钥脱敏），API 导出契约不变。
+   导入校验通过并确认后作为整份替换项入队（替换暂存字段），点击顶栏保存后执行
+   `POST /settings/import` 并自动 apply；TOML 上限 256 KiB、secrets 上限 128 项。
+   secrets 行使用 `名称=值`，支持按中文别名模板带入并还原为原始键名（原始键亦
+   可），密钥只保存在内存中，不写页面存储、版本快照或审计。导入/导出与版本快照
+   包含 `[ntp]`；旧配置或旧导出缺 `[ntp]` 时使用默认值，若默认值与当前基线不同会
+   在保存应用时触发主机下发。
+6. **syslog 测试**：点击后加入待保存队列（动作项），点击顶栏保存后在配置后动作
+   阶段执行 `POST /settings/syslog/test`，用当时 applied 配置发送测试报文；
+   未启用返回 409，收集端失败返回 503。服务重启/规则重载/NTP 显式下发/重新同步
+   同样确认后入队、保存时按阶段执行；用户/令牌/审计面板保持即时写。
 
 bootstrap 键（`paths.*`、`server.bind`、`server.web_root`、
 `storage.sqlite.path`、`suricata.*`、`doctor` 等）不能通过 settings 修改，必须在
@@ -530,16 +542,16 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   desired 恢复到上一基线，因 NTP 无变化该调用不会触碰主机。统一按三步恢复：
   ① 用 `GET /api/v1/system/ntp/status` 核对主机状态，并查看
   `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
-  `/etc/chrony/sources.d/sentinel.sources`；② 在设置页“时间同步”标签页点“下发
-  配置到主机”（`POST /api/v1/system/ntp/apply`）强制把当前已应用配置重新下发，
-  使主机与已应用版本对齐；③ 若要重试原先失败的目标配置，必须重新 PATCH/导入该
-  配置后再 apply。
+  `/etc/chrony/sources.d/sentinel.sources`；② 在设置页“时间同步”标签页把“下发
+  配置到主机”确认加入队列并点击顶栏「保存」（执行 `POST /api/v1/system/ntp/apply`）
+  强制把当前已应用配置重新下发，使主机与已应用版本对齐；③ 若要重试原先失败的
+  目标配置，必须重新 PATCH/导入该配置后再保存并应用。
 - **首次下发主机**：安装/卸载不写入也不改动主机 NTP 配置（不在 `install.sh` 中
   创建 drop-in 文件）。首次安装后要让配置中的默认 NTP 生效，有两种方式：在设置页
-  “时间同步”标签页点击“下发配置到主机”（`POST /api/v1/system/ntp/apply`，使用当前
-  已应用配置；尚无已应用版本时使用启动配置/desired；有未应用草稿时返回 409，界面
-  会在有草稿或未保存更改时禁用按钮并提示先保存并应用），
-  或在设置中修改/确认后保存并应用（`settings/apply`）。
+  “时间同步”标签页把“下发配置到主机”确认加入队列并点击顶栏「保存」（执行
+  `POST /api/v1/system/ntp/apply`，使用当前已应用配置；尚无已应用版本时使用启动
+  配置/desired；接口在有未应用草稿时仍返回 409，队列会先应用配置再执行显式下发），
+  或在设置中修改/确认后保存并应用（`settings/apply` 自动下发）。
 - **主机生效方式**：helper 自动检测主机 NTP 服务，优先级为 chrony active >
   systemd-timesyncd active > 已安装 chrony > 已安装 systemd-timesyncd；都不存在时
   `apply-ntp` 返回 `ntp_no_service`（status 返回 `available=false` 降级）。
@@ -646,15 +658,17 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `SENTINEL_CONTROL_UPGRADE_LOCK`/`SENTINEL_CONTROL_TEST_PATH` 一样仅在
   `SENTINEL_CONTROL_TESTING=1` 时生效，生产单元不设置。详见 §8.4。
 - **设置页与降级**：管理员在设置页“时间同步”标签页查看主机状态（“最后同步时间
-  （北京时间）”，24 小时制）、修改并保存 NTP 草稿（“启用系统时间同步”、NTP
-  服务器列表的添加/删除/上移/下移、“保存草稿”/“重置更改”）、到“应用与
-  版本”标签页应用、执行“刷新状态”“重新同步”“下发配置到主机”（下发/重新同步有
-  二次确认）；有草稿或未保存更改时下发按钮禁用并提示，冷却期提示 429，有草稿
-  409，另一 NTP 操作占用提示冲突 409，helper 失败/未安装提示 503，状态接口降级
-  时显示“服务不可用”与原因。外部刷新在草稿未改动时自动同步草稿；有未保存更改时
-  保留用户草稿并显示 stale 提示条与“放弃草稿并加载最新配置”按钮（重置采用最新
-  配置而非旧基线，保存只提交相对基线的改动并用 PATCH 响应更新基线）。保存草稿
-  只更新页面 settings，不单独刷新主机状态；apply/rollback/import 后才刷新状态。
+  （北京时间）”，24 小时制），修改字段即加入配置队列（“启用系统时间同步”、NTP
+  服务器列表的添加/删除/上移/下移，与配置编辑合并为同一个保存项；保留“重置更改”，
+  无“保存草稿”按钮），点击顶栏「保存」后配置阶段自动应用并在 NTP 配置变化时自动
+  下发主机；另可执行“刷新状态”，以及“重新同步”“下发配置到主机”（二者确认后加入
+  待保存队列，点击顶栏保存在配置应用与按需重启之后执行）。冷却期提示 429，接口在有
+  草稿时返回 409（队列会先应用配置），另一 NTP 操作占用提示冲突 409，helper 失败/
+  未安装提示 503，状态接口降级时显示“服务不可用”与原因。外部刷新在无暂存更改时
+  自动同步草稿；有暂存更改时保留用户草稿并显示 stale 提示条与“放弃草稿并加载最新
+  配置”按钮（重置采用最新配置而非旧基线，保存只提交相对基线的改动并用 PATCH 响应
+  更新基线）。字段编辑只入队，不单独刷新主机状态；保存应用、回滚/导入或显式下发/
+  重新同步执行后才刷新状态。
   503 `host_control_failed` 提示“NTP 配置未应用到主机：<中文原因>（已保留上一
   版本，可在版本历史查看被拒绝记录）”，409 待应用草稿映射为中文提示。
   旧版 helper 不支持 `ntp-status`/`apply-ntp` 时，
@@ -947,8 +961,8 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   非 hot 的 bootstrap/PCAP 目录等变更需要这次重启才生效。`POST
   /api/v1/system/restart` 不检查 NTP gate：若在主机 NTP 下发成功之后、SQLite
   版本提交之前触发重启（或进程崩溃），补偿不会执行，重启后主机 NTP 可能与已应用
-  版本不一致且无自动对账，按 §2.7“失败后的恢复对齐”核对并用“下发配置到主机”
-  重新对齐，或重新 PATCH/导入目标配置后 apply。
+  版本不一致且无自动对账，按 §2.7“失败后的恢复对齐”核对并把“下发配置到主机”
+  加入队列后保存以重新对齐，或重新 PATCH/导入目标配置后保存应用。
 - **重载检测规则**：优先通过 Suricata 命令 socket 执行
   `ruleset-reload-rules`；命令 socket 不可达时回退 helper 执行
   `systemctl reload suricata.service`。规则重载不中断抓包，且**不会重新读取
@@ -999,7 +1013,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 | Suricata 重启/EVE 断开 | `eve_connected` 变 false 后 consumer 会重建监听；恢复后看 `last_event_at` 与 `events_total` 是否前进。 |
 | 坏规则候选 | 更新失败会保留上一 `current` 并记录 `last_update.status=failed`；`sensor status` 报 `rule_reload_failed`，修复源后用 `rules update` 恢复或 `rules rollback`。 |
 | 服务被 kill/崩溃 | 重启服务；SQLite 自带 WAL 与 `integrity_check` 验证，已落 spool 批次会重放，新事件继续入库。 |
-| NTP 下发失败/补偿失败/崩溃或重启中断 | 看 503 `host_control_failed` 的 helper 错误（`ntp_no_service`/`ntp_dir_missing`/`ntp_chrony_include_missing`/`ntp_write_failed`/`ntp_service_failed`）；500 `apply_failed` 时看版本历史 rejected 的 `status_message` 是否含 `(host NTP rolled back)` 或 `(host NTP rollback failed)`。恢复对齐见 §2.7：先用 `GET /api/v1/system/ntp/status` 与主机 drop-in 核对，再在“时间同步”标签页点“下发配置到主机”强制重下当前已应用配置；重试原失败目标需重新 PATCH/导入后再 apply（不要直接再次 settings/apply）。 |
+| NTP 下发失败/补偿失败/崩溃或重启中断 | 看 503 `host_control_failed` 的 helper 错误（`ntp_no_service`/`ntp_dir_missing`/`ntp_chrony_include_missing`/`ntp_write_failed`/`ntp_service_failed`）；500 `apply_failed` 时看版本历史 rejected 的 `status_message` 是否含 `(host NTP rolled back)` 或 `(host NTP rollback failed)`。恢复对齐见 §2.7：先用 `GET /api/v1/system/ntp/status` 与主机 drop-in 核对，再在“时间同步”标签页把“下发配置到主机”确认入队并点顶栏「保存」以强制重下当前已应用配置；重试原失败目标需重新 PATCH/导入后再保存并应用（不要直接再次 settings/apply）。 |
 | 磁盘满或异常中断残留 | 清理 `/var/lib/sentinel/backups/clickhouse` 中残留的 `sentinel-backup-*`/`sentinel-restore-*`、目标旁的 `.restore-*` 临时文件，以及 PCAP `tmp/`；确认后再重跑备份/恢复。 |
 
 各场景的实测数字、降级路径与限制见 `RUNBOOK.md` 与仓库内的

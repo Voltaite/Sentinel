@@ -394,8 +394,9 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
 1. 在 <https://auth.abuse.ch/> 免费注册并获取 Auth-Key（不要写入仓库、文档或
    发布包；本文件不写值）。
 2. 管理员登录 WebUI `/settings` → “规则调度”分组，在每个规则源的“规则源访问密钥”
-   密码框中设置新值（write-only：不回显，保留/设置/清除三态），保存草稿
-   （`PATCH /api/v1/settings`，字段 `rule_source_auth_keys`）后点击“应用”。
+   密码框中设置新值（write-only：不回显，保留/设置/清除三态），加入待保存队列后
+   点击顶栏「保存」（`PATCH /api/v1/settings`，字段 `rule_source_auth_keys`，随后
+   自动 apply；规则源变更需重启时会自动重启一次并等待恢复）。
    也可以把 key 写入 secret store 的 `rules.sources.<name>.auth_key`（secret 文件
    由键按 slug 规则转换，布局见 `RUNBOOK.md` §6）。key 不写入生成的 TOML、版本
    快照、导出、API、日志、状态文件、manifest 或 ClickHouse，也不回显。
@@ -462,8 +463,9 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
    许可为 The Unlicense（公共领域）；`ip-list` 解析 IPv4 单地址与 CIDR，容忍
    `IP<TAB>score`，IPv6/畸形行宽松跳过并汇总 warn，0 条有效条目按空 payload
    失败并回退 last good，缓存扩展名 `.list`。
-2. 应用配置：WebUI 设置页不能直接增删规则源；通过设置页“导入”配置 TOML/apply，
-   或 CLI apply/导入 TOML（若使用 settings applied 配置，只改磁盘 TOML 不生效）。
+2. 应用配置：WebUI 设置页不能直接增删规则源；通过设置页“导入”配置 TOML（确认
+   入队后点击顶栏「保存」自动应用），或 CLI apply/导入 TOML（若使用 settings
+   applied 配置，只改磁盘 TOML 不生效）。
    `rules.sources` 非热更新，apply 响应/页面会列入 `needs_restart`。
 3. 重启 `sentinel serve`（`sudo systemctl restart sentinel.service`）使新源生效。
 4. 验证：执行 `sentinel --config /etc/sentinel/sentinel.toml rules update --check`
