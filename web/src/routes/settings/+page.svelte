@@ -1,15 +1,11 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { onMount } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 
 	import {
-		applySettings,
 		getSettings,
 		listSettingsVersions,
-		patchSettings,
-		rollbackSettings,
 		type SettingsApplyResult,
-		type SettingsPatch,
 		type SettingsSummary,
 		type SettingsVersionItem
 	} from '$lib/api/client';
@@ -26,16 +22,22 @@
 	import SettingsUsersPanel from '$lib/components/settings/SettingsUsersPanel.svelte';
 	import SettingsVersionsPanel from '$lib/components/settings/SettingsVersionsPanel.svelte';
 	import {
-		canAccessSettings,
-		errorFieldErrors,
-		settingsAccessMessage,
-		settingsErrorMessage
-	} from '$lib/settings/model';
+		clearConfigFieldGroup,
+		clearLocate,
+		hasStagedConfigFields,
+		hasStagedConfigReplace,
+		pendingState,
+		stageConfigReplace
+	} from '$lib/pending/queue.svelte';
+	import type { LocateTarget } from '$lib/pending/types';
 	import { generatedFileNameLabel } from '$lib/settings/format';
 	import { settingKeyLabel } from '$lib/settings/labels';
+	import { canAccessSettings, settingsAccessMessage, settingsErrorMessage } from '$lib/settings/model';
+	import { dialogFocus } from '$lib/ui/dialog';
 	import { formatTimestamp } from '$lib/utils/format';
 
 	type TabId = 'config' | 'ntp' | 'apply' | 'transfer' | 'users' | 'audit' | 'tokens';
+	type RegenerateSource = 'drift' | 'apply';
 
 	const TABS: { id: TabId; label: string }[] = [
 		{ id: 'config', label: '配置编辑' },
@@ -61,43 +63,40 @@
 	let applyResult = $state<SettingsApplyResult | null>(null);
 	let rollbackNotice = $state<string | null>(null);
 
-	let saving = $state(false);
-	let patchFieldErrors = $state<Record<string, string>>({});
 	let formKey = $state(0);
-	let formDirty = $state(false);
 	let formStale = $state(false);
-	let transferBusy = $state(false);
 	let tokenBusy = $state(false);
 	let userBusy = $state(false);
-	let syslogBusy = $state(false);
-	let serviceBusy = $state(false);
-	let ntpBusy = $state(false);
 	let ntpStatusRefreshKey = $state(0);
-
-	let applying = $state<'apply' | 'regenerate' | null>(null);
-	let rollingBack = $state(false);
+	let regenerateDialog = $state<RegenerateSource | null>(null);
 	let activeTab = $state<TabId>('config');
 
 	let alive = true;
 	let loadStarted = false;
 	let requestId = 0;
 	let versionsRequestId = 0;
-	let resetFormAfterLoad = false;
 
 	let canAccess = $derived(canAccessSettings($sessionStore.user));
 	let accessMessage = $derived(settingsAccessMessage($sessionStore.user));
-	let busy = $derived(
-		applying !== null ||
-			rollingBack ||
-			saving ||
-			transferBusy ||
-			tokenBusy ||
-			userBusy ||
-			syslogBusy ||
-			serviceBusy ||
-			ntpBusy
+	let saving = $derived(
+		['saving', 'applying', 'restarting'].includes(pendingState.saveState) ||
+			pendingState.restartCheckInFlight
 	);
+	let busy = $derived(saving || tokenBusy || userBusy);
 	let driftFiles = $derived(settings?.drift_files.filter((file) => file.drift) ?? []);
+	let stagedFieldChanges = $derived(
+		pendingState.items.some(
+			(item) => item.key === 'settings:config' && item.op === 'settings.patch'
+		) ||
+			hasStagedConfigFields()
+	);
+	let stagedReplace = $derived(
+		pendingState.items.find(
+			(item) => item.key === 'settings:config' && item.op === 'settings.replace'
+		) ?? null
+	);
+	let hasStagedReplace = $derived(Boolean(stagedReplace) || hasStagedConfigReplace());
+	let regenerateReplacesStaged = $derived(stagedFieldChanges || hasStagedReplace);
 
 	onMount(() => {
 		return () => {
@@ -112,6 +111,33 @@
 			loadStarted = true;
 			void loadAll(true);
 		}
+	});
+
+	let lastSettingsRevision = untrack(() => pendingState.dataRevision.settings ?? 0);
+	let lastNtpRevision = untrack(() => pendingState.dataRevision.ntp ?? 0);
+
+	$effect(() => {
+		const revision = pendingState.dataRevision.settings ?? 0;
+		if (revision === lastSettingsRevision) return;
+		lastSettingsRevision = revision;
+		void syncAfterSettingsRevision();
+	});
+
+	$effect(() => {
+		const revision = pendingState.dataRevision.ntp ?? 0;
+		if (revision === lastNtpRevision) return;
+		lastNtpRevision = revision;
+		bumpNtpStatusRefresh();
+	});
+
+	$effect(() => {
+		const result = pendingState.summary?.applyResult ?? null;
+		if (!result) return;
+		applyResult = result;
+		rollbackNotice =
+			result.source_version != null
+				? `已回滚到版本 v${result.source_version} 并生成新版本 v${result.version}；回滚只恢复非敏感配置，已保存的密钥值保留当前，不随版本恢复。`
+				: null;
 	});
 
 	async function loadVersions(limit = versionsLimit): Promise<void> {
@@ -157,12 +183,8 @@
 			if (settingsOutcome.status === 'fulfilled') {
 				settings = settingsOutcome.value;
 				loadError = null;
+				actionError = null;
 				settingsOk = true;
-				if (resetFormAfterLoad) {
-					resetFormAfterLoad = false;
-					formStale = false;
-					formKey += 1;
-				}
 			} else {
 				const message = settingsErrorMessage(settingsOutcome.reason, 'load');
 				if (!settings || initial) {
@@ -193,23 +215,37 @@
 		if (!canAccess || loading || refreshing || busy) return;
 		actionError = null;
 		actionNotice = null;
-		patchFieldErrors = {};
+		const hasStagedFields = hasStagedConfigFields();
 		const ok = await loadAll(false);
 		if (!alive || !ok) return;
-		if (!formDirty) {
+		if (!hasStagedFields) {
 			formStale = false;
 			formKey += 1;
 		} else {
 			formStale = true;
 			actionNotice =
-				'已刷新服务器配置，但表单保留了未保存草稿（基于刷新前的快照）；保存草稿或点击“重置更改”（放弃草稿并加载最新配置）后表单会同步最新配置。';
+				'已刷新服务器配置，但表单保留了待保存更改（基于刷新前的快照）；点击顶栏保存、重置更改或“放弃草稿并加载最新配置”后表单会同步最新配置。';
 		}
 	}
 
+	function configContributionExists(): boolean {
+		return pendingState.items.some(
+			(item) =>
+				item.key === 'settings:config' &&
+				item.op === 'settings.patch' &&
+				Boolean(item.contributions?.config)
+		);
+	}
+
 	function reloadLatestForm(): void {
-		patchFieldErrors = {};
+		if (!hasStagedConfigReplace() && configContributionExists()) {
+			try {
+				clearConfigFieldGroup('config');
+			} catch {
+				// Ignore a queue that became busy.
+			}
+		}
 		formKey += 1;
-		formDirty = false;
 		formStale = false;
 		actionNotice = null;
 	}
@@ -228,32 +264,6 @@
 		return !Number.isFinite(value) || value < 1 || value > 500;
 	}
 
-	const RELATED_FIELD_ERRORS: Record<string, string[]> = {
-		syslog_tls_key: ['syslog_tls_key', 'syslog_tls_cert'],
-		syslog_tls_cert: ['syslog_tls_cert', 'syslog_tls_key']
-	};
-
-	function clearPatchFieldError(key: string): void {
-		const keys = RELATED_FIELD_ERRORS[key] ?? [key];
-		const next = { ...patchFieldErrors };
-		let changed = false;
-		for (const target of keys) {
-			if (target in next) {
-				delete next[target];
-				changed = true;
-			}
-		}
-		if (changed) patchFieldErrors = next;
-	}
-
-	function setFormDirty(value: boolean): void {
-		formDirty = value;
-	}
-
-	function setTransferBusy(value: boolean): void {
-		transferBusy = value;
-	}
-
 	function setTokenBusy(value: boolean): void {
 		tokenBusy = value;
 	}
@@ -262,147 +272,158 @@
 		userBusy = value;
 	}
 
-	function setSyslogBusy(value: boolean): void {
-		syslogBusy = value;
-	}
-
-	function setServiceBusy(value: boolean): void {
-		serviceBusy = value;
-	}
-
-	function setNtpBusy(value: boolean): void {
-		ntpBusy = value;
-	}
-
 	function bumpNtpStatusRefresh(): void {
 		ntpStatusRefreshKey += 1;
 	}
 
-	async function handleNtpSaved(next: SettingsSummary): Promise<void> {
-		if (!alive) return;
-		settings = next;
-		await loadAll(false);
-	}
-
-	async function handleSave(patch: SettingsPatch): Promise<boolean> {
-		if (!canAccess) return false;
-		if (saving || applying !== null || rollingBack || transferBusy || tokenBusy || userBusy) return false;
-		saving = true;
-		actionError = null;
-		actionNotice = null;
-		patchFieldErrors = {};
-		try {
-			const next = await patchSettings(patch);
-			if (!alive) return false;
-			settings = next;
-			patchFieldErrors = {};
-			formStale = false;
-			formKey += 1;
-			actionNotice = next.draft_pending
-				? '草稿已保存，需要点击“应用配置”后才会生效；下方已显示与已应用版本的差异。'
-				: '草稿已保存，当前没有待应用变更。';
-			return true;
-		} catch (error) {
-			if (!alive) return false;
-			const message = settingsErrorMessage(error, 'patch');
-			const fieldErrors = errorFieldErrors(error);
-			patchFieldErrors = fieldErrors;
-			actionError =
-				Object.keys(fieldErrors).length > 0
-					? `保存草稿失败，请修正标出的字段：${message}`
-					: `保存草稿失败：${message}`;
-			return false;
-		} finally {
-			if (alive) saving = false;
-		}
-	}
-
-	async function runApply(regenerate: boolean): Promise<void> {
-		if (
-			!canAccess ||
-			applying !== null ||
-			rollingBack ||
-			saving ||
-			transferBusy ||
-			tokenBusy ||
-			userBusy
-		) {
+	async function syncAfterSettingsRevision(): Promise<void> {
+		if (!alive || !canAccess) return;
+		const configItemAtStart = pendingState.items.some(
+			(item) => item.key === 'settings:config'
+		);
+		if (configItemAtStart) {
+			// A staged or failed config item still owns the draft; refresh read-only
+			// data first and only mark the snapshot stale after the load succeeds.
+			const ok = await loadAll(false);
+			if (!alive || !ok) return;
+			actionNotice = null;
+			if (pendingState.items.some((item) => item.key === 'settings:config')) {
+				formStale = true;
+				actionNotice =
+					'已刷新服务器配置，但表单保留了待保存更改（基于刷新前的快照）；点击顶栏保存、重置更改或“放弃草稿并加载最新配置”后表单会同步最新配置。';
+			} else {
+				formStale = false;
+				formKey += 1;
+			}
 			return;
 		}
-		applying = regenerate ? 'regenerate' : 'apply';
-		actionError = null;
+		// The saved config item has already been cleared when this revision is
+		// observed. Remount the draft form before the new settings prop arrives
+		// so the old draft cannot re-stage the just-saved value; it is remounted
+		// again below with the refreshed settings snapshot.
+		formStale = false;
+		formKey += 1;
+		const ok = await loadAll(false);
+		if (!alive || !ok) return;
 		actionNotice = null;
-		rollbackNotice = null;
+		const configItemPending = pendingState.items.some(
+			(item) => item.key === 'settings:config'
+		);
+		if (configItemPending) {
+			formStale = true;
+		} else {
+			formStale = false;
+			formKey += 1;
+		}
+	}
+
+	function requestRegenerate(source: RegenerateSource): void {
+		if (!canAccess || saving) return;
+		regenerateDialog = source;
+	}
+
+	function cancelRegenerate(): void {
+		if (saving) return;
+		regenerateDialog = null;
+	}
+
+	function confirmRegenerate(): void {
+		const source = regenerateDialog;
+		if (!source || saving) return;
 		try {
-			const result = await applySettings({ regenerate });
-			if (!alive) return;
-			applyResult = result;
-			actionNotice = regenerate
-				? `已重新生成全部文件并应用：版本 v${result.version}。`
-				: `配置已应用：版本 v${result.version}。`;
-			if (result.needs_restart.length > 0) {
-				actionNotice += ` 有 ${result.needs_restart.length} 项需重启 Sentinel 服务才会生效。`;
+			stageConfigReplace({
+				kind: 'regenerate',
+				target:
+					source === 'drift'
+						? { tab: 'apply', anchor: 'settings-drift' }
+						: { tab: 'apply' }
+			});
+		} catch {
+			return;
+		}
+		regenerateDialog = null;
+	}
+
+	let handledLocateNonce = 0;
+	$effect(() => {
+		const loaded = settings !== null;
+		const request = pendingState.locateRequest;
+		// Keep a cross-route locate request until settings are loaded (or a retry
+		// succeeds); clearing it while still loading would drop the target tab.
+		if (!loaded || !request) return;
+		if (request.nonce === handledLocateNonce) return;
+		handledLocateNonce = request.nonce;
+		void handleLocateRequest(request.target);
+	});
+
+	async function waitForDomTurn(): Promise<void> {
+		await tick();
+		if (typeof requestAnimationFrame === 'function') {
+			await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+		}
+	}
+
+	async function resolveAnchorElement(anchor: string): Promise<HTMLElement | null> {
+		const normalized = anchor.replace(/[^a-zA-Z0-9_-]/g, '');
+		if (!normalized) return null;
+		const selector = `[data-anchor="${normalized}"]`;
+		let element = document.querySelector<HTMLElement>(selector);
+		if (element) return element;
+		await tick();
+		element = document.querySelector<HTMLElement>(selector);
+		if (element) return element;
+		await waitForDomTurn();
+		return document.querySelector<HTMLElement>(selector);
+	}
+
+	function scrollPanelTop(tab: TabId): void {
+		const panel = document.getElementById(`settings-panel-${tab}`);
+		(panel ?? document.querySelector<HTMLElement>('main'))?.scrollIntoView({ block: 'start' });
+	}
+
+	async function handleLocateRequest(target: LocateTarget): Promise<void> {
+		const requested = target.tab;
+		const knownTab = TABS.some((entry) => entry.id === requested);
+		const tab: TabId = knownTab ? (requested as TabId) : 'config';
+		const hasField = Boolean(target.field);
+		const hasAnchor = Boolean(target.anchor);
+		if (!knownTab) {
+			if (activeTab !== 'config') activeTab = 'config';
+			await tick();
+			scrollPanelTop('config');
+			clearLocate();
+			return;
+		}
+		if (hasField && (tab === 'config' || tab === 'ntp')) {
+			if (activeTab !== tab) activeTab = tab;
+			await tick();
+			return;
+		}
+		if (!hasAnchor && !hasField && (tab === 'config' || tab === 'ntp')) {
+			if (activeTab !== tab) activeTab = tab;
+			await tick();
+			return;
+		}
+		if (activeTab !== tab) activeTab = tab;
+		await tick();
+		if (hasAnchor) {
+			const element = await resolveAnchorElement(target.anchor ?? '');
+			if (element) {
+				element.scrollIntoView({ block: 'center' });
+			} else {
+				await waitForDomTurn();
+				scrollPanelTop(tab);
 			}
-			await loadAll(false);
-			bumpNtpStatusRefresh();
-		} catch (error) {
-			if (!alive) return;
-			applyResult = null;
-			actionError = `${regenerate ? '重新生成并应用失败' : '应用配置失败'}：${settingsErrorMessage(
-				error,
-				'apply'
-			)}`;
-			resetFormAfterLoad = true;
-			await loadAll(false);
-			bumpNtpStatusRefresh();
-		} finally {
-			if (alive) applying = null;
+			clearLocate();
+			return;
 		}
-	}
-
-	async function handleRollback(version: number): Promise<{ ok: boolean; error?: string }> {
-		if (!canAccess) return { ok: false, error: '仅管理员可回滚配置。' };
-		if (rollingBack || applying !== null || saving || transferBusy || tokenBusy || userBusy) {
-			return { ok: false, error: '当前有其它写操作正在进行，请稍后再试。' };
+		let panel = document.getElementById(`settings-panel-${tab}`);
+		if (!panel) {
+			await waitForDomTurn();
+			panel = document.getElementById(`settings-panel-${tab}`);
 		}
-		rollingBack = true;
-		actionError = null;
-		actionNotice = null;
-		try {
-			const result = await rollbackSettings(version);
-			if (!alive) return { ok: false, error: '页面已离开。' };
-			applyResult = result;
-			rollbackNotice = `已回滚到版本 v${version} 并生成新版本 v${result.version}；回滚只恢复非敏感配置，已保存的密钥值保留当前，不随版本恢复。`;
-			actionNotice = `配置已回滚：新版本 v${result.version}（来源 v${version}），密钥值保持当前。`;
-			resetFormAfterLoad = true;
-			await loadAll(false);
-			bumpNtpStatusRefresh();
-			return { ok: true };
-		} catch (error) {
-			if (!alive) return { ok: false, error: '页面已离开。' };
-			const message = settingsErrorMessage(error, 'rollback');
-			actionError = `回滚到版本 v${version} 失败：${message}`;
-			resetFormAfterLoad = true;
-			await loadAll(false);
-			bumpNtpStatusRefresh();
-			return { ok: false, error: message };
-		} finally {
-			if (alive) rollingBack = false;
-		}
-	}
-
-	async function handleImported(result: SettingsApplyResult): Promise<void> {
-		applyResult = result;
-		rollbackNotice = null;
-		actionError = null;
-		actionNotice = `导入并应用成功：版本 v${result.version}。`;
-		resetFormAfterLoad = true;
-		await loadAll(false);
-		bumpNtpStatusRefresh();
-	}
-
-	function handleTransferRefresh(): void {
-		void loadAll(false);
+		(panel ?? document.querySelector<HTMLElement>('main'))?.scrollIntoView({ block: 'start' });
+		clearLocate();
 	}
 </script>
 
@@ -415,7 +436,7 @@
 		<div class="min-w-0">
 			<h1 class="text-xl leading-7 font-semibold text-ink">系统设置</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				配置查看/草稿编辑、NTP 时间同步、应用与回滚、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
+				配置编辑、NTP 时间同步、应用与回滚、导入导出、syslog 测试、用户管理、审计日志与 API 令牌（仅管理员可操作）
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -521,7 +542,7 @@
 						{settings.draft_pending ? '草稿待应用' : '与已应用版本一致'}
 					</p>
 					<p class="mt-1 text-[11px] text-ink-3">
-						{settings.draft_pending ? '需在“应用与版本”执行应用' : '与已应用版本一致'}
+						{settings.draft_pending ? '请通过顶栏保存统一应用' : '与已应用版本一致'}
 					</p>
 				</div>
 				<div
@@ -552,32 +573,31 @@
 				</div>
 			</div>
 
-			<ServiceControlPanel
-				disabled={busy}
-				onBusyChange={setServiceBusy}
-				onRefresh={() => loadAll(false)}
-			/>
+			<ServiceControlPanel disabled={busy} />
 
 			<p class="panel-sunken px-3 py-2 text-[12px] leading-snug text-ink-2">
-				说明：保存草稿后不会立即生效，请在“应用与版本”执行应用；部分设置需要重启 Sentinel 服务才能生效。
+				说明：修改设置后请点击顶栏保存统一应用；部分设置需要重启 Sentinel 服务才能生效。
 			</p>
 
 			{#if settings.drift}
-				<section class="min-w-0 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[13px] text-danger">
+				<section
+					class="min-w-0 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-3 text-[13px] text-danger"
+					data-anchor="settings-drift"
+				>
 					<div class="flex flex-wrap items-start justify-between gap-2">
 						<div class="min-w-0">
 							<h2 class="text-[13px] leading-[18px] font-semibold">生成文件不一致：磁盘文件与已应用版本的记录不符</h2>
 							<p class="mt-1 text-[12px] leading-snug">
-								可能是生成文件被手工修改或丢失。可一键重新生成：按当前草稿状态重写全部生成文件并记录新版本。
+								可能是生成文件被手工修改或丢失。可一键重新生成：将加入待保存队列，点击顶栏保存后按当前配置重写全部生成文件并记录新版本。
 							</p>
 						</div>
 						<button
 							type="button"
 							class="btn btn-md btn-danger-solid shrink-0"
-							onclick={() => void runApply(true)}
-							disabled={busy || saving}
+							onclick={() => requestRegenerate('drift')}
+							disabled={saving}
 						>
-							{applying === 'regenerate' ? '正在重新生成…' : '重新生成并修复'}
+							重新生成并修复
 						</button>
 					</div>
 					<ul class="mt-2 space-y-1.5">
@@ -608,17 +628,9 @@
 						<div class="min-w-0">
 							<h2 class="text-[13px] leading-[18px] font-semibold">草稿与已应用版本不同，尚未生效</h2>
 							<p class="mt-1 text-[12px] leading-snug">
-								草稿已保存；点击“应用配置”后才会校验并生成文件、记录新版本。
+								存在尚未应用的配置草稿；请通过顶栏保存统一应用（若待保存队列为空，说明是此前保存的历史草稿）。
 							</p>
 						</div>
-						<button
-							type="button"
-							class="btn btn-md btn-primary shrink-0"
-							onclick={() => void runApply(false)}
-							disabled={busy || saving}
-						>
-							{applying === 'apply' ? '正在应用…' : '应用配置'}
-						</button>
 					</div>
 				</section>
 			{/if}
@@ -656,7 +668,7 @@
 							if (!busy) activeTab = tab.id;
 						}}
 						disabled={busy}
-						title={busy ? '当前有写操作正在进行，完成前不能切换标签页' : undefined}
+						title={busy ? '当前有保存或其他写操作正在进行，完成前不能切换标签页' : undefined}
 					>
 						{tab.label}
 					</button>
@@ -676,7 +688,7 @@
 							role="status"
 						>
 							<span class="min-w-0 break-words">
-								当前表单仍基于刷新前的旧快照（已保留你的未保存草稿）；保存草稿或点击“重置更改”（放弃草稿并加载最新配置）后会同步最新配置。
+								当前表单仍基于刷新前的旧快照（已保留你的待保存更改）；点击顶栏保存、重置更改或“放弃草稿并加载最新配置”后会同步最新配置。
 							</span>
 							<button
 								type="button"
@@ -692,16 +704,12 @@
 						<SettingsForm
 							{settings}
 							disabled={busy}
-							{saving}
-							serverFieldErrors={patchFieldErrors}
-							onSave={handleSave}
-							onClearFieldError={clearPatchFieldError}
-							onDirtyChange={setFormDirty}
+							saving={saving}
 							stale={formStale}
 							onResetToLatest={reloadLatestForm}
 						/>
 					{/key}
-					<SettingsSyslogTestPanel disabled={busy} onBusyChange={setSyslogBusy} />
+					<SettingsSyslogTestPanel disabled={busy} />
 				</div>
 			{:else if activeTab === 'ntp'}
 				<div
@@ -714,9 +722,6 @@
 						{settings}
 						disabled={busy}
 						statusRefreshKey={ntpStatusRefreshKey}
-						onBusyChange={setNtpBusy}
-						onSaved={handleNtpSaved}
-						onRefresh={() => loadAll(false)}
 					/>
 				</div>
 			{:else if activeTab === 'apply'}
@@ -731,31 +736,23 @@
 							<div class="min-w-0">
 								<h2 class="text-[13px] leading-[18px] font-semibold text-ink">应用与重新生成</h2>
 								<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-									应用会校验草稿、生成文件、记录新版本并激活热更新项；失败时保留上一版本并记录被拒绝的版本。
+									通过顶栏保存会统一校验并应用暂存更改、生成文件、记录新版本并激活热更新项；失败时保留上一版本并记录被拒绝的版本。
 								</p>
 							</div>
 							<div class="flex flex-wrap items-center gap-2">
 								<button
 									type="button"
-									class="btn btn-md btn-primary"
-									onclick={() => void runApply(false)}
-									disabled={busy || saving}
-								>
-									{applying === 'apply' ? '正在应用…' : '应用配置'}
-								</button>
-								<button
-									type="button"
 									class="btn btn-md btn-secondary"
-									onclick={() => void runApply(true)}
-									disabled={busy || saving}
+									onclick={() => requestRegenerate('apply')}
+									disabled={saving}
 									title="即使无草稿变更也重新生成生成文件，用于修复生成文件不一致"
 								>
-									{applying === 'regenerate' ? '正在重新生成…' : '重新生成文件'}
+									重新生成文件
 								</button>
 							</div>
 						</header>
 						<p class="mt-2 text-[12px] leading-snug text-ink-3">
-							重新生成会按当前草稿状态重写全部生成文件，并记录一个新版本；用于修复磁盘生成文件被手工修改或丢失的情况。
+							重新生成会按当前配置重写全部生成文件，并记录一个新版本；用于修复磁盘生成文件被手工修改或丢失的情况。点击后会加入待保存队列，由顶栏保存统一执行。
 						</p>
 						{#if settings.needs_restart.length > 0}
 							<p class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] text-warn">
@@ -772,7 +769,6 @@
 						limit={versionsLimit}
 						{busy}
 						onRefresh={refreshVersions}
-						onRollback={handleRollback}
 						onLimitChange={handleVersionsLimitChange}
 					/>
 				</div>
@@ -783,12 +779,7 @@
 					aria-labelledby="settings-tab-transfer"
 					class="min-w-0"
 				>
-					<SettingsTransferPanel
-						disabled={busy}
-						onImported={handleImported}
-						onRefresh={handleTransferRefresh}
-						onBusyChange={setTransferBusy}
-					/>
+					<SettingsTransferPanel disabled={busy} />
 				</div>
 			{:else if activeTab === 'users'}
 				<div
@@ -831,5 +822,54 @@
 				暂无配置数据，请点击刷新重试。
 			</div>
 		{/if}
+	{/if}
+
+	{#if canAccess && regenerateDialog}
+		<div
+			class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+			role="alertdialog"
+			aria-modal="true"
+			aria-label="确认重新生成配置文件"
+			data-testid="regenerate-dialog"
+			use:dialogFocus={{ onCancel: cancelRegenerate }}
+		>
+			<div class="dialog-panel w-full max-w-[440px] p-4">
+				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认重新生成配置文件</h3>
+				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+					确认后将加入待保存队列，点击顶栏保存后按当前配置重新生成全部生成文件并修复漂移并生成新版本；将整份替换当前配置。
+				</p>
+				{#if regenerateReplacesStaged}
+					<p
+						class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-2 text-[12px] leading-snug text-warn"
+						role="alert"
+					>
+						当前存在暂存的字段更改或整份替换项，本次重新生成会整份替换它们。
+						{#if stagedReplace}
+							当前已有暂存的整份替换项（{stagedReplace.summary}），本次重新生成将替换该整份替换项。
+						{:else if hasStagedReplace}
+							当前已有暂存的整份替换项，本次重新生成将替换该整份替换项。
+						{/if}
+					</p>
+				{/if}
+				<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+					<button
+						type="button"
+						class="btn btn-md btn-secondary"
+						onclick={cancelRegenerate}
+						disabled={saving}
+					>
+						取消
+					</button>
+					<button
+						type="button"
+						class="btn btn-md btn-danger-solid"
+						onclick={confirmRegenerate}
+						disabled={saving}
+					>
+						确认重新生成
+					</button>
+				</div>
+			</div>
+		</div>
 	{/if}
 </div>

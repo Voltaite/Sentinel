@@ -16,8 +16,10 @@ import {
 	exportVersionLabel,
 	generatedFileNameLabel,
 	parseSecretsText,
+	resolveSecretAliases,
 	secretsConfiguredLabel,
 	secretsTemplate,
+	secretsTemplateDisplay,
 	secretActionLabel,
 	tokenCreatedNotice,
 	tokenExpiryLabel,
@@ -299,6 +301,95 @@ describe('import/export helpers', () => {
 		expect(secretActionLabel('***')).toContain('保持');
 		expect(secretActionLabel('')).toContain('清除');
 		expect(secretActionLabel('secret')).toBe('设置新值');
+	});
+
+	it('renders Chinese display labels in secret templates and resolves aliases back to raw keys', () => {
+		const keys = [
+			'storage.clickhouse.password',
+			'rules.sources.et.auth_key',
+			'rules.sources.custom.auth_key'
+		];
+		const display = secretsTemplateDisplay(keys);
+		expect(display.text.split('\n')).toEqual([
+			'数据存储密码=***',
+			'规则源访问密钥（通用威胁检测规则）=***',
+			'规则源访问密钥=***'
+		]);
+		expect(Object.keys(display.aliases)).toEqual([
+			'数据存储密码',
+			'规则源访问密钥（通用威胁检测规则）',
+			'规则源访问密钥'
+		]);
+		expect(display.aliases['数据存储密码']).toBe('storage.clickhouse.password');
+		expect(display.aliases['规则源访问密钥（通用威胁检测规则）']).toBe(
+			'rules.sources.et.auth_key'
+		);
+		expect(display.aliases['规则源访问密钥']).toBe('rules.sources.custom.auth_key');
+		const forbidden =
+			/(?:Suricata|ClickHouse|\bEVE\b|ET Open|Emerging Threats|abuse\.ch|SSLBL|ThreatFox|URLhaus|Feodo|IPsum|MaxMind|GeoLite|DB-IP|auth[-_]key|storage_clickhouse|rules\.sources|storage\.clickhouse|\/api\/)/i;
+		for (const line of display.text.split('\n')) {
+			expect(line).toMatch(/^[^=]+=\*\*\*$/);
+			expect(line).not.toMatch(forbidden);
+		}
+		for (const key of keys) {
+			expect(display.text).not.toContain(key);
+		}
+
+		const duplicate = secretsTemplateDisplay([
+			'rules.sources.custom1.auth_key',
+			'rules.sources.custom2.auth_key'
+		]);
+		expect(duplicate.text.split('\n')).toEqual([
+			'规则源访问密钥=***',
+			'规则源访问密钥（2）=***'
+		]);
+		expect(duplicate.aliases['规则源访问密钥']).toBe('rules.sources.custom1.auth_key');
+		expect(duplicate.aliases['规则源访问密钥（2）']).toBe('rules.sources.custom2.auth_key');
+
+		const oddKeys = [
+			'storage.clickhouse.url',
+			'rules.sources.abuse.ch/urlhaus.auth_key',
+			'foo.bar'
+		];
+		const odd = secretsTemplateDisplay(oddKeys);
+		for (const line of odd.text.split('\n')) {
+			expect(line).not.toMatch(forbidden);
+			expect(line.split('=')[0]).toMatch(/[\u4e00-\u9fff]/);
+		}
+		for (const key of oddKeys) expect(odd.text).not.toContain(key);
+
+		const resolved = resolveSecretAliases(
+			{
+				'数据存储密码': '***',
+				'规则源访问密钥（通用威胁检测规则）': 'new-value',
+				'unknown.key': 'keep'
+			},
+			display.aliases
+		);
+		expect(resolved).toEqual({
+			'storage.clickhouse.password': '***',
+			'rules.sources.et.auth_key': 'new-value',
+			'unknown.key': 'keep'
+		});
+
+		const secretsInput = {
+			'数据存储密码': '***',
+			'storage.clickhouse.password': 'explicit-value',
+			'other.key': ''
+		};
+		const aliasesInput = { ...display.aliases };
+		const explicit = resolveSecretAliases(secretsInput, aliasesInput);
+		expect(explicit).toEqual({
+			'storage.clickhouse.password': 'explicit-value',
+			'other.key': ''
+		});
+		expect(explicit['数据存储密码']).toBeUndefined();
+		expect(secretsInput).toEqual({
+			'数据存储密码': '***',
+			'storage.clickhouse.password': 'explicit-value',
+			'other.key': ''
+		});
+		expect(aliasesInput).toEqual(display.aliases);
 	});
 
 	it('parses secrets lines with comments, blanks and actions', () => {

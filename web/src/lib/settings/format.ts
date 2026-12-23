@@ -511,6 +511,74 @@ export function secretsTemplate(keys: string[]): string {
 	return keys.map((key) => `${key}=***`).join('\n');
 }
 
+export interface SecretTemplateDisplay {
+	text: string;
+	aliases: Record<string, string>;
+}
+
+const SECRET_LABEL_FORBIDDEN =
+	/(?:Suricata|ClickHouse|\bEVE\b|ET Open|Emerging Threats|abuse\.ch|SSLBL|ThreatFox|URLhaus|Feodo|IPsum|MaxMind|GeoLite|DB-IP|auth[-_]key|storage_clickhouse|rules\.sources|storage\.clickhouse|\/api\/)/i;
+
+function isSafeSecretDisplayLabel(label: string): boolean {
+	const trimmed = label.trim();
+	if (!trimmed || !/[\u4e00-\u9fff]/.test(trimmed)) return false;
+	if (/[._\\/]/.test(trimmed)) return false;
+	if (SECRET_LABEL_FORBIDDEN.test(trimmed)) return false;
+	return true;
+}
+
+/**
+ * Customer-visible secret template: one `displayLabel=***` line per key with
+ * Chinese labels only. Aliases map each unique display label back to its raw
+ * configuration key, which stays in memory until the import request is built.
+ */
+export function secretsTemplateDisplay(keys: string[]): SecretTemplateDisplay {
+	const aliases: Record<string, string> = {};
+	const lines: string[] = [];
+	const usedCounts = new Map<string, number>();
+	keys.forEach((key, index) => {
+		const candidate = configKeyLabel(key);
+		const base = isSafeSecretDisplayLabel(candidate)
+			? candidate.trim()
+			: `密钥项 ${index + 1}`;
+		let label = base;
+		if (Object.prototype.hasOwnProperty.call(aliases, label)) {
+			let suffix = (usedCounts.get(base) ?? 1) + 1;
+			while (Object.prototype.hasOwnProperty.call(aliases, `${base}（${suffix}）`)) {
+				suffix += 1;
+			}
+			label = `${base}（${suffix}）`;
+			usedCounts.set(base, suffix);
+		} else {
+			usedCounts.set(base, 1);
+		}
+		aliases[label] = key;
+		lines.push(`${label}=***`);
+	});
+	return { text: lines.join('\n'), aliases };
+}
+
+/**
+ * Map display aliases back to raw configuration keys. Explicit raw keys in the
+ * input take precedence over aliases; unrelated keys pass through unchanged.
+ */
+export function resolveSecretAliases(
+	secrets: Record<string, string>,
+	aliases: Record<string, string>
+): Record<string, string> {
+	const resolved: Record<string, string> = {};
+	const hasOwn = (record: Record<string, string>, key: string): boolean =>
+		Object.prototype.hasOwnProperty.call(record, key);
+	for (const [key, value] of Object.entries(secrets)) {
+		const mapped = hasOwn(aliases, key) ? aliases[key] : key;
+		if (!mapped) continue;
+		if (mapped !== key && hasOwn(secrets, mapped)) continue;
+		if (mapped !== key && hasOwn(resolved, mapped)) continue;
+		resolved[mapped] = value;
+	}
+	return resolved;
+}
+
 // --- token creation --------------------------------------------------------
 
 export interface TokenCreateFormValues {
