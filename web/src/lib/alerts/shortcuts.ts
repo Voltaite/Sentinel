@@ -26,15 +26,20 @@ const NONE: ShortcutAction = { type: 'none' };
  * Resolve one keyboard shortcut (PLAN §6.9):
  * `/` focuses search, `j`/`k` moves selection, `Enter` opens details,
  * `a` acknowledges, `c` closes and `Esc` closes the drawer.
- * Shortcuts never fire while an editable control has focus.
+ * Shortcuts never fire while an editable control has focus, and while the
+ * modal alert drawer is open only `Esc` is dispatched (it closes the drawer
+ * once); every other page-level shortcut is suppressed so focus cannot leave
+ * the dialog and list actions cannot run behind it.
  */
 export function resolveShortcut(ctx: ShortcutContext): ShortcutAction {
 	if (ctx.ctrlKey || ctx.metaKey || ctx.altKey) return NONE;
 
-	// Esc closes an open drawer even when focus is in a note textarea/input;
-	// every other shortcut stays disabled while an editable control has focus.
-	if (ctx.key === 'Escape' && ctx.drawerOpen) {
-		return { type: 'closeDrawer' };
+	// The drawer owns its own controls while open. Esc still closes it even
+	// when focus is in a note textarea/input; all other page-level shortcuts
+	// are disabled so they never move focus out of the dialog or triage the
+	// list selection underneath it.
+	if (ctx.drawerOpen) {
+		return ctx.key === 'Escape' ? { type: 'closeDrawer' } : NONE;
 	}
 	if (ctx.editable) return NONE;
 

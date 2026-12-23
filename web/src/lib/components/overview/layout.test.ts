@@ -71,17 +71,17 @@ const recentHigh = readWebFile(recentHighPath);
 describe('overview card heights', () => {
 	it('stretches and flexes the recent-high card so the empty body fills the grid row', () => {
 		const root = rootSectionTokens(recentHighPath);
-		expectClassTokens(root, ['ov-panel', 'flex', 'flex-col', 'h-full'], '最近高危告警 root');
+		expectClassTokens(root, ['ov-panel', 'flex', 'flex-col', 'h-full'], '最近告警 root');
 
 		const empty = divTokensAfter(recentHigh, '{#if events.length === 0}', recentHighPath);
 		expectClassTokens(
 			empty,
 			['flex', 'flex-1', 'flex-col', 'items-center', 'justify-center', 'border-t'],
-			'最近高危告警 empty state'
+			'最近告警 empty state'
 		);
 
 		const data = divTokensAfter(recentHigh, '{:else}', recentHighPath);
-		expectClassTokens(data, ['min-h-0', 'flex-1', 'overflow-x-auto'], '最近高危告警 data body');
+		expectClassTokens(data, ['min-h-0', 'flex-1', 'overflow-x-auto'], '最近告警 data body');
 	});
 
 	it('keeps h-full on cards that share a grid row with equal-height siblings', () => {

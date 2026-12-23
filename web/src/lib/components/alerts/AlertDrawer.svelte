@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 
 	import {
 		createSuppression,
@@ -38,6 +38,7 @@
 	} from '$lib/alerts/actions';
 	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { sourceDisplayName } from '$lib/rules/format';
+	import { modalFocus } from '$lib/ui/dialog';
 	import {
 		actionLabel,
 		categoryLabel,
@@ -57,6 +58,16 @@
 		triageStatusMeta
 	} from '$lib/alerts/format';
 	import { criticalityMeta } from '$lib/assets/model';
+	import {
+		RELATED_GROUP_LIMIT,
+		buildRelatedSummary,
+		relatedExpandLabel,
+		relatedSummaryNote,
+		relatedVisibleCount,
+		timelineExpandLabel,
+		timelineVisibleCount,
+		type RelatedGroupKey
+	} from '$lib/alerts/related';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
 	interface Props {
@@ -94,7 +105,8 @@
 	let alive = false;
 
 	// --- detail / related / timeline / pcap ---------------------------------
-	let detail = $state<AlertItem>(alert);
+	// The drawer remounts for each selected alert, so capture the initial prop once.
+	let detail = $state<AlertItem>(untrack(() => alert));
 	let detailError = $state<string | null>(null);
 
 	let related = $state<AlertRelated | null>(null);
@@ -131,7 +143,7 @@
 
 	let suggestions = $derived(suppressionSuggestions(detail));
 	let matchType = $state<SuppressionMatchType>('signature');
-	let matchValue = $state(String(alert.signature_id));
+	let matchValue = $state(untrack(() => String(alert.signature_id)));
 	let suppressionReason = $state('');
 	let expiresLocal = $state('');
 	let selectedWeekdays = $state<number[]>([...SUPPRESSION_STATUS_WEEKDAYS]);
@@ -508,19 +520,51 @@
 		{ label: '抓包文件', value: pcapRefStatusLabel(detail.pcap_ref), mono: false }
 	]);
 
-	const relatedGroups = $derived(
-		related
-			? [
-					{ label: '同流记录', items: related.same_flow },
-					{ label: '同五元组', items: related.same_five_tuple },
-					{ label: '同源地址', items: related.same_src },
-					{ label: '同目标地址', items: related.same_dst }
-				]
-			: []
+	const relatedSummary = $derived(related ? buildRelatedSummary(related) : null);
+	let relatedExpandedSteps = $state<Partial<Record<RelatedGroupKey, number>>>({});
+	let relatedCollapsed = $state<Partial<Record<RelatedGroupKey, boolean>>>({});
+	let timelineExpandedSteps = $state(0);
+	let timelineListEl = $state<HTMLOListElement | null>(null);
+	let timelineVisible = $derived(
+		timeline ? timelineVisibleCount(timelineExpandedSteps, timeline.items.length) : 0
 	);
-	const relatedTotal = $derived(
-		relatedGroups.reduce((sum, group) => sum + group.items.length, 0)
-	);
+
+	function toggleRelatedGroup(key: RelatedGroupKey): void {
+		relatedCollapsed = { ...relatedCollapsed, [key]: !(relatedCollapsed[key] ?? false) };
+	}
+
+	async function expandRelatedGroup(key: RelatedGroupKey): Promise<void> {
+		const group = relatedSummary?.groups.find((entry) => entry.key === key);
+		const nextSteps = (relatedExpandedSteps[key] ?? 0) + 1;
+		relatedExpandedSteps = {
+			...relatedExpandedSteps,
+			[key]: nextSteps
+		};
+		if (!group) return;
+		const nextVisible = relatedVisibleCount(nextSteps, group.count);
+		if (nextVisible >= group.count) {
+			// The expand button disappears after the final batch; move focus to
+			// the last newly revealed row so it never falls back to <body>.
+			await tick();
+			const rows = document
+				.getElementById(`related-${group.domKey}-panel`)
+				?.querySelectorAll<HTMLButtonElement>('ul li button');
+			const last = rows?.[rows.length - 1];
+			if (last) last.focus();
+		}
+	}
+
+	async function expandTimeline(): Promise<void> {
+		timelineExpandedSteps += 1;
+		if (!timeline) return;
+		const nextVisible = timelineVisibleCount(timelineExpandedSteps, timeline.items.length);
+		if (nextVisible >= timeline.items.length) {
+			await tick();
+			const entries = timelineListEl?.querySelectorAll<HTMLElement>('li');
+			const last = entries?.[entries.length - 1];
+			if (last) last.focus();
+		}
+	}
 
 	let stateStatus = $derived(resolveTriageStatus(triageState?.status, alert.triage_status));
 	let stateMeta = $derived(triageStatusMeta(stateStatus));
@@ -553,13 +597,14 @@
 		role="dialog"
 		aria-modal="true"
 		aria-label="告警详情"
+		use:modalFocus={{ onCancel: onClose, initialFocus: '[data-drawer-title]' }}
 	>
 		<span
 			aria-hidden="true"
 			class="h-[3px] w-full shrink-0 {severityBandClass(detail.severity)}"
 		></span>
 		<header
-			class="sticky top-0 z-10 flex items-start gap-3 border-b border-line bg-surface px-4 py-3"
+			class="sticky top-0 z-10 flex items-start gap-2 border-b border-line bg-surface px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3"
 		>
 			<div class="min-w-0 flex-1">
 				<div class="flex flex-wrap items-center gap-1.5">
@@ -573,7 +618,11 @@
 						{stateMeta.label}
 					</span>
 				</div>
-				<h2 class="mt-1 break-words text-[15px] leading-5 font-semibold text-ink">
+				<h2
+					data-drawer-title="true"
+					tabindex="-1"
+					class="mt-1 break-words text-[15px] leading-5 font-semibold text-ink"
+				>
 					{signatureLabel(detail.signature, detail.signature_zh)}
 				</h2>
 				<p class="num mt-0.5 break-all text-[12px] text-ink-3">
@@ -584,7 +633,7 @@
 					{protocolLabel(detail)}
 				</p>
 			</div>
-			<div class="flex shrink-0 items-center gap-1.5">
+			<div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
 				<button
 					type="button"
 					class="btn btn-sm btn-secondary"
@@ -617,9 +666,9 @@
 			<div class="divide-y divide-line">
 
 			<!-- Triage -->
-			<section class="space-y-3 px-4 py-4">
+			<section class="space-y-3 px-3 py-3.5 sm:px-4 sm:py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">处置</h3>
+					<h3 class="text-[13px] leading-5 font-semibold text-ink">处置</h3>
 					<div class="text-[11px] text-ink-3">
 						{#if stateLoading && !triageState}
 							正在加载处置状态…
@@ -752,8 +801,8 @@
 			</section>
 
 			<!-- Summary fields -->
-			<section class="space-y-2 px-4 py-4">
-				<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">基本信息</h3>
+			<section class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4">
+				<h3 class="text-[13px] leading-5 font-semibold text-ink">基本信息</h3>
 				<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
 					<div class="min-w-0">
 						<dt class="text-[12px] text-ink-3">时间</dt>
@@ -781,13 +830,19 @@
 			</section>
 
 			<!-- Related alerts -->
-			<section class="space-y-2 px-4 py-4">
+			<section class="space-y-2.5 px-3 py-3.5 sm:px-4 sm:py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">关联告警</h3>
-					{#if related}
+					<div class="flex items-center gap-1">
+						<h3 class="text-[13px] leading-5 font-semibold text-ink">关联告警</h3>
+						<InfoHint
+							text={`关联按流、五元组、源地址、目标地址四组分别查询，同一告警可能同时属于多组，因此四组合计会大于去重后的条数；每组最多返回 ${RELATED_GROUP_LIMIT} 条，达到上限时标注结果已截断。默认每组展示前 3 条代表性记录，可逐批展开或收起分组。`}
+							label="关联告警"
+						/>
+					</div>
+					{#if relatedSummary}
 						<span class="text-[11px] text-ink-3">
-							窗口 ±{formatNumber(related.window_seconds)} 秒 · 共 {formatNumber(relatedTotal)} 条
-							{#if related.truncated}· 结果已截断{/if}
+							窗口 ±{formatNumber(relatedSummary.windowSeconds)} 秒
+							{#if relatedSummary.truncated}· 结果已截断{/if}
 						</span>
 					{/if}
 				</div>
@@ -800,63 +855,164 @@
 					>
 						{relatedError}
 					</p>
-				{:else if related && relatedTotal === 0}
-					<p class="text-[12px] text-ink-3">窗口内未发现关联告警。</p>
-				{:else if related}
-					<div class="space-y-2">
-						{#each relatedGroups as group (group.label)}
-							{#if group.items.length > 0}
-								<div>
-									<p class="mb-1 text-[11px] font-medium text-ink-3">
-										{group.label}（{formatNumber(group.items.length)}）
-									</p>
-									<ul
-										class="divide-y divide-line overflow-hidden border border-line bg-surface"
-									>
-										{#each group.items.slice(0, 20) as item, index (`${group.label}:${item.sensor_id}:${item.alert_id}:${item.ts}:${index}`)}
-											<li class="relative">
-												<span
-													aria-hidden="true"
-													class="absolute top-0 left-0 h-full w-[3px] {severityBandClass(
-														item.severity
-													)}"
-												></span>
-												<button
-													type="button"
-													class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover"
-													onclick={() => onOpenAlert(item)}
-												>
-													<span class="badge shrink-0 {severityBadge(item.severity).className}">
-														{severityBadge(item.severity).label}
-													</span>
-													<span class="min-w-0 flex-1 truncate text-ink">
-														{signatureLabel(item.signature, item.signature_zh)}
-													</span>
-													<span
-														class="num hidden shrink-0 text-[11px] text-ink-3 sm:inline"
-													>
-														{formatTimestamp(item.ts)}
-													</span>
-												</button>
-											</li>
-										{/each}
-									</ul>
-									{#if group.items.length > 20}
-										<p class="mt-1 text-[11px] text-ink-3">
-											仅显示前 20 条，共 {formatNumber(group.items.length)} 条
-										</p>
-									{/if}
-								</div>
-							{/if}
+				{:else if relatedSummary}
+					<div
+						class="grid grid-cols-4 divide-x divide-line border border-line bg-sunken"
+						data-testid="related-summary"
+					>
+						{#each relatedSummary.counts as entry (entry.key)}
+							<div
+								class="min-w-0 px-2 py-1.5"
+								data-testid={`related-count-${entry.domKey}`}
+							>
+								<span class="block truncate text-[11px] leading-4 text-ink-3"
+									>{entry.shortLabel}</span
+								>
+								<span class="num block text-[15px] leading-5 font-semibold text-ink"
+									>{formatNumber(entry.count)}</span
+								>
+							</div>
 						{/each}
 					</div>
+					{#if relatedSummary.total === 0}
+						<p class="text-[12px] text-ink-3" data-testid="related-empty">
+							窗口内未发现关联告警。
+						</p>
+					{:else}
+						<p class="text-[11px] leading-4 text-ink-3" data-testid="related-summary-note">
+							{relatedSummaryNote(relatedSummary)}
+							{#if relatedSummary.truncated}
+								· 结果已截断（每组最多 {RELATED_GROUP_LIMIT} 条）
+							{/if}
+						</p>
+						<div class="space-y-2">
+							{#each relatedSummary.groups as group (group.key)}
+								{#if group.count > 0}
+									{@const collapsed = relatedCollapsed[group.key] ?? false}
+									{@const panelId = `related-${group.domKey}-panel`}
+									{@const visible = relatedVisibleCount(
+										relatedExpandedSteps[group.key] ?? 0,
+										group.count
+									)}
+									{@const expandLabel = relatedExpandLabel(visible, group.count)}
+									<div
+										class="border border-line bg-surface"
+										data-testid={`related-group-${group.domKey}`}
+									>
+										<button
+											type="button"
+											class="flex w-full min-w-0 items-start gap-2 px-2.5 py-2 text-left transition-colors duration-150 hover:bg-row-hover motion-reduce:transition-none"
+											aria-expanded={!collapsed}
+											aria-controls={panelId}
+											onclick={() => toggleRelatedGroup(group.key)}
+										>
+											<span
+												class="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center text-ink-3"
+												aria-hidden="true"
+											>
+												<svg
+													viewBox="0 0 12 12"
+													width="12"
+													height="12"
+													fill="none"
+													stroke="currentColor"
+													stroke-width="1.5"
+													stroke-linecap="square"
+													class={collapsed ? '' : 'rotate-90'}
+												>
+													<path d="M4 2l4 4-4 4" />
+												</svg>
+											</span>
+											<span class="min-w-0 flex-1">
+												<span
+													class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5"
+												>
+													<span class="text-[13px] leading-5 font-medium text-ink"
+														>{group.label}</span
+													>
+													<span class="num text-[11px] leading-4 text-ink-3"
+														>{formatNumber(group.count)} 条</span
+													>
+													{#if group.latestTs}
+														<span class="num ml-auto text-[11px] leading-4 text-ink-3"
+															>最近 {formatTimestamp(group.latestTs)}</span
+														>
+													{/if}
+												</span>
+												{#if group.primarySignature}
+													<span
+														class="mt-0.5 block truncate text-[11px] leading-4 text-ink-3"
+													>
+														主要签名：{group.primarySignature.label}（{formatNumber(
+															group.primarySignature.count
+														)} 条）
+													</span>
+												{/if}
+											</span>
+										</button>
+										<div id={panelId} hidden={collapsed}>
+											{#if !collapsed}
+												<ul class="divide-y divide-line border-t border-line">
+													{#each group.items.slice(0, visible) as item, index (`${group.key}:${item.sensor_id}:${item.alert_id}:${item.ts}:${index}`)}
+														<li class="relative">
+															<span
+																aria-hidden="true"
+																class="absolute top-0 left-0 h-full w-[3px] {severityBandClass(
+																	item.severity
+																)}"
+															></span>
+															<button
+																type="button"
+																class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover motion-reduce:transition-none"
+																onclick={() => onOpenAlert(item)}
+															>
+																<span
+																	class="badge shrink-0 {severityBadge(item.severity).className}"
+																>
+																	{severityBadge(item.severity).label}
+																</span>
+																<span class="min-w-0 flex-1">
+																	<span class="block truncate text-ink"
+																		>{signatureLabel(item.signature, item.signature_zh)}</span
+																	>
+																	<span
+																		class="num mt-0.5 block truncate text-[11px] text-ink-3 sm:hidden"
+																		>{formatTimestamp(item.ts)}</span
+																	>
+																</span>
+																<span
+																	class="num hidden shrink-0 text-[11px] text-ink-3 sm:inline"
+																	>{formatTimestamp(item.ts)}</span
+																>
+															</button>
+														</li>
+													{/each}
+												</ul>
+												{#if expandLabel}
+													<div class="border-t border-line px-2.5 py-1.5">
+														<button
+															type="button"
+															class="btn btn-sm btn-secondary"
+															onclick={() => expandRelatedGroup(group.key)}
+														>
+															{expandLabel}
+														</button>
+													</div>
+												{/if}
+											{/if}
+										</div>
+									</div>
+								{/if}
+							{/each}
+						</div>
+					{/if}
 				{/if}
 			</section>
 
 			<!-- Timeline -->
-			<section class="space-y-2 px-4 py-4">
+			<section class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">时间线</h3>
+					<h3 class="text-[13px] leading-5 font-semibold text-ink">时间线</h3>
 					{#if timeline}
 						<span class="num text-[11px] text-ink-3">
 							流记录 {formatFlowId(timeline.flow_id)} · ±{formatNumber(timeline.window_seconds)} 秒
@@ -877,10 +1033,11 @@
 					<p class="text-[12px] text-ink-3">该时间窗口内没有时间线事件。</p>
 				{:else if timeline}
 					<ol
+						bind:this={timelineListEl}
 						class="max-h-64 overflow-y-auto border border-line bg-sunken px-2 py-1"
 					>
-						{#each timeline.items as entry, index (`${entry.ts}:${entry.kind}:${entry.flow_id}:${index}`)}
-							<li class="relative flex min-w-0 gap-2 py-1 pl-4 text-[12px]">
+						{#each timeline.items.slice(0, timelineVisible) as entry, index (`${entry.ts}:${entry.kind}:${entry.flow_id}:${index}`)}
+							<li class="relative flex min-w-0 gap-2 py-1 pl-4 text-[12px]" tabindex="-1">
 								<span
 									aria-hidden="true"
 									class="absolute top-0 left-[5px] h-full w-[2px] bg-line"
@@ -901,13 +1058,24 @@
 							</li>
 						{/each}
 					</ol>
+					{#if timelineVisible < timeline.items.length}
+						<div>
+							<button
+								type="button"
+								class="btn btn-sm btn-secondary"
+								onclick={() => void expandTimeline()}
+							>
+								{timelineExpandLabel(timelineVisible, timeline.items.length)}
+							</button>
+						</div>
+					{/if}
 				{/if}
 			</section>
 
 			<!-- PCAP -->
-			<section class="space-y-2 px-4 py-4">
+			<section class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">抓包取证</h3>
+					<h3 class="text-[13px] leading-5 font-semibold text-ink">抓包取证</h3>
 					<span class="text-[11px] text-ink-3">下载压缩包，解压后得到抓包文件</span>
 				</div>
 				{#if pcapLoading}
@@ -958,9 +1126,9 @@
 			</section>
 
 			<!-- Suppression -->
-			<section class="space-y-3 px-4 py-4">
+			<section class="space-y-3 px-3 py-3.5 sm:px-4 sm:py-4">
 				<div class="flex items-center gap-1">
-					<h3 class="text-[12px] leading-[17px] font-medium text-ink-3">抑制</h3>
+					<h3 class="text-[13px] leading-5 font-semibold text-ink">抑制</h3>
 					<InfoHint
 						text="生效时间窗按服务端时区计算，不随浏览器本地时区；跨午夜时段按窗口开始日的星期归属。"
 						label="抑制规则"
@@ -1087,7 +1255,7 @@
 				{/if}
 
 				<div class="space-y-1.5">
-					<h4 class="text-[12px] font-medium text-ink-3">现有抑制规则</h4>
+					<h4 class="text-[12px] font-medium text-ink-2">现有抑制规则</h4>
 					{#if suppressionsLoading}
 						<p class="text-[12px] text-ink-3">正在加载抑制规则…</p>
 					{:else if suppressionsError}
@@ -1160,7 +1328,7 @@
 			</section>
 
 			<!-- Extended fields + raw JSON -->
-			<section class="space-y-2 px-4 py-4">
+			<section class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4">
 				<details>
 					<summary class="cursor-pointer text-[13px] leading-[18px] font-semibold text-ink">
 						扩展信息与原始告警记录

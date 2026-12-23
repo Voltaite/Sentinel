@@ -2,6 +2,14 @@
 
 ## 未发布
 
+### 总览最近告警与告警详情抽屉重排（2026-12-23）
+
+- 总览「最近告警」改为显示窗口内所有级别的最新最多 10 条告警（不再只限高危），标题与空态文案同步为「最近告警」「窗口内没有告警」；`/api/v1/overview?window=1h|24h|7d` 的 `recent_high` 仍按 `ts` 倒序截断 10 条，新增边界回归测试覆盖早于 24 小时（`now - 2d`）的记录在 1h/24h 被排除、在 7d 计入总数且 10 条上限与排序成立；筛选视图的模块说明与文档用语同步为「最近告警」。
+- 告警详情抽屉重排为「信号带 → 头部（级别 badge、状态 LED/文字、签名标题、传感器与告警 ID、五元组、导出 JSON/关闭）→ 处置 → 基本信息 → 关联告警 → 时间线 → 抓包取证 → 抑制 → 扩展信息与原始告警记录」，处置区保持在滚动区首块；窄屏与 1440/720/320 宽度下无横向溢出。
+- 关联告警新增四组摘要带（同流/同五元组/同源/同目标，四组合计、去重后条数、跨组重叠与截断提示）与可折叠分组（原生按钮 + `aria-expanded`/`aria-controls`，组头显示组名、条数、主要签名与最近时间；默认按时间倒序展示前 3 条，其余每次 +20 增量展开，最多 200 条）；组内 `primarySignature` 自行按时间排序后计数（平局取最新，不依赖调用方预排序）；四组全空只在分组区域显示一处「窗口内未发现关联告警。」；DOM 测试 id/面板 id 改用中性 key（`flow`/`five-tuple`/`src`/`dst`），不暴露后端字段名。
+- 时间线改为前 5 条预览 + 每次 +20 增量展开，保留可滚动高度与截断提示；关联分组与时间线展开到最后一批、按钮消失时，焦点移到新显示的末行按钮/条目。
+- 抽屉模态焦点与快捷键：新增 `modalFocus`（标题初始焦点、面板内 Tab 循环、Escape 单次关闭），modal 专用可聚焦选择器包含原生 `<summary>` 且共享 `FOCUSABLE_SELECTOR` 保持原样；抽屉打开时页面级快捷键（`/`、`j`/`k`、`Enter`、`a`、`c`）全部屏蔽，仅 `Esc` 关闭抽屉；抽屉内打开的 InfoHint 在焦点位于其触发器/说明内时优先消费第一次 `Esc`（关闭浮层并归还触发器焦点，抽屉保持打开），再按一次才关闭抽屉；关闭抽屉会把焦点归还最初打开它的列表行（经关联行切换告警后关闭也回到列表对应行）。相关行为同步至 `web/DESIGN_SCIFI.md`、`docs/USER.md` 与 `CONTEXT.md`。
+- 测试：`related.test.ts` 覆盖中性 DOM key、自排序 `primarySignature` 联合行为与空态文案；`shortcuts.test.ts` 覆盖抽屉打开时全部页面级快捷键屏蔽；E2E `alert-detail-layout.spec.ts` 新增抽屉内快捷键屏蔽、InfoHint `Esc` 优先级、空关联单处提示、关联行切换后关闭焦点归还、末批展开/时间线焦点、并更新中性选择器与键盘断言；后端 `overview.rs` 增加 24h 窗外边界告警与 7d 上限/排序断言。最终门禁：Vitest 60 个测试文件 / 741 个用例通过，Playwright E2E 20 个 spec / 81 passed，真实 ClickHouse 的 ignored `overview_aggregates_empty_and_populated_windows` 1 passed。
 ### 客户主界面文案去开源痕迹（2026-12-21）
 
 - 客户主界面改用功能化中文术语：Suricata→检测引擎、ClickHouse→数据存储（事件上下文用事件存储）、EVE→事件、EVE 延迟→事件延迟、原始 EVE→原始告警记录、spool→缓存/待写入缓存、SID/signature_id→规则编号、signature→规则签名、event_type→事件类型、severity/sev1–sev4/severity=1→严重级别/严重、open 状态→待处理状态、flows→流记录、triage→告警处置/处置、Auth-Key→访问密钥、`sentinel serve`→Sentinel 服务；界面不再主动展示开源组件名与上游情报源实现说明，服务控制确认框中的 Suricata 改为检测引擎、「重载 Suricata 规则」改为「重载检测规则」。

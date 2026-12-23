@@ -23,10 +23,10 @@
 		'xl:grid-cols-[92px_44px_minmax(0,1.6fr)_minmax(0,1.3fr)_86px_70px] xl:items-center xl:gap-2';
 </script>
 
-<section class="ov-panel flex h-full min-w-0 flex-col overflow-hidden" aria-label="最近高危告警">
+<section class="ov-panel flex h-full min-w-0 flex-col overflow-hidden" aria-label="最近告警">
 	<header class="flex flex-wrap items-start justify-between gap-2 p-3 pb-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">最近高危告警</h2>
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">最近告警</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				严重级别 · 最新 {formatNumber(events.length)} 条 · 北京时间（UTC+8）
 			</p>
@@ -40,7 +40,7 @@
 		<div
 			class="flex flex-1 flex-col items-center justify-center gap-3 border-t border-line px-3 py-6 text-center text-[12px] text-ink-3"
 		>
-			<span>窗口内没有高危告警</span>
+			<span>窗口内没有告警</span>
 			<a href={alertsHref} class="btn btn-sm btn-secondary">前往告警页</a>
 		</div>
 	{:else}

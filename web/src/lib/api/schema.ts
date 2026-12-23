@@ -1407,7 +1407,7 @@ export interface components {
              * @description Alerts still `open` (no triage row or an explicit `open` row).
              */
             pending: number;
-            /** @description Newest high-severity alerts (`severity = 1`), up to 10. */
+            /** @description Newest alerts in the window (any severity), up to 10. */
             recent_high: components["schemas"]["RecentEvent"][];
             /** @description Top attack relations for the Sankey diagram. */
             sankey: components["schemas"]["SankeyData"];

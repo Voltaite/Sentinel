@@ -8,7 +8,7 @@
 
 - **目标**：`/dashboard` 去掉整块筛选/搜索面板，变成登录后第一眼的「总览」；12 个数据模块（含 KPI）由真实接口供数；视觉升级为科幻监听控制台，零圆角、中文、可访问、无外部依赖。
 - **主推视觉方向（最终实现）**：A「深色甲板 / Signal Deck」与 B「浅色仪器台」不再二选一，而是全站双主题的两个端点：默认深色主题下总览即 A（由全局语义 token 提供），切换到浅色主题即 B（保留原浅色面板 + 仪表化细节）。总览不再使用固定黑块或局部主题；全站其它页面随同一套 token 适配。
-- **数据方案**：新增一个只读聚合端点 `GET /api/v1/overview?window=1h|24h|7d`（告警级别分布、Top 签名、Top 端口、流量/协议、DNS/TLS/HTTP、最近高危、Sankey 等），前端并行拉现有 `/api/v1/rules`、`/api/v1/sensor`；带筛选参数的旧链接继续走现有 `/api/v1/dashboard`，筛选视图不丢失。
+- **数据方案**：新增一个只读聚合端点 `GET /api/v1/overview?window=1h|24h|7d`（告警级别分布、Top 签名、Top 端口、流量/协议、DNS/TLS/HTTP、最近告警、Sankey 等），前端并行拉现有 `/api/v1/rules`、`/api/v1/sensor`；带筛选参数的旧链接继续走现有 `/api/v1/dashboard`，筛选视图不丢失。
 - **路由**：`/`、登录成功默认跳转、`DEFAULT_LANDING` 三处改为 `/dashboard`；导航「统计」改名「总览」并排第一；告警处置功能与测试钩子不动。
 - **代价**：已由用户确认纳入全站双主题（默认深色），`DESIGN_SCIFI.md` 原「禁止暗黑/主题切换器」禁令已解除并改为「双主题 + 克制的发光/渐变」；E2E 对筛选控件、页标题、默认落地页的断言已同步更新（见 §17）；7 天窗口查 `flows`/`dns`/`tls`/`http` 原始表的成本由窗口枚举、LIMIT、30s 缓存与共享超时控制。
 
@@ -36,7 +36,7 @@
 - `GET /api/v1/dashboard`（`crates/sentinel/src/api/dashboard.rs:380`）一次返回 `window`、`workbench`、`top_sources`、`top_targets`、`event_types`、`trend`、`recent_events`、`sankey`；默认窗口 24h、上限 366 天、桶宽自适应（≤60 桶）；串行 8–10 条 ClickHouse 查询 + SQLite 状态 join，共享 `operation_timeout_ms`（默认 10s），无缓存，超时 503。
 - 现有其它接口：`/api/v1/flows`、`/api/v1/events/{dns|tls|http}`（明细 keyset 分页，无聚合）、`/api/v1/alerts` 与 `/alerts/timeseries`（5 分钟桶，≤90 天）、`/api/v1/rules`、`/api/v1/rules/sources`、`/api/v1/rules/effectiveness`、`/api/v1/assets`（无 total）、`/api/v1/assets/{id}/profile`、`/api/v1/sensor`（capture 丢包/pps、`eve_lag_ms`、`insert_queue_depth`、`last_event_at`、`interface_up`、磁盘/存储等，无 CPU/内存/带宽）、`/api/v1/health`；SSE 只有 `/api/v1/stream/alerts`（每 2s 查新告警，无聚合推送）。
 - ClickHouse 表：`alerts`（TTL 180d，列含 severity/signature/event_type/dest_port/dst_asset/asset_group 等）、`flows`（TTL 14d，bytes/packets/proto/app_proto）、`dns`/`tls`/`http`（TTL 90d，query/sni/hostname）、`sensor_stats`（TTL 7d，10s 一行，字段有限）、`rule_updates`、`rule_sources`（无读 API）；`flows_1m`（AggregatingMergeTree，90d）**当前不写入、表为空**，不能直接用；无物化视图。
-- 现有 API 拿不到、需新增聚合的指标：告警级别分布（现有只有高危/非高危）、Top 签名、Top 目的端口（现有只有 IP+端口组合）、流量 bytes/packets/会话与 proto/app_proto 分布、DNS/TLS/HTTP 计数与 Top 域名/SNI/Host、最近高危告警（现有最近 20 条不筛高危）。
+- 现有 API 拿不到、需新增聚合的指标：告警级别分布（现有只有高危/非高危）、Top 签名、Top 目的端口（现有只有 IP+端口组合）、流量 bytes/packets/会话与 proto/app_proto 分布、DNS/TLS/HTTP 计数与 Top 域名/SNI/Host、最近告警（窗口内所有级别，最多 10 条）。
 - 数据规模：线上当前告警约 7 条（此前记录）；UAT 合成快照 `alerts=1, flows=2, dns=2, tls=2, http=2, sensor_stats=1`；P2 旧快照 `alerts 47, flows 531, http 6513`。**设计必须让 0 条、1–7 条、几百条都成立**。
 - 测试契约（设计期快照）：E2E `responsive.spec.ts:100-165` 依赖 KPI 网格类名链与 4 子卡；`auth-flow.spec.ts:183-315` 依赖标题「统计驾驶舱」、筛选控件（「重置筛选」按钮、dst_ip/dst_port 输入框）、图表点击写 URL、Sankey、最近事件、在告警页查看当前筛选；`open-mode.spec.ts:61-65`、`login.test.ts:23-34` 依赖默认落地 `/alerts`；单测 `params.test.ts`/`charts.test.ts`/`format.test.ts`/`requests.test.ts` 只测纯函数，与 FilterBar DOM 无直接耦合。
 
@@ -75,17 +75,17 @@
 | 9 | 流量与协议 | 会话/流数、字节、包数 3 个读数；proto 分布条 + app_proto 细分条（标明 flows 原始表、保留 14 天） | overview.traffic（`flows`/`bytes`/`packets` 汇总与 `trend` 按桶序列均来自一条按桶聚合查询的原始桶行；`protocols` 仍为单独协议分布查询；Top 12） | 「未采集到流量记录」 | 同上 |
 | 10 | 应用层信号 | DNS / TLS / HTTP：事件数 + 各 Top 3 域名 / SNI / Host | overview.events（新增：3 表 `count()` + 分组 Top） | 0 与「未采集到记录」 | 同上 |
 | 11 | Top 目的端口 | 告警目的端口 Top 5 横条（端口、次数、占比）；点击带 `dst_port` 下钻 | overview.alerts.top_ports（新增：`alerts` 按 `dest_port` 聚合） | 「暂无端口数据」 | 同上 |
-| 12 | 最近高危告警 | 最近 6–10 条 `severity=1` 告警：北京时间、级别点、签名（中文/英文）、源→目标:端口、事件类型、状态；点击打开详情抽屉/跳告警页（沿用最近事件行行为） | overview.alerts.recent_high（新增：`WHERE severity=1 ORDER BY ts DESC LIMIT 10`） | 「窗口内没有高危告警」 | 同上 |
+| 12 | 最近告警 | 最近 6–10 条告警（窗口内所有级别）：北京时间、级别点、签名（中文/英文）、源→目标:端口、事件类型、状态；点击打开详情抽屉/跳告警页（沿用最近事件行行为） | overview.alerts.recent_high（新增：`ORDER BY ts DESC LIMIT 10`，窗口内所有级别） | 「窗口内没有告警」 | 同上 |
 | 13 | 规则与规则源 | 当前规则版本、规则数、各源 LED 状态与规则数、最近更新、连续失败、下次调度 | 现有 `GET /api/v1/rules`（不查 ClickHouse，成本低） | 未加载过规则版本时「尚未加载规则」 | 并行请求，独立失败可重试 |
 | 14 | 传感器与采集健康 | 接口状态、捕获 pps、内核丢包、事件延迟、入库队列、最新事件时间、存储；一条近 60 分钟延迟/丢包 sparkline | 现有 `GET /api/v1/sensor`（10s 粒度 `sensor_stats`，丢包/延迟真实字段；**不展示 CPU/内存/带宽**，因为表里没有） | 传感器离线时红色 LED 与原因 | 并行请求，独立失败可重试 |
 
-模块 2–12 来自 overview 端点；13–14 来自现有接口。没有真实来源的指标（CPU、内存、带宽、资产风险分）不画。**注**：上表 Top 5、最近高危 6–10 条、传感器 sparkline 为设计稿；最终实现为 Top 10（事件类型/Top 签名/Top 来源/Top 目标/Top 端口/Top 协议 12 条）、最近高危最多 10 条且**无 sparkline**（`/api/v1/sensor` 无历史序列），实际模块与字段见 §17。
+模块 2–12 来自 overview 端点；13–14 来自现有接口。没有真实来源的指标（CPU、内存、带宽、资产风险分）不画。**注**：上表 Top 5、最近告警 6–10 条、传感器 sparkline 为设计稿；最终实现为 Top 10（事件类型/Top 签名/Top 来源/Top 目标/Top 端口/Top 协议 12 条）、最近告警（窗口内所有级别，最多 10 条）且**无 sparkline**（`/api/v1/sensor` 无历史序列），实际模块与字段见 §17。
 
 ### 3.3 筛选视图（URL 兼容）
 - URL 规则：
   - 无告警筛选参数（只可能有 `window`）→ **总览模式**：拉 `/api/v1/overview?window=…` + `/api/v1/rules` + `/api/v1/sensor`。
   - 带任一告警筛选参数（`from/to` 也算）→ **筛选视图**：沿用现有 `parseDashboardFilters`/`buildDashboardQuery` 与 `/api/v1/dashboard`（完全兼容旧分享链接、前进后退、E2E 的 URL 往返）；页头下方显示紧凑的「筛选视图」条：已应用条件 chips（可单个移除）、「重置筛选」、「在告警页查看当前筛选」；筛选视图只展示可筛选的告警模块（KPI、趋势、事件类型、Sankey、Top 来源/目标、最近事件等），全局流量/应用层模块不显示，改为一行说明「流量与应用层模块不支持告警筛选，清除筛选后显示」；规则源/传感器模块照常显示。
-  - 总览模式下点击图表/排行/端口/最近高危行 → 把对应参数写入 URL（复用 `links.ts` 的 `withEventTypeFilter`/`withSourceFilter`/`withTargetFilter`/`withAssetGroupFilter`/`withSankeyNodeFilter`），自动切到筛选视图；点击「重置筛选」回到总览（仅保留 `window`）。
+  - 总览模式下点击图表/排行/端口/最近告警行 → 把对应参数写入 URL（复用 `links.ts` 的 `withEventTypeFilter`/`withSourceFilter`/`withTargetFilter`/`withAssetGroupFilter`/`withSankeyNodeFilter`），自动切到筛选视图；点击「重置筛选」回到总览（仅保留 `window`）。
   - 保留 `validateDashboardQueryString` 的非法参数错误态。
 - 不再有筛选输入控件（原 FilterBar 的 12 类字段、时间预设与起止时间输入全部移除）；`window` 是新增的可分享参数，默认 `24h` 时可不写入 URL。
 
@@ -151,7 +151,7 @@
 [攻击关系 Sankey 7 | 事件类型分布 5]
 [Top 签名 4 | Top 威胁来源 4 | Top 受害目标 4]
 [流量与协议 5 | 应用层信号 4 | Top 目的端口 3]
-[最近高危告警 8 | 规则与规则源 4]
+[最近告警 8 | 规则与规则源 4]
 [传感器与采集健康 12：横向读数格 + sparkline]
 ```
 - 1080（`md`）：KPI 2×2（现有 E2E 断点行为）；其余模块 6/6 或整行重排，保持 2 列，不出现横向滚动。
@@ -169,7 +169,7 @@
 | 事件类型 / Top 签名 / Top 来源/目标 / Top 端口 | 纯 DOM 排行条（细条 + 文本） | 小数据量下比 ECharts 更清晰、可点击、可复制 |
 | 流量与协议 | 读数 + 分段细条（DOM），或 ECharts 环图（可选） | 首版 DOM 条，零图表实例开销 |
 | 应用层 DNS/TLS/HTTP | DOM 三栏计数 + Top 列表 | 数字与 Top 域名/SNI/Host |
-| 最近高危告警 | 列表（沿用 `DashboardRecentEvents` 结构与点击行为） | 点击打开抽屉/跳 `/alerts?alert_id=` |
+| 最近告警 | 列表（沿用 `DashboardRecentEvents` 结构与点击行为） | 点击打开抽屉/跳 `/alerts?alert_id=` |
 | 规则与规则源 | DOM 列表 + LED | 数据来自 `/api/v1/rules` |
 | 传感器与采集健康 | DOM 读数格（参考 `SensorStat`）+ 迷你 sparkline（ECharts 或内联 SVG） | 只用真实字段 |
 | KPI | 现有 `DashboardWorkbench` 改造/新建 `OverviewKpi` | 保留类名链与 4 子卡、保留文案标签 |
@@ -229,7 +229,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 
 ## 10. 空态与稀疏数据
 
-- 0 条告警：保留骨架、刻度与绿色「监听中」LED；KPI 显示 0 与「窗口内无告警」；趋势为平线空网格并写「窗口内没有告警，监听运行中」；级别分布暗显 0；Sankey 占位网格与说明；流量/应用层显示「未采集到记录」+ 检查传感器链接；Top 列表「暂无数据」；最近高危「窗口内没有高危告警」；规则源/传感器继续显示真实状态（如「尚未加载规则」「接口 up」）。不出现虚构数字。
+- 0 条告警：保留骨架、刻度与绿色「监听中」LED；KPI 显示 0 与「窗口内无告警」；趋势为平线空网格并写「窗口内没有告警，监听运行中」；级别分布暗显 0；Sankey 占位网格与说明；流量/应用层显示「未采集到记录」+ 检查传感器链接；Top 列表「暂无数据」；最近告警「窗口内没有告警」；规则源/传感器继续显示真实状态（如「尚未加载规则」「接口 up」）。不出现虚构数字。
 - 1–7 条告警：柱/点按真实数据画（不做平滑插值造假），Top 列表有多少显示多少，可在标题旁注明「共 N 条」；趋势桶多而数据少时柱子细但可读。
 - 加载骨架与错误态（503/网络）各有独立表现，错误不变成空态（文案区分「没有数据」和「加载失败」）。
 
@@ -243,7 +243,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 - `web/src/lib/dashboard/links.ts`、`charts.ts`、`format.ts`（与对应单测）：主题色板参数、Sankey 深色主题、新模块格式化函数。
 - `web/src/lib/api/client.ts`、`web/src/lib/api/schema.ts`（生成）：`listOverview`。
 前端（新增）：
-- `web/src/lib/components/overview/`：页头/状态条、级别分布、Top 签名、Top 源/目标、流量协议、应用层、Top 端口、最近高危、规则源、传感器健康等组件（尽量复用 `EChart`、`DashboardSankey` 逻辑、`SensorStat` 形态）。
+- `web/src/lib/components/overview/`：页头/状态条、级别分布、Top 签名、Top 源/目标、流量协议、应用层、Top 端口、最近告警、规则源、传感器健康等组件（尽量复用 `EChart`、`DashboardSankey` 逻辑、`SensorStat` 形态）。
 - `web/src/lib/overview/`：请求、窗口换算、图表构造函数与单测。
 后端：`crates/sentinel/src/api/overview.rs`（新）、`api/mod.rs`、`tests/overview.rs`（新）、`tests/api_surface.rs`、`docs/openapi.json`（生成）。
 文档与测试：`web/e2e/specs/auth-flow.spec.ts`、`responsive.spec.ts`、`open-mode.spec.ts`、`web/e2e/flows.ts`（默认落地/等待逻辑）、`web/src/lib/auth/login.test.ts`；`docs/USER.md`（§3 总览说明）、`web/DESIGN_SCIFI.md`（增量修订说明）、本文件转正；`docs/CHANGELOG.md`。
@@ -258,7 +258,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 | `auth-flow.spec.ts:183-194` | 标题「统计驾驶舱」及各模块 heading（事件类型分布、攻击关系 Sankey、Top 10 威胁来源、Top 10 受害目标、最近事件） | 更新标题与模块名；建议保留「事件类型分布」「攻击关系」「Top 威胁来源」「Top 受害目标」等 heading 文案或同步改断言 |
 | `auth-flow.spec.ts:196-210,222-255,259-263` | 点击分布/排行写 URL、请求带参数、「在告警页查看当前筛选」 | 总览下点击进入筛选视图，行为保留；断言更新到新 DOM 选择器 |
 | `auth-flow.spec.ts:212-220,237,266-297` | FilterBar「重置筛选」与 dst_ip/dst_port 输入框 | 筛选视图保留「重置筛选」按钮与 chips；输入框断言改为「筛选视图 chips/URL」断言（这是移除筛选面板的必然改动） |
-| `auth-flow.spec.ts:299-315` | 最近事件行点击打开 `/alerts?alert_id=` 抽屉 | 总览「最近高危告警」沿用该行为；筛选视图保留最近事件 |
+| `auth-flow.spec.ts:299-315` | 最近事件行点击打开 `/alerts?alert_id=` 抽屉 | 总览「最近告警」沿用该行为；筛选视图保留最近事件 |
 | `open-mode.spec.ts:61-65` | 导航「统计」→ `/dashboard`、heading「统计驾驶舱」 | 导航标签「总览」、heading「总览」 |
 | `login.test.ts:23-34`、`auth-flow.spec.ts:52`、`flows.ts:21` | 默认落地 `/alerts` | 改 `/dashboard` |
 | `params.test.ts`/`charts.test.ts`/`format.test.ts`/`requests.test.ts` | 纯函数 | 增量补 `window` 参数、overview 请求与主题色板测试；不因 FilterBar 删除而失败 |
@@ -319,7 +319,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 - **对比度自动校验**：`web/src/lib/theme/tokens.test.ts` 解析 `app.css`/`app.html`，校验浅/深 token 完整性、只覆盖已知 token、`@media screen` 作用域、色板与 token 对齐、两套 WCAG 对比度阈值（正文/语义文字、填充按钮与 chip hover、级别对徽标底、信号条对表面与 `line` 轨道、`topbar-field-line` 对 `topbar-field`/`topbar`、顶栏文字对 `topbar-field`、浅色顶栏为浅色且与深色不同、`topbar-line` 装饰值等）。该测试**不**校验 `prefers-contrast`/打印样式（打印由 `theme.test.ts` 覆盖）。
 
 ### 17.2 页面模块（最终名称与限制）
-总览模式在页头之外共 14 个模块：12 个来自 `overview`（KPI 四联、趋势、级别分布、Sankey、事件类型、高频规则签名、Top 来源、Top 目标、流量协议、应用层、Top 端口、最近高危），2 个来自现有 `/api/v1/rules` 与 `/api/v1/sensor`（规则与规则源、传感器与采集健康）：
+总览模式在页头之外共 14 个模块：12 个来自 `overview`（KPI 四联、趋势、级别分布、Sankey、事件类型、高频规则签名、Top 来源、Top 目标、流量协议、应用层、Top 端口、最近告警），2 个来自现有 `/api/v1/rules` 与 `/api/v1/sensor`（规则与规则源、传感器与采集健康）：
 - KPI 四联（`OverviewKpi`：待处理告警 / 总告警 / 高危告警 / 处置进度，保留 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4` 与 4 直接子卡）。
 - 告警趋势（`OverviewTrend`：按严重级别 1–4 堆叠柱，无总量/高危折线参考线；1h 5 分钟桶、24h 小时桶、7d 天桶；若存在未知级别，图下注明「部分告警的严重级别不在常规范围内，仅计入总数，未显示在堆叠柱中」，此说明只针对告警趋势图，未知级别在趋势图中**不**单独堆叠；页头时间分布条另将差额堆为「其他级别」段，见 §3.1）。
 - 告警级别分布 + 处置状态（`OverviewSeverity`：DOM 实现，四行级别 + 处置四段条；`severityDistributionRows` 对 1–4 之外按 `total - 已知` 追加「未知」行，占比按 total；空窗口只显示四行 0）。
@@ -331,7 +331,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 - 流量与协议（`OverviewTraffic`：流记录 / 字节 / 包数 + 后端最多 12 条 `(proto, app_proto)`，`overviewProtocolRows` 不截断为 6，标题动态「Top N 协议」；流记录为 0 显示「未采集到流量记录」，无协议明细显示「暂无协议明细」）。
 - 应用层信号（`OverviewAppEvents`：DNS/TLS/HTTP 计数 + 各 Top 3；`count=0` 显示「未采集到记录」，`count>0 && top 为空` 显示「暂无有效域名/SNI/Host」）。
 - Top 目的端口（`OverviewPorts`，**Top 10**）。
-- 最近高危告警（`OverviewRecentHigh`，**最多 10 条** `severity=1`）。
+- 最近告警（`OverviewRecentHigh`，**窗口内所有级别，最多 10 条**）。
 - 规则与规则源（`OverviewRules`，`/api/v1/rules`）。
 - 传感器与采集健康（`OverviewSensorHealth`，`/api/v1/sensor`；**无 sparkline**、不展示 CPU/内存/带宽）。
 - **总览没有环比列**（`overview` 不返回前一窗口数据）；筛选视图仍保留原 `/api/v1/dashboard` 的环比/对照窗口展示。
@@ -340,10 +340,10 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 
 ### 17.3 URL、筛选视图与导航
 - 总览模式：无告警筛选参数（可带 `window=1h|24h|7d`，默认 24h 省略）→ 拉 `/api/v1/overview` + `/api/v1/rules` + `/api/v1/sensor`；切换窗口清空旧窗口数据（不保留旧数据配新预设）。URL 中非法 `window` 前端解析回落 24h，API 侧严格枚举。
-- 筛选视图：带任一旧告警筛选参数（14 个）或非法筛选值 → 复用 `GET /api/v1/dashboard` 与 `params.ts`/`links.ts`；`OverviewFilterBar` 显示中文 chips（可单删；`status=untriaged` chip 显示「未处置」）、「重置筛选」、「在告警页查看当前筛选」；**不复用全局模块**——流量与协议、应用层信号、Top 目的端口、最近高危告警只在总览显示，条内写明「清除筛选后回到总览」；规则/传感器仍显示。非法筛选沿用错误态并可「清除筛选并重试」。
+- 筛选视图：带任一旧告警筛选参数（14 个）或非法筛选值 → 复用 `GET /api/v1/dashboard` 与 `params.ts`/`links.ts`；`OverviewFilterBar` 显示中文 chips（可单删；`status=untriaged` chip 显示「未处置」）、「重置筛选」、「在告警页查看当前筛选」；**不复用全局模块**——流量与协议、应用层信号、Top 目的端口、最近告警只在总览显示，条内写明「清除筛选后回到总览」；规则/传感器仍显示。非法筛选沿用错误态并可「清除筛选并重试」。
 - **筛选视图 window 语义**：URL 无显式 `from/to` 时，当前 `window` 预设从同一时刻起算换算为 RFC 3339 `[from, to]` 发给 `/api/v1/dashboard`（`windowPresetRange`/`buildDashboardWindowQuery`，24h 也显式下发）；在筛选视图内切换窗口会按新预设重新请求（重载 key `dashboardFilterKey` 含 preset 与规范化筛选，含显式 from/to）。URL 显式带 `from`/`to`（任一）时以显式范围为请求窗口（优先于预设），页头隐藏窗口分段并显示「自定义时间范围」徽标（同时隐藏时间轴）；移除「时间范围」chip 后回到预设窗口。
 - 切换窗口/筛选/视图或校验失败时清空旧数据进入错误/骨架，仅同 key 刷新失败保留旧数据并提示；手动刷新/切换窗口/筛选重置 60s 自动刷新倒计时（`autoRefreshResetKey`）。
-- 总览点击事件类型/签名/来源/目标/端口/Sankey 节点或资产组下钻按钮写 URL 进筛选视图（保留当前 `window`）；最近高危行跳 `/alerts?...&alert_id=` 打开详情抽屉。
+- 总览点击事件类型/签名/来源/目标/端口/Sankey 节点或资产组下钻按钮写 URL 进筛选视图（保留当前 `window`）；最近告警行跳 `/alerts?...&alert_id=` 打开详情抽屉。
 - `DashboardFilterBar.svelte` 已删除，不再有筛选输入控件。
 - 导航与单行顶栏：2026-12-20 单行顶栏改造后，sticky 顶部 `<header>` 只有一行不换行容器（`flex min-h-14 items-center gap-1.5 px-2 sm:gap-3 sm:px-4`），左侧品牌（`<md` 仅图标、`md+` 词标、`wide+` 副标题）→ 中间全站唯一 `nav[aria-label="主导航"]`（`flex-1` 同行 `overflow-x-auto`）→ 右侧区（搜索放大镜按钮 → `ThemeToggle` → 开放模式/账号区）。导航 1440/1080 完整显示、更窄在容器内横向滚动、不折行不遮挡内容且无页面级横向溢出（320 同样无页面级溢出）；导航容器 `h-14`、链接不固定 `h-14` 由 `items-stretch` 自适应高度，16×16 图标仅 `wide+` 显示，`pending` 项显示「建设中」。8 项顺序为总览（`/dashboard`）、告警处置（`/alerts`）、流量、事件、规则、资产、传感器、设置；当前项 `aria-current="page"`（`isNavActive` 判定：精确路径或嵌套子路径），激活样式为底部 2px `topbar-accent` 信号条 + 半透明 `bg-topbar-line/40` 底 + `font-semibold text-topbar-ink`，非当前 `text-topbar-muted`。原左侧栏 `aside w-48` 与 lg 以下换行导航已删除；不用汉堡折叠菜单（入口始终可见）；`/`、登录成功默认、`DEFAULT_LANDING` 均为 `/dashboard`；品牌链接指向 `/dashboard`（`aria-label="SENTINEL 总览"`）。
 - 顶栏与可访问性：右侧区顺序为统一检索放大镜按钮 → `ThemeToggle variant="topbar"`（仅顶栏变体文字 `<sm` 隐藏、仅图标；登录页变体所有宽度显示文字）→ 开放模式 badge「开放模式 · 匿名」或用户名+角色 badge（管理员/分析员/只读）+ 仅 `wide+`（1440）的「账号角色 …」+「退出登录」/「退出中…」；用户名 `<sm` 隐藏（`max-w-24 xl:max-w-32`）。统一检索默认收起，点击按钮（`aria-label="统一检索"`、`aria-expanded`、`aria-controls` 仅展开时指向 `global-search-panel`）后在 header 内展开绝对定位浮层（`absolute inset-x-2 top-full z-40 mt-1 sm:inset-x-auto sm:right-4 sm:w-[28rem]`，`bg-topbar border-topbar-field-line`），内含 `form id="global-search-panel" role="search" aria-label="统一检索"` + `sr-only` label + `#global-search`（`type="search"`，36px）+「检索」/「跳转中…」提交 + 关闭按钮（`aria-label="关闭检索"`）；展开自动聚焦并全选，`Esc` 仅在焦点位于浮层内或触发按钮上时阻止并归还焦点（其他焦点位置只收起、不阻止事件传播，忽略 `isComposing`/`defaultPrevented`）、点击外部收起、关闭按钮归还焦点并清空 `searchError`、路由/历史变化经 `afterNavigate` 自动收起，提交逻辑不变（六种输入经 `parseSearchQuery`），成功后收起并归还焦点；`goto` 失败/中止仅在 `searchOpen` 仍为真时设置 `searchError`，重新展开 `toggleSearch` 清空旧错误；检索错误只在浮层内显示一处（`role="alert"`；`logoutError` 横幅独立、不共存于正常检索流程；已移除 header 下方外部错误条），`logoutError` 仍在 header 下方。Tab 顺序：skip link（首个 Tab）→ 品牌链接 → 8 个导航链接 → 搜索触发按钮 → `ThemeToggle` → 账号操作；打开浮层后浮层 DOM 位于 header 末尾。skip link「跳到主要内容」→ `#main-content`（sr-only、聚焦可见、Enter 后落点不被 sticky header 遮挡），`<main id="main-content" tabindex="-1">` 兜底类名 `mx-auto w-full min-w-0 max-w-[1600px] flex-1 scroll-mt-20 p-3 sm:p-4 lg:p-6`；`<header bind:clientHeight={headerHeight}>` 实测单行 header 高度后由 `<main>` 写 inline `style="scroll-margin-top: ${Math.ceil(headerHeight) + 16}px"`（`headerHeight` 为 0 时不写，用 `scroll-mt-20` 兜底），覆盖 320、经典滚动条占用导航容器等情况；页脚为 `AppFooter`（产品名 `Sentinel` +「关于与许可」(`/about`) 链接 + MaxMind 完整署名句与 DB-IP 链接，由 `AppShell` 与 `/about` 匿名独立框架渲染），原 `SENTINEL P3 · WebUI` 与规则源许可长摘要已移除；完整第三方许可、规则源署名与 GeoIP 说明统一在公开只读 `/about`（匿名/登录/开放模式/后端不可达均可访问），登录页底部提供 `/about` 入口。顶栏不新增传感器/摄取状态指示（仍在总览页 `OverviewHeader`）。
@@ -351,7 +351,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 ### 17.4 后端 `/api/v1/overview` 最终字段与行为
 响应结构（以 `crates/sentinel/src/api/overview.rs`、`docs/openapi.json`、`web/src/lib/api/schema.ts` 为准）：
 - `window`: `{ preset: "1h"|"24h"|"7d", from, to, bucket_seconds }`；`from`/`to` 为 UTC RFC 3339 字符串；桶宽固定 300/3600/86400；趋势桶名义 1h=12、24h=24、7d=7，按 epoch 对齐可能为 13/25/8（`overview.rs` 注释已修正）。
-- `alerts`: `total`、`high`、`pending`、`status_counts`（含 0 值）、`triage_truncated`、`severity_distribution`、`trend`（每点 `bucket`/`count`/`high_count`/`severity_counts[4]`，零填充）、`top_signatures`（含 `signature_zh` 可选）、`top_event_types`（含 `share`）、`top_sources`、`top_targets`、`top_ports`（`dest_port`/`count`）、`recent_high`（最多 10 条）、`sankey`（`nodes`/`links`/`truncated`）。
+- `alerts`: `total`、`high`、`pending`、`status_counts`（含 0 值）、`triage_truncated`、`severity_distribution`、`trend`（每点 `bucket`/`count`/`high_count`/`severity_counts[4]`，零填充）、`top_signatures`（含 `signature_zh` 可选）、`top_event_types`（含 `share`）、`top_sources`、`top_targets`、`top_ports`（`dest_port`/`count`）、`recent_high`（窗口内所有级别，最多 10 条）、`sankey`（`nodes`/`links`/`truncated`）。
 - `traffic`: `flows`、`bytes`、`packets`、`protocols`（`proto`/`app_proto`（空串表示未知）/`flows`/`bytes`/`packets`，Top 12）、`trend`（每点 `bucket`/`flows`/`bytes`，与 `alerts.trend` 共用 epoch 对齐桶网格、零填充、最旧桶在前、首桶标签 `window.from`）。totals 与 `trend` 来自同一按桶聚合查询的原始桶行，`packets` 只进 totals；协议分布查询不变，flows 扫描仍为 2 次。`TrafficTrendPoint` 已加入 OpenAPI（overview 相关 schema 共 14 个）。
 - `events`: `dns`/`tls`/`http` 各含 `count` 与 `top`（最多 10 项，`value`/`count`）。
 - **参数**：只接受 `window` 查询参数，严格枚举 `1h`/`24h`/`7d`（精确匹配、不 trim、不做大小写折叠；省略默认 `24h`；非法值或重复 `window`（如 `?window=1h&window=7d`）→ 400 `invalid_argument` `field=window`）；`from`/`to`、`sensor_id` 与告警筛选参数等未知参数被忽略（不参与查询）；未认证 401；viewer 等所有已登录角色可读。

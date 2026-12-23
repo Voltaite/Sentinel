@@ -33,7 +33,7 @@ async function waitPageReady(page: Page, pagePath: string): Promise<void> {
 			await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
 			await expect(page.getByText('待处理告警').first()).toBeVisible();
 			await expect(page.getByRole('heading', { name: '告警趋势' })).toBeVisible();
-			await expect(page.getByRole('heading', { name: '最近高危告警' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: '最近告警' })).toBeVisible();
 			break;
 		case '/settings':
 			await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();

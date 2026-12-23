@@ -65,9 +65,7 @@ describe('resolveShortcut', () => {
 		expect(resolveShortcut(ctx({ key: 'Enter', hasSelection: false }))).toEqual({
 			type: 'none'
 		});
-		expect(resolveShortcut(ctx({ key: 'Enter', drawerOpen: true }))).toEqual({
-			type: 'openDetail'
-		});
+		expect(resolveShortcut(ctx({ key: 'Enter', drawerOpen: true }))).toEqual({ type: 'none' });
 	});
 
 	it('acknowledges on a and closes on c only when writable', () => {
@@ -100,6 +98,41 @@ describe('resolveShortcut', () => {
 		expect(
 			resolveShortcut(ctx({ key: 'Escape', drawerOpen: false, editable: true }))
 		).toEqual({ type: 'none' });
+	});
+
+	it('blocks every page-level shortcut while the drawer is open', () => {
+		const blocked = [
+			'/',
+			'j',
+			'k',
+			'Enter',
+			'a',
+			'c',
+			'x'
+		];
+		for (const key of blocked) {
+			for (const editable of [false, true]) {
+				for (const interactive of [false, true]) {
+					expect(
+						resolveShortcut(
+							ctx({
+								key,
+								drawerOpen: true,
+								editable,
+								interactive,
+								hasSelection: true,
+								canWrite: true
+							})
+						),
+						`${key} editable=${editable} interactive=${interactive}`
+					).toEqual({ type: 'none' });
+				}
+			}
+		}
+		// Only Escape stays active while the drawer is open.
+		expect(
+			resolveShortcut(ctx({ key: 'Escape', drawerOpen: true, editable: true }))
+		).toEqual({ type: 'closeDrawer' });
 	});
 
 	it('never fires other shortcuts while editing or with modifiers held', () => {
