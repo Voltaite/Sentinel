@@ -204,7 +204,7 @@ export const AUDIT_ACTIONS: ReadonlyArray<{ value: string; label: string }> = [
 	{ value: 'system.reload_suricata', label: '重载检测规则' },
 	{ value: 'system.ntp_apply', label: '应用时间同步配置' },
 	{ value: 'system.ntp_resync', label: '重新同步主机时间' },
-	{ value: 'settings.update', label: '保存配置草稿' },
+	{ value: 'settings.update', label: '保存配置' },
 	{ value: 'settings.apply', label: '应用配置' },
 	{ value: 'settings.rollback', label: '回滚配置' },
 	{ value: 'settings.export', label: '导出配置' },

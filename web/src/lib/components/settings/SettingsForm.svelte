@@ -433,7 +433,7 @@
 >
 	<div class="flex flex-wrap items-start justify-between gap-2">
 		<div class="min-w-0">
-			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置编辑（草稿）</h2>
+			<h2 class="text-[13px] leading-[18px] font-semibold text-ink">配置编辑</h2>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				编辑后更改会加入待保存队列，不会立即生效；点击顶栏保存后统一应用。
 			</p>
@@ -923,7 +923,7 @@
 				onclick={resetDraft}
 				disabled={controlsDisabled || (dirtyCount === 0 && !stale && !stagedContribution)}
 			>
-				{stale ? '放弃草稿并加载最新配置' : '重置更改'}
+				{stale ? '放弃更改并加载最新配置' : '重置更改'}
 			</button>
 		</div>
 	</div>
@@ -940,7 +940,7 @@
 			<div class="dialog-panel w-full max-w-[440px] p-4">
 				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认替换整份替换项</h3>
 				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-					已暂存整份替换（导入/回滚/重新生成），继续修改字段将替换该整份替换项，是否继续？
+					已暂存整份替换（导入/重新生成），继续修改字段将替换该整份替换项，是否继续？
 				</p>
 				<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 					<button

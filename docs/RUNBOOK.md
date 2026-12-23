@@ -119,7 +119,8 @@ WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重�
   `ProtectSystem=strict`，也不安装 sudoers。
 - NTP 控制接口：`GET /api/v1/system/ntp/status`（仅 admin，含 GET；不写审计、
   不取 NTP gate；helper 失败也返回 200、`available=false` 与净化后的 `message`）、
-  `POST /api/v1/system/ntp/apply`（下发当前已应用 NTP 配置；有未应用草稿 409；
+  `POST /api/v1/system/ntp/apply`（下发当前生效 NTP 配置；存在尚未保存生效的配置
+  更改返回 409 `conflict`/reason `pending_changes`；
   helper 失败 503 `host_control_failed`，通道未装/不可达/超时 503
   `unavailable`，helper `busy` 409）、`POST /api/v1/system/ntp/resync`（仅在
   存在活跃同步服务时重启；已安装但 inactive 时 helper 回
@@ -131,7 +132,7 @@ WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重�
   文件锁 `/var/lib/sentinel/upgrade/.ntp-control.lock`（被占用回 `busy`，系统 API
   409、settings apply 503 `host_control_failed`），`ntp-status` 不加锁。两个写接口
   另有共享 5 秒冷却（只做限流，429 `rate_limited` + `Retry-After`；仅实际调用
-  helper 的尝试写入冷却，`/system/ntp/apply` 草稿 409/读取配置失败 500 不写冷却，
+  helper 的尝试写入冷却，`/system/ntp/apply` 存在尚未保存生效的配置更改 409/读取配置失败 500 不写冷却，
   `resync` 无配置读取；gate 冲突 409/已有冷却 429 也不写新冷却），审计
   `system.ntp_apply`/`system.ntp_resync`。超时：Rust NTP 状态 30 秒、apply/resync
   90 秒单 deadline；helper `systemctl show`/`timedatectl`/`chronyc` 3 秒、NTP
@@ -228,7 +229,7 @@ journalctl -u sentinel.service --since "1 hour ago" --no-pager | grep -i ntp || 
 
 常见返回：503 表示控制通道未安装/不可用（缺少 socket/helper 或被停止）或
 helper 拒绝命令（看错误码 `host_control_failed`/`unavailable`）；409 表示
-未应用设置草稿、另一 NTP 操作占用（`ntp_busy` 或 helper NTP 锁 `busy`）、升级锁/
+存在尚未保存生效的配置更改、另一 NTP 操作占用（`ntp_busy` 或 helper NTP 锁 `busy`）、升级锁/
 规则任务/另一控制操作占用；429 表示冷却期未结束（重载完成后 5 秒、重启失败后
 10 秒、NTP 写接口共用 5 秒且仅实际调用 helper 的尝试计入，仅限流）；202 表示服务控制动作已受理，NTP 写接口成功
 直接返回 200。helper 的 `restart-sentinel` 先回 `ok`，收到
@@ -239,8 +240,8 @@ helper 拒绝命令（看错误码 `host_control_failed`/`unavailable`）；409 
 
 NTP 常见错误排查：
 
-- **409 `conflict`**：`POST /api/v1/system/ntp/apply` 遇到未应用草稿（先
-  `POST /api/v1/settings/apply` 或丢弃改回）；另一 NTP 操作正在进行（settings
+- **409 `conflict`**：`POST /api/v1/system/ntp/apply` 遇到尚未保存生效的配置更改
+  （reason `pending_changes`，message 提示先应用配置；先保存应用或放弃更改）；另一 NTP 操作正在进行（settings
   apply 或系统 NTP API 持有共享 NTP gate 时，系统接口立即 409，message 含
   `another NTP operation`，审计 `outcome=busy`/`reason=ntp_busy`）；或 helper
   返回 `busy`（独立 NTP 锁 `/var/lib/sentinel/upgrade/.ntp-control.lock` 被占用，
@@ -248,7 +249,7 @@ NTP 常见错误排查：
   `csrf_failed`，不是 409。settings apply 遇到 gate 占用会等待而非 409。
 - **429 `rate_limited`**：`apply`/`resync` 共用 5 秒冷却，属于进程内限流，不与
   互斥等价；只有实际调用 helper 的尝试写入冷却（含 helper 失败/`busy`），
-  `/system/ntp/apply` 因草稿返回 409、读取配置失败 500 时不写冷却，`resync` 无
+  `/system/ntp/apply` 因尚未保存生效的配置更改返回 409、读取配置失败 500 时不写冷却，`resync` 无
   配置读取；gate 占用 409 与已有冷却 429 也不写新冷却。按 `Retry-After` 等待后
   重试。
 - **503 `host_control_failed`**：helper 可达但拒绝命令，看 `error.code` 的
@@ -269,26 +270,27 @@ NTP 常见错误排查：
   reload/restart；检查 `systemctl status`/journald 与磁盘/unit 状态）；
   `ntp_invalid_request`（协议 JSON/长度/第二行 5 秒超时异常，通常为后端/helper
   版本不匹配）。NTP 配置变更的 settings apply 返回 503 `host_control_failed` 时，
-  上一版本保留、记录 rejected 版本、desired 回退到上一基线并清草稿；修复主机后
-  按下方“恢复对齐”步骤处理（不要直接再次 settings apply）。
+  保留当前生效配置、内部 `config_versions` 记录 rejected 行、desired 回退到上一
+  基线；修复主机后按下方“恢复对齐”步骤处理（不要直接再次 settings apply）。
 - **settings apply 返回 500 `apply_failed`**：若 NTP 配置已成功下发主机但随后
-  SQLite 版本提交失败，后端会尝试用上一已应用 NTP 配置回滚主机并记录 rejected
-  版本；查看版本历史 `status_message` 是否含 `(host NTP rolled back)` 或
-  `(host NTP rollback failed)`（后者表示主机仍是被拒绝的新配置、与已应用版本
+  SQLite 提交失败，后端会尝试用上一生效 NTP 配置回滚主机并在内部 rejected 行
+  记录 `status_message`（无对外版本 API）；检查审计/日志与内部 `config_versions`
+  rejected 行的 `status_message` 是否含 `(host NTP rolled back)` 或
+  `(host NTP rollback failed)`（后者表示主机仍是被拒绝的新配置、与当前生效配置
   不一致；日志见 `journalctl -u sentinel.service`），并按下方“恢复对齐”步骤处理。
 - **恢复对齐（NTP 下发失败/补偿失败/崩溃或重启中断后）**：
   1. 先核对主机：`GET /api/v1/system/ntp/status` 查看状态，并查看
      `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
      `/etc/chrony/sources.d/sentinel.sources` 的内容。
   2. 在设置页“时间同步”标签页把“下发配置到主机”确认加入队列并点击顶栏「保存」
-     （执行 `POST /api/v1/system/ntp/apply`）强制把**当前已应用配置**重新下发，使
-     主机与已应用版本对齐。失败后 `fail_apply` 已把 desired 恢复到上一基线，直接
+     （执行 `POST /api/v1/system/ntp/apply`）强制把**当前生效配置**重新下发，使
+     主机与当前生效配置对齐。失败后 `fail_apply` 已把 desired 恢复到上一基线，直接
      再次 `POST /api/v1/settings/apply` 因 NTP 无变化不会触碰主机，不能靠它恢复主机。
   3. 若要重试原先失败的目标配置：必须重新 PATCH 或导入该配置后再
      `POST /api/v1/settings/apply`。
-  若进程在主机 NTP 下发成功之后、SQLite 版本提交之前崩溃或被 `POST
+  若进程在主机 NTP 下发成功之后、SQLite 提交之前崩溃或被 `POST
   /api/v1/system/restart` 重启，补偿不会执行（`system/restart` 不检查 NTP
-  gate），重启后主机 NTP 可能与已应用版本不一致且无自动对账，同样按上述步骤
+  gate），重启后主机 NTP 可能与当前生效配置不一致且无自动对账，同样按上述步骤
   核对后用“下发配置到主机”对齐，或重新 PATCH/导入目标配置后 apply。
 - **503 `unavailable`**：控制通道未安装/socket 不可达/读写超时（Rust NTP 状态
   30 秒、apply/resync 90 秒单 deadline；helper 单条 `systemctl show`/
@@ -408,8 +410,8 @@ curl -fsS http://127.0.0.1:8080/api/v1/health
    `backup verify` → `restore --force` 演练；核对恢复报告全部 `[ OK ]`、SQLite
    表行数、ClickHouse 表行数/校验和、active secret 权限、PCAP 哈希与 `pcap.path`
    重定基结果。
-3. 启动临时 `sentinel serve` 冒烟 `/health`、`/alerts`、`/settings`，确认配置版本
-   与规则 `current` 正确后清理临时资源。
+3. 启动临时 `sentinel serve` 冒烟 `/health`、`/alerts`、`/settings`，确认当前生效
+   配置与规则 `current` 正确后清理临时资源。
 4. 记录演练日期、备份版本/一致性模式、耗时、失败与修复项。仓库的
    `scripts/backup-drill.sh` 是自动化端到端演练脚本（临时 ClickHouse 容器、独立
    库、退出清理，不碰生产服务/主库），仅用于开发/验收环境；生产演练不要直接运行
@@ -446,9 +448,10 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   恢复旧二进制并重启旧服务，`--no-auto-rollback` 保留现场并打印可执行回滚命令。
 - 升级/回滚互斥锁在 `<state-dir>/.upgrade-rollback.lock`；失败报告写
   `upgrade-<ts>.json`/`rollback-<ts>.json`（0600）。
-- 配置回滚：WebUI 设置 → 版本历史选择旧版回滚，或
-  `POST /api/v1/settings/rollback {"version": <旧版本>}`；规则回滚：
-  `sudo sentinel --config "$CFG" rules rollback`。
+- 配置恢复：设置页版本历史/回滚入口已移除，修改配置后顶栏保存即生效；需要回退时
+  通过 `GET /api/v1/settings/export`（或 UI 导出）取得当前生效配置的脱敏 TOML，
+  修改后导入并保存应用，或在维护窗口按备份恢复（§3.3、`UPGRADE.md` §6/§8）；
+  规则回滚：`sudo sentinel --config "$CFG" rules rollback`。
 - 迁移只做向前兼容；`migrate` 可单独执行（`--sqlite-only`/`--clickhouse-only`），
   `schema status` 只读核对。旧版 metadata 无 `schema_before/after` 时无法检测
   新迁移，运维需自行确认兼容性。
@@ -602,7 +605,7 @@ flows/ring 目录读取失败或 symlink/重叠危险路径会在统计与日志
 `-wal` 缺失 `-shm` 或只有 `-shm` 时会降级回退，不创建 sidecar。
 
 规则源访问密钥排查：在“设置 → 规则调度”的“规则源访问密钥”或 secret store 配置（write-only，
-不回显，不写入 TOML/版本/导出/日志/状态/manifest/ClickHouse）；GET `/api/v1/settings`
+不回显，不写入 TOML/内部应用快照/导出/日志/状态/manifest/ClickHouse）；GET `/api/v1/settings`
 只返回 `rule_sources[].auth_key_configured`，URL 保留 `{auth_key}` 模板字面。
 配置后需 apply 并重启 `sentinel serve`（`rules.sources` 非热更新），再用
 `sentinel rules status`/`/rules` 确认不再是 `needs_auth_key`。占位符模式下 key
@@ -683,9 +686,10 @@ flows/ring 目录读取失败或 symlink/重叠危险路径会在统计与日志
 2. **需要回到升级前数据**：`rollback.sh --restore-backup <bundle> --force` 换回旧
    二进制并恢复数据；恢复失败脚本不启动服务、保留现场，先按报告排障再重试。
 3. **配置/规则改坏**：
-   - 配置：WebUI 设置回滚或 `POST /api/v1/settings/rollback {"version": N}`；若
-     服务无法启动，`sentinel config check` 定位错误，必要时用 `--config` 指向
-     已知良好文件/恢复 `backup restore` 的配置导出后启动；
+   - 配置：设置页修改后顶栏保存即生效，失败时保留当前生效配置（失败详情看审计与
+     日志）；需要回退时通过导出当前生效配置、修改后导入并保存应用，或按
+     `backup restore --force` 恢复备份；若服务无法启动，`sentinel config check`
+     定位错误，必要时用 `--config` 指向已知良好文件后启动；
    - 规则：`sentinel rules rollback`；Suricata 未运行时切回后下次启动生效。
 4. **数据目录损坏/误删**：停 `sentinel.service`（保持 Suricata/ClickHouse 按需），
    用最近通过 `backup verify` 的 bundle 执行 `restore.sh --force`，核对

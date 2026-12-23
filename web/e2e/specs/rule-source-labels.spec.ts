@@ -205,7 +205,7 @@ test('settings rule sources show Chinese descriptions for all default sources, i
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsGroup(page, '规则调度');
 	await expect(page.getByRole('list', { name: '规则源列表' })).toBeVisible();
 

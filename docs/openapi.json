@@ -4587,7 +4587,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Current configuration summary, desired/applied state and drift.",
+        "summary": "Current configuration summary, desired state and drift.",
         "operationId": "get_settings",
         "responses": {
           "200": {
@@ -4658,7 +4658,7 @@
         },
         "responses": {
           "200": {
-            "description": "Desired state updated (draft, not yet applied)",
+            "description": "Configuration saved; apply with POST /api/v1/settings/apply",
             "content": {
               "application/json": {
                 "schema": {
@@ -4735,7 +4735,7 @@
         },
         "responses": {
           "200": {
-            "description": "Desired state updated (draft, not yet applied)",
+            "description": "Configuration saved; apply with POST /api/v1/settings/apply",
             "content": {
               "application/json": {
                 "schema": {
@@ -4800,13 +4800,13 @@
         "tags": [
           "settings"
         ],
-        "summary": "Validate desired state, generate runtime files, record a version and apply.",
+        "summary": "Validate desired state, generate runtime files and apply it.",
         "operationId": "apply_settings",
         "parameters": [
           {
             "name": "regenerate",
             "in": "query",
-            "description": "Regenerate files even when no draft change is pending",
+            "description": "Regenerate files even when no configuration change is pending",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -4855,7 +4855,7 @@
             }
           },
           "500": {
-            "description": "Apply failed; previous version preserved",
+            "description": "Apply failed; previous configuration preserved",
             "content": {
               "application/json": {
                 "schema": {
@@ -4865,7 +4865,7 @@
             }
           },
           "503": {
-            "description": "Applying the NTP configuration on the host failed; previous version preserved",
+            "description": "Applying the NTP configuration on the host failed; previous configuration preserved",
             "content": {
               "application/json": {
                 "schema": {
@@ -5003,7 +5003,7 @@
             }
           },
           "500": {
-            "description": "Apply failed; previous version preserved",
+            "description": "Apply failed; previous configuration preserved",
             "content": {
               "application/json": {
                 "schema": {
@@ -5013,116 +5013,7 @@
             }
           },
           "503": {
-            "description": "Applying the NTP configuration on the host failed; previous version preserved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "session_cookie": []
-          },
-          {
-            "bearer_token": []
-          }
-        ]
-      }
-    },
-    "/api/v1/settings/rollback": {
-      "post": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Restore desired state from an applied/superseded version and apply it.",
-        "operationId": "rollback_settings",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SettingsRollbackRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Rollback applied as a new version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsApplyResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid body",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Authentication required",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only an admin may roll back settings",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No such version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Version is not applied/superseded",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Apply failed; previous version preserved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Applying the NTP configuration on the host failed; previous version preserved",
+            "description": "Applying the NTP configuration on the host failed; previous configuration preserved",
             "content": {
               "application/json": {
                 "schema": {
@@ -5193,180 +5084,6 @@
           },
           "503": {
             "description": "The collector could not be reached",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "session_cookie": []
-          },
-          {
-            "bearer_token": []
-          }
-        ]
-      }
-    },
-    "/api/v1/settings/versions": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Recent configuration versions, newest first.",
-        "operationId": "list_settings_versions",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "description": "Page size, 1-500 (default 50)",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int32",
-              "maximum": 500,
-              "minimum": 1
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Configuration versions",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsVersionListResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid limit",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Authentication required",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only an admin may read settings",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "SQLite query failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "session_cookie": []
-          },
-          {
-            "bearer_token": []
-          }
-        ]
-      }
-    },
-    "/api/v1/settings/versions/{version}": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "One configuration version with its non-secret snapshot and diff.",
-        "operationId": "get_settings_version",
-        "parameters": [
-          {
-            "name": "version",
-            "in": "path",
-            "description": "Version number",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Configuration version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettingsVersionDetail"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Version is not a number",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Authentication required",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only an admin may read settings",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No such version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "SQLite query failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -11524,15 +11241,11 @@
       },
       "SettingsApplyResponse": {
         "type": "object",
-        "description": "`POST /api/v1/settings/apply` (and rollback/import) response.",
+        "description": "`POST /api/v1/settings/apply` (and `/import`) response.",
         "required": [
-          "version",
-          "status",
-          "diff",
           "applied_runtime",
           "needs_restart",
           "files",
-          "draft_pending",
           "drift",
           "drift_files",
           "message"
@@ -11544,14 +11257,6 @@
               "type": "string"
             },
             "description": "Config keys applied to live runtime components."
-          },
-          "diff": {
-            "type": "string",
-            "description": "Diff against the previous applied configuration."
-          },
-          "draft_pending": {
-            "type": "boolean",
-            "description": "Whether desired still differs from the applied version."
           },
           "drift": {
             "type": "boolean",
@@ -11569,7 +11274,7 @@
             "items": {
               "$ref": "#/components/schemas/SettingsFileHash"
             },
-            "description": "Generated files written by this version."
+            "description": "Generated files written by this apply."
           },
           "message": {
             "type": "string",
@@ -11581,23 +11286,6 @@
               "type": "string"
             },
             "description": "Config keys whose change still needs a restart."
-          },
-          "source_version": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Version restored by a rollback; `null` for apply/import."
-          },
-          "status": {
-            "type": "string",
-            "description": "`applied`."
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64",
-            "description": "New version number."
           }
         }
       },
@@ -11629,20 +11317,12 @@
               "type": "string"
             },
             "description": "Secret key names that were configured (values are never exported)."
-          },
-          "version": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Applied version whose snapshot was exported, when one exists."
           }
         }
       },
       "SettingsFileHash": {
         "type": "object",
-        "description": "One generated file hash recorded by an applied version.",
+        "description": "One generated file hash recorded by an apply.",
         "required": [
           "path",
           "sha256"
@@ -11660,7 +11340,7 @@
       },
       "SettingsFileState": {
         "type": "object",
-        "description": "One generated file tracked by the last applied version and its drift.",
+        "description": "One generated file tracked by the last applied configuration and its drift.",
         "required": [
           "path",
           "expected_sha256",
@@ -11685,7 +11365,7 @@
           },
           "expected_sha256": {
             "type": "string",
-            "description": "SHA-256 recorded when the version was applied."
+            "description": "SHA-256 recorded when the configuration was applied."
           },
           "path": {
             "type": "string",
@@ -11716,6 +11396,45 @@
           }
         },
         "additionalProperties": false
+      },
+      "SettingsLastApply": {
+        "type": "object",
+        "description": "Latest applied, rejected or superseded configuration attempt.",
+        "required": [
+          "version",
+          "status",
+          "files",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When this attempt was recorded, RFC 3339."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsFileHash"
+            },
+            "description": "Generated files written by this attempt."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Apply summary or rejection reason."
+          },
+          "status": {
+            "type": "string",
+            "description": "`applied`, `rejected` or `superseded`."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Internal row version number used to verify an apply result."
+          }
+        }
       },
       "SettingsPatch": {
         "type": "object",
@@ -12312,8 +12031,6 @@
           "geoip_warning_days",
           "ntp_enabled",
           "ntp_servers",
-          "draft_pending",
-          "diff",
           "drift",
           "drift_files",
           "needs_restart"
@@ -12325,7 +12042,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Latest applied configuration version."
+            "description": "Internal applied version number, used to verify save results."
           },
           "auth_require_auth": {
             "type": "boolean",
@@ -12364,14 +12081,6 @@
             "format": "int32",
             "description": "AF_PACKET threads.",
             "minimum": 0
-          },
-          "diff": {
-            "type": "string",
-            "description": "Diff between the latest applied snapshot and the desired state."
-          },
-          "draft_pending": {
-            "type": "boolean",
-            "description": "Whether the desired state differs from the latest applied version."
           },
           "drift": {
             "type": "boolean",
@@ -12423,12 +12132,16 @@
             "description": "Ingest queue capacity in rows.",
             "minimum": 0
           },
-          "last_applied_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When the last version was applied, RFC 3339."
+          "last_apply": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SettingsLastApply",
+                "description": "Latest configuration attempt record, if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "needs_restart": {
             "type": "array",
@@ -12678,21 +12391,6 @@
           }
         }
       },
-      "SettingsRollbackRequest": {
-        "type": "object",
-        "description": "`POST /api/v1/settings/rollback` body.",
-        "required": [
-          "version"
-        ],
-        "properties": {
-          "version": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Version to restore as desired state and apply as a new version."
-          }
-        },
-        "additionalProperties": false
-      },
       "SettingsRuleSource": {
         "type": "object",
         "description": "One rule source in the settings summary.",
@@ -12723,189 +12421,6 @@
           "url": {
             "type": "string",
             "description": "Public URL: query strings and `user:pass@` userinfo are stripped. A\n`{auth_key}` URL template is kept literal and never literal-key masked;\nfor a legacy URL without the placeholder, the configured auth key is\nmasked as `***` within the path and query."
-          }
-        }
-      },
-      "SettingsVersionDetail": {
-        "type": "object",
-        "description": "`GET /api/v1/settings/versions/{version}` response.",
-        "required": [
-          "id",
-          "version",
-          "status",
-          "diff",
-          "created_at",
-          "updated_at",
-          "files",
-          "secret_keys"
-        ],
-        "properties": {
-          "actor_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Actor user id, when known."
-          },
-          "actor_username": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Actor username, when known."
-          },
-          "config_toml": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Sanitized non-secret TOML snapshot."
-          },
-          "created_at": {
-            "type": "string",
-            "description": "When the attempt was recorded, RFC 3339."
-          },
-          "diff": {
-            "type": "string",
-            "description": "Line diff against the previous applied configuration."
-          },
-          "files": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SettingsFileHash"
-            },
-            "description": "Generated files written by this version."
-          },
-          "id": {
-            "type": "string",
-            "description": "Row UUID."
-          },
-          "secret_keys": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Secret keys configured when this version was applied."
-          },
-          "source_version": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Version this rollback/import was based on."
-          },
-          "status": {
-            "type": "string",
-            "description": "`applied`, `superseded` or `rejected`."
-          },
-          "status_message": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Apply summary or rejection reason."
-          },
-          "updated_at": {
-            "type": "string",
-            "description": "When the row was last updated, RFC 3339."
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Version number."
-          }
-        }
-      },
-      "SettingsVersionItem": {
-        "type": "object",
-        "description": "One configuration version row.",
-        "required": [
-          "id",
-          "version",
-          "status",
-          "diff",
-          "created_at",
-          "updated_at",
-          "files"
-        ],
-        "properties": {
-          "actor_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Actor user id, when known."
-          },
-          "actor_username": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Actor username, when known."
-          },
-          "created_at": {
-            "type": "string",
-            "description": "When the attempt was recorded, RFC 3339."
-          },
-          "diff": {
-            "type": "string",
-            "description": "Line diff against the previous applied configuration."
-          },
-          "files": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SettingsFileHash"
-            },
-            "description": "Generated files written by this version."
-          },
-          "id": {
-            "type": "string",
-            "description": "Row UUID."
-          },
-          "source_version": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Version this rollback/import was based on."
-          },
-          "status": {
-            "type": "string",
-            "description": "`applied`, `superseded` or `rejected`."
-          },
-          "status_message": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Apply summary or rejection reason."
-          },
-          "updated_at": {
-            "type": "string",
-            "description": "When the row was last updated, RFC 3339."
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Monotonic version number."
-          }
-        }
-      },
-      "SettingsVersionListResponse": {
-        "type": "object",
-        "description": "`GET /api/v1/settings/versions` response.",
-        "required": [
-          "items"
-        ],
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SettingsVersionItem"
-            },
-            "description": "Versions, newest first."
           }
         }
       },
@@ -13853,7 +13368,7 @@
     },
     {
       "name": "settings",
-      "description": "Configuration desired state, apply, versions, rollback and drift"
+      "description": "Configuration desired state, apply, import/export and drift"
     },
     {
       "name": "auth",

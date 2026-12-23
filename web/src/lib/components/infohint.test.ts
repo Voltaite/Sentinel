@@ -192,10 +192,11 @@ describe('InfoHint tooltip contract', () => {
 });
 
 describe('InfoHint interaction and lifecycle contract', () => {
-	it('only claims Escape when focus is inside the hint and ignores handled events', () => {
+	it('only claims Escape when focus is inside the hint and still collapses handled events', () => {
 		expect(source).toContain("event.key !== 'Escape'");
 		expect(source).toContain('event.isComposing');
-		expect(source).toContain('if (event.defaultPrevented) return;');
+		expect(source).toContain('if (event.defaultPrevented) {');
+		expect(source).toContain('closeHint(false);');
 		expect(source).toContain('focusOnTrigger');
 		expect(source).toContain('focusInRoot');
 		expect(source).toContain('rootEl?.contains(active)');

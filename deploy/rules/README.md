@@ -63,7 +63,7 @@ enabled = true
   Suricata 8.0.8 用 `-T` 验证。源许可为 **The Unlicense**（公共领域）。
 - IPsum 汇总多个公共黑名单，含大量扫描器（Censys/Shodan 等）与噪声地址，误报
   与日志量偏高；建议先观察，或改用更严格的 `levels/4.txt`。
-- 启用流程：`rules.sources` 非热配置，需通过 WebUI 设置页导入配置 TOML/apply
+- 启用流程：`rules.sources` 非热配置，需通过 WebUI 设置页导入配置 TOML 后保存应用
   （WebUI 目前不能直接增删规则源）或 CLI apply/导入 TOML，在 `needs_restart`
   提示下重启 `sentinel` 后才生效，之后 `rules update` 即可拉取。源名须唯一。
   `/api/v1/rules/sources`、规则状态与 `/api/v1/settings` 的规则源返回只读
@@ -171,7 +171,7 @@ abuse.ch v2 文件导出把 Auth-Key 放在 URL 路径中
 （`/v2/files/exports/{auth_key}/{file}`）。在 `[[rules.sources]]` 的 `url` 里写
 `{auth_key}` 占位符（只能作为完整路径段出现一次），例如上面的 ThreatFox/URLhaus
 默认模板；值在“设置 → 规则调度”的“规则源 Auth-Key”密码框（或 secret store 的
-`rules.sources.<name>.auth_key`）中 write-only 配置，不写入生成的 TOML、版本快照、
+`rules.sources.<name>.auth_key`）中 write-only 配置，不写入生成的 TOML、内部应用快照、
 导出、API、日志、状态文件、manifest 或 ClickHouse，也不回显。请求时只在内存中
 展开，展示和持久化的 URL 保留 `{auth_key}` 模板字面。
 
@@ -274,6 +274,7 @@ abuse.ch v2 文件导出把 Auth-Key 放在 URL 路径中
 - 迁移：已有显式 `[[rules.sources]]` 的配置不会自动变更（默认列表只在未写
   sources 时生效），需手动移除 feodotracker/sslbl-ja3 条目、加入
   `abuse.ch/sslbl-cert` 与两条带 `{auth_key}` 模板的源，并在“设置 → 规则调度”
-  （或 secret store）配置 Auth-Key。若使用 settings applied 配置（SQLite `config_versions`
-  覆盖启动时 TOML），要通过设置页导入/apply 或导入 TOML 更新，再重启
+  （或 secret store）配置 Auth-Key。若使用 settings 当前生效配置（SQLite `config_versions`
+  快照覆盖启动时 TOML），要在设置页导入 TOML 后点击顶栏「保存」（自动 apply）或修改
+  字段后保存应用更新，再重启
   `sentinel serve`（`rules.sources` 非热更新）。

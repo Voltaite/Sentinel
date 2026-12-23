@@ -130,9 +130,7 @@ export type SettingsSummary = components['schemas']['SettingsResponse'];
 /** Partial desired-state body accepted by `PATCH`/`PUT /api/v1/settings`. */
 export type SettingsPatch = Partial<components['schemas']['SettingsPatch']>;
 export type SettingsApplyResult = components['schemas']['SettingsApplyResponse'];
-export type SettingsVersionItem = components['schemas']['SettingsVersionItem'];
-export type SettingsVersionDetail = components['schemas']['SettingsVersionDetail'];
-export type SettingsVersionList = components['schemas']['SettingsVersionListResponse'];
+export type SettingsLastApply = components['schemas']['SettingsLastApply'];
 export type SettingsExport = components['schemas']['SettingsExportResponse'];
 export type SettingsImportRequest = components['schemas']['SettingsImportRequest'];
 export type SettingsRuleSource = components['schemas']['SettingsRuleSource'];
@@ -1525,7 +1523,7 @@ export async function removeAssetNetwork(
 
 // --- Settings endpoints -----------------------------------------------------
 
-/** `GET /api/v1/settings`: desired state, applied version, diff and drift. */
+/** `GET /api/v1/settings`: saved configuration summary, drift and last apply. */
 export async function getSettings(client: Client<paths> = api): Promise<SettingsSummary> {
 	const { data, error, response } = await client.GET('/api/v1/settings');
 	if (error || !data) {
@@ -1534,7 +1532,7 @@ export async function getSettings(client: Client<paths> = api): Promise<Settings
 	return data;
 }
 
-/** `PATCH /api/v1/settings`: persist a validated desired-state draft. */
+/** `PATCH /api/v1/settings`: save a validated configuration edit; apply separately. */
 export async function patchSettings(
 	body: SettingsPatch,
 	client: Client<paths> = api
@@ -1561,53 +1559,6 @@ export async function applySettings(
 	const query = options.regenerate ? { regenerate: true } : {};
 	const { data, error, response } = await client.POST('/api/v1/settings/apply', {
 		params: { query }
-	});
-	if (error || !data) {
-		throw toError(response.status, error, response);
-	}
-	return data;
-}
-
-export interface ListSettingsVersionsOptions {
-	limit?: number;
-}
-
-/** `GET /api/v1/settings/versions`: configuration versions, newest first. */
-export async function listSettingsVersions(
-	options: ListSettingsVersionsOptions = {},
-	client: Client<paths> = api
-): Promise<SettingsVersionList> {
-	const query = options.limit !== undefined ? { limit: options.limit } : {};
-	const { data, error, response } = await client.GET('/api/v1/settings/versions', {
-		params: { query }
-	});
-	if (error || !data) {
-		throw toError(response.status, error, response);
-	}
-	return data;
-}
-
-/** `GET /api/v1/settings/versions/{version}`: one version with diff and snapshot. */
-export async function getSettingsVersion(
-	version: number,
-	client: Client<paths> = api
-): Promise<SettingsVersionDetail> {
-	const { data, error, response } = await client.GET('/api/v1/settings/versions/{version}', {
-		params: { path: { version } }
-	});
-	if (error || !data) {
-		throw toError(response.status, error, response);
-	}
-	return data;
-}
-
-/** `POST /api/v1/settings/rollback`: restore a version as a new version. */
-export async function rollbackSettings(
-	version: number,
-	client: Client<paths> = api
-): Promise<SettingsApplyResult> {
-	const { data, error, response } = await client.POST('/api/v1/settings/rollback', {
-		body: { version }
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);

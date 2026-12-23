@@ -66,7 +66,7 @@
   URL 带 `{auth_key}` 占位符时只在请求时于内存展开（展示与持久化 URL 保留模板
   字面），无占位符旧用法仍作为 `Auth-Key` 请求头发送（仅同 origin）；key 在
   “设置 → 规则调度”的“规则源访问密钥”密码框或 secret store `rules.sources.<name>.auth_key` 中
-  write-only 配置，不进入生成的 TOML/版本/导出/API/日志/状态文件/manifest/
+  write-only 配置，不进入生成的 TOML/内部应用快照/导出/API/日志/状态文件/manifest/
   ClickHouse，也不回显；`rules.sources` 非热更新，apply 后需重启 `sentinel serve`。
   `auth_key` 两种模式都拒绝 `{`/`}`；占位符模式还须为路径安全字符（ASCII 字母
   数字与 `-._~`）且不能是 `.`/`..`，旧 header key 含花括号需更换；旧配置把 key
@@ -78,8 +78,8 @@
 - **配置**：`/etc/sentinel/sentinel.toml`（`root:sentinel-capture` `0640`；目录
   `0750`）；规则覆盖 `/etc/sentinel/rules/overrides/`；bootstrap 键（`paths.*`、
   `server.bind`、`suricata.*`、`doctor` 等）只能改文件并重启；其余配置可在
-  WebUI `/settings` 草稿→apply→版本/回滚（生成文件位于 `<run_dir>/suricata.yaml`
-  与 `<data_dir>/generated/*`，不要手改）。
+  WebUI `/settings` 编辑后点顶栏「保存」即生效（需要重启的项保存后自动重启；
+  生成文件位于 `<run_dir>/suricata.yaml` 与 `<data_dir>/generated/*`，不要手改）。
 - **运行目录**：`/var/lib/sentinel`（`sentinel:sentinel` `0750`，SQLite/spool/
   GeoIP/规则版本等）；`/var/lib/sentinel/pcap`（PCAP 根；提取文件按日期目录
   `0700`/文件 `0600`）；`/var/lib/sentinel/pcap/ring`（
@@ -143,7 +143,7 @@
 | 1 | 架构与数据流 | 45 分钟 / 讲授 + 架构图 | SPAN → Suricata（EVE socket + PCAP ring）→ Sentinel 常驻管线（spool/背压）→ ClickHouse → API/WebUI/syslog；组件边界与单传感器假设 |
 | 2 | 日常巡检与告警处置 | 60 分钟 / 演示 + 动手 | `doctor` 0 fail、`sensor status` 告警与指标、journald、Suricata 丢事件日志；`/alerts` 筛选/详情/关联/时间线、确认/关闭/误报/备注/抑制、角色权限与审计 |
 | 3 | 规则更新与回滚 | 45 分钟 / 演示 | 默认四源与许可（ET Open、SSLBL 证书 CC0、ThreatFox/URLhaus abuse.ch Terms）、可选示例源 IPsum（`ip-list`，The Unlicense，默认不启用，噪声/阈值与单源限制）、`rules update --check`/`update`/`rollback`、`suricata -T` 与 reload/stats、坏规则/失败回退、abuse.ch v2 路径 `{auth_key}` 模板与“设置 → 规则调度”的“规则源访问密钥”（apply/重启、`needs_auth_key` 跳过）、旧导出 410 与 429 限额；`/rules` 页（功能化中文名/说明、只读 `format` 源类型与 `/about` 许可入口）与 CLI/CH 核对 |
-| 4 | 配置 apply 与回滚 | 45 分钟 / 演示 + 动手 | `/settings` 草稿/diff/apply/版本/回滚/导入导出、5 个生成文件、`needs_restart`、secret 脱敏、bootstrap 键；`config check`/`config export` 与审计 |
+| 4 | 配置保存生效与导入导出 | 45 分钟 / 演示 + 动手 | `/settings` 6 个标签页（配置编辑/时间同步/导入导出/用户/审计日志/API 令牌）、编辑入队→顶栏保存→PATCH→apply（需重启项自动重启）、导入导出、5 个生成文件、`needs_restart`、secret 脱敏、bootstrap 键；`config check`/`config export` 与审计 |
 | 5 | PCAP 与隐私边界 | 30 分钟 / 讲授 + 演示 | PCAP 提取/下载/retention、`0700`/`0600` 权限与 RBAC/审计、`pcap.path`、敏感数据与证据脱敏/访问控制；外发 syslog 内容与 at-most-once 边界 |
 | 6 | 备份与恢复 | 45 分钟 / 演示 + 演练 | `backups.allowed_path`/暂存目录权限、严格一致性备份与 `--allow-concurrent-writes`、`backup verify`、`restore.sh --force`、季度恢复演练、备份不加密不签名与介质控制 |
 | 7 | 升级、回滚与迁移锁 | 45 分钟 / 演示 + 动手 | `upgrade.sh`/`rollback.sh`、升级前严格备份与 verify、健康/doctor/schema/行数校验、失败自动回滚、新迁移保护、`--restore-backup --force`、systemd 模式注意项与 300 秒迁移锁窗口、真实 systemd 演练（M4） |
@@ -183,8 +183,8 @@
   打包不自动下载，需遵守 MaxMind/DB-IP 署名与许可；PLAN 旧 CC0 表述已注明过时。
 - **产品/功能边界**：WebUI 已新增 `/flows`、`/events`、统一检索与告警研判增强
   （状态筛选/列表合并状态、批量处置、5 分钟时序、JSON 导出与轻量脱敏 raw 接口）；
-  仍存在 WebUI 未消费 P4 新传感器字段、大 u64 number 精度限制、规则页版本历史/
-  逐条 diff/本地覆盖缺口、`/alerts?q=` 忽略、关联四组/200 上限；告警次数在无
+  仍存在 WebUI 未消费 P4 新传感器字段、大 u64 number 精度限制、规则页本地覆盖
+  缺口、`/alerts?q=` 忽略、关联四组/200 上限；告警次数在无
   `from`/`to` 时按保留期聚合（失败显示“—”，见 `KNOWN_ISSUES.md`）；批量处置仅接受
   ClickHouse 保留窗口（180 天）内的告警；状态筛选大批量时 `/alerts` 为有界扫描
   （约 5 万行/请求、总超时）且可能出现空页+游标，`/timeseries` 状态筛选窗口内

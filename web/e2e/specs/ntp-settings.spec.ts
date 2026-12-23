@@ -49,8 +49,7 @@ async function baseSettings(page: Page, base: string): Promise<JsonRecord> {
 	return {
 		...current,
 		ntp_enabled: true,
-		ntp_servers: [...DEFAULT_SERVERS],
-		draft_pending: false
+		ntp_servers: [...DEFAULT_SERVERS]
 	} as JsonRecord;
 }
 
@@ -89,8 +88,7 @@ async function installSettingsMocks(
 			state.writes.push('PATCH /api/v1/settings');
 			state.settings = {
 				...state.settings,
-				...body,
-				draft_pending: true
+				...body
 			};
 			await fulfillJson(route, state.settings);
 			return;
@@ -109,24 +107,31 @@ async function installSettingsMocks(
 			typeof state.settings.applied_version === 'number'
 				? state.settings.applied_version
 				: 0;
-		const version = previousApplied + 1;
+		const previousLatest =
+			state.settings.last_apply &&
+			typeof (state.settings.last_apply as { version?: unknown }).version === 'number'
+				? ((state.settings.last_apply as { version: number }).version)
+				: previousApplied;
+		const version = previousLatest + 1;
+		const at = new Date().toISOString();
 		state.settings = {
 			...state.settings,
 			applied_version: version,
-			draft_pending: false,
-			last_applied_at: new Date().toISOString()
+			last_apply: {
+				version,
+				status: 'applied',
+				message: 'configuration applied',
+				files: [],
+				at
+			}
 		};
 		await fulfillJson(route, {
-			version,
-			status: 'applied',
-			diff: '',
 			applied_runtime: [],
 			needs_restart: [],
 			files: [],
-			draft_pending: false,
 			drift: false,
 			drift_files: [],
-			message: `配置已应用（版本 v${version}）`
+			message: 'configuration applied'
 		});
 	});
 	return state;
@@ -156,7 +161,7 @@ test('NTP tab: defaults, list editing, validation blocking save and merged PATCH
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const panel = page.getByTestId('ntp-panel');
 	await expect(panel).toBeVisible();
@@ -372,7 +377,7 @@ test('NTP status card, degraded message, push/resync queueing and save-panel err
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const card = page.getByTestId('ntp-status-card');
 	await expect(card).toBeVisible();
@@ -525,7 +530,7 @@ test('NTP status card, degraded message, push/resync queueing and save-panel err
 	}
 });
 
-test('NTP draft marks stale on external refresh, reset clears its queue contribution', async ({
+test('NTP edit marks stale on external refresh, reset clears its queue contribution', async ({
 	page
 }) => {
 	test.setTimeout(90_000);
@@ -559,6 +564,7 @@ test('NTP draft marks stale on external refresh, reset clears its queue contribu
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const firstInput = page.getByTestId('ntp-server-input-0');
 	const saveButton = topbarSaveButton(page);
@@ -593,7 +599,7 @@ test('NTP draft marks stale on external refresh, reset clears its queue contribu
 	await expect(firstInput).toHaveValue('ntp.local.example');
 	await expect(page.getByTestId('ntp-stale-banner')).toBeVisible();
 	await expect(page.getByTestId('ntp-stale-banner')).toContainText('配置已在其他位置更新');
-	await expect(page.getByTestId('ntp-reset-button')).toHaveText('放弃草稿并加载最新配置');
+	await expect(page.getByTestId('ntp-reset-button')).toHaveText('放弃更改并加载最新配置');
 	await expect(saveButton).toHaveAttribute('data-pending-count', '1');
 
 	// Reset adopts the latest server snapshot and clears the queue contribution.
@@ -657,6 +663,7 @@ test('NTP panel has no horizontal overflow at target viewports', async ({ page }
 
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	await expect(page.getByTestId('ntp-panel')).toBeVisible();
 	await expect(page.getByTestId('ntp-status-badge')).toContainText('已同步');

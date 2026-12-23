@@ -61,8 +61,7 @@ async function mockApis(page: Page, base: string): Promise<void> {
 	const mockSettings = {
 		...currentSettings,
 		ntp_enabled: true,
-		ntp_servers: [...DEFAULT_SERVERS],
-		draft_pending: false
+		ntp_servers: [...DEFAULT_SERVERS]
 	};
 
 	await page.route('**/api/v1/settings**', async (route) => {
@@ -90,7 +89,7 @@ async function openNtpTab(page: Page, base: string): Promise<Locator> {
 	await mockApis(page, base);
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsTab(page, '时间同步');
 	const panel = page.getByTestId('ntp-panel');
 	await expect(panel).toBeVisible();

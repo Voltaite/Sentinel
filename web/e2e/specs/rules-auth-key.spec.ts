@@ -43,7 +43,7 @@ test('settings rules source access key is write-only across save, apply and clea
 	await page.goto(`${base}/settings`);
 	await expect(page).toHaveURL(/\/settings$/);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 
 	const saveButton = topbarSaveButton(page);
 	await selectSettingsGroup(page, '规则调度');
@@ -116,9 +116,12 @@ test('settings rules source access key is write-only across save, apply and clea
 	};
 	expect(patchBody.rule_source_auth_keys).toEqual({ [RULE_SOURCE.name]: FAKE_KEY });
 	expect(await patchResponse.text()).not.toContain(FAKE_KEY);
-	const applyBody = (await applyResponse.json()) as { status: string; needs_restart?: string[] };
-	expect(applyBody.status).toBe('applied');
+	const applyBody = (await applyResponse.json()) as Record<string, unknown>;
+	expect(applyBody.message).toBe('configuration applied');
 	expect(applyBody.needs_restart ?? []).toContain('rules.sources');
+	for (const removed of ['version', 'status', 'diff', 'draft_pending', 'source_version']) {
+		expect(applyBody, `apply response must not include ${removed}`).not.toHaveProperty(removed);
+	}
 	expect(restartMocks.restartPosts, 'needs_restart auto-restarts once').toBe(1);
 	await expect(saveButton).toHaveAttribute('data-save-state', 'success');
 	await expect(saveButton).toHaveAttribute('data-pending-count', '0');
@@ -139,10 +142,10 @@ test('settings rules source access key is write-only across save, apply and clea
 
 	const settingsText = await (await page.request.get(`${base}/api/v1/settings`)).text();
 	expect(settingsText).not.toContain(FAKE_KEY);
-	const versionsText = await (
-		await page.request.get(`${base}/api/v1/settings/versions?limit=5`)
-	).text();
-	expect(versionsText).not.toContain(FAKE_KEY);
+	const exportText = await (await page.request.get(`${base}/api/v1/settings/export`)).text();
+	expect(exportText).not.toContain(FAKE_KEY);
+	const auditText = await (await page.request.get(`${base}/api/v1/audit?limit=100`)).text();
+	expect(auditText).not.toContain(FAKE_KEY);
 
 	// Clearing sends an empty string and disables the password input while checked.
 	await selectSettingsTab(page, '配置编辑');
@@ -182,8 +185,16 @@ test('settings rules source access key is write-only across save, apply and clea
 	await expect(ruleSourceAuthKeyInput(page, RULE_SOURCE.name)).toHaveValue('');
 	await expect(ruleSourceClearCheckbox(page, RULE_SOURCE.name)).toBeDisabled();
 	await expect(page.locator('body')).not.toContainText(FAKE_KEY);
-	const finalVersionsText = await (
-		await page.request.get(`${base}/api/v1/settings/versions?limit=10`)
+	const finalSettingsText = await (
+		await page.request.get(`${base}/api/v1/settings`)
 	).text();
-	expect(finalVersionsText).not.toContain(FAKE_KEY);
+	expect(finalSettingsText).not.toContain(FAKE_KEY);
+	const finalExportText = await (
+		await page.request.get(`${base}/api/v1/settings/export`)
+	).text();
+	expect(finalExportText).not.toContain(FAKE_KEY);
+	const finalAuditText = await (
+		await page.request.get(`${base}/api/v1/audit?limit=100`)
+	).text();
+	expect(finalAuditText).not.toContain(FAKE_KEY);
 });

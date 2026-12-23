@@ -22,7 +22,6 @@ import {
 	buildPatch,
 	emptyDraft,
 	tokensUnavailableReason,
-	translateRollbackConflict,
 	translateValidationDetail,
 	validateRuleAuthKeyValue,
 	type SettingsDraft
@@ -109,12 +108,16 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		geoip_dir: '/var/lib/sentinel/geoip',
 		geoip_warning_days: 30,
 		applied_version: 3,
-		draft_pending: false,
-		diff: '',
+		last_apply: {
+			version: 3,
+			status: 'applied',
+			message: 'configuration applied',
+			files: [],
+			at: '2026-12-16T00:00:00Z'
+		},
 		drift: false,
 		drift_files: [],
 		needs_restart: [],
-		last_applied_at: '2026-12-16T00:00:00Z',
 		...(overrides as Record<string, unknown>)
 	} as unknown as SettingsSummary;
 }
@@ -962,26 +965,24 @@ describe('settingsErrorMessage', () => {
 		expect(settingsErrorMessage(badSecret, 'import')).toContain('不支持的密钥项');
 	});
 
-	it('maps apply, rollback, syslog and auth failures by context', () => {
+	it('maps apply, syslog and auth failures by context', () => {
 		const applyFailed = new ApiError(
 			500,
 			'apply_failed',
 			'configuration apply failed; previous version preserved'
 		);
-		expect(settingsErrorMessage(applyFailed, 'apply')).toContain('已保留上一版本');
-		expect(settingsErrorMessage(applyFailed, 'import')).toContain('已保留上一版本');
+		expect(settingsErrorMessage(applyFailed, 'apply')).toBe(
+			'配置未应用，已保留当前生效配置；请修正后重试。'
+		);
+		expect(settingsErrorMessage(applyFailed, 'import')).toBe(
+			'配置未应用，已保留当前生效配置；请修正后重试。'
+		);
 
 		const syslogDisabled = new ApiError(409, 'conflict', 'syslog.enabled is false');
 		expect(settingsErrorMessage(syslogDisabled, 'syslogTest')).toContain('syslog 未启用');
 
 		const syslogDown = new ApiError(503, 'unavailable', 'test message failed: connection refused');
 		expect(settingsErrorMessage(syslogDown, 'syslogTest')).toContain('测试发送失败');
-
-		const rollbackConflict = new ApiError(409, 'conflict', 'configuration version 2 is rejected');
-		expect(settingsErrorMessage(rollbackConflict, 'rollback')).toContain('不可回滚');
-
-		const rollbackMissing = new ApiError(404, 'not_found', 'configuration version 9 not found');
-		expect(settingsErrorMessage(rollbackMissing, 'rollback')).toContain('配置版本不存在');
 
 		const csrf = new ApiError(403, 'csrf_failed', 'cookie-authenticated writes need CSRF');
 		expect(settingsErrorMessage(csrf, 'patch')).toBe('凭证已过期，请刷新页面或重新登录');
@@ -996,35 +997,35 @@ describe('settingsErrorMessage', () => {
 		expect(settingsErrorMessage(tokenMissing, 'tokens')).toContain('令牌不存在');
 	});
 
-	it('surfaces NTP host-control failures and pending draft conflicts', () => {
+	it('surfaces NTP host-control failures and pending change conflicts', () => {
 		const noService = new ApiError(
 			503,
 			'host_control_failed',
 			'ntp_no_service: no supported NTP service found'
 		);
 		expect(settingsErrorMessage(noService, 'apply')).toBe(
-			'NTP 配置未应用到主机：主机上没有可管理的时间同步服务。（已保留上一版本，可在版本历史查看被拒绝记录）。'
+			'NTP 配置未应用到主机：主机上没有可管理的时间同步服务。（已保留当前生效配置；主机控制失败详情见审计日志）。'
 		);
 		const missingDir = new ApiError(
 			503,
 			'host_control_failed',
 			'ntp_dir_missing: NTP configuration directory is missing: /etc/chrony'
 		);
-		expect(settingsErrorMessage(missingDir, 'rollback')).toContain(
+		expect(settingsErrorMessage(missingDir, 'apply')).toContain(
 			'NTP 配置未应用到主机：缺少 NTP 配置目录，请确认已正确安装并初始化。'
 		);
-		expect(settingsErrorMessage(missingDir, 'rollback')).toContain('已保留上一版本');
+		expect(settingsErrorMessage(missingDir, 'apply')).toContain('已保留当前生效配置');
 
-		const pendingDraft = new ApiError(
+		const pendingChanges = new ApiError(
 			409,
 			'conflict',
-			'pending settings draft must be applied before pushing NTP configuration to the host'
+			'pending settings changes must be applied before pushing NTP configuration to the host'
 		);
-		expect(settingsErrorMessage(pendingDraft, 'apply')).toBe(
-			'存在未应用的配置草稿，请先到「应用」页应用配置后再下发到主机。'
+		expect(settingsErrorMessage(pendingChanges, 'apply')).toBe(
+			'存在尚未保存生效的配置更改，请先保存配置后再下发到主机。'
 		);
-		expect(settingsErrorMessage(pendingDraft, 'patch')).toBe(
-			'存在未应用的配置草稿，请先到「应用」页应用配置后再下发到主机。'
+		expect(settingsErrorMessage(pendingChanges, 'patch')).toBe(
+			'存在尚未保存生效的配置更改，请先保存配置后再下发到主机。'
 		);
 
 		const plainUnavailable = new ApiError(503, 'unavailable', 'backend down');
@@ -1308,23 +1309,6 @@ describe('additional backend message mapping', () => {
 		);
 	});
 
-	it('translates rollback 409 conflicts into Chinese', () => {
-		expect(
-			translateRollbackConflict('configuration version 2 is rejected and cannot be rolled back to')
-		).toContain('配置版本 v2 状态为被拒绝');
-		expect(
-			translateRollbackConflict(
-				'configuration version 5 has no snapshot (created before configuration management)'
-			)
-		).toContain('配置版本 v5 没有配置快照');
-		const conflict = new ApiError(
-			409,
-			'conflict',
-			'configuration version 2 is rejected and cannot be rolled back to'
-		);
-		expect(settingsErrorMessage(conflict, 'rollback')).toContain('状态为被拒绝');
-		expect(settingsErrorMessage(conflict, 'rollback')).not.toContain('cannot be rolled back');
-	});
 });
 
 describe('emptyDraft', () => {

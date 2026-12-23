@@ -133,14 +133,14 @@ describe('NTP endpoints', () => {
 		expect(await request.clone().text()).toBe('');
 	});
 
-	it('surfaces 409 pending draft, 429 Retry-After, 503 host_control_failed and unavailable', async () => {
+	it('surfaces 409 pending changes, 429 Retry-After, 503 host_control_failed and unavailable', async () => {
 		const fetchMock = vi
 			.fn()
 			.mockResolvedValueOnce(
 				errorResponse(
 					409,
 					'conflict',
-					'pending settings draft must be applied before pushing NTP configuration to the host'
+					'pending settings changes must be applied before pushing NTP configuration to the host'
 				)
 			)
 			.mockResolvedValueOnce(errorResponse(429, 'rate_limited', 'retry later', { 'retry-after': '7' }))
@@ -155,7 +155,7 @@ describe('NTP endpoints', () => {
 		await expect(applyNtpToHost(client)).rejects.toMatchObject({
 			status: 409,
 			code: 'conflict',
-			detail: 'pending settings draft must be applied before pushing NTP configuration to the host'
+			detail: 'pending settings changes must be applied before pushing NTP configuration to the host'
 		});
 		await expect(applyNtpToHost(client)).rejects.toMatchObject({
 			status: 429,

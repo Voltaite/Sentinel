@@ -5,13 +5,11 @@ import {
 	getServiceOperation,
 	getSettings,
 	importSettings,
-	listSettingsVersions,
 	patchSettings,
 	probeHealth,
 	reloadSuricataRules,
 	resyncNtp,
 	restartSentinel,
-	rollbackSettings,
 	testSyslog
 } from '../api/client';
 import { refreshSession } from '../auth/session';
@@ -100,8 +98,6 @@ function createExecutorApi(): ExecutorApi {
 		patchSettings: (patch) => patchSettings(patch, apiClient),
 		applySettings: (options) => applySettings(options ?? {}, apiClient),
 		importSettings: (request) => importSettings(request, apiClient),
-		rollbackSettings: (version) => rollbackSettings(version, apiClient),
-		listSettingsVersions: (options) => listSettingsVersions(options ?? {}, apiClient),
 		restartSentinel: (options) => restartSentinel(apiClient, options),
 		getServiceOperation: (id, options) => getServiceOperation(id, apiClient, options),
 		probeHealth: (options) => probeHealth(apiClient, options),

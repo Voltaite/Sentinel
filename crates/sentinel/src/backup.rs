@@ -4802,15 +4802,12 @@ mod tests {
             )
             .is_err()
         );
-        // Normal flows dir inside data_dir is allowed (does not exist here).
-        assert!(
-            validate_force_directory(
-                Path::new("/var/lib/sentinel/pcap/flows/..renamed"),
-                &protected,
-                "test"
-            )
-            .is_ok()
-        );
+        // Normal flows dir inside data_dir is allowed (does not exist here);
+        // use a readable temporary parent so the check is independent of host
+        // permissions on /var/lib/sentinel.
+        let allowed =
+            std::env::temp_dir().join(format!("sentinel-force-guard-{}-flows", std::process::id()));
+        assert!(validate_force_directory(&allowed.join("..renamed"), &protected, "test").is_ok());
     }
 
     #[test]

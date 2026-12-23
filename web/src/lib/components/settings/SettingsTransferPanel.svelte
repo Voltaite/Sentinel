@@ -15,7 +15,6 @@
 	import {
 		buildImportRequest,
 		exportFilename,
-		exportVersionLabel,
 		resolveSecretAliases,
 		secretsConfiguredLabel,
 		secretsTemplateDisplay,
@@ -220,7 +219,7 @@
 
 		{#if !exportData}
 			<p class="panel-sunken mt-3 px-3 py-4 text-center text-[12px] text-ink-3">
-				尚未加载导出内容；点击“获取导出配置”读取当前已应用版本的脱敏 TOML。
+				尚未加载导出内容；点击“获取导出配置”读取当前生效配置的脱敏 TOML。
 			</p>
 		{:else}
 			<dl class="panel-sunken mt-3 grid grid-cols-1 gap-x-4 gap-y-2 p-3 text-[12px] sm:grid-cols-2">
@@ -229,10 +228,6 @@
 					<dd class="num break-words text-ink-2">
 						{exportData.format} · {formatTimestamp(exportData.exported_at)}
 					</dd>
-				</div>
-				<div class="min-w-0">
-					<dt class="text-[11px] text-ink-3">来源版本</dt>
-					<dd class="text-ink-2">{exportVersionLabel(exportData.version)}</dd>
 				</div>
 				<div class="min-w-0 sm:col-span-2">
 					<dt class="text-[11px] text-ink-3">已配置密钥项（值永不导出）</dt>
@@ -283,7 +278,7 @@
 				/>
 			</div>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				导入会校验配置并加入待保存队列，点击顶栏保存后应用并生成新版本（危险操作，需二次确认）。
+				导入会校验配置并加入待保存队列，点击顶栏保存后应用（危险操作，需二次确认）。
 			</p>
 		</header>
 
@@ -313,7 +308,7 @@
 				class="term-block term-body num mt-1 block min-h-[200px] w-full min-w-0 resize-y whitespace-pre-wrap text-[12px] leading-relaxed placeholder:text-term-muted focus:border-term-accent focus-visible:outline-primary disabled:opacity-60 {configTomlError
 					? 'border-danger'
 					: ''}"
-				placeholder="粘贴从“导出配置”得到的完整 TOML 快照…"
+				placeholder="粘贴从“导出配置”得到的完整 TOML 内容…"
 				bind:value={importToml}
 				oninput={resetPrepared}
 				disabled={importLocked}
@@ -404,7 +399,7 @@
 				<div class="dialog-panel w-full max-w-[440px] p-4">
 					<h3 class="text-[15px] leading-snug font-semibold text-ink">确认导入配置并加入待保存队列？</h3>
 					<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
-						确认后将加入待保存队列，点击顶栏保存后导入并应用，并生成新版本；将整份替换当前配置（若存在暂存字段更改也会被替换）。
+						确认后将加入待保存队列，点击顶栏保存后导入并应用，整份替换当前配置（若存在暂存字段更改也会被替换）。
 					</p>
 					{#if stagedFieldChanges || hasStagedReplace}
 						<p
@@ -432,8 +427,8 @@
 								</span>
 							{/if}
 						</li>
-						<li>点击顶栏保存后导入并立即应用并生成新版本；失败则保留上一版本。</li>
-						<li>密钥值只保存在内存中，不会显示在确认框中，也不会写入页面存储、版本快照与审计日志。</li>
+						<li>点击顶栏保存后导入并立即应用；失败时保留当前生效配置。</li>
+						<li>密钥值只保存在内存中，不会显示在确认框中，也不会写入页面存储与审计日志。</li>
 					</ul>
 					<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
 						<button

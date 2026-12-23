@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end upgrade -> config/rules rollback -> binary rollback
+# End-to-end upgrade -> config import/rules rollback -> binary rollback
 # (-> second upgrade + rollback with --restore-backup) drill.
 #
 # Safe to run on a shared host: it uses its own random temporary directory,
@@ -608,7 +608,10 @@ grep -q "symlink components" "$work/rollback-state-symlink.log" || { cat "$work/
 wait_health "$health_url" 30 || fail "service unhealthy after metadata trust refusals"
 echo "drill: migration guard and metadata trust refusals verified"
 
-# --- config rollback path (HTTP API: apply v2, rollback to v1 -> v3) -------
+# --- config save/apply and import/export path (HTTP API: v1 -> v2 -> v3) ---
+# Seeded v1 starts at host=10.10.10.10. PATCH + apply records v2 with
+# host=10.20.30.40; editing the exported sanitized TOML and POST /import
+# restores host=10.10.10.10 and records v3 (internal applied sequence stays 3).
 api_base="http://127.0.0.1:${sentinel_port}"
 cookies="$work/cookies.txt"
 login_body="$(python3 -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.argv[1]}))' "$admin_pass")"
@@ -619,9 +622,10 @@ curl -sS -f -b "$cookies" "$api_base/api/v1/settings/export" > "$work/export-v1.
 python3 - "$work/export-v1.json" <<'PY'
 import json, sys
 export = json.load(open(sys.argv[1], encoding="utf-8"))
-assert export["version"] == 1, export["version"]
+assert "version" not in export, export
+assert export.get("format") == "sentinel-settings/v1", export
 assert 'host = "10.10.10.10"' in export["config_toml"], export["config_toml"]
-print("drill: config v1 export applied_version=1 host=10.10.10.10")
+print("drill: initial config export has no version field, host=10.10.10.10")
 PY
 curl -sS -f -b "$cookies" -c "$cookies" -X PATCH \
     -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
@@ -633,43 +637,70 @@ curl -sS -f -b "$cookies" -c "$cookies" -X POST \
 python3 - "$work/apply.json" <<'PY'
 import json, sys
 applied = json.load(open(sys.argv[1], encoding="utf-8"))
-assert applied["version"] == 2 and applied["status"] == "applied", applied
-print("drill: config apply created version=2")
+for field in ("applied_runtime", "needs_restart", "files", "drift", "drift_files", "message"):
+    assert field in applied, (field, applied)
+for field in ("version", "status", "diff", "draft_pending", "source_version"):
+    assert field not in applied, (field, applied)
+assert applied["message"] == "configuration applied", applied
+assert applied["drift"] is False, applied
+assert len(applied["files"]) == 5, applied["files"]
+print("drill: config apply response has new fields/no version, files=5")
 PY
 curl -sS -f -b "$cookies" "$api_base/api/v1/settings/export" > "$work/export-v2.json"
 python3 - "$work/export-v2.json" <<'PY'
 import json, sys
 export = json.load(open(sys.argv[1], encoding="utf-8"))
-assert export["version"] == 2, export["version"]
+assert "version" not in export, export
 assert 'host = "10.20.30.40"' in export["config_toml"], export["config_toml"]
+assert 'port = 6515' in export["config_toml"], export["config_toml"]
+print("drill: applied config verified: host=10.20.30.40 port=6515")
+PY
+python3 - "$work/export-v2.json" "$work/import.json" <<'PY'
+import json, sys
+export = json.load(open(sys.argv[1], encoding="utf-8"))
+toml = export["config_toml"]
+assert 'host = "10.20.30.40"' in toml, toml
+edited = toml.replace('host = "10.20.30.40"', 'host = "10.10.10.10"', 1)
+edited = edited.replace("port = 6515", "port = 6514", 1)
+assert edited != toml, toml
+assert 'host = "10.10.10.10"' in edited, edited
+assert 'host = "10.20.30.40"' not in edited, edited
+assert "port = 6514" in edited, edited
+secrets = {key: "***" for key in export.get("secrets_configured", []) if isinstance(key, str)}
+payload = {"config_toml": edited, "secrets": secrets}
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump(payload, handle)
 PY
 curl -sS -f -b "$cookies" -c "$cookies" -X POST \
     -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' \
-    --data-binary '{"version":1}' "$api_base/api/v1/settings/rollback" > "$work/rollback-cfg.json" \
-    || fail "settings rollback API failed"
-python3 - "$work/rollback-cfg.json" <<'PY'
+    --data-binary "@$work/import.json" "$api_base/api/v1/settings/import" > "$work/import-response.json" \
+    || fail "settings import failed"
+python3 - "$work/import-response.json" <<'PY'
 import json, sys
-rolled = json.load(open(sys.argv[1], encoding="utf-8"))
-assert rolled["version"] == 3 and rolled["status"] == "applied", rolled
-assert rolled["source_version"] == 1, rolled
-print("drill: config rollback created version=3 source_version=1")
+imported = json.load(open(sys.argv[1], encoding="utf-8"))
+for field in ("applied_runtime", "needs_restart", "files", "drift", "drift_files", "message"):
+    assert field in imported, (field, imported)
+for field in ("version", "status", "diff", "draft_pending", "source_version"):
+    assert field not in imported, (field, imported)
+assert imported["message"] == "configuration applied", imported
+assert imported["drift"] is False, imported
+assert len(imported["files"]) == 5, imported["files"]
+print("drill: config import response has new fields/no version, files=5")
 PY
 curl -sS -f -b "$cookies" "$api_base/api/v1/settings/export" > "$work/export-v3.json"
-curl -sS -f -b "$cookies" "$api_base/api/v1/settings/versions?limit=10" > "$work/versions.json"
-python3 - "$work/export-v3.json" "$work/versions.json" <<'PY'
+curl -sS -f -b "$cookies" "$api_base/api/v1/settings" > "$work/settings-after-import.json"
+python3 - "$work/export-v3.json" "$work/settings-after-import.json" <<'PY'
 import json, sys
 export = json.load(open(sys.argv[1], encoding="utf-8"))
-assert export["version"] == 3, export["version"]
+settings = json.load(open(sys.argv[2], encoding="utf-8"))
+assert "version" not in export, export
 assert 'host = "10.10.10.10"' in export["config_toml"], export["config_toml"]
 assert 'host = "10.20.30.40"' not in export["config_toml"]
-versions = json.load(open(sys.argv[2], encoding="utf-8"))
-items = versions.get("items", versions)
-by_version = {item["version"]: item for item in items}
-assert by_version[1]["status"] == "superseded", by_version.get(1)
-assert by_version[2]["status"] == "superseded", by_version.get(2)
-assert by_version[3]["status"] == "applied", by_version.get(3)
-assert by_version[3].get("source_version") == 1, by_version.get(3)
-print("drill: config rollback verified: v3 applied, syslog host restored to 10.10.10.10")
+assert "port = 6514" in export["config_toml"], export["config_toml"]
+assert settings["applied_version"] == 3, settings
+last = settings.get("last_apply") or {}
+assert last.get("version") == 3 and last.get("status") == "applied", last
+print("drill: config import verified: applied_version=3, host restored to 10.10.10.10")
 PY
 
 # --- rules rollback path ---------------------------------------------------
@@ -1103,7 +1134,7 @@ echo "drill: upgrade_report=$upgrade_report"
 echo "drill: rollback_report=$rollback_report"
 echo "drill: restore_rollback_report=$restore_report"
 echo "drill: backup_bundle=$backup_bundle"
-echo "drill: config_rollback=v1->v2->v3(applied,source_version=1,host=10.10.10.10)"
+echo "drill: config_import=v1->v2->v3(applied,host=10.10.10.10)"
 echo "drill: rules_rollback=20261216T010000Z->20261216T000000Z(status=rolled-back)"
 
 if [[ -n "$summary_out" ]]; then
@@ -1123,7 +1154,7 @@ summary = {
     "rollback_report": os.environ["DRILL_ROLLBACK_REPORT"],
     "restore_rollback_report": os.environ["DRILL_RESTORE_REPORT"],
     "backup_bundle": os.environ["DRILL_BACKUP_BUNDLE"],
-    "config_rollback": "v1->v2->v3(applied,source_version=1)",
+    "config_import": "v1->v2->v3(applied,host=10.10.10.10)",
     "rules_rollback": "20261216T010000Z->20261216T000000Z",
     "note": "temporary directories, containers and databases were removed on exit",
 }

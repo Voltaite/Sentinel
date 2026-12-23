@@ -241,11 +241,6 @@ export function applyStageConfigFields(
 
 function defaultReplaceSummary(input: StageConfigReplaceInput): string {
 	if (input.kind === 'import') return '导入配置并应用（整份替换）';
-	if (input.kind === 'rollback') {
-		return input.version !== undefined
-			? `回滚配置到版本 ${input.version}`
-			: '回滚配置到上一版本';
-	}
 	return '重新生成配置文件并修复漂移';
 }
 
@@ -257,11 +252,6 @@ function defaultReplaceDetail(input: StageConfigReplaceInput): string {
 		return count > 0
 			? `整份替换当前配置，导入内容包含 ${count} 项密钥（仅保存在内存中）`
 			: '整份替换当前配置';
-	}
-	if (input.kind === 'rollback') {
-		return input.version !== undefined
-			? `将当前配置恢复到版本 ${input.version}`
-			: '将当前配置恢复到上一版本';
 	}
 	return '重新生成配置文件并修复漂移';
 }
@@ -277,7 +267,6 @@ export function applyStageConfigReplace(
 	state.items = state.items.filter((item) => item.key !== CONFIG_KEY);
 
 	const payload: Record<string, unknown> = { kind: input.kind };
-	if (input.version !== undefined) payload.version = input.version;
 	if (input.importRequest !== undefined) payload.importRequest = input.importRequest;
 
 	state.items.push({

@@ -136,8 +136,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   URL（无 `{auth_key}` 占位符），展示/清洗会在 URL 的 path/query 内把已配置 key
   字面值替换为 `***`（带 `{auth_key}` 模板的 URL 原样保留，不做字面遮盖），应
   迁移到 `{auth_key}` 模板。显式
-  `[[rules.sources]]` 配置不会自动变更，需按 `UPGRADE.md` 迁移；settings applied
-  配置（SQLite `config_versions` 覆盖启动时 TOML）需经设置页导入/apply 更新后重启。
+  `[[rules.sources]]` 配置不会自动变更，需按 `UPGRADE.md` 迁移；当前生效配置
+  （SQLite `config_versions` 快照覆盖启动时 TOML）需在设置页导入 TOML 后保存应用
+  或修改字段后保存应用，再重启 `sentinel serve`。
   商用评估后确认订阅或替换/禁用对应源；分发已下载规则集时附带 ET Open 上游许可
   与 abuse.ch/Spamhaus 来源说明（`THIRD_PARTY.md` §4/§6）；未经许可不得用数据
   训练 AI 模型。IPsum 默认不启用：如误报/日志量偏高，先观察或改用更严格的
@@ -200,7 +201,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **影响**：secret 以文件方式保存在本机磁盘，需依赖文件权限、目录属主与磁盘/
   备份介质访问控制；运行用户被攻陷可读 active 文件。
 - **规避**：`paths.data_dir`/`secrets` 权限固定 `0700`/`0600`，不落入 SQLite/
-  diff/日志/导出；备份目录受限；`sentinel.service` 以非 root 用户、
+  内部应用快照/日志/导出；备份目录受限；`sentinel.service` 以非 root 用户、
   `ProtectSystem=strict`、空 capability 运行。
 - **后续阶段**：P5 未改密钥存储方式，后续评估 systemd `LoadCredential=` 只读挂载或 keyring；理由见
   `CONTEXT.md` P3 S8 与仓库内 `deploy/systemd/README.md`（不随发布包分发；headless 无 session bus，只读
@@ -216,10 +217,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   （`$2a$`/`$2b$`/`$2x$`/`$2y$`/`$2$`）、`snl_` 与 `Bearer `，递归覆盖嵌套对象与
   数组；超过 2048 字节写成 `{"truncated":true}`；多数既有写接口仍不填 details。
 - **影响**：重启后失败计数重置；代理未进 `trusted_proxies` 时审计来源 IP 为代理
-  地址；details 不足以还原复杂对象变更（配置 diff 仍在 `config_versions`，事件
+  地址；details 不足以还原复杂对象变更（内部 `config_versions` 记录配置快照，事件
   记录只存摘要），被截断的大 details 只能看到截断标记。
 - **规避**：`trusted_proxies` 配代理地址/CIDR；反向代理层做额外限速/访问控制；
-  排障结合 `config_versions`、日志与审计记录。
+  排障结合审计、日志与内部 `config_versions`（无用户可见版本 API）。
 - **后续阶段**：如有需要再加共享限速存储、为更多写接口补 details，或提高 details
   上限（需同步重新评估脱敏/存储成本）。
 
@@ -346,7 +347,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   与系统 NTP 接口：系统接口 `try_lock` 占用立即 409 `conflict`（审计 reason
   `ntp_busy`），settings apply 等待 gate 并持有到 SQLite 提交/runtime commit
   完成；5 秒冷却只做限流，仅实际调用 helper 的尝试写入冷却（含 helper 失败/
-  `busy`），`/system/ntp/apply` 草稿 409/读取配置失败 500 不写冷却，`resync` 无
+  `busy`），`/system/ntp/apply` 存在尚未保存生效的配置更改 409/读取配置失败 500 不写冷却，`resync` 无
   配置读取；gate 占用 409 与已有冷却 429 也不写新冷却。`POST
   /api/v1/system/restart` 不检查 NTP gate。
 - **超时边界**：既有 `guard-upgrade`/`restart-sentinel`/`reload-suricata` 的
@@ -372,7 +373,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   成功；NTP `GET /api/v1/system/ntp/status` 仍返回 HTTP 200 但降级为
   `available=false` 并带净化后的 `message`，`apply`/`resync` 返回 503
   `host_control_failed`/`unavailable`，NTP 配置变更触发的 settings apply 返回 503
-  `host_control_failed` 并保留上一版本、记录 `rejected` 版本；手动
+  `host_control_failed` 并保留当前生效配置、内部记录 `rejected` 行；手动
   `systemctl restart sentinel.service` / `systemctl reload suricata.service` 与
   `RUNBOOK.md` §2.1 的 NTP 手动命令仍可使用。补齐步骤见 `UPGRADE.md` §10（新包
   `install.sh --from ... --no-start --no-admin` 后 `systemctl start
@@ -395,27 +396,27 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   已安装但 inactive 的服务启用/禁用。NTP 校验拒绝全部由数字和点组成但非合法
   IPv4 的条目（含无点 `"123"`、`"1.2.3"`、`"123."`），`123abc`/`123.example.com`
   按主机名接受；超过 8 个只报一条数量错误并短路逐项/重复校验；前端镜像同一规则。
-  NTP 配置 apply 采用“先下发主机、后提交 SQLite 版本”的顺序：若主机下发成功而
-  随后本地事务失败，后端会持有 NTP gate 调用 helper 用上一已应用配置补偿回滚
-  主机，并在 rejected 版本 `status_message` 追加 `(host NTP rolled back)` 或
-  `(host NTP rollback failed)`（API 仍返回 500 `apply_failed`，此前 applied 版本
+  NTP 配置 apply 采用“先下发主机、后提交 SQLite 内部记录”的顺序：若主机下发成功而
+  随后本地事务失败，后端会持有 NTP gate 调用 helper 用上一生效配置补偿回滚
+  主机，并在内部 rejected 行 `status_message` 追加 `(host NTP rolled back)` 或
+  `(host NTP rollback failed)`（API 仍返回 500 `apply_failed`，当前生效配置
   保留）；补偿成功时无残留不一致，**补偿本身失败**（helper busy/不可达/拒绝）时
-  才残留主机 NTP 已更新而版本记为 rejected 的窗口。**崩溃/重启窗口**：若进程在
-  “主机 NTP 下发成功之后、SQLite 版本提交之前”崩溃或被 `POST
+  才残留主机 NTP 已更新而内部记录为 rejected 的窗口。**崩溃/重启窗口**：若进程在
+  “主机 NTP 下发成功之后、SQLite 提交之前”崩溃或被 `POST
   /api/v1/system/restart` 重启，补偿不会执行（`system/restart` 不检查 NTP gate，
-  也没有自动对账），重启后主机 NTP 可能与已应用版本不一致。首次 `apply-ntp` 的
+  也没有自动对账），重启后主机 NTP 可能与当前生效配置不一致。首次 `apply-ntp` 的
   systemctl 步骤失败时 helper 会恢复旧 Sentinel 文件并尽力恢复服务之前的
   `UnitFileState`/`ActiveState`（失败记 journal），仅原服务 active 时尝试旧配置
   reload/restart；若旧文件、服务状态或旧配置恢复失败，同样存在主机配置/状态与
-  版本不一致的残余风险。
+  当前生效配置不一致的残余风险。
   **恢复对齐**（helper 下发失败、补偿失败、崩溃或重启中断后）：不要直接再次
   `POST /api/v1/settings/apply`——`fail_apply` 已把 desired 恢复到上一基线，因
   NTP 无变化该调用不会触碰主机（若出现 `(host NTP rollback failed)`，主机仍是
   被拒绝的新配置）。统一做法：① 用 `GET /api/v1/system/ntp/status` 与查看
   `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或
   `/etc/chrony/sources.d/sentinel.sources` 核对主机；② 在设置页“时间同步”标签页
-  点“下发配置到主机”（`POST /api/v1/system/ntp/apply`）强制把当前已应用配置
-  重新下发，使主机与已应用版本对齐；③ 要重试原先失败的目标配置，必须重新
+  点“下发配置到主机”（`POST /api/v1/system/ntp/apply`）强制把当前生效配置
+  重新下发，使主机与当前生效配置对齐；③ 要重试原先失败的目标配置，必须重新
   PATCH 或导入该配置后再 apply。经典 NTP 无客户端认证，可被伪造/欺骗（time
   spoofing），应只使用可信源并在必要时限制 UDP 123 出向；`apply-ntp` 成功下发
   后重启仍生效，禁用会删除 Sentinel drop-in 并停用对应服务。
@@ -429,7 +430,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   常量/数字单标签校验/`ntp-resync` 仅重启 active 且 inactive 报错/输入校验与第二行
   超时、`--destdir` staging 单元安装/卸载、NTP 空目录创建与仅清理 Sentinel 文件、
   `systemd-analyze verify`；Rust 测试覆盖配置校验（含超过 8 个短路与数字单标签）、
-  设置版本/回滚/导入导出、helper 失败 rejected 版本、数据库提交失败的主机 NTP
+  设置保存/apply/导入导出、helper 失败 rejected 内部记录、数据库提交失败的主机 NTP
   补偿与补偿失败摘要、`ntp_gate` 串行化（settings apply 与系统 apply 冲突
   409/`ntp_busy`）、NTP API 错误映射/冷却/审计/CSRF/RBAC。前端 Vitest 覆盖校验/
   状态模型/错误映射/stale 重置；`web/e2e/specs/ntp-settings.spec.ts` 已加入 E2E
@@ -822,7 +823,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 4.6 设置页/前端测试与前端工程限制（延期/限制）
 
 - **现状**：
-  - 设置页版本历史无翻页、单次最多 `limit=500`；导入 TOML 字节数本地按 trim 后
+  - 导入 TOML 字节数本地按 trim 后
     估算（后端校验原始请求体）；PATCH 不包含规则源增删改（仅规则源访问密钥三态
     字段 `rule_source_auth_keys`），GET 不返回 bootstrap 字段；
     本地校验只是前置提示，后端配置校验是最终裁决；
@@ -832,15 +833,17 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     的 `installRestartMocks` 等与各 spec 路由，避免触发宿主机 root helper，NTP
     apply 不在真实后端执行）；真实重启恢复/超时/阻塞场景由 Vitest 与后续手工
     验证覆盖。重启健康等待约 150 秒，若服务优雅停止耗时更久会显示超时并由用户
-    「继续等待/重试检查」，不自动回滚或重复重启。结果未知的 apply 先查版本核对，
-    基线完全不可用时保守重试可能多生成一个版本（不会误判成功）。健康探测/重启
+    「继续等待/重试检查」，不自动回滚或重复重启。结果未知的 apply 先重新读取设置与
+    最近应用记录核对（`applied_version`/`last_apply`），核对信息不可用时保守重试
+    （可能重复应用一次，不会误判成功）。健康探测/重启
     检查期间设置页控件与标签锁定；用户/令牌/审计等未迁移面板不做队列前的行为
     不变。未迁移域清单与后续扩展点：告警处置/抑制、资产/网段、用户/令牌、规则
     页动作仍为即时写；后续可在执行器预留的 `business`/`rule-tasks`（规则 202
-    任务）/`credentials`（一次性凭据）阶段与 `actionHandlers` 接入。本轮无后端/
-    API/迁移变更（OpenAPI 不变）。
-  - `svelte-check` 保留 `AlertDrawer.svelte` 的 2 个 `state_referenced_locally`
-    警告（有意重挂载行为）；
+    任务）/`credentials`（一次性凭据）阶段与 `actionHandlers` 接入。暂存队列本身
+    无后端/API/迁移变更；后续 settings-simple 已删除版本/回滚 API、调整响应字段
+    并重新生成 OpenAPI（见 `CONTEXT.md` 文末与 `CHANGELOG.md`）。
+  - `svelte-check` 当前 0 errors / 0 warnings（`AlertDrawer.svelte` 的 2 个
+    `state_referenced_locally` 警告已用 `untrack` 捕获初始 prop 消除）；
   - Vitest 仍为 node 环境，没有 DOM/Svelte 组件级单元测试；E2E 为浏览器级集成
     测试，不替代组件单测；
   - ECharts 全量 chunk 构建超 500 kB 提示（仅图表挂载时动态加载，加载失败可重试）；
@@ -857,7 +860,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     （含 `no-upstream-names.spec.ts`，断言关键页面不出现开源名，排除 `/about` 与
     页脚合规区）。`DashboardFilterBar` 已删除；
     E2E 断言已更新（当时 10 个 spec，新增 `theme.spec.ts`；后续加入
-    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts` 与 `signature-localization.spec.ts` 后 #27/#28 为 21 个（告警详情抽屉重排后 20 spec / 81 passed）；大屏新增 `screen.spec.ts` 与统一保存流程新增 `save-flow.spec.ts` 8 个用例并更新 `ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等 spec 为队列语义，纳入 `save-flow.spec.ts` 与 `screen.spec.ts`，合并 #29/#30 与大屏后共 23 个 spec，最终门禁实测 Vitest 73 个测试文件 / 941 个用例全部通过、Playwright E2E 23 个 spec / 100 passed（约 3.6m，设 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图用例 101 passed；`playwright test --list` 默认 23 files / 100 tests、设 `SENTINEL_SCREEN_SHOTS_DIR` 时 23 files / 101 tests）；告警详情地理信息小节后最新门禁实测 Vitest 75 个测试文件 / 956 个用例全部通过、Playwright E2E 23 个 spec / 102 passed（约 6m，设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时含截图用例 103 passed；`playwright test --list` 默认 23 files / 102 tests、设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时 23 files / 103 tests；新增 `web/src/lib/alerts/geo.test.ts` 11 用例与 `geo-contract.test.ts` 4 用例、`alert-detail-layout.spec.ts` 2 个地理信息常规用例）（历史基线：合并 #29/#30 后 Vitest 67 个测试文件 / 881 个用例、Playwright 22 个 spec / 92 passed；大屏单分支 Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）；`scripts/ci.sh web openapi e2e embed` 通过（lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date）；`auth-flow` 增加
+    `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts` 与 `signature-localization.spec.ts` 后 #27/#28 为 21 个（告警详情抽屉重排后 20 spec / 81 passed）；大屏新增 `screen.spec.ts` 与统一保存流程新增 `save-flow.spec.ts` 8 个用例并更新 `ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等 spec 为队列语义，纳入 `save-flow.spec.ts` 与 `screen.spec.ts`，合并 #29/#30 与大屏后共 23 个 spec，最终门禁实测 Vitest 73 个测试文件 / 941 个用例全部通过、Playwright E2E 23 个 spec / 100 passed（约 3.6m，设 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图用例 101 passed；`playwright test --list` 默认 23 files / 100 tests、设 `SENTINEL_SCREEN_SHOTS_DIR` 时 23 files / 101 tests）；告警详情地理信息小节后最新门禁实测 Vitest 75 个测试文件 / 956 个用例全部通过、Playwright E2E 23 个 spec / 102 passed（约 6m，设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时含截图用例 103 passed；`playwright test --list` 默认 23 files / 102 tests、设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时 23 files / 103 tests；新增 `web/src/lib/alerts/geo.test.ts` 11 用例与 `geo-contract.test.ts` 4 用例、`alert-detail-layout.spec.ts` 2 个地理信息常规用例）；settings-simple（2026-12-23）当前门禁：Vitest 75 个测试文件 / 947 个用例全部通过、Playwright E2E 23 个 spec / 102 passed（约 3.5m）、Rust `cargo test --workspace` 848 passed / 0 failed / 23 ignored（`settings_management` 52 passed、`api_surface` 11 passed / 1 ignored）、`cargo fmt`/`clippy -D warnings`/`openapi-check`/`svelte-check`（0 errors / 0 warnings）/`embed` 通过；ClickHouse 集成首轮并行 2 例锁/时序超时后重跑 6 passed + overview ignored 1 passed（不放宽断言）；UAT smoke 步骤 g 通过（历史基线：合并 #29/#30 后 Vitest 67 个测试文件 / 881 个用例、Playwright 22 个 spec / 92 passed；大屏单分支 Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）；`scripts/ci.sh web openapi e2e embed` 通过（lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date）；`auth-flow` 增加
     1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格），
     完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的
     clickhouse/e2e 阶段），本文件不预记门禁通过数字；KPI 网格类名链与 4 直接
@@ -929,18 +932,18 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `prefers-reduced-motion` 下 ECharts 重绘目前仅由单测/静态覆盖，无专门 E2E；
     除顶部导航由 `top-nav.spec.ts` 覆盖 320×640 外，1280 宽与其余页面 320/375 窄屏未人工复查（现有 `responsive.spec.ts` 为 1920/1440/1366/
     1080/720 五视口、六页面无横向溢出 + KPI 网格断言）。
-- **影响**：极端配置值/超大版本历史/导入边界仍需依赖后端错误；组件级回归依赖
+- **影响**：极端配置值/导入边界仍需依赖后端错误；组件级回归依赖
   E2E 与纯函数单测；首次进入总览/含图表页面图表加载体积较大；跨设备主题选择
   不一致由浏览器本地存储决定；未知告警级别在趋势中不可见（仅级别分布与文字
   注记）；打印/窄屏仍需目标环境目视确认；统一暂存队列仅存在内存，刷新/关闭会
   丢失未保存更改，重启健康等待超时与真实控制通道行为需目标环境复核。
-- **规避**：页面本地校验作为预检，最终看后端 400 `field` 中文提示；版本历史超过
-  500 条用版本号详情查询或直接查 API；无 DOM 单测处用 E2E 与后续补测；新增 token/
+- **规避**：页面本地校验作为预检，最终看后端 400 `field` 中文提示；
+  无 DOM 单测处用 E2E 与后续补测；新增 token/
   图表色时同步 `app.css` 与 `palette.ts` 并跑 `pnpm test` 的 `tokens.test.ts`；
   显式 `from`/`to` 的筛选视图先移除「时间范围」chip 再切换预设窗口；保存前检查
   队列并留在页面等待重启恢复，超时先用面板诊断/继续等待与重试检查，不直接刷新。
 - **后续阶段**：补组件 DOM 测试（如引入 happy-dom/jsdom）、ECharts 按需打包、
-  `AlertDrawer` 警告清理、设置分页、总览环比/sparkline 数据源、未知级别趋势堆叠、
+  `AlertDrawer` 警告清理、总览环比/sparkline 数据源、未知级别趋势堆叠、
   CSP 收紧、未迁移域（告警处置/抑制、资产/网段、用户/令牌、规则页动作）接入统一
   队列与真实重启/NTP 宿主验证（后续迭代）。
 
@@ -1237,9 +1240,9 @@ P5 已交付：版本 1.0.0 定版与 `CHANGELOG.md` 入包；UAT 执行包 `doc
 | 传感器页契约缺口（瞬时 pps/带宽/事件延迟/磁盘等） | 后端 `/api/v1/sensor` 与 `sensor status` 已补齐窗口 pps/事件延迟（`eve_lag_ms`）/last_event_at/接口 up/down/磁盘/规则/告警/CH parts&disk；带宽/memcap 仍 `not_collected`；WebUI 尚未消费新字段 | 后端已处置，页面消费仍延期（§4.3） |
 | 资产与告警筛选（q 忽略/处置状态筛选/列表状态/导出/关联分组/上限制） | 流影借鉴切片 1 补 `src_ip`/`dst_ip`/`dst_port`/`asset_group` 等；切片 2 补 `status` 筛选、列表合并状态、批量处置、5 分钟时序与导出（含脱敏原始告警记录）；切片 5 补 `GET /assets` keyset 分页/搜索与 `GET /assets/{id}/profile` 资产画像（告警按名称聚合，事件按网段 IP 关联）；`q`（告警列表）仍忽略、关联仍四组/200 上限、抑制/PCAP 仍无分页 | 部分处置，其余仍延期（§4.4） |
 | 审计 details 缺失 / 无 HTTP 用户管理 / 令牌限制 | 流影切片 4 已新增仅 admin 的 HTTP 用户管理（列表/创建/更新角色与启停/重置口令，WebUI `/settings → 用户`）与审计 `details`（迁移 0006，脱敏+2048 字节上限）；P4 安全测试覆盖秘密不泄漏与弱口令/重置撤销 | 已处置；剩余限制见 §4.5，分支迁移/rebase 限制见 §4.9 |
-| 设置页/前端测试（版本无分页/导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 保持现状；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
+| 设置页/前端测试（导入估算/无 DOM 组件单测/ECharts chunk/2 警告） | 设置页已改为保存生效（版本/草稿/回滚入口与 API 已移除）；P4 S8 Playwright 浏览器 E2E 与响应式验证补齐；无 DOM 组件单测仍缺 | 仍延期（§4.6） |
 | 响应式断点 | P3 S8 已补 `wide:90rem` 与五视口无横向滚动验收；P4 未再改 | 已处置 |
-| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；合并前各分支基线 22 个，合并 #29/#30 与大屏后共 23 个 spec / 100 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed），新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts`、`signature-localization.spec.ts`、`save-flow.spec.ts`（8 个用例；`e2e/mocks.ts` 提供重启/operations/health mock）与 `screen.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_SCREEN_SHOTS_DIR` 控制的截图用例），`ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等更新为队列语义；告警详情地理信息小节后实测 Vitest 75 个测试文件 / 956 个用例、Playwright E2E 23 个 spec / 102 passed（设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时 103 passed；历史基线：合并 #29/#30 与大屏后 Vitest 73 个测试文件 / 941 个用例、Playwright 23 个 spec / 100 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed；合并 #29/#30 后 Vitest 67 个测试文件 / 881 个用例、Playwright 22 个 spec / 92 passed；大屏单分支 Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
+| E2E/单测映射缺口 | S8 E2E 覆盖登录/告警/总览（原驾驶舱）/设置/角色/开放模式/响应式；P4 全量门禁重跑；2026-12-20 总览/双主题 E2E 断言已更新（当时 10 个 spec，含 `theme.spec.ts`；合并前各分支基线 22 个，合并 #29/#30 与大屏后共 23 个 spec / 100 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed），新增 `ntp-settings.spec.ts`、`overview-card-height.spec.ts`、`top-nav.spec.ts`、`rule-source-labels.spec.ts`、`topbar-search.spec.ts`、`overview-timeline.spec.ts`、`info-hint.spec.ts`、`about-license.spec.ts`、`no-upstream-names.spec.ts`、`alert-detail-layout.spec.ts`、`signature-localization.spec.ts`、`save-flow.spec.ts`（8 个用例；`e2e/mocks.ts` 提供重启/operations/health mock）与 `screen.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_SCREEN_SHOTS_DIR` 控制的截图用例），`ntp-settings`/`service-control`/`rules-auth-key`/`auth-flow`/`open-mode`/`top-nav` 等更新为队列语义；告警详情地理信息小节后实测 Vitest 75 个测试文件 / 956 个用例、Playwright E2E 23 个 spec / 102 passed（设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时 103 passed；settings-simple 后实测 Vitest 75 个测试文件 / 947 个用例、Playwright E2E 23 个 spec / 102 passed（约 3.5m）、Rust 848 passed / 0 failed / 23 ignored；历史基线：合并 #29/#30 与大屏后 Vitest 73 个测试文件 / 941 个用例、Playwright 23 个 spec / 100 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed；合并 #29/#30 后 Vitest 67 个测试文件 / 881 个用例、Playwright 22 个 spec / 92 passed；大屏单分支 Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）），完整门禁见 `scripts/ci.sh` | 已处置（组件 DOM 单测仍缺） |
 | `asset_group` 网段匹配/兜底/SSE 近似 | 保持口径并文档化（S9/P4） | 预期限制（§4.4） |
 | 其他 P3 功能延期（P4 范围外） | 见 §8.2 P5 收口与剩余项 | 留 P5/后续 |
 

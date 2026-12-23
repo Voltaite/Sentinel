@@ -9,9 +9,8 @@ import {
 	type SettingsApplyResult,
 	type SettingsImportRequest,
 	type SettingsPatch,
+	type SettingsLastApply,
 	type SettingsSummary,
-	type SettingsVersionItem,
-	type SettingsVersionList,
 	type SyslogTestResult
 } from '../api/client';
 import {
@@ -109,8 +108,6 @@ export interface ExecutorApi {
 	patchSettings(patch: SettingsPatch): Promise<SettingsSummary>;
 	applySettings(options?: { regenerate?: boolean }): Promise<SettingsApplyResult>;
 	importSettings(request: SettingsImportRequest): Promise<SettingsApplyResult>;
-	rollbackSettings(version: number): Promise<SettingsApplyResult>;
-	listSettingsVersions(options?: { limit?: number }): Promise<SettingsVersionList>;
 	restartSentinel(options?: { signal?: AbortSignal }): Promise<ServiceOperation>;
 	getServiceOperation(
 		id: string,
@@ -589,49 +586,41 @@ async function runWithRetry<T>(
 
 function syntheticApplyResult(
 	settings: SettingsSummary | null,
-	version: number | null,
-	versionItem?: SettingsVersionItem,
+	lastApply: SettingsLastApply | null,
 	warning?: string
 ): SettingsApplyResult {
-	const resolved =
-		version ?? (settings && typeof settings.applied_version === 'number' ? settings.applied_version : null);
-	const baseMessage = resolved !== null ? `配置已应用（版本 v${resolved}）` : '配置已应用';
+	const baseMessage = '配置已应用';
 	const message = warning ? `${baseMessage}；${warning}` : baseMessage;
 	return {
 		applied_runtime: [],
-		diff: versionItem?.diff ?? settings?.diff ?? '',
-		draft_pending: settings?.draft_pending ?? false,
 		drift: settings?.drift ?? false,
 		drift_files: settings?.drift_files ?? [],
-		files: versionItem?.files ?? [],
+		files: lastApply?.status === 'applied' ? (lastApply.files ?? []) : [],
 		message,
-		needs_restart: settings?.needs_restart ?? [],
-		source_version: versionItem?.source_version ?? null,
-		status: 'applied',
-		version: resolved ?? 0
+		needs_restart: settings?.needs_restart ?? []
 	};
 }
 
 /** Keep structured display fields; sanitize only free-text message fields. */
 function sanitizeApplyResult(result: SettingsApplyResult): SettingsApplyResult {
-	const fallback = result.version ? `配置已应用（版本 v${result.version}）` : '配置已应用';
 	return {
 		...result,
-		message: cleanDetail(result.message) ?? fallback
+		message: cleanDetail(result.message) ?? '配置已应用'
 	};
 }
 
-function rejectedVersionError(version: SettingsVersionItem): DescribedError {
-	const raw = (version.status_message ?? '').trim();
+function rejectedVersionError(lastApply: SettingsLastApply): DescribedError {
+	const raw = (lastApply.message ?? '').trim();
 	let detail = raw ? (sanitizeSettingsDetail(raw) ?? undefined) : undefined;
-	if (!detail && /^ntp_[a-z_]+/i.test(raw)) {
-		detail = cleanDetail(translateNtpControlError(raw));
+	const ntpMatch = /\bntp_[a-z_]+[\s\S]*$/i.exec(raw);
+	if (!detail && ntpMatch) {
+		detail = cleanDetail(translateNtpControlError(ntpMatch[0].trim()));
 	}
 	const rawField = /^([a-z][a-z0-9_.]*)\s*:/.exec(raw)?.[1];
 	const fieldKey = rawField
 		? (settingsFieldKeyForError(rawField) ?? undefined)
 		: undefined;
-	const fallback = '应用配置失败，已保留草稿。';
+	const fallback = '应用配置失败。';
 	const error: ItemError = {
 		message: detail ? `应用配置失败：${detail}` : fallback,
 		code: 'apply_rejected',
@@ -644,26 +633,18 @@ function rejectedVersionError(version: SettingsVersionItem): DescribedError {
 }
 
 async function readBaseline(ctx: RuntimeContext): Promise<Baseline> {
-	let latestVersion: number | null = null;
 	try {
-		const versions = await ctx.api.listSettingsVersions({ limit: 1 });
-		const first = versions.items?.[0];
-		if (first && typeof first.version === 'number') latestVersion = first.version;
+		const settings = await ctx.api.getSettings();
+		const appliedVersion =
+			typeof settings.applied_version === 'number' ? settings.applied_version : null;
+		const latestVersion =
+			settings.last_apply && typeof settings.last_apply.version === 'number'
+				? settings.last_apply.version
+				: appliedVersion;
+		return { latestVersion, appliedVersion };
 	} catch {
-		latestVersion = null;
+		return { latestVersion: null, appliedVersion: null };
 	}
-	let appliedVersion: number | null = null;
-	if (latestVersion === null) {
-		try {
-			const settings = await ctx.api.getSettings();
-			if (typeof settings.applied_version === 'number') {
-				appliedVersion = settings.applied_version;
-			}
-		} catch {
-			appliedVersion = null;
-		}
-	}
-	return { latestVersion, appliedVersion };
 }
 
 async function fetchSettingsForVerify(
@@ -685,82 +666,43 @@ async function verifyAppliedResult(
 	ctx: RuntimeContext,
 	baseline: Baseline
 ): Promise<VerifyResult<SettingsApplyResult>> {
-	// With no version-list baseline, only an increased applied_version proves
-	// this apply succeeded. Never treat pre-existing historical versions as proof.
-	if (baseline.latestVersion === null) {
-		if (baseline.appliedVersion === null) return { kind: 'none' };
-		let settings: SettingsSummary;
-		try {
-			settings = await ctx.api.getSettings();
-		} catch (error) {
-			const stop = stopForError(ctx, error);
-			if (stop) return { kind: 'stop', stop };
-			return { kind: 'none' };
+	// A fresh read is the only evidence for this attempt; never treat a
+	// pre-existing historical row as proof that this apply succeeded.
+	const fetched = await fetchSettingsForVerify(ctx);
+	if (fetched.stop) return { kind: 'stop', stop: fetched.stop };
+	const settings = fetched.settings;
+	if (!settings) return { kind: 'none' };
+	const lastApply = settings.last_apply ?? null;
+	if (
+		baseline.latestVersion !== null &&
+		lastApply &&
+		typeof lastApply.version === 'number' &&
+		lastApply.version > baseline.latestVersion
+	) {
+		if (lastApply.status === 'rejected') {
+			const rejected = rejectedVersionError(lastApply);
+			return { kind: 'rejected', error: rejected.error, fieldKey: rejected.fieldKey };
 		}
-		const applied =
-			typeof settings.applied_version === 'number' ? settings.applied_version : null;
-		if (applied !== null && applied > baseline.appliedVersion) {
-			return { kind: 'applied', value: syntheticApplyResult(settings, applied) };
-		}
-		return { kind: 'none' };
-	}
-
-	let items: SettingsVersionItem[] | null = null;
-	try {
-		const versions = await ctx.api.listSettingsVersions({ limit: 10 });
-		items = versions.items ?? [];
-	} catch (error) {
-		const stop = stopForError(ctx, error);
-		if (stop) return { kind: 'stop', stop };
-	}
-
-	if (items !== null) {
-		const sorted = [...items].sort(
-			(left, right) => (right.version ?? 0) - (left.version ?? 0)
-		);
-		const candidates = sorted.filter(
-			(item) => (item.version ?? 0) > (baseline.latestVersion as number)
-		);
-		if (candidates.length === 0) return { kind: 'none' };
-		const highest = candidates[0];
-		if (highest?.status === 'rejected') {
-			const rejected = rejectedVersionError(highest);
+		if (lastApply.status === 'applied') {
 			return {
-				kind: 'rejected',
-				error: rejected.error,
-				fieldKey: rejected.fieldKey
+				kind: 'applied',
+				value: syntheticApplyResult(settings, lastApply, fetched.warning),
+				warning: fetched.warning
 			};
 		}
-		const applied =
-			highest?.status === 'applied'
-				? highest
-				: candidates.find((item) => item.status === 'applied');
-		if (!applied) return { kind: 'none' };
-		const fetched = await fetchSettingsForVerify(ctx);
-		if (fetched.stop) return { kind: 'stop', stop: fetched.stop };
+	}
+	const applied =
+		typeof settings.applied_version === 'number' ? settings.applied_version : null;
+	if (
+		baseline.appliedVersion !== null &&
+		applied !== null &&
+		applied > baseline.appliedVersion
+	) {
 		return {
 			kind: 'applied',
-			value: syntheticApplyResult(
-				fetched.settings,
-				applied.version,
-				applied,
-				fetched.warning
-			),
+			value: syntheticApplyResult(settings, lastApply, fetched.warning),
 			warning: fetched.warning
 		};
-	}
-
-	// Version list failed; fall back to an increased applied_version only.
-	try {
-		const settings = await ctx.api.getSettings();
-		const applied =
-			typeof settings.applied_version === 'number' ? settings.applied_version : null;
-		if (applied !== null && applied > baseline.latestVersion) {
-			return { kind: 'applied', value: syntheticApplyResult(settings, applied) };
-		}
-	} catch (error) {
-		const stop = stopForError(ctx, error);
-		if (stop) return { kind: 'stop', stop };
 	}
 	return { kind: 'none' };
 }
@@ -916,17 +858,6 @@ function payloadValidation(item: PendingItem): string[] {
 			}
 			return [];
 		}
-		if (kind === 'rollback') {
-			const version = payload.version;
-			if (
-				typeof version !== 'number' ||
-				!Number.isInteger(version) ||
-				version < 1
-			) {
-				return ['回滚配置缺少版本号'];
-			}
-			return [];
-		}
 		if (kind === 'regenerate') return [];
 		return ['不支持的整份替换方式'];
 	}
@@ -1004,15 +935,13 @@ interface ConfigStageResult {
 	needsRestart: string[];
 }
 
-function configSuccessMessage(item: PendingItem, result: SettingsApplyResult): string {
-	const version = result.version ? `（版本 v${result.version}）` : '';
+function configSuccessMessage(item: PendingItem): string {
 	if (item.op === CONFIG_REPLACE_OP) {
 		const kind = item.payload?.kind;
-		if (kind === 'import') return `导入配置已应用${version}`;
-		if (kind === 'rollback') return `配置已回滚并应用${version}`;
-		return `配置已重新生成并应用${version}`;
+		if (kind === 'import') return '导入配置已应用';
+		return '配置已重新生成并应用';
 	}
-	return `配置已应用${version}`;
+	return '配置已应用';
 }
 
 async function processConfigStage(
@@ -1104,10 +1033,6 @@ async function processConfigStage(
 			context = 'import';
 			const request = configItem.payload?.importRequest as SettingsImportRequest;
 			attempt = () => ctx.api.importSettings(request);
-		} else if (kind === 'rollback') {
-			context = 'rollback';
-			const version = configItem.payload?.version as number;
-			attempt = () => ctx.api.rollbackSettings(version);
 		} else {
 			context = 'apply';
 			attempt = () => ctx.api.applySettings({ regenerate: true });
@@ -1144,7 +1069,7 @@ async function processConfigStage(
 	applyBumpRevision(state, 'settings');
 	applyBumpRevision(state, 'ntp');
 	keyStatus.set(CONFIG_KEY, 'succeeded');
-	const baseMessage = configSuccessMessage(configItem, result);
+	const baseMessage = configSuccessMessage(configItem);
 	const successMessage = resultWarning
 		? `${baseMessage}；${resultWarning}`
 		: baseMessage;

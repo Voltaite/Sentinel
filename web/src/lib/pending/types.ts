@@ -109,7 +109,7 @@ export interface SaveRunSummary {
 	blocked: number;
 	at: number;
 	outcomes: SaveOutcome[];
-	/** Sanitized apply/import/rollback result from the config stage, when one ran. */
+	/** Sanitized apply/import result from the config stage, when one ran. */
 	applyResult?: SettingsApplyResult | null;
 }
 
@@ -167,8 +167,7 @@ export interface StageConfigFieldsInput {
 }
 
 export interface StageConfigReplaceInput {
-	kind: 'import' | 'rollback' | 'regenerate';
-	version?: number;
+	kind: 'import' | 'regenerate';
 	importRequest?: SettingsImportRequest;
 	detail?: string;
 	target?: LocateTarget;

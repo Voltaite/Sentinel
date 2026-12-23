@@ -47,6 +47,92 @@
 - `scripts/ci.sh web openapi e2e embed` 通过：lint 通过、svelte-check 0 errors / 0
   warnings、OpenAPI contract up to date、embed 退出码 0。
 
+### 设置页保存生效：移除配置版本/草稿/回滚入口与 API
+
+**主要变化**
+
+- 设置页去掉「配置文件版本 / 应用版本 / 草稿状态 / 版本历史 / 版本差异 / 回滚」
+  概念与入口：顶层标签页由 7 个改为 6 个（配置编辑 / 时间同步 / 导入导出 / 用户 /
+  审计日志 / API 令牌，删除「应用与版本」）；摘要卡只保留「生成文件状态」（drift）
+  与「需要重启才能生效」，删除「已应用版本」「草稿状态」、草稿横幅、版本差异面板、
+  应用结果/版本面板与版本历史/回滚面板；「放弃草稿并加载最新配置」改为「放弃更改
+  并加载最新配置」；「重新生成配置文件」移入配置页 drift 卡片（仍作为整份替换入队，
+  保留冲突确认框）。
+- 保存模型：修改配置后点击顶栏「保存」即生效（沿用统一暂存队列：字段/密钥编辑
+  入队 → `PATCH /api/v1/settings` → `POST /api/v1/settings/apply` → `needs_restart`
+  时自动重启一次并等待健康恢复；失败保留当前生效配置与队列项可重试）；结果未知的
+  apply 改为重新读取设置与 `applied_version`/`last_apply` 核对，不再查询版本列表。
+- 导入/导出：导入仍作为整份替换项入队，保存应用后生效；导出为当前生效配置的
+  脱敏 TOML，不含版本号，导出文件名去掉版本后缀；界面展示保持清洗（上游地址显示
+  「上游地址见关于与许可」），复制/下载仍保留原始上游地址（仅密钥脱敏）。
+- 后端 API：删除 `GET /api/v1/settings/versions`、`GET /api/v1/settings/versions/{version}`
+  与 `POST /api/v1/settings/rollback`；`SettingsResponse` 删除 `draft_pending`、
+  `diff`、`last_applied_at`，保留 `applied_version`（内部序号，仅供保存流程核对，
+  UI 不展示）并新增 `last_apply`；`SettingsApplyResponse` 删除 `version`、`status`、
+  `diff`、`draft_pending`、`source_version`；`SettingsExportResponse` 删除 `version`；
+  `ApplyOutcome.message` 改为 `configuration applied`；审计 `settings.apply`/
+  `settings.import` 的 `object_id=None`，删除 `settings.rollback` 路径；
+  `/api/v1/system/ntp/apply` 409 的审计 reason 与错误文案改为未保存生效配置语义
+  （`pending_changes`）。
+- 内部保留：不做破坏性迁移，SQLite `config_versions`/`settings_desired`、递增序号、
+  applied/rejected/superseded 行、`files` 哈希、内部 diff、CLI `config export` 与
+  `schema status`（`applied_config_version`）、backup manifest 的 `applied_version`、
+  升级/回滚脚本与 drift 检测继续使用内部记录；仅不再有用户可见版本历史/详情/回滚
+  或响应中的版本/草稿/差异字段。
+- 文案与翻译：设置页与 pending 源文件不含配置版本历史/草稿/差异/配置回滚入口与
+  措辞（规则版本字段与历史审计翻译除外）；409 提示改为
+  「存在尚未保存生效的配置更改，请先保存配置后再下发」语义；500 `apply_failed`
+  提示保留当前生效配置并请修正后重试；503 `host_control_failed` 去掉版本历史措辞
+  （主机控制失败详情见审计日志）；审计动作 `settings.update` 中文显示「保存配置」，
+  `settings.rollback` 仅保留历史审计记录翻译；OpenAPI 与前端类型重新生成。
+
+**涉及模块**
+
+- 前端：`web/src/routes/settings/+page.svelte`、设置域组件（删除
+  `SettingsVersionsPanel.svelte`、`SettingsApplyResultPanel.svelte` 与无调用方的
+  `SettingsDiff.svelte`，`settings/diff.ts` 纯函数保留）、`web/src/lib/pending/`
+  与 `web/src/lib/settings/`、`web/src/lib/ntp/ntp.ts`。
+- 后端与契约：settings/ntp API 路由、DTO、审计与 OpenAPI（`docs/openapi.json`）、
+  `web/src/lib/api/schema.ts`；内部存储与 CLI/backup/schema 相关逻辑不改。
+- 测试：Rust 设置/API/备份/规则/CLI 受影响用例、Vitest 设置/pending/ntp/API 用例、
+  Playwright E2E（改用 `settings-page` 加载标志，移除版本页/回滚断言，新增静态
+  文案防回归；`rules-auth-key` 改用现存 API 验证密钥不回显）。
+- 文档：`docs/USER.md`、`docs/ADMIN.md`、`docs/UPGRADE.md`、`docs/RUNBOOK.md`、
+  `docs/INSTALL.md`、`docs/HANDOVER.md`、`docs/KNOWN_ISSUES.md`、`docs/UAT.md`、
+  `docs/THIRD_PARTY.md`、`web/README.md`、`web/DESIGN_SCIFI.md`、`CONTEXT.md`、
+  `deploy/rules/README.md`（历史验收/证据文档与既有 CHANGELOG 条目保持原样）。
+
+**行为变化**
+
+- 设置页不再提供配置版本历史、版本差异、草稿状态、已应用版本或回滚入口/API；
+  修改配置点顶栏「保存」即生效，需要重启的项保存后自动重启；导入仍由整份替换
+  入队后保存应用；导出只反映当前生效配置且不含版本号。
+- 失败与安全语义不变：apply 失败保留当前生效配置与待保存队列项，secret 不回显、
+  不写入页面存储/导出/日志/审计，NTP 下发失败与补偿、drift 检测与重新生成、
+  权限/CSRF/审计规则保持原有边界；历史审计中既有的 `settings.rollback` 记录仍可读。
+
+**测试与门禁**
+
+- Rust：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`
+  通过；`cargo test --workspace` **848 passed / 0 failed / 23 ignored**（`sentinel`
+  lib 610 passed / 3 ignored、`settings_management` 52 passed、`api_surface` 11
+  passed / 1 ignored；其余目标随全量输出通过）。
+- 前端：`scripts/ci.sh web` 通过（`eslint .` 通过、`svelte-check` 0 errors / 0
+  warnings、Vitest **75 个测试文件 / 947 个用例**全部通过）；`pnpm -C web build`
+  与 `scripts/ci.sh embed` 通过（release 构建成功，WebUI 资源嵌入
+  `target/release/sentinel`）。
+- 契约：`bash scripts/openapi-check.sh` 通过（OpenAPI contract up to date）。
+- E2E：Playwright **23 个 spec / 102 passed**（约 3.5m；`SENTINEL_TEST_CLICKHOUSE=1`
+  真实 `sentinel serve` 与 ClickHouse；受控截图用例未开启）。
+- ClickHouse：`SENTINEL_TEST_CLICKHOUSE=1` 时 ignored `clickhouse_migrate`
+  6 passed、`overview` 1 passed；完整 `scripts/ci.sh` 首轮在 clickhouse 阶段因既有
+  并行锁/时序问题失败 2 例（`a_cancelled_migration_releases_the_lock` 15 秒超时、
+  `concurrent_migrations_apply_once` 报锁被接管），单独重跑该阶段全部通过，未放宽
+  断言。
+- UAT：自动 smoke 步骤 g 通过（设置读取 → PATCH/apply → 导出/导入保存应用）。
+- 截图：设置页深浅主题 × 1440×900 / 720×900 / 320×700 共 6 张视口截图验证通过
+  （无横向溢出）。
+
 ### 全站写操作统一暂存内核与顶栏统一保存（PR4）
 
 **主要变化**

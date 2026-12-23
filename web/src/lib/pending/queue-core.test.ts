@@ -332,20 +332,20 @@ describe('stageConfigReplace', () => {
 		expect(state.items[0].op).toBe('settings.patch');
 	});
 
-	it('replaces an old replace item and handles rollback and regenerate', () => {
+	it('replaces an old replace item and handles import and regenerate', () => {
 		const state = createInitialState();
 		applyStageConfigReplace(state, { kind: 'import' }, meta());
 		expect(state.items[0].detail).toBe('整份替换当前配置');
-		applyStageConfigReplace(state, { kind: 'rollback', version: 3 }, meta());
-		expect(state.items).toHaveLength(1);
-		expect(state.items[0].summary).toBe('回滚配置到版本 3');
-		expect(state.items[0].payload).toEqual({ kind: 'rollback', version: 3 });
-		expect(state.items[0].detail).toContain('版本 3');
-
 		applyStageConfigReplace(state, { kind: 'regenerate' }, meta());
 		expect(state.items).toHaveLength(1);
 		expect(state.items[0].summary).toBe('重新生成配置文件并修复漂移');
 		expect(state.items[0].payload).toEqual({ kind: 'regenerate' });
+		expect(state.items[0].detail).toBe('重新生成配置文件并修复漂移');
+
+		applyStageConfigReplace(state, { kind: 'import' }, meta());
+		expect(state.items).toHaveLength(1);
+		expect(state.items[0].summary).toBe('导入配置并应用（整份替换）');
+		expect(state.items[0].payload).toEqual({ kind: 'import' });
 	});
 
 	it('honours a custom detail and target', () => {
@@ -599,7 +599,7 @@ describe('action catalog and enqueueAction', () => {
 		const replaceState = stagedConfig();
 		applyStageConfigReplace(replaceState, { kind: 'regenerate' }, meta());
 		expect(replaceState.configResetNonce).toBe(1);
-		applyStageConfigReplace(replaceState, { kind: 'rollback', version: 2 }, meta());
+		applyStageConfigReplace(replaceState, { kind: 'import' }, meta());
 		expect(replaceState.configResetNonce).toBe(2);
 
 		const failedState = stagedConfig();

@@ -315,7 +315,7 @@ pub async fn apply_ntp(
             .await;
         }
     };
-    // Read the applied config before begin_ntp so a pending draft conflict or
+    // Read the applied config before begin_ntp so a pending-change conflict or
     // configuration-read failure does not consume the NTP cooldown.
     let config = match settings::ntp_config_for_push(
         state.auth.pool(),
@@ -335,7 +335,7 @@ pub async fn apply_ntp(
                 auth::audit::FAILURE,
                 serde_json::json!({
                     "outcome": "conflict",
-                    "reason": "draft_pending",
+                    "reason": "pending_changes",
                 }),
             )
             .await;

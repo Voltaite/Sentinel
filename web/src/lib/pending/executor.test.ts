@@ -6,8 +6,8 @@ import {
 	type HealthProbe,
 	type ServiceOperation,
 	type SettingsApplyResult,
-	type SettingsSummary,
-	type SettingsVersionList
+	type SettingsLastApply,
+	type SettingsSummary
 } from '../api/client';
 import { degradedRestartMessage, restartTimeoutMessage } from '../system/control';
 import {
@@ -104,55 +104,38 @@ function makeOperation(
 	};
 }
 
+function makeLastApply(overrides: Partial<SettingsLastApply> = {}): SettingsLastApply {
+	return {
+		version: 1,
+		status: 'applied',
+		message: 'configuration applied',
+		files: [],
+		at: '2026-12-23T00:00:00Z',
+		...overrides
+	};
+}
+
 function makeSettings(overrides: Partial<SettingsSummary> = {}): SettingsSummary {
 	return {
 		applied_version: 1,
-		draft_pending: false,
+		last_apply: makeLastApply(),
 		needs_restart: [],
 		drift: false,
 		drift_files: [],
-		diff: '',
 		...overrides
 	} as unknown as SettingsSummary;
 }
 
 function makeApplyResult(overrides: Partial<SettingsApplyResult> = {}): SettingsApplyResult {
 	return {
-		status: 'applied',
-		version: 2,
 		needs_restart: [],
-		draft_pending: false,
 		drift: false,
 		drift_files: [],
 		files: [],
 		applied_runtime: [],
-		diff: '',
 		message: '配置已应用',
-		source_version: null,
 		...overrides
 	};
-}
-
-function makeVersions(
-	...versions: Array<
-		number | { version: number; status?: string; status_message?: string | null }
-	>
-): SettingsVersionList {
-	return {
-		items: versions.map((entry) => {
-			const value = typeof entry === 'number' ? { version: entry } : entry;
-			return {
-				version: value.version,
-				id: `v-${value.version}`,
-				status: value.status ?? 'applied',
-				status_message: value.status_message ?? null,
-				created_at: '2026-12-23T00:00:00Z',
-				updated_at: '2026-12-23T00:00:00Z',
-				diff: '',
-				files: []
-			};
-		})
-	} as unknown as SettingsVersionList;
 }
 
 function createApi(
@@ -164,8 +147,6 @@ function createApi(
 		patchSettings: async () => makeSettings(),
 		applySettings: async () => makeApplyResult(),
 		importSettings: async () => makeApplyResult(),
-		rollbackSettings: async () => makeApplyResult(),
-		listSettingsVersions: async () => makeVersions(1),
 		restartSentinel: async () => makeOperation('running', { id: 'op-restart' }),
 		getServiceOperation: async (id) =>
 			id === 'op-reload'
@@ -267,7 +248,6 @@ function cleanTexts(state: PendingState): string[] {
 			if (outcome.detail) texts.push(outcome.detail);
 		}
 		if (state.summary.applyResult?.message) texts.push(state.summary.applyResult.message);
-		if (state.summary.applyResult?.diff) texts.push(state.summary.applyResult.diff);
 	}
 	for (const item of state.items) {
 		texts.push(item.summary);
@@ -335,7 +315,7 @@ describe('executePendingSave — success paths', () => {
 		let restartOpCalls = 0;
 		let reloadOpCalls = 0;
 		const { api, log } = createApi({
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+			applySettings: async () => makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: health,
 			getServiceOperation: async (id) => {
 				if (id === 'op-restart') {
@@ -358,7 +338,7 @@ describe('executePendingSave — success paths', () => {
 		expect(summary?.succeeded).toBe(6);
 		expect(summary?.failed).toBe(0);
 		expect(summary?.blocked).toBe(0);
-		expect(summary?.applyResult?.version).toBe(2);
+		expect(summary?.applyResult?.message).toBe('配置已应用');
 		expect(summary?.applyResult?.needs_restart).toEqual(['capture_interface']);
 		expect(state.saveState).toBe('success');
 		expect(state.items).toHaveLength(0);
@@ -399,7 +379,7 @@ describe('executePendingSave — success paths', () => {
 		addAction(state, 'ntp.push');
 		const clock = makeClock();
 		const { api, log } = createApi({
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: [] })
+			applySettings: async () => makeApplyResult({ needs_restart: [] })
 		});
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
@@ -418,7 +398,7 @@ describe('executePendingSave — success paths', () => {
 		const clock = makeClock();
 		const health = sequenceProbe(successfulRestartHealth(100));
 		const { api, log } = createApi({
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+			applySettings: async () => makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: health
 		});
 
@@ -447,7 +427,7 @@ describe('executePendingSave — success paths', () => {
 		const importApi = createApi({
 			importSettings: async (request) => {
 				seenRequest = request;
-				return makeApplyResult({ version: 3, needs_restart: [] });
+				return makeApplyResult({ needs_restart: [] });
 			}
 		});
 		const importSummary = await executePendingSave(
@@ -458,7 +438,8 @@ describe('executePendingSave — success paths', () => {
 			secrets: { key: 'secret' }
 		});
 		expect(importSummary?.succeeded).toBe(1);
-		expect(importSummary?.applyResult?.version).toBe(3);
+		expect(importSummary?.outcomes[0]?.message).toBe('导入配置已应用');
+		expect(importSummary?.applyResult?.message).toBe('配置已应用');
 		expect(importState.items).toHaveLength(0);
 		expectCleanTexts(importState);
 
@@ -469,7 +450,7 @@ describe('executePendingSave — success paths', () => {
 		const regenApi = createApi({
 			applySettings: async (options) => {
 				regenerateFlag = (options as { regenerate?: boolean } | undefined)?.regenerate;
-				return makeApplyResult({ version: 4, needs_restart: [] });
+				return makeApplyResult({ needs_restart: [] });
 			}
 		});
 		const regenSummary = await executePendingSave(
@@ -477,6 +458,7 @@ describe('executePendingSave — success paths', () => {
 		);
 		expect(regenerateFlag).toBe(true);
 		expect(regenSummary?.succeeded).toBe(1);
+		expect(regenSummary?.outcomes[0]?.message).toBe('配置已重新生成并应用');
 		expect(regenState.items).toHaveLength(0);
 		expectCleanTexts(regenState);
 	});
@@ -578,7 +560,7 @@ describe('executePendingSave — partial failures', () => {
 				if (patchCalls === 1) throw new ApiError(500, 'internal', 'boom');
 				return makeSettings();
 			},
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: [] })
+			applySettings: async () => makeApplyResult({ needs_restart: [] })
 		});
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
@@ -616,7 +598,7 @@ describe('executePendingSave — partial failures', () => {
 		expectCleanTexts(state);
 	});
 
-	it('verifies an apply result with a newer version instead of applying twice', async () => {
+	it('verifies an apply result with a newer last_apply applied row instead of applying twice', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
 		let applyCalls = 0;
@@ -627,15 +609,17 @@ describe('executePendingSave — partial failures', () => {
 				applyCalls += 1;
 				throw new TypeError('fetch failed');
 			},
-			listSettingsVersions: async () => {
-				const calls = log.filter((entry) => entry === 'listSettingsVersions').length;
-				return makeVersions(calls >= 2 ? { version: 2, status: 'applied' } : 1);
-			},
 			getSettings: async () => {
 				getSettingsCalls += 1;
+				if (getSettingsCalls === 1) return makeSettings();
 				return makeSettings({
 					applied_version: 2,
-					draft_pending: false,
+					last_apply: makeLastApply({
+						version: 2,
+						status: 'applied',
+						message: 'configuration applied',
+						files: [{ path: '/run/sentinel/sentinel.toml', sha256: 'b'.repeat(64) }]
+					}),
 					needs_restart: ['capture_interface']
 				});
 			},
@@ -645,17 +629,20 @@ describe('executePendingSave — partial failures', () => {
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
 		expect(applyCalls).toBe(1);
-		expect(getSettingsCalls).toBe(1);
-		expect(log.filter((entry) => entry === 'listSettingsVersions')).toHaveLength(2);
+		expect(getSettingsCalls).toBe(2);
 		expect(log.filter((entry) => entry === 'restartSentinel')).toHaveLength(1);
 		expect(summary?.succeeded).toBe(2);
-		expect(summary?.applyResult?.version).toBe(2);
+		expect(summary?.applyResult?.message).toBe('配置已应用');
+		expect(summary?.applyResult?.files).toEqual([
+			{ path: '/run/sentinel/sentinel.toml', sha256: 'b'.repeat(64) }
+		]);
+		expect(summary?.applyResult?.applied_runtime).toEqual([]);
 		expect(summary?.applyResult?.needs_restart).toEqual(['capture_interface']);
 		expect(state.saveState).toBe('success');
 		expectCleanTexts(state);
 	});
 
-	it('retries an unknown apply only when verification shows no new version', async () => {
+	it('retries an unknown apply only when verification shows no new result', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
 		let applyCalls = 0;
@@ -663,62 +650,51 @@ describe('executePendingSave — partial failures', () => {
 			applySettings: async () => {
 				applyCalls += 1;
 				if (applyCalls === 1) throw new ApiError(500, 'internal', 'boom');
-				return makeApplyResult({ version: 2, needs_restart: [] });
-			},
-			listSettingsVersions: async () => makeVersions(1)
-		});
-
-		const summary = await executePendingSave(runOptions(state, api, clock));
-
-		expect(applyCalls).toBe(2);
-		expect(log.filter((entry) => entry === 'listSettingsVersions')).toHaveLength(2);
-		expect(summary?.succeeded).toBe(1);
-		expect(state.saveState).toBe('success');
-		expectCleanTexts(state);
-	});
-
-	it('does not infer success from draft_pending when the baseline versions list is unavailable', async () => {
-		const state = stateWithConfig();
-		const clock = makeClock();
-		let applyCalls = 0;
-		const { api, log } = createApi({
-			listSettingsVersions: async () => {
-				throw new TypeError('fetch failed');
-			},
-			getSettings: async () => makeSettings({ applied_version: 1, draft_pending: false }),
-			applySettings: async () => {
-				applyCalls += 1;
-				if (applyCalls === 1) throw new TypeError('fetch failed');
-				return makeApplyResult({ version: 2, needs_restart: [] });
+				return makeApplyResult({ needs_restart: [] });
 			}
 		});
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
 		expect(applyCalls).toBe(2);
-		expect(log.filter((entry) => entry === 'listSettingsVersions')).toHaveLength(1);
+		expect(log.filter((entry) => entry === 'getSettings')).toHaveLength(2);
 		expect(summary?.succeeded).toBe(1);
-		expect(summary?.applyResult?.version).toBe(2);
 		expect(state.saveState).toBe('success');
 		expectCleanTexts(state);
 	});
 
-	it('succeeds with a baseline appliedVersion only when applied_version increases', async () => {
+	it('does not treat a pre-existing last_apply row as proof of this apply', async () => {
+		const state = stateWithConfig();
+		const clock = makeClock();
+		let applyCalls = 0;
+		const { api } = createApi({
+			getSettings: async () => makeSettings({ applied_version: 1 }),
+			applySettings: async () => {
+				applyCalls += 1;
+				if (applyCalls === 1) throw new TypeError('fetch failed');
+				return makeApplyResult({ needs_restart: [] });
+			}
+		});
+
+		const summary = await executePendingSave(runOptions(state, api, clock));
+
+		expect(applyCalls).toBe(2);
+		expect(summary?.succeeded).toBe(1);
+		expect(state.saveState).toBe('success');
+		expectCleanTexts(state);
+	});
+
+	it('succeeds via applied_version increase when last_apply is unchanged or absent', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
 		let applyCalls = 0;
 		let settingsCalls = 0;
-		let versionCalls = 0;
 		const { api } = createApi({
-			listSettingsVersions: async () => {
-				versionCalls += 1;
-				throw new TypeError('fetch failed');
-			},
 			getSettings: async () => {
 				settingsCalls += 1;
 				return makeSettings({
 					applied_version: settingsCalls >= 2 ? 2 : 1,
-					draft_pending: true,
+					last_apply: settingsCalls >= 2 ? null : makeLastApply(),
 					needs_restart: []
 				});
 			},
@@ -731,27 +707,26 @@ describe('executePendingSave — partial failures', () => {
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
 		expect(applyCalls).toBe(1);
-		expect(versionCalls).toBe(1);
 		expect(settingsCalls).toBe(2);
 		expect(summary?.succeeded).toBe(1);
-		expect(summary?.applyResult?.version).toBe(2);
+		expect(summary?.applyResult?.message).toBe('配置已应用');
 		expect(state.saveState).toBe('success');
 		expectCleanTexts(state);
 	});
 
-	it('ignores historical applied versions when both baseline probes failed', async () => {
+	it('ignores historical applied rows when the baseline probe failed', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
 		let applyCalls = 0;
-		let versionCalls = 0;
+		let settingsCalls = 0;
 		const { api } = createApi({
-			listSettingsVersions: async () => {
-				versionCalls += 1;
-				if (versionCalls === 1) throw new TypeError('fetch failed');
-				return makeVersions({ version: 2, status: 'applied' });
-			},
 			getSettings: async () => {
-				throw new ApiError(500, 'internal', 'boom');
+				settingsCalls += 1;
+				if (settingsCalls === 1) throw new ApiError(500, 'internal', 'boom');
+				return makeSettings({
+					applied_version: 2,
+					last_apply: makeLastApply({ version: 2, status: 'applied' })
+				});
 			},
 			applySettings: async () => {
 				applyCalls += 1;
@@ -771,106 +746,92 @@ describe('executePendingSave — partial failures', () => {
 		expectCleanTexts(state);
 	});
 
-	it('ignores a new version-list applied entry when applied_version did not increase', async () => {
+	it('ignores a newer superseded last_apply when applied_version did not increase', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
 		let applyCalls = 0;
 		let settingsCalls = 0;
-		let versionCalls = 0;
 		const { api } = createApi({
-			listSettingsVersions: async () => {
-				versionCalls += 1;
-				if (versionCalls === 1) throw new TypeError('fetch failed');
-				return makeVersions({ version: 2, status: 'applied' });
-			},
 			getSettings: async () => {
 				settingsCalls += 1;
-				return makeSettings({ applied_version: 1, draft_pending: false });
+				if (settingsCalls === 1) return makeSettings();
+				return makeSettings({
+					applied_version: 1,
+					last_apply: makeLastApply({ version: 2, status: 'superseded' })
+				});
 			},
 			applySettings: async () => {
 				applyCalls += 1;
 				if (applyCalls === 1) throw new TypeError('fetch failed');
-				return makeApplyResult({ version: 3, needs_restart: [] });
+				return makeApplyResult({ needs_restart: [] });
 			}
 		});
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
 		expect(applyCalls).toBe(2);
-		expect(versionCalls).toBe(1);
 		expect(settingsCalls).toBe(2);
 		expect(summary?.succeeded).toBe(1);
-		expect(summary?.applyResult?.version).toBe(3);
 		expect(state.saveState).toBe('success');
 		expectCleanTexts(state);
 	});
 
-	it('warns instead of triggering a restart when needs_restart cannot be fetched', async () => {
+	it('retries the apply when verification cannot read settings', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
-		let listCalls = 0;
+		let applyCalls = 0;
 		let settingsCalls = 0;
-		const { api, log } = createApi({
-			listSettingsVersions: async () => {
-				listCalls += 1;
-				return listCalls >= 2
-					? makeVersions({ version: 2, status: 'applied' })
-					: makeVersions(1);
-			},
+		const { api } = createApi({
 			getSettings: async () => {
 				settingsCalls += 1;
+				if (settingsCalls === 1) return makeSettings();
 				throw new ApiError(500, 'internal', 'boom');
 			},
 			applySettings: async () => {
-				throw new TypeError('fetch failed');
+				applyCalls += 1;
+				if (applyCalls === 1) throw new TypeError('fetch failed');
+				return makeApplyResult({ needs_restart: [] });
 			}
 		});
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
-		expect(settingsCalls).toBe(2);
+		expect(applyCalls).toBe(2);
+		expect(settingsCalls).toBe(3);
 		expect(summary?.succeeded).toBe(1);
-		expect(summary?.failed).toBe(0);
-		expect(summary?.blocked).toBe(0);
-		expect(summary?.applyResult?.needs_restart).toEqual([]);
-		expect(summary?.outcomes[0]?.message).toContain('无法确认是否需要重启');
-		expect(summary?.applyResult?.message).toContain('无法确认是否需要重启');
-		expect(log).not.toContain('restartSentinel');
-		expect(log).not.toContain('probeHealth');
 		expect(state.saveState).toBe('success');
 		expectCleanTexts(state);
 	});
 
-	it('treats a newer rejected version as apply failure without retrying or deleting the item', async () => {
+	it('treats a newer rejected last_apply as apply failure without retrying or deleting the item', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
 		let applyCalls = 0;
-		const { api } = createApi({
-			listSettingsVersions: async () => makeVersions(1),
+		let settingsCalls = 0;
+		const { api, log } = createApi({
 			applySettings: async () => {
 				applyCalls += 1;
 				throw new ApiError(500, 'apply_failed', 'apply failed');
 			},
-			getSettings: async () => makeSettings({ applied_version: 1, draft_pending: true })
-		});
-		// Baseline reads version 1, then verification sees a new rejected version 2.
-		let verifyVersionCalls = 0;
-		const originalList = api.listSettingsVersions.bind(api);
-		api.listSettingsVersions = async (options) => {
-			verifyVersionCalls += 1;
-			if (verifyVersionCalls >= 2) {
-				return makeVersions({
-					version: 2,
-					status: 'rejected',
-					status_message: 'capture.interface: must not be empty when set'
+			getSettings: async () => {
+				settingsCalls += 1;
+				if (settingsCalls === 1) return makeSettings();
+				return makeSettings({
+					applied_version: 1,
+					last_apply: makeLastApply({
+						version: 2,
+						status: 'rejected',
+						message: 'capture.interface: must not be empty when set'
+					})
 				});
 			}
-			return originalList(options);
-		};
+		});
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
 		expect(applyCalls).toBe(1);
+		expect(settingsCalls).toBe(2);
+		expect(log).not.toContain('rollbackSettings');
 		expect(summary?.failed).toBe(1);
 		expect(state.saveState).toBe('error');
 		const config = state.items.find((item) => item.key === CONFIG_KEY);
@@ -882,53 +843,85 @@ describe('executePendingSave — partial failures', () => {
 		expectCleanTexts(state);
 	});
 
-	it('uses a Chinese fallback for a rejected version without a sanitized reason', async () => {
+	it('translates an ntp_ rejection message and maps its reason', async () => {
+		for (const message of [
+			'cannot apply NTP configuration on the host: ntp_no_service: no supported NTP service found',
+			'ntp_no_service: no supported NTP service found'
+		]) {
+			const state = stateWithConfig();
+			const clock = makeClock();
+			let settingsCalls = 0;
+			const { api } = createApi({
+				applySettings: async () => {
+					throw new ApiError(500, 'apply_failed', 'apply failed');
+				},
+				getSettings: async () => {
+					settingsCalls += 1;
+					if (settingsCalls === 1) return makeSettings();
+					return makeSettings({
+						last_apply: makeLastApply({
+							version: 2,
+							status: 'rejected',
+							message
+						})
+					});
+				}
+			});
+
+			await executePendingSave(runOptions(state, api, clock));
+
+			const config = state.items.find((item) => item.key === CONFIG_KEY);
+			expect(config?.error?.message, message).toContain('应用配置失败');
+			expect(config?.error?.message, message).toContain('主机上没有可管理的时间同步服务');
+			expect(config?.error?.message, message).not.toContain('ntp_no_service');
+			expect(config?.error?.message, message).not.toContain('cannot apply NTP');
+			expect(config?.error?.code).toBe('apply_rejected');
+			expectCleanTexts(state);
+		}
+	});
+
+	it('uses a Chinese fallback for a rejected last_apply without a sanitized reason', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
+		let settingsCalls = 0;
 		const { api } = createApi({
-			listSettingsVersions: async () => makeVersions(1),
 			applySettings: async () => {
 				throw new ApiError(500, 'apply_failed', 'apply failed');
-			}
-		});
-		let calls = 0;
-		const originalList = api.listSettingsVersions.bind(api);
-		api.listSettingsVersions = async (options) => {
-			calls += 1;
-			if (calls >= 2) {
-				return makeVersions({
-					version: 2,
-					status: 'rejected',
-					status_message: 'configuration files could not be written'
+			},
+			getSettings: async () => {
+				settingsCalls += 1;
+				if (settingsCalls === 1) return makeSettings();
+				return makeSettings({
+					last_apply: makeLastApply({
+						version: 2,
+						status: 'rejected',
+						message: 'configuration files could not be written'
+					})
 				});
 			}
-			return originalList(options);
-		};
+		});
 
 		await executePendingSave(runOptions(state, api, clock));
 
 		const config = state.items.find((item) => item.key === CONFIG_KEY);
-		expect(config?.error?.message).toBe('应用配置失败，已保留草稿。');
+		expect(config?.error?.message).toBe('应用配置失败。');
 		expect(config?.error?.code).toBe('apply_rejected');
 		expectCleanTexts(state);
 	});
 
-	it('falls back to getSettings applied_version when verify cannot list versions', async () => {
+	it('falls back to an increased applied_version while verify has no last_apply', async () => {
 		const state = stateWithConfig();
 		const clock = makeClock();
-		let versionCalls = 0;
+		let settingsCalls = 0;
 		const { api } = createApi({
-			listSettingsVersions: async () => {
-				versionCalls += 1;
-				if (versionCalls === 1) return makeVersions(1);
-				throw new TypeError('fetch failed');
-			},
-			getSettings: async () =>
-				makeSettings({
-					applied_version: 2,
-					draft_pending: false,
+			getSettings: async () => {
+				settingsCalls += 1;
+				return makeSettings({
+					applied_version: settingsCalls === 1 ? 1 : 2,
+					last_apply: null,
 					needs_restart: []
-				}),
+				});
+			},
 			applySettings: async () => {
 				throw new TypeError('fetch failed');
 			}
@@ -936,9 +929,9 @@ describe('executePendingSave — partial failures', () => {
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
-		expect(versionCalls).toBe(2);
+		expect(settingsCalls).toBe(2);
 		expect(summary?.succeeded).toBe(1);
-		expect(summary?.applyResult?.version).toBe(2);
+		expect(summary?.applyResult?.message).toBe('配置已应用');
 		expect(state.saveState).toBe('success');
 		expectCleanTexts(state);
 	});
@@ -949,10 +942,8 @@ describe('executePendingSave — partial failures', () => {
 		const { api } = createApi({
 			applySettings: async () => ({
 				...makeApplyResult({
-					version: 2,
 					needs_restart: ['capture_interface'],
-					message: '应用完成',
-					diff: 'capture.interface = "eth0"'
+					message: '应用完成'
 				}),
 				applied_runtime: ['capture.interface'],
 				files: [{ path: '/etc/sentinel/config/example.yaml', sha256: 'abc' }],
@@ -967,37 +958,78 @@ describe('executePendingSave — partial failures', () => {
 			})
 		);
 
-		expect(summary?.applyResult?.diff).toBe('capture.interface = "eth0"');
 		expect(summary?.applyResult?.applied_runtime).toEqual(['capture.interface']);
 		expect(summary?.applyResult?.files?.[0]?.path).toContain('example.yaml');
 		expect(summary?.applyResult?.needs_restart).toEqual(['capture_interface']);
 	});
 
-	it('maps rollback 409 conflicts to Chinese and never retries', async () => {
+	it('imports configuration through importSettings and applies regenerate via applySettings', async () => {
+		const importState = createInitialState();
+		applyStageConfigReplace(
+			importState,
+			{
+				kind: 'import',
+				importRequest: { config_toml: '[capture]\ninterface = "eth0"', secrets: {} }
+			},
+			meta()
+		);
+		const importClock = makeClock();
+		const importApi = createApi({
+			importSettings: async () => makeApplyResult({ needs_restart: [] })
+		});
+		const importSummary = await executePendingSave(
+			runOptions(importState, importApi.api, importClock)
+		);
+		expect(importSummary?.succeeded).toBe(1);
+		expect(importSummary?.outcomes[0]?.message).toBe('导入配置已应用');
+		expect(importApi.log).toContain('getSettings');
+		expect(importApi.log).toContain('importSettings');
+		expect(importApi.log).not.toContain('patchSettings');
+
+		const regenState = createInitialState();
+		applyStageConfigReplace(regenState, { kind: 'regenerate' }, meta());
+		const regenClock = makeClock();
+		const regenApi = createApi({
+			applySettings: async () => makeApplyResult({ needs_restart: [] })
+		});
+		const regenSummary = await executePendingSave(
+			runOptions(regenState, regenApi.api, regenClock)
+		);
+		expect(regenSummary?.succeeded).toBe(1);
+		expect(regenSummary?.outcomes[0]?.message).toBe('配置已重新生成并应用');
+		expect(regenApi.log).toContain('applySettings');
+		expect(regenApi.log).not.toContain('patchSettings');
+		expect(regenApi.log).not.toContain('importSettings');
+	});
+
+	it('maps import conflict errors to Chinese and never retries', async () => {
 		const state = createInitialState();
-		applyStageConfigReplace(state, { kind: 'rollback', version: 2 }, meta());
+		applyStageConfigReplace(
+			state,
+			{
+				kind: 'import',
+				importRequest: { config_toml: '[capture]\ninterface = "eth0"' }
+			},
+			meta()
+		);
 		const clock = makeClock();
-		let rollbackCalls = 0;
+		let importCalls = 0;
 		const { api } = createApi({
-			rollbackSettings: async () => {
-				rollbackCalls += 1;
-				throw new ApiError(
-					409,
-					'conflict',
-					'configuration version 2 is draft and cannot be rolled back to'
-				);
+			importSettings: async () => {
+				importCalls += 1;
+				throw new ApiError(409, 'conflict', 'some conflict detail');
 			}
 		});
 
 		const summary = await executePendingSave(runOptions(state, api, clock));
 
-		expect(rollbackCalls).toBe(1);
+		expect(importCalls).toBe(1);
 		expect(summary?.failed).toBe(1);
 		const config = state.items.find((item) => item.key === CONFIG_KEY);
 		expect(config?.status).toBe('failed');
 		expect(config?.error?.code).toBe('conflict');
 		expect(config?.error?.retryable).toBe(true);
-		expect(config?.error?.message).toContain('不可回滚');
+		expect(config?.error?.message).toBe('操作冲突，请刷新后重试。');
 		expect(state.saveState).toBe('error');
 		expectCleanTexts(state);
 	});
@@ -1191,7 +1223,7 @@ describe('executePendingSave — restart timeout, continue and checks', () => {
 		addAction(state, 'ntp.push');
 		const clock = makeClock(1000);
 		const timeoutApi = createApi({
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+			applySettings: async () => makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe(
 				[probeOk({ uptime_seconds: 100 }), probeDown(), probeDown(), probeDown(), probeDown(), probeDown()],
 				probeDown()
@@ -1240,7 +1272,7 @@ describe('executePendingSave — restart timeout, continue and checks', () => {
 		expect(resumed?.succeeded).toBe(3);
 		expect(resumed?.failed).toBe(0);
 		expect(resumed?.blocked).toBe(0);
-		expect(resumed?.applyResult?.version).toBe(2);
+		expect(resumed?.applyResult?.message).toBe('配置已应用');
 		expect(state.saveState).toBe('success');
 		expect(state.items).toHaveLength(0);
 		expect(state.restartWatch).toBeNull();
@@ -1255,7 +1287,7 @@ describe('executePendingSave — restart timeout, continue and checks', () => {
 		addAction(state, 'syslog.test');
 		const clock = makeClock(1000);
 		const timeoutApi = createApi({
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+			applySettings: async () => makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe(
 				[probeOk({ uptime_seconds: 100 }), probeDown(), probeDown(), probeDown(), probeDown(), probeDown()],
 				probeDown()
@@ -1301,7 +1333,7 @@ describe('executePendingSave — restart timeout, continue and checks', () => {
 		const clock = makeClock();
 		const degradedProbe = probeDegraded({ uptime_seconds: 1 });
 		const { api } = createApi({
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+			applySettings: async () => makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([
 				probeOk({ uptime_seconds: 100 }),
 				probeDown(),
@@ -1330,7 +1362,7 @@ describe('executePendingSave — restart timeout, continue and checks', () => {
 		const clock = makeClock();
 		let restartCalls = 0;
 		const { api } = createApi({
-			applySettings: async () => makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+			applySettings: async () => makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: async () => probeOk({ uptime_seconds: 100 }),
 			restartSentinel: async () => {
 				restartCalls += 1;
@@ -1613,7 +1645,7 @@ describe('executePendingSave — restart unknown result grace (F6)', () => {
 		let postCalls = 0;
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			restartSentinel: async () => {
 				postCalls += 1;
 				throw new TypeError('fetch failed');
@@ -1649,7 +1681,7 @@ describe('executePendingSave — restart unknown result grace (F6)', () => {
 		let postCalls = 0;
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			restartSentinel: async () => {
 				postCalls += 1;
 				if (postCalls === 1) throw new TypeError('fetch failed');
@@ -1687,7 +1719,7 @@ describe('executePendingSave — restart unknown result grace (F6)', () => {
 		let postCalls = 0;
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			restartSentinel: async () => {
 				postCalls += 1;
 				if (postCalls === 1) throw new TypeError('fetch failed');
@@ -1723,7 +1755,7 @@ describe('executePendingSave — restart unknown result grace (F6)', () => {
 		let postCalls = 0;
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			restartSentinel: async () => {
 				postCalls += 1;
 				if (postCalls === 1) throw new TypeError('fetch failed');
@@ -1766,7 +1798,7 @@ describe('executePendingSave — restart wait paused on auth (F7)', () => {
 		const authError = new ApiError(401, 'unauthorized', 'authentication required');
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([probeOk({ uptime_seconds: 100 })]),
 			getServiceOperation: async () => {
 				throw authError;
@@ -1828,7 +1860,7 @@ describe('executePendingSave — restart wait paused on auth (F7)', () => {
 		const clock = makeClock();
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([probeOk({ uptime_seconds: 100 })]),
 			getServiceOperation: async () => {
 				throw new ApiError(403, 'csrf_failed', 'csrf expired');
@@ -1855,7 +1887,7 @@ describe('executePendingSave — restart wait paused on auth (F7)', () => {
 		const clock = makeClock();
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([
 				probeOk({ uptime_seconds: 100 }),
 				{ ok: false, status: 401, error: 'HTTP 401' }
@@ -1919,7 +1951,7 @@ describe('executePendingSave — restart wait 403 classification (F7 minor)', ()
 		const clock = makeClock();
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([
 				probeOk({ uptime_seconds: 100 }),
 				probeDown(),
@@ -1946,7 +1978,7 @@ describe('executePendingSave — restart wait 403 classification (F7 minor)', ()
 		const clock = makeClock();
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([
 				probeOk({ uptime_seconds: 100 }),
 				{ ok: false, status: 403, error: 'HTTP 403' },
@@ -2014,7 +2046,7 @@ describe('restart wait reset epoch guards (F3/F4)', () => {
 		const clock = makeClock();
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([probeOk({ uptime_seconds: 100 })]),
 			getServiceOperation: async () => {
 				throw new ApiError(401, 'unauthorized', 'expired');
@@ -2048,7 +2080,7 @@ describe('restart wait reset epoch guards (F3/F4)', () => {
 		const clock = makeClock();
 		const { api } = createApi({
 			applySettings: async () =>
-				makeApplyResult({ version: 2, needs_restart: ['capture_interface'] }),
+				makeApplyResult({ needs_restart: ['capture_interface'] }),
 			probeHealth: sequenceProbe([probeOk({ uptime_seconds: 100 })]),
 			getServiceOperation: async () => {
 				throw new ApiError(401, 'unauthorized', 'expired');

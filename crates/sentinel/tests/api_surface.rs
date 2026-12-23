@@ -26,6 +26,13 @@ const PASSWORD: &str = "correct horse battery staple";
 fn config() -> Config {
     let mut config = Config::default();
     config.auth.require_auth = true;
+    // Keep rule status/source reads independent from any host rules directory.
+    let rules_root =
+        std::env::temp_dir().join(format!("sentinel-api-surface-rules-{}", std::process::id()));
+    config.rules.rules_dir = rules_root.join("versions");
+    config.rules.sources_dir = rules_root.join("sources");
+    config.rules.staging_dir = rules_root.join("staging");
+    config.rules.overrides_dir = rules_root.join("overrides");
     config
 }
 
@@ -524,9 +531,6 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/audit", &["get"]),
     ("/api/v1/settings", &["get", "patch", "put"]),
     ("/api/v1/settings/apply", &["post"]),
-    ("/api/v1/settings/versions", &["get"]),
-    ("/api/v1/settings/versions/{version}", &["get"]),
-    ("/api/v1/settings/rollback", &["post"]),
     ("/api/v1/settings/export", &["get"]),
     ("/api/v1/settings/import", &["post"]),
     ("/api/v1/settings/syslog/test", &["post"]),
@@ -574,6 +578,93 @@ fn openapi_methods_match_the_router_table() {
     // The two methods that used to be missing from the contract.
     assert!(documented["/api/v1/alerts/{alert_id}/state"].contains("post"));
     assert!(documented["/api/v1/assets/{id}"].contains("patch"));
+}
+
+#[test]
+fn openapi_settings_contract_drops_versions_drafts_and_rollback() {
+    let doc = serde_json::to_value(sentinel::api::openapi_document()).unwrap();
+    let paths = doc["paths"].as_object().expect("paths object");
+    for removed in [
+        "/api/v1/settings/versions",
+        "/api/v1/settings/versions/{version}",
+        "/api/v1/settings/rollback",
+    ] {
+        assert!(!paths.contains_key(removed), "{removed} still documented");
+    }
+
+    let schemas = doc["components"]["schemas"]
+        .as_object()
+        .expect("schemas object");
+    for removed in [
+        "SettingsVersionItem",
+        "SettingsVersionListResponse",
+        "SettingsVersionDetail",
+        "SettingsRollbackRequest",
+    ] {
+        assert!(!schemas.contains_key(removed), "{removed} still documented");
+    }
+
+    let settings = schemas["SettingsResponse"]["properties"]
+        .as_object()
+        .expect("SettingsResponse properties");
+    for removed in ["draft_pending", "diff", "last_applied_at"] {
+        assert!(!settings.contains_key(removed), "{removed} still exposed");
+    }
+    for kept in [
+        "applied_version",
+        "drift",
+        "drift_files",
+        "needs_restart",
+        "last_apply",
+    ] {
+        assert!(
+            settings.contains_key(kept),
+            "SettingsResponse missing {kept}"
+        );
+    }
+    let last_apply = schemas["SettingsLastApply"]["properties"]
+        .as_object()
+        .expect("SettingsLastApply properties");
+    for field in ["version", "status", "message", "files", "at"] {
+        assert!(
+            last_apply.contains_key(field),
+            "SettingsLastApply missing {field}"
+        );
+    }
+
+    let apply = schemas["SettingsApplyResponse"]["properties"]
+        .as_object()
+        .expect("SettingsApplyResponse properties");
+    for removed in [
+        "version",
+        "status",
+        "diff",
+        "draft_pending",
+        "source_version",
+    ] {
+        assert!(!apply.contains_key(removed), "{removed} still exposed");
+    }
+    for kept in [
+        "applied_runtime",
+        "needs_restart",
+        "files",
+        "drift",
+        "drift_files",
+        "message",
+    ] {
+        assert!(
+            apply.contains_key(kept),
+            "SettingsApplyResponse missing {kept}"
+        );
+    }
+
+    let export = schemas["SettingsExportResponse"]["properties"]
+        .as_object()
+        .expect("SettingsExportResponse properties");
+    assert!(
+        !export.contains_key("version"),
+        "export version still exposed"
+    );
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ Subcommands:
   api dashboard   dashboard stat shape/count checks
   api assets      asset add + network + list checks
   api rules       rule status + four source state checks
-  api settings    settings read -> apply -> apply -> rollback checks
+  api settings    settings read/export/import/apply checks (save/apply semantics)
   api settings-cleanup  apply a tiny pcap budget for the retention check
   api pcap-download     wait for extraction, download and verify PCAP + audit
   api triage-persist    verify triage survived a serve restart
@@ -32,6 +32,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -39,6 +40,7 @@ import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 
 STATE_FILE = "uat-state.json"
@@ -772,6 +774,68 @@ def _check_applied_files(state, apply_body, expected_needs_restart=()):
     return checked
 
 
+def _check_internal_snapshot(state, expected_version):
+    db_path = os.path.join(state["work"], "data", "sentinel.db")
+    check(os.path.isfile(db_path), f"SQLite database missing: {db_path}")
+    db_uri = f"file:{urllib.parse.quote(db_path, safe='/')}?mode=ro"
+    conn = sqlite3.connect(db_uri, uri=True, timeout=5)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute(
+            "SELECT version, files, config_toml FROM config_versions "
+            "WHERE status = 'applied' ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    check(row is not None, "no applied config_versions row")
+    version, files_raw, config_toml = row
+    check(
+        version == expected_version,
+        f"latest applied config_versions.version={version!r}, expected {expected_version}",
+    )
+    check(
+        files_raw is None or isinstance(files_raw, (str, bytes, bytearray)),
+        f"config_versions.files is not text: {type(files_raw).__name__}",
+    )
+    try:
+        files = json.loads(files_raw or "[]")
+    except Exception as exc:  # noqa: BLE001 - diagnostic path
+        raise CheckError(f"config_versions.files is not valid JSON: {exc}") from exc
+    check(isinstance(files, list), "config_versions.files is not a list")
+    for item in files:
+        check(
+            isinstance(item, dict),
+            f"config_versions.files item is not an object: {type(item).__name__}",
+        )
+    basenames = {os.path.basename(str(item.get("path", ""))) for item in files}
+    check(
+        len(files) == 5 and basenames == GENERATED_BASENAMES,
+        f"internal snapshot files mismatch: count={len(files)} names={sorted(basenames)}",
+    )
+    for item in files:
+        path = item.get("path")
+        check(isinstance(path, str) and path, "config_versions.files item path is not a string")
+        check(os.path.isfile(path), f"internal snapshot file missing: {path}")
+        check(_hash_file(path) == item.get("sha256"), f"internal snapshot file hash mismatch: {path}")
+    check(
+        isinstance(config_toml, str) and config_toml.strip(),
+        f"config_versions.config_toml is not a non-empty string: {type(config_toml).__name__}",
+    )
+    try:
+        parsed = tomllib.loads(config_toml)
+    except tomllib.TOMLDecodeError as exc:
+        raise CheckError(f"config_versions.config_toml is not valid TOML: {exc}") from exc
+    storage = parsed.get("storage")
+    clickhouse = storage.get("clickhouse") if isinstance(storage, dict) else None
+    snapshot_password = clickhouse.get("password", "") if isinstance(clickhouse, dict) else ""
+    check(snapshot_password in ("", "***"), "internal snapshot stores a plaintext ClickHouse password")
+    return {
+        "version": version,
+        "files": [{"path": item.get("path"), "sha256": item.get("sha256")} for item in files],
+        "password_sanitized": True,
+    }
+
+
 def cmd_api_settings(args):
     state = load_state(args.work)
     admin, csrf, _ = login(state, "admin", "admin")
@@ -779,14 +843,57 @@ def cmd_api_settings(args):
         state["work"], "data", "generated", "retention-policy.json"
     )
 
+    def check_settings_view(body, what):
+        check(
+            body.get("note")
+            == "PATCH / PUT /api/v1/settings 保存配置更改，POST /api/v1/settings/apply 使更改生效；标为 needs_restart 的项需重启 serve。",
+            f"{what}: unexpected settings note: {body.get('note')!r}",
+        )
+        for field in ("draft_pending", "diff", "last_applied_at"):
+            check(field not in body, f"{what}: removed field {field} still present")
+        check(isinstance(body.get("last_apply"), (dict, type(None))), f"{what}: last_apply shape: {body.get('last_apply')!r}")
+
+    def check_apply_view(body, what):
+        for field in ("version", "status", "diff", "draft_pending", "source_version"):
+            check(field not in body, f"{what}: removed field {field} still present")
+        check(body.get("message") == "configuration applied", f"{what}: message={body.get('message')!r}")
+
+    def check_last_apply(body, version, what):
+        last = body.get("last_apply")
+        check(isinstance(last, dict), f"{what}: last_apply is not an object: {last!r}")
+        check(last.get("version") == version, f"{what}: last_apply.version={last.get('version')!r}, expected {version}")
+        check(last.get("status") == "applied", f"{what}: last_apply.status={last.get('status')!r}")
+        files = last.get("files", [])
+        check(
+            isinstance(files, list)
+            and len(files) == 5
+            and {os.path.basename(str(item.get("path", ""))) for item in files} == GENERATED_BASENAMES,
+            f"{what}: last_apply files mismatch: {files}",
+        )
+        check(isinstance(last.get("at"), str) and last["at"], f"{what}: last_apply.at is empty: {last!r}")
+
     _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings")
     initial = parse_json(raw, "settings")
-    check(initial.get("editable") is True, "settings draft not editable")
+    check_settings_view(initial, "initial settings")
+    check(initial.get("editable") is True, "settings not editable")
     check(initial.get("pcap_enabled") is True, "settings pcap_enabled is not true")
     check(initial.get("pcap_retention_days") == 90, f"settings pcap_retention_days={initial.get('pcap_retention_days')}, expected 90")
     check(
         initial.get("storage_clickhouse_password") in ("***", ""),
         "settings response leaked a plaintext ClickHouse password",
+    )
+    check(initial.get("last_apply") is None, f"initial settings last_apply={initial.get('last_apply')!r}")
+
+    # Removed version history / rollback routes must not exist.
+    expect_status(admin, "GET", "/api/v1/settings/versions", 404, "GET settings versions removed")
+    expect_status(
+        admin,
+        "POST",
+        "/api/v1/settings/rollback",
+        404,
+        "POST settings rollback removed",
+        body={"version": 1},
+        csrf=csrf,
     )
 
     # apply #1: 45
@@ -800,44 +907,29 @@ def cmd_api_settings(args):
         csrf=csrf,
     )
     patched1 = parse_json(raw, "PATCH settings (45)")
+    check_settings_view(patched1, "PATCH settings (45)")
     check(patched1["pcap_retention_days"] == 45, "PATCH did not report 45")
-    check(patched1["draft_pending"] is True, "PATCH did not flag draft_pending")
+    check(patched1.get("last_apply") is None, "PATCH before first apply changed last_apply")
+    check(patched1.get("applied_version") is None, "PATCH before first apply set applied_version")
 
     _h, raw = expect_status(admin, "POST", "/api/v1/settings/apply", 200, "apply settings v1", csrf=csrf)
     applied1 = parse_json(raw, "apply v1")
-    check(applied1["version"] == 1 and applied1["status"] == "applied", f"apply v1 response: {applied1}")
-    check(applied1["draft_pending"] is False and applied1["drift"] is False, "apply v1 left draft/drift")
+    check_apply_view(applied1, "apply v1")
+    check(applied1["drift"] is False, "apply v1 left drift")
     check("pcap.retention_days" in applied1.get("applied_runtime", []), f"apply v1 did not hot-apply pcap.retention_days: {applied1.get('applied_runtime')}")
     files1 = _check_applied_files(state, applied1, expected_needs_restart=())
-    _h, raw = expect_status(admin, "GET", "/api/v1/settings/versions/1", 200, "GET settings version 1")
-    version1 = parse_json(raw, "settings version 1")
-    check(version1.get("version") == 1 and version1.get("status") == "applied", f"version 1 detail mismatch: {version1}")
-    version1_files = version1.get("files", [])
-    check(
-        isinstance(version1_files, list)
-        and len(version1_files) == 5
-        and {os.path.basename(str(item.get("path", ""))) for item in version1_files} == GENERATED_BASENAMES,
-        f"version 1 snapshot files mismatch: {version1_files}",
-    )
-    snapshot_toml = version1.get("config_toml")
-    check(isinstance(snapshot_toml, str) and snapshot_toml.strip(), "version 1 snapshot config_toml is empty")
-    snapshot = tomllib.loads(snapshot_toml)
-    snapshot_password = snapshot.get("storage", {}).get("clickhouse", {}).get("password", "")
-    check(snapshot_password in ("", "***"), "version snapshot contains a plaintext ClickHouse password")
-    secret_keys = version1.get("secret_keys")
-    check(isinstance(secret_keys, list), "version 1 secret_keys is not a list")
-    if initial.get("storage_clickhouse_password_configured") is True:
-        check("storage.clickhouse.password" in secret_keys, f"version 1 secret_keys missing storage.clickhouse.password: {secret_keys}")
     with open(generated_retention, encoding="utf-8") as handle:
         retention1 = handle.read()
     check('"retention_days": 45' in retention1, f"retention-policy.json did not update to 45: {retention1}")
 
     _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings after v1")
     after1 = parse_json(raw, "settings after v1")
+    check_settings_view(after1, "settings after v1")
     check(after1["applied_version"] == 1 and after1["pcap_retention_days"] == 45 and after1["drift"] is False, "settings after v1 mismatch")
+    check_last_apply(after1, 1, "settings after v1")
 
     # apply #2: 60
-    expect_status(
+    _h, raw = expect_status(
         admin,
         "PATCH",
         "/api/v1/settings",
@@ -846,42 +938,78 @@ def cmd_api_settings(args):
         body={"pcap_retention_days": 60},
         csrf=csrf,
     )
+    patched2 = parse_json(raw, "PATCH settings (60)")
+    check_settings_view(patched2, "PATCH settings (60)")
+    check(patched2.get("applied_version") == 1, f"PATCH after v1 applied_version={patched2.get('applied_version')!r}")
     _h, raw = expect_status(admin, "POST", "/api/v1/settings/apply", 200, "apply settings v2", csrf=csrf)
     applied2 = parse_json(raw, "apply v2")
-    check(applied2["version"] == 2 and applied2["status"] == "applied", f"apply v2 response: {applied2}")
+    check_apply_view(applied2, "apply v2")
+    _check_applied_files(state, applied2, expected_needs_restart=())
     _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings after v2")
     after2 = parse_json(raw, "settings after v2")
+    check_settings_view(after2, "settings after v2")
     check(after2["applied_version"] == 2 and after2["pcap_retention_days"] == 60, "settings after v2 mismatch")
+    check_last_apply(after2, 2, "settings after v2")
+    with open(generated_retention, encoding="utf-8") as handle:
+        retention2 = handle.read()
+    check('"retention_days": 60' in retention2, f"retention-policy.json did not update to 60: {retention2}")
 
-    _h, raw = expect_status(admin, "GET", "/api/v1/settings/versions?limit=20", 200, "GET settings versions")
-    versions = parse_json(raw, "settings versions")
-    statuses = {item["version"]: item["status"] for item in versions.get("items", [])}
-    check(statuses.get(1) == "superseded" and statuses.get(2) == "applied", f"version statuses before rollback: {statuses}")
+    _h, raw = expect_status(admin, "GET", "/api/v1/settings/export", 200, "GET settings export")
+    export = parse_json(raw, "settings export")
+    check("version" not in export, f"export response still exposes version: {export}")
+    check(export.get("format") == "sentinel-settings/v1", f"export format mismatch: {export.get('format')!r}")
+    export_toml = export.get("config_toml")
+    check(isinstance(export_toml, str) and export_toml.strip(), "export config_toml is empty")
+    exported = tomllib.loads(export_toml)
+    export_password = exported.get("storage", {}).get("clickhouse", {}).get("password", "")
+    check(export_password in ("", "***"), "export contains a plaintext ClickHouse password")
+    check(
+        exported.get("pcap", {}).get("retention_days") == 60,
+        f"export config_toml does not reflect applied retention 60: {exported.get('pcap', {}).get('retention_days')!r}",
+    )
+    secret_keys = export.get("secrets_configured")
+    check(isinstance(secret_keys, list), "export secrets_configured is not a list")
+    if initial.get("storage_clickhouse_password_configured") is True:
+        check("storage.clickhouse.password" in secret_keys, f"export secrets_configured missing storage.clickhouse.password: {secret_keys}")
 
-    # rollback to v1 -> new v3
+    # import #3: edit the exported TOML back to retention 45, keeping secrets as *** masks.
+    import_toml, replaced = re.subn(
+        r"(?m)^(\s*retention_days\s*=\s*)60\s*$", r"\g<1>45", export_toml, count=1
+    )
+    check(replaced == 1, "exported config_toml did not contain retention_days = 60")
+    check(
+        tomllib.loads(import_toml).get("pcap", {}).get("retention_days") == 45,
+        "import TOML edit did not set retention_days = 45",
+    )
+    import_secrets = {key: "***" for key in secret_keys if isinstance(key, str)}
     _h, raw = expect_status(
         admin,
         "POST",
-        "/api/v1/settings/rollback",
+        "/api/v1/settings/import",
         200,
-        "rollback to v1",
-        body={"version": 1},
+        "import settings (45)",
+        body={"config_toml": import_toml, "secrets": import_secrets},
         csrf=csrf,
     )
-    rolled = parse_json(raw, "rollback")
-    check(rolled["version"] == 3 and rolled["source_version"] == 1 and rolled["status"] == "applied", f"rollback response: {rolled}")
-    _check_applied_files(state, rolled, expected_needs_restart=())
-    _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings after rollback")
-    after_rollback = parse_json(raw, "settings after rollback")
-    check(after_rollback["applied_version"] == 3 and after_rollback["pcap_retention_days"] == 45, f"settings after rollback mismatch: {after_rollback['applied_version']}/{after_rollback['pcap_retention_days']}")
+    imported = parse_json(raw, "import settings")
+    check_apply_view(imported, "import settings")
+    check(imported.get("drift") is False, "import settings left drift")
+    files3 = _check_applied_files(state, imported, expected_needs_restart=())
     with open(generated_retention, encoding="utf-8") as handle:
         retention3 = handle.read()
-    check('"retention_days": 45' in retention3, f"retention-policy.json not restored to 45: {retention3}")
+    check('"retention_days": 45' in retention3, f"retention-policy.json did not update to 45 after import: {retention3}")
 
-    _h, raw = expect_status(admin, "GET", "/api/v1/settings/versions?limit=20", 200, "GET versions after rollback")
-    versions2 = parse_json(raw, "versions after rollback")
-    statuses2 = {item["version"]: item["status"] for item in versions2.get("items", [])}
-    check(statuses2.get(3) == "applied" and statuses2.get(2) == "superseded", f"version statuses after rollback: {statuses2}")
+    _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings after import")
+    after3 = parse_json(raw, "settings after import")
+    check_settings_view(after3, "settings after import")
+    check(
+        after3["applied_version"] == 3
+        and after3["pcap_retention_days"] == 45
+        and after3["drift"] is False,
+        "settings after import mismatch",
+    )
+    check_last_apply(after3, 3, "settings after import")
+    snapshot = _check_internal_snapshot(state, 3)
 
     state["settings_version"] = 3
     save_state(args.work, state)
@@ -893,36 +1021,54 @@ def cmd_api_settings(args):
                 "applied_version": initial.get("applied_version"),
                 "pcap_retention_days": initial.get("pcap_retention_days"),
                 "pcap_max_bytes": initial.get("pcap_max_bytes"),
+                "last_apply": initial.get("last_apply"),
             },
             "apply_v1": {
-                "version": applied1["version"],
-                "status": applied1["status"],
+                "message": applied1.get("message"),
                 "applied_runtime": applied1.get("applied_runtime"),
                 "needs_restart": applied1.get("needs_restart"),
                 "files": files1,
                 "needs_restart_asserted_empty": True,
             },
-            "snapshot_v1": {
-                "version": version1.get("version"),
-                "files": len(version1_files),
+            "settings_after_v1": {
+                "applied_version": after1.get("applied_version"),
+                "last_apply": after1.get("last_apply"),
+                "drift": after1.get("drift"),
+            },
+            "apply_v2": {
+                "message": applied2.get("message"),
+                "applied_runtime": applied2.get("applied_runtime"),
+                "needs_restart": applied2.get("needs_restart"),
+            },
+            "settings_after_v2": {
+                "applied_version": after2.get("applied_version"),
+                "last_apply": after2.get("last_apply"),
+                "drift": after2.get("drift"),
+            },
+            "export": {
+                "version_field_present": "version" in export,
                 "secret_keys": secret_keys,
-                "config_toml_len": len(snapshot_toml),
+                "config_toml_len": len(export_toml),
                 "password_sanitized": True,
             },
-            "apply_v2": {"version": applied2["version"], "status": applied2["status"]},
-            "rollback_v3": {
-                "version": rolled["version"],
-                "source_version": rolled.get("source_version"),
-                "status": rolled["status"],
-                "applied_runtime": rolled.get("applied_runtime"),
-                "needs_restart": rolled.get("needs_restart"),
+            "import": {
+                "message": imported.get("message"),
+                "applied_runtime": imported.get("applied_runtime"),
+                "needs_restart": imported.get("needs_restart"),
+                "files": files3,
+                "needs_restart_asserted_empty": True,
+                "retention_days": 45,
             },
-            "versions_before_rollback": statuses,
-            "versions_after_rollback": statuses2,
-            "retention_policy_after_rollback": "45",
+            "settings_after_import": {
+                "applied_version": after3.get("applied_version"),
+                "last_apply": after3.get("last_apply"),
+                "drift": after3.get("drift"),
+            },
+            "internal_snapshot": snapshot,
+            "removed_routes": {"versions": 404, "rollback": 404},
         },
     )
-    print("OK api settings: apply v1=45, apply v2=60, rollback v3=45 (source_version=1)")
+    print("OK api settings: apply v1=45, apply v2=60, export+import v3=45 (save/apply contract; version/rollback endpoints removed)")
 
 
 def cmd_api_settings_cleanup(args):
@@ -939,27 +1085,34 @@ def cmd_api_settings_cleanup(args):
     )
     patched = parse_json(raw, "PATCH tiny budget")
     check(patched.get("pcap_max_bytes") == 1 and patched.get("pcap_per_flow_max_bytes") == 1, "PATCH did not accept the tiny pcap budget")
-    _h, raw = expect_status(admin, "POST", "/api/v1/settings/apply", 200, "apply settings v4", csrf=csrf)
-    applied = parse_json(raw, "apply v4")
-    check(applied["version"] == state["settings_version"] + 1 and applied["status"] == "applied", f"apply v4 response: {applied}")
+    check("draft_pending" not in patched and "diff" not in patched, "PATCH tiny budget still exposes draft/diff fields")
+    _h, raw = expect_status(admin, "POST", "/api/v1/settings/apply", 200, "apply settings cleanup", csrf=csrf)
+    applied = parse_json(raw, "apply cleanup")
+    for field in ("version", "status", "diff", "draft_pending", "source_version"):
+        check(field not in applied, f"apply cleanup: removed field {field} still present")
+    check(applied.get("message") == "configuration applied", f"apply cleanup message={applied.get('message')!r}")
     _check_applied_files(state, applied, expected_needs_restart=())
-    _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings after v4")
-    after = parse_json(raw, "settings after v4")
-    check(after["applied_version"] == 4 and after["pcap_max_bytes"] == 1, "settings after v4 mismatch")
-    state["settings_version"] = 4
+    expected_version = int(state.get("settings_version", 0)) + 1
+    _h, raw = expect_status(admin, "GET", "/api/v1/settings", 200, "GET settings after cleanup apply")
+    after = parse_json(raw, "settings after cleanup apply")
+    check(after["applied_version"] == expected_version and after["pcap_max_bytes"] == 1, "settings after cleanup apply mismatch")
+    last = after.get("last_apply")
+    check(isinstance(last, dict) and last.get("version") == expected_version and last.get("status") == "applied", f"cleanup last_apply mismatch: {last!r}")
+    state["settings_version"] = expected_version
     save_state(args.work, state)
     write_evidence(
         state,
         "api-settings-cleanup.json",
         {
-            "version": applied["version"],
+            "applied_version": expected_version,
+            "last_apply_version": last.get("version"),
             "pcap_max_bytes": after["pcap_max_bytes"],
             "pcap_per_flow_max_bytes": after["pcap_per_flow_max_bytes"],
             "applied_runtime": applied.get("applied_runtime"),
             "needs_restart": applied.get("needs_restart"),
         },
     )
-    print("OK api settings-cleanup: version 4 applied with pcap budget 1 byte (retention check)")
+    print(f"OK api settings-cleanup: sequence {expected_version} applied with pcap budget 1 byte (retention check)")
 
 
 def cmd_api_sensor(args):

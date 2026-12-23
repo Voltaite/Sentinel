@@ -278,6 +278,17 @@ async function visibleTextOutsideFooter(page: Page): Promise<string> {
 	});
 }
 
+const SETTINGS_FORBIDDEN_COPY = /应用与版本|配置版本历史|草稿状态|已应用版本|草稿待应用|版本历史|版本差异|来源版本|配置编辑（草稿）|放弃草稿|保存配置草稿|保存草稿|上一版本|新版本|回滚来源|回滚配置|回滚到/;
+
+async function expectNoLegacySettingsCopy(page: Page, context: string): Promise<void> {
+	const text = await visibleTextOutsideFooter(page);
+	const match = text.match(SETTINGS_FORBIDDEN_COPY);
+	expect(
+		match?.[0] ?? null,
+		`${context}: settings page must not expose version/draft/rollback copy`
+	).toBeNull();
+}
+
 async function expectNoUpstreamNames(page: Page, context: string, expectedText?: string): Promise<void> {
 	const text = await visibleTextOutsideFooter(page);
 	if (expectedText) {
@@ -485,10 +496,24 @@ test('customer pages hide upstream and open-source component names outside /abou
 	await mockSettings(page, base);
 	await page.goto(`${base}/settings`);
 	await expect(page.getByRole('heading', { name: '系统设置' })).toBeVisible();
-	await expect(page.getByText('已应用版本', { exact: true }).first()).toBeVisible();
+	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await expect(page.getByText('正在加载系统配置…')).toHaveCount(0);
+	const settingsTablist = page.getByRole('tablist', { name: '系统设置分区' });
+	await expect(settingsTablist.getByRole('tab')).toHaveCount(6);
+	const settingsTabLabels = (await settingsTablist.getByRole('tab').allTextContents()).map((label) =>
+		label.replace(/\s+/g, ' ').trim()
+	);
+	expect(settingsTabLabels).toEqual([
+		'配置编辑',
+		'时间同步',
+		'导入导出',
+		'用户',
+		'审计日志',
+		'API 令牌'
+	]);
 	await expectNoLegacyRawAttributes(page, '/settings config edit');
 	await expectNoUpstreamNames(page, '/settings config edit', '系统设置');
+	await expectNoLegacySettingsCopy(page, '/settings config edit');
 
 	await selectSettingsGroup(page, '规则调度');
 	const sourceList = page.getByRole('list', { name: '规则源列表' });
@@ -497,18 +522,14 @@ test('customer pages hide upstream and open-source component names outside /abou
 	await expect(page.getByTestId('rule-source-row')).toHaveCount(8);
 	await expectNoLegacyRawAttributes(page, '/settings rule sources');
 	await expectNoUpstreamNames(page, '/settings rule sources', '规则调度');
-
-	await selectSettingsTab(page, '应用与版本');
-	await expect(page.getByRole('heading', { name: '配置版本历史' })).toBeVisible();
-	await expect(page.getByText('正在加载配置版本…')).toHaveCount(0);
-	await expectNoLegacyRawAttributes(page, '/settings apply and versions');
-	await expectNoUpstreamNames(page, '/settings apply and versions', '配置版本历史');
+	await expectNoLegacySettingsCopy(page, '/settings rule sources');
 
 	await selectSettingsTab(page, '导入导出');
 	await expect(page.getByRole('heading', { name: '导出配置', exact: true })).toBeVisible();
 	await expect(page.getByRole('heading', { name: '导入配置', exact: true })).toBeVisible();
 	await expectNoLegacyRawAttributes(page, '/settings transfer');
 	await expectNoUpstreamNames(page, '/settings transfer', '导出配置');
+	await expectNoLegacySettingsCopy(page, '/settings transfer');
 
 	await selectSettingsTab(page, '时间同步');
 	await expect(page.getByTestId('ntp-panel')).toBeVisible();
@@ -516,6 +537,7 @@ test('customer pages hide upstream and open-source component names outside /abou
 	await expect(page.getByTestId('ntp-enabled-label')).toHaveText('启用系统时间同步');
 	await expectNoLegacyRawAttributes(page, '/settings ntp');
 	await expectNoUpstreamNames(page, '/settings ntp', 'NTP 服务器配置');
+	await expectNoLegacySettingsCopy(page, '/settings ntp');
 
 	await selectSettingsTab(page, '用户');
 	await expect(page.getByRole('heading', { name: '用户列表' })).toBeVisible();
@@ -525,6 +547,7 @@ test('customer pages hide upstream and open-source component names outside /abou
 	);
 	await expectNoLegacyRawAttributes(page, '/settings users');
 	await expectNoUpstreamNames(page, '/settings users', '用户列表');
+	await expectNoLegacySettingsCopy(page, '/settings users');
 
 	await selectSettingsTab(page, '审计日志');
 	await expect(page.getByRole('heading', { name: '审计日志' })).toBeVisible();
@@ -535,12 +558,14 @@ test('customer pages hide upstream and open-source component names outside /abou
 	).toBeVisible();
 	await expectNoLegacyRawAttributes(page, '/settings audit');
 	await expectNoUpstreamNames(page, '/settings audit', '审计日志');
+	await expectNoLegacySettingsCopy(page, '/settings audit');
 
 	await selectSettingsTab(page, 'API 令牌');
 	await expect(page.getByRole('heading', { name: '我的 API 令牌' })).toBeVisible();
 	await expect(page.getByText('正在加载令牌列表…')).toHaveCount(0);
 	await expectNoLegacyRawAttributes(page, '/settings tokens');
 	await expectNoUpstreamNames(page, '/settings tokens', '我的 API 令牌');
+	await expectNoLegacySettingsCopy(page, '/settings tokens');
 
 	// --- Assets, flows and events ---
 	await page.goto(`${base}/assets`);

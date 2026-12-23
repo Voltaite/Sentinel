@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { AuditItem, SettingsExport, SettingsVersionItem } from '../api/client';
+import type { AuditItem, SettingsExport } from '../api/client';
 import { auditActionFilterValue, configKeyLabel } from './labels';
 import {
 	auditActionText,
@@ -13,7 +13,6 @@ import {
 	buildTokenCreateInput,
 	emptyTokenCreateForm,
 	exportFilename,
-	exportVersionLabel,
 	generatedFileNameLabel,
 	parseSecretsText,
 	resolveSecretAliases,
@@ -25,28 +24,7 @@ import {
 	tokenExpiryLabel,
 	tokenLastUsedLabel,
 	tokenScopeMeta,
-	versionActorLabel,
-	versionSourceLabel,
-	versionStatusMessage,
-	versionStatusMeta
 } from './format';
-
-function version(overrides: Partial<SettingsVersionItem> = {}): SettingsVersionItem {
-	return {
-		id: 'v-id',
-		version: 3,
-		status: 'applied',
-		diff: '',
-		actor_id: null,
-		actor_username: null,
-		created_at: '2026-12-16T00:00:00Z',
-		updated_at: '2026-12-16T00:00:00Z',
-		status_message: null,
-		source_version: null,
-		files: [],
-		...overrides
-	};
-}
 
 function audit(overrides: Partial<AuditItem> = {}): AuditItem {
 	return {
@@ -63,58 +41,7 @@ function audit(overrides: Partial<AuditItem> = {}): AuditItem {
 	};
 }
 
-describe('version formatting', () => {
-	it('maps version status to Chinese badges', () => {
-		expect(versionStatusMeta('applied').label).toBe('已应用');
-		expect(versionStatusMeta('superseded').label).toBe('已被取代');
-		expect(versionStatusMeta('rejected').label).toBe('被拒绝');
-		expect(versionStatusMeta('draft').label).toBe('草稿');
-		expect(versionStatusMeta('other').label).toBe('未知');
-	});
-
-	it('formats actor, source version and message', () => {
-		expect(versionActorLabel(version({ actor_username: 'admin' }))).toBe('admin');
-		expect(versionActorLabel(version({ actor_id: 'u-1' }))).toBe('用户 u-1');
-		expect(versionActorLabel(version())).toBe('系统任务');
-		expect(versionSourceLabel(2)).toBe('基于 v2');
-		expect(versionSourceLabel(null)).toBe('—');
-		expect(versionStatusMessage(version({ status_message: 'applied' }))).toBe('已应用');
-		expect(versionStatusMessage(version({ status_message: 'configuration version 3 applied' }))).toBe(
-			'配置版本 v3 已应用。'
-		);
-		expect(
-			versionStatusMessage(
-				version({ status: 'rejected', status_message: 'candidate configuration failed validation' })
-			)
-		).toBe('配置校验未通过，已保留上一版本。');
-		expect(
-			versionStatusMessage(
-				version({
-					status: 'rejected',
-					status_message: 'cannot generate runtime configuration files'
-				})
-			)
-		).toBe('无法生成运行配置文件，已保留上一版本。');
-		const ntpRejected = versionStatusMessage(
-			version({
-				status: 'rejected',
-				status_message:
-					'cannot apply NTP configuration on the host: ntp_no_service: no supported NTP service found'
-			})
-		);
-		expect(ntpRejected).toContain('无法将时间同步配置下发到主机');
-		expect(ntpRejected).toContain('主机上没有可管理的时间同步服务');
-		expect(ntpRejected).not.toContain('ntp_no_service');
-		const unknown = versionStatusMessage(
-			version({ status: 'rejected', status_message: 'weird failure detail' })
-		);
-		expect(unknown).not.toContain('weird');
-		expect(unknown).toContain('已保留上一版本');
-		const opaque = versionStatusMessage(version({ status_message: '  ok  ' }));
-		expect(opaque).not.toContain('ok');
-		expect(versionStatusMessage(version())).toBe('—');
-	});
-
+describe('generated file labels', () => {
 	it('maps generated file names to functional labels without paths', () => {
 		expect(generatedFileNameLabel('/var/lib/sentinel/generated/suricata.yaml')).toBe('检测引擎配置');
 		expect(generatedFileNameLabel('/run/sentinel/suricata.yaml')).toBe('检测引擎配置');
@@ -160,9 +87,12 @@ describe('audit formatting', () => {
 			'{"outcome":"failed","reason":"draft_pending","operation_id":"op-1"}'
 		);
 		expect(details).toContain('结果：失败');
-		expect(details).toContain('原因：存在未应用草稿');
+		expect(details).toContain('原因：存在未生效的配置更改');
 		expect(details).not.toContain('outcome');
 		expect(details).not.toContain('operation_id');
+		expect(auditDetailsText('{"reason":"pending_changes"}')).toContain(
+			'原因：存在未生效的配置更改'
+		);
 		const mapped = auditDetailsText(
 			'{"object_id":"admin","outcome":"succeeded","reason":"operation_in_progress","route":"command_socket","result":"helper","truncated":true}'
 		);
@@ -281,16 +211,13 @@ describe('import/export helpers', () => {
 	const exported = {
 		format: 'sentinel-settings/v1',
 		exported_at: '2026-12-16T00:00:00Z',
-		version: 4,
 		config_toml: '[sensor]\nid = "s1"\n',
 		secrets_configured: ['storage.clickhouse.password', 'rules.sources.et.auth_key']
 	} as SettingsExport;
 
 	it('formats export metadata, filename and secret labels', () => {
-		expect(exportFilename(exported)).toBe('sentinel-settings-v4.toml');
-		expect(exportFilename({ ...exported, version: null })).toBe('sentinel-settings-current.toml');
-		expect(exportVersionLabel(4)).toBe('已应用版本 v4');
-		expect(exportVersionLabel(null)).toBe('尚未应用版本（当前文件配置）');
+		expect(exportFilename(exported)).toBe('sentinel-settings-20261216T000000Z.toml');
+		expect(exportFilename({ ...exported, exported_at: '' })).toBe('sentinel-settings-current.toml');
 		expect(secretsConfiguredLabel(exported.secrets_configured)).toBe(
 			'数据存储密码、规则源访问密钥（通用威胁检测规则）'
 		);

@@ -28,7 +28,9 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 	await expect(
 		page.getByText(/当前账号为只读，仅管理员可访问配置管理与审计日志。/)
 	).toBeVisible();
-	await expect(page.getByRole('button', { name: '保存草稿' })).toHaveCount(0);
+	await expect(page.getByTestId('settings-page')).toBeVisible();
+	await expect(page.getByRole('tab', { name: '应用与版本' })).toHaveCount(0);
+	await expect(page.getByRole('button', { name: '重新生成配置文件' })).toHaveCount(0);
 	const denied = await page.request.get(`${base}/api/v1/settings`);
 	expect(denied.status()).toBe(403);
 });
