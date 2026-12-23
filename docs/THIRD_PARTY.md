@@ -76,7 +76,9 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
   <https://de.wikipedia.org/wiki/Datei:World_map_blank_without_borders.svg>（`World map blank without borders`）；
   该文件页标注作者 `Crates`、许可 CC BY-SA 4.0（<https://creativecommons.org/licenses/by-sa/4.0/>），按此署名；
   `/about` 的 WebUI 组件区同步展示 `cobe`（MIT）与该地图来源链接（作者 Crates，CC BY-SA 4.0 许可链接）。
-  国家坐标中文名表来自 Natural Earth（public domain，无需署名，见 `web/src/lib/screen/README.md`）。
+  国家坐标中文名表来自 Natural Earth（public domain，无需署名），位于共享模块
+  `web/src/lib/geo/countries.ts`（说明见 `web/src/lib/geo/README.md`；
+  `web/src/lib/screen/geo.ts` 仅做转发导出以兼容大屏既有 import）。
   除 `/about` 外的客户页面不得出现库名；`/screen` 可见文本与 DOM 属性亦不显示 `cobe` 等库名。
 
 ## 4. 规则源、检测引擎与运行组件
@@ -176,6 +178,9 @@ Sentinel 的处理：
   默认列表但 `feodo-csv` 解析器保留；详见
   `deploy/rules/LICENSES.md`、
   `deploy/rules/README.md` 与 `config/sentinel.example.toml`。
+- 2026-12-23：国家坐标中文名表从 `web/src/lib/screen/countries.ts` 迁移到共享模块
+  `web/src/lib/geo/countries.ts`（`web/src/lib/geo/country.ts` 提供查询函数），供大屏与
+  告警详情复用；许可仍为 Natural Earth public domain，说明见 `web/src/lib/geo/README.md`。
 - 2026-12-23：新增 WebUI `/screen` 安全态势大屏使用 `cobe@2.2.1`（MIT）渲染三维地球；
   在 `/about` WebUI 组件区与本文 §3 补入 `cobe` 许可与 Wikimedia 地图纹理（作者 Crates，CC BY-SA 4.0）
   署名，SBOM 更新为 606 个 `components`（372 cargo + 234 npm linux-x64，含根组件 607；

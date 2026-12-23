@@ -1,6 +1,6 @@
 import type { AlertItem } from '../api/client';
 import { screenSignatureText, screenTypeLabel } from './format';
-import { countryGeo, countryNameZh } from './geo';
+import { countryGeo, countryNameZh } from '../geo/country';
 
 export const DEFAULT_MAX_ALERTS = 300;
 export const DEFAULT_MAX_ARCS = 12;

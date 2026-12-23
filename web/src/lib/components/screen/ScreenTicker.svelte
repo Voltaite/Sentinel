@@ -7,7 +7,7 @@
 		screenSignatureText,
 		severityText
 	} from '$lib/screen/format';
-	import { countryNameZh } from '$lib/screen/geo';
+	import { countryNameZh } from '$lib/geo/country';
 
 	interface Props {
 		alerts: ScreenAlert[];

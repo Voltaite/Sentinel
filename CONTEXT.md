@@ -4186,3 +4186,31 @@
   依赖 SwiftShader。
 
 > 注：合并 #29/#30 与大屏后全量门禁实测（2026-12-23，测试服务器 20.99 隔离目录）：Vitest **73 个测试文件 / 941 个用例**全部通过；Playwright E2E **23 个 spec / 100 passed**（约 3.6m；设 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图用例 101 passed；`playwright test --list` 默认 23 files / 100 tests、设 `SENTINEL_SCREEN_SHOTS_DIR` 时 23 files / 101 tests）；`scripts/ci.sh web openapi e2e embed` 全部通过（lint 通过、svelte-check 0 errors / 0 warnings、OpenAPI contract up to date、release 二进制嵌入 WebUI）；`python3 scripts/sbom.py --check --output docs/sbom/sentinel-sbom.cdx.json` 通过（606 components = 372 cargo + 234 npm linux-x64，含 `cobe@2.2.1`）。上方大屏切片中的 Vitest 66 个测试文件 / 806 个用例、Playwright 22 spec / 92 passed 为大屏单分支合并前基线。
+
+## 告警详情地理信息小节（2026-12-23 实现切片）
+
+- **UI 与文案**：`web/src/lib/components/alerts/AlertDrawer.svelte` 在「基本信息」之后、
+  「关联告警」之前新增「地理信息」小节（`section` 带 `aria-labelledby` + `dl`/`dt`/`dd`，
+  `data-testid="alert-geo-section"` 与 `alert-geo-{src,dst}-{ip,country,asn}`），展示
+  来源/目的 IP 对照、国家/地区中文名（`中国（CN）`）与 ASN（`AS37963`）。空国家 + 私网/
+  保留地址（IPv4 10/8、172.16/12、192.168/16、127/8、169.254/16、100.64/10；IPv6
+  `::1`、fe80::/10、fc00::/7，兼容 `::ffff:` 映射）显示「内网地址，无地理归属」；公网
+  无记录或未知/占位代码（`ZZ`、`-99` 等）显示「未知」；缺失/0 ASN 显示「—」。扩展信息
+  折叠区不再重复「源国家 / ASN」「目标国家 / ASN」，summary 文案不变。
+- **共享映射**：`web/src/lib/geo/countries.ts`（250 条 Natural Earth public domain，
+  说明见 `web/src/lib/geo/README.md`）与 `web/src/lib/geo/country.ts`（`countryGeo`/
+  `countryNameZh`）；`web/src/lib/screen/geo.ts` 转发导出保持大屏既有 import/测试兼容，
+  `ScreenLiveFeed`/`ScreenTicker`/`aggregate.ts` 改用共享模块；`docs/THIRD_PARTY.md` 同步。
+- **纯函数与测试**：新增 `web/src/lib/alerts/geo.ts`（`isPrivateOrReservedIp`/
+  `formatCountryLabel`/`formatAsn`）、`geo.test.ts`（11 用例：有码国家中文名、空+私网、
+  空+公网、ZZ/-99、IPv4/IPv6 私网与 `::ffff:`、ASN 0/正常值）与 `geo-contract.test.ts`
+  （4 用例：组件源码契约与章节顺序），基准 Vitest 75 文件 / 956 用例全部通过。
+  `web/e2e/specs/alert-detail-layout.spec.ts` 新增 2 个常规用例（小节顺序、mock 详情
+  US/CN+ASN、空国家私网提示）并在截图用例滚动到地理信息小节补充国家展示与私网提示
+  各 4 张；E2E 实测 23 个 spec / 102 passed（设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时含
+  截图用例 103 passed）。
+- **实测与门禁**：测试服务器 20.99 隔离目录实跑 `pnpm -C web lint/check/test/build` 与
+  `scripts/ci.sh web openapi e2e embed` 全部通过（lint 通过、svelte-check 0 errors / 0
+  warnings、Vitest 75 files / 956 tests、OpenAPI contract up to date、release 二进制嵌入
+  WebUI）；Playwright `--list` 默认 23 files / 102 tests（设
+  `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时 23 files / 103 tests）。
