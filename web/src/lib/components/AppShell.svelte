@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { afterNavigate, goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -8,8 +8,19 @@
 	import { authErrorMessage } from '$lib/auth/login';
 	import { logoutSession, sessionStore } from '$lib/auth/session';
 	import { isNavActive, navItems, type NavHref } from '$lib/nav';
+	import {
+		pendingCount,
+		pendingState,
+		resetForLogout,
+		setOwner,
+		setPanelOpen,
+		startPendingRuntime
+	} from '$lib/pending/queue.svelte';
 	import { parseSearchQuery } from '$lib/traffic/search';
+	import { dialogFocus } from '$lib/ui/dialog';
 	import AppFooter from './AppFooter.svelte';
+	import SaveButton from './save/SaveButton.svelte';
+	import SavePanel from './save/SavePanel.svelte';
 	import ThemeToggle from './ThemeToggle.svelte';
 
 	let { children } = $props();
@@ -17,6 +28,27 @@
 	let loggingOut = $state(false);
 	let logoutError = $state<string | null>(null);
 	let logoutErrorDetail = $state<string | null>(null);
+	let logoutConfirmOpen = $state(false);
+	let logoutBusyOpen = $state(false);
+	let stopPendingRuntime: (() => void) | null = null;
+
+	onMount(() => {
+		stopPendingRuntime = startPendingRuntime();
+	});
+
+	onDestroy(() => {
+		stopPendingRuntime?.();
+		stopPendingRuntime = null;
+	});
+
+	$effect(() => {
+		const user = $sessionStore.user;
+		if (!user || !user.username) return;
+		const owner = user.username;
+		untrack(() => {
+			if (pendingState.owner !== owner) setOwner(owner);
+		});
+	});
 	let searchInput = $state('');
 	let searchError = $state<string | null>(null);
 	let searching = $state(false);
@@ -72,6 +104,7 @@
 			closeSearch(true);
 			return;
 		}
+		setPanelOpen(false);
 		searchOpen = true;
 		searchError = null;
 		await tick();
@@ -130,6 +163,42 @@
 		viewer: '只读'
 	};
 
+	function saveBusy(): boolean {
+		return (
+			pendingState.saveState === 'saving' ||
+			pendingState.saveState === 'applying' ||
+			pendingState.saveState === 'restarting'
+		);
+	}
+
+	function requestLogout(): void {
+		if (loggingOut) return;
+		if (saveBusy() || pendingState.restartCheckInFlight) {
+			logoutBusyOpen = true;
+			return;
+		}
+		if (pendingCount() > 0) {
+			logoutConfirmOpen = true;
+			return;
+		}
+		resetForLogout();
+		void handleLogout();
+	}
+
+	function closeLogoutBusy(): void {
+		logoutBusyOpen = false;
+	}
+
+	function cancelLogoutDiscard(): void {
+		logoutConfirmOpen = false;
+	}
+
+	function confirmLogoutDiscard(): void {
+		logoutConfirmOpen = false;
+		resetForLogout();
+		void handleLogout();
+	}
+
 	async function handleLogout(): Promise<void> {
 		if (loggingOut) return;
 		loggingOut = true;
@@ -165,7 +234,7 @@
 			<a
 				href={resolve('/dashboard')}
 				aria-label="SENTINEL 总览"
-				class="flex shrink-0 items-center gap-2 rounded-none text-topbar-ink focus-visible:outline-topbar-accent"
+				class="hidden shrink-0 items-center gap-2 rounded-none text-topbar-ink focus-visible:outline-topbar-accent sm:flex"
 			>
 				<svg
 					viewBox="0 0 30 30"
@@ -260,6 +329,7 @@
 					</svg>
 				</button>
 				<ThemeToggle variant="topbar" />
+				<SaveButton />
 				{#if $sessionStore.user}
 					{#if $sessionStore.user.auth === 'anonymous'}
 						<span class="badge border-topbar-line bg-transparent text-topbar-muted">
@@ -282,7 +352,7 @@
 						<button
 							type="button"
 							class="btn btn-ghost btn-sm px-2 text-topbar-muted hover:bg-topbar-line/40 hover:text-topbar-ink focus-visible:outline-topbar-accent"
-							onclick={() => void handleLogout()}
+							onclick={requestLogout}
 							disabled={loggingOut}
 						>
 							{loggingOut ? '退出中…' : '退出登录'}
@@ -368,7 +438,77 @@
 				</form>
 			</div>
 		{/if}
+		<SavePanel />
 	</header>
+
+	{#if logoutConfirmOpen}
+		<div
+			class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+			role="alertdialog"
+			aria-modal="true"
+			aria-label="确认退出登录"
+			data-testid="logout-discard-dialog"
+			use:dialogFocus={{ onCancel: cancelLogoutDiscard }}
+		>
+			<div class="dialog-panel w-full max-w-[440px] min-w-0 p-4">
+				<h3 class="text-[15px] leading-snug font-semibold text-ink">确认退出登录</h3>
+				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+					有 {pendingCount()} 项未保存更改，退出登录后将丢弃这些更改。
+				</p>
+				<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+					<button
+						type="button"
+						class="btn btn-md btn-secondary"
+						data-testid="logout-cancel"
+						onclick={cancelLogoutDiscard}
+					>
+						取消
+					</button>
+					<button
+						type="button"
+						class="btn btn-md btn-danger-solid"
+						data-testid="logout-confirm"
+						onclick={confirmLogoutDiscard}
+					>
+						确认退出并丢弃
+					</button>
+				</div>
+			</div>
+		</div>
+	{/if}
+
+	{#if logoutBusyOpen}
+		<div
+			class="dialog-backdrop flex items-start justify-center p-4 sm:items-center"
+			role="alertdialog"
+			aria-modal="true"
+			aria-label="保存进行中"
+			data-testid="logout-busy-dialog"
+			use:dialogFocus={{ onCancel: closeLogoutBusy }}
+		>
+			<div class="dialog-panel w-full max-w-[440px] min-w-0 p-4">
+				<h3 class="text-[15px] leading-snug font-semibold text-ink">保存进行中</h3>
+				<p class="mt-2 break-words text-[13px] leading-relaxed text-ink-2">
+					保存进行中，请等待保存完成后再退出登录。关闭页面可能中断保存。
+				</p>
+				{#if pendingState.restartCheckInFlight}
+					<p class="mt-1 break-words text-[13px] leading-relaxed text-ink-2">
+						正在检查服务恢复，请稍候。
+					</p>
+				{/if}
+				<div class="mt-4 flex flex-wrap items-center justify-end gap-2">
+					<button
+						type="button"
+						class="btn btn-md btn-secondary"
+						data-testid="logout-busy-close"
+						onclick={closeLogoutBusy}
+					>
+						知道了
+					</button>
+				</div>
+			</div>
+		</div>
+	{/if}
 
 	{#if logoutError}
 		<div
