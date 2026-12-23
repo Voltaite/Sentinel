@@ -2,7 +2,12 @@
 
 本目录只包含不依赖 DOM/浏览器 API 的纯函数与静态数据，可直接用 node 环境下的 Vitest 测试。
 
-## 国家坐标表（`countries.ts`）
+## 国家坐标表（已迁移到共享模块 `web/src/lib/geo/`）
+
+国家坐标与中文名表已从 `src/lib/screen/countries.ts` 抽到共享模块
+`src/lib/geo/countries.ts`，查询函数在 `src/lib/geo/country.ts`；本目录的
+`geo.ts` 仅做转发导出以保持大屏既有 import 与测试兼容。来源、许可与人工调整说明见
+`src/lib/geo/README.md`（Natural Earth public domain）。
 
 - 来源：Natural Earth 1:10m Admin 0 Countries（`ne_10m_admin_0_countries`），
   https://github.com/nvkelso/natural-earth-vector （`geojson/ne_10m_admin_0_countries.geojson`）。

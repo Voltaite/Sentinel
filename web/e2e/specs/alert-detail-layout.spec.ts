@@ -187,6 +187,36 @@ async function mockTimeline(
 	});
 }
 
+/**
+ * Override only the single-alert detail response while keeping the real seeded
+ * row (state, related, timeline and raw endpoints stay untouched).
+ */
+async function mockDetailGeo(
+	page: Page,
+	alertId: string,
+	overrides: Record<string, unknown>
+): Promise<void> {
+	await page.route(`**/api/v1/alerts/${alertId}**`, async (route) => {
+		const request = route.request();
+		const url = new URL(request.url());
+		if (request.method() !== 'GET' || url.pathname !== `/api/v1/alerts/${alertId}`) {
+			await route.continue();
+			return;
+		}
+		const response = await route.fetch();
+		if (!response.ok()) {
+			await route.fulfill({ response });
+			return;
+		}
+		const body = (await response.json()) as Record<string, unknown>;
+		await route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ ...body, ...overrides })
+		});
+	});
+}
+
 function largeTimelinePayload(): Record<string, unknown> {
 	return {
 		alert_id: HIGH_ALERT.alertId,
@@ -348,6 +378,61 @@ test('large related groups preview three rows and expand incrementally', async (
 	await rows.filter({ hasText: RELATED_ALERT.signatureZh }).first().click();
 	const nextDrawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(nextDrawer.getByRole('heading', { name: RELATED_ALERT.signatureZh })).toBeVisible();
+});
+
+test('geo section sits between basic info and related alerts with country and ASN labels', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	const state = readState();
+	await mockDetailGeo(page, HIGH_ALERT.alertId, {
+		src_ip: '203.0.113.10',
+		dest_ip: '223.5.5.5',
+		src_country: 'US',
+		src_asn: 64500,
+		dst_country: 'CN',
+		dst_asn: 37963
+	});
+	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
+	const drawer = await openHighAlertDrawer(page, state.auth.url);
+	const geo = drawer.getByTestId('alert-geo-section');
+	await expect(geo).toBeVisible();
+	await expect(geo.getByRole('heading', { name: '地理信息' })).toBeVisible();
+
+	const basicBox = await drawer.getByRole('heading', { name: '基本信息' }).boundingBox();
+	const geoBox = await drawer.getByRole('heading', { name: '地理信息' }).boundingBox();
+	const relatedBox = await drawer.getByRole('heading', { name: '关联告警' }).boundingBox();
+	expect(basicBox && geoBox && relatedBox).toBeTruthy();
+	expect(basicBox!.y).toBeLessThan(geoBox!.y);
+	expect(geoBox!.y).toBeLessThan(relatedBox!.y);
+
+	await expect(drawer.getByTestId('alert-geo-src-ip')).toHaveText('203.0.113.10');
+	await expect(drawer.getByTestId('alert-geo-src-country')).toHaveText('美国（US）');
+	await expect(drawer.getByTestId('alert-geo-src-asn')).toHaveText('AS64500');
+	await expect(drawer.getByTestId('alert-geo-dst-ip')).toHaveText('223.5.5.5');
+	await expect(drawer.getByTestId('alert-geo-dst-country')).toHaveText('中国（CN）');
+	await expect(drawer.getByTestId('alert-geo-dst-asn')).toHaveText('AS37963');
+
+	// The collapsed extended fields no longer repeat raw country/ASN codes.
+	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
+	await expect(drawer.getByText('源国家 / ASN')).toHaveCount(0);
+	await expect(drawer.getByText('目标国家 / ASN')).toHaveCount(0);
+});
+
+test('geo section keeps the private-address hint and raw IP when the country is empty', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	const state = readState();
+	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
+	const drawer = await openHighAlertDrawer(page, state.auth.url);
+	await expect(drawer.getByTestId('alert-geo-section')).toBeVisible();
+	await expect(drawer.getByTestId('alert-geo-src-ip')).toHaveText(HIGH_ALERT.srcIp);
+	await expect(drawer.getByTestId('alert-geo-src-country')).toHaveText('内网地址，无地理归属');
+	await expect(drawer.getByTestId('alert-geo-src-asn')).toHaveText('—');
+	await expect(drawer.getByTestId('alert-geo-dst-ip')).toHaveText(HIGH_ALERT.dstIp);
+	await expect(drawer.getByTestId('alert-geo-dst-country')).toHaveText('内网地址，无地理归属');
+	await expect(drawer.getByTestId('alert-geo-dst-asn')).toHaveText('—');
 });
 
 test('drawer focus trap, Escape close and triage actions still work', async ({ page }) => {
@@ -684,6 +769,16 @@ if (SHOTS_DIR) {
 				console.log(`[alert-detail-shots] ${previewPath}`);
 				files.push(previewName);
 
+				if (viewport.width !== 720) {
+					await scrollDrawerToGeo(drawer);
+					await settleLayout(page);
+					const privateName = `alert-geo-private-${theme}-${viewport.width}x${viewport.height}.png`;
+					const privatePath = path.join(SHOTS_DIR, privateName);
+					await page.screenshot({ path: privatePath, fullPage: false });
+					console.log(`[alert-detail-shots] ${privatePath}`);
+					files.push(privateName);
+				}
+
 				const flowPanel = drawer.locator('#related-flow-panel');
 				const expand = flowPanel.getByRole('button', { name: /展开其余|再显示/ });
 				await expect(expand).toBeVisible();
@@ -703,11 +798,52 @@ if (SHOTS_DIR) {
 			}
 		}
 
+		await mockDetailGeo(page, HIGH_ALERT.alertId, {
+			src_ip: '203.0.113.10',
+			dest_ip: '223.5.5.5',
+			src_country: 'US',
+			src_asn: 64500,
+			dst_country: 'CN',
+			dst_asn: 37963
+		});
+		for (const theme of THEMES) {
+			for (const viewport of [VIEWPORTS[0], VIEWPORTS[2]]) {
+				await page.setViewportSize({ width: viewport.width, height: viewport.height });
+				await ensureTheme(page, theme);
+				await page.goto(`${state.auth.url}/alerts`);
+				await waitForAlertRow(page, HIGH_ALERT.signatureZh);
+				const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+				await expect(drawer.getByTestId('alert-geo-dst-ip')).toHaveText('223.5.5.5');
+				await expect(drawer.getByTestId('alert-geo-dst-country')).toHaveText('中国（CN）');
+				await expect(drawer.getByTestId('alert-geo-dst-asn')).toHaveText('AS37963');
+				await scrollDrawerToGeo(drawer);
+				await settleLayout(page);
+
+				const geoName = `alert-geo-${theme}-${viewport.width}x${viewport.height}.png`;
+				const geoPath = path.join(SHOTS_DIR, geoName);
+				await page.screenshot({ path: geoPath, fullPage: false });
+				console.log(`[alert-detail-shots] ${geoPath}`);
+				files.push(geoName);
+
+				await drawer.getByRole('button', { name: '关闭', exact: true }).click();
+				await expect(drawer).toHaveCount(0);
+			}
+		}
+
 		for (const name of files) {
 			const filePath = path.join(SHOTS_DIR, name);
 			expect(fs.existsSync(filePath), `screenshot ${filePath}`).toBe(true);
 			expect(fs.statSync(filePath).size, `screenshot ${filePath} size`).toBeGreaterThan(1000);
 		}
+	});
+}
+
+async function scrollDrawerToGeo(drawer: Locator): Promise<void> {
+	await drawer.getByRole('heading', { name: '地理信息' }).evaluate((element) => {
+		const scroller = element.closest('.overflow-y-auto');
+		if (!scroller) return;
+		const top = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+		scroller.scrollTop = Math.max(0, scroller.scrollTop + top - 8);
 	});
 }
 

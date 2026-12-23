@@ -2,6 +2,51 @@
 
 ## 未发布
 
+### 告警详情地理信息小节（2026-12-23）
+
+**主要变化**
+
+- 告警详情抽屉在「基本信息」与「关联告警」之间新增「地理信息」小节，语义结构为
+  `section`（`aria-labelledby`）+ `dl`/`dt`/`dd`，并列展示来源 IP 与目的 IP 的原始
+  地址对照、国家/地区中文名（ISO 3166-1 alpha-2 转中文，形如「中国（CN）」）与
+  ASN（形如「AS37963」）。
+- 国家码为空且 IP 属于私网/保留地址（IPv4 `10/8`、`172.16/12`、`192.168/16`、
+  `127/8`、`169.254/16`、`100.64/10`；IPv6 `::1`、`fe80::/10`、`fc00::/7`，兼容
+  `::ffff:` 映射）时显示「内网地址，无地理归属」；公网地址无记录，或国家码为
+  未知/占位值（如 `ZZ`、`-99`）时显示「未知」；ASN 缺失或为 0 显示「—」。空值与
+  私网不隐藏、不伪造，原始 IP 始终保留对照。
+- 移除扩展信息折叠区重复的「源国家 / ASN」「目标国家 / ASN」两行；折叠区 summary
+  文案「扩展信息与原始告警记录」保持不变。
+- 国家坐标/中文名表迁移到共享模块 `web/src/lib/geo/{countries,country}.ts`
+  （Natural Earth public domain）；`web/src/lib/screen/geo.ts` 改为转发导出，保持
+  大屏既有 import 与测试兼容；新增 `web/src/lib/alerts/geo.ts` 纯函数
+  （`isPrivateOrReservedIp`/`formatCountryLabel`/`formatAsn`）。
+- 本切片不改后端、OpenAPI 与 `schema.ts`；客户界面使用中性文案「地理信息」
+  「国家/地区」，不引入上游品牌词。
+
+**涉及模块**
+
+- 前端：`web/src/lib/components/alerts/AlertDrawer.svelte`、`web/src/lib/alerts/geo.ts`
+  （新增）、`web/src/lib/alerts/geo.test.ts`（新增）、
+  `web/src/lib/alerts/geo-contract.test.ts`（新增）、
+  `web/src/lib/geo/{countries,country,README.md}`（新增/迁移）、
+  `web/src/lib/screen/{geo.ts,README.md,geo.test.ts}`、`web/src/lib/screen/aggregate.ts`、
+  `web/src/lib/components/screen/{ScreenLiveFeed,ScreenTicker}.svelte`。
+- E2E：`web/e2e/specs/alert-detail-layout.spec.ts` 新增地理信息小节顺序、mock 详情
+  国家/ASN 展示与空国家私网提示用例；截图用例滚动到地理信息小节补充国家展示与
+  私网提示各 4 张。
+- 文档：`docs/USER.md`、`docs/THIRD_PARTY.md`、`web/DESIGN_SCIFI.md`、`web/README.md`、
+  `docs/KNOWN_ISSUES.md`、`CONTEXT.md` 与本文件。
+
+**测试与门禁**
+
+- Vitest **75 个测试文件 / 956 个用例**全部通过（新增 `alerts/geo.test.ts` 11 个
+  用例、`alerts/geo-contract.test.ts` 4 个用例）。
+- Playwright E2E **23 个 spec / 102 passed**（设 `SENTINEL_ALERT_DETAIL_SHOTS_DIR` 时
+  含截图用例 103 passed；`alert-detail-layout.spec.ts` 11 个常规用例 + 截图用例）。
+- `scripts/ci.sh web openapi e2e embed` 通过：lint 通过、svelte-check 0 errors / 0
+  warnings、OpenAPI contract up to date、embed 退出码 0。
+
 ### 全站写操作统一暂存内核与顶栏统一保存（PR4）
 
 **主要变化**

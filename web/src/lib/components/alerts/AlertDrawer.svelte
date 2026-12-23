@@ -61,6 +61,7 @@
 		timelineKindLabel,
 		triageStatusMeta
 	} from '$lib/alerts/format';
+	import { formatAsn, formatCountryLabel } from '$lib/alerts/geo';
 	import { criticalityMeta } from '$lib/assets/model';
 	import {
 		RELATED_GROUP_LIMIT,
@@ -519,8 +520,6 @@
 			value: detail.criticality ? criticalityMeta(detail.criticality).label : '—',
 			mono: false
 		},
-		{ label: '源国家 / ASN', value: `${detail.src_country || '—'} / ${detail.src_asn || '—'}`, mono: false },
-		{ label: '目标国家 / ASN', value: `${detail.dst_country || '—'} / ${detail.dst_asn || '—'}`, mono: false },
 		{ label: '抓包文件', value: pcapRefStatusLabel(detail.pcap_ref), mono: false }
 	]);
 
@@ -837,6 +836,53 @@
 					<div class="min-w-0">
 						<dt class="text-[12px] text-ink-3">协议</dt>
 						<dd class="text-[13px] text-ink-2">{protocolLabel(detail)}</dd>
+					</div>
+				</dl>
+			</section>
+
+			<!-- Geo -->
+			<section
+				class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4"
+				data-testid="alert-geo-section"
+				aria-labelledby="alert-geo-heading"
+			>
+				<h3 id="alert-geo-heading" class="text-[13px] leading-5 font-semibold text-ink">
+					地理信息
+				</h3>
+				<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+					<div class="min-w-0" data-testid="alert-geo-src">
+						<dt class="text-[12px] text-ink-3">来源 IP</dt>
+						<dd class="min-w-0 break-words text-[13px] text-ink-2">
+							<span class="num break-all" data-testid="alert-geo-src-ip">{detail.src_ip}</span>
+							<span class="mt-0.5 block text-[12px] text-ink-3">
+								国家/地区：
+								<span data-testid="alert-geo-src-country">
+									{formatCountryLabel(detail.src_country, detail.src_ip)}
+								</span>
+								<span aria-hidden="true"> · </span>
+								ASN：
+								<span class="num" data-testid="alert-geo-src-asn">
+									{formatAsn(detail.src_asn)}
+								</span>
+							</span>
+						</dd>
+					</div>
+					<div class="min-w-0" data-testid="alert-geo-dst">
+						<dt class="text-[12px] text-ink-3">目的 IP</dt>
+						<dd class="min-w-0 break-words text-[13px] text-ink-2">
+							<span class="num break-all" data-testid="alert-geo-dst-ip">{detail.dest_ip}</span>
+							<span class="mt-0.5 block text-[12px] text-ink-3">
+								国家/地区：
+								<span data-testid="alert-geo-dst-country">
+									{formatCountryLabel(detail.dst_country, detail.dest_ip)}
+								</span>
+								<span aria-hidden="true"> · </span>
+								ASN：
+								<span class="num" data-testid="alert-geo-dst-asn">
+									{formatAsn(detail.dst_asn)}
+								</span>
+							</span>
+						</dd>
 					</div>
 				</dl>
 			</section>

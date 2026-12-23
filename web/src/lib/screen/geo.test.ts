@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { COUNTRY_GEO } from './countries';
+import { COUNTRY_GEO } from '../geo/countries';
 import { countryGeo, countryNameZh } from './geo';
 
 describe('COUNTRY_GEO table', () => {
