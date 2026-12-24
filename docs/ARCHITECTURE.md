@@ -1,0 +1,634 @@
+# Sentinel 目标架构
+
+本文是 Sentinel 的权威架构说明，描述当前已落地的实现、各模块边界、关键数据流与后续演进路径。代码与本文冲突时以代码为准，并应同步修订本文；架构层面的取舍与阶段背景见 `docs/PLAN.md`，P1 的刻意取舍与已知债见 `CONTEXT.md`。
+
+## 1. 文档定位与状态口径
+
+### 1.1 状态图例
+
+全文对每项能力使用以下四类标注：
+
+| 状态 | 含义 |
+|---|---|
+| **已实现** | 代码已在当前分支落地并有对应测试/配置；文档描述即为当前行为 |
+| **进行中** | 已有明确设计并在并行开发会话中实现，但当前分支尚未包含；文中会注明本分支现状 |
+| **规划** | 方向已定但尚未进入实现，没有对应代码；不属于已承诺交付 |
+| **待定** | 仅在 `docs/PLAN.md` §16 或架构讨论中登记，尚未决定是否做、如何做 |
+
+补充约定：
+
+- 「当前分支」指本文所在仓库分支；并行开发的告警分组与大屏细节改动的合并状态以主分支最终结果为准。
+- 文中引用的文件路径均为仓库相对路径或部署后的绝对路径；部署路径（`/etc/sentinel/...`、`/var/lib/sentinel/...`）不是构建路径。
+- 本文不记录易失的测试数量或构建产物大小；验收与环境相关的已知问题以 `docs/KNOWN_ISSUES.md` 为准。
+
+### 1.2 与其它文档的关系
+
+| 文档 | 角色 |
+|---|---|
+| `docs/ARCHITECTURE.md`（本文） | 目标架构与模块边界，作为后续开发的依据 |
+| `docs/PLAN.md` | 全周期交付方案，含阶段计划与 §16 待定事项 |
+| `CONTEXT.md` | 实现取舍、数据面语义与已知债 |
+| `README.md` | 定位、快速入口与状态摘要 |
+| `docs/RUNBOOK.md` / `docs/ADMIN.md` / `docs/USER.md` | 运维、管理与使用说明 |
+| `docs/UPGRADE.md` / `docs/INSTALL.md` | 部署、升级与回滚操作 |
+| `docs/KNOWN_ISSUES.md` | 已知问题与限制 |
+
+### 1.3 维护原则
+
+- 架构变更先改本文并把状态标清楚，再改代码；代码与文档同步在同一变更中完成。
+- 新能力必须归入第 3 章的某一逻辑层，并明确它是否引入新的进程、数据库或外部依赖。
+- 规划项进入实现前，先在本文把它从「规划/待定」改为「进行中」，并写明本分支现状。
+
+## 2. 定位与原则
+
+### 2.1 项目定位
+
+Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检测与告警，不参与转发、不做阻断。README 的定位一句话是：SPAN 采集、Suricata 检测、Rust 控制面、ClickHouse 存储、WebUI 运营。
+
+项目状态：v1.0.0 定版，P1–P5 验收交付材料已备齐；UAT 真实环境执行与签字待完成，未验证项不视为通过。
+
+### 2.2 核心原则
+
+- **单机优先、单二进制**：默认部署形态是一台主机；同一个 `sentinel` 二进制同时提供 CLI 与常驻服务，并内嵌 WebUI 静态产物。
+- **逻辑分层、不盲目分布式**：架构按七层划分职责，但除 Suricata（抓包检测引擎）和 ClickHouse（列式分析数据库）外，接入、解析、富化、存储适配、API 与 WebUI 都运行在同一个 `sentinel serve` 进程的多个后台任务中，不拆成多节点服务。
+- **单一事实源**：事件面以 ClickHouse 为事实源，控制面以 SQLite 为事实源，两者不互相复制业务状态；详见 3.5 节。
+- **可解释**：告警带中文签名标签、资产与 GeoIP 富化、只读关联与时间线，便于值班人员判断。
+- **可运维**：提供 `doctor`、`sensor status`、健康检查、备份/恢复、升级/回滚脚本与演练脚本。
+- **可回滚**：规则版本可回滚；升级失败自动回滚旧二进制；设置应用失败按 rejected 回退文件、secret 与运行时状态。
+- **够用优先**：在 4C/8G 单机规模下选择依赖最少、运维面最小的方案；需求增长时按第 6 章演进。
+
+### 2.3 术语速览
+
+- **Rust workspace / crate**：Rust 的工程组织方式；workspace 是多个 crate（库或二进制包）的集合。本项目 `crates/sentinel` 是主程序，`crates/sentinel-eve` 是纯 EVE 解析模型库。
+- **Suricata**：独立运行的网络检测引擎，负责抓包、协议解析和基于规则的检测，并把事件以 EVE JSON 输出。
+- **ClickHouse**：列式分析数据库，适合大批量事件写入与按时间/维度聚合查询，本项目用作事件面存储。
+- **SQLite**：嵌入式关系数据库，单文件、无需独立服务进程，本项目用作控制面存储。
+- **SvelteKit + adapter-static**：前端框架及其静态站点适配器；构建产物是纯静态文件，由 Rust 服务内嵌并提供。
+- **systemd unit / socket activation / drop-in**：Linux 的服务管理单元、按连接触发服务的套接字激活机制，以及覆盖单元配置的附加片段。
+
+## 3. 逻辑分层与组件边界
+
+层次划分如下，括号内为总体实现状态：
+
+1. 采集/解码层（已实现）
+2. 事件接入与解析层（已实现）
+3. 检测与分析层（规则检测已实现；行为分析规划中）
+4. 融合/事件层（富化、关联、triage、抑制、审计、事件模型已实现；事件聚合进行中）
+5. 存储层（已实现）
+6. 控制/服务层（已实现）
+7. 展示层（已实现）
+
+### 3.1 采集/解码层（Suricata）—— 已实现
+
+**职责**：从 SPAN 网卡抓包、解码协议、执行 Suricata 规则并输出 EVE 事件；维护短时 PCAP 环形缓冲。
+
+**关键位置**：`deploy/suricata/suricata-af-packet.yaml.tmpl`、`deploy/suricata/suricata-af-xdp.yaml.tmpl`、`crates/sentinel/src/cli.rs`（`capture render` 与模板渲染）、`crates/sentinel/src/config.rs`、`deploy/suricata/README.md`。
+
+#### 配置渲染与抓包模式
+
+- 模板由 `sentinel capture render` 渲染到 `paths.run_dir/suricata.yaml`（默认 `/run/sentinel/suricata.yaml`），**不写** `/etc/suricata`。
+- 渲染实现（`crates/sentinel/src/cli.rs` 的 `resolve_engine`）：`capture.mode = auto`（默认）与 `af-packet` 渲染 AF_PACKET 模板；`capture.mode = af-xdp` 或显式 `--engine af-xdp` 渲染 AF_XDP 模板，不降级。配置注释仍保留「auto 优先 AF_XDP、失败回退」的旧口径（`config/sentinel.example.toml:31`、`crates/sentinel/src/config.rs:52,572`）；能力探测与失败回退的尝试只属于开发辅助脚本 `scripts/suricata-dev.sh --mode auto` 的用法。部署 README 已按当前渲染行为描述（`--engine auto` 跟随 `capture.mode`，仅 `af-xdp` 渲染 AF_XDP）。
+- Suricata 以独立 systemd 服务运行（见 3.6 节），Sentinel 进程不抓包，因此不持有抓包 capability。
+
+#### EVE 输出
+
+- `filetype: unix_stream`，`filename: {{eve_socket}}`（默认 `/run/sentinel/eve.sock`），开启 `community-id: yes`。
+- 事件类型：`alert`（含规则 metadata）、`flow`、`http`、`dns`、`tls`（extended、JA3/JA4）、`anomaly`、`stats`。
+- command socket 默认 `/var/run/suricata/suricata-command.socket`，供规则重载与规则集统计使用。
+
+#### PCAP 环形缓冲
+
+- `pcap.mode = off | alerts | all`，默认 `alerts`；旧配置键 `enabled` / `full_capture_ring` 有兼容映射。
+- ring 目录 `/var/lib/sentinel/pcap/ring`；默认 `ring_file_bytes = 128 MiB`、`ring_max_files = 32`（每个 worker）、`ring_budget_bytes = 8 GiB`（校验单文件不小于 4 MiB 且乘积不超过预算）。
+- 文件名模式 `sentinel-alert-%n-%t.pcap`。`alerts` 模式下 Suricata 只写触发告警的包（`conditional: alerts`），由 Suricata `max-files` 轮转；`all` 模式下由 Sentinel 的清理任务按预算/水位清理，保护每个 worker 最新文件及 120 秒内的文件。
+
+#### 规则源
+
+- 默认规则源由 `crates/sentinel/src/config.rs` 的 `default_rule_sources()` 定义，共四个：`et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，默认全部 `enabled = true`。
+- ThreatFox / URLhaus 需要 `auth_key`（URL 模板占位 `{auth_key}`）；缺 key 时状态为 `needs_auth_key`，跳过且不发请求、不计失败。
+- 可选 `ip-list` 源（IPsum 格式，默认不启用，最多 1 个，SID 段 `908000000..=908999999`）。
+- 本地规则与覆盖目录 `/etc/sentinel/rules/overrides`（`disable.conf` / `enable.conf` / `modify.conf` 与本地 `*.rules`，来源名 `local`，SID >= 1,000,000）。
+- 默认列表已移除 feodotracker / sslbl-ja3；`feodo-csv` 解析器保留用于兼容旧配置。
+- 每日调度总开关 `rules.enabled` 默认 `false`（`config/sentinel.example.toml`）；关闭时仅不启动每日任务，手动 `sentinel rules update` 与 API 触发的更新不受影响。`daily_at` 默认 `03:00 UTC`，抖动 300 秒，失败重试 15 分钟 / 1 小时 / 6 小时，连续 3 次失败记 error。
+- 规则源列表（含 `auth_key`）不是热配置，apply 后需重启 `sentinel serve`。
+
+#### 规则更新 9 步流水线（`crates/sentinel/src/rules/mod.rs`）
+
+1. 下载：初始 URL 在配置校验时拒绝非 HTTPS（除非显式允许）以及内嵌凭据的 userinfo / 敏感 query 参数；仅重定向目标额外拒绝回环、私有、链路本地地址。单文件 64 MiB、单源 256 MiB 限制，总超时 75 分钟。
+2. 计算并记录 SHA-256，并安全解包：解压上限 512 MiB、最多 10000 成员（未见与上游摘要/签名比对）。
+3. 解析与 SID 冲突检查。
+4. 应用覆盖项与本地规则。
+5. 合并候选集。
+6. `suricata -T -S <candidate> -l <tmplog>` 预检（`rules.check_timeout_ms` 默认 900000 ms，即 15 分钟；失败或超时不触碰线上）。
+7. 原子切换 `rules/current` 符号链接。
+8. 经 command socket 执行 `ruleset-reload-rules` 重载（单命令超时 180 秒）。
+9. 读取 `ruleset-stats` / `ruleset-failed-rules`；失败规则超阈值则回滚并重载；保留最近 `rules.max_versions`（默认 5）个版本并写 `rule_updates`。
+
+流水线约束：
+
+- 互斥：`<rules_dir>/.lock` 上 `flock`（文件锁）。
+- 预算：更新 3 小时、回滚 15 分钟；`min_rules_ratio` 默认 0.5（`--force` 跳过）。
+- `--check` 只下载、解析并输出 diff，不切换。
+- 规则状态记录：ClickHouse `rule_updates`（TTL 180 天）保存每次更新历史；`rule_sources`（ReplacingMergeTree 快照，无 TTL）保存各源当前状态，查询当前状态用 `FINAL` 或按 `ts` 取最大；SQLite `rule_sids` 保存当前生效版本的 SID 元数据。
+- 版本目录与 `current`、last_good/last_download 缓存、未验证 current 的补标等细节见 `CONTEXT.md`。
+
+#### 签名中文标签
+
+- SQLite `signature_labels`（seed / manual / import 三种来源）与 `signature_label_meta`。
+- 内置种子 `deploy/labels/signature_zh.tsv` 编译进二进制（`SEED_VERSION = 2`）；运行期每 15 秒热刷新。
+- 对 ThreatFox / SSLBL / URLhaus / Feodo / IPsum 来源的签名使用固定模板翻译。
+- CLI：`sentinel labels import|list|clear`。
+
+### 3.2 事件接入与解析层 —— 已实现
+
+**职责**：可靠接收 Suricata 的 EVE JSON 流并解析为强类型事件模型，供后续富化与入库。
+
+#### EVE socket 接入（`crates/sentinel/src/consumer.rs` 等）
+
+- Sentinel 先绑定 `/run/sentinel/eve.sock`（权限 0660，属组 `suricata.socket_group`，默认 `sentinel-capture`）；Suricata 作为客户端连接，socket 不存在时重试。同一时刻一个连接，断开后重建。
+- `ingest.accept_uids` 非空时通过 `SO_PEERCRED` 校验客户端 uid，拒绝其它 uid。
+- 逐行读取，行长上限 `ingest.eve_max_line_bytes` 默认 1 MiB（超长行排空丢弃并计数）；解析错误计数并记录前 20 条 warn。
+- 有界队列 `ingest.queue_capacity` 默认 8192。告警事件用阻塞发送（`await`）确保不丢；非告警事件用 `try_send`，队列满则丢弃并计数。
+
+#### 解析模型 crate（`crates/sentinel-eve`）
+
+- 纯解析模型库：不接触 socket、spool 或 ClickHouse，便于独立测试与复用。
+- 输出 `Alert` / `Flow` / `Dns` / `Http` / `Tls` / `Stats` / `Anomaly` / `Unknown` 类型，并保留原始 JSON 行 `raw`。
+- 对未知 `event_type`、未知字段宽容处理；坏 JSON 或缺时间戳报错；时间兼容多种 ISO-8601 形式。
+- 告警分类到 10 个 EventType：按 category > tag > MITRE tactic 顺序匹配，内置映射表加 SQLite `event_type_map` 可叠加。
+- JSONL fixture 契约位于 `fixtures/eve/*.jsonl`。
+
+### 3.3 检测与分析层
+
+#### 规则检测 —— 已实现
+
+以 Suricata 规则检测为主：上游规则源、本地规则与覆盖项经 3.1 节流水线生成规则集，Suricata 按规则产出 `alert` 事件。
+
+#### 行为分析引擎 —— 规划
+
+方向：基于 ClickHouse `flows` / `dns` 等历史数据的统计模型（隧道、心跳、挖矿、异常服务等），作为独立模块/独立阶段实现，不阻塞实时 EVE 管线。
+
+现状说明：
+
+- 当前代码**未实现任何行为模型**；这不是 `docs/PLAN.md` §16 已登记的待定项，而是本文标注的架构演进点。
+- ClickHouse `flows_1m` 表已由迁移创建（`AggregatingMergeTree`，TTL 90 天），但当前**没有写入方、也没有物化视图**，是留给数据量增长后的预聚合优化位。
+- `anomaly` EVE 事件在解析层可解析并计数，但**不落库**。
+
+### 3.4 融合/事件层
+
+#### 告警富化 —— 已实现
+
+仅对告警事件执行（`crates/sentinel/src/enrich/`）：
+
+- **资产**：最长前缀匹配；`/32`、`/128` 精确映射优先，`/0` 合法，同一 CIDR 唯一；未命中为空。资产组（asset_group）与关键级（criticality）按目的资产优先、否则源资产取值。资产 `tags` 是自由标签，目前只用于资产搜索，不参与告警富化或匹配。
+- **GeoIP**：离线 `.mmdb` 库，默认目录 `/var/lib/sentinel/geoip`（城市库 + ASN 库），输出源/目的 country、ASN、org；不读旧 `.dat`，不做在线 API 查询。更新方式为 `sentinel geoip show|reload` 或 15 秒后台刷新检测文件变化；当前无 HTTP 上传或自动下载接口。
+- **规则元数据**：从 SQLite `rule_sids` 取 `source` / `direction`。
+
+告警富化字段：`rule_source`、`rule_direction`、`src_asset`、`dst_asset`、`asset_group`、`criticality`，GeoIP 字段为 `src_country`、`src_asn`、`src_org`、`dst_country`、`dst_asn`、`dst_org`（API 告警侧为 `src_country`、`src_asn`、`dst_country`、`dst_asn`）。`pcap_ref` 列已定义但当前未填充（恒为空），告警与 PCAP 的关联见 4.3 节。
+
+#### 事件聚合 —— 进行中
+
+目标：同一事件命中多个规则库时合并为一条，并折叠重复事件。
+
+当前分支现状：本分支**尚未包含**该功能（在并行会话 `alert-grouping` 中开发）。当前已有的是：
+
+- ClickHouse writer 的 `alert_id` 幂等去重：live 批内去重，重试时按 `(sensor_id, ts)` 窗口查已有 `alert_id`。
+- 只读的告警关联查询（见下）。
+
+这两者都不是分组折叠。
+
+#### 关联告警 —— 已实现
+
+- `GET /api/v1/alerts/{alert_id}/related`：返回四组结果 `same_flow`（同流，按 `flow_id` 分组；`community_id` 仅展示，不参与分组）、`same_five_tuple`、`same_src`、`same_dst`。
+- 窗口默认 3600 秒、最大 86400 秒；每组上限 200（`RELATED_GROUP_LIMIT`）。
+- 只做分组展示，不做攻击链推断。
+- 另有 `/api/v1/alerts/{alert_id}/timeline` 与告警列表的 occurrence 聚合。
+
+#### Triage 状态 —— 已实现
+
+- SQLite `alert_state` 保存 `open` / `acknowledged` / `closed` / `false_positive`、`assignee_id` 与 `note`；ClickHouse 告警行本身不修改。
+- API：`GET/PATCH/POST /api/v1/alerts/{alert_id}/state`（PATCH 为文档化动词，POST 为兼容别名），批量 `POST /api/v1/alerts/batch-state`（最多 200 条）。
+
+#### 抑制规则 —— 已实现
+
+- 存储：SQLite `suppressions`。
+- 9 种 `match_type`：`category`、`tag`、`mitre_tactic`、`signature`、`src_ip`、`dst_ip`、`cidr`、`port`、`domain`。
+- 时间窗：`weekday_mask` + `start_minute` / `end_minute`（支持跨午夜），按 `rules.timezone`（默认 UTC）评估，非法时回退 UTC 并告警；`expires_at` 到期失效。
+- 作用范围**仅限 syslog 外发前过滤**：被抑制告警不进入 syslog 队列、不计 drop；ClickHouse 入库、告警列表、总览与 SSE 均不受影响，列表也不标注 suppressed。外发过滤不读取 triage 状态，抑制判定不受 ack/closed 影响。
+- 规则变更 15 秒刷新。
+
+#### 审计 —— 已实现
+
+- SQLite 追加写表 `audit_log`（append-only）。
+- 记录：登录成功/失败/限流、登出、token 操作、用户管理、各写操作（告警状态、pcap 下载、规则更新/回滚、设置修改、NTP 应用/重同步、抑制增删等）。
+- `details` 为 JSON，统一脱敏并限制 2048 字节（超限存 `{"truncated":true}`）。
+- 查询接口 `GET /api/v1/audit` 仅 admin 可用。
+
+#### 事件模型（ClickHouse）—— 已实现
+
+共 10 张表，迁移位于 `crates/sentinel/migrations/clickhouse/`（`0001_schema`、`0002_alert_criticality`、`0003_rule_sources_snapshot`）：
+
+| 表 | 用途 | TTL |
+|---|---|---|
+| `alerts` | 告警 | 180 天 |
+| `flows` | 流记录 | 14 天 |
+| `flows_1m` | 分钟级流预聚合（当前无写入方） | 90 天 |
+| `dns` | DNS 事件 | 90 天 |
+| `tls` | TLS 事件 | 90 天 |
+| `http` | HTTP 事件 | 90 天 |
+| `pcap` | PCAP 取证元数据 | 90 天 |
+| `sensor_stats` | 传感器统计（EVE `stats`） | 7 天 |
+| `rule_updates` | 规则更新历史 | 180 天 |
+| `rule_sources` | 规则源当前快照（无 TTL） | 无 |
+
+- 已应用的迁移记录在 `<database>.schema_migrations`，迁移过程带跨进程迁移锁。
+- `anomaly` 与 `unknown` 类型不落库，仅计数。
+
+### 3.5 存储层 —— 已实现
+
+**分工**：ClickHouse 是事件面的唯一事实源，SQLite 是控制面的唯一事实源；不引入第二数据库，也不复制「独立探针 + 分析节点文档库 + 中心关系库」的多库形态。
+
+#### ClickHouse（事件面）
+
+- 表清单见 3.4 节；默认连接 `storage.clickhouse.url = http://127.0.0.1:8123`、database `sentinel`、user `default`、password 可配（可替换为外部或独立实例，密码可通过设置存为 active secret）。
+- 批量写入：`flush_interval_ms` 默认 1000 ms、`flush_max_rows` 默认 10000；写入失败落 spool 并退避重放。
+- spool：目录 `/var/lib/sentinel/spool`，`spool_max_bytes` 默认 2 GiB、`spool_max_files` 默认 20000、`operation_timeout_ms` 默认 10000 ms。
+
+#### SQLite（控制面）
+
+- 默认路径 `/var/lib/sentinel/sentinel.db`；迁移内嵌于二进制，位于 `crates/sentinel/migrations/sqlite/`（`0001`–`0007`，由 sqlx `_sqlx_migrations` 跟踪）。
+- 表包括：`users`、`sessions`、`api_tokens`、`config_versions`、`settings_desired`、`assets`、`asset_networks`、`alert_state`、`suppressions`、`event_type_map`、`rule_sids`、`signature_labels`、`signature_label_meta`、`audit_log`、`geoip_files`。
+- 早期迁移里保留的 `rule_sources` 表定义仅作兼容，运行时规则源快照实际在 ClickHouse `rule_sources`，不要据此误判数据位置。
+
+#### 文件系统
+
+| 路径 | 内容 |
+|---|---|
+| `/etc/sentinel/sentinel.toml` | 主配置（0640 `root:sentinel-capture`） |
+| `/etc/sentinel/rules/overrides/` | 规则覆盖与本地规则 |
+| `/var/lib/sentinel/pcap/`、`.../pcap/ring/`、`.../pcap/flows/` | 取证 PCAP、环形缓冲、按流提取的 PCAP |
+| `/var/lib/sentinel/geoip/` | GeoIP `.mmdb` 库 |
+| `/var/lib/sentinel/rules/` | 规则版本目录、`current` 符号链接与源缓存（默认 `rules.rules_dir`） |
+| `/var/lib/sentinel/upgrade/` | 升级状态、备份与旧二进制 |
+| `/var/lib/sentinel/generated/` | 生成文件：`rules-include.yaml`、`retention-policy.json`、`syslog.json`、`sentinel.toml` |
+| `/var/lib/sentinel/secrets/` | active/pending secret 文件（0700/0600） |
+| `/var/lib/sentinel/spool/` | ClickHouse 写入失败时的 spool |
+| `/var/lib/sentinel/sentinel.db` | 控制面 SQLite |
+| `/var/log/sentinel/` | Suricata 日志（`<log_dir>/suricata-log/suricata.log`）；Sentinel 自身结构化日志走 stderr → journald，不写该目录 |
+| `/run/sentinel/` | `eve.sock`、`suricata.yaml`（运行时临时目录） |
+
+#### 设置状态历史
+
+- `config_versions` 保留 `applied` / `superseded` / `rejected` 内部快照，供 `serve` 重启恢复、备份导出、apply diff、漂移校验与 CLI 使用；`settings_desired` 保留期望态。
+- 设置页与 API 已移除版本历史、草稿、回滚概念：界面只有「保存队列 → PATCH → apply → 按需重启」。不要把快照机制描述成用户可操作的版本管理。
+
+### 3.6 控制/服务层 —— 已实现
+
+**职责**：配置应用、规则调度、系统操作、升级/回滚/备份、可观测性与 HTTP API。
+
+#### CLI 子命令（`crates/sentinel/src/cli.rs`）
+
+`serve`、`doctor`、`migrate`、`schema status`、`backup create|verify|restore`、`pcap replay`、`capture render`、`config check|export`、`openapi`、`asset list|add|remove|net-add|net-remove`、`geoip show|reload`、`labels import|list|clear`、`rules update|status|rollback|list-sources`、`sensor status`、`user add|list|passwd|reset|disable|token create|list|delete`。
+
+**注意**：CLI 没有顶层 `upgrade` / `rollback` 子命令；升级与回滚由部署脚本负责（见 5.3 节）。
+
+#### systemd 单元（`deploy/systemd/`）
+
+- `sentinel.service`：`Type=simple`，`User=sentinel`、`Group=sentinel-capture`，`ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml`；`RuntimeDirectory=sentinel`（0750，`Preserve=yes`，跨重启保留 `/run/sentinel`）；加固项 `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、空 `CapabilityBoundingSet`、`ReadWritePaths=/var/lib/sentinel /var/log/sentinel /run/sentinel`；`LimitNOFILE=65536`、`CPUWeight=100`、无 `MemoryMax`。
+- `sentinel-control.socket`：监听 `/run/sentinel-control/control.sock`，socket 激活，`SocketUser=sentinel`、`SocketGroup=sentinel-capture`、`SocketMode=0600`。
+- `sentinel-control@.service`：按连接启动的 root oneshot helper（`/usr/lib/sentinel/scripts/service-control-helper.py`），`TimeoutStartSec=1800`。
+- drop-in `suricata.service.d/sentinel.conf`：`MemoryMax=2G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`。
+- drop-in `clickhouse-server.service.d/sentinel.conf`：`MemoryMax=5G`、`CPUWeight=100`。
+
+#### 权限分离
+
+- `sentinel` 进程以非 root、无 capability 运行，不能直接调用 `systemctl`。
+- 需要特权动作时经 control socket 交给 root helper；helper 按固定命令逐字匹配、不拼接 shell：`guard-upgrade`、`restart-sentinel`（固定 `systemctl restart sentinel.service`，延迟 2 秒）、`reload-suricata`（固定 `systemctl reload suricata.service`）、`ntp-status`、`apply-ntp`、`ntp-resync`；helper 使用 `flock` 与安全文件操作。
+- 手动重载 API `POST /api/v1/system/suricata/reload` 优先走 command socket，仅探测或连接失败时回退 helper；一旦连接建立，超时/拒绝/协议错误直接失败。规则更新流水线不经过 helper：command socket 文件不存在（`NotFound`）时安装为未验证版本（`verified=false`）并告警，等待下次启动或校验时补校验生效；其他连接错误（权限不足、超时等）按更新失败回滚。
+- 相关 API：`POST /api/v1/system/restart`、`POST /api/v1/system/suricata/reload`、`GET /api/v1/system/operations/{id}`。
+
+#### 配置保存与应用流程
+
+1. 浏览器把修改放入内存待保存队列（刷新丢失）。
+2. 顶栏保存触发 `PATCH /api/v1/settings`：校验、写 pending secret、更新 `settings_desired` 单行。
+3. `POST /api/v1/settings/apply`：
+   - 拒绝修改 bootstrap-only 键：`server.bind`/`web_root`、`paths.*`、`storage.sqlite.path`、`suricata.*`、`doctor`。
+   - 原子替换生成文件并记录 SHA-256；提交 active secret。
+   - 热变更 syslog、PCAP 策略；NTP 经 helper 下发。
+   - SQLite 事务：旧 applied 置 superseded、插入新 `config_versions`、更新 desired。
+   - 失败记 rejected 并回滚文件、secret 与运行时状态；返回是否需要重启。
+4. 前端在需要重启时调用 `POST /api/v1/system/restart`。
+
+热生效与需重启项：syslog 部分、PCAP 策略部分热生效；`rules.sources`（含 `auth_key`）等需重启。设置页 6 个标签：配置编辑、时间同步、导入导出、用户、审计日志、API 令牌。
+
+#### NTP 与主机时间同步
+
+- 配置 `[ntp] enabled = true`，默认服务器 `ntp.aliyun.com`、`ntp.tencent.com`、`cn.pool.ntp.org`、`time.cloudflare.com`，最多 8 个。
+- 仅支持 chrony 与 systemd-timesyncd；优先级：chrony active > timesyncd active > 已安装 chrony > 已安装 timesyncd；不支持 ntpd/ntpsec。
+- 安装脚本只创建空目录，不写 NTP 配置；首次「下发配置到主机」或 apply 时由 helper 写 `/etc/systemd/timesyncd.conf.d/sentinel.conf` 或 `/etc/chrony/sources.d/sentinel.sources` 并启停/重载，失败时恢复。
+- API：`GET /api/v1/system/ntp/status`、`POST /api/v1/system/ntp/apply`、`POST /api/v1/system/ntp/resync`。
+- 已知窗口：主机 NTP 已下发但 SQLite 提交前崩溃或被重启时，主机 NTP 可能与生效配置不一致。
+
+#### 升级 / 回滚 / 备份
+
+- `scripts/upgrade.sh`：只操作 `sentinel.service`，不碰 Suricata 与 ClickHouse；默认 state-dir `/var/lib/sentinel/upgrade`，备份在 `state-dir/backups`，旧二进制在 `previous/<ts>`，指针为 `previous/latest.json`。流程：预检健康 → 严格备份 → 保存旧二进制 → 原子替换 → 显式迁移 → 启动/健康/doctor/数据核对 → 失败自动回滚旧二进制；支持 `--include-pcap`、ClickHouse 路径参数、`--no-auto-rollback` 等。
+- `scripts/rollback.sh`：默认只回滚二进制到 `previous/latest.json` 指向的上一个版本，保留配置、规则、SQLite 与 ClickHouse 数据；若存在新 schema 迁移则拒绝纯二进制回滚，需要 `--force-schema`；破坏性迁移用 `--restore-backup BUNDLE --force`。
+- `scripts/backup.sh`：等价于 `sentinel backup create` + `verify`。备份内容含 manifest、脱敏 config、active secrets、SQLite `VACUUM INTO` 快照、ClickHouse `BACKUP ... File`，可选 `--include-pcap` 备份 flows（ring 不备份）；默认严格一致性校验，并发写入需显式 `--allow-concurrent-writes`。
+- `scripts/restore.sh`：先 `verify` 再调用 `restore`；脚本不自动追加 `--force`，目标非空时需显式传入 `--force`。
+- 旧备份与旧 `previous/<timestamp>` 没有自动清理策略，也无保留上限；脚本不清理，由运维按保留策略手工清理并关注磁盘占用。
+
+#### 可观测性
+
+- `GET /api/v1/health` 公开：返回 ok/degraded、version、clickhouse、schema_ready、`uptime_seconds`；ClickHouse 不可达或必需表缺失时返回 503。
+- `GET /api/v1/sensor` 需认证：汇总采集、入库、spool、存储、PCAP、规则、告警与磁盘等状态；其中 `memcap` 当前为 not_collected、`clickhouse_parts` 恒为 0、`bandwidth_bps` 恒为 null，属于未采集字段。
+- `sentinel doctor`：8 项检查（kernel、interfaces、capture、suricata、clickhouse、disk、permissions、paths），可由 `[doctor.checks]` 配置；支持 `--json`，fail 时退出码 1。
+- 日志：Sentinel 写 stderr 到 journald，`SENTINEL_LOG` 优先于 `RUST_LOG`，默认 `info`；Suricata 自身写 `<log_dir>/suricata-log/suricata.log`。
+- 规则统计与 failed rules 可从 ClickHouse `rule_updates` / `rule_sources` 与 Suricata command socket 读取；`sensor_stats` TTL 7 天。
+- 演练与验收脚本：`backup-drill`、`upgrade-drill`、`fault-drill`、`soak`、`perf-smoke`、`uat-smoke`。
+
+### 3.7 展示层 —— 已实现
+
+#### 前端构建与内嵌
+
+- SvelteKit + `adapter-static`（`prerender = true`，fallback `200.html`）。
+- `web/build/` 构建产物由 `crates/sentinel/build.rs` 复制到 `$OUT_DIR/web`，经 `rust_embed` 嵌入单二进制。
+- 运行时优先使用磁盘 `server.web_root`，否则使用内嵌资源；两者都没有时静态路由返回 503。
+
+#### 页面清单（以 `web/src/routes` 为准）
+
+- `/dashboard` 总览
+- `/alerts` 告警处置
+- `/flows` 流量
+- `/events` 事件（DNS/TLS/HTTP）
+- `/rules` 规则管理（概览与更新、有效性、版本历史）
+- `/assets` 资产管理
+- `/sensor` 传感器状态
+- `/settings` 系统设置（6 个标签）
+- `/screen` 安全态势大屏
+- `/about` 关于与许可
+- `/login` 登录
+
+主导航 8 项：总览、告警处置、流量、事件、规则、资产、传感器、设置。
+
+界面与 CLI 的人类可读时间统一北京时间（UTC+8，固定 `Asia/Shanghai`，格式 `YYYY-MM-DD HH:mm:ss`）；API / JSON / URL 使用 UTC RFC 3339。客户端界面文案使用功能化中文名，不向用户展示上游规则源品牌名；`/about` 与页脚展示许可署名。
+
+#### API 与契约
+
+- REST API 前缀 `/api/v1`。
+- SSE：`GET /api/v1/stream/alerts`（`text/event-stream`，事件 `alert` / `lag`，支持 `Last-Event-ID`）；当前实现每 2 秒轮询 ClickHouse 并扇出，代码注释预留后续改为 writer 钩子。
+- OpenAPI 由 utoipa 生成，仓库契约 `docs/openapi.json`（`sentinel openapi --output docs/openapi.json`）；前端类型 `web/src/lib/api/schema.ts` 由 `pnpm -C web gen:api` 从 openapi.json 生成；`scripts/openapi-check.sh` 校验两者一致。
+- 主要资源：alerts、flows、events/{event_type}、dashboard、overview、rules、assets、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。
+
+#### 认证、授权与安全
+
+- RBAC 角色 `viewer < analyst < admin`：viewer 只读；analyst 可改告警状态、批量状态与抑制规则；admin 可做其余操作，包括用户、设置、审计、系统操作与 NTP。`/api/v1/audit*`、`/settings*`、`/users*`、`/system/operations*`、`/system/ntp/*` 仅 admin。
+- API token：Bearer 前缀 `snl_...`，带 `read` / `write` scope；read 令牌权限上限为 viewer；只存哈希，支持过期。
+- 密码使用 Argon2id 哈希。
+- 会话只存哈希，使用 HttpOnly、SameSite=Lax cookie（Secure 可配）；Cookie 认证的非 GET 请求需 `X-CSRF-Token`（由 session secret 派生，Bearer 认证豁免）；登录按 `(username, client_ip)` 限流；仅 `trusted_proxies` 中的代理才信任 `X-Forwarded-For`。
+- `auth.require_auth = false` 时匿名按 admin 处理并在启动时告警（开放模式，仅建议受控环境使用）。
+- 响应安全头：CSP（当前 script/style 仍允许 `unsafe-inline`，作为已知折中）、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`；静态文件访问防路径穿越。
+
+## 4. 关键数据流
+
+### 4.1 采集 → 解析 → 富化/入库 → 查询/SSE 展示
+
+```
+Suricata（SPAN 抓包，模板渲染的 suricata.yaml）
+   │  EVE JSON，unix_stream
+   ▼
+/run/sentinel/eve.sock（0660，属组 sentinel-capture）
+   │  consumer 逐行读取；有界队列 8192
+   │    - alert：阻塞 await，不丢
+   │    - 其它：try_send，满则丢并计数
+   ▼
+sentinel-eve 解析（Alert/Flow/Dns/Http/Tls/Stats/Anomaly/Unknown，保留 raw）
+   │
+   ├─ alert → 富化（资产最长前缀、GeoIP mmdb、规则元数据 rule_sids）
+   ├─ stats → sensor_stats
+   └─ 其它 → 映射事件表
+   ▼
+ClickHouse writer（批写：1s / 10000 行；失败落 spool，退避重放）
+   ▼
+ClickHouse（alerts / flows / dns / tls / http / pcap / sensor_stats / …）
+   ▼
+API 查询 / SSE（2s 轮询）/ WebUI
+```
+
+### 4.2 配置、规则更新、应用与重启
+
+```
+上游规则源（HTTPS） / 本地 overrides
+   ▼
+规则更新 9 步流水线（下载→安全解包→解析/冲突检查→覆盖与本地规则→合并→
+suricata -T→切换 rules/current→command socket reload→stats 校验/回滚）
+   │  失败/超阈值回滚并重载，写 rule_updates / rule_sources
+   ▼
+Suricata 生效规则集
+
+设置页：保存队列 → PATCH /api/v1/settings（写 pending secret + settings_desired）
+   ▼
+POST /api/v1/settings/apply（生成文件原子替换、提交 active secret、
+热变更 syslog/PCAP、NTP 经 helper 下发、记 config_versions）
+   │  needs_restart
+   ▼
+POST /api/v1/system/restart → control socket → root helper 重启 sentinel.service
+```
+
+### 4.3 告警 PCAP 取证 ring
+
+```
+Suricata pcap-log ring（/var/lib/sentinel/pcap/ring，alerts 条件写或 all 写）
+   │  告警入库成功后投递 ExtractQueue（容量 1024，满则跳过并计数）
+   ▼
+单 worker 扫描 ring，按双向五元组与时间窗口提取
+   ▼
+zstd 压缩文件 <flows_dir>/YYYY/MM/DD/<flow_id>.pcap.zst
+   ▼
+ClickHouse pcap 元数据入库（含 sensor_id、flow_id、ts、路径、大小、哈希等）
+   ▼
+API 查询与下载（记审计）；告警与 PCAP 通过 (sensor_id, flow_id, ts) 查 pcap 表关联
+```
+
+当前 `alerts.pcap_ref` 恒空、未回填（提取发生在告警插入之后，writer 只 INSERT 不 UPDATE）；关联在查询时按 `(sensor_id, flow_id, ts)` 查询 `pcap` 表完成。
+
+留存：flows 90 天 / 100 GiB / 磁盘水位 80%；ring 在 `all` 模式下由 Sentinel 按 8 GiB 预算、90 天与水位清理，并保护最新文件。
+
+### 4.4 syslog 外发
+
+```
+ClickHouse live 插入成功
+   ▼
+抑制过滤（9 维度 + 时间窗，仅外发前）
+   ▼
+有界队列 4096（满则计 drop）
+   ▼
+RFC 5424 over TLS / TCP / UDP（默认 127.0.0.1:6514，facility local0，
+alert_url_template 生成告警链接）
+```
+
+语义：at-most-once；spool 重放与重试不转发；仅 live 成功路径转发。
+
+### 4.5 时钟与 NTP
+
+- UI 固定展示北京时间（`Asia/Shanghai`，由服务端/前端格式化）。
+- 主机时间同步：设置页或 API → helper（`ntp-status` / `apply-ntp` / `ntp-resync`）→ 写 timesyncd 或 chrony drop-in 并启停/重载。
+
+## 5. 部署形态与规格
+
+### 5.1 当前部署形态
+
+- 单台 4C/8G 主机运行 Suricata、`sentinel.service` 与单机 ClickHouse（默认 `127.0.0.1:8123`，database `sentinel`）。
+- ClickHouse 可替换为外部/独立实例（修改 url、database、user、password）；仓库不编排 ClickHouse 与 Suricata 的容器，仅提供可选的 Sentinel 容器打包。
+- 仓库 systemd drop-in 给出了 ClickHouse 的 `MemoryMax=5G`；若 ClickHouse 以 Docker 运行，则以容器自身资源限制为准，仓库不强制该限制。
+
+### 5.2 用户、目录与权限
+
+- 用户 `sentinel`（nologin）；组 `sentinel-capture` 供 Sentinel 与 Suricata 共享 EVE socket 与 ring。
+- 目录权限：
+  - `/etc/sentinel`：0750 `root:sentinel-capture`
+  - `/var/lib/sentinel`：0750 `sentinel:sentinel`
+  - `/var/lib/sentinel/upgrade`：0700 `root:root`
+  - `/var/lib/sentinel/pcap`：0750；`pcap/ring`：0770
+  - `/var/log/sentinel`：0750
+  - `/run/sentinel`：0750 `sentinel:sentinel-capture`
+  - config `/etc/sentinel/sentinel.toml`：0640 `root:sentinel-capture`
+  - PCAP flows 目录：0700，属主 sentinel；`sentinel-capture` 组不可读，离线取证需 sentinel 或 root 权限。
+- 安装路径：二进制 `/usr/bin/sentinel`，脚本 `/usr/lib/sentinel/scripts`，模板 `/usr/share/sentinel/{rules,suricata}`，文档 `/usr/share/doc/sentinel`。
+
+### 5.3 升级、回滚与备份
+
+见 3.6 节：`scripts/upgrade.sh`、`scripts/rollback.sh`、`scripts/backup.sh`、`scripts/restore.sh`。要点：升级仅操作 `sentinel.service`；失败自动回滚旧二进制；回滚默认保留数据与配置；schema 迁移阻止纯二进制回滚；备份默认严格一致性校验。
+
+### 5.4 留存与磁盘预算
+
+| 对象 | 保留/预算 |
+|---|---|
+| ClickHouse 各事件表 | 按 3.4 节 TTL（alerts 180d、flows 14d、dns/tls/http/pcap/flows_1m 90d、sensor_stats 7d、rule_updates 180d、rule_sources 无 TTL） |
+| 规则版本 | 最近 `rules.max_versions` 默认 5 个 |
+| PCAP flows | 90 天 / 100 GiB / 磁盘 80% 水位 |
+| PCAP ring（Suricata 自身） | `max-files` 是每 worker 上限：每 worker 32 × 128 MiB = 4 GiB；`capture.threads` 默认 2，共约 8 GiB，与 `pcap.ring_budget_bytes` 默认 8 GiB 一致 |
+| PCAP ring（all 模式清理） | 预算 8 GiB / 90 天 / 水位，保护每个 worker 最新与 120 秒内文件 |
+| spool | 2 GiB / 20000 文件 |
+| 升级 `previous/` 与 `backups/` | 无自动清理、无保留上限；由运维按保留策略手工清理并关注磁盘占用 |
+
+### 5.5 资源预算
+
+- Suricata：`MemoryMax=2G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`（systemd drop-in）。
+- ClickHouse：`MemoryMax=5G`、`CPUWeight=100`（systemd drop-in；Docker 部署以容器限制为准）。
+- Sentinel：无 `MemoryMax`，`CPUWeight=100`、`LimitNOFILE=65536`。
+
+## 6. 演进路径与扩展点
+
+### 6.1 状态总表
+
+| 能力 | 状态 | 备注 |
+|---|---|---|
+| 单传感器完整链路（采集→解析→富化→入库→API/WebUI） | 已实现 | — |
+| 规则更新（9 步流水线）、预检、自动回滚、版本保留 | 已实现 | — |
+| 中文签名标签（种子 + 覆盖 + 热刷新） | 已实现 | — |
+| 告警富化（资产、GeoIP、规则元数据） | 已实现 | 资产 tags 仅搜索 |
+| 只读关联告警与时间线 | 已实现 | 不做攻击链推断 |
+| Triage 状态 | 已实现 | — |
+| 抑制规则 | 已实现 | 仅 syslog 外发前过滤 |
+| 审计日志 | 已实现 | 仅 admin 可查 |
+| syslog 外发 | 已实现 | at-most-once |
+| PCAP 取证提取 | 已实现 | 受留存/预算约束 |
+| 资产手工维护 | 已实现 | 不做自动发现 |
+| 设置/应用/重启流程 | 已实现 | 无版本/草稿/回滚 UI |
+| NTP 集成 | 已实现 | chrony / timesyncd |
+| 升级/回滚/备份/恢复脚本 | 已实现 | — |
+| WebUI 页面与大屏 | 已实现 | 大屏细节有并行会话改动 |
+| 深色主题 | 已实现 | `docs/PLAN.md` §16 已更新 |
+| 事件聚合/告警分组 | 进行中 | 并行会话开发，本分支尚未包含；当前仅有 `alert_id` 幂等去重与只读关联查询 |
+| 大屏时钟与总览控件细节 | 进行中 | 并行会话；本分支已有北京时间时钟、总览「大屏展示」入口/时间窗口/自动 60s，后续变更不在此冻结 |
+| 行为分析引擎 | 规划 | 基于 ClickHouse flows/dns 的统计模型，独立模块/阶段，不阻塞实时 EVE 管线；当前无行为模型代码 |
+| 被动资产测绘/追踪清单 | 待定 | 当前资产手动维护；`docs/PLAN.md` 明确不做自动发现 |
+| 威胁情报查询/匹配 | 待定 | 当前仅规则源与中文标签 |
+| 文件提取 | 待定 | 当前不做 |
+| 多传感器中心化管理 | 待定（PLAN §16） | 见 6.3 节方向说明，协议选型仍待评估 |
+| Sentinel 自身许可证 | 待定（PLAN §16） | 默认建议 Apache-2.0；仓库 `LICENSE` 当前为 Apache-2.0 |
+| 备份目标（本地磁盘 / NAS / S3） | 待定（PLAN §16） | 当前为本地备份包 |
+| OIDC/SSO | 待定（PLAN §16） | 当前本地认证 |
+| 资产 CSV 批量导入 | 待定（PLAN §16） | 当前仅手工维护与 CLI |
+| ClickHouse 高可用 | 待定（PLAN §16） | 当前单实例 |
+| 自动攻击链判定 | 待定（PLAN §16） | 当前只做关联分组 |
+
+### 6.2 近期演进点说明
+
+- **事件聚合（进行中）**：在融合层实现同事件多规则库合并与重复事件折叠，减少同一攻击被多个规则同时命中的告警噪声。本分支未包含，上线前当前去重/关联语义不变。
+- **行为分析引擎（规划）**：利用 ClickHouse 中的历史流与 DNS 数据做隧道、心跳、挖矿、异常服务等统计检测，作为独立模块/阶段接入，不阻塞实时 EVE 管线。`flows_1m` 已预留为后续预聚合优化位；当前无写入方/物化视图，`anomaly` EVE 可解析计数但不落库。
+
+### 6.3 多传感器方向（待定，仅方向）
+
+- 方向：传感器节点只做采集与规则执行，事件送往中心节点融合；协议选型可评估复用现有 EVE JSON 契约，而不是另引入 NetFlow v9。
+- 现状：仅为方向，未定实现；当前架构保持单机，不做多组件分布式与 HA。
+
+### 6.4 明确不做
+
+- IPS / 主动阻断，以及路由、桥接、NAT。
+- 沙箱。
+- 流量解密或 TLS 解密。
+- 全流量原始存储（ring 只是短时缓冲，取证按需提取并受留存/预算约束）。
+- 当前不做多组件分布式与 HA（ClickHouse HA 也待定）。
+- 不做 webhook / 邮件 / IM 外发。
+- 不做在线 GeoIP API。
+- 不做自动资产发现。
+- 不做定时报表 / PDF。
+- 本地认证之外的 OIDC/SSO 属待定，不在当前范围。
+
+## 7. 质量属性与约束
+
+### 7.1 背压与数据可靠性
+
+- EVE 入口有界队列 8192；告警阻塞发送不丢，非告警满则丢弃并计数。Suricata 侧在 socket 背压/断开时丢弃的事件只在 Suricata 自身日志中体现，Sentinel 无法计数。
+- Writer 批写间隔 1 秒或 10000 行；失败落入 spool（2 GiB / 20000 文件；文件权限 0700/0600、原子写、坏文件以 `.bad` 保留）。
+- spool 满时先丢弃最旧且不含告警行的 spool 文件；仍放不下时先丢本批非告警，告警无法 spool 时 writer 停止读队列，反压到消费者与 Suricata。正常运行时告警不丢弃；shutdown 或写入器停止等异常路径可能丢失内存中未落盘数据，但会记录日志。
+- 告警重放幂等去重（按 `(sensor_id, ts)` 窗口）；非告警至少一次。spool 恢复先 live 后 replay。
+- `SIGKILL` 可能丢失内存中尚未 spool 或未提交的数据；syslog 只在 live 插入成功路径转发。
+
+### 7.2 规则与升级资源约束
+
+- `suricata -T` 超时 900 秒；规则更新预算 3 小时、回滚预算 15 分钟；reload 单命令 180 秒；helper `TimeoutStartSec=1800`。
+- Suricata `MemoryMax=2G`（systemd drop-in）。
+- 规则更新持 `flock` 独占；`min_rules_ratio` 默认 0.5 防止规则源异常缩水；`--force` 为显式逃生口。
+
+### 7.3 配置漂移与重启语义
+
+- 生成文件：`<run_dir>/suricata.yaml`、`<data_dir>/generated/*`。
+- `serve` 启动时以 applied 快照 / `config_versions` 覆盖 TOML，并由 secrets 覆盖；磁盘文件被手改或丢失会形成漂移，UI 可「重新生成配置文件」（regenerate）。
+- 生成文件不进入备份，恢复后需重新生成。
+- `/run` 为 tmpfs；`RuntimeDirectory=sentinel` + `Preserve=yes` 让 `/run/sentinel` 跨服务重启保留。进程内状态（登录限流、规则任务、操作记录、浏览器内存待保存队列）在重启后丢失。
+- PCAP 策略及部分配置在 apply 后标记需要重启。
+- 已知限制：applied 回退没有字段标明来源（文件 vs applied 快照）；NTP 存在「主机已下发但 SQLite 未提交」的崩溃窗口；告警行 `pcap_ref` 未回填（恒空），告警与 PCAP 通过 `pcap` 表按 `(sensor_id, flow_id, ts)` 关联。
+
+### 7.4 安全边界
+
+- Settings secrets 写入时脱敏：GET 只返回 `***` 或 configured 标记；PATCH 中 `***` 保持原值、空值清除。
+- secret 文件位于 `<data_dir>/secrets/{active,pending}`，目录 0700、文件 0600；不写入 SQLite、日志、审计或 TOML 导出。
+- 配置 Debug 输出脱敏 URL userinfo 与 password；CLI 报错脱敏；审计 details 脱敏并限 2048 字节。
+- root helper 仅接受固定命令，不拼 shell；control socket 0600 且由 socket 激活，helper 使用 `flock`。
+- 已知折中/限制：CSP 的 script/style 仍允许 `unsafe-inline`；`/api/v1/alerts`（含 timeseries）与 `/api/v1/dashboard` 的 `q` 参数被接受但忽略（未实现全文检索），assets 与 rules/effectiveness 的 `q` 可用，顶部统一检索走 flows/events 字段参数；系统 keyring / systemd `LoadCredential` 主存储尚未落地（当前以 active secret 文件为主，`$CREDENTIALS_DIRECTORY` 仅作只读回退），属于已知演进点。
+
+### 7.5 升级回滚与可观测
+
+- `health` 在 ClickHouse 不可用或关键表缺失时返回 503 degraded；`doctor` 8 项检查；`sensor status` 覆盖采集/入库/spool/存储/PCAP/规则/告警/磁盘（其中 `memcap`、`clickhouse_parts`、`bandwidth_bps` 为未采集项）。
+- 日志经由 stderr 进 journald（`SENTINEL_LOG` / `RUST_LOG`，默认 `info`），Suricata 日志在 `<log_dir>/suricata-log/suricata.log`。
+- 规则、传感器统计与演练证据：`rule_updates`、`rule_sources`、`sensor_stats`、`backup-drill` / `upgrade-drill` / `fault-drill` / `soak` / `perf-smoke` / `uat-smoke` 脚本。
+- UAT 验收与已知问题入口：`docs/UAT.md`、`docs/UAT_EVIDENCE.md`、`docs/KNOWN_ISSUES.md`。
+
+## 8. 附录：与流影架构对比
+
+本附录基于团队此前对比所依据的公开资料描述，用于说明取舍方向，不代表 Sentinel 已实现对应能力，也不构成已定实现。
+
+**借鉴的分层意识**：流影用 probe / analyser / server / vis 四层四组件划分职责；Sentinel 对应为第 3 章的七层逻辑边界，但同一进程内实现大部分层次，不要求每个逻辑层对应独立进程或主机。
+
+**借鉴的模型化思路**：流影的分析模型化思路对应 Sentinel 规划中的行为分析引擎（独立模块/阶段，基于 ClickHouse 现有数据）。
+
+**借鉴的中心融合思路**：对应当前只读关联查询与进行中的事件聚合；多传感器中心融合仅保留方向（6.3 节）。
+
+**不照搬的部分**：不采用「独立探针 nprobe + NetFlow v9 + 每分析节点 MongoDB + 中心 MySQL」的重形态。原因：
+
+- 当前 4C/8G 单机规模下，单二进制加 ClickHouse / SQLite 两个事实源已够用，运维面小且可回滚。
+- 多传感器与行为分析优先沿用现有 EVE JSON 与 ClickHouse 契约演进；协议选型（复用 EVE 还是 NetFlow）保留为待定评估项。
+
+这些是方向与理由，不是已定实现。
