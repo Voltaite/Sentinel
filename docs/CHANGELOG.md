@@ -2,6 +2,31 @@
 
 ## 未发布
 
+### 行为检测：修复周期基础服务流量误报挖矿（2026-12-24）
+
+**主要变化**
+
+- 修复 `mining` 模型把 IPv6 链路本地 DHCPv6 周期流量（`fe80::be24:11ff:fec5:8bc9 → ff02::1:2`，UDP 547，30 次连接、固定 108 字节、间隔中位数 117.5 秒、抖动 0.23）误报为疑似挖矿的问题。根因是旧触发条件 `pool_port || strong_domain || (small_share && periodic)` 允许仅凭「固定小包 + 周期连接」触发，且 beacon/mining 未排除链路本地、多播、广播、unspecified 目标、标准周期基础服务端口与 ICMPv6/NDP。
+- 新增共享纯函数与常量（`models.rs`）：`is_excluded_periodic_address` 排除 unspecified（`0.0.0.0`/`::`）、链路本地（`169.254/16`、`fe80::/10`）、多播（`224/4`、`ff00::/8`）与广播 `255.255.255.255`（IPv4-mapped IPv6 先折叠）；`PERIODIC_EXCLUDED_DEST_PORTS` 排除 0（无端口哨兵）、53 DNS、67/68 DHCPv4、123 NTP、137/138 NetBIOS、161/162 SNMP、500/4500 IKE、546/547 DHCPv6、1900 SSDP、3702 WS-Discovery、5353 mDNS、5355 LLMNR；`PERIODIC_EXCLUDED_PROTOCOLS` 排除 ICMP/ICMPv4/ICMPv6/ICMP6/IPv4-ICMP/IPv6-ICMP（NDP 随 ICMPv6 一并排除）；另排除 `app_proto=dns`。`analyze_beacon` 与 `analyze_mining` 入口统一调用 `is_excluded_periodic_flow`；`is_internal_ip` 与发现模型对链路本地地址的语义保持不变。
+- 挖矿 flow 触发条件收紧为必须存在强信号：`pool_port || strong_domain`（矿池端口或强矿池关键词域名；`stratum` 已在强关键词中）。弱关键词域名、小流量固定份额（`small_share`）与周期连接（`periodic`）只作为评分与证据佐证，不再单独触发告警。仅域名的 finding 仍只由强关键词域名触发（且要求窗口命中数达到 `mining_connections`）。评分公式与 severity 阈值（≥85→2、≥70→3、其余→4）保持不变：仅有矿池端口为 80 分、仅有强域名为 70 分（均中等级 3），两类强信号合并或与固定小包/周期叠加可达 100 分（高等级 2）。
+- 证据口径：mining flow 证据保留 `connections`、`median_bytes`、`byte_cv`、`pool_port`、`reasons`、`domain`，新增 `trigger`（`pool_port` / `strong_domain` / `pool_port+strong_domain`）、`strong_domain`、`domain_match`（`strong`/`weak`/`none`）、`small_share`、`periodic`、`interval_median_secs`、`interval_jitter`；域名-only 证据保留原有键并补充 `trigger`、`strong_domain`、`domain_match` 等字段（不写无意义的 `interval_median_secs`/`interval_jitter`）；summary 明确写出触发信号，强信号原因优先于佐证，避免被理解为仅凭小包周期判挖矿。`raw` 32 KiB 降级路径不变。
+- 查询（`queries.rs`）：`fetch_beacon` 与 `fetch_mining_flows` 在 `GROUP BY`/`HAVING`/`LIMIT` 之前用与 models.rs 常量的同口径 SQL 过滤：目标地址（unspecified/链路本地/多播/广播，IPv4 以 `::ffff:` 映射比较）、`dest_port NOT IN (PERIODIC_EXCLUDED_DEST_PORTS)`、`lower(trimBoth(proto)) NOT IN (PERIODIC_EXCLUDED_PROTOCOLS)` 与 `lower(trimBoth(flows.app_proto)) != 'dns'` 与 `length(flows.app_proto) <= 64`，并选择 `any(flows.app_proto) AS app_proto` 供模型复核；端口与协议列表由 models.rs 常量生成以避免漂移。域名-only finding 在模型入口另排除链路本地/多播/广播/unspecified 目标与 ICMP 协议（不排除 DNS 53/0 端口）。
+- 测试：`models.rs` 新增 DHCPv6 误报复现（mining 与 beacon 均不命中）、NTP/mDNS/SSDP/LLMNR/DHCPv4/DNS/ICMPv6/IPv4 链路本地/广播/多播/IPv6 链路本地目标排除、普通单播非基础服务端口不被误排除、纯形态无强信号不触发、强信号触发与证据字段/评分范围；`tests/behavior_detection.rs` 新增真实 ClickHouse ignored 用例，验证隔离临时库中 DHCPv6/NTP/mDNS/ICMPv6 周期流、仅地址命中的链路本地/多播/广播/IPv4-mapped 流、仅 `app_proto=dns` 流与超长 `app_proto` 流被 SQL 与模型过滤；普通单播非标准端口流作为正向对照保留但不触发（无强信号）；矿池端口/强域名正常告警并带新证据字段。
+
+**涉及模块**
+
+- `crates/sentinel/src/behavior/{models,queries}.rs`、`crates/sentinel/tests/behavior_detection.rs`，以及行为检测文档/示例注释（`docs/KNOWN_ISSUES.md` §4.11、`docs/ADMIN.md` §2.8、`docs/ARCHITECTURE.md`、`CONTEXT.md`、`config/sentinel.example.toml`）。不新增配置项/配置版本/前端字段，不修改或删除既有告警。
+
+**测试与门禁**
+
+- 本次误报修复在 20.99 上按负载纪律（`CARGO_BUILD_JOBS=2`、同一时间只执行一个任务、运行前确认 1 分钟 load < 8）实际执行：
+  - `cargo fmt --all -- --check`：通过。
+  - `cargo clippy -p sentinel --all-targets -- -D warnings`：通过（实现阶段曾通过 `cargo clippy --workspace --all-targets -- -D warnings`）。
+  - `cargo test -p sentinel --lib behavior`：**35 passed / 0 failed**（627 filtered）。
+  - `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test behavior_detection -- --ignored`：**4 passed / 0 failed**（各用例使用唯一临时库并由 guard 清理；新增用例覆盖 DHCPv6/NTP/mDNS/ICMPv6 周期流、仅地址命中的链路本地/多播/广播/IPv4-mapped 流、仅 `app_proto=dns` 流与超长 `app_proto` 流被 SQL/模型过滤，普通单播非标准端口流作为正向对照保留但不触发，矿池端口/强域名正常告警并带新证据字段）。
+  - `cargo test --workspace`：在 20.99 高负载下曾出现与本次改动无关的 `tests/consumer_enrich.rs` SQLite pool timeout（`pool timed out while waiting for an open connection`）；该测试单独复跑 **2 passed**，未取得单次全量全绿。此前一次全量运行中 `sentinel` lib 为 **659 passed / 0 failed / 3 ignored**。
+  - `web`、`openapi`、`e2e`、`embed` 未运行：本次未改配置 schema、OpenAPI、前端或嵌入产物，且 20.99 需控制负载。
+
 ### 行为检测：周期行为分析引擎（2026-12-24）
 
 **主要变化**
@@ -14,8 +39,10 @@
   - 周期信标（最少连接数、间隔中位数 5–1800 秒、持续 ≥60 秒、最大抖动比例）；
   - DNS 隧道 / 隐蔽信道（最少查询数 + 香农熵/子域长度/标签深度触发，统计
     TXT/null/Any、失败比例与示例查询）；
-  - 疑似挖矿（矿池端口、强/弱矿池关键词、小流量固定份额 + 周期连接；与信标同
-    五元组命中时挖矿优先）；
+  - 疑似挖矿（必须存在矿池端口或强矿池关键词域名强信号；弱关键词域名、小流量
+    固定份额与周期连接仅作评分/证据佐证，不单独触发；与信标同五元组命中时挖矿
+    优先；beacon/mining 排除链路本地/多播/广播/unspecified 目标、标准周期基础
+    服务端口与 ICMP/ICMPv6/NDP，详见上方修复条目）；
   - 内网新主机/新服务发现与端口/主机扫描（内网范围 RFC1918/CGNAT/IPv6 ULA/链路
     本地；首次运行只建立基线不回灌，之后未见过的键才告警；扫描按窗口内 distinct
     端口数或主机数触发）。
@@ -82,7 +109,9 @@
 
 **测试与门禁**
 
-- 后端（实现/审查阶段已执行）：`cargo fmt --all -- --check`、
+- 后端（实现/审查阶段已执行；以下为上一行为检测功能切片的历史基线，本次误报修复后的
+  实际验证结果见上方「行为检测：修复周期基础服务流量误报挖矿」条目）：
+  `cargo fmt --all -- --check`、
   `cargo clippy --workspace --all-targets -- -D warnings` 通过；
   `cargo test --workspace` 通过（`sentinel` lib **655 passed / 3 ignored**）；
   `behavior_detection` ignored 集成测试 **3 passed**；`alerts_filters` 中既有
@@ -104,7 +133,8 @@
 
 - 默认关闭且需重启生效、无独立 CLI 手动触发、首轮只建基线且首次运行等待一个完整
   周期；DNS/域名/发现查询与每模型候选有上限，大流量长尾可能漏检；挖矿启发式为
-  「疑似」且可能出现误报；`behavior_seen` 逐条 upsert 与逐轮清理在大量内网主机/
+  「疑似」且可能出现误报（纯流量形态已不再单独触发，标准周期基础服务已排除；非标
+  端口纯 IP 挖矿仍不检出、域名子串匹配与非标端口服务仍可能误报/漏报）；`behavior_seen` 逐条 upsert 与逐轮清理在大量内网主机/
   服务下会带来 SQLite 写入开销；冷却仅在通道投递成功后记录，SQLite 记录失败或
   重启可能重复告警；行为告警 `flow_id=0` 无关联/时间线/抓包（PCAP 列表与导出返回空）
   且按组键可能与同五元组其它告警同组；证据区只展示已知字段，未知键仅保留在原始记录；原始 `raw` 超 32 KiB

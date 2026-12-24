@@ -80,6 +80,61 @@ fn internal_ip_predicate(column: &str) -> String {
     )
 }
 
+/// SQL predicate matching [`super::models::is_excluded_periodic_address`]:
+/// unspecified (`0.0.0.0`/`::`), IPv4/IPv6 link-local, multicast or IPv4
+/// broadcast. Values live in `IPv6` columns where IPv4 is stored as
+/// `::ffff:a.b.c.d`, so the ranges mirror the model classifier. Keep in sync
+/// with `models.rs`.
+fn excluded_periodic_address_predicate(column: &str) -> String {
+    let value = format!("flows.{column}");
+    format!(
+        "(({value} = toIPv6('::')) \
+         OR ({value} = toIPv6('::ffff:0.0.0.0')) \
+         OR ({value} >= toIPv6('::ffff:169.254.0.0') AND {value} <= toIPv6('::ffff:169.254.255.255')) \
+         OR ({value} >= toIPv6('::ffff:224.0.0.0') AND {value} <= toIPv6('::ffff:239.255.255.255')) \
+         OR ({value} = toIPv6('::ffff:255.255.255.255')) \
+         OR ({value} >= toIPv6('fe80::') \
+             AND {value} <= toIPv6('febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff')) \
+         OR ({value} >= toIPv6('ff00::') \
+             AND {value} <= toIPv6('ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')))"
+    )
+}
+
+/// SQL predicate for the periodic destination-port exclusion list, generated
+/// from [`super::models::PERIODIC_EXCLUDED_DEST_PORTS`] so both stay in sync.
+fn periodic_dest_port_exclusion_sql() -> String {
+    let ports = models::PERIODIC_EXCLUDED_DEST_PORTS
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("dest_port NOT IN ({ports})")
+}
+
+/// SQL predicate for the excluded ICMP protocol list, generated from
+/// [`super::models::PERIODIC_EXCLUDED_PROTOCOLS`] so both stay in sync.
+fn periodic_proto_exclusion_sql() -> String {
+    let protocols = models::PERIODIC_EXCLUDED_PROTOCOLS
+        .iter()
+        .map(|proto| format!("'{proto}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("lower(trimBoth(proto)) NOT IN ({protocols})")
+}
+
+/// Combined WHERE fragment applied before GROUP BY/HAVING/LIMIT in beacon and
+/// mining flow queries. Mirrors
+/// [`super::models::is_excluded_periodic_flow`]; keep in sync with models.rs.
+fn periodic_flow_exclusion_sql() -> String {
+    let src = excluded_periodic_address_predicate("src_ip");
+    let dest = excluded_periodic_address_predicate("dest_ip");
+    format!(
+        "{} AND NOT ({src}) AND NOT ({dest}) AND {} AND lower(trimBoth(flows.app_proto)) != 'dns' AND length(flows.app_proto) <= 64",
+        periodic_dest_port_exclusion_sql(),
+        periodic_proto_exclusion_sql(),
+    )
+}
+
 fn window_micros(start: DateTime<Utc>, end: DateTime<Utc>) -> (i64, i64) {
     (start.timestamp_micros(), end.timestamp_micros())
 }
@@ -90,6 +145,7 @@ struct BeaconRow {
     dest_ip: String,
     dest_port: u16,
     proto: String,
+    app_proto: String,
     connections: u64,
     bytes_toserver: u64,
     bytes_toclient: u64,
@@ -108,8 +164,10 @@ pub async fn fetch_beacon(
     let min_connections = u64::from(config.beacon_min_connections);
     let upper = min_connections.max(super::models::BEACON_MAX_CONNECTIONS);
     let settings = settings_clause(config);
+    let periodic_exclusion = periodic_flow_exclusion_sql();
     let sql = format!(
         "SELECT toString(src_ip) AS src_ip, toString(dest_ip) AS dest_ip, dest_port, proto, \
+         any(flows.app_proto) AS app_proto, \
          count() AS connections, \
          sum(bytes_toserver) AS bytes_toserver, \
          sum(bytes_toclient) AS bytes_toclient, \
@@ -118,9 +176,8 @@ pub async fn fetch_beacon(
          WHERE sensor_id = ? \
          AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
          AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
-         AND dest_port != 53 AND dest_port != 0 \
-         AND src_ip != '::' AND dest_ip != '::' \
-         AND app_proto != 'dns' AND length(proto) <= 64 \
+         AND {periodic_exclusion} \
+         AND length(proto) <= 64 \
          GROUP BY src_ip, dest_ip, dest_port, proto \
          HAVING connections >= ? AND connections <= ? \
          ORDER BY connections DESC LIMIT {CANDIDATE_LIMIT}{settings}"
@@ -150,6 +207,7 @@ pub async fn fetch_beacon(
                 dest_ip,
                 dest_port: row.dest_port,
                 proto: models::truncate_chars(&row.proto, 64),
+                app_proto: models::truncate_chars(&row.app_proto, 64),
                 times_millis: row.times,
                 connections: row.connections,
                 bytes_toserver: row.bytes_toserver,
@@ -231,6 +289,7 @@ struct MiningFlowRow {
     dest_ip: String,
     dest_port: u16,
     proto: String,
+    app_proto: String,
     connections: u64,
     bytes_toserver: u64,
     bytes_toclient: u64,
@@ -250,9 +309,10 @@ pub async fn fetch_mining_flows(
     let min_connections = u64::from(config.mining_min_connections);
     let upper = min_connections.max(1_000);
     let settings = settings_clause(config);
+    let periodic_exclusion = periodic_flow_exclusion_sql();
     let sql = format!(
         "SELECT toString(src_ip) AS src_ip, toString(dest_ip) AS dest_ip, \
-         dest_port, proto, count() AS connections, \
+         dest_port, proto, any(flows.app_proto) AS app_proto, count() AS connections, \
          sum(bytes_toserver) AS bytes_toserver, \
          sum(bytes_toclient) AS bytes_toclient, \
          groupArray(1000)(toUnixTimestamp64Milli(ts)) AS times, \
@@ -261,7 +321,7 @@ pub async fn fetch_mining_flows(
          WHERE sensor_id = ? \
          AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
          AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
-         AND dest_port != 0 AND src_ip != '::' AND dest_ip != '::' \
+         AND {periodic_exclusion} \
          AND length(proto) <= 64 \
          GROUP BY src_ip, dest_ip, dest_port, proto \
          HAVING connections >= ? AND connections <= ? \
@@ -292,6 +352,7 @@ pub async fn fetch_mining_flows(
                 dest_ip,
                 dest_port: row.dest_port,
                 proto: models::truncate_chars(&row.proto, 64),
+                app_proto: models::truncate_chars(&row.app_proto, 64),
                 connections: row.connections,
                 times_millis: row.times,
                 per_flow_bytes: row.per_flow_bytes,

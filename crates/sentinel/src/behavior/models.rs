@@ -49,6 +49,42 @@ pub const MINING_POOL_PORTS: &[u16] = &[
     3333, 3332, 3357, 4444, 5555, 7777, 8332, 8333, 9999, 14444, 45560, 45700, 45701,
 ];
 
+/// Destination ports excluded from the periodic beacon/mining models because
+/// they carry standard periodic infrastructure traffic. Port 0 is the
+/// no-port sentinel already excluded before. Must stay in sync with
+/// `queries.rs` (`periodic_dest_port_exclusion_sql`).
+pub const PERIODIC_EXCLUDED_DEST_PORTS: &[u16] = &[
+    0,    // invalid/no destination port (existing exclusion)
+    53,   // DNS
+    67,   // DHCPv4 server
+    68,   // DHCPv4 client
+    123,  // NTP
+    137,  // NetBIOS name service
+    138,  // NetBIOS datagram service
+    161,  // SNMP queries
+    162,  // SNMP traps
+    500,  // IKE
+    546,  // DHCPv6 client
+    547,  // DHCPv6 server
+    1900, // SSDP / UPnP discovery
+    3702, // WS-Discovery
+    4500, // IKE NAT-T
+    5353, // mDNS
+    5355, // LLMNR
+];
+
+/// Transport protocols excluded from the periodic beacon/mining models
+/// (ICMP and ICMPv6/NDP variants, matched case-insensitively after trimming).
+/// Must stay in sync with `queries.rs` (`periodic_proto_exclusion_sql`).
+pub const PERIODIC_EXCLUDED_PROTOCOLS: &[&str] = &[
+    "icmp",
+    "icmpv4",
+    "icmpv6",
+    "icmp6",
+    "ipv4-icmp",
+    "ipv6-icmp",
+];
+
 /// Strong mining-related label keywords. These are enough for a domain-only
 /// finding when the query/connection volume also meets the threshold.
 pub const MINING_STRONG_KEYWORDS: &[&str] = &[
@@ -313,6 +349,68 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` must be excluded as a source/destination of the periodic
+/// beacon/mining models: unspecified (`0.0.0.0`/`::`), link-local
+/// (`169.254/16`, `fe80::/10`), multicast (`224/4`, `ff00::/8`) or IPv4
+/// broadcast (`255.255.255.255`). IPv4-mapped IPv6 is folded to IPv4 first.
+/// [`is_internal_ip`] is intentionally unchanged: discovery still treats
+/// link-local addresses as internal.
+#[must_use]
+pub fn is_excluded_periodic_address(ip: IpAddr) -> bool {
+    match crate::enrich::asset::canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            let link_local = octets[0] == 0xfe && octets[1] & 0xc0 == 0x80;
+            let multicast = octets[0] == 0xff;
+            v6.is_unspecified() || link_local || multicast
+        }
+    }
+}
+
+/// Whether a destination port is excluded from periodic beacon/mining
+/// analysis (standard periodic infrastructure services and the port-0
+/// sentinel).
+#[must_use]
+pub fn is_excluded_periodic_dest_port(port: u16) -> bool {
+    PERIODIC_EXCLUDED_DEST_PORTS.contains(&port)
+}
+
+/// Whether a transport protocol is an ICMP/ICMPv6 variant excluded from
+/// periodic beacon/mining analysis.
+#[must_use]
+pub fn is_excluded_periodic_proto(proto: &str) -> bool {
+    let normalized = proto.trim().to_ascii_lowercase();
+    PERIODIC_EXCLUDED_PROTOCOLS.contains(&normalized.as_str())
+}
+
+/// Whether an application protocol is DNS, excluded from periodic
+/// beacon/mining flow analysis.
+#[must_use]
+pub fn is_excluded_periodic_app_proto(app_proto: &str) -> bool {
+    app_proto.trim().eq_ignore_ascii_case("dns")
+}
+
+/// Shared entry predicate for beacon/mining flow observations. The SQL
+/// WHERE clauses in `queries.rs` mirror these classifications; keep both in
+/// sync with the constants above.
+#[must_use]
+pub fn is_excluded_periodic_flow(
+    src_ip: IpAddr,
+    dest_ip: IpAddr,
+    dest_port: u16,
+    proto: &str,
+    app_proto: &str,
+) -> bool {
+    is_excluded_periodic_address(src_ip)
+        || is_excluded_periodic_address(dest_ip)
+        || is_excluded_periodic_dest_port(dest_port)
+        || is_excluded_periodic_proto(proto)
+        || is_excluded_periodic_app_proto(app_proto)
+}
+
 // --- beacon model ---------------------------------------------------------
 
 /// Aggregated flow observations for one `(src, dst, dst_port, proto)` group.
@@ -326,6 +424,8 @@ pub struct BeaconObservation {
     pub dest_port: u16,
     /// Transport protocol.
     pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
     /// Flow timestamps in Unix milliseconds.
     pub times_millis: Vec<i64>,
     /// Number of flows in the group.
@@ -366,10 +466,13 @@ pub fn beacon_score(
 /// Analyze one beacon candidate.
 #[must_use]
 pub fn analyze_beacon(obs: &BeaconObservation, config: &BehaviorConfig) -> Option<Finding> {
-    if obs.dest_port == 53 || obs.dest_port == 0 {
-        return None;
-    }
-    if obs.src_ip.is_unspecified() || obs.dest_ip.is_unspecified() {
+    if is_excluded_periodic_flow(
+        obs.src_ip,
+        obs.dest_ip,
+        obs.dest_port,
+        &obs.proto,
+        &obs.app_proto,
+    ) {
         return None;
     }
     let min_connections = u64::from(config.beacon_min_connections);
@@ -758,6 +861,8 @@ pub struct MiningFlowObservation {
     pub dest_port: u16,
     /// Transport protocol.
     pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
     /// Number of flows in the group.
     pub connections: u64,
     /// Flow timestamps in Unix milliseconds.
@@ -829,7 +934,19 @@ pub fn mining_domain_match(domain: &str) -> Option<MiningDomainMatch> {
     weak.then_some(MiningDomainMatch::Weak)
 }
 
-/// Score a mining flow finding.
+/// Domain evidence targeting excluded addresses/protocols is ignored as well.
+/// Destination ports are intentionally not applied here: DNS domain evidence
+/// legitimately uses destination port 53 (or 0 after answer resolution).
+fn is_excluded_mining_domain_observation(obs: &DomainObservation) -> bool {
+    is_excluded_periodic_address(obs.src_ip)
+        || is_excluded_periodic_address(obs.dest_ip)
+        || is_excluded_periodic_proto(&obs.proto)
+}
+
+/// Score a mining flow finding. Callers only invoke this after a strong
+/// trigger (`pool_port` or a strong domain); small-share, periodicity and a
+/// weak domain only add corroborating weight. The result is clamped to
+/// 0..=100.
 #[must_use]
 pub fn mining_flow_score(
     pool_port: bool,
@@ -864,7 +981,8 @@ pub fn analyze_mining(
 ) -> Vec<Finding> {
     let mut domains_by_src: HashMap<String, Vec<&DomainObservation>> = HashMap::new();
     for obs in domain_observations {
-        if mining_domain_match(&obs.domain).is_some() {
+        if mining_domain_match(&obs.domain).is_some() && !is_excluded_mining_domain_observation(obs)
+        {
             domains_by_src
                 .entry(obs.src_ip.to_string())
                 .or_default()
@@ -880,7 +998,13 @@ pub fn analyze_mining(
         if obs.connections < min_connections {
             continue;
         }
-        if obs.src_ip.is_unspecified() || obs.dest_ip.is_unspecified() {
+        if is_excluded_periodic_flow(
+            obs.src_ip,
+            obs.dest_ip,
+            obs.dest_port,
+            &obs.proto,
+            &obs.app_proto,
+        ) {
             continue;
         }
         let stats = interval_stats(&obs.times_millis);
@@ -906,14 +1030,28 @@ pub fn analyze_mining(
             });
         let domain_match = matched_domain.and_then(|obs| mining_domain_match(&obs.domain));
         let strong_domain = domain_match == Some(MiningDomainMatch::Strong);
-        let triggered = pool_port || strong_domain || (small_share && periodic);
-        if !triggered {
-            continue;
-        }
+        // Pure traffic morphology (fixed small packets plus periodicity) is
+        // never enough on its own: at least one strong signal must be present.
+        let trigger = match (pool_port, strong_domain) {
+            (true, false) => "pool_port",
+            (false, true) => "strong_domain",
+            (true, true) => "pool_port+strong_domain",
+            (false, false) => continue,
+        };
+        let domain_match_label = match domain_match {
+            Some(MiningDomainMatch::Strong) => "strong",
+            Some(MiningDomainMatch::Weak) => "weak",
+            None => "none",
+        };
         let score = mining_flow_score(pool_port, small_share, periodic, domain_match);
+        let domain_text = matched_domain
+            .map(|obs| truncate_chars(&normalize_domain(&obs.domain).full, MAX_DOMAIN_CHARS));
         let mut reasons = Vec::new();
         if pool_port {
             reasons.push(format!("目的端口 {} 属于常见矿池端口", obs.dest_port));
+        }
+        if strong_domain && let Some(domain) = &domain_text {
+            reasons.push(format!("关联域名 {} 命中强矿池关键词", domain));
         }
         if small_share {
             reasons.push(format!(
@@ -928,16 +1066,21 @@ pub fn analyze_mining(
                 stats.median_secs, stats.jitter
             ));
         }
-        let domain_text = matched_domain
-            .map(|obs| truncate_chars(&normalize_domain(&obs.domain).full, MAX_DOMAIN_CHARS));
-        if let Some(domain) = &domain_text {
-            reasons.push(format!("关联矿池域名 {}", domain));
+        if domain_match == Some(MiningDomainMatch::Weak)
+            && let Some(domain) = &domain_text
+        {
+            reasons.push(format!("弱矿池关键词域名 {}（仅作佐证）", domain));
         }
         let summary = format!(
-            "{} → {}:{} 疑似挖矿通信：{}",
+            "{} → {}:{} 疑似挖矿通信（触发信号：{}）：{}",
             obs.src_ip,
             obs.dest_ip,
             obs.dest_port,
+            match (pool_port, strong_domain) {
+                (true, false) => "矿池端口",
+                (false, true) => "强矿池域名",
+                _ => "矿池端口与强矿池域名",
+            },
             reasons.join("；")
         );
         let evidence = json!({
@@ -947,6 +1090,13 @@ pub fn analyze_mining(
             "pool_port": pool_port,
             "reasons": reasons,
             "domain": domain_text.unwrap_or_default(),
+            "trigger": trigger,
+            "strong_domain": strong_domain,
+            "domain_match": domain_match_label,
+            "small_share": small_share,
+            "periodic": periodic,
+            "interval_median_secs": round3(stats.as_ref().map_or(0.0, |stat| stat.median_secs)),
+            "interval_jitter": round3(stats.as_ref().map_or(0.0, |stat| stat.jitter)),
         });
         let proto = normalize_proto(&obs.proto);
         let dedup_key = format!("{}>{}:{}/{}", obs.src_ip, obs.dest_ip, obs.dest_port, proto);
@@ -972,7 +1122,9 @@ pub fn analyze_mining(
     // Domain-only findings for sources that have no flow-level finding.
     let mut grouped: BTreeMap<(String, String), Vec<&DomainObservation>> = BTreeMap::new();
     for obs in domain_observations {
-        if mining_domain_match(&obs.domain) != Some(MiningDomainMatch::Strong) {
+        if mining_domain_match(&obs.domain) != Some(MiningDomainMatch::Strong)
+            || is_excluded_mining_domain_observation(obs)
+        {
             continue;
         }
         let normalized = normalize_domain(&obs.domain);
@@ -999,7 +1151,10 @@ pub fn analyze_mining(
         }) else {
             continue;
         };
-        if best.src_ip.is_unspecified() || best.dest_ip.is_unspecified() {
+        if is_excluded_periodic_address(best.src_ip)
+            || is_excluded_periodic_address(best.dest_ip)
+            || is_excluded_periodic_proto(&best.proto)
+        {
             continue;
         }
         let score = (40.0
@@ -1009,11 +1164,11 @@ pub fn analyze_mining(
             .clamp(0.0, 100.0) as u8;
         let domain = truncate_chars(&domain, MAX_DOMAIN_CHARS);
         let reasons = vec![
-            format!("域名 {} 命中矿池关键词", domain),
+            format!("域名 {} 命中强矿池关键词", domain),
             format!("窗口内观察到 {} 次相关解析或连接", total_hits),
         ];
         let summary = format!(
-            "{} → {} 疑似挖矿通信：域名 {} 命中矿池关键词（{} 次）",
+            "{} → {} 疑似挖矿通信（触发信号：强矿池域名）：域名 {} 命中强矿池关键词（{} 次）",
             best.src_ip, best.dest_ip, domain, total_hits
         );
         let evidence = json!({
@@ -1023,6 +1178,11 @@ pub fn analyze_mining(
             "pool_port": false,
             "reasons": reasons,
             "domain": domain,
+            "trigger": "strong_domain",
+            "strong_domain": true,
+            "domain_match": "strong",
+            "small_share": false,
+            "periodic": false,
         });
         let proto = normalize_proto(&best.proto);
         findings.push(Finding {
@@ -1495,6 +1655,7 @@ mod tests {
             dest_ip: ip("198.51.100.20"),
             dest_port: 8443,
             proto: "TCP".to_owned(),
+            app_proto: String::new(),
             times_millis: times.clone(),
             connections: 12,
             bytes_toserver: 1_000,
@@ -1637,6 +1798,7 @@ mod tests {
             dest_ip: ip("203.0.113.9"),
             dest_port: 3333,
             proto: "TCP".to_owned(),
+            app_proto: String::new(),
             connections: 6,
             times_millis: times,
             per_flow_bytes: vec![300, 305, 298, 302, 310, 300],
@@ -1660,6 +1822,13 @@ mod tests {
         assert_eq!(finding.dest_port, 3333);
         assert!(finding.score >= 85);
         assert_eq!(finding.evidence["pool_port"], true);
+        assert_eq!(finding.evidence["trigger"], "pool_port+strong_domain");
+        assert_eq!(finding.evidence["strong_domain"], true);
+        assert_eq!(finding.evidence["domain_match"], "strong");
+        assert_eq!(finding.evidence["small_share"], true);
+        assert_eq!(finding.evidence["periodic"], true);
+        assert!(finding.evidence["interval_median_secs"].as_f64().unwrap() > 29.9);
+        assert!(finding.evidence["interval_jitter"].as_f64().unwrap() < 0.01);
         assert!(
             finding.evidence["reasons"]
                 .as_array()
@@ -1674,6 +1843,24 @@ mod tests {
         assert_eq!(dns_only.len(), 1);
         assert_eq!(dns_only[0].dest_port, 3333);
         assert!(dns_only[0].score >= 70);
+        assert_eq!(dns_only[0].evidence["trigger"], "strong_domain");
+        assert_eq!(dns_only[0].evidence["strong_domain"], true);
+        assert_eq!(dns_only[0].evidence["domain_match"], "strong");
+        assert!(dns_only[0].evidence.get("interval_median_secs").is_none());
+        assert!(dns_only[0].evidence.get("interval_jitter").is_none());
+        for key in [
+            "connections",
+            "median_bytes",
+            "byte_cv",
+            "pool_port",
+            "reasons",
+            "domain",
+        ] {
+            assert!(
+                dns_only[0].evidence.get(key).is_some(),
+                "domain-only evidence missing {key}"
+            );
+        }
 
         // Generic port with normal traffic does not trigger.
         let generic = MiningFlowObservation {
@@ -1865,8 +2052,354 @@ mod tests {
         assert!(scan_score(30, 20, 600, 15, 10) >= 85);
         assert_eq!(scan_score(12, 12, 180, 15, 10), 85);
         assert_eq!(mining_flow_score(false, false, false, None), 35);
+        assert_eq!(mining_flow_score(true, false, false, None), 80);
+        assert_eq!(
+            mining_flow_score(false, false, false, Some(MiningDomainMatch::Strong)),
+            70
+        );
+        assert_eq!(
+            mining_flow_score(true, false, false, Some(MiningDomainMatch::Weak)),
+            90
+        );
         assert!(mining_flow_score(true, true, true, Some(MiningDomainMatch::Strong)) == 100);
         assert!(new_asset_score(0) >= 60);
         assert!(new_asset_score(100) <= 85);
+    }
+
+    fn periodic_times(count: usize, interval_ms: i64) -> Vec<i64> {
+        (0..count).map(|index| index as i64 * interval_ms).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mining_obs(
+        src: &str,
+        dest: &str,
+        dest_port: u16,
+        proto: &str,
+        app_proto: &str,
+        connections: u64,
+        times: Vec<i64>,
+        bytes: Vec<u64>,
+    ) -> MiningFlowObservation {
+        MiningFlowObservation {
+            src_ip: ip(src),
+            dest_ip: ip(dest),
+            dest_port,
+            proto: proto.to_owned(),
+            app_proto: app_proto.to_owned(),
+            connections,
+            times_millis: times,
+            per_flow_bytes: bytes,
+            bytes_toserver: 0,
+            bytes_toclient: 0,
+        }
+    }
+
+    fn beacon_obs_from(flow: &MiningFlowObservation) -> BeaconObservation {
+        BeaconObservation {
+            src_ip: flow.src_ip,
+            dest_ip: flow.dest_ip,
+            dest_port: flow.dest_port,
+            proto: flow.proto.clone(),
+            app_proto: flow.app_proto.clone(),
+            times_millis: flow.times_millis.clone(),
+            connections: flow.connections,
+            bytes_toserver: flow.bytes_toserver,
+            bytes_toclient: flow.bytes_toclient,
+        }
+    }
+
+    #[test]
+    fn periodic_exclusion_classifies_special_targets_services_and_protocols() {
+        for excluded in [
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "169.254.0.1",
+            "169.254.255.254",
+            "::ffff:169.254.10.20",
+            "fe80::1",
+            "febf:ffff::1",
+            "224.0.0.1",
+            "239.255.255.255",
+            "::ffff:224.0.0.251",
+            "ff02::1",
+            "ff02::1:2",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+        ] {
+            assert!(
+                is_excluded_periodic_address(ip(excluded)),
+                "{excluded} must be excluded"
+            );
+        }
+        for allowed in [
+            "8.8.8.8",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "198.51.100.20",
+            "100.64.0.1",
+            "::ffff:8.8.8.8",
+            "2001:db8::1",
+            "fd00::1",
+        ] {
+            assert!(
+                !is_excluded_periodic_address(ip(allowed)),
+                "{allowed} must stay eligible"
+            );
+        }
+        for port in [
+            0, 53, 67, 68, 123, 137, 138, 161, 162, 500, 546, 547, 1900, 3702, 4500, 5353, 5355,
+        ] {
+            assert!(
+                is_excluded_periodic_dest_port(port),
+                "port {port} must be excluded"
+            );
+        }
+        for port in [22, 80, 443, 3333, 4444, 8333, 8443, 9999, 45700] {
+            assert!(
+                !is_excluded_periodic_dest_port(port),
+                "port {port} must stay eligible"
+            );
+        }
+        for proto in [
+            "ICMP",
+            "icmp",
+            "ICMPv4",
+            "ICMPv6",
+            "icmp6",
+            "IPv6-ICMP",
+            " ipv4-icmp ",
+        ] {
+            assert!(
+                is_excluded_periodic_proto(proto),
+                "proto {proto:?} must be excluded"
+            );
+        }
+        for proto in ["TCP", "UDP", "tcp", "SCTP", ""] {
+            assert!(
+                !is_excluded_periodic_proto(proto),
+                "proto {proto:?} must stay eligible"
+            );
+        }
+        for app in ["dns", "DNS", " dns "] {
+            assert!(
+                is_excluded_periodic_app_proto(app),
+                "app_proto {app:?} must be excluded"
+            );
+        }
+        for app in ["", "tls", "http", "dhcpv6"] {
+            assert!(
+                !is_excluded_periodic_app_proto(app),
+                "app_proto {app:?} must stay eligible"
+            );
+        }
+        assert!(!is_excluded_periodic_flow(
+            ip("10.0.0.10"),
+            ip("198.51.100.20"),
+            8443,
+            "TCP",
+            "tls"
+        ));
+        assert!(is_excluded_periodic_flow(
+            ip("fe80::1"),
+            ip("ff02::1:2"),
+            547,
+            "UDP",
+            "dhcpv6"
+        ));
+    }
+
+    #[test]
+    fn dhcpv6_link_local_multicast_is_not_mining_or_beacon() {
+        let config = BehaviorConfig::default();
+        let mut intervals = vec![78_600i64; 7];
+        intervals.extend(vec![117_500i64; 15]);
+        intervals.extend(vec![156_400i64; 7]);
+        let mut times = vec![0i64];
+        let mut cursor = 0i64;
+        for interval in intervals {
+            cursor += interval;
+            times.push(cursor);
+        }
+        assert_eq!(times.len(), 30);
+        let stats = interval_stats(&times).unwrap();
+        assert!((stats.median_secs - 117.5).abs() < 1e-9, "{stats:?}");
+        assert!((stats.jitter - 0.23).abs() < 0.01, "{stats:?}");
+
+        let flow = mining_obs(
+            "fe80::be24:11ff:fec5:8bc9",
+            "ff02::1:2",
+            547,
+            "UDP",
+            "dhcpv6",
+            30,
+            times,
+            vec![108; 30],
+        );
+        assert_eq!(median(&flow.per_flow_bytes), 108.0);
+        assert_eq!(coefficient_of_variation(&flow.per_flow_bytes), Some(0.0));
+        assert!(
+            analyze_mining(std::slice::from_ref(&flow), &[], &config).is_empty(),
+            "DHCPv6 link-local/multicast traffic must not trigger mining"
+        );
+        assert!(
+            analyze_beacon(&beacon_obs_from(&flow), &config).is_none(),
+            "DHCPv6 link-local/multicast traffic must not trigger beacon"
+        );
+    }
+
+    #[test]
+    fn periodic_models_exclude_infrastructure_traffic_on_both_paths() {
+        let config = BehaviorConfig::default();
+        let times = periodic_times(12, 60_000);
+        let bytes = vec![108; 12];
+        let cases = [
+            ("10.0.0.10", "198.51.100.20", 123, "UDP", "ntp"),
+            ("10.0.0.10", "198.51.100.53", 53, "UDP", "dns"),
+            ("10.0.0.10", "198.51.100.20", 8443, "TCP", "dns"),
+            ("10.0.0.10", "224.0.0.251", 5353, "UDP", ""),
+            ("10.0.0.10", "198.51.100.20", 5353, "UDP", ""),
+            ("10.0.0.10", "239.255.255.250", 1900, "UDP", ""),
+            ("10.0.0.10", "224.0.0.252", 5355, "UDP", ""),
+            ("10.0.0.10", "198.51.100.67", 67, "UDP", "dhcp"),
+            ("10.0.0.10", "198.51.100.68", 68, "UDP", "dhcp"),
+            ("10.0.0.10", "169.254.1.2", 8080, "TCP", ""),
+            ("10.0.0.10", "255.255.255.255", 8080, "UDP", ""),
+            ("10.0.0.10", "224.0.0.1", 8080, "UDP", ""),
+            ("10.0.0.10", "ff02::1", 8080, "UDP", ""),
+            ("2001:db8::10", "fe80::1", 443, "TCP", "tls"),
+            ("fe80::10", "2001:db8::20", 443, "TCP", "tls"),
+            ("10.0.0.10", "198.51.100.20", 8443, "ICMPv6", ""),
+            ("10.0.0.10", "198.51.100.20", 8443, "ICMP", ""),
+            ("10.0.0.10", "198.51.100.20", 8443, "IPv6-ICMP", ""),
+        ];
+        for (src, dest, port, proto, app) in cases {
+            let flow = mining_obs(
+                src,
+                dest,
+                port,
+                proto,
+                app,
+                12,
+                times.clone(),
+                bytes.clone(),
+            );
+            assert!(
+                analyze_mining(std::slice::from_ref(&flow), &[], &config).is_empty(),
+                "mining must exclude {src}->{dest}:{port}/{proto}/{app}"
+            );
+            assert!(
+                analyze_beacon(&beacon_obs_from(&flow), &config).is_none(),
+                "beacon must exclude {src}->{dest}:{port}/{proto}/{app}"
+            );
+        }
+    }
+
+    #[test]
+    fn mining_requires_a_strong_signal_not_just_shape_or_weak_domain() {
+        let config = BehaviorConfig::default();
+        let times = periodic_times(12, 60_000);
+        let bytes = vec![108; 12];
+        let shaped = mining_obs("10.0.0.7", "203.0.113.9", 443, "TCP", "", 12, times, bytes);
+        assert!(
+            analyze_mining(std::slice::from_ref(&shaped), &[], &config).is_empty(),
+            "fixed small packets plus periodicity alone must not trigger"
+        );
+
+        let weak_domains = vec![DomainObservation {
+            src_ip: ip("10.0.0.7"),
+            dest_ip: ip("203.0.113.9"),
+            dest_port: 443,
+            proto: "TCP".to_owned(),
+            domain: "pool.example.test".to_owned(),
+            hits: 12,
+            source: "dns",
+        }];
+        assert!(analyze_mining(std::slice::from_ref(&shaped), &weak_domains, &config).is_empty());
+        assert!(analyze_mining(&[], &weak_domains, &config).is_empty());
+
+        let irregular_times = vec![0, 7_000, 80_000, 83_000, 200_000, 205_000];
+        let varied_bytes = vec![4_000, 9_000, 5_500, 12_000, 6_000, 8_000];
+        let pool = mining_obs(
+            "10.0.0.7",
+            "203.0.113.9",
+            3333,
+            "TCP",
+            "",
+            6,
+            irregular_times.clone(),
+            varied_bytes.clone(),
+        );
+        let findings = analyze_mining(std::slice::from_ref(&pool), &[], &config);
+        assert_eq!(findings.len(), 1);
+        let pool_finding = &findings[0];
+        assert_eq!(pool_finding.evidence["trigger"], "pool_port");
+        assert_eq!(pool_finding.evidence["strong_domain"], false);
+        assert_eq!(pool_finding.evidence["domain_match"], "none");
+        assert_eq!(pool_finding.evidence["small_share"], false);
+        assert_eq!(pool_finding.evidence["periodic"], false);
+        assert_eq!(pool_finding.evidence["pool_port"], true);
+        assert_eq!(pool_finding.score, 80);
+        assert_eq!(pool_finding.severity(), 3);
+        assert!(
+            pool_finding.evidence["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|reason| {
+                    let text = reason.as_str().unwrap();
+                    !text.contains("固定份额") && !text.contains("间隔规律")
+                })
+        );
+
+        let strong_domains = vec![DomainObservation {
+            src_ip: ip("10.0.0.7"),
+            dest_ip: ip("203.0.113.9"),
+            dest_port: 443,
+            proto: "TCP".to_owned(),
+            domain: "stratum.example.test".to_owned(),
+            hits: 6,
+            source: "dns",
+        }];
+        let generic = mining_obs(
+            "10.0.0.7",
+            "203.0.113.9",
+            443,
+            "TCP",
+            "",
+            6,
+            irregular_times,
+            varied_bytes,
+        );
+        let findings = analyze_mining(std::slice::from_ref(&generic), &strong_domains, &config);
+        assert_eq!(findings.len(), 1);
+        let strong_finding = &findings[0];
+        assert_eq!(strong_finding.evidence["trigger"], "strong_domain");
+        assert_eq!(strong_finding.evidence["strong_domain"], true);
+        assert_eq!(strong_finding.evidence["domain_match"], "strong");
+        assert_eq!(strong_finding.evidence["domain"], "stratum.example.test");
+        assert_eq!(strong_finding.score, 70);
+        assert_eq!(strong_finding.severity(), 3);
+
+        let findings = analyze_mining(std::slice::from_ref(&pool), &weak_domains, &config);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence["trigger"], "pool_port");
+        assert_eq!(findings[0].evidence["strong_domain"], false);
+        assert_eq!(findings[0].evidence["domain_match"], "weak");
+        assert_eq!(findings[0].evidence["domain"], "pool.example.test");
+
+        let excluded_domain_only = vec![DomainObservation {
+            src_ip: ip("10.0.0.7"),
+            dest_ip: ip("224.0.0.251"),
+            dest_port: 5353,
+            proto: "UDP".to_owned(),
+            domain: "stratum.example.test".to_owned(),
+            hits: 6,
+            source: "dns",
+        }];
+        assert!(analyze_mining(&[], &excluded_domain_only, &config).is_empty());
     }
 }
