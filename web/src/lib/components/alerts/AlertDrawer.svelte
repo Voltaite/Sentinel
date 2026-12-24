@@ -61,6 +61,7 @@
 		timelineKindLabel,
 		triageStatusMeta
 	} from '$lib/alerts/format';
+	import { parseBehaviorEvidence } from '$lib/alerts/behavior';
 	import { formatAsn, formatCountryLabel } from '$lib/alerts/geo';
 	import { criticalityMeta } from '$lib/assets/model';
 	import {
@@ -135,6 +136,7 @@
 	let rawEveLoading = $state(false);
 	let rawEveError = $state<string | null>(null);
 	let rawEveLoaded = $state(false);
+	let rawEveRequest: Promise<void> | null = null;
 
 	// --- suppressions -------------------------------------------------------
 	let suppressions = $state<Suppression[]>([]);
@@ -181,6 +183,9 @@
 			if (!alive) return;
 			detail = fresh;
 			detailError = null;
+			if (fresh.rule_source === 'behavior' && !rawEveLoaded && !rawEveRequest && !rawEveError) {
+				void loadRawEve(fresh);
+			}
 		} catch (error) {
 			if (!alive) return;
 			detailError = `无法刷新告警详情，以下使用列表数据：${describeApiError(error)}`;
@@ -259,6 +264,9 @@
 		void loadTimeline(alert);
 		void loadPcap(alert);
 		void loadSuppressions();
+		if (alert.rule_source === 'behavior') {
+			void loadRawEve(alert);
+		}
 		return () => {
 			alive = false;
 		};
@@ -311,19 +319,27 @@
 		}
 	}
 
-	async function loadRawEve(): Promise<void> {
-		if (rawEveLoading) return;
+	async function loadRawEve(target: AlertItem = detail): Promise<void> {
+		if (rawEveLoaded && !rawEveError) return;
+		if (rawEveRequest) return rawEveRequest;
 		rawEveLoading = true;
 		rawEveError = null;
-		try {
-			const data = await getAlertRaw(detail.alert_id, { sensor_id: detail.sensor_id });
-			rawEve = data.raw || '';
-			rawEveLoaded = true;
-		} catch (error) {
-			rawEveError = `原始告警记录加载失败：${describeApiError(error)}`;
-		} finally {
-			rawEveLoading = false;
-		}
+		const request = (async () => {
+			try {
+				const data = await getAlertRaw(target.alert_id, { sensor_id: target.sensor_id });
+				if (!alive) return;
+				rawEve = data.raw || '';
+				rawEveLoaded = true;
+			} catch (error) {
+				if (!alive) return;
+				rawEveError = `原始告警记录加载失败：${describeApiError(error)}`;
+			} finally {
+				if (alive) rawEveLoading = false;
+				rawEveRequest = null;
+			}
+		})();
+		rawEveRequest = request;
+		return request;
 	}
 
 	async function handleDownload(item: PcapItem): Promise<void> {
@@ -522,6 +538,10 @@
 		},
 		{ label: '抓包文件', value: pcapRefStatusLabel(detail.pcap_ref), mono: false }
 	]);
+
+	let behaviorEvidence = $derived(
+		detail.rule_source === 'behavior' ? parseBehaviorEvidence(rawEve) : null
+	);
 
 	const relatedSummary = $derived(related ? buildRelatedSummary(related) : null);
 	let relatedExpandedSteps = $state<Partial<Record<RelatedGroupKey, number>>>({});
@@ -839,6 +859,88 @@
 					</div>
 				</dl>
 			</section>
+
+			<!-- Behavior evidence -->
+			{#if detail.rule_source === 'behavior'}
+				<section
+					class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4"
+					data-testid="alert-behavior-section"
+					aria-labelledby="alert-behavior-heading"
+				>
+					<h3 id="alert-behavior-heading" class="text-[13px] leading-5 font-semibold text-ink">
+						行为检测证据
+					</h3>
+					{#if rawEveLoading && !rawEveLoaded}
+						<p class="text-[12px] text-ink-3">正在加载行为检测证据…</p>
+					{:else if rawEveError && !rawEveLoaded}
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+							role="alert"
+						>
+							<span class="break-words">行为检测证据加载失败。</span>
+							<button
+								type="button"
+								class="btn btn-sm btn-secondary"
+								onclick={() => void loadRawEve(detail)}
+							>
+								重试
+							</button>
+						</div>
+					{:else if behaviorEvidence}
+						<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+							<div class="min-w-0">
+								<dt class="text-[12px] text-ink-3">模型</dt>
+								<dd class="break-words text-[13px] text-ink-2">
+									{behaviorEvidence.modelLabel}
+								</dd>
+							</div>
+							<div class="min-w-0">
+								<dt class="text-[12px] text-ink-3">置信度</dt>
+								<dd class="num break-words text-[13px] text-ink-2">
+									{behaviorEvidence.confidenceLabel || '—'}
+								</dd>
+							</div>
+							<div class="min-w-0">
+								<dt class="text-[12px] text-ink-3">评分</dt>
+								<dd class="num break-words text-[13px] text-ink-2">
+									{behaviorEvidence.scoreLabel || '—'}
+								</dd>
+							</div>
+							{#if behaviorEvidence.windowLabel}
+								<div class="min-w-0">
+									<dt class="text-[12px] text-ink-3">分析窗口</dt>
+									<dd class="num break-words text-[13px] text-ink-2">
+										{behaviorEvidence.windowLabel}
+									</dd>
+								</div>
+							{/if}
+						</dl>
+						{#if behaviorEvidence.summary}
+							<p
+								class="break-words border border-line bg-sunken px-2.5 py-1.5 text-[12px] text-ink-2"
+							>
+								{behaviorEvidence.summary}
+							</p>
+						{/if}
+						{#if behaviorEvidence.entries.length > 0}
+							<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+								{#each behaviorEvidence.entries as entry (entry.label)}
+									<div class="min-w-0">
+										<dt class="text-[12px] text-ink-3">{entry.label}</dt>
+										<dd class="break-words text-[12px] text-ink-2">{entry.value}</dd>
+									</div>
+								{/each}
+							</dl>
+						{:else if !behaviorEvidence.summary}
+							<p class="text-[12px] text-ink-3">该告警没有可展示的行为检测证据。</p>
+						{/if}
+					{:else if rawEveLoaded}
+						<p class="text-[12px] text-ink-3">该告警没有可展示的行为检测证据。</p>
+					{:else}
+						<p class="text-[12px] text-ink-3">正在加载行为检测证据…</p>
+					{/if}
+				</section>
+			{/if}
 
 			<!-- Geo -->
 			<section
@@ -1414,7 +1516,7 @@
 								{rawEveLoading ? '加载原始告警记录中…' : '查看原始告警记录'}
 							</button>
 							<span class="text-[11px] text-ink-3">
-								仅在点击后加载；常见敏感字段、URL 凭据与上游品牌名已脱敏
+								按需加载；常见敏感字段、URL 凭据与上游品牌名已脱敏
 							</span>
 						</div>
 						{#if rawEveError}

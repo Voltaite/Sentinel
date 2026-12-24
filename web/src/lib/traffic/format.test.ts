@@ -1,11 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EventItem } from '../api/client';
-import { eventNameValue } from './format';
+import { eventNameValue, trafficProtocolLabel } from './format';
 
 function event(overrides: Partial<EventItem>): EventItem {
 	return { ...overrides } as EventItem;
 }
+
+describe('trafficProtocolLabel', () => {
+	it('maps sentinel protocol values and keeps normal pairs readable', () => {
+		expect(trafficProtocolLabel({ proto: 'ip', app_proto: '' })).toBe('IP');
+		expect(trafficProtocolLabel({ proto: 'other', app_proto: '' })).toBe('其他');
+		expect(trafficProtocolLabel({ proto: 'unknown', app_proto: '' })).toBe('未知');
+		expect(trafficProtocolLabel({ proto: '', app_proto: '' })).toBe('—');
+		expect(trafficProtocolLabel({ proto: 'TCP', app_proto: 'http' })).toBe('TCP/http');
+	});
+});
 
 describe('eventNameValue', () => {
 	it('shows an em dash when TLS SNI is empty', () => {

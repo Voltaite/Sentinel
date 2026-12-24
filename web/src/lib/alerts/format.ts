@@ -47,11 +47,30 @@ export function alertKey(alert: Pick<AlertItem, 'sensor_id' | 'alert_id' | 'ts'>
 	return JSON.stringify([alert.sensor_id, alert.alert_id, alert.ts]);
 }
 
-export function protocolLabel(alert: Pick<AlertItem, 'proto' | 'app_proto'>): string {
-	if (alert.app_proto && alert.app_proto !== alert.proto) {
-		return `${alert.proto}/${alert.app_proto}`;
+const PROTOCOL_SENTINEL_LABELS: Record<string, string> = {
+	ip: 'IP',
+	other: '其他',
+	unknown: '未知'
+};
+
+/** Readable protocol text; sentinel values (`ip`, `other`, `unknown`) never show raw. */
+export function formatProtocolValue(proto: string | null | undefined): string {
+	const trimmed = (proto ?? '').trim();
+	if (!trimmed) return '—';
+	const key = trimmed.toLowerCase();
+	if (Object.hasOwn(PROTOCOL_SENTINEL_LABELS, key)) {
+		return PROTOCOL_SENTINEL_LABELS[key];
 	}
-	return alert.proto;
+	return trimmed;
+}
+
+export function protocolLabel(alert: Pick<AlertItem, 'proto' | 'app_proto'>): string {
+	const proto = formatProtocolValue(alert.proto);
+	const app = (alert.app_proto ?? '').trim();
+	if (app && app !== (alert.proto ?? '').trim()) {
+		return `${proto}/${app}`;
+	}
+	return proto;
 }
 
 /** Fallback label used when a signature is empty or only upstream brand names. */
@@ -196,6 +215,7 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
 	dns_event: 'DNS 事件',
 	mining: '挖矿',
 	exfiltration: '数据外传',
+	behavior: '行为检测',
 	other: '其他'
 };
 

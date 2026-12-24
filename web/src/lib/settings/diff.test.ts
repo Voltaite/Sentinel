@@ -12,6 +12,11 @@ describe('sanitizeConfigTomlForDisplay', () => {
 			'name = "et/open"',
 			'format = "tar.gz"',
 			'url = "https://rules.emergingthreats.net/open/emerging.rules.tar.gz"',
+			'[behavior]',
+			'enabled = true',
+			'interval_secs = 300',
+			'beacon_max_jitter = 0.25',
+			'scan_window_secs = 60',
 			'[suricata]',
 			'config_path = "/etc/suricata/suricata.yaml"'
 		].join('\n');
@@ -22,11 +27,17 @@ describe('sanitizeConfigTomlForDisplay', () => {
 		expect(display).toContain('[规则源]');
 		expect(display).toContain('规则源名称 = "通用威胁检测规则"');
 		expect(display).toContain('规则源格式 = "规则归档"');
+		expect(display).toContain('[行为检测]');
+		expect(display).toContain('启用行为检测 = true');
+		expect(display).toContain('行为分析周期（秒） = 300');
+		expect(display).toContain('信标检测最大抖动比例 = 0.25');
+		expect(display).toContain('扫描检测时间窗口（秒） = 60');
 		expect(display).toContain('[检测引擎（只读启动配置）]');
 		expect(display).toContain('检测引擎配置文件路径（只读启动配置） = "本地路径"');
 		for (const forbidden of [
 			'storage.clickhouse',
 			'rules.sources',
+			'behavior',
 			'suricata',
 			'emergingthreats',
 			'https://',
@@ -40,6 +51,11 @@ describe('sanitizeConfigTomlForDisplay', () => {
 		expect(unknownSource).not.toContain('abuse.ch');
 		expect(unknownSource).not.toContain('https://');
 		expect(unknownSource).toContain('上游规则源');
+		const behaviorSource = sanitizeConfigTomlForDisplay(
+			'[rules.sources]\nname = "behavior"\nurl = "https://example.test/rules"'
+		);
+		expect(behaviorSource).toContain('规则源名称 = "行为检测规则"');
+		expect(behaviorSource).not.toContain('behavior');
 		expect(sanitizeConfigTomlForDisplay(null)).toBe('');
 	});
 

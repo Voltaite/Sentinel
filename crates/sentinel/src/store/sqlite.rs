@@ -111,15 +111,19 @@ mod tests {
 
     use super::*;
 
-    /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002) and the
+    /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002), the
     /// signature label tables `signature_labels`/`signature_label_meta`
-    /// (migration 0005); the migrations must create exactly these.
-    const EXPECTED_TABLES: [&str; 16] = [
+    /// (migration 0005) and the behavior detection state tables
+    /// `behavior_cooldowns`/`behavior_seen` (migration 0008); the migrations
+    /// must create exactly these.
+    const EXPECTED_TABLES: [&str; 18] = [
         "alert_state",
         "api_tokens",
         "asset_networks",
         "assets",
         "audit_log",
+        "behavior_cooldowns",
+        "behavior_seen",
         "config_versions",
         "event_type_map",
         "geoip_files",
@@ -180,7 +184,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 7, "each migration file must be recorded once");
+        assert_eq!(applied, 8, "each migration file must be recorded once");
     }
 
     #[tokio::test]

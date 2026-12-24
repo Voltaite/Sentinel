@@ -3552,14 +3552,14 @@ mod tests {
 
         let first = migrate_sqlite_component(&config).await.unwrap();
         assert_eq!(first.applied_before, Vec::<i64>::new());
-        assert_eq!(first.applied_after, vec![1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(first.newly_applied, vec![1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(first.migrations.len(), 7);
+        assert_eq!(first.applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(first.newly_applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(first.migrations.len(), 8);
         assert!(first.migrations.iter().all(|migration| migration.success));
 
         let second = migrate_sqlite_component(&config).await.unwrap();
-        assert_eq!(second.applied_before, vec![1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(second.applied_after, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(second.applied_before, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(second.applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(second.newly_applied.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3615,7 +3615,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(migrations, 7);
+        assert_eq!(migrations, 8);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3742,11 +3742,11 @@ mod tests {
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7]
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
         );
         assert_eq!(status.applied_config_version, Some(1));
         assert_eq!(status.tables.get("config_versions"), Some(&1));
-        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&7));
+        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&8));
 
         let _ = std::fs::remove_dir_all(&root);
     }

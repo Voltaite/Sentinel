@@ -4084,6 +4084,109 @@ export interface components {
              */
             auth_token_ttl_days: number | null;
             /**
+             * @description `behavior.beacon_enabled`.
+             * @default null
+             */
+            behavior_beacon_enabled: boolean | null;
+            /**
+             * Format: double
+             * @description `behavior.beacon_max_jitter`.
+             * @default null
+             */
+            behavior_beacon_max_jitter: number | null;
+            /**
+             * Format: int32
+             * @description `behavior.beacon_min_connections`.
+             * @default null
+             */
+            behavior_beacon_min_connections: number | null;
+            /**
+             * Format: int64
+             * @description `behavior.cooldown_secs`.
+             * @default null
+             */
+            behavior_cooldown_secs: number | null;
+            /**
+             * @description `behavior.discovery_scan_enabled`.
+             * @default null
+             */
+            behavior_discovery_scan_enabled: boolean | null;
+            /**
+             * @description `behavior.dns_tunnel_enabled`.
+             * @default null
+             */
+            behavior_dns_tunnel_enabled: boolean | null;
+            /**
+             * Format: double
+             * @description `behavior.dns_tunnel_min_entropy`.
+             * @default null
+             */
+            behavior_dns_tunnel_min_entropy: number | null;
+            /**
+             * Format: int32
+             * @description `behavior.dns_tunnel_min_queries`.
+             * @default null
+             */
+            behavior_dns_tunnel_min_queries: number | null;
+            /**
+             * @description `behavior.enabled`: run the periodic behavior detection engine.
+             * @default null
+             */
+            behavior_enabled: boolean | null;
+            /**
+             * Format: int64
+             * @description `behavior.interval_secs`.
+             * @default null
+             */
+            behavior_interval_secs: number | null;
+            /**
+             * Format: int64
+             * @description `behavior.lookback_secs`.
+             * @default null
+             */
+            behavior_lookback_secs: number | null;
+            /**
+             * Format: int32
+             * @description `behavior.max_alerts_per_run`.
+             * @default null
+             */
+            behavior_max_alerts_per_run: number | null;
+            /**
+             * @description `behavior.mining_enabled`.
+             * @default null
+             */
+            behavior_mining_enabled: boolean | null;
+            /**
+             * Format: int32
+             * @description `behavior.mining_min_connections`.
+             * @default null
+             */
+            behavior_mining_min_connections: number | null;
+            /**
+             * Format: int64
+             * @description `behavior.query_timeout_ms`.
+             * @default null
+             */
+            behavior_query_timeout_ms: number | null;
+            /**
+             * Format: int32
+             * @description `behavior.scan_min_hosts`.
+             * @default null
+             */
+            behavior_scan_min_hosts: number | null;
+            /**
+             * Format: int32
+             * @description `behavior.scan_min_ports`.
+             * @default null
+             */
+            behavior_scan_min_ports: number | null;
+            /**
+             * Format: int64
+             * @description `behavior.scan_window_secs`.
+             * @default null
+             */
+            behavior_scan_window_secs: number | null;
+            /**
              * @description Effective capture interface (`capture.interface`).
              * @default null
              */
@@ -4412,6 +4515,81 @@ export interface components {
              * @description API token lifetime.
              */
             auth_token_ttl_days: number;
+            /** @description Beacon model switch. */
+            behavior_beacon_enabled: boolean;
+            /**
+             * Format: double
+             * @description Beacon maximum interval jitter.
+             */
+            behavior_beacon_max_jitter: number;
+            /**
+             * Format: int32
+             * @description Beacon minimum connections.
+             */
+            behavior_beacon_min_connections: number;
+            /**
+             * Format: int64
+             * @description Behavior alert cooldown in seconds.
+             */
+            behavior_cooldown_secs: number;
+            /** @description New-host/new-service and scan model switch. */
+            behavior_discovery_scan_enabled: boolean;
+            /** @description DNS tunnel model switch. */
+            behavior_dns_tunnel_enabled: boolean;
+            /**
+             * Format: double
+             * @description DNS tunnel minimum entropy.
+             */
+            behavior_dns_tunnel_min_entropy: number;
+            /**
+             * Format: int32
+             * @description DNS tunnel minimum queries.
+             */
+            behavior_dns_tunnel_min_queries: number;
+            /** @description Whether periodic behavior detection is enabled. */
+            behavior_enabled: boolean;
+            /**
+             * Format: int64
+             * @description Behavior detection round interval in seconds.
+             */
+            behavior_interval_secs: number;
+            /**
+             * Format: int64
+             * @description Behavior detection lookback window in seconds.
+             */
+            behavior_lookback_secs: number;
+            /**
+             * Format: int32
+             * @description Maximum alerts per behavior round.
+             */
+            behavior_max_alerts_per_run: number;
+            /** @description Mining model switch. */
+            behavior_mining_enabled: boolean;
+            /**
+             * Format: int32
+             * @description Mining minimum connections.
+             */
+            behavior_mining_min_connections: number;
+            /**
+             * Format: int64
+             * @description Per-query ClickHouse timeout for behavior detection.
+             */
+            behavior_query_timeout_ms: number;
+            /**
+             * Format: int32
+             * @description Scan minimum distinct hosts.
+             */
+            behavior_scan_min_hosts: number;
+            /**
+             * Format: int32
+             * @description Scan minimum distinct ports.
+             */
+            behavior_scan_min_ports: number;
+            /**
+             * Format: int64
+             * @description Scan aggregation window in seconds.
+             */
+            behavior_scan_window_secs: number;
             /** @description Interface Suricata captures on. */
             capture_interface: string;
             /** @description Configured capture engine. */

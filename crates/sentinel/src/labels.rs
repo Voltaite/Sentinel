@@ -682,14 +682,36 @@ impl SignatureLabels {
     }
 
     /// Look up the Chinese label by the exact `(signature_id, signature)` key,
-    /// falling back to [`translate_signature`] for fixed feed rule templates.
+    /// falling back to [`translate_signature`] for fixed feed rule templates
+    /// and to built-in labels for fixed behavior-detection signatures.
     ///
     /// An empty signature always misses.
     #[must_use]
     pub fn signature_zh(&self, signature_id: u32, signature: &str) -> Option<String> {
         self.exact_signature_zh(signature_id, signature)
             .or_else(|| translate_signature(signature))
+            .or_else(|| builtin_behavior_signature_zh(signature_id, signature))
     }
+}
+
+/// Fixed behavior signatures whose text is already Chinese. Returning the
+/// signature text from [`SignatureLabels::signature_zh`] gives the API a
+/// non-null `signature_zh` without adding operator-overwritable SQLite seed
+/// rows or touching upstream rule brands.
+const BUILTIN_BEHAVIOR_SIGNATURES: [(u32, &str); 6] = [
+    (9_100_001, "行为检测：周期性信标通信"),
+    (9_100_002, "行为检测：DNS 隧道或隐蔽信道"),
+    (9_100_003, "行为检测：疑似加密货币挖矿通信"),
+    (9_100_004, "行为检测：内网新主机首次发现"),
+    (9_100_005, "行为检测：内网新服务首次发现"),
+    (9_100_006, "行为检测：端口或主机扫描"),
+];
+
+fn builtin_behavior_signature_zh(signature_id: u32, signature: &str) -> Option<String> {
+    BUILTIN_BEHAVIOR_SIGNATURES
+        .iter()
+        .find(|(id, text)| *id == signature_id && *text == signature)
+        .map(|(_, text)| (*text).to_owned())
 }
 
 /// Re-read `signature_labels` every [`REFRESH_INTERVAL`] until shutdown.
@@ -848,6 +870,31 @@ mod tests {
             translate_signature("Feodo Tracker C2 203.0.113.9 (pending) Dridex"),
             None
         );
+    }
+
+    #[test]
+    fn builtin_behavior_signatures_have_a_chinese_fallback() {
+        let labels = SignatureLabels::empty();
+        for (signature_id, signature) in [
+            (9_100_001, "行为检测：周期性信标通信"),
+            (9_100_002, "行为检测：DNS 隧道或隐蔽信道"),
+            (9_100_003, "行为检测：疑似加密货币挖矿通信"),
+            (9_100_004, "行为检测：内网新主机首次发现"),
+            (9_100_005, "行为检测：内网新服务首次发现"),
+            (9_100_006, "行为检测：端口或主机扫描"),
+        ] {
+            assert_eq!(
+                labels.signature_zh(signature_id, signature).as_deref(),
+                Some(signature)
+            );
+            assert_eq!(
+                labels.exact_signature_zh(signature_id, signature),
+                None,
+                "built-in fallback must not require a SQLite row"
+            );
+            assert_eq!(labels.signature_zh(signature_id, "wrong text"), None);
+            assert_eq!(labels.signature_zh(9_100_099, signature), None);
+        }
     }
 
     #[test]

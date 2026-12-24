@@ -1094,3 +1094,270 @@ async fn alert_list_limit_500_fits_clickhouse_limits() {
         "limit=500 list took too long: {elapsed:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn flowless_alerts_do_not_pollute_related_timeline_or_export() {
+    sentinel::logging::init_tracing();
+    let database = format!(
+        "sentinel_flowless_it_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_micros()
+    );
+    let clickhouse = clickhouse_config(&database);
+    let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), &database);
+    let store = ClickHouseStore::connect(&clickhouse).await.unwrap();
+    store
+        .bootstrap_client()
+        .query(&format!("DROP DATABASE IF EXISTS {database}"))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    for (name, role) in [("viewer1", Role::Viewer), ("analyst1", Role::Analyst)] {
+        auth::create_user(
+            sqlite.pool(),
+            name,
+            PASSWORD,
+            role,
+            auth::PasswordConfig {
+                memory_kib: 8,
+                iterations: 1,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mut config = config();
+    config.storage.clickhouse = clickhouse.clone();
+    let settings = Arc::new(sentinel::settings::SettingsRuntime::new(config.clone()));
+    let app = router(AppState {
+        auth: AuthState::new(sqlite, config.auth.clone()),
+        config: Arc::new(config),
+        store: Arc::new(ClickHouseStore::connect(&clickhouse).await.unwrap()),
+        started: Instant::now(),
+        web: WebSource::Embedded,
+        telemetry: Arc::new(Telemetry::new(16)),
+        settings,
+        labels: sentinel::labels::SignatureLabels::empty_shared(),
+        control: sentinel::service_control::ServiceControl::default(),
+    });
+    let viewer = login(&app, "viewer1").await;
+    let analyst = login(&app, "analyst1").await;
+
+    let ts = Utc::now() - ChronoDuration::minutes(5);
+    let mut rows = vec![
+        // Two unrelated behavior alerts share flow_id = 0; the new-host
+        // sentinel proto "ip" must be accepted by the grouped APIs.
+        test_alert(
+            ts,
+            9001,
+            0,
+            ipv4_mapped(10, 0, 0, 1),
+            ipv4_mapped(10, 0, 0, 10),
+            443,
+            "behavior",
+            3,
+            "",
+            "",
+        ),
+        test_alert(
+            ts + ChronoDuration::seconds(10),
+            9002,
+            0,
+            ipv4_mapped(10, 0, 0, 2),
+            ipv4_mapped(10, 0, 0, 20),
+            8443,
+            "behavior",
+            3,
+            "",
+            "",
+        ),
+        // Two normal alerts share a real flow id.
+        test_alert(
+            ts,
+            9003,
+            77_777,
+            ipv4_mapped(10, 0, 1, 1),
+            ipv4_mapped(10, 0, 1, 2),
+            80,
+            "network_attack",
+            2,
+            "",
+            "",
+        ),
+        test_alert(
+            ts + ChronoDuration::seconds(10),
+            9004,
+            77_777,
+            ipv4_mapped(10, 0, 1, 3),
+            ipv4_mapped(10, 0, 1, 4),
+            8080,
+            "network_attack",
+            2,
+            "",
+            "",
+        ),
+    ];
+    rows[0].proto = "ip".to_owned();
+    insert_test_alerts(&store, &rows).await;
+
+    // A pcap row with the placeholder flow_id = 0 must not leak into the
+    // flowless alert's capture list.
+    store
+        .client()
+        .query(
+            "INSERT INTO pcap \
+             (ts, sensor_id, flow_id, signature_id, path, size, sha256, \
+              first_pkt_ts, last_pkt_ts, packets, truncated) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-a', 0, 0, \
+                     '2026/12/16/flowless.pcap.zst', 10, toFixedString(?, 64), \
+                     fromUnixTimestamp64Micro(?, 'UTC'), \
+                     fromUnixTimestamp64Micro(?, 'UTC'), 1, 0)",
+        )
+        .bind(ts.timestamp_micros())
+        .bind("00".repeat(32))
+        .bind(ts.timestamp_micros())
+        .bind(ts.timestamp_micros())
+        .execute()
+        .await
+        .unwrap();
+
+    let (status, related) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/9001/related?sensor_id=sensor-a&window_seconds=3600",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{related}");
+    assert!(
+        related["same_flow"].as_array().unwrap().is_empty(),
+        "flow_id=0 behavior alerts must not join same_flow: {related}"
+    );
+
+    let (status, timeline) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/9001/timeline?sensor_id=sensor-a&window_seconds=3600",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{timeline}");
+    assert!(
+        timeline["items"].as_array().unwrap().is_empty(),
+        "flow_id=0 timeline must be empty: {timeline}"
+    );
+    assert_eq!(timeline["truncated"], false);
+    assert_eq!(timeline["flow_id"], "0");
+
+    let (status, pcap) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/pcap?alert_id=9001&sensor_id=sensor-a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pcap}");
+    assert!(
+        pcap["items"].as_array().unwrap().is_empty(),
+        "flowless pcap list must be empty: {pcap}"
+    );
+    assert!(pcap.get("next_cursor").is_none(), "{pcap}");
+
+    let (status, export) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/9001/export?sensor_id=sensor-a&window_seconds=3600",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{export}");
+    assert!(
+        export["related"]["same_flow"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "flowless export same_flow must be empty: {export}"
+    );
+    assert!(
+        export["timeline"]["items"].as_array().unwrap().is_empty(),
+        "flowless export timeline must be empty: {export}"
+    );
+    assert!(
+        export["pcap"]["items"].as_array().unwrap().is_empty(),
+        "flowless export pcap must be empty: {export}"
+    );
+
+    // Non-zero flow ids keep the existing same-flow and timeline behaviour.
+    let (status, related) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/9003/related?sensor_id=sensor-a&window_seconds=3600",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{related}");
+    let same_flow = related["same_flow"].as_array().unwrap();
+    assert_eq!(same_flow.len(), 1, "{related}");
+    assert_eq!(same_flow[0]["alert_id"], "9004");
+
+    let (status, timeline) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/9003/timeline?sensor_id=sensor-a&window_seconds=3600",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{timeline}");
+    let items = timeline["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{timeline}");
+    for item in items {
+        assert_eq!(item["kind"], "alert", "{item}");
+        assert_eq!(item["flow_id"], "77777", "{item}");
+    }
+
+    // Group events and group-level triage accept the non-empty "ip" proto.
+    let window = format!(
+        "from={}&to={}",
+        secs(ts - ChronoDuration::seconds(60)),
+        secs(ts + ChronoDuration::seconds(120))
+    );
+    let key_query = format!(
+        "sensor_id=sensor-a&src_ip=10.0.0.1&dst_ip=10.0.0.10&dst_port=443&proto=ip&{window}"
+    );
+    let (status, events) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/groups/events?{key_query}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    assert!(!events["items"].as_array().unwrap().is_empty(), "{events}");
+    assert!(events["total_events"].as_u64().unwrap() >= 1, "{events}");
+
+    let secret = analyst
+        .split_once('=')
+        .map_or(analyst.as_str(), |(_, value)| value);
+    let csrf = auth::csrf_token_for_session(secret);
+    let request = json_request(
+        "POST",
+        "/api/v1/alerts/groups/state",
+        serde_json::json!({
+            "groups": [{
+                "sensor_id": "sensor-a",
+                "src_ip": "10.0.0.1",
+                "dst_ip": "10.0.0.10",
+                "dst_port": 443,
+                "proto": "ip"
+            }],
+            "status": "acknowledged"
+        }),
+    );
+    let mut request = with_cookie(request, &analyst);
+    request.headers_mut().insert(
+        "x-csrf-token".parse::<header::HeaderName>().unwrap(),
+        csrf.parse().unwrap(),
+    );
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["updated"], 1, "{body}");
+}

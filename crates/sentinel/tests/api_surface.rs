@@ -625,6 +625,56 @@ fn openapi_settings_contract_drops_versions_drafts_and_rollback() {
             "SettingsResponse missing {kept}"
         );
     }
+    for field in [
+        "behavior_enabled",
+        "behavior_interval_secs",
+        "behavior_lookback_secs",
+        "behavior_cooldown_secs",
+        "behavior_query_timeout_ms",
+        "behavior_max_alerts_per_run",
+        "behavior_beacon_enabled",
+        "behavior_beacon_min_connections",
+        "behavior_beacon_max_jitter",
+        "behavior_dns_tunnel_enabled",
+        "behavior_dns_tunnel_min_queries",
+        "behavior_dns_tunnel_min_entropy",
+        "behavior_mining_enabled",
+        "behavior_mining_min_connections",
+        "behavior_discovery_scan_enabled",
+        "behavior_scan_min_ports",
+        "behavior_scan_min_hosts",
+        "behavior_scan_window_secs",
+    ] {
+        assert!(
+            settings.contains_key(field),
+            "SettingsResponse missing {field}"
+        );
+    }
+    let patch = schemas["SettingsPatch"]["properties"]
+        .as_object()
+        .expect("SettingsPatch properties");
+    for field in [
+        "behavior_enabled",
+        "behavior_interval_secs",
+        "behavior_lookback_secs",
+        "behavior_cooldown_secs",
+        "behavior_query_timeout_ms",
+        "behavior_max_alerts_per_run",
+        "behavior_beacon_enabled",
+        "behavior_beacon_min_connections",
+        "behavior_beacon_max_jitter",
+        "behavior_dns_tunnel_enabled",
+        "behavior_dns_tunnel_min_queries",
+        "behavior_dns_tunnel_min_entropy",
+        "behavior_mining_enabled",
+        "behavior_mining_min_connections",
+        "behavior_discovery_scan_enabled",
+        "behavior_scan_min_ports",
+        "behavior_scan_min_hosts",
+        "behavior_scan_window_secs",
+    ] {
+        assert!(patch.contains_key(field), "SettingsPatch missing {field}");
+    }
     let last_apply = schemas["SettingsLastApply"]["properties"]
         .as_object()
         .expect("SettingsLastApply properties");

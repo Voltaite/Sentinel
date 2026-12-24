@@ -86,6 +86,7 @@
 		EVENT_TYPE_LABELS,
 		alertKey,
 		eventTypeLabel,
+		formatProtocolValue,
 		protocolLabel,
 		resolveTriageStatus,
 		severityBadge,
@@ -2222,7 +2223,7 @@
 										data-column="protocol"
 										class="num hidden items-center border border-line bg-sunken px-1 text-[11px] leading-4 text-ink-2 md:inline-flex"
 									>
-										{group.proto}
+										{formatProtocolValue(group.proto)}
 									</span>
 								{/if}
 
@@ -2272,7 +2273,7 @@
 										<span class="num break-all">{endpointText}</span>
 									{/if}
 									{#if columnPrefs.protocol}
-										<span>{group.proto}</span>
+										<span>{formatProtocolValue(group.proto)}</span>
 									{/if}
 									{#if columnPrefs.count}
 										<span

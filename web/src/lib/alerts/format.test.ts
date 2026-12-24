@@ -8,9 +8,11 @@ import {
 	eventTypeLabel,
 	formatBytes,
 	formatFlowId,
+	formatProtocolValue,
 	mitreTacticLabel,
 	mitreTechniqueLabel,
 	pcapRefStatusLabel,
+	protocolLabel,
 	resolveTriageStatus,
 	ruleDirectionLabel,
 	redactUpstreamNames,
@@ -56,6 +58,7 @@ describe('presentation helpers', () => {
 		expect(triageStatusMeta('closed').label).toBe('已关闭');
 		expect(triageStatusMeta('false_positive').label).toBe('误报');
 		expect(eventTypeLabel('scan_probe')).toBe('扫描探测');
+		expect(eventTypeLabel('behavior')).toBe('行为检测');
 		expect(eventTypeLabel('custom_type')).toBe('custom_type');
 	});
 
@@ -95,6 +98,31 @@ describe('presentation helpers', () => {
 		expect(pcapRefStatusLabel('')).toBe('—');
 		expect(pcapRefStatusLabel(null)).toBe('—');
 		expect(pcapRefStatusLabel('   ')).toBe('—');
+	});
+
+	it('formats protocol sentinel values without exposing raw internal keys or blanks', () => {
+		expect(protocolLabel({ proto: 'ip', app_proto: '' })).toBe('IP');
+		expect(protocolLabel({ proto: 'IP', app_proto: '' })).toBe('IP');
+		expect(protocolLabel({ proto: 'other', app_proto: '' })).toBe('其他');
+		expect(protocolLabel({ proto: 'unknown', app_proto: '' })).toBe('未知');
+		expect(protocolLabel({ proto: '', app_proto: '' })).toBe('—');
+		expect(protocolLabel({ proto: '   ', app_proto: '' })).toBe('—');
+		expect(protocolLabel({ proto: 'TCP', app_proto: 'http' })).toBe('TCP/http');
+		expect(protocolLabel({ proto: 'TCP', app_proto: 'TCP' })).toBe('TCP');
+		expect(formatProtocolValue('ip')).toBe('IP');
+		expect(formatProtocolValue('OTHER')).toBe('其他');
+		expect(formatProtocolValue('Unknown')).toBe('未知');
+		expect(formatProtocolValue('other')).toBe('其他');
+		expect(formatProtocolValue('unknown')).toBe('未知');
+		expect(formatProtocolValue('')).toBe('—');
+		expect(formatProtocolValue(null)).toBe('—');
+		for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+			expect(formatProtocolValue(key), key).toBe(key);
+			expect(protocolLabel({ proto: key, app_proto: '' }), key).toBe(key);
+			expect(typeof formatProtocolValue(key), key).toBe('string');
+		}
+		expect(formatProtocolValue('tcp')).toBe('tcp');
+		expect(formatProtocolValue('UDP')).toBe('UDP');
 	});
 
 	it('maps actions and rule directions to Chinese labels and falls back to the raw value', () => {

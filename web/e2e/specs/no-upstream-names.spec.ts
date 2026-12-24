@@ -515,6 +515,13 @@ test('customer pages hide upstream and open-source component names outside /abou
 	await expectNoUpstreamNames(page, '/settings config edit', '系统设置');
 	await expectNoLegacySettingsCopy(page, '/settings config edit');
 
+	await selectSettingsGroup(page, '行为检测');
+	await expect(page.locator('[role="tabpanel"][aria-label="行为检测"]')).toBeVisible();
+	await expect(page.getByText('启用行为检测')).toBeVisible();
+	await expectNoLegacyRawAttributes(page, '/settings behavior');
+	await expectNoUpstreamNames(page, '/settings behavior', '行为检测');
+	await expectNoLegacySettingsCopy(page, '/settings behavior');
+
 	await selectSettingsGroup(page, '规则调度');
 	const sourceList = page.getByRole('list', { name: '规则源列表' });
 	await expect(sourceList).toBeVisible();

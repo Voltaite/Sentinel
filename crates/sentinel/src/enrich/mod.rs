@@ -27,6 +27,7 @@ pub mod asset;
 pub mod geoip;
 pub mod rule_meta;
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -211,7 +212,8 @@ impl Enricher {
         };
         self.alerts.fetch_add(1, Ordering::Relaxed);
 
-        let mut enrichment = Enrichment::default();
+        let common = event.common();
+        let mut enrichment = self.enrich_endpoints(common.src_ip, common.dest_ip);
 
         if let Some(signature_id) = alert.signature_id
             && let Some(rules) = self.rules.load().as_ref()
@@ -221,14 +223,25 @@ impl Enricher {
             enrichment.rule_direction = meta.direction.to_string();
         }
 
-        let common = event.common();
+        enrichment
+    }
+
+    /// Compute asset and GeoIP enrichment for a source/destination address
+    /// pair without requiring an EVE event. The behavior detection engine
+    /// uses this so its alerts participate in asset details, GeoIP columns
+    /// and related-alert grouping like EVE alerts.
+    ///
+    /// Rule source and rule direction are left empty; callers set them.
+    #[must_use]
+    pub fn enrich_pair(&self, src_ip: Option<IpAddr>, dest_ip: Option<IpAddr>) -> Enrichment {
+        self.enrich_endpoints(src_ip, dest_ip)
+    }
+
+    fn enrich_endpoints(&self, src_ip: Option<IpAddr>, dest_ip: Option<IpAddr>) -> Enrichment {
+        let mut enrichment = Enrichment::default();
         let assets = self.assets.load();
-        let src = common
-            .src_ip
-            .and_then(|ip| assets.as_ref().and_then(|assets| assets.lookup(ip)));
-        let dst = common
-            .dest_ip
-            .and_then(|ip| assets.as_ref().and_then(|assets| assets.lookup(ip)));
+        let src = src_ip.and_then(|ip| assets.as_ref().and_then(|assets| assets.lookup(ip)));
+        let dst = dest_ip.and_then(|ip| assets.as_ref().and_then(|assets| assets.lookup(ip)));
 
         if let Some(hit) = &src {
             enrichment.src_asset = hit.asset.name.clone();
@@ -253,13 +266,13 @@ impl Enricher {
             }
         }
 
-        if let Some(ip) = common.src_ip {
+        if let Some(ip) = src_ip {
             let info = self.geoip.lookup(ip);
             enrichment.src_country = info.country;
             enrichment.src_asn = info.asn;
             enrichment.src_org = info.org;
         }
-        if let Some(ip) = common.dest_ip {
+        if let Some(ip) = dest_ip {
             let info = self.geoip.lookup(ip);
             enrichment.dst_country = info.country;
             enrichment.dst_asn = info.asn;

@@ -77,6 +77,9 @@ describe('overview metric formatting', () => {
 		expect(formatProtocolLabel('tcp', 'tcp')).toBe('tcp');
 		expect(formatProtocolLabel(' tcp ', null)).toBe('tcp');
 		expect(formatProtocolLabel('', '')).toBe('未知');
+		expect(formatProtocolLabel('ip', '')).toBe('IP');
+		expect(formatProtocolLabel('other', '')).toBe('其他');
+		expect(formatProtocolLabel('unknown', '')).toBe('未知');
 		expect(severityRowLabel(1)).toBe('高危');
 		expect(severityRowLabel(2)).toBe('中危');
 		expect(severityRowLabel(3)).toBe('低危');

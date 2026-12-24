@@ -56,6 +56,9 @@ const SYSLOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 /// Upper bound for one rule-failure alert sink delivery (`ClickHouse` or
 /// syslog); sinks run in parallel so a slow ClickHouse cannot hold up syslog.
 const RULE_ALERT_SINK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for the behavior detection task to stop at shutdown before it
+/// is aborted; a running ClickHouse query must not delay shutdown.
+const BEHAVIOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// First delay before retrying the ClickHouse schema migration.
 const SCHEMA_RETRY_INITIAL: Duration = Duration::from_secs(5);
 /// Upper bound for the schema migration retry.
@@ -434,6 +437,7 @@ pub async fn serve(config: Config) -> Result<()> {
         Arc::clone(&telemetry),
         stop_rx.clone(),
     ));
+    let behavior_sender = sender.clone();
     let consumer = tokio::spawn(consumer::run(
         Arc::clone(&config),
         sender,
@@ -446,6 +450,23 @@ pub async fn serve(config: Config) -> Result<()> {
             .with_alert_forwarder(Some(alert_forwarder))
             .run(receiver, stop_rx.clone()),
     );
+    let mut behavior_task = if config.behavior.enabled {
+        info!(
+            target: "sentinel::server",
+            "behavior detection is enabled; running every {}s over a {}s lookback",
+            config.behavior.interval_secs,
+            config.behavior.lookback_secs
+        );
+        Some(tokio::spawn(crate::behavior::supervise(
+            Arc::clone(&config),
+            Arc::clone(&store),
+            auth.pool().clone(),
+            behavior_sender,
+            stop_rx.clone(),
+        )))
+    } else {
+        None
+    };
     let mut rules_task = if config.rules.enabled {
         info!(
             target: "sentinel::server",
@@ -511,6 +532,23 @@ pub async fn serve(config: Config) -> Result<()> {
     let _ = stop_tx.send(true);
     if let Err(err) = consumer.await {
         warn!(target: "sentinel::server", "EVE consumer task ended abnormally: {err}");
+    }
+    if let Some(task) = &mut behavior_task {
+        match timeout(BEHAVIOR_SHUTDOWN_TIMEOUT, &mut *task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(
+                target: "sentinel::server",
+                "behavior detection task ended abnormally: {err}"
+            ),
+            Err(_) => {
+                warn!(
+                    target: "sentinel::server",
+                    "behavior detection did not stop in time; aborting it"
+                );
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
     match timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer).await {
         Ok(Ok(())) => info!(target: "sentinel::server", "writer stopped"),

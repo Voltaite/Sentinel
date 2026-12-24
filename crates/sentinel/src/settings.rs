@@ -2301,6 +2301,114 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         new.rules.allow_insecure_http
     );
     check!("rules.sources", false, old.rules.sources, new.rules.sources);
+    check!(
+        "behavior.enabled",
+        false,
+        old.behavior.enabled,
+        new.behavior.enabled
+    );
+    check!(
+        "behavior.interval_secs",
+        false,
+        old.behavior.interval_secs,
+        new.behavior.interval_secs
+    );
+    check!(
+        "behavior.lookback_secs",
+        false,
+        old.behavior.lookback_secs,
+        new.behavior.lookback_secs
+    );
+    check!(
+        "behavior.cooldown_secs",
+        false,
+        old.behavior.cooldown_secs,
+        new.behavior.cooldown_secs
+    );
+    check!(
+        "behavior.query_timeout_ms",
+        false,
+        old.behavior.query_timeout_ms,
+        new.behavior.query_timeout_ms
+    );
+    check!(
+        "behavior.max_alerts_per_run",
+        false,
+        old.behavior.max_alerts_per_run,
+        new.behavior.max_alerts_per_run
+    );
+    check!(
+        "behavior.beacon_enabled",
+        false,
+        old.behavior.beacon_enabled,
+        new.behavior.beacon_enabled
+    );
+    check!(
+        "behavior.beacon_min_connections",
+        false,
+        old.behavior.beacon_min_connections,
+        new.behavior.beacon_min_connections
+    );
+    check!(
+        "behavior.beacon_max_jitter",
+        false,
+        old.behavior.beacon_max_jitter,
+        new.behavior.beacon_max_jitter
+    );
+    check!(
+        "behavior.dns_tunnel_enabled",
+        false,
+        old.behavior.dns_tunnel_enabled,
+        new.behavior.dns_tunnel_enabled
+    );
+    check!(
+        "behavior.dns_tunnel_min_queries",
+        false,
+        old.behavior.dns_tunnel_min_queries,
+        new.behavior.dns_tunnel_min_queries
+    );
+    check!(
+        "behavior.dns_tunnel_min_entropy",
+        false,
+        old.behavior.dns_tunnel_min_entropy,
+        new.behavior.dns_tunnel_min_entropy
+    );
+    check!(
+        "behavior.mining_enabled",
+        false,
+        old.behavior.mining_enabled,
+        new.behavior.mining_enabled
+    );
+    check!(
+        "behavior.mining_min_connections",
+        false,
+        old.behavior.mining_min_connections,
+        new.behavior.mining_min_connections
+    );
+    check!(
+        "behavior.discovery_scan_enabled",
+        false,
+        old.behavior.discovery_scan_enabled,
+        new.behavior.discovery_scan_enabled
+    );
+    check!(
+        "behavior.scan_min_ports",
+        false,
+        old.behavior.scan_min_ports,
+        new.behavior.scan_min_ports
+    );
+    check!(
+        "behavior.scan_min_hosts",
+        false,
+        old.behavior.scan_min_hosts,
+        new.behavior.scan_min_hosts
+    );
+    check!(
+        "behavior.scan_window_secs",
+        false,
+        old.behavior.scan_window_secs,
+        new.behavior.scan_window_secs
+    );
     check!("ntp.enabled", true, old.ntp.enabled, new.ntp.enabled);
     check!("ntp.servers", true, old.ntp.servers, new.ntp.servers);
     check!(
@@ -3738,6 +3846,42 @@ pub struct SettingsPatch {
     pub ntp_enabled: Option<bool>,
     /// `ntp.servers`: ordered NTP server hostnames or IP addresses (max 8).
     pub ntp_servers: Option<Vec<String>>,
+    /// `behavior.enabled`: run the periodic behavior detection engine.
+    pub behavior_enabled: Option<bool>,
+    /// `behavior.interval_secs`.
+    pub behavior_interval_secs: Option<u64>,
+    /// `behavior.lookback_secs`.
+    pub behavior_lookback_secs: Option<u64>,
+    /// `behavior.cooldown_secs`.
+    pub behavior_cooldown_secs: Option<u64>,
+    /// `behavior.query_timeout_ms`.
+    pub behavior_query_timeout_ms: Option<u64>,
+    /// `behavior.max_alerts_per_run`.
+    pub behavior_max_alerts_per_run: Option<u32>,
+    /// `behavior.beacon_enabled`.
+    pub behavior_beacon_enabled: Option<bool>,
+    /// `behavior.beacon_min_connections`.
+    pub behavior_beacon_min_connections: Option<u32>,
+    /// `behavior.beacon_max_jitter`.
+    pub behavior_beacon_max_jitter: Option<f64>,
+    /// `behavior.dns_tunnel_enabled`.
+    pub behavior_dns_tunnel_enabled: Option<bool>,
+    /// `behavior.dns_tunnel_min_queries`.
+    pub behavior_dns_tunnel_min_queries: Option<u32>,
+    /// `behavior.dns_tunnel_min_entropy`.
+    pub behavior_dns_tunnel_min_entropy: Option<f64>,
+    /// `behavior.mining_enabled`.
+    pub behavior_mining_enabled: Option<bool>,
+    /// `behavior.mining_min_connections`.
+    pub behavior_mining_min_connections: Option<u32>,
+    /// `behavior.discovery_scan_enabled`.
+    pub behavior_discovery_scan_enabled: Option<bool>,
+    /// `behavior.scan_min_ports`.
+    pub behavior_scan_min_ports: Option<u32>,
+    /// `behavior.scan_min_hosts`.
+    pub behavior_scan_min_hosts: Option<u32>,
+    /// `behavior.scan_window_secs`.
+    pub behavior_scan_window_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -4077,6 +4221,60 @@ fn apply_patch(
     }
     if let Some(value) = &patch.ntp_servers {
         config.ntp.servers = value.clone();
+    }
+    if let Some(value) = patch.behavior_enabled {
+        config.behavior.enabled = value;
+    }
+    if let Some(value) = patch.behavior_interval_secs {
+        config.behavior.interval_secs = value;
+    }
+    if let Some(value) = patch.behavior_lookback_secs {
+        config.behavior.lookback_secs = value;
+    }
+    if let Some(value) = patch.behavior_cooldown_secs {
+        config.behavior.cooldown_secs = value;
+    }
+    if let Some(value) = patch.behavior_query_timeout_ms {
+        config.behavior.query_timeout_ms = value;
+    }
+    if let Some(value) = patch.behavior_max_alerts_per_run {
+        config.behavior.max_alerts_per_run = value;
+    }
+    if let Some(value) = patch.behavior_beacon_enabled {
+        config.behavior.beacon_enabled = value;
+    }
+    if let Some(value) = patch.behavior_beacon_min_connections {
+        config.behavior.beacon_min_connections = value;
+    }
+    if let Some(value) = patch.behavior_beacon_max_jitter {
+        config.behavior.beacon_max_jitter = value;
+    }
+    if let Some(value) = patch.behavior_dns_tunnel_enabled {
+        config.behavior.dns_tunnel_enabled = value;
+    }
+    if let Some(value) = patch.behavior_dns_tunnel_min_queries {
+        config.behavior.dns_tunnel_min_queries = value;
+    }
+    if let Some(value) = patch.behavior_dns_tunnel_min_entropy {
+        config.behavior.dns_tunnel_min_entropy = value;
+    }
+    if let Some(value) = patch.behavior_mining_enabled {
+        config.behavior.mining_enabled = value;
+    }
+    if let Some(value) = patch.behavior_mining_min_connections {
+        config.behavior.mining_min_connections = value;
+    }
+    if let Some(value) = patch.behavior_discovery_scan_enabled {
+        config.behavior.discovery_scan_enabled = value;
+    }
+    if let Some(value) = patch.behavior_scan_min_ports {
+        config.behavior.scan_min_ports = value;
+    }
+    if let Some(value) = patch.behavior_scan_min_hosts {
+        config.behavior.scan_min_hosts = value;
+    }
+    if let Some(value) = patch.behavior_scan_window_secs {
+        config.behavior.scan_window_secs = value;
     }
     Ok(())
 }
@@ -5534,6 +5732,111 @@ url = "https://example.test/rules/multiline.rules"
             diff.contains("+url = \"https://example.test/***/feed.***?format=***\""),
             "new-side source context selects legacy: {diff}"
         );
+    }
+
+    #[test]
+    fn behavior_patch_fields_validate_and_need_restart() {
+        let mut config = Config::default();
+        assert!(!config.behavior.enabled);
+        let patch = SettingsPatch {
+            behavior_enabled: Some(true),
+            behavior_interval_secs: Some(120),
+            behavior_lookback_secs: Some(1_200),
+            behavior_cooldown_secs: Some(600),
+            behavior_query_timeout_ms: Some(2_000),
+            behavior_max_alerts_per_run: Some(7),
+            behavior_beacon_enabled: Some(false),
+            behavior_beacon_min_connections: Some(20),
+            behavior_beacon_max_jitter: Some(0.1),
+            behavior_dns_tunnel_enabled: Some(false),
+            behavior_dns_tunnel_min_queries: Some(40),
+            behavior_dns_tunnel_min_entropy: Some(4.0),
+            behavior_mining_enabled: Some(false),
+            behavior_mining_min_connections: Some(8),
+            behavior_discovery_scan_enabled: Some(false),
+            behavior_scan_min_ports: Some(25),
+            behavior_scan_min_hosts: Some(12),
+            behavior_scan_window_secs: Some(120),
+            ..SettingsPatch::default()
+        };
+        let mut actions = Vec::new();
+        let mut keys = Vec::new();
+        apply_patch(&mut config, &patch, &mut actions, &mut keys).unwrap();
+        assert!(config.validate().is_ok());
+        assert!(config.behavior.enabled);
+        assert_eq!(config.behavior.interval_secs, 120);
+        assert_eq!(config.behavior.lookback_secs, 1_200);
+        assert_eq!(config.behavior.cooldown_secs, 600);
+        assert_eq!(config.behavior.query_timeout_ms, 2_000);
+        assert_eq!(config.behavior.max_alerts_per_run, 7);
+        assert!(!config.behavior.beacon_enabled);
+        assert_eq!(config.behavior.beacon_min_connections, 20);
+        assert!((config.behavior.beacon_max_jitter - 0.1).abs() < f64::EPSILON);
+        assert!(!config.behavior.dns_tunnel_enabled);
+        assert_eq!(config.behavior.dns_tunnel_min_queries, 40);
+        assert!((config.behavior.dns_tunnel_min_entropy - 4.0).abs() < f64::EPSILON);
+        assert!(!config.behavior.mining_enabled);
+        assert_eq!(config.behavior.mining_min_connections, 8);
+        assert!(!config.behavior.discovery_scan_enabled);
+        assert_eq!(config.behavior.scan_min_ports, 25);
+        assert_eq!(config.behavior.scan_min_hosts, 12);
+        assert_eq!(config.behavior.scan_window_secs, 120);
+
+        let changed = changed_keys(&Config::default(), &config);
+        for key in [
+            "behavior.enabled",
+            "behavior.interval_secs",
+            "behavior.lookback_secs",
+            "behavior.cooldown_secs",
+            "behavior.query_timeout_ms",
+            "behavior.max_alerts_per_run",
+            "behavior.beacon_enabled",
+            "behavior.beacon_min_connections",
+            "behavior.beacon_max_jitter",
+            "behavior.dns_tunnel_enabled",
+            "behavior.dns_tunnel_min_queries",
+            "behavior.dns_tunnel_min_entropy",
+            "behavior.mining_enabled",
+            "behavior.mining_min_connections",
+            "behavior.discovery_scan_enabled",
+            "behavior.scan_min_ports",
+            "behavior.scan_min_hosts",
+            "behavior.scan_window_secs",
+        ] {
+            let entry = changed
+                .iter()
+                .find(|(name, _)| *name == key)
+                .unwrap_or_else(|| panic!("missing changed key {key}"));
+            assert!(!entry.1, "{key} must require a restart, not hot apply");
+        }
+
+        let mut invalid = config.clone();
+        let invalid_patch = SettingsPatch {
+            behavior_lookback_secs: Some(600),
+            behavior_scan_window_secs: Some(601),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut invalid, &invalid_patch, &mut actions, &mut keys).unwrap();
+        let err = invalid.validate().unwrap_err();
+        let mapped = config_validation_error(err);
+        let SettingsError::InvalidConfig { field, message } = mapped else {
+            panic!("expected invalid config");
+        };
+        assert_eq!(field.as_deref(), Some("behavior.scan_window_secs"));
+        assert!(message.contains("behavior.scan_window_secs"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn behavior_changes_are_reported_as_needs_restart() {
+        let runtime = SettingsRuntime::new(Config::default());
+        let mut updated = Config::default();
+        updated.behavior.enabled = true;
+        updated.behavior.interval_secs = 60;
+        runtime.apply_runtime(&updated).await.unwrap();
+        let restart = runtime.needs_restart();
+        assert!(restart.iter().any(|key| key == "behavior.enabled"));
+        assert!(restart.iter().any(|key| key == "behavior.interval_secs"));
+        assert!(!runtime.can_hot("behavior.enabled"));
     }
 
     #[test]

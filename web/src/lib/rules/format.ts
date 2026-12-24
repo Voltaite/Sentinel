@@ -78,6 +78,8 @@ export function sourceDisplayName(name: string): string {
 			return '僵尸网络 C2 规则（历史兼容）';
 		case 'abuse.ch/sslbl-ja3':
 			return '恶意 TLS 指纹规则（历史兼容）';
+		case 'behavior':
+			return '行为检测规则';
 		default:
 			return trimmed;
 	}
@@ -91,7 +93,8 @@ const SOURCE_DISPLAY_KEYS = [
 	'ipsum',
 	'local',
 	'abuse.ch/feodotracker',
-	'abuse.ch/sslbl-ja3'
+	'abuse.ch/sslbl-ja3',
+	'behavior'
 ] as const;
 
 /** Resolve a customer-facing source display name back to its raw source key. */
@@ -129,6 +132,8 @@ export function sourceDescription(name: string): string | null {
 			return '拦截僵尸网络命令与控制地址（历史兼容来源）';
 		case 'abuse.ch/sslbl-ja3':
 			return '按 TLS 客户端指纹拦截已知恶意程序（历史兼容来源）';
+		case 'behavior':
+			return '按通信行为特征识别周期信标、隧道、挖矿与扫描等异常活动';
 		default:
 			return null;
 	}
@@ -161,7 +166,8 @@ const RULE_SOURCE_KEYS = [
 	'abuse.ch/urlhaus',
 	'abuse.ch/sslbl-ja3',
 	'et/open',
-	'ipsum'
+	'ipsum',
+	'behavior'
 ] as const;
 
 function escapeRegExp(value: string): string {

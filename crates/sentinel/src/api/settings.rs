@@ -208,6 +208,42 @@ pub struct SettingsResponse {
     pub ntp_enabled: bool,
     /// Ordered NTP servers configured for the host.
     pub ntp_servers: Vec<String>,
+    /// Whether periodic behavior detection is enabled.
+    pub behavior_enabled: bool,
+    /// Behavior detection round interval in seconds.
+    pub behavior_interval_secs: u64,
+    /// Behavior detection lookback window in seconds.
+    pub behavior_lookback_secs: u64,
+    /// Behavior alert cooldown in seconds.
+    pub behavior_cooldown_secs: u64,
+    /// Per-query ClickHouse timeout for behavior detection.
+    pub behavior_query_timeout_ms: u64,
+    /// Maximum alerts per behavior round.
+    pub behavior_max_alerts_per_run: u32,
+    /// Beacon model switch.
+    pub behavior_beacon_enabled: bool,
+    /// Beacon minimum connections.
+    pub behavior_beacon_min_connections: u32,
+    /// Beacon maximum interval jitter.
+    pub behavior_beacon_max_jitter: f64,
+    /// DNS tunnel model switch.
+    pub behavior_dns_tunnel_enabled: bool,
+    /// DNS tunnel minimum queries.
+    pub behavior_dns_tunnel_min_queries: u32,
+    /// DNS tunnel minimum entropy.
+    pub behavior_dns_tunnel_min_entropy: f64,
+    /// Mining model switch.
+    pub behavior_mining_enabled: bool,
+    /// Mining minimum connections.
+    pub behavior_mining_min_connections: u32,
+    /// New-host/new-service and scan model switch.
+    pub behavior_discovery_scan_enabled: bool,
+    /// Scan minimum distinct ports.
+    pub behavior_scan_min_ports: u32,
+    /// Scan minimum distinct hosts.
+    pub behavior_scan_min_hosts: u32,
+    /// Scan aggregation window in seconds.
+    pub behavior_scan_window_secs: u64,
     /// Internal applied version number, used to verify save results.
     pub applied_version: Option<i64>,
     /// Whether any generated file drifted from its applied hash.
@@ -426,6 +462,24 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         geoip_warning_days: config.geoip.warning_days,
         ntp_enabled: config.ntp.enabled,
         ntp_servers: config.ntp.servers.clone(),
+        behavior_enabled: config.behavior.enabled,
+        behavior_interval_secs: config.behavior.interval_secs,
+        behavior_lookback_secs: config.behavior.lookback_secs,
+        behavior_cooldown_secs: config.behavior.cooldown_secs,
+        behavior_query_timeout_ms: config.behavior.query_timeout_ms,
+        behavior_max_alerts_per_run: config.behavior.max_alerts_per_run,
+        behavior_beacon_enabled: config.behavior.beacon_enabled,
+        behavior_beacon_min_connections: config.behavior.beacon_min_connections,
+        behavior_beacon_max_jitter: config.behavior.beacon_max_jitter,
+        behavior_dns_tunnel_enabled: config.behavior.dns_tunnel_enabled,
+        behavior_dns_tunnel_min_queries: config.behavior.dns_tunnel_min_queries,
+        behavior_dns_tunnel_min_entropy: config.behavior.dns_tunnel_min_entropy,
+        behavior_mining_enabled: config.behavior.mining_enabled,
+        behavior_mining_min_connections: config.behavior.mining_min_connections,
+        behavior_discovery_scan_enabled: config.behavior.discovery_scan_enabled,
+        behavior_scan_min_ports: config.behavior.scan_min_ports,
+        behavior_scan_min_hosts: config.behavior.scan_min_hosts,
+        behavior_scan_window_secs: config.behavior.scan_window_secs,
         applied_version: snapshot.applied_version,
         drift: snapshot.drift.drift,
         drift_files: file_states(snapshot.drift.files),
