@@ -1978,18 +1978,28 @@ async fn build_related(
     // so ClickHouse reads a range of the sorting key instead of the whole
     // table; the address equality checks are answered by the bloom-filter
     // indexes on src_ip/dest_ip. All four run concurrently under one
-    // request budget.
+    // request budget. Alerts without a flow id (behavior alerts) skip the
+    // same-flow group: flow_id = 0 is not a real flow and must not relate
+    // unrelated behavior alerts to each other.
+    let flow = async {
+        if !has_flow_id(base.flow_id) {
+            Ok::<_, ApiError>((Vec::new(), false))
+        } else {
+            related_group(
+                state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "flow_id = ?",
+                vec![Bind::U64(base.flow_id)],
+            )
+            .await
+        }
+    };
     let (flow, five_tuple, src, dst) = tokio::join!(
-        related_group(
-            state,
-            &base.sensor_id,
-            from,
-            to,
-            base_micros,
-            base.alert_id,
-            "flow_id = ?",
-            vec![Bind::U64(base.flow_id)],
-        ),
+        flow,
         related_group(
             state,
             &base.sensor_id,
@@ -2157,8 +2167,14 @@ async fn build_timeline(
     let span = ChronoDuration::seconds(i64::from(window));
     let from = base.ts - span;
     let to = base.ts + span;
-    let (mut entries, truncated) =
-        query_timeline_rows(state, &base.sensor_id, base.flow_id, from, to).await?;
+    // Behavior alerts carry flow_id = 0; that is not a real flow. Querying
+    // flow_id = 0 would mix every flowless alert across the time window into
+    // one timeline, so return an empty timeline instead.
+    let (mut entries, truncated) = if has_flow_id(base.flow_id) {
+        query_timeline_rows(state, &base.sensor_id, base.flow_id, from, to).await?
+    } else {
+        (Vec::new(), false)
+    };
     entries.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.kind.cmp(&b.kind)));
     Ok(AlertTimelineResponse {
         alert_id: base.alert_id,
@@ -2927,14 +2943,18 @@ pub async fn export_alert(
         let state_body = read_alert_state(&state, alert_id).await?;
         let related = build_related(&state, &base, window).await?;
         let timeline = build_timeline(&state, &base, window).await?;
-        let (pcap_items, pcap_truncated) = super::pcap::alert_pcap_items(
-            &state,
-            &base.sensor_id,
-            base.flow_id,
-            base.ts.timestamp_micros(),
-            EXPORT_PCAP_LIMIT,
-        )
-        .await?;
+        let (pcap_items, pcap_truncated) = if has_flow_id(base.flow_id) {
+            super::pcap::alert_pcap_items(
+                &state,
+                &base.sensor_id,
+                base.flow_id,
+                base.ts.timestamp_micros(),
+                EXPORT_PCAP_LIMIT,
+            )
+            .await?
+        } else {
+            (Vec::new(), false)
+        };
 
         let mut alert_item = base.into_item(&state.labels);
         alert_item.triage_status = Some(state_body.status.clone());
@@ -3650,6 +3670,12 @@ struct TimelineHttpRow {
     hostname: String,
     uri: String,
     status: u16,
+}
+
+/// Whether an alert carries a real flow id. `0` is the placeholder used by
+/// behavior alerts and is not a flow identifier for `/related` or `/timeline`.
+fn has_flow_id(flow_id: u64) -> bool {
+    flow_id != 0
 }
 
 /// Read the five event tables for one `(sensor, flow, window)`.
@@ -5110,6 +5136,14 @@ mod tests {
         assert!(value["pcap"]["items"].is_array());
         let serialized = sanitized(&value);
         assert!(!serialized.contains("secret-token"));
+    }
+
+    #[test]
+    fn flowless_alerts_skip_same_flow_and_timeline_queries() {
+        assert!(!has_flow_id(0));
+        assert!(has_flow_id(1));
+        assert!(has_flow_id(9_100_001));
+        assert!(has_flow_id(u64::MAX));
     }
 
     fn sanitized(value: &serde_json::Value) -> String {

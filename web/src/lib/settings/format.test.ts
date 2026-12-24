@@ -169,8 +169,39 @@ describe('audit formatting', () => {
 		expect(configKeyLabel('rules.sources.abuse.ch/threatfox.auth_key')).toBe(
 			'规则源访问密钥（恶意软件情报规则）'
 		);
+		expect(configKeyLabel('rules.sources.behavior.auth_key')).toBe(
+			'规则源访问密钥（行为检测规则）'
+		);
 		expect(configKeyLabel('rules.sources.unknown.auth_key')).toBe('规则源访问密钥');
 		expect(configKeyLabel('unknown.config.key')).toBe('配置项');
+	});
+
+	it('labels the behavior section and every behavior key in Chinese', () => {
+		expect(configKeyLabel('behavior')).toBe('行为检测');
+		const labels: Record<string, string> = {
+			'behavior.enabled': '启用行为检测',
+			'behavior.interval_secs': '行为分析周期（秒）',
+			'behavior.lookback_secs': '行为分析回溯窗口（秒）',
+			'behavior.cooldown_secs': '行为告警冷却时间（秒）',
+			'behavior.query_timeout_ms': '行为分析查询超时（毫秒）',
+			'behavior.max_alerts_per_run': '单次分析最多告警数',
+			'behavior.beacon_enabled': '启用周期信标检测',
+			'behavior.beacon_min_connections': '信标检测最少连接数',
+			'behavior.beacon_max_jitter': '信标检测最大抖动比例',
+			'behavior.dns_tunnel_enabled': '启用 DNS 隧道检测',
+			'behavior.dns_tunnel_min_queries': 'DNS 隧道检测最少查询数',
+			'behavior.dns_tunnel_min_entropy': 'DNS 隧道检测最小熵值',
+			'behavior.mining_enabled': '启用疑似挖矿检测',
+			'behavior.mining_min_connections': '挖矿检测最少连接数',
+			'behavior.discovery_scan_enabled': '启用内网发现与端口扫描检测',
+			'behavior.scan_min_ports': '端口扫描最少端口数',
+			'behavior.scan_min_hosts': '扫描检测最少主机数',
+			'behavior.scan_window_secs': '扫描检测时间窗口（秒）'
+		};
+		for (const [key, label] of Object.entries(labels)) {
+			expect(configKeyLabel(key), key).toBe(label);
+			expect(configKeyLabel(key), key).not.toContain('behavior');
+		}
 	});
 });
 

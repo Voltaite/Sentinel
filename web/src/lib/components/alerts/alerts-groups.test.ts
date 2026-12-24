@@ -55,6 +55,7 @@ describe('alerts page grouped view contract', () => {
 			'data-testid="alert-group-mobile-status"',
 			'groupRuleDisplay(rule)',
 			'groupStatusDot(',
+			'formatProtocolValue(group.proto)',
 			'value={draft.proto}',
 			'组最高级别构成'
 		]) {

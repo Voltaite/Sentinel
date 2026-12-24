@@ -147,6 +147,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
   WebUI 设置页不能直接增删规则源，只能导入配置 TOML/apply。IPsum 含大量扫描器
   （Censys/Shodan 等），噪声与日志量偏高，建议先观察或改用 `levels/4.txt`
   （详见 `deploy/rules/README.md`）。
+- `[behavior]`：周期行为检测引擎（在 `sentinel serve` 内运行），默认
+  `enabled = false`，18 个配置项及校验范围见 §2.8；所有 `behavior.*` 字段均为
+  重启生效（`needs_restart`），不支持热更新。
 - `[ntp]`：`enabled`（默认 `true`）与 `servers`（默认
   `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
   最多 8 个，启用时至少 1 个；合法主机名/IPv4/IPv6 字面量，不接受端口、空格、
@@ -166,9 +169,10 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 项保存后自动重启。
 
 1. **编辑与暂存**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
-   GeoIP / 规则调度 / 认证安全”分组修改可编辑字段（NTP 字段为 `ntp_enabled`/
-   `ntp_servers`，位于设置页“时间同步”标签页，可查看主机状态并显式下发，见
-   §2.7）；修改即时加入仅浏览器内存的待保存队列（不持久化、不立即发写请求），
+   GeoIP / 行为检测 / 规则调度 / 认证安全”分组修改可编辑字段（行为检测分组含
+   18 个字段，默认关闭，见 §2.8；NTP 字段为 `ntp_enabled`/`ntp_servers`，位于
+   设置页“时间同步”标签页，可查看主机状态并显式下发，见 §2.7）；修改即时加入
+   仅浏览器内存的待保存队列（不持久化、不立即发写请求），
    顶栏「保存」按钮与保存队列面板展示待保存/失败/阻塞计数与阶段进度。点击顶栏
    「保存」后统一执行：配置阶段先 `PATCH /settings`（只写 `settings_desired`），
    再自动 `POST /settings/apply` 生成文件并生效。危险操作（服务重启/重载、NTP
@@ -180,7 +184,8 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    `extract_before_sec`/`extract_after_sec`，以及相对上次生效/基线发生变化的
    `ntp.enabled`/`ntp.servers`），`needs_restart` 中的字段需重启 `sentinel serve`
    （`pcap.mode`、`pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
-   `pcap.flows_dir`、`rules.sources`（含规则源访问密钥）等；旧 `pcap.enabled`/
+   `pcap.flows_dir`、`rules.sources`（含规则源访问密钥）、全部 `behavior.*` 18 个
+   键等；旧 `pcap.enabled`/
    `pcap_full_capture_ring` 仅在其改变有效 mode 时以 `pcap.mode` 报告，无实际变化的
    旧字段不触发重启）。NTP 配置变化会先经 `sentinel-control` helper 下发主机，失败
    则本次 apply 失败（`503 host_control_failed`）、保留当前生效配置（内部记录一条
@@ -682,6 +687,86 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   修改配置后核对状态里的 `server`/`server_address`。Sentinel 仅写固定的两个
   drop-in 文件，不执行任意命令、路径或服务名；helper 仍以 root 运行，但受
   `ProtectSystem=strict`、固定动作协议与上述 `ReadWritePaths` 限制。
+
+### 2.8 行为检测（周期行为分析引擎）
+
+`sentinel serve` 在 `[behavior].enabled = true` 时启动周期行为检测任务（默认关闭，
+避免给既有部署增加 ClickHouse 查询负载）；首次运行等待一个完整 `interval_secs`，
+之后每轮在 `lookback_secs` 回看窗口内查询 `flows` / `dns` / `tls` / `http`，运行
+四类模型（周期信标、DNS 隧道或隐蔽信道、疑似挖矿、内网新主机/新服务发现与端口/
+主机扫描），经冷却去重与 `max_alerts_per_run` 截断后把告警交给现有 writer 写入
+`alerts`。修改配置需重启 `sentinel serve` 生效；没有独立 CLI 手动触发命令。
+
+配置键（`[behavior]`，共 18 项，默认值与 `config/sentinel.example.toml` 一致）：
+
+| 配置键 | 默认 | 校验范围/说明 |
+|---|---|---|
+| `enabled` | `false` | 总开关；设为 true 才在 `serve` 启动任务 |
+| `interval_secs` | `300` | 30..=3600，每轮间隔（秒） |
+| `lookback_secs` | `3600` | 300..=86400，每轮回看窗口（秒） |
+| `cooldown_secs` | `21600` | 60..=604800，同 `(sensor, model, dedup_key)` 冷却（秒） |
+| `query_timeout_ms` | `10000` | 1000..=60000，单条 ClickHouse 查询超时（毫秒；同时写入 SQL `max_execution_time`） |
+| `max_alerts_per_run` | `20` | 1..=200，单轮最多告警数（按评分从高到低，超出顺延下一轮） |
+| `beacon_enabled` | `true` | 周期信标模型开关 |
+| `beacon_min_connections` | `12` | 4..=1000 |
+| `beacon_max_jitter` | `0.25` | 0.01..=1.0（间隔标准差/均值上限） |
+| `dns_tunnel_enabled` | `true` | DNS 隧道模型开关 |
+| `dns_tunnel_min_queries` | `20` | 5..=10000 |
+| `dns_tunnel_min_entropy` | `3.5` | 0.0..=8.0 |
+| `mining_enabled` | `true` | 疑似挖矿模型开关 |
+| `mining_min_connections` | `5` | 2..=1000 |
+| `discovery_scan_enabled` | `true` | 内网新主机/新服务发现与端口/主机扫描模型开关 |
+| `scan_min_ports` | `15` | 5..=65535，窗口内不同目的端口数下限 |
+| `scan_min_hosts` | `10` | 3..=100000，窗口内不同目的主机数下限 |
+| `scan_window_secs` | `60` | 10..=3600，且必须 ≤ `lookback_secs`（否则校验失败，字段 `behavior.scan_window_secs`） |
+
+校验与生效：
+
+- `config check`、`serve` 启动与设置页 `PATCH /api/v1/settings` 共用同一校验；越界、
+  未知键或 `scan_window_secs > lookback_secs` 均拒绝，设置页错误回填到对应字段。
+- 设置页「行为检测」分组展示全部 18 个字段的中文标签与每个字段的“修改后需重启”
+  提示；`behavior.*` 全部按 `needs_restart` 处理，保存应用后由自动重启流程重启
+  `sentinel serve` 才生效，不进入 `applied_runtime` 热更新列表。
+- 默认关闭时 `serve` 不启动任务；运行时日志在产生告警或首轮基线时输出
+  `behavior round: N alert(s) emitted, ...`；关闭时任务协作停止，超时后 abort。
+
+运行语义与告警：
+
+- 告警契约：`rule_source = "behavior"`（界面「行为检测规则」）、
+  `event_type = "behavior"`（界面「行为检测」）、`category = "行为检测"`、
+  `action = "allowed"`、`flow_id = 0`、`rule_direction = "to_server"`；
+  固定 SID 9100001 周期信标、9100002 DNS 隧道/隐蔽信道、9100003 疑似挖矿、
+  9100004 内网新主机首次发现、9100005 内网新服务首次发现、9100006 端口/主机扫描。
+  评分 0–100 映射 severity（≥85→2 高、≥70→3 中、其余→4 低，不产生 1 严重），
+  `confidence = score / 100`；`raw` 为 `{"event_type":"behavior","behavior":{model,
+  model_name,confidence,score,summary,window_start,window_end,evidence}}`（evidence
+  字符串 255 字符/数组 16 项/键 64 字符、summary 512 字符），序列化后超过 32 KiB 时
+  降级为 `{"event_type":"behavior","behavior":{model,model_name,confidence,score,
+  summary:<截断到 256 字符>,window_start,window_end,evidence:{"truncated":true}}}`
+  （保留 model/model_name/confidence/score/窗口与摘要，evidence 整体替换为 truncated
+  标记）。
+- 字段与查询边界：`normalize_proto` 仅 trim、按 UTF-8 截断 64 字节、空值回退 `ip`，
+  保留原始大小写（不转小写）；所有涉及 `proto` 的 `flows`/`dns` 查询（beacon、
+  mining flow、service 发现、scan、DNS 隧道与域名证据）均在 SQL 内过滤 `proto`
+  ≤64 字节（DNS 隧道另过滤 `query` ≤255 字节、`query_type`/`rcode` ≤64 字节；挖矿
+  域名证据的 DNS `query`/TLS `sni`/HTTP `hostname` ≤255 字节且 `proto` ≤64 字节），
+  DNS `answers` 在 SQL 内先过滤掉每条 >255 字节的应答，再取过滤后最多前 8 条；内网发现谓词直接在
+  IPv6 列上用区间比较（IPv4 以 `::ffff:` 映射）覆盖 RFC1918/CGNAT/ULA/链路本地，
+  不再逐行 `toString`/`isIPAddressInRange`。
+- 状态与去重：SQLite 迁移 `0008_behavior_detection.sql` 新增 `behavior_cooldowns`
+  与 `behavior_seen`。同一 `(sensor_id, model, dedup_key)` 在冷却期内不再重复告警，
+  冷却仅在告警成功交给 writer channel 后记录（channel 满/关闭时本轮剩余告警不计
+  冷却、顺延下轮）。新主机/新服务首次运行只建立基线（`behavior_seen`），不回灌
+  历史告警；之后未见过的内网主机/服务才产生告警。每轮结束清理超过 30 天的冷却
+  行与超过 180 天的 seen 行。
+- 关联与副作用边界：行为告警 `flow_id = 0` 不进入 `/related` 同流组与 `/timeline`，
+  PCAP 提取跳过（`rule_source=behavior` 或 `flow_id=0`），告警 PCAP 列表接口
+  （`GET /api/v1/pcap?alert_id=`）与导出报告 PCAP 元数据对 `flow_id=0` 直接返回空；
+  仍通过 `EnrichPair` 填充
+  资产/GeoIP/关键级别；仍走 writer 的 live 插入路径，因此在启用 syslog 时照常外发
+  并受现有抑制规则过滤，人工 triage/抑制同样适用。
+- 查询/模型上限与状态表逐条 upsert、误报与长尾限制见 `docs/KNOWN_ISSUES.md` §4.11
+  与 `CONTEXT.md` 文末行为检测小节；告警详情证据展示见 `docs/USER.md` §2.3。
 
 ## 3. 认证、RBAC 与审计
 

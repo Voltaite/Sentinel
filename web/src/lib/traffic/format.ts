@@ -1,4 +1,5 @@
 import type { EventItem, FlowItem } from '../api/client';
+import { formatProtocolValue } from '../alerts/format';
 import type { EventKind } from './filters';
 
 export const EVENT_KIND_LABELS: Record<EventKind, string> = {
@@ -13,10 +14,12 @@ export function eventKindLabel(kind: string): string {
 }
 
 export function trafficProtocolLabel(item: Pick<FlowItem | EventItem, 'proto' | 'app_proto'>): string {
-	if (item.app_proto && item.app_proto !== item.proto) {
-		return `${item.proto}/${item.app_proto}`;
+	const proto = formatProtocolValue(item.proto);
+	const app = (item.app_proto ?? '').trim();
+	if (app && app !== (item.proto ?? '').trim()) {
+		return `${proto}/${app}`;
 	}
-	return item.proto || '—';
+	return proto;
 }
 
 export function flowStateLabel(state: string): string {

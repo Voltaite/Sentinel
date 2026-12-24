@@ -76,6 +76,7 @@ describe('rule status mapping', () => {
 		expect(sourceDisplayName('abuse.ch/urlhaus')).toBe('恶意 URL 拦截规则');
 		expect(sourceDisplayName('ipsum')).toBe('恶意扫描 IP 规则');
 		expect(sourceDisplayName('local')).toBe('本地自定义规则');
+		expect(sourceDisplayName('behavior')).toBe('行为检测规则');
 		expect(sourceDisplayName('abuse.ch/feodotracker')).toBe('僵尸网络 C2 规则（历史兼容）');
 		expect(sourceDisplayName('abuse.ch/sslbl-ja3')).toBe('恶意 TLS 指纹规则（历史兼容）');
 		expect(sourceDisplayName('custom-source')).toBe('custom-source');
@@ -85,6 +86,7 @@ describe('rule status mapping', () => {
 		expect(sourceDisplayName('   ')).toBe('未知来源');
 		expect(sourceKeyFromDisplayName('通用威胁检测规则')).toBe('et/open');
 		expect(sourceKeyFromDisplayName(' 本地自定义规则 ')).toBe('local');
+		expect(sourceKeyFromDisplayName('行为检测规则')).toBe('behavior');
 		expect(sourceKeyFromDisplayName('et/open')).toBeNull();
 		expect(sourceKeyFromDisplayName('')).toBeNull();
 	});
@@ -96,6 +98,7 @@ describe('rule status mapping', () => {
 		expect(sourceDescription('abuse.ch/urlhaus')).toBe('精确匹配并拦截恶意 URL');
 		expect(sourceDescription('ipsum')).toBe('汇总高风险 IP，拦截扫描与滥用主机');
 		expect(sourceDescription('local')).toBe('由部署方自行维护的本地规则');
+		expect(sourceDescription('behavior')).toContain('行为特征');
 		expect(sourceDescription('abuse.ch/feodotracker')).toBe('拦截僵尸网络命令与控制地址（历史兼容来源）');
 		expect(sourceDescription('abuse.ch/sslbl-ja3')).toBe('按 TLS 客户端指纹拦截已知恶意程序（历史兼容来源）');
 
@@ -244,6 +247,8 @@ describe('displayRuleMessage', () => {
 		const localhost = displayRuleMessage('localhost: HTTP 404: timeout');
 		expect(localhost).not.toContain('本地自定义规则');
 		expect(localhost).not.toContain('localhost');
+		expect(displayRuleMessage('behavior: invalid source URL')).toContain('行为检测规则');
+		expect(displayRuleMessage('behavior: invalid source URL')).not.toContain('behavior');
 		const netOpen = displayRuleMessage('net/open: HTTP 404: timeout');
 		expect(netOpen).not.toContain('通用威胁检测规则');
 		expect(netOpen).not.toContain('net/open');

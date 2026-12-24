@@ -5,6 +5,7 @@ import type {
 	OverviewTrendPoint,
 	Sensor
 } from '../api/client';
+import { formatProtocolValue } from '../alerts/format';
 import { formatShanghaiTimeParts } from '../utils/format';
 import type { OverviewWindowPreset } from './window';
 
@@ -66,8 +67,10 @@ export function summarizeOverviewTrend(trend: readonly OverviewTrendPoint[]): Ov
 export function formatProtocolLabel(proto: string, appProto?: string | null): string {
 	const transport = (proto ?? '').trim();
 	const app = (appProto ?? '').trim();
-	if (app && app !== transport) return `${transport}/${app}`;
-	return transport || '未知';
+	if (!transport && !app) return '未知';
+	const label = transport ? formatProtocolValue(transport) : '未知';
+	if (app && app !== transport) return `${label}/${app}`;
+	return label;
 }
 
 export const SEVERITY_ROW_LABELS: Record<number, string> = {

@@ -164,15 +164,18 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 以 Suricata 规则检测为主：上游规则源、本地规则与覆盖项经 3.1 节流水线生成规则集，Suricata 按规则产出 `alert` 事件。
 
-#### 行为分析引擎 —— 规划
+#### 行为分析引擎 —— 已实现
 
-方向：基于 ClickHouse `flows` / `dns` 等历史数据的统计模型（隧道、心跳、挖矿、异常服务等），作为独立模块/独立阶段实现，不阻塞实时 EVE 管线。
+`sentinel serve` 内可选启动的周期行为检测任务（`crates/sentinel/src/behavior/`），默认关闭（`[behavior].enabled = false`），配置修改需重启 `serve` 生效。每轮在 `lookback_secs` 回看窗口内按 `sensor_id` 与时间窗查询 ClickHouse，运行四类纯函数模型（`models.rs`）：
 
-现状说明：
+- **周期信标**：`flows` 按 `(src, dst, dest_port, proto)` 聚合（排除 53/0 端口与 `app_proto=dns`），阈值最少连接数、中位间隔 5–1800 秒、持续 ≥60 秒、抖动（标准差/均值）≤配置值；评分综合连接数、规律性与持续时长。
+- **DNS 隧道 / 隐蔽信道**：`dns` 查询按 `(src, base_domain)` 聚合，最少查询数 + 香农熵/长子域（≥40 字符）/标签深度（≥5）任一触发；统计唯一名称、TXT/null/Any 异常类型、失败比例与示例查询。
+- **疑似挖矿**：`flows` 聚合候选 + `dns`/`tls`/`http` 域名证据；矿池端口、强/弱矿池关键词、小流量固定份额与周期连接共同评分；与信标同五元组命中时挖矿优先。
+- **内网发现与端口/主机扫描**：内网地址（RFC1918、CGNAT、IPv6 ULA/链路本地）新主机与新服务按首次基线发现（首次运行只建基线不回灌，之后未见过的键告警）；`scan_window_secs` 窗口内按 `(src, proto)` 的 distinct 端口数或主机数触发扫描模型。
 
-- 当前代码**未实现任何行为模型**；这不是 `docs/PLAN.md` §16 已登记的待定项，而是本文标注的架构演进点。
-- ClickHouse `flows_1m` 表已由迁移创建（`AggregatingMergeTree`，TTL 90 天），但当前**没有写入方、也没有物化视图**，是留给数据量增长后的预聚合优化位。
-- `anomaly` EVE 事件在解析层可解析并计数，但**不落库**。
+查询在 `queries.rs` 中统一带 `sensor_id`、半开时间窗、行数 `LIMIT`（DNS 20,000、域名各 200、发现各 2,000、每模型候选 100）与双层超时（SQL `max_execution_time` + `tokio::time::timeout(query_timeout_ms)`）；所有涉及 `proto` 的 `flows`/`dns` 查询（beacon、mining flow、service 发现、scan、DNS 隧道与域名证据）过滤 `proto` ≤64 字节，DNS 隧道另过滤 `query` ≤255 字节、`query_type`/`rcode` ≤64 字节，挖矿域名证据对 DNS `query`/TLS `sni`/HTTP `hostname` 过滤 ≤255 字节且 `proto` ≤64 字节，DNS `answers` 在 SQL 内过滤掉每条 >255 字节的应答后取最多前 8 条。内网发现谓词直接在 `flows.src_ip`/`flows.dest_ip` 的 IPv6 列上用区间比较（IPv4 以 `::ffff:` 映射）覆盖 RFC1918/CGNAT/ULA/链路本地，不再逐行 `toString`/`isIPAddressInRange`。`run_round` 对候选去重、按评分排序，应用 SQLite 冷却与新资产状态（`behavior_cooldowns` / `behavior_seen`，迁移 0008），按 `max_alerts_per_run` 截断后构造告警（`rule_source="behavior"`、`event_type="behavior"`、`category="行为检测"`、`flow_id=0`，固定 SID 9100001–9100006），经 `EnrichPair` 富化资产/GeoIP 后交给现有 writer channel；channel 满时本轮剩余顺延且不记录冷却。冷却行保留 30 天、seen 行保留 180 天，每轮结束清理。告警 `proto` 经 `normalize_proto` 仅 trim、按 UTF-8 截断至 64 字节、空值回退 `ip`，保留原始大小写；`raw` 保存 `{"event_type":"behavior","behavior":{model,model_name,confidence,score,summary,window_start,window_end,evidence}}`（evidence 字符串 255 字符/数组 16 项/键 64 字符、summary 512 字符；序列化后超过 32 KiB 时保留 model/model_name/confidence/score/窗口与截断到 256 字符的摘要，`evidence` 整体替换为 `{"truncated":true}`），详情抽屉据此展示「行为检测证据」。
+
+`flows_1m` 表已由迁移创建（`AggregatingMergeTree`，TTL 90 天），仍**没有写入方、也没有物化视图**，行为查询目前直接读取原始 `flows`；`anomaly` EVE 事件可解析并计数但不落库。模型启发式、查询上限、状态表逐条 upsert 与误报/长尾限制见 `docs/KNOWN_ISSUES.md` §4.11。
 
 ### 3.4 融合/事件层
 
@@ -185,6 +188,8 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - **规则元数据**：从 SQLite `rule_sids` 取 `source` / `direction`。
 
 告警富化字段：`rule_source`、`rule_direction`、`src_asset`、`dst_asset`、`asset_group`、`criticality`，GeoIP 字段为 `src_country`、`src_asn`、`src_org`、`dst_country`、`dst_asn`、`dst_org`（API 告警侧为 `src_country`、`src_asn`、`dst_country`、`dst_asn`）。`pcap_ref` 列已定义但当前未填充（恒为空），告警与 PCAP 的关联见 4.3 节。
+
+行为检测告警复用同一告警表与 `EnrichPair` 富化（资产、关键级、GeoIP），固定 `rule_source="behavior"`、`event_type="behavior"`、`category="行为检测"`、`action="allowed"`、`flow_id=0`、`rule_direction="to_server"`；`raw` 保存行为证据 JSON。`flow_id=0` 表示不是真实流：`/related` 跳过同流组、`/timeline` 返回空、PCAP 提取跳过、`GET /api/v1/pcap?alert_id=` 与导出报告 PCAP 元数据对 `flow_id=0` 返回空，`flow_id=0` 告警不进入同流关联；它们仍通过 writer 的 live 插入路径进入 ClickHouse 与 syslog 外发（受现有抑制规则过滤）。详情抽屉对 `rule_source=behavior` 的告警按需读取 `/raw` 解析展示中文证据区（内部 snake_case 证据键不出现在可见文案）。
 
 #### 告警聚合（事件 + 折叠组）—— 已实现
 
@@ -408,8 +413,10 @@ ClickHouse writer（批写：1s / 10000 行；失败落 spool，退避重放）
    ▼
 ClickHouse（alerts / flows / dns / tls / http / pcap / sensor_stats / …）
    ▼
-API 查询 / SSE（2s 轮询）/ WebUI
+API 查询 / SSE（2s 轮询）/ WebUI（告警详情按需读取 /raw 展示行为检测证据）
 ```
+
+旁路：`[behavior].enabled = true`（默认关闭，修改需重启）时，`behavior::supervise` 按周期从 ClickHouse `flows`/`dns`/`tls`/`http` 读取回看窗口，跑四类模型，经 SQLite `behavior_cooldowns`/`behavior_seen` 冷却与基线后构造 `alerts` 行（`flow_id=0`）送入同一个 writer channel；告警写入后再经 API/SSE 与详情证据区展示。
 
 ### 4.2 配置、规则更新、应用与重启
 
@@ -539,7 +546,7 @@ alert_url_template 生成告警链接）
 | 深色主题 | 已实现 | `docs/PLAN.md` §16 已更新 |
 | 事件聚合/告警分组 | 已实现 | 折叠组 + 固定 UTC 60 秒事件桶、两级展开与整组/批量组处置；限制见 `docs/KNOWN_ISSUES.md` §4.10 |
 | 大屏时钟与总览控件细节 | 已实现 | 北京时间时钟两行结构化、总览时间窗选中边框与刷新宽度稳定、总览「大屏展示」入口/时间窗口/自动 60s（#36） |
-| 行为分析引擎 | 规划 | 基于 ClickHouse flows/dns 的统计模型，独立模块/阶段，不阻塞实时 EVE 管线；当前无行为模型代码 |
+| 行为分析引擎 | 已实现 | `sentinel serve` 周期任务（默认关闭，需重启生效）；周期信标/DNS 隧道/疑似挖矿/内网发现与扫描四类模型，固定 SID 9100001–9100006、`flow_id=0`、SQLite 冷却与基线；限制见 `docs/KNOWN_ISSUES.md` §4.11 |
 | 被动资产测绘/追踪清单 | 待定 | 当前资产手动维护；`docs/PLAN.md` 明确不做自动发现 |
 | 威胁情报查询/匹配 | 待定 | 当前仅规则源与中文标签 |
 | 文件提取 | 待定 | 当前不做 |
@@ -554,7 +561,7 @@ alert_url_template 生成告警链接）
 ### 6.2 近期演进点说明
 
 - **告警聚合（已实现）**：在告警查询/展示层实现固定 UTC 60 秒事件桶与折叠组、两级展开和组处置；保留 ClickHouse writer 的 `alert_id` 幂等去重与只读关联查询作为不同机制，不修改原始告警行。
-- **行为分析引擎（规划）**：利用 ClickHouse 中的历史流与 DNS 数据做隧道、心跳、挖矿、异常服务等统计检测，作为独立模块/阶段接入，不阻塞实时 EVE 管线。`flows_1m` 已预留为后续预聚合优化位；当前无写入方/物化视图，`anomaly` EVE 可解析计数但不落库。
+- **行为分析引擎（已实现）**：在 `sentinel serve` 内可选运行周期统计检测（周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机/新服务发现与端口/主机扫描），读取 `flows`/`dns`/`tls`/`http` 原始表并产生 `rule_source=behavior` 告警；默认关闭，全部 `behavior.*` 配置修改重启生效。查询上限、启发式误报、首轮基线、状态表逐条 upsert 与大流量长尾限制见 `docs/KNOWN_ISSUES.md` §4.11；`flows_1m` 仍为后续预聚合优化位（当前无写入方/物化视图），`anomaly` EVE 可解析计数但不落库。
 
 ### 6.3 多传感器方向（待定，仅方向）
 

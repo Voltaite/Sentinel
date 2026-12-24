@@ -19,8 +19,10 @@ import {
 	settingsFieldKeyForError,
 	settingsToDraft,
 	settingsAccessMessage,
+	SETTINGS_FIELD_BY_KEY,
 	buildPatch,
 	emptyDraft,
+	fieldsForGroup,
 	tokensUnavailableReason,
 	translateValidationDetail,
 	validateRuleAuthKeyValue,
@@ -107,6 +109,24 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		geoip_enabled: false,
 		geoip_dir: '/var/lib/sentinel/geoip',
 		geoip_warning_days: 30,
+		behavior_enabled: false,
+		behavior_interval_secs: 300,
+		behavior_lookback_secs: 3600,
+		behavior_cooldown_secs: 21600,
+		behavior_query_timeout_ms: 10000,
+		behavior_max_alerts_per_run: 20,
+		behavior_beacon_enabled: true,
+		behavior_beacon_min_connections: 12,
+		behavior_beacon_max_jitter: 0.25,
+		behavior_dns_tunnel_enabled: true,
+		behavior_dns_tunnel_min_queries: 20,
+		behavior_dns_tunnel_min_entropy: 3.5,
+		behavior_mining_enabled: true,
+		behavior_mining_min_connections: 5,
+		behavior_discovery_scan_enabled: true,
+		behavior_scan_min_ports: 15,
+		behavior_scan_min_hosts: 10,
+		behavior_scan_window_secs: 60,
 		applied_version: 3,
 		last_apply: {
 			version: 3,
@@ -362,6 +382,7 @@ describe('dirtyFieldsByGroup', () => {
 		expect(counts.syslog).toBe(1);
 		expect(counts.storage).toBe(1);
 		expect(counts.geoip).toBe(0);
+		expect(counts.behavior).toBe(0);
 	});
 });
 
@@ -1309,6 +1330,178 @@ describe('additional backend message mapping', () => {
 		);
 	});
 
+});
+
+describe('behavior detection settings', () => {
+	const behaviorKeys = [
+		'behavior_enabled',
+		'behavior_interval_secs',
+		'behavior_lookback_secs',
+		'behavior_cooldown_secs',
+		'behavior_query_timeout_ms',
+		'behavior_max_alerts_per_run',
+		'behavior_beacon_enabled',
+		'behavior_beacon_min_connections',
+		'behavior_beacon_max_jitter',
+		'behavior_dns_tunnel_enabled',
+		'behavior_dns_tunnel_min_queries',
+		'behavior_dns_tunnel_min_entropy',
+		'behavior_mining_enabled',
+		'behavior_mining_min_connections',
+		'behavior_discovery_scan_enabled',
+		'behavior_scan_min_ports',
+		'behavior_scan_min_hosts',
+		'behavior_scan_window_secs'
+	] as const;
+
+	function draftWith(
+		initial: SettingsDraft,
+		fields: Partial<Record<string, string | boolean>>
+	): SettingsDraft {
+		return {
+			...initial,
+			fields: { ...initial.fields, ...fields } as SettingsDraft['fields']
+		};
+	}
+
+	it('defines the behavior group with 18 labeled fields and readable defaults', () => {
+		const fields = fieldsForGroup('behavior');
+		expect(fields).toHaveLength(18);
+		expect(fields.map((field) => field.key)).toEqual([...behaviorKeys]);
+		for (const field of fields) {
+			expect(field.configKey, field.key).toBe(`behavior.${field.key.slice('behavior_'.length)}`);
+			expect(field.label, field.key).toMatch(/[\u4e00-\u9fff]/);
+			expect(field.label, field.key).not.toMatch(/behavior/i);
+			expect(field.help, field.key).toBeTruthy();
+			expect(field.help, field.key).toContain('重启');
+			expect(field.help?.match(/重启/g)?.length, field.key).toBe(1);
+			expect(SETTINGS_FIELD_BY_KEY[field.key]).toBe(field);
+		}
+		expect(SETTINGS_FIELD_BY_KEY.behavior_scan_min_hosts.label).toBe('扫描检测最少主机数');
+		const draft = settingsToDraft(makeSettings());
+		expect(draft.fields.behavior_enabled).toBe(false);
+		expect(draft.fields.behavior_interval_secs).toBe('300');
+		expect(draft.fields.behavior_lookback_secs).toBe('3600');
+		expect(draft.fields.behavior_cooldown_secs).toBe('21600');
+		expect(draft.fields.behavior_query_timeout_ms).toBe('10000');
+		expect(draft.fields.behavior_max_alerts_per_run).toBe('20');
+		expect(draft.fields.behavior_beacon_enabled).toBe(true);
+		expect(draft.fields.behavior_beacon_min_connections).toBe('12');
+		expect(draft.fields.behavior_beacon_max_jitter).toBe('0.25');
+		expect(draft.fields.behavior_dns_tunnel_enabled).toBe(true);
+		expect(draft.fields.behavior_dns_tunnel_min_queries).toBe('20');
+		expect(draft.fields.behavior_dns_tunnel_min_entropy).toBe('3.5');
+		expect(draft.fields.behavior_mining_enabled).toBe(true);
+		expect(draft.fields.behavior_mining_min_connections).toBe('5');
+		expect(draft.fields.behavior_discovery_scan_enabled).toBe(true);
+		expect(draft.fields.behavior_scan_min_ports).toBe('15');
+		expect(draft.fields.behavior_scan_min_hosts).toBe('10');
+		expect(draft.fields.behavior_scan_window_secs).toBe('60');
+	});
+
+	it('builds a typed behavior patch and counts dirty fields under the behavior group', () => {
+		const initial = settingsToDraft(makeSettings());
+		const draft = draftWith(initial, {
+			behavior_enabled: true,
+			behavior_interval_secs: '600',
+			behavior_beacon_max_jitter: '0.1',
+			behavior_scan_min_ports: '20'
+		});
+		const result = buildPatch(initial, draft, { passwordConfigured: false });
+		expect(result.errors).toEqual({});
+		expect(result.patch).toEqual({
+			behavior_enabled: true,
+			behavior_interval_secs: 600,
+			behavior_beacon_max_jitter: 0.1,
+			behavior_scan_min_ports: 20
+		});
+		expect(dirtyFieldsByGroup(initial, draft).behavior).toBe(4);
+	});
+
+	it('rejects out-of-range behavior numbers and floats with Chinese messages', () => {
+		const initial = settingsToDraft(makeSettings());
+		const cases: Array<[string, string, number | string]> = [
+			['behavior_interval_secs', '29', 30],
+			['behavior_interval_secs', '3601', 3600],
+			['behavior_lookback_secs', '299', 300],
+			['behavior_cooldown_secs', '59', 60],
+			['behavior_query_timeout_ms', '999', 1000],
+			['behavior_max_alerts_per_run', '0', 1],
+			['behavior_max_alerts_per_run', '201', 200],
+			['behavior_beacon_min_connections', '3', 4],
+			['behavior_beacon_max_jitter', '0.001', 0.01],
+			['behavior_beacon_max_jitter', '1.5', 1],
+			['behavior_dns_tunnel_min_queries', '4', 5],
+			['behavior_dns_tunnel_min_entropy', '8.5', 8],
+			['behavior_mining_min_connections', '1', 2],
+			['behavior_scan_min_ports', '4', 5],
+			['behavior_scan_min_hosts', '2', 3],
+			['behavior_scan_window_secs', '9', 10]
+		];
+		for (const [key, value, boundary] of cases) {
+			const result = buildPatch(initial, draftWith(initial, { [key]: value }), {
+				passwordConfigured: false
+			});
+			expect(result.errors[key], `${key}=${value}`).toBeDefined();
+			expect(result.errors[key], `${key}=${value}`).toContain(String(boundary));
+			expect((result.patch as Record<string, unknown>)[key], `${key}=${value}`).toBeUndefined();
+		}
+	});
+
+	it('rejects a scan window wider than the lookback window and keeps valid pairs', () => {
+		const initial = settingsToDraft(makeSettings());
+		const invalid = buildPatch(
+			initial,
+			draftWith(initial, {
+				behavior_lookback_secs: '300',
+				behavior_scan_window_secs: '600'
+			}),
+			{ passwordConfigured: false }
+		);
+		expect(invalid.errors.behavior_scan_window_secs).toContain('不能大于行为分析回溯窗口');
+		expect(invalid.errors.behavior_lookback_secs).toContain('不能大于行为分析回溯窗口');
+		expect((invalid.patch as Record<string, unknown>).behavior_scan_window_secs).toBeUndefined();
+		expect((invalid.patch as Record<string, unknown>).behavior_lookback_secs).toBeUndefined();
+
+		const valid = buildPatch(
+			initial,
+			draftWith(initial, {
+				behavior_lookback_secs: '600',
+				behavior_scan_window_secs: '600'
+			}),
+			{ passwordConfigured: false }
+		);
+		expect(valid.errors).toEqual({});
+		const validPatch = valid.patch as Record<string, unknown>;
+		expect(validPatch.behavior_lookback_secs).toBe(600);
+		expect(validPatch.behavior_scan_window_secs).toBe(600);
+	});
+
+	it('maps behavior backend fields and cross-field validation messages', () => {
+		expect(settingsFieldKeyForError('behavior_interval_secs')).toBe('behavior_interval_secs');
+		expect(settingsFieldKeyForError('behavior.interval_secs')).toBe('behavior_interval_secs');
+		expect(settingsFieldKeyForError('behavior.scan_window_secs')).toBe('behavior_scan_window_secs');
+		expect(
+			translateValidationDetail(
+				'behavior.scan_window_secs: 600 must be at most behavior.lookback_secs (300)'
+			)
+		).toBe('扫描检测时间窗口（秒）不能超过行为分析回溯窗口（秒）。');
+		expect(
+			translateValidationDetail('behavior.scan_window_secs: must be at most behavior.lookback_secs')
+		).toBe('扫描检测时间窗口（秒）不能超过行为分析回溯窗口（秒）。');
+		expect(
+			translateValidationDetail('behavior.scan_window_secs: must not exceed behavior.lookback_secs')
+		).toBe('扫描检测时间窗口（秒）不能超过行为分析回溯窗口（秒）。');
+		expect(
+			translateValidationDetail('behavior.interval_secs: must be at least 30')
+		).toBe('行为分析周期（秒）不能小于 30。');
+		expect(
+			translateValidationDetail('behavior.interval_secs: 10 must be between 30 and 3600')
+		).toBe('行为分析周期（秒）必须在 30 到 3600 之间。');
+		expect(
+			translateValidationDetail('behavior.lookback_secs: 100 must be between 300 and 86400')
+		).toBe('行为分析回溯窗口（秒）必须在 300 到 86400 之间。');
+	});
 });
 
 describe('emptyDraft', () => {

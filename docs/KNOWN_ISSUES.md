@@ -823,6 +823,88 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **后续阶段**：可按需评估组级状态缓存/物化、跨库快照或合并查询、组级审计汇总、
   `status` 筛选组视图分批策略与更高成员上限的时间窗兜底。（非当前发布阻塞项。）
 
+### 4.11 行为检测（周期行为分析引擎）限制（限制）
+
+- **现状**：`sentinel serve` 内可选的周期行为检测（`[behavior]`，18 项配置，默认
+  `enabled = false`，全部字段修改需重启 `serve` 生效）在回看窗口内查询 ClickHouse
+  `flows`/`dns`/`tls`/`http`，运行周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新
+  主机/新服务发现与端口/主机扫描四类模型，产生 `rule_source=behavior`、
+  `event_type=behavior`、`category=行为检测`、`flow_id=0` 的告警（SID
+  9100001–9100006）。本轮刻意接受的边界：
+  - **默认关闭与重启语义**：`enabled=false` 时 `serve` 不启动任务；没有独立 CLI
+    手动触发或单轮执行命令；所有 `behavior.*` 键均为 `needs_restart`，不支持热
+    更新。任务启动后先等待一个完整 `interval_secs` 才执行首轮，首轮前窗口内的
+    新主机/新服务只建立基线、不回灌告警；状态丢失或换用新数据库后会重新建立基线。
+  - **查询与候选上限（大流量长尾）**：每条 ClickHouse 查询带 `sensor_id` 与半开
+    时间窗，但行数受限：DNS 查询 20,000 行、挖矿域名证据 `dns`/`tls`/`http` 各
+    200 行、内网主机发现源/目的各 2,000 行、内网服务 2,000 行、每模型候选 100
+    个、扫描候选 100 个；排序与 `LIMIT` 可能截断长尾（例如第 20,001 个 DNS 名称
+    或第 201 个矿池域名不参与本轮分析，候选超过 100 的组按现有排序取前 100）。
+    行为查询直接读取原始 `flows`（未使用仍无写入方的 `flows_1m`），大回看窗口
+    或高流量部署的查询成本随数据量增长，受 `query_timeout_ms`（默认 10 秒）与
+    SQL `max_execution_time` 保护；超时/失败时该模型本轮跳过并记 warn 日志，不影响
+    其它模型。字段过滤边界：所有涉及 `proto` 的 `flows`/`dns` 查询（beacon、
+    mining flow、service 发现、scan、DNS 隧道与域名证据）过滤 `proto` ≤64 字节，
+    DNS 隧道另过滤 `query` ≤255 字节、`query_type`/`rcode` ≤64 字节，挖矿域名证据
+    的 DNS `query`/TLS `sni`/HTTP `hostname` 过滤 ≤255 字节且 `proto` ≤64 字节；
+    DNS `answers` 在 SQL 内先过滤掉每条 >255 字节的应答，再取过滤后最多前 8 条
+    （`arraySlice(..., 1, 8)`），有效应答超过 8 条或前 8 条均不是可解析 IP 时无法
+    解析出真实目标地址，会回退为 DNS 服务器地址/端口（`resolved.is_none()`），可能
+    影响矿池域名证据的目的端点归属；解码后字段再按字符上限截断。`normalize_proto` 仅 trim、按 UTF-8 截断 64 字节、空值回退 `ip` 并
+    **保留原始大小写**（不再转小写），告警/组键/去重键沿用该大小写。内网发现谓词
+    直接对 `flows.src_ip`/`flows.dest_ip` 的 IPv6 列做区间比较（IPv4 以 `::ffff:`
+    映射存储）覆盖 RFC1918/CGNAT/ULA/链路本地，不再在 SQL 内逐行
+    `toString`/`isIPAddressInRange`。
+  - **单轮告警上限与顺延**：默认每轮最多 20 条（`max_alerts_per_run`，1–200），
+    按评分从高到低取；超出上限的发现不写冷却、顺延下一轮重新评估。writer channel
+    满或关闭时同样顺延剩余告警且不记录冷却，可能造成同一发现多轮重复候选（最终
+    仍受同 `(sensor, model, dedup_key)` 冷却约束）。冷却仅在告警成功交给 writer
+    channel 后写入 SQLite；若投递成功后 `record_alert` 写 SQLite 失败，只记 warn，
+    下一轮可能重复发送一次（新资产 seen 键也会在冷却跳过时尝试补写）。
+  - **启发式与误报**：四类模型都是阈值/关键词启发式而非流量确认。周期信标只看
+    流时间间隔与连接数，正常长连接/定时轮询可能命中；DNS 隧道按香农熵、子域长度
+    （≥40 字符）/标签深度（≥5）与查询量触发，合法 CDN/SaaS 长域名可能误报；
+    疑似挖矿按矿池端口（如 3333/4444/8333 等）、强/弱关键词与小流量周期连接
+    评分，非挖矿服务使用相同端口/域名关键词或固定小包周期流量可能误报，且域名
+    仅关键词匹配、不做矿池情报确认；发现/扫描模型可能把正常服务探测、监控扫描或
+    新上线资产当作发现/扫描。所有告警固定 6 个签名，无法按单条规则调参，仅能
+    调整模型阈值、冷却、回看/扫描窗口与模型开关。
+  - **状态表逐条 upsert 与增长**：`behavior_seen` 与 `behavior_cooldowns` 是普通
+    SQLite 表；每轮对已存在主机/服务逐条 `INSERT ... ON CONFLICT` upsert，首轮基线
+    也在单个事务内逐条写入，内网主机/服务数量大时可能带来明显 SQLite 写入与事务
+    开销（未做批量 upsert）。`behavior_seen` 保留 180 天、`behavior_cooldowns`
+    保留 30 天，每轮结束执行清理（按 `last_seen_at`/`last_alert_at` 索引删除），
+    长期运行时表规模随观测到的唯一内网资产数增长。
+  - **`flow_id=0` 的展示边界**：行为告警不是真实流，`/related` 跳同流组、`/timeline`
+    返回空、PCAP 提取跳过，`GET /api/v1/pcap?alert_id=` 直接返回空列表，导出报告
+    PCAP 元数据返回空（无抓包文件）；告警组按
+    `(sensor, src, dst, dst_port, proto)` 折叠时可能与同五元组的其它来源告警同组；
+    仍经 writer live 路径入库，启用 syslog 时照常外发并受现有抑制规则过滤。
+  - **`raw` 证据与前端展示**：`raw.behavior.evidence` 字符串截断到 255 字符、数组
+    最多 16 项、键截断到 64 字符，summary 截断 512 字符；序列化后整个 `raw` 超过
+    32 KiB 时降级为 `{"event_type":"behavior","behavior":{"model","model_name",
+    "confidence","score","summary":<截断到 256 字符>,"window_start","window_end",
+    "evidence":{"truncated":true}}}`（保留模型/评分/置信度/窗口与截断摘要，evidence
+    整体替换为 truncated 标记）；详情抽屉证据区只格式化已知证据键，未知键不显示
+    （仍可在原始告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在
+    2/3/4（不产生 1），UI 显示“高/中/低”。
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 3 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored）；既有
+  `alerts_filters` 全量 ignored 中有 1 个与本功能无关的旧失败
+  （`alert_list_enriches_triage_status_and_occurrence_counts`）；不在本次行为检测
+  改动范围内。
+- **影响**：默认关闭的部署完全不受影响；启用后在高流量/大内网环境可能因查询与
+  候选上限漏掉长尾、产生启发式误报，并增加 ClickHouse 查询与 SQLite 写入负载；
+  大规模部署需要调整阈值/回看窗口/模型开关并观察日志与告警噪声。
+- **规避**：先在小回看窗口与目标模型开关下试运行，按误报调整阈值/冷却/扫描窗口；
+  大流量场景缩短 `lookback_secs`、增大 `query_timeout_ms` 或只启用需要的模型；
+  对已确认的白名单资产/服务使用现有抑制规则（按 category/tag/signature/src_ip/
+  dst_ip/cidr/port/domain）；行为告警无 PCAP 时可结合原始流/事件表排障；需要
+  额外资产规模时评估批量 upsert 或清理策略。
+- **后续阶段**：可评估批量状态 upsert、查询结果流式/分页或使用 `flows_1m`
+  预聚合、可配置的单模型签名/白名单、手动单轮执行与运行计数指标；非当前发布
+  阻塞项。
+
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
 - **现状**：`cargo test -p sentinel --test api_surface` 中
@@ -1170,6 +1252,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   只 warn 跳过该行，不影响其它规则；API 列表对损坏的窗口列降级为每天/全天并保留
   行 id 以便删除；`GET /suppressions` 不标记告警是否被抑制。
 - 告警 `q` 忽略、SSE 水位+30s 宽限期等见 §2.5/§4.4。
+- 周期行为检测（默认关闭、重启生效、查询/候选上限与长尾、启发式误报、首轮基线、
+  状态表逐条 upsert、冷却仅投递成功后记录、`flow_id=0` 无关联/时间线/抓包（PCAP
+  列表与导出返回空）等）见 §4.11；告警证据区只展示已知证据键见 §4.11。
 - 资产更新/告警富化按入库时当前资产表；改资产/组后历史行不回溯重写（`asset_group`
   筛选有兜底，见 §4.4）；资产画像告警按名称匹配历史行，改名后旧告警不回溯；
   flows/dns/tls/http 无资产列，画像事件按当前资产网段 IP 关联，网段变更后旧事件

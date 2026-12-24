@@ -361,6 +361,13 @@ outputs:
 
 一条告警只落一个 `event_type`，保证统计占比相加为 100%。
 
+周期行为检测作为独立告警来源不改变上述归一化：告警固定 `event_type = behavior`
+（界面「行为检测」）、`rule_source = behavior`（界面「行为检测规则」）、
+`category = 行为检测`、`action = allowed`、`flow_id = 0`，签名 SID 为 9100001–9100006
+（周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机、内网新服务、端口/主机扫描）；
+评分映射 severity（≥85→2、≥70→3、其余→4）与 `confidence = score / 100`，原始证据
+位于 `raw.behavior`。配置节 `[behavior]` 默认关闭，全部字段修改需重启 `serve` 生效。
+
 ### 6.3 规则管理
 
 规则源固定四组：
@@ -759,8 +766,8 @@ v1.0 只做 syslog。
 | 层 | 内容 |
 |---|---|
 | 单元测试 | Rust 解析、归一化、规则编译、资产匹配、配置校验；前端工具函数 |
-| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送 |
-| 端到端 | 登录、告警查询、详情、triage、配置 apply、回滚 |
+| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送、行为检测四类模型（真实 ClickHouse ignored 用例覆盖契约/冷却/基线/字段边界） |
+| 端到端 | 登录、告警查询、详情、triage、配置 apply、回滚、行为检测告警列表/证据区/设置页行为检测分组及截图 |
 | PCAP 回放 | 固定 fixture，验证告警、事件类型、PCAP 提取 |
 | 性能测试 | 300 Mbps 回放、1 小时稳定性、查询 P95 |
 | 故障注入 | 杀 Suricata、停 ClickHouse、磁盘 85%、坏规则、SPAN 单方向 |
@@ -942,8 +949,12 @@ CI 门禁：
 - 资产页：CRUD、IP/CIDR、分组、关键级别。
 - 传感器页：健康指标。
 - 设置页：采集、PCAP、ClickHouse、syslog、GeoIP、用户、审计。
+- 周期行为检测引擎（增量切片）：`[behavior]` 18 项配置默认关闭、重启生效；周期
+  信标/DNS 隧道/疑似挖矿/内网发现与扫描四类模型、SQLite 冷却与首轮基线、固定
+  SID 9100001–9100006 与 `flow_id=0`；设置页「行为检测」分组、告警详情「行为检测
+  证据」区（自动加载脱敏 raw 并格式化展示）。
 - 配置版本、diff、apply、回滚、drift。
-- E2E 测试。
+- E2E 测试（含行为检测告警/证据/设置分组与受环境变量控制的截图用例）。
 
 交付物：
 

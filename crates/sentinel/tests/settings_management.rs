@@ -5812,3 +5812,109 @@ async fn ntp_gate_serialises_settings_apply_and_system_apply() {
     assert_apply_contract(&body);
     assert_eq!(test.backend.apply_calls(), vec![(true, new_servers)]);
 }
+
+#[tokio::test]
+async fn behavior_settings_patch_validate_apply_and_need_restart() {
+    let test = test_app("behavior-settings", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["behavior_enabled"], false);
+    assert_eq!(body["behavior_interval_secs"], 300);
+    assert_eq!(body["behavior_lookback_secs"], 3600);
+    assert_eq!(body["behavior_cooldown_secs"], 21600);
+    assert_eq!(body["behavior_query_timeout_ms"], 10000);
+    assert_eq!(body["behavior_max_alerts_per_run"], 20);
+    assert_eq!(body["behavior_beacon_enabled"], true);
+    assert_eq!(body["behavior_beacon_min_connections"], 12);
+    assert_eq!(body["behavior_beacon_max_jitter"], 0.25);
+    assert_eq!(body["behavior_dns_tunnel_enabled"], true);
+    assert_eq!(body["behavior_dns_tunnel_min_queries"], 20);
+    assert_eq!(body["behavior_dns_tunnel_min_entropy"], 3.5);
+    assert_eq!(body["behavior_mining_enabled"], true);
+    assert_eq!(body["behavior_mining_min_connections"], 5);
+    assert_eq!(body["behavior_discovery_scan_enabled"], true);
+    assert_eq!(body["behavior_scan_min_ports"], 15);
+    assert_eq!(body["behavior_scan_min_hosts"], 10);
+    assert_eq!(body["behavior_scan_window_secs"], 60);
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "behavior_enabled": true,
+            "behavior_interval_secs": 60,
+            "behavior_lookback_secs": 600,
+            "behavior_cooldown_secs": 120,
+            "behavior_query_timeout_ms": 2000,
+            "behavior_max_alerts_per_run": 3,
+            "behavior_beacon_enabled": false,
+            "behavior_beacon_min_connections": 6,
+            "behavior_beacon_max_jitter": 0.2,
+            "behavior_dns_tunnel_enabled": false,
+            "behavior_dns_tunnel_min_queries": 10,
+            "behavior_dns_tunnel_min_entropy": 3.0,
+            "behavior_mining_enabled": false,
+            "behavior_mining_min_connections": 3,
+            "behavior_discovery_scan_enabled": false,
+            "behavior_scan_min_ports": 20,
+            "behavior_scan_min_hosts": 5,
+            "behavior_scan_window_secs": 120
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["behavior_enabled"], true);
+    assert_eq!(body["behavior_interval_secs"], 60);
+    assert_eq!(body["behavior_lookback_secs"], 600);
+    assert_eq!(body["behavior_scan_window_secs"], 120);
+    assert_eq!(body["behavior_max_alerts_per_run"], 3);
+    assert_eq!(body["behavior_beacon_max_jitter"], 0.2);
+    assert_eq!(body["behavior_dns_tunnel_min_entropy"], 3.0);
+
+    // Relationship validation carries the config field name.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "behavior_scan_window_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(body["error"]["field"], "behavior.scan_window_secs");
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    assert!(
+        needs_restart
+            .iter()
+            .any(|key| key.as_str() == Some("behavior.enabled")),
+        "{needs_restart:?}"
+    );
+    assert!(
+        needs_restart
+            .iter()
+            .any(|key| key.as_str() == Some("behavior.interval_secs")),
+        "{needs_restart:?}"
+    );
+    assert!(
+        !body["applied_runtime"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key.as_str().is_some_and(|key| key.starts_with("behavior."))),
+        "{body}"
+    );
+}

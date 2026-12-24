@@ -32,6 +32,7 @@
 pub mod api;
 pub mod auth;
 pub mod backup;
+pub mod behavior;
 pub mod cli;
 pub mod config;
 pub mod consumer;

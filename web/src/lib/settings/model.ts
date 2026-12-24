@@ -36,6 +36,7 @@ export type SettingsGroupId =
 	| 'storage'
 	| 'syslog'
 	| 'geoip'
+	| 'behavior'
 	| 'rules'
 	| 'auth';
 
@@ -51,6 +52,11 @@ export const SETTINGS_GROUPS: SettingsGroupDef[] = [
 	{ id: 'storage', label: '数据存储', description: '写入地址、凭据、超时与缓存预算' },
 	{ id: 'syslog', label: 'syslog 外发', description: '收集端、TLS、队列与重试策略' },
 	{ id: 'geoip', label: '地理位置数据补充', description: '地理位置数据开关、目录与过期预警' },
+	{
+		id: 'behavior',
+		label: '行为检测',
+		description: '周期行为分析总开关、检测模型阈值与告警冷却'
+	},
 	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则版本目录' },
 	{ id: 'auth', label: '认证与安全', description: '认证开关与凭据有效期' }
 ];
@@ -534,6 +540,180 @@ export const SETTINGS_FIELDS = [
 		min: 1
 	},
 
+	// --- behavior ---
+	{
+		key: 'behavior_enabled',
+		configKey: 'behavior.enabled',
+		label: '启用行为检测',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '总体开关，默认关闭；修改后需重启 Sentinel 服务，启用后会按周期分析事件。'
+	},
+	{
+		key: 'behavior_interval_secs',
+		configKey: 'behavior.interval_secs',
+		label: '行为分析周期（秒）',
+		group: 'behavior',
+		kind: 'number',
+		min: 30,
+		max: 3600,
+		help: '每隔该周期执行一次行为分析；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_lookback_secs',
+		configKey: 'behavior.lookback_secs',
+		label: '行为分析回溯窗口（秒）',
+		group: 'behavior',
+		kind: 'number',
+		min: 300,
+		max: 86_400,
+		help: '每次分析统计最近这段时间内的事件；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_cooldown_secs',
+		configKey: 'behavior.cooldown_secs',
+		label: '行为告警冷却时间（秒）',
+		group: 'behavior',
+		kind: 'number',
+		min: 60,
+		max: 604_800,
+		help: '同一行为模型在冷却时间内不重复告警；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_query_timeout_ms',
+		configKey: 'behavior.query_timeout_ms',
+		label: '行为分析查询超时（毫秒）',
+		group: 'behavior',
+		kind: 'number',
+		min: 1000,
+		max: 60_000,
+		help: '单次行为分析查询的超时时间；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_max_alerts_per_run',
+		configKey: 'behavior.max_alerts_per_run',
+		label: '单次分析最多告警数',
+		group: 'behavior',
+		kind: 'number',
+		min: 1,
+		max: 200,
+		help: '每次分析最多产生的行为告警数量；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_beacon_enabled',
+		configKey: 'behavior.beacon_enabled',
+		label: '启用周期信标检测',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '周期信标模型开关；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_beacon_min_connections',
+		configKey: 'behavior.beacon_min_connections',
+		label: '信标检测最少连接数',
+		group: 'behavior',
+		kind: 'number',
+		min: 4,
+		max: 1000,
+		help: '窗口内至少出现多少次连接才判定为周期信标；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_beacon_max_jitter',
+		configKey: 'behavior.beacon_max_jitter',
+		label: '信标检测最大抖动比例',
+		group: 'behavior',
+		kind: 'float',
+		min: 0.01,
+		max: 1,
+		step: 0.01,
+		help: '允许的连接间隔抖动比例上限，取值范围 0.01 到 1；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_dns_tunnel_enabled',
+		configKey: 'behavior.dns_tunnel_enabled',
+		label: '启用 DNS 隧道检测',
+		group: 'behavior',
+		kind: 'boolean',
+		help: 'DNS 隧道模型开关；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_dns_tunnel_min_queries',
+		configKey: 'behavior.dns_tunnel_min_queries',
+		label: 'DNS 隧道检测最少查询数',
+		group: 'behavior',
+		kind: 'number',
+		min: 5,
+		max: 10_000,
+		help: '窗口内至少出现多少次查询才判定为 DNS 隧道；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_dns_tunnel_min_entropy',
+		configKey: 'behavior.dns_tunnel_min_entropy',
+		label: 'DNS 隧道检测最小熵值',
+		group: 'behavior',
+		kind: 'float',
+		min: 0,
+		max: 8,
+		step: 0.1,
+		help: '子域名平均信息熵下限，取值范围 0 到 8；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_mining_enabled',
+		configKey: 'behavior.mining_enabled',
+		label: '启用疑似挖矿检测',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '疑似挖矿模型开关；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_mining_min_connections',
+		configKey: 'behavior.mining_min_connections',
+		label: '挖矿检测最少连接数',
+		group: 'behavior',
+		kind: 'number',
+		min: 2,
+		max: 1000,
+		help: '窗口内至少出现多少次连接才判定为疑似挖矿；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_discovery_scan_enabled',
+		configKey: 'behavior.discovery_scan_enabled',
+		label: '启用内网发现与端口扫描检测',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '内网发现与端口扫描模型开关；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_scan_min_ports',
+		configKey: 'behavior.scan_min_ports',
+		label: '端口扫描最少端口数',
+		group: 'behavior',
+		kind: 'number',
+		min: 5,
+		max: 65_535,
+		help: '同一主机在时间窗口内命中的最少端口数；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_scan_min_hosts',
+		configKey: 'behavior.scan_min_hosts',
+		label: '扫描检测最少主机数',
+		group: 'behavior',
+		kind: 'number',
+		min: 3,
+		max: 100_000,
+		help: '时间窗口内发现的最少主机数；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_scan_window_secs',
+		configKey: 'behavior.scan_window_secs',
+		label: '扫描检测时间窗口（秒）',
+		group: 'behavior',
+		kind: 'number',
+		min: 10,
+		max: 3600,
+		help: '扫描统计时间窗口，不能大于行为分析回溯窗口；修改后需重启 Sentinel 服务。'
+	},
+
 	// --- rules ---
 	{
 		key: 'rules_enabled',
@@ -835,6 +1015,7 @@ export function dirtyFieldsByGroup(
 		storage: 0,
 		syslog: 0,
 		geoip: 0,
+		behavior: 0,
 		rules: 0,
 		auth: 0
 	};
@@ -1107,6 +1288,33 @@ export function buildPatch(
 		}
 	}
 
+	const lookbackDef = SETTINGS_FIELD_BY_KEY.behavior_lookback_secs;
+	const scanWindowDef = SETTINGS_FIELD_BY_KEY.behavior_scan_window_secs;
+	const lookback = validateFieldValue(lookbackDef, draft.fields.behavior_lookback_secs);
+	const scanWindow = validateFieldValue(scanWindowDef, draft.fields.behavior_scan_window_secs);
+	if (
+		!lookback.error &&
+		!scanWindow.error &&
+		typeof lookback.value === 'number' &&
+		typeof scanWindow.value === 'number' &&
+		scanWindow.value > lookback.value
+	) {
+		type BehaviorWindowKey = 'behavior_scan_window_secs' | 'behavior_lookback_secs';
+		const windowKeys: BehaviorWindowKey[] = [
+			'behavior_scan_window_secs',
+			'behavior_lookback_secs'
+		];
+		const dirtyKeys = windowKeys.filter((key) =>
+			isFieldDirty(SETTINGS_FIELD_BY_KEY[key] as FormFieldDef, initial, draft)
+		);
+		const targets: BehaviorWindowKey[] =
+			dirtyKeys.length > 0 ? dirtyKeys : ['behavior_scan_window_secs'];
+		for (const key of targets) {
+			errors[key] = '扫描检测时间窗口不能大于行为分析回溯窗口。';
+			delete (patch as Record<string, unknown>)[key];
+		}
+	}
+
 	const password = validatePasswordDraft(draft, options.passwordConfigured);
 	if (password.changed) {
 		changed.push(PASSWORD_FIELD_KEY);
@@ -1328,6 +1536,18 @@ const validationRules: Array<{
 		format: (match) => `${labelAndKey(match[1])}长度不能超过 ${match[2]} 个字符。`
 	},
 	{
+		pattern:
+			/^(.+?):\s*(?:\S+\s+)?must be at most behavior\.lookback_secs(?:\s*\([^)]*\))?$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}不能超过${labelAndKey('behavior.lookback_secs')}。`
+	},
+	{
+		pattern:
+			/^(.+?):\s*(?:\S+\s+)?(?:must not exceed|must be less than or equal to) behavior\.lookback_secs(?:\s*\([^)]*\))?$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}不能超过${labelAndKey('behavior.lookback_secs')}。`
+	},
+	{
 		pattern: /^(.+?): must be at most (\d+)(.*)$/i,
 		format: (match) => `${labelAndKey(match[1])}不能超过 ${match[2]}${match[3] ?? ''}。`
 	},
@@ -1341,7 +1561,7 @@ const validationRules: Array<{
 		format: (match) => `${labelAndKey(match[1])}不能小于 ${match[2]}${match[3] ?? ''}。`
 	},
 	{
-		pattern: /^(.+?): must be between ([0-9.]+) and ([0-9.]+)$/i,
+		pattern: /^(.+?):\s*(?:\S+\s+)?must be between ([0-9.]+) and ([0-9.]+)$/i,
 		format: (match) => `${labelAndKey(match[1])}必须在 ${match[2]} 到 ${match[3]} 之间。`
 	},
 	{

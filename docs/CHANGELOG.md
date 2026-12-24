@@ -2,6 +2,116 @@
 
 ## 未发布
 
+### 行为检测：周期行为分析引擎（2026-12-24）
+
+**主要变化**
+
+- `sentinel serve` 新增可选周期行为检测任务（`crates/sentinel/src/behavior/`）：
+  配置节 `[behavior]` 共 18 项，**默认 `enabled = false`**，修改后需重启
+  `sentinel serve` 生效（全部 `behavior.*` 键计入 `needs_restart`，不支持热更新）。
+  首次运行等待一个完整 `interval_secs`，之后每轮在 `lookback_secs` 回看窗口内按
+  `sensor_id` 查询 ClickHouse，运行四类模型：
+  - 周期信标（最少连接数、间隔中位数 5–1800 秒、持续 ≥60 秒、最大抖动比例）；
+  - DNS 隧道 / 隐蔽信道（最少查询数 + 香农熵/子域长度/标签深度触发，统计
+    TXT/null/Any、失败比例与示例查询）；
+  - 疑似挖矿（矿池端口、强/弱矿池关键词、小流量固定份额 + 周期连接；与信标同
+    五元组命中时挖矿优先）；
+  - 内网新主机/新服务发现与端口/主机扫描（内网范围 RFC1918/CGNAT/IPv6 ULA/链路
+    本地；首次运行只建立基线不回灌，之后未见过的键才告警；扫描按窗口内 distinct
+    端口数或主机数触发）。
+- 告警契约：`rule_source = "behavior"`（界面「行为检测规则」）、`event_type =
+  "behavior"`（界面「行为检测」）、`category = "行为检测"`、`action = "allowed"`、
+  `flow_id = 0`、`rule_direction = "to_server"`；固定 SID 9100001 周期性信标通信、
+  9100002 DNS 隧道或隐蔽信道、9100003 疑似加密货币挖矿通信、9100004 内网新主机
+  首次发现、9100005 内网新服务首次发现、9100006 端口或主机扫描；severity 由评分
+  映射（≥85→2、≥70→3、其余→4，不产生 1），`confidence = score / 100`；告警
+  `proto` 经 `normalize_proto` 仅 trim、UTF-8 截断 64 字节、空值回退 `ip`，保留原始
+  大小写（不转小写）；`raw` 为 `{"event_type":"behavior","behavior":{model,
+  model_name,confidence,score,summary,window_start,window_end,evidence}}`（evidence
+  字符串 255 字符/数组 16 项/键 64 字符、summary 512 字符），序列化后超过 32 KiB 时
+  降级为保留 model/model_name/confidence/score/window_start/window_end 与截断到 256
+  字符的 summary，`evidence` 整体替换为 `{"truncated":true}`。
+- 去重与状态：SQLite 迁移 `0008_behavior_detection.sql` 新增
+  `behavior_cooldowns`（按 `(sensor_id, model, dedup_key)` 冷却，默认 21600 秒，
+  保留 30 天）与 `behavior_seen`（新主机/新服务首轮基线，保留 180 天）。冷却仅在
+  告警成功交给 writer channel 后写入，channel 满/关闭时剩余告警顺延下轮且不计
+  冷却；单轮最多 `max_alerts_per_run` 条（默认 20，按评分从高到低）；每轮清理过期
+  状态。
+- 查询与副作用边界：每条查询带 `sensor_id`、半开时间窗、`LIMIT`（DNS 20,000 行、
+  域名各 200、发现源/目的各 2,000、服务 2,000、每模型候选 100）及双层超时
+  （SQL `max_execution_time` + `tokio::time::timeout(query_timeout_ms)`），
+  单条查询失败只告警日志并继续其余模型；所有涉及 `proto` 的 `flows`/`dns` 查询
+  （beacon、mining flow、service 发现、scan、DNS 隧道与域名证据）过滤 `proto` ≤64
+  字节，DNS 隧道另过滤 `query` ≤255 字节、`query_type`/`rcode` ≤64 字节，挖矿域名
+  证据对 DNS `query`/TLS `sni`/HTTP `hostname` 过滤 ≤255 字节且 `proto` ≤64 字节，
+  DNS `answers` 在 SQL 内先过滤掉每条 >255 字节的应答再取过滤后最多前 8 条；内网发现谓词改为对
+  `flows.src_ip`/`flows.dest_ip` 的 IPv6 列做区间比较（覆盖 RFC1918/CGNAT/ULA/
+  链路本地），不再在 SQL 内逐行 `toString`/`isIPAddressInRange`；`flow_id=0` 不进入
+  同流关联与时间线、PCAP 提取跳过、`/api/v1/pcap?alert_id=` 与导出报告 PCAP 元数据
+  返回空；资产/GeoIP 经 `EnrichPair` 填充；行为告警仍走 writer live 插入路径，启用
+  syslog 时照常外发并受现有抑制规则过滤。
+- 前端：设置页新增「行为检测」分组（18 个中文字段、开关/阈值与默认值，每项提示
+  修改后需重启）；规则来源徽标新增「行为检测规则」，事件类型显示「行为检测」，
+  协议哨兵值 `ip`/`other`/`unknown` 显示中文/可读值；告警详情新增「行为检测证据」
+  区（仅 `rule_source=behavior`，位于基本信息与地理信息之间），打开后自动按需
+  读取脱敏 `/raw`，展示模型、置信度百分比、评分、分析窗口、中文摘要与格式化证据
+  字段，未知证据键忽略，不出现内部 snake_case 字段名/`rule_source`/上游品牌；原始
+  告警记录仍可在扩展信息区查看。
+- 文档与 E2E：同步 `docs/USER.md`、`docs/ADMIN.md`、`docs/ARCHITECTURE.md`、
+  `docs/PLAN.md`、`docs/KNOWN_ISSUES.md` §4.11、`CONTEXT.md`、`web/README.md`；
+  新增 `web/e2e/specs/behavior-detection.spec.ts`（3 个常规用例 + 受
+  `SENTINEL_BEHAVIOR_SHOTS_DIR` 控制的截图用例，输出 6 张 1440×900 深浅主题截图）
+  并在 `no-upstream-names.spec.ts` 增加设置页行为检测分组扫描。
+
+**涉及模块**
+
+- 后端：`crates/sentinel/src/behavior/{mod,models,queries,state}.rs`（新增）、
+  `config.rs`、`server.rs`、`settings.rs`、`api/settings.rs`、`api/alerts.rs`、
+  `api/pcap.rs`、`enrich/mod.rs`、`labels.rs`、`store/clickhouse_writer.rs`、`store/sqlite.rs`、
+  `crates/sentinel/migrations/sqlite/0008_behavior_detection.sql`、`cli.rs`（迁移
+  计数）、`config/sentinel.example.toml`；测试 `tests/behavior_detection.rs`（新增）、
+  `tests/settings_management.rs`、`tests/alerts_filters.rs`、`tests/api_surface.rs`、
+  `tests/signature_labels.rs`；OpenAPI `docs/openapi.json`。
+- 前端：`web/src/lib/alerts/behavior.ts`（新增）、`alerts/format.ts`、
+  `alerts/group.ts`、`components/alerts/AlertDrawer.svelte`、`routes/alerts/+page.svelte`、
+  `settings/{model,labels,format}.ts`、`rules/format.ts`、`overview/format.ts`、
+  `traffic/format.ts`、`api/schema.ts` 及相关单测（含新增
+  `alerts/behavior.test.ts`、`components/alerts/behavior-evidence.test.ts`）。
+- E2E：`web/e2e/specs/behavior-detection.spec.ts`（新增）、
+  `web/e2e/specs/no-upstream-names.spec.ts`、`web/README.md`。
+
+**测试与门禁**
+
+- 后端（实现/审查阶段已执行）：`cargo fmt --all -- --check`、
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test --workspace` 通过（`sentinel` lib **655 passed / 3 ignored**）；
+  `behavior_detection` ignored 集成测试 **3 passed**；`alerts_filters` 中既有
+  flowless 告警 ignored 用例 **1 passed**；`clickhouse_migrate` ignored **6 passed**；
+  `scripts/openapi-check.sh` contract up to date。既有 `alerts_filters` 全量 ignored
+  中仍有 1 个与本次无关的旧失败用例 `alert_list_enriches_triage_status_and_occurrence_counts`
+  （详情/related 无 `triage_status`/`alert_count` 的旧断言），不计入本次通过。
+- 前端：`pnpm -C web lint` 通过、`svelte-check` **0 errors / 0 warnings**、Vitest
+  **79 个测试文件 / 1009 个用例**全部通过、`pnpm -C web build` 通过。
+- E2E（真实 `sentinel serve` + 隔离 ClickHouse 测试库）：默认 **25 个 spec / 113
+  passed**（约 4.7m）；`--list` 默认 25 files / 113 tests，设置
+  `SENTINEL_BEHAVIOR_SHOTS_DIR` 时 25 files / 114 tests；行为检测定向运行
+  （`behavior-detection.spec.ts` + `no-upstream-names.spec.ts`，含截图门控）**5 passed**，
+  输出 `behavior-alerts-{dark,light}-1440x900.png`、
+  `behavior-alert-detail-{dark,light}-1440x900.png`、
+  `behavior-settings-{dark,light}-1440x900.png` 共 6 张截图。
+
+**已知限制**
+
+- 默认关闭且需重启生效、无独立 CLI 手动触发、首轮只建基线且首次运行等待一个完整
+  周期；DNS/域名/发现查询与每模型候选有上限，大流量长尾可能漏检；挖矿启发式为
+  「疑似」且可能出现误报；`behavior_seen` 逐条 upsert 与逐轮清理在大量内网主机/
+  服务下会带来 SQLite 写入开销；冷却仅在通道投递成功后记录，SQLite 记录失败或
+  重启可能重复告警；行为告警 `flow_id=0` 无关联/时间线/抓包（PCAP 列表与导出返回空）
+  且按组键可能与同五元组其它告警同组；证据区只展示已知字段，未知键仅保留在原始记录；原始 `raw` 超 32 KiB
+  时保留模型/评分/置信度/窗口与截断摘要并把 `evidence` 标为 `{"truncated":true}`；
+  DNS 应答只保留前 8 条 ≤255 字节内容；详见 `docs/KNOWN_ISSUES.md` §4.11 与
+  `CONTEXT.md` 文末行为检测小节。
+
 ### 告警聚合：事件 + 折叠组（2026-12-24）
 
 **主要变化**

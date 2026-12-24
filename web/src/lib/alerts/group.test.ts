@@ -323,6 +323,7 @@ describe('rule source badges', () => {
 		expect(groupRuleSourceLabel('abuse.ch/urlhaus')).toBe('恶意 URL 拦截规则');
 		expect(groupRuleSourceLabel('ipsum')).toBe('恶意扫描 IP 规则');
 		expect(groupRuleSourceLabel('local')).toBe('本地自定义规则');
+		expect(groupRuleSourceLabel('behavior')).toBe('行为检测规则');
 		expect(groupRuleSourceLabel('')).toBe(OTHER_RULE_SOURCE_LABEL);
 		expect(groupRuleSourceLabel('   ')).toBe(OTHER_RULE_SOURCE_LABEL);
 		expect(groupRuleSourceLabel(null)).toBe(OTHER_RULE_SOURCE_LABEL);
@@ -336,6 +337,7 @@ describe('rule source badges', () => {
 			'abuse.ch/urlhaus',
 			'ipsum',
 			'local',
+			'behavior',
 			'unknown'
 		]) {
 			expect(groupRuleSourceLabel(key)).not.toMatch(

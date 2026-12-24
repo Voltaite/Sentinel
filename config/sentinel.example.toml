@@ -287,6 +287,38 @@ url = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suri
 enabled = true
 format = "rules"
 
+[behavior]
+# 周期行为检测引擎（在 `sentinel serve` 内运行）。默认关闭，避免给既有部署
+# 增加 ClickHouse 查询负载；修改后需要重启 serve 生效。
+enabled = false
+# 每轮检测间隔（秒，30..3600）。
+interval_secs = 300
+# 每轮回看窗口（秒，300..86400）。
+lookback_secs = 3600
+# 同一模型与去重键的告警冷却时间（秒，60..604800）。
+cooldown_secs = 21600
+# 单次 ClickHouse 查询超时（毫秒，1000..60000）。
+query_timeout_ms = 10000
+# 单轮最多输出的行为告警数量（1..200），按评分从高到低取。
+max_alerts_per_run = 20
+# 周期信标模型开关与最小连接数、最大间隔抖动（标准差/均值）。
+beacon_enabled = true
+beacon_min_connections = 12
+beacon_max_jitter = 0.25
+# DNS 隧道 / 隐蔽信道模型开关、最小查询数与最小香农熵。
+dns_tunnel_enabled = true
+dns_tunnel_min_queries = 20
+dns_tunnel_min_entropy = 3.5
+# 加密货币挖矿通信模型开关与最小连接数。
+mining_enabled = true
+mining_min_connections = 5
+# 内网新主机 / 新服务发现与端口/主机扫描模型开关。
+discovery_scan_enabled = true
+# 扫描触发阈值：窗口内不同端口数或不同主机数，窗口秒数不得超过 lookback_secs。
+scan_min_ports = 15
+scan_min_hosts = 10
+scan_window_secs = 60
+
 [ntp]
 # Manage host NTP configuration through Sentinel (systemd-timesyncd or chrony).
 enabled = true

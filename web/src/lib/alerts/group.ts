@@ -303,7 +303,8 @@ const GROUP_RULE_SOURCE_KEYS = new Set([
 	'ipsum',
 	'local',
 	'abuse.ch/feodotracker',
-	'abuse.ch/sslbl-ja3'
+	'abuse.ch/sslbl-ja3',
+	'behavior'
 ]);
 
 /**

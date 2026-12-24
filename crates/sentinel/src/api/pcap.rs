@@ -155,6 +155,15 @@ pub async fn list_pcap(
         let alert = super::alerts::fetch_alert(&state, alert_id, sensor_id.as_deref(), None, None)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
+        // Behavior alerts have flow_id = 0, which is not a real flow. Return
+        // an empty list directly instead of querying pcap rows that happen to
+        // carry the placeholder 0.
+        if alert.flow_id == 0 {
+            return Ok(Json(PcapListResponse {
+                items: Vec::new(),
+                next_cursor: None,
+            }));
+        }
         conditions.push("sensor_id = ?".to_owned());
         binds.push(Bind::Text(alert.sensor_id.clone()));
         conditions.push("flow_id = ?".to_owned());
@@ -235,6 +244,9 @@ pub(crate) async fn alert_pcap_items(
     alert_ts_micros: i64,
     limit: u32,
 ) -> Result<(Vec<PcapItem>, bool), ApiError> {
+    if flow_id == 0 {
+        return Ok((Vec::new(), false));
+    }
     let sql = format!(
         "SELECT {PCAP_COLUMNS} FROM pcap WHERE sensor_id = ? AND flow_id = ? \
          AND ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') AND fromUnixTimestamp64Micro(?, 'UTC') \

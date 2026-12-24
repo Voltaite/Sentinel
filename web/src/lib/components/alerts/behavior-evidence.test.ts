@@ -1,0 +1,51 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+function readWebFile(relativePath: string): string {
+	for (const candidate of [
+		resolve(process.cwd(), relativePath),
+		resolve(process.cwd(), 'web', relativePath)
+	]) {
+		try {
+			return readFileSync(candidate, 'utf8');
+		} catch {
+			// Try the next candidate working directory.
+		}
+	}
+	throw new Error(`Unable to read ${relativePath}`);
+}
+
+const drawer = readWebFile('src/lib/components/alerts/AlertDrawer.svelte');
+
+describe('AlertDrawer behavior evidence contract', () => {
+	it('auto-loads raw evidence only for behavior alerts and reuses one request', () => {
+		expect(drawer).toContain("import { parseBehaviorEvidence } from '$lib/alerts/behavior';");
+		expect(drawer).toContain("if (alert.rule_source === 'behavior')");
+		expect(drawer).toContain(
+			"if (fresh.rule_source === 'behavior' && !rawEveLoaded && !rawEveRequest && !rawEveError)"
+		);
+		expect(drawer).toContain('if (rawEveRequest) return rawEveRequest;');
+		expect(drawer).toContain("detail.rule_source === 'behavior' ? parseBehaviorEvidence(rawEve) : null");
+	});
+
+	it('renders readable evidence while keeping the raw record section', () => {
+		const start = drawer.indexOf('<!-- Behavior evidence -->');
+		const end = drawer.indexOf('<!-- Geo -->');
+		expect(start).toBeGreaterThanOrEqual(0);
+		expect(end).toBeGreaterThan(start);
+		const section = drawer.slice(start, end);
+		expect(section).toContain('data-testid="alert-behavior-section"');
+		expect(section).toContain('aria-labelledby="alert-behavior-heading"');
+		expect(section).toContain('行为检测证据');
+		expect(section).toContain('模型');
+		expect(section).toContain('置信度');
+		expect(section).toContain('评分');
+		expect(section).toContain('behaviorEvidence.summary');
+		expect(section).toContain('behaviorEvidence.entries');
+		expect(section).not.toContain('entry.key');
+		expect(drawer).toContain('扩展信息与原始告警记录');
+		expect(drawer).toContain('查看原始告警记录');
+		expect(drawer).toContain('原始数据');
+	});
+});

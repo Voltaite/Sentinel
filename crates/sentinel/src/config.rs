@@ -488,6 +488,43 @@ pub const DEFAULT_NTP_SERVERS: &[&str] = &[
 ];
 /// Maximum number of configured NTP servers.
 pub const MAX_NTP_SERVERS: usize = 8;
+/// Periodic behavior detection is off by default; operators enable it
+/// explicitly so existing deployments keep their ClickHouse query load.
+pub const DEFAULT_BEHAVIOR_ENABLED: bool = false;
+/// How often the behavior detection engine runs, in seconds.
+pub const DEFAULT_BEHAVIOR_INTERVAL_SECS: u64 = 300;
+/// How far back each behavior detection round looks, in seconds.
+pub const DEFAULT_BEHAVIOR_LOOKBACK_SECS: u64 = 3_600;
+/// Minimum time between two alerts with the same model and dedup key.
+pub const DEFAULT_BEHAVIOR_COOLDOWN_SECS: u64 = 21_600;
+/// Timeout for one behavior detection ClickHouse query, in milliseconds.
+pub const DEFAULT_BEHAVIOR_QUERY_TIMEOUT_MS: u64 = 10_000;
+/// Maximum alerts emitted by one behavior detection round.
+pub const DEFAULT_BEHAVIOR_MAX_ALERTS_PER_RUN: u32 = 20;
+/// Enable the periodic beacon model.
+pub const DEFAULT_BEHAVIOR_BEACON_ENABLED: bool = true;
+/// Minimum connections for a beacon finding.
+pub const DEFAULT_BEHAVIOR_BEACON_MIN_CONNECTIONS: u32 = 12;
+/// Maximum coefficient of variation accepted for a beacon finding.
+pub const DEFAULT_BEHAVIOR_BEACON_MAX_JITTER: f64 = 0.25;
+/// Enable the DNS tunnel / hidden channel model.
+pub const DEFAULT_BEHAVIOR_DNS_TUNNEL_ENABLED: bool = true;
+/// Minimum DNS queries for a DNS tunnel finding.
+pub const DEFAULT_BEHAVIOR_DNS_TUNNEL_MIN_QUERIES: u32 = 20;
+/// Minimum Shannon entropy for a DNS tunnel finding.
+pub const DEFAULT_BEHAVIOR_DNS_TUNNEL_MIN_ENTROPY: f64 = 3.5;
+/// Enable the cryptocurrency mining model.
+pub const DEFAULT_BEHAVIOR_MINING_ENABLED: bool = true;
+/// Minimum flow connections for a mining finding.
+pub const DEFAULT_BEHAVIOR_MINING_MIN_CONNECTIONS: u32 = 5;
+/// Enable new-host/new-service discovery and port/host scan models.
+pub const DEFAULT_BEHAVIOR_DISCOVERY_SCAN_ENABLED: bool = true;
+/// Minimum distinct destination ports for a scan finding.
+pub const DEFAULT_BEHAVIOR_SCAN_MIN_PORTS: u32 = 15;
+/// Minimum distinct destination hosts for a scan finding.
+pub const DEFAULT_BEHAVIOR_SCAN_MIN_HOSTS: u32 = 10;
+/// Scan aggregation window in seconds, within `lookback_secs`.
+pub const DEFAULT_BEHAVIOR_SCAN_WINDOW_SECS: u64 = 60;
 
 /// Root configuration document.
 ///
@@ -519,6 +556,8 @@ pub struct Config {
     pub geoip: GeoIpConfig,
     /// Rule sources, version directories and the update schedule.
     pub rules: RulesConfig,
+    /// Periodic behavior detection models and scheduling.
+    pub behavior: BehaviorConfig,
     /// Host NTP configuration settings.
     pub ntp: NtpConfig,
     /// Preflight checks run by `sentinel doctor`.
@@ -1387,6 +1426,73 @@ pub fn default_rule_sources() -> Vec<RuleSourceConfig> {
     ]
 }
 
+/// Periodic behavior detection engine settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct BehaviorConfig {
+    /// Run the periodic behavior detection engine inside `sentinel serve`.
+    pub enabled: bool,
+    /// Delay between detection rounds, in seconds (30..=3600).
+    pub interval_secs: u64,
+    /// Lookback window for each round, in seconds (300..=86400).
+    pub lookback_secs: u64,
+    /// Per-(sensor, model, dedup key) cooldown, in seconds (60..=604800).
+    pub cooldown_secs: u64,
+    /// Timeout for one ClickHouse query, in milliseconds (1000..=60000).
+    pub query_timeout_ms: u64,
+    /// Maximum alerts emitted per round (1..=200).
+    pub max_alerts_per_run: u32,
+    /// Enable the periodic beacon model.
+    pub beacon_enabled: bool,
+    /// Minimum connections for a beacon finding (4..=1000).
+    pub beacon_min_connections: u32,
+    /// Maximum interval jitter (stddev/mean) for a beacon (0.01..=1.0).
+    pub beacon_max_jitter: f64,
+    /// Enable the DNS tunnel / hidden channel model.
+    pub dns_tunnel_enabled: bool,
+    /// Minimum DNS queries for a DNS tunnel finding (5..=10000).
+    pub dns_tunnel_min_queries: u32,
+    /// Minimum Shannon entropy for a DNS tunnel finding (0.0..=8.0).
+    pub dns_tunnel_min_entropy: f64,
+    /// Enable the cryptocurrency mining model.
+    pub mining_enabled: bool,
+    /// Minimum connections for a mining finding (2..=1000).
+    pub mining_min_connections: u32,
+    /// Enable new-host/new-service discovery and port/host scan models.
+    pub discovery_scan_enabled: bool,
+    /// Minimum distinct destination ports for a scan finding (5..=65535).
+    pub scan_min_ports: u32,
+    /// Minimum distinct destination hosts for a scan finding (3..=100000).
+    pub scan_min_hosts: u32,
+    /// Scan aggregation window in seconds (10..=3600, at most `lookback_secs`).
+    pub scan_window_secs: u64,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_BEHAVIOR_ENABLED,
+            interval_secs: DEFAULT_BEHAVIOR_INTERVAL_SECS,
+            lookback_secs: DEFAULT_BEHAVIOR_LOOKBACK_SECS,
+            cooldown_secs: DEFAULT_BEHAVIOR_COOLDOWN_SECS,
+            query_timeout_ms: DEFAULT_BEHAVIOR_QUERY_TIMEOUT_MS,
+            max_alerts_per_run: DEFAULT_BEHAVIOR_MAX_ALERTS_PER_RUN,
+            beacon_enabled: DEFAULT_BEHAVIOR_BEACON_ENABLED,
+            beacon_min_connections: DEFAULT_BEHAVIOR_BEACON_MIN_CONNECTIONS,
+            beacon_max_jitter: DEFAULT_BEHAVIOR_BEACON_MAX_JITTER,
+            dns_tunnel_enabled: DEFAULT_BEHAVIOR_DNS_TUNNEL_ENABLED,
+            dns_tunnel_min_queries: DEFAULT_BEHAVIOR_DNS_TUNNEL_MIN_QUERIES,
+            dns_tunnel_min_entropy: DEFAULT_BEHAVIOR_DNS_TUNNEL_MIN_ENTROPY,
+            mining_enabled: DEFAULT_BEHAVIOR_MINING_ENABLED,
+            mining_min_connections: DEFAULT_BEHAVIOR_MINING_MIN_CONNECTIONS,
+            discovery_scan_enabled: DEFAULT_BEHAVIOR_DISCOVERY_SCAN_ENABLED,
+            scan_min_ports: DEFAULT_BEHAVIOR_SCAN_MIN_PORTS,
+            scan_min_hosts: DEFAULT_BEHAVIOR_SCAN_MIN_HOSTS,
+            scan_window_secs: DEFAULT_BEHAVIOR_SCAN_WINDOW_SECS,
+        }
+    }
+}
+
 /// Host NTP configuration.
 ///
 /// Classic NTP has no client authentication; operators should keep the
@@ -1974,6 +2080,93 @@ impl Config {
             }
         }
 
+        if !(30..=3_600).contains(&self.behavior.interval_secs) {
+            problems.push(format!(
+                "behavior.interval_secs: {} must be between 30 and 3600",
+                self.behavior.interval_secs
+            ));
+        }
+        if !(300..=86_400).contains(&self.behavior.lookback_secs) {
+            problems.push(format!(
+                "behavior.lookback_secs: {} must be between 300 and 86400",
+                self.behavior.lookback_secs
+            ));
+        }
+        if !(60..=604_800).contains(&self.behavior.cooldown_secs) {
+            problems.push(format!(
+                "behavior.cooldown_secs: {} must be between 60 and 604800",
+                self.behavior.cooldown_secs
+            ));
+        }
+        if !(1_000..=60_000).contains(&self.behavior.query_timeout_ms) {
+            problems.push(format!(
+                "behavior.query_timeout_ms: {} must be between 1000 and 60000",
+                self.behavior.query_timeout_ms
+            ));
+        }
+        if !(1..=200).contains(&self.behavior.max_alerts_per_run) {
+            problems.push(format!(
+                "behavior.max_alerts_per_run: {} must be between 1 and 200",
+                self.behavior.max_alerts_per_run
+            ));
+        }
+        if !(4..=1_000).contains(&self.behavior.beacon_min_connections) {
+            problems.push(format!(
+                "behavior.beacon_min_connections: {} must be between 4 and 1000",
+                self.behavior.beacon_min_connections
+            ));
+        }
+        if !(self.behavior.beacon_max_jitter >= 0.01 && self.behavior.beacon_max_jitter <= 1.0) {
+            problems.push(format!(
+                "behavior.beacon_max_jitter: {} must be between 0.01 and 1.0",
+                self.behavior.beacon_max_jitter
+            ));
+        }
+        if !(5..=10_000).contains(&self.behavior.dns_tunnel_min_queries) {
+            problems.push(format!(
+                "behavior.dns_tunnel_min_queries: {} must be between 5 and 10000",
+                self.behavior.dns_tunnel_min_queries
+            ));
+        }
+        if !(self.behavior.dns_tunnel_min_entropy >= 0.0
+            && self.behavior.dns_tunnel_min_entropy <= 8.0)
+        {
+            problems.push(format!(
+                "behavior.dns_tunnel_min_entropy: {} must be between 0 and 8",
+                self.behavior.dns_tunnel_min_entropy
+            ));
+        }
+        if !(2..=1_000).contains(&self.behavior.mining_min_connections) {
+            problems.push(format!(
+                "behavior.mining_min_connections: {} must be between 2 and 1000",
+                self.behavior.mining_min_connections
+            ));
+        }
+        if !(5..=65_535).contains(&self.behavior.scan_min_ports) {
+            problems.push(format!(
+                "behavior.scan_min_ports: {} must be between 5 and 65535",
+                self.behavior.scan_min_ports
+            ));
+        }
+        if !(3..=100_000).contains(&self.behavior.scan_min_hosts) {
+            problems.push(format!(
+                "behavior.scan_min_hosts: {} must be between 3 and 100000",
+                self.behavior.scan_min_hosts
+            ));
+        }
+        if !(10..=3_600).contains(&self.behavior.scan_window_secs) {
+            problems.push(format!(
+                "behavior.scan_window_secs: {} must be between 10 and 3600",
+                self.behavior.scan_window_secs
+            ));
+        }
+        if self.behavior.scan_window_secs > self.behavior.lookback_secs {
+            problems.push(format!(
+                "behavior.scan_window_secs: {} must be at most behavior.lookback_secs ({})",
+                self.behavior.scan_window_secs, self.behavior.lookback_secs
+            ));
+        }
+
         if self.ntp.servers.len() > MAX_NTP_SERVERS {
             problems.push(format!(
                 "ntp.servers: too many servers (max {MAX_NTP_SERVERS})"
@@ -2259,6 +2452,71 @@ mod tests {
     }
 
     #[test]
+    fn behavior_defaults_and_validation_bounds() {
+        let behavior = Config::default().behavior;
+        assert!(!behavior.enabled);
+        assert_eq!(behavior.interval_secs, 300);
+        assert_eq!(behavior.lookback_secs, 3_600);
+        assert_eq!(behavior.cooldown_secs, 21_600);
+        assert_eq!(behavior.query_timeout_ms, 10_000);
+        assert_eq!(behavior.max_alerts_per_run, 20);
+        assert!(behavior.beacon_enabled);
+        assert_eq!(behavior.beacon_min_connections, 12);
+        assert!((behavior.beacon_max_jitter - 0.25).abs() < f64::EPSILON);
+        assert!(behavior.dns_tunnel_enabled);
+        assert_eq!(behavior.dns_tunnel_min_queries, 20);
+        assert!((behavior.dns_tunnel_min_entropy - 3.5).abs() < f64::EPSILON);
+        assert!(behavior.mining_enabled);
+        assert_eq!(behavior.mining_min_connections, 5);
+        assert!(behavior.discovery_scan_enabled);
+        assert_eq!(behavior.scan_min_ports, 15);
+        assert_eq!(behavior.scan_min_hosts, 10);
+        assert_eq!(behavior.scan_window_secs, 60);
+
+        let config = Config::from_toml_str(
+            "[behavior]\nenabled = true\ninterval_secs = 60\nlookback_secs = 600\n\
+             scan_window_secs = 120\nquery_timeout_ms = 2000\nmax_alerts_per_run = 5\n",
+        )
+        .unwrap();
+        assert!(config.behavior.enabled);
+        assert_eq!(config.behavior.interval_secs, 60);
+        assert_eq!(config.behavior.scan_window_secs, 120);
+
+        for snippet in [
+            "[behavior]\ninterval_secs = 29\n",
+            "[behavior]\ninterval_secs = 3601\n",
+            "[behavior]\nlookback_secs = 299\n",
+            "[behavior]\nlookback_secs = 86401\n",
+            "[behavior]\ncooldown_secs = 59\n",
+            "[behavior]\ncooldown_secs = 604801\n",
+            "[behavior]\nquery_timeout_ms = 999\n",
+            "[behavior]\nquery_timeout_ms = 60001\n",
+            "[behavior]\nmax_alerts_per_run = 0\n",
+            "[behavior]\nmax_alerts_per_run = 201\n",
+            "[behavior]\nbeacon_min_connections = 3\n",
+            "[behavior]\nbeacon_min_connections = 1001\n",
+            "[behavior]\nbeacon_max_jitter = 0.0\n",
+            "[behavior]\nbeacon_max_jitter = 1.1\n",
+            "[behavior]\ndns_tunnel_min_queries = 4\n",
+            "[behavior]\ndns_tunnel_min_queries = 10001\n",
+            "[behavior]\ndns_tunnel_min_entropy = -0.1\n",
+            "[behavior]\ndns_tunnel_min_entropy = 8.1\n",
+            "[behavior]\nmining_min_connections = 1\n",
+            "[behavior]\nmining_min_connections = 1001\n",
+            "[behavior]\nscan_min_ports = 4\n",
+            "[behavior]\nscan_min_ports = 65536\n",
+            "[behavior]\nscan_min_hosts = 2\n",
+            "[behavior]\nscan_min_hosts = 100001\n",
+            "[behavior]\nscan_window_secs = 9\n",
+            "[behavior]\nscan_window_secs = 3601\n",
+            "[behavior]\nlookback_secs = 600\nscan_window_secs = 601\n",
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(err.to_string().contains("behavior."), "{snippet}: {err}");
+        }
+    }
+
+    #[test]
     fn empty_document_uses_defaults() {
         assert_eq!(Config::from_toml_str("").unwrap(), Config::default());
     }
@@ -2378,6 +2636,13 @@ mod tests {
         assert_eq!(config.pcap_ring_dir(), config.capture.ring_dir.as_path());
         config.pcap.ring_dir = Some(PathBuf::from("/tmp/ring"));
         assert_eq!(config.pcap_ring_dir(), Path::new("/tmp/ring"));
+
+        // Behavior defaults also round-trip through the example file.
+        assert_eq!(
+            Config::default().behavior,
+            BehaviorConfig::default(),
+            "default must use the documented behavior defaults"
+        );
 
         for snippet in [
             "[pcap]\nretention_days = 0\n",

@@ -403,11 +403,18 @@ impl<S: BatchSink> Writer<S> {
     }
 
     /// Hand successfully inserted alerts to the extractor without blocking.
+    ///
+    /// Behavior alerts have no Suricata flow capture (`flow_id = 0`); skip
+    /// them so they do not occupy extraction queue slots. The same applies to
+    /// alerts without a flow id, which cannot match a captured flow anyway.
     fn submit_extractions(&self, alerts: &[AlertRow]) {
         let Some(queue) = &self.extract else {
             return;
         };
         for alert in alerts {
+            if alert.rule_source == crate::behavior::RULE_SOURCE || alert.flow_id == 0 {
+                continue;
+            }
             queue.submit(alert);
         }
     }
