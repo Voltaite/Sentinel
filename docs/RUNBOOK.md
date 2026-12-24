@@ -55,8 +55,9 @@ journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | ta
   （5 秒短缓存）；`mode=all` 时 60s 留存周期会按年龄、`ring_budget_bytes`、磁盘
   水位清理 `ring_dir` 中最旧 `*.pcap`（每 worker 最新文件与 120 秒内修改文件受
   保护；ring 文件不进 `pcap` 表）。`alerts` 模式不清理 ring 目录（由 Suricata
-  `max-files` 轮转，默认 32），`off` 模式不启动 PCAP 提取/留存。`disks` 同时采样
-  data_dir、flows_dir 与解析后的 ring 目录。
+  `max-files` 轮转，默认 32；8 核推荐 `capture.threads=4` + `ring_max_files=16`，
+  单独改 `max-files=16` 会变成 4 GiB），`off` 模式不启动 PCAP 提取/留存。`disks`
+  同时采样 data_dir、flows_dir 与解析后的 ring 目录。
 - 规则源：`sentinel rules status` 与 `/rules` 页看 `last_update`、
   `consecutive_failures`、`next_retry`、`last_error`。状态 `needs_auth_key`
   （界面状态“需要访问密钥”，消息提示“需要配置访问密钥，请前往 设置 → 规则调度 配置并保存应用。”）表示 `{auth_key}` 模板源未配置 Auth-Key：更新跳过该源，

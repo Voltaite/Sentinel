@@ -3,7 +3,7 @@
 > 版本：v1.0  
 > 日期：2026-11-03  
 > 状态：方案定稿，待实施  
-> 目标硬件：4 vCPU / 16 GB RAM / 300 GB SSD
+> 目标硬件：8 vCPU / 16 GB RAM / 300 GB SSD
 >
 > 交付形态：单传感器、旁挂 SPAN、被动检测、WebUI 运营
 
@@ -11,10 +11,10 @@
 
 ## 执行摘要
 
-- 方案：旁挂 SPAN → Suricata 8.0.8 → EVE JSON → Rust Sentinel → ClickHouse/SQLite → WebUI。单传感器，4C/16G/300G，目标 300 Mbps。
+- 方案：旁挂 SPAN → Suricata 8.0.8 → EVE JSON → Rust Sentinel → ClickHouse/SQLite → WebUI。单传感器，8C/16G/300G，目标 300 Mbps。
 - 周期：单人约 12-14 周；P2 结束有可用 MVP（5-6 周），P3 结束 v1.0 RC（9-10 周），P5 完成交付。
 - 第一件事：P0 用 3 天验证 300 Mbps 采集、ClickHouse 写入延迟、规则 reload、PCAP 提取；不达标先调硬件和配置，不进入 P1。
-- 最大风险：SPAN 只镜像单方向或带宽不足、4C/16G 资源竞争、300G 磁盘写满。
+- 最大风险：SPAN 只镜像单方向或带宽不足、8C/16G 资源竞争、300G 磁盘写满。
 - 待定：Sentinel 自身许可证（默认建议 Apache-2.0）、备份目标。
 
 ---
@@ -171,7 +171,7 @@ Sentinel（Rust）
 
 | 资源 | 配置 |
 |---|---|
-| CPU | 4 vCPU |
+| CPU | 8 vCPU |
 | 内存 | 16 GB |
 | 磁盘 | 300 GB SSD |
 | 网卡 | 1 块采集网卡 + 1 块管理网卡 |
@@ -190,23 +190,35 @@ Sentinel（Rust）
 
 CPU 分配：
 
-- Suricata AF_XDP `threads: 2`，抓包网卡 IRQ 绑到 0-1 核。
-- ClickHouse 使用 2-3 核，`max_threads=2`。
+- Suricata AF_XDP `threads: 4`（`capture.threads = 4`），每个线程对应一个队列/worker；抓包延迟敏感（latency priority），抓包网卡 IRQ 绑到 0-3 核，worker 绑核按实机确认（具体 IRQ 号按实机 `ethtool -l` 与中断表确认）。
+- ClickHouse 使用 `max_threads=auto`（单查询最多 8 个查询处理线程，可按需限为固定值）。
 - Sentinel 与系统共享剩余 CPU，靠 `CPUWeight` 调度。
-- systemd 权重：Suricata 200，ClickHouse 100，Sentinel 100。
+- systemd `CPUWeight`：Suricata / ClickHouse / Sentinel 分别为 200/100/100。
 
 ClickHouse 资源限制：
 
+服务端设置放 `config.d/` 顶层配置：
+
 ```xml
 <max_server_memory_usage>6000000000</max_server_memory_usage>
-<max_memory_usage>3000000000</max_memory_usage>
-<max_threads>2</max_threads>
 <max_concurrent_queries>4</max_concurrent_queries>
 <background_pool_size>4</background_pool_size>
 <mark_cache_size>2147483648</mark_cache_size>
 ```
 
-XML 中字节值含义：`max_server_memory_usage` 为 6,000,000,000 字节（约 5.59 GiB，低于 6 GiB 的容器/systemd 上限）；`mark_cache_size` 为 2 GiB，示例是可选显式覆盖，未显式配置时也会随可用内存调整。
+用户级/session 设置放 `users.xml` 或 `users.d/` 的 `<profiles><default>` 下，不能放在 `config.d/` 顶层：
+
+```xml
+<profiles>
+  <default>
+    <max_memory_usage>3000000000</max_memory_usage>
+    <!-- 0 即 auto：单查询最多 8 个查询处理线程，可按需改为固定上限 -->
+    <max_threads>0</max_threads>
+  </default>
+</profiles>
+```
+
+XML 中关键值含义：`max_server_memory_usage` 为 6,000,000,000 字节（约 5.59 GiB，低于 6 GiB 的容器/systemd 上限）；`max_threads` 保持 auto（`0` 即 auto，单查询最多 8 个查询处理线程，可按需改为固定值）；`mark_cache_size` 为 2 GiB，示例是可选显式覆盖，未显式配置时也会随可用内存调整。
 
 systemd 部署给 ClickHouse 加 `MemoryMax=6G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`，作为 cgroup 外层硬上限。若 ClickHouse 以 Docker 容器（如 `ch-dev`）运行，则以容器内存限制为准：用 `--memory=6g --memory-swap=6g` 启动，或用 `docker update --memory=6g --memory-swap=6g ch-dev` 调整。可在 `config.d/` 用 XML 显式设置上限；未显式配置时 ClickHouse 会按 cgroup 限制自动下调，显式值仍受 `max_server_memory_usage_to_ram_ratio`（默认 0.9）与 cgroup 可用内存约束。
 
@@ -295,7 +307,7 @@ app-layer:
 
 af-xdp:
   - interface: dpi0
-    threads: 2
+    threads: 4
     disable-promisc: false
 
 outputs:
@@ -316,14 +328,14 @@ outputs:
       enabled: yes
       filename: threat.pcap
       limit: 128 MiB
-      max-files: 32
+      max-files: 16
       compression: none
       mode: multi
       dir: /var/lib/sentinel/pcap/ring
       conditional: alerts
 ```
 
-`mode: multi` 下 `limit` 和 `max-files` 按线程计算；2 个线程时环形缓冲为 `128 MiB × 32 × 2 = 8 GiB`。
+`mode: multi` 下 `limit` 和 `max-files` 按 worker（抓包线程）计算；代码默认值是保守的 2 worker × 32 文件 × 128 MiB = 8 GiB，8 核部署推荐 `threads: 4` + `max-files: 16`，即 `128 MiB × 16 × 4 = 8 GiB`，两种配置都对齐 `pcap.ring_budget_bytes` 默认的 8 GiB。
 
 要求：
 
@@ -734,7 +746,7 @@ v1.0 只做 syslog。
 - `dns/tls/http`：90 天元数据。
 - PCAP：90 天或 100 GB。
 
-按 300 Mbps 估算，300 GB 盘可以支撑；超过 300 Mbps 或要保留 30 天原始 flow，需要升到更高规格（如 8C/32G）或拆 ClickHouse。
+按 300 Mbps 估算，300 GB 盘可以支撑；超过 300 Mbps 或要保留 30 天原始 flow，需要升到更高规格（如 16C/32G，或按瓶颈分别扩 CPU / 内存）或拆 ClickHouse。
 
 ### 8.3 升级信号
 
@@ -868,7 +880,7 @@ CI 门禁：
 - EVE → ClickHouse P95 < 1 秒。
 - 规则 reload < 60 秒。
 - 告警到 PCAP 可下载 < 5 秒。
-- 4C/16G 内存不 OOM。
+- 8C/16G 内存不 OOM。
 
 ### 12.3 P1 基础骨架
 
@@ -1126,7 +1138,7 @@ P0 → P1 → P2 → P3 → P4 → P5
 |---|---|---|
 | SPAN 只镜像单方向 | TCP 重组失效，漏检 | 上线前抓包确认双向 |
 | SPAN 带宽不足 | 静默丢包 | 监控 `kernel_drops`，采集口带宽留余量 |
-| 4C/16G 资源竞争 | Suricata 丢包或 CH 查询慢 | 限 CH 内存/线程，CPUWeight 调度 |
+| 8C/16G 资源竞争 | Suricata 丢包或 CH 查询慢 | 限 CH 内存/线程，CPUWeight 调度 |
 | 300G 磁盘写满 | 入库失败 | TTL、聚合、PCAP 上限、80% 告警 |
 | 规则噪声大 | 告警没人看 | 抑制、调优、只开四源 |
 | 规则更新失败 | 检测缺口 | 保留 last good、校验、回滚 |
@@ -1328,12 +1340,14 @@ outputs:
       enabled: yes
       filename: threat.pcap
       limit: 128 MiB
-      max-files: 32
+      max-files: 16
       compression: none
       mode: multi
       dir: /var/lib/sentinel/pcap/ring
       conditional: alerts
 ```
+
+`max-files: 16` 与 8 核部署的 `af-xdp.threads: 4` 配套，ring 总上限为 `128 MiB × 16 × 4 = 8 GiB`；代码默认值仍是 2 worker × 32 文件 × 128 MiB = 8 GiB。
 
 启动后用 `suricata --af-xdp=dpi0` 或配置 `af-xdp.interface`。
 

@@ -31,7 +31,8 @@ home_net = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 # Engine: "auto" tries AF_XDP first and falls back to AF_PACKET; "af-xdp"
 # and "af-packet" force one engine.
 mode = "auto"
-# AF_PACKET threads (one kernel queue and thread per value).
+# Capture threads (one kernel queue and worker per value). The default is a
+# conservative 2; the 8-core deployment recommends 4 (see PLAN.md §4.1).
 threads = 2
 # Put the interface into promiscuous mode.
 promisc = true
@@ -76,13 +77,16 @@ extract_after_sec = 60
 full_capture_ring = false
 # Suricata pcap-log per-file limit (default 128 MiB; Suricata minimum 4 MiB)
 # and files per worker (default 32). ring_file_bytes * ring_max_files must fit
-# ring_budget_bytes.
+# ring_budget_bytes. The defaults pair with capture.threads = 2:
+# 128 MiB x 32 x 2 workers = 8 GiB. The 8-core deployment recommends
+# capture.threads = 4 with ring_max_files = 16 (128 MiB x 16 x 4 = 8 GiB).
 ring_file_bytes = 134217728
 ring_max_files = 32
 # Retention budget for the ring directory (default 8 GiB = 128 MiB x 32 x 2
-# workers). In mode = "all" retention deletes the oldest ring files when age,
-# this budget or disk_high_watermark is exceeded; the newest active file per
-# worker is never deleted.
+# workers, or 128 MiB x 16 x 4 workers with the 8-core recommendation). In
+# mode = "all" retention deletes the oldest ring files when age, this budget
+# or disk_high_watermark is exceeded; the newest active file per worker is
+# never deleted.
 ring_budget_bytes = 8589934592
 
 [syslog]

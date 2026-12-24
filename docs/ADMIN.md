@@ -484,7 +484,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `per_flow_max_bytes > 0` 且 `<= max_bytes`；`retention_days` 1..36500；
   `disk_high_watermark` 在 (0, 1]；`extract_before_sec`/`extract_after_sec`
   ≤ 86400。默认 `ring_file_bytes=128 MiB`、`ring_max_files=32`、
-  `ring_budget_bytes=8 GiB`。
+  `ring_budget_bytes=8 GiB`；校验只比较 `ring_file_bytes * ring_max_files`，不乘
+  worker 数。代码默认 `capture.threads=2`（`128 MiB × 32 × 2 = 8 GiB`），8 核部署
+  推荐 `capture.threads=4` + `ring_max_files=16`（`128 MiB × 16 × 4 = 8 GiB`）。
 - **模式冲突/校验补充**：`pcap.ring_dir` 不能是文件系统根 `/`、不能等于解析后的
   `pcap.flows_dir`（启动校验与清理前双重保护）；旧字段同时设置时 `enabled=false`
   优先于 `full_capture_ring=true`（映射 off）。同一 PATCH 同时传显式 `pcap_mode`
