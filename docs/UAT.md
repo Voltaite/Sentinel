@@ -50,7 +50,7 @@
 
 ### 2.1 目标 UAT 环境要求（PLAN §4.1）
 
-- 硬件：4 vCPU、8 GB 内存、300 GB SSD；1 块采集网卡（接 SPAN/TAP，不配 IP）
+- 硬件：4 vCPU、16 GB 内存、300 GB SSD；1 块采集网卡（接 SPAN/TAP，不配 IP）
   + 1 块管理网卡；采集口带宽大于镜像流量。
 - 系统：Debian 12 / Ubuntu 24.04；NTP 开启；采集网卡关闭 GRO/LRO/GSO/TSO；
   `vm.swappiness=10`；管理面防火墙只开放必要端口。

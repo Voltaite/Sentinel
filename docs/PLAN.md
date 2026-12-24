@@ -3,17 +3,18 @@
 > 版本：v1.0  
 > 日期：2026-11-03  
 > 状态：方案定稿，待实施  
-> 目标硬件：4 vCPU / 8 GB RAM / 300 GB SSD  
+> 目标硬件：4 vCPU / 16 GB RAM / 300 GB SSD
+>
 > 交付形态：单传感器、旁挂 SPAN、被动检测、WebUI 运营
 
 ---
 
 ## 执行摘要
 
-- 方案：旁挂 SPAN → Suricata 8.0.8 → EVE JSON → Rust Sentinel → ClickHouse/SQLite → WebUI。单传感器，4C/8G/300G，目标 300 Mbps。
+- 方案：旁挂 SPAN → Suricata 8.0.8 → EVE JSON → Rust Sentinel → ClickHouse/SQLite → WebUI。单传感器，4C/16G/300G，目标 300 Mbps。
 - 周期：单人约 12-14 周；P2 结束有可用 MVP（5-6 周），P3 结束 v1.0 RC（9-10 周），P5 完成交付。
 - 第一件事：P0 用 3 天验证 300 Mbps 采集、ClickHouse 写入延迟、规则 reload、PCAP 提取；不达标先调硬件和配置，不进入 P1。
-- 最大风险：SPAN 只镜像单方向或带宽不足、4C/8G 资源竞争、300G 磁盘写满。
+- 最大风险：SPAN 只镜像单方向或带宽不足、4C/16G 资源竞争、300G 磁盘写满。
 - 待定：Sentinel 自身许可证（默认建议 Apache-2.0）、备份目标。
 
 ---
@@ -171,7 +172,7 @@ Sentinel（Rust）
 | 资源 | 配置 |
 |---|---|
 | CPU | 4 vCPU |
-| 内存 | 8 GB |
+| 内存 | 16 GB |
 | 磁盘 | 300 GB SSD |
 | 网卡 | 1 块采集网卡 + 1 块管理网卡 |
 | 操作系统 | Debian 12 / Ubuntu 24.04 |
@@ -180,9 +181,12 @@ Sentinel（Rust）
 
 | 用途 | 预算 |
 |---|---:|
-| ClickHouse | 4.5-5 GB |
-| Suricata | 约 2 GB |
-| Sentinel / OS | 约 1 GB |
+| ClickHouse | 6 GiB |
+| Suricata | 6 GiB |
+| Sentinel | 2 GiB |
+| OS/内核/dockerd/containerd/journald/SSH + 页缓存 | 约 1.6 GiB |
+
+硬上限合计 14 GiB；16 GB 物理内存约 15.6 GiB 可用，不占满，未使用的内存自动作为页缓存。
 
 CPU 分配：
 
@@ -194,15 +198,19 @@ CPU 分配：
 ClickHouse 资源限制：
 
 ```xml
-<max_server_memory_usage>5000000000</max_server_memory_usage>
+<max_server_memory_usage>6000000000</max_server_memory_usage>
 <max_memory_usage>3000000000</max_memory_usage>
 <max_threads>2</max_threads>
 <max_concurrent_queries>4</max_concurrent_queries>
 <background_pool_size>4</background_pool_size>
-<mark_cache_size>536870912</mark_cache_size>
+<mark_cache_size>2147483648</mark_cache_size>
 ```
 
-systemd 给 ClickHouse 加 `MemoryMax=5G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`。Suricata 按 2 GB 预算调低 `stream.memcap` 和 `flow.memcap`。
+XML 中字节值含义：`max_server_memory_usage` 为 6,000,000,000 字节（约 5.59 GiB，低于 6 GiB 的容器/systemd 上限）；`mark_cache_size` 为 2 GiB，示例是可选显式覆盖，未显式配置时也会随可用内存调整。
+
+systemd 部署给 ClickHouse 加 `MemoryMax=6G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`，作为 cgroup 外层硬上限。若 ClickHouse 以 Docker 容器（如 `ch-dev`）运行，则以容器内存限制为准：用 `--memory=6g --memory-swap=6g` 启动，或用 `docker update --memory=6g --memory-swap=6g ch-dev` 调整。可在 `config.d/` 用 XML 显式设置上限；未显式配置时 ClickHouse 会按 cgroup 限制自动下调，显式值仍受 `max_server_memory_usage_to_ram_ratio`（默认 0.9）与 cgroup 可用内存约束。
+
+Suricata 用 systemd drop-in 设 `MemoryMax=6G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`。6 GiB 上限覆盖规则加载峰值约 1–2 GiB（`suricata -T` 最大约 2.5 GiB）以及规则重载/重试余量。
 
 ### 4.2 网络
 
@@ -719,7 +727,7 @@ v1.0 只做 syslog。
 - `dns/tls/http`：90 天元数据。
 - PCAP：90 天或 100 GB。
 
-按 300 Mbps 估算，300 GB 盘可以支撑；超过 300 Mbps 或要保留 30 天原始 flow，需要升到 8C/16G 或拆 ClickHouse。
+按 300 Mbps 估算，300 GB 盘可以支撑；超过 300 Mbps 或要保留 30 天原始 flow，需要升到更高规格（如 8C/32G）或拆 ClickHouse。
 
 ### 8.3 升级信号
 
@@ -853,7 +861,7 @@ CI 门禁：
 - EVE → ClickHouse P95 < 1 秒。
 - 规则 reload < 60 秒。
 - 告警到 PCAP 可下载 < 5 秒。
-- 4C/8G 内存不 OOM。
+- 4C/16G 内存不 OOM。
 
 ### 12.3 P1 基础骨架
 
@@ -1107,7 +1115,7 @@ P0 → P1 → P2 → P3 → P4 → P5
 |---|---|---|
 | SPAN 只镜像单方向 | TCP 重组失效，漏检 | 上线前抓包确认双向 |
 | SPAN 带宽不足 | 静默丢包 | 监控 `kernel_drops`，采集口带宽留余量 |
-| 4C/8G 资源竞争 | Suricata 丢包或 CH 查询慢 | 限 CH 内存/线程，CPUWeight 调度 |
+| 4C/16G 资源竞争 | Suricata 丢包或 CH 查询慢 | 限 CH 内存/线程，CPUWeight 调度 |
 | 300G 磁盘写满 | 入库失败 | TTL、聚合、PCAP 上限、80% 告警 |
 | 规则噪声大 | 告警没人看 | 抑制、调优、只开四源 |
 | 规则更新失败 | 检测缺口 | 保留 last good、校验、回滚 |

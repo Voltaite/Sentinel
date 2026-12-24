@@ -35,7 +35,10 @@ CapabilityBoundingSet=
 LimitNOFILE=65536
 # PLAN.md §4.1 scheduling weights: Suricata 200, ClickHouse 100, Sentinel 100.
 CPUWeight=100
-# PLAN.md §4.1 memory budget: Sentinel shares the ~1 GB left for Sentinel/OS.
+# PLAN.md §4.1 memory budget: under the 16 GB host allocation Sentinel has a
+# 2 GiB hard ceiling. OS, kernel, dockerd/containerd/journald/SSH and page
+# cache share the remaining ~1.6 GiB.
+MemoryMax=2G
 
 NoNewPrivileges=yes
 ProtectSystem=strict
