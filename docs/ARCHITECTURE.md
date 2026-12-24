@@ -55,7 +55,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - **可解释**：告警带中文签名标签、资产与 GeoIP 富化、只读关联与时间线，便于值班人员判断。
 - **可运维**：提供 `doctor`、`sensor status`、健康检查、备份/恢复、升级/回滚脚本与演练脚本。
 - **可回滚**：规则版本可回滚；升级失败自动回滚旧二进制；设置应用失败按 rejected 回退文件、secret 与运行时状态。
-- **够用优先**：在 4C/8G 单机规模下选择依赖最少、运维面最小的方案；需求增长时按第 6 章演进。
+- **够用优先**：在 4C/16G 单机规模下选择依赖最少、运维面最小的方案；需求增长时按第 6 章演进。
 
 ### 2.3 术语速览
 
@@ -291,11 +291,11 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 #### systemd 单元（`deploy/systemd/`）
 
-- `sentinel.service`：`Type=simple`，`User=sentinel`、`Group=sentinel-capture`，`ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml`；`RuntimeDirectory=sentinel`（0750，`Preserve=yes`，跨重启保留 `/run/sentinel`）；加固项 `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、空 `CapabilityBoundingSet`、`ReadWritePaths=/var/lib/sentinel /var/log/sentinel /run/sentinel`；`LimitNOFILE=65536`、`CPUWeight=100`、无 `MemoryMax`。
+- `sentinel.service`：`Type=simple`，`User=sentinel`、`Group=sentinel-capture`，`ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml`；`RuntimeDirectory=sentinel`（0750，`Preserve=yes`，跨重启保留 `/run/sentinel`）；加固项 `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、空 `CapabilityBoundingSet`、`ReadWritePaths=/var/lib/sentinel /var/log/sentinel /run/sentinel`；`LimitNOFILE=65536`、`CPUWeight=100`、`MemoryMax=2G`。
 - `sentinel-control.socket`：监听 `/run/sentinel-control/control.sock`，socket 激活，`SocketUser=sentinel`、`SocketGroup=sentinel-capture`、`SocketMode=0600`。
 - `sentinel-control@.service`：按连接启动的 root oneshot helper（`/usr/lib/sentinel/scripts/service-control-helper.py`），`TimeoutStartSec=1800`。
-- drop-in `suricata.service.d/sentinel.conf`：`MemoryMax=2G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`。
-- drop-in `clickhouse-server.service.d/sentinel.conf`：`MemoryMax=5G`、`CPUWeight=100`。
+- drop-in `suricata.service.d/sentinel.conf`：`MemoryMax=6G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`。
+- drop-in `clickhouse-server.service.d/sentinel.conf`：`MemoryMax=6G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`。
 
 #### 权限分离
 
@@ -474,9 +474,9 @@ alert_url_template 生成告警链接）
 
 ### 5.1 当前部署形态
 
-- 单台 4C/8G 主机运行 Suricata、`sentinel.service` 与单机 ClickHouse（默认 `127.0.0.1:8123`，database `sentinel`）。
+- 单台 4C/16G 主机运行 Suricata、`sentinel.service` 与单机 ClickHouse（默认 `127.0.0.1:8123`，database `sentinel`）。
 - ClickHouse 可替换为外部/独立实例（修改 url、database、user、password）；仓库不编排 ClickHouse 与 Suricata 的容器，仅提供可选的 Sentinel 容器打包。
-- 仓库 systemd drop-in 给出了 ClickHouse 的 `MemoryMax=5G`；若 ClickHouse 以 Docker 运行，则以容器自身资源限制为准，仓库不强制该限制。
+- 仓库 systemd drop-in 给出了 ClickHouse 的 `MemoryMax=6G`；若 ClickHouse 以 Docker 运行，需给容器设内存上限（如 `--memory=6g --memory-swap=6g` 启动或 `docker update --memory=6g --memory-swap=6g <容器>`），并以容器自身资源限制为准，仓库不强制该限制。
 
 ### 5.2 用户、目录与权限
 
@@ -510,9 +510,10 @@ alert_url_template 生成告警链接）
 
 ### 5.5 资源预算
 
-- Suricata：`MemoryMax=2G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`（systemd drop-in）。
-- ClickHouse：`MemoryMax=5G`、`CPUWeight=100`（systemd drop-in；Docker 部署以容器限制为准）。
-- Sentinel：无 `MemoryMax`，`CPUWeight=100`、`LimitNOFILE=65536`。
+- Suricata：`MemoryMax=6G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`（systemd drop-in）。
+- ClickHouse：`MemoryMax=6G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`（systemd drop-in；Docker 部署以容器 6 GiB 限制为准）。
+- Sentinel：`MemoryMax=2G`、`CPUWeight=100`、`LimitNOFILE=65536`。
+- OS/内核/dockerd/containerd/journald/SSH + 页缓存：共享剩余约 1.6 GiB（硬上限合计 14 GiB，16 GB 物理内存约 15.6 GiB 可用）。
 
 ## 6. 演进路径与扩展点
 
@@ -586,7 +587,7 @@ alert_url_template 生成告警链接）
 ### 7.2 规则与升级资源约束
 
 - `suricata -T` 超时 900 秒；规则更新预算 3 小时、回滚预算 15 分钟；reload 单命令 180 秒；helper `TimeoutStartSec=1800`。
-- Suricata `MemoryMax=2G`（systemd drop-in）。
+- Suricata `MemoryMax=6G`（systemd drop-in）。
 - 规则更新持 `flock` 独占；`min_rules_ratio` 默认 0.5 防止规则源异常缩水；`--force` 为显式逃生口。
 
 ### 7.3 配置漂移与重启语义
@@ -625,7 +626,7 @@ alert_url_template 生成告警链接）
 
 **不照搬的部分**：不采用「独立探针 nprobe + NetFlow v9 + 每分析节点 MongoDB + 中心 MySQL」的重形态。原因：
 
-- 当前 4C/8G 单机规模下，单二进制加 ClickHouse / SQLite 两个事实源已够用，运维面小且可回滚。
+- 当前 4C/16G 单机规模下，单二进制加 ClickHouse / SQLite 两个事实源已够用，运维面小且可回滚。
 - 多传感器与行为分析优先沿用现有 EVE JSON 与 ClickHouse 契约演进；协议选型（复用 EVE 还是 NetFlow）保留为待定评估项。
 
 这些是方向与理由，不是已定实现。

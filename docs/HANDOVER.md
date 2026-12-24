@@ -43,7 +43,7 @@
 
 ### 3.1 目标主机与依赖
 
-- **主机规格（PLAN §4.1 / `docs/UAT.md` §2.1）**：4 vCPU、8 GB 内存、300 GB SSD；
+- **主机规格（PLAN §4.1 / `docs/UAT.md` §2.1）**：4 vCPU、16 GB 内存、300 GB SSD；
   1 块采集网卡接 SPAN/TAP（不配 IP，采集口带宽大于镜像流量）+ 1 块管理网卡。
 - **操作系统**：Debian 12 / Ubuntu 24.04；启用 NTP；采集网卡关闭
   GRO/LRO/GSO/TSO；`vm.swappiness=10`；管理面防火墙只开放必要端口；WebUI 默认
