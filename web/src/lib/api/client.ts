@@ -46,6 +46,16 @@ export type AlertExportReport = components['schemas']['AlertExportReport'];
 export type AlertRaw = components['schemas']['AlertRawResponse'];
 export type AlertBatchStateInput = components['schemas']['AlertBatchStateRequest'];
 export type AlertBatchStateResponse = components['schemas']['AlertBatchStateResponse'];
+export type AlertGroupItem = components['schemas']['AlertGroupItem'];
+export type AlertGroupList = components['schemas']['AlertGroupListResponse'];
+export type AlertGroupRule = components['schemas']['AlertGroupRule'];
+export type AlertGroupEventItem = components['schemas']['AlertGroupEventItem'];
+export type AlertGroupEvents = components['schemas']['AlertGroupEventsResponse'];
+export type AlertGroupKey = components['schemas']['AlertGroupKey'];
+export type AlertGroupStateScope = components['schemas']['AlertGroupStateScope'];
+export type AlertGroupStateRequest = components['schemas']['AlertGroupStateRequest'];
+export type AlertGroupStateResponse = components['schemas']['AlertGroupStateResponse'];
+export type AlertGroupStateItem = components['schemas']['AlertGroupStateItem'];
 export type TimelineEntry = components['schemas']['TimelineEntry'];
 export type Suppression = components['schemas']['SuppressionItem'];
 export type SuppressionList = components['schemas']['SuppressionListResponse'];
@@ -381,6 +391,19 @@ function toError(status: number, body: unknown, response: Response): ApiError {
 	});
 }
 
+/**
+ * Shared message for the backend's global alert_state status-filter ceiling.
+ * Applies to grouped list/events, event raw-alert expansion and group writes.
+ */
+export const STATUS_FILTER_LIMIT_MESSAGE =
+	'状态筛选命中的历史处置记录超过 1000 条（全局上限），折叠组视图暂不支持该状态筛选，请清除状态筛选后重试';
+
+export function isStatusFilterLimitDetail(detail: string | null | undefined): boolean {
+	return (detail ?? '')
+		.toLowerCase()
+		.includes('status filter matches or excludes more than 1000');
+}
+
 /** A short Chinese description of an API failure for page-level error states. */
 export function describeApiError(error: unknown): string {
 	if (error instanceof ApiError) {
@@ -390,7 +413,10 @@ export function describeApiError(error: unknown): string {
 			return '当前账号无权执行此操作';
 		}
 		if (error.status === 503) return '数据服务暂不可用，请稍后重试';
-		if (error.status === 400) return '请求失败（HTTP 400）：请求参数无效，请检查输入后重试';
+		if (error.status === 400) {
+			if (isStatusFilterLimitDetail(error.detail)) return STATUS_FILTER_LIMIT_MESSAGE;
+			return '请求失败（HTTP 400）：请求参数无效，请检查输入后重试';
+		}
 		if (error.status === 404) return '请求失败（HTTP 404）：请求的内容不存在或已不可用';
 		if (error.status === 409) return '请求失败（HTTP 409）：操作冲突，请稍后重试';
 		if (error.status >= 500) {
@@ -439,8 +465,14 @@ export interface AlertFilterQuery {
 	src_ip?: string;
 	/** Exact destination IP address (IPv4 or IPv6). */
 	dst_ip?: string;
-	/** Exact destination port, 0-65535 (0 is the unset/missing port). */
+	/**
+	 * Exact destination port, 0-65535 (0 is the unset/missing port). Filter
+	 * form state keeps the text value; the client helpers convert valid digits
+	 * to the numeric query parameter the generated schema expects.
+	 */
 	dst_port?: string;
+	/** Exact, case-sensitive transport protocol (e.g. TCP or UDP). */
+	proto?: string;
 	/** Target asset group, non-empty, at most 256 UTF-8 bytes. */
 	asset_group?: string;
 	/** Triage status filter: open, acknowledged, closed, false_positive or untriaged. */
@@ -456,6 +488,41 @@ export interface ListAlertsOptions extends AlertFilterQuery {
 	/** `next_cursor` from the previous page. */
 	cursor?: string;
 }
+
+/** Options accepted by {@link listAlertGroups}. */
+export interface ListAlertGroupsOptions extends AlertFilterQuery {
+	/** Page size, 1-200. The server defaults to 50. */
+	limit?: number;
+	/** `next_cursor` from the previous page. */
+	cursor?: string;
+}
+
+/** Required group key plus scope filters accepted by {@link listAlertGroupEvents}. */
+export interface ListAlertGroupEventsOptions {
+	sensor_id: string;
+	src_ip: string;
+	dst_ip: string;
+	dst_port: number;
+	proto: string;
+	/** Page size, 1-100. The server defaults to 20. */
+	limit?: number;
+	/** `next_cursor` from the previous page. */
+	cursor?: string;
+	from?: string;
+	to?: string;
+	signature_id?: string;
+	severity?: string;
+	event_type?: string;
+	asset?: string;
+	asset_name?: string;
+	asset_group?: string;
+	status?: string;
+	/** Accepted and ignored by the backend; full-text search is not implemented. */
+	q?: string;
+}
+
+/** Input accepted by {@link setAlertGroupsState}. */
+export type AlertGroupStateInput = AlertGroupStateRequest;
 
 /** Query used to narrow the base-alert lookup of detail/related/timeline. */
 export interface AlertFocusQuery {
@@ -557,6 +624,26 @@ function compactQuery<T extends object>(input: T): T {
 		query[key] = value;
 	}
 	return query as T;
+}
+
+/**
+ * Build a query record for alert-list endpoints. `dst_port` is stored as text
+ * in filter form state, so convert valid 0-65535 digit strings to the numeric
+ * value the OpenAPI schema declares instead of relying on the browser to
+ * serialize a string query parameter.
+ */
+export function alertFilterQuery(filters: AlertFilterQuery): Record<string, unknown> {
+	const query = compactQuery(filters) as Record<string, unknown>;
+	if (query.dst_port !== undefined) {
+		const raw = String(query.dst_port).trim();
+		if (/^\d{1,5}$/.test(raw)) {
+			const port = Number(raw);
+			if (Number.isInteger(port) && port >= 0 && port <= 65535) {
+				query.dst_port = port;
+			}
+		}
+	}
+	return query;
 }
 
 /**
@@ -738,13 +825,72 @@ export async function listAlerts(
 	client: Client<paths> = api
 ): Promise<AlertList> {
 	const { limit, cursor, ...filters } = options;
+	const query: Record<string, unknown> = alertFilterQuery(filters);
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+
+	type AlertsQuery = NonNullable<paths['/api/v1/alerts']['get']['parameters']['query']>;
+	const { data, error, response } = await client.GET('/api/v1/alerts', {
+		params: { query: query as AlertsQuery }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/groups`, folded groups newest `last_ts` first. */
+export async function listAlertGroups(
+	options: ListAlertGroupsOptions = {},
+	client: Client<paths> = api
+): Promise<AlertGroupList> {
+	const { limit, cursor, ...filters } = options;
+	const query: Record<string, unknown> = alertFilterQuery(filters);
+	if (limit !== undefined) query.limit = limit;
+	if (cursor !== undefined) query.cursor = cursor;
+
+	type GroupQuery = NonNullable<
+		paths['/api/v1/alerts/groups']['get']['parameters']['query']
+	>;
+	const { data, error, response } = await client.GET('/api/v1/alerts/groups', {
+		params: { query: query as GroupQuery }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/groups/events`: 60-second events of one folded group. */
+export async function listAlertGroupEvents(
+	options: ListAlertGroupEventsOptions,
+	client: Client<paths> = api
+): Promise<AlertGroupEvents> {
+	const { limit, cursor, ...filters } = options;
 	const query: Record<string, unknown> = {};
 	if (limit !== undefined) query.limit = limit;
 	if (cursor !== undefined) query.cursor = cursor;
 	Object.assign(query, compactQuery(filters));
 
-	const { data, error, response } = await client.GET('/api/v1/alerts', {
-		params: { query: query as { limit?: number; cursor?: string } }
+	type EventsQuery = NonNullable<
+		paths['/api/v1/alerts/groups/events']['get']['parameters']['query']
+	>;
+	const { data, error, response } = await client.GET('/api/v1/alerts/groups/events', {
+		params: { query: query as EventsQuery }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/alerts/groups/state`: apply one triage state to every member of selected groups. */
+export async function setAlertGroupsState(
+	body: AlertGroupStateInput,
+	client: Client<paths> = api
+): Promise<AlertGroupStateResponse> {
+	const { data, error, response } = await client.POST('/api/v1/alerts/groups/state', {
+		body
 	});
 	if (error || !data) {
 		throw toError(response.status, error, response);
@@ -758,9 +904,8 @@ export async function getAlertTimeseries(
 	client: Client<paths> = api
 ): Promise<AlertTimeseries> {
 	const { bucket_seconds, ...filters } = options;
-	const query: Record<string, unknown> = {};
+	const query: Record<string, unknown> = alertFilterQuery(filters);
 	if (bucket_seconds !== undefined) query.bucket_seconds = bucket_seconds;
-	Object.assign(query, compactQuery(filters));
 	type TimeseriesQuery = NonNullable<
 		paths['/api/v1/alerts/timeseries']['get']['parameters']['query']
 	>;
@@ -778,7 +923,7 @@ export async function listDashboard(
 	options: AlertFilterQuery = {},
 	client: Client<paths> = api
 ): Promise<Dashboard> {
-	const query = compactQuery(options);
+	const query = alertFilterQuery(options);
 	const { data, error, response } = await client.GET('/api/v1/dashboard', {
 		params: {
 			query: query as NonNullable<

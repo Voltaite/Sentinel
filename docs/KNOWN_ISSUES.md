@@ -646,8 +646,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     的 `Get /api/v1/dashboard` 仍忽略 `status`（筛选视图/仪表盘未新增该参数），
     `/api/v1/overview` 也不接受 `status`/筛选参数（多余参数不参与查询，`window`
     枚举之外或重复 `window` 返回 400）；
-  - `GET /api/v1/alerts` 返回合并后的 `triage_status`/`assignee_id`/
-    `triage_updated_at` 与 `alert_count`，前端列表直接显示状态徽标与告警次数列
+  - （以下为扁平 `/api/v1/alerts` 与兼容 `batch-state` 端点的既有行为；WebUI 告警页默认已改为折叠组视图与组处置，见 §4.10）`GET /api/v1/alerts` 返回合并后的 `triage_status`/`assignee_id`/
+    `triage_updated_at` 与 `alert_count`，扁平列表响应直接携带状态与告警次数
     （优先采用最新列表返回值，刷新时合并/清理抽屉缓存）；`POST /api/v1/alerts/
     batch-state` 批量处置为全有或全无（状态与逐条 `alert.state` 审计在同一
     SQLite 事务内提交/回滚，最多 200 个去重 id）；写入前校验所有 id 存在于
@@ -731,6 +731,97 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **后续阶段**：后续按需补抑制/PCAP 分页、资产画像图表/自定义 from-to UI/更多
   Top 指标与同手法关联、更完整的原始告警记录展示（当前随导出/`/raw` 接口提供）；
   告警次数的默认时间窗、预聚合/物化视图或缓存优化尚未实现。（非 P5 阻塞项）。
+
+### 4.10 告警聚合（事件 + 折叠组）限制（限制）
+
+- **现状**：告警页默认展示折叠组（`GET /api/v1/alerts/groups`，按
+  `(sensor_id, src_ip, dst_ip, dst_port, proto)` 折叠，筛选先于分组），两级展开
+  事件（`GET /api/v1/alerts/groups/events`，固定 UTC 60 秒桶）与原始告警（复用
+  `GET /api/v1/alerts`），整组/批量处置调用 `POST /api/v1/alerts/groups/state`。
+  本轮刻意接受的边界：
+  - **组视图状态筛选 1000 上限**：`status` 筛选在解析时先读取全局
+    `alert_state` 匹配或排除的 id 集合（与 `from`/`to` 及其他筛选无关），超过
+    1000 条返回 400 `field=status`，文案
+    `status filter matches or excludes more than 1000 alert_state rows globally; clear the status filter for the grouped view`；
+    组列表、组事件与组处置的 `scope` 一致，校验在写入前完成、不写状态。WebUI 在
+    组列表/事件/原始告警展开/组处置统一把该错误映射为中文可操作提示「状态筛选命中
+    的历史处置记录超过 1000 条（全局上限），折叠组视图暂不支持该状态筛选，请清除
+    状态筛选后重试」，不显示英文原文。扁平
+    `/api/v1/alerts` 保留原有有界扫描（每请求最多 50000 行、总超时
+    `operation_timeout_ms`），`/alerts/timeseries` 保留窗口内 10 万行上限扫描。
+  - **组列表 triage 统计两条路径**：非 `open` 状态映射上限 5000（复用 dashboard
+    的 `MAX_STATE_IDS`），≤5000 时按分块（每块 1000 id）查 ClickHouse 映射到组并
+    用 `open = alert_count - 非 open` 推算（显式 `open` 行也算 `open`）；>5000 时
+    回退为按当页组扫描成员，单页成员上限 20000 条，超限返回 400
+    `field=filters`，文案
+    `selected groups on this page contain more than 20000 alerts; narrow the time range or filters`。
+    若异常导致非 `open` 计数超过 `alert_count`，记 `warn` 日志并将 `open` clamp 为
+    0（计数仍可能超过成员数，属于统计异常时的保守处理）。
+  - **精确 total 每页重算**：`total_groups` 与 `total_events` 是每次请求重新计算的
+    精确聚合（不随游标变化、不缓存），与分页查询共用
+    `storage.clickhouse.operation_timeout_ms` 超时保护（超时/不可用返回 503）；
+    大数据量或大时间窗建议显式带 `from`/`to` 收窄范围。
+  - **跨库非事务 / TOCTOU**：ClickHouse 告警行与 SQLite `alert_state` 仍是两次
+    独立读取，没有跨库事务；组列表/事件的 triage 计数与状态在并发写入时可能短暂
+    不一致。组处置（`POST /alerts/groups/state`）先从 ClickHouse 解析当前
+    `scope` 下每个组键的成员（每请求最多 2000 条告警，原始 `groups` 数组上限
+    1000、去重后 1–200 组；校验失败、某组无匹配成员或超限时全部不写），再在
+    单个 SQLite 事务内 upsert 状态并写入逐条审计；成员解析后、写事务前新增/删除
+    的 ClickHouse 告警不纳入本次处置。ClickHouse 告警行从不被修改。
+  - **事件展开窗口求交**：事件为固定桶 `[event_start, event_end)`；前端展开事件
+    时先把该桶区间与当前列表 `scope` 的 `from`/`to` 求交（相等或倒序则不发请求），
+    再用交集作为 `GET /api/v1/alerts` 的时间窗并叠加组键字段（`sensor_id`、
+    `src_ip`、`dst_ip`、`dst_port`、`proto` 覆盖为组键）及其他筛选；列表 `to` 为
+    排他上界，桶边界按 UTC epoch 60 秒对齐（非本地时区分钟）。
+  - **审计形态**：组处置复用 `write_alert_states`，每条告警一行
+    `alert.state`（`object_type=alert`、`object_id=alert_id`、`result=success`），
+    没有组级汇总行，不记录 before/after/note/status 详情；单请求最多 2000 行，
+    与状态 upsert 及写后回读在同一 SQLite 事务中提交或回滚，任一失败整批不生效。
+  - **原生 IPv6 与输入上限**：地址输出（`display_ip`）只把真正的 IPv4-mapped
+    IPv6 剥成点分 IPv4（如 `::ffff:10.0.4.21` → `10.0.4.21`），原生 IPv6（如
+    `2001:db8::1`、`::ffff:1:2:3:4` 这类非嵌入 IPv4 位型）原样保留；输入
+    `src_ip`/`dst_ip` 与组键 IP 用 `canonical_ip` 归一（IPv4-mapped → IPv4）。
+    共享 `AlertFilters` 收紧并同步适用于 `/alerts`、`/alerts/timeseries`、
+    `/dashboard` 与 3 个组端点：`sensor_id` ≤256B、`event_type` 元素 ≤128B、
+    `asset` 元素 ≤1024B、`proto` ≤64B（区分大小写、去空白后非空）、
+    `asset_name` ≤1024B、`asset_group` ≤256B、多值字段最多 100 项；前端本地校验已同步
+    `sensor_id` ≤256B、`event_type` 每项 ≤128B、`asset` 每项 ≤1024B（含 URL 原始空
+    token/超长值拒绝）；组处置 `groups` 原始数组 ≤1000、去重后 1–200、单请求成员
+    ≤2000；组列表/事件 `cursor` ≤4096B（不透明 hex JSON，非法/超长 400
+    `field=cursor`）。
+  - **前端取舍**：处置概览严重级别构成是「组内最高级别 × 告警条数」折算值（界面
+    已标注非逐条精确分布）；组视图负责人列显示「—」，需展开到单条告警查看/设置；
+    整组/单条处置或手动刷新后已展开组保持展开，但事件/原始告警子级缓存清空并重
+    载（子级展开态复位，已折叠组缓存同样清空、重新展开重新请求，已消失组缓存裁剪）；
+    切换筛选/URL 变化清空组缓存。跨页/静默刷新后的组选择用组键自包含解析
+    （`parseGroupKey`/`resolveSelectedGroupSelectors`），不依赖已加载行，无法解析的
+    键会移除并提示；过滤切换/重叠刷新通过请求票据、展开代次/令牌与处置代次丢弃
+    过期响应及其副作用；筛选切换、手动刷新与批量成功后清理组级处置错误。
+  - **固定 60s 桶边界**：跨桶不合并，同一桶内不同规则的命中合并为 1 个事件；
+    筛选时间窗先于分组，窗口边缘不会把窗口外的告警并入。真实 replay 256 条告警
+    在固定桶语义下得到 124 个事件（01:36 两笔事务落在同一桶），规则计数为
+    125/125/1；合成 perf 用例（50,000 条单组 + 256 条 replay 形状）断言
+    `event_count=125`（该合成数据的桶分布与真实 replay 不同）。隔离 ClickHouse
+    测试库 + debug 构建实测：组列表 warm 27.7ms、事件列表 warm 28.7ms、截断回退
+    扫描 45.8ms、>20000 成员上限拒绝 125.2ms。
+- **既有基线（非本次引入）**：`crates/sentinel/tests/alerts_filters.rs` 的 ignored
+  真实 ClickHouse 用例 `alert_list_enriches_triage_status_and_occurrence_counts`
+  仍断言详情与 `/related` 不返回 `triage_status`/`alert_count`，而当前
+  `GET /api/v1/alerts/{id}` 与 `/related` 已附带合并后的 triage 字段（列表字段
+  契约），该断言与实现矛盾且不属告警聚合改动范围；本次未修改该测试，待后续单独
+  对齐测试与文档。
+- **既有并发稳定性观察（非本次功能引入）**：全量门禁中 `clickhouse_migrate::concurrent_migrations_apply_once` 出现一次锁接管瞬态失败，连续两次重跑通过；属于既有迁移锁并发稳定性观察，与告警聚合改动无关。
+- **影响**：状态筛选全局状态量超过 1000 的部署不能在组视图同时使用状态筛选（WebUI 会提示
+  清除状态筛选后重试）；
+  全局非 open 状态超过 5000 且单页成员超过 20000 时需缩小时间/筛选；无时间窗的
+  大表查询因精确 `total_*` 重算成本高于扁平列表；跨库读取在并发写入下可能短暂
+  不一致；组处置与列表/事件查询之间是两次独立解析，不提供快照隔离。
+- **规避**：需要状态筛选或超大结果集时清掉 `status` 改用扁平端点/缩小时间窗；
+  组列表/事件查询带 `from`/`to`；批量处置控制单次组数与时间范围（≤2000 条）；
+  需要严格逐条统计时使用详情/导出或展开事件查看原始告警；按组处置后刷新列表核对
+  状态与审计。
+- **后续阶段**：可按需评估组级状态缓存/物化、跨库快照或合并查询、组级审计汇总、
+  `status` 筛选组视图分批策略与更高成员上限的时间窗兜底。（非当前发布阻塞项。）
 
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
@@ -946,6 +1037,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `AlertDrawer` 警告清理、总览环比/sparkline 数据源、未知级别趋势堆叠、
   CSP 收紧、未迁移域（告警处置/抑制、资产/网段、用户/令牌、规则页动作）接入统一
   队列与真实重启/NTP 宿主验证（后续迭代）。
+
+- 告警聚合合并 main #36 后当前测试基线：Rust `cargo test --workspace` **865 passed / 0 failed / 26 ignored**（`alert_groups` ignored **3 passed**）、Vitest **77 个测试文件 / 990 个用例**、Playwright E2E **24 个 spec / 110 passed**（约 4.1m；设 `SENTINEL_ALERT_GROUP_SHOTS_DIR` 时 111 passed，`alert-groups.spec.ts` 5 个常规用例 + 1 个截图用例）；最终以 `scripts/ci.sh` 复跑为准。
 
 ### 4.7 浏览器支持（限制）
 

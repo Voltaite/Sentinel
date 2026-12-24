@@ -24,6 +24,7 @@ describe('overview vs filtered view determination', () => {
 			'src_ip=10.0.0.5',
 			'dst_ip=10.0.0.10',
 			'dst_port=443',
+			'proto=TCP',
 			'asset_group=dmz',
 			'q=ssh',
 			'status=open'

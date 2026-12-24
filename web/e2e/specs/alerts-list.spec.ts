@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { deleteAlerts, insertAlert, type SeedAlert } from '../ch';
+import { openAlertFromGroupRow } from '../flows';
 import { readState } from '../state';
 
 const COUNT_SIGNATURE_ID = 9000090;
@@ -37,17 +38,17 @@ const XL_COLUMNS = [
 	'时间',
 	'级别',
 	'规则签名',
-	'告警次数',
+	'事件 / 告警',
 	'源 → 目的',
 	'协议',
 	'处置状态'
 ];
 
-const MD_COLUMNS = ['时间', '级别', '规则签名', '告警次数', '源 → 目的', '处置状态'];
+const MD_COLUMNS = XL_COLUMNS;
 
 function alertRow(page: Page, endpointText: string) {
 	return page
-		.locator('main li button')
+		.locator('main li button[data-testid="alert-group-row"]')
 		.filter({ hasText: COUNT_SIGNATURE })
 		.filter({ hasText: endpointText })
 		.first();
@@ -100,7 +101,7 @@ test('alert list shows count and persisted triage status columns with fixed noti
 		.first();
 	const filteredResponse = page.waitForResponse(
 		(res) =>
-			new URL(res.url()).pathname === '/api/v1/alerts' &&
+			new URL(res.url()).pathname === '/api/v1/alerts/groups' &&
 			res.url().includes(`signature_id=${COUNT_SIGNATURE_ID}`) &&
 			res.request().method() === 'GET'
 	);
@@ -111,16 +112,17 @@ test('alert list shows count and persisted triage status columns with fixed noti
 		.poll(() => new URL(page.url()).searchParams.get('signature_id'))
 		.toBe(String(COUNT_SIGNATURE_ID));
 
-	const rows = page.locator('main li button').filter({ hasText: COUNT_SIGNATURE });
+	const rows = page.locator('main li button[data-testid="alert-group-row"]').filter({
+		hasText: COUNT_SIGNATURE
+	});
 	await expect(rows).toHaveCount(2);
 
 	const header = page.getByTestId('alerts-list-columns');
 	await expect(header.locator(':scope > span:visible')).toHaveText(XL_COLUMNS);
 	const countHeader = header.locator('[data-column="count"]');
-	await expect(countHeader).toHaveAttribute('title', /不含端口与协议/);
-	await expect(countHeader).toHaveAttribute('title', /不受其他筛选影响/);
-	await expect(countHeader).toHaveAttribute('aria-label', /同一来源 IP 与目标 IP 的告警条数/);
-	await expect(countHeader).toHaveAttribute('aria-label', /不含端口与协议/);
+	await expect(countHeader).toHaveAttribute('title', /60 秒时间桶/);
+	await expect(countHeader).toHaveAttribute('title', /原始告警行数/);
+	await expect(countHeader).toHaveAttribute('aria-label', /事件与告警条数/);
 
 	const rowA = alertRow(page, '10.0.0.41:443');
 	const rowB = alertRow(page, '10.0.0.41:8443');
@@ -129,12 +131,12 @@ test('alert list shows count and persisted triage status columns with fixed noti
 	for (const row of [rowA, rowB]) {
 		await expect(row.locator('[data-column="severity"]')).toHaveText('高');
 		await expect(row.locator('[data-column="severity"]')).not.toContainText('待处理');
-		await expect(row.locator('[data-column="count"]')).toHaveText('2');
+		await expect(row.locator('[data-column="count"]')).toContainText('事件 ×1');
+		await expect(row.locator('[data-column="count"]')).toContainText('告警 1 条');
 		await expect(row.locator('[data-column="status"]')).toHaveText('待处理');
 	}
 
-	await rowA.click();
-	const drawer = page.getByRole('dialog', { name: '告警详情' });
+	const drawer = await openAlertFromGroupRow(page, rowA, COUNT_SIGNATURE);
 	await expect(drawer).toBeVisible();
 	await expect(drawer.getByRole('heading', { name: COUNT_SIGNATURE })).toBeVisible();
 
@@ -155,14 +157,14 @@ test('alert list shows count and persisted triage status columns with fixed noti
 
 	await expect(rowA.locator('[data-column="status"]')).toHaveText('已确认');
 	await expect(rowB.locator('[data-column="status"]')).toHaveText('待处理');
-	await expect(rowA.locator('[data-column="count"]')).toHaveText('2');
-	await expect(rowB.locator('[data-column="count"]')).toHaveText('2');
+	await expect(rowA.locator('[data-column="count"]')).toContainText('告警 1 条');
+	await expect(rowB.locator('[data-column="count"]')).toContainText('告警 1 条');
 
 	// Reload without opening the drawer: the list must show the persisted
-	// triage_status and alert_count from GET /api/v1/alerts, not local cache.
+	// triage_status from GET /api/v1/alerts/groups, not local cache.
 	const reloadedResponsePromise = page.waitForResponse(
 		(res) =>
-			new URL(res.url()).pathname === '/api/v1/alerts' &&
+			new URL(res.url()).pathname === '/api/v1/alerts/groups' &&
 			res.url().includes(`signature_id=${COUNT_SIGNATURE_ID}`) &&
 			res.request().method() === 'GET'
 	);
@@ -171,28 +173,29 @@ test('alert list shows count and persisted triage status columns with fixed noti
 	expect(reloadedResponse.status()).toBe(200);
 	const reloadedBody = (await reloadedResponse.json()) as {
 		items: Array<{
-			alert_id: string;
+			dst_port: number;
 			triage_status?: string | null;
 			alert_count?: number | null;
+			event_count?: number | null;
 		}>;
 	};
 	expect(reloadedBody.items).toHaveLength(2);
-	const persistedA = reloadedBody.items.find((item) => item.alert_id === COUNT_ALERT_A_ID);
-	const persistedB = reloadedBody.items.find((item) => item.alert_id === COUNT_ALERT_B_ID);
+	const persistedA = reloadedBody.items.find((item) => item.dst_port === 443);
+	const persistedB = reloadedBody.items.find((item) => item.dst_port === 8443);
 	expect(persistedA?.triage_status).toBe('acknowledged');
-	expect(persistedA?.alert_count).toBe(2);
+	expect(persistedA?.alert_count).toBe(1);
+	expect(persistedA?.event_count).toBe(1);
 	expect(persistedB?.triage_status).toBe('open');
-	expect(persistedB?.alert_count).toBe(2);
+	expect(persistedB?.alert_count).toBe(1);
 
 	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await expect(rows).toHaveCount(2);
 	await expect(rowA.locator('[data-column="status"]')).toHaveText('已确认');
 	await expect(rowB.locator('[data-column="status"]')).toHaveText('待处理');
-	await expect(rowA.locator('[data-column="count"]')).toHaveText('2');
-	await expect(rowB.locator('[data-column="count"]')).toHaveText('2');
+	await expect(rowA.locator('[data-column="count"]')).toContainText('告警 1 条');
+	await expect(rowB.locator('[data-column="count"]')).toContainText('告警 1 条');
 
-	await rowA.click();
-	const reopenedDrawer = page.getByRole('dialog', { name: '告警详情' });
+	const reopenedDrawer = await openAlertFromGroupRow(page, rowA, COUNT_SIGNATURE);
 	await expect(reopenedDrawer).toBeVisible();
 	const reopenButton = reopenedDrawer.getByRole('button', { name: '重新打开' });
 	await expect(reopenButton).toBeVisible();
@@ -213,23 +216,24 @@ test('alert list shows count and persisted triage status columns with fixed noti
 	await expect(rowA.locator('[data-column="status"]')).toHaveText('待处理');
 	await expect(rowB.locator('[data-column="status"]')).toHaveText('待处理');
 
-	// lg / md breakpoint: six columns, protocol column stays hidden.
+	// md/lg breakpoint: protocol stays in its track instead of shifting columns.
 	await page.setViewportSize({ width: 1080, height: 1080 });
 	await nextLayoutFrame(page);
 	await expect(header.locator(':scope > span:visible')).toHaveText(MD_COLUMNS);
-	await expect(header.locator('[data-column="protocol"]')).toBeHidden();
-	await expect(rowA.locator('[data-column="protocol"]')).toBeHidden();
+	await expect(header.locator('[data-column="protocol"]')).toBeVisible();
+	await expect(rowA.locator('[data-column="protocol"]')).toBeVisible();
 
 	await page.setViewportSize({ width: 720, height: 900 });
 	await nextLayoutFrame(page);
 	await expect(header).toBeHidden();
-	const mobileSummary = rowA.getByTestId('alert-mobile-summary');
+	const mobileSummary = rowA.getByTestId('alert-group-mobile-summary');
 	await expect(mobileSummary).toBeVisible();
-	await expect(mobileSummary).toContainText('告警次数 2');
+	await expect(mobileSummary).toContainText('事件 ×1');
+	await expect(mobileSummary).toContainText('告警 1 条');
 	await expect(mobileSummary).toContainText('待处理');
-	await expect(rowA.getByTestId('alert-mobile-count')).toHaveAttribute(
+	await expect(rowA.getByTestId('alert-group-mobile-count')).toHaveAttribute(
 		'title',
-		/不含端口与协议/
+		/原始告警行数/
 	);
 	await expect(rowA.locator('[data-column="count"]')).toBeHidden();
 	const overflow = await page.evaluate(() => ({

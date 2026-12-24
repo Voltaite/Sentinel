@@ -63,7 +63,7 @@
           {
             "name": "sensor_id",
             "in": "query",
-            "description": "Sensor that recorded the alert",
+            "description": "Sensor that recorded the alert; at most 256 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -90,7 +90,7 @@
           {
             "name": "event_type",
             "in": "query",
-            "description": "One event type or a comma separated list",
+            "description": "One event type or a comma separated list; each value at most 128 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -99,7 +99,7 @@
           {
             "name": "asset",
             "in": "query",
-            "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "description": "One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset",
             "required": false,
             "schema": {
               "type": "string"
@@ -142,6 +142,15 @@
               "format": "int32",
               "maximum": 65535,
               "minimum": 0
+            }
+          },
+          {
+            "name": "proto",
+            "in": "query",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -334,18 +343,39 @@
         ]
       }
     },
-    "/api/v1/alerts/timeseries": {
+    "/api/v1/alerts/groups": {
       "get": {
         "tags": [
           "alerts"
         ],
-        "summary": "Alert counts in fixed 5-minute buckets.",
-        "operationId": "alert_timeseries",
+        "summary": "Folded alert groups by `(sensor_id, src_ip, dst_ip, dst_port, proto)`,\nfiltered and paginated before grouping.",
+        "operationId": "list_alert_groups",
         "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-200 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "from",
             "in": "query",
-            "description": "Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days",
+            "description": "Inclusive lower bound, RFC 3339",
             "required": false,
             "schema": {
               "type": "string"
@@ -354,28 +384,16 @@
           {
             "name": "to",
             "in": "query",
-            "description": "Exclusive upper bound, RFC 3339; defaults to now",
+            "description": "Exclusive upper bound, RFC 3339",
             "required": false,
             "schema": {
               "type": "string"
             }
           },
           {
-            "name": "bucket_seconds",
-            "in": "query",
-            "description": "Bucket width; omitted or 300 (5 minutes) only",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int32",
-              "maximum": 300,
-              "minimum": 300
-            }
-          },
-          {
             "name": "sensor_id",
             "in": "query",
-            "description": "Sensor that recorded the alert",
+            "description": "Sensor that recorded the alert; at most 256 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -402,7 +420,7 @@
           {
             "name": "event_type",
             "in": "query",
-            "description": "One event type or a comma separated list",
+            "description": "One event type or a comma separated list (each at most 128 UTF-8 bytes)",
             "required": false,
             "schema": {
               "type": "string"
@@ -411,7 +429,7 @@
           {
             "name": "asset",
             "in": "query",
-            "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "description": "One asset name or a comma separated list (max 100, each at most 1024 UTF-8 bytes); matches src_asset or dst_asset",
             "required": false,
             "schema": {
               "type": "string"
@@ -454,6 +472,577 @@
               "format": "int32",
               "maximum": 65535,
               "minimum": 0
+            }
+          },
+          {
+            "name": "proto",
+            "in": "query",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_group",
+            "in": "query",
+            "description": "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Triage filter applied before grouping: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Not implemented: accepted and ignored for client compatibility; full-text search is not available",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Folded alert groups ordered by latest alert time descending, with exact total_groups recomputed on every page, per-group triage counts and per-rule counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertGroupListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter or cursor; the status filter's global alert_state id set (matched or excluded rows, independent of from/to and other filters) exceeds 1000 (field=status, no write); or the truncated-state fallback page exceeds 20000 member alerts (field=filters)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/groups/events": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "List the events (fixed 60-second UTC buckets) of one folded group key.",
+        "description": "Required group key: `sensor_id`, `src_ip`, `dst_ip`, `dst_port`, `proto`.\nThe remaining scope filters match `GET /api/v1/alerts`; alerts matching\nthe key and scope are grouped into 60-second buckets and rules within one\nbucket are merged into one event item.",
+        "operationId": "list_alert_group_events",
+        "parameters": [
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Required group key: sensor that recorded the alerts; at most 256 UTF-8 bytes",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Required group key: exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Required group key: exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Required group key: exact destination port, 0-65535 (0 is the unset/missing port value)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "proto",
+            "in": "query",
+            "description": "Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-100 (default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque `next_cursor` from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound on alert time, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound on alert time, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "signature_id",
+            "in": "query",
+            "description": "One integer or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "One severity or a comma separated list (1 = high)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "description": "One event type or a comma separated list (each at most 128 UTF-8 bytes)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "One asset name or a comma separated list (max 100, each at most 1024 UTF-8 bytes); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_group",
+            "in": "query",
+            "description": "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Triage filter: open/acknowledged/closed/false_positive, or untriaged. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Not implemented: accepted and ignored for client compatibility",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Events of the selected group ordered by bucket descending, with exact total_events recomputed on every page and per-event merged rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertGroupEventsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid group key parameter, invalid scope filter or cursor, or the status filter's global alert_state id set (matched or excluded rows, independent of from/to and other filters) exceeds 1000 (field=status, no write)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/groups/state": {
+      "post": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Apply one triage status to every alert in the selected groups, matching the\nsame alert-list filters as `GET /api/v1/alerts/groups`.",
+        "description": "Each group key is resolved against ClickHouse under the request's optional\n`scope`; every requested group must match at least one alert and the total\nnumber of matched alerts is capped at 2000 per request. All checks run\nbefore any write. The state upserts and their per-alert `alert.state` audit\nrows then commit in one SQLite transaction (all-or-nothing).",
+        "operationId": "set_alert_groups_state",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertGroupStateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "All selected group members updated together with per-alert audit rows in one SQLite transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertGroupStateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid groups, scope, status, assignee_id or note; the scope status filter's global alert_state id set (matched or excluded rows, independent of scope from/to and other filters) exceeds 1000 (field=status, no write); a group has no matching alerts in scope; or more than 2000 alerts were selected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not perform this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed; nothing was changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/timeseries": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Alert counts in fixed 5-minute buckets.",
+        "operationId": "alert_timeseries",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; defaults to now",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket_seconds",
+            "in": "query",
+            "description": "Bucket width; omitted or 300 (5 minutes) only",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 300,
+              "minimum": 300
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Sensor that recorded the alert; at most 256 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "signature_id",
+            "in": "query",
+            "description": "One integer or a comma separated list",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "description": "One severity or a comma separated list (1 = high)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "description": "One event type or a comma separated list; each value at most 128 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "asset_name",
+            "in": "query",
+            "description": "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "src_ip",
+            "in": "query",
+            "description": "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_ip",
+            "in": "query",
+            "description": "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dst_port",
+            "in": "query",
+            "description": "Exact destination port, 0-65535 (0 is the unset/missing port value)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "proto",
+            "in": "query",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -2741,7 +3330,7 @@
           "dashboard"
         ],
         "summary": "Dashboard aggregates for every cockpit module.",
-        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,\n`asset_name`, `src_ip`, `dst_ip`, `dst_port`, `asset_group`, and the\nignored compatibility parameter `q`) and reuses its parser and validator.",
+        "description": "Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,\n`sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,\n`asset_name`, `src_ip`, `dst_ip`, `dst_port`, `proto`, `asset_group`, and\nthe ignored compatibility parameter `q`) and reuses its parser and\nvalidator.",
         "operationId": "get_dashboard",
         "parameters": [
           {
@@ -2765,7 +3354,7 @@
           {
             "name": "sensor_id",
             "in": "query",
-            "description": "Sensor that recorded the alert",
+            "description": "Sensor that recorded the alert; at most 256 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -2792,7 +3381,7 @@
           {
             "name": "event_type",
             "in": "query",
-            "description": "One event type or a comma separated list",
+            "description": "One event type or a comma separated list; each value at most 128 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -2801,7 +3390,7 @@
           {
             "name": "asset",
             "in": "query",
-            "description": "One asset name or a comma separated list (max 100); matches src_asset or dst_asset",
+            "description": "One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset",
             "required": false,
             "schema": {
               "type": "string"
@@ -2844,6 +3433,15 @@
               "format": "int32",
               "maximum": 65535,
               "minimum": 0
+            }
+          },
+          {
+            "name": "proto",
+            "in": "query",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -6502,6 +7100,538 @@
           "timeline": {
             "$ref": "#/components/schemas/AlertTimelineResponse",
             "description": "Merged flow timeline (same shape as `/timeline`)."
+          }
+        }
+      },
+      "AlertGroupEventItem": {
+        "type": "object",
+        "description": "One event of a folded group: the alerts of one group key inside one fixed\n60-second UTC bucket.",
+        "required": [
+          "event_start",
+          "event_end",
+          "first_ts",
+          "last_ts",
+          "alert_count",
+          "rules"
+        ],
+        "properties": {
+          "alert_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of matching alert rows in this bucket.",
+            "minimum": 0
+          },
+          "event_end": {
+            "type": "string",
+            "description": "Bucket end (exclusive), UTC, RFC 3339 microsecond precision.",
+            "example": "2026-12-14T03:05:00.000000Z"
+          },
+          "event_start": {
+            "type": "string",
+            "description": "Bucket start, UTC, RFC 3339 microsecond precision\n(`floor(unix_seconds / 60) * 60`).",
+            "example": "2026-12-14T03:04:00.000000Z"
+          },
+          "first_ts": {
+            "type": "string",
+            "description": "Earliest matching alert in this bucket, UTC, microsecond precision.",
+            "example": "2026-12-14T03:04:05.123456Z"
+          },
+          "last_ts": {
+            "type": "string",
+            "description": "Latest matching alert in this bucket, UTC, microsecond precision.",
+            "example": "2026-12-14T03:04:05.123456Z"
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertGroupRule"
+            },
+            "description": "Rule breakdown for this event, ordered by `count` descending, then\n`signature_id` ascending."
+          }
+        }
+      },
+      "AlertGroupEventsResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts/groups/events` response.",
+        "required": [
+          "items",
+          "total_events"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertGroupEventItem"
+            },
+            "description": "Events of the requested group, newest bucket first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          },
+          "total_events": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exact number of distinct events (buckets) for the group under the\nrequest scope. This is an exact aggregation recomputed on every page\nrequest (each query is covered by the ClickHouse operation timeout,\nreturning 503 on timeout); prefer a `from`/`to` time window to bound\nits cost.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertGroupItem": {
+        "type": "object",
+        "description": "One folded alert group: alerts sharing the same group key within the\nrequest's filters and time window.",
+        "required": [
+          "sensor_id",
+          "src_ip",
+          "dst_ip",
+          "dst_port",
+          "proto",
+          "event_count",
+          "alert_count",
+          "first_ts",
+          "last_ts",
+          "severity",
+          "triage_status",
+          "triage_counts",
+          "rules"
+        ],
+        "properties": {
+          "alert_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of raw alert rows matching the request filters.",
+            "minimum": 0
+          },
+          "dst_ip": {
+            "type": "string",
+            "description": "Destination address (IPv4 rendered without the `::ffff:` prefix)."
+          },
+          "dst_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "event_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of distinct fixed 60-second UTC event buckets hit by the\nmatching alerts.",
+            "minimum": 0
+          },
+          "first_ts": {
+            "type": "string",
+            "description": "Earliest matching alert time, UTC, microsecond precision.",
+            "example": "2026-12-14T03:04:05.123456Z"
+          },
+          "last_ts": {
+            "type": "string",
+            "description": "Latest matching alert time, UTC, microsecond precision.",
+            "example": "2026-12-14T03:19:05.123456Z"
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol (L4 `proto`, e.g. `TCP` or `UDP`)."
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertGroupRule"
+            },
+            "description": "Rule breakdown ordered by `count` descending, then `signature_id`\nascending (and `rule_source`, `signature` as deterministic tiebreaks)."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that recorded the alerts."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Highest severity in the group: the minimum numeric severity across\nmatching alerts (1 = high).",
+            "example": 1,
+            "minimum": 0
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address (IPv4 rendered without the `::ffff:` prefix)."
+          },
+          "triage_counts": {
+            "type": "object",
+            "description": "Non-zero triage state counts of the matching members; the values sum\nto `alert_count`. Alerts without an `alert_state` row and explicit\n`open` rows count as `open`. Counts are resolved from at most 5000\nnon-`open` states; when more exist globally, the page falls back to a\nmember scan capped at 20000 alerts (400 `field=filters` beyond that).",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "triage_status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive` when every\nmatching member shares that state (alerts without an `alert_state` row\ncount as `open`); `mixed` when members disagree."
+          }
+        }
+      },
+      "AlertGroupKey": {
+        "type": "object",
+        "description": "One group key selected for a group-level triage update.",
+        "required": [
+          "sensor_id",
+          "src_ip",
+          "dst_ip",
+          "dst_port",
+          "proto"
+        ],
+        "properties": {
+          "dst_ip": {
+            "type": "string",
+            "description": "Destination address of the group (IPv4 or IPv6; IPv4-mapped IPv6 is\nnormalized to IPv4)."
+          },
+          "dst_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port of the group, 0-65535 (0 is the unset/missing port\nvalue).",
+            "maximum": 65535,
+            "minimum": 0
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol of the group (exact, case-sensitive, e.g. `TCP`)."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor of the group (non-empty, at most 256 UTF-8 bytes)."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address of the group (IPv4 or IPv6; IPv4-mapped IPv6 is\nnormalized to IPv4)."
+          }
+        }
+      },
+      "AlertGroupListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts/groups` response.",
+        "required": [
+          "items",
+          "total_groups"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertGroupItem"
+            },
+            "description": "Folded alert groups, newest `last_ts` first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page. Omitted on the last page."
+          },
+          "total_groups": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exact number of folded groups matching the request filters. This is an\nexact aggregation recomputed on every page request (each query is\ncovered by the ClickHouse operation timeout, returning 503 on timeout);\nprefer a `from`/`to` time window to bound its cost.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertGroupRule": {
+        "type": "object",
+        "description": "One rule's contribution to a folded group or event.",
+        "required": [
+          "signature_id",
+          "signature",
+          "rule_source",
+          "count",
+          "severity"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Raw alert rows matching this rule inside the group (or event) scope.",
+            "minimum": 0
+          },
+          "rule_source": {
+            "type": "string",
+            "description": "Normalized rule source key (`et/open`, `abuse.ch/sslbl-cert`,\n`abuse.ch/threatfox`, `abuse.ch/urlhaus`, `ipsum`, `local`, ...). The\nstored `rule_source` is used when non-empty; legacy rows with an empty\n`rule_source` infer the key from the signature prefix. Empty string\nwhen unknown."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Highest severity for this rule in scope: the minimum numeric severity\n(1 = high).",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Suricata signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
+            "example": "恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 100%）"
+          }
+        }
+      },
+      "AlertGroupStateItem": {
+        "type": "object",
+        "description": "Per-group result of a group-level triage update.",
+        "required": [
+          "sensor_id",
+          "src_ip",
+          "dst_ip",
+          "dst_port",
+          "proto",
+          "updated",
+          "status"
+        ],
+        "properties": {
+          "dst_ip": {
+            "type": "string",
+            "description": "Destination address of the group."
+          },
+          "dst_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port of the group.",
+            "minimum": 0
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol of the group."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor of the group."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address of the group."
+          },
+          "status": {
+            "type": "string",
+            "description": "Stored triage status applied to every updated alert."
+          },
+          "updated": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of alerts in this group updated by the request.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertGroupStateRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/groups/state` body.",
+        "required": [
+          "groups",
+          "status"
+        ],
+        "properties": {
+          "assignee_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional assignee (`users.id`). Omitted means the caller for any\nnon-`open` status; must be omitted for `open`."
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertGroupKey"
+            },
+            "description": "Selected groups; duplicates (after address normalization) are removed.\nThe raw array accepts at most 1000 entries and 1-200 unique groups are\nprocessed per request."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional operator note stored with every state (at most 4096 bytes)."
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlertGroupStateScope",
+                "description": "Optional alert-list filters applied before each group's members are\nresolved. Omitted means no filter."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive`.",
+            "example": "acknowledged"
+          }
+        }
+      },
+      "AlertGroupStateResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/groups/state` response.",
+        "required": [
+          "updated",
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertGroupStateItem"
+            },
+            "description": "Per-group results, in deduplicated request order."
+          },
+          "updated": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total number of alerts updated across all groups.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertGroupStateScope": {
+        "type": "object",
+        "description": "Optional alert-list filters applied before resolving group members or\nevents. Every field matches the same-named `GET /api/v1/alerts` query\nfilter; list filters expressed as comma separated values are JSON arrays\nhere and must be non-empty when present.",
+        "properties": {
+          "asset": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "One or more asset names matching `src_asset` or `dst_asset` (at most\n100, each at most 1024 UTF-8 bytes)."
+          },
+          "asset_group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target asset group (at most 256 bytes)."
+          },
+          "asset_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Single exact asset name matching `src_asset` or `dst_asset` (at most\n1024 bytes)."
+          },
+          "dst_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact destination IP address."
+          },
+          "dst_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Exact destination port, 0-65535 (0 is the unset/missing port value).",
+            "maximum": 65535,
+            "minimum": 0
+          },
+          "event_type": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "One or more event types (at most 100, each at most 128 UTF-8 bytes)."
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Inclusive lower bound on `ts`, RFC 3339."
+          },
+          "proto": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact, case-sensitive transport protocol (e.g. `TCP` or `UDP`), at\nmost 64 UTF-8 bytes."
+          },
+          "q": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Not implemented: accepted and ignored for client compatibility."
+          },
+          "sensor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sensor that recorded the alert (non-empty, at most 256 UTF-8 bytes)."
+          },
+          "severity": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "One or more severities (1 = high, at most 100)."
+          },
+          "signature_id": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "One or more Suricata signature ids (at most 100)."
+          },
+          "src_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact source IP address."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Triage filter: `open`, `acknowledged`, `closed`, `false_positive` or\n`untriaged` (same semantics as the alert list filter). The global\n`alert_state` id set for the filter (matched or excluded rows,\nindependent of `from`/`to` and other filters) is capped at 1000; a\nlarger set returns 400 `field=status` without writing."
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exclusive upper bound on `ts`, RFC 3339; must be after `from`."
           }
         }
       },

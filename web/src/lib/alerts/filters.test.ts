@@ -72,7 +72,8 @@ describe('alert filter URL serialization', () => {
 			'q=ssh&from=2026-12-16T00:00:00Z&to=2026-12-16T12:00:00Z&sensor_id=sensor-a' +
 				'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1' +
 				'&asset_name=web%2Cdb' +
-				'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3A0DB8%3A%3A1&dst_port=0443&asset_group=core'
+				'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3A0DB8%3A%3A1&dst_port=0443' +
+				'&proto=TCP&asset_group=core'
 		);
 		expect(filters).toEqual({
 			q: 'ssh',
@@ -87,6 +88,7 @@ describe('alert filter URL serialization', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
+			proto: 'TCP',
 			asset_group: 'core',
 			status: ''
 		});
@@ -115,6 +117,7 @@ describe('alert filter URL serialization', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
+			proto: 'TCP',
 			asset_group: 'core',
 			status: 'acknowledged'
 		};
@@ -133,6 +136,7 @@ describe('alert filter URL serialization', () => {
 			src_ip: ' ::ffff:10.0.0.5 ',
 			dst_ip: '2001:0DB8::1',
 			dst_port: '0443',
+			proto: ' TCP ',
 			asset_group: ' core '
 		};
 		expect(buildAlertListQuery(filters)).toEqual({
@@ -143,6 +147,7 @@ describe('alert filter URL serialization', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
 			dst_port: '443',
+			proto: 'TCP',
 			asset_group: 'core'
 		});
 		// Port 0 is a valid dest_port value (unset/missing in ingest), not empty.
@@ -221,9 +226,62 @@ describe('alert filter validation', () => {
 				src_ip: '10.0.0.5',
 				dst_ip: '2001:db8::1',
 				dst_port: '443',
+				proto: 'TCP',
 				asset_group: 'core'
 			})
 		).toBeNull();
+	});
+
+	it('validates the bounded exact proto filter', () => {
+		expect(validateAlertFilters({ ...emptyAlertFilters(), proto: 'TCP' })).toBeNull();
+		expect(validateAlertFilters({ ...emptyAlertFilters(), proto: 'x'.repeat(64) })).toBeNull();
+		expect(validateAlertFilters({ ...emptyAlertFilters(), proto: 'x'.repeat(65) })).toContain(
+			'64'
+		);
+		expect(validateAlertQueryString('proto=')).toBe('协议不能为空');
+		expect(validateAlertQueryString('proto=%20%20')).toBe('协议不能为空');
+		expect(validateAlertQueryString('proto=TCP')).toBeNull();
+	});
+
+	it('validates backend byte limits for sensor_id, event_type and asset values', () => {
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), sensor_id: 's'.repeat(256) })
+		).toBeNull();
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), sensor_id: 's'.repeat(257) })
+		).toContain('传感器标识过长');
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), sensor_id: '传'.repeat(85) })
+		).toBeNull();
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), sensor_id: '传'.repeat(86) })
+		).toContain('256');
+
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), event_type: `${'e'.repeat(128)},scan_probe` })
+		).toBeNull();
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), event_type: `scan_probe,${'e'.repeat(129)}` })
+		).toContain('事件类型每项过长');
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), event_type: '事'.repeat(43) })
+		).toContain('128');
+
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset: `${'a'.repeat(1024)},web-1` })
+		).toBeNull();
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset: `web-1,${'a'.repeat(1025)}` })
+		).toContain('资产筛选每项过长');
+		expect(
+			validateAlertFilters({ ...emptyAlertFilters(), asset: '组'.repeat(342) })
+		).toContain('1024');
+
+		expect(validateAlertQueryString(`sensor_id=${'s'.repeat(257)}`)).toContain('传感器标识过长');
+		expect(validateAlertQueryString(`event_type=${'e'.repeat(129)}`)).toContain(
+			'事件类型每项过长'
+		);
+		expect(validateAlertQueryString(`asset=${'a'.repeat(1025)}`)).toContain('资产筛选每项过长');
 	});
 
 	it('requires a strict RFC 3339 time with clock time and timezone', () => {
@@ -342,6 +400,7 @@ describe('SSE alert filtering', () => {
 			src_ip: '::ffff:10.0.0.5',
 			dst_ip: '192.168.1.10',
 			dst_port: '443',
+			proto: 'TCP',
 			asset_group: 'core',
 			from: '2026-12-16T03:00:00Z',
 			to: '2026-12-16T04:00:00Z'
@@ -372,6 +431,8 @@ describe('SSE alert filtering', () => {
 			false
 		);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), dst_port: '80' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), proto: 'UDP' })).toBe(false);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), proto: 'TCP' })).toBe(true);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), asset_group: 'other' })).toBe(
 			false
 		);

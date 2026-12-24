@@ -63,7 +63,9 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(
 		page.locator('main li button').filter({ hasText: HIGH_ALERT.signature })
 	).toHaveCount(0);
-	await expect(page.getByText(`已加载 ${state.seedAlertCount} 条`)).toBeVisible();
+	// HIGH_ALERT and RELATED_ALERT share a group key, so 4 seeded alerts fold
+	// into 3 groups.
+	await expect(page.getByText('已加载 3 组')).toBeVisible();
 
 	// --- 2. SSE: live insert shows the pending banner, no auto-jump, refresh adds it ---
 	await expect(page.getByText('实时已连接')).toBeVisible({ timeout: 20_000 });
@@ -78,7 +80,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	// --- 3. Filters write URL, survive reload and browser back/forward ---
 	await page.getByRole('button', { name: '严重', exact: true }).click();
 	await expect.poll(() => searchParam(page, 'severity')).toBe('1');
-	await expect(page.getByText('已加载 1 条')).toBeVisible();
+	await expect(page.getByText('已加载 1 组')).toBeVisible();
 	await expect(page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh })).toHaveCount(1);
 	await expect(page.locator('main li button').filter({ hasText: RELATED_ALERT.signatureZh })).toHaveCount(0);
 	await expect(page.locator('main li button').filter({ hasText: LIVE_ALERT.signatureZh })).toHaveCount(0);
@@ -87,7 +89,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await eventTypeInput.fill('network_attack');
 	await eventTypeInput.press('Enter');
 	await expect.poll(() => searchParam(page, 'event_type')).toBe('network_attack');
-	await expect(page.getByText('已加载 1 条')).toBeVisible();
+	await expect(page.getByText('已加载 1 组')).toBeVisible();
 	await expect(page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh })).toHaveCount(1);
 
 	await page.reload();
@@ -110,13 +112,13 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await expect(page).toHaveURL(/\/alerts\?.*severity=1.*event_type=network_attack/);
 	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
-	await expect(page.getByText('已加载 1 条')).toBeVisible();
+	await expect(page.getByText('已加载 1 组')).toBeVisible();
 	expect(new URL(page.url()).searchParams.get('event_type')).toBe('network_attack');
 
 	await page.getByRole('button', { name: '重置筛选' }).click();
 	await expect.poll(() => new URL(page.url()).search).toBe('');
 	await waitForAlertRow(page, LIVE_ALERT.signatureZh);
-	await expect(page.getByText(/已加载 \d+ 条/)).toBeVisible();
+	await expect(page.getByText(/已加载 \d+ 组/)).toBeVisible();
 
 	// --- 4. Detail drawer: related alerts, timeline, triage persistence ---
 	let drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);

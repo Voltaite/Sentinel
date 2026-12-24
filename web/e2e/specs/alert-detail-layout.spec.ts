@@ -3,7 +3,13 @@ import path from 'node:path';
 
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
-import { loginAs, openAlertDrawer, waitForAlertRow } from '../flows';
+import {
+	alertGroupRow,
+	loginAs,
+	openAlertDrawer,
+	revealRawAlertRow,
+	waitForAlertRow
+} from '../flows';
 import { HIGH_ALERT, RELATED_ALERT, SENSOR_ID } from '../seed-data';
 import { readState } from '../state';
 
@@ -440,7 +446,7 @@ test('drawer focus trap, Escape close and triage actions still work', async ({ p
 	const state = readState();
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
-	const row = page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh }).first();
+	const row = await revealRawAlertRow(page, HIGH_ALERT.signatureZh);
 	await row.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
@@ -503,11 +509,12 @@ test('drawer focus trap, Escape close and triage actions still work', async ({ p
 	await drawer.getByRole('button', { name: '保存备注' }).click();
 	await expect(drawer.getByText(/已保存备注/)).toHaveCount(0);
 
-	// Escape from inside the note textarea closes the drawer and restores focus.
+	// Escape from inside the note textarea closes the drawer. Triage invalidated
+	// and collapsed the event rows, so focus falls back to the origin group row.
 	await drawer.locator('#alert-note').focus();
 	await page.keyboard.press('Escape');
 	await expect(drawer).toHaveCount(0);
-	await expect(row).toBeFocused();
+	await expect(alertGroupRow(page, HIGH_ALERT.signatureZh)).toBeFocused();
 });
 
 
@@ -516,7 +523,7 @@ test('open drawer blocks page-level shortcuts until Escape closes it once', asyn
 	const state = readState();
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
-	const row = page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh }).first();
+	const row = await revealRawAlertRow(page, HIGH_ALERT.signatureZh);
 	await row.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
@@ -564,7 +571,7 @@ test('Escape inside an open drawer InfoHint closes the hint before the drawer', 
 	const state = readState();
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
-	const row = page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh }).first();
+	const row = await revealRawAlertRow(page, HIGH_ALERT.signatureZh);
 	await row.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
@@ -622,7 +629,7 @@ test('closing after switching alerts via a related row returns focus to the list
 	const state = readState();
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
-	const row = page.locator('main li button').filter({ hasText: HIGH_ALERT.signatureZh }).first();
+	const row = await revealRawAlertRow(page, HIGH_ALERT.signatureZh);
 	await row.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();

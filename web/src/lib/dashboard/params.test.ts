@@ -44,7 +44,7 @@ describe('dashboard filter parameter reuse', () => {
 		'q=ssh&from=2026-12-15T00:00:00Z&to=2026-12-16T00:00:00Z&sensor_id=sensor-a' +
 		'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1' +
 		'&asset_name=web%2Cdb' +
-		'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3Adb8%3A%3A10&dst_port=443&asset_group=dmz';
+		'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3Adb8%3A%3A10&dst_port=443&proto=TCP&asset_group=dmz';
 
 	it('parses with the exact /alerts parser (same grammar and normalization)', () => {
 		expect(parseDashboardFilters(raw)).toEqual(parseAlertFilters(raw));
@@ -61,6 +61,7 @@ describe('dashboard filter parameter reuse', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
 			dst_port: '443',
+			proto: 'TCP',
 			asset_group: 'dmz',
 			status: ''
 		});
@@ -78,14 +79,16 @@ describe('dashboard filter parameter reuse', () => {
 		expect(params.toString()).toBe('sensor_id=sensor-a&severity=1%2C3&asset=db-1');
 	});
 
-	it('drops the alerts-only status filter from the dashboard query', () => {
+	it('retains proto and drops the alerts-only status filter from the dashboard query', () => {
 		const filters = {
 			...emptyAlertFilters(),
 			sensor_id: 'sensor-a',
+			dst_port: '443',
+			proto: 'TCP',
 			status: 'acknowledged'
 		};
 		const query = buildDashboardQuery(filters);
-		expect(query).toMatchObject({ sensor_id: 'sensor-a' });
+		expect(query).toMatchObject({ sensor_id: 'sensor-a', dst_port: '443', proto: 'TCP' });
 		expect(query).not.toHaveProperty('status');
 	});
 
@@ -101,6 +104,7 @@ describe('dashboard filter parameter reuse', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
 			dst_port: '443',
+			proto: 'TCP',
 			asset_group: 'dmz'
 		};
 		expect(buildDashboardQuery(filters)).toEqual(buildAlertListQuery(filters));
@@ -114,6 +118,7 @@ describe('dashboard filter parameter reuse', () => {
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
 			dst_port: '443',
+			proto: 'TCP',
 			asset_group: 'dmz'
 		});
 		expect(buildDashboardQuery(emptyAlertFilters())).toEqual({});

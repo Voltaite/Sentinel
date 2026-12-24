@@ -2,6 +2,108 @@
 
 ## 未发布
 
+### 告警聚合：事件 + 折叠组（2026-12-24）
+
+**主要变化**
+
+- 告警页默认改为**折叠组视图**：首屏调用新增 `GET /api/v1/alerts/groups`，
+  筛选先于分组，按「同传感器 + 同源 IP + 同目的 IP + 同目的端口 + 协议」折叠；
+  组行展示去重后的固定 UTC 60 秒事件桶数（`事件 ×N`）、原始告警条数、首次/最近
+  时间、组内最高严重级别（数值最小）、逐条规则（中文签名 + 规则来源中性中文徽标
+  + 命中次数）、端点/协议与处置状态（全部一致或「混合状态」+ 各状态计数），
+  规则来源徽标只使用通用威胁检测规则/恶意软件情报规则/恶意证书指纹规则/恶意 URL
+  拦截规则/恶意扫描 IP 规则/本地自定义规则/其他规则，不显示上游品牌。
+- 两级展开：点击组行展开事件（`GET /api/v1/alerts/groups/events`，固定 UTC 60
+  秒桶、按时间倒序、规则合并）→ 展开事件列出原始告警（复用现有
+  `GET /api/v1/alerts`，事件桶 `[event_start,event_end)` 与当前 `from`/`to` 求交
+  + 组键字段 + 其余筛选）→ 点击打开原有详情抽屉（地理信息、关联告警、时间线、
+  导出 JSON 与 `/raw` 原始告警记录保持原行为）；URL `alert_id` 深链仍直接打开抽屉。
+- 整组处置与按组批量处置改用新增 `POST /api/v1/alerts/groups/state`，作用于当前
+  筛选范围内该组全部告警；单次最多 200 组、原始数组上限 1000 项、单请求最多 2000
+  条告警，后端先解析成员、全部校验后在同一 SQLite 事务写状态与逐条 `alert.state`
+  审计（全有或全无），ClickHouse 告警不修改。支持确认/关闭/误报/重新打开、
+  （批量）负责人与备注、空备注确认、混合状态、只读账号禁写。
+- 新增可选筛选参数 `proto`（传输协议，区分大小写、非空且 ≤64 字节）并加入共享
+  `AlertFilters`：`/api/v1/alerts`、`/api/v1/alerts/timeseries`、`/api/v1/dashboard`
+  与 3 个组端点均接受，筛选数由 14 增至 15；同时收紧共享筛选输入上限校验
+  （`sensor_id` 256B、`event_type` 元素 128B、`asset` 元素 1024B、`proto` 64B、
+  `asset_name` 1024B、`asset_group` 256B）。
+- 前端组视图：列定义 8 个（默认 7 列，新增「事件 / 告警」，协议列 `md` 起显示，
+  负责人列组视图显示「—」）、移动摘要始终渲染、处置概览严重级别按组最高级别×
+  告警条数折算并在界面标注、快捷键改为 `/` 搜索、`j/k` 选组、`Enter` 展开/收起组、
+  `a/c` 整组确认/关闭、`Esc` 关闭抽屉，抽屉关闭焦点回退原组行/页面标题，处置或
+  刷新后已展开组保持展开但事件/原始告警子级缓存重载（展开态复位）；深层链接与
+  单条处置仍在原始告警抽屉中完成。
+- 前端残余修复：状态筛选超过后端全局 1000 上限时，组列表/事件/原始告警/组处置统一
+  映射为中文可操作提示「状态筛选命中的历史处置记录超过 1000 条（全局上限），折叠组
+  视图暂不支持该状态筛选，请清除状态筛选后重试」；本地筛选校验同步后端字节上限
+  （`sensor_id` ≤256B、`event_type` 每项 ≤128B、`asset` 每项 ≤1024B）；跨页组选择
+  改为组键自包含解析（`parseGroupKey`/`resolveSelectedGroupSelectors`，静默刷新回到
+  第一页后仍可提交，失效键移除并提示）；过滤切换/重叠刷新以请求票据、展开代次/令牌
+  与处置代次丢弃过期响应副作用；筛选切换、手动刷新与批量成功后清理组级错误；处置
+  后子级缓存重载策略不变（已展开组保持展开并重载事件，已折叠组缓存清空、重新展开
+  重新请求）。
+- 旧扁平 `GET /api/v1/alerts`、导出、告警时序与总览/统计视图保持原有行级语义
+  不变（`/api/v1/alerts/batch-state` 后端兼容端点保留，前端告警页改用组处置）。
+
+**涉及模块**
+
+- 后端：`crates/sentinel/src/api/alert_groups.rs`（新增）、`api/alerts.rs`、
+  `api/dashboard.rs`、`api/mod.rs`（路由/OpenAPI）、`tests/alert_groups.rs`（新增）、
+  `tests/alerts_filters.rs`、`tests/api_surface.rs`；OpenAPI `docs/openapi.json`。
+- 前端：`web/src/routes/alerts/+page.svelte`、`web/src/lib/alerts/group.ts`（新增）、
+  `filters.ts`、`columns.ts`、`triage.ts`、`shortcuts.ts`、`api/client.ts`、
+  `api/schema.ts`、`overview/{filters,mode}.ts`、`dashboard/params.ts` 及相关单测；
+  组件契约 `web/src/lib/components/alerts/alerts-groups.test.ts`（新增）。
+- E2E：新增 `web/e2e/specs/alert-groups.spec.ts`（5 个常规用例 + 受
+  `SENTINEL_ALERT_GROUP_SHOTS_DIR` 控制的截图用例，输出 7 张组视图截图；新增「收起组
+  → 批量处置 → 重新展开/展开事件」缓存刷新用例）；适配
+  `e2e/flows.ts`、`alerts-list.spec.ts`、`alert-detail-layout.spec.ts`、
+  `auth-flow.spec.ts`、`roles.spec.ts`、`signature-localization.spec.ts`、
+  `z-alerts-triage.spec.ts`。
+- 文档：`docs/USER.md`、`docs/KNOWN_ISSUES.md`、`docs/PLAN.md`、`docs/HANDOVER.md`、
+  `web/README.md`、`web/DESIGN_SCIFI.md`、`CONTEXT.md` 与本文件。
+
+**行为变化 / 口径说明**
+
+- 事件固定按 UTC 60 秒桶划分：同一分钟内多次签入（含不同规则）合并为 1 个事件，
+  跨桶不合并。真实 replay 256 条告警在固定桶语义下得到 124 个事件（01:36 两笔
+  事务落在同一桶），规则计数为 125/125/1；合成 perf 数据（50,000 条单组 + 256 条
+  replay 形状数据）在隔离数据库 + debug 构建实测：组列表 warm 27.7ms、事件列表
+  28.7ms、>5000 非 open 状态的回退扫描 45.8ms、>20000 成员上限拒绝 125.2ms。
+- 筛选时间窗与其他筛选先于分组，缩小时间窗不会合并窗口外的告警；组列表
+  `total_groups` 与事件列表 `total_events` 每页重新精确计算（受 ClickHouse 操作
+  超时保护，超时返回 503）。
+- 组列表/事件/组处置的 `status` 筛选在全局 `alert_state` 匹配或排除 id 超过 1000
+  时返回 400（需清掉状态筛选），扁平 `/alerts` 保留有界扫描；组列表 triage 统计
+  在全局非 `open` 状态超过 5000 条时回退成员扫描，单页成员超过 20000 条返回 400
+  `field=filters`；其余限制见 `docs/KNOWN_ISSUES.md` §4.10。
+
+**测试与门禁**
+
+- Rust：`cargo test --workspace` **865 passed / 0 failed / 26 ignored**（含新增
+  `tests/alert_groups.rs` 的路由/校验/事务/真实 ClickHouse ignored 用例；`alert_groups` ignored **3 passed**）。
+- 前端：Vitest **77 个测试文件 / 990 个用例**全部通过（新增 `alerts/group.test.ts`、
+  `components/alerts/alerts-groups.test.ts`，并更新 `requests`/`columns`/`filters`/
+  `triage`/`overview`/`dashboard` 参数单测及残余修复相关单测）；合并 main #36 后按最终门禁实测同步。
+- E2E：Playwright **24 个 spec / 110 passed**（默认，约 4.1m；设置
+  `SENTINEL_ALERT_GROUP_SHOTS_DIR` 时含截图用例 **111 passed**，输出
+  `alert-groups-collapsed-1440x900.png`、`alert-groups-events-1440x900.png`、
+  `alert-groups-event-alerts-1440x900.png`、`alert-groups-drawer-1440x900.png`、
+  `alert-groups-mixed-1440x900.png`、`alert-groups-narrow-320x700.png`、
+  `alert-groups-narrow-720x900.png`）。
+- 上述计数为合并 main #36 后全量门禁实测值（Rust `865 passed / 0 failed / 26 ignored`、
+  `alert_groups` ignored `3 passed`、Vitest `77 文件 / 990 用例`、E2E `24 spec / 110 passed`，
+  含截图用例 `111 passed`，约 4.1m）；其余门禁阶段以最终门禁记录为准。
+
+**已知限制**
+
+- 组视图状态筛选 1000 上限（WebUI 映射中文可操作提示，清除状态筛选后重试）、triage
+  统计 5000/20000 上限、`total_*` 每页重算成本、跨库非事务与 TOCTOU、事件展开窗口
+  求交、每告警一行审计（最多 2000 行/请求）、输入上限、组视图负责人列占位「—」与
+  处置后子级展开复位等详见
+  `docs/KNOWN_ISSUES.md` §4.10 与 `CONTEXT.md` 文末告警聚合小节。
+
 ### 总览页头与大屏时钟体验修复（2026-12-24）
 
 **主要变化**

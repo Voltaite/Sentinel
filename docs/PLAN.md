@@ -485,7 +485,7 @@ v1.0 只做 syslog。
 | 页面 | 内容 |
 |---|---|
 | 总览 | 页头窗口 1h/24h/7d + 状态 LED；KPI、趋势、级别分布、Sankey、事件类型、Top 签名/来源/目标/端口、流量协议、应用层、最近告警、规则源、传感器健康；带旧筛选参数时进入筛选视图沿用 `/api/v1/dashboard`（显式 from/to 显示「自定义时间范围」） |
-| 告警 | 列表、筛选、详情抽屉、关联、时间线、triage、PCAP |
+| 告警 | 折叠组列表（事件 ×N / 告警条数 / 规则命中与来源徽标 / 混合状态）、两级展开（60 秒事件 → 原始告警）、筛选（含 `proto`）、详情抽屉、关联、时间线、整组/批量处置、PCAP |
 | 流量 | 五元组、协议、字节/包数、关联告警 |
 | 事件 | DNS / TLS / HTTP 三个 tab |
 | PCAP | 按流/时间/签名查询、下载、保留状态 |
@@ -505,7 +505,7 @@ v1.0 只做 syslog。
 - 流量与协议（flows/字节/包数，后端最多 12 条 `(proto, app_proto)`，`overviewProtocolRows` 不截断，标题动态「Top N 协议」）、应用层信号（DNS/TLS/HTTP 计数与 Top 3；`count>0 && top 为空` 显示「暂无有效域名/SNI/Host」）。
 - 最近告警（窗口内所有级别，最多 10 条）。
 - 规则与情报源、传感器与摄取健康（均来自现有接口，不展示接口没有的 CPU/内存/带宽，无 sparkline）。
-- 筛选视图：带任一旧 14 个筛选参数进入，复用 `/api/v1/dashboard`，保留原工作台/Sankey/趋势/事件类型环图与表/Top 10 来源与目标/最近事件及环比展示；不显示全局流量/应用层等模块。
+- 筛选视图：带任一告警筛选参数（15 个，含 `proto`）进入，复用 `/api/v1/dashboard`，保留原工作台/Sankey/趋势/事件类型环图与表/Top 10 来源与目标/最近事件及环比展示；不显示全局流量/应用层等模块。
 - 后端缓存：`/api/v1/overview` 按 preset 分三个固定槽（互不驱逐）；同 preset 并发 miss 共享一次 in-flight 装载（成功/错误/空结果都共享给当时等待者，结束清除 in-flight），只有非空成功结果从完成时刻起缓存 30s；每请求 `query_timeout` 覆盖等待+加载，发起请求取消/超时立即清除 in-flight 并以固定 503 `clickhouse is unavailable` 唤醒等待者；共享错误 503 固定文案，其它 500 `internal server error`。
 
 交互：
@@ -516,7 +516,7 @@ v1.0 只做 syslog。
 - SSE 推新告警，不自动跳，顶部提示“N 条新告警”。
 - 点排行、扇区、Sankey 节点（含资产组下钻按钮）都写筛选条件，所有模块同步刷新；总览点击进入筛选视图，最近告警行带 `alert_id` 跳 `/alerts` 打开详情抽屉。
 - 告警详情用右侧抽屉，保留列表上下文。
-- 键盘：`/` 搜索、`j/k` 切换、`Enter` 打开、`a` 确认、`c` 关闭、`Esc` 返回。
+- 键盘：`/` 搜索、`j/k` 选组、`Enter` 展开/收起组、`a/c` 整组确认/关闭、`Esc` 关闭抽屉（单条处置在展开后的原始告警抽屉；抽屉打开时页面级快捷键屏蔽）。
 - 主题：顶栏与登录页有切换器，默认深色，选择保存到 `localStorage['sentinel.theme.v1']`；打印时回落浅色，`prefers-reduced-motion` 关闭动画。
 
 ### 6.10 认证与权限
@@ -673,7 +673,10 @@ v1.0 只做 syslog。
 |---|---|---|
 | GET | `/api/v1/dashboard` | 驾驶舱聚合数据（总览筛选视图与旧筛选链接沿用） |
 | GET | `/api/v1/overview` | 总览聚合数据（只读，`window` 严格枚举 `1h|24h|7d`、精确匹配、重复 400，默认 24h，未知参数忽略；三个固定槽互不驱逐，同 preset 并发共享一次 in-flight 装载，等待+加载受每请求 `query_timeout` 约束，发起请求取消/超时立即清除 in-flight 并 503 唤醒等待者；仅非空成功结果从完成时起缓存 30s，错误/空不持久缓存；401/400/503/500；OpenAPI enum） |
-| GET | `/api/v1/alerts` | 告警列表、筛选、分页 |
+| GET | `/api/v1/alerts` | 告警列表（扁平行）、筛选（含 `proto`）、分页 |
+| GET | `/api/v1/alerts/groups` | 折叠组列表（按传感器/源 IP/目的 IP/目的端口/协议；事件 ×N、告警条数、规则命中、triage 统计；`limit` 1–200，keyset 游标） |
+| GET | `/api/v1/alerts/groups/events` | 指定组键的固定 UTC 60 秒事件列表（组键必填 + 同列表筛选；`limit` 1–100，keyset 游标） |
+| POST | `/api/v1/alerts/groups/state` | 整组/批量组处置（组键 + 当前筛选 scope + 状态/负责人/备注；≤200 组、≤2000 告警，单 SQLite 事务状态+逐条审计，全有或全无） |
 | GET | `/api/v1/alerts/{id}` | 告警详情 |
 | GET | `/api/v1/alerts/{id}/related` | 关联告警 |
 | GET | `/api/v1/alerts/{id}/timeline` | 时间线 |

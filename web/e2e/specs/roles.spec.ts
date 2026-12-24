@@ -1,6 +1,11 @@
 import { expect, test } from '@playwright/test';
 
-import { loginAs, openAlertDrawer, waitForAlertRow } from '../flows';
+import {
+	expandGroupForSignature,
+	loginAs,
+	openAlertDrawer,
+	waitForAlertRow
+} from '../flows';
 import { HIGH_ALERT, SCAN_ALERT } from '../seed-data';
 import { readState } from '../state';
 
@@ -14,6 +19,23 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 		page.getByText(/当前账号为只读账号，可查看告警与下载 PCAP，但不能确认、关闭、备注或创建抑制规则。/)
 	).toBeVisible();
 
+	const writes: string[] = [];
+	page.on('request', (request) => {
+		if (request.method() === 'GET' || request.method() === 'HEAD') return;
+		const pathname = new URL(request.url()).pathname;
+		if (pathname.startsWith('/api/v1/alerts')) {
+			writes.push(`${request.method()} ${pathname}`);
+		}
+	});
+
+	const groupItem = await expandGroupForSignature(page, HIGH_ALERT.signatureZh);
+	await expect(groupItem.getByTestId('alert-group-actions')).toContainText('只读账号');
+	await expect(groupItem.locator('[data-testid^="alert-group-action-"]')).toHaveCount(0);
+	const batchBar = page.getByTestId('alert-group-batch-bar');
+	await expect(batchBar).toContainText('只读账号不可批量处置');
+	await expect(page.getByTestId('alert-group-batch-submit')).toHaveCount(0);
+	await expect(page.getByLabel(/^选择告警组 /).first()).toBeEnabled();
+
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toBeDisabled();
 	await expect(drawer.getByRole('button', { name: '已关闭', exact: true })).toBeDisabled();
@@ -21,6 +43,7 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 	await expect(drawer.getByRole('button', { name: '保存备注' })).toBeDisabled();
 	await expect(drawer.getByRole('button', { name: '创建抑制规则' })).toBeDisabled();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
+	expect(writes, 'viewer must not issue alert write requests').toEqual([]);
 
 	await page.goto(`${base}/settings`);
 	await expect(page).toHaveURL(/\/settings$/);
