@@ -473,6 +473,34 @@ fn event_type_ids_and_labels_match_plan() {
     assert_eq!(EventType::NetworkAttack.as_str(), "network_attack");
     assert_eq!(EventType::NetworkAttack.label_zh(), "网络攻击 / Web 攻击");
     assert_eq!(EventType::MalwareC2.label_zh(), "恶意软件 / C2");
+    assert_eq!(EventType::RemoteAccess.as_str(), "remote_access");
+    assert_eq!(EventType::RemoteAccess.label_zh(), "远程访问");
     assert_eq!(EventType::Other.as_str(), "other");
     assert_eq!(EventType::default(), EventType::Other);
+}
+
+#[test]
+fn classify_maps_remote_access_tool_by_tag_or_signature_prefix() {
+    let map = EventTypeMap::default();
+    let parse = |line: &str| Event::parse_line(line).expect("classification fixture parses");
+
+    let by_tag = parse(
+        r#"{"timestamp":"2026-01-12T08:15:30.000000+0000","event_type":"alert","alert":{"signature":"vendor remote admin","category":"Misc activity","severity":3,"metadata":{"tag":["remoteaccesstool"]}}}"#,
+    );
+    assert_eq!(classify(&by_tag, &map), EventType::RemoteAccess);
+
+    let by_prefix = parse(
+        r#"{"timestamp":"2026-01-12T08:15:30.000000+0000","event_type":"alert","alert":{"signature":"ET REMOTE_ACCESS NetSupport Remote Admin Checkin","category":"Misc activity","severity":3,"metadata":{"mitre_tactic_id":["TA0043"]}}}"#,
+    );
+    assert_eq!(classify(&by_prefix, &map), EventType::RemoteAccess);
+
+    let category_wins = parse(
+        r#"{"timestamp":"2026-01-12T08:15:30.000000+0000","event_type":"alert","alert":{"signature":"ET REMOTE_ACCESS NetSupport Remote Admin Checkin","category":"Web Application Attack","severity":3,"metadata":{"tag":["RemoteAccessTool"]}}}"#,
+    );
+    assert_eq!(classify(&category_wins, &map), EventType::NetworkAttack);
+
+    let et_info = parse(
+        r#"{"timestamp":"2026-01-12T08:15:30.000000+0000","event_type":"alert","alert":{"signature":"ET INFO HTTP traffic on port 443 (POST)","category":"Misc activity","severity":3,"metadata":{}}}"#,
+    );
+    assert_eq!(classify(&et_info, &map), EventType::Other);
 }

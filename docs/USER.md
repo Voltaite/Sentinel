@@ -83,7 +83,12 @@ JSON/EVE 换行与缩进），原始接口与导出数据不变。
   `sensor_id`、`signature_id`、`severity`、`event_type`、`asset`、`asset_name`、
   `src_ip`、`dst_ip`、`dst_port`、`proto`、`asset_group`、`status`）。
   `proto` 同时适用于 `/alerts`、`/alerts/timeseries` 与 `/dashboard`（含总览
-  筛选视图）。本地筛选校验同步后端字节上限：`sensor_id` ≤256 字节、`event_type`
+  筛选视图）。事件类型枚举新增「远程访问」（`remote_access`）：`ET REMOTE_ACCESS `
+  签名与带 `RemoteAccessTool` tag 的告警归入该类型（界面显示「远程访问」）。
+  严重级别：告警列表为 1=严重、2=高、3=中、4=低；总览与大屏为 1=高危、2=中危、
+  3=低危、4=信息。`ET INFO ` 信息类规则统一按 4 展示，其它规则保留原级别。本地
+  筛选校验同步后端字节上限：
+  `sensor_id` ≤256 字节、`event_type`
   每项 ≤128 字节、`asset` 每项 ≤1024 字节（另 `proto` ≤64 字节、`asset_name`
   ≤1024 字节、`asset_group` ≤256 字节，多值字段最多 100 项），空值/超长在发请求前
   显示中文错误。`status` 取值 `open`（待处理，含从未处置的隐式 open）、

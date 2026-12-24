@@ -351,14 +351,14 @@ outputs:
 | 字段 | 来源 |
 |---|---|
 | `alert_id` | `sensor_id + flow_id + signature_id + timestamp` 的稳定哈希 |
-| `event_type` | category/tag/MITRE 映射，未知归“其他” |
+| `event_type` | category/tag/MITRE 映射（外加 `ET REMOTE_ACCESS ` 签名前缀回退），未知归“其他” |
 | `rule_source` | SID 到规则源的映射，入库时建立 |
 | `rule_direction` | 规则头 `->` / `<>` 或 `flow` 关键字 |
 | `src_asset` / `dst_asset` | 资产表最长前缀匹配 |
 | `geoip` | 离线 `.mmdb` |
-| `severity` | Suricata `alert.severity`，1=高、2=中、3=低 |
+| `severity` | Suricata `alert.severity`（告警列表 1=严重、2=高、3=中、4=低；总览/大屏 1=高危、2=中危、3=低危、4=信息）；`ET INFO ` 规则写库统一归一到 4 |
 
-事件类型枚举：
+事件类型枚举（共 11 种）：
 
 - 扫描探测
 - 网络攻击 / Web 攻击
@@ -369,7 +369,14 @@ outputs:
 - DNS 事件
 - 挖矿
 - 数据外传
+- 远程访问
 - 其他
+
+`ET REMOTE_ACCESS ` 开头的签名在 category/tag 未命中时归为「远程访问」，优先于
+MITRE tactic 回退；带 `RemoteAccessTool` tag（大小写不敏感）的告警同样归为
+「远程访问」，但 category 或其它已映射 tag 仍按既有优先级优先。`ET INFO ` 规则
+一律按最低档 severity 4 入库（覆盖规则自带 2/3 或缺失值），`ET REMOTE_ACCESS`
+等其它 Informational 规则保持原 severity，行为检测告警不经过该归一化。
 
 一条告警只落一个 `event_type`，保证统计占比相加为 100%。
 
@@ -1274,9 +1281,10 @@ TTL ts + INTERVAL 90 DAY DELETE;
 | DNS 事件 | DNS 隧道、DGA、恶意域名 |
 | 挖矿 | mining、XMR、矿池域名 |
 | 数据外传 | 大流量外发、异常上传 |
+| 远程访问 | ET REMOTE_ACCESS、RemoteAccessTool（tag 大小写不敏感） |
 | 其他 | 未匹配 |
 
-映射表存 SQLite `event_type_map`，支持 category、tag、MITRE tactic 三类匹配，按优先级取第一条。
+映射表存 SQLite `event_type_map`，支持 category、tag、MITRE tactic 三类匹配，按优先级取第一条。内置兼容匹配在 category → tag 之后、MITRE tactic 之前对 `ET REMOTE_ACCESS ` 签名前缀回退为「远程访问」；category 始终优先，tag 次之，前缀之后才是 MITRE tactic。
 
 ---
 

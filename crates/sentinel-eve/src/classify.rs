@@ -1,19 +1,21 @@
 //! Alert classification: Suricata category, rule tag, or MITRE tactic to the
 //! event type stored in ClickHouse.
 //!
-//! PLAN appendix B defines the ten event types and says a mapping row may
+//! PLAN appendix B defines the eleven event types and says a mapping row may
 //! match on category, tag, or MITRE tactic, with category winning when several
-//! apply. This module implements that precedence and ships a built-in table
-//! covering Suricata's default `classification.config` categories plus common
-//! tags and MITRE tactics. Callers can start from [`EventTypeMap::default`]
-//! (the built-in table) and insert rows from SQLite `event_type_map`; a later
-//! insert wins over an earlier one.
+//! apply. This module implements that precedence, plus a built-in signature
+//! prefix fallback for `ET REMOTE_ACCESS ` rules between tags and MITRE
+//! tactics, and ships a built-in table covering Suricata's default
+//! `classification.config` categories plus common tags and MITRE tactics.
+//! Callers can start from [`EventTypeMap::default`] (the built-in table) and
+//! insert rows from SQLite `event_type_map`; a later insert wins over an
+//! earlier one.
 
 use crate::model::Event;
 
 /// Event type stored in the ClickHouse `event_type` column.
 ///
-/// The variants cover PLAN appendix B's ten Chinese labels; [`EventType::label_zh`]
+/// The variants cover PLAN appendix B's eleven Chinese labels; [`EventType::label_zh`]
 /// returns the label itself and [`EventType::as_str`] a stable snake_case id
 /// for logs and configuration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -36,6 +38,8 @@ pub enum EventType {
     Mining,
     /// 数据外传: large or abnormal outbound transfers.
     Exfiltration,
+    /// 远程访问: remote administration tools.
+    RemoteAccess,
     /// Anything the map did not match.
     #[default]
     Other,
@@ -55,6 +59,7 @@ impl EventType {
             EventType::DnsEvent => "dns_event",
             EventType::Mining => "mining",
             EventType::Exfiltration => "exfiltration",
+            EventType::RemoteAccess => "remote_access",
             EventType::Other => "other",
         }
     }
@@ -72,6 +77,7 @@ impl EventType {
             EventType::DnsEvent => "DNS 事件",
             EventType::Mining => "挖矿",
             EventType::Exfiltration => "数据外传",
+            EventType::RemoteAccess => "远程访问",
             EventType::Other => "其他",
         }
     }
@@ -285,6 +291,7 @@ pub const DEFAULT_TAG_MAP: &[(&str, EventType)] = &[
     ("dns_tunnel", EventType::DnsEvent),
     ("dga", EventType::DnsEvent),
     ("exfiltration", EventType::Exfiltration),
+    ("RemoteAccessTool", EventType::RemoteAccess),
 ];
 
 /// MITRE tactic matches, keyed by the alert `metadata.mitre_tactic_id` value.
@@ -393,8 +400,9 @@ enum Kind {
 /// tactic), matching PLAN section 6.2 where the value is computed on alert
 /// ingest. Other event kinds return [`EventType::Other`].
 ///
-/// Precedence follows PLAN appendix B: category first, then tag, then MITRE
-/// tactic id; the first match wins and nothing matched yields
+/// Precedence follows PLAN appendix B: category first, then tag, then the
+/// built-in `ET REMOTE_ACCESS ` signature prefix (for rules without a tag),
+/// then MITRE tactic id; the first match wins and nothing matched yields
 /// [`EventType::Other`].
 #[must_use]
 pub fn classify(event: &Event, map: &EventTypeMap) -> EventType {
@@ -412,6 +420,14 @@ pub fn classify(event: &Event, map: &EventTypeMap) -> EventType {
         if let Some(event_type) = map.lookup(tag, Kind::Tag) {
             return event_type;
         }
+    }
+
+    if alert
+        .signature
+        .as_deref()
+        .is_some_and(|signature| signature.starts_with("ET REMOTE_ACCESS "))
+    {
+        return EventType::RemoteAccess;
     }
 
     for tactic in &alert.metadata.mitre_tactic_id {
@@ -512,5 +528,104 @@ mod tests {
         assert_eq!(category_label_zh("   "), None);
         assert_eq!(category_label_zh("No Such Category"), None);
         assert_eq!(category_label_zh("flow"), None);
+    }
+
+    fn alert_event(signature: &str, category: &str, tags: &[&str], tactics: &[&str]) -> Event {
+        let tags = tags
+            .iter()
+            .map(|tag| format!("\"{tag}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tactics = tactics
+            .iter()
+            .map(|tactic| format!("\"{tactic}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!(
+            "{{\"timestamp\":\"2026-01-12T08:15:30.000000+0000\",\
+             \"event_type\":\"alert\",\"alert\":{{\"signature\":\"{signature}\",\
+             \"category\":\"{category}\",\"severity\":3,\
+             \"metadata\":{{\"tag\":[{tags}],\"mitre_tactic_id\":[{tactics}]}}}}}}"
+        );
+        Event::parse_line(&line).expect("test alert line parses")
+    }
+
+    #[test]
+    fn remote_access_tool_tag_matches_case_insensitively() {
+        let map = EventTypeMap::default();
+        for tag in ["RemoteAccessTool", "remoteaccesstool", "REMOTEACCESSTOOL"] {
+            let event = alert_event("Some vendor rule", "Misc activity", &[tag], &[]);
+            assert_eq!(classify(&event, &map), EventType::RemoteAccess, "{tag}");
+        }
+    }
+
+    #[test]
+    fn et_remote_access_signature_prefix_falls_back_after_category_and_tag() {
+        let map = EventTypeMap::default();
+
+        // The prefix applies when no category or tag matched, and beats MITRE.
+        let event = alert_event(
+            "ET REMOTE_ACCESS NetSupport Remote Admin Checkin",
+            "Misc activity",
+            &[],
+            &["TA0043"],
+        );
+        assert_eq!(classify(&event, &map), EventType::RemoteAccess);
+
+        // A mapped category still wins.
+        let event = alert_event(
+            "ET REMOTE_ACCESS NetSupport Remote Admin Checkin",
+            "Web Application Attack",
+            &["RemoteAccessTool"],
+            &[],
+        );
+        assert_eq!(classify(&event, &map), EventType::NetworkAttack);
+
+        // A mapped tag still wins over the signature prefix.
+        let event = alert_event(
+            "ET REMOTE_ACCESS NetSupport Remote Admin Checkin",
+            "Misc activity",
+            &["mining"],
+            &[],
+        );
+        assert_eq!(classify(&event, &map), EventType::Mining);
+
+        // Requires the trailing space: similar prefixes are not matched.
+        for signature in [
+            "ET REMOTE_ACCESS",
+            "ET REMOTE_ACCESSX something",
+            "ET INFO HTTP traffic on port 443 (POST)",
+        ] {
+            let event = alert_event(signature, "Misc activity", &[], &[]);
+            assert_eq!(classify(&event, &map), EventType::Other, "{signature}");
+        }
+    }
+
+    #[test]
+    fn et_info_signature_is_not_misclassified() {
+        let map = EventTypeMap::default();
+        let info = alert_event(
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "Misc activity",
+            &[],
+            &[],
+        );
+        assert_eq!(classify(&info, &map), EventType::Other);
+
+        // A mapped category or tag still wins for ET INFO alerts.
+        let by_category = alert_event(
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "Web Application Attack",
+            &[],
+            &[],
+        );
+        assert_eq!(classify(&by_category, &map), EventType::NetworkAttack);
+        let by_tag = alert_event(
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "Misc activity",
+            &["scan"],
+            &[],
+        );
+        assert_eq!(classify(&by_tag, &map), EventType::ScanProbe);
     }
 }

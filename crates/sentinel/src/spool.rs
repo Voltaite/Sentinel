@@ -749,12 +749,18 @@ mod tests {
         )
         .unwrap();
         let line = text.lines().next().unwrap();
+        let info_line = r#"{"timestamp":"2026-01-12T08:15:30.000000+0000","event_type":"alert","flow_id":11,"src_ip":"192.0.2.10","dest_ip":"198.51.100.20","alert":{"signature":"ET INFO HTTP traffic on port 443 (POST)","category":"Misc activity","severity":3,"metadata":{}}}"#;
+        let remote_line = r#"{"timestamp":"2026-01-12T08:15:31.000000+0000","event_type":"alert","flow_id":12,"src_ip":"192.0.2.10","dest_ip":"198.51.100.20","alert":{"signature":"ET REMOTE_ACCESS NetSupport Remote Admin Checkin","category":"Misc activity","severity":3,"metadata":{"signature_severity":"Informational"}}}"#;
         let escaped = serde_json::to_string(line).unwrap();
+        let escaped_info = serde_json::to_string(info_line).unwrap();
+        let escaped_remote = serde_json::to_string(remote_line).unwrap();
         std::fs::write(
             &path,
             format!(
                 "{{\"format\":\"{SPOOL_FORMAT_V1}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"note\":\"\"}}\n\
-                 {{\"table\":\"alerts\",\"line\":{escaped}}}\n"
+                 {{\"table\":\"alerts\",\"line\":{escaped}}}\n\
+                 {{\"table\":\"alerts\",\"line\":{escaped_info}}}\n\
+                 {{\"table\":\"alerts\",\"line\":{escaped_remote}}}\n"
             ),
         )
         .unwrap();
@@ -763,9 +769,20 @@ mod tests {
         assert_eq!(header.format_version, None, "v1 has no format_version");
         let (rows, errors) = rows_from_entries(&entries, "sensor-test");
         assert_eq!(errors, 0);
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].table(), "alerts");
         assert_eq!(rows[0].raw(), line);
+
+        let Some(TableRow::Alert(info)) = rows.get(1) else {
+            panic!("second row must be the ET INFO alert");
+        };
+        assert_eq!(info.event_type, "other");
+        assert_eq!(info.severity, 4);
+        let Some(TableRow::Alert(remote)) = rows.get(2) else {
+            panic!("third row must be the ET REMOTE_ACCESS alert");
+        };
+        assert_eq!(remote.event_type, "remote_access");
+        assert_eq!(remote.severity, 3);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

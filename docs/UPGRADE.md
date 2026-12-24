@@ -157,6 +157,78 @@ sudo scripts/rollback.sh \
 - 升级/回滚的行数核对对 SQLite 控制面表保持严格（`sessions`/`api_tokens` 过期清理允许减少并记录），对 ClickHouse 事件表只要求表仍存在、schema 版本向前包含；TTL/merge 导致的行数减少（如 `alerts`/`flows`/`sensor_stats` 等在升级窗口内过期合并）记录为允许项，不触发自动回滚。
 - `migrate` 默认顺序 SQLite → ClickHouse；ClickHouse 不可用时默认退出 1（升级脚本据此回滚），但 SQLite 可能已经迁移完成，因此 SQLite 迁移必须幂等且不破坏旧版本读取。
 
+### 7.1 一次性数据回填：事件类型「远程访问」与 ET INFO 严重级别（手工执行）
+
+新版写入按 category → tag → `ET REMOTE_ACCESS ` 签名前缀 → MITRE tactic 顺序
+分类：`ET REMOTE_ACCESS ` 签名或带 `RemoteAccessTool`（大小写不敏感）tag 在未命中
+category/tag 时归为 `remote_access`（界面「远程访问」），并把 `ET INFO ` 开头的
+规则 severity 统一写为 `4`。**本次不新增自动 ClickHouse migration**，升级或
+`sentinel migrate` 不会改动历史 `alerts` 行。
+
+回填 SQL 在源码仓库中为 `deploy/clickhouse/backfill-et-classification.sql`；发布包
+内为 `share/sentinel/clickhouse/backfill-et-classification.sql`，安装后位于
+`/usr/share/sentinel/clickhouse/backfill-et-classification.sql`。脚本仅两条幂等
+`ALTER TABLE alerts UPDATE ... SETTINGS mutations_sync = 1`：
+
+1. 仅修复历史上 `event_type = 'other'` 且（`signature LIKE 'ET REMOTE_ACCESS %'` 或
+   `tags` 中存在大小写不敏感的 `RemoteAccessTool`）的行 → `event_type = 'remote_access'`；
+2. `signature LIKE 'ET INFO %'` 且 `severity != 4` 的行 → `severity = 4`。
+
+回填范围说明：
+
+- 第一条限定 `event_type = 'other'`，用于保护既有分类优先级与自定义
+  `event_type_map` 覆盖：本次目标历史数据中的相关行均属 `event_type='other'`。
+  历史上被 MITRE tactic 归为其他类型、或经自定义 `event_type_map` 归类的行
+  **不会自动修改**；`ET REMOTE_ACCESS` 自身的 severity 3 与非 `ET INFO` 规则的
+  severity 也不变。运维可先执行以下审计查询，再决定是否手工处理非 `other` 行：
+
+```sql
+SELECT event_type, count() AS rows FROM alerts
+ WHERE (signature LIKE 'ET REMOTE_ACCESS %'
+        OR arrayExists(t -> lower(t) = 'remoteaccesstool', tags))
+   AND event_type != 'remote_access'
+ GROUP BY event_type ORDER BY event_type;
+```
+
+- `mutations_sync = 1` 会同步等待 mutation 完成后再返回；建议在维护窗口或暂停写入
+  时执行，并先记录 SQL 注释中的回填前计数、执行后核对回填后计数与审计查询结果。
+- 执行方式：SQL 使用未限定表名 `alerts`，必须指向 Sentinel 配置的数据库；口令通过
+  交互输入，不进入命令行参数、URL 或 shell 历史。按实际数据库名与用户调整
+  `--database` / `--user`（无口令时去掉 `--ask-password`）：
+
+```sh
+# 从安装后的发布包（或解包目录/repo 时替换为对应 SQL 路径）执行
+clickhouse-client --ask-password --database sentinel --user default --multiquery \
+  < /usr/share/sentinel/clickhouse/backfill-et-classification.sql
+```
+
+- 预期前后计数（SQL 文件头部/末尾的校验 SELECT 注释可直接复制执行）：
+  - 执行前：查询命中 `ET REMOTE_ACCESS %`/`RemoteAccessTool` 的行按
+    `event_type` 分组（记其中 `event_type='other'` 的行数为 N1）；查询
+    `ET INFO %` 行按 `severity` 分组（记 `severity != 4` 的行数为 N2，通常为
+    severity 2/3）。
+  - 执行后：`event_type='remote_access'` 行数增加 N1、`event_type='other'`
+    行数相应减少 N1；`ET INFO %` 且 `severity=4` 行数增加 N2，`ET INFO %` 且
+    `severity != 4` 行数变为 0；SQL 末尾两条校验 SELECT 的
+    `remaining_remote_access`、`remaining_et_info` 都必须为 0；告警总行数及
+    非目标行不变（`ET REMOTE_ACCESS` 自身 `severity=3` 不被第二条语句修改；
+    非 `ET INFO` 的 severity 也不变；已是非 `other` 分类的行不会被覆盖）。
+  - 示例（隔离测试库 seed 8 行：ET INFO severity 2、3、4 各 1 行；两条
+    `ET REMOTE_ACCESS`/`RemoteAccessTool` 且 `event_type='other'` severity 3；
+    一条仅 `ET REMOTE_ACCESS ` 签名（`tags=[]`）且 `event_type='other'`
+    severity 3；普通 `ET SCAN` severity 2 1 行；已归为 `network_attack` 的
+    `ET REMOTE_ACCESS` severity 3 1 行）：执行前 N1=3、N2=2；执行后
+    `remote_access` 3 行（severity 均 3）、3 条 ET INFO 行均为 severity=4、
+    `ET SCAN` 仍 `other`/2、已归类的 `network_attack` 行仍为 3；第二次执行
+    结果完全相同（幂等）。
+  - 回填 SQL 在隔离测试库由 gated 测试
+    （`cargo test -p sentinel --test clickhouse_migrate -- --ignored`，需
+    `SENTINEL_TEST_CLICKHOUSE=1`）真实执行并核对上述断言，测试结束删除临时库。
+- 旧 spool 说明：spool v2 存的是已映射行，升级前写下的旧 v2 文件重放时不会重新
+  分类/归一化 severity；若升级时仍可能残留旧 spool，先让 spool 重放完再执行回填
+  （或在回填后再执行一次）。spool v1 只有原始 EVE 行，重放时走新分类与
+  severity 归一逻辑。
+
 ## 8. 升级/回滚演练
 
 演练脚本 `scripts/upgrade-drill.sh` 使用随机临时目录/端口、随机密码的临时 ClickHouse 容器和临时数据库；不触碰系统 `sentinel` 服务、Suricata 或主库 `sentinel`，退出（成功或失败）时清理自己创建的进程、容器、数据库和临时目录。

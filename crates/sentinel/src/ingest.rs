@@ -23,7 +23,7 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Duration, Utc};
 use sentinel_eve::{
-    AlertEvent, DnsEvent, Event, EventType, FlowEvent, Http, HttpEvent, StatsEvent, TlsEvent,
+    Alert, AlertEvent, DnsEvent, Event, EventType, FlowEvent, Http, HttpEvent, StatsEvent, TlsEvent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -531,6 +531,24 @@ pub fn ip_bytes(ip: Option<IpAddr>) -> [u8; 16] {
     }
 }
 
+/// Severity stored in `alerts.severity`.
+///
+/// `ET INFO ` rules are informational, so they always land in the lowest
+/// bucket (4 = low / informational) even when the rule carries 2/3 or omits
+/// severity. Every other rule keeps the Suricata value (0 when absent), so
+/// informational rules such as `ET REMOTE_ACCESS` stay at their own severity.
+fn alert_severity(alert: &Alert) -> u8 {
+    if alert
+        .signature
+        .as_deref()
+        .is_some_and(|signature| signature.starts_with("ET INFO "))
+    {
+        4
+    } else {
+        alert.severity.unwrap_or(0)
+    }
+}
+
 /// Build the `alerts` row for one alert event.
 fn alert_row(
     event: &AlertEvent,
@@ -564,7 +582,7 @@ fn alert_row(
         signature_id: alert.signature_id.unwrap_or(0),
         signature: opt(&alert.signature),
         category: opt(&alert.category),
-        severity: alert.severity.unwrap_or(0),
+        severity: alert_severity(alert),
         action: opt(&alert.action),
         event_type: event_type.as_str().to_owned(),
         attack_target: first(&metadata.attack_target),
@@ -1098,6 +1116,86 @@ mod tests {
         let event = first_event("alert.jsonl");
         let row = map_event(&event, "s", EventType::Other, Duration::zero()).unwrap();
         assert_eq!(row.table(), "alerts");
+    }
+
+    #[test]
+    fn et_info_severity_is_normalized_to_lowest_bucket() {
+        for severity in [Some(2), Some(3), Some(0), None] {
+            let alert = Alert {
+                signature: Some("ET INFO HTTP traffic on port 443 (POST)".to_owned()),
+                severity,
+                ..Alert::default()
+            };
+            assert_eq!(alert_severity(&alert), 4, "severity={severity:?}");
+        }
+    }
+
+    #[test]
+    fn other_severities_are_kept() {
+        let remote_access = Alert {
+            signature: Some("ET REMOTE_ACCESS NetSupport Remote Admin Checkin".to_owned()),
+            severity: Some(3),
+            metadata: sentinel_eve::Metadata {
+                signature_severity: vec!["Informational".to_owned()],
+                ..sentinel_eve::Metadata::default()
+            },
+            ..Alert::default()
+        };
+        assert_eq!(alert_severity(&remote_access), 3);
+
+        let high = Alert {
+            signature: Some("ET WEB_SPECIFIC_APPS Apache Log4j RCE Attempt".to_owned()),
+            severity: Some(1),
+            ..Alert::default()
+        };
+        assert_eq!(alert_severity(&high), 1);
+
+        for signature in [None, Some(String::new()), Some("ET INFO".to_owned())] {
+            let missing = Alert {
+                signature,
+                severity: None,
+                ..Alert::default()
+            };
+            assert_eq!(alert_severity(&missing), 0);
+        }
+        let empty_carried = Alert {
+            signature: Some(String::new()),
+            severity: Some(2),
+            ..Alert::default()
+        };
+        assert_eq!(alert_severity(&empty_carried), 2);
+    }
+
+    #[test]
+    fn mapped_alert_row_applies_classification_and_severity_rules() {
+        let parse = |line: &str| Event::parse_line(line).expect("test alert parses");
+        let map = EventTypeMap::builtin();
+
+        let info = parse(
+            r#"{"timestamp":"2026-01-12T08:15:30.000000+0000","event_type":"alert","flow_id":1,"src_ip":"192.0.2.10","dest_ip":"198.51.100.20","alert":{"signature":"ET INFO HTTP traffic on port 443 (POST)","category":"Misc activity","severity":3,"metadata":{}}}"#,
+        );
+        let event_type = sentinel_eve::classify(&info, &map);
+        assert_eq!(event_type, EventType::Other);
+        let Some(TableRow::Alert(row)) = map_event(&info, "s", event_type, Duration::zero()) else {
+            panic!("alert event must map to an alert row");
+        };
+        assert_eq!(row.severity, 4);
+        assert_eq!(row.event_type, "other");
+        assert_eq!(row.signature, "ET INFO HTTP traffic on port 443 (POST)");
+
+        let remote_access = parse(
+            r#"{"timestamp":"2026-01-12T08:15:30.000000+0000","event_type":"alert","flow_id":2,"src_ip":"192.0.2.10","dest_ip":"198.51.100.20","alert":{"signature":"ET REMOTE_ACCESS NetSupport Remote Admin Checkin","category":"Misc activity","severity":3,"metadata":{"signature_severity":"Informational"}}}"#,
+        );
+        let event_type = sentinel_eve::classify(&remote_access, &map);
+        assert_eq!(event_type, EventType::RemoteAccess);
+        let Some(TableRow::Alert(row)) =
+            map_event(&remote_access, "s", event_type, Duration::zero())
+        else {
+            panic!("alert event must map to an alert row");
+        };
+        assert_eq!(row.severity, 3);
+        assert_eq!(row.event_type, "remote_access");
+        assert_eq!(row.signature_severity, "Informational");
     }
 
     #[test]

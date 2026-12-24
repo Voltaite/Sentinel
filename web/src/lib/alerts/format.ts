@@ -261,6 +261,7 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
 	dns_event: 'DNS 事件',
 	mining: '挖矿',
 	exfiltration: '数据外传',
+	remote_access: '远程访问',
 	behavior: '行为检测',
 	other: '其他'
 };

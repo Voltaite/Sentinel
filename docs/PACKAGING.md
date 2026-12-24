@@ -28,6 +28,7 @@ sentinel-<version>-linux-x86_64/
 ├── share/sentinel/
 │   ├── rules/{README.md,LICENSES.md,overrides/{disable,enable,modify}.conf}
 │   ├── suricata/{README.md,*.yaml.tmpl,rules/sentinel.rules}
+│   ├── clickhouse/backfill-et-classification.sql
 │   └── scripts/
 │       ├── backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh service-control-helper.py
 │       └── lib/{archive.sh,archive_check.py,paths.sh}
@@ -53,7 +54,9 @@ sentinel-<version>-linux-x86_64/
 - P5/发布必需项缺失时 `package.sh` 直接失败：运维脚本
   `backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh
   service-control-helper.py`、共享库
-  `scripts/lib/{archive.sh,archive_check.py,paths.sh}`、文档
+  `scripts/lib/{archive.sh,archive_check.py,paths.sh}`、ClickHouse 回填 SQL
+  `deploy/clickhouse/backfill-et-classification.sql`（包内
+  `share/sentinel/clickhouse/backfill-et-classification.sql`）、文档
   `LICENSE docs/THIRD_PARTY.md docs/SUPPLY_CHAIN.md docs/INSTALL.md
   docs/PACKAGING.md docs/UPGRADE.md docs/ADMIN.md docs/USER.md docs/RUNBOOK.md
   docs/KNOWN_ISSUES.md docs/CHANGELOG.md` 与 SBOM。仓库内的 `docs/FAULT_DRILLS.md`、
@@ -61,8 +64,8 @@ sentinel-<version>-linux-x86_64/
   `docs/uat-evidence/`）、验收报告（`docs/P4_ACCEPTANCE.md`、`docs/P5_ACCEPTANCE.md`）
   与移交记录（`docs/HANDOVER.md`）是仓库验收/交接证据，和演练证据一样不随发布包
   分发。
-- 包内文件权限：二进制与运维脚本 `0755`，配置 `0640`，文档/单元/清单/库 `0644`，
-  目录严格 `0755`（`archive_check.py` 与 `verify-package.sh` 都强制检查）；不允许
+- 包内文件权限：二进制与运维脚本 `0755`，配置 `0640`，文档/单元/清单/库/SQL
+  `0644`，目录严格 `0755`（`archive_check.py` 与 `verify-package.sh` 都强制检查）；不允许
   setuid/setgid/sticky 或组/其他写。
 - tar 条目 owner/group 归一为 `0/0`，按路径排序，mtime 固定为
   `SOURCE_DATE_EPOCH`，使用 GNU tar + `gzip -n -9`，不写主机路径或 gzip 原始

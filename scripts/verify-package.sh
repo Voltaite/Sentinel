@@ -140,6 +140,7 @@ required_files=(
     share/sentinel/suricata/suricata-af-packet.yaml.tmpl
     share/sentinel/suricata/suricata-af-xdp.yaml.tmpl
     share/sentinel/suricata/rules/sentinel.rules
+    share/sentinel/clickhouse/backfill-et-classification.sql
     share/sentinel/scripts/backup.sh
     share/sentinel/scripts/restore.sh
     share/sentinel/scripts/upgrade.sh
@@ -216,6 +217,8 @@ mode_of() { stat -c '%a' "${pkgroot}/$1"; }
     || fail "etc/sentinel/sentinel.toml mode is $(mode_of etc/sentinel/sentinel.toml), expected 640"
 [[ "$(mode_of lib/systemd/system/sentinel.service)" == "644" ]] \
     || fail "sentinel.service mode is not 644"
+[[ "$(mode_of share/sentinel/clickhouse/backfill-et-classification.sql)" == "644" ]] \
+    || fail "share/sentinel/clickhouse/backfill-et-classification.sql mode is not 644"
 for unit in sentinel-control.socket sentinel-control@.service; do
     [[ "$(mode_of "lib/systemd/system/${unit}")" == "644" ]] \
         || fail "${unit} mode is not 644"

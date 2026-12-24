@@ -103,6 +103,7 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
 | `/usr/lib/sentinel/scripts/` | `root:root` `0755` | `backup.sh`、`restore.sh`、`upgrade.sh`、`rollback.sh`、`install.sh`、`uninstall.sh`、`service-control-helper.py` 与 `lib/` 共享校验库 |
 | `/usr/share/sentinel/rules/` | `root:root` `0755` | 规则覆盖模板、README、许可说明 |
 | `/usr/share/sentinel/suricata/` | `root:root` `0755` | `suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`、占位规则与 README |
+| `/usr/share/sentinel/clickhouse/` | `root:root` `0755` | `backfill-et-classification.sql`（手工历史数据回填脚本，非自动迁移） |
 | `/usr/share/doc/sentinel/` | `root:root` `0755` | `INSTALL.md`、`PACKAGING.md`、`UPGRADE.md`、`ADMIN.md`、`USER.md`、`RUNBOOK.md`、`KNOWN_ISSUES.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY.md`、`SUPPLY_CHAIN.md`、`sbom/` |
 | `/var/lib/sentinel` | `sentinel:sentinel` `0750` | SQLite、spool、GeoIP、规则版本等 |
 | `/var/lib/sentinel/upgrade` | `root:root` `0700` | 升级/回滚状态目录与共享 `flock` 锁（`.upgrade-rollback.lock`） |

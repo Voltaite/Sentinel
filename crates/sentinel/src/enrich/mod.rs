@@ -568,6 +568,7 @@ pub fn parse_event_type(value: &str) -> Option<EventType> {
         "dns_event" => EventType::DnsEvent,
         "mining" => EventType::Mining,
         "exfiltration" => EventType::Exfiltration,
+        "remote_access" => EventType::RemoteAccess,
         "other" => EventType::Other,
         _ => return None,
     })
@@ -846,6 +847,7 @@ mod tests {
             "dns_event",
             "mining",
             "exfiltration",
+            "remote_access",
             "other",
         ] {
             let parsed = parse_event_type(name).expect("known name");

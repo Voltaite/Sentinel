@@ -85,6 +85,11 @@ assert_staged_docs() {
         || fail "${label}: missing staged SBOM"
     [[ "$(stat -c %a "${stage}/usr/share/doc/sentinel/sbom/sentinel-sbom.cdx.json")" == "644" ]] \
         || fail "${label}: staged SBOM mode is not 644"
+    local backfill_sql="${stage}/usr/share/sentinel/clickhouse/backfill-et-classification.sql"
+    [[ -f "${backfill_sql}" && ! -L "${backfill_sql}" ]] \
+        || fail "${label}: missing staged ClickHouse backfill SQL"
+    [[ "$(stat -c %a "${backfill_sql}")" == "644" ]] \
+        || fail "${label}: staged ClickHouse backfill SQL mode is not 644"
 }
 
 tar_base="$(basename "${valid_tar}")"
@@ -494,6 +499,8 @@ mkdir -p "${unpacked}"
 tar -xzf "${base_tar}" -C "${unpacked}"
 pkg_dir="${unpacked}/$(basename "${tar_base}" .tar.gz)"
 [[ -f "${pkg_dir}/share/sentinel/scripts/install.sh" ]] || fail "packaged install.sh missing"
+[[ -f "${pkg_dir}/share/sentinel/clickhouse/backfill-et-classification.sql" ]] \
+    || fail "packaged ClickHouse backfill SQL missing"
 expect_ok "packaged install.sh uses bundled libs" \
     env PATH="${fakebin}:${PATH}" bash "${pkg_dir}/share/sentinel/scripts/install.sh" \
     --from "${base_tar}" --destdir "${work}/stage-pkg" --no-systemd --no-admin
