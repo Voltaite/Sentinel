@@ -36,7 +36,10 @@
 	import AssetForm from '$lib/components/assets/AssetForm.svelte';
 	import AssetNetworks from '$lib/components/assets/AssetNetworks.svelte';
 	import AssetProfilePanel from '$lib/components/assets/AssetProfilePanel.svelte';
+	import PassiveDiscoveryPanel from '$lib/components/assets/PassiveDiscoveryPanel.svelte';
+	import { defaultPassiveQuery, serializePassiveQuery } from '$lib/assets/passive';
 	import { dialogFocus } from '$lib/ui/dialog';
+	import { nextTabIndex } from '$lib/ui/tabs';
 	import { formatNumber } from '$lib/utils/format';
 
 	interface EditorState {
@@ -64,12 +67,18 @@
 	let requestId = 0;
 	let alive = true;
 
+	let activeTab = $state<'manual' | 'passive'>('manual');
 	let query = $state<AssetListQuery>(defaultAssetListQuery());
 	let searchInput = $state('');
 	let cursorStack = $state<string[]>(['']);
 	let profileAssetId = $state<string | null>(null);
 	let lastSeenSearch: string | null = null;
 	let urlInitialized = false;
+	let manualLoaded = false;
+	let manualNeedsReload = false;
+	let lastPassiveSearch = '';
+
+	const ASSET_TAB_IDS = ['manual', 'passive'] as const;
 
 	let canWrite = $derived(canWriteAssets($sessionStore.user));
 	let readOnlyMessage = $derived(assetReadOnlyReason($sessionStore.user));
@@ -96,7 +105,49 @@
 		});
 	}
 
+	function selectTab(tab: 'manual' | 'passive'): void {
+		if (tab === activeTab) return;
+		let target: string;
+		const hash = page.url.hash;
+		if (tab === 'manual') {
+			const currentSearch = page.url.search;
+			if (new URLSearchParams(currentSearch).get('view') === 'passive') {
+				lastPassiveSearch = currentSearch;
+			}
+			const search = serializeAssetListQuery(query).toString();
+			target = `${assetsPath}${search ? `?${search}` : ''}${hash}`;
+		} else {
+			const passiveSearch =
+				lastPassiveSearch || `?${serializePassiveQuery(defaultPassiveQuery()).toString()}`;
+			target = `${assetsPath}${passiveSearch}${hash}`;
+		}
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(target, { replaceState: true, noScroll: true, keepFocus: true }).catch(() => {
+			// A failed same-page navigation leaves the current tab intact.
+		});
+	}
+
+	function handleAssetTabKeydown(event: KeyboardEvent): void {
+		if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+		const current = ASSET_TAB_IDS.indexOf(activeTab);
+		const next = nextTabIndex(current, ASSET_TAB_IDS.length, event.key);
+		if (next === null) return;
+		event.preventDefault();
+		const nextTab = ASSET_TAB_IDS[next];
+		selectTab(nextTab);
+		document.getElementById(`assets-tab-${nextTab}`)?.focus();
+	}
+
 	function syncFromUrl(search: string): void {
+		if (new URLSearchParams(search).get('view') === 'passive') {
+			if (loading || refreshing) manualNeedsReload = true;
+			requestId += 1;
+			activeTab = 'passive';
+			loading = false;
+			refreshing = false;
+			return;
+		}
+		activeTab = 'manual';
 		const parsed = parseAssetListSearch(search);
 		if (parsed.error) {
 			requestId += 1;
@@ -108,12 +159,15 @@
 			nextCursor = null;
 			loading = false;
 			refreshing = false;
+			manualLoaded = false;
 			return;
 		}
 		const hadError = paramError !== null;
 		paramError = null;
 		const next = parsed.query;
-		if (urlInitialized && !hadError && assetListQueryEqual(next, query)) return;
+		const unchanged = urlInitialized && !hadError && assetListQueryEqual(next, query);
+		if (unchanged && (manualLoaded || loading || refreshing) && !manualNeedsReload) return;
+		manualNeedsReload = false;
 		urlInitialized = true;
 		query = next;
 		searchInput = next.q;
@@ -145,6 +199,7 @@
 			paramError = null;
 			assets = [];
 			nextCursor = null;
+			manualLoaded = false;
 		} else {
 			refreshing = true;
 		}
@@ -158,12 +213,14 @@
 			assets = list.items;
 			nextCursor = list.next_cursor ?? null;
 			loadError = null;
+			manualLoaded = true;
 			if (actionError?.startsWith('刷新资产列表失败：')) actionError = null;
 		} catch (error) {
 			if (!alive || current !== requestId) return;
 			const message = describeApiError(error);
 			if (initial || assets.length === 0) {
 				loadError = message;
+				manualLoaded = false;
 			} else {
 				actionError = `刷新资产列表失败：${message}`;
 			}
@@ -370,38 +427,80 @@
 				资产清单与网段 · 按名称排列 · 支持搜索与分页加载
 			</p>
 		</div>
-		<div class="flex flex-wrap items-center gap-2">
-			<span class="text-[12px] text-ink-3">
-				本页 <span class="num">{formatNumber(assets.length)}</span> 个资产{hasNext ? ' · 还有下一页' : ''}
-			</span>
-			<button
-				type="button"
-				class="btn btn-md btn-secondary"
-				onclick={manualRefresh}
-				disabled={loading || refreshing || paramError !== null}
-			>
-				{refreshing ? '刷新中…' : '刷新'}
-			</button>
-			<button
-				type="button"
-				class="btn btn-md btn-primary"
-				onclick={openCreate}
-				disabled={writeDisabled}
-				title={!canWrite
-					? '仅管理员可新增资产'
-					: mutationBusy
-						? '资产操作进行中，请稍候'
-						: '新增资产'}
-			>
-				新增资产
-			</button>
-		</div>
+		{#if activeTab === 'manual'}
+			<div class="flex flex-wrap items-center gap-2">
+				<span class="text-[12px] text-ink-3">
+					本页 <span class="num">{formatNumber(assets.length)}</span> 个资产{hasNext ? ' · 还有下一页' : ''}
+				</span>
+				<button
+					type="button"
+					class="btn btn-md btn-secondary"
+					onclick={manualRefresh}
+					disabled={loading || refreshing || paramError !== null}
+				>
+					{refreshing ? '刷新中…' : '刷新'}
+				</button>
+				<button
+					type="button"
+					class="btn btn-md btn-primary"
+					onclick={openCreate}
+					disabled={writeDisabled}
+					title={!canWrite
+						? '仅管理员可新增资产'
+						: mutationBusy
+							? '资产操作进行中，请稍候'
+							: '新增资产'}
+				>
+					新增资产
+				</button>
+			</div>
+		{/if}
 	</header>
 
-	<form
-		class="panel flex flex-wrap items-end gap-2 px-3 py-2.5"
-		onsubmit={(event) => submitSearch(event)}
+	<div
+		class="flex flex-wrap items-center gap-1 border-b border-line"
+		role="tablist"
+		aria-label="资产管理标签页"
+		tabindex="-1"
+		onkeydown={handleAssetTabKeydown}
 	>
+		<button
+			type="button"
+			role="tab"
+			id="assets-tab-manual"
+			aria-selected={activeTab === 'manual'}
+			aria-controls="assets-panel-manual"
+			tabindex={activeTab === 'manual' ? 0 : -1}
+			class="tab {activeTab === 'manual' ? 'tab-active' : ''}"
+			onclick={() => selectTab('manual')}
+		>
+			手工资产
+		</button>
+		<button
+			type="button"
+			role="tab"
+			id="assets-tab-passive"
+			aria-selected={activeTab === 'passive'}
+			aria-controls="assets-panel-passive"
+			tabindex={activeTab === 'passive' ? 0 : -1}
+			class="tab {activeTab === 'passive' ? 'tab-active' : ''}"
+			onclick={() => selectTab('passive')}
+		>
+			被动发现
+		</button>
+	</div>
+
+	{#if activeTab === 'manual'}
+		<div
+			id="assets-panel-manual"
+			role="tabpanel"
+			aria-labelledby="assets-tab-manual"
+			class="min-w-0 space-y-4"
+		>
+			<form
+				class="panel flex flex-wrap items-end gap-2 px-3 py-2.5"
+				onsubmit={(event) => submitSearch(event)}
+			>
 		<label class="block min-w-[220px] flex-1">
 			<span class="field-label">
 				搜索资产（名称 / 分组 / 负责人 / 标签 / 描述 / 网段，不区分大小写）
@@ -730,6 +829,17 @@
 					{/if}
 				</article>
 			{/each}
+		</div>
+	{/if}
+		</div>
+	{:else}
+		<div
+			id="assets-panel-passive"
+			role="tabpanel"
+			aria-labelledby="assets-tab-passive"
+			class="min-w-0"
+		>
+			<PassiveDiscoveryPanel />
 		</div>
 	{/if}
 </div>

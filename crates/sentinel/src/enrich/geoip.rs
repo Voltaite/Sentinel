@@ -58,6 +58,9 @@ pub const MAX_DATABASE_BYTES: u64 = 512 * 1024 * 1024;
 pub struct GeoInfo {
     /// ISO 3166-1 alpha-2 country code.
     pub country: String,
+    /// English city name from a city database; empty when unknown or when
+    /// only an ASN database is loaded.
+    pub city: String,
     /// Autonomous system number; `0` when unknown.
     pub asn: u32,
     /// Autonomous system organisation, or the English country name when the
@@ -96,6 +99,8 @@ impl std::fmt::Display for DatabaseKind {
 pub struct GeoRecord {
     /// Country code; empty for an ASN database.
     pub country: String,
+    /// English city name; empty for an ASN database or when unknown.
+    pub city: String,
     /// ASN; `0` for a city database.
     pub asn: u32,
     /// Organisation or country name.
@@ -195,6 +200,7 @@ impl GeoDatabase for MmdbDatabase {
                 };
                 Ok(Some(GeoRecord {
                     country: city.country.iso_code.unwrap_or_default().to_owned(),
+                    city: city.city.names.english.unwrap_or_default().to_owned(),
                     asn: 0,
                     org: city.country.names.english.unwrap_or_default().to_owned(),
                 }))
@@ -211,6 +217,7 @@ impl GeoDatabase for MmdbDatabase {
                 };
                 Ok(Some(GeoRecord {
                     country: String::new(),
+                    city: String::new(),
                     asn: asn.autonomous_system_number.unwrap_or(0),
                     org: asn
                         .autonomous_system_organization
@@ -296,6 +303,7 @@ impl GeoIp {
             match city.lookup(ip) {
                 Ok(Some(record)) => {
                     info.country = record.country;
+                    info.city = record.city;
                     info.org = record.org;
                 }
                 Ok(None) => {}
@@ -522,6 +530,22 @@ impl GeoIpStore {
         }
     }
 
+    /// Build a store around an already-constructed [`GeoIp`] set without
+    /// touching the filesystem or SQLite.
+    ///
+    /// Intended for tests and embedders that inject fake [`GeoDatabase`]
+    /// implementations. The store has no pool and no configured directory, so
+    /// `status`/`reload` see an unconfigured directory; `current`/`lookup`/
+    /// `peek` answer from `geoip`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_geoip(geoip: Arc<GeoIp>) -> Arc<Self> {
+        let config = GeoIpConfig::default();
+        let store = Self::empty(None, &config);
+        store.current.store(geoip);
+        Arc::new(store)
+    }
+
     /// A snapshot of the loaded databases.
     #[must_use]
     pub fn current(&self) -> Arc<GeoIp> {
@@ -550,6 +574,20 @@ impl GeoIpStore {
             );
         }
         info
+    }
+
+    /// Read-only lookup that does not touch counters or logs.
+    ///
+    /// The passive asset API answers user-initiated profile reads from the
+    /// current snapshot; those lookups must not inflate the ingest enrichment
+    /// counters (`geoip_degraded` / `geoip_errors`) that operators watch.
+    #[must_use]
+    pub fn peek(&self, ip: IpAddr) -> GeoInfo {
+        let geoip = self.current.load();
+        if geoip.is_empty() {
+            return GeoInfo::default();
+        }
+        geoip.lookup(ip).0
     }
 
     /// Current counters.
@@ -1203,6 +1241,7 @@ mod tests {
             None,
             Some(GeoRecord {
                 country: "US".to_owned(),
+                city: "Mountain View".to_owned(),
                 asn: 0,
                 org: "United States".to_owned(),
             }),
@@ -1213,6 +1252,7 @@ mod tests {
             None,
             Some(GeoRecord {
                 country: String::new(),
+                city: String::new(),
                 asn: 15169,
                 org: "Google LLC".to_owned(),
             }),
@@ -1224,10 +1264,58 @@ mod tests {
             info,
             GeoInfo {
                 country: "US".to_owned(),
+                city: "Mountain View".to_owned(),
                 asn: 15169,
                 org: "Google LLC".to_owned(),
             }
         );
+        assert_eq!(
+            info.city, "Mountain View",
+            "the ASN record must not clear the city from the city database"
+        );
+    }
+
+    #[test]
+    fn peek_does_not_touch_counters_and_from_geoip_answers_lookups() {
+        let dir = temp_dir("peek");
+        let cfg = config(&dir);
+        let empty = store_with(None, &cfg, GeoIp::empty());
+        assert_eq!(empty.peek(ip("8.8.8.8")), GeoInfo::default());
+        assert_eq!(empty.counters().degraded, 0);
+        let _ = empty.lookup(ip("8.8.8.8"));
+        assert_eq!(empty.counters().degraded, 1);
+
+        let city = FakeDatabase::new(
+            "city.mmdb",
+            "GeoLite2-City",
+            None,
+            Some(GeoRecord {
+                country: "US".to_owned(),
+                city: "Mountain View".to_owned(),
+                asn: 0,
+                org: "United States".to_owned(),
+            }),
+        );
+        let asn = FakeDatabase::new(
+            "asn.mmdb",
+            "GeoLite2-ASN",
+            None,
+            Some(GeoRecord {
+                country: String::new(),
+                city: String::new(),
+                asn: 15169,
+                org: "Google LLC".to_owned(),
+            }),
+        );
+        let populated =
+            GeoIpStore::from_geoip(Arc::new(GeoIp::from_databases(Some(city), Some(asn))));
+        let info = populated.peek(ip("8.8.8.8"));
+        assert_eq!(info.country, "US");
+        assert_eq!(info.city, "Mountain View");
+        assert_eq!(info.asn, 15169);
+        assert_eq!(info.org, "Google LLC");
+        assert_eq!(populated.counters(), GeoIpCounterSnapshot::default());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1238,6 +1326,7 @@ mod tests {
             None,
             Some(GeoRecord {
                 country: "DE".to_owned(),
+                city: "Berlin".to_owned(),
                 asn: 0,
                 org: "Germany".to_owned(),
             }),
@@ -1245,6 +1334,7 @@ mod tests {
         let geoip = GeoIp::from_databases(Some(city), None);
         let info = geoip.lookup(ip("1.1.1.1")).0;
         assert_eq!(info.country, "DE");
+        assert_eq!(info.city, "Berlin");
         assert_eq!(info.asn, 0);
         assert_eq!(info.org, "Germany");
     }
@@ -1257,6 +1347,7 @@ mod tests {
             None,
             Some(GeoRecord {
                 country: String::new(),
+                city: String::new(),
                 asn: 13335,
                 org: "Cloudflare, Inc.".to_owned(),
             }),
@@ -1264,6 +1355,7 @@ mod tests {
         let geoip = GeoIp::from_databases(None, Some(asn));
         let info = geoip.lookup(ip("1.1.1.1")).0;
         assert_eq!(info.country, "");
+        assert_eq!(info.city, "");
         assert_eq!(info.asn, 13335);
         assert_eq!(info.org, "Cloudflare, Inc.");
     }
@@ -1277,6 +1369,7 @@ mod tests {
             None,
             Some(GeoRecord {
                 country: String::new(),
+                city: String::new(),
                 asn: 15169,
                 org: "Google LLC".to_owned(),
             }),
@@ -1348,6 +1441,7 @@ mod tests {
             Some(Utc::now()),
             Some(GeoRecord {
                 country: "US".to_owned(),
+                city: "Mountain View".to_owned(),
                 asn: 0,
                 org: "United States".to_owned(),
             }),

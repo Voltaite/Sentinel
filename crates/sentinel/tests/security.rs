@@ -157,6 +157,7 @@ async fn security_app(tag: &str) -> SecurityApp {
         settings: runtime,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     SecurityApp { app, root, store }
 }

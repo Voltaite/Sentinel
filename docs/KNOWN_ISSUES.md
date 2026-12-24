@@ -438,7 +438,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   认证/测试库凭据尚未就绪影响尚未在真实浏览器环境执行。真实 root 主机上的 socket
   激活、0600 权限、helper 单元加固下 `systemctl` 通过 `/run/systemd`/D-Bus 的实际
   调用、NTP 写入/重启/状态恢复与完整升级演练仍未在目标 systemd 主机实测（测试
-  环境无 root/不触碰系统服务）。开发机 `192.168.20.99` 上已有只读检测可见
+  环境无 root/不触碰系统服务）。开发测试主机上已有只读检测可见
   `systemd-timesyncd` 的事实，但未在该机执行实际下发/写入验证，`chrony` 路径也未
   在该机验证；首次启用按 `RUNBOOK.md` §2.1 / `INSTALL.md` §2 / `UPGRADE.md` §10
   在维护窗口人工确认。
@@ -939,6 +939,90 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   预聚合、可配置的单模型签名/白名单、手动单轮执行与运行计数指标；非当前发布
   阻塞项。
 
+### 4.12 被动资产测绘与设备画像（限制）
+
+- **现状**：`/api/v1/passive/{hosts,hosts/{ip}/profile,domains,urls,certificates,services}`
+  在查询时实时只读聚合既有 `flows`/`dns`/`http`/`tls`/`alerts` 与 SQLite
+  `assets`/`alert_state`，不新增探针、不新增表或迁移、不写资产表，也不做主动扫描
+  或后台追踪清单。本轮刻意接受的边界：
+  - **实时聚合非持久化**：没有聚合表、物化视图或跨请求缓存，每次列表/画像请求都
+    扫描原始表并按窗口聚合；首末见时间受所选窗口与原始保留期限制（flows 14 天、
+    DNS/HTTP/TLS 90 天、告警 180 天）。列表窗口默认 7 天、最大 30 天，画像窗口
+    默认 7 天、最大 90 天；大窗口或高并发查询可能返回 503，受每条查询
+    `max_execution_time ≤8s`、`max_threads = 2`、`max_result_rows = 10000`、
+    请求外层总超时（数据存储操作超时配置）与画像在途查询并发
+    ≤4 保护；建议优先使用默认 7 天窗口。接口超时/数据存储不可用统一映射 503
+    （固定错误码 `unavailable`，中文界面提示服务不可用，不返回内部细节）。
+  - **截断与采样上限**：主机画像对服务与端口 50、关联域名 50、HTTP 样本 20、
+    TLS 分组 20、规则来源 20、高频规则签名 10、最近告警 20 截断；服务列表只有
+    单页（`limit` 最大 200）并以 `truncated` 标记，不提供游标分页。处置状态统计
+    只采样窗口内最新 5000 条告警的 `alert_id` 并去重后结合 `alert_state` 计数，
+    超过时返回 `triage_truncated=true` 并在界面提示；告警表存在重复 `alert_id`
+    行时，四态 `by_status` 之和可能小于告警总数。各列表/画像的 `truncated` 标记
+    与界面截断提示一一对应，但被截断的数据不会出现在当前响应中。
+  - **自环与流量口径**：主机列表按 `src_ip` 与 `dest_ip` 两分支 UNION，自环
+    （`src_ip = dest_ip`）只计入一次；主机画像的 `as_source_flows` 计入自环、
+    `as_destination_flows` 排除自环，因此 `as_source_flows + as_destination_flows
+    = flows`。字节/数据包为双向合计（`bytes_toserver + bytes_toclient` /
+    `packets_toserver + packets_toclient`）；服务分组的角色按 `src_ip` 是否命中
+    该主机判定（自环归为来源/外联）。
+  - **地理信息**：画像优先读取共享 `GeoIpStore`，可返回国家、城市（本地库内英文名，
+    仅画像返回、不落告警表）、ASN 与组织；无库或查不到时回退窗口内告警已存的
+    `country`/`asn`/`org` 列（无城市）；仍无则返回 `source="none"`、
+    `available=false`，界面显示“地理位置数据不可用”。内网地址没有地理信息，界面
+    显示“内网地址，无地理位置信息”。GeoIP 库文件缺失/损坏时降级为空，不阻塞启动；
+    GeoIP 在监听前加载，目录较大时会延迟启动（consumer/behavior/API 共用同一
+    store，已消除行为检测重复加载；`peek` 只读查询不增加富化错误计数）。画像
+    地理回退只查窗口内告警，窗口外或没有告警地理列的 IP 会显示无数据。
+  - **DNS 解析反向关联**：画像的 DNS 应答归属用 `has(answers, '<display_ip>')`
+    精确字符串匹配，IPv6 文本表示差异（大小写、零压缩形式等）可能导致漏匹配；
+    只在所选窗口内的 `dns` 表查询，未覆盖自动化测试。
+  - **证书**：证书列表按非空 `fingerprint` 聚合，subject/issuer/有效期/SNI 取窗口
+    内最新一次观测（`argMax`）；TLS 表没有证书序列号字段，界面不展示序列号。
+    无指纹（未观测到证书）的 TLS 连接不出现在证书列表，仅在域名统计与主机画像的
+    TLS 分组中体现（分组键含 SNI/指纹/JA3/JA4）。画像 TLS 分组同样的字段也取
+    窗口内最新观测，历史证书字段变化不会保留中间版本。
+  - **原始观测字段不做品牌脱敏**：域名、URL、HTTP Host+URI、证书主题与颁发者、
+    SNI、ASN 组织、地理组织等按数据原样展示，不做品牌脱敏（避免破坏观测数据）；
+    签名与规则来源已通过中性映射（未知/空来源归为“其他规则”，告警签名保留中文
+    优先与清洗后的英文原文）。若真实观测数据本身包含上游品牌词，界面会原样显示；
+    去上游品牌扫描用例对此类动态观测字段需按设计预期理解。
+  - **列表搜索与范围**：`q` 是显示 IP / 名称子串匹配（各类型分别匹配显示 IP、域
+    名、host/uri、证书指纹/主题/颁发者/SNI、协议/应用协议），不是全文检索，最长
+    128 字符。主机列表仅包含内网主机（RFC1918、`100.64/10`、IPv6 ULA 与链路
+    本地，不含回环）；外部 IP 不列入清单，但可通过告警详情深链或直接访问画像页
+    查询外部 IP 画像。URL 按 host+uri 聚合，方法与状态码取窗口内最近观测；域名
+    列表由 DNS 查询、HTTP Host、TLS SNI 三源聚合。
+  - **配置/错误小项**：主机画像外层总超时同时覆盖 SQLite 资产/处置状态读取与
+    数据存储查询，统一映射 503；SQLite 极慢时也会得到“数据存储不可用”文案。
+    参数错误（如非法 `cursor`/`days`/`limit`/`q`/`host`）返回 400 并在界面提供
+    重置/重试；`services` 列表不支持游标分页。
+- **测试基线说明**：隔离环境 `scripts/ci.sh rust web openapi e2e embed` 全部阶段
+  通过（`[ci] all requested stages passed`）：`cargo fmt --all -- --check`、
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test
+  --workspace` **907 passed / 0 failed / 32 ignored**（33 个测试二进制）；
+  web 的 install/lint/`svelte-kit sync`/`svelte-check` 与 Vitest 全部通过，
+  Vitest **82 个测试文件 / 1032 个用例**；OpenAPI contract up to date；WebUI
+  build、release build（约 6m07s）与嵌入检查通过。全量 E2E（真实 serve + 隔离
+  测试库）**26 个 spec / 123 passed（0 skipped，约 4.1m）**，其中定向
+  `passive-assets`/`assets`/`alert-detail-layout`/`no-upstream-names`/`responsive`
+  **30 passed**，被动发现与主机画像截图 **7 张**。ignored 数据存储测试
+  （`crates/sentinel/tests/passive_assets.rs` 等，隔离随机/固定测试库，主库未
+  触碰）通过：`passive_assets` **2 passed**、`behavior_detection` **3 passed**、
+  `assets` **1 passed**、`clickhouse_migrate` **6 passed**、`overview` **1 passed**。
+- **影响**：不改变手工资产、告警富化、告警查询与行为检测语义；高流量或大时间窗下
+  被动列表/画像查询成本随原始表扫描量增长，可能变慢或返回 503；截断/采样与实时
+  口径让结果不是精确全量清单；无聚合表/缓存意味着重复访问不会加速。外部 IP 与
+  原始观测字段的品牌词按设计可见。
+- **规避**：优先使用默认 7 天窗口，按需放大但不超列表 30 天/画像 90 天；缩小
+  `q`、按 `sensor_id`/协议/端口筛选或减少并发；需要精确全量时结合流量/事件页与
+  原始告警页核对；遇到 503 稍后重试或缩小窗口；内网/无库环境的地理缺失属预期，
+  可部署合法本地地理位置库改善画像；IPv6 DNS 反向关联不命中时可从 DNS 事件页
+  按域名查询核对。
+- **后续阶段**：评估聚合表/物化视图或短 TTL 查询缓存、可配置窗口与并发上限、
+  DNS 应答规范化后匹配（覆盖 IPv6 文本表示差异）、证书序列号等字段扩展（需原始
+  解析与表结构变更）、观测字段与品牌去痕策略的明确边界；均非当前发布阻塞项。
+
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
 - **现状**：`cargo test -p sentinel --test api_surface` 中
@@ -1107,7 +1191,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例），`web/e2e/specs/` 当时共 16 个
     spec；隔离远端全量 `scripts/ci.sh e2e` Playwright 51 passed（约 1.9m；新增 8 +
     既有 15 spec 43 无回归），`pnpm -C web lint`、`pnpm -C web build` 通过；8 张真实
-    截图已生成到 `/tmp/opencode/overview-timeline-bars/`（tooltip 图已目视确认
+    截图已生成到 `本机临时截图目录`（tooltip 图已目视确认
     提示框在端点行下方、未遮挡端点；未逐张人工视觉审查）。仍存在的限制：
     时间条只展示当前总览窗口（1h/24h/7d）内的分布，不支持缩放或与下方图表联动
     选区间；7d 桶按 UTC 日对齐，桶边界在页面上显示为北京时间 08:00；筛选视图

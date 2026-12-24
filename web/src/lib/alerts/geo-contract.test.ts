@@ -71,6 +71,21 @@ describe('AlertDrawer geo section contract', () => {
 		expect(geo).toContain('formatAsn(detail.dst_asn)');
 	});
 
+	it('links source and destination IPs to the passive host profile deep link', () => {
+		expect(drawer).toContain("import { resolve } from '$app/paths';");
+		expect(drawer).toContain("import { passiveHostProfileHref } from '$lib/assets/passive';");
+		expect(drawer).toContain("const assetsPath = resolve('/assets');");
+
+		const geo = sliceBetween(drawer, '<!-- Geo -->', '<!-- Related alerts -->');
+		expect(geo).toContain('data-testid="alert-src-ip-profile"');
+		expect(geo).toContain('data-testid="alert-dst-ip-profile"');
+		expect(geo).toContain('passiveHostProfileHref(detail.src_ip, 7, assetsPath)');
+		expect(geo).toContain('passiveHostProfileHref(detail.dest_ip, 7, assetsPath)');
+		expect((geo.match(/查看 IP 画像/g) ?? []).length).toBeGreaterThanOrEqual(2);
+		expect(geo).toContain('alert-geo-src');
+		expect(geo).toContain('alert-geo-dst');
+	});
+
 	it('does not duplicate country/ASN rows in the collapsed extended details and keeps its summary', () => {
 		const detailFields = sliceBetween(drawer, 'let detailFields = $derived([', ']);');
 		expect(detailFields).not.toContain('源国家');

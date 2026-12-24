@@ -581,6 +581,24 @@ test('customer pages hide upstream and open-source component names outside /abou
 	await expectNoLegacyRawAttributes(page, '/assets');
 	await expectNoUpstreamNames(page, '/assets', 'db-1');
 
+	// --- Passive discovery tab and host profile drawer ---
+	await page.getByRole('tab', { name: '被动发现' }).click();
+	await expect(page.getByTestId('passive-discovery-panel')).toBeVisible();
+	await expect(page.getByText('正在加载被动发现数据…')).toHaveCount(0);
+	await expect(page.getByTestId('passive-list-summary')).toBeVisible();
+	await expect(page.getByText('已手工录入：db-1')).toBeVisible();
+	await expectNoLegacyRawAttributes(page, '/assets passive');
+	await expectNoUpstreamNames(page, '/assets passive', '被动发现');
+	const passiveHost = page.getByTestId('passive-host-item').filter({ hasText: '10.0.0.10' });
+	await passiveHost.getByTestId('passive-host-open-profile').click();
+	const hostProfile = page.getByRole('dialog', { name: '主机画像' });
+	await expect(hostProfile).toBeVisible();
+	await expect(hostProfile.getByTestId('host-profile-overview')).toBeVisible();
+	await expectNoLegacyRawAttributes(page, '/assets passive host profile');
+	await expectNoUpstreamNames(page, '/assets passive host profile', '主机画像');
+	await hostProfile.getByRole('button', { name: '关闭', exact: true }).click();
+	await expect(hostProfile).toHaveCount(0);
+
 	await page.goto(`${base}/flows`);
 	await expect(page.getByRole('heading', { name: '流量', exact: true })).toBeVisible();
 	await expect(page.getByText('正在加载流量…')).toHaveCount(0);

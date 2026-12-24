@@ -79,6 +79,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     })
 }
 
@@ -334,6 +335,7 @@ async fn dashboard_aggregates_empty_and_populated_windows() {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     let viewer = login(&app, "viewer1").await;
 

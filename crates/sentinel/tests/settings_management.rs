@@ -302,6 +302,7 @@ async fn test_app_with_config_timings(
         settings: Arc::clone(&runtime),
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control,
+        geoip: None,
     });
     TestApp {
         app,

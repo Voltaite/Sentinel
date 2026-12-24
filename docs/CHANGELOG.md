@@ -129,6 +129,101 @@
   筛选，结束清理）。OpenAPI 契约无类型变更（`event_type` 仍为 string，未改动
   `docs/openapi.json` / `schema.ts`）。
 
+### 被动资产测绘与设备画像（2026-12-24）
+
+**主要变化**
+
+- 后端新增 6 个只读端点 `/api/v1/passive/hosts`、`/hosts/{ip}/profile`、`/domains`、
+  `/urls`、`/certificates`、`/services`（viewer 与只读 token 可访问）：在查询时
+  实时聚合既有 `flows`/`dns`/`http`/`tls`/`alerts` 与 SQLite `assets`/
+  `alert_state`，不新增探针、不新增表或迁移、不写资产表、不做主动扫描；手工资产
+  仅按最长前缀只读关联为 `manual_asset` 徽标。
+- 列表窗口默认 7 天、最大 30 天（或成对 `from`/`to`），`limit` 默认 50、1–200，
+  keyset 游标与 `q` 搜索（≤128 字符，显示 IP/名称子串）；主机仅列内网地址
+  （RFC1918、`100.64/10`、IPv6 ULA/链路本地，不含回环，含自环去重）；域名由
+  DNS query/HTTP Host/TLS SNI 聚合，URL 按 host+uri 聚合且方法/状态取最近观测，
+  证书按指纹聚合（无序列号），服务按目的端口/协议单页返回并带截断标记。
+- 主机画像窗口默认 7 天、最大 90 天：返回首末见/双向流量/作为源目的会话（
+  `as_source + as_destination = flows`，自环计入来源）、共享 GeoIP（国家/城市/
+  ASN/组织，city 仅在画像返回不落告警表，未命中回退窗口内告警已存 geo 列且无
+  city，仍无则 `source=none`/`available=false`）、服务与端口（外联/监听）、
+  关联域名（四源 UNION，`LIMIT 51`）、HTTP 样本、TLS（SNI/指纹/主题/颁发者/
+  有效期/JA3/JA4/版本）、关联告警（总数/严重级别/四态处置状态按最新 5000 条
+  告警采样并标截断/规则来源中性名称/签名中文优先/最近告警可跳告警页/行为检测
+  告警计数）与窗口/保留期提示（告警 180 天、流量 14 天、DNS/TLS/HTTP 90 天）。
+  固定截断上限：服务 50、域名 50、HTTP 20、TLS 20、规则来源 20、签名 10、
+  最近告警 20。
+- 查询保护：每条数据存储查询施加 `max_execution_time`（由数据存储操作超时配置
+  换算，1–8 秒封顶）、`max_threads = 2`、
+  `max_result_rows = 10000`；画像外层总超时取操作超时并限制最多 4 条查询并发；
+  超时/数据存储不可用映射 503，非法参数 400；列表/画像响应返回有效 `window` 与
+  `retention`。
+- GeoIP 改为单一共享 `GeoIpStore`：`serve` 在绑定监听前加载一次，consumer、
+  行为检测与 API 共用（`Enricher::load_with_geoip`），消除行为检测重复加载；
+  新增 `GeoInfo.city`、只读 `peek`（不增加富化错误计数）与测试用 `from_geoip`；
+  reload/15 秒文件变化刷新保持生效；GeoIP 目录较大时启动会稍慢。
+- 前端：`/assets` 新增「手工资产 / 被动发现」双标签页（原手工资产语义不变），
+  被动发现含主机/域名/URL/证书/服务五类列表、搜索、时间窗（24 小时/7 天/30 天）、
+  每页数量、加载更多、截断提示与非法参数恢复；新增模态主机画像抽屉（点主机或
+  深链 `?view=passive&host=<ip>` 打开，7/30/90 天切换、关闭仅移除 `host` 保留筛选、
+  模态焦点管理与 Esc）；告警详情地理信息区的来源/目的 IP 新增「查看 IP 画像」入口
+  （跳转 `/assets?view=passive&host=<ip>&days=7`）；标签页支持方向键/Home/End 与
+  roving tabindex，URL 同步 `view/type/days/q/limit/cursor/host` 并保留 `hash`；
+  规则来源使用中性中文名（未知/空回退「其他规则」），签名中文优先，原始观测字段
+  按数据原样展示不做品牌脱敏；320/720 响应式与无横向滚动；E2E 增加去上游品牌扫描。
+
+**涉及模块**
+
+- 后端：`crates/sentinel/src/api/passive.rs`（新增）、`api/mod.rs`（路由/OpenAPI/
+  schema/503 映射）、`enrich/geoip.rs`（city/peek/from_geoip）、`enrich/mod.rs`
+  （共享 store 的 `load_with_geoip`）、`server.rs`（启动时加载一次共享 GeoIP 并
+  注入 consumer/behavior/AppState）、`consumer.rs`、`behavior/mod.rs`；
+  `crates/sentinel/tests/passive_assets.rs`（新增），以及 `tests/api_surface.rs`、
+  `tests/assets.rs`、`tests/security.rs` 等测试辅助/契约更新；`docs/openapi.json`
+  重新生成。
+- 前端：`web/src/lib/assets/passive.ts`（新增纯逻辑/URL/标签/深链/截断文案）、
+  `web/src/lib/components/assets/PassiveDiscoveryPanel.svelte`（新增）、
+  `web/src/lib/components/assets/HostProfileDrawer.svelte`（新增）、
+  `web/src/routes/assets/+page.svelte`（双标签与 URL 协调）、
+  `web/src/lib/components/alerts/AlertDrawer.svelte`（查看 IP 画像入口）、
+  `web/src/lib/ui/tabs.ts`（新增 tablist 键盘 helper）、`web/src/lib/api/client.ts`、
+  `web/src/lib/api/schema.ts`；单测 `assets/passive.test.ts`、
+  `assets/passive-contract.test.ts`、`ui/tabs.test.ts`、`api/resources.test.ts`、
+  `alerts/geo-contract.test.ts` 等。
+- E2E：`web/e2e/specs/passive-assets.spec.ts`（新增，10 个常规用例 + 受
+  `SENTINEL_PASSIVE_SHOTS_DIR` 控制的截图用例）、`web/e2e/ch.ts`、
+  `web/e2e/specs/no-upstream-names.spec.ts`、`web/README.md`。
+
+**测试与门禁**
+
+- 隔离环境实测（`scripts/ci.sh rust web openapi e2e embed` 全部阶段通过，
+  `[ci] all requested stages passed`）：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --
+    -D warnings` 通过；`cargo test --workspace` **907 passed / 0 failed / 32
+    ignored**（33 个测试二进制）。
+  - web：`pnpm install --frozen-lockfile`、lint、`svelte-kit sync`、`svelte-check`
+    与 Vitest 全部通过；Vitest **82 个测试文件 / 1032 个用例**通过。
+  - OpenAPI contract diff `[openapi] contract up to date`；WebUI build、release
+    build 与嵌入 WebUI 检查通过（release 构建约 6m07s）。
+  - E2E（全量，真实 serve + 隔离测试库）：**26 个 spec / 123 passed（0
+    skipped，约 4.1m）**，脚本自清理临时测试库；受 `SENTINEL_PASSIVE_SHOTS_DIR`
+    控制的截图用例输出 **7 张**（1440×900 主机/域名列表、1440×900 深浅主题主机画像、
+    720×900 与 320×700 主机画像）。定向运行 `passive-assets.spec.ts`、
+    `assets.spec.ts`、`alert-detail-layout.spec.ts`、`no-upstream-names.spec.ts`、
+    `responsive.spec.ts` 共 30 passed。
+- ignored 数据存储测试（隔离随机/固定测试库，主库 `sentinel` 未触碰）：
+  `passive_assets` **2 passed**、`behavior_detection` **3 passed**、`assets`
+  **1 passed**、`clickhouse_migrate` **6 passed**、`overview` **1 passed**。
+
+**已知限制**
+
+- 实时聚合无持久化聚合表/缓存，列表 ≤30 天、画像 ≤90 天，大窗口或高并发可能 503；
+  画像有固定截断上限与 triage 最新 5000 条采样；自环/流量口径、GeoIP 回退（告警
+  回退无 city、内网无地理信息、库缺失降级）、DNS 应答 IPv6 文本精确匹配可能漏
+  关联、证书无序列号/无指纹连接不入证书列表、原始观测字段不做品牌脱敏、列表搜索
+  为子串匹配、画像外层 SQLite+数据存储总超时统一 503 等；详见
+  `docs/KNOWN_ISSUES.md` §4.12 与 `CONTEXT.md` 文末切片。
+
 ### 行为检测：周期行为分析引擎（2026-12-24）
 
 **主要变化**
@@ -671,7 +766,7 @@
   与 6px 间距、8px 水平夹紧/居中、20px 根字号 320/1024 不溢出；E2E spec 共 17 个，与 `about-license.spec.ts` 合并后共 18 个）；
   Vitest **58 个测试文件 / 699 个用例**全部通过，`scripts/ci.sh e2e` Playwright
   **66 passed**，`scripts/ci.sh web openapi`、`embed` 退出码 0；12 张截图输出
-  `/tmp/opencode/infohint-shots/`（`infohint-{theme}-{width}x{height}-{title|server}.png`）。
+  `本机临时截图目录`（`infohint-{theme}-{width}x{height}-{title|server}.png`）。
   文档同步 `CONTEXT.md`、`web/README.md`、`web/DESIGN_SCIFI.md`、`docs/USER.md`
   与本文件。
 
@@ -766,7 +861,7 @@
   16 个 spec；隔离远端全量 `scripts/ci.sh e2e` Playwright 51 passed（约 1.9m；
   新增 8 个时间条用例 + 既有 15 spec 43 个用例无回归），`pnpm -C web lint`、
   `pnpm -C web build` 通过。真实截图已生成到
-  `/tmp/opencode/overview-timeline-bars/`（8 张：深浅 1440×900 24h 峰值、
+  `本机临时截图目录`（8 张：深浅 1440×900 24h 峰值、
   深浅 1080×1080 1h 峰值、深浅 720×900 24h 空态、深色 1440×900 tooltip、
   浅色 720×900 7d；由真实构建 WebUI + 真实 sentinel/Playwright、mock
   `/api/v1/overview` 生成；tooltip 图已目视确认在端点行下方未遮挡）。文档同步
@@ -838,9 +933,9 @@
   无 ClickHouse 超时）；`scripts/ci.sh embed` 合并前退出码 0（web build 成功、
   release 构建通过，`_app/immutable/entry/start.DzDS_K1M.js` 嵌入
   `target/release/sentinel` 且无 `NO_WEB_BUILD` 占位）；日志
-  `/tmp/opencode/topbar-fix2-{web-openapi,e2e,embed}.remote.log`（单行顶栏分支）
-  与隔离目录 `/home/debian/work/topbar-rebase` 的
-  `/tmp/opencode/topbar-rebase-gates.log`（合并 #21 后）。E2E 更新
+  `隔离环境门禁日志`（单行顶栏分支）
+  与隔离目录 `隔离工作目录` 的
+  `隔离门禁日志`（合并 #21 后）。E2E 更新
   `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例；1080 认证态
   完整导航/角色 badge/右侧控件同行不滚动、320 认证态页面无横向溢出）、
   `theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标上的
@@ -852,7 +947,7 @@
   闭、有效查询跳转关闭且触发按钮重新获得焦点、非法输入浮层内 `role="alert"`
   （正常检索流程页面仅一处，`logoutError` 横幅独立）并可修正、错误态关闭后重
   新展开无残留 alert/旧错误文本、路由/历史后浮层关闭）；spec 总数 13 → 14（#21 新增 `rule-source-labels.spec.ts`）→ 15（本次新增 `topbar-search.spec.ts`）→ 16（总览时间分布条新增 `overview-timeline.spec.ts`）。真实截图仍为
-  `/tmp/opencode/topbar-v2/`（共 16 张：`topbar-v2-{dark,light}-{1920,1440,1080,720,320}.png`
+  `本机临时截图目录`（共 16 张：`topbar-v2-{dark,light}-{1920,1440,1080,720,320}.png`
   10 张 dashboard、`topbar-v2-search-{dark,light}-{1440,320}.png` 4 张搜索展开
   态、`topbar-v2-auth-{dark,light}-1440.png` 2 张登录态；远端与本机一致，审查修
   复未改变截图视口呈现）。已知限制/未覆盖：角色不一致（`effective_role !==

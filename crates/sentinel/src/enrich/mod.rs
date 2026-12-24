@@ -130,31 +130,32 @@ impl Enricher {
     pub async fn load(config: &Config) -> Arc<Self> {
         let path = config.storage.sqlite.path.clone();
         let pool = open_pool_at(&path, true).await;
-
-        let assets = match &pool {
-            Some(pool) => load_assets(pool).await,
-            None => None,
-        };
-        let rules = match &pool {
-            Some(pool) => load_rules(pool).await,
-            None => None,
-        };
-        let event_types = match &pool {
-            Some(pool) => match load_event_type_map(pool).await {
-                Ok(map) => map,
-                Err(err) => {
-                    warn!(
-                        target: "sentinel::enrich",
-                        "cannot load event_type_map ({err:#}); using the built-in table"
-                    );
-                    EventTypeMap::builtin()
-                }
-            },
-            None => EventTypeMap::builtin(),
-        };
-
+        let (assets, rules, event_types) = load_sqlite_sources(&pool).await;
         let geoip = GeoIpStore::load(pool.clone(), &config.geoip).await;
+        Self::assemble(path, pool, assets, rules, geoip, event_types)
+    }
 
+    /// Build the enricher around an already-loaded GeoIP store.
+    ///
+    /// The HTTP server loads the store once and shares it with the consumer,
+    /// the behavior engine and the read-only passive asset API, so all of them
+    /// use the same databases and reload state instead of opening and scanning
+    /// them again.
+    pub async fn load_with_geoip(config: &Config, geoip: Arc<GeoIpStore>) -> Arc<Self> {
+        let path = config.storage.sqlite.path.clone();
+        let pool = open_pool_at(&path, true).await;
+        let (assets, rules, event_types) = load_sqlite_sources(&pool).await;
+        Self::assemble(path, pool, assets, rules, geoip, event_types)
+    }
+
+    fn assemble(
+        path: PathBuf,
+        pool: Option<SqlitePool>,
+        assets: Option<Arc<AssetService>>,
+        rules: Option<Arc<RuleMetaCache>>,
+        geoip: Arc<GeoIpStore>,
+        event_types: EventTypeMap,
+    ) -> Arc<Self> {
         Arc::new(Self {
             sqlite_path: Some(path),
             pool: ArcSwapOption::from(pool.map(Arc::new)),
@@ -403,6 +404,40 @@ impl Enricher {
             geoip_errors: geoip.errors,
         }
     }
+}
+
+/// Load the SQLite-backed sources in their startup order: assets, rules and
+/// then `event_type_map`. GeoIP is loaded separately after these by
+/// [`Enricher::load`] so the original startup order is preserved.
+async fn load_sqlite_sources(
+    pool: &Option<SqlitePool>,
+) -> (
+    Option<Arc<AssetService>>,
+    Option<Arc<RuleMetaCache>>,
+    EventTypeMap,
+) {
+    let assets = match pool {
+        Some(pool) => load_assets(pool).await,
+        None => None,
+    };
+    let rules = match pool {
+        Some(pool) => load_rules(pool).await,
+        None => None,
+    };
+    let event_types = match pool {
+        Some(pool) => match load_event_type_map(pool).await {
+            Ok(map) => map,
+            Err(err) => {
+                warn!(
+                    target: "sentinel::enrich",
+                    "cannot load event_type_map ({err:#}); using the built-in table"
+                );
+                EventTypeMap::builtin()
+            }
+        },
+        None => EventTypeMap::builtin(),
+    };
+    (assets, rules, event_types)
 }
 
 /// Load the asset service, logging and returning `None` on failure.

@@ -75,6 +75,7 @@ async fn test_app() -> (Router, SqliteStore) {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     (app, store)
 }
@@ -589,6 +590,7 @@ async fn batch_list_timeseries_and_export_work_end_to_end() {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     let (analyst, _) = login(&app, "analyst1").await;
     let (viewer, _) = login(&app, "viewer1").await;

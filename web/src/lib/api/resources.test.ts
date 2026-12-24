@@ -9,10 +9,16 @@ import {
 	deleteAsset,
 	getAsset,
 	getAssetProfile,
+	getPassiveHostProfile,
 	getRuleSources,
 	getRulesStatus,
 	getSensor,
 	listAssets,
+	listPassiveCertificates,
+	listPassiveDomains,
+	listPassiveHosts,
+	listPassiveServices,
+	listPassiveUrls,
 	patchAsset,
 	removeAssetNetwork,
 	rollbackRules,
@@ -20,7 +26,21 @@ import {
 	updateAsset,
 	type ApiClientOptions
 } from './client';
-import type { Asset, AssetInput, AssetNetwork, RuleAction, RuleSourceList, RulesStatus, Sensor } from './client';
+import type {
+	Asset,
+	AssetInput,
+	AssetNetwork,
+	PassiveCertificateList,
+	PassiveDomainList,
+	PassiveHostList,
+	PassiveHostProfile,
+	PassiveServiceList,
+	PassiveUrlList,
+	RuleAction,
+	RuleSourceList,
+	RulesStatus,
+	Sensor
+} from './client';
 
 function makeClient(
 	fetchMock: (request: Request) => Promise<Response>,
@@ -348,6 +368,140 @@ describe('assets endpoints', () => {
 
 		await createAsset({ name: 'db-1', asset_type: 'host' }, client);
 		expect(requestFrom(fetchMock, 1).headers.get('x-csrf-token')).toBe('csrf-token');
+	});
+});
+
+describe('passive discovery endpoints', () => {
+	it('GET the five list endpoints with query parameters and return typed responses', async () => {
+		const hostList = { items: [], next_cursor: null } as unknown as PassiveHostList;
+		const domainList = { items: [], next_cursor: null } as unknown as PassiveDomainList;
+		const urlList = { items: [], next_cursor: null } as unknown as PassiveUrlList;
+		const certList = { items: [], next_cursor: null } as unknown as PassiveCertificateList;
+		const serviceList = { items: [], truncated: false } as unknown as PassiveServiceList;
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(jsonResponse(hostList))
+			.mockResolvedValueOnce(jsonResponse(domainList))
+			.mockResolvedValueOnce(jsonResponse(urlList))
+			.mockResolvedValueOnce(jsonResponse(certList))
+			.mockResolvedValueOnce(jsonResponse(serviceList));
+		const client = makeClient(fetchMock);
+
+		await expect(
+			listPassiveHosts(
+				{ days: 30, q: ' 10.0.0.10 ', limit: 20, cursor: '123:10.0.0.10' },
+				client
+			)
+		).resolves.toEqual(hostList);
+		expect(requestUrl(requestFrom(fetchMock, 0))).toBe(
+			'/api/v1/passive/hosts?days=30&q=10.0.0.10&limit=20&cursor=123%3A10.0.0.10'
+		);
+
+		await expect(
+			listPassiveDomains({ days: 7, q: 'example.test', limit: 50 }, client)
+		).resolves.toEqual(domainList);
+		expect(requestUrl(requestFrom(fetchMock, 1))).toBe(
+			'/api/v1/passive/domains?days=7&q=example.test&limit=50'
+		);
+
+		await expect(
+			listPassiveUrls({ days: 1, q: '  ' }, client)
+		).resolves.toEqual(urlList);
+		expect(requestUrl(requestFrom(fetchMock, 2))).toBe('/api/v1/passive/urls?days=1');
+
+		await expect(
+			listPassiveCertificates({ days: 30, q: 'fingerprint', cursor: '1:666f' }, client)
+		).resolves.toEqual(certList);
+		expect(requestUrl(requestFrom(fetchMock, 3))).toBe(
+			'/api/v1/passive/certificates?days=30&q=fingerprint&cursor=1%3A666f'
+		);
+
+		await expect(
+			listPassiveServices({ days: 7, port: 443, q: 'tls', limit: 100 }, client)
+		).resolves.toEqual(serviceList);
+		expect(requestUrl(requestFrom(fetchMock, 4))).toBe(
+			'/api/v1/passive/services?days=7&port=443&q=tls&limit=100'
+		);
+	});
+
+	it('forwards from/to and sensor_id on passive list and profile endpoints', async () => {
+		const fetchMock = vi.fn(async () => jsonResponse({ items: [], next_cursor: null }));
+		const client = makeClient(fetchMock);
+		const filters = {
+			from: '2026-12-01T00:00:00Z',
+			to: '2026-12-02T00:00:00Z',
+			sensor_id: 'sensor-x'
+		};
+		await listPassiveHosts(filters, client);
+		await listPassiveDomains(filters, client);
+		await listPassiveUrls(filters, client);
+		await listPassiveCertificates(filters, client);
+		await listPassiveServices(filters, client);
+		await getPassiveHostProfile('10.0.0.10', filters, client);
+		const query =
+			'from=2026-12-01T00%3A00%3A00Z&to=2026-12-02T00%3A00%3A00Z&sensor_id=sensor-x';
+		for (const [index, name] of [
+			'hosts',
+			'domains',
+			'urls',
+			'certificates',
+			'services'
+		].entries()) {
+			expect(requestUrl(requestFrom(fetchMock, index))).toBe(
+				`/api/v1/passive/${name}?${query}`
+			);
+		}
+		expect(requestUrl(requestFrom(fetchMock, 5))).toBe(
+			`/api/v1/passive/hosts/10.0.0.10/profile?${query}`
+		);
+	});
+
+	it('GET /api/v1/passive/hosts/{ip}/profile encodes the IP path and surfaces 400 errors', async () => {
+		const profile = { host: { ip: '10.0.0.10' } } as unknown as PassiveHostProfile;
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(jsonResponse(profile))
+			.mockResolvedValueOnce(jsonResponse(profile))
+			.mockResolvedValueOnce(errorResponse(400, 'invalid_argument', 'ip must be an IPv4 or IPv6 address', 'ip'));
+		const client = makeClient(fetchMock);
+
+		await expect(
+			getPassiveHostProfile('10.0.0.10', { days: 30 }, client)
+		).resolves.toEqual(profile);
+		expect(requestUrl(requestFrom(fetchMock, 0))).toBe(
+			'/api/v1/passive/hosts/10.0.0.10/profile?days=30'
+		);
+
+		await expect(
+			getPassiveHostProfile(' 2001:db8::1 ', { days: 90, sensor_id: 'sensor-e2e' }, client)
+		).resolves.toEqual(profile);
+		expect(requestUrl(requestFrom(fetchMock, 1))).toBe(
+			'/api/v1/passive/hosts/2001%3Adb8%3A%3A1/profile?days=90&sensor_id=sensor-e2e'
+		);
+
+		await expect(getPassiveHostProfile('not-an-ip', {}, client)).rejects.toMatchObject({
+			name: 'ApiError',
+			status: 400,
+			code: 'invalid_argument',
+			field: 'ip'
+		});
+		expect(requestUrl(requestFrom(fetchMock, 2))).toBe(
+			'/api/v1/passive/hosts/not-an-ip/profile'
+		);
+	});
+
+	it('surfaces passive list failures as ApiError', async () => {
+		const fetchMock = vi.fn(async () =>
+			errorResponse(503, 'unavailable', 'clickhouse is unavailable')
+		);
+		await expect(listPassiveHosts({}, makeClient(fetchMock))).rejects.toMatchObject({
+			status: 503,
+			code: 'unavailable'
+		});
+		await expect(listPassiveServices({}, makeClient(fetchMock))).rejects.toMatchObject({
+			status: 503,
+			code: 'unavailable'
+		});
 	});
 });
 

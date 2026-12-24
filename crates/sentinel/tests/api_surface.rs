@@ -54,6 +54,7 @@ async fn state(store: SqliteStore) -> AppState {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     }
 }
 
@@ -531,6 +532,12 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/assets/{id}/profile", &["get"]),
     ("/api/v1/assets/{id}/networks", &["post"]),
     ("/api/v1/assets/{id}/networks/{network_id}", &["delete"]),
+    ("/api/v1/passive/hosts", &["get"]),
+    ("/api/v1/passive/hosts/{ip}/profile", &["get"]),
+    ("/api/v1/passive/domains", &["get"]),
+    ("/api/v1/passive/urls", &["get"]),
+    ("/api/v1/passive/certificates", &["get"]),
+    ("/api/v1/passive/services", &["get"]),
     ("/api/v1/audit", &["get"]),
     ("/api/v1/settings", &["get", "patch", "put"]),
     ("/api/v1/settings/apply", &["post"]),
@@ -1069,6 +1076,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     let admin = login(&app, "admin1").await;
 

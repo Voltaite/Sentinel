@@ -172,10 +172,12 @@ async fn the_consumer_enriches_an_alert_before_queueing_it() {
     let (sender, mut receiver) = mpsc::channel(16);
     let telemetry = Arc::new(Telemetry::new(16));
     let (stop_tx, stop_rx) = watch::channel(false);
+    let geoip = sentinel::enrich::GeoIpStore::load(None, &config.geoip).await;
     let consumer = tokio::spawn(consumer::run(
         Arc::new(config.clone()),
         sender,
         Arc::clone(&telemetry),
+        geoip,
         stop_rx,
     ));
     wait_for_socket(&config.suricata.eve_socket).await;
@@ -232,10 +234,12 @@ async fn the_consumer_reconnects_after_the_eve_connection_closes() {
     let (sender, mut receiver) = mpsc::channel(16);
     let telemetry = Arc::new(Telemetry::new(16));
     let (stop_tx, stop_rx) = watch::channel(false);
+    let geoip = sentinel::enrich::GeoIpStore::load(None, &config.geoip).await;
     let consumer = tokio::spawn(consumer::run(
         Arc::new(config.clone()),
         sender,
         Arc::clone(&telemetry),
+        geoip,
         stop_rx,
     ));
     wait_for_socket(&config.suricata.eve_socket).await;

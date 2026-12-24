@@ -42,6 +42,7 @@ async fn state_with_config(store: SqliteStore, config: Config) -> AppState {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     }
 }
 

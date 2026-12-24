@@ -438,7 +438,9 @@ MITRE tactic 回退；带 `RemoteAccessTool` tag（大小写不敏感）的告�
 
 ### 6.5 资产表
 
-在 WebUI 维护，不做自动发现。
+在 WebUI（及 CLI）手工维护，不自动发现，也不做主动扫描；被动观测不会自动写入资产表。
+
+被动发现是独立的只读测绘视图，不改变手工资产的维护语义：基于既有流量/事件/告警与告警处置状态在查询时实时聚合，提供内网主机、域名、URL、证书、服务五类列表与主机画像；手工资产仅作为最长前缀关联徽标展示。不新增表/迁移/探针/聚合缓存，列表窗口 ≤30 天、画像 ≤90 天，也不做后台追踪清单/自动注册。
 
 字段：
 
@@ -727,6 +729,12 @@ v1.0 只做 syslog。
 | POST | `/api/v1/assets` | 新建资产 |
 | PUT | `/api/v1/assets/{id}` | 修改资产 |
 | DELETE | `/api/v1/assets/{id}` | 删除资产 |
+| GET | `/api/v1/passive/hosts` | 被动发现内网主机列表（只读，窗口 ≤30 天，`limit` 1–200，游标分页） |
+| GET | `/api/v1/passive/hosts/{ip}/profile` | 主机画像（只读，窗口 ≤90 天；地理/服务/域名/HTTP/TLS/告警摘要） |
+| GET | `/api/v1/passive/domains` | 被动发现域名列表（DNS query / HTTP Host / TLS SNI） |
+| GET | `/api/v1/passive/urls` | 被动发现 URL 列表（HTTP Host+URI） |
+| GET | `/api/v1/passive/certificates` | 被动发现证书列表（按指纹聚合） |
+| GET | `/api/v1/passive/services` | 被动发现服务列表（目的端口/协议，单页带截断标记） |
 | GET | `/api/v1/sensor` | 传感器健康 |
 | GET | `/api/v1/settings` | 读取配置 |
 | PUT | `/api/v1/settings` | 提交配置 |
@@ -785,8 +793,8 @@ v1.0 只做 syslog。
 | 层 | 内容 |
 |---|---|
 | 单元测试 | Rust 解析、归一化、规则编译、资产匹配、配置校验；前端工具函数 |
-| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送、行为检测四类模型（真实 ClickHouse ignored 用例覆盖契约/冷却/基线/字段边界） |
-| 端到端 | 登录、告警查询、详情、triage、配置 apply、回滚、行为检测告警列表/证据区/设置页行为检测分组及截图 |
+| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送、行为检测四类模型（真实 ClickHouse ignored 用例覆盖契约/冷却/基线/字段边界）、被动发现只读聚合/画像与限制 |
+| 端到端 | 登录、告警查询、详情、triage、配置 apply、回滚、行为检测告警列表/证据区/设置页行为检测分组及截图、被动发现五类列表/主机画像抽屉/告警详情 IP 画像跳转 |
 | PCAP 回放 | 固定 fixture，验证告警、事件类型、PCAP 提取 |
 | 性能测试 | 300 Mbps 回放、1 小时稳定性、查询 P95 |
 | 故障注入 | 杀 Suricata、停 ClickHouse、磁盘 85%、坏规则、SPAN 单方向 |
