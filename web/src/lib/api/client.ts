@@ -133,6 +133,24 @@ export type AssetNetworkInput = components['schemas']['AssetNetworkRequest'];
 export type AssetProfile = components['schemas']['AssetProfileResponse'];
 export type AssetProfileAlert = components['schemas']['ProfileRecentAlert'];
 export type AssetProfileWindow = components['schemas']['AssetProfileWindow'];
+export type ProfileRetention = components['schemas']['ProfileRetention'];
+export type ManualAsset = components['schemas']['ManualAsset'];
+export type PassiveHost = components['schemas']['PassiveHost'];
+export type PassiveHostList = components['schemas']['PassiveHostListResponse'];
+export type PassiveHostProfile = components['schemas']['PassiveHostProfile'];
+export type PassiveHostGeo = components['schemas']['PassiveHostGeo'];
+export type PassiveHostTls = components['schemas']['PassiveHostTls'];
+export type PassiveAlertSummary = components['schemas']['PassiveAlertSummary'];
+export type PassiveSeverityCount = components['schemas']['PassiveSeverityCount'];
+export type PassiveStatusCount = components['schemas']['PassiveStatusCount'];
+export type PassiveDomainItem = components['schemas']['PassiveDomainItem'];
+export type PassiveDomainList = components['schemas']['PassiveDomainListResponse'];
+export type PassiveUrlItem = components['schemas']['PassiveUrlItem'];
+export type PassiveUrlList = components['schemas']['PassiveUrlListResponse'];
+export type PassiveCertificateItem = components['schemas']['PassiveCertificateItem'];
+export type PassiveCertificateList = components['schemas']['PassiveCertificateListResponse'];
+export type PassiveServiceItem = components['schemas']['PassiveServiceItem'];
+export type PassiveServiceList = components['schemas']['PassiveServiceListResponse'];
 export type NtpStatusResponse = components['schemas']['NtpStatusResponse'];
 export type NtpApplyResponse = components['schemas']['NtpApplyResponse'];
 export type NtpResyncResponse = components['schemas']['NtpResyncResponse'];
@@ -1664,6 +1682,195 @@ export async function removeAssetNetwork(
 	);
 	if (response.status === 204) return;
 	throw toError(response.status, error, response);
+}
+
+// --- Passive discovery endpoints --------------------------------------------
+
+/** Filters shared by the passive list endpoints (`days` defaults to 7). */
+export interface PassiveListOptions {
+	/** Window length in days, 1-30 (backend default 7); not combined with from/to. */
+	days?: number;
+	/** Inclusive lower bound, RFC 3339; requires to. */
+	from?: string;
+	/** Exclusive upper bound, RFC 3339; requires from. */
+	to?: string;
+	/** Exact sensor id filter. */
+	sensor_id?: string;
+	/** Case-insensitive substring search (at most 128 characters). */
+	q?: string;
+	/** Page size, 1-200 (backend default 50). */
+	limit?: number;
+	/** Opaque `next_cursor` from the previous page. */
+	cursor?: string;
+}
+
+/** Options for `GET /api/v1/passive/services` (single page, no cursor). */
+export interface PassiveServiceListOptions extends Omit<PassiveListOptions, 'cursor'> {
+	/** Exact destination port filter, 0-65535. */
+	port?: number;
+}
+
+/** Window options for `GET /api/v1/passive/hosts/{ip}/profile`. */
+export interface PassiveHostProfileOptions {
+	/** Window length in days, 1-90 (backend default 7); not combined with from/to. */
+	days?: number;
+	/** Inclusive lower bound, RFC 3339; requires to. */
+	from?: string;
+	/** Exclusive upper bound, RFC 3339; requires from. */
+	to?: string;
+	/** Exact sensor id filter. */
+	sensor_id?: string;
+}
+
+/** `GET /api/v1/passive/hosts`: internal hosts observed in flows. */
+export async function listPassiveHosts(
+	options: PassiveListOptions = {},
+	client: Client<paths> = api
+): Promise<PassiveHostList> {
+	const query: NonNullable<
+		paths['/api/v1/passive/hosts']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	if (options.sensor_id) query.sensor_id = options.sensor_id;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor) query.cursor = options.cursor;
+	const { data, error, response } = await client.GET('/api/v1/passive/hosts', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/**
+ * `GET /api/v1/passive/hosts/{ip}/profile`: host identity, traffic, geo,
+ * services, domains, HTTP/TLS samples and alert aggregates.
+ *
+ * The path parameter is passed raw: openapi-fetch serializes path values with
+ * `encodeURIComponent`, so pre-encoding an IPv6 address would double-encode it.
+ */
+export async function getPassiveHostProfile(
+	ip: string,
+	options: PassiveHostProfileOptions = {},
+	client: Client<paths> = api
+): Promise<PassiveHostProfile> {
+	const query: NonNullable<
+		paths['/api/v1/passive/hosts/{ip}/profile']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	if (options.sensor_id) query.sensor_id = options.sensor_id;
+	const { data, error, response } = await client.GET(
+		'/api/v1/passive/hosts/{ip}/profile',
+		{
+			params: { path: { ip: ip.trim() }, query }
+		}
+	);
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/passive/domains`: domains from DNS, HTTP Host and TLS SNI. */
+export async function listPassiveDomains(
+	options: PassiveListOptions = {},
+	client: Client<paths> = api
+): Promise<PassiveDomainList> {
+	const query: NonNullable<
+		paths['/api/v1/passive/domains']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	if (options.sensor_id) query.sensor_id = options.sensor_id;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor) query.cursor = options.cursor;
+	const { data, error, response } = await client.GET('/api/v1/passive/domains', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/passive/urls`: HTTP host/URI pairs aggregated in the window. */
+export async function listPassiveUrls(
+	options: PassiveListOptions = {},
+	client: Client<paths> = api
+): Promise<PassiveUrlList> {
+	const query: NonNullable<
+		paths['/api/v1/passive/urls']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	if (options.sensor_id) query.sensor_id = options.sensor_id;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor) query.cursor = options.cursor;
+	const { data, error, response } = await client.GET('/api/v1/passive/urls', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/passive/certificates`: TLS certificate groups in the window. */
+export async function listPassiveCertificates(
+	options: PassiveListOptions = {},
+	client: Client<paths> = api
+): Promise<PassiveCertificateList> {
+	const query: NonNullable<
+		paths['/api/v1/passive/certificates']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	if (options.sensor_id) query.sensor_id = options.sensor_id;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor) query.cursor = options.cursor;
+	const { data, error, response } = await client.GET('/api/v1/passive/certificates', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/passive/services`: observed destination port/protocol groups. */
+export async function listPassiveServices(
+	options: PassiveServiceListOptions = {},
+	client: Client<paths> = api
+): Promise<PassiveServiceList> {
+	const query: NonNullable<
+		paths['/api/v1/passive/services']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	if (options.from) query.from = options.from;
+	if (options.to) query.to = options.to;
+	if (options.sensor_id) query.sensor_id = options.sensor_id;
+	if (options.port !== undefined) query.port = options.port;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.limit !== undefined) query.limit = options.limit;
+	const { data, error, response } = await client.GET('/api/v1/passive/services', {
+		params: { query }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
 }
 
 // --- Settings endpoints -----------------------------------------------------

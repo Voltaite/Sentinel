@@ -184,7 +184,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 仅对告警事件执行（`crates/sentinel/src/enrich/`）：
 
 - **资产**：最长前缀匹配；`/32`、`/128` 精确映射优先，`/0` 合法，同一 CIDR 唯一；未命中为空。资产组（asset_group）与关键级（criticality）按目的资产优先、否则源资产取值。资产 `tags` 是自由标签，目前只用于资产搜索，不参与告警富化或匹配。
-- **GeoIP**：离线 `.mmdb` 库，默认目录 `/var/lib/sentinel/geoip`（城市库 + ASN 库），输出源/目的 country、ASN、org；不读旧 `.dat`，不做在线 API 查询。更新方式为 `sentinel geoip show|reload` 或 15 秒后台刷新检测文件变化；当前无 HTTP 上传或自动下载接口。
+- **GeoIP**：离线 `.mmdb` 库，默认目录 `/var/lib/sentinel/geoip`（城市库 + ASN 库），输出源/目的 country、ASN、org；不读旧 `.dat`，不做在线 API 查询。更新方式为 `sentinel geoip show|reload` 或 15 秒后台刷新检测文件变化；当前无 HTTP 上传或自动下载接口。`serve` 启动时在监听前加载一次单个共享 `GeoIpStore`（`ArcSwap`），consumer、行为检测与被动资产画像 API 共用同一实例（通过 `Enricher::load_with_geoip` 与 `state.geoip`），避免重复读取与重复内存；reload/文件变化刷新对共享 store 生效。城市名只在内存查询结果中返回给被动画像（`GeoInfo` 的 `city` 字段经 `peek` 读取），告警表只存 country/ASN/org，不写入 city；被动画像未命中本地库时回退窗口内告警已存的地理列（无 city）。
 - **规则元数据**：从 SQLite `rule_sids` 取 `source` / `direction`。
 
 告警富化字段：`rule_source`、`rule_direction`、`src_asset`、`dst_asset`、`asset_group`、`criticality`，GeoIP 字段为 `src_country`、`src_asn`、`src_org`、`dst_country`、`dst_asn`、`dst_org`（API 告警侧为 `src_country`、`src_asn`、`dst_country`、`dst_asn`）。`pcap_ref` 列已定义但当前未填充（恒为空），告警与 PCAP 的关联见 4.3 节。
@@ -246,9 +246,49 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - 已应用的迁移记录在 `<database>.schema_migrations`，迁移过程带跨进程迁移锁。
 - `anomaly` 与 `unknown` 类型不落库，仅计数。
 
+#### 被动资产测绘（只读）—— 已实现
+
+- 后端 `crates/sentinel/src/api/passive.rs` 提供 6 个只读 GET 端点：
+  `GET /api/v1/passive/hosts`、`GET /api/v1/passive/hosts/{ip}/profile`、
+  `/domains`、`/urls`、`/certificates`、`/services`。全部走现有认证/RBAC，只读角色
+  （viewer 与只读 token）可访问；统一错误信封。不新增表、迁移或持久化聚合结果，
+  不写入/修改 `assets`，也不自动把观测主机注册为手工资产。
+- **查询时聚合**：在 API 请求内实时聚合既有 `flows`、`dns`、`http`、`tls`、`alerts`
+  与 SQLite `alert_state`；手工资产只在 SQLite `assets` 中做最长前缀查询并作为
+  `manual_asset` 关联返回（只读）。主机列表只含内网地址（`RFC1918`、`100.64/10`、
+  IPv6 ULA `fc00::/7`、链路本地 `fe80::/10`，IPv4-mapped 先折叠；不含回环）；自环
+  在主机列表只计一次，画像中 `as_source_flows + as_destination_flows == flows`
+  （自环计入来源，目标计数排除 `src_ip = dest_ip`），字节/数据包为双向合计。
+  - 列表：`days` 默认 7、最大 30，或成对 `from`/`to`（与 `days` 互斥，跨度上限同
+    列表/画像，绝对范围 1970-01-01..2100-01-01）；`limit` 默认 50、1–200；keyset
+    `cursor`（≤4096 字节）；`q` 子串匹配（≤128 字符）；`sensor_id` ≤128 字符；
+    `/services` 单页返回并带 `truncated`，其余列表带 `next_cursor`。域名列表由
+    DNS query、HTTP hostname、TLS SNI 三源 UNION 聚合；URL 按 host+uri 聚合且
+    method/status 取最近观测；证书按非空 fingerprint 分组（subject/issuer/
+    有效期/SNI 取窗口内最新观测）。
+  - 画像：`days` 默认 7、最大 90，或成对 `from`/`to`；一次请求在服务端聚合流、
+    区间、地理、服务、域名（四源 UNION，含 `has(answers, ip)` 精确字符串匹配，
+    `LIMIT 51` 判截断）、HTTP 样本、TLS 分组、告警统计与最近告警。固定上限：服务
+    50、域名 50、HTTP 20、TLS 20、规则来源 20、签名 10、最近告警 20；处置状态按
+    窗口内最新 5000 个告警 id 采样去重后结合 `alert_state` 计数并标 `triage_truncated`
+    （重复 `alert_id` 行时四态之和可能小于告警总数）；规则来源与签名使用既有中文
+    标签缓存（`signature_zh`），前端输出中性来源名。
+- **查询保护与降级**：每条数据存储查询在 `timed()` 外层超时下执行，并附加
+  `SETTINGS max_execution_time = clamp(ceil(operation_timeout_ms/1000), 1, 8)`、
+  `max_threads = 2`、`max_result_rows = 10000`；画像请求外层总超时取
+  `storage.clickhouse.operation_timeout_ms`，每次请求最多 4 条数据存储查询并发在途
+  （信号量 `PROFILE_CH_CONCURRENCY = 4`）。请求/客户端超时、ClickHouse 服务端
+  超时（错误码 159，`TIMEOUT_EXCEEDED`）与网络错误映射 503 `unavailable`
+  （固定文案 `clickhouse is unavailable` 或带 `... timed out` 摘要），参数错误 400，
+  其它服务端错误 500 只记日志；画像外层超时覆盖 SQLite 资产/状态查询与数据存储
+  查询，统一映射 503（SQLite 极慢时文案也会归因为数据存储不可用）。
+- **保留期与窗口**：返回体带有效 `window` 与 `retention`（alerts 180 天、flows
+  14 天、dns/tls/http 90 天）。列表窗口 ≤30 天、画像 ≤90 天；首末见只反映所选窗口
+  及原始保留期内观测到的数据。
+
 ### 3.5 存储层 —— 已实现
 
-**分工**：ClickHouse 是事件面的唯一事实源，SQLite 是控制面的唯一事实源；不引入第二数据库，也不复制「独立探针 + 分析节点文档库 + 中心关系库」的多库形态。
+**分工**：ClickHouse 是事件面的唯一事实源，SQLite 是控制面的唯一事实源；不引入第二数据库，也不复制「独立探针 + 分析节点文档库 + 中心关系库」的多库形态。被动资产测绘不新增表或迁移，也不持久化聚合结果：查询时只读聚合既有事件表与 SQLite `assets`/`alert_state`，手工资产独立关联。
 
 #### ClickHouse（事件面）
 
@@ -363,7 +403,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - `/flows` 流量
 - `/events` 事件（DNS/TLS/HTTP）
 - `/rules` 规则管理（概览与更新、有效性、版本历史）
-- `/assets` 资产管理
+- `/assets` 资产管理（「手工资产」与「被动发现」两个标签页；被动发现含五类列表与主机画像抽屉）
 - `/sensor` 传感器状态
 - `/settings` 系统设置（6 个标签）
 - `/screen` 安全态势大屏
@@ -379,7 +419,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - REST API 前缀 `/api/v1`。
 - SSE：`GET /api/v1/stream/alerts`（`text/event-stream`，事件 `alert` / `lag`，支持 `Last-Event-ID`）；当前实现每 2 秒轮询 ClickHouse 并扇出，代码注释预留后续改为 writer 钩子。
 - OpenAPI 由 utoipa 生成，仓库契约 `docs/openapi.json`（`sentinel openapi --output docs/openapi.json`）；前端类型 `web/src/lib/api/schema.ts` 由 `pnpm -C web gen:api` 从 openapi.json 生成；`scripts/openapi-check.sh` 校验两者一致。
-- 主要资源：alerts、flows、events/{event_type}、dashboard、overview、rules、assets、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。
+- 主要资源：alerts、flows、events/{event_type}、dashboard、overview、rules、assets、passive（hosts/profile/domains/urls/certificates/services）、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。
 
 #### 认证、授权与安全
 
@@ -477,6 +517,32 @@ alert_url_template 生成告警链接）
 - UI 固定展示北京时间（`Asia/Shanghai`，由服务端/前端格式化）。
 - 主机时间同步：设置页或 API → helper（`ntp-status` / `apply-ntp` / `ntp-resync`）→ 写 timesyncd 或 chrony drop-in 并启停/重载。
 
+### 4.6 被动资产测绘（只读查询聚合）
+
+```
+既有事件面：flows / dns / http / tls / alerts ──┐
+SQLite：alert_state（triage）、assets（手工资产最长前缀，只读） ──┤
+                                                                ▼
+GET /api/v1/passive/{hosts,hosts/{ip}/profile,domains,urls,certificates,services}
+  │ 查询时实时聚合（无新表/迁移/缓存/写入）
+  │ 每条查询带 max_execution_time ≤8s、max_threads=2、max_result_rows=10000
+  │ 画像外层总超时 = operation_timeout_ms；最多 4 条数据存储查询并发
+  ▼
+响应 {items/profile, window, retention(+truncated 标记)}
+  ├─ 失败：参数 400；超时/数据存储不可用 503；其它 500
+  └─ 画像地理：共享 GeoIpStore（serve 启动监听前加载一次，peek 只读）→
+       未命中回退窗口内 alerts 已存 country/asn/org（无 city）→ 仍无用 none
+  ▼
+WebUI /assets「被动发现」标签页（五类列表、主机画像抽屉、告警详情深链）
+```
+
+- 手工资产与被动观测相互独立：手工 `assets` 只读关联为 `manual_asset`，被动发现
+  不写 `assets`、不新增探针、不做主动扫描；查询窗口受原始保留期约束（flows 14 天、
+  dns/tls/http 90 天、alerts 180 天），列表 ≤30 天、画像 ≤90 天。
+- GeoIP 由单一共享 `GeoIpStore` 提供：consumer、behavior 与 API 读取同一实例，
+  city 只在被动画像响应中返回，不落告警表；GeoIP 目录较大时会延迟启动（在监听前
+  加载完成）。
+
 ## 5. 部署形态与规格
 
 ### 5.1 当前部署形态
@@ -508,6 +574,7 @@ alert_url_template 生成告警链接）
 | 对象 | 保留/预算 |
 |---|---|
 | ClickHouse 各事件表 | 按 3.4 节 TTL（alerts 180d、flows 14d、dns/tls/http/pcap/flows_1m 90d、sensor_stats 7d、rule_updates 180d、rule_sources 无 TTL） |
+| 被动资产测绘 | 不新增表、迁移或持久化聚合；查询时实时聚合，受上表原始 TTL 约束；列表窗口 ≤30 天、画像窗口 ≤90 天（默认 7 天）；每请求受执行时间/线程/结果行数与画像并发 ≤4 保护，超时/不可用映射 503 |
 | 规则版本 | 最近 `rules.max_versions` 默认 5 个 |
 | PCAP flows | 90 天 / 100 GiB / 磁盘 80% 水位 |
 | PCAP ring（Suricata 自身） | `max-files` 是每 worker 上限：代码默认 2 worker × 32 文件 × 128 MiB = 8 GiB；8 核部署推荐 4 worker × 16 文件 × 128 MiB = 8 GiB，两者都与 `pcap.ring_budget_bytes` 默认 8 GiB 一致 |
@@ -522,6 +589,7 @@ alert_url_template 生成告警链接）
 - ClickHouse：`MemoryMax=6G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`（systemd drop-in；Docker 部署以容器 6 GiB 限制为准）。
 - Sentinel：`MemoryMax=2G`、`CPUWeight=100`、`LimitNOFILE=65536`。
 - OS/内核/dockerd/containerd/journald/SSH + 页缓存：共享剩余约 1.6 GiB（硬上限合计 14 GiB，16 GB 物理内存约 15.6 GiB 可用）。
+- GeoIP：`serve` 启动时在监听前加载一次单个共享 `GeoIpStore`（`ArcSwap`），consumer、行为检测与被动资产画像 API 共用同一实例，避免重复读取与重复内存；`geoip reload` 与 15 秒后台文件变化检测仍对共享库生效。GeoIP 目录较大（城市库/ASN 库）时启动会稍慢，属于已知的启动延迟。
 
 ## 6. 演进路径与扩展点
 
@@ -539,7 +607,7 @@ alert_url_template 生成告警链接）
 | 审计日志 | 已实现 | 仅 admin 可查 |
 | syslog 外发 | 已实现 | at-most-once |
 | PCAP 取证提取 | 已实现 | 受留存/预算约束 |
-| 资产手工维护 | 已实现 | 不做自动发现 |
+| 资产手工维护 | 已实现 | 手工录入/网段/画像；被动观测只读关联，不自动注册资产 |
 | 设置/应用/重启流程 | 已实现 | 无版本/草稿/回滚 UI |
 | NTP 集成 | 已实现 | chrony / timesyncd |
 | 升级/回滚/备份/恢复脚本 | 已实现 | — |
@@ -548,7 +616,8 @@ alert_url_template 生成告警链接）
 | 事件聚合/告警分组 | 已实现 | 折叠组 + 固定 UTC 60 秒事件桶、两级展开与整组/批量组处置；限制见 `docs/KNOWN_ISSUES.md` §4.10 |
 | 大屏时钟与总览控件细节 | 已实现 | 北京时间时钟两行结构化、总览时间窗选中边框与刷新宽度稳定、总览「大屏展示」入口/时间窗口/自动 60s（#36） |
 | 行为分析引擎 | 已实现 | `sentinel serve` 周期任务（默认关闭，需重启生效）；周期信标/DNS 隧道/疑似挖矿/内网发现与扫描四类模型，固定 SID 9100001–9100006、`flow_id=0`、SQLite 冷却与基线；限制见 `docs/KNOWN_ISSUES.md` §4.11 |
-| 被动资产测绘/追踪清单 | 待定 | 当前资产手动维护；`docs/PLAN.md` 明确不做自动发现 |
+| 被动资产测绘（主机/域名/URL/证书/服务与主机画像） | 已实现 | `/api/v1/passive/*` 查询时只读聚合，不新增表/迁移、不写 `assets`；前端 `/assets` 被动发现标签页与主机画像抽屉；限制见 `docs/KNOWN_ISSUES.md` §4.12 |
+| 被动资产追踪清单 | 待定 | 仅登记方向，尚未决定是否做、如何做；当前不做自动发现/主动扫描 |
 | 威胁情报查询/匹配 | 待定 | 当前仅规则源与中文标签 |
 | 文件提取 | 待定 | 当前不做 |
 | 多传感器中心化管理 | 待定（PLAN §16） | 见 6.3 节方向说明，协议选型仍待评估 |
@@ -563,6 +632,7 @@ alert_url_template 生成告警链接）
 
 - **告警聚合（已实现）**：在告警查询/展示层实现固定 UTC 60 秒事件桶与折叠组、两级展开和组处置；保留 ClickHouse writer 的 `alert_id` 幂等去重与只读关联查询作为不同机制，不修改原始告警行。
 - **行为分析引擎（已实现）**：在 `sentinel serve` 内可选运行周期统计检测（周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机/新服务发现与端口/主机扫描），读取 `flows`/`dns`/`tls`/`http` 原始表并产生 `rule_source=behavior` 告警；默认关闭，全部 `behavior.*` 配置修改重启生效。查询上限、启发式误报、首轮基线、状态表逐条 upsert 与大流量长尾限制见 `docs/KNOWN_ISSUES.md` §4.11；`flows_1m` 仍为后续预聚合优化位（当前无写入方/物化视图），`anomaly` EVE 可解析计数但不落库。
+- **被动资产测绘（已实现）**：在既有事件表上提供查询时只读聚合与主机画像（6 个 `/api/v1/passive/*` 端点），前端 `/assets` 新增「被动发现」标签页与主机画像抽屉、告警详情地理信息区可跳转 IP 画像；不新增表/迁移、探针或主动扫描，不自动注册手工资产。GeoIP 使用单一共享 `GeoIpStore`（启动监听前加载一次），city 只在画像返回；列表 ≤30 天、画像 ≤90 天，带窗口/数量/超时/并发保护与 503 降级；限制见 `docs/KNOWN_ISSUES.md` §4.12。
 
 ### 6.3 多传感器方向（待定，仅方向）
 
@@ -578,7 +648,7 @@ alert_url_template 生成告警链接）
 - 当前不做多组件分布式与 HA（ClickHouse HA 也待定）。
 - 不做 webhook / 邮件 / IM 外发。
 - 不做在线 GeoIP API。
-- 不做自动资产发现。
+- 不做主动扫描，也不自动把被动观测注册为资产；被动资产测绘以只读聚合/画像实现（见 3.4 节与 4.6 节），不修改 `assets`。
 - 不做定时报表 / PDF。
 - 本地认证之外的 OIDC/SSO 属待定，不在当前范围。
 

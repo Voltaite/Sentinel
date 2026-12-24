@@ -15,6 +15,14 @@ impl TestDatabaseGuard {
     /// Guard `database`; the caller still drops any stale copy before
     /// migrating so a previous failed run does not leak rows into this one.
     pub fn new(config: ClickHouseConfig, database: &str) -> Self {
+        assert!(
+            database.starts_with("sentinel_")
+                && database.len() > "sentinel_".len()
+                && database
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+            "test database name must start with sentinel_, be longer than the prefix and contain only [A-Za-z0-9_]; refusing to guard {database:?} (production sentinel database is off limits)"
+        );
         Self {
             config,
             database: database.to_owned(),

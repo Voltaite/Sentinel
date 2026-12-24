@@ -25,6 +25,7 @@ pub mod dashboard;
 pub mod flows;
 pub mod ntp;
 pub mod overview;
+pub mod passive;
 pub mod pcap;
 pub mod rules;
 pub mod settings;
@@ -145,6 +146,15 @@ pub fn router(auth: AuthState) -> Router<AppState> {
                 .delete(assets::delete_asset),
         )
         .route("/assets/{id}/profile", get(assets::get_asset_profile))
+        .route("/passive/hosts", get(passive::list_hosts))
+        .route(
+            "/passive/hosts/{ip}/profile",
+            get(passive::get_host_profile),
+        )
+        .route("/passive/domains", get(passive::list_domains))
+        .route("/passive/urls", get(passive::list_urls))
+        .route("/passive/certificates", get(passive::list_certificates))
+        .route("/passive/services", get(passive::list_services))
         .route("/assets/{id}/networks", post(assets::add_network))
         .route(
             "/assets/{id}/networks/{network_id}",
@@ -260,8 +270,22 @@ pub(crate) fn clickhouse_error(what: &str, err: clickhouse::error::Error) -> Api
         clickhouse::error::Error::TimedOut => {
             ApiError::unavailable(format!("{what}: ClickHouse timed out"))
         }
+        clickhouse::error::Error::BadResponse(reason) if is_clickhouse_timeout(&reason) => {
+            tracing::warn!(
+                target: "sentinel::api",
+                "{what}: ClickHouse query timed out: {reason}"
+            );
+            ApiError::unavailable(format!("{what}: ClickHouse timed out"))
+        }
         other => ApiError::internal(what, &other),
     }
+}
+
+/// Whether a ClickHouse HTTP error body or exception message reports the
+/// server-side `max_execution_time` timeout (exception code 159,
+/// `TIMEOUT_EXCEEDED`).
+fn is_clickhouse_timeout(reason: &str) -> bool {
+    reason.contains("Code: 159.") || reason.contains("TIMEOUT_EXCEEDED")
 }
 
 /// One value bound to a `?` placeholder, in the order the placeholders appear.
@@ -908,6 +932,12 @@ impl Modify for SecurityAddon {
         assets::delete_asset,
         assets::add_network,
         assets::remove_network,
+        passive::list_hosts,
+        passive::get_host_profile,
+        passive::list_domains,
+        passive::list_urls,
+        passive::list_certificates,
+        passive::list_services,
         audit::list_audit,
         settings::get_settings,
         settings::patch_settings,
@@ -1042,6 +1072,31 @@ impl Modify for SecurityAddon {
         assets::AssetProfileEvents,
         assets::ProfileEventKindStats,
         assets::ProfileRetention,
+        passive::ManualAsset,
+        passive::PassiveHost,
+        passive::PassiveHostListResponse,
+        passive::PassiveHostProfile,
+        passive::PassiveHostIdentity,
+        passive::PassiveHostTraffic,
+        passive::PassiveHostGeo,
+        passive::PassiveHostService,
+        passive::PassiveHostDomain,
+        passive::PassiveHostHttpSample,
+        passive::PassiveHostTls,
+        passive::PassiveHostAlerts,
+        passive::PassiveSeverityCount,
+        passive::PassiveStatusCount,
+        passive::PassiveRuleSourceCount,
+        passive::PassiveSignatureItem,
+        passive::PassiveAlertSummary,
+        passive::PassiveDomainItem,
+        passive::PassiveDomainListResponse,
+        passive::PassiveUrlItem,
+        passive::PassiveUrlListResponse,
+        passive::PassiveCertificateItem,
+        passive::PassiveCertificateListResponse,
+        passive::PassiveServiceItem,
+        passive::PassiveServiceListResponse,
         audit::AuditListResponse,
         audit::AuditItem,
         settings::SettingsResponse,
@@ -1082,6 +1137,7 @@ impl Modify for SecurityAddon {
         (name = "events", description = "Flows and application-layer events"),
         (name = "suppressions", description = "Alert suppression rules"),
         (name = "assets", description = "Asset inventory used for enrichment"),
+        (name = "passive", description = "被动发现"),
         (name = "audit", description = "Security-relevant actions"),
         (name = "settings", description = "Configuration desired state, apply, import/export and drift"),
         (name = "auth", description = "Local login, sessions and API tokens"),
@@ -1191,6 +1247,12 @@ mod tests {
             "/api/v1/assets/{id}",
             "/api/v1/assets/{id}/profile",
             "/api/v1/assets/{id}/networks",
+            "/api/v1/passive/hosts",
+            "/api/v1/passive/hosts/{ip}/profile",
+            "/api/v1/passive/domains",
+            "/api/v1/passive/urls",
+            "/api/v1/passive/certificates",
+            "/api/v1/passive/services",
             "/api/v1/audit",
             "/api/v1/settings",
             "/api/v1/settings/apply",
@@ -1868,6 +1930,163 @@ mod tests {
             doc["components"]["schemas"]["ProfileRecentAlert"]["properties"]["alert_id"]["type"],
             "string",
             "ProfileRecentAlert.alert_id must be a string"
+        );
+        for path in [
+            "/api/v1/passive/hosts",
+            "/api/v1/passive/hosts/{ip}/profile",
+            "/api/v1/passive/domains",
+            "/api/v1/passive/urls",
+            "/api/v1/passive/certificates",
+            "/api/v1/passive/services",
+        ] {
+            let params = params_for(path);
+            for name in ["days", "from", "to", "sensor_id"] {
+                assert!(
+                    params.iter().any(|parameter| parameter["name"] == name),
+                    "{path} missing {name}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/passive/hosts",
+            "/api/v1/passive/domains",
+            "/api/v1/passive/urls",
+            "/api/v1/passive/certificates",
+            "/api/v1/passive/services",
+        ] {
+            let params = params_for(path);
+            assert!(
+                params.iter().any(|parameter| parameter["name"] == "limit"),
+                "{path} missing limit"
+            );
+            let limit = params
+                .iter()
+                .find(|parameter| parameter["name"] == "limit")
+                .expect("passive limit parameter");
+            assert_eq!(limit["schema"]["minimum"], 1);
+            assert_eq!(limit["schema"]["maximum"], 200);
+        }
+        let passive_days = params_for("/api/v1/passive/hosts")
+            .into_iter()
+            .find(|parameter| parameter["name"] == "days")
+            .expect("passive days");
+        assert_eq!(passive_days["schema"]["maximum"], 30);
+        let profile_days = params_for("/api/v1/passive/hosts/{ip}/profile")
+            .into_iter()
+            .find(|parameter| parameter["name"] == "days")
+            .expect("passive profile days");
+        assert_eq!(profile_days["schema"]["maximum"], 90);
+        for path in [
+            "/api/v1/passive/hosts",
+            "/api/v1/passive/hosts/{ip}/profile",
+            "/api/v1/passive/domains",
+            "/api/v1/passive/urls",
+            "/api/v1/passive/certificates",
+            "/api/v1/passive/services",
+        ] {
+            let params = params_for(path);
+            let from = params
+                .iter()
+                .find(|parameter| parameter["name"] == "from")
+                .expect("from parameter");
+            assert_eq!(from["schema"]["format"], "date-time", "{path} from format");
+            let to = params
+                .iter()
+                .find(|parameter| parameter["name"] == "to")
+                .expect("to parameter");
+            assert_eq!(to["schema"]["format"], "date-time", "{path} to format");
+            let sensor = params
+                .iter()
+                .find(|parameter| parameter["name"] == "sensor_id")
+                .expect("sensor_id parameter");
+            assert_eq!(
+                sensor["schema"]["maxLength"], 128,
+                "{path} sensor_id maxLength"
+            );
+        }
+        for path in [
+            "/api/v1/passive/hosts",
+            "/api/v1/passive/domains",
+            "/api/v1/passive/urls",
+            "/api/v1/passive/certificates",
+        ] {
+            let params = params_for(path);
+            let cursor = params
+                .iter()
+                .find(|parameter| parameter["name"] == "cursor")
+                .expect("cursor parameter");
+            assert_eq!(
+                cursor["schema"]["maxLength"], 4096,
+                "{path} cursor maxLength"
+            );
+        }
+        for path in [
+            "/api/v1/passive/hosts",
+            "/api/v1/passive/domains",
+            "/api/v1/passive/urls",
+            "/api/v1/passive/certificates",
+            "/api/v1/passive/services",
+        ] {
+            let params = params_for(path);
+            let q = params
+                .iter()
+                .find(|parameter| parameter["name"] == "q")
+                .expect("q parameter");
+            assert_eq!(q["schema"]["maxLength"], 128, "{path} q maxLength");
+        }
+        for schema in [
+            "ManualAsset",
+            "PassiveHost",
+            "PassiveHostListResponse",
+            "PassiveHostProfile",
+            "PassiveHostIdentity",
+            "PassiveHostTraffic",
+            "PassiveHostGeo",
+            "PassiveHostService",
+            "PassiveHostDomain",
+            "PassiveHostHttpSample",
+            "PassiveHostTls",
+            "PassiveHostAlerts",
+            "PassiveSeverityCount",
+            "PassiveStatusCount",
+            "PassiveRuleSourceCount",
+            "PassiveSignatureItem",
+            "PassiveAlertSummary",
+            "PassiveDomainItem",
+            "PassiveDomainListResponse",
+            "PassiveUrlItem",
+            "PassiveUrlListResponse",
+            "PassiveCertificateItem",
+            "PassiveCertificateListResponse",
+            "PassiveServiceItem",
+            "PassiveServiceListResponse",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing passive schema {schema}"
+            );
+        }
+        for (schema, field) in [
+            ("PassiveSignatureItem", "signature_zh"),
+            ("PassiveAlertSummary", "signature_zh"),
+        ] {
+            let property = &doc["components"]["schemas"][schema]["properties"][field];
+            assert!(
+                property["type"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|value| value == "string")
+                        && types.iter().any(|value| value == "null")),
+                "{schema}.{field} must be a nullable string: {property}"
+            );
+        }
+        assert_eq!(
+            doc["components"]["schemas"]["PassiveAlertSummary"]["properties"]["alert_id"]["type"],
+            "string",
+            "PassiveAlertSummary.alert_id must be a string"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["PassiveHost"]["properties"]["is_internal"]["type"],
+            "boolean"
         );
 
         let overview_params = params_for("/api/v1/overview");

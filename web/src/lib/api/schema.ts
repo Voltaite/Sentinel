@@ -597,6 +597,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/passive/certificates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** TLS certificates (`fingerprint != ''`) aggregated in the window. */
+        get: operations["list_certificates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/passive/domains": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Domains observed in DNS queries, HTTP host headers and TLS SNI. */
+        get: operations["list_domains"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/passive/hosts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Internal hosts observed in `flows` within a bounded window. */
+        get: operations["list_hosts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/passive/hosts/{ip}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Host profile aggregated from flows, DNS, HTTP, TLS and alerts. */
+        get: operations["get_host_profile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/passive/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Observed services aggregated by `(dest_port, proto, app_proto)`. */
+        get: operations["list_services"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/passive/urls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** HTTP host/URI pairs aggregated in the window. */
+        get: operations["list_urls"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/pcap": {
         parameters: {
             query?: never;
@@ -2655,6 +2757,15 @@ export interface components {
             /** @description `users.username`. */
             username: string;
         };
+        /** @description Reference to a manually registered asset whose networks contain the host. */
+        ManualAsset: {
+            /** @description `host`, `network`, `service`, `application` or `other`. */
+            asset_type: string;
+            /** @description Asset row id. */
+            id: string;
+            /** @description Asset name. */
+            name: string;
+        };
         /** @description The authenticated identity. */
         MeResponse: {
             /**
@@ -2805,6 +2916,591 @@ export interface components {
              * @example 2026-12-15T00:00:00.000000Z
              */
             to: string;
+        };
+        /** @description Recent alert summary in a passive host profile. */
+        PassiveAlertSummary: {
+            /** @description Suricata action. */
+            action: string;
+            /**
+             * @description Alert id as a decimal string.
+             * @example 1234567890123456789
+             */
+            alert_id: string;
+            /** @description Application protocol. */
+            app_proto: string;
+            /** @description Destination address. */
+            dest_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dest_port: number;
+            /** @description Sentinel event type. */
+            event_type: string;
+            /** @description Transport protocol. */
+            proto: string;
+            /** @description Raw `rule_source` value. */
+            rule_source: string;
+            /** @description Sensor that recorded the alert. */
+            sensor_id: string;
+            /**
+             * Format: int32
+             * @description Rule severity, 1 = high.
+             */
+            severity: number;
+            /** @description Suricata signature text. */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /**
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
+            /** @description Source address. */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Source port.
+             */
+            src_port: number;
+            /** @description Persistent triage status or `open`. */
+            triage_status: string;
+            /** @description Event time, UTC RFC 3339. */
+            ts: string;
+        };
+        /** @description One aggregated TLS certificate. */
+        PassiveCertificateItem: {
+            /**
+             * Format: int64
+             * @description Matching TLS connections.
+             */
+            connections: number;
+            /** @description Certificate fingerprint. */
+            fingerprint: string;
+            /** @description Earliest connection, UTC RFC 3339. */
+            first_seen: string;
+            /** @description Certificate issuer. */
+            issuer: string;
+            /** @description Latest connection, UTC RFC 3339. */
+            last_seen: string;
+            /** @description Certificate not-after, UTC RFC 3339. */
+            not_after: string;
+            /** @description Certificate not-before, UTC RFC 3339. */
+            not_before: string;
+            /** @description Latest SNI observed with this certificate. */
+            sni: string;
+            /** @description Certificate subject. */
+            subject: string;
+        };
+        /** @description `GET /api/v1/passive/certificates` response. */
+        PassiveCertificateListResponse: {
+            /** @description Certificates ordered by `(last_seen DESC, fingerprint DESC)`. */
+            items: components["schemas"]["PassiveCertificateItem"][];
+            /** @description Cursor for the next page, `null` on the last page. */
+            next_cursor?: string | null;
+            /** @description ClickHouse retention per source table. */
+            retention: components["schemas"]["ProfileRetention"];
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
+        };
+        /** @description One discovered domain. */
+        PassiveDomainItem: {
+            /**
+             * Format: int64
+             * @description DNS queries with this name.
+             */
+            dns_queries: number;
+            /** @description Earliest observation, UTC RFC 3339. */
+            first_seen: string;
+            /**
+             * Format: int64
+             * @description HTTP requests with this hostname.
+             */
+            http_requests: number;
+            /** @description Latest observation, UTC RFC 3339. */
+            last_seen: string;
+            /** @description Domain name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description TLS connections with this SNI.
+             */
+            tls_connections: number;
+        };
+        /** @description `GET /api/v1/passive/domains` response. */
+        PassiveDomainListResponse: {
+            /** @description Domains ordered by `(last_seen DESC, name DESC)`. */
+            items: components["schemas"]["PassiveDomainItem"][];
+            /** @description Cursor for the next page, `null` on the last page. */
+            next_cursor?: string | null;
+            /** @description ClickHouse retention per source table. */
+            retention: components["schemas"]["ProfileRetention"];
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
+        };
+        /** @description One internal host observed in `flows`. */
+        PassiveHost: {
+            /**
+             * Format: int64
+             * @description Flows where the host was the destination (self-loops excluded).
+             */
+            as_destination_flows: number;
+            /**
+             * Format: int64
+             * @description Flows where the host was the source.
+             */
+            as_source_flows: number;
+            /**
+             * Format: int64
+             * @description Total bytes across those flows (both directions).
+             */
+            bytes: number;
+            /** @description Earliest flow time, UTC RFC 3339. */
+            first_seen: string;
+            /**
+             * Format: int64
+             * @description Flows where the host appeared as source or destination; a self-loop
+             *     counts once.
+             */
+            flows: number;
+            /** @description Host address (IPv4 without the `::ffff:` prefix). */
+            ip: string;
+            /** @description Always `true`; only internal hosts are listed. */
+            is_internal: boolean;
+            /** @description Latest flow time, UTC RFC 3339. */
+            last_seen: string;
+            manual_asset?: components["schemas"]["ManualAsset"] | null;
+            /**
+             * Format: int64
+             * @description Total packets across those flows (both directions).
+             */
+            packets: number;
+        };
+        /** @description Alert aggregates for one host. */
+        PassiveHostAlerts: {
+            /** @description Latest behavior alert, UTC RFC 3339, `null` when none. */
+            behavior_last_seen?: string | null;
+            /**
+             * Format: int64
+             * @description Matching alerts with `rule_source = "behavior"`.
+             */
+            behavior_total: number;
+            /** @description Top rule sources (up to 20), excluding empty strings. */
+            by_rule_source: components["schemas"]["PassiveRuleSourceCount"][];
+            /** @description Counts grouped by severity, ascending severity (observed only). */
+            by_severity: components["schemas"]["PassiveSeverityCount"][];
+            /**
+             * @description Counts for all four triage statuses in fixed order
+             *     `open`, `acknowledged`, `closed`, `false_positive`.
+             */
+            by_status: components["schemas"]["PassiveStatusCount"][];
+            /** @description Earliest matching alert, UTC RFC 3339, `null` when none. */
+            first_seen?: string | null;
+            /** @description Latest matching alert, UTC RFC 3339, `null` when none. */
+            last_seen?: string | null;
+            /** @description Newest matching alerts (up to 20). */
+            recent: components["schemas"]["PassiveAlertSummary"][];
+            /** @description True when more than 20 matching alerts exist. */
+            recent_truncated: boolean;
+            /**
+             * @description Top signatures (up to 10) grouped by
+             *     `(signature_id, signature, rule_source)`.
+             */
+            top_signatures: components["schemas"]["PassiveSignatureItem"][];
+            /**
+             * Format: int64
+             * @description All matching alerts.
+             */
+            total: number;
+            /**
+             * @description True when `by_status` is based on the newest 5000 alerts and older
+             *     matching alerts were omitted from that breakdown.
+             */
+            triage_truncated: boolean;
+        };
+        /** @description One domain correlated to a host. */
+        PassiveHostDomain: {
+            /**
+             * Format: int64
+             * @description DNS queries whose answers contain this host.
+             */
+            dns_answers: number;
+            /**
+             * Format: int64
+             * @description DNS queries from this host.
+             */
+            dns_queries: number;
+            /** @description Domain name. */
+            domain: string;
+            /** @description Earliest observation, UTC RFC 3339. */
+            first_seen: string;
+            /**
+             * Format: int64
+             * @description HTTP requests with this hostname.
+             */
+            http_requests: number;
+            /** @description Latest observation, UTC RFC 3339. */
+            last_seen: string;
+            /**
+             * Format: int64
+             * @description TLS connections with this SNI.
+             */
+            tls_connections: number;
+        };
+        /** @description GeoIP summary for one host. */
+        PassiveHostGeo: {
+            /**
+             * Format: int32
+             * @description Autonomous system number, `0` when unknown.
+             */
+            asn: number;
+            /** @description Whether any geo information is available. */
+            available: boolean;
+            /** @description English city name from a city database, or empty. */
+            city: string;
+            /** @description ISO 3166-1 alpha-2 country code, or empty. */
+            country: string;
+            /** @description Organisation, English country name or empty. */
+            org: string;
+            /** @description `geoip`, `alerts` or `none`. */
+            source: string;
+        };
+        /** @description One recent HTTP request involving a host. */
+        PassiveHostHttpSample: {
+            /** @description Destination address. */
+            dest_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dest_port: number;
+            /** @description Host header. */
+            hostname: string;
+            /** @description HTTP method. */
+            method: string;
+            /** @description Source address. */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Response status code.
+             */
+            status: number;
+            /** @description Event time, UTC RFC 3339. */
+            ts: string;
+            /** @description Request URI/path. */
+            uri: string;
+        };
+        /** @description Host identity block of the passive host profile. */
+        PassiveHostIdentity: {
+            /**
+             * @description Earliest event across flows, alerts, DNS, HTTP and TLS; `null` when the
+             *     host has no event in the window.
+             */
+            first_seen?: string | null;
+            /** @description Host address (IPv4 without the `::ffff:` prefix). */
+            ip: string;
+            /** @description Whether the address is internal per Sentinel's address classification. */
+            is_internal: boolean;
+            /**
+             * @description Latest event across flows, alerts, DNS, HTTP and TLS; `null` when the
+             *     host has no event in the window.
+             */
+            last_seen?: string | null;
+            manual_asset?: components["schemas"]["ManualAsset"] | null;
+        };
+        /** @description `GET /api/v1/passive/hosts` response. */
+        PassiveHostListResponse: {
+            /** @description Hosts ordered by `(last_seen DESC, ip DESC)`. */
+            items: components["schemas"]["PassiveHost"][];
+            /** @description Cursor for the next page, `null` on the last page. */
+            next_cursor?: string | null;
+            /** @description ClickHouse retention per source table. */
+            retention: components["schemas"]["ProfileRetention"];
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
+        };
+        /** @description `GET /api/v1/passive/hosts/{ip}/profile` response. */
+        PassiveHostProfile: {
+            /** @description Alert aggregates. */
+            alerts: components["schemas"]["PassiveHostAlerts"];
+            /** @description Domains ordered by `(last_seen DESC, domain ASC)`, up to 50. */
+            domains: components["schemas"]["PassiveHostDomain"][];
+            /** @description True when more than 50 domains exist. */
+            domains_truncated: boolean;
+            /** @description GeoIP summary. */
+            geo: components["schemas"]["PassiveHostGeo"];
+            /** @description Host identity and manual asset reference. */
+            host: components["schemas"]["PassiveHostIdentity"];
+            /** @description Newest HTTP samples (up to 20). */
+            http_samples: components["schemas"]["PassiveHostHttpSample"][];
+            /** @description True when more than 20 HTTP samples exist. */
+            http_samples_truncated: boolean;
+            /** @description ClickHouse retention per source table. */
+            retention: components["schemas"]["ProfileRetention"];
+            /**
+             * @description Services ordered by
+             *     `(flows DESC, port ASC, proto ASC, app_proto ASC, role ASC)`, up to 50.
+             */
+            services: components["schemas"]["PassiveHostService"][];
+            /** @description True when more than 50 services exist. */
+            services_truncated: boolean;
+            /**
+             * @description TLS groups ordered by
+             *     `(connections DESC, sni ASC, fingerprint ASC, ja3 ASC, ja4 ASC)`, up to 20.
+             */
+            tls: components["schemas"]["PassiveHostTls"][];
+            /** @description True when more than 20 TLS groups exist. */
+            tls_truncated: boolean;
+            /** @description Flow totals. */
+            traffic: components["schemas"]["PassiveHostTraffic"];
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
+        };
+        /** @description One service (destination port/protocol group) of a host. */
+        PassiveHostService: {
+            /** @description Application protocol. */
+            app_proto: string;
+            /**
+             * Format: int64
+             * @description Bytes across matching flows.
+             */
+            bytes: number;
+            /** @description Earliest matching flow, UTC RFC 3339. */
+            first_seen: string;
+            /**
+             * Format: int64
+             * @description Matching flows.
+             */
+            flows: number;
+            /** @description Latest matching flow, UTC RFC 3339. */
+            last_seen: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            port: number;
+            /** @description Transport protocol. */
+            proto: string;
+            /** @description `source` when the host initiated the flow, otherwise `destination`. */
+            role: string;
+        };
+        /** @description One TLS fingerprint group of a host. */
+        PassiveHostTls: {
+            /**
+             * Format: int64
+             * @description Matching TLS connections.
+             */
+            connections: number;
+            /** @description Certificate fingerprint. */
+            fingerprint: string;
+            /** @description Earliest connection, UTC RFC 3339. */
+            first_seen: string;
+            /** @description Certificate issuer. */
+            issuer: string;
+            /** @description Client JA3. */
+            ja3: string;
+            /** @description JA4 fingerprint. */
+            ja4: string;
+            /** @description Latest connection, UTC RFC 3339. */
+            last_seen: string;
+            /** @description Certificate not-after, UTC RFC 3339. */
+            not_after: string;
+            /** @description Certificate not-before, UTC RFC 3339. */
+            not_before: string;
+            /** @description Server Name Indication. */
+            sni: string;
+            /** @description Certificate subject. */
+            subject: string;
+            /** @description TLS version. */
+            tls_version: string;
+        };
+        /** @description Flow totals for one host. */
+        PassiveHostTraffic: {
+            /**
+             * Format: int64
+             * @description Flows where the host was the destination, excluding self-loops;
+             *     `as_source_flows + as_destination_flows == flows`.
+             */
+            as_destination_flows: number;
+            /**
+             * Format: int64
+             * @description Flows where the host was the source.
+             */
+            as_source_flows: number;
+            /**
+             * Format: int64
+             * @description Total bytes (server + client).
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Bytes sent by each flow's destination.
+             */
+            bytes_toclient: number;
+            /**
+             * Format: int64
+             * @description Bytes sent by each flow's source.
+             */
+            bytes_toserver: number;
+            /**
+             * Format: int64
+             * @description Flows where the host is source or destination.
+             */
+            flows: number;
+            /**
+             * Format: int64
+             * @description Total packets (server + client).
+             */
+            packets: number;
+            /**
+             * Format: int64
+             * @description Packets sent by each flow's destination.
+             */
+            packets_toclient: number;
+            /**
+             * Format: int64
+             * @description Packets sent by each flow's source.
+             */
+            packets_toserver: number;
+        };
+        /** @description One rule source bucket of host alerts. */
+        PassiveRuleSourceCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts.
+             */
+            count: number;
+            /** @description Latest matching alert, UTC RFC 3339. */
+            last_seen: string;
+            /** @description Raw `rule_source` value (e.g. `behavior`, `abuse.ch/threatfox`). */
+            rule_source: string;
+        };
+        /** @description One aggregated observed service (destination port/protocol group). */
+        PassiveServiceItem: {
+            /** @description Application protocol. */
+            app_proto: string;
+            /**
+             * Format: int64
+             * @description Bytes across matching flows.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Distinct destination addresses (`uniqExact(dest_ip)`).
+             */
+            destinations: number;
+            /** @description Earliest flow, UTC RFC 3339. */
+            first_seen: string;
+            /**
+             * Format: int64
+             * @description Matching flows.
+             */
+            flows: number;
+            /** @description Latest flow, UTC RFC 3339. */
+            last_seen: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            port: number;
+            /** @description Transport protocol. */
+            proto: string;
+        };
+        /** @description `GET /api/v1/passive/services` response. */
+        PassiveServiceListResponse: {
+            /** @description Services ordered by `(flows DESC, port ASC, proto ASC, app_proto ASC)`. */
+            items: components["schemas"]["PassiveServiceItem"][];
+            /** @description ClickHouse retention per source table. */
+            retention: components["schemas"]["ProfileRetention"];
+            /** @description True when more services exist beyond the requested limit. */
+            truncated: boolean;
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
+        };
+        /** @description One severity bucket of host alerts. */
+        PassiveSeverityCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts.
+             */
+            count: number;
+            /**
+             * Format: int32
+             * @description Suricata severity (1 = high).
+             */
+            severity: number;
+        };
+        /** @description One top signature of host alerts. */
+        PassiveSignatureItem: {
+            /**
+             * Format: int64
+             * @description Matching alerts.
+             */
+            count: number;
+            /** @description Latest matching alert, UTC RFC 3339. */
+            last_seen: string;
+            /** @description Raw `rule_source` value. */
+            rule_source: string;
+            /** @description Signature text. */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /**
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
+             * @example ET Web 应用 Apache Log4j 远程代码执行尝试
+             */
+            signature_zh?: string | null;
+        };
+        /** @description One triage status bucket of host alerts. */
+        PassiveStatusCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts with this status.
+             */
+            count: number;
+            /** @description `open`, `acknowledged`, `closed` or `false_positive`. */
+            status: string;
+        };
+        /** @description One aggregated HTTP URL. */
+        PassiveUrlItem: {
+            /** @description Earliest request, UTC RFC 3339. */
+            first_seen: string;
+            /** @description Hostname. */
+            host: string;
+            /** @description Latest request, UTC RFC 3339. */
+            last_seen: string;
+            /** @description Latest method observed for this host/URI. */
+            method: string;
+            /**
+             * Format: int64
+             * @description Matching requests.
+             */
+            requests: number;
+            /**
+             * Format: int32
+             * @description Latest response status observed for this host/URI.
+             */
+            status: number;
+            /** @description Request URI/path. */
+            uri: string;
+        };
+        /** @description `GET /api/v1/passive/urls` response. */
+        PassiveUrlListResponse: {
+            /** @description URLs ordered by `(last_seen DESC, host DESC, uri DESC)`. */
+            items: components["schemas"]["PassiveUrlItem"][];
+            /** @description Cursor for the next page, `null` on the last page. */
+            next_cursor?: string | null;
+            /** @description ClickHouse retention per source table. */
+            retention: components["schemas"]["ProfileRetention"];
+            /** @description Effective time window. */
+            window: components["schemas"]["AssetProfileWindow"];
         };
         /** @description One `pcap` row. */
         PcapItem: {
@@ -7677,6 +8373,483 @@ export interface operations {
                 };
             };
             /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_certificates: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-30 (default 7); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339; requires to */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; requires from */
+                to?: string;
+                /** @description Exact sensor id filter (at most 128 characters) */
+                sensor_id?: string;
+                /** @description Page size, 1-200 (default 50) */
+                limit?: number;
+                /** @description Opaque next_cursor from the previous page */
+                cursor?: string;
+                /** @description Case-insensitive substring match on fingerprint, subject, issuer or sni (at most 128 characters) */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Certificates ordered by (last_seen DESC, fingerprint DESC) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PassiveCertificateListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_domains: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-30 (default 7); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339; requires to */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; requires from */
+                to?: string;
+                /** @description Exact sensor id filter (at most 128 characters) */
+                sensor_id?: string;
+                /** @description Page size, 1-200 (default 50) */
+                limit?: number;
+                /** @description Opaque next_cursor from the previous page */
+                cursor?: string;
+                /** @description Case-insensitive substring match on the domain (at most 128 characters) */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Domains ordered by (last_seen DESC, name DESC) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PassiveDomainListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_hosts: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-30 (default 7); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339; requires to */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; requires from */
+                to?: string;
+                /** @description Exact sensor id filter (at most 128 characters) */
+                sensor_id?: string;
+                /** @description Page size, 1-200 (default 50) */
+                limit?: number;
+                /** @description Opaque next_cursor from the previous page */
+                cursor?: string;
+                /** @description Case-insensitive substring match on the rendered IP (IPv4 dotted without the ::ffff: prefix, at most 128 characters) */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Internal hosts ordered by (last_seen DESC, ip DESC) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PassiveHostListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_host_profile: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-90 (default 7); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339; requires to */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; requires from */
+                to?: string;
+                /** @description Exact sensor id filter (at most 128 characters) */
+                sensor_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Host IPv4 or IPv6 address */
+                ip: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Passive host profile; table retention is returned in `retention` (alerts 180d, flows 14d, dns/tls/http 90d) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PassiveHostProfile"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_services: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-30 (default 7); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339; requires to */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; requires from */
+                to?: string;
+                /** @description Exact sensor id filter (at most 128 characters) */
+                sensor_id?: string;
+                /** @description Page size, 1-200 (default 50) */
+                limit?: number;
+                /** @description Exact destination port filter, 0-65535 */
+                port?: number;
+                /** @description Case-insensitive substring match on proto or app_proto (at most 128 characters) */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Services ordered by (flows DESC, port ASC, proto ASC, app_proto ASC) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PassiveServiceListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_urls: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-30 (default 7); cannot be combined with from/to */
+                days?: number;
+                /** @description Inclusive lower bound, RFC 3339; requires to */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; requires from */
+                to?: string;
+                /** @description Exact sensor id filter (at most 128 characters) */
+                sensor_id?: string;
+                /** @description Page size, 1-200 (default 50) */
+                limit?: number;
+                /** @description Opaque next_cursor from the previous page */
+                cursor?: string;
+                /** @description Case-insensitive substring match on host or uri (at most 128 characters) */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description URLs ordered by (last_seen DESC, host DESC, uri DESC) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PassiveUrlListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse query failed */
             500: {
                 headers: {
                     [name: string]: unknown;

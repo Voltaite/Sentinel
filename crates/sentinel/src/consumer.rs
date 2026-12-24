@@ -47,7 +47,7 @@ use tokio::time::{Duration, sleep};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::enrich::{self, Enricher};
+use crate::enrich::{self, Enricher, GeoIpStore};
 use crate::ingest::{self, TableRow};
 use crate::telemetry::{CaptureCounters, Telemetry};
 
@@ -64,9 +64,10 @@ pub async fn run(
     config: Arc<Config>,
     sender: mpsc::Sender<TableRow>,
     telemetry: Arc<Telemetry>,
+    geoip: Arc<GeoIpStore>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let enricher = Enricher::load(&config).await;
+    let enricher = Enricher::load_with_geoip(&config, geoip).await;
     let refresher = tokio::spawn(enrich::refresh_loop(
         Arc::clone(&enricher),
         shutdown.clone(),

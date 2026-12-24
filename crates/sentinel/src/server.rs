@@ -113,6 +113,8 @@ pub struct AppState {
     pub labels: Arc<crate::labels::SignatureLabels>,
     /// Administrative service restart/reload operations and helper client.
     pub control: ServiceControl,
+    /// GeoIP databases shared with the consumer and passive asset API.
+    pub geoip: Option<Arc<crate::enrich::GeoIpStore>>,
 }
 
 /// Static file origin, decided once at startup.
@@ -339,6 +341,7 @@ pub async fn serve(config: Config) -> Result<()> {
         }
     };
     let config = Arc::new(effective_config);
+    let geoip = crate::enrich::GeoIpStore::load(Some(auth.pool().clone()), &config.geoip).await;
     let store = Arc::new(
         ClickHouseStore::connect(&config.storage.clickhouse)
             .await
@@ -442,6 +445,7 @@ pub async fn serve(config: Config) -> Result<()> {
         Arc::clone(&config),
         sender,
         Arc::clone(&telemetry),
+        Arc::clone(&geoip),
         stop_rx.clone(),
     ));
     let mut writer = tokio::spawn(
@@ -461,6 +465,7 @@ pub async fn serve(config: Config) -> Result<()> {
             Arc::clone(&config),
             Arc::clone(&store),
             auth.pool().clone(),
+            Arc::clone(&geoip),
             behavior_sender,
             stop_rx.clone(),
         )))
@@ -503,6 +508,7 @@ pub async fn serve(config: Config) -> Result<()> {
         settings: Arc::clone(&settings_runtime),
         labels,
         control,
+        geoip: Some(geoip),
     };
 
     if config.auth.require_auth {

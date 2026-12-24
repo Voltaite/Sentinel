@@ -320,6 +320,7 @@ async fn build_test_app(
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control,
+        geoip: None,
     });
     TestApp {
         app,

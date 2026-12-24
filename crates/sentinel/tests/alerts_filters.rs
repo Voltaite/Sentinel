@@ -84,6 +84,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     })
 }
 
@@ -353,6 +354,7 @@ async fn flow_ids_are_strings_and_new_filters_push_down() {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     let viewer = login(&app, "viewer1").await;
 
@@ -733,6 +735,7 @@ async fn alert_list_enriches_triage_status_and_occurrence_counts() {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     let viewer = login(&app, "viewer1").await;
     let analyst = login(&app, "analyst1").await;
@@ -1048,6 +1051,7 @@ async fn alert_list_limit_500_fits_clickhouse_limits() {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     let viewer = login(&app, "viewer1").await;
 
@@ -1144,6 +1148,7 @@ async fn flowless_alerts_do_not_pollute_related_timeline_or_export() {
         settings,
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
+        geoip: None,
     });
     let viewer = login(&app, "viewer1").await;
     let analyst = login(&app, "analyst1").await;

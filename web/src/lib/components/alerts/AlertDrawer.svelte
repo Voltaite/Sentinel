@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
+	import { resolve } from '$app/paths';
 
 	import {
 		createSuppression,
@@ -63,6 +64,7 @@
 	} from '$lib/alerts/format';
 	import { parseBehaviorEvidence } from '$lib/alerts/behavior';
 	import { formatAsn, formatCountryLabel } from '$lib/alerts/geo';
+	import { passiveHostProfileHref } from '$lib/assets/passive';
 	import { criticalityMeta } from '$lib/assets/model';
 	import {
 		RELATED_GROUP_LIMIT,
@@ -108,6 +110,7 @@
 		onTriage
 	}: Props = $props();
 
+	const assetsPath = resolve('/assets');
 	let alive = false;
 
 	// --- detail / related / timeline / pcap ---------------------------------
@@ -967,6 +970,16 @@
 									{formatAsn(detail.src_asn)}
 								</span>
 							</span>
+							<!-- eslint-disable svelte/no-navigation-without-resolve -->
+							<a
+								class="btn btn-sm btn-secondary mt-1.5"
+								data-testid="alert-src-ip-profile"
+								href={passiveHostProfileHref(detail.src_ip, 7, assetsPath)}
+								title="在被动发现中查看来源 IP 的主机画像"
+							>
+								查看 IP 画像
+							</a>
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
 						</dd>
 					</div>
 					<div class="min-w-0" data-testid="alert-geo-dst">
@@ -984,6 +997,16 @@
 									{formatAsn(detail.dst_asn)}
 								</span>
 							</span>
+							<!-- eslint-disable svelte/no-navigation-without-resolve -->
+							<a
+								class="btn btn-sm btn-secondary mt-1.5"
+								data-testid="alert-dst-ip-profile"
+								href={passiveHostProfileHref(detail.dest_ip, 7, assetsPath)}
+								title="在被动发现中查看目的 IP 的主机画像"
+							>
+								查看 IP 画像
+							</a>
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
 						</dd>
 					</div>
 				</dl>

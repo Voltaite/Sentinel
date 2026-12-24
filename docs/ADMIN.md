@@ -279,6 +279,10 @@ sudo sentinel --config /etc/sentinel/sentinel.toml geoip reload
 
 把 `.mmdb` 放入 `geoip.dir`（默认 `/var/lib/sentinel/geoip`）后执行 `geoip reload`
 （或重启 `serve`）。数据库过期超过 `geoip.warning_days`（默认 45 天）会告警。
+`sentinel serve` 在绑定监听前加载一次单个共享 `GeoIpStore`，供事件富化、行为检测与
+被动资产画像 API 共用（不再各自加载）；`geoip reload` 与 15 秒文件变化检测仍对共享库
+生效。GeoIP 目录较大时启动会稍慢。城市名来自本地城市库，只在主机画像查询响应中返回，
+告警表只保存国家/ASN/组织，不保存城市。
 
 ### 2.4 签名中文映射与标签维护
 
@@ -786,6 +790,35 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 - 查询/模型上限与状态表逐条 upsert、误报与长尾限制见 `docs/KNOWN_ISSUES.md` §4.11
   与 `CONTEXT.md` 文末行为检测小节；告警详情证据展示见 `docs/USER.md` §2.3。
 
+### 2.9 被动资产测绘与设备画像（只读）
+
+被动发现与主机画像是只读查询功能，本次**不新增配置项、不新增表/迁移**，手工资产
+维护方式不变；不新增探针、不做主动扫描，也不会把观测数据自动写入资产表。
+
+- **数据与权限**：`/api/v1/passive/hosts`、`/hosts/{ip}/profile`、`/domains`、
+  `/urls`、`/certificates`、`/services` 均为 GET，走现有认证与 RBAC（viewer 可读）；
+  在查询时实时聚合既有事件表与告警数据，并只读关联 SQLite 资产表与处置状态。
+- **资源边界与降级**：列表窗口默认 7 天、最大 30 天；主机画像窗口默认 7 天、最大
+  90 天；列表 `limit` 默认 50、最大 200（服务列表单页并带截断标记）。每条数据存储
+  查询带服务端 `max_execution_time`（由数据存储操作超时配置
+  `operation_timeout_ms` 换算，1–8 秒封顶）、`max_threads = 2`、`max_result_rows = 10000`；画像请求外层
+  总超时取该操作超时，每次请求最多 4 条数据存储查询并发在途。查询
+  超时或数据存储不可用时接口返回 503（固定错误码 `unavailable` 的文案），
+  不会挂起请求；窗口过大、并发较高或数据存储较慢时可能 503，可通过缩小时间窗口
+  （建议先用默认 7 天，列表最大 30 天、画像最大 90 天）后重试。画像存在固定截断
+  上限（服务/域名 50、HTTP/TLS 20、规则来源 20、签名 10、最近告警 20；处置状态按
+  最新 5000 条告警采样），响应带对应截断标记并在界面提示。数据保留期由原始表决定
+  （告警 180 天、流记录 14 天、DNS/TLS/HTTP 90 天），超出保留期的数据不可查。
+- **GeoIP 共享加载**：`serve` 在绑定监听前加载一次单个共享 `GeoIpStore`，consumer、
+  行为检测与被动画像 API 共用（已消除行为检测重复加载）。GeoIP 目录较大时启动会
+  稍慢；`geoip reload` 与 15 秒文件刷新仍生效。画像优先读共享库（国家/城市/ASN/
+  组织），城市名只用于画像查询响应，告警表只存国家/ASN/组织；未命中时回退窗口内
+  告警已存地理字段（无城市），仍无则返回 `source=none`/`available=false` 并在界面
+  明确提示。GeoIP 库文件缺失或损坏时降级为空，不阻塞启动。
+- **已知限制**：实时聚合无持久化聚合表/缓存、截断与采样口径、DNS 应答字符串匹配、
+  原始观测字段按数据原样展示（不做品牌脱敏）等见 `docs/KNOWN_ISSUES.md` §4.12；
+  用户操作说明见 `docs/USER.md` §5.2。
+
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
@@ -1129,6 +1162,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 |---|---|
 | ClickHouse 不可用 | 服务仍运行并把批次写 spool；`/health` 503、`/sensor`/`sensor status` 报 `clickhouse_unavailable`。修好 ClickHouse 后自动重放，检查 spool 清零与告警唯一计数。 |
 | 磁盘高水位/满 | `sensor status` 报 `disk_high`，`doctor` 磁盘 fail；清理旧 PCAP/备份或扩容，确认 spool/提取恢复。 |
+| 被动发现/主机画像返回 503 | 查询超时或数据存储不可用；缩小时间窗口（默认 7 天，列表 ≤30 天、画像 ≤90 天）、降低并发后重试，并检查数据存储健康/延迟；不会写入或影响手工资产。 |
 | spool 积压 | 看 `/sensor` 的 spool 文件/字节/backpressure 与 `clickhouse_healthy`；检查 CH 连接/凭据/写入延迟，不要手工删除未重放 spool。 |
 | Suricata 重启/EVE 断开 | `eve_connected` 变 false 后 consumer 会重建监听；恢复后看 `last_event_at` 与 `events_total` 是否前进。 |
 | 坏规则候选 | 更新失败会保留上一 `current` 并记录 `last_update.status=failed`；`sensor status` 报 `rule_reload_failed`，修复源后用 `rules update` 恢复或 `rules rollback`。 |

@@ -4121,6 +4121,915 @@
         ]
       }
     },
+    "/api/v1/passive/certificates": {
+      "get": {
+        "tags": [
+          "passive"
+        ],
+        "summary": "TLS certificates (`fingerprint != ''`) aggregated in the window.",
+        "operationId": "list_certificates",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-30 (default 7); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 30,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; requires to",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; requires from",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Exact sensor id filter (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-200 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque next_cursor from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring match on fingerprint, subject, issuer or sni (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Certificates ordered by (last_seen DESC, fingerprint DESC)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PassiveCertificateListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/passive/domains": {
+      "get": {
+        "tags": [
+          "passive"
+        ],
+        "summary": "Domains observed in DNS queries, HTTP host headers and TLS SNI.",
+        "operationId": "list_domains",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-30 (default 7); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 30,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; requires to",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; requires from",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Exact sensor id filter (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-200 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque next_cursor from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring match on the domain (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Domains ordered by (last_seen DESC, name DESC)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PassiveDomainListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/passive/hosts": {
+      "get": {
+        "tags": [
+          "passive"
+        ],
+        "summary": "Internal hosts observed in `flows` within a bounded window.",
+        "operationId": "list_hosts",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-30 (default 7); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 30,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; requires to",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; requires from",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Exact sensor id filter (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-200 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque next_cursor from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring match on the rendered IP (IPv4 dotted without the ::ffff: prefix, at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Internal hosts ordered by (last_seen DESC, ip DESC)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PassiveHostListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/passive/hosts/{ip}/profile": {
+      "get": {
+        "tags": [
+          "passive"
+        ],
+        "summary": "Host profile aggregated from flows, DNS, HTTP, TLS and alerts.",
+        "operationId": "get_host_profile",
+        "parameters": [
+          {
+            "name": "ip",
+            "in": "path",
+            "description": "Host IPv4 or IPv6 address",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-90 (default 7); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 90,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; requires to",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; requires from",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Exact sensor id filter (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Passive host profile; table retention is returned in `retention` (alerts 180d, flows 14d, dns/tls/http 90d)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PassiveHostProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse or SQLite query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/passive/services": {
+      "get": {
+        "tags": [
+          "passive"
+        ],
+        "summary": "Observed services aggregated by `(dest_port, proto, app_proto)`.",
+        "operationId": "list_services",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-30 (default 7); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 30,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; requires to",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; requires from",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Exact sensor id filter (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-200 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "port",
+            "in": "query",
+            "description": "Exact destination port filter, 0-65535",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring match on proto or app_proto (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Services ordered by (flows DESC, port ASC, proto ASC, app_proto ASC)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PassiveServiceListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/passive/urls": {
+      "get": {
+        "tags": [
+          "passive"
+        ],
+        "summary": "HTTP host/URI pairs aggregated in the window.",
+        "operationId": "list_urls",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "Window length in days, 1-30 (default 7); cannot be combined with from/to",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 30,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive lower bound, RFC 3339; requires to",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive upper bound, RFC 3339; requires from",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Exact sensor id filter (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1-200 (default 50)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque next_cursor from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive substring match on host or uri (at most 128 characters)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "URLs ordered by (last_seen DESC, host DESC, uri DESC)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PassiveUrlListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/pcap": {
       "get": {
         "tags": [
@@ -9819,6 +10728,29 @@
           }
         }
       },
+      "ManualAsset": {
+        "type": "object",
+        "description": "Reference to a manually registered asset whose networks contain the host.",
+        "required": [
+          "id",
+          "name",
+          "asset_type"
+        ],
+        "properties": {
+          "asset_type": {
+            "type": "string",
+            "description": "`host`, `network`, `service`, `application` or `other`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Asset row id."
+          },
+          "name": {
+            "type": "string",
+            "description": "Asset name."
+          }
+        }
+      },
       "MeResponse": {
         "type": "object",
         "description": "The authenticated identity.",
@@ -10146,6 +11078,1226 @@
             "type": "string",
             "description": "Exclusive upper bound (request time).",
             "example": "2026-12-15T00:00:00.000000Z"
+          }
+        }
+      },
+      "PassiveAlertSummary": {
+        "type": "object",
+        "description": "Recent alert summary in a passive host profile.",
+        "required": [
+          "alert_id",
+          "ts",
+          "sensor_id",
+          "signature_id",
+          "signature",
+          "rule_source",
+          "severity",
+          "event_type",
+          "src_ip",
+          "src_port",
+          "dest_ip",
+          "dest_port",
+          "proto",
+          "app_proto",
+          "action",
+          "triage_status"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Suricata action."
+          },
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as a decimal string.",
+            "example": "1234567890123456789"
+          },
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "event_type": {
+            "type": "string",
+            "description": "Sentinel event type."
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "rule_source": {
+            "type": "string",
+            "description": "Raw `rule_source` value."
+          },
+          "sensor_id": {
+            "type": "string",
+            "description": "Sensor that recorded the alert."
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rule severity, 1 = high.",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "description": "Suricata signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address."
+          },
+          "src_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Source port.",
+            "minimum": 0
+          },
+          "triage_status": {
+            "type": "string",
+            "description": "Persistent triage status or `open`."
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC RFC 3339."
+          }
+        }
+      },
+      "PassiveCertificateItem": {
+        "type": "object",
+        "description": "One aggregated TLS certificate.",
+        "required": [
+          "fingerprint",
+          "subject",
+          "issuer",
+          "not_before",
+          "not_after",
+          "sni",
+          "connections",
+          "first_seen",
+          "last_seen"
+        ],
+        "properties": {
+          "connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching TLS connections.",
+            "minimum": 0
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "Certificate fingerprint."
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest connection, UTC RFC 3339."
+          },
+          "issuer": {
+            "type": "string",
+            "description": "Certificate issuer."
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest connection, UTC RFC 3339."
+          },
+          "not_after": {
+            "type": "string",
+            "description": "Certificate not-after, UTC RFC 3339."
+          },
+          "not_before": {
+            "type": "string",
+            "description": "Certificate not-before, UTC RFC 3339."
+          },
+          "sni": {
+            "type": "string",
+            "description": "Latest SNI observed with this certificate."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Certificate subject."
+          }
+        }
+      },
+      "PassiveCertificateListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/passive/certificates` response.",
+        "required": [
+          "items",
+          "window",
+          "retention"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveCertificateItem"
+            },
+            "description": "Certificates ordered by `(last_seen DESC, fingerprint DESC)`."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page, `null` on the last page."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source table."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
+          }
+        }
+      },
+      "PassiveDomainItem": {
+        "type": "object",
+        "description": "One discovered domain.",
+        "required": [
+          "name",
+          "first_seen",
+          "last_seen",
+          "dns_queries",
+          "http_requests",
+          "tls_connections"
+        ],
+        "properties": {
+          "dns_queries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "DNS queries with this name.",
+            "minimum": 0
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest observation, UTC RFC 3339."
+          },
+          "http_requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "HTTP requests with this hostname.",
+            "minimum": 0
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest observation, UTC RFC 3339."
+          },
+          "name": {
+            "type": "string",
+            "description": "Domain name."
+          },
+          "tls_connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "TLS connections with this SNI.",
+            "minimum": 0
+          }
+        }
+      },
+      "PassiveDomainListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/passive/domains` response.",
+        "required": [
+          "items",
+          "window",
+          "retention"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveDomainItem"
+            },
+            "description": "Domains ordered by `(last_seen DESC, name DESC)`."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page, `null` on the last page."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source table."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
+          }
+        }
+      },
+      "PassiveHost": {
+        "type": "object",
+        "description": "One internal host observed in `flows`.",
+        "required": [
+          "ip",
+          "is_internal",
+          "first_seen",
+          "last_seen",
+          "flows",
+          "bytes",
+          "packets",
+          "as_source_flows",
+          "as_destination_flows"
+        ],
+        "properties": {
+          "as_destination_flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows where the host was the destination (self-loops excluded).",
+            "minimum": 0
+          },
+          "as_source_flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows where the host was the source.",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total bytes across those flows (both directions).",
+            "minimum": 0
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest flow time, UTC RFC 3339."
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows where the host appeared as source or destination; a self-loop\ncounts once.",
+            "minimum": 0
+          },
+          "ip": {
+            "type": "string",
+            "description": "Host address (IPv4 without the `::ffff:` prefix)."
+          },
+          "is_internal": {
+            "type": "boolean",
+            "description": "Always `true`; only internal hosts are listed."
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest flow time, UTC RFC 3339."
+          },
+          "manual_asset": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ManualAsset",
+                "description": "Manually registered asset containing this IP, when one matches."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total packets across those flows (both directions).",
+            "minimum": 0
+          }
+        }
+      },
+      "PassiveHostAlerts": {
+        "type": "object",
+        "description": "Alert aggregates for one host.",
+        "required": [
+          "total",
+          "behavior_total",
+          "by_severity",
+          "by_status",
+          "triage_truncated",
+          "by_rule_source",
+          "top_signatures",
+          "recent",
+          "recent_truncated"
+        ],
+        "properties": {
+          "behavior_last_seen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Latest behavior alert, UTC RFC 3339, `null` when none."
+          },
+          "behavior_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts with `rule_source = \"behavior\"`.",
+            "minimum": 0
+          },
+          "by_rule_source": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveRuleSourceCount"
+            },
+            "description": "Top rule sources (up to 20), excluding empty strings."
+          },
+          "by_severity": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveSeverityCount"
+            },
+            "description": "Counts grouped by severity, ascending severity (observed only)."
+          },
+          "by_status": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveStatusCount"
+            },
+            "description": "Counts for all four triage statuses in fixed order\n`open`, `acknowledged`, `closed`, `false_positive`."
+          },
+          "first_seen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Earliest matching alert, UTC RFC 3339, `null` when none."
+          },
+          "last_seen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Latest matching alert, UTC RFC 3339, `null` when none."
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveAlertSummary"
+            },
+            "description": "Newest matching alerts (up to 20)."
+          },
+          "recent_truncated": {
+            "type": "boolean",
+            "description": "True when more than 20 matching alerts exist."
+          },
+          "top_signatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveSignatureItem"
+            },
+            "description": "Top signatures (up to 10) grouped by\n`(signature_id, signature, rule_source)`."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "All matching alerts.",
+            "minimum": 0
+          },
+          "triage_truncated": {
+            "type": "boolean",
+            "description": "True when `by_status` is based on the newest 5000 alerts and older\nmatching alerts were omitted from that breakdown."
+          }
+        }
+      },
+      "PassiveHostDomain": {
+        "type": "object",
+        "description": "One domain correlated to a host.",
+        "required": [
+          "domain",
+          "dns_queries",
+          "dns_answers",
+          "http_requests",
+          "tls_connections",
+          "first_seen",
+          "last_seen"
+        ],
+        "properties": {
+          "dns_answers": {
+            "type": "integer",
+            "format": "int64",
+            "description": "DNS queries whose answers contain this host.",
+            "minimum": 0
+          },
+          "dns_queries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "DNS queries from this host.",
+            "minimum": 0
+          },
+          "domain": {
+            "type": "string",
+            "description": "Domain name."
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest observation, UTC RFC 3339."
+          },
+          "http_requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "HTTP requests with this hostname.",
+            "minimum": 0
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest observation, UTC RFC 3339."
+          },
+          "tls_connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "TLS connections with this SNI.",
+            "minimum": 0
+          }
+        }
+      },
+      "PassiveHostGeo": {
+        "type": "object",
+        "description": "GeoIP summary for one host.",
+        "required": [
+          "country",
+          "city",
+          "asn",
+          "org",
+          "source",
+          "available"
+        ],
+        "properties": {
+          "asn": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Autonomous system number, `0` when unknown.",
+            "minimum": 0
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Whether any geo information is available."
+          },
+          "city": {
+            "type": "string",
+            "description": "English city name from a city database, or empty."
+          },
+          "country": {
+            "type": "string",
+            "description": "ISO 3166-1 alpha-2 country code, or empty."
+          },
+          "org": {
+            "type": "string",
+            "description": "Organisation, English country name or empty."
+          },
+          "source": {
+            "type": "string",
+            "description": "`geoip`, `alerts` or `none`."
+          }
+        }
+      },
+      "PassiveHostHttpSample": {
+        "type": "object",
+        "description": "One recent HTTP request involving a host.",
+        "required": [
+          "ts",
+          "method",
+          "hostname",
+          "uri",
+          "status",
+          "src_ip",
+          "dest_ip",
+          "dest_port"
+        ],
+        "properties": {
+          "dest_ip": {
+            "type": "string",
+            "description": "Destination address."
+          },
+          "dest_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host header."
+          },
+          "method": {
+            "type": "string",
+            "description": "HTTP method."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source address."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Response status code.",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "description": "Event time, UTC RFC 3339."
+          },
+          "uri": {
+            "type": "string",
+            "description": "Request URI/path."
+          }
+        }
+      },
+      "PassiveHostIdentity": {
+        "type": "object",
+        "description": "Host identity block of the passive host profile.",
+        "required": [
+          "ip",
+          "is_internal"
+        ],
+        "properties": {
+          "first_seen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Earliest event across flows, alerts, DNS, HTTP and TLS; `null` when the\nhost has no event in the window."
+          },
+          "ip": {
+            "type": "string",
+            "description": "Host address (IPv4 without the `::ffff:` prefix)."
+          },
+          "is_internal": {
+            "type": "boolean",
+            "description": "Whether the address is internal per Sentinel's address classification."
+          },
+          "last_seen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Latest event across flows, alerts, DNS, HTTP and TLS; `null` when the\nhost has no event in the window."
+          },
+          "manual_asset": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ManualAsset",
+                "description": "Manually registered asset containing this IP, when one matches."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "PassiveHostListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/passive/hosts` response.",
+        "required": [
+          "items",
+          "window",
+          "retention"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveHost"
+            },
+            "description": "Hosts ordered by `(last_seen DESC, ip DESC)`."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page, `null` on the last page."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source table."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
+          }
+        }
+      },
+      "PassiveHostProfile": {
+        "type": "object",
+        "description": "`GET /api/v1/passive/hosts/{ip}/profile` response.",
+        "required": [
+          "host",
+          "window",
+          "retention",
+          "traffic",
+          "geo",
+          "services",
+          "services_truncated",
+          "domains",
+          "domains_truncated",
+          "http_samples",
+          "http_samples_truncated",
+          "tls",
+          "tls_truncated",
+          "alerts"
+        ],
+        "properties": {
+          "alerts": {
+            "$ref": "#/components/schemas/PassiveHostAlerts",
+            "description": "Alert aggregates."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveHostDomain"
+            },
+            "description": "Domains ordered by `(last_seen DESC, domain ASC)`, up to 50."
+          },
+          "domains_truncated": {
+            "type": "boolean",
+            "description": "True when more than 50 domains exist."
+          },
+          "geo": {
+            "$ref": "#/components/schemas/PassiveHostGeo",
+            "description": "GeoIP summary."
+          },
+          "host": {
+            "$ref": "#/components/schemas/PassiveHostIdentity",
+            "description": "Host identity and manual asset reference."
+          },
+          "http_samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveHostHttpSample"
+            },
+            "description": "Newest HTTP samples (up to 20)."
+          },
+          "http_samples_truncated": {
+            "type": "boolean",
+            "description": "True when more than 20 HTTP samples exist."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source table."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveHostService"
+            },
+            "description": "Services ordered by\n`(flows DESC, port ASC, proto ASC, app_proto ASC, role ASC)`, up to 50."
+          },
+          "services_truncated": {
+            "type": "boolean",
+            "description": "True when more than 50 services exist."
+          },
+          "tls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveHostTls"
+            },
+            "description": "TLS groups ordered by\n`(connections DESC, sni ASC, fingerprint ASC, ja3 ASC, ja4 ASC)`, up to 20."
+          },
+          "tls_truncated": {
+            "type": "boolean",
+            "description": "True when more than 20 TLS groups exist."
+          },
+          "traffic": {
+            "$ref": "#/components/schemas/PassiveHostTraffic",
+            "description": "Flow totals."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
+          }
+        }
+      },
+      "PassiveHostService": {
+        "type": "object",
+        "description": "One service (destination port/protocol group) of a host.",
+        "required": [
+          "port",
+          "proto",
+          "app_proto",
+          "role",
+          "flows",
+          "bytes",
+          "first_seen",
+          "last_seen"
+        ],
+        "properties": {
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes across matching flows.",
+            "minimum": 0
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest matching flow, UTC RFC 3339."
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching flows.",
+            "minimum": 0
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest matching flow, UTC RFC 3339."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          },
+          "role": {
+            "type": "string",
+            "description": "`source` when the host initiated the flow, otherwise `destination`."
+          }
+        }
+      },
+      "PassiveHostTls": {
+        "type": "object",
+        "description": "One TLS fingerprint group of a host.",
+        "required": [
+          "sni",
+          "fingerprint",
+          "subject",
+          "issuer",
+          "not_before",
+          "not_after",
+          "ja3",
+          "ja4",
+          "tls_version",
+          "connections",
+          "first_seen",
+          "last_seen"
+        ],
+        "properties": {
+          "connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching TLS connections.",
+            "minimum": 0
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "Certificate fingerprint."
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest connection, UTC RFC 3339."
+          },
+          "issuer": {
+            "type": "string",
+            "description": "Certificate issuer."
+          },
+          "ja3": {
+            "type": "string",
+            "description": "Client JA3."
+          },
+          "ja4": {
+            "type": "string",
+            "description": "JA4 fingerprint."
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest connection, UTC RFC 3339."
+          },
+          "not_after": {
+            "type": "string",
+            "description": "Certificate not-after, UTC RFC 3339."
+          },
+          "not_before": {
+            "type": "string",
+            "description": "Certificate not-before, UTC RFC 3339."
+          },
+          "sni": {
+            "type": "string",
+            "description": "Server Name Indication."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Certificate subject."
+          },
+          "tls_version": {
+            "type": "string",
+            "description": "TLS version."
+          }
+        }
+      },
+      "PassiveHostTraffic": {
+        "type": "object",
+        "description": "Flow totals for one host.",
+        "required": [
+          "flows",
+          "bytes",
+          "packets",
+          "bytes_toserver",
+          "bytes_toclient",
+          "packets_toserver",
+          "packets_toclient",
+          "as_source_flows",
+          "as_destination_flows"
+        ],
+        "properties": {
+          "as_destination_flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows where the host was the destination, excluding self-loops;\n`as_source_flows + as_destination_flows == flows`.",
+            "minimum": 0
+          },
+          "as_source_flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows where the host was the source.",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total bytes (server + client).",
+            "minimum": 0
+          },
+          "bytes_toclient": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes sent by each flow's destination.",
+            "minimum": 0
+          },
+          "bytes_toserver": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes sent by each flow's source.",
+            "minimum": 0
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Flows where the host is source or destination.",
+            "minimum": 0
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total packets (server + client).",
+            "minimum": 0
+          },
+          "packets_toclient": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets sent by each flow's destination.",
+            "minimum": 0
+          },
+          "packets_toserver": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets sent by each flow's source.",
+            "minimum": 0
+          }
+        }
+      },
+      "PassiveRuleSourceCount": {
+        "type": "object",
+        "description": "One rule source bucket of host alerts.",
+        "required": [
+          "rule_source",
+          "count",
+          "last_seen"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts.",
+            "minimum": 0
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest matching alert, UTC RFC 3339."
+          },
+          "rule_source": {
+            "type": "string",
+            "description": "Raw `rule_source` value (e.g. `behavior`, `abuse.ch/threatfox`)."
+          }
+        }
+      },
+      "PassiveServiceItem": {
+        "type": "object",
+        "description": "One aggregated observed service (destination port/protocol group).",
+        "required": [
+          "port",
+          "proto",
+          "app_proto",
+          "flows",
+          "bytes",
+          "destinations",
+          "first_seen",
+          "last_seen"
+        ],
+        "properties": {
+          "app_proto": {
+            "type": "string",
+            "description": "Application protocol."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes across matching flows.",
+            "minimum": 0
+          },
+          "destinations": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct destination addresses (`uniqExact(dest_ip)`).",
+            "minimum": 0
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest flow, UTC RFC 3339."
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching flows.",
+            "minimum": 0
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest flow, UTC RFC 3339."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination port.",
+            "minimum": 0
+          },
+          "proto": {
+            "type": "string",
+            "description": "Transport protocol."
+          }
+        }
+      },
+      "PassiveServiceListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/passive/services` response.",
+        "required": [
+          "items",
+          "truncated",
+          "window",
+          "retention"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveServiceItem"
+            },
+            "description": "Services ordered by `(flows DESC, port ASC, proto ASC, app_proto ASC)`."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source table."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when more services exist beyond the requested limit."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
+          }
+        }
+      },
+      "PassiveSeverityCount": {
+        "type": "object",
+        "description": "One severity bucket of host alerts.",
+        "required": [
+          "severity",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata severity (1 = high).",
+            "minimum": 0
+          }
+        }
+      },
+      "PassiveSignatureItem": {
+        "type": "object",
+        "description": "One top signature of host alerts.",
+        "required": [
+          "signature_id",
+          "signature",
+          "rule_source",
+          "count",
+          "last_seen"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts.",
+            "minimum": 0
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest matching alert, UTC RFC 3339."
+          },
+          "rule_source": {
+            "type": "string",
+            "description": "Raw `rule_source` value."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Signature text."
+          },
+          "signature_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Suricata signature id.",
+            "minimum": 0
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。",
+            "example": "ET Web 应用 Apache Log4j 远程代码执行尝试"
+          }
+        }
+      },
+      "PassiveStatusCount": {
+        "type": "object",
+        "description": "One triage status bucket of host alerts.",
+        "required": [
+          "status",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching alerts with this status.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`open`, `acknowledged`, `closed` or `false_positive`."
+          }
+        }
+      },
+      "PassiveUrlItem": {
+        "type": "object",
+        "description": "One aggregated HTTP URL.",
+        "required": [
+          "host",
+          "uri",
+          "method",
+          "status",
+          "requests",
+          "first_seen",
+          "last_seen"
+        ],
+        "properties": {
+          "first_seen": {
+            "type": "string",
+            "description": "Earliest request, UTC RFC 3339."
+          },
+          "host": {
+            "type": "string",
+            "description": "Hostname."
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "Latest request, UTC RFC 3339."
+          },
+          "method": {
+            "type": "string",
+            "description": "Latest method observed for this host/URI."
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matching requests.",
+            "minimum": 0
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Latest response status observed for this host/URI.",
+            "minimum": 0
+          },
+          "uri": {
+            "type": "string",
+            "description": "Request URI/path."
+          }
+        }
+      },
+      "PassiveUrlListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/passive/urls` response.",
+        "required": [
+          "items",
+          "window",
+          "retention"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PassiveUrlItem"
+            },
+            "description": "URLs ordered by `(last_seen DESC, host DESC, uri DESC)`."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page, `null` on the last page."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ProfileRetention",
+            "description": "ClickHouse retention per source table."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AssetProfileWindow",
+            "description": "Effective time window."
           }
         }
       },
@@ -14773,6 +16925,10 @@
     {
       "name": "assets",
       "description": "Asset inventory used for enrichment"
+    },
+    {
+      "name": "passive",
+      "description": "被动发现"
     },
     {
       "name": "audit",

@@ -293,6 +293,299 @@ export async function insertFlow(
 	);
 }
 
+export interface SeedDns {
+	ts: Date;
+	flowId?: string;
+	srcIp: string;
+	srcPort?: number;
+	dstIp: string;
+	dstPort?: number;
+	proto?: string;
+	query: string;
+	answers?: string[];
+	queryType?: string;
+	rcode?: string;
+}
+
+/** Insert one DNS observation row (uses the suite's sensor id). */
+export async function insertDns(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	entry: SeedDns
+): Promise<void> {
+	const db = databaseIdentifier(database);
+	const columns = [
+		'ts',
+		'sensor_id',
+		'flow_id',
+		'community_id',
+		'src_ip',
+		'src_port',
+		'dest_ip',
+		'dest_port',
+		'proto',
+		'app_proto',
+		'tx_id',
+		'query',
+		'query_type',
+		'rcode',
+		'answers',
+		'authoritative',
+		'rtt_ms',
+		'pcap_ref',
+		'raw'
+	];
+	const values = [
+		`toDateTime64(${sqlString(chTimestamp(entry.ts))}, 6, 'UTC')`,
+		sqlString('sensor-e2e'),
+		entry.flowId ?? '0',
+		sqlString('1:e2e'),
+		ipv6(entry.srcIp),
+		String(entry.srcPort ?? 53000),
+		ipv6(entry.dstIp),
+		String(entry.dstPort ?? 53),
+		sqlString(entry.proto ?? 'UDP'),
+		sqlString('dns'),
+		'0',
+		sqlString(entry.query),
+		sqlString(entry.queryType ?? 'A'),
+		sqlString(entry.rcode ?? 'NOERROR'),
+		`[${(entry.answers ?? []).map(sqlString).join(', ')}]`,
+		'0',
+		'0',
+		sqlString(''),
+		sqlString('{}')
+	];
+	await chExec(
+		clickhouse,
+		`INSERT INTO ${db}.dns (${columns.join(', ')}) VALUES (${values.join(', ')})`
+	);
+}
+
+export interface SeedHttp {
+	ts: Date;
+	flowId?: string;
+	srcIp: string;
+	srcPort?: number;
+	dstIp: string;
+	dstPort?: number;
+	proto?: string;
+	hostname: string;
+	uri: string;
+	method?: string;
+	status?: number;
+	userAgent?: string;
+}
+
+/** Insert one HTTP observation row (uses the suite's sensor id). */
+export async function insertHttp(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	entry: SeedHttp
+): Promise<void> {
+	const db = databaseIdentifier(database);
+	const columns = [
+		'ts',
+		'sensor_id',
+		'flow_id',
+		'community_id',
+		'src_ip',
+		'src_port',
+		'dest_ip',
+		'dest_port',
+		'proto',
+		'app_proto',
+		'hostname',
+		'url',
+		'uri',
+		'method',
+		'user_agent',
+		'status',
+		'referrer',
+		'http_version',
+		'request_body_len',
+		'response_body_len',
+		'pcap_ref',
+		'raw'
+	];
+	const values = [
+		`toDateTime64(${sqlString(chTimestamp(entry.ts))}, 6, 'UTC')`,
+		sqlString('sensor-e2e'),
+		entry.flowId ?? '0',
+		sqlString('1:e2e'),
+		ipv6(entry.srcIp),
+		String(entry.srcPort ?? 54000),
+		ipv6(entry.dstIp),
+		String(entry.dstPort ?? 80),
+		sqlString(entry.proto ?? 'TCP'),
+		sqlString('http'),
+		sqlString(entry.hostname),
+		sqlString(`http://${entry.hostname}${entry.uri}`),
+		sqlString(entry.uri),
+		sqlString(entry.method ?? 'GET'),
+		sqlString(entry.userAgent ?? 'sentinel-e2e'),
+		String(entry.status ?? 200),
+		sqlString(''),
+		sqlString('HTTP/1.1'),
+		'0',
+		'0',
+		sqlString(''),
+		sqlString('{}')
+	];
+	await chExec(
+		clickhouse,
+		`INSERT INTO ${db}.http (${columns.join(', ')}) VALUES (${values.join(', ')})`
+	);
+}
+
+export interface SeedTls {
+	ts: Date;
+	flowId?: string;
+	srcIp: string;
+	srcPort?: number;
+	dstIp: string;
+	dstPort?: number;
+	proto?: string;
+	sni?: string;
+	tlsVersion?: string;
+	ja3?: string;
+	ja3s?: string;
+	ja4?: string;
+	fingerprint?: string;
+	subject?: string;
+	issuer?: string;
+	notBefore?: Date;
+	notAfter?: Date;
+	subjectAltNames?: string[];
+}
+
+/** Insert one TLS observation row (uses the suite's sensor id). */
+export async function insertTls(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	entry: SeedTls
+): Promise<void> {
+	const db = databaseIdentifier(database);
+	const notBefore = entry.notBefore ?? entry.ts;
+	const notAfter = entry.notAfter ?? new Date(entry.ts.getTime() + 30 * 24 * 60 * 60 * 1000);
+	const columns = [
+		'ts',
+		'sensor_id',
+		'flow_id',
+		'community_id',
+		'src_ip',
+		'src_port',
+		'dest_ip',
+		'dest_port',
+		'proto',
+		'app_proto',
+		'sni',
+		'tls_version',
+		'ja3',
+		'ja3s',
+		'ja4',
+		'fingerprint',
+		'subject',
+		'issuer',
+		'not_before',
+		'not_after',
+		'subject_alt_names',
+		'pcap_ref',
+		'raw'
+	];
+	const values = [
+		`toDateTime64(${sqlString(chTimestamp(entry.ts))}, 6, 'UTC')`,
+		sqlString('sensor-e2e'),
+		entry.flowId ?? '0',
+		sqlString('1:e2e'),
+		ipv6(entry.srcIp),
+		String(entry.srcPort ?? 55000),
+		ipv6(entry.dstIp),
+		String(entry.dstPort ?? 443),
+		sqlString(entry.proto ?? 'TCP'),
+		sqlString('tls'),
+		sqlString(entry.sni ?? ''),
+		sqlString(entry.tlsVersion ?? 'TLSv1.3'),
+		sqlString(entry.ja3 ?? ''),
+		sqlString(entry.ja3s ?? ''),
+		sqlString(entry.ja4 ?? ''),
+		sqlString(entry.fingerprint ?? ''),
+		sqlString(entry.subject ?? ''),
+		sqlString(entry.issuer ?? ''),
+		`toDateTime64(${sqlString(chTimestamp(notBefore))}, 6, 'UTC')`,
+		`toDateTime64(${sqlString(chTimestamp(notAfter))}, 6, 'UTC')`,
+		`[${(entry.subjectAltNames ?? []).map(sqlString).join(', ')}]`,
+		sqlString(''),
+		sqlString('{}')
+	];
+	await chExec(
+		clickhouse,
+		`INSERT INTO ${db}.tls (${columns.join(', ')}) VALUES (${values.join(', ')})`
+	);
+}
+
+type EventTable = 'dns' | 'http' | 'tls' | 'flows';
+
+/** Delete rows matching a SQL predicate and wait until the mutation is visible. */
+async function deleteEventRows(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	table: EventTable,
+	predicate: string
+): Promise<void> {
+	const db = databaseIdentifier(database);
+	const where = `sensor_id = ${sqlString('sensor-e2e')} AND (${predicate})`;
+	await chExec(clickhouse, `ALTER TABLE ${db}.${table} DELETE WHERE ${where}`);
+	const deadline = Date.now() + 10_000;
+	let remaining = Number.NaN;
+	while (Date.now() < deadline) {
+		const body = await chExec(
+			clickhouse,
+			`SELECT count() FROM ${db}.${table} WHERE ${where}`
+		);
+		remaining = Number(body.trim());
+		if (remaining === 0) return;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	throw new Error(`${table} rows still present after delete (count=${String(remaining)})`);
+}
+
+export async function deleteDnsByQuery(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	query: string
+): Promise<void> {
+	await deleteEventRows(clickhouse, database, 'dns', `query = ${sqlString(query)}`);
+}
+
+export async function deleteHttpByHostname(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	hostname: string
+): Promise<void> {
+	await deleteEventRows(clickhouse, database, 'http', `hostname = ${sqlString(hostname)}`);
+}
+
+export async function deleteTlsBySni(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	sni: string
+): Promise<void> {
+	await deleteEventRows(clickhouse, database, 'tls', `sni = ${sqlString(sni)}`);
+}
+
+export async function deleteFlowsByFlowIds(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	flowIds: string[]
+): Promise<void> {
+	if (flowIds.length === 0) return;
+	for (const id of flowIds) {
+		if (!/^\d+$/.test(id)) throw new Error(`invalid flow_id ${JSON.stringify(id)}`);
+	}
+	await deleteEventRows(clickhouse, database, 'flows', `flow_id IN (${flowIds.join(', ')})`);
+}
+
 export async function insertPcapRow(
 	clickhouse: ClickHouseSettings,
 	database: string,

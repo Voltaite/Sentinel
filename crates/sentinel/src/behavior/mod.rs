@@ -39,7 +39,7 @@ use tokio::time::{Duration, MissedTickBehavior, interval};
 use tracing::{debug, info, warn};
 
 use crate::config::{BehaviorConfig, Config};
-use crate::enrich::Enricher;
+use crate::enrich::{Enricher, GeoIpStore};
 use crate::ingest::{self, AlertRow, TableRow};
 use crate::store::ClickHouseStore;
 
@@ -756,12 +756,13 @@ pub async fn supervise(
     config: Arc<Config>,
     store: Arc<ClickHouseStore>,
     sqlite: SqlitePool,
+    geoip: Arc<GeoIpStore>,
     sender: mpsc::Sender<TableRow>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let behavior = config.behavior.clone();
     let sensor_id = config.sensor.id.clone();
-    let enricher = Enricher::load(&config).await;
+    let enricher = Enricher::load_with_geoip(&config, geoip).await;
     let interval_secs = behavior.interval_secs.max(1);
     let mut ticker = interval(Duration::from_secs(interval_secs));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);

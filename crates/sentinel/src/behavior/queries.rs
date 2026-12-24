@@ -66,7 +66,7 @@ fn parse_ip(raw: &str) -> Option<IpAddr> {
 /// per-row `toString`/`isIPAddressInRange` calls. The check runs inside
 /// ClickHouse before `LIMIT` so a flood of external destinations cannot push
 /// internal candidates out.
-fn internal_ip_predicate(column: &str) -> String {
+pub(crate) fn internal_ip_predicate(column: &str) -> String {
     let value = format!("flows.{column}");
     format!(
         "((({value} >= toIPv6('::ffff:10.0.0.0') AND {value} <= toIPv6('::ffff:10.255.255.255')) \
