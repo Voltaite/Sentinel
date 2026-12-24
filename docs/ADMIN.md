@@ -753,6 +753,22 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   DNS `answers` 在 SQL 内先过滤掉每条 >255 字节的应答，再取过滤后最多前 8 条；内网发现谓词直接在
   IPv6 列上用区间比较（IPv4 以 `::ffff:` 映射）覆盖 RFC1918/CGNAT/ULA/链路本地，
   不再逐行 `toString`/`isIPAddressInRange`。
+- 模型过滤与判定：beacon 与 mining flow 在 SQL 与模型入口使用同口径排除
+  unspecified（`0.0.0.0`/`::`）、链路本地（`169.254/16`、`fe80::/10`）、多播
+  （`224/4`、`ff00::/8`）、广播 `255.255.255.255` 目标、标准周期基础服务目的端口
+  （0、53、67/68、123、137/138、161/162、500/4500、546/547、1900、3702、5353、
+  5355）、ICMP/ICMPv4/ICMPv6/ICMP6/IPv4-ICMP/IPv6-ICMP 协议与 `app_proto=dns`，
+  并在 SQL 中限制 `proto`/`app_proto` ≤64 字节；
+  `is_internal_ip` 与内网发现模型仍把链路本地地址视为内网，语义不变。挖矿 flow
+  只在存在强信号（矿池端口或强矿池关键词域名）时触发，弱关键词域名、小流量固定
+  份额（`small_share`）与周期连接（`periodic`）只作评分与证据佐证，不再仅凭纯流量
+  形态触发；仅域名 finding 只由强关键词域名触发。mining flow 证据保留 `connections`、
+  `median_bytes`、`byte_cv`、`pool_port`、`reasons`、`domain`，新增 `trigger`
+  （`pool_port` / `strong_domain` / `pool_port+strong_domain`）、`strong_domain`、
+  `domain_match`、`small_share`、`periodic`、`interval_median_secs`、
+  `interval_jitter`；域名-only 证据保留原有键并补充 `trigger`、`strong_domain`、
+  `domain_match` 等。评分 0–100 与 severity 映射不变（仅矿池端口 80 分/中 3、仅强
+  域名 70 分/中 3，组合或与固定小包/周期叠加可到 100 分/高 2）。
 - 状态与去重：SQLite 迁移 `0008_behavior_detection.sql` 新增 `behavior_cooldowns`
   与 `behavior_seen`。同一 `(sensor_id, model, dedup_key)` 在冷却期内不再重复告警，
   冷却仅在告警成功交给 writer channel 后记录（channel 满/关闭时本轮剩余告警不计

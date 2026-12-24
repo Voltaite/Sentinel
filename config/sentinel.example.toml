@@ -309,7 +309,9 @@ beacon_max_jitter = 0.25
 dns_tunnel_enabled = true
 dns_tunnel_min_queries = 20
 dns_tunnel_min_entropy = 3.5
-# 加密货币挖矿通信模型开关与最小连接数。
+# 加密货币挖矿通信模型开关与最小连接数。flow 仅在矿池端口或强矿池关键词域名
+# 存在时触发，弱关键词/小流量固定份额/周期连接只作评分佐证；beacon 与 mining
+# 会排除链路本地/多播/广播/unspecified 目标、标准周期基础服务端口与 ICMP/ICMPv6。
 mining_enabled = true
 mining_min_connections = 5
 # 内网新主机 / 新服务发现与端口/主机扫描模型开关。

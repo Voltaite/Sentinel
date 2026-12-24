@@ -854,7 +854,16 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     **保留原始大小写**（不再转小写），告警/组键/去重键沿用该大小写。内网发现谓词
     直接对 `flows.src_ip`/`flows.dest_ip` 的 IPv6 列做区间比较（IPv4 以 `::ffff:`
     映射存储）覆盖 RFC1918/CGNAT/ULA/链路本地，不再在 SQL 内逐行
-    `toString`/`isIPAddressInRange`。
+    `toString`/`isIPAddressInRange`。beacon 与 mining flow 查询在 `GROUP BY`/
+    `HAVING`/`LIMIT` 之前统一排除 unspecified（`0.0.0.0`/`::`）、链路本地
+    （`169.254/16`、`fe80::/10`）、多播（`224/4`、`ff00::/8`）、广播
+    `255.255.255.255` 目标（IPv4 以 `::ffff:` 映射比较），标准周期基础服务目的端口
+    （0、53、67、68、123、137、138、161、162、500、546、547、1900、3702、4500、
+    5353、5355；端口与协议列表由 `models.rs` 常量生成），ICMP/ICMPv4/ICMPv6/
+    ICMP6/IPv4-ICMP/IPv6-ICMP 协议与 `app_proto=dns`（SQL 同时限制 `app_proto` ≤64 字节）；模型入口用同口径纯函数
+    `is_excluded_periodic_flow` 复核。域名-only finding 另排除链路本地/多播/广播/
+    unspecified 目标与 ICMP 协议，但不排除 DNS 53/0 端口（域名证据来自 DNS 查询或
+    答案解析）。
   - **单轮告警上限与顺延**：默认每轮最多 20 条（`max_alerts_per_run`，1–200），
     按评分从高到低取；超出上限的发现不写冷却、顺延下一轮重新评估。writer channel
     满或关闭时同样顺延剩余告警且不记录冷却，可能造成同一发现多轮重复候选（最终
@@ -862,13 +871,22 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     channel 后写入 SQLite；若投递成功后 `record_alert` 写 SQLite 失败，只记 warn，
     下一轮可能重复发送一次（新资产 seen 键也会在冷却跳过时尝试补写）。
   - **启发式与误报**：四类模型都是阈值/关键词启发式而非流量确认。周期信标只看
-    流时间间隔与连接数，正常长连接/定时轮询可能命中；DNS 隧道按香农熵、子域长度
-    （≥40 字符）/标签深度（≥5）与查询量触发，合法 CDN/SaaS 长域名可能误报；
-    疑似挖矿按矿池端口（如 3333/4444/8333 等）、强/弱关键词与小流量周期连接
-    评分，非挖矿服务使用相同端口/域名关键词或固定小包周期流量可能误报，且域名
-    仅关键词匹配、不做矿池情报确认；发现/扫描模型可能把正常服务探测、监控扫描或
-    新上线资产当作发现/扫描。所有告警固定 6 个签名，无法按单条规则调参，仅能
-    调整模型阈值、冷却、回看/扫描窗口与模型开关。
+    流时间间隔与连接数，正常长连接/定时轮询可能命中；beacon 与 mining 已排除
+    unspecified/链路本地/多播/广播目标、标准周期基础服务目的端口（DNS 53、DHCPv4
+    67/68、NTP 123、NetBIOS 137/138、SNMP 161/162、IKE 500/4500、DHCPv6 546/547、
+    SSDP 1900、WS-Discovery 3702、mDNS 5353、LLMNR 5355）与 ICMP/ICMPv6/NDP，降低
+    基础服务误报，但非标准端口上的同类周期服务仍可能被当作 beacon，非默认端口的
+    基础服务不保证排除；DNS 隧道按香农熵、子域长度（≥40 字符）/标签深度（≥5）与
+    查询量触发，合法 CDN/SaaS 长域名可能误报；疑似挖矿的 flow 触发必须有强信号
+    （矿池端口，如 3333/4444/8333 等，或强矿池关键词域名，含 `stratum` 等），
+    弱关键词域名、小流量固定份额与周期连接只参与评分/证据，不再仅凭「固定小包+
+    周期连接」触发；仅域名 finding 只由强关键词域名触发并受 `mining_connections`
+    限制。域名匹配是标签子串匹配、不做矿池情报确认：含 `pool`/`mining`/`miner`/
+    `xmr`（弱，仅佐证）或强关键词的合法域名可能误报；不含关键词的自建/纯 IP 矿池
+    （尤其非标端口纯 IP 挖矿）不检出；矿池端口被非挖矿服务使用或真实矿池使用非标准
+    端口且无强域名时仍可能误报或漏报，混淆域名无法识别；发现/扫描模型可能把正常
+    服务探测、监控扫描或新上线资产当作发现/扫描。所有告警固定 6 个签名，无法按
+    单条规则调参，仅能调整模型阈值、冷却、回看/扫描窗口与模型开关。
   - **状态表逐条 upsert 与增长**：`behavior_seen` 与 `behavior_cooldowns` 是普通
     SQLite 表；每轮对已存在主机/服务逐条 `INSERT ... ON CONFLICT` upsert，首轮基线
     也在单个事务内逐条写入，内网主机/服务数量大时可能带来明显 SQLite 写入与事务
@@ -888,8 +906,11 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     整体替换为 truncated 标记）；详情抽屉证据区只格式化已知证据键，未知键不显示
     （仍可在原始告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在
     2/3/4（不产生 1），UI 显示“高/中/低”。
-- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 3 个真实
-  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored）；既有
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 4 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored；其中新增
+  用例覆盖 DHCPv6/NTP/mDNS/ICMPv6 周期流、仅地址命中与仅 `app_proto=dns`/超长
+  `app_proto` 流不告警，普通单播正向对照保留，以及矿池端口/强域名告警及新证据字段）；
+  既有
   `alerts_filters` 全量 ignored 中有 1 个与本功能无关的旧失败
   （`alert_list_enriches_triage_status_and_occurrence_counts`）；不在本次行为检测
   改动范围内。

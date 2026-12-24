@@ -548,10 +548,24 @@ async fn all_four_models_emit_contract_alerts_with_enrichment() {
                     "pool_port",
                     "reasons",
                     "domain",
+                    "trigger",
+                    "strong_domain",
+                    "domain_match",
+                    "small_share",
+                    "periodic",
+                    "interval_median_secs",
+                    "interval_jitter",
                 ] {
                     assert!(evidence.get(key).is_some(), "mining evidence missing {key}");
                 }
                 assert_eq!(evidence["pool_port"], true);
+                assert_eq!(evidence["trigger"], "pool_port+strong_domain");
+                assert_eq!(evidence["strong_domain"], true);
+                assert_eq!(evidence["domain_match"], "strong");
+                assert_eq!(evidence["small_share"], true);
+                assert_eq!(evidence["periodic"], true);
+                assert!(evidence["interval_median_secs"].as_f64().unwrap() > 29.9);
+                assert!(evidence["interval_jitter"].as_f64().unwrap() < 0.01);
                 assert_eq!(evidence["connections"], 6);
                 assert_eq!(evidence["domain"], "stratum.example-miner.test");
                 assert!(!evidence["reasons"].as_array().unwrap().is_empty());
@@ -996,4 +1010,237 @@ async fn internal_discovery_prefilters_before_limit_and_bounds_fields() {
         }),
         "all-huge answers must fall back to the DNS server without pulling unbounded data: {domains:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn periodic_infrastructure_traffic_is_excluded_and_strong_mining_still_alerts() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        dns_tunnel_enabled: false,
+        discovery_scan_enabled: false,
+        ..Default::default()
+    };
+
+    let mut flows = Vec::new();
+    let mut dns = Vec::new();
+
+    // DHCPv6 from a link-local source to the all-DHCP-agents multicast group:
+    // 30 fixed-size flows (54 bytes per direction, 108 bytes per flow) with
+    // median interval 117.5s and jitter ~0.23.
+    let mut dhcpv6_intervals = vec![78_600i64; 7];
+    dhcpv6_intervals.extend(vec![117_500i64; 15]);
+    dhcpv6_intervals.extend(vec![156_400i64; 7]);
+    let mut cursor = now - ChronoDuration::seconds(3_500);
+    let mut dhcpv6_ts = vec![cursor];
+    for interval in dhcpv6_intervals {
+        cursor += ChronoDuration::milliseconds(interval);
+        dhcpv6_ts.push(cursor);
+    }
+    for ts in dhcpv6_ts {
+        let mut row = flow_row(ts, "fe80::be24:11ff:fec5:8bc9", "ff02::1:2", 547, "UDP", 54);
+        row.app_proto = "dhcpv6".to_owned();
+        flows.push(row);
+    }
+
+    // NTP: periodic small UDP flows to port 123.
+    for index in 0..20 {
+        let ts = now - ChronoDuration::seconds(1_200) + ChronoDuration::seconds(index * 60);
+        let mut row = flow_row(ts, "10.0.0.20", "198.51.100.123", 123, "UDP", 90);
+        row.app_proto = "ntp".to_owned();
+        flows.push(row);
+    }
+
+    // mDNS: periodic multicast flows to port 5353.
+    for index in 0..15 {
+        let ts = now - ChronoDuration::seconds(1_000) + ChronoDuration::seconds(index * 60);
+        flows.push(flow_row(ts, "10.0.0.30", "224.0.0.251", 5353, "UDP", 90));
+    }
+
+    // ICMPv6/NDP-shaped periodic flows on an unrelated port are excluded by
+    // the protocol filter in both SQL and models.
+    for index in 0..20 {
+        let ts = now - ChronoDuration::seconds(1_200) + ChronoDuration::seconds(index * 60);
+        flows.push(flow_row(
+            ts,
+            "10.0.0.40",
+            "198.51.100.40",
+            8443,
+            "ICMPv6",
+            80,
+        ));
+    }
+
+    // SQL-only address exclusions: the destination address alone triggers
+    // the exclusion while ports and protocols stay otherwise eligible. Twelve
+    // periodic connections also satisfy the beacon minimum if SQL filtering
+    // were broken.
+    for (src, dest, port, proto) in [
+        ("10.0.0.10", "169.254.1.2", 8080, "TCP"),
+        ("10.0.0.10", "224.0.0.1", 8080, "UDP"),
+        ("10.0.0.10", "255.255.255.255", 8080, "UDP"),
+        ("2001:db8::10", "fe80::1", 443, "TCP"),
+        ("10.0.0.11", "::ffff:169.254.1.2", 8080, "TCP"),
+    ] {
+        for offset in 0..12 {
+            let ts = now - ChronoDuration::seconds(900) + ChronoDuration::seconds(offset * 60);
+            flows.push(flow_row(ts, src, dest, port, proto, 60));
+        }
+    }
+
+    // Only app_proto=dns excludes this otherwise eligible tuple (UDP, public
+    // destination, non-service port); twelve connections meet the beacon minimum.
+    for offset in 0..12 {
+        let ts = now - ChronoDuration::seconds(900) + ChronoDuration::seconds(60 + offset * 60);
+        let mut row = flow_row(ts, "10.0.0.12", "198.51.100.40", 8443, "UDP", 60);
+        row.app_proto = "dns".to_owned();
+        flows.push(row);
+    }
+
+    // Overlong app_proto is filtered by the SQL length bound before aggregation.
+    for offset in 0..12 {
+        let ts = now - ChronoDuration::seconds(900) + ChronoDuration::seconds(120 + offset * 60);
+        let mut row = flow_row(ts, "10.0.0.95", "198.51.100.95", 8443, "TCP", 60);
+        row.app_proto = "x".repeat(300);
+        flows.push(row);
+    }
+
+    // Positive control: ordinary unicast traffic on a non-service port is not
+    // excluded by SQL. It has no strong mining signal, so it must not alert.
+    for offset in 0..6 {
+        let ts = now - ChronoDuration::seconds(300) + ChronoDuration::seconds(offset * 30);
+        flows.push(flow_row(ts, "10.0.0.90", "198.51.100.90", 8443, "TCP", 60));
+    }
+
+    // Legitimate mining signals: a pool-port flow and a strong-domain DNS
+    // source with no flow candidate.
+    for index in 0..6 {
+        let ts = now - ChronoDuration::seconds(300) + ChronoDuration::seconds(index * 30);
+        flows.push(flow_row(ts, "10.0.0.70", "203.0.113.9", 3333, "TCP", 150));
+    }
+    for index in 0..6 {
+        let ts = now - ChronoDuration::seconds(60) + ChronoDuration::seconds(index * 5);
+        dns.push(dns_row(
+            ts,
+            "10.0.0.80",
+            "10.0.0.53",
+            "stratum.strong-domain.example",
+            "A",
+            "NOERROR",
+        ));
+    }
+
+    insert_flows(&store, &flows).await;
+    insert_dns(&store, &dns).await;
+
+    let start = now - ChronoDuration::seconds(3_600);
+    let beacon_obs = queries::fetch_beacon(&store, SENSOR, start, now, &behavior)
+        .await
+        .unwrap();
+    assert!(
+        beacon_obs.is_empty(),
+        "DHCPv6/NTP/mDNS/ICMPv6/address/app_proto traffic must be filtered before beacon aggregation: {beacon_obs:?}"
+    );
+    let mining_flows = queries::fetch_mining_flows(&store, SENSOR, start, now, &behavior)
+        .await
+        .unwrap();
+    assert_eq!(
+        mining_flows.len(),
+        2,
+        "only the pool-port flow and the ordinary unicast positive control may survive SQL filtering: {mining_flows:?}"
+    );
+    assert!(
+        mining_flows
+            .iter()
+            .any(|obs| obs.src_ip.to_string() == "10.0.0.70" && obs.dest_port == 3333),
+        "pool-port flow missing: {mining_flows:?}"
+    );
+    assert!(
+        mining_flows
+            .iter()
+            .any(|obs| obs.src_ip.to_string() == "10.0.0.90" && obs.dest_port == 8443),
+        "ordinary unicast positive control must not be excluded: {mining_flows:?}"
+    );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 2, "{outcome:?}");
+    assert_eq!(
+        alerts.len(),
+        2,
+        "expected pool-port and strong-domain alerts"
+    );
+    assert!(alerts.iter().all(|alert| alert.signature_id == SIG_MINING));
+    let mut triggers = HashSet::new();
+    for alert in &alerts {
+        let raw = parse_raw(alert);
+        let evidence = &raw["behavior"]["evidence"];
+        for key in [
+            "connections",
+            "median_bytes",
+            "byte_cv",
+            "pool_port",
+            "reasons",
+            "domain",
+            "trigger",
+            "strong_domain",
+            "domain_match",
+            "small_share",
+            "periodic",
+        ] {
+            assert!(evidence.get(key).is_some(), "mining evidence missing {key}");
+        }
+        let trigger = evidence["trigger"].as_str().unwrap();
+        triggers.insert(trigger.to_owned());
+        match trigger {
+            "pool_port" => {
+                for key in ["interval_median_secs", "interval_jitter"] {
+                    assert!(
+                        evidence.get(key).is_some(),
+                        "flow mining evidence missing {key}"
+                    );
+                }
+                assert_eq!(evidence["pool_port"], true);
+                assert_eq!(evidence["strong_domain"], false);
+                assert_eq!(evidence["domain_match"], "none");
+                assert_eq!(evidence["small_share"], true);
+                assert_eq!(evidence["periodic"], true);
+            }
+            "strong_domain" => {
+                for key in ["interval_median_secs", "interval_jitter"] {
+                    assert!(
+                        evidence.get(key).is_none(),
+                        "domain-only mining evidence must not write {key}"
+                    );
+                }
+                assert_eq!(evidence["pool_port"], false);
+                assert_eq!(evidence["strong_domain"], true);
+                assert_eq!(evidence["domain_match"], "strong");
+                assert_eq!(evidence["domain"], "stratum.strong-domain.example");
+                assert_eq!(evidence["small_share"], false);
+                assert_eq!(evidence["periodic"], false);
+            }
+            other => panic!("unexpected mining trigger {other}"),
+        }
+        let summary = raw["behavior"]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("触发信号："),
+            "summary must name the strong trigger: {summary}"
+        );
+        assert!(!summary.contains("fe80:"));
+        assert!(!summary.contains("ff02:"));
+    }
+    assert_eq!(triggers.len(), 2, "{triggers:?}");
 }
