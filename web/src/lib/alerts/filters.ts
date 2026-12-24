@@ -19,6 +19,7 @@ export interface AlertFilters {
 	src_ip: string;
 	dst_ip: string;
 	dst_port: string;
+	proto: string;
 	asset_group: string;
 	status: string;
 }
@@ -45,6 +46,7 @@ export function emptyAlertFilters(): AlertFilters {
 		src_ip: '',
 		dst_ip: '',
 		dst_port: '',
+		proto: '',
 		asset_group: '',
 		status: ''
 	};
@@ -72,6 +74,14 @@ function parseSeverityList(raw: string | null | undefined): number[] {
 	return [...values].sort((a, b) => a - b);
 }
 
+/** Maximum UTF-8 bytes of the `proto` filter value (backend limit). */
+export const MAX_PROTO_BYTES = 64;
+/** Maximum UTF-8 bytes of the `sensor_id` filter value (backend limit). */
+export const MAX_SENSOR_ID_FILTER_BYTES = 256;
+/** Maximum UTF-8 bytes of each `event_type` list value (backend limit). */
+export const MAX_EVENT_TYPE_VALUE_BYTES = 128;
+/** Maximum UTF-8 bytes of each `asset` list value (backend limit). */
+export const MAX_ASSET_VALUE_BYTES = 1024;
 /** Maximum UTF-8 bytes of the `asset_group` filter value (backend limit). */
 export const MAX_ASSET_GROUP_BYTES = 256;
 /** Maximum UTF-8 bytes of the single exact `asset_name` filter value. */
@@ -285,6 +295,7 @@ export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
 		src_ip: normalizeIpField(filters.src_ip),
 		dst_ip: normalizeIpField(filters.dst_ip),
 		dst_port: normalizePortField(filters.dst_port),
+		proto: cleanText(filters.proto),
 		asset_group: cleanText(filters.asset_group),
 		status: cleanText(filters.status)
 	};
@@ -305,6 +316,7 @@ export function parseAlertFilters(input: URLSearchParams | string): AlertFilters
 		src_ip: params.get('src_ip') ?? '',
 		dst_ip: params.get('dst_ip') ?? '',
 		dst_port: params.get('dst_port') ?? '',
+		proto: params.get('proto') ?? '',
 		asset_group: params.get('asset_group') ?? '',
 		status: params.get('status') ?? ''
 	});
@@ -326,6 +338,7 @@ export function serializeAlertFilters(filters: AlertFilters): URLSearchParams {
 		['src_ip', normalizeIpField(filters.src_ip)],
 		['dst_ip', normalizeIpField(filters.dst_ip)],
 		['dst_port', normalizePortField(filters.dst_port)],
+		['proto', cleanText(filters.proto)],
 		['asset_group', cleanText(filters.asset_group)],
 		['status', cleanText(filters.status)]
 	];
@@ -350,6 +363,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	const srcIp = params.get('src_ip');
 	const dstIp = params.get('dst_ip');
 	const dstPort = params.get('dst_port');
+	const proto = params.get('proto');
 	const assetGroup = params.get('asset_group');
 	const status = params.get('status');
 	const q = params.get('q');
@@ -364,6 +378,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	if (srcIp) query.src_ip = srcIp;
 	if (dstIp) query.dst_ip = dstIp;
 	if (dstPort) query.dst_port = dstPort;
+	if (proto) query.proto = proto;
 	if (assetGroup) query.asset_group = assetGroup;
 	if (status) query.status = status;
 	if (q) query.q = q;
@@ -471,6 +486,14 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 		return '开始时间必须早于结束时间';
 	}
 
+	const sensorRaw = cleanText(filters.sensor_id);
+	if (sensorRaw) {
+		const bytes = new TextEncoder().encode(sensorRaw).length;
+		if (bytes > MAX_SENSOR_ID_FILTER_BYTES) {
+			return `传感器标识过长（按 UTF-8 最多 ${MAX_SENSOR_ID_FILTER_BYTES} 字节）`;
+		}
+	}
+
 	const signatureRaw = cleanText(filters.signature_id);
 	if (signatureRaw) {
 		const tokens = splitList(signatureRaw);
@@ -497,6 +520,11 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 		const tokens = splitList(eventTypeRaw);
 		if (tokens.length === 0) return '事件类型不能为空';
 		if (tokens.length > MAX_FILTER_VALUES) return `事件类型最多 ${MAX_FILTER_VALUES} 个`;
+		for (const token of tokens) {
+			if (new TextEncoder().encode(token).length > MAX_EVENT_TYPE_VALUE_BYTES) {
+				return `事件类型每项过长（按 UTF-8 最多 ${MAX_EVENT_TYPE_VALUE_BYTES} 字节）`;
+			}
+		}
 	}
 
 	const assetRaw = cleanText(filters.asset);
@@ -504,6 +532,11 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 		const tokens = splitList(assetRaw);
 		if (tokens.length === 0) return '资产筛选不能为空';
 		if (tokens.length > MAX_FILTER_VALUES) return `资产筛选最多 ${MAX_FILTER_VALUES} 个`;
+		for (const token of tokens) {
+			if (new TextEncoder().encode(token).length > MAX_ASSET_VALUE_BYTES) {
+				return `资产筛选每项过长（按 UTF-8 最多 ${MAX_ASSET_VALUE_BYTES} 字节）`;
+			}
+		}
 	}
 	const assetNameRaw = cleanText(filters.asset_name);
 	if (assetNameRaw) {
@@ -527,6 +560,13 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 		const port = Number(dstPortRaw);
 		if (!Number.isInteger(port) || port < 0 || port > 65535) {
 			return '目的端口需为 0-65535 的整数';
+		}
+	}
+	const protoRaw = cleanText(filters.proto);
+	if (protoRaw) {
+		const bytes = new TextEncoder().encode(protoRaw).length;
+		if (bytes > MAX_PROTO_BYTES) {
+			return `协议筛选过长（按 UTF-8 最多 ${MAX_PROTO_BYTES} 字节）`;
 		}
 	}
 	const assetGroupRaw = cleanText(filters.asset_group);
@@ -598,6 +638,8 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
 	}
 	const dstPortFilter = cleanText(filters.dst_port);
 	if (dstPortFilter && Number(dstPortFilter) !== alert.dest_port) return false;
+	const protoFilter = cleanText(filters.proto);
+	if (protoFilter && protoFilter !== alert.proto) return false;
 	const assetGroupFilter = cleanText(filters.asset_group);
 	if (assetGroupFilter && alert.asset_group !== assetGroupFilter) return false;
 	const statusFilter = cleanText(filters.status);
@@ -632,6 +674,7 @@ export function validateAlertQueryString(input: URLSearchParams | string): strin
 		['src_ip', '来源 IP 不能为空'],
 		['dst_ip', '目标 IP 不能为空'],
 		['dst_port', '目的端口不能为空'],
+		['proto', '协议不能为空'],
 		['asset_group', '资产组筛选不能为空'],
 		['asset_name', '资产名称筛选不能为空'],
 		['status', '处置状态不能为空']

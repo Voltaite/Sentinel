@@ -1,6 +1,8 @@
 import {
 	ApiError,
+	STATUS_FILTER_LIMIT_MESSAGE,
 	describeApiError,
+	isStatusFilterLimitDetail,
 	type AlertItem,
 	type AlertStateStatus,
 	type SuppressionMatchType
@@ -38,6 +40,7 @@ export function buildAlertStateRequest(
 function translateAlertActionDetail(detail: string): string | null {
 	const lower = detail.trim().toLowerCase();
 	if (!lower) return null;
+	if (isStatusFilterLimitDetail(detail)) return STATUS_FILTER_LIMIT_MESSAGE;
 	if (
 		lower.includes('note must be at most 4096 bytes') ||
 		lower.includes('note too long')

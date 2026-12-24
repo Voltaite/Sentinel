@@ -14,6 +14,7 @@ export type AlertFilterChipKey =
 	| 'src_ip'
 	| 'dst_ip'
 	| 'dst_port'
+	| 'proto'
 	| 'asset_group'
 	| 'status';
 
@@ -65,6 +66,7 @@ export function describeAlertFilterChips(filters: AlertFilters): AlertFilterChip
 	push('src_ip', '来源 IP', filters.src_ip);
 	push('dst_ip', '目标 IP', filters.dst_ip);
 	push('dst_port', '目的端口', filters.dst_port);
+	push('proto', '协议', filters.proto);
 	push('asset_group', '资产组', filters.asset_group);
 	push('asset', '资产', filters.asset);
 	push('asset_name', '资产名称', filters.asset_name);

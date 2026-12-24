@@ -1,7 +1,12 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { deleteAlerts, insertAlert, type SeedAlert } from '../ch';
-import { loginAs, selectSettingsTab, waitForAlertRow } from '../flows';
+import {
+	loginAs,
+	openAlertFromGroup,
+	selectSettingsTab,
+	waitForAlertRow
+} from '../flows';
 import { readState } from '../state';
 
 const TRANSLATED = {
@@ -143,8 +148,18 @@ async function gotoAlerts(page: Page): Promise<string> {
 	return base;
 }
 
+function groupRule(page: Page, text: string) {
+	return page
+		.locator('main li [data-testid="alert-group-rule"]')
+		.filter({ hasText: text })
+		.first();
+}
+
 function alertRow(page: Page, text: string) {
-	return page.locator('main li').filter({ hasText: text }).first();
+	return page
+		.locator('main li[data-testid="alert-group-item"]')
+		.filter({ hasText: text })
+		.first();
 }
 
 async function visibleTextOutsideFooter(page: Page): Promise<string> {
@@ -241,52 +256,58 @@ test('alert list shows Chinese labels with debranded originals, and untranslated
 	test.setTimeout(120_000);
 	await gotoAlerts(page);
 
-	const translatedRow = alertRow(page, TRANSLATED.signatureZh);
-	await expect(translatedRow).toBeVisible();
-	const label = translatedRow.getByTestId('alert-signature-label');
+	// All four alerts share one group key, so they fold into one group row.
+	const group = alertRow(page, TRANSLATED.signatureZh);
+	await expect(group).toBeVisible();
+	await expect(group.locator('input[type="checkbox"]')).toHaveAttribute(
+		'aria-label',
+		`选择告警组 ${TRANSLATED.signatureZh}`
+	);
+	const rules = group.locator('[data-testid="alert-group-rule"]');
+	await expect(rules).toHaveCount(4);
+
+	const translatedRule = groupRule(page, TRANSLATED.signatureZh);
+	await expect(translatedRule).toBeVisible();
+	const label = translatedRule.getByTestId('alert-signature-label');
 	await expect(label).toHaveText(TRANSLATED.signatureZh);
 	await expect(label).toHaveAttribute(
 		'title',
 		`${TRANSLATED.signatureZh} · ${TRANSLATED.signature}`
 	);
-	await expect(translatedRow.getByTestId('alert-signature-meta')).toHaveCount(0);
-	await expect(translatedRow.locator('input[type="checkbox"]')).toHaveAttribute(
-		'aria-label',
-		`选择告警 ${TRANSLATED.signatureZh}`
+	await expect(translatedRule.getByTestId('alert-group-rule-source')).toHaveText(
+		TRANSLATED.ruleSourceZh
 	);
+	await expect(translatedRule).toContainText('×1');
 
-	const templateRow = alertRow(page, TEMPLATE.signatureZh);
-	await expect(templateRow).toBeVisible();
-	const templateLabel = templateRow.getByTestId('alert-signature-label');
+	const templateRule = groupRule(page, TEMPLATE.signatureZh);
+	await expect(templateRule).toBeVisible();
+	const templateLabel = templateRule.getByTestId('alert-signature-label');
 	await expect(templateLabel).toHaveText(TEMPLATE.signatureZh);
-	await expect(templateLabel).toHaveAttribute('title', `${TEMPLATE.signatureZh} · ${TEMPLATE.cleaned}`);
-	await expect(templateRow.getByTestId('alert-signature-meta')).toHaveCount(0);
-	await expect(templateRow.locator('input[type="checkbox"]')).toHaveAttribute(
-		'aria-label',
-		`选择告警 ${TEMPLATE.signatureZh}`
+	await expect(templateLabel).toHaveAttribute(
+		'title',
+		`${TEMPLATE.signatureZh} · ${TEMPLATE.cleaned}`
+	);
+	await expect(templateRule.getByTestId('alert-group-rule-source')).toHaveText(
+		TEMPLATE.ruleSourceZh
 	);
 
-	const brandedRow = alertRow(page, UNMATCHED_BRANDED.cleaned);
-	await expect(brandedRow).toBeVisible();
-	const brandedLabel = brandedRow.getByTestId('alert-signature-label');
+	const brandedRule = groupRule(page, UNMATCHED_BRANDED.cleaned);
+	await expect(brandedRule).toBeVisible();
+	const brandedLabel = brandedRule.getByTestId('alert-signature-label');
 	await expect(brandedLabel).toHaveText(UNMATCHED_BRANDED.cleaned);
 	await expect(brandedLabel).toHaveAttribute('title', UNMATCHED_BRANDED.cleaned);
-	await expect(brandedRow.getByTestId('alert-signature-meta')).toHaveText(
-		`${UNMATCHED_BRANDED.categoryZh} · ${UNMATCHED_BRANDED.ruleSourceZh}`
-	);
-	await expect(brandedRow.locator('input[type="checkbox"]')).toHaveAttribute(
-		'aria-label',
-		`选择告警 ${UNMATCHED_BRANDED.cleaned}`
+	await expect(brandedRule.getByTestId('alert-group-rule-source')).toHaveText(
+		UNMATCHED_BRANDED.ruleSourceZh
 	);
 
-	const untranslatedRow = alertRow(page, UNMAPPED.signature);
-	await expect(untranslatedRow).toBeVisible();
-	const untranslatedLabel = untranslatedRow.getByTestId('alert-signature-label');
+	const untranslatedRule = groupRule(page, UNMAPPED.signature);
+	await expect(untranslatedRule).toBeVisible();
+	const untranslatedLabel = untranslatedRule.getByTestId('alert-signature-label');
 	await expect(untranslatedLabel).toHaveText(UNMAPPED.signature);
 	await expect(untranslatedLabel).toHaveAttribute('title', UNMAPPED.signature);
-	const meta = untranslatedRow.getByTestId('alert-signature-meta');
-	await expect(meta).toBeVisible();
-	await expect(meta).toHaveText(`${UNMAPPED.categoryZh} · ${UNMAPPED.ruleSourceZh}`);
+	await expect(untranslatedRule.getByTestId('alert-group-rule-source')).toHaveText(
+		UNMAPPED.ruleSourceZh
+	);
 
 	await expectNoBrandLeak(page, '/alerts');
 });
@@ -297,8 +318,7 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	test.setTimeout(120_000);
 	await gotoAlerts(page);
 
-	await alertRow(page, TRANSLATED.signatureZh).locator('button').first().click();
-	const drawer = page.getByRole('dialog', { name: '告警详情' });
+	const drawer = await openAlertFromGroup(page, TRANSLATED.signatureZh);
 	await expect(drawer).toBeVisible();
 	await expect(drawer.getByRole('heading', { name: TRANSLATED.signatureZh })).toBeVisible();
 	const original = drawer.getByTestId('alert-signature-original');
@@ -313,8 +333,7 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(drawer).toHaveCount(0);
 
-	await alertRow(page, TEMPLATE.signatureZh).locator('button').first().click();
-	const templateDrawer = page.getByRole('dialog', { name: '告警详情' });
+	const templateDrawer = await openAlertFromGroup(page, TEMPLATE.signatureZh);
 	await expect(templateDrawer).toBeVisible();
 	await expect(templateDrawer.getByRole('heading', { name: TEMPLATE.signatureZh })).toBeVisible();
 	const templateOriginal = templateDrawer.getByTestId('alert-signature-original');
@@ -355,8 +374,7 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	await templateDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(templateDrawer).toHaveCount(0);
 
-	await alertRow(page, UNMATCHED_BRANDED.cleaned).locator('button').first().click();
-	const brandedDrawer = page.getByRole('dialog', { name: '告警详情' });
+	const brandedDrawer = await openAlertFromGroup(page, UNMATCHED_BRANDED.cleaned);
 	await expect(brandedDrawer).toBeVisible();
 	await expect(
 		brandedDrawer.getByRole('heading', { name: UNMATCHED_BRANDED.cleaned })
@@ -375,8 +393,7 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	await brandedDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(brandedDrawer).toHaveCount(0);
 
-	await alertRow(page, UNMAPPED.signature).locator('button').first().click();
-	const unknownDrawer = page.getByRole('dialog', { name: '告警详情' });
+	const unknownDrawer = await openAlertFromGroup(page, UNMAPPED.signature);
 	await expect(unknownDrawer).toBeVisible();
 	await expect(unknownDrawer.getByRole('heading', { name: UNMAPPED.signature })).toBeVisible();
 	await expect(unknownDrawer.getByTestId('alert-signature-original')).toHaveCount(0);

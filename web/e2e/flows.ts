@@ -30,19 +30,96 @@ export async function clickNav(page: Page, label: string): Promise<void> {
 	await link.click();
 }
 
+/** The folded group row whose rules include the given signature label. */
+export function alertGroupRow(page: Page, signature: string): Locator {
+	return page
+		.locator('main li button[data-testid="alert-group-row"]')
+		.filter({ hasText: signature })
+		.first();
+}
+
 export async function waitForAlertRow(page: Page, signature: string): Promise<void> {
-	await expect(page.locator('main li button').filter({ hasText: signature }).first()).toBeVisible();
+	await expect(alertGroupRow(page, signature)).toBeVisible();
 	await expect(page.getByText('正在加载告警…')).toHaveCount(0);
 }
 
-export async function openAlertDrawer(page: Page, signature: string) {
-	const row = page.locator('main li button').filter({ hasText: signature }).first();
+/** Expand the folded group row containing `signature` and return its `<li>`. */
+export async function expandGroupForSignature(page: Page, signature: string): Promise<Locator> {
+	const row = alertGroupRow(page, signature);
 	await expect(row).toBeVisible();
-	await row.click();
+	const groupItem = row.locator('xpath=ancestor::li[1]');
+	if ((await row.getAttribute('aria-expanded')) !== 'true') {
+		await row.click();
+		await expect(row).toHaveAttribute('aria-expanded', 'true');
+	}
+	return groupItem;
+}
+
+/** Expand the first event (or the first event containing `signature`) of a group. */
+export async function openFirstEvent(
+	page: Page,
+	groupItem: Locator,
+	signature?: string
+): Promise<Locator> {
+	const rows = groupItem.locator('button[data-testid="alert-group-event-row"]');
+	const eventRow = signature ? rows.filter({ hasText: signature }).first() : rows.first();
+	await expect(eventRow).toBeVisible();
+	if ((await eventRow.getAttribute('aria-expanded')) !== 'true') {
+		await eventRow.click();
+		await expect(eventRow).toHaveAttribute('aria-expanded', 'true');
+	}
+	return eventRow.locator('xpath=ancestor::li[1]');
+}
+
+/** Expand group and its first matching event, returning the raw alert row button. */
+export async function revealRawAlertRow(
+	page: Page,
+	signature: string,
+	groupRow: Locator = alertGroupRow(page, signature)
+): Promise<Locator> {
+	await expect(groupRow).toBeVisible();
+	const groupItem = groupRow.locator('xpath=ancestor::li[1]');
+	if ((await groupRow.getAttribute('aria-expanded')) !== 'true') {
+		await groupRow.click();
+		await expect(groupRow).toHaveAttribute('aria-expanded', 'true');
+	}
+	const eventItem = await openFirstEvent(page, groupItem, signature);
+	const rawRows = eventItem.locator('button[data-testid="alert-group-alert-row"]');
+	await expect(rawRows.first()).toBeVisible();
+	if (signature) {
+		const matching = rawRows.filter({ hasText: signature }).first();
+		if ((await matching.count()) > 0) return matching;
+	}
+	return rawRows.first();
+}
+
+/** Expand a known group row and open the first event/raw alert inside it. */
+export async function openAlertFromGroupRow(
+	page: Page,
+	groupRow: Locator,
+	signature?: string,
+	expectedHeading?: string
+): Promise<Locator> {
+	const target = await revealRawAlertRow(page, signature ?? '', groupRow);
+	await target.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
-	await expect(drawer.getByRole('heading', { name: signature })).toBeVisible();
+	const heading = expectedHeading ?? signature;
+	if (heading) {
+		await expect(drawer.getByRole('heading', { name: heading })).toBeVisible();
+	}
 	return drawer;
+}
+
+/** Expand group -> first event -> click the matching raw alert row. */
+export async function openAlertFromGroup(page: Page, signature: string): Promise<Locator> {
+	const groupRow = alertGroupRow(page, signature);
+	await expect(groupRow).toBeVisible();
+	return await openAlertFromGroupRow(page, groupRow, signature);
+}
+
+export async function openAlertDrawer(page: Page, signature: string): Promise<Locator> {
+	return await openAlertFromGroup(page, signature);
 }
 
 export async function selectSettingsGroup(page: Page, label: string): Promise<void> {

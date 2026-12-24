@@ -1,0 +1,119 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+function readWebFile(relativePath: string): string {
+	for (const candidate of [
+		resolve(process.cwd(), relativePath),
+		resolve(process.cwd(), 'web', relativePath)
+	]) {
+		try {
+			return readFileSync(candidate, 'utf8');
+		} catch {
+			// Try the next candidate working directory.
+		}
+	}
+	throw new Error(`Unable to read ${relativePath}`);
+}
+
+const page = readWebFile('src/routes/alerts/+page.svelte');
+const template = page.slice(page.indexOf('</script>'));
+
+describe('alerts page grouped view contract', () => {
+	it('uses the grouped APIs and keeps flat alert loading for expanded events', () => {
+		for (const name of [
+			'listAlertGroups',
+			'listAlertGroupEvents',
+			'listAlerts',
+			'setAlertGroupsState',
+			'GROUP_PAGE_SIZE',
+			'GROUP_EVENT_PAGE_SIZE',
+			'GROUP_ALERT_PAGE_SIZE',
+			'buildGroupStateRequest',
+			'buildEventAlertsQuery',
+			'groupStateErrorMessage'
+		]) {
+			expect(page, `alerts page should use ${name}`).toContain(name);
+		}
+		expect(page).not.toContain('batchSetAlertState');
+		expect(page).toContain('buildGroupStateRequest');
+		expect(page).toContain('groupStateErrorMessage');
+	});
+
+	it('renders grouped rows with selection, rules, counts, mixed status and mobile summary', () => {
+		for (const snippet of [
+			'data-testid="alert-group-item"',
+			'data-testid="alert-group-row"',
+			'aria-expanded={expanded}',
+			'aria-controls={panelId}',
+			'aria-label={`选择告警组 ${primaryRule?.label ?? endpointText}`}',
+			'data-testid="alert-group-rule"',
+			'data-testid="alert-group-rule-source"',
+			'data-testid="alert-group-mixed-detail"',
+			'data-testid="alert-group-mobile-summary"',
+			'data-testid="alert-group-mobile-count"',
+			'data-testid="alert-group-mobile-status"',
+			'groupRuleDisplay(rule)',
+			'groupStatusDot(',
+			'value={draft.proto}',
+			'组最高级别构成'
+		]) {
+			expect(template, `alerts template should contain ${snippet}`).toContain(snippet);
+		}
+		expect(template).not.toContain('选择告警 ${');
+		expect(template).toContain('aria-label="整组处置备注"');
+	});
+
+	it('loads events and raw alerts lazily with accessible expand controls and drawer rows', () => {
+		for (const snippet of [
+			'data-testid="alert-group-expanded"',
+			'data-testid="alert-group-actions"',
+			'data-testid="alert-group-events"',
+			'data-testid="alert-group-event-row"',
+			'data-testid="alert-group-event-alerts"',
+			'data-testid="alert-group-alert-row"',
+			'data-alert-row-id={alert.alert_id}',
+			'onclick={() => openAlert(alert)}',
+			'data-testid={`alert-group-action-${action.status}`}',
+			'data-testid="alert-group-action-error"',
+			'data-column="status"',
+			'grid-template-columns: {gridTemplate}'
+		]) {
+			expect(template, `alerts template should contain ${snippet}`).toContain(snippet);
+		}
+		expect(page).toContain('alertGridTemplate(columnPrefs)');
+	});
+
+	it('keeps read-only and group batch controls explicit', () => {
+		for (const snippet of [
+			'data-testid="alert-group-batch-bar"',
+			'data-testid="alert-group-batch-submit"',
+			'aria-label="批量处置状态"',
+			'aria-label="批量处置备注"',
+			'alert-group-batch-limit',
+			'只读账号不可批量处置',
+			'{readOnlyMessage}'
+		]) {
+			expect(template, `alerts template should contain ${snippet}`).toContain(snippet);
+		}
+		for (const snippet of [
+			'readOnlyMessage',
+			'batchNeedsEmptyNoteConfirm',
+			'groupBatchValidationError',
+			'planExpandedCacheRefresh',
+			'resolveSelectedGroupSelectors',
+			'clearGroupTriageErrors',
+			'groupTriageGeneration',
+			'mutationGuardCurrent',
+			'refreshEpochCurrent'
+		]) {
+			expect(page, `alerts page should contain ${snippet}`).toContain(snippet);
+		}
+	});
+
+	it('never renders raw rule_source keys or upstream brand names on the alerts page', () => {
+		expect(page).not.toContain('rule_source');
+		expect(page).not.toMatch(/abuse\.ch|threatfox|urlhaus|sslbl|emerging\s*threats|et\/open|\bipsum\b/i);
+		expect(page).not.toContain('sourceDisplayName');
+	});
+});

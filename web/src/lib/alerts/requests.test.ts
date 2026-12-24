@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
 	ApiError,
+	alertFilterQuery,
 	batchSetAlertState,
 	clearCsrfToken,
 	createApiClient,
@@ -16,9 +17,12 @@ import {
 	getAlertTimeseries,
 	getAlertTimeline,
 	getRelatedAlerts,
+	listAlertGroupEvents,
+	listAlertGroups,
 	listAlerts,
 	listPcap,
 	listSuppressions,
+	setAlertGroupsState,
 	setAlertState,
 	setBearerToken,
 	setCsrfToken,
@@ -85,6 +89,7 @@ describe('alert list filters', () => {
 				src_ip: '10.0.0.5',
 				dst_ip: '2001:db8::1',
 				dst_port: '443',
+				proto: 'TCP',
 				asset_group: 'core',
 				status: 'acknowledged'
 			},
@@ -104,8 +109,172 @@ describe('alert list filters', () => {
 		expect(url.searchParams.get('src_ip')).toBe('10.0.0.5');
 		expect(url.searchParams.get('dst_ip')).toBe('2001:db8::1');
 		expect(url.searchParams.get('dst_port')).toBe('443');
+		expect(url.searchParams.get('proto')).toBe('TCP');
 		expect(url.searchParams.get('asset_group')).toBe('core');
 		expect(url.searchParams.get('status')).toBe('acknowledged');
+	});
+});
+
+describe('alert filter query conversion', () => {
+	it('converts a valid dst_port string to the numeric query value', () => {
+		expect(alertFilterQuery({ proto: 'TCP', dst_port: '0443' })).toEqual({
+			proto: 'TCP',
+			dst_port: 443
+		});
+		expect(alertFilterQuery({ dst_port: '0' })).toEqual({ dst_port: 0 });
+		expect(alertFilterQuery({ dst_port: 'not-a-port' })).toEqual({
+			dst_port: 'not-a-port'
+		});
+	});
+});
+
+describe('alert group endpoints', () => {
+	it('GET /alerts/groups forwards filters, proto and pagination', async () => {
+		const responseBody = { items: [], next_cursor: 'next', total_groups: 0 };
+		const fetchMock = vi.fn(async () => jsonResponse(responseBody));
+		await expect(
+			listAlertGroups(
+				{
+					limit: 50,
+					cursor: 'prev',
+					from: '2026-12-16T00:00:00Z',
+					to: '2026-12-16T12:00:00Z',
+					sensor_id: 'sensor-a',
+					signature_id: '2001,2002',
+					severity: '1,3',
+					event_type: 'scan_probe',
+					asset: 'web-1',
+					asset_name: 'web,db',
+					src_ip: '10.0.0.5',
+					dst_ip: '10.0.0.10',
+					dst_port: '443',
+					proto: 'TCP',
+					asset_group: 'core',
+					status: 'open',
+					q: 'ssh'
+				},
+				makeClient(fetchMock)
+			)
+		).resolves.toEqual(responseBody);
+		const url = new URL(requestFrom(fetchMock).url);
+		expect(url.pathname).toBe('/api/v1/alerts/groups');
+		expect(url.searchParams.get('limit')).toBe('50');
+		expect(url.searchParams.get('cursor')).toBe('prev');
+		expect(url.searchParams.get('from')).toBe('2026-12-16T00:00:00Z');
+		expect(url.searchParams.get('to')).toBe('2026-12-16T12:00:00Z');
+		expect(url.searchParams.get('sensor_id')).toBe('sensor-a');
+		expect(url.searchParams.get('signature_id')).toBe('2001,2002');
+		expect(url.searchParams.get('severity')).toBe('1,3');
+		expect(url.searchParams.get('event_type')).toBe('scan_probe');
+		expect(url.searchParams.get('asset')).toBe('web-1');
+		expect(url.searchParams.get('asset_name')).toBe('web,db');
+		expect(url.searchParams.get('src_ip')).toBe('10.0.0.5');
+		expect(url.searchParams.get('dst_ip')).toBe('10.0.0.10');
+		expect(url.searchParams.get('dst_port')).toBe('443');
+		expect(url.searchParams.get('proto')).toBe('TCP');
+		expect(url.searchParams.get('asset_group')).toBe('core');
+		expect(url.searchParams.get('status')).toBe('open');
+		expect(url.searchParams.get('q')).toBe('ssh');
+	});
+
+	it('GET /alerts/groups/events carries the required group key and scope', async () => {
+		const responseBody = { items: [], next_cursor: null, total_events: 0 };
+		const fetchMock = vi.fn(async () => jsonResponse(responseBody));
+		await expect(
+			listAlertGroupEvents(
+				{
+					sensor_id: 'sensor-a',
+					src_ip: '10.0.0.5',
+					dst_ip: '10.0.0.10',
+					dst_port: 443,
+					proto: 'TCP',
+					limit: 20,
+					cursor: 'next',
+					from: '2026-12-16T00:00:00Z',
+					to: '2026-12-16T12:00:00Z',
+					signature_id: '2001',
+					severity: '1,2',
+					event_type: 'scan_probe',
+					asset: 'web-1',
+					asset_name: 'web,db',
+					asset_group: 'core',
+					status: 'open',
+					q: 'ssh'
+				},
+				makeClient(fetchMock)
+			)
+		).resolves.toEqual(responseBody);
+		const url = new URL(requestFrom(fetchMock).url);
+		expect(url.pathname).toBe('/api/v1/alerts/groups/events');
+		expect(url.searchParams.get('sensor_id')).toBe('sensor-a');
+		expect(url.searchParams.get('src_ip')).toBe('10.0.0.5');
+		expect(url.searchParams.get('dst_ip')).toBe('10.0.0.10');
+		expect(url.searchParams.get('dst_port')).toBe('443');
+		expect(url.searchParams.get('proto')).toBe('TCP');
+		expect(url.searchParams.get('limit')).toBe('20');
+		expect(url.searchParams.get('cursor')).toBe('next');
+		expect(url.searchParams.get('from')).toBe('2026-12-16T00:00:00Z');
+		expect(url.searchParams.get('to')).toBe('2026-12-16T12:00:00Z');
+		expect(url.searchParams.get('signature_id')).toBe('2001');
+		expect(url.searchParams.get('severity')).toBe('1,2');
+		expect(url.searchParams.get('event_type')).toBe('scan_probe');
+		expect(url.searchParams.get('asset')).toBe('web-1');
+		expect(url.searchParams.get('asset_name')).toBe('web,db');
+		expect(url.searchParams.get('asset_group')).toBe('core');
+		expect(url.searchParams.get('status')).toBe('open');
+		expect(url.searchParams.get('q')).toBe('ssh');
+	});
+
+	it('POST /alerts/groups/state sends CSRF and the exact body', async () => {
+		setCsrfToken('csrf-token');
+		let seenBody: unknown;
+		const responseBody = {
+			updated: 3,
+			groups: [
+				{
+					sensor_id: 'sensor-a',
+					src_ip: '10.0.0.5',
+					dst_ip: '10.0.0.10',
+					dst_port: 443,
+					proto: 'TCP',
+					updated: 3,
+					status: 'acknowledged'
+				}
+			]
+		};
+		const fetchMock = vi.fn(async (request: Request) => {
+			seenBody = await request.clone().json();
+			return jsonResponse(responseBody);
+		});
+		const body = {
+			groups: [
+				{
+					sensor_id: 'sensor-a',
+					src_ip: '10.0.0.5',
+					dst_ip: '10.0.0.10',
+					dst_port: 443,
+					proto: 'TCP'
+				}
+			],
+			scope: {
+				from: '2026-12-16T00:00:00Z',
+				to: '2026-12-16T12:00:00Z',
+				status: 'open',
+				proto: 'TCP',
+				dst_port: 443,
+				severity: [1, 2],
+				signature_id: [2001]
+			},
+			status: 'acknowledged',
+			assignee_id: 'u-1',
+			note: 'bulk'
+		};
+		await expect(setAlertGroupsState(body, makeClient(fetchMock))).resolves.toEqual(responseBody);
+		const request = requestFrom(fetchMock);
+		expect(request.method).toBe('POST');
+		expect(new URL(request.url).pathname).toBe('/api/v1/alerts/groups/state');
+		expect(request.headers.get('x-csrf-token')).toBe('csrf-token');
+		expect(seenBody).toEqual(body);
 	});
 });
 

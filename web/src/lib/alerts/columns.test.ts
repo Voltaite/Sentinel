@@ -36,6 +36,9 @@ describe('alert column preferences', () => {
 			'status'
 		);
 		expect(alertGridTemplate(DEFAULT_ALERT_COLUMNS)).toContain('minmax(0,1fr)');
+		expect(ALERT_COLUMN_DEFS.find((column) => column.id === 'count')?.label).toBe(
+			'事件 / 告警'
+		);
 	});
 
 	it('reads known boolean fields, ignores unknown keys and never hides every column', () => {

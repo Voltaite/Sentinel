@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 import { loginAs, openAlertDrawer, readDownloadedFile, waitForAlertRow } from '../flows';
-import { DNS_ALERT, RELATED_ALERT } from '../seed-data';
+import { DNS_ALERT, HIGH_ALERT, RELATED_ALERT } from '../seed-data';
 import { readState } from '../state';
 
 test('batch triage, status filter, timeseries and export work on the alerts page', async ({
@@ -28,27 +28,43 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	expect(seriesUrl.searchParams.get('from')).toBeTruthy();
 	await expect(page.getByText(/告警时序/).first()).toBeVisible();
 
-	// --- multi-select and batch triage ---
-	const dnsCheckbox = page.getByLabel(`选择告警 ${DNS_ALERT.signatureZh}`);
-	const relatedCheckbox = page.getByLabel(`选择告警 ${RELATED_ALERT.signatureZh}`);
+	// --- multi-select groups and batch triage ---
+	const dnsCheckbox = page.getByLabel(`选择告警组 ${DNS_ALERT.signatureZh}`);
+	const relatedGroup = page
+		.locator('main li[data-testid="alert-group-item"]')
+		.filter({ hasText: RELATED_ALERT.signatureZh })
+		.first();
+	const relatedCheckbox = relatedGroup
+		.locator('input[type="checkbox"]')
+		.first();
+	await expect(relatedCheckbox).toHaveAttribute(
+		'aria-label',
+		`选择告警组 ${HIGH_ALERT.signatureZh}`
+	);
 	await dnsCheckbox.check();
 	await relatedCheckbox.check();
-	await expect(page.getByText('已选 2 条')).toBeVisible();
+	const batchBar = page.getByTestId('alert-group-batch-bar');
+	await expect(batchBar).toContainText('已选 2 组');
 	await page.getByLabel('批量处置状态').selectOption('closed');
 	await page.getByLabel('批量处置备注').fill('e2e batch note');
 	const [batchResponse] = await Promise.all([
 		page.waitForResponse(
 			(res) =>
-				res.url().endsWith('/api/v1/alerts/batch-state') &&
+				res.url().endsWith('/api/v1/alerts/groups/state') &&
 				res.request().method() === 'POST'
 		),
-		page.getByRole('button', { name: /批量处置（2）/ }).click()
+		page.getByTestId('alert-group-batch-submit').click()
 	]);
 	expect(batchResponse.status()).toBe(200);
-	const batchBody = (await batchResponse.json()) as { updated: number };
-	expect(batchBody.updated).toBe(2);
-	await expect(page.getByText('已批量更新 2 条告警')).toBeVisible();
-	await expect(page.getByText('已选 0 条')).toBeVisible();
+	const batchBody = (await batchResponse.json()) as {
+		updated: number;
+		groups: Array<{ updated: number; status: string }>;
+	};
+	expect(batchBody.groups).toHaveLength(2);
+	expect(batchBody.updated).toBe(3);
+	expect(batchBody.groups.every((group) => group.status === 'closed')).toBe(true);
+	await expect(page.getByText('已批量更新 2 个告警组，共 3 条告警')).toBeVisible();
+	await expect(batchBar).toContainText('已选 0 组');
 
 	// --- status filter writes URL, shows merged state without opening the drawer, survives reload ---
 	await page
@@ -59,7 +75,10 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	await expect.poll(() => new URL(page.url()).searchParams.get('status')).toBe('closed');
 	await waitForAlertRow(page, DNS_ALERT.signatureZh);
 	await expect(
-		page.locator('main li').filter({ hasText: DNS_ALERT.signatureZh }).first()
+		page
+			.locator('main li[data-testid="alert-group-item"]')
+			.filter({ hasText: DNS_ALERT.signatureZh })
+			.first()
 	).toContainText('已关闭');
 	await page.reload();
 	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
@@ -149,5 +168,9 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	expect(saveResponse.status()).toBe(200);
 	await expect(drawer.getByText('已保存备注：after filter disappear')).toBeVisible();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
-	await expect(page.locator('main li').filter({ hasText: DNS_ALERT.signatureZh })).toHaveCount(0);
+	await expect(
+		page
+			.locator('main li[data-testid="alert-group-item"]')
+			.filter({ hasText: DNS_ALERT.signatureZh })
+	).toHaveCount(0);
 });

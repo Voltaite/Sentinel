@@ -16,6 +16,7 @@ function sampleFilters(): AlertFilters {
 		src_ip: '10.0.0.5',
 		dst_ip: '10.0.0.10',
 		dst_port: '443',
+		proto: 'TCP',
 		asset_group: 'dmz',
 		asset: 'web-1',
 		asset_name: 'web,db',
@@ -36,6 +37,7 @@ describe('describeAlertFilterChips', () => {
 			'来源 IP',
 			'目标 IP',
 			'目的端口',
+			'协议',
 			'资产组',
 			'资产',
 			'资产名称',
@@ -47,6 +49,7 @@ describe('describeAlertFilterChips', () => {
 		expect(byKey.event_type).toBe('扫描探测、暴力破解');
 		expect(byKey.src_ip).toBe('10.0.0.5');
 		expect(byKey.dst_port).toBe('443');
+		expect(byKey.proto).toBe('TCP');
 		expect(byKey.status).toBe('已确认');
 	});
 
@@ -102,5 +105,10 @@ describe('removeAlertFilterChip', () => {
 		expect(withoutSeverity.severity).toEqual([]);
 		expect(withoutSeverity.signature_id).toBe('2001');
 		expect(filters.severity).toEqual([1, 3]);
+
+		const withoutProto = removeAlertFilterChip(filters, 'proto');
+		expect(withoutProto.proto).toBe('');
+		expect(withoutProto.dst_port).toBe('443');
+		expect(filters.proto).toBe('TCP');
 	});
 });

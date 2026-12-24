@@ -6,32 +6,29 @@
 
 	import {
 		ApiError,
-		batchSetAlertState,
 		describeApiError,
 		getAlert,
 		getAlertState,
 		getMe,
+		listAlertGroupEvents,
+		listAlertGroups,
 		listAlerts,
+		setAlertGroupsState,
 		setAlertState,
 		type AlertFocusQuery,
+		type AlertGroupEventItem,
+		type AlertGroupItem,
 		type AlertItem,
 		type AlertState,
 		type AlertStateStatus
 	} from '$lib/api/client';
 	import {
-		MAX_BATCH_ALERTS,
-		batchErrorMessage,
 		batchNeedsEmptyNoteConfirm,
 		buildAlertStateRequest,
-		buildBatchStateRequest,
 		triageErrorMessage,
 		validateNote
 	} from '$lib/alerts/actions';
-	import {
-		applyStateToAlert,
-		mergeTriageStates,
-		reconcileSelectedAlertIds
-	} from '$lib/alerts/state';
+	import { applyStateToAlert, mergeTriageStates } from '$lib/alerts/state';
 	import {
 		ALERT_COLUMN_DEFS,
 		DEFAULT_ALERT_COLUMNS,
@@ -59,12 +56,36 @@
 	} from '$lib/alerts/filters';
 	import { decideAlertUrlSync, isCurrentFocus } from '$lib/alerts/deepLink';
 	import {
-		alertCountLabel,
-		alertKey,
-		categoryLabel,
-		eventTypeLabel,
+		GROUP_ALERT_PAGE_SIZE,
+		GROUP_EVENT_PAGE_SIZE,
+		GROUP_PAGE_SIZE,
+		MAX_GROUP_BATCH,
+		allPageGroupsSelected,
+		buildEventAlertsQuery,
+		buildGroupEventsQuery,
+		buildGroupStateRequest,
+		clearGroupTriageErrors,
+		expandedCacheNeedsLoad,
+		groupBatchValidationError,
+		groupEventKey,
+		groupKey,
+		groupRuleDisplay,
+		groupStateErrorMessage,
+		mutationGuardCurrent,
+		planExpandedCacheRefresh,
+		reconcileSelectedGroupKeys,
+		refreshEpochCurrent,
+		removeSelectedGroupKeys,
+		resolveSelectedGroupSelectors,
+		somePageGroupsSelected,
+		summarizeGroupTriage,
+		togglePageGroupSelection,
+		type GroupTriageSummary
+	} from '$lib/alerts/group';
+	import {
 		EVENT_TYPE_LABELS,
-		hasTranslatedSignature,
+		alertKey,
+		eventTypeLabel,
 		protocolLabel,
 		resolveTriageStatus,
 		severityBadge,
@@ -73,7 +94,6 @@
 		triageNoticeLabel,
 		triageStatusMeta
 	} from '$lib/alerts/format';
-	import { sourceDisplayName } from '$lib/rules/format';
 	import {
 		isLatestRequest,
 		loadingOnStart,
@@ -93,16 +113,26 @@
 	import AlertTimeseries from '$lib/components/alerts/AlertTimeseries.svelte';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
 
-	const PAGE_SIZE = 50;
 	const MAX_PENDING_ALERTS = 500;
-	const ALERT_COUNT_HINT =
-		'同一传感器、同一规则签名、同一来源 IP 与目标 IP 的告警条数（不含端口与协议，不受其他筛选影响；未选时间窗时为全部保留数据）';
+	const GROUP_COUNT_HINT =
+		'事件次数为组内去重后的 60 秒时间桶数量；告警条数为原始告警行数（包含同组规则的命中）';
+	const GROUP_SEVERITY_HINT = '按组内最高严重级别显示（数值越小级别越高，1 = 严重）';
+	const GROUP_STATUS_HINT =
+		'组内全部告警状态一致时显示该状态；存在多种状态时显示「混合状态」与各状态条数';
+	const EMPTY_NOTE_CONFIRM = '备注留空会清空所选告警的原备注，是否继续？';
 
 	const timePresets = [
 		{ label: '最近 1 小时', hours: 1 },
 		{ label: '最近 24 小时', hours: 24 },
 		{ label: '最近 7 天', hours: 24 * 7 },
 		{ label: '最近 30 天', hours: 24 * 30 }
+	];
+
+	const GROUP_STATUS_ACTIONS: { status: AlertStateStatus; label: string }[] = [
+		{ status: 'acknowledged', label: '已确认' },
+		{ status: 'closed', label: '已关闭' },
+		{ status: 'false_positive', label: '标记为误报' },
+		{ status: 'open', label: '重新打开' }
 	];
 
 	type TextFilterField =
@@ -115,9 +145,30 @@
 		| 'src_ip'
 		| 'dst_ip'
 		| 'dst_port'
+		| 'proto'
 		| 'asset_group';
 
-	let alerts = $state<AlertItem[]>([]);
+	interface GroupEventsState {
+		items: AlertGroupEventItem[];
+		total: number;
+		nextCursor: string | null;
+		loading: boolean;
+		loadingMore: boolean;
+		loaded: boolean;
+		error: string | null;
+	}
+
+	interface EventAlertsState {
+		items: AlertItem[];
+		nextCursor: string | null;
+		loading: boolean;
+		loadingMore: boolean;
+		loaded: boolean;
+		error: string | null;
+	}
+
+	let groups = $state<AlertGroupItem[]>([]);
+	let totalGroups = $state(0);
 	let nextCursor = $state<string | null>(null);
 	let loading = $state(true);
 	let loadingMore = $state(false);
@@ -134,6 +185,7 @@
 	let lastFocusKey: string | null = null;
 	let focusToken = 0;
 
+	let selectedGroupKey = $state<string | null>(null);
 	let selectedKey = $state<string | null>(null);
 	let selectedAlert = $state<AlertItem | null>(null);
 	let drawerOpen = $state(false);
@@ -142,18 +194,20 @@
 	// to the list row rather than <body>.
 	let drawerOpener: HTMLElement | null = null;
 	let drawerOriginAlertId: string | null = null;
+	let drawerOriginGroupKey: string | null = null;
 	let searchInput: HTMLInputElement | undefined = $state();
 	let selectAllInput: HTMLInputElement | undefined = $state();
 
 	let triageStates = $state<Record<string, AlertState>>({});
 	let stateLoadingId = $state<string | null>(null);
 	let stateErrorByAlert = $state<Record<string, string>>({});
+	let stateRequestTokens: Record<string, number> = {};
 	let triageBusy = $state(false);
 	let triageError = $state<string | null>(null);
 	let triageNotice = $state<string | null>(null);
 
-	// Batch triage selection and column preferences.
-	let selectedBatchIds = $state<string[]>([]);
+	// Group batch selection and column preferences.
+	let selectedGroupKeys = $state<string[]>([]);
 	let batchStatus = $state<AlertStateStatus>('acknowledged');
 	let batchNote = $state('');
 	let batchAssignee = $state('');
@@ -161,6 +215,20 @@
 	let batchError = $state<string | null>(null);
 	let batchNotice = $state<string | null>(null);
 	let columnPrefs = $state<AlertColumnPrefs>({ ...DEFAULT_ALERT_COLUMNS });
+
+	// Lazily loaded group events and event -> raw alerts caches.
+	let expandedGroups = $state<Record<string, boolean>>({});
+	let groupEvents = $state<Record<string, GroupEventsState>>({});
+	let expandedEvents = $state<Record<string, boolean>>({});
+	let eventAlerts = $state<Record<string, EventAlertsState>>({});
+	let groupNotes = $state<Record<string, string>>({});
+	let groupTriageBusyKeys = $state<Record<string, boolean>>({});
+	let groupTriageErrors = $state<Record<string, string>>({});
+	let groupTriageTokens: Record<string, number> = {};
+	let groupTriageGeneration = 0;
+	let groupEventsTokens: Record<string, number> = {};
+	let eventAlertsTokens: Record<string, number> = {};
+	let expandedEpoch = 0;
 
 	let pendingAlerts = $state<AlertItem[]>([]);
 	let lagSkipped = $state(0);
@@ -171,14 +239,19 @@
 	let readOnlyMessage = $derived(readOnlyReason($sessionStore.user));
 	let newCount = $derived(countMatchingAlerts(pendingAlerts, filters));
 	let activeCount = $derived(activeFilterCount(filters));
+	let groupTriageSummaries = $derived.by(() => {
+		const map: Record<string, GroupTriageSummary> = {};
+		for (const group of groups) {
+			map[groupKey(group)] = summarizeGroupTriage(group.triage_status, group.triage_counts);
+		}
+		return map;
+	});
 	let triageReadout = $derived(
 		buildTriageReadout(
-			alerts.map((alert) => ({
-				severity: alert.severity,
-				status: resolveTriageStatus(
-					triageStates[alert.alert_id]?.status,
-					alert.triage_status
-				)
+			groups.map((group) => ({
+				severity: group.severity,
+				status: group.triage_status,
+				triage_counts: group.triage_counts
 			}))
 		)
 	);
@@ -190,13 +263,13 @@
 	let severityCounts = $derived(triageReadout.severityCounts);
 	let severityTotal = $derived(triageReadout.severityTotal);
 	let selectedIndex = $derived(
-		selectedKey ? alerts.findIndex((alert) => alertKey(alert) === selectedKey) : -1
+		selectedGroupKey
+			? groups.findIndex((group) => groupKey(group) === selectedGroupKey)
+			: -1
 	);
-	let allPageSelected = $derived(
-		alerts.length > 0 && alerts.every((alert) => selectedBatchIds.includes(alert.alert_id))
-	);
+	let allPageSelected = $derived(allPageGroupsSelected(groups, selectedGroupKeys));
 	let somePageSelected = $derived(
-		!allPageSelected && alerts.some((alert) => selectedBatchIds.includes(alert.alert_id))
+		!allPageSelected && somePageGroupsSelected(groups, selectedGroupKeys)
 	);
 	$effect(() => {
 		if (selectAllInput) selectAllInput.indeterminate = somePageSelected;
@@ -249,6 +322,10 @@
 		return 'border-sev4-line bg-sev4-bg text-sev4';
 	}
 
+	function groupStatusDot(summary: GroupTriageSummary): string {
+		return summary.mixed ? 'bg-warn' : statusDot[summary.status];
+	}
+
 	// --- URL sync -----------------------------------------------------------
 
 	let urlInitialized = false;
@@ -273,8 +350,19 @@
 		drawerOpen = false;
 		drawerOpener = null;
 		drawerOriginAlertId = null;
+		drawerOriginGroupKey = null;
 		selectedKey = null;
 		selectedAlert = null;
+	}
+
+	function groupKeyForAlert(alert: AlertItem): string {
+		return groupKey({
+			sensor_id: alert.sensor_id,
+			src_ip: alert.src_ip,
+			dst_ip: alert.dest_ip,
+			dst_port: alert.dest_port,
+			proto: alert.proto
+		});
 	}
 
 	function syncFromUrl(search: string): void {
@@ -297,7 +385,9 @@
 			filters = cloneAlertFilters(decision.filters);
 			draft = cloneAlertFilters(decision.filters);
 			activePresetHours = null;
-			selectedBatchIds = [];
+			selectedGroupKeys = [];
+			selectedGroupKey = null;
+			resetExpandedCaches();
 			batchError = null;
 			batchNotice = null;
 			resetDrawerSelection();
@@ -306,7 +396,8 @@
 			loadMoreError = null;
 			loading = false;
 			loadingMore = false;
-			alerts = [];
+			groups = [];
+			totalGroups = 0;
 			nextCursor = null;
 			clearPendingAlerts();
 			triageNotice = null;
@@ -324,7 +415,9 @@
 				decision.filters.from,
 				decision.filters.to
 			);
-			selectedBatchIds = [];
+			selectedGroupKeys = [];
+			selectedGroupKey = null;
+			resetExpandedCaches();
 			batchError = null;
 			batchNotice = null;
 			resetDrawerSelection();
@@ -389,7 +482,9 @@
 		filterError = null;
 		filters = next;
 		draft = cloneAlertFilters(next);
-		selectedBatchIds = [];
+		selectedGroupKeys = [];
+		selectedGroupKey = null;
+		resetExpandedCaches();
 		batchError = null;
 		batchNotice = null;
 		writeFiltersToUrl(next);
@@ -459,7 +554,139 @@
 		reconnectGap = false;
 	}
 
-	async function loadFirstPage(filterOverride?: AlertFilters, silent = false): Promise<void> {
+	function eventKeyGroup(key: string): string | null {
+		try {
+			const parsed: unknown = JSON.parse(key);
+			if (Array.isArray(parsed) && typeof parsed[0] === 'string') return parsed[0];
+		} catch {
+			// Not an event cache key.
+		}
+		return null;
+	}
+
+	function resetExpandedCaches(): void {
+		expandedEpoch += 1;
+		// Filter/URL changes also invalidate in-flight group/batch mutations so
+		// their late responses cannot write notices or reload the new filter.
+		groupTriageGeneration += 1;
+		expandedGroups = {};
+		groupEvents = {};
+		expandedEvents = {};
+		eventAlerts = {};
+		groupEventsTokens = {};
+		eventAlertsTokens = {};
+		groupNotes = {};
+		groupTriageErrors = clearGroupTriageErrors(groupTriageErrors);
+	}
+
+	function pruneExpandedCaches(visibleGroups: readonly AlertGroupItem[]): void {
+		const visible = new Set(visibleGroups.map(groupKey));
+		const nextExpandedGroups: Record<string, boolean> = {};
+		for (const [key, value] of Object.entries(expandedGroups)) {
+			if (visible.has(key)) nextExpandedGroups[key] = value;
+		}
+		expandedGroups = nextExpandedGroups;
+
+		const nextGroupEvents: Record<string, GroupEventsState> = {};
+		for (const [key, value] of Object.entries(groupEvents)) {
+			if (visible.has(key)) nextGroupEvents[key] = value;
+		}
+		groupEvents = nextGroupEvents;
+
+		const nextExpandedEvents: Record<string, boolean> = {};
+		for (const [key, value] of Object.entries(expandedEvents)) {
+			const owner = eventKeyGroup(key);
+			if (owner !== null && visible.has(owner)) nextExpandedEvents[key] = value;
+		}
+		expandedEvents = nextExpandedEvents;
+
+		const nextEventAlerts: Record<string, EventAlertsState> = {};
+		for (const [key, value] of Object.entries(eventAlerts)) {
+			const owner = eventKeyGroup(key);
+			if (owner !== null && visible.has(owner)) nextEventAlerts[key] = value;
+		}
+		eventAlerts = nextEventAlerts;
+
+		const nextErrors: Record<string, string> = {};
+		for (const [key, value] of Object.entries(groupTriageErrors)) {
+			if (visible.has(key)) nextErrors[key] = value;
+		}
+		groupTriageErrors = nextErrors;
+	}
+
+	function applyExpandedCacheRefreshPlan(): string[] {
+		const plan = planExpandedCacheRefresh({
+			expandedGroups,
+			groupEvents,
+			expandedEvents,
+			eventAlerts,
+			visibleGroupKeys: groups.map(groupKey)
+		});
+		expandedEpoch += 1;
+		expandedGroups = plan.expandedGroups;
+		groupEvents = plan.groupEvents;
+		expandedEvents = plan.expandedEvents;
+		eventAlerts = plan.eventAlerts;
+		groupEventsTokens = {};
+		eventAlertsTokens = {};
+		groupTriageErrors = clearGroupTriageErrors(groupTriageErrors);
+		return plan.reloadGroupKeys;
+	}
+
+	async function refreshExpandedAfterMutation(): Promise<void> {
+		const reloadKeys = applyExpandedCacheRefreshPlan();
+		const epoch = expandedEpoch;
+		for (const key of reloadKeys) {
+			if (!refreshEpochCurrent(epoch, expandedEpoch)) return;
+			if (!expandedGroups[key]) continue;
+			const group = groups.find((item) => groupKey(item) === key);
+			if (!group) continue;
+			await loadGroupEvents(group);
+		}
+	}
+
+	function collectLoadedAlerts(): AlertItem[] {
+		const items: AlertItem[] = [];
+		for (const state of Object.values(eventAlerts)) {
+			items.push(...state.items);
+		}
+		return items;
+	}
+
+	function findLoadedAlert(alertId: string): AlertItem | null {
+		for (const state of Object.values(eventAlerts)) {
+			const match = state.items.find((item) => item.alert_id === alertId);
+			if (match) return match;
+		}
+		return null;
+	}
+
+	function patchAlertInCaches(
+		alertId: string,
+		state: Pick<AlertState, 'status' | 'assignee_id' | 'updated_at'>
+	): void {
+		let changed = false;
+		const next: Record<string, EventAlertsState> = {};
+		for (const [key, entry] of Object.entries(eventAlerts)) {
+			if (entry.items.some((item) => item.alert_id === alertId)) {
+				changed = true;
+				next[key] = {
+					...entry,
+					items: entry.items.map((item) =>
+						item.alert_id === alertId ? applyStateToAlert(item, state) : item
+					)
+				};
+			} else {
+				next[key] = entry;
+			}
+		}
+		if (changed) eventAlerts = next;
+	}
+
+	async function loadFirstPage(
+		filterOverride?: AlertFilters,
+		silent = false
+	): Promise<number | null> {
 		const active = cloneAlertFilters(filterOverride ?? filters);
 		const current = nextRequestTicket(requestId);
 		requestId = current;
@@ -471,37 +698,45 @@
 			clearPendingAlerts();
 		}
 		try {
-			const result = await listAlerts({ limit: PAGE_SIZE, ...buildAlertListQuery(active) });
-			if (!isLatestRequest(current, requestId)) return;
-			alerts = result.items;
+			const result = await listAlertGroups({
+				limit: GROUP_PAGE_SIZE,
+				...buildAlertListQuery(active)
+			});
+			if (!isLatestRequest(current, requestId)) return null;
+			groups = result.items;
+			totalGroups = result.total_groups;
 			nextCursor = result.next_cursor ?? null;
 			firstLoadError = null;
-			const preservedId = selectedAlert?.alert_id;
-			const nextStates = mergeTriageStates(
-				alerts,
-				triageStates,
-				preservedId ? [preservedId] : []
-			);
-			triageStates = nextStates;
-			selectedBatchIds = reconcileSelectedAlertIds(selectedBatchIds, alerts);
-			pendingAlerts = reconcilePendingAlerts(pendingAlerts, alerts);
-			if (selectedKey) {
-				const match = alerts.find((alert) => alertKey(alert) === selectedKey);
-				if (match) selectedAlert = match;
+			if (!silent) {
+				selectedGroupKeys = reconcileSelectedGroupKeys(selectedGroupKeys, groups);
+			}
+			if (
+				selectedGroupKey !== null &&
+				!groups.some((group) => groupKey(group) === selectedGroupKey)
+			) {
+				selectedGroupKey = null;
+			}
+			pruneExpandedCaches(groups);
+			const loadedAlerts = collectLoadedAlerts();
+			if (loadedAlerts.length > 0) {
+				pendingAlerts = reconcilePendingAlerts(pendingAlerts, loadedAlerts);
 			}
 			if (selectedAlert) {
-				const state = nextStates[selectedAlert.alert_id];
+				const state = triageStates[selectedAlert.alert_id];
 				if (state) selectedAlert = applyStateToAlert(selectedAlert, state);
 			}
+			return current;
 		} catch (error) {
-			if (!isLatestRequest(current, requestId)) return;
+			if (!isLatestRequest(current, requestId)) return null;
 			if (silent) {
 				if (!triageError) triageError = `列表刷新失败：${describeApiError(error)}`;
 			} else {
-				alerts = [];
+				groups = [];
+				totalGroups = 0;
 				nextCursor = null;
 				firstLoadError = describeApiError(error);
 			}
+			return null;
 		} finally {
 			// The latest request always ends loading, even when it was a silent
 			// refresh that superseded a skeleton-producing initial load.
@@ -511,7 +746,7 @@
 
 	/**
 	 * Open the alert named by URL `?alert_id=` (used by the dashboard's recent
-	 * events table). Prefer the row already loaded; otherwise fetch the alert
+	 * events table). Prefer an already-expanded row; otherwise fetch the alert
 	 * directly with the active time/sensor focus. A failed lookup is shown as a
 	 * dismissible notice and never changes the list filters.
 	 */
@@ -525,7 +760,7 @@
 			if (isCurrentFocus(token, focusToken, id, focusAlertId)) focusAlertId = null;
 			return;
 		}
-		const existing = alerts.find((alert) => alert.alert_id === id);
+		const existing = findLoadedAlert(id);
 		if (existing) {
 			if (!isCurrentFocus(token, focusToken, id, focusAlertId)) return;
 			focusAlertId = null;
@@ -556,17 +791,17 @@
 		loadMoreError = null;
 		const cursor = nextCursor;
 		try {
-			const result = await listAlerts({
-				limit: PAGE_SIZE,
+			const result = await listAlertGroups({
+				limit: GROUP_PAGE_SIZE,
 				cursor,
 				...buildAlertListQuery(filters)
 			});
 			if (!isLatestRequest(current, requestId)) return;
-			const seen = new Set(alerts.map(alertKey));
-			const fresh = result.items.filter((item) => !seen.has(alertKey(item)));
-			alerts = [...alerts, ...fresh];
+			const seen = new Set(groups.map(groupKey));
+			const fresh = result.items.filter((item) => !seen.has(groupKey(item)));
+			groups = [...groups, ...fresh];
+			totalGroups = result.total_groups;
 			nextCursor = result.next_cursor ?? null;
-			pendingAlerts = reconcilePendingAlerts(pendingAlerts, alerts);
 		} catch (error) {
 			if (!isLatestRequest(current, requestId)) return;
 			// Keep loaded rows and nextCursor so retry resumes at the same cursor.
@@ -580,29 +815,243 @@
 		if (filterError) return;
 		triageError = null;
 		triageNotice = null;
-		selectedBatchIds = [];
+		selectedGroupKeys = [];
 		batchError = null;
 		batchNotice = null;
+		groupTriageErrors = clearGroupTriageErrors(groupTriageErrors);
+		groupTriageGeneration += 1;
+		const refreshEpoch = expandedEpoch;
 		clearPendingAlerts();
-		void loadFirstPage(filters);
+		void loadFirstPage(filters).then((ticket) => {
+			if (ticket === null || requestId !== ticket) return;
+			if (!refreshEpochCurrent(refreshEpoch, expandedEpoch)) return;
+			void refreshExpandedAfterMutation();
+		});
+	}
+
+	// --- group events and raw alerts ---------------------------------------
+
+	function aliveEpoch(epoch: number): boolean {
+		return epoch === expandedEpoch;
+	}
+
+	async function loadGroupEvents(
+		group: AlertGroupItem,
+		options: { append?: boolean } = {}
+	): Promise<boolean> {
+		const key = groupKey(group);
+		const epoch = expandedEpoch;
+		const token = (groupEventsTokens[key] ?? 0) + 1;
+		groupEventsTokens[key] = token;
+		const append = options.append ?? false;
+		const previous = groupEvents[key];
+		const cursor = append ? (previous?.nextCursor ?? null) : null;
+		if (append && !cursor) return false;
+		const keepItems = append && previous ? previous.items : [];
+		groupEvents = {
+			...groupEvents,
+			[key]: {
+				items: keepItems,
+				total: previous?.total ?? 0,
+				nextCursor: previous?.nextCursor ?? null,
+				loading: !append,
+				loadingMore: append,
+				loaded: previous?.loaded ?? false,
+				error: null
+			}
+		};
+		try {
+			const result = await listAlertGroupEvents(
+				buildGroupEventsQuery(group, filters, {
+					limit: GROUP_EVENT_PAGE_SIZE,
+					...(append && cursor ? { cursor } : {})
+				})
+			);
+			if (!aliveEpoch(epoch) || groupEventsTokens[key] !== token) return false;
+			const baseItems = append ? (groupEvents[key]?.items ?? []) : [];
+			const seen = new Set(baseItems.map((event) => event.event_start));
+			const fresh = result.items.filter((event) => !seen.has(event.event_start));
+			groupEvents = {
+				...groupEvents,
+				[key]: {
+					items: [...baseItems, ...fresh],
+					total: result.total_events,
+					nextCursor: result.next_cursor ?? null,
+					loading: false,
+					loadingMore: false,
+					loaded: true,
+					error: null
+				}
+			};
+			return true;
+		} catch (error) {
+			if (!aliveEpoch(epoch) || groupEventsTokens[key] !== token) return false;
+			const current = groupEvents[key];
+			groupEvents = {
+				...groupEvents,
+				[key]: {
+					items: current?.items ?? [],
+					total: current?.total ?? 0,
+					nextCursor: current?.nextCursor ?? null,
+					loading: false,
+					loadingMore: false,
+					loaded: current?.loaded ?? false,
+					error: describeApiError(error)
+				}
+			};
+			return false;
+		}
+	}
+
+	async function loadEventAlerts(
+		group: AlertGroupItem,
+		event: Pick<AlertGroupEventItem, 'event_start' | 'event_end'>,
+		options: { append?: boolean } = {}
+	): Promise<boolean> {
+		const gkey = groupKey(group);
+		const ekey = groupEventKey(gkey, event.event_start);
+		const epoch = expandedEpoch;
+		const token = (eventAlertsTokens[ekey] ?? 0) + 1;
+		eventAlertsTokens[ekey] = token;
+		const append = options.append ?? false;
+		const previous = eventAlerts[ekey];
+		const cursor = append ? (previous?.nextCursor ?? null) : null;
+		const query = buildEventAlertsQuery(group, event, filters);
+		if (!query) {
+			eventAlerts = {
+				...eventAlerts,
+				[ekey]: {
+					items: [],
+					nextCursor: null,
+					loading: false,
+					loadingMore: false,
+					loaded: true,
+					error: null
+				}
+			};
+			return true;
+		}
+		if (append && !cursor) return false;
+		const keepItems = append && previous ? previous.items : [];
+		eventAlerts = {
+			...eventAlerts,
+			[ekey]: {
+				items: keepItems,
+				nextCursor: previous?.nextCursor ?? null,
+				loading: !append,
+				loadingMore: append,
+				loaded: previous?.loaded ?? false,
+				error: null
+			}
+		};
+		try {
+			const result = await listAlerts({
+				...query,
+				limit: GROUP_ALERT_PAGE_SIZE,
+				...(append && cursor ? { cursor } : {})
+			});
+			if (!aliveEpoch(epoch) || eventAlertsTokens[ekey] !== token) return false;
+			const baseItems = append ? (eventAlerts[ekey]?.items ?? []) : [];
+			const seen = new Set(baseItems.map((item) => item.alert_id));
+			const fresh = result.items.filter((item) => !seen.has(item.alert_id));
+			const items = [...baseItems, ...fresh];
+			eventAlerts = {
+				...eventAlerts,
+				[ekey]: {
+					items,
+					nextCursor: result.next_cursor ?? null,
+					loading: false,
+					loadingMore: false,
+					loaded: true,
+					error: null
+				}
+			};
+			if (result.items.length > 0) {
+				triageStates = mergeTriageStates(
+					result.items,
+					triageStates,
+					Object.keys(triageStates)
+				);
+			}
+			return true;
+		} catch (error) {
+			if (!aliveEpoch(epoch) || eventAlertsTokens[ekey] !== token) return false;
+			const current = eventAlerts[ekey];
+			eventAlerts = {
+				...eventAlerts,
+				[ekey]: {
+					items: current?.items ?? [],
+					nextCursor: current?.nextCursor ?? null,
+					loading: false,
+					loadingMore: false,
+					loaded: current?.loaded ?? false,
+					error: describeApiError(error)
+				}
+			};
+			return false;
+		}
+	}
+
+	function toggleGroup(group: AlertGroupItem): void {
+		const key = groupKey(group);
+		if (expandedGroups[key]) {
+			expandedGroups = { ...expandedGroups, [key]: false };
+			return;
+		}
+		expandedGroups = { ...expandedGroups, [key]: true };
+		if (expandedCacheNeedsLoad(groupEvents[key], true)) {
+			void loadGroupEvents(group);
+		}
+	}
+
+	function toggleEvent(
+		group: AlertGroupItem,
+		event: Pick<AlertGroupEventItem, 'event_start' | 'event_end'>
+	): void {
+		const ekey = groupEventKey(groupKey(group), event.event_start);
+		if (expandedEvents[ekey]) {
+			expandedEvents = { ...expandedEvents, [ekey]: false };
+			return;
+		}
+		expandedEvents = { ...expandedEvents, [ekey]: true };
+		if (expandedCacheNeedsLoad(eventAlerts[ekey], true)) {
+			void loadEventAlerts(group, event);
+		}
 	}
 
 	// --- selection & drawer -------------------------------------------------
 
+	function bumpStateRequest(id: string): number {
+		const next = (stateRequestTokens[id] ?? 0) + 1;
+		stateRequestTokens[id] = next;
+		return next;
+	}
+
+	function preserveSelectedTriageState(): void {
+		const keep: Record<string, AlertState> = {};
+		const id = selectedAlert?.alert_id;
+		if (id && triageStates[id]) keep[id] = triageStates[id];
+		triageStates = keep;
+	}
+
 	async function refreshState(alert: AlertItem): Promise<AlertState> {
 		const id = alert.alert_id;
+		const token = bumpStateRequest(id);
 		stateLoadingId = id;
 		const nextErrors = { ...stateErrorByAlert };
 		delete nextErrors[id];
 		stateErrorByAlert = nextErrors;
 		try {
 			const state = await getAlertState(id);
+			if (stateRequestTokens[id] !== token) return state;
 			triageStates = { ...triageStates, [id]: state };
 			if (stateLoadingId === id) stateLoadingId = null;
 			return state;
 		} catch (error) {
-			stateErrorByAlert = { ...stateErrorByAlert, [id]: describeApiError(error) };
-			if (stateLoadingId === id) stateLoadingId = null;
+			if (stateRequestTokens[id] === token) {
+				stateErrorByAlert = { ...stateErrorByAlert, [id]: describeApiError(error) };
+				if (stateLoadingId === id) stateLoadingId = null;
+			}
 			throw error;
 		}
 	}
@@ -615,6 +1064,7 @@
 		const wasOpen = drawerOpen;
 		if (!wasOpen) {
 			drawerOriginAlertId = alert.alert_id;
+			drawerOriginGroupKey = groupKeyForAlert(alert);
 			const active = typeof document !== 'undefined' ? document.activeElement : null;
 			drawerOpener =
 				active instanceof HTMLElement && active.closest('main li') ? active : null;
@@ -634,9 +1084,11 @@
 	function closeDrawer(): void {
 		const opener = drawerOpener;
 		const originId = drawerOriginAlertId;
+		const originGroupKey = drawerOriginGroupKey;
 		drawerOpen = false;
 		drawerOpener = null;
 		drawerOriginAlertId = null;
+		drawerOriginGroupKey = null;
 		if (typeof document === 'undefined') return;
 		// Wait for the drawer to unmount (its modalFocus destroy may run first),
 		// then return focus to the original trigger or the matching list row.
@@ -645,37 +1097,48 @@
 				opener.focus({ preventScroll: true });
 				return;
 			}
-			if (!originId) return;
-			const row = document.querySelector<HTMLElement>(
-				`main li button[data-alert-row-id="${CSS.escape(originId)}"]`
-			);
-			row?.focus({ preventScroll: true });
+			if (originId) {
+				const row = document.querySelector<HTMLElement>(
+					`main li button[data-alert-row-id="${CSS.escape(originId)}"]`
+				);
+				if (row) {
+					row.focus({ preventScroll: true });
+					return;
+				}
+			}
+			if (originGroupKey) {
+				const groupRow = Array.from(
+					document.querySelectorAll<HTMLElement>(
+						'main li button[data-testid="alert-group-row"]'
+					)
+				).find((element) => element.dataset.groupKey === originGroupKey);
+				if (groupRow) {
+					groupRow.focus({ preventScroll: true });
+					return;
+				}
+			}
+			const fallback =
+				document.querySelector<HTMLElement>('main li button[data-testid="alert-group-row"]') ??
+				document.querySelector<HTMLElement>('main li button') ??
+				document.querySelector<HTMLElement>('main [data-testid="alerts-heading"]') ??
+				document.querySelector<HTMLElement>('main h1[tabindex="-1"]');
+			fallback?.focus({ preventScroll: true });
 		});
 	}
 
-	function selectAlertAt(index: number): void {
-		const target = alerts[index];
+	function selectGroupAt(index: number): void {
+		const target = groups[index];
 		if (!target) return;
-		const nextKey = alertKey(target);
-		const changed = selectedKey !== nextKey;
-		selectedKey = nextKey;
-		selectedAlert = target;
-		if (drawerOpen && changed) {
-			triageError = null;
-			triageNotice = null;
-			void refreshState(target).catch(() => {
-				// Shown inside the drawer.
-			});
-		}
+		selectedGroupKey = groupKey(target);
 	}
 
-	function setBatchSelection(alertId: string, selected: boolean): void {
+	function setGroupSelection(key: string, selected: boolean): void {
 		if (selected) {
-			if (!selectedBatchIds.includes(alertId)) {
-				selectedBatchIds = [...selectedBatchIds, alertId];
+			if (!selectedGroupKeys.includes(key)) {
+				selectedGroupKeys = [...selectedGroupKeys, key];
 			}
 		} else {
-			selectedBatchIds = selectedBatchIds.filter((id) => id !== alertId);
+			selectedGroupKeys = selectedGroupKeys.filter((item) => item !== key);
 		}
 		batchError = null;
 		batchNotice = null;
@@ -683,16 +1146,7 @@
 
 	function toggleAllPage(event: Event): void {
 		const checked = (event.currentTarget as HTMLInputElement).checked;
-		const pageIds = alerts.map((alert) => alert.alert_id);
-		if (checked) {
-			const next = [...selectedBatchIds];
-			for (const id of pageIds) {
-				if (!next.includes(id)) next.push(id);
-			}
-			selectedBatchIds = next;
-		} else {
-			selectedBatchIds = selectedBatchIds.filter((id) => !pageIds.includes(id));
-		}
+		selectedGroupKeys = togglePageGroupSelection(selectedGroupKeys, groups, checked);
 		batchError = null;
 		batchNotice = null;
 	}
@@ -703,7 +1157,7 @@
 	}
 
 	function clearBatchSelection(): void {
-		selectedBatchIds = [];
+		selectedGroupKeys = [];
 		batchError = null;
 		batchNotice = null;
 	}
@@ -722,19 +1176,105 @@
 		}
 	}
 
-	async function submitBatchTriage(): Promise<void> {
+	function setGroupTriageError(key: string, message: string | null): void {
+		const next = { ...groupTriageErrors };
+		if (message === null) delete next[key];
+		else next[key] = message;
+		groupTriageErrors = next;
+	}
+
+	async function performGroupTriage(
+		group: AlertGroupItem,
+		status: AlertStateStatus,
+		noteOverride?: string
+	): Promise<boolean> {
+		const key = groupKey(group);
+		if (!canWrite) {
+			triageError = readOnlyMessage;
+			setGroupTriageError(key, readOnlyMessage);
+			return false;
+		}
+		if (groupTriageBusyKeys[key]) return false;
+		const note = noteOverride ?? groupNotes[key] ?? '';
+		const noteValidation = note.trim() ? validateNote(note) : null;
+		if (noteValidation) {
+			triageError = noteValidation;
+			setGroupTriageError(key, noteValidation);
+			return false;
+		}
+		if (
+			batchNeedsEmptyNoteConfirm(note) &&
+			typeof confirm === 'function' &&
+			!confirm(EMPTY_NOTE_CONFIRM)
+		) {
+			return false;
+		}
+		const token = (groupTriageTokens[key] ?? 0) + 1;
+		groupTriageTokens[key] = token;
+		const generation = groupTriageGeneration;
+		groupTriageBusyKeys = { ...groupTriageBusyKeys, [key]: true };
+		setGroupTriageError(key, null);
+		triageError = null;
+		triageNotice = null;
+		try {
+			const result = await setAlertGroupsState(
+				buildGroupStateRequest([group], filters, status, note)
+			);
+			if (
+				!mutationGuardCurrent(
+					token,
+					groupTriageTokens[key] ?? 0,
+					generation,
+					groupTriageGeneration
+				)
+			) {
+				return false;
+			}
+			triageNotice = `${triageNoticeLabel(status)}（更新 ${formatNumber(result.updated)} 条告警）`;
+			groupNotes = { ...groupNotes, [key]: '' };
+			selectedGroupKeys = removeSelectedGroupKeys(selectedGroupKeys, [key]);
+			// The group response has no per-alert timestamps/assignees; keep
+			// the selected drawer state but drop other cached alert states.
+			preserveSelectedTriageState();
+			await loadFirstPage(undefined, true);
+			await refreshExpandedAfterMutation();
+			if (selectedAlert && drawerOpen) {
+				void refreshState(selectedAlert).catch(() => {});
+			}
+			return true;
+		} catch (error) {
+			if (
+				mutationGuardCurrent(
+					token,
+					groupTriageTokens[key] ?? 0,
+					generation,
+					groupTriageGeneration
+				)
+			) {
+				const message = groupStateErrorMessage(error);
+				triageError = message;
+				setGroupTriageError(key, message);
+			}
+			return false;
+		} finally {
+			if (groupTriageTokens[key] === token) {
+				const next = { ...groupTriageBusyKeys };
+				delete next[key];
+				groupTriageBusyKeys = next;
+			}
+		}
+	}
+
+	async function submitBatchGroupTriage(): Promise<void> {
 		if (!canWrite) {
 			batchError = readOnlyMessage;
 			return;
 		}
 		if (batchBusy) return;
-		const ids = [...selectedBatchIds];
-		if (ids.length === 0) {
-			batchError = '请先选择至少一条告警';
-			return;
-		}
-		if (ids.length > MAX_BATCH_ALERTS) {
-			batchError = `单次批量处置最多 ${MAX_BATCH_ALERTS} 条告警`;
+		const keys = [...selectedGroupKeys];
+		const validation = groupBatchValidationError(keys.length);
+		if (validation) {
+			batchError = validation;
 			return;
 		}
 		const noteValidation = batchNote.trim() ? validateNote(batchNote) : null;
@@ -745,36 +1285,41 @@
 		if (
 			batchNeedsEmptyNoteConfirm(batchNote) &&
 			typeof confirm === 'function' &&
-			!confirm('备注留空会清空所选告警的原备注，是否继续？')
+			!confirm(EMPTY_NOTE_CONFIRM)
 		) {
 			return;
 		}
+		const resolved = resolveSelectedGroupSelectors(keys);
+		if (resolved.invalidKeys.length > 0) {
+			selectedGroupKeys = removeSelectedGroupKeys(selectedGroupKeys, resolved.invalidKeys);
+			batchError = `已移除 ${formatNumber(resolved.invalidKeys.length)} 个失效的已选告警组，请重新确认后提交`;
+			return;
+		}
+		const selectedGroups = resolved.groups;
+		const generation = groupTriageGeneration;
 		batchBusy = true;
 		batchError = null;
 		batchNotice = null;
 		try {
-			const result = await batchSetAlertState(
-				buildBatchStateRequest(ids, batchStatus, batchNote, batchAssignee)
+			const result = await setAlertGroupsState(
+				buildGroupStateRequest(selectedGroups, filters, batchStatus, batchNote, batchAssignee)
 			);
-			let nextStates = { ...triageStates };
-			for (const item of result.items) {
-				if (!item.alert_id) continue;
-				nextStates = { ...nextStates, [item.alert_id]: item };
-				alerts = alerts.map((alert) =>
-					alert.alert_id === item.alert_id ? applyStateToAlert(alert, item) : alert
-				);
-				if (selectedAlert && selectedAlert.alert_id === item.alert_id) {
-					selectedAlert = applyStateToAlert(selectedAlert, item);
-				}
-			}
-			triageStates = nextStates;
-			batchNotice = `已批量更新 ${formatNumber(result.updated)} 条告警`;
+			if (!mutationGuardCurrent(0, 0, generation, groupTriageGeneration)) return;
+			batchNotice = `已批量更新 ${formatNumber(selectedGroups.length)} 个告警组，共 ${formatNumber(result.updated)} 条告警`;
 			batchNote = '';
 			batchAssignee = '';
-			selectedBatchIds = [];
+			selectedGroupKeys = [];
+			groupTriageErrors = clearGroupTriageErrors(groupTriageErrors);
+			preserveSelectedTriageState();
 			await loadFirstPage(undefined, true);
+			await refreshExpandedAfterMutation();
+			if (selectedAlert && drawerOpen) {
+				void refreshState(selectedAlert).catch(() => {});
+			}
 		} catch (error) {
-			batchError = batchErrorMessage(error);
+			if (mutationGuardCurrent(0, 0, generation, groupTriageGeneration)) {
+				batchError = groupStateErrorMessage(error, { batch: true });
+			}
 		} finally {
 			batchBusy = false;
 		}
@@ -803,15 +1348,22 @@
 			}
 			const noteToSend = note !== undefined ? note : (current?.note ?? null);
 			const updated = await setAlertState(id, buildAlertStateRequest(status, noteToSend));
+			bumpStateRequest(id);
+			if (stateLoadingId === id) stateLoadingId = null;
+			const nextErrors = { ...stateErrorByAlert };
+			delete nextErrors[id];
+			stateErrorByAlert = nextErrors;
 			triageStates = { ...triageStates, [id]: updated };
-			alerts = alerts.map((item) =>
-				item.alert_id === id ? applyStateToAlert(item, updated) : item
-			);
+			patchAlertInCaches(id, updated);
 			if (selectedAlert && selectedAlert.alert_id === id) {
 				selectedAlert = applyStateToAlert(selectedAlert, updated);
 			}
 			triageNotice = triageNoticeLabel(status);
 			await loadFirstPage(undefined, true);
+			await refreshExpandedAfterMutation();
+			if (selectedAlert && selectedAlert.alert_id === id) {
+				selectedAlert = applyStateToAlert(selectedAlert, updated);
+			}
 			return true;
 		} catch (error) {
 			if (!triageError) triageError = triageErrorMessage(error);
@@ -831,9 +1383,9 @@
 			altKey: event.altKey,
 			editable: isEditableTarget(event.target),
 			interactive: isInteractiveTarget(event.target),
-			hasSelection: selectedAlert !== null,
+			hasSelection: selectedGroupKey !== null,
 			selectedIndex,
-			count: alerts.length,
+			count: groups.length,
 			drawerOpen,
 			canWrite
 		});
@@ -845,14 +1397,18 @@
 				searchInput?.select();
 				break;
 			case 'select':
-				selectAlertAt(action.index);
+				selectGroupAt(action.index);
 				break;
-			case 'openDetail':
-				if (selectedAlert) openAlert(selectedAlert);
+			case 'openDetail': {
+				const group = groups.find((item) => groupKey(item) === selectedGroupKey);
+				if (group) toggleGroup(group);
 				break;
-			case 'triage':
-				if (selectedAlert) void performTriage(selectedAlert, action.status);
+			}
+			case 'triage': {
+				const group = groups.find((item) => groupKey(item) === selectedGroupKey);
+				if (group) void performGroupTriage(group, action.status);
 				break;
+			}
 			case 'closeDrawer':
 				closeDrawer();
 				break;
@@ -915,15 +1471,22 @@
 <div class="space-y-4">
 	<header class="flex flex-wrap items-start justify-between gap-3">
 		<div class="min-w-0">
-			<h1 class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink">告警处置</h1>
+			<h1
+				class="text-[20px] leading-7 font-semibold tracking-[-0.01em] text-ink"
+				data-testid="alerts-heading"
+				tabindex="-1"
+			>
+				告警处置
+			</h1>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				首屏待处理队列 · 筛选条件同步 URL · 快捷键
-				<kbd class="num border border-line bg-surface px-1 text-[11px]">/</kbd>
-				<kbd class="num border border-line bg-surface px-1 text-[11px]">j/k</kbd>
-				<kbd class="num border border-line bg-surface px-1 text-[11px]">Enter</kbd>
-				<kbd class="num border border-line bg-surface px-1 text-[11px]">a</kbd>
-				<kbd class="num border border-line bg-surface px-1 text-[11px]">c</kbd>
-				<kbd class="num border border-line bg-surface px-1 text-[11px]">Esc</kbd>
+				告警组视图 · 筛选条件同步 URL · 点击组行展开事件，再展开事件查看原始告警
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">/</kbd> 搜索
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">j/k</kbd> 选组
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">Enter</kbd> 展开/收起组
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">a</kbd>/<kbd
+					class="num border border-line bg-surface px-1 text-[11px]">c</kbd
+				> 整组确认/关闭
+				<kbd class="num border border-line bg-surface px-1 text-[11px]">Esc</kbd> 关闭抽屉
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
@@ -931,7 +1494,10 @@
 				<span class="h-1.5 w-1.5 rounded-full {streamStatusDot[streamStatus]}"></span>
 				{streamStatusLabel[streamStatus]}
 			</span>
-			<span class="text-[12px] text-ink-3">已加载 {formatNumber(alerts.length)} 条</span>
+			<span class="text-[12px] text-ink-3">
+				已加载 {formatNumber(groups.length)} 组{#if totalGroups > groups.length} / 共
+					{formatNumber(totalGroups)} 组{/if}
+			</span>
 			<details class="relative">
 				<summary class="btn btn-md btn-secondary cursor-pointer list-none">列显示</summary>
 				<div
@@ -969,11 +1535,12 @@
 	<section
 		class="panel flex min-h-16 flex-wrap items-stretch divide-x divide-line"
 		aria-label="处置概览"
+		title="待处理与状态计数按已加载告警条数汇总；严重级别按组内最高级别折算"
 	>
 		<div class="min-w-0 px-4 py-2">
 			<div class="flex items-baseline gap-2">
 				<span class="text-[12px] leading-snug text-ink-3">待处理</span>
-				<span class="text-[11px] leading-snug text-ink-3">当前已加载范围</span>
+				<span class="text-[11px] leading-snug text-ink-3">当前已加载告警条数</span>
 			</div>
 			<p
 				class="num text-[28px] leading-8 font-semibold {statusCounts.open > 0
@@ -983,8 +1550,15 @@
 				{formatNumber(statusCounts.open)}
 			</p>
 		</div>
-		<div class="min-w-[12rem] flex-1 px-4 py-2">
-			<div class="flex h-2 w-full bg-line" aria-hidden="true">
+		<div
+			class="min-w-[12rem] flex-1 px-4 py-2"
+			title="严重级别按组内最高级别折算：每组的全部告警计入该组最高级别，并非逐条告警精确分布"
+			aria-label="组最高级别构成（按组内最高严重级别、以告警条数折算）"
+		>
+			<p class="text-[11px] leading-snug text-ink-3">
+				组最高级别构成 · 按告警条数折算（非逐条告警精确分布）
+			</p>
+			<div class="mt-1 flex h-2 w-full bg-line" aria-hidden="true">
 				{#if severityCounts[1] > 0}
 					<span
 						class="h-full border-r border-surface bg-sev1-signal last:border-r-0"
@@ -1058,8 +1632,7 @@
 				</span>
 			</div>
 			<p class="mt-1 text-[11px] leading-snug text-ink-3">
-				严重 {formatNumber(severityCounts[1])} / 高危 {formatNumber(severityCounts[2])} / 中危
-				{formatNumber(severityCounts[3])} / 低危 {formatNumber(severityCounts[4])}
+				严重级别按组内最高级别折算，每组的全部告警条数计入该组最高级别
 			</p>
 		</div>
 		<div
@@ -1274,6 +1847,18 @@
 			</label>
 
 			<label class="block min-w-0">
+				<span class="field-label">协议</span>
+				<input
+					type="text"
+					class="input mt-1 min-w-0"
+					placeholder="精确匹配，如 TCP 或 UDP"
+					value={draft.proto}
+					oninput={(event) => onTextFilterInput('proto', event)}
+					onkeydown={handleFilterKeydown}
+				/>
+			</label>
+
+			<label class="block min-w-0">
 				<span class="field-label">资产组</span>
 				<input
 					type="text"
@@ -1378,7 +1963,7 @@
 			</div>
 			<p class="mt-3 text-[12px] text-ink-3">正在加载告警…</p>
 		</div>
-	{:else if filterError && alerts.length === 0}
+	{:else if filterError && groups.length === 0}
 		<div
 			class="border border-danger-line border-l-[3px] border-l-danger bg-danger-bg p-4 text-[13px] text-danger"
 			role="alert"
@@ -1404,7 +1989,7 @@
 				重试
 			</button>
 		</div>
-	{:else if alerts.length === 0 && !nextCursor}
+	{:else if groups.length === 0 && !nextCursor}
 		<div class="panel p-8 text-center">
 			{#if hasActiveFilters(filters)}
 				<p class="text-[13px] font-medium text-ink">没有符合筛选条件的告警</p>
@@ -1417,10 +2002,10 @@
 				<p class="mt-1 text-[12px] text-ink-3">当前时间窗口内没有匹配的告警记录。</p>
 			{/if}
 		</div>
-	{:else if alerts.length === 0}
+	{:else if groups.length === 0}
 		<div class="panel p-6 text-center">
 			<p class="text-[13px] font-medium text-ink">当前页没有匹配的告警</p>
-			<p class="mt-1 text-[12px] text-ink-3">状态筛选需要分批扫描，可继续加载后续记录。</p>
+			<p class="mt-1 text-[12px] text-ink-3">可继续加载后续告警组记录。</p>
 			{#if loadMoreError}
 				<div
 					class="mx-auto mt-3 flex max-w-xl flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-left text-[12px] text-danger"
@@ -1443,7 +2028,7 @@
 					onclick={() => void loadMore()}
 					disabled={loadingMore}
 				>
-					{loadingMore ? '扫描中…' : '继续加载'}
+					{loadingMore ? '加载中…' : '继续加载'}
 				</button>
 			{/if}
 		</div>
@@ -1455,223 +2040,612 @@
 				style="grid-template-columns: {gridTemplate}"
 			>
 				{#if columnPrefs.time}<span data-column="time" class="num">时间</span>{/if}
-				{#if columnPrefs.severity}<span data-column="severity">级别</span>{/if}
+				{#if columnPrefs.severity}
+					<span data-column="severity" title={GROUP_SEVERITY_HINT}>级别</span>
+				{/if}
 				{#if columnPrefs.signature}<span data-column="signature">规则签名</span>{/if}
 				{#if columnPrefs.count}
 					<span
 						data-column="count"
-						class="num"
-						title={ALERT_COUNT_HINT}
-						aria-label={`告警次数：${ALERT_COUNT_HINT}`}>告警次数</span
+						class="num leading-tight whitespace-normal"
+						title={GROUP_COUNT_HINT}
+						aria-label={`事件与告警条数：${GROUP_COUNT_HINT}`}>事件 / 告警</span
 					>
 				{/if}
 				{#if columnPrefs.endpoints}
 					<span data-column="endpoints" class="num">源 → 目的</span>
 				{/if}
 				{#if columnPrefs.protocol}
-					<span data-column="protocol" class="num hidden xl:block">协议</span>
+					<span data-column="protocol" class="num">协议</span>
 				{/if}
-				{#if columnPrefs.status}<span data-column="status">处置状态</span>{/if}
+				{#if columnPrefs.status}
+					<span data-column="status" title={GROUP_STATUS_HINT}>处置状态</span>
+				{/if}
 				{#if columnPrefs.assignee}<span data-column="assignee">负责人 / 更新时间</span>{/if}
 			</div>
 
 			<ul class="divide-y divide-line">
-				{#each alerts as alert (alertKey(alert))}
-					{@const key = alertKey(alert)}
-					{@const selected = selectedKey === key}
-					{@const stateInfo = triageStates[alert.alert_id]}
-					{@const status = resolveTriageStatus(stateInfo?.status, alert.triage_status)}
-					{@const statusMeta = triageStatusMeta(status)}
-					{@const countLabel = alertCountLabel(alert.alert_count)}
-					{@const triageUpdated = alert.triage_updated_at ?? stateInfo?.updated_at ?? null}
-					{@const assignee = alert.assignee_id ?? stateInfo?.assignee_id ?? null}
-					{@const batchSelected = selectedBatchIds.includes(alert.alert_id)}
-					{@const tsText = formatTimestamp(alert.ts)}
-					{@const endpointText = `${alert.src_ip}:${alert.src_port} → ${alert.dest_ip}:${alert.dest_port}`}
+				{#each groups as group, groupIndex (groupKey(group))}
+					{@const gkey = groupKey(group)}
+					{@const triage = groupTriageSummaries[gkey]}
+					{@const primaryRule =
+						group.rules.length > 0 ? groupRuleDisplay(group.rules[0]) : null}
+					{@const expanded = expandedGroups[gkey] ?? false}
+					{@const eventsState = groupEvents[gkey]}
+					{@const selected = selectedGroupKey === gkey}
+					{@const batchSelected = selectedGroupKeys.includes(gkey)}
+					{@const latestText = formatTimestamp(group.last_ts)}
+					{@const firstText = formatTimestamp(group.first_ts)}
+					{@const endpointText = `${group.src_ip} → ${group.dst_ip}:${group.dst_port}`}
+					{@const panelId = `alert-group-panel-${groupIndex}`}
 					<li
-						class="relative flex min-w-0 items-start gap-2 px-3 py-1.5 transition-colors duration-150 md:min-h-11 md:items-center {selected
+						class="relative min-w-0 transition-colors duration-150 {selected
 							? 'bg-primary-tint shadow-[inset_2px_0_0_var(--color-primary)]'
 							: 'hover:bg-row-hover'}"
+						data-testid="alert-group-item"
+						data-group-key={gkey}
 					>
 						<span
 							aria-hidden="true"
 							class="absolute top-0 left-0 h-full w-[3px] {severityBandClass(
-								alert.severity
-							)} {status === 'closed' || status === 'false_positive'
+								group.severity
+							)} {!triage.mixed &&
+							(triage.status === 'closed' || triage.status === 'false_positive')
 								? 'opacity-[0.35]'
 								: ''}"
 						></span>
-						<input
-							type="checkbox"
-							class="chk-input mt-1 h-3.5 w-3.5 shrink-0 accent-primary md:mt-0"
-							aria-label={`选择告警 ${signatureLabel(alert.signature, alert.signature_zh)}`}
-							checked={batchSelected}
-							onchange={(event) =>
-								setBatchSelection(
-									alert.alert_id,
-									(event.currentTarget as HTMLInputElement).checked
-								)}
-						/>
-						<button
-							type="button"
-							class="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-left md:grid md:items-center md:gap-3"
-							style="grid-template-columns: {gridTemplate}"
-							aria-current={selected ? 'true' : undefined}
-							data-alert-row-id={alert.alert_id}
-							onclick={() => openAlert(alert)}
-						>
-							{#if columnPrefs.time}
-								<span data-column="time" class="hidden min-w-0 md:block">
-									<span class="num block text-[11px] leading-4 text-ink-3"
-										>{tsText.slice(0, 10)}</span
-									>
-									<span class="num block text-[12px] leading-4 text-ink-2"
-										>{tsText.slice(11)}</span
-									>
-								</span>
-							{/if}
+						<div class="flex min-w-0 items-start gap-2 px-3 py-1.5 md:min-h-11 md:items-center">
+							<input
+								type="checkbox"
+								class="chk-input mt-1 h-3.5 w-3.5 shrink-0 accent-primary md:mt-0"
+								aria-label={`选择告警组 ${primaryRule?.label ?? endpointText}`}
+								checked={batchSelected}
+								onchange={(event) =>
+									setGroupSelection(
+										gkey,
+										(event.currentTarget as HTMLInputElement).checked
+									)}
+							/>
+							<button
+								type="button"
+								class="flex min-w-0 flex-1 flex-wrap items-start gap-x-2 gap-y-1 text-left md:grid md:items-center md:gap-3"
+								style="grid-template-columns: {gridTemplate}"
+								aria-expanded={expanded}
+								aria-controls={panelId}
+								aria-current={selected ? 'true' : undefined}
+								title={expanded ? '收起事件' : '展开事件'}
+								data-testid="alert-group-row"
+								data-group-key={gkey}
+								onclick={() => toggleGroup(group)}
+							>
+								<span class="sr-only">{expanded ? '收起事件' : '展开事件'}</span>
 
-							{#if columnPrefs.severity}
-								<span
-									data-column="severity"
-									class="flex w-fit shrink-0 flex-wrap items-center gap-1"
-								>
-									<span class="badge {severityBadge(alert.severity).className}">
-										{severityBadge(alert.severity).label}
+								{#if columnPrefs.time}
+									<span data-column="time" class="hidden min-w-0 md:block">
+										<span class="num block text-[11px] leading-4 text-ink-3"
+											>{latestText.slice(0, 10)}</span
+										>
+										<span class="num block text-[12px] leading-4 text-ink-2"
+											>{latestText.slice(11)}</span
+										>
+										<span
+											class="num block truncate text-[10px] leading-3 text-ink-3"
+											title={`首次 ${firstText}`}>首次 {firstText}</span
+										>
 									</span>
-								</span>
-							{/if}
+								{/if}
 
-							{#if columnPrefs.signature}
-								<div data-column="signature" class="min-w-0">
-									<p
-										data-testid="alert-signature-label"
-										class="break-words text-[13px] leading-[18px] md:truncate {alert.severity === 1 ||
-										alert.severity === 2
-											? 'font-medium text-ink'
-											: 'text-ink'}"
-										title={signatureTitle(alert.signature, alert.signature_zh)}
+								{#if columnPrefs.severity}
+									<span
+										data-column="severity"
+										class="flex w-fit shrink-0 items-center gap-1"
 									>
-										{signatureLabel(alert.signature, alert.signature_zh)}
-									</p>
-									{#if !hasTranslatedSignature(alert.signature_zh)}
-										{@const signatureMeta = [
-											categoryLabel(alert.category, alert.category_zh),
-											alert.rule_source ? sourceDisplayName(alert.rule_source) : ''
-										]
-											.filter(Boolean)
-											.join(' · ')}
-										{#if signatureMeta}
-											<p
-												data-testid="alert-signature-meta"
-												class="mt-0.5 break-words text-[11px] leading-4 text-ink-3 md:truncate"
+										<span
+											class="badge {severityBadge(group.severity).className}"
+											title={GROUP_SEVERITY_HINT}
+											aria-label={`组内最高严重级别：${severityBadge(group.severity).label}`}
+										>
+											{severityBadge(group.severity).label}
+										</span>
+									</span>
+								{/if}
+
+								{#if columnPrefs.signature}
+									<div data-column="signature" class="min-w-0">
+										<div class="min-w-0 space-y-0.5">
+											{#each group.rules as rule (groupRuleDisplay(rule).key)}
+												{@const ruleInfo = groupRuleDisplay(rule)}
+												<div
+													data-testid="alert-group-rule"
+													class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5"
+												>
+													<span
+														data-testid="alert-signature-label"
+														class="min-w-0 break-words text-[13px] leading-[18px] {group.severity ===
+															1 || group.severity === 2
+															? 'font-medium text-ink'
+															: 'text-ink'}"
+														title={ruleInfo.title}
+													>
+														{ruleInfo.label}
+													</span>
+													<span
+														data-testid="alert-group-rule-source"
+														class="badge border border-line bg-sunken text-[11px]"
+													>
+														{ruleInfo.sourceLabel}
+													</span>
+													<span class="num text-[11px] leading-4 text-ink-3">
+														{ruleInfo.countLabel}
+													</span>
+												</div>
+											{/each}
+										</div>
+									</div>
+								{/if}
+
+								{#if columnPrefs.count}
+									<div
+										data-column="count"
+										title={GROUP_COUNT_HINT}
+										class="hidden min-w-0 flex-col gap-0.5 md:flex"
+									>
+										<span
+											class="badge w-fit border border-line bg-sunken text-[11px]"
+										>
+											事件 ×{formatNumber(group.event_count)}
+										</span>
+										<span class="num text-[11px] leading-4 text-ink-3">
+											告警 {formatNumber(group.alert_count)} 条
+										</span>
+									</div>
+								{/if}
+
+								{#if columnPrefs.endpoints}
+									<div data-column="endpoints" class="hidden min-w-0 md:block">
+										<p
+											class="num truncate text-[12px] text-ink-2"
+											title={endpointText}
+										>
+											{group.src_ip}
+											<span class="text-ink-4">→</span>
+											{group.dst_ip}:{group.dst_port}
+										</p>
+										<p class="truncate text-[11px] text-ink-3">
+											传感器 {group.sensor_id}
+										</p>
+									</div>
+								{/if}
+
+								{#if columnPrefs.protocol}
+									<span
+										data-column="protocol"
+										class="num hidden items-center border border-line bg-sunken px-1 text-[11px] leading-4 text-ink-2 md:inline-flex"
+									>
+										{group.proto}
+									</span>
+								{/if}
+
+								{#if columnPrefs.status}
+									<span
+										data-column="status"
+										title={GROUP_STATUS_HINT}
+										class="hidden w-fit max-w-full flex-col gap-0.5 md:flex"
+									>
+										<span class="flex items-center gap-1.5">
+											<span
+												class="h-1.5 w-1.5 shrink-0 rounded-full {groupStatusDot(
+													triage
+												)}"
+											></span>
+											<span class="text-[12px] text-ink">{triage.label}</span>
+										</span>
+										{#if triage.mixed}
+											<span
+												data-testid="alert-group-mixed-detail"
+												class="num break-words text-[10px] leading-3 text-ink-3"
 											>
-												{signatureMeta}
-											</p>
-										{/if}
-									{/if}
-									<p
-										data-testid="alert-mobile-summary"
-										class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3 md:hidden"
-									>
-										{#if columnPrefs.time}
-											<span class="num">{tsText}</span>
-										{/if}
-										{#if columnPrefs.endpoints}
-											<span class="num break-all">
-												{alert.src_ip}:{alert.src_port} → {alert.dest_ip}:{alert.dest_port}
+												{triage.detail}
 											</span>
 										{/if}
-										{#if columnPrefs.protocol}
-											<span>{protocolLabel(alert)}</span>
-										{/if}
-										{#if columnPrefs.count}
-											<span data-testid="alert-mobile-count" title={ALERT_COUNT_HINT}
-												>告警次数 {countLabel}</span
-											>
-										{/if}
+									</span>
+								{/if}
+
+								{#if columnPrefs.assignee}
+									<span
+										data-column="assignee"
+										class="hidden min-w-0 text-[12px] text-ink-3 md:block"
+										title="告警组视图按组汇总，负责人请展开后在单条告警查看"
+									>
+										—
+									</span>
+								{/if}
+								<p
+									data-testid="alert-group-mobile-summary"
+									class="mt-1 flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3 md:hidden"
+								>
+									{#if columnPrefs.time}
+										<span class="num">{latestText}</span>
+										<span class="num">首次 {firstText}</span>
+									{/if}
+									{#if columnPrefs.endpoints}
+										<span class="num break-all">{endpointText}</span>
+									{/if}
+									{#if columnPrefs.protocol}
+										<span>{group.proto}</span>
+									{/if}
+									{#if columnPrefs.count}
 										<span
-											data-testid="alert-mobile-status"
-											class="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink"
+											data-testid="alert-group-mobile-count"
+											class="badge border border-line bg-sunken text-[11px]"
+											title={GROUP_COUNT_HINT}
+										>
+											事件 ×{formatNumber(group.event_count)}
+										</span>
+										<span class="num" title={GROUP_COUNT_HINT}>
+											告警 {formatNumber(group.alert_count)} 条
+										</span>
+									{/if}
+									{#if columnPrefs.status}
+										<span
+											data-testid="alert-group-mobile-status"
+											title={GROUP_STATUS_HINT}
+											class="inline-flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-ink"
 										>
 											<span
-												class="h-1.5 w-1.5 shrink-0 rounded-full {statusDot[status]}"
+												class="h-1.5 w-1.5 shrink-0 rounded-full {groupStatusDot(
+													triage
+												)}"
 											></span>
-											{statusMeta.label}
+											<span>{triage.label}</span>
+											{#if triage.mixed}
+												<span class="font-normal text-ink-2">{triage.detail}</span>
+											{/if}
 										</span>
-										{#if columnPrefs.assignee}
-											<span>
-												{assignee ?? '—'}
-												{#if triageUpdated}<span class="num">· {formatTimestamp(triageUpdated)}</span>{/if}
-											</span>
-										{/if}
-									</p>
-								</div>
-							{/if}
-
-							{#if columnPrefs.count}
-								<span
-									data-column="count"
-									title={ALERT_COUNT_HINT}
-									class="num hidden truncate text-[12px] text-ink-2 md:block"
-								>
-									{countLabel}
-								</span>
-							{/if}
-
-							{#if columnPrefs.endpoints}
-								<div data-column="endpoints" class="hidden min-w-0 md:block">
-									<p class="num truncate text-[12px] text-ink-2" title={endpointText}>
-										{alert.src_ip}:{alert.src_port}
-										<span class="text-ink-4">→</span>
-										{alert.dest_ip}:{alert.dest_port}
-									</p>
-									<p class="truncate text-[11px] text-ink-3">
-										{#if alert.event_type && alert.sensor_id}
-											{eventTypeLabel(alert.event_type)} · 传感器 {alert.sensor_id}
-										{:else if alert.event_type}
-											{eventTypeLabel(alert.event_type)}
-										{:else if alert.sensor_id}
-											传感器 {alert.sensor_id}
-										{/if}
-									</p>
-								</div>
-							{/if}
-
-							{#if columnPrefs.protocol}
-								<span
-									data-column="protocol"
-									class="num hidden items-center border border-line bg-sunken px-1 text-[11px] leading-4 text-ink-2 xl:inline-flex"
-								>
-									{protocolLabel(alert)}
-								</span>
-							{/if}
-
-							{#if columnPrefs.status}
-								<span data-column="status" class="hidden w-fit items-center gap-1.5 md:flex">
-									<span
-										class="h-1.5 w-1.5 shrink-0 rounded-full {statusDot[status]}"
-									></span>
-									<span class="text-[12px] text-ink">{statusMeta.label}</span>
-								</span>
-							{/if}
-
-							{#if columnPrefs.assignee}
-								<span
-									data-column="assignee"
-									class="hidden min-w-0 truncate text-[12px] text-ink-3 md:block"
-								>
-									{assignee ?? '—'}
-									{#if triageUpdated}
-										<span class="num">· {formatTimestamp(triageUpdated)}</span>
 									{/if}
-								</span>
-							{/if}
-						</button>
+									{#if columnPrefs.assignee}
+										<span>—</span>
+									{/if}
+								</p>
+							</button>
+						</div>
+
+						{#if expanded}
+							<div
+								id={panelId}
+								class="min-w-0 border-t border-line bg-sunken px-3 py-2 md:pl-9"
+								data-testid="alert-group-expanded"
+							>
+								<div
+									class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 pb-2"
+									data-testid="alert-group-actions"
+								>
+									<span class="text-[12px] font-medium text-ink-2">整组处置</span>
+									{#if canWrite}
+										{#each GROUP_STATUS_ACTIONS as action (action.status)}
+											<button
+												type="button"
+												class="btn btn-sm btn-secondary"
+												data-testid={`alert-group-action-${action.status}`}
+												disabled={groupTriageBusyKeys[gkey] === true}
+												onclick={() =>
+													void performGroupTriage(group, action.status)}
+											>
+												{action.label}
+											</button>
+										{/each}
+										<input
+											type="text"
+											class="input h-8 min-w-0 flex-1 basis-48"
+											placeholder="备注（可选，留空将清空原备注）"
+											aria-label="整组处置备注"
+											value={groupNotes[gkey] ?? ''}
+											oninput={(event) => {
+												groupNotes = {
+													...groupNotes,
+													[gkey]: (event.currentTarget as HTMLInputElement).value
+												};
+											}}
+										/>
+										{#if groupTriageBusyKeys[gkey]}
+											<span class="text-[11px] text-ink-3">处置中…</span>
+										{/if}
+									{:else}
+										<span class="text-[11px] text-ink-3">{readOnlyMessage}</span>
+									{/if}
+								</div>
+								{#if groupTriageErrors[gkey]}
+									<p
+										class="mb-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+										role="alert"
+										data-testid="alert-group-action-error"
+									>
+										整组处置失败：{groupTriageErrors[gkey]}
+									</p>
+								{/if}
+
+								{#if !eventsState || (eventsState.loading && eventsState.items.length === 0)}
+									<p class="text-[12px] text-ink-3" data-testid="alert-group-events-loading">
+										正在加载事件…
+									</p>
+								{:else if eventsState.error && eventsState.items.length === 0}
+									<div
+										class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+										role="alert"
+									>
+										<span class="break-words">事件加载失败：{eventsState.error}</span>
+										<button
+											type="button"
+											class="btn btn-sm btn-secondary"
+											onclick={() => void loadGroupEvents(group)}
+										>
+											重试
+										</button>
+									</div>
+								{:else if eventsState.items.length === 0}
+									<p class="text-[12px] text-ink-3" data-testid="alert-group-events-empty">
+										当前筛选范围内该组没有事件。
+									</p>
+								{:else}
+									<div class="min-w-0" data-testid="alert-group-events">
+										<p class="pb-1 text-[11px] leading-4 text-ink-3">
+											共 {formatNumber(eventsState.total)} 个事件 · 按时间倒序
+										</p>
+										<ul class="divide-y divide-line border-y border-line bg-surface">
+											{#each eventsState.items as event, eventIndex (event.event_start)}
+												{@const ekey = groupEventKey(gkey, event.event_start)}
+												{@const eventOpen = expandedEvents[ekey] ?? false}
+												{@const alertsState = eventAlerts[ekey]}
+												{@const eventPanelId = `alert-event-panel-${groupIndex}-${eventIndex}`}
+												<li class="min-w-0">
+													<button
+														type="button"
+														class="flex w-full min-w-0 flex-wrap items-start gap-x-2 gap-y-1 px-2 py-1.5 text-left transition-colors duration-150 hover:bg-row-hover motion-reduce:transition-none"
+														aria-expanded={eventOpen}
+														aria-controls={eventPanelId}
+														data-testid="alert-group-event-row"
+														onclick={() => toggleEvent(group, event)}
+													>
+														<span
+															class="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center text-ink-3"
+															aria-hidden="true"
+														>
+															<svg
+																viewBox="0 0 12 12"
+																width="12"
+																height="12"
+																fill="none"
+																stroke="currentColor"
+																stroke-width="1.5"
+																stroke-linecap="square"
+																class={eventOpen ? 'rotate-90' : ''}
+															>
+																<path d="M4 2l4 4-4 4" />
+															</svg>
+														</span>
+														<span class="num shrink-0 text-[12px] leading-4 text-ink-2">
+															{formatTimestamp(event.event_start)}
+														</span>
+														<span
+															class="badge shrink-0 border border-line bg-sunken text-[11px]"
+														>
+															告警 {formatNumber(event.alert_count)} 条
+														</span>
+														<span class="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+															{#each event.rules as rule (groupRuleDisplay(rule).key)}
+																{@const ruleInfo = groupRuleDisplay(rule)}
+																<span
+																	data-testid="alert-group-event-rule"
+																	class="inline-flex min-w-0 flex-wrap items-center gap-x-1"
+																>
+																	<span
+																		class="min-w-0 break-words text-[12px] text-ink"
+																		title={ruleInfo.title}
+																	>
+																		{ruleInfo.label}
+																	</span>
+																	<span
+																		class="badge border border-line bg-sunken text-[11px]"
+																	>
+																		{ruleInfo.sourceLabel}
+																	</span>
+																	<span class="num text-[11px] text-ink-3">
+																		{ruleInfo.countLabel}
+																	</span>
+																</span>
+															{/each}
+														</span>
+													</button>
+
+													{#if eventOpen}
+														<div
+															id={eventPanelId}
+															class="ml-5 border-t border-line pl-3"
+															data-testid="alert-group-event-alerts"
+														>
+															{#if !alertsState || (alertsState.loading && alertsState.items.length === 0)}
+																<p class="py-2 text-[12px] text-ink-3">
+																	正在加载原始告警…
+																</p>
+															{:else if alertsState.error && alertsState.items.length === 0}
+																<div
+																	class="my-2 flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+																	role="alert"
+																>
+																	<span class="break-words">
+																		原始告警加载失败：{alertsState.error}
+																	</span>
+																	<button
+																		type="button"
+																		class="btn btn-sm btn-secondary"
+																		onclick={() =>
+																			void loadEventAlerts(group, event)}
+																	>
+																		重试
+																	</button>
+																</div>
+															{:else if alertsState.items.length === 0}
+																<p class="py-2 text-[12px] text-ink-3">
+																	该事件内没有匹配的告警。
+																</p>
+															{:else}
+																<ul class="divide-y divide-line">
+																	{#each alertsState.items as alert (alertKey(alert))}
+																		{@const stateInfo = triageStates[alert.alert_id]}
+																		{@const status = resolveTriageStatus(
+																			stateInfo?.status,
+																			alert.triage_status
+																		)}
+																		{@const statusMeta = triageStatusMeta(status)}
+																		{@const alertRowKey = alertKey(alert)}
+																		{@const selectedAlertRow = selectedKey === alertRowKey}
+																		<li class="relative min-w-0">
+																			<span
+																				aria-hidden="true"
+																				class="absolute top-0 left-0 h-full w-[3px] {severityBandClass(
+																					alert.severity
+																				)}"
+																			></span>
+																			<button
+																				type="button"
+																				class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 py-1.5 pr-2 pl-2 text-left transition-colors duration-150 hover:bg-row-hover motion-reduce:transition-none {selectedAlertRow
+																					? 'bg-primary-tint'
+																					: ''}"
+																				data-testid="alert-group-alert-row"
+																				data-alert-row-id={alert.alert_id}
+																				aria-current={selectedAlertRow ? 'true' : undefined}
+																				onclick={() => openAlert(alert)}
+																			>
+																				<span
+																					class="badge shrink-0 {severityBadge(
+																						alert.severity
+																					).className}"
+																				>
+																					{severityBadge(alert.severity).label}
+																				</span>
+																				<span class="num shrink-0 text-[11px] text-ink-2">
+																					{formatTimestamp(alert.ts)}
+																				</span>
+																				<span
+																					data-testid="alert-signature-label"
+																					class="min-w-0 flex-1 break-words text-[12px] text-ink"
+																					title={signatureTitle(
+																						alert.signature,
+																						alert.signature_zh
+																					)}
+																				>
+																					{signatureLabel(
+																						alert.signature,
+																						alert.signature_zh
+																					)}
+																				</span>
+																				<span class="num min-w-0 break-all text-[11px] text-ink-3">
+																					{alert.src_ip}:{alert.src_port}
+																					→ {alert.dest_ip}:{alert.dest_port}
+																				</span>
+																				<span
+																					class="num badge shrink-0 border border-line bg-sunken text-[11px]"
+																				>
+																					{protocolLabel(alert)}
+																				</span>
+																				<span
+																					class="inline-flex shrink-0 items-center gap-1 text-[11px] text-ink"
+																				>
+																					<span
+																						class="h-1.5 w-1.5 shrink-0 rounded-full {statusDot[
+																							status
+																						]}"
+																					></span>
+																					{statusMeta.label}
+																				</span>
+																				{#if alert.event_type}
+																					<span class="text-[11px] text-ink-3">
+																						{eventTypeLabel(alert.event_type)}
+																					</span>
+																				{/if}
+																			</button>
+																		</li>
+																	{/each}
+																</ul>
+																{#if alertsState.error}
+																	<div
+																		class="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[12px] text-danger"
+																		role="alert"
+																	>
+																		<span class="break-words">
+																			加载更多失败：{alertsState.error}
+																		</span>
+																		<button
+																			type="button"
+																			class="btn btn-sm btn-secondary"
+																			onclick={() =>
+																				void loadEventAlerts(group, event, {
+																					append: true
+																				})}
+																		>
+																			重试
+																		</button>
+																	</div>
+																{:else if alertsState.nextCursor}
+																	<div class="py-1.5">
+																		<button
+																			type="button"
+																			class="btn btn-sm btn-ghost"
+																			disabled={alertsState.loadingMore}
+																			onclick={() =>
+																				void loadEventAlerts(group, event, {
+																					append: true
+																				})}
+																		>
+																			{alertsState.loadingMore
+																				? '加载中…'
+																				: '加载更多原始告警'}
+																		</button>
+																	</div>
+																{/if}
+															{/if}
+														</div>
+													{/if}
+												</li>
+											{/each}
+										</ul>
+										{#if eventsState.error}
+											<div
+												class="mt-2 flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+												role="alert"
+											>
+												<span class="break-words">事件加载失败：{eventsState.error}</span>
+												<button
+													type="button"
+													class="btn btn-sm btn-secondary"
+													onclick={() =>
+														void loadGroupEvents(group, { append: true })}
+												>
+													重试
+												</button>
+											</div>
+										{:else if eventsState.nextCursor}
+											<div class="pt-1.5">
+												<button
+													type="button"
+													class="btn btn-sm btn-ghost"
+													disabled={eventsState.loadingMore}
+													onclick={() =>
+														void loadGroupEvents(group, { append: true })}
+												>
+													{eventsState.loadingMore ? '加载中…' : '加载更多事件'}
+												</button>
+											</div>
+										{/if}
+									</div>
+								{/if}
+							</div>
+						{/if}
 					</li>
 				{/each}
 			</ul>
 		</div>
+
 		{#if loadMoreError}
 			<div
 				class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-3 py-2 text-[12px] text-danger"
@@ -1701,7 +2675,9 @@
 		{/if}
 
 		<div
-			class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 border-x border-b border-line bg-surface px-3 py-2 {selectedBatchIds.length > 0
+			data-testid="alert-group-batch-bar"
+			class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 border-x border-b border-line bg-surface px-3 py-2 {selectedGroupKeys.length >
+			0
 				? 'border-t-2 border-t-primary'
 				: 'border-t border-t-line'}"
 		>
@@ -1724,14 +2700,19 @@
 							</span>
 						{/if}
 					</span>
-					<span>全选当前页</span>
+					<span>全选已加载（{formatNumber(groups.length)} 组）</span>
 				</label>
 				<span class="text-ink-3">
 					已选
-					<span class="num">{formatNumber(selectedBatchIds.length)}</span>
-					条
+					<span class="num">{formatNumber(selectedGroupKeys.length)}</span>
+					组
 				</span>
-				{#if selectedBatchIds.length > 0}
+				{#if selectedGroupKeys.length > MAX_GROUP_BATCH}
+					<span class="text-danger" role="alert" data-testid="alert-group-batch-limit">
+						单次批量处置最多 {MAX_GROUP_BATCH} 个告警组，请减少选择
+					</span>
+				{/if}
+				{#if selectedGroupKeys.length > 0}
 					<button type="button" class="btn btn-sm btn-ghost" onclick={clearBatchSelection}>
 						清空选择
 					</button>
@@ -1768,10 +2749,13 @@
 					<button
 						type="button"
 						class="btn btn-md btn-primary"
-						disabled={batchBusy || selectedBatchIds.length === 0}
-						onclick={() => void submitBatchTriage()}
+						data-testid="alert-group-batch-submit"
+						disabled={batchBusy ||
+							selectedGroupKeys.length === 0 ||
+							selectedGroupKeys.length > MAX_GROUP_BATCH}
+						onclick={() => void submitBatchGroupTriage()}
 					>
-						{batchBusy ? '批量处置中…' : `批量处置（${selectedBatchIds.length}）`}
+						{batchBusy ? '批量处置中…' : `批量处置（${selectedGroupKeys.length} 组）`}
 					</button>
 				</div>
 			{:else}

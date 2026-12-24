@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	ApiError,
 	MAX_RETRY_AFTER_SECONDS,
+	STATUS_FILTER_LIMIT_MESSAGE,
 	clearCsrfToken,
 	createApiClient,
 	describeApiError,
@@ -407,6 +408,17 @@ describe('error descriptions and malformed bodies', () => {
 		expect(describeApiError(new ApiError(400, 'invalid_argument', 'raw detail'))).toBe(
 			'请求失败（HTTP 400）：请求参数无效，请检查输入后重试'
 		);
+		expect(
+			describeApiError(
+				new ApiError(
+					400,
+					'invalid_argument',
+					'status filter matches or excludes more than 1000 alert_state rows globally; clear the status filter for the grouped view'
+				)
+			)
+		).toBe(STATUS_FILTER_LIMIT_MESSAGE);
+		expect(STATUS_FILTER_LIMIT_MESSAGE).toContain('1000 条');
+		expect(STATUS_FILTER_LIMIT_MESSAGE).toContain('请清除状态筛选');
 		expect(describeApiError(new ApiError(500, 'internal', 'raw detail'))).toBe(
 			'请求失败（HTTP 500）：服务处理失败，请稍后重试'
 		);

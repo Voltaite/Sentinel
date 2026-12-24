@@ -32,7 +32,12 @@ export function derivePresetHours(
 
 export interface TriageReadoutItem {
 	severity: number | null | undefined;
-	status: string | null | undefined;
+	status?: string | null | undefined;
+	/**
+	 * Grouped list rows carry triage counts per status instead of a single
+	 * status; when present they are weighted by alert count.
+	 */
+	triage_counts?: Record<string, number> | null;
 }
 
 export interface TriageReadout {
@@ -64,6 +69,10 @@ function isTriageSeverity(value: number | null | undefined): value is TriageSeve
  * Readout strip figures derived from the currently loaded alert list.
  * Unknown severities are excluded from the severity breakdown (and its total);
  * missing/unknown statuses count as open, matching the alert list default.
+ * Grouped rows carry `triage_counts` (weighted by alert count) and only the
+ * group's highest severity, so the severity breakdown is a weighted
+ * approximation rather than a per-alert distribution. Empty, all-zero or
+ * invalid counts fall back to one unit of the row's `status`.
  */
 export function buildTriageReadout(items: readonly TriageReadoutItem[]): TriageReadout {
 	const severityCounts: Record<TriageSeverity, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
@@ -72,23 +81,43 @@ export function buildTriageReadout(items: readonly TriageReadoutItem[]): TriageR
 	let closed = 0;
 	let falsePositive = 0;
 
-	for (const item of items) {
-		if (isTriageSeverity(item.severity)) severityCounts[item.severity] += 1;
-		switch (normalizeStatus(item.status)) {
+	const addStatus = (status: string | null | undefined, weight: number): void => {
+		switch (normalizeStatus(status)) {
 			case 'acknowledged':
-				acknowledged += 1;
+				acknowledged += weight;
 				break;
 			case 'closed':
-				closed += 1;
+				closed += weight;
 				break;
 			case 'false_positive':
-				falsePositive += 1;
+				falsePositive += weight;
 				break;
 			case 'open':
 			default:
-				pending += 1;
+				pending += weight;
 				break;
 		}
+	};
+
+	for (const item of items) {
+		const counts = item.triage_counts && typeof item.triage_counts === 'object'
+			? item.triage_counts
+			: null;
+		let weighted = 0;
+		if (counts) {
+			for (const [status, rawCount] of Object.entries(counts)) {
+				const count = typeof rawCount === 'number' ? rawCount : Number.NaN;
+				if (!Number.isFinite(count) || count <= 0) continue;
+				weighted += count;
+				addStatus(status, count);
+			}
+		}
+		if (weighted <= 0) {
+			if (isTriageSeverity(item.severity)) severityCounts[item.severity] += 1;
+			addStatus(item.status, 1);
+			continue;
+		}
+		if (isTriageSeverity(item.severity)) severityCounts[item.severity] += weighted;
 	}
 
 	return {

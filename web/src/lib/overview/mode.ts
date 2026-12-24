@@ -1,6 +1,6 @@
 import { validateAlertQueryString } from '../alerts/filters';
 
-/** The 14 alert filter parameters shared by `/alerts` and `/dashboard`. */
+/** The 15 alert filter parameters shared by `/alerts` and `/dashboard`. */
 export const ALERT_FILTER_PARAM_KEYS = [
 	'q',
 	'from',
@@ -14,6 +14,7 @@ export const ALERT_FILTER_PARAM_KEYS = [
 	'src_ip',
 	'dst_ip',
 	'dst_port',
+	'proto',
 	'asset_group',
 	'status'
 ] as const;
