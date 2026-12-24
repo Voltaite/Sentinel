@@ -822,6 +822,7 @@ mod tests {
             "dns_event",
             "mining",
             "exfiltration",
+            "remote_access",
             "other",
         ] {
             assert_eq!(

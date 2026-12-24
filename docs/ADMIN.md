@@ -914,6 +914,18 @@ SQLite、active secrets、受管 `*.pcap.zst`、必要时 DROP 目标 ClickHouse
 
 ## 7. 升级与回滚
 
+- **旧告警分类/严重级别回填（手工，非自动迁移）**：升级新版本后，历史
+  `alerts` 行不会自动改动；需要把旧 `ET REMOTE_ACCESS ` / `RemoteAccessTool`
+  且 `event_type='other'` 的行改为 `remote_access`，并把旧 `ET INFO ` 行的
+  `severity` 归一为 `4` 时，按 `UPGRADE.md` §7.1 执行回填 SQL（源码仓库路径
+  `deploy/clickhouse/backfill-et-classification.sql`；发布包内路径
+  `share/sentinel/clickhouse/backfill-et-classification.sql`；安装后路径
+  `/usr/share/sentinel/clickhouse/backfill-et-classification.sql`）。SQL 幂等且
+  `mutations_sync = 1`，只更新 `event_type='other'` 的目标行（不覆盖既有非
+  `other` 分类），建议维护窗口/暂停写入时用 `clickhouse-client --ask-password --multiquery < ...`
+  执行并核对前后计数；执行前/后校验与其余分类审计查询在 SQL 注释与
+  `UPGRADE.md` §7.1。
+
 发布包内运维脚本位于 `/usr/lib/sentinel/scripts/`：
 
 ```sh

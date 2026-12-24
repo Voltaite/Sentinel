@@ -712,6 +712,19 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - `asset_group` 网段匹配按组内网段任一命中，不做跨组重叠最长前缀；存量兜底
     （`dst_asset` 非空且行 `asset_group` 等于筛选组）在改名/移组后可能与当前资产
     表展示不一致（预期口径）；SSE 客户端匹配只能用告警行 `asset_group` 近似。
+  - **历史告警分类/严重级别不回填**：新写入的 `ET REMOTE_ACCESS `/
+    `RemoteAccessTool` 告警归为 `remote_access`（界面「远程访问」），`ET INFO `
+    规则 severity 统一写 `4`；升级不会自动修改历史 `alerts` 行，旧行仍保持当时的
+    `event_type`/`severity`。需手工执行 `deploy/clickhouse/backfill-et-classification.sql`
+    （发布包内 `share/sentinel/clickhouse/backfill-et-classification.sql`，安装后
+    `/usr/share/sentinel/clickhouse/backfill-et-classification.sql`；幂等、非自动
+    迁移）时，回填范围仅限 `event_type='other'` 且匹配 `ET REMOTE_ACCESS %` 或
+    `RemoteAccessTool` 的旧行以及 `ET INFO %` 且 `severity != 4` 的行；历史已被
+    MITRE tactic 或自定义 `event_type_map` 归为其它类型的行不会自动修改，需用
+    `UPGRADE.md` §7.1 的审计查询核对后手工决定。`mutations_sync = 1` 建议维护
+    窗口/暂停写入时执行并核对前后计数。旧 spool v2 文件保存的是已映射行，重放不会
+    重新分类/归一化；spool v1 重放会走新逻辑。告警列表筛选按存储值匹配，因此回填
+    前按「远程访问」或 `severity=4` 筛选不会命中旧行。
 - **影响**：大数据量资产/关联查看受限，筛选能力与 PLAN 有差异；资产列表已可分页
   搜索，但无 `total` 且搜索按名称/字段子串扫描 SQLite（大小写折叠仅 ASCII，tags
   逐元素匹配）；画像单资产窗口最多 180 天、事件按网段 IP 关联且最多 64 个有效
@@ -1119,7 +1132,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     主题截图回归（仅 Chromium 验证）；
   - 遗留限制（2026-12-20 复审后）：流量协议最多 12 条但协议色板只有 10 色
     （`chartPalette.eventType`/事件类型色板 10 色循环），第 11/12 条会复用第
-    1/2 条颜色（不影响文本/计数区分；如需唯一色需扩展色板 token）；打印时 CSS
+    1/2 条颜色（不影响文本/计数区分；如需唯一色需扩展色板 token）；事件类型色板
+    仍保持 10 个固定映射（`behavior` 与新增的 `remote_access` 走确定性 hash 回退
+    到同一 10 色色板，可能与其他类型同色，文本/图例仍按事件类型区分）；打印时 CSS
     token 与 `chartThemeStore` 回落浅色已实现并有单测，但真实浏览器打印预览/PDF
     的 `beforeprint` 到 ECharts 重绘时序未做人工端到端验证，Linux 打印/PDF 未验证；
     显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、

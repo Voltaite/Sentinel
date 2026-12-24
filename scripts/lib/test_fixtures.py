@@ -265,6 +265,7 @@ def cmd_fake_package(dst_tar):
         "share/sentinel/suricata/suricata-af-packet.yaml.tmpl": (b"# af-packet\n", 0o644),
         "share/sentinel/suricata/suricata-af-xdp.yaml.tmpl": (b"# af-xdp\n", 0o644),
         "share/sentinel/suricata/rules/sentinel.rules": (b"# rules\n", 0o644),
+        "share/sentinel/clickhouse/backfill-et-classification.sql": (b"-- backfill\n", 0o644),
         "share/sentinel/scripts/backup.sh": (b"#!/bin/sh\n", 0o755),
         "share/sentinel/scripts/restore.sh": (b"#!/bin/sh\n", 0o755),
         "share/sentinel/scripts/upgrade.sh": (b"#!/bin/sh\n", 0o755),

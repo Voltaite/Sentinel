@@ -83,6 +83,52 @@
 - 截图与量测：改前/改后在隔离测试环境由真实构建采集（16 张 PNG +
   `metrics-after.json`，未入库），用于核对三处修复后的几何与颜色。
 
+### 告警分类：新增「远程访问」与 ET INFO 严重级别归一（2026-12-24）
+
+**主要变化**
+
+- 新增事件类型「远程访问」（stable id `remote_access`）：
+  - `sentinel-eve::EventType` 增加 `RemoteAccess`（位于 `Other` 前），中文标签
+    「远程访问」；`enrich::parse_event_type` 支持 `remote_access`；前端
+    `EVENT_TYPE_LABELS` 增加 `remote_access: '远程访问'`，告警列表/抽屉/总览/
+    资产画像的事件类型展示与筛选下拉（datalist）自动生效。
+  - 分类映射新增内置 tag `RemoteAccessTool`（大小写不敏感），并在 category →
+    tag 之后、MITRE tactic 之前增加 `ET REMOTE_ACCESS ` 签名前缀回退（前缀
+    优先于 MITRE，原 MITRE 映射对未命中 category/tag 的 `ET REMOTE_ACCESS`
+    告警不再生效）；`ET INFO ...` 不会被该回退误归类，category 优先与既有
+    tag/MITRE 优先级保持不变。`event_type_map` 可继续用 SQLite 行覆盖
+    category/tag/mitre_tactic 映射，但不能覆盖 `ET REMOTE_ACCESS ` 签名前缀
+    回退。
+  - 前端事件类型色板未扩展（仍为 10 色），`remote_access` 与 `behavior` 一样
+    使用确定性 hash 回退色。
+- `ET INFO ` 规则严重级别归一：`signature` 以 `ET INFO ` 开头的告警在写
+  `AlertRow.severity` 时统一为 `4`（前端显示「低」，总览显示「信息」），覆盖
+  在线 ingest、replay 与 spool v1 remap；`ET REMOTE_ACCESS` 等其它
+  Informational 规则保持原 severity（如 3/中），behavior 告警不经过该路径。
+- 历史数据一次性回填（非自动 migration）：新增
+  `deploy/clickhouse/backfill-et-classification.sql`，含两条幂等
+  `ALTER TABLE ... UPDATE ... SETTINGS mutations_sync = 1`（`event_type='other'`
+  且匹配 `ET REMOTE_ACCESS %` 或大小写不敏感 `RemoteAccessTool` tag 改为
+  `remote_access`（仅限既有 `event_type='other'` 行，不覆盖 MITRE/自定义映射
+  的其它分类）；`ET INFO %` 且 `severity != 4` 改为 `4`），文件内含回填前/后
+  校验 SELECT 与其它分类审计查询注释；执行方式（`clickhouse-client --ask-password --multiquery`，
+  口令不进 argv/URL）与预期前后计数见
+  `docs/UPGRADE.md` §7.1 与 `docs/ADMIN.md` §7。发布包已包含该 SQL
+  （`share/sentinel/clickhouse/backfill-et-classification.sql`，安装后
+  `/usr/share/sentinel/clickhouse/backfill-et-classification.sql`）。
+- 文档与测试：同步 `docs/PLAN.md`（11 个事件类型、severity 文案与附录 B 映射
+  优先级）、`docs/ARCHITECTURE.md`、`docs/USER.md`、`docs/KNOWN_ISSUES.md`
+  （历史数据未回填与色板回退说明）、`docs/UPGRADE.md`、`docs/ADMIN.md`、
+  `CONTEXT.md`；`deploy/labels/signature_zh.tsv` 未改动。新增/更新 Rust 单测
+  （classify 优先级、RemoteAccessTool 大小写、ET REMOTE_ACCESS 前缀、ET INFO
+  不误归类、`alert_severity`/`alert_row`、spool v1 remap、event type 解析清单）、
+  `clickhouse_migrate` ignored 用例真实执行回填 SQL（临时库 seed 旧风格行、断言
+  前后结果、二次执行幂等、drop guard 清理）与 Playwright
+  `web/e2e/specs/alert-classification.spec.ts`（seed `remote_access`/severity 3
+  与 ET INFO/severity 4 行验证「远程访问」「低」标签及 `event_type`/`severity=4`
+  筛选，结束清理）。OpenAPI 契约无类型变更（`event_type` 仍为 string，未改动
+  `docs/openapi.json` / `schema.ts`）。
+
 ### 行为检测：周期行为分析引擎（2026-12-24）
 
 **主要变化**

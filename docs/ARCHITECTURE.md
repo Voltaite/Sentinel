@@ -155,7 +155,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - 纯解析模型库：不接触 socket、spool 或 ClickHouse，便于独立测试与复用。
 - 输出 `Alert` / `Flow` / `Dns` / `Http` / `Tls` / `Stats` / `Anomaly` / `Unknown` 类型，并保留原始 JSON 行 `raw`。
 - 对未知 `event_type`、未知字段宽容处理；坏 JSON 或缺时间戳报错；时间兼容多种 ISO-8601 形式。
-- 告警分类到 10 个 EventType：按 category > tag > MITRE tactic 顺序匹配，内置映射表加 SQLite `event_type_map` 可叠加。
+- 告警分类到 11 个 EventType：按 category > tag > `ET REMOTE_ACCESS ` 签名前缀 > MITRE tactic 顺序匹配，内置映射表加 SQLite `event_type_map` 可叠加。
 - JSONL fixture 契约位于 `fixtures/eve/*.jsonl`。
 
 ### 3.3 检测与分析层

@@ -281,6 +281,7 @@ stage_package() {
         "${pkgroot}/etc/sentinel" \
         "${pkgroot}/share/sentinel/rules/overrides" \
         "${pkgroot}/share/sentinel/suricata/rules" \
+        "${pkgroot}/share/sentinel/clickhouse" \
         "${pkgroot}/share/sentinel/scripts/lib" \
         "${pkgroot}/share/doc/sentinel/sbom"
 
@@ -315,6 +316,10 @@ stage_package() {
         "${pkgroot}/share/sentinel/suricata/suricata-af-xdp.yaml.tmpl"
     install -m 0644 deploy/suricata/rules/sentinel.rules \
         "${pkgroot}/share/sentinel/suricata/rules/sentinel.rules"
+    [[ -f "deploy/clickhouse/backfill-et-classification.sql" ]] \
+        || die "missing deploy/clickhouse/backfill-et-classification.sql"
+    install -m 0644 deploy/clickhouse/backfill-et-classification.sql \
+        "${pkgroot}/share/sentinel/clickhouse/backfill-et-classification.sql"
 
     local script lib
     for script in backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh service-control-helper.py; do

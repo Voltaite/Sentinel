@@ -15,10 +15,14 @@
 //! - `SENTINEL_TEST_CLICKHOUSE_USER`   (default `default`)
 //! - `SENTINEL_TEST_CLICKHOUSE_PASSWORD` (default empty)
 
+use chrono::{DateTime, Duration, Utc};
 use sentinel::config::{ClickHouseConfig, Config, SqliteConfig, StorageConfig};
+use sentinel::ingest::AlertRow;
 use sentinel::replay::{ReplayOptions, run};
 use sentinel::store::ClickHouseStore;
 use serde_json::Value;
+
+mod support;
 
 const TEST_DATABASE: &str = "sentinel_p1_test";
 /// Separate database so the two ignored tests can run concurrently: they both
@@ -434,5 +438,237 @@ async fn drop_and_immediate_recreate_acquires_the_lock_without_a_sleep() {
             3,
             "first migrate after drop must apply all files"
         );
+    }
+}
+
+fn backfill_test_row(
+    alert_id: u64,
+    ts: DateTime<Utc>,
+    signature: &str,
+    event_type: &str,
+    severity: u8,
+    tags: &[&str],
+) -> AlertRow {
+    AlertRow {
+        ts,
+        sensor_id: "sensor-backfill".to_owned(),
+        alert_id,
+        flow_id: alert_id,
+        community_id: String::new(),
+        src_ip: sentinel::ingest::ip_bytes(Some("192.0.2.10".parse().unwrap())),
+        src_port: 40000,
+        dest_ip: sentinel::ingest::ip_bytes(Some("198.51.100.20".parse().unwrap())),
+        dest_port: 443,
+        proto: "TCP".to_owned(),
+        app_proto: "http".to_owned(),
+        signature_id: alert_id as u32,
+        signature: signature.to_owned(),
+        category: "Misc activity".to_owned(),
+        severity,
+        action: "allowed".to_owned(),
+        event_type: event_type.to_owned(),
+        attack_target: String::new(),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        cve: Vec::new(),
+        confidence: String::new(),
+        signature_severity: String::new(),
+        mitre_tactic_id: String::new(),
+        mitre_tactic_name: String::new(),
+        mitre_technique_id: String::new(),
+        mitre_technique_name: String::new(),
+        rule_source: "et/open".to_owned(),
+        rule_direction: "to_server".to_owned(),
+        src_asset: String::new(),
+        dst_asset: String::new(),
+        asset_group: String::new(),
+        criticality: String::new(),
+        src_country: String::new(),
+        src_asn: 0,
+        src_org: String::new(),
+        dst_country: String::new(),
+        dst_asn: 0,
+        dst_org: String::new(),
+        pcap_ref: String::new(),
+        raw: "{}".to_owned(),
+    }
+}
+
+/// Run `deploy/clickhouse/backfill-et-classification.sql` against seeded old
+/// rows and verify that only the intended `other`/ET INFO rows change, while
+/// existing non-`other` classification (category/custom mapping) is preserved,
+/// and that a second run is a no-op.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn backfill_et_classification_sql_updates_only_other_and_et_info_rows() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let database = format!(
+        "sentinel_backfill_et_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000
+    );
+    let ch = test_config_for(&database);
+    let _guard = support::TestDatabaseGuard::new(ch.clone(), &database);
+    let store = ClickHouseStore::connect(&ch).await.unwrap();
+    store
+        .bootstrap_client()
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(&database))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let rows = vec![
+        backfill_test_row(
+            1,
+            now - Duration::seconds(7),
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "other",
+            2,
+            &[],
+        ),
+        backfill_test_row(
+            2,
+            now - Duration::seconds(6),
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "other",
+            3,
+            &[],
+        ),
+        backfill_test_row(
+            3,
+            now - Duration::seconds(5),
+            "ET REMOTE_ACCESS NetSupport Remote Admin Checkin",
+            "other",
+            3,
+            &["RemoteAccessTool"],
+        ),
+        backfill_test_row(
+            4,
+            now - Duration::seconds(4),
+            "Vendor Remote Admin Agent",
+            "other",
+            3,
+            &["remoteaccesstool"],
+        ),
+        backfill_test_row(
+            5,
+            now - Duration::seconds(3),
+            "ET SCAN Potential SSH Scan",
+            "other",
+            2,
+            &["scan"],
+        ),
+        backfill_test_row(
+            6,
+            now - Duration::seconds(2),
+            "ET REMOTE_ACCESS NetSupport Remote Admin Response",
+            "network_attack",
+            3,
+            &["RemoteAccessTool"],
+        ),
+        // Pure `ET REMOTE_ACCESS ` signature branch without a tag.
+        backfill_test_row(
+            7,
+            now - Duration::seconds(1),
+            "ET REMOTE_ACCESS NetSupport Remote Admin Checkin",
+            "other",
+            3,
+            &[],
+        ),
+        // Already normalized ET INFO severity 4 row must remain untouched.
+        backfill_test_row(
+            8,
+            now,
+            "ET INFO HTTP traffic on port 443 (POST)",
+            "other",
+            4,
+            &[],
+        ),
+    ];
+    let mut insert = store.client().insert::<AlertRow>("alerts").await.unwrap();
+    for row in &rows {
+        insert.write(row).await.unwrap();
+    }
+    insert.end().await.unwrap();
+
+    let sql_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/clickhouse/backfill-et-classification.sql");
+    let sql = std::fs::read_to_string(&sql_path).expect("backfill SQL is readable");
+    let body = sql
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.is_empty() && !trimmed.starts_with("--")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let statements: Vec<&str> = body
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .collect();
+    assert_eq!(
+        statements.len(),
+        2,
+        "expected two ALTER statements: {statements:?}"
+    );
+
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct ProbeRow {
+        alert_id: u64,
+        event_type: String,
+        severity: u8,
+    }
+
+    for pass in 1..=2 {
+        for statement in &statements {
+            store
+                .client()
+                .query(statement)
+                .execute()
+                .await
+                .unwrap_or_else(|err| panic!("backfill pass {pass} failed: {err}"));
+        }
+        let probes: Vec<ProbeRow> = store
+            .client()
+            .query("SELECT alert_id, event_type, severity FROM alerts ORDER BY alert_id")
+            .fetch_all()
+            .await
+            .unwrap();
+        let by_id: std::collections::HashMap<u64, (String, u8)> = probes
+            .into_iter()
+            .map(|row| (row.alert_id, (row.event_type, row.severity)))
+            .collect();
+        assert_eq!(by_id.get(&1), Some(&("other".to_owned(), 4)), "pass {pass}");
+        assert_eq!(by_id.get(&2), Some(&("other".to_owned(), 4)), "pass {pass}");
+        assert_eq!(
+            by_id.get(&3),
+            Some(&("remote_access".to_owned(), 3)),
+            "pass {pass}"
+        );
+        assert_eq!(
+            by_id.get(&4),
+            Some(&("remote_access".to_owned(), 3)),
+            "pass {pass}"
+        );
+        assert_eq!(by_id.get(&5), Some(&("other".to_owned(), 2)), "pass {pass}");
+        // Existing non-`other` classification is respected and not overwritten
+        // by the backfill (category/custom event_type_map precedence).
+        assert_eq!(
+            by_id.get(&6),
+            Some(&("network_attack".to_owned(), 3)),
+            "pass {pass}"
+        );
+        assert_eq!(
+            by_id.get(&7),
+            Some(&("remote_access".to_owned(), 3)),
+            "pass {pass}"
+        );
+        assert_eq!(by_id.get(&8), Some(&("other".to_owned(), 4)), "pass {pass}");
     }
 }

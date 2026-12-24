@@ -239,6 +239,7 @@ if [[ -f "${from_root}/bin/sentinel" ]]; then
     src_config="${from_root}/etc/sentinel/sentinel.toml"
     src_rules_root="${from_root}/share/sentinel/rules"
     src_suricata_root="${from_root}/share/sentinel/suricata"
+    src_clickhouse_root="${from_root}/share/sentinel/clickhouse"
     src_scripts_root="${from_root}/share/sentinel/scripts"
     src_doc_root="${from_root}/share/doc/sentinel"
 elif [[ -f "${from_root}/deploy/systemd/sentinel.service" ]]; then
@@ -252,6 +253,7 @@ elif [[ -f "${from_root}/deploy/systemd/sentinel.service" ]]; then
     src_config="${from_root}/config/sentinel.example.toml"
     src_rules_root="${from_root}/deploy/rules"
     src_suricata_root="${from_root}/deploy/suricata"
+    src_clickhouse_root="${from_root}/deploy/clickhouse"
     src_scripts_root="${from_root}/scripts"
     src_doc_root=""
 else
@@ -304,6 +306,8 @@ require_regular "$(doc_src original-sbom)" "SBOM"
 require_regular "${src_suricata_root}/suricata-af-packet.yaml.tmpl" "Suricata template"
 require_regular "${src_suricata_root}/suricata-af-xdp.yaml.tmpl" "Suricata template"
 require_regular "${src_suricata_root}/README.md" "Suricata README"
+require_regular "${src_clickhouse_root}/backfill-et-classification.sql" \
+    "ClickHouse backfill SQL"
 
 ops_scripts=(backup.sh restore.sh upgrade.sh rollback.sh install.sh uninstall.sh service-control-helper.py)
 for s in "${ops_scripts[@]}"; do
@@ -460,6 +464,7 @@ ensure_dir "${prefix}/lib/sentinel/scripts" 0755 root root
 ensure_dir "${prefix}/lib/sentinel/scripts/lib" 0755 root root
 ensure_dir "${prefix}/share/sentinel/rules/overrides" 0755 root root
 ensure_dir "${prefix}/share/sentinel/suricata/rules" 0755 root root
+ensure_dir "${prefix}/share/sentinel/clickhouse" 0755 root root
 ensure_dir "${prefix}/share/doc/sentinel/sbom" 0755 root root
 
 # --- binary, scripts, support files, docs ---------------------------------
@@ -491,6 +496,10 @@ for f in README.md suricata-af-packet.yaml.tmpl suricata-af-xdp.yaml.tmpl rules/
     require_regular "${src_suricata_root}/${f}" "Suricata template ${f}"
     install_file "${src_suricata_root}/${f}" "${prefix}/share/sentinel/suricata/${f}" 0644 root root
 done
+
+log "installing ClickHouse backfill SQL"
+install_file "${src_clickhouse_root}/backfill-et-classification.sql" \
+    "${prefix}/share/sentinel/clickhouse/backfill-et-classification.sql" 0644 root root
 
 log "installing documentation and license files"
 for doc in LICENSE THIRD_PARTY.md SUPPLY_CHAIN.md INSTALL.md PACKAGING.md UPGRADE.md ADMIN.md USER.md RUNBOOK.md KNOWN_ISSUES.md CHANGELOG.md; do

@@ -123,6 +123,7 @@ describe('presentation helpers', () => {
 		expect(triageStatusMeta('closed').label).toBe('已关闭');
 		expect(triageStatusMeta('false_positive').label).toBe('误报');
 		expect(eventTypeLabel('scan_probe')).toBe('扫描探测');
+		expect(eventTypeLabel('remote_access')).toBe('远程访问');
 		expect(eventTypeLabel('behavior')).toBe('行为检测');
 		expect(eventTypeLabel('custom_type')).toBe('custom_type');
 	});
