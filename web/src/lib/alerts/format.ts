@@ -1,4 +1,5 @@
-import type { AlertItem, AlertStateStatus } from '$lib/api/client';
+import type { AlertGroupEventItem, AlertItem, AlertStateStatus } from '$lib/api/client';
+import { formatTimestamp } from '../utils/format';
 
 export interface SeverityBadge {
 	label: string;
@@ -71,6 +72,51 @@ export function protocolLabel(alert: Pick<AlertItem, 'proto' | 'app_proto'>): st
 		return `${proto}/${app}`;
 	}
 	return proto;
+}
+
+export interface EventTimeDisplay {
+	label: string;
+	title: string;
+}
+
+function eventBoundaryText(instant: string | null | undefined): string | null {
+	const text = formatTimestamp(instant ?? '');
+	return text === '—' ? null : text;
+}
+
+/**
+ * Format a folded event's real alert time span in Asia/Shanghai. Uses the
+ * event's `first_ts`/`last_ts` (`min(ts)`/`max(ts)` from the API) so the list
+ * never shows the 60-second bucket start for non-zero seconds. Falls back to
+ * the bucket start only when either boundary is missing or invalid; the
+ * bucket itself stays the identity/query key.
+ */
+export function formatEventTimeRange(
+	firstTs: string | null | undefined,
+	lastTs: string | null | undefined,
+	fallbackStart?: string | null | undefined
+): EventTimeDisplay {
+	const first = eventBoundaryText(firstTs);
+	const last = eventBoundaryText(lastTs);
+	if (!first || !last) {
+		const fallback = formatTimestamp(fallbackStart ?? '');
+		return { label: fallback, title: fallback };
+	}
+	if (first === last) {
+		return { label: first, title: first };
+	}
+	const title = `${first} 至 ${last}`;
+	if (first.slice(0, 10) === last.slice(0, 10)) {
+		return { label: `${first}–${last.slice(11)}`, title };
+	}
+	return { label: `${first}–${last}`, title };
+}
+
+/** Format a folded event row's time from its real `first_ts`/`last_ts`. */
+export function formatEventTime(
+	event: Pick<AlertGroupEventItem, 'first_ts' | 'last_ts' | 'event_start'>
+): EventTimeDisplay {
+	return formatEventTimeRange(event.first_ts, event.last_ts, event.event_start);
 }
 
 /** Fallback label used when a signature is empty or only upstream brand names. */

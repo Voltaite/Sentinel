@@ -27,6 +27,62 @@
   - `cargo test --workspace`：在 20.99 高负载下曾出现与本次改动无关的 `tests/consumer_enrich.rs` SQLite pool timeout（`pool timed out while waiting for an open connection`）；该测试单独复跑 **2 passed**，未取得单次全量全绿。此前一次全量运行中 `sentinel` lib 为 **659 passed / 0 failed / 3 ignored**。
   - `web`、`openapi`、`e2e`、`embed` 未运行：本次未改配置 schema、OpenAPI、前端或嵌入产物，且 20.99 需控制负载。
 
+### 告警页时间/协议展示与设置布尔控件布局（2026-12-24）
+
+**主要变化**
+
+- `/alerts` 折叠组事件行改用事件真实告警时间 `event.first_ts`/`event.last_ts`
+  （`formatEventTime`/`formatEventTimeRange`），不再显示固定 UTC 60 秒桶起点：
+  同秒显示 `YYYY-MM-DD HH:mm:ss`，同一天不同秒显示
+  `YYYY-MM-DD HH:mm:ss–HH:mm:ss`（如 `2026-12-24 11:33:12–11:33:54`），跨天显示
+  完整起止 `YYYY-MM-DD HH:mm:ss–YYYY-MM-DD HH:mm:ss`，`title` 为完整时间/范围
+  （`首 至 尾`）；边界缺失或无效时回退 `event_start`。事件键、缓存、展开查询与
+  API 参数仍使用 `event_start`/`event_end`，固定 UTC 60 秒桶语义不变，北京时间
+  （Asia/Shanghai）展示不变。
+- 折叠组组头「最新/首次」仍取 `group.last_ts`/`group.first_ts`；首次与最近按
+  格式化文本相等时，桌面与移动摘要不再重复显示「首次」行，时间块 `title` 为
+  `最近 …` 或 `最近 … / 首次 …`。
+- `/alerts` 折叠组桌面协议列 `[data-column="protocol"]` 与展开后的原始告警行
+  协议改为普通文本（去掉 badge/边框/底色/内边距），文本仍由
+  `formatProtocolValue(group.proto)` / `protocolLabel(alert)` 生成，保留
+  `TCP`/`UDP`/`TCP/http` 语义与采集值大小写；组行协议列保留 72px 截断
+  （`truncate` + `title`），原始行不换行（`whitespace-nowrap`）；移动摘要原本
+  即普通文本，告警抽屉、`/flows`、`/events` 未改。
+- `/settings` 的 boolean 字段行改为外层 `.field-label` 在上（同普通字段
+  12px/medium），下方 `<label class="check-row check-row-field mt-1 ...">`；
+  新增 `.check-row-field { @apply h-8 min-h-8 items-center py-0; }`，使勾选行与
+  `.input` 同高 32px、同边框/背景，checkbox 不再 `mt-0.5`，并显示状态文本
+  `已启用`/`未启用`，help/error 位于控件下方，外层 `data-testid` 保留。其它使用
+  `.check-row` 的组件（NtpPanel、用户/重置口令、存储密码 radio、规则源清除勾选、
+  规则页等）结构不变。
+
+**涉及模块**
+
+- 前端：`web/src/routes/alerts/+page.svelte`、`web/src/lib/alerts/format.ts`、
+  `web/src/lib/components/settings/SettingsForm.svelte`、`web/src/app.css`；
+  单测 `web/src/lib/alerts/format.test.ts`、
+  `web/src/lib/components/alerts/alerts-groups.test.ts`、
+  `web/src/lib/components/settings/settings-controls.test.ts`、
+  `web/src/lib/components/settings/settings-pending.test.ts`。
+- E2E：`web/e2e/specs/alert-groups.spec.ts`（新增 Group C 单条组，`ALERT_IDS`
+  11→12；新增 `expectPlainProtocol` 样式/文本断言、组头首次去重与事件真实时间
+  范围断言及新用例，该 spec 现 6 个常规用例 + 受
+  `SENTINEL_ALERT_GROUP_SHOTS_DIR` 控制的截图用例）；新增
+  `web/e2e/specs/settings-form-layout.spec.ts`（2 个用例：1440 深浅主题几何与
+  颜色对比；320/720/1440 × 深浅主题遍历含 boolean 分组标签/控件高度/help 位置/
+  无溢出）。
+- 文档：`web/README.md`、`web/DESIGN_SCIFI.md`、`docs/USER.md`、`CONTEXT.md`
+  与本文件。
+
+**测试与门禁**
+
+- 实际验证：`pnpm -C web lint` 0 errors；`svelte-check` 0 errors / 0 warnings；
+  全量 Vitest **79 个测试文件 / 1016 个测试用例**全部通过；定向 Playwright
+  `alert-groups` + `settings-form-layout` **8 passed（57.5s）**。本次全量 E2E
+  未重跑（20.99 负载受控要求，后续由 lead 安排），以上未把全量 E2E 记为通过。
+- 截图与量测：`/tmp/opencode/alert-ui-tweaks-shots/after/`（16 张 PNG +
+  `metrics-after.json`），改前在 `/tmp/opencode/alert-ui-tweaks-shots/before/`。
+
 ### 行为检测：周期行为分析引擎（2026-12-24）
 
 **主要变化**

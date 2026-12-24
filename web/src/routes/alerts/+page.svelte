@@ -86,6 +86,7 @@
 		EVENT_TYPE_LABELS,
 		alertKey,
 		eventTypeLabel,
+		formatEventTime,
 		formatProtocolValue,
 		protocolLabel,
 		resolveTriageStatus,
@@ -2077,6 +2078,11 @@
 					{@const batchSelected = selectedGroupKeys.includes(gkey)}
 					{@const latestText = formatTimestamp(group.last_ts)}
 					{@const firstText = formatTimestamp(group.first_ts)}
+					{@const groupTimeSame = latestText === firstText}
+					{@const groupTimeTitle = groupTimeSame
+						? `最近 ${latestText}`
+						: `最近 ${latestText} / 首次 ${firstText}`}
+					{@const protocolText = formatProtocolValue(group.proto)}
 					{@const endpointText = `${group.src_ip} → ${group.dst_ip}:${group.dst_port}`}
 					{@const panelId = `alert-group-panel-${groupIndex}`}
 					<li
@@ -2122,17 +2128,23 @@
 								<span class="sr-only">{expanded ? '收起事件' : '展开事件'}</span>
 
 								{#if columnPrefs.time}
-									<span data-column="time" class="hidden min-w-0 md:block">
+									<span
+										data-column="time"
+										class="hidden min-w-0 md:block"
+										title={groupTimeTitle}
+									>
 										<span class="num block text-[11px] leading-4 text-ink-3"
 											>{latestText.slice(0, 10)}</span
 										>
 										<span class="num block text-[12px] leading-4 text-ink-2"
 											>{latestText.slice(11)}</span
 										>
-										<span
-											class="num block truncate text-[10px] leading-3 text-ink-3"
-											title={`首次 ${firstText}`}>首次 {firstText}</span
-										>
+										{#if !groupTimeSame}
+											<span
+												class="num block truncate text-[10px] leading-3 text-ink-3"
+												title={`首次 ${firstText}`}>首次 {firstText}</span
+											>
+										{/if}
 									</span>
 								{/if}
 
@@ -2221,9 +2233,10 @@
 								{#if columnPrefs.protocol}
 									<span
 										data-column="protocol"
-										class="num hidden items-center border border-line bg-sunken px-1 text-[11px] leading-4 text-ink-2 md:inline-flex"
+										class="num hidden min-w-0 truncate text-[12px] leading-4 text-ink-2 md:block"
+										title={protocolText}
 									>
-										{formatProtocolValue(group.proto)}
+										{protocolText}
 									</span>
 								{/if}
 
@@ -2266,14 +2279,16 @@
 									class="mt-1 flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3 md:hidden"
 								>
 									{#if columnPrefs.time}
-										<span class="num">{latestText}</span>
-										<span class="num">首次 {firstText}</span>
+										<span class="num" title={groupTimeTitle}>{latestText}</span>
+										{#if !groupTimeSame}
+											<span class="num">首次 {firstText}</span>
+										{/if}
 									{/if}
 									{#if columnPrefs.endpoints}
 										<span class="num break-all">{endpointText}</span>
 									{/if}
 									{#if columnPrefs.protocol}
-										<span>{formatProtocolValue(group.proto)}</span>
+										<span>{protocolText}</span>
 									{/if}
 									{#if columnPrefs.count}
 										<span
@@ -2395,6 +2410,7 @@
 										<ul class="divide-y divide-line border-y border-line bg-surface">
 											{#each eventsState.items as event, eventIndex (event.event_start)}
 												{@const ekey = groupEventKey(gkey, event.event_start)}
+												{@const eventTime = formatEventTime(event)}
 												{@const eventOpen = expandedEvents[ekey] ?? false}
 												{@const alertsState = eventAlerts[ekey]}
 												{@const eventPanelId = `alert-event-panel-${groupIndex}-${eventIndex}`}
@@ -2424,8 +2440,12 @@
 																<path d="M4 2l4 4-4 4" />
 															</svg>
 														</span>
-														<span class="num shrink-0 text-[12px] leading-4 text-ink-2">
-															{formatTimestamp(event.event_start)}
+														<span
+															data-testid="alert-group-event-time"
+															class="num shrink-0 text-[12px] leading-4 text-ink-2"
+															title={eventTime.title}
+														>
+															{eventTime.label}
 														</span>
 														<span
 															class="badge shrink-0 border border-line bg-sunken text-[11px]"
@@ -2500,6 +2520,7 @@
 																		{@const statusMeta = triageStatusMeta(status)}
 																		{@const alertRowKey = alertKey(alert)}
 																		{@const selectedAlertRow = selectedKey === alertRowKey}
+																		{@const alertProtocolText = protocolLabel(alert)}
 																		<li class="relative min-w-0">
 																			<span
 																				aria-hidden="true"
@@ -2545,9 +2566,11 @@
 																					→ {alert.dest_ip}:{alert.dest_port}
 																				</span>
 																				<span
-																					class="num badge shrink-0 border border-line bg-sunken text-[11px]"
+																					data-testid="alert-group-alert-protocol"
+																					class="num shrink-0 text-[11px] leading-4 text-ink-2 whitespace-nowrap"
+																					title={alertProtocolText}
 																				>
-																					{protocolLabel(alert)}
+																					{alertProtocolText}
 																				</span>
 																				<span
 																					class="inline-flex shrink-0 items-center gap-1 text-[11px] text-ink"

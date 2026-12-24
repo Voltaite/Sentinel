@@ -7,6 +7,8 @@ import {
 	categoryLabel,
 	eventTypeLabel,
 	formatBytes,
+	formatEventTime,
+	formatEventTimeRange,
 	formatFlowId,
 	formatProtocolValue,
 	mitreTacticLabel,
@@ -48,6 +50,69 @@ describe('alertKey', () => {
 		expect(alertKey(base)).toBe(alertKey({ ...base }));
 		expect(alertKey(base)).not.toBe(alertKey({ ...base, sensor_id: 's2' }));
 		expect(alertKey(base)).not.toBe(alertKey({ ...base, ts: 't2' }));
+	});
+});
+
+describe('formatEventTime', () => {
+	it('uses real first/last alert times instead of the 60-second bucket start', () => {
+		expect(
+			formatEventTime({
+				event_start: '2026-12-23T16:14:00Z',
+				first_ts: '2026-12-23T16:14:05.123456Z',
+				last_ts: '2026-12-23T16:14:05.900000Z'
+			})
+		).toEqual({
+			label: '2026-12-24 00:14:05',
+			title: '2026-12-24 00:14:05'
+		});
+	});
+
+	it('formats same-day and cross-day ranges with an en dash and full title', () => {
+		expect(
+			formatEventTimeRange(
+				'2026-12-24T03:33:12.123456Z',
+				'2026-12-24T03:33:54.000000Z'
+			)
+		).toEqual({
+			label: '2026-12-24 11:33:12–11:33:54',
+			title: '2026-12-24 11:33:12 至 2026-12-24 11:33:54'
+		});
+		const crossDay = formatEventTimeRange(
+			'2026-12-23T15:59:10Z',
+			'2026-12-23T16:00:20Z'
+		);
+		expect(crossDay.label).toBe('2026-12-23 23:59:10–2026-12-24 00:00:20');
+		expect(crossDay.title).toBe('2026-12-23 23:59:10 至 2026-12-24 00:00:20');
+	});
+
+	it('falls back to formatTimestamp(event_start) only for missing or invalid boundaries', () => {
+		expect(formatEventTimeRange(undefined, undefined, '2026-12-23T16:14:00Z')).toEqual({
+			label: '2026-12-24 00:14:00',
+			title: '2026-12-24 00:14:00'
+		});
+		expect(
+			formatEventTimeRange('bad', 'bad', '2026-12-23T16:14:00Z').label
+		).toBe('2026-12-24 00:14:00');
+		expect(
+			formatEventTimeRange('2026-12-24T03:33:12Z', '', '2026-12-24T03:33:00Z').label
+		).toBe('2026-12-24 11:33:00');
+		expect(formatEventTimeRange('bad', 'bad')).toEqual({ label: '—', title: '—' });
+		expect(
+			formatEventTime({ event_start: '2026-12-23T16:14:00Z', first_ts: '', last_ts: '' })
+		).toEqual({
+			label: '2026-12-24 00:14:00',
+			title: '2026-12-24 00:14:00'
+		});
+	});
+
+	it('keeps Asia/Shanghai wall time independent of the host timezone', () => {
+		// 16:14 UTC is the next calendar day in Beijing; host-local Date getters would disagree.
+		expect(
+			formatEventTimeRange('2026-12-23T16:14:05Z', '2026-12-23T16:15:05Z')
+		).toEqual({
+			label: '2026-12-24 00:14:05–00:15:05',
+			title: '2026-12-24 00:14:05 至 2026-12-24 00:15:05'
+		});
 	});
 });
 

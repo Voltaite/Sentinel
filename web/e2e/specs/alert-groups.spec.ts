@@ -25,10 +25,13 @@ const SRC_IP = '10.0.0.71';
 const DST_IP = '10.0.0.81';
 const GROUP_A_PORT = 9443;
 const GROUP_B_PORT = 9444;
+const GROUP_C_PORT = 9455;
+const GROUP_C_SRC_IP = '10.0.0.72';
+const GROUP_C_DST_IP = '10.0.0.82';
 
 /** Four fixed 60-second UTC buckets, all safely in the recent past. */
 const BASE_BUCKET_MS = Math.floor(Date.now() / 60_000) * 60_000 - 5 * 60_000;
-const ALERT_IDS = Array.from({ length: 11 }, (_, index) =>
+const ALERT_IDS = Array.from({ length: 12 }, (_, index) =>
 	String(index + 1).padStart(2, '0')
 ).map((suffix) => `90071992547413${suffix}`);
 const ALL_ALERT_IDS = [...ALERT_IDS];
@@ -37,6 +40,29 @@ let flowCounter = 0;
 function nextFlowId(): string {
 	flowCounter += 1;
 	return `82345678901234567${String(flowCounter).padStart(2, '0')}`;
+}
+
+function bucketTime(bucket: number, second: number): Date {
+	return new Date(BASE_BUCKET_MS + bucket * 60_000 + second * 1000);
+}
+
+const BEIJING_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+	timeZone: 'Asia/Shanghai',
+	year: 'numeric',
+	month: '2-digit',
+	day: '2-digit',
+	hour: '2-digit',
+	minute: '2-digit',
+	second: '2-digit',
+	hourCycle: 'h23'
+});
+
+function formatBeijingTime(date: Date): string {
+	const parts: Record<string, string> = {};
+	for (const part of BEIJING_TIME_FORMATTER.formatToParts(date)) {
+		if (part.type !== 'literal') parts[part.type] = part.value;
+	}
+	return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
 }
 
 interface GroupAlertSpec {
@@ -48,6 +74,8 @@ interface GroupAlertSpec {
 	severity: number;
 	dstPort: number;
 	ruleSource: string;
+	srcIp?: string;
+	dstIp?: string;
 }
 
 const INSERTED_ALERTS: GroupAlertSpec[] = [];
@@ -115,10 +143,27 @@ function buildGroupAlerts(): void {
 			index++
 		);
 	}
+	// Group C: one alert in one bucket, so group first_ts == last_ts and the
+	// header must not render the duplicate 首次 line. A separate IP keeps the
+	// flat alert counts in existing tests unchanged.
+	addAlertSpec(
+		{
+			bucket: 0,
+			second: 9,
+			signature: ET1_SIGNATURE,
+			signatureId: ET1_SIGNATURE_ID,
+			severity: 2,
+			dstPort: GROUP_C_PORT,
+			srcIp: GROUP_C_SRC_IP,
+			dstIp: GROUP_C_DST_IP,
+			ruleSource: 'et/open'
+		},
+		index
+	);
 }
 
 function toSeedAlert(spec: GroupAlertSpec): SeedAlert {
-	const ts = new Date(BASE_BUCKET_MS + spec.bucket * 60_000 + spec.second * 1000);
+	const ts = bucketTime(spec.bucket, spec.second);
 	return {
 		ts,
 		alertId: spec.alertId,
@@ -127,9 +172,9 @@ function toSeedAlert(spec: GroupAlertSpec): SeedAlert {
 		signatureId: spec.signatureId,
 		eventType: 'network_attack',
 		severity: spec.severity,
-		srcIp: SRC_IP,
+		srcIp: spec.srcIp ?? SRC_IP,
 		srcPort: 41000,
-		dstIp: DST_IP,
+		dstIp: spec.dstIp ?? DST_IP,
 		dstPort: spec.dstPort,
 		proto: 'TCP',
 		appProto: 'http',
@@ -152,15 +197,39 @@ test.afterAll(async () => {
 	await deleteAlerts(state.clickhouse, state.dbName, ALL_ALERT_IDS);
 });
 
-function groupItem(page: Page, port: number): Locator {
+function groupItem(page: Page, port: number, dstIp = DST_IP): Locator {
 	return page
 		.locator('main li[data-testid="alert-group-item"]')
-		.filter({ hasText: `${DST_IP}:${port}` })
+		.filter({ hasText: `${dstIp}:${port}` })
 		.first();
 }
 
-function groupRow(page: Page, port: number): Locator {
-	return groupItem(page, port).locator('button[data-testid="alert-group-row"]').first();
+function groupRow(page: Page, port: number, dstIp = DST_IP): Locator {
+	return groupItem(page, port, dstIp).locator('button[data-testid="alert-group-row"]').first();
+}
+
+async function expectPlainProtocol(locator: Locator): Promise<void> {
+	const className = (await locator.getAttribute('class')) ?? '';
+	expect(className).not.toMatch(/\bborder\b|\bbg-sunken\b|\bbadge\b/);
+	const style = await locator.evaluate((element) => {
+		const computed = getComputedStyle(element);
+		return {
+			borderTopWidth: computed.borderTopWidth,
+			borderRightWidth: computed.borderRightWidth,
+			borderBottomWidth: computed.borderBottomWidth,
+			borderLeftWidth: computed.borderLeftWidth,
+			backgroundColor: computed.backgroundColor,
+			paddingLeft: computed.paddingLeft,
+			paddingRight: computed.paddingRight
+		};
+	});
+	expect(style.borderTopWidth).toBe('0px');
+	expect(style.borderRightWidth).toBe('0px');
+	expect(style.borderBottomWidth).toBe('0px');
+	expect(style.borderLeftWidth).toBe('0px');
+	expect(['rgba(0, 0, 0, 0)', 'transparent']).toContain(style.backgroundColor);
+	expect(style.paddingLeft).toBe('0px');
+	expect(style.paddingRight).toBe('0px');
 }
 
 function groupRule(group: Locator, text: string): Locator {
@@ -208,6 +277,11 @@ test('grouped alert rows show rule breakdown, events, raw alerts and mixed triag
 	await expect(rowA).toContainText('事件 ×4');
 	await expect(rowA).toContainText('告警 9 条');
 	await expect(rowA.locator('[data-column="severity"]')).toContainText('严重');
+	const groupProtocolA = rowA.locator('[data-column="protocol"]');
+	await expect(groupProtocolA).toHaveText('TCP');
+	await expectPlainProtocol(groupProtocolA);
+	const groupProtocolBox = await groupProtocolA.boundingBox();
+	expect(groupProtocolBox?.width ?? 0).toBeLessThanOrEqual(72.5);
 	await expect(groupRule(itemA, ET1_ZH)).toBeVisible();
 	await expect(groupRule(itemA, ET2_ZH)).toBeVisible();
 	await expect(groupRule(itemA, THREATFOX_ZH)).toBeVisible();
@@ -260,6 +334,9 @@ test('grouped alert rows show rule breakdown, events, raw alerts and mixed triag
 	await expect(rawRows).toHaveCount(2);
 	const rawEt1 = rawRows.filter({ hasText: ET1_ZH }).first();
 	await expect(rawEt1).toBeVisible();
+	const rawProtocol = rawEt1.getByTestId('alert-group-alert-protocol');
+	await expect(rawProtocol).toHaveText('TCP/http');
+	await expectPlainProtocol(rawProtocol);
 	await rawEt1.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
@@ -289,6 +366,79 @@ test('grouped alert rows show rule breakdown, events, raw alerts and mixed triag
 		'待处理 8 · 已确认 1'
 	);
 	await expect(events).toHaveCount(4);
+});
+
+test('event rows use real alert times, single-alert headers drop the duplicate first line and protocol is plain text', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await loginAlerts(page);
+
+	// Group C has a single alert in a single bucket: group first_ts == last_ts.
+	const rowC = groupRow(page, GROUP_C_PORT, GROUP_C_DST_IP);
+	await expect(rowC).toBeVisible();
+	const singleC = formatBeijingTime(bucketTime(0, 9));
+	await expect(rowC.locator('[data-column="time"]')).toHaveAttribute(
+		'title',
+		`最近 ${singleC}`
+	);
+	await expect(rowC.locator('[data-column="time"]')).toContainText(singleC.slice(0, 10));
+	await expect(rowC.locator('[data-column="time"]')).toContainText(singleC.slice(11));
+	await expect(rowC.locator('[data-column="time"]')).not.toContainText('首次');
+	const protocolC = rowC.locator('[data-column="protocol"]');
+	await expect(protocolC).toHaveText('TCP');
+	await expectPlainProtocol(protocolC);
+
+	// Group A's header keeps the first line because its formatted times differ.
+	const rowA = groupRow(page, GROUP_A_PORT);
+	const latestA = formatBeijingTime(bucketTime(3, 6));
+	const firstA = formatBeijingTime(bucketTime(0, 5));
+	await expect(rowA.locator('[data-column="time"]')).toHaveAttribute(
+		'title',
+		`最近 ${latestA} / 首次 ${firstA}`
+	);
+	await expect(rowA.locator('[data-column="time"]')).toContainText(`首次 ${firstA}`);
+
+	// Same-bucket alerts on different seconds show a real time range, never :00.
+	await rowA.click();
+	const eventsA = groupItem(page, GROUP_A_PORT).locator(
+		'button[data-testid="alert-group-event-row"]'
+	);
+	await expect(eventsA).toHaveCount(4);
+	const newestA = eventsA.first().getByTestId('alert-group-event-time');
+	const newestFirst = formatBeijingTime(bucketTime(3, 5));
+	const newestLast = formatBeijingTime(bucketTime(3, 6));
+	await expect(newestA).toHaveText(`${newestFirst}–${newestLast.slice(11)}`);
+	await expect(newestA).toHaveAttribute('title', `${newestFirst} 至 ${newestLast}`);
+	await expect(newestA).not.toHaveText(/\b\d{2}:00$/);
+	const oldestA = eventsA.last().getByTestId('alert-group-event-time');
+	const oldestFirst = formatBeijingTime(bucketTime(0, 5));
+	const oldestLast = formatBeijingTime(bucketTime(0, 7));
+	await expect(oldestA).toHaveText(`${oldestFirst}–${oldestLast.slice(11)}`);
+
+	// A single-alert event row shows its real second and no range.
+	const rowB = groupRow(page, GROUP_B_PORT);
+	await rowB.click();
+	const eventsB = groupItem(page, GROUP_B_PORT).locator(
+		'button[data-testid="alert-group-event-row"]'
+	);
+	await expect(eventsB).toHaveCount(2);
+	const newestB = eventsB.first().getByTestId('alert-group-event-time');
+	const singleB = formatBeijingTime(bucketTime(1, 8));
+	await expect(newestB).toHaveText(singleB);
+	await expect(newestB).toHaveAttribute('title', singleB);
+	await expect(newestB).not.toHaveText(/\b\d{2}:00$/);
+
+	// Mobile summary hides the duplicate first line for the single-alert group.
+	await page.setViewportSize({ width: 720, height: 900 });
+	const mobileC = rowC.getByTestId('alert-group-mobile-summary');
+	await expect(mobileC).toBeVisible();
+	await expect(mobileC).toContainText(singleC);
+	await expect(mobileC).not.toContainText('首次');
+	const mobileA = rowA.getByTestId('alert-group-mobile-summary');
+	await expect(mobileA).toBeVisible();
+	await expect(mobileA).toContainText(`首次 ${firstA}`);
 });
 
 test('whole-group quick triage and multi-group batch update every alert', async ({ page }) => {

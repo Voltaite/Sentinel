@@ -112,6 +112,46 @@ describe('alerts page grouped view contract', () => {
 		}
 	});
 
+	it('renders folded event times from real first/last timestamps instead of bucket starts', () => {
+		expect(page).toContain('formatEventTime');
+		expect(template).toContain('formatEventTime(event)');
+		expect(template).toContain('{eventTime.label}');
+		expect(template).toContain('title={eventTime.title}');
+		expect(template).toContain('data-testid="alert-group-event-time"');
+		expect(template).not.toContain('formatTimestamp(event.event_start)');
+	});
+
+	it('hides the duplicate first line when the group latest and first times match', () => {
+		expect(template).toContain('latestText === firstText');
+		expect(template).toContain('最近 ${latestText}');
+		expect(template).toContain('首次 ${firstText}');
+		expect(template.match(/\{#if !groupTimeSame\}/g)).toHaveLength(2);
+		expect(template).toContain('title={groupTimeTitle}');
+	});
+
+	it('renders protocol values as plain text without badge boxes', () => {
+		const protocolTags = [...template.matchAll(/<span[^>]*data-column="protocol"[^>]*>/g)].map(
+			(match) => match[0]
+		);
+		expect(protocolTags).toHaveLength(2);
+		const groupProtocolTag = protocolTags.find((tag) => tag.includes('hidden'));
+		expect(groupProtocolTag).toBeTruthy();
+		expect(groupProtocolTag).toContain('title={protocolText}');
+		expect(groupProtocolTag).toContain('md:block');
+		expect(groupProtocolTag).not.toMatch(/\bborder\b|\bbg-sunken\b|\bbadge\b|\bpx-1\b/);
+		expect(template).toContain('{protocolText}');
+
+		const rawProtocolTag = template.match(
+			/<span[^>]*data-testid="alert-group-alert-protocol"[^>]*>/
+		)?.[0];
+		expect(rawProtocolTag).toBeTruthy();
+		expect(rawProtocolTag).toContain('num');
+		expect(rawProtocolTag).toContain('shrink-0');
+		expect(rawProtocolTag).toContain('whitespace-nowrap');
+		expect(rawProtocolTag).not.toMatch(/\bborder\b|\bbg-sunken\b|\bbadge\b/);
+		expect(template).toContain('{alertProtocolText}');
+	});
+
 	it('never renders raw rule_source keys or upstream brand names on the alerts page', () => {
 		expect(page).not.toContain('rule_source');
 		expect(page).not.toMatch(/abuse\.ch|threatfox|urlhaus|sslbl|emerging\s*threats|et\/open|\bipsum\b/i);
