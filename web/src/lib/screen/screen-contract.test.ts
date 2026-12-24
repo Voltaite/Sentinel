@@ -73,6 +73,161 @@ describe('screen page data dependencies', () => {
 	});
 });
 
+const headerPath = 'src/lib/components/screen/ScreenHeader.svelte';
+const screenCssPath = 'src/lib/components/screen/screen.css';
+const header = readWebFile(headerPath);
+const screenCss = readWebFile(screenCssPath);
+
+function classTokens(tag: string): string[] {
+	const match = tag.match(/\bclass\s*=\s*"([^"]*)"/);
+	return match ? match[1].split(/\s+/).filter(Boolean) : [];
+}
+
+function findTag(
+	source: string,
+	tagName: string,
+	requiredClass: string
+): { tag: string; index: number } | null {
+	const pattern = new RegExp(`<${tagName}\\b[^>]*>`, 'g');
+	for (const match of source.matchAll(pattern)) {
+		if (classTokens(match[0]).includes(requiredClass)) {
+			return { tag: match[0], index: match.index ?? 0 };
+		}
+	}
+	return null;
+}
+
+function matchingBraceBlock(source: string, openIndex: number): string {
+	expect(openIndex, 'missing opening brace').toBeGreaterThanOrEqual(0);
+	let depth = 0;
+	for (let index = openIndex; index < source.length; index += 1) {
+		if (source[index] === '{') depth += 1;
+		else if (source[index] === '}') {
+			depth -= 1;
+			if (depth === 0) return source.slice(openIndex, index + 1);
+		}
+	}
+	throw new Error('unterminated CSS block');
+}
+
+function cssRuleBlock(css: string, selector: string): string {
+	const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const pattern = new RegExp(`(?:^|[}\\s])${escaped}\\s*\\{`, 'm');
+	const match = pattern.exec(css);
+	expect(match, `missing CSS rule ${selector}`).not.toBeNull();
+	const openIndex = css.indexOf('{', match!.index);
+	return matchingBraceBlock(css, openIndex);
+}
+
+function cssMediaBlock(css: string, condition: string): string {
+	const escaped = condition.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const pattern = new RegExp(`@media\\s*\\(\\s*${escaped}\\s*\\)\\s*\\{`);
+	const match = pattern.exec(css);
+	expect(match, `missing media query ${condition}`).not.toBeNull();
+	const openIndex = css.indexOf('{', match!.index);
+	return matchingBraceBlock(css, openIndex);
+}
+
+function cssDeclarations(block: string): Record<string, string> {
+	const body = block.slice(block.indexOf('{') + 1, block.lastIndexOf('}'));
+	const declarations: Record<string, string> = {};
+	for (const part of body.split(';')) {
+		const colon = part.indexOf(':');
+		if (colon < 0) continue;
+		const property = part.slice(0, colon).trim();
+		if (property) declarations[property] = part.slice(colon + 1).trim();
+	}
+	return declarations;
+}
+
+describe('ScreenHeader two-line clock contract', () => {
+	it('renders the clock as a meta row (zone + date) above the time row', () => {
+		const clock = findTag(header, 'div', 'sc-header-clock');
+		const right = findTag(header, 'div', 'sc-header-right');
+		expect(clock, 'missing sc-header-clock block').not.toBeNull();
+		expect(right, 'missing sc-header-right sibling').not.toBeNull();
+		expect(clock!.tag).toContain('aria-label="北京时间"');
+		expect(right!.index).toBeGreaterThan(clock!.index);
+		const block = header.slice(clock!.index, right!.index);
+
+		const meta = findTag(block, 'div', 'sc-header-clock-meta');
+		const time = findTag(block, 'span', 'sc-header-time');
+		const zone = findTag(block, 'span', 'sc-header-zone');
+		const date = findTag(block, 'span', 'sc-header-date');
+		expect(meta, 'missing sc-header-clock-meta row').not.toBeNull();
+		expect(time, 'missing sc-header-time').not.toBeNull();
+		expect(zone, 'missing sc-header-zone').not.toBeNull();
+		expect(date, 'missing sc-header-date').not.toBeNull();
+		const metaClose = block.indexOf('</div>', meta!.index);
+		expect(metaClose).toBeGreaterThan(meta!.index);
+		expect(zone!.index).toBeGreaterThan(meta!.index);
+		expect(date!.index).toBeGreaterThan(meta!.index);
+		expect(zone!.index).toBeLessThan(metaClose);
+		expect(date!.index).toBeLessThan(metaClose);
+		expect(time!.index).toBeGreaterThan(metaClose);
+		expect(classTokens(date!.tag)).toContain('sc-num');
+		expect(classTokens(time!.tag)).toContain('sc-num');
+		expect(block).toContain('北京时间');
+		expect(block).toContain('{dateText}');
+		expect(block).toContain('{timeText}');
+		expect(header).toContain('formatBeijingClock');
+		expect(header).toContain('formatBeijingDate');
+	});
+
+	it('styles the clock column with meta row and removes the old single-line baseline rules', () => {
+		const clock = cssDeclarations(cssRuleBlock(screenCss, '.sc-header-clock'));
+		expect(clock['display']).toBe('flex');
+		expect(clock['flex-direction']).toBe('column');
+		expect(clock['justify-content']).toBe('center');
+		expect(clock['gap']).toBe('3px');
+		expect(clock['padding-left']).toBe('14px');
+		expect(clock['border-left']).toBe('1px solid var(--sc-line)');
+		expect(clock['white-space']).toBe('nowrap');
+		expect(clock['align-items']).toBeUndefined();
+
+		const meta = cssDeclarations(cssRuleBlock(screenCss, '.sc-header-clock-meta'));
+		expect(meta['display']).toBe('flex');
+		expect(meta['align-items']).toBe('baseline');
+		expect(meta['gap']).toBe('8px');
+
+		const zone = cssDeclarations(cssRuleBlock(screenCss, '.sc-header-zone'));
+		expect(zone['font-size']).toBe('11px');
+		expect(zone['line-height']).toBe('1');
+		expect(zone['letter-spacing']).toBe('0.08em');
+		expect(zone['color']).toBe('var(--sc-ink-3)');
+
+		const date = cssDeclarations(cssRuleBlock(screenCss, '.sc-header-date'));
+		expect(date['font-size']).toBe('12px');
+		expect(date['line-height']).toBe('1');
+		expect(date['letter-spacing']).toBe('0.02em');
+		expect(date['color']).toBe('var(--sc-ink-2)');
+		expect(date['letter-spacing']).not.toBe('0.06em');
+
+		const time = cssDeclarations(cssRuleBlock(screenCss, '.sc-header-time'));
+		expect(time['font-size']).toBe('26px');
+		expect(time['font-weight']).toBe('600');
+		expect(time['line-height']).toBe('1');
+		expect(time['letter-spacing']).toBe('0');
+		expect(time['color']).toBe('#eafff8');
+		expect(time['letter-spacing']).not.toBe('0.06em');
+
+		const num = cssDeclarations(cssRuleBlock(screenCss, '.sc-num'));
+		expect(num['font-variant-numeric']).toBe('tabular-nums');
+	});
+
+	it('keeps compact media queries: 1440px padding, 820px height time size and 1100px hide', () => {
+		const compact = cssMediaBlock(screenCss, 'max-width: 1440px');
+		expect(cssDeclarations(cssRuleBlock(compact, '.sc-header-clock'))['padding-left']).toBe('10px');
+
+		const short = cssMediaBlock(screenCss, 'max-height: 820px');
+		expect(cssDeclarations(cssRuleBlock(short, '.sc-header-clock'))['gap']).toBe('2px');
+		expect(cssDeclarations(cssRuleBlock(short, '.sc-header-time'))['font-size']).toBe('21px');
+
+		const hide = cssMediaBlock(screenCss, 'max-width: 1100px');
+		expect(cssDeclarations(cssRuleBlock(hide, '.sc-header-clock'))['display']).toBe('none');
+	});
+});
+
 describe('ScreenGlobe update and WebGL contract', () => {
 	it('keeps width/height out of per-frame updates and sends them only on resize', () => {
 		const globeRender = sliceBetween(globe, 'function renderCurrent(', '\n\t}');

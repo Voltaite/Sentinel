@@ -149,8 +149,8 @@
 					{#each OVERVIEW_WINDOW_OPTIONS as option (option.value)}
 						<button
 							type="button"
-							class="btn btn-sm border -ml-px first:ml-0 {preset === option.value
-								? 'border-primary bg-primary-tint text-primary'
+							class="btn btn-sm border -ml-px first:ml-0 focus-visible:outline-offset-[-2px] {preset === option.value
+								? 'relative z-10 border-primary bg-primary-tint text-primary'
 								: 'border-line-strong bg-surface text-ink-2 hover:bg-sunken'}"
 							aria-pressed={preset === option.value}
 							onclick={() => onPresetChange(option.value)}
@@ -172,10 +172,20 @@
 			<button
 				type="button"
 				class="btn btn-sm btn-secondary"
+				aria-busy={busy}
 				onclick={onRefresh}
 				disabled={loading || refreshing || refreshDisabled}
 			>
-				{busy ? '刷新中…' : '刷新'}
+				<span class="inline-grid place-items-center">
+					<span
+						class="col-start-1 row-start-1 {busy ? 'invisible' : ''}"
+						aria-hidden={busy}>刷新</span
+					>
+					<span
+						class="col-start-1 row-start-1 {busy ? '' : 'invisible'}"
+						aria-hidden={!busy}>刷新中…</span
+					>
+				</span>
 			</button>
 			<button
 				type="button"
