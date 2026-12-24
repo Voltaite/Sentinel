@@ -4256,6 +4256,87 @@
 - **验证**：测试服务器 20.99 隔离目录实跑 `scripts/ci.sh web openapi` 通过（`eslint .` 通过、`svelte-check` 0 errors / 0 warnings、Vitest **75 个测试文件 / 948 个用例**全部通过（收紧断言新增 1 个用例，原为 947）、OpenAPI contract up to date）；`pnpm -C web build` 通过；Playwright E2E **23 个 spec / 102 passed**（约 3.2m，`SENTINEL_TEST_CLICKHOUSE=1` 真实 `sentinel serve` 与 ClickHouse）；`scripts/ci.sh embed` 通过（WebUI 构建成功、release `sentinel` 嵌入最新静态资源）；真实浏览器截图核验深浅主题 × 1440/720/320 的混杂模式未勾/勾选/focus 态及存储密码 radio、规则源清除、用户创建、NTP 控件，并验证 320px 各 tab 无横向溢出、用户创建口令 label 点击聚焦与 `getByLabel` 关联、禁用态 `opacity=0.6`；键盘可达与空格切换沿用原生 input 行为及既有 E2E 覆盖。
 - **已知限制**：截图由脚本生成并人工抽查，不进入 CI；Firefox/Safari 未实测（E2E 使用 Chromium）；告警页复选框按范围未改；规则页操作区两个 checkbox 仅统一容器外观，未改更新/检查业务逻辑。
 
+## 总览页头与大屏时钟修复（2026-12-24）
+
+- **目标与三处改法**：
+  1. **大屏时钟两行结构化**：`ScreenHeader.svelte` 保留 `aria-label="北京时间"` 与
+     `formatBeijingClock`/`formatBeijingDate` 数据格式，改成 `.sc-header-clock`
+     垂直居中两行列（`gap:3px`、`padding-left:14px`、左侧 1px `--sc-line` 分隔线、
+     `white-space:nowrap`）：第一行 `.sc-header-clock-meta`（baseline、`gap:8px`）
+     放 `.sc-header-zone`（11px、`line-height:1`、`.08em`、`--sc-ink-3`）与
+     `.sc-header-date.sc-num`（12px、`line-height:1`、`.02em`、`--sc-ink-2`）；第二行
+     `.sc-header-time.sc-num`（26px/600、`line-height:1`、`letter-spacing:0`、
+     `#eafff8`，mono + `tabular-nums` 秒变化不抖动）。去掉旧单行 baseline/`gap:12px`
+     与 time 的 `.06em` 字距；`max-width:1440px` 下 `padding-left:10px`，
+     `max-height:820px` 下 time 21px 且列 `gap:2px`，`max-width:1100px` 仍隐藏时钟。
+  2. **时间窗选中边框叠放**：`OverviewHeader.svelte` 时间窗三个按钮保留
+     `btn btn-sm border -ml-px first:ml-0`，基础 class 加
+     `focus-visible:outline-offset-[-2px]`（Tailwind v4 任意值，构建产物为
+     `outline-offset:-2px`）；选中分支保留 `relative z-10` 与
+     `border-primary bg-primary-tint text-primary`，按钮尺寸/间距不变。选中按钮
+     四边 1px primary 边框盖在相邻按钮（DOM 靠后、`-ml-px` 重叠 1px）的
+     `border-line-strong` 之上。键盘焦点采用 inset 焦点环（全局 2px solid outline +
+     `outline-offset:-2px`），完全落在聚焦按钮自身盒内，不侵入选中按钮区域，也不抬高
+     未选中按钮 z-index；相邻未选中按钮聚焦时选中按钮四边仍为 primary、右边界仍由
+     选中按钮命中（避免互盖层级导致选中右边框被聚焦邻居的灰边覆盖）。
+  3. **刷新按钮宽度稳定**：去掉 `{busy ? '刷新中…' : '刷新'}` 直接替换文案，按钮内
+     用 `<span class="inline-grid place-items-center">` 叠放两个
+     `col-start-1 row-start-1` span（「刷新」/「刷新中…」），按 `busy` 用 `invisible`
+     与 `aria-hidden` 切换可见与可访问名称；按钮加 `aria-busy={busy}`，保留
+     `disabled={loading || refreshing || refreshDisabled}`、`onclick={onRefresh}` 与
+     `btn btn-sm btn-secondary`。按钮宽度始终等于两态较宽者（约 74px），刷新中
+     「大屏展示」、窗口分段、时间轴 x/宽均不变；预设与「自动 60s」切换宽度稳定。
+- **改动文件清单**：`web/src/lib/components/screen/ScreenHeader.svelte`、
+  `web/src/lib/components/screen/screen.css`、`web/src/lib/components/overview/OverviewHeader.svelte`、
+  `web/src/lib/screen/screen-contract.test.ts`、`web/src/lib/components/overview/layout.test.ts`、
+  `web/e2e/specs/overview-timeline.spec.ts`、`web/e2e/specs/screen.spec.ts`、
+  `web/DESIGN_SCIFI.md`、`web/DESIGN_OVERVIEW.md`、`web/README.md`、
+  `docs/KNOWN_ISSUES.md`、`docs/CHANGELOG.md`、本文件；不改后端、告警/设置逻辑、
+  全局 `app.css` token 与时间轴 marker 契约（`{#if !customRange}` 唯一、
+  `<OverviewTimeline` 仅 1 次且在守卫内、根节点 `class="relative mt-2 min-w-0"` 不变）。
+- **测试增量**：Vitest 75 个测试文件 / 953 个用例全部通过（`screen-contract.test.ts`
+  用 class token/花括号配对解析替代精确开标签与脆弱 CSS 截断，保留两行结构、旧规则
+  不存在、媒体查询契约；`layout.test.ts` 以 class token/分支 token 断言 `aria-busy`、
+  两态叠放占位、基础 `focus-visible:outline-offset-[-2px]` 与选中 `relative`/`z-10`）。E2E
+  `overview-timeline.spec.ts` 常规用例 8 → 11（plus 1 个受
+  `SENTINEL_TIMELINE_SHOTS_DIR` 控制的截图用例）：新增深浅主题刷新中页头控件与
+  时间轴几何稳定（mock route 用可控 deferred promise 挂起/放行，无固定毫秒竞猜）、
+  1h/24h/7d 选中边框四边 primary/右边界命中/预设宽度稳定及键盘 Tab 聚焦相邻按钮
+  后 `outline-style: solid`、`outline-width: 2px`、`outline-offset: -2px`、选中按钮
+  四边仍 primary 且右边界仍命中选中按钮的断言（不再断言 z-index 高低）、预设与自动
+  60s 切换宽度稳定；E2E 移除对内部 class 名与 `className` 的直接断言（改用计算样式/命中/outline 行为断言），静态契约测试仍按 class token 断言。`screen.spec.ts` 常规用例仍为 8（三视口无溢出用例增加
+  浏览器级时钟几何断言：`.sc-header-clock` 可见、meta 与 time 两行不重叠、时间
+  `/^\d{2}:\d{2}:\d{2}$/` 与日期 `/^\d{4}-\d{2}-\d{2}$/`、clock 在 header 内且不与
+  brand/右侧控件重叠、无横向溢出）。E2E 总数 23 个 spec / 105 passed。
+- **实际门禁结果**：`scripts/ci.sh web openapi e2e embed`（`SENTINEL_TEST_CLICKHOUSE=1`，
+  测试服务器隔离目录，凭据仅经环境变量传入）退出码 0：`web` 阶段 `eslint .` 通过、
+  `svelte-kit sync` 通过、`svelte-check` 0 errors / 0 warnings、Vitest **75 文件 /
+  953 用例**全部通过；`openapi` 阶段 `contract up to date`；`e2e` 阶段 WebUI 构建通过、
+  Chromium 已安装、`cargo build -p sentinel` 通过、Playwright **23 个 spec /
+  105 passed（3.3m）**；`embed` 阶段 WebUI 构建成功、`cargo build --release -p sentinel`
+  通过、嵌入校验通过（`_app/immutable/entry/start.CZ3wxB6t.js` 位于 release
+  `sentinel` 内且无 `NO_WEB_BUILD` 占位）。`pnpm -C web build` 在门禁内成功。
+- **截图与浏览器量测结论**：改前/改后各视口（`/screen` 1280×720/1440×900/1920×1080
+  全页+header+clock，`/dashboard` 1440×900 深浅主题/1h/24h/7d 特写/720/320 深浅，
+  刷新中）与改后新增 `focus-adjacent-{dark,light}.png` 特写已核验：改前刷新按钮
+  48→74px、时间轴宽 946.05→920.05；改后 idle/busy/after 均 74px、时间轴
+  `x=37 width=920.05`、`大屏展示`/预设组/自动按钮 x 不变。时间窗边框：改前
+  24h/1h 右边界命中下一按钮且边界像素为 `#54738a`/`#7b8b9a`；改后 dark 四边
+  `rgb(59,240,176)`、边界像素 `-1.0/-0.5` = `#3bf0b0` 且命中选中按钮，light 四边
+  `rgb(11,110,79)`、边界像素 `#0b6e4f`；7d 末按钮正常。键盘 Tab 聚焦相邻 `7 天`
+  时计算 `outline-style: solid`、`outline-width: 2px`、`outline-offset: -2px`，
+  此时选中 `24 小时` 四边边框在 dark/light 分别仍为 `rgb(59,240,176)` /
+  `rgb(11,110,79)` 且 `selectedHit=true`（`elementFromPoint(selected.right-0.5)` 仍
+  命中选中按钮）。
+  时钟：1920 下 meta y 8..20、time y 23..49，1280 下 meta y 7..19、time y 21..42，
+  三视口无横向溢出、clock 不与 brand/右侧控件重叠。
+- **已知限制**：窄屏（320/720）预设切换 loading 时 `rangeText` 文案变化引起头部
+  折行高度变化属既有问题，本次未改；大屏时钟在 ≤1100px 继续隐藏；E2E 仅
+  Chromium（headless/SwiftShader），Firefox/Safari 与真实 GPU 未实测；页头几何
+  浏览器量测覆盖 1440×900 深浅主题（刷新/预设/自动切换）与 1h/24h/7d 选中边框，
+  其他视口的完整矩阵仅由布局测试与无溢出断言覆盖；`/screen` 三维地球 WebGL 像素
+  断言仍依赖 SwiftShader。
+
 ## 告警聚合：事件 + 折叠组（2026-12-24，分支 `alert-grouping`）
 
 - **目标**：告警页默认从扁平行改为「折叠组 → 固定 60 秒事件 → 原始告警 → 原详情抽屉」三级呈现，保留旧扁平 `/api/v1/alerts`、导出、时序与总览的原始行语义不变；新增整组/按组批量处置与规则来源中性中文徽标。

@@ -189,6 +189,88 @@ describe('overview timeline static contract', () => {
 		expect(overviewHeader.slice(componentIndex, componentTagEnd)).toContain('{timeline}');
 	});
 
+	it('keeps the refresh button width stable with stacked idle/busy labels and aria-busy', () => {
+		const buttons = overviewHeader.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+		const button = buttons.find((candidate) => candidate.includes('aria-busy={busy}'));
+		expect(button, 'missing refresh button with aria-busy={busy}').toBeTruthy();
+		const markup = button!;
+		const openTag = markup.slice(0, markup.indexOf('>') + 1);
+		const tokens = parseClassTokens(openTag, 'refresh button');
+		for (const token of ['btn', 'btn-sm', 'btn-secondary']) {
+			expect(tokens.has(token), `refresh button should include class token "${token}"`).toBe(true);
+		}
+		expect(markup).toContain('onclick={onRefresh}');
+		expect(markup).toContain('disabled={loading || refreshing || refreshDisabled}');
+		expect(markup).toContain('aria-busy={busy}');
+
+		const spanTags = markup.match(/<span\b[^>]*>/g) ?? [];
+		expect(
+			spanTags.some((tag) => {
+				const spanTokens = parseClassTokens(tag, 'refresh button span');
+				return spanTokens.has('inline-grid') && spanTokens.has('place-items-center');
+			}),
+			'refresh button should contain an inline-grid place-items-center wrapper'
+		).toBe(true);
+		expect(markup.match(/col-start-1/g)?.length).toBe(2);
+		expect(markup.match(/row-start-1/g)?.length).toBe(2);
+		expect(markup).toContain('刷新中…');
+		expect(markup).toContain('aria-hidden={busy}');
+		expect(markup).toContain('aria-hidden={!busy}');
+		expect(markup).toContain('invisible');
+		expect(overviewHeader).not.toContain("{busy ? '刷新中…' : '刷新'}");
+	});
+
+	it('keeps selected borders intact and uses an inset focus outline on preset buttons', () => {
+		const classAttrMatch = overviewHeader.match(/class="([^"]*preset === option\.value[\s\S]*?)"/);
+		expect(classAttrMatch, 'missing preset button class expression').not.toBeNull();
+		const classExpr = classAttrMatch![1];
+		const baseClasses = new Set(
+			classExpr.slice(0, classExpr.indexOf('{preset === option.value')).split(/\s+/).filter(Boolean)
+		);
+		for (const token of [
+			'btn',
+			'btn-sm',
+			'border',
+			'-ml-px',
+			'first:ml-0',
+			'focus-visible:outline-offset-[-2px]'
+		]) {
+			expect(baseClasses.has(token), `preset button base classes should include "${token}"`).toBe(
+				true
+			);
+		}
+		expect(baseClasses.has('relative'), 'base classes should not raise stacking via relative').toBe(
+			false
+		);
+		expect(
+			baseClasses.has('focus-visible:z-20'),
+			'base classes should not raise stacking for keyboard focus'
+		).toBe(false);
+		const ternary = classExpr.match(/preset === option\.value\s*\?\s*'([^']*)'\s*:\s*'([^']*)'/);
+		expect(ternary, 'missing selected/unselected preset class branches').not.toBeNull();
+		const selectedTokens = new Set(ternary![1].split(/\s+/).filter(Boolean));
+		const unselectedTokens = new Set(ternary![2].split(/\s+/).filter(Boolean));
+		for (const token of [
+			'relative',
+			'z-10',
+			'border-primary',
+			'bg-primary-tint',
+			'text-primary'
+		]) {
+			expect(selectedTokens.has(token), `selected preset should include "${token}"`).toBe(true);
+		}
+		for (const token of [
+			'border-line-strong',
+			'bg-surface',
+			'text-ink-2',
+			'hover:bg-sunken'
+		]) {
+			expect(unselectedTokens.has(token), `unselected preset should include "${token}"`).toBe(
+				true
+			);
+		}
+	});
+
 	it('feeds overview trends only in overview mode and keeps filtered views null', () => {
 		expect(dashboardPage).toContain('timeline={timelineData}');
 		const derivedMatch = dashboardPage.match(

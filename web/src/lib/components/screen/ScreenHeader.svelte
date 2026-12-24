@@ -39,8 +39,10 @@
 	</div>
 
 	<div class="sc-header-clock" aria-label="北京时间">
-		<span class="sc-header-zone">北京时间</span>
-		<span class="sc-header-date sc-num">{dateText}</span>
+		<div class="sc-header-clock-meta">
+			<span class="sc-header-zone">北京时间</span>
+			<span class="sc-header-date sc-num">{dateText}</span>
+		</div>
 		<span class="sc-header-time sc-num">{timeText}</span>
 	</div>
 

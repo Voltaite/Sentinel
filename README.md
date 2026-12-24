@@ -6,6 +6,7 @@ Sentinel 是旁挂式网络 IDS，采用 SPAN 采集、Suricata 检测、Rust �
 
 ## 快速入口
 
+- 架构设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 安装与卸载：[docs/INSTALL.md](docs/INSTALL.md)
 - 管理员指南：[docs/ADMIN.md](docs/ADMIN.md)
 - 用户指南：[docs/USER.md](docs/USER.md)
