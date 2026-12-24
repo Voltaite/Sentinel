@@ -55,7 +55,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - **可解释**：告警带中文签名标签、资产与 GeoIP 富化、只读关联与时间线，便于值班人员判断。
 - **可运维**：提供 `doctor`、`sensor status`、健康检查、备份/恢复、升级/回滚脚本与演练脚本。
 - **可回滚**：规则版本可回滚；升级失败自动回滚旧二进制；设置应用失败按 rejected 回退文件、secret 与运行时状态。
-- **够用优先**：在 4C/16G 单机规模下选择依赖最少、运维面最小的方案；需求增长时按第 6 章演进。
+- **够用优先**：在 8C/16G 单机规模下选择依赖最少、运维面最小的方案；需求增长时按第 6 章演进。
 
 ### 2.3 术语速览
 
@@ -99,7 +99,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 #### PCAP 环形缓冲
 
 - `pcap.mode = off | alerts | all`，默认 `alerts`；旧配置键 `enabled` / `full_capture_ring` 有兼容映射。
-- ring 目录 `/var/lib/sentinel/pcap/ring`；默认 `ring_file_bytes = 128 MiB`、`ring_max_files = 32`（每个 worker）、`ring_budget_bytes = 8 GiB`（校验单文件不小于 4 MiB 且乘积不超过预算）。
+- ring 目录 `/var/lib/sentinel/pcap/ring`；代码默认 `capture.threads = 2`、`ring_file_bytes = 128 MiB`、`ring_max_files = 32`（每个 worker）、`ring_budget_bytes = 8 GiB`（校验单文件不小于 4 MiB 且乘积不超过预算）；8 核部署推荐 `capture.threads = 4` + `ring_max_files = 16`，两种组合都是 `2 × 32 × 128 MiB = 4 × 16 × 128 MiB = 8 GiB`。
 - 文件名模式 `sentinel-alert-%n-%t.pcap`。`alerts` 模式下 Suricata 只写触发告警的包（`conditional: alerts`），由 Suricata `max-files` 轮转；`all` 模式下由 Sentinel 的清理任务按预算/水位清理，保护每个 worker 最新文件及 120 秒内的文件。
 
 #### 规则源
@@ -481,7 +481,7 @@ alert_url_template 生成告警链接）
 
 ### 5.1 当前部署形态
 
-- 单台 4C/16G 主机运行 Suricata、`sentinel.service` 与单机 ClickHouse（默认 `127.0.0.1:8123`，database `sentinel`）。
+- 单台 8C/16G 主机运行 Suricata、`sentinel.service` 与单机 ClickHouse（默认 `127.0.0.1:8123`，database `sentinel`）。
 - ClickHouse 可替换为外部/独立实例（修改 url、database、user、password）；仓库不编排 ClickHouse 与 Suricata 的容器，仅提供可选的 Sentinel 容器打包。
 - 仓库 systemd drop-in 给出了 ClickHouse 的 `MemoryMax=6G`；若 ClickHouse 以 Docker 运行，需给容器设内存上限（如 `--memory=6g --memory-swap=6g` 启动或 `docker update --memory=6g --memory-swap=6g <容器>`），并以容器自身资源限制为准，仓库不强制该限制。
 
@@ -510,13 +510,14 @@ alert_url_template 生成告警链接）
 | ClickHouse 各事件表 | 按 3.4 节 TTL（alerts 180d、flows 14d、dns/tls/http/pcap/flows_1m 90d、sensor_stats 7d、rule_updates 180d、rule_sources 无 TTL） |
 | 规则版本 | 最近 `rules.max_versions` 默认 5 个 |
 | PCAP flows | 90 天 / 100 GiB / 磁盘 80% 水位 |
-| PCAP ring（Suricata 自身） | `max-files` 是每 worker 上限：每 worker 32 × 128 MiB = 4 GiB；`capture.threads` 默认 2，共约 8 GiB，与 `pcap.ring_budget_bytes` 默认 8 GiB 一致 |
+| PCAP ring（Suricata 自身） | `max-files` 是每 worker 上限：代码默认 2 worker × 32 文件 × 128 MiB = 8 GiB；8 核部署推荐 4 worker × 16 文件 × 128 MiB = 8 GiB，两者都与 `pcap.ring_budget_bytes` 默认 8 GiB 一致 |
 | PCAP ring（all 模式清理） | 预算 8 GiB / 90 天 / 水位，保护每个 worker 最新与 120 秒内文件 |
 | spool | 2 GiB / 20000 文件 |
 | 升级 `previous/` 与 `backups/` | 无自动清理、无保留上限；由运维按保留策略手工清理并关注磁盘占用 |
 
 ### 5.5 资源预算
 
+- CPU：8 核下 Suricata 抓包线程 4（抓包网卡 IRQ 绑到 0-3 核，worker 绑核按实机确认），ClickHouse `max_threads=auto`（单查询最多 8 个查询处理线程），Sentinel 与系统共享剩余核；Suricata / ClickHouse / Sentinel 的 CPUWeight 分别为 200/100/100。
 - Suricata：`MemoryMax=6G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`（systemd drop-in）。
 - ClickHouse：`MemoryMax=6G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`（systemd drop-in；Docker 部署以容器 6 GiB 限制为准）。
 - Sentinel：`MemoryMax=2G`、`CPUWeight=100`、`LimitNOFILE=65536`。
@@ -633,7 +634,7 @@ alert_url_template 生成告警链接）
 
 **不照搬的部分**：不采用「独立探针 nprobe + NetFlow v9 + 每分析节点 MongoDB + 中心 MySQL」的重形态。原因：
 
-- 当前 4C/16G 单机规模下，单二进制加 ClickHouse / SQLite 两个事实源已够用，运维面小且可回滚。
+- 当前 8C/16G 单机规模下，单二进制加 ClickHouse / SQLite 两个事实源已够用，运维面小且可回滚。
 - 多传感器与行为分析优先沿用现有 EVE JSON 与 ClickHouse 契约演进；协议选型（复用 EVE 还是 NetFlow）保留为待定评估项。
 
 这些是方向与理由，不是已定实现。

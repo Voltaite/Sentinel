@@ -14,7 +14,7 @@
 #
 # Usage:
 #   scripts/suricata-dev.sh start [--interface lo] [--mode auto|af-xdp|af-packet]
-#                                  [--threads 2] [--promisc yes|no]
+#                                  [--threads N] [--promisc yes|no]
 #                                  [--socket PATH] [--ring DIR] [--log-dir DIR]
 #                                  [--run-dir DIR] [--stats-interval SECONDS]
 #                                  [--home-net CIDRS] [--suricata BIN]

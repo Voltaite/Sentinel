@@ -20,7 +20,7 @@ Sentinel 不启动 Suricata：生产由打包的 `suricata.service` 直接运行
 | 占位符 | 对应配置 | 渲染默认 |
 |---|---|---|
 | `{{interface}}` | `capture.interface` 或 `sensor.interface` | `lo` |
-| `{{threads}}` | `capture.threads` | `2` |
+| `{{threads}}` | `capture.threads` | `2`（代码默认；8 核部署推荐 `4`） |
 | `{{disable_promisc}}` | `capture.promisc`（取反） | `no`（即开启 promisc） |
 | `{{eve_socket}}` | `suricata.eve_socket` | `/run/sentinel/eve.sock` |
 | `{{command_socket}}` | `suricata.command_socket` | `/var/run/suricata/suricata-command.socket` |
@@ -79,7 +79,7 @@ sentinel capture render --out /tmp/s.yaml --threads 3 --promisc no \
 ## 开发机用法
 
 ```sh
-# 起采集（抓包参数默认来自 config/sentinel.toml 或内置默认值：lo / 2 线程 / promisc）
+# 起采集（抓包参数默认来自 config/sentinel.toml 或内置默认值：lo / 2 线程 / promisc；8 核部署推荐 threads = 4）
 sudo scripts/suricata-dev.sh start
 
 # 只覆盖本次运行的抓包参数
@@ -123,8 +123,10 @@ Suricata 也可以反过来——Suricata 会等 Sentinel 出现。`sentinel` �
 `%t` 都允许（只有 `%i`，即线程 id，会被拒绝）；把 worker 编号放进文件名，
 多个 worker 在同一秒开始写时也不会互相覆盖/截断。`limit` 取
 `pcap.ring_file_bytes`（按字节渲染，Suricata 8 最小 4 MiB / 4194304），
-`max-files` 取 `pcap.ring_max_files`（默认 32）；默认 128 MiB × 32 × 2 worker
-约 8 GiB 上限，与 `pcap.ring_budget_bytes` 默认值一致。配置校验要求
+`max-files` 取 `pcap.ring_max_files`（代码默认 32）；代码默认 `capture.threads=2`
+时 128 MiB × 32 × 2 worker = 8 GiB；8 核部署推荐 `capture.threads=4` +
+`ring_max_files=16`，即 128 MiB × 16 × 4 worker = 8 GiB，两种配置都与
+`pcap.ring_budget_bytes` 默认值 8 GiB 一致。配置校验要求
 `ring_file_bytes * ring_max_files <= ring_budget_bytes`，`ring_file_bytes >= 4 MiB`。
 `suricata -T` 校验三种模式渲染后的 YAML 均需可加载（`off` 模式不含 `pcap-log`）。
 

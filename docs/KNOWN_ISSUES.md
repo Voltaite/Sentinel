@@ -1274,7 +1274,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   400 带 field；`per_flow_max_bytes <= max_bytes`、`retention_days` 1..36500、
   水位 (0,1] 等既有校验保留。Suricata 实际 ring 总上限还受 worker 数影响
   （`limit * max-files * threads`），`ring_budget_bytes` 是 Sentinel 留存预算，
-  两者不强制相等，只是默认按 2 worker 估算。
+  两者不强制相等：代码默认按 2 worker × 32 文件 × 128 MiB = 8 GiB 估算，8 核部署
+  推荐 `capture.threads=4` + `ring_max_files=16`（4 worker × 16 文件 × 128 MiB =
+  8 GiB），与默认预算一致。
 - **留存行为**：flows 留存规则不变（按年龄/`max_bytes`/水位删除 `*.pcap.zst` 并
   删除 `pcap` 行别名）。ring 清理**仅在 `mode=all`** 执行：按文件 mtime 最旧优先、
   `retention_days`、`ring_budget_bytes` 与 filesystem 水位清理 `ring_dir` 顶层
