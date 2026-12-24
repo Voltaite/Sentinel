@@ -116,27 +116,40 @@
 
 .sc-header-clock {
 	display: flex;
-	align-items: baseline;
-	gap: 12px;
+	flex-direction: column;
+	justify-content: center;
+	gap: 3px;
+	padding-left: 14px;
+	border-left: 1px solid var(--sc-line);
 	white-space: nowrap;
+}
+
+.sc-header-clock-meta {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	line-height: 1;
 }
 
 .sc-header-date {
 	font-size: 12px;
-	letter-spacing: 0.06em;
-	color: var(--sc-ink-3);
+	line-height: 1;
+	letter-spacing: 0.02em;
+	color: var(--sc-ink-2);
 }
 
 .sc-header-time {
 	font-size: 26px;
 	font-weight: 600;
 	line-height: 1;
-	letter-spacing: 0.06em;
+	letter-spacing: 0;
 	color: #eafff8;
 }
 
 .sc-header-zone {
 	font-size: 11px;
+	line-height: 1;
+	letter-spacing: 0.08em;
 	color: var(--sc-ink-3);
 }
 
@@ -1107,6 +1120,10 @@
 		padding: 0 12px;
 	}
 
+	.sc-header-clock {
+		padding-left: 10px;
+	}
+
 	.sc-header-right {
 		gap: 8px;
 	}
@@ -1134,6 +1151,10 @@
 @media (max-height: 820px) {
 	.sc-header {
 		min-height: 50px;
+	}
+
+	.sc-header-clock {
+		gap: 2px;
 	}
 
 	.sc-header-time {

@@ -292,7 +292,8 @@ function applyScenario(base: Record<string, unknown>, scenario: Scenario): Recor
 /** Mock `/api/v1/overview` per requested `window`, rewriting the real response. */
 async function mockOverview(
 	page: Page,
-	scenarios: Partial<Record<Preset, Scenario>>
+	scenarios: Partial<Record<Preset, Scenario>>,
+	options: { gate?: () => Promise<void> | null } = {}
 ): Promise<void> {
 	await page.route('**/api/v1/overview**', async (route: Route) => {
 		const requestUrl = new URL(route.request().url());
@@ -313,6 +314,8 @@ async function mockOverview(
 			(await response.json()) as Record<string, unknown>,
 			scenario
 		);
+		const gate = options.gate?.();
+		if (gate) await gate;
 		await route.fulfill({ response, json: payload });
 	});
 }
@@ -370,6 +373,100 @@ async function barNumbers(page: Page, testId: string): Promise<number[]> {
 	return page
 		.locator(`[data-testid="${testId}"]`)
 		.evaluateAll((elements) => elements.map((element) => Number(element.getAttribute('data-height'))));
+}
+
+interface BoxGeometry {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+interface HeaderGeometry {
+	refresh: BoxGeometry;
+	bigScreen: BoxGeometry;
+	presetGroup: BoxGeometry;
+	auto: BoxGeometry;
+	timeline: BoxGeometry;
+	presetButtons: Array<{ text: string; width: number; height: number }>;
+}
+
+async function readHeaderGeometry(page: Page): Promise<HeaderGeometry> {
+	return await page.evaluate(() => {
+		const rect = (element: Element | null): BoxGeometry => {
+			if (!element) throw new Error('missing header element');
+			const box = element.getBoundingClientRect();
+			return { x: box.x, y: box.y, width: box.width, height: box.height };
+		};
+		const header = document.querySelector('header.ov-panel');
+		if (!header) throw new Error('overview header missing');
+		const refresh = header.querySelector('button[aria-busy]');
+		const bigScreen =
+			[...header.querySelectorAll('a')].find((link) =>
+				(link.textContent ?? '').includes('大屏展示')
+			) ?? null;
+		const group = header.querySelector('[role="group"][aria-label="时间窗口"]');
+		const auto =
+			[...header.querySelectorAll('button')].find((button) =>
+				(button.textContent ?? '').includes('自动 60s')
+			) ?? null;
+		const timeline = document.querySelector('[data-testid="overview-timeline"]');
+		const presetButtons = group
+			? [...group.querySelectorAll('button')].map((button) => {
+					const box = button.getBoundingClientRect();
+					return { text: (button.textContent ?? '').trim(), width: box.width, height: box.height };
+				})
+			: [];
+		return {
+			refresh: rect(refresh),
+			bigScreen: rect(bigScreen),
+			presetGroup: rect(group),
+			auto: rect(auto),
+			timeline: rect(timeline),
+			presetButtons
+		};
+	});
+}
+
+function expectBoxClose(actual: BoxGeometry, expected: BoxGeometry, label: string): void {
+	for (const key of ['x', 'y', 'width', 'height'] as const) {
+		expect(
+			Math.abs(actual[key] - expected[key]),
+			`${label}.${key} (${actual[key]} vs ${expected[key]})`
+		).toBeLessThanOrEqual(0.5);
+	}
+}
+
+function expectControlWidthsClose(
+	actual: HeaderGeometry,
+	expected: HeaderGeometry,
+	label: string
+): void {
+	for (const key of ['refresh', 'bigScreen', 'presetGroup', 'auto'] as const) {
+		expect(
+			Math.abs(actual[key].width - expected[key].width),
+			`${label}.${key}.width (${actual[key].width} vs ${expected[key].width})`
+		).toBeLessThanOrEqual(0.5);
+		expect(
+			Math.abs(actual[key].x - expected[key].x),
+			`${label}.${key}.x (${actual[key].x} vs ${expected[key].x})`
+		).toBeLessThanOrEqual(0.5);
+	}
+	expect(actual.presetButtons.length, `${label}: preset button count`).toBe(
+		expected.presetButtons.length
+	);
+	for (const [index, button] of actual.presetButtons.entries()) {
+		expect(
+			Math.abs(button.width - expected.presetButtons[index].width),
+			`${label}: preset button ${button.text} width`
+		).toBeLessThanOrEqual(0.5);
+	}
+}
+
+async function waitForHeaderIdle(page: Page): Promise<void> {
+	const refresh = page.locator('header.ov-panel button[aria-busy]');
+	await expect(refresh).toHaveAttribute('aria-busy', 'false');
+	await expect(refresh).toBeEnabled();
 }
 
 test('high/low 24h peaks keep the bucket grid, scale bar heights and cover the full window', async ({
@@ -1299,6 +1396,291 @@ test('1440x900, 1080x1080 and 720x900 have no horizontal overflow and timeline f
 		});
 	}
 	expect(pageErrors).toEqual([]);
+});
+
+test('refresh keeps header controls and timeline geometry stable while busy in dark and light themes', async ({
+	page
+}) => {
+	let releaseOverview: (() => void) | null = null;
+	let holdNextOverview = false;
+	const overviewGate = (): Promise<void> | null => {
+		if (!holdNextOverview) return null;
+		holdNextOverview = false;
+		return new Promise<void>((resolve) => {
+			releaseOverview = resolve;
+		});
+	};
+	await mockOverview(page, { '24h': PEAKS_24H }, { gate: overviewGate });
+	const state = readState();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await page.goto(`${state.open.url}/dashboard?window=24h`);
+	await waitForTimeline(page, '24h', { buckets: 24, empty: false });
+	await waitForHeaderIdle(page);
+
+	for (const theme of THEMES) {
+		await ensureTheme(page, theme);
+		await settleLayout(page);
+		await waitForHeaderIdle(page);
+		const refresh = page.locator('header.ov-panel button[aria-busy]');
+		await expect(page.getByRole('button', { name: '刷新', exact: true })).toBeVisible();
+		const idle = await readHeaderGeometry(page);
+
+		holdNextOverview = true;
+		await refresh.click();
+		await expect(refresh).toHaveAttribute('aria-busy', 'true');
+		await expect.poll(() => releaseOverview !== null, { timeout: 5000 }).toBe(true);
+		await expect(refresh).toBeDisabled();
+		await expect(page.getByRole('button', { name: '刷新中…', exact: true })).toBeVisible();
+		await expect(page.getByRole('button', { name: '刷新', exact: true })).toHaveCount(0);
+		const busy = await readHeaderGeometry(page);
+		expectBoxClose(busy.refresh, idle.refresh, `${theme}: busy refresh`);
+		expectBoxClose(busy.bigScreen, idle.bigScreen, `${theme}: busy big-screen`);
+		expectBoxClose(busy.presetGroup, idle.presetGroup, `${theme}: busy preset group`);
+		expectBoxClose(busy.auto, idle.auto, `${theme}: busy auto`);
+		expectBoxClose(busy.timeline, idle.timeline, `${theme}: busy timeline`);
+
+		const release = releaseOverview as (() => void) | null;
+		releaseOverview = null;
+		release?.();
+		await expect(refresh).toHaveAttribute('aria-busy', 'false', { timeout: 10_000 });
+		await expect(refresh).toBeEnabled();
+		await expect(page.getByRole('button', { name: '刷新', exact: true })).toBeVisible();
+		await expect(page.getByRole('button', { name: '刷新中…', exact: true })).toHaveCount(0);
+		await settleLayout(page);
+		const after = await readHeaderGeometry(page);
+		expectBoxClose(after.refresh, idle.refresh, `${theme}: after refresh`);
+		expectBoxClose(after.bigScreen, idle.bigScreen, `${theme}: after big-screen`);
+		expectBoxClose(after.presetGroup, idle.presetGroup, `${theme}: after preset group`);
+		expectBoxClose(after.auto, idle.auto, `${theme}: after auto`);
+		expectBoxClose(after.timeline, idle.timeline, `${theme}: after timeline`);
+	}
+});
+
+test('selected preset button paints primary borders above neighbors and wins right-edge hit tests', async ({
+	page
+}) => {
+	await mockOverview(page, {
+		'1h': PEAK_1H_ALIGNED,
+		'24h': PEAKS_24H,
+		'7d': PEAK_7D_ALIGNED
+	});
+	const state = readState();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await page.goto(`${state.open.url}/dashboard?window=24h`);
+	await waitForTimeline(page, '24h', { buckets: 24, empty: false });
+	await waitForHeaderIdle(page);
+
+	const presets: Array<{ preset: Preset; label: string; buckets: number }> = [
+		{ preset: '1h', label: '1 小时', buckets: 12 },
+		{ preset: '24h', label: '24 小时', buckets: 24 },
+		{ preset: '7d', label: '7 天', buckets: 7 }
+	];
+	for (const theme of THEMES) {
+		await ensureTheme(page, theme);
+		await settleLayout(page);
+		const primary = await page.evaluate(() => {
+			const probe = document.createElement('span');
+			probe.style.color = 'var(--color-primary)';
+			document.body.appendChild(probe);
+			const color = getComputedStyle(probe).color;
+			probe.remove();
+			return color;
+		});
+		const buttons = page.locator(
+			'header.ov-panel [role="group"][aria-label="时间窗口"] button'
+		);
+		const baselineWidths = await buttons.evaluateAll((elements) =>
+			elements.map((element) => element.getBoundingClientRect().width)
+		);
+		for (const { preset, label, buckets } of presets) {
+			const target = page.getByRole('button', { name: label, exact: true });
+			if ((await target.getAttribute('aria-pressed')) !== 'true') await target.click();
+			await waitForTimeline(page, preset, { buckets, empty: false });
+			await waitForHeaderIdle(page);
+			await expect(target).toHaveAttribute('aria-pressed', 'true');
+			await settleLayout(page);
+			// Border colors transition-colors; wait until the selected border settles on primary.
+			await expect
+				.poll(
+					async () =>
+						await target.evaluate((element) => {
+							const style = getComputedStyle(element);
+							return [
+								style.borderTopColor,
+								style.borderRightColor,
+								style.borderBottomColor,
+								style.borderLeftColor
+							];
+						}),
+					{ timeout: 3000 }
+				)
+				.toEqual([primary, primary, primary, primary]);
+
+			const widths = await buttons.evaluateAll((elements) =>
+				elements.map((element) => element.getBoundingClientRect().width)
+			);
+			widths.forEach((width, index) => {
+				expect(
+					Math.abs(width - baselineWidths[index]),
+					`${theme} ${preset}: button ${index} width (${width} vs ${baselineWidths[index]})`
+				).toBeLessThanOrEqual(0.5);
+			});
+
+			const info = await target.evaluate((element, expectedPrimary) => {
+				const selected = element as HTMLElement;
+				const style = getComputedStyle(selected);
+				const rect = selected.getBoundingClientRect();
+				const midY = rect.top + rect.height / 2;
+				const hit = document.elementFromPoint(rect.right - 0.5, midY);
+				const group = selected.parentElement;
+				const other = group
+					? ([...group.querySelectorAll('button')].find((button) => button !== selected) ?? null)
+					: null;
+				const otherStyle = other ? getComputedStyle(other) : null;
+				return {
+					borderWidths: [
+						style.borderTopWidth,
+						style.borderRightWidth,
+						style.borderBottomWidth,
+						style.borderLeftWidth
+					],
+					borderColors: [
+						style.borderTopColor,
+						style.borderRightColor,
+						style.borderBottomColor,
+						style.borderLeftColor
+					],
+					neighborColors: otherStyle
+						? [
+								otherStyle.borderTopColor,
+								otherStyle.borderRightColor,
+								otherStyle.borderBottomColor,
+								otherStyle.borderLeftColor
+							]
+						: [],
+					hitIsSelected: hit === selected || (hit !== null && selected.contains(hit)),
+					hitText: hit ? (hit.textContent ?? '').trim() : null,
+					expectedPrimary
+				};
+			}, primary);
+
+			expect(info.borderWidths, `${theme} ${preset}: border widths`).toEqual([
+				'1px',
+				'1px',
+				'1px',
+				'1px'
+			]);
+			for (const color of info.borderColors) {
+				expect(color, `${theme} ${preset}: border color`).toBe(primary);
+				expect(color, `${theme} ${preset}: border color matches expectation`).toBe(
+					info.expectedPrimary
+				);
+			}
+			for (const color of info.neighborColors) {
+				expect(color, `${theme} ${preset}: unselected border differs`).not.toBe(primary);
+			}
+			expect(info.hitIsSelected, `${theme} ${preset}: right-edge hit`).toBe(true);
+			expect(info.hitText, `${theme} ${preset}: right-edge hit text`).toBe(label);
+
+			if (preset === '24h') {
+				// Keyboard focus uses an inset outline so the selected border stays intact.
+				await target.focus();
+				await page.keyboard.press('Tab');
+				const adjacent = page.getByRole('button', { name: '7 天', exact: true });
+				await expect(adjacent).toBeFocused();
+				const focusState = await adjacent.evaluate((element) => {
+					const style = getComputedStyle(element);
+					const selectedElement = document.querySelector(
+						'header.ov-panel [role="group"][aria-label="时间窗口"] button[aria-pressed="true"]'
+					);
+					const selectedStyle = selectedElement ? getComputedStyle(selectedElement) : null;
+					const selectedRect = selectedElement?.getBoundingClientRect();
+					const hit = selectedRect
+						? document.elementFromPoint(
+								selectedRect.right - 0.5,
+								selectedRect.top + selectedRect.height / 2
+							)
+						: null;
+					return {
+						outlineWidth: style.outlineWidth,
+						outlineStyle: style.outlineStyle,
+						outlineOffset: style.outlineOffset,
+						selectedBorderColors: selectedStyle
+							? [
+									selectedStyle.borderTopColor,
+									selectedStyle.borderRightColor,
+									selectedStyle.borderBottomColor,
+									selectedStyle.borderLeftColor
+								]
+							: [],
+						selectedHit:
+							hit !== null &&
+							selectedElement !== null &&
+							(hit === selectedElement || selectedElement.contains(hit))
+					};
+				});
+				expect(focusState.outlineStyle, `${theme}: focused neighbor outline style`).toBe(
+					'solid'
+				);
+				expect(focusState.outlineWidth, `${theme}: focused neighbor outline width`).toBe('2px');
+				expect(focusState.outlineOffset, `${theme}: focused neighbor outline offset`).toBe(
+					'-2px'
+				);
+				expect(
+					focusState.selectedBorderColors,
+					`${theme}: selected borders remain primary while neighbor is focused`
+				).toEqual([primary, primary, primary, primary]);
+				expect(
+					focusState.selectedHit,
+					`${theme}: selected right edge hit while neighbor is focused`
+				).toBe(true);
+				await page.evaluate(() => {
+					if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+				});
+			}
+		}
+	}
+});
+
+test('preset and auto-refresh toggles keep header control widths stable', async ({ page }) => {
+	await mockOverview(page, {
+		'1h': PEAK_1H_ALIGNED,
+		'24h': PEAKS_24H,
+		'7d': PEAK_7D_ALIGNED
+	});
+	const state = readState();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await page.goto(`${state.open.url}/dashboard?window=24h`);
+	await waitForTimeline(page, '24h', { buckets: 24, empty: false });
+	await waitForHeaderIdle(page);
+	const baseline = await readHeaderGeometry(page);
+
+	for (const { preset, label, buckets } of [
+		{ preset: '1h' as Preset, label: '1 小时', buckets: 12 },
+		{ preset: '7d' as Preset, label: '7 天', buckets: 7 },
+		{ preset: '24h' as Preset, label: '24 小时', buckets: 24 }
+	]) {
+		const target = page.getByRole('button', { name: label, exact: true });
+		if ((await target.getAttribute('aria-pressed')) !== 'true') await target.click();
+		await waitForTimeline(page, preset, { buckets, empty: false });
+		await waitForHeaderIdle(page);
+		await settleLayout(page);
+		expectControlWidthsClose(await readHeaderGeometry(page), baseline, `switch ${preset}`);
+	}
+
+	const auto = page.locator('header.ov-panel button').filter({ hasText: '自动 60s' });
+	const pressedBefore = await auto.getAttribute('aria-pressed');
+	await auto.click();
+	await expect(auto).toHaveAttribute(
+		'aria-pressed',
+		pressedBefore === 'true' ? 'false' : 'true'
+	);
+	await settleLayout(page);
+	expectControlWidthsClose(await readHeaderGeometry(page), baseline, 'auto toggled');
+	await auto.click();
+	await expect(auto).toHaveAttribute('aria-pressed', pressedBefore ?? 'true');
+	await settleLayout(page);
+	expectControlWidthsClose(await readHeaderGeometry(page), baseline, 'auto restored');
 });
 
 const SHOTS_DIR = process.env.SENTINEL_TIMELINE_SHOTS_DIR;

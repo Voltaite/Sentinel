@@ -681,6 +681,7 @@ test.describe('screen page', () => {
 			await page.goto(`${base}/screen?demo=1`);
 			await expect(page.getByRole('heading', { name: '全球攻击态势' })).toBeVisible();
 			await expect(page.locator('.sc-root')).toHaveAttribute('data-demo', 'true');
+			await expect(page.locator('.sc-header-time')).toHaveText(/^\d{2}:\d{2}:\d{2}$/);
 			await page.evaluate(
 				() =>
 					new Promise<void>((resolve) => {
@@ -738,6 +739,86 @@ test.describe('screen page', () => {
 				metrics.main?.scrollHeight ?? 0,
 				`${label}: main vertical overflow`
 			).toBeLessThanOrEqual((metrics.main?.clientHeight ?? 0) + 1);
+
+			const clockLayout = await page.evaluate(() => {
+				const rect = (selector: string) => {
+					const element = document.querySelector(selector);
+					if (!element) return null;
+					const box = element.getBoundingClientRect();
+					return {
+						x: box.x,
+						y: box.y,
+						width: box.width,
+						height: box.height,
+						right: box.right,
+						bottom: box.bottom
+					};
+				};
+				const clock = document.querySelector('.sc-header-clock');
+				const clockStyle = clock ? getComputedStyle(clock) : null;
+				return {
+					visible: Boolean(
+						clock &&
+							clockStyle &&
+							clockStyle.display !== 'none' &&
+							clockStyle.visibility !== 'hidden'
+					),
+					header: rect('.sc-header'),
+					clock: rect('.sc-header-clock'),
+					meta: rect('.sc-header-clock-meta'),
+					time: rect('.sc-header-time'),
+					date: rect('.sc-header-date'),
+					brand: rect('.sc-brand'),
+					right: rect('.sc-header-right'),
+					timeText: document.querySelector('.sc-header-time')?.textContent?.trim() ?? '',
+					dateText: document.querySelector('.sc-header-date')?.textContent?.trim() ?? ''
+				};
+			});
+			expect(clockLayout.visible, `${label}: clock should be visible`).toBe(true);
+			expect(clockLayout.header, `${label}: header rect`).not.toBeNull();
+			expect(clockLayout.clock, `${label}: clock rect`).not.toBeNull();
+			expect(clockLayout.meta, `${label}: clock meta rect`).not.toBeNull();
+			expect(clockLayout.time, `${label}: clock time rect`).not.toBeNull();
+			expect(clockLayout.date, `${label}: clock date rect`).not.toBeNull();
+			expect(clockLayout.brand, `${label}: brand rect`).not.toBeNull();
+			expect(clockLayout.right, `${label}: right controls rect`).not.toBeNull();
+			const headerBox = clockLayout.header!;
+			const clockBox = clockLayout.clock!;
+			const metaBox = clockLayout.meta!;
+			const timeBox = clockLayout.time!;
+			const dateBox = clockLayout.date!;
+			const brandBox = clockLayout.brand!;
+			const rightBox = clockLayout.right!;
+			expect(clockLayout.timeText, `${label}: clock time text`).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+			expect(clockLayout.dateText, `${label}: clock date text`).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+			expect(
+				metaBox.bottom,
+				`${label}: clock meta and time should not overlap`
+			).toBeLessThanOrEqual(timeBox.y + 1);
+			expect(metaBox.x, `${label}: meta inside clock`).toBeGreaterThanOrEqual(clockBox.x - 1);
+			expect(metaBox.right, `${label}: meta inside clock`).toBeLessThanOrEqual(clockBox.right + 1);
+			expect(timeBox.x, `${label}: time inside clock`).toBeGreaterThanOrEqual(clockBox.x - 1);
+			expect(timeBox.right, `${label}: time inside clock`).toBeLessThanOrEqual(clockBox.right + 1);
+			expect(dateBox.x, `${label}: date inside clock`).toBeGreaterThanOrEqual(clockBox.x - 1);
+			expect(dateBox.right, `${label}: date inside clock`).toBeLessThanOrEqual(clockBox.right + 1);
+			expect(clockBox.x, `${label}: clock inside header`).toBeGreaterThanOrEqual(headerBox.x - 1);
+			expect(clockBox.right, `${label}: clock inside header`).toBeLessThanOrEqual(
+				headerBox.right + 1
+			);
+			expect(clockBox.y, `${label}: clock inside header`).toBeGreaterThanOrEqual(headerBox.y - 1);
+			expect(clockBox.bottom, `${label}: clock inside header`).toBeLessThanOrEqual(
+				headerBox.bottom + 1
+			);
+			expect(clockBox.x, `${label}: clock should not overlap brand`).toBeGreaterThanOrEqual(
+				brandBox.right - 1
+			);
+			expect(
+				clockBox.right,
+				`${label}: clock should not overlap right controls`
+			).toBeLessThanOrEqual(rightBox.x + 1);
+			expect(clockBox.right, `${label}: clock inside viewport`).toBeLessThanOrEqual(
+				metrics.innerWidth + 1
+			);
 		}
 	});
 
