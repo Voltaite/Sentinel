@@ -79,9 +79,9 @@
 - 实际验证：`pnpm -C web lint` 0 errors；`svelte-check` 0 errors / 0 warnings；
   全量 Vitest **79 个测试文件 / 1016 个测试用例**全部通过；定向 Playwright
   `alert-groups` + `settings-form-layout` **8 passed（57.5s）**。本次全量 E2E
-  未重跑（20.99 负载受控要求，后续由 lead 安排），以上未把全量 E2E 记为通过。
-- 截图与量测：`/tmp/opencode/alert-ui-tweaks-shots/after/`（16 张 PNG +
-  `metrics-after.json`），改前在 `/tmp/opencode/alert-ui-tweaks-shots/before/`。
+  未重跑（测试服务器负载受控，后续由 lead 安排），以上未把全量 E2E 记为通过。
+- 截图与量测：改前/改后在隔离测试环境由真实构建采集（16 张 PNG +
+  `metrics-after.json`，未入库），用于核对三处修复后的几何与颜色。
 
 ### 行为检测：周期行为分析引擎（2026-12-24）
 
