@@ -42,15 +42,23 @@ const RELATED_GROUP_LIMIT: u32 = 200;
 /// Maximum rows returned per event table in the merged timeline.
 const TIMELINE_TABLE_LIMIT: u32 = 200;
 /// Maximum number of comma separated values accepted by one filter.
-const MAX_FILTER_VALUES: usize = 100;
+pub(crate) const MAX_FILTER_VALUES: usize = 100;
 /// Maximum length (UTF-8 bytes) of the single `asset_group` filter value.
 pub(crate) const MAX_ASSET_GROUP_BYTES: usize = 256;
 /// Maximum length (UTF-8 bytes) of the single exact `asset_name` filter value.
-const MAX_ASSET_NAME_FILTER_BYTES: usize = 1024;
+pub(crate) const MAX_ASSET_NAME_FILTER_BYTES: usize = 1024;
+/// Maximum UTF-8 byte length of the `proto` filter (matches `/flows`).
+pub(crate) const MAX_PROTO_BYTES: usize = 64;
+/// Maximum UTF-8 byte length of a `sensor_id` filter or group key.
+pub(crate) const MAX_SENSOR_ID_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of one `event_type` filter value.
+pub(crate) const MAX_EVENT_TYPE_BYTES: usize = 128;
+/// Maximum UTF-8 byte length of one `asset` filter value.
+pub(crate) const MAX_ASSET_FILTER_BYTES: usize = 1024;
 /// Maximum unique alert ids accepted by one batch state request.
 const MAX_BATCH_ALERT_IDS: usize = 200;
 /// Maximum triage state ids sent to ClickHouse in one `IN` list.
-const MAX_STATUS_IN_IDS: usize = 1000;
+pub(crate) const MAX_STATUS_IN_IDS: usize = 1000;
 /// ClickHouse rows read per scan batch when a triage filter has too many ids
 /// for a bounded `IN`/`NOT IN` list.
 const SCAN_CHUNK_ROWS: usize = 500;
@@ -421,13 +429,13 @@ pub(crate) struct AlertRow {
     pub(crate) alert_id: u64,
     pub(crate) flow_id: u64,
     community_id: String,
-    src_ip: String,
+    pub(crate) src_ip: String,
     src_port: u16,
-    dest_ip: String,
+    pub(crate) dest_ip: String,
     dest_port: u16,
     proto: String,
     app_proto: String,
-    signature_id: u32,
+    pub(crate) signature_id: u32,
     signature: String,
     category: String,
     severity: u8,
@@ -586,11 +594,13 @@ pub(crate) struct AlertFilters {
     pub(crate) dst_ip: Option<String>,
     /// Destination port, 1-65535.
     pub(crate) dst_port: Option<u16>,
+    /// Exact, case-sensitive transport protocol (e.g. `TCP` or `UDP`).
+    pub(crate) proto: Option<String>,
     /// Target asset group; resolved against the current asset table before
     /// [`AlertFilters::push`] is called by the handlers.
     pub(crate) asset_group: Option<String>,
     /// SQL fragment and binds for `asset_group`, resolved from SQLite assets.
-    asset_group_condition: Option<(String, Vec<Bind>)>,
+    pub(crate) asset_group_condition: Option<(String, Vec<Bind>)>,
 }
 
 impl AlertFilters {
@@ -612,12 +622,15 @@ impl AlertFilters {
         check_filter_len("severity", severity.len())?;
         let event_type = parse_list(params, "event_type")?;
         check_filter_len("event_type", event_type.len())?;
+        check_filter_value_bytes("event_type", &event_type, MAX_EVENT_TYPE_BYTES)?;
         let asset = parse_list(params, "asset")?;
         check_filter_len("asset", asset.len())?;
+        check_filter_value_bytes("asset", &asset, MAX_ASSET_FILTER_BYTES)?;
         let asset_name = parse_text_bounded(params, "asset_name", MAX_ASSET_NAME_FILTER_BYTES)?;
         let src_ip = parse_ip_filter(params, "src_ip")?;
         let dst_ip = parse_ip_filter(params, "dst_ip")?;
         let dst_port = parse_port_filter(params, "dst_port")?;
+        let proto = parse_text_bounded(params, "proto", MAX_PROTO_BYTES)?;
         let asset_group = parse_text(params, "asset_group")?;
         if let Some(group) = &asset_group
             && group.len() > MAX_ASSET_GROUP_BYTES
@@ -630,7 +643,7 @@ impl AlertFilters {
         Ok(Self {
             from,
             to,
-            sensor_id: parse_text(params, "sensor_id")?,
+            sensor_id: parse_text_bounded(params, "sensor_id", MAX_SENSOR_ID_BYTES)?,
             signature_id,
             severity,
             event_type,
@@ -639,6 +652,7 @@ impl AlertFilters {
             src_ip,
             dst_ip,
             dst_port,
+            proto,
             asset_group,
             asset_group_condition: None,
         })
@@ -727,6 +741,10 @@ impl AlertFilters {
             conditions.push("alerts.dest_port = ?".to_owned());
             binds.push(Bind::U16(dst_port));
         }
+        if let Some(proto) = &self.proto {
+            conditions.push("proto = ?".to_owned());
+            binds.push(Bind::Text(proto.clone()));
+        }
         if let Some(group) = &self.asset_group {
             if let Some((condition, group_binds)) = &self.asset_group_condition {
                 conditions.push(condition.clone());
@@ -777,7 +795,7 @@ fn asset_group_condition(group: &str, assets: &[Asset]) -> (String, Vec<Bind>) {
     (format!("({})", clauses.join(" OR ")), binds)
 }
 
-fn check_filter_len(field: &str, len: usize) -> Result<(), ApiError> {
+pub(crate) fn check_filter_len(field: &str, len: usize) -> Result<(), ApiError> {
     if len > MAX_FILTER_VALUES {
         return Err(ApiError::invalid_argument(
             field,
@@ -787,7 +805,25 @@ fn check_filter_len(field: &str, len: usize) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn validate_range(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Result<(), ApiError> {
+/// Bound each value of a string list filter (query string or JSON scope).
+pub(crate) fn check_filter_value_bytes(
+    field: &str,
+    values: &[String],
+    max_bytes: usize,
+) -> Result<(), ApiError> {
+    if values.iter().any(|value| value.len() > max_bytes) {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} values must be at most {max_bytes} UTF-8 bytes"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_range(
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<(), ApiError> {
     if let (Some(from), Some(to)) = (from, to)
         && from >= to
     {
@@ -838,67 +874,95 @@ impl TriageFilter {
     }
 }
 
-fn parse_status_filter(params: &HashMap<String, String>) -> Result<Option<TriageFilter>, ApiError> {
-    let Some(raw) = params.get("status") else {
-        return Ok(None);
-    };
+pub(crate) fn parse_status_value(field: &str, raw: &str) -> Result<TriageFilter, ApiError> {
     match raw.trim() {
-        "open" => Ok(Some(TriageFilter::Open)),
-        "acknowledged" => Ok(Some(TriageFilter::Acknowledged)),
-        "closed" => Ok(Some(TriageFilter::Closed)),
-        "false_positive" => Ok(Some(TriageFilter::FalsePositive)),
-        "untriaged" => Ok(Some(TriageFilter::Untriaged)),
+        "open" => Ok(TriageFilter::Open),
+        "acknowledged" => Ok(TriageFilter::Acknowledged),
+        "closed" => Ok(TriageFilter::Closed),
+        "false_positive" => Ok(TriageFilter::FalsePositive),
+        "untriaged" => Ok(TriageFilter::Untriaged),
         _ => Err(ApiError::invalid_argument(
-            "status",
+            field,
             "status must be one of open, acknowledged, closed, false_positive or untriaged",
         )),
     }
 }
 
+fn parse_status_filter(params: &HashMap<String, String>) -> Result<Option<TriageFilter>, ApiError> {
+    let Some(raw) = params.get("status") else {
+        return Ok(None);
+    };
+    parse_status_value("status", raw).map(Some)
+}
+
+/// Resolve the shared alert-list filters and optional triage filter from a
+/// query string, including `asset_group` resolution against the asset table.
+pub(crate) async fn parse_alert_query_filters(
+    state: &AppState,
+    params: &HashMap<String, String>,
+) -> Result<(AlertFilters, Option<TriageFilter>), ApiError> {
+    let status_filter = parse_status_filter(params)?;
+    let mut filters = AlertFilters::from_params(params)?;
+    if filters.asset_group.is_some() {
+        let assets = load_assets(state).await?;
+        filters.resolve_asset_group(&assets);
+    }
+    Ok((filters, status_filter))
+}
+
 /// Whether the SQLite ids describe rows to include or exclude.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TriageIdsMode {
+pub(crate) enum TriageIdsMode {
     Include,
     Exclude,
 }
 
+fn triage_filter_id_query(
+    filter: &TriageFilter,
+) -> (TriageIdsMode, &'static str, Option<&'static str>) {
+    match filter {
+        TriageFilter::Untriaged => (
+            TriageIdsMode::Exclude,
+            "SELECT alert_id FROM alert_state ORDER BY alert_id",
+            None,
+        ),
+        TriageFilter::Open => (
+            TriageIdsMode::Exclude,
+            "SELECT alert_id FROM alert_state WHERE status != 'open' ORDER BY alert_id",
+            None,
+        ),
+        TriageFilter::Acknowledged => (
+            TriageIdsMode::Include,
+            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id",
+            Some("acknowledged"),
+        ),
+        TriageFilter::Closed => (
+            TriageIdsMode::Include,
+            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id",
+            Some("closed"),
+        ),
+        TriageFilter::FalsePositive => (
+            TriageIdsMode::Include,
+            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id",
+            Some("false_positive"),
+        ),
+    }
+}
+
 /// Load the alert ids whose stored state defines the filter, capped at
 /// `limit + 1` rows so callers can detect a larger set without loading it.
-async fn load_triage_filter_ids(
+/// Callers compare `ids.len() > limit` and either fall back to a bounded scan
+/// (flat alert list) or reject the request (group endpoints).
+pub(crate) async fn load_triage_filter_ids(
     pool: &sqlx::SqlitePool,
     filter: &TriageFilter,
     limit: usize,
 ) -> Result<(TriageIdsMode, Vec<String>), ApiError> {
     let cap = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let (mode, sql, bind_status) = match filter {
-        TriageFilter::Untriaged => (
-            TriageIdsMode::Exclude,
-            "SELECT alert_id FROM alert_state ORDER BY alert_id LIMIT ?",
-            None,
-        ),
-        TriageFilter::Open => (
-            TriageIdsMode::Exclude,
-            "SELECT alert_id FROM alert_state WHERE status != 'open' \
-             ORDER BY alert_id LIMIT ?",
-            None,
-        ),
-        TriageFilter::Acknowledged => (
-            TriageIdsMode::Include,
-            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id LIMIT ?",
-            Some("acknowledged"),
-        ),
-        TriageFilter::Closed => (
-            TriageIdsMode::Include,
-            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id LIMIT ?",
-            Some("closed"),
-        ),
-        TriageFilter::FalsePositive => (
-            TriageIdsMode::Include,
-            "SELECT alert_id FROM alert_state WHERE status = ? ORDER BY alert_id LIMIT ?",
-            Some("false_positive"),
-        ),
-    };
-    let mut query = sqlx::query_scalar::<_, String>(sql);
+    let (mode, sql, bind_status) = triage_filter_id_query(filter);
+    let sql = format!("{sql} LIMIT ?");
+    // The only dynamic part is the literal ` LIMIT ?` suffix above.
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
     if let Some(status) = bind_status {
         query = query.bind(status);
     }
@@ -911,7 +975,7 @@ async fn load_triage_filter_ids(
 }
 
 /// Add one ClickHouse predicate from a mode and an id list.
-fn push_triage_condition(
+pub(crate) fn push_triage_condition(
     mode: TriageIdsMode,
     ids: &[String],
     conditions: &mut Vec<String>,
@@ -1076,15 +1140,16 @@ async fn load_state_statuses(
         ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page"),
         ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339"),
         ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339"),
-        ("sensor_id" = Option<String>, Query, description = "Sensor that recorded the alert"),
+        ("sensor_id" = Option<String>, Query, description = "Sensor that recorded the alert; at most 256 UTF-8 bytes"),
         ("signature_id" = Option<String>, Query, description = "One integer or a comma separated list"),
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
-        ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
-        ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("event_type" = Option<String>, Query, description = "One event type or a comma separated list; each value at most 128 UTF-8 bytes"),
+        ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset"),
         ("asset_name" = Option<String>, Query, description = "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value"),
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
+        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
         ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
@@ -1108,12 +1173,7 @@ pub async fn list_alerts(
         .get("cursor")
         .map(|raw| parse_alert_cursor(raw))
         .transpose()?;
-    let status_filter = parse_status_filter(&params)?;
-    let mut filters = AlertFilters::from_params(&params)?;
-    if filters.asset_group.is_some() {
-        let assets = load_assets(&state).await?;
-        filters.resolve_asset_group(&assets);
-    }
+    let (filters, status_filter) = parse_alert_query_filters(&state, &params).await?;
 
     // Small triage id sets are pushed into ClickHouse as a bounded IN/NOT IN
     // so keyset pagination stays exact; larger sets fall back to a batched
@@ -1451,15 +1511,16 @@ async fn scan_alerts_with_status(
         ("from" = Option<String>, Query, description = "Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days"),
         ("to" = Option<String>, Query, description = "Exclusive upper bound, RFC 3339; defaults to now"),
         ("bucket_seconds" = Option<u32>, Query, description = "Bucket width; omitted or 300 (5 minutes) only", minimum = 300, maximum = 300),
-        ("sensor_id" = Option<String>, Query, description = "Sensor that recorded the alert"),
+        ("sensor_id" = Option<String>, Query, description = "Sensor that recorded the alert; at most 256 UTF-8 bytes"),
         ("signature_id" = Option<String>, Query, description = "One integer or a comma separated list"),
         ("severity" = Option<String>, Query, description = "One severity or a comma separated list (1 = high)"),
-        ("event_type" = Option<String>, Query, description = "One event type or a comma separated list"),
-        ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100); matches src_asset or dst_asset"),
+        ("event_type" = Option<String>, Query, description = "One event type or a comma separated list; each value at most 128 UTF-8 bytes"),
+        ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset"),
         ("asset_name" = Option<String>, Query, description = "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value"),
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
+        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes)"),
         ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility")
@@ -2170,7 +2231,7 @@ async fn read_alert_state(state: &AppState, alert_id: u64) -> Result<AlertStateR
     state_response_from_row(&alert_id_text, &row)
 }
 
-fn validate_alert_status(status: &str) -> Result<(), ApiError> {
+pub(crate) fn validate_alert_status(status: &str) -> Result<(), ApiError> {
     if !ALERT_STATUSES.contains(&status) {
         return Err(ApiError::invalid_argument(
             "status",
@@ -2180,7 +2241,7 @@ fn validate_alert_status(status: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn validate_alert_note(note: Option<&str>) -> Result<(), ApiError> {
+pub(crate) fn validate_alert_note(note: Option<&str>) -> Result<(), ApiError> {
     if let Some(note) = note
         && note.len() > 4096
     {
@@ -2194,17 +2255,17 @@ fn validate_alert_note(note: Option<&str>) -> Result<(), ApiError> {
 
 /// One validated `alert_state` upsert shared by the single and batch handlers.
 #[derive(Debug, Clone)]
-struct AlertStateWrite {
-    alert_id_text: String,
-    status: String,
-    assignee_id: Option<String>,
-    note: Option<String>,
+pub(crate) struct AlertStateWrite {
+    pub(crate) alert_id_text: String,
+    pub(crate) status: String,
+    pub(crate) assignee_id: Option<String>,
+    pub(crate) note: Option<String>,
 }
 
 /// Resolve the assignee: explicit assignees are only valid for non-`open`
 /// states and must exist in `users`; without one the caller is assigned for
 /// non-`open` statuses, matching the single PATCH endpoint.
-async fn resolve_assignee(
+pub(crate) async fn resolve_assignee(
     state: &AppState,
     status: &str,
     explicit: Option<String>,
@@ -2241,7 +2302,7 @@ async fn resolve_assignee(
 /// SQLite transaction, reading the stored states back before committing. Any
 /// failure (state write, read-back or audit insert) rolls the whole operation
 /// back (all-or-nothing).
-async fn write_alert_states(
+pub(crate) async fn write_alert_states(
     state: &AppState,
     writes: &[AlertStateWrite],
     principal: &Principal,
@@ -2575,10 +2636,11 @@ async fn load_alert_counts(
     Ok(counts)
 }
 
-/// Batch-read persistent triage states for one alert-list page.
+/// Batch-read persistent triage states for a set of alert ids.
 ///
-/// A page holds at most 500 rows, well under SQLite's bound-variable limit,
-/// so the whole page is read with one `IN (...)` query. Alerts without an
+/// Ids are deduplicated and read in bounded `SQLITE_IN_CHUNK`-sized SQLite
+/// `IN (...)` batches, so callers can pass more than one page's worth (for
+/// example a group-list fallback up to 20000 members). Alerts without an
 /// `alert_state` row default to `open`.
 pub(crate) async fn load_alert_states(
     pool: &sqlx::SqlitePool,
@@ -2589,31 +2651,33 @@ pub(crate) async fn load_alert_states(
         return Ok(HashMap::new());
     }
     let ids: Vec<String> = unique_ids.iter().map(u64::to_string).collect();
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql =
-        format!("SELECT alert_id, status FROM alert_state WHERE alert_id IN ({placeholders})");
-    // The only dynamic part is the `?` placeholder list; ids are bound values.
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for id in &ids {
-        query = query.bind(id);
-    }
-    let rows = query
-        .fetch_all(pool)
-        .await
-        .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
     let mut states: HashMap<u64, String> = unique_ids
         .into_iter()
         .map(|id| (id, "open".to_owned()))
         .collect();
-    for row in rows {
-        let alert_id: String = row
-            .try_get("alert_id")
-            .map_err(|err| ApiError::internal("failed to read alert_state.alert_id", &err))?;
-        let status: String = row
-            .try_get("status")
-            .map_err(|err| ApiError::internal("failed to read alert_state.status", &err))?;
-        if let Ok(id) = alert_id.parse::<u64>() {
-            states.insert(id, status);
+    for chunk in ids.chunks(SQLITE_IN_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql =
+            format!("SELECT alert_id, status FROM alert_state WHERE alert_id IN ({placeholders})");
+        // The only dynamic part is the `?` placeholder list; ids are bound values.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for id in chunk {
+            query = query.bind(id);
+        }
+        let rows = query
+            .fetch_all(pool)
+            .await
+            .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+        for row in rows {
+            let alert_id: String = row
+                .try_get("alert_id")
+                .map_err(|err| ApiError::internal("failed to read alert_state.alert_id", &err))?;
+            let status: String = row
+                .try_get("status")
+                .map_err(|err| ApiError::internal("failed to read alert_state.status", &err))?;
+            if let Ok(id) = alert_id.parse::<u64>() {
+                states.insert(id, status);
+            }
         }
     }
     Ok(states)
@@ -3826,6 +3890,44 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn text_filter_values_are_bounded() {
+        assert!(AlertFilters::from_params(&params(&[("sensor_id", &"s".repeat(256))])).is_ok());
+        for (field, value, max) in [
+            ("sensor_id", "s".repeat(257), 256),
+            ("event_type", "e".repeat(129), 128),
+            ("asset", "a".repeat(1025), 1024),
+        ] {
+            let error = AlertFilters::from_params(&params(&[(field, value.as_str())])).unwrap_err();
+            assert_eq!(error.field(), Some(field), "{field}");
+            assert!(error.message.contains(&max.to_string()), "{field}");
+            let _ = max;
+        }
+        let many_event_types = (0..=100)
+            .map(|i| format!("e{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let error =
+            AlertFilters::from_params(&params(&[("event_type", &many_event_types)])).unwrap_err();
+        assert_eq!(error.field(), Some("event_type"));
+    }
+
+    #[test]
+    fn proto_filter_is_exact_bounded_text() {
+        let filters = AlertFilters::from_params(&params(&[("proto", " TCP ")])).unwrap();
+        assert_eq!(filters.proto.as_deref(), Some("TCP"));
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        filters.push(&mut conditions, &mut binds);
+        assert_eq!(conditions, vec!["proto = ?".to_owned()]);
+        assert_eq!(binds.len(), 1);
+
+        for bad in ["", "   ", &"a".repeat(65)] {
+            let error = AlertFilters::from_params(&params(&[("proto", bad)])).unwrap_err();
+            assert_eq!(error.field(), Some("proto"), "{bad:?}");
+        }
     }
 
     #[test]

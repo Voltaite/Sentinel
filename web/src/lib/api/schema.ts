@@ -51,6 +51,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/alerts/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Folded alert groups by `(sensor_id, src_ip, dst_ip, dst_port, proto)`,
+         *     filtered and paginated before grouping.
+         */
+        get: operations["list_alert_groups"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/groups/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the events (fixed 60-second UTC buckets) of one folded group key.
+         * @description Required group key: `sensor_id`, `src_ip`, `dst_ip`, `dst_port`, `proto`.
+         *     The remaining scope filters match `GET /api/v1/alerts`; alerts matching
+         *     the key and scope are grouped into 60-second buckets and rules within one
+         *     bucket are merged into one event item.
+         */
+        get: operations["list_alert_group_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/groups/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply one triage status to every alert in the selected groups, matching the
+         *     same alert-list filters as `GET /api/v1/alerts/groups`.
+         * @description Each group key is resolved against ClickHouse under the request's optional
+         *     `scope`; every requested group must match at least one alert and the total
+         *     number of matched alerts is capped at 2000 per request. All checks run
+         *     before any write. The state upserts and their per-alert `alert.state` audit
+         *     rows then commit in one SQLite transaction (all-or-nothing).
+         */
+        post: operations["set_alert_groups_state"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/alerts/timeseries": {
         parameters: {
             query?: never;
@@ -421,8 +489,9 @@ export interface paths {
          * Dashboard aggregates for every cockpit module.
          * @description Accepts the same filter parameters as `GET /api/v1/alerts` (`from`, `to`,
          *     `sensor_id`, `signature_id`, `severity`, `event_type`, `asset`,
-         *     `asset_name`, `src_ip`, `dst_ip`, `dst_port`, `asset_group`, and the
-         *     ignored compatibility parameter `q`) and reuses its parser and validator.
+         *     `asset_name`, `src_ip`, `dst_ip`, `dst_port`, `proto`, `asset_group`, and
+         *     the ignored compatibility parameter `q`) and reuses its parser and
+         *     validator.
          */
         get: operations["get_dashboard"];
         put?: never;
@@ -1197,6 +1266,310 @@ export interface components {
             state: components["schemas"]["AlertStateResponse"];
             /** @description Merged flow timeline (same shape as `/timeline`). */
             timeline: components["schemas"]["AlertTimelineResponse"];
+        };
+        /**
+         * @description One event of a folded group: the alerts of one group key inside one fixed
+         *     60-second UTC bucket.
+         */
+        AlertGroupEventItem: {
+            /**
+             * Format: int64
+             * @description Number of matching alert rows in this bucket.
+             */
+            alert_count: number;
+            /**
+             * @description Bucket end (exclusive), UTC, RFC 3339 microsecond precision.
+             * @example 2026-12-14T03:05:00.000000Z
+             */
+            event_end: string;
+            /**
+             * @description Bucket start, UTC, RFC 3339 microsecond precision
+             *     (`floor(unix_seconds / 60) * 60`).
+             * @example 2026-12-14T03:04:00.000000Z
+             */
+            event_start: string;
+            /**
+             * @description Earliest matching alert in this bucket, UTC, microsecond precision.
+             * @example 2026-12-14T03:04:05.123456Z
+             */
+            first_ts: string;
+            /**
+             * @description Latest matching alert in this bucket, UTC, microsecond precision.
+             * @example 2026-12-14T03:04:05.123456Z
+             */
+            last_ts: string;
+            /**
+             * @description Rule breakdown for this event, ordered by `count` descending, then
+             *     `signature_id` ascending.
+             */
+            rules: components["schemas"]["AlertGroupRule"][];
+        };
+        /** @description `GET /api/v1/alerts/groups/events` response. */
+        AlertGroupEventsResponse: {
+            /** @description Events of the requested group, newest bucket first. */
+            items: components["schemas"]["AlertGroupEventItem"][];
+            /** @description Cursor for the next page. Omitted on the last page. */
+            next_cursor?: string | null;
+            /**
+             * Format: int64
+             * @description Exact number of distinct events (buckets) for the group under the
+             *     request scope. This is an exact aggregation recomputed on every page
+             *     request (each query is covered by the ClickHouse operation timeout,
+             *     returning 503 on timeout); prefer a `from`/`to` time window to bound
+             *     its cost.
+             */
+            total_events: number;
+        };
+        /**
+         * @description One folded alert group: alerts sharing the same group key within the
+         *     request's filters and time window.
+         */
+        AlertGroupItem: {
+            /**
+             * Format: int64
+             * @description Number of raw alert rows matching the request filters.
+             */
+            alert_count: number;
+            /** @description Destination address (IPv4 rendered without the `::ffff:` prefix). */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dst_port: number;
+            /**
+             * Format: int64
+             * @description Number of distinct fixed 60-second UTC event buckets hit by the
+             *     matching alerts.
+             */
+            event_count: number;
+            /**
+             * @description Earliest matching alert time, UTC, microsecond precision.
+             * @example 2026-12-14T03:04:05.123456Z
+             */
+            first_ts: string;
+            /**
+             * @description Latest matching alert time, UTC, microsecond precision.
+             * @example 2026-12-14T03:19:05.123456Z
+             */
+            last_ts: string;
+            /** @description Transport protocol (L4 `proto`, e.g. `TCP` or `UDP`). */
+            proto: string;
+            /**
+             * @description Rule breakdown ordered by `count` descending, then `signature_id`
+             *     ascending (and `rule_source`, `signature` as deterministic tiebreaks).
+             */
+            rules: components["schemas"]["AlertGroupRule"][];
+            /** @description Sensor that recorded the alerts. */
+            sensor_id: string;
+            /**
+             * Format: int32
+             * @description Highest severity in the group: the minimum numeric severity across
+             *     matching alerts (1 = high).
+             * @example 1
+             */
+            severity: number;
+            /** @description Source address (IPv4 rendered without the `::ffff:` prefix). */
+            src_ip: string;
+            /**
+             * @description Non-zero triage state counts of the matching members; the values sum
+             *     to `alert_count`. Alerts without an `alert_state` row and explicit
+             *     `open` rows count as `open`. Counts are resolved from at most 5000
+             *     non-`open` states; when more exist globally, the page falls back to a
+             *     member scan capped at 20000 alerts (400 `field=filters` beyond that).
+             */
+            triage_counts: {
+                [key: string]: number;
+            };
+            /**
+             * @description `open`, `acknowledged`, `closed` or `false_positive` when every
+             *     matching member shares that state (alerts without an `alert_state` row
+             *     count as `open`); `mixed` when members disagree.
+             */
+            triage_status: string;
+        };
+        /** @description One group key selected for a group-level triage update. */
+        AlertGroupKey: {
+            /**
+             * @description Destination address of the group (IPv4 or IPv6; IPv4-mapped IPv6 is
+             *     normalized to IPv4).
+             */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port of the group, 0-65535 (0 is the unset/missing port
+             *     value).
+             */
+            dst_port: number;
+            /** @description Transport protocol of the group (exact, case-sensitive, e.g. `TCP`). */
+            proto: string;
+            /** @description Sensor of the group (non-empty, at most 256 UTF-8 bytes). */
+            sensor_id: string;
+            /**
+             * @description Source address of the group (IPv4 or IPv6; IPv4-mapped IPv6 is
+             *     normalized to IPv4).
+             */
+            src_ip: string;
+        };
+        /** @description `GET /api/v1/alerts/groups` response. */
+        AlertGroupListResponse: {
+            /** @description Folded alert groups, newest `last_ts` first. */
+            items: components["schemas"]["AlertGroupItem"][];
+            /** @description Cursor for the next page. Omitted on the last page. */
+            next_cursor?: string | null;
+            /**
+             * Format: int64
+             * @description Exact number of folded groups matching the request filters. This is an
+             *     exact aggregation recomputed on every page request (each query is
+             *     covered by the ClickHouse operation timeout, returning 503 on timeout);
+             *     prefer a `from`/`to` time window to bound its cost.
+             */
+            total_groups: number;
+        };
+        /** @description One rule's contribution to a folded group or event. */
+        AlertGroupRule: {
+            /**
+             * Format: int64
+             * @description Raw alert rows matching this rule inside the group (or event) scope.
+             */
+            count: number;
+            /**
+             * @description Normalized rule source key (`et/open`, `abuse.ch/sslbl-cert`,
+             *     `abuse.ch/threatfox`, `abuse.ch/urlhaus`, `ipsum`, `local`, ...). The
+             *     stored `rule_source` is used when non-empty; legacy rows with an empty
+             *     `rule_source` infer the key from the signature prefix. Empty string
+             *     when unknown.
+             */
+            rule_source: string;
+            /**
+             * Format: int32
+             * @description Highest severity for this rule in scope: the minimum numeric severity
+             *     (1 = high).
+             */
+            severity: number;
+            /** @description Suricata signature text. */
+            signature: string;
+            /**
+             * Format: int32
+             * @description Suricata signature id.
+             */
+            signature_id: number;
+            /**
+             * @description 规则签名的中文标签；精确映射未命中且内置签名模板未匹配，或签名为空时为 `null`，前端回退英文原值。
+             * @example 恶意软件情报：NetSupportManager RAT 僵尸网络 C2 通信（IP:端口，置信度 100%）
+             */
+            signature_zh?: string | null;
+        };
+        /** @description Per-group result of a group-level triage update. */
+        AlertGroupStateItem: {
+            /** @description Destination address of the group. */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port of the group.
+             */
+            dst_port: number;
+            /** @description Transport protocol of the group. */
+            proto: string;
+            /** @description Sensor of the group. */
+            sensor_id: string;
+            /** @description Source address of the group. */
+            src_ip: string;
+            /** @description Stored triage status applied to every updated alert. */
+            status: string;
+            /**
+             * Format: int32
+             * @description Number of alerts in this group updated by the request.
+             */
+            updated: number;
+        };
+        /** @description `POST /api/v1/alerts/groups/state` body. */
+        AlertGroupStateRequest: {
+            /**
+             * @description Optional assignee (`users.id`). Omitted means the caller for any
+             *     non-`open` status; must be omitted for `open`.
+             */
+            assignee_id?: string | null;
+            /**
+             * @description Selected groups; duplicates (after address normalization) are removed.
+             *     The raw array accepts at most 1000 entries and 1-200 unique groups are
+             *     processed per request.
+             */
+            groups: components["schemas"]["AlertGroupKey"][];
+            /** @description Optional operator note stored with every state (at most 4096 bytes). */
+            note?: string | null;
+            scope?: components["schemas"]["AlertGroupStateScope"] | null;
+            /**
+             * @description `open`, `acknowledged`, `closed` or `false_positive`.
+             * @example acknowledged
+             */
+            status: string;
+        };
+        /** @description `POST /api/v1/alerts/groups/state` response. */
+        AlertGroupStateResponse: {
+            /** @description Per-group results, in deduplicated request order. */
+            groups: components["schemas"]["AlertGroupStateItem"][];
+            /**
+             * Format: int32
+             * @description Total number of alerts updated across all groups.
+             */
+            updated: number;
+        };
+        /**
+         * @description Optional alert-list filters applied before resolving group members or
+         *     events. Every field matches the same-named `GET /api/v1/alerts` query
+         *     filter; list filters expressed as comma separated values are JSON arrays
+         *     here and must be non-empty when present.
+         */
+        AlertGroupStateScope: {
+            /**
+             * @description One or more asset names matching `src_asset` or `dst_asset` (at most
+             *     100, each at most 1024 UTF-8 bytes).
+             */
+            asset?: string[] | null;
+            /** @description Target asset group (at most 256 bytes). */
+            asset_group?: string | null;
+            /**
+             * @description Single exact asset name matching `src_asset` or `dst_asset` (at most
+             *     1024 bytes).
+             */
+            asset_name?: string | null;
+            /** @description Exact destination IP address. */
+            dst_ip?: string | null;
+            /**
+             * Format: int32
+             * @description Exact destination port, 0-65535 (0 is the unset/missing port value).
+             */
+            dst_port?: number | null;
+            /** @description One or more event types (at most 100, each at most 128 UTF-8 bytes). */
+            event_type?: string[] | null;
+            /** @description Inclusive lower bound on `ts`, RFC 3339. */
+            from?: string | null;
+            /**
+             * @description Exact, case-sensitive transport protocol (e.g. `TCP` or `UDP`), at
+             *     most 64 UTF-8 bytes.
+             */
+            proto?: string | null;
+            /** @description Not implemented: accepted and ignored for client compatibility. */
+            q?: string | null;
+            /** @description Sensor that recorded the alert (non-empty, at most 256 UTF-8 bytes). */
+            sensor_id?: string | null;
+            /** @description One or more severities (1 = high, at most 100). */
+            severity?: number[] | null;
+            /** @description One or more Suricata signature ids (at most 100). */
+            signature_id?: number[] | null;
+            /** @description Exact source IP address. */
+            src_ip?: string | null;
+            /**
+             * @description Triage filter: `open`, `acknowledged`, `closed`, `false_positive` or
+             *     `untriaged` (same semantics as the alert list filter). The global
+             *     `alert_state` id set for the filter (matched or excluded rows,
+             *     independent of `from`/`to` and other filters) is capped at 1000; a
+             *     larger set returns 400 `field=status` without writing.
+             */
+            status?: string | null;
+            /** @description Exclusive upper bound on `ts`, RFC 3339; must be after `from`. */
+            to?: string | null;
         };
         /** @description One alert row. */
         AlertItem: {
@@ -4711,15 +5084,15 @@ export interface operations {
                 from?: string;
                 /** @description Exclusive upper bound, RFC 3339 */
                 to?: string;
-                /** @description Sensor that recorded the alert */
+                /** @description Sensor that recorded the alert; at most 256 UTF-8 bytes */
                 sensor_id?: string;
                 /** @description One integer or a comma separated list */
                 signature_id?: string;
                 /** @description One severity or a comma separated list (1 = high) */
                 severity?: string;
-                /** @description One event type or a comma separated list */
+                /** @description One event type or a comma separated list; each value at most 128 UTF-8 bytes */
                 event_type?: string;
-                /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
+                /** @description One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset */
                 asset?: string;
                 /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
                 asset_name?: string;
@@ -4729,6 +5102,8 @@ export interface operations {
                 dst_ip?: string;
                 /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port?: number;
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
                 asset_group?: string;
                 /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null */
@@ -4867,24 +5242,26 @@ export interface operations {
             };
         };
     };
-    alert_timeseries: {
+    list_alert_groups: {
         parameters: {
             query?: {
-                /** @description Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days */
+                /** @description Page size, 1-200 (default 50) */
+                limit?: number;
+                /** @description Opaque `next_cursor` from the previous page */
+                cursor?: string;
+                /** @description Inclusive lower bound, RFC 3339 */
                 from?: string;
-                /** @description Exclusive upper bound, RFC 3339; defaults to now */
+                /** @description Exclusive upper bound, RFC 3339 */
                 to?: string;
-                /** @description Bucket width; omitted or 300 (5 minutes) only */
-                bucket_seconds?: number;
-                /** @description Sensor that recorded the alert */
+                /** @description Sensor that recorded the alert; at most 256 UTF-8 bytes */
                 sensor_id?: string;
                 /** @description One integer or a comma separated list */
                 signature_id?: string;
                 /** @description One severity or a comma separated list (1 = high) */
                 severity?: string;
-                /** @description One event type or a comma separated list */
+                /** @description One event type or a comma separated list (each at most 128 UTF-8 bytes) */
                 event_type?: string;
-                /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
+                /** @description One asset name or a comma separated list (max 100, each at most 1024 UTF-8 bytes); matches src_asset or dst_asset */
                 asset?: string;
                 /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
                 asset_name?: string;
@@ -4894,6 +5271,275 @@ export interface operations {
                 dst_ip?: string;
                 /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port?: number;
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                proto?: string;
+                /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group */
+                asset_group?: string;
+                /** @description Triage filter applied before grouping: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing */
+                status?: string;
+                /** @description Not implemented: accepted and ignored for client compatibility; full-text search is not available */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Folded alert groups ordered by latest alert time descending, with exact total_groups recomputed on every page, per-group triage counts and per-rule counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertGroupListResponse"];
+                };
+            };
+            /** @description Invalid parameter or cursor; the status filter's global alert_state id set (matched or excluded rows, independent of from/to and other filters) exceeds 1000 (field=status, no write); or the truncated-state fallback page exceeds 20000 member alerts (field=filters) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_alert_group_events: {
+        parameters: {
+            query: {
+                /** @description Required group key: sensor that recorded the alerts; at most 256 UTF-8 bytes */
+                sensor_id: string;
+                /** @description Required group key: exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip: string;
+                /** @description Required group key: exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip: string;
+                /** @description Required group key: exact destination port, 0-65535 (0 is the unset/missing port value) */
+                dst_port: number;
+                /** @description Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                proto: string;
+                /** @description Page size, 1-100 (default 20) */
+                limit?: number;
+                /** @description Opaque `next_cursor` from the previous page */
+                cursor?: string;
+                /** @description Inclusive lower bound on alert time, RFC 3339 */
+                from?: string;
+                /** @description Exclusive upper bound on alert time, RFC 3339 */
+                to?: string;
+                /** @description One integer or a comma separated list */
+                signature_id?: string;
+                /** @description One severity or a comma separated list (1 = high) */
+                severity?: string;
+                /** @description One event type or a comma separated list (each at most 128 UTF-8 bytes) */
+                event_type?: string;
+                /** @description One asset name or a comma separated list (max 100, each at most 1024 UTF-8 bytes); matches src_asset or dst_asset */
+                asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
+                /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group */
+                asset_group?: string;
+                /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing */
+                status?: string;
+                /** @description Not implemented: accepted and ignored for client compatibility */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Events of the selected group ordered by bucket descending, with exact total_events recomputed on every page and per-event merged rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertGroupEventsResponse"];
+                };
+            };
+            /** @description Missing or invalid group key parameter, invalid scope filter or cursor, or the status filter's global alert_state id set (matched or excluded rows, independent of from/to and other filters) exceeds 1000 (field=status, no write) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    set_alert_groups_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AlertGroupStateRequest"];
+            };
+        };
+        responses: {
+            /** @description All selected group members updated together with per-alert audit rows in one SQLite transaction */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertGroupStateResponse"];
+                };
+            };
+            /** @description Invalid groups, scope, status, assignee_id or note; the scope status filter's global alert_state id set (matched or excluded rows, independent of scope from/to and other filters) exceeds 1000 (field=status, no write); a group has no matching alerts in scope; or more than 2000 alerts were selected */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse or SQLite query failed; nothing was changed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    alert_timeseries: {
+        parameters: {
+            query?: {
+                /** @description Inclusive lower bound, RFC 3339; defaults to to - 24h. The window must not exceed 90 days */
+                from?: string;
+                /** @description Exclusive upper bound, RFC 3339; defaults to now */
+                to?: string;
+                /** @description Bucket width; omitted or 300 (5 minutes) only */
+                bucket_seconds?: number;
+                /** @description Sensor that recorded the alert; at most 256 UTF-8 bytes */
+                sensor_id?: string;
+                /** @description One integer or a comma separated list */
+                signature_id?: string;
+                /** @description One severity or a comma separated list (1 = high) */
+                severity?: string;
+                /** @description One event type or a comma separated list; each value at most 128 UTF-8 bytes */
+                event_type?: string;
+                /** @description One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset */
+                asset?: string;
+                /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
+                asset_name?: string;
+                /** @description Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                src_ip?: string;
+                /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
+                dst_ip?: string;
+                /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
+                dst_port?: number;
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes) */
                 asset_group?: string;
                 /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly */
@@ -6479,15 +7125,15 @@ export interface operations {
                 from?: string;
                 /** @description Exclusive upper bound, RFC 3339; defaults to now */
                 to?: string;
-                /** @description Sensor that recorded the alert */
+                /** @description Sensor that recorded the alert; at most 256 UTF-8 bytes */
                 sensor_id?: string;
                 /** @description One integer or a comma separated list */
                 signature_id?: string;
                 /** @description One severity or a comma separated list (1 = high) */
                 severity?: string;
-                /** @description One event type or a comma separated list */
+                /** @description One event type or a comma separated list; each value at most 128 UTF-8 bytes */
                 event_type?: string;
-                /** @description One asset name or a comma separated list (max 100); matches src_asset or dst_asset */
+                /** @description One asset name or a comma separated list (max 100; each value at most 1024 UTF-8 bytes); matches src_asset or dst_asset */
                 asset?: string;
                 /** @description Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value */
                 asset_name?: string;
@@ -6497,6 +7143,8 @@ export interface operations {
                 dst_ip?: string;
                 /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port?: number;
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
                 asset_group?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility */

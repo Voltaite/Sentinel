@@ -17,6 +17,7 @@
 //! The handlers live in submodules; this file owns the router, the shared
 //! query helpers and the OpenAPI document.
 
+pub mod alert_groups;
 pub mod alerts;
 pub mod assets;
 pub mod audit;
@@ -83,6 +84,15 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         )
         .route("/alerts", get(alerts::list_alerts))
         .route("/alerts/timeseries", get(alerts::alert_timeseries))
+        .route("/alerts/groups", get(alert_groups::list_alert_groups))
+        .route(
+            "/alerts/groups/events",
+            get(alert_groups::list_alert_group_events),
+        )
+        .route(
+            "/alerts/groups/state",
+            post(alert_groups::set_alert_groups_state),
+        )
         .route("/alerts/batch-state", post(alerts::batch_set_alert_state))
         .route("/dashboard", get(dashboard::get_dashboard))
         .route("/overview", get(overview::get_overview))
@@ -343,6 +353,18 @@ pub(crate) fn parse_u64(
     })
 }
 
+/// Parse one RFC 3339 timestamp value with a field-specific error.
+pub(crate) fn parse_time_value(field: &str, raw: &str) -> Result<DateTime<Utc>, ApiError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|_| {
+            ApiError::invalid_argument(
+                field,
+                format!("{field} must be an RFC 3339 timestamp, e.g. 2026-12-14T03:04:05Z"),
+            )
+        })
+}
+
 /// Optional RFC 3339 timestamp query parameter.
 pub(crate) fn parse_time(
     params: &HashMap<String, String>,
@@ -351,14 +373,7 @@ pub(crate) fn parse_time(
     let Some(raw) = params.get(field) else {
         return Ok(None);
     };
-    DateTime::parse_from_rfc3339(raw)
-        .map(|value| Some(value.with_timezone(&Utc)))
-        .map_err(|_| {
-            ApiError::invalid_argument(
-                field,
-                format!("{field} must be an RFC 3339 timestamp, e.g. 2026-12-14T03:04:05Z"),
-            )
-        })
+    parse_time_value(field, raw).map(Some)
 }
 
 /// Optional non-empty text query parameter.
@@ -379,16 +394,10 @@ pub(crate) fn parse_text(
     Ok(Some(trimmed.to_owned()))
 }
 
-/// Optional IP address filter. The value is parsed and canonicalized the
-/// same way asset enrichment canonicalizes addresses: IPv4-mapped IPv6
-/// becomes dotted IPv4 and IPv6 is rewritten to its canonical compressed form.
-pub(crate) fn parse_ip_filter(
-    params: &HashMap<String, String>,
-    field: &str,
-) -> Result<Option<String>, ApiError> {
-    let Some(raw) = params.get(field) else {
-        return Ok(None);
-    };
+/// Parse one IP address filter value and canonicalize it the same way asset
+/// enrichment canonicalizes addresses: IPv4-mapped IPv6 becomes dotted IPv4
+/// and IPv6 is rewritten to its canonical compressed form.
+pub(crate) fn parse_ip_value(field: &str, raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ApiError::invalid_argument(
@@ -399,7 +408,20 @@ pub(crate) fn parse_ip_filter(
     let address = trimmed.parse::<IpAddr>().map_err(|_| {
         ApiError::invalid_argument(field, format!("{field} must be an IPv4 or IPv6 address"))
     })?;
-    Ok(Some(canonical_ip(address).to_string()))
+    Ok(canonical_ip(address).to_string())
+}
+
+/// Optional IP address filter. The value is parsed and canonicalized the
+/// same way asset enrichment canonicalizes addresses: IPv4-mapped IPv6
+/// becomes dotted IPv4 and IPv6 is rewritten to its canonical compressed form.
+pub(crate) fn parse_ip_filter(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    parse_ip_value(field, raw).map(Some)
 }
 
 /// Optional port filter, 0-65535 (0 is the unset/missing port value).
@@ -523,12 +545,18 @@ where
     serializer.serialize_str(&value.to_string())
 }
 
-/// ClickHouse renders IPv4 addresses in their IPv4-mapped IPv6 form; strip the
-/// prefix so the JSON carries what an operator typed into the rule.
+/// ClickHouse renders IPv4 addresses in their IPv4-mapped IPv6 form; convert
+/// only genuine IPv4-mapped IPv6 addresses back to dotted IPv4. Native IPv6
+/// addresses (including ones whose text starts with `::ffff:`, such as
+/// `::ffff:1:2:3:4`) keep their original text.
 #[must_use]
 pub(crate) fn display_ip(raw: &str) -> String {
-    raw.strip_prefix("::ffff:")
-        .map_or_else(|| raw.to_owned(), str::to_owned)
+    if let Ok(IpAddr::V6(address)) = raw.parse::<IpAddr>()
+        && let Some(ipv4) = address.to_ipv4_mapped()
+    {
+        return ipv4.to_string();
+    }
+    raw.to_owned()
 }
 
 /// Append one audit row for a write endpoint. Failures are logged, not
@@ -750,6 +778,12 @@ impl ApiError {
     pub fn status(&self) -> StatusCode {
         self.status
     }
+
+    /// Request field the error refers to, when one applies.
+    #[must_use]
+    pub fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -835,6 +869,9 @@ impl Modify for SecurityAddon {
         ntp::resync_ntp,
         alerts::list_alerts,
         alerts::alert_timeseries,
+        alert_groups::list_alert_groups,
+        alert_groups::list_alert_group_events,
+        alert_groups::set_alert_groups_state,
         alerts::batch_set_alert_state,
         alerts::get_alert,
         alerts::related_alerts,
@@ -909,6 +946,16 @@ impl Modify for SecurityAddon {
         observe::ClickHouseDiskReport,
         alerts::AlertItem,
         alerts::AlertListResponse,
+        alert_groups::AlertGroupItem,
+        alert_groups::AlertGroupListResponse,
+        alert_groups::AlertGroupRule,
+        alert_groups::AlertGroupEventItem,
+        alert_groups::AlertGroupEventsResponse,
+        alert_groups::AlertGroupKey,
+        alert_groups::AlertGroupStateScope,
+        alert_groups::AlertGroupStateRequest,
+        alert_groups::AlertGroupStateItem,
+        alert_groups::AlertGroupStateResponse,
         alerts::AlertRelatedResponse,
         alerts::AlertTimelineResponse,
         alerts::TimelineEntry,
@@ -1070,7 +1117,12 @@ mod tests {
     #[test]
     fn ipv4_mapped_addresses_are_rendered_as_dotted_quads() {
         assert_eq!(display_ip("::ffff:10.0.4.21"), "10.0.4.21");
+        assert_eq!(display_ip("::ffff:c000:0201"), "192.0.2.1");
+        // Native IPv6 must not have the `::ffff:` text prefix stripped.
+        assert_eq!(display_ip("::ffff:1:2:3:4"), "::ffff:1:2:3:4");
         assert_eq!(display_ip("2001:db8::1"), "2001:db8::1");
+        assert_eq!(display_ip("10.0.0.1"), "10.0.0.1");
+        assert_eq!(display_ip("not-an-ip"), "not-an-ip");
     }
 
     #[test]
@@ -1108,6 +1160,9 @@ mod tests {
             "/api/v1/system/ntp/resync",
             "/api/v1/alerts",
             "/api/v1/alerts/timeseries",
+            "/api/v1/alerts/groups",
+            "/api/v1/alerts/groups/events",
+            "/api/v1/alerts/groups/state",
             "/api/v1/alerts/batch-state",
             "/api/v1/dashboard",
             "/api/v1/overview",
@@ -1363,13 +1418,15 @@ mod tests {
         }
         for path in [
             "/api/v1/alerts",
+            "/api/v1/alerts/groups",
+            "/api/v1/alerts/groups/events",
             "/api/v1/alerts/timeseries",
             "/api/v1/dashboard",
         ] {
             let params = doc["paths"][path]["get"]["parameters"]
                 .as_array()
                 .expect("parameters");
-            for name in ["src_ip", "dst_ip", "dst_port", "asset_group"] {
+            for name in ["src_ip", "dst_ip", "dst_port", "proto", "asset_group"] {
                 assert!(
                     params.iter().any(|parameter| parameter["name"] == name),
                     "{path} missing {name}"
@@ -1383,7 +1440,12 @@ mod tests {
             assert_eq!(dst_port["schema"]["minimum"], 0);
             assert_eq!(dst_port["schema"]["maximum"], 65535);
         }
-        for path in ["/api/v1/alerts", "/api/v1/alerts/timeseries"] {
+        for path in [
+            "/api/v1/alerts",
+            "/api/v1/alerts/groups",
+            "/api/v1/alerts/groups/events",
+            "/api/v1/alerts/timeseries",
+        ] {
             let params = doc["paths"][path]["get"]["parameters"]
                 .as_array()
                 .expect("parameters");
@@ -1394,6 +1456,8 @@ mod tests {
         }
         for path in [
             "/api/v1/alerts",
+            "/api/v1/alerts/groups",
+            "/api/v1/alerts/groups/events",
             "/api/v1/alerts/timeseries",
             "/api/v1/dashboard",
         ] {
@@ -1441,6 +1505,97 @@ mod tests {
                 .get("AlertRawResponse")
                 .is_some(),
             "missing AlertRawResponse"
+        );
+        for schema in [
+            "AlertGroupItem",
+            "AlertGroupListResponse",
+            "AlertGroupRule",
+            "AlertGroupEventItem",
+            "AlertGroupEventsResponse",
+            "AlertGroupKey",
+            "AlertGroupStateScope",
+            "AlertGroupStateRequest",
+            "AlertGroupStateItem",
+            "AlertGroupStateResponse",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "missing {schema}"
+            );
+        }
+        let group_props = doc["components"]["schemas"]["AlertGroupItem"]["properties"]
+            .as_object()
+            .expect("AlertGroupItem properties");
+        for field in [
+            "sensor_id",
+            "src_ip",
+            "dst_ip",
+            "dst_port",
+            "proto",
+            "event_count",
+            "alert_count",
+            "first_ts",
+            "last_ts",
+            "severity",
+            "triage_status",
+            "triage_counts",
+            "rules",
+        ] {
+            assert!(
+                group_props.contains_key(field),
+                "AlertGroupItem missing {field}"
+            );
+        }
+        assert_eq!(group_props["triage_counts"]["type"], "object");
+        let rule_props = doc["components"]["schemas"]["AlertGroupRule"]["properties"]
+            .as_object()
+            .expect("AlertGroupRule properties");
+        for field in [
+            "signature_id",
+            "signature",
+            "signature_zh",
+            "rule_source",
+            "count",
+            "severity",
+        ] {
+            assert!(
+                rule_props.contains_key(field),
+                "AlertGroupRule missing {field}"
+            );
+        }
+        assert_eq!(
+            doc["components"]["schemas"]["AlertGroupListResponse"]["properties"]["total_groups"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["AlertGroupEventsResponse"]["properties"]["total_events"]
+                ["type"],
+            "integer"
+        );
+        let group_limit = doc["paths"]["/api/v1/alerts/groups"]["get"]["parameters"]
+            .as_array()
+            .expect("groups parameters")
+            .iter()
+            .find(|parameter| parameter["name"] == "limit")
+            .expect("groups limit parameter");
+        assert_eq!(group_limit["schema"]["minimum"], 1);
+        assert_eq!(group_limit["schema"]["maximum"], 200);
+        let event_limit = doc["paths"]["/api/v1/alerts/groups/events"]["get"]["parameters"]
+            .as_array()
+            .expect("events parameters")
+            .iter()
+            .find(|parameter| parameter["name"] == "limit")
+            .expect("events limit parameter");
+        assert_eq!(event_limit["schema"]["minimum"], 1);
+        assert_eq!(event_limit["schema"]["maximum"], 100);
+        let group_state_security = &doc["paths"]["/api/v1/alerts/groups/state"]["post"]["security"];
+        assert_eq!(
+            group_state_security[0]["session_cookie"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            group_state_security[1]["bearer_token"],
+            serde_json::json!([])
         );
         let assert_string_param = |path: &str, method: &str, name: &str, location: &str| {
             let params = doc["paths"][path][method]["parameters"]

@@ -156,6 +156,8 @@ async fn new_filter_validation_is_shared_by_alerts_and_dashboard() {
         ("src_ip=", "src_ip"),
         ("dst_ip=2001%3A%3A%3A1", "dst_ip"),
         ("dst_ip=", "dst_ip"),
+        ("proto=", "proto"),
+        ("proto=%20", "proto"),
         ("dst_port=65536", "dst_port"),
         ("dst_port=abc", "dst_port"),
         ("dst_port=", "dst_port"),
@@ -178,12 +180,31 @@ async fn new_filter_validation_is_shared_by_alerts_and_dashboard() {
         }
     }
 
+    let long_proto = format!("proto={}", "a".repeat(65));
+    for query in ["proto=", "proto=%20", long_proto.as_str()] {
+        for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
+            let uri = format!("{path}?{query}");
+            let response = app
+                .clone()
+                .oneshot(with_cookie(get(&uri), &viewer))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(
+                body_json(response).await["error"]["field"],
+                "proto",
+                "{uri}"
+            );
+        }
+    }
+
     // Valid filters (including port 0, the unset/missing port value) are
     // accepted and reach ClickHouse (which is unreachable).
     for query in [
         "src_ip=10.0.0.1&dst_ip=%3A%3Affff%3A10.0.0.2&dst_port=443&asset_group=dmz",
         "dst_port=0",
         "dst_port=65535",
+        "proto=TCP",
     ] {
         for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
             let uri = format!("{path}?{query}");
