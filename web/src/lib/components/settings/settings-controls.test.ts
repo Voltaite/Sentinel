@@ -35,6 +35,9 @@ describe('settings control classes', () => {
 		expect(appCss).toMatch(
 			/\.check-row\s*\{[^}]*rounded-none border border-line-strong bg-surface[^}]*text-\[13px\][^}]*text-ink[^}]*transition-colors duration-150/s
 		);
+		expect(appCss).toMatch(
+			/\.check-row-field\s*\{[^}]*@apply h-8 min-h-8 items-center py-0;/s
+		);
 		expect(appCss).toMatch(/\.check-row:has\(input:checked\)\s*\{[^}]*border-primary/s);
 		expect(appCss).toMatch(
 			/\.check-row:has\(input:focus-visible\)\s*\{[^}]*border-primary/s
@@ -61,7 +64,16 @@ describe('settings control classes', () => {
 		expect(radioAfter, '.radio:checked::after should draw the dot with on-primary').toMatch(
 			/background-color: var\(--color-on-primary\)/
 		);
-		expect(form).toContain('class="check-row {error ? \'border-danger\' : \'\'}"');
+		expect(form).toContain(
+			'<label class="field-label" for={fieldInputId(field.key)}>'
+		);
+		expect(form).toContain(
+			'class="check-row check-row-field mt-1 {error ? \'border-danger\' : \'\'}"'
+		);
+		expect(form).toContain('id={fieldInputId(field.key)}');
+		expect(form).toContain('class="checkbox"');
+		expect(form).toContain("draft.fields[field.key] === true ? '已启用' : '未启用'");
+		expect(form).not.toContain('class="check-row {error ? \'border-danger\' : \'\'}"');
 	});
 
 	it('keeps the three non-migrated settings panels on the shared classes', () => {

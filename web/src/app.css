@@ -333,6 +333,10 @@ body {
 		@apply flex min-h-8 min-w-0 cursor-pointer items-start gap-2 rounded-none border border-line-strong bg-surface px-2 py-1.5 text-[13px] leading-snug text-ink transition-colors duration-150;
 	}
 
+	.check-row-field {
+		@apply h-8 min-h-8 items-center py-0;
+	}
+
 	@media (hover: hover) {
 		.check-row:not(:has(input:disabled)):hover {
 			@apply bg-sunken;

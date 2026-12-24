@@ -319,6 +319,7 @@
 		return index === undefined ? 'other' : String(index);
 	}
 
+	const fieldInputId = (key: string): string => `field-${fieldIdPart(key)}-input`;
 	const fieldHelpId = (key: string): string => `field-${fieldIdPart(key)}-help`;
 	const fieldErrorId = (key: string): string => `field-${fieldIdPart(key)}-error`;
 	const ruleAuthKeyErrorId = (index: number): string => `rule-source-credential-${index}-error`;
@@ -502,40 +503,51 @@
 					{#each activeFields as field (field.key)}
 						{@const error = fieldError(field.key)}
 						{#if field.kind === 'boolean'}
-							<label
-								class="check-row {error ? 'border-danger' : ''}"
-								data-testid={fieldTestId(field.key)}
-							>
-								<input
-									type="checkbox"
-									class="checkbox mt-0.5"
-									checked={draft.fields[field.key] === true}
-									onchange={(event) => setField(field.key, event.currentTarget.checked)}
-									disabled={controlsDisabled}
-									aria-invalid={error ? 'true' : undefined}
-									aria-describedby={error ? fieldErrorId(field.key) : undefined}
-								/>
-								<span class="min-w-0">
-									<span class="field-label">{field.label}</span>
-									{#if field.help}
-										<span
-											id={fieldHelpId(field.key)}
-											class="mt-1 block text-[11px] leading-snug text-ink-3"
-										>
-											{field.help}
-										</span>
-									{/if}
-									{#if error}
-										<span
-											id={fieldErrorId(field.key)}
-											class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
-											role="alert"
-										>
-											{error}
-										</span>
-									{/if}
-								</span>
-							</label>
+							<div class="min-w-0" data-testid={fieldTestId(field.key)}>
+								<label class="field-label" for={fieldInputId(field.key)}>
+									{field.label}
+								</label>
+								<label
+									class="check-row check-row-field mt-1 {error ? 'border-danger' : ''}"
+								>
+									<input
+										type="checkbox"
+										id={fieldInputId(field.key)}
+										class="checkbox"
+										checked={draft.fields[field.key] === true}
+										onchange={(event) => setField(field.key, event.currentTarget.checked)}
+										disabled={controlsDisabled}
+										aria-invalid={error ? 'true' : undefined}
+										aria-describedby={
+											error
+												? fieldErrorId(field.key)
+												: field.help
+													? fieldHelpId(field.key)
+													: undefined
+										}
+									/>
+									<span class="min-w-0">
+										{draft.fields[field.key] === true ? '已启用' : '未启用'}
+									</span>
+								</label>
+								{#if field.help}
+									<span
+										id={fieldHelpId(field.key)}
+										class="mt-1 block text-[11px] leading-snug text-ink-3"
+									>
+										{field.help}
+									</span>
+								{/if}
+								{#if error}
+									<span
+										id={fieldErrorId(field.key)}
+										class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
+										role="alert"
+									>
+										{error}
+									</span>
+								{/if}
+							</div>
 						{:else}
 							<label class="block min-w-0" data-testid={fieldTestId(field.key)}>
 								<span class="field-label">

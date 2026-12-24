@@ -97,7 +97,9 @@ JSON/EVE 换行与缩进），原始接口与导出数据不变。
   告警折叠），每组行显示：
   - 事件次数 `事件 ×N`：该组命中不同固定 UTC 60 秒时间桶的数量（同一分钟内多次
     签入算 1 个事件；跨桶不合并）；
-  - 原始告警条数 `告警 N 条`；首次与最近时间（北京时间）；组内最高严重级别
+  - 原始告警条数 `告警 N 条`；首次与最近时间（北京时间；两者格式化后相同
+    时不再重复显示「首次」行，组头时间悬停可看完整「最近 …」或
+    「最近 … / 首次 …」）；组内最高严重级别
     （数值越小级别越高，1 = 严重）；
   - 逐条规则命中：中文规则签名（未翻译时显示清洗后的英文原文，`title` 保留中文
     与英文原文）、规则来源中文徽标、该规则在当前筛选范围内的命中次数（`×N`）。
@@ -107,7 +109,8 @@ JSON/EVE 换行与缩进），原始接口与导出数据不变。
     （`rule_source=behavior`）来源徽标显示「行为检测规则」，事件类型显示「行为检测」，
     组行与原始告警行的协议显示保留采集值的大小写（如 `TCP`/`UDP`），缺省哨兵值 `ip`
     显示为「IP」（`other`/`unknown` 分别显示「其他」「未知」）；
-  - 端点与协议（来源 IP → 目的 IP:目的端口、传感器、协议 chip）；处置状态：组内
+  - 端点与协议（来源 IP → 目的 IP:目的端口、传感器；协议显示为普通文本，
+    不再使用徽标/边框/底色/内边距；组行协议列固定宽度截断、悬停可看完整值）；处置状态：组内
     全部告警状态一致时显示单一状态（待处理/已确认/已关闭/误报），存在多种状态时
     显示「混合状态」及各状态计数（如「待处理 8 · 已确认 1」）。
 - 列表上方「处置概览」续读条按已加载告警条数汇总待处理、已确认与已关闭；严重
@@ -119,9 +122,11 @@ JSON/EVE 换行与缩进），原始接口与导出数据不变。
   及以上显示，窄屏显示始终渲染的移动摘要（同样遵循列偏好）。组视图的负责人列
   显示「—」，单条告警详情/抽屉中可查看负责人。
 - **两级展开**：点击组行或按 `Enter` 展开/收起组 → 按时间倒序列出该组事件
-  （固定 UTC 60 秒桶的起始时间、告警条数、规则命中与中文来源徽标；支持加载更多
+  （事件内真实告警时间：同秒显示 `YYYY-MM-DD HH:mm:ss`，同一天多个告警显示
+  `YYYY-MM-DD HH:mm:ss–HH:mm:ss`，跨天显示完整起止；悬停 `title` 为 `首 至 尾`，
+  时间缺失或无效时回退桶起始；不再显示固定 60 秒桶的起始时间；告警条数、规则命中与中文来源徽标；支持加载更多
   事件）→ 展开某个事件 → 按时间列出单条原始告警（时间、严重级别、签名、五元组、
-  协议、处置状态、事件类型；支持加载更多原始告警）→ 点击原始告警打开原有详情
+  协议（普通文本，无徽标/边框/底色，不换行）、处置状态、事件类型；支持加载更多原始告警）→ 点击原始告警打开原有详情
   抽屉（保留地理信息、关联告警、时间线、抓包取证、抑制、导出 JSON 与脱敏原始
   告警记录）。URL 深链 `alert_id` 仍会直接打开对应详情抽屉。
 - **整组与批量处置**：组展开区提供「整组处置」（已确认/已关闭/标记为误报/重新
@@ -254,8 +259,9 @@ badge、状态 LED/状态文字、签名标题、传感器与告警 ID、五元�
 - 组视图负责人列显示「—」，单人负责人需展开后在原始告警详情中查看/设置。
 - 整组/单条处置或刷新后，已展开组的子级缓存会重载：事件与原始告警的展开态复位，
   组本身保持展开。
-- 事件固定按 UTC 60 秒桶划分：跨桶不合并，同一分钟内不同规则的多条告警合并为 1 个
-  事件；筛选时间窗先于分组，缩小时间窗不会合并窗口外的告警。
+- 事件仍固定按 UTC 60 秒桶划分：跨桶不合并，同一分钟内不同规则的多条告警合并为 1 个
+  事件；桶用于分组、事件键与展开查询，事件行展示的是事件内告警的真实时间/范围
+  （不再显示桶起始时间）；筛选时间窗先于分组，缩小时间窗不会合并窗口外的告警。
 - 组视图处置概览的严重级别构成是「组内最高级别 × 告警条数」折算值，不是逐条告警
   的精确分布。
 - 组列表 `/api/v1/alerts/groups` 的 `total_groups` 与事件列表的 `total_events` 每页
@@ -637,6 +643,10 @@ drift 修复）**：
 - **配置编辑**：8 组可编辑字段（采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
   地理位置数据补充 / 行为检测 / 规则调度 / 认证与安全）；字段修改即时加入队列（仅提交相对初始快照有改动的
   字段并做本地前置校验；与「时间同步」字段合并到同一个配置队列项与一次 `PATCH`）；
+  布尔开关字段采用字段标签在上、勾选行在下的统一布局：勾选行与输入框同高（32px）、
+  同边框与背景，勾选框旁显示「已启用」/「未启用」状态文本，帮助与错误提示在控件
+  下方；其余勾选行（时间同步开关、口令复选框、存储密码三态与规则源清除勾选等）
+  保持原有结构；
   抓包提取分组提供抓包模式下拉（`alerts`/`all`/`off`）与缓存预算字段
   （`ring_file_bytes` ≥ 4 MiB、`ring_max_files`、`ring_budget_bytes`，本地校验
   `单文件上限 × 每采集线程文件数 ≤ 缓存总容量预算` 与 `per_flow_max_bytes ≤ max_bytes`；
@@ -775,7 +785,7 @@ drift 修复）**：
   五种视口验证 `/alerts`、`/dashboard`、`/settings`、`/rules`、`/assets`、
   `/sensor`。总览/驾驶舱 KPI 网格在 1440/1920 四块一排、1366/1080 为 2×2、
   720 单列；总览模块在 720 单列堆叠，表格类宽内容仅容器内横向滚动、不撑破页面；
-  窄屏表格降级为多行标签卡片。顶部导航与品牌、检索/主题/保存/队列/账号同处单行 sticky 顶栏（不再分两行），8 项横向排列：当前页底部 2px 信号条高亮（`aria-current="page"`），窄屏时在导航容器内横向滚动，不折行、不遮挡内容、不产生页面级横向溢出（320×640 下也已验证无页面级溢出，无汉堡折叠菜单，入口始终可见；`sm` 以下品牌区隐藏、保存按钮只显图标与状态圆点、保存队列按钮以紧凑图标按钮保持可见）。设置页的表单控件统一使用共享语义类 `.input`/`.input-sm`/`.input-area`/`.check-row`/`.checkbox`/`.radio` 与 `.field-label`（12px 中等字重、`ink-2`）：`.check-row` 是勾选行容器（方角、`line-strong` 边框、`surface` 底、最小高 32px，与输入框对齐；选中或聚焦时边框变 `primary`，禁用时 60% 透明）；`.checkbox`/`.radio` 为方角重绘（未选 `line-strong` 边框，选中 `primary` 底配 `on-primary` 勾/点，聚焦保留 2px `primary` 外框）；告警页仍保留原生方角复选框与半选样式。单行顶栏契约由 Vitest `appshell-topbar.test.ts` 覆盖；`top-nav.spec.ts` 覆盖桌面唯一主导航、8 项顺序/href、`aria-current` 切换与品牌链接回 `/dashboard`、1920/1440/1080/720 视口无页面级横向溢出、1440/1080 控件同行与完整导航、1080×1080 认证态完整导航/角色 badge/右侧控件同行不滚动、窄视口「设置」可滚到并点击、320×640 认证态页面无横向溢出、Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（Enter 后落点不被 sticky header 遮挡，主内容按实测 header 高度写 inline `scroll-margin-top`，兜底 `scroll-mt-20`）；E2E 由 `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）、`theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标动画/过渡结束（不受页面骨架 `animate-pulse` 影响）且登录页 320 保留文字标签）与新增 `topbar-search.spec.ts`（8 个用例：默认收起、1440/720/640/320 展开聚焦与浮层在视口内、Esc 仅在焦点位于浮层/触发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未阻止的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关闭、有效查询跳转且触发按钮重新获得焦点、非法输入错误提示且正常检索流程页面仅一处 `role=alert`（`logoutError` 横幅独立）、错误态关闭后重新展开无残留提示、路由/历史后浮层关闭）覆盖，spec 当前纳入 `save-flow.spec.ts` 与安全态势大屏 `screen.spec.ts`，合并 #29/#30 与大屏后最终门禁实测 Vitest 73 个测试文件 / 941 个用例全部通过、Playwright E2E 23 个 spec / 100 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed），共 23 个 spec（含 #21 的 `rule-source-labels.spec.ts`、单行顶栏的 `topbar-search.spec.ts`、总览时间分布条的 `overview-timeline.spec.ts`、InfoHint 的 `info-hint.spec.ts`、关于与许可页的 `about-license.spec.ts`、`no-upstream-names.spec.ts`、告警详情抽屉的 `alert-detail-layout.spec.ts`、签名中文化的 `signature-localization.spec.ts`、统一保存流程的 `save-flow.spec.ts` 与安全态势大屏 `screen.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_SCREEN_SHOTS_DIR` 控制的截图用例）；告警详情抽屉后为 20 个 spec / 81 passed，签名中文化新增 3 个用例后合并为 21 个 spec / 84 passed，合并 #29/#30 后为 22 个 spec / 92 passed，大屏单分支为 22 个 spec / 92 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）；合并 #29/#30 与大屏后为 23 个 spec / 100 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed））。合并 #21 后复测：Vitest 56 个测试文件 / 642 个用例全部通过，Playwright E2E 43 passed（约 1.5m，含 `rule-source-labels.spec.ts` 2 个用例）；合并 #23 后复测 Vitest 57 个测试文件 / 675 个用例全部通过，Playwright E2E 51 passed（约 1.9m，含 `overview-timeline.spec.ts` 8 个常规用例）；2026-12-21 InfoHint 审查修复后在 main 上复测 Vitest 58 个测试文件 / 699 个用例全部通过，Playwright E2E 66 passed（含 `info-hint.spec.ts` 15 个常规用例）；关于与许可页与页脚精简分支实测 Vitest 58 个测试文件 / 681 个用例全部通过，Playwright E2E 17 个 spec / 56 个用例全部通过（约 2.0m，含 `about-license.spec.ts` 5 个用例）；`scripts/ci.sh web openapi`、`TZ=America/New_York pnpm -C web test`、`pnpm -C web build`、`scripts/ci.sh e2e` 与 `scripts/ci.sh embed` 均退出码 0（新静态资产嵌入 `target/release/sentinel`）；最终门禁（2026-12-21，签名中文化切片前）：Vitest 59 个测试文件 / 731 个用例全部通过，Playwright E2E 19 个 spec / 72 passed（含 `no-upstream-names.spec.ts`，断言关键页面不出现开源名，排除 `/about` 与页脚合规区）；合并 #29/#30 后最终门禁：Vitest 67 个测试文件 / 881 个用例全部通过，Playwright E2E 22 个 spec / 92 passed（含 `signature-localization.spec.ts`、`save-flow.spec.ts` 与 `format.test.ts` 2 个用例）。加入 `/screen` 后合并 #29/#30 与大屏后最终门禁：Vitest 73 个测试文件 / 941 个用例全部通过，Playwright E2E 23 个 spec / 100 passed（约 3.6m；设 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图用例 101 passed；`playwright test --list` 默认 23 files / 100 tests、设 `SENTINEL_SCREEN_SHOTS_DIR` 时 23 files / 101 tests）；`python3 scripts/sbom.py --check` 通过（606 components，含 `cobe@2.2.1`）（大屏单分支基线：Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）。安全态势大屏固定全屏深色布局（不随主题切换），`/screen` 的 WebGL 依赖、国家标签重叠与 SSE 竞态限制见 `docs/KNOWN_ISSUES.md`。已知未覆盖：统一暂存队列仅存在浏览器内存，刷新/关闭会丢失未保存更改（`beforeunload` 不保证弹窗），真实重启与 NTP 主机下发在 E2E 用路由 mock 覆盖（真实重启超时/阻塞需手工与后续验证）；角色不一致（`effective_role !== role`）的种子账号 E2E 未做；Firefox/Windows 经典滚动条环境未实测；Escape 与告警抽屉/对话框同时在焦点的组合场景仍无专门 E2E（已用 window 冒泡探针验证焦点移出浮层时页面级监听收到未阻止的 Escape；InfoHint 与 NtpPanel 确认对话框共存由 `info-hint.spec.ts` 覆盖）。`responsive.spec.ts` 继续覆盖五视口六页面与 KPI 网格。settings-simple（2026-12-23）当前最终门禁：Vitest 75 个测试文件 / 947 个用例全部通过（移除版本/回滚相关用例后）；Playwright E2E 23 个 spec / 102 passed（约 3.5m，`SENTINEL_TEST_CLICKHOUSE=1` 真实 serve/ClickHouse；受控截图用例未开启）；Rust `cargo test --workspace` 848 passed / 0 failed / 23 ignored（`settings_management` 52 passed、`api_surface` 11 passed / 1 ignored、`sentinel` lib 610 passed / 3 ignored），`cargo fmt`/`clippy -D warnings` 通过，`openapi-check` contract up to date、`svelte-check` 0 errors / 0 warnings、`pnpm -C web build` 与 `embed` 通过；ClickHouse ignored `clickhouse_migrate` 6 passed、`overview` 1 passed（首轮并行偶发 2 例超时后重跑通过）；UAT smoke 步骤 g 通过；设置页 6 张深浅主题视口截图验证通过。1280 宽、部分窄屏组合与打印/PDF 输出未做人工复核。
+  窄屏表格降级为多行标签卡片。顶部导航与品牌、检索/主题/保存/队列/账号同处单行 sticky 顶栏（不再分两行），8 项横向排列：当前页底部 2px 信号条高亮（`aria-current="page"`），窄屏时在导航容器内横向滚动，不折行、不遮挡内容、不产生页面级横向溢出（320×640 下也已验证无页面级溢出，无汉堡折叠菜单，入口始终可见；`sm` 以下品牌区隐藏、保存按钮只显图标与状态圆点、保存队列按钮以紧凑图标按钮保持可见）。设置页的表单控件统一使用共享语义类 `.input`/`.input-sm`/`.input-area`/`.check-row`/`.check-row-field`/`.checkbox`/`.radio` 与 `.field-label`（12px 中等字重、`ink-2`）：`.check-row` 是勾选行容器（方角、`line-strong` 边框、`surface` 底、最小高 32px，与输入框对齐；选中或聚焦时边框变 `primary`，禁用时 60% 透明）；`.check-row-field` 用于 boolean 字段行（`h-8 min-h-8 items-center py-0`，与 `.input` 同高 32px/同边框/同背景；外层上方为 `.field-label`，勾选行带「已启用」/「未启用」状态文本，checkbox 不再 `mt-0.5`，help/error 在下方；其它 `.check-row` 使用处结构不变）；`.checkbox`/`.radio` 为方角重绘（未选 `line-strong` 边框，选中 `primary` 底配 `on-primary` 勾/点，聚焦保留 2px `primary` 外框）；告警页仍保留原生方角复选框与半选样式。单行顶栏契约由 Vitest `appshell-topbar.test.ts` 覆盖；`top-nav.spec.ts` 覆盖桌面唯一主导航、8 项顺序/href、`aria-current` 切换与品牌链接回 `/dashboard`、1920/1440/1080/720 视口无页面级横向溢出、1440/1080 控件同行与完整导航、1080×1080 认证态完整导航/角色 badge/右侧控件同行不滚动、窄视口「设置」可滚到并点击、320×640 认证态页面无横向溢出、Tab 经过全部 8 个导航链接且焦点可见、skip link「跳到主要内容」→ `#main-content`（Enter 后落点不被 sticky header 遮挡，主内容按实测 header 高度写 inline `scroll-margin-top`，兜底 `scroll-mt-20`）；E2E 由 `top-nav.spec.ts`（6 个用例，含新增单行几何与认证 1080 几何用例）、`theme.spec.ts`（2 个用例，通过 `expect.poll` 仅等待 `header` 子树内目标动画/过渡结束（不受页面骨架 `animate-pulse` 影响）且登录页 320 保留文字标签）与新增 `topbar-search.spec.ts`（8 个用例：默认收起、1440/720/640/320 展开聚焦与浮层在视口内、Esc 仅在焦点位于浮层/触发按钮时阻止并归还焦点（焦点移出时 window 冒泡探针验证页面级监听收到未阻止的 Escape）、关闭按钮点击并归还焦点、外部点击/再次点击关闭、有效查询跳转且触发按钮重新获得焦点、非法输入错误提示且正常检索流程页面仅一处 `role=alert`（`logoutError` 横幅独立）、错误态关闭后重新展开无残留提示、路由/历史后浮层关闭）覆盖，spec 当前纳入 `save-flow.spec.ts` 与安全态势大屏 `screen.spec.ts`，合并 #29/#30 与大屏后最终门禁实测 Vitest 73 个测试文件 / 941 个用例全部通过、Playwright E2E 23 个 spec / 100 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed），共 23 个 spec（含 #21 的 `rule-source-labels.spec.ts`、单行顶栏的 `topbar-search.spec.ts`、总览时间分布条的 `overview-timeline.spec.ts`、InfoHint 的 `info-hint.spec.ts`、关于与许可页的 `about-license.spec.ts`、`no-upstream-names.spec.ts`、告警详情抽屉的 `alert-detail-layout.spec.ts`、签名中文化的 `signature-localization.spec.ts`、统一保存流程的 `save-flow.spec.ts` 与安全态势大屏 `screen.spec.ts`（8 个常规用例 + 1 个受 `SENTINEL_SCREEN_SHOTS_DIR` 控制的截图用例）；告警详情抽屉后为 20 个 spec / 81 passed，签名中文化新增 3 个用例后合并为 21 个 spec / 84 passed，合并 #29/#30 后为 22 个 spec / 92 passed，大屏单分支为 22 个 spec / 92 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）；合并 #29/#30 与大屏后为 23 个 spec / 100 passed（设 `SENTINEL_SCREEN_SHOTS_DIR` 时 101 passed））。合并 #21 后复测：Vitest 56 个测试文件 / 642 个用例全部通过，Playwright E2E 43 passed（约 1.5m，含 `rule-source-labels.spec.ts` 2 个用例）；合并 #23 后复测 Vitest 57 个测试文件 / 675 个用例全部通过，Playwright E2E 51 passed（约 1.9m，含 `overview-timeline.spec.ts` 8 个常规用例）；2026-12-21 InfoHint 审查修复后在 main 上复测 Vitest 58 个测试文件 / 699 个用例全部通过，Playwright E2E 66 passed（含 `info-hint.spec.ts` 15 个常规用例）；关于与许可页与页脚精简分支实测 Vitest 58 个测试文件 / 681 个用例全部通过，Playwright E2E 17 个 spec / 56 个用例全部通过（约 2.0m，含 `about-license.spec.ts` 5 个用例）；`scripts/ci.sh web openapi`、`TZ=America/New_York pnpm -C web test`、`pnpm -C web build`、`scripts/ci.sh e2e` 与 `scripts/ci.sh embed` 均退出码 0（新静态资产嵌入 `target/release/sentinel`）；最终门禁（2026-12-21，签名中文化切片前）：Vitest 59 个测试文件 / 731 个用例全部通过，Playwright E2E 19 个 spec / 72 passed（含 `no-upstream-names.spec.ts`，断言关键页面不出现开源名，排除 `/about` 与页脚合规区）；合并 #29/#30 后最终门禁：Vitest 67 个测试文件 / 881 个用例全部通过，Playwright E2E 22 个 spec / 92 passed（含 `signature-localization.spec.ts`、`save-flow.spec.ts` 与 `format.test.ts` 2 个用例）。加入 `/screen` 后合并 #29/#30 与大屏后最终门禁：Vitest 73 个测试文件 / 941 个用例全部通过，Playwright E2E 23 个 spec / 100 passed（约 3.6m；设 `SENTINEL_SCREEN_SHOTS_DIR` 时含截图用例 101 passed；`playwright test --list` 默认 23 files / 100 tests、设 `SENTINEL_SCREEN_SHOTS_DIR` 时 23 files / 101 tests）；`python3 scripts/sbom.py --check` 通过（606 components，含 `cobe@2.2.1`）（大屏单分支基线：Vitest 66 个测试文件 / 806 个用例、Playwright 22 个 spec / 92 passed，设 `SENTINEL_SCREEN_SHOTS_DIR` 时 93 passed）。安全态势大屏固定全屏深色布局（不随主题切换），`/screen` 的 WebGL 依赖、国家标签重叠与 SSE 竞态限制见 `docs/KNOWN_ISSUES.md`。已知未覆盖：统一暂存队列仅存在浏览器内存，刷新/关闭会丢失未保存更改（`beforeunload` 不保证弹窗），真实重启与 NTP 主机下发在 E2E 用路由 mock 覆盖（真实重启超时/阻塞需手工与后续验证）；角色不一致（`effective_role !== role`）的种子账号 E2E 未做；Firefox/Windows 经典滚动条环境未实测；Escape 与告警抽屉/对话框同时在焦点的组合场景仍无专门 E2E（已用 window 冒泡探针验证焦点移出浮层时页面级监听收到未阻止的 Escape；InfoHint 与 NtpPanel 确认对话框共存由 `info-hint.spec.ts` 覆盖）。`responsive.spec.ts` 继续覆盖五视口六页面与 KPI 网格。settings-simple（2026-12-23）当前最终门禁：Vitest 75 个测试文件 / 947 个用例全部通过（移除版本/回滚相关用例后）；Playwright E2E 23 个 spec / 102 passed（约 3.5m，`SENTINEL_TEST_CLICKHOUSE=1` 真实 serve/ClickHouse；受控截图用例未开启）；Rust `cargo test --workspace` 848 passed / 0 failed / 23 ignored（`settings_management` 52 passed、`api_surface` 11 passed / 1 ignored、`sentinel` lib 610 passed / 3 ignored），`cargo fmt`/`clippy -D warnings` 通过，`openapi-check` contract up to date、`svelte-check` 0 errors / 0 warnings、`pnpm -C web build` 与 `embed` 通过；ClickHouse ignored `clickhouse_migrate` 6 passed、`overview` 1 passed（首轮并行偶发 2 例超时后重跑通过）；UAT smoke 步骤 g 通过；设置页 6 张深浅主题视口截图验证通过。告警页时间/协议与设置布尔控件布局更新后实测：Vitest 79 个测试文件 / 1016 个用例全部通过，定向 Playwright `alert-groups` + `settings-form-layout` 8 passed（57.5s），全量 E2E 未重跑。1280 宽、部分窄屏组合与打印/PDF 输出未做人工复核。
 - 页面使用 Tailwind + SvelteKit 静态产物；图表在进入总览或包含图表的页面时动态
   加载 ECharts（首次加载可能稍慢，体积约 >500 kB 提示，见 `KNOWN_ISSUES.md`）。
 - 浏览器端测试目前为 Vitest（node 环境）覆盖纯函数/请求逻辑 + Playwright 浏览器

@@ -250,6 +250,10 @@ describe('settings pending migration', () => {
 			);
 		}
 		expect(form).toContain('class="check-row');
+		expect(form).toContain(
+			'class="check-row check-row-field mt-1 {error ? \'border-danger\' : \'\'}"'
+		);
+		expect(form).toContain('class="checkbox"');
 		expect(form).toContain('class="checkbox mt-0.5"');
 		expect(form).toContain('class="radio mt-0.5"');
 		expect(form).toContain('class="input mt-1 min-w-0');
