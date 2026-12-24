@@ -503,9 +503,7 @@
 						{@const error = fieldError(field.key)}
 						{#if field.kind === 'boolean'}
 							<label
-								class="flex min-w-0 items-start gap-2 border p-2.5 text-[12px] {error
-									? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg'
-									: 'border-line bg-surface'}"
+								class="check-row {error ? 'border-danger' : ''}"
 								data-testid={fieldTestId(field.key)}
 							>
 								<input
@@ -638,37 +636,33 @@
 								</span>
 							</div>
 							<div class="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5">
-								<label class="inline-flex items-center gap-1.5">
+								<label class="check-row">
 									<input
 										type="radio"
 										name="storage-password-mode"
-										class="radio"
+										class="radio mt-0.5"
 										checked={draft.passwordMode === 'keep'}
 										onchange={() => setPasswordMode('keep')}
 										disabled={controlsDisabled}
 									/>
 									<span>保持不变</span>
 								</label>
-								<label class="inline-flex items-center gap-1.5">
+								<label class="check-row">
 									<input
 										type="radio"
 										name="storage-password-mode"
-										class="radio"
+										class="radio mt-0.5"
 										checked={draft.passwordMode === 'set'}
 										onchange={() => setPasswordMode('set')}
 										disabled={controlsDisabled}
 									/>
 									<span>设置新密码</span>
 								</label>
-								<label
-									class="inline-flex items-center gap-1.5 {settings.storage_clickhouse_password_configured
-										? ''
-										: 'opacity-50'}"
-								>
+								<label class="check-row">
 									<input
 										type="radio"
 										name="storage-password-mode"
-										class="radio"
+										class="radio mt-0.5"
 										checked={draft.passwordMode === 'clear'}
 										onchange={() => setPasswordMode('clear')}
 										disabled={controlsDisabled || !settings.storage_clickhouse_password_configured}
@@ -848,11 +842,7 @@
 													{/if}
 												</div>
 												<div class="min-w-0">
-													<label
-														class="inline-flex items-start gap-1.5 {source.auth_key_configured
-															? ''
-															: 'opacity-60'}"
-													>
+													<label class="check-row">
 														<input
 															type="checkbox"
 															class="checkbox mt-0.5"

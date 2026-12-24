@@ -329,12 +329,69 @@ body {
 		@apply block min-h-20 w-full resize-y rounded-none border border-line-strong bg-surface px-2 py-1.5 text-[12px] leading-relaxed text-ink transition-colors duration-150 placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60;
 	}
 
-	.checkbox {
-		@apply h-3.5 w-3.5 shrink-0 accent-primary;
+	.check-row {
+		@apply flex min-h-8 min-w-0 cursor-pointer items-start gap-2 rounded-none border border-line-strong bg-surface px-2 py-1.5 text-[13px] leading-snug text-ink transition-colors duration-150;
 	}
 
+	@media (hover: hover) {
+		.check-row:not(:has(input:disabled)):hover {
+			@apply bg-sunken;
+		}
+
+		.checkbox:hover:not(:disabled),
+		.radio:hover:not(:disabled) {
+			@apply border-primary;
+		}
+	}
+
+	.check-row:has(input:checked) {
+		@apply border-primary;
+	}
+
+	.check-row:has(input:focus-visible) {
+		@apply border-primary;
+	}
+
+	.check-row:has(input:disabled) {
+		@apply cursor-not-allowed opacity-60;
+	}
+
+	.check-row .field-label {
+		@apply text-[13px] leading-snug text-ink;
+	}
+
+	.checkbox,
 	.radio {
-		@apply h-3.5 w-3.5 accent-primary;
+		@apply relative h-3.5 w-3.5 shrink-0 cursor-pointer appearance-none rounded-none border border-line-strong bg-surface transition-colors duration-150;
+	}
+
+	.checkbox:checked,
+	.radio:checked {
+		@apply border-primary bg-primary;
+	}
+
+	.checkbox:checked::after {
+		content: '';
+		position: absolute;
+		top: 1px;
+		left: 3px;
+		width: 4px;
+		height: 8px;
+		border-right: 2px solid var(--color-on-primary);
+		border-bottom: 2px solid var(--color-on-primary);
+		transform: rotate(45deg);
+	}
+
+	.radio:checked::after {
+		content: '';
+		position: absolute;
+		inset: 3px;
+		background-color: var(--color-on-primary);
+	}
+
+	.checkbox:disabled,
+	.radio:disabled {
+		@apply cursor-not-allowed;
 	}
 
 	.btn {

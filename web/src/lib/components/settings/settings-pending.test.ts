@@ -249,9 +249,11 @@ describe('settings pending migration', () => {
 				/localStorage|sessionStorage|indexedDB/
 			);
 		}
+		expect(form).toContain('class="check-row');
 		expect(form).toContain('class="checkbox mt-0.5"');
-		expect(form).toContain('class="radio"');
+		expect(form).toContain('class="radio mt-0.5"');
 		expect(form).toContain('class="input mt-1 min-w-0');
+		expect(ntp).toContain('class="check-row"');
 		expect(ntp).toContain('class="checkbox mt-0.5"');
 		expect(ntp).toContain('class="input num min-w-0 flex-1"');
 		expect(transfer).toContain('class="input-area num mt-1 min-w-0');
