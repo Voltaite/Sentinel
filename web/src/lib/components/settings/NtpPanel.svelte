@@ -706,9 +706,7 @@
 			{/if}
 
 			<form class="mt-3 min-w-0 space-y-3" onsubmit={(event) => event.preventDefault()} novalidate>
-				<label
-					class="flex min-w-0 items-start gap-2 border border-line bg-surface p-2.5 text-[12px]"
-				>
+				<label class="check-row">
 					<input
 						type="checkbox"
 						class="checkbox mt-0.5"

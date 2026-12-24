@@ -391,7 +391,7 @@
 			</div>
 		</header>
 		<form
-			class="mt-3 grid grid-cols-1 items-end gap-3 sm:grid-cols-2 xl:grid-cols-4"
+			class="mt-3 grid grid-cols-1 items-start gap-3 sm:grid-cols-2 xl:grid-cols-4"
 			onsubmit={(event) => void submitCreate(event)}
 			novalidate
 		>
@@ -425,21 +425,10 @@
 					<span class="mt-1 block text-[11px] text-danger" role="alert">{createErrors.role}</span>
 				{/if}
 			</label>
-			<label class="block min-w-0">
-				<span class="field-label flex flex-wrap items-center gap-2">
-					<span>口令（可选）</span>
-					<span class="flex items-center gap-1 text-[11px] font-normal text-ink-3">
-						<input
-							type="checkbox"
-							class="checkbox"
-							bind:checked={createForm.generateTemporary}
-							onchange={() => (createErrors = { ...createErrors, password: '' })}
-							disabled={controlsDisabled}
-						/>
-						生成临时口令（留空等同省略）
-					</span>
-				</span>
+			<div class="block min-w-0">
+				<label for="create-user-password" class="field-label">口令（可选）</label>
 				<input
+					id="create-user-password"
 					type="password"
 					class="input mt-1 min-w-0 {createErrors.password ? 'border-danger' : ''}"
 					placeholder={createForm.generateTemporary
@@ -451,10 +440,20 @@
 					autocomplete="new-password"
 					aria-invalid={createErrors.password ? 'true' : undefined}
 				/>
+				<label class="check-row mt-1.5">
+					<input
+						type="checkbox"
+						class="checkbox mt-0.5"
+						bind:checked={createForm.generateTemporary}
+						onchange={() => (createErrors = { ...createErrors, password: '' })}
+						disabled={controlsDisabled}
+					/>
+					<span class="min-w-0">生成临时口令（留空等同省略）</span>
+				</label>
 				{#if createErrors.password}
 					<span class="mt-1 block text-[11px] text-danger" role="alert">{createErrors.password}</span>
 				{/if}
-			</label>
+			</div>
 			<button
 				type="submit"
 				class="btn btn-md btn-primary self-end justify-self-start"
@@ -683,7 +682,7 @@
 					确认重置用户「{pendingResetUser.username}」的口令？将撤销其全部会话与 API 令牌。
 				</p>
 				<div class="mt-3 space-y-2.5">
-					<label class="flex items-start gap-1.5 text-[12px] font-medium text-ink-2">
+					<label class="check-row">
 						<input
 							type="checkbox"
 							class="checkbox mt-0.5"
@@ -693,7 +692,7 @@
 							}}
 							disabled={controlsDisabled}
 						/>
-						生成一次性临时口令（留空等同省略）
+						<span class="min-w-0">生成一次性临时口令（留空等同省略）</span>
 					</label>
 					{#if !resetForm.generateTemporary}
 						<label class="block min-w-0">

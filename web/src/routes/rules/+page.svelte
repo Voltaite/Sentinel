@@ -487,23 +487,23 @@
 			</header>
 
 			<div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-ink-2">
-				<label class="inline-flex items-center gap-1.5">
+				<label class="check-row">
 					<input
 						type="checkbox"
-						class="h-3.5 w-3.5 accent-primary"
+						class="checkbox mt-0.5"
 						bind:checked={checkOnly}
 						disabled={!canManage || actionBusy || taskRunning}
 					/>
-					<span>仅检查（只读计算差异）</span>
+					<span class="min-w-0">仅检查（只读计算差异）</span>
 				</label>
-				<label class="inline-flex items-center gap-1.5 {checkOnly ? 'opacity-50' : ''}">
+				<label class="check-row">
 					<input
 						type="checkbox"
-						class="h-3.5 w-3.5 accent-primary"
+						class="checkbox mt-0.5"
 						bind:checked={force}
 						disabled={!canManage || actionBusy || taskRunning || checkOnly}
 					/>
-					<span>强制更新（跳过最小规则比例检查）</span>
+					<span class="min-w-0">强制更新（跳过最小规则比例检查）</span>
 				</label>
 			</div>
 
