@@ -82,19 +82,19 @@
 **测试与门禁**
 
 - Rust：`cargo test --workspace` **865 passed / 0 failed / 26 ignored**（含新增
-  `tests/alert_groups.rs` 的路由/校验/事务/真实 ClickHouse ignored 用例）。
-- 前端：Vitest **77 个测试文件 / 985 个用例**全部通过（新增 `alerts/group.test.ts`、
+  `tests/alert_groups.rs` 的路由/校验/事务/真实 ClickHouse ignored 用例；`alert_groups` ignored **3 passed**）。
+- 前端：Vitest **77 个测试文件 / 990 个用例**全部通过（新增 `alerts/group.test.ts`、
   `components/alerts/alerts-groups.test.ts`，并更新 `requests`/`columns`/`filters`/
-  `triage`/`overview`/`dashboard` 参数单测及残余修复相关单测）；`svelte-check`/lint/构建与 OpenAPI 同步
-  以最终门禁复验为准。
-- E2E：Playwright **24 个 spec / 107 passed**（默认，约 3.7m；设置
-  `SENTINEL_ALERT_GROUP_SHOTS_DIR` 时含截图用例 **108 passed**，输出
+  `triage`/`overview`/`dashboard` 参数单测及残余修复相关单测）；合并 main #36 后按最终门禁实测同步。
+- E2E：Playwright **24 个 spec / 110 passed**（默认，约 4.1m；设置
+  `SENTINEL_ALERT_GROUP_SHOTS_DIR` 时含截图用例 **111 passed**，输出
   `alert-groups-collapsed-1440x900.png`、`alert-groups-events-1440x900.png`、
   `alert-groups-event-alerts-1440x900.png`、`alert-groups-drawer-1440x900.png`、
   `alert-groups-mixed-1440x900.png`、`alert-groups-narrow-320x700.png`、
   `alert-groups-narrow-720x900.png`）。
-- 上述计数为实测值；`scripts/ci.sh` 全量门禁与 OpenAPI/嵌入复验由后续统一重跑，
-  若小修后数字变化以最终门禁为准。
+- 上述计数为合并 main #36 后全量门禁实测值（Rust `865 passed / 0 failed / 26 ignored`、
+  `alert_groups` ignored `3 passed`、Vitest `77 文件 / 990 用例`、E2E `24 spec / 110 passed`，
+  含截图用例 `111 passed`，约 4.1m）；其余门禁阶段以最终门禁记录为准。
 
 **已知限制**
 

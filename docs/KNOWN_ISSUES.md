@@ -1038,7 +1038,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   CSP 收紧、未迁移域（告警处置/抑制、资产/网段、用户/令牌、规则页动作）接入统一
   队列与真实重启/NTP 宿主验证（后续迭代）。
 
-- 告警聚合（2026-12-24）当前测试基线：Vitest **77 个测试文件 / 985 个用例**、Playwright E2E **24 个 spec / 107 passed**（约 3.7m；设 `SENTINEL_ALERT_GROUP_SHOTS_DIR` 时 108 passed，`alert-groups.spec.ts` 5 个常规用例 + 1 个截图用例）、Rust `cargo test --workspace` **865 passed / 0 failed / 26 ignored**；最终以 `scripts/ci.sh` 复跑为准。
+- 告警聚合合并 main #36 后当前测试基线：Rust `cargo test --workspace` **865 passed / 0 failed / 26 ignored**（`alert_groups` ignored **3 passed**）、Vitest **77 个测试文件 / 990 个用例**、Playwright E2E **24 个 spec / 110 passed**（约 4.1m；设 `SENTINEL_ALERT_GROUP_SHOTS_DIR` 时 111 passed，`alert-groups.spec.ts` 5 个常规用例 + 1 个截图用例）；最终以 `scripts/ci.sh` 复跑为准。
 
 ### 4.7 浏览器支持（限制）
 
