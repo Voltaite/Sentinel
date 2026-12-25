@@ -944,7 +944,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **现状**：`/api/v1/passive/{hosts,hosts/{ip}/profile,domains,urls,certificates,services}`
   在查询时实时只读聚合既有 `flows`/`dns`/`http`/`tls`/`alerts` 与 SQLite
   `assets`/`alert_state`，不新增探针、不新增表或迁移、不写资产表，也不做主动扫描
-  或后台追踪清单。本轮刻意接受的边界：
+  或自动注册资产；被动发现本身不自动登记追踪清单（人工维护的关注目标清单见 §4.13）。
+  本轮刻意接受的边界：
   - **实时聚合非持久化**：没有聚合表、物化视图或跨请求缓存，每次列表/画像请求都
     扫描原始表并按窗口聚合；首末见时间受所选窗口与原始保留期限制（flows 14 天、
     DNS/HTTP/TLS 90 天、告警 180 天）。列表窗口默认 7 天、最大 30 天，画像窗口
@@ -1022,6 +1023,101 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **后续阶段**：评估聚合表/物化视图或短 TTL 查询缓存、可配置窗口与并发上限、
   DNS 应答规范化后匹配（覆盖 IPv6 文本表示差异）、证书序列号等字段扩展（需原始
   解析与表结构变更）、观测字段与品牌去痕策略的明确边界；均非当前发布阻塞项。
+
+### 4.13 追踪清单（watchlist）限制（限制）
+
+- **现状**：SQLite 迁移 `0009_watchlist.sql` 新增 `watchlist_groups`/`watchlist_targets`
+  维护人工登记的 IP/网段/端口/域名关注目标与分组（目标上限 1000、分组 100），
+  `/api/v1/watchlist/*` 提供列表/增删改/命中详情/分组/导入导出，前端 `/tracking`
+  （导航第 7 项（共 9 项））提供筛选、统计窗口 7/14/30、卡片/表格、新建编辑删除、
+  分组管理、导入导出与详情抽屉（窗口 7/14/30/90、被动摘要与快捷链接）；命中统计在
+  查询时实时聚合 ClickHouse，不新增 ClickHouse 表/迁移或聚合缓存。本轮刻意接受的
+  边界：
+  - **域名目标不关联告警**：告警表没有域名字段，域名目标只匹配 `dns.query`/`tls.sni`/
+    `http.hostname` 自身与子域名，`alerts_status` 为 `unsupported`，列表/详情的告警
+    列为“不适用”且不提供告警快捷链接；需要告警关联时请对相关 IP/网段/端口登记目标
+    或改用告警页 `cidr` 筛选。
+  - **保留期与窗口**：时间窗为 `[now-days, now]`；`alerts` 保留 180 天、`flows` 保留
+    14 天、`dns`/`tls`/`http` 保留 90 天，超过保留期的数据不可查。`flows` 仅 14 天
+    会使长窗口（15/30/90 天）的流量统计缺失较早数据，IP/网段/端口目标的流量命中
+    与长时段趋势因此不完整；域名目标走 dns/tls/http 90 天。列表 `days` 1..30
+    （默认 7，UI 7/14/30），详情 `days` 1..90（默认 7，UI 7/14/30/90）。
+  - **实时聚合无缓存/无后台刷新与查询成本**：没有聚合表、物化视图、跨请求缓存或
+    后台刷新，每次列表/详情都扫描原始表并按窗口聚合；重复访问不会加速。所有
+    ClickHouse 查询带时间窗与固定 `LIMIT`、共享 `SETTINGS max_execution_time<=8`/
+    `max_threads=2`/`max_result_rows=10000`、请求级总预算（`storage.clickhouse.operation_timeout_ms`）
+    和并发信号量 ≤4；分块聚合上限 ip/port 200、cidr/domain 64，CIDR 预先按数值区间
+    预过滤；域名/网段匹配依赖 `toDate(ts)` 分区裁剪，窗口越大或目标越多成本越高。
+    降级语义：列表查询失败/超时仍返回 200 并给出 `stats_status`（`ok`/`partial`/
+    `unavailable`），界面显示“正常/部分不可用/命中统计暂不可用”；选择非“全部”的
+    `match` 筛选时按每批 200 个目标扫描直到 SQL 耗尽或 lookahead 确认下一匹配
+    （不设 1000 行硬上限），共享请求总预算，所需指标不可用或预算耗尽返回 503
+    `unavailable` 并提示无法按命中筛选；详情 `/hits` 失败仍返回 200，告警/流量小节
+    各自 `unavailable`，页面显示该小节“暂不可用”。高并发、大窗口或大目标集下可能
+    变慢或降级，建议优先使用默认 7 天窗口并减少并发。
+  - **样本与分布截断**：详情最近告警/流量样本各最多 10 条（`LIMIT 11` 判断
+    `recent_truncated`）；按处置状态分布对窗口内最新 5000 个 `alert_id` 采样
+    （`LIMIT 5001` 判断 `status_truncated`），与总告警数不一定精确一致（告警表若
+    存在重复 `alert_id` 行也可能不一致）；按严重级别分布只返回观测到的级别。界面
+    在对应位置显示截断提示，被截断数据不会出现在当前响应中。
+  - **导出上限与 CSV 公式注入**：`GET /api/v1/watchlist/export` 最多返回 1000 条
+    （与目标总数上限相同），超限时截断并只记 warn 日志，响应本身不携带截断标记，
+    界面无法提示被省略的行；“当前筛选”不含命中筛选与统计窗口。导出 CSV 字段只做
+    RFC 4180 引号转义，**未做公式注入转义**：值以 `=`、`+`、`-`、`@` 开头时可能被
+    表格软件当作公式执行，请用纯文本编辑器打开或在表格软件中禁用公式自动计算；
+    导出内容含原始名称/备注/标签，分享前请确认敏感信息。
+  - **导入写锁与 SQLite busy 映射**：非 dry-run 导入的解析/校验在 `BEGIN IMMEDIATE`
+    写事务内执行，会持有 SQLite 写锁；高并发导入可能在 `busy_timeout` 5s 后返回 503
+    `unavailable`。SQLite 的 busy/locked/`PoolTimedOut` 已统一映射为 503（不挂起请求），
+    建议先 `dry_run` 校验、拆分批次并避免并发导入。
+  - **开关式接口 schema 未统一**：OpenAPI 中 watchlist schema 的 nullable/required
+    未完全一致：写接口的可选/可空字段（如创建/更新的 `name`、`note`、`group_id`、
+    `tags`、`priority`、`enabled`，更新的全量替换语义，分组更新的省略保留语义）
+    未统一为固定风格，前端/生成类型把始终输出的 null 字段当作可选；调用方应以服务端
+    校验与各端点说明为准，区分“省略重置默认”与“省略保留原值”，不要依赖统一的可空
+    schema 推断。
+  - **`/alerts` 与 `/flows` 的 `cidr` 仅限这两个列表端点**：裸 IP 按 `/32`（IPv6 为
+    `/128`），拒绝 `/0` 与非法值，匹配源或目的 IP 落在区间内且与其他筛选 AND；
+    `/alerts/timeseries`、`/alerts/groups`、`/dashboard` 不接受该参数（前端也不暴露
+    输入控件，只显示 URL/链接传入时的可清除 chip 或在追踪抽屉跳转时带上）。
+  - **导入格式限制与行号规则**：内容 ≤256 KiB、数据行 ≤500；CSV 表头必须包含
+    `target_type` 与 `value`（完整列 `target_type,value,name,note,group,tags,priority,enabled`），
+    tag 用 `;` 分隔且 tag 内禁止 `;` 与控制字符；CSV 数据行号从 2 起（空行跳过）、
+    JSON 行号从 1 起；JSON 接受数组或带 `targets[]` 的对象，导出包为
+    `{version, exported_at, targets[]}`。重复行计入 `skipped` 并在 `issues` 带
+    `duplicate_existing`/`duplicate_in_file`；错误码 `invalid_type`/`invalid_value`/
+    `invalid_name`/`invalid_note`/`invalid_priority`/`invalid_enabled`/`invalid_tags`/
+    `invalid_group`/`group_not_found`/`limit_exceeded`；`dry_run=true` 不写入也不写
+    审计；导入为单事务，但失败行的跳过与成功行写入同时发生，不是全有或全无。
+  - **其他校验与并发测试**：CSV tag 禁 `;` 与控制字符、name 禁控制字符/换行、note 禁
+    NUL、group description 禁 NUL；并发测试默认 `current_thread` 协作式（配合文件库
+    多连接 + barrier + 保守断言）。
+- **测试基线说明**：全量门禁 `CARGO_BUILD_JOBS=2 SENTINEL_TEST_CLICKHOUSE=1 bash scripts/ci.sh rust web openapi e2e embed` 串行通过（约 23 分钟，退出码 0）：
+  - rust：fmt/clippy 通过；`cargo test --workspace` **963 passed / 0 failed / 37 ignored**
+    （含 doc-tests；`src/lib.rs` 701 passed / 3 ignored、`tests/watchlist.rs` 14 passed、
+    `tests/watchlist_clickhouse.rs` 非 ignored 1 passed / 3 ignored、
+    `tests/api_surface.rs` 12 passed / 1 ignored、`tests/signature_labels.rs` 18 passed）。
+  - 隔离 ClickHouse：定向执行 `cargo test -p sentinel --test watchlist_clickhouse -- --ignored`
+    **3 passed**（含 `match_scan_cursor_boundaries_against_clickhouse`、5000+ 状态采样
+    截断等）；`watchlist_clickhouse` 已加入 `scripts/ci.sh clickhouse` stage。
+  - web：eslint 通过、svelte-check 0 errors / 0 warnings、Vitest **87 个测试文件 /
+    1078 个用例**全部通过。
+  - openapi：`openapi-check.sh` 输出 `contract up to date`。
+  - e2e：**29 个 spec 文件 / 139 个用例全部通过**（0 failed、0 skipped，1 worker，
+    约 4.8 分钟）；`tracking.spec.ts` 含 10 个常规用例 + 1 个受
+    `SENTINEL_TRACKING_SHOTS_DIR` 控制的截图用例（带该 env 定向运行为 11 passed）。
+  - embed：WebUI 生产构建 + release 构建通过，embedded 校验通过（无 `NO_WEB_BUILD`
+    占位）。不包含真实宿主机或生产数据验证。
+- **影响**：不改变既有告警/流量/事件查询与写入链路；但追踪清单查询会占用 ClickHouse
+  查询资源，大窗口/多目标/高并发下可能变慢或降级；导入写事务会持有 SQLite 写锁；
+  域名目标无告警命中属设计边界。
+- **规避**：优先使用默认 7 天窗口，按需放大但不超列表 30 天/详情 90 天；减少并发
+  或缩小匹配范围；域名目标改看流量命中或事件页精确域名查询；长窗口流量缺失时可
+  结合流量/事件原始页核对；导出内容用纯文本编辑器打开并注意公式注入；需要大批量
+  导入时拆分到 ≤256 KiB/≤500 行并先 `dry_run` 校验，注意已有目标计数上限 1000。
+- **后续阶段**：评估聚合表/物化视图或短 TTL 缓存、可配置窗口/并发/分块上限、域名
+  与告警的关联字段（需事件解析与表结构变更）、CSV 公式注入转义/导出截断标记、统一
+  写接口可空/必填 schema；均非当前发布阻塞项。
 
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 

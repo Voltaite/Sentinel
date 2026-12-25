@@ -33,6 +33,7 @@ describe('flow/event URL filter serialization', () => {
 			ip: '::ffff:10.0.0.1',
 			src_ip: '2001:0DB8::1',
 			dst_ip: '',
+			cidr: ' 10.1.2.3/16 ',
 			src_port: '00443',
 			dst_port: ' 80 ',
 			port: '',
@@ -41,7 +42,7 @@ describe('flow/event URL filter serialization', () => {
 		});
 		expect(params.toString()).toBe(
 			'from=2026-12-16T00%3A00%3A00Z&sensor_id=sensor-a&flow_id=123&ip=10.0.0.1' +
-				'&src_ip=2001%3Adb8%3A%3A1&src_port=443&dst_port=80&proto=TCP&app_proto=tls'
+				'&src_ip=2001%3Adb8%3A%3A1&cidr=10.1.0.0%2F16&src_port=443&dst_port=80&proto=TCP&app_proto=tls'
 		);
 	});
 
@@ -49,7 +50,7 @@ describe('flow/event URL filter serialization', () => {
 		const raw =
 			'from=2026-12-16T00%3A00%3A00Z&to=2026-12-16T01%3A00%3A00Z&sensor_id=sensor-a' +
 			'&flow_id=123&ip=%3A%3Affff%3A10.0.0.1&src_ip=10.0.0.2&dst_ip=2001%3Adb8%3A%3A1' +
-			'&src_port=12345&dst_port=443&port=53&proto=TCP&app_proto=tls';
+			'&cidr=10.1.2.3%2F16&src_port=12345&dst_port=443&port=53&proto=TCP&app_proto=tls';
 		const parsed = parseFlowFilters(raw);
 		expect(parsed).toEqual({
 			from: '2026-12-16T00:00:00Z',
@@ -59,6 +60,7 @@ describe('flow/event URL filter serialization', () => {
 			ip: '10.0.0.1',
 			src_ip: '10.0.0.2',
 			dst_ip: '2001:db8::1',
+			cidr: '10.1.0.0/16',
 			src_port: '12345',
 			dst_port: '443',
 			port: '53',
@@ -68,7 +70,7 @@ describe('flow/event URL filter serialization', () => {
 		expect(serializeFlowFilters(parsed).toString()).toBe(
 			'from=2026-12-16T00%3A00%3A00Z&to=2026-12-16T01%3A00%3A00Z&sensor_id=sensor-a' +
 				'&flow_id=123&ip=10.0.0.1&src_ip=10.0.0.2&dst_ip=2001%3Adb8%3A%3A1' +
-				'&src_port=12345&dst_port=443&port=53&proto=TCP&app_proto=tls'
+				'&cidr=10.1.0.0%2F16&src_port=12345&dst_port=443&port=53&proto=TCP&app_proto=tls'
 		);
 	});
 
@@ -98,6 +100,7 @@ describe('flow/event URL filter serialization', () => {
 			buildFlowQuery({
 				...emptyFlowFilters(),
 				ip: '10.0.0.1',
+				cidr: '10.1.0.0/16',
 				src_port: '443',
 				dst_port: '80',
 				port: '53',
@@ -108,6 +111,7 @@ describe('flow/event URL filter serialization', () => {
 		).toEqual({
 			flow_id: '9',
 			ip: '10.0.0.1',
+			cidr: '10.1.0.0/16',
 			src_port: '443',
 			dst_port: '80',
 			port: '53',
@@ -145,6 +149,12 @@ describe('flow/event filter validation', () => {
 			})
 		).toBeNull();
 		expect(validateFlowFilters({ ...emptyFlowFilters(), ip: 'not-an-ip' })).toContain('任意 IP');
+		for (const bad of ['not-a-cidr', '10.0.0.0/0', '10.0.0.0/33', '::/0']) {
+			expect(validateFlowFilters({ ...emptyFlowFilters(), cidr: bad }), bad).toContain('CIDR');
+		}
+		expect(validateFlowFilters({ ...emptyFlowFilters(), cidr: '10.1.2.3/16' })).toBeNull();
+		expect(validateFlowQueryString('cidr=')).toBe('CIDR 不能为空');
+		expect(validateFlowQueryString('cidr=10.1.0.0/16')).toBeNull();
 		expect(validateFlowFilters({ ...emptyFlowFilters(), src_ip: '10.0.0.0/24' })).toContain(
 			'来源 IP'
 		);

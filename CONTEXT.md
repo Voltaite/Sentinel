@@ -4440,3 +4440,52 @@
   - `docs/openapi.json` 与 `web/src/lib/api/schema.ts` 已按后端契约重新生成。
 - **已知限制与技术债**：实时聚合无聚合表/物化视图/跨请求缓存，窗口与保留期限制（flows 14d、dns/http/tls 90d、alerts 180d；列表 ≤30d、画像 ≤90d），大窗口/并发可能 503；DNS 应答反向关联用 `has(answers, '<display_ip>')` 精确字符串匹配，IPv6 文本表示差异可能漏匹配且无自动化测试；`by_status` 按最新 5000 个 `alert_id` 去重采样，与按行 `total` 可能不一致；画像外层 SQLite+数据存储总超时统一 503，SQLite 极慢时文案归因为数据存储不可用；`server` 启动在监听前等待 GeoIP 加载，大库会延迟启动（已消除 behavior 重复加载）；无证书序列号字段、无指纹 TLS 连接不入证书列表；`profile` 域名合并单查（并发生效 ≤4）；服务列表单页无游标；外部 IP 仅能经深链/画像页查询；`q` 为子串匹配非全文；原始观测字段不做品牌脱敏（含上游品牌词时原样显示）。
 - **文档指针**：`docs/USER.md` §2.3、§5.1、§5.2；`docs/ADMIN.md` §2.3、§2.9、§8.5；`docs/ARCHITECTURE.md` §3.4、§3.5、§3.7、§4.6、§5.4、§5.5、§6.1、§6.2、§6.4；`docs/PLAN.md` §6.5、§7、§10；`docs/KNOWN_ISSUES.md` §4.12；`docs/CHANGELOG.md` 未发布条目；`web/README.md`；`web/DESIGN_SCIFI.md` §5.7。
+
+## 追踪清单（watchlist，2026-12-24，分支 `tracking-list`）
+
+> 本节记录当前追踪清单切片；此前「被动资产测绘」段与 `docs/PLAN.md` §6.5 中「不做追踪清单/自动登记」的表述指被动发现不自动登记，人工维护的追踪清单已由本切片实现并取代该口径（被动发现本身仍不自动写入资产或追踪清单）。
+
+- **目标范围**：新增「追踪清单」：人工维护 IP/网段/端口/域名关注目标与分组，按统计窗口实时查看告警/流量命中，支持导入导出与详情抽屉；抽取 `/alerts` 与 `/flows` 的可选 `cidr` 筛选供追踪快捷链接使用。不改动既有告警/流量/事件写入与查询语义，不新增 ClickHouse 表/迁移，不做自动发现/主动扫描。
+- **关键决策**：
+  - **控制面 + 实时聚合**：目标/分组存 SQLite（迁移 0009 两表，目标上限 1000、分组 100）；命中统计与详情样本在请求时只读聚合 ClickHouse，**无聚合表/物化视图/缓存/后台刷新**（与被动测绘同一取舍，避免新增写入链路与一致性面）。
+  - **降级语义**：列表查询失败仍返回 200 + `stats_status=ok|partial|unavailable`；`match` 非 `any` 时扫描候选，所需指标不可用返回 503 `unavailable`，共享请求总预算耗尽同样返回 503；详情 `/hits` 失败仍 200 且告警/流量小节各自 `unavailable`；域名目标告警 `alerts_status=unsupported`（告警表无域名字段，**域名不关联告警**）。
+  - **RBAC 与审计**：读（GET，含 hits/groups/export）对所有已认证角色开放（`read` scope token 视为 viewer）；写（POST/PUT/DELETE/import）按既有 `AlertWrite` 仅 analyst+admin；CSRF 沿用；审计动作 `watchlist.target.{create,update,delete,import}` 与 `watchlist.group.{create,update,delete}`，走既有 best-effort audit（details 2048 截断）。
+  - **导航与 URL**：`/tracking` 为顶部导航第 7 项（共 9 项：总览、告警处置、流量、事件、规则、资产、追踪、传感器、设置）；URL 参数 `q,type,group,priority,enabled,match,days,target`，`target` 打开详情抽屉深链，cursor 不入 URL、加载更多内存追加。
+  - **总预算/并发/分块/预过滤**：每条 ClickHouse 查询带 `[now-days, now]` 时间窗、固定 `LIMIT`、共享 `SETTINGS max_execution_time<=8/max_threads=2/max_result_rows=10000`；请求级总预算取 `storage.clickhouse.operation_timeout_ms`，并发信号量 ≤4；分块上限 ip/port 200、cidr/domain 64；CIDR 预先按数值区间预过滤；域名/网段匹配依赖 `toDate(ts)` 分区裁剪。
+  - **`/alerts`、`/flows` 的 `cidr`**：仅这两个列表端点支持（裸地址按 /32 或 /128、拒绝 /0、匹配源或目的、AND 语义），`/alerts/timeseries`、`/alerts/groups`、`/dashboard` 不接受；前端两页显示可清除 chip。
+- **数据与 API**：
+  - 迁移 `crates/sentinel/migrations/sqlite/0009_watchlist.sql`：`watchlist_groups`、`watchlist_targets`，字段与唯一约束见上文与 `docs/ADMIN.md` §2.10；SQLite 迁移到 0009、共 20 张业务表（含 0008 `behavior_cooldowns`/`behavior_seen`）。不新增 ClickHouse 表/迁移。
+  - `crates/sentinel/src/api/watchlist.rs` + `crates/sentinel/src/watchlist/{mod,stats}.rs`：列表 `limit` 默认 50 最大 200、cursor `<micros>:<uuid>`、`q`/`target_type`/`group_id`（含 `ungrouped`）/`enabled`/`priority`/`tag`/`match`/`days`；排序 `updated_at DESC, id DESC`；返回 `items`+`stats`+`stats_status`+`stats_at`。CRUD、分组 CRUD；`/hits?days=`（1..90 默认 7；`target/window/stats/alerts/traffic`，最近样本 ≤10、`by_severity`、`by_status` 5000 采样截断、`recent_truncated`，域名告警 `unsupported`）；export（CSV/JSON、同列表 SQL 筛选、最多 1000 条、超限截断并记 warn 日志）；import（format、content ≤256 KiB、≤500 行、dry_run；重复跳过计 skipped 并带 code；行级错误码全集；CSV 行号从 2 起/空行跳过、JSON 从 1 起；单事务写入）。
+  - 校验口径：IP IPv4/IPv6（IPv4-mapped 折叠）；CIDR 规范且拒绝 /0；port 1..65535；domain 小写 ≤253、label 规则、无通配；name 默认规范化值（超 128 字符按字符截断）或显式 1..128 禁控制字符/换行；note ≤500 禁 NUL；tags ≤10 各 ≤32 禁 `;`/控制字符；priority 四档；分组名 1..64、描述 ≤200。
+  - 命中口径：ip=alerts/flows 源或目的等值（同一行两端只计一次）；cidr=源/目的落入区间（重叠网段各自计数）；port=目的端口；domain=dns.query/tls.sni/http.hostname 自身或子域名，流量为 dns+tls+http 合计，域名不关联告警；保留期 alerts 180 天、flows 14 天、dns/tls/http 90 天；列表窗口 ≤30 天、详情 ≤90 天。
+- **前端结构**：`web/src/routes/tracking/+page.svelte`；纯逻辑 `web/src/lib/watchlist/{filters,model,permissions}.ts`（URL 序列化/校验、表单/错误映射/快捷链接/权限）；组件 `web/src/lib/components/watchlist/{TargetFormDialog,GroupManagerDialog,ImportExportDialog,WatchTargetDrawer}.svelte`；导航 `web/src/lib/nav.ts` 第 7 项；告警/流量页 `cidr` chip 与过滤器同步。页面/抽屉均模态焦点管理（`modalFocus`）、320/720/1440 无横向溢出、深浅主题；只读角色横幅与禁用写操作但可导出；详情抽屉含命中概览、告警/流量样本、被动摘要（IP 画像/域名列表）、快捷链接（带窗口 `from`/`to`）。
+- **审查与修复记录**：
+  - Saturn 审查提出 **1 个 blocker、6 个 major 与若干 minor**，均已在最终代码与测试中修复/收口。摘要（按落地实现核对）：
+    1. **Blocker — 分组删除与目标关联一致性**：依赖 SQLite `ON DELETE SET NULL` 时必须启用外键；连接池开启 `PRAGMA foreign_keys=ON` 并有测试断言，删除分组后目标保留且 `group_id` 置空（`watchlist.rs` 集成测试覆盖）。
+    2. **Major — 上限与唯一约束并发竞态**：创建目标/分组与导入可能在计数后并发越界或撞唯一键；改为 `BEGIN IMMEDIATE` 事务内串行计数/查重/写入，冲突映射 409、唯一冲突映射 409 `field=value`，并发与上限有测试覆盖。
+    3. **Major — `match` 筛选扫描与预算/降级**：候选扫描不设 1000 行硬上限，按每批 200 个目标扫描直到 SQL 耗尽或 lookahead 确认下一匹配；共享请求总预算（`storage.clickhouse.operation_timeout_ms`）与同一窗口/`stats_at`，预算耗尽返回 503，所需指标不可用也返回 503，避免返回不完整匹配集。
+    4. **Major — 查询保护不足**：所有 stats/hits 查询统一带时间窗、固定 LIMIT、共享 `SETTINGS max_execution_time<=8/max_threads=2/max_result_rows=10000`、请求级总预算与并发信号量 ≤4，并按 ip/port 200、cidr/domain 64 分块；CIDR 预过滤为数值区间。
+    5. **Major — 域名告警语义与部分降级**：域名目标明确 `alerts_status=unsupported`（不被当作 unavailable，也不发起告警查询），`match`/详情对告警与流量独立降级；hits 失败仍 200 且小节 `unavailable`。
+    6. **Major — 导入/导出校验与事务边界**：补全 256 KiB/500 行/1000 目标上限、CSV BOM/空行/引号往返、tags 分号与行号规则、重复跳过与错误码、dry-run 不写审计；导入单事务且逐行写入唯一冲突回退为 skipped。
+    7. **Major — 前端竞态/深链/只读与错误映射**：筛选/刷新/加载更多按请求票据丢弃过期响应；无效 URL 参数不发请求并显示中文错误；`target` 深链、抽屉与被动摘要按目标/窗口重载并防过期响应；写操作互斥与只读角色禁用/横幅；后端 400/409/404/403/503 映射中文可操作提示。
+  - Minors/收口：分页游标校验与 keyset 稳定排序；`q` 的 LIKE 通配（`%`/`_`/`\`）按字面量转义；审计 details 2048 截断与导入汇总；`/alerts`/`/flows` `cidr` 仅列表端点解析（其余端点忽略而非误用）；移动卡片/长值折行与 320/720/1440 无溢出；文案不暴露内部字段/路径。
+- **测试与门禁（最终全量）**：串行执行 `CARGO_BUILD_JOBS=2 SENTINEL_TEST_CLICKHOUSE=1 bash scripts/ci.sh rust web openapi e2e embed` 全部通过（约 23 分钟，退出码 0）：
+  - rust：fmt 通过、clippy `--workspace --all-targets -- -D warnings` 通过、`cargo test --workspace` **963 passed / 0 failed / 37 ignored**（含 doc-tests；`src/lib.rs` 701 passed / 3 ignored、`tests/watchlist.rs` 14 passed、`tests/watchlist_clickhouse.rs` 非 ignored 1 passed / 3 ignored、`tests/api_surface.rs` 12 passed / 1 ignored、`tests/signature_labels.rs` 18 passed）。
+  - 隔离 ClickHouse：定向执行 `cargo test -p sentinel --test watchlist_clickhouse -- --ignored` **3 passed**（含 `match_scan_cursor_boundaries_against_clickhouse`、5000+ 状态采样截断等）；`watchlist_clickhouse` 已加入 `scripts/ci.sh clickhouse` stage。
+  - web：eslint 通过、svelte-check 0 errors / 0 warnings、Vitest **87 个测试文件 / 1078 个用例**全部通过。
+  - openapi：`openapi-check.sh` 输出 `contract up to date`。
+  - e2e：**29 个 spec 文件 / 139 个用例全部通过**（0 failed、0 skipped，1 worker，约 4.8 分钟）；`tracking.spec.ts` 含 10 个常规用例 + 1 个受 `SENTINEL_TRACKING_SHOTS_DIR` 控制的截图用例（带该 env 定向运行为 11 passed）。
+  - embed：WebUI 生产构建 + `cargo build --release -p sentinel` 通过，embedded 校验通过（无 `NO_WEB_BUILD` 占位）。
+- **已知限制与技术债**：
+  1. 非 dry-run 导入的解析/校验在 `BEGIN IMMEDIATE` 写事务内，会持有 SQLite 写锁（高并发导入可能因 busy_timeout 5s 后返回 503）。
+  2. OpenAPI watchlist schema 的 nullable/required 未完全一致（前端/生成类型把始终输出的 null 字段当作可选）。
+  3. CSV 导出未对公式注入做转义（`=`/`+`/`-`/`@` 开头字段在表格软件有风险，文档提示）。
+  4. 实时聚合无缓存/无后台刷新，域名/网段匹配依赖 `toDate(ts)` 分区裁剪；大窗口/多目标/高并发可能变慢或降级。
+  5. 域名目标不关联告警（告警表无域名字段，`alerts_status=unsupported`）。
+  6. flows 保留 14 天使长窗口流量统计缺失；dns/tls/http 90 天、alerts 180 天。
+  7. 导出超 1000 条截断并记 warn 日志，响应不携带截断标记。
+  8. 并发测试默认 `current_thread` 协作式（配合文件库多连接 + barrier + 保守断言）。
+  9. CSV tag 禁 `;` 与控制字符、name 禁控制字符/换行、note 禁 NUL、group description 禁 NUL；CSV 行号从 2 起（空行跳过）、JSON 从 1 起。
+  10. SQLite busy/locked/`PoolTimedOut` → 503 `unavailable` 已统一映射。
+  此外：样本最近最多 10 条（`LIMIT 11` 判截断）、`by_status` 采样最新 5000 个告警（`LIMIT 5001` 判截断）、`cidr` 仅 `/alerts` 与 `/flows` 列表端点支持、目标总数上限 1000/分组 100。详见 `docs/KNOWN_ISSUES.md` §4.13。
+- **文档指针**：`docs/USER.md` §5A（及 §1/§2.1/§8）；`docs/ADMIN.md` §2.10、§3；`docs/ARCHITECTURE.md` §3.4/§3.5/§3.7/§4.7/§5.4/§5.5/§6.1/§6.2/§6.4；`docs/PLAN.md` §6.5/§6.9/§7.2/§7.4/§8.2/§9/§10；`docs/KNOWN_ISSUES.md` §4.13；`docs/CHANGELOG.md` 未发布条目；`web/README.md`；`web/DESIGN_SCIFI.md` §3.2/§5.12；`web/DESIGN_OVERVIEW.md` §4/§17.3。

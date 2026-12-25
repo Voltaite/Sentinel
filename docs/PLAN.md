@@ -440,7 +440,9 @@ MITRE tactic 回退；带 `RemoteAccessTool` tag（大小写不敏感）的告�
 
 在 WebUI（及 CLI）手工维护，不自动发现，也不做主动扫描；被动观测不会自动写入资产表。
 
-被动发现是独立的只读测绘视图，不改变手工资产的维护语义：基于既有流量/事件/告警与告警处置状态在查询时实时聚合，提供内网主机、域名、URL、证书、服务五类列表与主机画像；手工资产仅作为最长前缀关联徽标展示。不新增表/迁移/探针/聚合缓存，列表窗口 ≤30 天、画像 ≤90 天，也不做后台追踪清单/自动注册。
+被动发现是独立的只读测绘视图，不改变手工资产的维护语义：基于既有流量/事件/告警与告警处置状态在查询时实时聚合，提供内网主机、域名、URL、证书、服务五类列表与主机画像；手工资产仅作为最长前缀关联徽标展示。不新增表/迁移/探针/聚合缓存，列表窗口 ≤30 天、画像 ≤90 天。
+
+追踪清单（`/tracking`）本阶段已实现：在 SQLite 0009 的 `watchlist_groups`/`watchlist_targets` 中人工登记 IP/网段/端口/域名关注目标与分组（目标上限 1000、分组 100），命中统计与详情样本在查询时实时聚合 ClickHouse（无新表/缓存/后台刷新；域名目标不关联告警，flows 只保留 14 天）；支持导入导出与命中筛选。仍不做自动发现、主动扫描或自动注册资产。
 
 字段：
 
@@ -514,7 +516,7 @@ v1.0 只做 syslog。
 
 ### 6.9 WebUI
 
-视觉：双主题（默认深色甲板，浅色保留原监听栅格外观；顶栏与登录页可切换并本地记忆），打印媒体下 CSS 与图表调色板回落浅色、`prefers-reduced-motion` 关闭动画；方角卡片、高密度安全控制台，中文优先。基准 1920×1080，1440 四块一排，1080 内容区 2×2，720 以下降级。登录后默认落地 `/dashboard`「总览」，导航顺序为总览、告警 Triage、流量、事件、规则、资产、传感器、设置（2026-12-20 已落地）。
+视觉：双主题（默认深色甲板，浅色保留原监听栅格外观；顶栏与登录页可切换并本地记忆），打印媒体下 CSS 与图表调色板回落浅色、`prefers-reduced-motion` 关闭动画；方角卡片、高密度安全控制台，中文优先。基准 1920×1080，1440 四块一排，1080 内容区 2×2，720 以下降级。登录后默认落地 `/dashboard`「总览」，导航顺序为总览、告警 Triage、流量、事件、规则、资产、追踪、传感器、设置（2026-12-20 已落地，追踪项随 0009 迁移新增）。
 
 页面：
 
@@ -527,6 +529,7 @@ v1.0 只做 syslog。
 | PCAP | 按流/时间/签名查询、下载、保留状态 |
 | 规则 | 四源状态、更新、diff、历史、回滚、本地覆盖 |
 | 资产 | 资产 CRUD、IP/CIDR、分组、关键级别 |
+| 追踪 | 追踪清单（IP/网段/端口/域名目标、分组、命中筛选与统计窗口 7/14/30、详情抽屉命中样本与被动摘要、导入导出 CSV/JSON，URL 参数 `q/type/group/priority/enabled/match/days/target`；只读角色可查看/导出） |
 | 传感器 | pps、带宽、丢包、EVE 延迟、ClickHouse 队列、磁盘 |
 | 设置 | 采集、PCAP、ClickHouse、syslog、GeoIP、用户、审计 |
 
@@ -684,6 +687,8 @@ v1.0 只做 syslog。
 - `rule_sources`：源、许可、启用状态、更新周期、last_good。
 - `audit_log`：操作人、动作、对象、前后值、时间。
 - `geoip_files`：路径、来源、版本、构建日期、SHA256。
+- `behavior_cooldowns` / `behavior_seen`：行为检测冷却与基线（迁移 0008）。
+- `watchlist_groups` / `watchlist_targets`：追踪清单分组与目标（迁移 0009；`UNIQUE(target_type, value)`、`group_id ON DELETE SET NULL`；SQLite 迁移到 0009，共 20 张业务表）。
 
 ### 7.3 PCAP 文件
 
@@ -709,7 +714,8 @@ v1.0 只做 syslog。
 |---|---|---|
 | GET | `/api/v1/dashboard` | 驾驶舱聚合数据（总览筛选视图与旧筛选链接沿用） |
 | GET | `/api/v1/overview` | 总览聚合数据（只读，`window` 严格枚举 `1h|24h|7d`、精确匹配、重复 400，默认 24h，未知参数忽略；三个固定槽互不驱逐，同 preset 并发共享一次 in-flight 装载，等待+加载受每请求 `query_timeout` 约束，发起请求取消/超时立即清除 in-flight 并 503 唤醒等待者；仅非空成功结果从完成时起缓存 30s，错误/空不持久缓存；401/400/503/500；OpenAPI enum） |
-| GET | `/api/v1/alerts` | 告警列表（扁平行）、筛选（含 `proto`）、分页 |
+| GET | `/api/v1/alerts` | 告警列表（扁平行）、筛选（含 `proto` 与可选 `cidr`）、分页 |
+| GET | `/api/v1/flows` | 流查询（含可选 `cidr`；仅此端点与 `/api/v1/alerts` 支持 `cidr`，裸地址按 /32 或 /128，匹配源或目的且与其他筛选 AND） |
 | GET | `/api/v1/alerts/groups` | 折叠组列表（按传感器/源 IP/目的 IP/目的端口/协议；事件 ×N、告警条数、规则命中、triage 统计；`limit` 1–200，keyset 游标） |
 | GET | `/api/v1/alerts/groups/events` | 指定组键的固定 UTC 60 秒事件列表（组键必填 + 同列表筛选；`limit` 1–100，keyset 游标） |
 | POST | `/api/v1/alerts/groups/state` | 整组/批量组处置（组键 + 当前筛选 scope + 状态/负责人/备注；≤200 组、≤2000 告警，单 SQLite 事务状态+逐条审计，全有或全无） |
@@ -718,7 +724,6 @@ v1.0 只做 syslog。
 | GET | `/api/v1/alerts/{id}/timeline` | 时间线 |
 | POST | `/api/v1/alerts/{id}/state` | 确认/关闭/备注 |
 | POST | `/api/v1/suppressions` | 创建抑制 |
-| GET | `/api/v1/flows` | 流查询 |
 | GET | `/api/v1/events/{type}` | DNS/TLS/HTTP 事件 |
 | GET | `/api/v1/pcap` | PCAP 列表 |
 | GET | `/api/v1/pcap/{flow_id}` | 下载 PCAP |
@@ -735,6 +740,17 @@ v1.0 只做 syslog。
 | GET | `/api/v1/passive/urls` | 被动发现 URL 列表（HTTP Host+URI） |
 | GET | `/api/v1/passive/certificates` | 被动发现证书列表（按指纹聚合） |
 | GET | `/api/v1/passive/services` | 被动发现服务列表（目的端口/协议，单页带截断标记） |
+| GET | `/api/v1/watchlist/targets` | 追踪目标列表（`limit` 1–200 默认 50、keyset `cursor=<micros>:<uuid>`、`q`/`target_type`/`group_id`(含 `ungrouped`)/`enabled`/`priority`/`tag`/`match=any|hit|alerts|traffic|no_traffic|no_hit`/`days` 1–30 默认 7；返回 `items`+`stats`+`stats_status`+`stats_at`；非 any 时扫描候选，所需指标不可用 503） |
+| POST | `/api/v1/watchlist/targets` | 新建追踪目标（201；`AlertWrite`） |
+| PUT | `/api/v1/watchlist/targets/{id}` | 全量替换目标可变字段（类型与值不可改；`AlertWrite`） |
+| DELETE | `/api/v1/watchlist/targets/{id}` | 删除追踪目标（204；`AlertWrite`） |
+| GET | `/api/v1/watchlist/targets/{id}/hits` | 目标命中详情（`days` 1–90 默认 7；`target`/`window`/`stats`/`alerts`/`traffic`，样本 ≤10、`by_status` 5000 采样截断；域名告警 `unsupported`；失败仍 200 且小节 `unavailable`） |
+| GET | `/api/v1/watchlist/groups` | 追踪分组列表（≤100） |
+| POST | `/api/v1/watchlist/groups` | 新建分组（201；`AlertWrite`） |
+| PUT | `/api/v1/watchlist/groups/{id}` | 修改分组（`AlertWrite`） |
+| DELETE | `/api/v1/watchlist/groups/{id}` | 删除分组（204，目标变为未分组；`AlertWrite`） |
+| GET | `/api/v1/watchlist/export` | 导出目标（`format=csv|json`，同列表 SQL 筛选，最多 1000 条，超限截断并记日志） |
+| POST | `/api/v1/watchlist/import` | 导入目标（`format=csv|json`、`content` ≤256 KiB、≤500 行、`dry_run`；重复跳过计入 `skipped` 并在 `issues` 带错误码；单事务写入；`AlertWrite`） |
 | GET | `/api/v1/sensor` | 传感器健康 |
 | GET | `/api/v1/settings` | 读取配置 |
 | PUT | `/api/v1/settings` | 提交配置 |
@@ -763,6 +779,8 @@ v1.0 只做 syslog。
 
 按 300 Mbps 估算，300 GB 盘可以支撑；超过 300 Mbps 或要保留 30 天原始 flow，需要升到更高规格（如 16C/32G，或按瓶颈分别扩 CPU / 内存）或拆 ClickHouse。
 
+追踪清单不新增持久化聚合容量（仅 SQLite 目标/分组，最多 1000 行），但实时聚合查询会占用 ClickHouse 查询资源：受请求时间窗（列表 ≤30 天/详情 ≤90 天）、固定 `LIMIT`、共享 `SETTINGS max_execution_time<=8`/`max_threads=2`/`max_result_rows=10000`、请求级总预算、并发信号量 ≤4 与分块上限（ip/port 200、cidr/domain 64）约束；大窗口/多目标/高并发下可能变慢或返回 `stats_status` 降级/503，建议默认 7 天窗口。
+
 ### 8.3 升级信号
 
 - `kernel_drops` 持续大于 0。
@@ -785,6 +803,7 @@ v1.0 只做 syslog。
 - abuse.ch 为 CC0-1.0。
 - GeoIP 数据库按来源许可使用；GeoLite2 需账号，DB-IP Lite 需署名。
 - Sentinel 自身许可证待定，默认建议 Apache-2.0。
+- 追踪清单权限：读（列表/命中详情/分组/导出）对所有已认证角色开放（`read` scope token 按 `viewer`）；写（新建/编辑/删除目标、分组管理与导入）按 `AlertWrite` 仅 `analyst`/`admin`，cookie 写请求校验 CSRF；写操作记 `watchlist.*` 审计（best-effort，details 2048 字节截断）。
 
 ---
 
@@ -792,9 +811,9 @@ v1.0 只做 syslog。
 
 | 层 | 内容 |
 |---|---|
-| 单元测试 | Rust 解析、归一化、规则编译、资产匹配、配置校验；前端工具函数 |
-| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送、行为检测四类模型（真实 ClickHouse ignored 用例覆盖契约/冷却/基线/字段边界）、被动发现只读聚合/画像与限制 |
-| 端到端 | 登录、告警查询、详情、triage、配置 apply、回滚、行为检测告警列表/证据区/设置页行为检测分组及截图、被动发现五类列表/主机画像抽屉/告警详情 IP 画像跳转 |
+| 单元测试 | Rust 解析、归一化、规则编译、资产匹配、配置校验、追踪清单校验/CSV-JSON 交换/导入计划与分块 SQL；前端工具函数（含追踪清单筛选/表单/错误映射/快捷链接） |
+| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送、行为检测四类模型（真实 ClickHouse ignored 用例覆盖契约/冷却/基线/字段边界）、被动发现只读聚合/画像与限制、追踪清单 CRUD/分组/导入导出/RBAC/审计 + 隔离 ClickHouse ignored 用例（`tests/watchlist.rs`、`tests/watchlist_clickhouse.rs` 覆盖降级、CIDR 过滤、match/hits 与性能边界） |
+| 端到端 | 登录、告警查询、详情、triage、配置 apply、回滚、行为检测告警列表/证据区/设置页行为检测分组及截图、被动发现五类列表/主机画像抽屉/告警详情 IP 画像跳转、追踪清单（列表/筛选/新建/抽屉/导入导出/只读角色与 `alerts`/`flows` cidr 跳转） |
 | PCAP 回放 | 固定 fixture，验证告警、事件类型、PCAP 提取 |
 | 性能测试 | 300 Mbps 回放、1 小时稳定性、查询 P95 |
 | 故障注入 | 杀 Suricata、停 ClickHouse、磁盘 85%、坏规则、SPAN 单方向 |

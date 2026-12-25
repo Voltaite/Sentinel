@@ -539,6 +539,13 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/passive/certificates", &["get"]),
     ("/api/v1/passive/services", &["get"]),
     ("/api/v1/audit", &["get"]),
+    ("/api/v1/watchlist/targets", &["get", "post"]),
+    ("/api/v1/watchlist/targets/{id}", &["put", "delete"]),
+    ("/api/v1/watchlist/targets/{id}/hits", &["get"]),
+    ("/api/v1/watchlist/groups", &["get", "post"]),
+    ("/api/v1/watchlist/groups/{id}", &["put", "delete"]),
+    ("/api/v1/watchlist/export", &["get"]),
+    ("/api/v1/watchlist/import", &["post"]),
     ("/api/v1/settings", &["get", "patch", "put"]),
     ("/api/v1/settings/apply", &["post"]),
     ("/api/v1/settings/export", &["get"]),
@@ -588,6 +595,22 @@ fn openapi_methods_match_the_router_table() {
     // The two methods that used to be missing from the contract.
     assert!(documented["/api/v1/alerts/{alert_id}/state"].contains("post"));
     assert!(documented["/api/v1/assets/{id}"].contains("patch"));
+}
+
+#[test]
+fn openapi_watchlist_export_declares_csv_and_json_media_types() {
+    let doc = serde_json::to_value(sentinel::api::openapi_document()).unwrap();
+    let export = &doc["paths"]["/api/v1/watchlist/export"]["get"]["responses"]["200"];
+    let content = export["content"].as_object().expect("response content");
+    assert!(content.contains_key("text/csv"), "{export}");
+    assert!(content.contains_key("application/json"), "{export}");
+    assert!(
+        !content.contains_key("text/plain"),
+        "export must not advertise text/plain: {export}"
+    );
+    let description = export["description"].as_str().unwrap_or_default();
+    assert!(description.contains("text/csv"), "{description}");
+    assert!(description.contains("application/json"), "{description}");
 }
 
 #[test]

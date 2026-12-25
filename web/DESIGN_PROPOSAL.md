@@ -229,7 +229,7 @@
 
 - 顶栏高 52px，白底，`border-b border-line`，去掉 `backdrop-blur`（非必须）；Logo 保持；统一检索框高 32px、`bg-sunken border-line rounded-[4px]`，focus 变白底 + primary 边框，宽度 `lg:max-w-md`。
 - 右侧用户区：角色徽标 12px 浅底，退出用幽灵按钮。
-- 侧栏宽 176px / xl 192px，白底，`border-r border-line`；项高 32px、13px `ink-2`；激活项 `bg-primary-tint text-primary font-medium` + 左侧 2px primary 竖条（用 `box-shadow: inset 2px 0 0 var(--color-primary)`）；hover `bg-sunken`。8 项保持平铺，不加分组和图标。
+- 侧栏宽 176px / xl 192px，白底，`border-r border-line`；项高 32px、13px `ink-2`；激活项 `bg-primary-tint text-primary font-medium` + 左侧 2px primary 竖条（用 `box-shadow: inset 2px 0 0 var(--color-primary)`）；hover `bg-sunken`。导航项保持平铺，不加分组和图标（设计期 8 项；2026-12-24 追踪清单切片后为 9 项，含「追踪」`/tracking`）。
 - 小屏横向导航：32px 高 chip，激活 primary-tint；保持两套 nav 共用 `aria-label="主导航"`（`flows.ts:25-31` 靠 `:visible` 区分）。
 - 页脚许可声明降到 11px `ink-4`，单行居中/换行，文案不动。
 - 登录页：居中卡片 360px，`bg-surface border border-line rounded-[6px]`，无阴影；输入高 36px；主按钮全宽 36px；`#username` `#password` 与"登录"按钮不动。
@@ -324,7 +324,7 @@
 ### 7.1 要动的文件
 
 - 全局：`web/src/app.css`（token + 语义类 + focus/reduced-motion）、`web/src/app.html`（body 背景类换 token）、`web/src/lib/components/AppShell.svelte`。
-- 页面：`web/src/routes/login/+page.svelte`、`alerts/+page.svelte`、`dashboard/+page.svelte`、`flows/+page.svelte`、`events/+page.svelte`、`rules/+page.svelte`、`assets/+page.svelte`、`sensor/+page.svelte`、`settings/+page.svelte`（以及 `+/layout.svelte` 居中占位屏的配色）。
+- 页面：`web/src/routes/login/+page.svelte`、`alerts/+page.svelte`、`dashboard/+page.svelte`、`flows/+page.svelte`、`events/+page.svelte`、`rules/+page.svelte`、`assets/+page.svelte`、`tracking/+page.svelte`（2026-12-24 新增）、`sensor/+page.svelte`、`settings/+page.svelte`（以及 `+/layout.svelte` 居中占位屏的配色）。
 - 组件：`web/src/lib/components/alerts/*`、`dashboard/*`、`assets/*`、`rules/*`、`settings/*`、`sensor/SensorStat.svelte`。
 - 颜色映射：`web/src/lib/alerts/format.ts`、`alerts/chart.ts`、`dashboard/format.ts`、`dashboard/charts.ts`、`assets/model.ts`、`rules/format.ts`（或 `effectiveness` 相关）、`settings/format.ts`、`settings/users.ts`、`sensor/format.ts`，以及各 `className` 辅助函数。
 - 测试同步：`web/src/lib/alerts/chart.test.ts:37`、`web/src/lib/dashboard/format.test.ts:54-57`、`web/src/lib/rules/effectiveness.test.ts:65`（断言 `'slate'`）。

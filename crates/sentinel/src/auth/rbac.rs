@@ -4,11 +4,11 @@
 //! token first, then the session cookie), inserts a [`Principal`] into the
 //! request extensions, and then checks the required permission:
 //!
-//! | role     | read | alert state / suppressions | everything else |
-//! |----------|------|-----------------------------|-----------------|
-//! | `viewer` | yes  | no                          | no              |
-//! | `analyst`| yes  | yes                         | no              |
-//! | `admin`  | yes  | yes                         | yes             |
+//! | role     | read | alert state / suppressions / watchlist writes | everything else |
+//! |----------|------|-----------------------------------------------|-----------------|
+//! | `viewer` | yes  | no                                            | no              |
+//! | `analyst`| yes  | yes                                           | no              |
+//! | `admin`  | yes  | yes                                           | yes             |
 //!
 //! `/audit*`, `/settings*`, `/users*`, `/system/operations*` and
 //! `/system/ntp/*` (including `GET /system/ntp/status`) are admin-only for
@@ -65,8 +65,9 @@ pub fn is_public(method: &Method, path: &str) -> bool {
 
 /// Classify an operation by method and path.
 ///
-/// Alert triage and suppression writes are the only non-GET operations
-/// `analyst` may perform; logout is available to every authenticated role.
+/// Alert triage, suppression and watchlist writes are the only non-GET
+/// operations `analyst` may perform; logout is available to every
+/// authenticated role.
 #[must_use]
 pub fn required_permission(method: &Method, path: &str) -> Permission {
     // Audit and settings are admin-only for reads too, matching the OpenAPI
@@ -95,7 +96,10 @@ pub fn required_permission(method: &Method, path: &str) -> Permission {
     if path == "/api/v1/auth/logout" {
         return Permission::Read;
     }
-    if path.starts_with("/api/v1/alerts") || path.starts_with("/api/v1/suppressions") {
+    if path.starts_with("/api/v1/alerts")
+        || path.starts_with("/api/v1/suppressions")
+        || path.starts_with("/api/v1/watchlist")
+    {
         return Permission::AlertWrite;
     }
     Permission::Admin
@@ -384,6 +388,34 @@ mod tests {
             required_permission(&Method::POST, "/api/v1/suppressions"),
             Permission::AlertWrite
         );
+        // Watchlist reads follow Read; writes are analyst+ like suppressions.
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/watchlist/targets"),
+            Permission::Read
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/watchlist/groups"),
+            Permission::Read
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/watchlist/export"),
+            Permission::Read
+        );
+        for (method, path) in [
+            (Method::POST, "/api/v1/watchlist/targets"),
+            (Method::PUT, "/api/v1/watchlist/targets/t-1"),
+            (Method::DELETE, "/api/v1/watchlist/targets/t-1"),
+            (Method::POST, "/api/v1/watchlist/groups"),
+            (Method::PUT, "/api/v1/watchlist/groups/g-1"),
+            (Method::DELETE, "/api/v1/watchlist/groups/g-1"),
+            (Method::POST, "/api/v1/watchlist/import"),
+        ] {
+            assert_eq!(
+                required_permission(&method, path),
+                Permission::AlertWrite,
+                "{method} {path} must not fall through to Admin"
+            );
+        }
         assert_eq!(
             required_permission(&Method::POST, "/api/v1/auth/tokens"),
             Permission::Admin
@@ -464,6 +496,11 @@ mod tests {
         let writable = principal(Role::Analyst, Some(Scope::Write));
         assert!(permits(&writable, Permission::AlertWrite));
         assert!(!permits(&writable, Permission::Admin));
+
+        let watchlist_write = required_permission(&Method::POST, "/api/v1/watchlist/import");
+        assert_eq!(watchlist_write, Permission::AlertWrite);
+        assert!(permits(&principal(Role::Analyst, None), watchlist_write));
+        assert!(!permits(&capped, watchlist_write));
     }
 
     #[test]

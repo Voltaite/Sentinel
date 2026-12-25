@@ -72,7 +72,8 @@ describe('alert filter URL serialization', () => {
 			'q=ssh&from=2026-12-16T00:00:00Z&to=2026-12-16T12:00:00Z&sensor_id=sensor-a' +
 				'&signature_id=2001,2002&severity=3,1,1&event_type=scan_probe,brute_force&asset=web-1' +
 				'&asset_name=web%2Cdb' +
-				'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3A0DB8%3A%3A1&dst_port=0443' +
+				'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3A0DB8%3A%3A1' +
+				'&cidr=10.1.2.3%2F16&dst_port=0443' +
 				'&proto=TCP&asset_group=core'
 		);
 		expect(filters).toEqual({
@@ -87,6 +88,7 @@ describe('alert filter URL serialization', () => {
 			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
+			cidr: '10.1.0.0/16',
 			dst_port: '443',
 			proto: 'TCP',
 			asset_group: 'core',
@@ -116,6 +118,7 @@ describe('alert filter URL serialization', () => {
 			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
+			cidr: '10.1.0.0/16',
 			dst_port: '443',
 			proto: 'TCP',
 			asset_group: 'core',
@@ -135,6 +138,7 @@ describe('alert filter URL serialization', () => {
 			asset_name: ' web,db ',
 			src_ip: ' ::ffff:10.0.0.5 ',
 			dst_ip: '2001:0DB8::1',
+			cidr: ' 10.1.2.3/16 ',
 			dst_port: '0443',
 			proto: ' TCP ',
 			asset_group: ' core '
@@ -146,6 +150,7 @@ describe('alert filter URL serialization', () => {
 			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::1',
+			cidr: '10.1.0.0/16',
 			dst_port: '443',
 			proto: 'TCP',
 			asset_group: 'core'
@@ -225,11 +230,25 @@ describe('alert filter validation', () => {
 				asset: 'web-1,db-1',
 				src_ip: '10.0.0.5',
 				dst_ip: '2001:db8::1',
+				cidr: '10.1.0.0/16',
 				dst_port: '443',
 				proto: 'TCP',
 				asset_group: 'core'
 			})
 		).toBeNull();
+	});
+
+	it('validates the optional cidr filter like the backend', () => {
+		expect(validateAlertFilters({ ...emptyAlertFilters(), cidr: '10.1.0.0/16' })).toBeNull();
+		expect(validateAlertFilters({ ...emptyAlertFilters(), cidr: '2001:db8::/32' })).toBeNull();
+		// Bare IPs are accepted as host prefixes.
+		expect(validateAlertFilters({ ...emptyAlertFilters(), cidr: '10.0.0.5' })).toBeNull();
+		for (const bad of ['not-a-cidr', '10.0.0.0/33', '0.0.0.0/0', '::/0']) {
+			expect(validateAlertFilters({ ...emptyAlertFilters(), cidr: bad }), bad).toContain('CIDR');
+		}
+		expect(validateAlertQueryString('cidr=')).toBe('CIDR 不能为空');
+		expect(validateAlertQueryString('cidr=bogus')).toContain('CIDR');
+		expect(validateAlertQueryString('cidr=10.1.0.0/16')).toBeNull();
 	});
 
 	it('validates the bounded exact proto filter', () => {
@@ -428,6 +447,13 @@ describe('SSE alert filtering', () => {
 		).toBe(true);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), src_ip: '10.0.0.6' })).toBe(false);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), dst_ip: '192.168.1.11' })).toBe(
+			false
+		);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), cidr: '10.0.0.0/8' })).toBe(true);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), cidr: '192.168.0.0/16' })).toBe(
+			true
+		);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), cidr: '172.16.0.0/12' })).toBe(
 			false
 		);
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), dst_port: '80' })).toBe(false);

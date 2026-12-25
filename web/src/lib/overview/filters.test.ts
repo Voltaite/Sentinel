@@ -15,6 +15,7 @@ function sampleFilters(): AlertFilters {
 		signature_id: '2001',
 		src_ip: '10.0.0.5',
 		dst_ip: '10.0.0.10',
+		cidr: '10.1.0.0/16',
 		dst_port: '443',
 		proto: 'TCP',
 		asset_group: 'dmz',
@@ -36,6 +37,7 @@ describe('describeAlertFilterChips', () => {
 			'规则编号',
 			'来源 IP',
 			'目标 IP',
+			'CIDR 网段',
 			'目的端口',
 			'协议',
 			'资产组',
@@ -48,6 +50,7 @@ describe('describeAlertFilterChips', () => {
 		expect(byKey.severity).toBe('严重、中');
 		expect(byKey.event_type).toBe('扫描探测、暴力破解');
 		expect(byKey.src_ip).toBe('10.0.0.5');
+		expect(byKey.cidr).toBe('10.1.0.0/16');
 		expect(byKey.dst_port).toBe('443');
 		expect(byKey.proto).toBe('TCP');
 		expect(byKey.status).toBe('已确认');

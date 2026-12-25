@@ -286,9 +286,44 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
   14 天、dns/tls/http 90 天）。列表窗口 ≤30 天、画像 ≤90 天；首末见只反映所选窗口
   及原始保留期内观测到的数据。
 
+#### 追踪清单（watchlist）—— 已实现
+
+- 控制面：SQLite 迁移 `0009_watchlist.sql` 新增 `watchlist_groups` 与
+  `watchlist_targets`（`UNIQUE(target_type, value)`，`group_id` 外键
+  `ON DELETE SET NULL`；类型 `ip|cidr|port|domain`、关注级别四档、标签 JSON、
+  启用状态、创建人/时间）。上限目标 1000、分组 100，创建与导入在 `BEGIN IMMEDIATE`
+  事务内检查；不新增 ClickHouse 表或迁移。
+- 后端：`crates/sentinel/src/api/watchlist.rs`（`/api/v1/watchlist/targets`、
+  `/targets/{id}`、`/targets/{id}/hits`、`/groups`、`/groups/{id}`、`/export`、
+  `/import`）与 `crates/sentinel/src/watchlist/{mod,stats}.rs`（校验、CSV/JSON
+  交换、纯导入计划与 ClickHouse 命中聚合）。读接口对所有已认证角色开放，写接口
+  使用 `AlertWrite`（`analyst`/`admin`），CSRF 沿用；审计动作
+  `watchlist.{target,group}.{create,update,delete}` 与 `watchlist.target.import`。
+- 查询分工：SQLite 保存目标/分组与列表筛选分页（`updated_at DESC, id DESC`，
+  keyset `cursor=<micros>:<uuid>`，`limit` 1–200）；ClickHouse 只读实时聚合命中
+  统计与详情样本，不写回、不缓存。
+  - 口径：ip = `alerts`/`flows` 源或目的等值（同一行两端只计一次）；cidr = 源/
+    目的落入区间（重叠网段各自计数）；port = 目的端口（`dest_port`）；domain =
+    `dns.query`/`tls.sni`/`http.hostname` 自身或子域名（`lowerUTF8 = d OR
+    endsWith(lowerUTF8, '.'||d)`），流量为 dns+tls+http 合计，告警无域名字段因此
+    `alerts_status=unsupported`；窗口 `[now-days, now]`，列表 `days` 1..30（默认 7）、
+    详情 1..90（默认 7）。
+  - 保护：每条查询带时间窗与固定 `LIMIT`（最近样本 `LIMIT 11` 判截断、处置状态
+    采样 `LIMIT 5001` 取最新 5000 个 `alert_id`），共享 `SETTINGS
+    max_execution_time<=8`、`max_threads=2`、`max_result_rows=10000`；请求级总预算
+    = `storage.clickhouse.operation_timeout_ms`，并发信号量最多 4 条查询在途；
+    分块上限 ip/port 200、cidr/domain 64；CIDR 预先按数值区间预过滤，域名/网段
+    依赖 `toDate(ts)` 分区裁剪。无聚合表/物化视图/后台刷新，大窗口或多目标时成本
+    上升。
+  - 降级：列表 ClickHouse 失败返回 200 + `stats_status=partial|unavailable`；
+    `match` 非 `any` 时所需指标不可用返回 503 `unavailable`；hits 失败仍 200 且
+    对应小节（告警/流量独立）`status=unavailable`；域名告警小节 `unsupported`。
+    保留期：alerts 180 天、flows 14 天、dns/tls/http 90 天（超过保留期的数据不可查）。
+    限制见 `docs/KNOWN_ISSUES.md` §4.13。
+
 ### 3.5 存储层 —— 已实现
 
-**分工**：ClickHouse 是事件面的唯一事实源，SQLite 是控制面的唯一事实源；不引入第二数据库，也不复制「独立探针 + 分析节点文档库 + 中心关系库」的多库形态。被动资产测绘不新增表或迁移，也不持久化聚合结果：查询时只读聚合既有事件表与 SQLite `assets`/`alert_state`，手工资产独立关联。
+**分工**：ClickHouse 是事件面的唯一事实源，SQLite 是控制面的唯一事实源；不引入第二数据库，也不复制「独立探针 + 分析节点文档库 + 中心关系库」的多库形态。被动资产测绘不新增表或迁移，也不持久化聚合结果：查询时只读聚合既有事件表与 SQLite `assets`/`alert_state`，手工资产独立关联。追踪清单的目标/分组作为控制面数据保存在 SQLite（迁移 0009 的 `watchlist_groups`/`watchlist_targets`），命中统计只在查询时实时聚合 ClickHouse，不新增 ClickHouse 表/迁移或聚合缓存。
 
 #### ClickHouse（事件面）
 
@@ -298,8 +333,8 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 #### SQLite（控制面）
 
-- 默认路径 `/var/lib/sentinel/sentinel.db`；迁移内嵌于二进制，位于 `crates/sentinel/migrations/sqlite/`（`0001`–`0007`，由 sqlx `_sqlx_migrations` 跟踪）。
-- 表包括：`users`、`sessions`、`api_tokens`、`config_versions`、`settings_desired`、`assets`、`asset_networks`、`alert_state`、`suppressions`、`event_type_map`、`rule_sids`、`signature_labels`、`signature_label_meta`、`audit_log`、`geoip_files`。
+- 默认路径 `/var/lib/sentinel/sentinel.db`；迁移内嵌于二进制，位于 `crates/sentinel/migrations/sqlite/`（`0001`–`0009`，由 sqlx `_sqlx_migrations` 跟踪；当前共 20 张业务表）。
+- 表包括：`users`、`sessions`、`api_tokens`、`config_versions`、`settings_desired`、`assets`、`asset_networks`、`alert_state`、`suppressions`、`event_type_map`、`rule_sids`、`signature_labels`、`signature_label_meta`、`audit_log`、`geoip_files`、`behavior_cooldowns`、`behavior_seen`、`watchlist_groups`、`watchlist_targets`，以及早期迁移保留的兼容表 `rule_sources`（20 张业务表，含 0008 行为检测 2 表与 0009 追踪清单 2 表）。
 - 早期迁移里保留的 `rule_sources` 表定义仅作兼容，运行时规则源快照实际在 ClickHouse `rule_sources`，不要据此误判数据位置。
 
 #### 文件系统
@@ -404,13 +439,14 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - `/events` 事件（DNS/TLS/HTTP）
 - `/rules` 规则管理（概览与更新、有效性、版本历史）
 - `/assets` 资产管理（「手工资产」与「被动发现」两个标签页；被动发现含五类列表与主机画像抽屉）
+- `/tracking` 追踪清单（目标/分组管理、命中筛选与统计、导入导出、详情抽屉与被动摘要）
 - `/sensor` 传感器状态
 - `/settings` 系统设置（6 个标签）
 - `/screen` 安全态势大屏
 - `/about` 关于与许可
 - `/login` 登录
 
-主导航 8 项：总览、告警处置、流量、事件、规则、资产、传感器、设置。
+主导航 9 项：总览、告警处置、流量、事件、规则、资产、追踪、传感器、设置。
 
 界面与 CLI 的人类可读时间统一北京时间（UTC+8，固定 `Asia/Shanghai`，格式 `YYYY-MM-DD HH:mm:ss`）；API / JSON / URL 使用 UTC RFC 3339。客户端界面文案使用功能化中文名，不向用户展示上游规则源品牌名；`/about` 与页脚展示许可署名。
 
@@ -419,11 +455,11 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - REST API 前缀 `/api/v1`。
 - SSE：`GET /api/v1/stream/alerts`（`text/event-stream`，事件 `alert` / `lag`，支持 `Last-Event-ID`）；当前实现每 2 秒轮询 ClickHouse 并扇出，代码注释预留后续改为 writer 钩子。
 - OpenAPI 由 utoipa 生成，仓库契约 `docs/openapi.json`（`sentinel openapi --output docs/openapi.json`）；前端类型 `web/src/lib/api/schema.ts` 由 `pnpm -C web gen:api` 从 openapi.json 生成；`scripts/openapi-check.sh` 校验两者一致。
-- 主要资源：alerts、flows、events/{event_type}、dashboard、overview、rules、assets、passive（hosts/profile/domains/urls/certificates/services）、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。
+- 主要资源：alerts（列表支持可选 `cidr` 筛选）、flows（列表支持可选 `cidr` 筛选）、events/{event_type}、dashboard、overview、rules、assets、passive（hosts/profile/domains/urls/certificates/services）、watchlist（targets/targets/{id}/hits/groups/export/import）、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。`cidr` 参数仅 `/api/v1/alerts` 与 `/api/v1/flows` 列表端点支持（`/alerts/timeseries`、`/alerts/groups`、`/dashboard` 不接受）。
 
 #### 认证、授权与安全
 
-- RBAC 角色 `viewer < analyst < admin`：viewer 只读；analyst 可改告警状态、批量状态与抑制规则；admin 可做其余操作，包括用户、设置、审计、系统操作与 NTP。`/api/v1/audit*`、`/settings*`、`/users*`、`/system/operations*`、`/system/ntp/*` 仅 admin。
+- RBAC 角色 `viewer < analyst < admin`：viewer 只读（追踪清单可查看/筛选/导出）；analyst 可改告警状态、批量状态与抑制规则，并可按 `AlertWrite` 写追踪清单（目标/分组/导入）；admin 可做其余操作，包括用户、设置、审计、系统操作与 NTP。`/api/v1/audit*`、`/settings*`、`/users*`、`/system/operations*`、`/system/ntp/*` 仅 admin。
 - API token：Bearer 前缀 `snl_...`，带 `read` / `write` scope；read 令牌权限上限为 viewer；只存哈希，支持过期。
 - 密码使用 Argon2id 哈希。
 - 会话只存哈希，使用 HttpOnly、SameSite=Lax cookie（Secure 可配）；Cookie 认证的非 GET 请求需 `X-CSRF-Token`（由 session secret 派生，Bearer 认证豁免）；登录按 `(username, client_ip)` 限流；仅 `trusted_proxies` 中的代理才信任 `X-Forwarded-For`。
@@ -543,6 +579,34 @@ WebUI /assets「被动发现」标签页（五类列表、主机画像抽屉、�
   city 只在被动画像响应中返回，不落告警表；GeoIP 目录较大时会延迟启动（在监听前
   加载完成）。
 
+### 4.7 追踪清单（SQLite 控制面 + ClickHouse 只读命中聚合）
+
+```
+SQLite watchlist_groups / watchlist_targets（迁移 0009，人工维护，上限 1000/100）
+   │  GET /api/v1/watchlist/targets（筛选/keyset 分页）、POST/PUT/DELETE、groups、import/export
+   ▼
+/api/v1/watchlist/* ──► 请求级总预算 + 并发信号量 ≤4 + 分块（ip/port 200、cidr/domain 64）
+   │                       每条 ClickHouse 查询带 [now-days, now]、LIMIT、
+   │                       SETTINGS max_execution_time<=8 / max_threads=2 / max_result_rows=10000
+   ▼
+ClickHouse 实时只读聚合（alerts/flows/dns/tls/http；无新表/迁移/缓存/后台刷新）
+   ├─ 列表：返回 items + stats_status(ok|partial|unavailable) + stats_at；
+   │        match 非 any 扫描候选，所需指标不可用 → 503 unavailable
+   ├─ 详情 /hits?days=1..90：target/window/stats/alerts/traffic；失败仍 200，
+   │        对应小节 unavailable；域名告警 unsupported；样本 ≤10、by_status 采样 5000
+   └─ 保留期：alerts 180d、flows 14d、dns/tls/http 90d（超期不可查）
+   ▼
+WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/enabled/match/days/target）
+   ├─ 列表/卡片、新建编辑删除、分组管理、导入导出（CSV/JSON，256KiB/500 行/1000 上限）
+   └─ 详情抽屉：命中概览、告警/流量样本、被动主机/域名摘要、快捷链接（/alerts?cidr=、
+      /flows?ip=|cidr=、/events?type=dns&domain=、/assets?view=passive...）
+```
+
+- 写操作走 `AlertWrite`（analyst/admin），读（含 hits/groups/export）对所有已认证角色
+  开放；`watchlist.target.*`/`watchlist.group.*` 审计走既有 best-effort（details 2048
+  截断）。域名目标不关联告警（告警表无域名字段）；`flows` 只保留 14 天，长窗口流量
+  统计缺失属预期；查询失败只降级受影响指标/小节，不回写 ClickHouse。
+
 ## 5. 部署形态与规格
 
 ### 5.1 当前部署形态
@@ -575,6 +639,7 @@ WebUI /assets「被动发现」标签页（五类列表、主机画像抽屉、�
 |---|---|
 | ClickHouse 各事件表 | 按 3.4 节 TTL（alerts 180d、flows 14d、dns/tls/http/pcap/flows_1m 90d、sensor_stats 7d、rule_updates 180d、rule_sources 无 TTL） |
 | 被动资产测绘 | 不新增表、迁移或持久化聚合；查询时实时聚合，受上表原始 TTL 约束；列表窗口 ≤30 天、画像窗口 ≤90 天（默认 7 天）；每请求受执行时间/线程/结果行数与画像并发 ≤4 保护，超时/不可用映射 503 |
+| 追踪清单 | SQLite 0009 新增 2 张表（`watchlist_groups`/`watchlist_targets`，目标上限 1000、分组 100）；不新增 ClickHouse 表；命中统计查询时实时聚合，受原始 TTL 约束；列表窗口 ≤30 天、详情窗口 ≤90 天（默认 7 天）；每请求受执行时间/线程/结果行数、总预算与并发 ≤4 保护；查询失败按指标/小节降级 |
 | 规则版本 | 最近 `rules.max_versions` 默认 5 个 |
 | PCAP flows | 90 天 / 100 GiB / 磁盘 80% 水位 |
 | PCAP ring（Suricata 自身） | `max-files` 是每 worker 上限：代码默认 2 worker × 32 文件 × 128 MiB = 8 GiB；8 核部署推荐 4 worker × 16 文件 × 128 MiB = 8 GiB，两者都与 `pcap.ring_budget_bytes` 默认 8 GiB 一致 |
@@ -590,6 +655,7 @@ WebUI /assets「被动发现」标签页（五类列表、主机画像抽屉、�
 - Sentinel：`MemoryMax=2G`、`CPUWeight=100`、`LimitNOFILE=65536`。
 - OS/内核/dockerd/containerd/journald/SSH + 页缓存：共享剩余约 1.6 GiB（硬上限合计 14 GiB，16 GB 物理内存约 15.6 GiB 可用）。
 - GeoIP：`serve` 启动时在监听前加载一次单个共享 `GeoIpStore`（`ArcSwap`），consumer、行为检测与被动资产画像 API 共用同一实例，避免重复读取与重复内存；`geoip reload` 与 15 秒后台文件变化检测仍对共享库生效。GeoIP 目录较大（城市库/ASN 库）时启动会稍慢，属于已知的启动延迟。
+- 追踪清单：请求级 ClickHouse 总预算取 `storage.clickhouse.operation_timeout_ms`，每条查询共享 `max_execution_time<=8`/`max_threads=2`/`max_result_rows=10000`，单请求最多 4 条查询并发在途；分块上限 ip/port 200、cidr/domain 64 以控制 IN/聚合规模；无后台刷新/缓存，高并发或大窗口下可能变慢/降级。
 
 ## 6. 演进路径与扩展点
 
@@ -617,7 +683,7 @@ WebUI /assets「被动发现」标签页（五类列表、主机画像抽屉、�
 | 大屏时钟与总览控件细节 | 已实现 | 北京时间时钟两行结构化、总览时间窗选中边框与刷新宽度稳定、总览「大屏展示」入口/时间窗口/自动 60s（#36） |
 | 行为分析引擎 | 已实现 | `sentinel serve` 周期任务（默认关闭，需重启生效）；周期信标/DNS 隧道/疑似挖矿/内网发现与扫描四类模型，固定 SID 9100001–9100006、`flow_id=0`、SQLite 冷却与基线；限制见 `docs/KNOWN_ISSUES.md` §4.11 |
 | 被动资产测绘（主机/域名/URL/证书/服务与主机画像） | 已实现 | `/api/v1/passive/*` 查询时只读聚合，不新增表/迁移、不写 `assets`；前端 `/assets` 被动发现标签页与主机画像抽屉；限制见 `docs/KNOWN_ISSUES.md` §4.12 |
-| 被动资产追踪清单 | 待定 | 仅登记方向，尚未决定是否做、如何做；当前不做自动发现/主动扫描 |
+| 追踪清单（watchlist） | 已实现 | SQLite 0009 两表维护目标/分组；ClickHouse 实时聚合命中统计与详情样本（无缓存/无后台刷新）；`/api/v1/watchlist/*` 读写按 `AlertWrite`，前端 `/tracking`（导航 9 项中第 7 项）；域名不关联告警、flows 保留 14 天等限制见 `docs/KNOWN_ISSUES.md` §4.13；仍不做自动发现/主动扫描 |
 | 威胁情报查询/匹配 | 待定 | 当前仅规则源与中文标签 |
 | 文件提取 | 待定 | 当前不做 |
 | 多传感器中心化管理 | 待定（PLAN §16） | 见 6.3 节方向说明，协议选型仍待评估 |
@@ -630,6 +696,7 @@ WebUI /assets「被动发现」标签页（五类列表、主机画像抽屉、�
 
 ### 6.2 近期演进点说明
 
+- **追踪清单（已实现）**：SQLite 迁移 0009 新增 `watchlist_groups`/`watchlist_targets` 维护 IP/网段/端口/域名关注目标与分组（上限 1000 目标/100 分组，创建与导入事务内检查）；后端 `crates/sentinel/src/api/watchlist.rs` 提供 `/api/v1/watchlist/*` 列表/增删改/命中详情/分组/导入导出，读对所有已认证角色开放、写使用 `AlertWrite`（analyst/admin）并写 `watchlist.*` 审计；命中统计由 `crates/sentinel/src/watchlist/stats.rs` 在查询时只读聚合 ClickHouse（无缓存/无后台刷新，带时间窗、LIMIT、共享查询设置、请求总预算、并发 ≤4 与分块上限；列表/详情指标不可用按 `stats_status`/小节降级，match 筛选所需指标不可用返回 503），域名目标不关联告警（`unsupported`），flows 14 天保留期限制长窗口统计；前端 `/tracking` 为导航第 7 项（共 9 项），支持 URL 参数 `q/type/group/priority/enabled/match/days/target`、命中筛选、窗口 7/14/30（详情 7/14/30/90）、列表/卡片、新建编辑删除、分组管理、导入导出（dry-run/校验报告/CSV/JSON）、详情抽屉（被动摘要与快捷链接）与只读角色横幅。`/api/v1/alerts` 与 `/api/v1/flows` 新增可选 `cidr` 筛选（仅此两端点，裸地址按 /32 或 /128，AND 语义），前端两页显示可清除 chip。限制与文档见 `docs/KNOWN_ISSUES.md` §4.13、`docs/USER.md` §5A、`docs/ADMIN.md` §2.10。
 - **告警聚合（已实现）**：在告警查询/展示层实现固定 UTC 60 秒事件桶与折叠组、两级展开和组处置；保留 ClickHouse writer 的 `alert_id` 幂等去重与只读关联查询作为不同机制，不修改原始告警行。
 - **行为分析引擎（已实现）**：在 `sentinel serve` 内可选运行周期统计检测（周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机/新服务发现与端口/主机扫描），读取 `flows`/`dns`/`tls`/`http` 原始表并产生 `rule_source=behavior` 告警；默认关闭，全部 `behavior.*` 配置修改重启生效。查询上限、启发式误报、首轮基线、状态表逐条 upsert 与大流量长尾限制见 `docs/KNOWN_ISSUES.md` §4.11；`flows_1m` 仍为后续预聚合优化位（当前无写入方/物化视图），`anomaly` EVE 可解析计数但不落库。
 - **被动资产测绘（已实现）**：在既有事件表上提供查询时只读聚合与主机画像（6 个 `/api/v1/passive/*` 端点），前端 `/assets` 新增「被动发现」标签页与主机画像抽屉、告警详情地理信息区可跳转 IP 画像；不新增表/迁移、探针或主动扫描，不自动注册手工资产。GeoIP 使用单一共享 `GeoIpStore`（启动监听前加载一次），city 只在画像返回；列表 ≤30 天、画像 ≤90 天，带窗口/数量/超时/并发保护与 503 降级；限制见 `docs/KNOWN_ISSUES.md` §4.12。
@@ -648,7 +715,7 @@ WebUI /assets「被动发现」标签页（五类列表、主机画像抽屉、�
 - 当前不做多组件分布式与 HA（ClickHouse HA 也待定）。
 - 不做 webhook / 邮件 / IM 外发。
 - 不做在线 GeoIP API。
-- 不做主动扫描，也不自动把被动观测注册为资产；被动资产测绘以只读聚合/画像实现（见 3.4 节与 4.6 节），不修改 `assets`。
+- 不做主动扫描，也不自动把被动观测注册为资产；被动资产测绘以只读聚合/画像实现（见 3.4 节与 4.6 节），不修改 `assets`；追踪清单只维护人工登记的关注目标（`/tracking`），仍不做自动发现/自动登记与主动扫描（见 3.4 节与 4.7 节）。
 - 不做定时报表 / PDF。
 - 本地认证之外的 OIDC/SSO 属待定，不在当前范围。
 

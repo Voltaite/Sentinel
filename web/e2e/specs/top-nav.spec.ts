@@ -13,6 +13,7 @@ const NAV_LABELS = [
 	'事件',
 	'规则',
 	'资产',
+	'追踪',
 	'传感器',
 	'设置'
 ];
@@ -24,6 +25,7 @@ const NAV_HREFS = [
 	'/events',
 	'/rules',
 	'/assets',
+	'/tracking',
 	'/sensor',
 	'/settings'
 ];
@@ -412,7 +414,7 @@ function hasVisibleFocus(info: FocusInfo): boolean {
 	return hasOutline || hasShadow;
 }
 
-test('desktop top navigation: single-row topbar, eight ordered links, active state and brand link', async ({
+test('desktop top navigation: single-row topbar, nine ordered links, active state and brand link', async ({
 	page
 }) => {
 	test.setTimeout(90_000);
@@ -673,7 +675,7 @@ test('single-row topbar geometry: controls share one row and the full nav fits a
 		if (viewport.width >= 1080) {
 			expect(
 				geometry.nav.scrollWidth,
-				`${label}: all eight nav links should fit without scrolling ` +
+				`${label}: all nine nav links should fit without scrolling ` +
 					`(scrollWidth=${geometry.nav.scrollWidth}, clientWidth=${geometry.nav.clientWidth})`
 			).toBeLessThanOrEqual(geometry.nav.clientWidth + 1);
 			expect(geometry.links, `${label}: nav link count`).toHaveLength(NAV_LABELS.length);
@@ -716,7 +718,7 @@ test('authenticated 1080x1080: full nav, role badge and right controls fit on on
 	assertSingleRowTopbar(geometry, label);
 	expect(
 		geometry.nav.scrollWidth,
-		`${label}: all eight nav links should fit without scrolling ` +
+		`${label}: all nine nav links should fit without scrolling ` +
 			`(scrollWidth=${geometry.nav.scrollWidth}, clientWidth=${geometry.nav.clientWidth})`
 	).toBeLessThanOrEqual(geometry.nav.clientWidth + 1);
 	expect(geometry.links, `${label}: nav link count`).toHaveLength(NAV_LABELS.length);
@@ -857,7 +859,7 @@ test('keyboard: skip link and nav links are reachable with visible focus and ski
 		}
 	}
 	expect(sawSkipLink, 'Tab from the top should reach the skip link').toBe(true);
-	expect(visitedNav, 'Tab order should visit the eight nav links in order').toEqual(NAV_LABELS);
+	expect(visitedNav, 'Tab order should visit the nine nav links in order').toEqual(NAV_LABELS);
 	expect(reachedLast, 'Tab should reach the last nav link').toBe(true);
 });
 

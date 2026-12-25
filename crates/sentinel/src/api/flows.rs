@@ -11,8 +11,9 @@ use utoipa::ToSchema;
 use crate::server::AppState;
 
 use super::{
-    ApiError, Bind, bind_all, display_ip, parse_ip_filter, parse_limit, parse_port_filter,
-    parse_text, parse_text_bounded, parse_time, parse_u64, rfc3339, serialize_u64_as_string, timed,
+    ApiError, Bind, CidrRange, bind_all, display_ip, parse_cidr_param, parse_ip_filter,
+    parse_limit, parse_port_filter, parse_text, parse_text_bounded, parse_time, parse_u64, rfc3339,
+    serialize_u64_as_string, timed,
 };
 
 /// One row of the `flows` table.
@@ -267,6 +268,8 @@ struct FlowFilters {
     address: AddressPortFilters,
     proto: Option<String>,
     app_proto: Option<String>,
+    /// Single CIDR range; matches flows whose src or dst address falls inside.
+    cidr: Option<CidrRange>,
 }
 
 impl FlowFilters {
@@ -275,11 +278,23 @@ impl FlowFilters {
             address: AddressPortFilters::from_params(params)?,
             proto: parse_text_bounded(params, "proto", MAX_PROTO_BYTES)?,
             app_proto: parse_text_bounded(params, "app_proto", MAX_PROTO_BYTES)?,
+            cidr: parse_cidr_param(params, "cidr")?,
         })
     }
 
     fn push(&self, conditions: &mut Vec<String>, binds: &mut Vec<Bind>) {
         self.address.push("flows", conditions, binds);
+        if let Some(cidr) = &self.cidr {
+            conditions.push(
+                "((flows.src_ip >= toIPv6(?) AND flows.src_ip <= toIPv6(?)) \
+                 OR (flows.dest_ip >= toIPv6(?) AND flows.dest_ip <= toIPv6(?)))"
+                    .to_owned(),
+            );
+            binds.push(Bind::Text(cidr.start.clone()));
+            binds.push(Bind::Text(cidr.end.clone()));
+            binds.push(Bind::Text(cidr.start.clone()));
+            binds.push(Bind::Text(cidr.end.clone()));
+        }
         if let Some(proto) = &self.proto {
             conditions.push("proto = ?".to_owned());
             binds.push(Bind::Text(proto.clone()));
@@ -436,6 +451,7 @@ fn build_events_query(
         ("ip" = Option<String>, Query, description = "Exact address matching src_ip or dest_ip (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("cidr" = Option<String>, Query, description = "Single IPv4 or IPv6 address or CIDR; matches flows whose src_ip or dest_ip falls inside the range (bare address means /32 or /128; zero-length prefixes are rejected); ANDed with other filters"),
         ("src_port" = Option<u16>, Query, description = "Exact source port, 0-65535", minimum = 0, maximum = 65535),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535", minimum = 0, maximum = 65535),
         ("port" = Option<u16>, Query, description = "Exact port matching src_port or dest_port, 0-65535", minimum = 0, maximum = 65535),
@@ -936,6 +952,32 @@ mod tests {
             rendered.contains(&format!("field: Some(\"{field}\")")),
             "expected field {field}, got {rendered}"
         );
+    }
+
+    #[test]
+    fn cidr_filter_is_validated_and_anded_with_flow_filters() {
+        let built =
+            build_flows_query(&params(&[("cidr", "10.1.2.3/16"), ("ip", "10.1.0.5")])).unwrap();
+        assert!(
+            built.sql.contains(
+                "((flows.src_ip >= toIPv6(?) AND flows.src_ip <= toIPv6(?)) OR (flows.dest_ip >= toIPv6(?) AND flows.dest_ip <= toIPv6(?)))"
+            ),
+            "{}",
+            built.sql
+        );
+        assert!(
+            built
+                .sql
+                .contains("(flows.src_ip = toIPv6(?) OR flows.dest_ip = toIPv6(?))"),
+            "{}",
+            built.sql
+        );
+        // limits + ip(2) + cidr(4)
+        assert_eq!(built.binds.len(), 1 + 2 + 4);
+        for bad in ["", "not-a-cidr", "10.0.0.0/0", "::/0", "10.0.0.0/33"] {
+            let error = build_flows_query(&params(&[("cidr", bad)])).unwrap_err();
+            assert_invalid_field(error, "cidr");
+        }
     }
 
     #[test]

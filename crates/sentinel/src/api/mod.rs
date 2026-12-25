@@ -34,6 +34,7 @@ pub mod suppressions;
 pub mod system;
 pub mod system_control;
 pub mod users;
+pub mod watchlist;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -45,7 +46,7 @@ use axum::extract::OriginalUri;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use tokio::time::timeout;
@@ -54,7 +55,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder
 use utoipa::{Modify, OpenApi, ToSchema};
 
 use crate::auth::{self, AuthState, ClientIp, Principal};
-use crate::enrich::asset::canonical_ip;
+use crate::enrich::asset::{canonical_cidr, canonical_ip, ipv6_range};
 use crate::observe;
 use crate::server::AppState;
 
@@ -162,6 +163,28 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         )
         .route("/audit", get(audit::list_audit))
         .route(
+            "/watchlist/targets",
+            get(watchlist::list_targets).post(watchlist::create_target),
+        )
+        .route(
+            "/watchlist/targets/{id}",
+            put(watchlist::update_target).delete(watchlist::delete_target),
+        )
+        .route(
+            "/watchlist/targets/{id}/hits",
+            get(watchlist::get_target_hits),
+        )
+        .route(
+            "/watchlist/groups",
+            get(watchlist::list_groups).post(watchlist::create_group),
+        )
+        .route(
+            "/watchlist/groups/{id}",
+            put(watchlist::update_group).delete(watchlist::delete_group),
+        )
+        .route("/watchlist/export", get(watchlist::export_watchlist))
+        .route("/watchlist/import", post(watchlist::import_watchlist))
+        .route(
             "/settings",
             get(settings::get_settings)
                 .patch(settings::patch_settings)
@@ -226,6 +249,95 @@ pub(crate) fn query_timeout(state: &AppState) -> Duration {
     Duration::from_millis(state.config.storage.clickhouse.operation_timeout_ms.max(1))
 }
 
+/// Upper bound (seconds) for server-side `max_execution_time`.
+pub(crate) const CH_MAX_EXECUTION_SECS: u64 = 8;
+/// Server-side `max_threads` cap for bounded queries.
+pub(crate) const CH_MAX_THREADS: u32 = 2;
+/// Server-side `max_result_rows` cap for bounded queries.
+pub(crate) const CH_MAX_RESULT_ROWS: u64 = 10_000;
+
+/// Server-side `max_execution_time` seconds for a query: derived from the
+/// remaining request budget, clamped to `1..=configured_max` where
+/// `configured_max = clamp(ceil(operation_timeout_ms / 1000), 1, 8)`.
+#[must_use]
+pub(crate) fn clickhouse_execution_secs(operation_timeout_ms: u64, remaining_ms: u64) -> u64 {
+    let configured_max = operation_timeout_ms
+        .max(1)
+        .div_ceil(1_000)
+        .clamp(1, CH_MAX_EXECUTION_SECS);
+    remaining_ms.max(1).div_ceil(1_000).clamp(1, configured_max)
+}
+
+/// Server-side resource limits appended to a bounded ClickHouse query, using
+/// the remaining request budget for `max_execution_time`.
+#[must_use]
+pub(crate) fn clickhouse_query_settings_with_remaining(
+    operation_timeout_ms: u64,
+    remaining_ms: u64,
+) -> String {
+    let secs = clickhouse_execution_secs(operation_timeout_ms, remaining_ms);
+    format!(
+        " SETTINGS max_execution_time = {secs}, max_threads = {CH_MAX_THREADS}, \
+         max_result_rows = {CH_MAX_RESULT_ROWS}"
+    )
+}
+
+/// Server-side resource limits using the full configured operation timeout
+/// (callers without a request-level budget, e.g. passive profile queries).
+#[must_use]
+pub(crate) fn clickhouse_query_settings(operation_timeout_ms: u64) -> String {
+    clickhouse_query_settings_with_remaining(operation_timeout_ms, operation_timeout_ms)
+}
+
+/// Inclusive IPv6-form address range of one validated CIDR filter.
+#[derive(Debug, Clone)]
+pub(crate) struct CidrRange {
+    /// Inclusive lower bound, IPv6 text.
+    pub(crate) start: String,
+    /// Inclusive upper bound, IPv6 text.
+    pub(crate) end: String,
+}
+
+/// Parse one CIDR query parameter, rejecting empty input, invalid CIDRs and
+/// zero-length prefixes. Uses the same canonicalization as asset enrichment.
+pub(crate) fn parse_cidr_filter(field: &str, raw: &str) -> Result<CidrRange, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    let canonical = canonical_cidr(trimmed).map_err(|_| {
+        ApiError::invalid_argument(field, format!("{field} must be a valid IPv4 or IPv6 CIDR"))
+    })?;
+    let prefix = canonical
+        .split_once('/')
+        .map(|(_, prefix)| prefix)
+        .unwrap_or_default();
+    if prefix == "0" {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not use a zero-length prefix"),
+        ));
+    }
+    let (start, end) = ipv6_range(&canonical).map_err(|_| {
+        ApiError::invalid_argument(field, format!("{field} must be a valid IPv4 or IPv6 CIDR"))
+    })?;
+    Ok(CidrRange { start, end })
+}
+
+/// Optional CIDR query parameter.
+pub(crate) fn parse_cidr_param(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<CidrRange>, ApiError> {
+    match params.get(field) {
+        Some(raw) => parse_cidr_filter(field, raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Run one ClickHouse call under the configured timeout.
 ///
 /// Three outcomes:
@@ -244,7 +356,16 @@ pub(crate) async fn timed<T>(
     what: &str,
     work: impl std::future::Future<Output = Result<T, clickhouse::error::Error>>,
 ) -> Result<T, ApiError> {
-    let limit = query_timeout(state);
+    timed_with(query_timeout(state), what, work).await
+}
+
+/// Run one ClickHouse call under an explicit client-side time limit. Used by
+/// request-level budgets so every query is bounded by the remaining deadline.
+pub(crate) async fn timed_with<T>(
+    limit: Duration,
+    what: &str,
+    work: impl std::future::Future<Output = Result<T, clickhouse::error::Error>>,
+) -> Result<T, ApiError> {
     match timeout(limit, work).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(err)) => Err(clickhouse_error(what, err)),
@@ -738,6 +859,17 @@ impl ApiError {
         }
     }
 
+    /// 409 for a write that collides with existing state, naming the field.
+    pub fn conflict_field(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "conflict",
+            message: message.into(),
+            field: Some(field.to_owned()),
+            retry_after: None,
+        }
+    }
+
     /// 501 for a documented endpoint whose backend is not wired yet.
     pub fn not_implemented(message: impl Into<String>) -> Self {
         Self {
@@ -810,6 +942,15 @@ impl ApiError {
     }
 }
 
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.field {
+            Some(field) => write!(formatter, "{} ({}): {}", self.code, field, self.message),
+            None => write!(formatter, "{}: {}", self.code, self.message),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = ErrorResponse {
@@ -826,6 +967,48 @@ impl IntoResponse for ApiError {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
         response
+    }
+}
+
+/// Pure classifier for SQLITE_BUSY / SQLITE_LOCKED result codes (including
+/// extended codes) and messages.
+pub(crate) fn is_busy_code(code: Option<&str>, message: &str) -> bool {
+    if let Some(code) = code {
+        let trimmed = code.trim();
+        if let Ok(raw) = trimmed.parse::<i32>() {
+            let primary = raw & 0xff;
+            if primary == 5 || primary == 6 {
+                return true;
+            }
+        }
+        if trimmed.eq_ignore_ascii_case("SQLITE_BUSY")
+            || trimmed.eq_ignore_ascii_case("SQLITE_LOCKED")
+        {
+            return true;
+        }
+    }
+    message.contains("database is locked")
+        || message.contains("database table is locked")
+        || message.contains("database schema is locked")
+}
+
+fn is_busy_error(err: &sqlx::Error) -> bool {
+    let Some(db) = err.as_database_error() else {
+        return false;
+    };
+    is_busy_code(db.code().as_deref(), db.message())
+}
+
+/// Map a SQLite error: lock contention and connection-pool timeouts become
+/// retryable 503 `unavailable`, everything else remains 500 internal (detail
+/// logged only).
+pub(crate) fn db_error(context: &str, err: &sqlx::Error) -> ApiError {
+    if matches!(err, sqlx::Error::PoolTimedOut) {
+        ApiError::unavailable(format!("{context}: SQLite pool timed out; retry"))
+    } else if is_busy_error(err) {
+        ApiError::unavailable(format!("{context}: SQLite is busy; retry"))
+    } else {
+        ApiError::internal(context, err)
     }
 }
 
@@ -939,6 +1122,17 @@ impl Modify for SecurityAddon {
         passive::list_certificates,
         passive::list_services,
         audit::list_audit,
+        watchlist::list_targets,
+        watchlist::create_target,
+        watchlist::update_target,
+        watchlist::delete_target,
+        watchlist::get_target_hits,
+        watchlist::list_groups,
+        watchlist::create_group,
+        watchlist::update_group,
+        watchlist::delete_group,
+        watchlist::export_watchlist,
+        watchlist::import_watchlist,
         settings::get_settings,
         settings::patch_settings,
         settings::replace_settings,
@@ -1099,6 +1293,30 @@ impl Modify for SecurityAddon {
         passive::PassiveServiceListResponse,
         audit::AuditListResponse,
         audit::AuditItem,
+        watchlist::WatchTarget,
+        watchlist::WatchTargetListResponse,
+        watchlist::WatchHitsResponse,
+        watchlist::WatchHitsTarget,
+        watchlist::WatchHitsWindow,
+        crate::watchlist::stats::WatchHitsAlerts,
+        crate::watchlist::stats::WatchHitsTraffic,
+        crate::watchlist::stats::WatchAlertSample,
+        crate::watchlist::stats::WatchTrafficSample,
+        crate::watchlist::stats::WatchSeverityCount,
+        crate::watchlist::stats::WatchStatusCount,
+        watchlist::WatchTargetRequest,
+        watchlist::WatchTargetUpdateRequest,
+        watchlist::WatchGroup,
+        watchlist::WatchGroupListResponse,
+        watchlist::WatchGroupRequest,
+        watchlist::WatchGroupUpdateRequest,
+        watchlist::WatchImportRequest,
+        watchlist::WatchImportResponse,
+        crate::watchlist::ImportIssue,
+        crate::watchlist::WatchExportTarget,
+        crate::watchlist::WatchExportFile,
+        crate::watchlist::stats::WatchTargetStats,
+        crate::watchlist::stats::WatchStatsMetric,
         settings::SettingsResponse,
         settings::SettingsRuleSource,
         settings::SettingsFileState,
@@ -1139,6 +1357,7 @@ impl Modify for SecurityAddon {
         (name = "assets", description = "Asset inventory used for enrichment"),
         (name = "passive", description = "被动发现"),
         (name = "audit", description = "Security-relevant actions"),
+        (name = "watchlist", description = "Tracked targets, groups, import/export and hit stats"),
         (name = "settings", description = "Configuration desired state, apply, import/export and drift"),
         (name = "auth", description = "Local login, sessions and API tokens"),
         (name = "users", description = "Local user administration (admin only)")
@@ -1168,6 +1387,23 @@ mod tests {
             let params = HashMap::from([("limit".to_owned(), bad.to_owned())]);
             assert!(parse_limit(&params, DEFAULT_LIMIT).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn clickhouse_execution_secs_use_remaining_budget() {
+        assert_eq!(clickhouse_execution_secs(60_000, 500), 1);
+        assert_eq!(clickhouse_execution_secs(60_000, 3_500), 4);
+        assert_eq!(clickhouse_execution_secs(60_000, 10_000), 8);
+        assert_eq!(clickhouse_execution_secs(2_000, 5_000), 2);
+        assert_eq!(clickhouse_execution_secs(1_500, 1_200), 2);
+        assert!(
+            clickhouse_query_settings_with_remaining(60_000, 500)
+                .contains("max_execution_time = 1")
+        );
+        assert!(
+            clickhouse_query_settings_with_remaining(2_000, 5_000)
+                .contains("max_execution_time = 2")
+        );
     }
 
     #[test]
@@ -1254,6 +1490,13 @@ mod tests {
             "/api/v1/passive/certificates",
             "/api/v1/passive/services",
             "/api/v1/audit",
+            "/api/v1/watchlist/targets",
+            "/api/v1/watchlist/targets/{id}",
+            "/api/v1/watchlist/targets/{id}/hits",
+            "/api/v1/watchlist/groups",
+            "/api/v1/watchlist/groups/{id}",
+            "/api/v1/watchlist/export",
+            "/api/v1/watchlist/import",
             "/api/v1/settings",
             "/api/v1/settings/apply",
             "/api/v1/settings/export",
@@ -2244,5 +2487,117 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value["alert_id"], "18446744073709551615");
+    }
+
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+        message: &'static str,
+    }
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            self.message
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn busy_and_locked_sqlite_codes_are_classified() {
+        for code in [
+            Some("5"),
+            Some("6"),
+            Some("517"),
+            Some("262"),
+            Some("SQLITE_BUSY"),
+            Some("sqlite_locked"),
+        ] {
+            assert!(is_busy_code(code, "normal message"), "{code:?}");
+        }
+        for code in [
+            Some("1"),
+            Some("19"),
+            Some("2067"),
+            Some("SQLITE_ERROR"),
+            None,
+        ] {
+            assert!(!is_busy_code(code, "some other error"), "{code:?}");
+        }
+        assert!(is_busy_code(None, "database is locked"));
+        assert!(is_busy_code(None, "database table is locked"));
+        assert!(is_busy_code(None, "database schema is locked"));
+        assert!(!is_busy_code(None, "UNIQUE constraint failed"));
+    }
+
+    #[test]
+    fn db_error_maps_busy_and_pool_timeout_to_503_and_others_to_500() {
+        let busy = sqlx::Error::Database(Box::new(FakeDbError {
+            code: "5",
+            message: "database is locked",
+        }));
+        let busy_error = db_error("failed to read alert_state", &busy);
+        assert_eq!(busy_error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy_error.to_string(),
+            "unavailable: failed to read alert_state: SQLite is busy; retry"
+        );
+
+        let locked = sqlx::Error::Database(Box::new(FakeDbError {
+            code: "SQLITE_LOCKED",
+            message: "database table is locked",
+        }));
+        assert_eq!(
+            db_error("failed to read alert_state", &locked).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let timed_out = db_error("failed to acquire", &sqlx::Error::PoolTimedOut);
+        assert_eq!(timed_out.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            timed_out.to_string(),
+            "unavailable: failed to acquire: SQLite pool timed out; retry"
+        );
+
+        let other = sqlx::Error::Database(Box::new(FakeDbError {
+            code: "1",
+            message: "SQL logic error",
+        }));
+        let other_error = db_error("failed to read alert_state", &other);
+        assert_eq!(other_error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(other_error.to_string(), "internal: internal server error");
+
+        let protocol = db_error("failed to read", &sqlx::Error::Protocol("boom".to_owned()));
+        assert_eq!(
+            protocol.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{protocol}"
+        );
     }
 }

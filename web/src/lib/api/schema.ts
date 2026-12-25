@@ -1278,6 +1278,159 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/watchlist/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export filtered watchlist targets as CSV (default) or JSON. Accepts the
+         *     list filters `q`, `target_type`, `group_id`, `enabled`, `priority` and
+         *     `tag`; `match` and `days` are ignored. At most 1000 targets are returned.
+         */
+        get: operations["export_watchlist"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watchlist/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List watchlist groups ordered by `(name COLLATE NOCASE, id)`. */
+        get: operations["list_groups"];
+        put?: never;
+        /** Create one watchlist group. */
+        post: operations["create_group"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watchlist/groups/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update a watchlist group; omitted fields keep their current value. */
+        put: operations["update_group"];
+        post?: never;
+        /** Delete one watchlist group; targets keep existing with `group_id = null`. */
+        delete: operations["delete_group"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watchlist/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import targets from CSV or JSON. Rows are validated and deduplicated
+         *     against existing targets and the same payload; duplicates are skipped,
+         *     invalid rows fail, and valid rows are written in one transaction unless
+         *     `dry_run` is true. CSV row numbers start at 2 (line after the header);
+         *     JSON row numbers start at 1. The summary audit `watchlist.target.import`
+         *     is written only when `dry_run` is false.
+         */
+        post: operations["import_watchlist"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watchlist/targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Watchlist targets ordered by `(updated_at DESC, id DESC)`, keyset paginated
+         *     and filterable. `stats` carries per-target ClickHouse hit statistics for
+         *     the requested window; `stats_status` is `ok` when every queried metric is
+         *     ok/unsupported, `partial` when some are unavailable, and `unavailable`
+         *     when all queries failed or no stats exist. With `match=any` only the
+         *     current page is evaluated; other `match` values scan candidates from the
+         *     cursor in batches of 200 until the cursor is exhausted or a next match is
+         *     confirmed, and answer 503 `unavailable` when any needed metric is
+         *     unavailable or the request budget expires. Domain targets report
+         *     `alerts_status: "unsupported"`.
+         */
+        get: operations["list_targets"];
+        put?: never;
+        /** Create one watchlist target. */
+        post: operations["create_target"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watchlist/targets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace the mutable fields of one watchlist target. `target_type` and
+         *     `value` cannot be changed; omitted optional fields reset to their defaults.
+         */
+        put: operations["update_target"];
+        post?: never;
+        /** Delete one watchlist target. */
+        delete: operations["delete_target"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watchlist/targets/{id}/hits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Hit statistics and recent alert/traffic samples for one watchlist target.
+         *     `days` is 1-90 (default 7); ClickHouse failures still return 200 with the
+         *     affected section `status: "unavailable"` (alerts and traffic degrade
+         *     independently). Domain targets return alerts `status: "unsupported"`.
+         */
+        get: operations["get_target_hits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2664,6 +2817,22 @@ export interface components {
              * @example 1.0.0
              */
             version: string;
+        };
+        /** @description One per-row validation problem or skip reported by the import endpoint. */
+        ImportIssue: {
+            /** @description Stable issue code such as `invalid_value` or `duplicate_existing`. */
+            code: string;
+            /** @description Field that caused the issue. */
+            field: string;
+            /** @description English explanation. */
+            message: string;
+            /**
+             * Format: int64
+             * @description Data row number: CSV rows start at 2 (after the header), JSON at 1.
+             */
+            row: number;
+            /** @description Offending value, when one applies. */
+            value: string;
         };
         /** @description Counters of the resident EVE → ClickHouse pipeline. */
         IngestStatus: {
@@ -5907,6 +6076,472 @@ export interface components {
             /** @description `users.username`. */
             username: string;
         };
+        /** @description One recent alert sample in a hits response. */
+        WatchAlertSample: {
+            /**
+             * @description Alert id as a decimal string.
+             * @example 1234567890123456789
+             */
+            alert_id: string;
+            /** @description Destination address (IPv4 without the `::ffff:` prefix). */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dst_port: number;
+            /** @description Sentinel event type. */
+            event_type: string;
+            /** @description Transport protocol. */
+            proto: string;
+            /** @description `critical`, `high`, `medium` or `low`. */
+            severity: string;
+            /** @description Signature text. */
+            signature: string;
+            /** @description Source address (IPv4 without the `::ffff:` prefix). */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Source port.
+             */
+            src_port: number;
+            /** @description Triage status from SQLite (`open` when untriaged). */
+            triage_status?: string | null;
+            /** @description Event time, RFC 3339 UTC. */
+            ts: string;
+        };
+        /** @description JSON export envelope. */
+        WatchExportFile: {
+            /** @description Export time, RFC 3339 UTC. */
+            exported_at: string;
+            /** @description Exported targets. */
+            targets: components["schemas"]["WatchExportTarget"][];
+            /**
+             * Format: int32
+             * @description Export format version, currently `1`.
+             */
+            version: number;
+        };
+        /** @description One target in the JSON export document and in the CSV rows. */
+        WatchExportTarget: {
+            /** @description Whether the target is enabled. */
+            enabled: boolean;
+            /** @description Group name, or `null` when the target is ungrouped. */
+            group?: string | null;
+            /** @description Display name. */
+            name: string;
+            /** @description Operator note. */
+            note: string;
+            /** @description `low`, `normal`, `high` or `critical`. */
+            priority: string;
+            /** @description Tags. */
+            tags: string[];
+            /**
+             * @description Target kind.
+             * @example ip
+             */
+            target_type: string;
+            /**
+             * @description Canonical value.
+             * @example 192.0.2.10
+             */
+            value: string;
+        };
+        /** @description One watchlist group with its target count. */
+        WatchGroup: {
+            /** @description Creation time, RFC 3339 UTC. */
+            created_at: string;
+            /** @description Description, at most 200 characters. */
+            description: string;
+            /** @description Row id. */
+            id: string;
+            /** @description Unique group name, 1-64 characters. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Number of targets currently assigned to this group.
+             */
+            target_count: number;
+            /** @description Last update time, RFC 3339 UTC. */
+            updated_at: string;
+        };
+        /** @description `GET /api/v1/watchlist/groups` response. */
+        WatchGroupListResponse: {
+            /** @description Groups ordered by `(name COLLATE NOCASE ASC, id ASC)`. */
+            items: components["schemas"]["WatchGroup"][];
+        };
+        /** @description `POST /api/v1/watchlist/groups` body. */
+        WatchGroupRequest: {
+            /** @description Optional description, at most 200 characters. */
+            description?: string | null;
+            /** @description Unique group name, 1-64 characters. */
+            name: string;
+        };
+        /**
+         * @description `PUT /api/v1/watchlist/groups/{id}` body. Omitted fields keep their
+         *     current value.
+         */
+        WatchGroupUpdateRequest: {
+            /** @description New description, at most 200 characters. */
+            description?: string | null;
+            /** @description New name, 1-64 characters. */
+            name?: string | null;
+        };
+        /** @description Alerts section of a hits response. */
+        WatchHitsAlerts: {
+            /** @description Severity counts, highest severity first (observed only). */
+            by_severity: components["schemas"]["WatchSeverityCount"][];
+            /**
+             * @description Triage-status counts from the newest sampled alert ids (observed only,
+             *     untriaged alerts counted as `open`).
+             */
+            by_status: components["schemas"]["WatchStatusCount"][];
+            /**
+             * Format: int64
+             * @description Matching alerts in the window.
+             */
+            count: number;
+            /** @description Earliest matching alert, RFC 3339 UTC; `null` when none or unavailable. */
+            first_at?: string | null;
+            /** @description Latest matching alert, RFC 3339 UTC; `null` when none or unavailable. */
+            last_at?: string | null;
+            /** @description Newest alerts (up to 10). */
+            recent: components["schemas"]["WatchAlertSample"][];
+            /** @description True when more than 10 matching alerts exist. */
+            recent_truncated: boolean;
+            /** @description `ok`, `unavailable` or `unsupported`. */
+            status: string;
+            /** @description True when `by_status` only sampled the newest 5000 alerts. */
+            status_truncated: boolean;
+        };
+        /** @description `GET /api/v1/watchlist/targets/{id}/hits` response. */
+        WatchHitsResponse: {
+            /** @description Alert matches and samples; `status` is `unsupported` for domain targets. */
+            alerts: components["schemas"]["WatchHitsAlerts"];
+            /** @description Same statistics shape as a list item's `stats`. */
+            stats: components["schemas"]["WatchTargetStats"];
+            /** @description Target metadata without per-target stats. */
+            target: components["schemas"]["WatchHitsTarget"];
+            /** @description Traffic matches and samples; `kind` is `flows` or `events`. */
+            traffic: components["schemas"]["WatchHitsTraffic"];
+            /** @description Effective time window. */
+            window: components["schemas"]["WatchHitsWindow"];
+        };
+        /**
+         * @description Target fields embedded in a hits response (same as `WatchTarget` without
+         *     the `stats` field).
+         */
+        WatchHitsTarget: {
+            /** @description Creation time, RFC 3339 UTC. */
+            created_at: string;
+            /** @description User id that created the target. */
+            created_by?: string | null;
+            /** @description Username of the creator. */
+            created_by_name?: string | null;
+            /** @description Whether the target is enabled. */
+            enabled: boolean;
+            /** @description Group id, or `null` when ungrouped. */
+            group_id?: string | null;
+            /** @description Group name, or `null` when ungrouped. */
+            group_name?: string | null;
+            /** @description Row id. */
+            id: string;
+            /** @description Display name. */
+            name: string;
+            /** @description Operator note. */
+            note: string;
+            /** @description `low`, `normal`, `high` or `critical`. */
+            priority: string;
+            /** @description Tags. */
+            tags: string[];
+            /** @description `ip`, `cidr`, `port` or `domain`. */
+            target_type: string;
+            /** @description Last update time, RFC 3339 UTC. */
+            updated_at: string;
+            /** @description Canonical value. */
+            value: string;
+        };
+        /** @description Traffic section of a hits response. */
+        WatchHitsTraffic: {
+            /**
+             * Format: int64
+             * @description Total bytes both directions for flow targets; `null` for events or unavailable.
+             */
+            bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Matching flows or events in the window.
+             */
+            count: number;
+            /** @description Earliest record, RFC 3339 UTC; `null` when none or unavailable. */
+            first_at?: string | null;
+            /** @description `flows` for ip/cidr/port targets, `events` for domain targets. */
+            kind: string;
+            /** @description Latest record, RFC 3339 UTC; `null` when none or unavailable. */
+            last_at?: string | null;
+            /**
+             * Format: int64
+             * @description Total packets both directions for flow targets; `null` for events or unavailable.
+             */
+            packets?: number | null;
+            /** @description Newest records (up to 10). */
+            recent: components["schemas"]["WatchTrafficSample"][];
+            /** @description True when more than 10 matching records exist. */
+            recent_truncated: boolean;
+            /** @description `ok` or `unavailable`. */
+            status: string;
+        };
+        /** @description Effective time window of a hits response. */
+        WatchHitsWindow: {
+            /**
+             * Format: int32
+             * @description Window length in days.
+             */
+            days: number;
+            /** @description Inclusive lower bound, RFC 3339 UTC. */
+            from: string;
+            /** @description Inclusive upper bound (request time), RFC 3339 UTC. */
+            to: string;
+        };
+        /** @description `POST /api/v1/watchlist/import` body. */
+        WatchImportRequest: {
+            /** @description Payload text, at most 256 KiB and 500 data rows. */
+            content: string;
+            /** @description Validate and plan without writing to SQLite or auditing. */
+            dry_run?: boolean | null;
+            /**
+             * @description `csv` or `json`.
+             * @example csv
+             */
+            format: string;
+        };
+        /** @description `POST /api/v1/watchlist/import` response. */
+        WatchImportResponse: {
+            /**
+             * Format: int64
+             * @description Rows that were (or would be) created.
+             */
+            created: number;
+            /** @description Whether this was a dry run. */
+            dry_run: boolean;
+            /**
+             * Format: int64
+             * @description Rows that failed validation, group lookup or the total limit.
+             */
+            failed: number;
+            /** @description Requested format. */
+            format: string;
+            /** @description Failed and skipped rows in row order. */
+            issues: components["schemas"]["ImportIssue"][];
+            /**
+             * Format: int64
+             * @description Rows skipped as duplicates of existing targets or earlier rows.
+             */
+            skipped: number;
+            /**
+             * Format: int64
+             * @description Number of data rows parsed.
+             */
+            total_rows: number;
+        };
+        /** @description One severity bucket of watchlist alerts. */
+        WatchSeverityCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts with this severity.
+             */
+            count: number;
+            /** @description `critical`, `high`, `medium` or `low` (severity 1 = critical). */
+            severity: string;
+        };
+        /** @description Counts and time bounds for one hit source (alerts or traffic). */
+        WatchStatsMetric: {
+            /**
+             * Format: int64
+             * @description Number of matching records in the window.
+             */
+            count: number;
+            /** @description Earliest matching record, RFC 3339 UTC; `null` when none matched. */
+            first_at?: string | null;
+            /** @description Latest matching record, RFC 3339 UTC; `null` when none matched. */
+            last_at?: string | null;
+        };
+        /** @description One triage-status bucket of watchlist alerts. */
+        WatchStatusCount: {
+            /**
+             * Format: int64
+             * @description Matching alerts with this status.
+             */
+            count: number;
+            /** @description `open`, `acknowledged`, `closed` or `false_positive`. */
+            status: string;
+        };
+        /** @description One watchlist target with its group, creator and optional hit stats. */
+        WatchTarget: {
+            /** @description Creation time, RFC 3339 UTC. */
+            created_at: string;
+            /** @description User id that created the target; `null` for anonymous or legacy rows. */
+            created_by?: string | null;
+            /** @description Username of the creator, or `null` when unknown. */
+            created_by_name?: string | null;
+            /** @description Whether the target is enabled. */
+            enabled: boolean;
+            /** @description Group id, or `null` when ungrouped. */
+            group_id?: string | null;
+            /** @description Group name, or `null` when ungrouped. */
+            group_name?: string | null;
+            /** @description Row id. */
+            id: string;
+            /** @description Display name. */
+            name: string;
+            /** @description Operator note. */
+            note: string;
+            /** @description `low`, `normal`, `high` or `critical`. */
+            priority: string;
+            stats?: components["schemas"]["WatchTargetStats"] | null;
+            /** @description Tags. */
+            tags: string[];
+            /**
+             * @description `ip`, `cidr`, `port` or `domain`.
+             * @example ip
+             */
+            target_type: string;
+            /** @description Last update time, RFC 3339 UTC. */
+            updated_at: string;
+            /**
+             * @description Canonical value (`10.0.0.0/8`, `443`, `example.com`, ...).
+             * @example 192.0.2.10
+             */
+            value: string;
+        };
+        /** @description `GET /api/v1/watchlist/targets` response. */
+        WatchTargetListResponse: {
+            /** @description Targets ordered by `(updated_at DESC, id DESC)`. */
+            items: components["schemas"]["WatchTarget"][];
+            /** @description Cursor for the next page. Omitted on the last page. */
+            next_cursor?: string | null;
+            /** @description When statistics were computed, RFC 3339 UTC. */
+            stats_at: string;
+            /** @description `ok`, `partial` or `unavailable`. */
+            stats_status: string;
+            /**
+             * Format: int32
+             * @description Requested hit-statistics window in days.
+             */
+            window_days: number;
+        };
+        /** @description `POST /api/v1/watchlist/targets` body. */
+        WatchTargetRequest: {
+            /** @description Whether the target is enabled; defaults to `true`. */
+            enabled?: boolean | null;
+            /** @description Existing group id, or `null`/omitted for ungrouped. */
+            group_id?: string | null;
+            /**
+             * @description Display name; omitted defaults to the normalized value.
+             * @example 网关
+             */
+            name?: string | null;
+            /** @description Operator note, at most 500 characters. */
+            note?: string | null;
+            /** @description `low`, `normal`, `high` or `critical`; defaults to `normal`. */
+            priority?: string | null;
+            /** @description Tags; trimmed, empty entries dropped, duplicates removed, at most 10 x 32 characters. */
+            tags?: string[] | null;
+            /**
+             * @description `ip`, `cidr`, `port` or `domain`.
+             * @example ip
+             */
+            target_type: string;
+            /**
+             * @description Value to normalize; CIDR is rejected for `ip`.
+             * @example 192.0.2.10
+             */
+            value: string;
+        };
+        /** @description Per-target hit statistics over the requested window. */
+        WatchTargetStats: {
+            alerts?: components["schemas"]["WatchStatsMetric"] | null;
+            /** @description `ok`, `unavailable` or `unsupported` for the alerts source. */
+            alerts_status: string;
+            /** @description When these statistics were computed, RFC 3339 UTC. */
+            computed_at: string;
+            /** @description True/false when at least one metric was available; `null` when none was. */
+            hit?: boolean | null;
+            /** @description Latest hit timestamp across available sources, RFC 3339 UTC. */
+            last_hit_at?: string | null;
+            traffic?: components["schemas"]["WatchStatsMetric"] | null;
+            /** @description `ok` or `unavailable` for the traffic source. */
+            traffic_status: string;
+            /**
+             * Format: int32
+             * @description Window length in days.
+             */
+            window_days: number;
+        };
+        /**
+         * @description `PUT /api/v1/watchlist/targets/{id}` body. Full replacement of the mutable
+         *     fields; `target_type` and `value` are immutable. Omitted optional fields
+         *     reset to their defaults (`note` `""`, `group_id` `null`, `tags` `[]`,
+         *     `priority` `normal`, `enabled` `true`).
+         */
+        WatchTargetUpdateRequest: {
+            /** @description Enabled flag; omitted resets to `true`. */
+            enabled?: boolean | null;
+            /** @description Existing group id or `null`; omitted resets to ungrouped. */
+            group_id?: string | null;
+            /** @description Display name, 1-128 characters. */
+            name: string;
+            /** @description Operator note, at most 500 characters; omitted resets to `""`. */
+            note?: string | null;
+            /** @description `low`, `normal`, `high` or `critical`; omitted resets to `normal`. */
+            priority?: string | null;
+            /** @description Tags; omitted resets to `[]`. */
+            tags?: string[] | null;
+        };
+        /** @description One recent flow/event sample in a hits response. */
+        WatchTrafficSample: {
+            /** @description Application protocol, when present. */
+            app_proto?: string | null;
+            /**
+             * Format: int64
+             * @description Bytes (both flow directions summed); `null` for events.
+             */
+            bytes?: number | null;
+            /**
+             * @description Event summary (DNS type/rcode/answers, TLS version/JA3, HTTP
+             *     method/uri/status); `null` for flows.
+             */
+            detail?: string | null;
+            /** @description DNS query / TLS SNI / HTTP hostname; `null` for flows. */
+            domain?: string | null;
+            /** @description Destination address (IPv4 without the `::ffff:` prefix). */
+            dst_ip: string;
+            /**
+             * Format: int32
+             * @description Destination port.
+             */
+            dst_port: number;
+            /** @description Flow id as a decimal string, when present. */
+            flow_id?: string | null;
+            /**
+             * Format: int64
+             * @description Packets (both flow directions summed); `null` for events.
+             */
+            packets?: number | null;
+            /** @description Transport protocol, when present. */
+            proto?: string | null;
+            /** @description `flows`, `dns`, `tls` or `http`. */
+            source: string;
+            /** @description Source address (IPv4 without the `::ffff:` prefix). */
+            src_ip: string;
+            /**
+             * Format: int32
+             * @description Source port.
+             */
+            src_port: number;
+            /** @description Event time, RFC 3339 UTC. */
+            ts: string;
+        };
         /**
          * @description Fixed overview window presets.
          * @enum {string}
@@ -5974,6 +6609,8 @@ export interface operations {
                 src_ip?: string;
                 /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
                 dst_ip?: string;
+                /** @description Single IPv4 or IPv6 address or CIDR; matches alerts whose src_ip or dest_ip falls inside the range (bare address means /32 or /128; zero-length prefixes are rejected); ANDed with other filters */
+                cidr?: string;
                 /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port?: number;
                 /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
@@ -8202,6 +8839,8 @@ export interface operations {
                 src_ip?: string;
                 /** @description Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4) */
                 dst_ip?: string;
+                /** @description Single IPv4 or IPv6 address or CIDR; matches flows whose src_ip or dest_ip falls inside the range (bare address means /32 or /128; zero-length prefixes are rejected); ANDed with other filters */
+                cidr?: string;
                 /** @description Exact source port, 0-65535 */
                 src_port?: number;
                 /** @description Exact destination port, 0-65535 */
@@ -10835,6 +11474,747 @@ export interface operations {
                 };
             };
             /** @description SQLite or password hashing failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    export_watchlist: {
+        parameters: {
+            query?: {
+                /** @description Export format: csv (default) or json */
+                format?: string;
+                /** @description Case-insensitive substring search (at most 128 characters) */
+                q?: string;
+                /** @description Filter by target kind: ip, cidr, port or domain */
+                target_type?: string;
+                /** @description Group UUID, or the literal `ungrouped` */
+                group_id?: string;
+                /** @description Filter by enabled state: true or false */
+                enabled?: boolean;
+                /** @description Filter by priority: low, normal, high or critical */
+                priority?: string;
+                /** @description Exact tag match */
+                tag?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Attachment: format=csv returns text/csv; charset=utf-8; format=json returns application/json; charset=utf-8 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                    "application/json": string;
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_groups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All watchlist groups (at most 100) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchGroupListResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchGroup"];
+                };
+            };
+            /** @description Invalid body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Group name collides or group limit reached */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Watchlist group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchGroupUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchGroup"];
+                };
+            };
+            /** @description Invalid body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such group */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Group name collides */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Watchlist group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted; assigned targets become ungrouped */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such group */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    import_watchlist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Import summary (also returned for dry_run); failed rows are listed in issues */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchImportResponse"];
+                };
+            };
+            /** @description Invalid body format, payload size/rows or malformed CSV/JSON */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_targets: {
+        parameters: {
+            query?: {
+                /** @description Page size, 1-200 (default 50) */
+                limit?: number;
+                /** @description Opaque `next_cursor` (`micros:uuid`) from the previous page */
+                cursor?: string;
+                /** @description Case-insensitive substring search over name, value, note, group name and tags (at most 128 characters) */
+                q?: string;
+                /** @description Filter by target kind: ip, cidr, port or domain */
+                target_type?: string;
+                /** @description Group UUID, or the literal `ungrouped` for targets with no group */
+                group_id?: string;
+                /** @description Filter by enabled state: true or false */
+                enabled?: boolean;
+                /** @description Filter by priority: low, normal, high or critical */
+                priority?: string;
+                /** @description Exact tag match */
+                tag?: string;
+                /** @description Hit filter: any (default), hit, alerts, traffic, no_hit or no_traffic; non-any scans candidate targets in batches and returns 503 unavailable when a needed metric is unavailable */
+                match?: string;
+                /** @description Hit-statistics window in days, 1-30 (default 7) */
+                days?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Targets ordered by (updated_at DESC, id DESC), each with per-target hit stats and top-level stats_status/stats_at */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchTargetListResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A needed ClickHouse metric is unavailable while applying a match filter */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchTargetRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchTarget"];
+                };
+            };
+            /** @description Invalid body or group_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Target already exists or target limit reached */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Watchlist target id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WatchTargetUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchTarget"];
+                };
+            };
+            /** @description Invalid body or group_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Watchlist target id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not perform this operation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_target_hits: {
+        parameters: {
+            query?: {
+                /** @description Window length in days, 1-90 (default 7) */
+                days?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Watchlist target id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Target metadata, effective window, stats summary and alert/traffic detail sections */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchHitsResponse"];
+                };
+            };
+            /** @description Invalid days parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No such target */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite query failed */
             500: {
                 headers: {
                     [name: string]: unknown;

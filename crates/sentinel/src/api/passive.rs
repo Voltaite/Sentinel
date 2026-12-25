@@ -57,12 +57,6 @@ const PASSIVE_MAX_CURSOR_BYTES: usize = 4096;
 /// Absolute accepted bounds for explicit `from`/`to`.
 const PASSIVE_MIN_TIME: &str = "1970-01-01T00:00:00Z";
 const PASSIVE_MAX_TIME: &str = "2100-01-01T00:00:00Z";
-/// Maximum server-side execution seconds for one passive query.
-const PASSIVE_MAX_EXECUTION_SECS: u64 = 8;
-/// ClickHouse thread cap for one passive query.
-const PASSIVE_MAX_THREADS: u32 = 2;
-/// Server-side result-row cap for one passive query.
-const PASSIVE_MAX_RESULT_ROWS: u64 = 10_000;
 /// Maximum in-flight ClickHouse queries for one host profile request.
 const PROFILE_CH_CONCURRENCY: usize = 4;
 /// ClickHouse retention days from `migrations/clickhouse/0001_schema.sql`.
@@ -810,14 +804,9 @@ fn parse_fingerprint_cursor(raw: &str) -> Result<(i64, String), ApiError> {
 }
 
 fn passive_settings(operation_timeout_ms: u64) -> String {
-    let secs = operation_timeout_ms
-        .max(1)
-        .div_ceil(1_000)
-        .clamp(1, PASSIVE_MAX_EXECUTION_SECS);
-    format!(
-        " SETTINGS max_execution_time = {secs}, max_threads = {PASSIVE_MAX_THREADS}, \
-         max_result_rows = {PASSIVE_MAX_RESULT_ROWS}"
-    )
+    // Shared with watchlist stats: clamp(ceil(operation_timeout_ms / 1000), 1, 8)
+    // with max_threads = 2 and max_result_rows = 10000.
+    super::clickhouse_query_settings(operation_timeout_ms)
 }
 
 fn passive_retention() -> ProfileRetention {

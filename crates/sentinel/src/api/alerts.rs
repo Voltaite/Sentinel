@@ -21,9 +21,9 @@ use crate::server::AppState;
 
 use super::pcap::PcapItem;
 use super::{
-    ApiError, Bind, bind_all, display_ip, parse_ip_filter, parse_limit, parse_list,
-    parse_port_filter, parse_text, parse_text_bounded, parse_time, parse_u8_list, parse_u32_list,
-    rfc3339, serialize_u64_as_string, timed,
+    ApiError, Bind, CidrRange, bind_all, db_error, display_ip, parse_cidr_param, parse_ip_filter,
+    parse_limit, parse_list, parse_port_filter, parse_text, parse_text_bounded, parse_time,
+    parse_u8_list, parse_u32_list, rfc3339, serialize_u64_as_string, timed,
 };
 
 /// How far back the alert detail lookup looks when the caller supplies
@@ -592,6 +592,9 @@ pub(crate) struct AlertFilters {
     pub(crate) src_ip: Option<String>,
     /// Normalized (canonical) destination address.
     pub(crate) dst_ip: Option<String>,
+    /// Single CIDR range; matches alerts whose source or destination falls
+    /// inside it (ANDed with the other filters).
+    pub(crate) cidr: Option<CidrRange>,
     /// Destination port, 1-65535.
     pub(crate) dst_port: Option<u16>,
     /// Exact, case-sensitive transport protocol (e.g. `TCP` or `UDP`).
@@ -651,6 +654,7 @@ impl AlertFilters {
             asset_name,
             src_ip,
             dst_ip,
+            cidr: None,
             dst_port,
             proto,
             asset_group,
@@ -736,6 +740,17 @@ impl AlertFilters {
         if let Some(dst_ip) = &self.dst_ip {
             conditions.push("alerts.dest_ip = toIPv6(?)".to_owned());
             binds.push(Bind::Text(dst_ip.clone()));
+        }
+        if let Some(cidr) = &self.cidr {
+            conditions.push(
+                "((alerts.src_ip >= toIPv6(?) AND alerts.src_ip <= toIPv6(?)) \
+                 OR (alerts.dest_ip >= toIPv6(?) AND alerts.dest_ip <= toIPv6(?)))"
+                    .to_owned(),
+            );
+            binds.push(Bind::Text(cidr.start.clone()));
+            binds.push(Bind::Text(cidr.end.clone()));
+            binds.push(Bind::Text(cidr.start.clone()));
+            binds.push(Bind::Text(cidr.end.clone()));
         }
         if let Some(dst_port) = self.dst_port {
             conditions.push("alerts.dest_port = ?".to_owned());
@@ -1148,6 +1163,7 @@ async fn load_state_statuses(
         ("asset_name" = Option<String>, Query, description = "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value"),
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
+        ("cidr" = Option<String>, Query, description = "Single IPv4 or IPv6 address or CIDR; matches alerts whose src_ip or dest_ip falls inside the range (bare address means /32 or /128; zero-length prefixes are rejected); ANDed with other filters"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
         ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
@@ -1173,7 +1189,10 @@ pub async fn list_alerts(
         .get("cursor")
         .map(|raw| parse_alert_cursor(raw))
         .transpose()?;
-    let (filters, status_filter) = parse_alert_query_filters(&state, &params).await?;
+    let (mut filters, status_filter) = parse_alert_query_filters(&state, &params).await?;
+    // `cidr` is a list-only filter: other endpoints sharing AlertFilters must
+    // not silently accept it.
+    filters.cidr = parse_cidr_param(&params, "cidr")?;
 
     // Small triage id sets are pushed into ClickHouse as a bounded IN/NOT IN
     // so keyset pagination stays exact; larger sets fall back to a batched
@@ -2683,14 +2702,14 @@ pub(crate) async fn load_alert_states(
         let rows = query
             .fetch_all(pool)
             .await
-            .map_err(|err| ApiError::internal("failed to read alert_state", &err))?;
+            .map_err(|err| db_error("failed to read alert_state", &err))?;
         for row in rows {
             let alert_id: String = row
                 .try_get("alert_id")
-                .map_err(|err| ApiError::internal("failed to read alert_state.alert_id", &err))?;
+                .map_err(|err| db_error("failed to read alert_state.alert_id", &err))?;
             let status: String = row
                 .try_get("status")
-                .map_err(|err| ApiError::internal("failed to read alert_state.status", &err))?;
+                .map_err(|err| db_error("failed to read alert_state.status", &err))?;
             if let Ok(id) = alert_id.parse::<u64>() {
                 states.insert(id, status);
             }
@@ -3883,6 +3902,43 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn cidr_filter_is_validated_and_anded_with_other_filters() {
+        // Only the alert list parses `cidr`; the shared filter constructor must
+        // ignore it so timeseries/groups/dashboard do not accept it silently.
+        assert!(
+            AlertFilters::from_params(&params(&[("cidr", "not-a-cidr")]))
+                .unwrap()
+                .cidr
+                .is_none()
+        );
+        let mut filters = AlertFilters::from_params(&params(&[("src_ip", "10.1.0.5")])).unwrap();
+        filters.cidr = parse_cidr_param(&params(&[("cidr", "10.1.2.3/16")]), "cidr").unwrap();
+        assert!(filters.cidr.is_some());
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        filters.push(&mut conditions, &mut binds);
+        assert_eq!(
+            conditions,
+            vec![
+                "alerts.src_ip = toIPv6(?)".to_owned(),
+                "((alerts.src_ip >= toIPv6(?) AND alerts.src_ip <= toIPv6(?)) OR (alerts.dest_ip >= toIPv6(?) AND alerts.dest_ip <= toIPv6(?)))".to_owned(),
+            ]
+        );
+        assert_eq!(binds.len(), 1 + 4);
+        // Bare IPs are accepted as host prefixes by normalize_cidr.
+        assert!(
+            parse_cidr_param(&params(&[("cidr", "2001:db8::1")]), "cidr")
+                .unwrap()
+                .is_some()
+        );
+        for bad in ["", "not-a-cidr", "10.0.0.0/0", "::/0", "10.0.0.0/33"] {
+            let error = parse_cidr_param(&params(&[("cidr", bad)]), "cidr").unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+            assert_eq!(error.field(), Some("cidr"), "{bad:?}");
+        }
     }
 
     #[test]

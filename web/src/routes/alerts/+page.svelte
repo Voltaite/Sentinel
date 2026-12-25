@@ -548,6 +548,11 @@
 		applyNow();
 	}
 
+	function clearCidrFilter(): void {
+		draft.cidr = '';
+		applyNow();
+	}
+
 	// --- list loading -------------------------------------------------------
 
 	function clearPendingAlerts(): void {
@@ -1707,6 +1712,24 @@
 				</button>
 			</div>
 		</div>
+
+		{#if filters.cidr}
+			<div
+				class="flex flex-wrap items-center justify-between gap-2 border border-primary-line border-l-[3px] border-l-primary bg-primary-tint px-2.5 py-1.5 text-[12px] text-primary"
+				data-testid="alert-cidr-filter"
+			>
+				<span class="min-w-0 break-words">
+					已应用 CIDR 筛选：<span class="num">{filters.cidr}</span>（匹配来源或目标 IP；由链接或 URL 传入）
+				</span>
+				<button
+					type="button"
+					class="btn btn-sm btn-secondary shrink-0"
+					onclick={clearCidrFilter}
+				>
+					清除 CIDR
+				</button>
+			</div>
+		{/if}
 
 		<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
 			<label class="block min-w-0 sm:col-span-2">

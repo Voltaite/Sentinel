@@ -13,6 +13,7 @@ export type AlertFilterChipKey =
 	| 'asset_name'
 	| 'src_ip'
 	| 'dst_ip'
+	| 'cidr'
 	| 'dst_port'
 	| 'proto'
 	| 'asset_group'
@@ -65,6 +66,7 @@ export function describeAlertFilterChips(filters: AlertFilters): AlertFilterChip
 	push('signature_id', '规则编号', filters.signature_id);
 	push('src_ip', '来源 IP', filters.src_ip);
 	push('dst_ip', '目标 IP', filters.dst_ip);
+	push('cidr', 'CIDR 网段', filters.cidr);
 	push('dst_port', '目的端口', filters.dst_port);
 	push('proto', '协议', filters.proto);
 	push('asset_group', '资产组', filters.asset_group);

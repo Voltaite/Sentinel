@@ -7,6 +7,7 @@
 //! idempotent.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
@@ -15,6 +16,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 /// Embedded migrations. The path is relative to the crate root, so the
 /// directory must contain at least one migration when the crate is compiled.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
+
+/// How long a connection waits for a competing SQLite writer before returning
+/// `SQLITE_BUSY`. Five seconds absorbs normal request-sized write bursts while
+/// still letting the API answer 503 `unavailable` instead of hanging.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// SQLite-backed control-plane state.
 #[derive(Debug, Clone)]
@@ -45,7 +51,8 @@ impl SqliteStore {
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal);
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(SQLITE_BUSY_TIMEOUT);
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
@@ -64,7 +71,8 @@ impl SqliteStore {
     pub async fn connect_in_memory() -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .in_memory(true)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(SQLITE_BUSY_TIMEOUT);
 
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
@@ -113,10 +121,11 @@ mod tests {
 
     /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002), the
     /// signature label tables `signature_labels`/`signature_label_meta`
-    /// (migration 0005) and the behavior detection state tables
-    /// `behavior_cooldowns`/`behavior_seen` (migration 0008); the migrations
-    /// must create exactly these.
-    const EXPECTED_TABLES: [&str; 18] = [
+    /// (migration 0005), the behavior detection state tables
+    /// `behavior_cooldowns`/`behavior_seen` (migration 0008) and the watchlist
+    /// tables `watchlist_groups`/`watchlist_targets` (migration 0009); the
+    /// migrations must create exactly these.
+    const EXPECTED_TABLES: [&str; 20] = [
         "alert_state",
         "api_tokens",
         "asset_networks",
@@ -135,6 +144,8 @@ mod tests {
         "signature_labels",
         "suppressions",
         "users",
+        "watchlist_groups",
+        "watchlist_targets",
     ];
 
     async fn migrated_memory_store() -> SqliteStore {
@@ -184,7 +195,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 8, "each migration file must be recorded once");
+        assert_eq!(applied, 9, "each migration file must be recorded once");
     }
 
     #[tokio::test]
@@ -591,6 +602,123 @@ mod tests {
             .await
             .unwrap_or_else(|err| panic!("insert {id} failed: {err}"));
         }
+    }
+
+    #[tokio::test]
+    async fn migration_0009_watchlist_constraints_unique_and_set_null() {
+        let store = migrated_memory_store().await;
+        let pool = store.pool();
+        let now = "2026-12-24T00:00:00.000Z";
+
+        sqlx::query(
+            "INSERT INTO watchlist_groups (id, name, description, created_at, updated_at) \
+             VALUES ('g-1', '核心', '', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO watchlist_groups (id, name, description, created_at, updated_at) \
+             VALUES ('g-core', 'CORE', '', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        // Group names are unique case-insensitively.
+        assert!(
+            sqlx::query(
+                "INSERT INTO watchlist_groups (id, name, description, created_at, updated_at) \
+                 VALUES ('g-2', 'core', '', ?, ?)"
+            )
+            .bind(now)
+            .bind(now)
+            .execute(pool)
+            .await
+            .is_err()
+        );
+
+        sqlx::query(
+            "INSERT INTO watchlist_targets \
+             (id, target_type, value, name, note, group_id, tags, priority, enabled, \
+              created_by, created_at, updated_at) \
+             VALUES ('t-1', 'ip', '10.0.0.1', 'gw', '', 'g-1', '[\"a\"]', 'high', 1, \
+              'u-1', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // UNIQUE(target_type, value): same pair conflicts, different type is fine.
+        assert!(
+            sqlx::query(
+                "INSERT INTO watchlist_targets \
+                 (id, target_type, value, name, created_at, updated_at) \
+                 VALUES ('t-dup', 'ip', '10.0.0.1', 'dup', ?, ?)"
+            )
+            .bind(now)
+            .bind(now)
+            .execute(pool)
+            .await
+            .is_err()
+        );
+        sqlx::query(
+            "INSERT INTO watchlist_targets \
+             (id, target_type, value, name, created_at, updated_at) \
+             VALUES ('t-2', 'domain', '10.0.0.1', 'same value other type', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        for invalid in [
+            "INSERT INTO watchlist_targets (id, target_type, value, name, created_at, updated_at) \
+             VALUES ('bad-1', 'url', 'https://example.com', 'x', 'now', 'now')",
+            "INSERT INTO watchlist_targets (id, target_type, value, name, priority, created_at, updated_at) \
+             VALUES ('bad-2', 'ip', '10.0.0.2', 'x', 'urgent', 'now', 'now')",
+            "INSERT INTO watchlist_targets (id, target_type, value, name, enabled, created_at, updated_at) \
+             VALUES ('bad-3', 'ip', '10.0.0.3', 'x', 2, 'now', 'now')",
+            "INSERT INTO watchlist_targets (id, target_type, value, name, group_id, created_at, updated_at) \
+             VALUES ('bad-4', 'ip', '10.0.0.4', 'x', 'missing-group', 'now', 'now')",
+        ] {
+            assert!(
+                sqlx::query(invalid).execute(pool).await.is_err(),
+                "must reject: {invalid}"
+            );
+        }
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'watchlist_targets' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            vec![
+                "idx_watchlist_targets_group",
+                "idx_watchlist_targets_updated"
+            ]
+        );
+
+        sqlx::query("DELETE FROM watchlist_groups WHERE id = 'g-1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let group_id: Option<String> =
+            sqlx::query_scalar("SELECT group_id FROM watchlist_targets WHERE id = 't-1'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(group_id, None, "ON DELETE SET NULL must clear group_id");
     }
 
     fn temp_name(tag: &str) -> String {
