@@ -2409,6 +2409,60 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         old.behavior.scan_window_secs,
         new.behavior.scan_window_secs
     );
+    check!(
+        "behavior.new_domain_enabled",
+        false,
+        old.behavior.new_domain_enabled,
+        new.behavior.new_domain_enabled
+    );
+    check!(
+        "behavior.new_asn_enabled",
+        false,
+        old.behavior.new_asn_enabled,
+        new.behavior.new_asn_enabled
+    );
+    check!(
+        "behavior.new_fingerprint_enabled",
+        false,
+        old.behavior.new_fingerprint_enabled,
+        new.behavior.new_fingerprint_enabled
+    );
+    check!(
+        "behavior.self_signed_enabled",
+        false,
+        old.behavior.self_signed_enabled,
+        new.behavior.self_signed_enabled
+    );
+    check!(
+        "behavior.exfil_enabled",
+        false,
+        old.behavior.exfil_enabled,
+        new.behavior.exfil_enabled
+    );
+    check!(
+        "behavior.exfil_min_duration_secs",
+        false,
+        old.behavior.exfil_min_duration_secs,
+        new.behavior.exfil_min_duration_secs
+    );
+    check!(
+        "behavior.exfil_min_bytes",
+        false,
+        old.behavior.exfil_min_bytes,
+        new.behavior.exfil_min_bytes
+    );
+    check!(
+        "behavior.exfil_min_ratio",
+        false,
+        old.behavior.exfil_min_ratio,
+        new.behavior.exfil_min_ratio
+    );
+    check!(
+        "behavior.baseline_seed_window_secs",
+        false,
+        old.behavior.baseline_seed_window_secs,
+        new.behavior.baseline_seed_window_secs
+    );
     check!("ntp.enabled", true, old.ntp.enabled, new.ntp.enabled);
     check!("ntp.servers", true, old.ntp.servers, new.ntp.servers);
     check!(
@@ -3882,6 +3936,24 @@ pub struct SettingsPatch {
     pub behavior_scan_min_hosts: Option<u32>,
     /// `behavior.scan_window_secs`.
     pub behavior_scan_window_secs: Option<u64>,
+    /// `behavior.new_domain_enabled`.
+    pub behavior_new_domain_enabled: Option<bool>,
+    /// `behavior.new_asn_enabled`.
+    pub behavior_new_asn_enabled: Option<bool>,
+    /// `behavior.new_fingerprint_enabled`.
+    pub behavior_new_fingerprint_enabled: Option<bool>,
+    /// `behavior.self_signed_enabled`.
+    pub behavior_self_signed_enabled: Option<bool>,
+    /// `behavior.exfil_enabled`.
+    pub behavior_exfil_enabled: Option<bool>,
+    /// `behavior.exfil_min_duration_secs`.
+    pub behavior_exfil_min_duration_secs: Option<u64>,
+    /// `behavior.exfil_min_bytes`.
+    pub behavior_exfil_min_bytes: Option<u64>,
+    /// `behavior.exfil_min_ratio`.
+    pub behavior_exfil_min_ratio: Option<f64>,
+    /// `behavior.baseline_seed_window_secs`.
+    pub behavior_baseline_seed_window_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -4275,6 +4347,33 @@ fn apply_patch(
     }
     if let Some(value) = patch.behavior_scan_window_secs {
         config.behavior.scan_window_secs = value;
+    }
+    if let Some(value) = patch.behavior_new_domain_enabled {
+        config.behavior.new_domain_enabled = value;
+    }
+    if let Some(value) = patch.behavior_new_asn_enabled {
+        config.behavior.new_asn_enabled = value;
+    }
+    if let Some(value) = patch.behavior_new_fingerprint_enabled {
+        config.behavior.new_fingerprint_enabled = value;
+    }
+    if let Some(value) = patch.behavior_self_signed_enabled {
+        config.behavior.self_signed_enabled = value;
+    }
+    if let Some(value) = patch.behavior_exfil_enabled {
+        config.behavior.exfil_enabled = value;
+    }
+    if let Some(value) = patch.behavior_exfil_min_duration_secs {
+        config.behavior.exfil_min_duration_secs = value;
+    }
+    if let Some(value) = patch.behavior_exfil_min_bytes {
+        config.behavior.exfil_min_bytes = value;
+    }
+    if let Some(value) = patch.behavior_exfil_min_ratio {
+        config.behavior.exfil_min_ratio = value;
+    }
+    if let Some(value) = patch.behavior_baseline_seed_window_secs {
+        config.behavior.baseline_seed_window_secs = value;
     }
     Ok(())
 }
@@ -5757,6 +5856,15 @@ url = "https://example.test/rules/multiline.rules"
             behavior_scan_min_ports: Some(25),
             behavior_scan_min_hosts: Some(12),
             behavior_scan_window_secs: Some(120),
+            behavior_new_domain_enabled: Some(false),
+            behavior_new_asn_enabled: Some(false),
+            behavior_new_fingerprint_enabled: Some(false),
+            behavior_self_signed_enabled: Some(false),
+            behavior_exfil_enabled: Some(false),
+            behavior_exfil_min_duration_secs: Some(600),
+            behavior_exfil_min_bytes: Some(2_097_152),
+            behavior_exfil_min_ratio: Some(0.6),
+            behavior_baseline_seed_window_secs: Some(7_200),
             ..SettingsPatch::default()
         };
         let mut actions = Vec::new();
@@ -5781,6 +5889,15 @@ url = "https://example.test/rules/multiline.rules"
         assert_eq!(config.behavior.scan_min_ports, 25);
         assert_eq!(config.behavior.scan_min_hosts, 12);
         assert_eq!(config.behavior.scan_window_secs, 120);
+        assert!(!config.behavior.new_domain_enabled);
+        assert!(!config.behavior.new_asn_enabled);
+        assert!(!config.behavior.new_fingerprint_enabled);
+        assert!(!config.behavior.self_signed_enabled);
+        assert!(!config.behavior.exfil_enabled);
+        assert_eq!(config.behavior.exfil_min_duration_secs, 600);
+        assert_eq!(config.behavior.exfil_min_bytes, 2_097_152);
+        assert!((config.behavior.exfil_min_ratio - 0.6).abs() < f64::EPSILON);
+        assert_eq!(config.behavior.baseline_seed_window_secs, 7_200);
 
         let changed = changed_keys(&Config::default(), &config);
         for key in [
@@ -5802,6 +5919,15 @@ url = "https://example.test/rules/multiline.rules"
             "behavior.scan_min_ports",
             "behavior.scan_min_hosts",
             "behavior.scan_window_secs",
+            "behavior.new_domain_enabled",
+            "behavior.new_asn_enabled",
+            "behavior.new_fingerprint_enabled",
+            "behavior.self_signed_enabled",
+            "behavior.exfil_enabled",
+            "behavior.exfil_min_duration_secs",
+            "behavior.exfil_min_bytes",
+            "behavior.exfil_min_ratio",
+            "behavior.baseline_seed_window_secs",
         ] {
             let entry = changed
                 .iter()
@@ -5824,6 +5950,25 @@ url = "https://example.test/rules/multiline.rules"
         };
         assert_eq!(field.as_deref(), Some("behavior.scan_window_secs"));
         assert!(message.contains("behavior.scan_window_secs"), "{message}");
+
+        // baseline_seed_window_secs must be at least lookback_secs.
+        let mut invalid_seed = Config::default();
+        let seed_patch = SettingsPatch {
+            behavior_lookback_secs: Some(7_200),
+            behavior_baseline_seed_window_secs: Some(3_600),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut invalid_seed, &seed_patch, &mut actions, &mut keys).unwrap();
+        let err = invalid_seed.validate().unwrap_err();
+        let mapped = config_validation_error(err);
+        let SettingsError::InvalidConfig { field, message } = mapped else {
+            panic!("expected invalid config");
+        };
+        assert_eq!(field.as_deref(), Some("behavior.baseline_seed_window_secs"));
+        assert!(
+            message.contains("behavior.baseline_seed_window_secs"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

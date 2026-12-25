@@ -5840,6 +5840,15 @@ async fn behavior_settings_patch_validate_apply_and_need_restart() {
     assert_eq!(body["behavior_scan_min_ports"], 15);
     assert_eq!(body["behavior_scan_min_hosts"], 10);
     assert_eq!(body["behavior_scan_window_secs"], 60);
+    assert_eq!(body["behavior_new_domain_enabled"], true);
+    assert_eq!(body["behavior_new_asn_enabled"], true);
+    assert_eq!(body["behavior_new_fingerprint_enabled"], true);
+    assert_eq!(body["behavior_self_signed_enabled"], true);
+    assert_eq!(body["behavior_exfil_enabled"], true);
+    assert_eq!(body["behavior_exfil_min_duration_secs"], 1800);
+    assert_eq!(body["behavior_exfil_min_bytes"], 104857600);
+    assert_eq!(body["behavior_exfil_min_ratio"], 0.8);
+    assert_eq!(body["behavior_baseline_seed_window_secs"], 86400);
 
     let response = admin_call(
         &test,
@@ -5865,7 +5874,16 @@ async fn behavior_settings_patch_validate_apply_and_need_restart() {
             "behavior_discovery_scan_enabled": false,
             "behavior_scan_min_ports": 20,
             "behavior_scan_min_hosts": 5,
-            "behavior_scan_window_secs": 120
+            "behavior_scan_window_secs": 120,
+            "behavior_new_domain_enabled": false,
+            "behavior_new_asn_enabled": false,
+            "behavior_new_fingerprint_enabled": false,
+            "behavior_self_signed_enabled": false,
+            "behavior_exfil_enabled": false,
+            "behavior_exfil_min_duration_secs": 900,
+            "behavior_exfil_min_bytes": 2097152,
+            "behavior_exfil_min_ratio": 0.7,
+            "behavior_baseline_seed_window_secs": 7200
         })),
     )
     .await;
@@ -5878,6 +5896,11 @@ async fn behavior_settings_patch_validate_apply_and_need_restart() {
     assert_eq!(body["behavior_max_alerts_per_run"], 3);
     assert_eq!(body["behavior_beacon_max_jitter"], 0.2);
     assert_eq!(body["behavior_dns_tunnel_min_entropy"], 3.0);
+    assert_eq!(body["behavior_new_domain_enabled"], false);
+    assert_eq!(body["behavior_exfil_min_duration_secs"], 900);
+    assert_eq!(body["behavior_exfil_min_bytes"], 2097152);
+    assert_eq!(body["behavior_exfil_min_ratio"], 0.7);
+    assert_eq!(body["behavior_baseline_seed_window_secs"], 7200);
 
     // Relationship validation carries the config field name.
     let response = admin_call(
@@ -5893,6 +5916,23 @@ async fn behavior_settings_patch_validate_apply_and_need_restart() {
     let body = body_json(response).await;
     assert_eq!(body["error"]["code"], "invalid_argument");
     assert_eq!(body["error"]["field"], "behavior.scan_window_secs");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "behavior_lookback_secs": 7200,
+            "behavior_baseline_seed_window_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_argument");
+    assert_eq!(body["error"]["field"], "behavior.baseline_seed_window_secs");
 
     let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
     assert_eq!(response.status(), StatusCode::OK);

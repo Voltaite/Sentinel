@@ -9,18 +9,23 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sentinel::behavior::{
-    SIG_BEACON, SIG_DNS_TUNNEL, SIG_MINING, SIG_NEW_HOST, SIG_SCAN, models, queries, run_round,
+    SIG_BEACON, SIG_DNS_TUNNEL, SIG_EXFIL, SIG_MINING, SIG_NEW_ASN, SIG_NEW_DOMAIN,
+    SIG_NEW_FINGERPRINT, SIG_NEW_HOST, SIG_SCAN, SIG_SELF_SIGNED, models, queries, run_round,
 };
 use sentinel::config::{ClickHouseConfig, Config, GeoIpConfig};
 use sentinel::enrich::Enricher;
 use sentinel::enrich::asset::{AssetService, Criticality, NewAsset};
+use sentinel::enrich::geoip::{DatabaseKind, GeoDatabase, GeoIp, GeoIpFile, GeoIpStore, GeoRecord};
 use sentinel::ingest::{AlertRow, DnsRow, FlowRow, HttpRow, TableRow, TlsRow};
 use sentinel::store::{ClickHouseStore, SqliteStore};
+use sentinel_eve::EventTypeMap;
 use tokio::sync::mpsc;
 
 mod support;
@@ -170,6 +175,97 @@ fn tls_row(ts: DateTime<Utc>, src: &str, dest: &str, dest_port: u16, sni: &str) 
         pcap_ref: String::new(),
         raw: String::new(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exfil_flow_row(
+    ts: DateTime<Utc>,
+    src: &str,
+    dest: &str,
+    dest_port: u16,
+    proto: &str,
+    app_proto: &str,
+    duration_secs: i64,
+    bytes_toserver: u64,
+    bytes_toclient: u64,
+) -> FlowRow {
+    let mut row = flow_row(ts, src, dest, dest_port, proto, bytes_toserver);
+    row.app_proto = app_proto.to_owned();
+    row.bytes_toserver = bytes_toserver;
+    row.bytes_toclient = bytes_toclient;
+    row.flow_start = ts - ChronoDuration::seconds(duration_secs);
+    row.flow_end = ts;
+    row
+}
+
+struct FakeGeoDatabase {
+    file: GeoIpFile,
+    records: HashMap<IpAddr, GeoRecord>,
+}
+
+impl GeoDatabase for FakeGeoDatabase {
+    fn kind(&self) -> DatabaseKind {
+        self.file.kind()
+    }
+
+    fn file(&self) -> &GeoIpFile {
+        &self.file
+    }
+
+    fn lookup(&self, ip: IpAddr) -> Result<Option<GeoRecord>, String> {
+        Ok(self.records.get(&ip).cloned())
+    }
+}
+
+fn fake_geo_file(version: &str) -> GeoIpFile {
+    GeoIpFile {
+        path: PathBuf::from(format!("/fake/{version}.mmdb")),
+        source: "test".to_owned(),
+        version: version.to_owned(),
+        build_date: None,
+        sha256: "00".repeat(32),
+        bytes: 1,
+    }
+}
+
+fn fake_asn_enricher() -> Arc<Enricher> {
+    let mut city_records = HashMap::new();
+    let mut asn_records = HashMap::new();
+    for (ip_text, country, asn, org) in [
+        ("198.51.100.10", "US", 64_500u32, "Seed Org"),
+        ("198.51.100.20", "NL", 64_501, "New Org"),
+        ("198.51.100.30", "DE", 64_502, "Noise Org"),
+    ] {
+        let ip: IpAddr = ip_text.parse().unwrap();
+        city_records.insert(
+            ip,
+            GeoRecord {
+                country: country.to_owned(),
+                city: "Test City".to_owned(),
+                asn: 0,
+                org: "Test Country".to_owned(),
+            },
+        );
+        asn_records.insert(
+            ip,
+            GeoRecord {
+                country: String::new(),
+                city: String::new(),
+                asn,
+                org: org.to_owned(),
+            },
+        );
+    }
+    let city = Arc::new(FakeGeoDatabase {
+        file: fake_geo_file("GeoLite2-City"),
+        records: city_records,
+    });
+    let asn = Arc::new(FakeGeoDatabase {
+        file: fake_geo_file("GeoLite2-ASN"),
+        records: asn_records,
+    });
+    let store = GeoIpStore::from_geoip(Arc::new(GeoIp::from_databases(Some(city), Some(asn))));
+    Enricher::from_parts(None, None, None, store, EventTypeMap::builtin())
 }
 
 fn http_row(ts: DateTime<Utc>, src: &str, dest: &str, dest_port: u16, hostname: &str) -> HttpRow {
@@ -1243,4 +1339,1040 @@ async fn periodic_infrastructure_traffic_is_excluded_and_strong_mining_still_ale
         assert!(!summary.contains("ff02:"));
     }
     assert_eq!(triggers.len(), 2, "{triggers:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn baseline_models_seed_wider_window_and_only_alert_on_new_keys() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    let enricher = fake_asn_enricher();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        baseline_seed_window_secs: 86_400,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        ..Default::default()
+    };
+
+    // Historical data only inside the 24h baseline seed window, outside the
+    // 1h lookback window.
+    let old = now - ChronoDuration::hours(12);
+    insert_dns(
+        &store,
+        &[
+            dns_row(
+                old,
+                "10.0.0.1",
+                "10.0.0.53",
+                "old.example.com",
+                "A",
+                "NOERROR",
+            ),
+            dns_row(
+                old,
+                "10.0.0.1",
+                "10.0.0.53",
+                "reverse.example.com",
+                "PTR",
+                "NOERROR",
+            ),
+            dns_row(
+                old,
+                "10.0.0.1",
+                "10.0.0.53",
+                "printer.local",
+                "A",
+                "NOERROR",
+            ),
+            dns_row(
+                old,
+                "198.51.100.5",
+                "10.0.0.53",
+                "external-src.example.com",
+                "A",
+                "NOERROR",
+            ),
+        ],
+    )
+    .await;
+    insert_flows(
+        &store,
+        &[flow_row(old, "10.0.0.10", "198.51.100.10", 443, "TCP", 500)],
+    )
+    .await;
+    let mut seed_tls = tls_row(old, "10.0.0.10", "203.0.113.10", 443, "seed.example.com");
+    seed_tls.ja3 = "seedja3hash".to_owned();
+    seed_tls.ja4 = "SEEDJA4HASH".to_owned();
+    insert_tls(&store, &[seed_tls]).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(
+        drain_alerts(&mut rx).is_empty(),
+        "seed round must not alert"
+    );
+    assert_eq!(outcome.baseline_domains, 1, "{outcome:?}");
+    assert_eq!(outcome.baseline_asns, 1, "{outcome:?}");
+    assert_eq!(outcome.baseline_fingerprints, 1, "{outcome:?}");
+    assert_eq!(outcome.emitted, 0);
+
+    for (kind, key) in [
+        ("domain", "old.example.com"),
+        ("asn", "asn:64500"),
+        ("fingerprint", "ja4:seedja4hash"),
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM behavior_seen \
+             WHERE sensor_id = ? AND kind = ? AND seen_key = ?",
+        )
+        .bind(SENSOR)
+        .bind(kind)
+        .bind(key)
+        .fetch_one(sqlite.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "missing seeded {kind} key {key}");
+    }
+
+    // New data inside the lookback window after the baseline was seeded.
+    let recent = now - ChronoDuration::seconds(10);
+    insert_dns(
+        &store,
+        &[
+            dns_row(
+                recent,
+                "10.0.0.1",
+                "10.0.0.53",
+                "OLD.EXAMPLE.COM.",
+                "A",
+                "NOERROR",
+            ),
+            dns_row(
+                recent,
+                "10.0.0.21",
+                "10.0.0.53",
+                "new.example.com",
+                "A",
+                "NOERROR",
+            ),
+            dns_row(
+                recent,
+                "10.0.0.22",
+                "10.0.0.53",
+                "NEW.example.com.",
+                "A",
+                "NOERROR",
+            ),
+            // Noise: PTR, local suffix and external source must not alert.
+            dns_row(
+                recent,
+                "10.0.0.1",
+                "10.0.0.53",
+                "newptr.example.com",
+                "PTR",
+                "NOERROR",
+            ),
+            dns_row(
+                recent,
+                "10.0.0.1",
+                "10.0.0.53",
+                "newprinter.local",
+                "A",
+                "NOERROR",
+            ),
+            dns_row(
+                recent,
+                "198.51.100.9",
+                "10.0.0.53",
+                "external-new.example.com",
+                "A",
+                "NOERROR",
+            ),
+        ],
+    )
+    .await;
+    insert_flows(
+        &store,
+        &[
+            // Existing ASN refreshed.
+            flow_row(recent, "10.0.0.11", "198.51.100.10", 443, "TCP", 300),
+            // New ASN from two hosts.
+            flow_row(recent, "10.0.0.21", "198.51.100.20", 443, "TCP", 300),
+            flow_row(recent, "10.0.0.22", "198.51.100.20", 8443, "TCP", 300),
+            // Noise: NTP port, ICMP and external source for a new ASN.
+            flow_row(recent, "10.0.0.21", "198.51.100.30", 123, "UDP", 300),
+            flow_row(recent, "10.0.0.21", "198.51.100.30", 443, "ICMP", 300),
+            flow_row(recent, "198.51.100.30", "203.0.113.30", 443, "TCP", 300),
+        ],
+    )
+    .await;
+    let mut existing_tls = tls_row(recent, "10.0.0.10", "203.0.113.10", 443, "seed.example.com");
+    existing_tls.ja3 = "seedja3hash".to_owned();
+    existing_tls.ja4 = "seedja4hash".to_owned();
+    let mut new_tls_1 = tls_row(recent, "10.0.0.21", "203.0.113.21", 443, "new1.example.com");
+    new_tls_1.ja3 = "someja3".to_owned();
+    new_tls_1.ja4 = "NEWJA4HASH".to_owned();
+    let mut new_tls_2 = tls_row(recent, "10.0.0.22", "203.0.113.22", 443, "new2.example.com");
+    new_tls_2.ja3 = "otherja3".to_owned();
+    new_tls_2.ja4 = "newja4hash".to_owned();
+    let mut empty_tls = tls_row(
+        recent,
+        "10.0.0.23",
+        "203.0.113.23",
+        443,
+        "empty.example.com",
+    );
+    empty_tls.ja3 = String::new();
+    empty_tls.ja4 = String::new();
+    let mut internal_tls = tls_row(
+        recent,
+        "10.0.0.24",
+        "10.0.0.25",
+        443,
+        "internal.example.com",
+    );
+    internal_tls.ja3 = "internalja3".to_owned();
+    internal_tls.ja4 = "internalja4".to_owned();
+    insert_tls(
+        &store,
+        &[existing_tls, new_tls_1, new_tls_2, empty_tls, internal_tls],
+    )
+    .await;
+
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 3, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 3);
+    let by_signature: HashMap<u32, &AlertRow> = alerts
+        .iter()
+        .map(|alert| (alert.signature_id, alert))
+        .collect();
+    assert_eq!(by_signature.len(), 3);
+
+    let expectations: [(u32, &str, &str, &str, &str); 3] = [
+        (
+            SIG_NEW_DOMAIN,
+            "new_domain",
+            "新增域名",
+            "行为检测：新增域名",
+            "behavior_new_domain",
+        ),
+        (
+            SIG_NEW_ASN,
+            "new_asn",
+            "新增 ASN",
+            "行为检测：新增外联 ASN",
+            "behavior_new_asn",
+        ),
+        (
+            SIG_NEW_FINGERPRINT,
+            "new_fingerprint",
+            "新增指纹",
+            "行为检测：新增 TLS 指纹",
+            "behavior_new_fingerprint",
+        ),
+    ];
+    for (signature_id, model, model_name, signature, event_type) in expectations {
+        let alert = by_signature
+            .get(&signature_id)
+            .unwrap_or_else(|| panic!("missing {model}"));
+        assert_eq!(alert.signature, signature);
+        assert_eq!(alert.event_type, event_type);
+        assert_eq!(alert.rule_source, "behavior");
+        assert_eq!(alert.category, "行为检测");
+        assert_eq!(alert.action, "allowed");
+        assert_eq!(
+            alert.tags,
+            vec!["行为检测".to_owned(), model_name.to_owned()]
+        );
+        let raw = parse_raw(alert);
+        assert_eq!(raw["event_type"], event_type);
+        assert_eq!(raw["behavior"]["model"], model);
+        assert_eq!(raw["behavior"]["model_name"], model_name);
+        let evidence = &raw["behavior"]["evidence"];
+        match model {
+            "new_domain" => {
+                assert_eq!(evidence["domain"], "new.example.com");
+                assert_eq!(evidence["queries"], 2);
+                assert_eq!(evidence["hosts"], 2);
+                let hosts = evidence["sample_hosts"].as_array().unwrap();
+                assert_eq!(hosts.len(), 2);
+                assert!(hosts.iter().any(|host| host == "10.0.0.21"));
+                assert!(hosts.iter().any(|host| host == "10.0.0.22"));
+                assert!(evidence["first_seen"].as_str().is_some());
+            }
+            "new_asn" => {
+                assert_eq!(evidence["asn"], 64_501);
+                assert_eq!(evidence["org"], "New Org");
+                assert_eq!(evidence["country"], "NL");
+                assert_eq!(evidence["connections"], 2);
+                assert_eq!(evidence["hosts"], 2);
+                assert_eq!(evidence["destinations"], 1);
+                assert_eq!(
+                    evidence["sample_destinations"].as_array().unwrap(),
+                    &vec![serde_json::json!("198.51.100.20")]
+                );
+                assert_eq!(
+                    evidence["sample_hosts"].as_array().unwrap(),
+                    &vec![
+                        serde_json::json!("10.0.0.21"),
+                        serde_json::json!("10.0.0.22"),
+                    ]
+                );
+                assert!(evidence["first_seen"].as_str().is_some());
+            }
+            "new_fingerprint" => {
+                assert_eq!(evidence["fingerprint_kind"], "ja4");
+                assert_eq!(evidence["fingerprint"], "newja4hash");
+                assert_eq!(evidence["ja4"], "newja4hash");
+                assert_eq!(evidence["connections"], 2);
+                assert_eq!(evidence["hosts"], 2);
+                assert_eq!(evidence["destinations"], 2);
+                assert_eq!(evidence["sample_hosts"].as_array().unwrap().len(), 2);
+                assert_eq!(evidence["sample_destinations"].as_array().unwrap().len(), 2);
+                assert_eq!(evidence["fingerprint"], "newja4hash");
+                assert!(evidence["first_seen"].as_str().is_some());
+            }
+            other => panic!("unexpected model {other}"),
+        }
+    }
+
+    // New keys are recorded after delivery and have matching cooldowns.
+    for (model, kind, key) in [
+        ("new_domain", "domain", "new.example.com"),
+        ("new_asn", "asn", "asn:64501"),
+        ("new_fingerprint", "fingerprint", "ja4:newja4hash"),
+    ] {
+        let seen: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM behavior_seen \
+             WHERE sensor_id = ? AND kind = ? AND seen_key = ?",
+        )
+        .bind(SENSOR)
+        .bind(kind)
+        .bind(key)
+        .fetch_one(sqlite.pool())
+        .await
+        .unwrap();
+        assert_eq!(seen, 1, "missing seen key {key}");
+        let cooldown: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM behavior_cooldowns \
+             WHERE sensor_id = ? AND model = ? AND dedup_key = ?",
+        )
+        .bind(SENSOR)
+        .bind(model)
+        .bind(key)
+        .fetch_one(sqlite.pool())
+        .await
+        .unwrap();
+        assert_eq!(cooldown, 1, "missing cooldown for {model}/{key}");
+    }
+    // Existing keys were refreshed to this round's time without alerting.
+    let refreshed: i64 = sqlx::query_scalar(
+        "SELECT last_seen_at FROM behavior_seen \
+         WHERE sensor_id = ? AND kind = 'domain' AND seen_key = 'old.example.com'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(refreshed, now.timestamp());
+
+    // Same round again: the delivered keys are now seen, so baseline models
+    // produce no new findings and nothing re-alerts.
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.emitted, 0, "{outcome:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn self_signed_and_exfil_trigger_and_filter_noise() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        ..Default::default()
+    };
+
+    let ts = now - ChronoDuration::seconds(30);
+    let not_before = now - ChronoDuration::days(10);
+    let not_after = now + ChronoDuration::days(80);
+
+    let mut self_1 = tls_row(ts, "10.0.0.30", "203.0.113.30", 443, "self.example.com");
+    self_1.subject = "CN=Self, O=Lab".to_owned();
+    self_1.issuer = "o=lab, cn=self".to_owned();
+    self_1.fingerprint = "fp-self-1".to_owned();
+    self_1.not_before = not_before;
+    self_1.not_after = not_after;
+    let mut self_2 = tls_row(ts, "10.0.0.31", "203.0.113.31", 443, "self2.example.com");
+    self_2.subject = "CN=Self, O=Lab".to_owned();
+    self_2.issuer = "O=Lab, CN=Self".to_owned();
+    self_2.fingerprint = "fp-self-1".to_owned();
+    self_2.not_before = not_before;
+    self_2.not_after = not_after;
+    let mut normal = tls_row(ts, "10.0.0.32", "203.0.113.32", 443, "good.example.com");
+    normal.subject = "CN=www.good.example.com".to_owned();
+    normal.issuer = "CN=Good CA".to_owned();
+    normal.fingerprint = "fp-good".to_owned();
+    normal.not_before = not_before;
+    normal.not_after = not_after;
+    let mut internal = tls_row(ts, "10.0.0.33", "10.0.0.34", 443, "internal.example.com");
+    internal.subject = "CN=Self, O=Lab".to_owned();
+    internal.issuer = "CN=Self, O=Lab".to_owned();
+    internal.fingerprint = "fp-internal".to_owned();
+    internal.not_before = not_before;
+    internal.not_after = not_after;
+    insert_tls(&store, &[self_1, self_2, normal, internal]).await;
+
+    let bytes_120mib: u64 = 120 * 1024 * 1024;
+    let bytes_10mib: u64 = 10 * 1024 * 1024;
+    let bytes_100mib: u64 = 100 * 1024 * 1024;
+    let bytes_50mib: u64 = 50 * 1024 * 1024;
+    let bytes_200mib: u64 = 200 * 1024 * 1024;
+    let flows = vec![
+        // Positive control: long-lived and large outbound with high ratio.
+        exfil_flow_row(
+            ts,
+            "10.0.0.40",
+            "203.0.113.40",
+            443,
+            "TCP",
+            "tls",
+            1_900,
+            bytes_120mib,
+            bytes_10mib,
+        ),
+        // Short duration.
+        exfil_flow_row(
+            ts,
+            "10.0.0.41",
+            "203.0.113.41",
+            443,
+            "TCP",
+            "tls",
+            1_000,
+            bytes_200mib,
+            0,
+        ),
+        // Too few outbound bytes.
+        exfil_flow_row(
+            ts,
+            "10.0.0.42",
+            "203.0.113.42",
+            443,
+            "TCP",
+            "tls",
+            3_600,
+            bytes_50mib,
+            0,
+        ),
+        // Low outbound ratio.
+        exfil_flow_row(
+            ts,
+            "10.0.0.43",
+            "203.0.113.43",
+            443,
+            "TCP",
+            "tls",
+            3_600,
+            bytes_120mib,
+            bytes_100mib,
+        ),
+        // Internal destination.
+        exfil_flow_row(
+            ts,
+            "10.0.0.44",
+            "10.0.0.45",
+            443,
+            "TCP",
+            "tls",
+            3_600,
+            bytes_200mib,
+            0,
+        ),
+        // Periodic port, ICMP and app_proto=dns must not trigger.
+        exfil_flow_row(
+            ts,
+            "10.0.0.46",
+            "203.0.113.46",
+            53,
+            "UDP",
+            "dns",
+            3_600,
+            bytes_200mib,
+            0,
+        ),
+        exfil_flow_row(
+            ts,
+            "10.0.0.47",
+            "203.0.113.47",
+            443,
+            "ICMP",
+            "",
+            3_600,
+            bytes_200mib,
+            0,
+        ),
+        exfil_flow_row(
+            ts,
+            "10.0.0.48",
+            "203.0.113.48",
+            443,
+            "TCP",
+            "dns",
+            3_600,
+            bytes_200mib,
+            0,
+        ),
+    ];
+    insert_flows(&store, &flows).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 2, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 2);
+    let by_signature: HashMap<u32, &AlertRow> = alerts
+        .iter()
+        .map(|alert| (alert.signature_id, alert))
+        .collect();
+    assert_eq!(by_signature.len(), 2);
+
+    let self_signed = by_signature
+        .get(&SIG_SELF_SIGNED)
+        .expect("self_signed alert");
+    assert_eq!(self_signed.signature, "行为检测：自签证书");
+    assert_eq!(self_signed.event_type, "behavior_self_signed");
+    assert_eq!(
+        self_signed.tags,
+        vec!["行为检测".to_owned(), "自签证书".to_owned()]
+    );
+    let raw = parse_raw(self_signed);
+    assert_eq!(raw["event_type"], "behavior_self_signed");
+    assert_eq!(raw["behavior"]["model"], "self_signed");
+    assert_eq!(raw["behavior"]["model_name"], "自签证书");
+    let evidence = &raw["behavior"]["evidence"];
+    assert_eq!(evidence["fingerprint"], "fp-self-1");
+    assert_eq!(evidence["connections"], 2);
+    assert_eq!(evidence["hosts"], 2);
+    assert!(evidence["first_seen"].as_str().is_some());
+    assert_eq!(evidence["validity_days"], 90);
+    assert_eq!(evidence["tls_version"], "TLSv1.3");
+    assert!(evidence.get("subject").is_some());
+    assert!(evidence.get("issuer").is_some());
+    assert!(evidence.get("sni").is_some());
+    assert!(evidence.get("not_before").is_some());
+    assert!(evidence.get("not_after").is_some());
+    assert_eq!(evidence["sample_hosts"].as_array().unwrap().len(), 2);
+    assert_eq!(evidence["sample_destinations"].as_array().unwrap().len(), 2);
+    let score = raw["behavior"]["score"].as_u64().unwrap();
+    assert!((72..=84).contains(&score), "score {score}");
+    assert_eq!(self_signed.severity, 3);
+
+    let exfil = by_signature.get(&SIG_EXFIL).expect("exfil alert");
+    assert_eq!(exfil.signature, "行为检测：长连接大流量外传");
+    assert_eq!(exfil.event_type, "behavior_exfil");
+    assert_eq!(
+        exfil.tags,
+        vec!["行为检测".to_owned(), "异常外传".to_owned()]
+    );
+    assert_eq!(exfil.dest_port, 443);
+    assert_eq!(exfil.proto, "TCP");
+    let raw = parse_raw(exfil);
+    assert_eq!(raw["event_type"], "behavior_exfil");
+    assert_eq!(raw["behavior"]["model"], "exfil");
+    assert_eq!(raw["behavior"]["model_name"], "异常外传");
+    let evidence = &raw["behavior"]["evidence"];
+    assert_eq!(evidence["duration_secs"], 1_900);
+    assert_eq!(evidence["bytes_toserver"], bytes_120mib);
+    assert_eq!(evidence["bytes_toclient"], bytes_10mib);
+    assert_eq!(evidence["outbound_ratio"], 0.923);
+    assert_eq!(evidence["proto"], "TCP");
+    assert_eq!(evidence["app_proto"], "tls");
+    let reasons = evidence["reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|reason| reason == "long_connection"));
+    assert!(reasons.iter().any(|reason| reason == "large_outbound"));
+    assert!(evidence.get("packets_toserver").is_some());
+    assert!(evidence.get("packets_toclient").is_some());
+    assert!(evidence.get("flow_start").is_some());
+    assert!(evidence.get("flow_end").is_some());
+    let score = raw["behavior"]["score"].as_u64().unwrap();
+    assert!((70..=90).contains(&score), "score {score}");
+    assert!(exfil.severity <= 3);
+    let dedup_key: String = sqlx::query_scalar(
+        "SELECT dedup_key FROM behavior_cooldowns \
+         WHERE sensor_id = ? AND model = 'exfil'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(dedup_key, "10.0.0.40>203.0.113.40:443/TCP");
+
+    // Immediate repeat is suppressed by cooldown and does not re-alert.
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert!(outcome.skipped_cooldown >= 2, "{outcome:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn tls_bounded_fields_fingerprint_destinations_and_ja3_only() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        baseline_seed_window_secs: 86_400,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    // Seed fingerprint baseline with one historical identity.
+    let old = now - ChronoDuration::hours(12);
+    let mut seed_tls = tls_row(old, "10.0.0.10", "203.0.113.10", 443, "seed.example.com");
+    seed_tls.ja4 = "seedfp1234".to_owned();
+    insert_tls(&store, &[seed_tls]).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.baseline_fingerprints, 1, "{outcome:?}");
+
+    let recent = now - ChronoDuration::seconds(10);
+    let mut tls_rows = Vec::new();
+
+    // JA3-only fingerprint across 4 distinct destinations (sample is capped
+    // at 3 while the total count must stay 4). SNI and tls_version stay empty.
+    for (index, dest) in [
+        "203.0.113.50",
+        "203.0.113.51",
+        "203.0.113.52",
+        "203.0.113.53",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut row = tls_row(
+            recent - ChronoDuration::seconds(index as i64),
+            "10.0.0.60",
+            dest,
+            443,
+            "",
+        );
+        row.ja3 = "ja3onlyhash".to_owned();
+        row.tls_version = String::new();
+        tls_rows.push(row);
+    }
+
+    // Overlong JA4 (200 chars) must be treated as missing and fall back to JA3.
+    let overlong_ja4 = "j".repeat(200);
+    let mut fallback = tls_row(recent, "10.0.0.61", "203.0.113.60", 443, "");
+    fallback.ja3 = "fallbackja3".to_owned();
+    fallback.ja4 = overlong_ja4;
+    tls_rows.push(fallback);
+
+    // Overlong SNI must not be returned in evidence but the row still groups.
+    let mut long_sni = tls_row(recent, "10.0.0.62", "203.0.113.61", 443, "");
+    long_sni.ja4 = "boundedja4sni".to_owned();
+    long_sni.sni = "s".repeat(300);
+    tls_rows.push(long_sni);
+
+    // Self-signed cert A: one normal row plus one row with overlong
+    // SNI/tls_version (same cert identity, counted in connections) and one
+    // row with the same fingerprint but overlong subject/issuer (excluded by
+    // the SQL length(subject/issuer) <= 512 filter, so it never enters the
+    // candidate set).
+    let not_before = now - ChronoDuration::days(1);
+    let not_after = now + ChronoDuration::days(89);
+    let mut cert_a_normal = tls_row(recent, "10.0.0.70", "203.0.113.70", 443, "bounded.example");
+    cert_a_normal.subject = "CN=BoundA, O=Lab".to_owned();
+    cert_a_normal.issuer = "O=Lab, CN=BoundA".to_owned();
+    cert_a_normal.fingerprint = "fp-bounded-a".to_owned();
+    cert_a_normal.tls_version = "TLSv1.3".to_owned();
+    cert_a_normal.not_before = not_before;
+    cert_a_normal.not_after = not_after;
+    tls_rows.push(cert_a_normal);
+    let mut cert_a_overlong = tls_row(recent, "10.0.0.71", "203.0.113.71", 443, "");
+    cert_a_overlong.subject = "CN=BoundA, O=Lab".to_owned();
+    cert_a_overlong.issuer = "O=Lab, CN=BoundA".to_owned();
+    cert_a_overlong.fingerprint = "fp-bounded-a".to_owned();
+    cert_a_overlong.sni = "s".repeat(300);
+    cert_a_overlong.tls_version = "T".repeat(100);
+    cert_a_overlong.not_before = not_before;
+    cert_a_overlong.not_after = not_after;
+    tls_rows.push(cert_a_overlong);
+    let overlong_dn = format!("CN={}", "a".repeat(600));
+    let mut cert_a_long_dn = tls_row(recent, "10.0.0.72", "203.0.113.72", 443, "longdn.example");
+    cert_a_long_dn.subject = overlong_dn.clone();
+    cert_a_long_dn.issuer = overlong_dn;
+    cert_a_long_dn.fingerprint = "fp-bounded-a".to_owned();
+    cert_a_long_dn.not_before = not_before;
+    cert_a_long_dn.not_after = not_after;
+    tls_rows.push(cert_a_long_dn);
+
+    // Self-signed cert B: only empty/overlong SNI and tls_version rows.
+    for host in ["10.0.0.80", "10.0.0.81"] {
+        let mut row = tls_row(recent, host, "203.0.113.80", 443, "");
+        row.subject = "CN=BoundB, O=Lab".to_owned();
+        row.issuer = "CN=BoundB, O=Lab".to_owned();
+        row.fingerprint = "fp-bounded-b".to_owned();
+        row.sni = "s".repeat(300);
+        row.tls_version = "T".repeat(100);
+        row.not_before = not_before;
+        row.not_after = not_after;
+        tls_rows.push(row);
+    }
+    // Self-signed cert C: overlong fingerprint is treated as missing, so the
+    // valid self-signed DN falls back to the cert:dn: dedup key.
+    let mut cert_c = tls_row(recent, "10.0.0.90", "203.0.113.90", 443, "boundc.example");
+    cert_c.subject = "CN=BoundC, O=Lab".to_owned();
+    cert_c.issuer = "O=Lab, CN=BoundC".to_owned();
+    cert_c.fingerprint = "f".repeat(200);
+    cert_c.not_before = not_before;
+    cert_c.not_after = not_after;
+    tls_rows.push(cert_c);
+    insert_tls(&store, &tls_rows).await;
+
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 6, "{outcome:?}");
+    assert_eq!(alerts.len(), 6);
+    assert!(alerts.iter().all(|alert| {
+        !alert.raw.contains(&"s".repeat(100))
+            && !alert.raw.contains(&"j".repeat(100))
+            && !alert.raw.contains(&"f".repeat(100))
+    }));
+
+    let fingerprint_alerts: Vec<(&AlertRow, serde_json::Value)> = alerts
+        .iter()
+        .filter(|alert| alert.signature_id == SIG_NEW_FINGERPRINT)
+        .map(|alert| (alert, parse_raw(alert)))
+        .collect();
+    assert_eq!(fingerprint_alerts.len(), 3);
+    let ja3_only = fingerprint_alerts
+        .iter()
+        .find(|(_, raw)| raw["behavior"]["evidence"]["fingerprint"] == "ja3onlyhash")
+        .expect("ja3-only fingerprint alert");
+    let evidence = &ja3_only.1["behavior"]["evidence"];
+    assert_eq!(ja3_only.0.event_type, "behavior_new_fingerprint");
+    assert_eq!(evidence["fingerprint_kind"], "ja3");
+    assert_eq!(evidence["ja4"], "");
+    assert_eq!(evidence["ja3"], "ja3onlyhash");
+    assert_eq!(evidence["sni"], "");
+    assert_eq!(evidence["connections"], 4);
+    assert_eq!(evidence["hosts"], 1);
+    assert_eq!(evidence["destinations"], 4);
+    let samples = evidence["sample_destinations"].as_array().unwrap();
+    assert_eq!(samples.len(), 3, "sample is capped while total stays 4");
+    let expected_score = models::new_fingerprint_score(4, 1, 4);
+    assert_eq!(
+        ja3_only.1["behavior"]["score"].as_u64().unwrap(),
+        u64::from(expected_score)
+    );
+    assert_eq!(ja3_only.0.severity, 4);
+
+    let fallback = fingerprint_alerts
+        .iter()
+        .find(|(_, raw)| raw["behavior"]["evidence"]["fingerprint"] == "fallbackja3")
+        .expect("overlong ja4 fallback alert");
+    assert_eq!(
+        fallback.1["behavior"]["evidence"]["fingerprint_kind"],
+        "ja3"
+    );
+    assert_eq!(fallback.1["behavior"]["evidence"]["ja4"], "");
+
+    let bounded_sni = fingerprint_alerts
+        .iter()
+        .find(|(_, raw)| raw["behavior"]["evidence"]["fingerprint"] == "boundedja4sni")
+        .expect("overlong sni fingerprint alert");
+    assert_eq!(bounded_sni.1["behavior"]["evidence"]["sni"], "");
+
+    let self_signed_alerts: Vec<(&AlertRow, serde_json::Value)> = alerts
+        .iter()
+        .filter(|alert| alert.signature_id == SIG_SELF_SIGNED)
+        .map(|alert| (alert, parse_raw(alert)))
+        .collect();
+    assert_eq!(self_signed_alerts.len(), 3);
+    let cert_a = self_signed_alerts
+        .iter()
+        .find(|(_, raw)| raw["behavior"]["evidence"]["fingerprint"] == "fp-bounded-a")
+        .expect("cert A alert");
+    let evidence = &cert_a.1["behavior"]["evidence"];
+    assert_eq!(cert_a.0.event_type, "behavior_self_signed");
+    assert_eq!(evidence["sni"], "bounded.example");
+    assert_eq!(evidence["tls_version"], "TLSv1.3");
+    assert_eq!(evidence["connections"], 2);
+    assert_eq!(evidence["hosts"], 2);
+    assert_eq!(evidence["validity_days"], 90);
+    assert!(evidence["first_seen"].as_str().is_some());
+    assert_eq!(
+        cert_a.1["behavior"]["evidence"]["subject"],
+        "CN=BoundA, O=Lab"
+    );
+
+    let cert_b = self_signed_alerts
+        .iter()
+        .find(|(_, raw)| raw["behavior"]["evidence"]["fingerprint"] == "fp-bounded-b")
+        .expect("cert B alert");
+    let evidence = &cert_b.1["behavior"]["evidence"];
+    assert_eq!(evidence["sni"], "");
+    assert_eq!(evidence["tls_version"], "");
+    assert_eq!(evidence["connections"], 2);
+    assert_eq!(evidence["hosts"], 2);
+
+    let cert_c = self_signed_alerts
+        .iter()
+        .find(|(_, raw)| raw["behavior"]["evidence"]["subject"] == "CN=BoundC, O=Lab")
+        .expect("cert C alert");
+    let evidence = &cert_c.1["behavior"]["evidence"];
+    assert_eq!(evidence["fingerprint"], "");
+    assert_eq!(evidence["sni"], "boundc.example");
+    assert_eq!(evidence["tls_version"], "TLSv1.3");
+    assert_eq!(evidence["connections"], 1);
+    assert_eq!(evidence["hosts"], 1);
+    let cert_c_cooldown: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_cooldowns \
+         WHERE sensor_id = ? AND model = 'self_signed' \
+         AND dedup_key = 'cert:dn:cn=boundc,o=lab'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(cert_c_cooldown, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn empty_seed_retries_and_missing_geoip_skips_asn() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        baseline_seed_window_secs: 86_400,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+
+    // Round 1: empty seed window writes nothing and does not alert.
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.baseline_domains, 0, "{outcome:?}");
+    let seen: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'domain'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(seen, 0);
+
+    // First historical data inside the wider seed window: the next round
+    // retries seeding, writes the baseline silently and does not alert.
+    let old = now - ChronoDuration::hours(2);
+    insert_dns(
+        &store,
+        &[dns_row(
+            old,
+            "10.0.0.1",
+            "10.0.0.53",
+            "old-retry.example.com",
+            "A",
+            "NOERROR",
+        )],
+    )
+    .await;
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.baseline_domains, 1, "{outcome:?}");
+    let seen: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'domain'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(seen, 1);
+
+    // A recent new domain after seeding alerts normally.
+    let recent = now - ChronoDuration::seconds(10);
+    insert_dns(
+        &store,
+        &[dns_row(
+            recent,
+            "10.0.0.1",
+            "10.0.0.53",
+            "new-retry.example.com",
+            "A",
+            "NOERROR",
+        )],
+    )
+    .await;
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 1, "{outcome:?}");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].signature_id, SIG_NEW_DOMAIN);
+    assert_eq!(
+        parse_raw(&alerts[0])["behavior"]["evidence"]["domain"],
+        "new-retry.example.com"
+    );
+
+    // Missing enricher: new_asn stays enabled but skips silently without
+    // seeding or alerting.
+    let asn_behavior = sentinel::config::BehaviorConfig {
+        new_domain_enabled: false,
+        new_asn_enabled: true,
+        ..behavior.clone()
+    };
+    let recent_flow = now - ChronoDuration::seconds(10);
+    insert_flows(
+        &store,
+        &[flow_row(
+            recent_flow,
+            "10.0.0.90",
+            "198.51.100.77",
+            443,
+            "TCP",
+            500,
+        )],
+    )
+    .await;
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &asn_behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.emitted, 0);
+    assert_eq!(outcome.baseline_asns, 0, "{outcome:?}");
+
+    // Empty GeoIP (asn = 0) also skips silently.
+    let empty_enricher = Enricher::from_parts(
+        None,
+        None,
+        None,
+        GeoIpStore::from_geoip(Arc::new(GeoIp::empty())),
+        EventTypeMap::builtin(),
+    );
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &asn_behavior,
+        Some(empty_enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.emitted, 0);
+    assert_eq!(outcome.baseline_asns, 0, "{outcome:?}");
+    let asn_seen: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'asn'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(asn_seen, 0);
 }

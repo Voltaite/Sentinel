@@ -263,6 +263,11 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
 	exfiltration: '数据外传',
 	remote_access: '远程访问',
 	behavior: '行为检测',
+	behavior_new_domain: '新增域名',
+	behavior_new_asn: '新增 ASN',
+	behavior_new_fingerprint: '新增指纹',
+	behavior_self_signed: '自签证书',
+	behavior_exfil: '异常外传',
 	other: '其他'
 };
 

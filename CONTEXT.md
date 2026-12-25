@@ -4489,3 +4489,138 @@
   10. SQLite busy/locked/`PoolTimedOut` → 503 `unavailable` 已统一映射。
   此外：样本最近最多 10 条（`LIMIT 11` 判截断）、`by_status` 采样最新 5000 个告警（`LIMIT 5001` 判截断）、`cidr` 仅 `/alerts` 与 `/flows` 列表端点支持、目标总数上限 1000/分组 100。详见 `docs/KNOWN_ISSUES.md` §4.13。
 - **文档指针**：`docs/USER.md` §5A（及 §1/§2.1/§8）；`docs/ADMIN.md` §2.10、§3；`docs/ARCHITECTURE.md` §3.4/§3.5/§3.7/§4.7/§5.4/§5.5/§6.1/§6.2/§6.4；`docs/PLAN.md` §6.5/§6.9/§7.2/§7.4/§8.2/§9/§10；`docs/KNOWN_ISSUES.md` §4.13；`docs/CHANGELOG.md` 未发布条目；`web/README.md`；`web/DESIGN_SCIFI.md` §3.2/§5.12；`web/DESIGN_OVERVIEW.md` §4/§17.3。
+
+## 未知威胁基线检测（2026-12-25，分支 `unknown-baseline`）
+
+> 当前行为检测计数口径以本节为准：`[behavior]` 共 27 项设置，行为模型为原有 4 类
+> （6 个签名）+ 新增 5 个未知威胁基线模型（5 个签名），共 11 个固定签名
+> （SID 9100001–9100011）、6 种行为事件类型。
+
+- **目标与范围**：在现有行为检测引擎内新增 5 个未知威胁基线模型（新增域名、新增 ASN、
+  新增指纹、自签证书、异常外传）及 9 项配置，扩展现有告警契约与前端展示/设置；
+  不改实时 EVE 管线，不新增独立 API/CLI 命令，不改告警表结构、不新增依赖。
+- **模型 / 事件类型 / 签名 / SID**：
+  - `new_domain` /「新增域名」/ SID 9100007 / `event_type = behavior_new_domain` /
+    「行为检测：新增域名」。
+  - `new_asn` /「新增 ASN」/ SID 9100008 / `event_type = behavior_new_asn` /
+    「行为检测：新增外联 ASN」。
+  - `new_fingerprint` /「新增指纹」/ SID 9100009 / `event_type =
+    behavior_new_fingerprint` / 「行为检测：新增 TLS 指纹」。
+  - `self_signed` /「自签证书」/ SID 9100010 / `event_type = behavior_self_signed` /
+    「行为检测：自签证书」。
+  - `exfil` /「异常外传」/ SID 9100011 / `event_type = behavior_exfil` /
+    「行为检测：长连接大流量外传」。
+  - 原有 4 类模型（beacon/dns_tunnel/mining/discovery_scan 下 new_host/new_service/
+    scan）语义与阈值不变，事件类型仍为 `behavior`；行为告警共 6 种事件类型
+    （`behavior` + 5 个新值），`rule_source="behavior"`、`category="行为检测"`、
+    `action="allowed"`、`flow_id=0`，固定 SID 9100001–9100011。`labels.rs` 内置签名
+    中文回退扩为 11 个。
+- **配置（9 项新增，`[behavior]` 共 27 项，全部 `needs_restart` / hot=false）**：
+  - `new_domain_enabled`=true、`new_asn_enabled`=true、`new_fingerprint_enabled`=true、
+    `self_signed_enabled`=true、`exfil_enabled`=true；
+  - `exfil_min_duration_secs`=1800（60..=86400）、`exfil_min_bytes`=104857600
+    （1 MiB..=10 GiB，1048576..=10737418240）、`exfil_min_ratio`=0.8（0.5..=1.0）；
+  - `baseline_seed_window_secs`=86400（3600..=604800，且必须 >= `lookback_secs`）。
+  - 校验在 `Config::validate`、`config check`、`serve` 启动与设置页 PATCH 共用；
+    设置页跨字段校验播种窗口 ≥ 回溯窗口，错误回填到对应字段。
+- **状态 / 基线 / 冷启动**：复用 SQLite `behavior_seen`（新增 kind `domain`、`asn`、
+  `fingerprint`），不新增 SQLite/ClickHouse 迁移、表或物化视图（SQLite 9 个迁移/
+  20 张业务表、ClickHouse 3 个迁移/10 张表不变）。每个基线 kind 首次检测时用
+  `baseline_seed_window_secs`（默认 24h）窗口静默播种（不产生告警）；空结果不写
+  基线、下一轮继续尝试；之后每轮用 `lookback_secs`（默认 1h）检测未见过的新键；
+  已见键刷新 `last_seen_at`；新键仅在告警成功投递后写入 seen。种子查询超时
+  `query_timeout_ms * 3` 封顶 60,000ms（默认 10s → 30s；SQL `max_execution_time`
+  按秒向上取整、客户端 `tokio` 按毫秒计时，非整秒时客户端略先超时，属安全方向），
+  其余用 `query_timeout_ms`；种子失败按模型独立 warn，下一轮按 `interval_secs`
+  （默认 300s）重试（无额外退避状态/无新表）；种子写入单事务每批 150 行多行
+  upsert（幂等，保留首次发现时间；同批重复 key 按首次 `first_seen_at`、最后一次
+  `last_seen_at`/`observed_count` 合并，对齐旧逐条 upsert）；已见键查询按 100 键
+  分块加载全部候选（不设 1000 键截断）。候选/查询有界：种子域名 20,000、ASN 目的 IP 5,000、指纹 5,000；
+  检测域名 5,000、ASN 目的 IP 2,000、指纹 2,000、自签证书分组 1,000、外传 100
+  条流；按连接数/查询数（外传按 `bytes_toserver`）降序取 top-N，候选超限低频键
+  可能漏检，种子截断时未播种旧键后续可能被当作新键；每模型 finding 截断 100；
+  单轮总告警上限 `max_alerts_per_run`=20；冷却 `cooldown_secs`=6h；单轮同
+  `(model, dedup_key)` 去重。`behavior_seen` 保留 180 天、冷却表 30 天，cleanup
+  对全部 kind 生效。
+- **查询 / 证据 / dedup**：
+  - `new_domain`：仅内网源 DNS 查询；小写/去尾点/拒绝控制字符/按字符数 ≤253，
+    排除空、单标签、`.arpa/.local/.lan/.internal/.home.arpa/.localhost/.invalid/
+    .test`、`localhost`、PTR；证据 `domain/queries/hosts/sample_hosts/first_seen`。
+  - `new_asn`：内网源→外网目的 `flows`，排除周期基础流量噪声；按 `dest_ip` 聚合
+    后查离线 GeoIP ASN（未配置或 `asn=0` 静默跳过，不告警）；同 ASN 多目的地合并；
+    key `asn:<n>`；证据 `asn/org/country/connections/hosts/destinations/
+    sample_hosts/sample_destinations/first_seen`。
+  - `new_fingerprint`：内网→外网 TLS；`ja4` 优先否则 `ja3`（`ja4:<hash>` /
+    `ja3:<hash>`，小写）；都为空跳过；证据 `fingerprint_kind/fingerprint/ja3/ja4/
+    sni/connections/hosts/destinations（总目的地址数）/sample_hosts/
+    sample_destinations（最多 3 个）/first_seen`；评分与摘要使用总目的地址数。
+  - `self_signed`：内网→外网 TLS，subject/issuer 非空，DN 归一化启发式比较（小写、
+    逗号拆分、压缩空白、去空项、排序；非密码学验证）；证据 `subject/issuer/sni/
+    fingerprint/tls_version/not_before/not_after/validity_days/connections/hosts/
+    sample_hosts/sample_destinations/first_seen`；dedup 指纹非空且 ≤128 字节时为
+    `cert:<fingerprint>`，指纹为空或超过 128 字节时回退 `cert:dn:<归一化 DN>`；
+    非基线直接检测；评分 72–84（严重级别 3）。
+  - `exfil`：内网源→外网目的 `flows`，排除周期基础流量噪声；同时满足
+    `duration_secs >= exfil_min_duration_secs`、`bytes_toserver >= exfil_min_bytes`、
+    `bytes_toserver/(bytes_toserver+bytes_toclient) >= exfil_min_ratio`，且
+    `flow_start/flow_end` 有效、时长 >0；证据 `duration_secs/bytes_toserver/
+    bytes_toclient/outbound_ratio/packets_toserver/packets_toclient/proto/app_proto/
+    reasons`（含 `long_connection`、`large_outbound`）/`flow_start/flow_end`；
+    dedup 五元组 `"{src}>{dest}:{dest_port}/{proto}"`；非基线直接检测；评分 70–90。
+  - 自签查询 WHERE 要求 `subject`/`issuer` ≤512，超长 subject/issuer 行直接不
+    进入自签候选（不参与自签判定，也不计入自签连接数）；新增指纹/自签查询对
+    `sni` ≤255、`tls_version` ≤64、`ja3`/`ja4`/`fingerprint` ≤128 的超长值视为
+    缺失但连接计数保留；`normalize_new_domain` 拒绝控制字符、按字符数 ≤253，日志中
+    截断后的 key 做转义。`new_domain`/`new_asn`/`new_fingerprint`/`self_signed`
+    的 `hosts` 来自有界客户端采样（每组最多 64 个客户端，多目的地合并取最大值），
+    实际主机数可能更多，是下界。
+  - 原有告警证据/raw/32 KiB 降级/降噪/内网判断/查询超时沿用现有实现；`raw.event_type`
+    为对应 finding 的事件类型。
+- **前端**：事件类型中文标签新增「新增域名」「新增 ASN」「新增指纹」「自签证书」
+  「异常外传」（`EVENT_TYPE_LABELS`），模型标签新增 5 个；行为证据区新增中文标签
+  （ASN、组织、国家/地区、目的地址数、示例目的地址、指纹类型、指纹、JA3、JA4、
+  SNI、证书主题、证书颁发者、TLS 版本、生效时间、过期时间、证书有效期（N 天）、
+  出站占比、上行包数、下行包数、应用协议、流开始时间、流结束时间），`reasons`
+  翻译 `long_connection`→「长连接」、`large_outbound`→「大流量外传」；设置页
+  9 个新字段带中文标签/说明，跨字段校验播种窗口 ≥ 回溯窗口；新事件类型在仪表盘
+  配色走现有 hash 回退（未改 10 色色板）。`docs/openapi.json` 与
+  `web/src/lib/api/schema.ts` 已同步（无新端点，仅 settings 字段扩展）。
+- **测试与门禁（2026-12-25 实测）**：`cargo test --workspace` **980 passed / 0
+  failed / 41 ignored**；`cargo fmt --all --check`、`cargo clippy --workspace
+  --all-targets -- -D warnings` 通过；`SENTINEL_TEST_CLICKHOUSE=1 cargo test -p
+  sentinel --test behavior_detection -- --ignored` **8 passed**（原 6 + 新 2；隔离库，
+  新增覆盖超长 SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等
+  边界）；状态层/模型单测覆盖 >1000 键分块查询不截断、种子批量写入幂等与同批
+  重复 key 合并、seed_timeout 边界无 panic、超长指纹回退 DN、域名控制字符拒绝与
+  日志 key 截断转义；前端 `pnpm -C web lint`、`pnpm -C web check`
+  （0 errors / 0 warnings）通过，Vitest **87 个测试文件 / 1081 个用例**全部通过；
+  `bash scripts/openapi-check.sh` 输出 contract up to date；E2E（隔离环境）受影响
+  `behavior-detection.spec.ts` **4 passed**、`settings-form-layout.spec.ts` **2
+  passed**。最终全量门禁（隔离目录，flock 串行）：rust fmt/clippy 通过、
+  `cargo test --workspace` **980 passed / 0 failed / 41 ignored**；web lint、
+  `svelte-check`（0 errors / 0 warnings）与 Vitest **87 个测试文件 / 1081 个用例**
+  通过；`openapi-check.sh` contract up to date；replay 通过（`alerts=4 errors=3`）；
+  `clickhouse_migrate` 在默认并行下两次触发既有测试
+  `a_cancelled_migration_releases_the_lock` 的时序 flake（该文件本次未改；单用例
+  复跑 4.46s 通过、全文件 `--test-threads=1` **7 passed**），`overview` ignored
+  **1 passed**、`watchlist_clickhouse` ignored **3 passed**、`behavior_detection
+  --ignored --test-threads=1` **8 passed / 0 failed**；全量 Playwright **29 个
+  spec 文件 / 140 个用例，140 passed / 0 failed**（约 4.4 分钟，含新增
+  behavior-detection 4 与 settings-form-layout 2）；embed 构建/嵌入断言通过；
+  geoip 未运行（未提供 mmdb 环境变量，按 CI 默认 skip），supply-chain 非默认
+  阶段未运行。
+- **已知限制**：冷启动种子窗口受各表保留期限制（`flows` 14 天、`dns`/`tls` 90 天）
+  与种子/检测 LIMIT 截断可能导致基线不完整而把旧值当新值（种子/检测：域名
+  20,000/5,000、ASN 5,000/2,000、指纹 5,000/2,000、自签证书分组 1,000、外传 100
+  条流；按活跃度降序取 top-N 时低频键可能漏检，种子截断时未播种旧键可能被当作
+  新键）；种子查询失败下一轮按 `interval_secs`（默认 300 秒）重试；`behavior_seen`
+  180 天淘汰后旧值可能再次告警；`hosts` 为有界客户端采样下界；GeoIP 未配置/未命中
+  ASN 时 `new_asn` 静默跳过；自签证书仅 subject/issuer 字符串启发式（不验证证书链/
+  签名，无法识别字段缺失、DN 转义/多值 RDN 差异，可能漏报/误判）；`exfil` 只针对
+  已结束的 flow 记录（无法发现仍在进行的长连接；`flows` 保留 14 天；单向字节口径
+  为 src→dest）；新事件类型在颜色映射走 hash 回退。详见 `docs/KNOWN_ISSUES.md`
+  §4.11。
+- **文档指针**：`docs/USER.md` §2.1/§2.3/§7；`docs/ADMIN.md` §2.1/§2.2/§2.8；
+  `docs/ARCHITECTURE.md` §3.2/§3.3/§3.4/§4.1/§5.3/§6.1/§6.2；`docs/PLAN.md`
+  §6.2/§12.5/附录 B；`docs/KNOWN_ISSUES.md` §4.6/§4.11；`docs/CHANGELOG.md`
+  未发布条目；`web/README.md`。

@@ -196,7 +196,16 @@ describe('audit formatting', () => {
 			'behavior.discovery_scan_enabled': '启用内网发现与端口扫描检测',
 			'behavior.scan_min_ports': '端口扫描最少端口数',
 			'behavior.scan_min_hosts': '扫描检测最少主机数',
-			'behavior.scan_window_secs': '扫描检测时间窗口（秒）'
+			'behavior.scan_window_secs': '扫描检测时间窗口（秒）',
+			'behavior.new_domain_enabled': '新增域名基线',
+			'behavior.new_asn_enabled': '新增外联 ASN 基线',
+			'behavior.new_fingerprint_enabled': '新增 TLS 指纹基线',
+			'behavior.self_signed_enabled': '自签证书检测',
+			'behavior.exfil_enabled': '长连接大流量外传检测',
+			'behavior.exfil_min_duration_secs': '外传最小持续时间（秒）',
+			'behavior.exfil_min_bytes': '外传最小上行字节数',
+			'behavior.exfil_min_ratio': '外传最小出站占比',
+			'behavior.baseline_seed_window_secs': '基线冷启动播种窗口（秒）'
 		};
 		for (const [key, label] of Object.entries(labels)) {
 			expect(configKeyLabel(key), key).toBe(label);

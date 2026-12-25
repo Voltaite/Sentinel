@@ -14,9 +14,13 @@ use serde_json::{Value, json};
 use crate::config::BehaviorConfig;
 
 use super::{
-    CATEGORY, NAME_BEACON, NAME_DNS_TUNNEL, NAME_MINING, NAME_NEW_HOST, NAME_NEW_SERVICE,
-    NAME_SCAN, RULE_SOURCE, SIG_BEACON, SIG_DNS_TUNNEL, SIG_MINING, SIG_NEW_HOST, SIG_NEW_SERVICE,
-    SIG_SCAN, confidence_for_score, round2, round3, severity_for_score,
+    CATEGORY, EVENT_TYPE, EVENT_TYPE_EXFIL, EVENT_TYPE_NEW_ASN, EVENT_TYPE_NEW_DOMAIN,
+    EVENT_TYPE_NEW_FINGERPRINT, EVENT_TYPE_SELF_SIGNED, NAME_BEACON, NAME_DNS_TUNNEL, NAME_EXFIL,
+    NAME_MINING, NAME_NEW_ASN, NAME_NEW_DOMAIN, NAME_NEW_FINGERPRINT, NAME_NEW_HOST,
+    NAME_NEW_SERVICE, NAME_SCAN, NAME_SELF_SIGNED, RULE_SOURCE, SIG_BEACON, SIG_DNS_TUNNEL,
+    SIG_EXFIL, SIG_MINING, SIG_NEW_ASN, SIG_NEW_DOMAIN, SIG_NEW_FINGERPRINT, SIG_NEW_HOST,
+    SIG_NEW_SERVICE, SIG_SCAN, SIG_SELF_SIGNED, confidence_for_score, round2, round3,
+    severity_for_score,
 };
 
 /// Maximum candidates returned by one model in a round.
@@ -140,6 +144,8 @@ pub struct Finding {
     pub model_name: &'static str,
     /// Fixed behavior signature id.
     pub signature_id: u32,
+    /// Event type written to the alert row and `raw.event_type`.
+    pub event_type: &'static str,
     /// 0..=100 score; also drives severity and confidence.
     pub score: u8,
     /// Chinese one-line summary including key metrics.
@@ -528,6 +534,7 @@ pub fn analyze_beacon(obs: &BeaconObservation, config: &BehaviorConfig) -> Optio
         model: "beacon",
         model_name: NAME_BEACON,
         signature_id: SIG_BEACON,
+        event_type: EVENT_TYPE,
         score,
         summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
         src_ip: obs.src_ip,
@@ -813,6 +820,7 @@ pub fn analyze_dns_tunnel(
             model: "dns_tunnel",
             model_name: NAME_DNS_TUNNEL,
             signature_id: SIG_DNS_TUNNEL,
+            event_type: EVENT_TYPE,
             score,
             summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
             src_ip,
@@ -1105,6 +1113,7 @@ pub fn analyze_mining(
             model: "mining",
             model_name: NAME_MINING,
             signature_id: SIG_MINING,
+            event_type: EVENT_TYPE,
             score,
             summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
             src_ip: obs.src_ip,
@@ -1189,6 +1198,7 @@ pub fn analyze_mining(
             model: "mining",
             model_name: NAME_MINING,
             signature_id: SIG_MINING,
+            event_type: EVENT_TYPE,
             score,
             summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
             src_ip: best.src_ip,
@@ -1336,6 +1346,7 @@ pub fn new_host_findings(
             model: "new_host",
             model_name: NAME_NEW_HOST,
             signature_id: SIG_NEW_HOST,
+            event_type: EVENT_TYPE,
             score,
             summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
             src_ip: host,
@@ -1412,6 +1423,7 @@ pub fn new_service_findings(
             model: "new_service",
             model_name: NAME_NEW_SERVICE,
             signature_id: SIG_NEW_SERVICE,
+            event_type: EVENT_TYPE,
             score,
             summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
             src_ip,
@@ -1523,6 +1535,7 @@ pub fn analyze_scan(
             model: "scan",
             model_name: NAME_SCAN,
             signature_id: SIG_SCAN,
+            event_type: EVENT_TYPE,
             score,
             summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
             src_ip,
@@ -1541,6 +1554,1236 @@ pub fn analyze_scan(
     findings
 }
 
+// --- unknown-threat baseline models ---------------------------------------
+
+/// Baseline excluded domain suffixes (lower-case, without a leading dot).
+const BASELINE_EXCLUDED_DOMAIN_SUFFIXES: &[&str] = &[
+    "arpa",
+    "local",
+    "lan",
+    "internal",
+    "localhost",
+    "invalid",
+    "test",
+];
+
+/// Maximum accepted length (characters) of a DNS domain baseline key.
+pub const MAX_BASELINE_DOMAIN_CHARS: usize = 253;
+/// Maximum accepted length (characters) of a TLS fingerprint identity.
+/// Matches the SQL `length(...) <= 128` bounds; overlong values are treated
+/// as missing.
+pub const MAX_FINGERPRINT_CHARS: usize = 128;
+
+/// A baseline seed entry ready for `seed_seen_baseline`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineSeedEntry {
+    /// Seen key (`domain`, `asn:<n>`, `ja4:<hash>` / `ja3:<hash>`).
+    pub key: String,
+    /// Earliest observation timestamp in the seed window.
+    pub first_ts: DateTime<Utc>,
+    /// Observed count stored as `observed_count`.
+    pub observed: u64,
+}
+
+/// Normalize a DNS query name for the new-domain baseline.
+///
+/// Lower-cases, strips trailing dots and rejects empty names, control
+/// characters, single-label names, names longer than 253 characters and
+/// local/reserved suffixes. ClickHouse prefilters `length(query) <= 255`
+/// in bytes while this check counts characters; for ASCII DNS names the two
+/// agree, and a non-ASCII name whose UTF-8 length exceeds 255 bytes is
+/// dropped by SQL before reaching the model.
+#[must_use]
+pub fn normalize_new_domain(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let cleaned = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if cleaned.is_empty()
+        || cleaned.chars().count() > MAX_BASELINE_DOMAIN_CHARS
+        || !cleaned.contains('.')
+        || cleaned.split('.').any(str::is_empty)
+    {
+        return None;
+    }
+    for suffix in BASELINE_EXCLUDED_DOMAIN_SUFFIXES {
+        if cleaned == *suffix || cleaned.ends_with(&format!(".{suffix}")) {
+            return None;
+        }
+    }
+    Some(cleaned)
+}
+
+/// Raw seed row for the new-domain baseline.
+#[derive(Debug, Clone)]
+pub struct DomainSeedObservation {
+    /// Raw query name from ClickHouse.
+    pub domain: String,
+    /// Matching DNS rows.
+    pub queries: u64,
+    /// Earliest timestamp in the seed window.
+    pub first_ts: DateTime<Utc>,
+}
+
+/// Convert seed rows into normalized, merged baseline entries.
+#[must_use]
+pub fn new_domain_seed_entries(rows: &[DomainSeedObservation]) -> Vec<BaselineSeedEntry> {
+    let mut merged: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
+    for row in rows {
+        let Some(domain) = normalize_new_domain(&row.domain) else {
+            continue;
+        };
+        merged
+            .entry(domain)
+            .and_modify(|(first_ts, queries)| {
+                *first_ts = (*first_ts).min(row.first_ts);
+                *queries = queries.saturating_add(row.queries);
+            })
+            .or_insert((row.first_ts, row.queries));
+    }
+    merged
+        .into_iter()
+        .map(|(key, (first_ts, observed))| BaselineSeedEntry {
+            key,
+            first_ts,
+            observed,
+        })
+        .collect()
+}
+
+/// Aggregated observation of one DNS name for the new-domain baseline.
+#[derive(Debug, Clone)]
+pub struct NewDomainObservation {
+    /// Raw query name (normalized/merged by the model helpers).
+    pub domain: String,
+    /// Matching DNS queries across all hosts.
+    pub queries: u64,
+    /// Distinct internal client hosts reported by SQL. For merged variant
+    /// groups this is a lower bound because client lists are capped (`<=64`).
+    pub hosts: u64,
+    /// Bounded client host list used to merge tail-dot/case variants.
+    pub clients: Vec<IpAddr>,
+    /// Representative client host.
+    pub src_ip: IpAddr,
+    /// Representative DNS server.
+    pub dest_ip: IpAddr,
+    /// Representative DNS server port.
+    pub dest_port: u16,
+    /// Representative transport protocol.
+    pub proto: String,
+    /// Earliest timestamp in the window.
+    pub first_ts: DateTime<Utc>,
+}
+
+struct DomainAccum {
+    queries: u64,
+    hosts: u64,
+    clients: BTreeSet<IpAddr>,
+    src_ip: IpAddr,
+    dest_ip: IpAddr,
+    dest_port: u16,
+    proto: String,
+    first_ts: DateTime<Utc>,
+}
+
+/// Normalize and merge new-domain observations by seen key.
+#[must_use]
+pub fn merge_new_domain_observations(
+    observations: &[NewDomainObservation],
+) -> Vec<NewDomainObservation> {
+    let mut merged: BTreeMap<String, DomainAccum> = BTreeMap::new();
+    for obs in observations {
+        let Some(domain) = normalize_new_domain(&obs.domain) else {
+            continue;
+        };
+        match merged.get_mut(&domain) {
+            Some(acc) => {
+                acc.queries = acc.queries.saturating_add(obs.queries);
+                acc.hosts = acc.hosts.max(obs.hosts);
+                acc.clients.extend(obs.clients.iter().copied());
+                if obs.first_ts < acc.first_ts {
+                    acc.first_ts = obs.first_ts;
+                    acc.src_ip = obs.src_ip;
+                    acc.dest_ip = obs.dest_ip;
+                    acc.dest_port = obs.dest_port;
+                    acc.proto = obs.proto.trim().to_owned();
+                }
+            }
+            None => {
+                merged.insert(
+                    domain,
+                    DomainAccum {
+                        queries: obs.queries,
+                        hosts: obs.hosts,
+                        clients: obs.clients.iter().copied().collect(),
+                        src_ip: obs.src_ip,
+                        dest_ip: obs.dest_ip,
+                        dest_port: obs.dest_port,
+                        proto: obs.proto.trim().to_owned(),
+                        first_ts: obs.first_ts,
+                    },
+                );
+            }
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(domain, acc)| NewDomainObservation {
+            domain,
+            queries: acc.queries,
+            hosts: acc.hosts.max(acc.clients.len() as u64),
+            clients: acc.clients.iter().copied().collect(),
+            src_ip: acc.src_ip,
+            dest_ip: acc.dest_ip,
+            dest_port: acc.dest_port,
+            proto: acc.proto,
+            first_ts: acc.first_ts,
+        })
+        .collect()
+}
+
+/// Score for a new-domain finding (single observation ~60, multi-host rises).
+#[must_use]
+pub fn new_domain_score(queries: u64, hosts: u64) -> u8 {
+    let query_bonus = queries.saturating_sub(1).min(20) as f64 * 0.5;
+    let host_bonus = hosts.saturating_sub(1).min(10) as f64 * 1.5;
+    (60.0 + query_bonus + host_bonus).round().clamp(0.0, 100.0) as u8
+}
+
+/// Build new-domain findings for normalized domains not in `existing`.
+#[must_use]
+pub fn new_domain_findings(
+    observations: &[NewDomainObservation],
+    existing: &HashSet<String>,
+    _window_start: DateTime<Utc>,
+    _window_end: DateTime<Utc>,
+) -> Vec<Finding> {
+    let merged = merge_new_domain_observations(observations);
+    let mut findings = Vec::new();
+    for obs in merged {
+        if existing.contains(&obs.domain) {
+            continue;
+        }
+        let score = new_domain_score(obs.queries, obs.hosts);
+        let first_seen = rfc3339(obs.first_ts);
+        let sample_hosts: Vec<String> = obs
+            .clients
+            .iter()
+            .take(3)
+            .map(ToString::to_string)
+            .collect();
+        let summary = format!(
+            "内网主机首次查询域名 {}，窗口内 {} 次查询，涉及 {} 个内网主机",
+            obs.domain, obs.queries, obs.hosts
+        );
+        let evidence = json!({
+            "domain": obs.domain,
+            "queries": obs.queries,
+            "hosts": obs.hosts,
+            "sample_hosts": sample_hosts,
+            "first_seen": first_seen,
+        });
+        findings.push(Finding {
+            model: "new_domain",
+            model_name: NAME_NEW_DOMAIN,
+            signature_id: SIG_NEW_DOMAIN,
+            event_type: EVENT_TYPE_NEW_DOMAIN,
+            score,
+            summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
+            src_ip: obs.src_ip,
+            src_port: 0,
+            dest_ip: obs.dest_ip,
+            dest_port: obs.dest_port,
+            proto: normalize_proto(&obs.proto),
+            app_proto: String::new(),
+            evidence,
+            dedup_key: truncate_chars(&obs.domain, MAX_STATE_KEY_CHARS),
+            flow_tuple: None,
+        });
+    }
+    findings.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+    findings.truncate(MAX_CANDIDATES_PER_MODEL);
+    findings
+}
+
+/// Seen key for an ASN baseline entry.
+#[must_use]
+pub fn asn_seen_key(asn: u32) -> String {
+    format!("asn:{asn}")
+}
+
+/// Raw per-destination ASN query observation.
+#[derive(Debug, Clone)]
+pub struct AsnDestinationObservation {
+    /// External destination address.
+    pub dest_ip: IpAddr,
+    /// Number of flows to the destination.
+    pub connections: u64,
+    /// Distinct internal source hosts reported by SQL.
+    pub hosts: u64,
+    /// Bounded client host list.
+    pub clients: Vec<IpAddr>,
+    /// Earliest timestamp in the window.
+    pub first_ts: DateTime<Utc>,
+}
+
+/// Enriched ASN observation (GeoIP fields attached in `mod.rs`).
+#[derive(Debug, Clone)]
+pub struct NewAsnObservation {
+    /// Autonomous system number; 0 means unknown and is skipped.
+    pub asn: u32,
+    /// Organisation name.
+    pub org: String,
+    /// Country code.
+    pub country: String,
+    /// External destination address.
+    pub dest_ip: IpAddr,
+    /// Number of flows to the destination.
+    pub connections: u64,
+    /// Distinct internal source hosts reported by SQL.
+    pub hosts: u64,
+    /// Bounded client host list.
+    pub clients: Vec<IpAddr>,
+    /// Earliest timestamp in the window.
+    pub first_ts: DateTime<Utc>,
+}
+
+/// Merged ASN observation, one per autonomous system.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedAsnObservation {
+    /// Seen/dedup key `asn:<n>`.
+    pub key: String,
+    /// Autonomous system number.
+    pub asn: u32,
+    /// Organisation name.
+    pub org: String,
+    /// Country code.
+    pub country: String,
+    /// Total connections across all destinations.
+    pub connections: u64,
+    /// Distinct internal client hosts; a lower bound after bounded client
+    /// list merging (`<=64` clients per destination group).
+    pub hosts: u64,
+    /// Bounded client host list.
+    pub clients: Vec<IpAddr>,
+    /// Distinct destinations in this ASN.
+    pub destinations: Vec<IpAddr>,
+    /// Earliest timestamp in the window.
+    pub first_ts: DateTime<Utc>,
+}
+
+struct AsnAccum {
+    org: String,
+    country: String,
+    connections: u64,
+    hosts: u64,
+    clients: BTreeSet<IpAddr>,
+    destinations: BTreeSet<IpAddr>,
+    first_ts: DateTime<Utc>,
+}
+
+/// Merge enriched observations by ASN, skipping entries without an ASN.
+#[must_use]
+pub fn merge_new_asn_observations(observations: &[NewAsnObservation]) -> Vec<MergedAsnObservation> {
+    let mut sorted: Vec<&NewAsnObservation> = observations.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.dest_ip
+            .to_string()
+            .cmp(&b.dest_ip.to_string())
+            .then_with(|| a.first_ts.cmp(&b.first_ts))
+    });
+    let mut merged: BTreeMap<u32, AsnAccum> = BTreeMap::new();
+    for obs in sorted {
+        if obs.asn == 0 {
+            continue;
+        }
+        match merged.get_mut(&obs.asn) {
+            Some(acc) => {
+                acc.connections = acc.connections.saturating_add(obs.connections);
+                acc.hosts = acc.hosts.max(obs.hosts);
+                acc.clients.extend(obs.clients.iter().copied());
+                acc.destinations.insert(obs.dest_ip);
+                acc.first_ts = acc.first_ts.min(obs.first_ts);
+                if acc.org.is_empty() && !obs.org.trim().is_empty() {
+                    acc.org = truncate_chars(obs.org.trim(), MAX_EVIDENCE_STRING_CHARS);
+                }
+                if acc.country.is_empty() && !obs.country.trim().is_empty() {
+                    acc.country = truncate_chars(obs.country.trim(), MAX_EVIDENCE_STRING_CHARS);
+                }
+            }
+            None => {
+                merged.insert(
+                    obs.asn,
+                    AsnAccum {
+                        org: truncate_chars(obs.org.trim(), MAX_EVIDENCE_STRING_CHARS),
+                        country: truncate_chars(obs.country.trim(), MAX_EVIDENCE_STRING_CHARS),
+                        connections: obs.connections,
+                        hosts: obs.hosts,
+                        clients: obs.clients.iter().copied().collect(),
+                        destinations: [obs.dest_ip].into_iter().collect(),
+                        first_ts: obs.first_ts,
+                    },
+                );
+            }
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(asn, acc)| MergedAsnObservation {
+            key: asn_seen_key(asn),
+            asn,
+            org: acc.org,
+            country: acc.country,
+            connections: acc.connections,
+            hosts: acc.hosts.max(acc.clients.len() as u64),
+            clients: acc.clients.iter().copied().collect(),
+            destinations: acc.destinations.iter().copied().collect(),
+            first_ts: acc.first_ts,
+        })
+        .collect()
+}
+
+/// Convert merged ASN observations into baseline seed entries.
+#[must_use]
+pub fn new_asn_seed_entries(observations: &[NewAsnObservation]) -> Vec<BaselineSeedEntry> {
+    merge_new_asn_observations(observations)
+        .into_iter()
+        .map(|obs| BaselineSeedEntry {
+            key: obs.key,
+            first_ts: obs.first_ts,
+            observed: obs.connections,
+        })
+        .collect()
+}
+
+/// Score for a new-ASN finding.
+#[must_use]
+pub fn new_asn_score(connections: u64, hosts: u64, destinations: u64) -> u8 {
+    let connection_bonus = connections.saturating_sub(1).min(20) as f64 * 0.4;
+    let host_bonus = hosts.saturating_sub(1).min(10) as f64 * 1.5;
+    let destination_bonus = destinations.saturating_sub(1).min(10) as f64 * 1.0;
+    (65.0 + connection_bonus + host_bonus + destination_bonus)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
+/// Build new-ASN findings for ASNs not in `existing`.
+#[must_use]
+pub fn new_asn_findings(
+    observations: &[NewAsnObservation],
+    existing: &HashSet<String>,
+    _window_start: DateTime<Utc>,
+    _window_end: DateTime<Utc>,
+) -> Vec<Finding> {
+    let merged = merge_new_asn_observations(observations);
+    let mut findings = Vec::new();
+    for obs in merged {
+        if existing.contains(&obs.key) {
+            continue;
+        }
+        let score = new_asn_score(obs.connections, obs.hosts, obs.destinations.len() as u64);
+        let src_ip = obs
+            .clients
+            .first()
+            .copied()
+            .or_else(|| obs.destinations.first().copied())
+            .unwrap_or_else(|| "0.0.0.0".parse().expect("valid unspecified address"));
+        let dest_ip = obs
+            .destinations
+            .first()
+            .copied()
+            .unwrap_or_else(|| "0.0.0.0".parse().expect("valid unspecified address"));
+        let sample_hosts: Vec<String> = obs
+            .clients
+            .iter()
+            .take(3)
+            .map(ToString::to_string)
+            .collect();
+        let sample_destinations: Vec<String> = obs
+            .destinations
+            .iter()
+            .take(3)
+            .map(ToString::to_string)
+            .collect();
+        let first_seen = rfc3339(obs.first_ts);
+        let summary = format!(
+            "内网主机首次外联 ASN {}（{}），窗口内 {} 条连接，{} 个主机访问 {} 个目的地址",
+            obs.asn,
+            if obs.org.is_empty() {
+                "未知组织"
+            } else {
+                obs.org.as_str()
+            },
+            obs.connections,
+            obs.hosts,
+            obs.destinations.len()
+        );
+        let evidence = json!({
+            "asn": obs.asn,
+            "org": obs.org,
+            "country": obs.country,
+            "connections": obs.connections,
+            "hosts": obs.hosts,
+            "destinations": obs.destinations.len(),
+            "sample_hosts": sample_hosts,
+            "sample_destinations": sample_destinations,
+            "first_seen": first_seen,
+        });
+        findings.push(Finding {
+            model: "new_asn",
+            model_name: NAME_NEW_ASN,
+            signature_id: SIG_NEW_ASN,
+            event_type: EVENT_TYPE_NEW_ASN,
+            score,
+            summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
+            src_ip,
+            src_port: 0,
+            dest_ip,
+            dest_port: 0,
+            proto: normalize_proto(""),
+            app_proto: String::new(),
+            evidence,
+            dedup_key: truncate_chars(&obs.key, MAX_STATE_KEY_CHARS),
+            flow_tuple: None,
+        });
+    }
+    findings.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+    findings.truncate(MAX_CANDIDATES_PER_MODEL);
+    findings
+}
+
+/// Normalized TLS fingerprint identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FingerprintIdentity {
+    /// Seen/dedup key `ja4:<hash>` or `ja3:<hash>` (lower-case).
+    pub key: String,
+    /// `"ja4"` or `"ja3"`.
+    pub kind: &'static str,
+    /// Normalized hash value.
+    pub fingerprint: String,
+}
+
+/// Compute the identity of a TLS record: JA4 when present, otherwise JA3.
+///
+/// The SQL queries bound `length(ja4)`/`length(ja3)` in bytes (`<= 128`) and
+/// treat overlong values as missing; this helper uses character count. Real
+/// TLS hashes are ASCII so the two limits are identical; a non-ASCII value
+/// can pass this check while SQL drops it earlier.
+#[must_use]
+pub fn fingerprint_identity(ja3: &str, ja4: &str) -> Option<FingerprintIdentity> {
+    let ja4 = ja4.trim().to_ascii_lowercase();
+    let ja3 = ja3.trim().to_ascii_lowercase();
+    let (kind, fingerprint) = if !ja4.is_empty() {
+        ("ja4", ja4)
+    } else if !ja3.is_empty() {
+        ("ja3", ja3)
+    } else {
+        return None;
+    };
+    if fingerprint.chars().count() > MAX_FINGERPRINT_CHARS {
+        return None;
+    }
+    Some(FingerprintIdentity {
+        key: format!("{kind}:{fingerprint}"),
+        kind,
+        fingerprint,
+    })
+}
+
+/// Raw seed row for the TLS fingerprint baseline.
+#[derive(Debug, Clone)]
+pub struct FingerprintSeedObservation {
+    /// Client JA3 hash.
+    pub ja3: String,
+    /// JA4 fingerprint.
+    pub ja4: String,
+    /// Matching TLS rows.
+    pub connections: u64,
+    /// Earliest timestamp in the seed window.
+    pub first_ts: DateTime<Utc>,
+}
+
+/// Convert seed rows into normalized, merged baseline entries.
+#[must_use]
+pub fn new_fingerprint_seed_entries(rows: &[FingerprintSeedObservation]) -> Vec<BaselineSeedEntry> {
+    let mut merged: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
+    for row in rows {
+        let Some(identity) = fingerprint_identity(&row.ja3, &row.ja4) else {
+            continue;
+        };
+        merged
+            .entry(identity.key)
+            .and_modify(|(first_ts, connections)| {
+                *first_ts = (*first_ts).min(row.first_ts);
+                *connections = connections.saturating_add(row.connections);
+            })
+            .or_insert((row.first_ts, row.connections));
+    }
+    merged
+        .into_iter()
+        .map(|(key, (first_ts, observed))| BaselineSeedEntry {
+            key,
+            first_ts,
+            observed,
+        })
+        .collect()
+}
+
+/// Aggregated observation of one TLS fingerprint for the baseline model.
+#[derive(Debug, Clone)]
+pub struct NewFingerprintObservation {
+    /// Client JA3 hash.
+    pub ja3: String,
+    /// JA4 fingerprint.
+    pub ja4: String,
+    /// SNI (representative).
+    pub sni: String,
+    /// Matching TLS rows.
+    pub connections: u64,
+    /// Distinct internal client hosts reported by SQL; lower bound after
+    /// bounded client list merging.
+    pub hosts: u64,
+    /// Total distinct destination addresses (`uniqExact`); for merged variant
+    /// groups this is the maximum of the per-group totals.
+    pub destinations: u64,
+    /// Bounded client host list.
+    pub clients: Vec<IpAddr>,
+    /// Representative destination addresses (sampled, at most 3 from SQL).
+    pub sample_destinations: Vec<IpAddr>,
+    /// Representative client host.
+    pub src_ip: IpAddr,
+    /// Representative destination.
+    pub dest_ip: IpAddr,
+    /// Representative destination port.
+    pub dest_port: u16,
+    /// Representative transport protocol.
+    pub proto: String,
+    /// Earliest timestamp in the window.
+    pub first_ts: DateTime<Utc>,
+}
+
+struct FingerprintAccum {
+    ja3: String,
+    ja4: String,
+    sni: String,
+    connections: u64,
+    hosts: u64,
+    destination_count: u64,
+    clients: BTreeSet<IpAddr>,
+    sample_destinations: BTreeSet<IpAddr>,
+    src_ip: IpAddr,
+    dest_ip: IpAddr,
+    dest_port: u16,
+    proto: String,
+    first_ts: DateTime<Utc>,
+}
+
+/// Normalize and merge TLS fingerprint observations by identity key.
+#[must_use]
+pub fn merge_new_fingerprint_observations(
+    observations: &[NewFingerprintObservation],
+) -> Vec<NewFingerprintObservation> {
+    let mut merged: BTreeMap<String, FingerprintAccum> = BTreeMap::new();
+    for obs in observations {
+        let Some(identity) = fingerprint_identity(&obs.ja3, &obs.ja4) else {
+            continue;
+        };
+        let ja3 = obs.ja3.trim().to_ascii_lowercase();
+        let ja4 = obs.ja4.trim().to_ascii_lowercase();
+        let sni = truncate_chars(obs.sni.trim(), MAX_DOMAIN_CHARS);
+        match merged.get_mut(&identity.key) {
+            Some(acc) => {
+                acc.connections = acc.connections.saturating_add(obs.connections);
+                acc.hosts = acc.hosts.max(obs.hosts);
+                acc.destination_count = acc.destination_count.max(obs.destinations);
+                acc.clients.extend(obs.clients.iter().copied());
+                acc.sample_destinations
+                    .extend(obs.sample_destinations.iter().copied());
+                acc.sample_destinations.insert(obs.dest_ip);
+                if obs.first_ts < acc.first_ts {
+                    acc.first_ts = obs.first_ts;
+                    acc.src_ip = obs.src_ip;
+                    acc.dest_ip = obs.dest_ip;
+                    acc.dest_port = obs.dest_port;
+                    acc.proto = obs.proto.trim().to_owned();
+                    if !sni.is_empty() {
+                        acc.sni = sni;
+                    }
+                } else if acc.sni.is_empty() && !sni.is_empty() {
+                    acc.sni = sni.clone();
+                }
+                if acc.ja3.is_empty() && !ja3.is_empty() {
+                    acc.ja3 = ja3;
+                }
+                if acc.ja4.is_empty() && !ja4.is_empty() {
+                    acc.ja4 = ja4;
+                }
+            }
+            None => {
+                let mut sample_destinations: BTreeSet<IpAddr> =
+                    obs.sample_destinations.iter().copied().collect();
+                sample_destinations.insert(obs.dest_ip);
+                merged.insert(
+                    identity.key,
+                    FingerprintAccum {
+                        ja3,
+                        ja4,
+                        sni,
+                        connections: obs.connections,
+                        hosts: obs.hosts,
+                        destination_count: obs.destinations,
+                        clients: obs.clients.iter().copied().collect(),
+                        sample_destinations,
+                        src_ip: obs.src_ip,
+                        dest_ip: obs.dest_ip,
+                        dest_port: obs.dest_port,
+                        proto: obs.proto.trim().to_owned(),
+                        first_ts: obs.first_ts,
+                    },
+                );
+            }
+        }
+    }
+    merged
+        .into_values()
+        .map(|acc| NewFingerprintObservation {
+            ja3: acc.ja3,
+            ja4: acc.ja4,
+            sni: acc.sni,
+            connections: acc.connections,
+            hosts: acc.hosts.max(acc.clients.len() as u64),
+            destinations: acc
+                .destination_count
+                .max(acc.sample_destinations.len() as u64),
+            clients: acc.clients.iter().copied().collect(),
+            sample_destinations: acc.sample_destinations.iter().copied().take(3).collect(),
+            src_ip: acc.src_ip,
+            dest_ip: acc.dest_ip,
+            dest_port: acc.dest_port,
+            proto: acc.proto,
+            first_ts: acc.first_ts,
+        })
+        .collect()
+}
+
+/// Score for a new-fingerprint finding.
+#[must_use]
+pub fn new_fingerprint_score(connections: u64, hosts: u64, destinations: u64) -> u8 {
+    let connection_bonus = connections.saturating_sub(1).min(20) as f64 * 0.5;
+    let host_bonus = hosts.saturating_sub(1).min(10) as f64 * 1.25;
+    let destination_bonus = destinations.saturating_sub(1).min(10) as f64 * 0.5;
+    (60.0 + connection_bonus + host_bonus + destination_bonus)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
+/// Build new-fingerprint findings for identities not in `existing`.
+#[must_use]
+pub fn new_fingerprint_findings(
+    observations: &[NewFingerprintObservation],
+    existing: &HashSet<String>,
+    _window_start: DateTime<Utc>,
+    _window_end: DateTime<Utc>,
+) -> Vec<Finding> {
+    let merged = merge_new_fingerprint_observations(observations);
+    let mut findings = Vec::new();
+    for obs in merged {
+        let Some(identity) = fingerprint_identity(&obs.ja3, &obs.ja4) else {
+            continue;
+        };
+        if existing.contains(&identity.key) {
+            continue;
+        }
+        let score = new_fingerprint_score(obs.connections, obs.hosts, obs.destinations);
+        let sample_hosts: Vec<String> = obs
+            .clients
+            .iter()
+            .take(3)
+            .map(ToString::to_string)
+            .collect();
+        let sample_destinations: Vec<String> = obs
+            .sample_destinations
+            .iter()
+            .take(3)
+            .map(ToString::to_string)
+            .collect();
+        let first_seen = rfc3339(obs.first_ts);
+        let summary = format!(
+            "内网主机首次使用 TLS 指纹 {}（{}），窗口内 {} 个连接，{} 个主机访问 {} 个目的地址",
+            identity.fingerprint, identity.kind, obs.connections, obs.hosts, obs.destinations
+        );
+        let evidence = json!({
+            "fingerprint_kind": identity.kind,
+            "fingerprint": identity.fingerprint,
+            "ja3": truncate_chars(&obs.ja3, MAX_EVIDENCE_STRING_CHARS),
+            "ja4": truncate_chars(&obs.ja4, MAX_EVIDENCE_STRING_CHARS),
+            "sni": truncate_chars(&obs.sni, MAX_DOMAIN_CHARS),
+            "connections": obs.connections,
+            "hosts": obs.hosts,
+            "destinations": obs.destinations,
+            "sample_hosts": sample_hosts,
+            "sample_destinations": sample_destinations,
+            "first_seen": first_seen,
+        });
+        findings.push(Finding {
+            model: "new_fingerprint",
+            model_name: NAME_NEW_FINGERPRINT,
+            signature_id: SIG_NEW_FINGERPRINT,
+            event_type: EVENT_TYPE_NEW_FINGERPRINT,
+            score,
+            summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
+            src_ip: obs.src_ip,
+            src_port: 0,
+            dest_ip: obs.dest_ip,
+            dest_port: obs.dest_port,
+            proto: normalize_proto(&obs.proto),
+            app_proto: String::new(),
+            evidence,
+            dedup_key: truncate_chars(&identity.key, MAX_STATE_KEY_CHARS),
+            flow_tuple: None,
+        });
+    }
+    findings.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+    findings.truncate(MAX_CANDIDATES_PER_MODEL);
+    findings
+}
+
+/// Normalize an X.509 subject/issuer DN for self-signed comparison.
+///
+/// Heuristic: lower-case, split on commas, collapse internal whitespace in
+/// each RDN, drop empty items, sort and join with `,`. It intentionally does
+/// not parse RFC 4514 escapes or multi-valued RDNs, so a certificate with
+/// escaped commas in a value can be misclassified.
+#[must_use]
+pub fn normalize_dn(dn: &str) -> String {
+    let mut parts: Vec<String> = dn
+        .to_ascii_lowercase()
+        .split(',')
+        .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.sort();
+    parts.join(",")
+}
+
+/// Heuristic self-signed check: normalized subject equals normalized issuer.
+#[must_use]
+pub fn is_self_signed_dn(subject: &str, issuer: &str) -> bool {
+    let subject = normalize_dn(subject);
+    let issuer = normalize_dn(issuer);
+    !subject.is_empty() && subject == issuer
+}
+
+/// Aggregated TLS certificate observation for the self-signed model.
+#[derive(Debug, Clone)]
+pub struct SelfSignedObservation {
+    /// Representative client address.
+    pub src_ip: IpAddr,
+    /// Representative destination address.
+    pub dest_ip: IpAddr,
+    /// Representative destination port.
+    pub dest_port: u16,
+    /// Representative transport protocol.
+    pub proto: String,
+    /// SNI.
+    pub sni: String,
+    /// Certificate fingerprint.
+    pub fingerprint: String,
+    /// Certificate subject.
+    pub subject: String,
+    /// Certificate issuer.
+    pub issuer: String,
+    /// Negotiated TLS version.
+    pub tls_version: String,
+    /// Certificate validity start.
+    pub not_before: DateTime<Utc>,
+    /// Certificate validity end.
+    pub not_after: DateTime<Utc>,
+    /// Matching TLS rows.
+    pub connections: u64,
+    /// Distinct internal client hosts reported by SQL; a lower bound after
+    /// merging same-fingerprint groups with bounded client lists.
+    pub hosts: u64,
+    /// Bounded client host list.
+    pub clients: Vec<IpAddr>,
+    /// Representative destination addresses.
+    pub sample_destinations: Vec<IpAddr>,
+    /// Earliest timestamp in the window.
+    pub first_ts: DateTime<Utc>,
+}
+
+struct SelfSignedAccum {
+    src_ip: IpAddr,
+    dest_ip: IpAddr,
+    dest_port: u16,
+    proto: String,
+    sni: String,
+    fingerprint: String,
+    subject: String,
+    issuer: String,
+    tls_version: String,
+    not_before: DateTime<Utc>,
+    not_after: DateTime<Utc>,
+    connections: u64,
+    hosts: u64,
+    clients: BTreeSet<IpAddr>,
+    destinations: BTreeSet<IpAddr>,
+    first_ts: DateTime<Utc>,
+}
+
+/// Effective certificate fingerprint: empty when absent or overlong, matching
+/// the SQL `<= MAX_FINGERPRINT_CHARS` bound (overlong values are treated as
+/// missing so the dedup key falls back to the normalized DN).
+fn self_signed_fingerprint(obs: &SelfSignedObservation) -> &str {
+    let fingerprint = obs.fingerprint.trim();
+    if fingerprint.chars().count() <= MAX_FINGERPRINT_CHARS {
+        fingerprint
+    } else {
+        ""
+    }
+}
+
+fn self_signed_key(obs: &SelfSignedObservation) -> Option<String> {
+    if !is_self_signed_dn(&obs.subject, &obs.issuer) {
+        return None;
+    }
+    let fingerprint = self_signed_fingerprint(obs);
+    let key = if !fingerprint.is_empty() {
+        format!("cert:{fingerprint}")
+    } else {
+        format!("cert:dn:{}", normalize_dn(&obs.subject))
+    };
+    Some(truncate_chars(&key, MAX_STATE_KEY_CHARS))
+}
+
+/// Score for a self-signed certificate finding (~72..=84, always severity 3).
+#[must_use]
+pub fn self_signed_score(connections: u64, hosts: u64) -> u8 {
+    let connection_bonus = connections.saturating_sub(1).min(25) as f64 * 0.25;
+    let host_bonus = hosts.saturating_sub(1).min(10) as f64 * 1.0;
+    (72.0 + connection_bonus + host_bonus)
+        .round()
+        .clamp(72.0, 84.0) as u8
+}
+
+fn validity_days(not_before: DateTime<Utc>, not_after: DateTime<Utc>) -> i64 {
+    if not_after <= not_before {
+        return 0;
+    }
+    (not_after - not_before).num_days().max(0)
+}
+
+/// Analyze TLS certificate observations and return self-signed findings.
+#[must_use]
+pub fn analyze_self_signed(observations: &[SelfSignedObservation]) -> Vec<Finding> {
+    let mut merged: BTreeMap<String, SelfSignedAccum> = BTreeMap::new();
+    for obs in observations {
+        if !is_internal_ip(obs.src_ip) || is_internal_ip(obs.dest_ip) {
+            continue;
+        }
+        if obs.src_ip.is_unspecified() || obs.dest_ip.is_unspecified() {
+            continue;
+        }
+        let Some(key) = self_signed_key(obs) else {
+            continue;
+        };
+        let sni = truncate_chars(obs.sni.trim(), MAX_DOMAIN_CHARS);
+        match merged.get_mut(&key) {
+            Some(acc) => {
+                acc.connections = acc.connections.saturating_add(obs.connections);
+                acc.hosts = acc.hosts.max(obs.hosts);
+                acc.clients.extend(obs.clients.iter().copied());
+                acc.destinations
+                    .extend(obs.sample_destinations.iter().copied());
+                acc.destinations.insert(obs.dest_ip);
+                acc.not_before = acc.not_before.min(obs.not_before);
+                acc.not_after = acc.not_after.max(obs.not_after);
+                if obs.first_ts < acc.first_ts {
+                    acc.first_ts = obs.first_ts;
+                    acc.src_ip = obs.src_ip;
+                    acc.dest_ip = obs.dest_ip;
+                    acc.dest_port = obs.dest_port;
+                    acc.proto = obs.proto.trim().to_owned();
+                }
+                if acc.sni.is_empty() && !sni.is_empty() {
+                    acc.sni = sni;
+                }
+            }
+            None => {
+                let mut destinations: BTreeSet<IpAddr> =
+                    obs.sample_destinations.iter().copied().collect();
+                destinations.insert(obs.dest_ip);
+                merged.insert(
+                    key,
+                    SelfSignedAccum {
+                        src_ip: obs.src_ip,
+                        dest_ip: obs.dest_ip,
+                        dest_port: obs.dest_port,
+                        proto: obs.proto.trim().to_owned(),
+                        sni,
+                        fingerprint: self_signed_fingerprint(obs).to_owned(),
+                        subject: truncate_chars(obs.subject.trim(), MAX_EVIDENCE_STRING_CHARS),
+                        issuer: truncate_chars(obs.issuer.trim(), MAX_EVIDENCE_STRING_CHARS),
+                        tls_version: truncate_chars(
+                            obs.tls_version.trim(),
+                            MAX_EVIDENCE_STRING_CHARS,
+                        ),
+                        not_before: obs.not_before,
+                        not_after: obs.not_after,
+                        connections: obs.connections,
+                        hosts: obs.hosts,
+                        clients: obs.clients.iter().copied().collect(),
+                        destinations,
+                        first_ts: obs.first_ts,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut findings = Vec::new();
+    for (key, acc) in merged {
+        // Merged groups keep bounded client lists, so this is a lower bound of
+        // the distinct internal client hosts.
+        let hosts = acc.hosts.max(acc.clients.len() as u64);
+        let score = self_signed_score(acc.connections, hosts);
+        let days = validity_days(acc.not_before, acc.not_after);
+        let sample_hosts: Vec<String> = acc
+            .clients
+            .iter()
+            .take(3)
+            .map(ToString::to_string)
+            .collect();
+        let sample_destinations: Vec<String> = acc
+            .destinations
+            .iter()
+            .take(3)
+            .map(ToString::to_string)
+            .collect();
+        let summary = format!(
+            "内网主机连接自签证书站点 {}（指纹 {}，有效期 {} 天），窗口内 {} 个连接",
+            if acc.sni.is_empty() {
+                "未知"
+            } else {
+                &acc.sni
+            },
+            if acc.fingerprint.is_empty() {
+                "未知"
+            } else {
+                &acc.fingerprint
+            },
+            days,
+            acc.connections
+        );
+        let evidence = json!({
+            "subject": acc.subject,
+            "issuer": acc.issuer,
+            "sni": acc.sni,
+            "fingerprint": acc.fingerprint,
+            "tls_version": acc.tls_version,
+            "not_before": rfc3339(acc.not_before),
+            "not_after": rfc3339(acc.not_after),
+            "validity_days": days,
+            "connections": acc.connections,
+            "hosts": hosts,
+            "sample_hosts": sample_hosts,
+            "sample_destinations": sample_destinations,
+            "first_seen": rfc3339(acc.first_ts),
+        });
+        findings.push(Finding {
+            model: "self_signed",
+            model_name: NAME_SELF_SIGNED,
+            signature_id: SIG_SELF_SIGNED,
+            event_type: EVENT_TYPE_SELF_SIGNED,
+            score,
+            summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
+            src_ip: acc.src_ip,
+            src_port: 0,
+            dest_ip: acc.dest_ip,
+            dest_port: acc.dest_port,
+            proto: normalize_proto(&acc.proto),
+            app_proto: String::new(),
+            evidence,
+            dedup_key: key,
+            flow_tuple: None,
+        });
+    }
+    findings.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+    findings.truncate(MAX_CANDIDATES_PER_MODEL);
+    findings
+}
+
+/// Aggregated long-lived large outbound flow observation for the exfil model.
+#[derive(Debug, Clone)]
+pub struct ExfilObservation {
+    /// Internal source address.
+    pub src_ip: IpAddr,
+    /// External destination address.
+    pub dest_ip: IpAddr,
+    /// Destination port.
+    pub dest_port: u16,
+    /// Transport protocol.
+    pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
+    /// Flow duration in seconds (`flow_end - flow_start`).
+    pub duration_secs: i64,
+    /// Bytes sent by the internal source.
+    pub bytes_toserver: u64,
+    /// Bytes sent by the external destination.
+    pub bytes_toclient: u64,
+    /// Packets sent by the internal source.
+    pub packets_toserver: u64,
+    /// Packets sent by the external destination.
+    pub packets_toclient: u64,
+    /// Flow start timestamp.
+    pub flow_start: DateTime<Utc>,
+    /// Flow end timestamp.
+    pub flow_end: DateTime<Utc>,
+}
+
+/// Deterministic exfiltration score (~70 at threshold, up to 90).
+#[must_use]
+pub fn exfil_score(
+    duration_secs: u64,
+    min_duration_secs: u64,
+    bytes_toserver: u64,
+    min_bytes: u64,
+    outbound_ratio: f64,
+    min_ratio: f64,
+) -> u8 {
+    let duration_ratio = if min_duration_secs == 0 {
+        0.0
+    } else {
+        duration_secs as f64 / min_duration_secs as f64
+    };
+    let bytes_ratio = if min_bytes == 0 {
+        0.0
+    } else {
+        bytes_toserver as f64 / min_bytes as f64
+    };
+    let ratio_bonus = if min_ratio >= 1.0 {
+        if outbound_ratio >= 1.0 { 1.0 } else { 0.0 }
+    } else if outbound_ratio >= min_ratio {
+        ((outbound_ratio - min_ratio) / (1.0 - min_ratio)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let duration_component = duration_ratio.clamp(0.0, 2.0) * 5.0;
+    let bytes_component = bytes_ratio.clamp(0.0, 2.0) * 5.0;
+    let ratio_component = ratio_bonus * 10.0;
+    (60.0 + duration_component + bytes_component + ratio_component)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
+/// Analyze flow observations and return long-lived large outbound findings.
+#[must_use]
+pub fn analyze_exfil(observations: &[ExfilObservation], config: &BehaviorConfig) -> Vec<Finding> {
+    let min_duration = config.exfil_min_duration_secs;
+    let min_bytes = config.exfil_min_bytes;
+    let min_ratio = config.exfil_min_ratio;
+    let mut findings = Vec::new();
+    for obs in observations {
+        if is_excluded_periodic_flow(
+            obs.src_ip,
+            obs.dest_ip,
+            obs.dest_port,
+            &obs.proto,
+            &obs.app_proto,
+        ) {
+            continue;
+        }
+        if !is_internal_ip(obs.src_ip) || is_internal_ip(obs.dest_ip) {
+            continue;
+        }
+        if obs.dest_ip.is_unspecified() {
+            continue;
+        }
+        if obs.duration_secs <= 0 {
+            continue;
+        }
+        let duration_secs = obs.duration_secs as u64;
+        if duration_secs < min_duration || obs.bytes_toserver < min_bytes {
+            continue;
+        }
+        let total = obs.bytes_toserver.saturating_add(obs.bytes_toclient).max(1);
+        let ratio = obs.bytes_toserver as f64 / total as f64;
+        if !ratio.is_finite() || ratio < min_ratio {
+            continue;
+        }
+        let score = exfil_score(
+            duration_secs,
+            min_duration,
+            obs.bytes_toserver,
+            min_bytes,
+            ratio,
+            min_ratio,
+        );
+        let proto = normalize_proto(&obs.proto);
+        let app_proto = truncate_chars(obs.app_proto.trim(), MAX_EVIDENCE_STRING_CHARS);
+        let dedup_key = format!("{}>{}:{}/{}", obs.src_ip, obs.dest_ip, obs.dest_port, proto);
+        let reasons = vec!["long_connection", "large_outbound"];
+        let summary = format!(
+            "{} → {}:{} 长连接大流量外传：持续 {} 秒，外发 {} 字节，出站占比 {:.2}",
+            obs.src_ip, obs.dest_ip, obs.dest_port, duration_secs, obs.bytes_toserver, ratio
+        );
+        let evidence = json!({
+            "duration_secs": duration_secs,
+            "bytes_toserver": obs.bytes_toserver,
+            "bytes_toclient": obs.bytes_toclient,
+            "outbound_ratio": round3(ratio),
+            "packets_toserver": obs.packets_toserver,
+            "packets_toclient": obs.packets_toclient,
+            "proto": proto,
+            "app_proto": app_proto,
+            "reasons": reasons,
+            "flow_start": rfc3339(obs.flow_start),
+            "flow_end": rfc3339(obs.flow_end),
+        });
+        findings.push(Finding {
+            model: "exfil",
+            model_name: NAME_EXFIL,
+            signature_id: SIG_EXFIL,
+            event_type: EVENT_TYPE_EXFIL,
+            score,
+            summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
+            src_ip: obs.src_ip,
+            src_port: 0,
+            dest_ip: obs.dest_ip,
+            dest_port: obs.dest_port,
+            proto,
+            app_proto: String::new(),
+            evidence,
+            dedup_key: truncate_chars(&dedup_key, MAX_STATE_KEY_CHARS),
+            flow_tuple: None,
+        });
+    }
+    findings.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+    findings.truncate(MAX_CANDIDATES_PER_MODEL);
+    findings
+}
+
 /// Fixed Chinese signature text for a behavior signature id.
 #[must_use]
 pub fn signature_text(signature_id: u32) -> &'static str {
@@ -1551,6 +2794,11 @@ pub fn signature_text(signature_id: u32) -> &'static str {
         SIG_NEW_HOST => "行为检测：内网新主机首次发现",
         SIG_NEW_SERVICE => "行为检测：内网新服务首次发现",
         SIG_SCAN => "行为检测：端口或主机扫描",
+        SIG_NEW_DOMAIN => "行为检测：新增域名",
+        SIG_NEW_ASN => "行为检测：新增外联 ASN",
+        SIG_NEW_FINGERPRINT => "行为检测：新增 TLS 指纹",
+        SIG_SELF_SIGNED => "行为检测：自签证书",
+        SIG_EXFIL => "行为检测：长连接大流量外传",
         _ => "行为检测",
     }
 }
@@ -1588,6 +2836,14 @@ mod tests {
             "行为检测：内网新服务首次发现"
         );
         assert_eq!(signature_text(SIG_SCAN), "行为检测：端口或主机扫描");
+        assert_eq!(signature_text(SIG_NEW_DOMAIN), "行为检测：新增域名");
+        assert_eq!(signature_text(SIG_NEW_ASN), "行为检测：新增外联 ASN");
+        assert_eq!(
+            signature_text(SIG_NEW_FINGERPRINT),
+            "行为检测：新增 TLS 指纹"
+        );
+        assert_eq!(signature_text(SIG_SELF_SIGNED), "行为检测：自签证书");
+        assert_eq!(signature_text(SIG_EXFIL), "行为检测：长连接大流量外传");
         assert_eq!(fixed_metadata(), ("behavior", "行为检测", "behavior"));
     }
 
@@ -2401,5 +3657,606 @@ mod tests {
             source: "dns",
         }];
         assert!(analyze_mining(&[], &excluded_domain_only, &config).is_empty());
+    }
+
+    #[test]
+    fn new_domain_normalization_filters_local_and_single_label_names() {
+        assert_eq!(
+            normalize_new_domain("  API.Example.COM. "),
+            Some("api.example.com".to_owned())
+        );
+        for rejected in [
+            "",
+            "localhost",
+            "single",
+            "a.local",
+            "host.lan",
+            "printer.internal",
+            "router.home.arpa",
+            "x.invalid",
+            "x.test",
+            "1.0.0.127.in-addr.arpa",
+            "a..b.example.com",
+            "bad\n.example.com",
+            "bad\t.example.com",
+            "bad\u{7f}.example.com",
+            "x.localhost",
+        ] {
+            assert!(
+                normalize_new_domain(rejected).is_none(),
+                "{rejected} must be rejected"
+            );
+        }
+        let too_long = format!("{}.example.com", "a".repeat(250));
+        assert!(normalize_new_domain(&too_long).is_none());
+        // 253-character boundary is accepted; 254 is rejected.
+        let max_domain = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(max_domain.chars().count(), 253);
+        assert_eq!(normalize_new_domain(&max_domain), Some(max_domain.clone()));
+        let over = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        );
+        assert_eq!(over.chars().count(), 254);
+        assert!(normalize_new_domain(&over).is_none());
+        // Non-ASCII names are limited by characters here; SQL prefilters by
+        // bytes (255), so this 259-byte / 89-character name passes the model.
+        let non_ascii = format!("{}.com", "例".repeat(85));
+        assert!(non_ascii.len() > 255);
+        assert!(non_ascii.chars().count() <= MAX_BASELINE_DOMAIN_CHARS);
+        assert_eq!(normalize_new_domain(&non_ascii), Some(non_ascii));
+    }
+
+    #[test]
+    fn new_domain_baseline_seed_merges_variants_and_findings_only_show_new_keys() {
+        let now = Utc::now();
+        let earlier = now - chrono::Duration::seconds(60);
+        let rows = vec![
+            DomainSeedObservation {
+                domain: "Example.COM.".to_owned(),
+                queries: 2,
+                first_ts: earlier,
+            },
+            DomainSeedObservation {
+                domain: "example.com".to_owned(),
+                queries: 3,
+                first_ts: now,
+            },
+            DomainSeedObservation {
+                domain: "printer.local".to_owned(),
+                queries: 5,
+                first_ts: now,
+            },
+        ];
+        let entries = new_domain_seed_entries(&rows);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, "example.com");
+        assert_eq!(entries[0].observed, 5);
+        assert_eq!(entries[0].first_ts, earlier);
+
+        let observations = vec![
+            NewDomainObservation {
+                domain: "API.Example.com".to_owned(),
+                queries: 1,
+                hosts: 1,
+                clients: vec![ip("10.0.0.1")],
+                src_ip: ip("10.0.0.1"),
+                dest_ip: ip("10.0.0.53"),
+                dest_port: 53,
+                proto: "UDP".to_owned(),
+                first_ts: earlier,
+            },
+            NewDomainObservation {
+                domain: "api.example.com.".to_owned(),
+                queries: 1,
+                hosts: 1,
+                clients: vec![ip("10.0.0.2")],
+                src_ip: ip("10.0.0.2"),
+                dest_ip: ip("10.0.0.54"),
+                dest_port: 53,
+                proto: "UDP".to_owned(),
+                first_ts: now,
+            },
+        ];
+        let new_findings = new_domain_findings(&observations, &HashSet::new(), now, now);
+        assert_eq!(new_findings.len(), 1);
+        let finding = &new_findings[0];
+        assert_eq!(finding.model, "new_domain");
+        assert_eq!(finding.model_name, NAME_NEW_DOMAIN);
+        assert_eq!(finding.signature_id, SIG_NEW_DOMAIN);
+        assert_eq!(finding.event_type, EVENT_TYPE_NEW_DOMAIN);
+        assert_eq!(finding.dedup_key, "api.example.com");
+        assert_eq!(finding.src_ip, ip("10.0.0.1"));
+        assert_eq!(finding.evidence["domain"], "api.example.com");
+        assert_eq!(finding.evidence["queries"], 2);
+        assert_eq!(finding.evidence["hosts"], 2);
+        let hosts = finding.evidence["sample_hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0], "10.0.0.1");
+        assert!(finding.evidence["first_seen"].as_str().is_some());
+        assert_eq!(new_domain_score(1, 1), 60);
+        assert_eq!(finding.severity(), 4);
+        assert_eq!(new_domain_score(10, 5), 71);
+        assert_eq!(severity_for_score(new_domain_score(10, 5)), 3);
+
+        let mut existing = HashSet::new();
+        existing.insert("api.example.com".to_owned());
+        assert!(new_domain_findings(&observations, &existing, now, now).is_empty());
+    }
+
+    #[test]
+    fn new_domain_candidate_cap_keeps_top_scored_unseen_domains() {
+        let now = Utc::now();
+        let observations: Vec<NewDomainObservation> = (0..120u64)
+            .map(|index| NewDomainObservation {
+                domain: format!("d{index:03}.example.com"),
+                queries: index + 1,
+                hosts: 1,
+                clients: vec![ip("10.0.0.1")],
+                src_ip: ip("10.0.0.1"),
+                dest_ip: ip("10.0.0.53"),
+                dest_port: 53,
+                proto: "UDP".to_owned(),
+                first_ts: now,
+            })
+            .collect();
+        let findings = new_domain_findings(&observations, &HashSet::new(), now, now);
+        assert_eq!(findings.len(), MAX_CANDIDATES_PER_MODEL);
+        // Scores round to 70 for queries >= 20 (101 candidates tie), so the
+        // deterministic key tie-break keeps d019..d118 and drops d000.
+        assert_eq!(findings[0].dedup_key, "d019.example.com");
+        assert_eq!(findings[0].score, new_domain_score(20, 1));
+        assert_eq!(findings[99].dedup_key, "d118.example.com");
+        let scores: Vec<u8> = findings.iter().map(|finding| finding.score).collect();
+        assert!(scores.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.dedup_key != "d000.example.com")
+        );
+    }
+
+    #[test]
+    fn new_asn_merges_destinations_per_asn_and_skips_unknown_asn() {
+        let now = Utc::now();
+        let observations = vec![
+            NewAsnObservation {
+                asn: 64_500,
+                org: "Evil Org".to_owned(),
+                country: "NL".to_owned(),
+                dest_ip: ip("203.0.113.1"),
+                connections: 5,
+                hosts: 2,
+                clients: vec![ip("10.0.0.1"), ip("10.0.0.2")],
+                first_ts: now - chrono::Duration::seconds(30),
+            },
+            NewAsnObservation {
+                asn: 64_500,
+                org: "Evil Org".to_owned(),
+                country: "NL".to_owned(),
+                dest_ip: ip("203.0.113.2"),
+                connections: 3,
+                hosts: 1,
+                clients: vec![ip("10.0.0.2")],
+                first_ts: now,
+            },
+            NewAsnObservation {
+                asn: 0,
+                org: String::new(),
+                country: String::new(),
+                dest_ip: ip("203.0.113.3"),
+                connections: 9,
+                hosts: 1,
+                clients: vec![ip("10.0.0.9")],
+                first_ts: now,
+            },
+        ];
+        let merged = merge_new_asn_observations(&observations);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].key, "asn:64500");
+        assert_eq!(merged[0].connections, 8);
+        assert_eq!(merged[0].hosts, 2);
+        assert_eq!(merged[0].destinations.len(), 2);
+
+        let seed = new_asn_seed_entries(&observations);
+        assert_eq!(seed.len(), 1);
+        assert_eq!(seed[0].key, "asn:64500");
+        assert_eq!(seed[0].observed, 8);
+
+        let findings = new_asn_findings(&observations, &HashSet::new(), now, now);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.model, "new_asn");
+        assert_eq!(finding.model_name, NAME_NEW_ASN);
+        assert_eq!(finding.signature_id, SIG_NEW_ASN);
+        assert_eq!(finding.event_type, EVENT_TYPE_NEW_ASN);
+        assert_eq!(finding.dedup_key, "asn:64500");
+        assert_eq!(finding.evidence["asn"], 64_500);
+        assert_eq!(finding.evidence["org"], "Evil Org");
+        assert_eq!(finding.evidence["country"], "NL");
+        assert_eq!(finding.evidence["connections"], 8);
+        assert_eq!(finding.evidence["hosts"], 2);
+        assert_eq!(finding.evidence["destinations"], 2);
+        assert_eq!(finding.evidence["sample_hosts"][0], "10.0.0.1");
+        assert_eq!(finding.evidence["sample_destinations"][1], "203.0.113.2");
+        assert!(finding.evidence["first_seen"].as_str().is_some());
+        assert_eq!(finding.score, new_asn_score(8, 2, 2));
+        assert!(finding.score >= 70);
+        assert_eq!(finding.severity(), 3);
+
+        let mut existing = HashSet::new();
+        existing.insert("asn:64500".to_owned());
+        assert!(new_asn_findings(&observations, &existing, now, now).is_empty());
+    }
+
+    #[test]
+    fn new_fingerprint_prefers_ja4_and_merges_case_variants() {
+        assert_eq!(
+            fingerprint_identity("JA3HASH", " JA4HASH ").unwrap(),
+            FingerprintIdentity {
+                key: "ja4:ja4hash".to_owned(),
+                kind: "ja4",
+                fingerprint: "ja4hash".to_owned(),
+            }
+        );
+        assert_eq!(
+            fingerprint_identity(" JA3HASH ", "").unwrap(),
+            FingerprintIdentity {
+                key: "ja3:ja3hash".to_owned(),
+                kind: "ja3",
+                fingerprint: "ja3hash".to_owned(),
+            }
+        );
+        assert!(fingerprint_identity("  ", "").is_none());
+        assert!(fingerprint_identity("x".repeat(300).as_str(), "").is_none());
+        let max_hash = "a".repeat(MAX_FINGERPRINT_CHARS);
+        assert_eq!(
+            fingerprint_identity("", &max_hash).unwrap().key,
+            format!("ja4:{max_hash}")
+        );
+        assert!(fingerprint_identity("", &"a".repeat(MAX_FINGERPRINT_CHARS + 1)).is_none());
+        // Non-ASCII hashes are counted in characters here; SQL uses byte
+        // length (<= 128), so a 43-character / 129-byte value would be
+        // dropped by SQL earlier but is accepted by the pure helper.
+        let non_ascii_fp = "例".repeat(43);
+        assert!(non_ascii_fp.len() > MAX_FINGERPRINT_CHARS);
+        assert!(non_ascii_fp.chars().count() <= MAX_FINGERPRINT_CHARS);
+        assert!(fingerprint_identity("", &non_ascii_fp).is_some());
+
+        let now = Utc::now();
+        let seed_rows = vec![
+            FingerprintSeedObservation {
+                ja3: "ja3a".to_owned(),
+                ja4: "JA4AAAA".to_owned(),
+                connections: 2,
+                first_ts: now - chrono::Duration::seconds(10),
+            },
+            FingerprintSeedObservation {
+                ja3: "ja3b".to_owned(),
+                ja4: "ja4aaaa".to_owned(),
+                connections: 3,
+                first_ts: now,
+            },
+        ];
+        let seed = new_fingerprint_seed_entries(&seed_rows);
+        assert_eq!(seed.len(), 1);
+        assert_eq!(seed[0].key, "ja4:ja4aaaa");
+        assert_eq!(seed[0].observed, 5);
+
+        let observations = vec![
+            NewFingerprintObservation {
+                ja3: "JA3A".to_owned(),
+                ja4: "JA4AAAA".to_owned(),
+                sni: "u.example.com".to_owned(),
+                connections: 3,
+                hosts: 1,
+                destinations: 5,
+                clients: vec![ip("10.0.0.1")],
+                sample_destinations: vec![ip("203.0.113.1"), ip("203.0.113.2")],
+                src_ip: ip("10.0.0.1"),
+                dest_ip: ip("203.0.113.1"),
+                dest_port: 443,
+                proto: "TCP".to_owned(),
+                first_ts: now - chrono::Duration::seconds(10),
+            },
+            NewFingerprintObservation {
+                ja3: "ja3x".to_owned(),
+                ja4: "ja4aaaa".to_owned(),
+                sni: "v.example.com".to_owned(),
+                connections: 1,
+                hosts: 1,
+                destinations: 4,
+                clients: vec![ip("10.0.0.2")],
+                sample_destinations: vec![ip("203.0.113.3"), ip("203.0.113.4")],
+                src_ip: ip("10.0.0.2"),
+                dest_ip: ip("203.0.113.2"),
+                dest_port: 443,
+                proto: "TCP".to_owned(),
+                first_ts: now,
+            },
+            NewFingerprintObservation {
+                ja3: String::new(),
+                ja4: String::new(),
+                sni: String::new(),
+                connections: 99,
+                hosts: 1,
+                destinations: 9,
+                clients: Vec::new(),
+                sample_destinations: Vec::new(),
+                src_ip: ip("10.0.0.9"),
+                dest_ip: ip("203.0.113.9"),
+                dest_port: 443,
+                proto: "TCP".to_owned(),
+                first_ts: now,
+            },
+        ];
+        let merged = merge_new_fingerprint_observations(&observations);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].connections, 4);
+        assert_eq!(merged[0].hosts, 2);
+        assert_eq!(merged[0].destinations, 5);
+        assert_eq!(merged[0].sample_destinations.len(), 3);
+
+        let findings = new_fingerprint_findings(&observations, &HashSet::new(), now, now);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.model, "new_fingerprint");
+        assert_eq!(finding.model_name, NAME_NEW_FINGERPRINT);
+        assert_eq!(finding.signature_id, SIG_NEW_FINGERPRINT);
+        assert_eq!(finding.event_type, EVENT_TYPE_NEW_FINGERPRINT);
+        assert_eq!(finding.dedup_key, "ja4:ja4aaaa");
+        assert_eq!(finding.evidence["fingerprint_kind"], "ja4");
+        assert_eq!(finding.evidence["fingerprint"], "ja4aaaa");
+        assert_eq!(finding.evidence["ja3"], "ja3a");
+        assert_eq!(finding.evidence["ja4"], "ja4aaaa");
+        assert_eq!(finding.evidence["sni"], "u.example.com");
+        assert_eq!(finding.evidence["connections"], 4);
+        assert_eq!(finding.evidence["hosts"], 2);
+        assert_eq!(finding.evidence["destinations"], 5);
+        assert_eq!(
+            finding.evidence["sample_hosts"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            finding.evidence["sample_destinations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(finding.evidence["first_seen"].as_str().is_some());
+        // Score uses the total destination count (5), not the 3-item sample.
+        assert_eq!(finding.score, new_fingerprint_score(4, 2, 5));
+        assert!(finding.score > new_fingerprint_score(4, 2, 3));
+        assert_eq!(new_fingerprint_score(1, 1, 1), 60);
+
+        let mut existing = HashSet::new();
+        existing.insert("ja4:ja4aaaa".to_owned());
+        assert!(new_fingerprint_findings(&observations, &existing, now, now).is_empty());
+    }
+
+    #[test]
+    fn self_signed_heuristic_handles_case_space_and_order_differences() {
+        assert_eq!(
+            normalize_dn("CN=Example,  O=Acme   Corp"),
+            "cn=example,o=acme corp"
+        );
+        assert!(is_self_signed_dn(
+            "CN=Example, O=Acme Corp",
+            "o=acme corp,cn=example"
+        ));
+        assert!(!is_self_signed_dn("CN=Example", "CN=Other"));
+        assert!(!is_self_signed_dn("", ""));
+
+        let now = Utc::now();
+        let not_after = now + chrono::Duration::days(90);
+        let observations = vec![
+            SelfSignedObservation {
+                src_ip: ip("10.0.0.5"),
+                dest_ip: ip("203.0.113.5"),
+                dest_port: 443,
+                proto: "TCP".to_owned(),
+                sni: "evil.example.com".to_owned(),
+                fingerprint: "aabb".to_owned(),
+                subject: "CN=Self, O=Evil".to_owned(),
+                issuer: "o=evil, cn=self".to_owned(),
+                tls_version: "TLSv1.3".to_owned(),
+                not_before: now,
+                not_after,
+                connections: 2,
+                hosts: 1,
+                clients: vec![ip("10.0.0.5")],
+                sample_destinations: vec![ip("203.0.113.5")],
+                first_ts: now,
+            },
+            SelfSignedObservation {
+                src_ip: ip("10.0.0.6"),
+                dest_ip: ip("203.0.113.6"),
+                dest_port: 443,
+                proto: "TCP".to_owned(),
+                sni: "evil2.example.com".to_owned(),
+                fingerprint: "aabb".to_owned(),
+                subject: "CN=Self, O=Evil".to_owned(),
+                issuer: "O=Evil, CN=Self".to_owned(),
+                tls_version: "TLSv1.3".to_owned(),
+                not_before: now,
+                not_after,
+                connections: 1,
+                hosts: 1,
+                clients: vec![ip("10.0.0.6")],
+                sample_destinations: vec![ip("203.0.113.6")],
+                first_ts: now,
+            },
+        ];
+        let findings = analyze_self_signed(&observations);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.model, "self_signed");
+        assert_eq!(finding.model_name, NAME_SELF_SIGNED);
+        assert_eq!(finding.signature_id, SIG_SELF_SIGNED);
+        assert_eq!(finding.event_type, EVENT_TYPE_SELF_SIGNED);
+        assert_eq!(finding.dedup_key, "cert:aabb");
+        assert_eq!(finding.evidence["subject"], "CN=Self, O=Evil");
+        assert_eq!(finding.evidence["issuer"], "o=evil, cn=self");
+        assert_eq!(finding.evidence["sni"], "evil.example.com");
+        assert_eq!(finding.evidence["fingerprint"], "aabb");
+        assert_eq!(finding.evidence["tls_version"], "TLSv1.3");
+        assert!(finding.evidence["not_before"].as_str().is_some());
+        assert!(finding.evidence["not_after"].as_str().is_some());
+        assert_eq!(finding.evidence["validity_days"], 90);
+        assert_eq!(finding.evidence["connections"], 3);
+        assert_eq!(finding.evidence["hosts"], 2);
+        assert!(finding.evidence["first_seen"].as_str().is_some());
+        assert_eq!(
+            finding.evidence["sample_hosts"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            finding.evidence["sample_destinations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!((72..=84).contains(&finding.score));
+        assert_eq!(finding.severity(), 3);
+        assert_eq!(finding.score, self_signed_score(3, 2));
+
+        // Normal CA-issued certificate does not trigger.
+        let normal = vec![SelfSignedObservation {
+            issuer: "CN=Example CA".to_owned(),
+            subject: "CN=www.example.com".to_owned(),
+            ..observations[0].clone()
+        }];
+        assert!(analyze_self_signed(&normal).is_empty());
+
+        // Internal destination does not trigger.
+        let internal = vec![SelfSignedObservation {
+            dest_ip: ip("10.0.0.2"),
+            ..observations[0].clone()
+        }];
+        assert!(analyze_self_signed(&internal).is_empty());
+
+        // Empty fingerprint falls back to the normalized DN key and invalid
+        // validity dates become 0.
+        let empty_fp = vec![SelfSignedObservation {
+            fingerprint: String::new(),
+            subject: "CN=NoFp".to_owned(),
+            issuer: "cn=nofp".to_owned(),
+            not_before: not_after,
+            not_after: now,
+            ..observations[0].clone()
+        }];
+        let findings = analyze_self_signed(&empty_fp);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].dedup_key, "cert:dn:cn=nofp");
+        assert_eq!(findings[0].evidence["validity_days"], 0);
+
+        // Overlong fingerprint is treated as missing and falls back to the
+        // normalized DN key, matching the SQL `<= 128` bound.
+        let overlong_fp = vec![SelfSignedObservation {
+            fingerprint: "f".repeat(MAX_FINGERPRINT_CHARS + 50),
+            subject: "CN=LongFp".to_owned(),
+            issuer: "cn=longfp".to_owned(),
+            ..observations[0].clone()
+        }];
+        let findings = analyze_self_signed(&overlong_fp);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].dedup_key, "cert:dn:cn=longfp");
+        assert_eq!(findings[0].evidence["fingerprint"], "");
+    }
+
+    #[test]
+    fn exfil_requires_duration_bytes_and_ratio_and_excludes_noise() {
+        let config = BehaviorConfig::default();
+        assert_eq!(config.exfil_min_duration_secs, 1_800);
+        assert_eq!(config.exfil_min_bytes, 104_857_600);
+        assert!((config.exfil_min_ratio - 0.8).abs() < f64::EPSILON);
+
+        let now = Utc::now();
+        let start = now - chrono::Duration::seconds(1_800);
+        let mut obs = ExfilObservation {
+            src_ip: ip("10.0.0.1"),
+            dest_ip: ip("203.0.113.9"),
+            dest_port: 443,
+            proto: "TCP".to_owned(),
+            app_proto: "tls".to_owned(),
+            duration_secs: 1_800,
+            bytes_toserver: 104_857_600,
+            bytes_toclient: 26_214_400,
+            packets_toserver: 100,
+            packets_toclient: 20,
+            flow_start: start,
+            flow_end: now,
+        };
+        let findings = analyze_exfil(std::slice::from_ref(&obs), &config);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.model, "exfil");
+        assert_eq!(finding.model_name, NAME_EXFIL);
+        assert_eq!(finding.signature_id, SIG_EXFIL);
+        assert_eq!(finding.event_type, EVENT_TYPE_EXFIL);
+        assert_eq!(finding.dedup_key, "10.0.0.1>203.0.113.9:443/TCP");
+        assert_eq!(finding.evidence["duration_secs"], 1_800);
+        assert_eq!(finding.evidence["bytes_toserver"], 104_857_600);
+        assert_eq!(finding.evidence["bytes_toclient"], 26_214_400);
+        assert_eq!(finding.evidence["outbound_ratio"], 0.8);
+        assert_eq!(finding.evidence["packets_toserver"], 100);
+        assert_eq!(finding.evidence["packets_toclient"], 20);
+        assert_eq!(finding.evidence["proto"], "TCP");
+        assert_eq!(finding.evidence["app_proto"], "tls");
+        let reasons = finding.evidence["reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "long_connection"));
+        assert!(reasons.iter().any(|r| r == "large_outbound"));
+        assert!(finding.evidence["flow_start"].as_str().is_some());
+        assert!(finding.evidence["flow_end"].as_str().is_some());
+        assert_eq!(
+            finding.score,
+            exfil_score(1_800, 1_800, 104_857_600, 104_857_600, 0.8, 0.8)
+        );
+        assert_eq!(finding.score, 70);
+        assert_eq!(finding.severity(), 3);
+        assert_eq!(
+            exfil_score(3_600, 1_800, 209_715_200, 104_857_600, 1.0, 0.8),
+            90
+        );
+
+        // Threshold boundaries: duration, bytes and ratio each reject.
+        let mut short = obs.clone();
+        short.duration_secs = 1_799;
+        assert!(analyze_exfil(&[short], &config).is_empty());
+        let mut small = obs.clone();
+        small.bytes_toserver = 104_857_599;
+        assert!(analyze_exfil(&[small], &config).is_empty());
+        let mut low_ratio = obs.clone();
+        low_ratio.bytes_toclient = 26_214_401;
+        assert!(analyze_exfil(&[low_ratio], &config).is_empty());
+        let mut zero_duration = obs.clone();
+        zero_duration.duration_secs = 0;
+        assert!(analyze_exfil(&[zero_duration], &config).is_empty());
+
+        // Internal destinations and excluded periodic traffic do not trigger.
+        obs.dest_ip = ip("10.0.0.2");
+        assert!(analyze_exfil(&[obs.clone()], &config).is_empty());
+        obs.dest_ip = ip("203.0.113.9");
+        obs.dest_port = 53;
+        assert!(analyze_exfil(&[obs.clone()], &config).is_empty());
+        obs.dest_port = 443;
+        obs.proto = "ICMPv6".to_owned();
+        assert!(analyze_exfil(&[obs.clone()], &config).is_empty());
+        obs.proto = "TCP".to_owned();
+        obs.app_proto = "dns".to_owned();
+        assert!(analyze_exfil(&[obs.clone()], &config).is_empty());
+        obs.app_proto = "tls".to_owned();
+        assert_eq!(analyze_exfil(&[obs], &config).len(), 1);
     }
 }

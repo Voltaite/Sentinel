@@ -838,24 +838,50 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 
 ### 4.11 行为检测（周期行为分析引擎）限制（限制）
 
-- **现状**：`sentinel serve` 内可选的周期行为检测（`[behavior]`，18 项配置，默认
+- **现状**：`sentinel serve` 内可选的周期行为检测（`[behavior]`，27 项配置，默认
   `enabled = false`，全部字段修改需重启 `serve` 生效）在回看窗口内查询 ClickHouse
-  `flows`/`dns`/`tls`/`http`，运行周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新
-  主机/新服务发现与端口/主机扫描四类模型，产生 `rule_source=behavior`、
-  `event_type=behavior`、`category=行为检测`、`flow_id=0` 的告警（SID
-  9100001–9100006）。本轮刻意接受的边界：
+  `flows`/`dns`/`tls`/`http`，运行原有四类模型（周期信标、DNS 隧道/隐蔽信道、
+  疑似挖矿、内网新主机/新服务发现与端口/主机扫描）与新增五个未知威胁基线模型
+  （新增域名、新增外联 ASN、新增 TLS 指纹、自签证书、长连接大流量外传），产生
+  `rule_source=behavior`、`category=行为检测`、`flow_id=0` 的告警：原有模型
+  `event_type=behavior`，新增模型 `event_type` 为 `behavior_new_domain` /
+  `behavior_new_asn` / `behavior_new_fingerprint` / `behavior_self_signed` /
+  `behavior_exfil`（共 6 种行为事件类型），固定 SID 9100001–9100011（11 个签名）；
+  三个基线模型复用 SQLite `behavior_seen`（kind `domain`/`asn`/`fingerprint`），
+  不新增迁移/表。本轮刻意接受的边界：
   - **默认关闭与重启语义**：`enabled=false` 时 `serve` 不启动任务；没有独立 CLI
     手动触发或单轮执行命令；所有 `behavior.*` 键均为 `needs_restart`，不支持热
     更新。任务启动后先等待一个完整 `interval_secs` 才执行首轮，首轮前窗口内的
     新主机/新服务只建立基线、不回灌告警；状态丢失或换用新数据库后会重新建立基线。
+  - **冷启动种子窗口与基线完整性（新增模型）**：三个基线模型首次按
+    `baseline_seed_window_secs`（默认 24 小时）静默播种，窗口受原始表保留期限制
+    （`flows` 14 天、`dns`/`tls` 90 天）；种子/检测查询有 LIMIT 截断（种子：域名
+    20,000、ASN 目的 IP 5,000、指纹 5,000；检测：域名 5,000、ASN 目的 IP 2,000、
+    指纹 2,000、自签证书分组 1,000、外传 100 条流），按连接数/查询数（外传按
+    `bytes_toserver`）降序取 top-N，窗口候选超过上限时低频键可能漏检；种子被截断
+    时未播种的旧键之后仍可能被当作新键告警；`behavior_seen` 保留 180 天，淘汰后
+    旧域名/ASN/指纹可能再次告警。种子查询超时取 `query_timeout_ms * 3` 并封顶
+    60,000ms（默认 10 秒 → 30 秒；SQL `max_execution_time` 按秒向上取整、客户端
+    `tokio` 按毫秒计时，非整秒时客户端略先超时，属安全方向），其余查询用
+    `query_timeout_ms`；种子失败按模型独立记 warn，下一轮按 `interval_secs`（默认
+    300 秒）重试，无额外退避状态/新表。
+    ASN 基线依赖离线 GeoIP：未配置或未命中 ASN（`asn = 0`）的目的地址静默跳过、
+    不告警也不写基线。自签证书仅比较 subject/issuer 文本（小写、逗号拆分、压缩
+    空白、排序），不验证证书链或签名，无法识别字段缺失、DN 转义或多值 RDN 差异，
+    可能漏报或误判；异常外传只针对已结束的流记录（无法发现仍在进行的长连接），
+    且受 `flows` 保留 14 天限制，字节口径为内网源向外网目的单向 `bytes_toserver`。
+    `new_domain`/`new_asn`/`new_fingerprint`/`self_signed` 的 `hosts` 来自有界客户端
+    采样（每组最多 64 个客户端，多目的地合并取最大值），实际主机数可能更多，是
+    下界。
   - **查询与候选上限（大流量长尾）**：每条 ClickHouse 查询带 `sensor_id` 与半开
     时间窗，但行数受限：DNS 查询 20,000 行、挖矿域名证据 `dns`/`tls`/`http` 各
     200 行、内网主机发现源/目的各 2,000 行、内网服务 2,000 行、每模型候选 100
     个、扫描候选 100 个；排序与 `LIMIT` 可能截断长尾（例如第 20,001 个 DNS 名称
     或第 201 个矿池域名不参与本轮分析，候选超过 100 的组按现有排序取前 100）。
     行为查询直接读取原始 `flows`（未使用仍无写入方的 `flows_1m`），大回看窗口
-    或高流量部署的查询成本随数据量增长，受 `query_timeout_ms`（默认 10 秒）与
-    SQL `max_execution_time` 保护；超时/失败时该模型本轮跳过并记 warn 日志，不影响
+    或高流量部署的查询成本随数据量增长，受 `query_timeout_ms`（默认 10 秒；基线
+    种子查询为 3 倍并封顶 60 秒）与 SQL `max_execution_time` 保护；超时/失败时
+    该模型本轮跳过并记 warn 日志（种子失败下一轮按 `interval_secs` 重试），不影响
     其它模型。字段过滤边界：所有涉及 `proto` 的 `flows`/`dns` 查询（beacon、
     mining flow、service 发现、scan、DNS 隧道与域名证据）过滤 `proto` ≤64 字节，
     DNS 隧道另过滤 `query` ≤255 字节、`query_type`/`rcode` ≤64 字节，挖矿域名证据
@@ -876,14 +902,20 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     ICMP6/IPv4-ICMP/IPv6-ICMP 协议与 `app_proto=dns`（SQL 同时限制 `app_proto` ≤64 字节）；模型入口用同口径纯函数
     `is_excluded_periodic_flow` 复核。域名-only finding 另排除链路本地/多播/广播/
     unspecified 目标与 ICMP 协议，但不排除 DNS 53/0 端口（域名证据来自 DNS 查询或
-    答案解析）。
+    答案解析）。自签查询 WHERE 要求 `subject`/`issuer` ≤512，超长 subject/issuer
+    行直接不进入自签候选（不参与自签判定，也不计入自签连接数）；新增指纹/自签
+    查询对 `sni` ≤255、`tls_version` ≤64、`ja3`/`ja4`/`fingerprint` ≤128 的超长值
+    视为缺失但连接计数保留；`normalize_new_domain` 拒绝控制字符、按字符数 ≤253；
+    日志中截断后的状态/证据 key 做转义，避免控制字符注入。
   - **单轮告警上限与顺延**：默认每轮最多 20 条（`max_alerts_per_run`，1–200），
     按评分从高到低取；超出上限的发现不写冷却、顺延下一轮重新评估。writer channel
     满或关闭时同样顺延剩余告警且不记录冷却，可能造成同一发现多轮重复候选（最终
     仍受同 `(sensor, model, dedup_key)` 冷却约束）。冷却仅在告警成功交给 writer
     channel 后写入 SQLite；若投递成功后 `record_alert` 写 SQLite 失败，只记 warn，
     下一轮可能重复发送一次（新资产 seen 键也会在冷却跳过时尝试补写）。
-  - **启发式与误报**：四类模型都是阈值/关键词启发式而非流量确认。周期信标只看
+  - **启发式与误报**：行为模型都是阈值/关键词启发式而非流量确认（新增模型同理：
+    新域名/新 ASN/新指纹可能只是正常新业务或 CDN/升级变化，自签证书与异常外传的
+    启发式与阈值边界见上）。周期信标只看
     流时间间隔与连接数，正常长连接/定时轮询可能命中；beacon 与 mining 已排除
     unspecified/链路本地/多播/广播目标、标准周期基础服务目的端口（DNS 53、DHCPv4
     67/68、NTP 123、NetBIOS 137/138、SNMP 161/162、IKE 500/4500、DHCPv6 546/547、
@@ -898,14 +930,18 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `xmr`（弱，仅佐证）或强关键词的合法域名可能误报；不含关键词的自建/纯 IP 矿池
     （尤其非标端口纯 IP 挖矿）不检出；矿池端口被非挖矿服务使用或真实矿池使用非标准
     端口且无强域名时仍可能误报或漏报，混淆域名无法识别；发现/扫描模型可能把正常
-    服务探测、监控扫描或新上线资产当作发现/扫描。所有告警固定 6 个签名，无法按
-    单条规则调参，仅能调整模型阈值、冷却、回看/扫描窗口与模型开关。
-  - **状态表逐条 upsert 与增长**：`behavior_seen` 与 `behavior_cooldowns` 是普通
-    SQLite 表；每轮对已存在主机/服务逐条 `INSERT ... ON CONFLICT` upsert，首轮基线
-    也在单个事务内逐条写入，内网主机/服务数量大时可能带来明显 SQLite 写入与事务
-    开销（未做批量 upsert）。`behavior_seen` 保留 180 天、`behavior_cooldowns`
-    保留 30 天，每轮结束执行清理（按 `last_seen_at`/`last_alert_at` 索引删除），
-    长期运行时表规模随观测到的唯一内网资产数增长。
+    服务探测、监控扫描或新上线资产当作发现/扫描。所有告警固定 11 个签名，无法按
+    单条规则调参，仅能调整模型阈值、冷却、回看/扫描窗口、外传阈值、基线播种窗口
+    与模型开关。
+  - **状态表写入与增长**：`behavior_seen` 与 `behavior_cooldowns` 是普通 SQLite
+    表；每轮对已存在主机/服务逐条 `INSERT ... ON CONFLICT` upsert；首轮基线播种
+    改为单事务内每批 150 行的多行 upsert（幂等；同批重复 key 按首次 `first_seen_at`、
+    最后一次 `last_seen_at`/`observed_count` 合并，对齐旧逐条 upsert），并已覆盖
+    >1000 行种子批量写入与幂等测试。已见键查询按 100 键分块加载全部候选（不再受
+    1000 键截断，避免大域名/指纹基线误判）。高资产规模下仍有明显 SQLite 写入与
+    事务开销；`behavior_seen` 保留 180 天、`behavior_cooldowns` 保留 30 天，每轮
+    结束执行清理（按 `last_seen_at`/`last_alert_at` 索引删除），长期运行时表规模
+    随观测到的唯一内网资产数增长。
   - **`flow_id=0` 的展示边界**：行为告警不是真实流，`/related` 跳同流组、`/timeline`
     返回空、PCAP 提取跳过，`GET /api/v1/pcap?alert_id=` 直接返回空列表，导出报告
     PCAP 元数据返回空（无抓包文件）；告警组按
@@ -916,16 +952,39 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     32 KiB 时降级为 `{"event_type":"behavior","behavior":{"model","model_name",
     "confidence","score","summary":<截断到 256 字符>,"window_start","window_end",
     "evidence":{"truncated":true}}}`（保留模型/评分/置信度/窗口与截断摘要，evidence
-    整体替换为 truncated 标记）；详情抽屉证据区只格式化已知证据键，未知键不显示
-    （仍可在原始告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在
-    2/3/4（不产生 1），UI 显示“高/中/低”。
-- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 4 个真实
-  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored；其中新增
-  用例覆盖 DHCPv6/NTP/mDNS/ICMPv6 周期流、仅地址命中与仅 `app_proto=dns`/超长
-  `app_proto` 流不告警，普通单播正向对照保留，以及矿池端口/强域名告警及新证据字段）；
-  既有
-  `alerts_filters` 全量 ignored 中有 1 个与本功能无关的旧失败
-  （`alert_list_enriches_triage_status_and_occurrence_counts`）；不在本次行为检测
+    整体替换为 truncated 标记）；`new_fingerprint` 证据含总目的地址数
+    `destinations` 与最多 3 个 `sample_destinations`，`self_signed` 证据含 `hosts`
+    与 `first_seen`；详情抽屉证据区只格式化已知证据键，未知键不显示（仍可在原始
+    告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在 2/3/4（不产生 1），
+    UI 显示“高/中/低”。
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 8 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 8 个
+  ClickHouse ignored 用例；覆盖原四类模型回归、未知威胁基线，以及超长
+  SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界）；
+  2026-12-25 未知威胁基线切片最终复测
+  `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test behavior_detection --
+  --ignored` **8 passed**、`cargo test --workspace` **980 passed / 0 failed / 41
+  ignored**、`cargo fmt --all --check` 与 `cargo clippy --workspace --all-targets --
+  -D warnings` 通过；状态层与模型单测覆盖 >1000 键分块查询不截断、种子批量写入
+  幂等与同批重复 key 合并、seed_timeout 边界无 panic、超长指纹回退 DN、域名控制
+  字符拒绝与日志 key 截断转义；web `pnpm -C web lint`、
+  `pnpm -C web check`（0 errors / 0 warnings）、Vitest **87 个测试文件 / 1081 个
+  用例**全部通过、`bash scripts/openapi-check.sh` 输出 contract up to date；受影响
+  E2E 定向运行 `behavior-detection.spec.ts` 4 passed、
+  `settings-form-layout.spec.ts` 2 passed；最终全量门禁（隔离目录，flock 串行）：
+  rust fmt/clippy 通过、`cargo test --workspace` **980 passed / 0 failed / 41
+  ignored**；web lint、`svelte-check`（0 errors / 0 warnings）与 Vitest **87 个
+  测试文件 / 1081 个用例**通过；`openapi-check.sh` contract up to date；replay 通过
+  （`alerts=4 errors=3`）；`clickhouse_migrate` 在默认并行下两次触发既有测试
+  `a_cancelled_migration_releases_the_lock` 的时序 flake（该文件本次未改；单用例
+  复跑 4.46s 通过、全文件 `--test-threads=1` **7 passed**），`overview` ignored
+  **1 passed**、`watchlist_clickhouse` ignored **3 passed**、`behavior_detection
+  --ignored --test-threads=1` **8 passed / 0 failed**；全量 Playwright **29 个
+  spec 文件 / 140 个用例，140 passed / 0 failed**（约 4.4 分钟，含新增
+  behavior-detection 4 与 settings-form-layout 2）；embed 构建/嵌入断言通过；
+  geoip 未运行（未提供 mmdb 环境变量，按 CI 默认 skip），supply-chain 非默认
+  阶段未运行。既有 `alerts_filters` 全量 ignored 中有 1 个与本功能无关的旧失败
+  （`alert_list_enriches_triage_status_and_occurrence_counts`）仍不在本次行为检测
   改动范围内。
 - **影响**：默认关闭的部署完全不受影响；启用后在高流量/大内网环境可能因查询与
   候选上限漏掉长尾、产生启发式误报，并增加 ClickHouse 查询与 SQLite 写入负载；
@@ -1313,8 +1372,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - 遗留限制（2026-12-20 复审后）：流量协议最多 12 条但协议色板只有 10 色
     （`chartPalette.eventType`/事件类型色板 10 色循环），第 11/12 条会复用第
     1/2 条颜色（不影响文本/计数区分；如需唯一色需扩展色板 token）；事件类型色板
-    仍保持 10 个固定映射（`behavior` 与新增的 `remote_access` 走确定性 hash 回退
-    到同一 10 色色板，可能与其他类型同色，文本/图例仍按事件类型区分）；打印时 CSS
+    仍保持 10 个固定映射（`behavior`、5 个新增 `behavior_*` 事件类型与 `remote_access`
+    走确定性 hash 回退到同一 10 色色板，可能与其他类型同色，文本/图例仍按事件类型
+    区分）；打印时 CSS
     token 与 `chartThemeStore` 回落浅色已实现并有单测，但真实浏览器打印预览/PDF
     的 `beforeprint` 到 ECharts 重绘时序未做人工端到端验证，Linux 打印/PDF 未验证；
     显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、
@@ -1470,7 +1530,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - 告警 `q` 忽略、SSE 水位+30s 宽限期等见 §2.5/§4.4。
 - 周期行为检测（默认关闭、重启生效、查询/候选上限与长尾、启发式误报、首轮基线、
   状态表逐条 upsert、冷却仅投递成功后记录、`flow_id=0` 无关联/时间线/抓包（PCAP
-  列表与导出返回空）等）见 §4.11；告警证据区只展示已知证据键见 §4.11。
+  列表与导出返回空）、新增模型冷启动种子窗口受保留期与 LIMIT 截断、180 天 seen
+  淘汰后旧值可能再告警、GeoIP 缺失时 new_asn 静默跳过、自签证书仅 DN 文本启发式、
+  外传仅已结束流等）见 §4.11；告警证据区只展示已知证据键见 §4.11。
 - 资产更新/告警富化按入库时当前资产表；改资产/组后历史行不回溯重写（`asset_group`
   筛选有兜底，见 §4.4）；资产画像告警按名称匹配历史行，改名后旧告警不回溯；
   flows/dns/tls/http 无资产列，画像事件按当前资产网段 IP 关联，网段变更后旧事件

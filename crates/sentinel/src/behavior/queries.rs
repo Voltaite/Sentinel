@@ -24,8 +24,10 @@ use crate::enrich::asset::canonical_ip;
 use crate::store::ClickHouseStore;
 
 use super::models::{
-    self, BeaconObservation, DnsQueryObservation, DomainObservation, HostObservation,
-    MiningFlowObservation, ScanObservation, ServiceObservation,
+    self, AsnDestinationObservation, BeaconObservation, DnsQueryObservation, DomainObservation,
+    DomainSeedObservation, ExfilObservation, FingerprintSeedObservation, HostObservation,
+    MiningFlowObservation, NewDomainObservation, NewFingerprintObservation, ScanObservation,
+    SelfSignedObservation, ServiceObservation,
 };
 
 const SETTINGS_TIMEOUT_SQL: &str = " SETTINGS max_execution_time = ";
@@ -34,9 +36,53 @@ const DOMAIN_ROW_LIMIT: u64 = 200;
 const DISCOVERY_ROW_LIMIT: u64 = 2_000;
 const CANDIDATE_LIMIT: u64 = 100;
 
-fn settings_clause(config: &BehaviorConfig) -> String {
-    let secs = config.query_timeout_ms.max(1).div_ceil(1_000);
+// Unknown-threat model limits. Every limit is a top-N cap ordered by
+// connections/queries (or bytes for exfil). When a window contains more
+// candidates than the cap, low-frequency keys can be missed; when a seed
+// window is truncated, old keys that were not seeded may later alert as new.
+// Keep these numbers and the truncation semantics in sync with the docs.
+/// Distinct DNS names returned by the bounded new-domain seed query.
+const NEW_DOMAIN_SEED_LIMIT: u64 = 20_000;
+/// Top N DNS names returned by the new-domain detection query.
+const NEW_DOMAIN_DETECT_LIMIT: u64 = 5_000;
+/// Top N external destinations returned by the new-ASN seed query.
+const BASELINE_ASN_SEED_LIMIT: u64 = 5_000;
+/// Top N external destinations returned by the new-ASN detection query.
+const BASELINE_ASN_DETECT_LIMIT: u64 = 2_000;
+/// Top N TLS fingerprint identities returned by the seed query.
+const BASELINE_FINGERPRINT_SEED_LIMIT: u64 = 5_000;
+/// Top N TLS fingerprint identities returned by the detection query.
+const BASELINE_FINGERPRINT_DETECT_LIMIT: u64 = 2_000;
+/// Top N certificate identity groups returned by the self-signed query.
+const SELF_SIGNED_LIMIT: u64 = 1_000;
+/// Top N qualifying flows returned by the exfil query.
+const EXFIL_LIMIT: u64 = 100;
+
+/// Render the SQL `max_execution_time` setting in whole seconds, rounding up.
+/// `tokio::time::timeout` uses the exact millisecond value, so for timeouts
+/// that are not a multiple of 1 second the SQL server limit is slightly
+/// larger and the client times out first (the safe direction).
+fn settings_clause_for_timeout(timeout_ms: u64) -> String {
+    let secs = timeout_ms.max(1).div_ceil(1_000);
     format!("{SETTINGS_TIMEOUT_SQL}{secs}")
+}
+
+fn settings_clause(config: &BehaviorConfig) -> String {
+    settings_clause_for_timeout(config.query_timeout_ms)
+}
+
+/// Timeout for baseline seed queries, in milliseconds: three times the normal
+/// query timeout, capped at 60 seconds for timeouts `<= 60_000` ms. A public
+/// `BehaviorConfig` may carry a larger `query_timeout_ms`; the formula is
+/// panic-free for every `u64` and then returns `base` (monotonic, never below
+/// the normal timeout). The SQL `max_execution_time` clause rounds this value
+/// up to whole seconds while `tokio::time::timeout` uses the exact
+/// milliseconds, so the client times out slightly earlier than ClickHouse.
+/// A failed seed only logs a warning for that model and retries on the next
+/// round (`behavior.interval_secs`, default 300s).
+fn seed_timeout_ms(config: &BehaviorConfig) -> u64 {
+    let base = config.query_timeout_ms.max(1);
+    base.saturating_mul(3).min(60_000.max(base))
 }
 
 async fn timed<T>(
@@ -66,8 +112,8 @@ fn parse_ip(raw: &str) -> Option<IpAddr> {
 /// per-row `toString`/`isIPAddressInRange` calls. The check runs inside
 /// ClickHouse before `LIMIT` so a flood of external destinations cannot push
 /// internal candidates out.
-pub(crate) fn internal_ip_predicate(column: &str) -> String {
-    let value = format!("flows.{column}");
+pub(crate) fn internal_ip_predicate_for(table: &str, column: &str) -> String {
+    let value = format!("{table}.{column}");
     format!(
         "((({value} >= toIPv6('::ffff:10.0.0.0') AND {value} <= toIPv6('::ffff:10.255.255.255')) \
          OR ({value} >= toIPv6('::ffff:172.16.0.0') AND {value} <= toIPv6('::ffff:172.31.255.255')) \
@@ -78,6 +124,10 @@ pub(crate) fn internal_ip_predicate(column: &str) -> String {
          OR ({value} >= toIPv6('fe80::') \
              AND {value} <= toIPv6('febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff'))))"
     )
+}
+
+pub(crate) fn internal_ip_predicate(column: &str) -> String {
+    internal_ip_predicate_for("flows", column)
 }
 
 /// SQL predicate matching [`super::models::is_excluded_periodic_address`]:
@@ -733,4 +783,729 @@ pub async fn fetch_scan_observations(
             })
         })
         .collect())
+}
+
+// --- unknown-threat baseline queries -------------------------------------
+
+#[derive(Debug, Row, Deserialize)]
+struct DomainSeedRow {
+    domain: String,
+    queries: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_ts: DateTime<Utc>,
+}
+
+/// Fetch distinct normalized DNS names in the baseline seed window.
+pub async fn fetch_new_domain_seed(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<DomainSeedObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let timeout_ms = seed_timeout_ms(config);
+    let settings = settings_clause_for_timeout(timeout_ms);
+    let internal = internal_ip_predicate_for("dns", "src_ip");
+    let sql = format!(
+        "SELECT lower(trimBoth(query)) AS domain, count() AS queries, min(ts) AS first_ts \
+         FROM dns \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND query != '' AND length(query) <= 255 AND src_ip != '::' \
+         AND length(query_type) <= 64 AND upper(trimBoth(query_type)) != 'PTR' \
+         AND {internal} \
+         GROUP BY domain \
+         ORDER BY queries DESC LIMIT {NEW_DOMAIN_SEED_LIMIT}{settings}"
+    );
+    let rows = timed(timeout_ms, "new domain seed", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .fetch_all::<DomainSeedRow>()
+            .await
+            .context("ClickHouse new domain seed query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DomainSeedObservation {
+            domain: row.domain,
+            queries: row.queries,
+            first_ts: row.first_ts,
+        })
+        .collect())
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct NewDomainRow {
+    domain: String,
+    queries: u64,
+    hosts: u64,
+    clients: Vec<String>,
+    sample_hosts: Vec<String>,
+    src_ip_v: String,
+    dest_ip_v: String,
+    dest_port_v: u16,
+    proto_v: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_ts: DateTime<Utc>,
+}
+
+/// Fetch aggregated DNS names for new-domain detection in `[start, end)`.
+pub async fn fetch_new_domain_detect(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<NewDomainObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let settings = settings_clause(config);
+    let internal = internal_ip_predicate_for("dns", "src_ip");
+    let sql = format!(
+        "SELECT lower(trimBoth(query)) AS domain, count() AS queries, \
+         uniqExact(toString(src_ip)) AS hosts, \
+         groupUniqArray(64)(toString(src_ip)) AS clients, \
+         groupUniqArray(3)(toString(src_ip)) AS sample_hosts, \
+         argMin(toString(dns.src_ip), ts) AS src_ip_v, \
+         argMin(toString(dns.dest_ip), ts) AS dest_ip_v, \
+         argMin(dns.dest_port, ts) AS dest_port_v, \
+         any(dns.proto) AS proto_v, min(ts) AS first_ts \
+         FROM dns \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND query != '' AND length(query) <= 255 AND src_ip != '::' \
+         AND length(query_type) <= 64 AND upper(trimBoth(query_type)) != 'PTR' \
+         AND length(proto) <= 64 \
+         AND {internal} \
+         GROUP BY domain \
+         ORDER BY queries DESC LIMIT {NEW_DOMAIN_DETECT_LIMIT}{settings}"
+    );
+    let rows = timed(config.query_timeout_ms, "new domain", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .fetch_all::<NewDomainRow>()
+            .await
+            .context("ClickHouse new domain query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let src_ip = parse_ip(&row.src_ip_v)?;
+            let dest_ip = parse_ip(&row.dest_ip_v)?;
+            let mut clients: Vec<IpAddr> = row
+                .clients
+                .iter()
+                .chain(row.sample_hosts.iter())
+                .filter_map(|raw| parse_ip(raw))
+                .collect();
+            clients.sort();
+            clients.dedup();
+            Some(NewDomainObservation {
+                domain: row.domain,
+                queries: row.queries,
+                hosts: row.hosts,
+                clients,
+                src_ip,
+                dest_ip,
+                dest_port: row.dest_port_v,
+                proto: models::truncate_chars(&row.proto_v, 64),
+                first_ts: row.first_ts,
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct NewAsnSeedRow {
+    dest_ip_v: String,
+    connections: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_ts: DateTime<Utc>,
+}
+
+/// Fetch top external destinations in the ASN seed window.
+pub async fn fetch_new_asn_seed(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<AsnDestinationObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let timeout_ms = seed_timeout_ms(config);
+    let settings = settings_clause_for_timeout(timeout_ms);
+    let internal_src = internal_ip_predicate("src_ip");
+    let internal_dest = internal_ip_predicate("dest_ip");
+    let periodic_exclusion = periodic_flow_exclusion_sql();
+    let sql = format!(
+        "SELECT toString(dest_ip) AS dest_ip_v, count() AS connections, min(ts) AS first_ts \
+         FROM flows \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND {periodic_exclusion} AND length(proto) <= 64 \
+         GROUP BY dest_ip \
+         ORDER BY connections DESC LIMIT {BASELINE_ASN_SEED_LIMIT}{settings}"
+    );
+    let rows = timed(timeout_ms, "new asn seed", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .fetch_all::<NewAsnSeedRow>()
+            .await
+            .context("ClickHouse new ASN seed query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let dest_ip = parse_ip(&row.dest_ip_v)?;
+            if models::is_internal_ip(dest_ip) || dest_ip.is_unspecified() {
+                return None;
+            }
+            Some(AsnDestinationObservation {
+                dest_ip,
+                connections: row.connections,
+                hosts: 0,
+                clients: Vec::new(),
+                first_ts: row.first_ts,
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct NewAsnRow {
+    dest_ip_v: String,
+    connections: u64,
+    hosts: u64,
+    clients: Vec<String>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_ts: DateTime<Utc>,
+}
+
+/// Fetch top external destinations in the ASN detection window.
+pub async fn fetch_new_asn_detect(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<AsnDestinationObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let settings = settings_clause(config);
+    let internal_src = internal_ip_predicate("src_ip");
+    let internal_dest = internal_ip_predicate("dest_ip");
+    let periodic_exclusion = periodic_flow_exclusion_sql();
+    let sql = format!(
+        "SELECT toString(dest_ip) AS dest_ip_v, count() AS connections, \
+         uniqExact(toString(src_ip)) AS hosts, \
+         groupUniqArray(64)(toString(src_ip)) AS clients, min(ts) AS first_ts \
+         FROM flows \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND {periodic_exclusion} AND length(proto) <= 64 \
+         GROUP BY dest_ip \
+         ORDER BY connections DESC LIMIT {BASELINE_ASN_DETECT_LIMIT}{settings}"
+    );
+    let rows = timed(config.query_timeout_ms, "new asn", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .fetch_all::<NewAsnRow>()
+            .await
+            .context("ClickHouse new ASN query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let dest_ip = parse_ip(&row.dest_ip_v)?;
+            if models::is_internal_ip(dest_ip) || dest_ip.is_unspecified() {
+                return None;
+            }
+            let mut clients: Vec<IpAddr> =
+                row.clients.iter().filter_map(|raw| parse_ip(raw)).collect();
+            clients.sort();
+            clients.dedup();
+            Some(AsnDestinationObservation {
+                dest_ip,
+                connections: row.connections,
+                hosts: row.hosts,
+                clients,
+                first_ts: row.first_ts,
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct FingerprintSeedRow {
+    ja3_v: String,
+    ja4_v: String,
+    connections: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_ts: DateTime<Utc>,
+}
+
+/// Bounded TLS identity expression: JA4 wins when present and within
+/// `MAX_FINGERPRINT_CHARS`, otherwise a bounded JA3, otherwise empty.
+fn tls_identity_expression() -> String {
+    let max = models::MAX_FINGERPRINT_CHARS;
+    format!(
+        "if(trimBoth(ja4) != '' AND length(ja4) <= {max}, \
+         concat('ja4:', lower(trimBoth(ja4))), \
+         if(trimBoth(ja3) != '' AND length(ja3) <= {max}, \
+            concat('ja3:', lower(trimBoth(ja3))), ''))"
+    )
+}
+
+/// Fetch TLS fingerprint identities in the baseline seed window.
+pub async fn fetch_new_fingerprint_seed(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<FingerprintSeedObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let timeout_ms = seed_timeout_ms(config);
+    let settings = settings_clause_for_timeout(timeout_ms);
+    let internal_src = internal_ip_predicate_for("tls", "src_ip");
+    let internal_dest = internal_ip_predicate_for("tls", "dest_ip");
+    let identity = tls_identity_expression();
+    let max_fp = models::MAX_FINGERPRINT_CHARS;
+    let sql = format!(
+        "SELECT anyIf(ja3, trimBoth(ja3) != '' AND length(ja3) <= {max_fp}) AS ja3_v, \
+         anyIf(ja4, trimBoth(ja4) != '' AND length(ja4) <= {max_fp}) AS ja4_v, \
+         count() AS connections, min(ts) AS first_ts \
+         FROM tls \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND src_ip != '::' AND dest_ip != '::' \
+         AND ((trimBoth(ja4) != '' AND length(ja4) <= {max_fp}) \
+              OR (trimBoth(ja3) != '' AND length(ja3) <= {max_fp})) \
+         GROUP BY {identity} \
+         ORDER BY connections DESC LIMIT {BASELINE_FINGERPRINT_SEED_LIMIT}{settings}"
+    );
+    let rows = timed(timeout_ms, "new fingerprint seed", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .fetch_all::<FingerprintSeedRow>()
+            .await
+            .context("ClickHouse new fingerprint seed query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| FingerprintSeedObservation {
+            ja3: row.ja3_v,
+            ja4: row.ja4_v,
+            connections: row.connections,
+            first_ts: row.first_ts,
+        })
+        .collect())
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct NewFingerprintRow {
+    ja3_v: String,
+    ja4_v: String,
+    sni_v: String,
+    connections: u64,
+    hosts: u64,
+    destinations: u64,
+    clients: Vec<String>,
+    sample_destinations: Vec<String>,
+    src_ip_v: String,
+    dest_ip_v: String,
+    dest_port_v: u16,
+    proto_v: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_ts: DateTime<Utc>,
+}
+
+/// Fetch TLS fingerprint observations for new-fingerprint detection.
+pub async fn fetch_new_fingerprint_detect(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<NewFingerprintObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let settings = settings_clause(config);
+    let internal_src = internal_ip_predicate_for("tls", "src_ip");
+    let internal_dest = internal_ip_predicate_for("tls", "dest_ip");
+    let identity = tls_identity_expression();
+    let max_fp = models::MAX_FINGERPRINT_CHARS;
+    let sql = format!(
+        "SELECT anyIf(ja3, trimBoth(ja3) != '' AND length(ja3) <= {max_fp}) AS ja3_v, \
+         anyIf(ja4, trimBoth(ja4) != '' AND length(ja4) <= {max_fp}) AS ja4_v, \
+         anyIf(sni, sni != '' AND length(sni) <= 255) AS sni_v, \
+         count() AS connections, uniqExact(toString(src_ip)) AS hosts, \
+         uniqExact(toString(dest_ip)) AS destinations, \
+         groupUniqArray(64)(toString(src_ip)) AS clients, \
+         groupUniqArray(3)(toString(dest_ip)) AS sample_destinations, \
+         argMin(toString(src_ip), ts) AS src_ip_v, \
+         argMin(toString(dest_ip), ts) AS dest_ip_v, \
+         argMin(dest_port, ts) AS dest_port_v, \
+         any(proto) AS proto_v, min(ts) AS first_ts \
+         FROM tls \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND src_ip != '::' AND dest_ip != '::' \
+         AND ((trimBoth(ja4) != '' AND length(ja4) <= {max_fp}) \
+              OR (trimBoth(ja3) != '' AND length(ja3) <= {max_fp})) \
+         AND length(proto) <= 64 \
+         GROUP BY {identity} \
+         ORDER BY connections DESC LIMIT {BASELINE_FINGERPRINT_DETECT_LIMIT}{settings}"
+    );
+    let rows = timed(config.query_timeout_ms, "new fingerprint", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .fetch_all::<NewFingerprintRow>()
+            .await
+            .context("ClickHouse new fingerprint query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let src_ip = parse_ip(&row.src_ip_v)?;
+            let dest_ip = parse_ip(&row.dest_ip_v)?;
+            let mut clients: Vec<IpAddr> =
+                row.clients.iter().filter_map(|raw| parse_ip(raw)).collect();
+            clients.sort();
+            clients.dedup();
+            let destinations: Vec<IpAddr> = row
+                .sample_destinations
+                .iter()
+                .filter_map(|raw| parse_ip(raw))
+                .collect();
+            Some(NewFingerprintObservation {
+                ja3: models::truncate_chars(&row.ja3_v, models::MAX_FINGERPRINT_CHARS),
+                ja4: models::truncate_chars(&row.ja4_v, models::MAX_FINGERPRINT_CHARS),
+                sni: models::truncate_chars(&row.sni_v, models::MAX_DOMAIN_CHARS),
+                connections: row.connections,
+                hosts: row.hosts,
+                destinations: row.destinations,
+                clients,
+                sample_destinations: destinations,
+                src_ip,
+                dest_ip,
+                dest_port: row.dest_port_v,
+                proto: models::truncate_chars(&row.proto_v, 64),
+                first_ts: row.first_ts,
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct SelfSignedRow {
+    src_ip_v: String,
+    dest_ip_v: String,
+    dest_port_v: u16,
+    proto_v: String,
+    sni_v: String,
+    fingerprint_v: String,
+    subject_v: String,
+    issuer_v: String,
+    tls_version_v: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    not_before_v: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    not_after_v: DateTime<Utc>,
+    connections: u64,
+    hosts: u64,
+    clients: Vec<String>,
+    sample_destinations: Vec<String>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    first_ts: DateTime<Utc>,
+}
+
+/// Fetch certificate identity groups for the self-signed model.
+pub async fn fetch_self_signed_observations(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<SelfSignedObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let settings = settings_clause(config);
+    let internal_src = internal_ip_predicate_for("tls", "src_ip");
+    let internal_dest = internal_ip_predicate_for("tls", "dest_ip");
+    let max_fp = models::MAX_FINGERPRINT_CHARS;
+    let max_dn = 512;
+    let bounded_fp = format!(
+        "if(trimBoth(fingerprint) != '' AND length(fingerprint) <= {max_fp}, fingerprint, '')"
+    );
+    let bounded_subject =
+        format!("if(trimBoth(subject) != '' AND length(subject) <= {max_dn}, subject, '')");
+    let bounded_issuer =
+        format!("if(trimBoth(issuer) != '' AND length(issuer) <= {max_dn}, issuer, '')");
+    // Subject/issuer longer than 512 bytes are excluded in WHERE and never
+    // enter the self-signed candidates. Overlong SNI/tls_version/fingerprint
+    // rows stay in the aggregation (counted in `connections`) but their
+    // overlong field is treated as missing via `anyIf`.
+    let sql = format!(
+        "SELECT argMin(toString(src_ip), ts) AS src_ip_v, \
+         argMin(toString(dest_ip), ts) AS dest_ip_v, \
+         argMin(dest_port, ts) AS dest_port_v, \
+         any(proto) AS proto_v, \
+         anyIf(sni, sni != '' AND length(sni) <= 255) AS sni_v, \
+         anyIf(fingerprint, trimBoth(fingerprint) != '' AND length(fingerprint) <= {max_fp}) AS fingerprint_v, \
+         anyIf(subject, trimBoth(subject) != '' AND length(subject) <= {max_dn}) AS subject_v, \
+         anyIf(issuer, trimBoth(issuer) != '' AND length(issuer) <= {max_dn}) AS issuer_v, \
+         anyIf(tls_version, tls_version != '' AND length(tls_version) <= 64) AS tls_version_v, \
+         min(not_before) AS not_before_v, max(not_after) AS not_after_v, \
+         count() AS connections, uniqExact(toString(src_ip)) AS hosts, \
+         groupUniqArray(64)(toString(src_ip)) AS clients, \
+         groupUniqArray(3)(toString(dest_ip)) AS sample_destinations, \
+         min(ts) AS first_ts \
+         FROM tls \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND src_ip != '::' AND dest_ip != '::' \
+         AND trimBoth(subject) != '' AND trimBoth(issuer) != '' \
+         AND length(subject) <= {max_dn} AND length(issuer) <= {max_dn} \
+         AND length(proto) <= 64 \
+         GROUP BY {bounded_fp}, {bounded_subject}, {bounded_issuer} \
+         ORDER BY connections DESC LIMIT {SELF_SIGNED_LIMIT}{settings}"
+    );
+    let rows = timed(config.query_timeout_ms, "self signed", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .fetch_all::<SelfSignedRow>()
+            .await
+            .context("ClickHouse self signed query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let src_ip = parse_ip(&row.src_ip_v)?;
+            let dest_ip = parse_ip(&row.dest_ip_v)?;
+            let mut clients: Vec<IpAddr> =
+                row.clients.iter().filter_map(|raw| parse_ip(raw)).collect();
+            clients.sort();
+            clients.dedup();
+            let destinations: Vec<IpAddr> = row
+                .sample_destinations
+                .iter()
+                .filter_map(|raw| parse_ip(raw))
+                .collect();
+            Some(SelfSignedObservation {
+                src_ip,
+                dest_ip,
+                dest_port: row.dest_port_v,
+                proto: models::truncate_chars(&row.proto_v, 64),
+                sni: models::truncate_chars(&row.sni_v, models::MAX_DOMAIN_CHARS),
+                fingerprint: models::truncate_chars(
+                    &row.fingerprint_v,
+                    models::MAX_FINGERPRINT_CHARS,
+                ),
+                subject: models::truncate_chars(&row.subject_v, 512),
+                issuer: models::truncate_chars(&row.issuer_v, 512),
+                tls_version: models::truncate_chars(&row.tls_version_v, 64),
+                not_before: row.not_before_v,
+                not_after: row.not_after_v,
+                connections: row.connections,
+                hosts: row.hosts,
+                clients,
+                sample_destinations: destinations,
+                first_ts: row.first_ts,
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct ExfilRow {
+    src_ip_v: String,
+    dest_ip_v: String,
+    dest_port_v: u16,
+    proto_v: String,
+    app_proto_v: String,
+    duration_secs: i64,
+    bytes_toserver_v: u64,
+    bytes_toclient_v: u64,
+    packets_toserver_v: u64,
+    packets_toclient_v: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    flow_start_v: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    flow_end_v: DateTime<Utc>,
+}
+
+/// Fetch long-lived large outbound flow candidates for the exfil model.
+pub async fn fetch_exfil_observations(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<ExfilObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let settings = settings_clause(config);
+    let internal_src = internal_ip_predicate("src_ip");
+    let internal_dest = internal_ip_predicate("dest_ip");
+    let periodic_exclusion = periodic_flow_exclusion_sql();
+    let min_duration = i64::try_from(config.exfil_min_duration_secs).unwrap_or(i64::MAX);
+    let min_bytes = config.exfil_min_bytes;
+    let min_ratio = config.exfil_min_ratio;
+    let sql = format!(
+        "SELECT toString(src_ip) AS src_ip_v, toString(dest_ip) AS dest_ip_v, \
+         dest_port AS dest_port_v, proto AS proto_v, app_proto AS app_proto_v, \
+         dateDiff('second', flow_start, flow_end) AS duration_secs, \
+         bytes_toserver AS bytes_toserver_v, bytes_toclient AS bytes_toclient_v, \
+         packets_toserver AS packets_toserver_v, packets_toclient AS packets_toclient_v, \
+         flow_start AS flow_start_v, flow_end AS flow_end_v \
+         FROM flows \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND {periodic_exclusion} AND length(proto) <= 64 \
+         AND dateDiff('second', flow_start, flow_end) > 0 \
+         AND dateDiff('second', flow_start, flow_end) >= ? \
+         AND bytes_toserver >= ? \
+         AND toFloat64(bytes_toserver) / \
+             greatest(toFloat64(bytes_toserver) + toFloat64(bytes_toclient), 1.0) >= ? \
+         ORDER BY bytes_toserver DESC LIMIT {EXFIL_LIMIT}{settings}"
+    );
+    let rows = timed(config.query_timeout_ms, "exfil", async {
+        store
+            .client()
+            .query(&sql)
+            .bind(sensor_id)
+            .bind(start_us)
+            .bind(end_us)
+            .bind(min_duration)
+            .bind(min_bytes)
+            .bind(min_ratio)
+            .fetch_all::<ExfilRow>()
+            .await
+            .context("ClickHouse exfil query failed")
+    })
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let src_ip = parse_ip(&row.src_ip_v)?;
+            let dest_ip = parse_ip(&row.dest_ip_v)?;
+            Some(ExfilObservation {
+                src_ip,
+                dest_ip,
+                dest_port: row.dest_port_v,
+                proto: models::truncate_chars(&row.proto_v, 64),
+                app_proto: models::truncate_chars(&row.app_proto_v, 64),
+                duration_secs: row.duration_secs,
+                bytes_toserver: row.bytes_toserver_v,
+                bytes_toclient: row.bytes_toclient_v,
+                packets_toserver: row.packets_toserver_v,
+                packets_toclient: row.packets_toclient_v,
+                flow_start: row.flow_start_v,
+                flow_end: row.flow_end_v,
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_timeout_is_triple_normal_and_capped_at_60s() {
+        let with_timeout = |query_timeout_ms: u64| BehaviorConfig {
+            query_timeout_ms,
+            ..BehaviorConfig::default()
+        };
+        assert_eq!(seed_timeout_ms(&with_timeout(10_000)), 30_000);
+        assert_eq!(
+            settings_clause_for_timeout(30_000),
+            " SETTINGS max_execution_time = 30"
+        );
+        assert_eq!(seed_timeout_ms(&with_timeout(25_000)), 60_000);
+        assert_eq!(seed_timeout_ms(&with_timeout(60_000)), 60_000);
+        // Values above 60s (reachable through the public config) must not
+        // panic and stay monotonic at `base`.
+        assert_eq!(seed_timeout_ms(&with_timeout(60_001)), 60_001);
+        assert_eq!(seed_timeout_ms(&with_timeout(120_000)), 120_000);
+        assert_eq!(seed_timeout_ms(&with_timeout(u64::MAX / 2)), u64::MAX / 2);
+        assert_eq!(seed_timeout_ms(&with_timeout(u64::MAX)), u64::MAX);
+        assert_eq!(seed_timeout_ms(&with_timeout(1)), 3);
+        assert_eq!(
+            settings_clause(&with_timeout(1)),
+            " SETTINGS max_execution_time = 1"
+        );
+        // SQL seconds round up; the client millisecond timeout is slightly
+        // earlier for non-integral-second values.
+        assert_eq!(
+            settings_clause_for_timeout(1_001),
+            " SETTINGS max_execution_time = 2"
+        );
+        assert_eq!(
+            settings_clause_for_timeout(60_001),
+            " SETTINGS max_execution_time = 61"
+        );
+    }
+
+    #[test]
+    fn baseline_limits_and_tls_bounds_match_the_models() {
+        assert_eq!(NEW_DOMAIN_SEED_LIMIT, 20_000);
+        assert_eq!(NEW_DOMAIN_DETECT_LIMIT, 5_000);
+        assert_eq!(BASELINE_ASN_SEED_LIMIT, 5_000);
+        assert_eq!(BASELINE_ASN_DETECT_LIMIT, 2_000);
+        assert_eq!(BASELINE_FINGERPRINT_SEED_LIMIT, 5_000);
+        assert_eq!(BASELINE_FINGERPRINT_DETECT_LIMIT, 2_000);
+        assert_eq!(SELF_SIGNED_LIMIT, 1_000);
+        assert_eq!(EXFIL_LIMIT, 100);
+        assert_eq!(models::MAX_FINGERPRINT_CHARS, 128);
+        let identity = tls_identity_expression();
+        assert!(identity.contains("length(ja4) <= 128"));
+        assert!(identity.contains("length(ja3) <= 128"));
+    }
 }

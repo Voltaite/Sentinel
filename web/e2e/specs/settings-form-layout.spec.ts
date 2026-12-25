@@ -17,7 +17,12 @@ const BOOLEAN_GROUPS = [
 			'setting-behavior-beacon-enabled',
 			'setting-behavior-dns-tunnel-enabled',
 			'setting-behavior-mining-enabled',
-			'setting-behavior-discovery-scan-enabled'
+			'setting-behavior-discovery-scan-enabled',
+			'setting-behavior-new-domain-enabled',
+			'setting-behavior-new-asn-enabled',
+			'setting-behavior-new-fingerprint-enabled',
+			'setting-behavior-self-signed-enabled',
+			'setting-behavior-exfil-enabled'
 		]
 	},
 	{ label: '规则调度', testIds: ['setting-rules-enabled'] },

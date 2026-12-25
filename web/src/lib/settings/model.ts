@@ -713,6 +713,87 @@ export const SETTINGS_FIELDS = [
 		max: 3600,
 		help: '扫描统计时间窗口，不能大于行为分析回溯窗口；修改后需重启 Sentinel 服务。'
 	},
+	{
+		key: 'behavior_new_domain_enabled',
+		configKey: 'behavior.new_domain_enabled',
+		label: '新增域名基线',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '新增域名基线模型开关，默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_new_asn_enabled',
+		configKey: 'behavior.new_asn_enabled',
+		label: '新增外联 ASN 基线',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '新增外联 ASN 基线模型开关，默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_new_fingerprint_enabled',
+		configKey: 'behavior.new_fingerprint_enabled',
+		label: '新增 TLS 指纹基线',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '新增 TLS 指纹基线模型开关，默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_self_signed_enabled',
+		configKey: 'behavior.self_signed_enabled',
+		label: '自签证书检测',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '自签证书检测模型开关，默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_exfil_enabled',
+		configKey: 'behavior.exfil_enabled',
+		label: '长连接大流量外传检测',
+		group: 'behavior',
+		kind: 'boolean',
+		help: '长连接大流量外传检测模型开关，默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_exfil_min_duration_secs',
+		configKey: 'behavior.exfil_min_duration_secs',
+		label: '外传最小持续时间（秒）',
+		group: 'behavior',
+		kind: 'number',
+		min: 60,
+		max: 86_400,
+		help: '长连接大流量外传判定所需的最小持续时间，默认 1800 秒，取值范围 60 到 86400；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_exfil_min_bytes',
+		configKey: 'behavior.exfil_min_bytes',
+		label: '外传最小上行字节数',
+		group: 'behavior',
+		kind: 'number',
+		min: 1_048_576,
+		max: 10_737_418_240,
+		help: '长连接大流量外传判定所需的最小上行字节数，默认 104857600（100 MiB），取值范围 1048576 到 10737418240；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_exfil_min_ratio',
+		configKey: 'behavior.exfil_min_ratio',
+		label: '外传最小出站占比',
+		group: 'behavior',
+		kind: 'float',
+		min: 0.5,
+		max: 1,
+		step: 0.01,
+		help: '长连接大流量外传判定所需的最小出站字节占比，默认 0.8，取值范围 0.5 到 1；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'behavior_baseline_seed_window_secs',
+		configKey: 'behavior.baseline_seed_window_secs',
+		label: '基线冷启动播种窗口（秒）',
+		group: 'behavior',
+		kind: 'number',
+		min: 3600,
+		max: 604_800,
+		help: '新增域名、ASN 与 TLS 指纹基线首次运行的冷启动播种窗口，默认 86400 秒，取值范围 3600 到 604800，且不能小于行为分析回溯窗口；修改后需重启 Sentinel 服务。'
+	},
 
 	// --- rules ---
 	{
@@ -1315,6 +1396,36 @@ export function buildPatch(
 		}
 	}
 
+	const seedWindowDef = SETTINGS_FIELD_BY_KEY.behavior_baseline_seed_window_secs;
+	const seedWindow = validateFieldValue(
+		seedWindowDef,
+		draft.fields.behavior_baseline_seed_window_secs
+	);
+	if (
+		!lookback.error &&
+		!seedWindow.error &&
+		typeof lookback.value === 'number' &&
+		typeof seedWindow.value === 'number' &&
+		seedWindow.value < lookback.value
+	) {
+		type BehaviorSeedWindowKey =
+			| 'behavior_baseline_seed_window_secs'
+			| 'behavior_lookback_secs';
+		const seedWindowKeys: BehaviorSeedWindowKey[] = [
+			'behavior_baseline_seed_window_secs',
+			'behavior_lookback_secs'
+		];
+		const dirtyKeys = seedWindowKeys.filter((key) =>
+			isFieldDirty(SETTINGS_FIELD_BY_KEY[key] as FormFieldDef, initial, draft)
+		);
+		const targets: BehaviorSeedWindowKey[] =
+			dirtyKeys.length > 0 ? dirtyKeys : ['behavior_baseline_seed_window_secs'];
+		for (const key of targets) {
+			errors[key] = '基线冷启动播种窗口不能小于行为分析回溯窗口。';
+			delete (patch as Record<string, unknown>)[key];
+		}
+	}
+
 	const password = validatePasswordDraft(draft, options.passwordConfigured);
 	if (password.changed) {
 		changed.push(PASSWORD_FIELD_KEY);
@@ -1546,6 +1657,12 @@ const validationRules: Array<{
 			/^(.+?):\s*(?:\S+\s+)?(?:must not exceed|must be less than or equal to) behavior\.lookback_secs(?:\s*\([^)]*\))?$/i,
 		format: (match) =>
 			`${labelAndKey(match[1])}不能超过${labelAndKey('behavior.lookback_secs')}。`
+	},
+	{
+		pattern:
+			/^(.+?):\s*(?:\S+\s+)?(?:must be at least|must be greater than or equal to) behavior\.lookback_secs(?:\s*\([^)]*\))?$/i,
+		format: (match) =>
+			`${labelAndKey(match[1])}不能小于${labelAndKey('behavior.lookback_secs')}。`
 	},
 	{
 		pattern: /^(.+?): must be at most (\d+)(.*)$/i,

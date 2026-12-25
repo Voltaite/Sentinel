@@ -125,6 +125,11 @@ describe('presentation helpers', () => {
 		expect(eventTypeLabel('scan_probe')).toBe('扫描探测');
 		expect(eventTypeLabel('remote_access')).toBe('远程访问');
 		expect(eventTypeLabel('behavior')).toBe('行为检测');
+		expect(eventTypeLabel('behavior_new_domain')).toBe('新增域名');
+		expect(eventTypeLabel('behavior_new_asn')).toBe('新增 ASN');
+		expect(eventTypeLabel('behavior_new_fingerprint')).toBe('新增指纹');
+		expect(eventTypeLabel('behavior_self_signed')).toBe('自签证书');
+		expect(eventTypeLabel('behavior_exfil')).toBe('异常外传');
 		expect(eventTypeLabel('custom_type')).toBe('custom_type');
 	});
 

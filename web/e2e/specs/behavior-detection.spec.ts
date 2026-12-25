@@ -8,6 +8,7 @@ import {
 	alertGroupRow,
 	loginAs,
 	openAlertFromGroup,
+	revealRawAlertRow,
 	selectSettingsGroup,
 	waitForAlertRow
 } from '../flows';
@@ -66,6 +67,53 @@ const BEHAVIOR_ALERT: SeedAlert = {
 	action: 'allowed',
 	tags: ['行为检测', '周期信标'],
 	raw: JSON.stringify(RAW_BEHAVIOR)
+};
+
+const NEW_DOMAIN_SIGNATURE = '行为检测：新增域名';
+const NEW_DOMAIN_SIGNATURE_ID = 9_100_007;
+const NEW_DOMAIN_ALERT_ID = '9007199254741302';
+const NEW_DOMAIN_SRC_IP = '10.0.0.92';
+const NEW_DOMAIN_DST_IP = '198.51.100.21';
+const NEW_DOMAIN_SUMMARY = '内网主机首次查询域名 new.example.test，窗口内 12 次查询，涉及 2 个内网主机';
+const RAW_NEW_DOMAIN = {
+	event_type: 'behavior_new_domain',
+	behavior: {
+		model: 'new_domain',
+		model_name: '新增域名',
+		confidence: 0.72,
+		score: 72,
+		summary: NEW_DOMAIN_SUMMARY,
+		window_start: '2026-12-16T00:00:00Z',
+		window_end: '2026-12-16T01:00:00Z',
+		evidence: {
+			domain: 'new.example.test',
+			queries: 12,
+			hosts: 2,
+			sample_hosts: ['10.0.0.91', '10.0.0.92'],
+			first_seen: '2026-12-16T02:00:00Z'
+		}
+	}
+};
+
+const NEW_DOMAIN_ALERT: SeedAlert = {
+	ts: new Date(Math.floor(Date.now() / 60_000) * 60_000 - 4 * 60_000 + 6_000),
+	alertId: NEW_DOMAIN_ALERT_ID,
+	flowId: '0',
+	signature: NEW_DOMAIN_SIGNATURE,
+	signatureId: NEW_DOMAIN_SIGNATURE_ID,
+	eventType: 'behavior_new_domain',
+	severity: 3,
+	srcIp: NEW_DOMAIN_SRC_IP,
+	srcPort: 0,
+	dstIp: NEW_DOMAIN_DST_IP,
+	dstPort: 443,
+	proto: 'TCP',
+	appProto: '',
+	category: '行为检测',
+	ruleSource: 'behavior',
+	action: 'allowed',
+	tags: ['行为检测', '新增域名'],
+	raw: JSON.stringify(RAW_NEW_DOMAIN)
 };
 
 const FORBIDDEN_NAMES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
@@ -204,17 +252,72 @@ const BEHAVIOR_FIELDS: readonly BehaviorField[] = [
 		label: '扫描检测时间窗口（秒）',
 		kind: 'text',
 		value: '60'
+	},
+	{
+		key: 'behavior_new_domain_enabled',
+		label: '新增域名基线',
+		kind: 'check',
+		checked: true
+	},
+	{
+		key: 'behavior_new_asn_enabled',
+		label: '新增外联 ASN 基线',
+		kind: 'check',
+		checked: true
+	},
+	{
+		key: 'behavior_new_fingerprint_enabled',
+		label: '新增 TLS 指纹基线',
+		kind: 'check',
+		checked: true
+	},
+	{
+		key: 'behavior_self_signed_enabled',
+		label: '自签证书检测',
+		kind: 'check',
+		checked: true
+	},
+	{
+		key: 'behavior_exfil_enabled',
+		label: '长连接大流量外传检测',
+		kind: 'check',
+		checked: true
+	},
+	{
+		key: 'behavior_exfil_min_duration_secs',
+		label: '外传最小持续时间（秒）',
+		kind: 'text',
+		value: '1800'
+	},
+	{
+		key: 'behavior_exfil_min_bytes',
+		label: '外传最小上行字节数',
+		kind: 'text',
+		value: '104857600'
+	},
+	{
+		key: 'behavior_exfil_min_ratio',
+		label: '外传最小出站占比',
+		kind: 'text',
+		value: '0.8'
+	},
+	{
+		key: 'behavior_baseline_seed_window_secs',
+		label: '基线冷启动播种窗口（秒）',
+		kind: 'text',
+		value: '86400'
 	}
 ] as const;
 
 test.beforeAll(async () => {
 	const state = readState();
 	await insertAlert(state.clickhouse, state.dbName, BEHAVIOR_ALERT);
+	await insertAlert(state.clickhouse, state.dbName, NEW_DOMAIN_ALERT);
 });
 
 test.afterAll(async () => {
 	const state = readState();
-	await deleteAlerts(state.clickhouse, state.dbName, [BEHAVIOR_ALERT_ID]);
+	await deleteAlerts(state.clickhouse, state.dbName, [BEHAVIOR_ALERT_ID, NEW_DOMAIN_ALERT_ID]);
 });
 
 function behaviorFieldTestId(key: string): string {
@@ -490,7 +593,40 @@ test('behavior alert drawer loads the evidence section and keeps the raw record 
 	await expectNoUpstreamNames(page, '/alerts behavior drawer raw');
 });
 
-test('settings behavior group shows all 18 fields with defaults and behavior disabled', async ({
+test('new-domain behavior alerts show the Chinese event type and baseline evidence', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	await page.setViewportSize({ width: 1440, height: 900 });
+	const base = await login(page);
+	await page.goto(`${base}/alerts?src_ip=${encodeURIComponent(NEW_DOMAIN_SRC_IP)}`);
+	await waitForAlertRow(page, NEW_DOMAIN_SIGNATURE);
+
+	const rawRow = await revealRawAlertRow(page, NEW_DOMAIN_SIGNATURE);
+	await expect(rawRow).toContainText(NEW_DOMAIN_SIGNATURE);
+	await expect(rawRow).toContainText('新增域名');
+	await expect(rawRow).toContainText('TCP');
+	await expect(rawRow).not.toContainText('behavior_new_domain');
+
+	await rawRow.click();
+	const drawer = page.getByRole('dialog', { name: '告警详情' });
+	await expect(drawer).toBeVisible();
+	await expect(drawer.getByRole('heading', { name: NEW_DOMAIN_SIGNATURE })).toBeVisible();
+	const section = drawer.getByTestId('alert-behavior-section');
+	await expect(section).toBeVisible();
+	await expect(evidenceValue(section, '模型')).toHaveText('新增域名');
+	await expect(evidenceValue(section, '域名')).toHaveText('new.example.test');
+	await expect(evidenceValue(section, '查询次数')).toHaveText('12');
+	await expect(evidenceValue(section, '涉及主机')).toHaveText('2 台主机');
+	await expect(evidenceValue(section, '示例主机')).toHaveText('10.0.0.91、10.0.0.92');
+	await expect(evidenceValue(section, '首次发现时间')).toHaveText('2026-12-16 10:00:00');
+	await expect(section).toContainText(NEW_DOMAIN_SUMMARY);
+	const sectionText = await section.innerText();
+	expect(sectionText).not.toMatch(/sample_hosts|first_seen|rule_source/i);
+	await expectNoUpstreamNames(page, '/alerts new-domain behavior drawer', '行为检测证据');
+});
+
+test('settings behavior group shows all 27 fields with defaults and behavior disabled', async ({
 	page
 }) => {
 	test.setTimeout(180_000);
@@ -517,7 +653,7 @@ test('settings behavior group shows all 18 fields with defaults and behavior dis
 	await expect(panel).toBeVisible();
 	await expect(panel.getByRole('heading', { name: '行为检测' })).toBeVisible();
 	await expect(panel).toContainText('周期行为分析总开关、检测模型阈值与告警冷却');
-	await expect(panel.locator('[data-testid^="setting-behavior-"]')).toHaveCount(18);
+	await expect(panel.locator('[data-testid^="setting-behavior-"]')).toHaveCount(27);
 
 	for (const field of BEHAVIOR_FIELDS) {
 		const container = panel.getByTestId(behaviorFieldTestId(field.key));
