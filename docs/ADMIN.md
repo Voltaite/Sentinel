@@ -148,7 +148,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
   （Censys/Shodan 等），噪声与日志量偏高，建议先观察或改用 `levels/4.txt`
   （详见 `deploy/rules/README.md`）。
 - `[behavior]`：周期行为检测引擎（在 `sentinel serve` 内运行），默认
-  `enabled = false`，18 个配置项及校验范围见 §2.8；所有 `behavior.*` 字段均为
+  `enabled = false`，27 个配置项及校验范围见 §2.8；所有 `behavior.*` 字段均为
   重启生效（`needs_restart`），不支持热更新。
 - `[ntp]`：`enabled`（默认 `true`）与 `servers`（默认
   `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
@@ -170,7 +170,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 
 1. **编辑与暂存**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
    GeoIP / 行为检测 / 规则调度 / 认证安全”分组修改可编辑字段（行为检测分组含
-   18 个字段，默认关闭，见 §2.8；NTP 字段为 `ntp_enabled`/`ntp_servers`，位于
+   27 个字段，默认关闭，见 §2.8；NTP 字段为 `ntp_enabled`/`ntp_servers`，位于
    设置页“时间同步”标签页，可查看主机状态并显式下发，见 §2.7）；修改即时加入
    仅浏览器内存的待保存队列（不持久化、不立即发写请求），
    顶栏「保存」按钮与保存队列面板展示待保存/失败/阻塞计数与阶段进度。点击顶栏
@@ -184,7 +184,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    `extract_before_sec`/`extract_after_sec`，以及相对上次生效/基线发生变化的
    `ntp.enabled`/`ntp.servers`），`needs_restart` 中的字段需重启 `sentinel serve`
    （`pcap.mode`、`pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
-   `pcap.flows_dir`、`rules.sources`（含规则源访问密钥）、全部 `behavior.*` 18 个
+   `pcap.flows_dir`、`rules.sources`（含规则源访问密钥）、全部 `behavior.*` 27 个
    键等；旧 `pcap.enabled`/
    `pcap_full_capture_ring` 仅在其改变有效 mode 时以 `pcap.mode` 报告，无实际变化的
    旧字段不触发重启）。NTP 配置变化会先经 `sentinel-control` helper 下发主机，失败
@@ -700,11 +700,13 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 `sentinel serve` 在 `[behavior].enabled = true` 时启动周期行为检测任务（默认关闭，
 避免给既有部署增加 ClickHouse 查询负载）；首次运行等待一个完整 `interval_secs`，
 之后每轮在 `lookback_secs` 回看窗口内查询 `flows` / `dns` / `tls` / `http`，运行
-四类模型（周期信标、DNS 隧道或隐蔽信道、疑似挖矿、内网新主机/新服务发现与端口/
-主机扫描），经冷却去重与 `max_alerts_per_run` 截断后把告警交给现有 writer 写入
-`alerts`。修改配置需重启 `sentinel serve` 生效；没有独立 CLI 手动触发命令。
+原有四类模型（周期信标、DNS 隧道或隐蔽信道、疑似挖矿、内网新主机/新服务发现与
+端口/主机扫描）与新增五个未知威胁基线模型（新增域名、新增外联 ASN、新增 TLS 指纹、
+自签证书、长连接大流量外传），经冷启动播种/基线、冷却去重与 `max_alerts_per_run`
+截断后把告警交给现有 writer 写入 `alerts`。修改配置需重启 `sentinel serve` 生效；
+没有独立 CLI 手动触发命令。
 
-配置键（`[behavior]`，共 18 项，默认值与 `config/sentinel.example.toml` 一致）：
+配置键（`[behavior]`，共 27 项，默认值与 `config/sentinel.example.toml` 一致）：
 
 | 配置键 | 默认 | 校验范围/说明 |
 |---|---|---|
@@ -726,12 +728,23 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 | `scan_min_ports` | `15` | 5..=65535，窗口内不同目的端口数下限 |
 | `scan_min_hosts` | `10` | 3..=100000，窗口内不同目的主机数下限 |
 | `scan_window_secs` | `60` | 10..=3600，且必须 ≤ `lookback_secs`（否则校验失败，字段 `behavior.scan_window_secs`） |
+| `new_domain_enabled` | `true` | 新增域名基线模型开关 |
+| `new_asn_enabled` | `true` | 新增外联 ASN 基线模型开关 |
+| `new_fingerprint_enabled` | `true` | 新增 TLS 指纹基线模型开关 |
+| `self_signed_enabled` | `true` | 自签证书模型开关 |
+| `exfil_enabled` | `true` | 长连接大流量外传模型开关 |
+| `exfil_min_duration_secs` | `1800` | 60..=86400，外传最小流持续时间（秒） |
+| `exfil_min_bytes` | `104857600` | 1048576..=10737418240（1 MiB..=10 GiB），外传最小上行字节数（默认 100 MiB） |
+| `exfil_min_ratio` | `0.8` | 0.5..=1.0，外传最小出站占比 `bytes_toserver / (bytes_toserver + bytes_toclient)` |
+| `baseline_seed_window_secs` | `86400` | 3600..=604800，且必须 ≥ `lookback_secs`（否则校验失败，字段 `behavior.baseline_seed_window_secs`），基线冷启动播种窗口（秒） |
 
 校验与生效：
 
 - `config check`、`serve` 启动与设置页 `PATCH /api/v1/settings` 共用同一校验；越界、
-  未知键或 `scan_window_secs > lookback_secs` 均拒绝，设置页错误回填到对应字段。
-- 设置页「行为检测」分组展示全部 18 个字段的中文标签与每个字段的“修改后需重启”
+  未知键、`scan_window_secs > lookback_secs` 或 `baseline_seed_window_secs <
+  lookback_secs` 均拒绝，设置页错误回填到对应字段（播种窗口跨字段校验由前端同步
+  提示）。
+- 设置页「行为检测」分组展示全部 27 个字段的中文标签与每个字段的“修改后需重启”
   提示；`behavior.*` 全部按 `needs_restart` 处理，保存应用后由自动重启流程重启
   `sentinel serve` 才生效，不进入 `applied_runtime` 热更新列表。
 - 默认关闭时 `serve` 不启动任务；运行时日志在产生告警或首轮基线时输出
@@ -740,18 +753,25 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 运行语义与告警：
 
 - 告警契约：`rule_source = "behavior"`（界面「行为检测规则」）、
-  `event_type = "behavior"`（界面「行为检测」）、`category = "行为检测"`、
-  `action = "allowed"`、`flow_id = 0`、`rule_direction = "to_server"`；
+  `category = "行为检测"`、`action = "allowed"`、`flow_id = 0`、
+  `rule_direction = "to_server"`；原有四类模型 `event_type = "behavior"`（界面
+  「行为检测」），新增五个模型分别使用 `event_type = "behavior_new_domain"`
+  （「新增域名」）、`"behavior_new_asn"`（「新增 ASN」）、
+  `"behavior_new_fingerprint"`（「新增指纹」）、`"behavior_self_signed"`
+  （「自签证书」）、`"behavior_exfil"`（「异常外传」），共 6 种行为事件类型
+  （这些是行为引擎直接写入告警行的字符串，不扩展统一的 11 个 EventType 枚举）。
   固定 SID 9100001 周期信标、9100002 DNS 隧道/隐蔽信道、9100003 疑似挖矿、
-  9100004 内网新主机首次发现、9100005 内网新服务首次发现、9100006 端口/主机扫描。
+  9100004 内网新主机首次发现、9100005 内网新服务首次发现、9100006 端口/主机扫描、
+  9100007 新增域名、9100008 新增外联 ASN、9100009 新增 TLS 指纹、9100010 自签证书、
+  9100011 长连接大流量外传，共 11 个固定签名。
   评分 0–100 映射 severity（≥85→2 高、≥70→3 中、其余→4 低，不产生 1 严重），
-  `confidence = score / 100`；`raw` 为 `{"event_type":"behavior","behavior":{model,
-  model_name,confidence,score,summary,window_start,window_end,evidence}}`（evidence
-  字符串 255 字符/数组 16 项/键 64 字符、summary 512 字符），序列化后超过 32 KiB 时
-  降级为 `{"event_type":"behavior","behavior":{model,model_name,confidence,score,
-  summary:<截断到 256 字符>,window_start,window_end,evidence:{"truncated":true}}}`
-  （保留 model/model_name/confidence/score/窗口与摘要，evidence 整体替换为 truncated
-  标记）。
+  `confidence = score / 100`；`raw` 为 `{"event_type":<该 finding 的事件类型>,
+  "behavior":{model,model_name,confidence,score,summary,window_start,window_end,
+  evidence}}`（evidence 字符串 255 字符/数组 16 项/键 64 字符、summary 512 字符），
+  序列化后超过 32 KiB 时降级为 `{"event_type":<该 finding 的事件类型>,
+  "behavior":{model,model_name,confidence,score,summary:<截断到 256 字符>,
+  window_start,window_end,evidence:{"truncated":true}}}`（保留
+  model/model_name/confidence/score/窗口与摘要，evidence 整体替换为 truncated 标记）。
 - 字段与查询边界：`normalize_proto` 仅 trim、按 UTF-8 截断 64 字节、空值回退 `ip`，
   保留原始大小写（不转小写）；所有涉及 `proto` 的 `flows`/`dns` 查询（beacon、
   mining flow、service 发现、scan、DNS 隧道与域名证据）均在 SQL 内过滤 `proto`
@@ -776,19 +796,88 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `interval_jitter`；域名-only 证据保留原有键并补充 `trigger`、`strong_domain`、
   `domain_match` 等。评分 0–100 与 severity 映射不变（仅矿池端口 80 分/中 3、仅强
   域名 70 分/中 3，组合或与固定小包/周期叠加可到 100 分/高 2）。
-- 状态与去重：SQLite 迁移 `0008_behavior_detection.sql` 新增 `behavior_cooldowns`
-  与 `behavior_seen`。同一 `(sensor_id, model, dedup_key)` 在冷却期内不再重复告警，
-  冷却仅在告警成功交给 writer channel 后记录（channel 满/关闭时本轮剩余告警不计
-  冷却、顺延下轮）。新主机/新服务首次运行只建立基线（`behavior_seen`），不回灌
-  历史告警；之后未见过的内网主机/服务才产生告警。每轮结束清理超过 30 天的冷却
-  行与超过 180 天的 seen 行。
+- 新增未知威胁模型（`models.rs` / `queries.rs`）：
+  - **新增域名（`new_domain`，SID 9100007）**：只统计内网源 DNS 查询；域名小写、
+    去尾点、拒绝控制字符、按字符数 ≤253，排除空名、单标签、`arpa`/`local`/`lan`/
+    `internal`/`home.arpa`/`localhost`/`invalid`/`test` 等后缀与 `localhost`，并排除
+    PTR 查询。证据键：`domain`、`queries`、`hosts`、`sample_hosts`、`first_seen`。
+  - **新增外联 ASN（`new_asn`，SID 9100008）**：内网源 → 外网目的 `flows`，排除
+    周期基础流量噪声（与 beacon/mining 同口径）；按目的 IP 聚合后经离线 GeoIP
+    查 ASN，未配置 GeoIP 或 ASN 为 0 的地址静默跳过（不告警）；同一 ASN 的多个
+    目的地址合并为一个发现，key 为 `asn:<n>`。证据键：`asn`、`org`、`country`、
+    `connections`、`hosts`、`destinations`、`sample_hosts`、`sample_destinations`、
+    `first_seen`。
+  - **新增 TLS 指纹（`new_fingerprint`，SID 9100009）**：内网源 → 外网目的 TLS；
+    优先 JA4、否则 JA3（都为空则跳过），key 为 `ja4:<hash>` / `ja3:<hash>`
+    （小写）。证据键：`fingerprint_kind`、`fingerprint`、`ja3`、`ja4`、`sni`、
+    `connections`、`hosts`、`destinations`（总目的地址数）、`sample_hosts`、
+    `sample_destinations`（最多 3 个）、`first_seen`；评分与摘要使用总目的地址数。
+  - **自签证书（`self_signed`，SID 9100010）**：内网源 → 外网目的 TLS，subject 与
+    issuer 非空；对两者做 DN 启发式归一化（小写、逗号拆分、压缩空白、去空项、
+    排序）后比较相等，仅作文本启发式判断，不做证书链/签名密码学校验；指纹非空且
+    ≤128 字节时 dedup 键 `cert:<fingerprint>`，指纹为空或超过 128 字节时回退
+    `cert:dn:<归一化 DN>`；直接检测、不依赖基线；评分 72–84（严重级别 3）。证据键：
+    `subject`、`issuer`、`sni`、`fingerprint`、`tls_version`、`not_before`、
+    `not_after`、`validity_days`、`connections`、`hosts`、`sample_hosts`、
+    `sample_destinations`、`first_seen`。
+  - **TLS 字段边界与主机计数下界**：自签查询在 WHERE 要求 `subject`/`issuer` ≤512，
+    超长 subject/issuer 行直接不进入自签候选（不参与自签判定，也不计入自签连接数）；
+    `new_fingerprint` 与 `self_signed` 查询对 `sni` ≤255、`tls_version` ≤64、
+    `ja3`/`ja4`/`fingerprint` ≤128 的超长值视为缺失但保留连接计数（模型侧再按字符
+    上限截断）。`new_domain`/`new_asn`/`new_fingerprint`/`self_signed` 的 `hosts` 来自
+    有界客户端采样（每组最多 64 个客户端，多目的地合并取最大值），实际主机数可能
+    更多，属于下界。
+  - **长连接大流量外传（`exfil`，SID 9100011）**：内网源 → 外网目的 `flows`，
+    排除周期基础流量噪声；同时满足 `duration_secs >= exfil_min_duration_secs`、
+    `bytes_toserver >= exfil_min_bytes`、出站占比
+    `bytes_toserver / (bytes_toserver + bytes_toclient) >= exfil_min_ratio`，且
+    `flow_start`/`flow_end` 有效、时长 > 0；直接检测、不依赖基线；dedup 键为
+    五元组 `"{src}>{dest}:{dest_port}/{proto}"`；评分 70–90。证据键：
+    `duration_secs`、`bytes_toserver`、`bytes_toclient`、`outbound_ratio`、
+    `packets_toserver`、`packets_toclient`、`proto`、`app_proto`、`reasons`
+    （含 `long_connection`、`large_outbound`）、`flow_start`、`flow_end`。
+- 冷启动与基线：新增域名、新增 ASN、新增 TLS 指纹三个基线模型各自按
+  `behavior_seen` 的 kind（`domain`、`asn`、`fingerprint`）判断是否首次运行；
+  kind 无已见键时使用 `baseline_seed_window_secs`（默认 24 小时）窗口静默播种
+  （不产生告警），空结果不写基线、下一轮继续尝试；播种成功后每轮在
+  `lookback_secs` 内查未见过的键，已见键刷新 `last_seen_at`，新键仅在告警成功
+  投递后写入 seen。种子查询超时取 `query_timeout_ms * 3` 并封顶 60,000ms（默认
+  10 秒 → 30 秒；SQL `max_execution_time` 按秒向上取整，客户端 `tokio` 按毫秒计时，
+  非整秒时客户端略先超时，属安全方向），其余查询仍用 `query_timeout_ms`；种子查询
+  失败按模型独立记 warn，下一轮按 `interval_secs`（默认 300 秒）重试，无额外退避
+  状态或新表。种子写入在单个事务内按每批 150 行多行 upsert（减少长写锁与逐条
+  写入开销；幂等，保留首次发现时间）。
+  候选与查询有界：种子域名上限 20,000、ASN 目的 IP 5,000、指纹 5,000；检测域名
+  5,000、ASN 目的 IP 2,000、指纹 2,000、自签证书分组 1,000、外传 100 条流；查询
+  按连接数/查询数（外传按 `bytes_toserver`）降序取 top-N，窗口候选超过上限时低频
+  键可能漏检；种子被截断时未播种的旧键之后可能被当作新键告警。每模型 finding 仍
+  截断 100，每轮总告警上限沿用 `max_alerts_per_run`（默认 20），冷却沿用
+  `cooldown_secs`（默认 6 小时），单轮内按 `(model, dedup_key)` 去重。
+- 状态与去重：复用 SQLite 迁移 `0008_behavior_detection.sql` 的
+  `behavior_cooldowns` 与 `behavior_seen`（`behavior_seen` kind 现有 `host`、
+  `service`、`domain`、`asn`、`fingerprint`），**不新增 SQLite/ClickHouse 迁移、
+  表或物化视图**（表数量与迁移版本不变）。同一 `(sensor_id, model, dedup_key)`
+  在冷却期内不再重复告警，冷却仅在告警成功交给 writer channel 后记录（channel
+  满/关闭时本轮剩余告警不计冷却、顺延下轮）。已见键查询按块加载全部候选（不再
+  受 1000 键截断）；新主机/新服务与三个基线模型首次运行只建立基线
+  （`behavior_seen`），不回灌历史告警；之后未见过的键才产生告警。
+  每轮结束清理超过 30 天的冷却行与超过 180 天的 seen 行（对全部 kind 生效）。
 - 关联与副作用边界：行为告警 `flow_id = 0` 不进入 `/related` 同流组与 `/timeline`，
   PCAP 提取跳过（`rule_source=behavior` 或 `flow_id=0`），告警 PCAP 列表接口
   （`GET /api/v1/pcap?alert_id=`）与导出报告 PCAP 元数据对 `flow_id=0` 直接返回空；
   仍通过 `EnrichPair` 填充
   资产/GeoIP/关键级别；仍走 writer 的 live 插入路径，因此在启用 syslog 时照常外发
   并受现有抑制规则过滤，人工 triage/抑制同样适用。
-- 查询/模型上限与状态表逐条 upsert、误报与长尾限制见 `docs/KNOWN_ISSUES.md` §4.11
+- GeoIP 依赖：`new_asn` 通过 `Enricher`/共享 `GeoIpStore` 查询目的地址 ASN，
+  离线库未配置或未命中（`asn = 0`）时静默跳过该地址，不产生告警也不写基线。
+- 调优建议：基线模型噪声偏高时可关闭单个模型开关（`new_domain_enabled`、
+  `new_asn_enabled`、`new_fingerprint_enabled`、`self_signed_enabled`、
+  `exfil_enabled`），不影响其它模型；降低 `exfil_min_duration_secs` /
+  `exfil_min_bytes` / `exfil_min_ratio` 或缩短 `baseline_seed_window_secs` 可
+  提高灵敏度但会增加告警量，扩大 `lookback_secs` 或延长播种窗口会增加查询成本；
+  种子与 seen 保留期受原始表保留期（`flows` 14 天、`dns`/`tls` 90 天）与查询
+  LIMIT 限制，基线可能不完整，调大播种窗口不能超过数据实际保留期。单轮上限、
+  查询超时、候选上限、字段截断与启发式误报等限制见 `docs/KNOWN_ISSUES.md` §4.11
   与 `CONTEXT.md` 文末行为检测小节；告警详情证据展示见 `docs/USER.md` §2.3。
 
 ### 2.9 被动资产测绘与设备画像（只读）

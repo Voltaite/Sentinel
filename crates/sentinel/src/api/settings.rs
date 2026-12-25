@@ -244,6 +244,24 @@ pub struct SettingsResponse {
     pub behavior_scan_min_hosts: u32,
     /// Scan aggregation window in seconds.
     pub behavior_scan_window_secs: u64,
+    /// New-domain baseline model switch.
+    pub behavior_new_domain_enabled: bool,
+    /// New-ASN baseline model switch.
+    pub behavior_new_asn_enabled: bool,
+    /// New TLS fingerprint baseline model switch.
+    pub behavior_new_fingerprint_enabled: bool,
+    /// Self-signed certificate model switch.
+    pub behavior_self_signed_enabled: bool,
+    /// Long-lived large outbound exfiltration model switch.
+    pub behavior_exfil_enabled: bool,
+    /// Minimum flow duration for exfiltration in seconds.
+    pub behavior_exfil_min_duration_secs: u64,
+    /// Minimum outbound bytes for exfiltration.
+    pub behavior_exfil_min_bytes: u64,
+    /// Minimum outbound byte ratio for exfiltration.
+    pub behavior_exfil_min_ratio: f64,
+    /// Baseline warm-up window in seconds.
+    pub behavior_baseline_seed_window_secs: u64,
     /// Internal applied version number, used to verify save results.
     pub applied_version: Option<i64>,
     /// Whether any generated file drifted from its applied hash.
@@ -480,6 +498,15 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         behavior_scan_min_ports: config.behavior.scan_min_ports,
         behavior_scan_min_hosts: config.behavior.scan_min_hosts,
         behavior_scan_window_secs: config.behavior.scan_window_secs,
+        behavior_new_domain_enabled: config.behavior.new_domain_enabled,
+        behavior_new_asn_enabled: config.behavior.new_asn_enabled,
+        behavior_new_fingerprint_enabled: config.behavior.new_fingerprint_enabled,
+        behavior_self_signed_enabled: config.behavior.self_signed_enabled,
+        behavior_exfil_enabled: config.behavior.exfil_enabled,
+        behavior_exfil_min_duration_secs: config.behavior.exfil_min_duration_secs,
+        behavior_exfil_min_bytes: config.behavior.exfil_min_bytes,
+        behavior_exfil_min_ratio: config.behavior.exfil_min_ratio,
+        behavior_baseline_seed_window_secs: config.behavior.baseline_seed_window_secs,
         applied_version: snapshot.applied_version,
         drift: snapshot.drift.drift,
         drift_files: file_states(snapshot.drift.files),

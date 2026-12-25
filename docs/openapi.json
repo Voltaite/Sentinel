@@ -15885,6 +15885,16 @@
             "default": null,
             "minimum": 0
           },
+          "behavior_baseline_seed_window_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`behavior.baseline_seed_window_secs`.",
+            "default": null,
+            "minimum": 0
+          },
           "behavior_beacon_enabled": {
             "type": [
               "boolean",
@@ -15965,6 +15975,43 @@
             "description": "`behavior.enabled`: run the periodic behavior detection engine.",
             "default": null
           },
+          "behavior_exfil_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`behavior.exfil_enabled`.",
+            "default": null
+          },
+          "behavior_exfil_min_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`behavior.exfil_min_bytes`.",
+            "default": null,
+            "minimum": 0
+          },
+          "behavior_exfil_min_duration_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`behavior.exfil_min_duration_secs`.",
+            "default": null,
+            "minimum": 0
+          },
+          "behavior_exfil_min_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`behavior.exfil_min_ratio`.",
+            "default": null
+          },
           "behavior_interval_secs": {
             "type": [
               "integer",
@@ -16013,6 +16060,30 @@
             "default": null,
             "minimum": 0
           },
+          "behavior_new_asn_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`behavior.new_asn_enabled`.",
+            "default": null
+          },
+          "behavior_new_domain_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`behavior.new_domain_enabled`.",
+            "default": null
+          },
+          "behavior_new_fingerprint_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`behavior.new_fingerprint_enabled`.",
+            "default": null
+          },
           "behavior_query_timeout_ms": {
             "type": [
               "integer",
@@ -16052,6 +16123,14 @@
             "description": "`behavior.scan_window_secs`.",
             "default": null,
             "minimum": 0
+          },
+          "behavior_self_signed_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`behavior.self_signed_enabled`.",
+            "default": null
           },
           "capture_interface": {
             "type": [
@@ -16634,6 +16713,15 @@
           "behavior_scan_min_ports",
           "behavior_scan_min_hosts",
           "behavior_scan_window_secs",
+          "behavior_new_domain_enabled",
+          "behavior_new_asn_enabled",
+          "behavior_new_fingerprint_enabled",
+          "behavior_self_signed_enabled",
+          "behavior_exfil_enabled",
+          "behavior_exfil_min_duration_secs",
+          "behavior_exfil_min_bytes",
+          "behavior_exfil_min_ratio",
+          "behavior_baseline_seed_window_secs",
           "drift",
           "drift_files",
           "needs_restart"
@@ -16661,6 +16749,12 @@
             "type": "integer",
             "format": "int64",
             "description": "API token lifetime.",
+            "minimum": 0
+          },
+          "behavior_baseline_seed_window_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Baseline warm-up window in seconds.",
             "minimum": 0
           },
           "behavior_beacon_enabled": {
@@ -16707,6 +16801,27 @@
             "type": "boolean",
             "description": "Whether periodic behavior detection is enabled."
           },
+          "behavior_exfil_enabled": {
+            "type": "boolean",
+            "description": "Long-lived large outbound exfiltration model switch."
+          },
+          "behavior_exfil_min_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minimum outbound bytes for exfiltration.",
+            "minimum": 0
+          },
+          "behavior_exfil_min_duration_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minimum flow duration for exfiltration in seconds.",
+            "minimum": 0
+          },
+          "behavior_exfil_min_ratio": {
+            "type": "number",
+            "format": "double",
+            "description": "Minimum outbound byte ratio for exfiltration."
+          },
           "behavior_interval_secs": {
             "type": "integer",
             "format": "int64",
@@ -16735,6 +16850,18 @@
             "description": "Mining minimum connections.",
             "minimum": 0
           },
+          "behavior_new_asn_enabled": {
+            "type": "boolean",
+            "description": "New-ASN baseline model switch."
+          },
+          "behavior_new_domain_enabled": {
+            "type": "boolean",
+            "description": "New-domain baseline model switch."
+          },
+          "behavior_new_fingerprint_enabled": {
+            "type": "boolean",
+            "description": "New TLS fingerprint baseline model switch."
+          },
           "behavior_query_timeout_ms": {
             "type": "integer",
             "format": "int64",
@@ -16758,6 +16885,10 @@
             "format": "int64",
             "description": "Scan aggregation window in seconds.",
             "minimum": 0
+          },
+          "behavior_self_signed_enabled": {
+            "type": "boolean",
+            "description": "Self-signed certificate model switch."
           },
           "capture_interface": {
             "type": "string",

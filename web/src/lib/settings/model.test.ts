@@ -127,6 +127,15 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		behavior_scan_min_ports: 15,
 		behavior_scan_min_hosts: 10,
 		behavior_scan_window_secs: 60,
+		behavior_new_domain_enabled: true,
+		behavior_new_asn_enabled: true,
+		behavior_new_fingerprint_enabled: true,
+		behavior_self_signed_enabled: true,
+		behavior_exfil_enabled: true,
+		behavior_exfil_min_duration_secs: 1800,
+		behavior_exfil_min_bytes: 104857600,
+		behavior_exfil_min_ratio: 0.8,
+		behavior_baseline_seed_window_secs: 86400,
 		applied_version: 3,
 		last_apply: {
 			version: 3,
@@ -1351,7 +1360,16 @@ describe('behavior detection settings', () => {
 		'behavior_discovery_scan_enabled',
 		'behavior_scan_min_ports',
 		'behavior_scan_min_hosts',
-		'behavior_scan_window_secs'
+		'behavior_scan_window_secs',
+		'behavior_new_domain_enabled',
+		'behavior_new_asn_enabled',
+		'behavior_new_fingerprint_enabled',
+		'behavior_self_signed_enabled',
+		'behavior_exfil_enabled',
+		'behavior_exfil_min_duration_secs',
+		'behavior_exfil_min_bytes',
+		'behavior_exfil_min_ratio',
+		'behavior_baseline_seed_window_secs'
 	] as const;
 
 	function draftWith(
@@ -1364,9 +1382,9 @@ describe('behavior detection settings', () => {
 		};
 	}
 
-	it('defines the behavior group with 18 labeled fields and readable defaults', () => {
+	it('defines the behavior group with 27 labeled fields and readable defaults', () => {
 		const fields = fieldsForGroup('behavior');
-		expect(fields).toHaveLength(18);
+		expect(fields).toHaveLength(27);
 		expect(fields.map((field) => field.key)).toEqual([...behaviorKeys]);
 		for (const field of fields) {
 			expect(field.configKey, field.key).toBe(`behavior.${field.key.slice('behavior_'.length)}`);
@@ -1397,6 +1415,15 @@ describe('behavior detection settings', () => {
 		expect(draft.fields.behavior_scan_min_ports).toBe('15');
 		expect(draft.fields.behavior_scan_min_hosts).toBe('10');
 		expect(draft.fields.behavior_scan_window_secs).toBe('60');
+		expect(draft.fields.behavior_new_domain_enabled).toBe(true);
+		expect(draft.fields.behavior_new_asn_enabled).toBe(true);
+		expect(draft.fields.behavior_new_fingerprint_enabled).toBe(true);
+		expect(draft.fields.behavior_self_signed_enabled).toBe(true);
+		expect(draft.fields.behavior_exfil_enabled).toBe(true);
+		expect(draft.fields.behavior_exfil_min_duration_secs).toBe('1800');
+		expect(draft.fields.behavior_exfil_min_bytes).toBe('104857600');
+		expect(draft.fields.behavior_exfil_min_ratio).toBe('0.8');
+		expect(draft.fields.behavior_baseline_seed_window_secs).toBe('86400');
 	});
 
 	it('builds a typed behavior patch and counts dirty fields under the behavior group', () => {
@@ -1405,7 +1432,16 @@ describe('behavior detection settings', () => {
 			behavior_enabled: true,
 			behavior_interval_secs: '600',
 			behavior_beacon_max_jitter: '0.1',
-			behavior_scan_min_ports: '20'
+			behavior_scan_min_ports: '20',
+			behavior_new_domain_enabled: false,
+			behavior_new_asn_enabled: false,
+			behavior_new_fingerprint_enabled: false,
+			behavior_self_signed_enabled: false,
+			behavior_exfil_enabled: false,
+			behavior_exfil_min_duration_secs: '600',
+			behavior_exfil_min_bytes: '2097152',
+			behavior_exfil_min_ratio: '0.6',
+			behavior_baseline_seed_window_secs: '7200'
 		});
 		const result = buildPatch(initial, draft, { passwordConfigured: false });
 		expect(result.errors).toEqual({});
@@ -1413,9 +1449,18 @@ describe('behavior detection settings', () => {
 			behavior_enabled: true,
 			behavior_interval_secs: 600,
 			behavior_beacon_max_jitter: 0.1,
-			behavior_scan_min_ports: 20
+			behavior_scan_min_ports: 20,
+			behavior_new_domain_enabled: false,
+			behavior_new_asn_enabled: false,
+			behavior_new_fingerprint_enabled: false,
+			behavior_self_signed_enabled: false,
+			behavior_exfil_enabled: false,
+			behavior_exfil_min_duration_secs: 600,
+			behavior_exfil_min_bytes: 2097152,
+			behavior_exfil_min_ratio: 0.6,
+			behavior_baseline_seed_window_secs: 7200
 		});
-		expect(dirtyFieldsByGroup(initial, draft).behavior).toBe(4);
+		expect(dirtyFieldsByGroup(initial, draft).behavior).toBe(13);
 	});
 
 	it('rejects out-of-range behavior numbers and floats with Chinese messages', () => {
@@ -1436,7 +1481,15 @@ describe('behavior detection settings', () => {
 			['behavior_mining_min_connections', '1', 2],
 			['behavior_scan_min_ports', '4', 5],
 			['behavior_scan_min_hosts', '2', 3],
-			['behavior_scan_window_secs', '9', 10]
+			['behavior_scan_window_secs', '9', 10],
+			['behavior_exfil_min_duration_secs', '59', 60],
+			['behavior_exfil_min_duration_secs', '86401', 86400],
+			['behavior_exfil_min_bytes', '1048575', 1048576],
+			['behavior_exfil_min_bytes', '10737418241', 10737418240],
+			['behavior_exfil_min_ratio', '0.49', 0.5],
+			['behavior_exfil_min_ratio', '1.1', 1],
+			['behavior_baseline_seed_window_secs', '3599', 3600],
+			['behavior_baseline_seed_window_secs', '604801', 604800]
 		];
 		for (const [key, value, boundary] of cases) {
 			const result = buildPatch(initial, draftWith(initial, { [key]: value }), {
@@ -1477,10 +1530,51 @@ describe('behavior detection settings', () => {
 		expect(validPatch.behavior_scan_window_secs).toBe(600);
 	});
 
+	it('rejects a baseline seed window narrower than the lookback window and keeps valid pairs', () => {
+		const initial = settingsToDraft(makeSettings());
+		const invalid = buildPatch(
+			initial,
+			draftWith(initial, {
+				behavior_lookback_secs: '7200',
+				behavior_baseline_seed_window_secs: '3600'
+			}),
+			{ passwordConfigured: false }
+		);
+		expect(invalid.errors.behavior_baseline_seed_window_secs).toContain(
+			'不能小于行为分析回溯窗口'
+		);
+		expect(invalid.errors.behavior_lookback_secs).toContain('不能小于行为分析回溯窗口');
+		expect(
+			(invalid.patch as Record<string, unknown>).behavior_baseline_seed_window_secs
+		).toBeUndefined();
+		expect((invalid.patch as Record<string, unknown>).behavior_lookback_secs).toBeUndefined();
+
+		const valid = buildPatch(
+			initial,
+			draftWith(initial, {
+				behavior_lookback_secs: '7200',
+				behavior_baseline_seed_window_secs: '7200'
+			}),
+			{ passwordConfigured: false }
+		);
+		expect(valid.errors).toEqual({});
+		const validPatch = valid.patch as Record<string, unknown>;
+		expect(validPatch.behavior_lookback_secs).toBe(7200);
+		expect(validPatch.behavior_baseline_seed_window_secs).toBe(7200);
+	});
+
 	it('maps behavior backend fields and cross-field validation messages', () => {
 		expect(settingsFieldKeyForError('behavior_interval_secs')).toBe('behavior_interval_secs');
 		expect(settingsFieldKeyForError('behavior.interval_secs')).toBe('behavior_interval_secs');
 		expect(settingsFieldKeyForError('behavior.scan_window_secs')).toBe('behavior_scan_window_secs');
+		expect(settingsFieldKeyForError('behavior.baseline_seed_window_secs')).toBe(
+			'behavior_baseline_seed_window_secs'
+		);
+		expect(
+			translateValidationDetail(
+				'behavior.baseline_seed_window_secs: 3600 must be at least behavior.lookback_secs (7200)'
+			)
+		).toBe('基线冷启动播种窗口（秒）不能小于行为分析回溯窗口（秒）。');
 		expect(
 			translateValidationDetail(
 				'behavior.scan_window_secs: 600 must be at most behavior.lookback_secs (300)'
@@ -1501,6 +1595,24 @@ describe('behavior detection settings', () => {
 		expect(
 			translateValidationDetail('behavior.lookback_secs: 100 must be between 300 and 86400')
 		).toBe('行为分析回溯窗口（秒）必须在 300 到 86400 之间。');
+		expect(
+			translateValidationDetail(
+				'behavior.exfil_min_duration_secs: 59 must be between 60 and 86400'
+			)
+		).toBe('外传最小持续时间（秒）必须在 60 到 86400 之间。');
+		expect(
+			translateValidationDetail(
+				'behavior.exfil_min_bytes: 1024 must be between 1048576 and 10737418240'
+			)
+		).toBe('外传最小上行字节数必须在 1048576 到 10737418240 之间。');
+		expect(
+			translateValidationDetail('behavior.exfil_min_ratio: 0.2 must be between 0.5 and 1.0')
+		).toBe('外传最小出站占比必须在 0.5 到 1.0 之间。');
+		expect(
+			translateValidationDetail(
+				'behavior.baseline_seed_window_secs: 3599 must be between 3600 and 604800'
+			)
+		).toBe('基线冷启动播种窗口（秒）必须在 3600 到 604800 之间。');
 	});
 });
 

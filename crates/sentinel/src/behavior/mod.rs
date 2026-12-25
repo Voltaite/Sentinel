@@ -8,13 +8,16 @@
 //!
 //! The fixed contract shared with the WebUI and docs:
 //!
-//! - `rule_source = "behavior"`, `event_type = "behavior"`,
-//!   `category = "行为检测"`, `action = "allowed"`.
-//! - Signature ids `9100001..=9100006` with the fixed Chinese signature
+//! - `rule_source = "behavior"`, `category = "行为检测"`, `action = "allowed"`.
+//!   Existing models keep `event_type = "behavior"`; the unknown-threat
+//!   models use fixed `behavior_*` event types (`behavior_new_domain`,
+//!   `behavior_new_asn`, `behavior_new_fingerprint`, `behavior_self_signed`,
+//!   `behavior_exfil`).
+//! - Signature ids `9100001..=9100011` with the fixed Chinese signature
 //!   strings in [`models::signature_text`].
-//! - `raw` is a JSON object `{"event_type":"behavior","behavior":{...}}` with
-//!   `model`, `model_name`, `confidence`, `score`, `summary`, `window_start`,
-//!   `window_end` and `evidence`.
+//! - `raw` is a JSON object `{"event_type":<finding event type>,"behavior":{...}}`
+//!   with `model`, `model_name`, `confidence`, `score`, `summary`,
+//!   `window_start`, `window_end` and `evidence`.
 //! - Severity follows the existing 1..=4 semantics (1 most severe); behavior
 //!   alerts map score `>=85 -> 2`, `>=70 -> 3`, otherwise `4`.
 //!
@@ -47,8 +50,18 @@ use self::models::{Finding, FlowTuple, rfc3339};
 
 /// Rule source value for behavior alerts.
 pub const RULE_SOURCE: &str = "behavior";
-/// Event type value for behavior alerts.
+/// Event type value for the existing behavior alerts.
 pub const EVENT_TYPE: &str = "behavior";
+/// Event type for new-domain baseline alerts.
+pub const EVENT_TYPE_NEW_DOMAIN: &str = "behavior_new_domain";
+/// Event type for new-ASN baseline alerts.
+pub const EVENT_TYPE_NEW_ASN: &str = "behavior_new_asn";
+/// Event type for new TLS fingerprint baseline alerts.
+pub const EVENT_TYPE_NEW_FINGERPRINT: &str = "behavior_new_fingerprint";
+/// Event type for self-signed certificate alerts.
+pub const EVENT_TYPE_SELF_SIGNED: &str = "behavior_self_signed";
+/// Event type for long-lived large outbound exfiltration alerts.
+pub const EVENT_TYPE_EXFIL: &str = "behavior_exfil";
 /// Alert category shown by the WebUI.
 pub const CATEGORY: &str = "行为检测";
 /// Passive IDS alerts do not rewrite traffic.
@@ -68,6 +81,16 @@ pub const SIG_NEW_HOST: u32 = 9_100_004;
 pub const SIG_NEW_SERVICE: u32 = 9_100_005;
 /// Port or host scan signature id.
 pub const SIG_SCAN: u32 = 9_100_006;
+/// New-domain baseline signature id.
+pub const SIG_NEW_DOMAIN: u32 = 9_100_007;
+/// New-ASN baseline signature id.
+pub const SIG_NEW_ASN: u32 = 9_100_008;
+/// New TLS fingerprint baseline signature id.
+pub const SIG_NEW_FINGERPRINT: u32 = 9_100_009;
+/// Self-signed certificate signature id.
+pub const SIG_SELF_SIGNED: u32 = 9_100_010;
+/// Long-lived large outbound exfiltration signature id.
+pub const SIG_EXFIL: u32 = 9_100_011;
 
 /// Chinese model names stored in `behavior.model_name` and tags.
 pub const NAME_BEACON: &str = "周期信标";
@@ -81,6 +104,16 @@ pub const NAME_NEW_HOST: &str = "内网新主机";
 pub const NAME_NEW_SERVICE: &str = "内网新服务";
 /// Chinese model name for scans.
 pub const NAME_SCAN: &str = "端口扫描";
+/// Chinese model name for new domains.
+pub const NAME_NEW_DOMAIN: &str = "新增域名";
+/// Chinese model name for new ASNs.
+pub const NAME_NEW_ASN: &str = "新增 ASN";
+/// Chinese model name for new TLS fingerprints.
+pub const NAME_NEW_FINGERPRINT: &str = "新增指纹";
+/// Chinese model name for self-signed certificates.
+pub const NAME_SELF_SIGNED: &str = "自签证书";
+/// Chinese model name for exfiltration.
+pub const NAME_EXFIL: &str = "异常外传";
 /// Maximum serialized `raw` JSON size for one behavior alert (32 KiB).
 pub const MAX_BEHAVIOR_RAW_BYTES: usize = 32 * 1024;
 /// Maximum length of an evidence object key (characters).
@@ -124,6 +157,9 @@ pub fn severity_for_score(score: u8) -> u8 {
     }
 }
 
+/// Stable ordering used only as a tie-breaker between equal-score findings.
+/// Existing models keep their order; unknown-threat models follow in the
+/// fixed order new_domain, new_asn, new_fingerprint, self_signed, exfil.
 fn model_order(model: &str) -> u8 {
     match model {
         "mining" => 0,
@@ -132,7 +168,12 @@ fn model_order(model: &str) -> u8 {
         "dns_tunnel" => 3,
         "new_service" => 4,
         "new_host" => 5,
-        _ => 6,
+        "new_domain" => 6,
+        "new_asn" => 7,
+        "new_fingerprint" => 8,
+        "self_signed" => 9,
+        "exfil" => 10,
+        _ => 11,
     }
 }
 
@@ -149,6 +190,12 @@ pub struct RoundOutcome {
     pub baseline_hosts: usize,
     /// Service baseline keys seeded this round.
     pub baseline_services: usize,
+    /// Domain baseline keys seeded this round.
+    pub baseline_domains: usize,
+    /// ASN baseline keys seeded this round.
+    pub baseline_asns: usize,
+    /// TLS fingerprint baseline keys seeded this round.
+    pub baseline_fingerprints: usize,
 }
 
 /// Run one behavior detection round at `now`.
@@ -318,6 +365,115 @@ pub async fn run_round(
         }
     }
 
+    if config.new_domain_enabled {
+        match evaluate_new_domain(
+            store,
+            sqlite,
+            sensor_id,
+            config,
+            window_start,
+            window_end,
+            now_secs,
+        )
+        .await
+        {
+            Ok((baseline_findings, pending, baseline)) => {
+                outcome.baseline_domains = baseline;
+                findings.extend(baseline_findings);
+                extend_pending(&mut pending_seen, "domain", pending);
+            }
+            Err(err) => warn!(
+                target: "sentinel::behavior",
+                "new-domain evaluation failed: {err:#}"
+            ),
+        }
+    }
+
+    if config.new_asn_enabled
+        && let Some(enricher) = enricher
+    {
+        match evaluate_new_asn(
+            store,
+            sqlite,
+            sensor_id,
+            config,
+            enricher,
+            window_start,
+            window_end,
+            now_secs,
+        )
+        .await
+        {
+            Ok((baseline_findings, pending, baseline)) => {
+                outcome.baseline_asns = baseline;
+                findings.extend(baseline_findings);
+                extend_pending(&mut pending_seen, "asn", pending);
+            }
+            Err(err) => warn!(
+                target: "sentinel::behavior",
+                "new-ASN evaluation failed: {err:#}"
+            ),
+        }
+    }
+
+    if config.new_fingerprint_enabled {
+        match evaluate_new_fingerprint(
+            store,
+            sqlite,
+            sensor_id,
+            config,
+            window_start,
+            window_end,
+            now_secs,
+        )
+        .await
+        {
+            Ok((baseline_findings, pending, baseline)) => {
+                outcome.baseline_fingerprints = baseline;
+                findings.extend(baseline_findings);
+                extend_pending(&mut pending_seen, "fingerprint", pending);
+            }
+            Err(err) => warn!(
+                target: "sentinel::behavior",
+                "new-fingerprint evaluation failed: {err:#}"
+            ),
+        }
+    }
+
+    if config.self_signed_enabled {
+        match queries::fetch_self_signed_observations(
+            store,
+            sensor_id,
+            window_start,
+            window_end,
+            config,
+        )
+        .await
+        {
+            Ok(observations) => {
+                findings.extend(models::analyze_self_signed(&observations));
+            }
+            Err(err) => warn!(
+                target: "sentinel::behavior",
+                "self-signed query failed: {err:#}"
+            ),
+        }
+    }
+
+    if config.exfil_enabled {
+        match queries::fetch_exfil_observations(store, sensor_id, window_start, window_end, config)
+            .await
+        {
+            Ok(observations) => {
+                findings.extend(models::analyze_exfil(&observations, config));
+            }
+            Err(err) => warn!(
+                target: "sentinel::behavior",
+                "exfil query failed: {err:#}"
+            ),
+        }
+    }
+
     findings.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
@@ -376,7 +532,7 @@ pub async fn run_round(
                     target: "sentinel::behavior",
                     "cannot read cooldown for {}/{}; skipping this round: {err:#}",
                     finding.model,
-                    finding.dedup_key
+                    log_safe_key(&finding.dedup_key)
                 );
                 outcome.skipped_cooldown += 1;
                 continue;
@@ -401,7 +557,7 @@ pub async fn run_round(
                         target: "sentinel::behavior",
                         "cannot record cooldown for {}/{}: {err:#}",
                         finding.model,
-                        finding.dedup_key
+                        log_safe_key(&finding.dedup_key)
                     );
                 }
                 if let Some(kind) = seen_kind_for_model(finding.model) {
@@ -442,12 +598,28 @@ pub async fn run_round(
     Ok(outcome)
 }
 
+/// Maximum characters kept from a key before escaping it for logs.
+const LOG_KEY_MAX_CHARS: usize = 128;
+
+/// Escape control characters and bound the length of keys written into log
+/// messages so a malicious domain/fingerprint cannot inject lines or inflate
+/// logs.
+fn log_safe_key(key: &str) -> String {
+    models::truncate_chars(key, LOG_KEY_MAX_CHARS)
+        .chars()
+        .flat_map(char::escape_default)
+        .collect()
+}
+
 type PendingSeen = Vec<(String, i64, i64)>;
 
 fn seen_kind_for_model(model: &str) -> Option<&'static str> {
     match model {
         "new_host" => Some("host"),
         "new_service" => Some("service"),
+        "new_domain" => Some("domain"),
+        "new_asn" => Some("asn"),
+        "new_fingerprint" => Some("fingerprint"),
         _ => None,
     }
 }
@@ -478,7 +650,8 @@ async fn repair_pending_seen(
     {
         warn!(
             target: "sentinel::behavior",
-            "cannot record seen {kind} key {key}: {err:#}"
+            "cannot record seen {kind} key {}: {err:#}",
+            log_safe_key(key)
         );
         pending_seen.insert(
             (kind.to_owned(), key.to_owned()),
@@ -600,6 +773,223 @@ async fn evaluate_services(
     Ok((findings, pending, 0))
 }
 
+/// Baseline evaluators seed on the first round with a wider query timeout
+/// (`queries::seed_timeout_ms`, 3x normal capped at 60s). A failed seed query
+/// only logs a warning for that model and retries on the next round, which is
+/// `behavior.interval_secs` later (default 300s); no extra state or migration
+/// is involved.
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_new_domain(
+    store: &ClickHouseStore,
+    sqlite: &SqlitePool,
+    sensor_id: &str,
+    config: &BehaviorConfig,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+    now_secs: i64,
+) -> Result<(Vec<Finding>, PendingSeen, usize)> {
+    if !state::has_seen_kind(sqlite, sensor_id, "domain").await? {
+        let seed_secs = i64::try_from(config.baseline_seed_window_secs).unwrap_or(i64::MAX);
+        let seed_start = window_end - ChronoDuration::seconds(seed_secs);
+        let rows = queries::fetch_new_domain_seed(store, sensor_id, seed_start, window_end, config)
+            .await?;
+        let entries = models::new_domain_seed_entries(&rows);
+        let count = entries.len();
+        if !entries.is_empty() {
+            let pending: PendingSeen = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.key.clone(),
+                        entry.first_ts.timestamp(),
+                        observed_count_i64(entry.observed),
+                    )
+                })
+                .collect();
+            state::seed_seen_baseline(sqlite, sensor_id, "domain", &pending).await?;
+        }
+        return Ok((Vec::new(), Vec::new(), count));
+    }
+    let observations =
+        queries::fetch_new_domain_detect(store, sensor_id, window_start, window_end, config)
+            .await?;
+    let merged = models::merge_new_domain_observations(&observations);
+    let keys: Vec<String> = merged.iter().map(|obs| obs.domain.clone()).collect();
+    let existing = state::load_existing_seen_keys(sqlite, sensor_id, "domain", &keys).await?;
+    let findings = models::new_domain_findings(&merged, &existing, window_start, window_end);
+    let mut pending = Vec::new();
+    for obs in &merged {
+        let first_seen = obs.first_ts.timestamp();
+        let observed = observed_count_i64(obs.queries);
+        if existing.contains(&obs.domain) {
+            state::upsert_seen(
+                sqlite,
+                sensor_id,
+                "domain",
+                &obs.domain,
+                first_seen,
+                now_secs,
+                observed,
+            )
+            .await?;
+        } else {
+            pending.push((obs.domain.clone(), first_seen, observed));
+        }
+    }
+    Ok((findings, pending, 0))
+}
+
+fn enrich_asn_destinations(
+    rows: &[models::AsnDestinationObservation],
+    enricher: &Enricher,
+) -> Vec<models::NewAsnObservation> {
+    rows.iter()
+        .filter_map(|row| {
+            let geo = enricher.geoip().lookup(row.dest_ip);
+            if geo.asn == 0 {
+                return None;
+            }
+            Some(models::NewAsnObservation {
+                asn: geo.asn,
+                org: geo.org,
+                country: geo.country,
+                dest_ip: row.dest_ip,
+                connections: row.connections,
+                hosts: row.hosts,
+                clients: row.clients.clone(),
+                first_ts: row.first_ts,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_new_asn(
+    store: &ClickHouseStore,
+    sqlite: &SqlitePool,
+    sensor_id: &str,
+    config: &BehaviorConfig,
+    enricher: &Enricher,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+    now_secs: i64,
+) -> Result<(Vec<Finding>, PendingSeen, usize)> {
+    if !state::has_seen_kind(sqlite, sensor_id, "asn").await? {
+        let seed_secs = i64::try_from(config.baseline_seed_window_secs).unwrap_or(i64::MAX);
+        let seed_start = window_end - ChronoDuration::seconds(seed_secs);
+        let rows =
+            queries::fetch_new_asn_seed(store, sensor_id, seed_start, window_end, config).await?;
+        let enriched = enrich_asn_destinations(&rows, enricher);
+        let entries = models::new_asn_seed_entries(&enriched);
+        let count = entries.len();
+        if !entries.is_empty() {
+            let pending: PendingSeen = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.key.clone(),
+                        entry.first_ts.timestamp(),
+                        observed_count_i64(entry.observed),
+                    )
+                })
+                .collect();
+            state::seed_seen_baseline(sqlite, sensor_id, "asn", &pending).await?;
+        }
+        return Ok((Vec::new(), Vec::new(), count));
+    }
+    let rows =
+        queries::fetch_new_asn_detect(store, sensor_id, window_start, window_end, config).await?;
+    let enriched = enrich_asn_destinations(&rows, enricher);
+    let merged = models::merge_new_asn_observations(&enriched);
+    let keys: Vec<String> = merged.iter().map(|obs| obs.key.clone()).collect();
+    let existing = state::load_existing_seen_keys(sqlite, sensor_id, "asn", &keys).await?;
+    let findings = models::new_asn_findings(&enriched, &existing, window_start, window_end);
+    let mut pending = Vec::new();
+    for obs in &merged {
+        let first_seen = obs.first_ts.timestamp();
+        let observed = observed_count_i64(obs.connections);
+        if existing.contains(&obs.key) {
+            state::upsert_seen(
+                sqlite, sensor_id, "asn", &obs.key, first_seen, now_secs, observed,
+            )
+            .await?;
+        } else {
+            pending.push((obs.key.clone(), first_seen, observed));
+        }
+    }
+    Ok((findings, pending, 0))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_new_fingerprint(
+    store: &ClickHouseStore,
+    sqlite: &SqlitePool,
+    sensor_id: &str,
+    config: &BehaviorConfig,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+    now_secs: i64,
+) -> Result<(Vec<Finding>, PendingSeen, usize)> {
+    if !state::has_seen_kind(sqlite, sensor_id, "fingerprint").await? {
+        let seed_secs = i64::try_from(config.baseline_seed_window_secs).unwrap_or(i64::MAX);
+        let seed_start = window_end - ChronoDuration::seconds(seed_secs);
+        let rows =
+            queries::fetch_new_fingerprint_seed(store, sensor_id, seed_start, window_end, config)
+                .await?;
+        let entries = models::new_fingerprint_seed_entries(&rows);
+        let count = entries.len();
+        if !entries.is_empty() {
+            let pending: PendingSeen = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.key.clone(),
+                        entry.first_ts.timestamp(),
+                        observed_count_i64(entry.observed),
+                    )
+                })
+                .collect();
+            state::seed_seen_baseline(sqlite, sensor_id, "fingerprint", &pending).await?;
+        }
+        return Ok((Vec::new(), Vec::new(), count));
+    }
+    let observations =
+        queries::fetch_new_fingerprint_detect(store, sensor_id, window_start, window_end, config)
+            .await?;
+    let merged = models::merge_new_fingerprint_observations(&observations);
+    let keys: Vec<String> = merged
+        .iter()
+        .filter_map(|obs| {
+            models::fingerprint_identity(&obs.ja3, &obs.ja4).map(|identity| identity.key)
+        })
+        .collect();
+    let existing = state::load_existing_seen_keys(sqlite, sensor_id, "fingerprint", &keys).await?;
+    let findings = models::new_fingerprint_findings(&merged, &existing, window_start, window_end);
+    let mut pending = Vec::new();
+    for obs in &merged {
+        let Some(identity) = models::fingerprint_identity(&obs.ja3, &obs.ja4) else {
+            continue;
+        };
+        let first_seen = obs.first_ts.timestamp();
+        let observed = observed_count_i64(obs.connections);
+        if existing.contains(&identity.key) {
+            state::upsert_seen(
+                sqlite,
+                sensor_id,
+                "fingerprint",
+                &identity.key,
+                first_seen,
+                now_secs,
+                observed,
+            )
+            .await?;
+        } else {
+            pending.push((identity.key, first_seen, observed));
+        }
+    }
+    Ok((findings, pending, 0))
+}
+
 /// Stable per-finding hash used as `flow_id` in [`ingest::alert_id`] so two
 /// findings of the same model in the same round (same timestamp) still get
 /// distinct `alert_id`s. `AlertRow.flow_id` remains `0`.
@@ -664,7 +1054,7 @@ fn build_alert_row(
     let evidence = sanitize_evidence(&finding.evidence);
     let dedup_key = models::truncate_chars(&finding.dedup_key, models::MAX_STATE_KEY_CHARS);
     let mut raw_value = serde_json::json!({
-        "event_type": EVENT_TYPE,
+        "event_type": finding.event_type,
         "behavior": {
             "model": finding.model,
             "model_name": finding.model_name,
@@ -676,11 +1066,15 @@ fn build_alert_row(
             "evidence": &evidence,
         },
     });
-    let mut raw = serde_json::to_string(&raw_value)
-        .unwrap_or_else(|_| "{\"event_type\":\"behavior\",\"behavior\":{}}".to_owned());
+    let mut raw = serde_json::to_string(&raw_value).unwrap_or_else(|_| {
+        format!(
+            "{{\"event_type\":\"{}\",\"behavior\":{{}}}}",
+            finding.event_type
+        )
+    });
     if raw.len() > MAX_BEHAVIOR_RAW_BYTES {
         raw_value = serde_json::json!({
-            "event_type": EVENT_TYPE,
+            "event_type": finding.event_type,
             "behavior": {
                 "model": finding.model,
                 "model_name": finding.model_name,
@@ -692,8 +1086,12 @@ fn build_alert_row(
                 "evidence": {"truncated": true},
             },
         });
-        raw = serde_json::to_string(&raw_value)
-            .unwrap_or_else(|_| "{\"event_type\":\"behavior\",\"behavior\":{}}".to_owned());
+        raw = serde_json::to_string(&raw_value).unwrap_or_else(|_| {
+            format!(
+                "{{\"event_type\":\"{}\",\"behavior\":{{}}}}",
+                finding.event_type
+            )
+        });
     }
     let alert_id = ingest::alert_id(
         sensor_id,
@@ -719,7 +1117,7 @@ fn build_alert_row(
         category: CATEGORY.to_owned(),
         severity: finding.severity(),
         action: ACTION.to_owned(),
-        event_type: EVENT_TYPE.to_owned(),
+        event_type: finding.event_type.to_owned(),
         attack_target: String::new(),
         tags: vec![CATEGORY.to_owned(), finding.model_name.to_owned()],
         cve: Vec::new(),
@@ -797,15 +1195,21 @@ pub async fn supervise(
                         if outcome.emitted > 0
                             || outcome.baseline_hosts > 0
                             || outcome.baseline_services > 0
+                            || outcome.baseline_domains > 0
+                            || outcome.baseline_asns > 0
+                            || outcome.baseline_fingerprints > 0
                         {
                             info!(
                                 target: "sentinel::behavior",
-                                "behavior round: {} alert(s) emitted, {} skipped (cooldown), {} deferred, {} host / {} service baseline key(s)",
+                                "behavior round: {} alert(s) emitted, {} skipped (cooldown), {} deferred, {} host / {} service / {} domain / {} ASN / {} fingerprint baseline key(s)",
                                 outcome.emitted,
                                 outcome.skipped_cooldown,
                                 outcome.deferred,
                                 outcome.baseline_hosts,
-                                outcome.baseline_services
+                                outcome.baseline_services,
+                                outcome.baseline_domains,
+                                outcome.baseline_asns,
+                                outcome.baseline_fingerprints
                             );
                         }
                     }
@@ -860,6 +1264,7 @@ mod tests {
             model: "beacon",
             model_name: NAME_BEACON,
             signature_id: SIG_BEACON,
+            event_type: EVENT_TYPE,
             score: 80,
             summary,
             src_ip: "10.0.0.1".parse().unwrap(),
@@ -925,6 +1330,93 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn repair_pending_seen_records_new_baseline_kinds() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let mut pending = HashMap::new();
+        pending.insert(
+            ("domain".to_owned(), "new.example.com".to_owned()),
+            (100, 2),
+        );
+        pending.insert(("asn".to_owned(), "asn:64501".to_owned()), (100, 3));
+        pending.insert(
+            ("fingerprint".to_owned(), "ja4:abc123".to_owned()),
+            (100, 4),
+        );
+        for (kind, key) in [
+            ("domain", "new.example.com"),
+            ("asn", "asn:64501"),
+            ("fingerprint", "ja4:abc123"),
+        ] {
+            repair_pending_seen(store.pool(), "sensor", kind, key, &mut pending, 200).await;
+        }
+        assert!(pending.is_empty());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM behavior_seen WHERE sensor_id = 'sensor' \
+             AND ((kind = 'domain' AND seen_key = 'new.example.com') \
+               OR (kind = 'asn' AND seen_key = 'asn:64501') \
+               OR (kind = 'fingerprint' AND seen_key = 'ja4:abc123'))",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn log_safe_key_escapes_controls_and_truncates() {
+        let escaped = log_safe_key("bad\nkey\t\u{1b}[31m");
+        assert!(!escaped.contains('\n'));
+        assert!(!escaped.contains('\t'));
+        assert!(!escaped.contains('\u{1b}'));
+        assert!(escaped.contains("\\n"));
+        let long = format!("k{}", "x".repeat(1_000));
+        let bounded = log_safe_key(&long);
+        assert_eq!(bounded.chars().count(), LOG_KEY_MAX_CHARS);
+    }
+
+    #[test]
+    fn built_alert_row_uses_the_finding_event_type_in_raw_and_row() {
+        let now = Utc::now();
+        let mut finding = sample_finding(
+            "summary".to_owned(),
+            serde_json::json!({"domain": "x.example.com"}),
+        );
+        assert_eq!(finding.event_type, EVENT_TYPE);
+        let row = build_alert_row(&finding, "sensor-test", now, now, now, None);
+        assert_eq!(row.event_type, "behavior");
+        let raw: Value = serde_json::from_str(&row.raw).unwrap();
+        assert_eq!(raw["event_type"], "behavior");
+
+        finding.event_type = EVENT_TYPE_EXFIL;
+        finding.signature_id = SIG_EXFIL;
+        let row = build_alert_row(&finding, "sensor-test", now, now, now, None);
+        assert_eq!(row.event_type, "behavior_exfil");
+        let raw: Value = serde_json::from_str(&row.raw).unwrap();
+        assert_eq!(raw["event_type"], "behavior_exfil");
+        assert_eq!(raw["behavior"]["model"], "beacon");
+    }
+
+    #[test]
+    fn model_order_and_seen_kind_cover_the_new_models() {
+        assert!(model_order("new_host") < model_order("new_domain"));
+        assert!(model_order("new_domain") < model_order("new_asn"));
+        assert!(model_order("new_asn") < model_order("new_fingerprint"));
+        assert!(model_order("new_fingerprint") < model_order("self_signed"));
+        assert!(model_order("self_signed") < model_order("exfil"));
+        assert!(model_order("exfil") < model_order("unknown"));
+        assert_eq!(seen_kind_for_model("new_domain"), Some("domain"));
+        assert_eq!(seen_kind_for_model("new_asn"), Some("asn"));
+        assert_eq!(seen_kind_for_model("new_fingerprint"), Some("fingerprint"));
+        assert_eq!(seen_kind_for_model("self_signed"), None);
+        assert_eq!(seen_kind_for_model("exfil"), None);
+        assert_eq!(seen_kind_for_model("new_host"), Some("host"));
+        assert_eq!(seen_kind_for_model("new_service"), Some("service"));
     }
 
     #[test]

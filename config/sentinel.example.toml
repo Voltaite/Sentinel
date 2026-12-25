@@ -324,6 +324,21 @@ discovery_scan_enabled = true
 scan_min_ports = 15
 scan_min_hosts = 10
 scan_window_secs = 60
+# 未知威胁基线检测：新增域名、新增外联 ASN、新增 TLS 指纹、自签证书。
+# 前三类为基线首次出现模型，首次运行只在 baseline_seed_window_secs 窗口内
+# 播种（不告警），之后按 lookback_secs 检测未见过的新键。
+new_domain_enabled = true
+new_asn_enabled = true
+new_fingerprint_enabled = true
+self_signed_enabled = true
+# 长连接大流量外传模型开关与阈值：持续时间（秒，60..86400）、源方向字节数
+# （1048576..10737418240）与出站占比（0.5..1.0）。
+exfil_enabled = true
+exfil_min_duration_secs = 1800
+exfil_min_bytes = 104857600
+exfil_min_ratio = 0.8
+# 基线播种窗口（秒，3600..604800），必须不小于 lookback_secs。
+baseline_seed_window_secs = 86400
 
 [ntp]
 # Manage host NTP configuration through Sentinel (systemd-timesyncd or chrony).

@@ -674,6 +674,15 @@ fn openapi_settings_contract_drops_versions_drafts_and_rollback() {
         "behavior_scan_min_ports",
         "behavior_scan_min_hosts",
         "behavior_scan_window_secs",
+        "behavior_new_domain_enabled",
+        "behavior_new_asn_enabled",
+        "behavior_new_fingerprint_enabled",
+        "behavior_self_signed_enabled",
+        "behavior_exfil_enabled",
+        "behavior_exfil_min_duration_secs",
+        "behavior_exfil_min_bytes",
+        "behavior_exfil_min_ratio",
+        "behavior_baseline_seed_window_secs",
     ] {
         assert!(
             settings.contains_key(field),
@@ -702,6 +711,15 @@ fn openapi_settings_contract_drops_versions_drafts_and_rollback() {
         "behavior_scan_min_ports",
         "behavior_scan_min_hosts",
         "behavior_scan_window_secs",
+        "behavior_new_domain_enabled",
+        "behavior_new_asn_enabled",
+        "behavior_new_fingerprint_enabled",
+        "behavior_self_signed_enabled",
+        "behavior_exfil_enabled",
+        "behavior_exfil_min_duration_secs",
+        "behavior_exfil_min_bytes",
+        "behavior_exfil_min_ratio",
+        "behavior_baseline_seed_window_secs",
     ] {
         assert!(patch.contains_key(field), "SettingsPatch missing {field}");
     }

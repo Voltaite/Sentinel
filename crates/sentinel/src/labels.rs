@@ -698,13 +698,18 @@ impl SignatureLabels {
 /// signature text from [`SignatureLabels::signature_zh`] gives the API a
 /// non-null `signature_zh` without adding operator-overwritable SQLite seed
 /// rows or touching upstream rule brands.
-const BUILTIN_BEHAVIOR_SIGNATURES: [(u32, &str); 6] = [
+const BUILTIN_BEHAVIOR_SIGNATURES: [(u32, &str); 11] = [
     (9_100_001, "行为检测：周期性信标通信"),
     (9_100_002, "行为检测：DNS 隧道或隐蔽信道"),
     (9_100_003, "行为检测：疑似加密货币挖矿通信"),
     (9_100_004, "行为检测：内网新主机首次发现"),
     (9_100_005, "行为检测：内网新服务首次发现"),
     (9_100_006, "行为检测：端口或主机扫描"),
+    (9_100_007, "行为检测：新增域名"),
+    (9_100_008, "行为检测：新增外联 ASN"),
+    (9_100_009, "行为检测：新增 TLS 指纹"),
+    (9_100_010, "行为检测：自签证书"),
+    (9_100_011, "行为检测：长连接大流量外传"),
 ];
 
 fn builtin_behavior_signature_zh(signature_id: u32, signature: &str) -> Option<String> {
@@ -882,6 +887,11 @@ mod tests {
             (9_100_004, "行为检测：内网新主机首次发现"),
             (9_100_005, "行为检测：内网新服务首次发现"),
             (9_100_006, "行为检测：端口或主机扫描"),
+            (9_100_007, "行为检测：新增域名"),
+            (9_100_008, "行为检测：新增外联 ASN"),
+            (9_100_009, "行为检测：新增 TLS 指纹"),
+            (9_100_010, "行为检测：自签证书"),
+            (9_100_011, "行为检测：长连接大流量外传"),
         ] {
             assert_eq!(
                 labels.signature_zh(signature_id, signature).as_deref(),

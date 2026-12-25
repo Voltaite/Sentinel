@@ -22,7 +22,12 @@ const MODEL_LABELS: Record<string, string> = {
 	mining: '疑似挖矿',
 	new_host: '内网新主机',
 	new_service: '内网新服务',
-	scan: '端口扫描'
+	scan: '端口扫描',
+	new_domain: '新增域名',
+	new_asn: '新增 ASN',
+	new_fingerprint: '新增指纹',
+	self_signed: '自签证书',
+	exfil: '异常外传'
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -138,6 +143,40 @@ function formatList(value: unknown, separator = '、', limit = 8): string {
 	return `${formatted.slice(0, limit).join(separator)} 等共 ${formatted.length} 项`;
 }
 
+function formatPlainInteger(value: unknown): string {
+	const parsed = parseNumber(value);
+	if (parsed === null) return '';
+	return formatPlainDecimal(parsed, 0);
+}
+
+function formatValidityDays(value: unknown): string {
+	const parsed = parseNumber(value);
+	if (parsed === null) return '';
+	return `${formatPlainDecimal(parsed, 0)} 天`;
+}
+
+const REASON_LABELS: Record<string, string> = {
+	long_connection: '长连接',
+	large_outbound: '大流量外传'
+};
+
+function formatReasonItem(value: unknown): string {
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (Object.hasOwn(REASON_LABELS, trimmed)) return REASON_LABELS[trimmed];
+		return sanitizeText(value);
+	}
+	return formatListItem(value);
+}
+
+function formatReasons(value: unknown, separator = '；', limit = 8): string {
+	const items = Array.isArray(value) ? value : [value];
+	const formatted = items.map(formatReasonItem).filter((item) => item !== '');
+	if (formatted.length === 0) return '';
+	if (formatted.length <= limit) return formatted.join(separator);
+	return `${formatted.slice(0, limit).join(separator)} 等共 ${formatted.length} 项`;
+}
+
 function formatText(value: unknown): string {
 	if (typeof value === 'string') return sanitizeText(value);
 	if (typeof value === 'boolean') return value ? '是' : '否';
@@ -200,7 +239,7 @@ const EVIDENCE_FIELDS: readonly EvidenceFieldDef[] = [
 	{ key: 'median_bytes', label: '字节中位数', format: formatByteCount },
 	{ key: 'byte_cv', label: '字节变异系数', format: formatCount },
 	{ key: 'pool_port', label: '矿池端口', format: formatPoolPort },
-	{ key: 'reasons', label: '判定依据', format: (value) => formatList(value, '；') },
+	{ key: 'reasons', label: '判定依据', format: (value) => formatReasons(value, '；') },
 	{ key: 'domain', label: '域名', format: formatText },
 	{ key: 'host', label: '主机', format: formatText },
 	{ key: 'first_seen', label: '首次发现时间', format: formatTimestampValue },
@@ -215,7 +254,29 @@ const EVIDENCE_FIELDS: readonly EvidenceFieldDef[] = [
 	{ key: 'window_secs', label: '统计窗口', format: formatSeconds },
 	{ key: 'sample_ports', label: '示例端口', format: (value) => formatList(value) },
 	{ key: 'sample_hosts', label: '示例主机', format: (value) => formatList(value) },
-	{ key: 'src_ip', label: '来源 IP', format: formatText }
+	{ key: 'src_ip', label: '来源 IP', format: formatText },
+	{ key: 'asn', label: 'ASN', format: formatPlainInteger },
+	{ key: 'org', label: '组织', format: formatText },
+	{ key: 'country', label: '国家/地区', format: formatText },
+	{ key: 'destinations', label: '目的地址数', format: formatCount },
+	{ key: 'sample_destinations', label: '示例目的地址', format: (value) => formatList(value) },
+	{ key: 'fingerprint_kind', label: '指纹类型', format: formatText },
+	{ key: 'fingerprint', label: '指纹', format: formatText },
+	{ key: 'ja3', label: 'JA3', format: formatText },
+	{ key: 'ja4', label: 'JA4', format: formatText },
+	{ key: 'sni', label: 'SNI', format: formatText },
+	{ key: 'subject', label: '证书主题', format: formatText },
+	{ key: 'issuer', label: '证书颁发者', format: formatText },
+	{ key: 'tls_version', label: 'TLS 版本', format: formatText },
+	{ key: 'not_before', label: '生效时间', format: formatTimestampValue },
+	{ key: 'not_after', label: '过期时间', format: formatTimestampValue },
+	{ key: 'validity_days', label: '证书有效期', format: formatValidityDays },
+	{ key: 'outbound_ratio', label: '出站占比', format: formatPercent },
+	{ key: 'packets_toserver', label: '上行包数', format: formatCount },
+	{ key: 'packets_toclient', label: '下行包数', format: formatCount },
+	{ key: 'app_proto', label: '应用协议', format: formatText },
+	{ key: 'flow_start', label: '流开始时间', format: formatTimestampValue },
+	{ key: 'flow_end', label: '流结束时间', format: formatTimestampValue }
 ];
 
 function resolveModelLabel(model: unknown, modelName: unknown): string {

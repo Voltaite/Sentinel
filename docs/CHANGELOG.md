@@ -2,6 +2,162 @@
 
 ## 未发布
 
+### 未知威胁基线检测（2026-12-25）
+
+**主要变化**
+
+- 行为检测引擎新增 5 个未知威胁基线模型与对应固定签名（行为检测签名由 6 个扩为
+  11 个，SID 9100001–9100011）：
+  - `new_domain` /「新增域名」/ SID 9100007 / `event_type = behavior_new_domain` /
+    签名「行为检测：新增域名」。
+  - `new_asn` /「新增 ASN」/ SID 9100008 / `event_type = behavior_new_asn` /
+    签名「行为检测：新增外联 ASN」。
+  - `new_fingerprint` /「新增指纹」/ SID 9100009 / `event_type =
+    behavior_new_fingerprint` / 签名「行为检测：新增 TLS 指纹」。
+  - `self_signed` /「自签证书」/ SID 9100010 / `event_type = behavior_self_signed` /
+    签名「行为检测：自签证书」。
+  - `exfil` /「异常外传」/ SID 9100011 / `event_type = behavior_exfil` /
+    签名「行为检测：长连接大流量外传」。
+  - 原有 4 类模型（beacon/dns_tunnel/mining/discovery_scan 下 new_host/new_service/
+    scan）语义与阈值不变，告警 `event_type` 仍为 `behavior`；行为告警共 6 种事件
+    类型（`behavior` + 5 个新值），`rule_source="behavior"`、`category="行为检测"`、
+    `action="allowed"`、`flow_id=0`，固定 SID 9100001–9100011。
+- 新增 9 项配置（`[behavior]`，共 27 项，全部需要重启，`hot=false`）：
+  - `new_domain_enabled`/`new_asn_enabled`/`new_fingerprint_enabled`/
+    `self_signed_enabled`/`exfil_enabled` 均默认 `true`；
+  - `exfil_min_duration_secs` 默认 `1800`（60..=86400）；
+  - `exfil_min_bytes` 默认 `104857600`（100 MiB，1048576..=10737418240）；
+  - `exfil_min_ratio` 默认 `0.8`（0.5..=1.0）；
+  - `baseline_seed_window_secs` 默认 `86400`（3600..=604800，且必须 >= `lookback_secs`）。
+- 状态与基线：复用 SQLite `behavior_seen`（新增 kind `domain`、`asn`、`fingerprint`），
+  不新增 SQLite/ClickHouse 迁移、表或物化视图（SQLite 9 个迁移/20 张业务表、
+  ClickHouse 3 个迁移/10 张表均不变）。`behavior_seen` 保留 180 天、冷却表保留
+  30 天，现有清理对全部 kind 生效。
+- 冷启动与检测：三个基线 kind 首次检测时用 `baseline_seed_window_secs`（默认
+  24h）窗口静默播种（不产生告警）；空结果不写基线、下一轮按 `interval_secs`
+  （默认 300s）继续尝试；之后每轮用 `lookback_secs`（默认 1h）检测未见过的键，
+  已见键刷新 `last_seen_at`，新键仅在告警成功投递后写入 seen。种子查询超时取
+  `query_timeout_ms * 3` 并封顶 60,000ms（默认 10s → 30s；SQL `max_execution_time`
+  按秒向上取整、客户端 `tokio` 按毫秒计时，非整秒时客户端略先超时，属安全方向），
+  其余查询仍用 `query_timeout_ms`；种子查询失败按模型独立记 warn，下一轮按
+  `interval_secs` 重试（无额外退避状态/无新表）；种子写入在单事务内按每批 150 行
+  多行 upsert（幂等，保留首次发现时间；同批重复 key 按首次 `first_seen_at`、最后
+  一次 `last_seen_at`/`observed_count` 合并，对齐旧逐条 upsert）。候选/查询有界：种子域名 20,000、ASN 目的 IP
+  5,000、指纹 5,000；检测域名 5,000、ASN 目的 IP 2,000、指纹 2,000、自签证书
+  分组 1,000、外传 100 条流；查询按连接数/查询数（外传按 `bytes_toserver`）
+  降序取 top-N，窗口候选超过上限时低频键可能漏检，种子被截断时未播种的旧键
+  之后可能被当作新键告警；每模型 finding 仍截断 100；单轮总告警上限沿用
+  `max_alerts_per_run=20`；冷却沿用 `cooldown_secs=6h`；单轮同
+  `(model, dedup_key)` 去重。
+- 边界与安全：自签查询 WHERE 要求 `subject`/`issuer` ≤512，超长 subject/issuer
+  行直接不进入自签候选（不参与自签判定，也不计入自签连接数）；新增指纹/自签查询
+  对 `sni` ≤255、`tls_version` ≤64、`ja3`/`ja4`/`fingerprint` ≤128 的超长值视为
+  缺失但连接计数保留；`normalize_new_domain` 拒绝控制字符、按字符数 ≤253；日志中
+  截断后的 key 做转义。`new_domain`/`new_asn`/`new_fingerprint`/`self_signed`
+  的 `hosts` 来自有界客户端采样（每组最多 64，多目的地合并取最大值），实际主机数
+  可能更多，是下界；状态层 >1000 键查询改为分块加载全部候选（不再截断）。
+- 过滤与触发规则：
+  - `new_domain`：仅内网源 DNS 查询；域名小写/去尾点/拒绝控制字符/按字符数
+    ≤253，排除空、单标签、`.arpa/.local/.lan/.internal/.home.arpa/.localhost/
+    .invalid/.test`、`localhost` 与 PTR 查询；证据
+    `domain/queries/hosts/sample_hosts/first_seen`。
+  - `new_asn`：内网源→外网目的 `flows`，排除周期基础流量噪声；按 `dest_ip` 聚合
+    后查离线 GeoIP ASN（未配置 GeoIP 或 `asn=0` 静默跳过，不告警）；同 ASN 多目的
+    地合并；key `asn:<n>`；证据 `asn/org/country/connections/hosts/destinations/
+    sample_hosts/sample_destinations/first_seen`。
+  - `new_fingerprint`：内网→外网 TLS；`ja4` 优先否则 `ja3`（`ja4:<hash>` /
+    `ja3:<hash>`，小写）；两者皆空跳过；证据 `fingerprint_kind/fingerprint/ja3/
+    ja4/sni/connections/hosts/destinations（总目的地址数）/sample_hosts/
+    sample_destinations（最多 3 个）/first_seen`，评分与摘要使用总目的地址数。
+  - `self_signed`：内网→外网 TLS，subject/issuer 非空，DN 归一化启发式比较（小写、
+    逗号拆分、压缩空白、去空项、排序；非密码学验证）；证据 `subject/issuer/sni/
+    fingerprint/tls_version/not_before/not_after/validity_days/connections/hosts/
+    sample_hosts/sample_destinations/first_seen`；dedup 指纹非空且 ≤128 字节时为
+    `cert:<fingerprint>`，指纹为空或超过 128 字节时回退 `cert:dn:<归一化 DN>`；
+    非基线直接检测；评分 72–84（严重级别 3）。
+  - `exfil`：内网源→外网目的 `flows`，排除周期基础流量噪声；三项同时满足：
+    `duration_secs >= exfil_min_duration_secs`、`bytes_toserver >= exfil_min_bytes`、
+    出站占比 `bytes_toserver/(bytes_toserver+bytes_toclient) >= exfil_min_ratio`；
+    `flow_start/flow_end` 有效且时长 >0；证据 `duration_secs/bytes_toserver/
+    bytes_toclient/outbound_ratio/packets_toserver/packets_toclient/proto/app_proto/
+    reasons`（含 `long_connection`、`large_outbound`）/`flow_start/flow_end`；
+    dedup 五元组 `"{src}>{dest}:{dest_port}/{proto}"`；非基线直接检测；评分 70–90。
+  - 原有告警证据/raw/32 KiB 降级/降噪/内网判断/查询超时沿用现有实现。
+- 前端：事件类型中文标签新增「新增域名」「新增 ASN」「新增指纹」「自签证书」
+  「异常外传」（`EVENT_TYPE_LABELS`），模型标签新增 5 个；行为证据区新增中文
+  标签（ASN、组织、国家/地区、目的地址数、示例目的地址、指纹类型、指纹、JA3、
+  JA4、SNI、证书主题、证书颁发者、TLS 版本、生效时间、过期时间、证书有效期
+  （N 天）、出站占比、上行包数、下行包数、应用协议、流开始时间、流结束时间），
+  `reasons` 翻译 `long_connection`→「长连接」、`large_outbound`→「大流量外传」；
+  设置页 9 个新字段带中文标签/说明，跨字段校验播种窗口 ≥ 回溯窗口；新事件类型在
+  仪表盘配色走现有 hash 回退（未改 10 色色板）。
+
+**涉及模块**
+
+- 后端：`crates/sentinel/src/behavior/{mod,models,queries,state}.rs`、
+  `crates/sentinel/src/config.rs`、`crates/sentinel/src/settings.rs`、
+  `crates/sentinel/src/api/settings.rs`、`crates/sentinel/src/labels.rs`、
+  `config/sentinel.example.toml`。
+- 前端：`web/src/lib/alerts/{behavior,format}.ts`、
+  `web/src/lib/settings/{labels,model}.ts`、`docs/openapi.json`、
+  `web/src/lib/api/schema.ts`。
+- 测试：`crates/sentinel/tests/{behavior_detection,settings_management,api_surface}.rs`、
+  `web/src/lib/alerts/{behavior,format}.test.ts`、
+  `web/src/lib/settings/{model,format}.test.ts`、
+  `web/e2e/specs/{behavior-detection,settings-form-layout}.spec.ts`。
+- 文档：`docs/USER.md`、`docs/ADMIN.md`、`docs/ARCHITECTURE.md`、`docs/PLAN.md`、
+  `docs/KNOWN_ISSUES.md`、`CONTEXT.md`、`web/README.md`。
+
+**测试与门禁**
+
+- `cargo test --workspace`：**980 passed / 0 failed / 41 ignored**；
+  `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`
+  通过。
+- `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test behavior_detection --
+  --ignored`：**8 passed**（原 6 + 新 2；隔离库，新增覆盖超长 SNI/tls_version、
+  >3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界）；状态层/模型单测覆盖
+  >1000 键分块查询不截断、种子批量写入幂等与同批重复 key 合并、seed_timeout
+  边界无 panic、超长指纹回退 DN、域名控制字符拒绝与日志 key 截断转义。
+- 前端：`pnpm -C web lint`、`pnpm -C web check`（0 errors / 0 warnings）通过；
+  Vitest **87 个测试文件 / 1081 个用例**全部通过；`bash scripts/openapi-check.sh`
+  通过（contract up to date）。
+- 最终全量门禁（隔离目录，flock 串行）：
+  - rust：fmt/clippy 通过；`cargo test --workspace` **980 passed / 0 failed / 41
+    ignored**。
+  - web：`pnpm -C web lint` 通过、`svelte-check` 0 errors / 0 warnings；Vitest
+    **87 个测试文件 / 1081 个用例**全部通过。
+  - openapi：`scripts/openapi-check.sh` 通过（contract up to date）；replay 通过
+    （`alerts=4 errors=3`）。
+  - clickhouse：`behavior_detection --ignored --test-threads=1` **8 passed / 0
+    failed**；`watchlist_clickhouse` ignored **3 passed**、`overview` ignored
+    **1 passed**；`clickhouse_migrate` 在默认并行下两次触发既有测试
+    `a_cancelled_migration_releases_the_lock` 的时序 flake（`a cancelled migration
+    left the lock stuck: Err(Elapsed(()))`；该文件本次未改，单用例复跑 4.46s 通过、
+    全文件 `--test-threads=1` **7 passed**）。
+  - e2e：全量 Playwright **29 个 spec 文件 / 140 个用例，140 passed / 0 failed**
+    （约 4.4 分钟，含新增 `behavior-detection.spec.ts` 4 个与
+    `settings-form-layout.spec.ts` 2 个）。
+  - embed：WebUI 构建、`cargo build --release -p sentinel` 与嵌入断言通过。
+  - 未运行：geoip（未提供 mmdb 环境变量，按 CI 默认 skip）；supply-chain 非默认
+    阶段未运行。
+- 文档表计数与迁移未变；没有新增依赖。
+
+**已知限制**
+
+- 冷启动种子窗口受原始表保留期（`flows` 14 天、`dns`/`tls` 90 天）与种子/检测
+  LIMIT 截断影响（种子/检测上限：域名 20,000/5,000、ASN 5,000/2,000、指纹
+  5,000/2,000、自签证书分组 1,000、外传 100 条流；按活跃度降序取 top-N），基线
+  可能不完整，旧值可能被当作新值；种子查询失败下一轮按 `interval_secs`（默认
+  300 秒）重试；`behavior_seen` 180 天淘汰后旧值可能再次告警；主机数 `hosts` 为
+  有界客户端采样下界。
+- 新增 ASN 依赖已配置的离线 GeoIP，未配置或未命中时静默跳过；自签证书仅做
+  subject/issuer 文本启发式比较，不验证证书链或签名，可能漏报/误判；异常外传
+  只针对已结束的流记录，无法发现进行中的长连接，且受 `flows` 14 天保留期限制。
+- 新事件类型在颜色映射走 hash 回退，可能与其他事件类型同色；全量 E2E/embed
+  已由最终门禁验证（29 个 spec / 140 passed，embed 通过）；geoip 未运行（无 mmdb
+  环境变量，按 CI 默认 skip），supply-chain 非默认阶段未运行。详见
+  `docs/KNOWN_ISSUES.md` §4.11。
+
 ### 追踪清单（2026-12-24）
 
 **主要变化**

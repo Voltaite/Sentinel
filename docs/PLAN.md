@@ -380,12 +380,18 @@ MITRE tactic 回退；带 `RemoteAccessTool` tag（大小写不敏感）的告�
 
 一条告警只落一个 `event_type`，保证统计占比相加为 100%。
 
-周期行为检测作为独立告警来源不改变上述归一化：告警固定 `event_type = behavior`
-（界面「行为检测」）、`rule_source = behavior`（界面「行为检测规则」）、
-`category = 行为检测`、`action = allowed`、`flow_id = 0`，签名 SID 为 9100001–9100006
-（周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机、内网新服务、端口/主机扫描）；
-评分映射 severity（≥85→2、≥70→3、其余→4）与 `confidence = score / 100`，原始证据
-位于 `raw.behavior`。配置节 `[behavior]` 默认关闭，全部字段修改需重启 `serve` 生效。
+周期行为检测作为独立告警来源不改变上述 11 种枚举归一化：原有四类模型告警固定
+`event_type = behavior`（界面「行为检测」），新增五个未知威胁基线模型分别使用
+`event_type = behavior_new_domain`（「新增域名」）、`behavior_new_asn`（「新增 ASN」）、
+`behavior_new_fingerprint`（「新增指纹」）、`behavior_self_signed`（「自签证书」）、
+`behavior_exfil`（「异常外传」），共 6 种行为事件类型（行为引擎直接写入的字符串，
+不扩展统一 11 个 EventType 枚举）；`rule_source = behavior`（界面「行为检测规则」）、
+`category = 行为检测`、`action = allowed`、`flow_id = 0`，固定签名 SID 为
+9100001–9100011（周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机、内网新服务、
+端口/主机扫描、新增域名、新增外联 ASN、新增 TLS 指纹、自签证书、长连接大流量外传，
+共 11 个签名）；评分映射 severity（≥85→2、≥70→3、其余→4）与 `confidence = score /
+100`，原始证据位于 `raw.behavior`。配置节 `[behavior]` 默认关闭（27 项配置），全部
+字段修改需重启 `serve` 生效。
 
 ### 6.3 规则管理
 
@@ -812,7 +818,7 @@ v1.0 只做 syslog。
 | 层 | 内容 |
 |---|---|
 | 单元测试 | Rust 解析、归一化、规则编译、资产匹配、配置校验、追踪清单校验/CSV-JSON 交换/导入计划与分块 SQL；前端工具函数（含追踪清单筛选/表单/错误映射/快捷链接） |
-| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送、行为检测四类模型（真实 ClickHouse ignored 用例覆盖契约/冷却/基线/字段边界）、被动发现只读聚合/画像与限制、追踪清单 CRUD/分组/导入导出/RBAC/审计 + 隔离 ClickHouse ignored 用例（`tests/watchlist.rs`、`tests/watchlist_clickhouse.rs` 覆盖降级、CIDR 过滤、match/hits 与性能边界） |
+| 集成测试 | EVE → ClickHouse、规则 reload、PCAP 提取、syslog 发送、行为检测模型（原有四类 + 新增五个未知威胁基线模型；真实 ClickHouse ignored 用例覆盖契约/冷却/基线/冷启动播种/种子超时与重试/超长字段/多目的地址/仅 JA3/GeoIP 缺失等边界，另有状态层 >1000 键分块查询、种子批量幂等与同批重复 key 合并、seed_timeout 边界无 panic、超长指纹回退 DN 等单测）、被动发现只读聚合/画像与限制、追踪清单 CRUD/分组/导入导出/RBAC/审计 + 隔离 ClickHouse ignored 用例（`tests/watchlist.rs`、`tests/watchlist_clickhouse.rs` 覆盖降级、CIDR 过滤、match/hits 与性能边界） |
 | 端到端 | 登录、告警查询、详情、triage、配置 apply、回滚、行为检测告警列表/证据区/设置页行为检测分组及截图、被动发现五类列表/主机画像抽屉/告警详情 IP 画像跳转、追踪清单（列表/筛选/新建/抽屉/导入导出/只读角色与 `alerts`/`flows` cidr 跳转） |
 | PCAP 回放 | 固定 fixture，验证告警、事件类型、PCAP 提取 |
 | 性能测试 | 300 Mbps 回放、1 小时稳定性、查询 P95 |
@@ -995,10 +1001,13 @@ CI 门禁：
 - 资产页：CRUD、IP/CIDR、分组、关键级别。
 - 传感器页：健康指标。
 - 设置页：采集、PCAP、ClickHouse、syslog、GeoIP、用户、审计。
-- 周期行为检测引擎（增量切片）：`[behavior]` 18 项配置默认关闭、重启生效；周期
-  信标/DNS 隧道/疑似挖矿/内网发现与扫描四类模型、SQLite 冷却与首轮基线、固定
-  SID 9100001–9100006 与 `flow_id=0`；设置页「行为检测」分组、告警详情「行为检测
-  证据」区（自动加载脱敏 raw 并格式化展示）。
+- 周期行为检测引擎（增量切片）：`[behavior]` 27 项配置默认关闭、重启生效；原有
+  周期信标/DNS 隧道/疑似挖矿/内网发现与扫描四类模型 + 新增五个未知威胁基线模型
+  （新增域名/新增 ASN/新增 TLS 指纹/自签证书/异常外传）、SQLite 冷却与首轮基线
+  （复用 `behavior_seen`，无新迁移/表；种子静默播种、失败按分析周期重试）、固定
+  SID 9100001–9100011（11 个签名、6 种行为事件类型）与 `flow_id=0`；设置页「行为
+  检测」分组 27 个字段、告警详情「行为检测证据」区（自动加载脱敏 raw 并格式化
+  展示，含新模型标签与中文证据字段）。
 - 配置版本、diff、apply、回滚、drift。
 - E2E 测试（含行为检测告警/证据/设置分组与受环境变量控制的截图用例）。
 
@@ -1312,6 +1321,8 @@ TTL ts + INTERVAL 90 DAY DELETE;
 | 其他 | 未匹配 |
 
 映射表存 SQLite `event_type_map`，支持 category、tag、MITRE tactic 三类匹配，按优先级取第一条。内置兼容匹配在 category → tag 之后、MITRE tactic 之前对 `ET REMOTE_ACCESS ` 签名前缀回退为「远程访问」；category 始终优先，tag 次之，前缀之后才是 MITRE tactic。
+
+行为检测引擎告警不经 `event_type_map` 与 `ET INFO` 归一化：原有四类模型与新增五个未知威胁基线模型直接写入 `behavior`、`behavior_new_domain`、`behavior_new_asn`、`behavior_new_fingerprint`、`behavior_self_signed`、`behavior_exfil` 六种 `event_type`（界面分别显示「行为检测」「新增域名」「新增 ASN」「新增指纹」「自签证书」「异常外传」），统计与图表按这些事件类型分别展示，颜色走 10 色色板的确定性 hash 回退。
 
 ---
 

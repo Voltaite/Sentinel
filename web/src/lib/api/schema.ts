@@ -4949,6 +4949,12 @@ export interface components {
              */
             auth_token_ttl_days: number | null;
             /**
+             * Format: int64
+             * @description `behavior.baseline_seed_window_secs`.
+             * @default null
+             */
+            behavior_baseline_seed_window_secs: number | null;
+            /**
              * @description `behavior.beacon_enabled`.
              * @default null
              */
@@ -4999,6 +5005,29 @@ export interface components {
              */
             behavior_enabled: boolean | null;
             /**
+             * @description `behavior.exfil_enabled`.
+             * @default null
+             */
+            behavior_exfil_enabled: boolean | null;
+            /**
+             * Format: int64
+             * @description `behavior.exfil_min_bytes`.
+             * @default null
+             */
+            behavior_exfil_min_bytes: number | null;
+            /**
+             * Format: int64
+             * @description `behavior.exfil_min_duration_secs`.
+             * @default null
+             */
+            behavior_exfil_min_duration_secs: number | null;
+            /**
+             * Format: double
+             * @description `behavior.exfil_min_ratio`.
+             * @default null
+             */
+            behavior_exfil_min_ratio: number | null;
+            /**
              * Format: int64
              * @description `behavior.interval_secs`.
              * @default null
@@ -5028,6 +5057,21 @@ export interface components {
              */
             behavior_mining_min_connections: number | null;
             /**
+             * @description `behavior.new_asn_enabled`.
+             * @default null
+             */
+            behavior_new_asn_enabled: boolean | null;
+            /**
+             * @description `behavior.new_domain_enabled`.
+             * @default null
+             */
+            behavior_new_domain_enabled: boolean | null;
+            /**
+             * @description `behavior.new_fingerprint_enabled`.
+             * @default null
+             */
+            behavior_new_fingerprint_enabled: boolean | null;
+            /**
              * Format: int64
              * @description `behavior.query_timeout_ms`.
              * @default null
@@ -5051,6 +5095,11 @@ export interface components {
              * @default null
              */
             behavior_scan_window_secs: number | null;
+            /**
+             * @description `behavior.self_signed_enabled`.
+             * @default null
+             */
+            behavior_self_signed_enabled: boolean | null;
             /**
              * @description Effective capture interface (`capture.interface`).
              * @default null
@@ -5380,6 +5429,11 @@ export interface components {
              * @description API token lifetime.
              */
             auth_token_ttl_days: number;
+            /**
+             * Format: int64
+             * @description Baseline warm-up window in seconds.
+             */
+            behavior_baseline_seed_window_secs: number;
             /** @description Beacon model switch. */
             behavior_beacon_enabled: boolean;
             /**
@@ -5413,6 +5467,23 @@ export interface components {
             behavior_dns_tunnel_min_queries: number;
             /** @description Whether periodic behavior detection is enabled. */
             behavior_enabled: boolean;
+            /** @description Long-lived large outbound exfiltration model switch. */
+            behavior_exfil_enabled: boolean;
+            /**
+             * Format: int64
+             * @description Minimum outbound bytes for exfiltration.
+             */
+            behavior_exfil_min_bytes: number;
+            /**
+             * Format: int64
+             * @description Minimum flow duration for exfiltration in seconds.
+             */
+            behavior_exfil_min_duration_secs: number;
+            /**
+             * Format: double
+             * @description Minimum outbound byte ratio for exfiltration.
+             */
+            behavior_exfil_min_ratio: number;
             /**
              * Format: int64
              * @description Behavior detection round interval in seconds.
@@ -5435,6 +5506,12 @@ export interface components {
              * @description Mining minimum connections.
              */
             behavior_mining_min_connections: number;
+            /** @description New-ASN baseline model switch. */
+            behavior_new_asn_enabled: boolean;
+            /** @description New-domain baseline model switch. */
+            behavior_new_domain_enabled: boolean;
+            /** @description New TLS fingerprint baseline model switch. */
+            behavior_new_fingerprint_enabled: boolean;
             /**
              * Format: int64
              * @description Per-query ClickHouse timeout for behavior detection.
@@ -5455,6 +5532,8 @@ export interface components {
              * @description Scan aggregation window in seconds.
              */
             behavior_scan_window_secs: number;
+            /** @description Self-signed certificate model switch. */
+            behavior_self_signed_enabled: boolean;
             /** @description Interface Suricata captures on. */
             capture_interface: string;
             /** @description Configured capture engine. */

@@ -525,6 +525,24 @@ pub const DEFAULT_BEHAVIOR_SCAN_MIN_PORTS: u32 = 15;
 pub const DEFAULT_BEHAVIOR_SCAN_MIN_HOSTS: u32 = 10;
 /// Scan aggregation window in seconds, within `lookback_secs`.
 pub const DEFAULT_BEHAVIOR_SCAN_WINDOW_SECS: u64 = 60;
+/// Enable the new-domain baseline model.
+pub const DEFAULT_BEHAVIOR_NEW_DOMAIN_ENABLED: bool = true;
+/// Enable the new-ASN baseline model.
+pub const DEFAULT_BEHAVIOR_NEW_ASN_ENABLED: bool = true;
+/// Enable the new TLS fingerprint baseline model.
+pub const DEFAULT_BEHAVIOR_NEW_FINGERPRINT_ENABLED: bool = true;
+/// Enable the self-signed certificate model.
+pub const DEFAULT_BEHAVIOR_SELF_SIGNED_ENABLED: bool = true;
+/// Enable the long-lived large outbound exfiltration model.
+pub const DEFAULT_BEHAVIOR_EXFIL_ENABLED: bool = true;
+/// Minimum flow duration for an exfiltration finding (seconds).
+pub const DEFAULT_BEHAVIOR_EXFIL_MIN_DURATION_SECS: u64 = 1_800;
+/// Minimum bytes sent by the internal source for an exfiltration finding.
+pub const DEFAULT_BEHAVIOR_EXFIL_MIN_BYTES: u64 = 104_857_600;
+/// Minimum outbound byte ratio for an exfiltration finding.
+pub const DEFAULT_BEHAVIOR_EXFIL_MIN_RATIO: f64 = 0.8;
+/// Baseline warm-up window used to seed seen keys (seconds).
+pub const DEFAULT_BEHAVIOR_BASELINE_SEED_WINDOW_SECS: u64 = 86_400;
 
 /// Root configuration document.
 ///
@@ -1466,6 +1484,26 @@ pub struct BehaviorConfig {
     pub scan_min_hosts: u32,
     /// Scan aggregation window in seconds (10..=3600, at most `lookback_secs`).
     pub scan_window_secs: u64,
+    /// Enable the new-domain baseline model.
+    pub new_domain_enabled: bool,
+    /// Enable the new-ASN baseline model.
+    pub new_asn_enabled: bool,
+    /// Enable the new TLS fingerprint baseline model.
+    pub new_fingerprint_enabled: bool,
+    /// Enable the self-signed certificate model.
+    pub self_signed_enabled: bool,
+    /// Enable the long-lived large outbound exfiltration model.
+    pub exfil_enabled: bool,
+    /// Minimum flow duration for an exfiltration finding (60..=86400 seconds).
+    pub exfil_min_duration_secs: u64,
+    /// Minimum source-to-destination bytes for an exfiltration finding
+    /// (1048576..=10737418240).
+    pub exfil_min_bytes: u64,
+    /// Minimum outbound byte ratio for an exfiltration finding (0.5..=1.0).
+    pub exfil_min_ratio: f64,
+    /// Baseline warm-up window used to seed seen keys (3600..=604800, at
+    /// least `lookback_secs`).
+    pub baseline_seed_window_secs: u64,
 }
 
 impl Default for BehaviorConfig {
@@ -1489,6 +1527,15 @@ impl Default for BehaviorConfig {
             scan_min_ports: DEFAULT_BEHAVIOR_SCAN_MIN_PORTS,
             scan_min_hosts: DEFAULT_BEHAVIOR_SCAN_MIN_HOSTS,
             scan_window_secs: DEFAULT_BEHAVIOR_SCAN_WINDOW_SECS,
+            new_domain_enabled: DEFAULT_BEHAVIOR_NEW_DOMAIN_ENABLED,
+            new_asn_enabled: DEFAULT_BEHAVIOR_NEW_ASN_ENABLED,
+            new_fingerprint_enabled: DEFAULT_BEHAVIOR_NEW_FINGERPRINT_ENABLED,
+            self_signed_enabled: DEFAULT_BEHAVIOR_SELF_SIGNED_ENABLED,
+            exfil_enabled: DEFAULT_BEHAVIOR_EXFIL_ENABLED,
+            exfil_min_duration_secs: DEFAULT_BEHAVIOR_EXFIL_MIN_DURATION_SECS,
+            exfil_min_bytes: DEFAULT_BEHAVIOR_EXFIL_MIN_BYTES,
+            exfil_min_ratio: DEFAULT_BEHAVIOR_EXFIL_MIN_RATIO,
+            baseline_seed_window_secs: DEFAULT_BEHAVIOR_BASELINE_SEED_WINDOW_SECS,
         }
     }
 }
@@ -2166,6 +2213,36 @@ impl Config {
                 self.behavior.scan_window_secs, self.behavior.lookback_secs
             ));
         }
+        if !(60..=86_400).contains(&self.behavior.exfil_min_duration_secs) {
+            problems.push(format!(
+                "behavior.exfil_min_duration_secs: {} must be between 60 and 86400",
+                self.behavior.exfil_min_duration_secs
+            ));
+        }
+        if !(1_048_576..=10_737_418_240).contains(&self.behavior.exfil_min_bytes) {
+            problems.push(format!(
+                "behavior.exfil_min_bytes: {} must be between 1048576 and 10737418240",
+                self.behavior.exfil_min_bytes
+            ));
+        }
+        if !(self.behavior.exfil_min_ratio >= 0.5 && self.behavior.exfil_min_ratio <= 1.0) {
+            problems.push(format!(
+                "behavior.exfil_min_ratio: {} must be between 0.5 and 1.0",
+                self.behavior.exfil_min_ratio
+            ));
+        }
+        if !(3_600..=604_800).contains(&self.behavior.baseline_seed_window_secs) {
+            problems.push(format!(
+                "behavior.baseline_seed_window_secs: {} must be between 3600 and 604800",
+                self.behavior.baseline_seed_window_secs
+            ));
+        }
+        if self.behavior.baseline_seed_window_secs < self.behavior.lookback_secs {
+            problems.push(format!(
+                "behavior.baseline_seed_window_secs: {} must be at least behavior.lookback_secs ({})",
+                self.behavior.baseline_seed_window_secs, self.behavior.lookback_secs
+            ));
+        }
 
         if self.ntp.servers.len() > MAX_NTP_SERVERS {
             problems.push(format!(
@@ -2472,6 +2549,15 @@ mod tests {
         assert_eq!(behavior.scan_min_ports, 15);
         assert_eq!(behavior.scan_min_hosts, 10);
         assert_eq!(behavior.scan_window_secs, 60);
+        assert!(behavior.new_domain_enabled);
+        assert!(behavior.new_asn_enabled);
+        assert!(behavior.new_fingerprint_enabled);
+        assert!(behavior.self_signed_enabled);
+        assert!(behavior.exfil_enabled);
+        assert_eq!(behavior.exfil_min_duration_secs, 1_800);
+        assert_eq!(behavior.exfil_min_bytes, 104_857_600);
+        assert!((behavior.exfil_min_ratio - 0.8).abs() < f64::EPSILON);
+        assert_eq!(behavior.baseline_seed_window_secs, 86_400);
 
         let config = Config::from_toml_str(
             "[behavior]\nenabled = true\ninterval_secs = 60\nlookback_secs = 600\n\
@@ -2510,6 +2596,15 @@ mod tests {
             "[behavior]\nscan_window_secs = 9\n",
             "[behavior]\nscan_window_secs = 3601\n",
             "[behavior]\nlookback_secs = 600\nscan_window_secs = 601\n",
+            "[behavior]\nexfil_min_duration_secs = 59\n",
+            "[behavior]\nexfil_min_duration_secs = 86401\n",
+            "[behavior]\nexfil_min_bytes = 1048575\n",
+            "[behavior]\nexfil_min_bytes = 10737418241\n",
+            "[behavior]\nexfil_min_ratio = 0.49\n",
+            "[behavior]\nexfil_min_ratio = 1.01\n",
+            "[behavior]\nbaseline_seed_window_secs = 3599\n",
+            "[behavior]\nbaseline_seed_window_secs = 604801\n",
+            "[behavior]\nlookback_secs = 7200\nbaseline_seed_window_secs = 3600\n",
         ] {
             let err = Config::from_toml_str(snippet).unwrap_err();
             assert!(err.to_string().contains("behavior."), "{snippet}: {err}");
