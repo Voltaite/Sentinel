@@ -817,7 +817,7 @@ export const SETTINGS_FIELDS = [
 		label: '收录解码层异常',
 		group: 'anomaly',
 		kind: 'boolean',
-		help: '收录报文解码层异常（如报文截断、首部错误），默认开启；修改后需重启 Sentinel 服务。'
+		help: '收录报文解码层异常（如报文截断、首部错误），默认关闭；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'anomaly_stream_enabled',
@@ -825,7 +825,7 @@ export const SETTINGS_FIELDS = [
 		label: '收录流层异常',
 		group: 'anomaly',
 		kind: 'boolean',
-		help: '收录流状态异常（如流重组与协议状态异常），默认开启；修改后需重启 Sentinel 服务。'
+		help: '收录流状态异常（如流重组与协议状态异常），默认关闭；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'anomaly_applayer_enabled',
@@ -842,7 +842,7 @@ export const SETTINGS_FIELDS = [
 		group: 'anomaly',
 		kind: 'list',
 		placeholder: '留空表示不过滤；多个事件名用逗号或空格分隔',
-		help: '按事件标识忽略指定异常，留空表示不过滤；最多 256 项，单项不超过 128 个字符；修改后需重启 Sentinel 服务。'
+		help: '按事件标识忽略指定异常（匹配前 trim，ASCII 大小写不敏感，点与下划线归一化，applayer 前缀不会省略）；默认忽略 4 类高噪声应用层解析事件（带与不带前缀共 8 项）；留空表示不过滤；最多 256 项，单项不超过 128 个字符；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'anomaly_dedupe_window_secs',
@@ -862,7 +862,7 @@ export const SETTINGS_FIELDS = [
 		kind: 'number',
 		min: 0,
 		max: 100_000,
-		help: '每分钟最多入库的协议异常告警条数，默认 60；填 0 表示不限制；修改后需重启 Sentinel 服务。'
+		help: '每分钟最多入库的协议异常告警条数，默认 20；填 0 表示不限制；修改后需重启 Sentinel 服务。'
 	},
 
 	// --- rules ---

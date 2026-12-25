@@ -173,7 +173,8 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 
 1. **编辑与暂存**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
    GeoIP / 行为检测 / 协议异常 / 规则调度 / 认证安全”分组修改可编辑字段（行为检测分组含
-   27 个字段，默认关闭，见 §2.8；协议异常分组含 7 个字段，默认开启，见 §2.11；
+   27 个字段，默认关闭，见 §2.8；协议异常分组含 7 个字段，默认仅启用应用层
+   （decode/stream 默认关闭），见 §2.11；
    NTP 字段为 `ntp_enabled`/`ntp_servers`，位于
    设置页“时间同步”标签页，可查看主机状态并显式下发，见 §2.7）；修改即时加入
    仅浏览器内存的待保存队列（不持久化、不立即发写请求），
@@ -1061,12 +1062,76 @@ SQLite 迁移；过滤、去重与限速状态保存在进程内存。修改配�
 | 配置键 | 默认 | 校验范围/说明 |
 |---|---|---|
 | `enabled` | `true` | 总开关；`false` 时所有 anomaly 事件计为过滤 |
-| `decode_enabled` | `true` | 收录 `decode` 层异常（如畸形报文、首部错误） |
-| `stream_enabled` | `true` | 收录 `stream` 层异常（如流重组与协议状态异常） |
-| `applayer_enabled` | `true` | 收录 `applayer` 层异常（协议识别/解析失败等） |
-| `ignore_events` | `[]` | 按 `anomaly.event` 忽略；最多 256 项，每项 trim 后 1..=128 字符且不含控制字符；大小写不敏感，原始名或归一化名任一匹配（兼容旧大写名与 8.0 点分小写名） |
+| `decode_enabled` | `false` | 收录 `decode` 层异常（如畸形报文、首部错误）；默认关闭 |
+| `stream_enabled` | `false` | 收录 `stream` 层异常（如流重组与协议状态异常）；默认关闭 |
+| `applayer_enabled` | `true` | 收录 `applayer` 层异常（协议识别/解析失败等）；默认开启 |
+| `ignore_events` | 8 项（清单见下） | 按 `anomaly.event` 忽略；最多 256 项，每项 trim 后 1..=128 字符且不含控制字符；大小写不敏感，原始名或归一化名任一匹配（兼容旧大写名与 8.0 点分小写名） |
 | `dedupe_window_secs` | `300` | 0..=86400；同一异常在固定窗口内只入库一次，`0` 关闭去重 |
-| `max_alerts_per_minute` | `60` | 0..=100000；60 秒固定窗口内的入库上限，`0` 表示不限制 |
+| `max_alerts_per_minute` | `20` | 0..=100000；60 秒固定窗口内的入库上限，`0` 表示不限制 |
+
+默认 `ignore_events` 覆盖真实流量已证实高噪声低价值的 4 类应用层解析事件，带与
+不带 `APPLAYER_` 前缀各列一条，共 8 项：
+
+```toml
+ignore_events = [
+  "APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+  "DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+  "RESPONSE_HEADER_REPETITION",
+  "APPLAYER_RESPONSE_HEADER_REPETITION",
+  "WRONG_DIRECTION_FIRST_DATA",
+  "APPLAYER_WRONG_DIRECTION_FIRST_DATA",
+  "UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+  "APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+]
+```
+
+忽略列表匹配规则：
+
+- 只匹配 EVE `anomaly.event`；只有 `code`、没有 `event` 的 unknown 事件无法忽略。
+- 配置项与事件名都先 trim、ASCII 大小写不敏感，再按归一化 key 比较：`decoder.`
+  前缀去掉、`stream.` 归一化为 `STREAM_`、其它 `.` 换成 `_` 并大写；`applayer.`
+  前缀**不会**去掉。因此 `applayer.foo` ≡ `APPLAYER.FOO` ≡ `applayer_foo`，但
+  ≠ `foo`/`FOO`；`FOO` ≡ `foo`。44.160 实测 raw `anomaly.event` 名为大写带
+  `APPLAYER_` 前缀的原名，当前现场直接命中带前缀条目；默认同时保留不带前缀写法
+  用于兼容旧写法/其它形式，带与不带前缀互不等价，需要按现场格式分别列出。
+- 匹配在去重与限速之前：被忽略事件不占每分钟额度、不落库，仅计入
+  `anomaly_filtered_total`。
+- 默认 8 项只忽略 Top 4 高噪声低价值的应用层解析/一致性事件；`INVALID_GAP`、
+  `APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS`（双向协议不匹配）、
+  `APPLAYER_PROTO_DETECTION_FAILED`、`APPLAYER_UNEXPECTED_PROTOCOL`、
+  `APPLAYER_NO_TLS_AFTER_STARTTLS` 等解析错误/协议不一致类保留可见
+  （`INVALID_GAP` 不在 87 条已知映射表内，走兜底签名，默认 ignore 不命中它）。
+
+默认值选择依据（Sentinel 44.160 真实镜像流量启用 #47 后的观察与 applied v7 实测）：
+
+- **仅 applayer**：8 分钟内 `max_alerts_per_minute=60` 被 480 条全部 applayer 告警
+  打满，其中 Top 子类型 `APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION` 273 条、
+  `RESPONSE_HEADER_REPETITION` 58 条、`WRONG_DIRECTION_FIRST_DATA` 54 条、
+  `UNABLE_TO_MATCH_RESPONSE_TO_REQUEST` 41 条（Top 4 共 426 条）；decode/stream
+  已关闭时其事件计入 `anomaly_filtered_total`（同一现场约 12.3 万条）。默认只收
+  applayer 以降低噪声与入库体积；需要时可在 `[anomaly]` 或设置页打开
+  `decode_enabled`/`stream_enabled`。
+- **默认忽略 Top 4**：上述 4 类为高频低价值应用层解析事件，默认同时忽略带/不带
+  `APPLAYER_` 前缀的写法（8 项）；不带前缀条目用于兼容旧写法/其它形式，当前现场
+  raw 直接命中带前缀条目。
+- **现场调优实测（applied v7）**：44.160 实际 raw `anomaly.event` 名为大写带
+  `APPLAYER_` 前缀的原名；只忽略
+  `APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION` 与
+  `APPLAYER_WRONG_DIRECTION_FIRST_DATA` 两项、`max_alerts_per_minute=15`、
+  decode/stream=false 后，protocol_anomaly 从 60 条/分钟降到约 14 条/分钟；8 分钟
+  窗口残余 proto_parser 类仍有 `RESPONSE_HEADER_REPETITION` 32 条、
+  `UNABLE_TO_MATCH_RESPONSE_TO_REQUEST` 31 条、`INVALID_GAP` 16 条等，因此默认
+  同时忽略 Top 4 的带/不带前缀写法。默认 8 项忽略 Top 4 后，残余约为原始非
+  Top 4 的 54 条/8 分钟（约 6.7 条/分钟，含 `INVALID_GAP` 等，经 300 秒去重后
+  更低）。
+- **每分钟上限 20**：上述残余约 6.7 条/分钟，`20` 给真实异常留约 3 倍余量，
+  同时把最坏上限从 86,400 条/天降到 28,800 条/天；`15` 为更保守的现场调优值
+  （部署 applied v7 实测值）。
+- **去重窗口维持 300 秒**：去重 key 已含 flow/五元组/事件身份；现场刷屏主要是
+  子类型种类多而非同键 5–10 分钟重复，延长窗口收益小，且在无五元组时可能压掉
+  不同主机的同事件告警。
+- 默认值只影响缺省/未覆盖配置；已有 `sentinel.toml` 中的显式值（serde 逐字段
+  default）保持不变。`KNOWN_EVENTS` 87 条映射表本次未改。
 
 - `config check`、`serve` 启动与设置页 `PATCH /api/v1/settings` 共用同一校验；越界、
   空忽略项、超长/含控制字符或超过 256 项的忽略列表均拒绝，设置页错误回填到对应
@@ -1153,11 +1218,16 @@ SQLite 迁移；过滤、去重与限速状态保存在进程内存。修改配�
   `anomaly_pressure_dropped_total`，不阻塞规则告警（规则告警仍阻塞发送、不丢）。
   超过上限的异常事件只丢弃并计数，不合并计数。
 - 不做新聚合表/物化视图；被去重/限速/忽略的事件不在告警表留行。体积估算（依赖
-  实际流量，非实测承诺）：默认 `60` 条/分钟最坏为 86,400 条/天；按平均 `raw`
-  约 0.4–0.8 KB 估算约 35–70 MB/天未压缩，ClickHouse 压缩后通常数 MB–十余 MB/天，
-  180 天 TTL 最坏约 1–3 GB 量级；正常小网络在每流 300 秒去重后通常远低于上限。
-  调优可降低 `max_alerts_per_minute`、把高频事件加入 `ignore_events`、或在
-  `[anomaly]`/Suricata 模板关闭 `decode`/`stream` 类型。
+  实际流量，非实测承诺）：默认 `20` 条/分钟最坏为 28,800 条/天（原 `60` 为
+  86,400 条/天）；按平均 `raw` 约 0.4–0.8 KB 估算约 11–23 MB/天未压缩，
+  ClickHouse 压缩后通常约 1–5 MB/天，180 天 TTL 最坏约 0.3–1 GB 量级；默认 8 项
+  忽略 Top 4 后，残余约为原始非 Top 4 的 54 条/8 分钟（约 6.7 条/分钟，含
+  `INVALID_GAP` 等，经 300 秒去重后更低）；默认上限 20 留约 3 倍余量，`15` 为
+  更保守的现场调优值（applied v7 实测只忽略 2 项 + 上限 15 时仍约 14 条/分钟）。
+  调优可
+  继续降低 `max_alerts_per_minute`、把新出现的高频事件加入 `ignore_events`、在
+  `[anomaly]` 关闭 `decode`/`stream`，或在 Suricata 模板 `anomaly.types` 直接
+  关闭对应类型（减少 Suricata 写 EVE 的带宽）。
 - `GET /api/v1/sensor` 的 `ingest` 块新增 5 个计数：`anomaly_alerts_total`（通过
   gate 并交给入队流程的协议异常告警数，含随后因队列满丢弃的）、
   `anomaly_filtered_total`（总开关关闭、类型开关或忽略列表过滤）、
@@ -1168,9 +1238,9 @@ SQLite 迁移；过滤、去重与限速状态保存在进程内存。修改配�
 Replay 行为差异：
 
 - `sentinel pcap replay`（EVE / Suricata 模式）把 anomaly 事件按同一映射写入
-  `alerts`，但不套实时 `[anomaly]` 开关、忽略列表、去重或限速，保留输入中的全部
+  `alerts`，但不套实时 `[anomaly]` 开关/默认忽略列表/去重/限速，保留输入中的全部
   anomaly；`--mode suricata` 使用的内嵌配置
-  `crates/sentinel/assets/replay.yaml` 也已显式开启 `anomaly` 的 `decode`/
+  `crates/sentinel/assets/replay.yaml` 仍显式开启 `anomaly` 的 `decode`/
   `stream`/`applayer` 三类（与在线模板一致），EVE 与 Suricata 两种模式都会入库
   anomaly。摘要行新增 `anomaly=<n>` 字段，`skipped` 只统计 `stats` 与 `unknown`
   （anomaly 不再计入 `skipped`；`alerts=` 仍只计 `alert` 事件数）；`--dry-run` 同样
@@ -1184,7 +1254,13 @@ Suricata 8 EVE 配置要求与模板同步：
   只写裸 `- anomaly` 不会输出 decode/stream 异常。仓库两个模板
   `deploy/suricata/suricata-af-packet.yaml.tmpl` 与
   `suricata-af-xdp.yaml.tmpl` 已改为显式 `enabled: yes` + `types: decode/stream/
-  applayer: yes`（说明见 `deploy/suricata/README.md`）。
+  applayer: yes`（说明见 `deploy/suricata/README.md`）；本次默认收紧不改模板本体
+  与 `replay.yaml`，模板仍显式输出三类。
+- Sentinel 侧默认只接收 `applayer`（`decode_enabled`/`stream_enabled` 默认关闭）：
+  模板输出的 decode/stream 异常会被 `AnomalyGate` 过滤并计入
+  `anomaly_filtered_total`。若需要接收，在 `[anomaly]` 或设置页打开对应开关并
+  重启 `sentinel serve`；若想减少 Suricata 写 EVE 的带宽开销，是否把模板中对应
+  类型改为 `no` 由现场决定。
 - 确认主机生效配置：`suricata --dump-config` 查看 `anomaly`/EVE 输出段是否包含
   三类 `types` 都为 `yes`；需要减少 Suricata 输出时在模板 `anomaly.types` 把对应
   类型改为 `no` 后重新 `sentinel capture render` 并重启采集服务（仅控制是否写

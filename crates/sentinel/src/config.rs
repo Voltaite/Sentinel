@@ -555,16 +555,33 @@ pub const DEFAULT_BEHAVIOR_EXFIL_MIN_RATIO: f64 = 0.8;
 pub const DEFAULT_BEHAVIOR_BASELINE_SEED_WINDOW_SECS: u64 = 86_400;
 /// Suricata protocol anomaly alerts are ingested by default.
 pub const DEFAULT_ANOMALY_ENABLED: bool = true;
-/// Accept Suricata `decode` anomaly events by default.
-pub const DEFAULT_ANOMALY_DECODE_ENABLED: bool = true;
-/// Accept Suricata `stream` anomaly events by default.
-pub const DEFAULT_ANOMALY_STREAM_ENABLED: bool = true;
+/// Suricata `decode` anomaly events are dropped by default.
+pub const DEFAULT_ANOMALY_DECODE_ENABLED: bool = false;
+/// Suricata `stream` anomaly events are dropped by default.
+pub const DEFAULT_ANOMALY_STREAM_ENABLED: bool = false;
 /// Accept Suricata `applayer` anomaly events by default.
 pub const DEFAULT_ANOMALY_APPLAYER_ENABLED: bool = true;
+/// Default `anomaly.event` names ignored by ingest.
+///
+/// These are the high-noise, low-value app-layer events observed in
+/// production traffic. Matching trims, lower-cases ASCII and normalises dots
+/// to underscores (dropping `decoder.` and prefixing `STREAM_` for `stream.`)
+/// but does **not** drop `applayer.`, so the prefixed and unprefixed spellings
+/// are distinct keys and both are listed.
+pub const DEFAULT_ANOMALY_IGNORE_EVENTS: [&str; 8] = [
+    "APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+    "DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+    "RESPONSE_HEADER_REPETITION",
+    "APPLAYER_RESPONSE_HEADER_REPETITION",
+    "WRONG_DIRECTION_FIRST_DATA",
+    "APPLAYER_WRONG_DIRECTION_FIRST_DATA",
+    "UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+    "APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+];
 /// Default deduplication window for anomaly alerts, in seconds.
 pub const DEFAULT_ANOMALY_DEDUPE_WINDOW_SECS: u64 = 300;
 /// Default per-minute cap on anomaly alerts; `0` disables the cap.
-pub const DEFAULT_ANOMALY_MAX_ALERTS_PER_MINUTE: u32 = 60;
+pub const DEFAULT_ANOMALY_MAX_ALERTS_PER_MINUTE: u32 = 20;
 /// Upper bound for `anomaly.dedupe_window_secs`.
 pub const MAX_ANOMALY_DEDUPE_WINDOW_SECS: u64 = 86_400;
 /// Upper bound for `anomaly.max_alerts_per_minute`.
@@ -1591,8 +1608,8 @@ pub struct AnomalyConfig {
     pub stream_enabled: bool,
     /// Accept `applayer` anomaly events.
     pub applayer_enabled: bool,
-    /// `anomaly.event` values to ignore (trimmed, case-insensitive matching
-    /// is performed by the ingest side).
+    /// `anomaly.event` values to ignore (trimmed, ASCII case-insensitive and
+    /// dot/underscore-normalised matching is performed by the ingest side).
     pub ignore_events: Vec<String>,
     /// Deduplication window in seconds; `0` disables deduplication (0..=86400).
     pub dedupe_window_secs: u64,
@@ -1607,7 +1624,10 @@ impl Default for AnomalyConfig {
             decode_enabled: DEFAULT_ANOMALY_DECODE_ENABLED,
             stream_enabled: DEFAULT_ANOMALY_STREAM_ENABLED,
             applayer_enabled: DEFAULT_ANOMALY_APPLAYER_ENABLED,
-            ignore_events: Vec::new(),
+            ignore_events: DEFAULT_ANOMALY_IGNORE_EVENTS
+                .iter()
+                .map(|event| (*event).to_owned())
+                .collect(),
             dedupe_window_secs: DEFAULT_ANOMALY_DEDUPE_WINDOW_SECS,
             max_alerts_per_minute: DEFAULT_ANOMALY_MAX_ALERTS_PER_MINUTE,
         }
@@ -2785,13 +2805,21 @@ mod tests {
     fn anomaly_defaults_validation_and_roundtrip() {
         let anomaly = Config::default().anomaly;
         assert!(anomaly.enabled);
-        assert!(anomaly.decode_enabled);
-        assert!(anomaly.stream_enabled);
+        assert!(!anomaly.decode_enabled);
+        assert!(!anomaly.stream_enabled);
         assert!(anomaly.applayer_enabled);
-        assert!(anomaly.ignore_events.is_empty());
+        let expected_ignore: Vec<String> = DEFAULT_ANOMALY_IGNORE_EVENTS
+            .iter()
+            .map(|event| (*event).to_owned())
+            .collect();
+        assert_eq!(anomaly.ignore_events, expected_ignore);
+        assert_eq!(anomaly.ignore_events.len(), 8);
         assert_eq!(anomaly.dedupe_window_secs, 300);
-        assert_eq!(anomaly.max_alerts_per_minute, 60);
+        assert_eq!(anomaly.max_alerts_per_minute, 20);
         assert_eq!(anomaly, AnomalyConfig::default());
+        Config::default()
+            .validate()
+            .expect("defaults with the ignore list must validate");
 
         let config = Config::from_toml_str(
             "[anomaly]\nenabled = false\ndecode_enabled = false\n\

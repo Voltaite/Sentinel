@@ -146,7 +146,9 @@ EVE 类型包含 `alert/flow/http/dns/tls/anomaly/stats`。Suricata 8 的 EVE
 
 如果现场不想接收某一类异常，可在这里把对应类型改为 `no`（或去掉该类型）；这
 决定 Suricata 是否写 EVE。Sentinel 侧的接收开关、忽略列表与去重/限流在
-`[anomaly]` 配置里（默认全开，修改需重启 `serve`）。
+`[anomaly]` 配置里：默认仅接收 `applayer`（`decode`/`stream` 开关默认关闭，模板
+仍显式输出三类，被过滤的事件计入 `anomaly_filtered_total`），默认忽略 8 项高噪声
+应用层事件，每分钟上限默认 20 条；修改需重启 `serve`。
 
 Suricata 8 裸 `- tls`
 本来就会输出基础证书字段（`subject`/`issuerdn`/`subjectaltname`，无证书流为

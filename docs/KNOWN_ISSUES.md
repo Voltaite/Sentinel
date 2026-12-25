@@ -1235,8 +1235,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 4.14 协议异常接入（Suricata anomaly）限制（限制）
 
 - **现状**：`EventType`/`rule_source` 新增 `protocol_anomaly`，Suricata EVE
-  `anomaly` 事件经 consumer 的 `AnomalyGate`（`[anomaly]` 7 项默认开启，需重启生效）
-  过滤/去重/限速后映射为 `alerts` 告警（固定 SID 9200001–9200099、87 条已知事件
+  `anomaly` 事件经 consumer 的 `AnomalyGate`（`[anomaly]` 7 项，默认仅启用
+  `applayer`、`decode`/`stream` 默认关闭、默认忽略 8 项高噪声应用层事件、
+  去重 300 秒、每分钟上限 20 条，需重启生效）过滤/去重/限速后映射为 `alerts`
+  告警（固定 SID 9200001–9200099、87 条已知事件
   中文映射 + 4 个兜底 SID、severity 仅 3/4、`raw` 保留原始 EVE 整行）；replay
   （含 `--mode suricata` 内嵌 `replay.yaml` 显式开启 decode/stream/applayer
   anomaly）也把 anomaly 写入 `alerts`（不套实时 gate），前端抽屉展示「协议异常
@@ -1251,8 +1253,38 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     IP 的 `flow_id=0` 行为告警仍可同源/同目的关联）；仍参与列表、事件类型/严重
     级别等筛选、分组（空 `proto` 组可展开、分页与整组处置）、处置、导出与抑制。
     API 既有筛选字段仍接受 `::`、`0.0.0.0`、端口 0 等值，界面通常无需使用。
+  - **真实流量噪声与默认收紧**：Sentinel 44.160 启用 #47 后 8 分钟 480 条全部
+    applayer 告警打满原 `max_alerts_per_minute=60`，Top 子类型
+    `APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION` 273 条、
+    `RESPONSE_HEADER_REPETITION` 58 条、`WRONG_DIRECTION_FIRST_DATA` 54 条、
+    `UNABLE_TO_MATCH_RESPONSE_TO_REQUEST` 41 条（Top 4 共 426/480）；decode/stream
+    关闭时约 12.3 万条计入 `anomaly_filtered_total`。44.160 实际 raw
+    `anomaly.event` 名为大写带 `APPLAYER_` 前缀的原名；applied v7 配置只忽略
+    `APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION` 与
+    `APPLAYER_WRONG_DIRECTION_FIRST_DATA` 两项、`max_alerts_per_minute=15`、
+    decode/stream=false 后，protocol_anomaly 从 60 条/分钟降到约 14 条/分钟，8 分钟
+    窗口残余 proto_parser 类仍有 `RESPONSE_HEADER_REPETITION` 32 条、
+    `UNABLE_TO_MATCH_RESPONSE_TO_REQUEST` 31 条、`INVALID_GAP` 16 条等。默认因此
+    收紧为只收 applayer、忽略 Top 4 的带/不带 `APPLAYER_` 前缀写法（共 8 项，
+    不带前缀条目为兼容旧写法/其它形式保留，当前现场 raw 直接命中带前缀条目；按
+    EVE `anomaly.event` trim + ASCII 大小写不敏感 + 点/下划线归一化匹配，`applayer.`
+    前缀不去掉，带与不带前缀互不等价；仅有 `code` 无 `event` 的 unknown 无法忽略）、
+    `max_alerts_per_minute=20`（默认 8 项忽略 Top 4 后，残余约为原始非 Top 4 的
+    54 条/8 分钟，即约 6.7 条/分钟，含 `INVALID_GAP` 等，经 300 秒去重后更低；
+    留约 3 倍余量；`15` 可作为更保守的现场调优值，即部署 applied v7 实测值）；
+    `dedupe_window_secs` 维持 300（key 已含 flow/五元组/事件，刷屏主因是子类型多
+    而非同键重复，延长窗口收益小且无五元组时可能压掉不同主机同事件）。默认 8 项
+    只忽略 Top 4 高噪声低价值的应用层解析/一致性事件；`INVALID_GAP`、
+    `APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS`（双向协议不匹配）、
+    `APPLAYER_PROTO_DETECTION_FAILED`、`APPLAYER_UNEXPECTED_PROTOCOL`、
+    `APPLAYER_NO_TLS_AFTER_STARTTLS` 等解析错误/协议不一致类保留可见
+    （`INVALID_GAP` 不在 87 条已知映射表内，走兜底签名，默认 ignore 不命中它）。
+    忽略在去重/限速之前，被忽略事件不占额度、不落库，仅计入
+    `anomaly_filtered_total`；`unknown` 类型不受三个类型开关过滤，仍按兜底
+    SID 9200094 落库。默认只影响缺省/未覆盖配置，已有 `sentinel.toml` 显式值不变；
+    `KNOWN_EVENTS` 87 条未改。
   - **去重/限速状态在内存**：固定窗口去重（默认 300s，0 关闭）与 60 秒固定窗口
-    限速（默认 60 条/分钟，0 不限）的状态只存在进程内，`serve` 重启后清空、多实例
+    限速（默认 20 条/分钟，0 不限）的状态只存在进程内，`serve` 重启后清空、多实例
     之间不共享；去重表上限 50,000 条（过期清理 + 最旧淘汰），极端流量下新事件可能
     提前淘汰旧键；窗口是固定窗口而非滑动窗口，窗口重置时可能出现短时突发。被限速
     事件不写去重表；超过上限/被去重/被过滤的事件直接丢弃，不做合并计数（只在
@@ -1273,19 +1305,26 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     会落入兜底 SID（9200091–9200094），需要更新 `crates/sentinel/src/anomaly.rs`
     的映射表才能得到精确中文签名；签名 id 变化可能影响依赖固定 SID 的告警筛选/
     抑制规则。
-  - **体积最坏估算与告警列表压力**：默认限速 60 条/分钟最坏为 86,400 条/天（按平均
-    `raw` 约 0.4–0.8 KB 估算约 35–70 MB/天未压缩；ClickHouse 压缩后通常数 MB–十余
-    MB/天，180 天 TTL 最坏约 1–3 GB 量级；均为估算，实际取决于流量与事件分布）。
-    正常小网络在 300 秒去重后通常远低于上限，但高噪声/畸形流量下最坏情况仍可能
-    产生大量告警行并影响告警列表、分组与查询；可调低 `max_alerts_per_minute`、在
-    `ignore_events` 中忽略高频事件，或在 `[anomaly]` 与 Suricata 模板关闭
-    `decode`/`stream` 类型。
+  - **体积最坏估算与告警列表压力**：默认限速 20 条/分钟最坏为 28,800 条/天（原
+    60 条/分钟为 86,400 条/天；按平均 `raw` 约 0.4–0.8 KB 估算约 11–23 MB/天未
+    压缩；ClickHouse 压缩后通常约 1–5 MB/天，180 天 TTL 最坏约 0.3–1 GB 量级；
+    均为估算，实际取决于流量与事件分布）。默认 8 项忽略 Top 4 后，残余约为
+    原始非 Top 4 的 54 条/8 分钟（约 6.7 条/分钟，含 `INVALID_GAP` 等，经 300 秒
+    去重后更低）；默认上限 20 留约 3 倍余量，`15` 为更保守的现场调优值（applied
+    v7 实测只忽略 2 项 + 上限 15 时仍约 14 条/分钟），但高噪声/畸形流量下最坏
+    情况仍可能产生大量告警行并影响告警列表、分组与查询；可继续调低
+    `max_alerts_per_minute`、在 `ignore_events` 中忽略高频事件，或在 `[anomaly]`
+    与 Suricata 模板关闭 `decode`/`stream` 类型。
   - **Suricata 8 模板与生产同步**：Suricata 8 的 EVE `anomaly` 默认只启用
-    `applayer`；仓库两个模板已显式开启 `decode`/`stream`/`applayer`，但本切片未改
-    生产主机配置。部署时需按模板重新渲染主机配置（`sentinel capture render`）或
-    核对 `suricata --dump-config` 的 `anomaly.types`；未同步前主机只会上报
+    `applayer`；仓库两个模板仍显式开启 `decode`/`stream`/`applayer`（本次默认收紧
+    不改模板与 `replay.yaml`），但本切片未改生产主机配置。Sentinel 侧默认只收
+    `applayer`，模板输出的 decode/stream 异常会被 gate 过滤并计入
+    `anomaly_filtered_total`；要接收需打开 `[anomaly]` 对应开关并重启
+    `serve`。部署时需按模板重新渲染主机配置（`sentinel capture render`）或核对
+    `suricata --dump-config` 的 `anomaly.types`；未同步前主机只会上报
     `applayer` 异常，decode/stream 告警不会出现。模板把某类型设为 `no` 后
-    Suricata 不再写该类型 EVE；Sentinel 侧 `[anomaly]` 开关只过滤已收到的事件。
+    Suricata 不再写该类型 EVE，可用于减少输出带宽（是否改模板由现场决定）；
+    Sentinel 侧 `[anomaly]` 开关只过滤已收到的事件。
   - **证据展示截断与缺失默认值**：抽屉「协议异常证据」中异常类型缺失显示「未知」、
     事件标识缺失显示「—」，触发层级/应用协议/错误码/描述缺失时省略；触发层级/
     事件标识/应用协议/描述超过 256 字符会截断并加「…」（错误码不截断，完整内容在
@@ -1304,7 +1343,20 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `ignore_events`，或在 `[anomaly]`/模板关闭不需要的层；用 `/api/v1/sensor` 的
   5 个 `anomaly_*` 计数观察过滤/去重/限速/丢弃分布；需关联五元组时使用带五元组的
   应用层异常或其他事件表；升级 Suricata 后核对 `suricata --dump-config` 的
-  `anomaly.types` 并安排模板重新渲染；高噪声环境先小范围观察再开启全层。
+  `anomaly.types` 并安排模板重新渲染；高噪声环境先小范围观察再开启全层；升级
+  本默认收紧版本后如仍需原行为，应在 `sentinel.toml` 的 `[anomaly]` 显式写回
+  `decode_enabled = true`、`stream_enabled = true`、`ignore_events = []`、
+  `max_alerts_per_minute = 60`（逐字段覆盖默认值）。
+- **测试基线说明（2026-12-25 默认值收紧切片，本机实测；rebase 到 `origin/main`
+  合入 #49 规则重载超时后）**：`cargo fmt --all --
+  --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test --workspace` **1041 passed / 0 failed / 45 ignored**（34 个测试二进制
+  + 2 个 doc-tests 共 36 个 `test result` 行；sentinel lib 769 passed / 3 ignored，
+  含 #49 的 13 个新测试与本切片新增 3 个 anomaly gate 默认值单测）；web `pnpm -C web lint`、`svelte-kit
+  sync`、`svelte-check`（0 errors / 0 warnings）通过，Vitest **89 个测试文件 /
+  1109 个用例**全部通过（含 #49 新增 1 个前端断言）；`bash scripts/openapi-check.sh` contract up to date。
+  E2E 与 ClickHouse ignored 测试因本机无 docker 未运行（交 CI），E2E 默认值期望
+  已更新至 `protocol-anomaly.spec.ts`。
 - **后续阶段**：评估把去重/限速状态持久化或跨实例共享、滑动窗口限速、按事件/层
   同步导入 Suricata 事件名映射、可选的协议异常聚合/汇总视图、无五元组告警在界面
   与关联查询上的专用展示，以及告警签名全文检索/`rule_source` 筛选；均非当前发布

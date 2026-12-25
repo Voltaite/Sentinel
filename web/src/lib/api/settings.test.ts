@@ -70,12 +70,21 @@ afterEach(() => {
 const settingsFixture = {
 	sensor_id: 'sensor-1',
 	anomaly_enabled: true,
-	anomaly_decode_enabled: true,
-	anomaly_stream_enabled: true,
+	anomaly_decode_enabled: false,
+	anomaly_stream_enabled: false,
 	anomaly_applayer_enabled: true,
-	anomaly_ignore_events: [],
+	anomaly_ignore_events: [
+		'APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION',
+		'DETECT_PROTOCOL_ONLY_ONE_DIRECTION',
+		'RESPONSE_HEADER_REPETITION',
+		'APPLAYER_RESPONSE_HEADER_REPETITION',
+		'WRONG_DIRECTION_FIRST_DATA',
+		'APPLAYER_WRONG_DIRECTION_FIRST_DATA',
+		'UNABLE_TO_MATCH_RESPONSE_TO_REQUEST',
+		'APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST'
+	],
 	anomaly_dedupe_window_secs: 300,
-	anomaly_max_alerts_per_minute: 60,
+	anomaly_max_alerts_per_minute: 20,
 	applied_version: 3,
 	last_apply: {
 		version: 3,
