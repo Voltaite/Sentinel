@@ -48,6 +48,17 @@ function withRuleAuthKeyClear(
 	return next;
 }
 
+const DEFAULT_ANOMALY_IGNORE_EVENTS = [
+	'APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION',
+	'DETECT_PROTOCOL_ONLY_ONE_DIRECTION',
+	'RESPONSE_HEADER_REPETITION',
+	'APPLAYER_RESPONSE_HEADER_REPETITION',
+	'WRONG_DIRECTION_FIRST_DATA',
+	'APPLAYER_WRONG_DIRECTION_FIRST_DATA',
+	'UNABLE_TO_MATCH_RESPONSE_TO_REQUEST',
+	'APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST'
+];
+
 function makeSettings(overrides: Partial<Record<string, unknown>> = {}): SettingsSummary {
 	return {
 		editable: true,
@@ -137,12 +148,12 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		behavior_exfil_min_ratio: 0.8,
 		behavior_baseline_seed_window_secs: 86400,
 		anomaly_enabled: true,
-		anomaly_decode_enabled: true,
-		anomaly_stream_enabled: true,
+		anomaly_decode_enabled: false,
+		anomaly_stream_enabled: false,
 		anomaly_applayer_enabled: true,
-		anomaly_ignore_events: [],
+		anomaly_ignore_events: DEFAULT_ANOMALY_IGNORE_EVENTS,
 		anomaly_dedupe_window_secs: 300,
-		anomaly_max_alerts_per_minute: 60,
+		anomaly_max_alerts_per_minute: 20,
 		applied_version: 3,
 		last_apply: {
 			version: 3,
@@ -1663,13 +1674,18 @@ describe('protocol anomaly settings', () => {
 			kind: 'boolean'
 		});
 		expect(SETTINGS_FIELD_BY_KEY.anomaly_decode_enabled.label).toBe('收录解码层异常');
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_decode_enabled.help).toContain('默认关闭');
 		expect(SETTINGS_FIELD_BY_KEY.anomaly_stream_enabled.label).toBe('收录流层异常');
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_stream_enabled.help).toContain('默认关闭');
 		expect(SETTINGS_FIELD_BY_KEY.anomaly_applayer_enabled.label).toBe('收录应用层异常');
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_applayer_enabled.help).toContain('默认开启');
 		expect(SETTINGS_FIELD_BY_KEY.anomaly_ignore_events).toMatchObject({
 			label: '忽略的事件列表',
 			kind: 'list',
 			placeholder: '留空表示不过滤；多个事件名用逗号或空格分隔'
 		});
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_ignore_events.help).toContain('默认忽略');
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_max_alerts_per_minute.help).toContain('默认 20');
 		expect(SETTINGS_FIELD_BY_KEY.anomaly_dedupe_window_secs).toMatchObject({
 			label: '去重冷却窗口（秒）',
 			kind: 'number',
@@ -1685,12 +1701,12 @@ describe('protocol anomaly settings', () => {
 
 		const draft = settingsToDraft(makeSettings());
 		expect(draft.fields.anomaly_enabled).toBe(true);
-		expect(draft.fields.anomaly_decode_enabled).toBe(true);
-		expect(draft.fields.anomaly_stream_enabled).toBe(true);
+		expect(draft.fields.anomaly_decode_enabled).toBe(false);
+		expect(draft.fields.anomaly_stream_enabled).toBe(false);
 		expect(draft.fields.anomaly_applayer_enabled).toBe(true);
-		expect(draft.fields.anomaly_ignore_events).toBe('');
+		expect(draft.fields.anomaly_ignore_events).toBe(DEFAULT_ANOMALY_IGNORE_EVENTS.join(', '));
 		expect(draft.fields.anomaly_dedupe_window_secs).toBe('300');
-		expect(draft.fields.anomaly_max_alerts_per_minute).toBe('60');
+		expect(draft.fields.anomaly_max_alerts_per_minute).toBe('20');
 
 		const withList = settingsToDraft(
 			makeSettings({

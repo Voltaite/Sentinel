@@ -1904,6 +1904,8 @@ mod tests {
         let dotted = simple("decode", "decoder.ipv4.trunc_pkt", None);
 
         let config = AnomalyConfig {
+            decode_enabled: true,
+            stream_enabled: true,
             dedupe_window_secs: 0,
             max_alerts_per_minute: 0,
             ignore_events: vec!["decoder.ipv4.trunc_pkt".to_owned()],
@@ -1914,6 +1916,8 @@ mod tests {
         assert_eq!(gate.check("s", &legacy, now), AnomalyDecision::Filtered);
 
         let config = AnomalyConfig {
+            decode_enabled: true,
+            stream_enabled: true,
             dedupe_window_secs: 0,
             max_alerts_per_minute: 0,
             ignore_events: vec![" ipv4_trunc_pkt ".to_owned()],
@@ -1932,6 +1936,8 @@ mod tests {
     fn gate_precomputes_multiple_ignore_entries() {
         let now = Instant::now();
         let config = AnomalyConfig {
+            decode_enabled: true,
+            stream_enabled: true,
             dedupe_window_secs: 0,
             max_alerts_per_minute: 0,
             ignore_events: vec![
@@ -1954,6 +1960,104 @@ mod tests {
         }
         let admitted = simple("stream", "stream.rst_but_no_session", None);
         assert_eq!(gate.check("s", &admitted, now), AnomalyDecision::Admit);
+    }
+
+    #[test]
+    fn default_gate_ignores_high_noise_applayer_events_but_not_parse_failures() {
+        let now = Instant::now();
+        let mut gate = AnomalyGate::from_config(&AnomalyConfig::default());
+        for event in [
+            "applayer.detect_protocol_only_one_direction",
+            "APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+            "detect_protocol_only_one_direction",
+            "response_header_repetition",
+            "applayer.response_header_repetition",
+            "APPLAYER_RESPONSE_HEADER_REPETITION",
+            "applayer.wrong_direction_first_data",
+            "wrong_direction_first_data",
+            "APPLAYER_WRONG_DIRECTION_FIRST_DATA",
+            "unable_to_match_response_to_request",
+            "applayer.unable_to_match_response_to_request",
+            "APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+        ] {
+            let anomaly = simple("applayer", event, Some("parser"));
+            assert_eq!(
+                gate.check("s", &anomaly, now),
+                AnomalyDecision::Filtered,
+                "default ignore list must filter {event}"
+            );
+        }
+        for event in [
+            "applayer.proto_detection_failed",
+            "applayer.unexpected_protocol",
+            "applayer.no_tls_after_starttls",
+            "INVALID_GAP",
+            "APPLAYER_INVALID_GAP",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            "custom.app.event",
+        ] {
+            let anomaly = simple("applayer", event, Some("parser"));
+            assert_eq!(
+                gate.check("s", &anomaly, now),
+                AnomalyDecision::Admit,
+                "default ignore list must admit {event}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_gate_only_accepts_applayer_but_still_passes_unknown_types() {
+        let now = Instant::now();
+        let mut gate = AnomalyGate::from_config(&AnomalyConfig::default());
+        assert_eq!(
+            gate.check("s", &simple("decode", "decoder.ipv4.trunc_pkt", None), now),
+            AnomalyDecision::Filtered
+        );
+        assert_eq!(
+            gate.check("s", &simple("stream", "stream.fin_syn", None), now),
+            AnomalyDecision::Filtered
+        );
+        assert_eq!(
+            gate.check(
+                "s",
+                &simple(
+                    "applayer",
+                    "applayer.proto_detection_failed",
+                    Some("proto_detect")
+                ),
+                now
+            ),
+            AnomalyDecision::Admit
+        );
+        assert_eq!(
+            gate.check("s", &simple("weird", "custom.event", None), now),
+            AnomalyDecision::Admit,
+            "unknown types are not governed by the three type switches"
+        );
+    }
+
+    #[test]
+    fn default_gate_caps_applayer_alerts_at_twenty_per_minute() {
+        let start = Instant::now();
+        let mut gate = AnomalyGate::from_config(&AnomalyConfig::default());
+        for index in 0..25u64 {
+            let mut event = simple(
+                "applayer",
+                &format!("custom.app.event.{index}"),
+                Some("parser"),
+            );
+            event.common.flow_id = Some(index + 1);
+            let expected = if index < 20 {
+                AnomalyDecision::Admit
+            } else {
+                AnomalyDecision::RateLimited
+            };
+            assert_eq!(
+                gate.check("s", &event, start),
+                expected,
+                "event index {index}"
+            );
+        }
     }
 
     #[test]

@@ -132,16 +132,27 @@ interface AnomalyField {
 	placeholder?: string;
 }
 
+const DEFAULT_ANOMALY_IGNORE_EVENTS = [
+	'APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION',
+	'DETECT_PROTOCOL_ONLY_ONE_DIRECTION',
+	'RESPONSE_HEADER_REPETITION',
+	'APPLAYER_RESPONSE_HEADER_REPETITION',
+	'WRONG_DIRECTION_FIRST_DATA',
+	'APPLAYER_WRONG_DIRECTION_FIRST_DATA',
+	'UNABLE_TO_MATCH_RESPONSE_TO_REQUEST',
+	'APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST'
+];
+
 const ANOMALY_FIELDS: readonly AnomalyField[] = [
 	{ key: 'anomaly_enabled', label: '启用协议异常告警', kind: 'check', checked: true },
-	{ key: 'anomaly_decode_enabled', label: '收录解码层异常', kind: 'check', checked: true },
-	{ key: 'anomaly_stream_enabled', label: '收录流层异常', kind: 'check', checked: true },
+	{ key: 'anomaly_decode_enabled', label: '收录解码层异常', kind: 'check', checked: false },
+	{ key: 'anomaly_stream_enabled', label: '收录流层异常', kind: 'check', checked: false },
 	{ key: 'anomaly_applayer_enabled', label: '收录应用层异常', kind: 'check', checked: true },
 	{
 		key: 'anomaly_ignore_events',
 		label: '忽略的事件列表',
 		kind: 'text',
-		value: '',
+		value: DEFAULT_ANOMALY_IGNORE_EVENTS.join(', '),
 		placeholder: '留空表示不过滤；多个事件名用逗号或空格分隔'
 	},
 	{
@@ -154,7 +165,7 @@ const ANOMALY_FIELDS: readonly AnomalyField[] = [
 		key: 'anomaly_max_alerts_per_minute',
 		label: '每分钟入库上限（条）',
 		kind: 'text',
-		value: '60'
+		value: '20'
 	}
 ] as const;
 

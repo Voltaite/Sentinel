@@ -161,11 +161,11 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 #### 协议异常接入（`crates/sentinel/src/anomaly.rs`）—— 已实现
 
-- consumer 对 `Event::Anomaly` 先过纯 Rust 的 `AnomalyGate`（在 accept 循环外，重连保留状态），顺序：总开关 → `decode`/`stream`/`applayer` 类型开关（`unknown` 类型不受这三个开关过滤）→ `ignore_events`（构造时预计算小写原始名/归一化名集合，大小写不敏感，原始/归一化名任一匹配）→ 固定窗口去重（默认 300s；key 优先 `flow_id`，无流标识用五元组，均无用事件身份；内存表上限 50,000 条，过期清理+最旧淘汰，重启清空）→ 60 秒固定窗口限速（默认 60 条/分钟，0 不限；被限速事件不写去重表）。通过后 `ingest::map_event_with` 把 `Event::Anomaly` 映射为 `TableRow::Alert`（`rule_source` 强制 `protocol_anomaly`），经 `enrich_pair` 富化资产/GeoIP 后 `try_send`。
+- consumer 对 `Event::Anomaly` 先过纯 Rust 的 `AnomalyGate`（在 accept 循环外，重连保留状态），顺序：总开关 → `decode`/`stream`/`applayer` 类型开关（默认仅 `applayer` 开启，`decode`/`stream` 默认关闭；`unknown` 类型不受这三个开关过滤）→ `ignore_events`（构造时预计算小写原始名/归一化名集合，大小写不敏感，原始/归一化名任一匹配；默认忽略 4 类高噪声应用层事件带/不带 `APPLAYER_` 前缀共 8 项，匹配前 trim 且仅按 EVE `anomaly.event`）→ 固定窗口去重（默认 300s；key 优先 `flow_id`，无流标识用五元组，均无用事件身份；内存表上限 50,000 条，过期清理+最旧淘汰，重启清空）→ 60 秒固定窗口限速（默认 20 条/分钟，0 不限；被限速事件不写去重表）。通过后 `ingest::map_event_with` 把 `Event::Anomaly` 映射为 `TableRow::Alert`（`rule_source` 强制 `protocol_anomaly`），经 `enrich_pair` 富化资产/GeoIP 后 `try_send`。
 - 映射：`event_type`/`rule_source` 均为 `protocol_anomaly`、`action=allowed`、`rule_direction` 空；固定签名 ID 区间 `9200001..=9200099`，87 条已知事件中文映射 + `9200091..=9200094` 四类兜底（解码/流/应用层/未知），签名格式 `协议异常：<中文短语>`（未知事件带清洗后原始事件名，≤80 字符，折叠控制/空白/双向控制与零宽格式字符；仅 `code` 时 `协议异常：未知异常代码 <code>`）；`category` 按层 `协议异常（解码层/流层/应用层/未知层）`，`tags = ["协议异常", 解码/流/应用层/未知]`；`raw` 保留原始 EVE 整行；查询归一化字段设字符上限（事件名 512、type/layer/app_proto 各 128），告警列 `proto` ≤32、`app_proto` ≤64 字符；severity 仅 3（中）或 4（低），1/2 保留给高危（解码/流=3，应用层 `parser`/`proto_parser`=3，`proto_detect`/其它/未知=4，已知表协议识别类事件为 4）；旧版大写与 8.0 点分小写事件名均归一化兼容；decode/stream 可无五元组（`flow_id=0`、全零地址接口为 `::` 但界面统一显示「—」、端口 0、空协议显示「—」）。`alert_id` 以事件身份哈希 + `sensor_id` + 签名 ID + EVE 原始时间戳生成，重放时间平移稳定。
 - telemetry/API：`GET /api/v1/sensor` 的 `ingest` 块新增 `anomaly_alerts_total`、`anomaly_filtered_total`、`anomaly_deduped_total`、`anomaly_rate_limited_total`、`anomaly_pressure_dropped_total` 五个计数（进程启动后累计）；`alerts_total` 也计入协议异常告警。被过滤/去重/限速/队列满丢弃不写告警表、不做合并计数。
 - `sentinel pcap replay` 把 anomaly 事件写入 `alerts`，不套实时 gate/过滤/去重/限速；`--mode suricata` 内嵌配置 `crates/sentinel/assets/replay.yaml` 显式开启 `anomaly` 的 `decode`/`stream`/`applayer` 三类，EVE 与 Suricata 两种模式都会入库 anomaly。摘要行新增 `anomaly=<n>`，`skipped` 仅含 `stats` 与 `unknown`（`alerts=` 仍只计 `alert` 事件）。`scripts/replay-smoke.sh` 增加新旧 anomaly fixture dry-run 断言。
-- 配置：`[anomaly]` 7 项（`enabled`/`decode_enabled`/`stream_enabled`/`applayer_enabled` 默认 true，`ignore_events` 最多 256 项每项 ≤128 字符，`dedupe_window_secs=300`（0..86400，0 关闭），`max_alerts_per_minute=60`（0..100000，0 不限）），全部需重启生效；设置页「协议异常」分组 7 字段、设置 API `anomaly_*` 7 字段。不新增表或迁移。
+- 配置：`[anomaly]` 7 项（`enabled`/`applayer_enabled` 默认 true，`decode_enabled`/`stream_enabled` 默认 false；`ignore_events` 默认 8 项高噪声应用层事件（4 类带/不带 `APPLAYER_` 前缀），最多 256 项每项 ≤128 字符；`dedupe_window_secs=300`（0..86400，0 关闭）；`max_alerts_per_minute=20`（0..100000，0 不限）），全部需重启生效；默认只影响缺省/未覆盖配置（serde 逐字段 default）；设置页「协议异常」分组 7 字段、设置 API `anomaly_*` 7 字段。不新增表或迁移。
 
 ### 3.3 检测与分析层
 
@@ -256,7 +256,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 | `rule_sources` | 规则源当前快照（无 TTL） | 无 |
 
 - 已应用的迁移记录在 `<database>.schema_migrations`，迁移过程带跨进程迁移锁。
-- `anomaly` 事件映射为 `protocol_anomaly` 告警写入既有的 `alerts` 表（无新表/迁移）；`unknown` 类型不落库，仅计数。协议异常的过滤/去重/限速状态在进程内存，不写 SQLite。
+- `anomaly` 事件映射为 `protocol_anomaly` 告警写入既有的 `alerts` 表（无新表/迁移）；`unknown` 类型不受 `decode`/`stream`/`applayer` 三个类型开关过滤，仍按兜底 SID 9200094 落库（被总开关/类型开关/忽略列表/去重/限速/队列满丢弃的事件才只计数不落库）。协议异常的过滤/去重/限速状态在进程内存，不写 SQLite。
 
 #### 被动资产测绘（只读）—— 已实现
 
@@ -509,7 +509,7 @@ API 查询 / SSE（2s 轮询）/ WebUI（告警详情按需读取 /raw 展示行
 
 旁路：`[behavior].enabled = true`（默认关闭，修改需重启）时，`behavior::supervise` 按周期从 ClickHouse `flows`/`dns`/`tls`/`http` 读取回看窗口，跑原有四类模型与新增五个未知威胁基线模型，经 SQLite `behavior_cooldowns`/`behavior_seen` 冷却与基线后构造 `alerts` 行（`flow_id=0`）送入同一个 writer channel；告警写入后再经 API/SSE 与详情证据区展示。
 
-协议异常：`[anomaly]` 默认开启（修改需重启），consumer 按 §3.2 的 gate 过滤/去重/限速后写入同一个 `alerts` 表，`ingest` 计数暴露在 `/api/v1/sensor`。离线回放 `sentinel pcap replay` 同样把 anomaly 写入 `alerts`，但不套实时 gate/去重/限速；`--mode suricata` 的内嵌 `replay.yaml` 已显式开启 `anomaly` 的 decode/stream/applayer 三类。
+协议异常：`[anomaly]` 默认启用（仅 `applayer`，`decode`/`stream` 默认关闭，默认忽略 8 项高噪声应用层事件，每分钟上限 20 条；修改需重启），consumer 按 §3.2 的 gate 过滤/去重/限速后写入同一个 `alerts` 表，`ingest` 计数暴露在 `/api/v1/sensor`。离线回放 `sentinel pcap replay` 同样把 anomaly 写入 `alerts`，但不套实时 gate/默认忽略/去重/限速；`--mode suricata` 的内嵌 `replay.yaml` 仍显式开启 `anomaly` 的 decode/stream/applayer 三类。
 
 ### 4.2 配置、规则更新、应用与重启
 
@@ -699,7 +699,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 | 事件聚合/告警分组 | 已实现 | 折叠组 + 固定 UTC 60 秒事件桶、两级展开与整组/批量组处置；限制见 `docs/KNOWN_ISSUES.md` §4.10 |
 | 大屏时钟与总览控件细节 | 已实现 | 北京时间时钟两行结构化、总览时间窗选中边框与刷新宽度稳定、总览「大屏展示」入口/时间窗口/自动 60s（#36） |
 | 行为分析引擎 | 已实现 | `sentinel serve` 周期任务（默认关闭，需重启生效）；原有四类模型（周期信标/DNS 隧道/疑似挖矿/内网发现与扫描）与新增五个未知威胁基线模型（新增域名/新增 ASN/新增指纹/自签证书/异常外传），共 11 个固定签名（SID 9100001–9100011、6 种行为事件类型）；`flow_id=0`、SQLite 冷却与基线（复用 `behavior_seen`，无新迁移/表）；限制见 `docs/KNOWN_ISSUES.md` §4.11 |
-| 协议异常告警接入 | 已实现 | `[anomaly]` 7 项默认开启（需重启生效）；87 条已知事件中文映射 + 四类兜底，固定 SID 9200001–9200099、severity 仅 3/4；`AnomalyGate` 内存去重/限速与 `try_send`；replay 落 `alerts` 不套实时 gate；无新表/迁移；限制见 `docs/KNOWN_ISSUES.md` §4.14 |
+| 协议异常告警接入 | 已实现 | `[anomaly]` 7 项默认仅启用 `applayer`（decode/stream 默认关闭、默认忽略 8 项高噪声应用层事件、每分钟上限 20 条；需重启生效）；87 条已知事件中文映射 + 四类兜底，固定 SID 9200001–9200099、severity 仅 3/4；`AnomalyGate` 内存去重/限速与 `try_send`；replay 落 `alerts` 不套实时 gate；无新表/迁移；限制见 `docs/KNOWN_ISSUES.md` §4.14 |
 | 被动资产测绘（主机/域名/URL/证书/服务与主机画像） | 已实现 | `/api/v1/passive/*` 查询时只读聚合，不新增表/迁移、不写 `assets`；前端 `/assets` 被动发现标签页与主机画像抽屉；限制见 `docs/KNOWN_ISSUES.md` §4.12 |
 | 追踪清单（watchlist） | 已实现 | SQLite 0009 两表维护目标/分组；ClickHouse 实时聚合命中统计与详情样本（无缓存/无后台刷新）；`/api/v1/watchlist/*` 读写按 `AlertWrite`，前端 `/tracking`（导航 9 项中第 7 项）；域名不关联告警、flows 保留 14 天等限制见 `docs/KNOWN_ISSUES.md` §4.13；仍不做自动发现/主动扫描 |
 | 威胁情报查询/匹配 | 待定 | 当前仅规则源与中文标签 |
@@ -717,7 +717,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 - **追踪清单（已实现）**：SQLite 迁移 0009 新增 `watchlist_groups`/`watchlist_targets` 维护 IP/网段/端口/域名关注目标与分组（上限 1000 目标/100 分组，创建与导入事务内检查）；后端 `crates/sentinel/src/api/watchlist.rs` 提供 `/api/v1/watchlist/*` 列表/增删改/命中详情/分组/导入导出，读对所有已认证角色开放、写使用 `AlertWrite`（analyst/admin）并写 `watchlist.*` 审计；命中统计由 `crates/sentinel/src/watchlist/stats.rs` 在查询时只读聚合 ClickHouse（无缓存/无后台刷新，带时间窗、LIMIT、共享查询设置、请求总预算、并发 ≤4 与分块上限；列表/详情指标不可用按 `stats_status`/小节降级，match 筛选所需指标不可用返回 503），域名目标不关联告警（`unsupported`），flows 14 天保留期限制长窗口统计；前端 `/tracking` 为导航第 7 项（共 9 项），支持 URL 参数 `q/type/group/priority/enabled/match/days/target`、命中筛选、窗口 7/14/30（详情 7/14/30/90）、列表/卡片、新建编辑删除、分组管理、导入导出（dry-run/校验报告/CSV/JSON）、详情抽屉（被动摘要与快捷链接）与只读角色横幅。`/api/v1/alerts` 与 `/api/v1/flows` 新增可选 `cidr` 筛选（仅此两端点，裸地址按 /32 或 /128，AND 语义），前端两页显示可清除 chip。限制与文档见 `docs/KNOWN_ISSUES.md` §4.13、`docs/USER.md` §5A、`docs/ADMIN.md` §2.10。
 - **告警聚合（已实现）**：在告警查询/展示层实现固定 UTC 60 秒事件桶与折叠组、两级展开和组处置；保留 ClickHouse writer 的 `alert_id` 幂等去重与只读关联查询作为不同机制，不修改原始告警行。
 - **行为分析引擎（已实现）**：在 `sentinel serve` 内可选运行周期统计检测（原有四类：周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机/新服务发现与端口/主机扫描；新增五个未知威胁基线：新增域名、新增外联 ASN、新增 TLS 指纹、自签证书、长连接大流量外传），读取 `flows`/`dns`/`tls`/`http` 原始表并产生 `rule_source=behavior` 告警（6 种行为事件类型、固定 SID 9100001–9100011）；内网发现 SQL 排除周期基础流量、回环、自环、链路本地与临时端口（`>= 32768`），空基线写入 `__baseline__` 标记，基线后新主机需在同一回看窗口内 ≥3 条有效流，新服务按 `ip|port` 合并协议并兼容旧 `ip|port|proto` seen 键；`[behavior]` 共 27 项配置，默认关闭，全部修改重启生效；新增模型复用 SQLite `behavior_seen`（kind `domain`/`asn`/`fingerprint`，无新迁移/表/物化视图），首次按 `baseline_seed_window_secs` 静默播种后检测新值。查询上限、种子/检测 LIMIT 截断、启发式误报、首轮基线、状态表逐条 upsert 与大流量长尾限制见 `docs/KNOWN_ISSUES.md` §4.11；`flows_1m` 仍为后续预聚合优化位（当前无写入方/物化视图），EVE `anomaly` 已接入协议异常告警（见下条）。
-- **协议异常接入（已实现）**：consumer 在既有 EVE 管线上接入 `anomaly` 事件，经纯函数 `AnomalyGate`（总开关/分层开关/忽略列表（预计算集合）/固定窗口去重/60 秒固定窗口限速，状态在进程内存、上限 50,000 条）过滤后映射为 `event_type=rule_source="protocol_anomaly"` 告警并 `try_send` 写入 `alerts`（队列满丢弃并计数，不阻塞规则告警）；固定 SID 9200001–9200099（87 条已知事件 + 4 个兜底）、severity 仅 3/4、`raw` 保留原始 EVE 整行；`[anomaly]` 7 项全部重启生效并在设置页/设置 API 暴露，`/api/v1/sensor` `ingest` 增加 5 个计数；replay（含 `--mode suricata` 内嵌 `replay.yaml` 显式开启三类 anomaly）同样落 `alerts` 但保留全部输入 anomaly（不套 gate），摘要新增 `anomaly=<n>`；前端把未指定地址统一显示为「—」（含 Geo 不渲染画像链接），空 `proto` 组可展开/分页/整组处置，`/related` 对零元组不串联，抽屉展示「协议异常证据」区块（缺失默认值与 256 字符截断）；不新增表/迁移。Suricata 8 模板显式开启 decode/stream/applayer anomaly 类型；限制见 `docs/KNOWN_ISSUES.md` §4.14、`docs/USER.md` §2.3/§7、`docs/ADMIN.md` §2.11。
+- **协议异常接入（已实现）**：consumer 在既有 EVE 管线上接入 `anomaly` 事件，经纯函数 `AnomalyGate`（总开关/分层开关（默认仅 applayer）/默认忽略 8 项高噪声应用层事件（预计算集合）/固定窗口去重（默认 300 秒）/60 秒固定窗口限速（默认 20 条/分钟），状态在进程内存、上限 50,000 条）过滤后映射为 `event_type=rule_source="protocol_anomaly"` 告警并 `try_send` 写入 `alerts`（队列满丢弃并计数，不阻塞规则告警）；固定 SID 9200001–9200099（87 条已知事件 + 4 个兜底）、severity 仅 3/4、`raw` 保留原始 EVE 整行；`[anomaly]` 7 项全部重启生效并在设置页/设置 API 暴露，默认只影响缺省配置，`/api/v1/sensor` `ingest` 增加 5 个计数；replay（含 `--mode suricata` 内嵌 `replay.yaml` 显式开启三类 anomaly）同样落 `alerts` 但保留全部输入 anomaly（不套 gate），摘要新增 `anomaly=<n>`；前端把未指定地址统一显示为「—」（含 Geo 不渲染画像链接），空 `proto` 组可展开/分页/整组处置，`/related` 对零元组不串联，抽屉展示「协议异常证据」区块（缺失默认值与 256 字符截断）；不新增表/迁移。Suricata 8 模板仍显式开启 decode/stream/applayer anomaly 类型，Sentinel 默认只收 applayer（decode/stream 被 gate 过滤计入 `anomaly_filtered_total`）；限制见 `docs/KNOWN_ISSUES.md` §4.14、`docs/USER.md` §2.3/§7、`docs/ADMIN.md` §2.11。
 - **被动资产测绘（已实现）**：在既有事件表上提供查询时只读聚合与主机画像（6 个 `/api/v1/passive/*` 端点），前端 `/assets` 新增「被动发现」标签页与主机画像抽屉、告警详情地理信息区可跳转 IP 画像；不新增表/迁移、探针或主动扫描，不自动注册手工资产。GeoIP 使用单一共享 `GeoIpStore`（启动监听前加载一次），city 只在画像返回；列表 ≤30 天、画像 ≤90 天，带窗口/数量/超时/并发保护与 503 降级；限制见 `docs/KNOWN_ISSUES.md` §4.12。
 
 ### 6.3 多传感器方向（待定，仅方向）

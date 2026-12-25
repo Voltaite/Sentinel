@@ -352,16 +352,40 @@ baseline_seed_window_secs = 86400
 # Suricata 协议异常告警接入总开关；修改后需要重启 serve 生效。
 enabled = true
 # 允许的 anomaly 类型（对应 Suricata `anomaly.types` 的 decode/stream/applayer）。
-decode_enabled = true
-stream_enabled = true
+# 默认只收 applayer：真实镜像流量下 decode/stream 噪声高、价值低；Suricata
+# 模板仍会输出三类，被 Sentinel 过滤的事件计入 anomaly_filtered_total。
+decode_enabled = false
+stream_enabled = false
 applayer_enabled = true
-# 忽略的 anomaly.event 列表（匹配前 trim，大小写不敏感），最多 256 条，
-# 每条 1..128 字符且不含控制字符。
-ignore_events = []
+# 忽略的 anomaly.event 列表（匹配前 trim，ASCII 大小写不敏感），最多 256 条，
+# 每条 1..128 字符且不含控制字符。匹配只看 EVE `anomaly.event`：点/下划线归一化
+# 后比较；`decoder.` 前缀会去掉、`stream.` 归一化为 `STREAM_`，但 `applayer.`
+# 前缀不会去掉，带与不带 APPLAYER_ 前缀互不等价。44.160 实测 raw 名为大写带
+# APPLAYER_ 前缀的原名，以下默认同时保留不带前缀兼容写法。默认 8 项对应 4 类
+# 高噪声低价值应用层解析/一致性事件（8 分钟 480 条中 Top 4 占 426 条）；
+# applied v7 只忽略 2 项 + 上限 15 时仍约 14 条/分钟，残余
+# RESPONSE_HEADER_REPETITION 32、UNABLE_TO_MATCH_RESPONSE_TO_REQUEST 31、
+# INVALID_GAP 16 等，因此默认一并忽略 Top 4。默认仅忽略这 4 类；INVALID_GAP、
+# APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS、APPLAYER_PROTO_DETECTION_FAILED、
+# APPLAYER_UNEXPECTED_PROTOCOL、APPLAYER_NO_TLS_AFTER_STARTTLS 等解析错误/
+# 协议不一致类保留可见（INVALID_GAP 走兜底签名，默认 ignore 不命中）。
+ignore_events = [
+  "APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+  "DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+  "RESPONSE_HEADER_REPETITION",
+  "APPLAYER_RESPONSE_HEADER_REPETITION",
+  "WRONG_DIRECTION_FIRST_DATA",
+  "APPLAYER_WRONG_DIRECTION_FIRST_DATA",
+  "UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+  "APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+]
 # 同一异常的告警去重窗口（秒，0..86400；0 关闭去重）。
 dedupe_window_secs = 300
 # 每分钟最多输出的异常告警数（0..100000；0 表示不限制）。
-max_alerts_per_minute = 60
+# 默认 20：8 项忽略 Top 4 后，残余约为原始非 Top 4 的 54 条/8 分钟
+# （约 6.7 条/分钟，含 INVALID_GAP 等，经 300 秒去重后更低），留约 3 倍余量；
+# 15 为更保守的现场调优值（applied v7 实测只忽略 2 项 + 上限 15 仍约 14 条/分钟）。
+max_alerts_per_minute = 20
 
 [ntp]
 # Manage host NTP configuration through Sentinel (systemd-timesyncd or chrony).

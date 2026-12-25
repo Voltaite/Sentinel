@@ -5969,12 +5969,24 @@ async fn anomaly_settings_patch_validate_apply_and_need_restart() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["anomaly_enabled"], true);
-    assert_eq!(body["anomaly_decode_enabled"], true);
-    assert_eq!(body["anomaly_stream_enabled"], true);
+    assert_eq!(body["anomaly_decode_enabled"], false);
+    assert_eq!(body["anomaly_stream_enabled"], false);
     assert_eq!(body["anomaly_applayer_enabled"], true);
-    assert_eq!(body["anomaly_ignore_events"], serde_json::json!([]));
+    assert_eq!(
+        body["anomaly_ignore_events"],
+        serde_json::json!([
+            "APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+            "DETECT_PROTOCOL_ONLY_ONE_DIRECTION",
+            "RESPONSE_HEADER_REPETITION",
+            "APPLAYER_RESPONSE_HEADER_REPETITION",
+            "WRONG_DIRECTION_FIRST_DATA",
+            "APPLAYER_WRONG_DIRECTION_FIRST_DATA",
+            "UNABLE_TO_MATCH_RESPONSE_TO_REQUEST",
+            "APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST"
+        ])
+    );
     assert_eq!(body["anomaly_dedupe_window_secs"], 300);
-    assert_eq!(body["anomaly_max_alerts_per_minute"], 60);
+    assert_eq!(body["anomaly_max_alerts_per_minute"], 20);
 
     let too_many: Vec<String> = (0..257).map(|index| format!("evt-{index}")).collect();
     let too_long = "a".repeat(129);
@@ -6027,8 +6039,8 @@ async fn anomaly_settings_patch_validate_apply_and_need_restart() {
         "/api/v1/settings",
         Some(serde_json::json!({
             "anomaly_enabled": false,
-            "anomaly_decode_enabled": false,
-            "anomaly_stream_enabled": false,
+            "anomaly_decode_enabled": true,
+            "anomaly_stream_enabled": true,
             "anomaly_applayer_enabled": false,
             "anomaly_ignore_events": [" stream ", "applayer"],
             "anomaly_dedupe_window_secs": 0,
@@ -6039,8 +6051,8 @@ async fn anomaly_settings_patch_validate_apply_and_need_restart() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["anomaly_enabled"], false);
-    assert_eq!(body["anomaly_decode_enabled"], false);
-    assert_eq!(body["anomaly_stream_enabled"], false);
+    assert_eq!(body["anomaly_decode_enabled"], true);
+    assert_eq!(body["anomaly_stream_enabled"], true);
     assert_eq!(body["anomaly_applayer_enabled"], false);
     assert_eq!(
         body["anomaly_ignore_events"],
@@ -6109,6 +6121,9 @@ async fn anomaly_settings_patch_validate_apply_and_need_restart() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["anomaly_enabled"], false);
+    assert_eq!(body["anomaly_decode_enabled"], true);
+    assert_eq!(body["anomaly_stream_enabled"], true);
+    assert_eq!(body["anomaly_applayer_enabled"], false);
     assert_eq!(
         body["anomaly_ignore_events"],
         serde_json::json!([" stream ", "applayer"])

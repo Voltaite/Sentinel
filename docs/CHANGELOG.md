@@ -74,6 +74,78 @@
   failed / 45 ignored**；`pnpm -C web lint`、`pnpm -C web exec svelte-check
   --tsconfig ./tsconfig.json`（0 errors / 0 warnings）、`pnpm -C web test`
   **89 个测试文件 / 1109 passed**。ignored 与 E2E 未运行。
+### 协议异常默认值收紧：applayer-only 与高噪声事件默认忽略（2026-12-25）
+
+**背景**
+
+Sentinel 44.160 真实镜像流量启用 #47 `protocol_anomaly` 后，applayer-only 场景下
+`max_alerts_per_minute=60` 在 8 分钟内被 480 条告警打满（全部 applayer）；Top 子类型
+`APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION` 273 条、`RESPONSE_HEADER_REPETITION`
+58 条、`WRONG_DIRECTION_FIRST_DATA` 54 条、
+`UNABLE_TO_MATCH_RESPONSE_TO_REQUEST` 41 条（Top 4 共 426/480）；decode/stream 已
+关闭时约 12.3 万条计入 `anomaly_filtered_total`。用户对误报敏感，本切片只收紧
+默认值，不改过滤/映射/去重/限速语义与 `KNOWN_EVENTS` 87 条映射。
+
+**主要变化**
+
+- 新默认值（`AnomalyConfig::default` 与 `config/sentinel.example.toml` 同步；已有
+  `sentinel.toml` 中的显式值不受影响，serde 逐字段 default）：`enabled=true`、
+  `decode_enabled=false`、`stream_enabled=false`、`applayer_enabled=true`、
+  `dedupe_window_secs=300`（维持）、`max_alerts_per_minute=20`（原 60）、
+  `ignore_events` 默认 8 项（`DEFAULT_ANOMALY_IGNORE_EVENTS`）：
+  `APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION`、
+  `DETECT_PROTOCOL_ONLY_ONE_DIRECTION`、`RESPONSE_HEADER_REPETITION`、
+  `APPLAYER_RESPONSE_HEADER_REPETITION`、`WRONG_DIRECTION_FIRST_DATA`、
+  `APPLAYER_WRONG_DIRECTION_FIRST_DATA`、`UNABLE_TO_MATCH_RESPONSE_TO_REQUEST`、
+  `APPLAYER_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST`。
+- 理由：默认只收 applayer；44.160 实际 raw `anomaly.event` 名为大写带
+  `APPLAYER_` 前缀的原名，默认 8 项同时保留不带前缀兼容写法（按 EVE
+  `anomaly.event` 匹配，trim + ASCII 大小写不敏感 + 点/下划线归一化，`applayer.`
+  前缀不去掉，带与不带前缀互不等价；当前现场 raw 直接命中带前缀条目）。applied
+  v7 实测只忽略 `APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION` 与
+  `APPLAYER_WRONG_DIRECTION_FIRST_DATA` 两项、`max_alerts_per_minute=15` 时仍约
+  14 条/分钟，8 分钟窗口残余 proto_parser 类 `RESPONSE_HEADER_REPETITION` 32、
+  `UNABLE_TO_MATCH_RESPONSE_TO_REQUEST` 31、`INVALID_GAP` 16 等，因此默认同时
+  忽略 Top 4 的带/不带前缀写法。默认 8 项忽略 Top 4 后，残余约为原始非 Top 4 的
+  54 条/8 分钟（约 6.7 条/分钟，含 `INVALID_GAP` 等，经 300 秒去重后更低）；默认
+  上限 20 留约 3 倍余量，最坏上限从 86,400 条/天降到 28,800 条/天，`15` 为更
+  保守的现场调优值（部署 applied v7 实测值）。默认 8 项只忽略 Top 4 高噪声
+  低价值的应用层解析/一致性事件；`INVALID_GAP`、
+  `APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS`（双向协议不匹配）、
+  `APPLAYER_PROTO_DETECTION_FAILED`、`APPLAYER_UNEXPECTED_PROTOCOL`、
+  `APPLAYER_NO_TLS_AFTER_STARTTLS` 等解析错误/协议不一致类保留可见
+  （`INVALID_GAP` 不在 87 条已知映射表内，走兜底签名，默认 ignore 不命中它）。
+  dedupe 300 维持（key 已含 flow/五元组/事件，刷屏主因是子类型种类多而非同键重复，
+  延长窗口收益小且在无五元组时可能压掉不同主机的同事件告警）。
+- 设置页 help/默认值、E2E 期望值与前端 fixture 同步（解码层/流层默认关闭、每分钟
+  上限默认 20、忽略列表默认 8 项）；新增/更新 Rust 单测覆盖默认值、示例配置一致、
+  `ignore_events` 原始写法匹配（含真实 raw 大写带 `APPLAYER_` 前缀写法）与
+  `INVALID_GAP`/`APPLAYER_INVALID_GAP`/`APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS`
+  等解析错误/协议不一致类放行、默认类型开关过滤、默认 20 条/分钟限速（25 条唯一
+  applayer 前 20 通过、后 5 限速），设置 API 测试断言 GET 新默认值并保持
+  PATCH/apply/needs_restart/export/import 覆盖。
+- 文档同步 `ADMIN.md` §2.11、`KNOWN_ISSUES.md` §4.14、`ARCHITECTURE.md`（含顺带
+  修正 `unknown` 类型不受三个类型开关过滤、按兜底 SID 9200094 落库的描述）、
+  `USER.md`、`web/README.md`、`CONTEXT.md`、`deploy/suricata/README.md`（改为
+  “Sentinel 侧默认仅 applayer；decode/stream 开关默认关闭”）；Suricata 模板与
+  `replay.yaml` 不改。
+- 不触碰：`crates/sentinel/src/anomaly.rs` 过滤/映射/去重/限速语义（仅加测试）、
+  `KNOWN_EVENTS` 87 条、其他模块、Suricata 模板与 `replay.yaml`、OpenAPI 契约
+  （未改 DTO 注释，`openapi-check.sh` 仍通过）。
+
+**测试与门禁（2026-12-25 本机；rebase 到 `origin/main` 合入 #49 规则重载超时后）**
+
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`
+  通过；`cargo test --workspace` **1041 passed / 0 failed / 45 ignored**（34 个测试
+  二进制 + 2 个 doc-tests 共 36 个 `test result` 行；sentinel lib 769 passed / 3
+  ignored；含 #49 的 13 个新测试与本切片新增 3 个 anomaly gate 默认值单测，返工仅
+  加强既有单测断言未新增测试函数）。
+- `pnpm -C web lint`、`pnpm -C web exec svelte-kit sync`、
+  `pnpm -C web exec svelte-check --tsconfig ./tsconfig.json`（0 errors / 0 warnings）
+  通过；Vitest **89 个测试文件 / 1109 个用例**通过（含 #49 新增 1 个前端断言）。
+- `bash scripts/openapi-check.sh`：`[openapi] contract up to date`。
+- 本机无 docker/ClickHouse，未跑 E2E 与 ClickHouse ignored 测试（交 CI）；E2E 期望
+  已在 `web/e2e/specs/protocol-anomaly.spec.ts` 更新但未本机执行。
 
 ### 行为检测：内网新主机/新服务发现误报修复（2026-12-25）
 

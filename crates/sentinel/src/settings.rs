@@ -6110,11 +6110,15 @@ url = "https://example.test/rules/multiline.rules"
     fn anomaly_patch_fields_validate_and_need_restart() {
         let mut config = Config::default();
         assert!(config.anomaly.enabled);
-        assert!(config.anomaly.ignore_events.is_empty());
+        assert!(!config.anomaly.decode_enabled);
+        assert!(!config.anomaly.stream_enabled);
+        assert!(config.anomaly.applayer_enabled);
+        assert_eq!(config.anomaly.ignore_events.len(), 8);
+        assert_eq!(config.anomaly.max_alerts_per_minute, 20);
         let patch = SettingsPatch {
             anomaly_enabled: Some(false),
-            anomaly_decode_enabled: Some(false),
-            anomaly_stream_enabled: Some(false),
+            anomaly_decode_enabled: Some(true),
+            anomaly_stream_enabled: Some(true),
             anomaly_applayer_enabled: Some(false),
             anomaly_ignore_events: Some(vec![" applayer ".to_owned(), "stream".to_owned()]),
             anomaly_dedupe_window_secs: Some(0),
@@ -6126,8 +6130,8 @@ url = "https://example.test/rules/multiline.rules"
         apply_patch(&mut config, &patch, &mut actions, &mut keys).unwrap();
         assert!(config.validate().is_ok());
         assert!(!config.anomaly.enabled);
-        assert!(!config.anomaly.decode_enabled);
-        assert!(!config.anomaly.stream_enabled);
+        assert!(config.anomaly.decode_enabled);
+        assert!(config.anomaly.stream_enabled);
         assert!(!config.anomaly.applayer_enabled);
         assert_eq!(
             config.anomaly.ignore_events,
