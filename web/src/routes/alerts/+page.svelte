@@ -86,7 +86,9 @@
 		EVENT_TYPE_LABELS,
 		alertKey,
 		eventTypeLabel,
+		formatAlertEndpoints,
 		formatEventTime,
+		formatGroupEndpoints,
 		formatProtocolValue,
 		protocolLabel,
 		resolveTriageStatus,
@@ -2106,7 +2108,7 @@
 						? `最近 ${latestText}`
 						: `最近 ${latestText} / 首次 ${firstText}`}
 					{@const protocolText = formatProtocolValue(group.proto)}
-					{@const endpointText = `${group.src_ip} → ${group.dst_ip}:${group.dst_port}`}
+					{@const endpointText = formatGroupEndpoints(group)}
 					{@const panelId = `alert-group-panel-${groupIndex}`}
 					<li
 						class="relative min-w-0 transition-colors duration-150 {selected
@@ -2243,9 +2245,7 @@
 											class="num truncate text-[12px] text-ink-2"
 											title={endpointText}
 										>
-											{group.src_ip}
-											<span class="text-ink-4">→</span>
-											{group.dst_ip}:{group.dst_port}
+											{endpointText}
 										</p>
 										<p class="truncate text-[11px] text-ink-3">
 											传感器 {group.sensor_id}
@@ -2585,8 +2585,7 @@
 																					)}
 																				</span>
 																				<span class="num min-w-0 break-all text-[11px] text-ink-3">
-																					{alert.src_ip}:{alert.src_port}
-																					→ {alert.dest_ip}:{alert.dest_port}
+																					{formatAlertEndpoints(alert)}
 																				</span>
 																				<span
 																					data-testid="alert-group-alert-protocol"

@@ -683,7 +683,8 @@ impl SignatureLabels {
 
     /// Look up the Chinese label by the exact `(signature_id, signature)` key,
     /// falling back to [`translate_signature`] for fixed feed rule templates
-    /// and to built-in labels for fixed behavior-detection signatures.
+    /// and to built-in labels for fixed behavior-detection and protocol
+    /// anomaly signatures.
     ///
     /// An empty signature always misses.
     #[must_use]
@@ -691,6 +692,7 @@ impl SignatureLabels {
         self.exact_signature_zh(signature_id, signature)
             .or_else(|| translate_signature(signature))
             .or_else(|| builtin_behavior_signature_zh(signature_id, signature))
+            .or_else(|| builtin_anomaly_signature_zh(signature_id, signature))
     }
 }
 
@@ -717,6 +719,19 @@ fn builtin_behavior_signature_zh(signature_id: u32, signature: &str) -> Option<S
         .iter()
         .find(|(id, text)| *id == signature_id && *text == signature)
         .map(|(_, text)| (*text).to_owned())
+}
+
+/// Fixed protocol anomaly signatures are already Chinese. The signature id
+/// range plus the fixed prefix keep the fallback from matching unrelated
+/// operator labels or upstream rules.
+fn builtin_anomaly_signature_zh(signature_id: u32, signature: &str) -> Option<String> {
+    if (crate::anomaly::SID_MIN..=crate::anomaly::SID_MAX).contains(&signature_id)
+        && signature.starts_with(crate::anomaly::SIGNATURE_PREFIX)
+    {
+        Some(signature.to_owned())
+    } else {
+        None
+    }
 }
 
 /// Re-read `signature_labels` every [`REFRESH_INTERVAL`] until shutdown.
@@ -905,6 +920,46 @@ mod tests {
             assert_eq!(labels.signature_zh(signature_id, "wrong text"), None);
             assert_eq!(labels.signature_zh(9_100_099, signature), None);
         }
+    }
+
+    #[test]
+    fn builtin_anomaly_signatures_have_a_chinese_fallback() {
+        let labels = SignatureLabels::empty();
+        for (signature_id, signature) in [
+            (9_200_001, "协议异常：抓包截断报文"),
+            (9_200_005, "协议异常：IPv4 报文截断"),
+            (9_200_081, "协议异常：协议识别失败"),
+            (9_200_091, "协议异常：解码未归类事件（custom）"),
+            (9_200_099, "协议异常：未知异常事件"),
+        ] {
+            assert_eq!(
+                labels.signature_zh(signature_id, signature).as_deref(),
+                Some(signature)
+            );
+            assert_eq!(
+                labels.exact_signature_zh(signature_id, signature),
+                None,
+                "built-in fallback must not require a SQLite row"
+            );
+            assert_eq!(labels.signature_zh(signature_id, "其他签名"), None);
+            assert_eq!(labels.signature_zh(9_200_000, signature), None);
+            assert_eq!(labels.signature_zh(9_200_100, signature), None);
+        }
+        // Behavior signatures keep their exact-match fallback.
+        assert_eq!(
+            labels
+                .signature_zh(9_100_001, "行为检测：周期性信标通信")
+                .as_deref(),
+            Some("行为检测：周期性信标通信")
+        );
+        assert_eq!(
+            labels.signature_zh(9_100_001, "协议异常：IPv4 报文截断"),
+            None
+        );
+        assert_eq!(
+            labels.signature_zh(9_200_005, "行为检测：周期性信标通信"),
+            None
+        );
     }
 
     #[test]

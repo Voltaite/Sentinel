@@ -317,7 +317,12 @@ outputs:
       community-id: yes
       types:
         - alert
-        - anomaly
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
         - http
         - dns
         - tls:
@@ -1375,7 +1380,12 @@ outputs:
                 metadata: true
               app-layer: true
               flow: true
-        - anomaly
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
         - http
         - dns
         - tls:

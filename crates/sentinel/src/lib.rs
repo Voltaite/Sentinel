@@ -10,6 +10,7 @@
 //!   `openapi`).
 //! - [`doctor`]: preflight checks against the local host.
 //! - [`ingest`]: EVE event to ClickHouse row mapping.
+//! - [`anomaly`]: Suricata protocol anomaly alerts, filtering and rate limits.
 //! - [`enrich`]: asset, GeoIP and rule-metadata lookups for alert rows.
 //! - [`labels`]: SQLite-backed Chinese signature labels with a hot-refresh cache.
 //! - [`consumer`]: the resident EVE socket consumer.
@@ -29,6 +30,7 @@
 //! - [`backup`]: bundle backup, verification and restore (PLAN.md §11.3).
 //! - [`timefmt`]: human-readable CLI timestamps in Beijing time (UTC+8).
 
+pub mod anomaly;
 pub mod api;
 pub mod auth;
 pub mod backup;

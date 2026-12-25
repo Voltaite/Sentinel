@@ -157,7 +157,6 @@ async fn new_filter_validation_is_shared_by_alerts_and_dashboard() {
         ("src_ip=", "src_ip"),
         ("dst_ip=2001%3A%3A%3A1", "dst_ip"),
         ("dst_ip=", "dst_ip"),
-        ("proto=", "proto"),
         ("proto=%20", "proto"),
         ("dst_port=65536", "dst_port"),
         ("dst_port=abc", "dst_port"),
@@ -182,7 +181,7 @@ async fn new_filter_validation_is_shared_by_alerts_and_dashboard() {
     }
 
     let long_proto = format!("proto={}", "a".repeat(65));
-    for query in ["proto=", "proto=%20", long_proto.as_str()] {
+    for query in ["proto=%20", long_proto.as_str()] {
         for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
             let uri = format!("{path}?{query}");
             let response = app
@@ -199,13 +198,14 @@ async fn new_filter_validation_is_shared_by_alerts_and_dashboard() {
         }
     }
 
-    // Valid filters (including port 0, the unset/missing port value) are
-    // accepted and reach ClickHouse (which is unreachable).
+    // Valid filters (including port 0 and exact empty proto for zero-tuple
+    // rows) are accepted and reach ClickHouse (which is unreachable).
     for query in [
         "src_ip=10.0.0.1&dst_ip=%3A%3Affff%3A10.0.0.2&dst_port=443&asset_group=dmz",
         "dst_port=0",
         "dst_port=65535",
         "proto=TCP",
+        "proto=",
     ] {
         for path in ["/api/v1/alerts", "/api/v1/dashboard"] {
             let uri = format!("{path}?{query}");
@@ -218,6 +218,16 @@ async fn new_filter_validation_is_shared_by_alerts_and_dashboard() {
             assert_eq!(body_json(response).await["error"]["code"], "unavailable");
         }
     }
+
+    // The shared proto parser also accepts exact empty proto on timeseries.
+    let uri = "/api/v1/alerts/timeseries?proto=";
+    let response = app
+        .clone()
+        .oneshot(with_cookie(get(uri), &viewer))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+    assert_eq!(body_json(response).await["error"]["code"], "unavailable");
 }
 
 fn ipv4_mapped(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
@@ -972,7 +982,8 @@ async fn alert_list_enriches_triage_status_and_occurrence_counts() {
         .unwrap();
     assert_eq!(item_4001["triage_status"], "acknowledged");
 
-    // Detail and related keep their old shape: no list-only fields.
+    // Detail and related keep their old shape: effective triage state is
+    // attached, but list-only occurrence counts are omitted.
     let (status, detail) = get_json(
         &app,
         &viewer,
@@ -984,7 +995,7 @@ async fn alert_list_enriches_triage_status_and_occurrence_counts() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
-    assert!(detail.get("triage_status").is_none(), "{detail}");
+    assert_eq!(detail["triage_status"], "acknowledged", "{detail}");
     assert!(detail.get("alert_count").is_none(), "{detail}");
 
     let (status, related) = get_json(
@@ -994,11 +1005,14 @@ async fn alert_list_enriches_triage_status_and_occurrence_counts() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{related}");
-    assert!(related["base"].get("triage_status").is_none(), "{related}");
+    assert_eq!(
+        related["base"]["triage_status"], "acknowledged",
+        "{related}"
+    );
     assert!(related["base"].get("alert_count").is_none(), "{related}");
     for group in ["same_flow", "same_five_tuple", "same_src", "same_dst"] {
         for item in related[group].as_array().unwrap() {
-            assert!(item.get("triage_status").is_none(), "{group}: {item}");
+            assert!(!item["triage_status"].is_null(), "{group}: {item}");
             assert!(item.get("alert_count").is_none(), "{group}: {item}");
         }
     }

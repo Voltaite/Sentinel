@@ -74,6 +74,109 @@ export function protocolLabel(alert: Pick<AlertItem, 'proto' | 'app_proto'>): st
 	return proto;
 }
 
+const UNSPECIFIED_ADDRESS_VALUES = new Set([
+	'',
+	'::',
+	'0.0.0.0',
+	'::ffff:0.0.0.0',
+	'::ffff:0:0'
+]);
+
+function isZeroIpv6Address(text: string): boolean {
+	let value = text;
+	if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1);
+	const zoneIndex = value.indexOf('%');
+	if (zoneIndex >= 0) value = value.slice(0, zoneIndex);
+	if (value === '::' || value === '0::' || value === '::0') return true;
+	if (value.includes('.')) return false;
+	if (!value.includes(':')) return false;
+	const sides = value.split('::');
+	if (sides.length > 2) return false;
+	if (sides.length === 2) {
+		const pieces = [
+			...(sides[0] ? sides[0].split(':') : []),
+			...(sides[1] ? sides[1].split(':') : [])
+		];
+		return pieces.every((piece) => /^0{1,4}$/.test(piece));
+	}
+	const pieces = value.split(':');
+	return pieces.length === 8 && pieces.every((piece) => /^0{1,4}$/.test(piece));
+}
+
+/** True for empty or unspecified addresses (`::`, `0.0.0.0`, IPv4-mapped zero). */
+export function isUnspecifiedAddress(ip: string | null | undefined): boolean {
+	const trimmed = (ip ?? '').trim().toLowerCase();
+	if (UNSPECIFIED_ADDRESS_VALUES.has(trimmed)) return true;
+	return isZeroIpv6Address(trimmed);
+}
+
+export interface EndpointPairInput {
+	src_ip?: string | null;
+	src_port?: number | null;
+	dest_ip?: string | null;
+	dest_port?: number | null;
+}
+
+export interface EndpointFormatOptions {
+	includeSourcePort?: boolean;
+	includeDestPort?: boolean;
+}
+
+function formatEndpointSide(
+	ip: string | null | undefined,
+	port: number | null | undefined,
+	includePort: boolean
+): string {
+	if (isUnspecifiedAddress(ip)) return '—';
+	const text = ip ?? '';
+	if (!includePort || port === null || port === undefined) return text;
+	return `${text}:${port}`;
+}
+
+/**
+ * Format a source → destination endpoint pair. Unspecified sides collapse to
+ * `—`, and a pair with two unspecified sides renders as a single `—`.
+ */
+export function formatEndpointPair(
+	input: EndpointPairInput,
+	options: EndpointFormatOptions = {}
+): string {
+	const includeSourcePort = options.includeSourcePort ?? true;
+	const includeDestPort = options.includeDestPort ?? true;
+	const srcUnspecified = isUnspecifiedAddress(input.src_ip);
+	const destUnspecified = isUnspecifiedAddress(input.dest_ip);
+	if (srcUnspecified && destUnspecified) return '—';
+	return `${formatEndpointSide(input.src_ip, input.src_port, includeSourcePort)} → ${formatEndpointSide(
+		input.dest_ip,
+		input.dest_port,
+		includeDestPort
+	)}`;
+}
+
+/** Source → destination for raw alert rows and the alert drawer. */
+export function formatAlertEndpoints(
+	alert: Pick<AlertItem, 'src_ip' | 'src_port' | 'dest_ip' | 'dest_port'>
+): string {
+	return formatEndpointPair({
+		src_ip: alert.src_ip,
+		src_port: alert.src_port,
+		dest_ip: alert.dest_ip,
+		dest_port: alert.dest_port
+	});
+}
+
+/** Source → destination for folded group rows (source port is not shown). */
+export function formatGroupEndpoints(group: {
+	src_ip: string;
+	dst_ip: string;
+	dst_port: number;
+}): string {
+	return formatEndpointPair(
+		{ src_ip: group.src_ip, dest_ip: group.dst_ip, dest_port: group.dst_port },
+		{ includeSourcePort: false }
+	);
+}
+
 export interface EventTimeDisplay {
 	label: string;
 	title: string;
@@ -268,6 +371,7 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
 	behavior_new_fingerprint: '新增指纹',
 	behavior_self_signed: '自签证书',
 	behavior_exfil: '异常外传',
+	protocol_anomaly: '协议异常',
 	other: '其他'
 };
 

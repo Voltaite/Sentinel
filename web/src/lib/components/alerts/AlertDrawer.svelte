@@ -44,8 +44,10 @@
 		actionLabel,
 		categoryLabel,
 		eventTypeLabel,
+		formatAlertEndpoints,
 		formatBytes,
 		formatFlowId,
+		isUnspecifiedAddress,
 		mitreTacticLabel,
 		mitreTechniqueLabel,
 		pcapRefStatusLabel,
@@ -63,6 +65,7 @@
 		triageStatusMeta
 	} from '$lib/alerts/format';
 	import { parseBehaviorEvidence } from '$lib/alerts/behavior';
+	import { needsRawEvidence, parseAnomalyEvidence } from '$lib/alerts/anomaly';
 	import { formatAsn, formatCountryLabel } from '$lib/alerts/geo';
 	import { passiveHostProfileHref } from '$lib/assets/passive';
 	import { criticalityMeta } from '$lib/assets/model';
@@ -186,7 +189,12 @@
 			if (!alive) return;
 			detail = fresh;
 			detailError = null;
-			if (fresh.rule_source === 'behavior' && !rawEveLoaded && !rawEveRequest && !rawEveError) {
+			if (
+				needsRawEvidence(fresh.rule_source) &&
+				!rawEveLoaded &&
+				!rawEveRequest &&
+				!rawEveError
+			) {
 				void loadRawEve(fresh);
 			}
 		} catch (error) {
@@ -267,7 +275,7 @@
 		void loadTimeline(alert);
 		void loadPcap(alert);
 		void loadSuppressions();
-		if (alert.rule_source === 'behavior') {
+		if (needsRawEvidence(alert.rule_source)) {
 			void loadRawEve(alert);
 		}
 		return () => {
@@ -545,6 +553,9 @@
 	let behaviorEvidence = $derived(
 		detail.rule_source === 'behavior' ? parseBehaviorEvidence(rawEve) : null
 	);
+	let anomalyEvidence = $derived(
+		detail.rule_source === 'protocol_anomaly' ? parseAnomalyEvidence(rawEve) : null
+	);
 
 	const relatedSummary = $derived(related ? buildRelatedSummary(related) : null);
 	let relatedExpandedSteps = $state<Partial<Record<RelatedGroupKey, number>>>({});
@@ -663,8 +674,7 @@
 					{detail.sensor_id} · {detail.alert_id}
 				</p>
 				<p class="num mt-0.5 break-all text-[12px] text-ink-2">
-					{detail.src_ip}:{detail.src_port} → {detail.dest_ip}:{detail.dest_port} ·
-					{protocolLabel(detail)}
+					{formatAlertEndpoints(detail)} · {protocolLabel(detail)}
 				</p>
 			</div>
 			<div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
@@ -853,7 +863,7 @@
 					<div class="min-w-0">
 						<dt class="text-[12px] text-ink-3">源 → 目的</dt>
 						<dd class="num break-all text-[13px] text-ink-2">
-							{detail.src_ip}:{detail.src_port} → {detail.dest_ip}:{detail.dest_port}
+							{formatAlertEndpoints(detail)}
 						</dd>
 					</div>
 					<div class="min-w-0">
@@ -945,6 +955,87 @@
 				</section>
 			{/if}
 
+			<!-- Protocol anomaly evidence -->
+			{#if detail.rule_source === 'protocol_anomaly'}
+				<section
+					class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4"
+					data-testid="alert-anomaly-section"
+					aria-labelledby="alert-anomaly-heading"
+				>
+					<h3 id="alert-anomaly-heading" class="text-[13px] leading-5 font-semibold text-ink">
+						协议异常证据
+					</h3>
+					{#if rawEveLoading && !rawEveLoaded}
+						<p class="text-[12px] text-ink-3">正在加载协议异常证据…</p>
+					{:else if rawEveError && !rawEveLoaded}
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
+							role="alert"
+						>
+							<span class="break-words">协议异常证据加载失败。</span>
+							<button
+								type="button"
+								class="btn btn-sm btn-secondary"
+								onclick={() => void loadRawEve(detail)}
+							>
+								重试
+							</button>
+						</div>
+					{:else if anomalyEvidence}
+						<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+							<div class="min-w-0">
+								<dt class="text-[12px] text-ink-3">异常类型</dt>
+								<dd class="break-words text-[13px] text-ink-2">
+									{anomalyEvidence.typeLabel || '未知'}
+								</dd>
+							</div>
+							{#if anomalyEvidence.layerLabel}
+								<div class="min-w-0">
+									<dt class="text-[12px] text-ink-3">触发层级</dt>
+									<dd class="break-words text-[13px] text-ink-2">
+										{anomalyEvidence.layerLabel}
+									</dd>
+								</div>
+							{/if}
+							<div class="min-w-0">
+								<dt class="text-[12px] text-ink-3">事件标识</dt>
+								<dd class="break-words text-[13px] text-ink-2">
+									{anomalyEvidence.event || '—'}
+								</dd>
+							</div>
+							{#if anomalyEvidence.appProto}
+								<div class="min-w-0">
+									<dt class="text-[12px] text-ink-3">应用协议</dt>
+									<dd class="break-words text-[13px] text-ink-2">
+										{anomalyEvidence.appProto}
+									</dd>
+								</div>
+							{/if}
+							{#if anomalyEvidence.code}
+								<div class="min-w-0">
+									<dt class="text-[12px] text-ink-3">错误码</dt>
+									<dd class="break-words text-[13px] text-ink-2">
+										{anomalyEvidence.code}
+									</dd>
+								</div>
+							{/if}
+							{#if anomalyEvidence.description}
+								<div class="min-w-0 sm:col-span-2">
+									<dt class="text-[12px] text-ink-3">描述</dt>
+									<dd class="break-words text-[13px] text-ink-2">
+										{anomalyEvidence.description}
+									</dd>
+								</div>
+							{/if}
+						</dl>
+					{:else if rawEveLoaded}
+						<p class="text-[12px] text-ink-3">该告警没有可展示的协议异常证据。</p>
+					{:else}
+						<p class="text-[12px] text-ink-3">正在加载协议异常证据…</p>
+					{/if}
+				</section>
+			{/if}
+
 			<!-- Geo -->
 			<section
 				class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4"
@@ -958,55 +1049,75 @@
 					<div class="min-w-0" data-testid="alert-geo-src">
 						<dt class="text-[12px] text-ink-3">来源 IP</dt>
 						<dd class="min-w-0 break-words text-[13px] text-ink-2">
-							<span class="num break-all" data-testid="alert-geo-src-ip">{detail.src_ip}</span>
-							<span class="mt-0.5 block text-[12px] text-ink-3">
-								国家/地区：
-								<span data-testid="alert-geo-src-country">
-									{formatCountryLabel(detail.src_country, detail.src_ip)}
+							{#if isUnspecifiedAddress(detail.src_ip)}
+								<span class="num break-all" data-testid="alert-geo-src-ip">—</span>
+								<span
+									class="mt-0.5 block text-[12px] text-ink-3"
+									data-testid="alert-geo-src-unavailable"
+								>
+									无可用地理信息
 								</span>
-								<span aria-hidden="true"> · </span>
-								ASN：
-								<span class="num" data-testid="alert-geo-src-asn">
-									{formatAsn(detail.src_asn)}
+							{:else}
+								<span class="num break-all" data-testid="alert-geo-src-ip">{detail.src_ip}</span>
+								<span class="mt-0.5 block text-[12px] text-ink-3">
+									国家/地区：
+									<span data-testid="alert-geo-src-country">
+										{formatCountryLabel(detail.src_country, detail.src_ip)}
+									</span>
+									<span aria-hidden="true"> · </span>
+									ASN：
+									<span class="num" data-testid="alert-geo-src-asn">
+										{formatAsn(detail.src_asn)}
+									</span>
 								</span>
-							</span>
-							<!-- eslint-disable svelte/no-navigation-without-resolve -->
-							<a
-								class="btn btn-sm btn-secondary mt-1.5"
-								data-testid="alert-src-ip-profile"
-								href={passiveHostProfileHref(detail.src_ip, 7, assetsPath)}
-								title="在被动发现中查看来源 IP 的主机画像"
-							>
-								查看 IP 画像
-							</a>
-							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								<!-- eslint-disable svelte/no-navigation-without-resolve -->
+								<a
+									class="btn btn-sm btn-secondary mt-1.5"
+									data-testid="alert-src-ip-profile"
+									href={passiveHostProfileHref(detail.src_ip, 7, assetsPath)}
+									title="在被动发现中查看来源 IP 的主机画像"
+								>
+									查看 IP 画像
+								</a>
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							{/if}
 						</dd>
 					</div>
 					<div class="min-w-0" data-testid="alert-geo-dst">
 						<dt class="text-[12px] text-ink-3">目的 IP</dt>
 						<dd class="min-w-0 break-words text-[13px] text-ink-2">
-							<span class="num break-all" data-testid="alert-geo-dst-ip">{detail.dest_ip}</span>
-							<span class="mt-0.5 block text-[12px] text-ink-3">
-								国家/地区：
-								<span data-testid="alert-geo-dst-country">
-									{formatCountryLabel(detail.dst_country, detail.dest_ip)}
+							{#if isUnspecifiedAddress(detail.dest_ip)}
+								<span class="num break-all" data-testid="alert-geo-dst-ip">—</span>
+								<span
+									class="mt-0.5 block text-[12px] text-ink-3"
+									data-testid="alert-geo-dst-unavailable"
+								>
+									无可用地理信息
 								</span>
-								<span aria-hidden="true"> · </span>
-								ASN：
-								<span class="num" data-testid="alert-geo-dst-asn">
-									{formatAsn(detail.dst_asn)}
+							{:else}
+								<span class="num break-all" data-testid="alert-geo-dst-ip">{detail.dest_ip}</span>
+								<span class="mt-0.5 block text-[12px] text-ink-3">
+									国家/地区：
+									<span data-testid="alert-geo-dst-country">
+										{formatCountryLabel(detail.dst_country, detail.dest_ip)}
+									</span>
+									<span aria-hidden="true"> · </span>
+									ASN：
+									<span class="num" data-testid="alert-geo-dst-asn">
+										{formatAsn(detail.dst_asn)}
+									</span>
 								</span>
-							</span>
-							<!-- eslint-disable svelte/no-navigation-without-resolve -->
-							<a
-								class="btn btn-sm btn-secondary mt-1.5"
-								data-testid="alert-dst-ip-profile"
-								href={passiveHostProfileHref(detail.dest_ip, 7, assetsPath)}
-								title="在被动发现中查看目的 IP 的主机画像"
-							>
-								查看 IP 画像
-							</a>
-							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								<!-- eslint-disable svelte/no-navigation-without-resolve -->
+								<a
+									class="btn btn-sm btn-secondary mt-1.5"
+									data-testid="alert-dst-ip-profile"
+									href={passiveHostProfileHref(detail.dest_ip, 7, assetsPath)}
+									title="在被动发现中查看目的 IP 的主机画像"
+								>
+									查看 IP 画像
+								</a>
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							{/if}
 						</dd>
 					</div>
 				</dl>

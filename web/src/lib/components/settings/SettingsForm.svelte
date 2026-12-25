@@ -81,9 +81,9 @@
 			const value = patch[field.key];
 			if (field.kind === 'boolean') {
 				baseDraft.fields[field.key] = Boolean(value);
-			} else if (field.kind === 'uids') {
+			} else if (field.kind === 'uids' || field.kind === 'list') {
 				baseDraft.fields[field.key] = Array.isArray(value)
-					? value.join(', ')
+					? value.map(String).join(', ')
 					: String(value ?? '');
 			} else {
 				baseDraft.fields[field.key] =

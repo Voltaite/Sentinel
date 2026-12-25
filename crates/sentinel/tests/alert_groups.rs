@@ -218,6 +218,8 @@ fn valid_group_body(status: &str) -> serde_json::Value {
 
 const EVENTS_KEY: &str =
     "sensor_id=sensor-a&src_ip=10.0.0.1&dst_ip=10.0.0.10&dst_port=443&proto=TCP";
+const EVENTS_KEY_EMPTY_PROTO: &str =
+    "sensor_id=sensor-a&src_ip=%3A%3A&dst_ip=%3A%3A&dst_port=0&proto=";
 
 #[tokio::test]
 async fn validation_rbac_and_csrf_run_before_clickhouse() {
@@ -243,7 +245,7 @@ async fn validation_rbac_and_csrf_run_before_clickhouse() {
         ("src_ip=not-an-ip", "src_ip"),
         ("dst_ip=", "dst_ip"),
         ("dst_port=65536", "dst_port"),
-        ("proto=", "proto"),
+        ("proto=%20", "proto"),
         (long_proto_query.as_str(), "proto"),
         ("asset_group=", "asset_group"),
         (long_group_query.as_str(), "asset_group"),
@@ -302,7 +304,7 @@ async fn validation_rbac_and_csrf_run_before_clickhouse() {
             "dst_port",
         ),
         (
-            "sensor_id=sensor-a&src_ip=10.0.0.1&dst_ip=10.0.0.10&dst_port=443&proto=".to_owned(),
+            "sensor_id=sensor-a&src_ip=10.0.0.1&dst_ip=10.0.0.10&dst_port=443&proto=%20".to_owned(),
             "proto",
         ),
         (
@@ -350,6 +352,7 @@ async fn validation_rbac_and_csrf_run_before_clickhouse() {
         "/api/v1/alerts/groups",
         "/api/v1/alerts/groups?limit=1&status=acknowledged&q=ignored",
         "/api/v1/alerts/groups?asset_group=dmz&severity=1&src_ip=10.0.0.1&proto=TCP",
+        "/api/v1/alerts/groups?proto=",
     ] {
         let response = app
             .clone()
@@ -362,6 +365,7 @@ async fn validation_rbac_and_csrf_run_before_clickhouse() {
     }
     for query in [
         EVENTS_KEY.to_owned(),
+        EVENTS_KEY_EMPTY_PROTO.to_owned(),
         format!("{EVENTS_KEY}&limit=1&status=acknowledged&q=ignored"),
         format!(
             "{EVENTS_KEY}&from=2026-12-16T01:00:00Z&to=2026-12-16T02:00:00Z&severity=1&src_ip=10.0.0.1&dst_ip=%3A%3Affff%3A10.0.0.10"
@@ -378,8 +382,9 @@ async fn validation_rbac_and_csrf_run_before_clickhouse() {
         assert_eq!(body["error"]["code"], "unavailable", "{uri}");
     }
 
-    // Shared flat alert list proto validation.
-    for query in ["proto=".to_owned(), format!("proto={long_proto}")] {
+    // Shared flat alert list proto validation: only exact empty proto is
+    // accepted; whitespace-only and overlong values stay invalid.
+    for query in ["proto=%20".to_owned(), format!("proto={long_proto}")] {
         let uri = format!("/api/v1/alerts?{query}");
         let response = app
             .clone()
@@ -393,6 +398,14 @@ async fn validation_rbac_and_csrf_run_before_clickhouse() {
             "{uri}"
         );
     }
+    let uri = "/api/v1/alerts?proto=";
+    let response = app
+        .clone()
+        .oneshot(with_cookie(get(uri), &viewer))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+    assert_eq!(body_json(response).await["error"]["code"], "unavailable");
 
     // Viewer may not write; cookie writes without CSRF are rejected too.
     let response = app
@@ -651,6 +664,32 @@ async fn validation_rbac_and_csrf_run_before_clickhouse() {
                 "POST",
                 "/api/v1/alerts/groups/state",
                 valid_group_body("acknowledged"),
+            ),
+            &analyst,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["error"]["code"], "unavailable");
+
+    // Empty-proto (zero-tuple anomaly) group keys pass validation and reach
+    // ClickHouse too.
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            json_request(
+                "POST",
+                "/api/v1/alerts/groups/state",
+                serde_json::json!({
+                    "groups": [{
+                        "sensor_id": "sensor-a",
+                        "src_ip": "::",
+                        "dst_ip": "::",
+                        "dst_port": 0,
+                        "proto": ""
+                    }],
+                    "status": "acknowledged"
+                }),
             ),
             &analyst,
         ))

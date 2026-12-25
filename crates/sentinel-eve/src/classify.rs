@@ -15,7 +15,8 @@ use crate::model::Event;
 
 /// Event type stored in the ClickHouse `event_type` column.
 ///
-/// The variants cover PLAN appendix B's eleven Chinese labels; [`EventType::label_zh`]
+/// The variants cover PLAN appendix B's eleven Chinese labels plus the
+/// protocol-anomaly kind written by the anomaly ingest path; [`EventType::label_zh`]
 /// returns the label itself and [`EventType::as_str`] a stable snake_case id
 /// for logs and configuration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -40,6 +41,8 @@ pub enum EventType {
     Exfiltration,
     /// 远程访问: remote administration tools.
     RemoteAccess,
+    /// 协议异常: Suricata protocol anomaly events.
+    ProtocolAnomaly,
     /// Anything the map did not match.
     #[default]
     Other,
@@ -60,6 +63,7 @@ impl EventType {
             EventType::Mining => "mining",
             EventType::Exfiltration => "exfiltration",
             EventType::RemoteAccess => "remote_access",
+            EventType::ProtocolAnomaly => "protocol_anomaly",
             EventType::Other => "other",
         }
     }
@@ -78,6 +82,7 @@ impl EventType {
             EventType::Mining => "挖矿",
             EventType::Exfiltration => "数据外传",
             EventType::RemoteAccess => "远程访问",
+            EventType::ProtocolAnomaly => "协议异常",
             EventType::Other => "其他",
         }
     }

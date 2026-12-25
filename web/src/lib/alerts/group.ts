@@ -88,8 +88,7 @@ export function parseGroupKey(key: string): GroupKeyFields | null {
 		!Number.isInteger(dstPort) ||
 		dstPort < 0 ||
 		dstPort > 65535 ||
-		typeof proto !== 'string' ||
-		!proto.trim()
+		typeof proto !== 'string'
 	) {
 		return null;
 	}
@@ -98,7 +97,7 @@ export function parseGroupKey(key: string): GroupKeyFields | null {
 		src_ip: srcIp,
 		dst_ip: dstIp,
 		dst_port: dstPort,
-		proto
+		proto: proto.trim()
 	};
 }
 
@@ -304,7 +303,8 @@ const GROUP_RULE_SOURCE_KEYS = new Set([
 	'local',
 	'abuse.ch/feodotracker',
 	'abuse.ch/sslbl-ja3',
-	'behavior'
+	'behavior',
+	'protocol_anomaly'
 ]);
 
 /**

@@ -34,10 +34,20 @@
 //! logged when the consumer stops; a failed asset or rule load is logged and
 //! retried. A background refresh loop re-reads the SQLite tables and the GeoIP
 //! directory, so an operator's edit reaches a running sensor without a restart.
+//!
+//! `anomaly` events are mapped to `protocol_anomaly` alerts through
+//! [`crate::anomaly::alert_row`] after passing [`crate::anomaly::AnomalyGate`]
+//! (`[anomaly]` switches, ignore list, dedupe window and per-minute cap). The
+//! gate lives outside the accept loop, so its state survives Suricata
+//! reconnects. Admitted anomaly alerts are enriched with
+//! [`Enricher::enrich_pair`] and queued with `try_send`: a full queue drops
+//! them and counts `anomaly_pressure_dropped_total` instead of blocking rule
+//! alerts.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use sentinel_eve::Event;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
@@ -46,6 +56,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, info, warn};
 
+use crate::anomaly::{AnomalyDecision, AnomalyGate};
 use crate::config::Config;
 use crate::enrich::{self, Enricher, GeoIpStore};
 use crate::ingest::{self, TableRow};
@@ -76,6 +87,9 @@ pub async fn run(
     let socket = &config.suricata.eve_socket;
     let mut reported_errors = 0u64;
     let mut events_since_stats = 0u64;
+    // Kept outside the accept loop so dedupe/rate state survives Suricata
+    // reconnects.
+    let mut anomaly_gate = AnomalyGate::from_config(&config.anomaly);
     // Only a process that actually bound the socket may unlink it on exit.
     // Without this, a second Sentinel that failed to bind could delete the
     // live instance's socket when it stops.
@@ -245,6 +259,32 @@ pub async fn run(
                             })
                             .await;
                         submit(&sender, TableRow::Stats(Box::new(row)), &telemetry).await;
+                        continue;
+                    }
+
+                    if let Event::Anomaly(anomaly) = &event {
+                        match anomaly_gate.check(&config.sensor.id, anomaly, Instant::now()) {
+                            AnomalyDecision::Admit => {
+                                let enrichment = enricher
+                                    .enrich_pair(anomaly.common.src_ip, anomaly.common.dest_ip);
+                                if let Some(row) = ingest::map_event_with(
+                                    &event,
+                                    &config.sensor.id,
+                                    sentinel_eve::EventType::Other,
+                                    chrono::Duration::zero(),
+                                    Some(&enrichment),
+                                ) {
+                                    submit_anomaly(&sender, row, &telemetry);
+                                }
+                            }
+                            AnomalyDecision::Disabled | AnomalyDecision::Filtered => {
+                                telemetry.record_anomaly_filtered();
+                            }
+                            AnomalyDecision::Deduped => telemetry.record_anomaly_deduped(),
+                            AnomalyDecision::RateLimited => {
+                                telemetry.record_anomaly_rate_limited();
+                            }
+                        }
                         continue;
                     }
 
@@ -491,6 +531,29 @@ async fn submit(sender: &mpsc::Sender<TableRow>, row: TableRow, telemetry: &Tele
     }
 }
 
+/// Queue an admitted anomaly alert without blocking rule alerts.
+///
+/// Anomaly alerts are still `alerts` rows, so `alerts_total` and
+/// `anomaly_alerts_total` count them before queueing (including pressure
+/// drops); a full queue drops the row and records
+/// `anomaly_pressure_dropped_total` instead of waiting for space.
+fn submit_anomaly(sender: &mpsc::Sender<TableRow>, row: TableRow, telemetry: &Telemetry) {
+    telemetry.record_alert();
+    telemetry.record_anomaly_alert();
+    match sender.try_send(row) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            telemetry.record_anomaly_pressure_drop();
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            debug!(
+                target: "sentinel::consumer",
+                "writer stopped; dropping a late anomaly alert"
+            );
+        }
+    }
+}
+
 fn queue_depth(sender: &mpsc::Sender<TableRow>) -> u32 {
     let depth = sender.max_capacity().saturating_sub(sender.capacity());
     u32::try_from(depth.min(1 << 31)).unwrap_or(u32::MAX)
@@ -587,6 +650,40 @@ mod tests {
 
         // The first event still made it through.
         assert!(receiver.try_recv().is_ok());
+    }
+
+    fn anomaly_row() -> TableRow {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/eve/anomaly.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = text.lines().find(|line| line.starts_with('{')).unwrap();
+        let event = Event::parse_line(line).unwrap();
+        crate::ingest::map_event(
+            &event,
+            "s",
+            sentinel_eve::EventType::Other,
+            chrono::Duration::zero(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn anomaly_alerts_are_try_sent_and_pressure_dropped_without_blocking() {
+        let telemetry = Telemetry::new(1);
+        let (sender, mut receiver) = mpsc::channel(1);
+
+        submit_anomaly(&sender, anomaly_row(), &telemetry);
+        submit_anomaly(&sender, anomaly_row(), &telemetry);
+        let snapshot = telemetry.snapshot().await;
+        assert_eq!(snapshot.alerts_total, 2);
+        assert_eq!(snapshot.anomaly_alerts_total, 2);
+        assert_eq!(snapshot.anomaly_pressure_dropped_total, 1);
+        assert_eq!(snapshot.dropped_under_pressure, 0);
+
+        // The first anomaly row still made it through.
+        let first = receiver.try_recv().expect("first anomaly alert queued");
+        assert!(matches!(first, TableRow::Alert(row) if row.event_type == "protocol_anomaly"));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

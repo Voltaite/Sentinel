@@ -340,6 +340,21 @@ exfil_min_ratio = 0.8
 # 基线播种窗口（秒，3600..604800），必须不小于 lookback_secs。
 baseline_seed_window_secs = 86400
 
+[anomaly]
+# Suricata 协议异常告警接入总开关；修改后需要重启 serve 生效。
+enabled = true
+# 允许的 anomaly 类型（对应 Suricata `anomaly.types` 的 decode/stream/applayer）。
+decode_enabled = true
+stream_enabled = true
+applayer_enabled = true
+# 忽略的 anomaly.event 列表（匹配前 trim，大小写不敏感），最多 256 条，
+# 每条 1..128 字符且不含控制字符。
+ignore_events = []
+# 同一异常的告警去重窗口（秒，0..86400；0 关闭去重）。
+dedupe_window_secs = 300
+# 每分钟最多输出的异常告警数（0..100000；0 表示不限制）。
+max_alerts_per_minute = 60
+
 [ntp]
 # Manage host NTP configuration through Sentinel (systemd-timesyncd or chrony).
 enabled = true

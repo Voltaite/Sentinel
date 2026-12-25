@@ -156,7 +156,7 @@
           {
             "name": "proto",
             "in": "query",
-            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -486,7 +486,7 @@
           {
             "name": "proto",
             "in": "query",
-            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -643,7 +643,7 @@
           {
             "name": "proto",
             "in": "query",
-            "description": "Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "description": "Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; empty for zero-tuple alerts; at most 64 UTF-8 bytes",
             "required": true,
             "schema": {
               "type": "string"
@@ -1048,7 +1048,7 @@
           {
             "name": "proto",
             "in": "query",
-            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes",
+            "description": "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes",
             "required": false,
             "schema": {
               "type": "string"
@@ -9308,7 +9308,7 @@
           },
           "proto": {
             "type": "string",
-            "description": "Transport protocol of the group (exact, case-sensitive, e.g. `TCP`)."
+            "description": "Transport protocol of the group (exact, case-sensitive, e.g. `TCP`;\nempty for zero-tuple alerts such as protocol anomalies, at most 64\nUTF-8 bytes)."
           },
           "sensor_id": {
             "type": "string",
@@ -11727,6 +11727,11 @@
           "clickhouse_healthy",
           "events_total",
           "alerts_total",
+          "anomaly_alerts_total",
+          "anomaly_filtered_total",
+          "anomaly_deduped_total",
+          "anomaly_rate_limited_total",
+          "anomaly_pressure_dropped_total",
           "flows_total",
           "stats_total",
           "parse_errors",
@@ -11747,6 +11752,36 @@
             "type": "integer",
             "format": "int64",
             "description": "Alert events queued since startup.",
+            "minimum": 0
+          },
+          "anomaly_alerts_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Protocol anomaly alerts admitted by the gate since startup (recorded\nbefore queueing, includes pressure drops).",
+            "minimum": 0
+          },
+          "anomaly_deduped_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Protocol anomaly events dropped by the dedupe window since startup.",
+            "minimum": 0
+          },
+          "anomaly_filtered_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Protocol anomaly events rejected as disabled or filtered since startup.",
+            "minimum": 0
+          },
+          "anomaly_pressure_dropped_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Admitted protocol anomaly alerts dropped because the queue was full\nsince startup.",
+            "minimum": 0
+          },
+          "anomaly_rate_limited_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Protocol anomaly events rejected by the per-minute cap since startup.",
             "minimum": 0
           },
           "clickhouse_healthy": {
@@ -15857,6 +15892,69 @@
         "type": "object",
         "description": "Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`.",
         "properties": {
+          "anomaly_applayer_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`anomaly.applayer_enabled`.",
+            "default": null
+          },
+          "anomaly_decode_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`anomaly.decode_enabled`.",
+            "default": null
+          },
+          "anomaly_dedupe_window_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`anomaly.dedupe_window_secs`.",
+            "default": null,
+            "minimum": 0
+          },
+          "anomaly_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`anomaly.enabled`: master switch for Suricata anomaly alert ingestion.",
+            "default": null
+          },
+          "anomaly_ignore_events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "`anomaly.ignore_events`: anomaly event names to ignore.",
+            "default": null
+          },
+          "anomaly_max_alerts_per_minute": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`anomaly.max_alerts_per_minute`.",
+            "default": null,
+            "minimum": 0
+          },
+          "anomaly_stream_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`anomaly.stream_enabled`.",
+            "default": null
+          },
           "auth_require_auth": {
             "type": [
               "boolean",
@@ -16722,11 +16820,53 @@
           "behavior_exfil_min_bytes",
           "behavior_exfil_min_ratio",
           "behavior_baseline_seed_window_secs",
+          "anomaly_enabled",
+          "anomaly_decode_enabled",
+          "anomaly_stream_enabled",
+          "anomaly_applayer_enabled",
+          "anomaly_ignore_events",
+          "anomaly_dedupe_window_secs",
+          "anomaly_max_alerts_per_minute",
           "drift",
           "drift_files",
           "needs_restart"
         ],
         "properties": {
+          "anomaly_applayer_enabled": {
+            "type": "boolean",
+            "description": "Accept Suricata `applayer` anomaly events."
+          },
+          "anomaly_decode_enabled": {
+            "type": "boolean",
+            "description": "Accept Suricata `decode` anomaly events."
+          },
+          "anomaly_dedupe_window_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Anomaly alert deduplication window in seconds.",
+            "minimum": 0
+          },
+          "anomaly_enabled": {
+            "type": "boolean",
+            "description": "Whether Suricata anomaly alert ingestion is enabled."
+          },
+          "anomaly_ignore_events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`anomaly.event` values ignored by ingest."
+          },
+          "anomaly_max_alerts_per_minute": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum anomaly alerts per minute, `0` means unlimited.",
+            "minimum": 0
+          },
+          "anomaly_stream_enabled": {
+            "type": "boolean",
+            "description": "Accept Suricata `stream` anomaly events."
+          },
           "applied_version": {
             "type": [
               "integer",

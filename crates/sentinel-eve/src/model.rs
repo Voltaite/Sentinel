@@ -477,13 +477,24 @@ pub struct AnomalyEvent {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct Anomaly {
     /// Anomaly kind as written by the JSON key `type` (`decode`, `flow`,
-    /// `applayer`).
+    /// `applayer`, or `unknown` on Suricata 8).
     #[serde(rename = "type")]
     pub anomaly_type: Option<String>,
-    /// Anomaly event name.
+    /// Anomaly event name. Suricata 8 writes dotted lowercase names such as
+    /// `decoder.ipv4.trunc_pkt`; older versions wrote upper-case names such as
+    /// `IPV4_TRUNC_PKT`.
     pub event: Option<String>,
-    /// Decoder or app-layer that raised the anomaly.
+    /// Decoder or app-layer that raised the anomaly. Suricata 8 app-layer
+    /// anomalies use `proto_detect`, `parser` or `proto_parser`; older
+    /// versions used a protocol name such as `smb`.
     pub layer: Option<String>,
+    /// Unknown anomaly event code (`type: "unknown"`).
+    pub code: Option<u32>,
+    /// Application protocol identified for app-layer anomalies (Suricata 8).
+    pub app_proto: Option<String>,
+    /// Optional human-readable description (accepted when present, though
+    /// Suricata 8.0.8 does not emit it).
+    pub description: Option<String>,
 }
 
 /// A `stats` event.

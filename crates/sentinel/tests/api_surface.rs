@@ -683,6 +683,13 @@ fn openapi_settings_contract_drops_versions_drafts_and_rollback() {
         "behavior_exfil_min_bytes",
         "behavior_exfil_min_ratio",
         "behavior_baseline_seed_window_secs",
+        "anomaly_enabled",
+        "anomaly_decode_enabled",
+        "anomaly_stream_enabled",
+        "anomaly_applayer_enabled",
+        "anomaly_ignore_events",
+        "anomaly_dedupe_window_secs",
+        "anomaly_max_alerts_per_minute",
     ] {
         assert!(
             settings.contains_key(field),
@@ -720,6 +727,13 @@ fn openapi_settings_contract_drops_versions_drafts_and_rollback() {
         "behavior_exfil_min_bytes",
         "behavior_exfil_min_ratio",
         "behavior_baseline_seed_window_secs",
+        "anomaly_enabled",
+        "anomaly_decode_enabled",
+        "anomaly_stream_enabled",
+        "anomaly_applayer_enabled",
+        "anomaly_ignore_events",
+        "anomaly_dedupe_window_secs",
+        "anomaly_max_alerts_per_minute",
     ] {
         assert!(patch.contains_key(field), "SettingsPatch missing {field}");
     }

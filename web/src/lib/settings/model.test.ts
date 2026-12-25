@@ -136,6 +136,13 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		behavior_exfil_min_bytes: 104857600,
 		behavior_exfil_min_ratio: 0.8,
 		behavior_baseline_seed_window_secs: 86400,
+		anomaly_enabled: true,
+		anomaly_decode_enabled: true,
+		anomaly_stream_enabled: true,
+		anomaly_applayer_enabled: true,
+		anomaly_ignore_events: [],
+		anomaly_dedupe_window_secs: 300,
+		anomaly_max_alerts_per_minute: 60,
 		applied_version: 3,
 		last_apply: {
 			version: 3,
@@ -392,6 +399,7 @@ describe('dirtyFieldsByGroup', () => {
 		expect(counts.storage).toBe(1);
 		expect(counts.geoip).toBe(0);
 		expect(counts.behavior).toBe(0);
+		expect(counts.anomaly).toBe(0);
 	});
 });
 
@@ -1613,6 +1621,273 @@ describe('behavior detection settings', () => {
 				'behavior.baseline_seed_window_secs: 3599 must be between 3600 and 604800'
 			)
 		).toBe('基线冷启动播种窗口（秒）必须在 3600 到 604800 之间。');
+	});
+});
+
+describe('protocol anomaly settings', () => {
+	const anomalyKeys = [
+		'anomaly_enabled',
+		'anomaly_decode_enabled',
+		'anomaly_stream_enabled',
+		'anomaly_applayer_enabled',
+		'anomaly_ignore_events',
+		'anomaly_dedupe_window_secs',
+		'anomaly_max_alerts_per_minute'
+	] as const;
+
+	function draftWith(
+		initial: SettingsDraft,
+		fields: Partial<Record<string, string | boolean>>
+	): SettingsDraft {
+		return {
+			...initial,
+			fields: { ...initial.fields, ...fields } as SettingsDraft['fields']
+		};
+	}
+
+	it('defines the anomaly group with 7 labeled fields and readable defaults', () => {
+		const fields = fieldsForGroup('anomaly');
+		expect(fields).toHaveLength(7);
+		expect(fields.map((field) => field.key)).toEqual([...anomalyKeys]);
+		for (const field of fields) {
+			expect(field.configKey, field.key).toBe(`anomaly.${field.key.slice('anomaly_'.length)}`);
+			expect(field.label, field.key).toMatch(/[\u4e00-\u9fff]/);
+			expect(field.label, field.key).not.toMatch(/anomaly/i);
+			expect(field.help, field.key).toBeTruthy();
+			expect(field.help, field.key).toContain('重启');
+			expect(field.help?.match(/重启/g)?.length, field.key).toBe(1);
+			expect(SETTINGS_FIELD_BY_KEY[field.key]).toBe(field);
+		}
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_enabled).toMatchObject({
+			label: '启用协议异常告警',
+			kind: 'boolean'
+		});
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_decode_enabled.label).toBe('收录解码层异常');
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_stream_enabled.label).toBe('收录流层异常');
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_applayer_enabled.label).toBe('收录应用层异常');
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_ignore_events).toMatchObject({
+			label: '忽略的事件列表',
+			kind: 'list',
+			placeholder: '留空表示不过滤；多个事件名用逗号或空格分隔'
+		});
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_dedupe_window_secs).toMatchObject({
+			label: '去重冷却窗口（秒）',
+			kind: 'number',
+			min: 0,
+			max: 86_400
+		});
+		expect(SETTINGS_FIELD_BY_KEY.anomaly_max_alerts_per_minute).toMatchObject({
+			label: '每分钟入库上限（条）',
+			kind: 'number',
+			min: 0,
+			max: 100_000
+		});
+
+		const draft = settingsToDraft(makeSettings());
+		expect(draft.fields.anomaly_enabled).toBe(true);
+		expect(draft.fields.anomaly_decode_enabled).toBe(true);
+		expect(draft.fields.anomaly_stream_enabled).toBe(true);
+		expect(draft.fields.anomaly_applayer_enabled).toBe(true);
+		expect(draft.fields.anomaly_ignore_events).toBe('');
+		expect(draft.fields.anomaly_dedupe_window_secs).toBe('300');
+		expect(draft.fields.anomaly_max_alerts_per_minute).toBe('60');
+
+		const withList = settingsToDraft(
+			makeSettings({
+				anomaly_ignore_events: ['decoder.ipv4.trunc_pkt', 'stream.reassembly_gap']
+			})
+		);
+		expect(withList.fields.anomaly_ignore_events).toBe(
+			'decoder.ipv4.trunc_pkt, stream.reassembly_gap'
+		);
+	});
+
+	it('builds a typed anomaly patch and counts dirty fields under the anomaly group', () => {
+		const initial = settingsToDraft(makeSettings());
+		const draft = draftWith(initial, {
+			anomaly_enabled: false,
+			anomaly_ignore_events: ' decoder.ipv4.trunc_pkt, stream.reassembly_gap  ',
+			anomaly_dedupe_window_secs: '0',
+			anomaly_max_alerts_per_minute: '100000'
+		});
+		const result = buildPatch(initial, draft, { passwordConfigured: false });
+		expect(result.errors).toEqual({});
+		expect(result.patch).toEqual({
+			anomaly_enabled: false,
+			anomaly_ignore_events: ['decoder.ipv4.trunc_pkt', 'stream.reassembly_gap'],
+			anomaly_dedupe_window_secs: 0,
+			anomaly_max_alerts_per_minute: 100000
+		});
+		expect(result.changed).toEqual([
+			'anomaly_enabled',
+			'anomaly_ignore_events',
+			'anomaly_dedupe_window_secs',
+			'anomaly_max_alerts_per_minute'
+		]);
+		expect(dirtyFieldsByGroup(initial, draft).anomaly).toBe(4);
+	});
+
+	it('splits lists on commas or whitespace and saves an empty list as []', () => {
+		const initial = settingsToDraft(makeSettings());
+		const split = buildPatch(
+			initial,
+			draftWith(initial, { anomaly_ignore_events: 'decoder.a  decoder.b,decoder.c，decoder.d' }),
+			{ passwordConfigured: false }
+		);
+		expect(split.errors).toEqual({});
+		expect((split.patch as Record<string, unknown>).anomaly_ignore_events).toEqual([
+			'decoder.a',
+			'decoder.b',
+			'decoder.c',
+			'decoder.d'
+		]);
+
+		const nonEmptyInitial = settingsToDraft(
+			makeSettings({ anomaly_ignore_events: ['decoder.ipv4.trunc_pkt'] })
+		);
+		const cleared = buildPatch(
+			nonEmptyInitial,
+			draftWith(nonEmptyInitial, { anomaly_ignore_events: '   ' }),
+			{ passwordConfigured: false }
+		);
+		expect(cleared.errors).toEqual({});
+		expect((cleared.patch as Record<string, unknown>).anomaly_ignore_events).toEqual([]);
+	});
+
+	it('rejects out-of-range anomaly numbers and invalid lists with Chinese messages', () => {
+		const initial = settingsToDraft(makeSettings());
+		const numberCases: Array<[string, string]> = [
+			['anomaly_dedupe_window_secs', '-1'],
+			['anomaly_dedupe_window_secs', '86401'],
+			['anomaly_max_alerts_per_minute', '-1'],
+			['anomaly_max_alerts_per_minute', '100001'],
+			['anomaly_max_alerts_per_minute', 'abc']
+		];
+		for (const [key, value] of numberCases) {
+			const result = buildPatch(initial, draftWith(initial, { [key]: value }), {
+				passwordConfigured: false
+			});
+			expect(result.errors[key], `${key}=${value}`).toBeDefined();
+			expect((result.patch as Record<string, unknown>)[key], `${key}=${value}`).toBeUndefined();
+		}
+		const tooHigh = buildPatch(
+			initial,
+			draftWith(initial, { anomaly_dedupe_window_secs: '86401' }),
+			{ passwordConfigured: false }
+		);
+		expect(tooHigh.errors.anomaly_dedupe_window_secs).toContain('86400');
+
+		const tooManyItems = Array.from({ length: 257 }, (_, index) => `decoder.e${index}`).join(',');
+		const tooLongItem = 'a'.repeat(129);
+		const listCases: Array<[string, RegExp]> = [
+			[tooManyItems, /256/],
+			[tooLongItem, /128/],
+			['decoder.a\u0007decoder.b', /控制字符/],
+			['decoder.a\ndecoder.b', /控制字符/]
+		];
+		for (const [value, pattern] of listCases) {
+			const result = buildPatch(
+				initial,
+				draftWith(initial, { anomaly_ignore_events: value }),
+				{ passwordConfigured: false }
+			);
+			expect(result.errors.anomaly_ignore_events, value).toMatch(pattern);
+			expect(
+				(result.patch as Record<string, unknown>).anomaly_ignore_events,
+				value
+			).toBeUndefined();
+		}
+	});
+
+	it('maps anomaly backend error fields back to form fields', () => {
+		expect(settingsFieldKeyForError('anomaly_ignore_events')).toBe('anomaly_ignore_events');
+		expect(settingsFieldKeyForError('anomaly.ignore_events')).toBe('anomaly_ignore_events');
+		expect(settingsFieldKeyForError('anomaly.dedupe_window_secs')).toBe(
+			'anomaly_dedupe_window_secs'
+		);
+		expect(settingsFieldKeyForError('anomaly.max_alerts_per_minute')).toBe(
+			'anomaly_max_alerts_per_minute'
+		);
+		expect(settingsFieldKeyForError('anomaly.enabled')).toBe('anomaly_enabled');
+		const mapped = errorFieldErrors(
+			new ApiError(400, 'invalid_argument', 'anomaly.ignore_events: must have at most 256 entries', {
+				field: 'anomaly.ignore_events'
+			})
+		);
+		expect(mapped).toEqual({
+			anomaly_ignore_events: '忽略的事件列表条目数不能超过 256。'
+		});
+		expect(settingsFieldKeyForError('anomaly.ignore_events[0]')).toBe('anomaly_ignore_events');
+	});
+
+	it('translates anomaly backend validation details into actionable Chinese', () => {
+		expect(translateValidationDetail('anomaly.dedupe_window_secs: must be at most 86400')).toBe(
+			'去重冷却窗口（秒）不能超过 86400。'
+		);
+		expect(
+			translateValidationDetail('anomaly.dedupe_window_secs: must be between 0 and 86400')
+		).toBe('去重冷却窗口（秒）必须在 0 到 86400 之间。');
+		expect(
+			translateValidationDetail('anomaly.max_alerts_per_minute: must be at most 100000')
+		).toBe('每分钟入库上限（条）不能超过 100000。');
+		expect(translateValidationDetail('anomaly.ignore_events[0]: must not be empty')).toBe(
+			'忽略的事件列表不能为空。'
+		);
+		expect(
+			translateValidationDetail('anomaly.ignore_events[0]: must be at most 128 characters')
+		).toBe('忽略的事件列表长度不能超过 128 个字符。');
+		expect(
+			translateValidationDetail('anomaly.ignore_events[0]: must not contain control characters')
+		).toBe('忽略的事件列表不能包含控制字符。');
+		expect(
+			translateValidationDetail('anomaly.ignore_events: must have at most 256 entries')
+		).toBe('忽略的事件列表条目数不能超过 256。');
+		for (const detail of [
+			'anomaly.ignore_events[0]: must not be empty',
+			'anomaly.ignore_events[0]: must be at most 128 characters',
+			'anomaly.ignore_events[0]: must not contain control characters',
+			'anomaly.ignore_events: must have at most 256 entries'
+		]) {
+			const translated = translateValidationDetail(detail);
+			expect(translated, detail).toMatch(/[\u4e00-\u9fff]/);
+			expect(translated, detail).not.toContain('anomaly');
+			expect(translated, detail).not.toContain('must');
+		}
+		expect(
+			errorFieldErrors(
+				new ApiError(400, 'invalid_argument', 'must not contain control characters', {
+					field: 'anomaly.ignore_events[0]'
+				})
+			)
+		).toEqual({ anomaly_ignore_events: '不能包含控制字符。' });
+		expect(
+			errorFieldErrors(
+				new ApiError(400, 'invalid_argument', 'must not be empty', {
+					field: 'anomaly.ignore_events[0]'
+				})
+			)
+		).toEqual({ anomaly_ignore_events: '不能为空。' });
+		expect(
+			errorFieldErrors(
+				new ApiError(400, 'invalid_argument', 'must be at most 128 characters', {
+					field: 'anomaly.ignore_events[0]'
+				})
+			)
+		).toEqual({ anomaly_ignore_events: '长度不能超过 128 个字符。' });
+		expect(
+			errorFieldErrors(
+				new ApiError(400, 'invalid_argument', 'must have at most 256 entries', {
+					field: 'anomaly.ignore_events'
+				})
+			)
+		).toEqual({ anomaly_ignore_events: '条目数不能超过 256。' });
+		expect(
+			errorFieldErrors(
+				new ApiError(400, 'invalid_argument', 'must be between 0 and 86400', {
+					field: 'anomaly.dedupe_window_secs'
+				})
+			)
+		).toEqual({ anomaly_dedupe_window_secs: '必须在 0 到 86400 之间。' });
 	});
 });
 

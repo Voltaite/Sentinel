@@ -314,7 +314,9 @@ async fn a_cancelled_migration_releases_the_lock() {
 
     // A normal migration afterwards must not be blocked by a leaked lock (and
     // also creates the database if the cancelled attempt never got that far).
-    let retried = tokio::time::timeout(std::time::Duration::from_secs(15), store.migrate()).await;
+    // The release guard waits a 2s grace period plus up to 10s of retries, so
+    // allow enough headroom for a slow ClickHouse under parallel test load.
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(30), store.migrate()).await;
     assert!(
         matches!(retried, Ok(Ok(_))),
         "a cancelled migration left the lock stuck: {retried:?}"

@@ -117,6 +117,13 @@ function makeLastApply(overrides: Partial<SettingsLastApply> = {}): SettingsLast
 
 function makeSettings(overrides: Partial<SettingsSummary> = {}): SettingsSummary {
 	return {
+		anomaly_enabled: true,
+		anomaly_decode_enabled: true,
+		anomaly_stream_enabled: true,
+		anomaly_applayer_enabled: true,
+		anomaly_ignore_events: [],
+		anomaly_dedupe_window_secs: 300,
+		anomaly_max_alerts_per_minute: 60,
 		applied_version: 1,
 		last_apply: makeLastApply(),
 		needs_restart: [],

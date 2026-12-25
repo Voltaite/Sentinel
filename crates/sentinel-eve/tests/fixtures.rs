@@ -375,6 +375,75 @@ fn anomaly_and_stats_fixtures_parse() {
 }
 
 #[test]
+fn anomaly_suricata8_fixtures_parse_new_fields() {
+    let events = parse_all("anomaly-suricata8.jsonl");
+    assert_eq!(events.len(), 3);
+
+    let Event::Anomaly(decode) = &events[0] else {
+        panic!("first Suricata 8 anomaly line is not an anomaly event");
+    };
+    assert_eq!(decode.anomaly.anomaly_type.as_deref(), Some("decode"));
+    assert_eq!(
+        decode.anomaly.event.as_deref(),
+        Some("decoder.ipv4.trunc_pkt")
+    );
+    assert_eq!(decode.anomaly.layer, None);
+    assert_eq!(decode.anomaly.code, None);
+    assert_eq!(decode.anomaly.app_proto, None);
+    assert_eq!(decode.anomaly.description, None);
+    assert_eq!(decode.common.flow_id, None);
+    assert_eq!(decode.common.src_ip, None);
+
+    let Event::Anomaly(applayer) = &events[1] else {
+        panic!("second Suricata 8 anomaly line is not an anomaly event");
+    };
+    assert_eq!(applayer.anomaly.anomaly_type.as_deref(), Some("applayer"));
+    assert_eq!(
+        applayer.anomaly.event.as_deref(),
+        Some("applayer.proto_detection_failed")
+    );
+    assert_eq!(applayer.anomaly.layer.as_deref(), Some("proto_detect"));
+    assert_eq!(applayer.anomaly.app_proto.as_deref(), Some("http"));
+    assert_eq!(applayer.anomaly.code, None);
+    assert_eq!(applayer.common.flow_id, Some(6_000_000_003));
+    assert_eq!(applayer.common.app_proto.as_deref(), Some("http"));
+
+    let Event::Anomaly(unknown) = &events[2] else {
+        panic!("third Suricata 8 anomaly line is not an anomaly event");
+    };
+    assert_eq!(unknown.anomaly.anomaly_type.as_deref(), Some("unknown"));
+    assert_eq!(unknown.anomaly.event, None);
+    assert_eq!(unknown.anomaly.code, Some(42));
+    assert_eq!(unknown.anomaly.layer, None);
+}
+
+#[test]
+fn anomaly_fields_default_and_unknown_keys_are_ignored() {
+    let line = r#"{"timestamp":"2026-01-12T08:26:03.000000+0000","event_type":"anomaly","anomaly":{"type":"applayer","event":"applayer.proto_detection_failed","layer":"parser","app_proto":"dns","description":"parser stopped","unexpected":123}}"#;
+    let event = Event::parse_line(line).expect("anomaly line parses");
+    let Event::Anomaly(anomaly) = &event else {
+        panic!("line is not an anomaly event");
+    };
+    assert_eq!(anomaly.anomaly.anomaly_type.as_deref(), Some("applayer"));
+    assert_eq!(anomaly.anomaly.layer.as_deref(), Some("parser"));
+    assert_eq!(anomaly.anomaly.app_proto.as_deref(), Some("dns"));
+    assert_eq!(
+        anomaly.anomaly.description.as_deref(),
+        Some("parser stopped")
+    );
+    assert_eq!(anomaly.anomaly.code, None);
+    assert_eq!(event.raw(), line);
+
+    let minimal =
+        r#"{"timestamp":"2026-01-12T08:26:04.000000+0000","event_type":"anomaly","anomaly":{}}"#;
+    let event = Event::parse_line(minimal).expect("minimal anomaly line parses");
+    let Event::Anomaly(anomaly) = &event else {
+        panic!("minimal line is not an anomaly event");
+    };
+    assert_eq!(anomaly.anomaly, sentinel_eve::Anomaly::default());
+}
+
+#[test]
 fn unknown_event_type_is_preserved() {
     let events = parse_all("unknown.jsonl");
     assert_eq!(events.len(), 1);
@@ -422,6 +491,7 @@ fn raw_roundtrip_matches_each_fixture_line() {
         "http.jsonl",
         "tls.jsonl",
         "anomaly.jsonl",
+        "anomaly-suricata8.jsonl",
         "stats.jsonl",
         "unknown.jsonl",
     ] {
@@ -453,6 +523,11 @@ fn classify_prefers_category_over_tag_and_mitre() {
 
     let unknown = parse_all("unknown.jsonl");
     assert_eq!(classify(&unknown[0], &map), EventType::Other);
+
+    // Anomaly events are mapped by the ingest-side anomaly module, not by
+    // alert classification; classify keeps returning Other for non-alerts.
+    let anomalies = parse_all("anomaly.jsonl");
+    assert_eq!(classify(&anomalies[0], &map), EventType::Other);
 }
 
 #[test]
@@ -475,6 +550,8 @@ fn event_type_ids_and_labels_match_plan() {
     assert_eq!(EventType::MalwareC2.label_zh(), "恶意软件 / C2");
     assert_eq!(EventType::RemoteAccess.as_str(), "remote_access");
     assert_eq!(EventType::RemoteAccess.label_zh(), "远程访问");
+    assert_eq!(EventType::ProtocolAnomaly.as_str(), "protocol_anomaly");
+    assert_eq!(EventType::ProtocolAnomaly.label_zh(), "协议异常");
     assert_eq!(EventType::Other.as_str(), "other");
     assert_eq!(EventType::default(), EventType::Other);
 }

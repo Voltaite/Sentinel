@@ -150,6 +150,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 - `[behavior]`：周期行为检测引擎（在 `sentinel serve` 内运行），默认
   `enabled = false`，27 个配置项及校验范围见 §2.8；所有 `behavior.*` 字段均为
   重启生效（`needs_restart`），不支持热更新。
+- `[anomaly]`：协议异常告警接入，默认 `enabled = true`，7 个配置项及各层开关、
+  忽略列表、去重/限速语义见 §2.11；所有 `anomaly.*` 字段均为重启生效
+  （`needs_restart`），不支持热更新。
 - `[ntp]`：`enabled`（默认 `true`）与 `servers`（默认
   `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
   最多 8 个，启用时至少 1 个；合法主机名/IPv4/IPv6 字面量，不接受端口、空格、
@@ -169,8 +172,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 项保存后自动重启。
 
 1. **编辑与暂存**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
-   GeoIP / 行为检测 / 规则调度 / 认证安全”分组修改可编辑字段（行为检测分组含
-   27 个字段，默认关闭，见 §2.8；NTP 字段为 `ntp_enabled`/`ntp_servers`，位于
+   GeoIP / 行为检测 / 协议异常 / 规则调度 / 认证安全”分组修改可编辑字段（行为检测分组含
+   27 个字段，默认关闭，见 §2.8；协议异常分组含 7 个字段，默认开启，见 §2.11；
+   NTP 字段为 `ntp_enabled`/`ntp_servers`，位于
    设置页“时间同步”标签页，可查看主机状态并显式下发，见 §2.7）；修改即时加入
    仅浏览器内存的待保存队列（不持久化、不立即发写请求），
    顶栏「保存」按钮与保存队列面板展示待保存/失败/阻塞计数与阶段进度。点击顶栏
@@ -185,7 +189,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    `ntp.enabled`/`ntp.servers`），`needs_restart` 中的字段需重启 `sentinel serve`
    （`pcap.mode`、`pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
    `pcap.flows_dir`、`rules.sources`（含规则源访问密钥）、全部 `behavior.*` 27 个
-   键等；旧 `pcap.enabled`/
+   键、全部 `anomaly.*` 7 个键等；旧 `pcap.enabled`/
    `pcap_full_capture_ring` 仅在其改变有效 mode 时以 `pcap.mode` 报告，无实际变化的
    旧字段不触发重启）。NTP 配置变化会先经 `sentinel-control` helper 下发主机，失败
    则本次 apply 失败（`503 host_control_failed`）、保留当前生效配置（内部记录一条
@@ -759,7 +763,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   （「新增域名」）、`"behavior_new_asn"`（「新增 ASN」）、
   `"behavior_new_fingerprint"`（「新增指纹」）、`"behavior_self_signed"`
   （「自签证书」）、`"behavior_exfil"`（「异常外传」），共 6 种行为事件类型
-  （这些是行为引擎直接写入告警行的字符串，不扩展统一的 11 个 EventType 枚举）。
+  （这些是行为引擎直接写入告警行的字符串，不扩展统一的 EventType 枚举；当前枚举共 12 个含 `other` 与 `protocol_anomaly`）。
   固定 SID 9100001 周期信标、9100002 DNS 隧道/隐蔽信道、9100003 疑似挖矿、
   9100004 内网新主机首次发现、9100005 内网新服务首次发现、9100006 端口/主机扫描、
   9100007 新增域名、9100008 新增外联 ASN、9100009 新增 TLS 指纹、9100010 自签证书、
@@ -995,6 +999,157 @@ ClickHouse。
   一致；`/alerts` 与 `/flows` 的 `cidr` 参数仅这两个端点支持。详见
   `docs/KNOWN_ISSUES.md` §4.13、`docs/USER.md` §5A 与
   `docs/ARCHITECTURE.md` §3.4/§3.7/§4.7。
+
+### 2.11 协议异常接入（Suricata anomaly）
+
+`sentinel serve` 的常驻 consumer 把 Suricata EVE `anomaly` 事件映射为 `alerts`
+表中的协议异常告警（`event_type = "protocol_anomaly"`），不新增 ClickHouse 表或
+SQLite 迁移；过滤、去重与限速状态保存在进程内存。修改配置需重启 `sentinel serve`
+生效。
+
+配置键（`[anomaly]`，共 7 项，默认值与 `config/sentinel.example.toml` 一致；全部
+重启生效）：
+
+| 配置键 | 默认 | 校验范围/说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关；`false` 时所有 anomaly 事件计为过滤 |
+| `decode_enabled` | `true` | 收录 `decode` 层异常（如畸形报文、首部错误） |
+| `stream_enabled` | `true` | 收录 `stream` 层异常（如流重组与协议状态异常） |
+| `applayer_enabled` | `true` | 收录 `applayer` 层异常（协议识别/解析失败等） |
+| `ignore_events` | `[]` | 按 `anomaly.event` 忽略；最多 256 项，每项 trim 后 1..=128 字符且不含控制字符；大小写不敏感，原始名或归一化名任一匹配（兼容旧大写名与 8.0 点分小写名） |
+| `dedupe_window_secs` | `300` | 0..=86400；同一异常在固定窗口内只入库一次，`0` 关闭去重 |
+| `max_alerts_per_minute` | `60` | 0..=100000；60 秒固定窗口内的入库上限，`0` 表示不限制 |
+
+- `config check`、`serve` 启动与设置页 `PATCH /api/v1/settings` 共用同一校验；越界、
+  空忽略项、超长/含控制字符或超过 256 项的忽略列表均拒绝，设置页错误回填到对应
+  字段（`anomaly_*`）。
+- 设置页「协议异常」分组展示 7 个字段的中文标签与每个字段的“修改后需重启”提示；
+  `anomaly.*` 全部按 `needs_restart` 处理，保存应用后由自动重启流程重启
+  `sentinel serve` 才生效，不进入 `applied_runtime` 热更新列表。设置 API
+  `GET/PATCH /api/v1/settings` 使用 `anomaly_enabled`、`anomaly_decode_enabled`、
+  `anomaly_stream_enabled`、`anomaly_applayer_enabled`、`anomaly_ignore_events`、
+  `anomaly_dedupe_window_secs`、`anomaly_max_alerts_per_minute`；忽略列表在设置页
+  以逗号或空格分隔编辑（大小写不敏感）。
+
+字段解析与事件归一化：
+
+- `crates/sentinel-eve` 的 `Anomaly` 扩展为 `type`（`decode`、`stream`、`applayer`
+  或 `unknown`）、`event`、`layer`（8.0 的 `proto_detect`/`parser`/`proto_parser`
+  或旧协议名如 `smb`）、`app_proto`、`code`、`description`；未知字段忽略、缺失字段
+  为 `None`。Suricata 8.0.8 点分小写事件名（`decoder.ipv4.trunc_pkt`、
+  `stream.3whs_...`、`applayer.proto_detection_failed`）与旧版大写事件名
+  （`IPV4_TRUNC_PKT` 等）归一化后统一查表。fixture `fixtures/eve/anomaly.jsonl`
+  （旧格式）与 `fixtures/eve/anomaly-suricata8.jsonl`（含 decode/unknown 与缺省
+  五元组）覆盖两种格式。查表/归一化字段设字符上限（事件名查询 512、type/layer/
+  app_proto 各 128），事件名兜底展示会折叠控制字符/空白/双向控制与零宽格式字符并
+  截断 80 字符；写入 `alerts` 的 `proto` 截断至 32 字符、`app_proto` 截断至 64
+  字符。`AnomalyGate` 构造时预先把 `ignore_events` 规整为小写原始名与归一化名两个
+  集合，匹配时事件名截断到 512 字符后查集合，避免逐事件重复归一化。
+
+告警契约与映射：
+
+- 字段：`event_type = "protocol_anomaly"`（界面「协议异常」）、
+  `rule_source = "protocol_anomaly"`（界面「协议异常检测」）、`action = "allowed"`、
+  `rule_direction` 为空；`category` 为 `协议异常（解码层）`/`协议异常（流层）`/
+  `协议异常（应用层）`/`协议异常（未知层）`；`tags = ["协议异常", "解码"|"流"|
+  "应用层"|"未知"]`；`raw` 保留原始 EVE 整行（含 `anomaly` 的 `type`/`event`/
+  `layer`/`app_proto`/`code`/`description` 证据）；`signature_zh` 与中文签名同名
+  （内置区间回退，不写 SQLite 种子也不覆盖运维标签）。
+- 签名 ID 保留区间 `9200001..=9200099`（行为检测为 `9100001..=9100011`）。内置
+  87 条已知事件中文映射（`9200001..=9200087`，按解码层 / 流层 / 应用层排列）；
+  未收录事件按类型使用 4 个兜底 SID：`9200091` 解码、`9200092` 流、`9200093`
+  应用层、`9200094` 未知。签名统一以 `协议异常：` 开头：已知事件为
+  `协议异常：<中文短语>`；未归类事件为 `协议异常：解码未归类事件（<事件名>）`、
+  `协议异常：流未归类事件（<事件名>）`、`协议异常：应用层解析异常（<事件名>）`
+  （`layer` 为 `parser`/`proto_parser`）、`协议异常：应用层未归类事件（<事件名>）`
+  或 `协议异常：未知异常事件（<事件名>）`；事件名中的控制字符/空白折叠为空格并
+  截断至 80 字符；没有事件名但带 `code` 时为 `协议异常：未知异常代码 <code>`，二者
+  都没有时为 `协议异常：未知异常事件`。
+- severity：只使用 3（中）或 4（低），1/2 保留给已确认攻击/高危规则告警。解码层与
+  流层异常为 3；应用层异常在 `layer` 为 `parser`/`proto_parser` 时为 3，`layer`
+  为 `proto_detect`/其它或类型未知时为 4；内置已知表中 `APPLAYER_PROTO_DETECTION_FAILED`、
+  `APPLAYER_PROTO_DETECTION_SKIPPED`、`APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION`
+  等协议识别类事件为 4，其余已知事件按表（3 或 4）。`app_proto` 优先取
+  `anomaly.app_proto`，缺失时回退公共字段 `app_proto`。
+- 缺省字段：decode/stream 包级异常常无 `flow_id`/五元组/协议，告警行以 `flow_id=0`、
+  全零地址（接口/序列化仍为 `::`，界面统一显示「—」）、端口 0、空 `proto`/
+  `app_proto`（界面协议列显示「—」）保存；前端把 `::`、`0.0.0.0`、
+  `::ffff:0.0.0.0`、全零 IPv6 与空串都视为未指定地址：源/目的均未指定时端点整体
+  显示单个「—」，单侧未指定显示「— → 目的:端口」或「来源:端口 → —」，Geo 区块
+  该侧只显示「—」与「无可用地理信息」且不渲染 IP 画像链接。`flow_id=0` 的告警不
+  进入同流关联、`/timeline` 与 PCAP 提取/下载（返回空列表）；`/related` 对未指定
+  地址跳过对应侧 `same_src`/`same_dst`，空 `proto` 或两侧均未指定跳过
+  `same_five_tuple`，零元组异常不会互相串联（真实 IP 的 `flow_id=0` 行为检测告警
+  仍可同源/同目的关联）。仍参与列表、
+  事件类型/严重级别等筛选、分组、处置、导出与抑制；API 既有筛选字段仍接受
+  `::`、`0.0.0.0`、端口 0 等值，界面通常无需使用。空 `proto` 的零元组分组在
+  `/api/v1/alerts/groups` 独立成组，可展开 `/groups/events`、使用分页游标
+  （组键与游标显式携带空 `proto`）并执行整组处置 `/groups/state`；共享 `proto`
+  筛选（非空）语义不变。
+- `alert_id` 由事件身份哈希 + `sensor_id` + 签名 ID + EVE 原始时间戳生成；身份哈希
+  覆盖 `flow_id`/五元组与 `type`/`event`/`layer`/`app_proto`/`code`/`description`，
+  同一流同一秒的多个异常事件可区分，回放时间线平移不改 `alert_id`。`event_type_map`
+  已支持 `protocol_anomaly`，但协议异常告警不经过规则分类映射，按固定类型写入。
+
+实时链路、降噪与 telemetry：
+
+- consumer 对 `Event::Anomaly` 先过 `AnomalyGate`（位于 accept 循环外，Suricata
+  重连不清空去重/限速状态），顺序为：总开关 → 类型开关（`unknown` 类型不受三个
+  类型开关过滤）→ `ignore_events` → 固定窗口去重 → 60 秒固定窗口限速。去重 key
+  优先 `flow_id`（非 0），否则若带任一五元组字段则按五元组，否则只用事件身份；
+  身份覆盖 `sensor_id`、作用域与 `type`/`event`/`layer`/`app_proto`/`code`。去重
+  表内存上限 50,000 条，每次检查清理过期项，满时淘汰最旧条目，进程重启清空；
+  被限速的事件不写入去重表，窗口重置后可再入库。通过后 `enrich_pair` 富化资产/
+  GeoIP（`rule_source` 强制为 `protocol_anomaly`），经 `map_event_with` 生成
+  `TableRow::Alert` 后 `try_send` 入队：队列满时丢弃并计
+  `anomaly_pressure_dropped_total`，不阻塞规则告警（规则告警仍阻塞发送、不丢）。
+  超过上限的异常事件只丢弃并计数，不合并计数。
+- 不做新聚合表/物化视图；被去重/限速/忽略的事件不在告警表留行。体积估算（依赖
+  实际流量，非实测承诺）：默认 `60` 条/分钟最坏为 86,400 条/天；按平均 `raw`
+  约 0.4–0.8 KB 估算约 35–70 MB/天未压缩，ClickHouse 压缩后通常数 MB–十余 MB/天，
+  180 天 TTL 最坏约 1–3 GB 量级；正常小网络在每流 300 秒去重后通常远低于上限。
+  调优可降低 `max_alerts_per_minute`、把高频事件加入 `ignore_events`、或在
+  `[anomaly]`/Suricata 模板关闭 `decode`/`stream` 类型。
+- `GET /api/v1/sensor` 的 `ingest` 块新增 5 个计数：`anomaly_alerts_total`（通过
+  gate 并交给入队流程的协议异常告警数，含随后因队列满丢弃的）、
+  `anomaly_filtered_total`（总开关关闭、类型开关或忽略列表过滤）、
+  `anomaly_deduped_total`（去重命中）、`anomaly_rate_limited_total`（限速命中）、
+  `anomaly_pressure_dropped_total`（队列满丢弃）；`alerts_total` 也包含协议异常
+  告警。以上计数为进程启动后累计，重启清零。
+
+Replay 行为差异：
+
+- `sentinel pcap replay`（EVE / Suricata 模式）把 anomaly 事件按同一映射写入
+  `alerts`，但不套实时 `[anomaly]` 开关、忽略列表、去重或限速，保留输入中的全部
+  anomaly；`--mode suricata` 使用的内嵌配置
+  `crates/sentinel/assets/replay.yaml` 也已显式开启 `anomaly` 的 `decode`/
+  `stream`/`applayer` 三类（与在线模板一致），EVE 与 Suricata 两种模式都会入库
+  anomaly。摘要行新增 `anomaly=<n>` 字段，`skipped` 只统计 `stats` 与 `unknown`
+  （anomaly 不再计入 `skipped`；`alerts=` 仍只计 `alert` 事件数）；`--dry-run` 同样
+  统计 anomaly。`scripts/replay-smoke.sh` 增加 `fixtures/eve/anomaly.jsonl` 与
+  `fixtures/eve/anomaly-suricata8.jsonl` 的 dry-run 断言；`scripts/ci.sh` 的
+  ClickHouse 阶段纳入 `cargo test -p sentinel --test protocol_anomaly -- --ignored`。
+
+Suricata 8 EVE 配置要求与模板同步：
+
+- Suricata 8 的 EVE `anomaly` 默认只启用 `applayer`（源码 `ANOMALY_DEFAULTS`），
+  只写裸 `- anomaly` 不会输出 decode/stream 异常。仓库两个模板
+  `deploy/suricata/suricata-af-packet.yaml.tmpl` 与
+  `suricata-af-xdp.yaml.tmpl` 已改为显式 `enabled: yes` + `types: decode/stream/
+  applayer: yes`（说明见 `deploy/suricata/README.md`）。
+- 确认主机生效配置：`suricata --dump-config` 查看 `anomaly`/EVE 输出段是否包含
+  三类 `types` 都为 `yes`；需要减少 Suricata 输出时在模板 `anomaly.types` 把对应
+  类型改为 `no` 后重新 `sentinel capture render` 并重启采集服务（仅控制是否写
+  EVE）；Sentinel 侧的收录开关/忽略列表在 `[anomaly]` 配置或设置页，修改需重启
+  `sentinel serve`。
+- 本切片只改了仓库模板与文档，生产主机的渲染配置未在本切片变更；部署会话需按模板
+  重新 `sentinel capture render` 同步主机 `suricata.yaml`（或按下发流程应用），
+  否则升级后主机仍可能只收到 `applayer` 异常。
+
+已知限制（内存去重/限速、固定窗口、replay 不过滤、映射表维护、体积最坏情况、
+无五元组展示与 `q`/`rule_source` 筛选现状等）见 `docs/KNOWN_ISSUES.md` §4.14；
+用户界面说明见 `docs/USER.md` §2.1/§2.3/§7，架构位置见
+`docs/ARCHITECTURE.md` §3.2/§3.4/§4.1。
 
 ## 3. 认证、RBAC 与审计
 

@@ -185,6 +185,8 @@ stage_clickhouse() {
             cargo test --workspace --test overview -- --ignored
         run 'ClickHouse watchlist tests' \
             cargo test -p sentinel --test watchlist_clickhouse -- --ignored
+        run 'ClickHouse protocol anomaly tests' \
+            cargo test -p sentinel --test protocol_anomaly -- --ignored
     else
         skip 'ClickHouse integration tests' 'set SENTINEL_TEST_CLICKHOUSE=1 and provide a server'
     fi

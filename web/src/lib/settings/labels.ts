@@ -17,6 +17,7 @@ export const CONFIG_SECTION_LABELS: Record<string, string> = {
 	syslog: 'syslog 外发',
 	geoip: '地理位置数据补充',
 	behavior: '行为检测',
+	anomaly: '协议异常',
 	rules: '规则调度',
 	'rules.sources': '规则源',
 	ntp: 'NTP 时间同步',
@@ -126,6 +127,14 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
 	'behavior.exfil_min_ratio': '外传最小出站占比',
 	'behavior.baseline_seed_window_secs': '基线冷启动播种窗口（秒）',
 
+	'anomaly.enabled': '启用协议异常告警',
+	'anomaly.decode_enabled': '收录解码层异常',
+	'anomaly.stream_enabled': '收录流层异常',
+	'anomaly.applayer_enabled': '收录应用层异常',
+	'anomaly.ignore_events': '忽略的事件列表',
+	'anomaly.dedupe_window_secs': '去重冷却窗口（秒）',
+	'anomaly.max_alerts_per_minute': '每分钟入库上限（条）',
+
 	'rules.enabled': '启用每日规则更新',
 	'rules.rules_dir': '规则版本目录',
 	'rules.sources.name': '规则源名称',
@@ -166,6 +175,10 @@ export function configKeyLabel(key: string): string {
 	if (!trimmed) return UNKNOWN_CONFIG_KEY_LABEL;
 	if (CONFIG_SECTION_LABELS[trimmed]) return CONFIG_SECTION_LABELS[trimmed];
 	if (CONFIG_KEY_LABELS[trimmed]) return CONFIG_KEY_LABELS[trimmed];
+	const unindexedKey = trimmed.replace(/\[\d+]$/, '');
+	if (unindexedKey !== trimmed && CONFIG_KEY_LABELS[unindexedKey]) {
+		return CONFIG_KEY_LABELS[unindexedKey];
+	}
 	const indexedSource = /^rules\.sources\[\d+]\.([a-z_]+)$/.exec(trimmed);
 	if (indexedSource) {
 		const mapped = CONFIG_KEY_LABELS[`rules.sources.${indexedSource[1]}`];

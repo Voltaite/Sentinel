@@ -24,6 +24,10 @@
 //! summary and the exit code becomes `2`. Rows that were already written stay
 //! written (ClickHouse inserts are batched but never retracted).
 //!
+//! `anomaly` events are stored as `protocol_anomaly` alerts like any other row.
+//! Replay does not apply the live `[anomaly]` gate (switches, dedupe and
+//! rate limit), so an offline capture keeps every anomaly event.
+//!
 //! `--dry-run` parses and counts only: no ClickHouse client is built and no
 //! SQLite overrides are read. In `suricata` mode the pcap still has to run
 //! through Suricata, because its `eve.json` is the input that is being
@@ -105,11 +109,11 @@ pub struct Counts {
     pub http: u64,
     /// `tls` events.
     pub tls: u64,
-    /// `anomaly` events (counted, not stored).
+    /// `anomaly` events (stored as `protocol_anomaly` alerts).
     pub anomaly: u64,
     /// `stats` events (counted, not stored).
     pub stats: u64,
-    /// Events whose type P1 does not model (counted, not stored).
+    /// Events whose type is not modeled (counted, not stored).
     pub unknown: u64,
 }
 
@@ -117,7 +121,7 @@ impl Counts {
     /// Events that parsed but were not written to a table.
     #[must_use]
     pub fn skipped(&self) -> u64 {
-        self.anomaly + self.stats + self.unknown
+        self.stats + self.unknown
     }
 }
 
@@ -134,17 +138,18 @@ pub struct Summary {
 
 impl Summary {
     /// The machine-friendly one-liner, e.g.
-    /// `parsed=4 alerts=4 flows=0 dns=0 http=0 tls=0 skipped=0 errors=0`.
+    /// `parsed=4 alerts=4 flows=0 dns=0 http=0 tls=0 anomaly=0 skipped=0 errors=0`.
     #[must_use]
     pub fn line(&self) -> String {
         format!(
-            "parsed={} alerts={} flows={} dns={} http={} tls={} skipped={} errors={}",
+            "parsed={} alerts={} flows={} dns={} http={} tls={} anomaly={} skipped={} errors={}",
             self.parsed,
             self.counts.alert,
             self.counts.flow,
             self.counts.dns,
             self.counts.http,
             self.counts.tls,
+            self.counts.anomaly,
             self.counts.skipped(),
             self.errors
         )
@@ -795,19 +800,19 @@ mod tests {
         };
         assert_eq!(
             summary.line(),
-            "parsed=4 alerts=4 flows=0 dns=0 http=0 tls=0 skipped=0 errors=0"
+            "parsed=4 alerts=4 flows=0 dns=0 http=0 tls=0 anomaly=0 skipped=0 errors=0"
         );
     }
 
     #[test]
-    fn skipped_counts_anomaly_stats_and_unknown() {
+    fn skipped_counts_stats_and_unknown_but_not_anomaly() {
         let counts = Counts {
             anomaly: 2,
             stats: 1,
             unknown: 3,
             ..Counts::default()
         };
-        assert_eq!(counts.skipped(), 6);
+        assert_eq!(counts.skipped(), 4);
     }
 
     #[test]
@@ -823,6 +828,7 @@ mod tests {
             "mining",
             "exfiltration",
             "remote_access",
+            "protocol_anomaly",
             "other",
         ] {
             assert_eq!(
@@ -877,17 +883,34 @@ mod tests {
         // its three bad lines and exits 2.
         let outcome = run(&Config::default(), &options).await.unwrap();
         assert_eq!(outcome.exit_code, 2);
-        assert_eq!(outcome.summary.parsed, 22);
+        assert_eq!(outcome.summary.parsed, 25);
         assert_eq!(outcome.summary.errors, 3);
         assert_eq!(outcome.summary.counts.alert, 4);
         assert_eq!(outcome.summary.counts.flow, 3);
         assert_eq!(outcome.summary.counts.dns, 3);
         assert_eq!(outcome.summary.counts.http, 2);
         assert_eq!(outcome.summary.counts.tls, 5);
-        assert_eq!(outcome.summary.counts.anomaly, 2);
+        assert_eq!(outcome.summary.counts.anomaly, 5);
         assert_eq!(outcome.summary.counts.stats, 2);
         assert_eq!(outcome.summary.counts.unknown, 1);
-        assert_eq!(outcome.summary.counts.skipped(), 5);
+        assert_eq!(outcome.summary.counts.skipped(), 3);
+    }
+
+    #[tokio::test]
+    async fn dry_run_counts_anomaly_fixtures_without_skipping_them() {
+        let options = ReplayOptions {
+            input: fixtures().join("eve/anomaly.jsonl"),
+            mode: None,
+            dry_run: true,
+            preserve_timestamps: false,
+            sensor_id: None,
+        };
+        let outcome = run(&Config::default(), &options).await.unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.summary.parsed, 2);
+        assert_eq!(outcome.summary.counts.anomaly, 2);
+        assert_eq!(outcome.summary.counts.skipped(), 0);
+        assert!(outcome.summary.line().contains(" anomaly=2 "));
     }
 
     #[test]
@@ -921,6 +944,12 @@ mod tests {
         assert!(
             SURICATA_REPLAY_CONFIG.contains("        - tls:\n            extended: yes"),
             "replay config tls type must enable extended fields"
+        );
+        assert!(
+            SURICATA_REPLAY_CONFIG.contains(
+                "        - anomaly:\n            enabled: yes\n            types:\n              decode: yes\n              stream: yes\n              applayer: yes"
+            ),
+            "replay config anomaly type must enable decode, stream and applayer"
         );
         assert!(
             SURICATA_REPLAY_CONFIG.contains(

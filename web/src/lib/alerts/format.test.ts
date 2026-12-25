@@ -5,12 +5,17 @@ import {
 	alertCountLabel,
 	alertKey,
 	categoryLabel,
+	EVENT_TYPE_LABELS,
 	eventTypeLabel,
+	formatAlertEndpoints,
 	formatBytes,
+	formatEndpointPair,
 	formatEventTime,
 	formatEventTimeRange,
 	formatFlowId,
+	formatGroupEndpoints,
 	formatProtocolValue,
+	isUnspecifiedAddress,
 	mitreTacticLabel,
 	mitreTechniqueLabel,
 	pcapRefStatusLabel,
@@ -50,6 +55,104 @@ describe('alertKey', () => {
 		expect(alertKey(base)).toBe(alertKey({ ...base }));
 		expect(alertKey(base)).not.toBe(alertKey({ ...base, sensor_id: 's2' }));
 		expect(alertKey(base)).not.toBe(alertKey({ ...base, ts: 't2' }));
+	});
+});
+
+describe('endpoint formatting', () => {
+	it('detects empty and unspecified IPv4/IPv6 addresses after trim and lowercase', () => {
+		for (const value of [
+			'',
+			'   ',
+			'::',
+			' :: ',
+			'0.0.0.0',
+			'::ffff:0.0.0.0',
+			'::FFFF:0.0.0.0',
+			'0:0:0:0:0:0:0:0',
+			'[::]',
+			'::0',
+			'0::'
+		]) {
+			expect(isUnspecifiedAddress(value), value).toBe(true);
+		}
+		expect(isUnspecifiedAddress(null)).toBe(true);
+		expect(isUnspecifiedAddress(undefined)).toBe(true);
+		for (const value of ['10.0.0.1', '0.0.0.1', '2001:db8::1', '::1', 'fe80::1']) {
+			expect(isUnspecifiedAddress(value), value).toBe(false);
+		}
+	});
+
+	it('formats raw alert endpoints and collapses unspecified sides to —', () => {
+		expect(
+			formatAlertEndpoints({
+				src_ip: '10.0.0.5',
+				src_port: 12345,
+				dest_ip: '198.51.100.10',
+				dest_port: 443
+			})
+		).toBe('10.0.0.5:12345 → 198.51.100.10:443');
+		expect(
+			formatAlertEndpoints({
+				src_ip: '2001:db8::1',
+				src_port: 12345,
+				dest_ip: '198.51.100.10',
+				dest_port: 80
+			})
+		).toBe('2001:db8::1:12345 → 198.51.100.10:80');
+		expect(
+			formatAlertEndpoints({ src_ip: '::', src_port: 0, dest_ip: '::', dest_port: 0 })
+		).toBe('—');
+		expect(
+			formatAlertEndpoints({
+				src_ip: '0.0.0.0',
+				src_port: 0,
+				dest_ip: '::ffff:0.0.0.0',
+				dest_port: 0
+			})
+		).toBe('—');
+		expect(
+			formatAlertEndpoints({
+				src_ip: '::',
+				src_port: 0,
+				dest_ip: '198.51.100.10',
+				dest_port: 443
+			})
+		).toBe('— → 198.51.100.10:443');
+		expect(
+			formatAlertEndpoints({
+				src_ip: '10.0.0.5',
+				src_port: 12345,
+				dest_ip: '::',
+				dest_port: 0
+			})
+		).toBe('10.0.0.5:12345 → —');
+		for (const text of [
+			formatAlertEndpoints({ src_ip: '::', src_port: 0, dest_ip: '::', dest_port: 0 }),
+			formatAlertEndpoints({ src_ip: '::', src_port: 0, dest_ip: '198.51.100.10', dest_port: 443 }),
+			formatAlertEndpoints({ src_ip: '10.0.0.5', src_port: 12345, dest_ip: '::', dest_port: 0 })
+		]) {
+			expect(text).not.toContain(':::0');
+			expect(text).not.toMatch(/::\s*:\s*0/);
+		}
+	});
+
+	it('formats group endpoints without source ports and uses a single — for both sides', () => {
+		expect(
+			formatGroupEndpoints({ src_ip: '10.0.0.5', dst_ip: '10.0.0.10', dst_port: 443 })
+		).toBe('10.0.0.5 → 10.0.0.10:443');
+		expect(formatGroupEndpoints({ src_ip: '::', dst_ip: '::', dst_port: 0 })).toBe('—');
+		expect(
+			formatGroupEndpoints({ src_ip: '::', dst_ip: '198.51.100.10', dst_port: 443 })
+		).toBe('— → 198.51.100.10:443');
+		expect(
+			formatGroupEndpoints({ src_ip: '10.0.0.5', dst_ip: '0.0.0.0', dst_port: 0 })
+		).toBe('10.0.0.5 → —');
+		expect(
+			formatEndpointPair(
+				{ src_ip: '10.0.0.5', src_port: 1, dest_ip: '10.0.0.10', dest_port: 2 },
+				{ includeSourcePort: false }
+			)
+		).toBe('10.0.0.5 → 10.0.0.10:2');
 	});
 });
 
@@ -130,7 +233,12 @@ describe('presentation helpers', () => {
 		expect(eventTypeLabel('behavior_new_fingerprint')).toBe('新增指纹');
 		expect(eventTypeLabel('behavior_self_signed')).toBe('自签证书');
 		expect(eventTypeLabel('behavior_exfil')).toBe('异常外传');
+		expect(eventTypeLabel('protocol_anomaly')).toBe('协议异常');
 		expect(eventTypeLabel('custom_type')).toBe('custom_type');
+		expect(EVENT_TYPE_LABELS.protocol_anomaly).toBe('协议异常');
+		for (const label of Object.values(EVENT_TYPE_LABELS)) {
+			expect(label).not.toMatch(/suricata|clickhouse|\beve\b/i);
+		}
 	});
 
 	it('maps triage statuses to LED dot classes and status chart colors', () => {

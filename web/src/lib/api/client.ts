@@ -691,6 +691,9 @@ function compactQuery<T extends object>(input: T): T {
  */
 export function alertFilterQuery(filters: AlertFilterQuery): Record<string, unknown> {
 	const query = compactQuery(filters) as Record<string, unknown>;
+	// An empty protocol is a meaningful group key (e.g. anomalies without a
+	// transport protocol), so keep `proto=` instead of dropping it.
+	if (filters.proto !== undefined) query.proto = filters.proto;
 	if (query.dst_port !== undefined) {
 		const raw = String(query.dst_port).trim();
 		if (/^\d{1,5}$/.test(raw)) {
@@ -928,6 +931,8 @@ export async function listAlertGroupEvents(
 	if (limit !== undefined) query.limit = limit;
 	if (cursor !== undefined) query.cursor = cursor;
 	Object.assign(query, compactQuery(filters));
+	// Group keys may legitimately carry an empty protocol; send it explicitly.
+	if (filters.proto !== undefined) query.proto = filters.proto;
 
 	type EventsQuery = NonNullable<
 		paths['/api/v1/alerts/groups/events']['get']['parameters']['query']

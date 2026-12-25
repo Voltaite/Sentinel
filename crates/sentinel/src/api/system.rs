@@ -254,6 +254,18 @@ pub struct IngestStatus {
     pub events_total: u64,
     /// Alert events queued since startup.
     pub alerts_total: u64,
+    /// Protocol anomaly alerts admitted by the gate since startup (recorded
+    /// before queueing, includes pressure drops).
+    pub anomaly_alerts_total: u64,
+    /// Protocol anomaly events rejected as disabled or filtered since startup.
+    pub anomaly_filtered_total: u64,
+    /// Protocol anomaly events dropped by the dedupe window since startup.
+    pub anomaly_deduped_total: u64,
+    /// Protocol anomaly events rejected by the per-minute cap since startup.
+    pub anomaly_rate_limited_total: u64,
+    /// Admitted protocol anomaly alerts dropped because the queue was full
+    /// since startup.
+    pub anomaly_pressure_dropped_total: u64,
     /// Flow events queued since startup.
     pub flows_total: u64,
     /// `stats` records queued since startup.
@@ -695,6 +707,11 @@ pub async fn sensor(State(state): State<AppState>) -> Json<SensorResponse> {
             clickhouse_healthy: snapshot.clickhouse_healthy,
             events_total: snapshot.events_total,
             alerts_total: snapshot.alerts_total,
+            anomaly_alerts_total: snapshot.anomaly_alerts_total,
+            anomaly_filtered_total: snapshot.anomaly_filtered_total,
+            anomaly_deduped_total: snapshot.anomaly_deduped_total,
+            anomaly_rate_limited_total: snapshot.anomaly_rate_limited_total,
+            anomaly_pressure_dropped_total: snapshot.anomaly_pressure_dropped_total,
             flows_total: snapshot.flows_total,
             stats_total: snapshot.stats_total,
             parse_errors: snapshot.parse_errors,
