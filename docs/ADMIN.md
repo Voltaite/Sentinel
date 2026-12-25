@@ -800,6 +800,37 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `interval_jitter`；域名-only 证据保留原有键并补充 `trigger`、`strong_domain`、
   `domain_match` 等。评分 0–100 与 severity 映射不变（仅矿池端口 80 分/中 3、仅强
   域名 70 分/中 3，组合或与固定小包/周期叠加可到 100 分/高 2）。
+- 内网发现（`new_host` / `new_service`）过滤与阈值（本次修复，不新增配置项，`[behavior]`
+  仍 27 项）：发现 SQL 在聚合/LIMIT 前复用周期基础流量排除（unspecified/链路本地/
+  多播/广播、周期基础服务端口、ICMP 族、`app_proto=dns`，`app_proto`/`proto`
+  ≤64 字节），并额外排除：
+  - 回环地址（`127.0.0.0/8`、`::1`，IPv4-mapped 先折叠）；
+  - 自环流（canonical 后源地址等于目的地址，含 IPv4-mapped 与 native 等价写法）；
+  - 客户端临时端口：目的端口 `>= 32768`（`DISCOVERY_EPHEMERAL_PORT_MIN = 32768`），
+    服务端口必须是 `0 < port < 32768` 且不在周期服务端口列表。
+  Rust 侧入口分工：`new_service` 入口 `is_discovery_service_observation` 用共享
+  谓词 `is_discovery_flow_allowed` 复核流级端口/协议/`app_proto`/自环（无客户端时
+  不判自环）与 `proto`/`app_proto` ≤64 字节；`new_host` 观测已在 SQL 聚合，Rust
+  入口只复核内网、地址排除与最小流量阈值，不逐流复核端口/协议。
+  - 基线与阈值：首次基线轮（host/service 的 `behavior_seen` 尚无任何行）会把窗口
+    内所有有效内网主机与服务写入已见（含仅 1–2 条有效流的新主机，不告警），并写入
+    内部标记 `__baseline__` 使空基线也视为已初始化（cleanup 保留该标记，不会被
+    180 天清理删除，避免每轮重复播种吞掉后续发现）。基线建立后，未见过的内网主机
+    需在同一回看窗口内观察到至少 3 条有效流（`DISCOVERY_MIN_HOST_FLOWS = 3`）才
+    告警；1–2 条流只在当轮跳过、不写 seen，后续若在同一回看窗口内达到阈值仍会
+    告警，跨窗口不累计；已在基线写入的 1–2 条流主机之后达到阈值也不会告警（已见）。
+  - `new_service` 以 `(canonical dest_ip, dest_port)` 合并 TCP/UDP 等多协议观测：
+    `observed_flows` 求和、`first_ts` 取最小、代表客户端取最早观测（并列按规范地址
+    字符串字典序）、`proto`/`app_proto` 取流量最大观测（并列依次按 `normalize_proto`
+    后的协议、原始 `proto`、`app_proto` 字典序），结果与输入顺序无关；seen/dedup
+    键由 `ip|port|proto` 改为 `ip|port`，每轮用 `normalize_service_seen_keys`
+    一次性用 `splitn(3, '|')` 解析旧 `ip|port|proto`（第 2 段可解析为端口）并归一化为 `ip|port`（proto 字段含 `|` 也能归一）
+    基键后做集合查询（`10.0.0.1|80` 不会误匹配 `10.0.0.1|8080|TCP`），旧键不会让
+    已见服务重新告警；命中旧键时补写新基键 seen 行。
+  - `is_internal_ip` 未改（链路本地/ULA 仍属内网），发现 SQL 内网谓词不变；链路本地
+    与回环仅由发现排除过滤。已知取舍：运行在 32768 及以上高位端口的真实新服务不
+    告警；窗口内只有 1–2 条有效流的新主机不告警；周期排除口径同 beacon/mining，
+    非默认端口的基础服务不保证排除。
 - 新增未知威胁模型（`models.rs` / `queries.rs`）：
   - **新增域名（`new_domain`，SID 9100007）**：只统计内网源 DNS 查询；域名小写、
     去尾点、拒绝控制字符、按字符数 ≤253，排除空名、单标签、`arpa`/`local`/`lan`/

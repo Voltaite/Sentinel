@@ -417,6 +417,56 @@ pub fn is_excluded_periodic_flow(
         || is_excluded_periodic_app_proto(app_proto)
 }
 
+// --- discovery exclusions -------------------------------------------------
+
+/// Destination ports at or above this value are treated as client ephemeral
+/// ports and excluded from the new-service discovery model.
+pub const DISCOVERY_EPHEMERAL_PORT_MIN: u16 = 32768;
+/// Minimum allowed flows observed for a new-host finding.
+pub const DISCOVERY_MIN_HOST_FLOWS: u64 = 3;
+
+/// Whether `ip` must be excluded from the discovery models: everything
+/// [`is_excluded_periodic_address`] excludes (unspecified, link-local,
+/// multicast, IPv4 broadcast) plus loopback (`127/8`, `::1`). IPv4-mapped
+/// IPv6 is folded first. IPv6 ULA stays eligible and [`is_internal_ip`]
+/// semantics are unchanged.
+#[must_use]
+pub fn is_discovery_excluded_address(ip: IpAddr) -> bool {
+    let canonical = crate::enrich::asset::canonical_ip(ip);
+    is_excluded_periodic_address(canonical) || canonical.is_loopback()
+}
+
+/// Whether `port` is eligible as a discovered service destination port: not
+/// the port-0 sentinel, below the ephemeral range and not a standard periodic
+/// infrastructure port.
+#[must_use]
+pub fn is_discovery_service_port(port: u16) -> bool {
+    port != 0 && port < DISCOVERY_EPHEMERAL_PORT_MIN && !is_excluded_periodic_dest_port(port)
+}
+
+/// Shared flow predicate for discovery queries: canonical source and
+/// destination differ, neither is excluded by
+/// [`is_discovery_excluded_address`], the destination port is a service port
+/// and neither protocol nor application protocol is excluded. Mirrors
+/// `queries.rs` (`discovery_flow_exclusion_sql`); keep both in sync.
+#[must_use]
+pub fn is_discovery_flow_allowed(
+    src_ip: IpAddr,
+    dest_ip: IpAddr,
+    dest_port: u16,
+    proto: &str,
+    app_proto: &str,
+) -> bool {
+    let src = crate::enrich::asset::canonical_ip(src_ip);
+    let dest = crate::enrich::asset::canonical_ip(dest_ip);
+    src != dest
+        && !is_discovery_excluded_address(src)
+        && !is_discovery_excluded_address(dest)
+        && is_discovery_service_port(dest_port)
+        && !is_excluded_periodic_proto(proto)
+        && !is_excluded_periodic_app_proto(app_proto)
+}
+
 // --- beacon model ---------------------------------------------------------
 
 /// Aggregated flow observations for one `(src, dst, dst_port, proto)` group.
@@ -1247,7 +1297,7 @@ pub struct HostObservation {
 pub fn merge_host_observations(parts: &[HostObservation]) -> Vec<HostObservation> {
     let mut merged: BTreeMap<String, HostObservation> = BTreeMap::new();
     for part in parts {
-        if !is_internal_ip(part.host) || part.host.is_unspecified() {
+        if !is_internal_ip(part.host) || is_discovery_excluded_address(part.host) {
             continue;
         }
         let key = crate::enrich::asset::canonical_ip(part.host).to_string();
@@ -1287,6 +1337,8 @@ pub struct ServiceObservation {
     pub dest_port: u16,
     /// Transport protocol.
     pub proto: String,
+    /// Application protocol.
+    pub app_proto: String,
     /// Earliest flow timestamp in the window.
     pub first_ts: DateTime<Utc>,
     /// Number of flows to the service.
@@ -1296,16 +1348,163 @@ pub struct ServiceObservation {
 }
 
 impl ServiceObservation {
-    /// Stable key `(dst_ip, dest_port, proto)` with the normalized protocol.
+    /// Stable key `(dst_ip, dest_port)` with the canonical destination.
     #[must_use]
     pub fn seen_key(&self) -> String {
         format!(
-            "{}|{}|{}",
+            "{}|{}",
             crate::enrich::asset::canonical_ip(self.dest_ip),
-            self.dest_port,
-            normalize_proto(&self.proto)
+            self.dest_port
         )
     }
+}
+
+/// Whether a service observation is eligible for discovery: internal,
+/// non-excluded destination, bounded protocol strings and (when a client is
+/// known) the shared flow predicate [`is_discovery_flow_allowed`]; without a
+/// client, destination port/protocol/app-protocol rules apply but the
+/// self-loop condition is not evaluated.
+#[must_use]
+pub fn is_discovery_service_observation(obs: &ServiceObservation) -> bool {
+    if !is_internal_ip(obs.dest_ip) || is_discovery_excluded_address(obs.dest_ip) {
+        return false;
+    }
+    if obs.proto.len() > MAX_PROTO_BYTES || obs.app_proto.len() > MAX_PROTO_BYTES {
+        return false;
+    }
+    match obs.client_ip {
+        Some(client) => is_discovery_flow_allowed(
+            client,
+            obs.dest_ip,
+            obs.dest_port,
+            &obs.proto,
+            &obs.app_proto,
+        ),
+        None => {
+            is_discovery_service_port(obs.dest_port)
+                && !is_excluded_periodic_proto(&obs.proto)
+                && !is_excluded_periodic_app_proto(&obs.app_proto)
+        }
+    }
+}
+
+/// Merge service observations by `(canonical dest_ip, dest_port)`. Invalid
+/// observations are dropped. Deterministic and independent of input order:
+/// flows are summed, `first_ts` takes the minimum, `client_ip` comes from the
+/// earliest client-bearing `first_ts` (ties: smaller canonical address string
+/// in lexicographic order), and `proto`/`app_proto` come from the observation
+/// with the largest `observed_flows` (ties: `normalize_proto(proto)`, then raw
+/// `proto`, then `app_proto` in lexicographic order).
+#[must_use]
+pub fn merge_service_observations(observations: &[ServiceObservation]) -> Vec<ServiceObservation> {
+    struct Merged {
+        dest_ip: IpAddr,
+        dest_port: u16,
+        observed_flows: u64,
+        first_ts: DateTime<Utc>,
+        client: Option<(DateTime<Utc>, String, IpAddr)>,
+        proto: (u64, String, String, String),
+    }
+
+    let mut merged: BTreeMap<(String, u16), Merged> = BTreeMap::new();
+    for obs in observations {
+        if !is_discovery_service_observation(obs) {
+            continue;
+        }
+        let dest_ip = crate::enrich::asset::canonical_ip(obs.dest_ip);
+        let key = (dest_ip.to_string(), obs.dest_port);
+        let normalized_proto = normalize_proto(&obs.proto);
+        let client_candidate = obs.client_ip.map(|client| {
+            let canonical = crate::enrich::asset::canonical_ip(client);
+            (obs.first_ts, canonical.to_string(), canonical)
+        });
+        match merged.get_mut(&key) {
+            Some(existing) => {
+                existing.observed_flows =
+                    existing.observed_flows.saturating_add(obs.observed_flows);
+                existing.first_ts = existing.first_ts.min(obs.first_ts);
+                if let Some(candidate) = client_candidate
+                    && existing
+                        .client
+                        .as_ref()
+                        .is_none_or(|current| (candidate.0, &candidate.1) < (current.0, &current.1))
+                {
+                    existing.client = Some(candidate);
+                }
+                let current = &existing.proto;
+                let better = obs.observed_flows > current.0
+                    || (obs.observed_flows == current.0
+                        && (&normalized_proto, &obs.proto, &obs.app_proto)
+                            < (&current.1, &current.2, &current.3));
+                if better {
+                    existing.proto = (
+                        obs.observed_flows,
+                        normalized_proto,
+                        obs.proto.clone(),
+                        obs.app_proto.clone(),
+                    );
+                }
+            }
+            None => {
+                merged.insert(
+                    key,
+                    Merged {
+                        dest_ip,
+                        dest_port: obs.dest_port,
+                        observed_flows: obs.observed_flows,
+                        first_ts: obs.first_ts,
+                        client: client_candidate,
+                        proto: (
+                            obs.observed_flows,
+                            normalized_proto,
+                            obs.proto.clone(),
+                            obs.app_proto.clone(),
+                        ),
+                    },
+                );
+            }
+        }
+    }
+    let mut values: Vec<ServiceObservation> = merged
+        .into_values()
+        .map(|value| ServiceObservation {
+            dest_ip: value.dest_ip,
+            dest_port: value.dest_port,
+            proto: value.proto.2,
+            app_proto: value.proto.3,
+            first_ts: value.first_ts,
+            observed_flows: value.observed_flows,
+            client_ip: value.client.map(|(_, _, ip)| ip),
+        })
+        .collect();
+    values.sort_by(|a, b| {
+        b.observed_flows
+            .cmp(&a.observed_flows)
+            .then_with(|| a.dest_ip.to_string().cmp(&b.dest_ip.to_string()))
+            .then_with(|| a.dest_port.cmp(&b.dest_port))
+    });
+    values
+}
+
+/// Normalize existing service seen keys for base-key lookups: keep every key
+/// as-is and, for legacy `ip|port|proto` keys whose middle segment parses as
+/// a `u16` port, also insert the `ip|port` base key. The key is split into at
+/// most three segments with `splitn(3, '|')`, so a legacy `proto` containing
+/// `|` still normalizes to its `ip|port` base key. Returns a new set so
+/// lookups stay O(1) per observation without mistaking `10.0.0.1|80` for
+/// `10.0.0.1|8080|TCP`.
+#[must_use]
+pub fn normalize_service_seen_keys(existing: &HashSet<String>) -> HashSet<String> {
+    let mut normalized = existing.clone();
+    for key in existing {
+        let mut parts = key.splitn(3, '|');
+        if let (Some(ip), Some(port), Some(_proto)) = (parts.next(), parts.next(), parts.next())
+            && port.parse::<u16>().is_ok()
+        {
+            normalized.insert(format!("{ip}|{port}"));
+        }
+    }
+    normalized
 }
 
 /// Score for a new-host or new-service finding.
@@ -1326,6 +1525,12 @@ pub fn new_host_findings(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     for obs in observations {
+        if !is_internal_ip(obs.host) || is_discovery_excluded_address(obs.host) {
+            continue;
+        }
+        if obs.observed_flows < DISCOVERY_MIN_HOST_FLOWS {
+            continue;
+        }
         let host = crate::enrich::asset::canonical_ip(obs.host);
         let key = host.to_string();
         if existing.contains(&key) {
@@ -1379,7 +1584,7 @@ pub fn new_service_findings(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     for obs in observations {
-        if !is_internal_ip(obs.dest_ip) || obs.dest_ip.is_unspecified() {
+        if !is_discovery_service_observation(obs) {
             continue;
         }
         let dest_ip = crate::enrich::asset::canonical_ip(obs.dest_ip);
@@ -3184,6 +3389,7 @@ mod tests {
                 dest_ip: ip("10.0.0.20"),
                 dest_port: 445,
                 proto: "TCP".to_owned(),
+                app_proto: String::new(),
                 first_ts: now,
                 observed_flows: 5,
                 client_ip: Some(ip("10.0.0.7")),
@@ -3192,6 +3398,7 @@ mod tests {
                 dest_ip: ip("203.0.113.5"),
                 dest_port: 443,
                 proto: "TCP".to_owned(),
+                app_proto: String::new(),
                 first_ts: now,
                 observed_flows: 9,
                 client_ip: Some(ip("10.0.0.7")),
@@ -3202,7 +3409,7 @@ mod tests {
         let finding = &findings[0];
         assert_eq!(finding.model, "new_service");
         assert_eq!(finding.signature_id, SIG_NEW_SERVICE);
-        assert_eq!(finding.dedup_key, "10.0.0.20|445|TCP");
+        assert_eq!(finding.dedup_key, "10.0.0.20|445");
         assert_eq!(finding.proto, "TCP");
         assert_eq!(finding.src_ip, ip("10.0.0.7"));
         assert_eq!(finding.dest_ip, ip("10.0.0.20"));
@@ -3221,7 +3428,7 @@ mod tests {
             &[HostObservation {
                 host: ip("10.0.0.40"),
                 first_ts: now,
-                observed_flows: 1,
+                observed_flows: DISCOVERY_MIN_HOST_FLOWS,
             }],
             &HashSet::new(),
             now,
@@ -3236,6 +3443,7 @@ mod tests {
                 dest_ip: ip("10.0.0.20"),
                 dest_port: 22,
                 proto: "  ".to_owned(),
+                app_proto: String::new(),
                 first_ts: now,
                 observed_flows: 1,
                 client_ip: None,
@@ -3246,8 +3454,353 @@ mod tests {
         );
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].proto, SAFE_PROTO_FALLBACK);
-        assert_eq!(services[0].dedup_key, "10.0.0.20|22|ip");
+        assert_eq!(services[0].dedup_key, "10.0.0.20|22");
         assert_eq!(services[0].evidence["proto"], SAFE_PROTO_FALLBACK);
+    }
+
+    #[test]
+    fn discovery_excludes_addresses_ports_flows_and_infrastructure_shapes() {
+        for excluded in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "::ffff:127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "169.254.0.1",
+            "fe80::1",
+            "::ffff:169.254.10.20",
+            "224.0.0.1",
+            "239.255.255.255",
+            "::ffff:224.0.0.251",
+            "ff02::1",
+            "::ffff:255.255.255.255",
+            "255.255.255.255",
+        ] {
+            assert!(
+                is_discovery_excluded_address(ip(excluded)),
+                "{excluded} must be excluded"
+            );
+        }
+        for allowed in [
+            "10.0.0.5",
+            "172.16.0.1",
+            "::ffff:10.0.0.5",
+            "::ffff:172.16.0.1",
+            "fd00:1234:5678::1",
+            "fd00:1234:5678::10",
+            "2001:db8::1",
+            "198.51.100.20",
+        ] {
+            assert!(
+                !is_discovery_excluded_address(ip(allowed)),
+                "{allowed} must stay eligible"
+            );
+        }
+        assert!(is_internal_ip(ip("fd00:1234:5678::1")));
+
+        assert!(!is_discovery_service_port(0));
+        assert!(!is_discovery_service_port(53));
+        assert!(!is_discovery_service_port(5353));
+        assert!(!is_discovery_service_port(32768));
+        assert!(!is_discovery_service_port(u16::MAX));
+        for port in [22, 80, 443, 445, 8080, 8443, 32767] {
+            assert!(
+                is_discovery_service_port(port),
+                "port {port} must be a service port"
+            );
+        }
+
+        let allowed = |src, dest, port, proto, app| {
+            is_discovery_flow_allowed(ip(src), ip(dest), port, proto, app)
+        };
+        // Production false-positive shapes must all be rejected.
+        assert!(!allowed("172.16.0.99", "172.16.0.1", 40000, "TCP", ""));
+        assert!(!allowed(
+            "fd00:1234:5678::10",
+            "fd00:1234:5678::1",
+            53,
+            "UDP",
+            "dns"
+        ));
+        assert!(!allowed(
+            "fd00:1234:5678::10",
+            "fd00:1234:5678::10",
+            8443,
+            "TCP",
+            ""
+        ));
+        assert!(!allowed(
+            "fd00:1234:5678::3",
+            "fd00:1234:5678::4",
+            53,
+            "UDP",
+            "dns"
+        ));
+        assert!(!allowed("198.51.100.53", "172.16.0.99", 50000, "UDP", ""));
+        assert!(!allowed(
+            "198.51.100.53",
+            "172.16.0.99",
+            50001,
+            "UDP",
+            "dns"
+        ));
+        assert!(!allowed("172.16.0.99", "172.16.0.1", 40001, "TCP", ""));
+        assert!(!allowed("172.16.0.99", "172.16.0.1", 40002, "TCP", ""));
+        // Mapped self loop and DHCPv6/ICMP infrastructure shapes.
+        assert!(!allowed("::ffff:10.0.0.5", "10.0.0.5", 8080, "TCP", ""));
+        assert!(!allowed("fe80::1234", "ff02::1:2", 547, "UDP", "dhcpv6"));
+        assert!(!allowed("10.0.0.5", "10.0.0.9", 8080, "ICMP", ""));
+        assert!(!allowed("10.0.0.5", "10.0.0.9", 8080, "UDP", "DNS"));
+        // Legitimate discovery shapes stay eligible.
+        assert!(allowed("10.0.0.5", "10.0.0.9", 8080, "TCP", ""));
+        assert!(allowed("10.0.0.5", "198.51.100.20", 443, "TCP", "tls"));
+        assert!(allowed("198.51.100.20", "10.0.0.5", 445, "TCP", ""));
+        assert!(allowed("10.0.0.5", "10.0.0.9", 22, "UDP", ""));
+        assert!(allowed(
+            "fd00:1234:5678::1",
+            "fd00:1234:5678::2",
+            8080,
+            "TCP",
+            ""
+        ));
+    }
+
+    #[test]
+    fn merge_service_observations_sums_flows_picks_representatives_and_drops_noise() {
+        let now = Utc::now();
+        let t0 = now - chrono::Duration::seconds(20);
+        let t1 = now - chrono::Duration::seconds(10);
+        let obs = |dest: &str,
+                   port: u16,
+                   proto: &str,
+                   app: &str,
+                   ts: DateTime<Utc>,
+                   flows: u64,
+                   client: Option<&str>| ServiceObservation {
+            dest_ip: ip(dest),
+            dest_port: port,
+            proto: proto.to_owned(),
+            app_proto: app.to_owned(),
+            first_ts: ts,
+            observed_flows: flows,
+            client_ip: client.map(ip),
+        };
+
+        let mut observations = vec![
+            // Same service over TCP and UDP: merged into one row.
+            obs("10.0.0.9", 8080, "TCP", "http", t1, 3, Some("10.0.0.1")),
+            obs("::ffff:10.0.0.9", 8080, "UDP", "", t0, 1, Some("10.0.0.2")),
+            // Eligible but lower volume: sorts after 10.0.0.9:8080.
+            obs("10.0.0.10", 22, "TCP", "", now, 2, Some("10.0.0.3")),
+            // Noise that must be dropped.
+            obs("10.0.0.9", 53, "UDP", "dns", now, 9, Some("10.0.0.1")),
+            obs("10.0.0.9", 40000, "TCP", "", now, 9, Some("10.0.0.1")),
+            obs("127.0.0.1", 80, "TCP", "", now, 9, Some("10.0.0.1")),
+            obs("fe80::1", 445, "TCP", "", now, 9, Some("10.0.0.1")),
+            obs("203.0.113.5", 443, "TCP", "", now, 9, Some("10.0.0.1")),
+            obs("10.0.0.9", 8443, "TCP", "dns", now, 9, Some("10.0.0.1")),
+            obs("10.0.0.9", 8443, "ICMP", "", now, 9, Some("10.0.0.1")),
+            // Self loop (client equals destination) must be dropped.
+            obs("10.0.0.9", 8081, "TCP", "", now, 9, Some("10.0.0.9")),
+        ];
+        let merged = merge_service_observations(&observations);
+        assert_eq!(merged.len(), 2, "{merged:?}");
+        let first = &merged[0];
+        assert_eq!(first.dest_ip, ip("10.0.0.9"));
+        assert_eq!(first.dest_port, 8080);
+        assert_eq!(first.seen_key(), "10.0.0.9|8080");
+        assert_eq!(first.observed_flows, 4);
+        assert_eq!(first.first_ts, t0);
+        assert_eq!(first.client_ip, Some(ip("10.0.0.2")));
+        assert_eq!(first.proto, "TCP");
+        assert_eq!(first.app_proto, "http");
+        assert_eq!(merged[1].dest_ip, ip("10.0.0.10"));
+        assert_eq!(merged[1].dest_port, 22);
+        assert_eq!(merged[1].observed_flows, 2);
+
+        // Result must not depend on input order.
+        observations.reverse();
+        let reversed = merge_service_observations(&observations);
+        assert_eq!(reversed.len(), merged.len());
+        for (left, right) in merged.iter().zip(&reversed) {
+            assert_eq!(left.dest_ip, right.dest_ip);
+            assert_eq!(left.dest_port, right.dest_port);
+            assert_eq!(left.proto, right.proto);
+            assert_eq!(left.app_proto, right.app_proto);
+            assert_eq!(left.first_ts, right.first_ts);
+            assert_eq!(left.observed_flows, right.observed_flows);
+            assert_eq!(left.client_ip, right.client_ip);
+        }
+
+        // Equal flows tie on normalized proto, then app_proto; equal first_ts
+        // tie on the smaller canonical client address.
+        let ties = merge_service_observations(&[
+            obs("10.0.0.9", 8080, "UDP", "http", t0, 2, Some("10.0.0.2")),
+            obs("10.0.0.9", 8080, "TCP", "tls", t0, 2, Some("10.0.0.10")),
+            obs("10.0.0.9", 8080, "TCP", "http", t0, 2, Some("10.0.0.3")),
+        ]);
+        assert_eq!(ties.len(), 1);
+        assert_eq!(ties[0].proto, "TCP");
+        assert_eq!(ties[0].app_proto, "http");
+        assert_eq!(ties[0].client_ip, Some(ip("10.0.0.10")));
+        assert_eq!(ties[0].observed_flows, 6);
+
+        // Client collection skips observations without a client.
+        let no_client = merge_service_observations(&[obs("10.0.0.9", 445, "TCP", "", t0, 1, None)]);
+        assert_eq!(no_client.len(), 1);
+        assert_eq!(no_client[0].client_ip, None);
+    }
+
+    #[test]
+    fn new_host_findings_enforce_minimum_flows_and_special_address_rules() {
+        let now = Utc::now();
+        let host_obs = |host: &str, flows: u64| HostObservation {
+            host: ip(host),
+            first_ts: now,
+            observed_flows: flows,
+        };
+        assert!(
+            new_host_findings(&[host_obs("10.0.0.5", 1)], &HashSet::new(), now, now).is_empty()
+        );
+        assert!(
+            new_host_findings(&[host_obs("10.0.0.5", 2)], &HashSet::new(), now, now).is_empty()
+        );
+        let findings = new_host_findings(
+            &[host_obs("10.0.0.5", DISCOVERY_MIN_HOST_FLOWS)],
+            &HashSet::new(),
+            now,
+            now,
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].dedup_key, "10.0.0.5");
+        assert_eq!(findings[0].evidence["observed_flows"], 3);
+
+        for special in [
+            "fe80::1",
+            "169.254.1.2",
+            "224.0.0.1",
+            "ff02::1",
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                new_host_findings(&[host_obs(special, 10)], &HashSet::new(), now, now).is_empty(),
+                "{special} must not produce a new-host finding"
+            );
+        }
+        for external in ["198.51.100.20", "2001:db8::1"] {
+            assert!(
+                new_host_findings(&[host_obs(external, 10)], &HashSet::new(), now, now).is_empty(),
+                "{external} must not produce a new-host finding"
+            );
+        }
+
+        let mut existing = HashSet::new();
+        existing.insert("10.0.0.5".to_owned());
+        assert!(
+            new_host_findings(&[host_obs("::ffff:10.0.0.5", 10)], &existing, now, now).is_empty()
+        );
+        let ula = new_host_findings(&[host_obs("fd00:1234:5678::1", 3)], &existing, now, now);
+        assert_eq!(ula.len(), 1);
+        assert_eq!(ula[0].dedup_key, "fd00:1234:5678::1");
+    }
+
+    #[test]
+    fn new_service_findings_filter_production_shapes_and_accept_legacy_seen_keys() {
+        let now = Utc::now();
+        let obs =
+            |dest: &str, port: u16, proto: &str, app: &str, flows: u64, client: Option<&str>| {
+                ServiceObservation {
+                    dest_ip: ip(dest),
+                    dest_port: port,
+                    proto: proto.to_owned(),
+                    app_proto: app.to_owned(),
+                    first_ts: now,
+                    observed_flows: flows,
+                    client_ip: client.map(ip),
+                }
+            };
+        let noise = vec![
+            obs("172.16.0.1", 40000, "TCP", "", 5, Some("172.16.0.99")),
+            obs(
+                "fd00:1234:5678::1",
+                53,
+                "UDP",
+                "dns",
+                5,
+                Some("fd00:1234:5678::10"),
+            ),
+            obs("172.16.0.99", 50000, "UDP", "", 5, Some("198.51.100.53")),
+            obs("172.16.0.99", 50001, "UDP", "dns", 5, Some("198.51.100.53")),
+            obs("172.16.0.1", 40001, "TCP", "", 5, Some("172.16.0.99")),
+            obs("172.16.0.1", 40002, "TCP", "", 5, Some("172.16.0.99")),
+            obs("10.0.0.9", 8080, "TCP", "", 5, Some("10.0.0.9")),
+            obs("127.0.0.1", 80, "TCP", "", 5, Some("10.0.0.1")),
+            obs("fe80::1", 80, "TCP", "", 5, Some("10.0.0.1")),
+        ];
+        assert!(
+            new_service_findings(&noise, &HashSet::new(), now, now).is_empty(),
+            "production noise shapes must not produce new-service findings"
+        );
+        let long_proto = "T".repeat(65);
+        let long_app = "a".repeat(65);
+        for bounded_out in [
+            obs("10.0.0.9", 8080, &long_proto, "", 1, Some("10.0.0.5")),
+            obs("10.0.0.9", 8080, "TCP", &long_app, 1, Some("10.0.0.5")),
+        ] {
+            assert!(
+                new_service_findings(&[bounded_out], &HashSet::new(), now, now).is_empty(),
+                "overlong proto/app_proto must be rejected"
+            );
+        }
+
+        let valid = obs("10.0.0.9", 8080, "TCP", "", 2, Some("10.0.0.5"));
+        let findings =
+            new_service_findings(std::slice::from_ref(&valid), &HashSet::new(), now, now);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].dedup_key, "10.0.0.9|8080");
+        assert_eq!(findings[0].evidence["observed_flows"], 2);
+        assert_eq!(findings[0].evidence["proto"], "TCP");
+
+        let legacy_raw: HashSet<String> = ["10.0.0.9|8080|TCP".to_owned()].into_iter().collect();
+        let legacy = normalize_service_seen_keys(&legacy_raw);
+        assert!(legacy.contains("10.0.0.9|8080"));
+        assert!(
+            new_service_findings(std::slice::from_ref(&valid), &legacy, now, now).is_empty(),
+            "legacy ip|port|proto seen key must suppress the base key"
+        );
+
+        // Prefix collisions must not match: `10.0.0.1|80` vs `10.0.0.1|8080|TCP`.
+        let prefix_raw: HashSet<String> = ["10.0.0.1|8080|TCP".to_owned()].into_iter().collect();
+        let prefix = normalize_service_seen_keys(&prefix_raw);
+        assert!(!prefix.contains("10.0.0.1|80"));
+        assert!(prefix.contains("10.0.0.1|8080"));
+        // A legacy proto segment containing `|` still normalizes to ip|port.
+        let pipe_raw: HashSet<String> = ["10.0.0.9|8080|TCP|http".to_owned()].into_iter().collect();
+        let pipe = normalize_service_seen_keys(&pipe_raw);
+        assert!(pipe.contains("10.0.0.9|8080"));
+        assert!(pipe.contains("10.0.0.9|8080|TCP|http"));
+        let port_80 = obs("10.0.0.1", 80, "TCP", "", 1, Some("10.0.0.2"));
+        assert_eq!(new_service_findings(&[port_80], &prefix, now, now).len(), 1);
+
+        // Mapped destination normalizes to the IPv4 canonical key.
+        let mapped = obs(
+            "::ffff:10.0.0.9",
+            8080,
+            "TCP",
+            "",
+            2,
+            Some("::ffff:10.0.0.5"),
+        );
+        let mapped_findings = new_service_findings(&[mapped], &HashSet::new(), now, now);
+        assert_eq!(mapped_findings.len(), 1);
+        assert_eq!(mapped_findings[0].dedup_key, "10.0.0.9|8080");
+        assert_eq!(mapped_findings[0].dest_ip, ip("10.0.0.9"));
+        assert_eq!(mapped_findings[0].src_ip, ip("10.0.0.5"));
     }
 
     #[test]

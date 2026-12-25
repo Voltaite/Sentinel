@@ -902,7 +902,16 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     （0、53、67、68、123、137、138、161、162、500、546、547、1900、3702、4500、
     5353、5355；端口与协议列表由 `models.rs` 常量生成），ICMP/ICMPv4/ICMPv6/
     ICMP6/IPv4-ICMP/IPv6-ICMP 协议与 `app_proto=dns`（SQL 同时限制 `app_proto` ≤64 字节）；模型入口用同口径纯函数
-    `is_excluded_periodic_flow` 复核。域名-only finding 另排除链路本地/多播/广播/
+    `is_excluded_periodic_flow` 复核。内网发现的主机/服务查询在同一排除口径上另应用
+    `discovery_flow_exclusion_sql`：排除回环（`127/8`、`::1`，IPv4-mapped 折叠）、
+    自环（`flows.src_ip != flows.dest_ip`）与目的端口 `>= 32768`
+    （`DISCOVERY_EPHEMERAL_PORT_MIN`），主机查询另过滤 `length(proto) <= 64`，服务查询
+    取 `argMin(flows.app_proto, ts)`。流级端口/协议/`app_proto`/自环过滤由 ClickHouse
+    SQL 承担（host 与 service）；Rust 侧 `new_service` 入口
+    `is_discovery_service_observation` 用共享谓词 `is_discovery_flow_allowed` 复核
+    流级规则与 `proto`/`app_proto` ≤64 字节，并 `merge_service_observations` 合并；
+    `new_host` 观测已在 SQL 聚合，Rust 入口只复核内网、地址排除与最小流量阈值，
+    不逐流复核端口/协议。域名-only finding 另排除链路本地/多播/广播/
     unspecified 目标与 ICMP 协议，但不排除 DNS 53/0 端口（域名证据来自 DNS 查询或
     答案解析）。自签查询 WHERE 要求 `subject`/`issuer` ≤512，超长 subject/issuer
     行直接不进入自签候选（不参与自签判定，也不计入自签连接数）；新增指纹/自签
@@ -932,9 +941,23 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `xmr`（弱，仅佐证）或强关键词的合法域名可能误报；不含关键词的自建/纯 IP 矿池
     （尤其非标端口纯 IP 挖矿）不检出；矿池端口被非挖矿服务使用或真实矿池使用非标准
     端口且无强域名时仍可能误报或漏报，混淆域名无法识别；发现/扫描模型可能把正常
-    服务探测、监控扫描或新上线资产当作发现/扫描。所有告警固定 11 个签名，无法按
-    单条规则调参，仅能调整模型阈值、冷却、回看/扫描窗口、外传阈值、基线播种窗口
-    与模型开关。
+    服务探测、监控扫描或新上线资产当作发现/扫描。内网发现模型在 SQL 层已排除周期
+    基础流量、回环/链路本地/组播/广播、自环、ICMP、`app_proto=dns` 与客户端临时
+    端口（目的端口 `>= 32768`）；首次基线轮会把窗口内所有有效内网主机/服务写入
+    已见（含仅 1–2 条有效流的新主机，不告警），并写入 `__baseline__` 标记使空基线
+    也视为已初始化（cleanup 保留该标记）。基线建立后，未见过的 `new_host` 须在
+    同一回看窗口内达到 3 条有效流才告警，1–2 条流只在当轮跳过且不写 seen，后续
+    同一回看窗口内达到阈值仍会告警，跨窗口不累计；基线轮已写入的 1–2 条流主机
+    之后到达阈值也不再告警（已见）。已知取舍：运行在 `32768` 及以上高位端口的
+    真实新服务不会告警，窗口内只有 1–2 条有效流的新主机不会告警，非默认端口的
+    基础服务不保证排除；新服务 seen/dedup 键为 `ip|port`（同地址端口多协议合并为
+    一条，代表协议取流量最大者，并列依次按归一化协议、原始协议、`app_proto`
+    字典序；客户端取最早观测，并列按规范地址字符串字典序），每轮用
+    `normalize_service_seen_keys` 将旧 `ip|port|proto` 键归一化为 `ip|port` 基键
+    后查找（`10.0.0.1|80` 不会误匹配 `10.0.0.1|8080|TCP`），旧键行保留到 180 天
+    清理周期。所有告警固定 11 个
+    签名，无法按单条规则调参，仅能调整模型阈值、冷却、回看/扫描窗口、外传阈值、
+    基线播种窗口与模型开关（发现过滤与最小流量为内置规则，不新增设置项）。
   - **状态表写入与增长**：`behavior_seen` 与 `behavior_cooldowns` 是普通 SQLite
     表；每轮对已存在主机/服务逐条 `INSERT ... ON CONFLICT` upsert；首轮基线播种
     改为单事务内每批 150 行的多行 upsert（幂等；同批重复 key 按首次 `first_seen_at`、
@@ -942,8 +965,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     >1000 行种子批量写入与幂等测试。已见键查询按 100 键分块加载全部候选（不再受
     1000 键截断，避免大域名/指纹基线误判）。高资产规模下仍有明显 SQLite 写入与
     事务开销；`behavior_seen` 保留 180 天、`behavior_cooldowns` 保留 30 天，每轮
-    结束执行清理（按 `last_seen_at`/`last_alert_at` 索引删除），长期运行时表规模
-    随观测到的唯一内网资产数增长。
+    结束执行清理（按 `last_seen_at`/`last_alert_at` 索引删除；seen 清理排除
+    `__baseline__` 基线标记），长期运行时表规模随观测到的唯一内网资产数增长。
   - **`flow_id=0` 的展示边界**：行为告警不是真实流，`/related` 跳同流组、`/timeline`
     返回空、PCAP 提取跳过，`GET /api/v1/pcap?alert_id=` 直接返回空列表，导出报告
     PCAP 元数据返回空（无抓包文件）；告警组按
@@ -959,33 +982,38 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     与 `first_seen`；详情抽屉证据区只格式化已知证据键，未知键不显示（仍可在原始
     告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在 2/3/4（不产生 1），
     UI 显示“高/中/低”。
-- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 8 个真实
-  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 8 个
-  ClickHouse ignored 用例；覆盖原四类模型回归、未知威胁基线，以及超长
-  SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界）；
-  2026-12-25 未知威胁基线切片最终复测
-  `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test behavior_detection --
-  --ignored` **8 passed**、`cargo test --workspace` **980 passed / 0 failed / 41
-  ignored**、`cargo fmt --all --check` 与 `cargo clippy --workspace --all-targets --
-  -D warnings` 通过；状态层与模型单测覆盖 >1000 键分块查询不截断、种子批量写入
-  幂等与同批重复 key 合并、seed_timeout 边界无 panic、超长指纹回退 DN、域名控制
-  字符拒绝与日志 key 截断转义；web `pnpm -C web lint`、
-  `pnpm -C web check`（0 errors / 0 warnings）、Vitest **87 个测试文件 / 1081 个
-  用例**全部通过、`bash scripts/openapi-check.sh` 输出 contract up to date；受影响
-  E2E 定向运行 `behavior-detection.spec.ts` 4 passed、
-  `settings-form-layout.spec.ts` 2 passed；最终全量门禁（隔离目录，flock 串行）：
-  rust fmt/clippy 通过、`cargo test --workspace` **980 passed / 0 failed / 41
-  ignored**；web lint、`svelte-check`（0 errors / 0 warnings）与 Vitest **87 个
-  测试文件 / 1081 个用例**通过；`openapi-check.sh` contract up to date；replay 通过
-  （`alerts=4 errors=3`）；`clickhouse_migrate` 在默认并行下两次触发既有测试
-  `a_cancelled_migration_releases_the_lock` 的时序 flake（该文件本次未改；单用例
-  复跑 4.46s 通过、全文件 `--test-threads=1` **7 passed**），`overview` ignored
-  **1 passed**、`watchlist_clickhouse` ignored **3 passed**、`behavior_detection
-  --ignored --test-threads=1` **8 passed / 0 failed**；全量 Playwright **29 个
-  spec 文件 / 140 个用例，140 passed / 0 failed**（约 4.4 分钟，含新增
-  behavior-detection 4 与 settings-form-layout 2）；embed 构建/嵌入断言通过；
-  geoip 未运行（未提供 mmdb 环境变量，按 CI 默认 skip），supply-chain 非默认
-  阶段未运行。既有 `alerts_filters` 全量 ignored 中有 1 个与本功能无关的旧失败
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 11 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 11 个
+  ClickHouse ignored 用例；覆盖原四类模型回归、未知威胁基线、超长
+  SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界，以及
+  发现模型误报修复：`discovery_excludes_infrastructure_ephemeral_and_self_loop_traffic`、
+  `discovery_detects_real_new_hosts_and_services_once_with_merged_protocols_and_legacy_keys`
+  与
+  `discovery_empty_seed_marks_baseline_and_host_threshold_uses_current_window`）；
+  2026-12-25 发现误报修复切片实测与最终全量门禁（20.99，flock 串行，
+  `CARGO_BUILD_JOBS=2`，`SENTINEL_TEST_CLICKHOUSE=1 ... bash scripts/ci.sh rust
+  web openapi replay clickhouse e2e geoip embed` 后同锁执行
+  `cargo test -p sentinel --test behavior_detection -- --ignored
+  --test-threads=1`，退出码 0，`[ci] all requested stages passed`）：rust
+  fmt/clippy 通过；`cargo test --workspace` **1025 passed / 0 failed / 45
+  ignored**（34 个测试二进制 + 2 个 doc-tests 共 36 个 `test result` 行；
+  与历史文档 1031/42 的差异原因未查，以本次实测为准）；
+  `cargo test -p sentinel --lib behavior` **58 passed**；
+  `behavior_detection --ignored --test-threads=1` **11 passed / 0 failed**；
+  web `pnpm install --frozen-lockfile`、eslint、`svelte-kit sync` 与
+  `svelte-check`（0 errors / 0 warnings）通过，Vitest **89 个测试文件 / 1108 个
+  用例**全部通过；openapi `contract up to date`；replay `[replay-smoke] OK
+  alerts=4 errors=3 anomaly=2 anomaly8=3`；clickhouse 阶段
+  `clickhouse_migrate` **7 passed**、`overview` **1 passed**、
+  `watchlist_clickhouse` **3 passed**、`protocol_anomaly` **1 passed**；e2e
+  **30 个 spec 文件 / 145 passed**（约 5.0 分钟，0 failed）；geoip 按 CI 默认
+  skip（未提供 mmdb 环境变量）；embed WebUI 构建、release 构建（约 3m25s）与
+  嵌入校验通过；`behavior_detection` 既有 4 个与 `settings-form-layout` 2 个
+  E2E 用例包含在全量 145 passed 内。状态层与模型单测覆盖 >1000 键分块查询不
+  截断、种子批量写入幂等与同批重复 key 合并、seed_timeout 边界无 panic、超长
+  指纹回退 DN、域名控制字符拒绝与日志 key 截断转义，以及发现过滤/阈值/协议合并/
+  旧 seen 键（含 proto 含 `|` 的旧键）兼容/映射地址归一；本次未改前端、设置项与
+  OpenAPI。既有 `alerts_filters` 全量 ignored 中有 1 个与本功能无关的旧失败
   （`alert_list_enriches_triage_status_and_occurrence_counts`）仍不在本次行为检测
   改动范围内。
 - **影响**：默认关闭的部署完全不受影响；启用后在高流量/大内网环境可能因查询与

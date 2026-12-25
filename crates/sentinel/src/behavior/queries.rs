@@ -185,6 +185,31 @@ fn periodic_flow_exclusion_sql() -> String {
     )
 }
 
+/// SQL predicate matching loopback addresses (`127/8`, `::1`). IPv4 lives in
+/// the `IPv6` column as `::ffff:a.b.c.d`.
+fn loopback_address_predicate(column: &str) -> String {
+    let value = format!("flows.{column}");
+    format!(
+        "((({value} >= toIPv6('::ffff:127.0.0.0') AND {value} <= toIPv6('::ffff:127.255.255.255')) \
+         OR ({value} = toIPv6('::1'))))"
+    )
+}
+
+/// Combined WHERE fragment applied before GROUP BY/LIMIT in discovery
+/// queries. Mirrors the discovery exclusions in `models.rs`
+/// (`is_discovery_flow_allowed`): periodic infrastructure exclusions plus
+/// ephemeral destination ports (`>= DISCOVERY_EPHEMERAL_PORT_MIN`), self
+/// loops and loopback addresses.
+fn discovery_flow_exclusion_sql() -> String {
+    let src_loopback = loopback_address_predicate("src_ip");
+    let dest_loopback = loopback_address_predicate("dest_ip");
+    format!(
+        "{} AND dest_port < {} AND flows.src_ip != flows.dest_ip AND NOT ({src_loopback}) AND NOT ({dest_loopback})",
+        periodic_flow_exclusion_sql(),
+        models::DISCOVERY_EPHEMERAL_PORT_MIN,
+    )
+}
+
 fn window_micros(start: DateTime<Utc>, end: DateTime<Utc>) -> (i64, i64) {
     (start.timestamp_micros(), end.timestamp_micros())
 }
@@ -588,6 +613,7 @@ async fn fetch_host_part(
     let column = if source_side { "src_ip" } else { "dest_ip" };
     let settings = settings_clause(config);
     let internal = internal_ip_predicate(column);
+    let discovery_exclusion = discovery_flow_exclusion_sql();
     let sql = format!(
         "SELECT toString({column}) AS ip, min(ts) AS first_ts, count() AS observed \
          FROM flows \
@@ -596,6 +622,8 @@ async fn fetch_host_part(
          AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
          AND {column} != '::' \
          AND {internal} \
+         AND {discovery_exclusion} \
+         AND length(proto) <= 64 \
          GROUP BY {column} \
          ORDER BY observed DESC LIMIT {DISCOVERY_ROW_LIMIT}{settings}"
     );
@@ -647,6 +675,7 @@ struct ServiceRow {
     dest_ip: String,
     dest_port: u16,
     proto: String,
+    app_proto: String,
     #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
     first_ts: DateTime<Utc>,
     observed: u64,
@@ -664,8 +693,10 @@ pub async fn fetch_service_observations(
     let (start_us, end_us) = window_micros(start, end);
     let settings = settings_clause(config);
     let internal = internal_ip_predicate("dest_ip");
+    let discovery_exclusion = discovery_flow_exclusion_sql();
     let sql = format!(
         "SELECT toString(dest_ip) AS dest_ip, dest_port, proto, \
+         argMin(flows.app_proto, ts) AS app_proto, \
          min(ts) AS first_ts, count() AS observed, \
          argMin(toString(src_ip), ts) AS client_ip \
          FROM flows \
@@ -675,6 +706,7 @@ pub async fn fetch_service_observations(
          AND dest_port != 0 AND dest_ip != '::' \
          AND length(proto) <= 64 \
          AND {internal} \
+         AND {discovery_exclusion} \
          GROUP BY dest_ip, dest_port, proto \
          ORDER BY observed DESC LIMIT {DISCOVERY_ROW_LIMIT}{settings}"
     );
@@ -697,6 +729,7 @@ pub async fn fetch_service_observations(
                 dest_ip: parse_ip(&row.dest_ip)?,
                 dest_port: row.dest_port,
                 proto: models::truncate_chars(&row.proto, 64),
+                app_proto: models::truncate_chars(&row.app_proto, 64),
                 first_ts: row.first_ts,
                 observed_flows: row.observed,
                 client_ip: parse_ip(&row.client_ip),
@@ -1491,6 +1524,26 @@ mod tests {
             settings_clause_for_timeout(60_001),
             " SETTINGS max_execution_time = 61"
         );
+    }
+
+    #[test]
+    fn discovery_sql_excludes_ephemeral_self_loop_loopback_and_periodic_traffic() {
+        let sql = discovery_flow_exclusion_sql();
+        assert!(sql.contains("dest_port < 32768"), "{sql}");
+        assert!(sql.contains("flows.src_ip != flows.dest_ip"), "{sql}");
+        assert!(
+            sql.contains("lower(trimBoth(flows.app_proto)) != 'dns'"),
+            "{sql}"
+        );
+        assert!(sql.contains("length(flows.app_proto) <= 64"), "{sql}");
+        assert!(sql.contains("dest_port NOT IN"), "{sql}");
+        assert!(sql.contains("lower(trimBoth(proto)) NOT IN"), "{sql}");
+        assert!(sql.contains("flows.src_ip"), "{sql}");
+        assert!(sql.contains("flows.dest_ip"), "{sql}");
+        assert!(sql.contains("toIPv6('::ffff:127.0.0.0')"), "{sql}");
+        assert!(sql.contains("toIPv6('::ffff:127.255.255.255')"), "{sql}");
+        assert!(sql.contains("toIPv6('::1')"), "{sql}");
+        assert!(sql.contains("toIPv6('fe80::')"), "{sql}");
     }
 
     #[test]
