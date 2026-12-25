@@ -162,8 +162,17 @@ SID 冲突与 `min_rules_ratio` 语义不变。
 
 `rules update` 和 `rules rollback` 会用 `<rules_dir>/.lock` 互斥，CLI 与
 `serve` 调度不会同时切换/删除版本；每次更新/回滚有总时间预算，超时记为
-失败并释放锁。`rule_sids` 的 upsert 与删除旧 SID 在同一个 SQLite 事务内
-完成。`--check` 不取锁、不改任何文件（包括损坏的源状态文件只 warn 不重命名）。
+失败并释放锁。规则 reload 的总预算由 `rules.reload_timeout_ms` 控制
+（默认 180000 ms，上限 3600000 ms），覆盖 reload 命令等待与
+`rules.reload_settle_ms`（默认 5000 ms）内 `ruleset-stats` 轮询；stats 匹配后的
+`ruleset-failed-rules` 读取共用 settle 剩余时间并受总预算截断。
+手动回滚（`run_rollback`）预算 =
+`max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；规则更新（`run_update`，含更新失败
+时的自动回滚 `rollback_to`）预算 =
+`max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（75 分钟
+只按单源下载超时计，多源共享预算）。`rule_sids` 的 upsert 与删除旧 SID 在同一个
+SQLite 事务内完成。`--check` 不取锁、不改任何文件（包括损坏的源状态文件只 warn
+不重命名）。
 
 ## Auth-Key
 
@@ -258,14 +267,22 @@ abuse.ch v2 文件导出把 Auth-Key 放在 URL 路径中
   2021-08-03（97 条）；`feodo-csv` 格式解析器仍保留供旧配置兼容，自定义源仍可
   使用（转换为 `alert ip` 规则，SID 从 907000000 起按 IP 排序稳定分配）。
 - 大文件与限额：单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB、最多
-  10000 成员），下载超时 `DOWNLOAD_TIMEOUT` 75 分钟，每轮更新总预算
-  `UPDATE_BUDGET` 3 小时（回滚仍 15 分钟），`rules.check_timeout_ms` 默认
-  900000（15 分钟），`rules.min_rules_ratio` 默认 0.5；29–58 MB 远低于单源上限。
+  10000 成员），下载超时 `DOWNLOAD_TIMEOUT` 75 分钟，更新预算
+  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （默认 3 小时；含更新内自动回滚，75 分钟只按单源下载超时计，多源共享预算），
+  手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`，
+  `rules.check_timeout_ms` 默认 900000（15 分钟，上限 3600000），`rules.reload_timeout_ms`
+  默认 180000（上限 3600000；覆盖 reload 命令等待与 settle 内 stats 轮询，
+  大规则集可调至 1800000~2400000，`reload_settle_ms` 受其剩余预算约束），
+  `rules.min_rules_ratio` 默认 0.5；29–58 MB 远低于单源上限。
   2026-12-19 实测：到 abuse.ch/ET Open 约 15–36 KiB/s（Cloudflare 对照约
   359 KiB/s），3.4 MB SSLBL 文件 180s 即超时，外推最慢 58 MiB URLhaus 约 68
   分钟（75 分钟留余量）；最慢整轮约 128 分钟（3 小时预算）；合成 142.6 MB 候选
   `suricata -T` 实测 537s（15 分钟留余量）；60 MB 合成规则解析约 0.8s，整轮峰值
   内存约 1–2 GiB（含 `suricata -T` 最大约 2.5 GiB），29–60 MB 文件现有流程可行。
+  合并后 ~53.7 万条的线上大规则集 `suricata -T` 实测 16m44s（需
+  `check_timeout_ms = 1800000`）；运行期 reload 若超过默认 180 秒需调高
+  `reload_timeout_ms` 并给 Suricata 足够内存。
   真实下载受慢链路与 abuse.ch 429 影响；`rules.max_failed_rules` 默认 0，若真实
   ThreatFox/URLhaus 含被 `suricata -T` 拒绝的规则会令整轮失败（可按需调高）；
   ThreatFox/URLhaus 真实 38 MB/58 MB 文件未用有效 key 实测。ThreatFox/URLhaus

@@ -460,6 +460,18 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
   4. 若旧配置显式写了 `rules.check_timeout_ms = 120000`，请改为 `900000`
      （15 分钟，新默认）或删除该键以取默认；120000 在完整默认源集（慢链路下载
      加 `suricata -T`）下不够。
+  5. 新增 `rules.reload_timeout_ms`（默认 180000 ms，上限 3600000 ms）：是一次
+     reload 周期（reload 命令等待 + `reload_settle_ms` 内 `ruleset-stats` 轮询；
+     stats 匹配后的 `ruleset-failed-rules` 读取共用 settle 剩余时间）的总预算，
+     旧配置无需改动。旧行为是 180 秒单命令超时加之后 `reload_settle_ms`（默认
+     5s）的 settle 窗口；普通快 reload 行为不变，贴近 180 秒的 reload 或显式
+     调大 `reload_settle_ms` 的旧配置会稍严格（settle 受总预算剩余截断）。
+     合并后数十万条的大规则集若 reload 超过 180 秒，可调高到
+     1800000~2400000，并同步评估 `rules.reload_settle_ms` 与 Suricata 内存；
+     `rules.check_timeout_ms` 管 `suricata -T`，两者独立。手动回滚
+     `sentinel rules rollback` 预算 = `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；
+     规则更新（含更新失败时的自动回滚 `rollback_to`）预算 =
+     `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`。
 - 若部署使用 **settings applied 配置**（SQLite `config_versions` 当前生效快照覆盖
   启动时的 `sentinel.toml`）：只改磁盘 TOML 不会改变当前生效配置，需在 WebUI
   设置页导入 TOML 后点击顶栏「保存」（`POST /api/v1/settings/import` 并自动
@@ -504,9 +516,14 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
   超限返回 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为
   文件大小 4 倍，含部分下载）；ThreatFox 规则约 29–38 MB、URLhaus 约 58–60 MB
   （第三方报告，未用有效 key 实测），单源响应上限 256 MiB（归档解压 512 MiB、
-  单成员 64 MiB），下载超时默认 75 分钟、每轮更新总预算 3 小时、
-  `rules.check_timeout_ms` 默认 900000（15 分钟）、`rules.min_rules_ratio` 默认
-  0.5（以配置/代码为准）；实测依据与内存评估见 `deploy/rules/README.md`。真实
+  单成员 64 MiB），下载超时默认 75 分钟、更新预算
+  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （默认 3 小时；含更新内自动回滚，75 分钟只按单源下载超时计，多源共享预算）、
+  手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`，
+  `rules.check_timeout_ms` 默认 900000（15 分钟，上限 3600000）、`rules.reload_timeout_ms`
+  默认 180000（覆盖 reload 命令等待与 settle 内 stats 轮询，
+  `reload_settle_ms` 受其剩余预算约束）、`rules.min_rules_ratio`
+  默认 0.5（以配置/代码为准）；实测依据与内存评估见 `deploy/rules/README.md`。真实
   下载受慢链路与 429 影响；`rules.max_failed_rules` 默认 0 时若真实
   ThreatFox/URLhaus 含被 `suricata -T` 拒绝的规则会令整轮失败（可按需调高）。
   下载源（`rules` 与 `tar.gz` 内 `.rules`）畸形行跳过并在日志 warning 计数

@@ -2295,6 +2295,12 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         new.rules.reload_settle_ms
     );
     check!(
+        "rules.reload_timeout_ms",
+        false,
+        old.rules.reload_timeout_ms,
+        new.rules.reload_timeout_ms
+    );
+    check!(
         "rules.allow_insecure_http",
         false,
         old.rules.allow_insecure_http,
@@ -6071,6 +6077,20 @@ url = "https://example.test/rules/multiline.rules"
             message.contains("behavior.baseline_seed_window_secs"),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    async fn rules_reload_timeout_changes_are_reported_as_needs_restart() {
+        let runtime = SettingsRuntime::new(Config::default());
+        let mut updated = Config::default();
+        updated.rules.reload_timeout_ms = 1_800_000;
+        runtime.apply_runtime(&updated).await.unwrap();
+        let restart = runtime.needs_restart();
+        assert!(
+            restart.iter().any(|key| key == "rules.reload_timeout_ms"),
+            "{restart:?}"
+        );
+        assert!(!runtime.can_hot("rules.reload_timeout_ms"));
     }
 
     #[tokio::test]

@@ -35,7 +35,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use utoipa::ToSchema;
 
-use crate::rules::reload::{COMMAND_TIMEOUT, CommandSocket, ReloadError, reload_rules};
+use crate::rules::reload::{
+    COMMAND_TIMEOUT, CommandSocket, ReloadError, reload_rules_with_timeout,
+};
 
 /// Default Unix socket of the root-side control helper.
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/sentinel-control/control.sock";
@@ -1107,7 +1109,7 @@ pub(crate) async fn reload_suricata_with_fallback(
         return fallback_reload(backend, guard).await;
     }
     let sender = CommandSocket::new(command_socket).with_timeout(command_timeout);
-    match reload_rules(&sender).await {
+    match reload_rules_with_timeout(&sender, command_timeout).await {
         Ok(()) => Ok(ReloadRoute::CommandSocket),
         Err(ReloadError::Connect { .. }) => fallback_reload(backend, guard).await,
         Err(err) => Err(sanitize_message(&err.to_string())),

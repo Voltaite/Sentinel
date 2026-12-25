@@ -70,8 +70,9 @@ journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | ta
   等次日重置或检查调度频率；ThreatFox/URLhaus 因 `min_rules_ratio` 或失败可能
   整轮保留 last good。下载源畸形行跳过并 warning 计数（本地覆盖严格解析），空
   或全畸形仍失败回退；`max_failed_rules` 默认 0 时真实大源若含被 `suricata -T`
-  拒绝的规则会整轮失败（可调），下载超时 75 分钟/每轮更新预算 3 小时，详见
-  `deploy/rules/README.md`。
+  拒绝的规则会整轮失败（可调），下载超时 75 分钟/更新预算
+  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （默认 3 小时），详见 `deploy/rules/README.md`。
 - GeoIP：`sentinel geoip show` 看数据库是否过期（默认 45 天告警）。
 
 ## 2. 启动、停止与重启
@@ -113,7 +114,12 @@ WebUI 中管理员（`effective_role=admin`）可见「重启 Sentinel」「重�
 - 重载检测规则：优先通过 Suricata 命令 socket 执行
   `ruleset-reload-rules`；命令 socket 不可达时回退 helper 的固定命令
   `systemctl reload suricata.service`。规则重载不中断抓包，也**不重新读取
-  Suricata 主配置**；修改主配置仍需重启 Suricata。
+  Suricata 主配置**；修改主配置仍需重启 Suricata。command socket 路径用
+  `rules.reload_timeout_ms` 作整体超时（默认 180000 ms，上限 3600000 ms，覆盖
+  reload 命令等待与 `reload_settle_ms` 内 stats 轮询）；socket 不可用时的 helper
+  回退仍用 180 秒 `COMMAND_TIMEOUT`。大规则集 reload 超过默认 180 秒时会在超时
+  后报错，可调高该键（如 1800000~2400000）并确认 Suricata 内存充足，修改后需
+  重启 `sentinel serve` 才读取新配置（needs_restart）。
 - 控制通道只接受六个固定动作（`guard-upgrade`、`restart-sentinel`、
   `reload-suricata`、`ntp-status`、`apply-ntp`、`ntp-resync`），不改
   `sentinel.service` 的 `NoNewPrivileges`/空 `CapabilityBoundingSet`/
@@ -452,7 +458,15 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 - 配置恢复：设置页版本历史/回滚入口已移除，修改配置后顶栏保存即生效；需要回退时
   通过 `GET /api/v1/settings/export`（或 UI 导出）取得当前生效配置的脱敏 TOML，
   修改后导入并保存应用，或在维护窗口按备份恢复（§3.3、`UPGRADE.md` §6/§8）；
-  规则回滚：`sudo sentinel --config "$CFG" rules rollback`。
+  规则回滚：`sudo sentinel --config "$CFG" rules rollback`。规则更新/回滚的 reload
+  超时由 `rules.reload_timeout_ms` 控制（默认 180000 ms，覆盖 reload 命令等待与
+  settle 内 stats 轮询）。手动回滚（`run_rollback`）预算 =
+  `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；规则更新（`run_update`，含更新
+  失败时的自动回滚 `rollback_to`）预算 =
+  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`，大规则集
+  调高 `reload_timeout_ms` 后两类预算都会自动放宽。若 `rules status` 显示
+  reload/stats 超时且旧版本已回滚，先确认 `ruleset-stats` 达到候选条数与
+  Suricata 内存，再调高 `rules.reload_timeout_ms` 后重试，不要手改 `current`。
 - 迁移只做向前兼容；`migrate` 可单独执行（`--sqlite-only`/`--clickhouse-only`），
   `schema status` 只读核对。旧版 metadata 无 `schema_before/after` 时无法检测
   新迁移，运维需自行确认兼容性。

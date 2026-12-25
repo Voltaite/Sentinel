@@ -21,8 +21,10 @@ use tokio::net::UnixStream;
 
 /// Upper bound of one response line; a command reply is normally a few KiB.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// How long one command may take. `ruleset-reload-rules` blocks until the
-/// whole ruleset is loaded, which is tens of seconds for 50k rules.
+/// Default timeout for command-socket commands such as `ruleset-stats`,
+/// `ruleset-failed-rules` and `verify_current`, plus the helper fallback
+/// default. The reload command itself is bounded by
+/// `[rules].reload_timeout_ms`.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Boxed response future, so [`CommandSender`] is object-safe.
@@ -32,6 +34,21 @@ pub type CommandFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, ReloadErr
 pub trait CommandSender: Send + Sync {
     /// Send one command and return its full JSON response.
     fn send<'a>(&'a self, command: &'a str) -> CommandFuture<'a>;
+
+    /// Send one command bounded by `timeout` instead of the transport's
+    /// default. Fakes get an outer timeout; [`CommandSocket`] overrides this
+    /// so the socket reads themselves use the larger budget.
+    fn send_with_timeout<'a>(&'a self, command: &'a str, timeout: Duration) -> CommandFuture<'a> {
+        Box::pin(async move {
+            match tokio::time::timeout(timeout, self.send(command)).await {
+                Ok(result) => result,
+                Err(_) => Err(ReloadError::Timeout {
+                    command: command.to_owned(),
+                    path: "command socket".to_owned(),
+                }),
+            }
+        })
+    }
 
     /// Probe the transport. `Ok(false)` means the socket/file is absent and
     /// the caller may treat Suricata as not running; an error is a real
@@ -96,6 +113,11 @@ impl CommandSocket {
 impl CommandSender for CommandSocket {
     fn available(&self) -> Result<bool, ReloadError> {
         CommandSocket::available(self)
+    }
+
+    fn send_with_timeout<'a>(&'a self, command: &'a str, timeout: Duration) -> CommandFuture<'a> {
+        let socket = self.clone().with_timeout(timeout);
+        Box::pin(async move { CommandSender::send(&socket, command).await })
     }
 
     fn send<'a>(&'a self, command: &'a str) -> CommandFuture<'a> {
@@ -196,7 +218,18 @@ impl CommandReply {
 /// [`ReloadError`] for transport/protocol failures, or
 /// [`ReloadError::Rejected`] when `return` is not `ok`.
 pub async fn command(sender: &dyn CommandSender, name: &str) -> Result<CommandReply, ReloadError> {
-    let response = sender.send(name).await?;
+    command_with_timeout(sender, name, None).await
+}
+
+async fn command_with_timeout(
+    sender: &dyn CommandSender,
+    name: &str,
+    timeout: Option<Duration>,
+) -> Result<CommandReply, ReloadError> {
+    let response = match timeout {
+        Some(timeout) => sender.send_with_timeout(name, timeout).await?,
+        None => sender.send(name).await?,
+    };
     let Some(status) = response.get("return").and_then(Value::as_str) else {
         return Err(ReloadError::Protocol(format!(
             "{name}: response has no `return` field: {response}"
@@ -232,6 +265,31 @@ pub async fn command(sender: &dyn CommandSender, name: &str) -> Result<CommandRe
 /// [`ReloadError`] when the command fails or Suricata rejects it.
 pub async fn reload_rules(sender: &dyn CommandSender) -> Result<(), ReloadError> {
     command(sender, "ruleset-reload-rules").await.map(|_| ())
+}
+
+/// Ask Suricata to reload the rules, allowing up to `timeout` overall.
+///
+/// The outer timeout bounds the whole exchange even when a sender (or the
+/// socket handshake/read stages) would otherwise consume its own per-phase
+/// budget.
+///
+/// # Errors
+///
+/// [`ReloadError`] when the command fails, times out or Suricata rejects it.
+pub async fn reload_rules_with_timeout(
+    sender: &dyn CommandSender,
+    timeout: Duration,
+) -> Result<(), ReloadError> {
+    tokio::time::timeout(
+        timeout,
+        command_with_timeout(sender, "ruleset-reload-rules", Some(timeout)),
+    )
+    .await
+    .map_err(|_| ReloadError::Timeout {
+        command: "ruleset-reload-rules".to_owned(),
+        path: "command socket".to_owned(),
+    })?
+    .map(|_| ())
 }
 
 /// `ruleset-stats` summary.
@@ -392,20 +450,29 @@ impl ReloadOutcome {
 /// Reload and poll `ruleset-stats` until Suricata reports `expected` loaded
 /// rules, then read `ruleset-failed-rules`.
 ///
+/// `reload_timeout` is the total budget for the reload command wait plus
+/// `ruleset-stats` polling within `settle_timeout`; `settle_timeout` is
+/// clamped by the remaining total budget. After stats reaches `expected`,
+/// reading `ruleset-failed-rules` shares the settle deadline's remaining
+/// time (and is therefore also truncated by the total budget).
+///
 /// The reload command returns before every capture thread has finished
 /// loading, so a single immediate stats read can show the previous count.
 ///
 /// # Errors
 ///
 /// [`ReloadError`] when a command fails, or [`ReloadError::StatsMismatch`]
-/// when the count never reaches `expected` within `timeout`.
+/// when the count never reaches `expected` within the settle budget.
 pub async fn reload_and_inspect(
     sender: &dyn CommandSender,
-    timeout: Duration,
+    reload_timeout: Duration,
+    settle_timeout: Duration,
     expected: u64,
 ) -> Result<ReloadOutcome, ReloadError> {
-    reload_rules(sender).await?;
-    let deadline = Instant::now() + timeout;
+    let total_deadline = Instant::now() + reload_timeout;
+    let reload_budget = total_deadline.saturating_duration_since(Instant::now());
+    reload_rules_with_timeout(sender, reload_budget).await?;
+    let deadline = (Instant::now() + settle_timeout).min(total_deadline);
     let mut last_loaded = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -415,8 +482,9 @@ pub async fn reload_and_inspect(
                 actual: last_loaded,
             });
         }
-        // Every inspection command shares the settle budget instead of each
-        // one getting its own 180 s `COMMAND_TIMEOUT`.
+        // Every inspection command shares the settle budget (clamped by the
+        // total reload budget) instead of each one getting its own 180 s
+        // `COMMAND_TIMEOUT`.
         let stats = tokio::time::timeout(remaining, ruleset_stats(sender))
             .await
             .map_err(|_| ReloadError::Timeout {
@@ -426,6 +494,12 @@ pub async fn reload_and_inspect(
         last_loaded = stats.rules_loaded;
         if stats.rules_loaded == Some(expected) {
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ReloadError::Timeout {
+                    command: "ruleset-failed-rules".to_owned(),
+                    path: "command socket".to_owned(),
+                });
+            }
             let failed = tokio::time::timeout(remaining, failed_rules(sender))
                 .await
                 .map_err(|_| ReloadError::Timeout {
@@ -503,7 +577,19 @@ mod tests {
     /// Serve `responses` requests; the listener is already bound so the
     /// client cannot race the server startup.
     async fn fake_suricata(listener: UnixListener, path: PathBuf, responses: Vec<Value>) {
-        for response in responses {
+        let responses = responses
+            .into_iter()
+            .map(|response| (response, Duration::ZERO))
+            .collect();
+        fake_suricata_delayed(listener, path, responses).await;
+    }
+
+    async fn fake_suricata_delayed(
+        listener: UnixListener,
+        path: PathBuf,
+        responses: Vec<(Value, Duration)>,
+    ) {
+        for (response, delay) in responses {
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
@@ -519,6 +605,9 @@ mod tests {
             reader.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(line.trim()).unwrap();
             assert!(request.get("command").is_some());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let mut out = serde_json::to_vec(&response).unwrap();
             out.push(b'\n');
             reader.get_mut().write_all(&out).await.unwrap();
@@ -546,9 +635,10 @@ mod tests {
             ],
         ));
         let sender = CommandSocket::new(&path);
-        let outcome = reload_and_inspect(&sender, Duration::from_secs(1), 42)
-            .await
-            .unwrap();
+        let outcome =
+            reload_and_inspect(&sender, Duration::from_secs(1), Duration::from_secs(1), 42)
+                .await
+                .unwrap();
         assert_eq!(outcome.stats.rules_loaded, Some(42));
         assert_eq!(outcome.failed_count(), 1);
         assert!(outcome.failed.rules[0].contains("bad keyword"));
@@ -617,9 +707,14 @@ mod tests {
             ],
         ));
         let sender = CommandSocket::new(&path);
-        let error = reload_and_inspect(&sender, Duration::from_millis(100), 42)
-            .await
-            .unwrap_err();
+        let error = reload_and_inspect(
+            &sender,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            42,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(error, ReloadError::StatsMismatch { expected: 42, .. }),
             "{error}"
@@ -657,13 +752,224 @@ mod tests {
     #[tokio::test]
     async fn reload_inspection_bounds_stats_commands_by_the_settle_budget() {
         let started = Instant::now();
-        let error = reload_and_inspect(&SlowStatsSender, Duration::from_millis(100), 1)
-            .await
-            .unwrap_err();
+        let error = reload_and_inspect(
+            &SlowStatsSender,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            1,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, ReloadError::Timeout { .. }), "{error}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "stats command ignored the settle budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    struct DelayedSender {
+        reload_delay: Duration,
+        stats_loaded: u64,
+    }
+
+    impl CommandSender for DelayedSender {
+        fn send<'a>(&'a self, command: &'a str) -> CommandFuture<'a> {
+            Box::pin(async move {
+                match command {
+                    "ruleset-reload-rules" => {
+                        tokio::time::sleep(self.reload_delay).await;
+                        Ok(serde_json::json!({"return": "ok", "message": "done"}))
+                    }
+                    "ruleset-stats" => Ok(serde_json::json!({
+                        "return": "ok",
+                        "message": {"rules_loaded": self.stats_loaded, "rules_failed": 0}
+                    })),
+                    "ruleset-failed-rules" => {
+                        Ok(serde_json::json!({"return": "ok", "message": []}))
+                    }
+                    other => Ok(serde_json::json!({
+                        "return": "nok",
+                        "message": format!("unknown {other}")
+                    })),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_reload_is_bounded_by_the_reload_budget() {
+        let sender = DelayedSender {
+            reload_delay: Duration::from_secs(30),
+            stats_loaded: 42,
+        };
+        let started = Instant::now();
+        let error = reload_and_inspect(
+            &sender,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            42,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ReloadError::Timeout { command, .. } if command == "ruleset-reload-rules"
+            ),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reload command ignored the reload budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_reload_within_the_budget_succeeds() {
+        let sender = DelayedSender {
+            reload_delay: Duration::from_millis(150),
+            stats_loaded: 42,
+        };
+        let started = Instant::now();
+        let outcome =
+            reload_and_inspect(&sender, Duration::from_secs(1), Duration::from_secs(1), 42)
+                .await
+                .unwrap();
+        assert_eq!(outcome.stats.rules_loaded, Some(42));
+        assert!(started.elapsed() >= Duration::from_millis(140));
+    }
+
+    #[tokio::test]
+    async fn a_slow_reload_clamps_the_settle_budget_to_the_total_deadline() {
+        let sender = DelayedSender {
+            reload_delay: Duration::from_millis(150),
+            stats_loaded: 41,
+        };
+        let started = Instant::now();
+        let error = reload_and_inspect(
+            &sender,
+            Duration::from_millis(600),
+            Duration::from_secs(5),
+            42,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ReloadError::StatsMismatch { expected: 42, .. }),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "settle budget was not clamped to the total deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn command_socket_send_with_timeout_uses_the_reload_budget() {
+        let path = socket_path("slow-socket-ok");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(fake_suricata_delayed(
+            listener,
+            path.clone(),
+            vec![
+                (
+                    serde_json::json!({"return": "ok", "message": "done"}),
+                    Duration::from_millis(150),
+                ),
+                (
+                    serde_json::json!({
+                        "return": "ok",
+                        "message": {"rules_loaded": 42, "rules_failed": 0}
+                    }),
+                    Duration::ZERO,
+                ),
+                (
+                    serde_json::json!({"return": "ok", "message": []}),
+                    Duration::ZERO,
+                ),
+            ],
+        ));
+        let sender = CommandSocket::new(&path).with_timeout(Duration::from_millis(50));
+        let outcome =
+            reload_and_inspect(&sender, Duration::from_secs(1), Duration::from_secs(1), 42)
+                .await
+                .unwrap();
+        assert_eq!(outcome.stats.rules_loaded, Some(42));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_socket_reload_times_out_at_the_total_budget() {
+        let path = socket_path("slow-socket-timeout");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(fake_suricata_delayed(
+            listener,
+            path.clone(),
+            vec![
+                (
+                    serde_json::json!({"return": "ok", "message": "done"}),
+                    Duration::from_millis(150),
+                ),
+                (
+                    serde_json::json!({
+                        "return": "ok",
+                        "message": {"rules_loaded": 42, "rules_failed": 0}
+                    }),
+                    Duration::ZERO,
+                ),
+            ],
+        ));
+        let sender = CommandSocket::new(&path);
+        let started = Instant::now();
+        let error = reload_and_inspect(
+            &sender,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            42,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ReloadError::Timeout { command, .. } if command == "ruleset-reload-rules"
+            ),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "socket reload ignored the total budget: {:?}",
+            started.elapsed()
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_short_settle_budget_reports_a_stats_mismatch() {
+        let sender = DelayedSender {
+            reload_delay: Duration::ZERO,
+            stats_loaded: 41,
+        };
+        let started = Instant::now();
+        let error = reload_and_inspect(
+            &sender,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            42,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ReloadError::StatsMismatch { expected: 42, .. }),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stats polling ignored the settle budget: {:?}",
             started.elapsed()
         );
     }

@@ -119,15 +119,15 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 3. 解析与 SID 冲突检查。
 4. 应用覆盖项与本地规则。
 5. 合并候选集。
-6. `suricata -T -S <candidate> -l <tmplog>` 预检（`rules.check_timeout_ms` 默认 900000 ms，即 15 分钟；失败或超时不触碰线上）。
+6. `suricata -T -S <candidate> -l <tmplog>` 预检（`rules.check_timeout_ms` 默认 900000 ms，即 15 分钟，上限 3600000 ms；失败或超时不触碰线上）。
 7. 原子切换 `rules/current` 符号链接。
-8. 经 command socket 执行 `ruleset-reload-rules` 重载（单命令超时 180 秒）。
-9. 读取 `ruleset-stats` / `ruleset-failed-rules`；失败规则超阈值则回滚并重载；保留最近 `rules.max_versions`（默认 5）个版本并写 `rule_updates`。
+8. 经 command socket 执行 `ruleset-reload-rules` 重载（`rules.reload_timeout_ms` 默认 180000 ms、上限 3600000 ms，覆盖 reload 命令等待与 `reload_settle_ms` 内 stats 轮询；其他命令仍用 `COMMAND_TIMEOUT` 180 秒）。
+9. 读取 `ruleset-stats`（settle 上限 `rules.reload_settle_ms` 默认 5000 ms，受总预算截断）与 `ruleset-failed-rules`（共用 settle 剩余时间）；失败规则超阈值则回滚并重载；保留最近 `rules.max_versions`（默认 5）个版本并写 `rule_updates`。
 
 流水线约束：
 
 - 互斥：`<rules_dir>/.lock` 上 `flock`（文件锁）。
-- 预算：更新 3 小时、回滚 15 分钟；`min_rules_ratio` 默认 0.5（`--force` 跳过）。
+- 预算：规则更新（含更新内自动回滚 `rollback_to`）`max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`，手动回滚 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；`min_rules_ratio` 默认 0.5（`--force` 跳过）。
 - `--check` 只下载、解析并输出 diff，不切换。
 - 规则状态记录：ClickHouse `rule_updates`（TTL 180 天）保存每次更新历史；`rule_sources`（ReplacingMergeTree 快照，无 TTL）保存各源当前状态，查询当前状态用 `FINAL` 或按 `ts` 取最大；SQLite `rule_sids` 保存当前生效版本的 SID 元数据。
 - 版本目录与 `current`、last_good/last_download 缓存、未验证 current 的补标等细节见 `CONTEXT.md`。
@@ -393,7 +393,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 - `sentinel` 进程以非 root、无 capability 运行，不能直接调用 `systemctl`。
 - 需要特权动作时经 control socket 交给 root helper；helper 按固定命令逐字匹配、不拼接 shell：`guard-upgrade`、`restart-sentinel`（固定 `systemctl restart sentinel.service`，延迟 2 秒）、`reload-suricata`（固定 `systemctl reload suricata.service`）、`ntp-status`、`apply-ntp`、`ntp-resync`；helper 使用 `flock` 与安全文件操作。
-- 手动重载 API `POST /api/v1/system/suricata/reload` 优先走 command socket，仅探测或连接失败时回退 helper；一旦连接建立，超时/拒绝/协议错误直接失败。规则更新流水线不经过 helper：command socket 文件不存在（`NotFound`）时安装为未验证版本（`verified=false`）并告警，等待下次启动或校验时补校验生效；其他连接错误（权限不足、超时等）按更新失败回滚。
+- 手动重载 API `POST /api/v1/system/suricata/reload` 优先走 command socket（整体超时取 `rules.reload_timeout_ms`，默认 180000 ms），仅探测或连接失败时回退 helper（helper 路径仍用 180 秒 `COMMAND_TIMEOUT`）；一旦连接建立，超时/拒绝/协议错误直接失败。规则更新流水线不经过 helper：command socket 文件不存在（`NotFound`）时安装为未验证版本（`verified=false`）并告警，等待下次启动或校验时补校验生效；其他连接错误（权限不足、超时等）按更新失败回滚。
 - 相关 API：`POST /api/v1/system/restart`、`POST /api/v1/system/suricata/reload`、`GET /api/v1/system/operations/{id}`。
 
 #### 配置保存与应用流程
@@ -750,7 +750,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 
 ### 7.2 规则与升级资源约束
 
-- `suricata -T` 超时 900 秒；规则更新预算 3 小时、回滚预算 15 分钟；reload 单命令 180 秒；helper `TimeoutStartSec=1800`。
+- `suricata -T` 超时由 `rules.check_timeout_ms` 控制（默认 900000 ms，上限 3600000 ms）；规则更新（含更新内自动回滚）预算 `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`、手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；reload 总预算 `rules.reload_timeout_ms` 默认 180000 ms（上限 3600000 ms，覆盖 reload 命令等待与 settle 内 stats 轮询；其他命令仍 180 秒）；helper `TimeoutStartSec=1800`。
 - Suricata `MemoryMax=6G`（systemd drop-in）。
 - 规则更新持 `flock` 独占；`min_rules_ratio` 默认 0.5 防止规则源异常缩水；`--force` 为显式逃生口。
 

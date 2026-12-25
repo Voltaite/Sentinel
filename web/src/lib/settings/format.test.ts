@@ -176,6 +176,12 @@ describe('audit formatting', () => {
 		expect(configKeyLabel('unknown.config.key')).toBe('配置项');
 	});
 
+	it('labels the rules reload timeout key in Chinese', () => {
+		expect(configKeyLabel('rules.reload_timeout_ms')).toBe('规则重载总超时（毫秒）');
+		expect(configKeyLabel('rules.reload_settle_ms')).toBe('规则重载等待（毫秒）');
+		expect(configKeyLabel('rules.check_timeout_ms')).toBe('检查超时（毫秒）');
+	});
+
 	it('labels the anomaly section and every anomaly key in Chinese', () => {
 		expect(configKeyLabel('anomaly')).toBe('协议异常');
 		expect(configKeyLabel('anomaly.ignore_events[0]')).toBe('忽略的事件列表');

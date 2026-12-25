@@ -491,6 +491,10 @@ async fn audit_rows(store: &SqliteStore, action: &str) -> Vec<serde_json::Value>
 }
 
 async fn spawn_fake_suricata(path: PathBuf, reply: serde_json::Value) {
+    spawn_delayed_fake_suricata(path, reply, Duration::ZERO).await;
+}
+
+async fn spawn_delayed_fake_suricata(path: PathBuf, reply: serde_json::Value, delay: Duration) {
     let listener = UnixListener::bind(&path).unwrap();
     tokio::spawn(async move {
         loop {
@@ -511,6 +515,9 @@ async fn spawn_fake_suricata(path: PathBuf, reply: serde_json::Value) {
                 line.clear();
                 if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
                     return;
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
                 let mut out = serde_json::to_vec(&reply).unwrap();
                 out.push(b'\n');
@@ -1185,6 +1192,41 @@ async fn rule_updates_reject_while_reload_is_running() {
         assert_eq!(response.status(), StatusCode::CONFLICT, "POST {uri}");
         assert_eq!(body_json(response).await["error"]["code"], "conflict");
     }
+}
+
+#[tokio::test]
+async fn reload_command_socket_uses_configured_reload_timeout() {
+    let test = test_app(
+        "reload-timeout",
+        timings(
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        ),
+        |config| {
+            config.rules.reload_timeout_ms = 100;
+        },
+    )
+    .await;
+    spawn_delayed_fake_suricata(
+        test.config.suricata.command_socket.clone(),
+        serde_json::json!({"return": "ok", "message": "reloaded"}),
+        Duration::from_millis(300),
+    )
+    .await;
+    let (cookie, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_post(&test, &cookie, &csrf, "/api/v1/system/suricata/reload").await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let id = body_json(response).await["id"].as_str().unwrap().to_owned();
+    let finished = wait_until_done(&test, &cookie, &id).await;
+    assert_eq!(finished["status"], "failed");
+    assert!(
+        finished["message"].as_str().unwrap().contains("timed out"),
+        "{finished}"
+    );
+    assert_eq!(test.backend.calls(), vec!["guard-upgrade"]);
+    assert!(test.backend.guard_released());
 }
 
 #[tokio::test]

@@ -151,6 +151,7 @@ export const CONFIG_KEY_LABELS: Record<string, string> = {
 	'rules.check_timeout_ms': '检查超时（毫秒）',
 	'rules.min_rules_ratio': '最小规则比例',
 	'rules.reload_settle_ms': '规则重载等待（毫秒）',
+	'rules.reload_timeout_ms': '规则重载总超时（毫秒）',
 
 	'ntp.enabled': '启用系统时间同步',
 	'ntp.servers': 'NTP 服务器列表',

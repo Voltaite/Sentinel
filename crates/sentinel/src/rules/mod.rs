@@ -55,17 +55,45 @@ const RULE_UPDATES_TABLE: &str = "rule_updates";
 /// `rule_sources` table name.
 const RULE_SOURCES_TABLE: &str = "rule_sources";
 
-/// Total wall-clock budget for one update run. Covers downloads, Suricata
-/// validation, reload and ClickHouse writes. Hitting it records a failure and
-/// releases the rules lock.
+/// Baseline floor for one update run's wall-clock budget. Covers downloads,
+/// Suricata validation, reload and ClickHouse writes. Hitting the effective
+/// budget records a failure and releases the rules lock.
 ///
 /// Large abuse.ch exports take up to ~70 minutes each on a slow link and
 /// `suricata -T` over a ~150 MB merged candidate can take ~10 minutes, so the
-/// default budget is three hours (still bounded, and the lock is released on
-/// expiry).
+/// default floor is three hours. [`update_budget`] may grow beyond this floor
+/// when `check_timeout_ms` or `reload_timeout_ms` are configured higher.
 pub const UPDATE_BUDGET: StdDuration = StdDuration::from_secs(3 * 60 * 60);
-/// Total wall-clock budget for one rollback run.
+/// Baseline floor for one rollback run's wall-clock budget. [`rollback_budget`]
+/// may grow beyond this floor when `reload_timeout_ms` is configured higher.
 pub const ROLLBACK_BUDGET: StdDuration = StdDuration::from_secs(15 * 60);
+
+/// Effective rollback budget: at least [`ROLLBACK_BUDGET`], but never less
+/// than two full reload cycles (the rollback reload plus restoring the
+/// previous version when it fails) plus 120 seconds of overhead.
+#[must_use]
+pub fn rollback_budget(reload_timeout_ms: u64) -> StdDuration {
+    let derived = StdDuration::from_millis(reload_timeout_ms)
+        .saturating_mul(2)
+        .saturating_add(StdDuration::from_secs(120));
+    ROLLBACK_BUDGET.max(derived)
+}
+
+/// Effective update budget: at least [`UPDATE_BUDGET`], but large enough for
+/// one source download, `suricata -T`, and two reload cycles (the candidate
+/// reload plus the automatic rollback reload on failure) with overhead.
+///
+/// `DOWNLOAD_TIMEOUT` covers one source; multiple sources share the overall
+/// update budget, as before. The automatic rollback inside an update
+/// (`rollback_to`) is bounded by this budget, not [`rollback_budget`].
+#[must_use]
+pub fn update_budget(config: &Config) -> StdDuration {
+    let derived = source::DOWNLOAD_TIMEOUT
+        .saturating_add(StdDuration::from_millis(config.rules.check_timeout_ms))
+        .saturating_add(StdDuration::from_millis(config.rules.reload_timeout_ms).saturating_mul(2))
+        .saturating_add(StdDuration::from_secs(120));
+    UPDATE_BUDGET.max(derived)
+}
 
 /// Process-wide exclusive lock for one `rules_dir`.
 ///
@@ -521,7 +549,7 @@ pub async fn run_update(
         fetcher,
         sender,
         options,
-        UPDATE_BUDGET,
+        update_budget(config),
     )
     .await
 }
@@ -1133,6 +1161,7 @@ async fn run_update_inner(
     let reload_outcome = if reload_available {
         match reload::reload_and_inspect(
             sender,
+            StdDuration::from_millis(config.rules.reload_timeout_ms),
             StdDuration::from_millis(config.rules.reload_settle_ms),
             candidate.len() as u64,
         )
@@ -1393,7 +1422,14 @@ pub async fn run_rollback(
     clickhouse: Option<&ClickHouseStore>,
     sender: &dyn CommandSender,
 ) -> Result<UpdateOutcome> {
-    run_rollback_with_budget(config, sqlite, clickhouse, sender, ROLLBACK_BUDGET).await
+    run_rollback_with_budget(
+        config,
+        sqlite,
+        clickhouse,
+        sender,
+        rollback_budget(config.rules.reload_timeout_ms),
+    )
+    .await
 }
 
 /// [`run_rollback`] with an explicit total budget.
@@ -1475,6 +1511,7 @@ async fn run_rollback_inner(
     if available {
         match reload::reload_and_inspect(
             sender,
+            StdDuration::from_millis(config.rules.reload_timeout_ms),
             StdDuration::from_millis(config.rules.reload_settle_ms),
             stored.len() as u64,
         )
@@ -1492,6 +1529,7 @@ async fn run_rollback_inner(
                         let _ = versions::switch_current(&config.rules.rules_dir, current);
                         let _ = reload::reload_and_inspect(
                             sender,
+                            StdDuration::from_millis(config.rules.reload_timeout_ms),
                             StdDuration::from_millis(config.rules.reload_settle_ms),
                             restore_rules_total.unwrap_or(stored.len() as u64),
                         )
@@ -1509,6 +1547,7 @@ async fn run_rollback_inner(
                     let _ = versions::switch_current(&config.rules.rules_dir, current);
                     let _ = reload::reload_and_inspect(
                         sender,
+                        StdDuration::from_millis(config.rules.reload_timeout_ms),
                         StdDuration::from_millis(config.rules.reload_settle_ms),
                         restore_rules_total.unwrap_or(stored.len() as u64),
                     )
@@ -1628,6 +1667,7 @@ async fn rollback_to(
             match sender.available() {
                 Ok(true) => match reload::reload_and_inspect(
                     sender,
+                    StdDuration::from_millis(config.rules.reload_timeout_ms),
                     StdDuration::from_millis(config.rules.reload_settle_ms),
                     versions::read_manifest(&config.rules.rules_dir, previous)
                         .map(|manifest| manifest.rules_total)
@@ -2393,6 +2433,41 @@ mod tests {
         drop(first);
         RulesLock::acquire(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_budget_covers_two_reload_cycles_when_longer() {
+        // Default 180 s reload: 2*180+120 = 480 s, still below the 15 min floor.
+        assert_eq!(
+            rollback_budget(crate::config::DEFAULT_RULES_RELOAD_TIMEOUT_MS),
+            ROLLBACK_BUDGET
+        );
+        assert_eq!(rollback_budget(0), ROLLBACK_BUDGET);
+        assert_eq!(
+            rollback_budget(600_000),
+            StdDuration::from_secs(2 * 600 + 120)
+        );
+        assert_eq!(
+            rollback_budget(crate::config::MAX_RULES_RELOAD_TIMEOUT_MS),
+            StdDuration::from_secs(2 * 3_600 + 120)
+        );
+    }
+
+    #[test]
+    fn update_budget_grows_with_check_and_reload_timeouts() {
+        let mut config = Config::default();
+        // Defaults: 75m download + 15m check + 2*3m reload + 2m overhead = 98m.
+        assert_eq!(update_budget(&config), UPDATE_BUDGET);
+
+        // check 15m + reload 1h: 75 + 15 + 120 + 2 = 212m.
+        config.rules.check_timeout_ms = 900_000;
+        config.rules.reload_timeout_ms = crate::config::MAX_RULES_RELOAD_TIMEOUT_MS;
+        assert_eq!(update_budget(&config), StdDuration::from_secs(212 * 60));
+
+        // check 30m + reload 30m: 75 + 30 + 60 + 2 = 167m, still below 3h.
+        config.rules.check_timeout_ms = 1_800_000;
+        config.rules.reload_timeout_ms = 1_800_000;
+        assert_eq!(update_budget(&config), UPDATE_BUDGET);
     }
 
     #[test]

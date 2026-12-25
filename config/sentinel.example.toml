@@ -220,13 +220,21 @@ timezone = "UTC"
 max_versions = 5
 # Failed rules tolerated after reload; 0 rolls back on any failed rule.
 max_failed_rules = 0
-# `suricata -T -S <candidate>` timeout (15 minutes for large merged feeds).
+# `suricata -T -S <candidate>` timeout (15 minutes for large merged feeds;
+# max 3600000, 1 hour).
 check_timeout_ms = 900000
 jitter_secs = 300
 # Reject a candidate below this fraction of the last accepted ruleset.
 min_rules_ratio = 0.5
 # Poll ruleset-stats for the candidate count; timeout means rollback.
+# Bounded by the remaining `reload_timeout_ms` budget.
 reload_settle_ms = 5000
+# Total budget for the reload command wait plus `ruleset-stats` polling
+# within `reload_settle_ms`; the `ruleset-failed-rules` read shares the
+# settle deadline's remaining time (also truncated by this budget). Large
+# merged rulesets (hundreds of thousands of rules) can need
+# 1800000-2400000; max 3600000 (1 hour).
+reload_timeout_ms = 180000
 # Plain http:// source URLs are refused unless this is true.
 allow_insecure_http = false
 

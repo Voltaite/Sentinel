@@ -203,6 +203,7 @@ describe('displayRuleMessage', () => {
 			['GeoIP city/ASN database is older than geoip.warning_days', '地理位置数据'],
 			['et/open: HTTP 404: <html>abuse.ch</html>', '状态码 404'],
 			['storage.clickhouse.url: connection refused', '数据存储'],
+			['rules.reload_timeout_ms: timeout', '规则重载总超时'],
 			['rule update timed out after 600s', '规则更新超时']
 		];
 		for (const [input, expected] of cases) {

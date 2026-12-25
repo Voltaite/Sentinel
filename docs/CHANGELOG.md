@@ -2,6 +2,79 @@
 
 ## 未发布
 
+### 规则重载总超时配置（`rules.reload_timeout_ms`，2026-12-25）
+
+**背景**
+
+线上大规则集（合并后约 53.7 万条）`suricata -T` 耗时十几分钟，运行期规则更新执行
+`ruleset-reload-rules` 也可能超过原来的单命令 180 秒上限，导致 sentinel 超时后
+自动回滚旧版本。原 `rules.reload_settle_ms` 只覆盖 reload 命令返回后的 stats
+轮询，无法放大 reload 命令本身的总等待时间。
+
+**主要变化**
+
+- 新增配置 `rules.reload_timeout_ms`（默认 180000，上限 3600000）：reload 命令
+  等待 + `reload_settle_ms` 内 `ruleset-stats` 轮询的总预算；stats 匹配后的
+  `ruleset-failed-rules` 读取共用 settle 剩余时间（也受总预算截断）。
+  `Config::validate` 拒绝 0 和超过 3600000；`config/sentinel.example.toml` 与
+  `RulesConfig::default()` 同步；`rules.check_timeout_ms` 同步新增上限
+  `MAX_RULES_CHECK_TIMEOUT_MS = 3600000`，超过报
+  `rules.check_timeout_ms: must be at most 3600000`。旧行为是 180 秒单命令超时加之后
+  `reload_settle_ms`（默认 5s）的 settle 窗口；普通快 reload 行为不变，贴近
+  180 秒的 reload 或显式调大 `reload_settle_ms` 的旧配置会稍严格（settle 受总
+  预算剩余截断）。
+- `rules.reload_settle_ms` 保留，语义仍是 reload 命令返回后轮询 stats 的 settle
+  上限，并受总预算剩余时间约束（`min(now + reload_settle_ms, 总 deadline)`）；
+  failed-rules 读取前剩余时间为 0 时显式返回
+  `Timeout(command="ruleset-failed-rules")`。
+- `CommandSender` 新增 `send_with_timeout`（默认用 `tokio::time::timeout` 包裹
+  `send`，`CommandSocket` 覆盖为克隆并 `with_timeout` 以放大 socket 读超时）；
+  新增 `reload_rules_with_timeout`（自带外层总超时），`reload_and_inspect` 改为
+  `(sender, reload_timeout, settle_timeout, expected)`。`COMMAND_TIMEOUT`（180 秒）
+  继续用于其他命令（stats/failed-rules/`verify_current` 等）与 helper 回退默认值，
+  注释同步说明。
+- 预算与接线：更新成功路径、`rollback_to`、`run_rollback_inner` 的回滚/恢复 reload
+  统一传 `rules.reload_timeout_ms` 与 `rules.reload_settle_ms`；
+  `run_update` 预算改为 `max(3 小时, 75 分钟 + check_timeout_ms +
+  2×reload_timeout_ms + 2 分钟)`（`update_budget()`，含更新内自动回滚
+  `rollback_to`，默认仍 3 小时）；`run_rollback` 预算改为
+  `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`（`rollback_budget()`，默认仍
+  15 分钟）；`run_update_with_budget`/`run_rollback_with_budget` 显式 budget
+  语义不变。手动重载 API 的 command socket 路径改用
+  `state.config.rules.reload_timeout_ms` 并通过
+  `reload_rules_with_timeout` 获得整体 deadline；socket 不可用时的 helper 回退
+  仍用 180 秒 `COMMAND_TIMEOUT`。
+- 设置：`settings.rs` 将 `rules.reload_timeout_ms` 标为非热更新（needs_restart）；
+  不加入 `SettingsPatch`/`SettingsResponse`/设置页表单/OpenAPI（与
+  `rules.check_timeout_ms`、`rules.reload_settle_ms` 一致，属于配置文件/TOML
+  导入级）。前端仅补 `labels.ts` 中文名与 `rules/format.ts` 错误文案替换。
+- 文档：`ADMIN.md`、`ARCHITECTURE.md`、`UPGRADE.md`、`KNOWN_ISSUES.md`、
+  `RUNBOOK.md`、`deploy/rules/README.md`、`CONTEXT.md`、`web/README.md` 同步；
+  未改部署与既有演练脚本配置（`reload_settle_ms` 继续合法）。
+
+**测试与门禁**
+
+- `crates/sentinel/src/config.rs`：默认值 180000、TOML 解析 1800000、0/3600001
+  拒绝、3600000 边界接受、既有 example 一致性测试覆盖新字段。
+- `crates/sentinel/src/rules/reload.rs`：适配新签名；新增阻塞 reload 在预算内
+  返回 `Timeout`、慢 reload 在预算内成功、慢 reload 后 settle 被总预算截断、
+  短 settle 返回 `StatsMismatch`、`CommandSocket` `send_with_timeout` 放大内部
+  超时及总预算超时（本文件共 6 个新用例）。
+- `crates/sentinel/src/rules/mod.rs`：`rollback_budget` 与新值边界单测、
+  `update_budget` 默认/大配置/仍 3 小时单测。
+- `crates/sentinel/tests/rules_pipeline.rs`：`FakeSender` 支持 reload 延迟；新增
+  更新/回滚大小超时用例与 `rollback_to` 超时定向用例。
+- `crates/sentinel/tests/system_control.rs`：手动重载 command socket 使用
+  配置的 `reload_timeout_ms` 超时用例。
+- `crates/sentinel/src/settings.rs`：`rules.reload_timeout_ms` 非热键断言
+  （经 `SettingsRuntime::needs_restart()`）。
+- web：Vitest 标签/错误文案断言。
+- 结果（当前工作区）：`cargo fmt --all --check`、`cargo clippy --workspace
+  --all-targets -- -D warnings` 通过；`cargo test --workspace` **1038 passed / 0
+  failed / 45 ignored**；`pnpm -C web lint`、`pnpm -C web exec svelte-check
+  --tsconfig ./tsconfig.json`（0 errors / 0 warnings）、`pnpm -C web test`
+  **89 个测试文件 / 1109 passed**。ignored 与 E2E 未运行。
+
 ### 行为检测：内网新主机/新服务发现误报修复（2026-12-25）
 
 **背景**

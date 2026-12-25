@@ -117,6 +117,7 @@ struct FakeSender {
     fail_reload: AtomicBool,
     fail_reload_once: AtomicBool,
     unavailable: AtomicBool,
+    reload_delay_ms: AtomicU64,
 }
 
 impl FakeSender {
@@ -129,7 +130,15 @@ impl FakeSender {
             fail_reload: AtomicBool::new(false),
             fail_reload_once: AtomicBool::new(false),
             unavailable: AtomicBool::new(false),
+            reload_delay_ms: AtomicU64::new(0),
         }
+    }
+
+    fn set_reload_delay(&self, delay: Duration) {
+        self.reload_delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     fn reloads(&self) -> u32 {
@@ -170,6 +179,10 @@ impl CommandSender for FakeSender {
                         || self.fail_reload_once.swap(false, Ordering::Relaxed)
                     {
                         return Err(ReloadError::Protocol("fake reload failure".to_owned()));
+                    }
+                    let delay = self.reload_delay_ms.load(Ordering::Relaxed);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
                     *self.reloads.lock().unwrap() += 1;
                     serde_json::json!({"return": "ok", "message": "done"})
@@ -891,6 +904,179 @@ async fn rollback_restores_the_previous_current_expecting_its_rule_count() {
         Some(second_version.as_str())
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn reload_timeout_governs_update_and_rollback_reloads() {
+    let dir = temp_dir("reload-timeout-budget");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.reload_settle_ms = 300;
+    write_overrides(&config.rules.overrides_dir);
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(3, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), feed(1)),
+        ("local-feed".to_owned(), local_feed()),
+    ]));
+
+    // A reload slower than the configured budget fails the update.
+    config.rules.reload_timeout_ms = 100;
+    sender.set_reload_delay(Duration::from_millis(300));
+    let error = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("reload failed"), "{error}");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .is_none()
+    );
+    let status = read_status(&config.rules).unwrap();
+    assert_eq!(status.consecutive_failures, 1);
+
+    // The same slow reload succeeds once the budget is large enough.
+    config.rules.reload_timeout_ms = 1_000;
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!first.rolled_back);
+    assert!(first.reloaded);
+    let first_version = first.version.clone().unwrap();
+
+    // A second accepted version with a normal reload is the rollback target.
+    fetcher.set("et/open", feed(2));
+    sender.set_reload_delay(Duration::ZERO);
+    let second = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let second_version = second.version.clone().unwrap();
+    assert_ne!(first_version, second_version);
+
+    // Rollback uses the same reload budget: too small fails and records it.
+    config.rules.reload_timeout_ms = 100;
+    sender.set_reload_delay(Duration::from_millis(300));
+    let error = run_rollback(&config, store.pool(), None, &sender)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("reload failed"), "{error}");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(second_version.as_str())
+    );
+    let status = read_status(&config.rules).unwrap();
+    assert_eq!(status.consecutive_failures, 1);
+
+    // With a larger budget the rollback reload succeeds.
+    config.rules.reload_timeout_ms = 1_000;
+    let rolled = run_rollback(&config, store.pool(), None, &sender)
+        .await
+        .unwrap();
+    assert_eq!(rolled.version.as_deref(), Some(first_version.as_str()));
+    assert!(rolled.reloaded);
+    assert_eq!(
+        versions::current_version(&config.rules.rules_dir)
+            .unwrap()
+            .as_deref(),
+        Some(first_version.as_str())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn rollback_to_uses_the_configured_reload_timeout() {
+    for (tag, reload_timeout_ms, expect_success) in [
+        ("rollback-to-timeout-ok", 1_000_u64, true),
+        ("rollback-to-timeout-fail", 100_u64, false),
+    ] {
+        let dir = temp_dir(tag);
+        let binary = dir.join("suricata-ok");
+        script(&binary, "exit 0");
+        let mut config = config(&dir, binary);
+        config.rules.reload_settle_ms = 300;
+        write_overrides(&config.rules.overrides_dir);
+        let store = SqliteStore::connect(&config.storage.sqlite.path)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let sender = FakeSender::new(3, 0);
+        let fetcher = FakeFetcher::new(HashMap::from([
+            ("et/open".to_owned(), feed(1)),
+            ("local-feed".to_owned(), local_feed()),
+        ]));
+        let first = run_update(
+            &config,
+            Some(store.pool()),
+            None,
+            &fetcher,
+            &sender,
+            UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+        let first_version = first.version.clone().unwrap();
+
+        // The candidate reload fails immediately, then rollback_to reloads the
+        // previous version with a 300 ms delay under the configured budget.
+        config.rules.reload_timeout_ms = reload_timeout_ms;
+        sender.set_reload_delay(Duration::from_millis(300));
+        sender.fail_next_reload();
+        fetcher.set("et/open", feed(2));
+        let error = run_update(
+            &config,
+            Some(store.pool()),
+            None,
+            &fetcher,
+            &sender,
+            UpdateOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("rolled back to"), "{message}");
+        if expect_success {
+            assert!(message.contains("3 rules loaded"), "{message}");
+        } else {
+            assert!(message.contains("reload failed"), "{message}");
+            assert!(message.contains("timed out"), "{message}");
+        }
+        assert_eq!(
+            versions::current_version(&config.rules.rules_dir)
+                .unwrap()
+                .as_deref(),
+            Some(first_version.as_str())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[tokio::test]

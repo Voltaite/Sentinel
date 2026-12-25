@@ -314,6 +314,7 @@ const RULE_TECH_PATTERNS: Array<[RegExp, string]> = [
 	[/\brules\.allow_insecure_http\b/gi, '规则源安全策略'],
 	[/\brules\.enabled\b/gi, '规则调度开关'],
 	[/\brules\.reload_settle_ms\b/gi, '规则加载等待时间'],
+	[/\brules\.reload_timeout_ms\b/gi, '规则重载总超时'],
 	[/\brules\.check_timeout_ms\b/gi, '规则校验超时'],
 	[/\bpcap\.disk_high_watermark\b/gi, '磁盘水位阈值'],
 	[/\bgeoip\.warning_days\b/gi, '地理位置库有效期'],
