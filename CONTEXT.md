@@ -117,10 +117,14 @@
   `/var/run/suricata/suricata-command.socket`。探测方式是尝试连接：`NotFound`
   视为 Suricata 未运行（切换照常、下次启动生效）；权限错误/其他 IO 错误是
   失败并提示检查 sentinel 用户权限。生产要让 sentinel 用户能访问这个 socket。
-- **reload 后轮询 stats**：`reload_and_inspect` 在 `rules.reload_settle_ms`
-  （默认 5s）内轮询 `ruleset-stats`，直到 `rules_loaded` 等于候选条数；超时
-  视为失败并回滚。`suricata -T` 解析出的失败规则数在切换前就与
-  `max_failed_rules` 比较。
+- **reload 总预算与 settle**：`reload_and_inspect` 用 `rules.reload_timeout_ms`
+  （默认 180000 ms，上限 3600000 ms）作为 reload 命令等待 + `rules.reload_settle_ms`
+  （默认 5000 ms）内 `ruleset-stats` 轮询的总预算；stats 匹配后的
+  `ruleset-failed-rules` 读取共用 settle 剩余时间（也受总预算截断）。settle
+  deadline 取 `min(now + reload_settle_ms, 总 deadline)`。旧行为是 180 秒单命令
+  超时加之后 settle 窗口；普通快 reload 行为不变，贴近 180 秒的 reload 或显式
+  调大 settle 的旧配置会稍严格。超时视为失败并回滚。`suricata -T` 解析出的失败
+  规则数在切换前就与 `max_failed_rules` 比较。
 - **flow 方向归一**：`rule_sids.direction` 和告警富化统一用
   `to_server`/`to_client`，`from_client` 归一为 `to_server`、`from_server`
   归一为 `to_client`；header 的 `->`/`<>` 只在没有方向性 `flow` 关键字时保留。
@@ -320,9 +324,12 @@
   例如 `%61uth=` 同样被拒）。
 - **CH 写入超时与总预算**：`ClickHouseStore` 的查询/插入统一用
   `tokio::time::timeout(operation_timeout_ms)` 包住（迁移锁查询与
-  `insert_row` 都在内）；`run_update` 外层 3 小时总预算（`UPDATE_BUDGET`），
-  `run_rollback` 外层 15 分钟总预算（`ROLLBACK_BUDGET`），超时先释放 `.lock`
-  再记失败。
+  `insert_row` 都在内）；`run_update` 外层预算
+  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （`update_budget()`，默认仍是 3 小时；含更新失败时的自动回滚 `rollback_to`，
+  75 分钟只按单源下载超时计、多源共享预算），`run_rollback` 外层
+  `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`（`rollback_budget()`，默认仍是
+  15 分钟），超时先释放 `.lock` 再记失败。
 - **`rule_sids` 整集合一个 SQLite 事务**：upsert 与 stale SID 删除在同一次
   commit（原分块删已移除）。
 - **解压上限**：所有 tar 成员（含被跳过的）先按 header size 预检累计 512 MiB
@@ -341,7 +348,11 @@
   已持锁时走内部 locked 版本。回滚失败切回 current 后用 current manifest 的
   `rules_total` 作 reload 期望条数。
 - **`reload_and_inspect`** 的 `ruleset-stats`/`ruleset-failed-rules` 都套
-  `reload_settle_ms` 剩余预算，不再各吃 180s 命令超时。
+  `min(now + reload_settle_ms, reload_timeout_ms 总 deadline)` 剩余预算，不再各吃
+  180s 命令超时；`reload_rules_with_timeout` 自己套外层 `tokio::time::timeout`
+  作为整体 deadline（手动重载 command socket 路径也复用它），`CommandSender::send_with_timeout`
+  对 `CommandSocket` 克隆并放大 socket 读超时；failed-rules 读取前剩余时间为 0
+  时显式返回 `Timeout(command="ruleset-failed-rules")`。
 - **版本**按 manifest `created_at` 排序（不是目录名）；`prune` 同时清掉缺
   manifest/rules 的半成品目录。
 - **迁移锁**：claim 未可见时 200ms→2s 退避；锁表 `updated_at DateTime64(9)`
@@ -4663,3 +4674,13 @@
   - 前端：`alerts/anomaly.ts` 增加 `needsRawEvidence`、`EVIDENCE_TEXT_MAX_LENGTH=256` 截断（错误码不截断）、更严格的品牌变体清理与控制/双向控制字符剥离；`alerts/format.ts` 增加未指定地址检测/端点格式化并接入 `/alerts` 分组行、原始告警行与 `AlertDrawer`（头部/基本信息/Geo）；`AlertDrawer` 的 Geo 对未指定地址不渲染画像链接；`api/client.ts` 与 `group.ts` 保留空 `proto` 组键；`settings/model.ts`/`labels.ts` 补充索引配置键中文名与校验错误中文化；新增/更新单测 `anomaly.test.ts`、`anomaly-evidence.test.ts`、`format.test.ts`（端点/未指定地址）、`group.test.ts`、`requests.test.ts`、`api/settings.test.ts`、`pending/executor.test.ts`、`behavior-evidence.test.ts`、`settings/model.test.ts`；E2E `protocol-anomaly.spec.ts` 增加无五元组占位/稀疏证据用例（当前共 30 个 spec 文件），`no-upstream-names.spec.ts` 与 `settings-form-layout.spec.ts` 覆盖协议异常设置分组。
 - **已知限制**：无五元组包级异常按全零地址/端口 0/空协议保存（界面统一显示「—」、不显示 `::`/`:::0`、不渲染 IP 画像链接），不进入同流关联/时间线/PCAP，零元组不通过同源/同目标/同五元组关联互相串联（空 `proto` 组可展开/分页/整组处置，仍参与事件类型/严重级别筛选、导出与抑制）；证据文本超 256 字符截断加「…」（完整内容在原始记录）；去重/限速状态在内存、重启清空、多实例不共享、固定窗口非滑动；被限速事件不写去重表；被过滤/去重/限速/丢弃不合并计数（只在 API 计数体现）；replay 不套 live gate；未知事件名只有中文前缀+原始事件名兜底，映射表需随 Suricata 版本维护；默认上限最坏 86,400 条/天（估算，可调低/忽略/关闭层）；无聚合表/物化视图；`protocol_anomaly` 与 behavior/remote_access 一样走事件类型色板 hash 回退色；既有告警 `q` 不检索签名、无 `rule_source` 筛选；`event_type_map` 支持 `protocol_anomaly` 但异常告警不经过分类映射；生产 Suricata 配置未在本切片同步。
 - **文档指针**：`docs/USER.md` §2.1、§2.3、§7；`docs/ADMIN.md` §2.1、§2.2、§2.11、§3；`docs/ARCHITECTURE.md` §3.1、§3.2、§3.4、§3.5、§3.6、§3.7、§4.1、§6.1、§6.2；`docs/CHANGELOG.md` 未发布条目；`docs/KNOWN_ISSUES.md` §4.14 与 §4.6 色板说明；`web/README.md`（`/alerts`、`/sensor`、`/settings` 行）；`deploy/suricata/README.md`。
+
+## 规则 reload 总超时配置（2026-12-25，分支 `rules-reload-timeout`）
+
+- **背景**：线上大规则集（合并后 ~53.7 万条）`suricata -T` 16m44s 通过，但运行期 `ruleset-reload-rules` 超过旧 `COMMAND_TIMEOUT = 180s`，sentinel 超时后自动回滚旧版本；需要可配置的 reload 总预算，同时不改变普通规则集的默认行为。
+- **配置**：新增 `[rules].reload_timeout_ms`（`DEFAULT_RULES_RELOAD_TIMEOUT_MS = 180_000`，`MAX_RULES_RELOAD_TIMEOUT_MS = 3_600_000`）；`Config::validate` 拒绝 0 与超过 3600000；`rules.check_timeout_ms` 同步新增上限 `MAX_RULES_CHECK_TIMEOUT_MS = 3_600_000`（拒绝 0 与超过 3600000，避免 `update_budget()` 放大锁持有时间）。`reload_settle_ms` 字段保留不动。语义：`reload_timeout_ms` 是 reload 命令等待 + `reload_settle_ms` 内 `ruleset-stats` 轮询的**总预算**；stats 匹配后的 `ruleset-failed-rules` 读取共用 settle 剩余时间（也受总预算截断），failed-rules 读取前剩余时间为 0 时显式返回 `Timeout(command="ruleset-failed-rules")`。旧行为是 180 秒单命令超时加之后 `reload_settle_ms`（默认 5s）的 settle 窗口；新默认是整个 reload 周期总预算 180000 ms，普通快 reload 行为不变，贴近 180 秒的 reload 或显式调大 `reload_settle_ms` 的旧配置会稍严格（settle 受总预算剩余截断）。覆盖更新成功路径、`rollback_to`、`run_rollback_inner` 的回滚/恢复 reload，以及手动重载 API 的 command socket 路径；`verify_current`、stats/failed-rules 默认路径与 helper 回退继续用 `COMMAND_TIMEOUT = 180s`（不改常量）。
+- **实现**：`CommandSender::send_with_timeout` 默认用 `tokio::time::timeout` 包裹 `send`，`CommandSocket` 覆盖为克隆并 `with_timeout(timeout)` 以放大 socket 连接/读取超时；`reload_rules_with_timeout` 自带外层 `tokio::time::timeout` 整体 deadline（超时映射 `Timeout(command="ruleset-reload-rules", path="command socket")`），与 `reload_and_inspect(sender, reload_timeout, settle_timeout, expected)` 复用同一 `command_with_timeout` 归一化逻辑。`rules/mod.rs` 5 处 `reload_and_inspect` 统一传两个配置值。预算对称派生：`run_update` 用 `update_budget(config) = UPDATE_BUDGET.max(DOWNLOAD_TIMEOUT + check_timeout_ms + 2×reload_timeout_ms + 120s)`（默认 75+15+6+2=98m < 3h，仍 3 小时；含更新内自动回滚 `rollback_to`，75 分钟只按单源下载超时计、多源共享预算）；`run_rollback` 用 `rollback_budget(reload_timeout_ms) = ROLLBACK_BUDGET.max(2×reload_timeout_ms + 120s)`（默认 6+2=8m < 15m，仍 15 分钟）；全部 saturating 运算；`run_update_with_budget`/`run_rollback_with_budget` 显式 budget 语义不变。`api/system_control.rs` 手动重载传 `state.config.rules.reload_timeout_ms` 并移除 `COMMAND_TIMEOUT` import；`service_control.rs` 手动重载 command socket 路径改用 `reload_rules_with_timeout(&sender, command_timeout)` 获得整体 deadline，helper 回退默认 `COMMAND_TIMEOUT` 与测试断言不改。
+- **为何不复用 `check_timeout_ms`**：两者管不同阶段（`check_timeout_ms` 管 `suricata -T` 预检，`reload_timeout_ms` 管运行期 reload/stats 周期），耗时特征不同、需要独立调参（例如线上实测 `-T` 16m44s 而 reload 可能十几分钟但未必相同），避免调一个把另一个也放大。
+- **为何不暴露设置页**：与 `rules.check_timeout_ms`、`rules.reload_settle_ms` 一致，这些超时属于配置文件/TOML 导入级；`settings.rs` 的 `changed_keys` 将 `rules.reload_timeout_ms` 标为 needs_restart（非热更新），不加入 `SettingsPatch`/`SettingsResponse`/设置表单/OpenAPI，因此 `docs/openapi.json` 与 `web/src/lib/api/schema.ts` 不变；web 仅补 `settings/labels.ts` 中文标签与 `rules/format.ts` 错误文案替换。
+- **测试与门禁（2026-12-25，当前工作区执行）**：`config.rs` 新增默认值/解析/校验边界测试；`rules/reload.rs` 适配新签名并新增阻塞 reload 超时、慢 reload 成功、settle 被总预算截断、短 settle 返回 `StatsMismatch`、`CommandSocket` `send_with_timeout` 放大与总预算超时 6 个测试；`rules/mod.rs` 新增 `rollback_budget` 与 `update_budget` 单测；`tests/rules_pipeline.rs` 的 `FakeSender` 支持 reload 延迟并新增更新/回滚大小超时用例与 `rollback_to` 超时定向用例；`tests/system_control.rs` 新增手动重载 command socket 超时用例；`settings.rs` 新增经 `SettingsRuntime::needs_restart()` 的非热键测试；web 新增标签/错误文案断言。`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **1038 passed / 0 failed / 45 ignored**（36 个 `test result` 行，基线 1025/45 + 13 个新测试）；web `pnpm -C web lint`、`svelte-check`（0 errors / 0 warnings）通过，Vitest **89 个测试文件 / 1109 个用例**（基线 1108 + 1）；ignored 与 E2E 未运行。
+- **文档指针**：`config/sentinel.example.toml`；`docs/ADMIN.md`；`docs/ARCHITECTURE.md`（流水线第 8/9 步、§3.9 与 §7.2）；`docs/UPGRADE.md`（§11 迁移注意与 §11.3）；`docs/KNOWN_ISSUES.md`；`docs/RUNBOOK.md`（§2.1、§4、§5 bad-rules）；`deploy/rules/README.md`；`docs/CHANGELOG.md` 未发布条目；`web/README.md`。

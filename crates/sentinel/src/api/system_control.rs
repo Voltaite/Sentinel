@@ -24,7 +24,6 @@ use utoipa::ToSchema;
 use super::ApiError;
 use crate::auth::{self, ClientIp, Principal};
 use crate::rules::RulesLock;
-use crate::rules::reload::COMMAND_TIMEOUT;
 use crate::server::AppState;
 use crate::service_control::{
     ControlError, OPERATION_RETRY_AFTER_SECS, ServiceAction, ServiceOperation,
@@ -563,9 +562,11 @@ pub async fn reload_suricata(
     )
     .await;
 
-    // Rule tasks/scheduler use the startup config; `suricata.command_socket`
-    // and `rules.rules_dir` are not hot-applied.
+    // Rule tasks/scheduler use the startup config; `suricata.command_socket`,
+    // `rules.rules_dir` and `rules.reload_timeout_ms` are not hot-applied
+    // (needs_restart).
     let command_socket = state.config.suricata.command_socket.clone();
+    let reload_timeout = std::time::Duration::from_millis(state.config.rules.reload_timeout_ms);
     let control = state.control.clone();
     let task_state = state.clone();
     let task_id = id;
@@ -575,7 +576,7 @@ pub async fn reload_suricata(
         let result = reload_suricata_with_fallback(
             backend.as_ref(),
             &command_socket,
-            COMMAND_TIMEOUT,
+            reload_timeout,
             &mut guard,
         )
         .await;

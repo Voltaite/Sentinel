@@ -467,13 +467,23 @@ pub const DEFAULT_RULES_MAX_FAILED_RULES: u32 = 0;
 /// megabytes and Suricata's MPM compilation can take several minutes on a
 /// small host; 15 minutes leaves room for ~150 MB candidates.
 pub const DEFAULT_RULES_CHECK_TIMEOUT_MS: u64 = 900_000;
+/// Upper bound of `rules.check_timeout_ms` (1 hour).
+pub const MAX_RULES_CHECK_TIMEOUT_MS: u64 = 3_600_000;
 /// Upper bound of the random delay added to the daily run.
 pub const DEFAULT_RULES_JITTER_SECS: u64 = 300;
 /// Reject a candidate whose rule count is below this fraction of the last
 /// accepted version.
 pub const DEFAULT_RULES_MIN_RULES_RATIO: f64 = 0.5;
-/// How long to poll `ruleset-stats` for the candidate's rule count.
+/// How long to poll `ruleset-stats` for the candidate's rule count after the
+/// reload command returns; clamped by the remaining `reload_timeout_ms`.
 pub const DEFAULT_RULES_RELOAD_SETTLE_MS: u64 = 5_000;
+/// Total budget for the reload command wait plus `ruleset-stats` polling
+/// within `reload_settle_ms`; after stats matches, `ruleset-failed-rules`
+/// shares the settle deadline's remaining time (and is truncated by this
+/// total budget too). Defaults to 180 s for the whole cycle.
+pub const DEFAULT_RULES_RELOAD_TIMEOUT_MS: u64 = 180_000;
+/// Upper bound of `rules.reload_timeout_ms` (1 hour).
+pub const MAX_RULES_RELOAD_TIMEOUT_MS: u64 = 3_600_000;
 /// Plain `http://` source URLs are refused unless explicitly allowed.
 pub const DEFAULT_RULES_ALLOW_INSECURE_HTTP: bool = false;
 /// Whether Sentinel manages host NTP configuration by default.
@@ -1305,14 +1315,20 @@ pub struct RulesConfig {
     /// Failed rules tolerated after a reload before rolling back; `0` means
     /// any failed rule rolls back.
     pub max_failed_rules: u32,
-    /// Timeout for `suricata -T -S <candidate>`.
+    /// Timeout for `suricata -T -S <candidate>`; `0` is rejected, max 1 hour.
     pub check_timeout_ms: u64,
     /// Upper bound of the random delay added to the daily run, in seconds.
     pub jitter_secs: u64,
     /// Reject a candidate below this fraction of the last accepted ruleset.
     pub min_rules_ratio: f64,
-    /// How long to poll `ruleset-stats` for the candidate's count.
+    /// How long to poll `ruleset-stats` for the candidate's count after the
+    /// reload command returns; clamped by the remaining total budget.
     pub reload_settle_ms: u64,
+    /// Total budget for the reload command wait plus stats polling within
+    /// `reload_settle_ms`; the failed-rules read shares the settle
+    /// deadline's remaining time (and is truncated by this budget too).
+    /// `0` is rejected, max 1 hour.
+    pub reload_timeout_ms: u64,
     /// Allow plain `http://` source URLs (test mirrors only).
     pub allow_insecure_http: bool,
     /// The fixed source list (four by default: ET Open, SSLBL certificate
@@ -1336,6 +1352,7 @@ impl Default for RulesConfig {
             jitter_secs: DEFAULT_RULES_JITTER_SECS,
             min_rules_ratio: DEFAULT_RULES_MIN_RULES_RATIO,
             reload_settle_ms: DEFAULT_RULES_RELOAD_SETTLE_MS,
+            reload_timeout_ms: DEFAULT_RULES_RELOAD_TIMEOUT_MS,
             allow_insecure_http: DEFAULT_RULES_ALLOW_INSECURE_HTTP,
             sources: default_rule_sources(),
         }
@@ -2104,12 +2121,23 @@ impl Config {
         }
         if self.rules.check_timeout_ms == 0 {
             problems.push("rules.check_timeout_ms: must be greater than 0".to_owned());
+        } else if self.rules.check_timeout_ms > MAX_RULES_CHECK_TIMEOUT_MS {
+            problems.push(format!(
+                "rules.check_timeout_ms: must be at most {MAX_RULES_CHECK_TIMEOUT_MS}"
+            ));
         }
         if !(0.0..=1.0).contains(&self.rules.min_rules_ratio) {
             problems.push("rules.min_rules_ratio: must be between 0.0 and 1.0".to_owned());
         }
         if self.rules.reload_settle_ms == 0 {
             problems.push("rules.reload_settle_ms: must be greater than 0".to_owned());
+        }
+        if self.rules.reload_timeout_ms == 0 {
+            problems.push("rules.reload_timeout_ms: must be greater than 0".to_owned());
+        } else if self.rules.reload_timeout_ms > MAX_RULES_RELOAD_TIMEOUT_MS {
+            problems.push(format!(
+                "rules.reload_timeout_ms: must be at most {MAX_RULES_RELOAD_TIMEOUT_MS}"
+            ));
         }
         if self.rules.sources.len() > MAX_RULE_SOURCES {
             problems.push(format!(
@@ -2617,6 +2645,57 @@ mod tests {
             .expect("built-in defaults must validate");
         assert_eq!(Config::default().sensor.home_net.len(), 3);
         assert_eq!(Config::default().storage.clickhouse.flush_max_rows, 10_000);
+    }
+
+    #[test]
+    fn reload_timeout_defaults_parses_and_validates_bounds() {
+        assert_eq!(
+            Config::default().rules.reload_timeout_ms,
+            DEFAULT_RULES_RELOAD_TIMEOUT_MS
+        );
+        assert_eq!(DEFAULT_RULES_RELOAD_TIMEOUT_MS, 180_000);
+
+        let parsed = Config::from_toml_str("[rules]\nreload_timeout_ms = 1800000\n").unwrap();
+        assert_eq!(parsed.rules.reload_timeout_ms, 1_800_000);
+
+        let zero = Config::from_toml_str("[rules]\nreload_timeout_ms = 0\n").unwrap_err();
+        assert!(
+            zero.to_string()
+                .contains("rules.reload_timeout_ms: must be greater than 0"),
+            "{zero}"
+        );
+
+        let too_big = Config::from_toml_str("[rules]\nreload_timeout_ms = 3600001\n").unwrap_err();
+        assert!(
+            too_big
+                .to_string()
+                .contains("rules.reload_timeout_ms: must be at most 3600000"),
+            "{too_big}"
+        );
+
+        let at_max = Config::from_toml_str("[rules]\nreload_timeout_ms = 3600000\n").unwrap();
+        assert_eq!(at_max.rules.reload_timeout_ms, MAX_RULES_RELOAD_TIMEOUT_MS);
+
+        let check_zero = Config::from_toml_str("[rules]\ncheck_timeout_ms = 0\n").unwrap_err();
+        assert!(
+            check_zero
+                .to_string()
+                .contains("rules.check_timeout_ms: must be greater than 0"),
+            "{check_zero}"
+        );
+        let check_too_big =
+            Config::from_toml_str("[rules]\ncheck_timeout_ms = 3600001\n").unwrap_err();
+        assert!(
+            check_too_big
+                .to_string()
+                .contains("rules.check_timeout_ms: must be at most 3600000"),
+            "{check_too_big}"
+        );
+        let check_at_max = Config::from_toml_str("[rules]\ncheck_timeout_ms = 3600000\n").unwrap();
+        assert_eq!(
+            check_at_max.rules.check_timeout_ms,
+            MAX_RULES_CHECK_TIMEOUT_MS
+        );
     }
 
     #[test]

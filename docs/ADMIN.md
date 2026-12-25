@@ -247,9 +247,26 @@ reload/stats 校验；失败或条数低于 `rules.min_rules_ratio` 时自动回
 在日志 warning 计数（错误文本脱敏），有效规则保留，规则 header 含非 ASCII 视为
 畸形行跳过；本地 `rules.overrides_dir` 的 `*.rules` 仍严格解析；空 payload 或
 全部行畸形仍按“空/无规则”失败回退 last good。下载超时默认 75 分钟、每轮更新
-总预算 3 小时、`rules.check_timeout_ms` 默认 900000；真实大源下载受慢链路/429
+预算 `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`、
+`rules.check_timeout_ms` 默认 900000（上限 3600000）；真实大源下载受慢链路/429
 影响，`max_failed_rules` 默认 0 时含被 `suricata -T` 拒绝的规则会整轮失败（可调），
 详见 `KNOWN_ISSUES.md` 与 `deploy/rules/README.md`。`--check` 不写任何文件或数据库。
+
+`rules.reload_timeout_ms`（默认 180000 ms，上限 3600000 ms）是一次 reload 周期的
+总预算，覆盖 reload 命令等待与 `rules.reload_settle_ms`（默认 5000 ms）内的
+`ruleset-stats` 轮询；stats 匹配后的 `ruleset-failed-rules` 读取共用 settle 剩余
+时间，也受总预算截断。旧行为是 180 秒单命令超时加之后 `reload_settle_ms` 的
+settle 窗口；普通快 reload 行为不变，贴近 180 秒的 reload 或显式调大
+`reload_settle_ms` 的旧配置会稍严格（settle 受总预算剩余截断）。
+`rules.check_timeout_ms`（管 `suricata -T`）与 `rules.reload_timeout_ms` 相互独立、
+分别调参；合并后数十万条的大规则集可把 `reload_timeout_ms` 调到 1800000~2400000。
+手动回滚 `sentinel rules rollback`（`run_rollback`）预算 =
+`max(15 分钟, 2×reload_timeout_ms + 2 分钟)`（默认 15 分钟）；规则更新
+（`run_update`，含更新失败时的自动回滚 `rollback_to`）预算 =
+`max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（默认
+3 小时）；75 分钟只按单个源下载超时计，多个源合计仍共享该预算。手动重载 API
+的 command socket 路径用 `reload_timeout_ms` 作整体超时；socket 不可用时的 helper
+回退仍用 180 秒 `COMMAND_TIMEOUT`。
 规则源 `auth_key` 在 URL 带 `{auth_key}`
 占位符时只在请求时于内存展开（模板保留在展示与持久化 URL 中），无占位符的旧
 用法仍作为 `Auth-Key` 请求头发送（仅同 origin）；key 不出现在日志、状态文件、

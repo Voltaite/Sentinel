@@ -107,8 +107,13 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，
   含部分下载）。ThreatFox 规则约 29–38 MB、URLhaus 约 58–60 MB（第三方报告，未用
   有效 key 实测），单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB），
-  下载超时默认 75 分钟、每轮更新总预算 3 小时、`rules.check_timeout_ms` 默认
-  900000（15 分钟）、`rules.min_rules_ratio` 默认 0.5（以配置/代码为准）。
+  下载超时默认 75 分钟、更新预算
+  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （默认 3 小时；含更新内自动回滚，75 分钟只按单源下载超时计，多源共享预算）、
+  手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`，
+  `rules.check_timeout_ms` 默认 900000（15 分钟，上限 3600000）、
+  `rules.reload_timeout_ms` 默认 180000、`rules.min_rules_ratio` 默认 0.5
+  （以配置/代码为准）。
   2026-12-19 实测：到 abuse.ch/ET Open 约 15–36 KiB/s，58 MiB 最慢约 68 分钟、
   整轮最慢约 128 分钟、合成 142.6 MB 候选 `suricata -T` 537s；60 MB 合成规则
   解析约 0.8s、整轮峰值内存约 1–2 GiB（含 `suricata -T` 最大约 2.5 GiB），
@@ -131,6 +136,25 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     默认 0 时，若真实 ThreatFox/URLhaus 含被 `suricata -T` 拒绝的规则会令整轮
     失败（可按需调高）；ThreatFox/URLhaus 真实 38 MB/58 MB 文件无有效 key 未实测；
     SSLBL rules 滞后疑点保持“未核实”。
+  - 大规则集 reload 限制：合并后数十万条规则（如 ~53.7 万条）的 `suricata -T` 可
+    长达十几分钟，运行期 `ruleset-reload-rules` 也可能超过旧单命令 180 秒；此时
+    sentinel 的 reload 超时会按失败回滚旧版本。`rules.reload_timeout_ms` 是一次
+    reload 周期（reload 命令等待 + `reload_settle_ms` 内 `ruleset-stats` 轮询；
+    stats 匹配后的 `ruleset-failed-rules` 读取共用 settle 剩余时间并受总预算截断）
+    的总预算，默认 180000 ms，上限 3600000 ms；旧行为是 180 秒单命令超时加之后
+    `reload_settle_ms`（默认 5s）的 settle 窗口，普通快 reload 行为不变，贴近
+    180 秒的 reload 或显式调大 settle 的旧配置会稍严格。大规则集可调到
+    1800000~2400000，同时需要给 Suricata 足够内存（如 12G 级别）并配合
+    `rules.check_timeout_ms`（管 `suricata -T`，独立调参，上限 3600000）；
+    `rules.reload_settle_ms`
+    （默认 5000 ms）是 reload 命令返回后轮询 stats 的 settle 上限，受总预算剩余
+    时间约束。手动回滚 `sentinel rules rollback` 预算 =
+    `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；规则更新（含更新失败时的自动
+    回滚 `rollback_to`）预算 =
+    `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+    （默认 3 小时；75 分钟只按单源下载超时计，多源共享预算）。手动重载 API 的
+    command socket 路径用 `reload_timeout_ms` 整体超时，socket 不可用回退 helper
+    仍用 180 秒 `COMMAND_TIMEOUT`。
 - **规避**：在 <https://auth.abuse.ch/> 免费注册 Auth-Key 并在“设置 → 规则调度”
   的“规则源访问密钥”配置；旧 URLhaus 410 地址必须替换；旧配置若把 key 直接写进
   URL（无 `{auth_key}` 占位符），展示/清洗会在 URL 的 path/query 内把已配置 key
