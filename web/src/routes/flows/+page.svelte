@@ -237,6 +237,12 @@
 		applyNow();
 	}
 
+	function clearCidrFilter(): void {
+		clearDebounce();
+		draft.cidr = '';
+		applyNow();
+	}
+
 	function refresh(): void {
 		if (filterError) return;
 		clearDebounce();
@@ -444,6 +450,23 @@
 			<button type="button" class="btn btn-md btn-secondary" onclick={resetFilters}>重置筛选</button>
 			<span class="text-[11px] leading-snug text-ink-3">筛选条件同步到 URL，可刷新、收藏与分享</span>
 		</div>
+		{#if filters.cidr}
+			<div
+				class="flex flex-wrap items-center justify-between gap-2 border border-primary-line border-l-[3px] border-l-primary bg-primary-tint px-2.5 py-1.5 text-[12px] text-primary"
+				data-testid="flow-cidr-filter"
+			>
+				<span class="min-w-0 break-words">
+					已应用 CIDR 筛选：<span class="num">{filters.cidr}</span>（匹配来源或目标 IP）
+				</span>
+				<button
+					type="button"
+					class="btn btn-sm btn-secondary shrink-0"
+					onclick={clearCidrFilter}
+				>
+					清除 CIDR
+				</button>
+			</div>
+		{/if}
 	</section>
 
 	{#if filterError}

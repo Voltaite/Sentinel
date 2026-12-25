@@ -9,14 +9,15 @@ const EXPECTED_ITEMS: { href: NavHref; label: string }[] = [
 	{ href: '/events', label: '事件' },
 	{ href: '/rules', label: '规则' },
 	{ href: '/assets', label: '资产' },
+	{ href: '/tracking', label: '追踪' },
 	{ href: '/sensor', label: '传感器' },
 	{ href: '/settings', label: '设置' }
 ];
 
 describe('navItems', () => {
-	it('keeps the eight destinations in order with Chinese labels', () => {
+	it('keeps the nine destinations in order with Chinese labels', () => {
 		expect(navItems.map(({ href, label }) => ({ href, label }))).toEqual(EXPECTED_ITEMS);
-		expect(navItems).toHaveLength(8);
+		expect(navItems).toHaveLength(9);
 	});
 
 	it('uses unique hrefs', () => {

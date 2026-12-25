@@ -599,6 +599,14 @@ test('customer pages hide upstream and open-source component names outside /abou
 	await hostProfile.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(hostProfile).toHaveCount(0);
 
+	// --- Tracking list: visible copy and DOM attributes stay debranded ---
+	await page.goto(`${base}/tracking`);
+	await expect(page.getByRole('heading', { name: '追踪清单', exact: true })).toBeVisible();
+	await expect(page.getByText('正在加载追踪目标…')).toHaveCount(0);
+	await expect(page.getByTestId('watchlist-stats-line')).toBeVisible();
+	await expectNoLegacyRawAttributes(page, '/tracking');
+	await expectNoUpstreamNames(page, '/tracking', '追踪清单');
+
 	await page.goto(`${base}/flows`);
 	await expect(page.getByRole('heading', { name: '流量', exact: true })).toBeVisible();
 	await expect(page.getByText('正在加载流量…')).toHaveCount(0);

@@ -54,3 +54,4 @@ pub mod store;
 pub mod syslog;
 pub mod telemetry;
 pub mod timefmt;
+pub mod watchlist;

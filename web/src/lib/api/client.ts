@@ -179,6 +179,27 @@ export type UserCreated = components['schemas']['UserCreateResponse'];
 export type UserUpdateInput = components['schemas']['UserUpdateRequest'];
 export type ResetPasswordInput = components['schemas']['ResetPasswordRequest'];
 export type ResetPasswordResult = components['schemas']['ResetPasswordResponse'];
+export type WatchTarget = components['schemas']['WatchTarget'];
+export type WatchTargetList = components['schemas']['WatchTargetListResponse'];
+export type WatchTargetInput = components['schemas']['WatchTargetRequest'];
+export type WatchTargetUpdateInput = components['schemas']['WatchTargetUpdateRequest'];
+export type WatchTargetStats = components['schemas']['WatchTargetStats'];
+export type WatchStatsMetric = components['schemas']['WatchStatsMetric'];
+export type WatchHits = components['schemas']['WatchHitsResponse'];
+export type WatchHitsTarget = components['schemas']['WatchHitsTarget'];
+export type WatchHitsAlerts = components['schemas']['WatchHitsAlerts'];
+export type WatchHitsTraffic = components['schemas']['WatchHitsTraffic'];
+export type WatchAlertSample = components['schemas']['WatchAlertSample'];
+export type WatchTrafficSample = components['schemas']['WatchTrafficSample'];
+export type WatchSeverityCount = components['schemas']['WatchSeverityCount'];
+export type WatchStatusCount = components['schemas']['WatchStatusCount'];
+export type WatchGroup = components['schemas']['WatchGroup'];
+export type WatchGroupList = components['schemas']['WatchGroupListResponse'];
+export type WatchGroupInput = components['schemas']['WatchGroupRequest'];
+export type WatchGroupUpdateInput = components['schemas']['WatchGroupUpdateRequest'];
+export type WatchImportInput = components['schemas']['WatchImportRequest'];
+export type WatchImportResult = components['schemas']['WatchImportResponse'];
+export type WatchImportIssue = components['schemas']['ImportIssue'];
 export type ApiClient = Client<paths>;
 type ErrorEnvelope = components['schemas']['ErrorResponse'];
 
@@ -394,8 +415,22 @@ export function parseRetryAfter(value: string | null, now = Date.now()): number 
  */
 function toError(status: number, body: unknown, response: Response): ApiError {
 	const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
-	if (body && typeof body === 'object' && 'error' in body) {
-		const envelope = (body as ErrorEnvelope).error;
+	// `parseAs: 'text'`/`'blob'` callers can still receive the JSON error
+	// envelope as raw text when the error content type differs; decode it so
+	// the server's code/field/message still reach the UI.
+	let payload: unknown = body;
+	if (typeof payload === 'string') {
+		const text = payload.trim();
+		if (text.startsWith('{')) {
+			try {
+				payload = JSON.parse(text);
+			} catch {
+				// Not an error envelope; fall back to the generic status error.
+			}
+		}
+	}
+	if (payload && typeof payload === 'object' && 'error' in payload) {
+		const envelope = (payload as ErrorEnvelope).error;
 		if (envelope && typeof envelope === 'object') {
 			return new ApiError(status, envelope.code, envelope.message, {
 				field: envelope.field ?? undefined,
@@ -483,6 +518,8 @@ export interface AlertFilterQuery {
 	src_ip?: string;
 	/** Exact destination IP address (IPv4 or IPv6). */
 	dst_ip?: string;
+	/** Single IPv4/IPv6 CIDR matched against source or destination. */
+	cidr?: string;
 	/**
 	 * Exact destination port, 0-65535 (0 is the unset/missing port). Filter
 	 * form state keeps the text value; the client helpers convert valid digits
@@ -577,6 +614,8 @@ export interface FlowFilterQuery {
 	ip?: string;
 	src_ip?: string;
 	dst_ip?: string;
+	/** Single IPv4/IPv6 CIDR matched against source or destination. */
+	cidr?: string;
 	src_port?: string;
 	dst_port?: string;
 	port?: string;
@@ -1001,6 +1040,7 @@ export async function listFlows(
 	if (filters.ip) query.ip = filters.ip;
 	if (filters.src_ip) query.src_ip = filters.src_ip;
 	if (filters.dst_ip) query.dst_ip = filters.dst_ip;
+	if (filters.cidr) query.cidr = filters.cidr;
 	const srcPort = portNumber(filters.src_port);
 	if (srcPort !== undefined) query.src_port = srcPort;
 	const dstPort = portNumber(filters.dst_port);
@@ -2075,4 +2115,249 @@ export async function getSensor(client: Client<paths> = api): Promise<Sensor> {
 		throw toError(response.status, error, response);
 	}
 	return data;
+}
+
+// --- Watchlist endpoints ----------------------------------------------------
+
+/** Query options for `GET /api/v1/watchlist/targets`. */
+export interface WatchTargetListOptions {
+	/** Page size, 1-200 (backend default 50). */
+	limit?: number;
+	/** Opaque `next_cursor` from the previous page. */
+	cursor?: string;
+	/** Case-insensitive substring search (at most 128 characters). */
+	q?: string;
+	/** Target kind: ip, cidr, port or domain. */
+	target_type?: string;
+	/** Group UUID, or the literal `ungrouped`. */
+	group_id?: string;
+	/** Enabled filter. */
+	enabled?: boolean;
+	/** Priority filter: low, normal, high or critical. */
+	priority?: string;
+	/** Exact tag match. */
+	tag?: string;
+	/** Hit filter: any, hit, alerts, traffic, no_hit or no_traffic. */
+	match?: string;
+	/** Hit-statistics window in days, 1-30 (backend default 7). */
+	days?: number;
+}
+
+/** Options for `GET /api/v1/watchlist/targets/{id}/hits`. */
+export interface WatchHitsOptions {
+	/** Window length in days, 1-90 (backend default 7). */
+	days?: number;
+}
+
+/** Filters accepted by `GET /api/v1/watchlist/export` (`match`/`days` ignored). */
+export interface WatchExportOptions {
+	format: 'csv' | 'json';
+	q?: string;
+	target_type?: string;
+	group_id?: string;
+	enabled?: boolean;
+	priority?: string;
+	tag?: string;
+}
+
+/** Decoded watchlist export body plus its suggested filename. */
+export interface WatchExportFile {
+	filename: string;
+	text: string;
+	contentType: string;
+}
+
+/** `GET /api/v1/watchlist/targets`: targets with optional hit statistics. */
+export async function listWatchTargets(
+	options: WatchTargetListOptions = {},
+	client: Client<paths> = api
+): Promise<WatchTargetList> {
+	const query: Record<string, unknown> = {};
+	if (options.limit !== undefined) query.limit = options.limit;
+	if (options.cursor) query.cursor = options.cursor;
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.target_type) query.target_type = options.target_type;
+	if (options.group_id) query.group_id = options.group_id;
+	if (options.enabled !== undefined) query.enabled = options.enabled;
+	if (options.priority) query.priority = options.priority;
+	if (options.tag?.trim()) query.tag = options.tag.trim();
+	if (options.match) query.match = options.match;
+	if (options.days !== undefined) query.days = options.days;
+
+	type TargetsQuery = NonNullable<
+		paths['/api/v1/watchlist/targets']['get']['parameters']['query']
+	>;
+	const { data, error, response } = await client.GET('/api/v1/watchlist/targets', {
+		params: { query: query as TargetsQuery }
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/watchlist/targets/{id}/hits`: stats and recent samples. */
+export async function getWatchTargetHits(
+	id: string,
+	options: WatchHitsOptions = {},
+	client: Client<paths> = api
+): Promise<WatchHits> {
+	const query: NonNullable<
+		paths['/api/v1/watchlist/targets/{id}/hits']['get']['parameters']['query']
+	> = {};
+	if (options.days !== undefined) query.days = options.days;
+	const { data, error, response } = await client.GET(
+		'/api/v1/watchlist/targets/{id}/hits',
+		{
+			params: { path: { id }, query }
+		}
+	);
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/watchlist/targets`: create one target. */
+export async function createWatchTarget(
+	body: WatchTargetInput,
+	client: Client<paths> = api
+): Promise<WatchTarget> {
+	const { data, error, response } = await client.POST('/api/v1/watchlist/targets', {
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PUT /api/v1/watchlist/targets/{id}`: replace the mutable fields. */
+export async function updateWatchTarget(
+	id: string,
+	body: WatchTargetUpdateInput,
+	client: Client<paths> = api
+): Promise<WatchTarget> {
+	const { data, error, response } = await client.PUT('/api/v1/watchlist/targets/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/watchlist/targets/{id}`: 204 only counts as deleted. */
+export async function deleteWatchTarget(
+	id: string,
+	client: Client<paths> = api
+): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/watchlist/targets/{id}', {
+		params: { path: { id } }
+	});
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+/** `GET /api/v1/watchlist/groups`: all groups with target counts. */
+export async function listWatchGroups(client: Client<paths> = api): Promise<WatchGroupList> {
+	const { data, error, response } = await client.GET('/api/v1/watchlist/groups');
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `POST /api/v1/watchlist/groups`: create one group. */
+export async function createWatchGroup(
+	body: WatchGroupInput,
+	client: Client<paths> = api
+): Promise<WatchGroup> {
+	const { data, error, response } = await client.POST('/api/v1/watchlist/groups', {
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `PUT /api/v1/watchlist/groups/{id}`: update a group; omitted fields keep values. */
+export async function updateWatchGroup(
+	id: string,
+	body: WatchGroupUpdateInput,
+	client: Client<paths> = api
+): Promise<WatchGroup> {
+	const { data, error, response } = await client.PUT('/api/v1/watchlist/groups/{id}', {
+		params: { path: { id } },
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `DELETE /api/v1/watchlist/groups/{id}`: targets become ungrouped. */
+export async function deleteWatchGroup(
+	id: string,
+	client: Client<paths> = api
+): Promise<void> {
+	const { error, response } = await client.DELETE('/api/v1/watchlist/groups/{id}', {
+		params: { path: { id } }
+	});
+	if (response.status === 204) return;
+	throw toError(response.status, error, response);
+}
+
+/** `POST /api/v1/watchlist/import`: validate (`dry_run`) or import rows. */
+export async function importWatchTargets(
+	body: WatchImportInput,
+	client: Client<paths> = api
+): Promise<WatchImportResult> {
+	const { data, error, response } = await client.POST('/api/v1/watchlist/import', {
+		body
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/**
+ * `GET /api/v1/watchlist/export`: CSV or JSON text plus the attachment
+ * filename. Errors may be JSON even when the success body is plain text.
+ */
+export async function exportWatchTargets(
+	options: WatchExportOptions,
+	client: Client<paths> = api
+): Promise<WatchExportFile> {
+	const query: Record<string, unknown> = { format: options.format };
+	if (options.q?.trim()) query.q = options.q.trim();
+	if (options.target_type) query.target_type = options.target_type;
+	if (options.group_id) query.group_id = options.group_id;
+	if (options.enabled !== undefined) query.enabled = options.enabled;
+	if (options.priority) query.priority = options.priority;
+	if (options.tag?.trim()) query.tag = options.tag.trim();
+
+	type ExportQuery = NonNullable<
+		paths['/api/v1/watchlist/export']['get']['parameters']['query']
+	>;
+	const { data, error, response } = await client.GET('/api/v1/watchlist/export', {
+		params: { query: query as ExportQuery },
+		parseAs: 'text'
+	});
+	if (error || data === undefined) {
+		throw toError(response.status, error, response);
+	}
+	const filename =
+		filenameFromDisposition(response.headers.get('content-disposition')) ??
+		`watchlist.${options.format}`;
+	const contentType =
+		response.headers.get('content-type')?.trim() ||
+		(options.format === 'csv'
+			? 'text/csv; charset=utf-8'
+			: 'application/json; charset=utf-8');
+	return { filename, text: data, contentType };
 }

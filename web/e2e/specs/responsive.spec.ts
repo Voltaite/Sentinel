@@ -18,6 +18,7 @@ const PAGES = [
 	{ path: '/settings', label: '设置' },
 	{ path: '/rules', label: '规则' },
 	{ path: '/assets', label: '资产' },
+	{ path: '/tracking', label: '追踪' },
 	{ path: '/sensor', label: '传感器' }
 ] as const;
 
@@ -46,6 +47,11 @@ async function waitPageReady(page: Page, pagePath: string): Promise<void> {
 		case '/assets':
 			await expect(page.getByRole('heading', { name: '资产管理' })).toBeVisible();
 			await expect(page.getByRole('heading', { name: 'db-1', exact: true })).toBeVisible();
+			break;
+		case '/tracking':
+			await expect(page.getByRole('heading', { name: '追踪清单', exact: true })).toBeVisible();
+			await expect(page.getByText('正在加载追踪目标…')).toHaveCount(0);
+			await expect(page.getByTestId('watchlist-stats-line')).toBeVisible();
 			break;
 		case '/sensor':
 			await expect(page.getByRole('heading', { name: '传感器状态' })).toBeVisible();

@@ -883,6 +883,7 @@ fn scope_to_filters(
         asset_name,
         src_ip,
         dst_ip,
+        cidr: None,
         dst_port,
         proto,
         asset_group,

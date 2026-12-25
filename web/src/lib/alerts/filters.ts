@@ -18,6 +18,7 @@ export interface AlertFilters {
 	asset_name: string;
 	src_ip: string;
 	dst_ip: string;
+	cidr: string;
 	dst_port: string;
 	proto: string;
 	asset_group: string;
@@ -45,6 +46,7 @@ export function emptyAlertFilters(): AlertFilters {
 		asset_name: '',
 		src_ip: '',
 		dst_ip: '',
+		cidr: '',
 		dst_port: '',
 		proto: '',
 		asset_group: '',
@@ -271,6 +273,12 @@ function normalizeIpField(value: string): string {
 	return normalizeIpAddress(trimmed) ?? trimmed;
 }
 
+function normalizeCidrField(value: string): string {
+	const trimmed = cleanText(value);
+	if (!trimmed) return '';
+	return normalizeCidr(trimmed) ?? trimmed;
+}
+
 function normalizePortField(value: string): string {
 	const trimmed = cleanText(value);
 	if (!trimmed) return '';
@@ -279,6 +287,47 @@ function normalizePortField(value: string): string {
 		if (Number.isInteger(number) && number >= 0 && number <= 65535) return String(number);
 	}
 	return trimmed;
+}
+
+function ipv4ToBigInt(address: string): bigint | null {
+	const parts = parseIpv4Parts(address);
+	if (!parts) return null;
+	return (
+		(BigInt(parts[0]) << 24n) |
+		(BigInt(parts[1]) << 16n) |
+		(BigInt(parts[2]) << 8n) |
+		BigInt(parts[3])
+	);
+}
+
+function ipv6ToBigInt(address: string): bigint | null {
+	const groups = parseIpv6Groups(address);
+	if (!groups) return null;
+	let value = 0n;
+	for (const group of groups) {
+		value = (value << 16n) | BigInt(group);
+	}
+	return value;
+}
+
+/** True when `ip` falls inside `cidr` (bare IPs count as /32 or /128). */
+export function ipInCidr(cidr: string, ip: string): boolean {
+	const canonical = normalizeCidr(cidr);
+	const canonicalIp = normalizeIpAddress(ip);
+	if (!canonical || !canonicalIp) return false;
+	const slash = canonical.lastIndexOf('/');
+	const network = canonical.slice(0, slash);
+	const prefix = Number(canonical.slice(slash + 1));
+	if (!Number.isInteger(prefix)) return false;
+	const isV6 = network.includes(':');
+	if (isV6 !== canonicalIp.includes(':')) return false;
+	const bits = isV6 ? 128 : 32;
+	if (prefix <= 0 || prefix > bits) return false;
+	const networkValue = isV6 ? ipv6ToBigInt(network) : ipv4ToBigInt(network);
+	const ipValue = isV6 ? ipv6ToBigInt(canonicalIp) : ipv4ToBigInt(canonicalIp);
+	if (networkValue === null || ipValue === null) return false;
+	const shift = BigInt(bits - prefix);
+	return networkValue >> shift === ipValue >> shift;
 }
 
 export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
@@ -294,6 +343,7 @@ export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
 		asset_name: cleanText(filters.asset_name),
 		src_ip: normalizeIpField(filters.src_ip),
 		dst_ip: normalizeIpField(filters.dst_ip),
+		cidr: normalizeCidrField(filters.cidr),
 		dst_port: normalizePortField(filters.dst_port),
 		proto: cleanText(filters.proto),
 		asset_group: cleanText(filters.asset_group),
@@ -315,6 +365,7 @@ export function parseAlertFilters(input: URLSearchParams | string): AlertFilters
 		asset_name: params.get('asset_name') ?? '',
 		src_ip: params.get('src_ip') ?? '',
 		dst_ip: params.get('dst_ip') ?? '',
+		cidr: params.get('cidr') ?? '',
 		dst_port: params.get('dst_port') ?? '',
 		proto: params.get('proto') ?? '',
 		asset_group: params.get('asset_group') ?? '',
@@ -337,6 +388,7 @@ export function serializeAlertFilters(filters: AlertFilters): URLSearchParams {
 		['asset_name', cleanText(filters.asset_name)],
 		['src_ip', normalizeIpField(filters.src_ip)],
 		['dst_ip', normalizeIpField(filters.dst_ip)],
+		['cidr', normalizeCidrField(filters.cidr)],
 		['dst_port', normalizePortField(filters.dst_port)],
 		['proto', cleanText(filters.proto)],
 		['asset_group', cleanText(filters.asset_group)],
@@ -362,6 +414,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	const assetName = params.get('asset_name');
 	const srcIp = params.get('src_ip');
 	const dstIp = params.get('dst_ip');
+	const cidr = params.get('cidr');
 	const dstPort = params.get('dst_port');
 	const proto = params.get('proto');
 	const assetGroup = params.get('asset_group');
@@ -377,6 +430,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	if (assetName) query.asset_name = assetName;
 	if (srcIp) query.src_ip = srcIp;
 	if (dstIp) query.dst_ip = dstIp;
+	if (cidr) query.cidr = cidr;
 	if (dstPort) query.dst_port = dstPort;
 	if (proto) query.proto = proto;
 	if (assetGroup) query.asset_group = assetGroup;
@@ -554,6 +608,16 @@ export function validateAlertFilters(filters: AlertFilters): string | null {
 	if (dstIpRaw && normalizeIpAddress(dstIpRaw) === null) {
 		return '目标 IP 需为有效的 IPv4 或 IPv6 地址';
 	}
+	const cidrRaw = cleanText(filters.cidr);
+	if (cidrRaw) {
+		const canonical = normalizeCidr(cidrRaw);
+		if (!canonical) {
+			return 'CIDR 需为有效的 IPv4 或 IPv6 网段';
+		}
+		if (canonical.endsWith('/0')) {
+			return 'CIDR 前缀长度不能为 0';
+		}
+	}
 	const dstPortRaw = cleanText(filters.dst_port);
 	if (dstPortRaw) {
 		if (!/^\d+$/.test(dstPortRaw)) return '目的端口需为 0-65535 的整数';
@@ -636,6 +700,14 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
 		const wanted = normalizeIpAddress(dstIpFilter);
 		if (wanted === null || normalizeIpAddress(alert.dest_ip) !== wanted) return false;
 	}
+	const cidrFilter = cleanText(filters.cidr);
+	if (
+		cidrFilter &&
+		!ipInCidr(cidrFilter, alert.src_ip) &&
+		!ipInCidr(cidrFilter, alert.dest_ip)
+	) {
+		return false;
+	}
 	const dstPortFilter = cleanText(filters.dst_port);
 	if (dstPortFilter && Number(dstPortFilter) !== alert.dest_port) return false;
 	const protoFilter = cleanText(filters.proto);
@@ -673,6 +745,7 @@ export function validateAlertQueryString(input: URLSearchParams | string): strin
 	for (const [field, message] of [
 		['src_ip', '来源 IP 不能为空'],
 		['dst_ip', '目标 IP 不能为空'],
+		['cidr', 'CIDR 不能为空'],
 		['dst_port', '目的端口不能为空'],
 		['proto', '协议不能为空'],
 		['asset_group', '资产组筛选不能为空'],

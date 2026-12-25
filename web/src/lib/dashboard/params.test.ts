@@ -60,6 +60,7 @@ describe('dashboard filter parameter reuse', () => {
 			asset_name: 'web,db',
 			src_ip: '10.0.0.5',
 			dst_ip: '2001:db8::10',
+			cidr: '',
 			dst_port: '443',
 			proto: 'TCP',
 			asset_group: 'dmz',

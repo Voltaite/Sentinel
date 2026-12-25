@@ -1,4 +1,5 @@
 import {
+	normalizeCidr,
 	normalizeIpAddress,
 	parseRfc3339Ms
 } from '../alerts/filters';
@@ -24,6 +25,7 @@ export interface FlowFilters {
 	ip: string;
 	src_ip: string;
 	dst_ip: string;
+	cidr: string;
 	src_port: string;
 	dst_port: string;
 	port: string;
@@ -54,6 +56,7 @@ export function emptyFlowFilters(): FlowFilters {
 		ip: '',
 		src_ip: '',
 		dst_ip: '',
+		cidr: '',
 		src_port: '',
 		dst_port: '',
 		port: '',
@@ -96,6 +99,12 @@ function normalizeIpField(value: string): string {
 	return normalizeIpAddress(trimmed) ?? trimmed;
 }
 
+function normalizeCidrField(value: string): string {
+	const trimmed = cleanText(value);
+	if (!trimmed) return '';
+	return normalizeCidr(trimmed) ?? trimmed;
+}
+
 function normalizePortField(value: string): string {
 	const trimmed = cleanText(value);
 	if (!trimmed) return '';
@@ -119,6 +128,7 @@ export function normalizeFlowFilters(filters: FlowFilters): FlowFilters {
 		ip: normalizeIpField(filters.ip),
 		src_ip: normalizeIpField(filters.src_ip),
 		dst_ip: normalizeIpField(filters.dst_ip),
+		cidr: normalizeCidrField(filters.cidr),
 		src_port: normalizePortField(filters.src_port),
 		dst_port: normalizePortField(filters.dst_port),
 		port: normalizePortField(filters.port),
@@ -153,6 +163,7 @@ export function parseFlowFilters(input: URLSearchParams | string): FlowFilters {
 		ip: params.get('ip') ?? '',
 		src_ip: params.get('src_ip') ?? '',
 		dst_ip: params.get('dst_ip') ?? '',
+		cidr: params.get('cidr') ?? '',
 		src_port: params.get('src_port') ?? '',
 		dst_port: params.get('dst_port') ?? '',
 		port: params.get('port') ?? '',
@@ -190,6 +201,7 @@ export function serializeFlowFilters(filters: FlowFilters): URLSearchParams {
 		['ip', normalized.ip],
 		['src_ip', normalized.src_ip],
 		['dst_ip', normalized.dst_ip],
+		['cidr', normalized.cidr],
 		['src_port', normalized.src_port],
 		['dst_port', normalized.dst_port],
 		['port', normalized.port],
@@ -237,6 +249,7 @@ export function buildFlowQuery(filters: FlowFilters): Record<string, string> {
 		'ip',
 		'src_ip',
 		'dst_ip',
+		'cidr',
 		'src_port',
 		'dst_port',
 		'port',
@@ -361,6 +374,12 @@ export function validateFlowFilters(filters: FlowFilters): string | null {
 		filters.port
 	);
 	if (common) return common;
+	const cidrRaw = cleanText(filters.cidr);
+	if (cidrRaw) {
+		const canonical = normalizeCidr(cidrRaw);
+		if (!canonical) return 'CIDR 需为有效的 IPv4 或 IPv6 网段';
+		if (canonical.endsWith('/0')) return 'CIDR 前缀长度不能为 0';
+	}
 	const proto = cleanText(filters.proto);
 	if (proto && utf8ByteLength(proto) > MAX_PROTO_BYTES) {
 		return `协议筛选过长（按 UTF-8 最多 ${MAX_PROTO_BYTES} 字节）`;
@@ -409,6 +428,7 @@ const COMMON_EMPTY_CHECKS: Array<[string, string]> = [
 	['ip', '任意 IP 不能为空'],
 	['src_ip', '来源 IP 不能为空'],
 	['dst_ip', '目标 IP 不能为空'],
+	['cidr', 'CIDR 不能为空'],
 	['src_port', '来源端口不能为空'],
 	['dst_port', '目的端口不能为空'],
 	['port', '任意端口不能为空'],

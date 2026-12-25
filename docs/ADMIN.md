@@ -308,7 +308,8 @@ WebUI 的中文显示分两层，未命中都回退英文/原始值，不隐藏�
 #### 表结构与命中规则
 
 SQLite migration 0005（`crates/sentinel/migrations/sqlite/0005_signature_labels.sql`；
-当前迁移为 SQLite 0001–0005，共 17 张表）新增：
+当前迁移为 SQLite 0001–0009，共 20 张业务表，含 0008 的 `behavior_cooldowns`/
+`behavior_seen` 与 0009 的 `watchlist_groups`/`watchlist_targets`）新增：
 
 - `signature_labels(id, signature_id, signature, label_zh, source, created_at,
   updated_at)`，`UNIQUE(signature_id, signature)`；`source` 取 `seed`（内嵌种子）、
@@ -819,10 +820,99 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   原始观测字段按数据原样展示（不做品牌脱敏）等见 `docs/KNOWN_ISSUES.md` §4.12；
   用户操作说明见 `docs/USER.md` §5.2。
 
+### 2.10 追踪清单（watchlist）
+
+追踪目标清单与分组管理是控制面数据 + 事件面只读聚合的能力，不新增配置项、不新增
+ClickHouse 表或迁移；目标/分组保存在 SQLite，命中统计与详情样本在请求时实时查询
+ClickHouse。
+
+- **数据与迁移**：SQLite 迁移 `0009_watchlist.sql` 新增 `watchlist_groups` 与
+  `watchlist_targets` 两表（SQLite 迁移编号到 0009，共 20 张业务表）。`watchlist_groups`
+  字段 `id`/`name`（大小写不敏感唯一）/`description`/`created_at`/`updated_at`；
+  `watchlist_targets` 字段 `id`/`target_type`（`ip|cidr|port|domain`）/`value`
+  （规范化值）/`name`/`note`/`group_id`（外键 `ON DELETE SET NULL`，删组不删目标）/
+  `tags`（JSON 数组）/`priority`（`low|normal|high|critical`）/`enabled`/
+  `created_by`/`created_at`/`updated_at`，`UNIQUE(target_type, value)`；另有按
+  `group_id` 与 `(updated_at DESC, id DESC)` 的索引。触发 `sentinel serve`/迁移时
+  自动应用，向前兼容，支持备份/恢复与 `schema status` 表行数。
+- **API 摘要**（前缀 `/api/v1/watchlist`，统一错误信封）：
+  - `GET /targets`：`limit` 默认 50、最大 200；keyset `cursor`（`<micros>:<uuid>`）；
+    `q`（≤128 字符）、`target_type`、`group_id`（含字面量 `ungrouped`）、`enabled`、
+    `priority`、`tag`、`match=any|hit|alerts|traffic|no_traffic|no_hit`、`days`
+    （1..30，默认 7）；按 `updated_at DESC, id DESC`；返回 `items`（含每个目标统计）+
+    `stats_status`/`stats_at`/`window_days`。非 `any` 的 `match` 会从游标起以 200
+    为批扫描候选，直到 SQL 耗尽或 lookahead 确认下一匹配（不设 1000 行硬上限），
+    共享请求总预算；所需指标不可用或预算耗尽返回 503 `unavailable`。
+  - `POST /targets` 创建（201）；`PUT /targets/{id}` 全量替换可变字段（名称、备注、
+    分组、标签、关注级别、启用状态；类型与值不可改）；`DELETE /targets/{id}`（204）。
+  - `GET /targets/{id}/hits?days=`（1..90，默认 7）：返回 `target`/`window`/`stats`/
+    `alerts`/`traffic`；告警小节含按严重级别与按处置状态分布（最新 5000 条采样，
+    `status_truncated`）、最近最多 10 条样本（`LIMIT 11` 判 `recent_truncated`）；
+    流量小节含流或 DNS/TLS/HTTP 混合样本（同样最多 10 条）。ClickHouse 失败仍返回
+    200，对应小节 `status=unavailable`；域名目标告警 `status=unsupported`。
+  - `GET /groups`、`POST /groups`（201）、`PUT /groups/{id}`、`DELETE /groups/{id}`
+    （204，目标变为未分组）。
+  - `GET /export?format=csv|json`：同列表筛选 SQL（`q`/`target_type`/`group_id`/
+    `enabled`/`priority`/`tag`；忽略 `match`/`days`），默认 CSV（`text/csv`），JSON
+    为 `application/json`，上限 1000 条，超限截断并记 warn 日志。
+  - `POST /import`：body `format=csv|json`、`content`（≤256 KiB）、`dry_run`；单次
+    ≤500 行；CSV 固定表头 `target_type,value,name,note,group,tags,priority,enabled`，
+    tags 用 `;` 分隔且 tag 内禁止 `;` 与控制字符；重复项计入 `skipped` 并在 `issues`
+    带 `duplicate_existing`/`duplicate_in_file`；行级错误码 `invalid_type`/
+    `invalid_value`/`invalid_name`/`invalid_note`/`invalid_priority`/`invalid_enabled`/
+    `invalid_tags`/`invalid_group`/`group_not_found`/`limit_exceeded`。CSV 行号从 2 起
+    （空行跳过），JSON 行号从 1 起。写入在单个 `BEGIN IMMEDIATE` 事务内，与并发创建
+    共同保证 1000 目标上限不超；解析/校验也在该写事务内，非 dry-run 会持有 SQLite
+    写锁（高并发导入可能在 busy_timeout 5s 后返回 503）；`dry_run=true` 不写入也不写
+    导入审计。
+  - 错误状态码：400（参数/格式）、401、403、404、409（重复或超上限）、503（match
+    筛选所需指标不可用/数据存储超时）、500。
+- **校验与上限**：IP 合法 IPv4/IPv6（IPv4-mapped 折叠成 IPv4）；CIDR 规范化且拒绝
+  前缀 0；端口 1..65535；域名小写、≤253、label 规则、无通配；名称省略时默认等于
+  规范化值（超 128 字符按字符截断），显式时 1..128 且禁止 ASCII 控制字符/换行；
+  备注 ≤500 字符且禁止 NUL；标签 ≤10 个、每个 ≤32 字符并禁止 `;`/控制字符；
+  分组名 1..64、描述 ≤200；目标总数上限 1000、分组上限 100（创建/导入用立即事务
+  串行检查）。
+- **RBAC 与审计**：读（GET，含 hits/groups/export）对所有已认证角色开放（`viewer`/
+  `analyst`/`admin`；`read` scope token 实际角色压为 `viewer`）；写（POST/PUT/DELETE/
+  import）使用既有 `AlertWrite` 权限，仅 `analyst` 与 `admin`；cookie 写请求仍校验
+  CSRF，Bearer 豁免语义不变。审计动作经既有 best-effort audit（`details` 上限 2048
+  字节，超限 `{"truncated":true}`）：`watchlist.target.create`、
+  `watchlist.target.update`、`watchlist.target.delete`、`watchlist.target.import`
+  （导入汇总 total/created/skipped/failed；dry-run 不写）、`watchlist.group.create`、
+  `watchlist.group.update`、`watchlist.group.delete`。
+- **查询保护与性能**：所有 ClickHouse 查询自带 `[now-days, now]` 时间窗、固定
+  `LIMIT`（样本/明细 `LIMIT 11` 判截断；状态采样 5000 用 `LIMIT 5001`）、共享
+  `SETTINGS max_execution_time = clamp(ceil(operation_timeout_ms/1000),1,8)`、
+  `max_threads = 2`、`max_result_rows = 10000`；每次 stats/hits 请求有请求级总预算
+  （`storage.clickhouse.operation_timeout_ms`）与并发信号量（最多 4 条 ClickHouse
+  查询在途，用完即释放）；分块聚合上限 ip 200、port 200、cidr 64、domain 64。
+  CIDR 目标预先按数值区间预过滤；域名/网段匹配依赖 `toDate(ts)` 分区裁剪，窗口
+  越大或目标越多成本越高。实时聚合无缓存、无后台刷新，重复访问不会加速；建议列表
+  用 7 天默认窗口、按需放大到 30 天，详情最大 90 天。
+- **命中口径与降级语义**：ip = `alerts`/`flows` 的 `src_ip` 或 `dest_ip` 相等（同一
+  行两端只计一次）；cidr = 源/目的落入区间（重叠网段每个目标独立计数）；port =
+  目的端口（`alerts.dest_port`、`flows.dest_port`）；domain = `dns.query`/`tls.sni`/
+  `http.hostname` 自身或子域名（大小写不敏感，`lowerUTF8` 精确或 `endsWith('.'||d)`），
+  流量为 dns+tls+http 三表合计，告警无域名字段故 `alerts_status=unsupported`。
+  保留期由原始表决定：alerts 180 天、flows 14 天、dns/tls/http 90 天。列表聚合失败/
+  超时降级为 200 + `stats_status`（`ok`/`partial`/`unavailable`）；`match` 筛选所需
+  指标不可用返回 503 `unavailable`；hits 失败仍 200 且受影响小节 `unavailable`。
+  ClickHouse 不可用时可在 `KNOWN_ISSUES.md` §4.13 查看影响与规避。
+- **已知限制**：域名目标不关联告警；flows 仅保留 14 天使长窗口流量统计缺失；无聚合
+  缓存/物化视图；样本与处置状态采样截断；导出最多 1000 条（超限截断并记 warn）；
+  非 dry-run 导入解析/校验在写事务内持有 SQLite 写锁；CSV 导出未做公式注入
+  转义（表格软件打开有风险）；OpenAPI watchlist schema 的 nullable/required 未完全
+  一致；`/alerts` 与 `/flows` 的 `cidr` 参数仅这两个端点支持。详见
+  `docs/KNOWN_ISSUES.md` §4.13、`docs/USER.md` §5A 与
+  `docs/ARCHITECTURE.md` §3.4/§3.7/§4.7。
+
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
-  告警处置/抑制写）、`viewer`（只读）。`read` scope token 额外压到只读上限。
+  告警处置/抑制写 + 追踪清单目标/分组管理与导入导出）、`viewer`（只读，含追踪清单
+  查看/筛选/导出）。`read` scope token 额外压到只读上限。追踪清单的 GET（列表/详情
+  命中/分组/导出）对所有已认证角色开放，写操作按 `AlertWrite` 仅 `analyst`/`admin`。
 - 公开路径只有 `GET /api/v1/health`、`GET /api/v1/openapi.json`、
   `POST /api/v1/auth/login`，其余 API 都要求认证；未认证 401，越权 403，统一
   JSON 错误信封。
@@ -836,9 +926,11 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `trusted_proxies`，否则审计里是代理 IP。
 - 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用/角色
   更新/管理员重置口令、令牌创建/删除、设置操作、NTP 主机控制
-  `system.ntp_apply`/`system.ntp_resync`、资产/规则写、服务控制
-  `system.restart_sentinel`/`system.reload_suricata` 等；`GET
-  /api/v1/system/ntp/status` 只读不写审计）。管理员可在
+  `system.ntp_apply`/`system.ntp_resync`、资产/规则写、追踪清单写
+  `watchlist.target.create`/`watchlist.target.update`/`watchlist.target.delete`/
+  `watchlist.target.import`/`watchlist.group.create`/`watchlist.group.update`/
+  `watchlist.group.delete`、服务控制 `system.restart_sentinel`/`system.reload_suricata`
+  等；`GET /api/v1/system/ntp/status` 只读不写审计）。管理员可在
   WebUI“设置 → 审计日志”查询（动作/对象/结果与详情以中文可读呈现；未知详情字段显示「其他信息」，`match_type`/`weekdays`/`reason` 中文化并清洗内部原因），或使用 API：
   `GET /api/v1/audit?action=&actor_id=&limit=&cursor=`（仅 admin）。当前没有独立
   CLI 审计子命令；排障时可用只读方式查询 SQLite。审计行除
