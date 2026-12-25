@@ -117,10 +117,52 @@ describe('group key parsing and selected-key resolution', () => {
 			'["","10.0.0.1","10.0.0.2",443,"TCP"]',
 			'["sensor-a","10.0.0.1","10.0.0.2","443","TCP"]',
 			'["sensor-a","10.0.0.1","10.0.0.2",65536,"TCP"]',
-			'["sensor-a","10.0.0.1","10.0.0.2",443,""]'
+			'["sensor-a","10.0.0.1","10.0.0.2",443,null]'
 		]) {
 			expect(parseGroupKey(bad), bad).toBeNull();
 		}
+	});
+
+	it('round-trips groups whose proto is empty and keeps proto explicit in queries', () => {
+		const emptyProto = { ...group, proto: '' };
+		const key = groupKey(emptyProto);
+		expect(JSON.parse(key)).toEqual([
+			'sensor-a',
+			'10.0.0.5',
+			'10.0.0.10',
+			443,
+			''
+		]);
+		expect(parseGroupKey(key)).toEqual(emptyProto);
+		expect(groupKey(parseGroupKey(key)!)).toBe(key);
+		expect(resolveSelectedGroupSelectors([key])).toEqual({
+			groups: [emptyProto],
+			invalidKeys: []
+		});
+
+		const filters = parseAlertFilters('');
+		const eventsQuery = buildGroupEventsQuery(emptyProto, filters, { limit: 20 });
+		expect(eventsQuery.proto).toBe('');
+		expect('proto' in eventsQuery).toBe(true);
+		const rawQuery = buildEventAlertsQuery(
+			emptyProto,
+			{
+				event_start: '2026-12-16T03:04:00.000000Z',
+				event_end: '2026-12-16T03:05:00.000000Z'
+			},
+			filters
+		);
+		expect(rawQuery?.proto).toBe('');
+		expect(rawQuery && 'proto' in rawQuery).toBe(true);
+		const stateRequest = buildGroupStateRequest([emptyProto], filters, 'closed');
+		expect(stateRequest.groups[0].proto).toBe('');
+
+		expect(
+			parseGroupKey(JSON.stringify(['sensor-a', '10.0.0.5', '10.0.0.10', 443, '  TCP  ']))
+		).toEqual({ ...group, proto: 'TCP' });
+		expect(
+			parseGroupKey(JSON.stringify(['sensor-a', '10.0.0.5', '10.0.0.10', 443, '   ']))
+		).toEqual(emptyProto);
 	});
 
 	it('resolves selectors without loaded rows and reports invalid keys for cleanup', () => {
@@ -324,6 +366,10 @@ describe('rule source badges', () => {
 		expect(groupRuleSourceLabel('ipsum')).toBe('恶意扫描 IP 规则');
 		expect(groupRuleSourceLabel('local')).toBe('本地自定义规则');
 		expect(groupRuleSourceLabel('behavior')).toBe('行为检测规则');
+		expect(groupRuleSourceLabel('protocol_anomaly')).toBe('协议异常检测');
+		expect(groupRuleSourceLabel('protocol_anomaly')).not.toMatch(
+			/protocol_anomaly|suricata|clickhouse|eve/i
+		);
 		expect(groupRuleSourceLabel('')).toBe(OTHER_RULE_SOURCE_LABEL);
 		expect(groupRuleSourceLabel('   ')).toBe(OTHER_RULE_SOURCE_LABEL);
 		expect(groupRuleSourceLabel(null)).toBe(OTHER_RULE_SOURCE_LABEL);
@@ -338,6 +384,7 @@ describe('rule source badges', () => {
 			'ipsum',
 			'local',
 			'behavior',
+			'protocol_anomaly',
 			'unknown'
 		]) {
 			expect(groupRuleSourceLabel(key)).not.toMatch(

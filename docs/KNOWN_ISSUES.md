@@ -751,7 +751,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `(sensor_id, src_ip, dst_ip, dst_port, proto)` 折叠，筛选先于分组），两级展开
   事件（`GET /api/v1/alerts/groups/events`，固定 UTC 60 秒桶）与原始告警（复用
   `GET /api/v1/alerts`），整组/批量处置调用 `POST /api/v1/alerts/groups/state`。
-  本轮刻意接受的边界：
+  组键 `proto` 允许为空（零元组协议异常），`/groups/events`、分页游标与
+  `/groups/state` 对空 `proto` 组键有效，前端请求显式携带 `proto=`；共享的
+  `proto` 列表筛选本身仍要求非空。本轮刻意接受的边界：
   - **组视图状态筛选 1000 上限**：`status` 筛选在解析时先读取全局
     `alert_state` 匹配或排除的 id 集合（与 `from`/`to` 及其他筛选无关），超过
     1000 条返回 400 `field=status`，文案
@@ -1178,6 +1180,84 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   与告警的关联字段（需事件解析与表结构变更）、CSV 公式注入转义/导出截断标记、统一
   写接口可空/必填 schema；均非当前发布阻塞项。
 
+### 4.14 协议异常接入（Suricata anomaly）限制（限制）
+
+- **现状**：`EventType`/`rule_source` 新增 `protocol_anomaly`，Suricata EVE
+  `anomaly` 事件经 consumer 的 `AnomalyGate`（`[anomaly]` 7 项默认开启，需重启生效）
+  过滤/去重/限速后映射为 `alerts` 告警（固定 SID 9200001–9200099、87 条已知事件
+  中文映射 + 4 个兜底 SID、severity 仅 3/4、`raw` 保留原始 EVE 整行）；replay
+  （含 `--mode suricata` 内嵌 `replay.yaml` 显式开启 decode/stream/applayer
+  anomaly）也把 anomaly 写入 `alerts`（不套实时 gate），前端抽屉展示「协议异常
+  证据」区块，无新表或迁移。本轮刻意接受的边界：
+  - **无五元组与 `flow_id=0`**：decode/stream 包级异常通常没有 `flow_id`/五元组/
+    协议，告警行按 `flow_id=0`、全零地址（接口/序列化仍为 `::`）、端口 0、空
+    `proto`/`app_proto` 保存；界面统一把未指定地址（`::`、`0.0.0.0`、
+    `::ffff:0.0.0.0`、全零 IPv6、空串）显示为「—」（源/目的均未指定时端点整体
+    单个「—」，单侧未指定显示单侧「—」），协议为空显示「—」；Geo 区块显示「—」/
+    无可用地理信息且不渲染 IP 画像链接。这类告警不进入同流关联、`/timeline` 与
+    PCAP 提取/下载（返回空），也不参与同源/同目标/同五元组关联的互相串联（真实
+    IP 的 `flow_id=0` 行为告警仍可同源/同目的关联）；仍参与列表、事件类型/严重
+    级别等筛选、分组（空 `proto` 组可展开、分页与整组处置）、处置、导出与抑制。
+    API 既有筛选字段仍接受 `::`、`0.0.0.0`、端口 0 等值，界面通常无需使用。
+  - **去重/限速状态在内存**：固定窗口去重（默认 300s，0 关闭）与 60 秒固定窗口
+    限速（默认 60 条/分钟，0 不限）的状态只存在进程内，`serve` 重启后清空、多实例
+    之间不共享；去重表上限 50,000 条（过期清理 + 最旧淘汰），极端流量下新事件可能
+    提前淘汰旧键；窗口是固定窗口而非滑动窗口，窗口重置时可能出现短时突发。被限速
+    事件不写去重表；超过上限/被去重/被过滤的事件直接丢弃，不做合并计数（只在
+    `/api/v1/sensor` 的 `ingest` 计数中体现）。
+  - **队列满与优先级**：协议异常告警用 `try_send` 入队以避免阻塞规则告警；队列满
+    时丢弃并计 `anomaly_pressure_dropped_total`，不落 spool。`alerts_total` 与
+    `anomaly_alerts_total` 在尝试入队时已计数，因此包含随后被压力丢弃的告警。
+  - **Replay 不受 `[anomaly]` 约束**：`sentinel pcap replay` 不套实时开关、忽略
+    列表、去重与限速，保留输入中的全部 anomaly；`--mode suricata` 的内嵌配置
+    `crates/sentinel/assets/replay.yaml` 已显式开启 `anomaly` 的 `decode`/
+    `stream`/`applayer`，EVE 与 Suricata 模式都会入库 anomaly。摘要 `alerts=` 仍只
+    统计 `alert` 事件（anomaly 单独在 `anomaly=<n>`，`skipped` 仅含 `stats` 与
+    `unknown`）；离线回放与实时入库的告警数量/去重结果可能不同。
+  - **事件名映射需随 Suricata 版本维护**：内置 87 条已知事件映射表；未收录事件只能
+    以中文前缀 + 清洗后原始事件名（如 `协议异常：解码未归类事件（<事件名>）`、
+    `协议异常：应用层解析异常（<事件名>）`、`协议异常：未知异常事件（<事件名>）`，
+    事件名 ≤80 字符）兜底，或仅 `协议异常：未知异常代码 <code>`；不同版本新增/改名的事件
+    会落入兜底 SID（9200091–9200094），需要更新 `crates/sentinel/src/anomaly.rs`
+    的映射表才能得到精确中文签名；签名 id 变化可能影响依赖固定 SID 的告警筛选/
+    抑制规则。
+  - **体积最坏估算与告警列表压力**：默认限速 60 条/分钟最坏为 86,400 条/天（按平均
+    `raw` 约 0.4–0.8 KB 估算约 35–70 MB/天未压缩；ClickHouse 压缩后通常数 MB–十余
+    MB/天，180 天 TTL 最坏约 1–3 GB 量级；均为估算，实际取决于流量与事件分布）。
+    正常小网络在 300 秒去重后通常远低于上限，但高噪声/畸形流量下最坏情况仍可能
+    产生大量告警行并影响告警列表、分组与查询；可调低 `max_alerts_per_minute`、在
+    `ignore_events` 中忽略高频事件，或在 `[anomaly]` 与 Suricata 模板关闭
+    `decode`/`stream` 类型。
+  - **Suricata 8 模板与生产同步**：Suricata 8 的 EVE `anomaly` 默认只启用
+    `applayer`；仓库两个模板已显式开启 `decode`/`stream`/`applayer`，但本切片未改
+    生产主机配置。部署时需按模板重新渲染主机配置（`sentinel capture render`）或
+    核对 `suricata --dump-config` 的 `anomaly.types`；未同步前主机只会上报
+    `applayer` 异常，decode/stream 告警不会出现。模板把某类型设为 `no` 后
+    Suricata 不再写该类型 EVE；Sentinel 侧 `[anomaly]` 开关只过滤已收到的事件。
+  - **证据展示截断与缺失默认值**：抽屉「协议异常证据」中异常类型缺失显示「未知」、
+    事件标识缺失显示「—」，触发层级/应用协议/错误码/描述缺失时省略；触发层级/
+    事件标识/应用协议/描述超过 256 字符会截断并加「…」（错误码不截断，完整内容在
+    「扩展信息与原始告警记录」的 raw 中查看）；字段清洗控制/双向控制与零宽格式字符，
+    并移除上游品牌变体。
+  - **事件映射与其他筛选现状**：`event_type_map` 已支持 `protocol_anomaly`，但协议
+    异常告警不经过规则分类映射，自定义映射不会改变其 `event_type`；既有告警筛选
+    `q` 仍不检索签名文本、也没有 `rule_source` 筛选参数（沿用既有已知限制，均未
+    在本次扩展），`protocol_anomaly` 与 `behavior`/`remote_access` 一样在图表事件
+    类型色板走确定性 hash 回退色，可能与其他类型同色（文本/图例仍按类型区分）。
+- **影响**：不改变规则告警、流量/事件入库与既有查询语义，无 schema/迁移变更；但
+  无五元组告警的关联/取证能力受限，实时去重/限速状态不跨重启/实例，replay 与
+  live 结果可能不同，最坏流量下告警量受上限约束但仍可能较大，且未同步 Suricata
+  模板时缺少 decode/stream 异常。
+- **规避**：按实际噪声调整 `max_alerts_per_minute`、`dedupe_window_secs` 与
+  `ignore_events`，或在 `[anomaly]`/模板关闭不需要的层；用 `/api/v1/sensor` 的
+  5 个 `anomaly_*` 计数观察过滤/去重/限速/丢弃分布；需关联五元组时使用带五元组的
+  应用层异常或其他事件表；升级 Suricata 后核对 `suricata --dump-config` 的
+  `anomaly.types` 并安排模板重新渲染；高噪声环境先小范围观察再开启全层。
+- **后续阶段**：评估把去重/限速状态持久化或跨实例共享、滑动窗口限速、按事件/层
+  同步导入 Suricata 事件名映射、可选的协议异常聚合/汇总视图、无五元组告警在界面
+  与关联查询上的专用展示，以及告警签名全文检索/`rule_source` 筛选；均非当前发布
+  阻塞项。
+
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
 - **现状**：`cargo test -p sentinel --test api_surface` 中
@@ -1372,9 +1452,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - 遗留限制（2026-12-20 复审后）：流量协议最多 12 条但协议色板只有 10 色
     （`chartPalette.eventType`/事件类型色板 10 色循环），第 11/12 条会复用第
     1/2 条颜色（不影响文本/计数区分；如需唯一色需扩展色板 token）；事件类型色板
-    仍保持 10 个固定映射（`behavior`、5 个新增 `behavior_*` 事件类型与 `remote_access`
-    走确定性 hash 回退到同一 10 色色板，可能与其他类型同色，文本/图例仍按事件类型
-    区分）；打印时 CSS
+    仍保持 10 个固定映射（`behavior`、5 个新增 `behavior_*` 事件类型、`remote_access`
+    与 `protocol_anomaly` 走确定性 hash 回退到同一 10 色色板，可能与其他类型同色，
+    文本/图例仍按事件类型区分）；打印时 CSS
     token 与 `chartThemeStore` 回落浅色已实现并有单测，但真实浏览器打印预览/PDF
     的 `beforeprint` 到 ECharts 重绘时序未做人工端到端验证，Linux 打印/PDF 未验证；
     显式 `from/to` 的「自定义时间范围」UI、Sankey 资产组 DOM 按钮键盘操作、

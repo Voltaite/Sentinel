@@ -1,6 +1,7 @@
 //! Alert list, detail, correlation groups, timeline and triage state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use axum::Extension;
@@ -49,6 +50,32 @@ pub(crate) const MAX_ASSET_GROUP_BYTES: usize = 256;
 pub(crate) const MAX_ASSET_NAME_FILTER_BYTES: usize = 1024;
 /// Maximum UTF-8 byte length of the `proto` filter (matches `/flows`).
 pub(crate) const MAX_PROTO_BYTES: usize = 64;
+
+/// Parse one `proto` filter value.
+///
+/// An exact empty string (`proto=`) is accepted and maps to `Some("")` so
+/// queries can match rows whose `proto` column is empty (zero-tuple protocol
+/// anomalies). Any other value is trimmed and must be non-empty and at most
+/// [`MAX_PROTO_BYTES`] UTF-8 bytes.
+pub(crate) fn parse_proto_filter_value(field: &str, raw: &str) -> Result<String, ApiError> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must not be empty"),
+        ));
+    }
+    if trimmed.len() > MAX_PROTO_BYTES {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must be at most {MAX_PROTO_BYTES} UTF-8 bytes"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
 /// Maximum UTF-8 byte length of a `sensor_id` filter or group key.
 pub(crate) const MAX_SENSOR_ID_BYTES: usize = 256;
 /// Maximum UTF-8 byte length of one `event_type` filter value.
@@ -633,7 +660,10 @@ impl AlertFilters {
         let src_ip = parse_ip_filter(params, "src_ip")?;
         let dst_ip = parse_ip_filter(params, "dst_ip")?;
         let dst_port = parse_port_filter(params, "dst_port")?;
-        let proto = parse_text_bounded(params, "proto", MAX_PROTO_BYTES)?;
+        let proto = match params.get("proto") {
+            Some(raw) => Some(parse_proto_filter_value("proto", raw)?),
+            None => None,
+        };
         let asset_group = parse_text(params, "asset_group")?;
         if let Some(group) = &asset_group
             && group.len() > MAX_ASSET_GROUP_BYTES
@@ -1165,7 +1195,7 @@ async fn load_state_statuses(
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("cidr" = Option<String>, Query, description = "Single IPv4 or IPv6 address or CIDR; matches alerts whose src_ip or dest_ip falls inside the range (bare address means /32 or /128; zero-length prefixes are rejected); ANDed with other filters"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
-        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
+        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
         ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
@@ -1539,7 +1569,7 @@ async fn scan_alerts_with_status(
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
-        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
+        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes)"),
         ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility")
@@ -1999,7 +2029,9 @@ async fn build_related(
     // indexes on src_ip/dest_ip. All four run concurrently under one
     // request budget. Alerts without a flow id (behavior alerts) skip the
     // same-flow group: flow_id = 0 is not a real flow and must not relate
-    // unrelated behavior alerts to each other.
+    // unrelated behavior alerts to each other. Unspecified addresses and an
+    // empty proto (zero-tuple protocol anomalies) skip the matching groups
+    // so unrelated anomalies do not chain through ::/empty values.
     let flow = async {
         if !has_flow_id(base.flow_id) {
             Ok::<_, ApiError>((Vec::new(), false))
@@ -2017,46 +2049,68 @@ async fn build_related(
             .await
         }
     };
-    let (flow, five_tuple, src, dst) = tokio::join!(
-        flow,
-        related_group(
-            state,
-            &base.sensor_id,
-            from,
-            to,
-            base_micros,
-            base.alert_id,
-            "proto = ? AND alerts.src_ip = toIPv6(?) AND src_port = ? \
-             AND alerts.dest_ip = toIPv6(?) AND dest_port = ?",
-            vec![
-                Bind::Text(base.proto.clone()),
-                Bind::Text(base.raw_src()),
-                Bind::U16(base.src_port),
-                Bind::Text(base.raw_dest()),
-                Bind::U16(base.dest_port),
-            ],
-        ),
-        related_group(
-            state,
-            &base.sensor_id,
-            from,
-            to,
-            base_micros,
-            base.alert_id,
-            "alerts.src_ip = toIPv6(?)",
-            vec![Bind::Text(base.raw_src())],
-        ),
-        related_group(
-            state,
-            &base.sensor_id,
-            from,
-            to,
-            base_micros,
-            base.alert_id,
-            "alerts.dest_ip = toIPv6(?)",
-            vec![Bind::Text(base.raw_dest())],
-        ),
-    );
+    let five_tuple_ready = has_related_five_tuple(base);
+    let src_ready = has_related_src(base);
+    let dst_ready = has_related_dst(base);
+    let five_tuple = async {
+        if !five_tuple_ready {
+            Ok::<_, ApiError>((Vec::new(), false))
+        } else {
+            related_group(
+                state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "proto = ? AND alerts.src_ip = toIPv6(?) AND src_port = ? \
+                 AND alerts.dest_ip = toIPv6(?) AND dest_port = ?",
+                vec![
+                    Bind::Text(base.proto.clone()),
+                    Bind::Text(base.raw_src()),
+                    Bind::U16(base.src_port),
+                    Bind::Text(base.raw_dest()),
+                    Bind::U16(base.dest_port),
+                ],
+            )
+            .await
+        }
+    };
+    let src = async {
+        if !src_ready {
+            Ok::<_, ApiError>((Vec::new(), false))
+        } else {
+            related_group(
+                state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "alerts.src_ip = toIPv6(?)",
+                vec![Bind::Text(base.raw_src())],
+            )
+            .await
+        }
+    };
+    let dst = async {
+        if !dst_ready {
+            Ok::<_, ApiError>((Vec::new(), false))
+        } else {
+            related_group(
+                state,
+                &base.sensor_id,
+                from,
+                to,
+                base_micros,
+                base.alert_id,
+                "alerts.dest_ip = toIPv6(?)",
+                vec![Bind::Text(base.raw_dest())],
+            )
+            .await
+        }
+    };
+    let (flow, five_tuple, src, dst) = tokio::join!(flow, five_tuple, src, dst);
     let (same_flow, t1) = flow?;
     let (same_five_tuple, t2) = five_tuple?;
     let (same_src, t3) = src?;
@@ -3697,6 +3751,41 @@ fn has_flow_id(flow_id: u64) -> bool {
     flow_id != 0
 }
 
+/// Whether a stored address string is unset (`::`, `0.0.0.0` and their
+/// IPv4-mapped form) or empty.
+fn is_unspecified_address(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => address.is_unspecified(),
+        Ok(IpAddr::V6(address)) => {
+            address.is_unspecified()
+                || address
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_unspecified())
+        }
+        Err(_) => false,
+    }
+}
+
+fn has_related_src(base: &AlertRow) -> bool {
+    !is_unspecified_address(&base.src_ip)
+}
+
+fn has_related_dst(base: &AlertRow) -> bool {
+    !is_unspecified_address(&base.dest_ip)
+}
+
+/// Five-tuple correlation needs at least one real endpoint; zero-tuple alerts
+/// (both addresses unspecified) must not chain through their placeholder
+/// values. Real-address alerts keep five-tuple correlation even with an empty
+/// `proto` (for example normal flows without a transport protocol).
+fn has_related_five_tuple(base: &AlertRow) -> bool {
+    has_related_src(base) || has_related_dst(base)
+}
+
 /// Read the five event tables for one `(sensor, flow, window)`.
 async fn query_timeline_rows(
     state: &AppState,
@@ -3997,7 +4086,64 @@ mod tests {
     }
 
     #[test]
-    fn proto_filter_is_exact_bounded_text() {
+    fn related_group_predicates_skip_unspecified_zero_tuple_alerts() {
+        let mut row = sample_alert_row();
+        assert!(has_related_src(&row));
+        assert!(has_related_dst(&row));
+        assert!(has_related_five_tuple(&row));
+
+        row.src_ip = "::".to_owned();
+        row.dest_ip = "::".to_owned();
+        row.proto = String::new();
+        assert!(!has_related_src(&row));
+        assert!(!has_related_dst(&row));
+        assert!(!has_related_five_tuple(&row));
+
+        row.src_ip = "::ffff:10.0.0.1".to_owned();
+        row.dest_ip = "::".to_owned();
+        row.proto = "TCP".to_owned();
+        assert!(has_related_src(&row));
+        assert!(!has_related_dst(&row));
+        assert!(
+            has_related_five_tuple(&row),
+            "one real endpoint keeps five-tuple correlation"
+        );
+
+        row.proto.clear();
+        assert!(
+            has_related_five_tuple(&row),
+            "real endpoint keeps five-tuple even with empty proto"
+        );
+
+        row.src_ip = "::".to_owned();
+        row.dest_ip = "::ffff:10.0.0.2".to_owned();
+        row.proto = "TCP".to_owned();
+        assert!(!has_related_src(&row));
+        assert!(has_related_dst(&row));
+        assert!(has_related_five_tuple(&row));
+
+        row.dest_ip = "::ffff:0.0.0.0".to_owned();
+        assert!(!has_related_dst(&row));
+        assert!(
+            !has_related_five_tuple(&row),
+            "both addresses unspecified skips five-tuple"
+        );
+
+        row.src_ip = "::".to_owned();
+        row.dest_ip = "::ffff:10.0.0.2".to_owned();
+        row.proto = "TCP".to_owned();
+        assert!(has_related_five_tuple(&row));
+
+        for unspecified in ["", "  ", "::", "0.0.0.0", "::ffff:0.0.0.0"] {
+            assert!(is_unspecified_address(unspecified), "{unspecified:?}");
+        }
+        for real in ["10.0.0.1", "::ffff:10.0.0.1", "2001:db8::1"] {
+            assert!(!is_unspecified_address(real), "{real:?}");
+        }
+    }
+
+    #[test]
+    fn proto_filter_allows_only_exact_empty_and_bounded_values() {
         let filters = AlertFilters::from_params(&params(&[("proto", " TCP ")])).unwrap();
         assert_eq!(filters.proto.as_deref(), Some("TCP"));
         let mut conditions = Vec::new();
@@ -4006,7 +4152,16 @@ mod tests {
         assert_eq!(conditions, vec!["proto = ?".to_owned()]);
         assert_eq!(binds.len(), 1);
 
-        for bad in ["", "   ", &"a".repeat(65)] {
+        let empty = AlertFilters::from_params(&params(&[("proto", "")])).unwrap();
+        assert_eq!(empty.proto.as_deref(), Some(""));
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        empty.push(&mut conditions, &mut binds);
+        assert_eq!(conditions, vec!["proto = ?".to_owned()]);
+        assert!(matches!(&binds[0], Bind::Text(value) if value.is_empty()));
+
+        let long = "a".repeat(MAX_PROTO_BYTES + 1);
+        for bad in ["   ", long.as_str()] {
             let error = AlertFilters::from_params(&params(&[("proto", bad)])).unwrap_err();
             assert_eq!(error.field(), Some("proto"), "{bad:?}");
         }

@@ -2463,6 +2463,48 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         old.behavior.baseline_seed_window_secs,
         new.behavior.baseline_seed_window_secs
     );
+    check!(
+        "anomaly.enabled",
+        false,
+        old.anomaly.enabled,
+        new.anomaly.enabled
+    );
+    check!(
+        "anomaly.decode_enabled",
+        false,
+        old.anomaly.decode_enabled,
+        new.anomaly.decode_enabled
+    );
+    check!(
+        "anomaly.stream_enabled",
+        false,
+        old.anomaly.stream_enabled,
+        new.anomaly.stream_enabled
+    );
+    check!(
+        "anomaly.applayer_enabled",
+        false,
+        old.anomaly.applayer_enabled,
+        new.anomaly.applayer_enabled
+    );
+    check!(
+        "anomaly.ignore_events",
+        false,
+        old.anomaly.ignore_events,
+        new.anomaly.ignore_events
+    );
+    check!(
+        "anomaly.dedupe_window_secs",
+        false,
+        old.anomaly.dedupe_window_secs,
+        new.anomaly.dedupe_window_secs
+    );
+    check!(
+        "anomaly.max_alerts_per_minute",
+        false,
+        old.anomaly.max_alerts_per_minute,
+        new.anomaly.max_alerts_per_minute
+    );
     check!("ntp.enabled", true, old.ntp.enabled, new.ntp.enabled);
     check!("ntp.servers", true, old.ntp.servers, new.ntp.servers);
     check!(
@@ -3954,6 +3996,20 @@ pub struct SettingsPatch {
     pub behavior_exfil_min_ratio: Option<f64>,
     /// `behavior.baseline_seed_window_secs`.
     pub behavior_baseline_seed_window_secs: Option<u64>,
+    /// `anomaly.enabled`: master switch for Suricata anomaly alert ingestion.
+    pub anomaly_enabled: Option<bool>,
+    /// `anomaly.decode_enabled`.
+    pub anomaly_decode_enabled: Option<bool>,
+    /// `anomaly.stream_enabled`.
+    pub anomaly_stream_enabled: Option<bool>,
+    /// `anomaly.applayer_enabled`.
+    pub anomaly_applayer_enabled: Option<bool>,
+    /// `anomaly.ignore_events`: anomaly event names to ignore.
+    pub anomaly_ignore_events: Option<Vec<String>>,
+    /// `anomaly.dedupe_window_secs`.
+    pub anomaly_dedupe_window_secs: Option<u64>,
+    /// `anomaly.max_alerts_per_minute`.
+    pub anomaly_max_alerts_per_minute: Option<u32>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -4375,6 +4431,27 @@ fn apply_patch(
     if let Some(value) = patch.behavior_baseline_seed_window_secs {
         config.behavior.baseline_seed_window_secs = value;
     }
+    if let Some(value) = patch.anomaly_enabled {
+        config.anomaly.enabled = value;
+    }
+    if let Some(value) = patch.anomaly_decode_enabled {
+        config.anomaly.decode_enabled = value;
+    }
+    if let Some(value) = patch.anomaly_stream_enabled {
+        config.anomaly.stream_enabled = value;
+    }
+    if let Some(value) = patch.anomaly_applayer_enabled {
+        config.anomaly.applayer_enabled = value;
+    }
+    if let Some(value) = &patch.anomaly_ignore_events {
+        config.anomaly.ignore_events = value.clone();
+    }
+    if let Some(value) = patch.anomaly_dedupe_window_secs {
+        config.anomaly.dedupe_window_secs = value;
+    }
+    if let Some(value) = patch.anomaly_max_alerts_per_minute {
+        config.anomaly.max_alerts_per_minute = value;
+    }
     Ok(())
 }
 
@@ -4429,7 +4506,32 @@ fn patch_validation_error(err: ConfigError, previous: &Config, updated: &Config)
             message: message.clone(),
         };
     }
+    if let SettingsError::InvalidConfig {
+        field: Some(field),
+        message,
+    } = &mapped
+        && let Some(api_field) = anomaly_config_field_to_api(field)
+    {
+        return SettingsError::InvalidConfig {
+            field: Some(api_field.to_owned()),
+            message: message.clone(),
+        };
+    }
     mapped
+}
+
+/// Map a validated `anomaly.*` config key to its snake_case settings API field.
+fn anomaly_config_field_to_api(field: &str) -> Option<&'static str> {
+    match field {
+        "anomaly.enabled" => Some("anomaly_enabled"),
+        "anomaly.decode_enabled" => Some("anomaly_decode_enabled"),
+        "anomaly.stream_enabled" => Some("anomaly_stream_enabled"),
+        "anomaly.applayer_enabled" => Some("anomaly_applayer_enabled"),
+        "anomaly.ignore_events" => Some("anomaly_ignore_events"),
+        "anomaly.dedupe_window_secs" => Some("anomaly_dedupe_window_secs"),
+        "anomaly.max_alerts_per_minute" => Some("anomaly_max_alerts_per_minute"),
+        _ => None,
+    }
 }
 
 fn parse_syslog_facility(value: &str) -> Option<SyslogFacility> {
@@ -5982,6 +6084,132 @@ url = "https://example.test/rules/multiline.rules"
         assert!(restart.iter().any(|key| key == "behavior.enabled"));
         assert!(restart.iter().any(|key| key == "behavior.interval_secs"));
         assert!(!runtime.can_hot("behavior.enabled"));
+    }
+
+    #[test]
+    fn anomaly_patch_fields_validate_and_need_restart() {
+        let mut config = Config::default();
+        assert!(config.anomaly.enabled);
+        assert!(config.anomaly.ignore_events.is_empty());
+        let patch = SettingsPatch {
+            anomaly_enabled: Some(false),
+            anomaly_decode_enabled: Some(false),
+            anomaly_stream_enabled: Some(false),
+            anomaly_applayer_enabled: Some(false),
+            anomaly_ignore_events: Some(vec![" applayer ".to_owned(), "stream".to_owned()]),
+            anomaly_dedupe_window_secs: Some(0),
+            anomaly_max_alerts_per_minute: Some(0),
+            ..SettingsPatch::default()
+        };
+        let mut actions = Vec::new();
+        let mut keys = Vec::new();
+        apply_patch(&mut config, &patch, &mut actions, &mut keys).unwrap();
+        assert!(config.validate().is_ok());
+        assert!(!config.anomaly.enabled);
+        assert!(!config.anomaly.decode_enabled);
+        assert!(!config.anomaly.stream_enabled);
+        assert!(!config.anomaly.applayer_enabled);
+        assert_eq!(
+            config.anomaly.ignore_events,
+            vec![" applayer ".to_owned(), "stream".to_owned()]
+        );
+        assert_eq!(config.anomaly.dedupe_window_secs, 0);
+        assert_eq!(config.anomaly.max_alerts_per_minute, 0);
+
+        let changed = changed_keys(&Config::default(), &config);
+        for key in [
+            "anomaly.enabled",
+            "anomaly.decode_enabled",
+            "anomaly.stream_enabled",
+            "anomaly.applayer_enabled",
+            "anomaly.ignore_events",
+            "anomaly.dedupe_window_secs",
+            "anomaly.max_alerts_per_minute",
+        ] {
+            let entry = changed
+                .iter()
+                .find(|(name, _)| *name == key)
+                .unwrap_or_else(|| panic!("missing changed key {key}"));
+            assert!(!entry.1, "{key} must require a restart, not hot apply");
+        }
+
+        let too_many: Vec<String> = (0..257).map(|index| format!("evt-{index}")).collect();
+        for (patch, expected_field) in [
+            (
+                SettingsPatch {
+                    anomaly_dedupe_window_secs: Some(86_401),
+                    ..SettingsPatch::default()
+                },
+                "anomaly_dedupe_window_secs",
+            ),
+            (
+                SettingsPatch {
+                    anomaly_max_alerts_per_minute: Some(100_001),
+                    ..SettingsPatch::default()
+                },
+                "anomaly_max_alerts_per_minute",
+            ),
+            (
+                SettingsPatch {
+                    anomaly_ignore_events: Some(vec![String::new()]),
+                    ..SettingsPatch::default()
+                },
+                "anomaly_ignore_events",
+            ),
+            (
+                SettingsPatch {
+                    anomaly_ignore_events: Some(vec!["a".repeat(129)]),
+                    ..SettingsPatch::default()
+                },
+                "anomaly_ignore_events",
+            ),
+            (
+                SettingsPatch {
+                    anomaly_ignore_events: Some(vec!["bad\nname".to_owned()]),
+                    ..SettingsPatch::default()
+                },
+                "anomaly_ignore_events",
+            ),
+            (
+                SettingsPatch {
+                    anomaly_ignore_events: Some(too_many),
+                    ..SettingsPatch::default()
+                },
+                "anomaly_ignore_events",
+            ),
+        ] {
+            let mut invalid = Config::default();
+            apply_patch(&mut invalid, &patch, &mut actions, &mut keys).unwrap();
+            let err = invalid.validate().unwrap_err();
+            let mapped = patch_validation_error(err, &Config::default(), &invalid);
+            let SettingsError::InvalidConfig { field, message } = mapped else {
+                panic!("expected invalid config");
+            };
+            assert_eq!(field.as_deref(), Some(expected_field), "{message}");
+            assert!(message.contains("anomaly."), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anomaly_changes_are_reported_as_needs_restart() {
+        let runtime = SettingsRuntime::new(Config::default());
+        let mut updated = Config::default();
+        updated.anomaly.enabled = false;
+        updated.anomaly.dedupe_window_secs = 600;
+        runtime.apply_runtime(&updated).await.unwrap();
+        let restart = runtime.needs_restart();
+        assert!(restart.iter().any(|key| key == "anomaly.enabled"));
+        assert!(
+            restart
+                .iter()
+                .any(|key| key == "anomaly.dedupe_window_secs")
+        );
+        assert!(!runtime.can_hot("anomaly.enabled"));
+        let mut old = Config::default();
+        old.anomaly.enabled = false;
+        let (applied, restart) = runtime.classify_apply(&old, &updated);
+        assert!(!applied.iter().any(|key| key.starts_with("anomaly.")));
+        assert!(restart.iter().any(|key| key == "anomaly.enabled"));
     }
 
     #[test]

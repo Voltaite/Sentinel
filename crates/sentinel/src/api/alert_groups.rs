@@ -35,13 +35,13 @@ use super::alerts::{
     MAX_ASSET_NAME_FILTER_BYTES, MAX_EVENT_TYPE_BYTES, MAX_FILTER_VALUES, MAX_PROTO_BYTES,
     MAX_SENSOR_ID_BYTES, MAX_STATUS_IN_IDS, TriageFilter, body_error, check_filter_value_bytes,
     load_alert_states, load_assets, load_triage_filter_ids, parse_alert_query_filters,
-    parse_status_value, push_triage_condition, resolve_assignee, validate_alert_note,
-    validate_alert_status, validate_range, write_alert_states,
+    parse_proto_filter_value, parse_status_value, push_triage_condition, resolve_assignee,
+    validate_alert_note, validate_alert_status, validate_range, write_alert_states,
 };
 use super::dashboard::{MAX_STATE_IDS, load_non_open_states};
 use super::{
     ApiError, Bind, DEFAULT_LIMIT, bind_all, display_ip, parse_ip_value, parse_port_filter,
-    parse_text_bounded, parse_time_value, rfc3339, timed,
+    parse_time_value, rfc3339, timed,
 };
 
 /// Maximum page size for the grouped alert list.
@@ -250,7 +250,9 @@ pub struct AlertGroupKey {
     /// value).
     #[schema(value_type = u16, minimum = 0, maximum = 65535)]
     pub dst_port: i64,
-    /// Transport protocol of the group (exact, case-sensitive, e.g. `TCP`).
+    /// Transport protocol of the group (exact, case-sensitive, e.g. `TCP`;
+    /// empty for zero-tuple alerts such as protocol anomalies, at most 64
+    /// UTF-8 bytes).
     pub proto: String,
 }
 
@@ -394,7 +396,7 @@ fn parse_group_cursor(raw: &str) -> Result<AlertGroupCursor, ApiError> {
         || cursor.sensor_id.trim().is_empty()
         || cursor.src_ip.parse::<IpAddr>().is_err()
         || cursor.dst_ip.parse::<IpAddr>().is_err()
-        || cursor.proto.trim().is_empty()
+        || (!cursor.proto.is_empty() && cursor.proto.trim().is_empty())
         || cursor.proto.len() > MAX_PROTO_BYTES
     {
         return Err(invalid());
@@ -675,25 +677,30 @@ fn normalize_group_keys(raw: &[AlertGroupKey]) -> Result<Vec<AlertGroupKeyNormal
                 "each group needs a dst_port between 0 and 65535",
             ));
         }
-        let proto = group.proto.trim();
-        if proto.is_empty() {
-            return Err(ApiError::invalid_argument(
-                "groups",
-                "each group needs a non-empty proto",
-            ));
-        }
-        if proto.len() > MAX_PROTO_BYTES {
-            return Err(ApiError::invalid_argument(
-                "groups",
-                format!("each group proto must be at most {MAX_PROTO_BYTES} bytes"),
-            ));
-        }
+        let proto = if group.proto.is_empty() {
+            String::new()
+        } else {
+            let trimmed = group.proto.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::invalid_argument(
+                    "groups",
+                    "each group needs a non-empty proto",
+                ));
+            }
+            if trimmed.len() > MAX_PROTO_BYTES {
+                return Err(ApiError::invalid_argument(
+                    "groups",
+                    format!("each group proto must be at most {MAX_PROTO_BYTES} bytes"),
+                ));
+            }
+            trimmed.to_owned()
+        };
         let normalized = AlertGroupKeyNormalized {
             sensor_id: sensor_id.to_owned(),
             src_ip: normalize_group_ip(&group.src_ip)?,
             dst_ip: normalize_group_ip(&group.dst_ip)?,
             dst_port: group.dst_port as u16,
-            proto: proto.to_owned(),
+            proto,
         };
         if seen.insert(normalized.clone()) {
             groups.push(normalized);
@@ -966,8 +973,8 @@ fn parse_event_key(params: &HashMap<String, String>) -> Result<AlertGroupIdentit
             ));
         }
     };
-    let proto = match parse_text_bounded(params, "proto", MAX_PROTO_BYTES)? {
-        Some(proto) => proto,
+    let proto = match params.get("proto") {
+        Some(raw) => parse_proto_filter_value("proto", raw)?,
         None => {
             return Err(ApiError::invalid_argument("proto", "proto is required"));
         }
@@ -1462,7 +1469,7 @@ fn event_bucket_range(bucket: u64) -> Result<(DateTime<Utc>, DateTime<Utc>), Api
         ("src_ip" = Option<String>, Query, description = "Exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = Option<String>, Query, description = "Exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
-        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
+        ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group"),
         ("status" = Option<String>, Query, description = "Triage filter applied before grouping: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
@@ -1615,7 +1622,7 @@ pub async fn list_alert_groups(
         ("src_ip" = String, Query, description = "Required group key: exact source IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_ip" = String, Query, description = "Required group key: exact destination IP address (IPv4 or IPv6; IPv4-mapped IPv6 is normalized to IPv4)"),
         ("dst_port" = u16, Query, description = "Required group key: exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
-        ("proto" = String, Query, description = "Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
+        ("proto" = String, Query, description = "Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; empty for zero-tuple alerts; at most 64 UTF-8 bytes"),
         ("limit" = Option<u32>, Query, description = "Page size, 1-100 (default 20)", minimum = 1, maximum = 100),
         ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page"),
         ("from" = Option<String>, Query, description = "Inclusive lower bound on alert time, RFC 3339"),
@@ -1982,6 +1989,18 @@ mod tests {
         assert_eq!(decoded.dst_port, 443);
         assert_eq!(decoded.proto, "TCP");
 
+        let mut empty_proto_row = agg_row();
+        empty_proto_row.src_ip = "::".to_owned();
+        empty_proto_row.dst_ip = "::".to_owned();
+        empty_proto_row.dest_port = 0;
+        empty_proto_row.proto = String::new();
+        let encoded = encode_group_cursor(&empty_proto_row);
+        let decoded = parse_group_cursor(&encoded).unwrap();
+        assert_eq!(decoded.src_ip, "::");
+        assert_eq!(decoded.dst_ip, "::");
+        assert_eq!(decoded.dst_port, 0);
+        assert_eq!(decoded.proto, "");
+
         for bad in [
             String::new(),
             "not-hex".to_owned(),
@@ -2017,6 +2036,11 @@ mod tests {
             serde_json::json!({
                 "v": GROUP_CURSOR_VERSION, "ts": 1, "sensor_id": "s",
                 "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2", "dst_port": 443, "proto": " "
+            }),
+            serde_json::json!({
+                "v": GROUP_CURSOR_VERSION, "ts": 1, "sensor_id": "s",
+                "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2", "dst_port": 443,
+                "proto": "p".repeat(MAX_PROTO_BYTES + 1)
             }),
         ] {
             let encoded = hex::encode(serde_json::to_vec(&payload).unwrap());
@@ -2236,9 +2260,10 @@ mod tests {
             key("sensor-a", "10.0.0.1", "10.0.0.10", 8443, "TCP"),
             key("sensor-a", "10.0.0.1", "10.0.0.10", 443, "UDP"),
             key("sensor-b", "10.0.0.1", "10.0.0.10", 443, "TCP"),
+            key("sensor-a", "::", "::", 0, ""),
         ])
         .unwrap();
-        assert_eq!(normalized.len(), 4);
+        assert_eq!(normalized.len(), 5);
         assert_eq!(normalized[0].sensor_id, "sensor-a");
         assert_eq!(normalized[0].src_ip, "10.0.0.1");
         assert_eq!(normalized[0].dst_ip, "10.0.0.10");
@@ -2247,6 +2272,10 @@ mod tests {
         assert_eq!(normalized[1].dst_port, 8443);
         assert_eq!(normalized[2].proto, "UDP");
         assert_eq!(normalized[3].sensor_id, "sensor-b");
+        assert_eq!(normalized[4].src_ip, "::");
+        assert_eq!(normalized[4].dst_ip, "::");
+        assert_eq!(normalized[4].dst_port, 0);
+        assert_eq!(normalized[4].proto, "");
 
         assert_eq!(
             normalize_group_keys(&[]).unwrap_err().field(),
@@ -2323,6 +2352,10 @@ mod tests {
         assert_eq!(key.dst_port, 443);
         assert_eq!(key.proto, "TCP");
 
+        let mut empty_proto = valid.clone();
+        empty_proto.insert("proto".to_owned(), String::new());
+        assert_eq!(parse_event_key(&empty_proto).unwrap().proto, "");
+
         for missing in ["sensor_id", "src_ip", "dst_ip", "dst_port", "proto"] {
             let mut params = valid.clone();
             params.remove(missing);
@@ -2330,6 +2363,7 @@ mod tests {
             assert_eq!(error.field(), Some(missing), "missing {missing}");
         }
         let long_sensor = "s".repeat(MAX_SENSOR_ID_BYTES + 1);
+        let long_proto = "p".repeat(MAX_PROTO_BYTES + 1);
         for (field, value) in [
             ("sensor_id", "  "),
             ("sensor_id", long_sensor.as_str()),
@@ -2337,6 +2371,7 @@ mod tests {
             ("dst_ip", ""),
             ("dst_port", "65536"),
             ("proto", "  "),
+            ("proto", long_proto.as_str()),
         ] {
             let mut params = valid.clone();
             params.insert(field.to_owned(), value.to_owned());
@@ -2413,6 +2448,50 @@ mod tests {
         assert!(sql.contains("toString(alert_id) IN (?, ?)"));
         assert_eq!(sql.matches('?').count(), query_binds.len());
         assert_eq!(query_binds.len(), 1 + 1 + 1 + 5 + 2);
+    }
+
+    #[test]
+    fn empty_proto_group_keys_match_empty_proto_rows() {
+        let keys = vec![AlertGroupIdentity {
+            sensor_id: "sensor-a".to_owned(),
+            src_ip: "::".to_owned(),
+            dst_ip: "::".to_owned(),
+            dst_port: 0,
+            proto: String::new(),
+        }];
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        push_group_key_predicates(&keys, &mut conditions, &mut binds);
+        let sql = conditions.join(" AND ");
+        assert!(sql.contains("alerts.src_ip = toIPv6(?)"));
+        assert!(sql.contains("dest_port = ? AND proto = ?"));
+        assert!(
+            binds
+                .iter()
+                .any(|bind| matches!(bind, Bind::Text(text) if text.is_empty())),
+            "empty proto must bind as an empty string"
+        );
+
+        let cursor = AlertGroupCursor {
+            v: GROUP_CURSOR_VERSION,
+            ts: 1_700_000_600_123_456,
+            sensor_id: "sensor-a".to_owned(),
+            src_ip: "::".to_owned(),
+            dst_ip: "::".to_owned(),
+            dst_port: 0,
+            proto: String::new(),
+        };
+        let (sql, query_binds) = build_group_page_query(&conditions, &binds, Some(&cursor), 2);
+        assert!(sql.contains("proto DESC"));
+        assert_eq!(sql.matches('?').count(), query_binds.len());
+        let empty_proto_binds = query_binds
+            .iter()
+            .filter(|bind| matches!(bind, Bind::Text(text) if text.is_empty()))
+            .count();
+        assert!(
+            empty_proto_binds >= 2,
+            "cursor and key predicates must both bind empty proto"
+        );
     }
 
     #[test]

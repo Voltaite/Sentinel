@@ -36,6 +36,12 @@ outputs:
         - dns
         - tls:
             extended: yes
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
 logging:
   default-log-level: notice
   outputs:

@@ -1,0 +1,3 @@
+{"timestamp":"2026-01-12T08:26:00.000000+0000","event_type":"anomaly","anomaly":{"type":"decode","event":"decoder.ipv4.trunc_pkt"}}
+{"timestamp":"2026-01-12T08:26:01.000000+0000","flow_id":6000000003,"event_type":"anomaly","src_ip":"192.0.2.70","src_port":55555,"dest_ip":"198.51.100.70","dest_port":443,"proto":"TCP","app_proto":"http","anomaly":{"type":"applayer","event":"applayer.proto_detection_failed","layer":"proto_detect","app_proto":"http"}}
+{"timestamp":"2026-01-12T08:26:02.000000+0000","event_type":"anomaly","anomaly":{"type":"unknown","code":42}}

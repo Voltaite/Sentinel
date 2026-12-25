@@ -2,9 +2,9 @@
 //!
 //! The configuration is a TOML document with one table per concern (server,
 //! sensor, capture, ingest, pcap, syslog, storage, paths, suricata, auth,
-//! geoip, rules, doctor). Every table is optional: a missing table, or a
-//! missing key inside it, falls back to the built-in defaults below, so an
-//! empty file is a valid configuration.
+//! geoip, rules, behavior, anomaly, ntp, doctor). Every table is optional: a
+//! missing table, or a missing key inside it, falls back to the built-in
+//! defaults below, so an empty file is a valid configuration.
 //!
 //! Unknown keys are rejected. TOML parse errors (including an unknown key)
 //! carry the line and column of the offending key, which is what `sentinel
@@ -543,6 +543,26 @@ pub const DEFAULT_BEHAVIOR_EXFIL_MIN_BYTES: u64 = 104_857_600;
 pub const DEFAULT_BEHAVIOR_EXFIL_MIN_RATIO: f64 = 0.8;
 /// Baseline warm-up window used to seed seen keys (seconds).
 pub const DEFAULT_BEHAVIOR_BASELINE_SEED_WINDOW_SECS: u64 = 86_400;
+/// Suricata protocol anomaly alerts are ingested by default.
+pub const DEFAULT_ANOMALY_ENABLED: bool = true;
+/// Accept Suricata `decode` anomaly events by default.
+pub const DEFAULT_ANOMALY_DECODE_ENABLED: bool = true;
+/// Accept Suricata `stream` anomaly events by default.
+pub const DEFAULT_ANOMALY_STREAM_ENABLED: bool = true;
+/// Accept Suricata `applayer` anomaly events by default.
+pub const DEFAULT_ANOMALY_APPLAYER_ENABLED: bool = true;
+/// Default deduplication window for anomaly alerts, in seconds.
+pub const DEFAULT_ANOMALY_DEDUPE_WINDOW_SECS: u64 = 300;
+/// Default per-minute cap on anomaly alerts; `0` disables the cap.
+pub const DEFAULT_ANOMALY_MAX_ALERTS_PER_MINUTE: u32 = 60;
+/// Upper bound for `anomaly.dedupe_window_secs`.
+pub const MAX_ANOMALY_DEDUPE_WINDOW_SECS: u64 = 86_400;
+/// Upper bound for `anomaly.max_alerts_per_minute`.
+pub const MAX_ANOMALY_ALERTS_PER_MINUTE: u32 = 100_000;
+/// Maximum number of ignored anomaly events.
+pub const MAX_ANOMALY_IGNORE_EVENTS: usize = 256;
+/// Maximum trimmed length of one ignored anomaly event name.
+pub const MAX_ANOMALY_IGNORE_EVENT_LENGTH: usize = 128;
 
 /// Root configuration document.
 ///
@@ -576,6 +596,8 @@ pub struct Config {
     pub rules: RulesConfig,
     /// Periodic behavior detection models and scheduling.
     pub behavior: BehaviorConfig,
+    /// Suricata protocol anomaly alert ingestion.
+    pub anomaly: AnomalyConfig,
     /// Host NTP configuration settings.
     pub ntp: NtpConfig,
     /// Preflight checks run by `sentinel doctor`.
@@ -1540,6 +1562,41 @@ impl Default for BehaviorConfig {
     }
 }
 
+/// Suricata protocol anomaly alert ingestion settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct AnomalyConfig {
+    /// Master switch for anomaly alert ingestion.
+    pub enabled: bool,
+    /// Accept `decode` anomaly events.
+    pub decode_enabled: bool,
+    /// Accept `stream` anomaly events.
+    pub stream_enabled: bool,
+    /// Accept `applayer` anomaly events.
+    pub applayer_enabled: bool,
+    /// `anomaly.event` values to ignore (trimmed, case-insensitive matching
+    /// is performed by the ingest side).
+    pub ignore_events: Vec<String>,
+    /// Deduplication window in seconds; `0` disables deduplication (0..=86400).
+    pub dedupe_window_secs: u64,
+    /// Maximum anomaly alerts per minute; `0` means unlimited (0..=100000).
+    pub max_alerts_per_minute: u32,
+}
+
+impl Default for AnomalyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_ANOMALY_ENABLED,
+            decode_enabled: DEFAULT_ANOMALY_DECODE_ENABLED,
+            stream_enabled: DEFAULT_ANOMALY_STREAM_ENABLED,
+            applayer_enabled: DEFAULT_ANOMALY_APPLAYER_ENABLED,
+            ignore_events: Vec::new(),
+            dedupe_window_secs: DEFAULT_ANOMALY_DEDUPE_WINDOW_SECS,
+            max_alerts_per_minute: DEFAULT_ANOMALY_MAX_ALERTS_PER_MINUTE,
+        }
+    }
+}
+
 /// Host NTP configuration.
 ///
 /// Classic NTP has no client authentication; operators should keep the
@@ -2244,6 +2301,40 @@ impl Config {
             ));
         }
 
+        if self.anomaly.dedupe_window_secs > MAX_ANOMALY_DEDUPE_WINDOW_SECS {
+            problems.push(format!(
+                "anomaly.dedupe_window_secs: {} must be between 0 and {}",
+                self.anomaly.dedupe_window_secs, MAX_ANOMALY_DEDUPE_WINDOW_SECS
+            ));
+        }
+        if self.anomaly.max_alerts_per_minute > MAX_ANOMALY_ALERTS_PER_MINUTE {
+            problems.push(format!(
+                "anomaly.max_alerts_per_minute: {} must be between 0 and {}",
+                self.anomaly.max_alerts_per_minute, MAX_ANOMALY_ALERTS_PER_MINUTE
+            ));
+        }
+        if self.anomaly.ignore_events.len() > MAX_ANOMALY_IGNORE_EVENTS {
+            problems.push(format!(
+                "anomaly.ignore_events: must have at most {MAX_ANOMALY_IGNORE_EVENTS} entries"
+            ));
+        } else {
+            for (index, event) in self.anomaly.ignore_events.iter().enumerate() {
+                let trimmed = event.trim();
+                if trimmed.is_empty() {
+                    problems.push(format!("anomaly.ignore_events[{index}]: must not be empty"));
+                } else if trimmed.chars().count() > MAX_ANOMALY_IGNORE_EVENT_LENGTH {
+                    problems.push(format!(
+                        "anomaly.ignore_events[{index}]: must be at most {MAX_ANOMALY_IGNORE_EVENT_LENGTH} characters"
+                    ));
+                }
+                if trimmed.chars().any(char::is_control) {
+                    problems.push(format!(
+                        "anomaly.ignore_events[{index}]: must not contain control characters"
+                    ));
+                }
+            }
+        }
+
         if self.ntp.servers.len() > MAX_NTP_SERVERS {
             problems.push(format!(
                 "ntp.servers: too many servers (max {MAX_NTP_SERVERS})"
@@ -2609,6 +2700,103 @@ mod tests {
             let err = Config::from_toml_str(snippet).unwrap_err();
             assert!(err.to_string().contains("behavior."), "{snippet}: {err}");
         }
+    }
+
+    #[test]
+    fn anomaly_defaults_validation_and_roundtrip() {
+        let anomaly = Config::default().anomaly;
+        assert!(anomaly.enabled);
+        assert!(anomaly.decode_enabled);
+        assert!(anomaly.stream_enabled);
+        assert!(anomaly.applayer_enabled);
+        assert!(anomaly.ignore_events.is_empty());
+        assert_eq!(anomaly.dedupe_window_secs, 300);
+        assert_eq!(anomaly.max_alerts_per_minute, 60);
+        assert_eq!(anomaly, AnomalyConfig::default());
+
+        let config = Config::from_toml_str(
+            "[anomaly]\nenabled = false\ndecode_enabled = false\n\
+             stream_enabled = false\napplayer_enabled = false\n\
+             ignore_events = [\"applayer\", \" stream \"]\n\
+             dedupe_window_secs = 0\nmax_alerts_per_minute = 0\n",
+        )
+        .unwrap();
+        assert!(!config.anomaly.enabled);
+        assert!(!config.anomaly.decode_enabled);
+        assert!(!config.anomaly.stream_enabled);
+        assert!(!config.anomaly.applayer_enabled);
+        assert_eq!(config.anomaly.ignore_events.len(), 2);
+        assert_eq!(config.anomaly.dedupe_window_secs, 0);
+        assert_eq!(config.anomaly.max_alerts_per_minute, 0);
+
+        let upper = Config::from_toml_str(
+            "[anomaly]\ndedupe_window_secs = 86400\nmax_alerts_per_minute = 100000\n",
+        )
+        .unwrap();
+        assert_eq!(upper.anomaly.dedupe_window_secs, 86_400);
+        assert_eq!(upper.anomaly.max_alerts_per_minute, 100_000);
+
+        let max_len = "a".repeat(128);
+        let config =
+            Config::from_toml_str(&format!("[anomaly]\nignore_events = [\"{max_len}\"]\n"))
+                .unwrap();
+        assert_eq!(config.anomaly.ignore_events[0].len(), 128);
+
+        let entries: Vec<String> = (0..256).map(|index| format!("\"evt-{index}\"")).collect();
+        let config = Config::from_toml_str(&format!(
+            "[anomaly]\nignore_events = [{}]\n",
+            entries.join(", ")
+        ))
+        .unwrap();
+        assert_eq!(config.anomaly.ignore_events.len(), 256);
+
+        let too_many: Vec<String> = (0..257).map(|index| format!("\"evt-{index}\"")).collect();
+        let err = Config::from_toml_str(&format!(
+            "[anomaly]\nignore_events = [{}]\n",
+            too_many.join(", ")
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("anomaly.ignore_events"), "{err}");
+
+        let err = Config::from_toml_str(&format!(
+            "[anomaly]\nignore_events = [\"{}\"]\n",
+            "a".repeat(129)
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("anomaly.ignore_events"), "{err}");
+
+        for (snippet, expected) in [
+            (
+                "[anomaly]\ndedupe_window_secs = 86401\n",
+                "anomaly.dedupe_window_secs",
+            ),
+            (
+                "[anomaly]\nmax_alerts_per_minute = 100001\n",
+                "anomaly.max_alerts_per_minute",
+            ),
+            (
+                "[anomaly]\nignore_events = [\"\"]\n",
+                "anomaly.ignore_events",
+            ),
+            (
+                "[anomaly]\nignore_events = [\"   \"]\n",
+                "anomaly.ignore_events",
+            ),
+            (
+                "[anomaly]\nignore_events = [\"bad\\nname\"]\n",
+                "anomaly.ignore_events",
+            ),
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(err.to_string().contains(expected), "{snippet}: {err}");
+        }
+
+        let mut config = Config::default();
+        config.anomaly.ignore_events = vec!["applayer".to_owned()];
+        config.anomaly.dedupe_window_secs = 0;
+        let toml = config.to_toml_string().unwrap();
+        assert!(toml.contains("[anomaly]"), "{toml}");
+        assert_eq!(Config::from_toml_str(&toml).unwrap(), config);
     }
 
     #[test]

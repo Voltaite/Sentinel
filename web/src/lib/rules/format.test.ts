@@ -77,6 +77,8 @@ describe('rule status mapping', () => {
 		expect(sourceDisplayName('ipsum')).toBe('恶意扫描 IP 规则');
 		expect(sourceDisplayName('local')).toBe('本地自定义规则');
 		expect(sourceDisplayName('behavior')).toBe('行为检测规则');
+		expect(sourceDisplayName('protocol_anomaly')).toBe('协议异常检测');
+		expect(sourceDisplayName('protocol_anomaly')).not.toMatch(/suricata|clickhouse|eve/i);
 		expect(sourceDisplayName('abuse.ch/feodotracker')).toBe('僵尸网络 C2 规则（历史兼容）');
 		expect(sourceDisplayName('abuse.ch/sslbl-ja3')).toBe('恶意 TLS 指纹规则（历史兼容）');
 		expect(sourceDisplayName('custom-source')).toBe('custom-source');
@@ -87,6 +89,7 @@ describe('rule status mapping', () => {
 		expect(sourceKeyFromDisplayName('通用威胁检测规则')).toBe('et/open');
 		expect(sourceKeyFromDisplayName(' 本地自定义规则 ')).toBe('local');
 		expect(sourceKeyFromDisplayName('行为检测规则')).toBe('behavior');
+		expect(sourceKeyFromDisplayName('协议异常检测')).toBe('protocol_anomaly');
 		expect(sourceKeyFromDisplayName('et/open')).toBeNull();
 		expect(sourceKeyFromDisplayName('')).toBeNull();
 	});
@@ -99,6 +102,10 @@ describe('rule status mapping', () => {
 		expect(sourceDescription('ipsum')).toBe('汇总高风险 IP，拦截扫描与滥用主机');
 		expect(sourceDescription('local')).toBe('由部署方自行维护的本地规则');
 		expect(sourceDescription('behavior')).toContain('行为特征');
+		expect(sourceDescription('protocol_anomaly')).toBe(
+			'检测引擎对畸形报文、流状态异常和协议解析错误生成的告警，不依赖特征规则'
+		);
+		expect(sourceDescription('protocol_anomaly')).not.toMatch(/suricata|clickhouse|eve/i);
 		expect(sourceDescription('abuse.ch/feodotracker')).toBe('拦截僵尸网络命令与控制地址（历史兼容来源）');
 		expect(sourceDescription('abuse.ch/sslbl-ja3')).toBe('按 TLS 客户端指纹拦截已知恶意程序（历史兼容来源）');
 

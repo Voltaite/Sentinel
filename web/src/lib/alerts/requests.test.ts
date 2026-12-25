@@ -225,6 +225,33 @@ describe('alert group endpoints', () => {
 		expect(url.searchParams.get('q')).toBe('ssh');
 	});
 
+	it('keeps an explicit empty proto parameter for groups without a transport protocol', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				jsonResponse({ items: [], next_cursor: null, total_events: 0 })
+			)
+			.mockResolvedValueOnce(jsonResponse({ items: [], next_cursor: null }));
+		const client = makeClient(fetchMock);
+		await listAlertGroupEvents(
+			{
+				sensor_id: 'sensor-a',
+				src_ip: '0.0.0.0',
+				dst_ip: '0.0.0.0',
+				dst_port: 0,
+				proto: ''
+			},
+			client
+		);
+		await listAlerts({ proto: '', dst_port: '0' }, client);
+		for (const index of [0, 1]) {
+			const url = new URL(requestFrom(fetchMock, index).url);
+			expect(url.searchParams.has('proto'), `request ${index}`).toBe(true);
+			expect(url.searchParams.get('proto'), `request ${index}`).toBe('');
+		}
+		expect(alertFilterQuery({ proto: '' })).toEqual({ proto: '' });
+	});
+
 	it('POST /alerts/groups/state sends CSRF and the exact body', async () => {
 		setCsrfToken('csrf-token');
 		let seenBody: unknown;

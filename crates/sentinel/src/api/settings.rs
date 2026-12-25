@@ -262,6 +262,20 @@ pub struct SettingsResponse {
     pub behavior_exfil_min_ratio: f64,
     /// Baseline warm-up window in seconds.
     pub behavior_baseline_seed_window_secs: u64,
+    /// Whether Suricata anomaly alert ingestion is enabled.
+    pub anomaly_enabled: bool,
+    /// Accept Suricata `decode` anomaly events.
+    pub anomaly_decode_enabled: bool,
+    /// Accept Suricata `stream` anomaly events.
+    pub anomaly_stream_enabled: bool,
+    /// Accept Suricata `applayer` anomaly events.
+    pub anomaly_applayer_enabled: bool,
+    /// `anomaly.event` values ignored by ingest.
+    pub anomaly_ignore_events: Vec<String>,
+    /// Anomaly alert deduplication window in seconds.
+    pub anomaly_dedupe_window_secs: u64,
+    /// Maximum anomaly alerts per minute, `0` means unlimited.
+    pub anomaly_max_alerts_per_minute: u32,
     /// Internal applied version number, used to verify save results.
     pub applied_version: Option<i64>,
     /// Whether any generated file drifted from its applied hash.
@@ -507,6 +521,13 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         behavior_exfil_min_bytes: config.behavior.exfil_min_bytes,
         behavior_exfil_min_ratio: config.behavior.exfil_min_ratio,
         behavior_baseline_seed_window_secs: config.behavior.baseline_seed_window_secs,
+        anomaly_enabled: config.anomaly.enabled,
+        anomaly_decode_enabled: config.anomaly.decode_enabled,
+        anomaly_stream_enabled: config.anomaly.stream_enabled,
+        anomaly_applayer_enabled: config.anomaly.applayer_enabled,
+        anomaly_ignore_events: config.anomaly.ignore_events.clone(),
+        anomaly_dedupe_window_secs: config.anomaly.dedupe_window_secs,
+        anomaly_max_alerts_per_minute: config.anomaly.max_alerts_per_minute,
         applied_version: snapshot.applied_version,
         drift: snapshot.drift.drift,
         drift_files: file_states(snapshot.drift.files),

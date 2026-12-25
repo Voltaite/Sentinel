@@ -80,6 +80,8 @@ export function sourceDisplayName(name: string): string {
 			return '恶意 TLS 指纹规则（历史兼容）';
 		case 'behavior':
 			return '行为检测规则';
+		case 'protocol_anomaly':
+			return '协议异常检测';
 		default:
 			return trimmed;
 	}
@@ -94,7 +96,8 @@ const SOURCE_DISPLAY_KEYS = [
 	'local',
 	'abuse.ch/feodotracker',
 	'abuse.ch/sslbl-ja3',
-	'behavior'
+	'behavior',
+	'protocol_anomaly'
 ] as const;
 
 /** Resolve a customer-facing source display name back to its raw source key. */
@@ -134,6 +137,8 @@ export function sourceDescription(name: string): string | null {
 			return '按 TLS 客户端指纹拦截已知恶意程序（历史兼容来源）';
 		case 'behavior':
 			return '按通信行为特征识别周期信标、隧道、挖矿与扫描等异常活动';
+		case 'protocol_anomaly':
+			return '检测引擎对畸形报文、流状态异常和协议解析错误生成的告警，不依赖特征规则';
 		default:
 			return null;
 	}
@@ -167,7 +172,8 @@ const RULE_SOURCE_KEYS = [
 	'abuse.ch/sslbl-ja3',
 	'et/open',
 	'ipsum',
-	'behavior'
+	'behavior',
+	'protocol_anomaly'
 ] as const;
 
 function escapeRegExp(value: string): string {

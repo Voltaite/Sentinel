@@ -21,6 +21,17 @@ pub struct Telemetry {
     events_total: AtomicU64,
     /// Alert events queued for ClickHouse.
     alerts_total: AtomicU64,
+    /// Protocol anomaly alerts admitted by the gate (recorded before
+    /// queueing, includes pressure drops).
+    anomaly_alerts_total: AtomicU64,
+    /// Protocol anomaly events rejected as disabled or filtered.
+    anomaly_filtered_total: AtomicU64,
+    /// Protocol anomaly events dropped by the dedupe window.
+    anomaly_deduped_total: AtomicU64,
+    /// Protocol anomaly events rejected by the per-minute cap.
+    anomaly_rate_limited_total: AtomicU64,
+    /// Admitted protocol anomaly alerts dropped because the queue was full.
+    anomaly_pressure_dropped_total: AtomicU64,
     /// Flow events queued for ClickHouse.
     flows_total: AtomicU64,
     /// `stats` records queued for ClickHouse.
@@ -164,6 +175,17 @@ pub struct Snapshot {
     pub events_total: u64,
     /// Alert events queued.
     pub alerts_total: u64,
+    /// Protocol anomaly alerts admitted by the gate (recorded before
+    /// queueing, includes pressure drops).
+    pub anomaly_alerts_total: u64,
+    /// Protocol anomaly events rejected as disabled or filtered.
+    pub anomaly_filtered_total: u64,
+    /// Protocol anomaly events dropped by the dedupe window.
+    pub anomaly_deduped_total: u64,
+    /// Protocol anomaly events rejected by the per-minute cap.
+    pub anomaly_rate_limited_total: u64,
+    /// Admitted protocol anomaly alerts dropped because the queue was full.
+    pub anomaly_pressure_dropped_total: u64,
     /// Flow events queued.
     pub flows_total: u64,
     /// Stats records queued.
@@ -226,6 +248,11 @@ impl Telemetry {
         Self {
             events_total: AtomicU64::new(0),
             alerts_total: AtomicU64::new(0),
+            anomaly_alerts_total: AtomicU64::new(0),
+            anomaly_filtered_total: AtomicU64::new(0),
+            anomaly_deduped_total: AtomicU64::new(0),
+            anomaly_rate_limited_total: AtomicU64::new(0),
+            anomaly_pressure_dropped_total: AtomicU64::new(0),
             flows_total: AtomicU64::new(0),
             stats_total: AtomicU64::new(0),
             parse_errors: AtomicU64::new(0),
@@ -265,6 +292,35 @@ impl Telemetry {
     /// Count one queued alert.
     pub fn record_alert(&self) {
         self.alerts_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one protocol anomaly alert admitted by the gate (recorded before
+    /// queueing, includes pressure drops).
+    pub fn record_anomaly_alert(&self) {
+        self.anomaly_alerts_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one protocol anomaly event rejected as disabled or filtered.
+    pub fn record_anomaly_filtered(&self) {
+        self.anomaly_filtered_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one protocol anomaly event dropped by the dedupe window.
+    pub fn record_anomaly_deduped(&self) {
+        self.anomaly_deduped_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one protocol anomaly event rejected by the per-minute cap.
+    pub fn record_anomaly_rate_limited(&self) {
+        self.anomaly_rate_limited_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one admitted protocol anomaly alert dropped because the queue
+    /// was full.
+    pub fn record_anomaly_pressure_drop(&self) {
+        self.anomaly_pressure_dropped_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one queued flow.
@@ -469,6 +525,13 @@ impl Telemetry {
         Snapshot {
             events_total: self.events_total.load(Ordering::Relaxed),
             alerts_total: self.alerts_total.load(Ordering::Relaxed),
+            anomaly_alerts_total: self.anomaly_alerts_total.load(Ordering::Relaxed),
+            anomaly_filtered_total: self.anomaly_filtered_total.load(Ordering::Relaxed),
+            anomaly_deduped_total: self.anomaly_deduped_total.load(Ordering::Relaxed),
+            anomaly_rate_limited_total: self.anomaly_rate_limited_total.load(Ordering::Relaxed),
+            anomaly_pressure_dropped_total: self
+                .anomaly_pressure_dropped_total
+                .load(Ordering::Relaxed),
             flows_total: self.flows_total.load(Ordering::Relaxed),
             stats_total: self.stats_total.load(Ordering::Relaxed),
             parse_errors: self.parse_errors.load(Ordering::Relaxed),
@@ -536,6 +599,11 @@ mod tests {
         let telemetry = Telemetry::new(16);
         telemetry.record_event();
         telemetry.record_alert();
+        telemetry.record_anomaly_alert();
+        telemetry.record_anomaly_filtered();
+        telemetry.record_anomaly_deduped();
+        telemetry.record_anomaly_rate_limited();
+        telemetry.record_anomaly_pressure_drop();
         telemetry.record_truncated_line();
         telemetry.record_pressure_drop();
         telemetry.record_spool_corrupt_file();
@@ -569,6 +637,11 @@ mod tests {
         );
         assert_eq!(snapshot.events_total, 1);
         assert_eq!(snapshot.alerts_total, 1);
+        assert_eq!(snapshot.anomaly_alerts_total, 1);
+        assert_eq!(snapshot.anomaly_filtered_total, 1);
+        assert_eq!(snapshot.anomaly_deduped_total, 1);
+        assert_eq!(snapshot.anomaly_rate_limited_total, 1);
+        assert_eq!(snapshot.anomaly_pressure_dropped_total, 1);
         assert_eq!(snapshot.truncated_lines, 1);
         assert_eq!(snapshot.dropped_under_pressure, 1);
         assert_eq!(snapshot.spool_corrupt_files, 1);

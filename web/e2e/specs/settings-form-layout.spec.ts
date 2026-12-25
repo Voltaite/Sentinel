@@ -25,6 +25,15 @@ const BOOLEAN_GROUPS = [
 			'setting-behavior-exfil-enabled'
 		]
 	},
+	{
+		label: '协议异常',
+		testIds: [
+			'setting-anomaly-enabled',
+			'setting-anomaly-decode-enabled',
+			'setting-anomaly-stream-enabled',
+			'setting-anomaly-applayer-enabled'
+		]
+	},
 	{ label: '规则调度', testIds: ['setting-rules-enabled'] },
 	{ label: '认证与安全', testIds: ['setting-auth-require-auth'] }
 ] as const;

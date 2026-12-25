@@ -130,7 +130,25 @@ Suricata 也可以反过来——Suricata 会等 Sentinel 出现。`sentinel` �
 `ring_file_bytes * ring_max_files <= ring_budget_bytes`，`ring_file_bytes >= 4 MiB`。
 `suricata -T` 校验三种模式渲染后的 YAML 均需可加载（`off` 模式不含 `pcap-log`）。
 
-EVE 类型包含 `alert/flow/http/dns/tls/anomaly/stats`。Suricata 8 裸 `- tls`
+EVE 类型包含 `alert/flow/http/dns/tls/anomaly/stats`。Suricata 8 的 EVE
+`anomaly` 默认 `anomaly.types` 只有 `applayer: yes`（源码 `ANOMALY_DEFAULTS`），
+只写裸 `- anomaly` 不会输出 decode/stream 异常。两个模板都在 `anomaly` 下显式
+开启三种类型：
+
+```yaml
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
+```
+
+如果现场不想接收某一类异常，可在这里把对应类型改为 `no`（或去掉该类型）；这
+决定 Suricata 是否写 EVE。Sentinel 侧的接收开关、忽略列表与去重/限流在
+`[anomaly]` 配置里（默认全开，修改需重启 `serve`）。
+
+Suricata 8 裸 `- tls`
 本来就会输出基础证书字段（`subject`/`issuerdn`/`subjectaltname`，无证书流为
 `tls:{}`）；SNI/version/fingerprint/serial/notbefore/notafter 需要 `tls` 下的
 `extended: yes`，JA3/JA3S/JA4 还需要顶层 `app-layer.protocols.tls` 打开

@@ -19,19 +19,20 @@ function readWebFile(relativePath: string): string {
 const drawer = readWebFile('src/lib/components/alerts/AlertDrawer.svelte');
 
 describe('AlertDrawer behavior evidence contract', () => {
-	it('auto-loads raw evidence only for behavior alerts and reuses one request', () => {
+	it('auto-loads raw evidence through the shared source helper and reuses one request', () => {
 		expect(drawer).toContain("import { parseBehaviorEvidence } from '$lib/alerts/behavior';");
-		expect(drawer).toContain("if (alert.rule_source === 'behavior')");
 		expect(drawer).toContain(
-			"if (fresh.rule_source === 'behavior' && !rawEveLoaded && !rawEveRequest && !rawEveError)"
+			"import { needsRawEvidence, parseAnomalyEvidence } from '$lib/alerts/anomaly';"
 		);
+		expect(drawer).toContain('if (needsRawEvidence(alert.rule_source))');
+		expect(drawer).toContain('needsRawEvidence(fresh.rule_source) &&');
 		expect(drawer).toContain('if (rawEveRequest) return rawEveRequest;');
 		expect(drawer).toContain("detail.rule_source === 'behavior' ? parseBehaviorEvidence(rawEve) : null");
 	});
 
 	it('renders readable evidence while keeping the raw record section', () => {
 		const start = drawer.indexOf('<!-- Behavior evidence -->');
-		const end = drawer.indexOf('<!-- Geo -->');
+		const end = drawer.indexOf('<!-- Protocol anomaly evidence -->');
 		expect(start).toBeGreaterThanOrEqual(0);
 		expect(end).toBeGreaterThan(start);
 		const section = drawer.slice(start, end);

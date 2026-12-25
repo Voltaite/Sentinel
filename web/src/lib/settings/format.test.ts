@@ -176,6 +176,26 @@ describe('audit formatting', () => {
 		expect(configKeyLabel('unknown.config.key')).toBe('配置项');
 	});
 
+	it('labels the anomaly section and every anomaly key in Chinese', () => {
+		expect(configKeyLabel('anomaly')).toBe('协议异常');
+		expect(configKeyLabel('anomaly.ignore_events[0]')).toBe('忽略的事件列表');
+		expect(configKeyLabel('rules.sources[0].auth_key')).toBe('规则源访问密钥');
+		const labels: Record<string, string> = {
+			'anomaly.enabled': '启用协议异常告警',
+			'anomaly.decode_enabled': '收录解码层异常',
+			'anomaly.stream_enabled': '收录流层异常',
+			'anomaly.applayer_enabled': '收录应用层异常',
+			'anomaly.ignore_events': '忽略的事件列表',
+			'anomaly.dedupe_window_secs': '去重冷却窗口（秒）',
+			'anomaly.max_alerts_per_minute': '每分钟入库上限（条）'
+		};
+		for (const [key, label] of Object.entries(labels)) {
+			expect(configKeyLabel(key), key).toBe(label);
+			expect(configKeyLabel(key), key).not.toContain('anomaly');
+			expect(configKeyLabel(key), key).not.toMatch(/suricata|clickhouse|\beve\b/i);
+		}
+	});
+
 	it('labels the behavior section and every behavior key in Chinese', () => {
 		expect(configKeyLabel('behavior')).toBe('行为检测');
 		const labels: Record<string, string> = {

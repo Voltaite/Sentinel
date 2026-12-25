@@ -78,7 +78,12 @@ outputs:
         - dns
         - tls:
             extended: yes
-        - anomaly
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
         - stats
 
 {{pcap_log_block}}

@@ -37,6 +37,7 @@ export type SettingsGroupId =
 	| 'syslog'
 	| 'geoip'
 	| 'behavior'
+	| 'anomaly'
 	| 'rules'
 	| 'auth';
 
@@ -57,6 +58,11 @@ export const SETTINGS_GROUPS: SettingsGroupDef[] = [
 		label: '行为检测',
 		description: '周期行为分析总开关、检测模型阈值与告警冷却'
 	},
+	{
+		id: 'anomaly',
+		label: '协议异常',
+		description: '协议异常告警开关、分层收录、忽略事件与告警去重限流'
+	},
 	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则版本目录' },
 	{ id: 'auth', label: '认证与安全', description: '认证开关与凭据有效期' }
 ];
@@ -69,7 +75,8 @@ export type FieldKind =
 	| 'float'
 	| 'boolean'
 	| 'select'
-	| 'uids';
+	| 'uids'
+	| 'list';
 
 export interface SelectOption {
 	value: string;
@@ -795,6 +802,69 @@ export const SETTINGS_FIELDS = [
 		help: '新增域名、ASN 与 TLS 指纹基线首次运行的冷启动播种窗口，默认 86400 秒，取值范围 3600 到 604800，且不能小于行为分析回溯窗口；修改后需重启 Sentinel 服务。'
 	},
 
+	// --- anomaly ---
+	{
+		key: 'anomaly_enabled',
+		configKey: 'anomaly.enabled',
+		label: '启用协议异常告警',
+		group: 'anomaly',
+		kind: 'boolean',
+		help: '协议异常告警总开关，默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'anomaly_decode_enabled',
+		configKey: 'anomaly.decode_enabled',
+		label: '收录解码层异常',
+		group: 'anomaly',
+		kind: 'boolean',
+		help: '收录报文解码层异常（如报文截断、首部错误），默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'anomaly_stream_enabled',
+		configKey: 'anomaly.stream_enabled',
+		label: '收录流层异常',
+		group: 'anomaly',
+		kind: 'boolean',
+		help: '收录流状态异常（如流重组与协议状态异常），默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'anomaly_applayer_enabled',
+		configKey: 'anomaly.applayer_enabled',
+		label: '收录应用层异常',
+		group: 'anomaly',
+		kind: 'boolean',
+		help: '收录应用层协议解析与未归类事件异常，默认开启；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'anomaly_ignore_events',
+		configKey: 'anomaly.ignore_events',
+		label: '忽略的事件列表',
+		group: 'anomaly',
+		kind: 'list',
+		placeholder: '留空表示不过滤；多个事件名用逗号或空格分隔',
+		help: '按事件标识忽略指定异常，留空表示不过滤；最多 256 项，单项不超过 128 个字符；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'anomaly_dedupe_window_secs',
+		configKey: 'anomaly.dedupe_window_secs',
+		label: '去重冷却窗口（秒）',
+		group: 'anomaly',
+		kind: 'number',
+		min: 0,
+		max: 86_400,
+		help: '同一异常在窗口内只入库一次，默认 300 秒；填 0 表示关闭去重；修改后需重启 Sentinel 服务。'
+	},
+	{
+		key: 'anomaly_max_alerts_per_minute',
+		configKey: 'anomaly.max_alerts_per_minute',
+		label: '每分钟入库上限（条）',
+		group: 'anomaly',
+		kind: 'number',
+		min: 0,
+		max: 100_000,
+		help: '每分钟最多入库的协议异常告警条数，默认 60；填 0 表示不限制；修改后需重启 Sentinel 服务。'
+	},
+
 	// --- rules ---
 	{
 		key: 'rules_enabled',
@@ -926,8 +996,8 @@ export function resetDraftToInitial(initial: SettingsDraft): SettingsDraft {
 
 function rawToFieldValue(field: SettingsFieldDef, raw: unknown): FieldValue {
 	if (field.kind === 'boolean') return Boolean(raw);
-	if (field.kind === 'uids') {
-		return Array.isArray(raw) ? raw.join(', ') : '';
+	if (field.kind === 'uids' || field.kind === 'list') {
+		return Array.isArray(raw) ? raw.map(String).join(', ') : '';
 	}
 	if (raw === null || raw === undefined) return '';
 	return String(raw);
@@ -1032,6 +1102,35 @@ function normalizeStringField(field: SettingsFieldDef, raw: string): string {
 	return raw.trim();
 }
 
+export const MAX_LIST_ITEMS = 256;
+export const MAX_LIST_ITEM_LENGTH = 128;
+
+function hasControlCharacters(text: string): boolean {
+	for (const char of text) {
+		const code = char.codePointAt(0) ?? 0;
+		if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
+	}
+	return false;
+}
+
+function parseList(raw: string): { values?: string[]; error?: string } {
+	if (hasControlCharacters(raw)) {
+		return { error: '不能包含控制字符。' };
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) return { values: [] };
+	const tokens = trimmed.split(/[\s,，]+/).filter(Boolean);
+	if (tokens.length > MAX_LIST_ITEMS) {
+		return { error: `事件名数量不能超过 ${MAX_LIST_ITEMS} 项。` };
+	}
+	for (const token of tokens) {
+		if (Array.from(token).length > MAX_LIST_ITEM_LENGTH) {
+			return { error: `单个事件名长度不能超过 ${MAX_LIST_ITEM_LENGTH} 个字符。` };
+		}
+	}
+	return { values: tokens };
+}
+
 function parseUids(raw: string): { values?: number[]; error?: string } {
 	const trimmed = raw.trim();
 	if (!trimmed) return { values: [] };
@@ -1067,6 +1166,11 @@ export function canonicalFieldValue(field: SettingsFieldDef, raw: FieldValue): s
 			if (parsed.values) return parsed.values.join(',');
 			return text.trim();
 		}
+		case 'list': {
+			const parsed = parseList(text);
+			if (parsed.values) return parsed.values.join(',');
+			return text.trim();
+		}
 		case 'optionalPath':
 		case 'select':
 		case 'path':
@@ -1097,6 +1201,7 @@ export function dirtyFieldsByGroup(
 		syslog: 0,
 		geoip: 0,
 		behavior: 0,
+		anomaly: 0,
 		rules: 0,
 		auth: 0
 	};
@@ -1133,14 +1238,16 @@ function ruleAuthKeyNames(
 	return [...names];
 }
 
+export type ValidatedFieldValue = string | number | boolean | number[] | string[];
+
 export interface ValidatedField {
-	value: string | number | boolean | number[];
+	value: ValidatedFieldValue;
 }
 
 export function validateFieldValue(
 	field: SettingsFieldDef,
 	raw: FieldValue
-): { value?: string | number | boolean | number[]; error?: string } {
+): { value?: ValidatedFieldValue; error?: string } {
 	if (field.kind === 'boolean') {
 		return { value: raw === true };
 	}
@@ -1184,6 +1291,11 @@ export function validateFieldValue(
 	}
 	if (field.kind === 'uids') {
 		const parsed = parseUids(text);
+		if (parsed.error) return { error: parsed.error };
+		return { value: parsed.values ?? [] };
+	}
+	if (field.kind === 'list') {
+		const parsed = parseList(text);
 		if (parsed.error) return { error: parsed.error };
 		return { value: parsed.values ?? [] };
 	}
@@ -1631,6 +1743,10 @@ const validationRules: Array<{
 		format: (match) => `${labelAndKey(match[1])}长度不能超过 ${match[2]} 字节。`
 	},
 	{
+		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not contain control characters$/i,
+		format: (match) => `${labelAndKey(match[1])}不能包含控制字符。`
+	},
+	{
 		pattern: /^(.+?): must not be empty$/i,
 		format: (match) => `${labelAndKey(match[1])}不能为空。`
 	},
@@ -1803,6 +1919,20 @@ export function translateValidationDetail(detail: string): string {
 	const bareMaxCharacters = /^must be at most (\d+) characters$/i.exec(trimmed);
 	if (bareMaxCharacters) {
 		return `长度不能超过 ${bareMaxCharacters[1]} 个字符。`;
+	}
+	if (/^must not contain control characters$/i.test(trimmed)) {
+		return '不能包含控制字符。';
+	}
+	if (/^must not be empty$/i.test(trimmed)) {
+		return '不能为空。';
+	}
+	const bareMaxEntries = /^must have at most (\d+) entries$/i.exec(trimmed);
+	if (bareMaxEntries) {
+		return `条目数不能超过 ${bareMaxEntries[1]}。`;
+	}
+	const bareBetween = /^must be between ([0-9.]+) and ([0-9.]+)$/i.exec(trimmed);
+	if (bareBetween) {
+		return `必须在 ${bareBetween[1]} 到 ${bareBetween[2]} 之间。`;
 	}
 	if (/^must be a valid (?:visible-ASCII )?HTTP header value$/i.test(trimmed)) {
 		return '必须是有效的可见 ASCII 文本（不能包含控制字符、换行或非 ASCII 字符）。';

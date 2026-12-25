@@ -16,8 +16,9 @@
 //!   signature id with no `rule_sids` row, `pcap_ref`) are written as empty
 //!   values rather than omitted or `NULL`, so the row shape stays stable and a
 //!   query never has to distinguish "empty" from "missing".
-//! - `anomaly`, `stats` and unknown events map to `None`; P1 counts them but
-//!   does not store them (PLAN.md §12.3 scope).
+//! - `anomaly` events map to `alerts` rows through [`crate::anomaly`];
+//!   `stats` and unknown events map to `None` (stats rows are written by the
+//!   live pipeline through [`map_stats`]).
 
 use std::net::IpAddr;
 
@@ -120,10 +121,14 @@ pub fn map_event_with(
         Event::Tls(tls) => Some(TableRow::Tls(Box::new(tls_row(
             tls, sensor_id, shift, enrichment,
         )))),
+        Event::Anomaly(anomaly) => Some(TableRow::Alert(Box::new(crate::anomaly::alert_row(
+            anomaly, sensor_id, shift, enrichment,
+        )))),
         // `sensor_stats` is written by the live pipeline only; replay keeps
         // counting stats without storing them (P1 behaviour, and the table has
-        // a 7-day TTL that a replay should not fight).
-        Event::Anomaly(_) | Event::Stats(_) | Event::Unknown(_) => None,
+        // a 7-day TTL that a replay should not fight). Unknown events have no
+        // destination table.
+        Event::Stats(_) | Event::Unknown(_) => None,
     }
 }
 
@@ -1033,13 +1038,28 @@ mod tests {
 
     #[test]
     fn unhandled_kinds_map_to_none() {
-        for name in ["anomaly.jsonl", "stats.jsonl", "unknown.jsonl"] {
+        for name in ["stats.jsonl", "unknown.jsonl"] {
             let event = first_event(name);
             assert!(
                 map_event(&event, "s", EventType::Other, Duration::zero()).is_none(),
                 "{name} must not be stored by the replay mapping"
             );
         }
+    }
+
+    #[test]
+    fn anomaly_events_map_to_protocol_anomaly_alerts() {
+        let event = first_event("anomaly.jsonl");
+        let Some(TableRow::Alert(row)) = map_event(&event, "s", EventType::Other, Duration::zero())
+        else {
+            panic!("anomaly event must map to an alert row");
+        };
+        assert_eq!(row.event_type, "protocol_anomaly");
+        assert_eq!(row.rule_source, "protocol_anomaly");
+        assert_eq!(row.signature_id, 9_200_081);
+        assert_eq!(row.severity, 4);
+        assert_eq!(row.category, "协议异常（应用层）");
+        assert_eq!(row.raw, event.raw());
     }
 
     #[test]

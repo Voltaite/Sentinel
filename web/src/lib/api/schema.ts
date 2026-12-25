@@ -1656,7 +1656,11 @@ export interface components {
              *     value).
              */
             dst_port: number;
-            /** @description Transport protocol of the group (exact, case-sensitive, e.g. `TCP`). */
+            /**
+             * @description Transport protocol of the group (exact, case-sensitive, e.g. `TCP`;
+             *     empty for zero-tuple alerts such as protocol anomalies, at most 64
+             *     UTF-8 bytes).
+             */
             proto: string;
             /** @description Sensor of the group (non-empty, at most 256 UTF-8 bytes). */
             sensor_id: string;
@@ -2841,6 +2845,33 @@ export interface components {
              * @description Alert events queued since startup.
              */
             alerts_total: number;
+            /**
+             * Format: int64
+             * @description Protocol anomaly alerts admitted by the gate since startup (recorded
+             *     before queueing, includes pressure drops).
+             */
+            anomaly_alerts_total: number;
+            /**
+             * Format: int64
+             * @description Protocol anomaly events dropped by the dedupe window since startup.
+             */
+            anomaly_deduped_total: number;
+            /**
+             * Format: int64
+             * @description Protocol anomaly events rejected as disabled or filtered since startup.
+             */
+            anomaly_filtered_total: number;
+            /**
+             * Format: int64
+             * @description Admitted protocol anomaly alerts dropped because the queue was full
+             *     since startup.
+             */
+            anomaly_pressure_dropped_total: number;
+            /**
+             * Format: int64
+             * @description Protocol anomaly events rejected by the per-minute cap since startup.
+             */
+            anomaly_rate_limited_total: number;
             /** @description Last ClickHouse write succeeded. */
             clickhouse_healthy: boolean;
             /**
@@ -4932,6 +4963,43 @@ export interface components {
         /** @description Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`. */
         SettingsPatch: {
             /**
+             * @description `anomaly.applayer_enabled`.
+             * @default null
+             */
+            anomaly_applayer_enabled: boolean | null;
+            /**
+             * @description `anomaly.decode_enabled`.
+             * @default null
+             */
+            anomaly_decode_enabled: boolean | null;
+            /**
+             * Format: int64
+             * @description `anomaly.dedupe_window_secs`.
+             * @default null
+             */
+            anomaly_dedupe_window_secs: number | null;
+            /**
+             * @description `anomaly.enabled`: master switch for Suricata anomaly alert ingestion.
+             * @default null
+             */
+            anomaly_enabled: boolean | null;
+            /**
+             * @description `anomaly.ignore_events`: anomaly event names to ignore.
+             * @default null
+             */
+            anomaly_ignore_events: string[] | null;
+            /**
+             * Format: int32
+             * @description `anomaly.max_alerts_per_minute`.
+             * @default null
+             */
+            anomaly_max_alerts_per_minute: number | null;
+            /**
+             * @description `anomaly.stream_enabled`.
+             * @default null
+             */
+            anomaly_stream_enabled: boolean | null;
+            /**
              * @description `auth.require_auth`.
              * @default null
              */
@@ -5412,6 +5480,26 @@ export interface components {
          *     Secret fields are returned only as a `***` mask or a configured boolean.
          */
         SettingsResponse: {
+            /** @description Accept Suricata `applayer` anomaly events. */
+            anomaly_applayer_enabled: boolean;
+            /** @description Accept Suricata `decode` anomaly events. */
+            anomaly_decode_enabled: boolean;
+            /**
+             * Format: int64
+             * @description Anomaly alert deduplication window in seconds.
+             */
+            anomaly_dedupe_window_secs: number;
+            /** @description Whether Suricata anomaly alert ingestion is enabled. */
+            anomaly_enabled: boolean;
+            /** @description `anomaly.event` values ignored by ingest. */
+            anomaly_ignore_events: string[];
+            /**
+             * Format: int32
+             * @description Maximum anomaly alerts per minute, `0` means unlimited.
+             */
+            anomaly_max_alerts_per_minute: number;
+            /** @description Accept Suricata `stream` anomaly events. */
+            anomaly_stream_enabled: boolean;
             /**
              * Format: int64
              * @description Internal applied version number, used to verify save results.
@@ -6692,7 +6780,7 @@ export interface operations {
                 cidr?: string;
                 /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port?: number;
-                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes */
                 proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
                 asset_group?: string;
@@ -6861,7 +6949,7 @@ export interface operations {
                 dst_ip?: string;
                 /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port?: number;
-                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes */
                 proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group */
                 asset_group?: string;
@@ -6943,7 +7031,7 @@ export interface operations {
                 dst_ip: string;
                 /** @description Required group key: exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port: number;
-                /** @description Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                /** @description Required group key: exact, case-sensitive transport protocol, e.g. TCP or UDP; empty for zero-tuple alerts; at most 64 UTF-8 bytes */
                 proto: string;
                 /** @description Page size, 1-100 (default 20) */
                 limit?: number;
@@ -7128,7 +7216,7 @@ export interface operations {
                 dst_ip?: string;
                 /** @description Exact destination port, 0-65535 (0 is the unset/missing port value) */
                 dst_port?: number;
-                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes */
+                /** @description Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes */
                 proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes) */
                 asset_group?: string;

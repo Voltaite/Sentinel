@@ -5959,3 +5959,160 @@ async fn behavior_settings_patch_validate_apply_and_need_restart() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn anomaly_settings_patch_validate_apply_and_need_restart() {
+    let test = test_app("anomaly-settings", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["anomaly_enabled"], true);
+    assert_eq!(body["anomaly_decode_enabled"], true);
+    assert_eq!(body["anomaly_stream_enabled"], true);
+    assert_eq!(body["anomaly_applayer_enabled"], true);
+    assert_eq!(body["anomaly_ignore_events"], serde_json::json!([]));
+    assert_eq!(body["anomaly_dedupe_window_secs"], 300);
+    assert_eq!(body["anomaly_max_alerts_per_minute"], 60);
+
+    let too_many: Vec<String> = (0..257).map(|index| format!("evt-{index}")).collect();
+    let too_long = "a".repeat(129);
+    for (payload, expected_field) in [
+        (
+            serde_json::json!({ "anomaly_dedupe_window_secs": 86401 }),
+            "anomaly_dedupe_window_secs",
+        ),
+        (
+            serde_json::json!({ "anomaly_max_alerts_per_minute": 100001 }),
+            "anomaly_max_alerts_per_minute",
+        ),
+        (
+            serde_json::json!({ "anomaly_ignore_events": [""] }),
+            "anomaly_ignore_events",
+        ),
+        (
+            serde_json::json!({ "anomaly_ignore_events": [too_long] }),
+            "anomaly_ignore_events",
+        ),
+        (
+            serde_json::json!({ "anomaly_ignore_events": ["bad\nname"] }),
+            "anomaly_ignore_events",
+        ),
+        (
+            serde_json::json!({ "anomaly_ignore_events": too_many }),
+            "anomaly_ignore_events",
+        ),
+    ] {
+        let response = admin_call(
+            &test,
+            &admin,
+            &csrf,
+            "PATCH",
+            "/api/v1/settings",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["field"], expected_field, "{body}");
+    }
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "anomaly_enabled": false,
+            "anomaly_decode_enabled": false,
+            "anomaly_stream_enabled": false,
+            "anomaly_applayer_enabled": false,
+            "anomaly_ignore_events": [" stream ", "applayer"],
+            "anomaly_dedupe_window_secs": 0,
+            "anomaly_max_alerts_per_minute": 5
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["anomaly_enabled"], false);
+    assert_eq!(body["anomaly_decode_enabled"], false);
+    assert_eq!(body["anomaly_stream_enabled"], false);
+    assert_eq!(body["anomaly_applayer_enabled"], false);
+    assert_eq!(
+        body["anomaly_ignore_events"],
+        serde_json::json!([" stream ", "applayer"])
+    );
+    assert_eq!(body["anomaly_dedupe_window_secs"], 0);
+    assert_eq!(body["anomaly_max_alerts_per_minute"], 5);
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let needs_restart = body["needs_restart"].as_array().unwrap();
+    for key in [
+        "anomaly.enabled",
+        "anomaly.decode_enabled",
+        "anomaly.stream_enabled",
+        "anomaly.applayer_enabled",
+        "anomaly.ignore_events",
+        "anomaly.dedupe_window_secs",
+        "anomaly.max_alerts_per_minute",
+    ] {
+        assert!(
+            needs_restart
+                .iter()
+                .any(|entry| entry.as_str() == Some(key)),
+            "{key} missing from {needs_restart:?}"
+        );
+    }
+    assert!(
+        !body["applied_runtime"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key.as_str().is_some_and(|key| key.starts_with("anomaly."))),
+        "{body}"
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let export_toml = body_json(response).await["config_toml"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(export_toml.contains("[anomaly]"), "{export_toml}");
+    assert!(
+        export_toml.contains("dedupe_window_secs = 0"),
+        "{export_toml}"
+    );
+    assert!(
+        export_toml.contains("max_alerts_per_minute = 5"),
+        "{export_toml}"
+    );
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": export_toml })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["anomaly_enabled"], false);
+    assert_eq!(
+        body["anomaly_ignore_events"],
+        serde_json::json!([" stream ", "applayer"])
+    );
+    assert_eq!(body["anomaly_dedupe_window_secs"], 0);
+    assert_eq!(body["anomaly_max_alerts_per_minute"], 5);
+}

@@ -158,6 +158,163 @@
   环境变量，按 CI 默认 skip），supply-chain 非默认阶段未运行。详见
   `docs/KNOWN_ISSUES.md` §4.11。
 
+### 协议异常告警接入（2026-12-25）
+
+**主要变化**
+
+- 新增协议异常告警：Suricata EVE `anomaly` 事件（`decode`/`stream`/`applayer`/
+  `unknown`）映射为 `alerts` 表中的 `event_type = "protocol_anomaly"`（界面
+  「协议异常」）、`rule_source = "protocol_anomaly"`（界面「协议异常检测」）、
+  `action = "allowed"` 的告警；不新增 ClickHouse 表或 SQLite 迁移，仍写入既有
+  `alerts` 表。`EventType` 枚举新增 `ProtocolAnomaly`（共 12 个枚举值含 `other`）；
+  `crates/sentinel-eve` 的 `Anomaly` 扩展字段 `type`/`event`/`layer`/`app_proto`/
+  `code`/`description`，兼容旧版大写事件名与 Suricata 8 点分小写名；新增
+  `fixtures/eve/anomaly-suricata8.jsonl`。
+- 签名与严重级别：固定 SID 区间 `9200001..=9200099`（行为检测为
+  `9100001..=9100011`），87 条已知事件中文映射 + 4 个兜底 SID
+  `9200091..=9200094`（解码/流/应用层/未知）；签名 `协议异常：<中文短语>`，未知
+  事件按类型生成 `协议异常：解码未归类事件（…）`/`协议异常：流未归类事件（…）`/
+  `协议异常：应用层解析异常（…）`（`parser`/`proto_parser`）/`协议异常：应用层
+  未归类事件（…）`/`协议异常：未知异常事件（…）`（事件名清洗并截断 80 字符），
+  只有 `code` 时为 `协议异常：未知异常代码 <code>`；`category` 为
+  `协议异常（解码层/流层/应用层/未知层）`，`tags = ["协议异常", 解码/流/应用层/未知]`，
+  `raw` 保留原始 EVE 整行；`signature_zh` 内置区间回退（不写 SQLite 种子）；severity
+  只用 3（中）或 4（低）：解码/流=3，应用层 `parser`/`proto_parser`=3，
+  `proto_detect`/其它/未知=4，已知表协议识别类事件为 4；1/2 保留给高危。缺省五元组
+  的包级异常保存为 `flow_id=0`、全零地址、端口 0、空协议；界面把未指定地址统一
+  显示为「—」（不再显示 `::`/`:::0`，单侧未指定只在该侧显示「—」，两侧均未指定
+  时端点整体单个「—」），协议为空显示「—」，Geo 对未指定地址显示「—」/无可用
+  地理信息且不渲染 IP 画像链接。`/related` 对未指定地址跳过对应侧 `same_src`/
+  `same_dst`，空 `proto` 或两侧均未指定跳过 `same_five_tuple`，零元组异常不会互相
+  串联；真实 IP 的 `flow_id=0` 行为告警仍可同源/同目的关联。空 `proto` 的零元组分组支持
+  `/groups/events` 展开、分页游标与 `/groups/state` 整组处置（前端显式携带
+  `proto=`）。
+- 配置与设置页：新增 `[anomaly]` 7 项——`enabled`、`decode_enabled`、
+  `stream_enabled`、`applayer_enabled`（默认 true）、`ignore_events`（默认 `[]`，
+  逗号/空格分隔，最多 256 项、单项 ≤128 字符，大小写不敏感匹配原始/归一化事件名）、
+  `dedupe_window_secs`（默认 300，0..86400，0 关闭）、`max_alerts_per_minute`
+  （默认 60，0..100000，0 不限）；全部需重启生效（`needs_restart`，不热更新）。
+  设置页新增「协议异常」分组（7 字段，均带重启提示），设置 API 新增
+  `anomaly_*` 7 字段，`config/sentinel.example.toml` 已带注释示例。
+- 实时链路与降噪：consumer 对 `Event::Anomaly` 经纯 Rust `AnomalyGate`（位于
+  accept 循环外，重连保留状态）顺序过滤：总开关 → 类型开关（未知类型不受三开关
+  过滤）→ `ignore_events` → 固定窗口去重（默认 300s；key 优先 `flow_id`，否则
+  五元组，否则事件身份；内存上限 50,000 条，过期清理+最旧淘汰，重启清空）→ 60 秒
+  固定窗口限速（默认 60 条/分钟，0 不限；被限速事件不写去重表）。通过后
+  `enrich_pair` 富化资产/GeoIP（`rule_source` 强制 `protocol_anomaly`）→
+  `ingest::map_event_with` 映射为 `TableRow::Alert` → `try_send`（队列满丢弃并计数，
+  不阻塞规则告警）；被过滤/去重/限速/丢弃不合并计数。`alert_id` 由事件身份哈希 +
+  `sensor_id` + 签名 ID + 原始时间戳生成，重放时间平移稳定。
+- Telemetry/API：`GET /api/v1/sensor` 的 `ingest` 块新增 5 个计数
+  `anomaly_alerts_total`、`anomaly_filtered_total`、`anomaly_deduped_total`、
+  `anomaly_rate_limited_total`、`anomaly_pressure_dropped_total`；`alerts_total`
+  也计入协议异常告警（含压力丢弃）。
+- Replay：`sentinel pcap replay`（EVE/Suricata 模式）把 anomaly 事件写入 `alerts`，
+  不套实时 gate/过滤/去重/限速，保留全部输入 anomaly；`--mode suricata` 使用的
+  内嵌配置 `crates/sentinel/assets/replay.yaml` 也显式开启 `anomaly` 的 `decode`/
+  `stream`/`applayer` 三类（与在线模板一致）。摘要行新增 `anomaly=<n>`，
+  `skipped` 仅统计 `stats` + `unknown`（`alerts=` 仍只计 `alert` 事件）；
+  `scripts/replay-smoke.sh` 增加 `fixtures/eve/anomaly.jsonl` 与
+  `fixtures/eve/anomaly-suricata8.jsonl` 的 dry-run 断言；`scripts/ci.sh`
+  ClickHouse 阶段纳入 `protocol_anomaly` ignored 集成测试。
+- 前端：告警列表事件类型新增「协议异常」，来源徽标新增「协议异常检测」（中性
+  文案、不显示上游品牌），`event_type` 筛选 datalist 自动包含新类型；新增未指定
+  地址 helper 与端点格式化（`::`/`0.0.0.0`/`::ffff:0.0.0.0`/全零 IPv6/空串统一
+  显示「—」，两侧均未指定时端点整体单个「—」），用于分组行、原始告警行与抽屉；
+  `AlertDrawer` 对 `rule_source=protocol_anomaly` 自动加载 `/raw`（`needsRawEvidence`
+  共享判断），在「基本信息」与「地理信息」之间展示「协议异常证据」区块：异常
+  类型缺失显示「未知」、事件标识缺失显示「—」、触发层级/应用协议/错误码/描述
+  缺失时省略；层级/事件标识/应用协议/描述超过 256 字符截断并追加「…」（错误码
+  不截断，完整内容在原始告警记录查看）；清洗控制/双向控制字符与品牌变体；无数据
+  空态、失败可重试，原始告警记录仍可查看并含 `anomaly` 字段。设置页 7 字段与
+  忽略列表索引键（如 `anomaly.ignore_events[0]`）中文标签/校验错误中文化补齐；
+  协议异常空 `proto` 组键的展开、分页与组处置请求显式保留 `proto=`。
+- Suricata 配置：`deploy/suricata/suricata-af-packet.yaml.tmpl` 与
+  `suricata-af-xdp.yaml.tmpl` 把 `- anomaly` 改为显式 `enabled: yes` + `types:
+  decode/stream/applayer: yes`（Suricata 8 默认只在 `applayer` 开启 anomaly，裸
+  `- anomaly` 不输出 decode/stream）；`deploy/suricata/README.md` 同步说明；本切片
+  未改生产主机配置，部署会话按模板/`sentinel capture render` 同步并用
+  `suricata --dump-config` 核对。
+- 文档：同步 `docs/USER.md`（§2.1/§2.3/§7）、`docs/ADMIN.md`（§2.1/§2.2 与新增
+  §2.11）、`docs/ARCHITECTURE.md`（§3.1/§3.2/§3.4/§3.5/§3.6/§3.7/§4.1/§6）、
+  `docs/KNOWN_ISSUES.md`（新增 §4.14 与色板说明）、`CONTEXT.md` 本切片记录、
+  `web/README.md`。
+
+**涉及模块**
+
+- 后端：`crates/sentinel/src/anomaly.rs`（新增，映射/签名表/`AnomalyGate`/纯函数
+  单测）、`crates/sentinel/src/consumer.rs`、`crates/sentinel/src/ingest.rs`、
+  `crates/sentinel/src/labels.rs`、`crates/sentinel/src/config.rs`、
+  `crates/sentinel/src/settings.rs`、`crates/sentinel/src/telemetry.rs`、
+  `crates/sentinel/src/replay.rs`、`crates/sentinel/assets/replay.yaml`、
+  `crates/sentinel/src/enrich/mod.rs`、`crates/sentinel/src/api/{alerts,alert_groups,
+  settings,system}.rs`、`crates/sentinel/src/lib.rs`。
+- EVE 解析：`crates/sentinel-eve/src/model.rs`、`crates/sentinel-eve/src/classify.rs`
+  （`EventType::ProtocolAnomaly`）、`crates/sentinel-eve/tests/fixtures.rs`。
+- 配置/部署/脚本：`config/sentinel.example.toml`、
+  `deploy/suricata/{suricata-af-packet,suricata-af-xdp}.yaml.tmpl`、
+  `deploy/suricata/README.md`、`scripts/ci.sh`、`scripts/replay-smoke.sh`、
+  `fixtures/eve/anomaly-suricata8.jsonl`。
+- 前端：`web/src/lib/alerts/anomaly.ts`（新增解析/截断/去品牌/证据加载判断）、
+  `web/src/lib/alerts/{format,group}.ts`（未指定地址 helper/端点格式化/空 proto
+  组键）、`web/src/lib/api/client.ts`（保留显式空 `proto`）、
+  `web/src/lib/rules/format.ts`、`web/src/lib/components/alerts/AlertDrawer.svelte`、
+  `web/src/routes/alerts/+page.svelte`、`web/src/lib/settings/{model,labels}.ts`、
+  `web/src/lib/components/settings/SettingsForm.svelte`。
+- 测试：`crates/sentinel/tests/protocol_anomaly.rs`（新增）、
+  `crates/sentinel/tests/{alert_groups,api_surface,settings_management}.rs`、
+  `sentinel` 单元测试（config/settings/telemetry/anomaly/consumer/ingest/labels/
+  replay）、`crates/sentinel-eve/tests/fixtures.rs`、
+  `web/src/lib/alerts/anomaly.test.ts`（新增）、
+  `web/src/lib/components/alerts/anomaly-evidence.test.ts`（新增）、
+  前端 `format/group/requests/api/settings/rules/pending/behavior-evidence`
+  相关单测与 `web/e2e/specs/protocol-anomaly.spec.ts`（新增），以及
+  `no-upstream-names.spec.ts`/`settings-form-layout.spec.ts` 的协议异常分组覆盖。
+
+**测试与门禁**
+
+- 新增/更新的测试：Rust 单元测试（`anomaly.rs` 映射/归一化/severity/`alert_id`
+  稳定性/字段上限截断/清洗/ignore 预计算/`AnomalyGate` 各开关/去重/限速/上限淘汰、
+  `config` 校验与默认值、`settings` patch/校验/`needs_restart`、`telemetry` 计数、
+  `consumer` 队列满压力丢弃、`ingest` 映射、`labels` 中文回退、`replay` 摘要与
+  dry-run 统计）、`crates/sentinel-eve/tests/fixtures.rs` 新旧 fixture 解析、集成
+  测试 `tests/protocol_anomaly.rs`（fixture 映射/回归/事件类型与标签；ignored
+  端到端覆盖 ClickHouse 写入/列表/详情/`/raw`/组查询）、`tests/alert_groups.rs`
+  （空 `proto` 组键校验/游标/组处置）、`tests/api_surface.rs`（settings 7 字段
+  契约）、`tests/settings_management.rs`（anomaly patch/校验/apply
+  `needs_restart`/导出导入）；前端 `anomaly.test.ts`（含 256 字符截断不截断错误码）、
+  `anomaly-evidence.test.ts`、`format/group/requests/rules/format/api/settings/
+  pending/behavior-evidence` 相关单测、`web/e2e/specs/protocol-anomaly.spec.ts`
+  （组列表类型/来源/级别、事件类型筛选与 datalist、抽屉证据区及原始记录、无五元组
+  占位与稀疏证据、设置页 7 字段与重启提示、去痕扫描）；`no-upstream-names.spec.ts`
+  与 `settings-form-layout.spec.ts` 增加协议异常分组覆盖。
+- 门禁项与最终结果（rebase 到 `origin/main` `b57eb89`（含未知威胁基线 #46）后，隔离 ClickHouse、flock 串行；命令 `SENTINEL_TEST_CLICKHOUSE=1 SENTINEL_TEST_CLICKHOUSE_PASSWORD=... CARGO_BUILD_JOBS=2 bash scripts/ci.sh rust web openapi replay clickhouse e2e embed`，`[ci] all requested stages passed`）：
+  - rust：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 40 suites，**1031 passed / 0 failed / 42 ignored**（sentinel lib 753 tests）。
+  - web：eslint 通过、`svelte-kit sync` 通过、svelte-check 0 errors / 0 warnings；Vitest **89 个测试文件 / 1108 passed**。
+  - openapi：`[openapi] contract up to date`（`docs/openapi.json` 与 `web/src/lib/api/schema.ts` 已按 rebase 后契约重新生成）。
+  - replay：`[replay-smoke] OK alerts=4 errors=3 anomaly=2 anomaly8=3`（4 个 dry-run fixture 断言）。
+  - clickhouse（隔离 `sentinel_*` 库）：`clickhouse_migrate` 7 passed、`overview` 1 passed、`watchlist_clickhouse` 3 passed、`protocol_anomaly` 1 passed；另有 `alert_groups --ignored` 3 passed、`alerts_filters --ignored` 4 passed。
+  - e2e：Playwright **30 spec 文件 / 145 passed**（约 5.5 分钟，含基线 #46 spec 与 `protocol-anomaly.spec.ts`；0 failed；测试 serve/隔离库/目录已清理）。
+  - embed：WebUI 构建 + `cargo build --release -p sentinel`（release 编译约 3m18s）+ 嵌入资源校验通过。
+- 门禁期间测试基础设施修复（诚实说明）：① 既有 `clickhouse_migrate::a_cancelled_migration_releases_the_lock` 在共享机高负载（与其他会话排队）下两次触发 15s 重试上限 flake，按该用例 2s 宽限 + 最多 10s 重试窗口的现实把等待上限放宽到 30s，取消后锁最终释放的断言保留，之后全量通过；② `alerts_filters --ignored` 既有用例对详情/关联的 `triage_status` 断言与现有 API 契约不一致（详情会带 `triage_status`、列表才有 `alert_count`），按现有契约改为断言 acknowledged/非空 triage 状态并保留 `alert_count` 断言，4 passed。
+- rebase 保留 main #46 未知威胁基线记录/计数（行为检测 27 项设置、11 个签名等）与本分支协议异常记录/计数；行为检测 SID 区间按当前代码 `9100001..=9100011`。
+
+**已知限制**
+
+- 无五元组的 decode/stream 包级异常按 `flow_id=0`、全零地址、端口 0、空协议保存
+  （界面地址/协议显示「—」、不显示 `::`/`:::0`、不渲染 IP 画像链接），不进入同流
+  关联/时间线/PCAP 取证，零元组不通过同源/同目标/同五元组关联互相串联（真实 IP 的
+  `flow_id=0` 行为告警仍可同源/同目的关联）；仍参与列表、事件类型/严重级别筛选、
+  空 `proto` 分组展开/分页/整组处置、导出与抑制；API 筛选字段仍接受 `::`/
+  `0.0.0.0`/端口 0，界面通常无需使用。证据文本超过 256 字符截断加「…」（完整内容
+  在原始记录）。去重/限速状态仅在进程内存、重启清空、多实例不共享，固定窗口非
+  滑动；被过滤/去重/限速/队列满丢弃不合并计数；replay 不受 `[anomaly]` 开关/去重/
+  限速约束；未知事件名只能中文前缀 + 原始事件名兜底，映射表需随 Suricata 版本
+  维护；默认上限最坏 86,400 条/天（体积为估算，调优手段见文档）；协议异常不经过
+  规则分类映射，`protocol_anomaly` 在图表色板走 hash 回退色；生产主机 Suricata
+  配置本切片未同步，需部署会话按模板重新渲染（否则只有 applayer 异常）。详见
+  `docs/KNOWN_ISSUES.md` §4.14。
+
 ### 追踪清单（2026-12-24）
 
 **主要变化**
