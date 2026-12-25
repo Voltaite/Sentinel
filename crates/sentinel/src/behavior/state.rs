@@ -9,6 +9,10 @@ use sqlx::SqlitePool;
 pub const COOLDOWN_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 /// Seen-key state older than this is removed during cleanup (180 days).
 pub const SEEN_RETENTION_SECS: i64 = 180 * 24 * 60 * 60;
+/// Sentinel key written together with host/service baseline seeds so an empty
+/// baseline still marks the `(sensor_id, kind)` as initialized. Never pruned
+/// by cleanup.
+pub const BASELINE_MARKER_KEY: &str = "__baseline__";
 
 fn bounded_key(key: &str) -> String {
     super::models::truncate_chars(key, super::models::MAX_STATE_KEY_CHARS)
@@ -268,8 +272,9 @@ pub async fn cleanup(pool: &SqlitePool, now_secs: i64) -> Result<(u64, u64)> {
         .await
         .context("failed to prune behavior cooldowns")?
         .rows_affected();
-    let seen = sqlx::query("DELETE FROM behavior_seen WHERE last_seen_at < ?")
+    let seen = sqlx::query("DELETE FROM behavior_seen WHERE last_seen_at < ? AND seen_key != ?")
         .bind(seen_cutoff)
+        .bind(BASELINE_MARKER_KEY)
         .execute(pool)
         .await
         .context("failed to prune behavior seen state")?
@@ -398,6 +403,42 @@ mod tests {
         let (cooldowns, seen) = cleanup(&pool, 200 + SEEN_RETENTION_SECS + 1).await.unwrap();
         assert_eq!(cooldowns, 1);
         assert_eq!(seen, 1);
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_baseline_marker_and_marker_initializes_kind() {
+        let pool = migrated_pool().await;
+        assert!(!has_seen_kind(&pool, "s", "host").await.unwrap());
+        // An empty baseline seeds only the marker and must still initialize
+        // the kind.
+        seed_seen_baseline(
+            &pool,
+            "s",
+            "host",
+            &[(BASELINE_MARKER_KEY.to_owned(), 10, 0)],
+        )
+        .await
+        .unwrap();
+        assert!(has_seen_kind(&pool, "s", "host").await.unwrap());
+        assert!(
+            load_seen_keys(&pool, "s", "host")
+                .await
+                .unwrap()
+                .contains(BASELINE_MARKER_KEY)
+        );
+
+        upsert_seen(&pool, "s", "host", "10.0.0.1", 10, 10, 1)
+            .await
+            .unwrap();
+        let (_cooldowns, seen) = cleanup(&pool, 10 + SEEN_RETENTION_SECS + 1).await.unwrap();
+        assert_eq!(seen, 1, "only the ordinary seen row is pruned");
+        let keys = load_seen_keys(&pool, "s", "host").await.unwrap();
+        assert!(!keys.contains("10.0.0.1"));
+        assert!(
+            keys.contains(BASELINE_MARKER_KEY),
+            "baseline marker must survive cleanup"
+        );
+        assert!(has_seen_kind(&pool, "s", "host").await.unwrap());
     }
 
     #[tokio::test]

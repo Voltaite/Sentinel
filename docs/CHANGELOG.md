@@ -2,6 +2,90 @@
 
 ## 未发布
 
+### 行为检测：内网新主机/新服务发现误报修复（2026-12-25）
+
+**背景**
+
+内网发现模型 `new_host`/`new_service` 每轮回看 1 小时窗口内直接聚合内网端点与服务，
+未过滤周期基础流量、客户端临时端口、自环、回环/IPv6 链路本地与外部 DNS 回程，
+造成网关高位端口、ULA DNS、自环流、单条 DNS 流与外部回程到临时端口等误报。
+
+**主要变化**
+
+- 发现查询在聚合/LIMIT 前应用排除（`discovery_flow_exclusion_sql`）：复用 #41 周期
+  基础流量排除（unspecified/链路本地/多播/广播、标准周期基础服务端口、ICMP/ICMPv6
+  族、`app_proto=dns`）并追加回环（`127/8`、`::1`，含 IPv4-mapped）、自环
+  （canonical 后源等于目的，SQL 用 `flows.src_ip != flows.dest_ip`）、临时目的端口
+  （`>= 32768`，`DISCOVERY_EPHEMERAL_PORT_MIN = 32768`）与双侧回环；服务端口须
+  `0 < port < 32768` 且非周期服务端口。`new_service` Rust 入口用共享谓词
+  `is_discovery_flow_allowed` 复核流级端口/协议/`app_proto`/自环与 64 字节字段上限；
+  `new_host` 聚合观测在 Rust 侧只复核内网、地址排除与最小流量阈值。
+- 基线与阈值：首次基线轮把窗口内所有有效内网主机与服务写入 seen（含仅 1–2 条有效
+  流的新主机，不告警），并写入内部标记 `__baseline__`；空基线也持久化该标记且
+  `cleanup` 不清除，避免 `has_seen_kind` 永假导致后续每轮重复播种。基线建立后，
+  未见过的内网主机须在**同一回看窗口**内达到 3 条有效流
+  （`DISCOVERY_MIN_HOST_FLOWS = 3`）才告警；1–2 条流只在当轮跳过且不写 seen，
+  同一回看窗口内后续达阈值仍会告警，跨窗口不累计；基线轮已写入的 1–2 条流主机
+  之后达到阈值也不再告警（已见）。
+- 服务键与协议合并：`ServiceObservation` 新增 `app_proto`；服务 seen/dedup 键由
+  `ip|port|proto` 改为 `ip|port`，同 `(canonical dest_ip, dest_port)` 的 TCP/UDP
+  等多行观测合并为一条（`observed_flows` 求和、`first_ts` 取最小、客户端取最早
+  观测且并列按规范地址字符串字典序、`proto`/`app_proto` 取流量最大观测且并列依次
+  按归一化协议、原始协议、`app_proto` 字典序，结果与输入顺序无关）；每轮用
+  `normalize_service_seen_keys` 一次性把旧 `ip|port|proto` 键归一化为 `ip|port`
+  基键后做集合查询（`10.0.0.1|80` 不会误匹配 `10.0.0.1|8080|TCP`），旧键不会导致
+  已见服务重新告警，命中旧键时补写新基键 seen 行。
+- 查询：`queries.rs` 新增回环谓词与发现排除 SQL，`fetch_host_part` 与
+  `fetch_service_observations` 在聚合/LIMIT 前应用，主机查询补 `length(proto) <= 64`，
+  服务查询 `SELECT` 增加 `argMin(flows.app_proto, ts)`；beacon/mining/new_asn/exfil/
+  scan 查询不变。
+- 配置与契约：不新增或修改任何 settings（`[behavior]` 仍 27 项）、`docs/openapi.json`
+  与 `web/src/lib/api/schema.ts` 无变化；不新增迁移/表。
+- 涉及模块：`crates/sentinel/src/behavior/{models,queries,mod,state}.rs`、
+  `crates/sentinel/tests/behavior_detection.rs`、`docs/{CHANGELOG,ADMIN,USER,ARCHITECTURE,
+  KNOWN_ISSUES}.md`、`CONTEXT.md`、`web/README.md`。
+
+**测试与门禁**
+
+- 单测：`cargo test -p sentinel --lib behavior` **58 passed**（新增模型单测 4、
+  发现 SQL 断言 1、`state.rs` 基线标记清理测试 1；覆盖地址/端口/流程排除、协议
+  合并与顺序无关、新主机阈值与特例地址、服务噪声过滤/旧 seen 键兼容/前缀不误匹配/
+  映射地址归一、基线标记清理后保留）。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`
+  通过；`cargo test --workspace` **1025 passed / 0 failed / 45 ignored**（按 34 个
+  测试二进制 + 2 个 doc-tests 共 36 个 `test result` 行汇总；与历史文档记录的
+  1031/42 差异原因未查，以本次实测为准）。
+- 真实 ClickHouse：`SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test
+  behavior_detection -- --ignored --test-threads=1` **11 passed / 0 failed**（新增
+  `discovery_excludes_infrastructure_ephemeral_and_self_loop_traffic`、
+  `discovery_detects_real_new_hosts_and_services_once_with_merged_protocols_and_legacy_keys`
+  与 `discovery_empty_seed_marks_baseline_and_host_threshold_uses_current_window`；
+  覆盖六类噪声形态、映射自环、链路本地/DHCPv6/ICMP、真实新主机/新服务只报一次、
+  TCP+UDP 合并、旧 seen 键兼容、空基线标记与同窗口阈值）。
+- 最终全量门禁（2026-12-25，20.99，flock 串行，`CARGO_BUILD_JOBS=2`，
+  `SENTINEL_TEST_CLICKHOUSE=1 ... bash scripts/ci.sh rust web openapi replay
+  clickhouse e2e geoip embed` 后在同一把锁内跑
+  `cargo test -p sentinel --test behavior_detection -- --ignored --test-threads=1`，
+  退出码 0，`[ci] all requested stages passed`）：rust fmt/clippy 通过、
+  `cargo test --workspace` **1025 passed / 0 failed / 45 ignored**；web
+  `pnpm install --frozen-lockfile`/eslint/`svelte-kit sync`/`svelte-check`
+  （0 errors / 0 warnings）通过、Vitest **89 个测试文件 / 1108 个用例**全部通过；
+  openapi `contract up to date`；replay `[replay-smoke] OK alerts=4 errors=3
+  anomaly=2 anomaly8=3`；clickhouse `clickhouse_migrate` **7 passed**、`overview`
+  **1 passed**、`watchlist_clickhouse` **3 passed**、`protocol_anomaly` **1 passed**；
+  e2e **30 个 spec 文件 / 145 passed**（约 5.0 分钟，0 failed）；geoip 阶段按 CI
+  默认 skip（未提供 mmdb 环境变量）；embed WebUI 构建、release 构建（约 3m25s）与
+  嵌入校验通过；`behavior_detection --ignored --test-threads=1` **11 passed /
+  0 failed**。
+
+**已知限制**
+
+- 运行在 `32768` 及以上高位端口的真实新服务不告警；同一回看窗口内只有 1–2 条有效
+  流的新主机不告警（跨窗口不累计）；基线轮已写入的 1–2 条流主机之后达到阈值也
+  不告警；回环、链路本地、组播/广播与自环流量不作为发现依据。
+- 旧 `ip|port|proto` seen 行保留到 180 天清理周期，仅在判断时归一化兼容；命中旧
+  键时会补写新的 `ip|port` seen 行。
+
 ### 未知威胁基线检测（2026-12-25）
 
 **主要变化**

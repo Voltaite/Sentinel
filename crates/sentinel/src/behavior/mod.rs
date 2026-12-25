@@ -689,7 +689,7 @@ async fn evaluate_hosts(
             .await?;
     let observations = models::merge_host_observations(&parts);
     if !state::has_seen_kind(sqlite, sensor_id, "host").await? {
-        let entries: PendingSeen = observations
+        let mut entries: PendingSeen = observations
             .iter()
             .map(|obs| {
                 (
@@ -700,6 +700,7 @@ async fn evaluate_hosts(
             })
             .collect();
         let count = entries.len();
+        entries.push((state::BASELINE_MARKER_KEY.to_owned(), now_secs, 0));
         state::seed_seen_baseline(sqlite, sensor_id, "host", &entries).await?;
         return Ok((Vec::new(), Vec::new(), count));
     }
@@ -735,12 +736,9 @@ async fn evaluate_services(
     let observations =
         queries::fetch_service_observations(store, sensor_id, window_start, window_end, config)
             .await?;
-    let observations: Vec<_> = observations
-        .into_iter()
-        .filter(|obs| models::is_internal_ip(obs.dest_ip))
-        .collect();
+    let observations = models::merge_service_observations(&observations);
     if !state::has_seen_kind(sqlite, sensor_id, "service").await? {
-        let entries: PendingSeen = observations
+        let mut entries: PendingSeen = observations
             .iter()
             .map(|obs| {
                 (
@@ -751,10 +749,12 @@ async fn evaluate_services(
             })
             .collect();
         let count = entries.len();
+        entries.push((state::BASELINE_MARKER_KEY.to_owned(), now_secs, 0));
         state::seed_seen_baseline(sqlite, sensor_id, "service", &entries).await?;
         return Ok((Vec::new(), Vec::new(), count));
     }
-    let existing = state::load_seen_keys(sqlite, sensor_id, "service").await?;
+    let existing_raw = state::load_seen_keys(sqlite, sensor_id, "service").await?;
+    let existing = models::normalize_service_seen_keys(&existing_raw);
     let findings = models::new_service_findings(&observations, &existing, window_start, window_end);
     let mut pending = Vec::new();
     for obs in &observations {

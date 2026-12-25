@@ -17,7 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sentinel::behavior::{
     SIG_BEACON, SIG_DNS_TUNNEL, SIG_EXFIL, SIG_MINING, SIG_NEW_ASN, SIG_NEW_DOMAIN,
-    SIG_NEW_FINGERPRINT, SIG_NEW_HOST, SIG_SCAN, SIG_SELF_SIGNED, models, queries, run_round,
+    SIG_NEW_FINGERPRINT, SIG_NEW_HOST, SIG_NEW_SERVICE, SIG_SCAN, SIG_SELF_SIGNED, models, queries,
+    run_round,
 };
 use sentinel::config::{ClickHouseConfig, Config, GeoIpConfig};
 use sentinel::enrich::Enricher;
@@ -740,7 +741,8 @@ async fn cooldown_baseline_new_keys_and_max_alerts_work() {
     assert_eq!(outcome.baseline_hosts, 3, "10.1.0.10, 10.1.0.20, 10.2.0.1");
     assert_eq!(outcome.baseline_services, 1);
     let host_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'host'",
+        "SELECT count(*) FROM behavior_seen \
+         WHERE sensor_id = ? AND kind = 'host' AND seen_key != '__baseline__'",
     )
     .bind(SENSOR)
     .fetch_one(sqlite.pool())
@@ -767,19 +769,20 @@ async fn cooldown_baseline_new_keys_and_max_alerts_work() {
     assert_eq!(alerts[0].ts, later);
 
     // Round 4: a new internal host only talking to the already-seen service
-    // produces exactly one new-host alert after the baseline.
-    insert_flows(
-        &store,
-        &[flow_row(
-            later - ChronoDuration::seconds(10),
+    // produces exactly one new-host alert after the baseline (three valid
+    // flows meet the new-host minimum).
+    let mut round4 = Vec::new();
+    for offset in 0..3 {
+        round4.push(flow_row(
+            later - ChronoDuration::seconds(10 + offset),
             "10.1.0.30",
             "10.1.0.20",
             445,
             "TCP",
             500,
-        )],
-    )
-    .await;
+        ));
+    }
+    insert_flows(&store, &round4).await;
     let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, later)
         .await
         .unwrap();
@@ -791,7 +794,7 @@ async fn cooldown_baseline_new_keys_and_max_alerts_work() {
     assert_eq!(raw["behavior"]["model"], "new_host");
     assert_eq!(raw["behavior"]["model_name"], "内网新主机");
     assert_eq!(raw["behavior"]["evidence"]["host"], "10.1.0.30");
-    assert_eq!(raw["behavior"]["evidence"]["observed_flows"], 1);
+    assert_eq!(raw["behavior"]["evidence"]["observed_flows"], 3);
     assert_eq!(alerts[0].proto, "ip");
     assert!(!alerts[0].proto.trim().is_empty());
     assert_eq!(outcome.emitted, 1);
@@ -806,39 +809,31 @@ async fn cooldown_baseline_new_keys_and_max_alerts_work() {
     assert_eq!(seen_new, 1);
     let service_observed: i64 = sqlx::query_scalar(
         "SELECT observed_count FROM behavior_seen \
-         WHERE sensor_id = ? AND kind = 'service' AND seen_key = '10.1.0.20|445|TCP'",
+         WHERE sensor_id = ? AND kind = 'service' AND seen_key = '10.1.0.20|445'",
     )
     .bind(SENSOR)
     .fetch_one(sqlite.pool())
     .await
     .unwrap();
-    assert_eq!(service_observed, 2);
+    assert_eq!(service_observed, 4, "1 baseline + 3 new flows");
 
     // Round 5: max_alerts_per_run = 1 with two unseen hosts emits one and
     // defers the other without recording its seen key.
     behavior.max_alerts_per_run = 1;
-    insert_flows(
-        &store,
-        &[
-            flow_row(
-                later - ChronoDuration::seconds(8),
-                "10.1.0.50",
+    let mut round5 = Vec::new();
+    for host in ["10.1.0.50", "10.1.0.51"] {
+        for offset in 0..3 {
+            round5.push(flow_row(
+                later - ChronoDuration::seconds(8 + offset),
+                host,
                 "10.1.0.20",
                 445,
                 "TCP",
                 500,
-            ),
-            flow_row(
-                later - ChronoDuration::seconds(7),
-                "10.1.0.51",
-                "10.1.0.20",
-                445,
-                "TCP",
-                500,
-            ),
-        ],
-    )
-    .await;
+            ));
+        }
+    }
+    insert_flows(&store, &round5).await;
     let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, later)
         .await
         .unwrap();
@@ -894,8 +889,9 @@ async fn internal_discovery_prefilters_before_limit_and_bounds_fields() {
     let end = now + ChronoDuration::seconds(1);
 
     // More than DISCOVERY_ROW_LIMIT (2000) external sources/destinations plus
-    // two internal hosts and one internal service. The SQL internal-address
-    // filter must run before LIMIT so the internal rows are not pushed out.
+    // a few internal hosts/services and discovery-excluded rows (link-local,
+    // overlong proto). The SQL filters must run before LIMIT so eligible
+    // internal rows are not pushed out and excluded rows never aggregate.
     let mut flows = Vec::with_capacity(2002);
     for index in 0..2001u32 {
         let src = format!("198.51.{}.{}", index / 256, index % 256);
@@ -903,7 +899,8 @@ async fn internal_discovery_prefilters_before_limit_and_bounds_fields() {
         flows.push(flow_row(ts, &src, &dest, 80, "TCP", 100));
     }
     flows.push(flow_row(ts, "10.9.0.1", "10.9.0.2", 445, "TCP", 500));
-    flows.push(flow_row(ts, "fd12::1", "fe80::1", 8443, "TCP", 500));
+    flows.push(flow_row(ts, "fd12::1", "fd12::2", 8443, "TCP", 500));
+    flows.push(flow_row(ts, "10.9.0.2", "fe80::1", 443, "TCP", 500));
     flows.push(flow_row(ts, "fec0::1", "2001:db8::1", 80, "TCP", 100));
     let long_proto = "TCP".repeat(200);
     flows.push(flow_row(ts, "10.9.0.1", "10.9.9.9", 9999, &long_proto, 500));
@@ -920,9 +917,14 @@ async fn internal_discovery_prefilters_before_limit_and_bounds_fields() {
     assert!(host_set.contains("10.9.0.1"), "{hosts:?}");
     assert!(host_set.contains("10.9.0.2"), "{hosts:?}");
     assert!(host_set.contains("fd12::1"), "{hosts:?}");
-    assert!(host_set.contains("fe80::1"), "{hosts:?}");
+    assert!(host_set.contains("fd12::2"), "{hosts:?}");
+    assert!(!host_set.contains("fe80::1"), "{hosts:?}");
     assert!(!host_set.contains("fec0::1"), "{hosts:?}");
     assert!(!host_set.contains("2001:db8::1"), "{hosts:?}");
+    assert!(
+        !host_set.contains("10.9.9.9"),
+        "overlong proto rows must be filtered before host aggregation: {hosts:?}"
+    );
 
     let services = queries::fetch_service_observations(&store, SENSOR, start, end, &config)
         .await
@@ -937,14 +939,14 @@ async fn internal_discovery_prefilters_before_limit_and_bounds_fields() {
     assert!(
         services
             .iter()
-            .any(|obs| obs.dest_ip.to_string() == "fe80::1" && obs.dest_port == 8443),
+            .any(|obs| obs.dest_ip.to_string() == "fd12::2" && obs.dest_port == 8443),
         "{services:?}"
     );
     assert!(
-        services
-            .iter()
-            .all(|obs| obs.dest_ip.to_string() != "10.9.9.9"),
-        "overlong proto rows must be filtered before aggregation: {services:?}"
+        services.iter().all(
+            |obs| obs.dest_ip.to_string() != "fe80::1" && obs.dest_ip.to_string() != "10.9.9.9"
+        ),
+        "excluded link-local and overlong proto rows must be filtered before aggregation: {services:?}"
     );
 
     // Overlong DNS/TLS/HTTP strings are filtered out at query time.
@@ -1106,6 +1108,549 @@ async fn internal_discovery_prefilters_before_limit_and_bounds_fields() {
         }),
         "all-huge answers must fall back to the DNS server without pulling unbounded data: {domains:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn discovery_excludes_infrastructure_ephemeral_and_self_loop_traffic() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        scan_min_ports: 65_535,
+        scan_min_hosts: 100_000,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let ula_client = "fd00:1234:5678::10";
+    let ula_server = "fd00:1234:5678::1";
+    let ts = now - ChronoDuration::seconds(60);
+    insert_flows(
+        &store,
+        &[
+            flow_row(ts, "172.16.0.99", "172.16.0.1", 445, "TCP", 500),
+            flow_row(ts, ula_client, ula_server, 8443, "TCP", 500),
+        ],
+    )
+    .await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(
+        drain_alerts(&mut rx).is_empty(),
+        "seed round must not alert"
+    );
+    assert_eq!(outcome.baseline_hosts, 4, "{outcome:?}");
+    assert_eq!(outcome.baseline_services, 2, "{outcome:?}");
+
+    // Production false-positive shapes and other infrastructure/transient
+    // traffic, repeated enough to cross the new-host flow threshold if the
+    // filters were missing.
+    let noise_ts = now - ChronoDuration::seconds(30);
+    let mut noise = Vec::new();
+    noise.push(flow_row(
+        noise_ts,
+        "172.16.0.99",
+        "172.16.0.1",
+        40000,
+        "TCP",
+        500,
+    ));
+    for offset in 0..3 {
+        let ts = noise_ts - ChronoDuration::seconds(offset);
+        let mut dns_flow = flow_row(ts, ula_client, ula_server, 53, "UDP", 200);
+        dns_flow.app_proto = "dns".to_owned();
+        noise.push(dns_flow);
+        // Sample 3: ULA self loop.
+        noise.push(flow_row(ts, ula_client, ula_client, 8443, "TCP", 500));
+        // Sample 4: single DNS flow towards a new ULA destination.
+        let mut ula_dns = flow_row(ts, ula_server, "fd00:1234:5678::2", 53, "UDP", 200);
+        ula_dns.app_proto = "dns".to_owned();
+        noise.push(ula_dns);
+        // Sample 5: external DNS return traffic to internal ephemeral ports.
+        noise.push(flow_row(
+            ts,
+            "198.51.100.53",
+            "172.16.0.99",
+            50000,
+            "UDP",
+            200,
+        ));
+        let mut dns_return = flow_row(ts, "198.51.100.53", "172.16.0.99", 50001, "UDP", 200);
+        dns_return.app_proto = "dns".to_owned();
+        noise.push(dns_return);
+        // Sample 6: internal client to ephemeral ports on the gateway.
+        noise.push(flow_row(ts, "172.16.0.99", "172.16.0.1", 40001, "TCP", 500));
+        noise.push(flow_row(ts, "172.16.0.99", "172.16.0.1", 40002, "TCP", 500));
+        // Mapped IPv4 self loop.
+        noise.push(flow_row(
+            ts,
+            "::ffff:10.0.0.5",
+            "10.0.0.5",
+            8080,
+            "TCP",
+            500,
+        ));
+        // Loopback destination.
+        noise.push(flow_row(ts, "10.0.0.1", "127.0.0.1", 8080, "TCP", 500));
+        // Link-local source and DHCPv6 multicast.
+        noise.push(flow_row(ts, "fe80::dead", "10.0.0.2", 445, "TCP", 500));
+        let mut dhcpv6 = flow_row(ts, "fe80::1234", "ff02::1:2", 547, "UDP", 54);
+        dhcpv6.app_proto = "dhcpv6".to_owned();
+        noise.push(dhcpv6);
+        // ICMP, periodic port, ephemeral port and app_proto=dns.
+        noise.push(flow_row(ts, "10.0.0.3", "10.0.0.4", 8080, "ICMP", 100));
+        noise.push(flow_row(ts, "10.0.0.3", "10.0.0.4", 53, "UDP", 100));
+        noise.push(flow_row(ts, "10.0.0.3", "10.0.0.4", 32768, "TCP", 100));
+        let mut app_dns = flow_row(ts, "10.0.0.3", "10.0.0.4", 8080, "UDP", 100);
+        app_dns.app_proto = "dns".to_owned();
+        noise.push(app_dns);
+    }
+    insert_flows(&store, &noise).await;
+
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert!(
+        alerts.is_empty(),
+        "discovery must ignore infrastructure/ephemeral/self-loop traffic: {alerts:?}"
+    );
+    assert_eq!(outcome.emitted, 0, "{outcome:?}");
+
+    let host_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen \
+         WHERE sensor_id = ? AND kind = 'host' AND seen_key != '__baseline__'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(host_count, 4, "only the seeded hosts may be seen");
+    let service_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT seen_key FROM behavior_seen \
+         WHERE sensor_id = ? AND kind = 'service' AND seen_key != '__baseline__' \
+         ORDER BY seen_key",
+    )
+    .bind(SENSOR)
+    .fetch_all(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        service_keys,
+        vec![
+            "172.16.0.1|445".to_owned(),
+            "fd00:1234:5678::1|8443".to_owned()
+        ],
+        "only the seeded services may be seen"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn discovery_detects_real_new_hosts_and_services_once_with_merged_protocols_and_legacy_keys()
+{
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        scan_min_ports: 65_535,
+        scan_min_hosts: 100_000,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let ts = now - ChronoDuration::seconds(120);
+    insert_flows(
+        &store,
+        &[flow_row(ts, "172.16.0.99", "172.16.0.1", 445, "TCP", 500)],
+    )
+    .await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(
+        drain_alerts(&mut rx).is_empty(),
+        "seed round must not alert"
+    );
+    assert_eq!(outcome.baseline_hosts, 2, "{outcome:?}");
+    assert_eq!(outcome.baseline_services, 1, "{outcome:?}");
+
+    // Legacy `ip|port|proto` seen key for a service that otherwise would be
+    // new after the baseline is seeded.
+    sqlx::query(
+        "INSERT INTO behavior_seen \
+         (sensor_id, kind, seen_key, first_seen_at, last_seen_at, observed_count) \
+         VALUES (?, 'service', '172.16.0.99|8080|TCP', ?, ?, 1)",
+    )
+    .bind(SENSOR)
+    .bind(now.timestamp())
+    .bind(now.timestamp())
+    .execute(sqlite.pool())
+    .await
+    .unwrap();
+
+    let recent = now - ChronoDuration::seconds(20);
+    let earlier = now - ChronoDuration::seconds(30);
+    let mut flows = Vec::new();
+    // Real new host 172.16.0.50 with 3 outbound flows plus a new internal
+    // service 172.16.0.50:8080 (2 flows from an external client).
+    for offset in 0..3 {
+        flows.push(flow_row(
+            recent - ChronoDuration::seconds(offset),
+            "172.16.0.50",
+            "198.51.100.20",
+            443,
+            "TCP",
+            500,
+        ));
+    }
+    for offset in 0..2 {
+        let mut http = flow_row(
+            recent - ChronoDuration::seconds(offset),
+            "198.51.100.20",
+            "172.16.0.50",
+            8080,
+            "TCP",
+            500,
+        );
+        http.app_proto = "http".to_owned();
+        flows.push(http);
+    }
+    // Same ip:port over TCP and UDP must merge into one service with summed
+    // flows (2), TCP chosen on the tie and the earliest client retained.
+    flows.push(flow_row(
+        earlier,
+        "172.16.0.70",
+        "172.16.0.60",
+        8080,
+        "TCP",
+        500,
+    ));
+    flows.push(flow_row(
+        recent,
+        "172.16.0.71",
+        "172.16.0.60",
+        8080,
+        "UDP",
+        500,
+    ));
+    // Traffic for the legacy-seen service must not alert.
+    flows.push(flow_row(
+        earlier,
+        "10.0.0.1",
+        "172.16.0.99",
+        8080,
+        "TCP",
+        500,
+    ));
+    // The seeded baseline host already had 1 flow from round 1; raising it to
+    // 3 flows in the window must not alert because it was seen at baseline.
+    flows.push(flow_row(
+        recent - ChronoDuration::seconds(1),
+        "172.16.0.99",
+        "172.16.0.1",
+        445,
+        "TCP",
+        500,
+    ));
+    flows.push(flow_row(
+        recent - ChronoDuration::seconds(2),
+        "172.16.0.99",
+        "172.16.0.1",
+        445,
+        "TCP",
+        500,
+    ));
+    insert_flows(&store, &flows).await;
+
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 3, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 3);
+
+    let parsed: Vec<(u32, serde_json::Value)> = alerts
+        .iter()
+        .map(|alert| (alert.signature_id, parse_raw(alert)))
+        .collect();
+    let host_alert = parsed
+        .iter()
+        .find(|(signature, _)| *signature == SIG_NEW_HOST)
+        .expect("new-host alert");
+    assert_eq!(host_alert.1["behavior"]["model"], "new_host");
+    assert_eq!(host_alert.1["behavior"]["evidence"]["host"], "172.16.0.50");
+    assert_eq!(host_alert.1["behavior"]["evidence"]["observed_flows"], 5);
+
+    let service_alerts: Vec<&serde_json::Value> = parsed
+        .iter()
+        .filter(|(signature, _)| *signature == SIG_NEW_SERVICE)
+        .map(|(_, raw)| raw)
+        .collect();
+    assert_eq!(service_alerts.len(), 2, "{service_alerts:?}");
+
+    let new_service = service_alerts
+        .iter()
+        .find(|raw| raw["behavior"]["evidence"]["dest_ip"] == "172.16.0.50")
+        .expect("new service 172.16.0.50:8080");
+    let evidence = &new_service["behavior"]["evidence"];
+    assert_eq!(evidence["dest_port"], 8080);
+    assert_eq!(evidence["proto"], "TCP");
+    assert_eq!(evidence["client_ip"], "198.51.100.20");
+    assert_eq!(evidence["observed_flows"], 2);
+    assert!(
+        !new_service["behavior"]["summary"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    let merged_service = service_alerts
+        .iter()
+        .find(|raw| raw["behavior"]["evidence"]["dest_ip"] == "172.16.0.60")
+        .expect("merged new service 172.16.0.60:8080");
+    let evidence = &merged_service["behavior"]["evidence"];
+    assert_eq!(evidence["dest_port"], 8080);
+    assert_eq!(evidence["proto"], "TCP");
+    assert_eq!(evidence["client_ip"], "172.16.0.70");
+    assert_eq!(evidence["observed_flows"], 2);
+
+    assert!(
+        service_alerts
+            .iter()
+            .all(|raw| { raw["behavior"]["evidence"]["dest_ip"] != "172.16.0.99" }),
+        "legacy seen service must not alert"
+    );
+
+    // New seen keys use `ip|port`; the legacy row stays compatible.
+    for key in ["172.16.0.50|8080", "172.16.0.60|8080", "172.16.0.99|8080"] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM behavior_seen \
+             WHERE sensor_id = ? AND kind = 'service' AND seen_key = ?",
+        )
+        .bind(SENSOR)
+        .bind(key)
+        .fetch_one(sqlite.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "missing service seen key {key}");
+    }
+    let legacy_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen \
+         WHERE sensor_id = ? AND kind = 'service' AND seen_key = '172.16.0.99|8080|TCP'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(legacy_count, 1);
+    let cooldown: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_cooldowns \
+         WHERE sensor_id = ? AND model = 'new_service' AND dedup_key = '172.16.0.50|8080'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(cooldown, 1);
+
+    // Same flows in the same round again must not re-alert.
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.emitted, 0, "{outcome:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn discovery_empty_seed_marks_baseline_and_host_threshold_uses_current_window() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        scan_min_ports: 65_535,
+        scan_min_hosts: 100_000,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let ts = now - ChronoDuration::seconds(60);
+    let mut excluded_only = Vec::new();
+    for offset in 0..2 {
+        let ts = ts - ChronoDuration::seconds(offset);
+        let mut dns = flow_row(ts, "10.0.0.5", "10.0.0.6", 53, "UDP", 100);
+        dns.app_proto = "dns".to_owned();
+        excluded_only.push(dns);
+        excluded_only.push(flow_row(ts, "10.0.0.5", "10.0.0.6", 40000, "TCP", 100));
+        excluded_only.push(flow_row(ts, "10.0.0.7", "10.0.0.7", 8080, "TCP", 100));
+    }
+    insert_flows(&store, &excluded_only).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.baseline_hosts, 0, "{outcome:?}");
+    assert_eq!(outcome.baseline_services, 0, "{outcome:?}");
+
+    // The empty baseline still persists a marker so the next round detects
+    // instead of seeding again.
+    for kind in ["host", "service"] {
+        let marker: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM behavior_seen \
+             WHERE sensor_id = ? AND kind = ? AND seen_key = ?",
+        )
+        .bind(SENSOR)
+        .bind(kind)
+        .bind(sentinel::behavior::state::BASELINE_MARKER_KEY)
+        .fetch_one(sqlite.pool())
+        .await
+        .unwrap();
+        assert_eq!(marker, 1, "missing baseline marker for {kind}");
+    }
+
+    let recent = now - ChronoDuration::seconds(20);
+    let mut second_round = Vec::new();
+    for offset in 0..3 {
+        second_round.push(flow_row(
+            recent - ChronoDuration::seconds(offset),
+            "10.0.0.50",
+            "198.51.100.20",
+            443,
+            "TCP",
+            500,
+        ));
+    }
+    let mut new_service = flow_row(recent, "198.51.100.20", "10.0.0.60", 8080, "TCP", 500);
+    new_service.app_proto = "http".to_owned();
+    second_round.push(new_service);
+    // Below the 3-flow threshold: must not alert and must not be written seen.
+    for offset in 0..2 {
+        second_round.push(flow_row(
+            recent - ChronoDuration::seconds(5 + offset),
+            "10.0.0.80",
+            "198.51.100.21",
+            443,
+            "TCP",
+            500,
+        ));
+    }
+    insert_flows(&store, &second_round).await;
+
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.baseline_hosts, 0, "{outcome:?}");
+    assert_eq!(outcome.baseline_services, 0, "{outcome:?}");
+    assert_eq!(outcome.emitted, 2, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 2);
+    let parsed: Vec<(u32, serde_json::Value)> = alerts
+        .iter()
+        .map(|alert| (alert.signature_id, parse_raw(alert)))
+        .collect();
+    assert!(parsed.iter().any(|(signature, raw)| {
+        *signature == SIG_NEW_HOST && raw["behavior"]["evidence"]["host"] == "10.0.0.50"
+    }));
+    assert!(parsed.iter().any(|(signature, raw)| {
+        *signature == SIG_NEW_SERVICE
+            && raw["behavior"]["evidence"]["dest_ip"] == "10.0.0.60"
+            && raw["behavior"]["evidence"]["dest_port"] == 8080
+    }));
+    assert!(
+        parsed.iter().all(
+            |(_, raw)| raw["behavior"]["evidence"]["host"] != "10.0.0.80"
+                && raw["behavior"]["evidence"]["dest_ip"] != "10.0.0.80"
+        ),
+        "below-threshold host must not alert"
+    );
+    let low_host_seen: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen \
+         WHERE sensor_id = ? AND kind = 'host' AND seen_key = '10.0.0.80'",
+    )
+    .bind(SENSOR)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(low_host_seen, 0, "below-threshold host must not be seen");
+
+    // The same lookback window reaches the threshold on the next round.
+    let later = now + ChronoDuration::seconds(10);
+    insert_flows(
+        &store,
+        &[flow_row(
+            now - ChronoDuration::seconds(5),
+            "10.0.0.80",
+            "198.51.100.22",
+            443,
+            "TCP",
+            500,
+        )],
+    )
+    .await;
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, later)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 1, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].signature_id, SIG_NEW_HOST);
+    let raw = parse_raw(&alerts[0]);
+    assert_eq!(raw["behavior"]["evidence"]["host"], "10.0.0.80");
+    assert_eq!(raw["behavior"]["evidence"]["observed_flows"], 3);
 }
 
 #[tokio::test]
