@@ -1060,8 +1060,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   改动范围内。DNS 隧道源范围收敛切片（2026-12-26）实测：`cargo fmt --all --
   --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
   `cargo test --workspace` **1050 passed / 0 failed / 46 ignored**；
-  `cargo test -p sentinel --lib behavior` **67 passed**；ClickHouse ignored 用例
-  本机未运行（需 `SENTINEL_TEST_CLICKHOUSE=1`，本地 127.0.0.1:8123 不可达），
+  `cargo test -p sentinel --lib behavior` **67 passed**；`behavior_detection` 的
+  ignored 用例经 SSH 隧道连接 44.160 的 ClickHouse（独立 throwaway 库，跑后已
+  清理、未触碰生产 `sentinel` 库）实测 **12 passed / 0 failed / 0 ignored**
+  （含新增 `dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`），
   前端未改。
 - **影响**：默认关闭的部署完全不受影响；启用后在高流量/大内网环境可能因查询与
   候选上限漏掉长尾、产生启发式误报，并增加 ClickHouse 查询与 SQLite 写入负载；

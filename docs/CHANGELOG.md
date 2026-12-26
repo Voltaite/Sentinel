@@ -43,8 +43,8 @@ DNS 隧道模型此前分析所有 DNS 源的查询；公网 DNS 解析器（公
   `CONTEXT.md`。本机门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace
   --all-targets -- -D warnings` 通过；`cargo test --workspace` **1050 passed / 0
   failed / 46 ignored**；`cargo test -p sentinel --lib behavior` **67 passed**；
-  ClickHouse ignored 用例本机未运行（需 `SENTINEL_TEST_CLICKHOUSE=1`，本地
-  127.0.0.1:8123 不可达）。
+  ClickHouse ignored 用例经 SSH 隧道连接 44.160 的 ClickHouse 隔离库实测 **12
+  passed / 0 failed**（独立 throwaway 库，跑后已清理、未触碰生产 `sentinel` 库）。
 
 ### 规则重载总超时配置（`rules.reload_timeout_ms`，2026-12-25）
 
