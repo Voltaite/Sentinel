@@ -177,6 +177,38 @@ fn model_order(model: &str) -> u8 {
     }
 }
 
+/// Load the DNS tunnel source scope from SQLite for the current round.
+///
+/// Manual asset networks are read on every round. On a read failure (for
+/// example an unavailable/missing `asset_networks` table) or when the merged
+/// ranges exceed [`models::MAX_DNS_ASSET_RANGES`], log a warning and fall back
+/// to internal sources only for this round instead of failing the DNS tunnel
+/// model or other models.
+async fn load_dns_source_scope(sqlite: &SqlitePool) -> models::DnsSourceScope {
+    match state::load_asset_network_cidrs(sqlite).await {
+        Ok(cidrs) => match models::DnsSourceScope::from_asset_cidrs(&cidrs) {
+            Ok(scope) => scope,
+            Err(count) => {
+                warn!(
+                    target: "sentinel::behavior",
+                    "asset networks merge into {count} ranges (limit {}); \
+                     DNS tunnel checks internal sources only this round",
+                    models::MAX_DNS_ASSET_RANGES
+                );
+                models::DnsSourceScope::default()
+            }
+        },
+        Err(err) => {
+            warn!(
+                target: "sentinel::behavior",
+                "failed to load asset networks for DNS tunnel; \
+                 checking internal sources only this round: {err:#}"
+            );
+            models::DnsSourceScope::default()
+        }
+    }
+}
+
 /// Outcome counters of one behavior detection round.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoundOutcome {
@@ -243,9 +275,26 @@ pub async fn run_round(
     }
 
     if config.dns_tunnel_enabled {
-        match queries::fetch_dns_queries(store, sensor_id, window_start, window_end, config).await {
+        // Internal sources are always in scope; manual asset networks are
+        // loaded each round so newly added public/private assets take effect
+        // without a restart.
+        let source_scope = load_dns_source_scope(sqlite).await;
+        match queries::fetch_dns_queries(
+            store,
+            sensor_id,
+            window_start,
+            window_end,
+            config,
+            &source_scope,
+        )
+        .await
+        {
             Ok(observations) => {
-                findings.extend(models::analyze_dns_tunnel(&observations, config));
+                findings.extend(models::analyze_dns_tunnel(
+                    &observations,
+                    config,
+                    &source_scope,
+                ));
             }
             Err(err) => warn!(
                 target: "sentinel::behavior",
@@ -1227,6 +1276,53 @@ pub async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dns_source_scope_falls_back_when_asset_table_is_missing() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        let scope = load_dns_source_scope(store.pool()).await;
+        assert!(scope.asset_ranges().is_empty());
+        assert!(scope.allows_source("10.0.0.5".parse().unwrap()));
+        assert!(!scope.allows_source("203.0.113.50".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn dns_source_scope_loads_asset_networks_and_caps_merged_ranges() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE asset_networks (cidr TEXT NOT NULL)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO asset_networks (cidr) VALUES ('203.0.113.0/24')")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let scope = load_dns_source_scope(store.pool()).await;
+        assert_eq!(scope.asset_ranges().len(), 1);
+        assert!(scope.allows_source("203.0.113.50".parse().unwrap()));
+        assert!(!scope.allows_source("223.5.5.5".parse().unwrap()));
+
+        sqlx::query("DELETE FROM asset_networks")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        for index in 0..=models::MAX_DNS_ASSET_RANGES {
+            let cidr = format!("2001:db8:{index:x}::1");
+            sqlx::query("INSERT INTO asset_networks (cidr) VALUES (?)")
+                .bind(cidr)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        let capped = load_dns_source_scope(store.pool()).await;
+        assert!(capped.asset_ranges().is_empty());
+        assert!(capped.allows_source("10.0.0.5".parse().unwrap()));
+        assert!(!capped.allows_source("2001:db8::1".parse().unwrap()));
+    }
 
     #[test]
     fn score_maps_to_allowed_severity_band() {

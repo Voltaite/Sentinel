@@ -2,6 +2,50 @@
 
 ## 未发布
 
+### 行为检测：DNS 隧道仅检测内网与手工资产源（2026-12-26）
+
+**背景**
+
+DNS 隧道模型此前分析所有 DNS 源的查询；公网 DNS 解析器（公网源 → 223.5.5.5）解析
+合法 CDN 长域名时也会进入候选并误报。
+
+**主要变化**
+
+- DNS 隧道源范围改为 `is_internal_ip(src_ip)`（RFC1918/CGNAT/IPv6 ULA/链路本地）
+  或 `src_ip` 命中任意手工资产网段（`asset_networks.cidr`，不按 `asset_type` 过滤，
+  含公网资产）；目的地址不限（内网源→内网 DNS 转发器与内网源→公网解析器都保留）。
+  阈值、证据字段、summary、dedup_key、SID 与冷却语义不变，不新增配置项/迁移/
+  OpenAPI 变更。
+- `fetch_dns_queries` 的 `WHERE` 在 `GROUP BY`/`LIMIT 20000` 之前下推内网谓词，并把
+  每轮从 SQLite 读取的手工资产网段经 `enrich::asset::ipv6_range` 规范化（裸 IP 按
+  /32 或 /128、host 位清零、IPv4-mapped IPv6 折叠为 IPv4 网段）后映射到 ClickHouse
+  `IPv6` 列表示，重叠/相邻区间先合并，再以 `?` 参数绑定的 `toIPv6(?)` 区间 OR
+  条件拼接（不把用户数据字符串拼进 SQL）。合并后超过
+  `MAX_DNS_ASSET_RANGES = 256` 个区间时本轮记 warn 并回退为只检查内网源；读取
+  `asset_networks` 失败同样只 warn 并按内网源继续，不拖垮其它行为模型。
+- `analyze_dns_tunnel` 新增纯结构 `DnsSourceScope`（不查库）在模型入口按相同口径
+  过滤源地址，不满足条件的源不产生 finding，与 SQL 侧口径一致。
+- 边界：未登记的公网源不再告警（无手工资产时公网源主机不检测）；把公网主机/
+  网段登记为手工资产后重新纳入，`0.0.0.0/0` 放开全部 IPv4（mapped）源、`::/0`
+  放开全部 IPv6 及 IPv4-mapped 源；资产区间超限或读取失败的轮次可能漏掉公网资产
+  源的隧道。
+- 测试：`models.rs` 新增 4 个单测（公网源排除/内网源放行；IPv4/IPv6 网段、裸
+  IPv4/IPv6 IP 与 IPv4-mapped；空输入/全无效与恶意字符串 CIDR 跳过；`/0`、区间
+  合并与 256 上限）；`queries.rs` 新增 3 个 SQL 构造与参数绑定顺序单测（条件位于
+  `GROUP BY`/`LIMIT` 之前、无资产时仅内网谓词、CIDR 不直接拼入 SQL、`/0` 与裸 IP
+  的绑定文本/数量）；`mod.rs` 新增 2 个回退单测（`asset_networks` 表不存在与合并
+  区间超过 256 时回退内网源，以及正常读取资产网段）；`tests/behavior_detection.rs`
+  新增 ignored ClickHouse 用例
+  `dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`
+  （基准域为两标签域，公网源解析器查询不告警、内网源告警、公网手工资产源告警）。
+  设置页 help 未描述源范围，前端未改；文档同步 `docs/USER.md`、`docs/ADMIN.md`、
+  `docs/ARCHITECTURE.md`、`docs/KNOWN_ISSUES.md`、`config/sentinel.example.toml`、
+  `CONTEXT.md`。本机门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace
+  --all-targets -- -D warnings` 通过；`cargo test --workspace` **1050 passed / 0
+  failed / 46 ignored**；`cargo test -p sentinel --lib behavior` **67 passed**；
+  ClickHouse ignored 用例本机未运行（需 `SENTINEL_TEST_CLICKHOUSE=1`，本地
+  127.0.0.1:8123 不可达）。
+
 ### 规则重载总超时配置（`rules.reload_timeout_ms`，2026-12-25）
 
 **背景**

@@ -910,7 +910,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     该模型本轮跳过并记 warn 日志（种子失败下一轮按 `interval_secs` 重试），不影响
     其它模型。字段过滤边界：所有涉及 `proto` 的 `flows`/`dns` 查询（beacon、
     mining flow、service 发现、scan、DNS 隧道与域名证据）过滤 `proto` ≤64 字节，
-    DNS 隧道另过滤 `query` ≤255 字节、`query_type`/`rcode` ≤64 字节，挖矿域名证据
+    DNS 隧道另过滤 `query` ≤255 字节、`query_type`/`rcode` ≤64 字节，并在
+    `GROUP BY`/`LIMIT 20000` 之前按内网源或手工资产网段 IPv6 区间过滤源地址（IPv4
+    以 `::ffff:` 映射、`toIPv6(?)` 参数绑定），`LIMIT` 只作用于范围内候选，公网源
+    噪声不挤占名额；挖矿域名证据
     的 DNS `query`/TLS `sni`/HTTP `hostname` 过滤 ≤255 字节且 `proto` ≤64 字节；
     DNS `answers` 在 SQL 内先过滤掉每条 >255 字节的应答，再取过滤后最多前 8 条
     （`arraySlice(..., 1, 8)`），有效应答超过 8 条或前 8 条均不是可解析 IP 时无法
@@ -956,8 +959,22 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     67/68、NTP 123、NetBIOS 137/138、SNMP 161/162、IKE 500/4500、DHCPv6 546/547、
     SSDP 1900、WS-Discovery 3702、mDNS 5353、LLMNR 5355）与 ICMP/ICMPv6/NDP，降低
     基础服务误报，但非标准端口上的同类周期服务仍可能被当作 beacon，非默认端口的
-    基础服务不保证排除；DNS 隧道按香农熵、子域长度（≥40 字符）/标签深度（≥5）与
-    查询量触发，合法 CDN/SaaS 长域名可能误报；疑似挖矿的 flow 触发必须有强信号
+    基础服务不保证排除；DNS 隧道只在源为内网地址（RFC1918/CGNAT/ULA/链路本地）或
+    命中手工资产网段（`asset_networks`，含公网网段）时分析，目的地址不限：未登记的
+    公网源（例如公网 DNS 解析器的 CDN 长域名查询）不再告警，无手工资产时公网源
+    主机不检测；把公网主机/网段登记为资产后会重新纳入（`0.0.0.0/0` 放开全部 IPv4
+    （mapped）源，`::/0` 放开全部 IPv6 及 IPv4-mapped（即 IPv4）源）；无效/损坏的
+    CIDR 行静默跳过；内网或资产源上的合法 CDN/SaaS
+    长域名仍按香农熵、子域长度（≥40 字符）/标签深度（≥5）与查询量触发而可能误报。
+    资产网段每轮从 SQLite 读取并合并重叠/相邻区间，读取失败或合并后超过 256 个
+    区间时该轮只 warn 并回退为仅检查内网源（可能漏掉公网资产源的隧道）。上限代价：
+    最多 256 个 OR 区间 / 512 个绑定参数，极端情况下 SQL 变重可能触及
+    `query_timeout_ms`；`load_asset_network_cidrs` 每轮读取整张 `asset_networks`
+    表，无行数保护。口径差异：`DnsSourceScope`/SQL 先把 IPv4 映射成 `::ffff:a.b.c.d`
+    再与 IPv6 区间比较，因此在 prefix < 96 的 IPv6 网段（如 `::/0`、
+    `::ffff:0:0/95`）上 mapped IPv4 可能命中该 IPv6 区间；`AssetIndex::lookup`
+    先把地址折叠为 IPv4 并只查 V4 索引，不会命中这类 IPv6 网段（与当前 SQL/
+    `ipv6_range` 口径一致，属于已知差异）。疑似挖矿的 flow 触发必须有强信号
     （矿池端口，如 3333/4444/8333 等，或强矿池关键词域名，含 `stratum` 等），
     弱关键词域名、小流量固定份额与周期连接只参与评分/证据，不再仅凭「固定小包+
     周期连接」触发；仅域名 finding 只由强关键词域名触发并受 `mining_connections`
@@ -1006,10 +1023,11 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     与 `first_seen`；详情抽屉证据区只格式化已知证据键，未知键不显示（仍可在原始
     告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在 2/3/4（不产生 1），
     UI 显示“高/中/低”。
-- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 11 个真实
-  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 11 个
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 12 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 12 个
   ClickHouse ignored 用例；覆盖原四类模型回归、未知威胁基线、超长
-  SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界，以及
+  SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界，DNS 隧道
+  源范围（`dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`），以及
   发现模型误报修复：`discovery_excludes_infrastructure_ephemeral_and_self_loop_traffic`、
   `discovery_detects_real_new_hosts_and_services_once_with_merged_protocols_and_legacy_keys`
   与
@@ -1039,7 +1057,12 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   旧 seen 键（含 proto 含 `|` 的旧键）兼容/映射地址归一；本次未改前端、设置项与
   OpenAPI。既有 `alerts_filters` 全量 ignored 中有 1 个与本功能无关的旧失败
   （`alert_list_enriches_triage_status_and_occurrence_counts`）仍不在本次行为检测
-  改动范围内。
+  改动范围内。DNS 隧道源范围收敛切片（2026-12-26）实测：`cargo fmt --all --
+  --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test --workspace` **1050 passed / 0 failed / 46 ignored**；
+  `cargo test -p sentinel --lib behavior` **67 passed**；ClickHouse ignored 用例
+  本机未运行（需 `SENTINEL_TEST_CLICKHOUSE=1`，本地 127.0.0.1:8123 不可达），
+  前端未改。
 - **影响**：默认关闭的部署完全不受影响；启用后在高流量/大内网环境可能因查询与
   候选上限漏掉长尾、产生启发式误报，并增加 ClickHouse 查询与 SQLite 写入负载；
   大规模部署需要调整阈值/回看窗口/模型开关并观察日志与告警噪声。

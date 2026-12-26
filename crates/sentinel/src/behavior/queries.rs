@@ -11,7 +11,7 @@
 //! threshold.
 
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -24,10 +24,10 @@ use crate::enrich::asset::canonical_ip;
 use crate::store::ClickHouseStore;
 
 use super::models::{
-    self, AsnDestinationObservation, BeaconObservation, DnsQueryObservation, DomainObservation,
-    DomainSeedObservation, ExfilObservation, FingerprintSeedObservation, HostObservation,
-    MiningFlowObservation, NewDomainObservation, NewFingerprintObservation, ScanObservation,
-    SelfSignedObservation, ServiceObservation,
+    self, AsnDestinationObservation, BeaconObservation, DnsQueryObservation, DnsSourceScope,
+    DomainObservation, DomainSeedObservation, ExfilObservation, FingerprintSeedObservation,
+    HostObservation, MiningFlowObservation, NewDomainObservation, NewFingerprintObservation,
+    ScanObservation, SelfSignedObservation, ServiceObservation,
 };
 
 const SETTINGS_TIMEOUT_SQL: &str = " SETTINGS max_execution_time = ";
@@ -304,16 +304,37 @@ struct DnsQueryRow {
     hits: u64,
 }
 
-/// Fetch aggregated DNS query observations in `[start, end)`.
-pub async fn fetch_dns_queries(
-    store: &ClickHouseStore,
-    sensor_id: &str,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    config: &BehaviorConfig,
-) -> Result<Vec<DnsQueryObservation>> {
-    let (start_us, end_us) = window_micros(start, end);
-    let settings = settings_clause(config);
+/// SQL source predicate for the DNS tunnel query: internal sources plus the
+/// manual asset network ranges in `scope` (inclusive IPv6 bounds, bound as
+/// `toIPv6(?)` parameters). Mirrors [`DnsSourceScope::allows_source`].
+fn dns_source_predicate(
+    table: &str,
+    column: &str,
+    scope: &DnsSourceScope,
+) -> (String, Vec<String>) {
+    let internal = internal_ip_predicate_for(table, column);
+    let ranges = scope.asset_ranges();
+    if ranges.is_empty() {
+        return (internal, Vec::new());
+    }
+    let value = format!("{table}.{column}");
+    let mut clauses = Vec::with_capacity(ranges.len() + 1);
+    clauses.push(internal);
+    let mut binds = Vec::with_capacity(ranges.len() * 2);
+    for (start, end) in ranges {
+        clauses.push(format!("({value} >= toIPv6(?) AND {value} <= toIPv6(?))"));
+        binds.push(Ipv6Addr::from(*start).to_string());
+        binds.push(Ipv6Addr::from(*end).to_string());
+    }
+    (format!("({})", clauses.join(" OR ")), binds)
+}
+
+/// Build the DNS tunnel query SQL and its range bind values. The source
+/// filter is applied in `WHERE` before `GROUP BY`/`LIMIT` so public-source
+/// noise cannot crowd internal or asset candidates out of
+/// `DNS_QUERY_ROW_LIMIT`.
+fn build_dns_query_sql(scope: &DnsSourceScope, settings: &str) -> (String, Vec<String>) {
+    let (source_filter, range_binds) = dns_source_predicate("dns", "src_ip", scope);
     let sql = format!(
         "SELECT toString(src_ip) AS src_ip, toString(dest_ip) AS dest_ip, \
          dest_port, proto, query, query_type, rcode, count() AS hits \
@@ -322,17 +343,41 @@ pub async fn fetch_dns_queries(
          AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
          AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
          AND query != '' AND length(query) <= 255 AND src_ip != '::' \
+         AND {source_filter} \
          AND length(proto) <= 64 AND length(query_type) <= 64 AND length(rcode) <= 64 \
          GROUP BY src_ip, dest_ip, dest_port, proto, query, query_type, rcode \
          ORDER BY hits DESC LIMIT {DNS_QUERY_ROW_LIMIT}{settings}"
     );
+    (sql, range_binds)
+}
+
+/// Fetch aggregated DNS query observations in `[start, end)`.
+///
+/// Only sources allowed by `scope` (internal addresses or manual asset
+/// networks) are returned; the filter runs inside ClickHouse before
+/// aggregation and the row limit.
+pub async fn fetch_dns_queries(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+    scope: &DnsSourceScope,
+) -> Result<Vec<DnsQueryObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let settings = settings_clause(config);
+    let (sql, range_binds) = build_dns_query_sql(scope, &settings);
     let rows = timed(config.query_timeout_ms, "dns tunnel", async {
-        store
+        let mut query = store
             .client()
             .query(&sql)
             .bind(sensor_id)
             .bind(start_us)
-            .bind(end_us)
+            .bind(end_us);
+        for value in range_binds {
+            query = query.bind(value);
+        }
+        query
             .fetch_all::<DnsQueryRow>()
             .await
             .context("ClickHouse DNS tunnel query failed")
@@ -1544,6 +1589,98 @@ mod tests {
         assert!(sql.contains("toIPv6('::ffff:127.255.255.255')"), "{sql}");
         assert!(sql.contains("toIPv6('::1')"), "{sql}");
         assert!(sql.contains("toIPv6('fe80::')"), "{sql}");
+    }
+
+    #[test]
+    fn dns_tunnel_query_applies_source_filter_before_limit() {
+        let scope = DnsSourceScope::default();
+        let (sql, binds) = build_dns_query_sql(&scope, " SETTINGS max_execution_time = 10");
+        assert!(binds.is_empty());
+        let filter_pos = sql
+            .find("toIPv6('::ffff:10.0.0.0')")
+            .unwrap_or_else(|| panic!("missing internal predicate: {sql}"));
+        let group_pos = sql.find("GROUP BY").unwrap();
+        let limit_pos = sql.find("LIMIT 20000").unwrap();
+        assert!(
+            filter_pos < group_pos && group_pos < limit_pos,
+            "source filter must run before GROUP BY/LIMIT: {sql}"
+        );
+        assert!(!sql.contains("toIPv6(?)"), "{sql}");
+        assert!(sql.contains("max_execution_time = 10"), "{sql}");
+    }
+
+    #[test]
+    fn dns_tunnel_query_binds_asset_ranges_before_limit() {
+        let scope = DnsSourceScope::from_asset_cidrs([
+            "203.0.113.0/24",
+            "2001:db8::/32",
+            "::ffff:192.0.2.0/120",
+        ])
+        .unwrap();
+        assert_eq!(scope.asset_ranges().len(), 3);
+        let (sql, binds) = build_dns_query_sql(&scope, "");
+        assert_eq!(
+            binds,
+            vec![
+                "::ffff:192.0.2.0".to_owned(),
+                "::ffff:192.0.2.255".to_owned(),
+                "::ffff:203.0.113.0".to_owned(),
+                "::ffff:203.0.113.255".to_owned(),
+                "2001:db8::".to_owned(),
+                "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".to_owned(),
+            ]
+        );
+        assert!(binds.iter().all(|value| !value.contains('/')));
+        assert_eq!(sql.matches("toIPv6(?)").count(), 6);
+        assert!(!sql.contains("203.0.113.0"), "{sql}");
+        assert!(!sql.contains("2001:db8"), "{sql}");
+        let filter_pos = sql.find("toIPv6('::ffff:10.0.0.0')").unwrap();
+        let asset_pos = sql.find("OR (dns.src_ip >= toIPv6(?)").unwrap();
+        let group_pos = sql.find("GROUP BY").unwrap();
+        let limit_pos = sql.find("LIMIT 20000").unwrap();
+        assert!(
+            filter_pos < asset_pos && asset_pos < group_pos && group_pos < limit_pos,
+            "asset ranges must be part of the WHERE filter: {sql}"
+        );
+    }
+
+    #[test]
+    fn dns_tunnel_query_binds_zero_prefix_and_bare_ip_assets() {
+        let v4_all = DnsSourceScope::from_asset_cidrs(["0.0.0.0/0"]).unwrap();
+        let (sql, binds) = build_dns_query_sql(&v4_all, "");
+        assert_eq!(
+            binds,
+            vec![
+                "::ffff:0.0.0.0".to_owned(),
+                "::ffff:255.255.255.255".to_owned(),
+            ]
+        );
+        assert_eq!(sql.matches("toIPv6(?)").count(), 2);
+        assert!(!sql.contains("0.0.0.0/0"), "{sql}");
+
+        let v6_all = DnsSourceScope::from_asset_cidrs(["::/0"]).unwrap();
+        let (sql, binds) = build_dns_query_sql(&v6_all, "");
+        assert_eq!(
+            binds,
+            vec![
+                "::".to_owned(),
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".to_owned(),
+            ]
+        );
+        assert_eq!(sql.matches("toIPv6(?)").count(), 2);
+        assert!(!sql.contains("::/0"), "{sql}");
+
+        let bare = DnsSourceScope::from_asset_cidrs(["198.51.100.20"]).unwrap();
+        let (sql, binds) = build_dns_query_sql(&bare, "");
+        assert_eq!(
+            binds,
+            vec![
+                "::ffff:198.51.100.20".to_owned(),
+                "::ffff:198.51.100.20".to_owned(),
+            ]
+        );
+        assert_eq!(sql.matches("toIPv6(?)").count(), 2);
+        assert!(!sql.contains("198.51.100.20"), "{sql}");
     }
 
     #[test]

@@ -693,6 +693,131 @@ async fn all_four_models_emit_contract_alerts_with_enrichment() {
 
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    let assets = AssetService::load(sqlite.pool().clone()).await.unwrap();
+    assets
+        .create_asset(&NewAsset {
+            name: "public-resolver-edge".to_owned(),
+            ..NewAsset::default()
+        })
+        .await
+        .unwrap();
+    assets
+        .add_network("public-resolver-edge", "203.0.113.0/24", None)
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        max_alerts_per_run: 20,
+        query_timeout_ms: 5_000,
+        beacon_enabled: false,
+        dns_tunnel_enabled: true,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    // Three long-name query bursts: a public resolver source (not an asset,
+    // must be ignored), an internal source, and a public source covered by a
+    // manually maintained asset network.
+    let random = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0";
+    let cases = [
+        ("223.5.5.5", "public-noise.test"),
+        ("10.0.0.5", "internal-tunnel.test"),
+        ("203.0.113.50", "asset-tunnel.test"),
+    ];
+    let mut dns = Vec::new();
+    for (src, base) in cases {
+        for index in 0..25 {
+            dns.push(dns_row(
+                now - ChronoDuration::seconds(50),
+                src,
+                "223.5.5.5",
+                &format!("{random}{index:02}.{base}"),
+                "A",
+                "NOERROR",
+            ));
+        }
+    }
+    insert_dns(&store, &dns).await;
+
+    let scope = models::DnsSourceScope::from_asset_cidrs(["203.0.113.0/24"]).unwrap();
+    let fetched = queries::fetch_dns_queries(
+        &store,
+        SENSOR,
+        now - ChronoDuration::seconds(60),
+        now,
+        &behavior,
+        &scope,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fetched
+            .iter()
+            .any(|obs| obs.src_ip == "10.0.0.5".parse::<IpAddr>().unwrap()),
+        "internal source must be fetched: {fetched:?}"
+    );
+    assert!(
+        fetched
+            .iter()
+            .any(|obs| obs.src_ip == "203.0.113.50".parse::<IpAddr>().unwrap()),
+        "manual asset source must be fetched: {fetched:?}"
+    );
+    assert!(
+        fetched
+            .iter()
+            .all(|obs| obs.src_ip != "223.5.5.5".parse::<IpAddr>().unwrap()),
+        "public source must be filtered in SQL: {fetched:?}"
+    );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.deferred, 0);
+    assert_eq!(outcome.emitted, 2, "internal + manual asset sources only");
+    assert_eq!(alerts.len(), 2);
+    let mut bases: HashMap<[u8; 16], String> = HashMap::new();
+    for alert in &alerts {
+        assert_eq!(alert.signature_id, SIG_DNS_TUNNEL);
+        let raw = parse_raw(alert);
+        assert_eq!(raw["behavior"]["model"], "dns_tunnel");
+        assert_eq!(raw["behavior"]["evidence"]["queries"], 25);
+        bases.insert(
+            alert.src_ip,
+            raw["behavior"]["evidence"]["base_domain"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(
+        bases.get(&ip_bytes("10.0.0.5")).map(String::as_str),
+        Some("internal-tunnel.test")
+    );
+    assert_eq!(
+        bases.get(&ip_bytes("203.0.113.50")).map(String::as_str),
+        Some("asset-tunnel.test")
+    );
+    assert!(!bases.contains_key(&ip_bytes("223.5.5.5")));
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
 async fn cooldown_baseline_new_keys_and_max_alerts_work() {
     let database = unique_database();
     let (store, _guard) = prepare_store(&database).await;
@@ -1043,9 +1168,16 @@ async fn internal_discovery_prefilters_before_limit_and_bounds_fields() {
     )
     .await;
 
-    let dns_queries = queries::fetch_dns_queries(&store, SENSOR, start, end, &config)
-        .await
-        .unwrap();
+    let dns_queries = queries::fetch_dns_queries(
+        &store,
+        SENSOR,
+        start,
+        end,
+        &config,
+        &models::DnsSourceScope::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         dns_queries
             .iter()

@@ -6,12 +6,13 @@
 //! access happens here, which keeps every heuristic unit-testable.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 use crate::config::BehaviorConfig;
+use crate::enrich::asset::{canonical_ip, ipv6_range};
 
 use super::{
     CATEGORY, EVENT_TYPE, EVENT_TYPE_EXFIL, EVENT_TYPE_NEW_ASN, EVENT_TYPE_NEW_DOMAIN,
@@ -338,7 +339,7 @@ pub fn coefficient_of_variation(values: &[u64]) -> Option<f64> {
 /// its IPv4 form first.
 #[must_use]
 pub fn is_internal_ip(ip: IpAddr) -> bool {
-    match crate::enrich::asset::canonical_ip(ip) {
+    match canonical_ip(ip) {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
             octets[0] == 10
@@ -352,6 +353,99 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
             let link_local = octets[0] == 0xfe && octets[1] & 0xc0 == 0x80;
             ula || link_local
         }
+    }
+}
+
+// --- DNS tunnel source scope ----------------------------------------------
+
+/// Maximum merged IPv6 ranges emitted for manually configured asset networks
+/// in the DNS tunnel SQL filter. When the merged set is larger, the scope
+/// falls back to internal sources only (logged once per round) so the query
+/// stays bounded.
+pub const MAX_DNS_ASSET_RANGES: usize = 256;
+
+/// Source addresses eligible for the DNS tunnel model: internal addresses
+/// ([`is_internal_ip`]) plus the networks of manually maintained assets.
+///
+/// The manual asset networks are normalized through the same
+/// [`ipv6_range`] helper used by asset enrichment, mapped into the ClickHouse
+/// `IPv6` column representation (IPv4 as `::ffff:a.b.c.d`) and merged so
+/// overlapping or adjacent CIDRs collapse into one interval. Both the SQL
+/// filter and the model use this same value, keeping their semantics aligned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsSourceScope {
+    asset_ranges: Vec<(u128, u128)>,
+}
+
+impl DnsSourceScope {
+    /// Build a scope from `cidr` strings (`asset_networks.cidr`).
+    ///
+    /// Invalid entries are skipped. Overlapping and adjacent ranges are
+    /// merged. Returns `Err(merged_range_count)` when the merged set would
+    /// exceed [`MAX_DNS_ASSET_RANGES`].
+    pub fn from_asset_cidrs<I, S>(cidrs: I) -> Result<Self, usize>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut ranges: Vec<(u128, u128)> = Vec::new();
+        for cidr in cidrs {
+            let Ok((start, end)) = ipv6_range(cidr.as_ref()) else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (start.parse::<Ipv6Addr>(), end.parse::<Ipv6Addr>()) else {
+                continue;
+            };
+            ranges.push((u128::from(start), u128::from(end)));
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u128, u128)> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        if merged.len() > MAX_DNS_ASSET_RANGES {
+            return Err(merged.len());
+        }
+        Ok(Self {
+            asset_ranges: merged,
+        })
+    }
+
+    /// Merged inclusive IPv6 ranges of manually maintained asset networks.
+    #[must_use]
+    pub fn asset_ranges(&self) -> &[(u128, u128)] {
+        &self.asset_ranges
+    }
+
+    /// Whether `ip` matches any manually maintained asset network.
+    #[must_use]
+    pub fn matches_asset_network(&self, ip: IpAddr) -> bool {
+        let value = clickhouse_ipv6_value(ip);
+        self.asset_ranges
+            .iter()
+            .any(|(start, end)| value >= *start && value <= *end)
+    }
+
+    /// Whether `ip` may be analyzed as a DNS tunnel source.
+    #[must_use]
+    pub fn allows_source(&self, ip: IpAddr) -> bool {
+        is_internal_ip(ip) || self.matches_asset_network(ip)
+    }
+}
+
+/// Map an address to the ClickHouse `IPv6` column representation:
+/// IPv4-mapped IPv6 is folded to IPv4 and then stored as `::ffff:a.b.c.d`,
+/// matching [`ipv6_range`] and the ingestion layer.
+fn clickhouse_ipv6_value(ip: IpAddr) -> u128 {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => (0xffff_u128 << 32) | u128::from(u32::from(v4)),
+        IpAddr::V6(v6) => u128::from(v6),
     }
 }
 
@@ -761,14 +855,19 @@ struct DnsGroup {
 }
 
 /// Analyze all DNS query observations and return tunnel/hidden-channel
-/// findings.
+/// findings. Only sources allowed by `scope` (internal addresses or manually
+/// maintained asset networks) are considered; destinations are unrestricted.
 #[must_use]
 pub fn analyze_dns_tunnel(
     observations: &[DnsQueryObservation],
     config: &BehaviorConfig,
+    scope: &DnsSourceScope,
 ) -> Vec<Finding> {
     let mut groups: BTreeMap<(String, String), DnsGroup> = BTreeMap::new();
     for obs in observations {
+        if !scope.allows_source(obs.src_ip) {
+            continue;
+        }
         let normalized = normalize_domain(&obs.query);
         if normalized.full.is_empty() || normalized.labels.len() < 2 {
             continue;
@@ -3023,6 +3122,30 @@ mod tests {
         value.parse().unwrap()
     }
 
+    fn tunnel_observations(src: &str, base_domain: &str) -> Vec<DnsQueryObservation> {
+        let random = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0";
+        (0..25)
+            .map(|index| DnsQueryObservation {
+                src_ip: ip(src),
+                dest_ip: ip("223.5.5.5"),
+                dest_port: 53,
+                proto: "UDP".to_owned(),
+                query: format!("{random}{index:02}.{base_domain}"),
+                query_type: if index % 5 == 0 {
+                    "TXT".to_owned()
+                } else {
+                    "A".to_owned()
+                },
+                rcode: if index % 4 == 0 {
+                    "NXDOMAIN".to_owned()
+                } else {
+                    "NOERROR".to_owned()
+                },
+                hits: 1,
+            })
+            .collect()
+    }
+
     #[test]
     fn severity_and_confidence_follow_the_score_mapping() {
         for (score, severity) in [(0, 4), (69, 4), (70, 3), (84, 3), (85, 2), (100, 2)] {
@@ -3218,7 +3341,8 @@ mod tests {
                 hits: 1,
             })
             .collect();
-        let findings = analyze_dns_tunnel(&observations, &config);
+        let scope = DnsSourceScope::default();
+        let findings = analyze_dns_tunnel(&observations, &config, &scope);
         assert_eq!(findings.len(), 1);
         let finding = &findings[0];
         assert_eq!(finding.model, "dns_tunnel");
@@ -3233,6 +3357,147 @@ mod tests {
         assert_eq!(finding.dedup_key, "10.0.0.5|example.com");
         let samples = finding.evidence["sample_queries"].as_array().unwrap();
         assert!(!samples.is_empty() && samples.len() <= 3);
+    }
+
+    #[test]
+    fn dns_tunnel_source_scope_excludes_public_sources_by_default() {
+        let config = BehaviorConfig::default();
+        let scope = DnsSourceScope::default();
+        assert!(scope.allows_source(ip("10.0.0.5")));
+        assert!(scope.allows_source(ip("::ffff:10.0.0.5")));
+        assert!(scope.allows_source(ip("fd00::1")));
+        assert!(!scope.allows_source(ip("223.5.5.5")));
+        assert!(!scope.allows_source(ip("::ffff:223.5.5.5")));
+        assert!(scope.asset_ranges().is_empty());
+
+        let public = tunnel_observations("223.5.5.5", "cdn.example.com");
+        assert!(analyze_dns_tunnel(&public, &config, &scope).is_empty());
+
+        let internal = tunnel_observations("10.0.0.5", "tunnel.example.com");
+        assert_eq!(analyze_dns_tunnel(&internal, &config, &scope).len(), 1);
+    }
+
+    #[test]
+    fn dns_tunnel_source_scope_allows_manual_asset_networks() {
+        let config = BehaviorConfig::default();
+        let scope = DnsSourceScope::from_asset_cidrs([
+            "203.0.113.0/24",
+            "2001:db8::/32",
+            "::ffff:198.51.100.0/120",
+            "2001:db9::7",
+        ])
+        .unwrap();
+        for allowed in [
+            "203.0.113.42",
+            "::ffff:203.0.113.42",
+            "2001:db8::1234",
+            "198.51.100.9",
+            "2001:db9::7",
+        ] {
+            assert!(scope.allows_source(ip(allowed)), "{allowed}");
+            let observations = tunnel_observations(allowed, "asset.example.com");
+            assert_eq!(
+                analyze_dns_tunnel(&observations, &config, &scope).len(),
+                1,
+                "{allowed} must be analyzed"
+            );
+        }
+        for denied in [
+            "223.5.5.5",
+            "::ffff:223.5.5.5",
+            "203.0.114.1",
+            "198.51.101.9",
+            "2001:db9::8",
+            "2001:dba::1",
+        ] {
+            assert!(!scope.allows_source(ip(denied)), "{denied}");
+            let observations = tunnel_observations(denied, "other.example.com");
+            assert!(
+                analyze_dns_tunnel(&observations, &config, &scope).is_empty(),
+                "{denied} must be excluded"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_source_scope_bare_ipv4_and_invalid_cidrs() {
+        let config = BehaviorConfig::default();
+        let scope = DnsSourceScope::from_asset_cidrs(["198.51.100.20"]).unwrap();
+        assert_eq!(scope.asset_ranges().len(), 1);
+        for allowed in ["198.51.100.20", "::ffff:198.51.100.20"] {
+            assert!(scope.allows_source(ip(allowed)), "{allowed}");
+            let observations = tunnel_observations(allowed, "bare-v4.test");
+            assert_eq!(
+                analyze_dns_tunnel(&observations, &config, &scope).len(),
+                1,
+                "{allowed} must be analyzed"
+            );
+        }
+        for denied in ["198.51.100.21", "223.5.5.5", "::ffff:198.51.100.21"] {
+            assert!(!scope.allows_source(ip(denied)), "{denied}");
+            let observations = tunnel_observations(denied, "other-v4.test");
+            assert!(
+                analyze_dns_tunnel(&observations, &config, &scope).is_empty(),
+                "{denied} must be excluded"
+            );
+        }
+
+        let empty = DnsSourceScope::from_asset_cidrs(std::iter::empty::<&str>()).unwrap();
+        assert!(empty.asset_ranges().is_empty());
+        assert!(!empty.allows_source(ip("198.51.100.20")));
+
+        let all_invalid = DnsSourceScope::from_asset_cidrs([
+            "",
+            "not-a-cidr",
+            "10.0.0.0/33",
+            "10.0.0.0/-1",
+            "2001:db8::/129",
+            "10.0.0.0/8/16",
+        ])
+        .unwrap();
+        assert!(all_invalid.asset_ranges().is_empty());
+        assert!(!all_invalid.matches_asset_network(ip("10.0.0.1")));
+        assert!(!all_invalid.allows_source(ip("203.0.113.1")));
+
+        let malicious = DnsSourceScope::from_asset_cidrs([
+            "'; DROP TABLE asset_networks; --",
+            "203.0.113.1/24 OR 1=1",
+            "10.0.0.1\n, 223.5.5.5",
+        ])
+        .unwrap();
+        assert!(malicious.asset_ranges().is_empty());
+        assert!(!malicious.allows_source(ip("203.0.113.1")));
+    }
+
+    #[test]
+    fn dns_source_scope_merges_ranges_caps_and_handles_zero_prefix() {
+        let merged =
+            DnsSourceScope::from_asset_cidrs(["10.0.0.0/25", "10.0.0.128/25", "invalid"]).unwrap();
+        assert_eq!(merged.asset_ranges().len(), 1);
+        assert!(merged.matches_asset_network(ip("10.0.0.200")));
+        assert!(!merged.matches_asset_network(ip("10.0.1.1")));
+
+        let overlapping =
+            DnsSourceScope::from_asset_cidrs(["10.0.0.0/8", "10.1.0.0/16", "2001:db8::/32"])
+                .unwrap();
+        assert_eq!(overlapping.asset_ranges().len(), 2);
+
+        let v4_all = DnsSourceScope::from_asset_cidrs(["0.0.0.0/0"]).unwrap();
+        assert!(v4_all.allows_source(ip("223.5.5.5")));
+        assert!(v4_all.allows_source(ip("::ffff:223.5.5.5")));
+        assert!(!v4_all.allows_source(ip("2001:db8::1")));
+
+        let v6_all = DnsSourceScope::from_asset_cidrs(["::/0"]).unwrap();
+        assert!(v6_all.allows_source(ip("2001:db8::1")));
+        assert!(v6_all.allows_source(ip("223.5.5.5")));
+
+        let too_many: Vec<String> = (0..=MAX_DNS_ASSET_RANGES)
+            .map(|index| format!("2001:db8:{index:x}::1"))
+            .collect();
+        assert_eq!(
+            DnsSourceScope::from_asset_cidrs(&too_many),
+            Err(MAX_DNS_ASSET_RANGES + 1)
+        );
     }
 
     #[test]
