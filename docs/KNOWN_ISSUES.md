@@ -1885,6 +1885,28 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `docs/P4_ACCEPTANCE.md` §8.1 与 `docs/UAT.md` §8.6。
 - **后续阶段**：UAT M6 待执行项；未验证前不得记为通过。
 
+### 7.5 Suricata AF_PACKET ring 与冷启动超时（已缓解，需重新渲染生效）
+
+- **现状**：AF_PACKET 模板此前缺 `ring-size`，Suricata 按
+  `max-pending-packets * 2 / threads` 推导（默认 `max-pending-packets=1024`、8
+  线程只有 256 包/线程），配合 1 MiB `block-size` 每 worker 只有一个块；44.160
+  真实流量实测持续约 3.5% 内核丢包。模板已补 `ring-size: 16384`（约 26
+  MiB/worker，8 worker 约 208 MiB），44.160 补后实测丢包降为 0；`buffer-size`
+  只是 SO_RCVBUF，不决定 mmap ring。大规则集（~53.7 万条）冷启动实测 877 秒，
+  超过 systemd 默认超时或常见的 300 秒 drop-in，通用
+  `suricata.service.d/sentinel.conf` 已补 `TimeoutStartSec=1800`。
+- **影响**：只改仓库模板与通用 drop-in，不会改动已部署主机的
+  `suricata.yaml`/额外 drop-in。未重新渲染或仍被排序靠后的 drop-in（如
+  `zz-*.conf`）以更短 `TimeoutStartSec` 覆盖的主机，仍会缺少 ring-size 或启动
+  超时被杀；44.160 主机侧另行处理。
+- **规避**：升级后执行 `sentinel capture render` 并重启 Suricata，用
+  `suricata --dump-config -c /run/sentinel/suricata.yaml | grep '^af-packet\.0\.ring-size'`
+  确认 `af-packet.0.ring-size = 16384`（配置路径不同时按实际路径传）；用
+  `systemctl show suricata -p TimeoutStartUSec` 确认启动超时未被后续 drop-in
+  覆盖（修改后先 `systemctl daemon-reload`）。
+- **后续阶段**：模板/配置已固化；真实 300 Mbps 线速下的丢包验收仍属 §7.2 的
+  UAT M1/M3 待执行项。
+
 ## 8. P3 延期项在 P4 的处置与 P5 收口
 
 ### 8.0 P5 收口说明（v1.0.0）

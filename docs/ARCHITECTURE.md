@@ -88,6 +88,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 - 模板由 `sentinel capture render` 渲染到 `paths.run_dir/suricata.yaml`（默认 `/run/sentinel/suricata.yaml`），**不写** `/etc/suricata`。
 - 渲染实现（`crates/sentinel/src/cli.rs` 的 `resolve_engine`）：`capture.mode = auto`（默认）与 `af-packet` 渲染 AF_PACKET 模板；`capture.mode = af-xdp` 或显式 `--engine af-xdp` 渲染 AF_XDP 模板，不降级。配置注释仍保留「auto 优先 AF_XDP、失败回退」的旧口径（`config/sentinel.example.toml:31`、`crates/sentinel/src/config.rs:52,572`）；能力探测与失败回退的尝试只属于开发辅助脚本 `scripts/suricata-dev.sh --mode auto` 的用法。部署 README 已按当前渲染行为描述（`--engine auto` 跟随 `capture.mode`，仅 `af-xdp` 渲染 AF_XDP）。
+- AF_PACKET 模板的 `af-packet` 段显式设置 `ring-size: 16384`（每线程包数，~26 MiB/worker）：`buffer-size` 仅是 SO_RCVBUF，mmap ring 由 `ring-size` 与 `block-size` 决定；不设置时 Suricata 按 `max-pending-packets * 2 / threads` 推导，8 线程仅 256 包/线程（单个 1 MiB 块），持续流量下会内核丢包。升级模板后需重新 render 并用 `suricata --dump-config` 核对 `af-packet.0.ring-size`。
 - Suricata 以独立 systemd 服务运行（见 3.6 节），Sentinel 进程不抓包，因此不持有抓包 capability。
 
 #### EVE 输出
@@ -386,7 +387,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - `sentinel.service`：`Type=simple`，`User=sentinel`、`Group=sentinel-capture`，`ExecStart=/usr/bin/sentinel serve --config /etc/sentinel/sentinel.toml`；`RuntimeDirectory=sentinel`（0750，`Preserve=yes`，跨重启保留 `/run/sentinel`）；加固项 `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、空 `CapabilityBoundingSet`、`ReadWritePaths=/var/lib/sentinel /var/log/sentinel /run/sentinel`；`LimitNOFILE=65536`、`CPUWeight=100`、`MemoryMax=2G`。
 - `sentinel-control.socket`：监听 `/run/sentinel-control/control.sock`，socket 激活，`SocketUser=sentinel`、`SocketGroup=sentinel-capture`、`SocketMode=0600`。
 - `sentinel-control@.service`：按连接启动的 root oneshot helper（`/usr/lib/sentinel/scripts/service-control-helper.py`），`TimeoutStartSec=1800`。
-- drop-in `suricata.service.d/sentinel.conf`：`MemoryMax=6G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`。
+- drop-in `suricata.service.d/sentinel.conf`：`MemoryMax=6G`、`CPUWeight=200`、`Nice=10`、`IOWeight=100`、`TimeoutStartSec=1800`（~53.7 万条规则冷启动实测 877 秒，需避免被 systemd 启动超时杀掉）。
 - drop-in `clickhouse-server.service.d/sentinel.conf`：`MemoryMax=6G`、`CPUWeight=100`、`Nice=10`、`IOWeight=100`。
 
 #### 权限分离

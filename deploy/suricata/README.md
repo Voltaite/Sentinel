@@ -71,6 +71,37 @@ sentinel capture render --out /tmp/s.yaml --threads 3 --promisc no \
 这只是开发辅助：固定网卡队列、驱动绑定、网卡 offload 等生产调优仍由
 `docs/PLAN.md` §5 的主机准备负责。
 
+## AF_PACKET 环形缓冲与丢包
+
+AF_PACKET 模板的 `af-packet` 段显式设置：
+
+```yaml
+    buffer-size: 33554432
+    ring-size: 16384
+    block-size: 1048576
+```
+
+- `buffer-size` 只是抓包 socket 的 `SO_RCVBUF`，**不**决定 mmap 环形缓冲大小。
+- 包 ring 由 `ring-size`（每线程包数）与 `block-size`（每块字节数）决定。
+  `ring-size` 未设置时 Suricata 按 `max-pending-packets * 2 / threads` 推导：
+  默认 `max-pending-packets=1024`，8 线程只剩 256 包/线程，只够一个 1 MiB 块；
+  持续流量下 ring 饱和会导致内核丢包（44.160 实测约 3.5%）。
+- 模板固定 `ring-size: 16384`，按 ~1600 字节帧约 26 MiB/worker（8 worker 约
+  208 MiB），给突发流量留足缓冲。
+- AF_XDP 模板没有 `af-packet` 段，也没有 `ring-size` 项，无需同步。
+
+部署或升级模板后重新 `sentinel capture render` 并重启 Suricata，再用
+`suricata --dump-config` 核对生效值：
+
+```sh
+sudo suricata --dump-config -c /run/sentinel/suricata.yaml \
+    | grep '^af-packet\.0\.ring-size'
+# 期望：af-packet.0.ring-size = 16384
+```
+
+`-c` 指向实际加载的渲染配置（默认路径 `/run/sentinel/suricata.yaml`；部署路径
+不同时按主机实际路径传）。
+
 模板的 `vars` 除了 `HOME_NET`/`EXTERNAL_NET`，还定义 ET Open 规则会用到的
 `HTTP_SERVERS`、`SMTP_SERVERS`、`SQL_SERVERS`、`DNS_SERVERS`、
 `TELNET_SERVERS` 和 `ORACLE_PORTS`/`SSH_PORTS`。缺一个变量，Suricata 会在启动时

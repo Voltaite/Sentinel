@@ -46,6 +46,49 @@ DNS 隧道模型此前分析所有 DNS 源的查询；公网 DNS 解析器（公
   ClickHouse ignored 用例经 SSH 隧道连接 44.160 的 ClickHouse 隔离库实测 **12
   passed / 0 failed**（独立 throwaway 库，跑后已清理、未触碰生产 `sentinel` 库）。
 
+### Suricata AF_PACKET ring-size 与启动超时（2026-12-26）
+
+**背景**
+
+44.160 真实流量排查发现 Suricata `af-packet` 模板缺少 `ring-size`：Suricata 按
+`max-pending-packets * 2 / threads` 推导，默认 `max-pending-packets=1024`、8 线程
+只有 256 包/线程，配合 1 MiB `block-size` 每 worker 只有一个块，持续流量下约 3.5%
+内核丢包；在主机上补 `ring-size: 16384` 后丢包降为 0（8 worker × 26 MiB）。
+同时 53.7 万条规则冷启动耗时 877 秒，超过 systemd 默认/额外 drop-in 的
+`TimeoutStartSec=300s`，重启会在启动过程中被超时杀掉。
+
+**主要变化**
+
+- `deploy/suricata/suricata-af-packet.yaml.tmpl`：`af-packet` 段在 `buffer-size`
+  与 `block-size` 之间新增 `ring-size: 16384`；注释更正为 `buffer-size` 仅设置
+  SO_RCVBUF，mmap ring 由 `ring-size`（每线程包数）与 `block-size` 决定，未设置
+  `ring-size` 时的默认推导只有 256 包/线程、单个 1 MiB 块会成为丢包瓶颈；16384
+  约 26 MiB/worker（~1600B 帧）。AF_XDP 模板没有 `af-packet`/`ring-size` 段，不改。
+- `deploy/systemd/suricata.service.d/sentinel.conf`：`[Service]` 下新增
+  `TimeoutStartSec=1800` 并注释原因（大规则集冷启动可超 5 分钟，过短会被 systemd
+  杀掉导致启动失败与采集中断）。`scripts/verify-package.sh`/`scripts/install.sh`
+  与 `scripts/package.sh` 按文件安装/通用 drop-in 结构校验，无需同步修改。
+- `crates/sentinel/src/cli.rs`：`rendering_uses_the_capture_settings` 增加
+  AF_PACKET 渲染断言（`ring-size: 16384` 与 `buffer-size`/`block-size` 相对顺序、
+  `cluster-type: cluster_flow`、`threads` 占位符等）。
+- 文档同步：`deploy/suricata/README.md`（ring 作用、默认缺省丢包坑、16384 估算与
+  `suricata --dump-config` 核对）、`deploy/systemd/README.md`（`TimeoutStartSec=1800`
+  及原因）、`docs/ADMIN.md` §2.5、`docs/ARCHITECTURE.md` §3.1/§3.6、
+  `docs/KNOWN_ISSUES.md` §7.5、`CONTEXT.md`。
+
+**测试与门禁**
+
+- 在当前构建/测试机 workspace 实测：`cargo fmt --all -- --check` 通过；`cargo
+  clippy --workspace --all-targets -- -D warnings` 通过；`cargo test -p sentinel
+  --lib cli` **70 passed / 0 failed / 2 ignored**（700 filtered out，含新增
+  `ring-size: 16384` 渲染断言）；`cargo test --workspace` **1041 passed / 0
+  failed / 45 ignored**（36 个 `test result` 行，sentinel lib 769 passed / 3
+  ignored；新增断言在既有 `cli::tests` 用例内，不新增测试用例数）。
+  `bash -n scripts/verify-package.sh scripts/install.sh scripts/package.sh
+  scripts/uninstall.sh` 与 `git diff --check` 通过；按
+  `scripts/verify-package.sh` 的 drop-in 行规则核对新 `TimeoutStartSec=1800`
+  通过。
+
 ### 规则重载总超时配置（`rules.reload_timeout_ms`，2026-12-25）
 
 **背景**

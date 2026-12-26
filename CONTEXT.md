@@ -4706,3 +4706,33 @@
 - **测试**：`models.rs` 适配既有 DNS 隧道用例并新增 4 个单测（公网源默认排除/内网源放行；IPv4 CIDR、IPv6 CIDR、裸 IPv6 IP、IPv4-mapped 资产放行与不匹配公网源排除；裸 IPv4 资产 `198.51.100.20` 按 /32 放行/排除且空输入、全无效与恶意字符串 CIDR 均被跳过不生效；重叠/相邻合并、`0.0.0.0/0` 只放开 IPv4/mapped、`::/0` 放开全部 IPv6 与 mapped、257 个区间返回超限）；`queries.rs` 新增 3 个 SQL 构造单测（无资产仅内网谓词且条件在 `GROUP BY`/`LIMIT` 前；资产区间以 6 个 `toIPv6(?)` 绑定参数出现在 `GROUP BY`/`LIMIT` 前、顺序为 mapped IPv4 再 IPv6、SQL 文本不含原始 CIDR；`0.0.0.0/0`、`::/0` 与裸 IPv4 资产的 `toIPv6(?)` 绑定文本与参数数量）；`mod.rs` 新增 2 个回退单测（`asset_networks` 表不存在时读取失败回退内网源、可正常读取资产网段并在 257 个区间时回退内网源）；`tests/behavior_detection.rs` 现有查询边界用例适配新签名并新增 ignored ClickHouse 用例 `dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`（基准域改为两标签 `public-noise.test`/`internal-tunnel.test`/`asset-tunnel.test`，公网源 223.5.5.5 查询在 SQL 侧被过滤且不告警，内网源 10.0.0.5 与公网手工资产源 203.0.113.50 各产生 1 条 DNS 隧道告警，evidence `base_domain`/`queries` 与 `normalize_domain` 一致）。实测：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test -p sentinel --lib behavior` **67 passed**；`cargo test --workspace` **1050 passed / 0 failed / 46 ignored**（基线 1041/45 + 9 个新单测与 1 个新 ignored 用例）。`behavior_detection` 的 ignored 用例经 SSH 隧道连接 44.160 的 ClickHouse（独立 throwaway 库，跑后已清理、未触碰生产 `sentinel` 库）实测 **12 passed / 0 failed / 0 ignored**（含新增 `dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`）；前端未改未运行 web 门禁。
 - **已知限制**：未手工登记的公网源不再检测（无手工资产时公网源主机不检测，可能漏报公网主机自身发起的 DNS 隧道）；把公网主机/网段登记为资产后可重新纳入，`0.0.0.0/0` 放开全部 IPv4（mapped）源、`::/0` 放开全部 IPv6 及 IPv4-mapped（即 IPv4）源；合并后资产区间超过 256 个或 `asset_networks` 读取失败的那一轮只检查内网源（warn 日志）；无效/损坏的 CIDR 行被静默跳过；每轮 `load_asset_network_cidrs` 全表读取 `asset_networks` 无行数保护；合并后上限 256 个区间即最多 256 个 OR 区间 / 512 个绑定参数，极端情况下 SQL 变重可能触及 `query_timeout_ms`。口径差异：`DnsSourceScope`/SQL 先把 IPv4 映射成 `::ffff:a.b.c.d` 再与 IPv6 区间比较，因此在 prefix < 96 的 IPv6 网段（如 `::/0`、`::ffff:0:0/95`）上 mapped IPv4 可能命中该 IPv6 区间；`AssetIndex::lookup` 先把地址折叠为 IPv4 并只查 V4 索引，不会命中这类 IPv6 网段（与当前 SQL/`ipv6_range` 口径一致，属于已知差异）。模型与 SQL 共用同一规范化/合并结果以保持口径一致。
 - **文档指针**：`docs/USER.md`（告警详情行为证据、行为检测告警与基线、设置页行为检测）；`docs/ADMIN.md` §2.8；`docs/ARCHITECTURE.md` §3.3/§6.1/§6.2；`docs/KNOWN_ISSUES.md` §4.11；`docs/CHANGELOG.md` 未发布条目；`config/sentinel.example.toml`。
+
+## Suricata AF_PACKET ring-size 与启动超时（2026-12-26）
+
+- **根因**：44.160 真实流量排查确认 `deploy/suricata/suricata-af-packet.yaml.tmpl` 的
+  `af-packet` 段缺少 `ring-size`，Suricata 按 `max-pending-packets*2/threads` 推导
+  （默认 `max-pending-packets=1024`、8 线程只有 256 包/线程），配合 1 MiB
+  `block-size` 每 worker 只有一个块，持续约 3.5% 内核丢包；`buffer-size` 只是
+  SO_RCVBUF，不决定 mmap ring。另 53.7 万条规则冷启动耗时 877 秒，超过 systemd
+  默认/额外 drop-in 的 `TimeoutStartSec=300s`，重启被超时杀掉。
+- **改动**：模板 `af-packet` 段在 `buffer-size` 与 `block-size` 之间新增
+  `ring-size: 16384` 并修正注释（~26 MiB/worker，~1600B 帧；AF_XDP 模板无该段，
+  不动）；`deploy/systemd/suricata.service.d/sentinel.conf` 新增
+  `TimeoutStartSec=1800`（大规则集冷启动保护）；`crates/sentinel/src/cli.rs` 的
+  `rendering_uses_the_capture_settings` 补 AF_PACKET 渲染断言。打包/安装脚本无需
+  改（已验证 `verify-package.sh` 只做 drop-in 结构校验）。文档同步
+  `deploy/suricata/README.md`、`deploy/systemd/README.md`、`docs/ADMIN.md` §2.5、
+  `docs/ARCHITECTURE.md` §3.1/§3.6、`docs/KNOWN_ISSUES.md` §7.5、`docs/CHANGELOG.md`。
+- **实测**：44.160 主机补 `ring-size: 16384` 后丢包 3.5% → 0（8 worker × 26 MiB）；
+  大规则集冷启动 877s。本切片未改 44.160 主机配置（主机侧另行处理）。
+- **测试**：在当前构建/测试机 workspace 实测 `cargo fmt --all -- --check` 通过；
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test -p
+  sentinel --lib cli` **70 passed / 0 failed / 2 ignored**（700 filtered out，含
+  新增 `ring-size: 16384` 渲染断言）；`cargo test --workspace` **1041 passed /
+  0 failed / 45 ignored**（36 个 `test result` 行，sentinel lib 769 passed / 3
+  ignored）。`bash -n scripts/verify-package.sh scripts/install.sh
+  scripts/package.sh scripts/uninstall.sh` 与 `git diff --check` 通过；按
+  `verify-package.sh` 规则核对 drop-in 结构通过。
+- **文档指针**：`deploy/suricata/README.md`；`deploy/systemd/README.md`；
+  `docs/ADMIN.md` §2.5；`docs/ARCHITECTURE.md` §3.1/§3.6；`docs/KNOWN_ISSUES.md`
+  §7.5；`docs/CHANGELOG.md` 未发布条目。
