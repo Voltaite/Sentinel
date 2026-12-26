@@ -111,6 +111,15 @@ pub async fn load_seen_keys(
     Ok(keys.into_iter().collect())
 }
 
+/// Load every manually maintained asset network CIDR (all asset types).
+pub async fn load_asset_network_cidrs(pool: &SqlitePool) -> Result<Vec<String>> {
+    let cidrs: Vec<String> = sqlx::query_scalar("SELECT cidr FROM asset_networks ORDER BY cidr")
+        .fetch_all(pool)
+        .await
+        .context("failed to load asset networks")?;
+    Ok(cidrs)
+}
+
 /// SQLite `IN (...)` chunk size for [`load_existing_seen_keys`].
 pub const SEEN_KEY_QUERY_CHUNK: usize = 100;
 /// Rows per multi-row INSERT statement in [`seed_seen_baseline`].

@@ -318,6 +318,9 @@ beacon_enabled = true
 beacon_min_connections = 12
 beacon_max_jitter = 0.25
 # DNS 隧道 / 隐蔽信道模型开关、最小查询数与最小香农熵。
+# 只分析内网源地址或手工资产网段（asset_networks，含公网网段）来源的 DNS 查询，
+# 目的地址不限；0.0.0.0/0 放开全部 IPv4（mapped）源，::/0 放开全部 IPv6 及
+# IPv4-mapped（即 IPv4）源；未登记的公网源不告警。
 dns_tunnel_enabled = true
 dns_tunnel_min_queries = 20
 dns_tunnel_min_entropy = 3.5

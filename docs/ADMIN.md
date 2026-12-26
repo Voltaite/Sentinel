@@ -741,7 +741,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 | `beacon_enabled` | `true` | 周期信标模型开关 |
 | `beacon_min_connections` | `12` | 4..=1000 |
 | `beacon_max_jitter` | `0.25` | 0.01..=1.0（间隔标准差/均值上限） |
-| `dns_tunnel_enabled` | `true` | DNS 隧道模型开关 |
+| `dns_tunnel_enabled` | `true` | DNS 隧道模型开关（只分析内网源或手工资产网段来源的查询，目的不限） |
 | `dns_tunnel_min_queries` | `20` | 5..=10000 |
 | `dns_tunnel_min_entropy` | `3.5` | 0.0..=8.0 |
 | `mining_enabled` | `true` | 疑似挖矿模型开关 |
@@ -802,6 +802,23 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   DNS `answers` 在 SQL 内先过滤掉每条 >255 字节的应答，再取过滤后最多前 8 条；内网发现谓词直接在
   IPv6 列上用区间比较（IPv4 以 `::ffff:` 映射）覆盖 RFC1918/CGNAT/ULA/链路本地，
   不再逐行 `toString`/`isIPAddressInRange`。
+- DNS 隧道源范围：只分析 `is_internal_ip(src_ip)`（RFC1918/CGNAT/IPv6 ULA/链路本地）
+  或 `src_ip` 命中任意手工资产网段（`asset_networks.cidr`，不按 `asset_type` 过滤，
+  含公网资产）的 DNS 查询，目的地址不限（内网源→内网 DNS 转发器与内网源→公网
+  解析器都保留）。手工资产网段每轮从 SQLite 读取，经 `enrich::asset::ipv6_range`
+  做与资产富化相同的规范化（裸 IP 按 /32 或 /128、host 位清零、IPv4-mapped IPv6
+  折叠为 IPv4 网段）并映射到 ClickHouse `IPv6` 列表示（IPv4 为 `::ffff:a.b.c.d`），
+  排序合并重叠/相邻区间后以 `?` 参数绑定拼接 `OR` 条件，放在 `fetch_dns_queries`
+  的 `WHERE` 中、`GROUP BY`/`LIMIT 20000` 之前，公网源噪声不会挤占 LIMIT。模型
+  `analyze_dns_tunnel` 用同一个 `DnsSourceScope` 在入口复核源地址，不满足条件的源
+  不产生 finding。合并后的区间超过 `MAX_DNS_ASSET_RANGES = 256` 时本轮记 warn 并
+  回退为只检查内网源；读取 `asset_networks` 失败时同样只 warn 并按内网源继续，
+  不拖垮其它模型。无效/损坏的 CIDR 行在构造 scope 时静默跳过；`asset_networks`
+  每轮全表读取（无行数保护），合并后最多 256 个区间（最多 512 个绑定参数），
+  极端情况下 SQL 变重可能触及 `query_timeout_ms`。边界：`0.0.0.0/0` 放开全部
+  IPv4（mapped）源，`::/0` 放开全部 IPv6 及 IPv4-mapped（即 IPv4）源；无手工
+  资产时公网源主机不检测；阈值、证据、summary、dedup_key、SID 与冷却语义不变，
+  不新增配置项。
 - 模型过滤与判定：beacon 与 mining flow 在 SQL 与模型入口使用同口径排除
   unspecified（`0.0.0.0`/`::`）、链路本地（`169.254/16`、`fe80::/10`）、多播
   （`224/4`、`ff00::/8`）、广播 `255.255.255.255` 目标、标准周期基础服务目的端口
@@ -817,7 +834,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `domain_match`、`small_share`、`periodic`、`interval_median_secs`、
   `interval_jitter`；域名-only 证据保留原有键并补充 `trigger`、`strong_domain`、
   `domain_match` 等。评分 0–100 与 severity 映射不变（仅矿池端口 80 分/中 3、仅强
-  域名 70 分/中 3，组合或与固定小包/周期叠加可到 100 分/高 2）。
+  域名 70 分/中 3，组合或与固定小包/周期叠加可到 100 分/高 2）。DNS 隧道模型按
+  `(src, base_domain)` 聚合，最少查询数 + 香农熵/长子域（≥40 字符）/标签深度（≥5）
+  任一触发，源地址限定为内网或手工资产网段，目的地址不限。
 - 内网发现（`new_host` / `new_service`）过滤与阈值（本次修复，不新增配置项，`[behavior]`
   仍 27 项）：发现 SQL 在聚合/LIMIT 前复用周期基础流量排除（unspecified/链路本地/
   多播/广播、周期基础服务端口、ICMP 族、`app_proto=dns`，`app_proto`/`proto`
