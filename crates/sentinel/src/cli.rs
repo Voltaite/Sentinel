@@ -3345,6 +3345,16 @@ mod tests {
         .unwrap();
 
         assert!(rendered.contains("threads: 3"), "{rendered}");
+        assert!(
+            rendered.contains("cluster-type: cluster_flow"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "    buffer-size: 33554432\n    ring-size: 16384\n    block-size: 1048576"
+            ),
+            "{rendered}"
+        );
         assert!(rendered.contains("disable-promisc: yes"), "{rendered}");
         assert!(rendered.contains("interface: \"eth0\""), "{rendered}");
         assert!(
@@ -3383,6 +3393,8 @@ mod tests {
         assert!(alerts.contains("max-files: 8"), "{alerts}");
         assert!(alerts.contains("mode: multi"), "{alerts}");
         assert!(alerts.contains("conditional: alerts"), "{alerts}");
+        assert!(alerts.contains("cluster-type: cluster_flow"), "{alerts}");
+        assert!(alerts.contains("ring-size: 16384"), "{alerts}");
         assert!(first_unrendered_placeholder(&alerts).is_none());
 
         config.pcap.mode = Some(crate::config::PcapMode::All);
@@ -3429,6 +3441,8 @@ mod tests {
                 rendered.contains("      ja4-fingerprints: yes"),
                 "{rendered}"
             );
+            // AF_XDP has no af-packet block and no ring-size option.
+            assert!(!rendered.contains("ring-size"), "{rendered}");
             assert!(first_unrendered_placeholder(&rendered).is_none());
         }
     }

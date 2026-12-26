@@ -453,6 +453,23 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 # 默认写到 <paths.run_dir>/suricata.yaml；可用 --out/--engine/... 覆盖
 ```
 
+- **AF_PACKET ring**：AF_PACKET 模板（`capture.mode = auto`/`af-packet`）的
+  `af-packet` 段显式设置 `ring-size: 16384`、`block-size: 1048576`、
+  `buffer-size: 33554432`。`buffer-size` 只是 SO_RCVBUF，**不是** mmap ring；
+  ring 由 `ring-size`（每线程包数）与 `block-size` 决定。未设置 `ring-size` 时
+  Suricata 按 `max-pending-packets * 2 / threads` 推导，默认
+  `max-pending-packets=1024`、8 线程只有 256 包/线程，仅够一个 1 MiB 块，持续流量
+  下会丢包（44.160 实测约 3.5% 内核丢包）；`ring-size: 16384` 约 26 MiB/worker，
+  实测丢包降为 0。部署或升级模板后需重新 `capture render` 并重启 Suricata，用
+  `suricata --dump-config -c /run/sentinel/suricata.yaml |
+  grep '^af-packet\.0\.ring-size'` 核对（期望
+  `af-packet.0.ring-size = 16384`；配置路径不同时按实际路径传）。AF_XDP 模板
+  没有该段。
+- **Suricata 启动超时**：`deploy/systemd/suricata.service.d/sentinel.conf` 设
+  `TimeoutStartSec=1800`。合并后 ~53.7 万条规则冷启动实测 877 秒，systemd 默认
+  超时或 300 秒的 drop-in 会在启动中途杀掉 Suricata，导致启动失败与采集中断；
+  修改 drop-in 后执行 `systemctl daemon-reload`。
+
 ### 2.5 告警抑制（syslog 外发过滤）
 
 抑制规则存放在 SQLite `suppressions`（迁移 `0007_suppressions_window.sql`），只作用于

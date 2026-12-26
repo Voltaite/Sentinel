@@ -62,8 +62,15 @@ af-packet:
     use-mmap: yes
     tpacket-v3: yes
     disable-promisc: {{disable_promisc}}
-    # Large enough for a 10 GbE burst before the kernel ring wraps.
+    # `buffer-size` only sets SO_RCVBUF on the capture socket; it does not size
+    # the mmap ring. The ring holds `ring-size` packets per thread in
+    # `block-size`-byte blocks. When `ring-size` is unset Suricata derives it
+    # from max-pending-packets*2/threads: with the default 1024 and 8 threads
+    # that leaves 256 packets/thread, which fits in a single 1 MiB block, so
+    # sustained traffic saturates the ring and the kernel drops packets.
+    # 16384 packets/thread is about 26 MiB per worker at ~1600-byte frames.
     buffer-size: 33554432
+    ring-size: 16384
     block-size: 1048576
 
 outputs:

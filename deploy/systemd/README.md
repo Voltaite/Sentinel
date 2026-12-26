@@ -51,8 +51,16 @@ ClickHouse 密码与规则源 `auth_key` 可通过 WebUI 或 HTTP settings API
   （`sentinel.conf`/`sentinel.sources`，不存在的路径以 `-` 忽略）；NTP 配置
   目录由 `install.sh` 创建为空目录（`0755 root:root`），helper 不自行创建
   `/etc` 下目录。
-- `suricata.service.d/sentinel.conf`：Suricata 的 resource drop-in。
+- `suricata.service.d/sentinel.conf`：Suricata 的 resource drop-in；除资源限制外
+  设 `TimeoutStartSec=1800`。
 - `clickhouse-server.service.d/sentinel.conf`：ClickHouse 的 resource drop-in。
+
+Suricata 的 `TimeoutStartSec=1800`：合并后 ~53.7 万条规则冷启动实测 877 秒，
+systemd 默认超时或常见的 300 秒 drop-in 覆盖会在启动过程中杀掉 Suricata，导致
+启动失败与采集中断。若另有排序靠后的 drop-in（如 `zz-*.conf`）也设置
+`TimeoutStartSec`，会覆盖本 drop-in，需要清理；修改 drop-in 后用
+`systemctl daemon-reload` 重载，并用
+`systemctl show suricata -p TimeoutStartUSec` 核对。
 
 控制 helper 的部署、权限、升级补齐与排障见 `docs/INSTALL.md` §2、
 `docs/UPGRADE.md` §10、`docs/RUNBOOK.md` §2.1。
