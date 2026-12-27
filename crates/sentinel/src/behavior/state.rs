@@ -9,9 +9,9 @@ use sqlx::SqlitePool;
 pub const COOLDOWN_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 /// Seen-key state older than this is removed during cleanup (180 days).
 pub const SEEN_RETENTION_SECS: i64 = 180 * 24 * 60 * 60;
-/// Sentinel key written together with host/service baseline seeds so an empty
-/// baseline still marks the `(sensor_id, kind)` as initialized. Never pruned
-/// by cleanup.
+/// Sentinel key written together with host/service/new-ASN baseline seeds so
+/// an empty baseline still marks the `(sensor_id, kind)` as initialized. Never
+/// pruned by cleanup.
 pub const BASELINE_MARKER_KEY: &str = "__baseline__";
 
 fn bounded_key(key: &str) -> String {

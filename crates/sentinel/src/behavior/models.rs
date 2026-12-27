@@ -35,11 +35,28 @@ pub const BEACON_MIN_DURATION_SECS: f64 = 60.0;
 /// Cap on flows per beacon candidate; larger groups are high-volume services
 /// and are skipped to keep the heuristic conservative.
 pub const BEACON_MAX_CONNECTIONS: u64 = 500;
+/// Minimum total packets (both directions summed over the group) per flow for
+/// a beacon candidate. Port-scan/retry bursts in the 44.160 production capture
+/// carried one packet per direction per flow (2 total) and accounted for 131
+/// false positives, so groups averaging fewer than 3 packets per flow are
+/// skipped. Must stay in sync with `queries.rs` (`build_beacon_sql`).
+pub const BEACON_MIN_PACKETS_PER_FLOW: u64 = 3;
+/// Maximum distinct destinations for the same `(src_ip, dest_port, proto)`
+/// in the window. A source fanning out to more than 3 destinations on the
+/// same port (13/130 targets in the 44.160 scanner false positives) is a scan
+/// or retry pattern, not a beacon. Must stay in sync with `queries.rs`.
+pub const BEACON_MAX_SOURCE_DESTINATIONS: u64 = 3;
 
 /// DNS tunnel: subdomain length that counts as unusually long.
 pub const DNS_LONG_SUBDOMAIN_LEN: usize = 40;
 /// DNS tunnel: label depth that counts as unusually deep.
 pub const DNS_DEEP_LABEL_DEPTH: usize = 5;
+/// Minimum failed-query ratio needed to treat a long/random-looking DNS query
+/// group as a hidden channel when it has no TXT/NULL/ANY queries at all. CDN
+/// and wildcard CDN responses in the 44.160 production traffic were pure
+/// A/NOERROR with zero failures and zero TXT/NULL/ANY queries (425 false
+/// positives), so that shape is skipped.
+pub const DNS_TUNNEL_MIN_FAILURE_RATIO: f64 = 0.25;
 
 /// Mining flow periodicity: maximum jitter (stddev/mean).
 pub const MINING_MAX_JITTER: f64 = 0.35;
@@ -584,6 +601,15 @@ pub struct BeaconObservation {
     pub bytes_toserver: u64,
     /// Total bytes sent by the destination.
     pub bytes_toclient: u64,
+    /// Total packets from the destination (server/responder side) summed over
+    /// all flows in the group. Used to require response evidence for TCP
+    /// beacons.
+    pub packets_toclient: u64,
+    /// Total packets in both directions summed over all flows in the group.
+    pub total_packets: u64,
+    /// Distinct destinations for the same `(src_ip, dest_port, proto)` in
+    /// the query window.
+    pub source_destinations: u64,
 }
 
 /// Score a beacon finding from connection count, jitter and duration.
@@ -614,8 +640,18 @@ pub fn beacon_score(
 }
 
 /// Analyze one beacon candidate.
+///
+/// Only sources allowed by `scope` (internal addresses plus manually
+/// maintained asset networks) are candidates; external-source periodic
+/// connections are handled by other models/rules. For non-UDP protocols (TCP
+/// and anything else) every connection must show at least one response packet
+/// so SYN-only probes with no established handshake are not beacons.
 #[must_use]
-pub fn analyze_beacon(obs: &BeaconObservation, config: &BehaviorConfig) -> Option<Finding> {
+pub fn analyze_beacon(
+    obs: &BeaconObservation,
+    config: &BehaviorConfig,
+    scope: &DnsSourceScope,
+) -> Option<Finding> {
     if is_excluded_periodic_flow(
         obs.src_ip,
         obs.dest_ip,
@@ -625,8 +661,26 @@ pub fn analyze_beacon(obs: &BeaconObservation, config: &BehaviorConfig) -> Optio
     ) {
         return None;
     }
+    if !scope.allows_source(obs.src_ip) {
+        return None;
+    }
     let min_connections = u64::from(config.beacon_min_connections);
     if obs.connections < min_connections {
+        return None;
+    }
+    // Defense in depth mirroring the SQL predicates: TCP/other protocols
+    // need at least one response packet per connection (UDP keeps its
+    // original semantics and does not require a reply), scanner retries with
+    // a single packet per direction (2 per flow) and sources spread over many
+    // destinations on one port are not beacons.
+    let proto_is_udp = obs.proto.trim().eq_ignore_ascii_case("UDP");
+    if !proto_is_udp && obs.packets_toclient < obs.connections {
+        return None;
+    }
+    if obs.total_packets < obs.connections.saturating_mul(BEACON_MIN_PACKETS_PER_FLOW) {
+        return None;
+    }
+    if obs.source_destinations > BEACON_MAX_SOURCE_DESTINATIONS {
         return None;
     }
     let mut times = obs.times_millis.clone();
@@ -671,6 +725,9 @@ pub fn analyze_beacon(obs: &BeaconObservation, config: &BehaviorConfig) -> Optio
         "jitter": round3(stats.jitter),
         "bytes_toserver": obs.bytes_toserver,
         "bytes_toclient": obs.bytes_toclient,
+        "packets_toclient": obs.packets_toclient,
+        "total_packets": obs.total_packets,
+        "source_destinations": obs.source_destinations,
     });
     let proto = normalize_proto(&obs.proto);
     let dedup_key = format!("{}>{}:{}/{}", obs.src_ip, obs.dest_ip, obs.dest_port, proto);
@@ -844,6 +901,8 @@ pub fn dns_tunnel_score(
 struct DnsGroup {
     queries: u64,
     unique_names: BTreeSet<String>,
+    /// Weighted character counts of `normalized.subdomain` only (labels joined
+    /// with `.`, no leading/trailing dot, base domain excluded).
     char_counts: BTreeMap<char, u64>,
     subdomain_len_sum: u64,
     max_subdomain_len: usize,
@@ -877,7 +936,12 @@ pub fn analyze_dns_tunnel(
             .or_default();
         group.queries += obs.hits;
         group.unique_names.insert(normalized.full.clone());
-        for ch in normalized.full.chars() {
+        // Entropy ignores the registered base domain (and the dots around it
+        // in the full name) so a shared CDN/wildcard base does not inflate
+        // the score. Subdomain labels are joined with `.` and carry no
+        // leading/trailing dot, so the same subdomain under different bases
+        // produces identical entropy.
+        for ch in normalized.subdomain.chars() {
             *group.char_counts.entry(ch).or_insert(0) += obs.hits;
         }
         let sub_len = normalized.subdomain.len();
@@ -900,7 +964,15 @@ pub fn analyze_dns_tunnel(
     let min_queries = u64::from(config.dns_tunnel_min_queries);
     let mut findings = Vec::new();
     for ((src, base_domain), group) in groups {
-        if group.queries < min_queries {
+        if group.queries < min_queries || group.queries == 0 {
+            continue;
+        }
+        // Hidden-channel gate: random-looking subdomains under a CDN or
+        // wildcard base are ubiquitous, so require at least one covert-channel
+        // carrier query (TXT/NULL/ANY) or a high failure ratio (NXDOMAIN etc.)
+        // before considering the remaining shape thresholds.
+        let failure_ratio = group.failed_queries as f64 / group.queries as f64;
+        if group.abnormal_queries == 0 && failure_ratio < DNS_TUNNEL_MIN_FAILURE_RATIO {
             continue;
         }
         let (entropy, _total_chars) = entropy_from_counts(&group.char_counts);
@@ -915,12 +987,7 @@ pub fn analyze_dns_tunnel(
         else {
             continue;
         };
-        let avg_subdomain_len = if group.queries > 0 {
-            group.subdomain_len_sum as f64 / group.queries as f64
-        } else {
-            0.0
-        };
-        let failure_ratio = group.failed_queries as f64 / group.queries as f64;
+        let avg_subdomain_len = group.subdomain_len_sum as f64 / group.queries as f64;
         let score = dns_tunnel_score(
             group.queries,
             min_queries,
@@ -3244,8 +3311,12 @@ mod tests {
             connections: 12,
             bytes_toserver: 1_000,
             bytes_toclient: 2_000,
+            packets_toclient: 12,
+            total_packets: 36,
+            source_destinations: 1,
         };
-        let finding = analyze_beacon(&obs, &config).expect("beacon finding");
+        let scope = DnsSourceScope::default();
+        let finding = analyze_beacon(&obs, &config, &scope).expect("beacon finding");
         assert_eq!(finding.model, "beacon");
         assert_eq!(finding.signature_id, SIG_BEACON);
         assert!(finding.score >= 70, "score {}", finding.score);
@@ -3257,7 +3328,7 @@ mod tests {
         let mut few = obs.clone();
         few.connections = 11;
         few.times_millis.truncate(11);
-        assert!(analyze_beacon(&few, &config).is_none());
+        assert!(analyze_beacon(&few, &config, &scope).is_none());
 
         // Irregular jitter.
         let mut noisy = obs.clone();
@@ -3267,16 +3338,126 @@ mod tests {
         ];
         let stats = interval_stats(&noisy.times_millis).unwrap();
         assert!(stats.jitter.is_finite() && stats.jitter > config.beacon_max_jitter);
-        assert!(analyze_beacon(&noisy, &config).is_none());
+        assert!(analyze_beacon(&noisy, &config, &scope).is_none());
 
         // Port 53 and short duration are excluded.
         let mut dns = obs.clone();
         dns.dest_port = 53;
-        assert!(analyze_beacon(&dns, &config).is_none());
+        assert!(analyze_beacon(&dns, &config, &scope).is_none());
         let mut short = obs;
         short.times_millis = vec![0, 5_000];
         short.connections = 12;
-        assert!(analyze_beacon(&short, &config).is_none());
+        assert!(analyze_beacon(&short, &config, &scope).is_none());
+    }
+
+    #[test]
+    fn beacon_rejects_single_packet_flows_and_scattered_sources() {
+        let config = BehaviorConfig::default();
+        let times: Vec<i64> = (0..12).map(|index| index * 60_000).collect();
+        let base = BeaconObservation {
+            src_ip: ip("10.0.0.10"),
+            dest_ip: ip("198.51.100.20"),
+            dest_port: 8443,
+            proto: "TCP".to_owned(),
+            app_proto: String::new(),
+            times_millis: times,
+            connections: 12,
+            bytes_toserver: 1_000,
+            bytes_toclient: 2_000,
+            packets_toclient: 12,
+            total_packets: 36,
+            source_destinations: 1,
+        };
+        let scope = DnsSourceScope::default();
+        // Scanner retry shape: 2 packets per flow (1 per direction) -> reject.
+        let mut single_packet = base.clone();
+        single_packet.total_packets = 24;
+        assert!(analyze_beacon(&single_packet, &config, &scope).is_none());
+        // Boundary: 35 total packets over 12 flows is below 3 per flow.
+        let mut below = base.clone();
+        below.total_packets = 35;
+        assert!(analyze_beacon(&below, &config, &scope).is_none());
+        // Exactly 3 packets per flow and one destination passes.
+        assert!(analyze_beacon(&base, &config, &scope).is_some());
+        // Source spreading over 4 destinations on the same port is rejected;
+        // 3 destinations stay eligible.
+        let mut spread = base.clone();
+        spread.source_destinations = 4;
+        assert!(analyze_beacon(&spread, &config, &scope).is_none());
+        let mut max_spread = base.clone();
+        max_spread.source_destinations = BEACON_MAX_SOURCE_DESTINATIONS;
+        let finding =
+            analyze_beacon(&max_spread, &config, &scope).expect("finding at destination boundary");
+        assert_eq!(finding.evidence["total_packets"], 36);
+        assert_eq!(finding.evidence["source_destinations"], 3);
+        // 12 connections to a single destination with >=3 packets per flow
+        // still passes and exposes the new evidence fields.
+        let finding = analyze_beacon(&base, &config, &scope).expect("single destination beacon");
+        assert_eq!(finding.evidence["connections"], 12);
+        assert_eq!(finding.evidence["total_packets"], 36);
+        assert_eq!(finding.evidence["source_destinations"], 1);
+    }
+
+    #[test]
+    fn beacon_requires_scoped_sources_and_tcp_responses() {
+        let config = BehaviorConfig::default();
+        let times: Vec<i64> = (0..12).map(|index| index * 60_000).collect();
+        let base = BeaconObservation {
+            src_ip: ip("10.0.0.10"),
+            dest_ip: ip("198.51.100.20"),
+            dest_port: 8443,
+            proto: "TCP".to_owned(),
+            app_proto: String::new(),
+            times_millis: times,
+            connections: 12,
+            bytes_toserver: 1_000,
+            bytes_toclient: 2_000,
+            packets_toclient: 12,
+            total_packets: 36,
+            source_destinations: 1,
+        };
+        let internal_scope = DnsSourceScope::default();
+        assert!(analyze_beacon(&base, &config, &internal_scope).is_some());
+
+        // External source is rejected unless covered by an asset network.
+        let mut external = base.clone();
+        external.src_ip = ip("2.57.122.89");
+        assert!(
+            analyze_beacon(&external, &config, &internal_scope).is_none(),
+            "external source must not produce a beacon"
+        );
+        let asset_scope = DnsSourceScope::from_asset_cidrs(["2.57.122.0/24"]).unwrap();
+        assert!(
+            analyze_beacon(&external, &config, &asset_scope).is_some(),
+            "manual asset network source must stay eligible"
+        );
+
+        // TCP requires at least one response packet per connection.
+        let mut no_reply = base.clone();
+        no_reply.packets_toclient = 0;
+        assert!(
+            analyze_beacon(&no_reply, &config, &internal_scope).is_none(),
+            "TCP SYN-only probe with no reply must not be a beacon"
+        );
+        let mut partial_reply = base.clone();
+        partial_reply.packets_toclient = 11;
+        assert!(analyze_beacon(&partial_reply, &config, &internal_scope).is_none());
+        let mut exact_reply = base.clone();
+        exact_reply.packets_toclient = 12;
+        assert!(analyze_beacon(&exact_reply, &config, &internal_scope).is_some());
+
+        // UDP keeps its original semantics: no reply required.
+        let mut udp = base.clone();
+        udp.proto = "udp".to_owned();
+        udp.packets_toclient = 0;
+        assert!(
+            analyze_beacon(&udp, &config, &internal_scope).is_some(),
+            "UDP beacon without replies must remain eligible"
+        );
+
+        // Evidence exposes the response packet count.
+        let finding = analyze_beacon(&base, &config, &internal_scope).unwrap();
+        assert_eq!(finding.evidence["packets_toclient"], 12);
     }
 
     #[test]
@@ -3357,6 +3538,138 @@ mod tests {
         assert_eq!(finding.dedup_key, "10.0.0.5|example.com");
         let samples = finding.evidence["sample_queries"].as_array().unwrap();
         assert!(!samples.is_empty() && samples.len() <= 3);
+    }
+
+    fn cdn_like_observations(
+        base_domain: &str,
+        query_type: &str,
+        rcode: &str,
+        count: u32,
+    ) -> Vec<DnsQueryObservation> {
+        let random = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0";
+        (0..count)
+            .map(|index| DnsQueryObservation {
+                src_ip: ip("10.0.0.5"),
+                dest_ip: ip("10.0.0.53"),
+                dest_port: 53,
+                proto: "UDP".to_owned(),
+                query: format!("{random}{index:02}.{base_domain}"),
+                query_type: query_type.to_owned(),
+                rcode: rcode.to_owned(),
+                hits: 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dns_tunnel_requires_hidden_channel_signal_and_uses_subdomain_entropy() {
+        let config = BehaviorConfig::default();
+        let scope = DnsSourceScope::default();
+
+        // Production CDN/wildcard false-positive shape: random-looking
+        // subdomains, pure A/NOERROR, no TXT/NULL/ANY, no failures.
+        let cdn = cdn_like_observations("azurefd.net", "A", "NOERROR", 25);
+        assert!(
+            analyze_dns_tunnel(&cdn, &config, &scope).is_empty(),
+            "pure A/NOERROR CDN random subdomains must not alert"
+        );
+
+        // Same shape with even one TXT query carries a covert-channel signal.
+        let mut with_txt = cdn_like_observations("azurefd.net", "A", "NOERROR", 25);
+        with_txt[0].query_type = "TXT".to_owned();
+        let findings = analyze_dns_tunnel(&with_txt, &config, &scope);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence["txt_null_queries"], 1);
+
+        // Failure-ratio gate: 5/24 fails is below 0.25 and stays silent,
+        // 6/24 is exactly 0.25 and triggers (no TXT needed).
+        let mut below_threshold = cdn_like_observations("azurefd.net", "A", "NOERROR", 24);
+        for obs in below_threshold.iter_mut().take(5) {
+            obs.rcode = "NXDOMAIN".to_owned();
+        }
+        assert!(
+            analyze_dns_tunnel(&below_threshold, &config, &scope).is_empty(),
+            "failure ratio below 0.25 without TXT/NULL/ANY must not alert"
+        );
+        let mut at_threshold = cdn_like_observations("azurefd.net", "A", "NOERROR", 24);
+        for obs in at_threshold.iter_mut().take(6) {
+            obs.rcode = "NXDOMAIN".to_owned();
+        }
+        let findings = analyze_dns_tunnel(&at_threshold, &config, &scope);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence["failure_ratio"], 0.25);
+
+        // Entropy is computed from the subdomain only, not the base domain,
+        // so the same subdomain under different bases yields the same value.
+        let left = normalize_domain("a1b2c3.azurefd.net");
+        let right = normalize_domain("a1b2c3.other-example.test");
+        assert_eq!(left.subdomain, right.subdomain);
+        assert_eq!(
+            shannon_entropy(&left.subdomain),
+            shannon_entropy(&right.subdomain)
+        );
+        let left_obs = cdn_like_observations("azurefd.net", "TXT", "NOERROR", 25);
+        let right_obs = cdn_like_observations("other-example.test", "TXT", "NOERROR", 25);
+        let left_finding = analyze_dns_tunnel(&left_obs, &config, &scope);
+        let right_finding = analyze_dns_tunnel(&right_obs, &config, &scope);
+        assert_eq!(left_finding.len(), 1);
+        assert_eq!(right_finding.len(), 1);
+        assert_eq!(
+            left_finding[0].evidence["entropy"], right_finding[0].evidence["entropy"],
+            "base domain must not influence entropy"
+        );
+        // Entropy covers exactly the subdomain characters aggregated across
+        // the group; base-domain characters and the separator dot before the
+        // base are not counted.
+        let mut counts: BTreeMap<char, u64> = BTreeMap::new();
+        for obs in &left_obs {
+            for ch in normalize_domain(&obs.query).subdomain.chars() {
+                *counts.entry(ch).or_insert(0) += obs.hits;
+            }
+        }
+        let expected = entropy_from_counts(&counts).0;
+        assert_eq!(left_finding[0].evidence["entropy"], round2(expected));
+    }
+
+    #[test]
+    fn dns_tunnel_handles_empty_and_single_label_names_without_panicking() {
+        let config = BehaviorConfig::default();
+        let scope = DnsSourceScope::default();
+
+        for query in ["", ".", "..", "  .  ", "localhost", "example"] {
+            let normalized = normalize_domain(query);
+            assert!(
+                normalized.subdomain.is_empty(),
+                "single-label/empty name {query:?} has no subdomain: {normalized:?}"
+            );
+            assert_eq!(normalized.full, normalized.labels.join("."));
+            // Must not panic; malformed/short names simply fail the shape
+            // thresholds.
+            assert!(shannon_entropy(&normalized.subdomain) >= 0.0);
+        }
+        assert!(normalize_domain("").labels.is_empty());
+        assert_eq!(normalize_domain("localhost").base, "localhost");
+        assert_eq!(normalize_domain("Example.").full, "example");
+
+        let observations: Vec<DnsQueryObservation> = ["", ".", "localhost", "example"]
+            .iter()
+            .flat_map(|query| {
+                (0..25).map(move |_| DnsQueryObservation {
+                    src_ip: ip("10.0.0.5"),
+                    dest_ip: ip("10.0.0.53"),
+                    dest_port: 53,
+                    proto: "UDP".to_owned(),
+                    query: (*query).to_owned(),
+                    query_type: "TXT".to_owned(),
+                    rcode: "NXDOMAIN".to_owned(),
+                    hits: 1,
+                })
+            })
+            .collect();
+        assert!(
+            analyze_dns_tunnel(&observations, &config, &scope).is_empty(),
+            "empty/single-label DNS names must not trigger dns_tunnel"
+        );
     }
 
     #[test]
@@ -4180,6 +4493,9 @@ mod tests {
             connections: flow.connections,
             bytes_toserver: flow.bytes_toserver,
             bytes_toclient: flow.bytes_toclient,
+            packets_toclient: flow.connections,
+            total_packets: flow.connections.saturating_mul(BEACON_MIN_PACKETS_PER_FLOW),
+            source_destinations: 1,
         }
     }
 
@@ -4320,7 +4636,7 @@ mod tests {
             "DHCPv6 link-local/multicast traffic must not trigger mining"
         );
         assert!(
-            analyze_beacon(&beacon_obs_from(&flow), &config).is_none(),
+            analyze_beacon(&beacon_obs_from(&flow), &config, &DnsSourceScope::default()).is_none(),
             "DHCPv6 link-local/multicast traffic must not trigger beacon"
         );
     }
@@ -4366,7 +4682,8 @@ mod tests {
                 "mining must exclude {src}->{dest}:{port}/{proto}/{app}"
             );
             assert!(
-                analyze_beacon(&beacon_obs_from(&flow), &config).is_none(),
+                analyze_beacon(&beacon_obs_from(&flow), &config, &DnsSourceScope::default())
+                    .is_none(),
                 "beacon must exclude {src}->{dest}:{port}/{proto}/{app}"
             );
         }

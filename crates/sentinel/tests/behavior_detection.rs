@@ -433,17 +433,13 @@ async fn all_four_models_emit_contract_alerts_with_enrichment() {
     let mut flows = Vec::new();
     let mut dns = Vec::new();
 
-    // Beacon: 12 flows every 60s (660s span), score ~80.
+    // Beacon: 12 connections every 60s (660s span), score ~80, each with its
+    // own ephemeral source port.
     for index in 0..12 {
         let ts = now - ChronoDuration::seconds(700) + ChronoDuration::seconds(index * 60);
-        flows.push(flow_row(
-            ts,
-            "10.0.0.10",
-            "198.51.100.20",
-            8443,
-            "TCP",
-            2_000,
-        ));
+        let mut row = flow_row(ts, "10.0.0.10", "198.51.100.20", 8443, "TCP", 2_000);
+        row.src_port = 41000 + index as u16;
+        flows.push(row);
     }
 
     // Mining: 6 small fixed-size flows to pool port 3333 plus a matching DNS
@@ -609,10 +605,16 @@ async fn all_four_models_emit_contract_alerts_with_enrichment() {
                     "jitter",
                     "bytes_toserver",
                     "bytes_toclient",
+                    "packets_toclient",
+                    "total_packets",
+                    "source_destinations",
                 ] {
                     assert!(evidence.get(key).is_some(), "beacon evidence missing {key}");
                 }
                 assert_eq!(evidence["connections"], 12);
+                assert_eq!(evidence["packets_toclient"], 24);
+                assert_eq!(evidence["total_packets"], 48);
+                assert_eq!(evidence["source_destinations"], 1);
             }
             "dns_tunnel" => {
                 for key in [
@@ -731,7 +733,8 @@ async fn dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_asset
 
     // Three long-name query bursts: a public resolver source (not an asset,
     // must be ignored), an internal source, and a public source covered by a
-    // manually maintained asset network.
+    // manually maintained asset network. TXT/NXDOMAIN queries carry the covert
+    // channel signal required by the DNS tunnel gate.
     let random = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0";
     let cases = [
         ("223.5.5.5", "public-noise.test"),
@@ -746,10 +749,27 @@ async fn dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_asset
                 src,
                 "223.5.5.5",
                 &format!("{random}{index:02}.{base}"),
-                "A",
-                "NOERROR",
+                if index % 5 == 0 { "TXT" } else { "A" },
+                if index % 4 == 0 {
+                    "NXDOMAIN"
+                } else {
+                    "NOERROR"
+                },
             ));
         }
+    }
+    // Pure A/NOERROR CDN-shaped random subdomains from an internal source:
+    // fetched by SQL but filtered by the model's hidden-channel gate.
+    let cdn_src = "10.0.0.6";
+    for index in 0..25 {
+        dns.push(dns_row(
+            now - ChronoDuration::seconds(50),
+            cdn_src,
+            "223.5.5.5",
+            &format!("{random}{index:02}.azurefd.net"),
+            "A",
+            "NOERROR",
+        ));
     }
     insert_dns(&store, &dns).await;
 
@@ -775,6 +795,12 @@ async fn dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_asset
             .iter()
             .any(|obs| obs.src_ip == "203.0.113.50".parse::<IpAddr>().unwrap()),
         "manual asset source must be fetched: {fetched:?}"
+    );
+    assert!(
+        fetched
+            .iter()
+            .any(|obs| obs.src_ip == cdn_src.parse::<IpAddr>().unwrap()),
+        "CDN-shaped internal source must be fetched so the model gate is exercised: {fetched:?}"
     );
     assert!(
         fetched
@@ -814,6 +840,14 @@ async fn dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_asset
         Some("asset-tunnel.test")
     );
     assert!(!bases.contains_key(&ip_bytes("223.5.5.5")));
+    assert!(
+        !bases.contains_key(&ip_bytes(cdn_src)),
+        "pure A/NOERROR CDN random subdomains must not alert"
+    );
+    assert!(
+        !bases.values().any(|base| base == "azurefd.net"),
+        "azurefd.net CDN shape must not alert"
+    );
 }
 
 #[tokio::test]
@@ -850,7 +884,9 @@ async fn cooldown_baseline_new_keys_and_max_alerts_work() {
     )];
     for index in 0..12 {
         let ts = now - ChronoDuration::seconds(700) + ChronoDuration::seconds(index * 60);
-        flows.push(flow_row(ts, "10.2.0.1", "203.0.113.50", 8443, "TCP", 100));
+        let mut row = flow_row(ts, "10.2.0.1", "203.0.113.50", 8443, "TCP", 100);
+        row.src_port = 41000 + index as u16;
+        flows.push(row);
     }
     insert_flows(&store, &flows).await;
 
@@ -1916,9 +1952,16 @@ async fn periodic_infrastructure_traffic_is_excluded_and_strong_mining_still_ale
     insert_dns(&store, &dns).await;
 
     let start = now - ChronoDuration::seconds(3_600);
-    let beacon_obs = queries::fetch_beacon(&store, SENSOR, start, now, &behavior)
-        .await
-        .unwrap();
+    let beacon_obs = queries::fetch_beacon(
+        &store,
+        SENSOR,
+        start,
+        now,
+        &behavior,
+        &models::DnsSourceScope::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         beacon_obs.is_empty(),
         "DHCPv6/NTP/mDNS/ICMPv6/address/app_proto traffic must be filtered before beacon aggregation: {beacon_obs:?}"
@@ -3045,11 +3088,955 @@ async fn empty_seed_retries_and_missing_geoip_skips_asn() {
     assert_eq!(outcome.emitted, 0);
     assert_eq!(outcome.baseline_asns, 0, "{outcome:?}");
     let asn_seen: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'asn'",
+        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'asn' \
+         AND seen_key != ?",
     )
     .bind(SENSOR)
+    .bind(sentinel::behavior::state::BASELINE_MARKER_KEY)
     .fetch_one(sqlite.pool())
     .await
     .unwrap();
     assert_eq!(asn_seen, 0);
+    let asn_marker: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'asn' AND seen_key = ?",
+    )
+    .bind(SENSOR)
+    .bind(sentinel::behavior::state::BASELINE_MARKER_KEY)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        asn_marker, 1,
+        "empty ASN seed (all destinations lack ASN) still marks the baseline as seeded"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn beacon_filters_single_packet_retries_and_scattered_sources() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        max_alerts_per_run: 20,
+        query_timeout_ms: 5_000,
+        beacon_enabled: true,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let mut flows = Vec::new();
+    // 44.160 scanner retry shape: 345 connections to one destination, one
+    // packet per direction per flow (2 total per flow).
+    for index in 0..345 {
+        let ts = now - ChronoDuration::seconds(3_500) + ChronoDuration::seconds(index * 10);
+        let mut row = flow_row(ts, "10.2.1.1", "198.51.100.10", 8443, "TCP", 60);
+        row.src_port = 40000 + index as u16;
+        row.packets_toserver = 1;
+        row.packets_toclient = 1;
+        flows.push(row);
+    }
+    // Scattered retry shape: one source hits 13 destinations on the same port,
+    // each destination with 12 periodic connections and enough packets.
+    for dest_index in 0..13u32 {
+        let dest = format!("198.51.101.{}", 10 + dest_index);
+        for index in 0..12 {
+            let ts = now - ChronoDuration::seconds(700) + ChronoDuration::seconds(index * 60);
+            let mut row = flow_row(ts, "10.2.1.2", &dest, 8443, "TCP", 60);
+            row.src_port = 40000 + index as u16;
+            flows.push(row);
+        }
+    }
+    // Positive control: single destination, 12 connections, exactly 3
+    // packets per flow (boundary passes).
+    for index in 0..12 {
+        let ts = now - ChronoDuration::seconds(700) + ChronoDuration::seconds(index * 60);
+        let mut row = flow_row(ts, "10.2.1.3", "198.51.100.50", 8443, "TCP", 60);
+        row.src_port = 41000 + index as u16;
+        row.packets_toserver = 1;
+        row.packets_toclient = 2;
+        flows.push(row);
+    }
+    insert_flows(&store, &flows).await;
+
+    let start = now - ChronoDuration::seconds(3_600);
+    let observations = queries::fetch_beacon(
+        &store,
+        SENSOR,
+        start,
+        now,
+        &behavior,
+        &models::DnsSourceScope::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        observations
+            .iter()
+            .all(|obs| obs.src_ip.to_string() != "10.2.1.1"),
+        "single-packet retry burst must be filtered in SQL: {observations:?}"
+    );
+    assert!(
+        observations
+            .iter()
+            .all(|obs| obs.src_ip.to_string() != "10.2.1.2"),
+        "source hitting more than 3 destinations must be filtered in SQL: {observations:?}"
+    );
+    let positive = observations
+        .iter()
+        .find(|obs| obs.src_ip.to_string() == "10.2.1.3")
+        .expect("positive beacon candidate must survive");
+    assert_eq!(positive.connections, 12);
+    assert_eq!(positive.total_packets, 36);
+    assert_eq!(positive.source_destinations, 1);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 1, "{outcome:?}");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].signature_id, SIG_BEACON);
+    let raw = parse_raw(&alerts[0]);
+    assert_eq!(raw["behavior"]["evidence"]["total_packets"], 36);
+    assert_eq!(raw["behavior"]["evidence"]["source_destinations"], 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn beacon_source_scope_and_tcp_response_filters() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    let assets = AssetService::load(sqlite.pool().clone()).await.unwrap();
+    assets
+        .create_asset(&NewAsset {
+            name: "periodic-asset-source".to_owned(),
+            ..NewAsset::default()
+        })
+        .await
+        .unwrap();
+    assets
+        .add_network("periodic-asset-source", "203.0.113.0/24", None)
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        max_alerts_per_run: 20,
+        query_timeout_ms: 5_000,
+        beacon_enabled: true,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let periodic_ts =
+        |index: i64| now - ChronoDuration::seconds(700) + ChronoDuration::seconds(index * 60);
+    let mut flows = Vec::new();
+
+    // Production false positives: external periodic SSH/RDP scanners. Each
+    // connection has its own ephemeral source port and complete 2/2 packet
+    // flows, so without the source-scope filter these groups would have 12
+    // independent connections and qualify as beacons; the source scope is
+    // what excludes them.
+    for index in 0..12 {
+        let mut ssh = flow_row(
+            periodic_ts(index),
+            "2.57.122.89",
+            "103.238.187.160",
+            32253,
+            "TCP",
+            60,
+        );
+        ssh.src_port = 45000 + index as u16;
+        flows.push(ssh);
+        let mut rdp = flow_row(
+            periodic_ts(index),
+            "112.81.47.107",
+            "109.244.1.1",
+            3389,
+            "TCP",
+            60,
+        );
+        rdp.src_port = 45200 + index as u16;
+        flows.push(rdp);
+    }
+
+    // Internal source doing SYN-only probes with no reply at all (3 packets
+    // each, every 60s): passes packet volume but must fail TCP response
+    // evidence.
+    for index in 0..12 {
+        let mut syn = flow_row(
+            periodic_ts(index),
+            "10.13.0.5",
+            "10.13.1.19",
+            9999,
+            "TCP",
+            60,
+        );
+        syn.src_port = 41000 + index as u16;
+        syn.flow_state = "new".to_owned();
+        syn.packets_toserver = 3;
+        syn.packets_toclient = 0;
+        flows.push(syn);
+    }
+
+    // Positive internal TCP beacon with responses, one ephemeral source port
+    // per connection.
+    for index in 0..12 {
+        let mut row = flow_row(
+            periodic_ts(index),
+            "10.13.0.6",
+            "198.51.100.81",
+            8443,
+            "TCP",
+            60,
+        );
+        row.src_port = 42000 + index as u16;
+        flows.push(row);
+    }
+
+    // Positive manual asset-network source (exercises the range binds in
+    // both derived tables), with distinct source ports per connection.
+    for index in 0..12 {
+        let mut row = flow_row(
+            periodic_ts(index),
+            "203.0.113.50",
+            "198.51.100.80",
+            443,
+            "TCP",
+            60,
+        );
+        row.src_port = 43000 + index as u16;
+        flows.push(row);
+    }
+
+    // UDP keeps its original semantics: periodic connections without any
+    // reply packet still qualify as a beacon candidate.
+    for index in 0..12 {
+        let mut udp = flow_row(
+            periodic_ts(index),
+            "10.13.0.7",
+            "198.51.100.82",
+            9999,
+            "UDP",
+            60,
+        );
+        udp.packets_toserver = 3;
+        udp.packets_toclient = 0;
+        flows.push(udp);
+    }
+    insert_flows(&store, &flows).await;
+
+    let start = now - ChronoDuration::seconds(3_600);
+    let scope = models::DnsSourceScope::from_asset_cidrs(["203.0.113.0/24"]).unwrap();
+    let observations = queries::fetch_beacon(&store, SENSOR, start, now, &behavior, &scope)
+        .await
+        .unwrap();
+    let srcs: HashSet<String> = observations
+        .iter()
+        .map(|obs| obs.src_ip.to_string())
+        .collect();
+    assert!(
+        !srcs.contains("2.57.122.89") && !srcs.contains("112.81.47.107"),
+        "external periodic SSH/RDP scanners must be filtered by source scope: {observations:?}"
+    );
+    assert!(
+        !srcs.contains("10.13.0.5"),
+        "internal SYN-only probes with no response must be filtered in SQL: {observations:?}"
+    );
+    for expected in ["10.13.0.6", "203.0.113.50", "10.13.0.7"] {
+        assert!(
+            srcs.contains(expected),
+            "expected beacon candidate {expected} missing: {observations:?}"
+        );
+    }
+    let tcp_positive = observations
+        .iter()
+        .find(|obs| obs.src_ip.to_string() == "10.13.0.6")
+        .expect("internal TCP beacon candidate");
+    assert_eq!(tcp_positive.connections, 12);
+    assert_eq!(tcp_positive.packets_toclient, 24);
+    assert_eq!(tcp_positive.total_packets, 48);
+    let udp_positive = observations
+        .iter()
+        .find(|obs| obs.src_ip.to_string() == "10.13.0.7")
+        .expect("internal UDP beacon candidate");
+    assert_eq!(udp_positive.packets_toclient, 0);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 3, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 3);
+    let alerted_srcs: HashSet<[u8; 16]> = alerts
+        .iter()
+        .map(|alert| {
+            assert_eq!(alert.signature_id, SIG_BEACON);
+            alert.src_ip
+        })
+        .collect();
+    assert_eq!(
+        alerted_srcs,
+        HashSet::from([
+            ip_bytes("10.13.0.6"),
+            ip_bytes("203.0.113.50"),
+            ip_bytes("10.13.0.7"),
+        ]),
+        "only internal/asset positive candidates may alert"
+    );
+    assert!(
+        alerts.iter().all(|alert| {
+            let raw = parse_raw(alert);
+            raw["behavior"]["evidence"]
+                .get("packets_toclient")
+                .is_some()
+                && !alert.raw.contains("2.57.122.89")
+                && !alert.raw.contains("112.81.47.107")
+                && !alert.raw.contains("10.13.0.5")
+        }),
+        "external scanners and SYN-only probes must not leak into alerts"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn beacon_tcp_counts_unique_source_ports_not_flow_slices() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        max_alerts_per_run: 20,
+        query_timeout_ms: 5_000,
+        beacon_enabled: true,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let mut flows = Vec::new();
+    // Production shape: one long-lived MQTT TCP connection split by Suricata
+    // flow timeouts into 12 "new" flow records sharing source port 65454,
+    // every 300s. It is one connection, not twelve.
+    for index in 0..12 {
+        let ts = now - ChronoDuration::seconds(3_500) + ChronoDuration::seconds(index * 300);
+        let mut slice = flow_row(ts, "10.13.0.20", "101.91.140.5", 1883, "TCP", 100);
+        slice.src_port = 65454;
+        slice.flow_state = "new".to_owned();
+        flows.push(slice);
+    }
+    // Real periodic TCP beacon: 12 separate connections, each with a new
+    // ephemeral source port.
+    for index in 0..12 {
+        let ts = now - ChronoDuration::seconds(700) + ChronoDuration::seconds(index * 60);
+        let mut row = flow_row(ts, "10.13.0.30", "198.51.100.90", 8443, "TCP", 60);
+        row.src_port = 44000 + index as u16;
+        flows.push(row);
+    }
+    // UDP keeps the original semantics: 12 periodic flows sharing one source
+    // port still count as 12 connections (no response required either).
+    for index in 0..12 {
+        let ts = now - ChronoDuration::seconds(700) + ChronoDuration::seconds(index * 60);
+        let mut row = flow_row(ts, "10.13.0.21", "198.51.100.91", 9999, "UDP", 60);
+        row.src_port = 55555;
+        row.packets_toserver = 3;
+        row.packets_toclient = 0;
+        flows.push(row);
+    }
+    insert_flows(&store, &flows).await;
+
+    let start = now - ChronoDuration::seconds(3_600);
+    let scope = models::DnsSourceScope::default();
+    let observations = queries::fetch_beacon(&store, SENSOR, start, now, &behavior, &scope)
+        .await
+        .unwrap();
+    let srcs: HashSet<String> = observations
+        .iter()
+        .map(|obs| obs.src_ip.to_string())
+        .collect();
+    assert!(
+        !srcs.contains("10.13.0.20"),
+        "a long-lived TCP connection sliced into same-src-port flow records must not be a beacon: {observations:?}"
+    );
+    for expected in ["10.13.0.30", "10.13.0.21"] {
+        assert!(
+            srcs.contains(expected),
+            "expected beacon candidate {expected} missing: {observations:?}"
+        );
+    }
+    let tcp_positive = observations
+        .iter()
+        .find(|obs| obs.src_ip.to_string() == "10.13.0.30")
+        .expect("real TCP beacon candidate");
+    assert_eq!(tcp_positive.connections, 12);
+    let udp_positive = observations
+        .iter()
+        .find(|obs| obs.src_ip.to_string() == "10.13.0.21")
+        .expect("UDP beacon candidate");
+    assert_eq!(
+        udp_positive.connections, 12,
+        "UDP connection count must stay count() even with one source port"
+    );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 2, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 2);
+    let alerted_srcs: HashSet<[u8; 16]> = alerts
+        .iter()
+        .map(|alert| {
+            assert_eq!(alert.signature_id, SIG_BEACON);
+            alert.src_ip
+        })
+        .collect();
+    assert_eq!(
+        alerted_srcs,
+        HashSet::from([ip_bytes("10.13.0.30"), ip_bytes("10.13.0.21")]),
+        "only real TCP reconnects and UDP periodic traffic may alert"
+    );
+    assert!(
+        alerts.iter().all(|alert| !alert.raw.contains("10.13.0.20")),
+        "sliced long connection must not leak into alerts"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn discovery_filters_single_packet_probes_but_keeps_real_host_and_service() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        scan_min_ports: 65_535,
+        scan_min_hosts: 100_000,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    // Seed baseline with a responsive internal host/service pair.
+    insert_flows(
+        &store,
+        &[flow_row(
+            now - ChronoDuration::seconds(120),
+            "10.0.0.10",
+            "10.0.0.20",
+            445,
+            "TCP",
+            500,
+        )],
+    )
+    .await;
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.baseline_hosts, 2, "{outcome:?}");
+    assert_eq!(outcome.baseline_services, 1, "{outcome:?}");
+
+    let recent = now - ChronoDuration::seconds(20);
+    let mut flows = Vec::new();
+    // 44.160 new_service false positives: single-packet SYN probes with no
+    // response, repeated past the new-host threshold to catch either path.
+    for offset in 0..4 {
+        let mut syn = flow_row(
+            recent - ChronoDuration::seconds(offset),
+            "198.51.100.60",
+            "10.0.0.30",
+            8080,
+            "TCP",
+            60,
+        );
+        syn.packets_toserver = 1;
+        syn.packets_toclient = 0;
+        flows.push(syn);
+    }
+    // 192.168.0.2 passive-probe false host: destination-side SYNs with no
+    // response, repeated past the new-host minimum.
+    for offset in 0..4 {
+        let mut syn = flow_row(
+            recent - ChronoDuration::seconds(offset),
+            "198.51.100.61",
+            "192.168.0.2",
+            80,
+            "TCP",
+            60,
+        );
+        syn.packets_toserver = 1;
+        syn.packets_toclient = 0;
+        flows.push(syn);
+    }
+    // Real internal SMB scan: 172.16.1.151 as source to 98 distinct hosts on
+    // port 445, even with one-way SYNs; source-side discovery must keep it.
+    for index in 0..98u32 {
+        let dest = format!("10.9.0.{}", index % 256);
+        let mut syn = flow_row(
+            recent - ChronoDuration::seconds(i64::from(index % 10)),
+            "172.16.1.151",
+            &dest,
+            445,
+            "TCP",
+            60,
+        );
+        syn.packets_toserver = 1;
+        syn.packets_toclient = 0;
+        flows.push(syn);
+    }
+    // Positive new service with server response evidence (two flows).
+    for offset in 0..2 {
+        flows.push(flow_row(
+            recent - ChronoDuration::seconds(offset),
+            "198.51.100.62",
+            "172.16.1.152",
+            445,
+            "TCP",
+            500,
+        ));
+    }
+    insert_flows(&store, &flows).await;
+
+    let start = now - ChronoDuration::seconds(3_600);
+    let services = queries::fetch_service_observations(&store, SENSOR, start, now, &behavior)
+        .await
+        .unwrap();
+    assert!(
+        services
+            .iter()
+            .all(|obs| obs.dest_ip.to_string() != "10.0.0.30"
+                && obs.dest_ip.to_string() != "192.168.0.2"),
+        "single-packet probes must not become service candidates: {services:?}"
+    );
+    assert!(
+        services
+            .iter()
+            .any(|obs| obs.dest_ip.to_string() == "172.16.1.152" && obs.dest_port == 445),
+        "responsive new service must stay eligible: {services:?}"
+    );
+    let hosts = queries::fetch_host_observations(&store, SENSOR, start, now, &behavior)
+        .await
+        .unwrap();
+    assert!(
+        hosts.iter().all(|obs| obs.host.to_string() != "192.168.0.2"
+            && obs.host.to_string() != "10.0.0.30"),
+        "passive probes must not become host candidates: {hosts:?}"
+    );
+    let scan_host = hosts
+        .iter()
+        .find(|obs| obs.host.to_string() == "172.16.1.151")
+        .expect("real source-side scan host must survive");
+    assert_eq!(scan_host.observed_flows, 98);
+
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 2, "{outcome:?} alerts={alerts:?}");
+    let signatures: HashSet<u32> = alerts.iter().map(|alert| alert.signature_id).collect();
+    assert!(signatures.contains(&SIG_NEW_HOST), "{alerts:?}");
+    assert!(signatures.contains(&SIG_NEW_SERVICE), "{alerts:?}");
+    let host_alert = alerts
+        .iter()
+        .find(|alert| alert.signature_id == SIG_NEW_HOST)
+        .unwrap();
+    assert_eq!(
+        parse_raw(host_alert)["behavior"]["evidence"]["host"],
+        "172.16.1.151"
+    );
+    let service_alert = alerts
+        .iter()
+        .find(|alert| alert.signature_id == SIG_NEW_SERVICE)
+        .unwrap();
+    assert_eq!(
+        parse_raw(service_alert)["behavior"]["evidence"]["dest_ip"],
+        "172.16.1.152"
+    );
+    assert!(
+        alerts
+            .iter()
+            .all(|alert| alert.raw.find("192.168.0.2").is_none()
+                && alert.raw.find("10.0.0.30").is_none()),
+        "passive probes must not alert"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn new_asn_seed_and_detection_ignore_single_packet_probes() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    let enricher = fake_asn_enricher();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        baseline_seed_window_secs: 86_400,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: true,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    // Seed window: a single-packet probe to the ASN 64500 destination must
+    // not poison the baseline, while a responsive flow seeds ASN 64502.
+    let old = now - ChronoDuration::hours(12);
+    let mut old_probe = flow_row(old, "10.2.16.2", "198.51.100.10", 443, "TCP", 60);
+    old_probe.flow_state = "new".to_owned();
+    old_probe.packets_toserver = 1;
+    old_probe.packets_toclient = 0;
+    let old_responsive = flow_row(old, "10.0.0.10", "198.51.100.30", 443, "TCP", 500);
+    insert_flows(&store, &[old_probe, old_responsive]).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.baseline_asns, 1, "{outcome:?}");
+    let seeded: Vec<String> = sqlx::query_scalar(
+        "SELECT seen_key FROM behavior_seen \
+         WHERE sensor_id = ? AND kind = 'asn' AND seen_key != '__baseline__' \
+         ORDER BY seen_key",
+    )
+    .bind(SENSOR)
+    .fetch_all(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(seeded, vec!["asn:64502".to_owned()]);
+
+    // Detection window: another single-packet probe to ASN 64500 is ignored.
+    let recent = now - ChronoDuration::seconds(10);
+    let mut probe = flow_row(recent, "10.2.16.2", "198.51.100.10", 443, "TCP", 60);
+    probe.flow_state = "new".to_owned();
+    probe.packets_toserver = 1;
+    probe.packets_toclient = 0;
+    insert_flows(&store, &[probe]).await;
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.emitted, 0, "{outcome:?}");
+
+    // A responsive flow to the same ASN later still alerts as new because the
+    // probe never seeded the baseline.
+    let responsive = flow_row(recent, "10.2.16.2", "198.51.100.10", 443, "TCP", 500);
+    insert_flows(&store, &[responsive]).await;
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 1, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].signature_id, SIG_NEW_ASN);
+    let raw = parse_raw(&alerts[0]);
+    assert_eq!(raw["behavior"]["evidence"]["asn"], 64_500);
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn new_asn_empty_seed_marks_baseline_and_later_responsive_asn_alerts() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+    let enricher = fake_asn_enricher();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        baseline_seed_window_secs: 86_400,
+        cooldown_secs: 120,
+        query_timeout_ms: 5_000,
+        max_alerts_per_run: 20,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        discovery_scan_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: true,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    // Seed window has only an unresponsive single-packet probe, so the seed
+    // query returns no entries.
+    let old = now - ChronoDuration::hours(12);
+    let mut probe = flow_row(old, "10.2.16.2", "198.51.100.10", 443, "TCP", 60);
+    probe.flow_state = "new".to_owned();
+    probe.packets_toserver = 1;
+    probe.packets_toclient = 0;
+    insert_flows(&store, &[probe]).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(drain_alerts(&mut rx).is_empty());
+    assert_eq!(outcome.baseline_asns, 0, "{outcome:?}");
+    let marker: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'asn' AND seen_key = ?",
+    )
+    .bind(SENSOR)
+    .bind(sentinel::behavior::state::BASELINE_MARKER_KEY)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        marker, 1,
+        "empty seed must persist the baseline marker so the next round detects"
+    );
+    let seeded_asns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM behavior_seen WHERE sensor_id = ? AND kind = 'asn' AND seen_key != ?",
+    )
+    .bind(SENSOR)
+    .bind(sentinel::behavior::state::BASELINE_MARKER_KEY)
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert_eq!(seeded_asns, 0, "unresponsive probe must not seed an ASN");
+
+    // First real responsive flow after the empty seed must alert, not be
+    // silently absorbed into the baseline.
+    let recent = now - ChronoDuration::seconds(10);
+    let responsive = flow_row(recent, "10.2.16.2", "198.51.100.10", 443, "TCP", 500);
+    insert_flows(&store, &[responsive]).await;
+    let outcome = run_round(
+        &store,
+        sqlite.pool(),
+        SENSOR,
+        &behavior,
+        Some(enricher.as_ref()),
+        &tx,
+        now,
+    )
+    .await
+    .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 1, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].signature_id, SIG_NEW_ASN);
+    let raw = parse_raw(&alerts[0]);
+    assert_eq!(raw["behavior"]["evidence"]["asn"], 64_500);
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn response_evidence_requires_protocol_specific_packets() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        baseline_seed_window_secs: 86_400,
+        query_timeout_ms: 5_000,
+        ..Default::default()
+    };
+
+    let old = now - ChronoDuration::hours(12);
+    let recent = now - ChronoDuration::seconds(60);
+    let mut flows = Vec::new();
+
+    // TCP SYN+RST (1/1) toward internal hosts must fail response evidence for
+    // service and destination-host discovery.
+    let mut rst_int = flow_row(recent, "198.51.100.61", "10.0.0.30", 8080, "TCP", 60);
+    rst_int.packets_toserver = 1;
+    rst_int.packets_toclient = 1;
+    flows.push(rst_int);
+    // Normal TCP handshake 2/2 passes.
+    flows.push(flow_row(
+        recent,
+        "198.51.100.62",
+        "10.0.0.31",
+        8080,
+        "TCP",
+        500,
+    ));
+    // Asymmetric 3/1 TCP still has >=2 packets from the initiator and a reply.
+    let mut asym = flow_row(recent, "198.51.100.63", "10.0.0.32", 8080, "TCP", 500);
+    asym.packets_toserver = 3;
+    asym.packets_toclient = 1;
+    flows.push(asym);
+    // UDP request + response (1/1) passes.
+    let mut udp = flow_row(recent, "198.51.100.64", "10.0.0.33", 5000, "UDP", 100);
+    udp.packets_toserver = 1;
+    udp.packets_toclient = 1;
+    flows.push(udp);
+    // Source-side one-way scan must stay visible in host discovery.
+    let mut scan = flow_row(recent, "172.16.1.151", "10.9.0.1", 445, "TCP", 60);
+    scan.packets_toserver = 1;
+    scan.packets_toclient = 0;
+    flows.push(scan);
+
+    // new_asn seed window: TCP SYN+RST to 198.51.100.10 is not response
+    // evidence; responsive 2/2 to 198.51.100.20 is.
+    let mut seed_rst = flow_row(old, "10.2.16.2", "198.51.100.10", 443, "TCP", 60);
+    seed_rst.packets_toserver = 1;
+    seed_rst.packets_toclient = 1;
+    flows.push(seed_rst);
+    flows.push(flow_row(old, "10.2.16.2", "198.51.100.20", 443, "TCP", 500));
+    // new_asn detection window: SYN+RST to 198.51.100.10 is ignored, UDP 1/1
+    // to 198.51.100.30 passes.
+    let mut detect_rst = flow_row(recent, "10.2.16.2", "198.51.100.10", 443, "TCP", 60);
+    detect_rst.packets_toserver = 1;
+    detect_rst.packets_toclient = 1;
+    flows.push(detect_rst);
+    let mut detect_udp = flow_row(recent, "10.2.16.2", "198.51.100.30", 5000, "UDP", 100);
+    detect_udp.packets_toserver = 1;
+    detect_udp.packets_toclient = 1;
+    flows.push(detect_udp);
+    insert_flows(&store, &flows).await;
+
+    let services = queries::fetch_service_observations(&store, SENSOR, old, now, &behavior)
+        .await
+        .unwrap();
+    let service_keys: HashSet<(String, u16)> = services
+        .iter()
+        .map(|obs| (obs.dest_ip.to_string(), obs.dest_port))
+        .collect();
+    assert!(
+        !service_keys.contains(&("10.0.0.30".to_owned(), 8080)),
+        "TCP SYN+RST must not pass service response evidence: {services:?}"
+    );
+    for key in [
+        ("10.0.0.31", 8080),
+        ("10.0.0.32", 8080),
+        ("10.0.0.33", 5000),
+    ] {
+        assert!(
+            service_keys.contains(&(key.0.to_owned(), key.1)),
+            "valid response shape {key:?} missing from services: {services:?}"
+        );
+    }
+
+    let hosts = queries::fetch_host_observations(&store, SENSOR, old, now, &behavior)
+        .await
+        .unwrap();
+    let host_ips: HashSet<String> = hosts.iter().map(|obs| obs.host.to_string()).collect();
+    assert!(
+        !host_ips.contains("10.0.0.30"),
+        "destination-side SYN+RST must not surface as a host: {hosts:?}"
+    );
+    assert!(host_ips.contains("10.0.0.31"), "{hosts:?}");
+    assert!(host_ips.contains("10.0.0.32"), "{hosts:?}");
+    assert!(host_ips.contains("10.0.0.33"), "{hosts:?}");
+    assert!(
+        host_ips.contains("172.16.1.151"),
+        "source-side scan must be retained: {hosts:?}"
+    );
+
+    let seed = queries::fetch_new_asn_seed(&store, SENSOR, old, now, &behavior)
+        .await
+        .unwrap();
+    let seed_ips: HashSet<String> = seed.iter().map(|obs| obs.dest_ip.to_string()).collect();
+    assert!(!seed_ips.contains("198.51.100.10"), "{seed:?}");
+    assert!(seed_ips.contains("198.51.100.20"), "{seed:?}");
+
+    let detect = queries::fetch_new_asn_detect(&store, SENSOR, recent, now, &behavior)
+        .await
+        .unwrap();
+    let detect_ips: HashSet<String> = detect.iter().map(|obs| obs.dest_ip.to_string()).collect();
+    assert!(!detect_ips.contains("198.51.100.10"), "{detect:?}");
+    assert!(detect_ips.contains("198.51.100.30"), "{detect:?}");
 }
