@@ -96,7 +96,11 @@ fn suricata8_anomaly_fixture_maps_to_protocol_anomaly_alerts() {
     assert_eq!(applayer.severity, 4);
     assert_eq!(
         applayer.tags,
-        vec!["协议异常".to_owned(), "应用层".to_owned()]
+        vec![
+            "协议异常".to_owned(),
+            "应用层".to_owned(),
+            "解析器诊断".to_owned()
+        ]
     );
     assert_eq!(applayer.flow_id, 6_000_000_003);
     assert_eq!(applayer.src_port, 55_555);
@@ -130,6 +134,11 @@ fn legacy_anomaly_fixture_keeps_previous_semantics() {
     assert_eq!(applayer.signature, "协议异常：协议识别失败");
     assert_eq!(applayer.severity, 4);
     assert_eq!(applayer.category, "协议异常（应用层）");
+    assert_eq!(
+        applayer.tags,
+        vec!["协议异常".to_owned(), "应用层".to_owned()],
+        "legacy app-layer protocol names are not parser diagnostics"
+    );
     assert_eq!(applayer.app_proto, "");
     assert_eq!(applayer.raw, lines[0]);
     assert!(applayer.raw.contains("\"layer\":\"smb\""));

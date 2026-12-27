@@ -2,6 +2,125 @@
 
 ## 未发布
 
+### 协议异常解析器诊断降噪与行为检测误报过滤（2026-12-27）
+
+**背景**
+
+44.160 真实流量暴露两类噪声：协议异常里 `applayer` 的 `parser`/`proto_parser`/
+`proto_detect` 诊断在主机对之间刷屏且部分已知表事件 severity 偏高；行为检测中
+CDN/泛解析随机子域、每流 1+1 包的扫描重试、同源同端口多目标扩散、单包 SYN 探测
+与 TCP SYN+RST 分别造成 DNS 隧道、beacon、new_service/new_asn/new_host 误报。
+本次在不新增配置键、不改表/迁移与前端的前提下收紧判定。基于 44.160 08:13 UTC
+24h 数据的估算（部署后实测待补，非已验证结果）：protocol_anomaly 约 17,355 条
+在按无序 `/16` 网段对 + 至少 6h 聚合后约 2,162 条（约 -87.5%）；behavior 24h
+约 dns_tunnel 425、beacon 131、new_service 7、new_asn 7、new_host 噪声 1 条等
+将被过滤，172.16.1.151 源侧 SMB 扫描保留。
+
+**主要变化**
+
+- 协议异常（`crates/sentinel/src/anomaly.rs`）：
+  - `type=applayer` 且 `layer` 归一化为 `parser`/`proto_parser`/`proto_detect`
+    的事件视为解析器诊断：severity 固定 4（覆盖已知表，如
+    `APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS` 由 3→4），`tags` 追加
+    `解析器诊断`。
+  - 去重拆为两个独立有界表：非诊断保持原 flow/五元组/事件键与配置窗口
+    `dedupe_window_secs`；诊断去重键为 `sensor_id` + 规范化事件名（剥离可选
+    `APPLAYER_` 前缀）+ `type` + `layer` + `app_proto` + `proto` + 无序 IP `/16`
+    网段对（IPv4-mapped 还原 IPv4；原生 IPv6 用完整地址不跨主机合并；无 IP 时
+    仍用诊断作用域空桶键，不回退旧五元组/流键；仅一侧缺失用单侧网段），不含
+    `flow_id`/端口/方向；窗口取 `dedupe_window_secs` 与 21600 秒的较大值，配置
+    0 时诊断去重同样禁用。两表各自清理、各自上限 `MAX_DEDUPE_ENTRIES = 50,000`
+    条（合计最多 100,000 条），互不阻塞。
+  - ignore/类型开关/限速顺序、`alert_id`/身份哈希与 raw 映射不变；聚合命中复用
+    `anomaly_deduped_total`，告警与 raw 仅保留窗口内首条（无折叠计数列）。未新增
+    配置键，旧显式快照（44.160 v9）自动生效。
+- 行为检测（`crates/sentinel/src/behavior/{models,queries,mod,state}.rs`）：
+  - beacon：`BEACON_MIN_PACKETS_PER_FLOW = 3`（每流
+    `packets_toserver + packets_toclient >= connections * 3`）与
+    `BEACON_MAX_SOURCE_DESTINATIONS = 3`（同 `(src_ip, dest_port, proto)` 窗口内
+    `uniqExact(dest_ip) <= 3`），SQL 用两个派生表 JOIN 实现并与 `analyze_beacon`
+    双口径。二次收紧：`fetch_beacon`/`build_beacon_sql` 复用 `DnsSourceScope` 与
+    `dns_source_predicate` 对 `src_ip` 过滤内网地址 + 手工资产网段，`g`/`s` 两个
+    派生表都带该谓词，`mod.rs` 在 beacon 或 dns_tunnel 启用时每轮共享加载一次
+    scope，`analyze_beacon` 复核 `scope.allows_source`；加载失败或合并区间超过 256
+    个时回退仅内网源，外部源（如外部 RDP/SSH 扫描器）的周期连接不再产生 beacon
+    告警。非 UDP 协议（TCP 等）要求对端响应：`g` 表增加
+    `sum(packets_toclient) AS packets_toclient_sum`，`HAVING` 增加
+    `upper(trimBoth(proto)) = 'UDP' OR sum(packets_toclient) >= connections`，
+    `analyze_beacon` 复核 `packets_toclient >= connections`；UDP 仍不要求回包。
+    三次小修：`g` 派生表保留 `count() AS flow_records`，`connections` 改为
+    `if(upper(trimBoth(proto)) = 'UDP', count(), uniqExact(src_port))`，连接上下限、
+    `total_packets >= connections * 3` 与非 UDP `sum(packets_toclient) >= connections`
+    均按真实连接数，UDP 仍按 flow 记录 `count()`，避免同一长连接被 Suricata 流超时
+    切成多条 flow 记录时误算成多次连接（现场 3 条 MQTT/OVH 17301 保活长连接误报）。
+    SQL 的 `total_packets = sum(packets_toserver) + sum(packets_toclient)`（聚合后相加，
+    避免逐行溢出）；证据新增 `packets_toclient`、`total_packets`、
+    `source_destinations`（`packets_toclient` 复用既有「下行包数」前端字段展示；
+    `total_packets` 与 `source_destinations` 当前前端抽屉不展示，仅 raw/导出可见）。
+  - DNS 隧道：香农熵只统计 `normalized.subdomain`（不含 base domain 与点号）；
+    组内需 `abnormal_queries > 0`（TXT/NULL/ANY）或失败率 ≥
+    `DNS_TUNNEL_MIN_FAILURE_RATIO = 0.25`。
+  - 响应证据：`new_service`、`new_asn`（seed/detect）与 `new_host` 目的侧在
+    `WHERE` 共用 `RESPONSE_EVIDENCE_SQL`：
+    `packets_toclient > 0 AND packets_toserver >= if(upper(trimBoth(proto)) = 'UDP', 1, 2)`；
+    TCP SYN+RST（1/1 包）被过滤，`new_host` 源侧不限回包（保留 172.16.1.151
+    源侧 SMB 扫描）。
+  - `new_asn` 种子查询执行后即使条目为空（如只有未响应探测或 GeoIP 未命中）也写
+    `__baseline__` 标记，后续首个有响应的 ASN 仍能告警而不再被吞；`baseline_seed_window`
+    行为保留，其它模型空种子逻辑未改。
+  - 不新增配置键（`[behavior]` 仍 27 项，旧配置/设置快照兼容）；后端/表结构/
+    OpenAPI 与前端未改（`web/src/lib/alerts/behavior.ts` 对未知证据键按忽略处理，
+    `total_packets`/`source_destinations` 保留在 raw 中；`packets_toclient` 复用
+    既有「下行包数」字段展示）。
+- 测试适配与新增：`crates/sentinel/tests/protocol_anomaly.rs` 适配解析器诊断
+  tags `解析器诊断` 断言并覆盖旧 `layer=smb` 不带诊断标签；`anomaly.rs` 新增 9 个
+  单测（severity/tag 边界、/16 聚合 key、事件名前缀归一化、6h 窗口与 0 禁用、
+  缺/单侧/无 IP 地址、非诊断五元组与短窗口、独立去重表清理与上限、`layer=parser`
+  纳入诊断、ignore/限速顺序）；`models.rs` 新增 4 个、`queries.rs` 新增 3 个单测
+  （beacon 二次收紧含 `beacon_requires_scoped_sources_and_tcp_responses` 与
+  `beacon_sql_applies_asset_scope_ranges_to_both_tables_and_returns_binds`；三次
+  小修新增 ignored 用例 `beacon_tcp_counts_unique_source_ports_not_flow_slices`，
+  并调整部分既有正向用例为不同源端口）；
+  `tests/behavior_detection.rs` 更新契约与 DNS 源范围用例并新增 7 个 ignored
+  ClickHouse 用例：`beacon_filters_single_packet_retries_and_scattered_sources`、
+  `beacon_source_scope_and_tcp_response_filters`、
+  `beacon_tcp_counts_unique_source_ports_not_flow_slices`、
+  `discovery_filters_single_packet_probes_but_keeps_real_host_and_service`、
+  `new_asn_seed_and_detection_ignore_single_packet_probes`、
+  `new_asn_empty_seed_marks_baseline_and_later_responsive_asn_alerts`、
+  `response_evidence_requires_protocol_specific_packets`（该文件 ignored 共 19 个）。
+- 文档同步：`docs/ADMIN.md` §2.8/§2.11、`docs/ARCHITECTURE.md` §3.2/§6、`docs/KNOWN_ISSUES.md`
+  §4.11/§4.14、`docs/USER.md` 告警说明/行为检测/设置说明。
+
+**已知限制**
+
+- 纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实 DNS 隧道可能漏检；每流仅
+  2 包（1+1）的 UDP 心跳与同源同端口 >3 个目的的真实周期行为会被 beacon 过滤；
+  外部失陷主机发起的周期外联不再由 beacon 覆盖（交其它模型/规则），外部源→资产
+  的周期扫描也不再产生 beacon；TCP 以外非 UDP 协议同样要求响应，特殊形态可能被
+  过滤；资产网段加载失败/超限回退仅内网源时手工资产源的 beacon 暂不告警；同一
+  TCP 源端口在窗口内被复用会被少计为 1 条连接，可能漏掉真实信标，`times` 仍收集
+  全部 flow 切片，UDP 同源端口周期流仍按 flow 记录计数；单向
+  UDP 新服务、无回包外联与只收不回的新主机可能漏检；非 UDP 其它协议（如 SCTP）
+  按发起方向 ≥2 包放宽，特殊形态可能被过滤。
+- 诊断聚合按事件+无序 `/16` 网段对合并，可能把同网段对不同服务/主机的诊断合并
+  为一条告警，且 raw 只保留首条、无后续折叠计数；排障需结合 `/api/v1/sensor` 的
+  `anomaly_deduped_total` 与原始 EVE。两个去重表各上限 50,000 条，内存占用随
+  流量上升；重启清空。
+- 周期信标证据新增 `packets_toclient`、`total_packets`、`source_destinations`，
+  其中 `packets_toclient` 复用既有「下行包数」前端字段展示；`total_packets` 与
+  `source_destinations` 当前前端证据区不展示，仅 raw/导出可见。
+
+**测试与门禁**
+
+- 开发服务器（ch-dev 隔离配置）实测：`cargo fmt --all -- --check` 通过；
+  `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test
+  --workspace` **1066 passed / 0 failed / 53 ignored**（36 个 `test result` 行）；
+  `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test behavior_detection --
+  --ignored --test-threads=1` **19 passed**；`protocol_anomaly -- --ignored`
+  **1 passed**。ClickHouse 用例使用 `TestDatabaseGuard` 临时库
+  `sentinel_behavior_it_*`，跑后已清理无残留，未触碰生产 `sentinel` 库。
+
 ### 行为检测：DNS 隧道仅检测内网与手工资产源（2026-12-26）
 
 **背景**

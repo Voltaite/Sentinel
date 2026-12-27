@@ -13,9 +13,14 @@
 //!   severity 3 (medium) or 4 (low) and Chinese signatures of the form
 //!   `协议异常：<中文短语>`. Unlisted events keep typed fallback ids
 //!   `9_200_091..=9_200_094`.
+//! - App-layer parser/detection diagnostics (`type = applayer` with `layer`
+//!   `parser`, `proto_parser` or `proto_detect`) are always severity 4 (low) and gain
+//!   the extra `解析器诊断` tag; they also deduplicate on a coarse network-pair
+//!   key for at least six hours (see [`DIAGNOSTIC_DEDUPE_WINDOW_SECS`]).
 //! - `category` describes the layer (`协议异常（解码层）`, `协议异常（流层）`,
 //!   `协议异常（应用层）`, `协议异常（未知层）`) and `tags` is
-//!   `["协议异常", "<解码/流/应用层/未知>"]`.
+//!   `["协议异常", "<解码/流/应用层/未知>"]`, plus `解析器诊断` for
+//!   parser diagnostics.
 //! - `raw` keeps the original EVE line, including every anomaly evidence
 //!   field.
 //!
@@ -25,6 +30,7 @@
 //! without I/O and its state survives Suricata reconnects.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::Duration;
@@ -51,6 +57,10 @@ pub const SIGNATURE_PREFIX: &str = "协议异常：";
 pub const MAX_EVENT_DISPLAY_CHARS: usize = 80;
 /// Hard bound on the deduplication table.
 pub const MAX_DEDUPE_ENTRIES: usize = 50_000;
+/// Extra tag applied to app-layer parser/detection diagnostics.
+pub const DIAGNOSTIC_TAG: &str = "解析器诊断";
+/// Minimum fixed dedupe window for parser/detection diagnostics, in seconds.
+pub const DIAGNOSTIC_DEDUPE_WINDOW_SECS: u64 = 21_600;
 
 const MAX_EVENT_LOOKUP_CHARS: usize = 512;
 const MAX_TYPE_LOOKUP_CHARS: usize = 128;
@@ -719,6 +729,20 @@ fn layer_is_parser(layer: &str) -> bool {
     )
 }
 
+/// Whether an anomaly is an app-layer parser/detection diagnostic.
+///
+/// Only `type = applayer` with `layer` `parser`, `proto_parser` or
+/// `proto_detect` counts, after trimming and ASCII lower-casing. Decode/stream
+/// anomalies, unknown types and other app-layer layers keep their existing
+/// severity and dedupe semantics.
+fn is_parser_diagnostic(anomaly: &Anomaly) -> bool {
+    AnomalyKind::from_anomaly(anomaly) == AnomalyKind::Applayer
+        && matches!(
+            normalized_layer(anomaly).as_str(),
+            "parser" | "proto_parser" | "proto_detect"
+        )
+}
+
 /// Severity for one anomaly: known table value when the event is listed,
 /// otherwise the typed fallback.
 ///
@@ -801,6 +825,7 @@ struct ResolvedAnomaly {
     severity: u8,
     category: &'static str,
     tag: &'static str,
+    diagnostic: bool,
 }
 
 fn resolve_anomaly(anomaly: &Anomaly) -> ResolvedAnomaly {
@@ -808,7 +833,13 @@ fn resolve_anomaly(anomaly: &Anomaly) -> ResolvedAnomaly {
     let layer_key = normalized_layer(anomaly);
     let event_key = normalize_event_key(anomaly.event.as_deref().unwrap_or_default());
     let known = lookup_known(&event_key);
-    let severity = severity_for(kind, &layer_key, known.map(|entry| entry.severity));
+    let diagnostic = is_parser_diagnostic(anomaly);
+    let mut severity = severity_for(kind, &layer_key, known.map(|entry| entry.severity));
+    if diagnostic {
+        // Parser diagnostics stay visible for triage but never outrank real
+        // protocol anomalies, even when the known table lists severity 3.
+        severity = 4;
+    }
 
     let (signature_id, signature) = match known {
         Some(entry) => (
@@ -855,6 +886,7 @@ fn resolve_anomaly(anomaly: &Anomaly) -> ResolvedAnomaly {
         severity,
         category: kind.category(),
         tag: kind.tag(),
+        diagnostic,
     }
 }
 
@@ -1018,6 +1050,10 @@ pub fn alert_row(
     let mut enriched = enrichment.cloned().unwrap_or_default();
     enriched.rule_source = RULE_SOURCE.to_owned();
     enriched.rule_direction.clear();
+    let mut tags = vec!["协议异常".to_owned(), resolved.tag.to_owned()];
+    if resolved.diagnostic {
+        tags.push(DIAGNOSTIC_TAG.to_owned());
+    }
 
     AlertRow {
         ts: common.timestamp + shift,
@@ -1047,7 +1083,7 @@ pub fn alert_row(
         action: ACTION.to_owned(),
         event_type: EVENT_TYPE.to_owned(),
         attack_target: String::new(),
-        tags: vec!["协议异常".to_owned(), resolved.tag.to_owned()],
+        tags,
         cve: Vec::new(),
         confidence: String::new(),
         signature_severity: String::new(),
@@ -1088,6 +1124,66 @@ pub enum AnomalyDecision {
 }
 
 type DedupeKey = [u8; 16];
+
+/// Bounded seen-key table for one dedupe window. All entries share the same
+/// window duration, so a single chronological queue can prune expired keys
+/// without being blocked by a longer-lived category.
+#[derive(Debug, Default)]
+struct DedupeTable {
+    entries: HashMap<DedupeKey, Instant>,
+    order: VecDeque<(DedupeKey, Instant)>,
+}
+
+impl DedupeTable {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn is_active(&self, key: &DedupeKey, now: Instant, window: StdDuration) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|seen_at| now.saturating_duration_since(*seen_at) < window)
+    }
+
+    fn prune(&mut self, now: Instant, window: StdDuration) {
+        while let Some(&(key, at)) = self.order.front() {
+            let current = self.entries.get(&key).copied();
+            let stale = current.is_none_or(|seen_at| seen_at != at);
+            let expired = current.is_some_and(|seen_at| {
+                seen_at == at && now.saturating_duration_since(at) >= window
+            });
+            if !stale && !expired {
+                break;
+            }
+            self.order.pop_front();
+            if current.is_some_and(|seen_at| seen_at == at) && expired {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: DedupeKey, now: Instant) {
+        if self.entries.contains_key(&key) {
+            self.entries.remove(&key);
+        }
+        while self.entries.len() >= MAX_DEDUPE_ENTRIES {
+            let Some((old_key, old_at)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_key).copied() == Some(old_at) {
+                self.entries.remove(&old_key);
+            }
+        }
+        self.entries.insert(key, now);
+        self.order.push_back((key, now));
+    }
+}
 
 fn has_five_tuple(common: &Common) -> bool {
     common.src_ip.is_some()
@@ -1172,6 +1268,81 @@ fn dedupe_key(sensor_id: &str, anomaly: &Anomaly, common: Option<&Common>) -> De
     key
 }
 
+/// Diagnostic dedupe event key: the normalised event name without an optional
+/// `APPLAYER_` prefix, so legacy, prefixed and dotted spellings share one key.
+fn diagnostic_event_key(raw: &str) -> String {
+    let normalized = normalize_event_key(raw);
+    match normalized.strip_prefix("APPLAYER_") {
+        Some(rest) => rest.to_owned(),
+        None => normalized,
+    }
+}
+
+/// Coarse address bucket used by parser-diagnostic deduplication.
+///
+/// IPv4 and IPv4-mapped IPv6 collapse to their `/16` prefix (`a.b`); native
+/// IPv6 keeps the full canonical address (conservative, no cross-host merge).
+fn diagnostic_ip_bucket(ip: IpAddr) -> String {
+    let ipv4 = match ip {
+        IpAddr::V4(address) => Some(address),
+        IpAddr::V6(address) => address.to_ipv4_mapped(),
+    };
+    if let Some(address) = ipv4 {
+        let octets = address.octets();
+        format!("v4:{}.{}", octets[0], octets[1])
+    } else {
+        format!("v6:{ip}")
+    }
+}
+
+/// Coarse deduplication key for app-layer parser diagnostics.
+///
+/// Aggregates by sensor, normalised event name (no `APPLAYER_` prefix), type,
+/// layer, `app_proto`, `proto` and the unordered `/16` network pair. Flow ids,
+/// ports and direction are deliberately excluded: on real captures the raw
+/// direction is often reversed and ports are ephemeral. Missing addresses use
+/// empty buckets, so events without an IP still share the diagnostic scope
+/// key (normalised event name included) instead of falling back to the legacy
+/// flow-scoped key; a single present address uses a one-sided bucket.
+fn diagnostic_dedupe_key(sensor_id: &str, anomaly: &Anomaly, common: Option<&Common>) -> DedupeKey {
+    let src_ip = common.and_then(|common| common.src_ip);
+    let dest_ip = common.and_then(|common| common.dest_ip);
+
+    let mut hasher = Sha256::new();
+    hash_field(&mut hasher, "v", "protocol_anomaly-dedupe-diagnostic-v1");
+    hash_field(&mut hasher, "sensor_id", sensor_id);
+    hash_field(&mut hasher, "scope", "diagnostic");
+    hash_field(
+        &mut hasher,
+        "event",
+        &diagnostic_event_key(anomaly.event.as_deref().unwrap_or_default()),
+    );
+    hash_field(&mut hasher, "type", &normalized_type(anomaly));
+    hash_field(&mut hasher, "layer", &normalized_layer(anomaly));
+    hash_field(
+        &mut hasher,
+        "app_proto",
+        &app_proto_hash_part(anomaly, common),
+    );
+    hash_field(
+        &mut hasher,
+        "proto",
+        &common.map(proto_hash_part).unwrap_or_default(),
+    );
+    let mut buckets = [
+        src_ip.map(diagnostic_ip_bucket).unwrap_or_default(),
+        dest_ip.map(diagnostic_ip_bucket).unwrap_or_default(),
+    ];
+    buckets.sort();
+    hash_field(&mut hasher, "bucket_a", &buckets[0]);
+    hash_field(&mut hasher, "bucket_b", &buckets[1]);
+
+    let digest = hasher.finalize();
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
 /// Live-ingest filter, deduplication and rate-limit gate for anomalies.
 ///
 /// The gate is pure Rust (no I/O); callers pass `now` so tests can drive time.
@@ -1187,8 +1358,11 @@ pub struct AnomalyGate {
     ignore_normalized: HashSet<String>,
     dedupe_window: StdDuration,
     max_alerts_per_minute: u64,
-    dedupe: HashMap<DedupeKey, Instant>,
-    dedupe_order: VecDeque<(DedupeKey, Instant)>,
+    /// Non-diagnostic events (configured `dedupe_window_secs`).
+    dedupe: DedupeTable,
+    /// Parser diagnostics (at least six hours). Kept separate so long-lived
+    /// diagnostic entries cannot block pruning of short-window entries.
+    diagnostic_dedupe: DedupeTable,
     rate_window_start: Option<Instant>,
     rate_count: u64,
 }
@@ -1217,8 +1391,8 @@ impl AnomalyGate {
             ignore_normalized,
             dedupe_window: StdDuration::from_secs(config.dedupe_window_secs),
             max_alerts_per_minute: u64::from(config.max_alerts_per_minute),
-            dedupe: HashMap::new(),
-            dedupe_order: VecDeque::new(),
+            dedupe: DedupeTable::default(),
+            diagnostic_dedupe: DedupeTable::default(),
             rate_window_start: None,
             rate_count: 0,
         }
@@ -1249,15 +1423,35 @@ impl AnomalyGate {
             return AnomalyDecision::Filtered;
         }
 
-        let dedupe_key = if self.dedupe_window > StdDuration::ZERO {
-            let key = dedupe_key(sensor_id, anomaly, common);
-            self.prune_dedupe(now);
-            if let Some(seen) = self.dedupe.get(&key)
-                && now.saturating_duration_since(*seen) < self.dedupe_window
-            {
+        let diagnostic = is_parser_diagnostic(anomaly);
+        let effective_window = if diagnostic {
+            if self.dedupe_window.is_zero() {
+                // Respect an explicit `dedupe_window_secs = 0` (disabled).
+                StdDuration::ZERO
+            } else {
+                self.dedupe_window
+                    .max(StdDuration::from_secs(DIAGNOSTIC_DEDUPE_WINDOW_SECS))
+            }
+        } else {
+            self.dedupe_window
+        };
+
+        let dedupe_entry = if effective_window > StdDuration::ZERO {
+            let key = if diagnostic {
+                diagnostic_dedupe_key(sensor_id, anomaly, common)
+            } else {
+                dedupe_key(sensor_id, anomaly, common)
+            };
+            let table = if diagnostic {
+                &mut self.diagnostic_dedupe
+            } else {
+                &mut self.dedupe
+            };
+            table.prune(now, effective_window);
+            if table.is_active(&key, now, effective_window) {
                 return AnomalyDecision::Deduped;
             }
-            Some(key)
+            Some((key, diagnostic))
         } else {
             None
         };
@@ -1280,8 +1474,12 @@ impl AnomalyGate {
         if self.max_alerts_per_minute > 0 {
             self.rate_count += 1;
         }
-        if let Some(key) = dedupe_key {
-            self.insert_dedupe(key, now);
+        if let Some((key, diagnostic)) = dedupe_entry {
+            if diagnostic {
+                self.diagnostic_dedupe.insert(key, now);
+            } else {
+                self.dedupe.insert(key, now);
+            }
         }
         AnomalyDecision::Admit
     }
@@ -1304,34 +1502,21 @@ impl AnomalyGate {
             .contains(&normalize_event_key(raw).to_ascii_lowercase())
     }
 
+    #[cfg(test)]
     fn prune_dedupe(&mut self, now: Instant) {
-        while let Some(&(key, at)) = self.dedupe_order.front() {
-            let expired = now.saturating_duration_since(at) >= self.dedupe_window;
-            let stale = self.dedupe.get(&key).copied() != Some(at);
-            if !expired && !stale {
-                break;
-            }
-            self.dedupe_order.pop_front();
-            if self.dedupe.get(&key).copied() == Some(at) {
-                self.dedupe.remove(&key);
-            }
+        // Kept for tests that drive pruning directly; each table uses its own
+        // window (diagnostics are at least six hours, non-diagnostics use the
+        // configured window).
+        let diagnostic_window = if self.dedupe_window.is_zero() {
+            StdDuration::ZERO
+        } else {
+            self.dedupe_window
+                .max(StdDuration::from_secs(DIAGNOSTIC_DEDUPE_WINDOW_SECS))
+        };
+        self.dedupe.prune(now, self.dedupe_window);
+        if diagnostic_window > StdDuration::ZERO {
+            self.diagnostic_dedupe.prune(now, diagnostic_window);
         }
-    }
-
-    fn insert_dedupe(&mut self, key: DedupeKey, now: Instant) {
-        if self.dedupe.contains_key(&key) {
-            self.dedupe.remove(&key);
-        }
-        while self.dedupe.len() >= MAX_DEDUPE_ENTRIES {
-            let Some((old_key, old_at)) = self.dedupe_order.pop_front() else {
-                break;
-            };
-            if self.dedupe.get(&old_key).copied() == Some(old_at) {
-                self.dedupe.remove(&old_key);
-            }
-        }
-        self.dedupe.insert(key, now);
-        self.dedupe_order.push_back((key, now));
     }
 }
 
@@ -1378,6 +1563,38 @@ mod tests {
         });
         if let Some(flow_id) = flow_id {
             line["flow_id"] = serde_json::json!(flow_id);
+        }
+        parse_anomaly(&line.to_string())
+    }
+
+    fn diag_event(
+        layer: &str,
+        event: &str,
+        flow_id: Option<u64>,
+        src_ip: Option<&str>,
+        dest_ip: Option<&str>,
+    ) -> AnomalyEvent {
+        let mut line = serde_json::json!({
+            "timestamp": "2026-01-12T08:26:00.000000+0000",
+            "event_type": "anomaly",
+            "src_port": 40000,
+            "dest_port": 443,
+            "proto": "TCP",
+            "anomaly": {
+                "type": "applayer",
+                "event": event,
+                "layer": layer,
+                "app_proto": "http",
+            },
+        });
+        if let Some(flow_id) = flow_id {
+            line["flow_id"] = serde_json::json!(flow_id);
+        }
+        if let Some(src_ip) = src_ip {
+            line["src_ip"] = serde_json::json!(src_ip);
+        }
+        if let Some(dest_ip) = dest_ip {
+            line["dest_ip"] = serde_json::json!(dest_ip);
         }
         parse_anomaly(&line.to_string())
     }
@@ -1503,7 +1720,22 @@ mod tests {
         assert_eq!(failed.category, "协议异常（应用层）");
         assert_eq!(failed.tag, "应用层");
 
-        let mismatch = resolve_anomaly(
+        let mismatch_diagnostic = resolve_anomaly(
+            &simple(
+                "applayer",
+                "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+                Some("proto_parser"),
+            )
+            .anomaly,
+        );
+        assert_eq!(mismatch_diagnostic.signature_id, 9_200_084);
+        assert_eq!(
+            mismatch_diagnostic.severity, 4,
+            "parser diagnostics override the known-table severity 3"
+        );
+        assert!(mismatch_diagnostic.diagnostic);
+
+        let mismatch_legacy_parser = resolve_anomaly(
             &simple(
                 "applayer",
                 "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
@@ -1511,8 +1743,24 @@ mod tests {
             )
             .anomaly,
         );
-        assert_eq!(mismatch.signature_id, 9_200_084);
-        assert_eq!(mismatch.severity, 3);
+        assert_eq!(mismatch_legacy_parser.signature_id, 9_200_084);
+        assert_eq!(
+            mismatch_legacy_parser.severity, 4,
+            "legacy parser layer is diagnostic and overrides known severity 3"
+        );
+        assert!(mismatch_legacy_parser.diagnostic);
+
+        let mismatch_other_layer = resolve_anomaly(
+            &simple(
+                "applayer",
+                "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+                Some("smb"),
+            )
+            .anomaly,
+        );
+        assert_eq!(mismatch_other_layer.signature_id, 9_200_084);
+        assert_eq!(mismatch_other_layer.severity, 3);
+        assert!(!mismatch_other_layer.diagnostic);
     }
 
     #[test]
@@ -1540,11 +1788,13 @@ mod tests {
             applayer_parser.signature,
             "协议异常：应用层解析异常（custom.app.event）"
         );
-        assert_eq!(applayer_parser.severity, 3);
+        assert_eq!(applayer_parser.severity, 4);
+        assert!(applayer_parser.diagnostic);
 
         let applayer_proto_parser =
             resolve_anomaly(&simple("applayer", "custom.app.event", Some("PROTO_PARSER")).anomaly);
-        assert_eq!(applayer_proto_parser.severity, 3);
+        assert_eq!(applayer_proto_parser.severity, 4);
+        assert!(applayer_proto_parser.diagnostic);
 
         let applayer_other =
             resolve_anomaly(&simple("applayer", "custom.app.event", Some("proto_detect")).anomaly);
@@ -1554,6 +1804,7 @@ mod tests {
             "协议异常：应用层未归类事件（custom.app.event）"
         );
         assert_eq!(applayer_other.severity, 4);
+        assert!(applayer_other.diagnostic);
 
         let unknown_type = resolve_anomaly(&simple("weird", "custom.event", None).anomaly);
         assert_eq!(unknown_type.signature_id, SID_UNKNOWN_FALLBACK);
@@ -1811,7 +2062,14 @@ mod tests {
         assert_eq!(row.signature, "协议异常：协议识别失败");
         assert_eq!(row.severity, 4);
         assert_eq!(row.category, "协议异常（应用层）");
-        assert_eq!(row.tags, vec!["协议异常".to_owned(), "应用层".to_owned()]);
+        assert_eq!(
+            row.tags,
+            vec![
+                "协议异常".to_owned(),
+                "应用层".to_owned(),
+                DIAGNOSTIC_TAG.to_owned(),
+            ]
+        );
 
         let without_anomaly_app_proto = parse_anomaly(
             r#"{"timestamp":"2026-01-12T08:26:01.000000+0000","event_type":"anomaly","app_proto":"tls","anomaly":{"type":"stream","event":"stream.pkt_retransmission"}}"#,
@@ -1997,8 +2255,11 @@ mod tests {
             "custom.app.event",
         ] {
             let anomaly = simple("applayer", event, Some("parser"));
+            // Use a fresh gate per event: prefixed/bare spellings now share
+            // one diagnostic dedupe key and would otherwise return Deduped.
+            let mut fresh_gate = AnomalyGate::from_config(&AnomalyConfig::default());
             assert_eq!(
-                gate.check("s", &anomaly, now),
+                fresh_gate.check("s", &anomaly, now),
                 AnomalyDecision::Admit,
                 "default ignore list must admit {event}"
             );
@@ -2159,7 +2420,7 @@ mod tests {
         assert_eq!(gate.dedupe.len(), 1);
         gate.prune_dedupe(start + StdDuration::from_secs(301));
         assert!(gate.dedupe.is_empty());
-        assert!(gate.dedupe_order.is_empty());
+        assert!(gate.dedupe.order.is_empty());
     }
 
     #[test]
@@ -2240,7 +2501,7 @@ mod tests {
             assert_eq!(gate.check("s", &event, now), AnomalyDecision::Admit);
         }
         assert_eq!(gate.dedupe.len(), MAX_DEDUPE_ENTRIES);
-        assert!(gate.dedupe_order.len() <= MAX_DEDUPE_ENTRIES);
+        assert!(gate.dedupe.order.len() <= MAX_DEDUPE_ENTRIES);
 
         let newest = {
             let mut event = base.clone();
@@ -2254,5 +2515,638 @@ mod tests {
         oldest.anomaly.event = Some("custom.event.0".to_owned());
         assert_eq!(gate.check("s", &oldest, now), AnomalyDecision::Admit);
         assert_eq!(gate.dedupe.len(), MAX_DEDUPE_ENTRIES);
+    }
+
+    #[test]
+    fn parser_diagnostics_are_severity_four_and_tagged_without_touching_other_anomalies() {
+        for (layer, event) in [
+            ("parser", "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS"),
+            (" Parser ", "applayer.request_auth_unrecognized"),
+            ("proto_parser", "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS"),
+            ("PROTO_PARSER", "applayer.request_auth_unrecognized"),
+            (" Proto_Parser ", "custom.app.event"),
+            ("proto_detect", "applayer.proto_detection_failed"),
+            ("PROTO_DETECT", "applayer.unexpected_protocol"),
+        ] {
+            let event = simple("applayer", event, Some(layer));
+            let resolved = resolve_anomaly(&event.anomaly);
+            assert!(resolved.diagnostic, "layer {layer:?} must be diagnostic");
+            assert_eq!(resolved.severity, 4, "layer {layer:?} must be low");
+            assert_eq!(resolved.category, "协议异常（应用层）");
+            assert_eq!(resolved.tag, "应用层");
+            let row = alert_row(&event, "s", Duration::zero(), None);
+            assert_eq!(row.severity, 4);
+            assert_eq!(
+                row.tags,
+                vec![
+                    "协议异常".to_owned(),
+                    "应用层".to_owned(),
+                    DIAGNOSTIC_TAG.to_owned(),
+                ]
+            );
+        }
+
+        // Diagnose only app-layer parser/proto_parser/proto_detect: other
+        // types and layers keep their previous severity, tags and diagnostic
+        // flag.
+        let non_diagnostic = [
+            (simple("decode", "decoder.ipv4.trunc_pkt", None), 3),
+            (simple("stream", "stream.3whs_ack_in_wrong_dir", None), 3),
+            (
+                simple("decode", "decoder.ipv4.trunc_pkt", Some("parser")),
+                3,
+            ),
+            (
+                simple("applayer", "applayer.proto_detection_failed", Some("smb")),
+                4,
+            ),
+            (simple("applayer", "custom.app.event", None), 4),
+            (simple("applayer", "custom.app.event", Some("other")), 4),
+            (simple("applayer", "custom.app.event", Some("stream")), 4),
+            (simple("stream", "custom.event", Some("proto_parser")), 3),
+            (simple("stream", "custom.event", Some("parser")), 3),
+            (simple("weird", "custom.event", Some("proto_detect")), 4),
+        ];
+        for (event, expected_severity) in non_diagnostic {
+            let resolved = resolve_anomaly(&event.anomaly);
+            assert!(!resolved.diagnostic);
+            assert_eq!(resolved.severity, expected_severity);
+            let row = alert_row(&event, "s", Duration::zero(), None);
+            assert!(
+                !row.tags.iter().any(|tag| tag == DIAGNOSTIC_TAG),
+                "non-diagnostic tags must not include the diagnostic tag: {:?}",
+                row.tags
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_dedupe_aggregates_by_network_pair_event_and_sensor() {
+        let start = Instant::now();
+        let mut gate = open_gate();
+        let base = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(1),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(gate.check("s", &base, start), AnomalyDecision::Admit);
+
+        // Same event and /16 pair, different host IPs, ports and flow id.
+        let mut other_hosts = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(2),
+            Some("192.0.200.77"),
+            Some("198.51.100.99"),
+        );
+        other_hosts.common.src_port = Some(55_555);
+        other_hosts.common.dest_port = Some(8443);
+        assert_eq!(
+            gate.check("s", &other_hosts, start + StdDuration::from_secs(1)),
+            AnomalyDecision::Deduped
+        );
+
+        // Reversed direction with swapped /16 pair.
+        let reversed = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(3),
+            Some("198.51.100.9"),
+            Some("192.0.2.9"),
+        );
+        assert_eq!(gate.check("s", &reversed, start), AnomalyDecision::Deduped);
+
+        // IPv4-mapped IPv6 addresses map to the same IPv4 /16 buckets.
+        let mapped = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(4),
+            Some("::ffff:192.0.2.44"),
+            Some("::ffff:198.51.100.44"),
+        );
+        assert_eq!(gate.check("s", &mapped, start), AnomalyDecision::Deduped);
+
+        // Native IPv6 addresses keep the full canonical address as bucket:
+        // the same pair dedupes regardless of flow/ports, but different hosts
+        // in the same /16 (or even adjacent addresses) do not merge.
+        let native_v6 = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(10),
+            Some("2001:db8::1"),
+            Some("2001:db8:1::1"),
+        );
+        assert_eq!(gate.check("s", &native_v6, start), AnomalyDecision::Admit);
+        let native_v6_same = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(11),
+            Some("2001:db8::1"),
+            Some("2001:db8:1::1"),
+        );
+        assert_eq!(
+            gate.check("s", &native_v6_same, start),
+            AnomalyDecision::Deduped
+        );
+        let native_v6_other_host = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(12),
+            Some("2001:db8::2"),
+            Some("2001:db8:1::1"),
+        );
+        assert_eq!(
+            gate.check("s", &native_v6_other_host, start),
+            AnomalyDecision::Admit,
+            "native IPv6 addresses must not be merged across hosts"
+        );
+        let native_v6_other_dest = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(13),
+            Some("2001:db8::1"),
+            Some("2001:db8:1::2"),
+        );
+        assert_eq!(
+            gate.check("s", &native_v6_other_dest, start),
+            AnomalyDecision::Admit,
+            "native IPv6 destinations must not be merged across hosts"
+        );
+
+        // A different /16 on either side is a distinct bucket.
+        let other_src_net = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(5),
+            Some("192.1.3.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(
+            gate.check("s", &other_src_net, start),
+            AnomalyDecision::Admit
+        );
+        let other_dst_net = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(6),
+            Some("192.0.2.1"),
+            Some("198.52.101.1"),
+        );
+        assert_eq!(
+            gate.check("s", &other_dst_net, start),
+            AnomalyDecision::Admit
+        );
+
+        // Different event, layer, app_proto or proto are distinct keys.
+        let other_event = diag_event(
+            "proto_parser",
+            "APPLAYER_UNEXPECTED_PROTOCOL",
+            Some(7),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(gate.check("s", &other_event, start), AnomalyDecision::Admit);
+        let other_layer = diag_event(
+            "proto_detect",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(8),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(gate.check("s", &other_layer, start), AnomalyDecision::Admit);
+        let mut other_app_proto = base.clone();
+        other_app_proto.anomaly.app_proto = Some("tls".to_owned());
+        assert_eq!(
+            gate.check("s", &other_app_proto, start),
+            AnomalyDecision::Admit
+        );
+        let mut other_proto = base.clone();
+        other_proto.common.proto = Some("UDP".to_owned());
+        assert_eq!(gate.check("s", &other_proto, start), AnomalyDecision::Admit);
+
+        // Dedupe state is isolated per sensor.
+        assert_eq!(
+            gate.check("other-sensor", &base, start),
+            AnomalyDecision::Admit
+        );
+        assert_eq!(
+            gate.check("other-sensor", &other_hosts, start),
+            AnomalyDecision::Deduped
+        );
+    }
+
+    #[test]
+    fn diagnostic_dedupe_normalizes_event_name_prefix_and_dotted_forms() {
+        let start = Instant::now();
+        let mut gate = open_gate();
+        let legacy = diag_event(
+            "proto_parser",
+            "APPLAYER_REQUEST_AUTH_UNRECOGNIZED",
+            Some(1),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        let bare = diag_event(
+            "proto_parser",
+            "REQUEST_AUTH_UNRECOGNIZED",
+            Some(2),
+            Some("192.0.2.5"),
+            Some("198.51.100.5"),
+        );
+        let dotted = diag_event(
+            "proto_parser",
+            "applayer.request_auth_unrecognized",
+            Some(3),
+            Some("192.0.2.6"),
+            Some("198.51.100.6"),
+        );
+        assert_eq!(
+            diagnostic_event_key("APPLAYER_REQUEST_AUTH_UNRECOGNIZED"),
+            "REQUEST_AUTH_UNRECOGNIZED"
+        );
+        assert_eq!(
+            diagnostic_event_key("applayer.request_auth_unrecognized"),
+            "REQUEST_AUTH_UNRECOGNIZED"
+        );
+        assert_eq!(
+            diagnostic_event_key("REQUEST_AUTH_UNRECOGNIZED"),
+            "REQUEST_AUTH_UNRECOGNIZED"
+        );
+        assert_eq!(gate.check("s", &legacy, start), AnomalyDecision::Admit);
+        assert_eq!(gate.check("s", &bare, start), AnomalyDecision::Deduped);
+        assert_eq!(gate.check("s", &dotted, start), AnomalyDecision::Deduped);
+    }
+
+    #[test]
+    fn diagnostic_dedupe_window_is_six_hours_and_respects_zero_disable() {
+        let start = Instant::now();
+        let mut gate = gate_with(true, true, true, true, 300, 0);
+        let event = diag_event(
+            "proto_parser",
+            "custom.diag.event",
+            Some(1),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(gate.check("s", &event, start), AnomalyDecision::Admit);
+        assert_eq!(
+            gate.check("s", &event, start + StdDuration::from_secs(299)),
+            AnomalyDecision::Deduped
+        );
+        assert_eq!(
+            gate.check("s", &event, start + StdDuration::from_secs(300)),
+            AnomalyDecision::Deduped,
+            "the configured 300s window must not shorten diagnostics"
+        );
+        assert_eq!(
+            gate.check("s", &event, start + StdDuration::from_secs(21_599)),
+            AnomalyDecision::Deduped
+        );
+        assert_eq!(
+            gate.check("s", &event, start + StdDuration::from_secs(21_600)),
+            AnomalyDecision::Admit
+        );
+        assert_eq!(
+            gate.check("s", &event, start + StdDuration::from_secs(21_601)),
+            AnomalyDecision::Deduped
+        );
+
+        // A configured window longer than six hours applies to diagnostics too.
+        let mut longer = gate_with(true, true, true, true, 30_000, 0);
+        assert_eq!(longer.check("s", &event, start), AnomalyDecision::Admit);
+        assert_eq!(
+            longer.check("s", &event, start + StdDuration::from_secs(25_000)),
+            AnomalyDecision::Deduped
+        );
+        assert_eq!(
+            longer.check("s", &event, start + StdDuration::from_secs(30_000)),
+            AnomalyDecision::Admit
+        );
+
+        // Explicit `dedupe_window_secs = 0` disables diagnostics dedupe too.
+        let mut disabled = gate_with(true, true, true, true, 0, 0);
+        for _ in 0..5 {
+            assert_eq!(disabled.check("s", &event, start), AnomalyDecision::Admit);
+        }
+    }
+
+    #[test]
+    fn diagnostic_dedupe_handles_missing_and_single_sided_addresses() {
+        let start = Instant::now();
+
+        // Both addresses missing: still uses the diagnostic scope key (empty
+        // buckets), so flow ids do not split the key and all event-name
+        // spellings share one key. The six-hour window still applies.
+        let mut gate = open_gate();
+        let no_ip = diag_event(
+            "proto_parser",
+            "APPLAYER_REQUEST_AUTH_UNRECOGNIZED",
+            Some(77),
+            None,
+            None,
+        );
+        let same_flow = diag_event(
+            "proto_parser",
+            "APPLAYER_REQUEST_AUTH_UNRECOGNIZED",
+            Some(77),
+            None,
+            None,
+        );
+        let other_flow = diag_event(
+            "proto_parser",
+            "APPLAYER_REQUEST_AUTH_UNRECOGNIZED",
+            Some(78),
+            None,
+            None,
+        );
+        let bare_no_ip = diag_event(
+            "proto_parser",
+            "REQUEST_AUTH_UNRECOGNIZED",
+            Some(79),
+            None,
+            None,
+        );
+        let dotted_no_ip = diag_event(
+            "proto_parser",
+            "applayer.request_auth_unrecognized",
+            Some(80),
+            None,
+            None,
+        );
+        assert_eq!(gate.check("s", &no_ip, start), AnomalyDecision::Admit);
+        assert_eq!(gate.check("s", &same_flow, start), AnomalyDecision::Deduped);
+        assert_eq!(
+            gate.check("s", &other_flow, start),
+            AnomalyDecision::Deduped,
+            "missing IP must not fall back to a flow-scoped key"
+        );
+        assert_eq!(
+            gate.check("s", &bare_no_ip, start),
+            AnomalyDecision::Deduped,
+            "prefixed and bare event names must share the no-IP diagnostic key"
+        );
+        assert_eq!(
+            gate.check("s", &dotted_no_ip, start),
+            AnomalyDecision::Deduped,
+            "dotted and legacy spellings must share the no-IP diagnostic key"
+        );
+        assert_eq!(
+            gate.check("s", &same_flow, start + StdDuration::from_secs(301)),
+            AnomalyDecision::Deduped
+        );
+        // A different no-IP event stays distinct and is admitted.
+        let other_event = diag_event(
+            "proto_parser",
+            "APPLAYER_UNEXPECTED_PROTOCOL",
+            Some(81),
+            None,
+            None,
+        );
+        assert_eq!(gate.check("s", &other_event, start), AnomalyDecision::Admit);
+
+        // Only one address present: a one-sided bucket independent of side.
+        let mut gate = open_gate();
+        let src_only = diag_event(
+            "proto_parser",
+            "custom.diag.event",
+            Some(1),
+            Some("192.0.2.1"),
+            None,
+        );
+        let dest_only_same_net = diag_event(
+            "proto_parser",
+            "custom.diag.event",
+            Some(2),
+            None,
+            Some("192.0.2.99"),
+        );
+        let dest_only_other_net = diag_event(
+            "proto_parser",
+            "custom.diag.event",
+            Some(3),
+            None,
+            Some("192.1.3.99"),
+        );
+        let both_sides = diag_event(
+            "proto_parser",
+            "custom.diag.event",
+            Some(4),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(gate.check("s", &src_only, start), AnomalyDecision::Admit);
+        assert_eq!(
+            gate.check("s", &dest_only_same_net, start),
+            AnomalyDecision::Deduped
+        );
+        assert_eq!(
+            gate.check("s", &dest_only_other_net, start),
+            AnomalyDecision::Admit
+        );
+        assert_eq!(gate.check("s", &both_sides, start), AnomalyDecision::Admit);
+    }
+
+    #[test]
+    fn non_diagnostic_dedupe_keeps_five_tuple_scope_and_short_window() {
+        let start = Instant::now();
+        let mut gate = open_gate();
+        let base = tuple_event(None, "192.0.2.1", "198.51.100.1", "stream.fin_syn");
+        let same_tuple = tuple_event(None, "192.0.2.1", "198.51.100.1", "stream.fin_syn");
+        let other_host_same_net = tuple_event(None, "192.0.2.2", "198.51.100.1", "stream.fin_syn");
+        assert_eq!(gate.check("s", &base, start), AnomalyDecision::Admit);
+        assert_eq!(
+            gate.check("s", &other_host_same_net, start),
+            AnomalyDecision::Admit,
+            "non-diagnostics must not be aggregated by /16"
+        );
+        assert_eq!(
+            gate.check("s", &same_tuple, start + StdDuration::from_secs(299)),
+            AnomalyDecision::Deduped
+        );
+        assert_eq!(
+            gate.check("s", &same_tuple, start + StdDuration::from_secs(300)),
+            AnomalyDecision::Admit,
+            "non-diagnostic dedupe still expires at the configured 300s"
+        );
+
+        // A non-diagnostic event with no five-tuple keeps event identity only.
+        let decode = simple("decode", "decoder.ipv4.trunc_pkt", None);
+        let mut gate = open_gate();
+        assert_eq!(gate.check("s", &decode, start), AnomalyDecision::Admit);
+        assert_eq!(
+            gate.check("s", &decode, start + StdDuration::from_secs(300)),
+            AnomalyDecision::Admit
+        );
+    }
+
+    #[test]
+    fn mixed_window_tables_prune_independently_and_stay_bounded() {
+        let start = Instant::now();
+        let mut gate = gate_with(true, true, true, true, 300, 0);
+        let diagnostic = diag_event(
+            "parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(1),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        let regular = simple("decode", "decoder.ipv4.trunc_pkt", None);
+        assert_eq!(gate.check("s", &diagnostic, start), AnomalyDecision::Admit);
+        assert_eq!(gate.check("s", &regular, start), AnomalyDecision::Admit);
+        assert_eq!(gate.diagnostic_dedupe.len(), 1);
+        assert_eq!(gate.dedupe.len(), 1);
+
+        // Short-window entry expires on schedule even though the diagnostic
+        // entry ahead of it is still active.
+        let after_short = start + StdDuration::from_secs(301);
+        assert_eq!(
+            gate.check("s", &regular, after_short),
+            AnomalyDecision::Admit,
+            "non-diagnostic entry must be pruned and re-admitted after 300s"
+        );
+        assert_eq!(gate.dedupe.len(), 1);
+        assert_eq!(
+            gate.check("s", &diagnostic, after_short),
+            AnomalyDecision::Deduped,
+            "diagnostic entry must stay active for six hours"
+        );
+        assert_eq!(gate.diagnostic_dedupe.len(), 1);
+
+        // Diagnostic entry expires at the six-hour boundary and is re-admitted.
+        let after_diagnostic = start + StdDuration::from_secs(21_600);
+        assert_eq!(
+            gate.check("s", &diagnostic, after_diagnostic),
+            AnomalyDecision::Admit
+        );
+        assert_eq!(gate.diagnostic_dedupe.len(), 1);
+
+        // Both tables independently enforce MAX_DEDUPE_ENTRIES and their
+        // queues never exceed the map bound.
+        let now = Instant::now();
+        let mut bounded = gate_with(true, true, true, true, 3_600, 0);
+        let regular_base = simple("decode", "placeholder", None);
+        let diagnostic_base = diag_event(
+            "parser",
+            "placeholder",
+            None,
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        for index in 0..=MAX_DEDUPE_ENTRIES {
+            let mut event = regular_base.clone();
+            event.anomaly.event = Some(format!("custom.regular.{index}"));
+            assert_eq!(bounded.check("s", &event, now), AnomalyDecision::Admit);
+        }
+        assert_eq!(bounded.dedupe.len(), MAX_DEDUPE_ENTRIES);
+        assert!(bounded.dedupe.order.len() <= MAX_DEDUPE_ENTRIES);
+        assert_eq!(bounded.diagnostic_dedupe.len(), 0);
+        for index in 0..=MAX_DEDUPE_ENTRIES {
+            let mut event = diagnostic_base.clone();
+            event.anomaly.event = Some(format!("custom.diagnostic.{index}"));
+            assert_eq!(bounded.check("s", &event, now), AnomalyDecision::Admit);
+        }
+        assert_eq!(
+            bounded.diagnostic_dedupe.len(),
+            MAX_DEDUPE_ENTRIES,
+            "diagnostic table must have its own bound"
+        );
+        assert!(bounded.diagnostic_dedupe.order.len() <= MAX_DEDUPE_ENTRIES);
+        assert_eq!(
+            bounded.dedupe.len(),
+            MAX_DEDUPE_ENTRIES,
+            "filling diagnostic table must not evict non-diagnostic entries"
+        );
+    }
+
+    #[test]
+    fn parser_layer_diagnostics_dedupe_on_diagnostic_scope() {
+        let start = Instant::now();
+        let mut gate = open_gate();
+        let first = diag_event(
+            "parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(1),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        let other_host = diag_event(
+            "parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(2),
+            Some("192.0.2.99"),
+            Some("198.51.100.99"),
+        );
+        assert_eq!(gate.check("s", &first, start), AnomalyDecision::Admit);
+        assert_eq!(
+            gate.check("s", &other_host, start + StdDuration::from_secs(301)),
+            AnomalyDecision::Deduped,
+            "legacy parser layer must use the six-hour diagnostic dedupe"
+        );
+        assert_eq!(gate.diagnostic_dedupe.len(), 1);
+        assert!(gate.dedupe.is_empty());
+    }
+
+    #[test]
+    fn diagnostic_ignore_filter_and_rate_limit_keep_pre_dedupe_order() {
+        let start = Instant::now();
+        let config = AnomalyConfig {
+            decode_enabled: true,
+            stream_enabled: true,
+            dedupe_window_secs: 300,
+            max_alerts_per_minute: 0,
+            ignore_events: vec!["APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS".to_owned()],
+            ..AnomalyConfig::default()
+        };
+        let mut ignored_gate = AnomalyGate::from_config(&config);
+        let ignored = diag_event(
+            "proto_parser",
+            "APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS",
+            Some(1),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(
+            ignored_gate.check("s", &ignored, start),
+            AnomalyDecision::Filtered
+        );
+        assert!(
+            ignored_gate.diagnostic_dedupe.is_empty(),
+            "filtered diagnostics must not enter the dedupe table"
+        );
+
+        // Rate-limited diagnostics must not enter the dedupe table either.
+        let mut limited = gate_with(true, true, true, true, 300, 1);
+        let first = diag_event(
+            "proto_parser",
+            "custom.diag.first",
+            Some(1),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        let second = diag_event(
+            "proto_parser",
+            "custom.diag.second",
+            Some(2),
+            Some("192.0.2.1"),
+            Some("198.51.100.1"),
+        );
+        assert_eq!(limited.check("s", &first, start), AnomalyDecision::Admit);
+        assert_eq!(
+            limited.check("s", &second, start + StdDuration::from_secs(1)),
+            AnomalyDecision::RateLimited
+        );
+        assert_eq!(limited.diagnostic_dedupe.len(), 1);
+        assert_eq!(limited.dedupe.len(), 0);
+        assert_eq!(
+            limited.check("s", &second, start + StdDuration::from_secs(60)),
+            AnomalyDecision::Admit,
+            "rate-limited event was not written to dedupe"
+        );
+        assert_eq!(
+            limited.check("s", &second, start + StdDuration::from_secs(61)),
+            AnomalyDecision::Deduped
+        );
     }
 }

@@ -892,7 +892,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `query_timeout_ms`；种子失败按模型独立记 warn，下一轮按 `interval_secs`（默认
     300 秒）重试，无额外退避状态/新表。
     ASN 基线依赖离线 GeoIP：未配置或未命中 ASN（`asn = 0`）的目的地址静默跳过、
-    不告警也不写基线。自签证书仅比较 subject/issuer 文本（小写、逗号拆分、压缩
+    不告警也不写该地址的 ASN 基线键（种子查询执行后仍写 `__baseline__` 标记，
+    避免首个有响应的 ASN 被当作基线吞掉）。自签证书仅比较 subject/issuer 文本（小写、逗号拆分、压缩
     空白、排序），不验证证书链或签名，无法识别字段缺失、DN 转义或多值 RDN 差异，
     可能漏报或误判；异常外传只针对已结束的流记录（无法发现仍在进行的长连接），
     且受 `flows` 保留 14 天限制，字节口径为内网源向外网目的单向 `bytes_toserver`。
@@ -953,19 +954,56 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     下一轮可能重复发送一次（新资产 seen 键也会在冷却跳过时尝试补写）。
   - **启发式与误报**：行为模型都是阈值/关键词启发式而非流量确认（新增模型同理：
     新域名/新 ASN/新指纹可能只是正常新业务或 CDN/升级变化，自签证书与异常外传的
-    启发式与阈值边界见上）。周期信标只看
-    流时间间隔与连接数，正常长连接/定时轮询可能命中；beacon 与 mining 已排除
+    启发式与阈值边界见上）。周期信标看源范围、流时间间隔、连接数、每流总包数、
+    来源扩散度与响应证据：源范围与 DNS 隧道共用 `DnsSourceScope`（内网地址或
+    手工资产网段；`build_beacon_sql` 的 `g`/`s` 两个派生表都下推
+    `dns_source_predicate`，`analyze_beacon` 复核 `scope.allows_source`；每轮只加载
+    一次 scope；`asset_networks` 读取失败或合并区间超过 256 个时回退仅内网源）。
+    外部失陷主机发起的周期外联不再由 beacon 覆盖（交其它模型/规则），外部源→资产
+    的周期扫描也不再产生 beacon（避免误报）；登记为手工资产后可重新纳入。内置
+    门槛 `BEACON_MIN_PACKETS_PER_FLOW = 3`（每流 `packets_toserver +
+    packets_toclient` 平均 ≥3）、`BEACON_MAX_SOURCE_DESTINATIONS = 3`（同
+    `(src_ip, dest_port, proto)` 窗口内不同目的数 ≤3），以及非 UDP 协议（TCP 等）
+    要求对端响应 `sum(packets_toclient) >= connections`（模型侧复核
+    `packets_toclient >= connections`；UDP 仍不要求回包）。`g` 派生表保留
+    `count() AS flow_records`，`connections = if(upper(trimBoth(proto)) = 'UDP',
+    count(), uniqExact(src_port))`：非 UDP 按不同源端口计真实连接，UDP 仍按 flow
+    记录 `count()`，连接上下限/包数/回包门槛均按该真实连接数，避免同一长连接被
+    Suricata 流超时切成多条 flow 记录时误算成多次连接（例如现场 3 条 MQTT/OVH
+    17301 保活长连接误报）。限制是同一 TCP 源端口在窗口内被复用会被少计为 1 条
+    连接、可能漏掉真实信标，`times` 仍收集全部 flow 切片，UDP 同源端口周期流仍按
+    flow 记录计数。正常长连接/定时轮询仍
+    可能命中，但每流仅 2 包（1+1）的 UDP 心跳会被过滤，同源同端口向 >3 个目的的真实
+    周期行为会被当作扫描排除，无响应 TCP 周期连接不再被判为信标；beacon 与 mining 已排除
     unspecified/链路本地/多播/广播目标、标准周期基础服务目的端口（DNS 53、DHCPv4
     67/68、NTP 123、NetBIOS 137/138、SNMP 161/162、IKE 500/4500、DHCPv6 546/547、
     SSDP 1900、WS-Discovery 3702、mDNS 5353、LLMNR 5355）与 ICMP/ICMPv6/NDP，降低
     基础服务误报，但非标准端口上的同类周期服务仍可能被当作 beacon，非默认端口的
-    基础服务不保证排除；DNS 隧道只在源为内网地址（RFC1918/CGNAT/ULA/链路本地）或
+    基础服务不保证排除；beacon 证据新增 `packets_toclient`、`total_packets`、
+    `source_destinations`（`packets_toclient` 复用既有「下行包数」前端字段展示；
+    `total_packets` 与 `source_destinations` 前端抽屉不展示，仅 raw/导出可见），且 TCP 以外非 UDP
+    协议同样按有响应要求处理，特殊形态可能被过滤；资产网段加载失败或超限回退仅
+    内网源的轮次，手工资产源的 beacon 暂不告警。DNS 隧道只在源为内网地址（RFC1918/CGNAT/ULA/链路本地）或
     命中手工资产网段（`asset_networks`，含公网网段）时分析，目的地址不限：未登记的
     公网源（例如公网 DNS 解析器的 CDN 长域名查询）不再告警，无手工资产时公网源
     主机不检测；把公网主机/网段登记为资产后会重新纳入（`0.0.0.0/0` 放开全部 IPv4
     （mapped）源，`::/0` 放开全部 IPv6 及 IPv4-mapped（即 IPv4）源）；无效/损坏的
-    CIDR 行静默跳过；内网或资产源上的合法 CDN/SaaS
-    长域名仍按香农熵、子域长度（≥40 字符）/标签深度（≥5）与查询量触发而可能误报。
+    CIDR 行静默跳过；香农熵只统计 `normalized.subdomain`（不含 base domain），且
+    组内需 `abnormal_queries > 0`（TXT/NULL/ANY）或失败率 ≥
+    `DNS_TUNNEL_MIN_FAILURE_RATIO = 0.25`，纯 A/NOERROR 的合法 CDN/SaaS 长域名不再
+    因随机子域误报，但纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实隧道会
+    漏检；内网或资产源上的合法长域名在带 TXT/NULL/ANY 或高失败率时仍按香农熵、
+    子域长度（≥40 字符）/标签深度（≥5）与查询量触发而可能误报。
+    响应证据：`new_service`、`new_asn`（seed/detect）与 `new_host` 目的侧共用谓词
+    `packets_toclient > 0 AND packets_toserver >= if(upper(trimBoth(proto)) = 'UDP', 1, 2)`
+    （`RESPONSE_EVIDENCE_SQL`）：TCP（及所有非 UDP 协议）要求发起方向 ≥2 包且目的侧
+    ≥1 回包，UDP 要求请求+响应；单包 SYN 探测与 TCP SYN+RST（1+1 包）不再制造
+    主机/服务/ASN 基线；`new_host` 源侧不要求回包（保留单向扫描发现，例如
+    172.16.1.151 的源侧 SMB 扫描）。取舍：非 UDP 其它协议（如 SCTP）沿用 ≥2 包
+    门槛，特殊形态可能被过滤；单回包、单向 UDP 新服务、无回包外联与只收不回的新
+    主机（目的侧）可能漏检，源侧单向扫描仍会触发 `new_host`。以上阈值均为
+    `models.rs`/`queries.rs` 内置常量，不新增配置键，`[behavior]` 仍 27 项，旧配置
+    快照无需修改。
     资产网段每轮从 SQLite 读取并合并重叠/相邻区间，读取失败或合并后超过 256 个
     区间时该轮只 warn 并回退为仅检查内网源（可能漏掉公网资产源的隧道）。上限代价：
     最多 256 个 OR 区间 / 512 个绑定参数，极端情况下 SQL 变重可能触及
@@ -1023,15 +1061,22 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     与 `first_seen`；详情抽屉证据区只格式化已知证据键，未知键不显示（仍可在原始
     告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在 2/3/4（不产生 1），
     UI 显示“高/中/低”。
-- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 12 个真实
-  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 12 个
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 19 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 19 个
   ClickHouse ignored 用例；覆盖原四类模型回归、未知威胁基线、超长
   SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界，DNS 隧道
-  源范围（`dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`），以及
-  发现模型误报修复：`discovery_excludes_infrastructure_ephemeral_and_self_loop_traffic`、
-  `discovery_detects_real_new_hosts_and_services_once_with_merged_protocols_and_legacy_keys`
-  与
-  `discovery_empty_seed_marks_baseline_and_host_threshold_uses_current_window`）；
+  源范围（`dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`），
+  发现模型误报修复：
+  `discovery_excludes_infrastructure_ephemeral_and_self_loop_traffic`、
+  `discovery_detects_real_new_hosts_and_services_once_with_merged_protocols_and_legacy_keys`、
+  `discovery_empty_seed_marks_baseline_and_host_threshold_uses_current_window`，
+  以及本次误报过滤新增：`beacon_filters_single_packet_retries_and_scattered_sources`、
+  `beacon_source_scope_and_tcp_response_filters`、
+  `beacon_tcp_counts_unique_source_ports_not_flow_slices`、
+  `discovery_filters_single_packet_probes_but_keeps_real_host_and_service`、
+  `new_asn_seed_and_detection_ignore_single_packet_probes`、
+  `new_asn_empty_seed_marks_baseline_and_later_responsive_asn_alerts`、
+  `response_evidence_requires_protocol_specific_packets`）；
   2026-12-25 发现误报修复切片实测与最终全量门禁（20.99，flock 串行，
   `CARGO_BUILD_JOBS=2`，`SENTINEL_TEST_CLICKHOUSE=1 ... bash scripts/ci.sh rust
   web openapi replay clickhouse e2e geoip embed` 后同锁执行
@@ -1064,7 +1109,16 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   ignored 用例经 SSH 隧道连接 44.160 的 ClickHouse（独立 throwaway 库，跑后已
   清理、未触碰生产 `sentinel` 库）实测 **12 passed / 0 failed / 0 ignored**
   （含新增 `dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`），
-  前端未改。
+  前端未改。本次误报过滤切片（2026-12-27，开发服务器 ch-dev 隔离目录 /
+  `TestDatabaseGuard` 临时库 `sentinel_behavior_it_*`，已清理无残留、未触碰生产
+  `sentinel` 库）：`cargo fmt --all -- --check`、`cargo clippy --workspace
+  --all-targets -- -D warnings` 通过；`cargo test --workspace` **1066 passed / 0
+  failed / 53 ignored**（36 个 `test result` 行）；`behavior_detection -- --ignored
+  --test-threads=1` **19 passed**（含上述 7 个新增用例），`protocol_anomaly --
+  --ignored` **1 passed**；`models.rs`/`queries.rs` 新增 beacon、DNS 门控与响应
+  证据单测（beacon 二次收紧另增 `beacon_requires_scoped_sources_and_tcp_responses`
+  与 SQL scope/绑定单测；三次小修新增 `beacon_tcp_counts_unique_source_ports_not_flow_slices`
+  ignored 用例），`anomaly.rs` 新增 9 个解析器诊断/独立去重表单测。前端未改。
 - **影响**：默认关闭的部署完全不受影响；启用后在高流量/大内网环境可能因查询与
   候选上限漏掉长尾、产生启发式误报，并增加 ClickHouse 查询与 SQLite 写入负载；
   大规模部署需要调整阈值/回看窗口/模型开关并观察日志与告警噪声。
@@ -1264,7 +1318,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   `applayer`、`decode`/`stream` 默认关闭、默认忽略 8 项高噪声应用层事件、
   去重 300 秒、每分钟上限 20 条，需重启生效）过滤/去重/限速后映射为 `alerts`
   告警（固定 SID 9200001–9200099、87 条已知事件
-  中文映射 + 4 个兜底 SID、severity 仅 3/4、`raw` 保留原始 EVE 整行）；replay
+  中文映射 + 4 个兜底 SID、severity 仅 3/4（解析器诊断固定 4 且追加 `解析器诊断`
+  标签，按事件+无序 `/16` 网段对聚合至少 6 小时、`raw` 只保留首条）、`raw` 保留
+  原始 EVE 整行）；replay
   （含 `--mode suricata` 内嵌 `replay.yaml` 显式开启 decode/stream/applayer
   anomaly）也把 anomaly 写入 `alerts`（不套实时 gate），前端抽屉展示「协议异常
   证据」区块，无新表或迁移。本轮刻意接受的边界：
@@ -1308,12 +1364,26 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `anomaly_filtered_total`；`unknown` 类型不受三个类型开关过滤，仍按兜底
     SID 9200094 落库。默认只影响缺省/未覆盖配置，已有 `sentinel.toml` 显式值不变；
     `KNOWN_EVENTS` 87 条未改。
-  - **去重/限速状态在内存**：固定窗口去重（默认 300s，0 关闭）与 60 秒固定窗口
-    限速（默认 20 条/分钟，0 不限）的状态只存在进程内，`serve` 重启后清空、多实例
-    之间不共享；去重表上限 50,000 条（过期清理 + 最旧淘汰），极端流量下新事件可能
-    提前淘汰旧键；窗口是固定窗口而非滑动窗口，窗口重置时可能出现短时突发。被限速
-    事件不写去重表；超过上限/被去重/被过滤的事件直接丢弃，不做合并计数（只在
-    `/api/v1/sensor` 的 `ingest` 计数中体现）。
+  - **应用层解析器诊断聚合（本次修复）**：`type=applayer` 且 `layer` 归一化为
+    `parser`/`proto_parser`/`proto_detect` 的事件视为解析器诊断，severity 固定 4
+    （覆盖已知表）、tags 追加 `解析器诊断`；去重键为 `sensor_id` + 规范化事件名
+    （剥离可选 `APPLAYER_` 前缀）+ `type` + `layer` + `app_proto` + `proto` +
+    无序 IP `/16` 网段对（IPv4-mapped 还原 IPv4；原生 IPv6 用完整地址不跨主机
+    合并；无 IP 时仍用诊断作用域空桶键，事件名等身份字段仍参与，不回退旧五元组/
+    流键；仅一侧缺失时用单侧网段），不含 `flow_id`/端口/方向。窗口取
+    `dedupe_window_secs` 与 21600s 的较大值，配置 0 时诊断去重同样禁用；非诊断
+    事件保持原 key 与配置窗口。聚合命中复用 `anomaly_deduped_total`；告警 `raw`
+    只保留窗口内首条、无折叠计数列；副作用是同传感器同 `/16` 网段对的不同服务/
+    主机可能被合并成一条告警，排障需查 `/api/v1/sensor` 计数与原始 EVE，而不期望
+    窗口内留全量后续事件。未新增配置键，旧显式配置快照（如 44.160 v9）自动生效。
+  - **去重/限速状态在内存**：固定窗口去重（默认 300s，0 关闭；诊断事件窗口取
+    21600s 与配置的较大值）与 60 秒固定窗口限速（默认 20 条/分钟，0 不限）的
+    状态只存在进程内，`serve` 重启后清空、多实例之间不共享；去重表拆为两个
+    独立有界表（非诊断与诊断各上限 `MAX_DEDUPE_ENTRIES = 50,000` 条，合计最多
+    100,000 条），两表各自按自身固定窗口清理过期项，满时淘汰该表最旧条目，
+    极端流量下新事件可能提前淘汰旧键；窗口是固定窗口而非滑动窗口，窗口重置时
+    可能出现短时突发。被限速事件不写去重表；超过上限/被去重/被过滤的事件直接
+    丢弃，不做合并计数（只在 `/api/v1/sensor` 的 `ingest` 计数中体现）。
   - **队列满与优先级**：协议异常告警用 `try_send` 入队以避免阻塞规则告警；队列满
     时丢弃并计 `anomaly_pressure_dropped_total`，不落 spool。`alerts_total` 与
     `anomaly_alerts_total` 在尝试入队时已计数，因此包含随后被压力丢弃的告警。
@@ -1382,6 +1452,18 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   1109 个用例**全部通过（含 #49 新增 1 个前端断言）；`bash scripts/openapi-check.sh` contract up to date。
   E2E 与 ClickHouse ignored 测试因本机无 docker 未运行（交 CI），E2E 默认值期望
   已更新至 `protocol-anomaly.spec.ts`。
+- **测试基线说明（2026-12-27 解析器诊断降噪与行为检测误报过滤切片，开发服务器
+  实测）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets
+  -- -D warnings` 通过；`cargo test --workspace` **1066 passed / 0 failed / 53
+  ignored**（36 个 `test result` 行，含 beacon 二次/三次收紧新增单测与 ignored 用例）；
+  `crates/sentinel/tests/protocol_anomaly.rs`
+  适配 `解析器诊断` tags 断言，`anomaly.rs` 新增 9 个单测（severity/tag、/16
+  聚合键、事件名前缀、6h 窗口与 0 禁用、缺/单侧/无 IP、非诊断五元组短窗口、两表
+  独立清理上限、`layer=parser`、ignore/限速顺序）；ClickHouse ignored 在 ch-dev
+  上用 `TestDatabaseGuard` 临时库 `sentinel_behavior_it_*` 实测：
+  `behavior_detection -- --ignored --test-threads=1` **19 passed**、
+  `protocol_anomaly -- --ignored` **1 passed**，临时库已清理、未触碰生产
+  `sentinel` 库。前端未改。
 - **后续阶段**：评估把去重/限速状态持久化或跨实例共享、滑动窗口限速、按事件/层
   同步导入 Suricata 事件名映射、可选的协议异常聚合/汇总视图、无五元组告警在界面
   与关联查询上的专用展示，以及告警签名全文检索/`rule_source` 筛选；均非当前发布

@@ -842,7 +842,34 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   （0、53、67/68、123、137/138、161/162、500/4500、546/547、1900、3702、5353、
   5355）、ICMP/ICMPv4/ICMPv6/ICMP6/IPv4-ICMP/IPv6-ICMP 协议与 `app_proto=dns`，
   并在 SQL 中限制 `proto`/`app_proto` ≤64 字节；
-  `is_internal_ip` 与内网发现模型仍把链路本地地址视为内网，语义不变。挖矿 flow
+  `is_internal_ip` 与内网发现模型仍把链路本地地址视为内网，语义不变。
+  beacon 源范围与 DNS 隧道一致（内网地址 + 手工资产网段，`DnsSourceScope`；
+  `fetch_beacon`/`build_beacon_sql` 复用 `dns_source_predicate`，`g`/`s` 两个派生表
+  WHERE 都带该谓词；`mod.rs` 在 beacon 或 dns_tunnel 启用时每轮共享加载一次 scope；
+  `analyze_beacon` 模型侧复核 `scope.allows_source`；`asset_networks` 读取失败或
+  合并区间超过 256 个时回退仅内网源）。外部源（如外部 RDP/SSH 扫描器）的周期连接
+  不再产生 beacon 告警；把外部主机/网段登记为手工资产后可重新纳入（`0.0.0.0/0`
+  放开全部 IPv4（mapped）源、`::/0` 放开全部 IPv6 及 IPv4-mapped（即 IPv4）源）。
+  beacon 另有内置门槛（常量在 `models.rs`，SQL 与 `analyze_beacon` 双口径，不新增
+  配置项）：每流总包数均值 `packets_toserver + packets_toclient >=
+  connections * BEACON_MIN_PACKETS_PER_FLOW`（`BEACON_MIN_PACKETS_PER_FLOW = 3`）、
+  同 `(src_ip, dest_port, proto)` 在窗口内不同目的地址数
+  `uniqExact(dest_ip) <= BEACON_MAX_SOURCE_DESTINATIONS`（默认 3），以及非 UDP 协议
+  （TCP 等）要求对端响应 `sum(packets_toclient) >= connections`（UDP 仍不要求回包）；
+  `analyze_beacon` 复核 `packets_toclient >= connections`。`g` 派生表保留
+  `count() AS flow_records`，`connections` 按
+  `if(upper(trimBoth(proto)) = 'UDP', count(), uniqExact(src_port))` 计数：非 UDP
+  按不同源端口计真实连接，UDP 仍按 flow 记录 `count()`；`HAVING` 的连接上下限、
+  `total_packets >= connections * 3` 与非 UDP `sum(packets_toclient) >= connections`
+  均按该真实连接数，避免同一长连接被 Suricata 流超时切成多条 flow 记录时误算成
+  多次连接（例如现场 3 条 MQTT/OVH 17301 保活长连接误报）。扫描重试（每流 1+1 包）、
+  同源同端口向多目标扩散或无响应 TCP 周期连接不再被判为信标。SQL 用
+  `sum(packets_toserver) + sum(packets_toclient)` 聚合后相加得到 `total_packets`
+  （避免逐行相加溢出），另取 `sum(packets_toclient) AS packets_toclient_sum`；
+  证据新增 `packets_toclient`、`total_packets` 与 `source_destinations`；
+  `packets_toclient` 复用既有「下行包数」前端字段展示，`total_packets` 与
+  `source_destinations` 当前前端证据区不展示，仅在原始告警记录（`raw`）与导出中
+  可见。挖矿 flow
   只在存在强信号（矿池端口或强矿池关键词域名）时触发，弱关键词域名、小流量固定
   份额（`small_share`）与周期连接（`periodic`）只作评分与证据佐证，不再仅凭纯流量
   形态触发；仅域名 finding 只由强关键词域名触发。mining flow 证据保留 `connections`、
@@ -853,7 +880,11 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `domain_match` 等。评分 0–100 与 severity 映射不变（仅矿池端口 80 分/中 3、仅强
   域名 70 分/中 3，组合或与固定小包/周期叠加可到 100 分/高 2）。DNS 隧道模型按
   `(src, base_domain)` 聚合，最少查询数 + 香农熵/长子域（≥40 字符）/标签深度（≥5）
-  任一触发，源地址限定为内网或手工资产网段，目的地址不限。
+  任一触发，源地址限定为内网或手工资产网段，目的地址不限；香农熵只统计
+  `normalized.subdomain`（不含 base domain），且组内必须至少有一条 TXT/NULL/ANY
+  查询（`abnormal_queries > 0`）或失败率 `failed_queries / queries >=
+  DNS_TUNNEL_MIN_FAILURE_RATIO`（0.25），纯 A/NOERROR 的 CDN/泛解析长域名不再
+  触发（阈值与门控为内置规则，不新增配置项）。
 - 内网发现（`new_host` / `new_service`）过滤与阈值（本次修复，不新增配置项，`[behavior]`
   仍 27 项）：发现 SQL 在聚合/LIMIT 前复用周期基础流量排除（unspecified/链路本地/
   多播/广播、周期基础服务端口、ICMP 族、`app_proto=dns`，`app_proto`/`proto`
@@ -866,6 +897,15 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   谓词 `is_discovery_flow_allowed` 复核流级端口/协议/`app_proto`/自环（无客户端时
   不判自环）与 `proto`/`app_proto` ≤64 字节；`new_host` 观测已在 SQL 聚合，Rust
   入口只复核内网、地址排除与最小流量阈值，不逐流复核端口/协议。
+  - 响应证据过滤（本次修复，不新增配置项）：`new_service`、`new_asn` 的
+    seed/detect 查询与 `new_host` 目的侧在 `WHERE` 内共用响应证据谓词
+    `packets_toclient > 0 AND packets_toserver >= if(upper(trimBoth(proto)) = 'UDP', 1, 2)`
+    （`RESPONSE_EVIDENCE_SQL`）：TCP（及所有非 UDP 协议）要求发起方向至少 2 个包
+    且目的侧至少 1 个回包，UDP 要求请求+响应各至少 1 包；单包 SYN 探测与 TCP
+    SYN+RST（1+1 包）不再生成新服务、新主机（目的侧）或污染 ASN 基线；`new_host`
+    源侧保留原口径（不限回包），以便继续发现 172.16.1.151 这类单向发起的真实内网
+    扫描主机。限制：非 UDP 其它协议（如 SCTP）沿用 ≥2 包门槛，特殊形态可能被过滤；
+    单回包或单向 UDP 探测可能被当作无响应证据。
   - 基线与阈值：首次基线轮（host/service 的 `behavior_seen` 尚无任何行）会把窗口
     内所有有效内网主机与服务写入已见（含仅 1–2 条有效流的新主机，不告警），并写入
     内部标记 `__baseline__` 使空基线也视为已初始化（cleanup 保留该标记，不会被
@@ -884,16 +924,29 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   - `is_internal_ip` 未改（链路本地/ULA 仍属内网），发现 SQL 内网谓词不变；链路本地
     与回环仅由发现排除过滤。已知取舍：运行在 32768 及以上高位端口的真实新服务不
     告警；窗口内只有 1–2 条有效流的新主机不告警；周期排除口径同 beacon/mining，
-    非默认端口的基础服务不保证排除。
+    非默认端口的基础服务不保证排除。新增响应证据过滤的取舍：仅收不回或单向 UDP
+    的新服务可能漏检；只收不回的新主机（目的侧）可能漏检；源侧不要求响应以保留
+    单向扫描发现。beacon 过滤的取舍：UDP 2 包心跳（每流 1+1 包）会被排除；同源
+    同端口向 >3 个目的的真实周期行为会被当作扫描排除；外部失陷主机发起的周期
+    外联不再由 beacon 覆盖（交其它模型/规则），外部源→资产的周期扫描也不再产生
+    beacon（避免误报）；TCP 以外非 UDP 协议同样要求响应，特殊形态可能被过滤；
+    资产网段加载失败或超限回退仅内网源时，手工资产源的 beacon 暂不告警；同一 TCP
+    源端口在窗口内被复用会被少计为 1 条连接，可能漏掉真实信标，`times` 仍收集全部
+    flow 切片，UDP 同源端口周期流仍按 flow 记录计数。DNS 隧道
+    门控的取舍：纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实隧道可能漏检。
 - 新增未知威胁模型（`models.rs` / `queries.rs`）：
   - **新增域名（`new_domain`，SID 9100007）**：只统计内网源 DNS 查询；域名小写、
     去尾点、拒绝控制字符、按字符数 ≤253，排除空名、单标签、`arpa`/`local`/`lan`/
     `internal`/`home.arpa`/`localhost`/`invalid`/`test` 等后缀与 `localhost`，并排除
     PTR 查询。证据键：`domain`、`queries`、`hosts`、`sample_hosts`、`first_seen`。
   - **新增外联 ASN（`new_asn`，SID 9100008）**：内网源 → 外网目的 `flows`，排除
-    周期基础流量噪声（与 beacon/mining 同口径）；按目的 IP 聚合后经离线 GeoIP
-    查 ASN，未配置 GeoIP 或 ASN 为 0 的地址静默跳过（不告警）；同一 ASN 的多个
-    目的地址合并为一个发现，key 为 `asn:<n>`。证据键：`asn`、`org`、`country`、
+    周期基础流量噪声（与 beacon/mining 同口径），种子与检测查询均要求协议区分的
+    服务器响应证据（`packets_toclient > 0` 且 TCP/非 UDP 发起方向 ≥2 包、UDP
+    发起方向 ≥1 包）；种子查询执行后即使没有条目（例如窗口内只有未响应探测或
+    未命中 GeoIP）也写入 `__baseline__` 标记，保证后续首个有响应的 ASN 仍能
+    告警而不被吞掉；按目的 IP 聚合后经离线 GeoIP 查 ASN，未配置 GeoIP 或 ASN
+    为 0 的地址静默跳过（不告警）；同一 ASN 的多个目的地址合并为一个发现，
+    key 为 `asn:<n>`。证据键：`asn`、`org`、`country`、
     `connections`、`hosts`、`destinations`、`sample_hosts`、`sample_destinations`、
     `first_seen`。
   - **新增 TLS 指纹（`new_fingerprint`，SID 9100009）**：内网源 → 外网目的 TLS；
@@ -928,7 +981,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 - 冷启动与基线：新增域名、新增 ASN、新增 TLS 指纹三个基线模型各自按
   `behavior_seen` 的 kind（`domain`、`asn`、`fingerprint`）判断是否首次运行；
   kind 无已见键时使用 `baseline_seed_window_secs`（默认 24 小时）窗口静默播种
-  （不产生告警），空结果不写基线、下一轮继续尝试；播种成功后每轮在
+  （不产生告警）；`new_domain`/`new_fingerprint` 空结果不写基线、下一轮继续尝试，
+  `new_asn` 种子查询执行后即使无条目也写 `__baseline__` 标记（避免下轮把首个有
+  响应的 ASN 当作基线吞掉）；播种成功后每轮在
   `lookback_secs` 内查未见过的键，已见键刷新 `last_seen_at`，新键仅在告警成功
   投递后写入 seen。种子查询超时取 `query_timeout_ms * 3` 并封顶 60,000ms（默认
   10 秒 → 30 秒；SQL `max_execution_time` 按秒向上取整，客户端 `tokio` 按毫秒计时，
@@ -1102,7 +1157,7 @@ SQLite 迁移；过滤、去重与限速状态保存在进程内存。修改配�
 | `stream_enabled` | `false` | 收录 `stream` 层异常（如流重组与协议状态异常）；默认关闭 |
 | `applayer_enabled` | `true` | 收录 `applayer` 层异常（协议识别/解析失败等）；默认开启 |
 | `ignore_events` | 8 项（清单见下） | 按 `anomaly.event` 忽略；最多 256 项，每项 trim 后 1..=128 字符且不含控制字符；大小写不敏感，原始名或归一化名任一匹配（兼容旧大写名与 8.0 点分小写名） |
-| `dedupe_window_secs` | `300` | 0..=86400；同一异常在固定窗口内只入库一次，`0` 关闭去重 |
+| `dedupe_window_secs` | `300` | 0..=86400；非诊断异常在固定窗口内只入库一次，`0` 关闭去重；解析器诊断另取该值与 21600s 的较大值（`0` 同样禁用） |
 | `max_alerts_per_minute` | `20` | 0..=100000；60 秒固定窗口内的入库上限，`0` 表示不限制 |
 
 默认 `ignore_events` 覆盖真实流量已证实高噪声低价值的 4 类应用层解析事件，带与
@@ -1163,9 +1218,11 @@ ignore_events = [
 - **每分钟上限 20**：上述残余约 6.7 条/分钟，`20` 给真实异常留约 3 倍余量，
   同时把最坏上限从 86,400 条/天降到 28,800 条/天；`15` 为更保守的现场调优值
   （部署 applied v7 实测值）。
-- **去重窗口维持 300 秒**：去重 key 已含 flow/五元组/事件身份；现场刷屏主要是
-  子类型种类多而非同键 5–10 分钟重复，延长窗口收益小，且在无五元组时可能压掉
-  不同主机的同事件告警。
+- **去重窗口维持 300 秒**：非诊断事件去重 key 已含 flow/五元组/事件身份；现场刷屏
+  主要是子类型种类多而非同键 5–10 分钟重复，延长窗口收益小，且在无五元组时可能
+  压掉不同主机的同事件告警。应用层解析器诊断（`applayer` 且 `layer` 为
+  `parser`/`proto_parser`/`proto_detect`）改用独立的粗粒度聚合与至少 6 小时窗口，
+  见下方「解析器诊断降噪」。
 - 默认值只影响缺省/未覆盖配置；已有 `sentinel.toml` 中的显式值（serde 逐字段
   default）保持不变。`KNOWN_EVENTS` 87 条映射表本次未改。
 
@@ -1201,9 +1258,11 @@ ignore_events = [
   `rule_source = "protocol_anomaly"`（界面「协议异常检测」）、`action = "allowed"`、
   `rule_direction` 为空；`category` 为 `协议异常（解码层）`/`协议异常（流层）`/
   `协议异常（应用层）`/`协议异常（未知层）`；`tags = ["协议异常", "解码"|"流"|
-  "应用层"|"未知"]`；`raw` 保留原始 EVE 整行（含 `anomaly` 的 `type`/`event`/
-  `layer`/`app_proto`/`code`/`description` 证据）；`signature_zh` 与中文签名同名
-  （内置区间回退，不写 SQLite 种子也不覆盖运维标签）。
+  "应用层"|"未知"]`，应用层解析器诊断（`type=applayer` 且 `layer` 归一化为
+  `parser`/`proto_parser`/`proto_detect`）再追加 `解析器诊断`；`raw` 保留原始 EVE 整行
+  （含 `anomaly` 的 `type`/`event`/`layer`/`app_proto`/`code`/`description`
+  证据）；`signature_zh` 与中文签名同名（内置区间回退，不写 SQLite 种子也不覆盖
+  运维标签）。
 - 签名 ID 保留区间 `9200001..=9200099`（行为检测为 `9100001..=9100011`）。内置
   87 条已知事件中文映射（`9200001..=9200087`，按解码层 / 流层 / 应用层排列）；
   未收录事件按类型使用 4 个兜底 SID：`9200091` 解码、`9200092` 流、`9200093`
@@ -1215,11 +1274,14 @@ ignore_events = [
   截断至 80 字符；没有事件名但带 `code` 时为 `协议异常：未知异常代码 <code>`，二者
   都没有时为 `协议异常：未知异常事件`。
 - severity：只使用 3（中）或 4（低），1/2 保留给已确认攻击/高危规则告警。解码层与
-  流层异常为 3；应用层异常在 `layer` 为 `parser`/`proto_parser` 时为 3，`layer`
-  为 `proto_detect`/其它或类型未知时为 4；内置已知表中 `APPLAYER_PROTO_DETECTION_FAILED`、
-  `APPLAYER_PROTO_DETECTION_SKIPPED`、`APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION`
-  等协议识别类事件为 4，其余已知事件按表（3 或 4）。`app_proto` 优先取
-  `anomaly.app_proto`，缺失时回退公共字段 `app_proto`。
+  流层异常为 3；应用层解析器诊断（`type=applayer` 且 `layer` 归一化为
+  `parser`/`proto_parser`/`proto_detect`）一律为 4（覆盖已知表，例如
+  `APPLAYER_MISMATCH_PROTOCOL_BOTH_DIRECTIONS` 由 3 降为 4）；其余应用层异常按
+  已知表（3 或 4），表外或类型未知时为 4，内置已知表中
+  `APPLAYER_PROTO_DETECTION_FAILED`、`APPLAYER_PROTO_DETECTION_SKIPPED`、
+  `APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION` 等协议识别类事件为 4，其余已知
+  事件按表（3 或 4）。`app_proto` 优先取 `anomaly.app_proto`，缺失时回退公共字段
+  `app_proto`。
 - 缺省字段：decode/stream 包级异常常无 `flow_id`/五元组/协议，告警行以 `flow_id=0`、
   全零地址（接口/序列化仍为 `::`，界面统一显示「—」）、端口 0、空 `proto`/
   `app_proto`（界面协议列显示「—」）保存；前端把 `::`、`0.0.0.0`、
@@ -1244,11 +1306,25 @@ ignore_events = [
 
 - consumer 对 `Event::Anomaly` 先过 `AnomalyGate`（位于 accept 循环外，Suricata
   重连不清空去重/限速状态），顺序为：总开关 → 类型开关（`unknown` 类型不受三个
-  类型开关过滤）→ `ignore_events` → 固定窗口去重 → 60 秒固定窗口限速。去重 key
-  优先 `flow_id`（非 0），否则若带任一五元组字段则按五元组，否则只用事件身份；
+  类型开关过滤）→ `ignore_events` → 固定窗口去重 → 60 秒固定窗口限速。非诊断事件
+  去重 key 优先 `flow_id`（非 0），否则若带任一五元组字段则按五元组，否则只用事件身份；
   身份覆盖 `sensor_id`、作用域与 `type`/`event`/`layer`/`app_proto`/`code`。去重
-  表内存上限 50,000 条，每次检查清理过期项，满时淘汰最旧条目，进程重启清空；
-  被限速的事件不写入去重表，窗口重置后可再入库。通过后 `enrich_pair` 富化资产/
+  状态使用两个独立有界表（非诊断与诊断各最多 `MAX_DEDUPE_ENTRIES = 50,000` 条，
+  合计最多 100,000 条），每次检查按各自窗口清理过期项，满时淘汰该表最旧条目，
+  进程重启清空；被限速的事件不写入去重表，窗口重置后可再入库。
+- 解析器诊断降噪（本次修复，未新增配置键）：`type=applayer` 且 `layer` 归一化为
+  `parser`/`proto_parser`/`proto_detect` 的事件按诊断事件处理，去重键为
+  `sensor_id` + 规范化事件名（剥离可选 `APPLAYER_` 前缀）+ `type` + `layer` +
+  `app_proto` + `proto` + 无序 IP `/16` 网段对（IPv4 与 IPv4-mapped IPv6 归一为
+  IPv4 `/16`，原生 IPv6 用完整地址不跨主机合并；无 IP 时仍使用诊断作用域空桶键
+  （事件名等身份字段仍参与），不回退旧五元组/流键；仅一侧缺失时用单侧网段），
+  不含 `flow_id`、端口与方向；窗口取 `dedupe_window_secs` 与 21600 秒的较大
+  值（`DIAGNOSTIC_DEDUPE_WINDOW_SECS = 21600`），显式配置 `dedupe_window_secs = 0`
+  时诊断去重同样关闭。非诊断事件保持原 flow/五元组/事件键与配置窗口，使用独立
+  表与配置窗口（两表互不阻塞清理）。诊断命中复用 `anomaly_deduped_total`；告警
+  与 `raw` 仅保留窗口内首条（无聚合计数列，raw 不折叠后续事件）。ignore/类型开关/
+  限速顺序不变；`alert_id`/身份哈希与旧显式配置快照自动兼容（旧快照如 44.160 v9
+  无需改配置）。通过后 `enrich_pair` 富化资产/
   GeoIP（`rule_source` 强制为 `protocol_anomaly`），经 `map_event_with` 生成
   `TableRow::Alert` 后 `try_send` 入队：队列满时丢弃并计
   `anomaly_pressure_dropped_total`，不阻塞规则告警（规则告警仍阻塞发送、不丢）。

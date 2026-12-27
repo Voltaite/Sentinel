@@ -31,6 +31,16 @@ use super::models::{
 };
 
 const SETTINGS_TIMEOUT_SQL: &str = " SETTINGS max_execution_time = ";
+/// Server-response evidence for discovery service/host-destination and
+/// new-ASN flows. A SYN-only probe has `packets_toclient = 0`, and a TCP
+/// SYN+RST (1 packet each direction) still has no successful handshake, so
+/// TCP (and every non-UDP protocol) requires at least two packets from the
+/// client/initiator plus at least one packet back; UDP requires one packet
+/// each way (request + response). Avoids `packets_toserver + packets_toclient`
+/// so per-row UInt64 addition cannot overflow. Applied in `WHERE` before
+/// `GROUP BY`/`LIMIT`.
+const RESPONSE_EVIDENCE_SQL: &str =
+    "packets_toclient > 0 AND packets_toserver >= if(upper(trimBoth(proto)) = 'UDP', 1, 2)";
 const DNS_QUERY_ROW_LIMIT: u64 = 20_000;
 const DOMAIN_ROW_LIMIT: u64 = 200;
 const DISCOVERY_ROW_LIMIT: u64 = 2_000;
@@ -224,48 +234,120 @@ struct BeaconRow {
     connections: u64,
     bytes_toserver: u64,
     bytes_toclient: u64,
+    packets_toclient: u64,
+    total_packets: u64,
     times: Vec<i64>,
+    source_destinations: u64,
+}
+
+/// Build the beacon candidate SQL and its source-scope asset-range binds.
+///
+/// Two derived tables are joined instead of relying on window functions: `g`
+/// aggregates per flow tuple, `s` counts distinct destinations for the same
+/// `(src_ip, dest_port, proto)`. Both derived tables share the same `WHERE`
+/// filters: source scope (internal addresses plus manual asset networks) and
+/// periodic exclusions. In `HAVING`, `g` applies the min/max connection
+/// bounds, packet-volume gate, destination-concentration gate and — for
+/// non-UDP protocols — response evidence (`sum(packets_toclient) >=
+/// connections`); `s` applies only the source destination-concentration gate.
+///
+/// Connections are real connections rather than raw flow records for
+/// non-UDP protocols: a long-lived TCP connection split by flow timeouts into
+/// multiple records shares one `src_port`, so `uniqExact(src_port)` is used
+/// for TCP (and other non-UDP protocols). UDP keeps `count()` so periodic UDP
+/// from one source port is not undercounted. `times` still collects every
+/// flow timestamp; the interval model only sees groups above the minimum
+/// connection count.
+///
+/// The duplicate `WHERE` clause binds sensor_id/start_us/end_us followed by
+/// the scope's asset-range bounds twice; the first table adds the min/max
+/// connection binds in between.
+fn build_beacon_sql(scope: &DnsSourceScope, settings: &str) -> (String, Vec<String>) {
+    let periodic_exclusion = periodic_flow_exclusion_sql();
+    let min_packets = models::BEACON_MIN_PACKETS_PER_FLOW;
+    let max_destinations = models::BEACON_MAX_SOURCE_DESTINATIONS;
+    let (source_filter, range_binds) = dns_source_predicate("flows", "src_ip", scope);
+    let where_clause = format!(
+        "sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {source_filter} \
+         AND {periodic_exclusion} \
+         AND length(proto) <= 64"
+    );
+    let sql = format!(
+        "SELECT g.src_ip AS src_ip, g.dest_ip AS dest_ip, g.dest_port AS dest_port, \
+         g.proto AS proto, g.app_proto AS app_proto, g.connections AS connections, \
+         g.bytes_toserver AS bytes_toserver, g.bytes_toclient AS bytes_toclient, \
+         g.packets_toclient_sum AS packets_toclient, \
+         g.total_packets AS total_packets, g.times AS times, \
+         s.source_destinations AS source_destinations \
+         FROM ( \
+           SELECT toString(src_ip) AS src_ip, toString(dest_ip) AS dest_ip, \
+           dest_port, proto, any(flows.app_proto) AS app_proto, \
+           count() AS flow_records, \
+           if(upper(trimBoth(proto)) = 'UDP', count(), uniqExact(src_port)) AS connections, \
+           sum(bytes_toserver) AS bytes_toserver, \
+           sum(bytes_toclient) AS bytes_toclient, \
+           sum(packets_toclient) AS packets_toclient_sum, \
+           sum(packets_toserver) + sum(packets_toclient) AS total_packets, \
+           groupArray(1000)(toUnixTimestamp64Milli(ts)) AS times \
+           FROM flows \
+           WHERE {where_clause} \
+           GROUP BY src_ip, dest_ip, dest_port, proto \
+           HAVING connections >= ? AND connections <= ? \
+             AND total_packets >= connections * {min_packets} \
+             AND (upper(trimBoth(proto)) = 'UDP' \
+                  OR sum(packets_toclient) >= connections) \
+         ) AS g \
+         INNER JOIN ( \
+           SELECT toString(src_ip) AS src_ip, dest_port, proto, \
+           uniqExact(toString(dest_ip)) AS source_destinations \
+           FROM flows \
+           WHERE {where_clause} \
+           GROUP BY src_ip, dest_port, proto \
+           HAVING source_destinations <= {max_destinations} \
+         ) AS s ON g.src_ip = s.src_ip AND g.dest_port = s.dest_port \
+             AND g.proto = s.proto \
+         ORDER BY g.connections DESC LIMIT {CANDIDATE_LIMIT}{settings}"
+    );
+    (sql, range_binds)
 }
 
 /// Fetch beacon candidate groups in `[start, end)`.
+///
+/// Only sources allowed by `scope` (internal addresses or manual asset
+/// networks) are returned; the filter runs inside ClickHouse before
+/// aggregation and the row limit.
 pub async fn fetch_beacon(
     store: &ClickHouseStore,
     sensor_id: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     config: &BehaviorConfig,
+    scope: &DnsSourceScope,
 ) -> Result<Vec<BeaconObservation>> {
     let (start_us, end_us) = window_micros(start, end);
     let min_connections = u64::from(config.beacon_min_connections);
     let upper = min_connections.max(super::models::BEACON_MAX_CONNECTIONS);
     let settings = settings_clause(config);
-    let periodic_exclusion = periodic_flow_exclusion_sql();
-    let sql = format!(
-        "SELECT toString(src_ip) AS src_ip, toString(dest_ip) AS dest_ip, dest_port, proto, \
-         any(flows.app_proto) AS app_proto, \
-         count() AS connections, \
-         sum(bytes_toserver) AS bytes_toserver, \
-         sum(bytes_toclient) AS bytes_toclient, \
-         groupArray(1000)(toUnixTimestamp64Milli(ts)) AS times \
-         FROM flows \
-         WHERE sensor_id = ? \
-         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
-         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
-         AND {periodic_exclusion} \
-         AND length(proto) <= 64 \
-         GROUP BY src_ip, dest_ip, dest_port, proto \
-         HAVING connections >= ? AND connections <= ? \
-         ORDER BY connections DESC LIMIT {CANDIDATE_LIMIT}{settings}"
-    );
+    let (sql, range_binds) = build_beacon_sql(scope, &settings);
     let rows = timed(config.query_timeout_ms, "beacon", async {
-        store
+        let mut query = store
             .client()
             .query(&sql)
             .bind(sensor_id)
             .bind(start_us)
-            .bind(end_us)
-            .bind(min_connections)
-            .bind(upper)
+            .bind(end_us);
+        for value in &range_binds {
+            query = query.bind(value.clone());
+        }
+        query = query.bind(min_connections).bind(upper);
+        query = query.bind(sensor_id).bind(start_us).bind(end_us);
+        for value in &range_binds {
+            query = query.bind(value.clone());
+        }
+        query
             .fetch_all::<BeaconRow>()
             .await
             .context("ClickHouse beacon query failed")
@@ -287,6 +369,9 @@ pub async fn fetch_beacon(
                 connections: row.connections,
                 bytes_toserver: row.bytes_toserver,
                 bytes_toclient: row.bytes_toclient,
+                packets_toclient: row.packets_toclient,
+                total_packets: row.total_packets,
+                source_destinations: row.source_destinations,
             })
         })
         .collect())
@@ -647,6 +732,37 @@ struct HostPartRow {
     observed: u64,
 }
 
+/// Build one side of the internal-host discovery query. The destination side
+/// requires protocol-specific server response evidence (including no TCP
+/// SYN+RST-only pairs) so passive probes cannot invent a host (the 44.160
+/// false-positive host 192.168.0.2 was a destination-only SYN with no
+/// response). The source side is intentionally left unchanged so real
+/// source-side internal scans (for example 172.16.1.151 to 98 hosts on port
+/// 445) are still discovered.
+fn build_host_part_sql(source_side: bool, settings: &str) -> String {
+    let column = if source_side { "src_ip" } else { "dest_ip" };
+    let internal = internal_ip_predicate(column);
+    let discovery_exclusion = discovery_flow_exclusion_sql();
+    let response_filter = if source_side {
+        String::new()
+    } else {
+        format!(" AND {RESPONSE_EVIDENCE_SQL}")
+    };
+    format!(
+        "SELECT toString({column}) AS ip, min(ts) AS first_ts, count() AS observed \
+         FROM flows \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {column} != '::' \
+         AND {internal} \
+         AND {discovery_exclusion}{response_filter} \
+         AND length(proto) <= 64 \
+         GROUP BY {column} \
+         ORDER BY observed DESC LIMIT {DISCOVERY_ROW_LIMIT}{settings}"
+    )
+}
+
 async fn fetch_host_part(
     store: &ClickHouseStore,
     sensor_id: &str,
@@ -655,23 +771,8 @@ async fn fetch_host_part(
     config: &BehaviorConfig,
     source_side: bool,
 ) -> Result<Vec<HostObservation>> {
-    let column = if source_side { "src_ip" } else { "dest_ip" };
     let settings = settings_clause(config);
-    let internal = internal_ip_predicate(column);
-    let discovery_exclusion = discovery_flow_exclusion_sql();
-    let sql = format!(
-        "SELECT toString({column}) AS ip, min(ts) AS first_ts, count() AS observed \
-         FROM flows \
-         WHERE sensor_id = ? \
-         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
-         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
-         AND {column} != '::' \
-         AND {internal} \
-         AND {discovery_exclusion} \
-         AND length(proto) <= 64 \
-         GROUP BY {column} \
-         ORDER BY observed DESC LIMIT {DISCOVERY_ROW_LIMIT}{settings}"
-    );
+    let sql = build_host_part_sql(source_side, &settings);
     let label = if source_side {
         "discovery host source"
     } else {
@@ -727,19 +828,14 @@ struct ServiceRow {
     client_ip: String,
 }
 
-/// Fetch service candidates in `[start, end)`.
-pub async fn fetch_service_observations(
-    store: &ClickHouseStore,
-    sensor_id: &str,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    config: &BehaviorConfig,
-) -> Result<Vec<ServiceObservation>> {
-    let (start_us, end_us) = window_micros(start, end);
-    let settings = settings_clause(config);
+/// Build the discovery service query. Requires protocol-specific response
+/// evidence in `WHERE` before `GROUP BY`/`LIMIT`: the 44.160 false positives
+/// were single-packet SYN probes with `packets_toclient = 0`, and a TCP
+/// SYN+RST pair (1 packet each way) is not evidence of a live service.
+fn build_service_sql(settings: &str) -> String {
     let internal = internal_ip_predicate("dest_ip");
     let discovery_exclusion = discovery_flow_exclusion_sql();
-    let sql = format!(
+    format!(
         "SELECT toString(dest_ip) AS dest_ip, dest_port, proto, \
          argMin(flows.app_proto, ts) AS app_proto, \
          min(ts) AS first_ts, count() AS observed, \
@@ -752,9 +848,23 @@ pub async fn fetch_service_observations(
          AND length(proto) <= 64 \
          AND {internal} \
          AND {discovery_exclusion} \
+         AND {RESPONSE_EVIDENCE_SQL} \
          GROUP BY dest_ip, dest_port, proto \
          ORDER BY observed DESC LIMIT {DISCOVERY_ROW_LIMIT}{settings}"
-    );
+    )
+}
+
+/// Fetch service candidates in `[start, end)`.
+pub async fn fetch_service_observations(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<ServiceObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let settings = settings_clause(config);
+    let sql = build_service_sql(&settings);
     let rows = timed(config.query_timeout_ms, "discovery service", async {
         store
             .client()
@@ -1013,6 +1123,30 @@ struct NewAsnSeedRow {
     first_ts: DateTime<Utc>,
 }
 
+/// Build the new-ASN baseline seed query. Requires response evidence so a
+/// single-packet probe (no packet back) cannot seed an ASN baseline; otherwise
+/// the later responsive connection to the same ASN would be suppressed as
+/// "already seen". Mirrors the 44.160 false positive from 10.2.16.2 slow SYN
+/// probes (`flow_state = new`, no response).
+fn build_new_asn_seed_sql(settings: &str) -> String {
+    let internal_src = internal_ip_predicate("src_ip");
+    let internal_dest = internal_ip_predicate("dest_ip");
+    let periodic_exclusion = periodic_flow_exclusion_sql();
+    format!(
+        "SELECT toString(dest_ip) AS dest_ip_v, count() AS connections, min(ts) AS first_ts \
+         FROM flows \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND {periodic_exclusion} \
+         AND {RESPONSE_EVIDENCE_SQL} \
+         AND length(proto) <= 64 \
+         GROUP BY dest_ip \
+         ORDER BY connections DESC LIMIT {BASELINE_ASN_SEED_LIMIT}{settings}"
+    )
+}
+
 /// Fetch top external destinations in the ASN seed window.
 pub async fn fetch_new_asn_seed(
     store: &ClickHouseStore,
@@ -1024,20 +1158,7 @@ pub async fn fetch_new_asn_seed(
     let (start_us, end_us) = window_micros(start, end);
     let timeout_ms = seed_timeout_ms(config);
     let settings = settings_clause_for_timeout(timeout_ms);
-    let internal_src = internal_ip_predicate("src_ip");
-    let internal_dest = internal_ip_predicate("dest_ip");
-    let periodic_exclusion = periodic_flow_exclusion_sql();
-    let sql = format!(
-        "SELECT toString(dest_ip) AS dest_ip_v, count() AS connections, min(ts) AS first_ts \
-         FROM flows \
-         WHERE sensor_id = ? \
-         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
-         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
-         AND {internal_src} AND NOT {internal_dest} \
-         AND {periodic_exclusion} AND length(proto) <= 64 \
-         GROUP BY dest_ip \
-         ORDER BY connections DESC LIMIT {BASELINE_ASN_SEED_LIMIT}{settings}"
-    );
+    let sql = build_new_asn_seed_sql(&settings);
     let rows = timed(timeout_ms, "new asn seed", async {
         store
             .client()
@@ -1078,6 +1199,29 @@ struct NewAsnRow {
     first_ts: DateTime<Utc>,
 }
 
+/// Build the new-ASN detection query with the same response-evidence
+/// predicate as the seed query.
+fn build_new_asn_detect_sql(settings: &str) -> String {
+    let internal_src = internal_ip_predicate("src_ip");
+    let internal_dest = internal_ip_predicate("dest_ip");
+    let periodic_exclusion = periodic_flow_exclusion_sql();
+    format!(
+        "SELECT toString(dest_ip) AS dest_ip_v, count() AS connections, \
+         uniqExact(toString(src_ip)) AS hosts, \
+         groupUniqArray(64)(toString(src_ip)) AS clients, min(ts) AS first_ts \
+         FROM flows \
+         WHERE sensor_id = ? \
+         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
+         AND {internal_src} AND NOT {internal_dest} \
+         AND {periodic_exclusion} \
+         AND {RESPONSE_EVIDENCE_SQL} \
+         AND length(proto) <= 64 \
+         GROUP BY dest_ip \
+         ORDER BY connections DESC LIMIT {BASELINE_ASN_DETECT_LIMIT}{settings}"
+    )
+}
+
 /// Fetch top external destinations in the ASN detection window.
 pub async fn fetch_new_asn_detect(
     store: &ClickHouseStore,
@@ -1088,22 +1232,7 @@ pub async fn fetch_new_asn_detect(
 ) -> Result<Vec<AsnDestinationObservation>> {
     let (start_us, end_us) = window_micros(start, end);
     let settings = settings_clause(config);
-    let internal_src = internal_ip_predicate("src_ip");
-    let internal_dest = internal_ip_predicate("dest_ip");
-    let periodic_exclusion = periodic_flow_exclusion_sql();
-    let sql = format!(
-        "SELECT toString(dest_ip) AS dest_ip_v, count() AS connections, \
-         uniqExact(toString(src_ip)) AS hosts, \
-         groupUniqArray(64)(toString(src_ip)) AS clients, min(ts) AS first_ts \
-         FROM flows \
-         WHERE sensor_id = ? \
-         AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
-         AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
-         AND {internal_src} AND NOT {internal_dest} \
-         AND {periodic_exclusion} AND length(proto) <= 64 \
-         GROUP BY dest_ip \
-         ORDER BY connections DESC LIMIT {BASELINE_ASN_DETECT_LIMIT}{settings}"
-    );
+    let sql = build_new_asn_detect_sql(&settings);
     let rows = timed(config.query_timeout_ms, "new asn", async {
         store
             .client()
@@ -1697,5 +1826,239 @@ mod tests {
         let identity = tls_identity_expression();
         assert!(identity.contains("length(ja4) <= 128"));
         assert!(identity.contains("length(ja3) <= 128"));
+    }
+
+    #[test]
+    fn beacon_sql_requires_packet_volume_and_concentrated_sources() {
+        let scope = DnsSourceScope::default();
+        let (sql, binds) = build_beacon_sql(&scope, " SETTINGS max_execution_time = 10");
+        assert!(binds.is_empty());
+        assert!(
+            sql.contains("sum(packets_toserver) + sum(packets_toclient) AS total_packets"),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("sum(packets_toserver + packets_toclient)"),
+            "per-row packet addition could overflow UInt64: {sql}"
+        );
+        assert!(sql.contains("count() AS flow_records"), "{sql}");
+        assert!(
+            sql.contains(
+                "if(upper(trimBoth(proto)) = 'UDP', count(), uniqExact(src_port)) AS connections"
+            ),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("count() AS connections"),
+            "TCP connection count must not be raw flow records: {sql}"
+        );
+        assert!(
+            sql.contains("sum(packets_toclient) AS packets_toclient_sum"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("g.packets_toclient_sum AS packets_toclient"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("upper(trimBoth(proto)) = 'UDP' OR sum(packets_toclient) >= connections"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("uniqExact(toString(dest_ip)) AS source_destinations"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!(
+                "total_packets >= connections * {}",
+                models::BEACON_MIN_PACKETS_PER_FLOW
+            )),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!(
+                "source_destinations <= {}",
+                models::BEACON_MAX_SOURCE_DESTINATIONS
+            )),
+            "{sql}"
+        );
+        assert!(sql.contains("INNER JOIN"), "{sql}");
+        assert!(
+            sql.contains("ORDER BY g.connections DESC LIMIT 100"),
+            "{sql}"
+        );
+        // Both derived tables carry the same time/sensor/exclusion/source
+        // scope filters.
+        assert_eq!(sql.matches("length(proto) <= 64").count(), 2, "{sql}");
+        assert_eq!(sql.matches("dest_port NOT IN").count(), 2, "{sql}");
+        assert_eq!(
+            sql.matches("lower(trimBoth(proto)) NOT IN").count(),
+            2,
+            "{sql}"
+        );
+        assert_eq!(
+            sql.matches("fromUnixTimestamp64Micro(?, 'UTC')").count(),
+            4,
+            "{sql}"
+        );
+        assert_eq!(
+            sql.matches("toIPv6('::ffff:10.0.0.0')").count(),
+            2,
+            "internal source scope must be applied to both derived tables: {sql}"
+        );
+        assert!(sql.contains("max_execution_time = 10"), "{sql}");
+        // Packet/source/response gates run inside the group HAVING before LIMIT.
+        let packet_pos = sql.find("total_packets >= connections *").unwrap();
+        let response_pos = sql.find("sum(packets_toclient) >= connections").unwrap();
+        let join_pos = sql.find("INNER JOIN").unwrap();
+        let limit_pos = sql.find("LIMIT 100").unwrap();
+        assert!(
+            packet_pos < join_pos && response_pos < join_pos && join_pos < limit_pos,
+            "{sql}"
+        );
+
+        // Placeholder count and bind order match `fetch_beacon`: g WHERE
+        // (sensor, start, end), g HAVING (min connections, max connections),
+        // then s WHERE (sensor, start, end).
+        let placeholders: Vec<usize> = sql.match_indices('?').map(|(pos, _)| pos).collect();
+        assert_eq!(placeholders.len(), 8, "{sql}");
+        assert_eq!(sql.matches("sensor_id = ?").count(), 2, "{sql}");
+        let having = "HAVING connections >= ? AND connections <= ?";
+        let having_pos = sql.find(having).expect("beacon HAVING placeholders");
+        assert!(
+            placeholders[..3].iter().all(|pos| *pos < having_pos),
+            "{sql}"
+        );
+        assert!(
+            placeholders[3] >= having_pos
+                && placeholders[4] >= placeholders[3]
+                && placeholders[4] < having_pos + having.len(),
+            "{sql}"
+        );
+        assert!(
+            placeholders.windows(2).all(|pair| pair[0] < pair[1]),
+            "placeholders must appear in bind order: {sql}"
+        );
+        assert!(placeholders[5..].iter().all(|pos| *pos > join_pos), "{sql}");
+    }
+
+    #[test]
+    fn beacon_sql_applies_asset_scope_ranges_to_both_tables_and_returns_binds() {
+        let scope = DnsSourceScope::from_asset_cidrs(["203.0.113.0/24", "2001:db8::/32"]).unwrap();
+        let (sql, binds) = build_beacon_sql(&scope, "");
+        assert_eq!(
+            binds,
+            vec![
+                "::ffff:203.0.113.0".to_owned(),
+                "::ffff:203.0.113.255".to_owned(),
+                "2001:db8::".to_owned(),
+                "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".to_owned(),
+            ]
+        );
+        assert!(binds.iter().all(|value| !value.contains('/')));
+        assert!(!sql.contains("203.0.113.0"), "{sql}");
+        assert!(!sql.contains("2001:db8"), "{sql}");
+        assert_eq!(
+            sql.matches("toIPv6('::ffff:10.0.0.0')").count(),
+            2,
+            "internal predicate must appear in both derived tables: {sql}"
+        );
+        assert_eq!(
+            sql.matches("OR (flows.src_ip >= toIPv6(?)").count(),
+            4,
+            "two ranges x two derived tables: {sql}"
+        );
+        assert_eq!(
+            sql.matches("toIPv6(?)").count(),
+            8,
+            "each range contributes two placeholders in each derived table: {sql}"
+        );
+        // Each WHERE takes 3 fixed binds + 4 range binds = 7 placeholders,
+        // twice, plus the two connection bounds in g HAVING.
+        let placeholders: Vec<usize> = sql.match_indices('?').map(|(pos, _)| pos).collect();
+        assert_eq!(placeholders.len(), 16, "{sql}");
+        assert_eq!(sql.matches("sensor_id = ?").count(), 2, "{sql}");
+        let having = "HAVING connections >= ? AND connections <= ?";
+        let having_pos = sql.find(having).expect("beacon HAVING placeholders");
+        let join_pos = sql.find("INNER JOIN").unwrap();
+        assert!(
+            placeholders[..7].iter().all(|pos| *pos < having_pos),
+            "{sql}"
+        );
+        assert!(
+            placeholders[7] >= having_pos
+                && placeholders[8] >= placeholders[7]
+                && placeholders[8] < having_pos + having.len(),
+            "{sql}"
+        );
+        assert!(placeholders[9..].iter().all(|pos| *pos > join_pos), "{sql}");
+        assert!(
+            placeholders.windows(2).all(|pair| pair[0] < pair[1]),
+            "placeholders must appear in bind order: {sql}"
+        );
+    }
+
+    #[test]
+    fn discovery_and_new_asn_sql_require_server_response_evidence() {
+        let settings = "";
+        let response =
+            "packets_toclient > 0 AND packets_toserver >= if(upper(trimBoth(proto)) = 'UDP', 1, 2)";
+        assert!(!response.contains("packets_toserver + packets_toclient"));
+        let service = build_service_sql(settings);
+        assert!(service.contains(response), "{service}");
+        let service_filter = service.find(response).unwrap();
+        assert!(
+            service_filter < service.find("GROUP BY").unwrap(),
+            "{service}"
+        );
+        assert!(
+            service_filter < service.find("LIMIT 2000").unwrap(),
+            "{service}"
+        );
+        assert_bind_order(&service);
+
+        let host_dest = build_host_part_sql(false, settings);
+        assert!(host_dest.contains(response), "{host_dest}");
+        let dest_filter = host_dest.find(response).unwrap();
+        assert!(
+            dest_filter < host_dest.find("GROUP BY").unwrap(),
+            "{host_dest}"
+        );
+        assert!(
+            dest_filter < host_dest.find("LIMIT 2000").unwrap(),
+            "{host_dest}"
+        );
+        let host_src = build_host_part_sql(true, settings);
+        assert!(
+            !host_src.contains("packets_toclient"),
+            "source-side host discovery must stay unfiltered: {host_src}"
+        );
+        assert!(host_src.contains("toString(src_ip) AS ip"), "{host_src}");
+        assert!(host_dest.contains("toString(dest_ip) AS ip"), "{host_dest}");
+
+        for sql in [
+            build_new_asn_seed_sql(settings),
+            build_new_asn_detect_sql(settings),
+        ] {
+            assert!(sql.contains(response), "{sql}");
+            let filter = sql.find(response).unwrap();
+            assert!(filter < sql.find("GROUP BY").unwrap(), "{sql}");
+            assert!(filter < sql.find("LIMIT").unwrap(), "{sql}");
+            assert_bind_order(&sql);
+        }
+    }
+
+    /// Assert one sensor/start/end query binds `?` exactly three times in
+    /// sensor, start, end order (matching the `.bind` chain in its fetch fn).
+    fn assert_bind_order(sql: &str) {
+        assert_eq!(sql.matches('?').count(), 3, "{sql}");
+        let sensor = sql.find("sensor_id = ?").expect("sensor placeholder");
+        let start = sql
+            .find("ts >= fromUnixTimestamp64Micro(?, 'UTC')")
+            .expect("start placeholder");
+        let end = sql
+            .find("ts < fromUnixTimestamp64Micro(?, 'UTC')")
+            .expect("end placeholder");
+        assert!(sensor < start && start < end, "{sql}");
     }
 }

@@ -177,13 +177,14 @@ fn model_order(model: &str) -> u8 {
     }
 }
 
-/// Load the DNS tunnel source scope from SQLite for the current round.
+/// Load the shared source scope (DNS tunnel and beacon models) from SQLite
+/// for the current round.
 ///
 /// Manual asset networks are read on every round. On a read failure (for
 /// example an unavailable/missing `asset_networks` table) or when the merged
 /// ranges exceed [`models::MAX_DNS_ASSET_RANGES`], log a warning and fall back
 /// to internal sources only for this round instead of failing the DNS tunnel
-/// model or other models.
+/// or beacon model (or other models).
 async fn load_dns_source_scope(sqlite: &SqlitePool) -> models::DnsSourceScope {
     match state::load_asset_network_cidrs(sqlite).await {
         Ok(cidrs) => match models::DnsSourceScope::from_asset_cidrs(&cidrs) {
@@ -192,7 +193,7 @@ async fn load_dns_source_scope(sqlite: &SqlitePool) -> models::DnsSourceScope {
                 warn!(
                     target: "sentinel::behavior",
                     "asset networks merge into {count} ranges (limit {}); \
-                     DNS tunnel checks internal sources only this round",
+                     DNS tunnel and beacon check internal sources only this round",
                     models::MAX_DNS_ASSET_RANGES
                 );
                 models::DnsSourceScope::default()
@@ -201,7 +202,7 @@ async fn load_dns_source_scope(sqlite: &SqlitePool) -> models::DnsSourceScope {
         Err(err) => {
             warn!(
                 target: "sentinel::behavior",
-                "failed to load asset networks for DNS tunnel; \
+                "failed to load asset networks for DNS tunnel and beacon; \
                  checking internal sources only this round: {err:#}"
             );
             models::DnsSourceScope::default()
@@ -258,13 +259,32 @@ pub async fn run_round(
     let mut findings: Vec<Finding> = Vec::new();
     let mut beacon_findings: Vec<Finding> = Vec::new();
 
+    // Internal sources are always in scope; manual asset networks are loaded
+    // each round so newly added public/private assets take effect without a
+    // restart. Both beacon and DNS tunnel share the same source scope.
+    let source_scope = if config.beacon_enabled || config.dns_tunnel_enabled {
+        Some(load_dns_source_scope(sqlite).await)
+    } else {
+        None
+    };
+
     if config.beacon_enabled {
-        match queries::fetch_beacon(store, sensor_id, window_start, window_end, config).await {
+        let source_scope = source_scope.clone().unwrap_or_default();
+        match queries::fetch_beacon(
+            store,
+            sensor_id,
+            window_start,
+            window_end,
+            config,
+            &source_scope,
+        )
+        .await
+        {
             Ok(observations) => {
                 beacon_findings.extend(
                     observations
                         .iter()
-                        .filter_map(|obs| models::analyze_beacon(obs, config)),
+                        .filter_map(|obs| models::analyze_beacon(obs, config, &source_scope)),
                 );
             }
             Err(err) => warn!(
@@ -275,10 +295,7 @@ pub async fn run_round(
     }
 
     if config.dns_tunnel_enabled {
-        // Internal sources are always in scope; manual asset networks are
-        // loaded each round so newly added public/private assets take effect
-        // without a restart.
-        let source_scope = load_dns_source_scope(sqlite).await;
+        let source_scope = source_scope.unwrap_or_default();
         match queries::fetch_dns_queries(
             store,
             sensor_id,
@@ -931,19 +948,22 @@ async fn evaluate_new_asn(
         let enriched = enrich_asn_destinations(&rows, enricher);
         let entries = models::new_asn_seed_entries(&enriched);
         let count = entries.len();
-        if !entries.is_empty() {
-            let pending: PendingSeen = entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.key.clone(),
-                        entry.first_ts.timestamp(),
-                        observed_count_i64(entry.observed),
-                    )
-                })
-                .collect();
-            state::seed_seen_baseline(sqlite, sensor_id, "asn", &pending).await?;
-        }
+        // Always record that the seed query ran, even when it produced no
+        // entries (for example the window only held single-packet probes with
+        // no response). Otherwise the next round would treat the first real
+        // responsive ASN as part of the baseline and silently suppress it.
+        let mut pending: PendingSeen = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.key.clone(),
+                    entry.first_ts.timestamp(),
+                    observed_count_i64(entry.observed),
+                )
+            })
+            .collect();
+        pending.push((state::BASELINE_MARKER_KEY.to_owned(), now_secs, 0));
+        state::seed_seen_baseline(sqlite, sensor_id, "asn", &pending).await?;
         return Ok((Vec::new(), Vec::new(), count));
     }
     let rows =
