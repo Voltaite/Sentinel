@@ -1,6 +1,12 @@
 import { expect, test } from '@playwright/test';
 
-import { loginAs, openAlertDrawer, readDownloadedFile, waitForAlertRow } from '../flows';
+import {
+	loginAs,
+	openAlertDrawer,
+	readDownloadedFile,
+	selectAlertDrawerTab,
+	waitForAlertRow
+} from '../flows';
 import { DNS_ALERT, HIGH_ALERT, RELATED_ALERT } from '../seed-data';
 import { readState } from '../state';
 
@@ -129,7 +135,7 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	expect(Array.isArray(report.timeline.items)).toBe(true);
 	expect(Array.isArray(report.pcap.items)).toBe(true);
 
-	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
+	await selectAlertDrawerTab(drawer, '详情');
 	const rawResponsePromise = page.waitForResponse(
 		(res) =>
 			res.url().includes(`/api/v1/alerts/${DNS_ALERT.alertId}/raw`) &&
@@ -143,6 +149,7 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	// Triage the open drawer alert into a state excluded by the current
 	// `status=closed` filter: the row disappears, but the drawer keeps the new
 	// state and note saving remains enabled.
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const [triageResponse] = await Promise.all([
 		page.waitForResponse(
 			(res) =>

@@ -8,6 +8,7 @@ import {
 	loginAs,
 	openAlertDrawer,
 	revealRawAlertRow,
+	selectAlertDrawerTab,
 	waitForAlertRow
 } from '../flows';
 import { HIGH_ALERT, RELATED_ALERT, SENSOR_ID } from '../seed-data';
@@ -278,16 +279,45 @@ test('related summary, group folding, keyboard toggles and related navigation', 
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 
-	// Triage sits above basic info, related alerts and timeline.
-	const ackBox = await drawer.getByRole('button', { name: '已确认', exact: true }).boundingBox();
-	const relatedHeading = drawer.getByRole('heading', { name: '关联告警' });
-	const timelineHeading = drawer.getByRole('heading', { name: '时间线' });
-	const relatedBox = await relatedHeading.boundingBox();
-	const timelineBox = await timelineHeading.boundingBox();
-	expect(ackBox && relatedBox && timelineBox).toBeTruthy();
-	expect(ackBox!.y).toBeLessThan(relatedBox!.y);
-	expect(relatedBox!.y).toBeLessThan(timelineBox!.y);
+	// Layout: fixed header + fixed tab strip, and exactly one scrolling region.
+	await expect(drawer.getByRole('tab', { name: '交互内容', exact: true })).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+	const layout = await drawer.evaluate((dialog) => {
+		const scrollers = dialog.querySelectorAll<HTMLElement>('.overflow-y-auto');
+		const header = dialog.querySelector<HTMLElement>('header');
+		const tablist = dialog.querySelector<HTMLElement>('[role="tablist"]');
+		const scroller = scrollers[0];
+		return {
+			scrollerCount: scrollers.length,
+			headerOutside: Boolean(header && scroller && !scroller.contains(header)),
+			tablistOutside: Boolean(tablist && scroller && !scroller.contains(tablist)),
+			panelCount: dialog.querySelectorAll('[role="tabpanel"]').length
+		};
+	});
+	expect(layout.scrollerCount, 'drawer has a single scroll region').toBe(1);
+	expect(layout.headerOutside, 'header is fixed outside the scroller').toBe(true);
+	expect(layout.tablistOutside, 'tab strip is fixed outside the scroller').toBe(true);
+	expect(layout.panelCount).toBe(5);
 
+	const headerBefore = await drawer.locator('header').boundingBox();
+	const tablistBefore = await drawer.getByRole('tablist').boundingBox();
+	await drawer.getByTestId('alert-drawer-scroll').evaluate((element) => {
+		element.scrollTop = 200;
+	});
+	await settleLayout(page);
+	const headerAfter = await drawer.locator('header').boundingBox();
+	const tablistAfter = await drawer.getByRole('tablist').boundingBox();
+	expect(headerBefore && headerAfter).toBeTruthy();
+	expect(tablistBefore && tablistAfter).toBeTruthy();
+	expect(Math.abs(headerAfter!.y - headerBefore!.y)).toBeLessThan(1);
+	expect(Math.abs(tablistAfter!.y - tablistBefore!.y)).toBeLessThan(1);
+
+	// Switching tabs swaps the visible panel while the header/tab strip stay.
+	await selectAlertDrawerTab(drawer, '时间线');
+	await expect(drawer.getByRole('heading', { name: '时间线' })).toBeVisible();
+	await selectAlertDrawerTab(drawer, '关联');
 	await expect(drawer.getByTestId('related-summary')).toBeVisible();
 	for (const key of ['flow', 'five-tuple', 'src', 'dst']) {
 		await expect(drawer.getByTestId(`related-count-${key}`)).toContainText('1');
@@ -321,11 +351,51 @@ test('related summary, group folding, keyboard toggles and related navigation', 
 	await expect(flowHeader).toHaveAttribute('aria-expanded', 'true');
 	await expect(visibleRelatedRows).toHaveCount(4);
 
-	// Clicking a related row opens that alert in the remounted drawer.
+	// Clicking a related row opens that alert in the remounted drawer, reset to
+	// the default interaction-content tab.
 	await drawer.locator('#related-flow-panel ul li button').first().click();
 	const nextDrawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(nextDrawer.getByRole('heading', { name: RELATED_ALERT.signatureZh })).toBeVisible();
+	await expect(
+		nextDrawer.getByRole('tab', { name: '交互内容', exact: true })
+	).toHaveAttribute('aria-selected', 'true');
+	await selectAlertDrawerTab(nextDrawer, '关联');
 	await expect(nextDrawer.getByTestId('related-summary')).toBeVisible();
+});
+
+test('tab strip supports Arrow/Home/End keyboard navigation', async ({ page }) => {
+	test.setTimeout(120_000);
+	const state = readState();
+	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
+	const drawer = await openHighAlertDrawer(page, state.auth.url);
+
+	const activeTab = drawer.getByRole('tab', { name: '交互内容', exact: true });
+	await activeTab.focus();
+	await page.keyboard.press('ArrowRight');
+	await expect(drawer.getByRole('tab', { name: '时间线', exact: true })).toBeFocused();
+	await expect(drawer.getByRole('tab', { name: '时间线', exact: true })).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+	await expect(drawer.getByRole('heading', { name: '时间线' })).toBeVisible();
+	await page.keyboard.press('End');
+	const detailTab = drawer.getByRole('tab', { name: '详情', exact: true });
+	await expect(detailTab).toBeFocused();
+	await expect(detailTab).toHaveAttribute('aria-selected', 'true');
+	await expect(drawer.getByRole('heading', { name: '基本信息' })).toBeVisible();
+	await page.keyboard.press('Home');
+	await expect(activeTab).toBeFocused();
+	await expect(activeTab).toHaveAttribute('aria-selected', 'true');
+	await page.keyboard.press('ArrowLeft');
+	await expect(detailTab).toBeFocused();
+	await expect(detailTab).toHaveAttribute('aria-selected', 'true');
+	const triageTab = drawer.getByRole('tab', { name: '处置与 AI', exact: true });
+	await page.keyboard.press('ArrowLeft');
+	await expect(triageTab).toBeFocused();
+	await expect(triageTab).toHaveAttribute('aria-selected', 'true');
+	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toBeVisible();
+	await page.keyboard.press('ArrowRight');
+	await expect(detailTab).toBeFocused();
 });
 
 test('large related groups preview three rows and expand incrementally', async ({ page }) => {
@@ -334,6 +404,7 @@ test('large related groups preview three rows and expand incrementally', async (
 	await mockRelated(page, HIGH_ALERT.alertId, largeRelatedPayload());
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	const drawer = await openHighAlertDrawer(page, state.auth.url);
+	await selectAlertDrawerTab(drawer, '关联');
 
 	await expect(drawer.getByTestId('related-count-flow')).toContainText('25');
 	await expect(drawer.getByTestId('related-count-five-tuple')).toContainText('25');
@@ -401,16 +472,17 @@ test('geo section sits between basic info and related alerts with country and AS
 	});
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	const drawer = await openHighAlertDrawer(page, state.auth.url);
+	await selectAlertDrawerTab(drawer, '详情');
 	const geo = drawer.getByTestId('alert-geo-section');
 	await expect(geo).toBeVisible();
 	await expect(geo.getByRole('heading', { name: '地理信息' })).toBeVisible();
 
 	const basicBox = await drawer.getByRole('heading', { name: '基本信息' }).boundingBox();
 	const geoBox = await drawer.getByRole('heading', { name: '地理信息' }).boundingBox();
-	const relatedBox = await drawer.getByRole('heading', { name: '关联告警' }).boundingBox();
-	expect(basicBox && geoBox && relatedBox).toBeTruthy();
+	const extendedBox = await drawer.getByRole('heading', { name: '扩展信息' }).boundingBox();
+	expect(basicBox && geoBox && extendedBox).toBeTruthy();
 	expect(basicBox!.y).toBeLessThan(geoBox!.y);
-	expect(geoBox!.y).toBeLessThan(relatedBox!.y);
+	expect(geoBox!.y).toBeLessThan(extendedBox!.y);
 
 	await expect(drawer.getByTestId('alert-geo-src-ip')).toHaveText('203.0.113.10');
 	await expect(drawer.getByTestId('alert-geo-src-country')).toHaveText('美国（US）');
@@ -419,8 +491,7 @@ test('geo section sits between basic info and related alerts with country and AS
 	await expect(drawer.getByTestId('alert-geo-dst-country')).toHaveText('中国（CN）');
 	await expect(drawer.getByTestId('alert-geo-dst-asn')).toHaveText('AS37963');
 
-	// The collapsed extended fields no longer repeat raw country/ASN codes.
-	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
+	// The extended fields no longer repeat raw country/ASN codes.
 	await expect(drawer.getByText('源国家 / ASN')).toHaveCount(0);
 	await expect(drawer.getByText('目标国家 / ASN')).toHaveCount(0);
 });
@@ -432,6 +503,7 @@ test('geo section keeps the private-address hint and raw IP when the country is 
 	const state = readState();
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	const drawer = await openHighAlertDrawer(page, state.auth.url);
+	await selectAlertDrawerTab(drawer, '详情');
 	await expect(drawer.getByTestId('alert-geo-section')).toBeVisible();
 	await expect(drawer.getByTestId('alert-geo-src-ip')).toHaveText(HIGH_ALERT.srcIp);
 	await expect(drawer.getByTestId('alert-geo-src-country')).toHaveText('内网地址，无地理归属');
@@ -497,7 +569,8 @@ test('drawer focus trap, Escape close and triage actions still work', async ({ p
 	await page.keyboard.press('Shift+Tab');
 	await expect(page.locator('[data-focus-probe="last"]')).toBeFocused();
 
-	// Triage and note saving remain reachable near the top.
+	// Triage and note saving live in the 处置与 AI tab.
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	await drawer.getByRole('button', { name: '已确认', exact: true }).click();
 	await expect(drawer.locator('p[role="status"]')).toHaveText('已确认');
 	await drawer.locator('#alert-note').fill('抽屉布局测试备注');
@@ -575,6 +648,7 @@ test('Escape inside an open drawer InfoHint closes the hint before the drawer', 
 	await row.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
+	await selectAlertDrawerTab(drawer, '关联');
 	const hint = drawer.getByRole('button', { name: '查看「关联告警」说明' });
 	await expect(hint).toHaveAttribute('aria-expanded', 'false');
 	await hint.click();
@@ -614,6 +688,7 @@ test('empty related groups show a single empty-state message', async ({ page }) 
 	});
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	const drawer = await openHighAlertDrawer(page, state.auth.url);
+	await selectAlertDrawerTab(drawer, '关联');
 	await expect(drawer.getByTestId('related-empty')).toHaveText('窗口内未发现关联告警。');
 	await expect(drawer.getByText('窗口内未发现关联告警。')).toHaveCount(1);
 	await expect(drawer.getByTestId('related-summary-note')).toHaveCount(0);
@@ -633,6 +708,7 @@ test('closing after switching alerts via a related row returns focus to the list
 	await row.click();
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
+	await selectAlertDrawerTab(drawer, '关联');
 	await drawer.locator('#related-flow-panel ul li button').first().click();
 	const nextDrawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(nextDrawer.getByRole('heading', { name: RELATED_ALERT.signatureZh })).toBeVisible();
@@ -647,7 +723,8 @@ test('final timeline expansion keeps focus on the last newly shown entry', async
 	await mockTimeline(page, HIGH_ALERT.alertId, largeTimelinePayload());
 	await loginAs(page, state.auth.url, state.admin.username, state.admin.password);
 	const drawer = await openHighAlertDrawer(page, state.auth.url);
-	const entries = drawer.locator('ol li');
+	await selectAlertDrawerTab(drawer, '时间线');
+	const entries = drawer.getByTestId('alert-timeline-list').locator('li');
 	await expect(entries).toHaveCount(5);
 	const expand = drawer.getByRole('button', { name: '展开其余 3 条' });
 	await expect(expand).toBeVisible();
@@ -675,6 +752,7 @@ test('drawer fits 1440, 720 and 320 widths in both themes without horizontal ove
 			await page.goto(`${state.auth.url}/alerts`);
 			await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 			const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+			await selectAlertDrawerTab(drawer, '关联');
 			await expect(drawer.getByTestId('related-summary')).toBeVisible();
 			await settleLayout(page);
 
@@ -767,6 +845,7 @@ if (SHOTS_DIR) {
 				await page.goto(`${state.auth.url}/alerts`);
 				await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 				const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+				await selectAlertDrawerTab(drawer, '关联');
 				await expect(drawer.getByTestId('related-summary')).toBeVisible();
 				await settleLayout(page);
 
@@ -777,6 +856,7 @@ if (SHOTS_DIR) {
 				files.push(previewName);
 
 				if (viewport.width !== 720) {
+					await selectAlertDrawerTab(drawer, '详情');
 					await scrollDrawerToGeo(drawer);
 					await settleLayout(page);
 					const privateName = `alert-geo-private-${theme}-${viewport.width}x${viewport.height}.png`;
@@ -784,6 +864,7 @@ if (SHOTS_DIR) {
 					await page.screenshot({ path: privatePath, fullPage: false });
 					console.log(`[alert-detail-shots] ${privatePath}`);
 					files.push(privateName);
+					await selectAlertDrawerTab(drawer, '关联');
 				}
 
 				const flowPanel = drawer.locator('#related-flow-panel');
@@ -820,6 +901,7 @@ if (SHOTS_DIR) {
 				await page.goto(`${state.auth.url}/alerts`);
 				await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 				const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+				await selectAlertDrawerTab(drawer, '详情');
 				await expect(drawer.getByTestId('alert-geo-dst-ip')).toHaveText('223.5.5.5');
 				await expect(drawer.getByTestId('alert-geo-dst-country')).toHaveText('中国（CN）');
 				await expect(drawer.getByTestId('alert-geo-dst-asn')).toHaveText('AS37963');

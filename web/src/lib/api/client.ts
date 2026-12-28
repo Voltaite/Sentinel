@@ -44,6 +44,8 @@ export type AlertTimeseries = components['schemas']['AlertTimeseriesResponse'];
 export type AlertTimeseriesPoint = components['schemas']['AlertTimeseriesPoint'];
 export type AlertExportReport = components['schemas']['AlertExportReport'];
 export type AlertRaw = components['schemas']['AlertRawResponse'];
+export type AlertPayload = components['schemas']['AlertPayloadResponse'];
+export type FlowSummary = components['schemas']['FlowSummary'];
 export type AlertBatchStateInput = components['schemas']['AlertBatchStateRequest'];
 export type AlertBatchStateResponse = components['schemas']['AlertBatchStateResponse'];
 export type AlertGroupItem = components['schemas']['AlertGroupItem'];
@@ -1225,6 +1227,24 @@ export async function getAlertRaw(
 	client: Client<paths> = api
 ): Promise<AlertRaw> {
 	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/raw', {
+		params: {
+			path: { alert_id: alertId },
+			query: compactQuery(query)
+		}
+	});
+	if (error || !data) {
+		throw toError(response.status, error, response);
+	}
+	return data;
+}
+
+/** `GET /api/v1/alerts/{alert_id}/payload`: triggering-packet payload (sanitized printable + Base64). */
+export async function getAlertPayload(
+	alertId: string,
+	query: AlertFocusQuery = {},
+	client: Client<paths> = api
+): Promise<AlertPayload> {
+	const { data, error, response } = await client.GET('/api/v1/alerts/{alert_id}/payload', {
 		params: {
 			path: { alert_id: alertId },
 			query: compactQuery(query)

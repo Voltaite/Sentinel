@@ -11,6 +11,7 @@ import {
 	openAlertDrawer,
 	readDownloadedFile,
 	saveAll,
+	selectAlertDrawerTab,
 	selectSettingsGroup,
 	selectSettingsTab,
 	syslogHostInput,
@@ -122,13 +123,22 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 
 	// --- 4. Detail drawer: related alerts, timeline, triage persistence ---
 	let drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
-	await expect(drawer.getByText(RELATED_ALERT.signatureZh).first()).toBeVisible();
-	await expect(drawer.getByText('尝试获取管理员权限').first()).toBeVisible();
+	await selectAlertDrawerTab(drawer, '关联');
+	const relatedSection = drawer.getByTestId('alert-related-section');
+	await expect(relatedSection.getByText(RELATED_ALERT.signatureZh).first()).toBeVisible();
+	await expect(relatedSection.getByTestId('related-group-flow')).toBeVisible();
+	await selectAlertDrawerTab(drawer, '详情');
+	await expect(drawer.getByTestId('alert-basic-section')).toContainText('尝试获取管理员权限');
+	await selectAlertDrawerTab(drawer, '时间线');
 	await expect(drawer.getByText(/流记录 1234567890123456789/).first()).toBeVisible();
-	await expect(
-		drawer.getByText(/流 已关闭（发往服务器 1200 字节，发往客户端 3400 字节）/)
-	).toBeVisible();
+	const flowTimelineEntry = drawer
+		.locator('[data-testid="alert-timeline-entry"][data-kind="flow"]')
+		.first();
+	await expect(flowTimelineEntry).toContainText('流 已关闭');
+	await expect(flowTimelineEntry).toContainText('发往服务器 1.2 KiB / 8 包');
+	await expect(flowTimelineEntry).toContainText('发往客户端 3.3 KiB / 12 包');
 
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	await drawer.getByRole('button', { name: '已确认', exact: true }).click();
 	await expect(drawer.locator('p[role="status"]')).toHaveText('已确认');
 	await expect(page.getByText('已已确认')).toHaveCount(0);
@@ -169,6 +179,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 		.toBe('closed|e2e triage note');
 
 	// --- 5. PCAP download (19-digit flow_id string, real bytes) ---
+	await selectAlertDrawerTab(drawer, '交互内容');
 	await expect(drawer.getByText(/1234567890123456789/).first()).toBeVisible();
 	const downloadButton = drawer.getByRole('button', { name: '下载抓包文件' });
 	await expect(downloadButton).toBeVisible();
@@ -186,6 +197,7 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 	await page.reload();
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 	drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	await expect(drawer.getByRole('button', { name: '重新打开' })).toBeVisible();
 	await expect(drawer.getByText('已保存备注：e2e triage note')).toBeVisible();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();

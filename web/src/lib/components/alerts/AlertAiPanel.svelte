@@ -527,7 +527,7 @@
 						<span class="text-[11px] text-ink-3">以下为模型原始返回</span>
 					</div>
 					<pre
-						class="max-h-56 overflow-auto border border-line bg-sunken p-2 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap text-ink-2">{verdictEntry.raw || '—'}</pre
+						class="border border-line bg-sunken p-2 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap text-ink-2">{verdictEntry.raw || '—'}</pre
 					>
 				{/if}
 				<div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-line pt-2 text-[11px] text-ink-3">
@@ -545,7 +545,7 @@
 						查看本次发送的上下文
 					</summary>
 					<pre
-						class="max-h-72 overflow-auto border-t border-line p-2.5 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap text-ink-2">{contextText}</pre
+						class="border-t border-line p-2.5 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap text-ink-2">{contextText}</pre
 					>
 				</details>
 			{/if}

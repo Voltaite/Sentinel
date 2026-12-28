@@ -60,6 +60,7 @@ describe('audit formatting', () => {
 		expect(auditActionText('system.restart_sentinel')).toBe('重启 Sentinel 服务');
 		expect(auditActionText('system.reload_suricata')).toBe('重载检测规则');
 		expect(auditActionText('alert.raw')).toBe('查看原始告警记录');
+		expect(auditActionText('alert.payload')).toBe('查看告警载荷');
 		expect(auditActionText('unknown.action')).toBe('其他操作');
 		expect(auditResultMeta('success').label).toBe('成功');
 		expect(auditResultMeta('failure').label).toBe('失败');

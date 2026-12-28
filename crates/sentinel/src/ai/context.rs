@@ -2,17 +2,21 @@
 //!
 //! Everything in this context is data: alert fields keep their Chinese labels,
 //! related samples are capped, suppressions and signature history are bounded,
-//! and raw EVE is only represented through behavior/anomaly evidence summaries
-//! (ordinary Suricata alerts never include their raw EVE line).
+//! and raw EVE is never included. Ordinary Suricata alerts may include only the
+//! sanitized, size-bounded `payload_printable` (never the raw EVE line or the
+//! Base64 `payload`); behavior/anomaly alerts keep their bounded evidence
+//! summary.
 //!
 //! Size limits:
 //! - every string segment is at most [`MAX_STRING_CHARS`] characters, except
-//!   `triage.note` which is at most [`MAX_TRIAGE_NOTE_CHARS`];
+//!   `triage.note` (at most [`MAX_TRIAGE_NOTE_CHARS`]) and `payload`
+//!   (at most [`MAX_PAYLOAD_BYTES`] bytes);
 //! - at most [`MAX_SAMPLES_PER_GROUP`] samples per related group;
 //! - at most [`MAX_SUPPRESSIONS`] matching suppressions;
 //! - serialized JSON is at most [`MAX_CONTEXT_BYTES`] bytes. When over the
-//!   limit the builder drops `samples`, then `evidence.summary`, then the tail
-//!   of `suppressions` in that order.
+//!   limit the builder drops `samples`, then `evidence.summary`, then
+//!   `payload`, then the tail of `suppressions`, then `alert.tags` and
+//!   `alert.cve`.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -23,7 +27,7 @@ use tracing::warn;
 
 use crate::api::alerts::{
     self, AlertItem, AlertRelatedResponse, fetch_alert, fetch_alert_raw, read_alert_state,
-    sanitize_raw_eve,
+    sanitize_raw_eve, sanitize_string,
 };
 use crate::api::{ApiError, Bind, bind_all, rfc3339};
 use crate::enrich::asset::canonical_ip;
@@ -44,6 +48,8 @@ pub const MAX_STRING_CHARS: usize = 512;
 pub const MAX_TRIAGE_NOTE_CHARS: usize = 1024;
 /// Maximum serialized UTF-8 bytes of the whole context JSON (24 KiB).
 pub const MAX_CONTEXT_BYTES: usize = 24 * 1024;
+/// Maximum UTF-8 bytes kept from the sanitized `payload_printable` (2 KiB).
+pub const MAX_PAYLOAD_BYTES: usize = 2 * 1024;
 /// Maximum `alert.tags` entries kept in the context.
 pub const MAX_ALERT_TAGS: usize = 20;
 /// Maximum `alert.cve` entries kept in the context.
@@ -158,6 +164,16 @@ fn context_alert(item: &AlertItem) -> ContextAlert {
     }
 }
 
+/// Sanitized, bounded triggering payload for the AI context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextPayload {
+    /// Sanitized `payload_printable`, cut to at most [`MAX_PAYLOAD_BYTES`]
+    /// UTF-8 bytes.
+    pub payload_printable: String,
+    /// True when the sanitized payload exceeded the 2 KiB limit and was cut.
+    pub truncated: bool,
+}
+
 /// Typed context sent to the AI provider for one alert.
 #[derive(Debug, Clone, Serialize)]
 pub struct AlertAiContext {
@@ -165,6 +181,10 @@ pub struct AlertAiContext {
     pub now: ContextNow,
     /// Exact alert projection with Chinese signature/category labels.
     pub alert: ContextAlert,
+    /// Sanitized truncated triggering payload; absent for legacy or
+    /// behavior/anomaly alerts without a payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<ContextPayload>,
     /// Current triage state.
     pub triage: ContextTriage,
     /// Correlated alerts summary.
@@ -333,8 +353,8 @@ pub async fn build_context(
                 "alert {alert_id} was not found in the requested window"
             ))
         })?;
-    let raw = match fetch_alert_raw(state, &base).await {
-        Ok(raw) => sanitize_raw_eve(&raw),
+    let raw_original = match fetch_alert_raw(state, &base).await {
+        Ok(raw) => raw,
         Err(_) => {
             warn!(
                 target: "sentinel::ai",
@@ -345,6 +365,16 @@ pub async fn build_context(
     };
 
     let alert_item = base.clone().into_item(&state.labels);
+    // Extract from the raw line and sanitize the printable payload exactly
+    // once in `payload_context_from_printable`; `sanitize_raw_eve` below is
+    // only for evidence/suppression matching and its rewritten string is not
+    // fed back into the payload path.
+    let extracted_payload = alerts::extract_alert_payload(&raw_original);
+    let payload = extracted_payload
+        .payload_printable
+        .as_deref()
+        .and_then(payload_context_from_printable);
+    let raw = sanitize_raw_eve(&raw_original);
 
     let related_response = alerts::build_related(state, &base, RELATED_WINDOW_SECONDS).await?;
     let related = related_context(related_response);
@@ -377,6 +407,7 @@ pub async fn build_context(
             beijing: crate::timefmt::format_datetime(now),
         },
         alert: context_alert(&alert_item),
+        payload,
         triage,
         related,
         signature_history,
@@ -410,9 +441,9 @@ pub fn serialize_context(context: &AlertAiContext) -> Result<String, crate::ai::
 /// Apply per-segment string limits and the 24 KiB serialized cap in place.
 ///
 /// Returns the final serialized JSON. Trimming order when over the byte cap:
-/// `samples` -> `evidence.summary` -> tail of `suppressions` -> `alert.tags` ->
-/// `alert.cve`. A final safety shrink of `alert` string fields guarantees the
-/// cap for pathological input.
+/// `samples` -> `evidence.summary` -> `payload` -> tail of `suppressions` ->
+/// `alert.tags` -> `alert.cve`. A final safety shrink of `alert` string fields
+/// guarantees the cap for pathological input.
 pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::AiError> {
     truncate_context_strings(context);
     let mut json = serialize_context(context)?;
@@ -439,7 +470,15 @@ pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::Ai
         }
     }
 
-    // 3. Drop suppress tail one at a time.
+    // 3. Drop the triggering payload.
+    if context.payload.take().is_some() {
+        json = serialize_context(context)?;
+        if json.len() <= MAX_CONTEXT_BYTES {
+            return Ok(json);
+        }
+    }
+
+    // 4. Drop suppress tail one at a time.
     while !context.suppressions.is_empty() {
         context.suppressions.pop();
         json = serialize_context(context)?;
@@ -448,7 +487,7 @@ pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::Ai
         }
     }
 
-    // 4. Drop alert tag/CVE lists.
+    // 5. Drop alert tag/CVE lists.
     if !context.alert.tags.is_empty() {
         context.alert.tags.clear();
         json = serialize_context(context)?;
@@ -475,6 +514,33 @@ pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::Ai
     Err(crate::ai::AiError::Internal(
         "AI 上下文超过大小上限".to_owned(),
     ))
+}
+
+/// Build the bounded payload context from `payload_printable`.
+///
+/// The string is sanitized with the same routine as raw EVE and then cut to
+/// at most [`MAX_PAYLOAD_BYTES`] UTF-8 bytes on a character boundary.
+pub(crate) fn payload_context_from_printable(text: &str) -> Option<ContextPayload> {
+    let sanitized = sanitize_string(text);
+    if sanitized.is_empty() {
+        return None;
+    }
+    let (payload_printable, truncated) = truncate_utf8(&sanitized, MAX_PAYLOAD_BYTES);
+    Some(ContextPayload {
+        payload_printable,
+        truncated,
+    })
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -588,6 +654,13 @@ fn truncate_context_strings(context: &mut AlertAiContext) {
     truncate_string(&mut context.now.utc, MAX_STRING_CHARS);
     truncate_string(&mut context.now.beijing, MAX_STRING_CHARS);
     truncate_alert(&mut context.alert, MAX_STRING_CHARS);
+    if let Some(payload) = &mut context.payload {
+        let (text, cut) = truncate_utf8(&payload.payload_printable, MAX_PAYLOAD_BYTES);
+        payload.payload_printable = text;
+        if cut {
+            payload.truncated = true;
+        }
+    }
     truncate_string(&mut context.triage.status, MAX_STRING_CHARS);
     truncate_option(&mut context.triage.assignee, MAX_STRING_CHARS);
     truncate_option(&mut context.triage.note, MAX_TRIAGE_NOTE_CHARS);
@@ -859,6 +932,7 @@ mod tests {
             asset_group: String::new(),
             criticality: "medium".to_owned(),
             pcap_ref: String::new(),
+            flow_summary: None,
             host_compromised: false,
             triage_status: Some("open".to_owned()),
             assignee_id: None,
@@ -874,6 +948,7 @@ mod tests {
                 beijing: "2026-12-28 08:00:00".to_owned(),
             },
             alert: context_alert(&sample_alert()),
+            payload: None,
             triage: ContextTriage {
                 status: "open".to_owned(),
                 note: None,
@@ -900,6 +975,85 @@ mod tests {
         let mut alert = sample_alert();
         alert.alert_id = (group_index * 100 + index) as u64;
         sample_from_item(&alert)
+    }
+
+    #[test]
+    fn payload_context_sanitizes_and_truncates_to_two_kilobytes() {
+        let payload = payload_context_from_printable(
+            "GET /login?token=secret HTTP/1.1\r\nAuthorization: Bearer abc123\r\n\r\n",
+        )
+        .expect("payload context");
+        assert_eq!(
+            payload.payload_printable,
+            "GET /login?token=[REDACTED] HTTP/1.1\r\nAuthorization: [REDACTED]\r\n\r\n"
+        );
+        assert!(!payload.payload_printable.contains("]]"));
+        assert!(!payload.payload_printable.contains("secret"));
+        assert!(!payload.payload_printable.contains("abc123"));
+        assert_eq!(
+            sanitize_string(&payload.payload_printable),
+            payload.payload_printable,
+            "sanitized payload must be idempotent under a second pass"
+        );
+        assert!(!payload.truncated);
+        assert!(payload_context_from_printable("").is_none());
+
+        let long = "中".repeat(MAX_PAYLOAD_BYTES);
+        let payload = payload_context_from_printable(&long).expect("long payload");
+        assert!(payload.truncated);
+        assert_eq!(payload.payload_printable.len(), 2046);
+        assert_eq!(payload.payload_printable.chars().count() * 3, 2046);
+        assert!(!payload.payload_printable.contains("]]"));
+
+        let mut context = sample_context();
+        context.payload = payload_context_from_printable(&long);
+        let json = fit_context(&mut context).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["payload"]["truncated"], true);
+        assert!(
+            value["payload"]["payload_printable"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= MAX_PAYLOAD_BYTES
+        );
+    }
+
+    #[test]
+    fn context_without_payload_omits_the_payload_key() {
+        let json = fit_context(&mut sample_context()).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(value.get("payload").is_none(), "{value}");
+    }
+
+    #[test]
+    fn oversize_context_drops_payload_before_tags_and_cve() {
+        let mut context = sample_context();
+        context.payload = payload_context_from_printable(&"p".repeat(MAX_PAYLOAD_BYTES));
+        for _ in 0..MAX_SUPPRESSIONS {
+            context.suppressions.push(ContextSuppression {
+                match_type: "m".repeat(MAX_STRING_CHARS),
+                match_value: "v".repeat(MAX_STRING_CHARS),
+                expires_at: Some("e".repeat(MAX_STRING_CHARS)),
+            });
+        }
+        context.alert.tags = vec!["keep-tag".to_owned()];
+        context.alert.cve = (0..20)
+            .map(|i| format!("CVE-{i}-{}", "c".repeat(MAX_STRING_CHARS - 10)))
+            .collect();
+        let json = fit_context(&mut context).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(json.len() <= MAX_CONTEXT_BYTES);
+        assert!(
+            value.get("payload").is_none(),
+            "payload must be dropped before suppressions/tags/cve"
+        );
+        assert_eq!(value["alert"]["tags"], serde_json::json!(["keep-tag"]));
+        assert_eq!(value["alert"]["cve"].as_array().unwrap().len(), 20);
+        assert!(
+            !value["suppressions"].as_array().unwrap().is_empty(),
+            "some suppressions should survive after dropping the payload"
+        );
     }
 
     #[test]

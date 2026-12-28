@@ -205,6 +205,11 @@ pub struct AlertItem {
     pub criticality: String,
     /// PCAP reference; empty when no capture was extracted.
     pub pcap_ref: String,
+    /// Flow byte/packet summary. Only present on alert detail responses, and
+    /// omitted when neither `alerts.raw`'s `flow` object nor the `flows`
+    /// table has a record for this alert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_summary: Option<FlowSummary>,
     /// True when this alert's linked flow (`same sensor_id` and `flow_id`) was
     /// `established` or `closed` and at least one end matches an asset, and the
     /// alert's current triage state is not `false_positive`. Persisted in
@@ -227,6 +232,42 @@ pub struct AlertItem {
     /// itself. Only present on alert list items.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alert_count: Option<u64>,
+}
+
+/// Bidirectional traffic counters and endpoints for one alert's flow.
+///
+/// `toserver`/`toclient` are relative to the flow's first packet: `toserver`
+/// is the flow initiator (the `flow` object's source) and `toclient` is the
+/// responder. The alert's own top-level `src_ip`/`dest_ip` can be reversed
+/// for alerts triggered by a response packet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct FlowSummary {
+    /// Bytes sent by the flow initiator.
+    pub bytes_toserver: u64,
+    /// Bytes sent by the flow responder.
+    pub bytes_toclient: u64,
+    /// Packets sent by the flow initiator.
+    pub packets_toserver: u64,
+    /// Packets sent by the flow responder.
+    pub packets_toclient: u64,
+    /// Flow state when the source carries one (`new`, `established`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_state: Option<String>,
+    /// Flow start time, UTC RFC 3339, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_start: Option<String>,
+    /// Flow end time, UTC RFC 3339, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_end: Option<String>,
+    /// Flow initiator address (flow's first packet source).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_ip: Option<String>,
+    /// Flow responder address (flow's first packet destination).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dest_ip: Option<String>,
+    /// `alert_flow` when read from `alerts.raw`'s top-level `flow` object,
+    /// `flow_record` when read from the `flows` table fallback.
+    pub source: String,
 }
 
 /// `GET /api/v1/alerts` response.
@@ -281,6 +322,87 @@ pub struct TimelineEntry {
     /// Capture reference when the row carries one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pcap_ref: Option<String>,
+    /// Suricata signature text, only for `kind = alert`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Chinese signature label, only for `kind = alert` when mapped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_zh: Option<String>,
+    /// Suricata category, only for `kind = alert`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Suricata action, only for `kind = alert`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Transport protocol, only for `kind = alert`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
+    /// Application protocol, only for `kind = alert`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_proto: Option<String>,
+    /// Flow state, only for `kind = flow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_state: Option<String>,
+    /// Bytes sent by the flow initiator, only for `kind = flow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_toserver: Option<u64>,
+    /// Bytes sent by the flow responder, only for `kind = flow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_toclient: Option<u64>,
+    /// Packets sent by the flow initiator, only for `kind = flow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packets_toserver: Option<u64>,
+    /// Packets sent by the flow responder, only for `kind = flow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packets_toclient: Option<u64>,
+    /// Flow start time, only for `kind = flow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_start: Option<String>,
+    /// Flow end time, only for `kind = flow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_end: Option<String>,
+    /// DNS query name, only for `kind = dns`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// DNS record type, only for `kind = dns`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_type: Option<String>,
+    /// DNS response code, only for `kind = dns`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rcode: Option<String>,
+    /// DNS answers, only for `kind = dns`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<String>>,
+    /// HTTP method, only for `kind = http`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// HTTP hostname, only for `kind = http`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// HTTP URI with credentials redacted, only for `kind = http`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// HTTP status code, only for `kind = http`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// HTTP request body length, only for `kind = http`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_body_len: Option<u64>,
+    /// HTTP response body length, only for `kind = http`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_body_len: Option<u64>,
+    /// TLS SNI, only for `kind = tls`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    /// TLS version, only for `kind = tls`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_version: Option<String>,
+    /// JA3 client fingerprint, only for `kind = tls`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ja3: Option<String>,
+    /// JA4 fingerprint, only for `kind = tls`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
 }
 
 /// `GET /api/v1/alerts/{alert_id}/timeline` response.
@@ -300,7 +422,8 @@ pub struct AlertTimelineResponse {
     pub window_seconds: u32,
     /// Events, oldest first.
     pub items: Vec<TimelineEntry>,
-    /// Whether any event table reached the row limit and was cut short.
+    /// Whether any event table reached the row limit and dropped older
+    /// records (the newest 200 rows per table are kept).
     pub truncated: bool,
 }
 
@@ -367,6 +490,24 @@ pub struct AlertRawResponse {
     /// Sanitized `alerts.raw` JSON; empty when the row has no raw data or the
     /// stored value is not valid JSON.
     pub raw: String,
+}
+
+/// Payload of the packet that triggered one alert.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AlertPayloadResponse {
+    /// Alert id as a decimal string.
+    pub alert_id: String,
+    /// Whether the raw EVE row carried any payload field.
+    pub has_payload: bool,
+    /// Sanitized lossy printable payload view; absent when there is no payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_printable: Option<String>,
+    /// Base64 payload as Suricata emitted it; never decoded or redacted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+    /// Emitted payload length in bytes (capped by Suricata's payload buffer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_length: Option<u64>,
 }
 
 /// One 5-minute bucket of alert counts.
@@ -533,6 +674,7 @@ impl AlertRow {
             asset_group: self.asset_group,
             criticality: self.criticality,
             pcap_ref: self.pcap_ref,
+            flow_summary: None,
             host_compromised: false,
             triage_status: None,
             assignee_id: None,
@@ -1957,16 +2099,30 @@ pub async fn get_alert(
     let from = parse_time(&params, "from")?;
     let to = parse_time(&params, "to")?;
     validate_range(from, to)?;
-    let row = fetch_alert(&state, alert_id, sensor_id.as_deref(), from, to)
-        .await?
-        .ok_or_else(|| {
-            ApiError::not_found(format!(
-                "alert {alert_id} was not found in the requested window"
-            ))
-        })?;
-    let mut item = row.into_item(&state.labels);
-    attach_triage_to_items(&state, std::slice::from_mut(&mut item)).await?;
-    super::compromise::attach_compromise_to_items(&state, std::slice::from_mut(&mut item)).await?;
+    let budget = super::query_timeout(&state);
+    let item = tokio::time::timeout(budget, async {
+        let row = fetch_alert(&state, alert_id, sensor_id.as_deref(), from, to)
+            .await?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "alert {alert_id} was not found in the requested window"
+                ))
+            })?;
+        let flow_summary = resolve_flow_summary(&state, &row).await;
+        let mut item = row.into_item(&state.labels);
+        item.flow_summary = flow_summary;
+        attach_triage_to_items(&state, std::slice::from_mut(&mut item)).await?;
+        super::compromise::attach_compromise_to_items(&state, std::slice::from_mut(&mut item))
+            .await?;
+        Ok::<_, ApiError>(item)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::unavailable(format!(
+            "alert query timed out after {} ms",
+            budget.as_millis()
+        ))
+    })??;
     Ok(Json(item))
 }
 
@@ -3189,9 +3345,295 @@ pub async fn get_alert_raw(
     }))
 }
 
+/// Payload of the packet that triggered one alert.
+///
+/// Read-only endpoint (same auth/read permission as `/raw`): viewer, analyst,
+/// admin and read-scoped tokens may read it. Successful reads write an
+/// `alert.payload` audit row.
+#[utoipa::path(
+    get,
+    path = "/api/v1/alerts/{alert_id}/payload",
+    tag = "alerts",
+    params(
+        ("alert_id" = String, Path, description = "Suricata alert id as a decimal string (full u64)"),
+        ("sensor_id" = Option<String>, Query, description = "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`"),
+        ("from" = Option<String>, Query, description = "Lower bound on the base alert `ts`, RFC 3339"),
+        ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339")
+    ),
+    responses(
+        (status = 200, description = "Triggering packet payload, or has_payload=false for legacy/behavior alerts", body = AlertPayloadResponse),
+        (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
+        (status = 401, description = "Authentication required", body = super::ErrorResponse),
+        (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
+        (status = 404, description = "No alert matches", body = super::ErrorResponse),
+        (status = 503, description = "ClickHouse is unavailable or too slow", body = super::ErrorResponse),
+        (status = 500, description = "ClickHouse query failed", body = super::ErrorResponse)
+    ),
+    security(("session_cookie" = []), ("bearer_token" = []))
+)]
+pub async fn get_alert_payload(
+    State(state): State<AppState>,
+    path: Result<Path<u64>, PathRejection>,
+    Query(params): Query<HashMap<String, String>>,
+    Extension(principal): Extension<Principal>,
+    Extension(ip): Extension<ClientIp>,
+) -> Result<Json<AlertPayloadResponse>, ApiError> {
+    let Path(alert_id) = path.map_err(|rejection| path_error("alert_id", rejection))?;
+    let sensor_id = parse_text(&params, "sensor_id")?;
+    let from_param = parse_time(&params, "from")?;
+    let to_param = parse_time(&params, "to")?;
+    validate_range(from_param, to_param)?;
+    let budget = super::query_timeout(&state);
+    let alert_id_text = alert_id.to_string();
+
+    let payload = tokio::time::timeout(budget, async {
+        let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
+        let raw = fetch_alert_raw(&state, &base).await?;
+        let mut payload = extract_alert_payload(&raw);
+        payload.sanitize_printable();
+        Ok::<_, ApiError>(payload)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::unavailable(format!(
+            "alert payload query timed out after {} ms",
+            budget.as_millis()
+        ))
+    })??;
+
+    super::audit(
+        &state,
+        &principal,
+        &ip,
+        "alert.payload",
+        "alert",
+        Some(&alert_id_text),
+    )
+    .await;
+
+    let has_payload = payload.has_payload();
+    Ok(Json(AlertPayloadResponse {
+        alert_id: alert_id_text,
+        has_payload,
+        payload_printable: has_payload.then_some(payload.payload_printable).flatten(),
+        payload: has_payload.then_some(payload.payload).flatten(),
+        payload_length: has_payload.then_some(payload.payload_length).flatten(),
+    }))
+}
+
 /// Safe ASCII download filename for an alert export (digits only).
 fn export_filename(alert_id: u64) -> String {
     format!("alert-{alert_id}.json")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AlertPayload {
+    pub(crate) payload_printable: Option<String>,
+    pub(crate) payload: Option<String>,
+    pub(crate) payload_length: Option<u64>,
+}
+
+impl AlertPayload {
+    pub(crate) fn has_payload(&self) -> bool {
+        self.payload_printable.is_some() || self.payload.is_some() || self.payload_length.is_some()
+    }
+
+    /// Sanitize `payload_printable` with the shared raw-EVE string cleaner.
+    ///
+    /// Callers invoke this exactly once on the raw extracted value; the
+    /// Base64 `payload` is left undecoded and unredacted.
+    pub(crate) fn sanitize_printable(&mut self) {
+        if let Some(text) = &mut self.payload_printable {
+            *text = sanitize_string(text);
+        }
+    }
+}
+
+/// Extract the top-level payload fields Suricata 8 writes on alert records.
+///
+/// Unparseable raw data, old alerts and behavior/anomaly JSON objects without
+/// payload fields yield an empty [`AlertPayload`] (`has_payload = false`).
+/// The returned strings are raw; call [`AlertPayload::sanitize_printable`] once
+/// before exposing `payload_printable` (AI context does the sanitization in
+/// its payload context builder).
+pub(crate) fn extract_alert_payload(raw: &str) -> AlertPayload {
+    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(raw) else {
+        return AlertPayload::default();
+    };
+    AlertPayload {
+        payload_printable: object
+            .get("payload_printable")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        payload: object
+            .get("payload")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        payload_length: object
+            .get("payload_length")
+            .and_then(serde_json::Value::as_u64),
+    }
+}
+
+/// Flow summary for one alert: raw `flow` object first, then the `flows` table
+/// within ±1 hour of the alert time.
+async fn resolve_flow_summary(state: &AppState, base: &AlertRow) -> Option<FlowSummary> {
+    if !has_flow_id(base.flow_id) {
+        return None;
+    }
+    match fetch_alert_raw(state, base).await {
+        Ok(raw) => {
+            if let Some(summary) = parse_alert_flow_summary(&raw) {
+                return Some(summary);
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "sentinel::api",
+                error = ?err,
+                "failed to read raw alert row for flow summary; falling back to flows table"
+            );
+        }
+    }
+    match fetch_flow_record_summary(state, base).await {
+        Ok(summary) => summary,
+        Err(err) => {
+            tracing::warn!(
+                target: "sentinel::api",
+                error = ?err,
+                "failed to query flow summary from flows table"
+            );
+            None
+        }
+    }
+}
+
+fn normalize_eve_time(value: &str) -> String {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return rfc3339(timestamp.with_timezone(&Utc));
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+        if let Ok(timestamp) = DateTime::parse_from_str(value, format) {
+            return rfc3339(timestamp.with_timezone(&Utc));
+        }
+    }
+    value.to_owned()
+}
+
+/// Read the `flow` object from an EVE alert raw line.
+///
+/// Suricata 8 alert `flow` objects carry `pkts_toserver`/`pkts_toclient`,
+/// `bytes_toserver`/`bytes_toclient`, `start` and the flow endpoints
+/// (`src_ip`/`dest_ip`), but no `state`/`end` in the observed output.
+fn parse_alert_flow_summary(raw: &str) -> Option<FlowSummary> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let flow = value.get("flow")?.as_object()?;
+    let bytes_toserver = flow
+        .get("bytes_toserver")
+        .and_then(serde_json::Value::as_u64);
+    let bytes_toclient = flow
+        .get("bytes_toclient")
+        .and_then(serde_json::Value::as_u64);
+    let packets_toserver = flow
+        .get("pkts_toserver")
+        .and_then(serde_json::Value::as_u64);
+    let packets_toclient = flow
+        .get("pkts_toclient")
+        .and_then(serde_json::Value::as_u64);
+    if bytes_toserver.is_none()
+        && bytes_toclient.is_none()
+        && packets_toserver.is_none()
+        && packets_toclient.is_none()
+    {
+        return None;
+    }
+    let endpoint = |key: &str| {
+        flow.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(display_ip)
+    };
+    let state = flow
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let flow_start = flow
+        .get("start")
+        .and_then(serde_json::Value::as_str)
+        .map(normalize_eve_time);
+    let flow_end = flow
+        .get("end")
+        .and_then(serde_json::Value::as_str)
+        .map(normalize_eve_time);
+    Some(FlowSummary {
+        bytes_toserver: bytes_toserver.unwrap_or(0),
+        bytes_toclient: bytes_toclient.unwrap_or(0),
+        packets_toserver: packets_toserver.unwrap_or(0),
+        packets_toclient: packets_toclient.unwrap_or(0),
+        flow_state: state,
+        flow_start,
+        flow_end,
+        src_ip: endpoint("src_ip"),
+        dest_ip: endpoint("dest_ip"),
+        source: "alert_flow".to_owned(),
+    })
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct FlowRecordSummaryRow {
+    flow_state: String,
+    bytes_toserver: u64,
+    bytes_toclient: u64,
+    packets_toserver: u64,
+    packets_toclient: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    flow_start: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    flow_end: DateTime<Utc>,
+    src_ip: String,
+    dest_ip: String,
+}
+
+async fn fetch_flow_record_summary(
+    state: &AppState,
+    base: &AlertRow,
+) -> Result<Option<FlowSummary>, ApiError> {
+    let from = base.ts - ChronoDuration::hours(1);
+    let to = base.ts + ChronoDuration::hours(1);
+    let sql = "SELECT flow_state, bytes_toserver, bytes_toclient, packets_toserver, \
+               packets_toclient, flow_start, flow_end, toString(src_ip) AS src_ip, \
+               toString(dest_ip) AS dest_ip FROM flows \
+               WHERE sensor_id = ? AND flow_id = ? \
+               AND ts BETWEEN fromUnixTimestamp64Micro(?, 'UTC') \
+               AND fromUnixTimestamp64Micro(?, 'UTC') \
+               ORDER BY ts DESC LIMIT 1";
+    let binds = vec![
+        Bind::Text(base.sensor_id.clone()),
+        Bind::U64(base.flow_id),
+        Bind::Micros(from.timestamp_micros()),
+        Bind::Micros(to.timestamp_micros()),
+    ];
+    let query = bind_all(state.store.client().query(sql), binds);
+    let rows = timed(
+        state,
+        "failed to query flow summary from flows table",
+        async move { query.fetch_all::<FlowRecordSummaryRow>().await },
+    )
+    .await?;
+    Ok(rows.into_iter().next().map(|row| FlowSummary {
+        bytes_toserver: row.bytes_toserver,
+        bytes_toclient: row.bytes_toclient,
+        packets_toserver: row.packets_toserver,
+        packets_toclient: row.packets_toclient,
+        flow_state: (!row.flow_state.is_empty()).then_some(row.flow_state),
+        flow_start: Some(rfc3339(row.flow_start)),
+        flow_end: Some(rfc3339(row.flow_end)),
+        src_ip: Some(display_ip(&row.src_ip)),
+        dest_ip: Some(display_ip(&row.dest_ip)),
+        source: "flow_record".to_owned(),
+    }))
 }
 
 pub(crate) async fn fetch_alert_raw(state: &AppState, base: &AlertRow) -> Result<String, ApiError> {
@@ -3390,6 +3832,42 @@ fn strip_uri_userinfo(input: &str) -> String {
     out
 }
 
+/// If `chars[start..]` begins with an already-redacted token followed by end,
+/// whitespace or a value delimiter, return the char index just past it. This
+/// keeps repeated sanitization stable without hiding a longer secret that
+/// happens to start with `[REDACTED]`.
+fn redacted_token_end(chars: &[char], start: usize) -> Option<usize> {
+    let end = start + REDACTED.len();
+    if chars.len() < end {
+        return None;
+    }
+    if !chars[start..end].iter().copied().eq(REDACTED.chars()) {
+        return None;
+    }
+    if end == chars.len() {
+        return Some(end);
+    }
+    matches!(
+        chars[end],
+        '\r' | '\n'
+            | ' '
+            | '\t'
+            | '&'
+            | '#'
+            | '?'
+            | '"'
+            | '\''
+            | '<'
+            | '>'
+            | ')'
+            | ']'
+            | '}'
+            | ','
+            | ';'
+    )
+    .then_some(end)
+}
+
 /// Redact `key=value` style assignments anywhere in a string: query strings,
 /// fragments, relative paths, multiple URLs and payload snippets. Keys are
 /// matched by normalized tokens so `design=`/`assign=` stay intact.
@@ -3417,6 +3895,14 @@ fn sanitize_assignments(input: &str) -> String {
                     value_start += 1;
                 }
                 if key_is_sensitive(&key) {
+                    // Keep an already-redacted value stable: re-sanitizing
+                    // `token=[REDACTED]` must not append a stray `]` or eat
+                    // the rest of the line.
+                    if let Some(end) = redacted_token_end(&chars, value_start) {
+                        out.push_str(REDACTED);
+                        i = end;
+                        continue;
+                    }
                     let mut value_end = value_start;
                     if value_start < chars.len() && matches!(chars[value_start], '"' | '\'') {
                         let quote = chars[value_start];
@@ -3480,6 +3966,10 @@ fn consume_header_value(chars: &[char], start: usize, out: &mut String, sensitiv
             out.push(chars[value_start]);
         }
         value_start += 1;
+    }
+    if sensitive && let Some(end) = redacted_token_end(chars, value_start) {
+        out.push_str(REDACTED);
+        return end;
     }
     let quoted = value_start < chars.len() && matches!(chars[value_start], '"' | '\'');
     let mut value_end = value_start;
@@ -3590,7 +4080,7 @@ fn sanitize_headers(input: &str) -> String {
 /// sensitive `key=value` parameters (query/fragment/relative paths/multiple
 /// URLs) and sensitive header-like lines. This is best-effort redaction for
 /// structured text, not decryption or decoding of opaque payloads.
-fn sanitize_string(input: &str) -> String {
+pub(crate) fn sanitize_string(input: &str) -> String {
     let stripped = strip_uri_userinfo(input);
     let assignments = sanitize_assignments(&stripped);
     sanitize_headers(&assignments)
@@ -3731,7 +4221,11 @@ struct TimelineAlertRow {
     flow_id: u64,
     signature_id: u32,
     signature: String,
+    category: String,
     severity: u8,
+    action: String,
+    proto: String,
+    app_proto: String,
     pcap_ref: String,
 }
 
@@ -3743,6 +4237,13 @@ struct TimelineFlowRow {
     flow_state: String,
     bytes_toserver: u64,
     bytes_toclient: u64,
+    packets_toserver: u64,
+    packets_toclient: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    flow_start: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    flow_end: DateTime<Utc>,
+    pcap_ref: String,
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
@@ -3753,6 +4254,8 @@ struct TimelineDnsRow {
     query: String,
     query_type: String,
     rcode: String,
+    answers: Vec<String>,
+    pcap_ref: String,
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
@@ -3762,6 +4265,9 @@ struct TimelineTlsRow {
     flow_id: u64,
     sni: String,
     tls_version: String,
+    ja3: String,
+    ja4: String,
+    pcap_ref: String,
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
@@ -3773,6 +4279,9 @@ struct TimelineHttpRow {
     hostname: String,
     uri: String,
     status: u16,
+    request_body_len: u64,
+    response_body_len: u64,
+    pcap_ref: String,
 }
 
 /// Whether an alert carries a real flow id. `0` is the placeholder used by
@@ -3817,6 +4326,10 @@ fn has_related_five_tuple(base: &AlertRow) -> bool {
 }
 
 /// Read the five event tables for one `(sensor, flow, window)`.
+///
+/// Each table keeps the newest [`TIMELINE_TABLE_LIMIT`] rows
+/// (`ORDER BY ts DESC LIMIT ?`), so `truncated` means older rows were
+/// dropped; the merged list is sorted oldest first by the caller.
 async fn query_timeline_rows(
     state: &AppState,
     sensor_id: &str,
@@ -3842,24 +4355,27 @@ async fn query_timeline_rows(
     };
 
     let alerts = bind(format!(
-        "SELECT ts, alert_id, flow_id, signature_id, signature, severity, pcap_ref FROM alerts \
-         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+        "SELECT ts, alert_id, flow_id, signature_id, signature, category, severity, \
+         action, proto, app_proto, pcap_ref FROM alerts \
+         WHERE {WINDOW} ORDER BY ts DESC LIMIT ?"
     ));
     let flows = bind(format!(
-        "SELECT ts, flow_id, flow_state, bytes_toserver, bytes_toclient FROM flows \
-         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+        "SELECT ts, flow_id, flow_state, bytes_toserver, bytes_toclient, \
+         packets_toserver, packets_toclient, flow_start, flow_end, pcap_ref FROM flows \
+         WHERE {WINDOW} ORDER BY ts DESC LIMIT ?"
     ));
     let dns = bind(format!(
-        "SELECT ts, flow_id, query, query_type, rcode FROM dns \
-         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+        "SELECT ts, flow_id, query, query_type, rcode, answers, pcap_ref FROM dns \
+         WHERE {WINDOW} ORDER BY ts DESC LIMIT ?"
     ));
     let tls = bind(format!(
-        "SELECT ts, flow_id, sni, tls_version FROM tls \
-         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+        "SELECT ts, flow_id, sni, tls_version, ja3, ja4, pcap_ref FROM tls \
+         WHERE {WINDOW} ORDER BY ts DESC LIMIT ?"
     ));
     let http = bind(format!(
-        "SELECT ts, flow_id, method, hostname, uri, status FROM http \
-         WHERE {WINDOW} ORDER BY ts ASC LIMIT ?"
+        "SELECT ts, flow_id, method, hostname, uri, status, \
+         request_body_len, response_body_len, pcap_ref FROM http \
+         WHERE {WINDOW} ORDER BY ts DESC LIMIT ?"
     ));
 
     let (alerts, flows, dns, tls, http) = tokio::join!(
@@ -3889,54 +4405,74 @@ async fn query_timeline_rows(
     let mut entries = Vec::new();
     truncated |= alerts.len() as u32 == TIMELINE_TABLE_LIMIT;
     for row in alerts {
-        entries.push(TimelineEntry {
-            ts: rfc3339(row.ts),
-            kind: "alert".to_owned(),
-            flow_id: row.flow_id,
-            summary: timeline_alert_summary(&state.labels, row.signature_id, &row.signature),
-            alert_id: Some(row.alert_id),
-            severity: Some(row.severity),
-            pcap_ref: (!row.pcap_ref.is_empty()).then_some(row.pcap_ref),
-        });
+        let signature_zh = state.labels.signature_zh(row.signature_id, &row.signature);
+        let mut entry = empty_timeline_entry(
+            rfc3339(row.ts),
+            "alert",
+            row.flow_id,
+            timeline_alert_summary(&state.labels, row.signature_id, &row.signature),
+        );
+        entry.alert_id = Some(row.alert_id);
+        entry.severity = Some(row.severity);
+        entry.pcap_ref = (!row.pcap_ref.is_empty()).then_some(row.pcap_ref);
+        entry.signature = Some(row.signature);
+        entry.signature_zh = signature_zh;
+        entry.category = non_empty(row.category);
+        entry.action = non_empty(row.action);
+        entry.proto = non_empty(row.proto);
+        entry.app_proto = non_empty(row.app_proto);
+        entries.push(entry);
     }
 
     truncated |= flows.len() as u32 == TIMELINE_TABLE_LIMIT;
     for row in flows {
-        entries.push(TimelineEntry {
-            ts: rfc3339(row.ts),
-            kind: "flow".to_owned(),
-            flow_id: row.flow_id,
-            summary: timeline_flow_summary(&row.flow_state, row.bytes_toserver, row.bytes_toclient),
-            alert_id: None,
-            severity: None,
-            pcap_ref: None,
-        });
+        let mut entry = empty_timeline_entry(
+            rfc3339(row.ts),
+            "flow",
+            row.flow_id,
+            timeline_flow_summary(&row.flow_state, row.bytes_toserver, row.bytes_toclient),
+        );
+        entry.pcap_ref = (!row.pcap_ref.is_empty()).then_some(row.pcap_ref);
+        entry.flow_state = non_empty(row.flow_state);
+        entry.bytes_toserver = Some(row.bytes_toserver);
+        entry.bytes_toclient = Some(row.bytes_toclient);
+        entry.packets_toserver = Some(row.packets_toserver);
+        entry.packets_toclient = Some(row.packets_toclient);
+        entry.flow_start = Some(rfc3339(row.flow_start));
+        entry.flow_end = Some(rfc3339(row.flow_end));
+        entries.push(entry);
     }
 
     truncated |= dns.len() as u32 == TIMELINE_TABLE_LIMIT;
     for row in dns {
-        entries.push(TimelineEntry {
-            ts: rfc3339(row.ts),
-            kind: "dns".to_owned(),
-            flow_id: row.flow_id,
-            summary: timeline_dns_summary(&row.query, &row.query_type, &row.rcode),
-            alert_id: None,
-            severity: None,
-            pcap_ref: None,
-        });
+        let mut entry = empty_timeline_entry(
+            rfc3339(row.ts),
+            "dns",
+            row.flow_id,
+            timeline_dns_summary(&row.query, &row.query_type, &row.rcode),
+        );
+        entry.pcap_ref = (!row.pcap_ref.is_empty()).then_some(row.pcap_ref);
+        entry.query = Some(row.query);
+        entry.query_type = Some(row.query_type);
+        entry.rcode = Some(row.rcode);
+        entry.answers = Some(row.answers);
+        entries.push(entry);
     }
 
     truncated |= tls.len() as u32 == TIMELINE_TABLE_LIMIT;
     for row in tls {
-        entries.push(TimelineEntry {
-            ts: rfc3339(row.ts),
-            kind: "tls".to_owned(),
-            flow_id: row.flow_id,
-            summary: timeline_tls_summary(&row.sni, &row.tls_version),
-            alert_id: None,
-            severity: None,
-            pcap_ref: None,
-        });
+        let mut entry = empty_timeline_entry(
+            rfc3339(row.ts),
+            "tls",
+            row.flow_id,
+            timeline_tls_summary(&row.sni, &row.tls_version),
+        );
+        entry.pcap_ref = (!row.pcap_ref.is_empty()).then_some(row.pcap_ref);
+        entry.sni = Some(row.sni);
+        entry.tls_version = Some(row.tls_version);
+        entry.ja3 = Some(row.ja3);
+        entry.ja4 = Some(row.ja4);
+        entries.push(entry);
     }
 
     truncated |= http.len() as u32 == TIMELINE_TABLE_LIMIT;
@@ -3944,18 +4480,70 @@ async fn query_timeline_rows(
         // Timeline summaries are also embedded in export reports;
         // `timeline_http_summary` applies the same URI redaction to the HTTP
         // target (hostname + uri).
-        entries.push(TimelineEntry {
-            ts: rfc3339(row.ts),
-            kind: "http".to_owned(),
-            flow_id: row.flow_id,
-            summary: timeline_http_summary(&row.method, &row.hostname, &row.uri, row.status),
-            alert_id: None,
-            severity: None,
-            pcap_ref: None,
-        });
+        let mut entry = empty_timeline_entry(
+            rfc3339(row.ts),
+            "http",
+            row.flow_id,
+            timeline_http_summary(&row.method, &row.hostname, &row.uri, row.status),
+        );
+        entry.pcap_ref = (!row.pcap_ref.is_empty()).then_some(row.pcap_ref);
+        entry.method = Some(row.method);
+        entry.hostname = Some(row.hostname);
+        entry.uri = Some(sanitize_string(&row.uri));
+        entry.status = Some(row.status);
+        entry.request_body_len = Some(row.request_body_len);
+        entry.response_body_len = Some(row.response_body_len);
+        entries.push(entry);
     }
 
     Ok((entries, truncated))
+}
+
+/// Treat an empty ClickHouse string column as absent in optional timeline
+/// structured fields.
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// A timeline entry with only the common fields set; callers fill the
+/// kind-specific fields.
+fn empty_timeline_entry(ts: String, kind: &str, flow_id: u64, summary: String) -> TimelineEntry {
+    TimelineEntry {
+        ts,
+        kind: kind.to_owned(),
+        flow_id,
+        summary,
+        alert_id: None,
+        severity: None,
+        pcap_ref: None,
+        signature: None,
+        signature_zh: None,
+        category: None,
+        action: None,
+        proto: None,
+        app_proto: None,
+        flow_state: None,
+        bytes_toserver: None,
+        bytes_toclient: None,
+        packets_toserver: None,
+        packets_toclient: None,
+        flow_start: None,
+        flow_end: None,
+        query: None,
+        query_type: None,
+        rcode: None,
+        answers: None,
+        method: None,
+        hostname: None,
+        uri: None,
+        status: None,
+        request_body_len: None,
+        response_body_len: None,
+        sni: None,
+        tls_version: None,
+        ja3: None,
+        ja4: None,
+    }
 }
 
 /// Chinese timeline summary for an alert, using the mapped label when present
@@ -4552,6 +5140,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn alert_payload_extraction_handles_payload_legacy_and_invalid_raw() {
+        let raw = serde_json::json!({
+            "event_type": "alert",
+            "payload": "R0VUIC8=",
+            "payload_length": 5,
+            "payload_printable": "GET /x?token=secret HTTP/1.1\r\nAuthorization: Bearer hdr\r\n"
+        })
+        .to_string();
+        let mut payload = extract_alert_payload(&raw);
+        assert!(payload.has_payload());
+        assert_eq!(payload.payload.as_deref(), Some("R0VUIC8="));
+        assert_eq!(payload.payload_length, Some(5));
+        assert_eq!(
+            payload.payload_printable.as_deref(),
+            Some("GET /x?token=secret HTTP/1.1\r\nAuthorization: Bearer hdr\r\n")
+        );
+        payload.sanitize_printable();
+        let printable = payload.payload_printable.unwrap();
+        assert_eq!(
+            printable,
+            "GET /x?token=[REDACTED] HTTP/1.1\r\nAuthorization: [REDACTED]\r\n"
+        );
+        assert!(!printable.contains("]]"), "{printable}");
+        assert!(!printable.contains("secret"));
+        assert!(!printable.contains("hdr"));
+        assert_eq!(sanitize_string(&printable), printable);
+
+        let legacy = extract_alert_payload(r#"{"event_type":"alert","alert":{}}"#);
+        assert!(!legacy.has_payload());
+        assert!(legacy.payload_printable.is_none());
+        assert!(legacy.payload.is_none());
+        assert!(legacy.payload_length.is_none());
+
+        // Behavior/anomaly raw rows and invalid JSON are not EVE alerts with
+        // top-level payload fields.
+        let behavior =
+            extract_alert_payload(r#"{"event_type":"behavior","behavior":{"model":"beacon"}}"#);
+        assert!(!behavior.has_payload());
+        let invalid = extract_alert_payload("not json");
+        assert!(!invalid.has_payload());
+        assert!(!extract_alert_payload("").has_payload());
+    }
+
+    #[test]
+    fn alert_flow_summary_uses_raw_flow_object_and_leaves_missing_fields_none() {
+        let raw = r#"{"event_type":"alert","flow":{"pkts_toserver":6,"pkts_toclient":4,"bytes_toserver":600,"bytes_toclient":400,"start":"2026-01-12T08:15:28.000000+0000","src_ip":"10.0.0.1","dest_ip":"10.0.0.2","src_port":12345,"dest_port":443}}"#;
+        let summary = parse_alert_flow_summary(raw).expect("raw flow summary");
+        assert_eq!(summary.bytes_toserver, 600);
+        assert_eq!(summary.bytes_toclient, 400);
+        assert_eq!(summary.packets_toserver, 6);
+        assert_eq!(summary.packets_toclient, 4);
+        assert_eq!(
+            summary.flow_start.as_deref(),
+            Some("2026-01-12T08:15:28.000000Z")
+        );
+        assert!(summary.flow_end.is_none());
+        assert!(summary.flow_state.is_none());
+        assert_eq!(summary.src_ip.as_deref(), Some("10.0.0.1"));
+        assert_eq!(summary.dest_ip.as_deref(), Some("10.0.0.2"));
+        assert_eq!(summary.source, "alert_flow");
+
+        let with_state = r#"{"flow":{"pkts_toserver":1,"bytes_toserver":60,"state":"established","end":"2026-01-12T08:16:00.000000+0000"}}"#;
+        let summary = parse_alert_flow_summary(with_state).expect("state/end");
+        assert_eq!(summary.flow_state.as_deref(), Some("established"));
+        assert_eq!(
+            summary.flow_end.as_deref(),
+            Some("2026-01-12T08:16:00.000000Z")
+        );
+        assert_eq!(summary.bytes_toclient, 0);
+        assert!(summary.src_ip.is_none());
+
+        assert!(parse_alert_flow_summary(r#"{"event_type":"alert"}"#).is_none());
+        assert!(parse_alert_flow_summary(r#"{"flow":{"src_ip":"10.0.0.1"}}"#).is_none());
+        assert!(parse_alert_flow_summary("not json").is_none());
+    }
+
     #[tokio::test]
     async fn seeded_signature_and_category_labels_fill_alert_items_and_timeline() {
         let store = crate::store::SqliteStore::connect_in_memory()
@@ -4627,15 +5292,14 @@ mod tests {
 
     #[test]
     fn timeline_flow_ids_serialize_as_decimal_strings() {
-        let entry = TimelineEntry {
-            ts: "2026-12-16T03:04:05.123456Z".to_owned(),
-            kind: "alert".to_owned(),
-            flow_id: 9_223_372_036_854_775_807,
-            summary: "alert: sig".to_owned(),
-            alert_id: Some(18_446_744_073_709_551_615),
-            severity: Some(1),
-            pcap_ref: None,
-        };
+        let mut entry = empty_timeline_entry(
+            "2026-12-16T03:04:05.123456Z".to_owned(),
+            "alert",
+            9_223_372_036_854_775_807,
+            "alert: sig".to_owned(),
+        );
+        entry.alert_id = Some(18_446_744_073_709_551_615);
+        entry.severity = Some(1);
         let response = AlertTimelineResponse {
             alert_id: 18_446_744_073_709_551_615,
             sensor_id: "sensor-a".to_owned(),
@@ -5106,6 +5770,34 @@ mod tests {
             sanitize_string("https://auth.example.com:443/login?token=abc"),
             "https://auth.example.com:443/login?token=[REDACTED]"
         );
+        // Already-redacted values stay stable and do not eat the rest of the
+        // line; `[REDACTED]` must not accumulate trailing `]` characters.
+        let request = "GET /x?token=[REDACTED] HTTP/1.1\r\nAuthorization: [REDACTED]\r\n";
+        assert_eq!(
+            sanitize_string("GET /x?token=secret HTTP/1.1\r\nAuthorization: Bearer hdr\r\n"),
+            request
+        );
+        assert_eq!(sanitize_string(request), request);
+        assert_eq!(
+            sanitize_string("?token=[REDACTED]&next=ok"),
+            "?token=[REDACTED]&next=ok"
+        );
+        assert_eq!(
+            sanitize_string("token=[REDACTED] HTTP/1.1"),
+            "token=[REDACTED] HTTP/1.1"
+        );
+        let session_json = sanitize_string("{\"session\":\"SECRET\"}");
+        assert_eq!(session_json, "{\"session\":[REDACTED]}");
+        assert_eq!(sanitize_string(&session_json), session_json);
+        assert!(!session_json.contains("]]"));
+        assert_eq!(
+            sanitize_string("{\"session\":[REDACTED]} trailing"),
+            "{\"session\":[REDACTED]} trailing"
+        );
+        let header = sanitize_string("Authorization: [REDACTED]\r\nX-Next: keep");
+        assert_eq!(header, "Authorization: [REDACTED]\r\nX-Next: keep");
+        assert_eq!(sanitize_string(&header), header);
+        assert!(!sanitize_string(request).contains("]]"));
         for clean in [
             "session_resumed=true",
             "?design=1&assign=bob",
@@ -5115,6 +5807,20 @@ mod tests {
             "author=alice",
         ] {
             assert_eq!(sanitize_string(clean), clean, "{clean}");
+        }
+        // Every sanitized form is idempotent under a second pass.
+        for original in [
+            "GET /x?token=secret HTTP/1.1\r\nAuthorization: Bearer hdr\r\n",
+            "?token=abc&design=1&assign=2",
+            "?token[]=SECRET&x=1",
+            "//u:p@host.example/a?api-key=k#frag",
+            "password: top-secret",
+            "{\"session\":\"SECRET\"}",
+            "{\"Authorization\": \"Bearer abc\"}",
+        ] {
+            let once = sanitize_string(original);
+            assert_eq!(sanitize_string(&once), once, "{original}");
+            assert!(!once.contains("]]"), "{once}");
         }
     }
 
@@ -5300,6 +6006,7 @@ mod tests {
             asset_group: String::new(),
             criticality: String::new(),
             pcap_ref: String::new(),
+            flow_summary: None,
             host_compromised: false,
             triage_status: Some("acknowledged".to_owned()),
             assignee_id: Some("u-1".to_owned()),
@@ -5339,6 +6046,33 @@ mod tests {
                     alert_id: Some(7),
                     severity: Some(1),
                     pcap_ref: None,
+                    signature: Some("sig".to_owned()),
+                    signature_zh: None,
+                    category: Some("cat".to_owned()),
+                    action: Some("allowed".to_owned()),
+                    proto: Some("TCP".to_owned()),
+                    app_proto: Some("http".to_owned()),
+                    flow_state: None,
+                    bytes_toserver: None,
+                    bytes_toclient: None,
+                    packets_toserver: None,
+                    packets_toclient: None,
+                    flow_start: None,
+                    flow_end: None,
+                    query: None,
+                    query_type: None,
+                    rcode: None,
+                    answers: None,
+                    method: None,
+                    hostname: None,
+                    uri: None,
+                    status: None,
+                    request_body_len: None,
+                    response_body_len: None,
+                    sni: None,
+                    tls_version: None,
+                    ja3: None,
+                    ja4: None,
                 }],
                 truncated: false,
             },

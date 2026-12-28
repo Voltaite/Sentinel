@@ -2010,6 +2010,16 @@ async fn pcap_mode_and_ring_budget_validate_render_and_map_legacy_flags() {
         ),
         "{suricata}"
     );
+    assert!(
+        suricata.contains("              flow: true\n"),
+        "applied Suricata config must enable alert flow metadata: {suricata}"
+    );
+    assert!(
+        suricata.contains(
+            "            payload: yes\n            payload-printable: yes\n            payload-length: yes\n            payload-buffer-size: 4kb\n"
+        ),
+        "applied Suricata config must enable alert payload options: {suricata}"
+    );
     let policy = std::fs::read_to_string(
         test.root
             .path

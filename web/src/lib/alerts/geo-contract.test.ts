@@ -25,23 +25,25 @@ function sliceBetween(source: string, startMarker: string, endMarker: string): s
 	return source.slice(start, end);
 }
 
-const drawerPath = 'src/lib/components/alerts/AlertDrawer.svelte';
-const drawer = readWebFile(drawerPath);
+const detailPath = 'src/lib/components/alerts/AlertDetailTab.svelte';
+const detailTab = readWebFile(detailPath);
+const drawer = readWebFile('src/lib/components/alerts/AlertDrawer.svelte');
 
-describe('AlertDrawer geo section contract', () => {
-	it('uses the shared alert geo formatter and keeps the section between basic info and related alerts', () => {
-		expect(drawer).toContain("import { formatAsn, formatCountryLabel } from '$lib/alerts/geo';");
+describe('AlertDetailTab geo section contract', () => {
+	it('uses the shared alert geo formatter and keeps the section between basic info and extended fields', () => {
+		expect(detailTab).toContain("import { formatAsn, formatCountryLabel } from '$lib/alerts/geo';");
 
-		const summaryIndex = drawer.indexOf('<!-- Summary fields -->');
-		const geoIndex = drawer.indexOf('<!-- Geo -->');
-		const relatedIndex = drawer.indexOf('<!-- Related alerts -->');
+		const summaryIndex = detailTab.indexOf('<!-- Summary fields -->');
+		const geoIndex = detailTab.indexOf('<!-- Geo -->');
+		const extendedIndex = detailTab.indexOf('<!-- Extended fields -->');
 		expect(summaryIndex).toBeGreaterThanOrEqual(0);
 		expect(geoIndex).toBeGreaterThan(summaryIndex);
-		expect(relatedIndex).toBeGreaterThan(geoIndex);
+		expect(extendedIndex).toBeGreaterThan(geoIndex);
+		expect(drawer).toContain('<AlertDetailTab');
 	});
 
 	it('renders an accessible geo section with source/destination IP, country and ASN anchors', () => {
-		const geo = sliceBetween(drawer, '<!-- Geo -->', '<!-- Related alerts -->');
+		const geo = sliceBetween(detailTab, '<!-- Geo -->', '<!-- Extended fields -->');
 		expect(geo).toContain('<section');
 		expect(geo).toContain('data-testid="alert-geo-section"');
 		expect(geo).toContain('aria-labelledby="alert-geo-heading"');
@@ -72,11 +74,11 @@ describe('AlertDrawer geo section contract', () => {
 	});
 
 	it('links source and destination IPs to the passive host profile deep link', () => {
-		expect(drawer).toContain("import { resolve } from '$app/paths';");
-		expect(drawer).toContain("import { passiveHostProfileHref } from '$lib/assets/passive';");
-		expect(drawer).toContain("const assetsPath = resolve('/assets');");
+		expect(detailTab).toContain("import { resolve } from '$app/paths';");
+		expect(detailTab).toContain("import { passiveHostProfileHref } from '$lib/assets/passive';");
+		expect(detailTab).toContain("const assetsPath = resolve('/assets');");
 
-		const geo = sliceBetween(drawer, '<!-- Geo -->', '<!-- Related alerts -->');
+		const geo = sliceBetween(detailTab, '<!-- Geo -->', '<!-- Extended fields -->');
 		expect(geo).toContain('data-testid="alert-src-ip-profile"');
 		expect(geo).toContain('data-testid="alert-dst-ip-profile"');
 		expect(geo).toContain('passiveHostProfileHref(detail.src_ip, 7, assetsPath)');
@@ -86,17 +88,29 @@ describe('AlertDrawer geo section contract', () => {
 		expect(geo).toContain('alert-geo-dst');
 	});
 
-	it('does not duplicate country/ASN rows in the collapsed extended details and keeps its summary', () => {
-		const detailFields = sliceBetween(drawer, 'let detailFields = $derived([', ']);');
+	it('does not duplicate country/ASN rows in the extended details and keeps the extended heading', () => {
+		const detailFields = sliceBetween(detailTab, 'let detailFields = $derived([', ']);');
 		expect(detailFields).not.toContain('源国家');
 		expect(detailFields).not.toContain('目标国家');
 		expect(detailFields).not.toContain('src_country');
 		expect(detailFields).not.toContain('dst_country');
-		expect(drawer).toContain('扩展信息与原始告警记录');
+		expect(detailFields).toContain('规则方向');
+		expect(detailTab).toContain('扩展信息');
+		expect(detailTab).toContain('原始告警记录');
+		expect(detailTab).toContain('原始数据');
+	});
+
+	it('does not repeat the five-tuple in basic info or extended fields', () => {
+		const basic = sliceBetween(detailTab, '<!-- Summary fields -->', '<!-- Geo -->');
+		expect(basic).not.toContain('formatAlertEndpoints');
+		expect(basic).not.toContain('源 → 目的');
+		const detailFields = sliceBetween(detailTab, 'let detailFields = $derived([', ']);');
+		expect(detailFields).not.toContain('src_ip');
+		expect(detailFields).not.toContain('dest_ip');
 	});
 
 	it('uses neutral customer-facing wording without upstream geo data brand names', () => {
-		const geo = sliceBetween(drawer, '<!-- Geo -->', '<!-- Related alerts -->');
+		const geo = sliceBetween(detailTab, '<!-- Geo -->', '<!-- Extended fields -->');
 		expect(geo).not.toMatch(/geoip|maxmind|geolite|db-?ip/i);
 	});
 });

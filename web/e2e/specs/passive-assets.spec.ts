@@ -17,7 +17,7 @@ import {
 	insertTls,
 	type SeedAlert
 } from '../ch';
-import { loginAs, openAlertDrawer, waitForAlertRow } from '../flows';
+import { loginAs, openAlertDrawer, selectAlertDrawerTab, waitForAlertRow } from '../flows';
 import { HIGH_ALERT } from '../seed-data';
 import { readState } from '../state';
 
@@ -548,6 +548,7 @@ test.describe('passive asset discovery', () => {
 		await loginAs(page, base, state.admin.username, state.admin.password);
 		await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 		const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+		await selectAlertDrawerTab(drawer, '详情');
 		const geo = drawer.getByTestId('alert-geo-section');
 		await expect(geo).toBeVisible();
 

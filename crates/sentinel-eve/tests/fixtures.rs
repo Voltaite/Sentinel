@@ -70,12 +70,47 @@ fn alert_fixture_parses_expected_fields() {
     assert_eq!(common.in_iface.as_deref(), Some("dpi0"));
     let expected: DateTime<Utc> = "2026-01-12T08:15:30.123456Z".parse().unwrap();
     assert_eq!(common.timestamp, expected);
-    assert!(first.flow.is_some());
+    let flow = first.flow.as_ref().expect("alert with a flow object");
+    assert_eq!(flow.pkts_toserver, Some(6));
+    assert_eq!(flow.bytes_toclient, Some(840));
+    assert_eq!(flow.src_ip, Some("192.0.2.10".parse::<IpAddr>().unwrap()));
+    assert_eq!(
+        flow.dest_ip,
+        Some("198.51.100.20".parse::<IpAddr>().unwrap())
+    );
+    assert_eq!(flow.src_port, Some(54321));
+    assert_eq!(flow.dest_port, Some(80));
+    assert_eq!(first.direction.as_deref(), Some("to_server"));
+
+    // Suricata 8 alert payload fields are top level on the alert record.
+    let payload = first.payload.as_deref().expect("Base64 payload");
+    assert!(!payload.is_empty());
+    assert_eq!(first.payload_length, Some(200));
+    let printable = first
+        .payload_printable
+        .as_deref()
+        .expect("payload_printable");
+    assert_eq!(printable.len(), 200);
+    assert!(printable.starts_with("POST /api/login HTTP/1.1\r\n"));
+    assert!(printable.contains("${jndi:ldap://"));
+
+    let Event::Alert(second) = &events[1] else {
+        panic!("second alert line is not an alert");
+    };
+    assert_eq!(second.payload_length, Some(33));
+    assert_eq!(
+        second.payload_printable.as_deref(),
+        Some(".4...........miner.pool.test.....")
+    );
 
     let Event::Alert(last) = &events[3] else {
         panic!("fourth alert line did not parse as an alert");
     };
     assert!(last.flow.is_none(), "alert without a flow object");
+    assert!(last.payload.is_none(), "legacy alert without payload");
+    assert!(last.payload_printable.is_none());
+    assert!(last.payload_length.is_none());
+    assert!(last.direction.is_none());
 }
 
 #[test]

@@ -2,6 +2,7 @@ import { expect, test, type Page, type Route } from '@playwright/test';
 
 import {
 	openAlertDrawer,
+	selectAlertDrawerTab,
 	selectSettingsGroup,
 	selectSettingsTab,
 	waitForAlertRow
@@ -440,10 +441,10 @@ test('customer pages hide upstream and open-source component names outside /abou
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	await expectNoLegacyRawAttributes(page, '/alerts drawer');
 	await expectNoUpstreamNames(page, '/alerts drawer', HIGH_ALERT.signatureZh);
-	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
+	await selectAlertDrawerTab(drawer, '详情');
 	const pcapStatus = drawer
 		.locator('dd')
-		.filter({ hasText: '已生成，可在下方抓包取证中下载' })
+		.filter({ hasText: '已生成，可在交互内容页签的抓包取证中下载' })
 		.first();
 	await expect(pcapStatus).toBeVisible();
 	await expect(pcapStatus).not.toContainText(/\.pcap\.zst/);

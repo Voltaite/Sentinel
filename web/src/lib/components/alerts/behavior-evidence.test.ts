@@ -17,8 +17,10 @@ function readWebFile(relativePath: string): string {
 }
 
 const drawer = readWebFile('src/lib/components/alerts/AlertDrawer.svelte');
+const interaction = readWebFile('src/lib/components/alerts/AlertInteractionTab.svelte');
+const detailTab = readWebFile('src/lib/components/alerts/AlertDetailTab.svelte');
 
-describe('AlertDrawer behavior evidence contract', () => {
+describe('AlertInteractionTab behavior evidence contract', () => {
 	it('auto-loads raw evidence through the shared source helper and reuses one request', () => {
 		expect(drawer).toContain("import { parseBehaviorEvidence } from '$lib/alerts/behavior';");
 		expect(drawer).toContain(
@@ -27,15 +29,17 @@ describe('AlertDrawer behavior evidence contract', () => {
 		expect(drawer).toContain('if (needsRawEvidence(alert.rule_source))');
 		expect(drawer).toContain('needsRawEvidence(fresh.rule_source) &&');
 		expect(drawer).toContain('if (rawEveRequest) return rawEveRequest;');
-		expect(drawer).toContain("detail.rule_source === 'behavior' ? parseBehaviorEvidence(rawEve) : null");
+		expect(drawer).toContain(
+			"detail.rule_source === 'behavior' ? parseBehaviorEvidence(rawEve) : null"
+		);
 	});
 
-	it('renders readable evidence while keeping the raw record section', () => {
-		const start = drawer.indexOf('<!-- Behavior evidence -->');
-		const end = drawer.indexOf('<!-- Protocol anomaly evidence -->');
+	it('renders readable evidence while keeping the raw record section in the detail tab', () => {
+		const start = interaction.indexOf('<!-- Behavior evidence -->');
+		const end = interaction.indexOf('<!-- Protocol anomaly evidence -->');
 		expect(start).toBeGreaterThanOrEqual(0);
 		expect(end).toBeGreaterThan(start);
-		const section = drawer.slice(start, end);
+		const section = interaction.slice(start, end);
 		expect(section).toContain('data-testid="alert-behavior-section"');
 		expect(section).toContain('aria-labelledby="alert-behavior-heading"');
 		expect(section).toContain('行为检测证据');
@@ -45,8 +49,9 @@ describe('AlertDrawer behavior evidence contract', () => {
 		expect(section).toContain('behaviorEvidence.summary');
 		expect(section).toContain('behaviorEvidence.entries');
 		expect(section).not.toContain('entry.key');
-		expect(drawer).toContain('扩展信息与原始告警记录');
-		expect(drawer).toContain('查看原始告警记录');
-		expect(drawer).toContain('原始数据');
+		expect(section).toContain('onclick={onRetryRaw}');
+		expect(detailTab).toContain('扩展信息');
+		expect(detailTab).toContain('查看原始告警记录');
+		expect(detailTab).toContain('原始数据');
 	});
 });

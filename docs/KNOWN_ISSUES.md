@@ -1455,7 +1455,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - **证据展示截断与缺失默认值**：抽屉「协议异常证据」中异常类型缺失显示「未知」、
     事件标识缺失显示「—」，触发层级/应用协议/错误码/描述缺失时省略；触发层级/
     事件标识/应用协议/描述超过 256 字符会截断并加「…」（错误码不截断，完整内容在
-    「扩展信息与原始告警记录」的 raw 中查看）；字段清洗控制/双向控制与零宽格式字符，
+    「详情」页签的原始告警记录 raw 中查看）；字段清洗控制/双向控制与零宽格式字符，
     并移除上游品牌变体。
   - **事件映射与其他筛选现状**：`event_type_map` 已支持 `protocol_anomaly`，但协议
     异常告警不经过规则分类映射，自定义映射不会改变其 `event_type`；既有告警筛选
@@ -1522,8 +1522,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     经代理出网时上下文对代理可见；请求包含固定提示词与受限告警上下文（告警摘要、
     五元组/IP、国家与 ASN、资产名称/分组/关键级别、关联告警样本、处置状态/备注/
     负责人用户名、匹配抑制、行为/协议异常证据摘要），追问还会发送问题与历史问答；
-    **不发送原始 EVE/PCAP/时间线或 `pcap_ref`**。启用前需评估数据出网合规与模型服务
-    条款。
+    **不发送原始 EVE/PCAP/时间线或 `pcap_ref`**；普通规则告警有触发载荷时会发送经
+    脱敏并截断到 2 KB 的 `payload_printable`（`payload.truncated`，不含 Base64
+    `payload`，见 §4.17）。启用前需评估数据出网合规与模型服务条款。
   - 无每日配额/费用上限/自动重试；每次研判或追问都会调用上游并可能按 token 计费。
     全局并发 2、`ai.timeout_secs`（5..=600，默认 60）与 `max_output_tokens`
     （64..=8192，默认 1024）只是资源保护；同告警串行、清空与在途互斥（在途 409）。
@@ -1586,6 +1587,49 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **规避**：误报及时标记 `false_positive`；对超大规模部署观察 `compromised_alerts`
   行数与任务耗时，必要时调整分块/候选上限或下推去重查询；任务日志 target 为
   `sentinel::compromise`，仅写入/失败时输出。
+
+### 4.17 告警载荷、流摘要与结构化时间线限制（限制）
+
+- **单报文载荷与 4KB buffer**：`payload`/`payload_printable` 只是触发规则那个报文的载荷，
+  不是整条会话，也不做 HTTP/DNS/TLS 应用层正文提取。采集模板设
+  `payload-buffer-size: 4kb`，Suricata 8 实测单报文最多输出 **4095 字节**；
+  `payload_length` 是截断后的实际输出长度（不是原始完整长度），`payload_printable`
+  为非可打印字节替换为 `.` 的有损文本。
+- **Base64 不解码不脱敏**：`payload` 字段按 Suricata 原样以 Base64 保留，不做解码、
+  内容扫描或脱敏；只有 `payload_printable` 走与 `/raw` 相同的字符串脱敏。`/raw` 与
+  `/export` 的 `raw` 会包含新的 `payload`/`payload_printable`，按告警保留 180 天，
+  启用后需观察 `alerts.raw` 的 ClickHouse 存储增长；对载荷内容有合规要求时需在
+  Suricata 侧关闭 `payload` 选项或限制访问与保留。
+- **旧告警与行为/异常告警**：升级前入库的旧告警没有顶层 `payload*` 字段（接口返回
+  `has_payload=false`）；行为/协议异常告警的 raw 不是 EVE 告警，同样无 payload；
+  升级后新采集只对新告警生效，不会回填旧告警。
+- **流摘要回退与字段缺失**：`alert_flow` 来自 `alerts.raw` 顶层 `flow`，实测 Suricata
+  8.0.9 该对象没有 `state`/`end`（`flow_state`/`flow_end` 省略），`start` 归一化为
+  RFC 3339；`flow_record` 回退查询 `flows` 表且该表 TTL 14 天，超过 14 天的旧告警
+  若 raw 无 flow 对象则无流摘要（界面「无流量统计」）。`flow_id=0` 行为/协议异常
+  告警始终无流摘要与时间线。`toserver/toclient` 与流端点以流首包发起方为基准，
+  回包方向告警的顶层 `src/dst` 可能相反。
+- **时间线最新 200 条**：五张事件表各自 `ORDER BY ts DESC LIMIT 200` 后合并升序，
+  `truncated=true` 表示较早记录被丢弃；同一流某类事件超过 200 条时，当前告警条目
+  本身也可能落在较早记录中被截掉（界面仍提示每类最多 200 条）。
+- **结构化时间线脱敏范围**：仅 HTTP `uri` 经 `sanitize_string` 脱敏；`http.hostname`、
+  `dns.query`、`tls.sni` 沿用既有未脱敏口径，`dns.answers`、证书字段等也未逐项脱敏。
+  `TimelineEntry.summary` 保留兼容，旧响应缺结构化字段时前端回退 summary。
+- **AI 上下文与 payload 隐私**：普通规则告警有 `payload_printable` 时，AI 上下文会
+  携带经脱敏并截断到 2 KB 的 `payload_printable`（`payload.truncated` 标记是否截断），
+  不发送 Base64 `payload` 或原始 EVE；这会把触发报文文本发送给管理员配置的模型服务
+  （可能经代理出网），启用前需评估数据出网与隐私合规。上下文整体仍受 24 KiB 上限
+  裁剪（超限时在 `evidence.summary` 之后丢弃整个 payload 段）。历史线程的
+  `GET /api/v1/alerts/{alert_id}/ai` 读取快照不写 `alert.payload` 审计；只有打开抽屉
+  交互内容页签/调用 payload 接口才写 `alert.payload`。
+- **接口与超时**：payload 接口复用告警查找与 `alerts.raw` 点查，无 raw/raw 解析失败
+  返回 `has_payload=false`；详情 `flow_summary` 的 raw 点查 + `flows` 回退都在告警
+  详情单次操作预算内，任一查询失败会降级为无摘要或回退（不阻塞详情）。审计失败沿用
+  best-effort。
+- **规避**：对载荷有合规要求时关闭模板 `payload` 选项并重新 `capture render` +
+  重启 Suricata；不要把 Base64 `payload` 视为已脱敏；关注 14 天流保留与 200 条时间线
+  截断；需要完整事件时缩小时间窗或直接查询 ClickHouse；AI 出网前评估 `payload_printable`
+  的隐私影响。
 
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 

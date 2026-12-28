@@ -4,6 +4,7 @@ import {
 	loginAs,
 	openAlertDrawer,
 	saveAll,
+	selectAlertDrawerTab,
 	selectSettingsGroup,
 	selectSettingsTab,
 	waitForAlertRow
@@ -207,6 +208,7 @@ test('viewer reads saved AI verdict, context and conversation without write cont
 	}));
 
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const panel = drawer.getByTestId('alert-ai-section');
 	await expect(panel).toBeVisible();
 
@@ -289,6 +291,7 @@ test('analyst restores saved verdict and persisted context from GET using the ne
 	}));
 
 	const drawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const panel = drawer.getByTestId('alert-ai-section');
 	await expect(panel.getByTestId('alert-ai-verdict-badge')).toHaveText('误报');
 	await expect(panel.getByTestId('alert-ai-confidence')).toHaveText('81%');
@@ -387,6 +390,7 @@ test('analyst runs AI analysis, expands context, streams a follow-up and clears 
 	});
 
 	const drawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const panel = drawer.getByTestId('alert-ai-section');
 	await expect(panel).toBeVisible();
 	const analyzeButton = panel.getByRole('button', { name: 'AI 研判', exact: true });
@@ -493,6 +497,7 @@ test('analyst sees unparsed verdict raw text as inert text and no empty context 
 	}));
 
 	const drawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const panel = drawer.getByTestId('alert-ai-section');
 	await expect(panel.getByTestId('alert-ai-unparsed')).toHaveText('模型未按结构化格式返回');
 	const rawSection = panel.getByTestId('alert-ai-verdict').locator('pre');
@@ -550,6 +555,7 @@ test('first analyze error is readable and can be retried successfully', async ({
 	});
 
 	const drawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const panel = drawer.getByTestId('alert-ai-section');
 	await panel.getByRole('button', { name: 'AI 研判', exact: true }).click();
 	const errorBox = panel.locator('[role="alert"]').filter({ hasText: 'AI 研判失败' });
@@ -610,6 +616,7 @@ test('follow-up SSE error is shown and the same question can be retried', async 
 	});
 
 	const drawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const panel = drawer.getByTestId('alert-ai-section');
 	const input = panel.locator('#alert-ai-question');
 	await input.fill('为什么？');
@@ -691,6 +698,7 @@ test('closing the drawer aborts an in-flight analyze and never writes it into th
 	});
 
 	const oldDrawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await selectAlertDrawerTab(oldDrawer, '处置与 AI');
 	const oldPanel = oldDrawer.getByTestId('alert-ai-section');
 	await oldPanel.getByRole('button', { name: 'AI 研判', exact: true }).click();
 	await expect(oldPanel.getByRole('button', { name: '研判中…', exact: true })).toBeDisabled();
@@ -703,6 +711,7 @@ test('closing the drawer aborts an in-flight analyze and never writes it into th
 	await oldRouteDone;
 
 	const newDrawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
+	await selectAlertDrawerTab(newDrawer, '处置与 AI');
 	const newPanel = newDrawer.getByTestId('alert-ai-section');
 	await expect(newPanel).toBeVisible();
 	await expect(newPanel.getByTestId('alert-ai-verdict')).toHaveCount(0);
@@ -739,6 +748,7 @@ test('admin sees the unconfigured hint and configured AI API key state without l
 	});
 
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const unconfigured = drawer.getByTestId('alert-ai-unconfigured');
 	await expect(unconfigured).toBeVisible();
 	await expect(unconfigured).toContainText('尚未配置 AI 研判');

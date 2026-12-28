@@ -68,7 +68,7 @@ export function hostCompromisedBannerText(
 
 /** Customer-facing status for a detail `pcap_ref`; never expose the raw storage path. */
 export function pcapRefStatusLabel(ref: string | null | undefined): string {
-	return ref && ref.trim() ? '已生成，可在下方抓包取证中下载' : '—';
+	return ref && ref.trim() ? '已生成，可在交互内容页签的抓包取证中下载' : '—';
 }
 
 /** Stable key for list selection/dedup; JSON keeps colons inside fields unambiguous. */

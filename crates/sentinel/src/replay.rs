@@ -953,6 +953,12 @@ mod tests {
         );
         assert!(
             SURICATA_REPLAY_CONFIG.contains(
+                "        - alert:\n            # Keep replay EVE records shaped like the live capture templates:\n            # rule metadata, rule payload (Base64 + printable + length), and\n            # the alert-time flow counters. Suricata 8 emits payload fields at\n            # the top level of the alert record.\n            metadata:\n              rule:\n                metadata: yes\n              flow: true\n            payload: yes\n            payload-printable: yes\n            payload-length: yes\n            payload-buffer-size: 4kb"
+            ),
+            "replay config alert type must enable rule metadata, flow metadata and payload options"
+        );
+        assert!(
+            SURICATA_REPLAY_CONFIG.contains(
                 "app-layer:\n  protocols:\n    tls:\n      enabled: yes\n      ja3-fingerprints: yes\n      ja4-fingerprints: yes"
             ),
             "replay config must enable TLS JA3/JA4 fingerprints"

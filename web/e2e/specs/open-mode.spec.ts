@@ -9,6 +9,7 @@ import {
 	fetchJson,
 	openAlertDrawer,
 	saveAll,
+	selectAlertDrawerTab,
 	selectSettingsGroup,
 	selectSettingsTab,
 	syslogHostInput,
@@ -80,6 +81,7 @@ test('open mode (require_auth=false): anonymous app shell, overview, triage and 
 	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
 
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toBeEnabled();
 	const [triageResponse] = await Promise.all([
 		page.waitForResponse(

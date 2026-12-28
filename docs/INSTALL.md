@@ -140,6 +140,12 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   示例配置另含可选示例源 IPsum（`ipsum`，`format = "ip-list"`，The Unlicense，
   **默认不启用**，仅注释形式；启用需手工加入配置并重启，噪声偏高）；许可与署名
   要求见 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`。
+- 告警载荷与流元数据采集已写入两个 Suricata 模板（`alert` 下
+  `payload`/`payload-printable`/`payload-length`/`payload-buffer-size: 4kb`，`metadata`
+  下 `rule.metadata` + `flow: true`）。安装新版本或升级模板后需要执行
+  `sudo sentinel --config /etc/sentinel/sentinel.toml capture render` 并重启
+  Suricata 才对新告警生效；旧告警不会补采 payload/flow 对象。详情见
+  `deploy/suricata/README.md` 与 `ADMIN.md` §2.5/§2.14。
 - 修改配置后先校验：`sudo sentinel --config /etc/sentinel/sentinel.toml config check`。
 - NTP 配置在 `[ntp]`（`enabled` 默认 `true`，`servers` 默认
   `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
@@ -299,7 +305,10 @@ NTP drop-in。若在目标机上升级前未安装这套单元与 helper，socke
 口令）修复。
 
 `sentinel serve` 启动时会自动迁移 SQLite，ClickHouse schema 迁移在后台重试直到
-成功或进程停止；也可以显式执行 `sentinel migrate`。首次启动后可用
+成功或进程停止；也可以显式执行 `sentinel migrate`。新安装/升级后首次启动前或重启
+Suricata 前请执行 `sentinel capture render` 生成含告警载荷/流元数据选项的
+`/run/sentinel/suricata.yaml` 并重启 Suricata（旧告警不会补采 payload/flow）。
+首次启动后可用
 `systemctl status sentinel.service`、`journalctl -u sentinel.service -f` 和
 `sentinel --config /etc/sentinel/sentinel.toml doctor` 检查状态。
 

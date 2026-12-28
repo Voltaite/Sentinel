@@ -229,6 +229,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/alerts/{alert_id}/payload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Payload of the packet that triggered one alert.
+         * @description Read-only endpoint (same auth/read permission as `/raw`): viewer, analyst,
+         *     admin and read-scoped tokens may read it. Successful reads write an
+         *     `alert.payload` audit row.
+         */
+        get: operations["get_alert_payload"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/alerts/{alert_id}/raw": {
         parameters: {
             query?: never;
@@ -2053,6 +2075,7 @@ export interface components {
              * @example 1234567890123456789
              */
             flow_id: string;
+            flow_summary?: components["schemas"]["FlowSummary"] | null;
             /**
              * @description True when this alert's linked flow (`same sensor_id` and `flow_id`) was
              *     `established` or `closed` and at least one end matches an asset, and the
@@ -2195,6 +2218,22 @@ export interface components {
              */
             triage_truncated: boolean;
         };
+        /** @description Payload of the packet that triggered one alert. */
+        AlertPayloadResponse: {
+            /** @description Alert id as a decimal string. */
+            alert_id: string;
+            /** @description Whether the raw EVE row carried any payload field. */
+            has_payload: boolean;
+            /** @description Base64 payload as Suricata emitted it; never decoded or redacted. */
+            payload?: string | null;
+            /**
+             * Format: int64
+             * @description Emitted payload length in bytes (capped by Suricata's payload buffer).
+             */
+            payload_length?: number | null;
+            /** @description Sanitized lossy printable payload view; absent when there is no payload. */
+            payload_printable?: string | null;
+        };
         /** @description Sanitized original EVE row for one alert. */
         AlertRawResponse: {
             /** @description Alert id as a decimal string. */
@@ -2276,7 +2315,10 @@ export interface components {
             items: components["schemas"]["TimelineEntry"][];
             /** @description Sensor of the alert. */
             sensor_id: string;
-            /** @description Whether any event table reached the row limit and was cut short. */
+            /**
+             * @description Whether any event table reached the row limit and dropped older
+             *     records (the newest 200 rows per table are kept).
+             */
             truncated: boolean;
             /**
              * Format: int32
@@ -2965,6 +3007,51 @@ export interface components {
             items: components["schemas"]["FlowItem"][];
             /** @description Cursor for the next page. Omitted on the last page. */
             next_cursor?: string | null;
+        };
+        /**
+         * @description Bidirectional traffic counters and endpoints for one alert's flow.
+         *
+         *     `toserver`/`toclient` are relative to the flow's first packet: `toserver`
+         *     is the flow initiator (the `flow` object's source) and `toclient` is the
+         *     responder. The alert's own top-level `src_ip`/`dest_ip` can be reversed
+         *     for alerts triggered by a response packet.
+         */
+        FlowSummary: {
+            /**
+             * Format: int64
+             * @description Bytes sent by the flow responder.
+             */
+            bytes_toclient: number;
+            /**
+             * Format: int64
+             * @description Bytes sent by the flow initiator.
+             */
+            bytes_toserver: number;
+            /** @description Flow responder address (flow's first packet destination). */
+            dest_ip?: string | null;
+            /** @description Flow end time, UTC RFC 3339, when known. */
+            flow_end?: string | null;
+            /** @description Flow start time, UTC RFC 3339, when known. */
+            flow_start?: string | null;
+            /** @description Flow state when the source carries one (`new`, `established`, ...). */
+            flow_state?: string | null;
+            /**
+             * Format: int64
+             * @description Packets sent by the flow responder.
+             */
+            packets_toclient: number;
+            /**
+             * Format: int64
+             * @description Packets sent by the flow initiator.
+             */
+            packets_toserver: number;
+            /**
+             * @description `alert_flow` when read from `alerts.raw`'s top-level `flow` object,
+             *     `flow_record` when read from the `flows` table fallback.
+             */
+            source: string;
+            /** @description Flow initiator address (flow's first packet source). */
+            src_ip?: string | null;
         };
         /** @description `GET /api/v1/health` response. */
         HealthResponse: {
@@ -6275,26 +6362,101 @@ export interface components {
         };
         /** @description One row of the merged timeline. */
         TimelineEntry: {
+            /** @description Suricata action, only for `kind = alert`. */
+            action?: string | null;
             /** @description Alert id, only for `kind = alert`. */
             alert_id?: string | null;
+            /** @description DNS answers, only for `kind = dns`. */
+            answers?: string[] | null;
+            /** @description Application protocol, only for `kind = alert`. */
+            app_proto?: string | null;
+            /**
+             * Format: int64
+             * @description Bytes sent by the flow responder, only for `kind = flow`.
+             */
+            bytes_toclient?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes sent by the flow initiator, only for `kind = flow`.
+             */
+            bytes_toserver?: number | null;
+            /** @description Suricata category, only for `kind = alert`. */
+            category?: string | null;
+            /** @description Flow end time, only for `kind = flow`. */
+            flow_end?: string | null;
             /**
              * @description Suricata flow id the event belongs to, as a decimal string.
              * @example 1234567890123456789
              */
             flow_id: string;
+            /** @description Flow start time, only for `kind = flow`. */
+            flow_start?: string | null;
+            /** @description Flow state, only for `kind = flow`. */
+            flow_state?: string | null;
+            /** @description HTTP hostname, only for `kind = http`. */
+            hostname?: string | null;
+            /** @description JA3 client fingerprint, only for `kind = tls`. */
+            ja3?: string | null;
+            /** @description JA4 fingerprint, only for `kind = tls`. */
+            ja4?: string | null;
             /** @description `alert`, `flow`, `dns`, `tls` or `http`. */
             kind: string;
+            /** @description HTTP method, only for `kind = http`. */
+            method?: string | null;
+            /**
+             * Format: int64
+             * @description Packets sent by the flow responder, only for `kind = flow`.
+             */
+            packets_toclient?: number | null;
+            /**
+             * Format: int64
+             * @description Packets sent by the flow initiator, only for `kind = flow`.
+             */
+            packets_toserver?: number | null;
             /** @description Capture reference when the row carries one. */
             pcap_ref?: string | null;
+            /** @description Transport protocol, only for `kind = alert`. */
+            proto?: string | null;
+            /** @description DNS query name, only for `kind = dns`. */
+            query?: string | null;
+            /** @description DNS record type, only for `kind = dns`. */
+            query_type?: string | null;
+            /** @description DNS response code, only for `kind = dns`. */
+            rcode?: string | null;
+            /**
+             * Format: int64
+             * @description HTTP request body length, only for `kind = http`.
+             */
+            request_body_len?: number | null;
+            /**
+             * Format: int64
+             * @description HTTP response body length, only for `kind = http`.
+             */
+            response_body_len?: number | null;
             /**
              * Format: int32
              * @description Rule severity, only for `kind = alert`.
              */
             severity?: number | null;
+            /** @description Suricata signature text, only for `kind = alert`. */
+            signature?: string | null;
+            /** @description Chinese signature label, only for `kind = alert` when mapped. */
+            signature_zh?: string | null;
+            /** @description TLS SNI, only for `kind = tls`. */
+            sni?: string | null;
+            /**
+             * Format: int32
+             * @description HTTP status code, only for `kind = http`.
+             */
+            status?: number | null;
             /** @description One-line human readable description. */
             summary: string;
+            /** @description TLS version, only for `kind = tls`. */
+            tls_version?: string | null;
             /** @description Event time, UTC, microsecond precision. */
             ts: string;
+            /** @description HTTP URI with credentials redacted, only for `kind = http`. */
+            uri?: string | null;
         };
         /** @description `POST /api/v1/auth/tokens` request. */
         TokenCreateRequest: {
@@ -8050,6 +8212,90 @@ export interface operations {
                 };
             };
             /** @description ClickHouse or SQLite query failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_alert_payload: {
+        parameters: {
+            query?: {
+                /** @description Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to` */
+                sensor_id?: string;
+                /** @description Lower bound on the base alert `ts`, RFC 3339 */
+                from?: string;
+                /** @description Upper bound on the base alert `ts`, RFC 3339 */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Triggering packet payload, or has_payload=false for legacy/behavior alerts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertPayloadResponse"];
+                };
+            };
+            /** @description Invalid parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this resource */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No alert matches */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse query failed */
             500: {
                 headers: {
                     [name: string]: unknown;

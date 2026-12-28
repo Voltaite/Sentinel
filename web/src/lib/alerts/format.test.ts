@@ -296,7 +296,7 @@ describe('presentation helpers', () => {
 
 	it('hides raw pcap paths behind a customer-facing status', () => {
 		expect(pcapRefStatusLabel('capture/2026/101.pcap.zst')).toBe(
-			'已生成，可在下方抓包取证中下载'
+			'已生成，可在交互内容页签的抓包取证中下载'
 		);
 		expect(pcapRefStatusLabel('capture/2026/101.pcap.zst')).not.toContain('capture');
 		expect(pcapRefStatusLabel('')).toBe('—');

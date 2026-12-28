@@ -6,6 +6,7 @@ import {
 	loginAs,
 	openAlertFromGroup,
 	revealRawAlertRow,
+	selectAlertDrawerTab,
 	selectSettingsGroup,
 	waitForAlertRow
 } from '../flows';
@@ -425,6 +426,7 @@ test('protocol anomaly drawer shows the evidence section and keeps the raw recor
 	const section = drawer.getByTestId('alert-anomaly-section');
 	await expect(section).toBeVisible();
 	await expect(section.getByRole('heading', { name: '协议异常证据' })).toBeVisible();
+	await expect(drawer.getByTestId('alert-payload-empty')).toContainText('行为/异常告警');
 	await expect(section).toContainText('解码');
 	await expect(section).toContainText('decoder.ipv4.trunc_pkt');
 	await expect(section).not.toContainText('正在加载协议异常证据');
@@ -440,16 +442,14 @@ test('protocol anomaly drawer shows the evidence section and keeps the raw recor
 	await expectNoUpstreamNames(page, '/alerts protocol anomaly drawer', '协议异常证据');
 	await expectNoRawAttributes(page, '/alerts protocol anomaly drawer');
 
+	await selectAlertDrawerTab(drawer, '详情');
 	const basicBox = await drawer.getByRole('heading', { name: '基本信息' }).boundingBox();
-	const anomalyBox = await section
-		.getByRole('heading', { name: '协议异常证据' })
-		.boundingBox();
 	const geoBox = await drawer.getByRole('heading', { name: '地理信息' }).boundingBox();
-	expect(basicBox && anomalyBox && geoBox).toBeTruthy();
-	expect(basicBox!.y).toBeLessThan(anomalyBox!.y);
-	expect(anomalyBox!.y).toBeLessThan(geoBox!.y);
+	const extendedBox = await drawer.getByRole('heading', { name: '扩展信息' }).boundingBox();
+	expect(basicBox && geoBox && extendedBox).toBeTruthy();
+	expect(basicBox!.y).toBeLessThan(geoBox!.y);
+	expect(geoBox!.y).toBeLessThan(extendedBox!.y);
 
-	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
 	const rawRecord = drawer
 		.locator('pre')
 		.filter({ hasText: '"event_type":"anomaly"' })
@@ -488,6 +488,7 @@ test('alerts without a five-tuple show placeholders, omit profile links and keep
 	await expect(drawer).not.toContainText(':::0');
 	await expect(drawer).not.toContainText('0.0.0.0:0');
 
+	await selectAlertDrawerTab(drawer, '详情');
 	const geo = drawer.getByTestId('alert-geo-section');
 	await expect(geo.getByTestId('alert-geo-src-ip')).toHaveText('—');
 	await expect(geo.getByTestId('alert-geo-dst-ip')).toHaveText('—');
@@ -497,6 +498,7 @@ test('alerts without a five-tuple show placeholders, omit profile links and keep
 	await expect(geo).not.toContainText('0.0.0.0');
 	await expect(geo.locator('a')).toHaveCount(0);
 
+	await selectAlertDrawerTab(drawer, '交互内容');
 	const section = drawer.getByTestId('alert-anomaly-section');
 	await expect(section).toBeVisible();
 	await expect(section.getByRole('heading', { name: '协议异常证据' })).toBeVisible();

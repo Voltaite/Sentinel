@@ -166,8 +166,20 @@ pub struct AlertEvent {
     pub common: Common,
     /// The matched rule.
     pub alert: Alert,
-    /// Flow counters that Suricata adds to alerts when flow logging is on.
+    /// Flow counters and endpoints that Suricata adds to alerts when flow
+    /// logging is on.
     pub flow: Option<Flow>,
+    /// Base64 payload of the packet that triggered the rule, when Suricata's
+    /// alert `payload` logging is enabled.
+    pub payload: Option<String>,
+    /// Lossy printable form of the triggering payload.
+    pub payload_printable: Option<String>,
+    /// Triggering payload length in bytes, capped by Suricata's payload
+    /// buffer size.
+    pub payload_length: Option<u64>,
+    /// Alert direction relative to the flow's first packet
+    /// (`to_server`/`to_client`).
+    pub direction: Option<String>,
 }
 
 /// A `flow` event.
@@ -197,6 +209,14 @@ pub struct Flow {
     /// Flow end time, when it parses.
     #[serde(default, deserialize_with = "time::deserialize_optional")]
     pub end: Option<DateTime<Utc>>,
+    /// Flow initiator address, present in Suricata 8 alert `flow` objects.
+    pub src_ip: Option<IpAddr>,
+    /// Flow responder address, present in Suricata 8 alert `flow` objects.
+    pub dest_ip: Option<IpAddr>,
+    /// Flow initiator port, present in Suricata 8 alert `flow` objects.
+    pub src_port: Option<u16>,
+    /// Flow responder port, present in Suricata 8 alert `flow` objects.
+    pub dest_port: Option<u16>,
     /// Flow state (`new`, `established`, `closed`, ...).
     pub state: Option<String>,
     /// Flow age in seconds.

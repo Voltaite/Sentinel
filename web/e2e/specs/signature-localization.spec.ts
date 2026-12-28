@@ -4,6 +4,7 @@ import { deleteAlerts, insertAlert, type SeedAlert } from '../ch';
 import {
 	loginAs,
 	openAlertFromGroup,
+	selectAlertDrawerTab,
 	selectSettingsTab,
 	waitForAlertRow
 } from '../flows';
@@ -324,10 +325,9 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	const original = drawer.getByTestId('alert-signature-original');
 	await expect(original).toBeVisible();
 	await expect(original).toContainText(TRANSLATED.signature);
+	await selectAlertDrawerTab(drawer, '详情');
 	await expect(drawer.getByText(TRANSLATED.categoryZh, { exact: true })).toBeVisible();
-	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
 	await expect(drawer.getByText(TRANSLATED.ruleSourceZh, { exact: true })).toBeVisible();
-	await drawer.locator('summary').filter({ hasText: '原始数据' }).click();
 	await expect(drawer.locator('pre').filter({ hasText: TRANSLATED.signature }).first()).toBeVisible();
 	await expectNoBrandLeak(page, '/alerts drawer translated raw data');
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
@@ -339,9 +339,8 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	const templateOriginal = templateDrawer.getByTestId('alert-signature-original');
 	await expect(templateOriginal).toContainText(TEMPLATE.cleaned);
 	await expect(templateOriginal).not.toContainText(/threatfox/i);
+	await selectAlertDrawerTab(templateDrawer, '详情');
 	await expect(templateDrawer.getByText(TEMPLATE.categoryZh, { exact: true })).toBeVisible();
-	await templateDrawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
-	await templateDrawer.locator('summary').filter({ hasText: '原始数据' }).click();
 	const detailPre = templateDrawer.locator('pre.panel-sunken').first();
 	await expect(detailPre).toBeVisible();
 	await expect(detailPre).toContainText(TEMPLATE.cleaned);
@@ -355,7 +354,7 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	);
 	await templateDrawer.getByRole('button', { name: '查看原始告警记录' }).click();
 	expect((await rawRecordPromise).status()).toBe(200);
-	const rawPre = templateDrawer.locator('pre.term-body').first();
+	const rawPre = templateDrawer.getByTestId('alert-raw-section').locator('pre').first();
 	await expect(rawPre).toBeVisible();
 	const rawText = (await rawPre.textContent()) ?? '';
 	expect(rawText.trim()).not.toBe('');
@@ -380,12 +379,11 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 		brandedDrawer.getByRole('heading', { name: UNMATCHED_BRANDED.cleaned })
 	).toBeVisible();
 	await expect(brandedDrawer.getByTestId('alert-signature-original')).toHaveCount(0);
+	await selectAlertDrawerTab(brandedDrawer, '详情');
 	await expect(brandedDrawer.getByText(UNMATCHED_BRANDED.categoryZh, { exact: true })).toBeVisible();
-	await brandedDrawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
 	await expect(
 		brandedDrawer.getByText(UNMATCHED_BRANDED.ruleSourceZh, { exact: true })
 	).toBeVisible();
-	await brandedDrawer.locator('summary').filter({ hasText: '原始数据' }).click();
 	await expect(
 		brandedDrawer.locator('pre').filter({ hasText: UNMATCHED_BRANDED.cleaned }).first()
 	).toBeVisible();
@@ -397,8 +395,8 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	await expect(unknownDrawer).toBeVisible();
 	await expect(unknownDrawer.getByRole('heading', { name: UNMAPPED.signature })).toBeVisible();
 	await expect(unknownDrawer.getByTestId('alert-signature-original')).toHaveCount(0);
+	await selectAlertDrawerTab(unknownDrawer, '详情');
 	await expect(unknownDrawer.getByText(UNMAPPED.categoryZh, { exact: true })).toBeVisible();
-	await unknownDrawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
 	await expect(unknownDrawer.getByText(UNMAPPED.ruleSourceZh, { exact: true })).toBeVisible();
 	await expectNoBrandLeak(page, '/alerts drawer unmapped');
 });
