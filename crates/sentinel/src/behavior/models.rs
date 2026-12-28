@@ -26,6 +26,12 @@ use super::{
 
 /// Maximum candidates returned by one model in a round.
 pub const MAX_CANDIDATES_PER_MODEL: usize = 100;
+/// Maximum scan candidates returned by one round. Scan has many short-window
+/// candidates (observed ~535 peak) and cooldown sources are filtered out
+/// after the SQL fetch, so the scan-specific cap is larger than the shared
+/// per-model cap. Must stay in sync with `queries.rs`
+/// (`SCAN_CANDIDATE_LIMIT`, which derives from this constant).
+pub const MAX_SCAN_CANDIDATES_PER_MODEL: usize = 2_000;
 /// Beacon interval lower bound, in seconds.
 pub const BEACON_MIN_INTERVAL_SECS: f64 = 5.0;
 /// Beacon interval upper bound, in seconds.
@@ -1859,6 +1865,18 @@ pub fn scan_score(ports: u64, hosts: u64, flows: u64, min_ports: u64, min_hosts:
     score.round().clamp(0.0, 100.0) as u8
 }
 
+/// Dedup/cooldown key for one scan candidate.
+///
+/// Matches the key persisted in `behavior_cooldowns.dedup_key` and the key
+/// constructed by [`analyze_scan`], so the round-level cooldown prefilter and
+/// the per-finding fallback check agree exactly.
+#[must_use]
+pub fn scan_dedup_key(src_ip: IpAddr, proto: &str) -> String {
+    let src_ip = canonical_ip(src_ip);
+    let proto = normalize_proto(proto);
+    truncate_chars(&format!("{src_ip}|{proto}"), MAX_STATE_KEY_CHARS)
+}
+
 /// Analyze scan observations.
 #[must_use]
 pub fn analyze_scan(
@@ -1916,12 +1934,16 @@ pub fn analyze_scan(
             proto: proto.clone(),
             app_proto: String::new(),
             evidence,
-            dedup_key: truncate_chars(&format!("{}|{}", src_ip, proto), MAX_STATE_KEY_CHARS),
+            dedup_key: scan_dedup_key(obs.src_ip, &obs.proto),
             flow_tuple: None,
         });
     }
-    findings.sort_by_key(|finding| std::cmp::Reverse(finding.score));
-    findings.truncate(MAX_CANDIDATES_PER_MODEL);
+    findings.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+    findings.truncate(MAX_SCAN_CANDIDATES_PER_MODEL);
     findings
 }
 
@@ -4431,6 +4453,41 @@ mod tests {
         below.hosts = 9;
         below.ports = 14;
         assert!(analyze_scan(&[below], &config, 60).is_empty());
+    }
+
+    #[test]
+    fn scan_analysis_is_not_truncated_at_shared_100_cap() {
+        let config = BehaviorConfig::default();
+        assert_eq!(MAX_SCAN_CANDIDATES_PER_MODEL, 2_000);
+        let observations: Vec<ScanObservation> = (0..150u32)
+            .map(|index| ScanObservation {
+                src_ip: IpAddr::from([10, 0, (index / 256) as u8, (index % 256) as u8]),
+                proto: "TCP".to_owned(),
+                hosts: 12,
+                ports: 20,
+                flows: 180,
+                sample_hosts: vec![ip("10.0.1.1")],
+                sample_ports: vec![22, 80],
+                representative_dest: ip("10.0.1.1"),
+                representative_port: 22,
+            })
+            .collect();
+        let findings = analyze_scan(&observations, &config, 60);
+        assert_eq!(findings.len(), 150);
+        assert!(findings.len() > MAX_CANDIDATES_PER_MODEL);
+        let keys: HashSet<&str> = findings.iter().map(|f| f.dedup_key.as_str()).collect();
+        assert_eq!(keys.len(), 150);
+        let sorted: Vec<&str> = findings.iter().map(|f| f.dedup_key.as_str()).collect();
+        let mut expected = sorted.clone();
+        expected.sort_unstable();
+        assert_eq!(
+            sorted, expected,
+            "equal scores sort deterministically by key"
+        );
+        assert_eq!(
+            scan_dedup_key(ip("::ffff:10.0.0.5"), " TCP "),
+            "10.0.0.5|TCP"
+        );
     }
 
     #[test]

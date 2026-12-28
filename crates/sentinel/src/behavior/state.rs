@@ -47,6 +47,38 @@ pub async fn in_cooldown(
     Ok(now_secs.saturating_sub(last) < cooldown)
 }
 
+/// Load dedup keys of `(sensor_id, model)` whose cooldown is still active.
+///
+/// Semantics match [`in_cooldown`] exactly, including the `i64::try_from`
+/// fallback for `cooldown_secs` larger than `i64::MAX` (any existing row is
+/// active). Keys are compared in their stored, bounded form.
+pub async fn load_active_cooldown_keys(
+    pool: &SqlitePool,
+    sensor_id: &str,
+    model: &str,
+    now_secs: i64,
+    cooldown_secs: u64,
+) -> Result<HashSet<String>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT dedup_key, last_alert_at FROM behavior_cooldowns \
+         WHERE sensor_id = ? AND model = ?",
+    )
+    .bind(sensor_id)
+    .bind(model)
+    .fetch_all(pool)
+    .await
+    .context("failed to read behavior cooldowns")?;
+    if i64::try_from(cooldown_secs).is_err() {
+        return Ok(rows.into_iter().map(|(key, _)| key).collect());
+    }
+    let cooldown = i64::try_from(cooldown_secs).expect("checked conversion above");
+    Ok(rows
+        .into_iter()
+        .filter(|(_, last)| now_secs.saturating_sub(*last) < cooldown)
+        .map(|(key, _)| key)
+        .collect())
+}
+
 /// Record a successfully delivered behavior alert.
 pub async fn record_alert(
     pool: &SqlitePool,
@@ -346,6 +378,67 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(row, (1_000, 2, 90.0));
+    }
+
+    #[tokio::test]
+    async fn active_cooldown_key_loading_matches_in_cooldown_semantics() {
+        let pool = migrated_pool().await;
+        record_alert(&pool, "s", "scan", "active", 1_000, 80.0)
+            .await
+            .unwrap();
+        record_alert(&pool, "s", "scan", "expired", 100, 80.0)
+            .await
+            .unwrap();
+        record_alert(&pool, "s", "scan", "future", 1_100, 80.0)
+            .await
+            .unwrap();
+        record_alert(&pool, "s", "beacon", "other-model", 1_000, 80.0)
+            .await
+            .unwrap();
+        record_alert(&pool, "s2", "scan", "other-sensor", 1_000, 80.0)
+            .await
+            .unwrap();
+        let max = crate::behavior::models::MAX_STATE_KEY_CHARS;
+        let long = format!("k{}", "x".repeat(max + 50));
+        record_alert(&pool, "s", "scan", &long, 1_000, 80.0)
+            .await
+            .unwrap();
+        let bounded_long = long.chars().take(max).collect::<String>();
+
+        let now = 1_000i64;
+        for cooldown in [0u64, 300, u64::MAX] {
+            let active = load_active_cooldown_keys(&pool, "s", "scan", now, cooldown)
+                .await
+                .unwrap();
+            for key in [
+                "active",
+                "expired",
+                "future",
+                "other-model",
+                "other-sensor",
+                &bounded_long,
+            ] {
+                let expected = in_cooldown(&pool, "s", "scan", key, now, cooldown)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    active.contains(key),
+                    expected,
+                    "cooldown={cooldown}, key={key}"
+                );
+            }
+            assert!(!active.contains("other-model"));
+            assert!(!active.contains("other-sensor"));
+            if cooldown == 300 {
+                assert!(active.contains("active"));
+                assert!(active.contains("future"));
+                assert!(active.contains(&bounded_long));
+                assert!(!active.contains("expired"));
+            }
+            if cooldown == u64::MAX {
+                assert!(active.contains("expired"));
+            }
+        }
     }
 
     #[tokio::test]

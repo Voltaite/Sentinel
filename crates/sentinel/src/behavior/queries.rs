@@ -45,6 +45,13 @@ const DNS_QUERY_ROW_LIMIT: u64 = 20_000;
 const DOMAIN_ROW_LIMIT: u64 = 200;
 const DISCOVERY_ROW_LIMIT: u64 = 2_000;
 const CANDIDATE_LIMIT: u64 = 100;
+/// Scan candidates fetched per round. Larger than the shared
+/// `CANDIDATE_LIMIT`: scan windows carry many short-lived sources (~535 peak)
+/// and active scan cooldowns (observed up to ~1.4k) are filtered out after
+/// the fetch, so 2,000 bounds the result while keeping room for new sources.
+/// Derived from `models::MAX_SCAN_CANDIDATES_PER_MODEL` so the SQL limit and
+/// model truncation stay in sync.
+const SCAN_CANDIDATE_LIMIT: u64 = models::MAX_SCAN_CANDIDATES_PER_MODEL as u64;
 
 // Unknown-threat model limits. Every limit is a top-N cap ordered by
 // connections/queries (or bytes for exfil). When a window contains more
@@ -906,19 +913,12 @@ struct ScanRow {
     representative_port: u16,
 }
 
-/// Fetch scan candidates inside the recent scan window.
-pub async fn fetch_scan_observations(
-    store: &ClickHouseStore,
-    sensor_id: &str,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    config: &BehaviorConfig,
-) -> Result<Vec<ScanObservation>> {
-    let (start_us, end_us) = window_micros(start, end);
-    let min_ports = u64::from(config.scan_min_ports);
-    let min_hosts = u64::from(config.scan_min_hosts);
-    let settings = settings_clause(config);
-    let sql = format!(
+/// Build the scan candidate SQL. Placeholder order is fixed:
+/// `sensor_id`, `start_us`, `end_us`, `min_ports`, `min_hosts` (five binds).
+/// Ordering is unchanged (`(ports + hosts) DESC, flows DESC`) with the
+/// scan-specific bounded `SCAN_CANDIDATE_LIMIT`.
+fn build_scan_sql(settings: &str) -> String {
+    format!(
         "SELECT toString(src_ip) AS src_ip, proto, \
          uniqExact(dest_ip) AS hosts, uniqExact(dest_port) AS ports, count() AS flows, \
          groupUniqArray(5)(toString(dest_ip)) AS sample_hosts, \
@@ -933,8 +933,23 @@ pub async fn fetch_scan_observations(
          AND dest_port != 0 AND length(proto) <= 64 \
          GROUP BY src_ip, proto \
          HAVING uniqExact(dest_port) >= ? OR uniqExact(dest_ip) >= ? \
-         ORDER BY (ports + hosts) DESC, flows DESC LIMIT {CANDIDATE_LIMIT}{settings}"
-    );
+         ORDER BY (ports + hosts) DESC, flows DESC LIMIT {SCAN_CANDIDATE_LIMIT}{settings}"
+    )
+}
+
+/// Fetch scan candidates inside the recent scan window.
+pub async fn fetch_scan_observations(
+    store: &ClickHouseStore,
+    sensor_id: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    config: &BehaviorConfig,
+) -> Result<Vec<ScanObservation>> {
+    let (start_us, end_us) = window_micros(start, end);
+    let min_ports = u64::from(config.scan_min_ports);
+    let min_hosts = u64::from(config.scan_min_hosts);
+    let settings = settings_clause(config);
+    let sql = build_scan_sql(&settings);
     let rows = timed(config.query_timeout_ms, "scan", async {
         store
             .client()
@@ -1996,6 +2011,39 @@ mod tests {
             placeholders.windows(2).all(|pair| pair[0] < pair[1]),
             "placeholders must appear in bind order: {sql}"
         );
+    }
+
+    #[test]
+    fn scan_sql_keeps_five_binds_and_uses_the_scan_specific_limit() {
+        assert_eq!(SCAN_CANDIDATE_LIMIT, 2_000);
+        assert_eq!(
+            SCAN_CANDIDATE_LIMIT as usize,
+            models::MAX_SCAN_CANDIDATES_PER_MODEL
+        );
+        assert_eq!(CANDIDATE_LIMIT, 100);
+        let sql = build_scan_sql(" SETTINGS max_execution_time = 10");
+        assert_eq!(sql.matches('?').count(), 5, "{sql}");
+        let sensor = sql.find("sensor_id = ?").expect("sensor bind");
+        let start = sql
+            .find("ts >= fromUnixTimestamp64Micro(?, 'UTC')")
+            .expect("start bind");
+        let end = sql
+            .find("ts < fromUnixTimestamp64Micro(?, 'UTC')")
+            .expect("end bind");
+        let having = sql
+            .find("HAVING uniqExact(dest_port) >= ? OR uniqExact(dest_ip) >= ?")
+            .expect("threshold binds");
+        assert_eq!(sql[having..].matches('?').count(), 2, "{sql}");
+        assert!(
+            sensor < start && start < end && end < having,
+            "bind order must stay sensor, start, end, min_ports, min_hosts: {sql}"
+        );
+        assert!(
+            sql.contains("ORDER BY (ports + hosts) DESC, flows DESC LIMIT 2000"),
+            "{sql}"
+        );
+        assert!(!sql.contains("LIMIT 100"), "{sql}");
+        assert!(sql.contains("max_execution_time = 10"), "{sql}");
     }
 
     #[test]

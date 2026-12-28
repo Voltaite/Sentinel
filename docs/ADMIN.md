@@ -743,7 +743,8 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 端口/主机扫描）与新增五个未知威胁基线模型（新增域名、新增外联 ASN、新增 TLS 指纹、
 自签证书、长连接大流量外传），经冷启动播种/基线、冷却去重与 `max_alerts_per_run`
 截断后把告警交给现有 writer 写入 `alerts`。修改配置需重启 `sentinel serve` 生效；
-没有独立 CLI 手动触发命令。
+没有独立 CLI 手动触发命令。端口/主机扫描使用独立候选上限 2,000，并在分析前过滤
+活跃 scan 冷却（详见下文）。
 
 配置键（`[behavior]`，共 27 项，默认值与 `config/sentinel.example.toml` 一致）：
 
@@ -934,6 +935,31 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
     源端口在窗口内被复用会被少计为 1 条连接，可能漏掉真实信标，`times` 仍收集全部
     flow 切片，UDP 同源端口周期流仍按 flow 记录计数。DNS 隧道
     门控的取舍：纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实隧道可能漏检。
+- 端口/主机扫描（`scan`，本次修复）：`build_scan_sql` 保留 5 个占位符顺序
+  （`sensor_id`/`start_us`/`end_us`/`min_ports`/`min_hosts`）、`HAVING` 与
+  `ORDER BY (ports + hosts) DESC, flows DESC`，仅 `LIMIT` 改为 scan 专用
+  `SCAN_CANDIDATE_LIMIT = models::MAX_SCAN_CANDIDATES_PER_MODEL = 2,000`（共享
+  `CANDIDATE_LIMIT = 100`/`MAX_CANDIDATES_PER_MODEL = 100` 与其它模型不变）；
+  `analyze_scan` 使用 scan 专用上限 2,000 并按 score 降序、dedup_key 升序确定性
+  排序。`run_round` 在 scan 查询/`analyze_scan` 前用 `state::load_active_cooldown_keys`
+  按轮加载活跃 scan 冷却 `dedup_key`（与 `in_cooldown` 语义一致，公共
+  `scan_dedup_key(src_ip, proto)`）并过滤观测：冷却命中不再占用候选截断名额，计入
+  `skipped_cooldown`；加载失败只 warn 回退空集，发送循环 `in_cooldown` 保留兜底。
+  取舍/限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，
+  总和超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、`max_alerts_per_run`
+  （默认 20、最高 200）与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤与
+  发送循环兜底两部分。SQL 仍先 `LIMIT 2,000` 再在 Rust 侧过滤活跃冷却；若合格
+  候选总数或活跃冷却源超过 2,000，新扫描源仍可能被 SQL LIMIT 挤出（当前 44.160
+  观测候选峰值约 535/min、活跃 scan 冷却约 1.4k，2,000 留有 headroom；后续可把
+  冷却过滤下推 ClickHouse 或分页拉取）。`load_active_cooldown_keys` 每轮读取该
+  sensor/model 全部 30 天保留期冷却行再在 Rust 按 `last_alert_at` 过滤（当前约
+  1.8k 行可控；长期大量扫描源时需下推 `last_alert_at` 过滤或加索引/分页）。SQL
+  排序 `(ports+hosts) DESC, flows DESC` 无最终 tie-break，2,000 边界候选由
+  ClickHouse 决定，模型内部按 `dedup_key` 确定性排序。scan 高分 finding 占用全局
+  每轮额度：按 score 降序且同分时 `model_order` 中 scan=1 优先于 beacon/
+  dns_tunnel 等，大量新扫描源时默认 20 条 `max_alerts_per_run` 可能都被 scan 占用，
+  其它模型 finding 记为 deferred 下轮重评（当前现场每轮新增 scan 仅 1–12 条，
+  暂不构成问题；后续可考虑每模型配额）。
 - 新增未知威胁模型（`models.rs` / `queries.rs`）：
   - **新增域名（`new_domain`，SID 9100007）**：只统计内网源 DNS 查询；域名小写、
     去尾点、拒绝控制字符、按字符数 ≤253，排除空名、单标签、`arpa`/`local`/`lan`/
@@ -995,7 +1021,8 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   5,000、ASN 目的 IP 2,000、指纹 2,000、自签证书分组 1,000、外传 100 条流；查询
   按连接数/查询数（外传按 `bytes_toserver`）降序取 top-N，窗口候选超过上限时低频
   键可能漏检；种子被截断时未播种的旧键之后可能被当作新键告警。每模型 finding 仍
-  截断 100，每轮总告警上限沿用 `max_alerts_per_run`（默认 20），冷却沿用
+  截断 100（scan 例外，使用独立上限 2,000），每轮总告警上限沿用
+  `max_alerts_per_run`（默认 20，最高 200），冷却沿用
   `cooldown_secs`（默认 6 小时），单轮内按 `(model, dedup_key)` 去重。
 - 状态与去重：复用 SQLite 迁移 `0008_behavior_detection.sql` 的
   `behavior_cooldowns` 与 `behavior_seen`（`behavior_seen` kind 现有 `host`、
