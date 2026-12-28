@@ -415,11 +415,43 @@ pub async fn run_round(
         let scan_end = now;
         let scan_window = i64::try_from(config.scan_window_secs).unwrap_or(i64::MAX);
         let scan_start = now - ChronoDuration::seconds(scan_window);
+        // Filter active scan cooldowns before model sorting/truncation so
+        // cooled high-score sources cannot crowd out new scan sources. The
+        // sending loop still keeps its per-finding cooldown check as a
+        // fallback (and covers a failed load here).
+        let active_scan_cooldowns = match state::load_active_cooldown_keys(
+            sqlite,
+            sensor_id,
+            "scan",
+            now_secs,
+            config.cooldown_secs,
+        )
+        .await
+        {
+            Ok(keys) => keys,
+            Err(err) => {
+                warn!(
+                    target: "sentinel::behavior",
+                    "cannot load active scan cooldowns; falling back to per-finding checks: {err:#}"
+                );
+                HashSet::new()
+            }
+        };
         match queries::fetch_scan_observations(store, sensor_id, scan_start, scan_end, config).await
         {
             Ok(observations) => {
+                let mut candidates = Vec::with_capacity(observations.len());
+                for obs in observations {
+                    if active_scan_cooldowns
+                        .contains(&models::scan_dedup_key(obs.src_ip, &obs.proto))
+                    {
+                        outcome.skipped_cooldown += 1;
+                        continue;
+                    }
+                    candidates.push(obs);
+                }
                 findings.extend(models::analyze_scan(
-                    &observations,
+                    &candidates,
                     config,
                     config.scan_window_secs,
                 ));

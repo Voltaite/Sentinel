@@ -68,6 +68,18 @@ CDN/泛解析随机子域、每流 1+1 包的扫描重试、同源同端口多�
   - `new_asn` 种子查询执行后即使条目为空（如只有未响应探测或 GeoIP 未命中）也写
     `__baseline__` 标记，后续首个有响应的 ASN 仍能告警而不再被吞；`baseline_seed_window`
     行为保留，其它模型空种子逻辑未改。
+  - 端口/主机扫描（`models.rs`/`queries.rs`/`mod.rs`/`state.rs`）：新增
+    `MAX_SCAN_CANDIDATES_PER_MODEL = 2,000` 与 `SCAN_CANDIDATE_LIMIT = 2,000`
+    （共享 `CANDIDATE_LIMIT = 100` 与其它模型不变），`build_scan_sql` 5 个占位符
+    顺序、`HAVING` 与 `ORDER BY (ports + hosts) DESC, flows DESC` 不变；新增
+    `state::load_active_cooldown_keys` 按轮加载活跃 scan 冷却（公共
+    `scan_dedup_key(src_ip, proto)`，语义与 `in_cooldown` 一致），`run_round` 在
+    scan 查询/`analyze_scan` 前过滤冷却观测，命中不占候选名额并计入
+    `skipped_cooldown`，加载失败 warn 回退空集，发送循环 `in_cooldown` 保留兜底；
+    `analyze_scan` 使用 scan 专用上限并按 score 降序、dedup_key 升序确定性排序。
+    限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，总和
+    超 2,000 时仍可能截断）；60 秒窗口/300 秒轮次/`max_alerts_per_run`（默认 20，
+    最高 200）/deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤+兜底。
   - 不新增配置键（`[behavior]` 仍 27 项，旧配置/设置快照兼容）；后端/表结构/
     OpenAPI 与前端未改（`web/src/lib/alerts/behavior.ts` 对未知证据键按忽略处理，
     `total_packets`/`source_destinations` 保留在 raw 中；`packets_toclient` 复用
@@ -76,19 +88,24 @@ CDN/泛解析随机子域、每流 1+1 包的扫描重试、同源同端口多�
   tags `解析器诊断` 断言并覆盖旧 `layer=smb` 不带诊断标签；`anomaly.rs` 新增 9 个
   单测（severity/tag 边界、/16 聚合 key、事件名前缀归一化、6h 窗口与 0 禁用、
   缺/单侧/无 IP 地址、非诊断五元组与短窗口、独立去重表清理与上限、`layer=parser`
-  纳入诊断、ignore/限速顺序）；`models.rs` 新增 4 个、`queries.rs` 新增 3 个单测
+  纳入诊断、ignore/限速顺序）；`models.rs` 新增 5 个、`queries.rs` 新增 4 个单测
   （beacon 二次收紧含 `beacon_requires_scoped_sources_and_tcp_responses` 与
   `beacon_sql_applies_asset_scope_ranges_to_both_tables_and_returns_binds`；三次
   小修新增 ignored 用例 `beacon_tcp_counts_unique_source_ports_not_flow_slices`，
-  并调整部分既有正向用例为不同源端口）；
-  `tests/behavior_detection.rs` 更新契约与 DNS 源范围用例并新增 7 个 ignored
+  并调整部分既有正向用例为不同源端口；scan 修复新增
+  `scan_analysis_is_not_truncated_at_shared_100_cap`、
+  `scan_sql_keeps_five_binds_and_uses_the_scan_specific_limit` 与 `state.rs`
+  活跃冷却读取单测）；
+  `tests/behavior_detection.rs` 更新契约与 DNS 源范围用例并新增 9 个 ignored
   ClickHouse 用例：`beacon_filters_single_packet_retries_and_scattered_sources`、
   `beacon_source_scope_and_tcp_response_filters`、
   `beacon_tcp_counts_unique_source_ports_not_flow_slices`、
+  `scan_cooldown_prefilter_does_not_crowd_out_new_scan_source`、
+  `scan_candidates_are_not_truncated_at_100`、
   `discovery_filters_single_packet_probes_but_keeps_real_host_and_service`、
   `new_asn_seed_and_detection_ignore_single_packet_probes`、
   `new_asn_empty_seed_marks_baseline_and_later_responsive_asn_alerts`、
-  `response_evidence_requires_protocol_specific_packets`（该文件 ignored 共 19 个）。
+  `response_evidence_requires_protocol_specific_packets`（该文件 ignored 共 21 个）。
 - 文档同步：`docs/ADMIN.md` §2.8/§2.11、`docs/ARCHITECTURE.md` §3.2/§6、`docs/KNOWN_ISSUES.md`
   §4.11/§4.14、`docs/USER.md` 告警说明/行为检测/设置说明。
 
@@ -110,14 +127,18 @@ CDN/泛解析随机子域、每流 1+1 包的扫描重试、同源同端口多�
 - 周期信标证据新增 `packets_toclient`、`total_packets`、`source_destinations`，
   其中 `packets_toclient` 复用既有「下行包数」前端字段展示；`total_packets` 与
   `source_destinations` 当前前端证据区不展示，仅 raw/导出可见。
+- scan 候选上限 2,000 有界（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，总和
+  超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、`max_alerts_per_run`
+  （默认 20，最高 200）与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤与
+  发送循环兜底两部分。
 
 **测试与门禁**
 
 - 开发服务器（ch-dev 隔离配置）实测：`cargo fmt --all -- --check` 通过；
   `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test
-  --workspace` **1066 passed / 0 failed / 53 ignored**（36 个 `test result` 行）；
+  --workspace` **1069 passed / 0 failed / 55 ignored**（36 个 `test result` 行）；
   `SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel --test behavior_detection --
-  --ignored --test-threads=1` **19 passed**；`protocol_anomaly -- --ignored`
+  --ignored --test-threads=1` **21 passed**；`protocol_anomaly -- --ignored`
   **1 passed**。ClickHouse 用例使用 `TestDatabaseGuard` 临时库
   `sentinel_behavior_it_*`，跑后已清理无残留，未触碰生产 `sentinel` 库。
 

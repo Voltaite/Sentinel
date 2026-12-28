@@ -3541,6 +3541,142 @@ async fn beacon_tcp_counts_unique_source_ports_not_flow_slices() {
 
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn scan_cooldown_prefilter_does_not_crowd_out_new_scan_source() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        cooldown_secs: 300,
+        max_alerts_per_run: 20,
+        query_timeout_ms: 5_000,
+        scan_min_ports: 15,
+        scan_min_hosts: 10,
+        scan_window_secs: 60,
+        discovery_scan_enabled: true,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let now_secs = now.timestamp();
+    let ts = now - ChronoDuration::seconds(30);
+    let mut flows = Vec::new();
+    // 105 high-score sources in active scan cooldown: 30 ports each, so they
+    // outrank the new source under ORDER BY (ports + hosts) DESC, flows DESC.
+    // With the old LIMIT 100 the new source is never fetched; prefiltering
+    // cooled sources before model truncation must let it through.
+    for index in 0..105u32 {
+        let src = format!("198.51.100.{}", index + 1);
+        for port in 1..=30u16 {
+            flows.push(flow_row(ts, &src, "10.0.0.1", port, "TCP", 60));
+        }
+        sentinel::behavior::state::record_alert(
+            sqlite.pool(),
+            SENSOR,
+            "scan",
+            &format!("{src}|TCP"),
+            now_secs - 10,
+            90.0,
+        )
+        .await
+        .unwrap();
+    }
+    // New scan source, lower candidate sort key (20 ports) than every cooled
+    // source, and no cooldown row.
+    let new_src = "198.51.100.200";
+    for port in 1..=20u16 {
+        flows.push(flow_row(ts, new_src, "10.0.0.2", port, "TCP", 60));
+    }
+    insert_flows(&store, &flows).await;
+
+    let (tx, mut rx) = mpsc::channel(256);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 1, "{outcome:?} alerts={alerts:?}");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].signature_id, SIG_SCAN);
+    assert_eq!(
+        alerts[0].src_ip,
+        ip_bytes(new_src),
+        "new source must not be crowded out by cooled high-score sources"
+    );
+    assert_eq!(
+        outcome.skipped_cooldown, 105,
+        "prefiltered cooled sources must be counted as skipped cooldown"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn scan_candidates_are_not_truncated_at_100() {
+    let database = unique_database();
+    let (store, _guard) = prepare_store(&database).await;
+    let sqlite = SqliteStore::connect_in_memory().await.unwrap();
+    sqlite.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let behavior = sentinel::config::BehaviorConfig {
+        enabled: true,
+        lookback_secs: 3_600,
+        cooldown_secs: 300,
+        max_alerts_per_run: 200,
+        query_timeout_ms: 5_000,
+        scan_min_ports: 15,
+        scan_min_hosts: 10,
+        scan_window_secs: 60,
+        discovery_scan_enabled: true,
+        beacon_enabled: false,
+        dns_tunnel_enabled: false,
+        mining_enabled: false,
+        new_domain_enabled: false,
+        new_asn_enabled: false,
+        new_fingerprint_enabled: false,
+        self_signed_enabled: false,
+        exfil_enabled: false,
+        ..Default::default()
+    };
+
+    let ts = now - ChronoDuration::seconds(30);
+    let mut flows = Vec::new();
+    for index in 0..150u32 {
+        let src = format!("198.51.100.{}", index + 1);
+        for port in 1..=20u16 {
+            flows.push(flow_row(ts, &src, "10.0.0.1", port, "TCP", 60));
+        }
+    }
+    insert_flows(&store, &flows).await;
+
+    let (tx, mut rx) = mpsc::channel(512);
+    let outcome = run_round(&store, sqlite.pool(), SENSOR, &behavior, None, &tx, now)
+        .await
+        .unwrap();
+    let alerts = drain_alerts(&mut rx);
+    assert_eq!(outcome.emitted, 150, "{outcome:?}");
+    assert_eq!(
+        alerts.len(),
+        150,
+        "scan must not truncate candidates at 100"
+    );
+    assert!(alerts.iter().all(|alert| alert.signature_id == SIG_SCAN));
+    let srcs: HashSet<[u8; 16]> = alerts.iter().map(|alert| alert.src_ip).collect();
+    assert_eq!(srcs.len(), 150);
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
 async fn discovery_filters_single_packet_probes_but_keeps_real_host_and_service() {
     let database = unique_database();
     let (store, _guard) = prepare_store(&database).await;

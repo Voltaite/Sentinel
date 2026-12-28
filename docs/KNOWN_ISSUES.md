@@ -903,8 +903,9 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - **查询与候选上限（大流量长尾）**：每条 ClickHouse 查询带 `sensor_id` 与半开
     时间窗，但行数受限：DNS 查询 20,000 行、挖矿域名证据 `dns`/`tls`/`http` 各
     200 行、内网主机发现源/目的各 2,000 行、内网服务 2,000 行、每模型候选 100
-    个、扫描候选 100 个；排序与 `LIMIT` 可能截断长尾（例如第 20,001 个 DNS 名称
-    或第 201 个矿池域名不参与本轮分析，候选超过 100 的组按现有排序取前 100）。
+    个（scan 例外，独立候选上限 2,000 个）；排序与 `LIMIT` 可能截断长尾（例如
+    第 20,001 个 DNS 名称或第 201 个矿池域名不参与本轮分析，候选超过 100 的组
+    按现有排序取前 100，scan 取前 2,000）。
     行为查询直接读取原始 `flows`（未使用仍无写入方的 `flows_1m`），大回看窗口
     或高流量部署的查询成本随数据量增长，受 `query_timeout_ms`（默认 10 秒；基线
     种子查询为 3 倍并封顶 60 秒）与 SQL `max_execution_time` 保护；超时/失败时
@@ -952,6 +953,33 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     仍受同 `(sensor, model, dedup_key)` 冷却约束）。冷却仅在告警成功交给 writer
     channel 后写入 SQLite；若投递成功后 `record_alert` 写 SQLite 失败，只记 warn，
     下一轮可能重复发送一次（新资产 seen 键也会在冷却跳过时尝试补写）。
+  - **端口/主机扫描候选上限与冷却前置过滤（本次修复）**：
+    `MAX_SCAN_CANDIDATES_PER_MODEL = 2,000` 与 `queries.rs` 的
+    `SCAN_CANDIDATE_LIMIT = 2,000` 独立于共享 `CANDIDATE_LIMIT = 100`/
+    `MAX_CANDIDATES_PER_MODEL = 100`；`build_scan_sql` 的 5 个占位符顺序
+    （`sensor_id`/`start_us`/`end_us`/`min_ports`/`min_hosts`）、`HAVING` 与
+    `ORDER BY (ports + hosts) DESC, flows DESC` 不变，仅 `LIMIT` 改为 2,000；
+    `analyze_scan` 按 score 降序、dedup_key 升序确定性排序并使用该上限。`run_round`
+    在 scan 查询/`analyze_scan` 前用 `state::load_active_cooldown_keys` 按轮加载
+    活跃 scan 冷却 `dedup_key`（与 `in_cooldown` 语义一致，公共
+    `scan_dedup_key(src_ip, proto)`）并过滤观测：冷却命中不再占用候选截断名额并
+    计入 `skipped_cooldown`；加载失败只 warn 回退空集，发送循环 `in_cooldown`
+    保留兜底。限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约
+    1.4k，总和超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、
+    `max_alerts_per_run`（默认 20，最高 200）与 deferred 仍是覆盖瓶颈；
+    `skipped_cooldown` 含前置过滤与发送循环兜底两部分。SQL 仍先 `LIMIT 2000` 再在
+    Rust 侧过滤活跃冷却（未下推）：若合格候选总数或活跃冷却源超过 2,000，新扫描
+    源仍可能被 SQL LIMIT 挤出（当前 44.160 观测候选峰值约 535/min、活跃 scan 冷却
+    约 1.4k，2,000 留有 headroom；后续规模接近时可把冷却过滤下推 ClickHouse 或
+    分页拉取）。`load_active_cooldown_keys` 每轮读取该 sensor/model 全部 30 天保留
+    期冷却行再在 Rust 按 `last_alert_at` 过滤（当前约 1.8k 行可控；长期大量扫描源
+    时需下推 `last_alert_at` 过滤或加索引/分页）。SQL 排序
+    `(ports+hosts) DESC, flows DESC` 无最终 tie-break，2,000 边界候选由 ClickHouse
+    决定，模型内部按 `dedup_key` 确定性排序。scan 高分 finding 占用全局每轮额度：
+    按 score 降序且同分时 `model_order` 中 scan=1 优先于 beacon/dns_tunnel 等，大量
+    新扫描源时默认 20 条 `max_alerts_per_run` 可能都被 scan 占用，其它模型 finding
+    记为 deferred 下轮重评（当前现场每轮新增 scan 仅 1–12 条，暂不构成问题；后续
+    可考虑每模型配额）。
   - **启发式与误报**：行为模型都是阈值/关键词启发式而非流量确认（新增模型同理：
     新域名/新 ASN/新指纹可能只是正常新业务或 CDN/升级变化，自签证书与异常外传的
     启发式与阈值边界见上）。周期信标看源范围、流时间间隔、连接数、每流总包数、
@@ -1061,8 +1089,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     与 `first_seen`；详情抽屉证据区只格式化已知证据键，未知键不显示（仍可在原始
     告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在 2/3/4（不产生 1），
     UI 显示“高/中/低”。
-- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 19 个真实
-  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 19 个
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 21 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 21 个
   ClickHouse ignored 用例；覆盖原四类模型回归、未知威胁基线、超长
   SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界，DNS 隧道
   源范围（`dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`），
@@ -1073,6 +1101,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   以及本次误报过滤新增：`beacon_filters_single_packet_retries_and_scattered_sources`、
   `beacon_source_scope_and_tcp_response_filters`、
   `beacon_tcp_counts_unique_source_ports_not_flow_slices`、
+  `scan_cooldown_prefilter_does_not_crowd_out_new_scan_source`、
+  `scan_candidates_are_not_truncated_at_100`、
   `discovery_filters_single_packet_probes_but_keeps_real_host_and_service`、
   `new_asn_seed_and_detection_ignore_single_packet_probes`、
   `new_asn_empty_seed_marks_baseline_and_later_responsive_asn_alerts`、
@@ -1112,13 +1142,15 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   前端未改。本次误报过滤切片（2026-12-27，开发服务器 ch-dev 隔离目录 /
   `TestDatabaseGuard` 临时库 `sentinel_behavior_it_*`，已清理无残留、未触碰生产
   `sentinel` 库）：`cargo fmt --all -- --check`、`cargo clippy --workspace
-  --all-targets -- -D warnings` 通过；`cargo test --workspace` **1066 passed / 0
-  failed / 53 ignored**（36 个 `test result` 行）；`behavior_detection -- --ignored
-  --test-threads=1` **19 passed**（含上述 7 个新增用例），`protocol_anomaly --
+  --all-targets -- -D warnings` 通过；`cargo test --workspace` **1069 passed / 0
+  failed / 55 ignored**（36 个 `test result` 行）；`behavior_detection -- --ignored
+  --test-threads=1` **21 passed**（含上述 9 个新增用例），`protocol_anomaly --
   --ignored` **1 passed**；`models.rs`/`queries.rs` 新增 beacon、DNS 门控与响应
   证据单测（beacon 二次收紧另增 `beacon_requires_scoped_sources_and_tcp_responses`
   与 SQL scope/绑定单测；三次小修新增 `beacon_tcp_counts_unique_source_ports_not_flow_slices`
-  ignored 用例），`anomaly.rs` 新增 9 个解析器诊断/独立去重表单测。前端未改。
+  ignored 用例；scan 修复新增 `scan_analysis_is_not_truncated_at_shared_100_cap`、
+  `scan_sql_keeps_five_binds_and_uses_the_scan_specific_limit` 与 `state.rs`
+  活跃冷却读取单测），`anomaly.rs` 新增 9 个解析器诊断/独立去重表单测。前端未改。
 - **影响**：默认关闭的部署完全不受影响；启用后在高流量/大内网环境可能因查询与
   候选上限漏掉长尾、产生启发式误报，并增加 ClickHouse 查询与 SQLite 写入负载；
   大规模部署需要调整阈值/回看窗口/模型开关并观察日志与告警噪声。
@@ -1454,14 +1486,14 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   已更新至 `protocol-anomaly.spec.ts`。
 - **测试基线说明（2026-12-27 解析器诊断降噪与行为检测误报过滤切片，开发服务器
   实测）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets
-  -- -D warnings` 通过；`cargo test --workspace` **1066 passed / 0 failed / 53
-  ignored**（36 个 `test result` 行，含 beacon 二次/三次收紧新增单测与 ignored 用例）；
+  -- -D warnings` 通过；`cargo test --workspace` **1069 passed / 0 failed / 55
+  ignored**（36 个 `test result` 行，含 beacon 二次/三次收紧与 scan 修复新增单测与 ignored 用例）；
   `crates/sentinel/tests/protocol_anomaly.rs`
   适配 `解析器诊断` tags 断言，`anomaly.rs` 新增 9 个单测（severity/tag、/16
   聚合键、事件名前缀、6h 窗口与 0 禁用、缺/单侧/无 IP、非诊断五元组短窗口、两表
   独立清理上限、`layer=parser`、ignore/限速顺序）；ClickHouse ignored 在 ch-dev
   上用 `TestDatabaseGuard` 临时库 `sentinel_behavior_it_*` 实测：
-  `behavior_detection -- --ignored --test-threads=1` **19 passed**、
+  `behavior_detection -- --ignored --test-threads=1` **21 passed**、
   `protocol_anomaly -- --ignored` **1 passed**，临时库已清理、未触碰生产
   `sentinel` 库。前端未改。
 - **后续阶段**：评估把去重/限速状态持久化或跨实例共享、滑动窗口限速、按事件/层
